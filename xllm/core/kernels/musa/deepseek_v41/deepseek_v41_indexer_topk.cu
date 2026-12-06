@@ -378,7 +378,8 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
 // Wave 5Q-4a: 16-Block Multi-Block Bit-Exact Radix Select for q==1, width>=4096!
 // Speeds up select1_us from 112.5us (1 SM) -> ~25us (16 SMs) with 100% bit-exact tiebreaks!
 constexpr int32_t kMbBlocks = 16;
-constexpr int32_t kMaxMbQ = 8;
+// W7B_D2_KMAXMBQ16: allow 16-block radix select up to local_toks=16 (B=12,16)
+constexpr int32_t kMaxMbQ = 16;
 
 struct W5qMbSelectState {
   uint32_t prefix0;

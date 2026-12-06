@@ -471,7 +471,8 @@ torch::Tensor v13_w6m_indexer_score_paged_cand_bf16(
     const torch::Tensor& position,
     int64_t committed,
     int64_t ratio,
-    const torch::Tensor& cand_mask);
+    const torch::Tensor& cand_mask,
+    const torch::Tensor& out_opt = torch::Tensor{});
 
 // Wave 6M-5: Fast coalesced [B, H, S, D] -> [B*S, H*D] ViT transpose!
 torch::Tensor v13_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);

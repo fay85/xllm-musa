@@ -1937,6 +1937,1614 @@ __global__ void __launch_bounds__(128, 1)
   reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
 }
 
+
+
+
+// Wave 7E-1a: 4-Way Sub-Split Zero-Spill 1-Wave (60-block) 2-Stage Fused AR + mHC + 1-PSQ!
+// kBase=128 -> 512 threads/block (16 warps/MP!), kBase=64 -> 256 threads/block (8 warps/MP!).
+// Splits the 8 ranks across sub=0..3 so EVERY stage runs 4x wider with <=44 regs (ZERO spills)!
+template <int FlushMode, int kBase>
+__global__ void __launch_bounds__(kBase * 4, 1)
+    w7e_ar_mhc_2stage_sub4_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        float* __restrict__ psq,
+        int rank,
+        int M,
+        int hidden,
+        int do_norm,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  const size_t slot_b_off = slot_stride_bytes >> 1;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + slot_b_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int sub = tid / kBase;          // 0..3
+  const int lane = tid - sub * kBase;   // 0..kBase-1
+  const int j_stride = static_cast<int>(gridDim.x) * kBase;
+  const int j_base0 = static_cast<int>(blockIdx.x) * kBase;
+  const int vec_cols = hidden >> 3;     // 640
+  const int part = M * (vec_cols >> 3); // M * 80
+
+  // Stage 0: 4-way parallel Zero-Copy raw_input (+ opt_addend) -> self_slotA
+  const P* src_p = reinterpret_cast<const P*>(raw_input);
+  const P* add_p = opt_addend != nullptr ? reinterpret_cast<const P*>(opt_addend) : nullptr;
+  for (int j_base = j_base0; j_base < part; j_base += j_stride) {
+    const int j = j_base + lane;
+    if (j < part) {
+#pragma unroll 1
+      for (int ii = 0; ii < 2; ++ii) {
+        const int r = sub * 2 + ii;
+        const size_t idx = static_cast<size_t>(r) * part + j;
+        P v = src_p[idx];
+        if (add_p != nullptr) {
+          const P bv = add_p[idx];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            v.data[k] = downcast_s<nv_bfloat16>(upcast_s(v.data[k]) + upcast_s(bv.data[k]));
+          }
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_slotA + idx, v);
+        } else {
+          self_slotA[idx] = v;
+        }
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 1: 4-way parallel ReduceScatter across 8 peers (2 peers/thread, bank-conflict-free smem)
+  __shared__ float s_rs[4][kBase][9];
+  const size_t my_off = static_cast<size_t>(rank) * part;
+  const int p0 = (rank + sub * 2) & 7;
+  const int p1 = (rank + sub * 2 + 1) & 7;
+  const P* ptr_p0 = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[p0]) + byte_off);
+  const P* ptr_p1 = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[p1]) + byte_off);
+  for (int j_base = j_base0; j_base < part; j_base += j_stride) {
+    const int j = j_base + lane;
+    if (j < part) {
+      const size_t src_idx = my_off + j;
+      const P v0 = (FlushMode >= 3) ? ld_vec128_cv(ptr_p0 + src_idx) : ptr_p0[src_idx];
+      const P v1 = (FlushMode >= 3) ? ld_vec128_cv(ptr_p1 + src_idx) : ptr_p1[src_idx];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        s_rs[sub][lane][k] = upcast_s(v0.data[k]) + upcast_s(v1.data[k]);
+      }
+    }
+    __syncthreads();
+    if (sub == 0 && j < part) {
+      P sv;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const float tot = s_rs[0][lane][k] + s_rs[1][lane][k] +
+                          s_rs[2][lane][k] + s_rs[3][lane][k];
+        sv.data[k] = downcast_s<nv_bfloat16>(tot);
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slotB + j, sv);
+      } else {
+        self_slotB[j] = sv;
+      }
+    }
+    __syncthreads();
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 2: 4-way parallel ZERO-SPILL AllGather + mHC + Half-Warp atomicAdd(psq[t])
+  for (int j_base = j_base0; j_base < part; j_base += j_stride) {
+    const int j = j_base + lane;
+    const bool active = (j < part);
+#pragma unroll 1
+    for (int ii = 0; ii < 2; ++ii) {
+      const int owner = (rank + sub * 2 + ii) & 7;
+      float sq = 0.0f;
+      int t = 0;
+      if (active) {
+        const P* owner_B = reinterpret_cast<const P*>(
+            reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + slot_b_off);
+        const P vraw = (FlushMode >= 3) ? ld_vec128_cv(owner_B + j) : owner_B[j];
+        const size_t dst_idx = static_cast<size_t>(owner) * part + j;
+        t = static_cast<int>(dst_idx / vec_cols);
+        const int c = static_cast<int>(dst_idx - static_cast<size_t>(t) * vec_cols);
+        const float* hp = h_post + static_cast<size_t>(t) * 4;
+        const float* hc = h_comb + static_cast<size_t>(t) * 16;
+        const float hp0 = hp[0], hp1 = hp[1], hp2 = hp[2], hp3 = hp[3];
+        const float ap0 = do_norm ? h_pre[t * 4 + 0] : 0.0f;
+        const float ap1 = do_norm ? h_pre[t * 4 + 1] : 0.0f;
+        const float ap2 = do_norm ? h_pre[t * 4 + 2] : 0.0f;
+        const float ap3 = do_norm ? h_pre[t * 4 + 3] : 0.0f;
+        const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+        const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+        const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+        const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+        P o0, o1, o2, o3, pr;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float vf = upcast_s(vraw.data[k]);
+          const float f0 = upcast_s(r0.data[k]);
+          const float f1 = upcast_s(r1.data[k]);
+          const float f2 = upcast_s(r2.data[k]);
+          const float f3 = upcast_s(r3.data[k]);
+          const nv_bfloat16 b0 = downcast_s<nv_bfloat16>(
+              hc[0] * f0 + hc[4] * f1 + hc[8] * f2 + hc[12] * f3 + hp0 * vf);
+          const nv_bfloat16 b1 = downcast_s<nv_bfloat16>(
+              hc[1] * f0 + hc[5] * f1 + hc[9] * f2 + hc[13] * f3 + hp1 * vf);
+          const nv_bfloat16 b2 = downcast_s<nv_bfloat16>(
+              hc[2] * f0 + hc[6] * f1 + hc[10] * f2 + hc[14] * f3 + hp2 * vf);
+          const nv_bfloat16 b3 = downcast_s<nv_bfloat16>(
+              hc[3] * f0 + hc[7] * f1 + hc[11] * f2 + hc[15] * f3 + hp3 * vf);
+          o0.data[k] = b0;
+          o1.data[k] = b1;
+          o2.data[k] = b2;
+          o3.data[k] = b3;
+          if (do_norm) {
+            const nv_bfloat16 bn = downcast_s<nv_bfloat16>(
+                upcast_s(b0) * ap0 + upcast_s(b1) * ap1 +
+                upcast_s(b2) * ap2 + upcast_s(b3) * ap3);
+            pr.data[k] = bn;
+            const float fv = upcast_s(bn);
+            sq += fv * fv;
+          }
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 0) * hidden)[c] = o0;
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 1) * hidden)[c] = o1;
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 2) * hidden)[c] = o2;
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 3) * hidden)[c] = o3;
+        if (do_norm) {
+          reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = pr;
+        }
+      }
+      if (do_norm) {
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+        }
+        if (active && (lane & 15) == 0) {
+          atomicAdd(psq + t, sq);
+        }
+      }
+    }
+  }
+}
+
+// Wave 7E-1b: 4-Way Sub-Split Zero-Spill 1-Wave (60-block) 2-Stage Fused W4A8 Combine + AR + mHC!
+template <int FlushMode, int kBase>
+__global__ void __launch_bounds__(kBase * 4, 1)
+    w7e_w4a8_combine_ar_mhc_2stage_sub4_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        float* __restrict__ psq,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int do_norm,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  const size_t slot_b_off = slot_stride_bytes >> 1;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + slot_b_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int sub = tid / kBase;          // 0..3
+  const int lane = tid - sub * kBase;   // 0..kBase-1
+  const int j_stride = static_cast<int>(gridDim.x) * kBase;
+  const int j_base0 = static_cast<int>(blockIdx.x) * kBase;
+  const int vec_cols = hidden >> 3;     // 640
+  const int part = M * (vec_cols >> 3); // M * 80
+  const int k_lim = topk < 16 ? topk : 16;
+
+  // Stage 0: 4-way parallel Zero-Copy W4A8 combine (+ opt_addend) -> self_slotA
+  for (int j_base = j_base0; j_base < part; j_base += j_stride) {
+    const int j = j_base + lane;
+    if (j < part) {
+#pragma unroll 1
+      for (int ii = 0; ii < 2; ++ii) {
+        const int r = sub * 2 + ii;
+        const size_t idx = static_cast<size_t>(r) * part + j;
+        const int t = static_cast<int>(idx / vec_cols);
+        const int c = static_cast<int>(idx - static_cast<size_t>(t) * vec_cols);
+        float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int s = 0; s < k_lim; ++s) {
+          const int route = t * topk + s;
+          const int32_t rr = route_rows[route];
+          if (rr >= 0) {
+            const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+            const int64_t e_off =
+                (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(rr)) * hidden;
+            const P ev = reinterpret_cast<const P*>(expert_output + e_off)[c];
+            const float w = route_weights[route];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum[k] += upcast_s(ev.data[k]) * w;
+          }
+        }
+        if (opt_addend != nullptr) {
+          const P bv = reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)[c];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) sum[k] += upcast_s(bv.data[k]);
+        }
+        P v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v.data[k] = downcast_s<nv_bfloat16>(sum[k]);
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_slotA + idx, v);
+        } else {
+          self_slotA[idx] = v;
+        }
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 1: 4-way parallel ReduceScatter across 8 peers
+  __shared__ float s_rs[4][kBase][9];
+  const size_t my_off = static_cast<size_t>(rank) * part;
+  const int p0 = (rank + sub * 2) & 7;
+  const int p1 = (rank + sub * 2 + 1) & 7;
+  const P* ptr_p0 = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[p0]) + byte_off);
+  const P* ptr_p1 = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[p1]) + byte_off);
+  for (int j_base = j_base0; j_base < part; j_base += j_stride) {
+    const int j = j_base + lane;
+    if (j < part) {
+      const size_t src_idx = my_off + j;
+      const P v0 = (FlushMode >= 3) ? ld_vec128_cv(ptr_p0 + src_idx) : ptr_p0[src_idx];
+      const P v1 = (FlushMode >= 3) ? ld_vec128_cv(ptr_p1 + src_idx) : ptr_p1[src_idx];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        s_rs[sub][lane][k] = upcast_s(v0.data[k]) + upcast_s(v1.data[k]);
+      }
+    }
+    __syncthreads();
+    if (sub == 0 && j < part) {
+      P sv;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const float tot = s_rs[0][lane][k] + s_rs[1][lane][k] +
+                          s_rs[2][lane][k] + s_rs[3][lane][k];
+        sv.data[k] = downcast_s<nv_bfloat16>(tot);
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slotB + j, sv);
+      } else {
+        self_slotB[j] = sv;
+      }
+    }
+    __syncthreads();
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 2: 4-way parallel ZERO-SPILL AllGather + mHC + Half-Warp atomicAdd(psq[t])
+  for (int j_base = j_base0; j_base < part; j_base += j_stride) {
+    const int j = j_base + lane;
+    const bool active = (j < part);
+#pragma unroll 1
+    for (int ii = 0; ii < 2; ++ii) {
+      const int owner = (rank + sub * 2 + ii) & 7;
+      float sq = 0.0f;
+      int t = 0;
+      if (active) {
+        const P* owner_B = reinterpret_cast<const P*>(
+            reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + slot_b_off);
+        const P vraw = (FlushMode >= 3) ? ld_vec128_cv(owner_B + j) : owner_B[j];
+        const size_t dst_idx = static_cast<size_t>(owner) * part + j;
+        t = static_cast<int>(dst_idx / vec_cols);
+        const int c = static_cast<int>(dst_idx - static_cast<size_t>(t) * vec_cols);
+        const float* hp = h_post + static_cast<size_t>(t) * 4;
+        const float* hc = h_comb + static_cast<size_t>(t) * 16;
+        const float hp0 = hp[0], hp1 = hp[1], hp2 = hp[2], hp3 = hp[3];
+        const float ap0 = do_norm ? h_pre[t * 4 + 0] : 0.0f;
+        const float ap1 = do_norm ? h_pre[t * 4 + 1] : 0.0f;
+        const float ap2 = do_norm ? h_pre[t * 4 + 2] : 0.0f;
+        const float ap3 = do_norm ? h_pre[t * 4 + 3] : 0.0f;
+        const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+        const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+        const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+        const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+        P o0, o1, o2, o3, pr;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float vf = upcast_s(vraw.data[k]);
+          const float f0 = upcast_s(r0.data[k]);
+          const float f1 = upcast_s(r1.data[k]);
+          const float f2 = upcast_s(r2.data[k]);
+          const float f3 = upcast_s(r3.data[k]);
+          const nv_bfloat16 b0 = downcast_s<nv_bfloat16>(
+              hc[0] * f0 + hc[4] * f1 + hc[8] * f2 + hc[12] * f3 + hp0 * vf);
+          const nv_bfloat16 b1 = downcast_s<nv_bfloat16>(
+              hc[1] * f0 + hc[5] * f1 + hc[9] * f2 + hc[13] * f3 + hp1 * vf);
+          const nv_bfloat16 b2 = downcast_s<nv_bfloat16>(
+              hc[2] * f0 + hc[6] * f1 + hc[10] * f2 + hc[14] * f3 + hp2 * vf);
+          const nv_bfloat16 b3 = downcast_s<nv_bfloat16>(
+              hc[3] * f0 + hc[7] * f1 + hc[11] * f2 + hc[15] * f3 + hp3 * vf);
+          o0.data[k] = b0;
+          o1.data[k] = b1;
+          o2.data[k] = b2;
+          o3.data[k] = b3;
+          if (do_norm) {
+            const nv_bfloat16 bn = downcast_s<nv_bfloat16>(
+                upcast_s(b0) * ap0 + upcast_s(b1) * ap1 +
+                upcast_s(b2) * ap2 + upcast_s(b3) * ap3);
+            pr.data[k] = bn;
+            const float fv = upcast_s(bn);
+            sq += fv * fv;
+          }
+        }
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 0) * hidden)[c] = o0;
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 1) * hidden)[c] = o1;
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 2) * hidden)[c] = o2;
+        reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + 3) * hidden)[c] = o3;
+        if (do_norm) {
+          reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = pr;
+        }
+      }
+      if (do_norm) {
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+        }
+        if (active && (lane & 15) == 0) {
+          atomicAdd(psq + t, sq);
+        }
+      }
+    }
+  }
+}
+
+// Wave 7D-1a: 1-Wave (60-block) Zero-Copy 2-Stage Fused AR + mHC + Half-Warp Atomic PSQ!
+// Stage 0, Stage 1, and Stage 2 are 100% block-aligned on j in [0, part) so
+// barrier_at_start_release guarantees strict cross-rank visibility with ZERO __syncthreads()!
+// Supports hidden=5120 (vec_cols=640, part=M*80, both multiples of 16), world=8, M=1..120.
+template <int FlushMode>
+__global__ void __launch_bounds__(256, 1)
+    w7d_ar_mhc_2stage_60blk_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        float* __restrict__ psq,
+        int rank,
+        int M,
+        int hidden,
+        int do_norm,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  const size_t slot_b_off = slot_stride_bytes >> 1;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + slot_b_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  const int block_base0 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x);
+  const int vec_cols = hidden >> 3;  // 640
+  const int part = M * (vec_cols >> 3);  // M * 80 (exact multiple of 16)
+
+  // Stage 0: Zero-copy raw_input (+ opt_addend) -> self_slotA, block-aligned on j!
+  const P* src_p = reinterpret_cast<const P*>(raw_input);
+  const P* add_p = opt_addend != nullptr
+      ? reinterpret_cast<const P*>(opt_addend)
+      : nullptr;
+  for (int j_base = block_base0; j_base < part; j_base += gstride) {
+    const int j = j_base + tid;
+    if (j < part) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const size_t idx = static_cast<size_t>(r) * part + j;
+        P v = src_p[idx];
+        if (add_p != nullptr) {
+          const P bv = add_p[idx];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            v.data[k] = downcast_s<nv_bfloat16>(upcast_s(v.data[k]) + upcast_s(bv.data[k]));
+          }
+        }
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_slotA + idx, v);
+        } else {
+          self_slotA[idx] = v;
+        }
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 1: ReduceScatter (100% coalesced, cyclic peer order, ZERO __syncthreads())!
+  const P* peer_A[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int p = (rank + i) & 7;
+    peer_A[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[p]) + byte_off);
+  }
+  const size_t my_off = static_cast<size_t>(rank) * part;
+  for (int j_base = block_base0; j_base < part; j_base += gstride) {
+    const int j = j_base + tid;
+    if (j < part) {
+      const size_t src_idx = my_off + j;
+      float sum[8];
+      const P v0 = (FlushMode >= 3) ? ld_vec128_cv(peer_A[0] + src_idx) : peer_A[0][src_idx];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sum[k] = upcast_s(v0.data[k]);
+#pragma unroll
+      for (int i = 1; i < 8; ++i) {
+        const P vi = (FlushMode >= 3) ? ld_vec128_cv(peer_A[i] + src_idx) : peer_A[i][src_idx];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum[k] += upcast_s(vi.data[k]);
+      }
+      P sv;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sv.data[k] = downcast_s<nv_bfloat16>(sum[k]);
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slotB + j, sv);
+      } else {
+        self_slotB[j] = sv;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 2: Fused AllGather + mHC + Half-Warp Reduction -> atomicAdd(&psq[t], sq)!
+  const P* peer_B[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int owner = (rank + i) & 7;
+    peer_B[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + slot_b_off);
+  }
+  const int lane = tid & 31;
+  for (int j_base = block_base0; j_base < part; j_base += gstride) {
+    const int j = j_base + tid;
+    const bool active = (j < part);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int owner = (rank + i) & 7;
+      float sq = 0.0f;
+      int t = 0;
+      if (active) {
+        const P vraw = (FlushMode >= 3) ? ld_vec128_cv(peer_B[i] + j) : peer_B[i][j];
+        const size_t dst_idx = static_cast<size_t>(owner) * part + j;
+        t = static_cast<int>(dst_idx / vec_cols);
+        const int c = static_cast<int>(dst_idx - static_cast<size_t>(t) * vec_cols);
+        const float* hp = h_post + static_cast<size_t>(t) * 4;
+        const float* hc = h_comb + static_cast<size_t>(t) * 16;
+        const float ap[4] = {
+            do_norm ? h_pre[t * 4 + 0] : 0.0f,
+            do_norm ? h_pre[t * 4 + 1] : 0.0f,
+            do_norm ? h_pre[t * 4 + 2] : 0.0f,
+            do_norm ? h_pre[t * 4 + 3] : 0.0f};
+        const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+        const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+        const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+        const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+        float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          vf[k] = upcast_s(vraw.data[k]);
+          f0[k] = upcast_s(r0.data[k]);
+          f1[k] = upcast_s(r1.data[k]);
+          f2[k] = upcast_s(r2.data[k]);
+          f3[k] = upcast_s(r3.data[k]);
+          acc[k] = 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const float ps = hp[s];
+          const float c0 = hc[0 * 4 + s], c1 = hc[1 * 4 + s], c2 = hc[2 * 4 + s], c3 = hc[3 * 4 + s];
+          const float aps = ap[s];
+          P oraw;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+                c0 * f0[k] + c1 * f1[k] + c2 * f2[k] + c3 * f3[k] + ps * vf[k]);
+            oraw.data[k] = rv;
+            if (do_norm) acc[k] += upcast_s(rv) * aps;
+          }
+          reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+        }
+        if (do_norm) {
+          P pr;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const nv_bfloat16 b = downcast_s<nv_bfloat16>(acc[k]);
+            pr.data[k] = b;
+            const float fv = upcast_s(b);
+            sq += fv * fv;
+          }
+          reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = pr;
+        }
+      }
+      if (do_norm) {
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+        }
+        if (active && (lane & 15) == 0) {
+          atomicAdd(psq + t, sq);
+        }
+      }
+    }
+  }
+}
+
+// Wave 7D-1b: 1-Wave (60-block) Zero-Copy 2-Stage Fused W4A8 Combine + AR + mHC + Half-Warp Atomic PSQ!
+template <int FlushMode>
+__global__ void __launch_bounds__(256, 1)
+    w7d_w4a8_combine_ar_mhc_2stage_60blk_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        float* __restrict__ psq,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int do_norm,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  const size_t slot_b_off = slot_stride_bytes >> 1;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + slot_b_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+  const int block_base0 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x);
+  const int vec_cols = hidden >> 3;  // 640
+  const int part = M * (vec_cols >> 3);  // M * 80 (exact multiple of 16)
+  const int k_lim = topk < 16 ? topk : 16;
+
+  // Stage 0: Zero-copy W4A8 combine (+ opt_addend) -> self_slotA, block-aligned on j!
+  for (int j_base = block_base0; j_base < part; j_base += gstride) {
+    const int j = j_base + tid;
+    if (j < part) {
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const size_t idx = static_cast<size_t>(r) * part + j;
+        const int t = static_cast<int>(idx / vec_cols);
+        const int c = static_cast<int>(idx - static_cast<size_t>(t) * vec_cols);
+        float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int s = 0; s < k_lim; ++s) {
+          const int route = t * topk + s;
+          const int32_t rr = route_rows[route];
+          if (rr >= 0) {
+            const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+            const int64_t e_off =
+                (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(rr)) * hidden;
+            const P ev = reinterpret_cast<const P*>(expert_output + e_off)[c];
+            const float w = route_weights[route];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum[k] += upcast_s(ev.data[k]) * w;
+          }
+        }
+        if (opt_addend != nullptr) {
+          const P bv = reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)[c];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) sum[k] += upcast_s(bv.data[k]);
+        }
+        P v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v.data[k] = downcast_s<nv_bfloat16>(sum[k]);
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_slotA + idx, v);
+        } else {
+          self_slotA[idx] = v;
+        }
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 1: ReduceScatter (100% coalesced, cyclic peer order, ZERO __syncthreads())!
+  const P* peer_A[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int p = (rank + i) & 7;
+    peer_A[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[p]) + byte_off);
+  }
+  const size_t my_off = static_cast<size_t>(rank) * part;
+  for (int j_base = block_base0; j_base < part; j_base += gstride) {
+    const int j = j_base + tid;
+    if (j < part) {
+      const size_t src_idx = my_off + j;
+      float sum[8];
+      const P v0 = (FlushMode >= 3) ? ld_vec128_cv(peer_A[0] + src_idx) : peer_A[0][src_idx];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sum[k] = upcast_s(v0.data[k]);
+#pragma unroll
+      for (int i = 1; i < 8; ++i) {
+        const P vi = (FlushMode >= 3) ? ld_vec128_cv(peer_A[i] + src_idx) : peer_A[i][src_idx];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum[k] += upcast_s(vi.data[k]);
+      }
+      P sv;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) sv.data[k] = downcast_s<nv_bfloat16>(sum[k]);
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slotB + j, sv);
+      } else {
+        self_slotB[j] = sv;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  // Stage 2: Fused AllGather + mHC + Half-Warp Reduction -> atomicAdd(&psq[t], sq)!
+  const P* peer_B[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int owner = (rank + i) & 7;
+    peer_B[i] = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + slot_b_off);
+  }
+  const int lane = tid & 31;
+  for (int j_base = block_base0; j_base < part; j_base += gstride) {
+    const int j = j_base + tid;
+    const bool active = (j < part);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int owner = (rank + i) & 7;
+      float sq = 0.0f;
+      int t = 0;
+      if (active) {
+        const P vraw = (FlushMode >= 3) ? ld_vec128_cv(peer_B[i] + j) : peer_B[i][j];
+        const size_t dst_idx = static_cast<size_t>(owner) * part + j;
+        t = static_cast<int>(dst_idx / vec_cols);
+        const int c = static_cast<int>(dst_idx - static_cast<size_t>(t) * vec_cols);
+        const float* hp = h_post + static_cast<size_t>(t) * 4;
+        const float* hc = h_comb + static_cast<size_t>(t) * 16;
+        const float ap[4] = {
+            do_norm ? h_pre[t * 4 + 0] : 0.0f,
+            do_norm ? h_pre[t * 4 + 1] : 0.0f,
+            do_norm ? h_pre[t * 4 + 2] : 0.0f,
+            do_norm ? h_pre[t * 4 + 3] : 0.0f};
+        const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+        const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+        const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+        const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+        float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          vf[k] = upcast_s(vraw.data[k]);
+          f0[k] = upcast_s(r0.data[k]);
+          f1[k] = upcast_s(r1.data[k]);
+          f2[k] = upcast_s(r2.data[k]);
+          f3[k] = upcast_s(r3.data[k]);
+          acc[k] = 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const float ps = hp[s];
+          const float c0 = hc[0 * 4 + s], c1 = hc[1 * 4 + s], c2 = hc[2 * 4 + s], c3 = hc[3 * 4 + s];
+          const float aps = ap[s];
+          P oraw;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+                c0 * f0[k] + c1 * f1[k] + c2 * f2[k] + c3 * f3[k] + ps * vf[k]);
+            oraw.data[k] = rv;
+            if (do_norm) acc[k] += upcast_s(rv) * aps;
+          }
+          reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+        }
+        if (do_norm) {
+          P pr;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const nv_bfloat16 b = downcast_s<nv_bfloat16>(acc[k]);
+            pr.data[k] = b;
+            const float fv = upcast_s(b);
+            sq += fv * fv;
+          }
+          reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = pr;
+        }
+      }
+      if (do_norm) {
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+        }
+        if (active && (lane & 15) == 0) {
+          atomicAdd(psq + t, sq);
+        }
+      }
+    }
+  }
+}
+
+// Wave 7D-1c: Lightweight self-cleaning 1-PSQ RMSNorm finish kernel (<<<M, 128>>>)!
+__global__ void __launch_bounds__(128, 2)
+    w7d_rmsnorm_finish_1psq_kernel(
+        nv_bfloat16* __restrict__ norm_out,
+        float* __restrict__ psq,
+        const nv_bfloat16* __restrict__ norm_w,
+        int hidden,
+        float eps) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  const int t = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ float s_inv;
+  if (tid == 0) {
+    const float total_sq = psq[t];
+    psq[t] = 0.0f;
+    s_inv = rsqrtf(total_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+  const int vec_cols = hidden >> 3;
+  P* row_out = reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden);
+  const P* w_ptr = reinterpret_cast<const P*>(norm_w);
+  for (int c = tid; c < vec_cols; c += 128) {
+    const P pr = row_out[c];
+    const P wv = w_ptr[c];
+    P ov;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      ov.data[k] = downcast_s<nv_bfloat16>(upcast_s(pr.data[k]) * inv * upcast_s(wv.data[k]));
+    }
+    row_out[c] = ov;
+  }
+}
+
+// Wave 7A-2a: Deadlock-free 1-Block-Per-Row (<<<M, 128>>>) 2-Stage Coalesced Single-Kernel AR+mHC+RMSNorm!
+// Supports M=1..120, hidden=5120, world=8, 4x less MTLink traffic, ZERO cross-block atomics, do_norm=0/1!
+template <int FlushMode>
+__global__ void __launch_bounds__(128, 2)
+    w7a_ar_mhc_2stage_1bpr_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int M,
+        int hidden,
+        int do_norm,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  const size_t slot_b_off = slot_stride_bytes >> 1;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + slot_b_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = static_cast<int>(blockIdx.x);
+  const int vec_cols = hidden >> 3;  // 640
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    const P* src_row = reinterpret_cast<const P*>(raw_input + static_cast<size_t>(t) * hidden);
+    const P* add_row = opt_addend != nullptr
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+#pragma unroll
+    for (int chunk = 0; chunk < 5; ++chunk) {
+      const int c = chunk * 128 + tid;
+      P v = src_row[c];
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v.data[i] = downcast_s<nv_bfloat16>(upcast_s(v.data[i]) + upcast_s(bv.data[i]));
+        }
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slotA + row_vec_base + c, v);
+      } else {
+        self_slotA[row_vec_base + c] = v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  __shared__ P s_rs[8][16];
+  if (t < M) {
+    const int peer = (rank + (tid >> 4)) & 7;
+    const int j = tid & 15;
+    const P* peer_A = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
+#pragma unroll
+    for (int chunk = 0; chunk < 5; ++chunk) {
+      const size_t src_idx = row_vec_base + static_cast<size_t>(chunk * 128) +
+                             static_cast<size_t>(rank) * 16 + j;
+      s_rs[peer][j] = (FlushMode >= 3) ? ld_vec128_cv(peer_A + src_idx) : peer_A[src_idx];
+      __syncthreads();
+      if (tid < 16) {
+        float sum[8];
+        const P v0 = s_rs[0][tid];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] = upcast_s(v0.data[i]);
+#pragma unroll
+        for (int p = 1; p < 8; ++p) {
+          const P vp = s_rs[p][tid];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) sum[i] += upcast_s(vp.data[i]);
+        }
+        P sv;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sv.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+        const size_t dst_b = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + tid;
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_slotB + dst_b, sv);
+        } else {
+          self_slotB[dst_b] = sv;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const int owner = (rank + (tid >> 4)) & 7;
+  const int j = tid & 15;
+  const P* owner_B = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + slot_b_off);
+  const float* hp = h_post + static_cast<size_t>(t) * 4;
+  const float* hc = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f};
+  P pre_reg[5];
+  float sq = 0.0f;
+
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + owner * 16 + j;
+    const size_t b_idx = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + j;
+    const P vraw = (FlushMode >= 3) ? ld_vec128_cv(owner_B + b_idx) : owner_B[b_idx];
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = hp[s];
+      const float c0 = hc[0 * 4 + s], c1 = hc[1 * 4 + s], c2 = hc[2 * 4 + s], c3 = hc[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P pr;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 b = downcast_s<nv_bfloat16>(acc[i]);
+        pr.data[i] = b;
+        const float fv = upcast_s(b);
+        sq += fv * fv;
+      }
+      pre_reg[chunk] = pr;
+    }
+  }
+  if (!do_norm) return;
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[4];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float total_sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    s_inv = rsqrtf(total_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + owner * 16 + j;
+    const P wv = reinterpret_cast<const P*>(norm_w)[c];
+    const P pr = pre_reg[chunk];
+    P ov;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ov.data[i] = downcast_s<nv_bfloat16>(upcast_s(pr.data[i]) * inv * upcast_s(wv.data[i]));
+    }
+    reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+  }
+}
+
+// Wave 7A-2b: Deadlock-free 1-Block-Per-Row (<<<M, 128>>>) 2-Stage Coalesced Single-Kernel W4A8 Combine + AR + mHC + RMSNorm!
+template <int FlushMode>
+__global__ void __launch_bounds__(128, 2)
+    w7a_w4a8_combine_ar_mhc_2stage_1bpr_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int do_norm,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  const size_t slot_b_off = slot_stride_bytes >> 1;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slotA = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+  P* self_slotB = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off + slot_b_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = static_cast<int>(blockIdx.x);
+  const int vec_cols = hidden >> 3;  // 640
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    const P* add_row = opt_addend != nullptr
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+#pragma unroll
+    for (int chunk = 0; chunk < 5; ++chunk) {
+      const int c = chunk * 128 + tid;
+      float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int k = 0; k < n_loc; ++k) {
+        const P ev = reinterpret_cast<const P*>(expert_output + e_off[k])[c];
+        const float w = e_wt[k];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] += upcast_s(ev.data[i]) * w;
+      }
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] += upcast_s(bv.data[i]);
+      }
+      P v;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slotA + row_vec_base + c, v);
+      } else {
+        self_slotA[row_vec_base + c] = v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+
+  __shared__ P s_rs[8][16];
+  if (t < M) {
+    const int peer = (rank + (tid >> 4)) & 7;
+    const int j = tid & 15;
+    const P* peer_A = reinterpret_cast<const P*>(
+        reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
+#pragma unroll
+    for (int chunk = 0; chunk < 5; ++chunk) {
+      const size_t src_idx = row_vec_base + static_cast<size_t>(chunk * 128) +
+                             static_cast<size_t>(rank) * 16 + j;
+      s_rs[peer][j] = (FlushMode >= 3) ? ld_vec128_cv(peer_A + src_idx) : peer_A[src_idx];
+      __syncthreads();
+      if (tid < 16) {
+        float sum[8];
+        const P v0 = s_rs[0][tid];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] = upcast_s(v0.data[i]);
+#pragma unroll
+        for (int p = 1; p < 8; ++p) {
+          const P vp = s_rs[p][tid];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) sum[i] += upcast_s(vp.data[i]);
+        }
+        P sv;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sv.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+        const size_t dst_b = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + tid;
+        if constexpr (FlushMode >= 3) {
+          st_vec128_wt(self_slotB + dst_b, sv);
+        } else {
+          self_slotB[dst_b] = sv;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const int owner = (rank + (tid >> 4)) & 7;
+  const int j = tid & 15;
+  const P* owner_B = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[owner]) + byte_off + slot_b_off);
+  const float* hp = h_post + static_cast<size_t>(t) * 4;
+  const float* hc = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f};
+  P pre_reg[5];
+  float sq = 0.0f;
+
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + owner * 16 + j;
+    const size_t b_idx = static_cast<size_t>(t) * 80 + static_cast<size_t>(chunk) * 16 + j;
+    const P vraw = (FlushMode >= 3) ? ld_vec128_cv(owner_B + b_idx) : owner_B[b_idx];
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float vf[8], f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(vraw.data[i]);
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = hp[s];
+      const float c0 = hc[0 * 4 + s], c1 = hc[1 * 4 + s], c2 = hc[2 * 4 + s], c3 = hc[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P pr;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 b = downcast_s<nv_bfloat16>(acc[i]);
+        pr.data[i] = b;
+        const float fv = upcast_s(b);
+        sq += fv * fv;
+      }
+      pre_reg[chunk] = pr;
+    }
+  }
+  if (!do_norm) return;
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[4];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float total_sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    s_inv = rsqrtf(total_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + owner * 16 + j;
+    const P wv = reinterpret_cast<const P*>(norm_w)[c];
+    const P pr = pre_reg[chunk];
+    P ov;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ov.data[i] = downcast_s<nv_bfloat16>(upcast_s(pr.data[i]) * inv * upcast_s(wv.data[i]));
+    }
+    reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+  }
+}
+
+// Wave 7A-2c: Deadlock-free 1-Block-Per-Row (<<<M, 128>>>) 1-Stage Single-Kernel AR+mHC+RMSNorm!
+// Works at 8MB IPC buffer for ALL M<=96 (960KB <= 1MB), 1 barrier, ZERO atomics!
+template <int FlushMode>
+__global__ void __launch_bounds__(128, 2)
+    w7a_ar_mhc_1stage_1bpr_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ raw_input,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int M,
+        int hidden,
+        int do_norm,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slot = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = static_cast<int>(blockIdx.x);
+  const int vec_cols = hidden >> 3;  // 640
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    const P* src_row = reinterpret_cast<const P*>(raw_input + static_cast<size_t>(t) * hidden);
+    const P* add_row = opt_addend != nullptr
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+#pragma unroll
+    for (int chunk = 0; chunk < 5; ++chunk) {
+      const int c = chunk * 128 + tid;
+      P v = src_row[c];
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v.data[i] = downcast_s<nv_bfloat16>(upcast_s(v.data[i]) + upcast_s(bv.data[i]));
+        }
+      }
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slot + row_vec_base + c, v);
+      } else {
+        self_slot[row_vec_base + c] = v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const float* hp = h_post + static_cast<size_t>(t) * 4;
+  const float* hc = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f};
+  P pre_reg[5];
+  float sq = 0.0f;
+
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + tid;
+    float vf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int p = 0; p < ngpus; ++p) {
+      const int peer = (rank + p) & 7;
+      const P* peer_ptr = reinterpret_cast<const P*>(
+          reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
+      const P pv = (FlushMode >= 3) ? ld_vec128_cv(peer_ptr + row_vec_base + c)
+                                    : peer_ptr[row_vec_base + c];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) vf[i] += upcast_s(pv.data[i]);
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(downcast_s<nv_bfloat16>(vf[i]));
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = hp[s];
+      const float c0 = hc[0 * 4 + s], c1 = hc[1 * 4 + s], c2 = hc[2 * 4 + s], c3 = hc[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P pr;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 b = downcast_s<nv_bfloat16>(acc[i]);
+        pr.data[i] = b;
+        const float fv = upcast_s(b);
+        sq += fv * fv;
+      }
+      pre_reg[chunk] = pr;
+    }
+  }
+  if (!do_norm) return;
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[4];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float total_sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    s_inv = rsqrtf(total_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + tid;
+    const P wv = reinterpret_cast<const P*>(norm_w)[c];
+    const P pr = pre_reg[chunk];
+    P ov;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ov.data[i] = downcast_s<nv_bfloat16>(upcast_s(pr.data[i]) * inv * upcast_s(wv.data[i]));
+    }
+    reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+  }
+}
+
+// Wave 7A-2d: Deadlock-free 1-Block-Per-Row (<<<M, 128>>>) 1-Stage Single-Kernel W4A8 Combine + AR + mHC + RMSNorm!
+template <int FlushMode>
+__global__ void __launch_bounds__(128, 2)
+    w7a_w4a8_combine_ar_mhc_1stage_1bpr_kernel(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const nv_bfloat16* __restrict__ expert_output,
+        const int64_t* __restrict__ expert_ids,
+        const int32_t* __restrict__ route_rows,
+        const float* __restrict__ route_weights,
+        const nv_bfloat16* __restrict__ opt_addend,
+        const nv_bfloat16* __restrict__ residual,
+        const float* __restrict__ h_post,
+        const float* __restrict__ h_comb,
+        const float* __restrict__ h_pre,
+        const nv_bfloat16* __restrict__ norm_w,
+        nv_bfloat16* __restrict__ res1_out,
+        nv_bfloat16* __restrict__ norm_out,
+        int rank,
+        int M,
+        int hidden,
+        int topk,
+        int first_expert,
+        int capacity,
+        int do_norm,
+        float eps,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t slot_id) {
+  using P = typename packed_t<nv_bfloat16>::P;
+  constexpr int ngpus = 8;
+  auto dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  P* self_slot = reinterpret_cast<P*>(
+      reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = static_cast<int>(blockIdx.x);
+  const int vec_cols = hidden >> 3;  // 640
+  const size_t row_vec_base = static_cast<size_t>(t) * vec_cols;
+
+  if (t < M) {
+    int64_t e_off[16];
+    float e_wt[16];
+    int n_loc = 0;
+    const int k_lim = topk < 16 ? topk : 16;
+    for (int s = 0; s < k_lim; ++s) {
+      const int route = t * topk + s;
+      const int32_t r = route_rows[route];
+      if (r >= 0) {
+        const int64_t exp_idx = expert_ids[route] - static_cast<int64_t>(first_expert);
+        e_off[n_loc] = (exp_idx * static_cast<int64_t>(capacity) + static_cast<int64_t>(r)) * hidden;
+        e_wt[n_loc] = route_weights[route];
+        ++n_loc;
+      }
+    }
+    const P* add_row = opt_addend != nullptr
+        ? reinterpret_cast<const P*>(opt_addend + static_cast<size_t>(t) * hidden)
+        : nullptr;
+#pragma unroll
+    for (int chunk = 0; chunk < 5; ++chunk) {
+      const int c = chunk * 128 + tid;
+      float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int k = 0; k < n_loc; ++k) {
+        const P ev = reinterpret_cast<const P*>(expert_output + e_off[k])[c];
+        const float w = e_wt[k];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] += upcast_s(ev.data[i]) * w;
+      }
+      if (add_row != nullptr) {
+        const P bv = add_row[c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] += upcast_s(bv.data[i]);
+      }
+      P v;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v.data[i] = downcast_s<nv_bfloat16>(sum[i]);
+      if constexpr (FlushMode >= 3) {
+        st_vec128_wt(self_slot + row_vec_base + c, v);
+      } else {
+        self_slot[row_vec_base + c] = v;
+      }
+    }
+  }
+
+  barrier_at_start_release<ngpus, FlushMode>(sg, self_sg, rank);
+  if (t >= M) return;
+
+  const float* hp = h_post + static_cast<size_t>(t) * 4;
+  const float* hc = h_comb + static_cast<size_t>(t) * 16;
+  const float ap[4] = {
+      do_norm ? h_pre[t * 4 + 0] : 0.0f,
+      do_norm ? h_pre[t * 4 + 1] : 0.0f,
+      do_norm ? h_pre[t * 4 + 2] : 0.0f,
+      do_norm ? h_pre[t * 4 + 3] : 0.0f};
+  P pre_reg[5];
+  float sq = 0.0f;
+
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + tid;
+    float vf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int p = 0; p < ngpus; ++p) {
+      const int peer = (rank + p) & 7;
+      const P* peer_ptr = reinterpret_cast<const P*>(
+          reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
+      const P pv = (FlushMode >= 3) ? ld_vec128_cv(peer_ptr + row_vec_base + c)
+                                    : peer_ptr[row_vec_base + c];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) vf[i] += upcast_s(pv.data[i]);
+    }
+    const P r0 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 0) * hidden)[c];
+    const P r1 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 1) * hidden)[c];
+    const P r2 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 2) * hidden)[c];
+    const P r3 = reinterpret_cast<const P*>(residual + (static_cast<size_t>(t) * 4 + 3) * hidden)[c];
+    float f0[8], f1[8], f2[8], f3[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vf[i] = upcast_s(downcast_s<nv_bfloat16>(vf[i]));
+      f0[i] = upcast_s(r0.data[i]);
+      f1[i] = upcast_s(r1.data[i]);
+      f2[i] = upcast_s(r2.data[i]);
+      f3[i] = upcast_s(r3.data[i]);
+      acc[i] = 0.0f;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float ps = hp[s];
+      const float c0 = hc[0 * 4 + s], c1 = hc[1 * 4 + s], c2 = hc[2 * 4 + s], c3 = hc[3 * 4 + s];
+      const float aps = ap[s];
+      P oraw;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 rv = downcast_s<nv_bfloat16>(
+            c0 * f0[i] + c1 * f1[i] + c2 * f2[i] + c3 * f3[i] + ps * vf[i]);
+        oraw.data[i] = rv;
+        if (do_norm) acc[i] += upcast_s(rv) * aps;
+      }
+      reinterpret_cast<P*>(res1_out + (static_cast<size_t>(t) * 4 + s) * hidden)[c] = oraw;
+    }
+    if (do_norm) {
+      P pr;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const nv_bfloat16 b = downcast_s<nv_bfloat16>(acc[i]);
+        pr.data[i] = b;
+        const float fv = upcast_s(b);
+        sq += fv * fv;
+      }
+      pre_reg[chunk] = pr;
+    }
+  }
+  if (!do_norm) return;
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  __shared__ float s_w[4];
+  __shared__ float s_inv;
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    const float total_sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    s_inv = rsqrtf(total_sq * (1.0f / static_cast<float>(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+#pragma unroll
+  for (int chunk = 0; chunk < 5; ++chunk) {
+    const int c = chunk * 128 + tid;
+    const P wv = reinterpret_cast<const P*>(norm_w)[c];
+    const P pr = pre_reg[chunk];
+    P ov;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ov.data[i] = downcast_s<nv_bfloat16>(upcast_s(pr.data[i]) * inv * upcast_s(wv.data[i]));
+    }
+    reinterpret_cast<P*>(norm_out + static_cast<size_t>(t) * hidden)[c] = ov;
+  }
+}
+
 // W6H-2b: Single-Kernel 1-Wave (<=60 blocks) 1-Barrier W4A8 Combine + SharedAdd + AR + mHC + In-Register RMSNorm!
 template <int ngpus, int FlushMode, int BlockThreads, int MaxIter, int SelfRegMode = 0, bool LeaderBar = false>
 __global__ void __launch_bounds__(BlockThreads, 1)
@@ -3616,6 +5224,128 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W5R_SINGLE_KERNEL_AR_MHC");
       return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
+    // W7E-1: 4-Way Sub-Split Zero-Spill 60-Block 2-Stage Fused AR + mHC + 1-PSQ RMSNorm!
+    static const int w7e_sub4_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7E_AR_SUB4_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w7e_sub4_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w7e_sub4_min_m && M <= 120 && hidden == 5120 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= (slot_stride_bytes >> 1)) {
+      static const int w7e_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_FLUSH_MODE");
+        if (e && e[0]) return std::atoi(e);
+        const char* e2 = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e2 && e2[0]) ? std::atoi(e2) : 5;
+      }();
+      static const int w7e_blocks_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_BLOCKS");
+        return (e && e[0]) ? std::atoi(e) : 60;
+      }();
+      const int blocks = std::min(kMaxBlocks, std::max(1, w7e_blocks_cfg));
+      const int part = M * 80;
+      float* psq = mhc_psq_ + 2560 + static_cast<size_t>(slot_id & 3u) * 256;
+      const int do_norm_i = do_norm ? 1 : 0;
+      dispatch_flush_mode(w7e_fm, [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        if (part <= blocks * 64) {
+          w7e_ar_mhc_2stage_sub4_kernel<kFM, 64><<<blocks, 256, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, psq, rank_, M, hidden, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        } else {
+          w7e_ar_mhc_2stage_sub4_kernel<kFM, 128><<<blocks, 512, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              res1_out, norm_out, psq, rank_, M, hidden, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        }
+      });
+      if (do_norm) {
+        w7d_rmsnorm_finish_1psq_kernel<<<M, 128, 0, stream>>>(
+            norm_out, psq, norm_w, hidden, eps);
+      }
+      return;
+    }
+    // W7D-1: 1-Wave (60-block) Zero-Copy 2-Stage Fused AR + mHC + 1-PSQ RMSNorm!
+    static const int w7d_60blk_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7D_AR_60BLK_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w7d_60blk_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w7d_60blk_min_m && M <= 120 && hidden == 5120 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= (slot_stride_bytes >> 1)) {
+      static const int w7d_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 5;
+      }();
+      static const int w7d_blocks_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7D_60BLK_BLOCKS");
+        return (e && e[0]) ? std::atoi(e) : 60;
+      }();
+      static const int w7d_threads_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7D_60BLK_THREADS");
+        return (e && e[0]) ? std::atoi(e) : 0;
+      }();
+      const int blocks = std::min(kMaxBlocks, std::max(1, w7d_blocks_cfg));
+      const int part = M * 80;
+      int threads = w7d_threads_cfg;
+      if (threads <= 0) {
+        threads = (part <= blocks * 64) ? 64 : 128;
+      }
+      if (threads != 64 && threads != 128 && threads != 256) {
+        threads = 128;
+      }
+      float* psq = mhc_psq_ + 2560 + static_cast<size_t>(slot_id & 3u) * 256;
+      const int do_norm_i = do_norm ? 1 : 0;
+      dispatch_flush_mode(w7d_fm, [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        w7d_ar_mhc_2stage_60blk_kernel<kFM><<<blocks, threads, 0, stream>>>(
+            ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+            res1_out, norm_out, psq, rank_, M, hidden, do_norm_i,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+      });
+      if (do_norm) {
+        w7d_rmsnorm_finish_1psq_kernel<<<M, 128, 0, stream>>>(
+            norm_out, psq, norm_w, hidden, eps);
+      }
+      return;
+    }
+    static const int w7a_1bpr_mode = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7A_AR_1BPR_MODE");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    static const int w7a_1bpr_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7A_AR_1BPR_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 30;
+    }();
+    if (w7a_1bpr_mode > 0 && world_size_ == 8 && M >= w7a_1bpr_min_m && M <= 120 && hidden == 5120) {
+      static const int w7a_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 5;
+      }();
+      const size_t need_bytes = static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2;
+      const int do_norm_i = do_norm ? 1 : 0;
+      if (w7a_1bpr_mode == 2 && need_bytes <= (slot_stride_bytes >> 1)) {
+        dispatch_flush_mode(w7a_fm, [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          w7a_ar_mhc_2stage_1bpr_kernel<kFM><<<M, 128, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              norm_w, res1_out, norm_out, rank_, M, hidden, do_norm_i, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        });
+        return;
+      }
+      if ((w7a_1bpr_mode == 1 || w7a_1bpr_mode == 2) && need_bytes <= slot_stride_bytes) {
+        dispatch_flush_mode(w7a_fm, [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          w7a_ar_mhc_1stage_1bpr_kernel<kFM><<<M, 128, 0, stream>>>(
+              ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
+              norm_w, res1_out, norm_out, rank_, M, hidden, do_norm_i, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        });
+        return;
+      }
+    }
     static const int w6q_2s1k_min_m = []() {
       const char* e = std::getenv("XLLM_DSV41_W6Q_AR_2STAGE_1K_MIN_M");
       return (e && e[0]) ? std::atoi(e) : 0;
@@ -4138,6 +5868,133 @@ class CustomAllreduce {
       return e == nullptr || !(e[0] == '0' && e[1] == '\0');
     }();
     const bool do_norm = (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
+    // W7E-1: 4-Way Sub-Split Zero-Spill 60-Block 2-Stage Fused W4A8 Combine + AR + mHC!
+    static const int w7e_w4_sub4_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7E_AR_SUB4_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w7e_w4_sub4_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w7e_w4_sub4_min_m && M <= 120 && hidden == 5120 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= (slot_stride_bytes >> 1)) {
+      static const int w7e_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_FLUSH_MODE");
+        if (e && e[0]) return std::atoi(e);
+        const char* e2 = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e2 && e2[0]) ? std::atoi(e2) : 5;
+      }();
+      static const int w7e_blocks_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_BLOCKS");
+        return (e && e[0]) ? std::atoi(e) : 60;
+      }();
+      const int blocks = std::min(kMaxBlocks, std::max(1, w7e_blocks_cfg));
+      const int part = M * 80;
+      float* psq = mhc_psq_ + 2560 + static_cast<size_t>(slot_id & 3u) * 256;
+      const int do_norm_i = do_norm ? 1 : 0;
+      dispatch_flush_mode(w7e_fm, [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        if (part <= blocks * 64) {
+          w7e_w4a8_combine_ar_mhc_2stage_sub4_kernel<kFM, 64><<<blocks, 256, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, psq,
+              rank_, M, hidden, topk, first_expert, capacity, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        } else {
+          w7e_w4a8_combine_ar_mhc_2stage_sub4_kernel<kFM, 128><<<blocks, 512, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, psq,
+              rank_, M, hidden, topk, first_expert, capacity, do_norm_i,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        }
+      });
+      if (do_norm) {
+        w7d_rmsnorm_finish_1psq_kernel<<<M, 128, 0, stream>>>(
+            norm_out, psq, norm_w, hidden, eps);
+      }
+      return;
+    }
+    // W7D-1: 1-Wave (60-block) Zero-Copy 2-Stage Fused W4A8 Combine + AR + mHC + 1-PSQ RMSNorm!
+    static const int w7d_w4_60blk_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7D_AR_60BLK_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    if (w7d_w4_60blk_min_m > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
+        M >= w7d_w4_60blk_min_m && M <= 120 && hidden == 5120 &&
+        static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= (slot_stride_bytes >> 1)) {
+      static const int w7d_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 5;
+      }();
+      static const int w7d_blocks_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7D_60BLK_BLOCKS");
+        return (e && e[0]) ? std::atoi(e) : 60;
+      }();
+      static const int w7d_threads_cfg = []() {
+        const char* e = std::getenv("XLLM_DSV41_W7D_60BLK_THREADS");
+        return (e && e[0]) ? std::atoi(e) : 0;
+      }();
+      const int blocks = std::min(kMaxBlocks, std::max(1, w7d_blocks_cfg));
+      const int part = M * 80;
+      int threads = w7d_threads_cfg;
+      if (threads <= 0) {
+        threads = (part <= blocks * 64) ? 64 : 128;
+      }
+      if (threads != 64 && threads != 128 && threads != 256) {
+        threads = 128;
+      }
+      float* psq = mhc_psq_ + 2560 + static_cast<size_t>(slot_id & 3u) * 256;
+      const int do_norm_i = do_norm ? 1 : 0;
+      dispatch_flush_mode(w7d_fm, [&](auto fm_tag) {
+        constexpr int kFM = decltype(fm_tag)::value;
+        w7d_w4a8_combine_ar_mhc_2stage_60blk_kernel<kFM><<<blocks, threads, 0, stream>>>(
+            ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+            opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, psq,
+            rank_, M, hidden, topk, first_expert, capacity, do_norm_i,
+            base_slot_bytes, slot_stride_bytes, slot_id);
+      });
+      if (do_norm) {
+        w7d_rmsnorm_finish_1psq_kernel<<<M, 128, 0, stream>>>(
+            norm_out, psq, norm_w, hidden, eps);
+      }
+      return;
+    }
+    static const int w7a_w4_1bpr_mode = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7A_AR_1BPR_MODE");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    static const int w7a_w4_1bpr_min_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W7A_AR_1BPR_MIN_M");
+      return (e && e[0]) ? std::atoi(e) : 30;
+    }();
+    if (w7a_w4_1bpr_mode > 0 && world_size_ == 8 && M >= w7a_w4_1bpr_min_m && M <= 120 && hidden == 5120) {
+      static const int w7a_fm = []() {
+        const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
+        return (e && e[0]) ? std::atoi(e) : 5;
+      }();
+      const size_t need_bytes = static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2;
+      const int do_norm_i = do_norm ? 1 : 0;
+      if (w7a_w4_1bpr_mode == 2 && need_bytes <= (slot_stride_bytes >> 1)) {
+        dispatch_flush_mode(w7a_fm, [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          w7a_w4a8_combine_ar_mhc_2stage_1bpr_kernel<kFM><<<M, 128, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+              rank_, M, hidden, topk, first_expert, capacity, do_norm_i, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        });
+        return;
+      }
+      if ((w7a_w4_1bpr_mode == 1 || w7a_w4_1bpr_mode == 2) && need_bytes <= slot_stride_bytes) {
+        dispatch_flush_mode(w7a_fm, [&](auto fm_tag) {
+          constexpr int kFM = decltype(fm_tag)::value;
+          w7a_w4a8_combine_ar_mhc_1stage_1bpr_kernel<kFM><<<M, 128, 0, stream>>>(
+              ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
+              opt_addend, residual, h_post, h_comb, h_pre, norm_w, res1_out, norm_out,
+              rank_, M, hidden, topk, first_expert, capacity, do_norm_i, eps,
+              base_slot_bytes, slot_stride_bytes, slot_id);
+        });
+        return;
+      }
+    }
     static const int w6q_w4_2s1k_min_m = []() {
       const char* e = std::getenv("XLLM_DSV41_W6Q_AR_2STAGE_1K_MIN_M");
       return (e && e[0]) ? std::atoi(e) : 0;

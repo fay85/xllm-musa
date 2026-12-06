@@ -241,14 +241,22 @@ __global__ void __launch_bounds__(256) w5s_dispatch_quant_static_hw_kernel(
     if (threadIdx.x == 0) route_rows[route] = -1;
     return;
   }
+  // W7H_2A_CAP_CLAMP: Memory-safe bounds guard when using tighter cap64 on 384-expert layers.
   if (threadIdx.x == 0) {
     const int32_t row = atomicAdd(counts + local_expert, 1);
-    shared_row = row;
-    route_rows[route] = row;
-    scales[local_expert * capacity + row] = static_scale;
+    if (row >= capacity) {
+      atomicSub(counts + local_expert, 1);
+      shared_row = -1;
+      route_rows[route] = -1;
+    } else {
+      shared_row = row;
+      route_rows[route] = row;
+      scales[local_expert * capacity + row] = static_scale;
+    }
   }
   __syncthreads();
   const int32_t row = shared_row;
+  if (row < 0) return;
   const int32_t token = route / topk;
   const int64_t dst_row = local_expert * capacity + row;
   const float inv_s = 1.0f / static_scale;
@@ -287,6 +295,7 @@ __global__ void __launch_bounds__(256) w5v_dispatch_quant_static_hw_nozero_kerne
   // W5X_NON_DIVERGENT_SYNC
   // Part A: blocks [0, local_experts) write exact counts[b] directly without torch::zeros!
   // W6A: use all 8 warps (256 threads) to cover total_routes <= 256 (C=1,2,4) & local_experts <= 192.
+  // W7H_2B_RESTORE_BRANCHLESS_NOZERO: Fast single-pass ballot for total_routes <= 256 (C=1..4)!
   if (b < local_experts) {
     __shared__ int32_t s_cnt[8];
     const int64_t target_exp = static_cast<int64_t>(first_expert + b);
@@ -756,12 +765,21 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
   // W6T-1: L2-friendly cap=64 for small decode batches (rows<=64, 2x smaller MoE buffers, bit-exact diff=0!)
   static const bool w6t_cap64 =
       util::get_bool_env("XLLM_DSV41_W6T_W4A8_CAP64", false);
-  const bool use_cap64 =
-      w6t_cap64 && !compact && static_scale > 0.0 && rows_per_expert <= 64 &&
+  static const bool w7a_cap96 =
+      util::get_bool_env("XLLM_DSV41_W7A_W4A8_CAP96", false);
+  const bool w4_small_eligible =
+      !compact && static_scale > 0.0 &&
       (local_experts == 48 || local_experts == 16) &&
       (input.size(1) == 5120 || input.size(1) == 2304);
+  static const int64_t w7g_cap64_max_m =
+      util::get_int_env("XLLM_DSV41_W7G_W4A8_CAP64_MAX_M", 64);
+  const int64_t eff_cap64_lim = (local_experts == 48) ? w7g_cap64_max_m : int64_t{64};
+  const bool use_cap64 = w6t_cap64 && w4_small_eligible && rows_per_expert <= eff_cap64_lim;
+  const bool use_cap96 =
+      w7a_cap96 && w4_small_eligible && !use_cap64 && rows_per_expert > 64 && rows_per_expert <= 96;
   const int64_t capacity =
-      use_cap64 ? int64_t{64} : ((rows_per_expert + 127) / 128 * 128);
+      use_cap64 ? int64_t{64}
+                : (use_cap96 ? int64_t{96} : ((rows_per_expert + 127) / 128 * 128));
   torch::Tensor output =
       torch::empty({local_experts, capacity, input.size(1)},
                    input.options().dtype(torch::kFloat8_e4m3fn));

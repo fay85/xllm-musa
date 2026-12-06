@@ -332,6 +332,11 @@ class DeepseekV41AttentionProjection final {
         util::get_int_env("XLLM_DSV41_W5U_WMMA_TP8_ATTN", 0);
     static const int64_t w6i_fp8_mask_p =
         util::get_int_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", 0);
+    static const int64_t w7d_hw_fp8_max_m_qkv =
+        util::get_int_env("XLLM_DSV41_W6M_HW_FP8_MAX_M", 0);
+    static const int64_t w7a_max_m_qkv = w7d_hw_fp8_max_m_qkv > 0
+        ? w7d_hw_fp8_max_m_qkv
+        : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
     static const int64_t w6m_hw_fp8_mask_qkv =
         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
     const bool skinny_fp8 = !use_w5p && use_fp8_gemv && tp8_fp8_ready_ && x.size(0) <= 24;
@@ -340,7 +345,7 @@ class DeepseekV41AttentionProjection final {
         util::get_bool_env("XLLM_DSV41_W6R_HW_FP8_QKVA_SK2", false);
     if ((((w6m_hw_fp8_mask_qkv & 1) != 0) || w6r_qkva_sk2) && !do_qdq && tp8_fp8_ready_ &&
         qkv_a_fp8_.defined() && qkv_a_scale_.defined() &&
-        x.size(0) > 0 && x.size(0) <= 24 && x.scalar_type() == torch::kBFloat16 &&
+        x.size(0) > 0 && x.size(0) <= w7a_max_m_qkv && x.scalar_type() == torch::kBFloat16 &&
         (qkv_a_fp8_.size(0) % 32) == 0 && (qkv_a_fp8_.size(1) % 32) == 0) {
       auto [x_fp8, x_sc] = kernel::musa::v13_w6n_bf16_to_fp8_b32(x);
       qkv = w6r_qkva_sk2
@@ -367,7 +372,7 @@ class DeepseekV41AttentionProjection final {
           util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
       if ((w6m_hw_fp8_mask_p & 2) != 0 && tp8_fp8_ready_ &&
           q_b_tp8_fp8_.defined() && q_b_tp8_scale_.defined() &&
-          x.size(0) > 0 && x.size(0) <= 24 && (head_dim_ % 32) == 0 &&
+          x.size(0) > 0 && x.size(0) <= w7a_max_m_qkv && (head_dim_ % 32) == 0 &&
           (q_b_tp8_fp8_.size(0) % 32) == 0 && (q_b_tp8_fp8_.size(1) % 32) == 0 &&
           (table.size(1) % 32) == 0) {
         auto [qr, kv_out, qr_fp8, qr_sc] = kernel::musa::v13_w6m_rmsnorm_split2_rope_key_qfp8(
@@ -426,12 +431,17 @@ class DeepseekV41AttentionProjection final {
     const bool do_qdq = original_fp8_activation_ && !skip_qdq;
     static const bool fused_decode_rope_out =
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
+    static const int64_t w7d_hw_fp8_max_m_o =
+        util::get_int_env("XLLM_DSV41_W6M_HW_FP8_MAX_M", 0);
+    static const int64_t w7a_max_m_o = w7d_hw_fp8_max_m_o > 0
+        ? w7d_hw_fp8_max_m_o
+        : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
     static const int64_t w6m_hw_fp8_mask_o =
         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
     if ((w6m_hw_fp8_mask_o & 12) == 12 && fused_decode_rope_out && !do_qdq &&
         tp8_fp8_ready_ && wo_a_tp8_fp8_.defined() && wo_a_tp8_scale_.defined() &&
         o_b_tp8_fp8_.defined() && o_b_tp8_scale_.defined() &&
-        attention.size(0) > 0 && attention.size(0) <= 24 &&
+        attention.size(0) > 0 && attention.size(0) <= w7a_max_m_o &&
         table.size(1) <= 64 && (table.size(1) % 32) == 0 && (head_dim_ % 32) == 0 &&
         attention.is_contiguous() && attention.scalar_type() == torch::kBFloat16 &&
         (wo_a_tp8_fp8_.size(0) % 32) == 0 && (wo_a_tp8_fp8_.size(1) % 32) == 0 &&
@@ -523,7 +533,9 @@ class DeepseekV41AttentionProjection final {
     }
     torch::Tensor qr;
     torch::Tensor key;
-    if (packed_qkv_ != nullptr && hidden.size(0) <= 24) {
+    static const int64_t w7a_max_m_pq =
+        util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24;
+    if (packed_qkv_ != nullptr && hidden.size(0) <= w7a_max_m_pq) {
       const torch::Tensor packed = packed_qkv_->forward(hidden).contiguous();
       std::tie(qr, key) = kernel::musa::v13_rmsnorm_split2(
           packed, weights_[1], weights_[4], weights_[0].size(0), epsilon_);

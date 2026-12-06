@@ -832,6 +832,270 @@ class DeepseekV41Attention final {
     return projection_.project_output(attended, local_positions, rope_table);
   }
 
+  // W7B_P2_ATTN_PACKED_PREFILL: Packed multi-request early SP8 & late TP8 prefill!
+  void publish_packed_partitioned_compressor_local(
+      const torch::Tensor& local_hidden,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      const std::vector<int64_t>& q_starts,
+      const std::vector<int64_t>& q_lens,
+      const std::vector<int64_t>& kv_lens,
+      std::vector<DeepseekV41AttentionRuntime>& shared,
+      ProcessGroup& group,
+      int64_t valid_total) {
+    const DeepseekV41ProfileRange range(
+        "V41/Attention/packed_compressor_partitioned_publish");
+    CHECK(indexer_ != nullptr);
+    auto compressor = make_compressor(cache);
+    const int64_t world = group.world_size();
+    const int64_t count = local_hidden.size(0);
+    const int64_t total = count * world;
+    const int64_t channels = weights_.compressor_kv.size(0);
+    const bool paired = config_.ratio == 2;
+    const int64_t width = channels * (paired ? 2 : 1);
+    torch::Tensor local;
+    {
+      static const bool w6j_pf_bf16_comp =
+          util::get_bool_env("XLLM_DSV41_W6J_BF16_F32_COMPRESSOR", true);
+      if (!paired) {
+        local = torch::linear(local_hidden, weights_.compressor_kv);
+      } else if (w6j_pf_bf16_comp && compressor_kv_gate_bf16_.defined() &&
+                 local_hidden.scalar_type() == torch::kBFloat16) {
+        {
+          kernel::musa::TvmffiStreamGuard stream_guard(local_hidden.device());
+          local = kernel::musa::deepseek_v4_gate_bf16_fp32(
+              local_hidden, compressor_kv_gate_bf16_, std::nullopt);
+        }
+        if (!local.defined()) {
+          local = torch::linear(local_hidden.to(torch::kFloat32),
+                                compressor_kv_gate_weight_);
+        }
+      } else if (compressor_kv_gate_weight_.defined()) {
+        local = torch::linear(local_hidden.to(torch::kFloat32),
+                              compressor_kv_gate_weight_);
+      } else {
+        auto [values, scores] = compressor.project_prefill(local_hidden);
+        local = torch::cat({values, scores}, 1);
+      }
+    }
+    CHECK_EQ(local.sizes(), torch::IntArrayRef({count, width}));
+    torch::Tensor projected;
+    {
+      torch::Tensor loc_c = local.contiguous();
+      projected = group.allgather_base_sync(loc_c).reshape({total, width});
+      if (valid_total < total) {
+        projected = projected.narrow(0, 0, valid_total);
+      }
+    }
+    const size_t num_reqs = q_lens.size();
+    for (size_t r = 0; r < num_reqs; ++r) {
+      const torch::Tensor p_r = projected.narrow(0, q_starts[r], q_lens[r]);
+      const torch::Tensor values_r = p_r.narrow(1, 0, channels).contiguous();
+      const torch::Tensor scores_r =
+          paired ? p_r.narrow(1, channels, channels).contiguous()
+                 : torch::Tensor{};
+      const int64_t start_pos_r = kv_lens[r] - q_lens[r];
+      const torch::Tensor swa_r = swa_table.narrow(0, static_cast<int64_t>(r), 1);
+      const torch::Tensor key_r = key_table.narrow(0, static_cast<int64_t>(r), 1);
+      const torch::Tensor idx_r = index_table.narrow(0, static_cast<int64_t>(r), 1);
+      auto [latent, starts] = compressor.forward_projected_only(
+          values_r, scores_r, start_pos_r, swa_r);
+      publish_compressed(latent, starts, rope_table, cache, key_r, idx_r, shared[r]);
+    }
+  }
+
+  torch::Tensor forward_packed_prefill_partitioned_local(
+      const torch::Tensor& local_hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      const std::vector<int64_t>& q_starts,
+      const std::vector<int64_t>& q_lens,
+      const std::vector<int64_t>& kv_lens,
+      std::vector<DeepseekV41AttentionRuntime>& shared,
+      int64_t rank,
+      int64_t world,
+      ProcessGroup* context_group,
+      int64_t valid_total) {
+    const DeepseekV41ProfileRange range("V41/Attention/packed_prefill_early");
+    CHECK(context_group != nullptr);
+    const int64_t count = local_hidden.size(0);
+    const int64_t total = count * world;
+    CHECK_LE(valid_total, total);
+    CHECK_EQ(positions.numel(), total);
+    const int64_t offset = rank * count;
+    const torch::Tensor local_positions = positions.narrow(0, offset, count);
+    torch::Tensor query;
+    torch::Tensor qr;
+    torch::Tensor unused_kv;
+    if (config_.prefill_query_only) {
+      std::tie(query, qr) =
+          projection_.prepare_query(local_hidden, local_positions, rope_table);
+    } else {
+      std::tie(query, unused_kv, qr) =
+          projection_.prepare(local_hidden, local_positions, rope_table);
+    }
+    torch::Tensor full_kv = prepare_partitioned_context_kv_local(
+        local_hidden, local_positions, rope_table, unused_kv, *context_group);
+    if (valid_total < total) {
+      full_kv = full_kv.narrow(0, 0, valid_total);
+    }
+    if (config_.mode == DeepseekV41AttentionMode::FULL) {
+      publish_packed_partitioned_compressor_local(local_hidden,
+                                                  rope_table,
+                                                  cache,
+                                                  swa_table,
+                                                  key_table,
+                                                  index_table,
+                                                  q_starts,
+                                                  q_lens,
+                                                  kv_lens,
+                                                  shared,
+                                                  *context_group,
+                                                  valid_total);
+    }
+    torch::Tensor attended = torch::zeros_like(query);
+    const size_t num_reqs = q_lens.size();
+    for (size_t r = 0; r < num_reqs; ++r) {
+      const int64_t qs = q_starts[r];
+      const int64_t ql = q_lens[r];
+      const int64_t qe = qs + ql;
+      const int64_t lo = std::max(offset, qs);
+      const int64_t hi = std::min(offset + count, qe);
+      const torch::Tensor kv_r = full_kv.narrow(0, qs, ql);
+      const torch::Tensor swa_r = swa_table.narrow(0, static_cast<int64_t>(r), 1);
+      if (lo < hi) {
+        const int64_t loc_off = lo - offset;
+        const int64_t n_r = hi - lo;
+        const int64_t req_q_off = lo - qs;
+        const torch::Tensor key_r =
+            key_table.defined() ? key_table.narrow(0, static_cast<int64_t>(r), 1)
+                                : torch::Tensor{};
+        const torch::Tensor idx_r =
+            index_table.defined()
+                ? index_table.narrow(0, static_cast<int64_t>(r), 1)
+                : torch::Tensor{};
+        const torch::Tensor att_r = attend_prepared(
+            local_hidden.narrow(0, loc_off, n_r),
+            local_positions.narrow(0, loc_off, n_r),
+            rope_table,
+            cache,
+            swa_r,
+            key_r,
+            idx_r,
+            kv_lens[r],
+            shared[r],
+            query.narrow(0, loc_off, n_r),
+            kv_r,
+            qr.narrow(0, loc_off, n_r),
+            req_q_off);
+        attended.narrow(0, loc_off, n_r).copy_(att_r);
+      } else {
+        DeepseekV41PagedAttention(cache.swa,
+                                  config_.window,
+                                  config_.scale,
+                                  config_.sparse_library_path,
+                                  /*single_token_scatter=*/true,
+                                  config_.decode_fused_swa_read,
+                                  config_.verify_fused_swa_read,
+                                  config_.prefill_fused_swa_commit,
+                                  config_.prefill_wide_swa_commit)
+            .commit_only(kv_r, swa_r, kv_lens[r] - ql);
+      }
+    }
+    return projection_.project_output(attended, local_positions, rope_table);
+  }
+
+  torch::Tensor forward_packed_prefill_late(
+      const torch::Tensor& hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& rope_table,
+      const DeepseekV41AttentionCache& cache,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& key_table,
+      const torch::Tensor& index_table,
+      const std::vector<int64_t>& t_starts,
+      const std::vector<int64_t>& t_lens,
+      const std::vector<int64_t>& kv_lens,
+      std::vector<DeepseekV41AttentionRuntime>& shared) {
+    const DeepseekV41ProfileRange range("V41/Attention/packed_prefill_late");
+    const size_t num_reqs = t_lens.size();
+    if (decode_h8_enabled_) {
+      auto [query, current_kv, qr] =
+          projection_.prepare_tp8_decode(hidden, positions, rope_table);
+      torch::Tensor attended = torch::empty_like(query);
+      for (size_t r = 0; r < num_reqs; ++r) {
+        const int64_t ts = t_starts[r];
+        const int64_t tl = t_lens[r];
+        const torch::Tensor swa_r =
+            swa_table.narrow(0, static_cast<int64_t>(r), 1);
+        const torch::Tensor key_r =
+            key_table.defined() ? key_table.narrow(0, static_cast<int64_t>(r), 1)
+                                : torch::Tensor{};
+        const torch::Tensor idx_r =
+            index_table.defined()
+                ? index_table.narrow(0, static_cast<int64_t>(r), 1)
+                : torch::Tensor{};
+        attended.narrow(0, ts, tl).copy_(attend_prepared(
+            hidden.narrow(0, ts, tl),
+            positions.narrow(0, ts, tl),
+            rope_table,
+            cache,
+            swa_r,
+            key_r,
+            idx_r,
+            kv_lens[r],
+            shared[r],
+            query.narrow(0, ts, tl),
+            current_kv.narrow(0, ts, tl),
+            qr.narrow(0, ts, tl),
+            /*prefill_query_offset=*/-1,
+            {},
+            {},
+            {},
+            {},
+            /*use_tp8_h8=*/true));
+      }
+      torch::Tensor partial =
+          projection_.project_output_tp8_decode(attended, positions, rope_table);
+      if (auto reduced = musa_allreduce_tp_custom(decode_tp_group_, partial)) {
+        return std::move(reduced.value());
+      }
+      decode_tp_group_->allreduce(partial);
+      return partial;
+    }
+    auto [query, current_kv, qr] =
+        projection_.prepare(hidden, positions, rope_table, /*static_verify=*/false);
+    torch::Tensor attended = torch::empty_like(query);
+    for (size_t r = 0; r < num_reqs; ++r) {
+      const int64_t ts = t_starts[r];
+      const int64_t tl = t_lens[r];
+      attended.narrow(0, ts, tl).copy_(attend_prepared(
+          hidden.narrow(0, ts, tl),
+          positions.narrow(0, ts, tl),
+          rope_table,
+          cache,
+          swa_table.narrow(0, static_cast<int64_t>(r), 1),
+          key_table.defined() ? key_table.narrow(0, static_cast<int64_t>(r), 1)
+                              : torch::Tensor{},
+          index_table.defined()
+              ? index_table.narrow(0, static_cast<int64_t>(r), 1)
+              : torch::Tensor{},
+          kv_lens[r],
+          shared[r],
+          query.narrow(0, ts, tl),
+          current_kv.narrow(0, ts, tl),
+          qr.narrow(0, ts, tl)));
+    }
+    return projection_.project_output(attended, positions, rope_table);
+  }
+
   // Query-only Prefill partition: each rank retains complete scheduler-owned
   // KV/compressor state but evaluates a disjoint query slice with H64 weights.
   // The decoder gathers completed output rows before mHC and MoE. This is not
@@ -1336,8 +1600,11 @@ class DeepseekV41Attention final {
         util::get_bool_env("XLLM_V41_L2_ATTN_PROF", false);
     static bool l2_prof_done = false;
     bool do_l2_prof = false;
+    // W7C_4_L2_PROF_B
+    static const int64_t l2_prof_b =
+        util::get_int_env("XLLM_V41_SUBOP_PROF_B", 4);
     if (l2_prof_en && !l2_prof_done && config_.layer == 2 &&
-        hidden.size(0) == 24 && num_reqs == 4 &&
+        num_reqs == l2_prof_b &&
         runtime[0].decode_capacity > 4096) {
       musaStreamCaptureStatus st_cap = musaStreamCaptureStatusNone;
       musaStreamIsCapturing(
@@ -1485,11 +1752,22 @@ class DeepseekV41Attention final {
               tp_group != nullptr && tp_group->world_size() > 1) {
             const int64_t world = tp_group->world_size();
             const int64_t rank = tp_group->rank();
-            if (tp_shard_idx_pre && num_reqs >= world && (num_reqs % world == 0)) {
-              const int64_t lreqs = num_reqs / world;
-              pre_idx_tok0 = rank * lreqs * per_req_q;
-              pre_idx_local_toks = lreqs * per_req_q;
-              pre_idx_is_local = true;
+            // W7B_D1_PRE_IDX_SHARD: general B>=world sharding (B=8,12,16,...)
+            static const bool w7b_paged_idx_b8_pre =
+                util::get_bool_env("XLLM_DSV41_W7B_PAGED_IDX_B8", false);
+            if (tp_shard_idx_pre && num_reqs >= world &&
+                ((num_reqs % world == 0) || w7b_paged_idx_b8_pre)) {
+              const int64_t lreqs = (num_reqs + world - 1) / world;
+              const int64_t r0 = rank * lreqs;
+              if (r0 + lreqs <= num_reqs) {
+                pre_idx_tok0 = r0 * per_req_q;
+                pre_idx_local_toks = lreqs * per_req_q;
+                pre_idx_is_local = true;
+              } else if (r0 >= num_reqs) {
+                pre_idx_tok0 = 0;
+                pre_idx_local_toks = lreqs * per_req_q;
+                pre_idx_is_local = true;
+              }
             } else if (tp_shard_all_pre && world == 8 && per_req_q == 6 && num_reqs == 4) {
               pre_idx_tok0 = (rank / 2) * 6 + (rank % 2) * 3;
               pre_idx_local_toks = 3;
@@ -1773,11 +2051,14 @@ class DeepseekV41Attention final {
               util::get_bool_env("XLLM_DSV41_W6_LOCAL_INDEX_MATERIALIZE", true);
           static const bool lazy_dyn_vis_bd =
               util::get_bool_env("XLLM_DSV41_W5V_LAZY_DYN_VIS", true);
+          // W7B_D1_USE_PAGED_WMMA_B8: paged cand-skip WMMA indexer + general B>=8 sharding
+          static const bool w7b_paged_idx_b8 =
+              util::get_bool_env("XLLM_DSV41_W7B_PAGED_IDX_B8", false);
           const bool do_tp_shard_req =
               !all_fit_pre && tp_shard_idx && tp_group != nullptr &&
               tp_group->world_size() > 1 &&
               num_reqs >= tp_group->world_size() &&
-              (num_reqs % tp_group->world_size() == 0);
+              ((num_reqs % tp_group->world_size() == 0) || w7b_paged_idx_b8);
           const bool do_tp_shard_q4 =
               !all_fit_pre && !do_tp_shard_req && tp_shard_all && tp_group != nullptr &&
               tp_group->world_size() == 8 && num_reqs == 4 && per_req_q == 6;
@@ -1790,7 +2071,9 @@ class DeepseekV41Attention final {
           static const bool w6f_paged_wmma_bd =
               util::get_bool_env("XLLM_DSV41_W6F_PAGED_WMMA_INDEXER_BATCHED", true);
           const bool use_paged_wmma_idx =
-              w6f_paged_wmma_bd && (do_tp_shard_q4 || do_tp_shard_q3 || do_tp_shard_q2) &&
+              w6f_paged_wmma_bd &&
+              (do_tp_shard_q4 || do_tp_shard_q3 || do_tp_shard_q2 ||
+               (w7b_paged_idx_b8 && do_tp_shard_req)) &&
               indexer_ != nullptr && runtime[0].index.defined() &&
               runtime[0].index.scalar_type() == torch::kBFloat16 &&
               runtime[0].index.size(2) == 128;
@@ -1814,9 +2097,12 @@ class DeepseekV41Attention final {
               } else if (do_tp_shard_q2) {
                 need_idx_row = (row == tp_group->rank() / 4);
               } else if (do_tp_shard_req) {
-                const int64_t lreqs = num_reqs / tp_group->world_size();
+                // W7B_D1_NEED_IDX_ROW
+                const int64_t lreqs =
+                    (num_reqs + tp_group->world_size() - 1) / tp_group->world_size();
                 const int64_t r0 = tp_group->rank() * lreqs;
-                need_idx_row = (row >= r0 && row < r0 + lreqs);
+                need_idx_row = (r0 >= num_reqs) ? (row < lreqs)
+                                                : (row >= r0 && row < std::min(r0 + lreqs, num_reqs));
               }
             }
             if (!rt.key_read.has_value()) {
@@ -1881,57 +2167,137 @@ class DeepseekV41Attention final {
               }
             } else {
               if (do_tp_shard_req) {
+                // W7B_D1_SHARD_REQ_BODY: paged cand-skip WMMA + general B>=8 sharding
                 const int64_t world = tp_group->world_size();
                 const int64_t rank = tp_group->rank();
-                const int64_t local_reqs = num_reqs / world;
+                const int64_t local_reqs = (num_reqs + world - 1) / world;
                 const int64_t r0 = rank * local_reqs;
-                const int64_t tok0 = r0 * per_req_q;
                 const int64_t local_toks = local_reqs * per_req_q;
-                std::vector<torch::Tensor> local_views(
-                    index_views.begin() + r0,
-                    index_views.begin() + r0 + local_reqs);
-                const torch::Tensor local_q =
-                    pre_idx_is_local ? pre_index_query
-                                     : pre_index_query.narrow(0, tok0, local_toks);
-                const torch::Tensor local_w =
-                    pre_idx_is_local ? pre_head_weights
-                                     : pre_head_weights.narrow(0, tok0, local_toks);
-                const torch::Tensor local_pos =
-                    positions.narrow(0, tok0, local_toks);
-                const torch::Tensor local_vis =
-                    visible_all.narrow(0, tok0, local_toks);
-                const torch::Tensor local_scores = indexer_->score_batched(
-                    local_q, local_views, local_w, local_pos, committed, config_.ratio);
-                if (config_.layer == config_.candidate_source) {
+                const bool exact_slice = (r0 + local_reqs <= num_reqs);
+                const bool idle_rank = (r0 >= num_reqs);
+                auto req_at = [&](int64_t lr) -> int64_t {
+                  return (r0 + lr < num_reqs) ? (r0 + lr) : (lr % num_reqs);
+                };
+                torch::Tensor local_q, local_w, local_pos, local_vis;
+                if (exact_slice) {
+                  const int64_t tok0 = r0 * per_req_q;
+                  local_q = pre_idx_is_local ? pre_index_query
+                                             : pre_index_query.narrow(0, tok0, local_toks);
+                  local_w = pre_idx_is_local ? pre_head_weights
+                                             : pre_head_weights.narrow(0, tok0, local_toks);
+                  local_pos = positions.narrow(0, tok0, local_toks);
+                  local_vis = visible_all.narrow(0, tok0, local_toks);
+                } else if (idle_rank) {
+                  local_q = pre_idx_is_local ? pre_index_query
+                                             : pre_index_query.narrow(0, 0, local_toks);
+                  local_w = pre_idx_is_local ? pre_head_weights
+                                             : pre_head_weights.narrow(0, 0, local_toks);
+                  local_pos = positions.narrow(0, 0, local_toks);
+                  local_vis = visible_all.narrow(0, 0, local_toks);
+                } else {
+                  std::vector<torch::Tensor> qs, ws, ps, vs;
+                  for (int64_t lr = 0; lr < local_reqs; ++lr) {
+                    const int64_t rid = req_at(lr);
+                    qs.push_back(pre_index_query.narrow(0, rid * per_req_q, per_req_q));
+                    ws.push_back(pre_head_weights.narrow(0, rid * per_req_q, per_req_q));
+                    ps.push_back(positions.narrow(0, rid * per_req_q, per_req_q));
+                    vs.push_back(visible_all.narrow(0, rid * per_req_q, per_req_q));
+                  }
+                  local_q = torch::cat(qs, 0);
+                  local_w = torch::cat(ws, 0);
+                  local_pos = torch::cat(ps, 0);
+                  local_vis = torch::cat(vs, 0);
+                }
+                static const bool w7b_skip_cand =
+                    util::get_bool_env("XLLM_DSV41_W5V_SKIP_ALLFIT_CANDIDATES", true);
+                const bool cand_all_fit_req =
+                    w7b_skip_cand &&
+                    ((committed + config_.candidate_block_size - 1) /
+                         config_.candidate_block_size <=
+                     config_.candidate_blocks);
+                std::optional<torch::Tensor> pool;
+                if (!cand_all_fit_req && config_.layer > config_.candidate_source &&
+                    config_.candidate_source >= 0) {
+                  if (local_reqs == 1) {
+                    const int64_t rid = req_at(0);
+                    CHECK_EQ(runtime[rid].candidates_layer, config_.candidate_source);
+                    CHECK(runtime[rid].candidates.has_value());
+                    pool = runtime[rid].candidates;
+                  } else {
+                    std::vector<torch::Tensor> cands;
+                    cands.reserve(local_reqs);
+                    for (int64_t lr = 0; lr < local_reqs; ++lr) {
+                      const int64_t rid = req_at(lr);
+                      CHECK_EQ(runtime[rid].candidates_layer, config_.candidate_source);
+                      CHECK(runtime[rid].candidates.has_value());
+                      cands.push_back(*runtime[rid].candidates);
+                    }
+                    pool = torch::cat(cands, 0);
+                  }
+                }
+                torch::Tensor local_scores;
+                if (use_paged_wmma_idx) {
+                  if (local_reqs == 1) {
+                    const int64_t rid = req_at(0);
+                    const torch::Tensor cand_t = pool.has_value() ? *pool : torch::Tensor{};
+                    local_scores = kernel::musa::v13_w6m_indexer_score_paged_cand_bf16(
+                        local_q, runtime[rid].index, runtime[rid].index_table,
+                        local_w, local_pos, committed, config_.ratio, cand_t);
+                  } else {
+                    local_scores = torch::empty(
+                        {local_toks, committed},
+                        local_q.options().dtype(torch::kFloat32));
+                    for (int64_t lr = 0; lr < local_reqs; ++lr) {
+                      const int64_t rid = req_at(lr);
+                      const torch::Tensor cand_t =
+                          (!cand_all_fit_req && config_.layer > config_.candidate_source &&
+                           config_.candidate_source >= 0 && runtime[rid].candidates.has_value())
+                              ? *runtime[rid].candidates
+                              : torch::Tensor{};
+                      // W7H_4D_ZERO_COPY_IDX_SCORE: Direct write into local_scores slice (no temp alloc/copy).
+                      (void)kernel::musa::v13_w6m_indexer_score_paged_cand_bf16(
+                          local_q.narrow(0, lr * per_req_q, per_req_q),
+                          runtime[rid].index, runtime[rid].index_table,
+                          local_w.narrow(0, lr * per_req_q, per_req_q),
+                          local_pos.narrow(0, lr * per_req_q, per_req_q),
+                          committed, config_.ratio, cand_t,
+                          local_scores.narrow(0, lr * per_req_q, per_req_q));
+                    }
+                  }
+                  LOG_FIRST_N(INFO, 4) << "V41_W7B_PAGED_WMMA_IDX_B8 layer=" << config_.layer
+                                       << " num_reqs=" << num_reqs
+                                       << " local_reqs=" << local_reqs
+                                       << " committed=" << committed
+                                       << " cand_skip=" << (pool.has_value() ? 1 : 0);
+                } else {
+                  std::vector<torch::Tensor> local_views;
+                  local_views.reserve(local_reqs);
+                  for (int64_t lr = 0; lr < local_reqs; ++lr) {
+                    local_views.push_back(index_views[req_at(lr)]);
+                  }
+                  local_scores = indexer_->score_batched(
+                      local_q, local_views, local_w, local_pos, committed, config_.ratio);
+                }
+                l2_mark(l2_e3);
+                if (!cand_all_fit_req && config_.layer == config_.candidate_source) {
                   const torch::Tensor cands_out = indexer_->candidates(
                       local_scores,
                       local_vis,
                       config_.candidate_blocks,
                       config_.candidate_block_size);
                   for (int64_t lr = 0; lr < local_reqs; ++lr) {
-                    runtime[r0 + lr].candidates =
+                    const int64_t rid = req_at(lr);
+                    runtime[rid].candidates =
                         cands_out.narrow(0, lr * per_req_q, per_req_q);
-                    runtime[r0 + lr].candidates_layer = config_.layer;
+                    runtime[rid].candidates_layer = config_.layer;
                   }
                 }
-                std::optional<torch::Tensor> pool;
-                if (config_.layer > config_.candidate_source &&
-                    config_.candidate_source >= 0) {
-                  std::vector<torch::Tensor> cands;
-                  cands.reserve(local_reqs);
-                  for (int64_t lr = 0; lr < local_reqs; ++lr) {
-                    CHECK_EQ(runtime[r0 + lr].candidates_layer,
-                             config_.candidate_source);
-                    CHECK(runtime[r0 + lr].candidates.has_value());
-                    cands.push_back(*runtime[r0 + lr].candidates);
-                  }
-                  pool = torch::cat(cands, 0);
-                }
-                // Wave 5C-AUDIT2: Keep unpadded topk width (e.g. 128 on cap=512 -> stride 384 vs 640!)
+                l2_mark(l2_e4);
                 static const bool short_unpad_b =
                     util::get_bool_env("XLLM_DSV41_SHORT_UNPAD_TOPK", true);
                 torch::Tensor local_topk = indexer_->select(
                     local_scores, local_vis, config_.index_topk, pool);
+                l2_mark(l2_e5);
                 const int64_t pad = config_.index_topk - local_topk.size(1);
                 CHECK_GE(pad, 0);
                 if (pad > 0 && (!short_unpad_b || (local_topk.size(1) % 4 != 0))) {
@@ -1942,13 +2308,17 @@ class DeepseekV41Attention final {
                 }
                 const int64_t k_cols = local_topk.size(1);
                 torch::Tensor lt_c = local_topk.contiguous();
+                torch::Tensor ag_topk;
                 if (auto cag = musa_allgather_custom(tp_group, lt_c)) {
-                  batched_topk = cag->reshape({num_reqs * per_req_q, k_cols});
+                  ag_topk = cag->reshape({world * local_toks, k_cols});
                 } else {
-                  batched_topk =
+                  ag_topk =
                       tp_group->allgather_base_sync(lt_c)
-                          .reshape({num_reqs * per_req_q, k_cols});
+                          .reshape({world * local_toks, k_cols});
                 }
+                batched_topk = (world * local_reqs == num_reqs)
+                                   ? std::move(ag_topk)
+                                   : ag_topk.narrow(0, 0, num_reqs * per_req_q).contiguous();
               } else if (do_tp_shard_q4) {
                 // Wave 5C-OPT3 + W6E-3: C=4 (24 queries) across TP8 -> 3 queries/GPU + skip all-fit candidates!
                 const int64_t rank = tp_group->rank();

@@ -165,7 +165,9 @@ class DeepseekV41HyperConnection final {
 
   bool can_fused_decode_mhc(int64_t rows) const {
     static const bool enabled = util::get_bool_env("XLLM_DSV41_DECODE_MHC_FAST_FUSE", true);
-    return enabled && !mate_prenorm_directory_.empty() && rows > 0 && rows <= 128;
+    static const int64_t w7f_pf_mhc_max_r =
+        util::get_bool_env("XLLM_DSV41_PREFILL_MHC_FAST_FUSE", false) ? 1024 : 128;
+    return enabled && !mate_prenorm_directory_.empty() && rows > 0 && rows <= w7f_pf_mhc_max_r;
   }
 
   // Wave 5F-5: Accessors for 1-kernel fused post+pre+norm+meta+Sinkhorn!

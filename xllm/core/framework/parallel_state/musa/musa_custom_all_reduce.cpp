@@ -1160,7 +1160,7 @@ MusaCustomAllReduce::w4a8_combine_ar_mhc(
   }
   const int64_t M = expert_ids.size(0);
   const int64_t hidden = expert_output.size(2);
-  const int64_t slot_limit = std::min(int64_t{1048576}, max_size_bytes_ / 8);
+  const int64_t slot_limit = std::min(int64_t{2097152}, max_size_bytes_ / 8);
   if (M <= 0 || hidden % 8 != 0 || M * hidden * 2 > slot_limit ||
       expert_output.scalar_type() != torch::kBFloat16 ||
       expert_ids.size(1) > 16) {

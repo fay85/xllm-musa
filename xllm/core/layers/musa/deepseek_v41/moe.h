@@ -657,10 +657,16 @@ class DeepseekV41Moe final {
         util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
     static const bool w6g_ov_fused_w4a8 =
         util::get_bool_env("XLLM_DSV41_W6G_OVERLAP_FUSED_W4A8", true);
+    static const int64_t w7f_moe_ar_mhc_max_m = []() {
+      const int64_t w4 = util::get_int_env("XLLM_DSV41_DECODE_W4A8_AR_MHC_FUSED_MAX_M", 0);
+      return w4 > 0 ? w4 : util::get_int_env("XLLM_DSV41_DECODE_AR_MHC_FUSED_MAX_M", 0);
+    }();
+    const int64_t eff_w4_ar_max_m =
+        w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(96, w7f_moe_ar_mhc_max_m) : 96;
     if (fused_w4a8_ar_mhc && fused_ar_mhc_top && fused_mhc != nullptr &&
         fused_mhc->residual != nullptr && use_direct_bf16_decode &&
         w4a8_ != nullptr && (!shared_local.defined() || w6g_ov_fused_w4a8) &&
-        input.size(0) <= 96) {
+        input.size(0) <= eff_w4_ar_max_m) {
       auto [down_raw, route_rows_raw, first_exp] = w4a8_->forward_raw(input, indices);
       torch::Tensor shared_out;
       if (shared_local.defined()) {
@@ -815,11 +821,13 @@ class DeepseekV41Moe final {
         }
         static const bool fused_ar_mhc =
             util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
+        const int64_t eff_ep_ar_max_m =
+            w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(96, w7f_moe_ar_mhc_max_m) : 96;
         if (fused_ar_mhc && fused_mhc != nullptr && fused_mhc->residual != nullptr &&
             use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16 &&
             shared_out.scalar_type() == torch::kBFloat16 &&
             ep_group_ != nullptr && ep_group_->world_size() > 1 &&
-            config_.decode_ep_custom_allreduce && input.size(0) <= 96) {
+            config_.decode_ep_custom_allreduce && input.size(0) <= eff_ep_ar_max_m) {
           if (fused_mhc->before_ar_join) {
             fused_mhc->before_ar_join();
           }

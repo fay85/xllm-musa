@@ -161,9 +161,11 @@ class DeepseekV41DraftModel final {
                          const torch::Tensor& sl_in,
                          const std::vector<torch::Tensor>& caches_in) {
       torch::Tensor proj_raw;
+      const int64_t w7a_wctx_max =
+          util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 64;
       if (w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
           attention_group_ != nullptr && attention_group_->world_size() == 8 &&
-          cap_in.scalar_type() == torch::kBFloat16 && cap_in.size(0) <= 64) {
+          cap_in.scalar_type() == torch::kBFloat16 && cap_in.size(0) <= w7a_wctx_max) {
         const int64_t k_loc = main_proj_shard_bf16_.size(1);
         const torch::Tensor cap_loc =
             (cap_in.size(1) == k_loc && cap_in.is_contiguous())
@@ -171,7 +173,7 @@ class DeepseekV41DraftModel final {
                 : cap_in.narrow(1, attention_group_->rank() * k_loc, k_loc).contiguous();
         static const bool w5u_wctx_wmma =
             util::get_bool_env("XLLM_DSV41_W5U_WMMA_WCTX_PROJ", false);
-        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= 24 &&
+        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 24) &&
                               (main_proj_shard_bf16_.size(0) % 16) == 0 &&
                               (main_proj_shard_bf16_.size(1) % 32) == 0)
             ? kernel::musa::v13_w5u_wmma_bf16_gemm(cap_loc, main_proj_shard_bf16_, 0).contiguous()
@@ -227,7 +229,11 @@ class DeepseekV41DraftModel final {
         !kernel::musa::is_stream_capturing()) {
       const int64_t bucket_rows =
           wctx_bucket_pad
-              ? (rows <= 6 ? 6 : (rows <= 12 ? 12 : wctx_graph_max_rows))
+              ? (rows <= 6 ? 6
+                           : (rows <= 12 ? 12
+                                         : (rows <= 24 ? std::min<int64_t>(24, wctx_graph_max_rows)
+                                                       : (rows <= 48 ? std::min<int64_t>(48, wctx_graph_max_rows)
+                                                                     : wctx_graph_max_rows))))
               : rows;
       const WctxKey key{bucket_rows,
                         static_cast<int>(captured.scalar_type()),
@@ -249,7 +255,7 @@ class DeepseekV41DraftModel final {
       const bool use_local_cap =
           w6s_fast_wctx && w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
           attention_group_ != nullptr && attention_group_->world_size() == 8 &&
-          captured.scalar_type() == torch::kBFloat16 && bucket_rows <= 64;
+          captured.scalar_type() == torch::kBFloat16 && bucket_rows <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 64);
       // W6T3_LOCAL_CAP_COPY_INIT
       const int64_t loc_off = (use_local_cap && !pre_sliced_local)
           ? (attention_group_->rank() * main_proj_shard_bf16_.size(1)) : 0;

@@ -907,6 +907,346 @@ class DeepseekV41TextModel final {
     return normed;
   }
 
+  // W7B_P2_TEXT_MODEL_PACKED_PREFILL
+  bool can_packed_prefill() const {
+    return prefill_residual_partition_ && replicated_attention_ &&
+           bounded_replay_ && !ced_tail_source_kv_ && !owner_attention_ &&
+           attention_group_ != nullptr && attention_group_->world_size() == 8;
+  }
+
+  // Runs R prefill requests packed into one single pass:
+  //   Layers 0..late_layer_start_-1: SP8 partitioned over T_padded = ceil(T/8)*8
+  //   Layer late_layer_start_ transition: owner-segment broadcast of per-req <=128 tail
+  //   Layers late_layer_start_..39: TP8 replicated over total_tail = sum_r min(q_lens[r], replay_window_)
+  // Returns normed tail [total_tail, H]; writes auxiliary capture on total_tail.
+  torch::Tensor forward_packed_prefill(
+      const torch::Tensor& input_ids,
+      const torch::Tensor& positions,
+      const std::vector<DeepseekV41AttentionCache>& caches,
+      const torch::Tensor& swa_table,
+      const torch::Tensor& ratio1_table,
+      const torch::Tensor& ratio2_table,
+      const std::vector<int64_t>& q_starts,
+      const std::vector<int64_t>& q_lens,
+      const std::vector<int64_t>& kv_lens,
+      const std::vector<std::optional<torch::Tensor>>& engram_rows,
+      const std::optional<torch::Tensor>& engram_mask,
+      AuxHiddenCapture* auxiliary,
+      const std::optional<torch::Tensor>& prepared_embedding,
+      const std::function<std::optional<torch::Tensor>(size_t, int64_t, bool)>&
+          resolve_engram,
+      std::vector<int64_t>& out_t_src_starts,
+      std::vector<int64_t>& out_t_dst_starts,
+      std::vector<int64_t>& out_t_lens) {
+    CHECK(can_packed_prefill());
+    CHECK_EQ(caches.size(), layers_.size());
+    CHECK_EQ(engram_rows.size(), layers_.size());
+    const size_t num_reqs = q_lens.size();
+    CHECK_GE(num_reqs, 2u);
+    const int64_t valid_total_n = input_ids.numel();
+    CHECK_GT(valid_total_n, replay_window_);
+    const int64_t world = attention_group_->world_size();
+    const int64_t rank = attention_group_->rank();
+    const int64_t padded_n = ((valid_total_n + world - 1) / world) * world;
+    const int64_t pad_tail = padded_n - valid_total_n;
+    const int64_t count = padded_n / world;
+    CHECK_GE(count, 16);
+    CHECK_LE(padded_n, kDeepseekV41PrefillMaxRows);
+
+    torch::Tensor work_ids = input_ids;
+    torch::Tensor work_positions = positions;
+    std::vector<std::optional<torch::Tensor>> work_engram = engram_rows;
+    std::optional<torch::Tensor> work_engram_mask = engram_mask;
+    std::optional<torch::Tensor> work_prepared_emb = prepared_embedding;
+    if (pad_tail > 0) {
+      work_ids = torch::cat(
+          {input_ids, torch::zeros({pad_tail}, input_ids.options())}, 0);
+      work_positions = torch::cat(
+          {positions,
+           positions.narrow(0, valid_total_n - 1, 1)
+               .expand({pad_tail})
+               .contiguous()},
+          0);
+      for (size_t i = 0; i < work_engram.size(); ++i) {
+        if (work_engram[i].has_value()) {
+          const auto& e = work_engram[i].value();
+          work_engram[i] = torch::cat(
+              {e, torch::zeros({pad_tail, e.size(1)}, e.options())}, 0);
+        }
+      }
+      if (work_engram_mask.has_value()) {
+        const auto& m = work_engram_mask.value();
+        work_engram_mask =
+            torch::cat({m, torch::zeros({pad_tail}, m.options())}, 0);
+      }
+      if (work_prepared_emb.has_value()) {
+        const auto& pe = work_prepared_emb.value();
+        work_prepared_emb = torch::cat(
+            {pe, torch::zeros({pad_tail, pe.size(1)}, pe.options())}, 0);
+      }
+    }
+
+    torch::Tensor hidden = work_prepared_emb.has_value()
+                               ? work_prepared_emb.value()
+                               : prepare_embeddings(work_ids);
+    hidden = hidden.narrow(0, rank * count, count);
+    hidden = hidden.unsqueeze(1).expand({-1, 4, -1}).contiguous();
+    torch::Tensor pre_mix = torch::zeros(
+        {hidden.size(0), 4}, hidden.options().dtype(torch::kFloat32));
+    pre_mix.select(1, 0).fill_(1.0);
+    std::vector<DeepseekV41AttentionRuntime> shared(num_reqs);
+    for (auto& s : shared) {
+      s.decode_capacity = 0;
+    }
+
+    // W7C_3_PACKED_PF_TIMING
+    static const bool pf_phase_prof =
+        util::get_bool_env("XLLM_VLM_STAGE_PROFILE", false);
+    musaEvent_t pp_e0 = nullptr, pp_e1 = nullptr, pp_e2 = nullptr, pp_e3 = nullptr;
+    auto pp_mark = [&](musaEvent_t& e) {
+      if (pf_phase_prof && rank == 0) {
+        musaEventCreate(&e);
+        musaEventRecord(e, c10::musa::getCurrentMUSAStream(hidden.get_device()).stream());
+      }
+    };
+    pp_mark(pp_e0);
+    // Phase 1: Early layers 0 .. late_layer_start_ - 1 (SP8 packed!)
+    for (size_t index = 0; index < static_cast<size_t>(late_layer_start_);
+         ++index) {
+      const torch::Tensor& table =
+          source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+      std::optional<torch::Tensor> active_engram = work_engram[index];
+      if (!active_engram.has_value() && resolve_engram) {
+        active_engram = resolve_engram(index, pad_tail, /*is_early_part=*/true);
+      }
+      std::tie(hidden, pre_mix) = layers_[index]->forward_packed_prefill_early(
+          hidden,
+          pre_mix,
+          work_positions,
+          compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+          caches[index],
+          swa_table,
+          table,
+          table,
+          q_starts,
+          q_lens,
+          kv_lens,
+          shared,
+          work_ids,
+          active_engram,
+          work_engram_mask,
+          valid_total_n);
+    }
+
+    pp_mark(pp_e1);
+    // W7C_3_PACKED_PF_TIMING_MID
+    // Phase 2: Transition at late_layer_start_ (gather per-request <=replay_window_ tails)
+    out_t_src_starts.resize(num_reqs);
+    out_t_dst_starts.resize(num_reqs);
+    out_t_lens.resize(num_reqs);
+    int64_t total_tail = 0;
+    for (size_t r = 0; r < num_reqs; ++r) {
+      const int64_t tl = std::min(q_lens[r], replay_window_);
+      out_t_lens[r] = tl;
+      out_t_src_starts[r] = q_starts[r] + q_lens[r] - tl;
+      out_t_dst_starts[r] = total_tail;
+      total_tail += tl;
+    }
+
+    const int64_t H = hidden.size(2);
+    torch::Tensor tail_hidden =
+        torch::empty({total_tail, 4, H}, hidden.options());
+    torch::Tensor tail_pre_mix =
+        torch::empty({total_tail, 4}, pre_mix.options());
+    std::vector<torch::Tensor> tail_id_parts;
+    std::vector<torch::Tensor> tail_pos_parts;
+    std::vector<torch::Tensor> tail_mask_parts;
+    tail_id_parts.reserve(num_reqs);
+    tail_pos_parts.reserve(num_reqs);
+    if (engram_mask.has_value()) {
+      tail_mask_parts.reserve(num_reqs);
+    }
+    const auto i64_dev =
+        torch::TensorOptions().device(hidden.device()).dtype(torch::kInt64);
+    const auto u8_dev =
+        torch::TensorOptions().device(hidden.device()).dtype(torch::kUInt8);
+
+    for (size_t r = 0; r < num_reqs; ++r) {
+      const int64_t s0 = out_t_src_starts[r];
+      const int64_t tl = out_t_lens[r];
+      const int64_t s1 = s0 + tl;
+      const int64_t d0 = out_t_dst_starts[r];
+      tail_id_parts.push_back(input_ids.narrow(0, s0, tl));
+      tail_pos_parts.push_back(positions.narrow(0, s0, tl));
+      if (engram_mask.has_value()) {
+        tail_mask_parts.push_back(engram_mask->narrow(0, s0, tl));
+      }
+
+      const int64_t owner_lo = s0 / count;
+      const int64_t owner_hi = (s1 - 1) / count;
+      // Broadcast tiny 7-int64 metadata header from owner_lo so all ranks know topk/cand shapes & dtypes
+      torch::Tensor meta_dev = torch::zeros({7}, i64_dev);
+      if (rank == owner_lo) {
+        torch::Tensor meta_cpu = torch::zeros(
+            {7}, torch::TensorOptions().dtype(torch::kInt64));
+        int64_t* mp = meta_cpu.data_ptr<int64_t>();
+        mp[0] = shared[r].topk.defined() ? 1 : 0;
+        mp[1] = shared[r].topk.defined() ? shared[r].topk.size(1) : 0;
+        mp[2] = (shared[r].topk.defined() &&
+                 shared[r].topk.scalar_type() == torch::kInt32)
+                    ? 1
+                    : 0;
+        mp[3] = (shared[r].candidates.has_value() &&
+                 shared[r].candidates->defined())
+                    ? 1
+                    : 0;
+        mp[4] = mp[3] ? shared[r].candidates->size(1) : 0;
+        mp[5] = shared[r].topk_layer;
+        mp[6] = shared[r].candidates_layer;
+        meta_dev.copy_(meta_cpu);
+      }
+      attention_group_->broadcast(meta_dev, owner_lo);
+      torch::Tensor meta_host = meta_dev.to(torch::kCPU).contiguous();
+      const int64_t* mh = meta_host.data_ptr<int64_t>();
+      const bool has_topk = mh[0] != 0;
+      const int64_t topk_cols = mh[1];
+      const auto topk_dtype = (mh[2] != 0) ? torch::kInt32 : torch::kInt64;
+      const bool has_cand = mh[3] != 0;
+      const int64_t cand_cols = mh[4];
+      const int64_t topk_layer = mh[5];
+      const int64_t cand_layer = mh[6];
+
+      torch::Tensor tail_topk =
+          has_topk ? torch::empty({tl, topk_cols},
+                                  hidden.options().dtype(topk_dtype))
+                   : torch::Tensor{};
+      torch::Tensor tail_cand =
+          has_cand ? torch::empty({tl, cand_cols},
+                                  hidden.options().dtype(torch::kBool))
+                   : torch::Tensor{};
+
+      const int64_t orig_lo_r = std::max(rank * count, q_starts[r]);
+      for (int64_t owner = owner_lo; owner <= owner_hi; ++owner) {
+        const int64_t seg_lo = std::max(s0, owner * count);
+        const int64_t seg_hi = std::min(s1, (owner + 1) * count);
+        const int64_t seg_n = seg_hi - seg_lo;
+        const int64_t dst_off = seg_lo - s0;
+
+        torch::Tensor seg_h =
+            (rank == owner)
+                ? hidden.narrow(0, seg_lo - owner * count, seg_n).contiguous()
+                : torch::empty({seg_n, 4, H}, hidden.options());
+        attention_group_->broadcast(seg_h, owner);
+        tail_hidden.narrow(0, d0 + dst_off, seg_n).copy_(seg_h);
+
+        torch::Tensor seg_pm =
+            (rank == owner)
+                ? pre_mix.narrow(0, seg_lo - owner * count, seg_n).contiguous()
+                : torch::empty({seg_n, 4}, pre_mix.options());
+        attention_group_->broadcast(seg_pm, owner);
+        tail_pre_mix.narrow(0, d0 + dst_off, seg_n).copy_(seg_pm);
+
+        if (has_topk) {
+          const int64_t esz = (mh[2] != 0) ? 4 : 8;
+          torch::Tensor seg_tk_b =
+              (rank == owner)
+                  ? deepseek_v41_tail_collective_input(
+                        shared[r].topk.narrow(0, seg_lo - orig_lo_r, seg_n)
+                            .contiguous())
+                  : torch::empty({seg_n, topk_cols * esz}, u8_dev);
+          attention_group_->broadcast(seg_tk_b, owner);
+          tail_topk.narrow(0, dst_off, seg_n)
+              .copy_(seg_tk_b.view(topk_dtype).reshape({seg_n, topk_cols}));
+        }
+        if (has_cand) {
+          torch::Tensor seg_cd_b =
+              (rank == owner)
+                  ? deepseek_v41_tail_collective_input(
+                        shared[r]
+                            .candidates->narrow(0, seg_lo - orig_lo_r, seg_n)
+                            .contiguous())
+                  : torch::empty({seg_n, cand_cols}, u8_dev);
+          attention_group_->broadcast(seg_cd_b, owner);
+          tail_cand.narrow(0, dst_off, seg_n)
+              .copy_(seg_cd_b.view(torch::kBool).reshape({seg_n, cand_cols}));
+        }
+      }
+      if (has_topk) {
+        shared[r].topk = std::move(tail_topk);
+        shared[r].topk_layer = topk_layer;
+      }
+      if (has_cand) {
+        shared[r].candidates = std::move(tail_cand);
+        shared[r].candidates_layer = cand_layer;
+      }
+      shared[r].swa_replay_start =
+          (q_lens[r] > replay_window_) ? (kv_lens[r] - replay_window_) : 0;
+    }
+
+    torch::Tensor tail_ids = torch::cat(tail_id_parts, 0);
+    torch::Tensor tail_positions = torch::cat(tail_pos_parts, 0);
+    std::optional<torch::Tensor> tail_engram_mask =
+        engram_mask.has_value()
+            ? std::make_optional(torch::cat(tail_mask_parts, 0))
+            : std::nullopt;
+
+    pp_mark(pp_e2);
+    // W7C_3_PACKED_PF_TIMING_LATE
+    // Phase 3: Late layers late_layer_start_ .. 39 (TP8 packed over total_tail!)
+    hidden = std::move(tail_hidden);
+    pre_mix = std::move(tail_pre_mix);
+    for (size_t index = static_cast<size_t>(late_layer_start_);
+         index < layers_.size();
+         ++index) {
+      const torch::Tensor& table =
+          source_ratios_[index] == 1 ? ratio1_table : ratio2_table;
+      if (auxiliary != nullptr &&
+          auxiliary->should_capture(static_cast<int32_t>(index))) {
+        auxiliary->capture_layer(
+            static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
+      }
+      std::tie(hidden, pre_mix) = layers_[index]->forward_packed_prefill_late(
+          hidden,
+          pre_mix,
+          tail_positions,
+          compressed_layers_[index] ? compressed_rope_ : plain_rope_,
+          caches[index],
+          swa_table,
+          table,
+          table,
+          out_t_dst_starts,
+          out_t_lens,
+          kv_lens,
+          shared,
+          tail_ids,
+          std::nullopt,
+          tail_engram_mask);
+    }
+
+    const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
+        hidden.contiguous(), pre_mix.contiguous());
+    torch::Tensor out_norm = deepseek_v41_rms_norm(merged, norm_, norm_epsilon_);
+    pp_mark(pp_e3);
+    // W7C_3_PACKED_PF_TIMING_END
+    if (pf_phase_prof && rank == 0 && pp_e0 && pp_e1 && pp_e2 && pp_e3) {
+      musaEventSynchronize(pp_e3);
+      auto dt = [](musaEvent_t a, musaEvent_t b) {
+        float ms = 0.0f;
+        musaEventElapsedTime(&ms, a, b);
+        return ms;
+      };
+      LOG_FIRST_N(INFO, 20) << "V41_W7C_PACKED_PF_PHASES reqs=" << num_reqs
+                            << " toks=" << valid_total_n
+                            << " tail=" << total_tail
+                            << " early_ms=" << dt(pp_e0, pp_e1)
+                            << " trans_ms=" << dt(pp_e1, pp_e2)
+                            << " late_ms=" << dt(pp_e2, pp_e3)
+                            << " sum_ms=" << dt(pp_e0, pp_e3);
+      for (auto e : {pp_e0, pp_e1, pp_e2, pp_e3}) musaEventDestroy(e);
+    }
+    return out_norm;
+  }
+
   torch::Tensor forward_batched_decode(
       const torch::Tensor& input_ids,
       const torch::Tensor& positions,
@@ -1146,15 +1486,21 @@ class DeepseekV41TextModel final {
             c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
             &b4_cap);
       }
+      // W7C_3_SUBOP_PROF_B: allow sub-op profiling at any B (4, 8, 16) on L2(FULL), L3(REUSE), L24(REINDEX)
       static const bool b4_subop_prof =
           util::get_bool_env("XLLM_V41_B4_SUBOP_PROF", false);
-      if (b4_subop_prof && context_lengths.size() == 4 &&
-          (index == 2 || index == 3)) {
+      static const int64_t subop_prof_b =
+          util::get_int_env("XLLM_V41_SUBOP_PROF_B", 4);
+      if (b4_subop_prof &&
+          static_cast<int64_t>(context_lengths.size()) == subop_prof_b &&
+          decode_capacity > 4096 &&
+          (index == 2 || index == 3 || index == 24)) {
         musaStreamCaptureStatus sub_cap = musaStreamCaptureStatusNone;
         musaStreamIsCapturing(
             c10::musa::getCurrentMUSAStream(hidden.get_device()).stream(),
             &sub_cap);
-        static bool b4_sub_done[4] = {};
+        // W7C_3_SUBOP_DONE_ARRAY
+        static bool b4_sub_done[40] = {};
         if (sub_cap == musaStreamCaptureStatusNone && !b4_sub_done[index]) {
           b4_sub_done[index] = true;
           layers_[index]->profile_batched_subblocks(

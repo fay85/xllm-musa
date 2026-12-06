@@ -353,6 +353,33 @@ class DeepseekV41PagedAttention final {
     return result;
   }
 
+  // W7B_P2_COMMIT_ONLY: Commit full SWA KV rows for a request on ranks that own 0 query rows for it.
+  void commit_only(const torch::Tensor& current_kv,
+                   const torch::Tensor& block_table,
+                   int64_t previous) {
+    CHECK(current_kv.defined() && block_table.defined());
+    if (current_kv.size(0) == 0) {
+      return;
+    }
+    torch::DeviceGuard guard(cache_.device());
+    static const bool wide_prefill_commit_env =
+        util::get_bool_env("XLLM_DSV41_WIDE_PREFILL_COMMIT", true);
+    if ((wide_prefill_commit_ || wide_prefill_commit_env) &&
+        current_kv.size(0) > 6) {
+      const DeepseekV41ProfileRange commit_range("V41/Attention/SWA_commit");
+      kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
+          cache_, block_table.contiguous(), previous, current_kv.contiguous());
+      return;
+    }
+    const auto indices_options =
+        torch::TensorOptions().device(cache_.device()).dtype(torch::kInt64);
+    const torch::Tensor commit_positions =
+        torch::arange(current_kv.size(0), indices_options) + previous;
+    commit(
+        physical_slots(block_table, commit_positions, /*padding_read=*/false),
+        current_kv);
+  }
+
   // DSpark queries share one left-context window and see the entire anchor /
   // noise block non-causally. Proposals must never write into accepted history.
   torch::Tensor forward_draft_block(const torch::Tensor& query,

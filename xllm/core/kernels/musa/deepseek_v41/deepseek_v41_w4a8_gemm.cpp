@@ -38,8 +38,8 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   CHECK_EQ(counts.dim(), 1);
   CHECK_GT(input.size(2), 0);
   CHECK_EQ(input.size(2) % 128, 0);
-  // W6T1_CAP64_CHECK: allow cap=64 for m=16 small-tile W4A8 provider (diff=0 verified)
-  CHECK_EQ(input.size(1) % 64, 0);
+  // W7A_CAP96_CHECK: allow cap=64/96 for m=16 small-tile W4A8 provider
+  CHECK_EQ(input.size(1) % 32, 0);
   CHECK_EQ(input_scale.size(0), input.size(0));
   CHECK_EQ(input_scale.size(1), input.size(1));
   CHECK_EQ(input_scale.size(2), per_token_scale ? 1 : input.size(2) / 128);
@@ -129,11 +129,16 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
           : ((is_gate_up && !small_tile_gate_up_library.empty())
                  ? small_tile_gate_up_library
                  : small_tile_library);
+  static const int64_t w7g_small_tile_max_cap = []() {
+    const char* e = std::getenv("XLLM_DSV41_W7G_W4A8_SMALL_TILE_MAX_CAP");
+    return (e && e[0]) ? std::stoll(e) : int64_t{0};
+  }();
   // W6T1_SMALL_TILE_CAP64
   const bool use_small_tile = allow_small_tile && !chosen_small.empty() &&
                               per_token_scale &&
                               (input.size(0) == 48 || is_draft_e16) &&
-                              (input.size(1) == 128 || input.size(1) == 64) &&
+                              (input.size(1) == 128 || input.size(1) == 96 || input.size(1) == 64) &&
+                              (w7g_small_tile_max_cap <= 0 || input.size(1) <= w7g_small_tile_max_cap) &&
                               (is_gate_up || is_down);
   CHECK(use_small_tile || (input.size(1) % 128) == 0)
       << "Non-small-tile W4A8 kernel requires capacity % 128 == 0, got "

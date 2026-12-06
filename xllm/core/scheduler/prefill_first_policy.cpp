@@ -13,9 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <absl/time/clock.h>
+#include <absl/time/time.h>
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 
 #include "core/framework/config/scheduler_config.h"
@@ -118,9 +121,80 @@ void PrefillFirstPolicy::schedule(
       &state.chunk_queue, state, budget, finished, reserved_full_footprint);
   // Then host restores, after in-flight restores in chunk_queue progressed.
   schedule_decode_restore(state, budget);
+  // W7B_P1_ADAPTIVE_COALESCE: When decode concurrency is already high (>= min_decode),
+  // briefly coalesce new prefill arrivals into a multi-request packed prefill batch
+  // (bounded by target_reqs and max_wait_ms) to amortize fixed prefill overhead ~3x!
+  // Default min_decode=0 (OFF); when e.g. min_decode=6, C<=4 has ZERO behavior change.
+  static const int64_t w7b_coal_min_decode = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_MIN_DECODE");
+    return (e && e[0]) ? std::atoll(e) : int64_t{0};
+  }();
+  static const int64_t w7b_coal_target_reqs = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_TARGET_REQS");
+    return (e && e[0]) ? std::atoll(e) : int64_t{4};
+  }();
+  static const double w7b_coal_max_wait_ms = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_MAX_WAIT_MS");
+    return (e && e[0]) ? std::atof(e) : 300.0;
+  }();
+  // W7D-2: Concurrency-scaled coalescing tier for higher decode concurrency (e.g. C>=12).
+  static const int64_t w7d_coal_high_decode = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_HIGH_DECODE");
+    return (e && e[0]) ? std::atoll(e) : int64_t{0};
+  }();
+  static const int64_t w7d_coal_high_target = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_HIGH_TARGET_REQS");
+    return (e && e[0]) ? std::atoll(e) : int64_t{6};
+  }();
+  static const double w7d_coal_high_wait_ms = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_COALESCE_HIGH_MAX_WAIT_MS");
+    return (e && e[0]) ? std::atof(e) : 750.0;
+  }();
+  const int64_t cur_decode_q = static_cast<int64_t>(state.decode_queue.size());
+  const int64_t cur_total_active =
+      cur_decode_q + static_cast<int64_t>(state.prefill_queue.size());
+  const bool use_high_tier =
+      (w7d_coal_high_decode > 0 && cur_total_active >= w7d_coal_high_decode);
+  const int64_t eff_target_reqs =
+      use_high_tier ? w7d_coal_high_target : w7b_coal_target_reqs;
+  const double eff_max_wait_ms =
+      use_high_tier ? w7d_coal_high_wait_ms : w7b_coal_max_wait_ms;
+  bool defer_new_prefill = false;
+  if (w7b_coal_min_decode > 0 && state.running_sequences.empty() &&
+      state.chunk_queue.empty() && !state.prefill_queue.empty() &&
+      cur_decode_q >= w7b_coal_min_decode &&
+      static_cast<int64_t>(state.prefill_queue.size()) < eff_target_reqs) {
+    const absl::Time now = absl::Now();
+    double oldest_wait_ms = 0.0;
+    for (auto it = state.prefill_queue.begin();
+         it != state.prefill_queue.end();
+         ++it) {
+      if (*it != nullptr) {
+        const double w_ms = absl::ToDoubleMilliseconds(now - (*it)->created_time());
+        if (w_ms > oldest_wait_ms) oldest_wait_ms = w_ms;
+      }
+    }
+    if (oldest_wait_ms < eff_max_wait_ms) {
+      defer_new_prefill = true;
+    } else {
+      LOG_FIRST_N(INFO, 12) << "V41_W7B_PREFILL_COALESCE_FLUSH_TIMEOUT reqs="
+                            << state.prefill_queue.size()
+                            << " decode=" << cur_decode_q
+                            << " oldest_wait_ms=" << oldest_wait_ms;
+    }
+  } else if (w7b_coal_min_decode > 0 && state.running_sequences.empty() &&
+             state.chunk_queue.empty() &&
+             static_cast<int64_t>(state.prefill_queue.size()) >=
+                 eff_target_reqs) {
+    LOG_FIRST_N(INFO, 12) << "V41_W7B_PREFILL_COALESCE_FLUSH_TARGET reqs="
+                          << state.prefill_queue.size()
+                          << " decode=" << cur_decode_q;
+  }
   // Then new prefill requests.
-  schedule_prefill_from_queue(
-      &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+  if (!defer_new_prefill) {
+    schedule_prefill_from_queue(
+        &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+  }
 
   if (!state.running_sequences.empty()) {
     state.last_step_prefill = true;

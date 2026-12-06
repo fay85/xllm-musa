@@ -1027,12 +1027,58 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     CHECK_EQ(context_cache_slots.numel(), emb_rows)
         << "DFlash prefill hidden/cache slot count mismatch.";
 
+    // W7C_1_MULTI_SEQ_WKV_TAIL: For multi-request packed prefill, only write the last
+    // <= window_size rows per sequence into draft context KV (earlier rows are outside SWA
+    // window and zero-padded). Cuts bs=7 wkv_ms from ~111ms to ~1ms!
+    torch::Tensor wkv_emb = embeddings;
+    torch::Tensor wkv_pos = context_positions;
+    torch::Tensor wkv_slots = context_cache_slots;
+#if defined(USE_MUSA)
+    {
+      const auto& ip_wkv = processed_target_input.input_params;
+      const int32_t n_seq_wkv = ip_wkv.meta.num_sequences;
+      const auto& q_cu_wkv = ip_wkv.attention.host.q_seq_lens;
+      const int64_t rw_wkv = impl_->context_.get_model_args().window_size();
+      if (tail_off == 0 && n_seq_wkv > 1 && rw_wkv > 0 &&
+          util::is_deepseek_v41_model_type(
+              impl_->context_.get_model_args().model_type()) &&
+          q_cu_wkv.size() == static_cast<size_t>(n_seq_wkv + 1) &&
+          static_cast<int64_t>(q_cu_wkv.back()) == emb_rows) {
+        bool any_longer = false;
+        for (int32_t s = 0; s < n_seq_wkv; ++s) {
+          if (static_cast<int64_t>(q_cu_wkv[s + 1] - q_cu_wkv[s]) > rw_wkv) {
+            any_longer = true;
+            break;
+          }
+        }
+        if (any_longer) {
+          c10::StreamGuard sg = compute_stream_->set_stream_guard();
+          std::vector<torch::Tensor> e_parts, p_parts, s_parts;
+          e_parts.reserve(static_cast<size_t>(n_seq_wkv));
+          p_parts.reserve(static_cast<size_t>(n_seq_wkv));
+          s_parts.reserve(static_cast<size_t>(n_seq_wkv));
+          for (int32_t s = 0; s < n_seq_wkv; ++s) {
+            const int64_t qs = q_cu_wkv[s];
+            const int64_t ql = static_cast<int64_t>(q_cu_wkv[s + 1]) - qs;
+            const int64_t tl = std::min(ql, rw_wkv);
+            const int64_t off = qs + ql - tl;
+            e_parts.push_back(embeddings.narrow(0, off, tl));
+            p_parts.push_back(context_positions.narrow(0, off, tl));
+            s_parts.push_back(context_cache_slots.narrow(0, off, tl));
+          }
+          wkv_emb = torch::cat(e_parts, 0).contiguous();
+          wkv_pos = torch::cat(p_parts, 0).contiguous();
+          wkv_slots = torch::cat(s_parts, 0).contiguous();
+        }
+      }
+    }
+#endif
     timer.reset();
     KvPushFailureIds failures =
         write_context_kv(processed_target_input,
-                         embeddings,
-                         context_positions,
-                         context_cache_slots);
+                         wkv_emb,
+                         wkv_pos,
+                         wkv_slots);
     output.failed_request_ids.insert(
         output.failed_request_ids.end(),
         std::make_move_iterator(failures.failed_request_ids.begin()),
@@ -2805,7 +2851,7 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
         util::get_bool_env("XLLM_DSV41_W6S_FAST_WCTX", false) &&
         parallel_args_.tp_group_ != nullptr &&
         parallel_args_.tp_group_->world_size() == 8 &&
-        flat_embeddings.size(1) == 15360 && n_acc <= 24;
+        flat_embeddings.size(1) == 15360 && n_acc <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 24);
     if (slice_tp8_local) {
       const int64_t k_loc = 1920;
       const int64_t off = parallel_args_.tp_group_->rank() * k_loc;

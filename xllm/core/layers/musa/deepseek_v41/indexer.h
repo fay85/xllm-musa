@@ -101,7 +101,8 @@ class DeepseekV41Indexer final {
     if (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 6 &&
         hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0) {
       head_weights = kernel::musa::v13_w5p_bf16_gemv_f32(hidden, scaled_head_weights_);
-    } else if (w6_wmma_idx_prep && hidden.size(0) > 6 && hidden.size(0) <= 32 &&
+    } else if (w6_wmma_idx_prep && hidden.size(0) > 6 &&
+               hidden.size(0) <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 32) &&
                hidden.scalar_type() == torch::kBFloat16 &&
                (hidden.size(1) % 32) == 0 && (scaled_head_weights_.size(0) % 16) == 0) {
       head_weights = kernel::musa::v13_w5u_wmma_bf16_gemm(hidden, scaled_head_weights_, 4);
@@ -127,7 +128,8 @@ class DeepseekV41Indexer final {
     if ((w5s_idx_key || w5p_gemv) && latent.size(0) > 0 && latent.size(0) <= 6 &&
         latent.scalar_type() == torch::kBFloat16 && (latent.size(1) % 8) == 0) {
       projected = kernel::musa::v13_w5p_bf16_gemv_f32(latent, weights_[2]);
-    } else if (w6_wmma_idx_key && latent.size(0) > 6 && latent.size(0) <= 32 &&
+    } else if (w6_wmma_idx_key && latent.size(0) > 6 &&
+               latent.size(0) <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 32) &&
                latent.scalar_type() == torch::kBFloat16 &&
                (latent.size(1) % 32) == 0 && (weights_[2].size(0) % 16) == 0) {
       projected = kernel::musa::v13_w5u_wmma_bf16_gemm(latent, weights_[2], 4);

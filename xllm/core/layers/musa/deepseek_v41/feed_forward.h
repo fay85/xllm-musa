@@ -757,11 +757,16 @@ class DeepseekV41Gate final {
     CHECK_EQ(input.size(1), weight_.size(1));
     torch::DeviceGuard guard(input.device());
     // Wave 6K-2: 2-kernel fused 120-CTA TileN=32 SplitK=10 WMMA Gate + TopK-6 + Vbias (18.5us!)
+    static const int64_t w7e_w6k_gate_max_m =
+        util::get_int_env("XLLM_DSV41_W6K_FUSED_WMMA_GATE_MAX_ROWS", 0);
+    static const int64_t w7a_max_m_gt = w7e_w6k_gate_max_m > 0
+        ? w7e_w6k_gate_max_m
+        : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
     static const bool w6k_fused_wmma_gate =
         util::get_bool_env("XLLM_DSV41_W6K_FUSED_WMMA_GATE_TOPK6", true);
     if (w6k_fused_wmma_gate && weight_bf16_.defined() &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 0 && input.size(0) <= 24 &&
+        input.size(0) > 0 && input.size(0) <= w7a_max_m_gt &&
         input.size(1) == 5120 && weight_bf16_.size(0) == 384 &&
         topk_ == 6 &&
         (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16) == 0 &&
@@ -777,7 +782,7 @@ class DeepseekV41Gate final {
     }
     if (w6k_fused_wmma_gate && weight_bf16_.defined() &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 0 && input.size(0) <= 24 &&
+        input.size(0) > 0 && input.size(0) <= w7a_max_m_gt &&
         input.size(1) == 5120 && weight_bf16_.size(0) == 128 &&
         topk_ == 3 &&
         (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16) == 0 &&
