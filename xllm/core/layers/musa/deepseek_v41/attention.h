@@ -136,6 +136,153 @@ struct DeepseekV41AttentionRuntime {
   int64_t plan_i32_committed = -1;
 };
 
+// Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): batched eager verify chain.
+// The per-request chain (once per request per layer, 320 calls/step at C8)
+// launches the MATE dsa_prefill kernel with grid = query rows = 6 CTAs, and
+// the per-layer calls serialize on the main stream — the Phase 1 census
+// measured the family at 13.43 ms GPU/step (~44 us/launch, ~107 GB/s
+// achieved; launch-shape bound, far under the ~420 GB/s copy class). The
+// MATE kernel is row-independent (one CTA per query row, no cross-row state
+// in the compiled schedule), so pooling every request's ring rows and picks
+// into shared tensors and issuing ONE MATE launch per layer is bit-exact by
+// construction: each query row consumes the same q bytes, the same gathered
+// kv bytes (the ring reads write identical bytes into the pooled slices),
+// and the same candidates (picks values shifted by the request's segment
+// base resolve the same kv bytes; -1 stays -1). The per-request wide
+// commits run after the single launch, exactly as each ran after its
+// per-request attention in the legacy chain. =0 restores the per-request
+// chain verbatim.
+struct DeepseekV41VerifyBatchEntry {
+  torch::Tensor query;        // [rows, heads, dim] view of the batched query
+  torch::Tensor current_kv;   // [rows, dim] view of the batched current KV
+  torch::Tensor block_table;  // [1, cols] row of the layer SWA table
+  int64_t context_length = 0;
+  std::optional<torch::Tensor> compressed;
+  torch::Tensor picks;  // top-k picks (possibly unpadded, R73)
+  int64_t pick_padding = 0;
+  int64_t window_floor = 0;
+};
+
+class DeepseekV41VerifyBatchCollector final {
+ public:
+  DeepseekV41VerifyBatchCollector(const torch::Tensor& swa_cache,
+                                  int64_t window,
+                                  const torch::Tensor& sink,
+                                  double scale,
+                                  std::string library_path)
+      : swa_(swa_cache),
+        window_(window),
+        sink_(sink),
+        scale_(scale),
+        library_(std::move(library_path)) {
+    CHECK(swa_.defined() && sink_.defined());
+  }
+
+  void add(DeepseekV41VerifyBatchEntry entry) {
+    std::lock_guard<std::mutex> lock(mu_);
+    entries_.push_back(std::move(entry));
+  }
+
+  // Runs the deferred batched verify chain: per-request ring reads into the
+  // pooled rows tensor, per-request picks into the pooled picks tensor
+  // (valid slots shifted by the request's segment base), ONE MATE launch
+  // over all query rows, then the per-request wide commits.
+  torch::Tensor run(const torch::Tensor& batched_query) {
+    std::lock_guard<std::mutex> lock(mu_);
+    CHECK(!entries_.empty());
+    CHECK(batched_query.is_contiguous());
+    CHECK_EQ(batched_query.scalar_type(), swa_.scalar_type());
+    CHECK_EQ(batched_query.dim(), 3);
+    CHECK_EQ(batched_query.size(2), swa_.size(2));
+    const int64_t channels = swa_.size(2);
+    int64_t rows_total = 0;
+    int64_t q_total = 0;
+    int64_t pooled_width = 0;
+    for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
+      rows_total += window_ + entry.query.size(0) +
+                    (entry.compressed.has_value() ? entry.compressed->size(0)
+                                                  : 0);
+      q_total += entry.query.size(0);
+      const int64_t columns =
+          entry.picks.defined() ? entry.picks.size(1) : 0;
+      pooled_width = std::max(
+          pooled_width,
+          (window_ + columns + entry.pick_padding + 63) / 64 * 64);
+    }
+    CHECK_EQ(batched_query.size(0), q_total);
+    torch::Tensor pooled_rows =
+        torch::empty({rows_total, channels}, swa_.options());
+    torch::Tensor pooled_picks = torch::empty(
+        {q_total, pooled_width}, swa_.options().dtype(torch::kInt32));
+    int64_t rows_base = 0;
+    int64_t q_base = 0;
+    for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
+      const int64_t queries = entry.query.size(0);
+      CHECK_EQ(entry.query.size(1), batched_query.size(1));
+      CHECK_EQ(entry.current_kv.sizes(),
+               torch::IntArrayRef({queries, channels}));
+      CHECK_EQ(entry.current_kv.scalar_type(), swa_.scalar_type());
+      CHECK(entry.block_table.defined());
+      CHECK_EQ(entry.block_table.dim(), 2);
+      CHECK_EQ(entry.block_table.size(0), 1);
+      CHECK(entry.compressed.has_value() == entry.picks.defined());
+      const int64_t previous = entry.context_length - queries;
+      const int64_t compressed_rows =
+          entry.compressed.has_value() ? entry.compressed->size(0) : 0;
+      const int64_t total = window_ + queries + compressed_rows;
+      kernel::musa::deepseek_v41_paged_ring_read_full_into(
+          swa_,
+          entry.block_table,
+          previous,
+          window_,
+          entry.current_kv,
+          entry.compressed,
+          pooled_rows.narrow(0, rows_base, total));
+      std::optional<torch::Tensor> extra;
+      if (entry.picks.defined()) {
+        extra = entry.picks;
+      }
+      kernel::musa::deepseek_v41_swa_prefill_sparse_picks_from_base_offset(
+          previous,
+          queries,
+          entry.current_kv,
+          extra,
+          entry.window_floor,
+          window_,
+          window_ + queries,
+          compressed_rows,
+          entry.pick_padding,
+          pooled_width,
+          pooled_picks.narrow(0, q_base, queries),
+          rows_base);
+      rows_base += total;
+      q_base += queries;
+    }
+    const torch::Tensor attended =
+        kernel::musa::deepseek_v41_mate_sparse_attention_prepared(
+            batched_query, pooled_rows, pooled_picks, sink_, scale_,
+            library_);
+    for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
+      const int64_t previous = entry.context_length - entry.query.size(0);
+      kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
+          swa_,
+          entry.block_table.contiguous(),
+          previous,
+          entry.current_kv.contiguous());
+    }
+    return attended;
+  }
+
+ private:
+  torch::Tensor swa_;
+  int64_t window_;
+  torch::Tensor sink_;
+  double scale_;
+  std::string library_;
+  std::mutex mu_;
+  std::vector<DeepseekV41VerifyBatchEntry> entries_;
+};
+
 // Complete native C1/eager attention, including Full/Reindex/Reuse/SWA,
 // compressor state, original quantization, physical caches and shared top-k.
 // Returns the local output projection. The Decoder performs its TP reduction
@@ -970,6 +1117,35 @@ class DeepseekV41Attention final {
       kernel::musa::deepseek_v4_scatter_cache(cache.swa, all_slots, current_kv);
       return projection_.project_output(attended, positions, rope_table);
     }
+    // Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): batch the eager DSpark
+    // verify chain's MATE launch across requests. The gate mirrors the
+    // exact conditions under which every request takes the fused verify
+    // chain (verify_chain_v2) and its decode_slot_shape wide commit;
+    // =0 restores the per-request chain verbatim.
+    static const bool verify_dsa_batched =
+        util::get_bool_env("XLLM_DSV41_VERIFY_DSA_BATCHED", true);
+    static const bool r74_chain_fused =
+        util::get_bool_env("XLLM_DSV41_VERIFY_CHAIN_FUSED", true);
+    static const bool r74_fused_slots =
+        util::get_bool_env("XLLM_DSV41_PREFILL_FUSED_SLOTS", true);
+    static const bool r74_decode_slots =
+        util::get_bool_env("XLLM_DSV41_DECODE_FUSED_SLOTS", true);
+    bool dsa_batch_verify =
+        verify_dsa_batched && r74_chain_fused && r74_fused_slots &&
+        r74_decode_slots && config_.prefill_wide_swa_commit &&
+        !config_.sparse_library_path.empty() && per_req_q == 6 &&
+        query.is_contiguous() && hidden.size(0) <= 512;
+    if (dsa_batch_verify) {
+      for (int64_t row = 0; row < num_reqs; ++row) {
+        if (runtime[row].decode_capacity > 0) {
+          dsa_batch_verify = false;
+          break;
+        }
+      }
+    }
+    DeepseekV41VerifyBatchCollector verify_collector(
+        cache.swa, config_.window, weights_.sink, config_.scale,
+        config_.sparse_library_path);
     std::vector<torch::Tensor> attention(num_reqs);
     run_batched_streams(
         hidden.device(),
@@ -997,9 +1173,21 @@ class DeepseekV41Attention final {
                                  opt_slice(pre_index_query, off, per_req_q),
                                  opt_slice(pre_head_weights, off, per_req_q),
                                  opt_slice(pre_comp_values, off, per_req_q),
-                                 opt_slice(pre_comp_scores, off, per_req_q));
+                                 opt_slice(pre_comp_scores, off, per_req_q),
+                                 dsa_batch_verify ? &verify_collector
+                                                  : nullptr);
         },
         attention);
+    if (dsa_batch_verify) {
+      for (int64_t row = 0; row < num_reqs; ++row) {
+        CHECK(!attention[row].defined());
+      }
+      LOG_FIRST_N(INFO, 2) << "V41_VERIFY_DSA_BATCHED layer=" << config_.layer
+                           << " reqs=" << num_reqs
+                           << " rows=" << hidden.size(0);
+      const torch::Tensor attended = verify_collector.run(query);
+      return projection_.project_output(attended, positions, rope_table);
+    }
     return projection_.project_output(
         torch::cat(attention, 0), positions, rope_table);
   }
@@ -1383,7 +1571,8 @@ class DeepseekV41Attention final {
                                 const torch::Tensor& pre_index_query = {},
                                 const torch::Tensor& pre_head_weights = {},
                                 const torch::Tensor& pre_comp_values = {},
-                                const torch::Tensor& pre_comp_scores = {}) {
+                                const torch::Tensor& pre_comp_scores = {},
+                                DeepseekV41VerifyBatchCollector* verify_batch = nullptr) {
     if (config_.mode == DeepseekV41AttentionMode::FULL &&
         prefill_query_offset < 0 &&
         shared.source_kv_layer != config_.layer) {
@@ -1559,6 +1748,19 @@ class DeepseekV41Attention final {
                          shared.topk.options())},
             -1);
       }
+    }
+    if (verify_batch != nullptr) {
+      DeepseekV41VerifyBatchEntry verify_entry;
+      verify_entry.query = query;
+      verify_entry.current_kv = current_kv;
+      verify_entry.block_table = swa_table;
+      verify_entry.context_length = context_length;
+      verify_entry.compressed = compressed;
+      verify_entry.picks = picks.has_value() ? *picks : torch::Tensor{};
+      verify_entry.pick_padding = pick_padding;
+      verify_entry.window_floor = shared.swa_replay_start;
+      verify_batch->add(std::move(verify_entry));
+      return torch::Tensor();
     }
     const torch::Tensor attention =
         DeepseekV41PagedAttention(cache.swa,

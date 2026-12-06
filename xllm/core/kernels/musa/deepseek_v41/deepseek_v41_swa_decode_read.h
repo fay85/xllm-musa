@@ -101,4 +101,21 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks_from_base(
     int64_t compressed_rows,
     int64_t pad_columns = 0);
 
+// Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): pooled variant — caller-owned
+// output slice, caller-controlled (pooled) width, valid slots shifted by
+// value_base (the request's segment base in the pooled rows tensor).
+void deepseek_v41_swa_prefill_sparse_picks_from_base_offset(
+    int64_t base,
+    int64_t queries,
+    const torch::Tensor& device_reference,
+    const std::optional<torch::Tensor>& extra,
+    int64_t floor,
+    int64_t window,
+    int64_t compressed_start,
+    int64_t compressed_rows,
+    int64_t pad_columns,
+    int64_t output_width,
+    const torch::Tensor& output,
+    int64_t value_base);
+
 }  // namespace xllm::kernel::musa

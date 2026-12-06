@@ -82,6 +82,17 @@ torch::Tensor deepseek_v41_paged_ring_read_full(
     const torch::Tensor& current,
     const std::optional<torch::Tensor>& compressed);
 
+// Round 74 (XLLM_DSV41_VERIFY_DSA_BATCHED): pooled-output variant — the
+// caller owns the destination [total, channels] slice; identical bytes.
+void deepseek_v41_paged_ring_read_full_into(
+    const torch::Tensor& cache,
+    const torch::Tensor& table,
+    int64_t previous,
+    int64_t window,
+    const torch::Tensor& current,
+    const std::optional<torch::Tensor>& compressed,
+    const torch::Tensor& output);
+
 // Round 30: fused torch::arange(count, int64) + scalar add. The compressor
 // publish path previously launched the ATen arange fill plus a scalar-add
 // kernel per 512-row tile (152 aranges per request in the tail-source
