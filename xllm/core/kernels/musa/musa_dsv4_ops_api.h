@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace xllm::kernel::musa {
 
@@ -341,6 +342,17 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
     const torch::Tensor& table,
     int64_t start_position,
     const torch::Tensor& values);
+
+// Round 76 (XLLM_DSV41_SCATTER_WIDE_BATCHED): multi-segment pooled
+// variant — one claim + one commit launch (plus one owners zero-fill)
+// commit every request's verify rows. Returns false (no launch) for
+// more than 32 segments or non-contiguous / mixed-dtype tables or
+// values; the caller falls back to the per-request native calls.
+bool deepseek_v41_scatter_wide_prefill_cache_batched(
+    const torch::Tensor& cache,
+    const std::vector<torch::Tensor>& tables,
+    const std::vector<int64_t>& previous,
+    const std::vector<torch::Tensor>& values);
 
 void deepseek_v41_scatter_prefill_cache_native(const torch::Tensor& cache,
                                                const torch::Tensor& slots,

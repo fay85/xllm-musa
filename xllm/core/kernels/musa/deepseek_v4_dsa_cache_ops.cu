@@ -27,6 +27,7 @@ limitations under the License.
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
@@ -809,6 +810,122 @@ void launch_dsv41_scatter_wide_prefill_cache(const torch::Tensor& cache,
                                                     cache.size(1),
                                                     cache.size(2));
   check_musa_kernel_launch("dsv41 wide prefill cache commit");
+}
+
+// Round 76 (XLLM_DSV41_SCATTER_WIDE_BATCHED): the multi-segment arm of
+// the batched verify-chain wide commit. One claim launch + one commit
+// launch cover every entry's rows: flat row r maps to segment s via the
+// row_offset prefix (<= 32 compares) and runs that entry's slot
+// arithmetic verbatim — int64 page math on the entry's own table, the
+// same block/slot derivation, the same width-column copy, and the same
+// Claim ? thread-row : block-row indexing. Flat row numbering is
+// (request, row) lexicographic, so atomicMax(owners, row + 1) keeps the
+// same latest-wins winner the sequential per-request loop leaves in the
+// cache (a later request's rows are all greater). The single owners
+// zero-fill replaces the per-request zero-fills; every claim precedes
+// every commit on the same stream, so the final cache bytes are
+// identical for every slot-write pattern.
+constexpr int32_t kMaxScatterWideBatch = 32;
+
+struct ScatterWideSegment {
+  const void* table;
+  const uint16_t* values;
+  int64_t previous;
+  int32_t rows;
+  int32_t row_offset;
+  int32_t table_blocks;
+};
+
+struct ScatterWideBatch {
+  int32_t count;
+  int32_t total_rows;
+  ScatterWideSegment seg[kMaxScatterWideBatch];
+};
+
+template <typename Index, bool Claim>
+__global__ void dsv41_scatter_wide_prefill_cache_batched_kernel(
+    ScatterWideBatch batch,
+    uint16_t* __restrict__ cache,
+    int32_t* __restrict__ owners,
+    int64_t cache_blocks,
+    int64_t block_rows,
+    int64_t width) {
+  const int32_t row = static_cast<int32_t>(
+      Claim ? blockIdx.x * blockDim.x + threadIdx.x : blockIdx.x);
+  if (row >= batch.total_rows) {
+    return;
+  }
+  int32_t s = 0;
+  for (; s < batch.count; ++s) {
+    if (row < batch.seg[s].row_offset + batch.seg[s].rows) {
+      break;
+    }
+  }
+  if (s >= batch.count) {
+    return;
+  }
+  const ScatterWideSegment& seg = batch.seg[s];
+  const int64_t position = seg.previous + (row - seg.row_offset);
+  const int64_t block =
+      static_cast<const Index*>(seg.table)[(position / block_rows) %
+                                           seg.table_blocks];
+  if (block < 0 || block >= cache_blocks) {
+    return;
+  }
+  const int64_t slot = block * block_rows + position % block_rows;
+  if constexpr (Claim) {
+    atomicMax(owners + slot, row + 1);
+  } else if (owners[slot] == row + 1) {
+    for (int64_t column = threadIdx.x; column < width;
+         column += blockDim.x) {
+      cache[slot * width + column] =
+          seg.values[static_cast<int64_t>(row - seg.row_offset) * width +
+                     column];
+    }
+  }
+}
+
+template <typename Index>
+void launch_dsv41_scatter_wide_prefill_cache_batched(
+    const torch::Tensor& cache,
+    const std::vector<torch::Tensor>& tables,
+    const std::vector<int64_t>& previous,
+    const std::vector<torch::Tensor>& values) {
+  const auto stream = c10::musa::getCurrentMUSAStream().stream();
+  torch::Tensor owners = torch::zeros({cache.size(0) * cache.size(1)},
+                                      cache.options().dtype(torch::kInt32));
+  ScatterWideBatch batch;
+  batch.count = static_cast<int32_t>(tables.size());
+  int64_t total_rows = 0;
+  for (int64_t i = 0; i < static_cast<int64_t>(tables.size()); ++i) {
+    ScatterWideSegment& seg = batch.seg[i];
+    seg.table = tables[i].data_ptr();
+    seg.values = reinterpret_cast<const uint16_t*>(values[i].data_ptr());
+    seg.previous = previous[i];
+    seg.rows = static_cast<int32_t>(values[i].size(0));
+    seg.row_offset = static_cast<int32_t>(total_rows);
+    seg.table_blocks = static_cast<int32_t>(tables[i].size(1));
+    total_rows += values[i].size(0);
+  }
+  batch.total_rows = static_cast<int32_t>(total_rows);
+  uint16_t* output = reinterpret_cast<uint16_t*>(cache.data_ptr());
+  int32_t* owner = owners.data_ptr<int32_t>();
+  constexpr int32_t kOwnerThreads = 128;
+  dsv41_scatter_wide_prefill_cache_batched_kernel<Index, true>
+      <<<static_cast<uint32_t>(
+             (batch.total_rows + kOwnerThreads - 1) / kOwnerThreads),
+         kOwnerThreads,
+         0,
+         stream>>>(batch, output, owner, cache.size(0), cache.size(1),
+                   cache.size(2));
+  check_musa_kernel_launch("dsv41 wide prefill cache ownership batched");
+  dsv41_scatter_wide_prefill_cache_batched_kernel<Index, false>
+      <<<static_cast<uint32_t>(batch.total_rows),
+         kScatterCacheBlockSize,
+         0,
+         stream>>>(batch, output, owner, cache.size(0), cache.size(1),
+                   cache.size(2));
+  check_musa_kernel_launch("dsv41 wide prefill cache commit batched");
 }
 
 template <typename Index>
@@ -3219,6 +3336,77 @@ void deepseek_v41_scatter_wide_prefill_cache_native(
     launch_dsv41_scatter_wide_prefill_cache<int64_t>(
         cache, table, start_position, values);
   }
+}
+
+// Round 76 (XLLM_DSV41_SCATTER_WIDE_BATCHED): pooled multi-segment
+// launch. One claim grid + one commit grid (+ a single owners
+// zero-fill) commit every request's verify rows in the batched verify
+// chain (the collector's entries per layer). Segment i commits exactly
+// the bytes the per-request
+// deepseek_v41_scatter_wide_prefill_cache_native launch commits: flat
+// row numbering is (request, row) lexicographic, so the greatest-row
+// atomicMax winner is the row the sequential per-request loop writes
+// last, and every slot-write pattern (duplicates within or across
+// requests) lands the same final cache bytes. Validation mirrors the
+// native entry; shapes outside the fixed descriptor array — more than
+// 32 segments, non-contiguous tables or values, mixed table dtypes —
+// return false without launching and the caller falls back to the
+// per-entry loop, so every path stays bit-identical.
+bool deepseek_v41_scatter_wide_prefill_cache_batched(
+    const torch::Tensor& cache,
+    const std::vector<torch::Tensor>& tables,
+    const std::vector<int64_t>& previous,
+    const std::vector<torch::Tensor>& values) {
+  const int64_t n = static_cast<int64_t>(tables.size());
+  CHECK_EQ(static_cast<int64_t>(previous.size()), n);
+  CHECK_EQ(static_cast<int64_t>(values.size()), n);
+  if (n == 0 || n > kMaxScatterWideBatch) {
+    return false;
+  }
+  CHECK(cache.defined());
+  CHECK(cache.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(cache.dim(), 3);
+  CHECK(cache.is_contiguous());
+  CHECK_GT(cache.size(0), 0);
+  CHECK_GT(cache.size(1), 0);
+  CHECK_GT(cache.size(2), 0);
+  CHECK_EQ(cache.device(), tables.front().device());
+  CHECK_EQ(cache.device(), values.front().device());
+  CHECK(tables.front().scalar_type() == torch::kInt32 ||
+        tables.front().scalar_type() == torch::kInt64);
+  int64_t total_rows = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    const torch::Tensor& table = tables[i];
+    const torch::Tensor& value = values[i];
+    CHECK(table.defined() && value.defined());
+    CHECK_EQ(table.dim(), 2);
+    CHECK_EQ(table.size(0), 1);
+    CHECK_GT(table.size(1), 0);
+    CHECK_EQ(table.scalar_type(), tables.front().scalar_type());
+    CHECK_EQ(value.dim(), 2);
+    CHECK_EQ(value.size(1), cache.size(2));
+    CHECK_EQ(value.scalar_type(), cache.scalar_type());
+    const int64_t rows = value.size(0);
+    CHECK_GE(rows, 1);
+    CHECK_LE(rows, 16384);
+    CHECK_GE(previous[i], 0);
+    if (!table.is_contiguous() || !value.is_contiguous()) {
+      return false;
+    }
+    total_rows += rows;
+  }
+  CHECK_LE(total_rows, 16384);
+  CHECK_LT(total_rows, (int64_t(1) << 31));
+  torch::DeviceGuard guard(cache.device());
+  if (tables.front().scalar_type() == torch::kInt32) {
+    launch_dsv41_scatter_wide_prefill_cache_batched<int32_t>(
+        cache, tables, previous, values);
+  } else {
+    launch_dsv41_scatter_wide_prefill_cache_batched<int64_t>(
+        cache, tables, previous, values);
+  }
+  return true;
 }
 
 void deepseek_v4_scatter_cache(torch::Tensor cache,
