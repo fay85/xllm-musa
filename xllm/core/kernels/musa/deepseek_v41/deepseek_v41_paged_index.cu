@@ -268,6 +268,106 @@ int64_t column_blocks_of(int64_t channels) {
   return (channels + kSlotThreads - 1) / kSlotThreads;
 }
 
+// Round 75 (XLLM_DSV41_RING_TAIL_BATCHED): the multi-segment arm of the
+// batched verify chain. One flat grid-stride launch covers every entry's
+// [window | queries | compressed] copy units; each thread maps its unit
+// to a segment (<= 32 prefix-offset compares) and runs the exact R72 v3
+// body for that segment — identical int64 page arithmetic, identical
+// 16-byte vectorization decision (batch-wide: every base aligned or the
+// scalar fallback), identical zero rows before the sequence start. The
+// segment's output base is its pooled_rows.narrow(0, row_base, total)
+// slice, so the pooled buffer is bitwise what the per-entry
+// paged_ring_rows_with_tail launches produce; only the launch count
+// changes.
+constexpr int32_t kMaxRingTailBatch = 32;
+
+struct RingTailSegment {
+  const void* table;
+  const c10::BFloat16* current;
+  const c10::BFloat16* compressed;
+  c10::BFloat16* out;
+  int64_t previous;
+  int32_t queries;
+  int32_t compressed_rows;
+  int32_t units_offset;
+  int32_t units_count;
+};
+
+struct RingTailBatch {
+  int32_t count;
+  RingTailSegment seg[kMaxRingTailBatch];
+};
+
+template <typename TableType>
+__global__ void paged_ring_rows_with_tail_batched(
+    RingTailBatch batch,
+    const c10::BFloat16* __restrict__ cache,
+    int64_t window,
+    int64_t block_size,
+    int64_t table_columns,
+    int64_t cache_rows,
+    int64_t channels,
+    int32_t units_per_row,
+    int32_t total_units) {
+  const int32_t unit_stride =
+      static_cast<int32_t>(blockDim.x) *
+      static_cast<int32_t>(gridDim.x);
+  for (int32_t unit = static_cast<int32_t>(blockIdx.x) * blockDim.x +
+                      static_cast<int32_t>(threadIdx.x);
+       unit < total_units; unit += unit_stride) {
+    int32_t s = 0;
+    for (; s < batch.count; ++s) {
+      if (unit < batch.seg[s].units_offset + batch.seg[s].units_count) {
+        break;
+      }
+    }
+    if (s >= batch.count) {
+      break;  // unreachable: total_units == sum of segment unit counts
+    }
+    const RingTailSegment& seg = batch.seg[s];
+    const int32_t local = unit - seg.units_offset;
+    const int32_t row32 = local / units_per_row;
+    const int32_t unit_in_row = local - row32 * units_per_row;
+    const int64_t row = static_cast<int64_t>(row32);
+    const bool vectorized =
+        static_cast<int64_t>(units_per_row) * 8 == channels;
+    const c10::BFloat16* source = nullptr;
+    if (row < window) {
+      const int64_t position = seg.previous - window + row;
+      if (position >= 0) {
+        const int64_t page_index = floor_div_i64(position, block_size);
+        const int64_t page_column = page_index % table_columns;
+        const int64_t in_block = position - page_index * block_size;
+        const int64_t page = static_cast<int64_t>(
+            static_cast<const TableType*>(seg.table)[page_column]);
+        int64_t source_row = (page < 0 ? 0 : page) * block_size + in_block;
+        if (source_row < 0) {
+          source_row = 0;
+        }
+        if (source_row >= cache_rows) {
+          source_row = cache_rows - 1;
+        }
+        source = cache + source_row * channels;
+      }
+    } else if (row < window + seg.queries) {
+      source = seg.current + (row - window) * channels;
+    } else {
+      source = seg.compressed + (row - window - seg.queries) * channels;
+    }
+    c10::BFloat16* __restrict__ target = seg.out + row * channels;
+    if (vectorized) {
+      int4 value{0, 0, 0, 0};
+      if (source != nullptr) {
+        value = *reinterpret_cast<const int4*>(source + unit_in_row * 8);
+      }
+      *reinterpret_cast<int4*>(target + unit_in_row * 8) = value;
+    } else {
+      target[unit_in_row] =
+          source == nullptr ? c10::BFloat16(0) : source[unit_in_row];
+    }
+  }
+}
+
 }  // namespace
 
 void deepseek_v41_paged_scatter_commit(const torch::Tensor& cache,
@@ -598,6 +698,154 @@ void deepseek_v41_paged_ring_read_full_into(
   } else {
     launch(static_cast<const int64_t*>(table_contiguous.data_ptr()));
   }
+}
+
+// Round 75 (XLLM_DSV41_RING_TAIL_BATCHED): pooled multi-segment launch.
+// One paged_ring_rows_with_tail_batched grid fills every entry's
+// [window | queries | compressed] slice of the caller's pooled rows
+// tensor (segment i writes exactly the bytes the per-entry
+// read_full_into(pooled_rows.narrow(0, row_bases[i], total_i)) launch
+// writes). Validation mirrors read_full_into; shapes outside the fixed
+// descriptor array — more than 32 segments, non-contiguous or
+// mixed-dtype or mixed-width tables, non-positive totals — return false
+// without launching and the caller falls back to the per-entry loop, so
+// every path stays bit-identical.
+bool deepseek_v41_paged_ring_read_full_into_batched(
+    const torch::Tensor& cache,
+    const std::vector<torch::Tensor>& tables,
+    const std::vector<int64_t>& previous,
+    int64_t window,
+    const std::vector<torch::Tensor>& current,
+    const std::vector<torch::Tensor>& compressed,
+    const torch::Tensor& output,
+    const std::vector<int64_t>& row_bases) {
+  const int64_t n = static_cast<int64_t>(tables.size());
+  CHECK_EQ(static_cast<int64_t>(previous.size()), n);
+  CHECK_EQ(static_cast<int64_t>(current.size()), n);
+  CHECK_EQ(static_cast<int64_t>(compressed.size()), n);
+  CHECK_EQ(static_cast<int64_t>(row_bases.size()), n);
+  if (n == 0 || n > kMaxRingTailBatch) {
+    return false;
+  }
+  CHECK(cache.defined());
+  CHECK(cache.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(cache.dim(), 3);
+  CHECK_GT(cache.size(0) * cache.size(1), 0);
+  CHECK_GT(cache.size(2), 0);
+  CHECK_GE(window, 0);
+  CHECK_EQ(output.scalar_type(), cache.scalar_type());
+  CHECK_EQ(output.device(), cache.device());
+  CHECK_EQ(output.dim(), 2);
+  CHECK_EQ(output.size(1), cache.size(2));
+  CHECK(output.is_contiguous());
+  const auto aligned16 = [](const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15) == 0;
+  };
+  const int64_t channels = cache.size(2);
+  bool vectorized = (channels % 8) == 0 &&
+                    aligned16(output.data_ptr()) &&
+                    aligned16(cache.data_ptr());
+  for (int64_t i = 0; i < n; ++i) {
+    const torch::Tensor& table = tables[i];
+    const torch::Tensor& cur = current[i];
+    const torch::Tensor& comp = compressed[i];
+    CHECK(cur.defined());
+    CHECK_EQ(cur.device(), cache.device());
+    CHECK_EQ(cur.scalar_type(), cache.scalar_type());
+    CHECK_EQ(cur.dim(), 2);
+    CHECK_GT(cur.size(0), 0);
+    CHECK_LE(cur.size(0), 6);
+    CHECK_EQ(cur.size(1), channels);
+    CHECK(cur.is_contiguous());
+    CHECK_EQ(table.dim(), 2);
+    CHECK_EQ(table.size(0), 1);
+    CHECK_GT(table.size(1), 0);
+    if (!table.is_contiguous() ||
+        (table.scalar_type() != torch::kInt32 &&
+         table.scalar_type() != torch::kInt64) ||
+        table.scalar_type() != tables.front().scalar_type() ||
+        table.size(1) != tables.front().size(1)) {
+      return false;
+    }
+    if (comp.defined()) {
+      CHECK_EQ(comp.device(), cache.device());
+      CHECK_EQ(comp.scalar_type(), cache.scalar_type());
+      CHECK_EQ(comp.dim(), 2);
+      CHECK_EQ(comp.size(1), channels);
+      CHECK(comp.is_contiguous());
+      if (!aligned16(comp.data_ptr())) {
+        vectorized = false;
+      }
+    }
+    if (!aligned16(cur.data_ptr())) {
+      vectorized = false;
+    }
+  }
+  const int64_t units_per_row = vectorized ? channels / 8 : channels;
+  torch::DeviceGuard guard(cache.device());
+  RingTailBatch batch;
+  batch.count = static_cast<int32_t>(n);
+  int64_t units_offset = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t queries = current[i].size(0);
+    const int64_t compressed_rows =
+        compressed[i].defined() ? compressed[i].size(0) : 0;
+    const int64_t total = window + queries + compressed_rows;
+    if (total <= 0) {
+      return false;
+    }
+    CHECK_LE(row_bases[i] + total, output.size(0));
+    RingTailSegment& seg = batch.seg[i];
+    seg.table = tables[i].data_ptr();
+    seg.current = static_cast<const c10::BFloat16*>(current[i].data_ptr());
+    seg.compressed =
+        compressed[i].defined()
+            ? static_cast<const c10::BFloat16*>(compressed[i].data_ptr())
+            : nullptr;
+    seg.out = static_cast<c10::BFloat16*>(output.data_ptr()) +
+              row_bases[i] * channels;
+    seg.previous = previous[i];
+    seg.queries = static_cast<int32_t>(queries);
+    seg.compressed_rows = static_cast<int32_t>(compressed_rows);
+    seg.units_offset = static_cast<int32_t>(units_offset);
+    seg.units_count = static_cast<int32_t>(total * units_per_row);
+    units_offset += total * units_per_row;
+  }
+  const int64_t total_units = units_offset;
+  CHECK_LT(total_units, (int64_t(1) << 31));
+  constexpr int64_t kUnitsPerThread = 4;
+  const int64_t unit_stride = kSlotThreads * kUnitsPerThread;
+  const dim3 grid(static_cast<uint32_t>(
+      (total_units + unit_stride - 1) / unit_stride));
+  const int64_t table_columns = tables.front().size(1);
+  if (tables.front().scalar_type() == torch::kInt32) {
+    paged_ring_rows_with_tail_batched<int32_t>
+        <<<grid, kSlotThreads, 0, current_musa_stream(cache.device())>>>(
+            batch,
+            static_cast<const c10::BFloat16*>(cache.data_ptr()),
+            window,
+            cache.size(1),
+            table_columns,
+            cache.size(0) * cache.size(1),
+            channels,
+            static_cast<int32_t>(units_per_row),
+            static_cast<int32_t>(total_units));
+  } else {
+    paged_ring_rows_with_tail_batched<int64_t>
+        <<<grid, kSlotThreads, 0, current_musa_stream(cache.device())>>>(
+            batch,
+            static_cast<const c10::BFloat16*>(cache.data_ptr()),
+            window,
+            cache.size(1),
+            table_columns,
+            cache.size(0) * cache.size(1),
+            channels,
+            static_cast<int32_t>(units_per_row),
+            static_cast<int32_t>(total_units));
+  }
+  check_musa_kernel_launch("V4.1 paged ring read full batched");
+  return true;
 }
 
 namespace {

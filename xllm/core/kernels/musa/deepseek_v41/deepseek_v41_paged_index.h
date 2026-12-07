@@ -17,6 +17,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace xllm::kernel::musa {
 
@@ -92,6 +93,25 @@ void deepseek_v41_paged_ring_read_full_into(
     const torch::Tensor& current,
     const std::optional<torch::Tensor>& compressed,
     const torch::Tensor& output);
+
+// Round 75 (XLLM_DSV41_RING_TAIL_BATCHED): multi-segment pooled variant —
+// one launch fills every entry's [window | queries | compressed] slice of
+// the caller-owned pooled rows tensor (the batched verify chain's ring
+// reads, 8 requests per layer in one grid). Per-segment page arithmetic
+// and copies are identical to read_full_into, so the pooled buffer is
+// bitwise what the per-entry loop produces. Returns false (no launch)
+// for shapes outside the fixed 32-segment descriptor array or with
+// non-contiguous / mixed-dtype / mixed-width tables; the caller then
+// falls back to the per-entry loop.
+bool deepseek_v41_paged_ring_read_full_into_batched(
+    const torch::Tensor& cache,
+    const std::vector<torch::Tensor>& tables,
+    const std::vector<int64_t>& previous,
+    int64_t window,
+    const std::vector<torch::Tensor>& current,
+    const std::vector<torch::Tensor>& compressed,
+    const torch::Tensor& output,
+    const std::vector<int64_t>& row_bases);
 
 // Round 30: fused torch::arange(count, int64) + scalar add. The compressor
 // publish path previously launched the ATen arange fill plus a scalar-add

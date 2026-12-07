@@ -214,6 +214,50 @@ class DeepseekV41VerifyBatchCollector final {
         torch::empty({rows_total, channels}, swa_.options());
     torch::Tensor pooled_picks = torch::empty(
         {q_total, pooled_width}, swa_.options().dtype(torch::kInt32));
+    // Round 75 (XLLM_DSV41_RING_TAIL_BATCHED): one multi-segment
+    // paged_ring_rows_with_tail_batched launch fills every entry's
+    // [window | queries | compressed] pooled slice — flat unit grid over
+    // all segments, per-segment page arithmetic and copies identical to
+    // the per-entry kernel below, same bytes at the same addresses (each
+    // segment's output base is its pooled_rows.narrow(0, row_base, total)
+    // slice). The ring reads have no data dependency on the picks kernels
+    // (picks derive positions from current_kv and write pooled_picks), so
+    // issuing the batched read first is schedule-only. =0 — or a segment
+    // shape the wrapper does not cover (it returns false without
+    // launching) — runs the per-entry read loop verbatim (R74 state).
+    static const bool ring_tail_batched = util::get_bool_env(
+        "XLLM_DSV41_RING_TAIL_BATCHED", true);
+    bool ring_batch_launched = false;
+    if (ring_tail_batched) {
+      std::vector<torch::Tensor> ring_tables;
+      std::vector<int64_t> ring_previous;
+      std::vector<torch::Tensor> ring_current;
+      std::vector<torch::Tensor> ring_compressed;
+      std::vector<int64_t> ring_row_bases;
+      ring_tables.reserve(entries_.size());
+      ring_previous.reserve(entries_.size());
+      ring_current.reserve(entries_.size());
+      ring_compressed.reserve(entries_.size());
+      ring_row_bases.reserve(entries_.size());
+      int64_t ring_base = 0;
+      for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
+        const int64_t queries = entry.query.size(0);
+        const int64_t compressed_rows =
+            entry.compressed.has_value() ? entry.compressed->size(0) : 0;
+        ring_tables.push_back(entry.block_table);
+        ring_previous.push_back(entry.context_length - queries);
+        ring_current.push_back(entry.current_kv);
+        ring_compressed.push_back(entry.compressed.has_value()
+                                      ? *entry.compressed
+                                      : torch::Tensor());
+        ring_row_bases.push_back(ring_base);
+        ring_base += window_ + queries + compressed_rows;
+      }
+      ring_batch_launched =
+          kernel::musa::deepseek_v41_paged_ring_read_full_into_batched(
+              swa_, ring_tables, ring_previous, window_, ring_current,
+              ring_compressed, pooled_rows, ring_row_bases);
+    }
     int64_t rows_base = 0;
     int64_t q_base = 0;
     for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
@@ -230,14 +274,16 @@ class DeepseekV41VerifyBatchCollector final {
       const int64_t compressed_rows =
           entry.compressed.has_value() ? entry.compressed->size(0) : 0;
       const int64_t total = window_ + queries + compressed_rows;
-      kernel::musa::deepseek_v41_paged_ring_read_full_into(
-          swa_,
-          entry.block_table,
-          previous,
-          window_,
-          entry.current_kv,
-          entry.compressed,
-          pooled_rows.narrow(0, rows_base, total));
+      if (!ring_batch_launched) {
+        kernel::musa::deepseek_v41_paged_ring_read_full_into(
+            swa_,
+            entry.block_table,
+            previous,
+            window_,
+            entry.current_kv,
+            entry.compressed,
+            pooled_rows.narrow(0, rows_base, total));
+      }
       std::optional<torch::Tensor> extra;
       if (entry.picks.defined()) {
         extra = entry.picks;
