@@ -21,7 +21,9 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
+#include "framework/model/model_input_params.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -48,7 +50,9 @@ class Qwen4QSAImpl : public torch::nn::Module {
 
   torch::Tensor forward(const torch::Tensor& hidden,
                         const torch::Tensor& positions,
-                        const std::vector<int32_t>& cu_seqlens);
+                        const std::vector<int32_t>& cu_seqlens,
+                        KVCache& kv_cache,
+                        const AttentionMetadata& attn_metadata);
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix) const;

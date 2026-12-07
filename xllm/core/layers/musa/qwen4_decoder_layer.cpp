@@ -15,15 +15,33 @@ limitations under the License.
 
 #include "layers/musa/qwen4_decoder_layer.h"
 
+#include "core/layers/musa/pcp_context.h"
+
 #include <glog/logging.h>
 
 #include <algorithm>
+
+#include <vector>
 
 #include "layers/musa/normalized_hidden_states.h"
 
 namespace xllm {
 namespace layer {
 namespace {
+
+// PCP splits token rows. Qwen4 QSA has no context-parallel kernel, matching
+// vLLM, so attention and PLE run on the gathered sequence and the result is
+// sliced back to this rank. GDN already continues the recurrent state.
+torch::Tensor pcp_full_token_axis(const torch::Tensor& local,
+                                  const musa_pcp::Context& context) {
+  if (local.dim() <= 1) {
+    return musa_pcp::gather_rows(local, context);
+  }
+  const int64_t token_dim = local.dim() - 1;
+  auto token_first = local.transpose(0, token_dim).contiguous();
+  auto gathered = musa_pcp::gather_rows(token_first, context);
+  return gathered.transpose(0, token_dim).contiguous();
+}
 
 torch::Tensor& step_tokens_storage() {
   static torch::Tensor tokens;
@@ -139,13 +157,89 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
   (void)residual;
   (void)mrope_cos_sin;
   const auto& cu = input_params.attention.host.q_cu_seq_lens;
+  musa_pcp::Context* pcp = attn_metadata.pcp_context;
+  const bool pcp_rows =
+      pcp != nullptr && x.size(0) != pcp->row_offsets.back();
   if (ple_) {
-    x = ple_->forward(x, qwen4_step_tokens(), cu, positions);
+    if (pcp_rows) {
+      auto full_x = musa_pcp::gather_rows(x, *pcp);
+      auto full_positions = pcp_full_token_axis(positions, *pcp);
+      const std::vector<int32_t> full_cu = {
+          0, static_cast<int32_t>(full_x.size(0))};
+      auto full_out =
+          ple_->forward(full_x, qwen4_step_tokens(), full_cu, full_positions);
+      x = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
+    } else {
+      x = ple_->forward(x, qwen4_step_tokens(), cu, positions);
+    }
   }
   auto attention = attn_hc_->mix(x);
   torch::Tensor attention_out;
   if (full_attention_) {
-    attention_out = self_attn_->forward(attention.block_input, positions, cu);
+    if (pcp_rows) {
+      auto full_input = musa_pcp::gather_rows(attention.block_input, *pcp);
+      auto full_positions = pcp_full_token_axis(positions, *pcp);
+      const std::vector<int32_t> full_cu = {
+          0, static_cast<int32_t>(full_input.size(0))};
+      auto full_out = self_attn_->forward(
+          full_input, full_positions, full_cu, kv_cache, attn_metadata);
+      attention_out = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
+    } else {
+      attention_out = self_attn_->forward(
+          attention.block_input, positions, cu, kv_cache, attn_metadata);
+    }
+  } else if (pcp_rows) {
+    // Rank 0's prefix matches a single-GPU prefill of the same tokens. The
+    // Mate continuation on rank 1 does not match the tail of that prefill
+    // (Qwen4 has 32 value heads; the Qwen3.8 handoff stays on its own path).
+    // Both ranks gather so the collective stays paired. Rank 0 then runs only
+    // its prefix. Rank 1 reruns the whole sequence and keeps its own tail, so
+    // the spliced output is the full-sequence result and its recurrent state
+    // is the one decode reads.
+    auto full_input = musa_pcp::gather_rows(attention.block_input, *pcp);
+    AttentionMetadata meta = attn_metadata;
+    meta.pcp_context = nullptr;
+    NormalizedHiddenStates normed;
+    if (pcp->cp_rank == 0) {
+      normed.values = attention.block_input;
+      attention_out = linear_attn_->forward(
+          normed, meta, kv_cache, input_params);
+    } else {
+      const int32_t n = static_cast<int32_t>(full_input.size(0));
+      int32_t history = 0;
+      if (!attn_metadata.kv_seq_lens_vec.empty()) {
+        history = attn_metadata.kv_seq_lens_vec[0] - n;
+        if (history < 0) {
+          history = 0;
+        }
+      }
+      meta.is_prefill = history == 0;
+      meta.is_chunked_prefill = history > 0;
+      meta.max_query_len = n;
+      meta.max_seq_len = history + n;
+      meta.total_kv_len = history + n;
+      meta.q_seq_lens_vec = {n};
+      meta.kv_seq_lens_vec = {history + n};
+      const auto idx_opt = torch::TensorOptions()
+                               .dtype(torch::kInt32)
+                               .device(full_input.device());
+      meta.q_cu_seq_lens = torch::tensor(std::vector<int32_t>{0, n}, idx_opt);
+      meta.kv_cu_seq_lens =
+          torch::tensor(std::vector<int32_t>{0, history + n}, idx_opt);
+      meta.q_seq_lens = torch::tensor(std::vector<int32_t>{n}, idx_opt);
+      meta.kv_seq_lens =
+          torch::tensor(std::vector<int32_t>{history + n}, idx_opt);
+      meta.has_initial_states = torch::full(
+          {1},
+          history > 0,
+          torch::TensorOptions()
+              .dtype(torch::kBool)
+              .device(full_input.device()));
+      normed.values = full_input;
+      auto full_out =
+          linear_attn_->forward(normed, meta, kv_cache, input_params);
+      attention_out = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
+    }
   } else {
     NormalizedHiddenStates normed;
     normed.values = attention.block_input;

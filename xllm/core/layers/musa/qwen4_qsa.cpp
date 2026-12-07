@@ -17,6 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <vector>
+
+#include "core/kernels/ops_api.h"
+#include "core/layers/common/attention_metadata.h"
+#include "core/layers/musa/pcp_context.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -29,6 +35,79 @@ namespace layer {
 namespace {
 
 constexpr int64_t kQueryChunk = 32;
+
+torch::Tensor slots_for_qsa_keys(const AttentionMetadata& attn_metadata,
+                                 int64_t rows) {
+  if (attn_metadata.pcp_context != nullptr &&
+      attn_metadata.pcp_context->global_slot_mapping.defined() &&
+      attn_metadata.pcp_context->global_slot_mapping.numel() == rows) {
+    return attn_metadata.pcp_context->global_slot_mapping;
+  }
+  if (attn_metadata.slot_mapping.defined() &&
+      attn_metadata.slot_mapping.numel() == rows) {
+    return attn_metadata.slot_mapping;
+  }
+  return torch::Tensor();
+}
+
+void store_qsa_kv(const torch::Tensor& key,
+                  const torch::Tensor& value,
+                  const torch::Tensor& slots,
+                  KVCache& kv_cache) {
+  if (!slots.defined() || key.size(0) == 0 || slots.numel() != key.size(0)) {
+    return;
+  }
+  const torch::Tensor k_cache = kv_cache.get_k_cache();
+  const torch::Tensor v_cache = kv_cache.get_v_cache();
+  if (!k_cache.defined() || !v_cache.defined() || k_cache.numel() == 0 ||
+      v_cache.numel() == 0) {
+    return;
+  }
+  xllm::kernel::ReshapePagedCacheParams params;
+  params.key = key.contiguous();
+  params.value = value.contiguous();
+  params.k_cache = k_cache;
+  params.v_cache = v_cache;
+  params.slot_mapping =
+      slots.to(torch::TensorOptions().dtype(torch::kInt32).device(key.device()))
+          .contiguous();
+  params.direction = false;
+  xllm::kernel::reshape_paged_cache(params);
+}
+
+torch::Tensor history_slots(const AttentionMetadata& attn_metadata,
+                            int64_t count,
+                            int64_t block_size,
+                            const torch::Device& device) {
+  if (count <= 0 || block_size <= 0 || !attn_metadata.block_table.defined() ||
+      attn_metadata.block_table.numel() == 0) {
+    return torch::Tensor();
+  }
+  const torch::Tensor row = attn_metadata.block_table.dim() == 1
+                                ? attn_metadata.block_table
+                                : attn_metadata.block_table[0];
+  const torch::Tensor cpu = row.to(torch::kCPU).to(torch::kLong);
+  if (cpu.numel() * block_size < count) {
+    return torch::Tensor();
+  }
+  std::vector<int64_t> ids;
+  ids.reserve(static_cast<size_t>(count));
+  for (int64_t token = 0; token < count; ++token) {
+    const int64_t block = cpu[token / block_size].item<int64_t>();
+    if (block < 0) {
+      return torch::Tensor();
+    }
+    ids.push_back(block * block_size + (token % block_size));
+  }
+  return torch::tensor(
+      ids, torch::TensorOptions().dtype(torch::kLong).device(device));
+}
+
+torch::Tensor gather_qsa_rows(const torch::Tensor& cache,
+                              const torch::Tensor& slots) {
+  return cache.view({-1, cache.size(2), cache.size(3)}).index_select(0, slots);
+}
+
 
 void apply_rope(PartialRotaryEmbedding& rotary,
                 const torch::Tensor& positions,
@@ -319,7 +398,9 @@ torch::Tensor Qwen4QSAImpl::attend_cached(const torch::Tensor& query,
 
 torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
                                     const torch::Tensor& positions,
-                                    const std::vector<int32_t>& cu_seqlens) {
+                                    const std::vector<int32_t>& cu_seqlens,
+                                    KVCache& kv_cache,
+                                    const AttentionMetadata& attn_metadata) {
   const int64_t tokens = hidden.size(0);
   auto qkv = qkv_proj_->forward(hidden);
   auto query = qkv.slice(-1, 0, q_size_).view({tokens, num_heads_, head_dim_});
@@ -386,6 +467,10 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
             ? 0
             : request_positions.flatten()[0].item<int64_t>();
     torch::Tensor request_out;
+    store_qsa_kv(request_key,
+                 request_value,
+                 slots_for_qsa_keys(attn_metadata, request_key.size(0)),
+                 kv_cache);
     if (one_sequence && first_position == 0) {
       cached_k_ = request_key.contiguous();
       cached_v_ = request_value.contiguous();
@@ -403,6 +488,34 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
           attend_cached(request_query, all_key, all_value, first_position);
       cached_k_ = all_key;
       cached_v_ = all_value;
+    } else if (one_sequence && first_position > 0) {
+      const torch::Tensor k_cache = kv_cache.get_k_cache();
+      const torch::Tensor v_cache = kv_cache.get_v_cache();
+      torch::Tensor hist_slots;
+      if (k_cache.defined() && v_cache.defined() && k_cache.dim() == 4 &&
+          k_cache.size(1) > 0) {
+        hist_slots = history_slots(attn_metadata,
+                                   first_position,
+                                   k_cache.size(1),
+                                   request_key.device());
+      }
+      if (hist_slots.defined()) {
+        const torch::Tensor hist_k = gather_qsa_rows(k_cache, hist_slots);
+        const torch::Tensor hist_v = gather_qsa_rows(v_cache, hist_slots);
+        auto all_key = torch::cat({hist_k, request_key}, /*dim=*/0);
+        auto all_value = torch::cat({hist_v, request_value}, /*dim=*/0);
+        request_out =
+            attend_cached(request_query, all_key, all_value, first_position);
+        cached_k_ = all_key;
+        cached_v_ = all_value;
+      } else {
+        request_out = attend_request(request_query,
+                                     request_key,
+                                     request_value,
+                                     index_query.slice(0, begin, end),
+                                     raw_index_key.slice(0, begin, end),
+                                     request_positions);
+      }
     } else {
       request_out = attend_request(request_query,
                                    request_key,

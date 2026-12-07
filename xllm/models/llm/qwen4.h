@@ -65,9 +65,8 @@ class Qwen4ModelImpl : public Qwen3NextModelImpl {
     layer::bind_qwen4_step_tokens(tokens);
     const int64_t hc_count = model_args_.hc_count();
     CHECK_GT(hc_count, 1);
-    CHECK_EQ(hidden.size(0), tokens.size(0))
-        << "Qwen4 hyper-connection expand does not yet follow sequence "
-           "sharding or context parallel; run this model with TP1";
+    // vLLM expands only the rows this rank owns. PCP has already sharded
+    // those rows, so the local hidden can be shorter than the full token list.
     if (hidden.size(-1) == model_args_.hidden_size() * hc_count) {
       return hidden;
     }

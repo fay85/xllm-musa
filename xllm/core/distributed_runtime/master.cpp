@@ -445,9 +445,10 @@ std::optional<std::string> validate_model_cp(const Options& options,
       return "MUSA CP supports only the generate task";
     }
     const bool deepseek_text_target = model_type == "deepseek_v4";
-    if (!is_qwen3_5_target_model_type(model_type) && !deepseek_text_target) {
-      return "MUSA CP supports only Qwen3.5 or DeepSeek-V4 text targets, got "
-             "model_type=" +
+    if (!is_qwen3_5_target_model_type(model_type) &&
+        !is_qwen4_moe_model_type(model_type) && !deepseek_text_target) {
+      return "MUSA CP supports only Qwen3.5, Qwen4, or DeepSeek-V4 text "
+             "targets, got model_type=" +
              model_type;
     }
     if (options.cp_size() != 2 || options.dp_size() < 1 ||
