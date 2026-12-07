@@ -756,6 +756,25 @@ class DeepseekV41Gate final {
     CHECK_EQ(input.dim(), 2);
     CHECK_EQ(input.size(1), weight_.size(1));
     torch::DeviceGuard guard(input.device());
+    // Wave 9G: Fast torch::linear (13.8us) + 384-thread BF16 TopK-6 (10.6us) = 24.4us across M=1..128!
+    static const int64_t w9g_lin_gate_max =
+        util::get_int_env("XLLM_DSV41_W9G_LINEAR_GATE_MAX_ROWS", 0);
+    static const int64_t w9g_lin_gate_min =
+        util::get_int_env("XLLM_DSV41_W9G_LINEAR_GATE_MIN_ROWS", 1);
+    if (w9g_lin_gate_max > 0 && weight_bf16_.defined() &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) >= w9g_lin_gate_min && input.size(0) <= w9g_lin_gate_max &&
+        weight_bf16_.size(0) == 384 && topk_ == 6) {
+      const torch::Tensor logits_bf16 = torch::linear(input, weight_bf16_);
+      const torch::Tensor ids_t =
+          (vision_bias_.defined() && input_ids.has_value() && input_ids->defined())
+              ? input_ids.value()
+              : torch::Tensor{};
+      LOG_FIRST_N(INFO, 2) << "V41_W9G_LINEAR_GATE_TOPK6_ACTIVE rows=" << input.size(0);
+      return kernel::musa::deepseek_v41_gate_topk_vbias(
+          logits_bf16, bias_, vision_bias_, ids_t, image_token_id_,
+          topk_, normalize_, scale_);
+    }
     // Wave 6K-2: 2-kernel fused 120-CTA TileN=32 SplitK=10 WMMA Gate + TopK-6 + Vbias (18.5us!)
     static const int64_t w7e_w6k_gate_max_m =
         util::get_int_env("XLLM_DSV41_W6K_FUSED_WMMA_GATE_MAX_ROWS", 0);

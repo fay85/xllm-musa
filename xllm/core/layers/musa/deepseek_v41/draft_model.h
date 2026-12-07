@@ -357,8 +357,9 @@ class DeepseekV41DraftModel final {
     hidden = deepseek_v41_gather_bf16_bits(
         hidden, attention_group_, gather_bf16_bits_);
     torch::Tensor pre_mix;
+    // W9E_FAST_DRAFT_INIT: always use 1-kernel fused draft init unless explicitly disabled
     static const bool w5r_fast_draft_init =
-        util::get_bool_env("XLLM_DSV41_W5R_FAST_DRAFT_MARKOV", true);
+        util::get_bool_env("XLLM_DSV41_W9_FAST_DRAFT_INIT", true);
     if (w5r_fast_draft_init && (hidden.size(1) % 8) == 0 &&
         hidden.scalar_type() == torch::kBFloat16) {
       std::tie(hidden, pre_mix) = kernel::musa::v13_draft_init_mhc_hidden_pre(hidden);
@@ -440,6 +441,14 @@ class DeepseekV41DraftModel final {
         head_.scalar_type() == torch::kBFloat16 &&
         (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0) {
       return kernel::musa::v13_w5u_wmma_bf16_gemm(hidden, head_, 0);
+    }
+    static const bool w9l_pad16 =
+        util::get_bool_env("XLLM_DSV41_W9L_DRAFT_LMHEAD_PAD16", true);
+    if (w9l_pad16 && hidden.size(0) > 0 && hidden.size(0) < 16) {
+      const int64_t orig_m = hidden.size(0);
+      torch::Tensor pad = torch::zeros({16, hidden.size(1)}, hidden.options());
+      pad.narrow(0, 0, orig_m).copy_(hidden);
+      return torch::nn::functional::linear(pad, head_).narrow(0, 0, orig_m);
     }
     return torch::nn::functional::linear(hidden, head_);
   }

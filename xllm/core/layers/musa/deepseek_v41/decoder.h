@@ -350,9 +350,11 @@ class DeepseekV41Decoder final {
       const int64_t eff_ar_mhc_max_s = w7f_ar_mhc_max_m_s > 0
           ? w7f_ar_mhc_max_m_s
           : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
+      static const bool w9k_pf_fused_ar_mhc =
+          util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false);
       const bool try_fuse_attn =
           fused_ar_mhc_attn && fuse_mid_attn && !fuse_meta_norm_attn &&
-          use_fast_mhc && shared.decode_capacity > 0 &&
+          use_fast_mhc && (shared.decode_capacity > 0 || (w9k_pf_fused_ar_mhc && prefer_tp8_pf)) &&
           attention_.decode_h8_enabled() && normalized.size(0) <= eff_ar_mhc_max_s &&
           !config_.decode_ffn_tail_graph;
       attn_output = attention_.forward(normalized,
@@ -506,23 +508,51 @@ class DeepseekV41Decoder final {
                                                        &group);
     }
     pfm(pfe2);
-    residual =
-        attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
-    auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
-        ffn_hc_.prepare(residual, attn_pre);
+    // W9E_PF_FUSED_MHC: fuse attn_combine + ffn_meta + post_attn_norm in partitioned prefill!
+    static const bool w9_pf_fused_mhc =
+        util::get_bool_env("XLLM_DSV41_W9_PF_FUSED_MHC", false);
+    torch::Tensor ffn_pre, ffn_post, ffn_comb, ffn_local;
     std::optional<torch::Tensor> ffn_local_fp8;
-    torch::Tensor ffn_local;
     const std::optional<double> fp8_scale = moe_.prefill_fused_fp8_local_scale(
         static_cast<int64_t>(rows) * group.world_size());
-    if (fp8_scale.has_value()) {
-      std::tie(ffn_local, ffn_local_fp8) =
-          deepseek_v41_rms_norm_fp8_static(ffn_input,
-                                           weights_.post_attention_norm,
-                                           config_.attention.epsilon,
-                                           *fp8_scale);
-      LOG_FIRST_N(INFO, 2) << "V41_W5E_R31_NORM_FP8_ACTIVE local_rows=" << rows;
+    if (w9_pf_fused_mhc && !fp8_scale.has_value() &&
+        ffn_hc_.can_fused_decode_mhc(residual.size(0))) {
+      std::tie(residual, ffn_local, ffn_pre, ffn_post, ffn_comb) =
+          kernel::musa::v13_mhc_post_norm_and_meta(
+              attn_output, residual, attn_post, attn_comb, attn_pre,
+              weights_.post_attention_norm, config_.attention.epsilon,
+              ffn_hc_.fn_bf16(), ffn_hc_.fn_fp32(), ffn_hc_.scale(), ffn_hc_.base(),
+              ffn_hc_.norm_eps(), ffn_hc_.sinkhorn_iters(), ffn_hc_.sinkhorn_eps(),
+              false);
+    } else if (w9_pf_fused_mhc && fp8_scale.has_value() &&
+               ffn_hc_.can_fused_decode_mhc(residual.size(0))) {
+      torch::Tensor ffn_norm_bf16;
+      std::tie(residual, ffn_norm_bf16, ffn_pre, ffn_post, ffn_comb) =
+          kernel::musa::v13_mhc_post_norm_and_meta(
+              attn_output, residual, attn_post, attn_comb, attn_pre,
+              weights_.post_attention_norm, config_.attention.epsilon,
+              ffn_hc_.fn_bf16(), ffn_hc_.fn_fp32(), ffn_hc_.scale(), ffn_hc_.base(),
+              ffn_hc_.norm_eps(), ffn_hc_.sinkhorn_iters(), ffn_hc_.sinkhorn_eps(),
+              false);
+      ffn_local = std::move(ffn_norm_bf16);
+      ffn_local_fp8 = kernel::musa::deepseek_v41_pack_gather_fp8(
+          ffn_local.contiguous(), *fp8_scale);
     } else {
-      ffn_local = norm(ffn_input, weights_.post_attention_norm);
+      residual =
+          attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
+      torch::Tensor ffn_input;
+      std::tie(ffn_input, ffn_pre, ffn_post, ffn_comb) =
+          ffn_hc_.prepare(residual, attn_pre);
+      if (fp8_scale.has_value()) {
+        std::tie(ffn_local, ffn_local_fp8) =
+            deepseek_v41_rms_norm_fp8_static(ffn_input,
+                                             weights_.post_attention_norm,
+                                             config_.attention.epsilon,
+                                             *fp8_scale);
+        LOG_FIRST_N(INFO, 2) << "V41_W5E_R31_NORM_FP8_ACTIVE local_rows=" << rows;
+      } else {
+        ffn_local = norm(ffn_input, weights_.post_attention_norm);
+      }
     }
     pfm(pfe3);
     const auto ffn_output = moe_.forward_partitioned_prefill(
@@ -1937,7 +1967,9 @@ class DeepseekV41Decoder final {
     bool ffn_meta_in_flight = false;
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ffn_meta_future;
     DeepseekV41MhcMetaOverlap* ffn_meta_ov = nullptr;
-    if (mhc_meta_ov_mid && is_decode_step) {
+    static const bool w9k_pf_meta_ov =
+        util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false);
+    if (mhc_meta_ov_mid && (is_decode_step || w9k_pf_meta_ov)) {
       auto& ov = DeepseekV41MhcMetaOverlap::for_device(residual.device());
       if (ov.can_fork()) {
         ffn_meta_ov = &ov;

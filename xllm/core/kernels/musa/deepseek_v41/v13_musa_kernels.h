@@ -207,6 +207,13 @@ void v13_w8t_dspark_reduce_tp_top2_depth1(
     float low_conf_margin,
     float d1_margin_bias);
 
+// W9R_TREE3B_Q10_DECL
+void v13_w9r_dspark_reduce_tp_top2_depth1_3b(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& prev_alt_d1_out,
+    torch::Tensor& tokens_out);
+
 void v13_w8t_dspark_markov_local_pack_argmax_sel(
     const torch::Tensor& local_logits_3d,  // [B, 5, v_local]
     const torch::Tensor& best_depth_in,    // [B] int32 (0 -> k=1, 1 -> k=2)
@@ -440,6 +447,12 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
     bool normalize,
     double scale);
 
+torch::Tensor v13_w9q_sqmma_qb_rope_m16(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_bf16,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table);
+
 torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(
     const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=96, K%32==0)
     const torch::Tensor& w13_bf16,     // [2*N_half, K] BF16 (N%16==0)
@@ -585,5 +598,9 @@ void v13_w8x_dspark_reduce_tp_min_margin(
     torch::Tensor& min_margin_buf,
     int64_t col,
     int64_t out_margin_col);
+
+// Wave 9G: Fast 1-warp-per-128-col BF16 -> float8_e4m3fn + [M, K/128] FP32 scale (~2.5us)
+std::tuple<torch::Tensor, torch::Tensor> v13_w9g_bf16_to_fp8_b128(
+    const torch::Tensor& x);
 
 }  // namespace xllm::kernel::musa

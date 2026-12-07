@@ -209,7 +209,15 @@ void PrefillFirstPolicy::schedule(
         eff_wait = dp_t1_wait;
       }
 
-      if (eff_wait > 0.0) {
+      static const int64_t dp_nf_toks = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_NEAR_FINISH_TOKS");
+        return (e && e[0]) ? std::atoll(e) : int64_t{0};
+      }();
+      static const double dp_nf_wait = []() {
+        const char* e = std::getenv("XLLM_VLM_DECODE_PRIO_NEAR_FINISH_MAX_WAIT_MS");
+        return (e && e[0]) ? std::atof(e) : 0.0;
+      }();
+      if (eff_wait > 0.0 || (dp_nf_toks > 0 && dp_nf_wait > 0.0)) {
         const absl::Time now = absl::Now();
         double oldest_wait_ms = 0.0;
         for (auto it = state.prefill_queue.begin();
@@ -221,6 +229,24 @@ void PrefillFirstPolicy::schedule(
             if (w_ms > oldest_wait_ms) oldest_wait_ms = w_ms;
           }
         }
+        bool near_finish_defer = false;
+        if (dp_nf_toks > 0 && dp_nf_wait > 0.0 && oldest_wait_ms < dp_nf_wait) {
+          for (auto it = state.decode_queue.begin();
+               it != state.decode_queue.end();
+               ++it) {
+            if (*it != nullptr && !(*it)->sequences().empty()) {
+              const auto& seq = (*it)->sequences()[0];
+              if (seq != nullptr && seq->stopping_checker() != nullptr) {
+                const size_t max_g = seq->stopping_checker()->get_max_generated_tokens();
+                const size_t cur_g = seq->num_generated_tokens();
+                if (max_g > cur_g && static_cast<int64_t>(max_g - cur_g) <= dp_nf_toks) {
+                  near_finish_defer = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
         const double kv_util =
             (state.kv_cache_manager != nullptr)
                 ? static_cast<double>(state.kv_cache_manager->kv_cache_utilization())
@@ -230,8 +256,9 @@ void PrefillFirstPolicy::schedule(
             (dp_kv_defer_util > 0.0 && kv_util >= dp_kv_defer_util);
         const bool small_decode_drain =
             (dp_drain_small > 0 && dp_decode_q <= dp_drain_small);
-        if (oldest_wait_ms < eff_wait &&
-            (need_more_reqs || kv_pressure_defer || small_decode_drain)) {
+        if (near_finish_defer ||
+            (eff_wait > 0.0 && oldest_wait_ms < eff_wait &&
+             (need_more_reqs || kv_pressure_defer || small_decode_drain))) {
           defer_new_prefill = true;
         } else {
           LOG_FIRST_N(INFO, 24)

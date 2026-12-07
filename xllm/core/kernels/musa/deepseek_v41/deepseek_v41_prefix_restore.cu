@@ -599,12 +599,13 @@ __global__ void commit_tree_branch_b_fused_byval_kernel(
   const int64_t r = req_indices_val.v[k];
   const int64_t L = branch_b_lens_val.v[k];  // 2 or 3
   const int64_t p = begins_val.v[k];
-  // W8T_COMMIT_BRANCH_B_D0_D1:
-  // L in {2, 3}: Depth-0 Branch B win; L in {13, 14}: Depth-1 Branch B win (eff_L = L - 10 in {3, 4})
-  if (L < 2 || (per_req_q != 6 && per_req_q != 8)) return;
-  const int64_t b_slot = per_req_q - 2;         // 4 for q=6, 6 for q=8
-  const int64_t last_g = (per_req_q >> 1) - 1;  // 2 for q=6, 3 for q=8
+  // W9R_COMMIT_BRANCH_TREE3B:
+  // L in {2, 3}: Depth-0 Branch B win (q=10 -> b_slot=6, last_g=3);
+  // L in {13, 14}: Depth-1 Branch C/B win (q=10 -> b_slot=8, last_g=4, eff_L = L - 10 in {3, 4})
+  if (L < 2 || (per_req_q != 6 && per_req_q != 8 && per_req_q != 10)) return;
   const bool is_d1 = (L >= 10);
+  const int64_t b_slot = (per_req_q == 10 && !is_d1) ? 6 : (per_req_q - 2);
+  const int64_t last_g = (per_req_q == 10 && !is_d1) ? 3 : ((per_req_q >> 1) - 1);
   const int64_t eff_L = is_d1 ? (L - 10) : L;
 
   const DeepseekV41BatchCacheDesc d = descs[t];
@@ -709,7 +710,7 @@ void deepseek_v41_commit_tree_branch_b_fused(
     const std::vector<int64_t>& branch_b_lens,
     const std::vector<int64_t>& begins) {
   const int64_t K = static_cast<int64_t>(req_indices.size());
-  if (K == 0 || snap.num_tensors == 0 || (snap.per_req_q != 6 && snap.per_req_q != 8)) return;  // W8R_COMMIT_HOST_Q6_Q8
+  if (K == 0 || snap.num_tensors == 0 || (snap.per_req_q != 6 && snap.per_req_q != 8 && snap.per_req_q != 10)) return;  // W9R_COMMIT_HOST_Q6_Q8_Q10
   CHECK_EQ(K, static_cast<int64_t>(branch_b_lens.size()));
   CHECK_EQ(K, static_cast<int64_t>(begins.size()));
   CHECK_LE(K, 32);

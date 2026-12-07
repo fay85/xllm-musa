@@ -788,18 +788,20 @@ class DeepseekV41Moe final {
         util::get_int_env("XLLM_DSV41_W6K_NONPART_BF16_MAX_ROWS", 1536);
     static const int64_t w6k_nonpart_rag_min =
         util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024);
-    // W8O_MOE_M128_DECODE: keep B=16, q=8 (rows=128) on fast decode W4A8 path!
+    static const bool w9n_compact_pf_128_en =
+        util::get_bool_env("XLLM_DSV41_W9_COMPACT_PF_128", false);
+    const int64_t w9n_nonpart_min_rows = w9n_compact_pf_128_en ? int64_t{128} : int64_t{129};
     const bool use_w6k_nonpart_bf16 =
         w6k_nonpart_bf16 &&
         config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 128 && input.size(0) <= w6k_nonpart_max;
+        input.size(0) >= w9n_nonpart_min_rows && input.size(0) <= w6k_nonpart_max;
     torch::Tensor routed;
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       if (use_w6k_nonpart_bf16) {
         static const int64_t w8j_compact_pf_max =
             util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS", 0);
-        if (w8j_compact_pf_max > 0 && input.size(0) >= 129 &&
+        if (w8j_compact_pf_max > 0 && input.size(0) >= w9n_nonpart_min_rows &&
             input.size(0) <= w8j_compact_pf_max) {
           routed = w4a8_->forward_compact_prefill(
               input, indices, route_weights, /*output_bf16=*/true);
@@ -820,8 +822,17 @@ class DeepseekV41Moe final {
                 input, indices, route_weights, /*output_bf16=*/true);
           }
         } else {
-          routed = forward_w4a8(
-              input, indices, route_weights, /*output_bf16=*/true);
+          // W9E_COMPACT_PF_128: optional 0-sync W8J compact prefill for rows in [128, 256]
+          static const bool w9_compact_pf_128 =
+              util::get_bool_env("XLLM_DSV41_W9_COMPACT_PF_128", false);
+          if (w9_compact_pf_128 && input.size(0) >= 128 && input.size(0) <= 256) {
+            routed = w4a8_->forward_compact_prefill(
+                input, indices, route_weights, /*output_bf16=*/true);
+          }
+          if (!routed.defined()) {
+            routed = forward_w4a8(
+                input, indices, route_weights, /*output_bf16=*/true);
+          }
         }
         LOG_FIRST_N(INFO, 2) << "V41_W6K_NONPART_BF16_PREFILL_ACTIVE rows=" << input.size(0);
       } else if (!config_.prefill_ragged_provider.empty() && input.size(0) > 384 &&
@@ -1180,8 +1191,10 @@ class DeepseekV41Moe final {
         local.scalar_type() == torch::kBFloat16;
     static const int64_t w8j_compact_pf_max_part =
         util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS", 0);
+    static const int64_t w9f_compact_pf_min_rows =
+        util::get_int_env("XLLM_DSV41_W9F_COMPACT_PF_MIN_ROWS", 129);
     if (use_ragged && w8j_compact_pf_max_part > 0 &&
-        input.size(0) >= 129 && input.size(0) <= w8j_compact_pf_max_part) {
+        input.size(0) >= w9f_compact_pf_min_rows && input.size(0) <= w8j_compact_pf_max_part) {
       routed = w4a8_->forward_compact_prefill(
           input, indices, weights, direct_bf16);
     }

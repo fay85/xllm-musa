@@ -540,7 +540,7 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
       e != nullptr && e[0] != '\0') {
     const int64_t req = std::stoll(e);
     if (req >= 8 * 1024 * 1024 && (req % (8 * 1024 * 1024)) == 0 &&
-        req <= 64 * 1024 * 1024) {
+        req <= 128 * 1024 * 1024) {
       max_size_bytes_ = req;
     }
   }
@@ -894,8 +894,12 @@ std::optional<torch::Tensor> MusaCustomAllReduce::reduce_scatter(
   }
   const int64_t bytes = static_cast<int64_t>(input.nbytes());
   const int64_t slice_bytes = bytes / world_size_;
+  static const bool w9f_push_coll_rs =
+      util::get_bool_env("XLLM_DSV41_W9F_PUSH_COLL", false);
   const int64_t rs_limit =
-      (max_size_bytes_ >= 8 * 1024 * 1024) ? (max_size_bytes_ / 2) : max_size_bytes_;
+      (max_size_bytes_ >= 8 * 1024 * 1024)
+          ? (w9f_push_coll_rs ? max_size_bytes_ : (max_size_bytes_ / 2))
+          : max_size_bytes_;
   if (slice_bytes <= 0 || slice_bytes % 16 != 0 || bytes > rs_limit) {
     return std::nullopt;
   }

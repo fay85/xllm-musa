@@ -188,7 +188,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   // before its draft forward.
   void prepare_decode_input(ForwardInput& input);
   void prepare_query_inputs(const ForwardInput& input,
-                            ForwardInput& query_input);
+                            ForwardInput& query_input,
+                            int32_t num_spec_override = -1);  // W9E_QUERY_K_OVERRIDE
   void prepare_validate_inputs(const ForwardInput& input,
                                ForwardInput& validate_input,
                                int32_t num_spec_override = -1);

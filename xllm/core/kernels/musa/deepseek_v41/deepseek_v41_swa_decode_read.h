@@ -83,14 +83,15 @@ deepseek_v41_swa_verify_read_batched_paged(
 
 // Wave 5C-OPT2: Update ONLY the [0..window+queries) SWA rows in-place inside
 // a cached packed rows buffer from a prior FULL/REINDEX layer (zero compressed KV copy!).
-void deepseek_v41_swa_verify_update_swa_only_batched(
+bool deepseek_v41_swa_verify_update_swa_only_batched(
     const torch::Tensor& cache,
     const torch::Tensor& current_kv,
     const torch::Tensor& table,
     const torch::Tensor& positions,
     int64_t window,
     int64_t rows_per_req,
-    torch::Tensor& rows_inout);
+    torch::Tensor& rows_inout,
+    const torch::Tensor& scatter_slots = torch::Tensor{});
 
 // Single-launch batched noncausal draft reader across B requests (1..64).
 // Produces packed rows [B * (window + q), width] and prepared int32 picks
@@ -111,5 +112,25 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
     int64_t window,
     int64_t compressed_start,
     int64_t compressed_rows);
+
+// Wave 9P-3: Single-launch batched SWA read + picks & commit for packed late prefill.
+// Supports variable per-request t_lens[r] <= window (up to 32 requests).
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_swa_packed_late_read(
+    const torch::Tensor& cache,
+    const torch::Tensor& current_kv,
+    const torch::Tensor& swa_table,
+    const std::vector<int64_t>& t_starts,
+    const std::vector<int64_t>& t_lens,
+    const std::vector<int64_t>& kv_lens,
+    const std::vector<int64_t>& w_floors,
+    int64_t window);
+
+void deepseek_v41_swa_packed_late_commit(
+    const torch::Tensor& cache,
+    const torch::Tensor& current_kv,
+    const torch::Tensor& swa_table,
+    const std::vector<int64_t>& t_starts,
+    const std::vector<int64_t>& t_lens,
+    const std::vector<int64_t>& kv_lens);
 
 }  // namespace xllm::kernel::musa

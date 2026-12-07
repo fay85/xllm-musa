@@ -23,6 +23,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/kernels/musa/musa_ops_api.h"
 #include "core/layers/musa/deepseek_v41/feed_forward.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
@@ -176,6 +177,7 @@ class DeepseekV41AttentionProjection final {
         wo_a_fp8_orig_ = torch::Tensor{};
         tp8_fp8_ready_ = true;
       }
+      init_w9g_mudnn_fp8_weights();
       tp8_decode_ready_ = true;
     }
   }
@@ -242,8 +244,43 @@ class DeepseekV41AttentionProjection final {
       wo_a_fp8_orig_ = torch::Tensor{};
       tp8_fp8_ready_ = true;
     }
+    init_w9g_mudnn_fp8_weights();
     fp8_scales_orig_.clear();
     tp8_decode_ready_ = true;
+  }
+
+  void init_w9g_mudnn_fp8_weights() {
+    static const int64_t mask = util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_ATTN", 0);
+    if (mask == 0) return;
+    auto q128 = [](const torch::Tensor& w_bf16) -> std::pair<torch::Tensor, torch::Tensor> {
+      const int64_t n = w_bf16.size(0);
+      const int64_t k = w_bf16.size(1);
+      torch::Tensor wf = w_bf16.to(torch::kFloat32).view({n / 128, 128, k / 128, 128});
+      torch::Tensor amax = std::get<0>(std::get<0>(wf.abs().max(3, true)).max(1, true));
+      torch::Tensor sc = (amax / 448.0f).clamp_min(1.0e-12f);
+      torch::Tensor wq = (wf / sc).clamp(-448.0f, 448.0f).to(torch::kFloat8_e4m3fn).view({n, k}).contiguous();
+      return {wq, sc.view({n / 128, k / 128}).contiguous()};
+    };
+    if ((mask & 1) != 0 && qkv_a_bf16_.defined() && (qkv_a_bf16_.size(1) % 128) == 0) {
+      const int64_t n = qkv_a_bf16_.size(0);
+      const int64_t npad = ((n + 127) / 128) * 128;
+      torch::Tensor wp = (npad == n)
+          ? qkv_a_bf16_
+          : torch::cat({qkv_a_bf16_, torch::zeros({npad - n, qkv_a_bf16_.size(1)}, qkv_a_bf16_.options())}, 0).contiguous();
+      std::tie(qkv_a_m128_w_, qkv_a_m128_s_) = q128(wp);
+    }
+    if ((mask & 2) != 0 && q_b_tp8_bf16_.defined() &&
+        (q_b_tp8_bf16_.size(0) % 128) == 0 && (q_b_tp8_bf16_.size(1) % 128) == 0) {
+      std::tie(q_b_m128_w_, q_b_m128_s_) = q128(q_b_tp8_bf16_);
+    }
+    if ((mask & 4) != 0 && wo_a_tp8_bf16_.defined() &&
+        (wo_a_tp8_bf16_.size(0) % 128) == 0 && (wo_a_tp8_bf16_.size(1) % 128) == 0) {
+      std::tie(wo_a_m128_w_, wo_a_m128_s_) = q128(wo_a_tp8_bf16_);
+    }
+    if ((mask & 8) != 0 && o_b_tp8_bf16_.defined() &&
+        (o_b_tp8_bf16_.size(0) % 128) == 0 && (o_b_tp8_bf16_.size(1) % 128) == 0) {
+      std::tie(o_b_m128_w_, o_b_m128_s_) = q128(o_b_tp8_bf16_);
+    }
   }
 
   bool tp8_decode_ready() const { return tp8_decode_ready_; }
@@ -334,16 +371,36 @@ class DeepseekV41AttentionProjection final {
         util::get_int_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", 0);
     static const int64_t w7d_hw_fp8_max_m_qkv =
         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_MAX_M", 0);
-    static const int64_t w7a_max_m_qkv = w7d_hw_fp8_max_m_qkv > 0
-        ? w7d_hw_fp8_max_m_qkv
-        : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
+    static const int64_t w9g_draft_max_m_qkv =
+        util::get_int_env("XLLM_DSV41_W9G_DRAFT_MAX_M", 0);
+    const int64_t w7a_max_m_qkv = (heads_ == 8 && groups_ == 1 && w9g_draft_max_m_qkv > 0)
+        ? w9g_draft_max_m_qkv
+        : (w7d_hw_fp8_max_m_qkv > 0
+            ? w7d_hw_fp8_max_m_qkv
+            : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24));
     static const int64_t w6m_hw_fp8_mask_qkv =
         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
+    static const int64_t w9g_mudnn_mask =
+        util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_ATTN", 0);
+    static const int64_t w9g_mudnn_min_m =
+        util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_MIN_M", 1);
+    static const int64_t w9g_mudnn_max_m =
+        util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_MAX_M", 128);
+    const bool use_mudnn_m = !do_qdq && x.scalar_type() == torch::kBFloat16 &&
+        x.size(0) >= w9g_mudnn_min_m && x.size(0) <= w9g_mudnn_max_m;
     const bool skinny_fp8 = !use_w5p && use_fp8_gemv && tp8_fp8_ready_ && x.size(0) <= 24;
     torch::Tensor qkv;
     static const bool w6r_qkva_sk2 =
         util::get_bool_env("XLLM_DSV41_W6R_HW_FP8_QKVA_SK2", false);
-    if ((((w6m_hw_fp8_mask_qkv & 1) != 0) || w6r_qkva_sk2) && !do_qdq && tp8_fp8_ready_ &&
+    if (use_mudnn_m && (w9g_mudnn_mask & 1) != 0 && qkv_a_m128_w_.defined()) {
+      auto [x_fp8, x_sc] = kernel::musa::v13_w9g_bf16_to_fp8_b128(x);
+      torch::Tensor qkv_pad = kernel::musa::gemm_fp8_nt_groupwise(
+          x_fp8, qkv_a_m128_w_, x_sc, qkv_a_m128_s_, torch::kBFloat16);
+      qkv = (qkv_pad.size(1) == qkv_a_bf16_.size(0))
+          ? std::move(qkv_pad)
+          : qkv_pad.narrow(1, 0, qkv_a_bf16_.size(0)).contiguous();
+      LOG_FIRST_N(INFO, 2) << "V41_W9G_MUDNN_FP8_QKVA_ACTIVE rows=" << x.size(0);
+    } else if ((((w6m_hw_fp8_mask_qkv & 1) != 0) || w6r_qkva_sk2) && !do_qdq && tp8_fp8_ready_ &&
         qkv_a_fp8_.defined() && qkv_a_scale_.defined() &&
         x.size(0) > 0 && x.size(0) <= w7a_max_m_qkv && x.scalar_type() == torch::kBFloat16 &&
         (qkv_a_fp8_.size(0) % 32) == 0 && (qkv_a_fp8_.size(1) % 32) == 0) {
@@ -370,6 +427,29 @@ class DeepseekV41AttentionProjection final {
         x.scalar_type() == torch::kBFloat16) {
       static const int64_t w6m_hw_fp8_mask_p =
           util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
+      if (use_mudnn_m && (w9g_mudnn_mask & 2) != 0 && q_b_m128_w_.defined()) {
+        auto [qr, kv_out] = kernel::musa::v13_rmsnorm_split2_rope_key(
+            qkv, weights_[1], weights_[4], positions, table, weights_[0].size(0), epsilon_);
+        auto [qr_fp8, qr_sc] = kernel::musa::v13_w9g_bf16_to_fp8_b128(qr);
+        torch::Tensor query = kernel::musa::gemm_fp8_nt_groupwise(
+            qr_fp8, q_b_m128_w_, qr_sc, q_b_m128_s_, torch::kBFloat16).view({x.size(0), 8, head_dim_});
+        kernel::musa::v13_rope_tail64_inplace(query, positions, table, /*inverse=*/false);
+        LOG_FIRST_N(INFO, 2) << "V41_W9G_MUDNN_FP8_QB_ACTIVE rows=" << x.size(0);
+        return {query, kv_out, qr};
+      }
+      static const int64_t w9q_qb_rope_max_m =
+          util::get_int_env("XLLM_DSV41_W9Q_SQMMA_QB_ROPE_MAX_M", 0);
+      if (w9q_qb_rope_max_m > 0 && x.size(0) > 0 && x.size(0) <= w9q_qb_rope_max_m &&
+          q_b_tp8_bf16_.defined() && q_b_tp8_bf16_.size(0) == 4096 &&
+          q_b_tp8_bf16_.size(1) == 1280 && head_dim_ == 512 &&
+          table.scalar_type() == torch::kFloat32 && table.size(1) <= 64 &&
+          (table.size(1) % 2) == 0) {
+        auto [qr, kv_out] = kernel::musa::v13_rmsnorm_split2_rope_key(
+            qkv, weights_[1], weights_[4], positions, table, weights_[0].size(0), epsilon_);
+        torch::Tensor query = kernel::musa::v13_w9q_sqmma_qb_rope_m16(
+            qr, q_b_tp8_bf16_, positions, table);
+        return {query, kv_out, qr};
+      }
       if ((w6m_hw_fp8_mask_p & 2) != 0 && tp8_fp8_ready_ &&
           q_b_tp8_fp8_.defined() && q_b_tp8_scale_.defined() &&
           x.size(0) > 0 && x.size(0) <= w7a_max_m_qkv && (head_dim_ % 32) == 0 &&
@@ -433,11 +513,43 @@ class DeepseekV41AttentionProjection final {
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_ROPE", true);
     static const int64_t w7d_hw_fp8_max_m_o =
         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_MAX_M", 0);
-    static const int64_t w7a_max_m_o = w7d_hw_fp8_max_m_o > 0
-        ? w7d_hw_fp8_max_m_o
-        : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
+    static const int64_t w9g_draft_max_m_o =
+        util::get_int_env("XLLM_DSV41_W9G_DRAFT_MAX_M", 0);
+    const int64_t w7a_max_m_o = (heads_ == 8 && groups_ == 1 && w9g_draft_max_m_o > 0)
+        ? w9g_draft_max_m_o
+        : (w7d_hw_fp8_max_m_o > 0
+            ? w7d_hw_fp8_max_m_o
+            : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24));
     static const int64_t w6m_hw_fp8_mask_o =
         util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0);
+    static const int64_t w9g_mudnn_mask_o =
+        util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_ATTN", 0);
+    static const int64_t w9g_mudnn_min_m_o =
+        util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_MIN_M", 1);
+    static const int64_t w9g_mudnn_max_m_o =
+        util::get_int_env("XLLM_DSV41_W9G_MUDNN_FP8_MAX_M", 128);
+    if (((w9g_mudnn_mask_o & 12) != 0) && fused_decode_rope_out && !do_qdq &&
+        attention.size(0) >= w9g_mudnn_min_m_o && attention.size(0) <= w9g_mudnn_max_m_o &&
+        table.size(1) <= 64 && attention.is_contiguous() &&
+        attention.scalar_type() == torch::kBFloat16) {
+      torch::Tensor attn_mut = attention;
+      kernel::musa::v13_rope_tail64_inplace(attn_mut, positions, table, /*inverse=*/true);
+      torch::Tensor val_m = attn_mut.view({attention.size(0), 8 * head_dim_});
+      torch::Tensor low_m;
+      if ((w9g_mudnn_mask_o & 4) != 0 && wo_a_m128_w_.defined()) {
+        auto [vf, vs] = kernel::musa::v13_w9g_bf16_to_fp8_b128(val_m);
+        low_m = kernel::musa::gemm_fp8_nt_groupwise(vf, wo_a_m128_w_, vs, wo_a_m128_s_, torch::kBFloat16);
+      } else {
+        low_m = torch::linear(val_m, wo_a_tp8_bf16_);
+      }
+      LOG_FIRST_N(INFO, 2) << "V41_W9G_MUDNN_FP8_OPROJ_ACTIVE rows=" << attention.size(0)
+                           << " mask=" << w9g_mudnn_mask_o;
+      if ((w9g_mudnn_mask_o & 8) != 0 && o_b_m128_w_.defined()) {
+        auto [lf, ls] = kernel::musa::v13_w9g_bf16_to_fp8_b128(low_m);
+        return kernel::musa::gemm_fp8_nt_groupwise(lf, o_b_m128_w_, ls, o_b_m128_s_, torch::kBFloat16);
+      }
+      return torch::linear(low_m, o_b_tp8_bf16_);
+    }
     if ((w6m_hw_fp8_mask_o & 12) == 12 && fused_decode_rope_out && !do_qdq &&
         tp8_fp8_ready_ && wo_a_tp8_fp8_.defined() && wo_a_tp8_scale_.defined() &&
         o_b_tp8_fp8_.defined() && o_b_tp8_scale_.defined() &&
@@ -910,6 +1022,10 @@ class DeepseekV41AttentionProjection final {
   torch::Tensor q_b_tp8_fp8_, q_b_tp8_scale_;
   torch::Tensor wo_a_tp8_fp8_, wo_a_tp8_scale_;
   torch::Tensor o_b_tp8_fp8_, o_b_tp8_scale_;
+  torch::Tensor qkv_a_m128_w_, qkv_a_m128_s_;
+  torch::Tensor q_b_m128_w_, q_b_m128_s_;
+  torch::Tensor wo_a_m128_w_, wo_a_m128_s_;
+  torch::Tensor o_b_m128_w_, o_b_m128_s_;
 };
 
 }  // namespace xllm::layer

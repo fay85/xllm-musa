@@ -2213,7 +2213,9 @@ SampleOutput DFlashWorkerImpl::validate(
     const torch::Tensor& embeddings = target_output.sample_output.embeddings;
     fast_output.embeddings =
         embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
-    if (last_step_tree_2b_active_ && (num_val_tokens == 6 || num_val_tokens == 8) &&
+    // W9R_DFLASH_TREE3B_Q10_VERIFY
+    if (last_step_tree_2b_active_ &&
+        (num_val_tokens == 6 || num_val_tokens == 8 || num_val_tokens == 10) &&
         draft_proposal.token_ids().size(1) == (num_val_tokens - 1) &&
         last_step_val_positions_.defined()) {
       torch::Tensor bwin = torch::empty({batch_size}, target_next_tokens_2d.options());
@@ -2517,9 +2519,28 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
-    input_params.num_accepted_tokens =
-        torch::tensor(accepted_prefix_lengths,
-                      validate_input.token_ids.options().dtype(torch::kInt32));
+    if (accepted_prefix_lengths.size() <= 64) {
+      struct AccLenPinRing {
+        torch::Tensor pin[8];
+        torch::Tensor dev[8];
+        uint32_t seq = 0;
+      };
+      thread_local AccLenPinRing ring;
+      const uint32_t sl = (ring.seq++) & 7u;
+      if (!ring.pin[sl].defined()) {
+        ring.pin[sl] = torch::empty({64}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+        ring.dev[sl] = torch::empty({64}, validate_input.token_ids.options().dtype(torch::kInt32));
+      }
+      const int64_t n = static_cast<int64_t>(accepted_prefix_lengths.size());
+      std::memcpy(ring.pin[sl].data_ptr<int32_t>(), accepted_prefix_lengths.data(), static_cast<size_t>(n) * sizeof(int32_t));
+      auto dst = ring.dev[sl].narrow(0, 0, n);
+      dst.copy_(ring.pin[sl].narrow(0, 0, n), /*non_blocking=*/true);
+      input_params.num_accepted_tokens = dst;
+    } else {
+      input_params.num_accepted_tokens =
+          torch::tensor(accepted_prefix_lengths,
+                        validate_input.token_ids.options().dtype(torch::kInt32));
+    }
     if (!input_params.attention.host.q_seq_lens.empty()) {
       const auto& q_seq_lens = input_params.attention.host.q_seq_lens;
       const bool already_cumulative =
@@ -2570,7 +2591,8 @@ void DFlashWorkerImpl::expand_draft_block_tables(
 }
 
 void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
-                                            ForwardInput& query_input) {
+                                            ForwardInput& query_input,
+                                            int32_t num_spec_override) {  // W9E_QUERY_K_OVERRIDE_DEF
   // W8V_SINGLE_STREAM_PREP_QUERY
   Stream& prep_s = w6s_single_stream_spec() ? *compute_stream_ : *prepare_stream_;
   c10::StreamGuard stream_guard = prep_s.set_stream_guard();
@@ -2601,9 +2623,12 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
   specBuilder::DecodeBuildBuffers buf;
   std::vector<int32_t> selected_idxes;
   const bool use_block_parallel_rows = draft_use_block_parallel_rows();
+  // W9E_QUERY_K_OVERRIDE_USE
+  const int32_t eff_num_spec =
+      (num_spec_override > 0) ? num_spec_override : options_.num_speculative_tokens();
   build_query_rows(query_input,
                    mask_token_id_,
-                   options_.num_speculative_tokens(),
+                   eff_num_spec,
                    options_.block_size(),
                    sample_from_anchor(),
                    use_block_parallel_rows,
@@ -2611,7 +2636,7 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
                    selected_idxes);
   // DFlash: (1 + N) rows per seq; DSpark (sample_from_anchor): N rows.
   const int32_t query_width = dflash_detail::decode_draft_width(
-      options_.num_speculative_tokens(), sample_from_anchor());
+      eff_num_spec, sample_from_anchor());
   // DFlash emits query_width rows per seq unconditionally, so DP shape
   // symmetry holds by construction. Catch scheduler regressions that break
   // the invariant (see MTP dp_enabled idle-rank branch).

@@ -230,7 +230,7 @@ void all_gather(int64_t handle,
   // W6S5_AG_1BARRIER_LIMIT: allows 2MB 1-barrier AG when registered_buffer_size=16MB
   if (fused_ag_1barrier && stage_to_registered &&
       registered_buffer_size >= 8 * 1024 * 1024 &&
-      input_bytes > 0 && input_bytes <= std::min(int64_t{2097152}, registered_buffer_size / 8) &&
+      input_bytes > 0 && input_bytes <= (registered_buffer_size / 8) &&
       (collective->world_size_ == 2 || collective->world_size_ == 4 ||
        collective->world_size_ == 8) &&
       collective->fully_connected_) {
@@ -285,10 +285,16 @@ void reduce_scatter(int64_t handle,
     const char* e = std::getenv("XLLM_MUSA_CUSTOM_RS_FUSED_1BARRIER");
     return e == nullptr || std::strcmp(e, "0") != 0;
   }();
-  // W6S5_RS_1BARRIER_LIMIT: allows 2MB 1-barrier RS when registered_buffer_size=16MB
+  // Wave 9H: w9h_chunked_push_rs_kernel handles up to registered_buffer_size with ZERO MCCL!
+  static const bool w9f_push_coll_rs = []() {
+    const char* e = std::getenv("XLLM_DSV41_W9F_PUSH_COLL");
+    return e != nullptr && std::strcmp(e, "0") != 0;
+  }();
+  const int64_t rs_1b_max =
+      w9f_push_coll_rs ? registered_buffer_size : (registered_buffer_size / 8);
   if (fused_rs_1barrier && stage_to_registered &&
       registered_buffer_size >= 8 * 1024 * 1024 &&
-      input_bytes > 0 && input_bytes <= std::min(int64_t{2097152}, registered_buffer_size / 8) &&
+      input_bytes > 0 && input_bytes <= rs_1b_max &&
       (collective->world_size_ == 2 || collective->world_size_ == 4 ||
        collective->world_size_ == 8) &&
       collective->fully_connected_) {
