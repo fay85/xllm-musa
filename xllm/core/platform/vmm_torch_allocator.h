@@ -308,20 +308,33 @@ class VMMTorchAllocator
 
 #include <glog/logging.h>
 #include <musa_runtime_api.h>
+#include <torch/version.h>
 #include <torch_musa/csrc/core/MUSACachingAllocator.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <functional>
+#include <memory>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 #include "core/platform/shared_vmm_allocator.h"
 
+#if defined(TORCH_VERSION_MAJOR) && defined(TORCH_VERSION_MINOR) && \
+    defined(TORCH_VERSION_PATCH)
+#define XLLM_TORCH_MUSA_VER_NUM                                     \
+  (TORCH_VERSION_MAJOR * 10000 + TORCH_VERSION_MINOR * 100 +        \
+   TORCH_VERSION_PATCH)
+#else
+#define XLLM_TORCH_MUSA_VER_NUM 20901
+#endif
+
 namespace xllm {
 
-// Matches the torch_musa 2.9.1 MUSAAllocator vtable pinned in aot_config.py.
-// Re-pinning to 2.12+ must add getExpandableSegmentSizes and update snapshot
-// and recordHistory. Capture allocation uses raw_alloc and raw_delete.
-// raw_alloc_with_stream is part of the vtable and is not called by capture.
+// Adapts to TorchMUSA MUSAAllocator vtable across 2.9.0 (MUSA 4.3.10),
+// 2.9.1 (MUSA 5.1/5.3), and >= 2.10 (Torch 2.13 / MUSA 5.2).
+// Capture allocation uses raw_alloc and raw_delete; raw_alloc_with_stream is
+// part of the vtable and is not called by capture.
 class VMMTorchAllocator final
     : public c10::musa::MUSACachingAllocator::MUSAAllocator {
  public:
@@ -397,15 +410,18 @@ class VMMTorchAllocator final
     LOG(FATAL) << "VMMTorchAllocator::resetPeakStats() called unexpectedly!";
   }
 
+#if XLLM_TORCH_MUSA_VER_NUM >= 20901
   double getMemoryFraction(c10::DeviceIndex /*device*/) override {
     LOG(FATAL) << "VMMTorchAllocator::getMemoryFraction() called unexpectedly!";
   }
+#endif
 
   void setMemoryFraction(double /*fraction*/,
                          c10::DeviceIndex /*device*/) override {
     LOG(FATAL) << "VMMTorchAllocator::setMemoryFraction() called unexpectedly!";
   }
 
+#if XLLM_TORCH_MUSA_VER_NUM >= 20901
   void enable(bool /*value*/) override {
     LOG(FATAL) << "VMMTorchAllocator::enable() called unexpectedly!";
   }
@@ -413,6 +429,7 @@ class VMMTorchAllocator final
   bool isEnabled() const override {
     LOG(FATAL) << "VMMTorchAllocator::isEnabled() called unexpectedly!";
   }
+#endif
 
   void cacheInfo(c10::DeviceIndex /*device*/, size_t* /*largestBlock*/) override {
     LOG(FATAL) << "VMMTorchAllocator::cacheInfo() called unexpectedly!";
@@ -500,6 +517,35 @@ class VMMTorchAllocator final
         << "VMMTorchAllocator::getCheckpointState() called unexpectedly!";
   }
 
+#if XLLM_TORCH_MUSA_VER_NUM >= 21000
+  void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+    LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
+  }
+
+  std::vector<c10::musa::MUSACachingAllocator::StreamSegmentSize>
+  getExpandableSegmentSizes(c10::DeviceIndex /*device*/) override {
+    LOG(FATAL)
+        << "VMMTorchAllocator::getExpandableSegmentSizes() called unexpectedly!";
+    return {};
+  }
+
+  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot(
+      c10::MempoolId_t /*mempool_id*/ = {0, 0},
+      bool /*include_traces*/ = true) override {
+    LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
+    return {};
+  }
+
+  void recordHistory(
+      bool /*enabled*/,
+      c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
+      size_t /*alloc_trace_max_entries*/,
+      c10::musa::MUSACachingAllocator::RecordContext /*when*/,
+      bool /*clearHistory*/,
+      const std::vector<std::string>& /*skip_actions*/) override {
+    LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
+  }
+#elif XLLM_TORCH_MUSA_VER_NUM >= 20901
   void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
     LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
   }
@@ -517,12 +563,50 @@ class VMMTorchAllocator final
       bool /*clearHistory*/) override {
     LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
   }
+#else
+  void emptyCache() override {
+    LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
+  }
+
+  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot() override {
+    LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
+  }
+
+  void recordHistory(
+      bool /*enabled*/,
+      c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
+      size_t /*alloc_trace_max_entries*/,
+      c10::musa::MUSACachingAllocator::RecordContext /*when*/) override {
+    LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
+  }
+#endif
 
  private:
   SharedVMMAllocator* vmm_allocator_;
   size_t total_allocated_ = 0;
   size_t alloc_count_ = 0;
 };
+
+// Construct c10::musa::MemPool across TorchMUSA < 2.10 (raw MUSAAllocator*)
+// and >= 2.10 (std::shared_ptr<MUSAAllocator>) without build-time patches.
+inline std::unique_ptr<c10::musa::MemPool> make_musa_mempool(
+    c10::musa::MUSACachingAllocator::MUSAAllocator* allocator,
+    bool is_user_created = true) {
+  if constexpr (std::is_constructible_v<
+                    c10::musa::MemPool,
+                    c10::musa::MUSACachingAllocator::MUSAAllocator*,
+                    bool>) {
+    return std::make_unique<c10::musa::MemPool>(allocator, is_user_created);
+  } else {
+    auto alloc_ptr =
+        std::shared_ptr<c10::musa::MUSACachingAllocator::MUSAAllocator>(
+            allocator, [](c10::musa::MUSACachingAllocator::MUSAAllocator*) {});
+    return std::make_unique<c10::musa::MemPool>(std::move(alloc_ptr),
+                                                is_user_created);
+  }
+}
+
+#undef XLLM_TORCH_MUSA_VER_NUM
 
 }  // namespace xllm
 
