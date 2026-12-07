@@ -36,6 +36,8 @@ class DiTMaster : public Master {
   explicit DiTMaster(const Options& options);
   ~DiTMaster();
 
+  bool preserves_image_alpha() const { return preserves_image_alpha_; }
+
   // handle a request, the engine will execute the request asynchronously
   void handle_request(DiTRequestParams params,
                       std::optional<Call*> call,
@@ -53,6 +55,7 @@ class DiTMaster : public Master {
   void generate();
 
  private:
+  bool preserves_image_alpha_ = false;
   std::unique_ptr<DiTScheduler> scheduler_;
 
   // thread pool for handling requests

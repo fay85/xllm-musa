@@ -49,7 +49,8 @@ class DiTSourceDecoder final {
   bool decode(std::vector<MediaNamedTensor>& outputs,
               Status& status,
               int32_t audio_channels = 1,
-              int64_t audio_sampling_rate = 32000) const;
+              int64_t audio_sampling_rate = 32000,
+              bool preserve_image_alpha = false) const;
 
  private:
   using IndexedDecodeFn = std::function<bool(size_t index,

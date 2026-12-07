@@ -131,7 +131,8 @@ void fill_generation_params(DiTGenerationParams& generation_params,
 DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
                                    const std::string& x_rid,
                                    const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
+                                   const BinaryPayload& request_payload,
+                                   bool preserve_image_alpha) {
   request_kind = DiTRequestKind::kImage;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("imggen-");
@@ -191,7 +192,11 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
     image_decoder.add_sources(input.images(),
                               /*default_name=*/"unknown");
     std::vector<MediaNamedTensor> decoded_images;
-    if (!image_decoder.decode(decoded_images, request_parse_status)) {
+    if (!image_decoder.decode(decoded_images,
+                              request_parse_status,
+                              /*audio_channels=*/1,
+                              /*audio_sampling_rate=*/32000,
+                              preserve_image_alpha)) {
       return;
     }
     for (MediaNamedTensor& image : decoded_images) {

@@ -97,7 +97,8 @@ void DiTSourceDecoder::add_sources(
 bool DiTSourceDecoder::decode(std::vector<MediaNamedTensor>& outputs,
                               Status& status,
                               int32_t audio_channels,
-                              int64_t audio_sampling_rate) const {
+                              int64_t audio_sampling_rate,
+                              bool preserve_image_alpha) const {
   std::vector<torch::Tensor> prompt_audio_in_videos(inputs_.size());
   const IndexedDecodeFn decode_media = [&](size_t index,
                                            std::string_view modality,
@@ -131,7 +132,7 @@ bool DiTSourceDecoder::decode(std::vector<MediaNamedTensor>& outputs,
     }
     if (modality == "image") {
       OpenCVImageDecoder decoder;
-      return decoder.decode(raw_bytes, tensor);
+      return decoder.decode(raw_bytes, tensor, preserve_image_alpha);
     }
     return false;
   };

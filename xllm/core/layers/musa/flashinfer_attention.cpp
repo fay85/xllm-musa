@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "layers/musa/flashinfer_attention.h"
 
+#include <ATen/ops/scaled_dot_product_attention.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -336,6 +338,36 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   key = key.view({-1, num_kv_heads_, head_size_});
   value = value.view({-1, num_kv_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_});
+
+  if (attn_metadata.prefill_without_cache && attn_metadata.is_prefill &&
+      attn_metadata.q_seq_lens_vec.size() == 1 &&
+      !attn_metadata.attn_mask.defined() &&
+      (sliding_window_ <= 0 || query.size(0) <= sliding_window_)) {
+    // The rank-local DiT text encoder processes one complete causal sequence
+    // without paged K/V or a FlashInfer plan.
+    CHECK_EQ(query.size(0), key.size(0));
+    CHECK_EQ(key.sizes(), value.sizes());
+    CHECK_GT(num_kv_heads_, 0);
+    CHECK_EQ(num_heads_ % num_kv_heads_, 0);
+    const int64_t groups = num_heads_ / num_kv_heads_;
+    auto q = query.transpose(0, 1).unsqueeze(0);
+    auto k = key.transpose(0, 1).unsqueeze(0);
+    auto v = value.transpose(0, 1).unsqueeze(0);
+    if (groups > 1) {
+      k = k.repeat_interleave(groups, /*dim=*/1);
+      v = v.repeat_interleave(groups, /*dim=*/1);
+    }
+    auto attended =
+        torch::scaled_dot_product_attention(q,
+                                            k,
+                                            v,
+                                            /*attn_mask=*/std::nullopt,
+                                            /*dropout_p=*/0.0,
+                                            /*is_causal=*/true,
+                                            /*scale=*/scale_);
+    output.copy_(attended.squeeze(0).transpose(0, 1));
+    return {output.view({-1, num_heads_ * head_size_}), std::nullopt};
+  }
 
   torch::Tensor k_cache = kv_cache.get_k_cache();
   torch::Tensor v_cache = kv_cache.get_v_cache();

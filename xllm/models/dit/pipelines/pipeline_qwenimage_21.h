@@ -197,6 +197,9 @@ inline std::string read_qwen_image_21_prompt(
   auto tensor = source.tensor;
   if (tensor.dim() == 2) {
     tensor = tensor.unsqueeze(0);
+  } else if (tensor.dim() == 4 && tensor.size(0) == 1 && tensor.size(1) == 1) {
+    // DiTBatch adds a batch axis if a client already supplied a single row.
+    tensor = tensor.squeeze(0);
   }
   if (tensor.dim() != 3 || tensor.size(0) != 1 || tensor.size(2) != 4096 ||
       tensor.size(1) <= 0) {
@@ -586,6 +589,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       CHECK_EQ(text_encoder_args_.mm_spatial_merge_size(), 2);
       CHECK_EQ(text_encoder_processor_args_.mm_image_patch_size(), 16);
       CHECK_EQ(text_encoder_processor_args_.mm_image_merge_size(), 2);
+      text_encoder_args_.mm_image_merge_size() =
+          text_encoder_processor_args_.mm_image_merge_size();
       text_encoder_args_.encoder_embedding_mode() = false;
       auto* group = context.get_parallel_args().dit_text_encoder_tp_group_;
       CHECK(group != nullptr);
@@ -1136,10 +1141,14 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
                                         int64_t seed) const {
     const auto initial = sources.get("latent");
     if (initial.has_value()) {
-      CHECK(initial->sizes() ==
+      auto latent = *initial;
+      if (latent.dim() == 4 && latent.size(0) == 1 && latent.size(1) == 1) {
+        latent = latent.squeeze(0);
+      }
+      CHECK(latent.sizes() ==
             torch::IntArrayRef({1, (height / 16) * (width / 16), 64}));
-      CHECK(torch::isfinite(*initial).all().item<bool>());
-      return initial->to(options_);
+      CHECK(torch::isfinite(latent).all().item<bool>());
+      return latent.to(options_);
     }
     // Reset a request-local CPU generator to the same seed on every rank.
     auto generator = torch::make_generator<torch::CPUGeneratorImpl>();

@@ -30,7 +30,8 @@ class DiTFolderLoader : public ModelLoader {
  public:
   DiTFolderLoader(const std::string& folder_path,
                   const std::string& component_name,
-                  const std::string& model_type);
+                  const std::string& model_type,
+                  bool load_qwen_image_21_fp8 = false);
 
   std::unique_ptr<Tokenizer> tokenizer() const override;
   std::vector<std::unique_ptr<StateDict>>& get_state_dicts() override;
@@ -50,6 +51,7 @@ class DiTFolderLoader : public ModelLoader {
   std::string model_type_;
 
   std::string component_name_;
+  bool load_qwen_image_21_fp8_;
 
   // HuggingFace repo id or local path for the text encoder (e.g.
   // "google/umt5-base"), read from config.json's "text_encoder_model" field.

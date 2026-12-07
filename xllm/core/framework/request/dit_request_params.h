@@ -23,7 +23,8 @@ struct DiTRequestParams {
   DiTRequestParams(const proto::ImageGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
-                   const BinaryPayload& request_payload = {});
+                   const BinaryPayload& request_payload = {},
+                   bool preserve_image_alpha = false);
   DiTRequestParams(const proto::AudioGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,

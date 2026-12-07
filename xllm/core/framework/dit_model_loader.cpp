@@ -25,6 +25,8 @@ limitations under the License.
 #include <boost/algorithm/string.hpp>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/framework/tokenizer/tokenizer_args.h"
@@ -34,12 +36,85 @@ limitations under the License.
 #include "models/model_registry.h"
 
 namespace xllm {
+namespace {
+
+constexpr std::string_view kQwenImage21UnslothFp8 = "qwen_image_21_unsloth_fp8";
+constexpr std::string_view kFp8DataSuffix = "._weight_qdata";
+constexpr std::string_view kFp8ScaleSuffix = "._weight_scale";
+
+// Ordinary BF16 tensors still reference the original mmap. Own it for as
+// long as the normalized dictionary can expose those tensors.
+class QwenImage21Fp8StateDict final : public StateDict {
+ public:
+  QwenImage21Fp8StateDict(
+      std::unordered_map<std::string, torch::Tensor> tensors,
+      std::unique_ptr<StateDict> source)
+      : StateDict(std::move(tensors)), source_(std::move(source)) {}
+
+ private:
+  std::unique_ptr<StateDict> source_;
+};
+
+std::unique_ptr<StateDict> load_qwen_image_21_fp8_weights(
+    std::unique_ptr<StateDict> source,
+    const std::string& component_name) {
+  torch::NoGradGuard no_grad;
+  const bool is_transformer = component_name == "transformer";
+  std::unordered_map<std::string, torch::Tensor> tensors;
+  tensors.reserve(source->size());
+  size_t normalized_weights = 0;
+  for (const auto& [name, tensor] : *source) {
+    if (std::string_view(name).ends_with(kFp8ScaleSuffix)) {
+      const std::string stem =
+          name.substr(0, name.size() - kFp8ScaleSuffix.size());
+      CHECK(is_transformer && source->has(stem + std::string(kFp8DataSuffix)))
+          << "Unpaired Qwen-Image 2.1 FP8 scale " << name;
+      continue;
+    }
+    if (std::string_view(name).ends_with(kFp8DataSuffix)) {
+      const std::string stem =
+          name.substr(0, name.size() - kFp8DataSuffix.size());
+      const auto scale =
+          source->get_tensor(stem + std::string(kFp8ScaleSuffix));
+      CHECK(is_transformer && tensor.scalar_type() == torch::kFloat8_e4m3fn &&
+            tensor.dim() == 2 && scale.defined() &&
+            scale.scalar_type() == torch::kFloat32 && scale.dim() == 2 &&
+            scale.size(0) == tensor.size(0) && scale.size(1) == 1)
+          << "Invalid Qwen-Image 2.1 per-row FP8 weight " << name;
+      CHECK(!source->has(stem + ".weight"))
+          << "Duplicate Qwen-Image 2.1 weight " << stem;
+      auto weight = tensor.to(torch::kFloat32);
+      weight.mul_(scale);
+      tensors.emplace(stem + ".weight", weight.to(torch::kBFloat16));
+      ++normalized_weights;
+    } else if (tensor.scalar_type() == torch::kFloat8_e4m3fn) {
+      CHECK(!is_transformer)
+          << "Expected a per-row scale for Qwen-Image 2.1 DiT weight " << name;
+      tensors.emplace(name, tensor.to(torch::kBFloat16));
+      ++normalized_weights;
+    } else {
+      tensors.emplace(name, tensor);
+    }
+  }
+  CHECK_GT(normalized_weights, 0)
+      << "Expected FP8 weights in Qwen-Image 2.1 " << component_name;
+  LOG(INFO) << "Decoded Qwen-Image 2.1 " << component_name
+            << " FP8 weights: " << normalized_weights
+            << " tensors expanded to BF16 for execution";
+  return std::make_unique<QwenImage21Fp8StateDict>(std::move(tensors),
+                                                   std::move(source));
+}
+
+}  // namespace
+
 DiTFolderLoader::DiTFolderLoader(const std::string& folder_path,
                                  const std::string& component_name,
-                                 const std::string& model_type)
+                                 const std::string& model_type,
+                                 bool load_qwen_image_21_fp8)
     : model_weights_path_(folder_path),
+      model_type_(model_type),
       component_name_(component_name),
-      model_type_(model_type) {
+      load_qwen_image_21_fp8_(load_qwen_image_21_fp8) {
   CHECK(load_args(folder_path))
       << "Failed to load model args from " << folder_path;
   // try to load safetensors first
@@ -73,8 +148,12 @@ std::vector<std::unique_ptr<StateDict>>& DiTFolderLoader::get_state_dicts() {
     state_dicts_.reserve(model_weights_files_.size());
     for (auto& model_weights_file : model_weights_files_) {
       LOG(INFO) << "Loading model weights from " << model_weights_file;
-      state_dicts_.emplace_back(
-          StateDictFromSafeTensor::load(model_weights_file));
+      auto state_dict = StateDictFromSafeTensor::load(model_weights_file);
+      if (load_qwen_image_21_fp8_) {
+        state_dict = load_qwen_image_21_fp8_weights(std::move(state_dict),
+                                                    component_name_);
+      }
+      state_dicts_.emplace_back(std::move(state_dict));
     }
   }
   return state_dicts_;
@@ -592,6 +671,11 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
         << "model_index.json doesn't contains the _class_name key, xllm may "
         << "not obtain model type for dit model";
   }
+  const bool load_qwen_image_21_fp8 =
+      model_type_ == "QwenImage21Pipeline" &&
+      root_json.value("_xllm_weight_format", std::string{}) ==
+          kQwenImage21UnslothFp8;
+
   // parse model_index.json & initialize model_loader
   for (const auto& [json_key, json_value] : root_json.items()) {
     if (!json_value.is_array() || json_value.size() < 2) {
@@ -624,7 +708,11 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
 
     // create model loader for each Folder
     std::unique_ptr<DiTFolderLoader> loader = std::make_unique<DiTFolderLoader>(
-        component_folder, component_name, model_type);
+        component_folder,
+        component_name,
+        model_type,
+        load_qwen_image_21_fp8 && (component_name == "transformer" ||
+                                   component_name == "text_encoder"));
     if (!loader) {
       LOG(FATAL) << "Failed to create loader for: " << component_name;
       continue;

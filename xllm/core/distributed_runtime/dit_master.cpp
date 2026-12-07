@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <atomic>
 #include <boost/algorithm/string.hpp>
+#include <filesystem>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -32,6 +33,7 @@ limitations under the License.
 #include "framework/request/dit_request.h"
 #include "models/model_registry.h"
 #include "scheduler/scheduler_factory.h"
+#include "util/json_reader.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
 
@@ -43,6 +45,14 @@ DiTMaster::DiTMaster(const Options& options)
   }
 
   CHECK(engine_->init());
+  const auto model_index =
+      std::filesystem::path(options.model_path()) / "model_index.json";
+  JsonReader model_index_reader;
+  if (std::filesystem::exists(model_index) &&
+      model_index_reader.parse(model_index.string())) {
+    preserves_image_alpha_ = model_index_reader.value_or<std::string>(
+                                 "_class_name", "") == "QwenImage21Pipeline";
+  }
 
   DiTScheduler::Options scheduler_options;
   scheduler_options.max_request_per_batch(options.max_requests_per_batch())
