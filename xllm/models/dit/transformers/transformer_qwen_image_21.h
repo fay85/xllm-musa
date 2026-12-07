@@ -16,6 +16,11 @@ limitations under the License.
 
 #include <glog/logging.h>
 #include <torch/torch.h>
+#if defined(USE_MUSA)
+#include <ATen/SDPBackend.h>
+#include <ATen/ops/_fused_sdp_choice.h>
+#include <ATen/ops/scaled_dot_product_attention.h>
+#endif
 #if defined(USE_NPU)
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 
@@ -917,10 +922,28 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
   return std::get<0>(result).slice(2, query_padding);
 
 #else
-  // MUSA and other non-NPU builds have no npu_fusion_attention_v3. Score in
-  // FP32 and chunk the queries so a 1024px sequence does not allocate a full
-  // [B,H,S,S] matrix. query_offset is a CANN tile workaround and is unused.
   static_cast<void>(query_offset);
+#if defined(USE_MUSA)
+  if (q.device().type() == torch::kPrivateUse1) {
+    const auto mask = allowed.defined() ? std::optional(allowed) : std::nullopt;
+    // Ask TorchMUSA whether it can fuse this exact shape and mask. The
+    // reference below bounds workspace when the runtime selects math SDPA.
+    const int64_t backend = at::_fused_sdp_choice(
+        q, k, v, mask, /*dropout_p=*/0.0, /*is_causal=*/false, scale);
+    if (backend == static_cast<int64_t>(at::SDPBackend::flash_attention)) {
+      LOG_FIRST_N(INFO, 1) << "QwenImage21 DiT using MUSA fused SDPA";
+      // The supplied mask already encodes causal text and bidirectional image
+      // blocks. True means the query is allowed to see that key.
+      return torch::scaled_dot_product_attention(
+          q, k, v, mask, /*dropout_p=*/0.0, /*is_causal=*/false, scale);
+    }
+    LOG_FIRST_N(WARNING, 1)
+        << "QwenImage21 DiT fused SDPA unavailable for Q=" << q.sizes()
+        << " K=" << k.sizes() << " V=" << v.sizes()
+        << "; using chunked FP32 attention";
+  }
+#endif
+  // Chunk queries to avoid allocating the full [B,H,S,S] score matrix.
   constexpr int64_t kQueryChunk = 512;
   auto key_t = k.to(torch::kFloat32).transpose(-1, -2);
   auto value = v.to(torch::kFloat32);
