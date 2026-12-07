@@ -87,6 +87,15 @@ DEFINE_bool(
     "JoyOV2: load in-process Qwen3-VL (set --text_encoder_tp_size explicitly). "
     "Off: require external prompt_embed.");
 
+DEFINE_bool(dit_enable_text_encoder,
+            true,
+            "Qwen-Image 2.1: load the in-process Qwen3-VL text encoder. "
+            "Off: require external prompt embeddings.");
+
+DEFINE_string(dit_vae_dtype,
+              "bfloat16",
+              "Qwen-Image 2.1 VAE dtype, e.g. bfloat16 or float32.");
+
 DEFINE_int64(
     dit_vae_image_size,
     1048576,
@@ -149,6 +158,8 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_joyo_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_sparsity);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_pool_size);
@@ -177,6 +188,8 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_joyo_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_dtype);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_sparsity);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_pool_size);
@@ -224,6 +237,10 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_enable_vae_tiling);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_enable_joyo_text_encoder);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_enable_text_encoder);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_vae_dtype);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_sparse_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

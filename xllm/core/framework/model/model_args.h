@@ -764,6 +764,10 @@ struct ModelArgs {
   // qwen_image_edit_2509 vae related args
   PROPERTY(int64_t, base_dim) = 0;
   PROPERTY(int64_t, z_dim) = 0;
+  PROPERTY(int64_t, context_in_dim) = 4096;
+  PROPERTY(bool, causal_condition) = true;
+  PROPERTY(bool, causal_block) = true;
+  PROPERTY(int64_t, decoder_base_dim) = 144;
   PROPERTY(std::vector<int64_t>, dim_mult) = {};
   PROPERTY(std::vector<double>, attn_scales) = {};
   PROPERTY(std::vector<bool>, temperal_downsample) = {};
