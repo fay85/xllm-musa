@@ -67,6 +67,15 @@ struct EmbeddingDeliveryAcceptance;
 struct EmbeddingDeliveryPlan;
 class WorkerRendezvous;
 
+// Shared decision for dense idle/empty shards: true when the shard needs no
+// cross-DP/EP collective participation and its forward can be skipped (MUSA
+// dense, no routed experts/EPLB, not graph warmup). worker_impl's fake-input
+// injection derives its complement from this same predicate so the
+// skip-forward and inject-fake paths are strictly mutually exclusive.
+bool skip_dense_idle_forward(const ParallelArgs& parallel_args,
+                             const ModelArgs& model_args,
+                             bool is_graph_warmup);
+
 class WorkerImpl {
  public:
   enum Status : int8_t {

@@ -1800,6 +1800,22 @@ void WorkerImpl::prepare_dp_ep_padding_on_stream(ModelInputParams& input_params,
 }
 #endif
 
+bool skip_dense_idle_forward(const ParallelArgs& parallel_args,
+                             const ModelArgs& model_args,
+                             bool is_graph_warmup) {
+#if defined(USE_MUSA)
+  return !is_graph_warmup && parallel_args.ep_size() <= 1 &&
+         model_args.n_routed_experts() == 0 &&
+         parallel_args.mapping_data().empty() &&
+         !EPLBConfig::get_instance().enable_eplb();
+#else
+  (void)parallel_args;
+  (void)model_args;
+  (void)is_graph_warmup;
+  return false;
+#endif
+}
+
 void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
                                              ForwardInput& processed_input) {
   prepare_work_before_execute_on_stream(
@@ -1942,12 +1958,18 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
         context_.get_model_args().dummy_token_count();
     const bool idle_block_input =
         input_params.meta.num_sequences == 0 && dummy_token_count > 1;
+    const ParallelArgs& parallel_args = context_.get_parallel_args();
+    const bool skip_idle =
+        skip_dense_idle_forward(parallel_args,
+                                context_.get_model_args(),
+                                input_params.meta.is_graph_warmup);
+    const bool need_cross_dp_fake_input =
+        parallel_args.ep_size() > 1 || !parallel_args.mapping_data().empty() ||
+        (parallel_args.dp_size() > 1 && !skip_idle);
     const bool need_fake_input_for_empty_shard =
         (empty_shard || idle_block_input) &&
         !input_params.meta.batch_forward_type.is_empty() &&
-        ((context_.get_parallel_args().dp_size() > 1 ||
-          context_.get_parallel_args().ep_size() > 1 ||
-          !context_.get_parallel_args().mapping_data().empty()));
+        need_cross_dp_fake_input;
     if (need_fake_input_for_empty_shard) {
       auto token_options = processed_input.token_ids.defined()
                                ? processed_input.token_ids.options()

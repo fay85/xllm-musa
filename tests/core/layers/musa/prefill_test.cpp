@@ -20,11 +20,13 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "core/framework/kv_cache/kv_cache.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/layers/musa/flashinfer_attention.h"
+#include "core/layers/musa/qwen3_gated_delta_net_base.h"
 #include "core/layers/musa/qwen3_next_attention.h"
 #include "core/layers/musa/qwen3_next_gated_delta_net.h"
 #include "core/platform/device.h"
@@ -34,6 +36,92 @@ limitations under the License.
 
 namespace xllm::layer {
 namespace {
+
+class GdnReshapeTestLayer final : public Qwen3GatedDeltaNetBaseImpl {
+ public:
+  using Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad;
+  using Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad;
+
+  void load_state_dict(const StateDict& /*unused*/) override {}
+  void verify_loaded_weights(const std::string& /*unused*/) const override {}
+
+ protected:
+  std::pair<torch::Tensor, torch::Tensor> project_decode_inputs(
+      const torch::Tensor& /*unused*/) override {
+    return {};
+  }
+  std::pair<torch::Tensor, torch::Tensor> project_flat_inputs(
+      const torch::Tensor& /*unused*/) override {
+    return {};
+  }
+};
+
+TEST(MusaPrefillTest, UniformGdnReshapePreservesStorageAndLifetime) {
+  GdnReshapeTestLayer layer;
+  AttentionMetadata metadata{};
+  metadata.is_prefill = true;
+  metadata.max_query_len = 3;
+  metadata.q_seq_lens_vec = {3, 3};
+  torch::Tensor input = torch::arange(24, torch::kFloat32).view({6, 4});
+  const torch::Tensor expected = input.clone();
+  torch::Tensor padded = layer.reshape_qkvz_with_pad(metadata, input);
+  EXPECT_EQ(padded.sizes().vec(), (std::vector<int64_t>{2, 3, 4}));
+  EXPECT_TRUE(padded.is_alias_of(input));
+  input = torch::Tensor();
+  torch::Tensor unpadded =
+      layer.reshape_qkvz_unpad(metadata, padded.view({6, 4}));
+  EXPECT_TRUE(unpadded.is_alias_of(padded));
+  padded = torch::Tensor();
+  EXPECT_TRUE(torch::equal(unpadded, expected));
+}
+
+TEST(MusaPrefillTest, GdnReshapeUnpadFlattensSingleTokenPaddedInput) {
+  GdnReshapeTestLayer layer;
+  AttentionMetadata metadata{};
+  metadata.is_prefill = true;
+  metadata.max_query_len = 1;
+  metadata.q_seq_lens_vec = {1, 1};
+  // Single-token prefill batches keep their padded 3D shape [bs, 1, D]; the
+  // unpad helper must hand the conv kernel flat 2D tokens.
+  const torch::Tensor input = torch::arange(8, torch::kFloat32).view({2, 1, 4});
+  const torch::Tensor flat = layer.reshape_qkvz_unpad(metadata, input);
+  EXPECT_EQ(flat.dim(), 2);
+  EXPECT_EQ(flat.sizes().vec(), (std::vector<int64_t>{2, 4}));
+  EXPECT_TRUE(flat.is_alias_of(input));
+  EXPECT_TRUE(torch::equal(flat, input.view({2, 4})));
+}
+
+TEST(MusaPrefillTest, GdnReshapeKeepsMixedAndStridedPaddingSemantics) {
+  GdnReshapeTestLayer layer;
+  AttentionMetadata metadata{};
+  metadata.is_chunked_prefill = true;
+  metadata.max_query_len = 3;
+  metadata.q_seq_lens_vec = {2, 3};
+  const torch::Tensor input = torch::arange(20, torch::kFloat32).view({5, 4});
+  const torch::Tensor padded = layer.reshape_qkvz_with_pad(metadata, input);
+  const torch::Tensor expected =
+      torch::cat({input.slice(/*dim=*/0, /*start=*/0, /*end=*/2),
+                  torch::zeros({1, 4}),
+                  input.slice(/*dim=*/0, /*start=*/2, /*end=*/5)},
+                 /*dim=*/0)
+          .view({2, 3, 4});
+  EXPECT_TRUE(torch::equal(padded, expected));
+  EXPECT_TRUE(torch::equal(
+      layer.reshape_qkvz_unpad(metadata, padded.view({6, 4})), input));
+
+  metadata.q_seq_lens_vec = {3, 3};
+  const torch::Tensor strided = torch::arange(48, torch::kFloat32)
+                                    .view({6, 8})
+                                    .slice(
+                                        /*dim=*/1, /*start=*/0, /*end=*/4);
+  ASSERT_FALSE(strided.is_contiguous());
+  const torch::Tensor packed = layer.reshape_qkvz_with_pad(metadata, strided);
+  EXPECT_TRUE(packed.is_contiguous());
+  EXPECT_FALSE(packed.is_alias_of(strided));
+  EXPECT_TRUE(torch::equal(packed.view({6, 4}), strided));
+  EXPECT_TRUE(
+      torch::equal(layer.reshape_qkvz_unpad(metadata, strided), strided));
+}
 
 TEST(MusaPrefillTest, GdnCheckpointStridePreservesPrefillOutputAndState) {
   if (Platform::device_count() == 0) {

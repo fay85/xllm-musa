@@ -170,7 +170,7 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
                                  torch::Tensor& output,
                                  KVCache& kv_cache) {
   std::optional<torch::Tensor> output_lse = std::nullopt;
-  if (attn_metadata.max_seq_len == 0) {
+  if (attn_metadata.is_dummy || attn_metadata.max_seq_len == 0) {
     output = output.view({-1, num_heads_ * head_size_});
     return std::make_tuple(output, output_lse);
   }

@@ -57,3 +57,8 @@ cc_library(
     "-Wl,--no-whole-archive"
     ${_MUSA_LAYERS_DEPS}
 )
+
+# musa_layers and common_layers reference each other's layer-registration
+# symbols under USE_MUSA (see xllm/core/layers/common/CMakeLists.txt); scan the
+# static-library cycle four times so later link passes resolve those symbols.
+set_property(TARGET musa_layers PROPERTY LINK_INTERFACE_MULTIPLICITY 4)

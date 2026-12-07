@@ -86,6 +86,13 @@ struct SchedulerState {
   // acquire a SCHEDULED timestamp earlier than their QUEUED event.
   size_t ingress_request_count = std::numeric_limits<size_t>::max();
   DPRequestLoad* dp_request_load = nullptr;
+  // In-flight groups are owned outside running_requests and cannot be selected.
+  // Retired ranks stay busy forever; has_active_dp_groups tracks whether any
+  // group is still executing and may free KV, so no-fit verdicts only defer
+  // while a live group exists.
+  std::vector<char> busy_dp_ranks;
+  bool has_active_dp_groups = false;
+  bool admit_new_prefill = true;
 };
 
 // ScheduleBudget tracks the remaining resources for the current scheduling
@@ -244,7 +251,9 @@ class SchedulerPolicy {
       std::vector<std::shared_ptr<Request>>& finished,
       std::vector<size_t>& reserved_full_footprint);
   int32_t select_prefill_dp_rank(const Sequence* sequence,
-                                 const SchedulerState& state) const;
+                                 const SchedulerState& state,
+                                 const ScheduleBudget* budget = nullptr,
+                                 size_t required_tokens = 1) const;
   bool should_limit_prefill_requests(const SchedulerState& state) const;
   size_t compute_prefill_tokens(Sequence* seq,
                                 size_t remaining_budget,
@@ -290,7 +299,8 @@ class SchedulerPolicy {
       SchedulerState& state,
       std::vector<std::shared_ptr<Request>>& finished,
       bool budget_exhausted,
-      bool blocks_exhausted);
+      bool blocks_exhausted,
+      bool head_over_budget);
   void handle_abnormal_decode_request(
       RequestPriorityQueue* queue,
       SchedulerState& state,

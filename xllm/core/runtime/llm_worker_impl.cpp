@@ -467,6 +467,34 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
               << ", total_ms=" << timer.elapsed_milliseconds();
     }
   };
+#if defined(USE_MUSA)
+  const bool empty_shard =
+      input.input_params.meta.num_sequences == 0 &&
+      (!input.token_ids.defined() || input.token_ids.numel() == 0);
+  if (empty_shard &&
+      skip_dense_idle_forward(parallel_args_,
+                              context_.get_model_args(),
+                              input.input_params.meta.is_graph_warmup)) {
+    // A skipped forward cannot produce the layer events awaited by PUSH.
+    if (layer_synchronizer != nullptr) {
+      abort_push();
+    }
+    wait_kv_push();
+    ForwardOutput output = make_failed_output(std::move(failed_request_ids),
+                                              std::move(unsafe_request_ids));
+    if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+      output.retained_inputs.emplace_back(
+          std::make_shared<ForwardInput>(input));
+      if (enable_schedule_overlap() && record_ready_event) {
+        output.ready_event = record_current_stream_event(device_);
+      }
+    } else {
+      const int32_t ret = device_.synchronize_default_stream();
+      CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+    }
+    return output;
+  }
+#endif
   if (eplb_executor_ != nullptr) {
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }

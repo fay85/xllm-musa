@@ -1,6 +1,7 @@
 #include "continuous_scheduler.h"
 
 #include <absl/time/clock.h>
+#include <bvar/latency_recorder.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -9,12 +10,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -24,11 +27,14 @@
 
 #include "api_service/call.h"
 #include "api_service/rerank_service_impl.h"
+#include "common/interruption_bus.h"
 #include "common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/request/request_params.h"
+#include "core/platform/device.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "core/util/verbose_trace_logger.h"
 #include "distributed_runtime/engine.h"
@@ -249,6 +255,76 @@ class LinearPrefixExecutionEngine final : public FakeEngine {
   }
 };
 
+class LatchedDpEngine final : public FakeEngine {
+ public:
+  LatchedDpEngine()
+      : FakeEngine(/*num_blocks=*/32,
+                   /*block_size=*/4,
+                   /*enable_prefix_cache=*/false,
+                   /*enable_linear_attention=*/false,
+                   InstanceRole::PREFILL,
+                   /*linear_state_num_slots=*/std::nullopt,
+                   /*dp_size=*/2),
+        slow_gate_(release_slow_.get_future().share()) {}
+
+  bool supports_async_dp_step() const override { return true; }
+
+  void set_throw_rank(int32_t rank) { throw_rank_.store(rank); }
+
+  void step_dp_group(uint32_t rank, Batch& batch) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++starts_[rank];
+      last_batch_size_[rank] = batch.size();
+    }
+    cv_.notify_all();
+    if (throw_rank_.load(std::memory_order_relaxed) ==
+        static_cast<int32_t>(rank)) {
+      throw ForwardInterruptedException();
+    }
+    if (rank == 0) {
+      slow_gate_.wait();
+    }
+    batch.prepare_forward_input(/*num_decoding_tokens=*/1,
+                                /*min_decoding_batch_size=*/0,
+                                model_args());
+    RawForwardOutput output;
+    output.outputs.reserve(batch.size());
+    for (size_t index = 0; index < batch.size(); ++index) {
+      RawSampleOutput sample;
+      RawToken token;
+      token.id = 1;
+      sample.tokens.emplace_back(std::move(token));
+      output.outputs.emplace_back(std::move(sample));
+    }
+    batch.process_sample_output(output, /*enable_schedule_overlap=*/false);
+  }
+
+  bool wait_for_starts(
+      uint32_t rank,
+      size_t count,
+      std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [&] { return starts_[rank] >= count; });
+  }
+
+  void release_slow() { release_slow_.set_value(); }
+
+  size_t last_batch_size(uint32_t rank) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_batch_size_[rank];
+  }
+
+ private:
+  std::promise<void> release_slow_;
+  std::shared_future<void> slow_gate_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  size_t starts_[2] = {0, 0};
+  size_t last_batch_size_[2] = {0, 0};
+  std::atomic<int32_t> throw_rank_{-1};
+};
+
 class TestContinuousScheduler final
     : public scheduler_test::ContinuousSchedulerAdapter {
  public:
@@ -310,6 +386,10 @@ class TestContinuousScheduler final
   uint64_t queue_write_count() const { return request_queue_.writeCount(); }
 
   void wait_for_responses() { response_processor_->wait_completion(); }
+  void submit_cancel(const std::shared_ptr<Request>& request) {
+    cancel_request_queue_->submit(request);
+  }
+  void drain_dp_groups() { drain_all_inflight_dp_groups(); }
 
   bool in_batch_prefix_cache_enabled() const {
     return enable_in_batch_prefix_cache_;
@@ -719,6 +799,452 @@ void learn_linear_prefixes(TestContinuousScheduler& scheduler,
   }
 }
 
+TEST(ContinuousSchedulerTest, AsyncDpReusesFastGroupAndDefersCancellation) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/4,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/4,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  std::atomic<size_t> slow_responses{0};
+  TestContinuousScheduler scheduler(&engine, options);
+  auto slow = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
+  auto fast = generate_request_with_prompt_tokens({5, 6, 7, 8}, 1, 32);
+  auto waiting_slow =
+      generate_request_with_prompt_tokens({9, 10, 11, 12}, 1, 32);
+  auto replacement =
+      generate_request_with_prompt_tokens({13, 14, 15, 16}, 1, 32);
+  slow->sequences()[0]->set_dp_rank(0);
+  fast->sequences()[0]->set_dp_rank(1);
+  waiting_slow->sequences()[0]->set_dp_rank(0);
+  slow->state().output_func = [&](const RequestOutput&) {
+    ++slow_responses;
+    return true;
+  };
+  for (auto& request : {fast, waiting_slow, replacement}) {
+    request->state().output_func = [](const RequestOutput&) { return true; };
+  }
+  // Release before scheduler destruction even when an assertion fails.
+  ScopeGuard release([&] { engine.release_slow(); });
+  const auto initial_free = engine.block_manager_pool()->num_free_blocks();
+  ASSERT_TRUE(scheduler.add_request(slow));
+  ASSERT_TRUE(scheduler.add_request(fast));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/0, /*count=*/1));
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  const size_t slow_free = engine.block_manager_pool()->num_free_blocks()[0];
+  EXPECT_LT(slow_free, initial_free[0]);
+  scheduler.submit_cancel(slow);
+  ASSERT_TRUE(scheduler.add_request(waiting_slow));
+  ASSERT_TRUE(scheduler.add_request(replacement));
+  // Completion must be harvested before the next group can be dispatched.
+  const auto deadline = absl::Now() + absl::Seconds(2);
+  while (absl::Now() < deadline &&
+         !engine.wait_for_starts(/*rank=*/1,
+                                 /*count=*/2,
+                                 std::chrono::milliseconds::zero())) {
+    scheduler.step(absl::Milliseconds(1));
+  }
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1,
+                                     /*count=*/2,
+                                     std::chrono::milliseconds::zero()));
+  EXPECT_EQ(replacement->sequences()[0]->dp_rank(), 1);
+  EXPECT_FALSE(slow->cancelled());
+  EXPECT_EQ(engine.block_manager_pool()->num_free_blocks()[0], slow_free);
+  EXPECT_EQ(slow_responses.load(), 0u);
+  engine.release_slow();
+  release.dismiss();
+  scheduler.drain_dp_groups();
+  scheduler.wait_for_responses();
+  EXPECT_TRUE(slow->cancelled());
+  EXPECT_EQ(slow_responses.load(), 1u);
+  EXPECT_EQ(engine.block_manager_pool()->num_free_blocks()[0], initial_free[0]);
+}
+
+TEST(ContinuousSchedulerTest,
+     AsyncDpRankFailureFailsGroupAndOtherRankContinues) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/4,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/4,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  // Rank 1's engine step throws; rank 0 stays healthy (gated until release).
+  engine.set_throw_rank(1);
+
+  std::optional<Status> failed_status;
+  std::atomic<size_t> failed_responses{0};
+  std::atomic<size_t> healthy_responses{0};
+  auto failing = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
+  auto healthy = generate_request_with_prompt_tokens({5, 6, 7, 8}, 1, 32);
+  failing->sequences()[0]->set_dp_rank(1);
+  healthy->sequences()[0]->set_dp_rank(0);
+  failing->state().output_func = [&](const RequestOutput& output) {
+    failed_status = output.status;
+    ++failed_responses;
+    return true;
+  };
+  healthy->state().output_func = [&](const RequestOutput&) {
+    ++healthy_responses;
+    return true;
+  };
+  // Release rank 0's gate before scheduler destruction even if asserting fails.
+  ScopeGuard release([&] { engine.release_slow(); });
+  ASSERT_TRUE(scheduler.add_request(failing));
+  ASSERT_TRUE(scheduler.add_request(healthy));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/0, /*count=*/1));
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  engine.release_slow();
+  release.dismiss();
+  // Draining must return even though rank 1 raised: the failed group is
+  // harvested, not left to strand the scheduler.
+  scheduler.drain_dp_groups();
+  scheduler.wait_for_responses();
+
+  // The request pinned to the failed rank gets a terminal UNAVAILABLE response.
+  ASSERT_TRUE(failed_status.has_value());
+  EXPECT_EQ(failed_status->code(), StatusCode::UNAVAILABLE);
+  EXPECT_EQ(failed_responses.load(), 1u);
+  EXPECT_TRUE(failing->error_status().has_value());
+  // The healthy rank kept serving and completed its request.
+  EXPECT_FALSE(healthy->error_status().has_value());
+  EXPECT_EQ(healthy_responses.load(), 1u);
+}
+
+TEST(ContinuousSchedulerTest, AsyncDpPlacesFullPromptInGroupWithEnoughBudget) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  LatchedDpEngine engine;
+  auto reserved = generate_request_with_prompt_tokens(
+      std::vector<int32_t>(16, 1), /*max_tokens=*/1, /*max_context_len=*/32);
+  reserved->sequences()[0]->set_dp_rank(1);
+  ASSERT_TRUE(engine.block_manager_pool()->allocate(
+      reserved->sequences()[0].get(), /*num_tokens=*/16));
+  ScopeGuard release_reserved(
+      [&] { engine.block_manager_pool()->deallocate(reserved.get()); });
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/8,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_chunked_prefill(false)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto short_prompt = generate_request_with_prompt_tokens(
+      {1, 2, 3, 4}, /*max_tokens=*/1, /*max_context_len=*/32);
+  auto full_prompt = generate_request_with_prompt_tokens(
+      {5, 6, 7, 8, 9, 10, 11, 12}, /*max_tokens=*/1, /*max_context_len=*/32);
+  short_prompt->state().output_func = [](const RequestOutput&) { return true; };
+  full_prompt->state().output_func = [](const RequestOutput&) { return true; };
+  ScopeGuard release([&] { engine.release_slow(); });
+  ASSERT_TRUE(scheduler.add_request(short_prompt));
+  ASSERT_TRUE(scheduler.add_request(full_prompt));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/0, /*count=*/1));
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  EXPECT_EQ(short_prompt->sequences()[0]->dp_rank(), 0);
+  EXPECT_EQ(full_prompt->sequences()[0]->dp_rank(), 1);
+  engine.release_slow();
+  release.dismiss();
+  scheduler.drain_dp_groups();
+  scheduler.wait_for_responses();
+
+  std::optional<Status> rejected_status;
+  auto oversized = generate_request_with_prompt_tokens(
+      std::vector<int32_t>(9, 1), /*max_tokens=*/1, /*max_context_len=*/32);
+  oversized->state().output_func = [&](const RequestOutput& output) {
+    rejected_status = output.status;
+    return true;
+  };
+  ASSERT_TRUE(scheduler.add_request(oversized));
+  scheduler.step(absl::ZeroDuration());
+  scheduler.wait_for_responses();
+  ASSERT_TRUE(rejected_status.has_value());
+  EXPECT_EQ(rejected_status->code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_FALSE(oversized->sequences()[0]->has_any_blocks());
+}
+
+TEST(ContinuousSchedulerTest, AsyncDpRetiredRankFailsOverBudgetHeadRequest) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/8,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_chunked_prefill(false)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  // Retire rank 1 with an injected group-step failure; rank 0 stays healthy.
+  engine.set_throw_rank(1);
+  std::optional<Status> retired_status;
+  auto failing = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
+  failing->sequences()[0]->set_dp_rank(1);
+  failing->state().output_func = [&](const RequestOutput& output) {
+    retired_status = output.status;
+    return true;
+  };
+  ASSERT_TRUE(scheduler.add_request(failing));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  scheduler.drain_dp_groups();
+  scheduler.wait_for_responses();
+  ASSERT_TRUE(retired_status.has_value());
+  EXPECT_EQ(retired_status->code(), StatusCode::UNAVAILABLE);
+
+  // A never-scheduled request whose full prompt exceeds the fixed batch
+  // budget breaks out with budget_exhausted before any rank is selected. A
+  // retired rank stays busy forever, so the no-fit verdict must not defer on
+  // it: the head request must still get its RESOURCE_EXHAUSTED response and
+  // the healthy rank must keep serving requests queued behind it.
+  std::optional<Status> rejected_status;
+  auto oversized = generate_request_with_prompt_tokens(
+      std::vector<int32_t>(9, 1), /*max_tokens=*/1, /*max_context_len=*/32);
+  oversized->state().output_func = [&](const RequestOutput& output) {
+    rejected_status = output.status;
+    return true;
+  };
+  auto follower = generate_request_with_prompt_tokens({1, 2}, 1, 32);
+  std::atomic<size_t> follower_responses{0};
+  follower->state().output_func = [&](const RequestOutput&) {
+    ++follower_responses;
+    return true;
+  };
+  ASSERT_TRUE(scheduler.add_request(oversized));
+  ASSERT_TRUE(scheduler.add_request(follower));
+  engine.release_slow();
+  const auto deadline = absl::Now() + absl::Seconds(2);
+  while (absl::Now() < deadline &&
+         (!rejected_status.has_value() || follower_responses.load() == 0)) {
+    scheduler.step(absl::Milliseconds(1));
+    scheduler.wait_for_responses();
+  }
+  ASSERT_TRUE(rejected_status.has_value());
+  EXPECT_EQ(rejected_status->code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_FALSE(oversized->sequences()[0]->has_any_blocks());
+  ASSERT_EQ(follower_responses.load(), 1u);
+  EXPECT_EQ(follower->sequences()[0]->dp_rank(), 0);
+}
+
+TEST(ContinuousSchedulerTest,
+     AsyncDpFailsStaticOverBudgetHeadWithInflightGroups) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
+                               /*max_seqs_per_batch=*/2,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/8,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_chunked_prefill(false)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  ScopeGuard release([&] { engine.release_slow(); });
+  // Keep rank 0 busy: its group stays in flight until release_slow().
+  auto slow = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
+  slow->sequences()[0]->set_dp_rank(0);
+  slow->state().output_func = [](const RequestOutput&) { return true; };
+  ASSERT_TRUE(scheduler.add_request(slow));
+  // A prompt over the fixed batch budget can never fit; it must be failed even
+  // while the rank-0 group is still in flight, instead of blocking the queue.
+  std::optional<Status> rejected_status;
+  auto oversized = generate_request_with_prompt_tokens(
+      std::vector<int32_t>(9, 1), /*max_tokens=*/1, /*max_context_len=*/32);
+  oversized->state().output_func = [&](const RequestOutput& output) {
+    rejected_status = output.status;
+    return true;
+  };
+  auto follower = generate_request_with_prompt_tokens({1, 2}, 1, 32);
+  follower->sequences()[0]->set_dp_rank(1);
+  std::atomic<size_t> follower_responses{0};
+  follower->state().output_func = [&](const RequestOutput&) {
+    ++follower_responses;
+    return true;
+  };
+  ASSERT_TRUE(scheduler.add_request(oversized));
+  ASSERT_TRUE(scheduler.add_request(follower));
+  const auto deadline = absl::Now() + absl::Seconds(2);
+  while (absl::Now() < deadline &&
+         (!rejected_status.has_value() || follower_responses.load() == 0)) {
+    scheduler.step(absl::Milliseconds(1));
+    scheduler.wait_for_responses();
+  }
+  // The rank-0 gate was never released: the verdict fired with a group in
+  // flight, and the free rank served the request queued behind the head.
+  ASSERT_TRUE(rejected_status.has_value());
+  EXPECT_EQ(rejected_status->code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_FALSE(oversized->sequences()[0]->has_any_blocks());
+  ASSERT_EQ(follower_responses.load(), 1u);
+  EXPECT_EQ(follower->sequences()[0]->dp_rank(), 1);
+  engine.release_slow();
+  release.dismiss();
+  scheduler.drain_dp_groups();
+  scheduler.wait_for_responses();
+}
+TEST(ContinuousSchedulerTest, AsyncDpFairTokenBudgetCapsIdleGroupOnBusyRound) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  ScopedConfigValue<bool> chunked(
+      SchedulerConfig::get_instance().enable_chunked_prefill(), true);
+  ScopedConfigValue<bool> fair(
+      SchedulerConfig::get_instance().enable_dp_fair_token_budget(), true);
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
+                               /*max_seqs_per_batch=*/8,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/2,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_chunked_prefill(true)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  // Three 2-token requests pinned to rank 1. Fair share is ceil(8/2)=4 tokens
+  // per round, so only two (2+2) fit; the third must be deferred. Without the
+  // fair cap the busy-round path would take the full 8 and admit all three.
+  auto r0 = generate_request_with_prompt_tokens({1, 2}, 1, 32);
+  auto r1 = generate_request_with_prompt_tokens({3, 4}, 1, 32);
+  auto r2 = generate_request_with_prompt_tokens({5, 6}, 1, 32);
+  for (auto& request : {r0, r1, r2}) {
+    request->sequences()[0]->set_dp_rank(1);
+    request->state().output_func = [](const RequestOutput&) { return true; };
+  }
+  ScopeGuard release([&] { engine.release_slow(); });
+  ASSERT_TRUE(scheduler.add_request(r0));
+  ASSERT_TRUE(scheduler.add_request(r1));
+  ASSERT_TRUE(scheduler.add_request(r2));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  EXPECT_EQ(engine.last_batch_size(/*rank=*/1), 2u);
+  engine.release_slow();
+  release.dismiss();
+  scheduler.drain_dp_groups();
+  scheduler.wait_for_responses();
+}
+
+TEST(ContinuousSchedulerTest, AsyncDpResamplesMemoryMetricsAtIdleHarvest) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(8, 4, 0, 8, 2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto request = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
+  // Rank 1 has no gate, so it completes immediately; once harvested with no
+  // group in flight the async path must resample memory/activation metrics.
+  request->sequences()[0]->set_dp_rank(1);
+  request->state().output_func = [](const RequestOutput&) { return true; };
+  ScopeGuard release([&] { engine.release_slow(); });
+  ASSERT_TRUE(scheduler.add_request(request));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  const auto kv_samples = [](const std::string& dp_rank) {
+    const bvar::LatencyRecorder* stats =
+        MULTI_HISTOGRAM_active_kv_cache_size_in_kilobytes.get_stats({dp_rank});
+    return stats ? stats->count() : 0;
+  };
+  const int64_t baseline = kv_samples("1");
+  EXPECT_EQ(baseline, 0);
+  // Draining harvests the finished group; all groups idle => one resample.
+  scheduler.drain_dp_groups();
+  EXPECT_GE(kv_samples("1"), baseline + 1);
+  engine.release_slow();
+  release.dismiss();
+  scheduler.wait_for_responses();
+}
+
+TEST(ContinuousSchedulerTest, AsyncDpRecordsStepObservations) {
+  LatchedDpEngine engine;
+  ContinuousScheduler::Options options =
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
+                               /*max_seqs_per_batch=*/4,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/8,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_schedule_overlap(false)
+      .disable_log_stats(true);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto request = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
+  request->sequences()[0]->set_dp_rank(1);
+  request->state().output_func = [](const RequestOutput&) { return true; };
+  const auto interval_samples = [] {
+    const bvar::LatencyRecorder* stats =
+        MULTI_HISTOGRAM_batch_step_interval_milliseconds.get_stats({"1"});
+    return stats ? stats->count() : 0;
+  };
+  const int64_t baseline = interval_samples();
+  ScopeGuard release([&] { engine.release_slow(); });
+  ASSERT_TRUE(scheduler.add_request(request));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_TRUE(engine.wait_for_starts(/*rank=*/1, /*count=*/1));
+  // Dispatch-side observation runs at launch, once per scheduled dispatch.
+  EXPECT_EQ(request->sequences()[0]->num_scheduled(), 1u);
+  // Harvesting completes the group; completion accounting observes the
+  // per-rank dispatch-to-finish interval.
+  scheduler.drain_dp_groups();
+  EXPECT_GE(interval_samples(), baseline + 1);
+  engine.release_slow();
+  release.dismiss();
+  scheduler.wait_for_responses();
+}
 TEST(AsyncResponseProcessorTest, MixedRequestsKeepTheirOwnRoutes) {
   for (const bool stream : {false, true}) {
     FakeTokenizer tokenizer;
@@ -3262,7 +3788,10 @@ TEST(ContinuousSchedulerTest, TraceReturnIsIsolatedInMixedBatch) {
   upstream.mutable_prefill()->Swap(upstream.mutable_mix());
   upstream.clear_mix();
   upstream.mutable_prefill()->set_producer_id("prefill:remote");
-  upstream.mutable_prefill()->mutable_sequences(0)->mutable_steps(0)->set_tokens(5);
+  upstream.mutable_prefill()
+      ->mutable_sequences(0)
+      ->mutable_steps(0)
+      ->set_tokens(5);
   upstream.mutable_prefill()->mutable_batch_summary()->set_scheduled_tokens(5);
   auto wrong_request = upstream;
   wrong_request.set_request_uid("normal-uid");

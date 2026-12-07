@@ -38,6 +38,7 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/types.h"
 #include "core/framework/observability/batch_observation.h"
+#include "core/util/threadpool.h"
 #include "framework/batch/batch.h"
 #include "framework/block/kv_cache_manager.h"
 #include "framework/request/priority_comparator.h"
@@ -61,6 +62,18 @@ struct ScheduleBudget;
 struct DecodeRestoreEntry {
   std::shared_ptr<Request> request;
   absl::Time started_at;
+};
+// Lifecycle of one DP rank's async prefill group slot.
+enum class DpSlotState : uint8_t { kIdle, kRunning, kDone, kFailed };
+struct InflightDpSlot {
+  DpSlotState state = DpSlotState::kIdle;
+  Batch batch;
+  std::vector<std::shared_ptr<Request>> requests;
+  std::vector<Sequence*> sequences;
+  // Dispatch-side step observation and request index captured at launch; the
+  // harvest accounts completion/reclaim with them once this rank finishes.
+  BatchObservation observation;
+  std::unordered_map<std::string, Request*> request_by_id;
 };
 
 // BatchMode captures the scheduling policy configuration.
@@ -305,6 +318,18 @@ class ContinuousScheduler : public Scheduler {
     return false;
   }
 
+  // Consumes the completed prefill requests (handing them off counts as
+  // consuming) and returns the ones still alive for the caller to requeue.
+  virtual std::vector<std::shared_ptr<Request>> on_prefill_requests_completed(
+      std::vector<std::shared_ptr<Request>> requests) {
+    return requests;
+  }
+  virtual void wait_prefill_handoffs() {}
+  bool use_async_prefill_dp() const;
+  bool has_inflight_dp_groups() const;
+  void drain_all_inflight_dp_groups();
+  void shutdown_async_prefill_dp();
+
   static int64_t microseconds_to_milliseconds(int64_t microseconds);
   // i.e. round(latency / num_tokens). num_tokens must be > 0.
   static int64_t amortized_token_latency(int64_t latency, size_t num_tokens);
@@ -439,6 +464,26 @@ class ContinuousScheduler : public Scheduler {
   std::condition_variable pause_cv_;
 
  private:
+  bool use_async_prefill_dp_ = false;
+  std::vector<InflightDpSlot> inflight_dp_slots_;
+  std::vector<std::unique_ptr<ThreadPool>> dp_step_workers_;
+  // Ranks whose engine step threw and were retired; treated as permanently busy
+  // so no new group is dispatched to them (guarded by dp_async_mutex_).
+  std::vector<char> disabled_dp_ranks_;
+  // Scheduler-thread-only: retired ranks whose queued pinned requests have
+  // already been failed, so the queue sweep runs once per newly retired rank.
+  std::vector<char> disabled_dp_ranks_swept_;
+  mutable std::mutex dp_async_mutex_;
+  std::condition_variable dp_async_cv_;
+
+  void step_async_prefill_dp(const absl::Duration& timeout);
+  bool harvest_completed_dp_groups();
+  void fail_requests_on_disabled_ranks();
+  // Fair per-DP-group token cap (max_tokens_per_batch / dp_size, floored at one
+  // chunk when chunked, degenerating to the full budget when not chunked),
+  // clamped to [1, token_budget]. Shared by the idle-only and busy-round paths.
+  int64_t fair_dp_group_token_cap(int64_t token_budget) const;
+
   // Construct a SchedulerState snapshot for the policy.
   SchedulerState make_state();
 
@@ -453,6 +498,8 @@ class ContinuousScheduler : public Scheduler {
 
   // process the batch output
   void process_batch_output(bool enable_schedule_overlap);
+  void process_batch_output(std::vector<std::shared_ptr<Request>>& requests,
+                            std::vector<Sequence*>& sequences);
 
   void step_with_schedule_overlap(const absl::Duration& timeout);
 

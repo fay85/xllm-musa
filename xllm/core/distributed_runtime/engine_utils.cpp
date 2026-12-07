@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
+#include <folly/futures/HeapTimekeeper.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -159,6 +160,11 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
     return "requires compression-group-aligned main KV blocks";
   }
   return std::nullopt;
+}
+
+folly::Timekeeper* host_restore_timekeeper() {
+  static folly::HeapTimekeeper timekeeper;
+  return &timekeeper;
 }
 
 }  // namespace
@@ -639,8 +645,9 @@ void Engine::register_host_restore(
       deadline - std::chrono::steady_clock::now());
   CHECK(remaining > folly::HighResDuration::zero())
       << "H2D registration submission timed out for batch_id=" << batch_id;
-  const auto completion =
-      folly::collectAll(registrations).within(remaining).getTry();
+  const auto completion = folly::collectAll(registrations)
+                              .within(remaining, host_restore_timekeeper())
+                              .getTry();
   CHECK(completion.hasValue())
       << "H2D registration wait failed for batch_id=" << batch_id << ": "
       << completion.exception().what();

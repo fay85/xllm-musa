@@ -313,7 +313,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
   layer::WordEmbedding get_word_embedding() override { return embed_tokens_; }
 
   void set_word_embedding(layer::WordEmbedding& word_embedding) override {
-    embed_tokens_ = word_embedding;
+    embed_tokens_ = replace_module(/*name=*/"embed_tokens", word_embedding);
   }
 
   void add_decoder_layer(layer::Qwen3HybridDecoderLayerModulePtr layer) {
@@ -471,7 +471,9 @@ class Qwen3HybridForCausalLMImplBase : public torch::nn::Module {
 
   layer::LmHead get_lm_head() { return lm_head_; }
 
-  void set_lm_head(layer::LmHead& head) { lm_head_ = head; }
+  void set_lm_head(layer::LmHead& head) {
+    lm_head_ = replace_module(/*name=*/"lm_head", head);
+  }
 
   layer::WordEmbedding get_word_embedding() {
     return model_->get_word_embedding();

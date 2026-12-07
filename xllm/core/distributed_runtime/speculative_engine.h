@@ -41,6 +41,13 @@ class SpeculativeEngineBase final : public Engine {
   // step the engine forward
   ForwardOutput step(std::vector<Batch>& batch) override;
 
+  bool supports_async_dp_step() const override {
+    return engine_->supports_async_dp_step();
+  }
+  void step_dp_group(uint32_t dp_rank, Batch& batch) override {
+    engine_->step_dp_group(dp_rank, batch);
+  }
+
   const Tokenizer* tokenizer() const override { return engine_->tokenizer(); }
 
   BlockManagerPool* block_manager_pool() const override {

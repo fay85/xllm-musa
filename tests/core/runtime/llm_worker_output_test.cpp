@@ -308,6 +308,52 @@ TEST_P(LLMWorkerPushFailureTest, ForwardFailureCancelsAndDrainsStartedPush) {
   EXPECT_EQ(model_ptr->logits_calls(), 0);
 }
 
+TEST_F(LLMWorkerPushFailureTest, DenseIdleCancelsAndDrainsStartedPush) {
+  options_.enable_speculative_decode(false)
+      .is_draft_engine(false)
+      .num_speculative_tokens(0)
+      .kv_cache_transfer_mode("PUSH")
+      .instance_role(InstanceRole::PREFILL);
+  auto transfer = std::make_shared<WaitingPushTransfer>();
+  auto layer_result = transfer->layer_result_.get_future();
+  const auto tensor_options =
+      torch::TensorOptions().device(device_.unwrap()).dtype(torch::kFloat);
+  int32_t forward_calls = 0;
+  auto model = std::make_unique<OutputTestModel>(
+      ModelOutput(), tensor_options, [&] { ++forward_calls; });
+  const ParallelArgs parallel_args(/*rank=*/0, /*world_size=*/1, nullptr);
+  OutputTestWorker worker(
+      parallel_args, device_.unwrap(), options_, std::move(model));
+  worker.set_kv_transfer(transfer);
+  ForwardInput input;
+  input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  input.transfer_kv_infos = {TransferKVInfo{.request_id = "idle-request"}};
+  auto output = std::async(std::launch::async, [&] {
+    device_.set_device();
+    return worker.run(input, /*record_ready_event=*/true);
+  });
+  const std::future_status cancellation =
+      layer_result.wait_for(std::chrono::seconds(5));
+  EXPECT_EQ(cancellation, std::future_status::ready);
+  if (cancellation != std::future_status::ready) {
+    input.input_params.parallel.layer_synchronizer->abort();
+  }
+  EXPECT_EQ(output.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
+  transfer->release_.set_value();
+  ASSERT_EQ(layer_result.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_FALSE(layer_result.get());
+  const auto result = output.get();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(forward_calls, 0);
+  EXPECT_EQ(result->failed_request_ids,
+            (std::vector<std::string>{"idle-request"}));
+  EXPECT_FALSE(result->sample_output.next_tokens.defined());
+  ASSERT_NE(result->ready_event, nullptr);
+  EXPECT_TRUE(result->ready_event->synchronize());
+}
+
 INSTANTIATE_TEST_SUITE_P(EmptyOutputOrException,
                          LLMWorkerPushFailureTest,
                          ::testing::Values(false, true));
@@ -409,6 +455,46 @@ TEST_P(LLMWorkerOutputTest, OrdinaryHiddenStatesStillRunSampling) {
       torch::equal(output->sample_output.next_tokens, hidden.argmax(-1)));
   expect_retained_input(*output, input);
 }
+
+#if defined(USE_MUSA)
+TEST_P(LLMWorkerOutputTest, DenseIdleSkipsForwardButRetainsWarmupExecution) {
+  const auto tensor_options =
+      torch::TensorOptions().device(device_.unwrap()).dtype(torch::kFloat);
+  int32_t forward_calls = 0;
+  auto model = std::make_unique<OutputTestModel>(
+      ModelOutput(torch::ones({1, 4}, tensor_options)), tensor_options, [&] {
+        ++forward_calls;
+      });
+  const ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/2, /*dp_size=*/2, nullptr);
+  OutputTestWorker worker(
+      parallel_args, device_.unwrap(), options_, std::move(model));
+  ForwardInput input;
+  input.token_ids = torch::empty(
+      {0}, torch::TensorOptions().device(device_.unwrap()).dtype(torch::kInt));
+  input.positions = torch::empty_like(input.token_ids);
+  input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+  ForwardInput prepared;
+  worker.prepare_work_before_execute(input, prepared);
+  EXPECT_EQ(prepared.token_ids.numel(), 0);
+
+  std::optional<ForwardOutput> output = worker.run(prepared, GetParam());
+
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(forward_calls, 0);
+  EXPECT_FALSE(output->sample_output.next_tokens.defined());
+  expect_retained_input(*output, prepared);
+
+  input.input_params.meta.is_graph_warmup = true;
+  worker.prepare_work_before_execute(input, prepared);
+  EXPECT_GT(prepared.token_ids.numel(), 0);
+  output = worker.run(prepared, /*record_ready_event=*/true);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(forward_calls, 1);
+  ASSERT_NE(output->ready_event, nullptr);
+  EXPECT_TRUE(output->ready_event->synchronize());
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(Readiness,
                          LLMWorkerOutputTest,

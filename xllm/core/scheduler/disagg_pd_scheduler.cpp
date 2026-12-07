@@ -514,6 +514,7 @@ DisaggPDScheduler::DisaggPDScheduler(Engine* engine,
 }
 
 DisaggPDScheduler::~DisaggPDScheduler() {
+  shutdown_async_prefill_dp();
   // start_rpc_server() waits in Server::Join; stop it before joining its
   // thread.
   auto* rpc_server = ServerRegistry::get_instance().get_server(server_name_);
@@ -532,6 +533,7 @@ DisaggPDScheduler::~DisaggPDScheduler() {
   if (dispatch_thread_ && dispatch_thread_->joinable()) {
     dispatch_thread_->join();
   }
+  wait_prefill_handoffs();
 
   clear_embedding_admission();
 
@@ -741,7 +743,8 @@ void DisaggPDScheduler::step(const absl::Duration& timeout) {
   // mode does not set that flag and a chunked prefill may complete at any step.
   // prefill_send_first_generation() internally checks
   // num_generated_tokens() == 1 so spurious calls are harmless.
-  if (options_.instance_role() != InstanceRole::DECODE) {
+  if (options_.instance_role() != InstanceRole::DECODE &&
+      !use_async_prefill_dp()) {
     prefill_send_first_generation();
   }
 }
@@ -1172,17 +1175,66 @@ void DisaggPDScheduler::dispatch_requests() {
   }
 }
 
+void DisaggPDScheduler::wait_prefill_handoffs() {
+  // The empty-task fence below proves "all previously queued tasks finished"
+  // only because each pool is a single FIFO worker. Fail loudly if that
+  // invariant drifts: with >1 worker an empty task could run before an
+  // in-flight handoff that still borrows req_to_channel_map_ / weights.
+  CHECK_EQ(prefill_threadpool_.size(), 1u)
+      << "prefill_threadpool_ must be single-threaded for the handoff fence";
+  CHECK_EQ(reservation_release_threadpool_.size(), 1u)
+      << "reservation_release_threadpool_ must be single-threaded for the "
+         "handoff fence";
+  TaskGroup send_done(/*count=*/1);
+  prefill_threadpool_.schedule(send_done.wrap([] {}));
+  send_done.wait();
+  TaskGroup release_done(/*count=*/1);
+  reservation_release_threadpool_.schedule(release_done.wrap([] {}));
+  release_done.wait();
+  response_processor_->wait_completion();
+}
+
+std::vector<std::shared_ptr<Request>>
+DisaggPDScheduler::on_prefill_requests_completed(
+    std::vector<std::shared_ptr<Request>> requests) {
+  prefill_send_first_generation_for_requests(requests);
+  // The handoff consume nulls every entry it took; drop the holes so the
+  // caller requeues only the survivors.
+  requests.erase(std::remove(requests.begin(), requests.end(), nullptr),
+                 requests.end());
+  return requests;
+}
+
 void DisaggPDScheduler::prefill_send_first_generation() {
-  if (running_sequences_.size() == 0) {
+  // Isolation for the sync entry lives here, not only at the caller: in async
+  // DP mode first tokens are delivered via on_prefill_requests_completed() at
+  // harvest time, and running_requests_/running_sequences_ are emptied during
+  // the async launch. A stray caller here would silently miss the handoff (or
+  // double-send, since the num_generated_tokens()==1 check is shared).
+  if (use_async_prefill_dp()) {
+    LOG(DFATAL) << "prefill_send_first_generation() must not be called in "
+                   "async DP prefill mode; first tokens go through "
+                   "on_prefill_requests_completed()";
     return;
   }
+  if (running_sequences_.empty()) {
+    return;
+  }
+  prefill_send_first_generation_for_requests(running_requests_);
+}
 
+void DisaggPDScheduler::prefill_send_first_generation_for_requests(
+    std::vector<std::shared_ptr<Request>>& candidate_requests) {
   std::vector<PrefillHandoff> requests;
   std::vector<std::shared_ptr<Request>> non_stream_requests;
-  requests.reserve(running_requests_.size());
-  non_stream_requests.reserve(running_requests_.size());
-  for (size_t i = 0; i < running_requests_.size(); ++i) {
-    auto request = running_requests_[i];
+  requests.reserve(candidate_requests.size());
+  non_stream_requests.reserve(candidate_requests.size());
+  for (auto& candidate : candidate_requests) {
+    auto request = candidate;
+    if (request == nullptr || request->cancelled() ||
+        request->error_status().has_value()) {
+      continue;
+    }
     // Check if the request is a recently completed prefill request
     if (request->sequences()[0]->num_generated_tokens() == 1) {
       dp_request_load_.remove(request);
@@ -1193,7 +1245,7 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       // terminal response instead of a handoff-only response: the service
       // discards non-stream Prefill responses while waiting for Decode.
       if (request->finished()) {
-        running_requests_[i] = nullptr;
+        candidate = nullptr;
         release_failed_request(request);
         response_processor_->process_completed_request(request);
         cache_prefill_blocks(request.get());
@@ -1211,7 +1263,7 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       if (!request->state().stream) {
         non_stream_requests.emplace_back(request);
       }
-      running_requests_[i] = nullptr;
+      candidate = nullptr;
     }
   }
   // call non_stream_request's callback in P instance when its prefill ends

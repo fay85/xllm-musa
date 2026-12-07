@@ -536,7 +536,9 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       std::make_shared<layer::AttentionMetadata>(
           layer::AttentionMetadataBuilder::build(*metadata_params,
-                                                 args_.enable_mla()));
+                                                 args_.enable_mla(),
+                                                 /*attn_mask=*/{},
+                                                 device_));
   CHECK(attn_metadata) << "attn_metadata should not be null";
   attn_metadata->enable_cuda_graph = true;
 
@@ -1764,6 +1766,19 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   torch::NoGradGuard no_grad;
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode();
+
+  if (params.meta.q_max_seq_len == 0 || params.meta.num_sequences == 0) {
+    ModelInputParams eager_params = params;
+    eager_params.enable_graph = false;
+    eager_params.graph.eager_context = nullptr;
+    eager_params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
+        layer::AttentionMetadataBuilder::build(eager_params,
+                                               args_.enable_mla(),
+                                               /*attn_mask=*/{},
+                                               device_));
+    COUNTER_INC(num_model_execution_total_eager);
+    return model_->forward(tokens, positions, kv_caches, eager_params);
+  }
 
   // Get actual num_tokens from tokens shape
   const uint32_t n_tokens = tokens.size(/*dim=*/0);

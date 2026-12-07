@@ -59,6 +59,13 @@ class Engine {
   // execute model with batch input
   virtual ForwardOutput step(std::vector<Batch>& batch) = 0;
 
+  virtual bool supports_async_dp_step() const { return false; }
+  // Executes one DP rank's batch in place; results reach the scheduler
+  // through the Batch itself, so nothing is returned.
+  virtual void step_dp_group(uint32_t /*dp_rank*/, Batch& /*batch*/) {
+    NOT_IMPLEMENTED();
+  }
+
   virtual void update_last_step_result(std::vector<Batch>& batch) = 0;
 
   // return the tokenizer

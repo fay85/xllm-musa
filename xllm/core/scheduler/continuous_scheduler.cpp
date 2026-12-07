@@ -37,6 +37,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "common/interruption_bus.h"
 #include "common/metrics.h"
 #include "core/common/instance_role_util.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -132,6 +133,14 @@ namespace {
 void decrement_pending(std::atomic<size_t>& counter) {
   const size_t previous = counter.fetch_sub(1, std::memory_order_relaxed);
   CHECK_GT(previous, 0u) << "pending admission count underflow";
+}
+// True while a slot holds a group (running or awaiting harvest).
+bool slot_active(const InflightDpSlot& slot) {
+  return slot.state != DpSlotState::kIdle;
+}
+// Terminal group states harvestable by the scheduler thread.
+bool slot_finished(const InflightDpSlot& slot) {
+  return slot.state == DpSlotState::kDone || slot.state == DpSlotState::kFailed;
 }
 
 }  // namespace
@@ -273,6 +282,31 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
       supports_chunked_embedding_receive(batch_mode_, options_);
   receives_embeddings_ = engine_->can_receive_embeddings();
   create_queues(options);
+  // Cached once: inputs (options_, batch_mode_, engine capability) are fixed
+  // after construction, so recomputing this on every scheduler step is waste.
+  use_async_prefill_dp_ =
+      options_.enable_disagg_pd() &&
+      options_.instance_role() == InstanceRole::PREFILL &&
+      options_.dp_size() > 1 && options_.cp_size() == 1 &&
+      !options_.enable_schedule_overlap() &&
+      !options_.enable_profile_step_time() &&
+      !options_.enable_profile_token_budget() &&
+      !options_.enable_latency_aware_schedule() &&
+      !options_.enable_forward_interruption() &&
+      batch_mode_.priority_strategy != "multi_slo_and_prio" &&
+      engine_->supports_async_dp_step();
+  if (use_async_prefill_dp()) {
+    inflight_dp_slots_.resize(static_cast<size_t>(options_.dp_size()));
+    disabled_dp_ranks_.assign(inflight_dp_slots_.size(), false);
+    disabled_dp_ranks_swept_.assign(inflight_dp_slots_.size(), false);
+    dp_step_workers_.reserve(inflight_dp_slots_.size());
+    for (size_t rank = 0; rank < inflight_dp_slots_.size(); ++rank) {
+      dp_step_workers_.emplace_back(std::make_unique<ThreadPool>(
+          /*num_threads=*/1,
+          /*cpu_binding=*/false,
+          "ContinuousScheduler.dp_" + std::to_string(rank)));
+    }
+  }
   request_queue_samples_.reserve(12);
   preprocessing_requests_metric_ =
       std::make_unique<bvar::PassiveStatus<size_t>>(
@@ -340,6 +374,7 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
 }
 
 ContinuousScheduler::~ContinuousScheduler() {
+  shutdown_async_prefill_dp();
   // No producer remains after LLMMaster joins its preprocessing pool.
   for (auto& group : rerank_groups_) {
     for (auto& request : group) {
@@ -770,6 +805,31 @@ size_t ContinuousScheduler::begin_schedule_round() {
   return ingress_request_count;
 }
 
+int64_t ContinuousScheduler::fair_dp_group_token_cap(
+    int64_t token_budget) const {
+  // Anchor the share to max_tokens_per_batch (not the profile token budget,
+  // which may exceed it) so it matches the KV cache estimation burst.
+  const int64_t dp_size = std::max<int64_t>(options_.dp_size(), 1);
+  const int64_t max_batch_tokens = options_.max_tokens_per_batch();
+  int64_t per_group_cap = (max_batch_tokens + dp_size - 1) / dp_size;
+  if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
+    // Floor the share at one prefill chunk so a single long sequence still
+    // advances at full chunk speed even when the budget is below
+    // dp_size * chunk.
+    per_group_cap =
+        std::max(per_group_cap,
+                 std::min<int64_t>(options_.max_tokens_per_chunk_for_prefill(),
+                                   max_batch_tokens));
+  } else {
+    // Non-chunked prefill computes a whole sequence in one round; a share
+    // below the sequence length could never accumulate, so fall back to the
+    // full budget (fair sharing requires chunked prefill).
+    per_group_cap = max_batch_tokens;
+  }
+  return std::min<int64_t>(std::max<int64_t>(1, per_group_cap),
+                           std::max<int64_t>(token_budget, 1));
+}
+
 std::vector<Batch> ContinuousScheduler::prepare_batch() {
   const size_t ingress_request_count = begin_schedule_round();
   Timer timer;
@@ -790,34 +850,56 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
   budget.remaining_seq_budget = std::max(options_.max_seqs_per_batch(), 1);
   budget.latency_budget = options_.max_global_tpot_ms();
   budget.num_preempted_requests = 0;
-  if (::xllm::SchedulerConfig::get_instance().enable_dp_fair_token_budget() &&
-      options_.dp_size() > 1 && options_.instance_role().has_value() &&
-      options_.instance_role().value() == InstanceRole::PREFILL) {
+  if (!state.busy_dp_ranks.empty()) {
+    size_t inflight_sequences = 0;
+    {
+      std::lock_guard<std::mutex> lock(dp_async_mutex_);
+      for (const auto& slot : inflight_dp_slots_) {
+        if (slot_active(slot)) {
+          inflight_sequences += slot.sequences.size();
+        }
+      }
+    }
+    budget.remaining_seq_budget =
+        inflight_sequences < budget.remaining_seq_budget
+            ? budget.remaining_seq_budget - inflight_sequences
+            : 0;
+    const size_t idle_groups = static_cast<size_t>(std::count(
+        state.busy_dp_ranks.begin(), state.busy_dp_ranks.end(), false));
+    size_t per_group_cap =
+        static_cast<size_t>(std::max(options_.max_tokens_per_batch(), 1));
+    if (::xllm::SchedulerConfig::get_instance().enable_dp_fair_token_budget() &&
+        options_.dp_size() > 1 && options_.instance_role().has_value() &&
+        options_.instance_role().value() == InstanceRole::PREFILL) {
+      // Keep the fair per-group share on busy rounds too: otherwise an idle
+      // group could consume the full batch budget while a peer is in flight,
+      // breaking max_tokens_per_batch / dp_size. Non-chunked degenerates to the
+      // full budget, so this is a no-op there.
+      per_group_cap =
+          std::min(per_group_cap,
+                   static_cast<size_t>(fair_dp_group_token_cap(
+                       static_cast<int64_t>(budget.remaining_token_budget))));
+    }
+    CHECK_LE(idle_groups, std::numeric_limits<size_t>::max() / per_group_cap);
+    budget.remaining_token_budget = idle_groups * per_group_cap;
+    budget.dp_group_token_caps.assign(state.busy_dp_ranks.size(),
+                                      per_group_cap);
+    budget.dp_group_token_used.assign(state.busy_dp_ranks.size(), 0);
+    for (size_t rank = 0; rank < state.busy_dp_ranks.size(); ++rank) {
+      if (state.busy_dp_ranks[rank]) {
+        budget.dp_group_token_used[rank] = per_group_cap;
+      }
+    }
+  } else if (::xllm::SchedulerConfig::get_instance()
+                 .enable_dp_fair_token_budget() &&
+             options_.dp_size() > 1 && options_.instance_role().has_value() &&
+             options_.instance_role().value() == InstanceRole::PREFILL) {
     // Fair per-group token budget: each DP group can receive at most
     // max_tokens_per_batch / dp_size tokens per scheduling round, which also
     // bounds the DSV4 SWA burst on any single rank to the per-group share.
-    // Anchor the cap to max_tokens_per_batch (not the profile token budget,
-    // which may exceed it) so it matches the KV cache estimation burst.
     const int64_t dp_size = options_.dp_size();
-    const int64_t max_batch_tokens = options_.max_tokens_per_batch();
-    int64_t per_group_cap = (max_batch_tokens + dp_size - 1) / dp_size;
-    if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
-      // Floor the share at one prefill chunk so a single long sequence
-      // still advances at full chunk speed even when the budget is below
-      // dp_size * chunk.
-      per_group_cap = std::max(
-          per_group_cap,
-          std::min<int64_t>(options_.max_tokens_per_chunk_for_prefill(),
-                            max_batch_tokens));
-    } else {
-      // Non-chunked prefill computes a whole sequence in one round; a share
-      // below the sequence length could never accumulate, so fall back to
-      // the full budget (fair sharing requires chunked prefill).
-      per_group_cap = max_batch_tokens;
-    }
-    per_group_cap =
-        std::min(std::max<int64_t>(1, per_group_cap),
-                 static_cast<int64_t>(budget.remaining_token_budget));
+    const int64_t per_group_cap = fair_dp_group_token_cap(
+        static_cast<int64_t>(budget.remaining_token_budget));
     budget.dp_group_token_caps.assign(static_cast<size_t>(dp_size),
                                       static_cast<size_t>(per_group_cap));
     budget.dp_group_token_used.assign(static_cast<size_t>(dp_size), 0);
@@ -898,6 +980,19 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
 }
 
 SchedulerState ContinuousScheduler::make_state() {
+  std::vector<char> busy_dp_ranks;
+  bool has_active_dp_groups = false;
+  if (!inflight_dp_slots_.empty()) {
+    std::lock_guard<std::mutex> lock(dp_async_mutex_);
+    busy_dp_ranks.reserve(inflight_dp_slots_.size());
+    for (size_t rank = 0; rank < inflight_dp_slots_.size(); ++rank) {
+      // A retired rank stays "busy" forever so the policy never routes to it.
+      busy_dp_ranks.emplace_back(static_cast<char>(
+          slot_active(inflight_dp_slots_[rank]) || disabled_dp_ranks_[rank]));
+      has_active_dp_groups =
+          has_active_dp_groups || slot_active(inflight_dp_slots_[rank]);
+    }
+  }
   return SchedulerState{
       .prefill_queue = *prefill_queue_,
       .chunk_queue = *chunk_queue_,
@@ -927,6 +1022,11 @@ SchedulerState ContinuousScheduler::make_state() {
       .decode_admission = decode_admission_.get(),
       .scheduled_timestamp = scheduled_timestamp_,
       .dp_request_load = &dp_request_load_,
+      .busy_dp_ranks = std::move(busy_dp_ranks),
+      .has_active_dp_groups = has_active_dp_groups,
+      .admit_new_prefill =
+          inflight_dp_slots_.empty() ||
+          pause_state_.load(std::memory_order_acquire) == PauseState::RUNNING,
   };
 }
 
@@ -980,6 +1080,25 @@ void ContinuousScheduler::apply_cancel_requests() {
   std::vector<std::shared_ptr<Request>> requests =
       cancel_request_queue_->take_all();
   for (const std::shared_ptr<Request>& request : requests) {
+    bool executing = false;
+    {
+      std::lock_guard<std::mutex> lock(dp_async_mutex_);
+      executing =
+          std::any_of(inflight_dp_slots_.begin(),
+                      inflight_dp_slots_.end(),
+                      [&request](const InflightDpSlot& slot) {
+                        return slot.state == DpSlotState::kRunning &&
+                               std::find(slot.requests.begin(),
+                                         slot.requests.end(),
+                                         request) != slot.requests.end();
+                      });
+    }
+    if (executing) {
+      // Request::set_cancel() touches Sequence; only the group owns it until
+      // done.
+      cancel_request_queue_->submit(request);
+      continue;
+    }
     if (!request->has_terminal_outcome()) {
       request->set_cancel();
     }
@@ -1015,6 +1134,11 @@ void ContinuousScheduler::step(const absl::Duration& timeout) {
       return pause_state_.load(std::memory_order_acquire) != PauseState::PAUSED;
     });
     return;  // Stay paused (or fall through to shutdown check on next loop)
+  }
+
+  if (use_async_prefill_dp()) {
+    step_async_prefill_dp(timeout);
+    return;
   }
 
   if (!options_.enable_schedule_overlap()) {
@@ -1083,6 +1207,17 @@ void ContinuousScheduler::step_with_schedule_overlap(
 }
 
 void ContinuousScheduler::generate() {
+  if (use_async_prefill_dp()) {
+    while (num_pending_requests() > 0 || request_queue_.size() > 0 ||
+           !prefill_queue_->empty() || !chunk_queue_->empty() ||
+           !decode_queue_->empty() || !running_requests_.empty() ||
+           has_inflight_dp_groups()) {
+      step(absl::Milliseconds(50));
+    }
+    wait_prefill_handoffs();
+    response_processor_->wait_completion();
+    return;
+  }
   bool batch_empty = false;
   while (num_pending_requests() > 0 || !batch_empty ||
          request_queue_.size() > 0 ||
@@ -1167,6 +1302,12 @@ void ContinuousScheduler::process_batch_output(bool enable_schedule_overlap) {
       enable_schedule_overlap ? last_running_sequences_ : running_sequences_;
   std::vector<std::shared_ptr<Request>>& to_be_processed_requests =
       enable_schedule_overlap ? last_running_requests_ : running_requests_;
+  process_batch_output(to_be_processed_requests, to_be_processed_sequences);
+}
+
+void ContinuousScheduler::process_batch_output(
+    std::vector<std::shared_ptr<Request>>& to_be_processed_requests,
+    std::vector<Sequence*>& to_be_processed_sequences) {
   // Beam search may replace Sequence objects inside SequencesGroup.
   // Always refresh the sequence pointers from requests before dereferencing.
   refresh_sequences_from_requests(to_be_processed_requests,
@@ -1174,8 +1315,10 @@ void ContinuousScheduler::process_batch_output(bool enable_schedule_overlap) {
   // update token latency metrics
   update_token_latency_metrics(to_be_processed_sequences);
 
-  // update slot usage and activation metrics
-  update_memory_metrics(to_be_processed_sequences);
+  // Global activation queries require every group to be idle.
+  if (!use_async_prefill_dp()) {
+    update_memory_metrics(to_be_processed_sequences);
+  }
 
   // Match PR #2588: one result-batch time after scheduler metrics, before
   // output dispatch/detokenization. Reuse it for every Request in this batch.
@@ -1855,6 +1998,10 @@ bool ContinuousScheduler::try_complete_pause() {
   }
 
   const PauseMode mode = pause_mode_.load(std::memory_order_acquire);
+  if (use_async_prefill_dp()) {
+    drain_all_inflight_dp_groups();
+    wait_prefill_handoffs();
+  }
 
   // WAIT mode: do not preempt. Let already-running requests finish naturally,
   // and only transition to PAUSED once nothing is left running/in-flight. We
@@ -1866,7 +2013,9 @@ bool ContinuousScheduler::try_complete_pause() {
         !std::all_of(last_batch_.begin(),
                      last_batch_.end(),
                      [](const Batch& b) { return b.empty(); });
-    if (!running_requests_.empty() || last_batch_in_flight) {
+    if (!running_requests_.empty() || last_batch_in_flight ||
+        (use_async_prefill_dp() &&
+         (!chunk_queue_->empty() || !decode_queue_->empty()))) {
       return false;  // still draining; keep stepping normally
     }
     {
@@ -2206,6 +2355,336 @@ void ContinuousScheduler::drain_embedding_admission() {
   }
   if (!retry.empty()) {
     embedding_admission_.submit_all(std::move(retry));
+  }
+}
+bool ContinuousScheduler::use_async_prefill_dp() const {
+  return use_async_prefill_dp_;
+}
+
+bool ContinuousScheduler::has_inflight_dp_groups() const {
+  std::lock_guard<std::mutex> lock(dp_async_mutex_);
+  return std::any_of(
+      inflight_dp_slots_.begin(),
+      inflight_dp_slots_.end(),
+      [](const InflightDpSlot& slot) { return slot_active(slot); });
+}
+
+void ContinuousScheduler::fail_requests_on_disabled_ranks() {
+  std::vector<char> disabled;
+  {
+    std::lock_guard<std::mutex> lock(dp_async_mutex_);
+    disabled = disabled_dp_ranks_;
+  }
+  if (disabled == disabled_dp_ranks_swept_) {
+    return;
+  }
+  // A retired rank is permanently "busy", so requests already pinned to it in
+  // the queues would loop through select_prefill_dp_rank(...) == -1 and be
+  // requeued forever: never scheduled, never failed, so generate() spins and
+  // their KV is never reclaimed. Fail them here so collect_finished reclaims
+  // the blocks and returns a terminal error.
+  std::vector<std::shared_ptr<Request>> doomed;
+  auto sweep = [&](RequestPriorityQueue* queue) {
+    if (queue == nullptr) {
+      return;
+    }
+    std::vector<std::shared_ptr<Request>> keep;
+    while (!queue->empty()) {
+      std::shared_ptr<Request> request = queue->top();
+      queue->pop_top();
+      if (request == nullptr) {
+        continue;
+      }
+      const auto& sequences = request->sequences();
+      const int32_t rank = sequences.empty() ? -1 : sequences[0]->dp_rank();
+      const bool pinned_disabled =
+          rank >= 0 && static_cast<size_t>(rank) < disabled.size() &&
+          disabled[rank];
+      if (pinned_disabled && !request->finished() && !request->cancelled()) {
+        doomed.emplace_back(std::move(request));
+      } else {
+        keep.emplace_back(std::move(request));
+      }
+    }
+    for (auto& request : keep) {
+      queue->push(std::move(request));
+    }
+  };
+  sweep(prefill_queue_.get());
+  sweep(chunk_queue_.get());
+  disabled_dp_ranks_swept_ = std::move(disabled);
+  if (doomed.empty()) {
+    return;
+  }
+  for (auto& request : doomed) {
+    for (auto& sequence : request->sequences()) {
+      sequence->fail(Status(StatusCode::UNAVAILABLE,
+                            "DP rank retired after a group step failure"));
+    }
+  }
+  running_requests_.reserve(running_requests_.size() + doomed.size());
+  for (auto& request : doomed) {
+    running_requests_.emplace_back(std::move(request));
+  }
+  auto state = make_state();
+  auto finished = policy_->collect_finished(state);
+  if (!finished.empty()) {
+    response_processor_->process_completed_requests(finished);
+  }
+}
+
+bool ContinuousScheduler::harvest_completed_dp_groups() {
+  bool harvested = false;
+  apply_cancel_requests();
+  fail_requests_on_disabled_ranks();
+  for (size_t slot_index = 0; slot_index < inflight_dp_slots_.size();
+       ++slot_index) {
+    auto& slot = inflight_dp_slots_[slot_index];
+    // Release the slot before processing so this rank can take the next
+    // group while the scheduler handles the previous output.
+    std::vector<std::shared_ptr<Request>> done_requests;
+    std::vector<Sequence*> done_sequences;
+    Batch done_batch;
+    BatchObservation done_observation;
+    std::unordered_map<std::string, Request*> done_request_by_id;
+    bool slot_failed = false;
+    {
+      std::lock_guard<std::mutex> lock(dp_async_mutex_);
+      if (!slot_finished(slot)) {
+        continue;
+      }
+      done_requests = std::move(slot.requests);
+      done_sequences = std::move(slot.sequences);
+      done_batch = std::move(slot.batch);
+      done_observation = std::move(slot.observation);
+      done_request_by_id = std::move(slot.request_by_id);
+      slot_failed = slot.state == DpSlotState::kFailed;
+      slot.batch = Batch();
+      slot.observation = BatchObservation();
+      slot.state = DpSlotState::kIdle;
+    }
+    // Beam search can replace Sequence objects inside SequencesGroup during
+    // the engine step (step_dp_group's process_beam_search_output only
+    // refreshes the Batch's own pointers). The slot copied them at launch, so
+    // rebuild from the still-authoritative requests before dereferencing them
+    // for the idle-harvest memory metrics.
+    refresh_sequences_from_requests(done_requests, done_sequences);
+    // Resample memory/activation metrics when this was the last in-flight
+    // group: the global activation query is only coherent with no group
+    // executing a forward, and the async output path skips
+    // process_batch_output's memory metrics entirely. The group's sequences are
+    // still alive here (sampled before they are processed/released).
+    if (!done_sequences.empty() && !has_inflight_dp_groups()) {
+      update_memory_metrics(done_sequences);
+    }
+    apply_cancel_requests();
+    if (slot_failed) {
+      // The engine step threw for this rank (already retired in the worker
+      // thread). Mark the group's requests failed and let collect_finished
+      // below perform the KV release + terminal error response exactly once.
+      for (auto& request : done_requests) {
+        if (request == nullptr || request->finished() || request->cancelled()) {
+          continue;
+        }
+        for (auto& sequence : request->sequences()) {
+          sequence->fail(Status(
+              StatusCode::UNAVAILABLE,
+              "DP group step failed on rank " + std::to_string(slot_index)));
+        }
+      }
+    } else {
+      // Account the dispatched group's completion now that this rank has
+      // finished; mirrors record_synchronous_step_duration on the sync path.
+      // The dispatch-time observation (and its batch_id) was parked on the
+      // slot, so reclaim and trace completion line up with the launch.
+      std::vector<Batch> done_batches;
+      done_batches.emplace_back(std::move(done_batch));
+      std::vector<BatchObservation> done_observations;
+      done_observations.emplace_back(std::move(done_observation));
+      record_step_completion(
+          done_batches, done_observations, done_request_by_id, steady_now_ns());
+      MULTI_HISTOGRAM_OBSERVE(batch_step_interval_milliseconds,
+                              std::to_string(done_observations[0].dp_rank),
+                              done_observations[0].elapsed_ns() / 1'000'000);
+      // Only the scheduler touches completed Sequence state.
+      for (const auto& request : done_requests) {
+        request->update_connection_status();
+      }
+      process_batch_output(done_requests, done_sequences);
+      done_requests = on_prefill_requests_completed(std::move(done_requests));
+    }
+    running_requests_.reserve(running_requests_.size() + done_requests.size());
+    for (auto& request : done_requests) {
+      running_requests_.emplace_back(std::move(request));
+    }
+    auto state = make_state();
+    auto finished = policy_->collect_finished(state);
+    if (!finished.empty()) {
+      response_processor_->process_completed_requests(finished);
+    }
+    // Surviving requests are requeued by the existing prefill policy.
+    last_step_prefill_ = true;
+    harvested = true;
+  }
+  return harvested;
+}
+
+void ContinuousScheduler::drain_all_inflight_dp_groups() {
+  while (has_inflight_dp_groups()) {
+    harvest_completed_dp_groups();
+    std::unique_lock<std::mutex> lock(dp_async_mutex_);
+    dp_async_cv_.wait(lock, [this] {
+      return std::none_of(inflight_dp_slots_.begin(),
+                          inflight_dp_slots_.end(),
+                          [](const InflightDpSlot& slot) {
+                            return slot_active(slot);
+                          }) ||
+             std::any_of(inflight_dp_slots_.begin(),
+                         inflight_dp_slots_.end(),
+                         [](const InflightDpSlot& slot) {
+                           return slot_finished(slot);
+                         });
+    });
+  }
+}
+
+void ContinuousScheduler::shutdown_async_prefill_dp() {
+  drain_all_inflight_dp_groups();
+  // ThreadPool destruction joins each group before slots or derived state die.
+  dp_step_workers_.clear();
+}
+
+void ContinuousScheduler::step_async_prefill_dp(const absl::Duration& timeout) {
+  const auto deadline = absl::Now() + timeout;
+  while (true) {
+    const bool harvested = harvest_completed_dp_groups();
+    bool any_free_rank = false;
+    std::vector<char> disabled_snapshot;
+    {
+      std::lock_guard<std::mutex> lock(dp_async_mutex_);
+      disabled_snapshot = disabled_dp_ranks_;
+      for (size_t rank = 0; rank < inflight_dp_slots_.size(); ++rank) {
+        if (!slot_active(inflight_dp_slots_[rank]) &&
+            !disabled_dp_ranks_[rank]) {
+          any_free_rank = true;
+          break;
+        }
+      }
+    }
+    std::vector<Batch> batches;
+    if (any_free_rank) {
+      batches = prepare_batch();
+      // Same dispatch-side observation the synchronous paths record; the
+      // per-rank entries are parked on the slot until harvest completes them.
+      record_step_observation(batches);
+    }
+    // Report on every iteration, including rounds where every rank is busy:
+    // a long multi-round prefill on all ranks must not stall the pool
+    // occupancy gauges (the sync path reports once per step).
+    kv_cache_manager_->report_pool_occupancy();
+    bool launched = false;
+    std::vector<std::vector<std::shared_ptr<Request>>> requests_by_dp(
+        inflight_dp_slots_.size());
+    std::vector<std::shared_ptr<Request>> orphaned_on_disabled;
+    for (auto& request : running_requests_) {
+      if (request == nullptr) {
+        continue;
+      }
+      const int32_t rank = request->sequences()[0]->dp_rank();
+      CHECK_GE(rank, 0);
+      CHECK_LT(static_cast<size_t>(rank), inflight_dp_slots_.size());
+      if (!disabled_snapshot.empty() && disabled_snapshot[rank]) {
+        // A retired rank must never receive new work; fail requests pinned to
+        // it and hand them to the next harvest to release + respond.
+        for (auto& sequence : request->sequences()) {
+          sequence->fail(
+              Status(StatusCode::UNAVAILABLE,
+                     "DP rank " + std::to_string(rank) + " is disabled"));
+        }
+        orphaned_on_disabled.emplace_back(std::move(request));
+        continue;
+      }
+      requests_by_dp[rank].emplace_back(std::move(request));
+    }
+    running_requests_.clear();
+    running_sequences_.clear();
+    running_sequences_budgets_.clear();
+    for (auto& request : orphaned_on_disabled) {
+      if (request != nullptr) {
+        running_requests_.emplace_back(std::move(request));
+      }
+    }
+
+    for (size_t rank = 0; rank < batches.size(); ++rank) {
+      if (batches[rank].empty()) {
+        continue;
+      }
+      {
+        std::lock_guard<std::mutex> lock(dp_async_mutex_);
+        auto& slot = inflight_dp_slots_[rank];
+        CHECK(slot.state == DpSlotState::kIdle)
+            << "Attempted to launch on busy DP rank " << rank;
+        slot.batch = std::move(batches[rank]);
+        slot.requests = std::move(requests_by_dp[rank]);
+        slot.observation = std::move(pending_batch_observations_[rank]);
+        slot.request_by_id = current_request_by_id_;
+        refresh_sequences_from_requests(slot.requests, slot.sequences);
+        slot.state = DpSlotState::kRunning;
+      }
+      dp_step_workers_[rank]->schedule([this, rank] {
+        bool interrupted = false;
+        try {
+          engine_->step_dp_group(static_cast<uint32_t>(rank),
+                                 inflight_dp_slots_[rank].batch);
+        } catch (const ForwardInterruptedException&) {
+          // The worker/RPC failure signal: step_dp_group throws it only
+          // before the batch's sequences are touched, so there is no
+          // partially modified execution state to serve from. Retire the
+          // rank; the scheduler fails this group's requests in harvest and
+          // the other ranks keep serving.
+          interrupted = true;
+        } catch (const std::exception& e) {
+          // Any other failure may have left this rank's batch partially
+          // modified. Per custom-code-style, never keep serving from such
+          // state: terminate instead of retiring the rank.
+          LOG(FATAL) << "Async DP prefill step failed on rank " << rank << ": "
+                     << e.what()
+                     << "; batch state may be partially modified, refusing "
+                        "to keep serving.";
+        } catch (...) {
+          LOG(FATAL) << "Async DP prefill step failed on rank " << rank
+                     << " with an unknown exception; batch state may be "
+                        "partially modified, refusing to keep serving.";
+        }
+        if (interrupted) {
+          LOG(ERROR) << "Async DP prefill step interrupted on rank " << rank
+                     << " (worker/RPC failure); retiring the rank";
+          std::lock_guard<std::mutex> lock(dp_async_mutex_);
+          disabled_dp_ranks_[rank] = true;
+          inflight_dp_slots_[rank].state = DpSlotState::kFailed;
+        } else {
+          std::lock_guard<std::mutex> lock(dp_async_mutex_);
+          inflight_dp_slots_[rank].state = DpSlotState::kDone;
+        }
+        dp_async_cv_.notify_one();
+      });
+      launched = true;
+    }
+    if (harvested || launched || absl::Now() >= deadline) {
+      return;
+    }
+    const auto wait_slice =
+        std::min(absl::Milliseconds(1), deadline - absl::Now());
+    std::unique_lock<std::mutex> lock(dp_async_mutex_);
+    dp_async_cv_.wait_for(
+        lock,
+        std::chrono::microseconds(absl::ToInt64Microseconds(wait_slice)),
+        [this] {
+          return std::any_of(
+              inflight_dp_slots_.begin(),
+              inflight_dp_slots_.end(),
+              [](const InflightDpSlot& slot) { return slot_finished(slot); });
+        });
   }
 }
 

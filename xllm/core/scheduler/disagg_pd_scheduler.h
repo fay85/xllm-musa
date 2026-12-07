@@ -168,6 +168,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
                     const Options& options,
                     bool start_services);
 
+  std::vector<std::shared_ptr<Request>> on_prefill_requests_completed(
+      std::vector<std::shared_ptr<Request>> requests) override;
+  void prefill_send_first_generation_for_requests(
+      std::vector<std::shared_ptr<Request>>& candidate_requests);
+  void wait_prefill_handoffs() override;
   void release_failed_request(const std::shared_ptr<Request>& request) override;
 
   // Publishes the local request after Decode has reserved its KV blocks.
@@ -300,12 +305,16 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>& queues) override;
 
-  // use threadpool to handle prefill-completed request
+  // Use a threadpool to handle prefill-completed requests. MUST stay
+  // single-threaded: wait_prefill_handoffs() fences completion by posting an
+  // empty FIFO task, which only proves "all prior tasks done" with one worker.
   ThreadPool prefill_threadpool_{/*num_threads=*/1,
                                  /*cpu_binding=*/false,
                                  /*pool_name=*/"DisaggPDScheduler.prefill"};
 
   // Release retries must not delay FirstGeneration or local KV reclamation.
+  // MUST stay single-threaded for the same FIFO fence reason (see
+  // wait_prefill_handoffs).
   ThreadPool reservation_release_threadpool_{
       /*num_threads=*/1,
       /*cpu_binding=*/false,

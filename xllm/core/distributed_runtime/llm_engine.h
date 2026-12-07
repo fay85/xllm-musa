@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,8 @@ class LLMEngine : public Engine {
   virtual ~LLMEngine() = default;
 
   ForwardOutput step(std::vector<Batch>& batch) override;
+  bool supports_async_dp_step() const override;
+  void step_dp_group(uint32_t dp_rank, Batch& batch) override;
 
   const runtime::Options& options() const { return options_; }
 
@@ -144,6 +147,15 @@ class LLMEngine : public Engine {
   void init_eplb_manager();
   bool initialize_kv_cache();
   std::vector<ForwardInput> prepare_inputs(std::vector<Batch>& batch);
+  ForwardInput prepare_dp_group_input(uint32_t dp_rank, Batch& batch);
+  // Fill the shared DP metadata (parallel.dp_global_*) from the per-rank
+  // vectors; shared by the sync and async-DP input-preparation paths.
+  void fill_dp_group_metadata(ParallelInput& parallel,
+                              std::vector<int32_t> token_nums,
+                              std::vector<int32_t> kv_max_seq_lens,
+                              std::vector<int32_t> is_decode,
+                              std::vector<uint64_t> generations,
+                              int32_t dp_prefill_max_num_sequences);
   void process_group_test();
 
  protected:
@@ -180,6 +192,7 @@ class LLMEngine : public Engine {
   std::vector<std::vector<int32_t>> dp_batch_embedding_ids_;
   std::vector<std::vector<std::string>> dp_batch_request_ids_;
   std::vector<uint64_t> dp_batch_generations_;
+  std::mutex dp_step_meta_mutex_;
 
   // For multi-node serving
   // engine brpc server, all workers connect to engine_server_,

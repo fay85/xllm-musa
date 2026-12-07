@@ -772,24 +772,39 @@ void MTPWorkerImpl::prepare_work_before_execute(const ForwardInput& input,
 
 bool MTPWorkerImpl::owns_npu_parallel_input_prepare() const { return false; }
 
+void MTPWorkerImpl::drain_pending_draft_contexts() {
+  if (!pending_draft_context_.output.has_value()) {
+    return;
+  }
+  const int32_t ret = compute_stream_->synchronize();
+  CHECK_EQ(ret, 0) << "failed to drain final MTP draft prelaunch, ret=" << ret;
+  pending_draft_context_ = PendingDraftContext();
+}
+
 std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
     const ForwardInput& input) {
   const bool use_prelaunched_first_draft =
       input.input_params.meta.batch_forward_type.is_decode() &&
       can_use_combined_first_draft(input) &&
       pending_draft_context_matches(input);
-  if (pending_draft_context_.output.has_value() &&
-      !use_prelaunched_first_draft) {
+  if (!use_prelaunched_first_draft) {
     // The preceding validation may have speculatively submitted draft-0 before
-    // the scheduler learned that the batch had finished.  Keep its graph/input
+    // the scheduler learned that the batch had finished. Keep its graph/input
     // buffers alive until the queued work completes, then discard the result.
-    // This is a batch-exit slow path and is never taken in steady decode.
-    const int32_t ret = compute_stream_->synchronize();
-    CHECK_EQ(ret, 0) << "failed to drain final MTP draft prelaunch, ret="
-                     << ret;
-    pending_draft_context_ = PendingDraftContext();
+    // Batch-exit slow path only, never taken in steady decode.
+    drain_pending_draft_contexts();
   }
   flush_pending_target_context();
+  if (skip_dense_idle_forward(parallel_args_,
+                              context_.get_model_args(),
+                              input.input_params.meta.is_graph_warmup) &&
+      input.transfer_kv_infos.empty()) {
+    drain_pending_draft_contexts();
+    ForwardOutput output;
+    finalize_output_on_stream(
+        output, *compute_stream_, enable_schedule_overlap());
+    return output;
+  }
 
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     ForwardInput target_prepared;

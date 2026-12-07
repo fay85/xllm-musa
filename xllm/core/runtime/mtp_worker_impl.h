@@ -207,6 +207,9 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   bool pending_target_context_matches(const ForwardInput& input) const;
   bool device_target_context_ready_for_batch(const ForwardInput& input) const;
   void flush_pending_target_context();
+  // Synchronize and drop any pending draft prelaunch (no-op when none). Shared
+  // by step_empty()'s early-exit and MUSA fast-path cleanup.
+  void drain_pending_draft_contexts();
   bool npu_combined_draft_ready() const;
   bool supports_combined_first_draft_execution() const;
   bool supports_torch_combined_first_draft(const ForwardInput& input) const;

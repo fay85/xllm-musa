@@ -23,6 +23,7 @@ limitations under the License.
 #include <array>
 #include <atomic>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -403,12 +404,11 @@ void Batch::dp_balance_shuffle_seqs() {
   }
 #else
   // TODO: implement dp_balance_shuffle_seqs for non-npu devices
-  static bool warning = true;
-  if (warning) {
+  static std::once_flag warning;
+  std::call_once(warning, [] {
     LOG(WARNING)
         << "dp_balance_shuffle_seqs is not implemented for current device";
-    warning = false;
-  }
+  });
 #endif
 }
 

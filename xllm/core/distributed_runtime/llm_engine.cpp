@@ -648,6 +648,112 @@ bool LLMEngine::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
   return true;
 }
 
+bool LLMEngine::supports_async_dp_step() const {
+  return Platform::is_musa() && !worker_clients_.empty() && dp_size_ > 1 &&
+         cp_size_ == 1 && options_.ep_size() == 1 &&
+         args_.n_routed_experts() == 0 &&
+         !EPLBConfig::get_instance().enable_eplb();
+}
+
+void LLMEngine::fill_dp_group_metadata(ParallelInput& parallel,
+                                       std::vector<int32_t> token_nums,
+                                       std::vector<int32_t> kv_max_seq_lens,
+                                       std::vector<int32_t> is_decode,
+                                       std::vector<uint64_t> generations,
+                                       int32_t dp_prefill_max_num_sequences) {
+  parallel.dp_global_token_nums = std::move(token_nums);
+  parallel.raw_dp_global_token_nums = parallel.dp_global_token_nums;
+  parallel.dp_prefill_max_num_sequences = dp_prefill_max_num_sequences;
+  parallel.dp_global_batch_generations = std::move(generations);
+  parallel.dp_global_kv_max_seq_lens = std::move(kv_max_seq_lens);
+  parallel.dp_is_decode = std::move(is_decode);
+}
+
+ForwardInput LLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
+  CHECK_LT(dp_rank, dp_size_);
+  ForwardInput input = batch.prepare_forward_input(
+      args_, threadpool_.get(), cp_size_, options_.speculative_algorithm());
+  CHECK(!input.input_host_buffer_has_layout);
+  const int32_t local_tokens =
+      static_cast<int32_t>(input.host_token_ids().numel());
+  const int32_t local_kv_max = input.input_params.meta.kv_max_seq_len;
+  const int32_t local_is_decode =
+      input.input_params.meta.batch_forward_type.is_decode() &&
+      input.input_params.meta.q_max_seq_len == 1;
+
+  std::vector<uint64_t> generations;
+  {
+    std::lock_guard<std::mutex> lock(dp_step_meta_mutex_);
+    const ModelEmbeddingInput& embedding = input.input_params.embedding;
+    if (dp_batch_embedding_ids_[dp_rank] != embedding.embedding_ids ||
+        dp_batch_request_ids_[dp_rank] != embedding.request_ids) {
+      dp_batch_embedding_ids_[dp_rank] = embedding.embedding_ids;
+      dp_batch_request_ids_[dp_rank] = embedding.request_ids;
+      ++dp_batch_generations_[dp_rank];
+    }
+    generations = dp_batch_generations_;
+  }
+
+  std::vector<int32_t> dp_global_token_nums(dp_size_, 0);
+  dp_global_token_nums[dp_rank] = local_tokens;
+  std::vector<int32_t> dp_global_kv_max_seq_lens(dp_size_, 0);
+  dp_global_kv_max_seq_lens[dp_rank] = local_kv_max;
+  std::vector<int32_t> dp_is_decode(dp_size_, 0);
+  dp_is_decode[dp_rank] = local_is_decode;
+  // Async DP requires cp_size_ == 1, so the pure-CP-prefill count is zero.
+  fill_dp_group_metadata(input.input_params.parallel,
+                         std::move(dp_global_token_nums),
+                         std::move(dp_global_kv_max_seq_lens),
+                         std::move(dp_is_decode),
+                         std::move(generations),
+                         /*dp_prefill_max_num_sequences=*/0);
+  return input;
+}
+
+void LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
+  CHECK_LT(dp_rank, dp_size_);
+  if (worker_clients_.empty() || batch.empty()) {
+    return;
+  }
+  Timer timer;
+  ForwardInput input = prepare_dp_group_input(dp_rank, batch);
+  if (batch.selected_for_batch_log()) {
+    // Mirror the synchronous dispatch: sampled batches carry the producer id
+    // into workers so their trace lines join the batch_formed record.
+    input.input_params.meta.batch_log_producer_id = batch_log_producer_id();
+  }
+  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
+  futures.reserve(dp_local_size_);
+  const uint32_t worker_begin = dp_rank * dp_local_size_;
+  const uint32_t worker_end = worker_begin + dp_local_size_;
+  for (uint32_t worker_rank = worker_begin; worker_rank < worker_end;
+       ++worker_rank) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->step_remote_async(input));
+  }
+  auto results = folly::collectAll(futures).get();
+  if (results.empty()) {
+    LOG(ERROR) << "No results returned from DP group " << dp_rank;
+    throw ForwardInterruptedException();
+  }
+  for (const auto& result : results) {
+    if (!result.hasValue() || !result.value().has_value()) {
+      throw ForwardInterruptedException();
+    }
+  }
+  const RawForwardOutput& output = results.front().value().value();
+  if (output.outputs.empty() && layer_forward_interrupted_) {
+    throw ForwardInterruptedException();
+  }
+  if (output.src_seq_idxes.empty()) {
+    batch.process_sample_output(output, /*enable_schedule_overlap=*/false);
+  } else {
+    batch.process_beam_search_output(output, /*enable_schedule_overlap=*/false);
+  }
+  batch.refresh_sequences_from_groups();
+  COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
+}
+
 ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
   if (worker_clients_.empty()) {
     // empty worker, return
@@ -1037,17 +1143,12 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     if (static_kernel_warmup) {
       batched_inputs[dp_rank].input_params.meta.is_graph_warmup = true;
     }
-    batched_inputs[dp_rank].input_params.parallel.dp_global_token_nums =
-        dp_global_token_nums;
-    batched_inputs[dp_rank].input_params.parallel.raw_dp_global_token_nums =
-        dp_global_token_nums;
-    batched_inputs[dp_rank].input_params.parallel.dp_prefill_max_num_sequences =
-        dp_prefill_only ? dp_prefill_max_num_sequences : 0;
-    batched_inputs[dp_rank].input_params.parallel.dp_global_batch_generations =
-        dp_batch_generations_;
-    batched_inputs[dp_rank].input_params.parallel.dp_global_kv_max_seq_lens =
-        dp_global_kv_max_seq_lens;
-    batched_inputs[dp_rank].input_params.parallel.dp_is_decode = dp_is_decode;
+    fill_dp_group_metadata(batched_inputs[dp_rank].input_params.parallel,
+                           dp_global_token_nums,
+                           dp_global_kv_max_seq_lens,
+                           dp_is_decode,
+                           dp_batch_generations_,
+                           dp_prefill_only ? dp_prefill_max_num_sequences : 0);
     if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
       batched_inputs[dp_rank].input_params.expert.eplb_info = eplb_info;
     }

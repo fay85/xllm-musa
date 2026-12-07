@@ -23,6 +23,7 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "common/metrics.h"
 #include "core/layers/musa/pcp_context.h"
 #include "kernels/musa/gdn_ops.h"
 #include "kernels/ops_api.h"
@@ -891,8 +892,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       LOG_FIRST_N(WARNING, 1)
           << "Mate GDN prefill heads " << processed_q.size(2) << "/"
           << processed_v.size(2)
-          << " have no installed Mate prefill kernel. "
-             "Using the generic prefill path.";
+          << " have no supported full Mate prefill path for the current "
+             "configuration and input. Using the generic prefill path.";
     }
   }
   const bool use_mate_gdn_prefill =
@@ -1175,6 +1176,19 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   return o_proj_->forward(rearranged_norm);
 }
 
+namespace {
+// True when host per-sequence query lengths are present and all equal max_len.
+// Shared by both reshape paths' uniform zero-copy fast-path gate.
+bool is_uniform_q_len(bool has_host_lens,
+                      const std::vector<int32_t>& q_seq_lens_vec,
+                      int64_t max_len) {
+  return has_host_lens &&
+         std::all_of(q_seq_lens_vec.begin(),
+                     q_seq_lens_vec.end(),
+                     [max_len](int32_t len) { return len == max_len; });
+}
+}  // namespace
+
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& padded_qkvz) const {
@@ -1183,13 +1197,22 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
   if (!has_padded_queries) {
     return padded_qkvz;
   }
-  std::vector<torch::Tensor> valid_batches;
   const bool has_host_lens = !attn_metadata.q_seq_lens_vec.empty();
   int64_t bs = has_host_lens
                    ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
                    : attn_metadata.q_seq_lens.size(0);
-  valid_batches.reserve(bs);
   int64_t max_len = attn_metadata.max_query_len;
+  const bool uniform_max_len =
+      is_uniform_q_len(has_host_lens, attn_metadata.q_seq_lens_vec, max_len);
+  if (uniform_max_len && padded_qkvz.is_contiguous() &&
+      padded_qkvz.size(0) == bs * max_len) {
+    // causal_conv1d_prefill consumes flat [tokens, dim]; a 3D padded input
+    // (max_query_len == 1) must still be flattened, zero-copy.
+    return padded_qkvz.dim() == 2 ? padded_qkvz
+                                  : padded_qkvz.view({bs * max_len, -1});
+  }
+  std::vector<torch::Tensor> valid_batches;
+  valid_batches.reserve(bs);
   const auto& ori_seq_lens = attn_metadata.q_seq_lens;
   auto reshaped_qkvz = padded_qkvz.view({bs, max_len, -1});
   // Fallback when host lengths are absent: stage the device q_seq_lens to the
@@ -1244,6 +1267,11 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad(
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
   if (!need_padding) {
     return qkvz.view({bs, -1, qkvz.size(-1)});
+  }
+  const bool uniform_max_len =
+      is_uniform_q_len(has_host_lens, attn_metadata.q_seq_lens_vec, max_len);
+  if (uniform_max_len && qkvz.is_contiguous() && qkvz.size(0) == bs * max_len) {
+    return qkvz.view({bs, max_len, qkvz.size(-1)});
   }
   std::vector<torch::Tensor> batches;
   batches.reserve(bs);

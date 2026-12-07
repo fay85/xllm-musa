@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
+#include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
@@ -463,6 +464,7 @@ class StepCaptureWorker final : public WorkerClient {
     captured_token_ids_ =
         inputs.token_ids.defined() ? inputs.token_ids.clone() : torch::Tensor();
     captured_is_graph_warmup_ = inputs.input_params.meta.is_graph_warmup;
+    captured_parallel_ = inputs.input_params.parallel;
     RawForwardOutput output;
     RawSampleOutput sample;
     RawToken token;
@@ -478,11 +480,13 @@ class StepCaptureWorker final : public WorkerClient {
   const torch::Tensor& captured_token_ids() const {
     return captured_token_ids_;
   }
+  const ParallelInput& captured_parallel() const { return captured_parallel_; }
 
  private:
   uint32_t step_count_ = 0;
   bool captured_is_graph_warmup_ = false;
   torch::Tensor captured_token_ids_;
+  ParallelInput captured_parallel_;
 };
 
 std::shared_ptr<Request> make_overlap_step_request(
@@ -511,6 +515,48 @@ std::shared_ptr<Request> make_overlap_step_request(
                          /*outputs_func=*/nullptr);
   req_state.is_graph_warmup = is_graph_warmup;
   return std::make_shared<Request>("1", "1", "1", std::move(req_state), "1");
+}
+
+TEST(LLMEngineDpGroupTest, DispatchesOnlySelectedGroupWithLocalMetadata) {
+#if defined(USE_MUSA)
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+  std::vector<std::shared_ptr<StepCaptureWorker>> workers;
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  workers.reserve(4);
+  clients.reserve(4);
+  for (uint32_t rank = 0; rank < 4; ++rank) {
+    auto worker = std::make_shared<StepCaptureWorker>();
+    workers.emplace_back(worker);
+    clients.emplace_back(std::move(worker));
+  }
+  runtime::Options options;
+  options.world_size(4).dp_size(2).cp_size(1);
+  ClientEngine engine(std::move(options), std::move(clients));
+  BlockManagerPool::Options pool_options;
+  pool_options.num_blocks(32).kv_block_size(4);
+  BlockManagerPool pool(pool_options.dp_size(2));
+  auto request = make_overlap_step_request();
+  Sequence* sequence = request->sequences().front().get();
+  sequence->set_dp_rank(1);
+  ASSERT_TRUE(pool.try_allocate(sequence));
+  sequence->kv_state().set_kv_cache_tokens_num(0);
+  Batch batch(sequence);
+  engine.step_dp_group(/*dp_rank=*/1, batch);
+  EXPECT_EQ(workers[0]->step_count(), 0U);
+  EXPECT_EQ(workers[1]->step_count(), 0U);
+  EXPECT_EQ(sequence->num_generated_tokens(), 1U);
+  for (uint32_t rank = 2; rank < 4; ++rank) {
+    EXPECT_EQ(workers[rank]->step_count(), 1U);
+    const ParallelInput& parallel = workers[rank]->captured_parallel();
+    EXPECT_EQ(parallel.dp_global_token_nums, (std::vector<int32_t>{0, 4}));
+    EXPECT_EQ(parallel.raw_dp_global_token_nums, parallel.dp_global_token_nums);
+    EXPECT_EQ(parallel.dp_is_decode, (std::vector<int32_t>{0, 0}));
+    EXPECT_EQ(parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{0, 1}));
+  }
 }
 
 class EngineWarmupInputTest

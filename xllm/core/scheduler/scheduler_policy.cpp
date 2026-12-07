@@ -270,6 +270,38 @@ void reserve_full_footprints(Request& request,
   }
 }
 
+// Pick the candidate dp rank with the best prefix-cache affinity. Shared by the
+// synchronous (use_prefix_affinity) and asynchronous (select_prefill_dp_rank)
+// routing paths so the hit-priority and threshold semantics live in one place.
+int32_t score_prefix_affinity_best_rank(
+    const std::vector<PrefixCacheHit>& hits,
+    const std::vector<size_t>& candidates,
+    const std::vector<size_t>& available_blocks,
+    double min_hit) {
+  std::tuple<bool, size_t, size_t, size_t> best_score{};
+  int32_t best_rank = -1;
+  for (size_t i = 0; i < hits.size() && i < candidates.size(); ++i) {
+    const PrefixCacheHit& hit = hits[i];
+    const size_t total_hit = std::max(hit.device_tokens, hit.host_tokens);
+    if (static_cast<double>(total_hit) <= min_hit) {
+      continue;
+    }
+    // A sufficient device hit can be reused without a Host restore.
+    const bool has_device_hit =
+        static_cast<double>(hit.device_tokens) > min_hit;
+    const auto score =
+        std::make_tuple(has_device_hit,
+                        has_device_hit ? hit.device_tokens : total_hit,
+                        hit.device_tokens,
+                        available_blocks[candidates[i]]);
+    if (score > best_score) {
+      best_score = score;
+      best_rank = static_cast<int32_t>(candidates[i]);
+    }
+  }
+  return best_rank;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -482,31 +514,73 @@ bool SchedulerPolicy::should_limit_prefill_requests(
   return state.model_args.max_concurrent_prefills_per_dp() > 0;
 }
 
-int32_t SchedulerPolicy::select_prefill_dp_rank(
-    const Sequence* sequence,
-    const SchedulerState& state) const {
+int32_t SchedulerPolicy::select_prefill_dp_rank(const Sequence* sequence,
+                                                const SchedulerState& state,
+                                                const ScheduleBudget* budget,
+                                                size_t required_tokens) const {
   const size_t cap =
-      static_cast<size_t>(state.model_args.max_concurrent_prefills_per_dp());
+      should_limit_prefill_requests(state)
+          ? static_cast<size_t>(
+                state.model_args.max_concurrent_prefills_per_dp())
+          : std::numeric_limits<size_t>::max();
   const int32_t dp_size = state.options.dp_size();
   const auto per_dp_counts = count_prefill_requests_per_dp(state);
+  const auto eligible = [&](int32_t rank) {
+    return (state.busy_dp_ranks.empty() || !state.busy_dp_ranks[rank]) &&
+           per_dp_counts[rank] < cap &&
+           (budget == nullptr || budget->dp_group_token_caps.empty() ||
+            (budget->dp_group_token_used[rank] <=
+                 budget->dp_group_token_caps[rank] &&
+             required_tokens <= budget->dp_group_token_caps[rank] -
+                                    budget->dp_group_token_used[rank]));
+  };
 
   const int32_t current_dp_rank = sequence->dp_rank();
   if (current_dp_rank >= 0 && current_dp_rank < dp_size) {
-    return per_dp_counts[current_dp_rank] < cap ? current_dp_rank : -1;
+    return eligible(current_dp_rank) ? current_dp_rank : -1;
   }
 
   const std::vector<size_t> available_blocks =
       state.kv_cache_manager->num_available_blocks();
+  // Eligible candidate ranks: idle (no active async prefill slot / not
+  // disabled), within the per-DP prefill cap and token budget, with at least
+  // one free block. Async DP always populates busy_dp_ranks, so this replaces
+  // the legacy select_dp_rank path that is gated out in async mode.
+  std::vector<size_t> candidates;
+  candidates.reserve(static_cast<size_t>(dp_size));
+  for (int32_t dp_rank = 0; dp_rank < dp_size; ++dp_rank) {
+    if (static_cast<size_t>(dp_rank) < available_blocks.size() &&
+        available_blocks[dp_rank] > 0 && eligible(dp_rank)) {
+      candidates.push_back(static_cast<size_t>(dp_rank));
+    }
+  }
+  if (candidates.empty()) {
+    return -1;
+  }
+  // Prefix-cache affinity over the eligible candidates. In async mode the
+  // legacy prefix-affinity routing is bypassed, which otherwise drops cross-DP
+  // prefix hits; score the idle candidate ranks by prefix hit and pick the
+  // best one. Restricted to idle + budgeted ranks so a rank whose async prefill
+  // slot is already occupied is never chosen (preserves per-DP slot ownership).
+  if (state.enable_prefix_cache && sequence != nullptr &&
+      !sequence->has_any_blocks() && candidates.size() > 1) {
+    const std::vector<PrefixCacheHit> hits =
+        state.kv_cache_manager->prefix_hit_tokens_per_dp(*sequence, candidates);
+    const double min_hit = static_cast<double>(sequence->num_tokens()) *
+                           SchedulerConfig::get_instance().dp_cache_threshold();
+    const int32_t best_rank = score_prefix_affinity_best_rank(
+        hits, candidates, available_blocks, min_hit);
+    if (best_rank >= 0) {
+      return best_rank;
+    }
+  }
+  // Fallback: the eligible candidate with the most available blocks.
   int32_t selected_dp_rank = -1;
   size_t selected_available_blocks = 0;
-  for (int32_t dp_rank = 0; dp_rank < dp_size; ++dp_rank) {
-    if (static_cast<size_t>(dp_rank) >= available_blocks.size() ||
-        per_dp_counts[dp_rank] >= cap) {
-      continue;
-    }
+  for (size_t dp_rank : candidates) {
     if (selected_dp_rank < 0 ||
         available_blocks[dp_rank] > selected_available_blocks) {
-      selected_dp_rank = dp_rank;
+      selected_dp_rank = static_cast<int32_t>(dp_rank);
       selected_available_blocks = available_blocks[dp_rank];
     }
   }
@@ -709,12 +783,16 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     ScheduleBudget& budget,
     std::vector<std::shared_ptr<Request>>& finished,
     std::vector<size_t>& reserved_full_footprint) {
-  if (queue == nullptr || queue->empty()) {
+  if (queue == nullptr || queue->empty() ||
+      (queue == &state.prefill_queue && !state.admit_new_prefill)) {
     return;
   }
 
   bool budget_exhausted = false;
   bool blocks_exhausted = false;
+  // The head request's own full footprint exceeds the per-batch caps: it can
+  // never fit, even with an empty batch, so its verdict must not be deferred.
+  bool head_over_budget = false;
   std::vector<std::shared_ptr<Request>> skipped;
   const bool use_pd_prefill_routing =
       options_.enable_disagg_pd() && options_.dp_size() > 1 &&
@@ -737,6 +815,55 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     if (collect_terminal(request, state, finished)) {
       queue->pop_top();
       continue;
+    }
+
+    if (!state.busy_dp_ranks.empty()) {
+      const auto& sequences = request->sequences();
+      const auto pinned = std::find_if(
+          sequences.begin(), sequences.end(), [](const auto& sequence) {
+            return sequence->dp_rank() >= 0;
+          });
+      Sequence* anchor =
+          pinned == sequences.end() ? sequences[0].get() : pinned->get();
+      size_t required_tokens = 1;
+      if (!batch_mode_.enable_chunked_prefill) {
+        required_tokens = 0;
+        size_t required_seqs = 0;
+        for (const auto& sequence : sequences) {
+          if (sequence->finished()) {
+            continue;
+          }
+          required_tokens += sequence->num_need_compute_tokens();
+          ++required_seqs;
+        }
+        if (required_tokens > static_cast<size_t>(std::max(
+                                  options_.max_tokens_per_batch(), 1)) ||
+            required_seqs > static_cast<size_t>(
+                                std::max(options_.max_seqs_per_batch(), 1))) {
+          budget_exhausted = true;
+          head_over_budget = true;
+          break;
+        }
+        if (required_tokens > budget.remaining_token_budget ||
+            required_seqs > budget.remaining_seq_budget) {
+          skipped.emplace_back(request);
+          queue->pop_top();
+          continue;
+        }
+      }
+      const int32_t rank =
+          select_prefill_dp_rank(anchor, state, &budget, required_tokens);
+      if (rank < 0) {
+        skipped.emplace_back(request);
+        queue->pop_top();
+        continue;
+      }
+      for (const auto& sequence : sequences) {
+        CHECK(sequence->dp_rank() < 0 || sequence->dp_rank() == rank)
+            << "Async DP requests must belong to one group";
+        CHECK(!sequence->has_any_blocks() || sequence->dp_rank() == rank);
+        sequence->set_dp_rank(rank);
+      }
     }
 
     const bool check_footprint =
@@ -780,7 +907,8 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       // metric and round-robin tie-break as KVCacheManager::select_dp_rank.
       Sequence* sequence = request->sequences()[0].get();
       int32_t dp_rank = sequence->dp_rank();
-      if (!sequence->has_any_blocks() && !sequence->dp_rank_pinned() &&
+      if (state.busy_dp_ranks.empty() && !sequence->has_any_blocks() &&
+          !sequence->dp_rank_pinned() &&
           (use_pd_prefill_routing || !supports_load_aware_routing(state) ||
            request->sequences().size() != 1 || request->check_beam_search() ||
            request->best_of() != 1 || dp_rank < 0)) {
@@ -828,25 +956,10 @@ void SchedulerPolicy::schedule_prefill_from_queue(
           const double min_hit =
               sequence->num_tokens() *
               SchedulerConfig::get_instance().dp_cache_threshold();
-          std::tuple<bool, size_t, size_t, size_t> best_score{};
-          for (size_t i = 0; i < hits.size(); ++i) {
-            const auto& hit = hits[i];
-            const size_t total_hit =
-                std::max(hit.device_tokens, hit.host_tokens);
-            if (total_hit <= min_hit) {
-              continue;
-            }
-            // A sufficient device hit can be reused without a Host restore.
-            const bool has_device_hit = hit.device_tokens > min_hit;
-            const auto score =
-                std::make_tuple(has_device_hit,
-                                has_device_hit ? hit.device_tokens : total_hit,
-                                hit.device_tokens,
-                                available[candidates[i]]);
-            if (score > best_score) {
-              best_score = score;
-              dp_rank = static_cast<int32_t>(candidates[i]);
-            }
+          const int32_t best_rank = score_prefix_affinity_best_rank(
+              hits, candidates, available, min_hit);
+          if (best_rank >= 0) {
+            dp_rank = best_rank;
           }
         }
         sequence->set_dp_rank(dp_rank);
@@ -864,6 +977,7 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     bool can_schedule = true;
     // Missing inputs or a full pinned rank hold back only this request.
     bool defer_request = false;
+    bool skip_request_from_group = false;
     std::vector<Sequence*> prefill_sequences;
     std::vector<size_t> prefill_sequences_budget;
     prefill_sequences.reserve(request->sequences().size());
@@ -908,6 +1022,23 @@ void SchedulerPolicy::schedule_prefill_from_queue(
             << budget.dp_group_token_caps.size() << ")";
         const size_t group_remaining = budget.dp_group_token_caps[dp_rank] -
                                        budget.dp_group_token_used[dp_rank];
+        if (!state.busy_dp_ranks.empty() &&
+            !batch_mode_.enable_chunked_prefill &&
+            num_tokens > group_remaining) {
+          can_schedule = false;
+          if (prefill_sequences.empty()) {
+            // Nothing allocated for this request yet: skip only this request
+            // so one DP group's exhausted quota does not end the whole round
+            // and block other groups / decode.
+            skip_request_from_group = true;
+          } else {
+            // Some sequences of this request are already allocated; skipping
+            // now would leak their KV blocks and desync the DP budget, so end
+            // the round as before.
+            budget_exhausted = true;
+          }
+          break;
+        }
         num_tokens = std::min(num_tokens, group_remaining);
       }
       if (num_tokens == 0) {
@@ -971,6 +1102,13 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       }
     }
 
+    if (skip_request_from_group && prefill_sequences.empty()) {
+      // No sequence of this request was allocated: defer it like the other
+      // skip sites, leaving this round free to schedule remaining requests.
+      skipped.emplace_back(request);
+      queue->pop_top();
+      continue;
+    }
     if (!can_schedule) {
       if (defer_request) {
         skipped.emplace_back(request);
@@ -1026,8 +1164,12 @@ void SchedulerPolicy::schedule_prefill_from_queue(
   budget.candidate_exceeded_budget |= budget_exhausted;
   budget.candidate_lacked_blocks |= blocks_exhausted;
   // Handle unschedulable head request.
-  handle_unschedulable_head(
-      queue, state, finished, budget_exhausted, blocks_exhausted);
+  handle_unschedulable_head(queue,
+                            state,
+                            finished,
+                            budget_exhausted,
+                            blocks_exhausted,
+                            head_over_budget);
   restore_skipped_requests(queue, skipped);
 }
 
@@ -1975,7 +2117,17 @@ void SchedulerPolicy::handle_unschedulable_head(
     SchedulerState& state,
     std::vector<std::shared_ptr<Request>>& finished,
     bool budget_exhausted,
-    bool blocks_exhausted) {
+    bool blocks_exhausted,
+    bool head_over_budget) {
+  // Only live in-flight groups (which may free KV later) can defer a no-fit
+  // verdict. Retired ranks are busy forever, so keying this off busy_dp_ranks
+  // would strand an over-budget head request in the queue permanently.
+  // A head whose own footprint exceeds the per-batch caps is over_budget: it
+  // can never fit, even once every group is idle, so deferring it would block
+  // the queue for as long as prefill load keeps groups in flight. Fail it now.
+  if (state.has_active_dp_groups && !head_over_budget) {
+    return;
+  }
   if (blocks_exhausted &&
       state.kv_cache_manager->has_pending_async_block_release()) {
     return;
