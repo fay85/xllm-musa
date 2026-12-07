@@ -308,13 +308,46 @@ class DeepseekV41VerifyBatchCollector final {
         kernel::musa::deepseek_v41_mate_sparse_attention_prepared(
             batched_query, pooled_rows, pooled_picks, sink_, scale_,
             library_);
-    for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
-      const int64_t previous = entry.context_length - entry.query.size(0);
-      kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
-          swa_,
-          entry.block_table.contiguous(),
-          previous,
-          entry.current_kv.contiguous());
+    // Round 76 (XLLM_DSV41_SCATTER_WIDE_BATCHED): one multi-segment
+    // scatter_wide commit (claim + commit + one owners zero-fill) covers
+    // every entry's verify rows — flat rows are (request, row)
+    // lexicographic, so the greatest-row atomicMax winner is exactly the
+    // row the sequential per-request loop writes last, and every slot
+    // pattern (within-request block reuse or cross-request) lands the
+    // same final cache bytes; the two-pass ownership argument is
+    // unchanged. =0 — or a segment shape the wrapper does not cover (it
+    // returns false without launching) — runs the per-entry loop
+    // verbatim (R75 state).
+    static const bool scatter_wide_batched = util::get_bool_env(
+        "XLLM_DSV41_SCATTER_WIDE_BATCHED", true);
+    bool scatter_batch_launched = false;
+    if (scatter_wide_batched) {
+      std::vector<torch::Tensor> scatter_tables;
+      std::vector<int64_t> scatter_previous;
+      std::vector<torch::Tensor> scatter_values;
+      scatter_tables.reserve(entries_.size());
+      scatter_previous.reserve(entries_.size());
+      scatter_values.reserve(entries_.size());
+      for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
+        scatter_tables.push_back(entry.block_table);
+        scatter_previous.push_back(entry.context_length -
+                                   entry.query.size(0));
+        scatter_values.push_back(entry.current_kv);
+      }
+      scatter_batch_launched =
+          kernel::musa::deepseek_v41_scatter_wide_prefill_cache_batched(
+              swa_, scatter_tables, scatter_previous, scatter_values);
+    }
+    if (!scatter_batch_launched) {
+      for (const DeepseekV41VerifyBatchEntry& entry : entries_) {
+        const int64_t previous =
+            entry.context_length - entry.query.size(0);
+        kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
+            swa_,
+            entry.block_table.contiguous(),
+            previous,
+            entry.current_kv.contiguous());
+      }
     }
     return attended;
   }
