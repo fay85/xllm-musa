@@ -88,6 +88,18 @@ class RowwiseFp8ProjectionImpl final : public torch::nn::Module {
         .view({input.size(0), input.size(1), weight_.size(0)});
   }
 
+  torch::Tensor forward_quantized(const torch::Tensor& quantized,
+                                  const torch::Tensor& scales,
+                                  int64_t batch,
+                                  int64_t seq_len) {
+    CHECK_EQ(quantized.size(1), weight_.size(1));
+    LOG_FIRST_N(INFO, 1)
+        << "QwenImage21 DiT using native MUSA rowwise FP8 GEMM";
+    return kernel::musa::dit_fp8_rowwise_gemm(
+               quantized, scales, weight_, scale_)
+        .view({batch, seq_len, weight_.size(0)});
+  }
+
  private:
   torch::Tensor weight_;
   torch::Tensor scale_;

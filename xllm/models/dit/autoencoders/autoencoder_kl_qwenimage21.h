@@ -17,6 +17,9 @@ limitations under the License.
 #include <ATen/ops/scaled_dot_product_attention.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
+#if defined(USE_MUSA)
+#include "core/kernels/musa/dit_vae.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -544,7 +547,16 @@ class VaeResampleImpl final : public torch::nn::Module,
     auto x = input.squeeze(2);
     if (up_) {
       // Integer 2x repetition is exactly nearest-exact interpolation.
-      x = x.repeat_interleave(2, 2).repeat_interleave(2, 3);
+#if defined(USE_MUSA)
+      if (x.device().type() == torch::kPrivateUse1 &&
+          (x.scalar_type() == torch::kBFloat16 ||
+           x.scalar_type() == torch::kFloat32)) {
+        x = kernel::musa::dit_vae_upsample2x_nearest(x);
+      } else
+#endif
+      {
+        x = x.repeat_interleave(2, 2).repeat_interleave(2, 3);
+      }
     } else {
       if (vae_parallel_enabled()) {
         CHECK_EQ(x.size(-1) % 2, 0)
@@ -675,8 +687,20 @@ class VaeUpBlockImpl final : public torch::nn::Module {
       x = block->as<VaeResidualImpl>()->forward(x);
     }
     if (upsample_) {
-      x = upsample_->forward(x) +
-          duplicate_upsample(input, output_, factor_t_, 2);
+      auto up = upsample_->forward(x);
+#if defined(USE_MUSA)
+      if (up.device().type() == torch::kPrivateUse1 && up.is_contiguous() &&
+          up.size(2) == 1 && input.size(2) == 1 &&
+          (up.scalar_type() == torch::kBFloat16 ||
+           up.scalar_type() == torch::kFloat32)) {
+        kernel::musa::dit_vae_duplicate_upsample2x_add_inplace(
+            up, input, factor_t_);
+        x = std::move(up);
+      } else
+#endif
+      {
+        x = up + duplicate_upsample(input, output_, factor_t_, 2);
+      }
     }
     return x;
   }
@@ -917,7 +941,7 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
             return encode_moments_untiled(tile);
           });
     }
-    auto local = vae_parallel_split(image);
+    auto local = vae_parallel_split(image, spatial_scale_);
     return vae_parallel_merge(encode_moments_untiled(local));
   }
   torch::Tensor encode_mode(const torch::Tensor& image) {
@@ -939,7 +963,7 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
                  })
           .clamp(-1.0, 1.0);
     }
-    auto local = vae_parallel_split(latent);
+    auto local = vae_parallel_split(latent, 1);
     return vae_parallel_merge(decode_untiled(local)).clamp(-1.0, 1.0);
   }
   torch::Tensor normalize_latents(const torch::Tensor& latent) const {

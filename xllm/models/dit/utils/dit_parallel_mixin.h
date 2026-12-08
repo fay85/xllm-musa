@@ -239,16 +239,23 @@ class VaeParallelMixin {
   // ---- operations (identity when !vae_parallel_enabled()) -----------------
 
   /// Split global tensor along the last (W) dimension into this rank's slice.
-  torch::Tensor vae_parallel_split(torch::Tensor x) const {
+  torch::Tensor vae_parallel_split(torch::Tensor x,
+                                   int64_t alignment = 1) const {
     if (!vae_parallel_enabled()) {
       return x;
     }
+    CHECK_GT(alignment, 0);
     int64_t width = x.size(-1);
-    int64_t base_w = width / vae_size();
-    int64_t rem_w = width % vae_size();
+    CHECK_EQ(width % alignment, 0)
+        << "VAE width " << width << " must be divisible by alignment "
+        << alignment;
+    int64_t blocks = width / alignment;
+    int64_t base_b = blocks / vae_size();
+    int64_t rem_b = blocks % vae_size();
     int64_t start_w =
-        vae_rank() * base_w + std::min<int64_t>(vae_rank(), rem_w);
-    int64_t w_local = base_w + (vae_rank() < rem_w ? 1 : 0);
+        (vae_rank() * base_b + std::min<int64_t>(vae_rank(), rem_b)) *
+        alignment;
+    int64_t w_local = (base_b + (vae_rank() < rem_b ? 1 : 0)) * alignment;
     return x.slice(/*dim=*/-1, start_w, start_w + w_local).contiguous();
   }
 

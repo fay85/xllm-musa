@@ -24,7 +24,22 @@ limitations under the License.
 namespace xllm::kernel::musa {
 namespace {
 
+__device__ __forceinline__ void store_b64_slc_new(uint64_t* ptr,
+                                                  uint64_t value) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+  asm volatile(
+      "LSU.ST.B64 %1, %0, _, 8, 1, 1, inner_persist=4, outer_persist=2, "
+      "chrnt=l2_l3, slc=new, persist=0, stride_add_first=0"
+      :
+      : "R"(ptr), "R"(value));
+#else
+  *ptr = value;
+#endif
+}
+
+
 constexpr int32_t kHeadDim = 128;
+constexpr int32_t kNumHeads = 32;
 constexpr int32_t kPairsPerHead = kHeadDim / 2;
 constexpr int32_t kHeadsPerBlock = 4;
 constexpr int32_t kThreads = kHeadsPerBlock * kPairsPerHead;
@@ -68,6 +83,89 @@ __global__ void dit_interleaved_rope_kernel(
   const int64_t k = token * key_token_stride + head * key_head_stride + pair;
   query_out[output] = rotate_pair(query[q], c, s);
   key_out[output] = rotate_pair(key[k], c, s);
+}
+
+// 1 warp (32 lanes) per head (D=128 -> 4 BF16 = 8B = 2 RoPE pairs per lane).
+// 8 warps (256 threads) per block; grid = (S, 12, B) covers all 96 = 3*32 QKV heads.
+// Zero SMEM, zero __syncthreads(), 100% coalesced 8B loads & stores.
+__global__ void __launch_bounds__(256, 4)
+dit_fused_qkv_qknorm_rope_kv_kernel(
+    const __nv_bfloat16* __restrict__ projected,
+    const __nv_bfloat16* __restrict__ q_norm_weight,
+    const __nv_bfloat16* __restrict__ k_norm_weight,
+    const float* __restrict__ cosine,
+    const float* __restrict__ sine,
+    __nv_bfloat16* __restrict__ q_dst,
+    __nv_bfloat16* __restrict__ k_dst,
+    __nv_bfloat16* __restrict__ v_dst,
+    int64_t seq_len,
+    int64_t kv_len,
+    int64_t kv_offset,
+    float eps) {
+  const int64_t s = static_cast<int64_t>(blockIdx.x);
+  const int32_t warp = static_cast<int32_t>(blockIdx.y) * 8 +
+                       (static_cast<int32_t>(threadIdx.x) >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+
+  const int32_t kind = warp >> 5;   // 0=Q, 1=K, 2=V
+  const int32_t head = warp & 31;   // 0..31
+
+  const int64_t src_base =
+      (b * seq_len + s) * (3 * kNumHeads * kHeadDim) +
+      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      static_cast<int64_t>(head) * kHeadDim;
+  typedef __bf16 bf16x4_t __attribute__((ext_vector_type(4)));
+  typedef float f32x4_t __attribute__((ext_vector_type(4)));
+
+  const bf16x4_t raw =
+      reinterpret_cast<const bf16x4_t*>(projected + src_base)[lane];
+
+  if (kind == 2) {
+    const int64_t v_base =
+        ((b * kNumHeads + head) * kv_len + kv_offset + s) * kHeadDim;
+    union { bf16x4_t v; uint64_t u; } box;
+    box.v = raw;
+    store_b64_slc_new(&reinterpret_cast<uint64_t*>(v_dst + v_base)[lane], box.u);
+    return;
+  }
+
+  const f32x4_t fv = __builtin_convertvector(raw, f32x4_t);
+  float sq = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3];
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+
+  const __nv_bfloat16* w_ptr = (kind == 0) ? q_norm_weight : k_norm_weight;
+  const f32x4_t wv = __builtin_convertvector(
+      reinterpret_cast<const bf16x4_t*>(w_ptr)[lane], f32x4_t);
+  const f32x4_t rv = (fv * inv_rms) * wv;
+
+  const float2 c =
+      reinterpret_cast<const float2*>(cosine + s * kPairsPerHead)[lane];
+  const float2 sn =
+      reinterpret_cast<const float2*>(sine + s * kPairsPerHead)[lane];
+
+  const f32x4_t out_f = {
+      rv[0] * c.x - rv[1] * sn.x,
+      rv[0] * sn.x + rv[1] * c.x,
+      rv[2] * c.y - rv[3] * sn.y,
+      rv[2] * sn.y + rv[3] * c.y,
+  };
+  const bf16x4_t out_v = __builtin_convertvector(out_f, bf16x4_t);
+
+  union { bf16x4_t v; uint64_t u; } out_box;
+  out_box.v = out_v;
+  if (kind == 0) {
+    const int64_t q_base = ((b * kNumHeads + head) * seq_len + s) * kHeadDim;
+    store_b64_slc_new(&reinterpret_cast<uint64_t*>(q_dst + q_base)[lane], out_box.u);
+  } else {
+    const int64_t k_base =
+        ((b * kNumHeads + head) * kv_len + kv_offset + s) * kHeadDim;
+    store_b64_slc_new(&reinterpret_cast<uint64_t*>(k_dst + k_base)[lane], out_box.u);
+  }
 }
 
 }  // namespace
@@ -114,6 +212,73 @@ std::pair<torch::Tensor, torch::Tensor> dit_interleaved_rope_bf16(
       key.stride(2) / 2);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {std::move(query_out), std::move(key_out)};
+}
+
+torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset,
+    float eps) {
+  CHECK_EQ(projected.dim(), 3);
+  const int64_t batch = projected.size(0);
+  const int64_t seq_len = projected.size(1);
+  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK(projected.scalar_type() == torch::kBFloat16 &&
+        projected.is_contiguous());
+  CHECK(q_norm_weight.scalar_type() == torch::kBFloat16 &&
+        q_norm_weight.is_contiguous() && q_norm_weight.numel() == kHeadDim);
+  CHECK(k_norm_weight.scalar_type() == torch::kBFloat16 &&
+        k_norm_weight.is_contiguous() && k_norm_weight.numel() == kHeadDim);
+  CHECK(cosine.sizes() == torch::IntArrayRef({seq_len, kPairsPerHead}));
+  CHECK(sine.sizes() == cosine.sizes());
+  CHECK(cosine.scalar_type() == torch::kFloat32 && cosine.is_contiguous());
+  CHECK(sine.scalar_type() == torch::kFloat32 && sine.is_contiguous());
+  CHECK_EQ(k_dst.dim(), 4);
+  CHECK(k_dst.sizes() == v_dst.sizes());
+  CHECK_EQ(k_dst.size(0), batch);
+  CHECK_EQ(k_dst.size(1), kNumHeads);
+  CHECK_EQ(k_dst.size(3), kHeadDim);
+  CHECK(k_dst.scalar_type() == torch::kBFloat16 && k_dst.is_contiguous());
+  CHECK(v_dst.scalar_type() == torch::kBFloat16 && v_dst.is_contiguous());
+  const int64_t kv_len = k_dst.size(2);
+  CHECK_GE(kv_offset, 0);
+  CHECK_LE(kv_offset + seq_len, kv_len);
+
+  auto q_out = torch::empty({batch, kNumHeads, seq_len, kHeadDim},
+                            projected.options());
+  if (batch == 0 || seq_len == 0) {
+    return q_out;
+  }
+
+  const dim3 grid(static_cast<uint32_t>(seq_len), 12u,
+                  static_cast<uint32_t>(batch));
+  const at::cuda::OptionalCUDAGuard guard(projected.device());
+  dit_fused_qkv_qknorm_rope_kv_kernel<<<grid,
+                                        256,
+                                        0,
+                                        at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(
+          projected.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(
+          q_norm_weight.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(
+          k_norm_weight.data_ptr<c10::BFloat16>()),
+      cosine.data_ptr<float>(),
+      sine.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__nv_bfloat16*>(k_dst.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__nv_bfloat16*>(v_dst.data_ptr<c10::BFloat16>()),
+      seq_len,
+      kv_len,
+      kv_offset,
+      eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return q_out;
 }
 
 }  // namespace xllm::kernel::musa

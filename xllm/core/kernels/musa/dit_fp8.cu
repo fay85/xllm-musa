@@ -12,7 +12,6 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 #include <musa_bf16.h>
@@ -25,10 +24,13 @@ limitations under the License.
 namespace xllm::kernel::musa {
 namespace {
 
-constexpr int32_t kThreads = 256;
+constexpr int32_t kThreads = 512;
 constexpr int32_t kWarp = 32;
 constexpr int32_t kValues = 8;
 constexpr float kMaxFp8 = 448.0f;
+
+typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
+typedef float f32x8_t __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ float warp_absmax(float value) {
 #pragma unroll
@@ -36,6 +38,62 @@ __device__ __forceinline__ float warp_absmax(float value) {
     value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset, kWarp));
   }
   return value;
+}
+
+__device__ __forceinline__ void store_b64_slc_new(uint64_t* ptr,
+                                                  uint64_t value) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+  asm volatile(
+      "LSU.ST.B64 %1, %0, _, 8, 1, 1, inner_persist=4, outer_persist=2, "
+      "chrnt=l2_l3, slc=new, persist=0, stride_add_first=0"
+      :
+      : "R"(ptr), "R"(value));
+#else
+  *ptr = value;
+#endif
+}
+
+__device__ __forceinline__ float fast_silu_mul(float g, float u) {
+  const float cg = fmaxf(g, -88.0f);
+  return (cg * __frcp_rn(1.0f + __expf(-cg))) * u;
+}
+
+__device__ __forceinline__ f32x8_t swiglu_vec8(bf16x8_t gv, bf16x8_t uv) {
+  const f32x8_t g = __builtin_convertvector(gv, f32x8_t);
+  const f32x8_t u = __builtin_convertvector(uv, f32x8_t);
+  f32x8_t r;
+  r[0] = fast_silu_mul(g[0], u[0]);
+  r[1] = fast_silu_mul(g[1], u[1]);
+  r[2] = fast_silu_mul(g[2], u[2]);
+  r[3] = fast_silu_mul(g[3], u[3]);
+  r[4] = fast_silu_mul(g[4], u[4]);
+  r[5] = fast_silu_mul(g[5], u[5]);
+  r[6] = fast_silu_mul(g[6], u[6]);
+  r[7] = fast_silu_mul(g[7], u[7]);
+  return r;
+}
+
+__device__ __forceinline__ float f32x8_absmax(f32x8_t v) {
+  float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
+                  fmaxf(fabsf(v[2]), fabsf(v[3])));
+  float b = fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])),
+                  fmaxf(fabsf(v[6]), fabsf(v[7])));
+  return fmaxf(a, b);
+}
+
+__device__ __forceinline__ void store_f32x8_as_fp8(f32x8_t v,
+                                                   float inv_s,
+                                                   uint64_t* dst) {
+  const f32x8_t q = v * inv_s;
+  const float4 left = make_float4(q[0], q[1], q[2], q[3]);
+  const float4 right = make_float4(q[4], q[5], q[6], q[7]);
+  const uint32_t lo = static_cast<uint32_t>(
+      __musa_cvt_float4_to_fp8x4(left, __MT_SATFINITE, __MT_E4M3));
+  const uint32_t hi = static_cast<uint32_t>(
+      __musa_cvt_float4_to_fp8x4(right, __MT_SATFINITE, __MT_E4M3));
+  const uint64_t packed =
+      static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+  store_b64_slc_new(dst, packed);
 }
 
 template <int32_t Width, bool SwiGlu>
@@ -46,35 +104,35 @@ __global__ void dit_quantize_fp8_per_row_kernel(
   constexpr int32_t kVectorGroups = Width / (kThreads * kValues);
   const int64_t row = blockIdx.x;
   const int32_t lane = threadIdx.x;
-  const __mt_bfloat16* source = input + row * Width * (SwiGlu ? 2 : 1);
-  int4 cached[kVectorGroups];
+  const bf16x8_t* src_g =
+      reinterpret_cast<const bf16x8_t*>(input + row * Width * (SwiGlu ? 2 : 1));
+  const bf16x8_t* src_u = reinterpret_cast<const bf16x8_t*>(
+      input + row * Width * (SwiGlu ? 2 : 1) + Width);
+  f32x8_t c0, c1, c2;
   float peak = 0.0f;
-#pragma unroll
-  for (int32_t group = 0; group < kVectorGroups; ++group) {
-    const int32_t offset = (group * kThreads + lane) * kValues;
-    cached[group] = *reinterpret_cast<const int4*>(source + offset);
-    auto* values = reinterpret_cast<__mt_bfloat16*>(&cached[group]);
+
+  auto process_group = [&](int32_t g_idx) -> f32x8_t {
+    const int32_t idx = g_idx * kThreads + lane;
+    const bf16x8_t gv = src_g[idx];
+    f32x8_t out;
     if constexpr (SwiGlu) {
-      const int4 up = *reinterpret_cast<const int4*>(source + Width + offset);
-      const auto* up_values = reinterpret_cast<const __mt_bfloat16*>(&up);
-#pragma unroll
-      for (int32_t i = 0; i < kValues; ++i) {
-        const float gate = __bfloat162float(values[i]);
-        const auto activated = __float2bfloat16_rn(gate / (1.0f + expf(-gate)));
-        values[i] = __float2bfloat16_rn(__bfloat162float(activated) *
-                                        __bfloat162float(up_values[i]));
-      }
+      out = swiglu_vec8(gv, src_u[idx]);
+    } else {
+      out = __builtin_convertvector(gv, f32x8_t);
     }
-#pragma unroll
-    for (int32_t i = 0; i < kValues; ++i) {
-      peak = fmaxf(peak, fabsf(__bfloat162float(values[i])));
-    }
-  }
+    peak = fmaxf(peak, f32x8_absmax(out));
+    return out;
+  };
+
+  c0 = process_group(0);
+  if constexpr (kVectorGroups >= 2) c1 = process_group(1);
+  if constexpr (kVectorGroups >= 3) c2 = process_group(2);
+
   __shared__ float warp_peaks[kThreads / kWarp];
   __shared__ float inv_scale;
   peak = warp_absmax(peak);
-  if (lane % kWarp == 0) {
-    warp_peaks[lane / kWarp] = peak;
+  if ((lane & (kWarp - 1)) == 0) {
+    warp_peaks[lane >> 5] = peak;
   }
   __syncthreads();
   if (lane < kWarp) {
@@ -83,28 +141,17 @@ __global__ void dit_quantize_fp8_per_row_kernel(
     if (lane == 0) {
       const float scale = fmaxf(row_peak / kMaxFp8, 1.0e-12f);
       scales[row] = scale;
-      inv_scale = 1.0f / scale;
+      inv_scale = __frcp_rn(scale);
     }
   }
   __syncthreads();
-#pragma unroll
-  for (int32_t group = 0; group < kVectorGroups; ++group) {
-    const auto* values = reinterpret_cast<const __mt_bfloat16*>(&cached[group]);
-    const float4 left = make_float4(__bfloat162float(values[0]) * inv_scale,
-                                    __bfloat162float(values[1]) * inv_scale,
-                                    __bfloat162float(values[2]) * inv_scale,
-                                    __bfloat162float(values[3]) * inv_scale);
-    const float4 right = make_float4(__bfloat162float(values[4]) * inv_scale,
-                                     __bfloat162float(values[5]) * inv_scale,
-                                     __bfloat162float(values[6]) * inv_scale,
-                                     __bfloat162float(values[7]) * inv_scale);
-    const uint32_t lo = static_cast<uint32_t>(
-        __musa_cvt_float4_to_fp8x4(left, __MT_SATFINITE, __MT_E4M3));
-    const uint32_t hi = static_cast<uint32_t>(
-        __musa_cvt_float4_to_fp8x4(right, __MT_SATFINITE, __MT_E4M3));
-    output[row * (Width / kValues) + group * kThreads + lane] =
-        static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-  }
+  const float inv_s = inv_scale;
+  uint64_t* out_row = output + row * (Width / kValues);
+  store_f32x8_as_fp8(c0, inv_s, &out_row[0 * kThreads + lane]);
+  if constexpr (kVectorGroups >= 2)
+    store_f32x8_as_fp8(c1, inv_s, &out_row[1 * kThreads + lane]);
+  if constexpr (kVectorGroups >= 3)
+    store_f32x8_as_fp8(c2, inv_s, &out_row[2 * kThreads + lane]);
 }
 
 }  // namespace

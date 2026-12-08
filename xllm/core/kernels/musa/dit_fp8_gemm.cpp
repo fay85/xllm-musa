@@ -27,19 +27,21 @@ torch::Tensor dit_fp8_rowwise_gemm(const torch::Tensor& activation,
   auto out = torch::empty({activation.size(0), weight.size(0)},
                           activation.options().dtype(torch::kBFloat16));
   TvmffiStreamGuard stream_guard(activation.device());
+  // Cache symbol lookup once per process instead of locking the module registry.
+  static const ffi::Function bmm_fn = get_function("gemm_ops", "bmm");
   // Both scales are FP32 [rows,1], with no requantization of the checkpoint.
-  const auto rowwise = ffi::Tuple<int64_t, int64_t>(1, -1);
-  get_function("gemm_ops", "bmm")(to_ffi_tensor(activation.unsqueeze(0)),
-                                  to_ffi_tensor(weight.unsqueeze(0)),
-                                  to_ffi_tensor(out.unsqueeze(0)),
-                                  ffi::Optional<ffi::Tensor>{},
-                                  to_ffi_tensor(activation_scale.unsqueeze(0)),
-                                  to_ffi_tensor(weight_scale.unsqueeze(0)),
-                                  rowwise,
-                                  rowwise,
-                                  /*trans_a=*/false,
-                                  /*trans_b=*/true,
-                                  /*fixed_scale_layout=*/false);
+  static const auto rowwise = ffi::Tuple<int64_t, int64_t>(1, -1);
+  bmm_fn(to_ffi_tensor(activation.unsqueeze(0)),
+         to_ffi_tensor(weight.unsqueeze(0)),
+         to_ffi_tensor(out.unsqueeze(0)),
+         ffi::Optional<ffi::Tensor>{},
+         to_ffi_tensor(activation_scale.unsqueeze(0)),
+         to_ffi_tensor(weight_scale.unsqueeze(0)),
+         rowwise,
+         rowwise,
+         /*trans_a=*/false,
+         /*trans_b=*/true,
+         /*fixed_scale_layout=*/false);
   return out;
 }
 

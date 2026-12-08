@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <utility>
 
 namespace xllm::kernel::musa {
@@ -28,5 +29,19 @@ std::pair<torch::Tensor, torch::Tensor> dit_interleaved_rope_bf16(
     const torch::Tensor& key,
     const torch::Tensor& cosine,
     const torch::Tensor& sine);
+
+// Fused QKV split + QK RMSNorm (FP32 stats) + FP32 interleaved RoPE +
+// BHSD scatter directly into preallocated k_dst / v_dst at [:, :, kv_offset:].
+// Returns q_out [B, 32, S, 128] contiguous BF16.
+torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset,
+    float eps);
 
 }  // namespace xllm::kernel::musa

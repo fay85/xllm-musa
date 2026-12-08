@@ -802,18 +802,24 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
 #if defined(USE_MUSA)
     std::unique_lock<std::mutex> decode_graph_lock;
     qwen_image_21::DecodeGraph* decode_graph = nullptr;
+    const bool use_branch_graph = use_taylorseer_ || cfg_size_ > 1;
     if (ExecutionConfig::get_instance().enable_graph() && cache_enabled &&
-        !use_taylorseer_ && cfg_size_ == 1 && sp_size_ == 1 && vae_size_ == 1 &&
-        params.num_inference_steps > 2) {
+        sp_size_ == 1 && params.num_inference_steps > 2) {
       const qwen_image_21::DecodeGraphKey key{
           target_tokens,
-          positive_layout.prefix_tokens,
-          negative_layout.prefix_tokens,
-          positive_layout.has_padding,
-          negative_layout.has_padding,
-          use_cfg ? params.true_cfg_scale : 1.0f};
+          plan.positive() ? positive_layout.prefix_tokens : 0,
+          plan.negative() ? negative_layout.prefix_tokens : 0,
+          plan.positive() ? positive_layout.has_padding : false,
+          plan.negative() ? negative_layout.has_padding : false,
+          use_cfg ? params.true_cfg_scale : 1.0f,
+          cfg_size_,
+          use_taylorseer_};
+      const int64_t pos_kv =
+          key.positive_prefix > 0 ? (key.positive_prefix + target_tokens) : 0;
+      const int64_t neg_kv =
+          key.negative_prefix > 0 ? (key.negative_prefix + target_tokens) : 0;
       const int64_t prefix_bytes =
-          (key.positive_prefix + key.negative_prefix) *
+          (pos_kv + neg_kv) *
           transformer_config.num_layers * transformer_config.num_heads *
           transformer_config.head_dim * 2 *
           torch::elementSize(c10::typeMetaToScalarType(options_.dtype()));
@@ -822,8 +828,12 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           decode_graphs_.get(key, transformer_config.num_layers, prefix_bytes);
       if (decode_graph != nullptr) {
         decode_graph->reset_request();
-        positive_cache = &decode_graph->positive();
-        negative_cache = decode_graph->negative();
+        if (plan.positive()) {
+          positive_cache = &decode_graph->positive();
+        }
+        if (plan.negative()) {
+          negative_cache = decode_graph->negative();
+        }
       } else {
         decode_graph_lock.unlock();
       }
@@ -913,7 +923,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     };
     latents = eager_step(latents, /*i=*/0);
 #if defined(USE_MUSA)
-    if (decode_graph != nullptr) {
+    if (decode_graph != nullptr && !use_branch_graph) {
       auto decode_step = [&](const torch::Tensor& sample,
                              const torch::Tensor& timestep,
                              const torch::Tensor& delta_sigma) {
@@ -925,6 +935,67 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       };
       latents = decode_graph->run(
           latents, timesteps, scheduler->sigmas(), eager_step, decode_step);
+      decode_graph->reset_request();
+      decode_graph_lock.unlock();
+    } else if (decode_graph != nullptr && use_branch_graph) {
+      for (int64_t i = 1; i < timesteps.size(0); ++i) {
+        const auto raw_t = timesteps[i];
+        auto forward_branch_graphed = [&](bool is_positive) {
+          const auto& branch_embed =
+              (is_positive ? positive : negative).embeddings;
+          const auto& branch_layout =
+              is_positive ? positive_layout : negative_layout;
+          auto* branch_cache = is_positive ? positive_cache : negative_cache;
+          auto* branch_sp = is_positive ? positive_sp.get() : negative_sp.get();
+          auto* branch_ts = is_positive ? positive_ts.get() : negative_ts.get();
+          if (branch_ts != nullptr) {
+            branch_ts->bind(branch_layout.source_indices, branch_embed);
+            const bool approx =
+                branch_ts->begin_step(i + 1, /*prefix_prefill=*/false);
+            if (approx) {
+              auto timestep = raw_t.expand({1}).to(options_) / 1000.0;
+              return transformer_->forward_decode_taylorseer_hit(
+                  latents,
+                  timestep,
+                  branch_layout,
+                  branch_cache,
+                  branch_ts,
+                  branch_sp);
+            }
+          }
+          auto [joint_out, noise_out] = decode_graph->run_branch(
+              is_positive,
+              latents,
+              raw_t,
+              [&](const torch::Tensor& g_sample,
+                  const torch::Tensor& g_raw_t) {
+                auto g_t = g_raw_t.expand({1}).to(options_) / 1000.0;
+                return transformer_->forward_decode_full_with_joint(
+                    g_sample,
+                    branch_embed,
+                    g_t,
+                    branch_layout,
+                    branch_cache,
+                    branch_sp);
+              },
+              /*need_joint=*/branch_ts != nullptr);
+          if (branch_ts != nullptr) {
+            branch_ts->record(joint_out);
+          }
+          return noise_out;
+        };
+        torch::Tensor noise;
+        if (use_cfg) {
+          auto [positive_noise, negative_noise] =
+              exec_with_cfg(forward_branch_graphed);
+          noise = qwen_image_21::combine_cfg_noise(
+              positive_noise, negative_noise, params.true_cfg_scale);
+        } else {
+          noise = forward_branch_graphed(/*is_positive=*/true);
+        }
+        latents = scheduler->step(noise, raw_t, latents).to(options_);
+      }
+      decode_graph->log_branch_summary();
       decode_graph->reset_request();
       decode_graph_lock.unlock();
     } else

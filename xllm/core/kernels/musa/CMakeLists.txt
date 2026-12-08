@@ -9,6 +9,8 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_api.h
   dit_rope.h
   dit_fp8.h
+  dit_adaln_fused.h
+  dit_vae.h
   skinny_gemm.cuh
   mrope.h
   musa_kernel_utils.h
@@ -41,6 +43,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   dit_rope.cu
   dit_fp8.cu
   dit_fp8_gemm.cpp
+  dit_adaln_fused.cu
+  dit_vae.cu
   mrope.cu
   gdn_state_commit.cu
   gdn_int8_checkpoint.cu
@@ -135,6 +139,10 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dsv4_pd_kernel_selection.txt"
 # floating-point flags for the other kernels in this library.
 set_source_files_properties(
   fp8_act_quant.cu
+  dit_fp8.cu
+  dit_rope.cu
+  dit_adaln_fused.cu
+  dit_vae.cu
   PROPERTIES
     COMPILE_OPTIONS "-ffast-math"
 )
