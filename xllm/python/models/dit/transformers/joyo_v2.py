@@ -702,7 +702,7 @@ class JoyOV2MoEFeedForward(nn.Module):
                     routing_meta,
                     overlap_dispatch=True,
                 )
-            return (routed * self.routed_scaling_factor + shared).view(b, s, d)
+            return torch.add(shared, routed, alpha=self.routed_scaling_factor).view(b, s, d)
 
         shared = self._shared_expert_forward(x_local)
         # Row gathers land in one buffer; collectives.gather would cat the
@@ -743,7 +743,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         elif sp_size > 1:
             routed = collectives.scatter(routed, 0, sp_size, SP_GROUP)
 
-        return (routed * self.routed_scaling_factor + shared).view(b, s, d)
+        return torch.add(shared, routed, alpha=self.routed_scaling_factor).view(b, s, d)
 
     def _route_from_token_owners(
         self,
@@ -1696,7 +1696,7 @@ class JoyOV2TransformerBlock(nn.Module):
         x_float = x.float()
         normalized = x_float * torch.rsqrt(x_float.pow(2).mean(-1, keepdim=True) + norm.eps)
         normalized = (normalized * norm.weight.float()).to(x.dtype)
-        return normalized * (1 + scale) + shift
+        return torch.addcmul(shift, normalized, 1 + scale)
 
     def forward(
         self,
@@ -1765,11 +1765,10 @@ class JoyOV2TransformerBlock(nn.Module):
             if self.sandwich_norm:
                 attn_out = self.norm1_post(attn_out)
             if modulated:
-                attn_out = attn_out * expand(gate_msa)
-            h = x + attn_out
-            if modulated:
+                h = torch.addcmul(x, attn_out, expand(gate_msa))
                 ffn_in = self._rms_norm_modulate(h, self.norm2, expand(scale_mlp), expand(shift_mlp))
             else:
+                h = x + attn_out
                 ffn_in = self.norm2(h)
         if self.use_moe:
             ffn_out = self.ff(
@@ -1795,7 +1794,7 @@ class JoyOV2TransformerBlock(nn.Module):
         if self.sandwich_norm:
             ffn_out = self.norm2_post(ffn_out)
         if modulated:
-            ffn_out = ffn_out * expand(gate_mlp)
+            return torch.addcmul(h, ffn_out, expand(gate_mlp))
         return h + ffn_out
 
     def load_weights(

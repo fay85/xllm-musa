@@ -214,12 +214,13 @@ def denoise_update(
             st_star = dot / sq
         else:
             st_star = torch.ones((), dtype=np_pos.dtype, device=np_pos.device)
-        combined = np_neg * st_star + guidance_scale * (np_pos - np_neg * st_star)
+        scaled_neg = np_neg * st_star
+        combined = torch.lerp(scaled_neg, np_pos, guidance_scale)
         if step_idx >= zero_init_steps:
-            hs_pos = hs_pos + combined * dt
+            hs_pos = torch.addcmul(hs_pos, combined, dt)
         hidden_states = torch.cat([hs_pos, hs_pos], dim=0)
     elif step_idx >= zero_init_steps:
-        hidden_states = hidden_states + noise_pred * dt
+        hidden_states = torch.addcmul(hidden_states, noise_pred, dt)
     return hidden_states.to(out_dtype)
 
 
@@ -250,10 +251,11 @@ def denoise_update_cfg_parallel(
             device=np_pos.device,
         )
 
-    combined = np_neg * st_star + guidance_scale * (np_pos - np_neg * st_star)
+    scaled_neg = np_neg * st_star
+    combined = torch.lerp(scaled_neg, np_pos, guidance_scale)
 
     if step_idx >= zero_init_steps:
-        hidden_states = hidden_states + combined * dt
+        hidden_states = torch.addcmul(hidden_states, combined, dt)
 
     return hidden_states.to(out_dtype)
 
