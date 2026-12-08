@@ -12,6 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
 #include <glog/logging.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
 #include <torch/utils.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
@@ -155,7 +156,7 @@ class DeepseekV41Dense final {
     }
     if (!mate_active_ && fp8_scale_.defined() && eager_bf16_dense_enabled() &&
         (reinterpret_cast<uintptr_t>(weight_.data_ptr()) & 15) == 0) {
-      c10::musa::MUSAGuard guard(weight_.device().index());
+      c10::DeviceGuard guard(weight_.device());
       weight_ =
           kernel::musa::v13_w5w_dequant_fp8_b32_to_bf16(weight_, fp8_scale_);
       fp8_scale_ = torch::Tensor{};
