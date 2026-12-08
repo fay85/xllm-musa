@@ -68,6 +68,30 @@ inline musaStream_t current_musa_stream(const c10::Device& device) {
   return c10::musa::getCurrentMUSAStream(device.index()).stream();
 }
 
+inline int32_t v13_get_mp_count(const c10::Device& device) {
+  int32_t dev = static_cast<int32_t>(device.index());
+  if (dev < 0) {
+    int cur = 0;
+    if (musaGetDevice(&cur) == musaSuccess && cur >= 0) {
+      dev = cur;
+    } else {
+      return 60;
+    }
+  }
+  static thread_local int32_t cached_dev = -1;
+  static thread_local int32_t cached_mps = 60;
+  if (cached_dev != dev) {
+    int mps = 60;
+    if (musaDeviceGetAttribute(&mps, musaDevAttrMultiProcessorCount, dev) ==
+            musaSuccess &&
+        mps > 0) {
+      cached_mps = mps;
+    }
+    cached_dev = dev;
+  }
+  return cached_mps;
+}
+
 inline void check_musa_kernel_launch(const char* operation) {
   const musaError_t status = musaGetLastError();
   CHECK(status == musaSuccess)
@@ -4093,17 +4117,19 @@ void v13_dspark_markov_local_pack_argmax(
       sc_ptr = &sc;
     }
     const auto stream_w8 = current_musa_stream(bl.device());
+    const uint32_t w8_blocks = static_cast<uint32_t>(
+        std::max<int32_t>(1, std::min<int32_t>(64, v13_get_mp_count(bl.device()))));
     uint32_t* vptr = reinterpret_cast<uint32_t*>(sc_ptr->vals.data_ptr<int32_t>());
     int32_t* iptr = sc_ptr->idxs.data_ptr<int32_t>();
     uint32_t* dptr = reinterpret_cast<uint32_t*>(sc_ptr->done.data_ptr<int32_t>());
     if (bl.scalar_type() == torch::kBFloat16) {
-      w8_dspark_markov_single_batched_r256_kernel<c10::BFloat16><<<60, 256, 0, stream_w8>>>(
+      w8_dspark_markov_single_batched_r256_kernel<c10::BFloat16><<<w8_blocks, 256, 0, stream_w8>>>(
           bl.data_ptr<c10::BFloat16>(), pv.data_ptr<int64_t>(),
           em.data_ptr<c10::BFloat16>(), hd.data_ptr<c10::BFloat16>(),
           vptr, iptr, dptr, packed_out.data_ptr<int32_t>(),
           static_cast<int32_t>(B), v_local, vocab_offset, fp32_logits);
     } else {
-      w8_dspark_markov_single_batched_r256_kernel<float><<<60, 256, 0, stream_w8>>>(
+      w8_dspark_markov_single_batched_r256_kernel<float><<<w8_blocks, 256, 0, stream_w8>>>(
           bl.data_ptr<float>(), pv.data_ptr<int64_t>(),
           em.data_ptr<c10::BFloat16>(), hd.data_ptr<c10::BFloat16>(),
           vptr, iptr, dptr, packed_out.data_ptr<int32_t>(),
@@ -4151,7 +4177,8 @@ void v13_dspark_markov_local_pack_argmax(
         }
         sc_ptr = &sc;
       }
-      const int32_t splits = std::min<int32_t>(30, std::max<int32_t>(1, 60 / static_cast<int32_t>(B)));
+      const int32_t mps = v13_get_mp_count(bl.device());
+      const int32_t splits = std::min<int32_t>(30, std::max<int32_t>(1, mps / static_cast<int32_t>(B)));
       const uint32_t grid = static_cast<uint32_t>(B * splits);
       if (bl.scalar_type() == torch::kBFloat16) {
         w8l_dspark_add_argmax_split_kernel<c10::BFloat16><<<grid, 256, 0, stream>>>(
@@ -4182,11 +4209,13 @@ void v13_dspark_markov_local_pack_argmax(
     check_musa_kernel_launch("w5g_dspark_add_argmax_pack");
     return;
   }
-  const int64_t kBlocks = (w5r_fast_markov && B == 1) ? 60 : 128;
+  const int32_t mk_mps = v13_get_mp_count(bl.device());
+  const int32_t w5r_blocks = std::max<int32_t>(1, std::min<int32_t>(64, mk_mps));
+  const int64_t kBlocks = (w5r_fast_markov && B == 1) ? static_cast<int64_t>(w5r_blocks) : 128;
   const auto stream = current_musa_stream(bl.device());
   const size_t smem = static_cast<size_t>(rank_dim * sizeof(float));
   if (w5r_fast_markov && B == 1) {
-    // Persistent scratch for 60-block single-kernel last-block-reduces Markov (zero alloc, -5 launches!)
+    // Persistent scratch for 1-wave single-kernel last-block-reduces Markov (zero alloc, -5 launches!)
     struct W5rMarkovScratch {
       torch::Tensor vals;
       torch::Tensor idxs;
@@ -4209,13 +4238,13 @@ void v13_dspark_markov_local_pack_argmax(
     int32_t* iptr = sc_ptr->idxs.data_ptr<int32_t>();
     uint32_t* dptr = reinterpret_cast<uint32_t*>(sc_ptr->done.data_ptr<int32_t>());
     if (bl.scalar_type() == torch::kBFloat16) {
-      w5r_dspark_markov_single_b1_kernel<c10::BFloat16><<<60, 256, smem, stream>>>(
+      w5r_dspark_markov_single_b1_kernel<c10::BFloat16><<<static_cast<uint32_t>(w5r_blocks), 256, smem, stream>>>(
           bl.data_ptr<c10::BFloat16>(), pv.data_ptr<int64_t>(),
           em.data_ptr<c10::BFloat16>(), hd.data_ptr<c10::BFloat16>(),
           vptr, iptr, dptr, packed_out.data_ptr<int32_t>(),
           v_local, vocab_offset, rank_dim, fp32_logits);
     } else {
-      w5r_dspark_markov_single_b1_kernel<float><<<60, 256, smem, stream>>>(
+      w5r_dspark_markov_single_b1_kernel<float><<<static_cast<uint32_t>(w5r_blocks), 256, smem, stream>>>(
           bl.data_ptr<float>(), pv.data_ptr<int64_t>(),
           em.data_ptr<c10::BFloat16>(), hd.data_ptr<c10::BFloat16>(),
           vptr, iptr, dptr, packed_out.data_ptr<int32_t>(),
@@ -4229,7 +4258,7 @@ void v13_dspark_markov_local_pack_argmax(
     return e == nullptr || !(e[0] == '0' && e[1] == '\0');
   }();
   if (w6p_shared_markov && rank_dim == 256 && (B == 2 || B == 3 || B == 4)) {
-    constexpr int64_t kSharedBlocks = 120;
+    const int64_t kSharedBlocks = static_cast<int64_t>(std::max<int32_t>(1, mk_mps)) * 2;
     torch::Tensor p_vals = torch::empty({B, kSharedBlocks}, bl.options().dtype(torch::kFloat32));
     torch::Tensor p_idxs = torch::empty({B, kSharedBlocks}, bl.options().dtype(torch::kInt32));
     auto launch_shared = [&](auto b_tag) {
@@ -4263,7 +4292,7 @@ void v13_dspark_markov_local_pack_argmax(
     return e != nullptr && e[0] == '1';
   }();
   if (w7a_unlock_m96_mk && w6p_shared_markov && rank_dim == 256 && B >= 5 && B <= 16) {
-    constexpr int64_t kSharedBlocks = 120;
+    const int64_t kSharedBlocks = static_cast<int64_t>(std::max<int32_t>(1, mk_mps)) * 2;
     torch::Tensor p_vals = torch::empty({B, kSharedBlocks}, bl.options().dtype(torch::kFloat32));
     torch::Tensor p_idxs = torch::empty({B, kSharedBlocks}, bl.options().dtype(torch::kInt32));
     const dim3 g(static_cast<uint32_t>(kSharedBlocks), static_cast<uint32_t>((B + 7) / 8));
@@ -6278,7 +6307,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_w5q_mhc_prenorm_meta
   CHECK_EQ(K % 8, 0);
   torch::DeviceGuard guard(xc.device());
   const auto stream = current_musa_stream(xc.device());
-  const int64_t kSplits = std::max<int64_t>(1, std::min<int64_t>(60, splits));
+  const int64_t max_splits = static_cast<int64_t>(std::max<int32_t>(1, v13_get_mp_count(xc.device())));
+  const int64_t eff_splits = (splits > 0) ? splits : max_splits;
+  const int64_t kSplits = std::max<int64_t>(1, std::min<int64_t>(max_splits, eff_splits));
   const auto f32_opts = xc.options().dtype(torch::kFloat32);
   torch::Tensor partial = torch::empty({kSplits, M, 24}, f32_opts);
   torch::Tensor sq = torch::empty({kSplits, M}, f32_opts);
@@ -7832,8 +7863,8 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
     }
   };
 
-  if (w6r_gate_sk == 5) {
-    constexpr int kSplitK = 5;
+  auto launch_w6r_par = [&](auto sk_tag) {
+    constexpr int kSplitK = decltype(sk_tag)::value;
     torch::Tensor part = torch::empty({kSplitK, M, N}, f32_opts);
     const uint32_t gz = M <= 24 ? 1u : static_cast<uint32_t>((M + 23) / 24);
     const dim3 grid(static_cast<uint32_t>(N / 32), kSplitK, gz);
@@ -7850,26 +7881,32 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
           a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
           static_cast<int32_t>(N), static_cast<int32_t>(K));
     }
-    launch_reduce(std::integral_constant<int, kSplitK>{}, part);
-  } else if (w6r_gate_sk == 10) {
-    constexpr int kSplitK = 10;
-    torch::Tensor part = torch::empty({kSplitK, M, N}, f32_opts);
-    const uint32_t gz = M <= 24 ? 1u : static_cast<uint32_t>((M + 23) / 24);
-    const dim3 grid(static_cast<uint32_t>(N / 32), kSplitK, gz);
-    if (M <= 8) {
-      w6r_wmma_gate_sk_n32_par_kernel<8, kSplitK, 8, 2><<<grid, 256, 0, stream>>>(
-          a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
-          static_cast<int32_t>(N), static_cast<int32_t>(K));
-    } else if (M <= 16) {
-      w6r_wmma_gate_sk_n32_par_kernel<8, kSplitK, 16, 2><<<grid, 256, 0, stream>>>(
-          a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
-          static_cast<int32_t>(N), static_cast<int32_t>(K));
+    launch_reduce(sk_tag, part);
+  };
+
+  int eff_gate_sk = w6r_gate_sk;
+  if (eff_gate_sk < 0) {
+    const int32_t mps = v13_get_mp_count(xc.device());
+    if (mps < 60) {
+      eff_gate_sk = (eff_gate_sk == -2) ? 9 : 4;
     } else {
-      w6r_wmma_gate_sk_n32_par_kernel<6, kSplitK, 24, 2><<<grid, 192, 0, stream>>>(
-          a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
-          static_cast<int32_t>(N), static_cast<int32_t>(K));
+      eff_gate_sk = 10;
     }
-    launch_reduce(std::integral_constant<int, kSplitK>{}, part);
+  }
+
+  if (eff_gate_sk == 4) {
+    // 56-MP 1-wave (12*4=48<=56), 2-wave (96<=112), 4-wave (192<=224)
+    launch_w6r_par(std::integral_constant<int, 4>{});
+  } else if (eff_gate_sk == 5) {
+    launch_w6r_par(std::integral_constant<int, 5>{});
+  } else if (eff_gate_sk == 8) {
+    // 56-MP 2-wave (12*8=96<=112), exact divisor of K/32=160
+    launch_w6r_par(std::integral_constant<int, 8>{});
+  } else if (eff_gate_sk == 9) {
+    // 56-MP 2-wave (12*9=108<=112), 4-wave (216<=224), 8-wave (432<=448)
+    launch_w6r_par(std::integral_constant<int, 9>{});
+  } else if (eff_gate_sk == 10) {
+    launch_w6r_par(std::integral_constant<int, 10>{});
   } else {
     constexpr int kSplitK = 10;
     torch::Tensor part = torch::empty({kSplitK, M, N}, f32_opts);
@@ -7941,23 +7978,13 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6l_wmma_gate_topk3_vbias_bf16(
     }
   }
 
-  constexpr int kSplitK = 10;
-  torch::Tensor part = torch::empty({kSplitK, M, N}, f32_opts);
-  const uint32_t gz = M <= 24 ? 1u : static_cast<uint32_t>((M + 23) / 24);
-  const dim3 grid(static_cast<uint32_t>(N / 16), kSplitK, gz);
-  if (M <= 8) {
-    w6k_wmma_gate_sk_n32_kernel<8, kSplitK, 8, 1><<<grid, 256, 0, stream>>>(
-        a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
-        static_cast<int32_t>(N), static_cast<int32_t>(K));
-  } else if (M <= 16) {
-    w6k_wmma_gate_sk_n32_kernel<8, kSplitK, 16, 1><<<grid, 256, 0, stream>>>(
-        a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
-        static_cast<int32_t>(N), static_cast<int32_t>(K));
-  } else {
-    w6k_wmma_gate_sk_n32_kernel<8, kSplitK, 24, 1><<<grid, 256, 0, stream>>>(
-        a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
-        static_cast<int32_t>(N), static_cast<int32_t>(K));
-  }
+  static const int w6l_topk3_sk_env = []() {
+    const char* e = std::getenv("XLLM_DSV41_W6L_GATE_TOPK3_SPLITK");
+    return (e && e[0]) ? std::atoi(e) : 0;
+  }();
+  const int32_t topk3_mps = v13_get_mp_count(xc.device());
+  const int eff_topk3_sk =
+      (w6l_topk3_sk_env > 0) ? w6l_topk3_sk_env : ((topk3_mps < 60 && N == 128) ? 7 : 10);
 
   torch::Tensor weights = torch::empty({M, 3}, f32_opts);
   torch::Tensor indices = torch::empty({M, 3}, i64_opts);
@@ -7967,23 +7994,48 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6l_wmma_gate_topk3_vbias_bf16(
   const float* vb_ptr = has_vis ? vbc.data_ptr<float>() : nullptr;
   const float fscale = static_cast<float>(scale);
 
-  if (has_vis && idc.scalar_type() == torch::kInt32) {
-    w6l_sk_reduce_gate_topk3_vbias_kernel<kSplitK, int32_t>
-        <<<static_cast<uint32_t>(M), 128, 0, stream>>>(
-            part.data_ptr<float>(), bc.data_ptr<float>(), vb_ptr,
-            idc.data_ptr<int32_t>(), image_token_id,
-            weights.data_ptr<float>(), indices.data_ptr<int64_t>(),
-            static_cast<int32_t>(M), normalize, fscale);
+  auto launch_topk3 = [&](auto sk_tag) {
+    constexpr int kSplitK = decltype(sk_tag)::value;
+    torch::Tensor part = torch::empty({kSplitK, M, N}, f32_opts);
+    const uint32_t gz = M <= 24 ? 1u : static_cast<uint32_t>((M + 23) / 24);
+    const dim3 grid(static_cast<uint32_t>(N / 16), kSplitK, gz);
+    if (M <= 8) {
+      w6k_wmma_gate_sk_n32_kernel<8, kSplitK, 8, 1><<<grid, 256, 0, stream>>>(
+          a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
+          static_cast<int32_t>(N), static_cast<int32_t>(K));
+    } else if (M <= 16) {
+      w6k_wmma_gate_sk_n32_kernel<8, kSplitK, 16, 1><<<grid, 256, 0, stream>>>(
+          a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
+          static_cast<int32_t>(N), static_cast<int32_t>(K));
+    } else {
+      w6k_wmma_gate_sk_n32_kernel<8, kSplitK, 24, 1><<<grid, 256, 0, stream>>>(
+          a_ptr, w_ptr, part.data_ptr<float>(), static_cast<int32_t>(M),
+          static_cast<int32_t>(N), static_cast<int32_t>(K));
+    }
+    if (has_vis && idc.scalar_type() == torch::kInt32) {
+      w6l_sk_reduce_gate_topk3_vbias_kernel<kSplitK, int32_t>
+          <<<static_cast<uint32_t>(M), 128, 0, stream>>>(
+              part.data_ptr<float>(), bc.data_ptr<float>(), vb_ptr,
+              idc.data_ptr<int32_t>(), image_token_id,
+              weights.data_ptr<float>(), indices.data_ptr<int64_t>(),
+              static_cast<int32_t>(M), normalize, fscale);
+    } else {
+      const int64_t* id64 = (has_vis && idc.scalar_type() == torch::kInt64)
+                                ? idc.data_ptr<int64_t>()
+                                : nullptr;
+      w6l_sk_reduce_gate_topk3_vbias_kernel<kSplitK, int64_t>
+          <<<static_cast<uint32_t>(M), 128, 0, stream>>>(
+              part.data_ptr<float>(), bc.data_ptr<float>(), vb_ptr,
+              id64, image_token_id,
+              weights.data_ptr<float>(), indices.data_ptr<int64_t>(),
+              static_cast<int32_t>(M), normalize, fscale);
+    }
+  };
+  if (eff_topk3_sk == 7) {
+    // 56-MP exact 1-wave (8*7=56), 2-wave (112), 4-wave (224) for N=128 draft gate
+    launch_topk3(std::integral_constant<int, 7>{});
   } else {
-    const int64_t* id64 = (has_vis && idc.scalar_type() == torch::kInt64)
-                              ? idc.data_ptr<int64_t>()
-                              : nullptr;
-    w6l_sk_reduce_gate_topk3_vbias_kernel<kSplitK, int64_t>
-        <<<static_cast<uint32_t>(M), 128, 0, stream>>>(
-            part.data_ptr<float>(), bc.data_ptr<float>(), vb_ptr,
-            id64, image_token_id,
-            weights.data_ptr<float>(), indices.data_ptr<int64_t>(),
-            static_cast<int32_t>(M), normalize, fscale);
+    launch_topk3(std::integral_constant<int, 10>{});
   }
   check_musa_kernel_launch("v13_w6l_wmma_gate_topk3_vbias_bf16");
   return {weights, indices};
@@ -13203,16 +13255,20 @@ void v13_w8o_dspark_markov_local_pack_top2(
     struct W9fTop2Buf { torch::Tensor part; };
     static std::mutex s_mu9;
     static std::unordered_map<int32_t, W9fTop2Buf> s_map9;
+    const int32_t mps = v13_get_mp_count(bl.device());
+    const int32_t gx = (B <= 8)
+        ? std::max<int32_t>(1, std::min<int32_t>(64, mps))
+        : std::max<int32_t>(1, std::min<int32_t>(64, mps / 2));
+    const int64_t need_part = 16LL * std::max<int64_t>(64, gx) * 4LL;
     int32_t* part_ptr = nullptr;
     {
       std::lock_guard<std::mutex> lk(s_mu9);
       auto& buf = s_map9[bl.device().index()];
-      if (!buf.part.defined() || buf.part.numel() < 16 * 60 * 4) {
-        buf.part = torch::empty({16 * 60 * 4}, bl.options().dtype(torch::kInt32));
+      if (!buf.part.defined() || buf.part.numel() < need_part) {
+        buf.part = torch::empty({need_part}, bl.options().dtype(torch::kInt32));
       }
       part_ptr = buf.part.data_ptr<int32_t>();
     }
-    const int32_t gx = (B <= 8) ? 60 : 30;
     auto launch_t2 = [&](auto tag) {
       using LT = decltype(tag);
       const LT* bl_p = bl.data_ptr<LT>();

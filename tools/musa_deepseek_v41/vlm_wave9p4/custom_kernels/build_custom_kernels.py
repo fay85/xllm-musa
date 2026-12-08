@@ -57,6 +57,7 @@ def collect_jobs(src_root: pathlib.Path, out_root: pathlib.Path) -> list[tuple[s
         "gu_swiglu_32x256_s3",
         "dn_vec_16x128_s5",
         "dn_vec_16x256_sB4A2",
+        "dn_vec_16x256_sB4A2_g1",
         "dn_vec_32x256_s3",
     ]
     for v in w9p_variants:

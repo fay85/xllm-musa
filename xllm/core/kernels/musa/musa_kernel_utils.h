@@ -17,12 +17,37 @@ limitations under the License.
 
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/BFloat16.h>
+#include <musa_runtime.h>
 
+#include <cstdint>
 #include <type_traits>
 
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {
+
+inline int32_t get_musa_mp_count(int32_t device_index) {
+  if (device_index < 0) {
+    int cur = 0;
+    if (musaGetDevice(&cur) == musaSuccess && cur >= 0) {
+      device_index = cur;
+    } else {
+      return 60;
+    }
+  }
+  static thread_local int32_t cached_dev = -1;
+  static thread_local int32_t cached_mps = 60;
+  if (cached_dev != device_index) {
+    int mps = 60;
+    if (musaDeviceGetAttribute(&mps, musaDevAttrMultiProcessorCount, device_index) ==
+            musaSuccess &&
+        mps > 0) {
+      cached_mps = mps;
+    }
+    cached_dev = device_index;
+  }
+  return cached_mps;
+}
 
 using XLLMDeviceGuard = c10::DeviceGuard;
 using XLLMOptionalDeviceGuard = c10::OptionalDeviceGuard;

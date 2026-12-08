@@ -449,13 +449,21 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     const char* p = std::getenv("XLLM_WAVE9W_RAGGED_GU_16_DYNM_SO");
     return p ? std::string(p) : std::string{};
   }();
+  static const std::string so_gu16_small_dyn = []() {
+    const char* p = std::getenv("XLLM_WAVE9W_RAGGED_GU_16_SMALL_DYNM_SO");
+    return p ? std::string(p) : std::string{};
+  }();
   static const std::string so_gu32_dyn = []() {
     const char* p = std::getenv("XLLM_WAVE9W_RAGGED_GU_32_DYNM_SO");
     return p ? std::string(p) : std::string{};
   }();
   const bool use_dyn = live_m.defined();
   const std::string& chosen = use_dyn
-      ? ((alignment == 16) ? so_gu16_dyn : so_gu32_dyn)
+      ? ((alignment == 16)
+             ? ((input.size(0) <= 864 && !so_gu16_small_dyn.empty())
+                    ? so_gu16_small_dyn
+                    : so_gu16_dyn)
+             : so_gu32_dyn)
       : ((alignment == 16) ? so_gu16 : so_gu32);
   CHECK(!chosen.empty()) << "Missing ragged GU SO for alignment=" << alignment << " dyn=" << use_dyn;
   torch::DeviceGuard guard(input.device());
@@ -528,13 +536,21 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
       const char* p = std::getenv("XLLM_WAVE9W_RAGGED_DN_16_DYNM_SO");
       return p ? std::string(p) : std::string{};
     }();
+    static const std::string so_dn16_small_dyn = []() {
+      const char* p = std::getenv("XLLM_WAVE9W_RAGGED_DN_16_SMALL_DYNM_SO");
+      return p ? std::string(p) : std::string{};
+    }();
     static const std::string so_dn32_dyn = []() {
       const char* p = std::getenv("XLLM_WAVE9W_RAGGED_DN_32_DYNM_SO");
       return p ? std::string(p) : std::string{};
     }();
     const bool use_dyn = live_m.defined();
     const std::string& chosen = use_dyn
-        ? ((alignment == 16) ? so_dn16_dyn : so_dn32_dyn)
+        ? ((alignment == 16)
+               ? ((input.size(0) <= 864 && !so_dn16_small_dyn.empty())
+                      ? so_dn16_small_dyn
+                      : so_dn16_dyn)
+               : so_dn32_dyn)
         : ((alignment == 16) ? so_dn16 : so_dn32);
     CHECK(!chosen.empty()) << "Missing ragged DN SO for alignment=" << alignment << " dyn=" << use_dyn;
     torch::DeviceGuard guard(input.device());

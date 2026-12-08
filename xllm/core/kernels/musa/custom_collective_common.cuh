@@ -47,6 +47,17 @@ constexpr int kMaxBlocks = 36;
 // Default number of blocks in allreduce kernel.
 #if 1  // USE_MUSA
 inline constexpr int defaultBlockLimit = 60;
+inline int get_device_mp_count() {
+  int dev = 0;
+  int mps = defaultBlockLimit;
+  if (cudaGetDevice(&dev) == cudaSuccess &&
+      cudaDeviceGetAttribute(&mps, cudaDevAttrMultiProcessorCount, dev) ==
+          cudaSuccess &&
+      mps > 0) {
+    return (mps < kMaxBlocks) ? mps : kMaxBlocks;
+  }
+  return defaultBlockLimit;
+}
 inline CUpointer_attribute rangeStartAddrAttr =
     CU_POINTER_ATTRIBUTE_RANGE_START_ADDR;
 #elif !defined(USE_ROCM)
