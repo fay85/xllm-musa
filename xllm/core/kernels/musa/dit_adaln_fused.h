@@ -90,4 +90,26 @@ torch::Tensor dit_taylor_predict_adaln_bf16(const torch::Tensor& d0,
                                             const torch::Tensor& scale,
                                             float eps);
 
+
+// Wave 4B Track C1: In-place FP32 Newton update from BF16 residual difference (hi - lo).
+void dit_taylor_record_diff_update_f32(const torch::Tensor& hi_bf16,
+                                       const torch::Tensor& lo_bf16,
+                                       torch::Tensor& d0,
+                                       torch::Tensor& d1,
+                                       torch::Tensor& d2,
+                                       bool has_d0,
+                                       bool has_d1,
+                                       float inv_du1,
+                                       float inv_du2);
+
+// Wave 4B Track C1: Fused hidden_inout += (d0 + c1*d1 + c2*d2) + AdaLN -> BF16.
+torch::Tensor dit_taylor_add_adaln_bf16(torch::Tensor& hidden_inout,
+                                        const torch::Tensor& d0,
+                                        const torch::Tensor& d1,
+                                        const torch::Tensor& d2,
+                                        const torch::Tensor& coeffs_f32,
+                                        const torch::Tensor& scale,
+                                        float eps);
+
 }  // namespace xllm::kernel::musa
+

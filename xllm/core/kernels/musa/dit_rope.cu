@@ -1582,6 +1582,152 @@ dit_sp_ipc_pull_attn_out_bshd_phase_kernel(
   }
 }
 
+
+// Wave 4B Track B2: Split pack of prefix+local_window and strided global KV.
+__global__ void dit_2d_sparse_pack_kv_split_kernel(
+    const uint4* __restrict__ k_src,
+    const uint4* __restrict__ v_src,
+    uint4* __restrict__ k_loc,
+    uint4* __restrict__ v_loc,
+    uint4* __restrict__ k_glb,
+    uint4* __restrict__ v_glb,
+    int64_t prefix,
+    int64_t src_kv_len,
+    int64_t loc_kv_len,
+    int64_t glb_kv_len,
+    int32_t h_loc,
+    int32_t win,
+    int32_t halo,
+    int32_t g_stride_shift) {
+  const int32_t tok_in_blk = static_cast<int32_t>(threadIdx.x) >> 4;
+  const int32_t vec = static_cast<int32_t>(threadIdx.x) & 15;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 16 + tok_in_blk;
+  const int64_t total_kv_len = loc_kv_len + glb_kv_len;
+  if (idx >= total_kv_len) {
+    return;
+  }
+  const int32_t yh = static_cast<int32_t>(blockIdx.y);
+  const bool is_v = yh >= h_loc;
+  const int32_t h = is_v ? (yh - h_loc) : yh;
+  const int32_t tile = static_cast<int32_t>(blockIdx.z);
+  const int32_t tr = tile >> 2;
+  const int32_t tc = tile & 3;
+  const int32_t max_r0 = 128 - win;
+  const int32_t r0 = max(0, min(tr * 32 - halo, max_r0));
+  const int32_t c0 = max(0, min(tc * 32 - halo, max_r0));
+
+  const uint4* src = is_v ? v_src : k_src;
+  if (idx < loc_kv_len) {
+    uint4 val;
+    if (idx < prefix) {
+      val = src[(static_cast<int64_t>(h) * src_kv_len + idx) * 16 + vec];
+    } else {
+      const int32_t l = static_cast<int32_t>(idx - prefix);
+      const int32_t lr = l / win;
+      const int32_t lc = l - lr * win;
+      const int64_t s = static_cast<int64_t>(r0 + lr) * 128 + (c0 + lc);
+      val = src[(static_cast<int64_t>(h) * src_kv_len + prefix + s) * 16 + vec];
+    }
+    uint4* dst = is_v ? v_loc : k_loc;
+    dst[((static_cast<int64_t>(tile) * h_loc + h) * loc_kv_len + idx) * 16 + vec] = val;
+  } else {
+    const int32_t g_idx = static_cast<int32_t>(idx - loc_kv_len);
+    const int32_t g_dim = 128 >> g_stride_shift;
+    const int32_t g_dim_shift = 7 - g_stride_shift;
+    const int32_t g_dim_mask = g_dim - 1;
+    const int32_t pr0 = r0 >> g_stride_shift;
+    const int32_t pc0 = c0 >> g_stride_shift;
+    const int32_t pwin = win >> g_stride_shift;
+    const int32_t top_cnt = pr0 * g_dim;
+    const int32_t mid_row_w = g_dim - pwin;
+    const int32_t mid_cnt = pwin * mid_row_w;
+    int32_t gr, gc;
+    if (g_idx < top_cnt) {
+      gr = g_idx >> g_dim_shift;
+      gc = g_idx & g_dim_mask;
+    } else if (g_idx < top_cnt + mid_cnt) {
+      const int32_t m = g_idx - top_cnt;
+      const int32_t mr = m / mid_row_w;
+      const int32_t mc = m - mr * mid_row_w;
+      gr = pr0 + mr;
+      gc = (mc < pc0) ? mc : (mc + pwin);
+    } else {
+      const int32_t b = g_idx - top_cnt - mid_cnt;
+      gr = pr0 + pwin + (b >> g_dim_shift);
+      gc = b & g_dim_mask;
+    }
+    const int32_t off = (g_stride_shift == 2) ? 1 : 0;
+    const int32_t row = (gr << g_stride_shift) + off;
+    const int32_t col = (gc << g_stride_shift) + off;
+    const int64_t s = static_cast<int64_t>(row) * 128 + col;
+    const uint4 val =
+        src[(static_cast<int64_t>(h) * src_kv_len + prefix + s) * 16 + vec];
+    uint4* dst = is_v ? v_glb : k_glb;
+    dst[((static_cast<int64_t>(tile) * h_loc + h) * glb_kv_len + g_idx) * 16 + vec] = val;
+  }
+}
+
+// Fused exact natural-log LSE merge + tile unpack into [1, H_loc, 16384, 128].
+__global__ void dit_2d_sparse_lse_merge_unpack_out_kernel(
+    const uint4* __restrict__ out_loc,
+    const float* __restrict__ lse_loc,
+    const uint4* __restrict__ out_glb,
+    const float* __restrict__ lse_glb,
+    uint4* __restrict__ out_full,
+    int32_t h_loc,
+    int64_t loc_sb_u4,
+    int64_t loc_sh_u4,
+    int64_t loc_ss_u4,
+    int64_t glb_sb_u4,
+    int64_t glb_sh_u4,
+    int64_t glb_ss_u4,
+    float glb_lse_bias) {
+  typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
+  typedef float f32x8_t __attribute__((ext_vector_type(8)));
+
+  const int32_t tok_in_blk = static_cast<int32_t>(threadIdx.x) >> 4;
+  const int32_t vec = static_cast<int32_t>(threadIdx.x) & 15;
+  const int32_t lt = static_cast<int32_t>(blockIdx.x) * 16 + tok_in_blk;
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  const int32_t tile = static_cast<int32_t>(blockIdx.z);
+  const int32_t tr = tile >> 2;
+  const int32_t tc = tile & 3;
+  const int32_t row = tr * 32 + (lt >> 5);
+  const int32_t col = tc * 32 + (lt & 31);
+  const int64_t s = static_cast<int64_t>(row) * 128 + col;
+
+  const int64_t lse_idx =
+      (static_cast<int64_t>(tile) * h_loc + h) * 1024 + lt;
+  const float ll = lse_loc[lse_idx];
+  const float lg = lse_glb[lse_idx] + glb_lse_bias;
+  const float diff = ll - lg;
+  float w_glb;
+  if (diff > 80.0f) {
+    w_glb = 0.0f;
+  } else if (diff < -80.0f) {
+    w_glb = 1.0f;
+  } else {
+    w_glb = 1.0f / (1.0f + expf(diff));
+  }
+  const float w_loc = 1.0f - w_glb;
+
+  const uint4 u_loc =
+      out_loc[static_cast<int64_t>(tile) * loc_sb_u4 +
+              static_cast<int64_t>(h) * loc_sh_u4 +
+              static_cast<int64_t>(lt) * loc_ss_u4 + vec];
+  const uint4 u_glb =
+      out_glb[static_cast<int64_t>(tile) * glb_sb_u4 +
+              static_cast<int64_t>(h) * glb_sh_u4 +
+              static_cast<int64_t>(lt) * glb_ss_u4 + vec];
+  const bf16x8_t v_loc = *reinterpret_cast<const bf16x8_t*>(&u_loc);
+  const bf16x8_t v_glb = *reinterpret_cast<const bf16x8_t*>(&u_glb);
+  const f32x8_t fl = __builtin_convertvector(v_loc, f32x8_t);
+  const f32x8_t fg = __builtin_convertvector(v_glb, f32x8_t);
+  const bf16x8_t merged = __builtin_convertvector(fl * w_loc + fg * w_glb, bf16x8_t);
+  out_full[(static_cast<int64_t>(h) * 16384 + s) * 16 + vec] =
+      *reinterpret_cast<const uint4*>(&merged);
+}
+
 }  // namespace
 
 std::pair<torch::Tensor, torch::Tensor> dit_interleaved_rope_bf16(
@@ -2891,6 +3037,124 @@ torch::Tensor dit_sp_ipc_pull_attn_out_bshd_phase_bf16(
 #undef LAUNCH_PO
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out_bshd;
+}
+
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+dit_2d_sparse_pack_qkv_split_bf16(
+    const torch::Tensor& q_target,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    int64_t prefix,
+    int32_t mode) {
+  CHECK_EQ(q_target.dim(), 4);
+  CHECK_EQ(q_target.size(0), 1);
+  CHECK_EQ(q_target.size(2), 16384);
+  CHECK_EQ(q_target.size(3), kHeadDim);
+  CHECK(q_target.scalar_type() == torch::kBFloat16 && q_target.is_contiguous());
+  CHECK_EQ(k_cache.size(2), prefix + 16384);
+  CHECK(k_cache.scalar_type() == torch::kBFloat16 && k_cache.is_contiguous());
+  CHECK(v_cache.sizes() == k_cache.sizes() &&
+        v_cache.scalar_type() == torch::kBFloat16 && v_cache.is_contiguous());
+  const int64_t h_loc = q_target.size(1);
+  const int32_t win = 48;
+  const int32_t halo = 8;
+  const int32_t g_stride_shift = (mode == 11) ? 1 : 2;  // 11: 2x2 global, 10: 4x4 global
+  const int32_t g_dim = 128 >> g_stride_shift;
+  const int32_t pwin = win >> g_stride_shift;
+  const int64_t loc_kv_len = prefix + static_cast<int64_t>(win) * win;
+  const int64_t glb_kv_len =
+      static_cast<int64_t>(g_dim) * g_dim - static_cast<int64_t>(pwin) * pwin;
+  const int64_t total_kv_len = loc_kv_len + glb_kv_len;
+
+  const auto opts = q_target.options();
+  auto q_tiles = torch::empty({16, h_loc, 1024, kHeadDim}, opts);
+  auto k_loc = torch::empty({16, h_loc, loc_kv_len, kHeadDim}, opts);
+  auto v_loc = torch::empty({16, h_loc, loc_kv_len, kHeadDim}, opts);
+  auto k_glb = torch::empty({16, h_loc, glb_kv_len, kHeadDim}, opts);
+  auto v_glb = torch::empty({16, h_loc, glb_kv_len, kHeadDim}, opts);
+
+  const at::cuda::OptionalCUDAGuard guard(q_target.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  dit_2d_sparse_pack_q_kernel<<<dim3(64u, static_cast<uint32_t>(h_loc), 16u),
+                                256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(q_target.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(q_tiles.data_ptr<c10::BFloat16>()),
+      static_cast<int32_t>(h_loc));
+
+  dit_2d_sparse_pack_kv_split_kernel<<<
+      dim3(static_cast<uint32_t>((total_kv_len + 15) / 16),
+           static_cast<uint32_t>(2 * h_loc),
+           16u),
+      256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(k_cache.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const uint4*>(v_cache.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(k_loc.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(v_loc.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(k_glb.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(v_glb.data_ptr<c10::BFloat16>()),
+      prefix,
+      k_cache.size(2),
+      loc_kv_len,
+      glb_kv_len,
+      static_cast<int32_t>(h_loc),
+      win,
+      halo,
+      g_stride_shift);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {std::move(q_tiles), std::move(k_loc), std::move(v_loc),
+          std::move(k_glb), std::move(v_glb)};
+}
+
+torch::Tensor dit_2d_sparse_lse_merge_unpack_out_bf16(
+    const torch::Tensor& out_loc,
+    const torch::Tensor& lse_loc,
+    const torch::Tensor& out_glb,
+    const torch::Tensor& lse_glb,
+    float glb_lse_bias) {
+  CHECK_EQ(out_loc.dim(), 4);
+  CHECK_EQ(out_loc.size(0), 16);
+  CHECK_EQ(out_loc.size(2), 1024);
+  CHECK_EQ(out_loc.size(3), kHeadDim);
+  CHECK(out_loc.scalar_type() == torch::kBFloat16);
+  CHECK(out_glb.sizes() == out_loc.sizes() &&
+        out_glb.scalar_type() == torch::kBFloat16);
+  CHECK_EQ(out_loc.stride(3), 1);
+  CHECK_EQ(out_glb.stride(3), 1);
+  CHECK_EQ(out_loc.stride(0) % 8, 0);
+  CHECK_EQ(out_loc.stride(1) % 8, 0);
+  CHECK_EQ(out_loc.stride(2) % 8, 0);
+  CHECK_EQ(out_glb.stride(0) % 8, 0);
+  CHECK_EQ(out_glb.stride(1) % 8, 0);
+  CHECK_EQ(out_glb.stride(2) % 8, 0);
+  const int64_t h_loc = out_loc.size(1);
+  auto ll_c = lse_loc.to(torch::kFloat32).contiguous();
+  auto lg_c = lse_glb.to(torch::kFloat32).contiguous();
+  CHECK_EQ(ll_c.numel(), 16 * h_loc * 1024);
+  CHECK_EQ(lg_c.numel(), 16 * h_loc * 1024);
+
+  auto out_full =
+      torch::empty({1, h_loc, 16384, kHeadDim}, out_loc.options());
+  const at::cuda::OptionalCUDAGuard guard(out_loc.device());
+  dit_2d_sparse_lse_merge_unpack_out_kernel<<<
+      dim3(64u, static_cast<uint32_t>(h_loc), 16u),
+      256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint4*>(out_loc.data_ptr<c10::BFloat16>()),
+      ll_c.data_ptr<float>(),
+      reinterpret_cast<const uint4*>(out_glb.data_ptr<c10::BFloat16>()),
+      lg_c.data_ptr<float>(),
+      reinterpret_cast<uint4*>(out_full.data_ptr<c10::BFloat16>()),
+      static_cast<int32_t>(h_loc),
+      out_loc.stride(0) / 8,
+      out_loc.stride(1) / 8,
+      out_loc.stride(2) / 8,
+      out_glb.stride(0) / 8,
+      out_glb.stride(1) / 8,
+      out_glb.stride(2) / 8,
+      glb_lse_bias);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out_full;
 }
 
 }  // namespace xllm::kernel::musa

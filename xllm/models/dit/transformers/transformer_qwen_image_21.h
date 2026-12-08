@@ -19,6 +19,7 @@ limitations under the License.
 #if defined(USE_MUSA)
 #include <ATen/SDPBackend.h>
 #include <ATen/ops/_fused_sdp_choice.h>
+#include <ATen/ops/_scaled_dot_product_attention_flash_musa.h>
 #include <ATen/ops/scaled_dot_product_attention.h>
 #include <ATen/ops/swish_glu.h>
 #include <torch_musa/csrc/core/MUSAEvent.h>
@@ -722,6 +723,8 @@ inline std::string resolve_res_env_spec(const char* raw_env,
 
 class RequestTaylorSeer final {
  public:
+  enum class StepTier { kFull, kRefresh, kHit };
+
   RequestTaylorSeer(TaylorSeerOptions options,
                     int64_t total_steps,
                     std::vector<double> step_sigmas = {},
@@ -794,6 +797,52 @@ class RequestTaylorSeer final {
       }
       has_custom_anchors_ = (parsed > 0);
     }
+    if (const auto ref_s = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_REFRESH_STEPS"), target_tokens);
+        !ref_s.empty()) {
+      refresh_mask_.assign(static_cast<size_t>(total_steps_ + 1), false);
+      size_t p = 0;
+      int64_t parsed = 0;
+      while (p < ref_s.size()) {
+        size_t comma = ref_s.find(',', p);
+        std::string tok = (comma == std::string::npos) ? ref_s.substr(p)
+                                                       : ref_s.substr(p, comma - p);
+        p = (comma == std::string::npos) ? ref_s.size() : comma + 1;
+        if (tok.empty()) continue;
+        int64_t idx0 = std::stoll(tok);
+        if (idx0 >= 1 && idx0 < total_steps_) {
+          refresh_mask_[static_cast<size_t>(idx0 + 1)] = true;
+          ++parsed;
+        }
+      }
+      has_refresh_ = (parsed > 0);
+    }
+    if (const auto rng = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_REFRESH_RANGE"), target_tokens);
+        !rng.empty()) {
+      size_t comma = rng.find(',');
+      if (comma != std::string::npos) {
+        mid_k_early_ = std::max<int64_t>(0, std::stoll(rng.substr(0, comma)));
+        mid_k_late_ = std::max<int64_t>(mid_k_early_, std::stoll(rng.substr(comma + 1)));
+      }
+    }
+    if (const auto mo = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_MID_ORDER"), target_tokens);
+        !mo.empty()) {
+      mid_order_ = std::max<int64_t>(0, std::min<int64_t>(2, std::stoll(mo)));
+    }
+    if (const auto mc1 = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_MID_C1_SCALE"), target_tokens);
+        !mc1.empty()) {
+      mid_c1_scale_ = std::stod(mc1);
+    }
+    if (const auto mmr = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_MID_MAX_RATIO"), target_tokens);
+        !mmr.empty()) {
+      mid_max_ratio_ = std::max(0.0, std::stod(mmr));
+    } else {
+      mid_max_ratio_ = max_ratio_;
+    }
     derivatives_.reserve(static_cast<size_t>(options_.n_derivatives) + 1);
   }
   RequestTaylorSeer(const RequestTaylorSeer&) = delete;
@@ -820,16 +869,20 @@ class RequestTaylorSeer final {
     return static_cast<double>(step_1idx);
   }
 
-  // Deterministic preview of full/hit schedule + Newton coefficients [total_steps, 2]
-  // for zero-H2D HitGraph execution.
-  torch::Tensor build_hit_coeffs_table(const torch::Device& device,
-                                       bool prefix_prefill_step1) const {
-    std::vector<float> buf(static_cast<size_t>(total_steps_) * 2, 0.0f);
+  // Deterministic preview of full/refresh/hit schedule + Newton coefficients
+  // [total_steps, 2] for zero-H2D HitGraph and RefreshGraph execution.
+  std::pair<torch::Tensor, torch::Tensor> build_coeffs_tables(
+      const torch::Device& device,
+      bool prefix_prefill_step1) const {
+    std::vector<float> hit_buf(static_cast<size_t>(total_steps_) * 2, 0.0f);
+    std::vector<float> mid_buf(static_cast<size_t>(total_steps_) * 2, 0.0f);
     const int64_t first_elig = prefix_prefill_step1 ? 2 : 1;
     const int64_t anchor =
         std::max<int64_t>(options_.warmup_steps, first_elig);
     bool have0 = false, have1 = false, have2 = false;
     double u_last = 0.0, u_prev = 0.0;
+    bool m_have0 = false, m_have1 = false, m_have2 = false;
+    double mu_last = 0.0, mu_prev = 0.0;
     for (int64_t s = 1; s <= total_steps_; ++s) {
       const bool is_pref = prefix_prefill_step1 && (s == 1);
       bool full = false;
@@ -842,6 +895,8 @@ class RequestTaylorSeer final {
                (options_.skip_interval_steps == 1) ||
                ((s - anchor) % options_.skip_interval_steps == 0);
       }
+      const bool refresh =
+          !full && has_refresh_ && m_have0 && refresh_mask_[static_cast<size_t>(s)];
       const double u = step_coord(s);
       if (full) {
         if (!is_pref) {
@@ -857,6 +912,51 @@ class RequestTaylorSeer final {
             u_prev = u_last;
             u_last = u;
           }
+          if (has_refresh_) {
+            if (!m_have0) {
+              m_have0 = true;
+              mu_last = u;
+            } else if (!m_have1) {
+              m_have1 = (mid_order_ >= 1);
+              mu_prev = mu_last;
+              mu_last = u;
+            } else {
+              m_have2 = (mid_order_ >= 2);
+              mu_prev = mu_last;
+              mu_last = u;
+            }
+          }
+        }
+      } else if (refresh) {
+        double mdt = u - mu_last;
+        if (m_have1 && mid_max_ratio_ > 0.0) {
+          const double mdu_prev = mu_last - mu_prev;
+          if (mdu_prev != 0.0) {
+            const double mlim = mid_max_ratio_ * std::abs(mdu_prev);
+            if (std::abs(mdt) > mlim) {
+              mdt = std::copysign(mlim, mdt);
+            }
+          }
+        }
+        const float mc1 =
+            (m_have1 && mid_order_ >= 1) ? static_cast<float>(mdt * mid_c1_scale_) : 0.0f;
+        const float mc2 =
+            (m_have2 && mid_order_ >= 2)
+                ? static_cast<float>(mdt * (u - mu_prev) * c2_scale_)
+                : 0.0f;
+        mid_buf[static_cast<size_t>(s - 1) * 2 + 0] = mc1;
+        mid_buf[static_cast<size_t>(s - 1) * 2 + 1] = mc2;
+        if (!have0) {
+          have0 = true;
+          u_last = u;
+        } else if (!have1) {
+          have1 = (options_.n_derivatives >= 1);
+          u_prev = u_last;
+          u_last = u;
+        } else {
+          have2 = (options_.n_derivatives >= 2);
+          u_prev = u_last;
+          u_last = u;
         }
       } else {
         double dt = u - u_last;
@@ -874,13 +974,62 @@ class RequestTaylorSeer final {
             (have2 && options_.n_derivatives >= 2)
                 ? static_cast<float>(dt * (u - u_prev) * c2_scale_)
                 : 0.0f;
-        buf[static_cast<size_t>(s - 1) * 2 + 0] = c1;
-        buf[static_cast<size_t>(s - 1) * 2 + 1] = c2;
+        hit_buf[static_cast<size_t>(s - 1) * 2 + 0] = c1;
+        hit_buf[static_cast<size_t>(s - 1) * 2 + 1] = c2;
       }
     }
-    return torch::from_blob(buf.data(), {total_steps_, 2}, torch::kFloat32)
-        .clone()
-        .to(device);
+    auto hit_t = torch::from_blob(hit_buf.data(), {total_steps_, 2}, torch::kFloat32)
+                     .clone()
+                     .to(device);
+    auto mid_t = torch::from_blob(mid_buf.data(), {total_steps_, 2}, torch::kFloat32)
+                     .clone()
+                     .to(device);
+    return {std::move(hit_t), std::move(mid_t)};
+  }
+
+  torch::Tensor build_hit_coeffs_table(const torch::Device& device,
+                                       bool prefix_prefill_step1) const {
+    return build_coeffs_tables(device, prefix_prefill_step1).first;
+  }
+
+  StepTier begin_step_tier(int64_t step, bool prefix_prefill) {
+    CHECK(!awaiting_record_) << "Previous full/refresh step was not recorded";
+    CHECK(!awaiting_mid_record_) << "Previous full mid-delta was not recorded";
+    CHECK_EQ(step, current_step_ + 1)
+        << "TaylorSeer needs consecutive actual denoise step ids";
+    CHECK_LE(step, total_steps_);
+    current_step_ = step;
+    prefix_prefill_ = prefix_prefill;
+    if (prefix_prefill) {
+      CHECK_EQ(step, 1) << "Prefix prefill can only be the first denoise step";
+      first_eligible_step_ = 2;
+    }
+    const int64_t anchor =
+        std::max<int64_t>(options_.warmup_steps, first_eligible_step_);
+    bool full = false;
+    if (prefix_prefill || !has_d0_) {
+      full = true;
+    } else if (has_custom_anchors_) {
+      full = anchor_mask_[static_cast<size_t>(step)];
+    } else {
+      full = step <= anchor || step == total_steps_ ||
+             options_.skip_interval_steps == 1 ||
+             (step - anchor) % options_.skip_interval_steps == 0;
+    }
+    if (full) {
+      ++full_steps_;
+      awaiting_record_ = true;
+      awaiting_mid_record_ = has_refresh_ && !prefix_prefill;
+      return StepTier::kFull;
+    }
+    if (has_refresh_ && mid_has_d0_ && refresh_mask_[static_cast<size_t>(step)]) {
+      ++refresh_steps_;
+      awaiting_record_ = true;
+      awaiting_mid_record_ = false;
+      return StepTier::kRefresh;
+    }
+    ++hit_steps_;
+    return StepTier::kHit;
   }
 
   // A false result means execute ALL blocks; caller must then call record() or record_into_fixed().
@@ -997,6 +1146,48 @@ class RequestTaylorSeer final {
         inv_du1,
         inv_du2);
   }
+
+  void record_mid_diff_into_fixed(const torch::Tensor& hi_bf16,
+                                  const torch::Tensor& lo_bf16,
+                                  torch::Tensor& mid_d0,
+                                  torch::Tensor& mid_d1,
+                                  torch::Tensor& mid_d2) {
+    CHECK(awaiting_mid_record_);
+    awaiting_mid_record_ = false;
+    if (prefix_prefill_) {
+      return;
+    }
+    const double u_cur = step_coord(current_step_);
+    const bool prev_has_d0 = mid_has_d0_;
+    const bool prev_has_d1 = mid_has_d1_;
+    float inv_du1 = 0.0f;
+    float inv_du2 = 0.0f;
+    if (prev_has_d0 && mid_order_ >= 1) {
+      const double du1 = u_cur - mid_u_last_;
+      CHECK_NE(du1, 0.0);
+      inv_du1 = static_cast<float>(1.0 / du1);
+      if (prev_has_d1 && mid_order_ >= 2) {
+        const double du2 = u_cur - mid_u_prev_;
+        CHECK_NE(du2, 0.0);
+        inv_du2 = static_cast<float>(1.0 / du2);
+        mid_has_d2_ = true;
+      }
+      mid_has_d1_ = true;
+      mid_u_prev_ = mid_u_last_;
+    }
+    mid_has_d0_ = true;
+    mid_u_last_ = u_cur;
+    kernel::musa::dit_taylor_record_diff_update_f32(
+        hi_bf16,
+        lo_bf16,
+        mid_d0,
+        mid_d1,
+        mid_d2,
+        prev_has_d0 && mid_order_ >= 1,
+        prev_has_d1 && mid_order_ >= 2,
+        inv_du1,
+        inv_du2);
+  }
 #endif
 
   std::pair<float, float> predict_coeffs() const {
@@ -1045,7 +1236,12 @@ class RequestTaylorSeer final {
   }
 
   int64_t full_steps() const { return full_steps_; }
+  int64_t refresh_steps() const { return refresh_steps_; }
   int64_t hit_steps() const { return hit_steps_; }
+  bool has_refresh() const { return has_refresh_; }
+  int64_t mid_k_early() const { return mid_k_early_; }
+  int64_t mid_k_late() const { return mid_k_late_; }
+  int64_t mid_max_order() const { return mid_order_; }
   int64_t max_order() const { return options_.n_derivatives; }
   bool use_sigma_space() const { return use_sigma_space_; }
   int64_t available_order() const {
@@ -1075,7 +1271,21 @@ class RequestTaylorSeer final {
   int64_t current_step_ = 0;
   int64_t last_full_step_ = 0;
   int64_t first_eligible_step_ = 1;
+  std::vector<bool> refresh_mask_;
+  bool has_refresh_ = false;
+  int64_t mid_k_early_ = 0;
+  int64_t mid_k_late_ = 30;
+  int64_t mid_order_ = 0;
+  double mid_c1_scale_ = 1.0;
+  double mid_max_ratio_ = 0.0;
+  bool awaiting_mid_record_ = false;
+  bool mid_has_d0_ = false;
+  bool mid_has_d1_ = false;
+  bool mid_has_d2_ = false;
+  double mid_u_last_ = 0.0;
+  double mid_u_prev_ = 0.0;
   int64_t full_steps_ = 0;
+  int64_t refresh_steps_ = 0;
   int64_t hit_steps_ = 0;
   bool prefix_prefill_ = false;
   bool awaiting_record_ = false;
@@ -2657,6 +2867,24 @@ class AttentionImpl final : public torch::nn::Module {
                                                const torch::Tensor& v_cache,
                                                int64_t prefix,
                                                int32_t mode) {
+    if (mode == 10 || mode == 11) {
+      auto [q_t, k_loc, v_loc, k_glb, v_glb] =
+          kernel::musa::dit_2d_sparse_pack_qkv_split_bf16(
+              q_target, k_cache, v_cache, prefix, mode);
+      const double scale = 1.0 / std::sqrt(static_cast<double>(q_t.size(-1)));
+      auto res_loc = at::_scaled_dot_product_attention_flash_musa(
+          q_t, k_loc, v_loc, std::nullopt, 0.0, false, scale);
+      auto res_glb = at::_scaled_dot_product_attention_flash_musa(
+          q_t, k_glb, v_glb, std::nullopt, 0.0, false, scale);
+      const float glb_bias =
+          (mode == 11) ? std::log(4.0f) : std::log(16.0f);
+      return kernel::musa::dit_2d_sparse_lse_merge_unpack_out_bf16(
+          std::get<0>(res_loc),
+          std::get<1>(res_loc),
+          std::get<0>(res_glb),
+          std::get<1>(res_glb),
+          glb_bias);
+    }
     if (mode == 1) {
       auto [k_pool, v_pool] =
           kernel::musa::dit_2d_pool2x2_kv_bf16(k_cache, v_cache, prefix);
@@ -3304,7 +3532,11 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       const qwen_image_21::SequenceLayout& layout,
       qwen_image_21::PrefixKVCache* cache,
       const qwen_image_21::UlyssesContext* sp = nullptr,
-      bool sp_sharded_io = false) {
+      bool sp_sharded_io = false,
+      torch::Tensor* mid_in_out = nullptr,
+      torch::Tensor* mid_out_out = nullptr,
+      int64_t mid_k_early = -1,
+      int64_t mid_k_late = -1) {
     CHECK(cache != nullptr && cache->ready());
     cache->bind(layout, encoder_hidden);
     if (sp != nullptr && !cache->sp_bound()) {
@@ -3365,6 +3597,9 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
         auto norm_in =
             kernel::musa::dit_adaln_bf16(joint, block_modulation.scale1, eps);
         for (int64_t index = 0; index < config_.num_layers; ++index) {
+          if (mid_in_out != nullptr && index == mid_k_early) {
+            *mid_in_out = joint.clone();
+          }
           auto& block = blocks_->at<qwen_image_21::TransformerBlockImpl>(index);
           auto* layer_cache = &cache->layer(index);
           auto attn_out = block.attention()->forward(
@@ -3381,6 +3616,9 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
             normalized = kernel::musa::dit_gated_add_adaln_bf16(
                 joint, mlp_out, block_modulation.gate2_tanh, out_scale,
                 static_cast<float>(norm_->eps()));
+          }
+          if (mid_out_out != nullptr && index == mid_k_late) {
+            *mid_out_out = joint.clone();
           }
         }
       }
@@ -3400,6 +3638,102 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
         (sp != nullptr && !use_sharded_io) ? sp->gather_target(result) : result;
     return {std::move(joint), std::move(noise)};
   }
+
+#if defined(USE_MUSA)
+  // Wave 4B Track C1: Ultra-Thin Partial-Depth Refresh Step (Graph-capturable!).
+  std::pair<torch::Tensor, torch::Tensor> forward_decode_refresh_with_joint(
+      const torch::Tensor& hidden,
+      const torch::Tensor& encoder_hidden,
+      const torch::Tensor& timestep,
+      const qwen_image_21::SequenceLayout& layout,
+      qwen_image_21::PrefixKVCache* cache,
+      const torch::Tensor& mid_d0,
+      const torch::Tensor& mid_d1,
+      const torch::Tensor& mid_d2,
+      const torch::Tensor& mid_coeffs_f32,
+      int64_t k_early,
+      int64_t k_late,
+      const qwen_image_21::UlyssesContext* sp = nullptr,
+      bool sp_sharded_io = false) {
+    CHECK(cache != nullptr && cache->ready());
+    CHECK_GE(k_early, 0);
+    CHECK_LE(k_early, k_late);
+    CHECK_LT(k_late, config_.num_layers - 1);
+    cache->bind(layout, encoder_hidden);
+    if (sp != nullptr && !cache->sp_bound()) {
+      cache->bind_sp(sp->layout());
+    }
+    const bool use_sharded_io = sp != nullptr && sp_sharded_io;
+    const auto& active_layout =
+        sp != nullptr ? cache->sp_decode_layout() : cache->decode_layout();
+    auto target = (sp != nullptr && !use_sharded_io)
+                      ? sp->layout().shard(hidden, 1)
+                      : hidden;
+    auto joint = image_in_->forward(target).contiguous();
+    auto t = timestep.to(hidden.options()).reshape({1});
+    if (config_.causal_condition) {
+      t = torch::cat({t, torch::zeros_like(t)});
+    }
+    auto time = time_->forward(t, hidden.scalar_type());
+    auto modulation = modulation_->forward(time);
+    const auto block_modulation = qwen_image_21::prepare_block_modulation(
+        modulation, active_layout, config_.causal_condition, /*decode=*/true);
+    const float eps = static_cast<float>(config_.eps);
+    const auto out_scale = norm_->compute_scale(time, active_layout, /*decode=*/true);
+
+    const int64_t live_layers = k_early + (config_.num_layers - 1 - k_late);
+    qwen_image_21::AttentionImpl::sp_ipc_direct_pair_tls() = 0;
+    qwen_image_21::AttentionImpl::sp_ipc_direct_allowed_tls() =
+        ((live_layers % 2) == 0);
+
+    if (k_early > 0) {
+      auto norm_in =
+          kernel::musa::dit_adaln_bf16(joint, block_modulation.scale1, eps);
+      for (int64_t index = 0; index < k_early; ++index) {
+        auto& block = blocks_->at<qwen_image_21::TransformerBlockImpl>(index);
+        auto* layer_cache = &cache->layer(index);
+        auto attn_out = block.attention()->forward(
+            norm_in, active_layout, layer_cache, /*decode=*/true, sp);
+        auto mlp_in = kernel::musa::dit_gated_add_adaln_bf16(
+            joint, attn_out, block_modulation.gate1_tanh,
+            block_modulation.scale2, eps);
+        auto mlp_out = block.mlp()->forward(mlp_in);
+        norm_in = kernel::musa::dit_gated_add_adaln_bf16(
+            joint, mlp_out, block_modulation.gate2_tanh,
+            block_modulation.scale1, eps);
+      }
+    }
+
+    auto norm_in = kernel::musa::dit_taylor_add_adaln_bf16(
+        joint, mid_d0, mid_d1, mid_d2, mid_coeffs_f32, block_modulation.scale1, eps);
+
+    torch::Tensor normalized;
+    for (int64_t index = k_late + 1; index < config_.num_layers; ++index) {
+      auto& block = blocks_->at<qwen_image_21::TransformerBlockImpl>(index);
+      auto* layer_cache = &cache->layer(index);
+      auto attn_out = block.attention()->forward(
+          norm_in, active_layout, layer_cache, /*decode=*/true, sp);
+      auto mlp_in = kernel::musa::dit_gated_add_adaln_bf16(
+          joint, attn_out, block_modulation.gate1_tanh,
+          block_modulation.scale2, eps);
+      auto mlp_out = block.mlp()->forward(mlp_in);
+      if (index + 1 < config_.num_layers) {
+        norm_in = kernel::musa::dit_gated_add_adaln_bf16(
+            joint, mlp_out, block_modulation.gate2_tanh,
+            block_modulation.scale1, eps);
+      } else {
+        normalized = kernel::musa::dit_gated_add_adaln_bf16(
+            joint, mlp_out, block_modulation.gate2_tanh, out_scale,
+            static_cast<float>(norm_->eps()));
+      }
+    }
+    auto result =
+        output_->forward(normalized.slice(1, active_layout.prefix_tokens));
+    auto noise =
+        (sp != nullptr && !use_sharded_io) ? sp->gather_target(result) : result;
+    return {std::move(joint), std::move(noise)};
+  }
+#endif
 
   // Decode-only TaylorSeer cache hit step (skips all 32 transformer blocks).
   torch::Tensor forward_decode_taylorseer_hit(

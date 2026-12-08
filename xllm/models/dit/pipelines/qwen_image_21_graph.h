@@ -92,6 +92,7 @@ class DecodeGraph final {
       negative_->reset_request();
     }
     branch_replays_ = 0;
+    refresh_replays_ = 0;
     hit_replays_ = 0;
     branch_capture_ms_ = 0.0;
     branch_captured_this_req_ = false;
@@ -104,7 +105,8 @@ class DecodeGraph final {
                     const torch::Tensor& sigmas,
                     const EagerStep& eager_step,
                     const DecodeStep& decode_step,
-                    ProcessGroup* sync_group = nullptr) {
+                    ProcessGroup* sync_group = nullptr,
+                    int64_t start_step = 1) {
     const c10::DeviceIndex index = prefilled.device().index();
     const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
     const auto replay_stream = ensure_stream(index);
@@ -133,8 +135,8 @@ class DecodeGraph final {
       delta_ = torch::empty({}, sigmas.options());
       // Initialize valid scalars & warm up lazy FFI/MCCL/allocator state.
       latents_.copy_(prefilled);
-      timestep_.copy_(timesteps[1]);
-      delta_.copy_(deltas[1]);
+      timestep_.copy_(timesteps[start_step]);
+      delta_.copy_(deltas[start_step]);
       (void)decode_step(latents_, timestep_, delta_);
       latents_.copy_(prefilled);
       replay_stream.synchronize();
@@ -165,7 +167,7 @@ class DecodeGraph final {
         timestep_.reset();
         delta_.reset();
         return run_eager(
-            prefilled, timesteps, eager_step, replay_stream, caller_stream);
+            prefilled, timesteps, eager_step, replay_stream, caller_stream, start_step);
       }
       capture_ms = capture_timer.elapsed_seconds() * 1000.0;
       // Restore prefilled latents in case capture mutated the buffer in place.
@@ -174,7 +176,7 @@ class DecodeGraph final {
       latents_.copy_(prefilled);
     }
 
-    for (int64_t i = 1; i < steps; ++i) {
+    for (int64_t i = start_step; i < steps; ++i) {
       timestep_.copy_(timesteps[i]);
       delta_.copy_(deltas[i]);
       graph_.replay();
@@ -184,7 +186,7 @@ class DecodeGraph final {
               << " positive_prefix=" << key_.positive_prefix
               << " negative_prefix=" << key_.negative_prefix
               << " sp_size=" << key_.sp_size
-              << " graph_hit=" << cache_hit << " replay_steps=" << (steps - 1)
+              << " graph_hit=" << cache_hit << " replay_steps=" << (steps - start_step)
               << " capture_ms=" << capture_ms;
     auto result = latents_.clone();
     if (sync_group != nullptr && sync_group->world_size() > 1) {
@@ -236,6 +238,120 @@ class DecodeGraph final {
         sync_group,
         need_mccl_sync,
         clone_joint);
+  }
+
+  // Wave 4B Track C1: Fixed-address FP32 mid-block residual buffers + scratch
+  std::tuple<torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&>
+  ensure_mid_buffers(torch::IntArrayRef sizes,
+                     const torch::TensorOptions& opts,
+                     int64_t mid_max_order) {
+    auto& rr = pos_refresh_;
+    const auto f32_opts = opts.dtype(torch::kFloat32);
+    if (!rr.mid_d0.defined() || rr.mid_d0.sizes() != sizes) {
+      rr.mid_d0 = torch::zeros(sizes, f32_opts);
+      rr.mid_d1 = (mid_max_order >= 1) ? torch::zeros(sizes, f32_opts) : torch::Tensor{};
+      rr.mid_d2 = (mid_max_order >= 2) ? torch::zeros(sizes, f32_opts) : torch::Tensor{};
+      rr.mid_in_buf = torch::empty(sizes, opts);
+      rr.mid_out_buf = torch::empty(sizes, opts);
+      if (rr.captured) {
+        rr.graph.reset();
+        rr.captured = false;
+      }
+    }
+    return {rr.mid_d0, rr.mid_d1, rr.mid_d2, rr.mid_in_buf, rr.mid_out_buf};
+  }
+
+  template <typename RefreshFn>
+  std::pair<torch::Tensor, torch::Tensor> run_refresh_branch(
+      const torch::Tensor& sample,
+      const torch::Tensor& raw_timestep,
+      const torch::Tensor& mid_coeffs_f32,
+      const RefreshFn& refresh_fn,
+      ProcessGroup* sync_group = nullptr,
+      bool need_mccl_sync = true,
+      bool clone_joint = false) {
+    auto& rr = pos_refresh_;
+    const c10::DeviceIndex index = sample.device().index();
+    const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
+    const auto replay_stream = ensure_stream(index);
+    const bool do_host_sync =
+        (sync_group != nullptr && sync_group->world_size() > 1) &&
+        (!rr.captured || need_mccl_sync);
+    if (do_host_sync) {
+      caller_stream.synchronize();
+    } else {
+      at::musa::MUSAEvent ready;
+      ready.record(caller_stream);
+      ready.block(replay_stream);
+    }
+    const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
+
+    if (rr.failed) {
+      auto res = refresh_fn(sample, raw_timestep, mid_coeffs_f32);
+      record_done(replay_stream, caller_stream);
+      return res;
+    }
+
+    if (!rr.captured) {
+      rr.in_latents = torch::empty_like(sample);
+      rr.in_timestep = torch::empty({}, raw_timestep.options());
+      rr.in_coeffs = torch::empty({2}, mid_coeffs_f32.options());
+      rr.in_latents.copy_(sample);
+      rr.in_timestep.copy_(raw_timestep);
+      rr.in_coeffs.copy_(mid_coeffs_f32);
+      auto [warm_joint, warm_noise] =
+          refresh_fn(rr.in_latents, rr.in_timestep, rr.in_coeffs);
+      rr.out_joint = torch::empty_like(warm_joint);
+      rr.out_noise = torch::empty_like(warm_noise);
+      replay_stream.synchronize();
+      Timer capture_timer;
+      bool local_ok = false;
+      try {
+        rr.graph.capture_begin(shared_pool_, musaStreamCaptureModeRelaxed);
+        auto [j, n] = refresh_fn(rr.in_latents, rr.in_timestep, rr.in_coeffs);
+        rr.out_joint.copy_(j);
+        rr.out_noise.copy_(n);
+        rr.graph.capture_end();
+        local_ok = true;
+      } catch (const std::exception& err) {
+        rr.graph.abort_capture();
+        LOG(WARNING) << "QwenImage21 RefreshGraph capture failed: " << err.what();
+      }
+      replay_stream.synchronize();
+      const bool all_ok = agree_capture_ok(local_ok, sync_group, sample.device());
+      if (!all_ok) {
+        if (local_ok) {
+          rr.graph.reset();
+        }
+        rr.failed = true;
+        rr.in_latents.reset();
+        rr.in_timestep.reset();
+        rr.in_coeffs.reset();
+        rr.out_joint.reset();
+        rr.out_noise.reset();
+        record_done(replay_stream, caller_stream);
+        return {std::move(warm_joint), std::move(warm_noise)};
+      }
+      rr.captured = true;
+      branch_captured_this_req_ = true;
+      branch_capture_ms_ += capture_timer.elapsed_seconds() * 1000.0;
+      ++refresh_replays_;
+      record_done(replay_stream, caller_stream);
+      return {std::move(warm_joint), std::move(warm_noise)};
+    }
+
+    rr.in_latents.copy_(sample);
+    rr.in_timestep.copy_(raw_timestep);
+    rr.in_coeffs.copy_(mid_coeffs_f32);
+    rr.graph.replay();
+    ++refresh_replays_;
+    torch::Tensor joint_out = clone_joint ? rr.out_joint.clone() : rr.out_joint;
+    torch::Tensor noise_out = rr.out_noise.clone();
+    if (do_host_sync) {
+      replay_stream.synchronize();
+    }
+    record_done(replay_stream, caller_stream);
+    return {std::move(joint_out), std::move(noise_out)};
   }
 
   // Allocate/return fixed-address FP32 TaylorSeer derivative buffers for HitGraph.
@@ -358,6 +474,7 @@ class DecodeGraph final {
               << " taylorseer=" << key_.use_taylorseer
               << " graph_hit=" << !branch_captured_this_req_
               << " branch_replays=" << branch_replays_
+              << " refresh_replays=" << refresh_replays_
               << " hit_replays=" << hit_replays_
               << " capture_ms=" << branch_capture_ms_;
   }
@@ -366,6 +483,22 @@ class DecodeGraph final {
   struct BranchRunner {
     torch::Tensor input_latents;
     torch::Tensor input_timestep;
+    torch::Tensor out_joint;
+    torch::Tensor out_noise;
+    MusaGraphHandle graph;
+    bool captured = false;
+    bool failed = false;
+  };
+
+  struct RefreshRunner {
+    torch::Tensor mid_d0;
+    torch::Tensor mid_d1;
+    torch::Tensor mid_d2;
+    torch::Tensor mid_in_buf;
+    torch::Tensor mid_out_buf;
+    torch::Tensor in_latents;
+    torch::Tensor in_timestep;
+    torch::Tensor in_coeffs;
     torch::Tensor out_joint;
     torch::Tensor out_noise;
     MusaGraphHandle graph;
@@ -515,8 +648,9 @@ class DecodeGraph final {
                           const torch::Tensor& timesteps,
                           const EagerStep& eager_step,
                           const c10::musa::MUSAStream& stream,
-                          const c10::musa::MUSAStream& caller_stream) {
-    for (int64_t i = 1; i < timesteps.size(0); ++i) {
+                          const c10::musa::MUSAStream& caller_stream,
+                          int64_t start_step = 1) {
+    for (int64_t i = start_step; i < timesteps.size(0); ++i) {
       latents = eager_step(latents, i);
     }
     record_done(stream, caller_stream);
@@ -540,9 +674,11 @@ class DecodeGraph final {
   BranchRunner pos_dense_branch_;
   BranchRunner neg_branch_;
   BranchRunner pair_branch_;
+  RefreshRunner pos_refresh_;
   HitRunner pos_hit_;
   HitRunner neg_hit_;
   int64_t branch_replays_ = 0;
+  int64_t refresh_replays_ = 0;
   int64_t hit_replays_ = 0;
   double branch_capture_ms_ = 0.0;
   bool branch_captured_this_req_ = false;

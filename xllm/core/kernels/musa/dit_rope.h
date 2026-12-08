@@ -328,5 +328,23 @@ torch::Tensor dit_sp_ipc_pull_attn_out_bshd_phase_bf16(
     int64_t h_loc,
     const torch::TensorOptions& options);
 
-}  // namespace xllm::kernel::musa
 
+// Wave 4B Track B2: Zero-Tint 2-Call Native FA Split KV Pack & Fused LSE Merge
+// mode 10: 48x48 local + 4x4 strided global (880 tokens, bias=+ln(16))
+// mode 11: 48x48 local + 2x2 strided global (3520 tokens, bias=+ln(4))
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+dit_2d_sparse_pack_qkv_split_bf16(
+    const torch::Tensor& q_target,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    int64_t prefix,
+    int32_t mode);
+
+torch::Tensor dit_2d_sparse_lse_merge_unpack_out_bf16(
+    const torch::Tensor& out_loc,
+    const torch::Tensor& lse_loc,
+    const torch::Tensor& out_glb,
+    const torch::Tensor& lse_glb,
+    float glb_lse_bias);
+
+}  // namespace xllm::kernel::musa

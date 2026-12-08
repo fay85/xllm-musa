@@ -564,7 +564,9 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     taylorseer_options_ = cache_config.taylorseer;
     if (!use_taylorseer_) {
       const char* ts_anc = std::getenv("QWEN_IMAGE21_TS_ANCHORS");
-      if (ts_anc != nullptr && ts_anc[0] != '\0') {
+      const char* ts_ref = std::getenv("QWEN_IMAGE21_TS_REFRESH_STEPS");
+      if ((ts_anc != nullptr && ts_anc[0] != '\0') ||
+          (ts_ref != nullptr && ts_ref[0] != '\0')) {
         use_taylorseer_ = true;
       }
     }
@@ -1092,12 +1094,26 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       auto eager_decode_step = [&](const torch::Tensor& sample, int64_t i) {
         return eager_step(sample, i, use_sharded_decode);
       };
+      const int64_t dense_end =
+          (target_tokens == 16384)
+              ? qwen_image_21::AttentionImpl::min_dense_warmup_end_step()
+              : 1;
+      int64_t graph_start = 1;
+      if (dense_end > 1 && dense_end < timesteps.size(0)) {
+        for (int64_t di = 1; di < dense_end; ++di) {
+          qwen_image_21::AttentionImpl::current_decode_step_tls() = di;
+          work_latents = eager_step(work_latents, di, use_sharded_decode);
+        }
+        graph_start = dense_end;
+      }
+      qwen_image_21::AttentionImpl::current_decode_step_tls() = graph_start;
       work_latents = decode_graph->run(work_latents,
                                        timesteps,
                                        sigmas_t,
                                        eager_decode_step,
                                        decode_step,
-                                       graph_sync_group);
+                                       graph_sync_group,
+                                       graph_start);
       decode_graph->reset_request();
       decode_graph_lock.unlock();
     } else if (decode_graph != nullptr && use_branch_graph) {
@@ -1111,10 +1127,11 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           positive_cache != nullptr && positive_cache->ready() &&
           work_latents.device().type() == torch::kPrivateUse1 &&
           work_latents.scalar_type() == torch::kBFloat16;
-      torch::Tensor pos_hit_coeffs_gpu;
+      torch::Tensor pos_hit_coeffs_gpu, pos_mid_coeffs_gpu;
       if (use_fused_hit_graph) {
-        pos_hit_coeffs_gpu = positive_ts->build_hit_coeffs_table(
-            work_latents.device(), /*prefix_prefill_step1=*/true);
+        std::tie(pos_hit_coeffs_gpu, pos_mid_coeffs_gpu) =
+            positive_ts->build_coeffs_tables(
+                work_latents.device(), /*prefix_prefill_step1=*/true);
       }
       for (int64_t i = 1; i < timesteps.size(0); ++i) {
         const auto raw_t = timesteps[i];
@@ -1196,12 +1213,13 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         }
         if (use_fused_hit_graph) {
           positive_ts->bind(positive_layout.source_indices, positive.embeddings);
-          const bool approx =
-              positive_ts->begin_step(i + 1, /*prefix_prefill=*/false);
-          if (approx) {
+          const auto tier =
+              positive_ts->begin_step_tier(i + 1, /*prefix_prefill=*/false);
+          const std::array<int64_t, 3> joint_shape{1, work_latents.size(1), 4096};
+          if (tier == qwen_image_21::RequestTaylorSeer::StepTier::kHit) {
             auto hit_bufs = decode_graph->ensure_hit_buffers(
                 /*is_positive=*/true,
-                {1, work_latents.size(1), 4096},
+                joint_shape,
                 work_latents.options(),
                 positive_ts->max_order());
             work_latents = decode_graph->run_hit(
@@ -1227,21 +1245,88 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
                 });
             continue;
           }
+          if (tier == qwen_image_21::RequestTaylorSeer::StepTier::kRefresh) {
+            qwen_image_21::AttentionImpl::current_decode_step_tls() = i;
+            auto mid_bufs = decode_graph->ensure_mid_buffers(
+                joint_shape, work_latents.options(), positive_ts->mid_max_order());
+            const int64_t ke = positive_ts->mid_k_early();
+            const int64_t kl = positive_ts->mid_k_late();
+            auto refresh_fn = [&](const torch::Tensor& g_sample,
+                                  const torch::Tensor& g_raw_t,
+                                  const torch::Tensor& g_mid_coeffs) {
+              auto g_t = g_raw_t.expand({1}).to(options_) / 1000.0;
+              return transformer_->forward_decode_refresh_with_joint(
+                  g_sample,
+                  positive.embeddings,
+                  g_t,
+                  positive_layout,
+                  positive_cache,
+                  std::get<0>(mid_bufs),
+                  std::get<1>(mid_bufs),
+                  std::get<2>(mid_bufs),
+                  g_mid_coeffs,
+                  ke,
+                  kl,
+                  positive_sp.get(),
+                  use_sharded_decode);
+            };
+            auto [joint_out, noise_out] = decode_graph->run_refresh_branch(
+                work_latents,
+                raw_t,
+                pos_mid_coeffs_gpu[i],
+                refresh_fn,
+                graph_sync_group,
+                need_mccl_sync,
+                /*clone_joint=*/false);
+            auto [d0, d1, d2] = decode_graph->ensure_hit_buffers(
+                /*is_positive=*/true, joint_out.sizes(), joint_out.options(),
+                positive_ts->max_order());
+            positive_ts->record_into_fixed(joint_out, d0, d1, d2);
+            work_latents = apply_euler(work_latents, noise_out, deltas_t[i], raw_t);
+            continue;
+          }
           qwen_image_21::AttentionImpl::current_decode_step_tls() = i;
           const bool use_dense_graph_branch =
               (target_tokens == 16384) &&
               (i < qwen_image_21::AttentionImpl::min_dense_warmup_end_step());
+          const bool capture_mid = positive_ts->has_refresh();
+          const int64_t ke = positive_ts->mid_k_early();
+          const int64_t kl = positive_ts->mid_k_late();
+          auto mid_bufs = capture_mid
+                              ? std::optional(decode_graph->ensure_mid_buffers(
+                                    joint_shape,
+                                    work_latents.options(),
+                                    positive_ts->mid_max_order()))
+                              : std::nullopt;
           auto branch_fn = [&](const torch::Tensor& g_sample,
                                const torch::Tensor& g_raw_t) {
             auto g_t = g_raw_t.expand({1}).to(options_) / 1000.0;
-            return transformer_->forward_decode_full_with_joint(
+            if (!capture_mid) {
+              return transformer_->forward_decode_full_with_joint(
+                  g_sample,
+                  positive.embeddings,
+                  g_t,
+                  positive_layout,
+                  positive_cache,
+                  positive_sp.get(),
+                  use_sharded_decode);
+            }
+            torch::Tensor mid_in_tmp, mid_out_tmp;
+            auto res = transformer_->forward_decode_full_with_joint(
                 g_sample,
                 positive.embeddings,
                 g_t,
                 positive_layout,
                 positive_cache,
                 positive_sp.get(),
-                use_sharded_decode);
+                use_sharded_decode,
+                &mid_in_tmp,
+                &mid_out_tmp,
+                ke,
+                kl);
+            std::get<3>(*mid_bufs).copy_(mid_in_tmp);
+            std::get<4>(*mid_bufs).copy_(mid_out_tmp);
+            return res;
           };
           torch::Tensor joint_out, noise_out;
           if (use_dense_graph_branch) {
@@ -1263,6 +1348,14 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
                 graph_sync_group,
                 need_mccl_sync,
                 /*clone_joint=*/false);
+          }
+          if (capture_mid) {
+            positive_ts->record_mid_diff_into_fixed(
+                std::get<4>(*mid_bufs),
+                std::get<3>(*mid_bufs),
+                std::get<0>(*mid_bufs),
+                std::get<1>(*mid_bufs),
+                std::get<2>(*mid_bufs));
           }
           auto [d0, d1, d2] = decode_graph->ensure_hit_buffers(
               /*is_positive=*/true, joint_out.sizes(), joint_out.options(),
@@ -1358,6 +1451,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         LOG(INFO) << "QwenImage21 TaylorSeer branch=" << branch
                   << " cfg_rank=" << cfg_rank_ << " sp_rank=" << sp_rank_
                   << " full_steps=" << state->full_steps()
+                  << " refresh_steps=" << state->refresh_steps()
                   << " hit_steps=" << state->hit_steps()
                   << " history_bytes=" << state->bytes()
                   << " order=" << taylorseer_options_.n_derivatives
