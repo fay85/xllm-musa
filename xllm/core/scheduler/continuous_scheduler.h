@@ -28,6 +28,7 @@ limitations under the License.
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -270,6 +271,9 @@ class ContinuousScheduler : public Scheduler {
   void abort_all_running_requests();
 
  protected:
+  // Permanent capacity check, independent of current KV occupancy.
+  bool exceeds_capacity(size_t num_tokens, size_t reserve_blocks = 0) const;
+
   void report_request_queue_metrics();
   virtual void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>&) {}
@@ -325,6 +329,8 @@ class ContinuousScheduler : public Scheduler {
   Engine* engine_;
 
   KVCacheManager* kv_cache_manager_;
+  // Fixed usable capacity of one idle DP group; unset without history KV.
+  std::optional<size_t> idle_kv_capacity_blocks_;
 
   // a thread safe queue of requests, bounded by
   // owns the requests and manages their lifetimes.

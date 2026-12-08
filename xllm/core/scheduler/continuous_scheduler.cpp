@@ -188,7 +188,8 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
     batch_mode_.enable_mix_batch = false;
   }
 
-  kv_cache_manager_ = engine_->block_manager_pool();
+  auto* pool = engine_->block_manager_pool();
+  kv_cache_manager_ = pool;
   CHECK(kv_cache_manager_ != nullptr);
 
   enable_prefix_cache_ =
@@ -197,7 +198,15 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
       enable_prefix_cache_ &&
       ::xllm::KVCacheConfig::get_instance().enable_in_batch_prefix_cache();
 
-  const auto& cache_options = engine_->block_manager_pool()->options();
+  const auto& cache_options = pool->options();
+  if (cache_options.block_pools().empty() ||
+      cache_options.has_block_pool(BlockType::KV)) {
+    // All DP groups have the same configured capacity. A single request
+    // must fit in one group; do not sum the usable capacities.
+    const auto totals = pool->num_total_blocks();
+    CHECK(!totals.empty());
+    idle_kv_capacity_blocks_ = totals.front();
+  }
   const int32_t block_size = kv_cache_manager_->block_size();
   const int32_t chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
@@ -362,6 +371,19 @@ ContinuousScheduler::~ContinuousScheduler() {
   }
 }
 
+bool ContinuousScheduler::exceeds_capacity(size_t num_tokens,
+                                           size_t reserve_blocks) const {
+  if (!idle_kv_capacity_blocks_.has_value()) {
+    return false;
+  }
+  const size_t capacity = *idle_kv_capacity_blocks_;
+  const int32_t block_size = kv_cache_manager_->block_size();
+  CHECK_GT(block_size, 0);
+  const size_t needed =
+      util::ceil_div(num_tokens, static_cast<size_t>(block_size));
+  return needed > capacity || reserve_blocks > capacity - needed;
+}
+
 bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
   CHECK(request != nullptr);
   CHECK(!request->sequences().empty());
@@ -369,6 +391,18 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
     // Role classification also applies to failed admission. Only record_queued
     // below signals acceptance; rejected requests cannot emit complete metrics.
     request->state().timing->mark_pd_local();
+  }
+
+  // Reject impossible prompts before queue reservation or Store prefetch.
+  if (options_.instance_role() != InstanceRole::DECODE &&
+      options_.instance_role() != InstanceRole::ENCODER &&
+      exceeds_capacity(request->state().prompt_tokens.size())) {
+    response_processor_->process_failed_request(
+        request,
+        {StatusCode::INVALID_ARGUMENT,
+         "Request prompt exceeds KV cache capacity",
+         FailureReason::PROMPT_TOO_LONG});
+    return true;  // The terminal error is handled, not a queue overflow.
   }
 
   if ((request->check_beam_search() || request->best_of() > 1) &&

@@ -433,17 +433,6 @@ bool is_permanent_rejection(int32_t status_code) {
          status_code == kDecodeConstraintRejectedStatusCode;
 }
 
-bool exceeds_decode_capacity(size_t num_prompt_tokens,
-                             size_t block_size,
-                             size_t num_blocks) {
-  if (block_size == 0) {
-    return true;
-  }
-  const size_t needed_blocks = util::ceil_div(num_prompt_tokens, block_size);
-  const size_t usable_blocks = num_blocks == 0 ? 0 : num_blocks - 1;
-  return needed_blocks > usable_blocks;
-}
-
 bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
   return std::all_of(
       response.groups().begin(),
@@ -2063,23 +2052,21 @@ void DisaggPDScheduler::restore_disaggregated_latency(
 
 DecodeAdmissionResult DisaggPDScheduler::try_admit(
     const std::shared_ptr<Request>& request) {
-  return decode_admission_->admit(request);
-}
-
-bool DisaggPDScheduler::exceeds_decode_capacity(Sequence* sequence) const {
-  CHECK(sequence != nullptr);
-  const BlockManagerPool* block_manager = engine_->block_manager_pool();
-  CHECK(block_manager != nullptr);
-  const BlockManagerPool::Options& block_options = block_manager->options();
-  if (block_options.has_block_pool(BlockType::SWA) ||
-      (block_options.enable_host_offload() &&
-       options_.instance_role() != InstanceRole::DECODE)) {
-    return false;
+  CHECK(request != nullptr);
+  CHECK(!request->sequences().empty());
+  const Sequence& sequence = *request->sequences().front();
+  // Check one idle DP's KV capacity before any allocation. Only the minimum
+  // growth for the next step is required, not the full output budget.
+  const size_t reserve_blocks =
+      decode_admission_->reserved_tokens_per_request() > 0
+          ? decode_admission_->own_reserve_blocks(sequence, /*idle_rank=*/true)
+          : 0;
+  if (exceeds_capacity(sequence.num_tokens(), reserve_blocks)) {
+    // The full prompt plus the minimum decode reserve exceeds one idle DP's
+    // KV capacity. Waiting for other requests to finish cannot help.
+    return DecodeAdmissionResult::REJECTED;
   }
-  return ::xllm::exceeds_decode_capacity(
-      sequence->num_prompt_tokens(),
-      static_cast<size_t>(block_manager->block_size()),
-      static_cast<size_t>(block_manager->num_blocks()));
+  return decode_admission_->admit(request);
 }
 
 void DisaggPDScheduler::do_permanent_rejection(

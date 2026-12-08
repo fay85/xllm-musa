@@ -272,7 +272,7 @@ TEST_F(PDInflightLifetimeTest, DestinationCannotReusePendingWrite) {
           });
           EXPECT_EQ(allocation.get(),
                     num_blocks > 2 ? DecodeAdmissionResult::ADMITTED
-                                   : DecodeAdmissionResult::REJECTED);
+                                   : DecodeAdmissionResult::RETRY_LATER);
           for (const Block& block :
                destination->sequences()[0]->kv_state().blocks(BlockType::KV)) {
             EXPECT_NE(block.id(), old_write_id);

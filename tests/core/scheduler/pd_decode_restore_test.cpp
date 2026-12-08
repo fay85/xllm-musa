@@ -556,11 +556,11 @@ TEST_F(PDDecodeSchedulerTest, IdleRankKeepsRoomForNextMtpStep) {
   RestoreConfigGuard<int32_t> reserve_guard(
       SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 8);
   init_scheduler(/*block_size=*/2, /*speculative_tokens=*/3);
-  // 8 prompt tokens fill the 4 usable blocks, leaving none for the sampled
-  // token and the 3 speculative tokens of the first decode step.
+  // 8 prompt tokens fill all 4 usable blocks even on an idle rank. There is
+  // no room for the sampled token and 3 speculative tokens of the first step.
   auto full = make_request(std::vector<int32_t>(8, 1), "full");
   full->sequences()[0]->set_dp_rank(0);
-  EXPECT_EQ(scheduler_->try_admit(full), DecodeAdmissionResult::RETRY_LATER);
+  EXPECT_EQ(scheduler_->try_admit(full), DecodeAdmissionResult::REJECTED);
   EXPECT_EQ(engine_->block_manager_pool()->num_used_blocks()[0], 0u);
 
   auto fits = make_request(std::vector<int32_t>(4, 1), "fits");

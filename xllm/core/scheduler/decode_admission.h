@@ -34,11 +34,9 @@ class BlockManagerPool;
 
 enum class DecodeAdmissionResult : int8_t {
   ADMITTED = 0,
-  // Transient: admission is paused or the decode reserve is short. Prefill
-  // may retry the request later.
+  // Temporary pressure or paused admission. Prefill may retry (PD RPC 404).
   RETRY_LATER = 1,
-  // Blocks could not be allocated. The caller decides whether the prompt is
-  // permanently too long.
+  // The prompt cannot fit even on an idle Decode instance (PD RPC 413).
   REJECTED = 2,
 };
 

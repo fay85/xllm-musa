@@ -47,13 +47,6 @@ inline constexpr int32_t kDecodeConstraintRejectedStatusCode = 422;
 
 bool is_permanent_rejection(int32_t status_code);
 
-// Flat KV managers reserve block 0 for padding, so only num_blocks - 1 blocks
-// can belong to a request. Returns true only when the prompt can never fit,
-// independent of current cache pressure.
-bool exceeds_decode_capacity(size_t num_prompt_tokens,
-                             size_t block_size,
-                             size_t num_blocks);
-
 bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 // The KV-split admission decision one dispatched request resolves to: the
@@ -147,14 +140,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
   proto::CancelRequestResponse::Result cancel_request(
       const proto::CancelRequestRequest& request);
 
-  // Decode admits a request from Prefill and allocates its prompt blocks
-  // with prefix cache.
+  // Decode rejects an impossible prompt before attempting a reservation.
+  // Otherwise admit using current cache pressure and the usual allocation.
   DecodeAdmissionResult try_admit(const std::shared_ptr<Request>& request);
-
-  // Classifies a failed allocation as permanently oversized.
-  // DSV4 multi-manager layouts conservatively return false because
-  // their effective token capacity cannot be derived from the flat KV count.
-  bool exceeds_decode_capacity(Sequence* sequence) const;
 
   bool enable_schedule_overlap() { return options_.enable_schedule_overlap(); };
 

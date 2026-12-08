@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
+#include "core/util/log_field.h"
 #include "framework/block/block_manager_pool.h"
 #include "util/utils.h"
 
@@ -100,12 +101,26 @@ DecodeAdmissionResult DecodeAdmission::admit(
   }
   // When the KV Cache usage reaches the threshold, prefill requests will no
   // longer be scheduled to avoid frequent preemption.
-  if (block_manager_pool_->kv_cache_utilization() >=
-      options_.max_kv_cache_utilization) {
-    return DecodeAdmissionResult::REJECTED;
+  const double utilization = block_manager_pool_->kv_cache_utilization();
+  if (utilization >= options_.max_kv_cache_utilization) {
+    LOG_EVERY_N(INFO, 100)
+        << "event=pd_decode_admission result=retry reason=kv_watermark"
+        << " request_id=" << encode_log_field(request->request_id())
+        << " service_request_id="
+        << encode_log_field(request->service_request_id())
+        << " utilization=" << utilization
+        << " threshold=" << options_.max_kv_cache_utilization;
+    return DecodeAdmissionResult::RETRY_LATER;
   }
   if (!block_manager_pool_->try_allocate(sequence)) {
-    return DecodeAdmissionResult::REJECTED;
+    LOG_EVERY_N(INFO, 100)
+        << "event=pd_decode_admission result=retry reason=kv_allocation_failed"
+        << " request_id=" << encode_log_field(request->request_id())
+        << " service_request_id="
+        << encode_log_field(request->service_request_id())
+        << " prompt_tokens=" << sequence->num_prompt_tokens()
+        << " utilization_before_allocation=" << utilization;
+    return DecodeAdmissionResult::RETRY_LATER;
   }
   if (options_.reserved_tokens_per_request <= 0) {
     return DecodeAdmissionResult::ADMITTED;

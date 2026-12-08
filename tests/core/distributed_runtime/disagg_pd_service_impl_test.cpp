@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/scheduler/disagg_pd_scheduler.h"
@@ -83,18 +84,16 @@ class FakeTokenizer final : public Tokenizer {
 // either a small stub or unreachable.
 class FakeEngine final : public Engine {
  public:
-  FakeEngine(int32_t num_blocks, int32_t block_size) {
+  FakeEngine(int32_t num_blocks, int32_t block_size)
+      : FakeEngine(make_flat_pool_options(num_blocks, block_size)) {}
+
+  explicit FakeEngine(const BlockManagerPool::Options& options) {
     model_args_.n_layers(1)
         .vocab_size(128)
         .hidden_size(8)
         .intermediate_size(16)
         .n_heads(2)
         .n_kv_heads(1);
-    BlockManagerPool::Options options;
-    options.num_blocks(num_blocks)
-        .kv_block_size(block_size)
-        .enable_prefix_cache(true)
-        .enable_disagg_pd(true);
     tokenizer_ = std::make_unique<FakeTokenizer>();
     block_manager_ = std::make_unique<BlockManagerPool>(options);
   }
@@ -153,6 +152,16 @@ class FakeEngine final : public Engine {
   }
 
  private:
+  static BlockManagerPool::Options make_flat_pool_options(int32_t num_blocks,
+                                                          int32_t block_size) {
+    BlockManagerPool::Options options;
+    options.num_blocks(static_cast<uint32_t>(num_blocks))
+        .kv_block_size(block_size)
+        .enable_prefix_cache(true)
+        .enable_disagg_pd(true);
+    return options;
+  }
+
   std::unique_ptr<Tokenizer> tokenizer_;
   std::unique_ptr<BlockManagerPool> block_manager_;
   ModelArgs model_args_;
@@ -274,6 +283,78 @@ class DisaggPDServiceImplTest : public ::testing::Test {
     XServiceClient::get_instance()->shutdown();
   }
 };
+
+TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
+  // Isolate the prompt's physical boundary from decode growth reservations.
+  ScopedConfigValue<int32_t> growth_reserve_guard(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(),
+      /*value=*/0);
+  BlockManagerPool::Options options;
+  options.num_blocks(7)
+      .kv_block_size(2)
+      .swa_block_size(2)
+      .sliding_window_size(2)
+      .swa_blocks_per_seq(1)
+      .enable_prefix_cache(false)
+      .enable_disagg_pd(true)
+      .instance_is_decode(true);
+  options.block_pools()[BlockType::KV] = 7;
+  options.block_pools()[BlockType::SWA] = 8;
+  FakeEngine engine(options);
+  DisaggPDScheduler::Options scheduler_options;
+  scheduler_options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, scheduler_options);
+  DisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequests requests;
+  requests.set_prefill_name("test-prefill");
+  const auto add_request = [&requests](const char* id, int32_t token_count) {
+    proto::DisaggRequest* req = requests.add_reqs();
+    req->set_req_id(id);
+    req->set_reservation_id(id);
+    req->set_n(1);
+    req->set_best_of(1);
+    req->set_max_tokens(16);
+    req->set_max_context_len(64);
+    req->set_seq_capacity(64);
+    req->mutable_prompt_tokens()->Resize(token_count, /*value=*/1);
+  };
+  // KV plus SWA; the KV leaf has six usable blocks (12 tokens).
+  add_request("oversized", /*token_count=*/13);
+  add_request("at-capacity", /*token_count=*/12);
+  add_request("temporarily-blocked", /*token_count=*/2);
+
+  proto::DisaggResponses responses;
+  impl.decode_recv_new_requests(&requests, &responses);
+  ASSERT_EQ(responses.resps_size(), 3);
+  EXPECT_EQ(responses.resps(0).status_code(), 413);
+  EXPECT_EQ(responses.resps(1).status_code(), 200);
+  EXPECT_EQ(responses.resps(2).status_code(), 404);
+
+  proto::ReleaseReservationRequest release;
+  release.set_req_id("at-capacity");
+  release.set_reservation_id("at-capacity");
+  proto::ReleaseReservationResponse released;
+  impl.release_reservation(&release, &released);
+  EXPECT_EQ(released.result(), proto::ReleaseReservationResponse::RELEASED);
+
+  // The shorter request is retryable and succeeds once the pressure clears.
+  requests.mutable_reqs()->DeleteSubrange(/*start=*/0, /*num=*/2);
+  responses.Clear();
+  impl.decode_recv_new_requests(&requests, &responses);
+  ASSERT_EQ(responses.resps_size(), 1);
+  EXPECT_EQ(responses.resps(0).status_code(), 200);
+  release.set_req_id("temporarily-blocked");
+  release.set_reservation_id("temporarily-blocked");
+  impl.release_reservation(&release, &released);
+  EXPECT_EQ(released.result(), proto::ReleaseReservationResponse::RELEASED);
+}
 
 TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
   // 422 (kDecodeConstraintRejectedStatusCode) makes the prefill scheduler

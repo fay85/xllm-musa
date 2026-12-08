@@ -1740,16 +1740,9 @@ TEST(DisaggPDSchedulerTest, ReportsPrefillAndDecodeCachedTokensSeparately) {
   }
 }
 
-TEST(DisaggPDSchedulerTest, DecodePromptCapacityBoundary) {
-  EXPECT_FALSE(exceeds_decode_capacity(
-      /*num_prompt_tokens=*/6, /*block_size=*/2, /*num_blocks=*/4));
-  EXPECT_TRUE(exceeds_decode_capacity(
-      /*num_prompt_tokens=*/7, /*block_size=*/2, /*num_blocks=*/4));
-}
-
 TEST(DisaggPDSchedulerTest, PermanentConstraintRejectionDoesNotRetry) {
   EXPECT_FALSE(is_permanent_rejection(/*status_code=*/404));
-  EXPECT_TRUE(is_permanent_rejection(kDecodeAddNewPromptTooLongStatusCode));
+  EXPECT_TRUE(is_permanent_rejection(/*status_code=*/413));
   EXPECT_TRUE(is_permanent_rejection(kDecodeConstraintRejectedStatusCode));
   EXPECT_FALSE(is_permanent_rejection(/*status_code=*/500));
 }
@@ -1956,13 +1949,12 @@ TEST(DisaggPDSchedulerTest, TemporaryDecodeBlockPressureIsNotPermanent) {
   FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
   TestDisaggPDScheduler scheduler(&engine, make_options());
   BlockManagerPool* block_manager = engine.block_manager_pool();
-  std::shared_ptr<Request> holder = make_request({1, 2, 3, 4, 5, 6});
+  std::shared_ptr<Request> holder = make_request({1, 2, 3, 4});
   ASSERT_TRUE(block_manager->try_allocate(holder->sequences()[0].get()));
-  std::shared_ptr<Request> request = make_request({7, 8});
-  Sequence* sequence = request->sequences()[0].get();
-
-  EXPECT_EQ(scheduler.try_admit(request), DecodeAdmissionResult::REJECTED);
-  EXPECT_FALSE(scheduler.exceeds_decode_capacity(sequence));
+  // Two out of three usable blocks are occupied: below the watermark, but
+  // not enough free blocks for another two-block prompt.
+  std::shared_ptr<Request> request = make_request({5, 6, 7, 8});
+  EXPECT_EQ(scheduler.try_admit(request), DecodeAdmissionResult::RETRY_LATER);
 
   block_manager->deallocate(holder.get());
 }
@@ -1972,12 +1964,51 @@ TEST(DisaggPDSchedulerTest, OversizedDecodePromptIsPermanent) {
   TestDisaggPDScheduler scheduler(&engine, make_options());
   BlockManagerPool* block_manager = engine.block_manager_pool();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4, 5, 6, 7});
-  Sequence* sequence = request->sequences()[0].get();
-
   EXPECT_EQ(scheduler.try_admit(request), DecodeAdmissionResult::REJECTED);
-  EXPECT_TRUE(scheduler.exceeds_decode_capacity(sequence));
+  EXPECT_FALSE(request->sequences()[0]->has_any_blocks());
 
   block_manager->deallocate(request.get());
+}
+
+TEST(DisaggPDSchedulerTest, OversizedPromptSkipsStorePrefetch) {
+  class PrefetchProbe final : public BlockManagerPool {
+   public:
+    explicit PrefetchProbe(Options options)
+        : BlockManagerPool(std::move(options)) {}
+    void prefetch_from_storage(std::shared_ptr<Request> request,
+                               PrefetchDoneCallback done) override {
+      ++calls;
+      done(std::move(request));
+    }
+    size_t calls = 0;
+  };
+  BlockManagerPool::Options cache_options;
+  cache_options.num_blocks(4).enable_disagg_pd(true).enable_kvcache_store(true);
+  cache_options.kv_block_size(2).dp_size(2);
+  for (const auto role : {InstanceRole::PREFILL, InstanceRole::MIX}) {
+    FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
+    auto pool = std::make_unique<PrefetchProbe>(cache_options);
+    const auto& probe = *pool;
+    engine.replace_block_manager(std::move(pool));
+    auto options = make_options();
+    options.instance_role(role)
+        .enable_disagg_pd(role == InstanceRole::PREFILL)
+        .dp_size(2);
+    ContinuousScheduler scheduler(&engine, options);
+    auto request = make_request({1, 2, 3, 4, 5, 6, 7});
+    auto result = std::make_shared<std::promise<FailureReason>>();
+    auto future = result->get_future();
+    request->state().output_func = [result](const RequestOutput& output) {
+      result->set_value(output.status.value().reason());
+      return true;
+    };
+    ASSERT_TRUE(scheduler.add_request(request));
+    EXPECT_EQ(probe.calls, 0u);
+    EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(future.get(), FailureReason::PROMPT_TOO_LONG);
+  }
 }
 
 TEST(DisaggPDSchedulerTest, PermanentDecodeRejectionIsPublicContextError) {

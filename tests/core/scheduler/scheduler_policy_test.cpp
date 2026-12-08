@@ -1162,8 +1162,12 @@ void update_requests(std::vector<std::shared_ptr<Request>> requests) {
 // Three independent prefill requests, according to the configs,
 // verify how many tokens are processed in one scheduling.
 TEST(SchedulerPolicyTest, AddNewRequestBase) {
+  // Mixed batching can reuse spare budget beyond the first prefill chunk.
+  ScopedConfigValue<bool> mix_batch_guard(
+      SchedulerConfig::get_instance().enable_mix_batch(), false);
   std::vector<int32_t> prompt_len{10, 1024, 2048};
-  std::vector<int32_t> num_blocks{16, 128, 128};
+  // The last prompt needs 128 usable blocks, in addition to block 0.
+  std::vector<int32_t> num_blocks{16, 128, 129};
   std::vector<int32_t> block_size{16, 16, 16};
   std::vector<int32_t> validate_allowed_max_tokens{10, 1024, 1024};
   for (size_t idx = 0; idx < prompt_len.size(); ++idx) {
@@ -1184,13 +1188,10 @@ TEST(SchedulerPolicyTest, AddNewRequestBase) {
     }
 
     auto batch = scheduler->prepare();
-    EXPECT_TRUE(batch.size() == 1);
-    const std::vector<uint32_t>& allowed_max_tokens =
-        batch[0].get_allowed_max_tokens();
-    for (size_t i = 0; i < batch[0].size(); ++i) {
-      auto seq = batch[0][i];
-      EXPECT_TRUE(allowed_max_tokens[i] == validate_allowed_max_tokens[idx]);
-    }
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_EQ(batch[0].size(), 1u);
+    EXPECT_EQ(batch[0].get_allowed_max_tokens().front(),
+              validate_allowed_max_tokens[idx]);
   }
 }
 
@@ -3200,9 +3201,9 @@ TEST(SchedulerPolicyTest, ResourceNotEnough) {
             engine.get(), opt);
     EXPECT_TRUE(scheduler != nullptr);
 
-    // request prompt len: 1000
-    auto requests = generate_request(
-        {1, 1000}, {1, 100}, std::nullopt, std::nullopt, 10000);
+    // Both prompts fit alone; the first request occupies the only KV block.
+    auto requests =
+        generate_request({1, 8}, {1, 100}, std::nullopt, std::nullopt, 10000);
     scheduler->add_request(requests[0]);
     scheduler->add_request(requests[1]);
 
