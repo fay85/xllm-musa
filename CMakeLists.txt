@@ -683,10 +683,13 @@ if(USE_MUSA)
       ${_TORCH_MUSA_ROOT}/share/torch_musa_codegen
       ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include
       ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include/torch/csrc/api/include
-      ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include/torch/csrc/musa
       $ENV{PYTHON_INCLUDE_PATH}
       $ENV{PYTORCH_INSTALL_PATH}/include
       $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
+  )
+  # Keep TorchMUSA private headers behind dependency include directories.
+  add_compile_options(
+    "SHELL:-idirafter ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include/torch/csrc/musa"
   )
 
   link_directories(
