@@ -455,7 +455,7 @@ class DeepseekV41DecodeGraph final {
       }
       auto captured_graph = std::make_unique<MusaGraphHandle>();
       captured_graph->capture_begin(pool_.value(),
-                                    musaStreamCaptureModeRelaxed);
+                                    musaStreamCaptureModeThreadLocal);
       torch::Tensor captured_output = forward(entry.input, capacity);
       captured_graph->capture_end();
       capture_stream.synchronize();
@@ -517,7 +517,7 @@ class DeepseekV41DecodeGraph final {
       }
       auto captured_graph = std::make_unique<MusaGraphHandle>();
       captured_graph->capture_begin(pool_.value(),
-                                    musaStreamCaptureModeRelaxed);
+                                    musaStreamCaptureModeThreadLocal);
       auto [captured_output, captured_greedy] = forward(entry.input, capacity);
       captured_graph->capture_end();
       capture_stream.synchronize();

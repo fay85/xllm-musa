@@ -987,7 +987,7 @@ class DeepseekV41Decoder final {
       // Capture single-op/subblock graph to remove ALL host launch gaps!
       auto g = std::make_unique<MusaGraphHandle>();
       g->capture_begin(at::musa::graph_pool_handle(),
-                       musaStreamCaptureModeRelaxed);
+                       musaStreamCaptureModeThreadLocal);
       fn();
       g->capture_end();
       finalize_musa_custom_allreduce_graphs();
@@ -1135,7 +1135,7 @@ class DeepseekV41Decoder final {
       musaEventCreate(&ev1);
       auto g = std::make_unique<MusaGraphHandle>();
       g->capture_begin(at::musa::graph_pool_handle(),
-                       musaStreamCaptureModeRelaxed);
+                       musaStreamCaptureModeThreadLocal);
       constexpr int kInGraphIters = 12;
       if (w8_xray) {
         for (int i = 0; i < kInGraphIters; ++i) fn();
@@ -1765,7 +1765,7 @@ class DeepseekV41Decoder final {
     if (it == pools.end()) {
       it = pools.emplace(device_index, at::musa::graph_pool_handle()).first;
     }
-    tail_graph_->capture_begin(it->second, musaStreamCaptureModeRelaxed);
+    tail_graph_->capture_begin(it->second, musaStreamCaptureModeThreadLocal);
     tail_outputs_ = finish_eager(tail_inputs_[0],
                                  tail_inputs_[1],
                                  tail_inputs_[2],

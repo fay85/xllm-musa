@@ -51,7 +51,7 @@ void GlobalCaptureInstance::begin_capture(const MusaMempoolId& pool,
   current_graph_ = std::make_unique<MusaGraphSegment>();
   try {
     current_graph_->capture_begin(
-        pool, musaStreamCaptureModeRelaxed, owns_user_pool_ref_);
+        pool, musaStreamCaptureModeThreadLocal, owns_user_pool_ref_);
   } catch (...) {
     abort_capture();
     throw;
@@ -137,7 +137,7 @@ void GlobalCaptureInstance::temporarily_begin_graph_locked() {
   current_graph_ = std::make_unique<MusaGraphSegment>();
   try {
     current_graph_->capture_begin(
-        graph_pool_, musaStreamCaptureModeRelaxed, owns_user_pool_ref_);
+        graph_pool_, musaStreamCaptureModeThreadLocal, owns_user_pool_ref_);
   } catch (...) {
     abort_capture();
     throw;

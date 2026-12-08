@@ -249,7 +249,7 @@ class DeepseekV41DraftGraph final {
       }
       auto captured_graph = std::make_unique<MusaGraphHandle>();
       captured_graph->capture_begin(pool_.value(),
-                                    musaStreamCaptureModeRelaxed);
+                                    musaStreamCaptureModeThreadLocal);
       torch::Tensor captured_output = forward(entry.input);
       captured_graph->capture_end();
       capture_stream.synchronize();
