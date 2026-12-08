@@ -105,7 +105,7 @@ class DeepseekV41Indexer final {
     static const int64_t w9v_idx_qb_max_m =
         util::get_int_env("XLLM_DSV41_W9V_IDX_QB_MAX_M", 0);
     const torch::Tensor query =
-        (skip_qdq_decode && qr.size(0) <= 128
+        (skip_qdq_decode && qr.size(0) <= 256
              ? ((w9v_idx_qb_max_m > 0 && idx_qb_i8_.defined() &&
                  qr.size(0) <= w9v_idx_qb_max_m && qr.scalar_type() == torch::kBFloat16)
                     ? kernel::musa::v13_w9v_w8a16_idx_qb(qr, idx_qb_i8_, idx_qb_i8_scale_)

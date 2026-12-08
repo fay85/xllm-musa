@@ -6475,7 +6475,7 @@ __global__ void __launch_bounds__(288) w5r_engram_hash_small_kernel(
 }
 
 struct W6rStarts8 {
-  int64_t s[16];
+  int64_t s[64];
 };
 
 template <typename IdT, typename PosT, typename TblT>
@@ -6746,7 +6746,7 @@ std::pair<torch::Tensor, torch::Tensor> v13_w6r_engram_hash_batched_local_i32(
     int64_t l_heads,
     const std::optional<torch::Tensor>& lookback_ids) {
   CHECK_GT(num_reqs, 0);
-  CHECK_LE(num_reqs, 16);
+  CHECK_LE(num_reqs, 64);
   CHECK_GT(per_req_q, 0);
   CHECK_LE(per_req_q, 32);
   const int64_t total_n = num_reqs * per_req_q;

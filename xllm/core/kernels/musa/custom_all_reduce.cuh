@@ -9053,9 +9053,10 @@ class CustomAllreduce {
         const char* e = std::getenv("XLLM_DSV41_W9Z_AR_1PASS_M96_128T");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
       }();
-      if (w9z_ar_m96_128t && M > 60 && M <= 128 &&
+      if (w9z_ar_m96_128t && M > 60 && M <= 256 &&
           row_1pass_need <= (slot_stride_bytes >> 1)) {
-        w9l_fused_push2s_1pass_mhc_kernel<128><<<static_cast<uint32_t>(M), 128, 0, stream>>>(
+        const int g128 = std::min(M, 120);
+        w9l_fused_push2s_1pass_mhc_kernel<128><<<static_cast<uint32_t>(g128), 128, 0, stream>>>(
             ptrs, sg_, self_sg_, raw_input, opt_addend, residual, h_post, h_comb, h_pre,
             res1_out, norm_out, norm_w, rank_, M, do_norm_i, eps,
             base_slot_bytes, slot_stride_bytes, slot_id);
@@ -9949,9 +9950,10 @@ class CustomAllreduce {
         const char* e = std::getenv("XLLM_DSV41_W9Z_AR_1PASS_M96_128T");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
       }();
-      if (w9z_w4_ar_m96_128t && M > 60 && M <= 128 &&
+      if (w9z_w4_ar_m96_128t && M > 60 && M <= 256 &&
           row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
-        w9l_fused_push2s_1pass_w4a8_combine_mhc_kernel<128><<<static_cast<uint32_t>(M), 128, 0, stream>>>(
+        const int g128_w4 = std::min(M, 120);
+        w9l_fused_push2s_1pass_w4a8_combine_mhc_kernel<128><<<static_cast<uint32_t>(g128_w4), 128, 0, stream>>>(
             ptrs, sg_, self_sg_, expert_output, expert_ids, route_rows, route_weights,
             opt_addend, residual, h_post, h_comb, h_pre, res1_out, norm_out, norm_w,
             rank_, M, topk, first_expert, capacity, do_norm_i, eps,

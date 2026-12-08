@@ -327,7 +327,7 @@ class DeepseekV41HyperConnection final {
     static const bool fast_post =
         util::get_bool_env("XLLM_DSV41_DECODE_MHC_FAST_FUSE", true) &&
         util::get_bool_env("XLLM_DSV41_MHC_FUSE_POST", true);
-    if (fast_post && residual.size(0) > 0 && residual.size(0) <= 128 &&
+    if (fast_post && residual.size(0) > 0 && residual.size(0) <= 256 &&
         (residual.size(2) % 8) == 0) {
       return kernel::musa::v13_mhc_post_fast(value, residual, post, comb);
     }

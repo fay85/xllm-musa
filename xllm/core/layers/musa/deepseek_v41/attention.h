@@ -1824,7 +1824,7 @@ class DeepseekV41Attention final {
           if (w6j_bf16_f32_comp && compressor_kv_gate_bf16_.defined() &&
               hidden.scalar_type() == torch::kBFloat16 &&
               // W8A_ATTN_HIDDEN_128
-              hidden.size(0) > 0 && hidden.size(0) <= 128) {
+              hidden.size(0) > 0 && hidden.size(0) <= 256) {
             {
               kernel::musa::TvmffiStreamGuard stream_guard(hidden.device());
               pre_comp_fused = kernel::musa::deepseek_v4_gate_bf16_fp32(
@@ -3394,7 +3394,7 @@ class DeepseekV41Attention final {
         util::get_bool_env("XLLM_DSV41_W5T_DRAFT_FAST_ATTN", false);
     const bool use_fast_draft_proj =
         w5t_draft_fast_attn && projection_.tp8_decode_ready() &&
-        config_.heads == 8 && hidden.size(0) <= 128;
+        config_.heads == 8 && hidden.size(0) <= 256;
     torch::Tensor query;
     torch::Tensor current_kv;
     torch::Tensor ignored_qr;

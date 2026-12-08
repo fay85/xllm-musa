@@ -417,9 +417,9 @@ for rank in 0 1 2 3 4 5 6 7; do
     --kv_cache_dtype=auto \
     --enable_prefix_cache=false \
     --enable_in_batch_prefix_cache=false \
-    --max_tokens_per_batch=32768 \
+    --max_tokens_per_batch="${DECODE_MAX_TOKENS:-32768}" \
     --max_seqs_per_batch="${DECODE_MAX_SEQS:-16}" \
-    --max_concurrent_requests=32 \
+    --max_concurrent_requests="${DECODE_MAX_CONC:-128}" \
     --num_request_handling_threads=8 \
     --num_response_handling_threads=8 \
     --max_tokens_per_chunk_for_prefill=512 \

@@ -76,7 +76,7 @@ class DeepseekV41EngramInjection final {
           util::get_bool_env("XLLM_DSV41_DECODE_BF16_SKIP_QDQ", false);
       torch::Tensor kv;
       static const int64_t w7a_max_m_eg =
-          util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24;
+          util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 256 : 24;
       if (w6r_engram_kshard && wkv_k_fp8_.defined() && wkv_k_scale_.defined() &&
           tp_group_ != nullptr && tp_group_->world_size() == 8 &&
           rows > 0 && rows <= w7a_max_m_eg &&

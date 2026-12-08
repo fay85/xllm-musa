@@ -262,7 +262,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         char* end2 = nullptr;
         int64_t k = std::strtoll(end1 + 1, &end2, 10);
         if (end2 == end1 + 1) break;
-        if (b >= 1 && b <= 16 && k >= 1 && k <= 12 && b * k <= 128) {
+        static const int64_t w10_max_m_ds = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
+        if (b >= 1 && b <= 64 && k >= 1 && k <= 12 && b * k <= w10_max_m_ds) {
           pairs.emplace_back(b, k);
         }
         p = end2;
@@ -270,7 +271,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     if (pairs.empty()) {
       for (int64_t b : buckets) {
-        if (b >= 1 && b <= 16 && b * per_req_q <= 128) {
+        static const int64_t w10_max_m_dd = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
+        if (b >= 1 && b <= 64 && b * per_req_q <= w10_max_m_dd) {
           pairs.emplace_back(b, per_req_q);
         }
       }
@@ -504,7 +506,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     } else if (static_draft_ &&
                util::get_bool_env("XLLM_DSV41_DP1_GRAPH_BUCKET_PAD", true) &&
                // W8A_DSPARK_PAD_Q8
-               requests >= 2 && requests <= 16 && per_req_q >= 1 &&
+               requests >= 2 && requests <= 64 && per_req_q >= 1 &&
                per_req_q <= 16) {  // W8X2_Q16_DSP
       // Snap DP1 draft batch size up to {2, 4, 8, 12, 16} onto reserved
       // block 0 to match DecodeGraph buckets and avoid lazy capture storms.
@@ -545,7 +547,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           target_b = requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
         }
       }
-      if (target_b > requests && target_b * per_req_q <= 128) {
+      static const int64_t w10_max_m_dp = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
+      if (target_b > requests && target_b * per_req_q <= w10_max_m_dp) {
         const int64_t pad_b = target_b - requests;
         const int64_t pad_toks = pad_b * per_req_q;
         active_tokens = torch::cat(

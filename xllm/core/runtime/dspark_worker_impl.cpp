@@ -331,7 +331,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           static const int32_t kb4 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B4"); return (e && e[0]) ? std::atoi(e) : 0; }();
           static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
           static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
-          int32_t v = (b <= 1) ? kb1 : ((b <= 2) ? kb2 : ((b <= 4) ? kb4 : ((b <= 8) ? kb8 : kb16)));
+          static const int32_t kb20 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B20"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          static const int32_t kb32 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B32"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          static const int32_t kb64 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B64"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          int32_t v = (b <= 1) ? kb1 : ((b <= 2) ? kb2 : ((b <= 4) ? kb4 : ((b <= 8) ? kb8 : ((b <= 16) ? kb16 : ((b <= 20) ? kb20 : ((b <= 32) ? kb32 : kb64))))));
           return (v >= 1 && v <= 12) ? v : def_k;
         };
         const int32_t w9_eff_k = w9_1pass_k_for_b(bsz_s, k_spec_s);
@@ -353,9 +356,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             !want_conf && input.json_object_states.empty() &&
             k_spec_s == 5 && w8w_chained_k_w > 5 && w8w_chained_k_w <= 10 &&
             bsz_s >= w9q_chained_min_b_w && bsz_s <= w8w_chained_max_b_w;
+        static const int32_t w10_max_m_w1 = []() { const char* e = std::getenv("XLLM_DSV41_W10_MAX_M"); return (e && e[0]) ? std::atoi(e) : 128; }();
         const bool can_w8r_tree =
             w8o_tree_2b_worker && !can_w8w_chained && !want_conf && input.json_object_states.empty() &&
-            w9_eff_k == 5 && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16;
+            w9_eff_k == 5 && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 40 && (bsz_s * 6 <= w10_max_m_w1);
         // W8X_WORKER_K3_AND_SUF_K9
         static const int32_t w8x_k3_min_b_w = []() {
           const char* e = std::getenv("XLLM_DSV41_W8X_K3_MIN_B");
@@ -420,7 +424,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
         }();
         const int32_t base_k = (can_w8r_tree && bsz_s >= w8r_q8_min_b && bsz_s <= w8r_q8_max_b)
                                    ? 7
-                                   : k_spec_s;
+                                   : w9_eff_k;
         const bool will_skip_base =
             local_suffix_skip_draft_ && !want_conf && rows_full_hit == bsz_s &&
             (base_k <= k_spec_s || min_row_avail >= base_k);
@@ -662,7 +666,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
         static const int32_t kb4 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B4"); return (e && e[0]) ? std::atoi(e) : 0; }();
         static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
         static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
-        int32_t v = (b <= 1) ? kb1 : ((b <= 2) ? kb2 : ((b <= 4) ? kb4 : ((b <= 8) ? kb8 : kb16)));
+        static const int32_t kb20 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B20"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        static const int32_t kb32 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B32"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        static const int32_t kb64 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B64"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        int32_t v = (b <= 1) ? kb1 : ((b <= 2) ? kb2 : ((b <= 4) ? kb4 : ((b <= 8) ? kb8 : ((b <= 16) ? kb16 : ((b <= 20) ? kb20 : ((b <= 32) ? kb32 : kb64))))));
         return (v >= 1 && v <= 12) ? v : def_k;
       };
       const int32_t w9_eff_k_fb = w9_1pass_k_fb(bsz_s, k_spec_s);
@@ -681,10 +688,11 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
       const bool can_w8w_chained_fb =
           w8w_chained_k_fb_chk > 5 && w8w_chained_k_fb_chk <= 10 &&
           bsz_s >= w9q_chained_min_b_fb_chk && bsz_s <= w8w_chained_max_b_fb_chk;
+      static const int32_t w10_max_m_w2 = []() { const char* e = std::getenv("XLLM_DSV41_W10_MAX_M"); return (e && e[0]) ? std::atoi(e) : 128; }();
       if (w8o_tree_2b_worker && !can_w8w_chained_fb && w9_eff_k_fb == 5 &&
           !input.input_params.meta.is_graph_warmup &&
           input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
-          input.json_object_states.empty() && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16) {
+          input.json_object_states.empty() && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 40 && (bsz_s * 6 <= w10_max_m_w2)) {
         static const bool w9r_tree3b_q10_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W9R_TREE3B_Q10");
           return e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -841,10 +849,13 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
   static const int32_t kb4 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B4"); return (e && e[0]) ? std::atoi(e) : 0; }();
   static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
   static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
-  int32_t raw_k = (bsz <= 1) ? kb1 : ((bsz <= 2) ? kb2 : ((bsz <= 4) ? kb4 : ((bsz <= 8) ? kb8 : kb16)));
+  static const int32_t kb20 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B20"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  static const int32_t kb32 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B32"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  static const int32_t kb64 = []() { const char* e = std::getenv("XLLM_DSV41_W10_K_B64"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  int32_t raw_k = (bsz <= 1) ? kb1 : ((bsz <= 2) ? kb2 : ((bsz <= 4) ? kb4 : ((bsz <= 8) ? kb8 : ((bsz <= 16) ? kb16 : ((bsz <= 20) ? kb20 : ((bsz <= 32) ? kb32 : kb64))))));
   const int32_t eff_k =
       (!input.input_params.meta.is_graph_warmup && input.sampling_params.all_greedy_sample &&
-       raw_k >= 1 && raw_k <= 12 && bsz * (raw_k + 1) <= 128)
+       raw_k >= 1 && raw_k <= 12 && bsz * (raw_k + 1) <= ([]() { const char* e = std::getenv("XLLM_DSV41_W10_MAX_M"); return (e && e[0]) ? std::atoi(e) : 128; }()))
           ? raw_k
           : def_k;
   ForwardInput query_input;

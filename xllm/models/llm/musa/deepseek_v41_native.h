@@ -539,7 +539,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       const int64_t table_cols =
           std::max<int64_t>(1, (cap + swa_block_size - 1) / swa_block_size);
       for (int64_t b : buckets) {
-        if (b < 1 || b > 16 || b * per_req_q > 128) {
+        static const int64_t w10_max_m_p1 = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
+        if (b < 1 || b > 64 || b * per_req_q > w10_max_m_p1) {
           continue;
         }
         if (b > 1 && !batched_decode_) {
@@ -604,7 +605,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           if (end2 == end1 + 1) break;
           p = end2;
           const int64_t qv = k + 1;
-          if (b < 1 || b > 16 || qv < 2 || qv > 13 || b * qv > 128) continue;
+          static const int64_t w10_max_m_sp = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
+          if (b < 1 || b > 64 || qv < 2 || qv > 13 || b * qv > w10_max_m_sp) continue;
           if (b > 1 && !batched_decode_) continue;
           if (qv == per_req_q) continue;
           ModelInputParams params;
@@ -749,7 +751,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       if (per_req_q == 6 && !q4_buckets.empty()) {
         const int64_t q4 = 4;
         for (int64_t b : q4_buckets) {
-          if (b < 1 || b > 16 || b * q4 > 128) continue;
+          static const int64_t w10_max_m_q4 = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
+          if (b < 1 || b > 64 || b * q4 > w10_max_m_q4) continue;
           if (b > 1 && !batched_decode_) continue;
           ModelInputParams params;
           params.execution_batch.num_reqs = static_cast<int32_t>(b);
@@ -1090,7 +1093,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     } else if (decode_graph_ &&
                !(params.embedding.input_embedding.defined() &&
                  params.embedding.input_embedding.numel() > 0) &&
-               requests >= 2 && requests <= 32 &&
+               requests >= 2 && requests <= 64 &&
                (per_req_q == 1 || (params.is_spec_verify && per_req_q <= 16)) &&  // W8N_NATIVE_Q16_1
                decode_graph_->supports_length(active_context_length) &&
                // W7I_3_NO_PAD_OVER_DYN_CAP: Never pad dummy reqs when eager fallback will trigger (>32K).
@@ -1109,7 +1112,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       if (util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true)) {
         target_b = 1;
         while (target_b < requests) target_b <<= 1;
-      } else if (requests <= 16) {
+      } else if (requests <= 64) {
         static const bool w7a_hybrid =
             util::get_bool_env("XLLM_DSV41_W7A_HYBRID_BUCKET_PAD", false);
         if (w7a_hybrid) {
@@ -1283,9 +1286,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             util::get_bool_env("XLLM_DSV41_W6R_BATCHED_ENGRAM_HASH", false);
         bool did_w6r_batched_hash = false;
         static const int64_t w7a_eg_max_reqs =
-            util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 16 : 8;
+            util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 64 : 8;
         static const int64_t w7a_eg_max_toks =
-            util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24;
+            util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 256 : 24;
         if (w6r_batched_engram_hash && dp_size() == 1 &&
             active_reqs == requests && requests >= 2 && requests <= w7a_eg_max_reqs &&
             per_req_q > 0 && per_req_q <= 16 &&
@@ -1298,7 +1301,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               engram_tables_[l1_chk]->is_cpu_offload_aot() &&
               engram_tables_[l0_chk]->head_start() == engram_tables_[l1_chk]->head_start() &&
               engram_tables_[l0_chk]->local_heads() == engram_tables_[l1_chk]->local_heads()) {
-            int64_t starts_arr[16] = {0};
+            int64_t starts_arr[64] = {0};
             for (int64_t row = 0; row < requests; ++row) {
               starts_arr[row] = context_lengths[row] - per_req_q;
             }
@@ -1502,9 +1505,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           // Custom IPC AllGather during decode (q <= 128)!
           static const bool batch_decode_engram =
               util::get_bool_env("XLLM_DSV41_BATCH_DECODE_ENGRAM", true);
+          static const int64_t w10_max_m_eg = util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
           bool can_batch = batch_decode_engram &&
                            args_.engram_layer_ids().size() == 2 &&
-                           hashes.size(0) <= 128;
+                           hashes.size(0) <= w10_max_m_eg;
           int64_t h_start = -1, l_heads = -1;
           ProcessGroup* eg = nullptr;
           if (can_batch) {
@@ -1533,7 +1537,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             static const bool cpu_lut_engram =
                 util::get_bool_env("XLLM_DSV41_ENGRAM_CPU_LUT_DEQUANT", true);
             static const int64_t w7a_lut_max_q =
-                util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24;
+                util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false)
+                    ? util::get_int_env("XLLM_DSV41_W10_MAX_M", 128)
+                    : 24;
             if (cpu_lut_engram && q_rows > 0 && q_rows <= w7a_lut_max_q) {
               const int64_t dim = engram_tables_[l0]->dim();
               const int64_t local_cols = l_heads * dim;
@@ -1886,7 +1892,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             input, dp_any_needs_capture, run_fn);
       } else if (w5q_graph_greedy && target_greedy_head && full_decode_graph_ &&
                  dp_size() == 1 && !owner_attention_ &&
-                 active_tokens.numel() > 0 && active_tokens.numel() <= 128) {
+                 active_tokens.numel() > 0 && active_tokens.numel() <= util::get_int_env("XLLM_DSV41_W10_MAX_M", 128)) {
         auto run_greedy_fn = [this, &run_fn](
                                  const layer::DeepseekV41DecodeInputs& value,
                                  int64_t capacity) {
