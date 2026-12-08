@@ -25,8 +25,11 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_server.h"
+#include "core/distributed_runtime/spawned_worker_shutdown.h"
 #include "core/util/python_runtime.h"
 
 namespace {
@@ -225,6 +228,173 @@ observe_terminal_exit(fixture, verify)
       },
       ::testing::ExitedWithCode(0),
       "manager and tracker reaped");
+}
+
+TEST(PythonSubprocessLifecycleDeathTest,
+     ReapsChildExitingAsynchronouslyAfterFinalizer) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+      {
+        py::dict scope = terminal_fixture_scope();
+        py::exec(R"(
+from multiprocessing.util import Finalize
+
+def fixture(connection: Connection) -> None:
+    ready = context.Event()
+    release = context.Event()
+    daemon_ready = context.Event()
+    daemon_hold = context.Event()
+
+    def delayed_exit() -> None:
+        ready.set()
+        release.wait()
+        time.sleep(0.15)
+
+    def daemon_wait() -> None:
+        daemon_ready.set()
+        daemon_hold.wait()
+
+    helper = context.Process(target=delayed_exit, daemon=False)
+    helper.start()
+    daemon_helper = context.Process(target=daemon_wait, daemon=True)
+    daemon_helper.start()
+    assert ready.wait(5) and daemon_ready.wait(5)
+    Finalize(None, release.set, exitpriority=100)
+    connection.send((helper.pid, daemon_helper.pid))
+    connection.close()
+    terminal_exit(0)
+
+def verify(exit_code: int, pids: tuple[int, ...]) -> None:
+    assert exit_code == 0, exit_code
+    for pid in pids:
+        assert_reaped_by_owner(pid)
+    os.write(2, b'asynchronous child reaped\n')
+
+observe_terminal_exit(fixture, verify)
+)",
+                 scope);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0),
+      "asynchronous child reaped");
+}
+
+TEST(PythonSubprocessLifecycleDeathTest,
+     SignalsSiblingWorkersBeforeWaitingAndReapsStuckWorkers) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(
+      {
+        py::dict scope = terminal_fixture_scope();
+        scope["stop_workers"] =
+            py::cpp_function([](const py::tuple& pids,
+                                bool arm_deadline,
+                                bool use_default_timeout,
+                                int32_t shorten_alarm_seconds) {
+              std::vector<pid_t> children;
+              children.reserve(pids.size());
+              for (const auto& pid : pids) {
+                children.emplace_back(pid.cast<pid_t>());
+              }
+              if (arm_deadline) {
+                arm_shutdown_deadline();
+                if (shorten_alarm_seconds > 0 &&
+                    ::alarm(static_cast<unsigned int>(shorten_alarm_seconds)) ==
+                        0) {
+                  std::_Exit(2);
+                }
+              }
+              py::gil_scoped_release release;
+              const bool clean = [&]() {
+                if (use_default_timeout) {
+                  return SpawnedWorkerShutdown(std::move(children)).wait();
+                }
+                return SpawnedWorkerShutdown(
+                           std::move(children),
+                           /*timeout=*/std::chrono::milliseconds(2500))
+                    .wait();
+              }();
+              if (!clean) {
+                record_terminal_shutdown_failure();
+              }
+            });
+        py::exec(R"(
+def run_workers(
+    connection: Connection,
+    stall: bool,
+    arm_deadline: bool,
+    use_default_timeout: bool,
+    shorten_alarm_seconds: int,
+) -> None:
+    first_ready = context.Event()
+    second_ready = context.Event()
+    second_signaled = context.Event()
+    unblock = context.Event()
+
+    def wait_for_term(ready) -> None:
+        signals = {signal.SIGTERM}
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        ready.set()
+        assert signal.sigwait(signals) == signal.SIGTERM
+
+    def first_worker() -> None:
+        wait_for_term(first_ready)
+        assert second_signaled.wait(5)
+        if stall:
+            unblock.wait()
+
+    def second_worker() -> None:
+        wait_for_term(second_ready)
+        second_signaled.set()
+
+    def spawn_worker(target: Callable[[], None]) -> int:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                target()
+            except BaseException:
+                os._exit(2)
+            os._exit(0)
+        return pid
+
+    pids = (spawn_worker(first_worker), spawn_worker(second_worker))
+    assert first_ready.wait(5) and second_ready.wait(5)
+    connection.send(pids)
+    connection.close()
+    stop_workers(pids, arm_deadline, use_default_timeout, shorten_alarm_seconds)
+    assert second_signaled.is_set()
+    terminal_exit(0)
+
+def verify_workers(exit_code: int, pids: tuple[int, ...], expected: int) -> None:
+    assert exit_code == expected, exit_code
+    for pid in pids:
+        assert_reaped_by_owner(pid)
+
+for stalled, arm_deadline, use_default_timeout, shorten_alarm_seconds in (
+    (False, True, False, 0),
+    (True, True, True, 9),
+    (True, False, False, 0),
+):
+    started = time.monotonic()
+    observe_terminal_exit(
+        lambda connection, s=stalled, a=arm_deadline, d=use_default_timeout, sec=shorten_alarm_seconds: run_workers(
+            connection, s, a, d, sec
+        ),
+        lambda exit_code, pids, exp=int(stalled): verify_workers(
+            exit_code, pids, exp
+        ),
+    )
+    if shorten_alarm_seconds > 0:
+        elapsed = time.monotonic() - started
+        assert elapsed < 4.5, (
+            f'expected post-worker reserve to bound stalled wait, took {elapsed:.2f}s'
+        )
+os.write(2, b'spawned workers reaped\n')
+)",
+                 scope);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0),
+      "spawned workers reaped");
 }
 
 TEST(PythonSubprocessLifecycleDeathTest,

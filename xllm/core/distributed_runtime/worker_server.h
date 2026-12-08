@@ -66,6 +66,7 @@ class WorkerServer {
   void stop();
 
  private:
+  friend class DistManager;
   DISALLOW_COPY_AND_ASSIGN(WorkerServer);
 
   void create_spawn_server(int32_t local_rank,
@@ -80,7 +81,7 @@ class WorkerServer {
       std::unique_ptr<ForwardSharedMemoryManager> input_shm_manager,
       std::unique_ptr<ForwardSharedMemoryManager> output_shm_manager);
 
-  void stop_spawn_worker();
+  pid_t take_spawned_worker_pid();
 
   bool sync_master_node(const std::string& master_node_addr,
                         proto::AddressInfo& addr_info,
@@ -95,8 +96,6 @@ class WorkerServer {
  private:
   std::unique_ptr<std::thread> worker_thread_;
 
-  // for offline inference spawn process worker.
-  bool use_spwan_worker_ = false;
   pid_t spawned_worker_pid_ = -1;
   std::atomic<bool> stopped_{false};
   std::string server_name_;

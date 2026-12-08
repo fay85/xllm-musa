@@ -22,12 +22,10 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
-#include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <torch/torch.h>
 #include <unistd.h>
 
@@ -60,7 +58,9 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/lora/lora_config.h"
 #include "core/platform/platform.h"
+#include "core/util/python_runtime.h"
 #include "distributed_runtime/collective_service.h"
+#include "distributed_runtime/spawned_worker_shutdown.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
@@ -350,8 +350,12 @@ void WorkerServer::stop() {
     worker_thread_->join();
   }
 
-  stop_spawn_worker();
-  use_spwan_worker_ = false;
+  if (const pid_t pid = take_spawned_worker_pid(); pid > 0) {
+    SpawnedWorkerShutdown shutdown({pid});
+    if (!shutdown.wait()) {
+      record_terminal_shutdown_failure();
+    }
+  }
 }
 
 void WorkerServer::create_spawn_server(int32_t local_rank,
@@ -541,7 +545,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
     LOG(ERROR) << "posix_spawnp failed: " << strerror(status);
     return;
   }
-  use_spwan_worker_ = true;
   spawned_worker_pid_ = pid;
   LOG(INFO) << "Spawn worker success, pid: " << spawned_worker_pid_;
   done.store(true);
@@ -691,27 +694,8 @@ bool WorkerServer::sync_master_node(const std::string& master_node_addr,
 
 WorkerServer::~WorkerServer() { stop(); }
 
-void WorkerServer::stop_spawn_worker() {
-  if (!use_spwan_worker_ || spawned_worker_pid_ <= 0) {
-    return;
-  }
-
-  if (kill(spawned_worker_pid_, SIGTERM) != 0 && errno != ESRCH) {
-    LOG(WARNING) << "Failed to send SIGTERM to spawn worker pid "
-                 << spawned_worker_pid_ << ", errno: " << errno;
-  }
-
-  int status = 0;
-  pid_t ret = waitpid(spawned_worker_pid_, &status, 0);
-  if (ret == spawned_worker_pid_) {
-    LOG(INFO) << "Spawn worker(pid=" << spawned_worker_pid_
-              << ") exited with status: " << status;
-  } else if (ret < 0 && errno != ECHILD) {
-    LOG(WARNING) << "waitpid failed for spawn worker pid "
-                 << spawned_worker_pid_ << ", errno: " << errno;
-  }
-
-  spawned_worker_pid_ = -1;
+pid_t WorkerServer::take_spawned_worker_pid() {
+  return std::exchange(spawned_worker_pid_, -1);
 }
 
 }  // namespace xllm

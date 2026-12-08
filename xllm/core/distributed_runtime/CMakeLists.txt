@@ -7,6 +7,18 @@ if(USE_NPU OR USE_CUDA OR USE_MUSA OR USE_MLU OR USE_DCU)
 endif()
 
 cc_library(
+  NAME
+    spawned_worker_shutdown
+  HDRS
+    spawned_worker_shutdown.h
+  SRCS
+    spawned_worker_shutdown.cpp
+  DEPS
+    :python_runtime
+    glog::glog
+)
+
+cc_library(
   NAME 
     distributed_runtime
   HDRS
@@ -73,6 +85,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:unified_dlog>
     :collective_service
     :hierarchy_cache_coordinator
+    :spawned_worker_shutdown
     :worker_prefetch_session
 )
 

@@ -9,6 +9,7 @@ cc_test(
     ${PROJECT_SOURCE_DIR}/xllm/core/distributed_runtime/spawn_worker_server/spawn_worker_server_signal.cpp
   DEPS
     :python_runtime
+    :spawned_worker_shutdown
     GTest::gtest_main
   LINKOPTS
     -Wl,--wrap=alarm

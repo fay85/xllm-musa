@@ -20,11 +20,15 @@ limitations under the License.
 #include <chrono>
 #include <limits>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "comm_channel.h"
 #include "common/health_check_manager.h"
 #include "core/framework/config/service_config.h"
+#include "core/util/python_runtime.h"
 #include "distributed_runtime/collective_service.h"
+#include "distributed_runtime/spawned_worker_shutdown.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/parallel_state/process_group.h"
@@ -56,6 +60,14 @@ DistManager::~DistManager() {
   // Stop health check
   HealthCheckManager::instance().stop_health_check_thread();
 
+  std::vector<pid_t> spawned_workers;
+  for (const auto& server : servers_) {
+    if (const pid_t pid = server->take_spawned_worker_pid(); pid > 0) {
+      spawned_workers.push_back(pid);
+    }
+  }
+  SpawnedWorkerShutdown spawned_shutdown(std::move(spawned_workers));
+
   XllmServer* collective_server =
       ServerRegistry::get_instance().get_server(server_name_);
   if (collective_server != nullptr) {
@@ -66,6 +78,9 @@ DistManager::~DistManager() {
 
   for (size_t i = 0; i < servers_.size(); ++i) {
     servers_[i]->stop();
+  }
+  if (!spawned_shutdown.wait()) {
+    record_terminal_shutdown_failure();
   }
 }
 
