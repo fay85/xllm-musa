@@ -23,13 +23,13 @@ limitations under the License.
 #include <string>
 #include <tuple>
 
+#include "core/layers/musa/pcp_context.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "kernels/musa/attention_runner.h"
 #include "kernels/musa/musa_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/cuda/flashinfer_workspace.h"
-#include "core/layers/musa/pcp_context.h"
 #include "layers/musa/flashinfer_planinfo.h"
 
 namespace xllm {
