@@ -266,3 +266,31 @@ docker rm -f xllm_vlm_wave9p4 && mthreads-gmi
 | `XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS` | `0` | Prefill 阶段保持 `RAGGED_MIN_ROWS=256` + `PREFILL_EP_DYNAMIC_BALANCE=1` 吞吐最优 |
 | `XLLM_DSV41_W8R_CONF_MARGIN` & `W8O_ALL_SUF_HYBRID_TREE` | `0.65` & `0` | 仅在 `p(a0) < 66%` 时舍弃 `a3/a4` 切换 Tree-2B，兼顾高确定性长连发与低确定性救援 |
 | `XLLM_DSV41_W9P_FAST_SMEM_SELECT` | `0` | 保持默认稳定 TopK 选择路径 |
+| `ENABLE_NUMA_PIN` | `1`（默认开启） | 启动脚本自动按 `mthreads-gmi topo -m` 或 `/sys/devices/system/node/node{0,1}/cpulist` 将 Rank 0–3 / 4–7 绑定至本地 NUMA 节点，消除跨 Socket 抖动（设 `=0` 可关闭对比） |
+| `XLLM_DSV41_MATE_WS_CACHE` | `1`（C++ 默认 `0`，启动脚本默认 `1`） | 按 `(device, musaStream, heads)` 分桶复用 MATE Sparse Attention 丢弃态写缓冲 `max_logits`/`lse`；双流安全且捕图期不新建持久张量 |
+| `XLLM_DSV41_INDEXER_PLAN_DECODE` | `1`（C++ 默认 `0`，启动脚本默认 `1`） | 跨 15 个 Full-Attention 层复用 Decode 阶段 `floor_divide(positions+1, ratio)` 及 `clamp/int32` 视图（完整保留 Wave 8O 树形投机 `dynamic_visible` 语义） |
+| `XLLM_W5_SWA_COLD_ADMIT` | `1`（C++ 默认 `0`，启动脚本默认 `1`） | 驱逐感知型 SWA 前缀缓存冷准入：`=1` 仅在发生真实驱逐（`total_evicted_blocks_ > 0`）后启用 15/16 冷端准入，避免冷启动掉点并显著提升高并发命中率；`=2` 为无条件冷准入 |
+
+---
+
+## 7. Wave 9P4+ 主机绑核、工作区复用与 SWA 抗扫描缓存优化（2026-12-08）
+
+在 `perf/dsv41-vlm-wave9-checkpoint-20261207` 分支上新增了 4 项零精度损耗（BIT0/QA 逐字一致）、均带独立环境变量开关的增量优化，详见专题消融报告 [`docs/DSV41_VLM_WAVE9P4_HOST_CACHE_NUMA_OPT_20261208.md`](./DSV41_VLM_WAVE9P4_HOST_CACHE_NUMA_OPT_20261208.md)：
+
+1. **8 卡自适应 NUMA 绑核（`ENABLE_NUMA_PIN=1`）**：在 `start_vlm_wave9p4.sh` 中按实机 GPU 拓扑自动绑定本地 NUMA CPU 列表，冷启动耗时由 `33s` 降至 `30s`。
+2. **双流安全 MATE Sparse Attention 工作区复用（`XLLM_DSV41_MATE_WS_CACHE=1`）**：消除 `max_logits` / `lse` 临时张量重复分配。
+3. **Decode 侧 Indexer 可见性计划缓存（`XLLM_DSV41_INDEXER_PLAN_DECODE=1`）**：消除 Decode 路径跨层重复 `floor_divide` / `clamp` / `cast` 算子发射。
+4. **驱逐感知型 SWA 前缀缓存冷准入（`XLLM_W5_SWA_COLD_ADMIT=1`）**：仅在 SWA 缓存进入真实驱逐压力区后开启 15/16 LRU 冷端准入，兼顾低并发零冷启动代价与高并发热点前缀保护。
+
+### 同机同二进制受控验证（`sj9`，Driver `5.3.0-server`，`cases_real.jsonl`，45s/档）
+
+- **测试二进制 SHA-256**：`3dfe5123d1f0dfb47a195556ed9181cf4dc8cfbdb231567cdf6de100707e948c`
+- **确定性 QA 门禁**：两组均 `QA_STRICT: OK=True DET=True REF=True MATH='391'`，图文输出逐字完全一致，`TOTAL_ERR=0`
+
+| 并发 | Control (`0,0,0,0`) TTFT / TPOT / RPS / Hit | Candidate (`1,1,1,1`) TTFT / TPOT / RPS / Hit | 相对变化（Candidate vs Control） |
+|---:|---:|---:|---|
+| **C=1** | `171.4 ms` / `9.5 ms` / `0.92` / `93.71%` | **`170.1 ms`** / **`8.4 ms`** / **`0.96`** / `93.70%` | **TPOT `-1.1 ms` (-11.6%)**，TTFT `-1.3 ms`，RPS **`+4.3%`** |
+| **C=2** | `182.7 ms` / `10.9 ms` / `1.54` / `94.21%` | **`165.2 ms`** / **`10.2 ms`** / **`1.65`** / **`94.74%`** | **TTFT `-17.5 ms` (-9.6%)**，**TPOT `-0.7 ms` (-6.4%)**，RPS **`+7.1%`**，Hit **`+0.53 pp`** |
+| **C=4** | `173.4 ms` / `14.1 ms` / `2.37` / `94.31%` | **`173.1 ms`** / `14.3 ms` / **`2.40`** / `94.28%` | TTFT `-0.3 ms`（P95 `302.1 → 296.0 ms`），RPS **`+1.3%`** |
+| **C=8** | `513.5 ms` / `18.4 ms` / `3.36` / `93.37%` | **`510.7 ms`** / **`18.3 ms`** / `3.26` / `93.09%` | TTFT `-2.8 ms`，TPOT `-0.1 ms` |
+| **C=16** | `1429.1 ms` / `20.4 ms` / `4.24` / `92.58%` | **`1317.1 ms`** / `20.9 ms` / **`4.32`** / **`93.37%`** | **TTFT `-112.0 ms` (-7.8%)**，P95 `-57.3 ms`，Hit **`+0.79 pp`**，RPS **`+1.9%`** |

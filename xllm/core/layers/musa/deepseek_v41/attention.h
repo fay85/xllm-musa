@@ -101,6 +101,19 @@ struct DeepseekV41AttentionCache {
   std::optional<torch::Tensor> compressor_score_state;
 };
 
+// Per-forward visibility-plan cache entry (XLLM_DSV41_INDEXER_PLAN_DECODE):
+// caches floor_divide(positions + 1, ratio) and its clamp(0, committed) int32
+// view keyed on positions tensor identity + ratio across full-attention layers.
+struct DeepseekV41PlanEntry {
+  const void* ptr = nullptr;
+  int64_t numel = 0;
+  int64_t dtype = -1;
+  int64_t ratio = 0;
+  torch::Tensor visible;
+  int64_t i32_committed = -1;
+  torch::Tensor visible_i32;
+};
+
 // Only the CausalLM forward owns this rolling cross-layer handoff. Construct
 // a new object for each forward, never retain candidate masks across requests.
 // Persistent caches are scheduler owned and are published as tensor handles.
@@ -141,6 +154,7 @@ struct DeepseekV41AttentionRuntime {
   torch::Tensor plan_visible;
   torch::Tensor plan_visible_i32;
   int64_t plan_i32_committed = -1;
+  std::vector<DeepseekV41PlanEntry> plan_cache;
 };
 
 // Complete native C1/eager attention, including Full/Reindex/Reuse/SWA,
@@ -1465,7 +1479,9 @@ class DeepseekV41Attention final {
       }
       if (indexer_ != nullptr) {
         const torch::Tensor local_vis =
-            torch::floor_divide(local_positions + 1, config_.ratio);
+            indexer_plan_decode_enabled()
+                ? indexer_plan_visible_dec(local_positions, runtime[0])
+                : torch::floor_divide(local_positions + 1, config_.ratio);
         const bool all_fit =
             config_.short_context_indexer &&
             committed <= config_.index_topk &&
@@ -1508,8 +1524,16 @@ class DeepseekV41Attention final {
           auto [local_iq, local_hw] = indexer_->prepare_query(
               local_hidden, local_qr, local_positions, rope_table);
           const torch::Tensor local_scores = indexer_->score_batched(
-              local_iq, local_index_views, local_hw, local_positions,
-              committed, config_.ratio);
+              local_iq,
+              local_index_views,
+              local_hw,
+              local_positions,
+              committed,
+              config_.ratio,
+              indexer_plan_decode_enabled()
+                  ? indexer_plan_visible_i32_dec(
+                        local_positions, committed, runtime[0])
+                  : torch::Tensor{});
           if (config_.layer == config_.candidate_source) {
             const torch::Tensor cands_out = indexer_->candidates(
                 local_scores, local_vis, config_.candidate_blocks,
@@ -2271,7 +2295,9 @@ class DeepseekV41Attention final {
           // 3) Single-launch batched indexer score + candidates + radix topk!
           if (indexer_ != nullptr) {
             const torch::Tensor visible_all =
-                torch::floor_divide(positions + 1, config_.ratio);
+                indexer_plan_decode_enabled()
+                    ? indexer_plan_visible_dec(positions, runtime[0])
+                    : torch::floor_divide(positions + 1, config_.ratio);
             const bool all_fit = all_fit_pre;
             torch::Tensor batched_topk;
             if (all_fit) {
@@ -2759,7 +2785,11 @@ class DeepseekV41Attention final {
                     pre_head_weights,
                     positions,
                     committed,
-                    config_.ratio);
+                    config_.ratio,
+                    indexer_plan_decode_enabled()
+                        ? indexer_plan_visible_i32_dec(
+                              positions, committed, runtime[0])
+                        : torch::Tensor{});
                 // W9R_IDX_FIX_UNSHARDED
                 static const bool w9r_idx_unsh_en =
                     util::get_bool_env("XLLM_DSV41_W8O_TREE_2B", false);
@@ -3322,6 +3352,58 @@ class DeepseekV41Attention final {
     return shared.plan_visible_i32;
   }
 
+  // Decode-side per-forward visibility plan cache (bit-exact reuse of
+  // floor_divide(positions + 1, ratio) + clamp(0, committed).to(kInt32)).
+  // Preserves Wave 8O tree-spec dynamic_visible expressions verbatim.
+  static bool indexer_plan_decode_enabled() {
+    static const bool enabled =
+        util::get_bool_env("XLLM_DSV41_INDEXER_PLAN_DECODE", false);
+    return enabled;
+  }
+  torch::Tensor indexer_plan_visible_dec(
+      const torch::Tensor& positions,
+      DeepseekV41AttentionRuntime& shared) const {
+    for (auto& entry : shared.plan_cache) {
+      if (entry.ratio == config_.ratio &&
+          entry.numel == positions.numel() &&
+          entry.dtype == static_cast<int64_t>(positions.scalar_type()) &&
+          entry.ptr == positions.const_data_ptr()) {
+        LOG_FIRST_N(INFO, 2) << "V41_INDEXER_PLAN_DECODE hit layer="
+                             << config_.layer;
+        return entry.visible;
+      }
+    }
+    DeepseekV41PlanEntry entry;
+    entry.ratio = config_.ratio;
+    entry.numel = positions.numel();
+    entry.dtype = static_cast<int64_t>(positions.scalar_type());
+    entry.ptr = positions.const_data_ptr();
+    entry.visible = torch::floor_divide(positions + 1, config_.ratio);
+    shared.plan_cache.push_back(std::move(entry));
+    return shared.plan_cache.back().visible;
+  }
+  torch::Tensor indexer_plan_visible_i32_dec(
+      const torch::Tensor& positions,
+      int64_t committed,
+      DeepseekV41AttentionRuntime& shared) const {
+    for (auto& entry : shared.plan_cache) {
+      if (entry.ratio == config_.ratio &&
+          entry.numel == positions.numel() &&
+          entry.dtype == static_cast<int64_t>(positions.scalar_type()) &&
+          entry.ptr == positions.const_data_ptr()) {
+        if (!entry.visible_i32.defined() ||
+            entry.i32_committed != committed) {
+          entry.visible_i32 =
+              entry.visible.clamp(0, committed).to(torch::kInt32).contiguous();
+          entry.i32_committed = committed;
+        }
+        return entry.visible_i32;
+      }
+    }
+    indexer_plan_visible_dec(positions, shared);
+    return indexer_plan_visible_i32_dec(positions, committed, shared);
+  }
+
   void prepare_compressed_for_request(
       const torch::Tensor& hidden,
       const torch::Tensor& positions,
@@ -3380,7 +3462,9 @@ class DeepseekV41Attention final {
               config_.candidate_blocks;
       if (all_fit) {
         const torch::Tensor visible =
-            torch::floor_divide(positions + 1, config_.ratio);
+            indexer_plan_decode_enabled()
+                ? indexer_plan_visible_dec(positions, shared)
+                : torch::floor_divide(positions + 1, config_.ratio);
         std::optional<torch::Tensor> pool;
         if (config_.layer > config_.candidate_source &&
             config_.candidate_source >= 0) {
@@ -3407,9 +3491,19 @@ class DeepseekV41Attention final {
         }
         const torch::Tensor keys = shared.index_read->materialize();
         const torch::Tensor scores = indexer_->score(
-            index_query, keys, head_weights, positions, committed, config_.ratio);
+            index_query,
+            keys,
+            head_weights,
+            positions,
+            committed,
+            config_.ratio,
+            indexer_plan_decode_enabled()
+                ? indexer_plan_visible_i32_dec(positions, committed, shared)
+                : torch::Tensor{});
         const torch::Tensor visible =
-            torch::floor_divide(positions + 1, config_.ratio);
+            indexer_plan_decode_enabled()
+                ? indexer_plan_visible_dec(positions, shared)
+                : torch::floor_divide(positions + 1, config_.ratio);
         if (config_.layer == config_.candidate_source) {
           shared.candidates = indexer_->candidates(scores,
                                                    visible,
@@ -3525,7 +3619,9 @@ class DeepseekV41Attention final {
           // Compression/index-K publication above remains active so a later
           // graph bucket can use the ordinary scored path without lost state.
           const torch::Tensor visible =
-              torch::floor_divide(positions + 1, config_.ratio);
+              indexer_plan_decode_enabled()
+                  ? indexer_plan_visible_dec(positions, shared)
+                  : torch::floor_divide(positions + 1, config_.ratio);
           std::optional<torch::Tensor> pool;
           if (config_.layer > config_.candidate_source &&
               config_.candidate_source >= 0) {
@@ -3787,10 +3883,14 @@ class DeepseekV41Attention final {
             }
             static const bool indexer_plan_fused =
                 util::get_bool_env("XLLM_DSV41_INDEXER_PLAN_FUSED", true);
-            const bool use_indexer_plan = indexer_plan_fused && !static_decode;
+            const bool use_indexer_plan =
+                indexer_plan_fused &&
+                (!static_decode || indexer_plan_decode_enabled());
             const torch::Tensor visible =
                 use_indexer_plan
-                    ? indexer_plan_visible(positions, shared)
+                    ? (static_decode
+                           ? indexer_plan_visible_dec(positions, shared)
+                           : indexer_plan_visible(positions, shared))
                     : torch::floor_divide(positions + 1, config_.ratio);
             static const bool w8l_fb_skip_cand =
                 util::get_bool_env("XLLM_DSV41_W5V_SKIP_ALLFIT_CANDIDATES", true);
@@ -3832,7 +3932,11 @@ class DeepseekV41Attention final {
                   committed,
                   config_.ratio,
                   use_indexer_plan
-                      ? indexer_plan_visible_i32(positions, committed, shared)
+                      ? (static_decode
+                             ? indexer_plan_visible_i32_dec(
+                                   positions, committed, shared)
+                             : indexer_plan_visible_i32(
+                                   positions, committed, shared))
                       : torch::Tensor{});
             }
             if (!cand_all_fit_fb && config_.layer == config_.candidate_source) {

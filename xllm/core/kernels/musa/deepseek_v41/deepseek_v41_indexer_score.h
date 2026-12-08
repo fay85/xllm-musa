@@ -32,7 +32,8 @@ torch::Tensor deepseek_v41_indexer_score_batched(
     const torch::Tensor& positions,
     int64_t committed,
     int64_t ratio,
-    const std::string& aot_directory);
+    const std::string& aot_directory,
+    const torch::Tensor& visible_prepared = {});
 
 torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
     const torch::Tensor& query,

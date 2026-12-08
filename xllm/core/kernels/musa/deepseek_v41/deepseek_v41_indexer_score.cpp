@@ -117,7 +117,8 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
   if (enable_batched_q6 && query.size(0) >= 1 && query.size(0) <= 8 &&
       keys.size(0) == committed) {
     return deepseek_v41_indexer_score_batched(
-        query, {keys}, weights, positions, committed, ratio, aot_directory);
+        query, {keys}, weights, positions, committed, ratio, aot_directory,
+        visible);
   }
   int32_t number_keys = static_cast<int32_t>(keys.size(0));
   int32_t committed_rows = static_cast<int32_t>(committed);
@@ -158,7 +159,8 @@ torch::Tensor deepseek_v41_indexer_score_batched(
     const torch::Tensor& positions,
     int64_t committed,
     int64_t ratio,
-    const std::string& aot_directory) {
+    const std::string& aot_directory,
+    const torch::Tensor& visible_prepared) {
   const int64_t num_reqs = static_cast<int64_t>(keys_views.size());
   CHECK_GE(num_reqs, 1);
   CHECK_LE(num_reqs, 64);
@@ -203,10 +205,19 @@ torch::Tensor deepseek_v41_indexer_score_batched(
     CHECK_EQ(kv.size(0), committed);
     CHECK_EQ(kv.size(1), 128);
   }
-  const torch::Tensor visible = torch::floor_divide(pos_contig + 1, ratio)
-                                    .clamp(0, committed)
-                                    .to(torch::kInt32)
-                                    .contiguous();
+  torch::Tensor visible;
+  if (visible_prepared.defined()) {
+    CHECK_EQ(visible_prepared.device(), q_contig.device());
+    CHECK_EQ(visible_prepared.scalar_type(), torch::kInt32);
+    CHECK_EQ(visible_prepared.sizes(), positions.sizes());
+    CHECK(visible_prepared.is_contiguous());
+    visible = visible_prepared;
+  } else {
+    visible = torch::floor_divide(pos_contig + 1, ratio)
+                  .clamp(0, committed)
+                  .to(torch::kInt32)
+                  .contiguous();
+  }
   int32_t q_i32 = static_cast<int32_t>(per_req_q);
   int32_t committed_i32 = static_cast<int32_t>(committed);
   for (int64_t req_start = 0; req_start < num_reqs; req_start += 8) {

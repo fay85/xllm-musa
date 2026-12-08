@@ -207,6 +207,7 @@ class PrefixCache {
   Options options_;
   size_t num_blocks_ = 0;
   size_t num_evictable_ = 0;
+  uint64_t total_evicted_blocks_ = 0;
   std::unordered_map<XXH3Key, Node*, FixedStringKeyHash, FixedStringKeyEqual>
       cached_blocks_;
   // Block ids currently resident in this cache. Membership is a set lookup.

@@ -541,9 +541,38 @@ export XLLM_VLM_SHM_SPIN_US=3000
 export XLLM_VLM_SKIP_NONDRIVER_INPUT_COPY=1
 export XLLM_VLM_STAGE_PROFILE=0
 
+# 7b. Host / workspace / SWA prefix-cache optimizations (overrideable for A/B)
+export XLLM_DSV41_MATE_WS_CACHE="${XLLM_DSV41_MATE_WS_CACHE:-1}"
+export XLLM_DSV41_INDEXER_PLAN_DECODE="${XLLM_DSV41_INDEXER_PLAN_DECODE:-1}"
+export XLLM_W5_SWA_COLD_ADMIT="${XLLM_W5_SWA_COLD_ADMIT:-1}"
+ENABLE_NUMA_PIN="${ENABLE_NUMA_PIN:-1}"
+
+resolve_rank_cpulist() {
+  local rank="$1"
+  if [[ "${ENABLE_NUMA_PIN}" != "1" ]] || ! command -v taskset >/dev/null 2>&1; then
+    return 0
+  fi
+  local cpus=""
+  if command -v mthreads-gmi >/dev/null 2>&1; then
+    cpus="$(mthreads-gmi topo -m 2>/dev/null | awk -v g="GPU${rank}" '$1==g {for(i=NF;i>=1;i--) if($i ~ /^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$/) {print $i; exit}}')"
+  fi
+  if [[ -z "${cpus}" ]]; then
+    local node=$(( rank < 4 ? 0 : 1 ))
+    if [[ -r "/sys/devices/system/node/node${node}/cpulist" ]]; then
+      cpus="$(cat "/sys/devices/system/node/node${node}/cpulist")"
+    fi
+  fi
+  echo "${cpus}"
+}
+
 # 8. Launch 8 ranks (dp=1, tp=8, ep=8, DSpark=5, Prefix Cache ON, chunk=16384)
 for rank in 0 1 2 3 4 5 6 7; do
-  MTHREADS_VISIBLE_DEVICES="${rank}" nohup setsid "${XLLM_BIN}" \
+  RANK_PREFIX=()
+  RANK_CPUS="$(resolve_rank_cpulist "${rank}")"
+  if [[ -n "${RANK_CPUS}" ]]; then
+    RANK_PREFIX=(taskset -c "${RANK_CPUS}")
+  fi
+  MTHREADS_VISIBLE_DEVICES="${rank}" nohup setsid "${RANK_PREFIX[@]}" "${XLLM_BIN}" \
     --enable_native_service_adapter=true \
     --backend=vlm \
     --task=generate \
