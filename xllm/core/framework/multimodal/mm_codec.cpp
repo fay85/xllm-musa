@@ -734,6 +734,17 @@ bool fast_png_enabled() {
   return enabled;
 }
 
+int fast_png_level() {
+  static const int level = []() {
+    const char* env = std::getenv("XLLM_PNG_LEVEL");
+    if (env == nullptr || env[0] == '\0') {
+      return 1;  // Default: Z_HUFFMAN_ONLY + TLS reuse (compact ~8MB & faster over HTTP)
+    }
+    return std::atoi(env) > 0 ? 1 : 0;
+  }();
+  return level;
+}
+
 bool encode_png_parallel_fast(const uint8_t* rgba,
                               int32_t width,
                               int32_t height,
@@ -767,92 +778,153 @@ bool encode_png_parallel_fast(const uint8_t* rgba,
       strips[s].ok = true;
       return;
     }
-    const size_t raw_len = static_cast<size_t>(rows) * filtered_row_bytes;
-    std::vector<uint8_t> filtered(raw_len);
-    for (int32_t r = 0; r < rows; ++r) {
-      const uint8_t* src_row =
-          rgba + static_cast<size_t>(r0 + r) * row_bytes;
-      uint8_t* dst_row =
-          filtered.data() + static_cast<size_t>(r) * filtered_row_bytes;
-      dst_row[0] = 1;  // PNG_FILTER_SUB
-      uint8_t* out = dst_row + 1;
-      for (int32_t c = 0; c < channels; ++c) {
-        out[c] = src_row[c];
+    struct FastPngTls {
+      std::vector<uint8_t> filtered;
+      std::vector<uint8_t> out_buf;
+      z_stream zs{};
+      bool zs_ready = false;
+      ~FastPngTls() {
+        if (zs_ready) {
+          deflateEnd(&zs);
+        }
       }
-      for (size_t x = static_cast<size_t>(channels); x < row_bytes; ++x) {
-        out[x] = static_cast<uint8_t>(src_row[x] - src_row[x - channels]);
+    };
+    thread_local FastPngTls tls;
+
+    const size_t raw_len = static_cast<size_t>(rows) * filtered_row_bytes;
+    const int png_lvl = fast_png_level();
+    const bool is_last = (s + 1 == num_strips);
+    if (tls.filtered.size() < raw_len) {
+      tls.filtered.resize(raw_len);
+    }
+    uint8_t* filt_ptr = tls.filtered.data();
+    if (png_lvl == 0) {
+      for (int32_t r = 0; r < rows; ++r) {
+        const uint8_t* src_row =
+            rgba + static_cast<size_t>(r0 + r) * row_bytes;
+        uint8_t* dst_row =
+            filt_ptr + static_cast<size_t>(r) * filtered_row_bytes;
+        dst_row[0] = 0;  // PNG_FILTER_NONE
+        std::memcpy(dst_row + 1, src_row, row_bytes);
+      }
+    } else {
+      for (int32_t r = 0; r < rows; ++r) {
+        const uint8_t* src_row =
+            rgba + static_cast<size_t>(r0 + r) * row_bytes;
+        uint8_t* dst_row =
+            filt_ptr + static_cast<size_t>(r) * filtered_row_bytes;
+        dst_row[0] = 1;  // PNG_FILTER_SUB
+        uint8_t* out = dst_row + 1;
+        for (int32_t c = 0; c < channels; ++c) {
+          out[c] = src_row[c];
+        }
+        for (size_t x = static_cast<size_t>(channels); x < row_bytes; ++x) {
+          out[x] = static_cast<uint8_t>(src_row[x] - src_row[x - channels]);
+        }
       }
     }
 
-    // Compute strip Adler-32 in chunks safe for uInt.
     uLong strip_adler = adler32(0L, Z_NULL, 0);
     size_t off = 0;
     while (off < raw_len) {
       const uInt chunk = static_cast<uInt>(
           std::min<size_t>(raw_len - off, 1u << 28));
-      strip_adler = adler32(strip_adler, filtered.data() + off, chunk);
+      strip_adler = adler32(strip_adler, filt_ptr + off, chunk);
       off += chunk;
     }
 
-    z_stream zs;
-    std::memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs,
-                     /*level=*/1,
-                     Z_DEFLATED,
-                     /*windowBits=*/-15,
-                     /*memLevel=*/8,
-                     Z_DEFAULT_STRATEGY) != Z_OK) {
-      return;
-    }
-    const bool is_last = (s + 1 == num_strips);
-    const int flush = is_last ? Z_FINISH : Z_SYNC_FLUSH;
-    std::vector<uint8_t> out_buf(deflateBound(&zs, raw_len) + 64);
-    zs.next_in = filtered.data();
-    zs.avail_in = static_cast<uInt>(raw_len);
-    zs.next_out = out_buf.data();
-    zs.avail_out = static_cast<uInt>(out_buf.size());
+    size_t comp_size = 0;
+    const uint8_t* comp_ptr = nullptr;
+    if (png_lvl == 0) {
+      // Emit valid RFC 1951 stored deflate blocks directly (byte-aligned across strips).
+      const size_t num_blocks = (raw_len + 65534) / 65535;
+      const size_t total_out = raw_len + num_blocks * 5;
+      strips[s].deflated.resize(total_out);
+      uint8_t* dst = strips[s].deflated.data();
+      size_t pos = 0;
+      size_t out_pos = 0;
+      while (pos < raw_len) {
+        const uint16_t blen = static_cast<uint16_t>(
+            std::min<size_t>(65535, raw_len - pos));
+        const bool last_blk = is_last && (pos + blen == raw_len);
+        const uint16_t nlen = static_cast<uint16_t>(~blen);
+        dst[out_pos++] = last_blk ? 0x01u : 0x00u;
+        dst[out_pos++] = static_cast<uint8_t>(blen & 0xFFu);
+        dst[out_pos++] = static_cast<uint8_t>((blen >> 8) & 0xFFu);
+        dst[out_pos++] = static_cast<uint8_t>(nlen & 0xFFu);
+        dst[out_pos++] = static_cast<uint8_t>((nlen >> 8) & 0xFFu);
+        std::memcpy(dst + out_pos, filt_ptr + pos, blen);
+        out_pos += blen;
+        pos += blen;
+      }
+      comp_size = out_pos;
+      comp_ptr = strips[s].deflated.data();
+    } else {
+      if (!tls.zs_ready) {
+        std::memset(&tls.zs, 0, sizeof(tls.zs));
+        if (deflateInit2(&tls.zs,
+                         /*level=*/1,
+                         Z_DEFLATED,
+                         /*windowBits=*/-15,
+                         /*memLevel=*/8,
+                         Z_HUFFMAN_ONLY) != Z_OK) {
+          return;
+        }
+        tls.zs_ready = true;
+      } else if (deflateReset(&tls.zs) != Z_OK) {
+        return;
+      }
+      z_stream& zs = tls.zs;
+      const int flush = is_last ? Z_FINISH : Z_SYNC_FLUSH;
+      const size_t bound = deflateBound(&zs, raw_len) + 64;
+      if (tls.out_buf.size() < bound) {
+        tls.out_buf.resize(bound);
+      }
+      zs.next_in = filt_ptr;
+      zs.avail_in = static_cast<uInt>(raw_len);
+      zs.next_out = tls.out_buf.data();
+      zs.avail_out = static_cast<uInt>(tls.out_buf.size());
 
-    int ret = Z_OK;
-    while (true) {
-      ret = deflate(&zs, flush);
-      if (is_last) {
-        if (ret == Z_STREAM_END) {
-          break;
+      int ret = Z_OK;
+      while (true) {
+        ret = deflate(&zs, flush);
+        if (is_last) {
+          if (ret == Z_STREAM_END) {
+            break;
+          }
+          if (ret != Z_OK && ret != Z_BUF_ERROR) {
+            return;
+          }
+        } else {
+          if (ret == Z_OK && zs.avail_in == 0 && zs.avail_out > 0) {
+            break;
+          }
+          if (ret != Z_OK && ret != Z_BUF_ERROR) {
+            return;
+          }
         }
-        if (ret != Z_OK && ret != Z_BUF_ERROR) {
-          deflateEnd(&zs);
-          return;
-        }
-      } else {
-        if (ret == Z_OK && zs.avail_in == 0 && zs.avail_out > 0) {
-          break;
-        }
-        if (ret != Z_OK && ret != Z_BUF_ERROR) {
-          deflateEnd(&zs);
-          return;
+        if (zs.avail_out == 0) {
+          const size_t used = zs.total_out;
+          tls.out_buf.resize(tls.out_buf.size() * 2);
+          zs.next_out = tls.out_buf.data() + used;
+          zs.avail_out = static_cast<uInt>(tls.out_buf.size() - used);
         }
       }
-      if (zs.avail_out == 0) {
-        const size_t used = zs.total_out;
-        out_buf.resize(out_buf.size() * 2);
-        zs.next_out = out_buf.data() + used;
-        zs.avail_out = static_cast<uInt>(out_buf.size() - used);
-      }
+      comp_size = zs.total_out;
+      strips[s].deflated.assign(tls.out_buf.data(),
+                                tls.out_buf.data() + comp_size);
+      comp_ptr = strips[s].deflated.data();
     }
-    const size_t comp_size = zs.total_out;
-    deflateEnd(&zs);
-    out_buf.resize(comp_size);
 
     uLong strip_crc = crc32(0L, Z_NULL, 0);
     size_t coff = 0;
     while (coff < comp_size) {
       const uInt chunk = static_cast<uInt>(
           std::min<size_t>(comp_size - coff, 1u << 28));
-      strip_crc = crc32(strip_crc, out_buf.data() + coff, chunk);
+      strip_crc = crc32(strip_crc, comp_ptr + coff, chunk);
       coff += chunk;
     }
 
-    strips[s].deflated = std::move(out_buf);
     strips[s].raw_len = raw_len;
     strips[s].adler = strip_adler;
     strips[s].crc = strip_crc;

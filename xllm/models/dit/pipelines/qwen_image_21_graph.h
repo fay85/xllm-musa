@@ -92,6 +92,7 @@ class DecodeGraph final {
       negative_->reset_request();
     }
     branch_replays_ = 0;
+    hit_replays_ = 0;
     branch_capture_ms_ = 0.0;
     branch_captured_this_req_ = false;
   }
@@ -201,14 +202,138 @@ class DecodeGraph final {
       const torch::Tensor& raw_timestep,
       const BranchFn& branch_fn,
       bool need_joint,
-      ProcessGroup* sync_group = nullptr) {
+      ProcessGroup* sync_group = nullptr,
+      bool need_mccl_sync = true,
+      bool clone_joint = true) {
     return run_branch_impl(
         is_positive ? pos_branch_ : neg_branch_,
         sample,
         raw_timestep,
         branch_fn,
         need_joint,
-        sync_group);
+        sync_group,
+        need_mccl_sync,
+        clone_joint);
+  }
+
+  // Separate dense-warmup/refresh decode graph slot so steps < start_step
+  // (and optional mid-cache refresh steps) also run inside a MUSA Graph.
+  template <typename BranchFn>
+  std::pair<torch::Tensor, torch::Tensor> run_dense_branch(
+      const torch::Tensor& sample,
+      const torch::Tensor& raw_timestep,
+      const BranchFn& branch_fn,
+      bool need_joint,
+      ProcessGroup* sync_group = nullptr,
+      bool need_mccl_sync = true,
+      bool clone_joint = true) {
+    return run_branch_impl(
+        pos_dense_branch_,
+        sample,
+        raw_timestep,
+        branch_fn,
+        need_joint,
+        sync_group,
+        need_mccl_sync,
+        clone_joint);
+  }
+
+  // Allocate/return fixed-address FP32 TaylorSeer derivative buffers for HitGraph.
+  std::tuple<torch::Tensor&, torch::Tensor&, torch::Tensor&>
+  ensure_hit_buffers(bool is_positive,
+                     torch::IntArrayRef sizes,
+                     const torch::TensorOptions& opts,
+                     int64_t max_order) {
+    auto& hr = is_positive ? pos_hit_ : neg_hit_;
+    const auto f32_opts = opts.dtype(torch::kFloat32);
+    if (!hr.d0.defined() || hr.d0.sizes() != sizes) {
+      hr.d0 = torch::zeros(sizes, f32_opts);
+      if (max_order >= 1) {
+        hr.d1 = torch::zeros(sizes, f32_opts);
+      } else {
+        hr.d1 = torch::Tensor{};
+      }
+      if (max_order >= 2) {
+        hr.d2 = torch::zeros(sizes, f32_opts);
+      } else {
+        hr.d2 = torch::Tensor{};
+      }
+      if (hr.captured) {
+        hr.graph.reset();
+        hr.captured = false;
+      }
+    }
+    return {hr.d0, hr.d1, hr.d2};
+  }
+
+  // Rank-local zero-MCCL HitGraph (~0.15 ms/hit): shares replay_stream + pool.
+  template <typename HitFn>
+  torch::Tensor run_hit(bool is_positive,
+                        const torch::Tensor& sample,
+                        const torch::Tensor& raw_timestep,
+                        const torch::Tensor& delta_sigma,
+                        const torch::Tensor& coeffs_f32,
+                        const HitFn& hit_fn) {
+    auto& hr = is_positive ? pos_hit_ : neg_hit_;
+    const c10::DeviceIndex index = sample.device().index();
+    const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
+    const auto replay_stream = ensure_stream(index);
+    at::musa::MUSAEvent ready;
+    ready.record(caller_stream);
+    ready.block(replay_stream);
+    const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
+
+    if (hr.failed) {
+      auto out = hit_fn(sample, raw_timestep, delta_sigma, coeffs_f32);
+      record_done(replay_stream, caller_stream);
+      return out;
+    }
+
+    if (!hr.captured) {
+      hr.in_latents = torch::empty_like(sample);
+      hr.in_timestep = torch::empty({}, raw_timestep.options());
+      hr.in_delta = torch::empty({}, delta_sigma.options());
+      hr.in_coeffs = torch::empty({2}, coeffs_f32.options());
+      hr.in_latents.copy_(sample);
+      hr.in_timestep.copy_(raw_timestep);
+      hr.in_delta.copy_(delta_sigma);
+      hr.in_coeffs.copy_(coeffs_f32);
+      auto warm = hit_fn(hr.in_latents, hr.in_timestep, hr.in_delta, hr.in_coeffs);
+      hr.out_latents = torch::empty_like(warm);
+      replay_stream.synchronize();
+      try {
+        hr.graph.capture_begin(shared_pool_, musaStreamCaptureModeRelaxed);
+        hr.out_latents.copy_(
+            hit_fn(hr.in_latents, hr.in_timestep, hr.in_delta, hr.in_coeffs));
+        hr.graph.capture_end();
+        hr.captured = true;
+      } catch (const std::exception& err) {
+        hr.graph.abort_capture();
+        hr.failed = true;
+        hr.in_latents.reset();
+        hr.in_timestep.reset();
+        hr.in_delta.reset();
+        hr.in_coeffs.reset();
+        hr.out_latents.reset();
+        LOG(WARNING) << "QwenImage21 HitGraph capture failed: " << err.what();
+        record_done(replay_stream, caller_stream);
+        return warm;
+      }
+      replay_stream.synchronize();
+      ++hit_replays_;
+      record_done(replay_stream, caller_stream);
+      return warm;
+    }
+
+    hr.in_latents.copy_(sample);
+    hr.in_timestep.copy_(raw_timestep);
+    hr.in_delta.copy_(delta_sigma);
+    hr.in_coeffs.copy_(coeffs_f32);
+    hr.graph.replay();
+    ++hit_replays_;
+    auto out = hr.out_latents.clone();
+    record_done(replay_stream, caller_stream);
+    return out;
   }
 
   // Paired B=2 Batch-CFG decode graph for 1-GPU TaylorSeer full steps.
@@ -233,6 +358,7 @@ class DecodeGraph final {
               << " taylorseer=" << key_.use_taylorseer
               << " graph_hit=" << !branch_captured_this_req_
               << " branch_replays=" << branch_replays_
+              << " hit_replays=" << hit_replays_
               << " capture_ms=" << branch_capture_ms_;
   }
 
@@ -242,6 +368,20 @@ class DecodeGraph final {
     torch::Tensor input_timestep;
     torch::Tensor out_joint;
     torch::Tensor out_noise;
+    MusaGraphHandle graph;
+    bool captured = false;
+    bool failed = false;
+  };
+
+  struct HitRunner {
+    torch::Tensor d0;
+    torch::Tensor d1;
+    torch::Tensor d2;
+    torch::Tensor in_latents;
+    torch::Tensor in_timestep;
+    torch::Tensor in_delta;
+    torch::Tensor in_coeffs;
+    torch::Tensor out_latents;
     MusaGraphHandle graph;
     bool captured = false;
     bool failed = false;
@@ -274,11 +414,16 @@ class DecodeGraph final {
       const torch::Tensor& raw_timestep,
       const BranchFn& branch_fn,
       bool need_joint,
-      ProcessGroup* sync_group = nullptr) {
+      ProcessGroup* sync_group = nullptr,
+      bool need_mccl_sync = true,
+      bool clone_joint = true) {
     const c10::DeviceIndex index = sample.device().index();
     const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
     const auto replay_stream = ensure_stream(index);
-    if (sync_group != nullptr && sync_group->world_size() > 1) {
+    const bool do_host_sync =
+        (sync_group != nullptr && sync_group->world_size() > 1) &&
+        (!runner.captured || need_mccl_sync);
+    if (do_host_sync) {
       caller_stream.synchronize();
     } else {
       at::musa::MUSAEvent ready;
@@ -348,9 +493,10 @@ class DecodeGraph final {
     runner.graph.replay();
     ++branch_replays_;
     torch::Tensor joint_out =
-        need_joint ? runner.out_joint.clone() : torch::Tensor{};
+        need_joint ? (clone_joint ? runner.out_joint.clone() : runner.out_joint)
+                   : torch::Tensor{};
     torch::Tensor noise_out = runner.out_noise.clone();
-    if (sync_group != nullptr && sync_group->world_size() > 1) {
+    if (do_host_sync) {
       replay_stream.synchronize();
     }
     record_done(replay_stream, caller_stream);
@@ -391,9 +537,13 @@ class DecodeGraph final {
   MusaGraphHandle graph_;
   bool capture_failed_ = false;
   BranchRunner pos_branch_;
+  BranchRunner pos_dense_branch_;
   BranchRunner neg_branch_;
   BranchRunner pair_branch_;
+  HitRunner pos_hit_;
+  HitRunner neg_hit_;
   int64_t branch_replays_ = 0;
+  int64_t hit_replays_ = 0;
   double branch_capture_ms_ = 0.0;
   bool branch_captured_this_req_ = false;
 };

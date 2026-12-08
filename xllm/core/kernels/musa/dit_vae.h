@@ -72,4 +72,9 @@ torch::Tensor dit_vae_pad_halos_bf16(const torch::Tensor& input,
                                      bool has_right,
                                      bool pad_missing_zeros);
 
+
+// Wave 3B: Merge gathered [P, 1, H, W_loc, 4] uint8 RGBA stripes into
+// contiguous [1, H, P*W_loc, 4] uint8 RGBA in 1 coalesced kernel (replaces 6D permute).
+torch::Tensor dit_vae_merge_rgba_u8(const torch::Tensor& gathered_stripes);
+
 }  // namespace xllm::kernel::musa

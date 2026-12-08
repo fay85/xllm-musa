@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
+#include "runtime/params_utils.h"
 #include "runtime/worker.h"
 #include "util/env_var.h"
 #include "util/timer.h"
@@ -55,6 +56,8 @@ DiTEngine::DiTEngine(const runtime::Options& options,
         options.enable_offline_inference() || (options.nnodes() > 1);
 #endif
   }
+
+  enable_inproc_dit_output_handoff();
 
   // setup all workers and create worker clients in nnode_rank=0 engine side.
   setup_workers(options);

@@ -69,4 +69,25 @@ torch::Tensor dit_euler_update_bf16(const torch::Tensor& sample,
                                     const torch::Tensor& noise,
                                     const torch::Tensor& delta_sigma);
 
+
+// Wave 3B: In-place FP32 Newton divided-difference TaylorSeer state update
+// (keeps fixed GPU addresses d0/d1/d2 for HitGraph capture, 0 allocations).
+void dit_taylor_record_update_f32(const torch::Tensor& joint_bf16,
+                                  torch::Tensor& d0,
+                                  torch::Tensor& d1,
+                                  torch::Tensor& d2,
+                                  bool has_d0,
+                                  bool has_d1,
+                                  float inv_du1,
+                                  float inv_du2);
+
+// Wave 3B: Fused FP32 Taylor polynomial evaluation (d0 + c1*d1 + c2*d2) +
+// adaptive LayerNorm + (1 + scale) -> BF16 [B, S, 4096] in a single kernel.
+torch::Tensor dit_taylor_predict_adaln_bf16(const torch::Tensor& d0,
+                                            const torch::Tensor& d1,
+                                            const torch::Tensor& d2,
+                                            const torch::Tensor& coeffs_f32,
+                                            const torch::Tensor& scale,
+                                            float eps);
+
 }  // namespace xllm::kernel::musa

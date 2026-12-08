@@ -1062,6 +1062,33 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
                decode_untiled(local, global_lat_w), global_out_w, spatial_scale_)
         .clamp(-1.0, 1.0);
   }
+#if defined(USE_MUSA)
+  // Wave 3B: Convert each VAE rank's local stripe to uint8 RGBA BEFORE
+  // allgather (halves AllGather bytes 33.5->16.8 MB + replaces 6D permute with 1 kernel!).
+  torch::Tensor decode_to_rgba_u8(const torch::Tensor& latent) {
+    check_input(latent, config_.z_dim);
+    if (tiling_enabled_ || !vae_parallel_enabled() ||
+        latent.device().type() != torch::kPrivateUse1 ||
+        vae_graph_enabled()) {
+      auto decoded = decode(latent).squeeze(2);
+      return kernel::musa::dit_vae_to_rgba_u8(decoded);
+    }
+    const int64_t global_lat_w = latent.size(4);
+    const int64_t global_out_w = global_lat_w * spatial_scale_;
+    const int32_t p = vae_process_group()->world_size();
+    const bool equal_widths = (global_lat_w % p == 0);
+    if (!equal_widths) {
+      auto decoded = decode(latent).squeeze(2);
+      return kernel::musa::dit_vae_to_rgba_u8(decoded);
+    }
+    auto local = vae_parallel_split(latent, 1);
+    auto local_dec = decode_untiled(local, global_lat_w).squeeze(2);
+    auto local_u8 = kernel::musa::dit_vae_to_rgba_u8(local_dec);  // [1, H, W_loc, 4]
+    auto gathered = vae_process_group()->allgather_base_sync(local_u8);  // [P, 1, H, W_loc, 4]
+    (void)global_out_w;
+    return kernel::musa::dit_vae_merge_rgba_u8(gathered);
+  }
+#endif
   torch::Tensor normalize_latents(const torch::Tensor& latent) const {
     auto [mean, stddev] = latent_statistics(latent);
     return (latent - mean) / stddev;

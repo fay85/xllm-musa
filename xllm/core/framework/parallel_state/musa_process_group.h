@@ -63,7 +63,7 @@ class ProcessGroupImpl : public ProcessGroup {
   // The caller already resolved this rank's position inside group_ranks.
   ProcessGroupImpl(int32_t global_rank,
                    int32_t local_rank,
-                   const std::vector<int32_t>& /*group_ranks*/,
+                   const std::vector<int32_t>& group_ranks,
                    int32_t world_size,
                    int32_t rank_size,
                    int32_t port,
@@ -77,7 +77,29 @@ class ProcessGroupImpl : public ProcessGroup {
     (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 7)
     pg_options->group_name = group_name;
 #endif
-    auto store = create_tcp_store(host, port, local_rank);
+    // Multi-node DiT subgroups living entirely on a single node (e.g. rank_size=1
+    // or node-1 text_encoder_tp=8 / vae=8) must bind TCPStore on 127.0.0.1 rather
+    // than node-0's master host.
+    std::string store_host = host;
+    if (rank_size <= 1) {
+      store_host = "127.0.0.1";
+    } else if (!group_ranks.empty()) {
+      int32_t local_devs = 0;
+      if (musaGetDeviceCount(&local_devs) == musaSuccess && local_devs > 0) {
+        const int32_t my_node = global_rank / local_devs;
+        bool all_same_node = true;
+        for (int32_t r : group_ranks) {
+          if (r / local_devs != my_node) {
+            all_same_node = false;
+            break;
+          }
+        }
+        if (all_same_node) {
+          store_host = "127.0.0.1";
+        }
+      }
+    }
+    auto store = create_tcp_store(store_host, port, local_rank);
     pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
         store, local_rank, rank_size, pg_options);
     // Explicit CP ranks take this constructor. Prefill PCP broadcasts and
@@ -238,7 +260,8 @@ class ProcessGroupImpl : public ProcessGroup {
     // 2) Allocate symmetric signal (64 KiB) + staging (64 MiB) IPC buffers.
     const c10::DeviceGuard guard(device);
     constexpr int64_t kSignalBytes = 65536;
-    constexpr int64_t kStagingBytes = 64LL * 1024 * 1024;
+    constexpr int64_t kSlotBytes = 64LL * 1024 * 1024;
+    constexpr int64_t kStagingBytes = 2 * kSlotBytes;  // 2 alternating slots (QKV + AttnOut)
     void* local_sig = nullptr;
     void* local_buf = nullptr;
     musaIpcMemHandle_t sig_h{};
@@ -293,7 +316,7 @@ class ProcessGroupImpl : public ProcessGroup {
     MusaSpIpcHandle handle;
     handle.rank = local_rank;
     handle.world_size = rank_size;
-    handle.staging_bytes = kStagingBytes;
+    handle.staging_bytes = kSlotBytes;
     handle.local_staging = local_buf;
     bool open_ok = true;
     for (int32_t i = 0; i < rank_size; ++i) {

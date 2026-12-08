@@ -28,7 +28,104 @@ limitations under the License.
 #include "util/timer.h"
 #include "util/utils.h"
 
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+
 namespace xllm {
+namespace {
+constexpr const char* kInprocDitHandoffDtype = "inproc_dit_handoff";
+
+struct InprocDitHandoffPayload {
+  uint64_t pid;
+  uint64_t token;
+};
+
+struct InprocDitHandoffRegistry {
+  std::atomic<uint64_t> engine_pid{0};
+  std::atomic<uint64_t> next_token{1};
+  std::mutex mu;
+  std::unordered_map<uint64_t, torch::Tensor> tensors;
+};
+
+InprocDitHandoffRegistry& inproc_dit_handoff() {
+  static InprocDitHandoffRegistry reg;
+  return reg;
+}
+
+bool inproc_dit_handoff_active() {
+  static const bool env_ok = []() {
+    const char* env = std::getenv("XLLM_INPROC_DIT_HANDOFF");
+    return env == nullptr || std::string_view(env) != "0";
+  }();
+  if (!env_ok) {
+    return false;
+  }
+  const uint64_t pid = static_cast<uint64_t>(::getpid());
+  return inproc_dit_handoff().engine_pid.load(std::memory_order_acquire) == pid;
+}
+
+bool stash_inproc_dit_tensor(const torch::Tensor& tensor,
+                             proto::Tensor* pb_tensor) {
+  auto& reg = inproc_dit_handoff();
+  const uint64_t token = reg.next_token.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(reg.mu);
+    if (reg.tensors.size() > 32) {
+      for (auto it = reg.tensors.begin(); it != reg.tensors.end();) {
+        if (it->first + 32 < token) {
+          it = reg.tensors.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    reg.tensors.emplace(token, tensor);
+  }
+  pb_tensor->Clear();
+  pb_tensor->set_datatype(kInprocDitHandoffDtype);
+  for (int64_t s : tensor.sizes()) {
+    pb_tensor->add_shape(s);
+  }
+  auto* c = pb_tensor->mutable_contents();
+  c->add_uint64_contents(static_cast<uint64_t>(::getpid()));
+  c->add_uint64_contents(token);
+  return true;
+}
+
+bool try_take_inproc_dit_tensor(const proto::Tensor& pb_tensor,
+                                torch::Tensor* out) {
+  if (pb_tensor.datatype() != kInprocDitHandoffDtype ||
+      pb_tensor.contents().uint64_contents_size() != 2) {
+    return false;
+  }
+  const uint64_t pid = pb_tensor.contents().uint64_contents(0);
+  const uint64_t token = pb_tensor.contents().uint64_contents(1);
+  if (pid != static_cast<uint64_t>(::getpid())) {
+    return false;
+  }
+  auto& reg = inproc_dit_handoff();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  auto it = reg.tensors.find(token);
+  if (it == reg.tensors.end()) {
+    return false;
+  }
+  *out = std::move(it->second);
+  reg.tensors.erase(it);
+  return true;
+}
+}  // namespace
+
+void enable_inproc_dit_output_handoff() {
+  inproc_dit_handoff().engine_pid.store(
+      static_cast<uint64_t>(::getpid()), std::memory_order_release);
+}
+
 torch::Tensor choose_lm_head_selected_token_idxes(
     const torch::Tensor& selected_token_idxes,
     const ModelInputParams& input_params,
@@ -393,9 +490,17 @@ void forward_output_to_proto(
                         out_logprobs_slice);
   }
   if (!dit_images.empty()) {
-    TORCH_TENSOR_VEC_TO_PROTO_TENSOR_LIST(
-        pb_forward_output->mutable_dit_forward_output()->mutable_tensors(),
-        dit_images);
+    if (inproc_dit_handoff_active()) {
+      auto* pb_list =
+          pb_forward_output->mutable_dit_forward_output()->mutable_tensors();
+      for (const auto& img : dit_images) {
+        stash_inproc_dit_tensor(img, pb_list->add_tensors());
+      }
+    } else {
+      TORCH_TENSOR_VEC_TO_PROTO_TENSOR_LIST(
+          pb_forward_output->mutable_dit_forward_output()->mutable_tensors(),
+          dit_images);
+    }
   }
   if (!dit_text_output.empty()) {
     // DiT text-only path: serialized even when next_tokens is undefined above.
@@ -974,7 +1079,10 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
   std::vector<torch::Tensor> torch_tensor_vec;
   torch_tensor_vec.reserve(pb_tensor_list.tensors_size());
   for (const auto& pb_tensor : pb_tensor_list.tensors()) {
-    torch::Tensor torch_tensor = util::proto_to_torch(pb_tensor);
+    torch::Tensor torch_tensor;
+    if (!try_take_inproc_dit_tensor(pb_tensor, &torch_tensor)) {
+      torch_tensor = util::proto_to_torch(pb_tensor);
+    }
     if (!torch_tensor.defined()) {
       LOG(ERROR) << "Failed to convert PB Tensor to torch Tensor (list item)";
       return false;

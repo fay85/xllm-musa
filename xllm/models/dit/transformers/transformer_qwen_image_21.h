@@ -667,12 +667,117 @@ inline void validate_taylorseer_options(const TaylorSeerOptions& options) {
 // no rank-local similarity decision and therefore cannot diverge within SP.
 // With prefix KV enabled, first-step prefill is deliberately not recorded:
 // its [prefix,target] output must never be used as target-only history.
+inline std::string resolve_res_env_spec(const char* raw_env,
+                                         int64_t target_tokens) {
+  if (raw_env == nullptr || raw_env[0] == '\0') {
+    return {};
+  }
+  std::string spec(raw_env);
+  if (spec.find(':') == std::string::npos) {
+    return spec;
+  }
+  // Format: "1024:valA;2048:valB" (key matches side=sqrt(target_tokens)*16 or target_tokens)
+  const int64_t approx_side =
+      (target_tokens == 4096) ? 1024 : ((target_tokens == 16384) ? 2048 : 0);
+  const std::string k_side = approx_side > 0 ? std::to_string(approx_side) : "";
+  const std::string k_tok = std::to_string(target_tokens);
+  std::string fallback;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t semi = spec.find(';', pos);
+    std::string part =
+        (semi == std::string::npos) ? spec.substr(pos) : spec.substr(pos, semi - pos);
+    pos = (semi == std::string::npos) ? spec.size() : semi + 1;
+    size_t colon = part.find(':');
+    if (colon == std::string::npos) {
+      continue;
+    }
+    std::string key = part.substr(0, colon);
+    std::string val = part.substr(colon + 1);
+    if ((!k_side.empty() && key == k_side) || key == k_tok) {
+      return val;
+    }
+    if (key == "*" || key == "default") {
+      fallback = val;
+    }
+  }
+  return fallback;
+}
+
 class RequestTaylorSeer final {
  public:
-  RequestTaylorSeer(TaylorSeerOptions options, int64_t total_steps)
-      : options_(options), total_steps_(total_steps) {
+  RequestTaylorSeer(TaylorSeerOptions options,
+                    int64_t total_steps,
+                    std::vector<double> step_sigmas = {},
+                    int64_t target_tokens = 0)
+      : options_(options),
+        total_steps_(total_steps),
+        step_sigmas_(std::move(step_sigmas)) {
     validate_taylorseer_options(options_);
     CHECK_GT(total_steps_, 0);
+    // Optional Wave 3B env overrides (supports per-resolution "1024:...;2048:...")
+    if (const auto ord = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_ORDER"), target_tokens);
+        !ord.empty()) {
+      options_.n_derivatives = std::max<int64_t>(0, std::min<int64_t>(2, std::stoll(ord)));
+    }
+    if (const auto wu = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_WARMUP"), target_tokens);
+        !wu.empty()) {
+      options_.warmup_steps = std::max<int64_t>(1, std::stoll(wu));
+    }
+    if (const auto iv = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_INTERVAL"), target_tokens);
+        !iv.empty()) {
+      options_.skip_interval_steps = std::max<int64_t>(1, std::stoll(iv));
+    }
+    if (const auto sp = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_SPACE"), target_tokens);
+        !sp.empty()) {
+      use_sigma_space_ = (sp == "sigma") &&
+                         (static_cast<int64_t>(step_sigmas_.size()) >= total_steps_);
+    } else {
+      // Default to sigma-space when sigmas are available and non-uniform anchors
+      // or sigma mode are active; keep step-space backward compatible if no sigmas.
+      use_sigma_space_ =
+          static_cast<int64_t>(step_sigmas_.size()) >= total_steps_;
+    }
+    if (const auto c1s = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_C1_SCALE"), target_tokens);
+        !c1s.empty()) {
+      c1_scale_ = std::stod(c1s);
+    }
+    if (const auto c2s = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_C2_SCALE"), target_tokens);
+        !c2s.empty()) {
+      c2_scale_ = std::stod(c2s);
+    }
+    if (const auto mr = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_MAX_RATIO"), target_tokens);
+        !mr.empty()) {
+      max_ratio_ = std::max(0.0, std::stod(mr));
+    }
+    if (const auto anc = resolve_res_env_spec(
+            std::getenv("QWEN_IMAGE21_TS_ANCHORS"), target_tokens);
+        !anc.empty()) {
+      anchor_mask_.assign(static_cast<size_t>(total_steps_ + 1), false);
+      anchor_mask_[1] = true;  // Step 0 (1-indexed 1) prefix prefill always full.
+      size_t p = 0;
+      int64_t parsed = 0;
+      while (p < anc.size()) {
+        size_t comma = anc.find(',', p);
+        std::string tok = (comma == std::string::npos) ? anc.substr(p)
+                                                       : anc.substr(p, comma - p);
+        p = (comma == std::string::npos) ? anc.size() : comma + 1;
+        if (tok.empty()) continue;
+        int64_t idx0 = std::stoll(tok);
+        if (idx0 >= 0 && idx0 < total_steps_) {
+          anchor_mask_[static_cast<size_t>(idx0 + 1)] = true;
+          ++parsed;
+        }
+      }
+      has_custom_anchors_ = (parsed > 0);
+    }
     derivatives_.reserve(static_cast<size_t>(options_.n_derivatives) + 1);
   }
   RequestTaylorSeer(const RequestTaylorSeer&) = delete;
@@ -692,7 +797,77 @@ class RequestTaylorSeer final {
     }
   }
 
-  // A false result means execute ALL blocks; caller must then call record().
+  double step_coord(int64_t step_1idx) const {
+    if (use_sigma_space_) {
+      return step_sigmas_[static_cast<size_t>(step_1idx - 1)];
+    }
+    return static_cast<double>(step_1idx);
+  }
+
+  // Deterministic preview of full/hit schedule + Newton coefficients [total_steps, 2]
+  // for zero-H2D HitGraph execution.
+  torch::Tensor build_hit_coeffs_table(const torch::Device& device,
+                                       bool prefix_prefill_step1) const {
+    std::vector<float> buf(static_cast<size_t>(total_steps_) * 2, 0.0f);
+    const int64_t first_elig = prefix_prefill_step1 ? 2 : 1;
+    const int64_t anchor =
+        std::max<int64_t>(options_.warmup_steps, first_elig);
+    bool have0 = false, have1 = false, have2 = false;
+    double u_last = 0.0, u_prev = 0.0;
+    for (int64_t s = 1; s <= total_steps_; ++s) {
+      const bool is_pref = prefix_prefill_step1 && (s == 1);
+      bool full = false;
+      if (is_pref || !have0) {
+        full = true;
+      } else if (has_custom_anchors_) {
+        full = anchor_mask_[static_cast<size_t>(s)];
+      } else {
+        full = (s <= anchor) || (s == total_steps_) ||
+               (options_.skip_interval_steps == 1) ||
+               ((s - anchor) % options_.skip_interval_steps == 0);
+      }
+      const double u = step_coord(s);
+      if (full) {
+        if (!is_pref) {
+          if (!have0) {
+            have0 = true;
+            u_last = u;
+          } else if (!have1) {
+            have1 = (options_.n_derivatives >= 1);
+            u_prev = u_last;
+            u_last = u;
+          } else {
+            have2 = (options_.n_derivatives >= 2);
+            u_prev = u_last;
+            u_last = u;
+          }
+        }
+      } else {
+        double dt = u - u_last;
+        if (have1 && max_ratio_ > 0.0) {
+          const double du_prev = u_last - u_prev;
+          if (du_prev != 0.0) {
+            const double limit = max_ratio_ * std::abs(du_prev);
+            if (std::abs(dt) > limit) {
+              dt = std::copysign(limit, dt);
+            }
+          }
+        }
+        const float c1 = have1 ? static_cast<float>(dt * c1_scale_) : 0.0f;
+        const float c2 =
+            (have2 && options_.n_derivatives >= 2)
+                ? static_cast<float>(dt * (u - u_prev) * c2_scale_)
+                : 0.0f;
+        buf[static_cast<size_t>(s - 1) * 2 + 0] = c1;
+        buf[static_cast<size_t>(s - 1) * 2 + 1] = c2;
+      }
+    }
+    return torch::from_blob(buf.data(), {total_steps_, 2}, torch::kFloat32)
+        .clone()
+        .to(device);
+  }
+
+  // A false result means execute ALL blocks; caller must then call record() or record_into_fixed().
   bool begin_step(int64_t step, bool prefix_prefill) {
     CHECK(!awaiting_record_) << "Previous full step was not recorded";
     CHECK_EQ(step, current_step_ + 1)
@@ -706,10 +881,16 @@ class RequestTaylorSeer final {
     }
     const int64_t anchor =
         std::max<int64_t>(options_.warmup_steps, first_eligible_step_);
-    const bool full = prefix_prefill || derivatives_.empty() ||
-                      step <= anchor || step == total_steps_ ||
-                      options_.skip_interval_steps == 1 ||
-                      (step - anchor) % options_.skip_interval_steps == 0;
+    bool full = false;
+    if (prefix_prefill || !has_d0_) {
+      full = true;
+    } else if (has_custom_anchors_) {
+      full = anchor_mask_[static_cast<size_t>(step)];
+    } else {
+      full = step <= anchor || step == total_steps_ ||
+             options_.skip_interval_steps == 1 ||
+             (step - anchor) % options_.skip_interval_steps == 0;
+    }
     if (full) {
       ++full_steps_;
       awaiting_record_ = true;
@@ -732,22 +913,95 @@ class RequestTaylorSeer final {
           << "TaylorSeer phase/shape changed";
       CHECK(value.device() == derivatives_[0].device());
     }
+    const double u_cur = step_coord(current_step_);
     std::vector<torch::Tensor> next;
     next.reserve(static_cast<size_t>(options_.n_derivatives) + 1);
     next.emplace_back(std::move(value));
-    if (!derivatives_.empty()) {
-      const int64_t elapsed = current_step_ - last_full_step_;
-      CHECK_GT(elapsed, 0);
-      for (int64_t order = 1;
-           order <= options_.n_derivatives &&
-           order <= static_cast<int64_t>(derivatives_.size());
-           ++order) {
-        next.emplace_back((next.back() - derivatives_[order - 1]) /
-                          static_cast<double>(elapsed));
+    if (has_d0_ && options_.n_derivatives >= 1) {
+      const double du1 = u_cur - u_last_;
+      CHECK_NE(du1, 0.0);
+      next.emplace_back((next[0] - derivatives_[0]) / du1);
+      if (has_d1_ && options_.n_derivatives >= 2 && derivatives_.size() >= 2) {
+        const double du2 = u_cur - u_prev_;
+        CHECK_NE(du2, 0.0);
+        next.emplace_back((next[1] - derivatives_[1]) / du2);
+        has_d2_ = true;
       }
+      has_d1_ = true;
+      u_prev_ = u_last_;
     }
+    has_d0_ = true;
+    u_last_ = u_cur;
     derivatives_ = std::move(next);
     last_full_step_ = current_step_;
+  }
+
+#if defined(USE_MUSA)
+  // In-place fixed-address FP32 update for HitGraph (0 allocations).
+  void record_into_fixed(const torch::Tensor& joint_bf16,
+                         torch::Tensor& d0,
+                         torch::Tensor& d1,
+                         torch::Tensor& d2) {
+    CHECK(awaiting_record_);
+    awaiting_record_ = false;
+    if (prefix_prefill_) {
+      return;
+    }
+    const double u_cur = step_coord(current_step_);
+    const bool prev_has_d0 = has_d0_;
+    const bool prev_has_d1 = has_d1_;
+    float inv_du1 = 0.0f;
+    float inv_du2 = 0.0f;
+    if (prev_has_d0 && options_.n_derivatives >= 1) {
+      const double du1 = u_cur - u_last_;
+      CHECK_NE(du1, 0.0);
+      inv_du1 = static_cast<float>(1.0 / du1);
+      if (prev_has_d1 && options_.n_derivatives >= 2) {
+        const double du2 = u_cur - u_prev_;
+        CHECK_NE(du2, 0.0);
+        inv_du2 = static_cast<float>(1.0 / du2);
+        has_d2_ = true;
+      }
+      has_d1_ = true;
+      u_prev_ = u_last_;
+    }
+    has_d0_ = true;
+    u_last_ = u_cur;
+    last_full_step_ = current_step_;
+    fixed_bytes_ = d0.numel() * d0.element_size() *
+                   (1 + (options_.n_derivatives >= 1 ? 1 : 0) +
+                    (options_.n_derivatives >= 2 ? 1 : 0));
+    kernel::musa::dit_taylor_record_update_f32(
+        joint_bf16,
+        d0,
+        d1,
+        d2,
+        prev_has_d0 && options_.n_derivatives >= 1,
+        prev_has_d1 && options_.n_derivatives >= 2,
+        inv_du1,
+        inv_du2);
+  }
+#endif
+
+  std::pair<float, float> predict_coeffs() const {
+    CHECK(!awaiting_record_ && !prefix_prefill_ && has_d0_);
+    const double u_cur = step_coord(current_step_);
+    double dt = u_cur - u_last_;
+    if (has_d1_ && max_ratio_ > 0.0) {
+      const double du_prev = u_last_ - u_prev_;
+      if (du_prev != 0.0) {
+        const double limit = max_ratio_ * std::abs(du_prev);
+        if (std::abs(dt) > limit) {
+          dt = std::copysign(limit, dt);
+        }
+      }
+    }
+    const float c1 = has_d1_ ? static_cast<float>(dt * c1_scale_) : 0.0f;
+    const float c2 =
+        (has_d2_ && options_.n_derivatives >= 2)
+            ? static_cast<float>(dt * (u_cur - u_prev_) * c2_scale_)
+            : 0.0f;
+    return {c1, c2};
   }
 
   torch::Tensor predict(torch::IntArrayRef expected_sizes,
@@ -757,13 +1011,13 @@ class RequestTaylorSeer final {
     CHECK(expected_sizes == derivatives_[0].sizes())
         << "TaylorSeer phase/shape changed";
     CHECK(device == derivatives_[0].device());
-    const int64_t elapsed = current_step_ - last_full_step_;
-    CHECK_GT(elapsed, 0);
+    auto [c1, c2] = predict_coeffs();
     auto result = derivatives_[0].clone();
-    double coefficient = 1.0;
-    for (size_t order = 1; order < derivatives_.size(); ++order) {
-      coefficient *= static_cast<double>(elapsed) / static_cast<double>(order);
-      result.add_(derivatives_[order] * coefficient);
+    if (c1 != 0.0f && derivatives_.size() >= 2) {
+      result.add_(derivatives_[1], c1);
+    }
+    if (c2 != 0.0f && derivatives_.size() >= 3) {
+      result.add_(derivatives_[2], c2);
     }
     return result.to(scalar_type);
   }
@@ -776,10 +1030,15 @@ class RequestTaylorSeer final {
 
   int64_t full_steps() const { return full_steps_; }
   int64_t hit_steps() const { return hit_steps_; }
+  int64_t max_order() const { return options_.n_derivatives; }
+  bool use_sigma_space() const { return use_sigma_space_; }
   int64_t available_order() const {
-    return static_cast<int64_t>(derivatives_.size()) - 1;
+    return has_d2_ ? 2 : (has_d1_ ? 1 : (has_d0_ ? 0 : -1));
   }
   int64_t bytes() const {
+    if (fixed_bytes_ > 0) {
+      return fixed_bytes_;
+    }
     int64_t size = 0;
     for (const auto& derivative : derivatives_) {
       size += derivative.numel() * derivative.element_size();
@@ -790,6 +1049,13 @@ class RequestTaylorSeer final {
  private:
   TaylorSeerOptions options_;
   int64_t total_steps_;
+  std::vector<double> step_sigmas_;
+  std::vector<bool> anchor_mask_;
+  bool has_custom_anchors_ = false;
+  bool use_sigma_space_ = false;
+  double c1_scale_ = 1.0;
+  double c2_scale_ = 1.0;
+  double max_ratio_ = 0.0;
   int64_t current_step_ = 0;
   int64_t last_full_step_ = 0;
   int64_t first_eligible_step_ = 1;
@@ -797,6 +1063,12 @@ class RequestTaylorSeer final {
   int64_t hit_steps_ = 0;
   bool prefix_prefill_ = false;
   bool awaiting_record_ = false;
+  bool has_d0_ = false;
+  bool has_d1_ = false;
+  bool has_d2_ = false;
+  double u_last_ = 0.0;
+  double u_prev_ = 0.0;
+  int64_t fixed_bytes_ = 0;
   torch::Tensor source_identity_;
   torch::Tensor prompt_identity_;
   std::vector<torch::Tensor> derivatives_;
@@ -1110,6 +1382,7 @@ class AttentionImpl final : public torch::nn::Module {
                               torch::nn::Sequential(layer::AddMatmul(
                                   dim, dim, /*with_bias=*/false, options)));
   }
+  void set_layer_index(int64_t index) { layer_index_ = index; }
   bool uses_fp8_qkv() const {
 #if defined(USE_MUSA)
     return static_cast<bool>(qkv_fp8_);
@@ -1260,12 +1533,37 @@ class AttentionImpl final : public torch::nn::Module {
             sp_ipc != nullptr && sp_ipc->enabled &&
             sp_ipc->world_size == sp_size && qkv_bytes <= sp_ipc->staging_bytes;
 
+        const bool use_push = use_ipc && sp_ipc_use_push();
         if (decode) {
           CHECK(cache->key.defined() && cache->value.defined());
-          CHECK_EQ(cache->key.size(1), h_loc);
-          CHECK_EQ(cache->key.size(2), prefix + s_tot);
+          torch::Tensor& active_k = cache->key;
+          torch::Tensor& active_v = cache->value;
+          CHECK_EQ(active_k.size(1), h_loc);
+          CHECK_EQ(active_k.size(2), prefix + s_tot);
           torch::Tensor q_target;
-          if (use_ipc) {
+          if (use_push) {
+            kernel::musa::dit_fused_qkv_qknorm_rope_sp_push_bf16(
+                proj_contig,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                layout.rope_cos,
+                layout.rope_sin,
+                sp_ipc->peer_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                sp_ipc->staging_bytes,
+                eps);
+            q_target = kernel::musa::dit_sp_ipc_unpack_local_qkv_bf16(
+                sp_ipc->peer_signals,
+                sp_ipc->local_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                s_loc,
+                h_loc,
+                active_k,
+                active_v,
+                /*kv_offset=*/prefix);
+          } else if (use_ipc) {
             kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
                 proj_contig,
                 norm_q_->weight(),
@@ -1283,8 +1581,8 @@ class AttentionImpl final : public torch::nn::Module {
                 sp_ipc->world_size,
                 s_loc,
                 h_loc,
-                cache->key,
-                cache->value,
+                active_k,
+                active_v,
                 /*kv_offset=*/prefix);
           } else {
             auto send_qkv = kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_bf16(
@@ -1298,19 +1596,44 @@ class AttentionImpl final : public torch::nn::Module {
             auto recv_qkv = torch::empty_like(send_qkv);
             sp->all_to_all_single(recv_qkv, send_qkv);
             q_target = kernel::musa::dit_sp_unpack_qkv_to_kvcache_bf16(
-                recv_qkv, cache->key, cache->value, /*kv_offset=*/prefix);
+                recv_qkv, active_k, active_v, /*kv_offset=*/prefix);
           }
-          auto head_output = transformer_attention(
-              q_target,
-              cache->key,
-              cache->value,
-              layout.allowed_attention,
-              prefix,
-              /*is_causal=*/false);
-          if (use_ipc) {
-            kernel::musa::dit_sp_pack_attn_out_into_bf16(
-                head_output, sp_size, sp_ipc->local_staging,
+          const int32_t s2d = sparse_2d_mode(
+              /*decode=*/true, s_tot, layout.allowed_attention.defined());
+          auto head_output =
+              (s2d > 0)
+                  ? run_2d_sparse_attention(
+                        q_target, active_k, active_v, prefix, s2d)
+                  : transformer_attention(q_target,
+                                          active_k,
+                                          active_v,
+                                          layout.allowed_attention,
+                                          prefix,
+                                          /*is_causal=*/false);
+          if (use_push) {
+            kernel::musa::dit_sp_pack_attn_out_push_bf16(
+                head_output,
+                sp_ipc->peer_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
                 sp_ipc->staging_bytes);
+            auto bshd_out =
+                kernel::musa::dit_sp_ipc_unpack_local_attn_out_bshd_bf16(
+                    sp_ipc->peer_signals,
+                    sp_ipc->local_staging,
+                    sp_ipc->rank,
+                    sp_ipc->world_size,
+                    s_loc,
+                    h_loc,
+                    sp_ipc->staging_bytes,
+                    proj_contig.options());
+            return output_->forward(bshd_out);
+          }
+          if (use_ipc) {
+            void* slot1_dst =
+                static_cast<uint8_t*>(sp_ipc->local_staging) + sp_ipc->staging_bytes;
+            kernel::musa::dit_sp_pack_attn_out_into_bf16(
+                head_output, sp_size, slot1_dst, sp_ipc->staging_bytes);
             auto bshd_out = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_bf16(
                 sp_ipc->peer_staging,
                 sp_ipc->peer_signals,
@@ -1318,6 +1641,7 @@ class AttentionImpl final : public torch::nn::Module {
                 sp_ipc->world_size,
                 s_loc,
                 h_loc,
+                sp_ipc->staging_bytes,
                 proj_contig.options());
             return output_->forward(bshd_out);
           }
@@ -1361,7 +1685,29 @@ class AttentionImpl final : public torch::nn::Module {
           auto tgt_cos = layout.rope_cos.slice(0, prefix).contiguous();
           auto tgt_sin = layout.rope_sin.slice(0, prefix).contiguous();
           torch::Tensor q_target;
-          if (use_ipc) {
+          if (use_push) {
+            kernel::musa::dit_fused_qkv_qknorm_rope_sp_push_bf16(
+                tgt_proj,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                tgt_cos,
+                tgt_sin,
+                sp_ipc->peer_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                sp_ipc->staging_bytes,
+                eps);
+            q_target = kernel::musa::dit_sp_ipc_unpack_local_qkv_bf16(
+                sp_ipc->peer_signals,
+                sp_ipc->local_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                s_loc,
+                h_loc,
+                cache->key,
+                cache->value,
+                /*kv_offset=*/prefix);
+          } else if (use_ipc) {
             kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
                 tgt_proj,
                 norm_q_->weight(),
@@ -1401,16 +1747,43 @@ class AttentionImpl final : public torch::nn::Module {
           if (layout.t2i_exact_split && geometry.padding() == 0) {
             auto prefix_out = transformer_attention(
                 pref_q, pref_k, pref_v, torch::Tensor{}, 0, /*is_causal=*/true);
-            auto head_tgt_out = transformer_attention(q_target,
-                                                      cache->key,
-                                                      cache->value,
-                                                      torch::Tensor{},
-                                                      prefix,
-                                                      /*is_causal=*/false);
-            if (use_ipc) {
-              kernel::musa::dit_sp_pack_attn_out_into_bf16(
-                  head_tgt_out, sp_size, sp_ipc->local_staging,
+            const int32_t s2d0 = sparse_2d_mode(/*decode=*/false, s_tot, false);
+            auto head_tgt_out =
+                (s2d0 > 0)
+                    ? run_2d_sparse_attention(
+                          q_target, cache->key, cache->value, prefix, s2d0)
+                    : transformer_attention(q_target,
+                                            cache->key,
+                                            cache->value,
+                                            torch::Tensor{},
+                                            prefix,
+                                            /*is_causal=*/false);
+            if (use_push) {
+              kernel::musa::dit_sp_pack_attn_out_push_bf16(
+                  head_tgt_out,
+                  sp_ipc->peer_staging,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
                   sp_ipc->staging_bytes);
+              auto target_bshd =
+                  kernel::musa::dit_sp_ipc_unpack_local_attn_out_bshd_bf16(
+                      sp_ipc->peer_signals,
+                      sp_ipc->local_staging,
+                      sp_ipc->rank,
+                      sp_ipc->world_size,
+                      s_loc,
+                      h_loc,
+                      sp_ipc->staging_bytes,
+                      proj_contig.options());
+              auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
+              return output_->forward(
+                  torch::cat({prefix_bshd, target_bshd}, 1));
+            }
+            if (use_ipc) {
+              void* slot1_dst =
+                  static_cast<uint8_t*>(sp_ipc->local_staging) + sp_ipc->staging_bytes;
+              kernel::musa::dit_sp_pack_attn_out_into_bf16(
+                  head_tgt_out, sp_size, slot1_dst, sp_ipc->staging_bytes);
               auto target_bshd = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_bf16(
                   sp_ipc->peer_staging,
                   sp_ipc->peer_signals,
@@ -1418,6 +1791,7 @@ class AttentionImpl final : public torch::nn::Module {
                   sp_ipc->world_size,
                   s_loc,
                   h_loc,
+                  sp_ipc->staging_bytes,
                   proj_contig.options());
               auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
               return output_->forward(
@@ -1441,9 +1815,32 @@ class AttentionImpl final : public torch::nn::Module {
                                       /*is_causal=*/false);
             auto prefix_out =
                 sp->gather_prefix_heads(head_output.slice(2, 0, prefix));
+            if (use_push) {
+              kernel::musa::dit_sp_pack_attn_out_push_bf16(
+                  head_output.slice(2, prefix),
+                  sp_ipc->peer_staging,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  sp_ipc->staging_bytes);
+              auto target_bshd =
+                  kernel::musa::dit_sp_ipc_unpack_local_attn_out_bshd_bf16(
+                      sp_ipc->peer_signals,
+                      sp_ipc->local_staging,
+                      sp_ipc->rank,
+                      sp_ipc->world_size,
+                      s_loc,
+                      h_loc,
+                      sp_ipc->staging_bytes,
+                      proj_contig.options());
+              auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
+              return output_->forward(
+                  torch::cat({prefix_bshd, target_bshd}, 1));
+            }
             if (use_ipc) {
+              void* slot1_dst =
+                  static_cast<uint8_t*>(sp_ipc->local_staging) + sp_ipc->staging_bytes;
               kernel::musa::dit_sp_pack_attn_out_into_bf16(
-                  head_output.slice(2, prefix), sp_size, sp_ipc->local_staging,
+                  head_output.slice(2, prefix), sp_size, slot1_dst,
                   sp_ipc->staging_bytes);
               auto target_bshd = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_bf16(
                   sp_ipc->peer_staging,
@@ -1452,6 +1849,7 @@ class AttentionImpl final : public torch::nn::Module {
                   sp_ipc->world_size,
                   s_loc,
                   h_loc,
+                  sp_ipc->staging_bytes,
                   proj_contig.options());
               auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
               return output_->forward(
@@ -1738,6 +2136,105 @@ class AttentionImpl final : public torch::nn::Module {
   }
 
  private:
+#if defined(USE_MUSA)
+  static bool sp_ipc_use_push() {
+    static const bool use_push = []() {
+      const char* env = std::getenv("XLLM_DIT_SP_IPC_MODE");
+      return env != nullptr && std::string_view(env) == "push";
+    }();
+    return use_push;
+  }
+
+  static std::pair<int64_t, int64_t> parse_block_range(const char* env,
+                                                       int64_t def_lo,
+                                                       int64_t def_hi) {
+    if (env == nullptr || env[0] == '\0') {
+      return {def_lo, def_hi};
+    }
+    std::string str(env);
+    auto comma = str.find(',');
+    if (comma == std::string::npos) {
+      return {def_lo, def_hi};
+    }
+    return {std::stoll(str.substr(0, comma)),
+            std::stoll(str.substr(comma + 1))};
+  }
+
+ public:
+  static int64_t& current_decode_step_tls() {
+    thread_local int64_t step = 1;
+    return step;
+  }
+
+  static int64_t sparse_2d_start_step() {
+    static const int64_t st = []() -> int64_t {
+      const char* env = std::getenv("QWEN_IMAGE21_2D_SPARSE_START_STEP");
+      if (env == nullptr || env[0] == '\0') return 1;
+      return std::max<int64_t>(1, std::stoll(env));
+    }();
+    return st;
+  }
+
+  static int64_t min_dense_warmup_end_step() {
+    int64_t end_step = 1;
+    const char* s2d = std::getenv("QWEN_IMAGE21_2D_SPARSE_ATTN");
+    if (s2d != nullptr && std::atoi(s2d) > 0) {
+      end_step = std::max(end_step, sparse_2d_start_step());
+    }
+    return end_step;
+  }
+
+ private:
+
+  int32_t sparse_2d_mode(bool decode, int64_t target_tokens, bool has_mask) const {
+    if (target_tokens != 16384 || has_mask) {
+      return 0;
+    }
+    static const int32_t mode = []() -> int32_t {
+      const char* env = std::getenv("QWEN_IMAGE21_2D_SPARSE_ATTN");
+      if (env == nullptr || env[0] == '\0') return 0;
+      return static_cast<int32_t>(std::atoi(env));
+    }();
+    if (mode <= 0) {
+      return 0;
+    }
+    if (decode) {
+      if (current_decode_step_tls() < sparse_2d_start_step()) {
+        return 0;
+      }
+      static const auto range = parse_block_range(
+          std::getenv("QWEN_IMAGE21_2D_SPARSE_BLOCKS"), 2, 29);
+      return (layer_index_ >= range.first && layer_index_ <= range.second)
+                 ? mode
+                 : 0;
+    }
+    static const auto s0_range = parse_block_range(
+        std::getenv("QWEN_IMAGE21_2D_SPARSE_STEP0_BLOCKS"), 999, -1);
+    return (layer_index_ >= s0_range.first && layer_index_ <= s0_range.second)
+               ? mode
+               : 0;
+  }
+
+  static torch::Tensor run_2d_sparse_attention(const torch::Tensor& q_target,
+                                               const torch::Tensor& k_cache,
+                                               const torch::Tensor& v_cache,
+                                               int64_t prefix,
+                                               int32_t mode) {
+    if (mode == 1) {
+      auto [k_pool, v_pool] =
+          kernel::musa::dit_2d_pool2x2_kv_bf16(k_cache, v_cache, prefix);
+      return transformer_attention(
+          q_target, k_pool, v_pool, torch::Tensor{}, prefix, /*is_causal=*/false);
+    }
+    auto [q_t, k_t, v_t] = kernel::musa::dit_2d_sparse_pack_qkv_bf16(
+        q_target, k_cache, v_cache, prefix, mode);
+    auto out_t = transformer_attention(
+        q_t, k_t, v_t, torch::Tensor{}, prefix, /*is_causal=*/false);
+    return kernel::musa::dit_2d_sparse_unpack_out_bf16(out_t);
+  }
+#endif
+
+  int64_t layer_index_ = 0;
   int64_t heads_, head_dim_;
   layer::ColumnParallelLinear qkv_{nullptr};
   RmsNorm norm_q_{nullptr}, norm_k_{nullptr};
@@ -2106,8 +2603,10 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
             layer::AddMatmul(dim, 4 * dim, /*with_bias=*/false, options)));
     blocks_ = register_module("transformer_blocks", torch::nn::ModuleList());
     for (int64_t i = 0; i < config_.num_layers; ++i) {
-      blocks_->push_back(
-          qwen_image_21::TransformerBlock(config_, process_group, options));
+      auto blk =
+          qwen_image_21::TransformerBlock(config_, process_group, options);
+      blk->attention()->set_layer_index(i);
+      blocks_->push_back(std::move(blk));
     }
     norm_ = register_module(
         "norm_out",
@@ -2499,6 +2998,39 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
     return (sp != nullptr && !use_sharded_io) ? sp->gather_target(result)
                                               : result;
   }
+
+#if defined(USE_MUSA)
+  // Wave 3B: Fused SP-sharded TaylorSeer HitGraph body:
+  // time_ -> norm_scale -> dit_taylor_predict_adaln_bf16 -> output_ -> dit_euler_update_bf16.
+  torch::Tensor forward_decode_taylorseer_hit_fused_euler(
+      const torch::Tensor& latents_shard,
+      const torch::Tensor& raw_timestep,
+      const torch::Tensor& delta_sigma,
+      const torch::Tensor& coeffs_f32,
+      const qwen_image_21::PrefixKVCache* cache,
+      const torch::Tensor& d0,
+      const torch::Tensor& d1,
+      const torch::Tensor& d2,
+      bool use_sp_layout) {
+    CHECK(cache != nullptr && cache->ready());
+    const auto& active_layout =
+        use_sp_layout ? cache->sp_decode_layout() : cache->decode_layout();
+    auto t = (raw_timestep.expand({1}).to(latents_shard.options()) / 1000.0)
+                 .reshape({1});
+    if (config_.causal_condition) {
+      t = torch::cat({t, torch::zeros_like(t)});
+    }
+    auto time = time_->forward(t, latents_shard);
+    const auto out_scale =
+        norm_->compute_scale(time, active_layout, /*decode=*/true);
+    auto normalized = kernel::musa::dit_taylor_predict_adaln_bf16(
+        d0, d1, d2, coeffs_f32, out_scale, static_cast<float>(norm_->eps()));
+    auto noise =
+        output_->forward(normalized.slice(1, active_layout.prefix_tokens));
+    return kernel::musa::dit_euler_update_bf16(
+        latents_shard, noise, delta_sigma);
+  }
+#endif
 
   // Wave 2: Single-GPU Batch-CFG (B=2) decode pass sharing time_, modulation_,
   // out_scale, and image_in_ once per step, and batching all 32 blocks' GEMMs/norms/MLP.

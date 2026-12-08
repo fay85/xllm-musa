@@ -682,6 +682,23 @@ __global__ void dit_vae_pad_halos_bf16_kernel(
   }
 }
 
+
+__global__ void dit_vae_merge_rgba_u8_kernel(const uint32_t* __restrict__ src,
+                                             uint32_t* __restrict__ dst,
+                                             int64_t P,
+                                             int64_t H,
+                                             int64_t W_loc) {
+  const int64_t w = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t h = static_cast<int64_t>(blockIdx.y);
+  const int64_t p = static_cast<int64_t>(blockIdx.z);
+  if (w >= W_loc) {
+    return;
+  }
+  const int64_t W_tot = P * W_loc;
+  const uint32_t px = src[(p * H + h) * W_loc + w];
+  dst[h * W_tot + p * W_loc + w] = px;
+}
+
 }  // namespace
 
 torch::Tensor dit_vae_upsample2x_nearest(const torch::Tensor& input) {
@@ -1209,6 +1226,37 @@ torch::Tensor dit_vae_pad_halos_bf16(const torch::Tensor& input,
       write_right,
       has_left,
       has_right);
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+
+torch::Tensor dit_vae_merge_rgba_u8(const torch::Tensor& gathered_stripes) {
+  CHECK_EQ(gathered_stripes.dim(), 5);
+  CHECK_EQ(gathered_stripes.size(1), 1);
+  CHECK_EQ(gathered_stripes.size(4), 4);
+  CHECK(gathered_stripes.scalar_type() == torch::kUInt8 &&
+        gathered_stripes.is_contiguous());
+  const int64_t P = gathered_stripes.size(0);
+  const int64_t H = gathered_stripes.size(2);
+  const int64_t W_loc = gathered_stripes.size(3);
+  auto out = torch::empty({1, H, P * W_loc, 4}, gathered_stripes.options());
+  if (P == 0 || H == 0 || W_loc == 0) {
+    return out;
+  }
+  const dim3 grid(static_cast<uint32_t>((W_loc + 255) / 256),
+                  static_cast<uint32_t>(H),
+                  static_cast<uint32_t>(P));
+  const c10::DeviceGuard guard(gathered_stripes.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(gathered_stripes.device().index())
+          .stream();
+  dit_vae_merge_rgba_u8_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const uint32_t*>(gathered_stripes.data_ptr<uint8_t>()),
+      reinterpret_cast<uint32_t*>(out.data_ptr<uint8_t>()),
+      P,
+      H,
+      W_loc);
   C10_MUSA_CHECK(musaGetLastError());
   return out;
 }

@@ -134,6 +134,69 @@ torch::Tensor dit_sp_ipc_pull_attn_out_bshd_bf16(
     int32_t sp_size,
     int64_t s_loc,
     int64_t h_loc,
+    int64_t slot_bytes,
     const torch::TensorOptions& options);
+
+
+// Wave 3B MTLink 2-slot P2P PUSH fast-path: write packed QKV directly to
+// peers' slot-0 staging [P, 3, H_loc, S_loc, 128], then 1-barrier local unpack.
+void dit_fused_qkv_qknorm_rope_sp_push_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    void* const* peer_staging,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t slot_bytes,
+    float eps);
+
+torch::Tensor dit_sp_ipc_unpack_local_qkv_bf16(
+    void* const* peer_signals,
+    void* local_staging,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t s_loc,
+    int64_t h_loc,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset);
+
+void dit_sp_pack_attn_out_push_bf16(
+    const torch::Tensor& attn_out,
+    void* const* peer_staging,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t slot_bytes);
+
+torch::Tensor dit_sp_ipc_unpack_local_attn_out_bshd_bf16(
+    void* const* peer_signals,
+    void* local_staging,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t s_loc,
+    int64_t h_loc,
+    int64_t slot_bytes,
+    const torch::TensorOptions& options);
+
+// Wave 3B 2D Sparse Attention Mode 1: 2x2 Uniform Spatial KV-Pooling on 128x128.
+// Keeps prefix [0, prefix) exact and avg-pools [prefix, prefix+16384) -> 4096.
+std::pair<torch::Tensor, torch::Tensor> dit_2d_pool2x2_kv_bf16(
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    int64_t prefix);
+
+// Wave 3B 2D Sparse Attention Mode 2/3/4: 16-tile (4x4 of 32x32) Local-Halo
+// (mode 2: 48x48 + 880 global; mode 3: 64x64 + 768; mode 4: 40x40 + 924).
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+dit_2d_sparse_pack_qkv_bf16(
+    const torch::Tensor& q_target,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    int64_t prefix,
+    int32_t mode);
+
+torch::Tensor dit_2d_sparse_unpack_out_bf16(const torch::Tensor& out_tiles);
 
 }  // namespace xllm::kernel::musa

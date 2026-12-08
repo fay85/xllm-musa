@@ -82,6 +82,15 @@ class NonStreamCall : public Call {
     return true;
   }
 
+  // Zero-copy raw JSON finish (takes ownership of heap-allocated char[] buffer).
+  bool write_raw_json_and_finish(char* json_buf, size_t json_len) {
+    controller_->response_attachment().append_user_data(
+        json_buf, json_len, [](void* p) { delete[] static_cast<char*>(p); });
+    XLLM_VERBOSE_TRACE() << "event=response_serialized x-request-id="
+                         << x_request_id_;
+    return true;
+  }
+
   // For non stream response with json and binary payload
   bool write_and_finish(Response& response, const std::string& binary_payload) {
     if (!write_and_finish(response)) {

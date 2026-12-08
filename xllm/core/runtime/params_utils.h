@@ -126,4 +126,6 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
 
 bool torch_tensor_to_proto_tensor(const torch::Tensor& torch_tensor,
                                   proto::Tensor* proto_tensor);
+
+void enable_inproc_dit_output_handoff();
 }  // namespace xllm
