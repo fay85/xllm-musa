@@ -101,7 +101,11 @@ __global__ void dit_quantize_fp8_per_row_kernel(
     const __mt_bfloat16* __restrict__ input,
     uint64_t* __restrict__ output,
     float* __restrict__ scales) {
+  static_assert(Width % (kThreads * kValues) == 0,
+                "Width must be a multiple of kThreads * kValues");
   constexpr int32_t kVectorGroups = Width / (kThreads * kValues);
+  static_assert(kVectorGroups >= 1 && kVectorGroups <= 3,
+                "kVectorGroups out of supported unroll range [1, 3]");
   const int64_t row = blockIdx.x;
   const int32_t lane = threadIdx.x;
   const bf16x8_t* src_g =

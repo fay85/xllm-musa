@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/config/dit_config.h"
 #if defined(USE_MUSA)
 #include "core/framework/config/execution_config.h"
+#include "core/kernels/musa/dit_adaln_fused.h"
 #include "models/dit/pipelines/qwen_image_21_graph.h"
 #endif
 #include "core/framework/config/kv_cache_config.h"
@@ -917,16 +918,62 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       // Every rank still runs the positive branch for cross-CFG VAE groups.
       return forward_branch(/*is_positive=*/true);
     };
+    const auto sigmas_t = scheduler->sigmas();
+    const auto deltas_t =
+        sigmas_t.slice(0, 1) - sigmas_t.slice(0, 0, timesteps.size(0));
     auto eager_step = [&](const torch::Tensor& sample, int64_t i) {
+#if defined(USE_MUSA)
+      const bool can_batch_cfg =
+          i >= 1 && cfg_size_ == 1 && use_cfg && sp_size_ == 1 &&
+          !use_taylorseer_ && positive_cache != nullptr &&
+          positive_cache->ready() && negative_cache != nullptr &&
+          negative_cache->ready() &&
+          sample.device().type() == torch::kPrivateUse1 &&
+          sample.scalar_type() == torch::kBFloat16 &&
+          !positive_layout.has_padding && !negative_layout.has_padding;
+      if (can_batch_cfg) {
+        auto timestep = timesteps[i].expand({1}).to(options_) / 1000.0;
+        auto [joint_pair, noise_pair] = transformer_->forward_decode_cfg_pair(
+            sample,
+            timestep,
+            positive_layout,
+            negative_layout,
+            positive_cache,
+            negative_cache);
+        (void)joint_pair;
+        return kernel::musa::dit_cfg_euler_update_bf16(
+            sample, noise_pair, deltas_t[i], params.true_cfg_scale);
+      }
+#endif
       auto noise = predict_noise(sample, timesteps[i], i);
       return scheduler->step(noise, timesteps[i], sample).to(options_);
     };
     latents = eager_step(latents, /*i=*/0);
 #if defined(USE_MUSA)
+    const bool batch_cfg_decode =
+        cfg_size_ == 1 && use_cfg && sp_size_ == 1 &&
+        positive_cache != nullptr && positive_cache->ready() &&
+        negative_cache != nullptr && negative_cache->ready() &&
+        latents.device().type() == torch::kPrivateUse1 &&
+        latents.scalar_type() == torch::kBFloat16 &&
+        !positive_layout.has_padding && !negative_layout.has_padding;
     if (decode_graph != nullptr && !use_branch_graph) {
       auto decode_step = [&](const torch::Tensor& sample,
                              const torch::Tensor& timestep,
                              const torch::Tensor& delta_sigma) {
+        if (batch_cfg_decode) {
+          auto g_t = timestep.expand({1}).to(options_) / 1000.0;
+          auto [joint_pair, noise_pair] = transformer_->forward_decode_cfg_pair(
+              sample,
+              g_t,
+              positive_layout,
+              negative_layout,
+              positive_cache,
+              negative_cache);
+          (void)joint_pair;
+          return kernel::musa::dit_cfg_euler_update_bf16(
+              sample, noise_pair, delta_sigma, params.true_cfg_scale);
+        }
         auto noise = predict_noise(sample, timestep, /*i=*/0);
         return FlowMatchEulerDiscreteSchedulerImpl::euler_update(
                    sample, noise, delta_sigma)
@@ -934,12 +981,81 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             .to(options_);
       };
       latents = decode_graph->run(
-          latents, timesteps, scheduler->sigmas(), eager_step, decode_step);
+          latents, timesteps, sigmas_t, eager_step, decode_step);
       decode_graph->reset_request();
       decode_graph_lock.unlock();
     } else if (decode_graph != nullptr && use_branch_graph) {
       for (int64_t i = 1; i < timesteps.size(0); ++i) {
         const auto raw_t = timesteps[i];
+        if (batch_cfg_decode && positive_ts != nullptr &&
+            negative_ts != nullptr) {
+          positive_ts->bind(positive_layout.source_indices, positive.embeddings);
+          negative_ts->bind(negative_layout.source_indices, negative.embeddings);
+          const bool approx_pos =
+              positive_ts->begin_step(i + 1, /*prefix_prefill=*/false);
+          const bool approx_neg =
+              negative_ts->begin_step(i + 1, /*prefix_prefill=*/false);
+          if (approx_pos && approx_neg) {
+            auto t_in = raw_t.expand({1}).to(options_) / 1000.0;
+            auto noise_pair = transformer_->forward_decode_taylorseer_hit_pair(
+                latents, t_in, positive_cache, positive_ts.get(), negative_ts.get());
+            latents = kernel::musa::dit_cfg_euler_update_bf16(
+                latents, noise_pair, deltas_t[i], params.true_cfg_scale);
+            continue;
+          }
+          if (!approx_pos && !approx_neg) {
+            auto [joint_pair, noise_pair] = decode_graph->run_pair_branch(
+                latents,
+                raw_t,
+                [&](const torch::Tensor& g_sample,
+                    const torch::Tensor& g_raw_t) {
+                  auto g_t = g_raw_t.expand({1}).to(options_) / 1000.0;
+                  return transformer_->forward_decode_cfg_pair(
+                      g_sample,
+                      g_t,
+                      positive_layout,
+                      negative_layout,
+                      positive_cache,
+                      negative_cache);
+                },
+                /*need_joint=*/true);
+            positive_ts->record(joint_pair.slice(0, 0, 1));
+            negative_ts->record(joint_pair.slice(0, 1, 2));
+            latents = kernel::musa::dit_cfg_euler_update_bf16(
+                latents, noise_pair, deltas_t[i], params.true_cfg_scale);
+            continue;
+          }
+          // Asymmetric fallback (unreachable with shared TaylorSeerOptions)
+          auto run_one = [&](bool is_pos, bool approx) {
+            const auto& emb = (is_pos ? positive : negative).embeddings;
+            const auto& lay = is_pos ? positive_layout : negative_layout;
+            auto* c = is_pos ? positive_cache : negative_cache;
+            auto* ts = is_pos ? positive_ts.get() : negative_ts.get();
+            if (approx) {
+              auto t_in = raw_t.expand({1}).to(options_) / 1000.0;
+              return transformer_->forward_decode_taylorseer_hit(
+                  latents, t_in, lay, c, ts, nullptr);
+            }
+            auto [j, n] = decode_graph->run_branch(
+                is_pos,
+                latents,
+                raw_t,
+                [&](const torch::Tensor& g_s, const torch::Tensor& g_rt) {
+                  auto g_t = g_rt.expand({1}).to(options_) / 1000.0;
+                  return transformer_->forward_decode_full_with_joint(
+                      g_s, emb, g_t, lay, c, nullptr);
+                },
+                true);
+            ts->record(j);
+            return n;
+          };
+          auto pn = run_one(true, approx_pos);
+          auto nn = run_one(false, approx_neg);
+          auto noise = qwen_image_21::combine_cfg_noise(
+              pn, nn, params.true_cfg_scale);
+          latents = scheduler->step(noise, raw_t, latents).to(options_);
+          continue;
+        }
         auto forward_branch_graphed = [&](bool is_positive) {
           const auto& branch_embed =
               (is_positive ? positive : negative).embeddings;

@@ -31,4 +31,10 @@ void dit_vae_duplicate_upsample2x_add_inplace(torch::Tensor& dst,
                                               const torch::Tensor& input,
                                               int64_t factor_t);
 
+
+torch::Tensor dit_vae_channel_norm_bf16(const torch::Tensor& input,
+                                        const torch::Tensor& gamma,
+                                        float scale,
+                                        bool apply_silu);
+
 }  // namespace xllm::kernel::musa

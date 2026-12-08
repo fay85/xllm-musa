@@ -118,12 +118,12 @@ __global__ void dit_adaln_fused_kernel(
     int64_t scale_batch_stride,
     int64_t scale_seq_stride,
     float eps) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t s = static_cast<int64_t>(blockIdx.x);
+  const int64_t b = static_cast<int64_t>(blockIdx.y);
+  const int64_t row = b * seq_len + s;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int64_t b = row / seq_len;
-  const int64_t s = row - b * seq_len;
   const int32_t idx0 = tid;
   const int32_t idx1 = tid + kThreads;
 
@@ -146,36 +146,58 @@ __global__ void dit_adaln_fused_kernel(
     store_b128_slc_new(&hidden_row[idx1], __builtin_convertvector(f1, bf16x8_t));
   }
 
-  float sum = f32x8_sum(f0) + f32x8_sum(f1);
-  float sq = f32x8_sqsum(f0) + f32x8_sqsum(f1);
-
-  __shared__ float smem_sum[kNumWarps];
+  // Hybrid adaptive variance: 1-pass in normal regime (var >= 1e-3 * e2 -> >=14b exact
+  // mantissa), with block-uniform exact 2-pass register fallback on large-DC cancellation.
+  __shared__ float smem_red[kNumWarps];
   __shared__ float smem_sq[kNumWarps];
-  __shared__ float s_mean;
+  __shared__ float s_scalar;
   __shared__ float s_inv_std;
+  __shared__ int32_t s_needs_two_pass;
 
-  sum = warp_sum(sum);
-  sq = warp_sum(sq);
+  float sum = warp_sum(f32x8_sum(f0) + f32x8_sum(f1));
+  float sq = warp_sum(f32x8_sqsum(f0) + f32x8_sqsum(f1));
   if (lane == 0) {
-    smem_sum[warp] = sum;
+    smem_red[warp] = sum;
     smem_sq[warp] = sq;
   }
   __syncthreads();
   if (warp == 0) {
-    float ts = (lane < kNumWarps) ? smem_sum[lane] : 0.0f;
-    float tq = (lane < kNumWarps) ? smem_sq[lane] : 0.0f;
-    ts = warp_sum(ts);
-    tq = warp_sum(tq);
+    float ts = warp_sum((lane < kNumWarps) ? smem_red[lane] : 0.0f);
+    float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
     if (lane == 0) {
       constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
       const float m = ts * kInvDim;
-      const float var = fmaxf(tq * kInvDim - m * m, 0.0f);
-      s_mean = m;
-      s_inv_std = rsqrtf(var + eps);
+      const float e2 = tq * kInvDim;
+      const float var = e2 - m * m;
+      s_scalar = m;
+      if (var < 1.0e-3f * e2) {
+        s_needs_two_pass = 1;
+      } else {
+        s_needs_two_pass = 0;
+        s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+      }
     }
   }
   __syncthreads();
-  const float mean = s_mean;
+  const float mean = s_scalar;
+  f0 = f0 - mean;
+  f1 = f1 - mean;
+
+  if (__builtin_expect(s_needs_two_pass != 0, 0)) {
+    float csq = warp_sum(f32x8_sqsum(f0) + f32x8_sqsum(f1));
+    if (lane == 0) {
+      smem_sq[warp] = csq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
+      if (lane == 0) {
+        constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
+        s_inv_std = rsqrtf(tq * kInvDim + eps);
+      }
+    }
+    __syncthreads();
+  }
   const float inv_std = s_inv_std;
 
   const bf16x8_t* scale_row = reinterpret_cast<const bf16x8_t*>(
@@ -183,8 +205,8 @@ __global__ void dit_adaln_fused_kernel(
   const f32x8_t sc0 = __builtin_convertvector(scale_row[idx0], f32x8_t);
   const f32x8_t sc1 = __builtin_convertvector(scale_row[idx1], f32x8_t);
 
-  f0 = (f0 - mean) * inv_std * (1.0f + sc0);
-  f1 = (f1 - mean) * inv_std * (1.0f + sc1);
+  f0 = f0 * inv_std * (1.0f + sc0);
+  f1 = f1 * inv_std * (1.0f + sc1);
 
   if constexpr (!OutFp8) {
     bf16x8_t* out_row = reinterpret_cast<bf16x8_t*>(out_bf16 + row * kDim);
@@ -194,20 +216,20 @@ __global__ void dit_adaln_fused_kernel(
     float peak = fmaxf(f32x8_absmax(f0), f32x8_absmax(f1));
     peak = warp_max(peak);
     if (lane == 0) {
-      smem_sum[warp] = peak;
+      smem_red[warp] = peak;
     }
     __syncthreads();
     if (warp == 0) {
-      float t = (lane < kNumWarps) ? smem_sum[lane] : 0.0f;
+      float t = (lane < kNumWarps) ? smem_red[lane] : 0.0f;
       t = warp_max(t);
       if (lane == 0) {
         const float row_scale = fmaxf(t / kMaxFp8, 1.0e-12f);
         out_scales[row] = row_scale;
-        s_mean = __frcp_rn(row_scale);
+        s_scalar = __frcp_rn(row_scale);
       }
     }
     __syncthreads();
-    const float inv_scale = s_mean;
+    const float inv_scale = s_scalar;
     uint64_t* out_row = out_fp8 + row * 512;
     store_b64_slc_new(&out_row[idx0], pack_f32x8_fp8(f0, inv_scale));
     store_b64_slc_new(&out_row[idx1], pack_f32x8_fp8(f1, inv_scale));
@@ -222,12 +244,12 @@ __global__ void dit_bhsd_to_fp8_per_row_kernel(
     int64_t batch_stride,
     int64_t head_stride,
     int64_t seq_stride) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t s = static_cast<int64_t>(blockIdx.x);
+  const int64_t b = static_cast<int64_t>(blockIdx.y);
+  const int64_t row = b * seq_len + s;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int64_t b = row / seq_len;
-  const int64_t s = row - b * seq_len;
 
   const int32_t idx0 = tid;
   const int32_t idx1 = tid + kThreads;
@@ -277,10 +299,10 @@ __global__ void dit_bhsd_to_bshd_bf16_kernel(
     int64_t batch_stride,
     int64_t head_stride,
     int64_t seq_stride) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int64_t s = static_cast<int64_t>(blockIdx.x);
+  const int64_t b = static_cast<int64_t>(blockIdx.y);
+  const int64_t row = b * seq_len + s;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int64_t b = row / seq_len;
-  const int64_t s = row - b * seq_len;
   const int32_t h = tid >> 4;
   const int32_t d = (tid & 15) << 3;
   const int4 raw = *reinterpret_cast<const int4*>(
@@ -301,6 +323,178 @@ inline void resolve_mod_strides(const torch::Tensor& mod,
   CHECK(mod.size(1) == 1 || mod.size(1) == seq_len);
   seq_stride = (mod.size(1) == 1) ? 0 : kDim;
   batch_stride = (mod.size(0) == 1) ? 0 : mod.size(1) * kDim;
+}
+
+
+__global__ void dit_bhsd_pair_to_fp8_per_row_kernel(
+    const __mt_bfloat16* __restrict__ src0,
+    const __mt_bfloat16* __restrict__ src1,
+    uint64_t* __restrict__ out_fp8,
+    float* __restrict__ out_scales,
+    int64_t seq_len,
+    int64_t head_stride0,
+    int64_t seq_stride0,
+    int64_t head_stride1,
+    int64_t seq_stride1) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const bool is_second = row >= seq_len;
+  const int64_t s = is_second ? (row - seq_len) : row;
+  const __mt_bfloat16* base = is_second ? src1 : src0;
+  const int64_t h_stride = is_second ? head_stride1 : head_stride0;
+  const int64_t s_stride = is_second ? seq_stride1 : seq_stride0;
+
+  const int32_t idx0 = tid;
+  const int32_t idx1 = tid + kThreads;
+  const int32_t h0 = idx0 >> 4;
+  const int32_t d0 = (idx0 & 15) << 3;
+  const int32_t h1 = idx1 >> 4;
+  const int32_t d1 = (idx1 & 15) << 3;
+
+  const __mt_bfloat16* bs_ptr = base + s * s_stride;
+  const f32x8_t f0 = __builtin_convertvector(
+      *reinterpret_cast<const bf16x8_t*>(
+          bs_ptr + static_cast<int64_t>(h0) * h_stride + d0),
+      f32x8_t);
+  const f32x8_t f1 = __builtin_convertvector(
+      *reinterpret_cast<const bf16x8_t*>(
+          bs_ptr + static_cast<int64_t>(h1) * h_stride + d1),
+      f32x8_t);
+
+  float peak = fmaxf(f32x8_absmax(f0), f32x8_absmax(f1));
+  __shared__ float smem[kNumWarps];
+  __shared__ float s_inv_scale;
+  peak = warp_max(peak);
+  if (lane == 0) {
+    smem[warp] = peak;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float t = (lane < kNumWarps) ? smem[lane] : 0.0f;
+    t = warp_max(t);
+    if (lane == 0) {
+      const float row_scale = fmaxf(t / kMaxFp8, 1.0e-12f);
+      out_scales[row] = row_scale;
+      s_inv_scale = __frcp_rn(row_scale);
+    }
+  }
+  __syncthreads();
+  const float inv_scale = s_inv_scale;
+  uint64_t* out_row = out_fp8 + row * 512;
+  store_b64_slc_new(&out_row[idx0], pack_f32x8_fp8(f0, inv_scale));
+  store_b64_slc_new(&out_row[idx1], pack_f32x8_fp8(f1, inv_scale));
+}
+
+__global__ void dit_bhsd_pair_to_bshd_bf16_kernel(
+    const __mt_bfloat16* __restrict__ src0,
+    const __mt_bfloat16* __restrict__ src1,
+    __mt_bfloat16* __restrict__ dst,
+    int64_t seq_len,
+    int64_t head_stride0,
+    int64_t seq_stride0,
+    int64_t head_stride1,
+    int64_t seq_stride1) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const bool is_second = row >= seq_len;
+  const int64_t s = is_second ? (row - seq_len) : row;
+  const __mt_bfloat16* base = is_second ? src1 : src0;
+  const int64_t h_stride = is_second ? head_stride1 : head_stride0;
+  const int64_t s_stride = is_second ? seq_stride1 : seq_stride0;
+  const int32_t h = tid >> 4;
+  const int32_t d = (tid & 15) << 3;
+  const int4 raw = *reinterpret_cast<const int4*>(
+      base + static_cast<int64_t>(h) * h_stride + s * s_stride + d);
+  reinterpret_cast<int4*>(dst + row * kDim)[tid] = raw;
+}
+
+__device__ __forceinline__ float fast_silu_mul_bf16(float g, float u) {
+  const float cg = fmaxf(g, -88.0f);
+  return (cg * __frcp_rn(1.0f + __expf(-cg))) * u;
+}
+
+__device__ __forceinline__ bf16x8_t swiglu_vec8_bf16(bf16x8_t gv, bf16x8_t uv) {
+  const f32x8_t g = __builtin_convertvector(gv, f32x8_t);
+  const f32x8_t u = __builtin_convertvector(uv, f32x8_t);
+  f32x8_t r;
+  r[0] = fast_silu_mul_bf16(g[0], u[0]);
+  r[1] = fast_silu_mul_bf16(g[1], u[1]);
+  r[2] = fast_silu_mul_bf16(g[2], u[2]);
+  r[3] = fast_silu_mul_bf16(g[3], u[3]);
+  r[4] = fast_silu_mul_bf16(g[4], u[4]);
+  r[5] = fast_silu_mul_bf16(g[5], u[5]);
+  r[6] = fast_silu_mul_bf16(g[6], u[6]);
+  r[7] = fast_silu_mul_bf16(g[7], u[7]);
+  return __builtin_convertvector(r, bf16x8_t);
+}
+
+__global__ void dit_swiglu_bf16_vec8_kernel(
+    const __mt_bfloat16* __restrict__ input,
+    __mt_bfloat16* __restrict__ output,
+    int64_t width_vec) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const bf16x8_t* src_g =
+      reinterpret_cast<const bf16x8_t*>(input) + row * (width_vec * 2);
+  const bf16x8_t* src_u = src_g + width_vec;
+  bf16x8_t* dst = reinterpret_cast<bf16x8_t*>(output) + row * width_vec;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < width_vec;
+       i += static_cast<int64_t>(blockDim.x)) {
+    store_b128_slc_new(&dst[i], swiglu_vec8_bf16(src_g[i], src_u[i]));
+  }
+}
+
+__global__ void dit_cfg_euler_update_bf16_vec8_kernel(
+    const __mt_bfloat16* __restrict__ sample,
+    const __mt_bfloat16* __restrict__ pos_noise,
+    const __mt_bfloat16* __restrict__ neg_noise,
+    const float* __restrict__ delta_sigma_ptr,
+    __mt_bfloat16* __restrict__ out,
+    int64_t numel_vec,
+    float cfg_scale) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+      static_cast<int64_t>(threadIdx.x);
+  if (idx >= numel_vec) {
+    return;
+  }
+  const float dt = *delta_sigma_ptr;
+  const f32x8_t s = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(sample)[idx], f32x8_t);
+  const f32x8_t p = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(pos_noise)[idx], f32x8_t);
+  const f32x8_t n = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(neg_noise)[idx], f32x8_t);
+  // Match combine_cfg_noise BF16 rounding, then FP32 Euler update -> BF16.
+  const bf16x8_t comb_bf16 =
+      __builtin_convertvector(n + cfg_scale * (p - n), bf16x8_t);
+  const f32x8_t comb = __builtin_convertvector(comb_bf16, f32x8_t);
+  const bf16x8_t next_bf16 = __builtin_convertvector(s + dt * comb, bf16x8_t);
+  store_b128_slc_new(&reinterpret_cast<bf16x8_t*>(out)[idx], next_bf16);
+}
+
+__global__ void dit_cfg_euler_update_bf16_scalar_kernel(
+    const __mt_bfloat16* __restrict__ sample,
+    const __mt_bfloat16* __restrict__ pos_noise,
+    const __mt_bfloat16* __restrict__ neg_noise,
+    const float* __restrict__ delta_sigma_ptr,
+    __mt_bfloat16* __restrict__ out,
+    int64_t numel,
+    float cfg_scale) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+      static_cast<int64_t>(threadIdx.x);
+  if (idx >= numel) {
+    return;
+  }
+  const float dt = *delta_sigma_ptr;
+  const float s = __bfloat162float(sample[idx]);
+  const float p = __bfloat162float(pos_noise[idx]);
+  const float n = __bfloat162float(neg_noise[idx]);
+  const float comb =
+      __bfloat162float(__float2bfloat16_rn(n + cfg_scale * (p - n)));
+  out[idx] = __float2bfloat16_rn(s + dt * comb);
 }
 
 }  // namespace
@@ -325,7 +519,7 @@ torch::Tensor dit_adaln_bf16(const torch::Tensor& hidden,
   const c10::DeviceGuard guard(hidden.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden.device().index()).stream();
-  dit_adaln_fused_kernel<false, false><<<rows, kThreads, 0, stream>>>(
+  dit_adaln_fused_kernel<false, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
       const_cast<__mt_bfloat16*>(reinterpret_cast<const __mt_bfloat16*>(
           hidden.data_ptr<c10::BFloat16>())),
       nullptr,
@@ -368,7 +562,7 @@ std::pair<torch::Tensor, torch::Tensor> dit_adaln_fp8(
   const c10::DeviceGuard guard(hidden.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden.device().index()).stream();
-  dit_adaln_fused_kernel<false, true><<<rows, kThreads, 0, stream>>>(
+  dit_adaln_fused_kernel<false, true><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
       const_cast<__mt_bfloat16*>(reinterpret_cast<const __mt_bfloat16*>(
           hidden.data_ptr<c10::BFloat16>())),
       nullptr,
@@ -415,7 +609,7 @@ torch::Tensor dit_gated_add_adaln_bf16(torch::Tensor& hidden_inout,
   const c10::DeviceGuard guard(hidden_inout.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden_inout.device().index()).stream();
-  dit_adaln_fused_kernel<true, false><<<rows, kThreads, 0, stream>>>(
+  dit_adaln_fused_kernel<true, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
       reinterpret_cast<__mt_bfloat16*>(hidden_inout.data_ptr<c10::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(p.data_ptr<c10::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
@@ -465,7 +659,7 @@ std::pair<torch::Tensor, torch::Tensor> dit_gated_add_adaln_fp8(
   const c10::DeviceGuard guard(hidden_inout.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden_inout.device().index()).stream();
-  dit_adaln_fused_kernel<true, true><<<rows, kThreads, 0, stream>>>(
+  dit_adaln_fused_kernel<true, true><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
       reinterpret_cast<__mt_bfloat16*>(hidden_inout.data_ptr<c10::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(p.data_ptr<c10::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
@@ -505,7 +699,7 @@ std::pair<torch::Tensor, torch::Tensor> dit_bhsd_to_fp8_per_row(
   const c10::DeviceGuard guard(input.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(input.device().index()).stream();
-  dit_bhsd_to_fp8_per_row_kernel<<<rows, kThreads, 0, stream>>>(
+  dit_bhsd_to_fp8_per_row_kernel<<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<c10::BFloat16>()),
       reinterpret_cast<uint64_t*>(out_q.data_ptr()),
       out_s.data_ptr<float>(),
@@ -541,13 +735,173 @@ torch::Tensor dit_bhsd_to_bshd_bf16(const torch::Tensor& input) {
   const c10::DeviceGuard guard(input.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(input.device().index()).stream();
-  dit_bhsd_to_bshd_bf16_kernel<<<rows, 512, 0, stream>>>(
+  dit_bhsd_to_bshd_bf16_kernel<<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), 512, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<c10::BFloat16>()),
       reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
       seq_len,
       input.stride(0),
       input.stride(1),
       input.stride(2));
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+
+std::pair<torch::Tensor, torch::Tensor> dit_bhsd_pair_to_fp8_per_row(
+    const torch::Tensor& a0,
+    const torch::Tensor& a1) {
+  CHECK_EQ(a0.dim(), 4);
+  CHECK(a0.sizes() == a1.sizes());
+  CHECK_EQ(a0.size(0), 1);
+  CHECK_EQ(a0.size(1), 32);
+  CHECK_EQ(a0.size(3), 128);
+  CHECK(a0.scalar_type() == torch::kBFloat16 &&
+        a1.scalar_type() == torch::kBFloat16);
+  CHECK_EQ(a0.stride(3), 1);
+  CHECK_EQ(a1.stride(3), 1);
+  CHECK_EQ(a0.stride(1) % 8, 0);
+  CHECK_EQ(a0.stride(2) % 8, 0);
+  CHECK_EQ(a1.stride(1) % 8, 0);
+  CHECK_EQ(a1.stride(2) % 8, 0);
+  const int64_t seq_len = a0.size(2);
+  const int64_t rows = 2 * seq_len;
+  auto out_q =
+      torch::empty({rows, kDim}, a0.options().dtype(torch::kFloat8_e4m3fn));
+  auto out_s = torch::empty({rows, 1}, a0.options().dtype(torch::kFloat32));
+  if (rows == 0) {
+    return {std::move(out_q), std::move(out_s)};
+  }
+  const c10::DeviceGuard guard(a0.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(a0.device().index()).stream();
+  dit_bhsd_pair_to_fp8_per_row_kernel<<<rows, kThreads, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(a0.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(a1.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint64_t*>(out_q.data_ptr()),
+      out_s.data_ptr<float>(),
+      seq_len,
+      a0.stride(1),
+      a0.stride(2),
+      a1.stride(1),
+      a1.stride(2));
+  C10_MUSA_CHECK(musaGetLastError());
+  return {std::move(out_q), std::move(out_s)};
+}
+
+torch::Tensor dit_bhsd_pair_to_bshd_bf16(const torch::Tensor& a0,
+                                        const torch::Tensor& a1) {
+  CHECK_EQ(a0.dim(), 4);
+  CHECK(a0.sizes() == a1.sizes());
+  CHECK_EQ(a0.size(0), 1);
+  CHECK_EQ(a0.size(1), 32);
+  CHECK_EQ(a0.size(3), 128);
+  CHECK(a0.scalar_type() == torch::kBFloat16 &&
+        a1.scalar_type() == torch::kBFloat16);
+  CHECK_EQ(a0.stride(3), 1);
+  CHECK_EQ(a1.stride(3), 1);
+  CHECK_EQ(a0.stride(1) % 8, 0);
+  CHECK_EQ(a0.stride(2) % 8, 0);
+  CHECK_EQ(a1.stride(1) % 8, 0);
+  CHECK_EQ(a1.stride(2) % 8, 0);
+  const int64_t seq_len = a0.size(2);
+  const int64_t rows = 2 * seq_len;
+  auto out = torch::empty({2, seq_len, kDim}, a0.options());
+  if (rows == 0) {
+    return out;
+  }
+  const c10::DeviceGuard guard(a0.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(a0.device().index()).stream();
+  dit_bhsd_pair_to_bshd_bf16_kernel<<<rows, 512, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(a0.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(a1.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+      seq_len,
+      a0.stride(1),
+      a0.stride(2),
+      a1.stride(1),
+      a1.stride(2));
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+torch::Tensor dit_swiglu_bf16(const torch::Tensor& input) {
+  CHECK_GE(input.dim(), 2);
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  const auto x = input.contiguous();
+  const int64_t double_width = x.size(-1);
+  CHECK_EQ(double_width % 16, 0);
+  const int64_t width = double_width / 2;
+  const int64_t rows = x.numel() / double_width;
+  auto out_sizes = x.sizes().vec();
+  out_sizes.back() = width;
+  auto out = torch::empty(out_sizes, x.options());
+  if (rows == 0) {
+    return out;
+  }
+  const int64_t width_vec = width / 8;
+  const int32_t threads = static_cast<int32_t>(std::min<int64_t>(width_vec, 512));
+  const c10::DeviceGuard guard(x.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(x.device().index()).stream();
+  dit_swiglu_bf16_vec8_kernel<<<rows, threads, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+      width_vec);
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+torch::Tensor dit_cfg_euler_update_bf16(const torch::Tensor& sample,
+                                        const torch::Tensor& noise_pair,
+                                        const torch::Tensor& delta_sigma,
+                                        float cfg_scale) {
+  CHECK_EQ(sample.dim(), 3);
+  CHECK_EQ(noise_pair.dim(), 3);
+  CHECK_EQ(sample.size(0), 1);
+  CHECK_EQ(noise_pair.size(0), 2);
+  CHECK_EQ(sample.size(1), noise_pair.size(1));
+  CHECK_EQ(sample.size(2), noise_pair.size(2));
+  CHECK(sample.scalar_type() == torch::kBFloat16);
+  CHECK(noise_pair.scalar_type() == torch::kBFloat16);
+  const auto s_c = sample.contiguous();
+  const auto n_c = noise_pair.contiguous();
+  const auto dt_f = delta_sigma.scalar_type() == torch::kFloat32
+                        ? delta_sigma
+                        : delta_sigma.to(torch::kFloat32);
+  const int64_t numel = s_c.numel();
+  auto out = torch::empty_like(s_c);
+  if (numel == 0) {
+    return out;
+  }
+  const c10::DeviceGuard guard(s_c.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(s_c.device().index()).stream();
+  const auto* pos_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(n_c.data_ptr<c10::BFloat16>());
+  const auto* neg_ptr = pos_ptr + numel;
+  if ((numel & 7) == 0) {
+    const int64_t numel_vec = numel >> 3;
+    const int64_t blocks = (numel_vec + 255) / 256;
+    dit_cfg_euler_update_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(s_c.data_ptr<c10::BFloat16>()),
+        pos_ptr,
+        neg_ptr,
+        dt_f.data_ptr<float>(),
+        reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+        numel_vec,
+        cfg_scale);
+  } else {
+    const int64_t blocks = (numel + 255) / 256;
+    dit_cfg_euler_update_bf16_scalar_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(s_c.data_ptr<c10::BFloat16>()),
+        pos_ptr,
+        neg_ptr,
+        dt_f.data_ptr<float>(),
+        reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+        numel,
+        cfg_scale);
+  }
   C10_MUSA_CHECK(musaGetLastError());
   return out;
 }

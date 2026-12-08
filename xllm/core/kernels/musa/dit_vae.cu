@@ -238,6 +238,197 @@ __global__ void dit_vae_dup_upsample2x_add_fp32_kernel(
   }
 }
 
+
+__device__ __forceinline__ float vae_fast_silu(float x) {
+  const float cx = fmaxf(x, -88.0f);
+  return cx * __frcp_rn(1.0f + __expf(-cx));
+}
+
+// 2D coalesced ChannelNorm (+ optional SiLU):
+// blockDim.x = 32 (1 coalesced warp along HW_vec), blockDim.y = kCSplit (4 or 8)
+// Each thread handles kVec BF16 pixels (2 or 8) and C / kCSplit channels.
+// Guarantees >=64 active blocks even at 64x64 (C=1152) and full 128B-512B coalescing!
+template <int32_t kCSplit, bool ApplySiLU>
+__global__ void dit_vae_channel_norm_bf16_vec8_2d_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    const __mt_bfloat16* __restrict__ gamma,
+    __mt_bfloat16* __restrict__ dst,
+    int32_t C,
+    int64_t HW_vec,
+    float scale) {
+  extern __shared__ float smem[];
+  float* s_sg = smem;                              // C floats
+  float* s_sq = smem + ((C + 7) & ~7);             // kCSplit * 32 * 8 floats
+
+  const int32_t tx = static_cast<int32_t>(threadIdx.x);  // 0..31
+  const int32_t ty = static_cast<int32_t>(threadIdx.y);  // 0..kCSplit-1
+  const int32_t lin_tid = ty * 32 + tx;
+  const int32_t total_threads = kCSplit * 32;
+  for (int32_t c = lin_tid; c < C; c += total_threads) {
+    s_sg[c] = scale * __bfloat162float(gamma[c]);
+  }
+  __syncthreads();
+
+  const int64_t b = static_cast<int64_t>(blockIdx.y);
+  const int64_t hw_idx = static_cast<int64_t>(blockIdx.x) * 32 + tx;
+  const bool valid = hw_idx < HW_vec;
+
+  const bf16x8_t* x_b =
+      reinterpret_cast<const bf16x8_t*>(src) + b * static_cast<int64_t>(C) * HW_vec;
+  bf16x8_t* y_b =
+      reinterpret_cast<bf16x8_t*>(dst) + b * static_cast<int64_t>(C) * HW_vec;
+
+  f32x8_t sq = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (valid) {
+    for (int32_t c = ty; c < C; c += kCSplit) {
+      const f32x8_t v = __builtin_convertvector(
+          x_b[static_cast<int64_t>(c) * HW_vec + hw_idx], f32x8_t);
+      sq = sq + v * v;
+    }
+  }
+
+  float* slot = s_sq + (ty * 32 + tx) * 8;
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    slot[k] = sq[k];
+  }
+  __syncthreads();
+
+  f32x8_t tot_sq = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int32_t r = 0; r < kCSplit; ++r) {
+    const float* rslot = s_sq + (r * 32 + tx) * 8;
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k) {
+      tot_sq[k] += rslot[k];
+    }
+  }
+
+  f32x8_t inv_norm;
+#pragma unroll
+  for (int32_t k = 0; k < 8; ++k) {
+    inv_norm[k] = __frcp_rn(fmaxf(sqrtf(tot_sq[k]), 1.0e-12f));
+  }
+
+  if (valid) {
+    for (int32_t c = ty; c < C; c += kCSplit) {
+      const int64_t off = static_cast<int64_t>(c) * HW_vec + hw_idx;
+      const f32x8_t v = __builtin_convertvector(x_b[off], f32x8_t);
+      f32x8_t out_f = (v * inv_norm) * s_sg[c];
+      if constexpr (ApplySiLU) {
+#pragma unroll
+        for (int32_t k = 0; k < 8; ++k) {
+          out_f[k] = vae_fast_silu(out_f[k]);
+        }
+      }
+      store_b128_slc_new(&y_b[off], __builtin_convertvector(out_f, bf16x8_t));
+    }
+  }
+}
+
+typedef __bf16 bf16x2_t __attribute__((ext_vector_type(2)));
+typedef float f32x2_t __attribute__((ext_vector_type(2)));
+
+template <int32_t kCSplit, bool ApplySiLU>
+__global__ void dit_vae_channel_norm_bf16_vec2_2d_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    const __mt_bfloat16* __restrict__ gamma,
+    __mt_bfloat16* __restrict__ dst,
+    int32_t C,
+    int64_t HW_vec,
+    float scale) {
+  extern __shared__ float smem[];
+  float* s_sg = smem;
+  float* s_sq = smem + ((C + 7) & ~7);  // kCSplit * 32 * 2 floats
+
+  const int32_t tx = static_cast<int32_t>(threadIdx.x);
+  const int32_t ty = static_cast<int32_t>(threadIdx.y);
+  const int32_t lin_tid = ty * 32 + tx;
+  const int32_t total_threads = kCSplit * 32;
+  for (int32_t c = lin_tid; c < C; c += total_threads) {
+    s_sg[c] = scale * __bfloat162float(gamma[c]);
+  }
+  __syncthreads();
+
+  const int64_t b = static_cast<int64_t>(blockIdx.y);
+  const int64_t hw_idx = static_cast<int64_t>(blockIdx.x) * 32 + tx;
+  const bool valid = hw_idx < HW_vec;
+
+  const bf16x2_t* x_b =
+      reinterpret_cast<const bf16x2_t*>(src) + b * static_cast<int64_t>(C) * HW_vec;
+  bf16x2_t* y_b =
+      reinterpret_cast<bf16x2_t*>(dst) + b * static_cast<int64_t>(C) * HW_vec;
+
+  f32x2_t sq = {0.0f, 0.0f};
+  if (valid) {
+    for (int32_t c = ty; c < C; c += kCSplit) {
+      const f32x2_t v = __builtin_convertvector(
+          x_b[static_cast<int64_t>(c) * HW_vec + hw_idx], f32x2_t);
+      sq = sq + v * v;
+    }
+  }
+  float* slot = s_sq + (ty * 32 + tx) * 2;
+  slot[0] = sq[0];
+  slot[1] = sq[1];
+  __syncthreads();
+
+  float sq0 = 0.0f, sq1 = 0.0f;
+#pragma unroll
+  for (int32_t r = 0; r < kCSplit; ++r) {
+    const float* rslot = s_sq + (r * 32 + tx) * 2;
+    sq0 += rslot[0];
+    sq1 += rslot[1];
+  }
+  const f32x2_t inv_norm = {__frcp_rn(fmaxf(sqrtf(sq0), 1.0e-12f)),
+                            __frcp_rn(fmaxf(sqrtf(sq1), 1.0e-12f))};
+
+  if (valid) {
+    for (int32_t c = ty; c < C; c += kCSplit) {
+      const int64_t off = static_cast<int64_t>(c) * HW_vec + hw_idx;
+      const f32x2_t v = __builtin_convertvector(x_b[off], f32x2_t);
+      f32x2_t out_f = (v * inv_norm) * s_sg[c];
+      if constexpr (ApplySiLU) {
+        out_f[0] = vae_fast_silu(out_f[0]);
+        out_f[1] = vae_fast_silu(out_f[1]);
+      }
+      y_b[off] = __builtin_convertvector(out_f, bf16x2_t);
+    }
+  }
+}
+
+template <bool ApplySiLU>
+__global__ void dit_vae_channel_norm_bf16_scalar_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    const __mt_bfloat16* __restrict__ gamma,
+    __mt_bfloat16* __restrict__ dst,
+    int32_t C,
+    int64_t HW,
+    float scale) {
+  const int64_t b = static_cast<int64_t>(blockIdx.y);
+  const int64_t hw_idx =
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+      static_cast<int64_t>(threadIdx.x);
+  if (hw_idx >= HW) {
+    return;
+  }
+  const __mt_bfloat16* x_b = src + b * static_cast<int64_t>(C) * HW;
+  __mt_bfloat16* y_b = dst + b * static_cast<int64_t>(C) * HW;
+  float sq = 0.0f;
+  for (int32_t c = 0; c < C; ++c) {
+    const float v = __bfloat162float(x_b[static_cast<int64_t>(c) * HW + hw_idx]);
+    sq += v * v;
+  }
+  const float inv_norm = __frcp_rn(fmaxf(sqrtf(sq), 1.0e-12f));
+  for (int32_t c = 0; c < C; ++c) {
+    const int64_t off = static_cast<int64_t>(c) * HW + hw_idx;
+    const float v = __bfloat162float(x_b[off]);
+    float out_f = (v * inv_norm) * (scale * __bfloat162float(gamma[c]));
+    if constexpr (ApplySiLU) {
+      out_f = vae_fast_silu(out_f);
+    }
+    y_b[off] = __float2bfloat16_rn(out_f);
+  }
+}
 }  // namespace
 
 torch::Tensor dit_vae_upsample2x_nearest(const torch::Tensor& input) {
@@ -297,6 +488,8 @@ void dit_vae_duplicate_upsample2x_add_inplace(torch::Tensor& dst,
   CHECK_EQ(dst.size(3), input.size(3) * 2);
   CHECK_EQ(dst.size(4), input.size(4) * 2);
   CHECK(dst.is_contiguous());
+  CHECK(dst.scalar_type() == input.scalar_type());
+  CHECK(dst.device() == input.device());
   const auto x = input.contiguous();
   const int64_t B = x.size(0);
   const int64_t C_in = x.size(1);
@@ -366,6 +559,116 @@ void dit_vae_duplicate_upsample2x_add_inplace(torch::Tensor& dst,
         static_cast<int32_t>(repeats));
   }
   C10_MUSA_CHECK(musaGetLastError());
+}
+
+
+torch::Tensor dit_vae_channel_norm_bf16(const torch::Tensor& input,
+                                        const torch::Tensor& gamma,
+                                        float scale,
+                                        bool apply_silu) {
+  CHECK(input.dim() == 4 || (input.dim() == 5 && input.size(2) == 1));
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  CHECK(gamma.scalar_type() == torch::kBFloat16);
+  CHECK(input.device() == gamma.device());
+  const auto x = input.contiguous();
+  const auto g = gamma.contiguous();
+  const int64_t B = x.size(0);
+  const int64_t C = x.size(1);
+  CHECK_EQ(g.numel(), C);
+  const int64_t HW = x.numel() / (B * C);
+  auto out = torch::empty_like(x);
+  if (B == 0 || C == 0 || HW == 0) {
+    return out;
+  }
+  const c10::DeviceGuard guard(x.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(x.device().index()).stream();
+  const int64_t c_padded = (C + 7) & ~7;
+  if ((HW & 7) == 0 && HW >= 65536 && C <= 4096) {
+    constexpr int32_t kCSplit = 4;
+    const int64_t HW_vec = HW >> 3;
+    const dim3 block(32u, kCSplit);
+    const dim3 grid(static_cast<uint32_t>((HW_vec + 31) / 32),
+                    static_cast<uint32_t>(B));
+    const size_t smem =
+        static_cast<size_t>(c_padded + kCSplit * 32 * 8) * sizeof(float);
+    if (apply_silu) {
+      dit_vae_channel_norm_bf16_vec8_2d_kernel<kCSplit, true>
+          <<<grid, block, smem, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              HW_vec,
+              scale);
+    } else {
+      dit_vae_channel_norm_bf16_vec8_2d_kernel<kCSplit, false>
+          <<<grid, block, smem, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              HW_vec,
+              scale);
+    }
+  } else if ((HW & 1) == 0 && C <= 4096) {
+    constexpr int32_t kCSplit = 8;
+    const int64_t HW_vec = HW >> 1;
+    const dim3 block(32u, kCSplit);
+    const dim3 grid(static_cast<uint32_t>((HW_vec + 31) / 32),
+                    static_cast<uint32_t>(B));
+    const size_t smem =
+        static_cast<size_t>(c_padded + kCSplit * 32 * 2) * sizeof(float);
+    if (apply_silu) {
+      dit_vae_channel_norm_bf16_vec2_2d_kernel<kCSplit, true>
+          <<<grid, block, smem, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              HW_vec,
+              scale);
+    } else {
+      dit_vae_channel_norm_bf16_vec2_2d_kernel<kCSplit, false>
+          <<<grid, block, smem, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              HW_vec,
+              scale);
+    }
+  } else {
+    const dim3 grid(static_cast<uint32_t>((HW + 255) / 256),
+                    static_cast<uint32_t>(B));
+    if (apply_silu) {
+      dit_vae_channel_norm_bf16_scalar_kernel<true><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+          reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
+          reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+          static_cast<int32_t>(C),
+          HW,
+          scale);
+    } else {
+      dit_vae_channel_norm_bf16_scalar_kernel<false><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+          reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
+          reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+          static_cast<int32_t>(C),
+          HW,
+          scale);
+    }
+  }
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
 }
 
 }  // namespace xllm::kernel::musa

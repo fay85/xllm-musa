@@ -44,4 +44,21 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
     int64_t kv_offset,
     float eps);
 
+
+torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
+    const torch::Tensor& projected_pair,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cos_pos,
+    const torch::Tensor& sin_pos,
+    const torch::Tensor& cos_neg,
+    const torch::Tensor& sin_neg,
+    torch::Tensor& k_pos,
+    torch::Tensor& v_pos,
+    int64_t kv_offset_pos,
+    torch::Tensor& k_neg,
+    torch::Tensor& v_neg,
+    int64_t kv_offset_neg,
+    float eps);
+
 }  // namespace xllm::kernel::musa

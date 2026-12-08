@@ -289,12 +289,22 @@ class ChannelNormImpl final : public torch::nn::Module {
                                            : std::vector<int64_t>{dim, 1, 1, 1};
     gamma_ = register_parameter("gamma", torch::empty(shape, options));
   }
-  torch::Tensor forward(const torch::Tensor& input) {
+  torch::Tensor forward(const torch::Tensor& input, bool apply_silu = false) {
+#if defined(USE_MUSA)
+    if (input.device().type() == torch::kPrivateUse1 &&
+        input.scalar_type() == torch::kBFloat16 &&
+        gamma_.scalar_type() == torch::kBFloat16 &&
+        (input.dim() == 4 || (input.dim() == 5 && input.size(2) == 1))) {
+      return kernel::musa::dit_vae_channel_norm_bf16(
+          input, gamma_, static_cast<float>(scale_), apply_silu);
+    }
+#endif
     auto x = input.to(torch::kFloat32);
     // F.normalize clamps the L2 norm, not mean-square + epsilon.
     auto denominator =
         x.square().sum(1, /*keepdim=*/true).sqrt().clamp_min(1e-12);
-    return (x / denominator).to(input.scalar_type()) * scale_ * gamma_;
+    auto out = (x / denominator).to(input.scalar_type()) * scale_ * gamma_;
+    return apply_silu ? torch::silu(out) : out;
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -331,8 +341,8 @@ class VaeResidualImpl final : public torch::nn::Module {
   }
   torch::Tensor forward(const torch::Tensor& input) {
     auto residual = shortcut_ ? shortcut_->forward(input) : input;
-    auto hidden = conv1_->forward(torch::silu(norm1_->forward(input)));
-    return conv2_->forward(torch::silu(norm2_->forward(hidden))) + residual;
+    auto hidden = conv1_->forward(norm1_->forward(input, /*apply_silu=*/true));
+    return conv2_->forward(norm2_->forward(hidden, /*apply_silu=*/true)) + residual;
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -766,7 +776,7 @@ class VaeEncoderImpl final : public torch::nn::Module {
     for (const auto& block : *blocks_) {
       x = block->as<VaeDownBlockImpl>()->forward(x);
     }
-    return output_->forward(torch::silu(norm_->forward(middle_->forward(x))));
+    return output_->forward(norm_->forward(middle_->forward(x), /*apply_silu=*/true));
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -837,7 +847,7 @@ class VaeDecoderImpl final : public torch::nn::Module {
     for (const auto& block : *blocks_) {
       x = block->as<VaeUpBlockImpl>()->forward(x);
     }
-    return output_->forward(torch::silu(norm_->forward(x)));
+    return output_->forward(norm_->forward(x, /*apply_silu=*/true));
   }
 
   void load_state_dict(const StateDict& state_dict) {
