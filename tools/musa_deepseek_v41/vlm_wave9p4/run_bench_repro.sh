@@ -27,10 +27,22 @@ MODEL_ID="${MODEL_ID:-DeepSeek-V4.1-Flash-1017-W4AFP8-mt}"
 MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.785}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
 W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-5400}"
-DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR:-/data/nfs_shared/jiaming.wang/dsv41_flash_opt/assets/dense_prequant_fused}"
-W4A8_W9P_DIR="${W4A8_W9P_DIR:-/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p}"
-W4A8_W8_DIR="${W4A8_W8_DIR:-/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave8}"
-IDX_SQMMA_DIR="${IDX_SQMMA_DIR:-/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k}"
+PREBUILT_DIR="${SCRIPT_DIR}/custom_kernels/prebuilt"
+resolve_asset_dir() {
+  local override="$1" local_sub="$2" nfs_fallback="$3"
+  if [[ -n "${override}" ]]; then
+    echo "${override}"
+  elif [[ -d "${PREBUILT_DIR}/${local_sub}" ]]; then
+    echo "${PREBUILT_DIR}/${local_sub}"
+  else
+    echo "${nfs_fallback}"
+  fi
+}
+
+DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "dense_prequant_fused" "/data/nfs_shared/jiaming.wang/dsv41_flash_opt/assets/dense_prequant_fused")"
+W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "w4a8_wave9p" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p")"
+W4A8_W8_DIR="$(resolve_asset_dir "${W4A8_W8_DIR:-}" "w4a8_wave8" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave8")"
+IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "idx_sqmma_wave8k" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k")"
 BIN_SRC="${BIN_SRC:?Please set BIN_SRC=/path/to/xllm}"
 ASIO_SRC="${ASIO_SRC:?Please set ASIO_SRC=/path/to/libasio.so}"
 BENCH_DIR="${BENCH_DIR:-/data/nfs_shared/zhangyu/bench/xllm_bench_sim_bundle}"

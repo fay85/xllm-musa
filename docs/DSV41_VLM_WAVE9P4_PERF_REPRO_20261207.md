@@ -2,7 +2,7 @@
 
 本文档记录 `xLLM-MUSA` 针对 **DeepSeek-V4.1-Flash-1017-W4AFP8-mt** 单机 8 卡 VLM 服务的 **Wave 9P4** 版本优化内容、官方实测性能、Kineto Trace 级剖析数据，以及从源码编译到端到端评测的完整复现步骤。
 
-> **分支与代码关系说明**：`perf/dsv41-vlm-wave9-checkpoint-20261207` 分支（基础代码提交 `c0121c3d2`）为开发分支 `perf/dsv41-vlm-wave9-tpot20-nottft-20261207` 的 Wave 9B–9R 阶段快照，完整包含 Wave 9P4 的全部引擎源码（后续 9Q/9R 实验项均受独立环境变量开关控制）。配合本目录下的 [`start_vlm_wave9p4.sh`](../tools/musa_deepseek_v41/vlm_wave9p4/start_vlm_wave9p4.sh) 与外部 MP31 融合算子 `.so` 资产包，即可完整复现下表 Wave 9P4 性能。
+> **分支与代码关系说明**：`perf/dsv41-vlm-wave9-checkpoint-20261207` 分支（基础代码提交 `c0121c3d2`）为开发分支 `perf/dsv41-vlm-wave9-tpot20-nottft-20261207` 的 Wave 9B–9R 阶段快照，完整包含 Wave 9P4 的全部引擎源码（后续 9Q/9R 实验项均受独立环境变量开关控制）。配合仓库内 [`tools/musa_deepseek_v41/vlm_wave9p4/start_vlm_wave9p4.sh`](../tools/musa_deepseek_v41/vlm_wave9p4/start_vlm_wave9p4.sh) 与已一并提交的自定义 MP31 算子源码、生成脚本及预编 `.so` 资产（[`tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/`](../tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/)），即可脱离内部 NFS 完整复现下表 Wave 9P4 性能。
 
 ---
 
@@ -25,13 +25,63 @@
 |---|---|
 | 压测主机 | `sj10`（`worker32009`，`C=2/4/8/16`）& `sj9`（`worker32007`，`C=1` 与 Trace） |
 | 加速卡与驱动 | 8× Moore Threads X10000（80 GB），Driver `5.3.0-server` |
-| 编译容器镜像 | `xllm-deps:720f2ac9294548fa` |
-| 运行容器镜像 | `xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked` |
+| 官方基础镜像（可 `docker pull`） | `registry.mthreads.com/presale/inference/sglang:v0.5.20-dsv4.1flash-amd64-ph1-musa5.3.0-beta`<br>（`sha256:98e815cfcaf5f14fcb90db5f63ddb0872eb9f16c2220411320af0682e7993828`） |
+| 编译容器镜像（基于上述基础镜像构建） | `xllm-deps:720f2ac9294548fa`（`sha256:7c1939a9d165e33a6be314e371d37a2850e8f975fc3c57e7ac1f70e4d68ce6d1`） |
+| 运行容器镜像（基于上述基础镜像构建） | `xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked`（`sha256:5a911413742ce71472210ce9868bfc8ae12a66af8d8d1e23831442682daf832f`） |
 | 模型路径 | `/data/nfs_shared/models/DeepSeek-V4.1-Flash-1017-W4AFP8-mt` |
 | Wave 9P4 实测 `xllm` SHA256 | `ff78736018d56c0fbab23156890c3dbf68ac4a55f58e8ebf04d3c08eb5695d60` |
 | `libasio.so` SHA256 | `8e0a59db8ad3ac89642cc159e3f649a70de5df749d12504b2a039f96cd67bdba` |
-| MP31 W4A8 融合算子包 | `/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p/` |
-| MP31 SQMMA Indexer 包 | `/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k/` |
+| MP31 自定义算子包（仓库内置） | [`tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/`](../tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/)（含 `prebuilt/` 预编 `.so`/`.mubin`、`src/` 源码、`generators/` 生成脚本与一键编译脚本） |
+
+### 1.2 Docker 镜像拉取地址与环境构建说明
+
+`xllm-deps:720f2ac9294548fa` 与 `xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked` 均为基于摩尔线程官方 Registry 基础镜像、通过 [`xllm-build`](https://github.com/passerbythesun/xllm-build)（`git@github.com:passerbythesun/xllm-build.git`）在纯 CPU 构建机上多阶段构建的本地镜像（未推送至公网 Registry）。
+
+#### （1）官方基础镜像拉取地址（`registry.mthreads.com`）
+
+```bash
+# 推荐：Wave 9P4 实测所用基础镜像（MUSA 5.3.0 / Torch 2.9.1.post2 / Python 3.10 / muDNN 3.5.0.0 / MCCL 2.30.4）
+# 适用宿主机驱动 >= 5.1.0（实测 5.3.0-server，不适用于 Host 4.3.10）
+docker pull registry.mthreads.com/presale/inference/sglang:v0.5.20-dsv4.1flash-amd64-ph1-musa5.3.0-beta
+
+# （备选 1）适用 Host 4.3.10 / 5.1.0（MUSA 4.3.10 / Torch 2.9.0.post1 / Python 3.12）
+docker pull registry.mthreads.com/mcconline/training-suite:v2.2.0
+
+# （备选 2）MUSA 5.1.0 标准开发基线（MUSA 5.1.0 / Torch 2.9.1 / Python 3.10，适用 Host >= 5.1.0）
+docker pull registry.mthreads.com/mcconline/torch-musa:2.9.1-musa5.1.0-s5000-py310-ubuntu22.04-x86_64-devel
+```
+
+#### （2）从官方基础镜像构建 `xllm-deps` 与 `xllm-runtime`（纯 CPU，无需 GPU）
+
+若新机器本地尚无 `xllm-deps` / `xllm-runtime` 镜像，使用 `xllm-build` 基于上述基础镜像一键构建即可（锁定 `CMake 4.3.2`、`Rust stable`、`vcpkg @ fba75d09`、`yalantinglibs @ 6a0e067d`、`etcd 3.5.21`、`MATE 0.2.8.post2`、`mate-mubin 0.2.8.post2`、`tilelang-musa 0.1.12+musa.5`、`apache-tvm-ffi 0.1.11.post1+musa.1`，MThreads PyPI 索引 `https://dl.mthreads.com/repo/api/pypi/pypi/simple`）：
+
+```bash
+git clone git@github.com:passerbythesun/xllm-build.git && cd xllm-build
+./scripts/sync-sources.sh --dest /data/work/sources
+
+# 构建含内嵌 /opt/xllm/v41_assets 与 /opt/xllm/runtime_env.sh 的运行时镜像（同步产出缓存层 xllm-deps:<KEY>）
+./scripts/docker-build.sh \
+  --target runtime \
+  --base-image registry.mthreads.com/presale/inference/sglang:v0.5.20-dsv4.1flash-amd64-ph1-musa5.3.0-beta \
+  --sources-dir /data/work/sources \
+  --image-prefix xllm \
+  --tag dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked \
+  --jobs 64
+```
+
+#### （3）同集群跨机分发本地镜像（可选）
+
+若同机房已有构建好的镜像节点（如 `sj9`），可直接导出导入：
+
+```bash
+# 源节点导出
+docker save xllm-deps:720f2ac9294548fa | zstd -T0 -o xllm-deps_720f2ac9294548fa.tar.zst
+docker save xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked | zstd -T0 -o xllm-runtime_v41baked.tar.zst
+
+# 目标节点导入
+zstd -dc xllm-deps_720f2ac9294548fa.tar.zst | docker load
+zstd -dc xllm-runtime_v41baked.tar.zst | docker load
+```
 
 ---
 
@@ -118,16 +168,32 @@ docker run --rm --network host \
 
 编译完成后确认 `${BUILD_DIR}/output/{xllm,libasio.so}` 生成且日志末尾输出 `LDD_CLEAN_OK`。
 
-### 4.2 外部预编译 MP31 融合算子资产检查
+### 4.2 自定义 MP31 融合算子资产（源码、生成脚本与预编 `.so`）
 
-Wave 9P4 启动脚本依赖以下外部预编译 `.so`（默认指向 NFS 路径，可通过环境变量覆盖目录）：
+Wave 9P4 所需的全部外部 MP31 自定义算子（预编 `.so`/`.mubin`、完整 `.mu`/`.hpp` 源码、变体生成脚本以及一键编译脚本）已全部提交至本分支 [`tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/`](../tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/)，启动脚本会自动优先加载仓库内 `custom_kernels/prebuilt/`（不再强依赖内部 NFS，仍支持用环境变量覆盖路径）：
 
-| 变量名 | 默认路径 | 必需 `.so` 文件 |
+| 变量名 | 默认路径（优先仓库内置） | 包含产物与源码 |
 |---|---|---|
-| `W4A8_W9P_DIR` | `/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p` | `w9p_gu_swiglu_{16x128_s5,16x256_s3,16x128_s6,16x256_sB4A2,32x256_s3}.so`、`w9p_dn_vec_{16x256_sB4A2,32x256_s3}.so`（目录下附完整 `.mu` / `mp31_masked_moe_gemm_mixed_dtype.hpp` 源码） |
-| `W4A8_W8_DIR` | `/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave8` | `w4a8_16x128_s5_lookup.so`、`w4a8_16x256_s3_lookup.so` |
-| `IDX_SQMMA_DIR` | `/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k` | `bf16_paged_mqa_n1_ws4_fast.so`、`bf16_paged_mqa_n2_ws4_fast.so`（目录下附 `.mu` 源码） |
-| `DENSE_PREQUANT_DIR` | `/data/nfs_shared/jiaming.wang/dsv41_flash_opt/assets/dense_prequant_fused` | FP8 dense prequant AOT 资产目录 |
+| `W4A8_W9P_DIR` | `custom_kernels/prebuilt/w4a8_wave9p` | 8 个 `.so`（`w9p_gu_swiglu_{16x128_s5,16x128_s6,16x256_s3,16x256_sB4A2,32x256_s3}.so`、`w9p_dn_vec_{16x128_s5,16x256_sB4A2,32x256_s3}.so`）；源码在 `src/w4a8_wave9p/`，生成与单测脚本在 `generators/{build,bench}_w9p_w4a8.py` |
+| `W4A8_W8_DIR` | `custom_kernels/prebuilt/w4a8_wave8` | 2 个 `.so`（`w4a8_16x128_s5_lookup.so`、`w4a8_16x256_s3_lookup.so`）；源码在 `src/w4a8_wave8/`，生成脚本在 `generators/gen_wave8_{tiles,s45,sB4}.py` |
+| `IDX_SQMMA_DIR` | `custom_kernels/prebuilt/idx_sqmma_wave8k` | 2 个 `.so`（`bf16_paged_mqa_n1_ws4_fast.so`、`bf16_paged_mqa_n2_ws4_fast.so`）；源码在 `src/idx_sqmma_wave8k/{mp31_bf16_paged_mqa_logits.hpp,bf16_paged_mqa_n{1,2}_ws4_fast.mu}` |
+| `DENSE_PREQUANT_DIR` | `custom_kernels/prebuilt/dense_prequant_fused` | 5 个 shape-generic FP8 block-32 Triton MUBIN（`{split4,reduce4,split16,reduce16,quant128}.mubin`）+ `manifest.json` / `export_summary.json` |
+
+#### 从源码一键重编全部 12 个自定义 `.so`（纯 CPU，6 并发约 50 秒，匹配目标运行容器 ABI）
+
+> 若更换了 Python / PyTorch / `tvm_ffi` / `MATE` 版本，请在目标运行容器内重编，确保 `.so` ABI 与运行时完全一致：
+
+```bash
+# 宿主机执行（自动启动运行容器在 CPU 上并行调用 mcc 编译至 custom_kernels/prebuilt/）
+IMAGE=xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked \
+JOBS=6 \
+bash tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/build_custom_kernels.sh
+
+# 校验预编产物 SHA-256
+(cd tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels && sha256sum -c prebuilt/SHA256SUMS.txt)
+```
+
+> 如需从 Wave 8 源码重新生成并编译 Wave 9P 变体，或单卡校验 W4A8 BIT0 精度，见 [`custom_kernels/README.md`](../tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/README.md)。
 
 ---
 
@@ -157,13 +223,15 @@ bash tools/musa_deepseek_v41/vlm_wave9p4/run_bench_repro.sh
 HOST_IP=$(hostname -I | awk '{print $1}')
 PORT=30088
 MASTER_PORT=31088
+REPO_DIR="$(pwd)"
 OUT_DIR=/tmp/xllm_vlm_wave9p4_manual
 mkdir -p "${OUT_DIR}"
 
 docker run -d --name xllm_vlm_wave9p4 \
   --network host --ipc host --privileged \
   --ulimit memlock=-1 --ulimit stack=67108864 --shm-size=64g \
-  -v /dev:/dev -v /data/nfs_shared:/data/nfs_shared -v "${OUT_DIR}:${OUT_DIR}" \
+  -v /dev:/dev -v /data/nfs_shared:/data/nfs_shared \
+  -v "${REPO_DIR}:${REPO_DIR}" -v "${OUT_DIR}:${OUT_DIR}" \
   xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked sleep infinity
 
 docker exec xllm_vlm_wave9p4 mkdir -p /tmp/xllm_vlm_wave9p4_bin
@@ -171,9 +239,8 @@ docker cp /data/work/build_vlm_wave9p4/output/xllm xllm_vlm_wave9p4:/tmp/xllm_vl
 docker cp /data/work/build_vlm_wave9p4/output/libasio.so xllm_vlm_wave9p4:/tmp/xllm_vlm_wave9p4_bin/libasio.so
 docker exec xllm_vlm_wave9p4 chmod +x /tmp/xllm_vlm_wave9p4_bin/xllm
 
-cp tools/musa_deepseek_v41/vlm_wave9p4/start_vlm_wave9p4.sh "${OUT_DIR}/start_vlm_wave9p4.sh"
 docker exec xllm_vlm_wave9p4 \
-  bash "${OUT_DIR}/start_vlm_wave9p4.sh" "${OUT_DIR}" "${HOST_IP}" "${PORT}" "${MASTER_PORT}"
+  bash "${REPO_DIR}/tools/musa_deepseek_v41/vlm_wave9p4/start_vlm_wave9p4.sh" "${OUT_DIR}" "${HOST_IP}" "${PORT}" "${MASTER_PORT}"
 # 就绪后输出：XLLM_VLM_WAVE9P4_READY
 
 # 运行官方压测
