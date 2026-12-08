@@ -108,7 +108,7 @@ class ProcessGroupImpl : public ProcessGroup {
       custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
           local_rank, rank_size, group_name, device, store);
     }
-    if (group_name == "sp_group") {
+    if (group_name == "sp_group" || group_name == "vae_group") {
       init_sp_ipc(local_rank, rank_size, group_name, device, store);
     }
   }
@@ -260,8 +260,13 @@ class ProcessGroupImpl : public ProcessGroup {
     // 2) Allocate symmetric signal (64 KiB) + staging (64 MiB) IPC buffers.
     const c10::DeviceGuard guard(device);
     constexpr int64_t kSignalBytes = 65536;
-    constexpr int64_t kSlotBytes = 64LL * 1024 * 1024;
-    constexpr int64_t kStagingBytes = 2 * kSlotBytes;  // 2 alternating slots (QKV + AttnOut)
+    const bool is_vae = (group_name == "vae_group");
+    const int64_t kSlotBytes =
+        is_vae ? (16LL * 1024 * 1024) : (64LL * 1024 * 1024);
+    // sp_group: 160 MiB supports both legacy 2x64 MiB and Wave 4A 2-pair direct push
+    // (2x(60+20) MiB) or 4x32 MiB dual-stream overlap; vae_group: 2x16 MiB.
+    const int64_t kStagingBytes =
+        is_vae ? (2 * kSlotBytes) : (160LL * 1024 * 1024);
     void* local_sig = nullptr;
     void* local_buf = nullptr;
     musaIpcMemHandle_t sig_h{};
@@ -317,6 +322,7 @@ class ProcessGroupImpl : public ProcessGroup {
     handle.rank = local_rank;
     handle.world_size = rank_size;
     handle.staging_bytes = kSlotBytes;
+    handle.total_staging_bytes = kStagingBytes;
     handle.local_staging = local_buf;
     bool open_ok = true;
     for (int32_t i = 0; i < rank_size; ++i) {

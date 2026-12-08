@@ -189,7 +189,9 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
   }
 
   int64_t num_tokens = positions.size(-1);
-  mrope_cu_seq_lens_[1] = num_tokens;
+  if (!Platform::is_musa()) {
+    mrope_cu_seq_lens_[1] = num_tokens;
+  }
   CHECK(attn_metadata.mrope_cos.defined() && attn_metadata.mrope_sin.defined());
   xllm::kernel::RotaryParams rotary_params;
   rotary_params.q = q;

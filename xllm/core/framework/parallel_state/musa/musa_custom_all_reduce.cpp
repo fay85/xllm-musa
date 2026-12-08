@@ -445,7 +445,13 @@ void MusaCustomAllReduce::init() {
   // the existing world-group policy also uses two-stage communication.
   const bool tp2_generic =
       enable_tp_allreduce_ && group_name_ == "tp_group" && world_size_ == 2;
-  const int64_t algorithm = group_name_ == "tp_group" && !tp2_generic ? 1 : 2;
+  int64_t algorithm = group_name_ == "tp_group" && !tp2_generic ? 1 : 2;
+  if (group_name_ == "text_encoder_tp_group") {
+    const char* te_algo = std::getenv("XLLM_MUSA_TE_AR_ALGO");
+    if (te_algo != nullptr && std::string_view(te_algo) == "1") {
+      algorithm = 1;
+    }
+  }
   custom_ar_handle_ =
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
   op_set_algorithm(custom_ar_handle_, algorithm);
@@ -485,6 +491,23 @@ void MusaCustomAllReduce::init() {
     op_set_algorithm(prefill->handle, algorithm);
     op_register_buffer(prefill->handle, prefill->staging);
     LOG(INFO) << "[MUSA_TP4_PREFILL_GRAPH_CUSTOM_AR] registered rank=" << rank_
+              << " staging_bytes=" << max_size_bytes_;
+    prefill_graph_buffers_ = std::move(prefill);
+  } else if (enable_tp_allreduce_ &&
+             group_name_ == "text_encoder_tp_group" && world_size_ > 1) {
+    auto prefill = std::make_unique<VerifyGraphBuffers>();
+    prefill->signals = create_shared_buffer(meta_bytes + max_size_bytes_,
+                                            "prefill_graph_signals");
+    prefill->staging =
+        create_shared_buffer(max_size_bytes_, "prefill_graph_staging");
+    prefill->rank_data = torch::empty(
+        {256}, torch::TensorOptions().dtype(torch::kUInt8).device(device_));
+    prefill->handle = op_init_custom_ar(
+        prefill->signals, prefill->rank_data, rank_, fully_connected_);
+    op_set_algorithm(prefill->handle, algorithm);
+    op_register_buffer(prefill->handle, prefill->staging);
+    LOG(INFO) << "[MUSA_TE_GRAPH_CUSTOM_AR] registered rank=" << rank_
+              << " world_size=" << world_size_
               << " staging_bytes=" << max_size_bytes_;
     prefill_graph_buffers_ = std::move(prefill);
   }

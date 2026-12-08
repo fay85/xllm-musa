@@ -199,4 +199,134 @@ dit_2d_sparse_pack_qkv_bf16(
 
 torch::Tensor dit_2d_sparse_unpack_out_bf16(const torch::Tensor& out_tiles);
 
+
+// Wave 4A: Zero-Unpack Direct-Push MTLink P2P SP IPC (16B coalesced cyclic ring)
+void dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    void* const* peer_staging,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t qkv_base_bytes,
+    int64_t k_rel_bytes,
+    int64_t v_rel_bytes,
+    int64_t kv_len,
+    int64_t prefix,
+    float eps);
+
+void dit_sp_ipc_barrier_prefix_copy_bf16(
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    const torch::Tensor& k_prefix_src,
+    const torch::Tensor& v_prefix_src,
+    void* local_k_dst,
+    void* local_v_dst,
+    int64_t kv_len,
+    int64_t prefix,
+    int64_t h_loc);
+
+void dit_sp_attn_out_direct_push_bshd_bf16(
+    const torch::Tensor& attn_out,
+    void* const* peer_staging,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t out_base_bytes);
+
+void dit_sp_ipc_barrier_phase(
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    const torch::Device& device,
+    int32_t num_blocks = 1,
+    void* raw_stream = nullptr);
+
+// Wave 4A Blueprint A1: Dual-Stream 2-Head-Group SP IPC kernels
+void dit_fused_qkv_qknorm_rope_sp_pack_group_into_bf16(
+    const torch::Tensor& projected_group,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    int64_t sp_size,
+    int64_t h_half,
+    float eps,
+    void* dst_staging,
+    int64_t dst_staging_bytes);
+
+void dit_sp_ipc_pull_unpack_qkv_group_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    int64_t slot_offset_bytes,
+    int64_t s_loc,
+    int64_t h_half,
+    int64_t h_offset,
+    torch::Tensor& q_out_group,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset,
+    int32_t num_blocks,
+    void* raw_stream);
+
+void dit_sp_pack_attn_out_group_into_bf16(
+    const torch::Tensor& attn_out_group,
+    int64_t sp_size,
+    void* dst_staging,
+    int64_t dst_staging_bytes);
+
+void dit_sp_ipc_pull_attn_out_group_bshd_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    int64_t slot_offset_bytes,
+    int64_t s_loc,
+    int64_t h_loc,
+    int64_t h_half,
+    int64_t h_offset,
+    torch::Tensor& out_bshd,
+    int32_t num_blocks,
+    void* raw_stream);
+
+
+// Wave 4A-v2: Zero-Pack mm_out(IPC) + Fused 8-Peer-MLP Pull+QKNorm+RoPE + Cyclic Pull AttnOut
+torch::Tensor dit_sp_ipc_zpull_qknorm_rope_unpack_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    int64_t qkv_slot_offset_bytes,
+    int64_t s_loc,
+    int64_t h_loc,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& full_cosine,
+    const torch::Tensor& full_sine,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset,
+    float eps);
+
+torch::Tensor dit_sp_ipc_pull_attn_out_bshd_phase_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    int64_t out_slot_offset_bytes,
+    int64_t s_loc,
+    int64_t h_loc,
+    const torch::TensorOptions& options);
+
 }  // namespace xllm::kernel::musa
+

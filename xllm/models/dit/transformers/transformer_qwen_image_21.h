@@ -21,6 +21,8 @@ limitations under the License.
 #include <ATen/ops/_fused_sdp_choice.h>
 #include <ATen/ops/scaled_dot_product_attention.h>
 #include <ATen/ops/swish_glu.h>
+#include <torch_musa/csrc/core/MUSAEvent.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
 
 #include "core/kernels/musa/dit_adaln_fused.h"
 #include "core/kernels/musa/dit_rope.h"
@@ -78,6 +80,8 @@ struct SequenceLayout {
   torch::Tensor rope_cos_interleaved;  // FP32 [1,L,1,head_dim]
   torch::Tensor rope_sin_interleaved;
   bool t2i_exact_split = false;
+  torch::Tensor full_rope_cos;
+  torch::Tensor full_rope_sin;
 };
 
 // Each adjacent even/odd pair shares one frequency. Prepare full-width caches
@@ -486,6 +490,18 @@ class SpSequenceLayout final {
         shard(full.rope_cos.slice(0, prefix_tokens_), 0, 1.0);
     local_decode_.rope_sin =
         shard(full.rope_sin.slice(0, prefix_tokens_), 0, 0.0);
+    {
+      auto fcos = full.rope_cos.slice(0, prefix_tokens_);
+      auto fsin = full.rope_sin.slice(0, prefix_tokens_);
+      if (padding_ != 0) {
+        auto ps = fcos.sizes().vec();
+        ps[0] = padding_;
+        fcos = torch::cat({fcos, torch::full(ps, 1.0, fcos.options())}, 0);
+        fsin = torch::cat({fsin, torch::full(ps, 0.0, fsin.options())}, 0);
+      }
+      local_decode_.full_rope_cos = fcos.contiguous();
+      local_decode_.full_rope_sin = fsin.contiguous();
+    }
     local_decode_.has_padding = full.has_padding || padding_ != 0;
     local_decode_.attention_query_offset = prefix_tokens_;
     prepare_interleaved_rope_cache(local_decode_);
@@ -1396,6 +1412,31 @@ class AttentionImpl final : public torch::nn::Module {
                         PrefixLayerKV* cache = nullptr,
                         bool decode = false,
                         const UlyssesContext* sp = nullptr) {
+#if defined(USE_MUSA)
+    if (decode && sp != nullptr && cache != nullptr && !qkv_fp8_ &&
+        !output_fp8_ && input.size(0) == 1 &&
+        input.device().type() == torch::kPrivateUse1 &&
+        input.scalar_type() == torch::kBFloat16 && heads_ == 32 &&
+        head_dim_ == 128) {
+      const auto m = sp_ipc_mode();
+      const int64_t auto_s_tot = sp->layout().size() * sp->layout().shard_tokens();
+      const bool use_zpull =
+          (m == SpIpcMode::kZPull || m == SpIpcMode::kZPullDout) ||
+          (m == SpIpcMode::kAuto && auto_s_tot > 4096);
+      if (use_zpull) {
+        auto maybe = try_forward_sp_ipc_zpull(
+            input, layout, cache, sp, /*direct_out=*/m == SpIpcMode::kZPullDout);
+        if (maybe.defined()) {
+          return maybe;
+        }
+      } else if (m == SpIpcMode::kOverlap) {
+        auto maybe = try_forward_sp_ipc_overlap(input, layout, cache, sp);
+        if (maybe.defined()) {
+          return maybe;
+        }
+      }
+    }
+#endif
     torch::Tensor projected;
 #if defined(USE_MUSA)
     if (qkv_fp8_) {
@@ -1533,13 +1574,99 @@ class AttentionImpl final : public torch::nn::Module {
             sp_ipc != nullptr && sp_ipc->enabled &&
             sp_ipc->world_size == sp_size && qkv_bytes <= sp_ipc->staging_bytes;
 
-        const bool use_push = use_ipc && sp_ipc_use_push();
+        const auto ipc_mode = sp_ipc_mode();
+        const bool use_push = use_ipc && (ipc_mode == SpIpcMode::kPush);
         if (decode) {
           CHECK(cache->key.defined() && cache->value.defined());
           torch::Tensor& active_k = cache->key;
           torch::Tensor& active_v = cache->value;
           CHECK_EQ(active_k.size(1), h_loc);
           CHECK_EQ(active_k.size(2), prefix + s_tot);
+          const int64_t kv_len = prefix + s_tot;
+          auto align256 = [](int64_t n) { return (n + 255) & ~int64_t{255}; };
+          const int64_t q_bytes = align256(h_loc * s_tot * head_dim_ * 2);
+          const int64_t kv_bytes = align256(h_loc * kv_len * head_dim_ * 2);
+          const int64_t out_bytes = s_loc * heads_ * head_dim_ * 2;
+          constexpr int64_t kDirectQkvSlotBytes = 60LL * 1024 * 1024;
+          constexpr int64_t kDirectOutSlotBytes = 20LL * 1024 * 1024;
+          const bool use_direct =
+              use_ipc && (ipc_mode == SpIpcMode::kDirect || (ipc_mode == SpIpcMode::kAuto && s_tot <= 4096)) &&
+              (sp_ipc->total_staging_bytes >= 160LL * 1024 * 1024) &&
+              (q_bytes + 2 * kv_bytes <= kDirectQkvSlotBytes) &&
+              (out_bytes <= kDirectOutSlotBytes) &&
+              sp_ipc_direct_allowed_tls();
+          if (use_direct) {
+            const int32_t pair = (sp_ipc_direct_pair_tls()++) & 1;
+            const int64_t qkv_base = pair ? (80LL * 1024 * 1024) : 0LL;
+            const int64_t out_base =
+                pair ? (140LL * 1024 * 1024) : (60LL * 1024 * 1024);
+            const int32_t ph_qkv = pair ? 2 : 0;
+            const int32_t ph_out = pair ? 3 : 1;
+            auto* local_base = static_cast<uint8_t*>(sp_ipc->local_staging);
+            void* local_q = local_base + qkv_base;
+            void* local_k = local_base + qkv_base + q_bytes;
+            void* local_v = local_base + qkv_base + q_bytes + kv_bytes;
+            void* local_out = local_base + out_base;
+            kernel::musa::dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
+                proj_contig,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                layout.rope_cos,
+                layout.rope_sin,
+                sp_ipc->peer_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                qkv_base,
+                q_bytes,
+                q_bytes + kv_bytes,
+                kv_len,
+                prefix,
+                eps);
+            kernel::musa::dit_sp_ipc_barrier_prefix_copy_bf16(
+                sp_ipc->peer_signals,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                ph_qkv,
+                active_k,
+                active_v,
+                local_k,
+                local_v,
+                kv_len,
+                prefix,
+                h_loc);
+            auto q_ipc = torch::from_blob(
+                local_q, {1, h_loc, s_tot, head_dim_}, proj_contig.options());
+            auto k_ipc = torch::from_blob(
+                local_k, {1, h_loc, kv_len, head_dim_}, proj_contig.options());
+            auto v_ipc = torch::from_blob(
+                local_v, {1, h_loc, kv_len, head_dim_}, proj_contig.options());
+            const int32_t s2d = sparse_2d_mode(
+                /*decode=*/true, s_tot, layout.allowed_attention.defined());
+            auto head_output =
+                (s2d > 0)
+                    ? run_2d_sparse_attention(q_ipc, k_ipc, v_ipc, prefix, s2d)
+                    : transformer_attention(q_ipc,
+                                            k_ipc,
+                                            v_ipc,
+                                            layout.allowed_attention,
+                                            prefix,
+                                            /*is_causal=*/false);
+            kernel::musa::dit_sp_attn_out_direct_push_bshd_bf16(
+                head_output,
+                sp_ipc->peer_staging,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                out_base);
+            kernel::musa::dit_sp_ipc_barrier_phase(
+                sp_ipc->peer_signals,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                ph_out,
+                proj_contig.device());
+            auto bshd_out = torch::from_blob(
+                local_out, {1, s_loc, heads_ * head_dim_}, proj_contig.options());
+            return output_->forward(bshd_out);
+          }
           torch::Tensor q_target;
           if (use_push) {
             kernel::musa::dit_fused_qkv_qknorm_rope_sp_push_bf16(
@@ -2137,12 +2264,312 @@ class AttentionImpl final : public torch::nn::Module {
 
  private:
 #if defined(USE_MUSA)
-  static bool sp_ipc_use_push() {
-    static const bool use_push = []() {
+  enum class SpIpcMode { kAuto, kPull, kPush, kDirect, kOverlap, kZPull, kZPullDout };
+
+  static SpIpcMode sp_ipc_mode() {
+    static const SpIpcMode mode = []() {
+      const char* ov = std::getenv("XLLM_DIT_SP_IPC_OVERLAP");
+      if (ov != nullptr && std::string_view(ov) == "1") {
+        return SpIpcMode::kOverlap;
+      }
       const char* env = std::getenv("XLLM_DIT_SP_IPC_MODE");
-      return env != nullptr && std::string_view(env) == "push";
+      if (env == nullptr || env[0] == '\0' || std::string_view(env) == "auto") {
+        return SpIpcMode::kAuto;
+      }
+      if (std::string_view(env) == "zpull") {
+        return SpIpcMode::kZPull;
+      }
+      if (std::string_view(env) == "zpull_dout") {
+        return SpIpcMode::kZPullDout;
+      }
+      if (std::string_view(env) == "direct") {
+        return SpIpcMode::kDirect;
+      }
+      if (std::string_view(env) == "pull") {
+        return SpIpcMode::kPull;
+      }
+      if (std::string_view(env) == "push") {
+        return SpIpcMode::kPush;
+      }
+      if (std::string_view(env) == "overlap") {
+        return SpIpcMode::kOverlap;
+      }
+      return SpIpcMode::kAuto;
     }();
-    return use_push;
+    return mode;
+  }
+
+  void ensure_zpull_qkv_weight(int64_t sp_size) {
+    if (qkv_w_zpull_.defined() && qkv_w_zpull_sp_size_ == sp_size) {
+      return;
+    }
+    const int64_t h_loc = heads_ / sp_size;
+    const int64_t dim = heads_ * head_dim_;
+    // Permute [3, sp_size, h_loc, head_dim, dim] -> [sp_size, 3, h_loc, head_dim, dim]
+    auto w = qkv_->weight().view({3, sp_size, h_loc, head_dim_, dim});
+    qkv_w_zpull_ = w.permute({1, 0, 2, 3, 4}).contiguous().view({3 * dim, dim});
+    qkv_w_zpull_sp_size_ = sp_size;
+  }
+
+  torch::Tensor try_forward_sp_ipc_zpull(const torch::Tensor& input,
+                                         const SequenceLayout& layout,
+                                         PrefixLayerKV* cache,
+                                         const UlyssesContext* sp,
+                                         bool direct_out) {
+    const auto& geometry = sp->layout();
+    const int64_t sp_size = geometry.size();
+    if (sp_size <= 1 || (heads_ % sp_size) != 0 || sp->group() == nullptr) {
+      return {};
+    }
+    const auto* sp_ipc = sp->group()->sp_ipc_handle();
+    const int64_t h_loc = heads_ / sp_size;
+    const int64_t s_loc = geometry.shard_tokens();
+    const int64_t s_tot = sp_size * s_loc;
+    const int64_t prefix = geometry.prefix_tokens();
+    const int64_t qkv_bytes = sp_size * 3 * h_loc * s_loc * head_dim_ * 2;
+    const int64_t out_bytes = sp_size * h_loc * s_loc * head_dim_ * 2;
+    constexpr int64_t kSlotQkvBytes = 60LL * 1024 * 1024;
+    constexpr int64_t kSlotOutBytes = 20LL * 1024 * 1024;
+    if (sp_ipc == nullptr || !sp_ipc->enabled ||
+        sp_ipc->world_size != sp_size ||
+        sp_ipc->total_staging_bytes < 160LL * 1024 * 1024 ||
+        qkv_bytes > kSlotQkvBytes || out_bytes > kSlotOutBytes ||
+        !sp_ipc_direct_allowed_tls() ||
+        !layout.full_rope_cos.defined() ||
+        layout.full_rope_cos.scalar_type() != torch::kFloat32) {
+      return {};
+    }
+    ensure_zpull_qkv_weight(sp_size);
+    const int32_t pair = (sp_ipc_direct_pair_tls()++) & 1;
+    const int64_t qkv_base = pair ? (80LL * 1024 * 1024) : 0LL;
+    const int64_t out_base = pair ? (140LL * 1024 * 1024) : (60LL * 1024 * 1024);
+    const int32_t ph_qkv = pair ? 2 : 0;
+    const int32_t ph_out = pair ? 3 : 1;
+
+    auto* local_base = static_cast<uint8_t*>(sp_ipc->local_staging);
+    const int64_t dim = heads_ * head_dim_;
+    auto in_2d = input.contiguous().view({s_loc, dim});
+    auto staging_2d = torch::from_blob(
+        local_base + qkv_base, {s_loc, 3 * dim}, in_2d.options());
+    at::mm_out(staging_2d, in_2d, qkv_w_zpull_.t());
+
+    torch::Tensor& active_k = cache->key;
+    torch::Tensor& active_v = cache->value;
+    auto q_target = kernel::musa::dit_sp_ipc_zpull_qknorm_rope_unpack_bf16(
+        sp_ipc->peer_staging,
+        sp_ipc->peer_signals,
+        sp_ipc->rank,
+        sp_ipc->world_size,
+        ph_qkv,
+        qkv_base,
+        s_loc,
+        h_loc,
+        norm_q_->weight(),
+        norm_k_->weight(),
+        layout.full_rope_cos,
+        layout.full_rope_sin,
+        active_k,
+        active_v,
+        /*kv_offset=*/prefix,
+        static_cast<float>(norm_q_->eps()));
+
+    const int32_t s2d = sparse_2d_mode(
+        /*decode=*/true, s_tot, layout.allowed_attention.defined());
+    auto head_output =
+        (s2d > 0)
+            ? run_2d_sparse_attention(q_target, active_k, active_v, prefix, s2d)
+            : transformer_attention(q_target,
+                                    active_k,
+                                    active_v,
+                                    layout.allowed_attention,
+                                    prefix,
+                                    /*is_causal=*/false);
+
+    if (direct_out) {
+      kernel::musa::dit_sp_attn_out_direct_push_bshd_bf16(
+          head_output,
+          sp_ipc->peer_staging,
+          sp_ipc->rank,
+          sp_ipc->world_size,
+          out_base);
+      kernel::musa::dit_sp_ipc_barrier_phase(
+          sp_ipc->peer_signals,
+          sp_ipc->rank,
+          sp_ipc->world_size,
+          ph_out,
+          in_2d.device(),
+          /*num_blocks=*/1);
+      auto bshd_out = torch::from_blob(
+          local_base + out_base, {1, s_loc, dim}, in_2d.options());
+      return output_->forward(bshd_out);
+    }
+
+    kernel::musa::dit_sp_pack_attn_out_into_bf16(
+        head_output, sp_size, local_base + out_base, kSlotOutBytes);
+    auto bshd_out = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_phase_bf16(
+        sp_ipc->peer_staging,
+        sp_ipc->peer_signals,
+        sp_ipc->rank,
+        sp_ipc->world_size,
+        ph_out,
+        out_base,
+        s_loc,
+        h_loc,
+        in_2d.options());
+    return output_->forward(bshd_out);
+  }
+
+  static int32_t sp_ipc_overlap_blocks() {
+    static const int32_t blks = []() {
+      const char* env = std::getenv("XLLM_DIT_SP_IPC_OVERLAP_BLOCKS");
+      if (env == nullptr || env[0] == '\0') return 16;
+      return std::max<int32_t>(1, std::min<int32_t>(60, std::atoi(env)));
+    }();
+    return blks;
+  }
+
+  static c10::musa::MUSAStream& shared_comm_stream(c10::DeviceIndex dev_idx) {
+    static std::optional<c10::musa::MUSAStream> stream;
+    if (!stream.has_value()) {
+      stream.emplace(c10::musa::getStreamFromPool(/*isHighPriority=*/true, dev_idx));
+    }
+    return *stream;
+  }
+
+  void ensure_overlap_qkv_weights(int64_t sp_size) {
+    if (qkv_w_g0_.defined() && qkv_w_g_sp_size_ == sp_size) {
+      return;
+    }
+    const int64_t h_loc = heads_ / sp_size;
+    const int64_t h_half = h_loc / 2;
+    const int64_t dim = heads_ * head_dim_;
+    // qkv_->weight() is [3*heads*head_dim, dim] = [3, sp_size, h_loc, head_dim, dim]
+    auto w = qkv_->weight().view({3, sp_size, h_loc, head_dim_, dim});
+    qkv_w_g0_ = w.slice(2, 0, h_half)
+                    .contiguous()
+                    .view({3 * sp_size * h_half * head_dim_, dim});
+    qkv_w_g1_ = w.slice(2, h_half, h_loc)
+                    .contiguous()
+                    .view({3 * sp_size * h_half * head_dim_, dim});
+    qkv_w_g_sp_size_ = sp_size;
+  }
+
+  torch::Tensor try_forward_sp_ipc_overlap(const torch::Tensor& input,
+                                           const SequenceLayout& layout,
+                                           PrefixLayerKV* cache,
+                                           const UlyssesContext* sp) {
+    const auto& geometry = sp->layout();
+    const int64_t sp_size = geometry.size();
+    if (sp_size <= 1 || (heads_ % sp_size) != 0) {
+      return {};
+    }
+    const int64_t h_loc = heads_ / sp_size;
+    if ((h_loc % 2) != 0 || sp->group() == nullptr) {
+      return {};
+    }
+    const auto* sp_ipc = sp->group()->sp_ipc_handle();
+    const int64_t s_loc = geometry.shard_tokens();
+    const int64_t s_tot = sp_size * s_loc;
+    const int64_t h_half = h_loc / 2;
+    const int64_t prefix = geometry.prefix_tokens();
+    constexpr int64_t kOvSlotBytes = 32LL * 1024 * 1024;
+    const int64_t grp_qkv_bytes = sp_size * 3 * h_half * s_loc * head_dim_ * 2;
+    if (sp_ipc == nullptr || !sp_ipc->enabled ||
+        sp_ipc->world_size != sp_size ||
+        sp_ipc->total_staging_bytes < 4 * kOvSlotBytes ||
+        grp_qkv_bytes > kOvSlotBytes ||
+        layout.rope_cos.scalar_type() != torch::kFloat32) {
+      return {};
+    }
+    if (sparse_2d_mode(/*decode=*/true, s_tot, layout.allowed_attention.defined()) > 0) {
+      return {};
+    }
+    ensure_overlap_qkv_weights(sp_size);
+    const float eps = static_cast<float>(norm_q_->eps());
+    const int32_t blks = sp_ipc_overlap_blocks();
+    const c10::DeviceIndex dev_idx = input.device().index();
+    const auto comp_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+    const auto comm_stream = shared_comm_stream(dev_idx);
+    void* comm_raw = static_cast<void*>(comm_stream.stream());
+    auto* local_base = static_cast<uint8_t*>(sp_ipc->local_staging);
+
+    // Pre-allocate all outputs on comp_stream BEFORE forking comm_stream (graph-safe!)
+    auto q_g0 = torch::empty({1, h_half, s_tot, head_dim_}, input.options());
+    auto q_g1 = torch::empty({1, h_half, s_tot, head_dim_}, input.options());
+    auto bshd_out = torch::empty({1, s_loc, heads_ * head_dim_}, input.options());
+
+
+    // 1) G0 QKV GEMM + pack -> slot 0
+    auto proj_g0 = torch::nn::functional::linear(input, qkv_w_g0_).contiguous();
+    kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_group_into_bf16(
+        proj_g0, norm_q_->weight(), norm_k_->weight(),
+        layout.rope_cos, layout.rope_sin, sp_size, h_half, eps,
+        local_base + 0 * kOvSlotBytes, kOvSlotBytes);
+    ev_q0_.record(comp_stream);
+
+    // Overlap #1: S_comm pulls G0 QKV (phase 0) while S_comp runs G1 QKV GEMM + pack
+    ev_q0_.block(comm_stream);
+    kernel::musa::dit_sp_ipc_pull_unpack_qkv_group_bf16(
+        sp_ipc->peer_staging, sp_ipc->peer_signals, sp_ipc->rank, sp_ipc->world_size,
+        /*phase=*/0, /*slot_offset=*/0 * kOvSlotBytes, s_loc, h_half, /*h_offset=*/0,
+        q_g0, cache->key, cache->value, /*kv_offset=*/prefix, blks, comm_raw);
+    ev_g0_kv_.record(comm_stream);
+
+    auto proj_g1 = torch::nn::functional::linear(input, qkv_w_g1_).contiguous();
+    kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_group_into_bf16(
+        proj_g1, norm_q_->weight(), norm_k_->weight(),
+        layout.rope_cos, layout.rope_sin, sp_size, h_half, eps,
+        local_base + 1 * kOvSlotBytes, kOvSlotBytes);
+    ev_q1_.record(comp_stream);
+
+    // Overlap #2: S_comp runs G0 FA while S_comm pulls G1 QKV (phase 1)
+    ev_q1_.block(comm_stream);
+    kernel::musa::dit_sp_ipc_pull_unpack_qkv_group_bf16(
+        sp_ipc->peer_staging, sp_ipc->peer_signals, sp_ipc->rank, sp_ipc->world_size,
+        /*phase=*/1, /*slot_offset=*/1 * kOvSlotBytes, s_loc, h_half, /*h_offset=*/h_half,
+        q_g1, cache->key, cache->value, /*kv_offset=*/prefix, blks, comm_raw);
+    ev_g1_kv_.record(comm_stream);
+
+    ev_g0_kv_.block(comp_stream);
+    auto out_g0 = transformer_attention(
+        q_g0,
+        cache->key.slice(1, 0, h_half),
+        cache->value.slice(1, 0, h_half),
+        layout.allowed_attention,
+        prefix,
+        /*is_causal=*/false);
+    kernel::musa::dit_sp_pack_attn_out_group_into_bf16(
+        out_g0, sp_size, local_base + 2 * kOvSlotBytes, kOvSlotBytes);
+    ev_g0_fa_.record(comp_stream);
+
+    // Overlap #3: S_comp runs G1 FA while S_comm pulls G0 AttnOut (phase 2)
+    ev_g0_fa_.block(comm_stream);
+    kernel::musa::dit_sp_ipc_pull_attn_out_group_bshd_bf16(
+        sp_ipc->peer_staging, sp_ipc->peer_signals, sp_ipc->rank, sp_ipc->world_size,
+        /*phase=*/2, /*slot_offset=*/2 * kOvSlotBytes, s_loc, h_loc, h_half, /*h_offset=*/0,
+        bshd_out, blks, comm_raw);
+
+    ev_g1_kv_.block(comp_stream);
+    auto out_g1 = transformer_attention(
+        q_g1,
+        cache->key.slice(1, h_half, h_loc),
+        cache->value.slice(1, h_half, h_loc),
+        layout.allowed_attention,
+        prefix,
+        /*is_causal=*/false);
+    kernel::musa::dit_sp_pack_attn_out_group_into_bf16(
+        out_g1, sp_size, local_base + 3 * kOvSlotBytes, kOvSlotBytes);
+    ev_g1_fa_.record(comp_stream);
+
+    // Final G1 AttnOut pull (phase 3) + join back to comp_stream before to_out
+    ev_g1_fa_.block(comm_stream);
+    kernel::musa::dit_sp_ipc_pull_attn_out_group_bshd_bf16(
+        sp_ipc->peer_staging, sp_ipc->peer_signals, sp_ipc->rank, sp_ipc->world_size,
+        /*phase=*/3, /*slot_offset=*/3 * kOvSlotBytes, s_loc, h_loc, h_half, /*h_offset=*/h_half,
+        bshd_out, blks, comm_raw);
+    ev_g1_out_.record(comm_stream);
+    ev_g1_out_.block(comp_stream);
+    return output_->forward(bshd_out);
   }
 
   static std::pair<int64_t, int64_t> parse_block_range(const char* env,
@@ -2164,6 +2591,16 @@ class AttentionImpl final : public torch::nn::Module {
   static int64_t& current_decode_step_tls() {
     thread_local int64_t step = 1;
     return step;
+  }
+
+  static int32_t& sp_ipc_direct_pair_tls() {
+    thread_local int32_t pair = 0;
+    return pair;
+  }
+
+  static bool& sp_ipc_direct_allowed_tls() {
+    thread_local bool allowed = false;
+    return allowed;
   }
 
   static int64_t sparse_2d_start_step() {
@@ -2242,6 +2679,10 @@ class AttentionImpl final : public torch::nn::Module {
 #if defined(USE_MUSA)
   torch::Device device_;
   RowwiseFp8Projection qkv_fp8_{nullptr}, output_fp8_{nullptr};
+  torch::Tensor qkv_w_g0_, qkv_w_g1_, qkv_w_zpull_;
+  int64_t qkv_w_g_sp_size_ = 0;
+  int64_t qkv_w_zpull_sp_size_ = 0;
+  at::musa::MUSAEvent ev_q0_, ev_q1_, ev_g0_kv_, ev_g1_kv_, ev_g0_fa_, ev_g1_fa_, ev_g1_out_;
 #endif
 };
 TORCH_MODULE(Attention);
@@ -2787,6 +3228,9 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
             }
           }
         } else {
+          qwen_image_21::AttentionImpl::sp_ipc_direct_pair_tls() = 0;
+          qwen_image_21::AttentionImpl::sp_ipc_direct_allowed_tls() =
+              decode && ((config_.num_layers % 2) == 0);
           auto norm_in = kernel::musa::dit_adaln_bf16(
               joint, block_modulation.scale1, eps);
           for (int64_t index = 0; index < config_.num_layers; ++index) {
@@ -2915,6 +3359,9 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
           }
         }
       } else {
+        qwen_image_21::AttentionImpl::sp_ipc_direct_pair_tls() = 0;
+        qwen_image_21::AttentionImpl::sp_ipc_direct_allowed_tls() =
+            ((config_.num_layers % 2) == 0);
         auto norm_in =
             kernel::musa::dit_adaln_bf16(joint, block_modulation.scale1, eps);
         for (int64_t index = 0; index < config_.num_layers; ++index) {

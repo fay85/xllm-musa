@@ -45,6 +45,47 @@ limitations under the License.
 
 namespace xllm::qwen_image_21 {
 
+#if defined(USE_MUSA)
+struct VaeNhwcIpcContext {
+  const MusaSpIpcHandle* ipc = nullptr;
+  int32_t halo_slot = 0;
+  static constexpr int64_t kSlotStride = 16LL * 1024 * 1024;
+  static constexpr int64_t kRecvRightOff = 2LL * 1024 * 1024;
+  static constexpr int64_t kAttnKvOff = 4LL * 1024 * 1024;
+  static constexpr int64_t kRgbaOff = kSlotStride + 4LL * 1024 * 1024;
+  static constexpr int64_t kMaxHaloBytes = 2LL * 1024 * 1024;
+  static constexpr int64_t kMaxAgBytes = 12LL * 1024 * 1024;
+
+  bool ipc_active() const {
+    return ipc != nullptr && ipc->enabled &&
+           ipc->total_staging_bytes >= 2 * kSlotStride;
+  }
+  int32_t next_halo_slot() {
+    const int32_t slot = halo_slot & 1;
+    halo_slot ^= 1;
+    return slot;
+  }
+  void* peer_left_dst(int32_t slot) const {
+    if (!ipc_active() || ipc->rank <= 0) return nullptr;
+    return static_cast<uint8_t*>(ipc->peer_staging[ipc->rank - 1]) +
+           static_cast<int64_t>(slot) * kSlotStride + kRecvRightOff;
+  }
+  void* peer_right_dst(int32_t slot) const {
+    if (!ipc_active() || ipc->rank + 1 >= ipc->world_size) return nullptr;
+    return static_cast<uint8_t*>(ipc->peer_staging[ipc->rank + 1]) +
+           static_cast<int64_t>(slot) * kSlotStride;
+  }
+  void* local_recv_left(int32_t slot) const {
+    return static_cast<uint8_t*>(ipc->local_staging) +
+           static_cast<int64_t>(slot) * kSlotStride;
+  }
+  void* local_recv_right(int32_t slot) const {
+    return static_cast<uint8_t*>(ipc->local_staging) +
+           static_cast<int64_t>(slot) * kSlotStride + kRecvRightOff;
+  }
+};
+#endif
+
 // Optional VAE tiling and overlap blending.
 
 // Dimensions are in sample/pixel space, not latent space. 512/384 matches the
@@ -249,6 +290,66 @@ class Conv2dImpl final : public torch::nn::Module,
     return restore_5d ? result.unsqueeze(2) : result;
   }
 
+#if defined(USE_MUSA)
+  const torch::Tensor& weight_channels_last() {
+    if (!weight_cl_.defined()) {
+      weight_cl_ = weight_.to(torch::MemoryFormat::ChannelsLast);
+    }
+    return weight_cl_;
+  }
+
+  torch::Tensor forward_nhwc_direct(const torch::Tensor& x_nhwc) {
+    return torch::nn::functional::conv2d(
+        x_nhwc,
+        weight_channels_last(),
+        torch::nn::functional::Conv2dFuncOptions()
+            .bias(bias_)
+            .stride(stride_)
+            .padding(padding_));
+  }
+
+  torch::Tensor forward_nhwc_pre_halo_padded(const torch::Tensor& padded_nhwc) {
+    return torch::nn::functional::conv2d(
+        padded_nhwc,
+        weight_channels_last(),
+        torch::nn::functional::Conv2dFuncOptions()
+            .bias(bias_)
+            .stride(1)
+            .padding({1, 0}));
+  }
+
+  torch::Tensor forward_nhwc_halo_3x3(const torch::Tensor& x_nhwc,
+                                      VaeNhwcIpcContext* ipc_ctx) {
+    if (!vae_parallel_enabled()) {
+      return forward_nhwc_direct(x_nhwc);
+    }
+    const int64_t halo_bytes = x_nhwc.size(1) * x_nhwc.size(2) * 2;
+    const bool use_ipc = ipc_ctx != nullptr && ipc_ctx->ipc_active() &&
+                         halo_bytes <= VaeNhwcIpcContext::kMaxHaloBytes;
+    if (use_ipc) {
+      const int32_t slot = ipc_ctx->next_halo_slot();
+      auto padded = kernel::musa::dit_vae_pad_halo_nhwc_bf16(
+          x_nhwc, ipc_ctx->peer_left_dst(slot), ipc_ctx->peer_right_dst(slot));
+      kernel::musa::dit_vae_ipc_write_halos_nhwc_bf16(
+          padded,
+          ipc_ctx->ipc->peer_signals,
+          ipc_ctx->local_recv_left(slot),
+          ipc_ctx->local_recv_right(slot),
+          ipc_ctx->ipc->rank,
+          ipc_ctx->ipc->world_size,
+          slot);
+      return forward_nhwc_pre_halo_padded(padded);
+    }
+    torch::Tensor left_col, right_col, left_recv, right_recv;
+    auto padded = kernel::musa::dit_vae_pad_halo_nhwc_bf16(
+        x_nhwc, nullptr, nullptr, &left_col, &right_col);
+    vae_parallel_exchange_halos(left_col, right_col, left_recv, right_recv);
+    kernel::musa::dit_vae_write_halos_inplace_nhwc_bf16(
+        padded, left_recv, right_recv, vae_has_left(), vae_has_right());
+    return forward_nhwc_pre_halo_padded(padded);
+  }
+#endif
+
   void load_state_dict(const StateDict& state_dict) {
     weight::load_weight(state_dict, "weight", weight_, weight_is_loaded_);
     weight::load_weight(state_dict, "bias", bias_, bias_is_loaded_);
@@ -264,6 +365,9 @@ class Conv2dImpl final : public torch::nn::Module,
   int64_t stride_;
   int64_t padding_;
   torch::Tensor weight_;
+#if defined(USE_MUSA)
+  torch::Tensor weight_cl_;
+#endif
   bool weight_is_loaded_ = false;
   torch::Tensor bias_;
   bool bias_is_loaded_ = false;
@@ -345,6 +449,25 @@ class ChannelNormImpl final : public torch::nn::Module {
     return kernel::musa::dit_vae_channel_norm_halo_bf16(
         input, gamma_, static_cast<float>(scale_), apply_silu);
   }
+
+  torch::Tensor forward_nhwc(const torch::Tensor& x_nhwc,
+                             bool apply_silu,
+                             bool pad_halo,
+                             void* peer_left_dst = nullptr,
+                             void* peer_right_dst = nullptr,
+                             torch::Tensor* left_col = nullptr,
+                             torch::Tensor* right_col = nullptr) {
+    return kernel::musa::dit_vae_channel_norm_nhwc_bf16(
+        x_nhwc,
+        gamma_,
+        static_cast<float>(scale_),
+        apply_silu,
+        pad_halo,
+        peer_left_dst,
+        peer_right_dst,
+        left_col,
+        right_col);
+  }
 #endif
 
   void load_state_dict(const StateDict& state_dict) {
@@ -404,6 +527,60 @@ class VaeResidualImpl final : public torch::nn::Module {
     auto out = run_norm_silu_conv(norm2_, conv2_, hidden);
     return out.add_(residual);
   }
+
+#if defined(USE_MUSA)
+  static torch::Tensor run_norm_silu_conv_nhwc(ChannelNorm& norm,
+                                               Conv2d& conv,
+                                               const torch::Tensor& x_nhwc,
+                                               VaeNhwcIpcContext* ipc_ctx) {
+    if (!conv->vae_parallel_enabled()) {
+      auto normed = norm->forward_nhwc(x_nhwc, /*apply_silu=*/true, /*pad_halo=*/false);
+      return conv->forward_nhwc_direct(normed);
+    }
+    const int64_t halo_bytes = x_nhwc.size(1) * x_nhwc.size(2) * 2;
+    const bool use_ipc = ipc_ctx != nullptr && ipc_ctx->ipc_active() &&
+                         halo_bytes <= VaeNhwcIpcContext::kMaxHaloBytes;
+    if (use_ipc) {
+      const int32_t slot = ipc_ctx->next_halo_slot();
+      auto padded = norm->forward_nhwc(
+          x_nhwc,
+          /*apply_silu=*/true,
+          /*pad_halo=*/true,
+          ipc_ctx->peer_left_dst(slot),
+          ipc_ctx->peer_right_dst(slot));
+      kernel::musa::dit_vae_ipc_write_halos_nhwc_bf16(
+          padded,
+          ipc_ctx->ipc->peer_signals,
+          ipc_ctx->local_recv_left(slot),
+          ipc_ctx->local_recv_right(slot),
+          ipc_ctx->ipc->rank,
+          ipc_ctx->ipc->world_size,
+          slot);
+      return conv->forward_nhwc_pre_halo_padded(padded);
+    }
+    torch::Tensor left_col, right_col, left_recv, right_recv;
+    auto padded = norm->forward_nhwc(
+        x_nhwc,
+        /*apply_silu=*/true,
+        /*pad_halo=*/true,
+        nullptr,
+        nullptr,
+        &left_col,
+        &right_col);
+    conv->vae_parallel_exchange_halos(left_col, right_col, left_recv, right_recv);
+    kernel::musa::dit_vae_write_halos_inplace_nhwc_bf16(
+        padded, left_recv, right_recv, conv->vae_has_left(), conv->vae_has_right());
+    return conv->forward_nhwc_pre_halo_padded(padded);
+  }
+
+  torch::Tensor forward_nhwc(const torch::Tensor& x_nhwc,
+                             VaeNhwcIpcContext* ipc_ctx) {
+    auto residual = shortcut_ ? shortcut_->forward_nhwc_direct(x_nhwc) : x_nhwc;
+    auto hidden = run_norm_silu_conv_nhwc(norm1_, conv1_, x_nhwc, ipc_ctx);
+    auto out = run_norm_silu_conv_nhwc(norm2_, conv2_, hidden, ipc_ctx);
+    return out.add_(residual);
+  }
+#endif
 
   void load_state_dict(const StateDict& state_dict) {
     norm1_->load_state_dict(state_dict.get_dict_with_prefix("norm1."));
@@ -466,6 +643,49 @@ class VaeAttentionImpl final : public torch::nn::Module,
     return output_->forward(hidden).unsqueeze(2).add_(input);
   }
 
+#if defined(USE_MUSA)
+  torch::Tensor forward_nhwc(const torch::Tensor& x_nhwc,
+                             int64_t global_w,
+                             VaeNhwcIpcContext* ipc_ctx) {
+    const int64_t c = x_nhwc.size(1);
+    const int64_t h = x_nhwc.size(2);
+    const int64_t w_loc = x_nhwc.size(3);
+    auto normed = norm_->forward_nhwc(x_nhwc, /*apply_silu=*/false, /*pad_halo=*/false);
+    auto qkv_nhwc = qkv_->forward_nhwc_direct(normed);
+    torch::Tensor query, key, value;
+    const int64_t kv_bytes = h * w_loc * (2 * c) * 2;
+    const bool use_ipc =
+        vae_parallel_enabled() && ipc_ctx != nullptr && ipc_ctx->ipc_active() &&
+        (global_w > 0 && (global_w % ipc_ctx->ipc->world_size) == 0) &&
+        (kv_bytes <= VaeNhwcIpcContext::kMaxAgBytes);
+    if (use_ipc) {
+      std::tie(query, key, value) =
+          kernel::musa::dit_vae_ipc_allgather_qkv_nhwc_bf16(
+              qkv_nhwc,
+              ipc_ctx->ipc->peer_staging,
+              ipc_ctx->ipc->peer_signals,
+              ipc_ctx->ipc->rank,
+              ipc_ctx->ipc->world_size,
+              VaeNhwcIpcContext::kAttnKvOff);
+    } else if (vae_parallel_enabled()) {
+      auto qkv_nchw = qkv_nhwc.contiguous();
+      auto q_local = qkv_nchw.slice(1, 0, c);
+      auto kv_merged = vae_parallel_merge(qkv_nchw.slice(1, c, 3 * c), global_w);
+      query = q_local.flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
+      key = kv_merged.slice(1, 0, c).flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
+      value = kv_merged.slice(1, c, 2 * c).flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
+    } else {
+      auto flat = qkv_nhwc.permute({0, 2, 3, 1}).reshape({1, 1, h * w_loc, 3 * c});
+      query = flat.slice(-1, 0, c).contiguous();
+      key = flat.slice(-1, c, 2 * c).contiguous();
+      value = flat.slice(-1, 2 * c, 3 * c).contiguous();
+    }
+    auto hidden = spatial_attention(query, key, value);  // [1, 1, H*W_loc, C]
+    auto hidden_nhwc = hidden.contiguous().view({1, h, w_loc, c}).permute({0, 3, 1, 2});
+    return output_->forward_nhwc_direct(hidden_nhwc).add_(x_nhwc);
+  }
+#endif
+
   void load_state_dict(const StateDict& state_dict) {
     norm_->load_state_dict(state_dict.get_dict_with_prefix("norm."));
     qkv_->load_state_dict(state_dict.get_dict_with_prefix("to_qkv."));
@@ -502,6 +722,15 @@ class VaeMidBlockImpl final : public torch::nn::Module {
     x = attentions_->at<VaeAttentionImpl>(0).forward(x, global_w);
     return resnets_->at<VaeResidualImpl>(1).forward(x);
   }
+#if defined(USE_MUSA)
+  torch::Tensor forward_nhwc(const torch::Tensor& x_nhwc,
+                             int64_t global_w,
+                             VaeNhwcIpcContext* ipc_ctx) {
+    auto x = resnets_->at<VaeResidualImpl>(0).forward_nhwc(x_nhwc, ipc_ctx);
+    x = attentions_->at<VaeAttentionImpl>(0).forward_nhwc(x, global_w, ipc_ctx);
+    return resnets_->at<VaeResidualImpl>(1).forward_nhwc(x, ipc_ctx);
+  }
+#endif
 
   void load_state_dict(const StateDict& state_dict) {
     for (size_t i = 0; i < resnets_->size(); ++i) {
@@ -650,6 +879,45 @@ class VaeResampleImpl final : public torch::nn::Module,
     // them for an F=1 image. No temporal state persists across requests.
     return resample_->at<Conv2dImpl>(1).forward(x).unsqueeze(2);
   }
+#if defined(USE_MUSA)
+  torch::Tensor forward_nhwc_up(const torch::Tensor& x_nhwc,
+                                VaeNhwcIpcContext* ipc_ctx) {
+    CHECK(up_);
+    auto& conv = resample_->at<Conv2dImpl>(1);
+    if (!vae_parallel_enabled()) {
+      auto up = kernel::musa::dit_vae_upsample2x_halo_nhwc_bf16(
+          x_nhwc, /*pad_halo=*/false);
+      return conv.forward_nhwc_direct(up);
+    }
+    const int64_t halo_bytes = x_nhwc.size(1) * (2 * x_nhwc.size(2)) * 2;
+    const bool use_ipc = ipc_ctx != nullptr && ipc_ctx->ipc_active() &&
+                         halo_bytes <= VaeNhwcIpcContext::kMaxHaloBytes;
+    if (use_ipc) {
+      const int32_t slot = ipc_ctx->next_halo_slot();
+      auto padded = kernel::musa::dit_vae_upsample2x_halo_nhwc_bf16(
+          x_nhwc,
+          /*pad_halo=*/true,
+          ipc_ctx->peer_left_dst(slot),
+          ipc_ctx->peer_right_dst(slot));
+      kernel::musa::dit_vae_ipc_write_halos_nhwc_bf16(
+          padded,
+          ipc_ctx->ipc->peer_signals,
+          ipc_ctx->local_recv_left(slot),
+          ipc_ctx->local_recv_right(slot),
+          ipc_ctx->ipc->rank,
+          ipc_ctx->ipc->world_size,
+          slot);
+      return conv.forward_nhwc_pre_halo_padded(padded);
+    }
+    torch::Tensor left_col, right_col, left_recv, right_recv;
+    auto padded = kernel::musa::dit_vae_upsample2x_halo_nhwc_bf16(
+        x_nhwc, /*pad_halo=*/true, nullptr, nullptr, &left_col, &right_col);
+    conv.vae_parallel_exchange_halos(left_col, right_col, left_recv, right_recv);
+    kernel::musa::dit_vae_write_halos_inplace_nhwc_bf16(
+        padded, left_recv, right_recv, conv.vae_has_left(), conv.vae_has_right());
+    return conv.forward_nhwc_pre_halo_padded(padded);
+  }
+#endif
 
   void load_state_dict(const StateDict& state_dict) {
     resample_->at<Conv2dImpl>(1).load_state_dict(
@@ -778,6 +1046,21 @@ class VaeUpBlockImpl final : public torch::nn::Module {
     }
     return x;
   }
+#if defined(USE_MUSA)
+  torch::Tensor forward_nhwc(const torch::Tensor& x_nhwc,
+                             VaeNhwcIpcContext* ipc_ctx) {
+    auto x = x_nhwc;
+    for (const auto& block : *resnets_) {
+      x = block->as<VaeResidualImpl>()->forward_nhwc(x, ipc_ctx);
+    }
+    if (upsample_) {
+      auto up = upsample_->forward_nhwc_up(x, ipc_ctx);
+      kernel::musa::dit_vae_dup_up2x_add_nhwc_inplace_bf16(up, x_nhwc, factor_t_);
+      x = std::move(up);
+    }
+    return x;
+  }
+#endif
 
   void load_state_dict(const StateDict& state_dict) {
     if (upsample_) {
@@ -913,6 +1196,18 @@ class VaeDecoderImpl final : public torch::nn::Module {
     }
     return VaeResidualImpl::run_norm_silu_conv(norm_, output_, x);
   }
+#if defined(USE_MUSA)
+  torch::Tensor forward_nhwc(const torch::Tensor& x_nhwc,
+                             int64_t global_w,
+                             VaeNhwcIpcContext* ipc_ctx) {
+    auto x = input_->forward_nhwc_halo_3x3(x_nhwc, ipc_ctx);
+    x = middle_->forward_nhwc(x, global_w, ipc_ctx);
+    for (const auto& block : *blocks_) {
+      x = block->as<VaeUpBlockImpl>()->forward_nhwc(x, ipc_ctx);
+    }
+    return VaeResidualImpl::run_norm_silu_conv_nhwc(norm_, output_, x, ipc_ctx);
+  }
+#endif
 
   void load_state_dict(const StateDict& state_dict) {
     input_->load_state_dict(state_dict.get_dict_with_prefix("conv_in."));
@@ -1063,29 +1358,38 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
         .clamp(-1.0, 1.0);
   }
 #if defined(USE_MUSA)
-  // Wave 3B: Convert each VAE rank's local stripe to uint8 RGBA BEFORE
-  // allgather (halves AllGather bytes 33.5->16.8 MB + replaces 6D permute with 1 kernel!).
+  // Wave 4A: NHWC (ChannelsLast) VAE Decoder + Direct MTLink P2P IPC Halos/AllGather
+  // + Per-(H,W) Zero-MCCL MUSA Graph (100% bit-exact!).
   torch::Tensor decode_to_rgba_u8(const torch::Tensor& latent) {
     check_input(latent, config_.z_dim);
-    if (tiling_enabled_ || !vae_parallel_enabled() ||
-        latent.device().type() != torch::kPrivateUse1 ||
-        vae_graph_enabled()) {
-      auto decoded = decode(latent).squeeze(2);
-      return kernel::musa::dit_vae_to_rgba_u8(decoded);
-    }
     const int64_t global_lat_w = latent.size(4);
-    const int64_t global_out_w = global_lat_w * spatial_scale_;
-    const int32_t p = vae_process_group()->world_size();
-    const bool equal_widths = (global_lat_w % p == 0);
-    if (!equal_widths) {
+    const bool par = vae_parallel_enabled();
+    const int32_t p = par ? vae_process_group()->world_size() : 1;
+    const bool equal_widths = (!par) || ((global_lat_w % p) == 0);
+    const bool can_nhwc =
+        !tiling_enabled_ &&
+        latent.device().type() == torch::kPrivateUse1 &&
+        latent.scalar_type() == torch::kBFloat16 &&
+        vae_nhwc_enabled() && equal_widths &&
+        ((config_.z_dim % 8) == 0) &&
+        (((global_lat_w / p) * spatial_scale_) % 4 == 0);
+    if (can_nhwc) {
+      if (ExecutionConfig::get_instance().enable_graph() &&
+          vae_rgba_graph_enabled()) {
+        return decode_to_rgba_u8_nhwc_graphed(latent, global_lat_w);
+      }
+      return decode_to_rgba_u8_nhwc_eager(latent, global_lat_w);
+    }
+    if (tiling_enabled_ || !par ||
+        latent.device().type() != torch::kPrivateUse1 ||
+        vae_graph_enabled() || !equal_widths) {
       auto decoded = decode(latent).squeeze(2);
       return kernel::musa::dit_vae_to_rgba_u8(decoded);
     }
     auto local = vae_parallel_split(latent, 1);
     auto local_dec = decode_untiled(local, global_lat_w).squeeze(2);
-    auto local_u8 = kernel::musa::dit_vae_to_rgba_u8(local_dec);  // [1, H, W_loc, 4]
-    auto gathered = vae_process_group()->allgather_base_sync(local_u8);  // [P, 1, H, W_loc, 4]
-    (void)global_out_w;
+    auto local_u8 = kernel::musa::dit_vae_to_rgba_u8(local_dec);
+    auto gathered = vae_process_group()->allgather_base_sync(local_u8);
     return kernel::musa::dit_vae_merge_rgba_u8(gathered);
   }
 #endif
@@ -1170,10 +1474,197 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
     return enabled;
   }
 
+  static bool vae_nhwc_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("QWEN_IMAGE21_VAE_NHWC");
+      return env == nullptr || std::string_view(env) != "0";
+    }();
+    return enabled;
+  }
+
+  static bool vae_ipc_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("QWEN_IMAGE21_VAE_IPC");
+      return env == nullptr || std::string_view(env) != "0";
+    }();
+    return enabled;
+  }
+
+  static bool vae_rgba_graph_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("QWEN_IMAGE21_VAE_GRAPH");
+      if (env != nullptr && std::string_view(env) == "0") {
+        return false;
+      }
+      return true;
+    }();
+    return enabled;
+  }
+
+  torch::Tensor decode_to_rgba_u8_nhwc_eager(const torch::Tensor& latent,
+                                             int64_t global_lat_w) {
+    qwen_image_21::VaeNhwcIpcContext ipc_ctx;
+    if (vae_parallel_enabled() && vae_ipc_enabled()) {
+      ipc_ctx.ipc = vae_process_group()->sp_ipc_handle();
+    }
+    auto local = vae_parallel_split(latent, 1)
+                     .squeeze(2)
+                     .to(torch::MemoryFormat::ChannelsLast);
+    auto post = post_quant_->forward_nhwc_direct(local);
+    auto dec_nhwc = decoder_->forward_nhwc(post, global_lat_w, &ipc_ctx);
+    if (!vae_parallel_enabled()) {
+      return kernel::musa::dit_vae_to_rgba_u8_nhwc_bf16(dec_nhwc);
+    }
+    const int64_t rgba_bytes = dec_nhwc.size(2) * dec_nhwc.size(3) * 4;
+    if (ipc_ctx.ipc_active() &&
+        rgba_bytes <= qwen_image_21::VaeNhwcIpcContext::kMaxAgBytes) {
+      return kernel::musa::dit_vae_ipc_to_rgba_u8_merge_nhwc_bf16(
+          dec_nhwc,
+          ipc_ctx.ipc->peer_staging,
+          ipc_ctx.ipc->peer_signals,
+          ipc_ctx.ipc->rank,
+          ipc_ctx.ipc->world_size,
+          qwen_image_21::VaeNhwcIpcContext::kRgbaOff);
+    }
+    auto local_u8 = kernel::musa::dit_vae_to_rgba_u8_nhwc_bf16(dec_nhwc);
+    auto gathered = vae_process_group()->allgather_base_sync(local_u8);
+    return kernel::musa::dit_vae_merge_rgba_u8(gathered);
+  }
+
+  torch::Tensor decode_to_rgba_u8_nhwc_graphed(const torch::Tensor& latent,
+                                               int64_t global_lat_w) {
+    const bool par = vae_parallel_enabled();
+    const auto* ipc = (par && vae_ipc_enabled())
+                          ? vae_process_group()->sp_ipc_handle()
+                          : nullptr;
+    const bool zero_mccl =
+        (!par) || (ipc != nullptr && ipc->enabled &&
+                   ipc->total_staging_bytes >=
+                       2 * qwen_image_21::VaeNhwcIpcContext::kSlotStride);
+    // On multi-node MCCL (no vae_ipc), eager avoids MCCL-in-graph sync stalls.
+    if (par && !zero_mccl && !vae_graph_enabled()) {
+      return decode_to_rgba_u8_nhwc_eager(latent, global_lat_w);
+    }
+    std::lock_guard<std::mutex> lock(vae_graph_mutex_);
+    const int64_t h = latent.size(3);
+    const int64_t w = latent.size(4);
+    const auto dtype = latent.scalar_type();
+    auto found = std::find_if(
+        vae_graphs_.begin(), vae_graphs_.end(), [&](const VaeGraphEntry& e) {
+          return e.h == h && e.w == w && e.dtype == dtype && e.is_rgba_u8;
+        });
+    if (found != vae_graphs_.end()) {
+      vae_graphs_.splice(vae_graphs_.begin(), vae_graphs_, found);
+    } else {
+      if (vae_graphs_.size() >= 4) {
+        if (has_vae_done_) {
+          vae_done_.synchronize();
+          has_vae_done_ = false;
+        }
+        vae_graphs_.pop_back();
+      }
+      vae_graphs_.emplace_front();
+      vae_graphs_.front().h = h;
+      vae_graphs_.front().w = w;
+      vae_graphs_.front().dtype = dtype;
+      vae_graphs_.front().is_rgba_u8 = true;
+    }
+    auto& entry = vae_graphs_.front();
+
+    const c10::DeviceIndex dev_idx = latent.device().index();
+    const auto caller_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+    if (!vae_stream_.has_value()) {
+      vae_stream_.emplace(c10::musa::getStreamFromPool(false, dev_idx));
+    }
+    const auto replay_stream = *vae_stream_;
+    const bool need_host_sync = par && (!entry.captured || !zero_mccl);
+    if (need_host_sync) {
+      caller_stream.synchronize();
+    } else {
+      at::musa::MUSAEvent ready;
+      ready.record(caller_stream);
+      ready.block(replay_stream);
+    }
+    const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
+
+    if (entry.failed) {
+      auto out = decode_to_rgba_u8_nhwc_eager(latent, global_lat_w);
+      vae_done_.record(replay_stream);
+      has_vae_done_ = true;
+      vae_done_.block(caller_stream);
+      return out;
+    }
+
+    if (!entry.captured) {
+      if (!has_vae_pool_) {
+        vae_pool_ = at::musa::graph_pool_handle();
+        has_vae_pool_ = true;
+      }
+      entry.in_buf = torch::empty_like(latent);
+      entry.in_buf.copy_(latent);
+      auto warm = decode_to_rgba_u8_nhwc_eager(entry.in_buf, global_lat_w);
+      entry.out_buf = torch::empty_like(warm);
+      replay_stream.synchronize();
+      Timer cap_timer;
+      bool local_ok = false;
+      try {
+        entry.graph.capture_begin(vae_pool_, musaStreamCaptureModeRelaxed);
+        entry.out_buf.copy_(
+            decode_to_rgba_u8_nhwc_eager(entry.in_buf, global_lat_w));
+        entry.graph.capture_end();
+        local_ok = true;
+      } catch (const std::exception& err) {
+        entry.graph.abort_capture();
+        LOG(WARNING) << "QwenImage21 NHWC RGBA VAE graph capture failed: "
+                     << err.what();
+      }
+      replay_stream.synchronize();
+      bool all_ok = local_ok;
+      if (auto* pg = vae_process_group(); pg != nullptr && pg->world_size() > 1) {
+        auto flag = torch::tensor(
+            {local_ok ? int32_t{1} : int32_t{0}},
+            torch::TensorOptions().dtype(torch::kInt32).device(latent.device()));
+        pg->allreduce(flag);
+        all_ok = (flag.item<int32_t>() == pg->world_size());
+      }
+      if (!all_ok) {
+        if (local_ok) {
+          entry.graph.reset();
+        }
+        entry.failed = true;
+        entry.in_buf.reset();
+        entry.out_buf.reset();
+        vae_done_.record(replay_stream);
+        has_vae_done_ = true;
+        vae_done_.block(caller_stream);
+        return warm;
+      }
+      entry.captured = true;
+      LOG(INFO) << "QwenImage21 NHWC RGBA VAE graph captured: H=" << h
+                << " W=" << w << " zero_mccl=" << zero_mccl
+                << " capture_ms=" << (cap_timer.elapsed_seconds() * 1000.0);
+      vae_done_.record(replay_stream);
+      has_vae_done_ = true;
+      vae_done_.block(caller_stream);
+      return warm;
+    }
+
+    entry.in_buf.copy_(latent);
+    entry.graph.replay();
+    if (need_host_sync) {
+      replay_stream.synchronize();
+    }
+    vae_done_.record(replay_stream);
+    has_vae_done_ = true;
+    vae_done_.block(caller_stream);
+    return entry.out_buf;
+  }
+
   struct VaeGraphEntry {
     int64_t h = 0;
     int64_t w = 0;
     torch::ScalarType dtype = torch::kBFloat16;
+    bool is_rgba_u8 = false;
     torch::Tensor in_buf;
     torch::Tensor out_buf;
     MusaGraphHandle graph;
@@ -1190,7 +1681,7 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
     const auto dtype = latent.scalar_type();
     auto found = std::find_if(
         vae_graphs_.begin(), vae_graphs_.end(), [&](const VaeGraphEntry& e) {
-          return e.h == h && e.w == w && e.dtype == dtype;
+          return e.h == h && e.w == w && e.dtype == dtype && !e.is_rgba_u8;
         });
     if (found != vae_graphs_.end()) {
       vae_graphs_.splice(vae_graphs_.begin(), vae_graphs_, found);

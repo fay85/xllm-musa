@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <future>
 #include <array>
+#include <list>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -489,6 +490,17 @@ REGISTER_MODEL_ARGS(AutoencoderKLQwenImage21, [&] {
 class QwenImage21PipelineImpl final : public torch::nn::Module,
                                       public dit::CFGParallelMixin {
  public:
+#if defined(USE_MUSA)
+  ~QwenImage21PipelineImpl() override {
+    if (has_te_done_) {
+      try {
+        te_done_.synchronize();
+      } catch (...) {
+      }
+      has_te_done_ = false;
+    }
+  }
+#endif
   explicit QwenImage21PipelineImpl(const DiTModelContext& context)
       : dit::CFGParallelMixin(context),
         options_(context.get_tensor_options()),
@@ -618,6 +630,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       text_encoder_args_.encoder_embedding_mode() = false;
       auto* group = context.get_parallel_args().dit_text_encoder_tp_group_;
       CHECK(group != nullptr);
+      text_encoder_tp_group_ = group;
       CHECK_EQ(group->world_size(), text_encoder_tp_size_);
       ParallelArgs local(group->rank(), group->world_size(), group);
       local.tp_size(group->world_size());
@@ -766,9 +779,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           std::launch::async, [lat_h, lat_w, lat_cpu_opts, lat_seed]() {
             auto gen = torch::make_generator<torch::CPUGeneratorImpl>();
             gen.set_current_seed(lat_seed);
-            auto noise =
-                torch::randn({1, 64, 1, lat_h, lat_w}, gen, lat_cpu_opts);
-            return qwen_image_21::pack_latents(noise).contiguous();
+            return torch::randn({1, 64, 1, lat_h, lat_w}, gen, lat_cpu_opts);
           });
     }
     QwenImage21PromptInput positive, negative;
@@ -902,7 +913,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     auto conditions = encode_condition_images(conditions_u8);
     auto latents =
         latent_cpu_future.valid()
-            ? latent_cpu_future.get().to(options_)
+            ? qwen_image_21::pack_latents(latent_cpu_future.get().to(options_))
             : prepare_initial_latents(
                   input.tensor_sources, height, width, params.seed);
     CHECK_EQ(latents.size(1), target_tokens);
@@ -1423,6 +1434,29 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     // Each CFG branch must fit in the configured encoder capacity separately.
     CHECK_LE(length, text_encoder_token_capacity_)
         << "QwenImage21 input exceeds the configured encoder capture capacity";
+#if defined(USE_MUSA)
+    if (items.empty() && ExecutionConfig::get_instance().enable_graph() &&
+        te_graph_enabled() && length <= 256 &&
+        text_encoder_options_.device().type() == torch::kPrivateUse1) {
+      const int32_t bucket = (length <= 64) ? 64 : ((length <= 128) ? 128 : 256);
+      if (bucket <= text_encoder_token_capacity_) {
+        auto hidden_opt = encode_prompt_graphed(ids, bucket);
+        if (hidden_opt.defined()) {
+          const int64_t prompt_length =
+              static_cast<int64_t>(length) - branch.drop_idx;
+          QwenImage21PromptInput result;
+          result.embeddings =
+              hidden_opt.slice(0, branch.drop_idx, length).clone().unsqueeze(0);
+          result.valid_mask =
+              torch::ones({1, prompt_length}, torch::dtype(torch::kBool));
+          result.image_mask = torch::tensor(branch.image_mask, torch::kBool)
+                                  .slice(0, branch.drop_idx)
+                                  .unsqueeze(0);
+          return result;
+        }
+      }
+    }
+#endif
     Qwen3VLMPositionGenerator position_generator;
     auto [position, delta] =
         position_generator.generate(ids, mm_data, text_encoder_args_);
@@ -1659,10 +1693,175 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
   }
 
 #if defined(USE_MUSA)
+  static bool te_graph_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("QWEN_IMAGE21_TE_GRAPH");
+      return env != nullptr && std::string_view(env) == "1";
+    }();
+    return enabled;
+  }
+
+  struct TeGraphEntry {
+    int32_t bucket = 0;
+    torch::Tensor in_tokens;
+    torch::Tensor positions;
+    torch::Tensor q_seq_lens;
+    torch::Tensor q_cu_seq_lens;
+    torch::Tensor out_hidden;
+    MusaGraphHandle graph;
+    bool captured = false;
+    bool failed = false;
+  };
+
+  torch::Tensor encode_prompt_graphed(const std::vector<int32_t>& ids,
+                                      int32_t bucket) {
+    std::lock_guard<std::mutex> lock(te_graph_mutex_);
+    auto found = std::find_if(
+        te_graphs_.begin(), te_graphs_.end(), [&](const TeGraphEntry& e) {
+          return e.bucket == bucket;
+        });
+    if (found == te_graphs_.end()) {
+      te_graphs_.emplace_front();
+      te_graphs_.front().bucket = bucket;
+      found = te_graphs_.begin();
+    }
+    auto& entry = *found;
+    if (entry.failed) {
+      return {};
+    }
+    std::vector<int32_t> padded_ids(static_cast<size_t>(bucket), 0);
+    std::copy(ids.begin(), ids.end(), padded_ids.begin());
+    auto host_ids = torch::from_blob(
+        padded_ids.data(), {bucket}, torch::TensorOptions().dtype(torch::kInt32));
+
+    const auto dev = text_encoder_options_.device();
+    const c10::DeviceIndex dev_idx = dev.index();
+    const auto caller_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+    if (!te_stream_.has_value()) {
+      te_stream_.emplace(c10::musa::getStreamFromPool(false, dev_idx));
+    }
+    const auto replay_stream = *te_stream_;
+    if (!entry.captured) {
+      caller_stream.synchronize();
+    } else {
+      at::musa::MUSAEvent ready;
+      ready.record(caller_stream);
+      ready.block(replay_stream);
+    }
+    const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
+
+    auto make_params = [&]() {
+      ModelInputParams p;
+      p.meta.batch_forward_type = BatchForwardType::PREFILL;
+      p.meta.num_sequences = 1;
+      p.meta.actual_num_sequences = 1;
+      p.meta.q_max_seq_len = bucket;
+      p.meta.kv_max_seq_len = bucket;
+      p.prefill_without_cache = true;
+      p.attention.host.q_cu_seq_lens = {0, bucket};
+      p.attention.host.q_seq_lens = {bucket};
+      p.attention.host.kv_seq_lens = {bucket};
+      p.attention.host.kv_cache_tokens_nums = {0};
+      p.attention.device.q_seq_lens = entry.q_seq_lens;
+      p.attention.device.kv_seq_lens = entry.q_seq_lens;
+      p.attention.device.q_cu_seq_lens = entry.q_cu_seq_lens;
+      p.parallel.dp_global_token_nums = {bucket};
+      return p;
+    };
+
+    if (!entry.captured) {
+      if (!has_te_pool_) {
+        te_pool_ = at::musa::graph_pool_handle();
+        has_te_pool_ = true;
+      }
+      MMData empty_mm;
+      Qwen3VLMPositionGenerator pos_gen;
+      auto [pos_cpu, delta] =
+          pos_gen.generate(padded_ids, empty_mm, text_encoder_args_);
+      (void)delta;
+      entry.in_tokens = torch::empty(
+          {bucket}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+      entry.positions = pos_cpu.to(dev, torch::kInt32).contiguous();
+      entry.q_seq_lens = torch::tensor({bucket}, torch::kInt32).to(dev);
+      entry.q_cu_seq_lens = torch::tensor({0, bucket}, torch::kInt32).to(dev);
+      entry.in_tokens.copy_(host_ids);
+      auto warm_params = make_params();
+      auto warm_out = text_encoder_->forward(
+          entry.in_tokens, entry.positions, text_encoder_kv_caches_, warm_params);
+      auto warm_hidden = warm_out.residual.clone();
+      entry.out_hidden = torch::empty_like(warm_hidden);
+      replay_stream.synchronize();
+
+      Timer cap_timer;
+      bool local_ok = false;
+      try {
+        auto cap_params = make_params();
+        entry.graph.capture_begin(te_pool_, musaStreamCaptureModeRelaxed);
+        auto cap_out = text_encoder_->forward(
+            entry.in_tokens, entry.positions, text_encoder_kv_caches_, cap_params);
+        entry.out_hidden.copy_(cap_out.residual);
+        entry.graph.capture_end();
+        local_ok = true;
+      } catch (const std::exception& err) {
+        entry.graph.abort_capture();
+        LOG(WARNING) << "QwenImage21 TextEncoder graph capture failed (bucket="
+                     << bucket << "): " << err.what();
+      }
+      replay_stream.synchronize();
+      bool all_ok = local_ok;
+      if (text_encoder_tp_group_ != nullptr &&
+          text_encoder_tp_group_->world_size() > 1) {
+        auto flag = torch::tensor(
+            {local_ok ? int32_t{1} : int32_t{0}},
+            torch::TensorOptions().dtype(torch::kInt32).device(dev));
+        text_encoder_tp_group_->allreduce(flag);
+        all_ok = (flag.item<int32_t>() == text_encoder_tp_group_->world_size());
+      }
+      if (!all_ok) {
+        if (local_ok) {
+          entry.graph.reset();
+        }
+        entry.failed = true;
+        entry.in_tokens.reset();
+        entry.positions.reset();
+        entry.q_seq_lens.reset();
+        entry.q_cu_seq_lens.reset();
+        entry.out_hidden.reset();
+        te_done_.record(replay_stream);
+        has_te_done_ = true;
+        te_done_.block(caller_stream);
+        return warm_hidden;
+      }
+      entry.captured = true;
+      LOG(INFO) << "QwenImage21 TextEncoder graph captured: bucket=" << bucket
+                << " te_tp=" << text_encoder_tp_size_
+                << " capture_ms=" << (cap_timer.elapsed_seconds() * 1000.0);
+      te_done_.record(replay_stream);
+      has_te_done_ = true;
+      te_done_.block(caller_stream);
+      return warm_hidden;
+    }
+
+    entry.in_tokens.copy_(host_ids);
+    entry.graph.replay();
+    te_done_.record(replay_stream);
+    has_te_done_ = true;
+    te_done_.block(caller_stream);
+    return entry.out_hidden;
+  }
+
+  std::mutex te_graph_mutex_;
+  std::list<TeGraphEntry> te_graphs_;
+  std::optional<c10::musa::MUSAStream> te_stream_;
+  at::musa::MUSAEvent te_done_;
+  bool has_te_done_ = false;
+  c10::musa::MempoolId_t te_pool_{0, 0};
+  bool has_te_pool_ = false;
   std::mutex decode_graph_mutex_;
   qwen_image_21::DecodeGraphCache decode_graphs_;
   torch::Tensor pinned_rgba_;
 #endif
+  ProcessGroup* text_encoder_tp_group_ = nullptr;  // Non-owning.
   int32_t vae_size_ = 1;
   int32_t text_encoder_tp_size_ = 1;
   int32_t sp_size_ = 1;

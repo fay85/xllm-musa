@@ -49,6 +49,7 @@ struct MusaSpIpcHandle {
   int32_t rank = 0;
   int32_t world_size = 0;
   int64_t staging_bytes = 0;
+  int64_t total_staging_bytes = 0;
   void* local_staging = nullptr;
   void* peer_staging[kMaxRanks] = {};
   void* peer_signals[kMaxRanks] = {};

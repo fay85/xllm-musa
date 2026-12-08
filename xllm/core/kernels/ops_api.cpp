@@ -153,11 +153,25 @@ void apply_rotary(RotaryParams& params) {
     }
 #endif
   } else if (params.cu_query_lens.has_value()) {
+    int64_t seq_len = 0;
+#if defined(USE_MUSA)
+    auto cu_raw = params.cu_query_lens.value();
+    CHECK(cu_raw.numel() >= 2)
+        << "apply_rotary: cu_query_lens must have at least 2 elements when "
+           "position_ids is not provided.";
+    if (cu_raw.numel() == 2 && params.max_query_len > 0) {
+      seq_len = params.max_query_len;
+    } else {
+      auto cu = cu_raw.to(torch::kInt64);
+      seq_len = cu[1].item<int64_t>() - cu[0].item<int64_t>();
+    }
+#else
     auto cu = params.cu_query_lens.value().to(torch::kInt64);
     CHECK(cu.numel() >= 2)
         << "apply_rotary: cu_query_lens must have at least 2 elements when "
            "position_ids is not provided.";
-    int64_t seq_len = cu[1].item<int64_t>() - cu[0].item<int64_t>();
+    seq_len = cu[1].item<int64_t>() - cu[0].item<int64_t>();
+#endif
     CHECK(seq_len > 0) << "apply_rotary: invalid sequence length inferred from "
                           "cu_query_lens when position_ids is not provided.";
     pos_ids = torch::arange(seq_len,
