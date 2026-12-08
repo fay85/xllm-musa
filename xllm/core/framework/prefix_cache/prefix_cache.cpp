@@ -358,6 +358,7 @@ size_t PrefixCache::evict(size_t n_blocks) {
     --num_blocks_;
   }
 
+  total_evicted_blocks_ += evict_count;
   check_cached_block_count();
   return evict_count;
 }

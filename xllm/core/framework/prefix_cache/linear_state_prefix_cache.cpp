@@ -18,7 +18,9 @@ limitations under the License.
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 
+#include <cstdlib>
 #include <memory>
+#include <string_view>
 
 namespace xllm {
 
@@ -145,6 +147,39 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
 
   DNodeList node_list;
 
+  // Scan-resistant admission for new sliding-window (SWA) pages:
+  //   XLLM_W5_SWA_COLD_ADMIT=0 (default): standard MRU admission.
+  //   XLLM_W5_SWA_COLD_ADMIT=1: eviction-aware cold admission (activates
+  //     15/16 cold-LRU insertion only after real evictions have occurred so
+  //     low-concurrency cold starts incur zero warmup hit-rate penalty).
+  //   XLLM_W5_SWA_COLD_ADMIT=2: unconditional 15/16 cold-LRU insertion.
+  static const int cold_admit_mode = [] {
+    const char* value = std::getenv("XLLM_W5_SWA_COLD_ADMIT");
+    if (value == nullptr) {
+      return 0;
+    }
+    const std::string_view sv(value);
+    if (sv == "2") {
+      return 2;
+    }
+    if (sv == "1") {
+      return 1;
+    }
+    return 0;
+  }();
+  static thread_local uint64_t swa_inserts = 0;
+  const bool cold_admit_active =
+      (cold_admit_mode == 2) ||
+      (cold_admit_mode == 1 && total_evicted_blocks_ > 0);
+  const bool cold_insert =
+      cold_admit_active && options_.block_type() == BlockType::SWA &&
+      ((++swa_inserts % 16) != 0);
+  if (cold_insert) {
+    LOG_FIRST_N(INFO, 2) << "V41_SWA_COLD_ADMIT active mode=" << cold_admit_mode
+                         << " evicted=" << total_evicted_blocks_
+                         << " cached=" << num_blocks_;
+  }
+
   // Fill `token_hash_key` with the chained hash of block `block_idx`, reusing
   // the precomputed hash when it covers all blocks, otherwise computing it.
   // The block vector may contain invalid placeholders (SWA slid-out slots), so
@@ -207,7 +242,11 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
       new_node->block = blocks[block_idx];
       new_node->last_access_time = now;
 
-      node_list.push_front(new_node);
+      if (cold_insert) {
+        lru_lst_.push_front(new_node);
+      } else {
+        node_list.push_front(new_node);
+      }
 
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
       blocks_by_id_.insert(new_node->block.id());

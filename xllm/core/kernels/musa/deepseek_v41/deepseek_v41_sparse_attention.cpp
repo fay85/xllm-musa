@@ -6,10 +6,16 @@ SPDX-License-Identifier: Apache-2.0
 
 #include <glog/logging.h>
 #include <torch/utils.h>
+#include <torch_musa/csrc/core/MUSAGuard.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
@@ -87,14 +93,58 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
   const torch::Tensor keys = kv.contiguous().unsqueeze(1);
   picks = picks.contiguous().unsqueeze(1);
   const torch::Tensor bias = sink.contiguous();
-  const torch::Tensor max_logits = torch::empty(
-      {query.size(0), heads}, query.options().dtype(torch::kFloat32));
-  const torch::Tensor lse = torch::empty_like(max_logits);
+  // Cache write-only dropped max_logits/lse workspace buffers keyed by
+  // (device, active MUSA stream, heads) when XLLM_DSV41_MATE_WS_CACHE=1.
+  // Per-stream keying prevents races under ATTENTION_MULTI_STREAM=1, and new
+  // persistent buffers are never allocated during MUSA Graph capture.
+  static const bool ws_cache_enabled = [] {
+    const char* value = std::getenv("XLLM_DSV41_MATE_WS_CACHE");
+    return value != nullptr && std::string_view(value) == "1";
+  }();
   const ffi::Function run = get_function_from_file(library_path, "main");
   // The kernel uses exp2 internally. The sink remains the original logit;
   // its log2 conversion is inside the donor kernel, as in its Python API.
   constexpr double kLog2E = 1.44269504;
   TvmffiStreamGuard stream_guard(query.device());
+  torch::Tensor max_logits;
+  torch::Tensor lse;
+  if (ws_cache_enabled) {
+    static std::mutex ws_mu;
+    static std::unordered_map<uint64_t, std::pair<torch::Tensor, torch::Tensor>>
+        ws_map;
+    const auto dev_idx = query.device().index();
+    const uintptr_t stream_id = reinterpret_cast<uintptr_t>(
+        c10::musa::getCurrentMUSAStream(dev_idx).stream());
+    const uint64_t key =
+        (static_cast<uint64_t>(static_cast<uint8_t>(dev_idx)) << 56) ^
+        (static_cast<uint64_t>(static_cast<uint16_t>(heads)) << 44) ^
+        static_cast<uint64_t>(stream_id);
+    std::lock_guard<std::mutex> lock(ws_mu);
+    auto it = ws_map.find(key);
+    if (it != ws_map.end()) {
+      max_logits = it->second.first.narrow(0, 0, query.size(0));
+      lse = it->second.second.narrow(0, 0, query.size(0));
+      LOG_FIRST_N(INFO, 2) << "V41_MATE_WS_CACHE hit dev="
+                           << static_cast<int>(dev_idx) << " heads=" << heads;
+    } else if (!is_stream_capturing()) {
+      auto opts = query.options().dtype(torch::kFloat32);
+      auto buf_max = torch::empty({512, heads}, opts);
+      auto buf_lse = torch::empty({512, heads}, opts);
+      max_logits = buf_max.narrow(0, 0, query.size(0));
+      lse = buf_lse.narrow(0, 0, query.size(0));
+      ws_map.emplace(key, std::make_pair(std::move(buf_max), std::move(buf_lse)));
+      LOG_FIRST_N(INFO, 2) << "V41_MATE_WS_CACHE alloc dev="
+                           << static_cast<int>(dev_idx) << " heads=" << heads;
+    } else {
+      max_logits = torch::empty(
+          {query.size(0), heads}, query.options().dtype(torch::kFloat32));
+      lse = torch::empty_like(max_logits);
+    }
+  } else {
+    max_logits = torch::empty(
+        {query.size(0), heads}, query.options().dtype(torch::kFloat32));
+    lse = torch::empty_like(max_logits);
+  }
   run(to_ffi_tensor(q),
       to_ffi_tensor(keys),
       to_ffi_tensor(picks),

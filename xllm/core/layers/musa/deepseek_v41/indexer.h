@@ -180,7 +180,8 @@ class DeepseekV41Indexer final {
                               const torch::Tensor& head_weights,
                               const torch::Tensor& positions,
                               int64_t committed,
-                              int64_t ratio) const {
+                              int64_t ratio,
+                              const torch::Tensor& visible_prepared = {}) const {
     CHECK(!score_aot_directory_.empty());
     return kernel::musa::deepseek_v41_indexer_score_batched(
         query,
@@ -189,7 +190,8 @@ class DeepseekV41Indexer final {
         positions,
         committed,
         ratio,
-        score_aot_directory_);
+        score_aot_directory_,
+        visible_prepared);
   }
 
   torch::Tensor score(const torch::Tensor& query,
