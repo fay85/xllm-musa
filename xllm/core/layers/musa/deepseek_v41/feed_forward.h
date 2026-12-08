@@ -153,6 +153,61 @@ class DeepseekV41Dense final {
         mate_active_ = true;
       }
     }
+    if (!mate_active_ && fp8_scale_.defined() && eager_bf16_dense_enabled() &&
+        (reinterpret_cast<uintptr_t>(weight_.data_ptr()) & 15) == 0) {
+      c10::musa::MUSAGuard guard(weight_.device().index());
+      weight_ =
+          kernel::musa::v13_w5w_dequant_fp8_b32_to_bf16(weight_, fp8_scale_);
+      fp8_scale_ = torch::Tensor{};
+      prequant_directory_.clear();
+      verify_skinny_projection_ = false;
+      original_fp8_activation_ =
+          util::get_bool_env("XLLM_DSV41_W5W_PREFILL_BF16_QDQ", false);
+      LOG_FIRST_N(INFO, 2)
+          << "V41_EAGER_BF16_DENSE_DROP_FP8_ACTIVE qdq="
+          << original_fp8_activation_;
+    }
+  }
+
+  static bool eager_bf16_dense_enabled() {
+    static const bool enabled = []() {
+      if (!util::get_bool_env("XLLM_DSV41_EAGER_BF16_DENSE_DROP_FP8", false)) {
+        return false;
+      }
+      const char* w5w = std::getenv("XLLM_DSV41_W5W_PREFILL_BF16_DENSE");
+      if (w5w != nullptr && w5w[0] == '0') {
+        return false;
+      }
+      if (util::get_bool_env("XLLM_DSV41_MATE_MUBIN_ENABLE", true)) {
+        return false;
+      }
+      const int64_t sh_ov =
+          util::get_int_env("XLLM_DSV41_W5T_SHARED_OV_MODE", 0);
+      const bool any_fp8_decode =
+          util::get_bool_env("XLLM_DSV41_DECODE_TP8_FP8_GEMM", false) ||
+          util::get_bool_env("XLLM_DSV41_W6M_HW_FP8_ATTN", false) ||
+          util::get_bool_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", false) ||
+          util::get_bool_env("XLLM_DSV41_W9G_MUDNN_FP8_ATTN", false) ||
+          util::get_int_env("XLLM_DSV41_W5T_TP8_DENSE_BLOCK32", 0) != 0 ||
+          util::get_bool_env("XLLM_DSV41_W6R_HW_FP8_QKVA_SK2", false) ||
+          sh_ov == 1 || sh_ov == 2 || sh_ov == 4;
+      if (any_fp8_decode) {
+        LOG(INFO) << "XLLM_DSV41_EAGER_BF16_DENSE_DROP_FP8 disabled because "
+                     "an FP8 decode path is enabled";
+        return false;
+      }
+      return true;
+    }();
+    return enabled;
+  }
+
+  void reset_bf16_weight(torch::Tensor weight) {
+    CHECK(!fp8_scale_.defined());
+    CHECK(weight.defined() && weight.is_contiguous());
+    CHECK_EQ(weight.scalar_type(), torch::kBFloat16);
+    CHECK_EQ(weight.sizes(), weight_.sizes());
+    CHECK_EQ(weight.device(), weight_.device());
+    weight_ = std::move(weight);
   }
 
   bool mate_fp8_ready() const { return mate_active_ && fp8_scale_.defined(); }
@@ -399,6 +454,11 @@ class DeepseekV41SharedMlp final {
                                                      false,
                                                      fp8_scales[2],
                                                      prequant_directory);
+      if (DeepseekV41Dense::eager_bf16_dense_enabled()) {
+        gate_ = fp8_gate_->weight();
+        up_ = fp8_up_->weight();
+        down_ = fp8_down_->weight();
+      }
     } else {
       CHECK(prequant_directory.empty());
     }
@@ -406,6 +466,10 @@ class DeepseekV41SharedMlp final {
       packed_gate_up_ = torch::cat({gate_, up_}, 0).contiguous();
     }
   }
+
+  const torch::Tensor& gate_weight() const { return gate_; }
+  const torch::Tensor& up_weight() const { return up_; }
+  const torch::Tensor& down_weight() const { return down_; }
 
   torch::Tensor forward(const torch::Tensor& input) const {
     CHECK(input.defined());

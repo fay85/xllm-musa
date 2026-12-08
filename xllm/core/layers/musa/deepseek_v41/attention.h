@@ -167,7 +167,7 @@ class DeepseekV41Attention final {
                        DeepseekV41AttentionWeights weights)
       : config_(config),
         weights_(std::move(weights)),
-        projection_(weights_.projection,
+        projection_(std::move(weights_.projection),
                     config_.heads,
                     config_.groups,
                     config_.output_rank,
@@ -180,6 +180,8 @@ class DeepseekV41Attention final {
                     config_.direct_rope_table,
                     config_.prefill_direct_rope_table,
                     config_.prefill_sliced_rope) {
+    weights_.projection.clear();
+    weights_.projection_fp8_scales.clear();
     CHECK_GE(config_.layer, 0);
     CHECK_GT(config_.window, 0);
     CHECK(weights_.sink.defined());
@@ -4325,7 +4327,7 @@ class DeepseekV41Attention final {
     const DeepseekV41ProfileRange range("V41/Attention/context_kv_partitioned");
     const int64_t world = group.world_size();
     const int64_t count = local_hidden.size(0);
-    const int64_t channels = weights_.projection[3].size(0);
+    const int64_t channels = projection_.head_dim();
     torch::Tensor local;
     if (query_kv.defined()) {
       CHECK_EQ(query_kv.sizes(), torch::IntArrayRef({count, channels}));
@@ -4405,7 +4407,7 @@ class DeepseekV41Attention final {
         local = values.size() == 1 ? values.front() : torch::cat(values, 0);
       }
     }
-    const int64_t channels = weights_.projection[3].size(0);
+    const int64_t channels = projection_.head_dim();
     if (rows < rank_rows) {
       torch::Tensor padded =
           torch::zeros({rank_rows, channels}, hidden.options());

@@ -168,27 +168,43 @@ class DeepseekV41Moe final {
               .contiguous();
         };
         const bool has_s = weights_.shared_fp8_scales.size() == 3;
+        const bool eager_bf16 = DeepseekV41Dense::eager_bf16_dense_enabled();
+        const torch::Tensor& sh_w1 =
+            eager_bf16 ? shared_.gate_weight() : weights_.shared[0];
+        const torch::Tensor& sh_w3 =
+            eager_bf16 ? shared_.up_weight() : weights_.shared[1];
+        const torch::Tensor& sh_w2 =
+            eager_bf16 ? shared_.down_weight() : weights_.shared[2];
         const torch::Tensor w1 = deq(
-            weights_.shared[0].narrow(0, rank * local_inter, local_inter).contiguous(),
-            has_s ? weights_.shared_fp8_scales[0]
-                        .narrow(0, rank * (local_inter / 32), local_inter / 32)
-                        .contiguous()
-                  : torch::Tensor{});
+            sh_w1.narrow(0, rank * local_inter, local_inter).contiguous(),
+            (has_s && !eager_bf16)
+                ? weights_.shared_fp8_scales[0]
+                      .narrow(0, rank * (local_inter / 32), local_inter / 32)
+                      .contiguous()
+                : torch::Tensor{});
         const torch::Tensor w3 = deq(
-            weights_.shared[1].narrow(0, rank * local_inter, local_inter).contiguous(),
-            has_s ? weights_.shared_fp8_scales[1]
-                        .narrow(0, rank * (local_inter / 32), local_inter / 32)
-                        .contiguous()
-                  : torch::Tensor{});
+            sh_w3.narrow(0, rank * local_inter, local_inter).contiguous(),
+            (has_s && !eager_bf16)
+                ? weights_.shared_fp8_scales[1]
+                      .narrow(0, rank * (local_inter / 32), local_inter / 32)
+                      .contiguous()
+                : torch::Tensor{});
         shared_w13_tp8_bf16_ = torch::cat({w1, w3}, 0).contiguous();
         shared_w2_tp8_bf16_ = deq(
-            weights_.shared[2].narrow(1, rank * local_inter, local_inter).contiguous(),
-            has_s ? weights_.shared_fp8_scales[2]
-                        .narrow(1, rank * (local_inter / 32), local_inter / 32)
-                        .contiguous()
-                  : torch::Tensor{});
-        // Wave 5T-1: Retain TP8 FP8 weights + padded W2 for ZERO-muBLAS TCU shared overlap!
-        if (has_s && weights_.shared[0].scalar_type() == torch::kFloat8_e4m3fn &&
+            sh_w2.narrow(1, rank * local_inter, local_inter).contiguous(),
+            (has_s && !eager_bf16)
+                ? weights_.shared_fp8_scales[2]
+                      .narrow(1, rank * (local_inter / 32), local_inter / 32)
+                      .contiguous()
+                : torch::Tensor{});
+        // Wave 5T-1: Only retain TP8 FP8 shared weights when W5T_SHARED_OV_MODE
+        // selects an FP8 shared path (1, 2, or 4).
+        const int64_t w5t_sh_ov =
+            util::get_int_env("XLLM_DSV41_W5T_SHARED_OV_MODE", 0);
+        const bool need_shared_tp8_fp8 =
+            (w5t_sh_ov == 1 || w5t_sh_ov == 2 || w5t_sh_ov == 4);
+        if (need_shared_tp8_fp8 && !eager_bf16 && has_s &&
+            weights_.shared[0].scalar_type() == torch::kFloat8_e4m3fn &&
             weights_.shared[1].scalar_type() == torch::kFloat8_e4m3fn &&
             weights_.shared[2].scalar_type() == torch::kFloat8_e4m3fn) {
           torch::Tensor w1_fp8 = weights_.shared[0].narrow(0, rank * local_inter, local_inter).contiguous();
@@ -236,6 +252,10 @@ class DeepseekV41Moe final {
         LOG_FIRST_N(INFO, 2) << "V41_DECODE_SHARED_TP8_ACTIVE local_inter="
                              << local_inter;
       }
+    }
+    if (DeepseekV41Dense::eager_bf16_dense_enabled()) {
+      weights_.shared.clear();
+      weights_.shared_fp8_scales.clear();
     }
     // Wave 5B-4: construct verify_shared_overlap_ whenever decode_shared_tp8_ready_ is active!
     // Wave 5C-OPT8c: Default OFF (side_ stream concurrent muBLAS inside MUSA Graph is unsafe).
