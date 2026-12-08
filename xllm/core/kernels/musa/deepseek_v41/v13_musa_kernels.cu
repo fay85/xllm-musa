@@ -7824,7 +7824,11 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
   const float* vb_ptr = has_vis ? vbc.data_ptr<float>() : nullptr;
   const float fscale = static_cast<float>(scale);
 
-  if (auto* w9q_fn = get_w9q_gate_fn(); w9q_fn != nullptr && M <= 128 && K == 5120 && N == 384 &&
+  static const int64_t w9q_gate_max_m = []() {
+    const char* e = std::getenv("XLLM_DSV41_W9Q_SQMMA_GATE_MAX_M");
+    return (e && e[0]) ? std::stoll(e) : int64_t{128};
+  }();
+  if (auto* w9q_fn = get_w9q_gate_fn(); w9q_fn != nullptr && M <= w9q_gate_max_m && K == 5120 && N == 384 &&
       w5u_is_mp31_device(xc.device())) {
     torch::Tensor part = torch::empty({10, M, N}, f32_opts);
     const int id_is_i32 = (has_vis && idc.scalar_type() == torch::kInt32) ? 1 : 0;
