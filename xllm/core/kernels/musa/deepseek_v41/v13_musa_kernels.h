@@ -197,6 +197,13 @@ void v13_w8o_dspark_reduce_tp_top2_packed(
     float low_conf_margin = 0.0f,
     const std::optional<torch::Tensor>& margin0_out = std::nullopt);
 
+// W10E_REDUCE_TP_TOP2_LEAF1_DECL
+void v13_w10e_dspark_reduce_tp_top2_leaf1(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& tokens_out,
+    float t1_margin);
+
 void v13_w8t_dspark_reduce_tp_top2_depth1(
     const torch::Tensor& gathered_packed,
     const torch::Tensor& margin0_in,
@@ -206,6 +213,13 @@ void v13_w8t_dspark_reduce_tp_top2_depth1(
     torch::Tensor& tokens_out,
     float low_conf_margin,
     float d1_margin_bias);
+
+// W9R_TREE3B_Q10_DECL
+void v13_w9r_dspark_reduce_tp_top2_depth1_3b(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& prev_alt_d1_out,
+    torch::Tensor& tokens_out);
 
 void v13_w8t_dspark_markov_local_pack_argmax_sel(
     const torch::Tensor& local_logits_3d,  // [B, 5, v_local]
@@ -217,6 +231,76 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
     bool fp32_logits,
     torch::Tensor& packed_out);
 
+// Wave 9Y: Zero-sync single-graph Q=8 Hybrid Tree+Chained (a5, a6) + 1-kernel Fused pub+mat + fast idx_hw
+void v13_w9y_build_chained_pass2_q8(
+    const torch::Tensor& in_tokens,
+    const torch::Tensor& in_positions,
+    const torch::Tensor& pass1_ids,
+    torch::Tensor& out_tokens2,
+    torch::Tensor& out_positions2);
+
+void v13_w9y_dspark_reduce_tp_top2_depth1_prob(
+    const torch::Tensor& gathered_packed,
+    const torch::Tensor& margin0_in,
+    torch::Tensor& prev_main_inout,
+    torch::Tensor& prev_alt_inout,
+    torch::Tensor& best_depth_out,
+    torch::Tensor& tokens_out,
+    torch::Tensor& prod_p_out,
+    torch::Tensor& eff_p01_out,
+    float low_conf_margin,
+    float d1_margin_bias);
+
+void v13_w9y_dspark_reduce_tp_prob_chain(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_main_inout,
+    torch::Tensor& tokens_out,
+    torch::Tensor& prod_p_inout,
+    const torch::Tensor& eff_p01_in,
+    int64_t col,
+    bool finalize_flag,
+    float chain_ratio);
+
+void v13_w9z_fused_pair_pool_pub_scatter(
+    const torch::Tensor& fused_kv_gate,
+    const torch::Tensor& swa_table,
+    torch::Tensor& value_state,
+    torch::Tensor& score_state,
+    const torch::Tensor& positions,
+    const torch::Tensor& comp_norm_weight,
+    const torch::Tensor& wk_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& rope_table,
+    torch::Tensor& key_cache,
+    const torch::Tensor& key_table,
+    torch::Tensor& idx_cache,
+    const torch::Tensor& idx_table,
+    int64_t swa_block_size,
+    int64_t num_reqs,
+    int64_t per_req_q,
+    double comp_eps,
+    double idx_eps);
+
+void v13_w9y_fused_pub_key_idx_scatter(
+    const torch::Tensor& all_lat,
+    const torch::Tensor& wk_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& rope_starts,
+    const torch::Tensor& scatter_starts,
+    const torch::Tensor& rope_table,
+    torch::Tensor& key_cache,
+    const torch::Tensor& key_table,
+    torch::Tensor& idx_cache,
+    const torch::Tensor& idx_table,
+    int64_t rows_ratio,
+    int64_t num_reqs,
+    int64_t rows_per_req,
+    double norm_eps);
+
+torch::Tensor v13_w9y_idx_hw_gemm_bf16(
+    const torch::Tensor& hidden_bf16,
+    const torch::Tensor& scaled_hw_bf16);
+
 void v13_w8r_assemble_tree_step(
     const torch::Tensor& dspark_in,       // [B, 7 or 8] int64
     const torch::Tensor& suf_in,          // [B, K] int64 or empty
@@ -225,6 +309,12 @@ void v13_w8r_assemble_tree_step(
     torch::Tensor& positions_inout,       // [B * (K+1)] or [3, B * (K+1)] int32/int64
     int64_t K,
     bool always_tree_dspark);
+
+// Wave 9X: Fast vectorized int32<->uint16 pack/unpack (-1 <-> 65535) for 2x smaller topk_ag
+torch::Tensor v13_w9x_pack_i32_to_u16(const torch::Tensor& src_i32);
+torch::Tensor v13_w9x_unpack_u16_to_i32(const torch::Tensor& src_u16);
+std::pair<torch::Tensor, torch::Tensor> v13_w9x_split_2cols_bf16(
+    const torch::Tensor& cat_bf16, int64_t cols0);
 
 void v13_w8o_tree_2b_fix_idx_scores(
     const torch::Tensor& local_q,
@@ -440,6 +530,86 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
     bool normalize,
     double scale);
 
+torch::Tensor v13_w9q_sqmma_qb_rope_m16(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_bf16,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table);
+
+torch::Tensor v13_w9s_sqmma_idx_qb_bf16(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_bf16);
+// Wave 9T: Exact-BF16 TME+SQMMA Dense Suite (M=1..128, BIT0 verified)
+std::tuple<torch::Tensor, torch::Tensor> v13_w9t_sqmma_qkva_norm_rope_bf16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_qkva_bf16,
+    const torch::Tensor& w_q_norm,
+    const torch::Tensor& w_kv_norm,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps);
+
+torch::Tensor v13_w9t_sqmma_woa_bf16(
+    const torch::Tensor& val_bf16,
+    const torch::Tensor& w_woa_bf16);
+
+torch::Tensor v13_w9t_sqmma_ob_bf16(
+    const torch::Tensor& low_bf16,
+    const torch::Tensor& w_ob_bf16);
+
+torch::Tensor v13_w9t_sqmma_shared_w13_swiglu_bf16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w13_bf16,
+    double swiglu_limit);
+
+// Wave 9V: MP31 Hardware W8A16 (BF16 x per-row INT8, F32BF16S8_SS) TME+SQMMA Suite (M=1..128)
+std::tuple<torch::Tensor, torch::Tensor> v13_w9v_w8a16_qkva_norm_rope(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_qkva_i8,
+    const torch::Tensor& s_qkva_f32,
+    const torch::Tensor& w_q_norm,
+    const torch::Tensor& w_kv_norm,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps);
+
+torch::Tensor v13_w9v_w8a16_qb_rope(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_i8,
+    const torch::Tensor& s_qb_f32,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table);
+
+torch::Tensor v13_w9v_w8a16_idx_qb(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_i8,
+    const torch::Tensor& s_qb_f32);
+
+torch::Tensor v13_w9v_w8a16_woa(
+    const torch::Tensor& val_bf16,
+    const torch::Tensor& w_woa_i8,
+    const torch::Tensor& s_woa_f32);
+
+torch::Tensor v13_w9v_w8a16_ob(
+    const torch::Tensor& low_bf16,
+    const torch::Tensor& w_ob_i8,
+    const torch::Tensor& s_ob_f32);
+
+torch::Tensor v13_w9v_w8a16_shared_w13_swiglu(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w13_i8,
+    const torch::Tensor& s13_f32,
+    double swiglu_limit);
+
+torch::Tensor v13_w9v_w8a16_shared_w2(
+    const torch::Tensor& mid_bf16,
+    const torch::Tensor& w2_i8,
+    const torch::Tensor& s2_f32);
+
+
+
 torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(
     const torch::Tensor& input_bf16,   // [M, K] BF16 (M<=96, K%32==0)
     const torch::Tensor& w13_bf16,     // [2*N_half, K] BF16 (N%16==0)
@@ -585,5 +755,9 @@ void v13_w8x_dspark_reduce_tp_min_margin(
     torch::Tensor& min_margin_buf,
     int64_t col,
     int64_t out_margin_col);
+
+// Wave 9G: Fast 1-warp-per-128-col BF16 -> float8_e4m3fn + [M, K/128] FP32 scale (~2.5us)
+std::tuple<torch::Tensor, torch::Tensor> v13_w9g_bf16_to_fp8_b128(
+    const torch::Tensor& x);
 
 }  // namespace xllm::kernel::musa

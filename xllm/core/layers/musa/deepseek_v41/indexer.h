@@ -75,6 +75,18 @@ class DeepseekV41Indexer final {
     scaled_head_weights_ = (weights_[1].to(torch::kFloat32) * hw_scale)
                                .to(weights_[1].scalar_type())
                                .contiguous();
+    if (util::get_bool_env("XLLM_DSV41_W9V_W8A16_SQMMA", false) &&
+        weights_[0].scalar_type() == torch::kBFloat16 &&
+        (weights_[0].size(0) % 128) == 0 && (weights_[0].size(1) % 64) == 0) {
+      torch::Tensor wf = weights_[0].to(torch::kFloat32);
+      idx_qb_i8_scale_ =
+          (std::get<0>(wf.abs().max(/*dim=*/1)) / 127.0f).clamp_min(1.0e-12f).contiguous();
+      idx_qb_i8_ =
+          torch::round(wf / idx_qb_i8_scale_.unsqueeze(1))
+              .clamp(-127.0f, 127.0f)
+              .to(torch::kInt8)
+              .contiguous();
+    }
   }
 
   std::tuple<torch::Tensor, torch::Tensor> prepare_query(
@@ -88,17 +100,32 @@ class DeepseekV41Indexer final {
     torch::DeviceGuard guard(hidden.device());
     static const bool skip_qdq_decode =
         util::get_bool_env("XLLM_DSV41_DECODE_TP8_SKIP_QDQ", false);
+    static const bool w9s_sqmma_idx_qb =
+        util::get_bool_env("XLLM_DSV41_W9S_SQMMA_IDX_QB", true);
+    static const int64_t w9v_idx_qb_max_m =
+        util::get_int_env("XLLM_DSV41_W9V_IDX_QB_MAX_M", 0);
     const torch::Tensor query =
         (skip_qdq_decode && qr.size(0) <= 128
-             ? torch::linear(qr, weights_[0])
+             ? ((w9v_idx_qb_max_m > 0 && idx_qb_i8_.defined() &&
+                 qr.size(0) <= w9v_idx_qb_max_m && qr.scalar_type() == torch::kBFloat16)
+                    ? kernel::musa::v13_w9v_w8a16_idx_qb(qr, idx_qb_i8_, idx_qb_i8_scale_)
+                    : ((w9s_sqmma_idx_qb && qr.size(0) <= 16 && weights_[0].size(0) == 4096 &&
+                        (qr.size(1) % 64) == 0)
+                           ? kernel::musa::v13_w9s_sqmma_idx_qb_bf16(qr, weights_[0])
+                           : torch::linear(qr, weights_[0])))
              : query_.forward(qr))
             .view({qr.size(0), heads_, head_dim_});
     static const bool w5q_idx_hw =
         util::get_bool_env("XLLM_DSV41_W5Q_FAST_IDX_HW", true);
     static const bool w6_wmma_idx_prep =
         util::get_bool_env("XLLM_DSV41_W6_WMMA_IDX_PREP", true);
+    static const bool w9y_fast_idx_hw =
+        util::get_bool_env("XLLM_DSV41_W9Y_FAST_IDX_HW", false);
     torch::Tensor head_weights;
-    if (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 8 &&
+    if (w9y_fast_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 32 &&
+        hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0) {
+      head_weights = kernel::musa::v13_w9y_idx_hw_gemm_bf16(hidden, scaled_head_weights_);
+    } else if (w5q_idx_hw && hidden.size(0) > 0 && hidden.size(0) <= 8 &&
         hidden.scalar_type() == torch::kBFloat16 && (hidden.size(1) % 8) == 0) {
       head_weights = kernel::musa::v13_w5p_bf16_gemv_f32(hidden, scaled_head_weights_);
     } else if (w6_wmma_idx_prep && hidden.size(0) > 6 &&
@@ -140,6 +167,11 @@ class DeepseekV41Indexer final {
         deepseek_v41_rms_norm(projected, weights_[3], epsilon_);
     return rope_quantize(normalized, positions, table);
   }
+
+  bool has_key_weights() const { return weights_.size() == 4; }
+  const torch::Tensor& wk_weight() const { return weights_[2]; }
+  const torch::Tensor& k_norm_weight() const { return weights_[3]; }
+  double epsilon() const { return epsilon_; }
 
   bool has_score_aot() const { return !score_aot_directory_.empty(); }
 
@@ -470,6 +502,8 @@ class DeepseekV41Indexer final {
   std::string score_aot_directory_;
   int64_t max_select_width_ = 8192;
   torch::Tensor scaled_head_weights_;
+  torch::Tensor idx_qb_i8_;
+  torch::Tensor idx_qb_i8_scale_;
 };
 
 }  // namespace xllm::layer

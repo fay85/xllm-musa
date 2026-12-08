@@ -60,6 +60,8 @@ class MusaCustomAllReduce {
       torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt);
 
+  std::optional<torch::Tensor> allgather_topk_u16(torch::Tensor& input);
+
   std::optional<torch::Tensor> reduce_scatter(
       torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt);
@@ -175,6 +177,10 @@ std::optional<torch::Tensor> musa_allgather_custom(
     ProcessGroup* process_group,
     torch::Tensor& input,
     const std::optional<torch::Tensor>& output = std::nullopt);
+
+std::optional<torch::Tensor> musa_allgather_topk_u16_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input);
 
 std::optional<torch::Tensor> musa_reduce_scatter_custom(
     ProcessGroup* process_group,

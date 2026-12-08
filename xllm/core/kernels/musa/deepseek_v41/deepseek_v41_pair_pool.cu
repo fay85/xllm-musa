@@ -263,17 +263,19 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
     int64_t table_cols,
     int64_t block_size,
     int64_t per_req_q,
-    int64_t groups_per_req) {
-  // W8O_PAIR_POOL_NORM_TREE2B
+    int64_t groups_per_req,
+    int32_t is_tree_2l = 0) {
+  // W10E_PAIR_POOL_NORM_TREE2L
   constexpr int64_t kDim = 512;
   const int64_t group = static_cast<int64_t>(blockIdx.x);
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t q_base = req * per_req_q;
   const int64_t start = positions[q_base];
-  // W8T_PAIR_POOL_D0_D1
-  const int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8
-  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8) ? positions[q_base + b_slot] : int64_t{-1};
+  // Wave 10A: Unified 2-branch tree across Q in {6, 8, 10} (b_slot = Q-2)!
+  const int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8, 8 for q=10
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
   const int64_t branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
+  const bool is_branch_grp = (branch_depth >= 0 && group == (groups_per_req - 1));
   const int64_t out_row = req * groups_per_req + group;
 
   int64_t rope_pos = (start / 2 + group) * 2;
@@ -283,7 +285,7 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
   const float* v1_ptr = nullptr;
   const float* s1_ptr = nullptr;
 
-  if (branch_depth == 0 && group == (groups_per_req - 1)) {
+  if (is_branch_grp && branch_depth == 0) {
     if ((start & 1) == 0) {
       rope_pos = start;
       scat_pos = start + b_slot;
@@ -294,12 +296,12 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
     } else {
       rope_pos = start + 1;
       scat_pos = start + b_slot - 1;
-      v0_ptr = fused_kv_gate + (q_base + b_slot) * (2 * kDim);
+      v0_ptr = fused_kv_gate + (q_base + (is_tree_2l ? int64_t{1} : b_slot)) * (2 * kDim);
       s0_ptr = v0_ptr + kDim;
       v1_ptr = fused_kv_gate + (q_base + b_slot + 1) * (2 * kDim);
       s1_ptr = v1_ptr + kDim;
     }
-  } else if (branch_depth == 1 && group == (groups_per_req - 1)) {
+  } else if (is_branch_grp && branch_depth == 1) {
     if ((start & 1) == 0) {
       // EVEN start: (alt1=b_slot at 2m+2, alt2=b_slot+1 at 2m+3) -> rope=start+2, scratch=m+g_off
       rope_pos = start + 2;
@@ -394,9 +396,9 @@ __global__ void __launch_bounds__(128) w6j_batched_park_tail_512_kernel(
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t q_base = req * per_req_q;
   const int64_t start = positions[q_base];
-  // W8T_PARK_TAIL_D0_D1: same park_pos formula works for BOTH depth 0 and depth 1!
+  // Wave 10A: Unified 2-branch park_tail across Q in {6, 8, 10}
   const int64_t b_slot = per_req_q - 2;
-  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8) ? positions[q_base + b_slot] : int64_t{-1};
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
   const bool is_tree_2b = (pos_b == start + 1 || pos_b == start + 2);
   int64_t park_pos = start + row;
   if (is_tree_2b && row >= b_slot) {
@@ -474,7 +476,8 @@ deepseek_v41_pair_pool_verify_batched_norm_tree(
         tbl.size(1),
         block_size,
         per_req_q,
-        groups_per_req);
+        groups_per_req,
+        ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
     w6j_batched_park_tail_512_kernel<<<
         dim3(static_cast<uint32_t>(per_req_q), static_cast<uint32_t>(num_reqs), 1),
         128, 0, stream>>>(

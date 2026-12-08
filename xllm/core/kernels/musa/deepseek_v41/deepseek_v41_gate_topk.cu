@@ -419,9 +419,9 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
 
 // Wave 5D-4: Bit-exact 384-thread 1-barrier bitonic-merge top-6 with inline vision_bias!
 namespace {
-template <typename IdType>
+template <typename IdType, typename LogitT = float>
 __global__ void v41_gate_merge_six_vbias_kernel(
-    const float* __restrict__ logits,
+    const LogitT* __restrict__ logits,
     const float* __restrict__ bias,
     const float* __restrict__ vision_bias,
     const IdType* __restrict__ input_ids,
@@ -440,7 +440,8 @@ __global__ void v41_gate_merge_six_vbias_kernel(
   const bool use_vis = (vision_bias != nullptr && input_ids != nullptr &&
                         static_cast<int64_t>(input_ids[token]) == image_token_id);
   const float* row_bias = use_vis ? vision_bias : bias;
-  const float original = v41_score(logits[token * kExperts + expert]);
+  const float lval = static_cast<float>(logits[token * kExperts + expert]);
+  const float original = v41_score(lval);
   uint64_t key = route_key(original + row_bias[expert], expert);
   __shared__ uint64_t warp_keys[kRoutes][kWarps];
   __shared__ float original_scores[kExperts];
@@ -505,26 +506,35 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk_vbias(
   const torch::Tensor lc = logits.contiguous();
   const torch::Tensor bc = bias.contiguous();
   const bool has_vis = vision_bias.defined() && input_ids.defined();
-  if (lc.size(1) == 384 && topk == 6 && lc.size(0) > 0) {
+  if (lc.size(1) == 384 && topk == 6 && lc.size(0) > 0 &&
+      (lc.scalar_type() == torch::kFloat32 || lc.scalar_type() == torch::kBFloat16)) {
     const torch::Tensor vbc = has_vis ? vision_bias.contiguous() : torch::Tensor{};
     const torch::Tensor idc = has_vis ? input_ids.contiguous() : torch::Tensor{};
     torch::DeviceGuard guard(lc.device());
-    torch::Tensor weights = torch::empty({lc.size(0), 6}, lc.options());
+    torch::Tensor weights = torch::empty({lc.size(0), 6}, lc.options().dtype(torch::kFloat32));
     torch::Tensor ids = torch::empty({lc.size(0), 6}, lc.options().dtype(torch::kInt64));
     const float* vb_ptr = has_vis ? vbc.data_ptr<float>() : nullptr;
     const auto stream = current_musa_stream(lc.device());
-    if (!has_vis) {
-      v41_gate_merge_six_vbias_kernel<int64_t><<<dim3(static_cast<uint32_t>(lc.size(0))), dim3(384), 0, stream>>>(
-          lc.data_ptr<float>(), bc.data_ptr<float>(), nullptr, nullptr, image_token_id,
-          weights.data_ptr<float>(), ids.data_ptr<int64_t>(), normalize, static_cast<float>(scale));
-    } else if (idc.scalar_type() == torch::kInt32) {
-      v41_gate_merge_six_vbias_kernel<int32_t><<<dim3(static_cast<uint32_t>(lc.size(0))), dim3(384), 0, stream>>>(
-          lc.data_ptr<float>(), bc.data_ptr<float>(), vb_ptr, idc.data_ptr<int32_t>(), image_token_id,
-          weights.data_ptr<float>(), ids.data_ptr<int64_t>(), normalize, static_cast<float>(scale));
+    auto launch_t = [&](auto tag) {
+      using LT = decltype(tag);
+      if (!has_vis) {
+        v41_gate_merge_six_vbias_kernel<int64_t, LT><<<dim3(static_cast<uint32_t>(lc.size(0))), dim3(384), 0, stream>>>(
+            lc.data_ptr<LT>(), bc.data_ptr<float>(), nullptr, nullptr, image_token_id,
+            weights.data_ptr<float>(), ids.data_ptr<int64_t>(), normalize, static_cast<float>(scale));
+      } else if (idc.scalar_type() == torch::kInt32) {
+        v41_gate_merge_six_vbias_kernel<int32_t, LT><<<dim3(static_cast<uint32_t>(lc.size(0))), dim3(384), 0, stream>>>(
+            lc.data_ptr<LT>(), bc.data_ptr<float>(), vb_ptr, idc.data_ptr<int32_t>(), image_token_id,
+            weights.data_ptr<float>(), ids.data_ptr<int64_t>(), normalize, static_cast<float>(scale));
+      } else {
+        v41_gate_merge_six_vbias_kernel<int64_t, LT><<<dim3(static_cast<uint32_t>(lc.size(0))), dim3(384), 0, stream>>>(
+            lc.data_ptr<LT>(), bc.data_ptr<float>(), vb_ptr, idc.data_ptr<int64_t>(), image_token_id,
+            weights.data_ptr<float>(), ids.data_ptr<int64_t>(), normalize, static_cast<float>(scale));
+      }
+    };
+    if (lc.scalar_type() == torch::kBFloat16) {
+      launch_t(c10::BFloat16{});
     } else {
-      v41_gate_merge_six_vbias_kernel<int64_t><<<dim3(static_cast<uint32_t>(lc.size(0))), dim3(384), 0, stream>>>(
-          lc.data_ptr<float>(), bc.data_ptr<float>(), vb_ptr, idc.data_ptr<int64_t>(), image_token_id,
-          weights.data_ptr<float>(), ids.data_ptr<int64_t>(), normalize, static_cast<float>(scale));
+      launch_t(float{});
     }
     check_musa_kernel_launch("deepseek_v41_gate_topk_vbias");
     return {weights, ids};

@@ -156,11 +156,11 @@ bool attention_quant_v2_enabled() {
 // fp4_decode -- is copied verbatim from attention_fp4_quant_kernel, so the
 // outputs are bit-identical by construction.  Only reachable from the rope
 // entry (packed == nullptr and scale_codes == nullptr there).
-template <bool E4m3Scale, int32_t ElemsPerLane, int32_t GroupSize>
+template <bool E4m3Scale, int32_t ElemsPerLane, int32_t GroupSize, typename PosT = int64_t>
 __global__ void attention_fp4_rope_quant_v2_kernel(
     const c10::BFloat16* __restrict__ input,
     c10::BFloat16* __restrict__ output,
-    const int64_t* __restrict__ positions,
+    const PosT* __restrict__ positions,
     const float* __restrict__ table,
     int64_t rows,
     int32_t chunks_per_row,
@@ -182,7 +182,7 @@ __global__ void attention_fp4_rope_quant_v2_kernel(
   const int64_t span_base = row * head_dim + chunk_in_row * kSpan;
   const int64_t column_base = chunk_in_row * kSpan + lane * ElemsPerLane;
   // One warp-uniform positions load replaces one gather per rotary pair.
-  const int64_t frequency_base = positions[token] * rope_dim;
+  const int64_t frequency_base = static_cast<int64_t>(positions[token]) * rope_dim;
   c10::BFloat16 elems[ElemsPerLane];
   if constexpr (ElemsPerLane == 4) {
     const uint2 vector = *reinterpret_cast<const uint2*>(
@@ -267,6 +267,51 @@ __global__ void attention_fp4_rope_quant_v2_kernel(
 }
 
 // Round 45 host dispatch for the multi-group rope QDQ geometry.
+template <bool E4m3Scale, typename PosT>
+void launch_attention_fp4_rope_quant_v2_t(const torch::Tensor& input,
+                                          const torch::Tensor& output,
+                                          const PosT* pos,
+                                          const torch::Tensor& table,
+                                          int64_t heads,
+                                          int64_t head_dim,
+                                          int32_t group_size,
+                                          int64_t rows,
+                                          int32_t chunks_per_row) {
+  const int64_t total_chunks = rows * chunks_per_row;
+  const dim3 grid(static_cast<uint32_t>((total_chunks + 3) / 4));
+  const dim3 block(32, 4);
+  const auto stream = current_musa_stream(input.device());
+  const c10::BFloat16* in = input.data_ptr<c10::BFloat16>();
+  c10::BFloat16* out = output.data_ptr<c10::BFloat16>();
+  const float* tab = table.data_ptr<float>();
+  const int64_t rope_dim = table.size(1);
+  if (head_dim % 128 == 0) {
+    if (group_size == 32) {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 4, 32, PosT>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    } else {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 4, 16, PosT>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    }
+  } else {
+    if (group_size == 32) {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 2, 32, PosT>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    } else {
+      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 2, 16, PosT>
+          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
+                                       chunks_per_row, heads, head_dim,
+                                       rope_dim);
+    }
+  }
+}
+
 template <bool E4m3Scale>
 void launch_attention_fp4_rope_quant_v2(const torch::Tensor& input,
                                         const torch::Tensor& output,
@@ -275,39 +320,14 @@ void launch_attention_fp4_rope_quant_v2(const torch::Tensor& input,
                                         int64_t heads, int64_t head_dim,
                                         int32_t group_size, int64_t rows,
                                         int32_t chunks_per_row) {
-  const int64_t total_chunks = rows * chunks_per_row;
-  const dim3 grid(static_cast<uint32_t>((total_chunks + 3) / 4));
-  const dim3 block(32, 4);
-  const auto stream = current_musa_stream(input.device());
-  const c10::BFloat16* in = input.data_ptr<c10::BFloat16>();
-  c10::BFloat16* out = output.data_ptr<c10::BFloat16>();
-  const int64_t* pos = token_positions.data_ptr<int64_t>();
-  const float* tab = table.data_ptr<float>();
-  const int64_t rope_dim = table.size(1);
-  if (head_dim % 128 == 0) {
-    if (group_size == 32) {
-      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 4, 32>
-          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
-                                       chunks_per_row, heads, head_dim,
-                                       rope_dim);
-    } else {
-      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 4, 16>
-          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
-                                       chunks_per_row, heads, head_dim,
-                                       rope_dim);
-    }
+  if (token_positions.scalar_type() == torch::kInt32) {
+    launch_attention_fp4_rope_quant_v2_t<E4m3Scale, int32_t>(
+        input, output, token_positions.data_ptr<int32_t>(), table, heads, head_dim,
+        group_size, rows, chunks_per_row);
   } else {
-    if (group_size == 32) {
-      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 2, 32>
-          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
-                                       chunks_per_row, heads, head_dim,
-                                       rope_dim);
-    } else {
-      attention_fp4_rope_quant_v2_kernel<E4m3Scale, 2, 16>
-          <<<grid, block, 0, stream>>>(in, out, pos, tab, rows,
-                                       chunks_per_row, heads, head_dim,
-                                       rope_dim);
-    }
+    launch_attention_fp4_rope_quant_v2_t<E4m3Scale, int64_t>(
+        input, output, token_positions.data_ptr<int64_t>(), table, heads, head_dim,
+        group_size, rows, chunks_per_row);
   }
 }
 
@@ -393,32 +413,34 @@ torch::Tensor deepseek_v41_rope_fp4_quant(const torch::Tensor& input,
   if (group_count == 0) {
     return output;
   }
-  const torch::Tensor token_positions =
-      positions.to(torch::kInt64).contiguous();
   const int64_t heads = input.dim() == 3 ? input.size(1) : 1;
   const dim3 grid(static_cast<uint32_t>((group_count + 3) / 4));
   const dim3 block(32, 4);
-  // Round 45: multi-group geometry when a 128/64-element span divides the
-  // last dim and both tensors stay 8B aligned; everything else (including
-  // env = 0) takes the original warp-per-group kernel, bit for bit.
+  // Round 45 + Wave 9S-3: multi-group geometry + zero-alloc int32/int64 positions!
   const int64_t last_dim = input.size(-1);
   const int64_t span =
       last_dim % 128 == 0 ? 128 : (last_dim % 64 == 0 ? 64 : 0);
   if (attention_quant_v2_enabled() && span != 0 &&
       (reinterpret_cast<uintptr_t>(input.data_ptr()) & 7) == 0 &&
       (reinterpret_cast<uintptr_t>(output.data_ptr()) & 7) == 0) {
+    const torch::Tensor pos_c = positions.contiguous();
     if (e4m3_scale) {
       launch_attention_fp4_rope_quant_v2<true>(
-          input, output, token_positions, table, heads, last_dim,
+          input, output, pos_c, table, heads, last_dim,
           static_cast<int32_t>(group_size), input.numel() / last_dim,
           static_cast<int32_t>(last_dim / span));
     } else {
       launch_attention_fp4_rope_quant_v2<false>(
-          input, output, token_positions, table, heads, last_dim,
+          input, output, pos_c, table, heads, last_dim,
           static_cast<int32_t>(group_size), input.numel() / last_dim,
           static_cast<int32_t>(last_dim / span));
     }
-  } else if (e4m3_scale) {
+    check_musa_kernel_launch("V4.1 attention FP4 RoPE quant");
+    return output;
+  }
+  const torch::Tensor token_positions =
+      positions.to(torch::kInt64).contiguous();
+  if (e4m3_scale) {
     attention_fp4_quant_kernel<true, true>
         <<<grid, block, 0, current_musa_stream(input.device())>>>(             input.data_ptr<c10::BFloat16>(),
             output.data_ptr<c10::BFloat16>(),

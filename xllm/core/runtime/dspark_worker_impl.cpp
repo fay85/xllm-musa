@@ -177,6 +177,8 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
       last_step_suf_rows_.assign(static_cast<size_t>(bsz_s), 0);
       int32_t rows_with_hit = 0;
       int32_t rows_full_hit = 0;
+      int32_t rows_suf_ge8 = 0;
+      int32_t rows_suf_ge7 = 0;
       int32_t min_row_avail = k_stride;
       bool have_candidates = false;
       if (have_seq_suf) {
@@ -192,6 +194,8 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           last_step_suf_rows_[i] = take;
           if (take > 0) ++rows_with_hit;
           if (take >= k_spec_s) ++rows_full_hit;
+          if (take >= 8) ++rows_suf_ge8;
+          if (take >= 7) ++rows_suf_ge7;
           if (take < min_row_avail) min_row_avail = take;
         }
       } else if (local_suffix_cache_ != nullptr &&
@@ -304,6 +308,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W8R_Q8_MIN_B");
           return (e && e[0]) ? std::atoi(e) : 8;
         }();
+        static const int32_t w8r_q8_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8R_Q8_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 16;
+        }();
         static const bool w8o_hybrid_suf_tree = []() {
           const char* e = std::getenv("XLLM_DSV41_W8O_HYBRID_SUF_TREE");
           return e == nullptr || !(e[0] == '0' && e[1] == '\0');
@@ -316,22 +324,38 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W8R_ALWAYS_TREE_Q6");
           return e != nullptr && e[0] == '1' && e[1] == '\0';
         }();
-        const bool can_w8r_tree =
-            w8o_tree_2b_worker && !want_conf && input.json_object_states.empty() &&
-            k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16;
-        // W8W_CHAINED_WORKER_ROUTE: 2-Pass Chained DSpark (K=7/9) for B <= max_b!
+        // W9E_1PASS_K_PER_BATCH: workload-agnostic batch-size K(B) in {5,6,7,8,9} (0=default)
+        auto w9_1pass_k_for_b = [](int32_t b, int32_t def_k) -> int32_t {
+          static const int32_t kb1 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B1"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          static const int32_t kb2 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B2"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          static const int32_t kb4 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B4"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
+          int32_t v = (b <= 1) ? kb1 : ((b <= 2) ? kb2 : ((b <= 4) ? kb4 : ((b <= 8) ? kb8 : kb16)));
+          return (v >= 1 && v <= 12) ? v : def_k;
+        };
+        const int32_t w9_eff_k = w9_1pass_k_for_b(bsz_s, k_spec_s);
+        // W8W_CHAINED_WORKER_ROUTE + W9Q_HYBRID_CHAINED_TREE:
+        // Batch-size-selective K=9 for B in [min_b, max_b], Tree-2B for all other B!
         static const int32_t w8w_chained_k_w = []() {
           const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_K");
           return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w9q_chained_min_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9Q_CHAINED_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 1;
         }();
         static const int32_t w8w_chained_max_b_w = []() {
           const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 4;
         }();
         const bool can_w8w_chained =
-            !w8o_tree_2b_worker && !want_conf && input.json_object_states.empty() &&
+            !want_conf && input.json_object_states.empty() &&
             k_spec_s == 5 && w8w_chained_k_w > 5 && w8w_chained_k_w <= 10 &&
-            bsz_s > 0 && bsz_s <= w8w_chained_max_b_w;
+            bsz_s >= w9q_chained_min_b_w && bsz_s <= w8w_chained_max_b_w;
+        const bool can_w8r_tree =
+            w8o_tree_2b_worker && !can_w8w_chained && !want_conf && input.json_object_states.empty() &&
+            w9_eff_k == 5 && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16;
         // W8X_WORKER_K3_AND_SUF_K9
         static const int32_t w8x_k3_min_b_w = []() {
           const char* e = std::getenv("XLLM_DSV41_W8X_K3_MIN_B");
@@ -349,9 +373,94 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             !w8o_tree_2b_worker && !can_w8w_chained && !want_conf &&
             input.json_object_states.empty() && k_spec_s == 5 &&
             w8x_k3_min_b_w > 0 && bsz_s >= w8x_k3_min_b_w;
+        // W9R_WORKER_TREE3B_Q10
+        static const bool w9r_tree3b_q10_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9R_TREE3B_Q10");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        static const int32_t w9r_q10_min_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9R_Q10_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 1;
+        }();
+        static const int32_t w9r_q10_max_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9R_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 4;
+        }();
+        static const int32_t w10a_q10_max_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10A_HYBRID_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        // W10E_WORKER_TREE2L_MAIN
+        static const bool w10e_t2l_en = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
+          return e != nullptr && e[0] == '1';
+        }();
+        static const int32_t w10e_t2l_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 16;
+        }();
+        static const int32_t w10e_t2l_q10_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const bool w10e_always_t2l = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_ALWAYS_TREE_2L");
+          return e != nullptr && e[0] == '1';
+        }();
+        static const int32_t w10d_lin_q9_max_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q9_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w10d_lin_q7_max_b_w = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q7_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        const bool use_w10e_q10 = can_w8r_tree && w10e_t2l_en &&
+            w10e_t2l_q10_max_b > 0 && bsz_s <= w10e_t2l_q10_max_b && (bsz_s * 10 <= 128);
+        const bool use_w9r_q10 = can_w8r_tree &&
+            (use_w10e_q10 ||
+             (w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w && (bsz_s * 10 <= 128)) ||
+             (w10a_q10_max_b_w > 0 && bsz_s <= w10a_q10_max_b_w && (bsz_s * 10 <= 128)) ||
+             (w9r_tree3b_q10_w && bsz_s >= w9r_q10_min_b_w && bsz_s <= w9r_q10_max_b_w));
+        static const int32_t w10b_suf_q10_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10B_SUF_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w10b_suf_q10_min_rows = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10B_SUF_Q10_MIN_ROWS");
+          return (e && e[0]) ? std::max(1, std::atoi(e)) : 1;
+        }();
+        static const int32_t w10b_suf_q8_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10B_SUF_Q8_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w10b_suf_q8_min_rows = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10B_SUF_Q8_MIN_ROWS");
+          return (e && e[0]) ? std::max(1, std::atoi(e)) : 3;
+        }();
+        const int32_t base_k = (can_w8r_tree && bsz_s >= w8r_q8_min_b && bsz_s <= w8r_q8_max_b)
+                                   ? 7
+                                   : k_spec_s;
+        const bool will_skip_base =
+            local_suffix_skip_draft_ && !want_conf && rows_full_hit == bsz_s &&
+            (base_k <= k_spec_s || min_row_avail >= base_k);
+        const bool do_w10b_suf_q10 =
+            can_w8r_tree && !can_w8w_chained && !can_w8x_k3 && !use_w9r_q10 &&
+            !will_skip_base && have_seq_suf && input.json_object_states.empty() &&
+            w10b_suf_q10_max_b > 0 && bsz_s <= w10b_suf_q10_max_b &&
+            rows_suf_ge8 >= w10b_suf_q10_min_rows && k_stride >= 9 && (bsz_s * 10 <= 128);
+        const bool do_w10b_suf_q8 =
+            can_w8r_tree && !can_w8w_chained && !can_w8x_k3 && !use_w9r_q10 &&
+            !do_w10b_suf_q10 && !will_skip_base && have_seq_suf && input.json_object_states.empty() &&
+            w10b_suf_q8_max_b > 0 && bsz_s > w8r_q8_max_b && bsz_s <= w10b_suf_q8_max_b &&
+            rows_suf_ge7 >= w10b_suf_q8_min_rows && k_stride >= 7 && (bsz_s * 8 <= 128);
         const int32_t target_k = can_w8w_chained
             ? w8w_chained_k_w
-            : (can_w8x_k3 ? 3 : ((can_w8r_tree && bsz_s >= w8r_q8_min_b) ? 7 : k_spec_s));
+            : (can_w8x_k3
+                   ? 3
+                   : ((use_w9r_q10 || do_w10b_suf_q10)
+                          ? 9
+                          : (do_w10b_suf_q8 ? 7 : base_k)));
         if (local_suffix_skip_draft_ && !want_conf && rows_full_hit == bsz_s &&
             (target_k <= k_spec_s || min_row_avail >= target_k)) {
           // W8S_SKIP_DRAFT_MATCH_TARGET_K: avoid uncaptured q=8 eager fallback on B<q8_min_b!
@@ -359,11 +468,24 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             const char* e = std::getenv("XLLM_DSV41_W8S_SKIP_DRAFT_UPGRADE_K");
             return e != nullptr && e[0] == '1' && e[1] == '\0';
           }();
+          static const int32_t w9_gated_k7_max_b_w = []() {
+            const char* e = std::getenv("XLLM_DSV41_W9_GATED_K7_MAX_B");
+            return (e && e[0]) ? std::atoi(e) : 0;
+          }();
+          static const int32_t w9k_skip_k9_max_b = []() {
+            const char* e = std::getenv("XLLM_DSV41_W9K_SKIP_DRAFT_K9_MAX_B");
+            return (e && e[0]) ? std::atoi(e) : 0;
+          }();
+          const int32_t eff_skip_k9_b = std::max(w8x_gated_k9_max_b_w, w9k_skip_k9_max_b);
           int32_t k_use = target_k;
           if (w8x_suf_upgrade_k9 && have_seq_suf && input.json_object_states.empty() &&
-              !can_w8x_k3 && w8x_gated_k9_max_b_w > 0 && bsz_s <= w8x_gated_k9_max_b_w &&
+              !can_w8x_k3 && eff_skip_k9_b > 0 && bsz_s <= eff_skip_k9_b &&
               min_row_avail >= 9 && k_stride >= 9) {
             k_use = 9;
+          } else if (w8x_suf_upgrade_k9 && have_seq_suf && input.json_object_states.empty() &&
+              !can_w8x_k3 && w9_gated_k7_max_b_w > 0 && bsz_s <= w9_gated_k7_max_b_w &&
+              min_row_avail >= 7 && k_stride >= 7) {
+            k_use = 7;
           } else if (w8s_skip_draft_upgrade_k && have_seq_suf && input.json_object_states.empty() &&
               w8n_dyn_k_max > k_use && bsz_s <= w8n_dyn_k_max_b) {
             if (w8n_dyn_k_max >= 15 && min_row_avail >= 15 && bsz_s == 1) {
@@ -385,13 +507,35 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           if (k_use > k_spec_s) ++suf_stat_dyn_k_steps_;
         } else if (can_w8r_tree) {
           // Run DSpark draft overlapped with prepare_validate_inputs(target_k)!
+          static const int32_t w10c_1pass_hyb_max_b_w = []() {
+            const char* e = std::getenv("XLLM_DSV41_W10C_1PASS_HYB_Q8_MAX_B");
+            return (e && e[0]) ? std::atoi(e) : 0;
+          }();
+          const int32_t w10c_draft_q =
+              use_w10e_q10
+                  ? 7
+                  : ((target_k == 9 && w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w)
+                         ? 9
+                         : ((target_k == 7 &&
+                             ((w10e_t2l_en && bsz_s <= w10e_t2l_max_b) ||
+                              (w10d_lin_q7_max_b_w > 0 && bsz_s <= w10d_lin_q7_max_b_w) ||
+                              (w10c_1pass_hyb_max_b_w > 0 && bsz_s <= w10c_1pass_hyb_max_b_w)))
+                                ? 7
+                                : -1));
           ForwardInput query_input;
-          prepare_query_inputs(input, query_input);
+          prepare_query_inputs(input, query_input, w10c_draft_q);
           query_input.input_params.use_dflash_proposal_attention = true;
+          // W9O-3: pass per-row own-context suffix availability into hybrid tree-gated draft!
+          if (static_cast<int32_t>(last_step_suf_rows_.size()) >= bsz_s) {
+            query_input.input_params.embedding.local_suffix_draft_tokens.assign(
+                last_step_suf_rows_.begin(), last_step_suf_rows_.begin() + bsz_s);
+          }
           draft_block = execute_draft_query(
               input, std::move(query_input), false, &validate_input, target_k);
           if (draft_block.proposal.token_ids().defined() &&
-              draft_block.proposal.token_ids().size(1) >= 7 &&
+              (draft_block.proposal.token_ids().size(1) == 8 ||
+               draft_block.proposal.token_ids().size(1) == 10 ||
+               draft_block.proposal.token_ids().size(1) == 12) &&
               !draft_block.proposal.draft_probs().has_value()) {
             torch::Tensor orig = draft_block.proposal.token_ids();
             torch::Tensor suf_dev;
@@ -439,9 +583,52 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             }
             kernel::musa::v13_w8r_assemble_tree_step(
                 orig, suf_dev, mode_dev, out_draft, validate_input.positions,
-                target_k, w8r_always_tree_q6);
+                target_k, w10e_t2l_en ? w10e_always_t2l : w8r_always_tree_q6);
             draft_block.proposal = DraftProposal(std::move(out_draft));
             last_step_tree_2b_active_ = true;
+            if (target_k > k_spec_s) ++suf_stat_dyn_k_steps_;
+          } else if (draft_block.proposal.token_ids().defined() &&
+                     draft_block.proposal.token_ids().size(1) != target_k &&
+                     !draft_block.proposal.draft_probs().has_value()) {
+            // W9M_HYBRID_TREE_GATED: Pass-2 Gated K=9 (cols=9) or K=7 (cols=7) fired!
+            torch::Tensor orig = draft_block.proposal.token_ids();
+            const int32_t new_k = static_cast<int32_t>(orig.size(1));
+            validate_input = ForwardInput{};
+            prepare_validate_inputs(input, validate_input, new_k);
+            if (rows_with_hit > 0) {
+              c10::StreamGuard sg = compute_stream_->set_stream_guard();
+              const int32_t k_ov = std::min<int32_t>(new_k, k_stride);
+              torch::Tensor suf_dev = upload_suf_pinned(k_ov);
+              if (k_ov < new_k) {
+                torch::Tensor pad_suf = torch::full(
+                    {bsz_s, new_k - k_ov}, -1, suf_dev.options());
+                suf_dev = torch::cat({suf_dev, pad_suf}, 1);
+              }
+              torch::Tensor merged = torch::where(
+                  suf_dev >= 0, suf_dev.to(orig.scalar_type()), orig);
+              draft_block.proposal = DraftProposal(std::move(merged));
+            }
+            last_step_tree_2b_active_ = false;
+            if (new_k > k_spec_s) ++suf_stat_dyn_k_steps_;
+          } else if (draft_block.proposal.token_ids().defined() &&
+                     draft_block.proposal.token_ids().size(1) == target_k &&
+                     !draft_block.proposal.draft_probs().has_value()) {
+            // Wave 10D: Pure-Linear 1-Pass [B, target_k] (q=5/7/9) with optional suffix row overlay!
+            if (rows_with_hit > 0) {
+              c10::StreamGuard sg = compute_stream_->set_stream_guard();
+              torch::Tensor orig = draft_block.proposal.token_ids();
+              const int32_t k_ov = std::min<int32_t>(target_k, k_stride);
+              torch::Tensor suf_dev = upload_suf_pinned(k_ov);
+              if (k_ov < target_k) {
+                torch::Tensor pad_suf = torch::full(
+                    {bsz_s, target_k - k_ov}, -1, suf_dev.options());
+                suf_dev = torch::cat({suf_dev, pad_suf}, 1);
+              }
+              torch::Tensor merged = torch::where(
+                  suf_dev >= 0, suf_dev.to(orig.scalar_type()), orig);
+              draft_block.proposal = DraftProposal(std::move(merged));
+            }
+            last_step_tree_2b_active_ = false;
             if (target_k > k_spec_s) ++suf_stat_dyn_k_steps_;
           }
           handled_by_local_suffix = true;
@@ -491,25 +678,122 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
       }
     }
     if (!handled_by_local_suffix) {
-      if (w8o_tree_2b_worker && !input.input_params.meta.is_graph_warmup &&
+      // W9E_1PASS_K_FALLBACK_GATE
+      auto w9_1pass_k_fb = [](int32_t b, int32_t def_k) -> int32_t {
+        static const int32_t kb1 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B1"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        static const int32_t kb2 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B2"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        static const int32_t kb4 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B4"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
+        int32_t v = (b <= 1) ? kb1 : ((b <= 2) ? kb2 : ((b <= 4) ? kb4 : ((b <= 8) ? kb8 : kb16)));
+        return (v >= 1 && v <= 12) ? v : def_k;
+      };
+      const int32_t w9_eff_k_fb = w9_1pass_k_fb(bsz_s, k_spec_s);
+      static const int32_t w8w_chained_k_fb_chk = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_K");
+        return (e && e[0]) ? std::atoi(e) : 0;
+      }();
+      static const int32_t w9q_chained_min_b_fb_chk = []() {
+        const char* e = std::getenv("XLLM_DSV41_W9Q_CHAINED_MIN_B");
+        return (e && e[0]) ? std::atoi(e) : 1;
+      }();
+      static const int32_t w8w_chained_max_b_fb_chk = []() {
+        const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
+        return (e && e[0]) ? std::atoi(e) : 4;
+      }();
+      const bool can_w8w_chained_fb =
+          w8w_chained_k_fb_chk > 5 && w8w_chained_k_fb_chk <= 10 &&
+          bsz_s >= w9q_chained_min_b_fb_chk && bsz_s <= w8w_chained_max_b_fb_chk;
+      if (w8o_tree_2b_worker && !can_w8w_chained_fb && w9_eff_k_fb == 5 &&
+          !input.input_params.meta.is_graph_warmup &&
           input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
           input.json_object_states.empty() && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16) {
+        static const bool w9r_tree3b_q10_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9R_TREE3B_Q10");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        static const int32_t w9r_q10_min_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9R_Q10_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 1;
+        }();
+        static const int32_t w9r_q10_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9R_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 4;
+        }();
         static const int32_t w8r_q8_min_b_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W8R_Q8_MIN_B");
           return (e && e[0]) ? std::atoi(e) : 8;
+        }();
+        static const int32_t w8r_q8_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W8R_Q8_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 16;
         }();
         static const bool w8r_always_tree_q6_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W8R_ALWAYS_TREE_Q6");
           return e != nullptr && e[0] == '1' && e[1] == '\0';
         }();
-        const int32_t target_k = (bsz_s >= w8r_q8_min_b_fb) ? 7 : k_spec_s;
+        static const int32_t w10a_q10_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10A_HYBRID_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const bool w10e_t2l_en_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
+          return e != nullptr && e[0] == '1';
+        }();
+        static const int32_t w10e_t2l_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 16;
+        }();
+        static const int32_t w10e_t2l_q10_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const bool w10e_always_t2l_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_ALWAYS_TREE_2L");
+          return e != nullptr && e[0] == '1';
+        }();
+        static const int32_t w10d_lin_q9_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q9_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t w10d_lin_q7_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q7_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        const bool use_w10e_q10_fb =
+            w10e_t2l_en_fb && w10e_t2l_q10_max_b_fb > 0 && bsz_s <= w10e_t2l_q10_max_b_fb && (bsz_s * 10 <= 128);
+        const bool use_q10_fb =
+            use_w10e_q10_fb ||
+            (w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb && (bsz_s * 10 <= 128)) ||
+            (w10a_q10_max_b_fb > 0 && bsz_s <= w10a_q10_max_b_fb && (bsz_s * 10 <= 128)) ||
+            (w9r_tree3b_q10_fb && bsz_s >= w9r_q10_min_b_fb && bsz_s <= w9r_q10_max_b_fb);
+        const int32_t target_k = use_q10_fb
+            ? 9
+            : ((bsz_s >= w8r_q8_min_b_fb && bsz_s <= w8r_q8_max_b_fb) ? 7 : k_spec_s);
+        static const int32_t w10c_1pass_hyb_max_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10C_1PASS_HYB_Q8_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        const int32_t w10c_draft_q_fb =
+            use_w10e_q10_fb
+                ? 7
+                : ((target_k == 9 && w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb)
+                       ? 9
+                       : ((target_k == 7 &&
+                           ((w10e_t2l_en_fb && bsz_s <= w10e_t2l_max_b_fb) ||
+                            (w10d_lin_q7_max_b_fb > 0 && bsz_s <= w10d_lin_q7_max_b_fb) ||
+                            (w10c_1pass_hyb_max_b_fb > 0 && bsz_s <= w10c_1pass_hyb_max_b_fb)))
+                              ? 7
+                              : -1));
         ForwardInput query_input;
-        prepare_query_inputs(input, query_input);
+        prepare_query_inputs(input, query_input, w10c_draft_q_fb);
         query_input.input_params.use_dflash_proposal_attention = true;
         draft_block = execute_draft_query(
             input, std::move(query_input), false, &validate_input, target_k);
         if (draft_block.proposal.token_ids().defined() &&
-            draft_block.proposal.token_ids().size(1) >= 7) {
+            (draft_block.proposal.token_ids().size(1) == 8 ||
+             draft_block.proposal.token_ids().size(1) == 10 ||
+             draft_block.proposal.token_ids().size(1) == 12)) {
           c10::StreamGuard sg = compute_stream_->set_stream_guard();
           torch::Tensor orig = draft_block.proposal.token_ids();
           torch::Tensor out_draft = torch::empty({bsz_s, target_k}, orig.options());
@@ -518,24 +802,37 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           }
           kernel::musa::v13_w8r_assemble_tree_step(
               orig, torch::Tensor{}, torch::Tensor{}, out_draft,
-              validate_input.positions, target_k, w8r_always_tree_q6_fb);
+              validate_input.positions, target_k,
+              w10e_t2l_en_fb ? w10e_always_t2l_fb : w8r_always_tree_q6_fb);
           draft_block.proposal = DraftProposal(std::move(out_draft));
           last_step_tree_2b_active_ = true;
+        } else if (draft_block.proposal.token_ids().defined() &&
+                   draft_block.proposal.token_ids().size(1) != target_k) {
+          const int32_t new_k = static_cast<int32_t>(draft_block.proposal.token_ids().size(1));
+          validate_input = ForwardInput{};
+          prepare_validate_inputs(input, validate_input, new_k);
+          last_step_tree_2b_active_ = false;
+        } else {
+          last_step_tree_2b_active_ = false;
         }
       } else {
         static const int32_t w8w_chained_k_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_K");
           return (e && e[0]) ? std::atoi(e) : 0;
         }();
+        static const int32_t w9q_chained_min_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W9Q_CHAINED_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 1;
+        }();
         static const int32_t w8w_chained_max_b_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 4;
         }();
-        if (!w8o_tree_2b_worker && !input.input_params.meta.is_graph_warmup &&
+        if (!input.input_params.meta.is_graph_warmup &&
             input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
             input.json_object_states.empty() && k_spec_s == 5 &&
             w8w_chained_k_fb > 5 && w8w_chained_k_fb <= 10 &&
-            bsz_s > 0 && bsz_s <= w8w_chained_max_b_fb) {
+            bsz_s >= w9q_chained_min_b_fb && bsz_s <= w8w_chained_max_b_fb) {
           ForwardInput query_input;
           prepare_query_inputs(input, query_input);
           query_input.input_params.use_dflash_proposal_attention = true;
@@ -582,14 +879,31 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
 DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
     const ForwardInput& input,
     ForwardInput& validate_input) {
-  // Same input build as DFlash, but sample_from_anchor()==true makes the query
-  // block N-wide and every position predicts a draft token.
+  // W9E_RUN_DECODE_DRAFT_1PASS_K: batch-size-adaptive single-pass extended K!
+  const int32_t bsz = input.input_params.meta.num_sequences;
+  const int32_t def_k = options_.num_speculative_tokens();
+  static const int32_t kb1 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B1"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  static const int32_t kb2 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B2"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  static const int32_t kb4 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B4"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
+  int32_t raw_k = (bsz <= 1) ? kb1 : ((bsz <= 2) ? kb2 : ((bsz <= 4) ? kb4 : ((bsz <= 8) ? kb8 : kb16)));
+  const int32_t eff_k =
+      (!input.input_params.meta.is_graph_warmup && input.sampling_params.all_greedy_sample &&
+       raw_k >= 1 && raw_k <= 12 && bsz * (raw_k + 1) <= 128)
+          ? raw_k
+          : def_k;
   ForwardInput query_input;
-  prepare_query_inputs(input, query_input);
+  prepare_query_inputs(input, query_input, eff_k);
   query_input.input_params.use_dflash_proposal_attention = true;
+  if (!last_step_suf_rows_.empty() &&
+      static_cast<int32_t>(last_step_suf_rows_.size()) == bsz) {
+    query_input.input_params.embedding.local_suffix_draft_tokens = last_step_suf_rows_;
+  }
 
   return execute_draft_query(
-      input, std::move(query_input), false, &validate_input);
+      input, std::move(query_input), false, &validate_input,
+      (eff_k != def_k) ? eff_k : -1);
 }
 
 DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(

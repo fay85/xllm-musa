@@ -162,7 +162,7 @@ class DeepseekV41DraftModel final {
                          const std::vector<torch::Tensor>& caches_in) {
       torch::Tensor proj_raw;
       const int64_t w7a_wctx_max =
-          util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 64;
+          util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 64;
       if (w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
           attention_group_ != nullptr && attention_group_->world_size() == 8 &&
           cap_in.scalar_type() == torch::kBFloat16 && cap_in.size(0) <= w7a_wctx_max) {
@@ -173,7 +173,7 @@ class DeepseekV41DraftModel final {
                 : cap_in.narrow(1, attention_group_->rank() * k_loc, k_loc).contiguous();
         static const bool w5u_wctx_wmma =
             util::get_bool_env("XLLM_DSV41_W5U_WMMA_WCTX_PROJ", false);
-        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 24) &&
+        torch::Tensor part = (w5u_wctx_wmma && cap_loc.size(0) <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24) &&
                               (main_proj_shard_bf16_.size(0) % 16) == 0 &&
                               (main_proj_shard_bf16_.size(1) % 32) == 0)
             ? kernel::musa::v13_w5u_wmma_bf16_gemm(cap_loc, main_proj_shard_bf16_, 0).contiguous()
@@ -255,7 +255,7 @@ class DeepseekV41DraftModel final {
       const bool use_local_cap =
           w6s_fast_wctx && w5t_tp8_wctx && main_proj_shard_bf16_.defined() &&
           attention_group_ != nullptr && attention_group_->world_size() == 8 &&
-          captured.scalar_type() == torch::kBFloat16 && bucket_rows <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 96 : 64);
+          captured.scalar_type() == torch::kBFloat16 && bucket_rows <= (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 64);
       // W6T3_LOCAL_CAP_COPY_INIT
       const int64_t loc_off = (use_local_cap && !pre_sliced_local)
           ? (attention_group_->rank() * main_proj_shard_bf16_.size(1)) : 0;
@@ -357,8 +357,9 @@ class DeepseekV41DraftModel final {
     hidden = deepseek_v41_gather_bf16_bits(
         hidden, attention_group_, gather_bf16_bits_);
     torch::Tensor pre_mix;
+    // W9E_FAST_DRAFT_INIT: always use 1-kernel fused draft init unless explicitly disabled
     static const bool w5r_fast_draft_init =
-        util::get_bool_env("XLLM_DSV41_W5R_FAST_DRAFT_MARKOV", true);
+        util::get_bool_env("XLLM_DSV41_W9_FAST_DRAFT_INIT", true);
     if (w5r_fast_draft_init && (hidden.size(1) % 8) == 0 &&
         hidden.scalar_type() == torch::kBFloat16) {
       std::tie(hidden, pre_mix) = kernel::musa::v13_draft_init_mhc_hidden_pre(hidden);
@@ -440,6 +441,18 @@ class DeepseekV41DraftModel final {
         head_.scalar_type() == torch::kBFloat16 &&
         (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0) {
       return kernel::musa::v13_w5u_wmma_bf16_gemm(hidden, head_, 0);
+    }
+    static const bool w9l_pad16 =
+        util::get_bool_env("XLLM_DSV41_W9L_DRAFT_LMHEAD_PAD16", true);
+    static const bool w9y_pad16_all =
+        util::get_bool_env("XLLM_DSV41_W9Y_DRAFT_LMHEAD_PAD16_ALL", false);
+    if ((w9l_pad16 && hidden.size(0) > 0 && hidden.size(0) < 16) ||
+        (w9y_pad16_all && hidden.size(0) > 0 && (hidden.size(0) % 16) != 0 && hidden.size(0) <= 128)) {
+      const int64_t orig_m = hidden.size(0);
+      const int64_t pad_m = ((orig_m + 15) / 16) * 16;
+      torch::Tensor pad = torch::zeros({pad_m, hidden.size(1)}, hidden.options());
+      pad.narrow(0, 0, orig_m).copy_(hidden);
+      return torch::nn::functional::linear(pad, head_).narrow(0, 0, orig_m);
     }
     return torch::nn::functional::linear(hidden, head_);
   }

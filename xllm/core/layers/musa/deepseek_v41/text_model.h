@@ -821,7 +821,12 @@ class DeepseekV41TextModel final {
         const DeepseekV41HyperConnection* next_hc_ptr = nullptr;
         torch::Tensor next_norm_buf;
         DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
-        if (decode_capacity > 0) {
+        static const bool w9x_pf_late_fused =
+            util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+        const bool do_carry_norm =
+            (decode_capacity > 0) ||
+            (w9x_pf_late_fused && !partition_late && hidden.size(0) > 0 && hidden.size(0) <= 128);
+        if (do_carry_norm) {
           if (index + 1 < layers_.size()) {
             if (!layers_[index + 1]->has_engram()) {
               next_norm_ptr = &layers_[index + 1]->input_norm_weight();
@@ -889,8 +894,10 @@ class DeepseekV41TextModel final {
                   << " q=" << hidden.size(0) << " kv=" << context_length;
       }
     }
-    if (decode_capacity > 0 && carried_attn_norm.has_value() &&
-        carried_attn_norm->defined()) {
+    static const bool w9x_pf_late_fused_ret =
+        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+    if ((decode_capacity > 0 || (w9x_pf_late_fused_ret && !partition_late)) &&
+        carried_attn_norm.has_value() && carried_attn_norm->defined()) {
       return carried_attn_norm.value();
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
@@ -1673,13 +1680,27 @@ class DeepseekV41TextModel final {
     const DeepseekV41ProfileRange range("V41/greedy_tokens_local");
     static const bool w6l_wmma_tgt_head =
         util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
-    const torch::Tensor local =
-        (w6l_wmma_tgt_head && input.size(0) > 0 && input.size(0) <= 24 &&
-         input.scalar_type() == torch::kBFloat16 &&
-         head_.scalar_type() == torch::kBFloat16 &&
-         (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0)
-            ? kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0)
-            : torch::linear(input, head_);
+    static const int64_t w9o_tgt_pad16_max_m =
+        util::get_int_env("XLLM_DSV41_W9O_TGT_LMHEAD_PAD16_MAX_M", 16);
+    const bool use_w6l_wmma_tgt =
+        w6l_wmma_tgt_head && input.size(0) > 0 && input.size(0) <= 24 &&
+        input.scalar_type() == torch::kBFloat16 &&
+        head_.scalar_type() == torch::kBFloat16 &&
+        (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0;
+    torch::Tensor local;
+    if (use_w6l_wmma_tgt) {
+      local = kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0);
+    } else if (w9o_tgt_pad16_max_m > 0 && input.size(0) > 0 &&
+               input.size(0) <= w9o_tgt_pad16_max_m &&
+               (input.size(0) % 16) != 0) {
+      const int64_t m_orig = input.size(0);
+      const int64_t m_pad = (m_orig + 15) & ~int64_t{15};
+      torch::Tensor in_pad = torch::zeros({m_pad, input.size(1)}, input.options());
+      in_pad.narrow(0, 0, m_orig).copy_(input);
+      local = torch::linear(in_pad, head_).narrow(0, 0, m_orig);
+    } else {
+      local = torch::linear(input, head_);
+    }
     const int64_t M = local.size(0);
     if (M == 0) {
       return torch::empty({0}, input.options().dtype(torch::kInt64));

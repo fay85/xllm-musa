@@ -8,7 +8,10 @@ SPDX-License-Identifier: Apache-2.0
 
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <string>
 #include <nlohmann/json.hpp>
 
@@ -16,6 +19,21 @@ SPDX-License-Identifier: Apache-2.0
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {
+
+namespace {
+int64_t w9w_cached_sm_count(int dev_idx) {
+  static int64_t cache[16] = {};
+  if (dev_idx >= 0 && dev_idx < 16 && cache[dev_idx] > 0) {
+    return cache[dev_idx];
+  }
+  musaDeviceProp props;
+  CHECK(musaGetDeviceProperties(&props, dev_idx) == musaSuccess);
+  if (dev_idx >= 0 && dev_idx < 16) {
+    cache[dev_idx] = static_cast<int64_t>(props.multiProcessorCount);
+  }
+  return static_cast<int64_t>(props.multiProcessorCount);
+}
+}  // namespace
 
 torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& input_scale,
@@ -40,7 +58,7 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   CHECK_GT(input.size(2), 0);
   CHECK_EQ(input.size(2) % 128, 0);
   // W7A_CAP96_CHECK: allow cap=64/96 for m=16 small-tile W4A8 provider
-  CHECK_EQ(input.size(1) % 32, 0);
+  CHECK_EQ(input.size(1) % 16, 0);
   CHECK_EQ(input_scale.size(0), input.size(0));
   CHECK_EQ(input_scale.size(1), input.size(1));
   CHECK_EQ(input_scale.size(2), per_token_scale ? 1 : input.size(2) / 128);
@@ -101,9 +119,7 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   torch::Tensor output =
       torch::empty({input.size(0), input.size(1), weight.size(1)},
                    input.options().dtype(torch::kBFloat16));
-  musaDeviceProp properties;
-  CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
-        musaSuccess);
+  const int64_t w9w_sm_cnt = w9w_cached_sm_count(input.get_device());
   // W6H-1: Codex bit-exact m=16 W4A8 masked GEMM tile provider (cuts C4 heavy rank -1.0ms/step)
   static const std::string small_tile_library = []() {
     const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_SO");
@@ -183,9 +199,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
     return (e && e[0]) ? std::stoll(e) : int64_t{0};
   }();
   const bool cap_ok = (small_tile_mode > 0)
-      ? (input.size(1) >= 32 && input.size(1) <= 256 && (input.size(1) % 32) == 0)
+      ? (input.size(1) >= 32 && input.size(1) <= 768 && (input.size(1) % 32) == 0)
       : ((input.size(1) == 128 || input.size(1) == 96 ||
-          input.size(1) == 64 || input.size(1) == 32) &&
+          input.size(1) == 64 || input.size(1) == 32 || input.size(1) == 16) &&
          (w7g_small_tile_max_cap <= 0 || input.size(1) <= w7g_small_tile_max_cap));
   // W8J: allow 48..96 groups (P2C decode) + cap=32..256 (%32==0) for compact lookup prefill!
   const bool use_small_tile = allow_small_tile && !chosen_small.empty() &&
@@ -217,8 +233,174 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
       to_ffi_tensor(output),
       to_ffi_tensor(counts),
       input.size(1),
-      static_cast<int64_t>(properties.multiProcessorCount));
+      w9w_sm_cnt);
   return output;
+}
+
+namespace {
+struct W9pConstScaleKey {
+  int device_index;
+  uint32_t scale_bits;
+  bool operator<(const W9pConstScaleKey& o) const {
+    if (device_index != o.device_index) return device_index < o.device_index;
+    return scale_bits < o.scale_bits;
+  }
+};
+
+std::mutex& w9p_const_scale_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::map<W9pConstScaleKey, torch::Tensor>& w9p_const_scale_cache() {
+  static std::map<W9pConstScaleKey, torch::Tensor> cache;
+  return cache;
+}
+
+torch::Tensor w9p_get_const_scale_3d(const torch::Device& device,
+                                     double scale_val,
+                                     int64_t groups,
+                                     int64_t cap) {
+  const float fval = static_cast<float>(scale_val);
+  uint32_t bits = 0;
+  std::memcpy(&bits, &fval, sizeof(bits));
+  const int64_t need = groups * cap;
+  const W9pConstScaleKey key{static_cast<int>(device.index()), bits};
+  std::lock_guard<std::mutex> lock(w9p_const_scale_mutex());
+  auto& buf = w9p_const_scale_cache()[key];
+  if (!buf.defined() || buf.numel() < need) {
+    torch::DeviceGuard guard(device);
+    const int64_t alloc = std::max<int64_t>(65536, need);
+    buf = torch::full(
+        {alloc},
+        fval,
+        torch::TensorOptions().dtype(torch::kFloat32).device(device));
+  }
+  return buf.narrow(0, 0, need).view({groups, cap, 1});
+}
+}  // namespace
+
+void deepseek_v41_w4a8_prewarm_const_scale(const torch::Device& device,
+                                           double scale_val) {
+  if (scale_val <= 0.0) return;
+  (void)w9p_get_const_scale_3d(device, scale_val, 64, 512);
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
+                                         const torch::Tensor& input_scale,
+                                         const torch::Tensor& weight,
+                                         const torch::Tensor& weight_scale,
+                                         const torch::Tensor& counts,
+                                         double limit,
+                                         double down_input_scale,
+                                         int small_tile_mode) {
+  if (down_input_scale <= 0.0 || !input.defined() ||
+      input.device().type() != torch::kPrivateUse1) {
+    return std::nullopt;
+  }
+  const int64_t groups = input.size(0);
+  const int64_t cap = input.size(1);
+  const int64_t k_dim = input.size(2);
+  const int64_t n_dim = weight.size(1);
+  if ((k_dim % 128) != 0 || (n_dim % 256) != 0 || (cap % 16) != 0) {
+    return std::nullopt;
+  }
+  if (input_scale.dim() != 3 || input_scale.size(2) != 1 ||
+      (weight_scale.size(2) % 2) != 0) {
+    return std::nullopt;
+  }
+  const bool group_ok =
+      (groups == 16) || (groups >= 48 && groups <= 96);
+  const bool cap_ok = (small_tile_mode > 0)
+                          ? (cap >= 32 && cap <= 768)
+                          : (cap == 16 || cap == 32 || cap == 64 || cap == 96 || cap == 128);
+  if (!group_ok || !cap_ok) {
+    return std::nullopt;
+  }
+
+  static const std::string so_default = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_cap16 = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP16_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_cap32 = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP32_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_cap64 = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP64_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_cap96 = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP96_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_draft = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_DRAFT_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_pf16 = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_PF16_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_pf32 = []() {
+    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_PF32_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+
+  const std::string& chosen = [&]() -> const std::string& {
+    if (small_tile_mode == 2 && !so_pf32.empty()) return so_pf32;
+    if (small_tile_mode == 1 && !so_pf16.empty()) return so_pf16;
+    if (groups == 16) {
+      if (!so_draft.empty()) return so_draft;
+      if (!so_cap32.empty()) return so_cap32;
+    }
+    if (cap == 16 && !so_cap16.empty()) return so_cap16;
+    if (cap == 32 && !so_cap32.empty()) return so_cap32;
+    if (cap == 64 && !so_cap64.empty()) return so_cap64;
+    if (cap >= 96 && !so_cap96.empty()) return so_cap96;
+    return so_default;
+  }();
+  if (chosen.empty()) {
+    return std::nullopt;
+  }
+
+  torch::DeviceGuard guard(input.device());
+  static const int64_t w9w_cap16_sm_mult = []() {
+    const char* e = std::getenv("XLLM_DSV41_W9W_GU_CAP16_SM_MULT");
+    return (e && e[0]) ? std::max<int64_t>(1, std::stoll(e)) : int64_t{1};
+  }();
+  int64_t sm_cnt = w9w_cached_sm_count(input.get_device());
+  if (cap == 16 && groups >= 48 && w9w_cap16_sm_mult > 1) {
+    sm_cnt *= w9w_cap16_sm_mult;
+  }
+  torch::Tensor output = torch::empty(
+      {groups, cap, n_dim / 2},
+      input.options().dtype(torch::kFloat8_e4m3fn));
+  LOG_FIRST_N(INFO, 6) << "V41_W9P_FUSED_GU_SWIGLU_ACTIVE G=" << groups
+                       << " cap=" << cap << " K=" << k_dim << " N=" << n_dim
+                       << " mode=" << small_tile_mode << " sm=" << sm_cnt
+                       << " so=" << chosen;
+  const ffi::Function run = get_function_from_file(
+      chosen, "mp31_masked_moe_gemm_w4a8_swiglu_fp8");
+  TvmffiStreamGuard stream_guard(input.device());
+  run(to_ffi_tensor(input),
+      to_ffi_tensor(input_scale),
+      to_ffi_tensor(weight),
+      to_ffi_tensor(weight_scale),
+      to_ffi_tensor(output),
+      to_ffi_tensor(counts),
+      cap,
+      sm_cnt,
+      limit,
+      1.0 / down_input_scale);
+  torch::Tensor out_scale =
+      w9p_get_const_scale_3d(input.device(), down_input_scale, groups, cap);
+  return std::make_pair(std::move(output), std::move(out_scale));
 }
 
 torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
@@ -231,18 +413,161 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
       input, input_scale, weight, weight_scale, labels, directory, 128);
 }
 
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& labels,
+    double limit,
+    double down_input_scale,
+    int64_t alignment,
+    const torch::Tensor& live_m) {
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(weight.dim(), 3);
+  CHECK_EQ(labels.dim(), 1);
+  CHECK_EQ(input.size(0), labels.numel());
+  CHECK(alignment == 16 || alignment == 32);
+  CHECK_EQ(input.size(0) % alignment, 0);
+  CHECK_EQ(input.size(1), weight.size(2) * 2);
+  CHECK_GT(down_input_scale, 0.0);
+  static const std::string so_gu16 = []() {
+    const char* p = std::getenv("XLLM_WAVE9S_RAGGED_GU_16_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_gu32 = []() {
+    const char* p = std::getenv("XLLM_WAVE9S_RAGGED_GU_32_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_gu16_dyn = []() {
+    const char* p = std::getenv("XLLM_WAVE9W_RAGGED_GU_16_DYNM_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  static const std::string so_gu32_dyn = []() {
+    const char* p = std::getenv("XLLM_WAVE9W_RAGGED_GU_32_DYNM_SO");
+    return p ? std::string(p) : std::string{};
+  }();
+  const bool use_dyn = live_m.defined();
+  const std::string& chosen = use_dyn
+      ? ((alignment == 16) ? so_gu16_dyn : so_gu32_dyn)
+      : ((alignment == 16) ? so_gu16 : so_gu32);
+  CHECK(!chosen.empty()) << "Missing ragged GU SO for alignment=" << alignment << " dyn=" << use_dyn;
+  torch::DeviceGuard guard(input.device());
+  const int64_t base_sm = w9w_cached_sm_count(input.get_device());
+  static const int64_t w10b_gu16_sm_mult = []() {
+    const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_GU_16_SM_MULT");
+    return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
+  }();
+  const int64_t sm_cnt =
+      (use_dyn && alignment == 16 && input.size(0) <= 1360)
+          ? (base_sm * w10b_gu16_sm_mult)
+          : base_sm;
+  auto out = torch::empty({input.size(0), weight.size(1) / 2},
+                          input.options().dtype(torch::kFloat8_e4m3fn));
+  TvmffiStreamGuard stream(input.device());
+  if (use_dyn) {
+    const ffi::Function run =
+        get_function_from_file(chosen, "mp31_ragged_moe_gemm_w4a8_swiglu_fp8_dynm");
+    run(to_ffi_tensor(input),
+        to_ffi_tensor(input_scale),
+        to_ffi_tensor(weight),
+        to_ffi_tensor(weight_scale),
+        to_ffi_tensor(out),
+        to_ffi_tensor(labels),
+        to_ffi_tensor(live_m),
+        sm_cnt,
+        limit,
+        1.0 / down_input_scale);
+  } else {
+    const ffi::Function run =
+        get_function_from_file(chosen, "mp31_ragged_moe_gemm_w4a8_swiglu_fp8");
+    run(to_ffi_tensor(input),
+        to_ffi_tensor(input_scale),
+        to_ffi_tensor(weight),
+        to_ffi_tensor(weight_scale),
+        to_ffi_tensor(out),
+        to_ffi_tensor(labels),
+        sm_cnt,
+        limit,
+        1.0 / down_input_scale);
+  }
+  return out;
+}
+
 torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& input_scale,
                                              const torch::Tensor& weight,
                                              const torch::Tensor& weight_scale,
                                              const torch::Tensor& labels,
                                              const std::string& directory,
-                                             int64_t alignment) {
+                                             int64_t alignment,
+                                             const torch::Tensor& live_m) {
   CHECK_EQ(input.dim(), 2);
   CHECK_EQ(weight.dim(), 3);
   CHECK_EQ(labels.dim(), 1);
   CHECK_EQ(input.size(0), labels.numel());
-  CHECK(alignment == 128 || alignment == 256);
+  CHECK(alignment == 16 || alignment == 32 || alignment == 128 || alignment == 256);
+  if (alignment == 16 || alignment == 32) {
+    CHECK_EQ(input.size(0) % alignment, 0);
+    CHECK_EQ(input.size(1), weight.size(2) * 2);
+    static const std::string so_dn16 = []() {
+      const char* p = std::getenv("XLLM_WAVE9S_RAGGED_DN_16_SO");
+      return p ? std::string(p) : std::string{};
+    }();
+    static const std::string so_dn32 = []() {
+      const char* p = std::getenv("XLLM_WAVE9S_RAGGED_DN_32_SO");
+      return p ? std::string(p) : std::string{};
+    }();
+    static const std::string so_dn16_dyn = []() {
+      const char* p = std::getenv("XLLM_WAVE9W_RAGGED_DN_16_DYNM_SO");
+      return p ? std::string(p) : std::string{};
+    }();
+    static const std::string so_dn32_dyn = []() {
+      const char* p = std::getenv("XLLM_WAVE9W_RAGGED_DN_32_DYNM_SO");
+      return p ? std::string(p) : std::string{};
+    }();
+    const bool use_dyn = live_m.defined();
+    const std::string& chosen = use_dyn
+        ? ((alignment == 16) ? so_dn16_dyn : so_dn32_dyn)
+        : ((alignment == 16) ? so_dn16 : so_dn32);
+    CHECK(!chosen.empty()) << "Missing ragged DN SO for alignment=" << alignment << " dyn=" << use_dyn;
+    torch::DeviceGuard guard(input.device());
+    const int64_t base_sm = w9w_cached_sm_count(input.get_device());
+    static const int64_t w10b_dn16_sm_mult = []() {
+      const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_DN_16_SM_MULT");
+      return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
+    }();
+    const int64_t sm_cnt =
+        (use_dyn && alignment == 16 && input.size(0) <= 1360)
+            ? (base_sm * w10b_dn16_sm_mult)
+            : base_sm;
+    auto out = torch::empty({input.size(0), weight.size(1)},
+                            input.options().dtype(torch::kBFloat16));
+    TvmffiStreamGuard stream(input.device());
+    if (use_dyn) {
+      const ffi::Function run =
+          get_function_from_file(chosen, "mp31_ragged_moe_gemm_w4a8_bf16_dynm");
+      run(to_ffi_tensor(input),
+          to_ffi_tensor(input_scale),
+          to_ffi_tensor(weight),
+          to_ffi_tensor(weight_scale),
+          to_ffi_tensor(out),
+          to_ffi_tensor(labels),
+          to_ffi_tensor(live_m),
+          sm_cnt);
+    } else {
+      const ffi::Function run =
+          get_function_from_file(chosen, "mp31_ragged_moe_gemm_w4a8_bf16");
+      run(to_ffi_tensor(input),
+          to_ffi_tensor(input_scale),
+          to_ffi_tensor(weight),
+          to_ffi_tensor(weight_scale),
+          to_ffi_tensor(out),
+          to_ffi_tensor(labels),
+          sm_cnt);
+    }
+    return out;
+  }
   CHECK_EQ(input.size(0) % alignment, 0);
   CHECK_EQ(input.size(1), weight.size(2) * 2);
   CHECK_EQ(input_scale.size(0), input.size(0));

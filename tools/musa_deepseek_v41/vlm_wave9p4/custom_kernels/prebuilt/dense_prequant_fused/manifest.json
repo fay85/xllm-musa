@@ -1,0 +1,94 @@
+{
+  "source_sha256": "4e569b5e4c5f1ebe2102717f651fa28af87c1a14bb7dc81168141cd35d059c78",
+  "reference": "Reconstructed exporter; kernel semantics from SGLang 7c97bb0e prequantized_decode_gemm fused variant, shape-generic (rows/columns/hidden runtime i32) for deepseek_v41_dense_block32.cpp",
+  "static_shape": null,
+  "shape_generic": {
+    "rows_runtime_arg": "i32, <= 512, caller tiles",
+    "columns_runtime_arg": "i32, % 32 == 0",
+    "hidden_runtime_arg": "i32, % 128 == 0",
+    "split_selection": "16 if hidden % 512 == 0 else 4 (carrier policy)"
+  },
+  "activation_minimum": 1e-10,
+  "activation_scale": "block32 power-of-two FP32 (inline, fused)",
+  "alignment_bytes": 16,
+  "alignment_contract": "Native caller validates input/weight/scale pointer alignment; all pointers divisible by 16",
+  "target": {
+    "backend": "musa",
+    "arch": 31,
+    "warp_size": 32
+  },
+  "triton_version": "3.2.0",
+  "kernels": {
+    "split4": {
+      "file": "split4.mubin",
+      "sha256": "4d20d829e58fdff8c696e70bf2e5232f72de78f6da842d56e44df718a32b83eb",
+      "bytes": 20360,
+      "symbol": "dsv41_fused_split",
+      "threads": 128,
+      "shared": 4224,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    },
+    "reduce4": {
+      "file": "reduce4.mubin",
+      "sha256": "7daa72d1639f6ff9587a702f2681199ea2f32ae0f2cad161f905f1066396b2f8",
+      "bytes": 8368,
+      "symbol": "dsv41_fused_reduce",
+      "threads": 128,
+      "shared": 512,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    },
+    "split16": {
+      "file": "split16.mubin",
+      "sha256": "da3af879c6ff963aa05ca71a46f934041f13e2d394370961f538aaed38fe7224",
+      "bytes": 20360,
+      "symbol": "dsv41_fused_split",
+      "threads": 128,
+      "shared": 4224,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    },
+    "reduce16": {
+      "file": "reduce16.mubin",
+      "sha256": "56e83216dec55915ed2d6fbdbd74b4291362f9a3e263f6a6d8d135ce877f2afb",
+      "bytes": 17608,
+      "symbol": "dsv41_fused_reduce",
+      "threads": 128,
+      "shared": 512,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    },
+    "quant128": {
+      "file": "quant128.mubin",
+      "sha256": "a356701a42c28c4e0deb53f0d06c63a8280dc26003f5ee9380a885879b9349cb",
+      "bytes": 7728,
+      "symbol": "dsv41_quant128",
+      "threads": 32,
+      "shared": 0,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "status": "EXPORTED_REQUIRES_NATIVE_GPU_AND_GRAPH_VALIDATION"
+}

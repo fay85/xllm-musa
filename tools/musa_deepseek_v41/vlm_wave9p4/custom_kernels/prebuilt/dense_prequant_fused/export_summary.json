@@ -1,0 +1,110 @@
+[
+  {
+    "directory": "assets/dense_prequant_fused",
+    "kernel": "split4",
+    "symbol": "dsv41_fused_split",
+    "splits": 4,
+    "reduce_block": null,
+    "grid": "((columns+31)/32, splits, (rows+31)/32)",
+    "entry": {
+      "file": "split4.mubin",
+      "sha256": "4d20d829e58fdff8c696e70bf2e5232f72de78f6da842d56e44df718a32b83eb",
+      "bytes": 20360,
+      "symbol": "dsv41_fused_split",
+      "threads": 128,
+      "shared": 4224,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  {
+    "directory": "assets/dense_prequant_fused",
+    "kernel": "reduce4",
+    "symbol": "dsv41_fused_reduce",
+    "splits": 4,
+    "reduce_block": 256,
+    "grid": "((elements+255)/256, 1, 1)",
+    "entry": {
+      "file": "reduce4.mubin",
+      "sha256": "7daa72d1639f6ff9587a702f2681199ea2f32ae0f2cad161f905f1066396b2f8",
+      "bytes": 8368,
+      "symbol": "dsv41_fused_reduce",
+      "threads": 128,
+      "shared": 512,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  {
+    "directory": "assets/dense_prequant_fused",
+    "kernel": "split16",
+    "symbol": "dsv41_fused_split",
+    "splits": 16,
+    "reduce_block": null,
+    "grid": "((columns+31)/32, splits, (rows+31)/32)",
+    "entry": {
+      "file": "split16.mubin",
+      "sha256": "da3af879c6ff963aa05ca71a46f934041f13e2d394370961f538aaed38fe7224",
+      "bytes": 20360,
+      "symbol": "dsv41_fused_split",
+      "threads": 128,
+      "shared": 4224,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  {
+    "directory": "assets/dense_prequant_fused",
+    "kernel": "reduce16",
+    "symbol": "dsv41_fused_reduce",
+    "splits": 16,
+    "reduce_block": 256,
+    "grid": "((elements+255)/256, 1, 1)",
+    "entry": {
+      "file": "reduce16.mubin",
+      "sha256": "56e83216dec55915ed2d6fbdbd74b4291362f9a3e263f6a6d8d135ce877f2afb",
+      "bytes": 17608,
+      "symbol": "dsv41_fused_reduce",
+      "threads": 128,
+      "shared": 512,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  {
+    "directory": "assets/dense_prequant_fused",
+    "kernel": "quant128",
+    "symbol": "dsv41_quant128",
+    "grid": "(rows, hidden // 128, 1)",
+    "entry": {
+      "file": "quant128.mubin",
+      "sha256": "a356701a42c28c4e0deb53f0d06c63a8280dc26003f5ee9380a885879b9349cb",
+      "bytes": 7728,
+      "symbol": "dsv41_quant128",
+      "threads": 32,
+      "shared": 0,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  }
+]

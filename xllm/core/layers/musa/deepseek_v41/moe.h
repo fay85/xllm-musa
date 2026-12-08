@@ -211,6 +211,27 @@ class DeepseekV41Moe final {
           }
           decode_shared_tp8_fp8_ready_ = true;
         }
+        if (util::get_bool_env("XLLM_DSV41_W9V_W8A16_SQMMA", false)) {
+          auto qi8 = [](const torch::Tensor& w_bf16) -> std::pair<torch::Tensor, torch::Tensor> {
+            torch::Tensor wf = w_bf16.to(torch::kFloat32);
+            torch::Tensor sn =
+                (std::get<0>(wf.abs().max(/*dim=*/1)) / 127.0f).clamp_min(1.0e-12f).contiguous();
+            torch::Tensor wi8 =
+                torch::round(wf / sn.unsqueeze(1)).clamp(-127.0f, 127.0f).to(torch::kInt8).contiguous();
+            return {std::move(wi8), std::move(sn)};
+          };
+          std::tie(shared_w13_tp8_i8_, shared_w13_tp8_i8_scale_) = qi8(shared_w13_tp8_bf16_);
+          std::tie(shared_w2_tp8_i8_, shared_w2_tp8_i8_scale_) = qi8(shared_w2_tp8_bf16_);
+          shared_w9v_i8_ready_ = true;
+          // Free unused FP8 shared copies when FP8 shared is OFF -> ZERO net VRAM overhead!
+          if (!util::get_bool_env("XLLM_DSV41_W5T_SHARED_FP8", false)) {
+            shared_w13_tp8_fp8_ = torch::Tensor{};
+            shared_w13_tp8_scale_ = torch::Tensor{};
+            shared_w2_tp8_fp8_pad_ = torch::Tensor{};
+            shared_w2_tp8_scale_pad_ = torch::Tensor{};
+            decode_shared_tp8_fp8_ready_ = false;
+          }
+        }
         decode_shared_tp8_ready_ = true;
         LOG_FIRST_N(INFO, 2) << "V41_DECODE_SHARED_TP8_ACTIVE local_inter="
                              << local_inter;
@@ -473,8 +494,25 @@ class DeepseekV41Moe final {
         (act.size(1) % 32) == 0 && (shared_w13_tp8_bf16_.size(0) % 16) == 0 &&
         (shared_w2_tp8_bf16_.size(1) % 32) == 0 && (shared_w2_tp8_bf16_.size(0) % 16) == 0 &&
         (reinterpret_cast<uintptr_t>(act.data_ptr()) % 16) == 0) {
-      torch::Tensor mid = kernel::musa::v13_w5u_wmma_shared_w13_swiglu_bf16(
-          act, shared_w13_tp8_bf16_, config_.limit);
+      static const int64_t w9v_sh_max_m_s =
+          util::get_int_env("XLLM_DSV41_W9V_SHARED_MAX_M", 0);
+      if (shared_w9v_i8_ready_ && w9v_sh_max_m_s > 0 && act.size(0) <= w9v_sh_max_m_s &&
+          (shared_w13_tp8_i8_.size(0) % 64) == 0 && (act.size(1) % 64) == 0 &&
+          (shared_w2_tp8_i8_.size(0) % 128) == 0 && (shared_w2_tp8_i8_.size(1) % 16) == 0) {
+        torch::Tensor mid = kernel::musa::v13_w9v_w8a16_shared_w13_swiglu(
+            act, shared_w13_tp8_i8_, shared_w13_tp8_i8_scale_, config_.limit);
+        return kernel::musa::v13_w9v_w8a16_shared_w2(
+            mid, shared_w2_tp8_i8_, shared_w2_tp8_i8_scale_);
+      }
+      static const bool w9t_sqmma_sh_s =
+          util::get_bool_env("XLLM_DSV41_W9T_SQMMA_SHARED", false);
+      torch::Tensor mid = (w9t_sqmma_sh_s && act.size(0) <= 128 &&
+                           (shared_w13_tp8_bf16_.size(0) % 64) == 0 &&
+                           (act.size(1) % 64) == 0)
+          ? kernel::musa::v13_w9t_sqmma_shared_w13_swiglu_bf16(
+                act, shared_w13_tp8_bf16_, config_.limit)
+          : kernel::musa::v13_w5u_wmma_shared_w13_swiglu_bf16(
+                act, shared_w13_tp8_bf16_, config_.limit);
       LOG_FIRST_N(INFO, 2) << "V41_W5U_WMMA_SHARED_SERIAL_ACTIVE rows=" << act.size(0);
       return kernel::musa::v13_w5u_wmma_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
     }
@@ -579,9 +617,27 @@ class DeepseekV41Moe final {
         impl.recordDataPtrOnStream(xc.storage().data_ptr(), ctx.side);
         {
           c10::StreamGuard sg(ctx.side);
-          torch::Tensor mid = kernel::musa::v13_w5u_wmma_shared_w13_swiglu_bf16(
-              xc, shared_w13_tp8_bf16_, config_.limit);
-          shared_local = kernel::musa::v13_w5u_wmma_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+          static const int64_t w9v_sh_max_m =
+              util::get_int_env("XLLM_DSV41_W9V_SHARED_MAX_M", 0);
+          if (shared_w9v_i8_ready_ && w9v_sh_max_m > 0 && xc.size(0) <= w9v_sh_max_m &&
+              (shared_w13_tp8_i8_.size(0) % 64) == 0 && (xc.size(1) % 64) == 0 &&
+              (shared_w2_tp8_i8_.size(0) % 128) == 0 && (shared_w2_tp8_i8_.size(1) % 16) == 0) {
+            torch::Tensor mid = kernel::musa::v13_w9v_w8a16_shared_w13_swiglu(
+                xc, shared_w13_tp8_i8_, shared_w13_tp8_i8_scale_, config_.limit);
+            shared_local = kernel::musa::v13_w9v_w8a16_shared_w2(
+                mid, shared_w2_tp8_i8_, shared_w2_tp8_i8_scale_);
+          } else {
+            static const bool w9t_sqmma_sh =
+                util::get_bool_env("XLLM_DSV41_W9T_SQMMA_SHARED", false);
+            torch::Tensor mid = (w9t_sqmma_sh && xc.size(0) <= 128 &&
+                                 (shared_w13_tp8_bf16_.size(0) % 64) == 0 &&
+                                 (xc.size(1) % 64) == 0)
+                ? kernel::musa::v13_w9t_sqmma_shared_w13_swiglu_bf16(
+                      xc, shared_w13_tp8_bf16_, config_.limit)
+                : kernel::musa::v13_w5u_wmma_shared_w13_swiglu_bf16(
+                      xc, shared_w13_tp8_bf16_, config_.limit);
+            shared_local = kernel::musa::v13_w5u_wmma_shared_w2_bf16(mid, shared_w2_tp8_bf16_);
+          }
         }
         ctx.join_ev.record(ctx.side);
         LOG_FIRST_N(INFO, 2)
@@ -788,18 +844,23 @@ class DeepseekV41Moe final {
         util::get_int_env("XLLM_DSV41_W6K_NONPART_BF16_MAX_ROWS", 1536);
     static const int64_t w6k_nonpart_rag_min =
         util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024);
-    // W8O_MOE_M128_DECODE: keep B=16, q=8 (rows=128) on fast decode W4A8 path!
+    static const bool w9n_compact_pf_128_en =
+        util::get_bool_env("XLLM_DSV41_W9_COMPACT_PF_128", false);
+    static const bool w9w_late_ragged_128 =
+        util::get_bool_env("XLLM_DSV41_W9W_LATE_RAGGED_128", false);
+    const int64_t w9n_nonpart_min_rows =
+        (w9n_compact_pf_128_en || w9w_late_ragged_128) ? int64_t{128} : int64_t{129};
     const bool use_w6k_nonpart_bf16 =
         w6k_nonpart_bf16 &&
         config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 128 && input.size(0) <= w6k_nonpart_max;
+        input.size(0) >= w9n_nonpart_min_rows && input.size(0) <= w6k_nonpart_max;
     torch::Tensor routed;
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       if (use_w6k_nonpart_bf16) {
         static const int64_t w8j_compact_pf_max =
             util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS", 0);
-        if (w8j_compact_pf_max > 0 && input.size(0) >= 129 &&
+        if (w8j_compact_pf_max > 0 && input.size(0) >= w9n_nonpart_min_rows &&
             input.size(0) <= w8j_compact_pf_max) {
           routed = w4a8_->forward_compact_prefill(
               input, indices, route_weights, /*output_bf16=*/true);
@@ -820,8 +881,17 @@ class DeepseekV41Moe final {
                 input, indices, route_weights, /*output_bf16=*/true);
           }
         } else {
-          routed = forward_w4a8(
-              input, indices, route_weights, /*output_bf16=*/true);
+          // W9E_COMPACT_PF_128: optional 0-sync W8J compact prefill for rows in [128, 256]
+          static const bool w9_compact_pf_128 =
+              util::get_bool_env("XLLM_DSV41_W9_COMPACT_PF_128", false);
+          if (w9_compact_pf_128 && input.size(0) >= 128 && input.size(0) <= 256) {
+            routed = w4a8_->forward_compact_prefill(
+                input, indices, route_weights, /*output_bf16=*/true);
+          }
+          if (!routed.defined()) {
+            routed = forward_w4a8(
+                input, indices, route_weights, /*output_bf16=*/true);
+          }
         }
         LOG_FIRST_N(INFO, 2) << "V41_W6K_NONPART_BF16_PREFILL_ACTIVE rows=" << input.size(0);
       } else if (!config_.prefill_ragged_provider.empty() && input.size(0) > 384 &&
@@ -1180,8 +1250,10 @@ class DeepseekV41Moe final {
         local.scalar_type() == torch::kBFloat16;
     static const int64_t w8j_compact_pf_max_part =
         util::get_int_env("XLLM_DSV41_W8J_COMPACT_PREFILL_MAX_ROWS", 0);
+    static const int64_t w9f_compact_pf_min_rows =
+        util::get_int_env("XLLM_DSV41_W9F_COMPACT_PF_MIN_ROWS", 129);
     if (use_ragged && w8j_compact_pf_max_part > 0 &&
-        input.size(0) >= 129 && input.size(0) <= w8j_compact_pf_max_part) {
+        input.size(0) >= w9f_compact_pf_min_rows && input.size(0) <= w8j_compact_pf_max_part) {
       routed = w4a8_->forward_compact_prefill(
           input, indices, weights, direct_bf16);
     }
@@ -2247,6 +2319,11 @@ class DeepseekV41Moe final {
   mutable EpHotCache ep_hot_cache_;
   std::optional<bool> common_gather_scale_;
   bool decode_shared_tp8_ready_ = false;
+  bool shared_w9v_i8_ready_ = false;
+  torch::Tensor shared_w13_tp8_i8_;
+  torch::Tensor shared_w13_tp8_i8_scale_;
+  torch::Tensor shared_w2_tp8_i8_;
+  torch::Tensor shared_w2_tp8_i8_scale_;
   bool decode_shared_tp8_fp8_ready_ = false;
   torch::Tensor shared_w13_tp8_bf16_;
   torch::Tensor shared_w2_tp8_bf16_;

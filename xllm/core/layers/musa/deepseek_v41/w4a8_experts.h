@@ -55,6 +55,18 @@ class DeepseekV41W4A8Experts final {
     CHECK_EQ(gate_up_.size(2) * 2, down_.size(1));
     CHECK_GE(first_expert_, 0);
     // Detailed dtype/shape/stride validation also happens at the FFI boundary.
+    // Wave 9P: In-place block-of-8 gate_up interleaving for fused W4A8 gate_up+SwiGLU+FP8!
+    static const bool w9p_fused_gu =
+        util::get_bool_env("XLLM_DSV41_W9P_FUSED_GU_SWIGLU", false);
+    if (w9p_fused_gu && down_input_scale_ > 0.0 && (gate_up_.size(1) % 16) == 0) {
+      interleave_gate_up_blk8_inplace(gate_up_, gate_up_scale_);
+      kernel::musa::deepseek_v41_w4a8_prewarm_const_scale(
+          gate_up_.device(), down_input_scale_);
+      blk8_interleaved_ = true;
+      LOG_FIRST_N(INFO, 2) << "V41_W9P_BLK8_INTERLEAVE_READY G=" << gate_up_.size(0)
+                           << " N=" << gate_up_.size(1)
+                           << " down_scale=" << down_input_scale_;
+    }
   }
 
   bool can_w8_wmma(const torch::Tensor& input, const torch::Tensor& ids) const {
@@ -163,6 +175,22 @@ class DeepseekV41W4A8Experts final {
       return {down, d_rr, mapped_ids, int64_t{0}};
     }
     auto ids_c = ids.contiguous();
+    static const bool w9z_dec_rag =
+        util::get_bool_env("XLLM_DSV41_W9Z_DECODE_RAGGED_W4A8", false);
+    static const int64_t w9z_dec_rag_min_m =
+        util::get_int_env("XLLM_DSV41_W9Z_DECODE_RAGGED_MIN_M", 1);
+    static const int64_t w9z_dec_rag_max_m =
+        util::get_int_env("XLLM_DSV41_W9Z_DECODE_RAGGED_MAX_M", 96);
+    if (w9z_dec_rag && blk8_interleaved_ &&
+        gate_up_.size(0) == 48 &&
+        gate_up_input_scale_ > 0.0 && down_input_scale_ > 0.0 &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) >= w9z_dec_rag_min_m && input.size(0) <= w9z_dec_rag_max_m) {
+      return kernel::musa::deepseek_v41_w4a8_forward_raw_ragged_decode(
+          input.contiguous(), ids_c,
+          gate_up_, gate_up_scale_, down_, down_scale_,
+          first_expert_, gate_up_input_scale_, down_input_scale_, limit_);
+    }
     auto [d_in, d_scale, d_counts, d_rr] =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
                                                  ids_c,
@@ -228,6 +256,9 @@ class DeepseekV41W4A8Experts final {
     buddy_gate_up_scale_ = std::move(gate_up_scale);
     buddy_down_ = std::move(down);
     buddy_down_scale_ = std::move(down_scale);
+    if (blk8_interleaved_) {
+      interleave_gate_up_blk8_inplace(buddy_gate_up_, buddy_gate_up_scale_);
+    }
     buddy_first_expert_ = buddy_first_expert;
     buddy_parity_ = buddy_parity;
     has_buddy_ = true;
@@ -276,8 +307,10 @@ class DeepseekV41W4A8Experts final {
   bool p2c_decode_enabled() const { return p2c_slots_ > 0 && p2c_rank_ >= 0; }
   int64_t p2c_slots() const { return p2c_slots_; }
   bool can_p2c_decode(const torch::Tensor& input, const torch::Tensor& ids) const {
-    return p2c_decode_enabled() && input.size(0) > 0 && input.size(0) <= 128 &&
-           ids.numel() <= 768 && gate_up_input_scale_ > 0.0 &&
+    static const int64_t p2c_min_rows =
+        util::get_int_env("XLLM_DSV41_W8_P2C_MIN_ROWS", 0);
+    return p2c_decode_enabled() && input.size(0) > 0 && input.size(0) >= p2c_min_rows &&
+           input.size(0) <= 128 && ids.numel() <= 768 && gate_up_input_scale_ > 0.0 &&
            (input.size(1) % 4) == 0;
   }
   torch::Tensor& unified_gate_up() { return unified_gate_up_; }
@@ -307,11 +340,24 @@ class DeepseekV41W4A8Experts final {
     out.active_experts = cnt_cpu.gt(0).sum().item<int64_t>();
     out.max_count = cnt_cpu.max().item<int64_t>();
     const bool vp = valid_prefix_swiglu_ && ic.size(0) <= 512;
-    auto g1 = kernel::musa::deepseek_v41_w4a8_masked_gemm(
-        disp, sc, gate_up_, gate_up_scale_, counts, library_path_,
-        gate_up_input_scale_ > 0.0, true);
-    auto [act, act_sc] = kernel::musa::deepseek_v41_w4a8_swiglu_quant(
-        g1, counts, limit_, down_input_scale_, vp);
+    torch::Tensor act, act_sc;
+    bool fused_ok = false;
+    if (blk8_interleaved_) {
+      if (auto res = kernel::musa::deepseek_v41_w4a8_masked_gemm_swiglu_fp8(
+              disp, sc, gate_up_, gate_up_scale_, counts, limit_,
+              down_input_scale_, 0)) {
+        std::tie(act, act_sc) = std::move(*res);
+        fused_ok = true;
+      }
+    }
+    torch::Tensor g1;
+    if (!fused_ok) {
+      g1 = kernel::musa::deepseek_v41_w4a8_masked_gemm(
+          disp, sc, gate_up_, gate_up_scale_, counts, library_path_,
+          gate_up_input_scale_ > 0.0, true);
+      std::tie(act, act_sc) = kernel::musa::deepseek_v41_w4a8_swiglu_quant(
+          g1, counts, limit_, down_input_scale_, vp);
+    }
     auto g2 = kernel::musa::deepseek_v41_w4a8_masked_gemm(
         act, act_sc, down_, down_scale_, counts, library_path_,
         down_input_scale_ > 0.0, true);
@@ -319,15 +365,24 @@ class DeepseekV41W4A8Experts final {
       (void)kernel::musa::deepseek_v41_w4a8_dispatch(
           ic, idsc, first_expert_, gate_up_.size(0), gate_up_input_scale_);
     });
-    out.g1_us = bench([&]() {
-      (void)kernel::musa::deepseek_v41_w4a8_masked_gemm(
-          disp, sc, gate_up_, gate_up_scale_, counts, library_path_,
-          gate_up_input_scale_ > 0.0, true);
-    });
-    out.swiglu_us = bench([&]() {
-      (void)kernel::musa::deepseek_v41_w4a8_swiglu_quant(
-          g1, counts, limit_, down_input_scale_, vp);
-    });
+    if (fused_ok) {
+      out.g1_us = bench([&]() {
+        (void)kernel::musa::deepseek_v41_w4a8_masked_gemm_swiglu_fp8(
+            disp, sc, gate_up_, gate_up_scale_, counts, limit_,
+            down_input_scale_, 0);
+      });
+      out.swiglu_us = 0.0;
+    } else {
+      out.g1_us = bench([&]() {
+        (void)kernel::musa::deepseek_v41_w4a8_masked_gemm(
+            disp, sc, gate_up_, gate_up_scale_, counts, library_path_,
+            gate_up_input_scale_ > 0.0, true);
+      });
+      out.swiglu_us = bench([&]() {
+        (void)kernel::musa::deepseek_v41_w4a8_swiglu_quant(
+            g1, counts, limit_, down_input_scale_, vp);
+      });
+    }
     out.g2_us = bench([&]() {
       (void)kernel::musa::deepseek_v41_w4a8_masked_gemm(
           act, act_sc, down_, down_scale_, counts, library_path_,
@@ -478,15 +533,25 @@ class DeepseekV41W4A8Experts final {
                          << " cap=" << d_in.size(1)
                          << " mode=" << tile_mode
                          << " fp8_in=" << ((input.scalar_type() == torch::kFloat8_e4m3fn || input.scalar_type() == torch::kUInt8) ? 1 : 0);
-    const torch::Tensor gu = kernel::musa::deepseek_v41_w4a8_masked_gemm(
-        d_in, d_scale, gate_up_, gate_up_scale_, d_counts, library_path_,
-        /*per_token_scale=*/true, /*allow_small_tile=*/true, tile_mode);
-    auto [act, act_sc] =
-        prefill_parallel_swiglu_
-            ? kernel::musa::deepseek_v41_w4a8_swiglu_quant_prefill_parallel(
-                  gu, d_counts, limit_, down_input_scale_)
-            : kernel::musa::deepseek_v41_w4a8_swiglu_quant(
-                  gu, d_counts, limit_, down_input_scale_, /*valid_prefix=*/true);
+    torch::Tensor act, act_sc;
+    if (blk8_interleaved_) {
+      if (auto res = kernel::musa::deepseek_v41_w4a8_masked_gemm_swiglu_fp8(
+              d_in, d_scale, gate_up_, gate_up_scale_, d_counts, limit_,
+              down_input_scale_, tile_mode)) {
+        std::tie(act, act_sc) = std::move(*res);
+      }
+    }
+    if (!act.defined()) {
+      const torch::Tensor gu = kernel::musa::deepseek_v41_w4a8_masked_gemm(
+          d_in, d_scale, gate_up_, gate_up_scale_, d_counts, library_path_,
+          /*per_token_scale=*/true, /*allow_small_tile=*/true, tile_mode);
+      std::tie(act, act_sc) =
+          prefill_parallel_swiglu_
+              ? kernel::musa::deepseek_v41_w4a8_swiglu_quant_prefill_parallel(
+                    gu, d_counts, limit_, down_input_scale_)
+              : kernel::musa::deepseek_v41_w4a8_swiglu_quant(
+                    gu, d_counts, limit_, down_input_scale_, /*valid_prefix=*/true);
+    }
     const torch::Tensor dn = kernel::musa::deepseek_v41_w4a8_masked_gemm(
         act, act_sc, down_, down_scale_, d_counts, library_path_,
         /*per_token_scale=*/true, /*allow_small_tile=*/true, tile_mode);
@@ -563,6 +628,32 @@ class DeepseekV41W4A8Experts final {
                                                    output_bf16);
   }
 
+  static void interleave_gate_up_blk8_inplace(torch::Tensor& w,
+                                              torch::Tensor& ws) {
+    torch::DeviceGuard guard(w.device());
+    const int64_t g = w.size(0);
+    const int64_t two_i = w.size(1);
+    const int64_t half_i = two_i / 2;
+    CHECK_EQ(half_i % 8, 0);
+    const int64_t nb = half_i / 8;
+    const int64_t wk = w.size(2);
+    const int64_t wsk = ws.size(2);
+    for (int64_t e = 0; e < g; ++e) {
+      auto we = w.select(0, e);
+      auto w_new = we.view({2, nb, 8, wk})
+                       .permute({1, 0, 2, 3})
+                       .contiguous()
+                       .view({two_i, wk});
+      we.copy_(w_new);
+      auto wse = ws.select(0, e);
+      auto ws_new = wse.view({2, nb, 8, wsk})
+                        .permute({1, 0, 2, 3})
+                        .contiguous()
+                        .view({two_i, wsk});
+      wse.copy_(ws_new);
+    }
+  }
+
   torch::Tensor project_dispatched_weights(const torch::Tensor& dispatched,
                                            const torch::Tensor& input_scale,
                                            const torch::Tensor& counts,
@@ -573,6 +664,23 @@ class DeepseekV41W4A8Experts final {
                                            bool valid_prefix,
                                            bool parallel_prefill = false,
                                            bool allow_small_tile = true) const {
+    if (blk8_interleaved_ && gate_up_input_scale_ > 0.0 &&
+        down_input_scale_ > 0.0) {
+      const int mode = allow_small_tile ? 0 : 2;
+      if (auto fused = kernel::musa::deepseek_v41_w4a8_masked_gemm_swiglu_fp8(
+              dispatched, input_scale, gu_w, gu_s, counts, limit_,
+              down_input_scale_, mode)) {
+        return kernel::musa::deepseek_v41_w4a8_masked_gemm(
+            fused->first,
+            fused->second,
+            dn_w,
+            dn_s,
+            counts,
+            library_path_,
+            /*per_token_scale=*/true,
+            allow_small_tile);
+      }
+    }
     const torch::Tensor gate_up =
         kernel::musa::deepseek_v41_w4a8_masked_gemm(dispatched,
                                                     input_scale,
@@ -638,6 +746,7 @@ class DeepseekV41W4A8Experts final {
   torch::Tensor unified_gate_up_scale_;
   torch::Tensor unified_down_;
   torch::Tensor unified_down_scale_;
+  bool blk8_interleaved_ = false;
 };
 
 }  // namespace xllm::layer

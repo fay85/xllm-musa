@@ -113,29 +113,111 @@ __global__ void dsv4_tree_2b_greedy_verify_kernel(
     uint8_t* __restrict__ embeddings,      // [B, Q, emb_row_bytes] or nullptr
     int64_t emb_row_bytes,
     int32_t K,
-    int32_t Q) {
+    int32_t Q,
+    int32_t is_tree_2l = 0) {
+  // W10E_TREE2L_VERIFY
   __shared__ int32_t s_bwin;
+  __shared__ int32_t s_is_tree3b;
   const int64_t r = static_cast<int64_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t b_slot = Q - 2;       // 4 for Q=6, 6 for Q=8
+  const int32_t b_slot = Q - 2;       // 4 for Q=6, 6 for Q=8, 8 for Q=10
   const int32_t b_draft = K - 2;      // 3 for K=5, 5 for K=7
   if (tid == 0) {
     const int64_t* d = draft + r * K;
     const int64_t* t = target + r * Q;
     int64_t* o = output + r * Q;
-    // W8T_TREE_VERIFY_D0_D1
+    // Wave 10A: Unified 2-branch verify across Q in {6, 8, 10} (b_slot = Q-2, b_draft = K-2)
     const int64_t p0 = static_cast<int64_t>(positions[r * Q]);
     const int64_t pb = static_cast<int64_t>(positions[r * Q + b_slot]);
+    const bool is_tree3b = false;
     const int32_t branch_depth =
-        (Q == 6 || Q == 8) ? ((pb == p0 + 1) ? 0 : ((pb == p0 + 2) ? 1 : -1)) : -1;
+        (Q == 6 || Q == 8 || Q == 10) ? ((pb == p0 + 1) ? 0 : ((pb == p0 + 2) ? 1 : -1)) : -1;
     int32_t bwin = 0;
-    if (branch_depth < 0) {
+    if (branch_depth == 2) {
+      // Q=10 3-Branch Tree: A=[d0..d4], B(d=0)=[d5,d6] at slots 6,7, C(d=1)=[d7,d8] at slots 8,9
+      const int64_t t0 = t[0];
+      if (t0 != d[0]) {
+        if (t0 == d[5]) {
+          o[0] = t0;
+          o[1] = t[6];
+          if (t[6] == d[6]) {
+            o[2] = t[7];
+            bwin = 3;
+          } else {
+            o[2] = int64_t{-1};
+            bwin = 2;
+          }
+          for (int32_t i = 3; i < Q; ++i) o[i] = int64_t{-1};
+        } else {
+          o[0] = t0;
+          for (int32_t i = 1; i < Q; ++i) o[i] = int64_t{-1};
+        }
+      } else if (t[1] == d[1]) {
+        int32_t first_rej = 5;
+        for (int32_t i = 2; i < 5; ++i) {
+          if (d[i] != t[i]) { first_rej = i; break; }
+        }
+        for (int32_t i = 0; i < Q; ++i) {
+          o[i] = (i <= first_rej) ? t[i] : int64_t{-1};
+        }
+      } else if (t[1] == d[7]) {
+        o[0] = t0;
+        o[1] = t[1];
+        o[2] = t[8];
+        if (t[8] == d[8]) {
+          o[3] = t[9];
+          bwin = 14;
+        } else {
+          o[3] = int64_t{-1};
+          bwin = 13;
+        }
+        for (int32_t i = 4; i < Q; ++i) o[i] = int64_t{-1};
+      } else {
+        o[0] = t0;
+        o[1] = t[1];
+        for (int32_t i = 2; i < Q; ++i) o[i] = int64_t{-1};
+      }
+    } else if (branch_depth < 0) {
       int32_t first_rej = K;
       for (int32_t i = 0; i < K; ++i) {
         if (d[i] != t[i]) { first_rej = i; break; }
       }
       for (int32_t i = 0; i < Q; ++i) {
         o[i] = (i <= first_rej) ? t[i] : int64_t{-1};
+      }
+    } else if (branch_depth == 0 && is_tree_2l != 0) {
+      // Tree-2L: Leaf 0 = d[b_draft] at b_slot (parent=root), Leaf 1 = d[b_draft+1] at b_slot+1 (parent=a0)!
+      const int64_t t0 = t[0];
+      if (t0 != d[0]) {
+        if (t0 == d[b_draft]) {
+          o[0] = t0;
+          o[1] = t[b_slot];
+          bwin = 2;  // Leaf 0 wins: copy slot b_slot -> slot 1
+          for (int32_t i = 2; i < Q; ++i) o[i] = int64_t{-1};
+        } else {
+          o[0] = t0;
+          for (int32_t i = 1; i < Q; ++i) o[i] = int64_t{-1};
+        }
+      } else if (t[1] != d[1]) {
+        if (t[1] == d[b_draft + 1]) {
+          o[0] = t0;
+          o[1] = t[1];
+          o[2] = t[b_slot + 1];
+          bwin = 23;  // Leaf 1 wins: copy slot b_slot+1 -> slot 2!
+          for (int32_t i = 3; i < Q; ++i) o[i] = int64_t{-1};
+        } else {
+          o[0] = t0;
+          o[1] = t[1];
+          for (int32_t i = 2; i < Q; ++i) o[i] = int64_t{-1};
+        }
+      } else {
+        int32_t first_rej = b_draft;
+        for (int32_t i = 2; i < b_draft; ++i) {
+          if (d[i] != t[i]) { first_rej = i; break; }
+        }
+        for (int32_t i = 0; i < Q; ++i) {
+          o[i] = (i <= first_rej) ? t[i] : int64_t{-1};
+        }
       }
     } else if (branch_depth == 0) {
       const int64_t t0 = t[0];
@@ -199,9 +281,11 @@ __global__ void dsv4_tree_2b_greedy_verify_kernel(
     }
     branch_b_win[r] = static_cast<int64_t>(bwin);
     s_bwin = bwin;
+    s_is_tree3b = is_tree3b ? 1 : 0;
   }
   __syncthreads();
   const int32_t bwin = s_bwin;
+  const int64_t src_b = (s_is_tree3b != 0 && bwin < 10) ? int64_t{6} : static_cast<int64_t>(b_slot);
   if (bwin >= 2 && embeddings != nullptr && emb_row_bytes > 0) {
     uint8_t* base = embeddings + r * Q * emb_row_bytes;
     auto copy_row = [&](int64_t src_slot, int64_t dst_slot) {
@@ -221,12 +305,14 @@ __global__ void dsv4_tree_2b_greedy_verify_kernel(
         }
       }
     };
-    if (bwin < 10) {
-      copy_row(b_slot, 1);
-      if (bwin >= 3) copy_row(b_slot + 1, 2);
+    if (bwin == 23) {
+      copy_row(src_b + 1, 2);
+    } else if (bwin < 10) {
+      copy_row(src_b, 1);
+      if (bwin >= 3) copy_row(src_b + 1, 2);
     } else {
-      copy_row(b_slot, 2);
-      if (bwin >= 14) copy_row(b_slot + 1, 3);
+      copy_row(src_b, 2);
+      if (bwin >= 14) copy_row(src_b + 1, 3);
     }
   }
 }
@@ -243,7 +329,7 @@ torch::Tensor deepseek_v4_tree_2b_greedy_verify_tokens(
   CHECK_EQ(target_tokens.dim(), 2);
   const int32_t K = static_cast<int32_t>(draft_tokens.size(1));
   const int32_t Q = static_cast<int32_t>(target_tokens.size(1));
-  CHECK(Q == K + 1 && (Q == 6 || Q == 8));
+  CHECK(Q == K + 1 && (Q == 6 || Q == 8 || Q == 10));
   CHECK_EQ(target_tokens.size(0), draft_tokens.size(0));
   CHECK_EQ(output.sizes(), target_tokens.sizes());
   CHECK_EQ(branch_b_win_out.numel(), draft_tokens.size(0));
@@ -260,16 +346,20 @@ torch::Tensor deepseek_v4_tree_2b_greedy_verify_tokens(
                     static_cast<int64_t>(embeddings_inout.element_size());
   }
   const auto stream = current_musa_stream(target_tokens.device());
+  static const int32_t w10e_t2l_ver = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
+    return (e && e[0] == '1') ? 1 : 0;
+  }();
   if (pos_c.scalar_type() == torch::kInt64) {
     dsv4_tree_2b_greedy_verify_kernel<int64_t><<<static_cast<uint32_t>(draft_tokens.size(0)), 256, 0, stream>>>(
         draft_tokens.data_ptr<int64_t>(), target_tokens.data_ptr<int64_t>(),
         pos_c.data_ptr<int64_t>(), output.data_ptr<int64_t>(),
-        branch_b_win_out.data_ptr<int64_t>(), emb_ptr, emb_row_bytes, K, Q);
+        branch_b_win_out.data_ptr<int64_t>(), emb_ptr, emb_row_bytes, K, Q, w10e_t2l_ver);
   } else {
     dsv4_tree_2b_greedy_verify_kernel<int32_t><<<static_cast<uint32_t>(draft_tokens.size(0)), 256, 0, stream>>>(
         draft_tokens.data_ptr<int64_t>(), target_tokens.data_ptr<int64_t>(),
         pos_c.data_ptr<int32_t>(), output.data_ptr<int64_t>(),
-        branch_b_win_out.data_ptr<int64_t>(), emb_ptr, emb_row_bytes, K, Q);
+        branch_b_win_out.data_ptr<int64_t>(), emb_ptr, emb_row_bytes, K, Q, w10e_t2l_ver);
   }
   check_musa_kernel_launch("dsv4 tree 2b greedy verify");
   return output;
