@@ -145,7 +145,7 @@ class DeepseekV41Decoder final {
                      ProcessGroup* prefill_query_group = nullptr)
       : config_(std::move(config)),
         weights_(std::move(weights)),
-        attention_(config_.attention, weights_.attention),
+        attention_(config_.attention, std::move(weights_.attention)),
         moe_(config_.moe, std::move(weights_.moe), expert_group),
         attention_hc_(weights_.hyper_connection[0],
                       weights_.hyper_connection[1],
