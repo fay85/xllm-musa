@@ -118,7 +118,13 @@ if(USE_MSPTI)
 endif()
 target_link_libraries(xllm PUBLIC ${COMMON_LIBS})
 if(USE_MUSA)
+  # Mate FFI loads the system TileLang wheel with dlopen("libtilelang.so").
+  set_property(TARGET xllm APPEND PROPERTY BUILD_RPATH "${_PYTHON_PLATLIB}/tilelang/lib")
   target_link_libraries(xllm PUBLIC atomic musa_python torch_cpu c10)
+  if(XLLM_TORCH_MKL_LIBRARIES)
+    target_link_libraries(xllm PRIVATE "-Wl,--push-state,--no-as-needed"
+                          ${XLLM_TORCH_MKL_LIBRARIES} "-Wl,--pop-state")
+  endif()
 endif()
 
 if(USE_MUSA)

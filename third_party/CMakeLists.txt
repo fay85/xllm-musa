@@ -34,6 +34,11 @@ if(USE_NPU)
   add_subdirectory(torch_npu_ops)
 endif()
 add_subdirectory(Mooncake)
+if(USE_HTTP AND NOT XLLM_USE_VCPKG)
+  # Config-mode curl exports its link dependencies through the imported target.
+  find_package(CURL REQUIRED)
+  target_link_libraries(transfer_engine PUBLIC CURL::libcurl)
+endif()
 
 target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include

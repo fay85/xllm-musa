@@ -4,6 +4,9 @@
 #
 # This path intentionally uses mcc_wrapper; it does not require nvcc.
 set -euo pipefail
+if [[ "$(python3 -c 'from importlib.metadata import version; print(version("mate"))' 2>/dev/null)" == "0.2.8.post2" ]]; then
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/scripts/build_musa_wheel.sh" "$@"
+fi
 #
 # Notes:
 #   - Graph logic unchanged; validate vs sglang later.
