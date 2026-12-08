@@ -19,9 +19,13 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <tuple>
+#include <vector>
+
+#include "framework/model/model_input_params.h"
 
 #include "core/layers/musa/pcp_context.h"
 #include "framework/kv_cache/kv_cache.h"
@@ -176,7 +180,162 @@ run_eager_causal_padded_attention(const torch::Tensor& query,
   return {result, std::nullopt};
 }
 
+bool same_block_row(const int32_t* rows,
+                    int64_t stride,
+                    int64_t left,
+                    int64_t right) {
+  return std::memcmp(rows + left * stride,
+                     rows + right * stride,
+                     static_cast<size_t>(stride) * sizeof(int32_t)) == 0;
+}
+
+std::vector<int32_t> per_row_kv_lengths(const std::vector<int32_t>& kv_lengths,
+                                        int64_t num_rows) {
+  if (num_rows <= 0) {
+    return {};
+  }
+  if (static_cast<int64_t>(kv_lengths.size()) == num_rows) {
+    return kv_lengths;
+  }
+  if (kv_lengths.size() != static_cast<size_t>(num_rows) + 1 ||
+      kv_lengths.front() != 0) {
+    return {};
+  }
+  std::vector<int32_t> per_row;
+  per_row.reserve(static_cast<size_t>(num_rows));
+  for (int64_t row = 0; row < num_rows; ++row) {
+    per_row.push_back(kv_lengths[static_cast<size_t>(row + 1)] -
+                      kv_lengths[static_cast<size_t>(row)]);
+  }
+  return per_row;
+}
+
+struct VerifyRowGroups {
+  std::vector<int32_t> widths;
+  std::vector<int32_t> kv_lengths;
+  std::vector<int64_t> source_rows;
+  int32_t max_width = 1;
+};
+
+bool group_verify_rows(const std::vector<int32_t>& kv_lengths,
+                       const int32_t* block_rows,
+                       int64_t num_rows,
+                       int64_t stride,
+                       VerifyRowGroups& groups) {
+  groups.widths.clear();
+  groups.kv_lengths.clear();
+  groups.source_rows.clear();
+  groups.max_width = 1;
+  if (block_rows == nullptr || num_rows <= 1 || stride <= 0 ||
+      static_cast<int64_t>(kv_lengths.size()) != num_rows) {
+    return false;
+  }
+  int64_t group_begin = 0;
+  for (int64_t row = 1; row <= num_rows; ++row) {
+    const bool extend =
+        row < num_rows &&
+        kv_lengths[static_cast<size_t>(row)] ==
+            kv_lengths[static_cast<size_t>(row - 1)] + 1 &&
+        same_block_row(block_rows, stride, row - 1, row);
+    if (extend) {
+      continue;
+    }
+    const int64_t width = row - group_begin;
+    groups.widths.push_back(static_cast<int32_t>(width));
+    groups.kv_lengths.push_back(kv_lengths[static_cast<size_t>(row - 1)]);
+    groups.source_rows.push_back(group_begin);
+    if (width > groups.max_width) {
+      groups.max_width = static_cast<int32_t>(width);
+    }
+    group_begin = row;
+  }
+  return groups.max_width > 1;
+}
+
+// The graph executor groups the host block table once. The first attention
+// layer consumes that result instead of comparing the same rows again.
+struct PreparedVerifyGroups {
+  bool ready = false;
+  int64_t num_rows = 0;
+  std::vector<int32_t> per_row_kv;
+  VerifyRowGroups groups;
+};
+
+thread_local PreparedVerifyGroups prepared_verify_groups;
+
+void clear_prepared_verify_groups() {
+  prepared_verify_groups.ready = false;
+  prepared_verify_groups.num_rows = 0;
+  prepared_verify_groups.per_row_kv.clear();
+  prepared_verify_groups.groups = VerifyRowGroups{};
+}
+
+void store_prepared_verify_groups(int64_t num_rows,
+                                  std::vector<int32_t> per_row_kv,
+                                  VerifyRowGroups groups) {
+  prepared_verify_groups.ready = true;
+  prepared_verify_groups.num_rows = num_rows;
+  prepared_verify_groups.per_row_kv = std::move(per_row_kv);
+  prepared_verify_groups.groups = std::move(groups);
+}
+
+bool take_prepared_verify_groups(int64_t num_rows,
+                                 const std::vector<int32_t>& per_row_kv,
+                                 VerifyRowGroups& groups) {
+  if (!prepared_verify_groups.ready ||
+      prepared_verify_groups.num_rows != num_rows ||
+      prepared_verify_groups.per_row_kv != per_row_kv) {
+    return false;
+  }
+  groups = std::move(prepared_verify_groups.groups);
+  clear_prepared_verify_groups();
+  return groups.max_width > 1;
+}
+
+torch::Tensor contiguous_int_block_table(torch::Tensor table) {
+  if (!table.defined()) {
+    return table;
+  }
+  if (table.scalar_type() != torch::kInt32) {
+    table = table.to(torch::kInt32);
+  }
+  return table.contiguous();
+}
+
 }  // namespace
+
+bool musa_decode_batch_needs_packed_verify(const ModelInputParams& params) {
+  clear_prepared_verify_groups();
+  if (!params.meta.batch_forward_type.is_decode() || params.is_spec_verify) {
+    return false;
+  }
+  torch::Tensor table = params.attention.host.block_tables;
+  if (!table.defined()) {
+    table = params.attention.device.block_tables;
+  }
+  if (!table.defined() || table.dim() != 2 || table.size(0) <= 1 ||
+      table.size(1) <= 0) {
+    return false;
+  }
+  if (!table.device().is_cpu()) {
+    table = table.to(torch::kCPU);
+  }
+  table = contiguous_int_block_table(std::move(table));
+  const int64_t num_rows = table.size(0);
+  std::vector<int32_t> kv_lengths =
+      per_row_kv_lengths(params.attention.host.kv_seq_lens, num_rows);
+  VerifyRowGroups groups;
+  if (!group_verify_rows(kv_lengths,
+                         table.data_ptr<int32_t>(),
+                         num_rows,
+                         table.size(1),
+                         groups)) {
+    return false;
+  }
+  store_prepared_verify_groups(
+      num_rows, std::move(kv_lengths), std::move(groups));
+  return true;
+}
 
 FlashInferAttentionImpl::FlashInferAttentionImpl(int64_t num_heads,
                                                  int64_t head_size,
@@ -872,6 +1031,131 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
   }
 }
 
+struct PackedVerifyLaunch {
+  // AttentionMetadata is freed after each forward and the next make_shared
+  // can reuse that address. Key the block-table tensor actually packed.
+  const void* block_table_impl = nullptr;
+  const void* block_table_data = nullptr;
+  int64_t block_rows = 0;
+  int64_t block_stride = 0;
+  std::vector<int32_t> kv_seq_lens_vec;
+  bool active = false;
+  int64_t batch_size = 0;
+  int32_t max_seqlen_q = 1;
+  torch::Tensor seqused_k;
+  torch::Tensor cu_seqlens_q;
+  torch::Tensor page_table;
+};
+
+thread_local PackedVerifyLaunch packed_verify_launch;
+
+bool packed_verify_launch_matches(const torch::Tensor& page_table,
+                                  const std::vector<int32_t>& kv_seq_lens_vec) {
+  return page_table.defined() && page_table.dim() == 2 &&
+         packed_verify_launch.block_table_impl ==
+             static_cast<const void*>(page_table.getIntrusivePtr().get()) &&
+         packed_verify_launch.block_table_data == page_table.data_ptr() &&
+         packed_verify_launch.block_rows == page_table.size(0) &&
+         packed_verify_launch.block_stride == page_table.size(1) &&
+         packed_verify_launch.kv_seq_lens_vec == kv_seq_lens_vec;
+}
+
+void remember_packed_verify_launch(const torch::Tensor& page_table,
+                                   const std::vector<int32_t>& kv_seq_lens_vec,
+                                   bool active) {
+  packed_verify_launch.block_table_impl =
+      static_cast<const void*>(page_table.getIntrusivePtr().get());
+  packed_verify_launch.block_table_data = page_table.data_ptr();
+  packed_verify_launch.block_rows = page_table.size(0);
+  packed_verify_launch.block_stride =
+      page_table.dim() == 2 ? page_table.size(1) : 0;
+  packed_verify_launch.kv_seq_lens_vec = kv_seq_lens_vec;
+  packed_verify_launch.active = active;
+}
+
+void pack_expanded_verify_rows(const AttentionMetadata& metadata,
+                               int64_t& batch_size,
+                               torch::Tensor& seqused_k,
+                               torch::Tensor& page_table,
+                               torch::Tensor& cu_seqlens_q,
+                               int32_t& max_seqlen_q) {
+  const std::vector<int32_t>& kv_seq_lens_vec = metadata.kv_seq_lens_vec;
+  if (packed_verify_launch_matches(page_table, kv_seq_lens_vec)) {
+    if (!packed_verify_launch.active) {
+      return;
+    }
+    batch_size = packed_verify_launch.batch_size;
+    seqused_k = packed_verify_launch.seqused_k;
+    page_table = packed_verify_launch.page_table;
+    cu_seqlens_q = packed_verify_launch.cu_seqlens_q;
+    max_seqlen_q = packed_verify_launch.max_seqlen_q;
+    return;
+  }
+
+  std::vector<int32_t> kv_lengths =
+      per_row_kv_lengths(kv_seq_lens_vec, batch_size);
+  if (static_cast<int64_t>(kv_lengths.size()) != batch_size) {
+    const torch::Tensor kv_cpu = seqused_k.to(torch::kCPU).contiguous();
+    const int32_t* kv_data = kv_cpu.data_ptr<int32_t>();
+    kv_lengths.assign(kv_data, kv_data + kv_cpu.numel());
+  }
+  VerifyRowGroups groups;
+  if (!take_prepared_verify_groups(batch_size, kv_lengths, groups)) {
+    torch::Tensor table_cpu =
+        contiguous_int_block_table(page_table.to(torch::kCPU));
+    if (!table_cpu.defined() || table_cpu.dim() != 2 ||
+        table_cpu.size(0) != batch_size || table_cpu.size(1) <= 0 ||
+        !group_verify_rows(kv_lengths,
+                           table_cpu.data_ptr<int32_t>(),
+                           batch_size,
+                           table_cpu.size(1),
+                           groups)) {
+      remember_packed_verify_launch(page_table, kv_seq_lens_vec, false);
+      return;
+    }
+  }
+
+  const torch::Device device = seqused_k.device();
+  const torch::TensorOptions host_int =
+      torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
+  torch::Tensor host_kv = torch::empty(
+      {static_cast<int64_t>(groups.kv_lengths.size())}, host_int);
+  std::memcpy(host_kv.data_ptr<int32_t>(),
+              groups.kv_lengths.data(),
+              groups.kv_lengths.size() * sizeof(int32_t));
+  packed_verify_launch.seqused_k = host_kv.to(device);
+  std::vector<int32_t> cu_seqlens;
+  cu_seqlens.reserve(groups.widths.size() + 1);
+  cu_seqlens.push_back(0);
+  for (int32_t width : groups.widths) {
+    cu_seqlens.push_back(cu_seqlens.back() + width);
+  }
+  torch::Tensor host_cu = torch::empty(
+      {static_cast<int64_t>(cu_seqlens.size())}, host_int);
+  std::memcpy(host_cu.data_ptr<int32_t>(),
+              cu_seqlens.data(),
+              cu_seqlens.size() * sizeof(int32_t));
+  packed_verify_launch.cu_seqlens_q = host_cu.to(device);
+  torch::Tensor host_rows = torch::empty(
+      {static_cast<int64_t>(groups.source_rows.size())},
+      torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU));
+  std::memcpy(host_rows.data_ptr<int64_t>(),
+              groups.source_rows.data(),
+              groups.source_rows.size() * sizeof(int64_t));
+  const torch::Tensor source_rows = host_rows.to(device);
+  packed_verify_launch.page_table =
+      page_table.index_select(/*dim=*/0, source_rows);
+  packed_verify_launch.max_seqlen_q = groups.max_width;
+  packed_verify_launch.batch_size = packed_verify_launch.seqused_k.size(0);
+  remember_packed_verify_launch(page_table, kv_seq_lens_vec, true);
+
+  batch_size = packed_verify_launch.batch_size;
+  seqused_k = packed_verify_launch.seqused_k;
+  page_table = packed_verify_launch.page_table;
+  cu_seqlens_q = packed_verify_launch.cu_seqlens_q;
+  max_seqlen_q = packed_verify_launch.max_seqlen_q;
+}
+
 void FlashInferAttentionImpl::decoder_forward(
     const AttentionMetadata& attn_metadata,
     torch::Tensor& query,
@@ -914,7 +1198,7 @@ void FlashInferAttentionImpl::decoder_forward(
     if (use_fa3 && fa3_shape_supported) {
       CHECK(decode_attn.block_table.defined())
           << "FA3 decode requires block_table (rectangular page_table)";
-      const int64_t batch_size = decode_attn.block_table.size(0);
+      int64_t batch_size = decode_attn.block_table.size(0);
 
       // seqused_k = per-seq kv length (NOT cumulative). attn_metadata
       // already keeps it under `kv_seq_lens`; if undefined fall back to
@@ -932,31 +1216,39 @@ void FlashInferAttentionImpl::decoder_forward(
       // page_table: native rectangular block_table built by the input builder
       // from allocated KV blocks. Unused slots are
       // -1; graph mode reuses persistent_block_tables_ updated each step.
-      const torch::Tensor page_table = decode_attn.block_table;
+      torch::Tensor page_table = decode_attn.block_table;
 
       // Use the exact host-side KV length for scheduler partitioning.
       const int32_t max_seqlen_k =
           static_cast<int32_t>(decode_attn.max_seq_len);
-      const int32_t max_seqlen_q =
+      int32_t max_seqlen_q =
           static_cast<int32_t>(std::max<int64_t>(decode_attn.max_query_len, 1));
       CHECK_GT(max_seqlen_k, 0)
           << "FA3 decode requires attn_metadata.max_seq_len > 0";
+      torch::Tensor cu_seqlens_q =
+          decode_attn.qo_indptr.has_value() && decode_attn.qo_indptr->defined()
+              ? *decode_attn.qo_indptr
+              : decode_attn.q_cu_seq_lens;
+      if (!attn_metadata.enable_cuda_graph && max_seqlen_q == 1 &&
+          batch_size > 1) {
+        pack_expanded_verify_rows(attn_metadata,
+                                  batch_size,
+                                  seqused_k,
+                                  page_table,
+                                  cu_seqlens_q,
+                                  max_seqlen_q);
+      }
 
       // Qwen hybrid explicitly scopes this cache to one model forward. Other
       // models retain per-layer generation so shared graph-capture metadata
       // cannot accidentally keep scheduler values from a previous step.
       torch::Tensor scheduler_metadata;
       if (fa3_metadata.share_fa3_scheduler_metadata &&
-          fa3_metadata.fa3_scheduler_metadata.defined()) {
-        CHECK_EQ(fa3_metadata.fa3_scheduler_metadata.numel(),
-                 fa3_scheduler_metadata_numel(batch_size))
-            << "FA3 scheduler metadata shape changed within one forward";
+          fa3_metadata.fa3_scheduler_metadata.defined() &&
+          fa3_metadata.fa3_scheduler_metadata.numel() ==
+              fa3_scheduler_metadata_numel(static_cast<int32_t>(batch_size))) {
         scheduler_metadata = fa3_metadata.fa3_scheduler_metadata;
       }
-      const torch::Tensor cu_seqlens_q =
-          decode_attn.qo_indptr.has_value() && decode_attn.qo_indptr->defined()
-              ? *decode_attn.qo_indptr
-              : decode_attn.q_cu_seq_lens;
       if (!scheduler_metadata.defined()) {
         scheduler_metadata = xllm::kernel::musa::fa3_decode_scheduler_metadata(
             query.device(),

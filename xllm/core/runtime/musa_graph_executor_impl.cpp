@@ -49,6 +49,7 @@ limitations under the License.
 #include "core/layers/common/linear.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_graph_policy.h"
 #include "core/layers/musa/deepseek_v4/deepseek_v4_graph_sequence.h"
+#include "core/layers/musa/flashinfer_attention.h"
 #include "core/layers/musa/flashinfer_planinfo.h"
 #include "core/layers/musa/pcp_context.h"
 #include "core/platform/cuda/device_capture_lock.h"
@@ -4245,6 +4246,17 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
 
   // Decode phase with full graph
   if (is_decode) {
+    // Expanded MTP verification is still marked decode, one row per token.
+    // Packing those rows into one causal FA3 changes the launch shape, so it
+    // stays eager instead of being captured as ordinary q_len=1 decode.
+    if (xllm::layer::musa_decode_batch_needs_packed_verify(params)) {
+      COUNTER_INC(num_model_execution_total_eager);
+      ModelInputParams eager_params = params;
+      eager_params.enable_graph = false;
+      eager_params.attn_metadata.reset();
+      return model_->forward(tokens, positions, kv_caches, eager_params);
+    }
+
     // Diagnostic control for DeepSeek-V4 DSpark compact verification. The
     // target q2 Graph path owns a different persistent DSA state carrier than
     // draft q1; keep eager target verification opt-in until that carrier is

@@ -25,7 +25,15 @@ limitations under the License.
 #include "layers/cuda/base_attention_impl.h"
 
 namespace xllm {
+
+struct ModelInputParams;
+
 namespace layer {
+
+// True when a decode batch is expanded MTP verification: consecutive rows
+// share one block table and their KV lengths increase by one. The MUSA FA3
+// path then issues one causal decode per sequence.
+bool musa_decode_batch_needs_packed_verify(const ModelInputParams& params);
 
 class FlashInferAttentionImpl final : public BaseAttentionImpl {
  public:
