@@ -9,6 +9,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #pragma once
 
 #include <glog/logging.h>
+#include <sys/mman.h>
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
 #include "core/util/env_var.h"
@@ -68,6 +69,12 @@ class DeepseekV41EngramEmbedding final {
     if (weight_.is_cpu()) {
       weight_ = weight_.contiguous();
       scales_ = scales_.contiguous();
+      static const bool hugepage =
+          util::get_bool_env("XLLM_DSV41_ENGRAM_MADV_HUGEPAGE", true);
+      if (hugepage) {
+        (void)::madvise(weight_.data_ptr(), weight_.nbytes(), MADV_HUGEPAGE);
+        (void)::madvise(scales_.data_ptr(), scales_.nbytes(), MADV_HUGEPAGE);
+      }
     }
   }
 

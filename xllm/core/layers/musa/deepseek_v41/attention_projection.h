@@ -231,11 +231,14 @@ class DeepseekV41AttentionProjection final {
         ? get_s(6).narrow(1, rank * (ob_cols / 32), ob_cols / 32).contiguous()
         : torch::Tensor{};
     o_b_tp8_bf16_ = dequant_block32(ob_w, ob_s);
-    // W10E_FREE_UNUSED_TP8_FP8_TARGET: free ~1.07 GiB dead VRAM when FP8 attention is OFF!
-    static const bool w10e_need_tp8_fp8 =
-        util::get_int_env("XLLM_DSV41_W6M_HW_FP8_ATTN", 0) > 0 ||
-        util::get_bool_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", false);
-    if (w10e_need_tp8_fp8 &&
+    // Wave 5B-4: only retain compact TP8 FP8 slices when a TP8 FP8 decode path
+    // is actually enabled (saves ~0.95 GB/rank VRAM when Wave 9P4 runs BF16).
+    const bool need_tp8_fp8_slices =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_FP8_GEMM", false) ||
+        util::get_bool_env("XLLM_DSV41_W6M_HW_FP8_ATTN", false) ||
+        util::get_bool_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", false) ||
+        util::get_bool_env("XLLM_DSV41_W9G_MUDNN_FP8_ATTN", false);
+    if (need_tp8_fp8_slices &&
         weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
         weights_[3].scalar_type() == torch::kFloat8_e4m3fn && get_s(3).defined() &&
         qb_w.scalar_type() == torch::kFloat8_e4m3fn && qb_s.defined() &&
