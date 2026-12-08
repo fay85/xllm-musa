@@ -7,6 +7,8 @@ include_directories(${CMAKE_CURRENT_LIST_DIR}/../cuda/moe)
 
 set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_api.h
+  dit_rope.h
+  dit_fp8.h
   skinny_gemm.cuh
   mrope.h
   musa_kernel_utils.h
@@ -36,6 +38,9 @@ set(_TORCH_MUSA_KERNEL_SRCS
   activation.cu
   custom_all_reduce_ops.cu
   rope.cu
+  dit_rope.cu
+  dit_fp8.cu
+  dit_fp8_gemm.cpp
   mrope.cu
   gdn_state_commit.cu
   gdn_int8_checkpoint.cu

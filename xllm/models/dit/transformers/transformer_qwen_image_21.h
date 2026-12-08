@@ -20,6 +20,9 @@ limitations under the License.
 #include <ATen/SDPBackend.h>
 #include <ATen/ops/_fused_sdp_choice.h>
 #include <ATen/ops/scaled_dot_product_attention.h>
+
+#include "core/kernels/musa/dit_rope.h"
+#include "models/dit/transformers/qwen_image_21_fp8.h"
 #endif
 #if defined(USE_NPU)
 #include <torch_npu/csrc/aten/CustomFunctions.h>
@@ -39,6 +42,7 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -277,7 +281,17 @@ inline torch::Tensor apply_rotary(const torch::Tensor& input,
 #endif
 }
 
-// Exact request-local prefix KV cache.
+// Exact prefix K/V for the current request. A decode graph can reuse the
+// storage after prefill has replaced it with the next request's values.
+inline void write_prefix_buffer(torch::Tensor& buffer,
+                                const torch::Tensor& values) {
+  if (!buffer.defined()) {
+    buffer = values.clone(torch::MemoryFormat::Contiguous);
+    return;
+  }
+  CHECK(buffer.sizes() == values.sizes());
+  buffer.copy_(values);
+}
 
 struct PrefixLayerKV {
   // Owned, contiguous [B,H,prefix,D]. Never views into full-sequence storage.
@@ -285,9 +299,8 @@ struct PrefixLayerKV {
   torch::Tensor value;
 };
 
-// One instance per request AND CFG branch. The caller must not modify the
-// prompt, condition latents or model weights within its lifetime. This is not
-// a shared cache or an approximate residual/activation cache.
+// One cache per CFG branch. Each request binds its own prompt and condition
+// latents and publishes new K/V after its first step.
 class PrefixKVCache final {
  public:
   explicit PrefixKVCache(int64_t num_layers) {
@@ -304,6 +317,12 @@ class PrefixKVCache final {
   PrefixLayerKV& layer(int64_t index) { return layers_.at(index); }
   const PrefixLayerKV& layer(int64_t index) const { return layers_.at(index); }
   const SequenceLayout& decode_layout() const { return decode_layout_; }
+
+  void reset_request() {
+    source_identity_ = torch::Tensor{};
+    prompt_identity_ = torch::Tensor{};
+    ready_ = false;
+  }
 
   // Bind once to the stable branch inputs. Reject accidental reuse with a
   // different branch/layout rather than serving from stale K/V.
@@ -325,18 +344,23 @@ class PrefixKVCache final {
     decode_layout_.prefix_tokens = 0;
     decode_layout_.attention_query_offset = layout.prefix_tokens;
     decode_layout_.has_padding = layout.has_padding;
-    decode_layout_.target_mask =
-        layout.target_mask.slice(0, layout.prefix_tokens).clone();
-    decode_layout_.rope_cos =
-        layout.rope_cos.slice(0, layout.prefix_tokens).clone();
-    decode_layout_.rope_sin =
-        layout.rope_sin.slice(0, layout.prefix_tokens).clone();
-    prepare_interleaved_rope_cache(decode_layout_);
-    // Target queries may attend to every valid prefix and target key. For an
-    // unpadded sequence this is full rectangular attention, requiring no mask.
+    write_prefix_buffer(decode_layout_.target_mask,
+                        layout.target_mask.slice(0, layout.prefix_tokens));
+    write_prefix_buffer(decode_layout_.rope_cos,
+                        layout.rope_cos.slice(0, layout.prefix_tokens));
+    write_prefix_buffer(decode_layout_.rope_sin,
+                        layout.rope_sin.slice(0, layout.prefix_tokens));
+    write_prefix_buffer(
+        decode_layout_.rope_cos_interleaved,
+        layout.rope_cos_interleaved.slice(1, layout.prefix_tokens));
+    write_prefix_buffer(
+        decode_layout_.rope_sin_interleaved,
+        layout.rope_sin_interleaved.slice(1, layout.prefix_tokens));
+    // Target queries may attend to all valid prefix and target keys.
     if (layout.has_padding) {
-      decode_layout_.allowed_attention =
-          layout.allowed_attention.slice(2, layout.prefix_tokens).clone();
+      write_prefix_buffer(
+          decode_layout_.allowed_attention,
+          layout.allowed_attention.slice(2, layout.prefix_tokens));
     }
   }
 
@@ -840,9 +864,11 @@ class TimeProjectionImpl final : public torch::nn::Module {
   TimeProjectionImpl(int64_t dim, const torch::TensorOptions& options) {
     embedder_ =
         register_module("timestep_embedder", TimestepEmbedder(dim, options));
-    // CPU FP32 matches the reference table; this is not a checkpoint parameter.
+    // Build the FP32 table on CPU to match the reference, then keep it on
+    // the model device so the timestep projection can be graph-captured.
     frequencies_ = torch::exp(-std::log(10000.0) *
-                              torch::arange(128, torch::kFloat32) / 128);
+                              torch::arange(128, torch::kFloat32) / 128)
+                       .to(options.device());
   }
   torch::Tensor forward(const torch::Tensor& timestep,
                         const torch::Tensor& hidden) {
@@ -973,7 +999,13 @@ class AttentionImpl final : public torch::nn::Module {
                 double eps,
                 ProcessGroup* process_group,
                 const torch::TensorOptions& options)
-      : heads_(heads), head_dim_(head_dim) {
+      : heads_(heads),
+        head_dim_(head_dim)
+#if defined(USE_MUSA)
+        ,
+        device_(options.device())
+#endif
+  {
     const int64_t dim = heads * head_dim;
     qkv_ = register_module("to_qkv",
                            layer::ColumnParallelLinear(dim,
@@ -996,20 +1028,40 @@ class AttentionImpl final : public torch::nn::Module {
                         const UlyssesContext* sp = nullptr) {
     const std::vector<int64_t> shape{
         input.size(0), input.size(1), heads_, head_dim_};
-    auto qkv = qkv_->forward(input).chunk(/*chunks=*/3, /*dim=*/-1);
+    torch::Tensor projected;
+#if defined(USE_MUSA)
+    if (qkv_fp8_) {
+      projected = qkv_fp8_->forward(input);
+    } else
+#endif
+    {
+      projected = qkv_->forward(input);
+    }
+    auto qkv = projected.chunk(/*chunks=*/3, /*dim=*/-1);
     auto q = qkv[0].reshape(shape);
     auto k = qkv[1].reshape(shape);
     auto v = qkv[2].reshape(shape);
     // diffusers aligns normalized Q/K with V's dtype before applying RoPE.
     q = norm_q_->forward(q).to(v.scalar_type());
     k = norm_k_->forward(k).to(v.scalar_type());
-    q = apply_rotary(q, layout).transpose(1, 2);
-    k = apply_rotary(k, layout).transpose(1, 2);
+#if defined(USE_MUSA)
+    if (q.device().type() == torch::kPrivateUse1 &&
+        q.scalar_type() == torch::kBFloat16 && q.size(0) == 1 &&
+        q.size(-1) == 128) {
+      std::tie(q, k) = kernel::musa::dit_interleaved_rope_bf16(
+          q, k, layout.rope_cos, layout.rope_sin);
+    } else
+#endif
+    {
+      q = apply_rotary(q, layout);
+      k = apply_rotary(k, layout);
+    }
+    q = q.transpose(1, 2);
+    k = k.transpose(1, 2);
     v = v.transpose(1, 2);
     if (!decode && cache != nullptr) {
-      CHECK(!cache->key.defined() && !cache->value.defined());
-      cache->key = k.slice(2, 0, layout.prefix_tokens).clone().contiguous();
-      cache->value = v.slice(2, 0, layout.prefix_tokens).clone().contiguous();
+      write_prefix_buffer(cache->key, k.slice(2, 0, layout.prefix_tokens));
+      write_prefix_buffer(cache->value, v.slice(2, 0, layout.prefix_tokens));
     }
     torch::Tensor result;
     if (sp != nullptr) {
@@ -1062,24 +1114,66 @@ class AttentionImpl final : public torch::nn::Module {
       result = transformer_attention(
           q, k, v, layout.allowed_attention, layout.attention_query_offset);
     }
-    return output_->forward(result.transpose(1, 2).reshape(input.sizes()));
+    auto flattened = result.transpose(1, 2).reshape(input.sizes());
+#if defined(USE_MUSA)
+    if (output_fp8_) {
+      return output_fp8_->forward(flattened);
+    }
+#endif
+    return output_->forward(flattened);
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    qkv_->load_state_dict(state_dict, {"to_q.", "to_k.", "to_v."});
+#if defined(USE_MUSA)
+    if (state_dict.has("to_q._weight_qdata")) {
+      unregister_module("to_qkv");
+      qkv_ = nullptr;
+      qkv_fp8_ = register_module(
+          "to_qkv",
+          RowwiseFp8Projection(state_dict,
+                               std::initializer_list<std::string_view>{
+                                   "to_q.", "to_k.", "to_v."},
+                               device_));
+    } else
+#endif
+    {
+      qkv_->load_state_dict(state_dict, {"to_q.", "to_k.", "to_v."});
+    }
     norm_q_->load_state_dict(state_dict.get_dict_with_prefix("norm_q."));
     norm_k_->load_state_dict(state_dict.get_dict_with_prefix("norm_k."));
-    output_->at<layer::AddMatmulImpl>(0).load_state_dict(
-        state_dict.get_dict_with_prefix("to_out.0."));
+#if defined(USE_MUSA)
+    if (state_dict.has("to_out.0._weight_qdata")) {
+      unregister_module("to_out");
+      output_ = nullptr;
+      output_fp8_ = register_module(
+          "to_out",
+          RowwiseFp8Projection(
+              state_dict,
+              std::initializer_list<std::string_view>{"to_out.0."},
+              device_));
+    } else
+#endif
+    {
+      output_->at<layer::AddMatmulImpl>(0).load_state_dict(
+          state_dict.get_dict_with_prefix("to_out.0."));
+    }
   }
 
   void verify_loaded_weights(const std::string& prefix) const {
-    CHECK(qkv_->is_weight_loaded())
-        << "weight is not loaded for " << prefix + "to_qkv.weight";
+#if defined(USE_MUSA)
+    CHECK(qkv_ || qkv_fp8_);
+    CHECK(output_ || output_fp8_);
+#endif
+    if (qkv_) {
+      CHECK(qkv_->is_weight_loaded())
+          << "weight is not loaded for " << prefix + "to_qkv.weight";
+    }
     norm_q_->verify_loaded_weights(prefix + "norm_q.");
     norm_k_->verify_loaded_weights(prefix + "norm_k.");
-    output_->at<layer::AddMatmulImpl>(0).verify_loaded_weights(prefix +
-                                                               "to_out.0.");
+    if (output_) {
+      output_->at<layer::AddMatmulImpl>(0).verify_loaded_weights(prefix +
+                                                                 "to_out.0.");
+    }
   }
 
  private:
@@ -1087,6 +1181,10 @@ class AttentionImpl final : public torch::nn::Module {
   layer::ColumnParallelLinear qkv_{nullptr};
   RmsNorm norm_q_{nullptr}, norm_k_{nullptr};
   torch::nn::Sequential output_{nullptr};
+#if defined(USE_MUSA)
+  torch::Device device_;
+  RowwiseFp8Projection qkv_fp8_{nullptr}, output_fp8_{nullptr};
+#endif
 };
 TORCH_MODULE(Attention);
 
@@ -1095,7 +1193,11 @@ class SwiGluImpl final : public torch::nn::Module {
   SwiGluImpl(int64_t dim,
              int64_t hidden,
              ProcessGroup* process_group,
-             const torch::TensorOptions& options) {
+             const torch::TensorOptions& options)
+#if defined(USE_MUSA)
+      : device_(options.device())
+#endif
+  {
     // npu_swiglu applies SiLU to the first half: [gate_layer, proj].
     gate_up_ =
         register_module("gate_up",
@@ -1110,7 +1212,20 @@ class SwiGluImpl final : public torch::nn::Module {
         "out", layer::AddMatmul(hidden, dim, /*with_bias=*/false, options));
   }
   torch::Tensor forward(const torch::Tensor& input) {
-    auto projected = gate_up_->forward(input);
+    torch::Tensor projected;
+#if defined(USE_MUSA)
+    if (gate_up_fp8_) {
+      projected = gate_up_fp8_->forward(input);
+    } else
+#endif
+    {
+      projected = gate_up_->forward(input);
+    }
+#if defined(USE_MUSA)
+    if (output_fp8_) {
+      return output_fp8_->forward(projected, /*swiglu=*/true);
+    }
+#endif
 #if defined(USE_NPU)
     return output_->forward(
         kernel::npu::active(projected, /*act_mode=*/"swiglu"));
@@ -1121,19 +1236,58 @@ class SwiGluImpl final : public torch::nn::Module {
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    gate_up_->load_state_dict(state_dict, {"gate_layer.", "proj."});
-    output_->load_state_dict(state_dict.get_dict_with_prefix("out."));
+#if defined(USE_MUSA)
+    if (state_dict.has("gate_layer._weight_qdata")) {
+      unregister_module("gate_up");
+      gate_up_ = nullptr;
+      gate_up_fp8_ = register_module(
+          "gate_up",
+          RowwiseFp8Projection(
+              state_dict,
+              std::initializer_list<std::string_view>{"gate_layer.", "proj."},
+              device_));
+    } else
+#endif
+    {
+      gate_up_->load_state_dict(state_dict, {"gate_layer.", "proj."});
+    }
+#if defined(USE_MUSA)
+    if (state_dict.has("out._weight_qdata")) {
+      unregister_module("out");
+      output_ = nullptr;
+      output_fp8_ = register_module(
+          "out",
+          RowwiseFp8Projection(state_dict,
+                               std::initializer_list<std::string_view>{"out."},
+                               device_));
+    } else
+#endif
+    {
+      output_->load_state_dict(state_dict.get_dict_with_prefix("out."));
+    }
   }
 
   void verify_loaded_weights(const std::string& prefix) const {
-    CHECK(gate_up_->is_weight_loaded())
-        << "weight is not loaded for " << prefix + "gate_up.weight";
-    output_->verify_loaded_weights(prefix + "out.");
+#if defined(USE_MUSA)
+    CHECK(gate_up_ || gate_up_fp8_);
+    CHECK(output_ || output_fp8_);
+#endif
+    if (gate_up_) {
+      CHECK(gate_up_->is_weight_loaded())
+          << "weight is not loaded for " << prefix + "gate_up.weight";
+    }
+    if (output_) {
+      output_->verify_loaded_weights(prefix + "out.");
+    }
   }
 
  private:
   layer::ColumnParallelLinear gate_up_{nullptr};
   layer::AddMatmul output_{nullptr};
+#if defined(USE_MUSA)
+  torch::Device device_;
+  RowwiseFp8Projection gate_up_fp8_{nullptr}, output_fp8_{nullptr};
+#endif
 };
 TORCH_MODULE(SwiGlu);
 

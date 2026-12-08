@@ -142,6 +142,43 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
   return output;
 }
 
+bool DiTEngine::start_profile() {
+  if (set_profiling(true)) {
+    return true;
+  }
+  if (!worker_clients_.empty()) {
+    set_profiling(false);
+  }
+  return false;
+}
+
+bool DiTEngine::stop_profile() { return set_profiling(false); }
+
+bool DiTEngine::set_profiling(bool enabled) {
+  if (worker_clients_.empty()) {
+    LOG(ERROR) << "No DiT workers are available for profiling.";
+    return false;
+  }
+
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_.size());
+  for (auto& worker : worker_clients_) {
+    futures.push_back(enabled ? worker->start_profile_async()
+                              : worker->stop_profile_async());
+  }
+
+  auto results = folly::collectAll(futures).get();
+  bool success = true;
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (!results[i].hasValue() || !results[i].value()) {
+      LOG(ERROR) << (enabled ? "Start" : "Stop")
+                 << " profile failed on DiT worker " << i;
+      success = false;
+    }
+  }
+  return success;
+}
+
 std::vector<int64_t> DiTEngine::get_active_activation_memory() const {
   // call worker to get active activation memory
   std::vector<folly::SemiFuture<int64_t>> futures;

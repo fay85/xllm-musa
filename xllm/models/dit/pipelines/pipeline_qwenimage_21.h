@@ -23,12 +23,17 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "core/framework/config/dit_config.h"
+#if defined(USE_MUSA)
+#include "core/framework/config/execution_config.h"
+#include "models/dit/pipelines/qwen_image_21_graph.h"
+#endif
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -761,18 +766,6 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         cache_enabled = std::get<bool>(flag->second);
       }
     }
-    std::unique_ptr<qwen_image_21::PrefixKVCache> positive_cache;
-    std::unique_ptr<qwen_image_21::PrefixKVCache> negative_cache;
-    if (cache_enabled) {
-      if (plan.positive()) {
-        positive_cache = std::make_unique<qwen_image_21::PrefixKVCache>(
-            transformer_->config().num_layers);
-      }
-      if (plan.negative()) {
-        negative_cache = std::make_unique<qwen_image_21::PrefixKVCache>(
-            transformer_->config().num_layers);
-      }
-    }
     std::unique_ptr<qwen_image_21::RequestTaylorSeer> positive_ts, negative_ts;
     if (use_taylorseer_) {
       if (plan.positive()) {
@@ -800,6 +793,51 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       CHECK(negative.embeddings.defined());
       negative_layout = transformer_->prepare_layout(
           negative.image_mask, negative.valid_mask, shapes, options_.device());
+    }
+    std::unique_ptr<qwen_image_21::PrefixKVCache> local_positive_cache;
+    std::unique_ptr<qwen_image_21::PrefixKVCache> local_negative_cache;
+    qwen_image_21::PrefixKVCache* positive_cache = nullptr;
+    qwen_image_21::PrefixKVCache* negative_cache = nullptr;
+    const auto& transformer_config = transformer_->config();
+#if defined(USE_MUSA)
+    std::unique_lock<std::mutex> decode_graph_lock;
+    qwen_image_21::DecodeGraph* decode_graph = nullptr;
+    if (ExecutionConfig::get_instance().enable_graph() && cache_enabled &&
+        !use_taylorseer_ && cfg_size_ == 1 && sp_size_ == 1 && vae_size_ == 1 &&
+        params.num_inference_steps > 2) {
+      const qwen_image_21::DecodeGraphKey key{
+          target_tokens,
+          positive_layout.prefix_tokens,
+          negative_layout.prefix_tokens,
+          positive_layout.has_padding,
+          negative_layout.has_padding,
+          use_cfg ? params.true_cfg_scale : 1.0f};
+      const int64_t prefix_bytes =
+          (key.positive_prefix + key.negative_prefix) *
+          transformer_config.num_layers * transformer_config.num_heads *
+          transformer_config.head_dim * 2 *
+          torch::elementSize(c10::typeMetaToScalarType(options_.dtype()));
+      decode_graph_lock = std::unique_lock(decode_graph_mutex_);
+      decode_graph =
+          decode_graphs_.get(key, transformer_config.num_layers, prefix_bytes);
+      if (decode_graph != nullptr) {
+        decode_graph->reset_request();
+        positive_cache = &decode_graph->positive();
+        negative_cache = decode_graph->negative();
+      } else {
+        decode_graph_lock.unlock();
+      }
+    }
+#endif
+    if (cache_enabled && plan.positive() && positive_cache == nullptr) {
+      local_positive_cache = std::make_unique<qwen_image_21::PrefixKVCache>(
+          transformer_config.num_layers);
+      positive_cache = local_positive_cache.get();
+    }
+    if (cache_enabled && plan.negative() && negative_cache == nullptr) {
+      local_negative_cache = std::make_unique<qwen_image_21::PrefixKVCache>(
+          transformer_config.num_layers);
+      negative_cache = local_negative_cache.get();
     }
     std::unique_ptr<qwen_image_21::UlyssesContext> positive_sp, negative_sp;
     if (sp_size_ > 1) {
@@ -839,39 +877,65 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         params.num_inference_steps, options_.device(), sigmas, mu);
     scheduler->set_begin_index(0);
     const auto& timesteps = scheduler->timesteps();
-    for (int64_t i = 0; i < timesteps.size(0); ++i) {
+    auto predict_noise = [&](const torch::Tensor& sample,
+                             const torch::Tensor& raw_timestep,
+                             int64_t i) {
       const auto* local_cache =
-          plan.positive() ? positive_cache.get() : negative_cache.get();
+          plan.positive() ? positive_cache : negative_cache;
       const bool decode = local_cache != nullptr && local_cache->ready();
       auto model_input = !decode && conditions.defined()
-                             ? torch::cat({conditions, latents}, 1)
-                             : latents;
-      auto timestep = timesteps[i].expand({1}).to(options_) / 1000.0;
+                             ? torch::cat({conditions, sample}, 1)
+                             : sample;
+      auto timestep = raw_timestep.expand({1}).to(options_) / 1000.0;
       auto forward_branch = [&](bool is_positive) {
         return transformer_->forward(
             model_input,
             (is_positive ? positive : negative).embeddings,
             timestep,
             is_positive ? positive_layout : negative_layout,
-            is_positive ? positive_cache.get() : negative_cache.get(),
+            is_positive ? positive_cache : negative_cache,
             is_positive ? positive_sp.get() : negative_sp.get(),
             is_positive ? positive_ts.get() : negative_ts.get(),
             i + 1);
       };
-      torch::Tensor noise;
       if (use_cfg) {
         auto [positive_noise, negative_noise] = exec_with_cfg(forward_branch);
-        noise = qwen_image_21::combine_cfg_noise(
+        // The 2.1 reference disables CFG norm renormalization.
+        return qwen_image_21::combine_cfg_noise(
             positive_noise, negative_noise, params.true_cfg_scale);
-      } else {
-        // Every rank still runs the positive branch for cross-CFG VAE groups.
-        noise = forward_branch(/*is_positive=*/true);
       }
-      // The 2.1 reference explicitly disables CFG norm renormalization.
-      latents = scheduler->step(noise, timesteps[i], latents).to(options_);
+      // Every rank still runs the positive branch for cross-CFG VAE groups.
+      return forward_branch(/*is_positive=*/true);
+    };
+    auto eager_step = [&](const torch::Tensor& sample, int64_t i) {
+      auto noise = predict_noise(sample, timesteps[i], i);
+      return scheduler->step(noise, timesteps[i], sample).to(options_);
+    };
+    latents = eager_step(latents, /*i=*/0);
+#if defined(USE_MUSA)
+    if (decode_graph != nullptr) {
+      auto decode_step = [&](const torch::Tensor& sample,
+                             const torch::Tensor& timestep,
+                             const torch::Tensor& delta_sigma) {
+        auto noise = predict_noise(sample, timestep, /*i=*/0);
+        return FlowMatchEulerDiscreteSchedulerImpl::euler_update(
+                   sample, noise, delta_sigma)
+            .to(noise.dtype())
+            .to(options_);
+      };
+      latents = decode_graph->run(
+          latents, timesteps, scheduler->sigmas(), eager_step, decode_step);
+      decode_graph->reset_request();
+      decode_graph_lock.unlock();
+    } else
+#endif
+    {
+      for (int64_t i = 1; i < timesteps.size(0); ++i) {
+        latents = eager_step(latents, i);
+      }
     }
-    // Do not retain several GiB of K/V during FP32 VAE decoding, and never
-    // persist it on the shared model between requests.
+    // Release eager prefix storage before FP32 VAE decoding. Graph entries
+    // keep their fixed buffers, and each prefill overwrites them before replay.
     auto report_taylorseer = [&](const char* branch, const auto& state) {
       if (state) {
         LOG(INFO) << "QwenImage21 TaylorSeer branch=" << branch
@@ -888,8 +952,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     report_taylorseer("negative", negative_ts);
     positive_ts.reset();
     negative_ts.reset();
-    positive_cache.reset();
-    negative_cache.reset();
+    local_positive_cache.reset();
+    local_negative_cache.reset();
     return finish_vae_output(latents, height, width);
   }
 
@@ -1159,6 +1223,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     return qwen_image_21::pack_latents(noise).to(options_);
   }
 
+#if defined(USE_MUSA)
+  std::mutex decode_graph_mutex_;
+  qwen_image_21::DecodeGraphCache decode_graphs_;
+#endif
   int32_t vae_size_ = 1;
   int32_t sp_size_ = 1;
   int32_t sp_rank_ = 0;

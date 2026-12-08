@@ -260,7 +260,7 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
         noise = torch::randn_like(sample_float);
         prev_sample = (1.0f - next_sigma) * x0 + next_sigma * noise;
       } else {
-        prev_sample = sample_float + dt * model_output;
+        prev_sample = euler_update(sample_float, model_output, dt);
       }
     } else {
       int sigma_idx = step_index_.value();
@@ -273,7 +273,7 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
         noise = torch::randn_like(sample_float);
         prev_sample = (1.0f - sigma_next) * x0 + sigma_next * noise;
       } else {
-        prev_sample = sample_float + dt * model_output;
+        prev_sample = euler_update(sample_float, model_output, dt);
       }
     }
     step_index_ = step_index_.value() + 1;
@@ -281,6 +281,14 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
       prev_sample = prev_sample.to(model_output.dtype());
     }
     return prev_sample;
+  }
+
+  // Stateless deterministic update for graph replay. The caller supplies the
+  // delta for the current step and applies the scheduler's output cast.
+  static torch::Tensor euler_update(const torch::Tensor& sample,
+                                    const torch::Tensor& model_output,
+                                    const torch::Tensor& delta_sigma) {
+    return sample.to(torch::kFloat32) + delta_sigma * model_output;
   }
 
   std::optional<int> step_index() const { return step_index_; }

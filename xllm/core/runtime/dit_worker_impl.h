@@ -65,6 +65,9 @@ class DiTWorkerImpl : public WorkerImpl {
 
   int64_t get_active_activation_memory();
 
+ protected:
+  ThreadPool& profile_threadpool() override { return threadpool_; }
+
  private:
   std::unique_ptr<DiTModel> dit_model_;
 

@@ -2020,7 +2020,7 @@ bool WorkerImpl::start_profile() {
   const int32_t rank_start = parallel_args_.rank();
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule(
+  profile_threadpool().schedule(
       [profile_dir_start, rank_start, promise = std::move(promise)]() mutable {
         promise.setValue(
             NpuProfiler::get_instance().start(profile_dir_start, rank_start));
@@ -2032,7 +2032,7 @@ bool WorkerImpl::start_profile() {
   // forward pass rather than on the RPC handler thread.
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule([promise = std::move(promise)]() mutable {
+  profile_threadpool().schedule([promise = std::move(promise)]() mutable {
     promise.setValue(TorchProfiler::get_instance().start());
   });
   return std::move(future).get();
@@ -2059,7 +2059,7 @@ bool WorkerImpl::stop_profile() {
   }
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule([promise = std::move(promise)]() mutable {
+  profile_threadpool().schedule([promise = std::move(promise)]() mutable {
     promise.setValue(NpuProfiler::get_instance().stop());
   });
   return std::move(future).get();
@@ -2068,7 +2068,7 @@ bool WorkerImpl::stop_profile() {
   const int32_t rank = parallel_args_.rank();
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule(
+  profile_threadpool().schedule(
       [profile_dir, rank, promise = std::move(promise)]() mutable {
         promise.setValue(TorchProfiler::get_instance().stop(profile_dir, rank));
       });

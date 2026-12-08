@@ -42,6 +42,8 @@ class DiTEngine : public Engine {
   const runtime::Options& options() const { return options_; }
 
   bool init();
+  bool start_profile() override;
+  bool stop_profile() override;
 
   // return the active activation memory
   std::vector<int64_t> get_active_activation_memory() const;
@@ -78,6 +80,7 @@ class DiTEngine : public Engine {
   void setup_workers(const runtime::Options& options);
   // init models
   bool init_model();
+  bool set_profiling(bool enabled);
   // options
   runtime::Options options_;
   // num of worker_clients

@@ -437,6 +437,8 @@ class WorkerImpl {
   // consecutive step tasks on compute_stream_ without an extra cross-stream
   // barrier. Raising num_threads above 1 would re-introduce the cross-thread
   // race fixed in commit 6e350f8f and silently break linear-state correctness.
+  virtual ThreadPool& profile_threadpool() { return threadpool_; }
+
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"WorkerImpl.schedule"};

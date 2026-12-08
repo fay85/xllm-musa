@@ -63,6 +63,7 @@ std::unique_ptr<StateDict> load_qwen_image_21_fp8_weights(
   std::unordered_map<std::string, torch::Tensor> tensors;
   tensors.reserve(source->size());
   size_t normalized_weights = 0;
+  size_t native_weights = 0;
   for (const auto& [name, tensor] : *source) {
     if (std::string_view(name).ends_with(kFp8ScaleSuffix)) {
       const std::string stem =
@@ -83,6 +84,22 @@ std::unique_ptr<StateDict> load_qwen_image_21_fp8_weights(
           << "Invalid Qwen-Image 2.1 per-row FP8 weight " << name;
       CHECK(!source->has(stem + ".weight"))
           << "Duplicate Qwen-Image 2.1 weight " << stem;
+#if defined(USE_MUSA)
+      // Keep the original row-scaled weights for the DiT's large projections.
+      if (std::string_view(stem).starts_with("transformer_blocks.") &&
+          (std::string_view(stem).ends_with(".attn.to_q") ||
+           std::string_view(stem).ends_with(".attn.to_k") ||
+           std::string_view(stem).ends_with(".attn.to_v") ||
+           std::string_view(stem).ends_with(".attn.to_out.0") ||
+           std::string_view(stem).ends_with(".img_mlp.gate_layer") ||
+           std::string_view(stem).ends_with(".img_mlp.proj") ||
+           std::string_view(stem).ends_with(".img_mlp.out"))) {
+        tensors.emplace(name, tensor);
+        tensors.emplace(stem + std::string(kFp8ScaleSuffix), scale);
+        ++native_weights;
+        continue;
+      }
+#endif
       auto weight = tensor.to(torch::kFloat32);
       weight.mul_(scale);
       tensors.emplace(stem + ".weight", weight.to(torch::kBFloat16));
@@ -96,11 +113,12 @@ std::unique_ptr<StateDict> load_qwen_image_21_fp8_weights(
       tensors.emplace(name, tensor);
     }
   }
-  CHECK_GT(normalized_weights, 0)
+  CHECK_GT(normalized_weights + native_weights, 0)
       << "Expected FP8 weights in Qwen-Image 2.1 " << component_name;
   LOG(INFO) << "Decoded Qwen-Image 2.1 " << component_name
             << " FP8 weights: " << normalized_weights
-            << " tensors expanded to BF16 for execution";
+            << " tensors expanded to BF16, " << native_weights
+            << " projections retained in FP8";
   return std::make_unique<QwenImage21Fp8StateDict>(std::move(tensors),
                                                    std::move(source));
 }
