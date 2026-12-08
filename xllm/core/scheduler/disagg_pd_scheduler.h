@@ -18,8 +18,10 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <brpc/channel.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -328,10 +330,14 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>& queues) override;
 
-  // use threadpool to handle prefill-completed request
-  ThreadPool prefill_threadpool_{/*num_threads=*/1,
-                                 /*cpu_binding=*/false,
-                                 /*pool_name=*/"DisaggPDScheduler.prefill"};
+  // use threadpool to handle prefill-completed request (XLLM_PD_PREFILL_HANDOFF_THREADS)
+  ThreadPool prefill_threadpool_{
+      /*num_threads=*/static_cast<size_t>(
+          std::getenv("XLLM_PD_PREFILL_HANDOFF_THREADS") != nullptr
+              ? std::max(1, std::atoi(std::getenv("XLLM_PD_PREFILL_HANDOFF_THREADS")))
+              : 1),
+      /*cpu_binding=*/false,
+      /*pool_name=*/"DisaggPDScheduler.prefill"};
 
   // Release retries must not delay FirstGeneration or local KV reclamation.
   ThreadPool reservation_release_threadpool_{

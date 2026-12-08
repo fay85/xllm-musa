@@ -236,7 +236,11 @@ class Sequence final {
     if (max_spec <= 0 || out_toks == nullptr) return 0;
     for (int32_t j = 0; j < max_spec; ++j) out_toks[j] = -1;
     const size_t n = num_valid_tokens();
-    const int32_t eff_min = std::max<int32_t>(3, min_match);
+    static const bool w10_allow_2g = []() {
+      const char* e = std::getenv("XLLM_DSV41_W10_ALLOW_2GRAM");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    const int32_t eff_min = std::max<int32_t>(w10_allow_2g ? 2 : 3, min_match);
     if (n < static_cast<size_t>(eff_min) + 2) return 0;
     const int32_t* t = tokens_.data();
     if (!local_suffix_holder_.ptr) {

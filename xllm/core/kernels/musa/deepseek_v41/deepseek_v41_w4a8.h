@@ -82,6 +82,20 @@ deepseek_v41_w4a8_swiglu_quant_prefill_parallel(const torch::Tensor& gate_up,
                                                 double limit,
                                                 double static_scale);
 
+// Wave 9Z-1: Zero-Sync Ragged Decode W4A8 returning [1, total, H] + flat route_rows + zero_ids + first_exp=0
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
+deepseek_v41_w4a8_forward_raw_ragged_decode(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first_expert,
+    double input_scale,
+    double activation_scale,
+    double limit);
+
 torch::Tensor deepseek_v41_w4a8_combine(const torch::Tensor& expert_output,
                                         const torch::Tensor& expert_ids,
                                         const torch::Tensor& route_rows,
@@ -129,7 +143,20 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& weight_scale,
                                              const torch::Tensor& labels,
                                              const std::string& directory,
-                                             int64_t alignment);
+                                             int64_t alignment,
+                                             const torch::Tensor& live_m = torch::Tensor());
+
+// Wave 9S-1 + 9W: Fused ragged W4A8 gate_up + BF16-exact SwiGLU + HW FP8 quant (optional zero-sync live_m!).
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& labels,
+    double limit,
+    double down_input_scale,
+    int64_t alignment,
+    const torch::Tensor& live_m = torch::Tensor());
 
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
                                            double input_scale);

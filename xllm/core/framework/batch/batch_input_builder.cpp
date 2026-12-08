@@ -1089,8 +1089,10 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
           return (e && e[0]) ? std::max(1, std::atoi(e)) : 5;
         }();
         static const int32_t w8m_min_m = []() {
+          const char* a2 = std::getenv("XLLM_DSV41_W10_ALLOW_2GRAM");
+          const int32_t floor_m = (a2 && a2[0] == '1' && a2[1] == '\0') ? 2 : 3;
           const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_MIN_MATCH");
-          return (e && e[0]) ? std::max(3, std::atoi(e)) : 3;
+          return (e && e[0]) ? std::max(floor_m, std::atoi(e)) : 3;
         }();
         int32_t buf[16];
         const int32_t k_clamped = std::min<int32_t>(16, w8m_k);

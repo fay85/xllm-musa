@@ -175,6 +175,22 @@ class DeepseekV41W4A8Experts final {
       return {down, d_rr, mapped_ids, int64_t{0}};
     }
     auto ids_c = ids.contiguous();
+    static const bool w9z_dec_rag =
+        util::get_bool_env("XLLM_DSV41_W9Z_DECODE_RAGGED_W4A8", false);
+    static const int64_t w9z_dec_rag_min_m =
+        util::get_int_env("XLLM_DSV41_W9Z_DECODE_RAGGED_MIN_M", 1);
+    static const int64_t w9z_dec_rag_max_m =
+        util::get_int_env("XLLM_DSV41_W9Z_DECODE_RAGGED_MAX_M", 96);
+    if (w9z_dec_rag && blk8_interleaved_ &&
+        gate_up_.size(0) == 48 &&
+        gate_up_input_scale_ > 0.0 && down_input_scale_ > 0.0 &&
+        input.scalar_type() == torch::kBFloat16 &&
+        input.size(0) >= w9z_dec_rag_min_m && input.size(0) <= w9z_dec_rag_max_m) {
+      return kernel::musa::deepseek_v41_w4a8_forward_raw_ragged_decode(
+          input.contiguous(), ids_c,
+          gate_up_, gate_up_scale_, down_, down_scale_,
+          first_expert_, gate_up_input_scale_, down_input_scale_, limit_);
+    }
     auto [d_in, d_scale, d_counts, d_rr] =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
                                                  ids_c,

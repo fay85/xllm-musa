@@ -254,6 +254,25 @@ void all_gather(int64_t handle,
       stream, collective_input, output.data_ptr(), input_bytes);
 }
 
+bool all_gather_topk_u16(int64_t handle,
+                         torch::Tensor& input,
+                         torch::Tensor& output,
+                         int64_t registered_buffer,
+                         int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const auto stream = c10::musa::getCurrentMUSAStream();
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  if (buffer == nullptr || input.scalar_type() != torch::kInt32 ||
+      output.scalar_type() != torch::kInt32 || !input.is_contiguous() ||
+      !output.is_contiguous()) {
+    return false;
+  }
+  return collective->allgather_topk_u16_fused_1barrier(
+      stream, input.data_ptr(), output.data_ptr(), buffer,
+      static_cast<size_t>(registered_buffer_size),
+      static_cast<size_t>(input.numel()));
+}
+
 void reduce_scatter(int64_t handle,
                     torch::Tensor& input,
                     torch::Tensor& output,
@@ -685,6 +704,7 @@ TORCH_LIBRARY(_C_custom_ar, m) {
       "Tensor residual, Tensor h_post, Tensor h_comb, Tensor h_pre, Tensor norm_w, "
       "float eps, Tensor! res1_out, Tensor! norm_out, int reg_buffer, int reg_buffer_sz_bytes) -> ()");
   m.def("pair_all_reduce_add(int fa, Tensor input, Tensor residual, Tensor opt_bias, Tensor! out, int reg_buffer, int reg_buffer_sz_bytes) -> ()");
+  m.def("all_gather_topk_u16(int fa, Tensor inp, Tensor! out, int reg_buffer, int reg_buffer_sz_bytes) -> bool");
   m.def("dispose(int fa) -> ()");
   m.def("meta_size() -> int");
   m.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
@@ -701,6 +721,7 @@ TORCH_LIBRARY_IMPL(_C_custom_ar, PrivateUse1, m) {
   m.impl("init_custom_ar", init_custom_ar);
   m.impl("all_reduce", all_reduce);
   m.impl("all_gather", all_gather);
+  m.impl("all_gather_topk_u16", all_gather_topk_u16);
   m.impl("reduce_scatter", reduce_scatter);
   m.impl("all_reduce_mhc_post_norm", all_reduce_mhc_post_norm);
   m.impl("reduce_scatter_add_mhc_post_norm", reduce_scatter_add_mhc_post_norm);

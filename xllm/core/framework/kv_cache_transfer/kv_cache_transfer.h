@@ -326,9 +326,14 @@ class KVCacheTransfer {
 
  protected:
   // working thread
-  ThreadPool threadpool_{/*num_threads=*/1,
-                         /*cpu_binding=*/false,
-                         /*pool_name=*/"KVCacheTransfer.async"};
+  ThreadPool threadpool_{
+      /*num_threads=*/static_cast<size_t>(
+          (std::getenv("XLLM_KV_TRANSFER_THREADS") != nullptr &&
+           std::getenv("XLLM_KV_TRANSFER_THREADS")[0] != '\0')
+              ? std::max(1, std::atoi(std::getenv("XLLM_KV_TRANSFER_THREADS")))
+              : 1),
+      /*cpu_binding=*/false,
+      /*pool_name=*/"KVCacheTransfer.async"};
 };
 
 class KVCacheTransferFactory {

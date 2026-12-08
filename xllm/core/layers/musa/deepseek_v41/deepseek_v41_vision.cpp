@@ -796,13 +796,16 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
   // 1. Run packed ViT (Wave 5A + 6N-4 + 6O-1: TP=2 ViT on GPU pairs for n_imgs<=4 + 2x smaller AllGather!).
   static const bool vit_dp = util::get_bool_env("XLLM_DSV41_VIT_DP", true);
   static const bool vit_tp2 = util::get_bool_env("XLLM_DSV41_W6O_VIT_TP2", true);
+  static const bool vit_tp2_chunk =
+      util::get_bool_env("XLLM_DSV41_W6O_VIT_TP2_CHUNK", true);
   bool all_same_grid = !grids.empty();
   for (size_t i = 1; all_same_grid && i < grids.size(); ++i) {
     if (grids[i] != grids[0]) all_same_grid = false;
   }
   const bool can_tp2 =
       vit_tp2 && all_same_grid && tp_group_ != nullptr &&
-      tp_group_->world_size() == 8 && grids.size() >= 1 && grids.size() <= 4 &&
+      tp_group_->world_size() == 8 && grids.size() >= 1 &&
+      (grids.size() <= 4 || vit_tp2_chunk) &&
       (args_.mm_num_attention_heads() % 2) == 0 &&
       (args_.mm_hidden_size() % 8) == 0 &&
       options_.dtype() == torch::kBFloat16 &&
@@ -822,7 +825,7 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
       if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
       vit_out = vision_forward_batch_tp2(local_patches, grids);
       LOG_FIRST_N(INFO, 2) << "V41_W6O_VIT_TP2_ACTIVE imgs=1 per_img=" << per_img;
-    } else {
+    } else if (n_imgs <= 4) {
       const int64_t pair_id = rank / 2;
       const int64_t pair_lane = rank & 1;
       torch::Tensor local_patches;
@@ -860,6 +863,49 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
       }
       LOG_FIRST_N(INFO, 2) << "V41_W6O_VIT_TP2_ACTIVE imgs=" << n_imgs
                            << " per_img=" << per_img << " half_rows=" << half_rows;
+    } else {
+      // 1P1D_V2_VIT_TP2_CHUNK: process >4 uniform images in chunks of <=4 via TP=2 MUSA Graph.
+      const int64_t pair_id = rank / 2;
+      const int64_t pair_lane = rank & 1;
+      const int64_t half_rows = (per_img + 1) / 2;
+      std::vector<torch::Tensor> chunk_outs;
+      chunk_outs.reserve(static_cast<size_t>((n_imgs + 3) / 4));
+      for (int64_t c0 = 0; c0 < n_imgs; c0 += 4) {
+        const int64_t cn = std::min<int64_t>(4, n_imgs - c0);
+        torch::Tensor local_patches;
+        if (pair_id < cn) {
+          local_patches = patches
+                              .narrow(0, (c0 + pair_id) * per_img, per_img)
+                              .contiguous()
+                              .to(options_);
+        }
+        torch::Tensor local_half = torch::zeros({half_rows, hidden_dim}, options_);
+        if (pair_id < cn) {
+          std::vector<std::pair<int64_t, int64_t>> one_grid{
+              grids[static_cast<size_t>(c0 + pair_id)]};
+          torch::Tensor enc = vision_forward_batch_tp2(local_patches, one_grid);
+          const int64_t r0 = pair_lane * half_rows;
+          const int64_t cnt = std::min<int64_t>(half_rows, per_img - r0);
+          if (cnt > 0) {
+            local_half.narrow(0, 0, cnt).copy_(enc.narrow(0, r0, cnt));
+          }
+        }
+        torch::Tensor gathered =
+            tp_group_->allgather_base_sync(local_half.contiguous())
+                .reshape({world * half_rows, hidden_dim});
+        if ((per_img & 1) == 0) {
+          chunk_outs.push_back(gathered.narrow(0, 0, cn * per_img).contiguous());
+        } else {
+          for (int64_t k = 0; k < cn; ++k) {
+            chunk_outs.push_back(
+                gathered.narrow(0, k * 2 * half_rows, per_img).contiguous());
+          }
+        }
+      }
+      vit_out = torch::cat(chunk_outs, 0).contiguous();
+      LOG_FIRST_N(INFO, 4) << "V41_W6O_VIT_TP2_CHUNK_ACTIVE imgs=" << n_imgs
+                           << " per_img=" << per_img
+                           << " chunks=" << ((n_imgs + 3) / 4);
     }
   } else if (vit_dp && uniform_multi) {
     const int64_t world = tp_group_->world_size();

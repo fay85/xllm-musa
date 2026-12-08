@@ -6381,12 +6381,10 @@ __global__ void __launch_bounds__(288) w5r_engram_hash_small_kernel(
   }
   __syncthreads();
   // W5Z2-1: Phase 2 computes rolling XOR hashes (zero divisions!)
-  // W9R_ENGRAM_TREE3B
+  // Wave 10A: Unified 2-branch Engram hash across Q in {6, 8, 10} (b_slot = n - 2)!
   const int64_t b_slot = n - 2;
-  const bool is_tree3b = (n == 10 && static_cast<int64_t>(positions[8]) == start + 2);
-  const int64_t pb_e = (n == 6 || n == 8) ? static_cast<int64_t>(positions[b_slot]) : int64_t{-1};
-  const int64_t branch_depth = is_tree3b ? int64_t{2}
-      : ((pb_e == start + 1) ? 0 : ((pb_e == start + 2) ? 1 : -1));
+  const int64_t pb_e = (n == 6 || n == 8 || n == 10) ? static_cast<int64_t>(positions[b_slot]) : int64_t{-1};
+  const int64_t branch_depth = (pb_e == start + 1) ? 0 : ((pb_e == start + 2) ? 1 : -1);
   for (int64_t i = tid; i < n; i += 288) {
     const int64_t pos = static_cast<int64_t>(positions[i]);
     int64_t rolling0 = 0, rolling1 = 0;
@@ -6533,12 +6531,10 @@ __global__ void __launch_bounds__(288) w6r_engram_hash_batched_local_i32_kernel(
     }
   }
   __syncthreads();
-  // W9R_ENGRAM_TREE3B
+  // Wave 10A: Unified 2-branch Engram hash across Q in {6, 8, 10} (b_slot = n - 2)!
   const int64_t b_slot = n - 2;
-  const bool is_tree3b = (n == 10 && static_cast<int64_t>(positions[8]) == start + 2);
-  const int64_t pb_e = (n == 6 || n == 8) ? static_cast<int64_t>(positions[b_slot]) : int64_t{-1};
-  const int64_t branch_depth = is_tree3b ? int64_t{2}
-      : ((pb_e == start + 1) ? 0 : ((pb_e == start + 2) ? 1 : -1));
+  const int64_t pb_e = (n == 6 || n == 8 || n == 10) ? static_cast<int64_t>(positions[b_slot]) : int64_t{-1};
+  const int64_t branch_depth = (pb_e == start + 1) ? 0 : ((pb_e == start + 2) ? 1 : -1);
   for (int64_t i = tid; i < n; i += 288) {
     const int64_t pos = static_cast<int64_t>(positions[i]);
     int64_t rolling0 = 0, rolling1 = 0;
@@ -7994,7 +7990,7 @@ torch::Tensor v13_w9q_sqmma_qb_rope_m16(
   const int64_t K = qrc.size(1);
   const int64_t N = wc.size(0);
   torch::DeviceGuard guard(qrc.device());
-  if (auto* fn = get_w9q_qb_rope_fn(); fn != nullptr && M > 0 && M <= 16 &&
+  if (auto* fn = get_w9q_qb_rope_fn(); fn != nullptr && M > 0 && M <= 128 &&
       N == 4096 && (K % 64) == 0 && tblc.scalar_type() == torch::kFloat32 &&
       tblc.size(1) <= 64 && (tblc.size(1) % 2) == 0 && w5u_is_mp31_device(qrc.device())) {
     torch::Tensor out = torch::empty({M, N}, qrc.options());
@@ -8007,7 +8003,7 @@ torch::Tensor v13_w9q_sqmma_qb_rope_m16(
         static_cast<int>(tblc.size(1)), static_cast<int>(tblc.size(0)),
         reinterpret_cast<void*>(stream));
     if (rc == 0) {
-      LOG_FIRST_N(INFO, 2) << "V41_W9Q_SQMMA_QB_ROPE_M16_ACTIVE M=" << M;
+      LOG_FIRST_N(INFO, 4) << "V41_W9Q_SQMMA_QB_ROPE_M16_ACTIVE M=" << M;
       return out.view({M, 8, 512});
     }
   }
@@ -8016,7 +8012,464 @@ torch::Tensor v13_w9q_sqmma_qb_rope_m16(
   return q;
 }
 
+torch::Tensor v13_w9s_sqmma_idx_qb_bf16(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_bf16) {
+  const torch::Tensor qrc = qr_bf16.contiguous();
+  const torch::Tensor wc = w_qb_bf16.contiguous();
+  const int64_t M = qrc.size(0);
+  const int64_t K = qrc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(qrc.device());
+  if (auto* fn = get_w9q_qb_rope_fn(); fn != nullptr && M > 0 && M <= 16 &&
+      (N % 64) == 0 && (K % 64) == 0 && w5u_is_mp31_device(qrc.device())) {
+    torch::Tensor out = torch::empty({M, N}, qrc.options());
+    const auto stream = current_musa_stream(qrc.device());
+    const int rc = fn(
+        qrc.data_ptr(), wc.data_ptr(), nullptr, 1,
+        nullptr, out.data_ptr(),
+        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+        0, 0, reinterpret_cast<void*>(stream));
+    if (rc == 0) {
+      LOG_FIRST_N(INFO, 2) << "V41_W9S_SQMMA_IDX_QB_ACTIVE M=" << M;
+      return out;
+    }
+  }
+  return torch::linear(qrc, wc);
+}
 
+
+
+
+// =============================================================================
+// Wave 9T: Exact-BF16 TME+SQMMA Dense Suite (qkv_a+norm+rope, wo_a, o_b, sh_w13+swiglu)
+// =============================================================================
+namespace {
+struct W9tDenseFns {
+  using WoaFn = int (*)(const void*, const void*, void*, void*, int, int, int, void*);
+  using ObFn = int (*)(const void*, const void*, void*, int, int, int, void*);
+  using QkvaFn = int (*)(const void*, const void*, const void*, const void*,
+                         const void*, int, const float*, void*, void*, void*,
+                         int, int, int, int, int, int, float, void*);
+  using Sh13Fn = int (*)(const void*, const void*, void*, void*, int, int, int, float, void*);
+  WoaFn woa = nullptr;
+  ObFn ob = nullptr;
+  QkvaFn qkva = nullptr;
+  Sh13Fn sh13 = nullptr;
+  bool loaded = false;
+};
+
+const W9tDenseFns& get_w9t_dense_fns() {
+  static const W9tDenseFns fns = []() {
+    W9tDenseFns out;
+    const char* p = std::getenv("XLLM_DSV41_W9T_DENSE_BF16_SO");
+    if (!p || !p[0]) return out;
+    void* h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+      LOG(WARNING) << "V41_W9T_DENSE dlopen failed: " << dlerror();
+      return out;
+    }
+    out.woa = reinterpret_cast<W9tDenseFns::WoaFn>(dlsym(h, "w9t_woa_bf16_run"));
+    out.ob = reinterpret_cast<W9tDenseFns::ObFn>(dlsym(h, "w9t_ob_bf16_run"));
+    out.qkva = reinterpret_cast<W9tDenseFns::QkvaFn>(dlsym(h, "w9t_qkva_norm_rope_bf16_run"));
+    out.sh13 = reinterpret_cast<W9tDenseFns::Sh13Fn>(dlsym(h, "w9t_shared_w13_swiglu_bf16_run"));
+    out.loaded = (out.woa && out.ob && out.qkva && out.sh13);
+    if (out.loaded) {
+      LOG(INFO) << "V41_W9T_DENSE_BF16_LOADED so=" << p;
+    }
+    return out;
+  }();
+  return fns;
+}
+
+// Wave 9U: Graph-safe local per-call part tensors (no static pool aliasing!)
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> v13_w9t_sqmma_qkva_norm_rope_bf16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_qkva_bf16,
+    const torch::Tensor& w_q_norm,
+    const torch::Tensor& w_kv_norm,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps) {
+  const torch::Tensor xc = x_bf16.contiguous();
+  const torch::Tensor wc = w_qkva_bf16.contiguous();
+  const torch::Tensor wqc = w_q_norm.contiguous();
+  const torch::Tensor wkvc = w_kv_norm.contiguous();
+  const torch::Tensor posc = positions.contiguous();
+  const torch::Tensor tblc = rope_table.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t N = wc.size(0);
+  const int64_t kv_dim = N - q_dim;
+  torch::DeviceGuard guard(xc.device());
+  const auto& fns = get_w9t_dense_fns();
+  if (fns.loaded && M > 0 && M <= 128 && q_dim <= 1280 && kv_dim <= 1280 &&
+      (N % 64) == 0 && (K % 64) == 0 && tblc.scalar_type() == torch::kFloat32 &&
+      tblc.size(1) <= 64 && (tblc.size(1) % 2) == 0 && w5u_is_mp31_device(xc.device())) {
+    torch::Tensor out_q = torch::empty({M, q_dim}, xc.options());
+    torch::Tensor out_kv = torch::empty({M, kv_dim}, xc.options());
+    const int64_t sk = (M <= 64) ? 2 : 1;
+    torch::Tensor part = torch::empty({sk, M, N}, xc.options().dtype(torch::kFloat32));
+    const int pos_is_i32 = (posc.scalar_type() == torch::kInt32) ? 1 : 0;
+    const auto stream = current_musa_stream(xc.device());
+    const int rc = fns.qkva(
+        xc.data_ptr(), wc.data_ptr(), wqc.data_ptr(), wkvc.data_ptr(),
+        posc.data_ptr(), pos_is_i32, tblc.data_ptr<float>(),
+        out_q.data_ptr(), out_kv.data_ptr(), part.data_ptr(),
+        static_cast<int>(M), static_cast<int>(q_dim), static_cast<int>(kv_dim),
+        static_cast<int>(K), static_cast<int>(tblc.size(1)), static_cast<int>(tblc.size(0)),
+        static_cast<float>(eps), reinterpret_cast<void*>(stream));
+    if (rc == 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_QKVA_NORM_ROPE_ACTIVE M=" << M;
+      return {std::move(out_q), std::move(out_kv)};
+    }
+  }
+  torch::Tensor qkv = torch::linear(xc, wc);
+  return v13_rmsnorm_split2_rope_key(qkv, wqc, wkvc, posc, tblc, q_dim, eps);
+}
+
+torch::Tensor v13_w9t_sqmma_woa_bf16(
+    const torch::Tensor& val_bf16,
+    const torch::Tensor& w_woa_bf16) {
+  const torch::Tensor vc = val_bf16.contiguous();
+  const torch::Tensor wc = w_woa_bf16.contiguous();
+  const int64_t M = vc.size(0);
+  const int64_t K = vc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(vc.device());
+  const auto& fns = get_w9t_dense_fns();
+  if (fns.loaded && M > 0 && M <= 128 && (N % 64) == 0 && (K % 64) == 0 &&
+      w5u_is_mp31_device(vc.device())) {
+    torch::Tensor out = torch::empty({M, N}, vc.options());
+    const int64_t sk = (M <= 32) ? 4 : ((M <= 96) ? 2 : 1);
+    torch::Tensor part = (sk > 1)
+        ? torch::empty({sk, M, N}, vc.options().dtype(torch::kFloat32))
+        : torch::Tensor{};
+    const auto stream = current_musa_stream(vc.device());
+    const int rc = fns.woa(
+        vc.data_ptr(), wc.data_ptr(), out.data_ptr(), (sk > 1) ? part.data_ptr() : nullptr,
+        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+        reinterpret_cast<void*>(stream));
+    if (rc == 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_WOA_ACTIVE M=" << M;
+      return out;
+    }
+  }
+  return torch::linear(vc, wc);
+}
+
+torch::Tensor v13_w9t_sqmma_ob_bf16(
+    const torch::Tensor& low_bf16,
+    const torch::Tensor& w_ob_bf16) {
+  const torch::Tensor lc = low_bf16.contiguous();
+  const torch::Tensor wc = w_ob_bf16.contiguous();
+  const int64_t M = lc.size(0);
+  const int64_t K = lc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(lc.device());
+  const auto& fns = get_w9t_dense_fns();
+  if (fns.loaded && M > 0 && M <= 128 && (N % 128) == 0 && (K % 64) == 0 &&
+      w5u_is_mp31_device(lc.device())) {
+    torch::Tensor out = torch::empty({M, N}, lc.options());
+    const auto stream = current_musa_stream(lc.device());
+    const int rc = fns.ob(
+        lc.data_ptr(), wc.data_ptr(), out.data_ptr(),
+        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+        reinterpret_cast<void*>(stream));
+    if (rc == 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_OB_ACTIVE M=" << M;
+      return out;
+    }
+  }
+  return torch::linear(lc, wc);
+}
+
+
+// =============================================================================
+// Wave 9V: MP31 Hardware W8A16 (BF16 x per-row INT8, F32BF16S8_SS) TME+SQMMA Suite
+// 100% MUSA-Graph safe (all split-K partial buffers are local per-call tensors!).
+// =============================================================================
+namespace {
+struct W9vW8A16Fns {
+  using QkvaFn = int (*)(const void*, const void*, const float*, const void*, const void*,
+                         const void*, int, const float*, void*, void*, void*,
+                         int, int, int, int, int, int, float, void*);
+  using QbRopeFn = int (*)(const void*, const void*, const float*,
+                           const void*, int, const float*, void*,
+                           int, int, int, int, int, void*);
+  using IdxQbFn = int (*)(const void*, const void*, const float*, void*, int, int, int, void*);
+  using WoaFn = int (*)(const void*, const void*, const float*, void*, void*, int, int, int, void*);
+  using ObFn = int (*)(const void*, const void*, const float*, void*, int, int, int, void*);
+  using Sh13Fn = int (*)(const void*, const void*, const float*, void*, void*, int, int, int, float, void*);
+  using Sh2Fn = int (*)(const void*, const void*, const float*, void*, int, int, int, void*);
+  QkvaFn qkva = nullptr;
+  QbRopeFn qb_rope = nullptr;
+  IdxQbFn idx_qb = nullptr;
+  WoaFn woa = nullptr;
+  ObFn ob = nullptr;
+  Sh13Fn sh13 = nullptr;
+  Sh2Fn sh2 = nullptr;
+  bool loaded = false;
+};
+
+const W9vW8A16Fns& get_w9v_w8a16_fns() {
+  static const W9vW8A16Fns fns = []() {
+    W9vW8A16Fns out;
+    const char* p = std::getenv("XLLM_DSV41_W9V_DENSE_W8A16_SO");
+    if (!p || !p[0]) return out;
+    void* h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+      LOG(WARNING) << "V41_W9V_W8A16 dlopen failed: " << dlerror();
+      return out;
+    }
+    out.qkva = reinterpret_cast<W9vW8A16Fns::QkvaFn>(dlsym(h, "w9v_qkva_norm_rope_w8a16_run"));
+    out.qb_rope = reinterpret_cast<W9vW8A16Fns::QbRopeFn>(dlsym(h, "w9v_qb_rope_w8a16_run"));
+    out.idx_qb = reinterpret_cast<W9vW8A16Fns::IdxQbFn>(dlsym(h, "w9v_idx_qb_w8a16_run"));
+    out.woa = reinterpret_cast<W9vW8A16Fns::WoaFn>(dlsym(h, "w9v_woa_w8a16_run"));
+    out.ob = reinterpret_cast<W9vW8A16Fns::ObFn>(dlsym(h, "w9v_ob_w8a16_run"));
+    out.sh13 = reinterpret_cast<W9vW8A16Fns::Sh13Fn>(dlsym(h, "w9v_shared_w13_swiglu_w8a16_run"));
+    out.sh2 = reinterpret_cast<W9vW8A16Fns::Sh2Fn>(dlsym(h, "w9v_shared_w2_w8a16_run"));
+    out.loaded = (out.qkva && out.qb_rope && out.idx_qb && out.woa && out.ob && out.sh13 && out.sh2);
+    if (out.loaded) {
+      LOG(INFO) << "V41_W9V_W8A16_LOADED so=" << p;
+    }
+    return out;
+  }();
+  return fns;
+}
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> v13_w9v_w8a16_qkva_norm_rope(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_qkva_i8,
+    const torch::Tensor& s_qkva_f32,
+    const torch::Tensor& w_q_norm,
+    const torch::Tensor& w_kv_norm,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps) {
+  const torch::Tensor xc = x_bf16.contiguous();
+  const torch::Tensor wc = w_qkva_i8.contiguous();
+  const torch::Tensor sc = s_qkva_f32.contiguous();
+  const torch::Tensor wqc = w_q_norm.contiguous();
+  const torch::Tensor wkvc = w_kv_norm.contiguous();
+  const torch::Tensor posc = positions.contiguous();
+  const torch::Tensor tblc = rope_table.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t N = wc.size(0);
+  const int64_t kv_dim = N - q_dim;
+  torch::DeviceGuard guard(xc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out_q = torch::empty({M, q_dim}, xc.options());
+  torch::Tensor out_kv = torch::empty({M, kv_dim}, xc.options());
+  const int64_t sk = (M <= 64) ? 4 : 1;
+  torch::Tensor part = torch::empty({sk, M, N}, xc.options().dtype(torch::kFloat32));
+  const int pos_is_i32 = (posc.scalar_type() == torch::kInt32) ? 1 : 0;
+  const auto stream = current_musa_stream(xc.device());
+  const int rc = fns.qkva(
+      xc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(), wqc.data_ptr(), wkvc.data_ptr(),
+      posc.data_ptr(), pos_is_i32, tblc.data_ptr<float>(),
+      out_q.data_ptr(), out_kv.data_ptr(), part.data_ptr(),
+      static_cast<int>(M), static_cast<int>(q_dim), static_cast<int>(kv_dim),
+      static_cast<int>(K), static_cast<int>(tblc.size(1)), static_cast<int>(tblc.size(0)),
+      static_cast<float>(eps), reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_qkva_norm_rope_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_QKVA_ACTIVE M=" << M;
+  return {std::move(out_q), std::move(out_kv)};
+}
+
+torch::Tensor v13_w9v_w8a16_qb_rope(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_i8,
+    const torch::Tensor& s_qb_f32,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table) {
+  const torch::Tensor qrc = qr_bf16.contiguous();
+  const torch::Tensor wc = w_qb_i8.contiguous();
+  const torch::Tensor sc = s_qb_f32.contiguous();
+  const torch::Tensor posc = positions.contiguous();
+  const torch::Tensor tblc = rope_table.contiguous();
+  const int64_t M = qrc.size(0);
+  const int64_t K = qrc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(qrc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out = torch::empty({M, N / 512, 512}, qrc.options());
+  const int pos_is_i32 = (posc.scalar_type() == torch::kInt32) ? 1 : 0;
+  const auto stream = current_musa_stream(qrc.device());
+  const int rc = fns.qb_rope(
+      qrc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(),
+      posc.data_ptr(), pos_is_i32, tblc.data_ptr<float>(), out.data_ptr(),
+      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+      static_cast<int>(tblc.size(1)), static_cast<int>(tblc.size(0)),
+      reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_qb_rope_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_QBROPE_ACTIVE M=" << M;
+  return out;
+}
+
+torch::Tensor v13_w9v_w8a16_idx_qb(
+    const torch::Tensor& qr_bf16,
+    const torch::Tensor& w_qb_i8,
+    const torch::Tensor& s_qb_f32) {
+  const torch::Tensor qrc = qr_bf16.contiguous();
+  const torch::Tensor wc = w_qb_i8.contiguous();
+  const torch::Tensor sc = s_qb_f32.contiguous();
+  const int64_t M = qrc.size(0);
+  const int64_t K = qrc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(qrc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out = torch::empty({M, N}, qrc.options());
+  const auto stream = current_musa_stream(qrc.device());
+  const int rc = fns.idx_qb(
+      qrc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(), out.data_ptr(),
+      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+      reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_idx_qb_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_IDX_QB_ACTIVE M=" << M;
+  return out;
+}
+
+torch::Tensor v13_w9v_w8a16_woa(
+    const torch::Tensor& val_bf16,
+    const torch::Tensor& w_woa_i8,
+    const torch::Tensor& s_woa_f32) {
+  const torch::Tensor vc = val_bf16.contiguous();
+  const torch::Tensor wc = w_woa_i8.contiguous();
+  const torch::Tensor sc = s_woa_f32.contiguous();
+  const int64_t M = vc.size(0);
+  const int64_t K = vc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(vc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out = torch::empty({M, N}, vc.options());
+  const int64_t sk = (M <= 64) ? 4 : 2;
+  torch::Tensor part = torch::empty({sk, M, N}, vc.options().dtype(torch::kFloat32));
+  const auto stream = current_musa_stream(vc.device());
+  const int rc = fns.woa(
+      vc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(), out.data_ptr(), part.data_ptr(),
+      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+      reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_woa_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_WOA_ACTIVE M=" << M;
+  return out;
+}
+
+torch::Tensor v13_w9v_w8a16_ob(
+    const torch::Tensor& low_bf16,
+    const torch::Tensor& w_ob_i8,
+    const torch::Tensor& s_ob_f32) {
+  const torch::Tensor lc = low_bf16.contiguous();
+  const torch::Tensor wc = w_ob_i8.contiguous();
+  const torch::Tensor sc = s_ob_f32.contiguous();
+  const int64_t M = lc.size(0);
+  const int64_t K = lc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(lc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out = torch::empty({M, N}, lc.options());
+  const auto stream = current_musa_stream(lc.device());
+  const int rc = fns.ob(
+      lc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(), out.data_ptr(),
+      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+      reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_ob_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_OB_ACTIVE M=" << M;
+  return out;
+}
+
+torch::Tensor v13_w9v_w8a16_shared_w13_swiglu(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w13_i8,
+    const torch::Tensor& s13_f32,
+    double swiglu_limit) {
+  const torch::Tensor xc = x_bf16.contiguous();
+  const torch::Tensor wc = w13_i8.contiguous();
+  const torch::Tensor sc = s13_f32.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t N2 = wc.size(0);
+  torch::DeviceGuard guard(xc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out = torch::empty({M, N2 / 2}, xc.options());
+  const int64_t sk = (M <= 64) ? 4 : 2;
+  torch::Tensor part = torch::empty({sk, M, N2}, xc.options().dtype(torch::kFloat32));
+  const auto stream = current_musa_stream(xc.device());
+  const int rc = fns.sh13(
+      xc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(), out.data_ptr(), part.data_ptr(),
+      static_cast<int>(M), static_cast<int>(N2), static_cast<int>(K),
+      static_cast<float>(swiglu_limit), reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_shared_w13_swiglu_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_SH13_ACTIVE M=" << M;
+  return out;
+}
+
+torch::Tensor v13_w9v_w8a16_shared_w2(
+    const torch::Tensor& mid_bf16,
+    const torch::Tensor& w2_i8,
+    const torch::Tensor& s2_f32) {
+  const torch::Tensor mc = mid_bf16.contiguous();
+  const torch::Tensor wc = w2_i8.contiguous();
+  const torch::Tensor sc = s2_f32.contiguous();
+  const int64_t M = mc.size(0);
+  const int64_t K = mc.size(1);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(mc.device());
+  const auto& fns = get_w9v_w8a16_fns();
+  CHECK(fns.loaded) << "W9V W8A16 .so not loaded";
+  torch::Tensor out = torch::empty({M, N}, mc.options());
+  const auto stream = current_musa_stream(mc.device());
+  const int rc = fns.sh2(
+      mc.data_ptr(), wc.data_ptr(), sc.data_ptr<float>(), out.data_ptr(),
+      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+      reinterpret_cast<void*>(stream));
+  CHECK_EQ(rc, 0) << "w9v_shared_w2_w8a16_run failed M=" << M;
+  LOG_FIRST_N(INFO, 4) << "V41_W9V_W8A16_SH2_ACTIVE M=" << M;
+  return out;
+}
+
+torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(const torch::Tensor&, const torch::Tensor&, double);
+
+torch::Tensor v13_w9t_sqmma_shared_w13_swiglu_bf16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w13_bf16,
+    double swiglu_limit) {
+  const torch::Tensor xc = x_bf16.contiguous();
+  const torch::Tensor wc = w13_bf16.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t N2 = wc.size(0);
+  torch::DeviceGuard guard(xc.device());
+  const auto& fns = get_w9t_dense_fns();
+  if (fns.loaded && M > 0 && M <= 128 && (N2 % 64) == 0 && (K % 64) == 0 &&
+      w5u_is_mp31_device(xc.device())) {
+    torch::Tensor out = torch::empty({M, N2 / 2}, xc.options());
+    const int64_t sk = (M <= 64) ? 4 : 8;
+    torch::Tensor part = torch::empty({sk, M, N2}, xc.options().dtype(torch::kFloat32));
+    const auto stream = current_musa_stream(xc.device());
+    const int rc = fns.sh13(
+        xc.data_ptr(), wc.data_ptr(), out.data_ptr(), part.data_ptr(),
+        static_cast<int>(M), static_cast<int>(N2), static_cast<int>(K),
+        static_cast<float>(swiglu_limit), reinterpret_cast<void*>(stream));
+    if (rc == 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_SH13_SWIGLU_ACTIVE M=" << M;
+      return out;
+    }
+  }
+  return v13_w5u_wmma_shared_w13_swiglu_bf16(xc, wc, swiglu_limit);
+}
 
 torch::Tensor v13_w5u_wmma_shared_w13_swiglu_bf16(const torch::Tensor& input_bf16,
                                                   const torch::Tensor& w13_bf16,
@@ -11914,6 +12367,7 @@ __global__ void w9j_dspark_add_argmax_sel_splitv_p1_kernel(
     const int32_t* __restrict__ best_depth,
     const c10::BFloat16* __restrict__ bias_bf16,
     int32_t* __restrict__ part_out,
+    int64_t q_stride,
     int64_t v_local,
     int64_t vocab_offset,
     int32_t split_v,
@@ -11926,7 +12380,7 @@ __global__ void w9j_dspark_add_argmax_sel_splitv_p1_kernel(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
   const int64_t k_sel = 1 + static_cast<int64_t>(best_depth[b] != 0 ? 1 : 0);
-  const LogitType* bl_row = local_logits_3d + (b * 5 + k_sel) * v_local;
+  const LogitType* bl_row = local_logits_3d + (b * q_stride + k_sel) * v_local;
   const c10::BFloat16* bs_row = bias_bf16 + b * v_local;
 
   const int64_t vec_v = v_local >> 3;
@@ -12026,10 +12480,11 @@ __global__ void w9j_dspark_add_argmax_sel_splitv_p2_kernel(
 
 template <typename LogitType>
 __global__ void w8t_dspark_add_argmax_sel_kernel(
-    const LogitType* __restrict__ local_logits_3d,  // [B, 5, v_local]
+    const LogitType* __restrict__ local_logits_3d,  // [B, Q, v_local]
     const int32_t* __restrict__ best_depth,         // [B] (0 -> k=1, 1 -> k=2)
     const c10::BFloat16* __restrict__ bias_bf16,    // [B, v_local]
     int32_t* __restrict__ packed_out,               // [B, 4]
+    int64_t q_stride,
     int64_t v_local,
     int64_t vocab_offset,
     bool fp32_logits) {
@@ -12040,7 +12495,7 @@ __global__ void w8t_dspark_add_argmax_sel_kernel(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
   const int64_t k_sel = 1 + static_cast<int64_t>(best_depth[b] != 0 ? 1 : 0);
-  const LogitType* bl_row = local_logits_3d + (b * 5 + k_sel) * v_local;
+  const LogitType* bl_row = local_logits_3d + (b * q_stride + k_sel) * v_local;
   const c10::BFloat16* bs_row = bias_bf16 + b * v_local;
 
   float bv = -INFINITY;
@@ -12128,7 +12583,8 @@ __global__ void w8r_assemble_tree_step_kernel(
   const int64_t b_slot = Q - 2;   // 4 for Q=6, 6 for Q=8
   // W9R_ASSEMBLE_TREE3B_Q10
   int32_t tree_depth = -1;  // -1=linear, 0=Depth-0, 1=Depth-1, 2=Q=10 3-Branch (d0+d1)
-  const bool is_3b = (K == 9 && Q == 10 && dsp_cols >= 10);
+  const bool is_w10a_q10 = (K == 9 && Q == 10 && dsp_cols >= 12);
+  const bool is_3b = (!is_w10a_q10 && K == 9 && Q == 10 && dsp_cols >= 10);
   const int64_t flags = (!is_3b && dsp_cols >= 8) ? ds[7] : int64_t{1};
   const bool low_conf = ((flags & 1) != 0);
   const int32_t dsp_depth = ((flags & 2) != 0) ? 1 : 0;
@@ -12137,9 +12593,61 @@ __global__ void w8r_assemble_tree_step_kernel(
     const int64_t* sf = suf_in + r * suf_cols;
     for (int64_t t = 0; t < K; ++t) {
       const int64_t v = (t < suf_cols) ? sf[t] : int64_t{-1};
-      od[t] = (v >= 0) ? v : ds[t < 5 ? t : 0];
+      const int64_t fb = (is_w10a_q10 && t >= 5) ? ds[8 + (t - 5)] : ds[t < 5 ? t : 0];
+      od[t] = (v >= 0) ? v : fb;
     }
     tree_depth = -1;
+  } else if (is_w10a_q10) {
+    if (mode == 1 && suf_in != nullptr) {
+      const int64_t* sf = suf_in + r * suf_cols;
+      for (int64_t t = 0; t < 7; ++t) {
+        const int64_t v = (t < suf_cols) ? sf[t] : int64_t{-1};
+        od[t] = (v >= 0) ? v : ((t < 5) ? ds[t] : ds[8 + (t - 5)]);
+      }
+      if (od[0] != ds[0]) {
+        od[7] = ds[0]; od[8] = ds[1]; tree_depth = 0;
+      } else if (od[1] != ds[1]) {
+        od[7] = ds[1]; od[8] = ds[2]; tree_depth = 1;
+      } else {
+        od[7] = ds[5]; od[8] = ds[6]; tree_depth = dsp_depth;
+      }
+    } else if ((flags & 4) != 0) {
+      // Ultra-high-conf linear K=9 [a0..a4, a5, a6, a7, a8] (up to 10 tokens/step!)
+      for (int64_t t = 0; t < 5; ++t) od[t] = ds[t];
+      for (int64_t t = 0; t < 4; ++t) od[5 + t] = ds[8 + t];
+      tree_depth = -1;
+    } else {
+      // Zero-tradeoff Tree+Ext [a0..a4, a5, a6, b0, b1] (up to 8 main + full Depth-0/1 rescue!)
+      for (int64_t t = 0; t < 5; ++t) od[t] = ds[t];
+      od[5] = ds[8];
+      od[6] = ds[9];
+      od[7] = ds[5];
+      od[8] = ds[6];
+      tree_depth = dsp_depth;
+    }
+  } else if (K == 9 && Q == 10 && dsp_cols == 8) {
+    // Wave 10B: Zero-Pass-2-Draft Q=10 upgrade when >=1 row has a long own-context suffix hit!
+    if (mode == 1 && suf_in != nullptr) {
+      const int64_t* sf = suf_in + r * suf_cols;
+      for (int64_t t = 0; t < 7; ++t) {
+        const int64_t v = (t < suf_cols) ? sf[t] : int64_t{-1};
+        od[t] = (v >= 0) ? v : ds[t < 5 ? t : 4];
+      }
+      if (od[0] != ds[0]) {
+        od[7] = ds[0]; od[8] = ds[1]; tree_depth = 0;
+      } else if (od[1] != ds[1]) {
+        od[7] = ds[1]; od[8] = ds[2]; tree_depth = 1;
+      } else {
+        od[7] = ds[5]; od[8] = ds[6]; tree_depth = dsp_depth;
+      }
+    } else {
+      for (int64_t t = 0; t < 5; ++t) od[t] = ds[t];
+      od[5] = ds[4];
+      od[6] = ds[4];
+      od[7] = ds[5];
+      od[8] = ds[6];
+      tree_depth = dsp_depth;
+    }
   } else if (is_3b) {
     if (mode == 1 && suf_in != nullptr) {
       const int64_t* sf = suf_in + r * suf_cols;
@@ -12190,7 +12698,13 @@ __global__ void w8r_assemble_tree_step_kernel(
       tree_depth = dsp_depth;
     }
   } else {
-    if (K == 7) {
+    if (K == 7 && dsp_cols >= 10 && ((flags & 4) != 0)) {
+      // Wave 9Y: Per-request high-confidence linear K=7 [a0..a4, a5, a6]!
+      for (int64_t t = 0; t < 5; ++t) od[t] = ds[t];
+      od[5] = ds[8];
+      od[6] = ds[9];
+      tree_depth = -1;
+    } else if (K == 7) {
       for (int64_t t = 0; t < 7; ++t) od[t] = ds[t];
       tree_depth = dsp_depth;
     } else if (always_tree_dspark || low_conf) {
@@ -12253,17 +12767,10 @@ __global__ void __launch_bounds__(128) w8o_tree_2b_fix_idx_scores_kernel(
   const int64_t start = static_cast<int64_t>(positions_all[q_base]);
   int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8
   int64_t branch_depth = -1;
-  if (per_req_q == 10) {
-    if (static_cast<int64_t>(positions_all[q_base + 8]) != start + 2) return;
-    if (q < 6) return;
-    b_slot = (q < 8) ? 6 : 8;
-    branch_depth = (q < 8) ? 0 : 1;
-  } else {
-    if (q < b_slot) return;
-    const int64_t pos_b = static_cast<int64_t>(positions_all[q_base + b_slot]);
-    branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
-    if (branch_depth < 0) return;
-  }
+  if (q < b_slot) return;
+  const int64_t pos_b = static_cast<int64_t>(positions_all[q_base + b_slot]);
+  branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
+  if (branch_depth < 0) return;
 
   int64_t bad_k[2] = {-1, -1};
   int64_t good_k[2] = {-1, -1};
@@ -12743,6 +13250,7 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
   const torch::Tensor em = markov_embed.is_contiguous() ? markov_embed : markov_embed.contiguous();
   const torch::Tensor hd = markov_head_shard.is_contiguous() ? markov_head_shard : markov_head_shard.contiguous();
   const int64_t B = bl.size(0);
+  const int64_t q_stride = bl.size(1);
   const int64_t v_local = bl.size(2);
   const torch::Tensor emb = torch::embedding(em, pv);
   static const bool w9m_markov_sel_pad16 = []() {
@@ -12767,12 +13275,12 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
       w9j_dspark_add_argmax_sel_splitv_p1_kernel<c10::BFloat16><<<dim3(static_cast<uint32_t>(split_v), static_cast<uint32_t>(B)), 256, 0, stream>>>(
           bl.data_ptr<c10::BFloat16>(), best_depth_in.data_ptr<int32_t>(),
           bias.data_ptr<c10::BFloat16>(), part.data_ptr<int32_t>(),
-          v_local, vocab_offset, split_v, fp32_logits);
+          q_stride, v_local, vocab_offset, split_v, fp32_logits);
     } else {
       w9j_dspark_add_argmax_sel_splitv_p1_kernel<float><<<dim3(static_cast<uint32_t>(split_v), static_cast<uint32_t>(B)), 256, 0, stream>>>(
           bl.data_ptr<float>(), best_depth_in.data_ptr<int32_t>(),
           bias.data_ptr<c10::BFloat16>(), part.data_ptr<int32_t>(),
-          v_local, vocab_offset, split_v, fp32_logits);
+          q_stride, v_local, vocab_offset, split_v, fp32_logits);
     }
     w9j_dspark_add_argmax_sel_splitv_p2_kernel<<<static_cast<uint32_t>(B), 32, 0, stream>>>(
         part.data_ptr<int32_t>(), packed_out.data_ptr<int32_t>(), split_v);
@@ -12780,14 +13288,823 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
     w8t_dspark_add_argmax_sel_kernel<c10::BFloat16><<<static_cast<uint32_t>(B), 256, 0, stream>>>(
         bl.data_ptr<c10::BFloat16>(), best_depth_in.data_ptr<int32_t>(),
         bias.data_ptr<c10::BFloat16>(), packed_out.data_ptr<int32_t>(),
-        v_local, vocab_offset, fp32_logits);
+        q_stride, v_local, vocab_offset, fp32_logits);
   } else {
     w8t_dspark_add_argmax_sel_kernel<float><<<static_cast<uint32_t>(B), 256, 0, stream>>>(
         bl.data_ptr<float>(), best_depth_in.data_ptr<int32_t>(),
         bias.data_ptr<c10::BFloat16>(), packed_out.data_ptr<int32_t>(),
-        v_local, vocab_offset, fp32_logits);
+        q_stride, v_local, vocab_offset, fp32_logits);
   }
   check_musa_kernel_launch("w8t_dspark_add_argmax_sel");
+}
+
+// =============================================================================
+// Wave 9Y Kernels: Hybrid Q=8 Pass-2 + Bayesian Chain Flag + Fused pub+mat + Fast idx_hw
+// =============================================================================
+namespace {
+
+template <typename TokT, typename PosT>
+__global__ void w9y_build_chained_pass2_q8_kernel(
+    const TokT* __restrict__ in_tokens,
+    const PosT* __restrict__ in_positions,
+    const int64_t* __restrict__ pass1_ids,
+    int64_t* __restrict__ out_tokens2,
+    int64_t* __restrict__ out_positions2,
+    int64_t B,
+    int64_t out_cols) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = B * 8;
+  if (idx >= total) return;
+  const int64_t b = idx >> 3;
+  const int64_t j = idx & 7;
+  const int64_t p0 = static_cast<int64_t>(in_positions[b * 5]);
+  out_positions2[idx] = p0 + j;
+  if (j == 0) {
+    out_tokens2[idx] = static_cast<int64_t>(in_tokens[b * 5 + 0]);
+  } else if (j <= 5) {
+    out_tokens2[idx] = pass1_ids[b * out_cols + (j - 1)];
+  } else {
+    out_tokens2[idx] = static_cast<int64_t>(in_tokens[b * 5 + 1]);
+  }
+}
+
+__device__ __forceinline__ float w9y_sigmoid(float m) {
+  if (m > 20.0f) return 1.0f;
+  if (m < -20.0f) return 0.0f;
+  return 1.0f / (1.0f + expf(-m));
+}
+
+__global__ void w9y_dspark_reduce_tp_top2_depth1_prob_kernel(
+    const int32_t* __restrict__ gathered,
+    const float* __restrict__ margin0_in,
+    int64_t* __restrict__ prev_main,
+    int64_t* __restrict__ prev_alt_inout,
+    int32_t* __restrict__ best_depth_out,
+    int64_t* __restrict__ tokens_out,
+    float* __restrict__ prod_p_out,
+    float* __restrict__ eff_p01_out,
+    int64_t world,
+    int64_t B,
+    int64_t out_cols,
+    float low_conf_margin,
+    float d1_margin_bias) {
+  const int64_t b = static_cast<int64_t>(blockIdx.x);
+  if (threadIdx.x != 0 || b >= B) return;
+  float bv1 = -INFINITY, bv2 = -INFINITY;
+  int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
+  for (int64_t w = 0; w < world; ++w) {
+    const int32_t* p = gathered + (w * B + b) * 4;
+    w8o_insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
+    w8o_insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
+  }
+  if (bi2 == 0x7fffffff) bi2 = bi1;
+  prev_main[b] = static_cast<int64_t>(bi1);
+  tokens_out[b * out_cols + 1] = static_cast<int64_t>(bi1);
+  const float m0 = margin0_in[b];
+  const float m1 = (bi2 == bi1) ? 100.0f : fmaxf(0.0f, bv1 - bv2);
+  const bool pick_d1 = (m0 >= d1_margin_bias) && (m1 < m0);
+  const float eff_m = pick_d1 ? m1 : m0;
+  const int64_t low_conf = (eff_m < low_conf_margin) ? int64_t{1} : int64_t{0};
+  const int32_t depth = pick_d1 ? 1 : 0;
+  best_depth_out[b] = depth;
+  if (pick_d1) {
+    prev_alt_inout[b] = static_cast<int64_t>(bi2);
+    tokens_out[b * out_cols + 5] = static_cast<int64_t>(bi2);
+  }
+  if (out_cols >= 8) {
+    tokens_out[b * out_cols + 7] = low_conf | (static_cast<int64_t>(depth) << 1);
+  }
+  prod_p_out[b] = w9y_sigmoid(m0) * w9y_sigmoid(m1);
+  eff_p01_out[b] = w9y_sigmoid(eff_m);
+}
+
+__global__ void w9y_dspark_reduce_tp_prob_chain_kernel(
+    const int32_t* __restrict__ gathered,
+    int64_t* __restrict__ prev_main,
+    int64_t* __restrict__ tokens_out,
+    float* __restrict__ prod_p_inout,
+    const float* __restrict__ eff_p01_in,
+    int64_t world,
+    int64_t B,
+    int64_t out_cols,
+    int64_t col,
+    int32_t finalize_flag,
+    float chain_ratio) {
+  const int64_t b = static_cast<int64_t>(blockIdx.x);
+  if (threadIdx.x != 0 || b >= B) return;
+  float bv1 = -INFINITY, bv2 = -INFINITY;
+  int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
+  for (int64_t w = 0; w < world; ++w) {
+    const int32_t* p = gathered + (w * B + b) * 4;
+    w8o_insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
+    w8o_insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
+  }
+  prev_main[b] = static_cast<int64_t>(bi1);
+  tokens_out[b * out_cols + col] = static_cast<int64_t>(bi1);
+  const float mk = (bi2 == 0x7fffffff) ? 100.0f : fmaxf(0.0f, bv1 - bv2);
+  const float pp = prod_p_inout[b] * w9y_sigmoid(mk);
+  prod_p_inout[b] = pp;
+  if (finalize_flag && out_cols >= 8) {
+    const float p_fail01 = 1.0f - eff_p01_in[b];
+    if (pp > chain_ratio * p_fail01) {
+      tokens_out[b * out_cols + 7] |= int64_t{4};
+    }
+  }
+}
+
+__device__ __forceinline__ uint8_t w9y_fp4_round_even(float value, float scale) {
+  const float magnitude = fabsf(value);
+  uint8_t code = 0;
+  code += magnitude > 0.25f * scale;
+  code += magnitude >= 0.75f * scale;
+  code += magnitude > 1.25f * scale;
+  code += magnitude >= 1.75f * scale;
+  code += magnitude > 2.5f * scale;
+  code += magnitude >= 3.5f * scale;
+  code += magnitude > 5.0f * scale;
+  return code | (signbit(value) ? 8u : 0u);
+}
+
+__device__ __forceinline__ float w9y_fp4_decode(uint8_t code) {
+  const int32_t magnitude = code & 7;
+  const float value = magnitude < 2
+                          ? static_cast<float>(magnitude) * 0.5f
+                          : ldexpf(static_cast<float>(2 + (magnitude & 1)),
+                                   (magnitude >> 1) - 2);
+  return (code & 8) ? -value : value;
+}
+
+template <typename TableT>
+__global__ void __launch_bounds__(128) w9y_fused_pub_key_idx_scatter_kernel(
+    const c10::BFloat16* __restrict__ all_lat,
+    const c10::BFloat16* __restrict__ wk,
+    const c10::BFloat16* __restrict__ k_norm_w,
+    const int64_t* __restrict__ rope_starts,
+    const int64_t* __restrict__ scatter_starts,
+    const float* __restrict__ rope_table,
+    int64_t rope_dim,
+    c10::BFloat16* __restrict__ key_cache,
+    const TableT* __restrict__ key_table,
+    int64_t bs_k, int64_t tc_k, int64_t crows_k,
+    c10::BFloat16* __restrict__ idx_cache,
+    const TableT* __restrict__ idx_table,
+    int64_t bs_i, int64_t tc_i, int64_t crows_i,
+    int64_t rows_ratio,
+    int64_t rows_per_req,
+    float eps) {
+  __shared__ float s_lat[512];
+  __shared__ float s_idx[128];
+  __shared__ float s_sum_sq[4];
+
+  const int64_t g = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const int64_t req = g / rows_per_req;
+  const int64_t rpos = rope_starts[g];
+  const int64_t logical = w5_floor_div_i64(scatter_starts[g], rows_ratio);
+
+  const uint2* lat_u2 = reinterpret_cast<const uint2*>(all_lat + g * 512);
+  const uint2 v2 = lat_u2[tid];
+  const c10::BFloat16* bp = reinterpret_cast<const c10::BFloat16*>(&v2);
+  s_lat[tid * 4 + 0] = static_cast<float>(bp[0]);
+  s_lat[tid * 4 + 1] = static_cast<float>(bp[1]);
+  s_lat[tid * 4 + 2] = static_cast<float>(bp[2]);
+  s_lat[tid * 4 + 3] = static_cast<float>(bp[3]);
+  __syncthreads();
+
+  const float* rt = rope_table + rpos * rope_dim;
+  const int32_t half_rd = static_cast<int32_t>(rope_dim >> 1);
+
+  {
+    const int64_t pg = w5_floor_div_i64(logical, bs_k);
+    const int64_t in_blk = logical - pg * bs_k;
+    if (pg >= 0 && pg < tc_k) {
+      const int64_t page = static_cast<int64_t>(key_table[req * tc_k + pg]);
+      const int64_t target = page * bs_k + in_blk;
+      if (target >= 0 && target < crows_k) {
+        c10::BFloat16* k_dst = key_cache + target * 512;
+        const int32_t k_rope_start = 512 - static_cast<int32_t>(rope_dim);
+#pragma unroll
+        for (int32_t pass = 0; pass < 4; ++pass) {
+          const int32_t col = pass * 128 + tid;
+          float val = s_lat[col];
+          if (col >= k_rope_start) {
+            const int32_t pair = (col - k_rope_start) >> 1;
+            const float re = s_lat[col & ~1];
+            const float im = s_lat[(col & ~1) + 1];
+            const float c = rt[pair];
+            const float s = rt[pair + half_rd];
+            const float rot = (col & 1) ? (im * c + re * s) : (re * c - im * s);
+            val = static_cast<float>(static_cast<c10::BFloat16>(rot));
+          }
+          float mx = fabsf(val);
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+          const float raw = fminf(fmaxf(mx, 6.0f * 0x1p-9f) * (1.0f / 6.0f), 448.0f);
+          const c10::Float8_e4m3fn rounded(raw);
+          const float scale = static_cast<float>(rounded);
+          const uint8_t code = w9y_fp4_round_even(val, scale);
+          k_dst[col] = static_cast<c10::BFloat16>(w9y_fp4_decode(code) * scale);
+        }
+      }
+    }
+  }
+
+  {
+    const int64_t pg = w5_floor_div_i64(logical, bs_i);
+    const int64_t in_blk = logical - pg * bs_i;
+    if (pg >= 0 && pg < tc_i) {
+      const int64_t page = static_cast<int64_t>(idx_table[req * tc_i + pg]);
+      const int64_t target = page * bs_i + in_blk;
+      if (target >= 0 && target < crows_i) {
+        const uint4* wk_row = reinterpret_cast<const uint4*>(wk + static_cast<int64_t>(tid) * 512);
+        float acc = 0.0f;
+        for (int32_t k = 0; k < 64; ++k) {
+          const uint4 w8 = __ldg(wk_row + k);
+          const c10::BFloat16* wb = reinterpret_cast<const c10::BFloat16*>(&w8);
+          const int32_t base = k * 8;
+#pragma unroll
+          for (int32_t j = 0; j < 8; ++j) {
+            acc = fmaf(s_lat[base + j], static_cast<float>(wb[j]), acc);
+          }
+        }
+        const float proj = static_cast<float>(static_cast<c10::BFloat16>(acc));
+        float sq = proj * proj;
+#pragma unroll
+        for (int32_t off = 16; off > 0; off >>= 1) {
+          sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        }
+        if (lane == 0) s_sum_sq[wid] = sq;
+        __syncthreads();
+        const float inv_rms =
+            rsqrtf((s_sum_sq[0] + s_sum_sq[1] + s_sum_sq[2] + s_sum_sq[3]) * (1.0f / 128.0f) + eps);
+        const float norm_v = static_cast<float>(
+            static_cast<c10::BFloat16>(proj * inv_rms * static_cast<float>(k_norm_w[tid])));
+        s_idx[tid] = norm_v;
+        __syncthreads();
+
+        float ival = norm_v;
+        const int32_t i_rope_start = 128 - static_cast<int32_t>(rope_dim);
+        if (tid >= i_rope_start) {
+          const int32_t pair = (tid - i_rope_start) >> 1;
+          const float re = s_idx[tid & ~1];
+          const float im = s_idx[(tid & ~1) + 1];
+          const float c = rt[pair];
+          const float s = rt[pair + half_rd];
+          const float rot = (tid & 1) ? (im * c + re * s) : (re * c - im * s);
+          ival = static_cast<float>(static_cast<c10::BFloat16>(rot));
+        }
+        float imx = fabsf(ival);
+#pragma unroll
+        for (int32_t off = 16; off > 0; off >>= 1) {
+          imx = fmaxf(imx, __shfl_xor_sync(0xffffffffu, imx, off));
+        }
+        const float raw = fmaxf(imx, 6.0f * 0x1p-126f) * (1.0f / 6.0f);
+        const uint32_t bits = __float_as_uint(raw);
+        const int32_t exponent = static_cast<int32_t>((bits >> 23) & 255u) - 127 +
+                                 ((bits & 0x7fffffu) != 0);
+        const float iscale = ldexpf(1.0f, exponent);
+        const uint8_t icode = w9y_fp4_round_even(ival, iscale);
+        c10::BFloat16* i_dst = idx_cache + target * 128;
+        i_dst[tid] = static_cast<c10::BFloat16>(w9y_fp4_decode(icode) * iscale);
+      }
+    }
+  }
+}
+
+
+// Wave 9Z-2: 1-Kernel Fused pair_pool_norm_512 + park_tail_512 + wk_gemv + k_norm + idx_rope_fp4 + key_rope_fp4 + scatter_2caches!
+template <typename TableT>
+__device__ __forceinline__ int64_t w9z_pp_state_slot(
+    int64_t pos, const TableT* tbl, int64_t tcols, int64_t bs) {
+  const int64_t blk = static_cast<int64_t>(tbl[(pos / bs) % tcols]);
+  return (blk < 0 ? 0 : blk) * 32 + (pos & 31);
+}
+
+template <typename TableT>
+__global__ void __launch_bounds__(128) w9z_fused_pair_pool_pub_scatter_kernel(
+    const float* __restrict__ fused_kv_gate,
+    const TableT* __restrict__ swa_table,
+    float* __restrict__ value_state,
+    float* __restrict__ score_state,
+    const int64_t* __restrict__ positions,
+    const c10::BFloat16* __restrict__ comp_norm_w,
+    const c10::BFloat16* __restrict__ wk,
+    const c10::BFloat16* __restrict__ k_norm_w,
+    const float* __restrict__ rope_table,
+    int64_t rope_dim,
+    c10::BFloat16* __restrict__ key_cache,
+    const TableT* __restrict__ key_table,
+    int64_t bs_k, int64_t tc_k, int64_t crows_k,
+    c10::BFloat16* __restrict__ idx_cache,
+    const TableT* __restrict__ idx_table,
+    int64_t bs_i, int64_t tc_i, int64_t crows_i,
+    int64_t swa_tcols, int64_t swa_bs,
+    int64_t per_req_q, int64_t groups_per_req,
+    float comp_eps, float idx_eps) {
+  __shared__ float s_lat[512];
+  __shared__ float s_idx[128];
+  __shared__ float s_wsq[4];
+
+  const int64_t g = static_cast<int64_t>(blockIdx.x);
+  const int64_t req = g / groups_per_req;
+  const int64_t grp = g - req * groups_per_req;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+  constexpr int64_t kDim = 512;
+
+  const int64_t q_base = req * per_req_q;
+  const int64_t start = positions[q_base];
+  const bool is_tree3b = false;
+  const int64_t b_slot = per_req_q - 2;
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
+  const bool is_tree_2b = (pos_b == start + 1 || pos_b == start + 2);
+  const int64_t branch_depth = (pos_b == start + 2) ? 1 : 0;
+
+  int64_t rope_pos = (start / 2 + grp) * 2;
+  int64_t scat_pos = rope_pos;
+  const float* v0_ptr = nullptr;
+  const float* s0_ptr = nullptr;
+  const float* v1_ptr = nullptr;
+  const float* s1_ptr = nullptr;
+  const TableT* req_swa = swa_table + req * swa_tcols;
+
+  if (is_tree3b && grp >= 3) {
+    if (grp == 3) {
+      if ((start & 1) == 0) {
+        rope_pos = start; scat_pos = start + 6;
+        v0_ptr = fused_kv_gate + (q_base + 0) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + 6) * 1024;
+      } else {
+        rope_pos = start + 1; scat_pos = start + 5;
+        v0_ptr = fused_kv_gate + (q_base + 6) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + 7) * 1024;
+      }
+    } else {
+      if ((start & 1) == 0) {
+        rope_pos = start + 2; scat_pos = start + 8;
+        v0_ptr = fused_kv_gate + (q_base + 8) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + 9) * 1024;
+      } else {
+        rope_pos = start + 1; scat_pos = start + 7;
+        v0_ptr = fused_kv_gate + (q_base + 1) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + 8) * 1024;
+      }
+    }
+    s0_ptr = v0_ptr + kDim;
+    s1_ptr = v1_ptr + kDim;
+  } else if (is_tree_2b && grp == groups_per_req - 1) {
+    if (branch_depth == 0) {
+      if ((start & 1) == 0) {
+        rope_pos = start; scat_pos = start + b_slot;
+        v0_ptr = fused_kv_gate + (q_base + 0) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + b_slot) * 1024;
+      } else {
+        rope_pos = start + 1; scat_pos = start + b_slot - 1;
+        v0_ptr = fused_kv_gate + (q_base + b_slot) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + b_slot + 1) * 1024;
+      }
+    } else {
+      if ((start & 1) == 0) {
+        rope_pos = start + 2; scat_pos = start + b_slot;
+        v0_ptr = fused_kv_gate + (q_base + b_slot) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + b_slot + 1) * 1024;
+      } else {
+        rope_pos = start + 1; scat_pos = start + b_slot - 1;
+        v0_ptr = fused_kv_gate + (q_base + 1) * 1024;
+        v1_ptr = fused_kv_gate + (q_base + b_slot) * 1024;
+      }
+    }
+    s0_ptr = v0_ptr + kDim;
+    s1_ptr = v1_ptr + kDim;
+  } else {
+    const int64_t first_row = rope_pos - start;
+    if (first_row >= 0) {
+      v0_ptr = fused_kv_gate + (q_base + first_row) * 1024;
+      s0_ptr = v0_ptr + kDim;
+    } else {
+      const int64_t old_slot = w9z_pp_state_slot(rope_pos, req_swa, swa_tcols, swa_bs);
+      v0_ptr = value_state + old_slot * kDim;
+      s0_ptr = score_state + old_slot * kDim;
+    }
+    v1_ptr = fused_kv_gate + (q_base + first_row + 1) * 1024;
+    s1_ptr = v1_ptr + kDim;
+  }
+
+  const float4 v0 = reinterpret_cast<const float4*>(v0_ptr)[tid];
+  const float4 s0 = reinterpret_cast<const float4*>(s0_ptr)[tid];
+  const float4 v1 = reinterpret_cast<const float4*>(v1_ptr)[tid];
+  const float4 s1 = reinterpret_cast<const float4*>(s1_ptr)[tid];
+  auto pool_round = [](float a0, float b0, float a1, float b1) -> float {
+    const float mx = fmaxf(b0, b1);
+    const float e0 = __expf(b0 - mx);
+    const float e1 = __expf(b1 - mx);
+    const float inv = __frcp_rn(e0 + e1);
+    return static_cast<float>(static_cast<c10::BFloat16>(fmaf(a0, e0 * inv, a1 * (e1 * inv))));
+  };
+  const float r0 = pool_round(v0.x, s0.x, v1.x, s1.x);
+  const float r1 = pool_round(v0.y, s0.y, v1.y, s1.y);
+  const float r2 = pool_round(v0.z, s0.z, v1.z, s1.z);
+  const float r3 = pool_round(v0.w, s0.w, v1.w, s1.w);
+
+  float sq = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+  if (lane == 0) s_wsq[wid] = sq;
+  __syncthreads();
+  const float inv_rms = rsqrtf((s_wsq[0] + s_wsq[1] + s_wsq[2] + s_wsq[3]) * (1.0f / 512.0f) + comp_eps);
+  const int32_t col4 = tid * 4;
+  s_lat[col4 + 0] = static_cast<float>(static_cast<c10::BFloat16>(r0 * inv_rms * static_cast<float>(comp_norm_w[col4 + 0])));
+  s_lat[col4 + 1] = static_cast<float>(static_cast<c10::BFloat16>(r1 * inv_rms * static_cast<float>(comp_norm_w[col4 + 1])));
+  s_lat[col4 + 2] = static_cast<float>(static_cast<c10::BFloat16>(r2 * inv_rms * static_cast<float>(comp_norm_w[col4 + 2])));
+  s_lat[col4 + 3] = static_cast<float>(static_cast<c10::BFloat16>(r3 * inv_rms * static_cast<float>(comp_norm_w[col4 + 3])));
+
+#pragma unroll
+  for (int sub = 0; sub < 2; ++sub) {
+    const int64_t row = grp * 2 + sub;
+    int64_t park_pos = start + row;
+    bool do_park = false;
+    if (is_tree3b && row >= 6) {
+      if ((positions[q_base + row] & 1) == 0) {
+        park_pos = (start + (start & 1)) + ((row < 8) ? 6 : 8);
+        do_park = true;
+      }
+    } else if (is_tree_2b && row >= b_slot) {
+      if ((positions[q_base + row] & 1) == 0) {
+        park_pos = (start + (start & 1)) + b_slot;
+        do_park = true;
+      }
+    } else {
+      do_park = ((park_pos & 1) == 0);
+    }
+    if (do_park) {
+      const int64_t slot = w9z_pp_state_slot(park_pos, req_swa, swa_tcols, swa_bs);
+      reinterpret_cast<float4*>(value_state + slot * kDim)[tid] =
+          reinterpret_cast<const float4*>(fused_kv_gate + (q_base + row) * 1024)[tid];
+      reinterpret_cast<float4*>(score_state + slot * kDim)[tid] =
+          reinterpret_cast<const float4*>(fused_kv_gate + (q_base + row) * 1024 + kDim)[tid];
+    }
+  }
+  __syncthreads();
+
+  const int64_t logical = w5_floor_div_i64(scat_pos, 2);
+  const float* rt = rope_table + rope_pos * rope_dim;
+  const int32_t half_rd = static_cast<int32_t>(rope_dim >> 1);
+  {
+    const int64_t pg = w5_floor_div_i64(logical, bs_k);
+    const int64_t in_blk = logical - pg * bs_k;
+    if (pg >= 0 && pg < tc_k) {
+      const int64_t target = static_cast<int64_t>(key_table[req * tc_k + pg]) * bs_k + in_blk;
+      if (target >= 0 && target < crows_k) {
+        c10::BFloat16* k_dst = key_cache + target * 512;
+        const int32_t k_rs = 512 - static_cast<int32_t>(rope_dim);
+#pragma unroll
+        for (int32_t pass = 0; pass < 4; ++pass) {
+          const int32_t col = pass * 128 + tid;
+          float val = s_lat[col];
+          if (col >= k_rs) {
+            const int32_t pair = (col - k_rs) >> 1;
+            const float re = s_lat[col & ~1], im = s_lat[(col & ~1) + 1];
+            const float c = rt[pair], s = rt[pair + half_rd];
+            const float rot = (col & 1) ? fmaf(im, c, re * s) : fmaf(re, c, -(im * s));
+            val = static_cast<float>(static_cast<c10::BFloat16>(rot));
+          }
+          float mx = fabsf(val);
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+          const float raw = fminf(fmaxf(mx, 6.0f * 0x1p-9f) * (1.0f / 6.0f), 448.0f);
+          const c10::Float8_e4m3fn rounded(raw);
+          const float scale = static_cast<float>(rounded);
+          k_dst[col] = static_cast<c10::BFloat16>(w9y_fp4_decode(w9y_fp4_round_even(val, scale)) * scale);
+        }
+      }
+    }
+  }
+  {
+    const int64_t pg = w5_floor_div_i64(logical, bs_i);
+    const int64_t in_blk = logical - pg * bs_i;
+    if (pg >= 0 && pg < tc_i) {
+      const int64_t target = static_cast<int64_t>(idx_table[req * tc_i + pg]) * bs_i + in_blk;
+      if (target >= 0 && target < crows_i) {
+        const uint4* wk_row = reinterpret_cast<const uint4*>(wk + static_cast<int64_t>(tid) * 512);
+        float acc = 0.0f;
+        for (int32_t k = 0; k < 64; ++k) {
+          const uint4 w8 = __ldg(wk_row + k);
+          const c10::BFloat16* wb = reinterpret_cast<const c10::BFloat16*>(&w8);
+          const int32_t base = k * 8;
+#pragma unroll
+          for (int32_t j = 0; j < 8; ++j) acc = fmaf(s_lat[base + j], static_cast<float>(wb[j]), acc);
+        }
+        const float proj = static_cast<float>(static_cast<c10::BFloat16>(acc));
+        float isq = proj * proj;
+#pragma unroll
+        for (int32_t off = 16; off > 0; off >>= 1) isq += __shfl_xor_sync(0xffffffffu, isq, off);
+        if (lane == 0) s_wsq[wid] = isq;
+        __syncthreads();
+        const float iinv = rsqrtf((s_wsq[0] + s_wsq[1] + s_wsq[2] + s_wsq[3]) * (1.0f / 128.0f) + idx_eps);
+        const float nv = static_cast<float>(static_cast<c10::BFloat16>(proj * iinv * static_cast<float>(k_norm_w[tid])));
+        s_idx[tid] = nv;
+        __syncthreads();
+        float ival = nv;
+        const int32_t i_rs = 128 - static_cast<int32_t>(rope_dim);
+        if (tid >= i_rs) {
+          const int32_t pair = (tid - i_rs) >> 1;
+          const float re = s_idx[tid & ~1], im = s_idx[(tid & ~1) + 1];
+          const float c = rt[pair], s = rt[pair + half_rd];
+          const float rot = (tid & 1) ? fmaf(im, c, re * s) : fmaf(re, c, -(im * s));
+          ival = static_cast<float>(static_cast<c10::BFloat16>(rot));
+        }
+        float imx = fabsf(ival);
+#pragma unroll
+        for (int32_t off = 16; off > 0; off >>= 1) imx = fmaxf(imx, __shfl_xor_sync(0xffffffffu, imx, off));
+        const float raw = fmaxf(imx, 6.0f * 0x1p-126f) * (1.0f / 6.0f);
+        const uint32_t bits = __float_as_uint(raw);
+        const int32_t exp = static_cast<int32_t>((bits >> 23) & 255u) - 127 + ((bits & 0x7fffffu) != 0);
+        const float iscale = ldexpf(1.0f, exp);
+        idx_cache[target * 128 + tid] = static_cast<c10::BFloat16>(w9y_fp4_decode(w9y_fp4_round_even(ival, iscale)) * iscale);
+      }
+    }
+  }
+}
+
+
+__global__ void __launch_bounds__(128) w9y_idx_hw_gemm_bf16_kernel(
+    const c10::BFloat16* __restrict__ hidden,
+    const c10::BFloat16* __restrict__ weight,
+    c10::BFloat16* __restrict__ out,
+    int32_t M, int32_t N, int32_t K) {
+  const int32_t n = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || n >= N) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t vec_k = K >> 3;
+  const uint4* xp = reinterpret_cast<const uint4*>(hidden + static_cast<int64_t>(m) * K);
+  const uint4* wp = reinterpret_cast<const uint4*>(weight + static_cast<int64_t>(n) * K);
+  float acc = 0.0f;
+  for (int32_t i = tid; i < vec_k; i += 128) {
+    const uint4 xv = __ldg(xp + i);
+    const uint4 wv = __ldg(wp + i);
+    const c10::BFloat16* xb = reinterpret_cast<const c10::BFloat16*>(&xv);
+    const c10::BFloat16* wb = reinterpret_cast<const c10::BFloat16*>(&wv);
+#pragma unroll
+    for (int32_t j = 0; j < 8; ++j) {
+      acc = fmaf(static_cast<float>(xb[j]), static_cast<float>(wb[j]), acc);
+    }
+  }
+  __shared__ float s_w[4];
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  }
+  if (lane == 0) s_w[wid] = acc;
+  __syncthreads();
+  if (tid == 0) {
+    out[static_cast<int64_t>(m) * N + n] =
+        static_cast<c10::BFloat16>(s_w[0] + s_w[1] + s_w[2] + s_w[3]);
+  }
+}
+
+}  // namespace
+
+void v13_w9y_build_chained_pass2_q8(
+    const torch::Tensor& in_tokens,
+    const torch::Tensor& in_positions,
+    const torch::Tensor& pass1_ids,
+    torch::Tensor& out_tokens2,
+    torch::Tensor& out_positions2) {
+  const int64_t B = pass1_ids.size(0);
+  const int64_t out_cols = pass1_ids.size(1);
+  CHECK_EQ(in_tokens.numel(), B * 5);
+  CHECK_EQ(in_positions.numel(), B * 5);
+  CHECK_EQ(out_tokens2.numel(), B * 8);
+  CHECK_EQ(out_positions2.numel(), B * 8);
+  torch::DeviceGuard guard(pass1_ids.device());
+  const auto stream = current_musa_stream(pass1_ids.device());
+  const uint32_t blocks = static_cast<uint32_t>((B * 8 + 63) / 64);
+  if (in_tokens.scalar_type() == torch::kInt64 && in_positions.scalar_type() == torch::kInt64) {
+    w9y_build_chained_pass2_q8_kernel<int64_t, int64_t><<<blocks, 64, 0, stream>>>(
+        in_tokens.data_ptr<int64_t>(), in_positions.data_ptr<int64_t>(),
+        pass1_ids.data_ptr<int64_t>(), out_tokens2.data_ptr<int64_t>(),
+        out_positions2.data_ptr<int64_t>(), B, out_cols);
+  } else if (in_tokens.scalar_type() == torch::kInt32 && in_positions.scalar_type() == torch::kInt64) {
+    w9y_build_chained_pass2_q8_kernel<int32_t, int64_t><<<blocks, 64, 0, stream>>>(
+        in_tokens.data_ptr<int32_t>(), in_positions.data_ptr<int64_t>(),
+        pass1_ids.data_ptr<int64_t>(), out_tokens2.data_ptr<int64_t>(),
+        out_positions2.data_ptr<int64_t>(), B, out_cols);
+  } else if (in_tokens.scalar_type() == torch::kInt64 && in_positions.scalar_type() == torch::kInt32) {
+    w9y_build_chained_pass2_q8_kernel<int64_t, int32_t><<<blocks, 64, 0, stream>>>(
+        in_tokens.data_ptr<int64_t>(), in_positions.data_ptr<int32_t>(),
+        pass1_ids.data_ptr<int64_t>(), out_tokens2.data_ptr<int64_t>(),
+        out_positions2.data_ptr<int64_t>(), B, out_cols);
+  } else {
+    w9y_build_chained_pass2_q8_kernel<int32_t, int32_t><<<blocks, 64, 0, stream>>>(
+        in_tokens.data_ptr<int32_t>(), in_positions.data_ptr<int32_t>(),
+        pass1_ids.data_ptr<int64_t>(), out_tokens2.data_ptr<int64_t>(),
+        out_positions2.data_ptr<int64_t>(), B, out_cols);
+  }
+  check_musa_kernel_launch("w9y_build_chained_pass2_q8");
+}
+
+void v13_w9y_dspark_reduce_tp_top2_depth1_prob(
+    const torch::Tensor& gathered_packed,
+    const torch::Tensor& margin0_in,
+    torch::Tensor& prev_main_inout,
+    torch::Tensor& prev_alt_inout,
+    torch::Tensor& best_depth_out,
+    torch::Tensor& tokens_out,
+    torch::Tensor& prod_p_out,
+    torch::Tensor& eff_p01_out,
+    float low_conf_margin,
+    float d1_margin_bias) {
+  const torch::Tensor gp = gathered_packed.contiguous();
+  const int64_t world = gp.size(0);
+  const int64_t B = gp.size(1);
+  const int64_t out_cols = tokens_out.size(1);
+  torch::DeviceGuard guard(gp.device());
+  const auto stream = current_musa_stream(gp.device());
+  w9y_dspark_reduce_tp_top2_depth1_prob_kernel<<<static_cast<uint32_t>(B), 32, 0, stream>>>(
+      gp.data_ptr<int32_t>(), margin0_in.data_ptr<float>(),
+      prev_main_inout.data_ptr<int64_t>(), prev_alt_inout.data_ptr<int64_t>(),
+      best_depth_out.data_ptr<int32_t>(), tokens_out.data_ptr<int64_t>(),
+      prod_p_out.data_ptr<float>(), eff_p01_out.data_ptr<float>(),
+      world, B, out_cols, low_conf_margin, d1_margin_bias);
+  check_musa_kernel_launch("w9y_dspark_reduce_tp_top2_depth1_prob");
+}
+
+void v13_w9y_dspark_reduce_tp_prob_chain(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_main_inout,
+    torch::Tensor& tokens_out,
+    torch::Tensor& prod_p_inout,
+    const torch::Tensor& eff_p01_in,
+    int64_t col,
+    bool finalize_flag,
+    float chain_ratio) {
+  const torch::Tensor gp = gathered_packed.contiguous();
+  const int64_t world = gp.size(0);
+  const int64_t B = gp.size(1);
+  const int64_t out_cols = tokens_out.size(1);
+  torch::DeviceGuard guard(gp.device());
+  const auto stream = current_musa_stream(gp.device());
+  w9y_dspark_reduce_tp_prob_chain_kernel<<<static_cast<uint32_t>(B), 32, 0, stream>>>(
+      gp.data_ptr<int32_t>(), prev_main_inout.data_ptr<int64_t>(),
+      tokens_out.data_ptr<int64_t>(), prod_p_inout.data_ptr<float>(),
+      eff_p01_in.data_ptr<float>(), world, B, out_cols, col,
+      finalize_flag ? 1 : 0, chain_ratio);
+  check_musa_kernel_launch("w9y_dspark_reduce_tp_prob_chain");
+}
+
+void v13_w9z_fused_pair_pool_pub_scatter(
+    const torch::Tensor& fused_kv_gate,
+    const torch::Tensor& swa_table,
+    torch::Tensor& value_state,
+    torch::Tensor& score_state,
+    const torch::Tensor& positions,
+    const torch::Tensor& comp_norm_weight,
+    const torch::Tensor& wk_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& rope_table,
+    torch::Tensor& key_cache,
+    const torch::Tensor& key_table,
+    torch::Tensor& idx_cache,
+    const torch::Tensor& idx_table,
+    int64_t swa_block_size,
+    int64_t num_reqs,
+    int64_t per_req_q,
+    double comp_eps,
+    double idx_eps) {
+  torch::DeviceGuard guard(fused_kv_gate.device());
+  const auto stream = current_musa_stream(fused_kv_gate.device());
+  const auto fg = fused_kv_gate.contiguous();
+  const auto stbl = swa_table.contiguous();
+  const auto pos = positions.contiguous();
+  const auto cnw = comp_norm_weight.contiguous();
+  const auto wk = wk_weight.contiguous();
+  const auto knw = k_norm_weight.contiguous();
+  const auto rt = rope_table.contiguous();
+  const auto kt = key_table.contiguous();
+  const auto it = idx_table.contiguous();
+  const int64_t gpr = per_req_q / 2;
+  const int64_t total_g = num_reqs * gpr;
+  if (total_g == 0) return;
+  const int64_t bs_k = key_cache.size(1), crows_k = key_cache.size(0) * bs_k;
+  const int64_t bs_i = idx_cache.size(1), crows_i = idx_cache.size(0) * bs_i;
+  if (stbl.scalar_type() == torch::kInt32 && kt.scalar_type() == torch::kInt32 && it.scalar_type() == torch::kInt32) {
+    w9z_fused_pair_pool_pub_scatter_kernel<int32_t><<<static_cast<uint32_t>(total_g), 128, 0, stream>>>(
+        fg.data_ptr<float>(), stbl.data_ptr<int32_t>(),
+        value_state.data_ptr<float>(), score_state.data_ptr<float>(),
+        pos.data_ptr<int64_t>(), cnw.data_ptr<c10::BFloat16>(),
+        wk.data_ptr<c10::BFloat16>(), knw.data_ptr<c10::BFloat16>(),
+        rt.data_ptr<float>(), rt.size(1),
+        key_cache.data_ptr<c10::BFloat16>(), kt.data_ptr<int32_t>(), bs_k, kt.size(1), crows_k,
+        idx_cache.data_ptr<c10::BFloat16>(), it.data_ptr<int32_t>(), bs_i, it.size(1), crows_i,
+        stbl.size(1), swa_block_size, per_req_q, gpr,
+        static_cast<float>(comp_eps), static_cast<float>(idx_eps));
+  } else {
+    const auto st64 = stbl.to(torch::kInt64).contiguous();
+    const auto kt64 = kt.to(torch::kInt64).contiguous();
+    const auto it64 = it.to(torch::kInt64).contiguous();
+    w9z_fused_pair_pool_pub_scatter_kernel<int64_t><<<static_cast<uint32_t>(total_g), 128, 0, stream>>>(
+        fg.data_ptr<float>(), st64.data_ptr<int64_t>(),
+        value_state.data_ptr<float>(), score_state.data_ptr<float>(),
+        pos.data_ptr<int64_t>(), cnw.data_ptr<c10::BFloat16>(),
+        wk.data_ptr<c10::BFloat16>(), knw.data_ptr<c10::BFloat16>(),
+        rt.data_ptr<float>(), rt.size(1),
+        key_cache.data_ptr<c10::BFloat16>(), kt64.data_ptr<int64_t>(), bs_k, kt64.size(1), crows_k,
+        idx_cache.data_ptr<c10::BFloat16>(), it64.data_ptr<int64_t>(), bs_i, it64.size(1), crows_i,
+        st64.size(1), swa_block_size, per_req_q, gpr,
+        static_cast<float>(comp_eps), static_cast<float>(idx_eps));
+  }
+  check_musa_kernel_launch("V4.1 W9Z fused pair_pool + park + pub_scatter");
+}
+
+
+void v13_w9y_fused_pub_key_idx_scatter(
+    const torch::Tensor& all_lat,
+    const torch::Tensor& wk_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& rope_starts,
+    const torch::Tensor& scatter_starts,
+    const torch::Tensor& rope_table,
+    torch::Tensor& key_cache,
+    const torch::Tensor& key_table,
+    torch::Tensor& idx_cache,
+    const torch::Tensor& idx_table,
+    int64_t rows_ratio,
+    int64_t num_reqs,
+    int64_t rows_per_req,
+    double norm_eps) {
+  const torch::Tensor lat_c = all_lat.contiguous();
+  const torch::Tensor wk_c = wk_weight.contiguous();
+  const torch::Tensor kn_c = k_norm_weight.contiguous();
+  const torch::Tensor rs_c = rope_starts.contiguous();
+  const torch::Tensor ss_c = scatter_starts.contiguous();
+  const torch::Tensor rt_c = rope_table.contiguous();
+  const torch::Tensor kt_c = key_table.contiguous();
+  const torch::Tensor it_c = idx_table.contiguous();
+  const int64_t G = lat_c.size(0);
+  CHECK_EQ(lat_c.size(1), 512);
+  CHECK_EQ(wk_c.size(0), 128);
+  CHECK_EQ(wk_c.size(1), 512);
+  CHECK_EQ(kn_c.numel(), 128);
+  CHECK_EQ(G, num_reqs * rows_per_req);
+  torch::DeviceGuard guard(lat_c.device());
+  const auto stream = current_musa_stream(lat_c.device());
+  auto launch = [&](auto* kt_ptr, auto* it_ptr) {
+    w9y_fused_pub_key_idx_scatter_kernel<<<static_cast<uint32_t>(G), 128, 0, stream>>>(
+        lat_c.data_ptr<c10::BFloat16>(),
+        wk_c.data_ptr<c10::BFloat16>(),
+        kn_c.data_ptr<c10::BFloat16>(),
+        rs_c.data_ptr<int64_t>(),
+        ss_c.data_ptr<int64_t>(),
+        rt_c.data_ptr<float>(),
+        rt_c.size(1),
+        key_cache.data_ptr<c10::BFloat16>(),
+        kt_ptr,
+        key_cache.size(1), kt_c.size(1), key_cache.size(0) * key_cache.size(1),
+        idx_cache.data_ptr<c10::BFloat16>(),
+        it_ptr,
+        idx_cache.size(1), it_c.size(1), idx_cache.size(0) * idx_cache.size(1),
+        rows_ratio,
+        rows_per_req,
+        static_cast<float>(norm_eps));
+  };
+  if (kt_c.scalar_type() == torch::kInt32) {
+    launch(kt_c.data_ptr<int32_t>(), it_c.data_ptr<int32_t>());
+  } else {
+    launch(kt_c.data_ptr<int64_t>(), it_c.data_ptr<int64_t>());
+  }
+  check_musa_kernel_launch("w9y_fused_pub_key_idx_scatter");
+}
+
+torch::Tensor v13_w9y_idx_hw_gemm_bf16(
+    const torch::Tensor& hidden_bf16,
+    const torch::Tensor& scaled_hw_bf16) {
+  const torch::Tensor xc = hidden_bf16.contiguous();
+  const torch::Tensor wc = scaled_hw_bf16.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  const int64_t N = wc.size(0);
+  CHECK_EQ(wc.size(1), K);
+  CHECK_EQ(K % 8, 0);
+  torch::DeviceGuard guard(xc.device());
+  torch::Tensor out = torch::empty({M, N}, xc.options());
+  if (M == 0 || N == 0) return out;
+  const auto stream = current_musa_stream(xc.device());
+  w9y_idx_hw_gemm_bf16_kernel<<<dim3(static_cast<uint32_t>(N), static_cast<uint32_t>(M), 1), 128, 0, stream>>>(
+      xc.data_ptr<c10::BFloat16>(), wc.data_ptr<c10::BFloat16>(), out.data_ptr<c10::BFloat16>(),
+      static_cast<int32_t>(M), static_cast<int32_t>(N), static_cast<int32_t>(K));
+  check_musa_kernel_launch("w9y_idx_hw_gemm_bf16");
+  return out;
 }
 
 void v13_w8r_assemble_tree_step(
@@ -12819,6 +14136,116 @@ void v13_w8r_assemble_tree_step(
         positions_inout.data_ptr<int32_t>(), B, dsp_cols, suf_cols, K, Q, pos_axes, always_tree_dspark);
   }
   check_musa_kernel_launch("w8r_assemble_tree_step");
+}
+
+__global__ void w9x_pack_i32_to_u16_kernel(
+    const int32_t* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int64_t n_vec4) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec4) return;
+  const int4 v = reinterpret_cast<const int4*>(src)[i];
+  const uint16_t a0 = (v.x < 0) ? uint16_t{65535} : static_cast<uint16_t>(v.x);
+  const uint16_t a1 = (v.y < 0) ? uint16_t{65535} : static_cast<uint16_t>(v.y);
+  const uint16_t a2 = (v.z < 0) ? uint16_t{65535} : static_cast<uint16_t>(v.z);
+  const uint16_t a3 = (v.w < 0) ? uint16_t{65535} : static_cast<uint16_t>(v.w);
+  reinterpret_cast<uint2*>(dst)[i] = make_uint2(
+      static_cast<uint32_t>(a0) | (static_cast<uint32_t>(a1) << 16),
+      static_cast<uint32_t>(a2) | (static_cast<uint32_t>(a3) << 16));
+}
+
+__global__ void w9x_unpack_u16_to_i32_kernel(
+    const uint16_t* __restrict__ src,
+    int32_t* __restrict__ dst,
+    int64_t n_vec4) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_vec4) return;
+  const uint2 p = reinterpret_cast<const uint2*>(src)[i];
+  const uint32_t u0 = p.x & 0xFFFFu;
+  const uint32_t u1 = p.x >> 16;
+  const uint32_t u2 = p.y & 0xFFFFu;
+  const uint32_t u3 = p.y >> 16;
+  reinterpret_cast<int4*>(dst)[i] = make_int4(
+      (u0 == 65535u) ? -1 : static_cast<int32_t>(u0),
+      (u1 == 65535u) ? -1 : static_cast<int32_t>(u1),
+      (u2 == 65535u) ? -1 : static_cast<int32_t>(u2),
+      (u3 == 65535u) ? -1 : static_cast<int32_t>(u3));
+}
+
+__global__ void w9x_split_2cols_bf16_kernel(
+    const uint4* __restrict__ src,
+    uint4* __restrict__ dst0,
+    uint4* __restrict__ dst1,
+    int64_t rows,
+    int64_t v0,
+    int64_t v1) {
+  const int64_t vt = v0 + v1;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = rows * vt;
+  if (idx >= total) return;
+  const int64_t r = idx / vt;
+  const int64_t c = idx - r * vt;
+  const uint4 val = src[idx];
+  if (c < v0) {
+    dst0[r * v0 + c] = val;
+  } else {
+    dst1[r * v1 + (c - v0)] = val;
+  }
+}
+
+torch::Tensor v13_w9x_pack_i32_to_u16(const torch::Tensor& src_i32) {
+  const torch::Tensor sc = src_i32.contiguous();
+  const int64_t n = sc.numel();
+  CHECK_EQ(n % 4, 0);
+  torch::Tensor out = torch::empty(sc.sizes(), sc.options().dtype(torch::kInt16));
+  const int64_t nv = n >> 2;
+  if (nv > 0) {
+    auto stream = current_musa_stream(sc.device());
+    w9x_pack_i32_to_u16_kernel<<<static_cast<uint32_t>((nv + 255) / 256), 256, 0, stream>>>(
+        sc.data_ptr<int32_t>(), reinterpret_cast<uint16_t*>(out.data_ptr<int16_t>()), nv);
+    check_musa_kernel_launch("w9x_pack_i32_to_u16");
+  }
+  return out;
+}
+
+torch::Tensor v13_w9x_unpack_u16_to_i32(const torch::Tensor& src_u16) {
+  const torch::Tensor sc = src_u16.contiguous();
+  const int64_t n = sc.numel();
+  CHECK_EQ(n % 4, 0);
+  torch::Tensor out = torch::empty(sc.sizes(), sc.options().dtype(torch::kInt32));
+  const int64_t nv = n >> 2;
+  if (nv > 0) {
+    auto stream = current_musa_stream(sc.device());
+    w9x_unpack_u16_to_i32_kernel<<<static_cast<uint32_t>((nv + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(sc.data_ptr<int16_t>()), out.data_ptr<int32_t>(), nv);
+    check_musa_kernel_launch("w9x_unpack_u16_to_i32");
+  }
+  return out;
+}
+
+std::pair<torch::Tensor, torch::Tensor> v13_w9x_split_2cols_bf16(
+    const torch::Tensor& cat_bf16, int64_t cols0) {
+  const torch::Tensor sc = cat_bf16.contiguous();
+  const int64_t rows = sc.size(0);
+  const int64_t cols = sc.size(1);
+  const int64_t cols1 = cols - cols0;
+  CHECK_EQ(cols0 % 8, 0);
+  CHECK_EQ(cols1 % 8, 0);
+  torch::Tensor o0 = torch::empty({rows, cols0}, sc.options());
+  torch::Tensor o1 = torch::empty({rows, cols1}, sc.options());
+  const int64_t v0 = cols0 >> 3;
+  const int64_t v1 = cols1 >> 3;
+  const int64_t total = rows * (v0 + v1);
+  if (total > 0) {
+    auto stream = current_musa_stream(sc.device());
+    w9x_split_2cols_bf16_kernel<<<static_cast<uint32_t>((total + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(sc.data_ptr()),
+        reinterpret_cast<uint4*>(o0.data_ptr()),
+        reinterpret_cast<uint4*>(o1.data_ptr()),
+        rows, v0, v1);
+    check_musa_kernel_launch("w9x_split_2cols_bf16");
+  }
+  return {std::move(o0), std::move(o1)};
 }
 
 void v13_w8o_tree_2b_fix_idx_scores(

@@ -81,8 +81,8 @@ __global__ void swa_draft_read_kernel(const c10::BFloat16* cache,
 // W9R_SWA_TREE3B_HELPERS: branch_depth = -1 (linear), 0 (d0), 1 (d1), 2 (Q=10 3-Branch: 6..7=d0, 8..9=d1)
 __device__ __forceinline__ int64_t w8t_detect_tree_depth(
     int64_t queries, int64_t pos0, int64_t pos_b) {
-  if (queries == 10) return (pos_b == pos0 + 2) ? int64_t{2} : int64_t{-1};
-  if (queries != 6 && queries != 8) return -1;
+  // Wave 10A: Unified 2-branch tree (b_slot = Q-2) across Q in {6, 8, 10}!
+  if (queries != 6 && queries != 8 && queries != 10) return -1;
   if (pos_b == pos0 + 1) return 0;
   if (pos_b == pos0 + 2) return 1;
   return -1;
@@ -298,7 +298,7 @@ struct BatchedCompressedViews {
 // Wave 5C-OPT2: Templatized TableT/PosT to accept native int32 without cast kernels!
 template <bool HasCompressed, typename ExtraT, typename TableT, typename PosT>
 __global__ void swa_verify_read_batched_kernel(
-    const c10::BFloat16* __restrict__ cache,
+    c10::BFloat16* cache,
     const c10::BFloat16* __restrict__ current,
     const TableT* __restrict__ table,
     const PosT* __restrict__ positions,
@@ -316,7 +316,8 @@ __global__ void swa_verify_read_batched_kernel(
     int64_t queries,
     int64_t rows_per_req,
     int64_t padded_stride,
-    int64_t comp_ratio) {
+    int64_t comp_ratio,
+    int32_t do_fuse_scatter) {
   // W8O_SWA_BATCHED_TREE2B
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t row = static_cast<int64_t>(blockIdx.x);
@@ -344,12 +345,26 @@ __global__ void swa_verify_read_batched_kernel(
       HasCompressed ? extra + q_base * extra_columns : nullptr;
 
   const c10::BFloat16* source = nullptr;
+  c10::BFloat16* scatter_dst = nullptr;
   if (row < window) {
     if (history_position >= 0) {
       source = cache + physical * width;
     }
   } else if (row < compressed_start) {
-    source = current + (q_base + (row - window)) * width;
+    const int64_t q_local = row - window;
+    source = current + (q_base + q_local) * width;
+    if (do_fuse_scatter != 0) {
+      const int64_t write_pos = (is_tree_2b >= 0)
+          ? (position + q_local)
+          : static_cast<int64_t>(positions[q_base + q_local]);
+      const int64_t wblock =
+          static_cast<int64_t>(req_table[(write_pos / block_size) % table_columns]);
+      if (wblock >= 0) {
+        CUDA_KERNEL_ASSERT(wblock < physical_blocks);
+        const int64_t wslot = wblock * block_size + (write_pos % block_size);
+        scatter_dst = cache + wslot * width;
+      }
+    }
   } else if constexpr (HasCompressed) {
     const int64_t offset = row - compressed_start;
     const int64_t eq = extra_columns > 0 ? (offset / extra_columns) : 0;
@@ -363,19 +378,31 @@ __global__ void swa_verify_read_batched_kernel(
   c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
   if ((width & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(dst_row) |
-        reinterpret_cast<uintptr_t>(source)) &
+        reinterpret_cast<uintptr_t>(source) |
+        reinterpret_cast<uintptr_t>(scatter_dst)) &
        15u) == 0u) {
     const int64_t vec_width = width >> 3;
     uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
     const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    uint4* sc_vec = reinterpret_cast<uint4*>(scatter_dst);
     const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
-    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
-      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+    if (sc_vec != nullptr && src_vec != nullptr) {
+      for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+        const uint4 val = src_vec[v];
+        dst_vec[v] = val;
+        sc_vec[v] = val;
+      }
+    } else {
+      for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+        dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+      }
     }
   } else {
     for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
-      dst_row[column] =
+      const c10::BFloat16 val =
           source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+      dst_row[column] = val;
+      if (scatter_dst != nullptr) scatter_dst[column] = val;
     }
   }
 
@@ -825,7 +852,7 @@ struct BatchedPagedKeyTables {
 
 template <typename ExtraT, typename TableT, typename KeyTableT, typename PosT>
 __global__ void swa_verify_read_batched_paged_kernel(
-    const c10::BFloat16* __restrict__ cache,
+    c10::BFloat16* cache,
     const c10::BFloat16* __restrict__ current,
     const TableT* __restrict__ table,
     const PosT* __restrict__ positions,
@@ -847,7 +874,8 @@ __global__ void swa_verify_read_batched_paged_kernel(
     int64_t queries,
     int64_t rows_per_req,
     int64_t padded_stride,
-    int64_t comp_ratio) {
+    int64_t comp_ratio,
+    int32_t do_fuse_scatter) {
   // W8O_SWA_PAGED_TREE2B
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t row = static_cast<int64_t>(blockIdx.x);
@@ -874,12 +902,26 @@ __global__ void swa_verify_read_batched_paged_kernel(
   const int64_t kt_cols = key_tables.cols[req];
 
   const c10::BFloat16* source = nullptr;
+  c10::BFloat16* scatter_dst = nullptr;
   if (row < window) {
     if (history_position >= 0) {
       source = cache + physical * width;
     }
   } else if (row < compressed_start) {
-    source = current + (q_base + (row - window)) * width;
+    const int64_t q_local = row - window;
+    source = current + (q_base + q_local) * width;
+    if (do_fuse_scatter != 0) {
+      const int64_t write_pos = (is_tree_2b >= 0)
+          ? (position + q_local)
+          : static_cast<int64_t>(positions[q_base + q_local]);
+      const int64_t wblock =
+          static_cast<int64_t>(req_table[(write_pos / block_size) % table_columns]);
+      if (wblock >= 0) {
+        CUDA_KERNEL_ASSERT(wblock < physical_blocks);
+        const int64_t wslot = wblock * block_size + (write_pos % block_size);
+        scatter_dst = cache + wslot * width;
+      }
+    }
   } else {
     const int64_t offset = row - compressed_start;
     const int64_t eq = extra_columns > 0 ? (offset / extra_columns) : 0;
@@ -899,19 +941,31 @@ __global__ void swa_verify_read_batched_paged_kernel(
   c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
   if ((width & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(dst_row) |
-        reinterpret_cast<uintptr_t>(source)) &
+        reinterpret_cast<uintptr_t>(source) |
+        reinterpret_cast<uintptr_t>(scatter_dst)) &
        15u) == 0u) {
     const int64_t vec_width = width >> 3;
     uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
     const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    uint4* sc_vec = reinterpret_cast<uint4*>(scatter_dst);
     const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
-    for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
-      dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+    if (sc_vec != nullptr && src_vec != nullptr) {
+      for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+        const uint4 val = src_vec[v];
+        dst_vec[v] = val;
+        sc_vec[v] = val;
+      }
+    } else {
+      for (int64_t v = threadIdx.x; v < vec_width; v += blockDim.x) {
+        dst_vec[v] = src_vec == nullptr ? zero_vec : src_vec[v];
+      }
     }
   } else {
     for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
-      dst_row[column] =
+      const c10::BFloat16 val =
           source == nullptr ? static_cast<c10::BFloat16>(0.0f) : source[column];
+      dst_row[column] = val;
+      if (scatter_dst != nullptr) scatter_dst[column] = val;
     }
   }
 
@@ -1222,7 +1276,7 @@ __global__ void __launch_bounds__(256) w9q_swa_verify_dedup_bitmap_kernel(
 // W6J-3 Kernel 2: 1 warp per row (4 rows/CTA, 128 threads), instant early-exit above active unique rows!
 template <typename TableT, typename KeyTableT, typename PosT>
 __global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
-    const c10::BFloat16* __restrict__ cache,
+    c10::BFloat16* cache,
     const c10::BFloat16* __restrict__ current,
     const TableT* __restrict__ table,
     const PosT* __restrict__ positions,
@@ -1231,6 +1285,7 @@ __global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
     const int32_t* __restrict__ unique_keys,
     const int32_t* __restrict__ num_uniq,
     c10::BFloat16* __restrict__ rows_out,
+    const int64_t* __restrict__ scatter_slots,
     int64_t physical_blocks,
     int64_t block_size,
     int64_t table_columns,
@@ -1252,6 +1307,7 @@ __global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
   const int64_t q_base = req * queries;
   const int64_t row_base = req * rows_per_req;
   const c10::BFloat16* source = nullptr;
+  c10::BFloat16* scatter_dst = nullptr;
   if (row < window) {
     const int64_t position = static_cast<int64_t>(positions[q_base]);
     const int64_t history_position = position - window + row;
@@ -1264,7 +1320,14 @@ __global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
       source = cache + physical * width;
     }
   } else if (row < compressed_start) {
-    source = current + (q_base + (row - window)) * width;
+    const int64_t q_idx = q_base + (row - window);
+    source = current + q_idx * width;
+    if (scatter_slots != nullptr) {
+      const int64_t slot = scatter_slots[q_idx];
+      if (slot >= 0 && slot < physical_blocks * block_size) {
+        scatter_dst = cache + slot * width;
+      }
+    }
   } else {
     const int64_t selected =
         static_cast<int64_t>(unique_keys[req * max_extra + (row - compressed_start)]);
@@ -1281,17 +1344,30 @@ __global__ void __launch_bounds__(128) w6j_swa_verify_copy_dedup_kernel(
 
   c10::BFloat16* dst_row = rows_out + (row_base + row) * width;
   if ((width & 7) == 0 &&
-      ((reinterpret_cast<uintptr_t>(dst_row) | reinterpret_cast<uintptr_t>(source)) & 15u) == 0u) {
+      ((reinterpret_cast<uintptr_t>(dst_row) | reinterpret_cast<uintptr_t>(source) |
+        reinterpret_cast<uintptr_t>(scatter_dst)) & 15u) == 0u) {
     const int64_t vec_width = width >> 3;
     uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
     const uint4* src_vec = reinterpret_cast<const uint4*>(source);
+    uint4* sc_vec = reinterpret_cast<uint4*>(scatter_dst);
     const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
-    for (int64_t v = lane; v < vec_width; v += 32) {
-      dst_vec[v] = (src_vec == nullptr) ? zero_vec : src_vec[v];
+    if (sc_vec != nullptr && src_vec != nullptr) {
+      for (int64_t v = lane; v < vec_width; v += 32) {
+        const uint4 val = src_vec[v];
+        dst_vec[v] = val;
+        sc_vec[v] = val;
+      }
+    } else {
+      for (int64_t v = lane; v < vec_width; v += 32) {
+        dst_vec[v] = (src_vec == nullptr) ? zero_vec : src_vec[v];
+      }
     }
   } else {
     for (int64_t c = lane; c < width; c += 32) {
-      dst_row[c] = (source == nullptr) ? static_cast<c10::BFloat16>(0.0f) : source[c];
+      const c10::BFloat16 val =
+          (source == nullptr) ? static_cast<c10::BFloat16>(0.0f) : source[c];
+      dst_row[c] = val;
+      if (scatter_dst != nullptr) scatter_dst[c] = val;
     }
   }
   }
@@ -1307,7 +1383,9 @@ deepseek_v41_swa_verify_read_batched(
     int64_t window,
     const std::vector<torch::Tensor>& compressed_views,
     const std::optional<torch::Tensor>& extra_batched,
-    int64_t comp_ratio) {
+    int64_t comp_ratio,
+    bool fuse_scatter,
+    bool* did_fuse_scatter) {
   CHECK(cache.defined() && current_kv.defined() && table.defined() &&
         positions.defined());
   CHECK(cache.device().type() == torch::kPrivateUse1);
@@ -1373,6 +1451,9 @@ deepseek_v41_swa_verify_read_batched(
   torch::Tensor picks = torch::empty({cur.size(0), padded_stride},
                                      pages.options().dtype(torch::kInt32));
   torch::Tensor slots = torch::empty({cur.size(0)}, pages.options().dtype(torch::kInt64));
+  const bool do_fuse_scatter =
+      fuse_scatter && (pages.size(1) * cache.size(1)) >= (window + queries);
+  if (did_fuse_scatter != nullptr) *did_fuse_scatter = do_fuse_scatter;
   const dim3 grid(static_cast<uint32_t>(rows_per_req),
                   static_cast<uint32_t>(num_reqs),
                   1);
@@ -1401,7 +1482,8 @@ deepseek_v41_swa_verify_read_batched(
             queries,
             rows_per_req,
             padded_stride,
-            comp_ratio);  // W8O_SWA_BATCHED_CALLS
+            comp_ratio,
+            do_fuse_scatter ? 1 : 0);  // W8O_SWA_BATCHED_CALLS
   };
   auto dispatch_table_pos = [&](auto has_comp_tag, auto extra_tag) {
     if (pages.scalar_type() == torch::kInt32) {
@@ -1444,7 +1526,9 @@ deepseek_v41_swa_verify_read_batched_paged(
     const std::vector<torch::Tensor>& key_tables,
     int64_t comp_committed,
     const torch::Tensor& extra_batched,
-    int64_t comp_ratio) {
+    int64_t comp_ratio,
+    bool fuse_scatter,
+    bool* did_fuse_scatter) {
   CHECK(cache.defined() && current_kv.defined() && table.defined() &&
         positions.defined() && key_cache.defined() && extra_batched.defined());
   CHECK_EQ(cache.scalar_type(), torch::kBFloat16);
@@ -1485,6 +1569,9 @@ deepseek_v41_swa_verify_read_batched_paged(
   const dim3 grid(static_cast<uint32_t>(rows_per_req),
                   static_cast<uint32_t>(num_reqs),
                   1);
+  const bool do_fuse_scatter =
+      fuse_scatter && (pages.size(1) * cache.size(1)) >= (window + queries);
+  if (did_fuse_scatter != nullptr) *did_fuse_scatter = do_fuse_scatter;
   auto launch = [&](auto extra_tag, auto table_tag, auto kt_tag, auto pos_tag) {
     using ExtraT = decltype(extra_tag);
     using TableT = decltype(table_tag);
@@ -1573,6 +1660,7 @@ deepseek_v41_swa_verify_read_batched_paged(
               uniq_keys.data_ptr<int32_t>(),
               num_uniq.data_ptr<int32_t>(),
               rows.data_ptr<c10::BFloat16>(),
+              do_fuse_scatter ? slots.data_ptr<int64_t>() : nullptr,
               cache.size(0),
               cache.size(1),
               pages.size(1),
@@ -1608,7 +1696,8 @@ deepseek_v41_swa_verify_read_batched_paged(
               queries,
               rows_per_req,
               padded_stride,
-              comp_ratio);  // W8O_SWA_PAGED_CALL
+              comp_ratio,
+              do_fuse_scatter ? 1 : 0);  // W8O_SWA_PAGED_CALL
     }
   };
   auto disp_pos = [&](auto e_tag, auto t_tag, auto k_tag) {

@@ -1029,8 +1029,24 @@ void DisaggPDScheduler::prefill_send_first_generation() {
     return;
   }
 
+  // XLLM_PD_PREFILL_HANDOFF_THREADS: dispatch each completed request independently
+  // so multiple FirstGeneration RPCs + RDMA KV pulls overlap in parallel.
+  static const bool kPerReqHandoff = []() {
+    const char* v = std::getenv("XLLM_PD_PREFILL_HANDOFF_THREADS");
+    return v != nullptr && std::atoi(v) > 1;
+  }();
+  std::vector<std::vector<std::shared_ptr<Request>>> handoff_batches;
+  if (kPerReqHandoff && requests.size() > 1) {
+    handoff_batches.reserve(requests.size());
+    for (auto& req : requests) {
+      handoff_batches.push_back({std::move(req)});
+    }
+  } else {
+    handoff_batches.push_back(std::move(requests));
+  }
+  for (auto& batch_reqs : handoff_batches)
   prefill_threadpool_.schedule([this,
-                                requests = std::move(requests)]() mutable {
+                                requests = std::move(batch_reqs)]() mutable {
     // send request first token to remote instance
     // TODO: here we only support one sequence for now.
     auto fail_request = [this](const std::shared_ptr<Request>& request,

@@ -270,26 +270,11 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t q_base = req * per_req_q;
   const int64_t start = positions[q_base];
-  // W9R_PAIR_POOL_TREE3B
-  const bool is_tree3b = (per_req_q == 10 && positions[q_base + 8] == start + 2);
-  int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8
-  int64_t branch_depth = -1;
-  bool is_branch_grp = false;
-  if (is_tree3b) {
-    if (group == 3) {
-      b_slot = 6;
-      branch_depth = 0;
-      is_branch_grp = true;
-    } else if (group == 4) {
-      b_slot = 8;
-      branch_depth = 1;
-      is_branch_grp = true;
-    }
-  } else {
-    const int64_t pos_b = (per_req_q == 6 || per_req_q == 8) ? positions[q_base + b_slot] : int64_t{-1};
-    branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
-    is_branch_grp = (branch_depth >= 0 && group == (groups_per_req - 1));
-  }
+  // Wave 10A: Unified 2-branch tree across Q in {6, 8, 10} (b_slot = Q-2)!
+  const int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8, 8 for q=10
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
+  const int64_t branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
+  const bool is_branch_grp = (branch_depth >= 0 && group == (groups_per_req - 1));
   const int64_t out_row = req * groups_per_req + group;
 
   int64_t rope_pos = (start / 2 + group) * 2;
@@ -410,18 +395,12 @@ __global__ void __launch_bounds__(128) w6j_batched_park_tail_512_kernel(
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int64_t q_base = req * per_req_q;
   const int64_t start = positions[q_base];
-  // W9R_PARK_TAIL_TREE3B
-  const bool is_tree3b = (per_req_q == 10 && positions[q_base + 8] == start + 2);
+  // Wave 10A: Unified 2-branch park_tail across Q in {6, 8, 10}
   const int64_t b_slot = per_req_q - 2;
-  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8) ? positions[q_base + b_slot] : int64_t{-1};
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
   const bool is_tree_2b = (pos_b == start + 1 || pos_b == start + 2);
   int64_t park_pos = start + row;
-  if (is_tree3b && row >= 6) {
-    const int64_t logical_pos = positions[q_base + row];
-    if ((logical_pos & 1) != 0) return;
-    const int64_t slot_off = (row < 8) ? 6 : 8;
-    park_pos = (start + (start & 1)) + slot_off;
-  } else if (is_tree_2b && row >= b_slot) {
+  if (is_tree_2b && row >= b_slot) {
     const int64_t logical_pos = positions[q_base + row];
     if ((logical_pos & 1) != 0) return;
     park_pos = (start + (start & 1)) + b_slot;

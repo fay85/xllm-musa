@@ -821,7 +821,12 @@ class DeepseekV41TextModel final {
         const DeepseekV41HyperConnection* next_hc_ptr = nullptr;
         torch::Tensor next_norm_buf;
         DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
-        if (decode_capacity > 0) {
+        static const bool w9x_pf_late_fused =
+            util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+        const bool do_carry_norm =
+            (decode_capacity > 0) ||
+            (w9x_pf_late_fused && !partition_late && hidden.size(0) > 0 && hidden.size(0) <= 128);
+        if (do_carry_norm) {
           if (index + 1 < layers_.size()) {
             if (!layers_[index + 1]->has_engram()) {
               next_norm_ptr = &layers_[index + 1]->input_norm_weight();
@@ -889,8 +894,10 @@ class DeepseekV41TextModel final {
                   << " q=" << hidden.size(0) << " kv=" << context_length;
       }
     }
-    if (decode_capacity > 0 && carried_attn_norm.has_value() &&
-        carried_attn_norm->defined()) {
+    static const bool w9x_pf_late_fused_ret =
+        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+    if ((decode_capacity > 0 || (w9x_pf_late_fused_ret && !partition_late)) &&
+        carried_attn_norm.has_value() && carried_attn_norm->defined()) {
       return carried_attn_norm.value();
     }
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(

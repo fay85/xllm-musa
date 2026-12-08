@@ -7,11 +7,15 @@ SPDX-License-Identifier: Apache-2.0
 #include <glog/logging.h>
 #include <torch/utils.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <unordered_map>
 
 #include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {
 namespace {
@@ -87,9 +91,41 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
   const torch::Tensor keys = kv.contiguous().unsqueeze(1);
   picks = picks.contiguous().unsqueeze(1);
   const torch::Tensor bias = sink.contiguous();
-  const torch::Tensor max_logits = torch::empty(
-      {query.size(0), heads}, query.options().dtype(torch::kFloat32));
-  const torch::Tensor lse = torch::empty_like(max_logits);
+  // XLLM_DSV41_MATE_WS_CACHE: reuse write-only max_logits/lse buffers per (device, stream)
+  static const bool kMateWsCache = []() {
+    const char* v = std::getenv("XLLM_DSV41_MATE_WS_CACHE");
+    return v != nullptr && v[0] == '1';
+  }();
+  torch::Tensor max_logits;
+  torch::Tensor lse;
+  const int64_t ws_rows = query.size(0);
+  if (kMateWsCache) {
+    struct MateWsSlot {
+      int64_t cap = 0;
+      torch::Tensor max_logits;
+      torch::Tensor lse;
+    };
+    static thread_local std::unordered_map<uint64_t, MateWsSlot> ws_cache;
+    const auto stream_ptr = reinterpret_cast<uintptr_t>(
+        c10::musa::getCurrentMUSAStream(query.device().index()).stream());
+    const uint64_t key =
+        (static_cast<uint64_t>(static_cast<uint32_t>(query.device().index())) << 48) ^
+        static_cast<uint64_t>(stream_ptr);
+    auto& slot = ws_cache[key];
+    const int64_t need = ws_rows * heads;
+    if (slot.cap < need || !slot.max_logits.defined()) {
+      const int64_t alloc = std::max(need, int64_t{65536});
+      slot.max_logits = torch::empty({alloc}, query.options().dtype(torch::kFloat32));
+      slot.lse = torch::empty({alloc}, query.options().dtype(torch::kFloat32));
+      slot.cap = alloc;
+    }
+    max_logits = slot.max_logits.narrow(0, 0, need).view({ws_rows, heads});
+    lse = slot.lse.narrow(0, 0, need).view({ws_rows, heads});
+  } else {
+    max_logits = torch::empty(
+        {ws_rows, heads}, query.options().dtype(torch::kFloat32));
+    lse = torch::empty_like(max_logits);
+  }
   const ffi::Function run = get_function_from_file(library_path, "main");
   // The kernel uses exp2 internally. The sink remains the original logit;
   // its log2 conversion is inside the donor kernel, as in its Python API.

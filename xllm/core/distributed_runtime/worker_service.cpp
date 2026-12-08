@@ -219,20 +219,24 @@ WorkerService::record_speculative_metrics_from_output(
       return output_stats;
     }
     CHECK(output_stats.empty());
-    CHECK_EQ(next_tokens.size(1), options_.num_speculative_tokens() + 1);
+    // 1P1D_V2_DYN_K_OVERLAP_METRICS: Allow dynamic K (e.g. W8N K=7/9) with schedule overlap.
+    CHECK_GE(next_tokens.size(1), 2);
+    const int32_t eff_proposed =
+        static_cast<int32_t>(next_tokens.size(1) - 1);
     const std::vector<int32_t> proposed_tokens(
-        static_cast<size_t>(next_tokens.size(0)),
-        options_.num_speculative_tokens());
+        static_cast<size_t>(next_tokens.size(0)), eff_proposed);
     std::vector<SpeculativeTokenStats> block_stats =
         calculate_block_speculative_token_stats(next_tokens, proposed_tokens);
-    std::vector<int64_t> accepted_per_position(
-        static_cast<size_t>(options_.num_speculative_tokens()), 0);
+    const size_t num_pos_labels = speculative_position_labels_.size();
+    std::vector<int64_t> accepted_per_position(num_pos_labels, 0);
     int64_t proposed_total = 0;
     int64_t accepted_total = 0;
     for (const SpeculativeTokenStats& stats : block_stats) {
       proposed_total += stats.proposed_tokens;
       accepted_total += stats.accepted_tokens;
-      for (int64_t position = 0; position < stats.accepted_tokens; ++position) {
+      const int64_t clamped_acc = std::min<int64_t>(
+          stats.accepted_tokens, static_cast<int64_t>(num_pos_labels));
+      for (int64_t position = 0; position < clamped_acc; ++position) {
         ++accepted_per_position[static_cast<size_t>(position)];
       }
     }

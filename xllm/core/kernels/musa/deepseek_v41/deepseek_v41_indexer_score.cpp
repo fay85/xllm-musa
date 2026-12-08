@@ -274,6 +274,14 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
     const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N2_SO");
     return (e && e[0]) ? std::string(e) : std::string{};
   }();
+  static const std::string so_n4 = []() {
+    const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N4_SO");
+    return (e && e[0]) ? std::string(e) : std::string{};
+  }();
+  static const std::string so_n6 = []() {
+    const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N6_SO");
+    return (e && e[0]) ? std::string(e) : std::string{};
+  }();
   static const int64_t n2_min_q = []() {
     const char* e = std::getenv("XLLM_WAVE8K_IDX_SQMMA_N2_MIN_Q");
     return (e && e[0]) ? std::stoll(e) : int64_t{2};
@@ -291,12 +299,15 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
   }
   const int64_t total_q = query.size(0);
   const int64_t per_req_q = total_q / num_reqs;
-  const bool use_n2 = (!so_n2.empty() && (per_req_q % 2) == 0 && total_q >= n2_min_q);
-  const std::string& chosen_so = use_n2 ? so_n2 : so_n1;
+  const bool use_n6 = (!so_n6.empty() && (per_req_q % 6) == 0 && total_q >= n2_min_q);
+  const bool use_n4 = (!use_n6 && !so_n4.empty() && (per_req_q % 4) == 0 && total_q >= n2_min_q);
+  const bool use_n2 = (!use_n6 && !use_n4 && !so_n2.empty() && (per_req_q % 2) == 0 && total_q >= n2_min_q);
+  const std::string& chosen_so = use_n6 ? so_n6 : (use_n4 ? so_n4 : (use_n2 ? so_n2 : so_n1));
   if (chosen_so.empty()) {
     return {};
   }
-  const int64_t groups_per_req = use_n2 ? (per_req_q / 2) : per_req_q;
+  const int64_t next_n_sel = use_n6 ? 6 : (use_n4 ? 4 : (use_n2 ? 2 : 1));
+  const int64_t groups_per_req = per_req_q / next_n_sel;
 
   torch::DeviceGuard guard(query.device());
   const torch::Tensor qc = query.contiguous();
@@ -350,7 +361,11 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
       !so_n1.empty() ? get_function_from_file(so_n1, "main") : ffi::Function{};
   static const ffi::Function fn_n2 =
       !so_n2.empty() ? get_function_from_file(so_n2, "main") : ffi::Function{};
-  const ffi::Function& run = use_n2 ? fn_n2 : fn_n1;
+  static const ffi::Function fn_n4 =
+      !so_n4.empty() ? get_function_from_file(so_n4, "main") : ffi::Function{};
+  static const ffi::Function fn_n6 =
+      !so_n6.empty() ? get_function_from_file(so_n6, "main") : ffi::Function{};
+  const ffi::Function& run = use_n6 ? fn_n6 : (use_n4 ? fn_n4 : (use_n2 ? fn_n2 : fn_n1));
   TvmffiStreamGuard stream_guard(qc.device());
   run(to_ffi_tensor(qc),
       to_ffi_tensor(ic),
@@ -370,7 +385,7 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
   LOG_FIRST_N(INFO, 6) << "V41_W8K_SQMMA_IDX_ACTIVE total_q=" << total_q
                        << " num_reqs=" << num_reqs
                        << " committed=" << committed
-                       << " next_n=" << (use_n2 ? 2 : 1)
+                       << " next_n=" << next_n_sel
                        << " cand=" << (has_cand ? 1 : 0)
                        << " mps=" << cached_mps;
   return out;

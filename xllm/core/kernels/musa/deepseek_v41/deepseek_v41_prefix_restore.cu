@@ -604,8 +604,8 @@ __global__ void commit_tree_branch_b_fused_byval_kernel(
   // L in {13, 14}: Depth-1 Branch C/B win (q=10 -> b_slot=8, last_g=4, eff_L = L - 10 in {3, 4})
   if (L < 2 || (per_req_q != 6 && per_req_q != 8 && per_req_q != 10)) return;
   const bool is_d1 = (L >= 10);
-  const int64_t b_slot = (per_req_q == 10 && !is_d1) ? 6 : (per_req_q - 2);
-  const int64_t last_g = (per_req_q == 10 && !is_d1) ? 3 : ((per_req_q >> 1) - 1);
+  const int64_t b_slot = per_req_q - 2;
+  const int64_t last_g = (per_req_q >> 1) - 1;
   const int64_t eff_L = is_d1 ? (L - 10) : L;
 
   const DeepseekV41BatchCacheDesc d = descs[t];

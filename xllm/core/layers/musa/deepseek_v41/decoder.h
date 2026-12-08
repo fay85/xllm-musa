@@ -248,7 +248,9 @@ class DeepseekV41Decoder final {
         attn_post = precomputed_attn_meta->post;
         attn_comb = precomputed_attn_meta->comb;
         LOG_FIRST_N(INFO, 2) << "V41_W5F_ZERO_ENTRY_MHC_ACTIVE rows=" << residual.size(0);
-      } else if (mhc_meta_overlap && shared.decode_capacity > 0) {
+      } else if (mhc_meta_overlap &&
+                 (shared.decode_capacity > 0 ||
+                  (util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false) && residual.size(0) <= 128))) {
         residual = residual.contiguous();
         auto& ov = DeepseekV41MhcMetaOverlap::for_device(residual.device());
         if (ov.can_fork()) {
@@ -351,7 +353,8 @@ class DeepseekV41Decoder final {
           ? w7f_ar_mhc_max_m_s
           : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
       static const bool w9k_pf_fused_ar_mhc =
-          util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false);
+          util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false) ||
+          util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
       const bool try_fuse_attn =
           fused_ar_mhc_attn && fuse_mid_attn && !fuse_meta_norm_attn &&
           use_fast_mhc && (shared.decode_capacity > 0 || (w9k_pf_fused_ar_mhc && prefer_tp8_pf)) &&
@@ -1968,7 +1971,8 @@ class DeepseekV41Decoder final {
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ffn_meta_future;
     DeepseekV41MhcMetaOverlap* ffn_meta_ov = nullptr;
     static const bool w9k_pf_meta_ov =
-        util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false);
+        util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false) ||
+        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
     if (mhc_meta_ov_mid && (is_decode_step || w9k_pf_meta_ov)) {
       auto& ov = DeepseekV41MhcMetaOverlap::for_device(residual.device());
       if (ov.can_fork()) {

@@ -23,6 +23,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cstdlib>  // 1P1D_V2_CSTDLIB
 
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/deny_machine.h"
@@ -701,6 +702,14 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   kv_cache_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
   install_prefill_layerwise_push_completion();
 
+  // 1P1D_V2_PD_PRECAPTURE_1: Pre-capture Decode/Draft graphs on PD startup (no-op on Prefill).
+  if (model_ != nullptr) {
+    const char* pd_precap_env = std::getenv("XLLM_PD_PRECAPTURE_GRAPHS");
+    if (pd_precap_env == nullptr || pd_precap_env[0] == '\0' || pd_precap_env[0] != '0') {
+      model_->precapture_graphs(kv_caches_, options_.num_speculative_tokens());
+    }
+  }
+
   status_ = Status::READY;
   return true;
 }
@@ -741,6 +750,14 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   // the target owns the layerwise cache, so the draft call keeps the callback
   // installed here instead of replacing it.
   install_prefill_layerwise_push_completion();
+
+  // 1P1D_V2_PD_PRECAPTURE_2: Pre-capture Decode/Draft graphs on PD startup (no-op on Prefill).
+  if (model_ != nullptr) {
+    const char* pd_precap_env = std::getenv("XLLM_PD_PRECAPTURE_GRAPHS");
+    if (pd_precap_env == nullptr || pd_precap_env[0] == '\0' || pd_precap_env[0] != '0') {
+      model_->precapture_graphs(kv_caches_, options_.num_speculative_tokens());
+    }
+  }
 
   status_ = Status::READY;
   return true;

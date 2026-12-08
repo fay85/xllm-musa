@@ -648,6 +648,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         }
         return out;
       }();
+      static const bool w9z_41216_only_q6 =
+          util::get_bool_env("XLLM_DSV41_W9Z_41216_ONLY_Q6", false);
+      if (w9z_41216_only_q6 && cap > 32768) {
+        continue;
+      }
       // W8O_PRECAPTURE_Q8_ONLY_CHECK
       if ((per_req_q == 6 || per_req_q == 8) && !q8_buckets.empty()) {
         const int64_t q8 = 8;
@@ -3460,9 +3465,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             (!is_pd_prefill_mode() || pd.kv_cache_transfer_mode() == "PULL"));
       CHECK(sched.enable_chunked_prefill() &&
             !sched.enable_schedule_overlap() &&
-            // W7C_2_SKIP_CED_CONCURRENT_PF: dflash_worker_impl already guards cache_only on num_sequences==1
+            // W7C_2_SKIP_CED_CONCURRENT_PF + XLLM_DSV41_PD_CONCURRENT_PREFILL:
+            // dflash_worker_impl already guards cache_only on num_sequences==1
             (sched.max_seqs_per_batch() == 1 ||
-             (is_single_node_hybrid() &&
+             ((is_single_node_hybrid() ||
+               (is_pd_prefill_mode() &&
+                util::get_bool_env("XLLM_DSV41_PD_CONCURRENT_PREFILL", false))) &&
               args_.max_concurrent_prefills_per_dp() >= 1)) &&
             !ProfileConfig::get_instance().enable_profile_token_budget());
       CHECK(!cache.enable_in_batch_prefix_cache());

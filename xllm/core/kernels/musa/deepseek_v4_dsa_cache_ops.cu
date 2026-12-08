@@ -124,12 +124,12 @@ __global__ void dsv4_tree_2b_greedy_verify_kernel(
     const int64_t* d = draft + r * K;
     const int64_t* t = target + r * Q;
     int64_t* o = output + r * Q;
-    // W9R_TREE3B_VERIFY
+    // Wave 10A: Unified 2-branch verify across Q in {6, 8, 10} (b_slot = Q-2, b_draft = K-2)
     const int64_t p0 = static_cast<int64_t>(positions[r * Q]);
     const int64_t pb = static_cast<int64_t>(positions[r * Q + b_slot]);
-    const bool is_tree3b = (Q == 10 && pb == p0 + 2);
-    const int32_t branch_depth = is_tree3b ? 2
-        : ((Q == 6 || Q == 8) ? ((pb == p0 + 1) ? 0 : ((pb == p0 + 2) ? 1 : -1)) : -1);
+    const bool is_tree3b = false;
+    const int32_t branch_depth =
+        (Q == 6 || Q == 8 || Q == 10) ? ((pb == p0 + 1) ? 0 : ((pb == p0 + 2) ? 1 : -1)) : -1;
     int32_t bwin = 0;
     if (branch_depth == 2) {
       // Q=10 3-Branch Tree: A=[d0..d4], B(d=0)=[d5,d6] at slots 6,7, C(d=1)=[d7,d8] at slots 8,9

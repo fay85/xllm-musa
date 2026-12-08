@@ -18,6 +18,9 @@ limitations under the License.
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 
+#include <cstdlib>
+#include <string_view>
+
 #include <memory>
 
 namespace xllm {
@@ -145,6 +148,15 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
 
   DNodeList node_list;
 
+  // XLLM_W5_SWA_COLD_ADMIT: Scan-resistant admission for new sliding-window pages.
+  static const bool scan_resistant = [] {
+    const char* value = std::getenv("XLLM_W5_SWA_COLD_ADMIT");
+    return value != nullptr && std::string_view(value) == "1";
+  }();
+  static thread_local uint64_t swa_inserts = 0;
+  const bool cold_insert = scan_resistant &&
+      options_.block_type() == BlockType::SWA && ((++swa_inserts % 16) != 0);
+
   // Fill `token_hash_key` with the chained hash of block `block_idx`, reusing
   // the precomputed hash when it covers all blocks, otherwise computing it.
   // The block vector may contain invalid placeholders (SWA slid-out slots), so
@@ -207,7 +219,12 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
       new_node->block = blocks[block_idx];
       new_node->last_access_time = now;
 
-      node_list.push_front(new_node);
+      // XLLM_W5_SWA_COLD_ADMIT_INSERT
+      if (cold_insert) {
+        lru_lst_.push_front(new_node);
+      } else {
+        node_list.push_front(new_node);
+      }
 
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
       blocks_by_id_.insert(new_node->block.id());

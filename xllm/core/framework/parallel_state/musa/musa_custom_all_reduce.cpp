@@ -136,6 +136,18 @@ void op_all_gather(int64_t custom_ar_handle,
           registered_buffer_size);
 }
 
+bool op_all_gather_topk_u16(int64_t custom_ar_handle,
+                            torch::Tensor& input,
+                            torch::Tensor& output,
+                            int64_t registered_buffer,
+                            int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::all_gather_topk_u16", "")
+          .typed<bool(int64_t, torch::Tensor&, torch::Tensor&, int64_t, int64_t)>();
+  return op.call(custom_ar_handle, input, output, registered_buffer, registered_buffer_size);
+}
+
 void op_reduce_scatter(int64_t custom_ar_handle,
                        torch::Tensor& input,
                        torch::Tensor& output,
@@ -378,9 +390,21 @@ std::optional<torch::Tensor> musa_allreduce_custom(
   return musa_process_group->allreduce_custom(input, output);
 }
 
+// 1P1D_V3_DISABLE_ALL_CUSTOM_COLL: env-gated MCCL fallback for all custom IPC collectives
+static inline bool musa_disable_all_custom_coll() {
+  static const bool disabled = []() {
+    const char* e = std::getenv("XLLM_MUSA_DISABLE_ALL_CUSTOM_COLL");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  return disabled;
+}
+
 std::optional<torch::Tensor> musa_allreduce_tp_custom(
     ProcessGroup* process_group,
     torch::Tensor& input) {
+  if (musa_disable_all_custom_coll()) {
+    return std::nullopt;
+  }
   ProcessGroupImpl* musa_process_group =
       dynamic_cast<ProcessGroupImpl*>(process_group);
   if (musa_process_group == nullptr) {
@@ -393,6 +417,9 @@ std::optional<torch::Tensor> musa_allgather_custom(
     ProcessGroup* process_group,
     torch::Tensor& input,
     const std::optional<torch::Tensor>& output) {
+  if (musa_disable_all_custom_coll()) {
+    return std::nullopt;
+  }
   ProcessGroupImpl* musa_process_group =
       dynamic_cast<ProcessGroupImpl*>(process_group);
   if (musa_process_group == nullptr) {
@@ -401,10 +428,26 @@ std::optional<torch::Tensor> musa_allgather_custom(
   return musa_process_group->allgather_custom(input, output);
 }
 
+std::optional<torch::Tensor> musa_allgather_topk_u16_custom(
+    ProcessGroup* process_group,
+    torch::Tensor& input) {
+  if (musa_disable_all_custom_coll()) {
+    return std::nullopt;
+  }
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
+    return std::nullopt;
+  }
+  return pg->custom_allreduce_ptr()->allgather_topk_u16(input);
+}
+
 std::optional<torch::Tensor> musa_reduce_scatter_custom(
     ProcessGroup* process_group,
     torch::Tensor& input,
     const std::optional<torch::Tensor>& output) {
+  if (musa_disable_all_custom_coll()) {
+    return std::nullopt;
+  }
   ProcessGroupImpl* musa_process_group =
       dynamic_cast<ProcessGroupImpl*>(process_group);
   if (musa_process_group == nullptr) {
@@ -880,6 +923,33 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allgather(
   }
   op_all_gather(
       custom_ar_handle_, input, output, buffer_ptrs_[rank_], max_size_bytes_);
+  return output;
+}
+
+std::optional<torch::Tensor> MusaCustomAllReduce::allgather_topk_u16(
+    torch::Tensor& input) {
+  if (!enabled_ || custom_ar_handle_ == 0 || world_size_ != 8 ||
+      !input.defined() || input.device() != device_ ||
+      input.scalar_type() != torch::kInt32 || !input.is_contiguous() ||
+      !is_16_byte_aligned(input) || input.numel() <= 0 ||
+      (input.numel() % 8) != 0) {
+    return std::nullopt;
+  }
+  const int64_t u16_bytes = input.numel() * 2;
+  if (max_size_bytes_ < 8 * 1024 * 1024 ||
+      u16_bytes * 8 > (max_size_bytes_ / 8)) {
+    return std::nullopt;
+  }
+  auto out_shape = input.sizes().vec();
+  out_shape.insert(out_shape.begin(), world_size_);
+  torch::Tensor output = torch::empty(out_shape, input.options());
+  if (!is_16_byte_aligned(output)) {
+    return std::nullopt;
+  }
+  if (!op_all_gather_topk_u16(
+          custom_ar_handle_, input, output, buffer_ptrs_[rank_], max_size_bytes_)) {
+    return std::nullopt;
+  }
   return output;
 }
 

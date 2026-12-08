@@ -938,6 +938,30 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
                               dp_size_,
                               dp_local_size_,
                               worker_clients_.size());
+  // XLLM_VLM_PARALLEL_PULL: overlap per-TP-rank RDMA KV pulls concurrently across all NICs.
+  static const bool kParallelPull =
+      util::get_bool_env("XLLM_VLM_PARALLEL_PULL", false);
+  if (kParallelPull && dst_workers.size() > 1) {
+    std::vector<folly::SemiFuture<bool>> futures;
+    futures.reserve(dst_workers.size());
+    for (const uint32_t dst_worker_rank : dst_workers) {
+      const size_t src_worker_rank =
+          static_cast<size_t>(src_dp_rank) * src_tp_size +
+          dst_worker_rank % src_tp_size;
+      futures.emplace_back(worker_clients_[dst_worker_rank]->pull_kv_blocks_async(
+          src_cluster_ids[src_worker_rank],
+          src_addrs[src_worker_rank],
+          mappings));
+    }
+    auto tried = folly::collectAll(std::move(futures)).get();
+    for (const auto& t : tried) {
+      if (t.hasException() || !t.value()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   std::vector<bool> results;
   results.reserve(dst_workers.size());
   // CP workers also own a shard of the cache and must participate in P/D
