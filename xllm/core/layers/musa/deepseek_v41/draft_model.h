@@ -291,7 +291,7 @@ class DeepseekV41DraftModel final {
             wctx_pool_ = at::musa::graph_pool_handle();
           }
           auto g = std::make_unique<MusaGraphHandle>();
-          g->capture_begin(wctx_pool_.value(), musaStreamCaptureModeThreadLocal);
+          g->capture_begin(wctx_pool_.value(), musaStreamCaptureModeRelaxed);
           torch::Tensor out = run_eager(
               entry->captured, entry->positions, entry->slots, entry->caches);
           g->capture_end();

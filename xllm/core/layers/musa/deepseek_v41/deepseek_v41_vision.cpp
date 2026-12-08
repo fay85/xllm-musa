@@ -507,7 +507,7 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
     }
     entry->graph = std::make_unique<MusaGraphHandle>();
     entry->graph->capture_begin(vit_graph_pool_.value(),
-                                musaStreamCaptureModeThreadLocal);
+                                musaStreamCaptureModeRelaxed);
     entry->static_out = vision_forward_batch_impl(entry->static_patches, grids);
     entry->graph->capture_end();
     cap_stream.synchronize();
@@ -660,7 +660,7 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
     }
     entry->graph = std::make_unique<MusaGraphHandle>();
     entry->graph->capture_begin(vit_graph_pool_.value(),
-                                musaStreamCaptureModeThreadLocal);
+                                musaStreamCaptureModeRelaxed);
     entry->static_out = vision_forward_batch_tp2_impl(entry->static_patches, grids);
     entry->graph->capture_end();
     cap_stream.synchronize();

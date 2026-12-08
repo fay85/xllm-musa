@@ -300,12 +300,8 @@ class DeepseekV41Moe final {
     if (ep_group_ != nullptr && ep_group_->world_size() > 1 &&
         config_.w4a8_static_activation &&
         weights_.expert_input_scale[0] > 0.0) {
-      const auto scale = torch::full(
-          {1},
-          weights_.expert_input_scale[0],
-          weights_.gate.options().dtype(torch::kFloat32));
-      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
-      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+      common_gather_scale_ = check_common_gather_scale(
+          ep_group_, weights_.expert_input_scale[0], weights_.gate.options());
     }
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       const torch::Tensor own_gu = config_.buddy_prefill
@@ -1095,11 +1091,8 @@ class DeepseekV41Moe final {
         weights_.expert_input_scale[0] > 0.0 && rows >= ragged_min_rows &&
         rows <= kDeepseekV41PrefillMaxRows;
     if (fp8_eligible && !common_gather_scale_.has_value()) {
-      const auto scale = torch::full({1},
-                                     weights_.expert_input_scale[0],
-                                     local.options().dtype(torch::kFloat32));
-      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
-      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+      common_gather_scale_ = check_common_gather_scale(
+          ep_group_, weights_.expert_input_scale[0], local.options());
     }
     static const bool overlap_shared_rs =
         util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_RS_OVERLAP", true);
@@ -2291,6 +2284,23 @@ class DeepseekV41Moe final {
   }
 
   DeepseekV41MoeConfig config_;
+  static bool check_common_gather_scale(ProcessGroup* group,
+                                        double scale_val,
+                                        const torch::TensorOptions& opts) {
+    // Pad to 16 bytes (4 float32s) and use IPC custom AllGather first so
+    // model load / init never enqueues WorkMCCL entries onto moe_ep_group
+    // right before startup graph precapture (prevents MUSA 4.x watchdog race).
+    torch::Tensor scale4 = torch::full(
+        {4}, static_cast<float>(scale_val), opts.dtype(torch::kFloat32));
+    torch::Tensor scales;
+    if (auto custom = musa_allgather_custom(group, scale4)) {
+      scales = custom->select(/*dim=*/1, /*index=*/0);
+    } else {
+      scales = group->allgather_base_sync(scale4.narrow(0, 0, 1)).reshape({-1});
+    }
+    return scales.eq(scales.select(0, 0)).all().item<bool>();
+  }
+
   DeepseekV41MoeWeights weights_;
   DeepseekV41SharedMlp shared_;
   std::unique_ptr<DeepseekV41Gate> gate_;
