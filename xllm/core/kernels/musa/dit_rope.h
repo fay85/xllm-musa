@@ -61,4 +61,79 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
     int64_t kv_offset_neg,
     float eps);
 
+// Wave 3A: Fused QKV split + QK RMSNorm + FP32 interleaved RoPE + direct pack
+// into packed Ulysses All-to-All send buffer [P, 3, H_loc, S_loc, 128] BF16.
+torch::Tensor dit_fused_qkv_qknorm_rope_sp_pack_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    int64_t sp_size,
+    float eps);
+
+// Wave 3A: Unpack All-to-All recv buffer [P, 3, H_loc, S_loc, 128] BF16 into
+// q_out [1, H_loc, P*S_loc, 128] and preallocated head-sharded k_dst/v_dst
+// [1, H_loc, kv_len, 128] at kv_offset.
+torch::Tensor dit_sp_unpack_qkv_to_kvcache_bf16(
+    const torch::Tensor& recv_buf,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset);
+
+// Wave 3A: Pack head-sharded attention output [1, H_loc, P*S_loc, 128] BF16
+// (arbitrary BHSD/BSHD strides with stride(-1)==1) into All-to-All send buffer
+// [P, H_loc, S_loc, 128] contiguous BF16.
+torch::Tensor dit_sp_pack_attn_out_bf16(
+    const torch::Tensor& attn_out,
+    int64_t sp_size);
+
+
+// Wave 3A MTLink IPC fast-path: write packed QKV directly into preallocated
+// local IPC staging buffer [P, 3, H_loc, S_loc, 128] BF16 (0 allocations).
+void dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    int64_t sp_size,
+    float eps,
+    void* dst_staging,
+    int64_t dst_staging_bytes);
+
+// Wave 3A MTLink IPC fast-path: single-kernel lock-free barrier + cyclic P2P
+// pull over MTLink directly into q_out [1, H_loc, P*S_loc, 128] and
+// preallocated head-sharded k_dst/v_dst [1, H_loc, kv_len, 128] at kv_offset.
+torch::Tensor dit_sp_ipc_pull_unpack_qkv_to_kvcache_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t s_loc,
+    int64_t h_loc,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset);
+
+// Wave 3A MTLink IPC fast-path: pack attention output [1, H_loc, P*S_loc, 128]
+// directly into preallocated local IPC staging [P, H_loc, S_loc, 128] BF16.
+void dit_sp_pack_attn_out_into_bf16(
+    const torch::Tensor& attn_out,
+    int64_t sp_size,
+    void* dst_staging,
+    int64_t dst_staging_bytes);
+
+// Wave 3A MTLink IPC fast-path: single-kernel lock-free barrier + cyclic P2P
+// pull over MTLink directly into BSHD [1, S_loc, (P*H_loc)*128] BF16
+// (eliminates both MCCL All-to-All and dit_bhsd_to_bshd_bf16).
+torch::Tensor dit_sp_ipc_pull_attn_out_bshd_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t s_loc,
+    int64_t h_loc,
+    const torch::TensorOptions& options);
+
 }  // namespace xllm::kernel::musa

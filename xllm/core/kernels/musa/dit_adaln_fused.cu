@@ -497,6 +497,44 @@ __global__ void dit_cfg_euler_update_bf16_scalar_kernel(
   out[idx] = __float2bfloat16_rn(s + dt * comb);
 }
 
+
+__global__ void dit_euler_update_bf16_vec8_kernel(
+    const __mt_bfloat16* __restrict__ sample_ptr,
+    const __mt_bfloat16* __restrict__ noise_ptr,
+    const float* __restrict__ delta_sigma,
+    __mt_bfloat16* __restrict__ out_ptr,
+    int64_t numel_vec) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= numel_vec) {
+    return;
+  }
+  const bf16x8_t* sample = reinterpret_cast<const bf16x8_t*>(sample_ptr);
+  const bf16x8_t* noise = reinterpret_cast<const bf16x8_t*>(noise_ptr);
+  bf16x8_t* out = reinterpret_cast<bf16x8_t*>(out_ptr);
+  const float dt = delta_sigma[0];
+  const f32x8_t s = __builtin_convertvector(sample[idx], f32x8_t);
+  const f32x8_t n = __builtin_convertvector(noise[idx], f32x8_t);
+  const f32x8_t res = s + n * dt;
+  store_b128_slc_new(&out[idx], __builtin_convertvector(res, bf16x8_t));
+}
+
+__global__ void dit_euler_update_bf16_scalar_kernel(
+    const __mt_bfloat16* __restrict__ sample,
+    const __mt_bfloat16* __restrict__ noise,
+    const float* __restrict__ delta_sigma,
+    __mt_bfloat16* __restrict__ out,
+    int64_t numel) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= numel) {
+    return;
+  }
+  const float dt = delta_sigma[0];
+  out[idx] = __float2bfloat16_rn(__bfloat162float(sample[idx]) +
+                                 dt * __bfloat162float(noise[idx]));
+}
+
 }  // namespace
 
 torch::Tensor dit_adaln_bf16(const torch::Tensor& hidden,
@@ -901,6 +939,48 @@ torch::Tensor dit_cfg_euler_update_bf16(const torch::Tensor& sample,
         reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
         numel,
         cfg_scale);
+  }
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+
+torch::Tensor dit_euler_update_bf16(const torch::Tensor& sample,
+                                    const torch::Tensor& noise,
+                                    const torch::Tensor& delta_sigma) {
+  CHECK(sample.sizes() == noise.sizes());
+  CHECK(sample.scalar_type() == torch::kBFloat16);
+  CHECK(noise.scalar_type() == torch::kBFloat16);
+  const auto s_c = sample.contiguous();
+  const auto n_c = noise.contiguous();
+  const auto dt_f = delta_sigma.scalar_type() == torch::kFloat32
+                        ? delta_sigma
+                        : delta_sigma.to(torch::kFloat32);
+  const int64_t numel = s_c.numel();
+  auto out = torch::empty_like(s_c);
+  if (numel == 0) {
+    return out;
+  }
+  const c10::DeviceGuard guard(s_c.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(s_c.device().index()).stream();
+  if ((numel & 7) == 0) {
+    const int64_t numel_vec = numel >> 3;
+    const int64_t blocks = (numel_vec + 255) / 256;
+    dit_euler_update_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(s_c.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __mt_bfloat16*>(n_c.data_ptr<c10::BFloat16>()),
+        dt_f.data_ptr<float>(),
+        reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+        numel_vec);
+  } else {
+    const int64_t blocks = (numel + 255) / 256;
+    dit_euler_update_bf16_scalar_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(s_c.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __mt_bfloat16*>(n_c.data_ptr<c10::BFloat16>()),
+        dt_f.data_ptr<float>(),
+        reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+        numel);
   }
   C10_MUSA_CHECK(musaGetLastError());
   return out;

@@ -27,6 +27,7 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "core/framework/parallel_state/process_group.h"
 #include "core/platform/musa_graph_handle.h"
 #include "core/util/timer.h"
 #include "models/dit/transformers/transformer_qwen_image_21.h"
@@ -41,6 +42,7 @@ struct DecodeGraphKey {
   bool negative_padding;
   float cfg_scale;
   int32_t cfg_size;
+  int32_t sp_size;
   bool use_taylorseer;
   bool operator==(const DecodeGraphKey&) const = default;
 };
@@ -94,19 +96,24 @@ class DecodeGraph final {
     branch_captured_this_req_ = false;
   }
 
-  // Full-step decode graph (1-GPU exact: captures B=2 CFG + Euler or B=1 no-CFG).
+  // Full-step decode graph (supports sp_size >= 1 with lockstep rank agreement).
   template <typename EagerStep, typename DecodeStep>
   torch::Tensor run(const torch::Tensor& prefilled,
                     const torch::Tensor& timesteps,
                     const torch::Tensor& sigmas,
                     const EagerStep& eager_step,
-                    const DecodeStep& decode_step) {
+                    const DecodeStep& decode_step,
+                    ProcessGroup* sync_group = nullptr) {
     const c10::DeviceIndex index = prefilled.device().index();
     const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
     const auto replay_stream = ensure_stream(index);
-    at::musa::MUSAEvent prefill_ready;
-    prefill_ready.record(caller_stream);
-    prefill_ready.block(replay_stream);
+    if (sync_group != nullptr && sync_group->world_size() > 1) {
+      caller_stream.synchronize();
+    } else {
+      at::musa::MUSAEvent prefill_ready;
+      prefill_ready.record(caller_stream);
+      prefill_ready.block(replay_stream);
+    }
     const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
 
     if (capture_failed_) {
@@ -123,7 +130,7 @@ class DecodeGraph final {
       latents_ = torch::empty_like(prefilled);
       timestep_ = torch::empty({}, timesteps.options());
       delta_ = torch::empty({}, sigmas.options());
-      // Initialize valid scalars & warm up lazy FFI/allocator state before capture.
+      // Initialize valid scalars & warm up lazy FFI/MCCL/allocator state.
       latents_.copy_(prefilled);
       timestep_.copy_(timesteps[1]);
       delta_.copy_(deltas[1]);
@@ -131,19 +138,31 @@ class DecodeGraph final {
       latents_.copy_(prefilled);
       replay_stream.synchronize();
       Timer capture_timer;
+      bool local_ok = false;
       try {
         graph_.capture_begin(shared_pool_, musaStreamCaptureModeRelaxed);
         latents_.copy_(decode_step(latents_, timestep_, delta_));
         graph_.capture_end();
+        local_ok = true;
       } catch (const std::exception& error) {
         graph_.abort_capture();
+        LOG(WARNING) << "QwenImage21 full decode graph capture failed, falling "
+                        "back to eager decode: "
+                     << error.what();
+      }
+      replay_stream.synchronize();
+      const bool all_ok =
+          agree_capture_ok(local_ok, sync_group, prefilled.device());
+      if (!all_ok) {
+        if (local_ok) {
+          graph_.reset();
+          LOG(WARNING) << "QwenImage21 full decode graph peer failed capture; "
+                          "falling back to eager decode in lockstep";
+        }
         capture_failed_ = true;
         latents_.reset();
         timestep_.reset();
         delta_.reset();
-        LOG(WARNING) << "QwenImage21 full decode graph capture failed, falling "
-                        "back to eager decode: "
-                     << error.what();
         return run_eager(
             prefilled, timesteps, eager_step, replay_stream, caller_stream);
       }
@@ -163,27 +182,33 @@ class DecodeGraph final {
               << " target_tokens=" << key_.target_tokens
               << " positive_prefix=" << key_.positive_prefix
               << " negative_prefix=" << key_.negative_prefix
+              << " sp_size=" << key_.sp_size
               << " graph_hit=" << cache_hit << " replay_steps=" << (steps - 1)
               << " capture_ms=" << capture_ms;
     auto result = latents_.clone();
+    if (sync_group != nullptr && sync_group->world_size() > 1) {
+      replay_stream.synchronize();
+    }
     record_done(replay_stream, caller_stream);
     return result;
   }
 
-  // Per-branch decode graph for cfg_size > 1 or per-branch TaylorSeer.
+  // Per-branch decode graph for cfg_size > 1, sp_size > 1, or TaylorSeer.
   template <typename BranchFn>
   std::pair<torch::Tensor, torch::Tensor> run_branch(
       bool is_positive,
       const torch::Tensor& sample,
       const torch::Tensor& raw_timestep,
       const BranchFn& branch_fn,
-      bool need_joint) {
+      bool need_joint,
+      ProcessGroup* sync_group = nullptr) {
     return run_branch_impl(
         is_positive ? pos_branch_ : neg_branch_,
         sample,
         raw_timestep,
         branch_fn,
-        need_joint);
+        need_joint,
+        sync_group);
   }
 
   // Paired B=2 Batch-CFG decode graph for 1-GPU TaylorSeer full steps.
@@ -192,9 +217,10 @@ class DecodeGraph final {
       const torch::Tensor& sample,
       const torch::Tensor& raw_timestep,
       const PairBranchFn& pair_fn,
-      bool need_joint) {
+      bool need_joint,
+      ProcessGroup* sync_group = nullptr) {
     return run_branch_impl(
-        pair_branch_, sample, raw_timestep, pair_fn, need_joint);
+        pair_branch_, sample, raw_timestep, pair_fn, need_joint, sync_group);
   }
 
   void log_branch_summary() const {
@@ -203,6 +229,7 @@ class DecodeGraph final {
               << " positive_prefix=" << key_.positive_prefix
               << " negative_prefix=" << key_.negative_prefix
               << " cfg_size=" << key_.cfg_size
+              << " sp_size=" << key_.sp_size
               << " taylorseer=" << key_.use_taylorseer
               << " graph_hit=" << !branch_captured_this_req_
               << " branch_replays=" << branch_replays_
@@ -227,19 +254,37 @@ class DecodeGraph final {
     last_done_.block(caller_stream);
   }
 
+  static bool agree_capture_ok(bool local_ok,
+                               ProcessGroup* sync_group,
+                               const torch::Device& device) {
+    if (sync_group == nullptr || sync_group->world_size() <= 1) {
+      return local_ok;
+    }
+    auto flag = torch::tensor(
+        {local_ok ? int32_t{1} : int32_t{0}},
+        torch::TensorOptions().dtype(torch::kInt32).device(device));
+    sync_group->allreduce(flag);
+    return flag.item<int32_t>() == sync_group->world_size();
+  }
+
   template <typename BranchFn>
   std::pair<torch::Tensor, torch::Tensor> run_branch_impl(
       BranchRunner& runner,
       const torch::Tensor& sample,
       const torch::Tensor& raw_timestep,
       const BranchFn& branch_fn,
-      bool need_joint) {
+      bool need_joint,
+      ProcessGroup* sync_group = nullptr) {
     const c10::DeviceIndex index = sample.device().index();
     const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
     const auto replay_stream = ensure_stream(index);
-    at::musa::MUSAEvent ready;
-    ready.record(caller_stream);
-    ready.block(replay_stream);
+    if (sync_group != nullptr && sync_group->world_size() > 1) {
+      caller_stream.synchronize();
+    } else {
+      at::musa::MUSAEvent ready;
+      ready.record(caller_stream);
+      ready.block(replay_stream);
+    }
     const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
 
     if (runner.failed) {
@@ -253,13 +298,14 @@ class DecodeGraph final {
       runner.input_timestep = torch::empty({}, raw_timestep.options());
       runner.input_latents.copy_(sample);
       runner.input_timestep.copy_(raw_timestep);
-      // Warm up lazy FFI/allocator state and capture output shapes.
+      // Warm up lazy FFI/MCCL/allocator state and capture output shapes.
       auto [warm_joint, warm_noise] =
           branch_fn(runner.input_latents, runner.input_timestep);
       runner.out_joint = torch::empty_like(warm_joint);
       runner.out_noise = torch::empty_like(warm_noise);
       replay_stream.synchronize();
       Timer capture_timer;
+      bool local_ok = false;
       try {
         runner.graph.capture_begin(shared_pool_, musaStreamCaptureModeRelaxed);
         auto [j, n] = branch_fn(runner.input_latents, runner.input_timestep);
@@ -268,15 +314,26 @@ class DecodeGraph final {
         }
         runner.out_noise.copy_(n);
         runner.graph.capture_end();
+        local_ok = true;
       } catch (const std::exception& error) {
         runner.graph.abort_capture();
+        LOG(WARNING) << "QwenImage21 branch decode graph capture failed: "
+                     << error.what();
+      }
+      replay_stream.synchronize();
+      const bool all_ok =
+          agree_capture_ok(local_ok, sync_group, sample.device());
+      if (!all_ok) {
+        if (local_ok) {
+          runner.graph.reset();
+          LOG(WARNING) << "QwenImage21 branch decode graph peer failed capture; "
+                          "falling back to eager in lockstep";
+        }
         runner.failed = true;
         runner.input_latents.reset();
         runner.input_timestep.reset();
         runner.out_joint.reset();
         runner.out_noise.reset();
-        LOG(WARNING) << "QwenImage21 branch decode graph capture failed: "
-                     << error.what();
         auto fallback = branch_fn(sample, raw_timestep);
         record_done(replay_stream, caller_stream);
         return fallback;
@@ -293,6 +350,9 @@ class DecodeGraph final {
     torch::Tensor joint_out =
         need_joint ? runner.out_joint.clone() : torch::Tensor{};
     torch::Tensor noise_out = runner.out_noise.clone();
+    if (sync_group != nullptr && sync_group->world_size() > 1) {
+      replay_stream.synchronize();
+    }
     record_done(replay_stream, caller_stream);
     return {std::move(joint_out), std::move(noise_out)};
   }

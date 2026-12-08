@@ -27,6 +27,9 @@ limitations under the License.
 
 #include "core/framework/model_context.h"
 #include "core/framework/parallel_state/process_group.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/dit_vae.h"
+#endif
 #include "framework/parallel_state/parallel_state.h"
 
 namespace xllm {
@@ -259,29 +262,97 @@ class VaeParallelMixin {
     return x.slice(/*dim=*/-1, start_w, start_w + w_local).contiguous();
   }
 
+  ProcessGroup* vae_process_group() const { return pg_; }
+  bool vae_has_left() const { return vae_parallel_enabled() && vae_parallel_has_left(); }
+  bool vae_has_right() const { return vae_parallel_enabled() && vae_parallel_has_right(); }
+
+  /// Exchange pre-extracted left/right halo columns with immediate neighbors.
+  void vae_parallel_exchange_halos(const torch::Tensor& left_col,
+                                   const torch::Tensor& right_col,
+                                   torch::Tensor& left_recv,
+                                   torch::Tensor& right_recv) const {
+    if (!vae_parallel_enabled()) {
+      return;
+    }
+    const bool has_left = vae_parallel_has_left();
+    const bool has_right = vae_parallel_has_right();
+    if (has_left && !left_recv.defined()) {
+      left_recv = torch::empty_like(right_col);
+    }
+    if (has_right && !right_recv.defined()) {
+      right_recv = torch::empty_like(left_col);
+    }
+    pg_->exchange_halos(
+        left_col, right_col, left_recv, right_recv, has_left, has_right);
+  }
+
   /// All-gather local slices along W, concatenate back to global tensor.
-  torch::Tensor vae_parallel_merge(const torch::Tensor& local_patch) const {
+  /// When @p global_width > 0, computes all rank widths analytically on CPU
+  /// (0 GPU->CPU syncs, MUSA-graph capturable) and takes a fast equal-width
+  /// allgather_base_sync path whenever evenly divisible.
+  torch::Tensor vae_parallel_merge(const torch::Tensor& local_patch,
+                                   int64_t global_width = -1,
+                                   int64_t alignment = 1) const {
     if (!vae_parallel_enabled()) {
       return local_patch;
     }
 
     auto orig_sizes = local_patch.sizes();
+    const int32_t p = vae_size();
+    std::vector<int64_t> widths(static_cast<size_t>(p));
+    bool equal_widths = false;
 
-    // All-gather local widths first (may differ across ranks).
-    auto width_options = torch::TensorOptions()
-                             .dtype(torch::kInt64)
-                             .device(local_patch.device());
-    auto local_w = torch::tensor({local_patch.size(-1)}, width_options);
-    std::vector<torch::Tensor> w_list(vae_size());
-    for (int32_t i = 0; i < vae_size(); ++i) {
-      w_list[i] = torch::empty({1}, width_options);
+    if (global_width > 0) {
+      CHECK_GT(alignment, 0);
+      CHECK_EQ(global_width % alignment, 0);
+      const int64_t blocks = global_width / alignment;
+      const int64_t base_b = blocks / p;
+      const int64_t rem_b = blocks % p;
+      equal_widths = (rem_b == 0);
+      for (int32_t i = 0; i < p; ++i) {
+        widths[i] = (base_b + (i < rem_b ? 1 : 0)) * alignment;
+      }
+      CHECK_EQ(widths[vae_rank()], local_patch.size(-1));
+    } else {
+      // Legacy fallback: all-gather local widths (has D2H syncs).
+      auto width_options = torch::TensorOptions()
+                               .dtype(torch::kInt64)
+                               .device(local_patch.device());
+      auto local_w = torch::tensor({local_patch.size(-1)}, width_options);
+      std::vector<torch::Tensor> w_list(static_cast<size_t>(p));
+      for (int32_t i = 0; i < p; ++i) {
+        w_list[i] = torch::empty({1}, width_options);
+      }
+      pg_->allgather(local_w, w_list);
+      equal_widths = true;
+      for (int32_t i = 0; i < p; ++i) {
+        widths[i] = w_list[i][0].item<int64_t>();
+        if (widths[i] != widths[0]) {
+          equal_widths = false;
+        }
+      }
     }
-    pg_->allgather(local_w, w_list);
 
-    std::vector<int64_t> widths(vae_size());
-    std::vector<std::vector<int64_t>> target_shapes(vae_size());
-    for (int32_t i = 0; i < vae_size(); ++i) {
-      widths[i] = w_list[i][0].item<int64_t>();
+    if (equal_widths) {
+      // Equal-width fast-path: single allgather_base_sync + permute/reshape
+      // (zero padding buffer, zero D2H syncs, 100% graph-capturable).
+      auto local_c = local_patch.contiguous();
+      auto gathered = pg_->allgather_base_sync(local_c);  // [P, *orig_sizes]
+      const int64_t ndim = local_c.dim();
+      std::vector<int64_t> perm;
+      perm.reserve(static_cast<size_t>(ndim + 1));
+      for (int64_t d = 1; d < ndim; ++d) {
+        perm.push_back(d);
+      }
+      perm.push_back(0);
+      perm.push_back(ndim);
+      std::vector<int64_t> out_shape(orig_sizes.begin(), orig_sizes.end());
+      out_shape.back() = widths[0] * p;
+      return gathered.permute(perm).contiguous().reshape(out_shape);
+    }
+
+    std::vector<std::vector<int64_t>> target_shapes(static_cast<size_t>(p));
+    for (int32_t i = 0; i < p; ++i) {
       target_shapes[i] =
           std::vector<int64_t>(orig_sizes.begin(), orig_sizes.end());
       target_shapes[i].back() = widths[i];
@@ -298,44 +369,29 @@ class VaeParallelMixin {
       return local_patch;
     }
 
+    const bool has_left = vae_parallel_has_left();
+    const bool has_right = vae_parallel_has_right();
+#if defined(USE_MUSA)
+    if (local_patch.device().type() == torch::kPrivateUse1 &&
+        local_patch.scalar_type() == torch::kBFloat16 &&
+        local_patch.dim() == 4) {
+      auto [left_col, right_col] =
+          kernel::musa::dit_vae_extract_halos_bf16(local_patch);
+      torch::Tensor left_recv, right_recv;
+      vae_parallel_exchange_halos(left_col, right_col, left_recv, right_recv);
+      return kernel::musa::dit_vae_pad_halos_bf16(
+          local_patch, left_recv, right_recv, has_left, has_right, pad);
+    }
+#endif
+
     auto left_col = local_patch.slice(/*dim=*/-1, 0, 1).contiguous();
     auto right_col =
         local_patch
             .slice(/*dim=*/-1, local_patch.size(-1) - 1, local_patch.size(-1))
             .contiguous();
 
-    const bool has_left = vae_parallel_has_left();
-    const bool has_right = vae_parallel_has_right();
-
     torch::Tensor left_recv, right_recv;
-    if (has_left) {
-      left_recv = torch::empty_like(right_col);
-    }
-    if (has_right) {
-      right_recv = torch::empty_like(left_col);
-    }
-
-    // Even/odd ordering avoids deadlock in blocking send/recv ring.
-    const int32_t rank = vae_rank();
-    if (rank % 2 == 0) {
-      if (has_right) {
-        pg_->send(right_col, rank + 1);
-        pg_->recv(right_recv, rank + 1);
-      }
-      if (has_left) {
-        pg_->send(left_col, rank - 1);
-        pg_->recv(left_recv, rank - 1);
-      }
-    } else {
-      if (has_left) {
-        pg_->recv(left_recv, rank - 1);
-        pg_->send(left_col, rank - 1);
-      }
-      if (has_right) {
-        pg_->recv(right_recv, rank + 1);
-        pg_->send(right_col, rank + 1);
-      }
-    }
+    vae_parallel_exchange_halos(left_col, right_col, left_recv, right_recv);
 
     // torch::cat allocates a new contiguous tensor, no extra contiguous() call.
     if (pad) {

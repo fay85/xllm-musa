@@ -18,7 +18,15 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 #if defined(USE_MUSA)
+#include <torch_musa/csrc/core/MUSAEvent.h>
+#include <torch_musa/csrc/core/MUSAGuard.h>
+#include <cstdlib>
+#include <list>
+#include <mutex>
+#include "core/framework/config/execution_config.h"
 #include "core/kernels/musa/dit_vae.h"
+#include "core/platform/musa_graph_handle.h"
+#include "core/util/timer.h"
 #endif
 
 #include <algorithm>
@@ -204,15 +212,13 @@ class Conv2dImpl final : public torch::nn::Module,
       CHECK_EQ(weight_.size(2), 3);
       CHECK_EQ(weight_.size(3), 3);
       x = vae_parallel_exchange(x, /*pad=*/true);
-      x = torch::nn::functional::pad(
-          x, torch::nn::functional::PadFuncOptions({0, 0, 1, 1}));
       auto result = torch::nn::functional::conv2d(
           x,
           weight_,
           torch::nn::functional::Conv2dFuncOptions()
               .bias(bias_)
               .stride(1)
-              .padding(0));
+              .padding({1, 0}));
       return input.dim() == 5 ? result.unsqueeze(2) : result;
     }
     auto result =
@@ -223,6 +229,24 @@ class Conv2dImpl final : public torch::nn::Module,
                                           .stride(stride_)
                                           .padding(padding_));
     return input.dim() == 5 ? result.unsqueeze(2) : result;
+  }
+
+  bool can_use_pre_halo_pad() const {
+    return vae_parallel_enabled() && stride_ == 1 && padding_ == 1 &&
+           weight_.size(2) == 3 && weight_.size(3) == 3;
+  }
+
+  // Conv2d on a 4D [B, C, H, W+2] tensor whose width halos are already filled.
+  torch::Tensor forward_pre_halo_padded(const torch::Tensor& padded_4d,
+                                        bool restore_5d) {
+    auto result = torch::nn::functional::conv2d(
+        padded_4d,
+        weight_,
+        torch::nn::functional::Conv2dFuncOptions()
+            .bias(bias_)
+            .stride(1)
+            .padding({1, 0}));
+    return restore_5d ? result.unsqueeze(2) : result;
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -307,6 +331,22 @@ class ChannelNormImpl final : public torch::nn::Module {
     return apply_silu ? torch::silu(out) : out;
   }
 
+#if defined(USE_MUSA)
+  bool can_fused_halo_bf16(const torch::Tensor& input) const {
+    return input.device().type() == torch::kPrivateUse1 &&
+           input.scalar_type() == torch::kBFloat16 &&
+           gamma_.scalar_type() == torch::kBFloat16 &&
+           (input.dim() == 4 || (input.dim() == 5 && input.size(2) == 1));
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> forward_with_halo(
+      const torch::Tensor& input,
+      bool apply_silu) {
+    return kernel::musa::dit_vae_channel_norm_halo_bf16(
+        input, gamma_, static_cast<float>(scale_), apply_silu);
+  }
+#endif
+
   void load_state_dict(const StateDict& state_dict) {
     weight::load_weight(state_dict, "gamma", gamma_, gamma_is_loaded_);
   }
@@ -339,10 +379,30 @@ class VaeResidualImpl final : public torch::nn::Module {
           "conv_shortcut", Conv2d(context, input, output, 1, 1, 0, options));
     }
   }
+  static torch::Tensor run_norm_silu_conv(ChannelNorm& norm,
+                                          Conv2d& conv,
+                                          const torch::Tensor& x) {
+#if defined(USE_MUSA)
+    if (conv->can_use_pre_halo_pad() && norm->can_fused_halo_bf16(x)) {
+      auto [padded, left_col, right_col] =
+          norm->forward_with_halo(x, /*apply_silu=*/true);
+      torch::Tensor left_recv, right_recv;
+      conv->vae_parallel_exchange_halos(
+          left_col, right_col, left_recv, right_recv);
+      kernel::musa::dit_vae_write_halos_inplace_bf16(
+          padded, left_recv, right_recv, conv->vae_has_left(),
+          conv->vae_has_right());
+      return conv->forward_pre_halo_padded(padded, /*restore_5d=*/x.dim() == 5);
+    }
+#endif
+    return conv->forward(norm->forward(x, /*apply_silu=*/true));
+  }
+
   torch::Tensor forward(const torch::Tensor& input) {
     auto residual = shortcut_ ? shortcut_->forward(input) : input;
-    auto hidden = conv1_->forward(norm1_->forward(input, /*apply_silu=*/true));
-    return conv2_->forward(norm2_->forward(hidden, /*apply_silu=*/true)) + residual;
+    auto hidden = run_norm_silu_conv(norm1_, conv1_, input);
+    auto out = run_norm_silu_conv(norm2_, conv2_, hidden);
+    return out.add_(residual);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -385,21 +445,25 @@ class VaeAttentionImpl final : public torch::nn::Module,
     output_ =
         register_module("proj", Conv2d(context, dim, dim, 1, 1, 0, options));
   }
-  torch::Tensor forward(const torch::Tensor& input) {
+  torch::Tensor forward(const torch::Tensor& input, int64_t global_w = -1) {
     CHECK_EQ(input.size(2), 1);
     auto x = input.squeeze(2);
-    auto spatial_qkv = qkv_->forward(norm_->forward(x)).chunk(3, 1);
-    auto key = vae_parallel_merge(spatial_qkv[1]);
-    auto value = vae_parallel_merge(spatial_qkv[2]);
+    auto qkv_all = qkv_->forward(norm_->forward(x));
+    const int64_t c = x.size(1);
+    auto q_local = qkv_all.slice(1, 0, c);
+    // Merge [K, V] together in a single AllGather (halves collectives + uses
+    // analytic widths when global_w > 0 -> 0 D2H syncs, graph-capturable).
+    auto kv_merged = vae_parallel_merge(qkv_all.slice(1, c, 3 * c), global_w);
+    auto key = kv_merged.slice(1, 0, c);
+    auto value = kv_merged.slice(1, c, 2 * c);
     // Gather along spatial width BEFORE flattening, preserving row-major H/W
     // order. Queries remain local but attend to all global pixels.
-    auto query =
-        spatial_qkv[0].flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
+    auto query = q_local.flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
     key = key.flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
     value = value.flatten(2).transpose(1, 2).unsqueeze(1).contiguous();
     auto hidden = spatial_attention(query, key, value);
     hidden = hidden.squeeze(1).transpose(1, 2).reshape(x.sizes());
-    return output_->forward(hidden).unsqueeze(2) + input;
+    return output_->forward(hidden).unsqueeze(2).add_(input);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -433,9 +497,9 @@ class VaeMidBlockImpl final : public torch::nn::Module {
         "attentions",
         torch::nn::ModuleList(VaeAttention(context, dim, options)));
   }
-  torch::Tensor forward(const torch::Tensor& input) {
+  torch::Tensor forward(const torch::Tensor& input, int64_t global_w = -1) {
     auto x = resnets_->at<VaeResidualImpl>(0).forward(input);
-    x = attentions_->at<VaeAttentionImpl>(0).forward(x);
+    x = attentions_->at<VaeAttentionImpl>(0).forward(x, global_w);
     return resnets_->at<VaeResidualImpl>(1).forward(x);
   }
 
@@ -842,12 +906,12 @@ class VaeDecoderImpl final : public torch::nn::Module {
         "conv_out",
         Conv2d(context, input, config.out_channels, 3, 1, 1, options));
   }
-  torch::Tensor forward(const torch::Tensor& input) {
-    auto x = middle_->forward(input_->forward(input));
+  torch::Tensor forward(const torch::Tensor& input, int64_t global_w = -1) {
+    auto x = middle_->forward(input_->forward(input), global_w);
     for (const auto& block : *blocks_) {
       x = block->as<VaeUpBlockImpl>()->forward(x);
     }
-    return output_->forward(norm_->forward(x, /*apply_silu=*/true));
+    return VaeResidualImpl::run_norm_silu_conv(norm_, output_, x);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -920,6 +984,17 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
     decoder_ = register_module(
         "decoder", qwen_image_21::VaeDecoder(context, config_, options));
   }
+#if defined(USE_MUSA)
+  ~AutoencoderKLQwenImage21Impl() override {
+    if (has_vae_done_) {
+      try {
+        vae_done_.synchronize();
+      } catch (...) {
+      }
+      has_vae_done_ = false;
+    }
+  }
+#endif
   // Configure only at model setup, not concurrently with forward calls.
   void enable_tiling(qwen_image_21::VaeTilingConfig config = {}) {
     CHECK(!vae_parallel_enabled())
@@ -973,8 +1048,19 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
                  })
           .clamp(-1.0, 1.0);
     }
+    const int64_t global_lat_w = latent.size(4);
+    const int64_t global_out_w = global_lat_w * spatial_scale_;
+#if defined(USE_MUSA)
+    if (ExecutionConfig::get_instance().enable_graph() &&
+        latent.device().type() == torch::kPrivateUse1 &&
+        vae_graph_enabled()) {
+      return decode_graphed(latent, global_lat_w, global_out_w);
+    }
+#endif
     auto local = vae_parallel_split(latent, 1);
-    return vae_parallel_merge(decode_untiled(local)).clamp(-1.0, 1.0);
+    return vae_parallel_merge(
+               decode_untiled(local, global_lat_w), global_out_w, spatial_scale_)
+        .clamp(-1.0, 1.0);
   }
   torch::Tensor normalize_latents(const torch::Tensor& latent) const {
     auto [mean, stddev] = latent_statistics(latent);
@@ -1014,8 +1100,9 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
   torch::Tensor encode_moments_untiled(const torch::Tensor& image) {
     return quant_->forward(encoder_->forward(image));
   }
-  torch::Tensor decode_untiled(const torch::Tensor& latent) {
-    return decoder_->forward(post_quant_->forward(latent));
+  torch::Tensor decode_untiled(const torch::Tensor& latent,
+                               int64_t global_w = -1) {
+    return decoder_->forward(post_quant_->forward(latent), global_w);
   }
   static void check_input(const torch::Tensor& input, int64_t channels) {
     CHECK_EQ(input.dim(), 5);
@@ -1028,6 +1115,10 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
   std::pair<torch::Tensor, torch::Tensor> latent_statistics(
       const torch::Tensor& latent) const {
     check_input(latent, config_.z_dim);
+    if (cached_mean_.defined() && cached_mean_.device() == latent.device() &&
+        cached_mean_.scalar_type() == latent.scalar_type()) {
+      return {cached_mean_, cached_std_};
+    }
     CHECK_EQ(static_cast<int64_t>(config_.latents_mean.size()), config_.z_dim);
     CHECK_EQ(static_cast<int64_t>(config_.latents_std.size()), config_.z_dim);
     for (double stddev : config_.latents_std) {
@@ -1039,8 +1130,166 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
     auto stddev = torch::tensor(config_.latents_std, torch::kFloat64)
                       .to(latent.options())
                       .reshape({1, config_.z_dim, 1, 1, 1});
+    cached_mean_ = mean;
+    cached_std_ = stddev;
     return {mean, stddev};
   }
+#if defined(USE_MUSA)
+  static bool vae_graph_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("QWEN_IMAGE21_VAE_GRAPH");
+      return env != nullptr && std::string_view(env) == "1";
+    }();
+    return enabled;
+  }
+
+  struct VaeGraphEntry {
+    int64_t h = 0;
+    int64_t w = 0;
+    torch::ScalarType dtype = torch::kBFloat16;
+    torch::Tensor in_buf;
+    torch::Tensor out_buf;
+    MusaGraphHandle graph;
+    bool captured = false;
+    bool failed = false;
+  };
+
+  torch::Tensor decode_graphed(const torch::Tensor& latent,
+                               int64_t global_lat_w,
+                               int64_t global_out_w) {
+    std::lock_guard<std::mutex> lock(vae_graph_mutex_);
+    const int64_t h = latent.size(3);
+    const int64_t w = latent.size(4);
+    const auto dtype = latent.scalar_type();
+    auto found = std::find_if(
+        vae_graphs_.begin(), vae_graphs_.end(), [&](const VaeGraphEntry& e) {
+          return e.h == h && e.w == w && e.dtype == dtype;
+        });
+    if (found != vae_graphs_.end()) {
+      vae_graphs_.splice(vae_graphs_.begin(), vae_graphs_, found);
+    } else {
+      if (vae_graphs_.size() >= 4) {
+        if (has_vae_done_) {
+          vae_done_.synchronize();
+          has_vae_done_ = false;
+        }
+        vae_graphs_.pop_back();
+      }
+      vae_graphs_.emplace_front();
+      vae_graphs_.front().h = h;
+      vae_graphs_.front().w = w;
+      vae_graphs_.front().dtype = dtype;
+    }
+    auto& entry = vae_graphs_.front();
+
+    const c10::DeviceIndex dev_idx = latent.device().index();
+    const auto caller_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+    if (!vae_stream_.has_value()) {
+      vae_stream_.emplace(c10::musa::getStreamFromPool(false, dev_idx));
+    }
+    const auto replay_stream = *vae_stream_;
+    if (vae_parallel_enabled()) {
+      caller_stream.synchronize();
+    } else {
+      at::musa::MUSAEvent ready;
+      ready.record(caller_stream);
+      ready.block(replay_stream);
+    }
+    const c10::musa::MUSAStreamGuard stream_guard(replay_stream);
+
+    auto run_eager_vae = [&](const torch::Tensor& in) {
+      auto local = vae_parallel_split(in, 1);
+      return vae_parallel_merge(
+                 decode_untiled(local, global_lat_w),
+                 global_out_w,
+                 spatial_scale_)
+          .clamp(-1.0, 1.0);
+    };
+
+    if (entry.failed) {
+      auto out = run_eager_vae(latent);
+      vae_done_.record(replay_stream);
+      has_vae_done_ = true;
+      vae_done_.block(caller_stream);
+      return out;
+    }
+
+    if (!entry.captured) {
+      if (!has_vae_pool_) {
+        vae_pool_ = at::musa::graph_pool_handle();
+        has_vae_pool_ = true;
+      }
+      entry.in_buf = torch::empty_like(latent);
+      entry.in_buf.copy_(latent);
+      auto warm = run_eager_vae(entry.in_buf);
+      entry.out_buf = torch::empty_like(warm);
+      replay_stream.synchronize();
+      Timer cap_timer;
+      bool local_ok = false;
+      try {
+        entry.graph.capture_begin(vae_pool_, musaStreamCaptureModeRelaxed);
+        entry.out_buf.copy_(run_eager_vae(entry.in_buf));
+        entry.graph.capture_end();
+        local_ok = true;
+      } catch (const std::exception& err) {
+        entry.graph.abort_capture();
+        LOG(WARNING) << "QwenImage21 VAE decode graph capture failed: "
+                     << err.what();
+      }
+      replay_stream.synchronize();
+      bool all_ok = local_ok;
+      if (auto* pg = vae_process_group(); pg != nullptr && pg->world_size() > 1) {
+        auto flag = torch::tensor(
+            {local_ok ? int32_t{1} : int32_t{0}},
+            torch::TensorOptions().dtype(torch::kInt32).device(latent.device()));
+        pg->allreduce(flag);
+        all_ok = (flag.item<int32_t>() == pg->world_size());
+      }
+      if (!all_ok) {
+        if (local_ok) {
+          entry.graph.reset();
+        }
+        entry.failed = true;
+        entry.in_buf.reset();
+        entry.out_buf.reset();
+        vae_done_.record(replay_stream);
+        has_vae_done_ = true;
+        vae_done_.block(caller_stream);
+        return warm;
+      }
+      entry.captured = true;
+      LOG(INFO) << "QwenImage21 VAE decode graph captured: H=" << h
+                << " W=" << w << " capture_ms="
+                << (cap_timer.elapsed_seconds() * 1000.0);
+      // Warmup output is already exact for this request!
+      vae_done_.record(replay_stream);
+      has_vae_done_ = true;
+      vae_done_.block(caller_stream);
+      return warm;
+    }
+
+    entry.in_buf.copy_(latent);
+    entry.graph.replay();
+    auto out = entry.out_buf.clone();
+    if (vae_parallel_enabled()) {
+      replay_stream.synchronize();
+    }
+    vae_done_.record(replay_stream);
+    has_vae_done_ = true;
+    vae_done_.block(caller_stream);
+    return out;
+  }
+
+  std::mutex vae_graph_mutex_;
+  std::list<VaeGraphEntry> vae_graphs_;
+  std::optional<c10::musa::MUSAStream> vae_stream_;
+  at::musa::MUSAEvent vae_done_;
+  bool has_vae_done_ = false;
+  c10::musa::MempoolId_t vae_pool_{0, 0};
+  bool has_vae_pool_ = false;
+#endif
+  mutable torch::Tensor cached_mean_;
+  mutable torch::Tensor cached_std_;
   QwenImage21VaeConfig config_;
   int64_t spatial_scale_;
   bool tiling_enabled_ = false;

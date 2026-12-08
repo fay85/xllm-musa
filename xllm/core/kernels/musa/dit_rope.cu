@@ -261,6 +261,322 @@ __global__ void dit_fused_qkv_qknorm_rope_kv_pair_kernel(
   }
 }
 
+
+// Wave 3A: 1 warp (32 lanes) per head; grid = (S_loc, 12, 1), block = 256.
+// Writes directly to [P, 3, H_loc, S_loc, 128] for a single packed All-to-All.
+__global__ void __launch_bounds__(256, 4)
+dit_fused_qkv_qknorm_rope_sp_pack_kernel(
+    const __nv_bfloat16* __restrict__ projected,
+    const __nv_bfloat16* __restrict__ q_norm_weight,
+    const __nv_bfloat16* __restrict__ k_norm_weight,
+    const float* __restrict__ cosine,
+    const float* __restrict__ sine,
+    __nv_bfloat16* __restrict__ send_buf,
+    int64_t s_loc,
+    int32_t h_loc,
+    float eps) {
+  typedef __bf16 bf16x4_t __attribute__((ext_vector_type(4)));
+  typedef float f32x4_t __attribute__((ext_vector_type(4)));
+
+  const int64_t s = static_cast<int64_t>(blockIdx.x);
+  const int32_t warp = static_cast<int32_t>(blockIdx.y) * 8 +
+                       (static_cast<int32_t>(threadIdx.x) >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+
+  const int32_t kind = warp >> 5;   // 0=Q, 1=K, 2=V
+  const int32_t head = warp & 31;   // 0..31
+  const int32_t dst_rank = head / h_loc;
+  const int32_t local_head = head - dst_rank * h_loc;
+
+  const int64_t src_base =
+      s * (3 * kNumHeads * kHeadDim) +
+      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      static_cast<int64_t>(head) * kHeadDim;
+  const bf16x4_t raw =
+      reinterpret_cast<const bf16x4_t*>(projected + src_base)[lane];
+
+  const int64_t dst_base =
+      (((static_cast<int64_t>(dst_rank) * 3 + kind) * h_loc + local_head) *
+           s_loc +
+       s) *
+      kHeadDim;
+
+  if (kind == 2) {
+    union { bf16x4_t v; uint64_t u; } box;
+    box.v = raw;
+    store_b64_slc_new(&reinterpret_cast<uint64_t*>(send_buf + dst_base)[lane],
+                      box.u);
+    return;
+  }
+
+  const f32x4_t fv = __builtin_convertvector(raw, f32x4_t);
+  float sq = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3];
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+
+  const __nv_bfloat16* w_ptr = (kind == 0) ? q_norm_weight : k_norm_weight;
+  const f32x4_t wv = __builtin_convertvector(
+      reinterpret_cast<const bf16x4_t*>(w_ptr)[lane], f32x4_t);
+  const f32x4_t rv = (fv * inv_rms) * wv;
+
+  const float2 c =
+      reinterpret_cast<const float2*>(cosine + s * kPairsPerHead)[lane];
+  const float2 sn =
+      reinterpret_cast<const float2*>(sine + s * kPairsPerHead)[lane];
+
+  const f32x4_t out_f = {
+      rv[0] * c.x - rv[1] * sn.x,
+      rv[0] * sn.x + rv[1] * c.x,
+      rv[2] * c.y - rv[3] * sn.y,
+      rv[2] * sn.y + rv[3] * c.y,
+  };
+  const bf16x4_t out_v = __builtin_convertvector(out_f, bf16x4_t);
+  union { bf16x4_t v; uint64_t u; } out_box;
+  out_box.v = out_v;
+  store_b64_slc_new(&reinterpret_cast<uint64_t*>(send_buf + dst_base)[lane],
+                    out_box.u);
+}
+
+// Wave 3A: 16 tokens/block x 16 threads/token (each thread copies 16B = 8 BF16).
+// grid = ((S_loc + 15) / 16, 3 * H_loc, P), block = 256.
+__global__ void dit_sp_unpack_qkv_to_kvcache_kernel(
+    const uint4* __restrict__ recv_buf,
+    uint4* __restrict__ q_dst,
+    uint4* __restrict__ k_dst,
+    uint4* __restrict__ v_dst,
+    int64_t s_loc,
+    int64_t s_tot,
+    int64_t kv_len,
+    int64_t kv_offset,
+    int32_t h_loc) {
+  const int32_t tok_in_blk = static_cast<int32_t>(threadIdx.x) >> 4;
+  const int32_t vec_lane = static_cast<int32_t>(threadIdx.x) & 15;
+  const int64_t s = static_cast<int64_t>(blockIdx.x) * 16 + tok_in_blk;
+  if (s >= s_loc) {
+    return;
+  }
+  const int32_t kh = static_cast<int32_t>(blockIdx.y);
+  const int32_t kind = kh / h_loc;
+  const int32_t h = kh - kind * h_loc;
+  const int64_t src_rank = static_cast<int64_t>(blockIdx.z);
+
+  const int64_t src_tok =
+      ((src_rank * 3 + kind) * h_loc + h) * s_loc + s;
+  const uint4 val = recv_buf[src_tok * 16 + vec_lane];
+  const int64_t s_global = src_rank * s_loc + s;
+  if (kind == 0) {
+    const int64_t q_tok = static_cast<int64_t>(h) * s_tot + s_global;
+    q_dst[q_tok * 16 + vec_lane] = val;
+  } else if (kind == 1) {
+    const int64_t k_tok =
+        static_cast<int64_t>(h) * kv_len + kv_offset + s_global;
+    k_dst[k_tok * 16 + vec_lane] = val;
+  } else {
+    const int64_t v_tok =
+        static_cast<int64_t>(h) * kv_len + kv_offset + s_global;
+    v_dst[v_tok * 16 + vec_lane] = val;
+  }
+}
+
+// Wave 3A: 16 tokens/block x 16 threads/token (16B = 8 BF16 per thread).
+// grid = ((S_loc + 15) / 16, H_loc, P), block = 256.
+__global__ void dit_sp_pack_attn_out_kernel(
+    const uint4* __restrict__ attn_out,
+    uint4* __restrict__ send_out,
+    int64_t s_loc,
+    int32_t h_loc,
+    int64_t stride_h_u4,
+    int64_t stride_s_u4) {
+  const int32_t tok_in_blk = static_cast<int32_t>(threadIdx.x) >> 4;
+  const int32_t vec_lane = static_cast<int32_t>(threadIdx.x) & 15;
+  const int64_t s = static_cast<int64_t>(blockIdx.x) * 16 + tok_in_blk;
+  if (s >= s_loc) {
+    return;
+  }
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  const int64_t dst_rank = static_cast<int64_t>(blockIdx.z);
+  const int64_t s_global = dst_rank * s_loc + s;
+
+  const uint4 val =
+      attn_out[static_cast<int64_t>(h) * stride_h_u4 + s_global * stride_s_u4 +
+               vec_lane];
+  const int64_t dst_tok = (dst_rank * h_loc + h) * s_loc + s;
+  send_out[dst_tok * 16 + vec_lane] = val;
+}
+
+constexpr int32_t kSpIpcBlocks = 60;
+constexpr int32_t kSpIpcThreads = 512;
+constexpr int32_t kSpIpcMaxRanks = 16;
+
+struct SpIpcSignal {
+  alignas(128) uint32_t start[kSpIpcBlocks][kSpIpcMaxRanks];
+  alignas(128) uint32_t end[kSpIpcBlocks][kSpIpcMaxRanks];
+  alignas(128) uint32_t flag[kSpIpcBlocks];
+};
+static_assert(sizeof(SpIpcSignal) <= 65536, "SpIpcSignal exceeds 64KiB alloc");
+
+struct SpIpcPeerTable {
+  const uint4* staging[kSpIpcMaxRanks];
+  SpIpcSignal* signals[kSpIpcMaxRanks];
+};
+
+__device__ __forceinline__ uint32_t sp_ipc_barrier_start_release(
+    const SpIpcPeerTable& peers,
+    SpIpcSignal* self_sg,
+    int32_t rank,
+    int32_t sp_size) {
+  __syncthreads();
+  const uint32_t flag = self_sg->flag[blockIdx.x] + 1u;
+  if (static_cast<int32_t>(threadIdx.x) < sp_size) {
+    flushInv_byp();
+    volatile_store(
+        flag,
+        &peers.signals[threadIdx.x]->start[blockIdx.x][rank]);
+    for (;;) {
+      flushInv_byp();
+      if (volatile_load(&self_sg->start[blockIdx.x][threadIdx.x]) == flag) {
+        break;
+      }
+    }
+  }
+  __syncthreads();
+  return flag;
+}
+
+__device__ __forceinline__ void sp_ipc_barrier_end(
+    const SpIpcPeerTable& peers,
+    SpIpcSignal* self_sg,
+    int32_t rank,
+    int32_t sp_size,
+    uint32_t start_flag) {
+  __syncthreads();
+  const uint32_t end_flag = start_flag + 1u;
+  if (static_cast<int32_t>(threadIdx.x) < sp_size) {
+    flushInv_byp();
+    volatile_store(
+        end_flag,
+        &peers.signals[threadIdx.x]->end[blockIdx.x][rank]);
+    for (;;) {
+      flushInv_byp();
+      if (volatile_load(&self_sg->end[blockIdx.x][threadIdx.x]) == end_flag) {
+        break;
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    self_sg->flag[blockIdx.x] = end_flag;
+  }
+}
+
+template <int32_t P>
+__global__ void __launch_bounds__(kSpIpcThreads, 1)
+dit_sp_ipc_pull_unpack_qkv_kernel(
+    SpIpcPeerTable peers,
+    uint4* __restrict__ q_dst,
+    uint4* __restrict__ k_dst,
+    uint4* __restrict__ v_dst,
+    int32_t rank,
+    int64_t s_loc,
+    int64_t s_tot,
+    int64_t kv_len,
+    int64_t kv_offset,
+    int32_t h_loc) {
+  SpIpcSignal* self_sg = peers.signals[rank];
+  const uint32_t sflag = sp_ipc_barrier_start_release(peers, self_sg, rank, P);
+
+  const int64_t per_head = s_loc * 16;
+  const int64_t per_kind = static_cast<int64_t>(h_loc) * per_head;
+  const int64_t elems_per_peer = 3 * per_kind;
+
+  const uint4* src_ptrs[P];
+  int32_t peer_ids[P];
+#pragma unroll
+  for (int32_t i = 0; i < P; ++i) {
+    const int32_t p = (rank + i) % P;
+    peer_ids[i] = p;
+    src_ptrs[i] = peers.staging[p] + static_cast<int64_t>(rank) * elems_per_peer;
+  }
+
+  const int64_t tid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+  for (int64_t idx = tid; idx < elems_per_peer; idx += stride) {
+    const int64_t kind = idx / per_kind;
+    const int64_t rem1 = idx - kind * per_kind;
+    const int64_t h = rem1 / per_head;
+    const int64_t rem2 = rem1 - h * per_head;
+    const int64_t s = rem2 >> 4;
+    const int64_t vec = rem2 & 15;
+
+    uint4* dst_base;
+    if (kind == 0) {
+      dst_base = q_dst + (h * s_tot + s) * 16 + vec;
+    } else if (kind == 1) {
+      dst_base = k_dst + (h * kv_len + kv_offset + s) * 16 + vec;
+    } else {
+      dst_base = v_dst + (h * kv_len + kv_offset + s) * 16 + vec;
+    }
+
+#pragma unroll
+    for (int32_t i = 0; i < P; ++i) {
+      const uint4 val = src_ptrs[i][idx];
+      dst_base[static_cast<int64_t>(peer_ids[i]) * per_head] = val;
+    }
+  }
+
+  sp_ipc_barrier_end(peers, self_sg, rank, P, sflag);
+}
+
+template <int32_t P>
+__global__ void __launch_bounds__(kSpIpcThreads, 1)
+dit_sp_ipc_pull_attn_out_bshd_kernel(
+    SpIpcPeerTable peers,
+    uint4* __restrict__ out_bshd,
+    int32_t rank,
+    int64_t s_loc,
+    int32_t h_loc) {
+  SpIpcSignal* self_sg = peers.signals[rank];
+  const uint32_t sflag = sp_ipc_barrier_start_release(peers, self_sg, rank, P);
+
+  const int64_t per_head = s_loc * 16;
+  const int64_t elems_per_peer = static_cast<int64_t>(h_loc) * per_head;
+  const int64_t total_heads = static_cast<int64_t>(P) * h_loc;
+
+  const uint4* src_ptrs[P];
+  int32_t peer_head_base[P];
+#pragma unroll
+  for (int32_t i = 0; i < P; ++i) {
+    const int32_t p = (rank + i) % P;
+    peer_head_base[i] = p * h_loc;
+    src_ptrs[i] = peers.staging[p] + static_cast<int64_t>(rank) * elems_per_peer;
+  }
+
+  const int64_t tid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+  for (int64_t idx = tid; idx < elems_per_peer; idx += stride) {
+    const int64_t h = idx / per_head;
+    const int64_t rem = idx - h * per_head;
+    const int64_t s = rem >> 4;
+    const int64_t vec = rem & 15;
+    const int64_t row_base = s * total_heads + h;
+
+#pragma unroll
+    for (int32_t i = 0; i < P; ++i) {
+      const uint4 val = src_ptrs[i][idx];
+      out_bshd[(row_base + peer_head_base[i]) * 16 + vec] = val;
+    }
+  }
+
+  sp_ipc_barrier_end(peers, self_sg, rank, P, sflag);
+}
+
 }  // namespace
 
 std::pair<torch::Tensor, torch::Tensor> dit_interleaved_rope_bf16(
@@ -454,6 +770,323 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
       eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return q_out;
+}
+
+
+torch::Tensor dit_fused_qkv_qknorm_rope_sp_pack_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    int64_t sp_size,
+    float eps) {
+  CHECK_EQ(projected.dim(), 3);
+  CHECK_EQ(projected.size(0), 1);
+  const int64_t s_loc = projected.size(1);
+  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_GT(sp_size, 1);
+  CHECK_EQ(kNumHeads % sp_size, 0);
+  const int64_t h_loc = kNumHeads / sp_size;
+  CHECK(projected.scalar_type() == torch::kBFloat16 &&
+        projected.is_contiguous());
+  CHECK(q_norm_weight.scalar_type() == torch::kBFloat16 &&
+        q_norm_weight.is_contiguous() && q_norm_weight.numel() == kHeadDim);
+  CHECK(k_norm_weight.scalar_type() == torch::kBFloat16 &&
+        k_norm_weight.is_contiguous() && k_norm_weight.numel() == kHeadDim);
+  CHECK(cosine.sizes() == torch::IntArrayRef({s_loc, kPairsPerHead}) &&
+        sine.sizes() == cosine.sizes() && cosine.is_contiguous() &&
+        sine.is_contiguous());
+
+  auto send_buf =
+      torch::empty({sp_size, 3, h_loc, s_loc, kHeadDim}, projected.options());
+  if (s_loc == 0) {
+    return send_buf;
+  }
+  const dim3 grid(static_cast<uint32_t>(s_loc), 12u, 1u);
+  const at::cuda::OptionalCUDAGuard guard(projected.device());
+  dit_fused_qkv_qknorm_rope_sp_pack_kernel<<<grid,
+                                             256,
+                                             0,
+                                             at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(
+          projected.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(
+          q_norm_weight.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(
+          k_norm_weight.data_ptr<c10::BFloat16>()),
+      cosine.data_ptr<float>(),
+      sine.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(send_buf.data_ptr<c10::BFloat16>()),
+      s_loc,
+      static_cast<int32_t>(h_loc),
+      eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return send_buf;
+}
+
+torch::Tensor dit_sp_unpack_qkv_to_kvcache_bf16(
+    const torch::Tensor& recv_buf,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset) {
+  CHECK_EQ(recv_buf.dim(), 5);
+  const int64_t sp_size = recv_buf.size(0);
+  CHECK_EQ(recv_buf.size(1), 3);
+  const int64_t h_loc = recv_buf.size(2);
+  const int64_t s_loc = recv_buf.size(3);
+  CHECK_EQ(recv_buf.size(4), kHeadDim);
+  CHECK(recv_buf.scalar_type() == torch::kBFloat16 && recv_buf.is_contiguous());
+  const int64_t s_tot = sp_size * s_loc;
+
+  CHECK_EQ(k_dst.dim(), 4);
+  CHECK_EQ(v_dst.dim(), 4);
+  CHECK(k_dst.sizes() == v_dst.sizes());
+  CHECK_EQ(k_dst.size(0), 1);
+  CHECK_EQ(k_dst.size(1), h_loc);
+  CHECK_EQ(k_dst.size(3), kHeadDim);
+  CHECK(k_dst.scalar_type() == torch::kBFloat16 && k_dst.is_contiguous());
+  CHECK(v_dst.scalar_type() == torch::kBFloat16 && v_dst.is_contiguous());
+  const int64_t kv_len = k_dst.size(2);
+  CHECK_GE(kv_offset, 0);
+  CHECK_LE(kv_offset + s_tot, kv_len);
+
+  auto q_out = torch::empty({1, h_loc, s_tot, kHeadDim}, recv_buf.options());
+  if (s_loc == 0) {
+    return q_out;
+  }
+  const dim3 grid(static_cast<uint32_t>((s_loc + 15) / 16),
+                  static_cast<uint32_t>(3 * h_loc),
+                  static_cast<uint32_t>(sp_size));
+  const at::cuda::OptionalCUDAGuard guard(recv_buf.device());
+  dit_sp_unpack_qkv_to_kvcache_kernel<<<grid,
+                                        256,
+                                        0,
+                                        at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint4*>(recv_buf.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(q_out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(k_dst.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(v_dst.data_ptr<c10::BFloat16>()),
+      s_loc,
+      s_tot,
+      kv_len,
+      kv_offset,
+      static_cast<int32_t>(h_loc));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return q_out;
+}
+
+torch::Tensor dit_sp_pack_attn_out_bf16(
+    const torch::Tensor& attn_out,
+    int64_t sp_size) {
+  CHECK_EQ(attn_out.dim(), 4);
+  CHECK_EQ(attn_out.size(0), 1);
+  const int64_t h_loc = attn_out.size(1);
+  const int64_t s_tot = attn_out.size(2);
+  CHECK_EQ(attn_out.size(3), kHeadDim);
+  CHECK_GT(sp_size, 1);
+  CHECK_EQ(s_tot % sp_size, 0);
+  const int64_t s_loc = s_tot / sp_size;
+  CHECK(attn_out.scalar_type() == torch::kBFloat16);
+  CHECK_EQ(attn_out.stride(3), 1);
+  CHECK_EQ(attn_out.stride(1) % 8, 0);
+  CHECK_EQ(attn_out.stride(2) % 8, 0);
+
+  auto send_out =
+      torch::empty({sp_size, h_loc, s_loc, kHeadDim}, attn_out.options());
+  if (s_loc == 0) {
+    return send_out;
+  }
+  const dim3 grid(static_cast<uint32_t>((s_loc + 15) / 16),
+                  static_cast<uint32_t>(h_loc),
+                  static_cast<uint32_t>(sp_size));
+  const at::cuda::OptionalCUDAGuard guard(attn_out.device());
+  dit_sp_pack_attn_out_kernel<<<grid,
+                                256,
+                                0,
+                                at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint4*>(attn_out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(send_out.data_ptr<c10::BFloat16>()),
+      s_loc,
+      static_cast<int32_t>(h_loc),
+      attn_out.stride(1) / 8,
+      attn_out.stride(2) / 8);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return send_out;
+}
+
+
+void dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    int64_t sp_size,
+    float eps,
+    void* dst_staging,
+    int64_t dst_staging_bytes) {
+  CHECK_EQ(projected.dim(), 3);
+  CHECK_EQ(projected.size(0), 1);
+  const int64_t s_loc = projected.size(1);
+  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK(projected.scalar_type() == torch::kBFloat16 &&
+        projected.is_contiguous());
+  CHECK_GT(sp_size, 1);
+  CHECK_EQ(kNumHeads % sp_size, 0);
+  const int64_t h_loc = kNumHeads / sp_size;
+  const int64_t needed_bytes =
+      sp_size * 3 * h_loc * s_loc * kHeadDim * static_cast<int64_t>(sizeof(uint16_t));
+  CHECK(dst_staging != nullptr && needed_bytes <= dst_staging_bytes);
+  if (s_loc == 0) {
+    return;
+  }
+  const dim3 grid(static_cast<uint32_t>(s_loc), 12u, 1u);
+  const at::cuda::OptionalCUDAGuard guard(projected.device());
+  dit_fused_qkv_qknorm_rope_sp_pack_kernel<<<grid,
+                                             256,
+                                             0,
+                                             at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(
+          projected.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(
+          q_norm_weight.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(
+          k_norm_weight.data_ptr<c10::BFloat16>()),
+      cosine.data_ptr<float>(),
+      sine.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(dst_staging),
+      s_loc,
+      static_cast<int32_t>(h_loc),
+      eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor dit_sp_ipc_pull_unpack_qkv_to_kvcache_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t s_loc,
+    int64_t h_loc,
+    torch::Tensor& k_dst,
+    torch::Tensor& v_dst,
+    int64_t kv_offset) {
+  CHECK(sp_size == 2 || sp_size == 4 || sp_size == 8);
+  const int64_t s_tot = static_cast<int64_t>(sp_size) * s_loc;
+  CHECK_EQ(k_dst.dim(), 4);
+  CHECK_EQ(v_dst.dim(), 4);
+  CHECK_EQ(k_dst.size(1), h_loc);
+  CHECK_EQ(k_dst.size(3), kHeadDim);
+  CHECK(k_dst.is_contiguous() && v_dst.is_contiguous());
+  const int64_t kv_len = k_dst.size(2);
+  CHECK_LE(kv_offset + s_tot, kv_len);
+
+  auto q_out = torch::empty({1, h_loc, s_tot, kHeadDim}, k_dst.options());
+  if (s_loc == 0) {
+    return q_out;
+  }
+  SpIpcPeerTable peers{};
+  for (int32_t i = 0; i < sp_size; ++i) {
+    peers.staging[i] = reinterpret_cast<const uint4*>(peer_staging[i]);
+    peers.signals[i] = reinterpret_cast<SpIpcSignal*>(peer_signals[i]);
+  }
+  const at::cuda::OptionalCUDAGuard guard(k_dst.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto* q_ptr = reinterpret_cast<uint4*>(q_out.data_ptr<c10::BFloat16>());
+  auto* k_ptr = reinterpret_cast<uint4*>(k_dst.data_ptr<c10::BFloat16>());
+  auto* v_ptr = reinterpret_cast<uint4*>(v_dst.data_ptr<c10::BFloat16>());
+  if (sp_size == 8) {
+    dit_sp_ipc_pull_unpack_qkv_kernel<8><<<kSpIpcBlocks, kSpIpcThreads, 0, stream>>>(
+        peers, q_ptr, k_ptr, v_ptr, rank, s_loc, s_tot, kv_len, kv_offset,
+        static_cast<int32_t>(h_loc));
+  } else if (sp_size == 4) {
+    dit_sp_ipc_pull_unpack_qkv_kernel<4><<<kSpIpcBlocks, kSpIpcThreads, 0, stream>>>(
+        peers, q_ptr, k_ptr, v_ptr, rank, s_loc, s_tot, kv_len, kv_offset,
+        static_cast<int32_t>(h_loc));
+  } else {
+    dit_sp_ipc_pull_unpack_qkv_kernel<2><<<kSpIpcBlocks, kSpIpcThreads, 0, stream>>>(
+        peers, q_ptr, k_ptr, v_ptr, rank, s_loc, s_tot, kv_len, kv_offset,
+        static_cast<int32_t>(h_loc));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return q_out;
+}
+
+void dit_sp_pack_attn_out_into_bf16(
+    const torch::Tensor& attn_out,
+    int64_t sp_size,
+    void* dst_staging,
+    int64_t dst_staging_bytes) {
+  CHECK_EQ(attn_out.dim(), 4);
+  CHECK_EQ(attn_out.size(0), 1);
+  const int64_t h_loc = attn_out.size(1);
+  const int64_t s_tot = attn_out.size(2);
+  CHECK_EQ(attn_out.size(3), kHeadDim);
+  CHECK_GT(sp_size, 1);
+  CHECK_EQ(s_tot % sp_size, 0);
+  const int64_t s_loc = s_tot / sp_size;
+  const int64_t needed_bytes =
+      sp_size * h_loc * s_loc * kHeadDim * static_cast<int64_t>(sizeof(uint16_t));
+  CHECK(dst_staging != nullptr && needed_bytes <= dst_staging_bytes);
+  CHECK(attn_out.scalar_type() == torch::kBFloat16);
+  CHECK_EQ(attn_out.stride(3), 1);
+  CHECK_EQ(attn_out.stride(1) % 8, 0);
+  CHECK_EQ(attn_out.stride(2) % 8, 0);
+  if (s_loc == 0) {
+    return;
+  }
+  const dim3 grid(static_cast<uint32_t>((s_loc + 15) / 16),
+                  static_cast<uint32_t>(h_loc),
+                  static_cast<uint32_t>(sp_size));
+  const at::cuda::OptionalCUDAGuard guard(attn_out.device());
+  dit_sp_pack_attn_out_kernel<<<grid,
+                                256,
+                                0,
+                                at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint4*>(attn_out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(dst_staging),
+      s_loc,
+      static_cast<int32_t>(h_loc),
+      attn_out.stride(1) / 8,
+      attn_out.stride(2) / 8);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor dit_sp_ipc_pull_attn_out_bshd_bf16(
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int64_t s_loc,
+    int64_t h_loc,
+    const torch::TensorOptions& options) {
+  CHECK(sp_size == 2 || sp_size == 4 || sp_size == 8);
+  const int64_t total_heads = static_cast<int64_t>(sp_size) * h_loc;
+  auto out_bshd = torch::empty({1, s_loc, total_heads * kHeadDim}, options);
+  if (s_loc == 0) {
+    return out_bshd;
+  }
+  SpIpcPeerTable peers{};
+  for (int32_t i = 0; i < sp_size; ++i) {
+    peers.staging[i] = reinterpret_cast<const uint4*>(peer_staging[i]);
+    peers.signals[i] = reinterpret_cast<SpIpcSignal*>(peer_signals[i]);
+  }
+  const at::cuda::OptionalCUDAGuard guard(options.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto* dst_ptr = reinterpret_cast<uint4*>(out_bshd.data_ptr<c10::BFloat16>());
+  if (sp_size == 8) {
+    dit_sp_ipc_pull_attn_out_bshd_kernel<8><<<kSpIpcBlocks, kSpIpcThreads, 0, stream>>>(
+        peers, dst_ptr, rank, s_loc, static_cast<int32_t>(h_loc));
+  } else if (sp_size == 4) {
+    dit_sp_ipc_pull_attn_out_bshd_kernel<4><<<kSpIpcBlocks, kSpIpcThreads, 0, stream>>>(
+        peers, dst_ptr, rank, s_loc, static_cast<int32_t>(h_loc));
+  } else {
+    dit_sp_ipc_pull_attn_out_bshd_kernel<2><<<kSpIpcBlocks, kSpIpcThreads, 0, stream>>>(
+        peers, dst_ptr, rank, s_loc, static_cast<int32_t>(h_loc));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out_bshd;
 }
 
 }  // namespace xllm::kernel::musa

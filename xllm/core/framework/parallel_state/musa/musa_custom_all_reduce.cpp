@@ -276,7 +276,8 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
   // cp_group is the prefill context-parallel pair. It uses the same two-stage
   // algorithm as the world group; one-stage stays limited to non-generic TP.
   if (group_name_ != "tp_group" && group_name_ != "world_group" &&
-      group_name_ != "moe_tp_group" && group_name_ != "cp_group") {
+      group_name_ != "moe_tp_group" && group_name_ != "cp_group" &&
+      group_name_ != "text_encoder_tp_group") {
     return;
   }
   if (!supported_world_size(world_size_)) {
@@ -691,7 +692,12 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_in_slices(
 
 std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_tp(
     torch::Tensor& input) {
-  if (!enable_tp_allreduce_ || group_name_ != "tp_group" || world_size_ <= 1) {
+  const bool is_te_tp = (group_name_ == "text_encoder_tp_group");
+  if (!enable_tp_allreduce_ ||
+      (group_name_ != "tp_group" && !is_te_tp) || world_size_ <= 1) {
+    return std::nullopt;
+  }
+  if (is_te_tp && !enabled_) {
     return std::nullopt;
   }
   CHECK(enabled_) << "Explicit MUSA TP custom all-reduce was not initialized";

@@ -161,11 +161,11 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
   outputs.reserve(output_.tensors.size());
   OpenCVImageEncoder encoder;
   for (size_t index = 0; index < output_.tensors.size(); ++index) {
-    torch::Tensor tensor = output_.tensors[index]
-                               .squeeze(0)
-                               .cpu()
-                               .to(torch::kFloat32)
-                               .contiguous();
+    torch::Tensor tensor = output_.tensors[index].squeeze(0).cpu();
+    if (tensor.scalar_type() != torch::kUInt8) {
+      tensor = tensor.to(torch::kFloat32);
+    }
+    tensor = tensor.contiguous();
     CHECK_EQ(tensor.dim(), 3);
     DiTGenerationOutput output;
     output.index = index;

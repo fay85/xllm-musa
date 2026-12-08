@@ -77,6 +77,7 @@ struct SequenceLayout {
   int64_t attention_query_offset = 0;
   torch::Tensor rope_cos_interleaved;  // FP32 [1,L,1,head_dim]
   torch::Tensor rope_sin_interleaved;
+  bool t2i_exact_split = false;
 };
 
 // Each adjacent even/odd pair shares one frequency. Prepare full-width caches
@@ -209,30 +210,44 @@ inline SequenceLayout prepare_sequence_layout(
       torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU);
   auto image_ids = torch::tensor(ids, cpu_long).to(device);
   auto indices = torch::arange(joint_tokens, cpu_long).to(device);
-  auto same_image = image_ids.unsqueeze(1).eq(image_ids.unsqueeze(0)) &
-                    image_ids.unsqueeze(1).ge(0);
-  auto allowed =
-      causal_block
-          ? (indices.unsqueeze(1).ge(indices.unsqueeze(0)) | same_image)
-          : torch::ones({joint_tokens, joint_tokens},
-                        image_ids.options().dtype(torch::kBool));
-  auto key_mask =
-      torch::tensor(key_valid, torch::TensorOptions().dtype(torch::kUInt8))
-          .to(device, torch::kBool);
-  allowed = allowed & key_mask.unsqueeze(0);
+#if defined(USE_MUSA)
+  // Exact 2-call FlashAttention split for T2I: causal prefix + unmasked target.
+  // target_tokens % 32 == 0 guarantees padding_ == 0 for every valid sp_size | 32.
+  const bool t2i_exact_split =
+      device.type() == torch::kPrivateUse1 && causal_block && !seen_padding &&
+      condition_tokens == 0 && (target_tokens % 32 == 0);
+#else
+  const bool t2i_exact_split = false;
+#endif
+  torch::Tensor allowed;
+  if (!t2i_exact_split) {
+    auto same_image = image_ids.unsqueeze(1).eq(image_ids.unsqueeze(0)) &
+                      image_ids.unsqueeze(1).ge(0);
+    allowed =
+        causal_block
+            ? (indices.unsqueeze(1).ge(indices.unsqueeze(0)) | same_image)
+            : torch::ones({joint_tokens, joint_tokens},
+                          image_ids.options().dtype(torch::kBool));
+    auto key_mask =
+        torch::tensor(key_valid, torch::TensorOptions().dtype(torch::kUInt8))
+            .to(device, torch::kBool);
+    allowed = (allowed & key_mask.unsqueeze(0)).unsqueeze(0).unsqueeze(0).contiguous();
+  }
   std::vector<torch::Tensor> cos_parts, sin_parts;
   cos_parts.reserve(3);
   sin_parts.reserve(3);
   const std::array<const std::vector<int64_t>*, 3> coordinates{
       &frame, &rows, &cols};
+  const auto dev_f32 =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
   for (int64_t axis = 0; axis < 3; ++axis) {
     CHECK_GT(axes_dims[axis], 0);
     CHECK_EQ(axes_dims[axis] % 2, 0);
     auto exponent =
-        torch::arange(0, axes_dims[axis], 2, torch::kFloat32) / axes_dims[axis];
+        torch::arange(0, axes_dims[axis], 2, dev_f32) / axes_dims[axis];
     auto frequency = 1.0 / torch::pow(10000.0, exponent);
     auto angle = torch::tensor(*coordinates[axis], cpu_long)
-                     .to(torch::kFloat32)
+                     .to(device, torch::kFloat32)
                      .unsqueeze(1) *
                  frequency;
     cos_parts.emplace_back(torch::cos(angle));
@@ -242,13 +257,14 @@ inline SequenceLayout prepare_sequence_layout(
                         torch::tensor(positions, cpu_long).to(device),
                         image_ids,
                         indices.ge(joint_tokens - target_tokens),
-                        allowed.unsqueeze(0).unsqueeze(0).contiguous(),
-                        torch::cat(cos_parts, -1).to(device),
-                        torch::cat(sin_parts, -1).to(device),
+                        allowed,
+                        torch::cat(cos_parts, -1),
+                        torch::cat(sin_parts, -1),
                         target_tokens,
                         joint_tokens - target_tokens,
                         prompt_tokens,
                         seen_padding};
+  layout.t2i_exact_split = t2i_exact_split;
   prepare_interleaved_rope_cache(layout);
   return layout;
 }
@@ -319,11 +335,45 @@ class PrefixKVCache final {
   PrefixLayerKV& layer(int64_t index) { return layers_.at(index); }
   const PrefixLayerKV& layer(int64_t index) const { return layers_.at(index); }
   const SequenceLayout& decode_layout() const { return decode_layout_; }
+  const SequenceLayout& sp_decode_layout() const {
+    CHECK(sp_bound_) << "SP decode layout not bound";
+    return sp_decode_layout_;
+  }
+  bool sp_bound() const { return sp_bound_; }
 
   void reset_request() {
     source_identity_ = torch::Tensor{};
     prompt_identity_ = torch::Tensor{};
     ready_ = false;
+    sp_bound_ = false;
+  }
+
+  template <typename SpLayoutT>
+  void bind_sp(const SpLayoutT& sp_layout) {
+    if (sp_bound_) {
+      return;
+    }
+    const auto& src = sp_layout.local(/*decode=*/true);
+    sp_decode_layout_.target_tokens = src.target_tokens;
+    sp_decode_layout_.prompt_tokens = src.prompt_tokens;
+    sp_decode_layout_.prefix_tokens = 0;
+    sp_decode_layout_.attention_query_offset = src.attention_query_offset;
+    sp_decode_layout_.has_padding = src.has_padding;
+    sp_decode_layout_.t2i_exact_split = false;
+    write_prefix_buffer(sp_decode_layout_.target_mask, src.target_mask);
+    write_prefix_buffer(sp_decode_layout_.rope_cos, src.rope_cos);
+    write_prefix_buffer(sp_decode_layout_.rope_sin, src.rope_sin);
+    write_prefix_buffer(sp_decode_layout_.rope_cos_interleaved,
+                        src.rope_cos_interleaved);
+    write_prefix_buffer(sp_decode_layout_.rope_sin_interleaved,
+                        src.rope_sin_interleaved);
+    const auto& mask = sp_layout.attention_mask(/*decode=*/true);
+    if (mask.defined()) {
+      write_prefix_buffer(sp_decode_layout_.allowed_attention, mask);
+    } else {
+      sp_decode_layout_.allowed_attention = torch::Tensor{};
+    }
+    sp_bound_ = true;
   }
 
   // Bind once to the stable branch inputs. Reject accidental reuse with a
@@ -391,9 +441,11 @@ class PrefixKVCache final {
  private:
   std::vector<PrefixLayerKV> layers_;
   SequenceLayout decode_layout_;
+  SequenceLayout sp_decode_layout_;
   torch::Tensor source_identity_;
   torch::Tensor prompt_identity_;
   bool ready_ = false;
+  bool sp_bound_ = false;
 };
 
 // Sequence partitioning and Ulysses transport.
@@ -448,24 +500,30 @@ class SpSequenceLayout final {
     local_prefill_.rope_sin = torch::cat(
         {full.rope_sin.slice(0, 0, prefix_tokens_), local_decode_.rope_sin});
     prepare_interleaved_rope_cache(local_prefill_);
+    local_prefill_.t2i_exact_split = full.t2i_exact_split && padding_ == 0;
     const int64_t total = prefix_tokens_ + target_tokens_;
-    if (padding_ == 0) {
-      prefill_mask_ = full.allowed_attention;
+    if (local_prefill_.t2i_exact_split) {
+      // Exact 2-call T2I split needs no [L, L] mask for prefill or decode.
     } else {
-      prefill_mask_ = torch::zeros({1, 1, total + padding_, total + padding_},
-                                   full.allowed_attention.options());
-      prefill_mask_.slice(2, 0, total)
-          .slice(3, 0, total)
-          .copy_(full.allowed_attention);
-      // Dummy target queries attend valid real keys; dummy keys are ALWAYS
-      // masked. Avoid all-masked softmax rows and discard padded outputs later.
-      prefill_mask_.slice(2, total)
-          .slice(3, 0, total)
-          .copy_(full.allowed_attention.slice(
-              2, prefix_tokens_, prefix_tokens_ + 1));
-    }
-    if (full.has_padding || padding_ != 0) {
-      decode_mask_ = prefill_mask_.slice(2, prefix_tokens_).contiguous();
+      CHECK(full.allowed_attention.defined());
+      if (padding_ == 0) {
+        prefill_mask_ = full.allowed_attention;
+      } else {
+        prefill_mask_ = torch::zeros({1, 1, total + padding_, total + padding_},
+                                     full.allowed_attention.options());
+        prefill_mask_.slice(2, 0, total)
+            .slice(3, 0, total)
+            .copy_(full.allowed_attention);
+        // Dummy target queries attend valid real keys; dummy keys are ALWAYS
+        // masked. Avoid all-masked softmax rows and discard padded outputs later.
+        prefill_mask_.slice(2, total)
+            .slice(3, 0, total)
+            .copy_(full.allowed_attention.slice(
+                2, prefix_tokens_, prefix_tokens_ + 1));
+      }
+      if (full.has_padding || padding_ != 0) {
+        decode_mask_ = prefill_mask_.slice(2, prefix_tokens_).contiguous();
+      }
     }
   }
 
@@ -530,6 +588,15 @@ class UlyssesContext final {
       : layout_(full, rank, size) {}
 #endif
   const SpSequenceLayout& layout() const { return layout_; }
+#if defined(USE_NPU) || defined(USE_MUSA)
+  ProcessGroup* group() const { return group_; }
+  void all_to_all_single(torch::Tensor& output,
+                         const torch::Tensor& input) const {
+    group_->all_to_all_single(
+        output, input, /*output_split_sizes=*/{}, /*input_split_sizes=*/{},
+        /*async_op=*/false);
+  }
+#endif
 
   // BNSD local-sequence/full-head -> BNSD global-sequence/local-head.
   torch::Tensor to_head_shard(const torch::Tensor& input) const {
@@ -915,7 +982,8 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
                                            const torch::Tensor& k,
                                            const torch::Tensor& v,
                                            const torch::Tensor& allowed,
-                                           int64_t query_offset = 0) {
+                                           int64_t query_offset = 0,
+                                           bool is_causal = false) {
   const double scale = 1.0 / std::sqrt(static_cast<double>(q.size(-1)));
 #if defined(USE_NPU)
   CHECK(q.scalar_type() == torch::kBFloat16 ||
@@ -971,13 +1039,13 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
     // Ask TorchMUSA whether it can fuse this exact shape and mask. The
     // reference below bounds workspace when the runtime selects math SDPA.
     const int64_t backend = at::_fused_sdp_choice(
-        q, k, v, mask, /*dropout_p=*/0.0, /*is_causal=*/false, scale);
+        q, k, v, mask, /*dropout_p=*/0.0, is_causal, scale);
     if (backend == static_cast<int64_t>(at::SDPBackend::flash_attention)) {
       LOG_FIRST_N(INFO, 1) << "QwenImage21 DiT using MUSA fused SDPA";
       // The supplied mask already encodes causal text and bidirectional image
       // blocks. True means the query is allowed to see that key.
       return torch::scaled_dot_product_attention(
-          q, k, v, mask, /*dropout_p=*/0.0, /*is_causal=*/false, scale);
+          q, k, v, mask, /*dropout_p=*/0.0, is_causal, scale);
     }
     LOG_FIRST_N(WARNING, 1)
         << "QwenImage21 DiT fused SDPA unavailable for Q=" << q.sizes()
@@ -999,6 +1067,11 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
         scale;
     if (allowed.defined()) {
       scores = scores.masked_fill(allowed.narrow(2, start, rows).logical_not(),
+                                  -std::numeric_limits<float>::infinity());
+    } else if (is_causal) {
+      auto q_idx = torch::arange(start, start + rows, q.options().dtype(torch::kLong)).unsqueeze(1);
+      auto k_idx = torch::arange(k.size(2), q.options().dtype(torch::kLong)).unsqueeze(0);
+      scores = scores.masked_fill(q_idx.lt(k_idx).unsqueeze(0).unsqueeze(0),
                                   -std::numeric_limits<float>::infinity());
     }
     chunks.emplace_back(
@@ -1166,110 +1239,355 @@ class AttentionImpl final : public torch::nn::Module {
         projected.scalar_type() == torch::kBFloat16 && heads_ == 32 &&
         head_dim_ == 128 && layout.rope_cos.scalar_type() == torch::kFloat32) {
       const auto proj_contig = projected.contiguous();
-      torch::Tensor q, k, v;
-      if (sp == nullptr && cache != nullptr) {
-        if (!decode) {
-          const std::vector<int64_t> kv_shape{batch, heads_, seq_len, head_dim_};
+      const float eps = static_cast<float>(norm_q_->eps());
+      torch::Tensor result;
+      if (sp != nullptr && batch == 1 && cache != nullptr) {
+        // Wave 3A: Packed-QKV Ulysses SP (direct MTLink IPC on single node,
+        // clean MCCL all_to_all_single fallback on multi-node 16-GPU).
+        const auto& geometry = sp->layout();
+        validate_ulysses_head_partition(heads_, geometry.size());
+        const int64_t sp_size = geometry.size();
+        const int64_t h_loc = heads_ / sp_size;
+        const int64_t head_begin = geometry.rank() * h_loc;
+        const int64_t prefix = geometry.prefix_tokens();
+        const int64_t s_loc = geometry.shard_tokens();
+        const int64_t s_tot = sp_size * s_loc;
+        const auto* sp_ipc = (!output_fp8_ && sp->group() != nullptr)
+                                 ? sp->group()->sp_ipc_handle()
+                                 : nullptr;
+        const int64_t qkv_bytes = sp_size * 3 * h_loc * s_loc * head_dim_ * 2;
+        const bool use_ipc =
+            sp_ipc != nullptr && sp_ipc->enabled &&
+            sp_ipc->world_size == sp_size && qkv_bytes <= sp_ipc->staging_bytes;
+
+        if (decode) {
+          CHECK(cache->key.defined() && cache->value.defined());
+          CHECK_EQ(cache->key.size(1), h_loc);
+          CHECK_EQ(cache->key.size(2), prefix + s_tot);
+          torch::Tensor q_target;
+          if (use_ipc) {
+            kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
+                proj_contig,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                layout.rope_cos,
+                layout.rope_sin,
+                sp_size,
+                eps,
+                sp_ipc->local_staging,
+                sp_ipc->staging_bytes);
+            q_target = kernel::musa::dit_sp_ipc_pull_unpack_qkv_to_kvcache_bf16(
+                sp_ipc->peer_staging,
+                sp_ipc->peer_signals,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                s_loc,
+                h_loc,
+                cache->key,
+                cache->value,
+                /*kv_offset=*/prefix);
+          } else {
+            auto send_qkv = kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_bf16(
+                proj_contig,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                layout.rope_cos,
+                layout.rope_sin,
+                sp_size,
+                eps);
+            auto recv_qkv = torch::empty_like(send_qkv);
+            sp->all_to_all_single(recv_qkv, send_qkv);
+            q_target = kernel::musa::dit_sp_unpack_qkv_to_kvcache_bf16(
+                recv_qkv, cache->key, cache->value, /*kv_offset=*/prefix);
+          }
+          auto head_output = transformer_attention(
+              q_target,
+              cache->key,
+              cache->value,
+              layout.allowed_attention,
+              prefix,
+              /*is_causal=*/false);
+          if (use_ipc) {
+            kernel::musa::dit_sp_pack_attn_out_into_bf16(
+                head_output, sp_size, sp_ipc->local_staging,
+                sp_ipc->staging_bytes);
+            auto bshd_out = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_bf16(
+                sp_ipc->peer_staging,
+                sp_ipc->peer_signals,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                s_loc,
+                h_loc,
+                proj_contig.options());
+            return output_->forward(bshd_out);
+          }
+          auto send_out =
+              kernel::musa::dit_sp_pack_attn_out_bf16(head_output, sp_size);
+          auto recv_out = torch::empty_like(send_out);
+          sp->all_to_all_single(recv_out, send_out);
+          result = recv_out.view({1, heads_, s_loc, head_dim_});
+        } else {
+          const std::vector<int64_t> kv_shape{
+              1, h_loc, prefix + s_tot, head_dim_};
           if (!cache->key.defined() || cache->key.sizes() != kv_shape ||
               cache->key.device() != proj_contig.device() ||
               cache->key.scalar_type() != proj_contig.scalar_type()) {
             cache->key = torch::empty(kv_shape, proj_contig.options());
             cache->value = torch::empty(kv_shape, proj_contig.options());
           }
-          q = kernel::musa::dit_fused_qkv_qknorm_rope_kv_bf16(
-              proj_contig,
+          // 1) Local 32-head QKV for replicated prefix tokens [0, prefix).
+          auto pref_proj = proj_contig.slice(1, 0, prefix).contiguous();
+          auto pref_k = torch::empty({1, heads_, prefix, head_dim_},
+                                     proj_contig.options());
+          auto pref_v = torch::empty({1, heads_, prefix, head_dim_},
+                                     proj_contig.options());
+          auto pref_q = kernel::musa::dit_fused_qkv_qknorm_rope_kv_bf16(
+              pref_proj,
               norm_q_->weight(),
               norm_k_->weight(),
-              layout.rope_cos,
-              layout.rope_sin,
-              cache->key,
-              cache->value,
+              layout.rope_cos.slice(0, 0, prefix).contiguous(),
+              layout.rope_sin.slice(0, 0, prefix).contiguous(),
+              pref_k,
+              pref_v,
               /*kv_offset=*/0,
-              static_cast<float>(norm_q_->eps()));
-          k = cache->key;
-          v = cache->value;
+              eps);
+          cache->key.slice(2, 0, prefix)
+              .copy_(pref_k.slice(1, head_begin, head_begin + h_loc));
+          cache->value.slice(2, 0, prefix)
+              .copy_(pref_v.slice(1, head_begin, head_begin + h_loc));
+
+          // 2) Packed-QKV SP for target tokens [prefix, prefix + s_loc).
+          auto tgt_proj = proj_contig.slice(1, prefix).contiguous();
+          auto tgt_cos = layout.rope_cos.slice(0, prefix).contiguous();
+          auto tgt_sin = layout.rope_sin.slice(0, prefix).contiguous();
+          torch::Tensor q_target;
+          if (use_ipc) {
+            kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
+                tgt_proj,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                tgt_cos,
+                tgt_sin,
+                sp_size,
+                eps,
+                sp_ipc->local_staging,
+                sp_ipc->staging_bytes);
+            q_target = kernel::musa::dit_sp_ipc_pull_unpack_qkv_to_kvcache_bf16(
+                sp_ipc->peer_staging,
+                sp_ipc->peer_signals,
+                sp_ipc->rank,
+                sp_ipc->world_size,
+                s_loc,
+                h_loc,
+                cache->key,
+                cache->value,
+                /*kv_offset=*/prefix);
+          } else {
+            auto send_qkv = kernel::musa::dit_fused_qkv_qknorm_rope_sp_pack_bf16(
+                tgt_proj,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                tgt_cos,
+                tgt_sin,
+                sp_size,
+                eps);
+            auto recv_qkv = torch::empty_like(send_qkv);
+            sp->all_to_all_single(recv_qkv, send_qkv);
+            q_target = kernel::musa::dit_sp_unpack_qkv_to_kvcache_bf16(
+                recv_qkv, cache->key, cache->value, /*kv_offset=*/prefix);
+          }
+
+          // 3) Step 0 attention: exact 2-call FA split for T2I, else general mask.
+          if (layout.t2i_exact_split && geometry.padding() == 0) {
+            auto prefix_out = transformer_attention(
+                pref_q, pref_k, pref_v, torch::Tensor{}, 0, /*is_causal=*/true);
+            auto head_tgt_out = transformer_attention(q_target,
+                                                      cache->key,
+                                                      cache->value,
+                                                      torch::Tensor{},
+                                                      prefix,
+                                                      /*is_causal=*/false);
+            if (use_ipc) {
+              kernel::musa::dit_sp_pack_attn_out_into_bf16(
+                  head_tgt_out, sp_size, sp_ipc->local_staging,
+                  sp_ipc->staging_bytes);
+              auto target_bshd = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_bf16(
+                  sp_ipc->peer_staging,
+                  sp_ipc->peer_signals,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  s_loc,
+                  h_loc,
+                  proj_contig.options());
+              auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
+              return output_->forward(
+                  torch::cat({prefix_bshd, target_bshd}, 1));
+            }
+            auto send_out = kernel::musa::dit_sp_pack_attn_out_bf16(
+                head_tgt_out, sp_size);
+            auto recv_out = torch::empty_like(send_out);
+            sp->all_to_all_single(recv_out, send_out);
+            auto target_out = recv_out.view({1, heads_, s_loc, head_dim_});
+            result = torch::cat({prefix_out, target_out}, 2);
+          } else {
+            auto joint_q = torch::cat(
+                {pref_q.slice(1, head_begin, head_begin + h_loc), q_target}, 2);
+            auto head_output =
+                transformer_attention(joint_q,
+                                      cache->key,
+                                      cache->value,
+                                      geometry.attention_mask(/*decode=*/false),
+                                      0,
+                                      /*is_causal=*/false);
+            auto prefix_out =
+                sp->gather_prefix_heads(head_output.slice(2, 0, prefix));
+            if (use_ipc) {
+              kernel::musa::dit_sp_pack_attn_out_into_bf16(
+                  head_output.slice(2, prefix), sp_size, sp_ipc->local_staging,
+                  sp_ipc->staging_bytes);
+              auto target_bshd = kernel::musa::dit_sp_ipc_pull_attn_out_bshd_bf16(
+                  sp_ipc->peer_staging,
+                  sp_ipc->peer_signals,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  s_loc,
+                  h_loc,
+                  proj_contig.options());
+              auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
+              return output_->forward(
+                  torch::cat({prefix_bshd, target_bshd}, 1));
+            }
+            auto send_out = kernel::musa::dit_sp_pack_attn_out_bf16(
+                head_output.slice(2, prefix), sp_size);
+            auto recv_out = torch::empty_like(send_out);
+            sp->all_to_all_single(recv_out, send_out);
+            auto target_out = recv_out.view({1, heads_, s_loc, head_dim_});
+            result = torch::cat({prefix_out, target_out}, 2);
+          }
+        }
+      } else {
+        torch::Tensor q, k, v;
+        if (sp == nullptr && cache != nullptr) {
+          if (!decode) {
+            const std::vector<int64_t> kv_shape{
+                batch, heads_, seq_len, head_dim_};
+            if (!cache->key.defined() || cache->key.sizes() != kv_shape ||
+                cache->key.device() != proj_contig.device() ||
+                cache->key.scalar_type() != proj_contig.scalar_type()) {
+              cache->key = torch::empty(kv_shape, proj_contig.options());
+              cache->value = torch::empty(kv_shape, proj_contig.options());
+            }
+            q = kernel::musa::dit_fused_qkv_qknorm_rope_kv_bf16(
+                proj_contig,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                layout.rope_cos,
+                layout.rope_sin,
+                cache->key,
+                cache->value,
+                /*kv_offset=*/0,
+                eps);
+            k = cache->key;
+            v = cache->value;
+          } else {
+            CHECK(cache->key.defined() && cache->value.defined());
+            const int64_t prefix = layout.attention_query_offset;
+            CHECK_EQ(cache->key.size(2), prefix + seq_len);
+            q = kernel::musa::dit_fused_qkv_qknorm_rope_kv_bf16(
+                proj_contig,
+                norm_q_->weight(),
+                norm_k_->weight(),
+                layout.rope_cos,
+                layout.rope_sin,
+                cache->key,
+                cache->value,
+                /*kv_offset=*/prefix,
+                eps);
+            k = cache->key;
+            v = cache->value;
+          }
         } else {
-          CHECK(cache->key.defined() && cache->value.defined());
-          const int64_t prefix = layout.attention_query_offset;
-          CHECK_EQ(cache->key.size(2), prefix + seq_len);
+          k = torch::empty({batch, heads_, seq_len, head_dim_},
+                           proj_contig.options());
+          v = torch::empty({batch, heads_, seq_len, head_dim_},
+                           proj_contig.options());
           q = kernel::musa::dit_fused_qkv_qknorm_rope_kv_bf16(
               proj_contig,
               norm_q_->weight(),
               norm_k_->weight(),
               layout.rope_cos,
               layout.rope_sin,
-              cache->key,
-              cache->value,
-              /*kv_offset=*/prefix,
-              static_cast<float>(norm_q_->eps()));
-          k = cache->key;
-          v = cache->value;
+              k,
+              v,
+              /*kv_offset=*/0,
+              eps);
+          if (!decode && cache != nullptr) {
+            write_prefix_buffer(cache->key, k.slice(2, 0, layout.prefix_tokens));
+            write_prefix_buffer(cache->value,
+                                v.slice(2, 0, layout.prefix_tokens));
+          }
         }
-      } else {
-        k = torch::empty({batch, heads_, seq_len, head_dim_},
-                         proj_contig.options());
-        v = torch::empty({batch, heads_, seq_len, head_dim_},
-                         proj_contig.options());
-        q = kernel::musa::dit_fused_qkv_qknorm_rope_kv_bf16(
-            proj_contig,
-            norm_q_->weight(),
-            norm_k_->weight(),
-            layout.rope_cos,
-            layout.rope_sin,
-            k,
-            v,
-            /*kv_offset=*/0,
-            static_cast<float>(norm_q_->eps()));
-        if (!decode && cache != nullptr) {
-          write_prefix_buffer(cache->key, k.slice(2, 0, layout.prefix_tokens));
-          write_prefix_buffer(cache->value,
-                              v.slice(2, 0, layout.prefix_tokens));
-        }
-      }
-      torch::Tensor result;
-      if (sp != nullptr) {
-        const auto& geometry = sp->layout();
-        validate_ulysses_head_partition(heads_, geometry.size());
-        const int64_t head_count = heads_ / geometry.size();
-        const int64_t head_begin = geometry.rank() * head_count;
-        const int64_t prefix = decode ? 0 : geometry.prefix_tokens();
-        auto prefix_q =
-            q.slice(2, 0, prefix).slice(1, head_begin, head_begin + head_count);
-        torch::Tensor prefix_k, prefix_v;
-        if (decode) {
-          CHECK(cache != nullptr && cache->key.defined() &&
-                cache->value.defined());
-          prefix_k = cache->key.slice(1, head_begin, head_begin + head_count);
-          prefix_v = cache->value.slice(1, head_begin, head_begin + head_count);
+        if (sp != nullptr) {
+          const auto& geometry = sp->layout();
+          validate_ulysses_head_partition(heads_, geometry.size());
+          const int64_t head_count = heads_ / geometry.size();
+          const int64_t head_begin = geometry.rank() * head_count;
+          const int64_t prefix = decode ? 0 : geometry.prefix_tokens();
+          auto prefix_q = q.slice(2, 0, prefix)
+                              .slice(1, head_begin, head_begin + head_count);
+          torch::Tensor prefix_k, prefix_v;
+          if (decode) {
+            CHECK(cache != nullptr && cache->key.defined() &&
+                  cache->value.defined());
+            prefix_k = cache->key.slice(1, head_begin, head_begin + head_count);
+            prefix_v =
+                cache->value.slice(1, head_begin, head_begin + head_count);
+          } else {
+            prefix_k = k.slice(2, 0, prefix)
+                           .slice(1, head_begin, head_begin + head_count);
+            prefix_v = v.slice(2, 0, prefix)
+                           .slice(1, head_begin, head_begin + head_count);
+          }
+          auto target_q = sp->to_head_shard(q.slice(2, prefix));
+          auto target_k = sp->to_head_shard(k.slice(2, prefix));
+          auto target_v = sp->to_head_shard(v.slice(2, prefix));
+          auto joint_q = decode ? target_q : torch::cat({prefix_q, target_q}, 2);
+          auto joint_k = torch::cat({prefix_k, target_k}, 2);
+          auto joint_v = torch::cat({prefix_v, target_v}, 2);
+          auto head_output =
+              transformer_attention(joint_q,
+                                    joint_k,
+                                    joint_v,
+                                    geometry.attention_mask(decode),
+                                    decode ? geometry.prefix_tokens() : 0);
+          auto target_output =
+              sp->to_sequence_shard(head_output.slice(2, prefix));
+          if (decode) {
+            result = target_output;
+          } else {
+            auto prefix_output =
+                sp->gather_prefix_heads(head_output.slice(2, 0, prefix));
+            result = torch::cat({prefix_output, target_output}, 2);
+          }
+        } else if (!decode && layout.t2i_exact_split) {
+          const int64_t prefix = layout.prefix_tokens;
+          auto prefix_out = transformer_attention(q.slice(2, 0, prefix),
+                                                  k.slice(2, 0, prefix),
+                                                  v.slice(2, 0, prefix),
+                                                  torch::Tensor{},
+                                                  0,
+                                                  /*is_causal=*/true);
+          auto target_out = transformer_attention(q.slice(2, prefix),
+                                                  k,
+                                                  v,
+                                                  torch::Tensor{},
+                                                  prefix,
+                                                  /*is_causal=*/false);
+          result = torch::cat({prefix_out, target_out}, 2);
         } else {
-          prefix_k = k.slice(2, 0, prefix)
-                         .slice(1, head_begin, head_begin + head_count);
-          prefix_v = v.slice(2, 0, prefix)
-                         .slice(1, head_begin, head_begin + head_count);
+          result = transformer_attention(
+              q, k, v, layout.allowed_attention, layout.attention_query_offset);
         }
-        auto target_q = sp->to_head_shard(q.slice(2, prefix));
-        auto target_k = sp->to_head_shard(k.slice(2, prefix));
-        auto target_v = sp->to_head_shard(v.slice(2, prefix));
-        auto joint_q = decode ? target_q : torch::cat({prefix_q, target_q}, 2);
-        auto joint_k = torch::cat({prefix_k, target_k}, 2);
-        auto joint_v = torch::cat({prefix_v, target_v}, 2);
-        auto head_output =
-            transformer_attention(joint_q,
-                                  joint_k,
-                                  joint_v,
-                                  geometry.attention_mask(decode),
-                                  decode ? geometry.prefix_tokens() : 0);
-        auto target_output = sp->to_sequence_shard(head_output.slice(2, prefix));
-        if (decode) {
-          result = target_output;
-        } else {
-          auto prefix_output =
-              sp->gather_prefix_heads(head_output.slice(2, 0, prefix));
-          result = torch::cat({prefix_output, target_output}, 2);
-        }
-      } else {
-        result = transformer_attention(
-            q, k, v, layout.allowed_attention, layout.attention_query_offset);
       }
       if (output_fp8_) {
         auto [aq, as] = kernel::musa::dit_bhsd_to_fp8_per_row(result);
@@ -1498,6 +1816,9 @@ class SwiGluImpl final : public torch::nn::Module {
 #elif defined(USE_MUSA)
     if (projected.device().type() == torch::kPrivateUse1 &&
         projected.scalar_type() == torch::kBFloat16) {
+      if (projected.size(-1) % 16 == 0) {
+        return output_->forward(kernel::musa::dit_swiglu_bf16(projected));
+      }
       auto act = at::swish_glu(projected.flatten(0, 1).contiguous())
                      .view({projected.size(0), projected.size(1), -1});
       return output_->forward(act);
@@ -1821,7 +2142,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
                         qwen_image_21::PrefixKVCache* cache = nullptr,
                         const qwen_image_21::UlyssesContext* sp = nullptr,
                         qwen_image_21::RequestTaylorSeer* taylorseer = nullptr,
-                        int64_t step_id = 0) {
+                        int64_t step_id = 0,
+                        bool sp_sharded_io = false) {
 #if defined(USE_NPU) || defined(USE_MUSA)
     CHECK(hidden.device().type() == torch::kPrivateUse1)
         << "QwenImage21 Transformer requires accelerator inputs";
@@ -1847,19 +2169,29 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       cache->bind(layout, encoder_hidden);
     }
     const bool decode = cache != nullptr && cache->ready();
-    CHECK_EQ(hidden.size(1),
-             decode ? layout.target_tokens : layout.image_positions.numel());
     if (sp != nullptr) {
       sp->layout().validate(layout);
+      if (cache != nullptr && !cache->sp_bound()) {
+        cache->bind_sp(sp->layout());
+      }
     }
+    const bool use_sharded_io = decode && sp != nullptr && sp_sharded_io;
+    CHECK_EQ(hidden.size(1),
+             use_sharded_io
+                 ? sp->layout().shard_tokens()
+                 : (decode ? layout.target_tokens
+                           : layout.image_positions.numel()));
     const auto& active_layout =
-        sp != nullptr ? sp->layout().local(decode)
-                      : (decode ? cache->decode_layout() : layout);
+        sp != nullptr
+            ? (decode && cache != nullptr ? cache->sp_decode_layout()
+                                          : sp->layout().local(decode))
+            : (decode ? cache->decode_layout() : layout);
     torch::Tensor joint;
     if (decode) {
       // No text projection, condition-image projection, or prefix FFN work.
-      joint = image_in_->forward(sp != nullptr ? sp->layout().shard(hidden, 1)
-                                               : hidden);
+      joint = image_in_->forward(
+          (sp != nullptr && !use_sharded_io) ? sp->layout().shard(hidden, 1)
+                                             : hidden);
     } else {
       auto text = text_in_->forward(encoder_hidden);
       joint =
@@ -2015,7 +2347,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
     if (cache != nullptr && !decode) {
       cache->mark_ready(layout.prefix_tokens);
     }
-    return sp != nullptr ? sp->gather_target(result) : result;
+    return (sp != nullptr && !use_sharded_io) ? sp->gather_target(result)
+                                              : result;
   }
 
 #if defined(USE_MUSA)
@@ -2027,14 +2360,19 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       const torch::Tensor& timestep,
       const qwen_image_21::SequenceLayout& layout,
       qwen_image_21::PrefixKVCache* cache,
-      const qwen_image_21::UlyssesContext* sp = nullptr) {
+      const qwen_image_21::UlyssesContext* sp = nullptr,
+      bool sp_sharded_io = false) {
     CHECK(cache != nullptr && cache->ready());
     cache->bind(layout, encoder_hidden);
+    if (sp != nullptr && !cache->sp_bound()) {
+      cache->bind_sp(sp->layout());
+    }
+    const bool use_sharded_io = sp != nullptr && sp_sharded_io;
     const auto& active_layout =
-        sp != nullptr ? sp->layout().local(/*decode=*/true)
-                      : cache->decode_layout();
+        sp != nullptr ? cache->sp_decode_layout() : cache->decode_layout();
     auto target_hidden =
-        sp != nullptr ? sp->layout().shard(hidden, 1) : hidden;
+        (sp != nullptr && !use_sharded_io) ? sp->layout().shard(hidden, 1)
+                                           : hidden;
     auto joint = image_in_->forward(target_hidden).contiguous();
     auto t = timestep.to(hidden.options()).reshape({1});
     if (config_.causal_condition) {
@@ -2112,7 +2450,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
     }
     auto result =
         output_->forward(normalized.slice(1, active_layout.prefix_tokens));
-    auto noise = sp != nullptr ? sp->gather_target(result) : result;
+    auto noise =
+        (sp != nullptr && !use_sharded_io) ? sp->gather_target(result) : result;
     return {std::move(joint), std::move(noise)};
   }
 
@@ -2123,11 +2462,15 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       const qwen_image_21::SequenceLayout& layout,
       qwen_image_21::PrefixKVCache* cache,
       qwen_image_21::RequestTaylorSeer* taylorseer,
-      const qwen_image_21::UlyssesContext* sp = nullptr) {
+      const qwen_image_21::UlyssesContext* sp = nullptr,
+      bool sp_sharded_io = false) {
     CHECK(cache != nullptr && cache->ready() && taylorseer != nullptr);
+    if (sp != nullptr && !cache->sp_bound()) {
+      cache->bind_sp(sp->layout());
+    }
+    const bool use_sharded_io = sp != nullptr && sp_sharded_io;
     const auto& active_layout =
-        sp != nullptr ? sp->layout().local(/*decode=*/true)
-                      : cache->decode_layout();
+        sp != nullptr ? cache->sp_decode_layout() : cache->decode_layout();
     const int64_t local_tokens =
         sp != nullptr ? sp->layout().shard_tokens() : hidden.size(1);
     const std::array<int64_t, 3> expected_shape{
@@ -2153,7 +2496,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
     }
     auto result =
         output_->forward(normalized.slice(1, active_layout.prefix_tokens));
-    return sp != nullptr ? sp->gather_target(result) : result;
+    return (sp != nullptr && !use_sharded_io) ? sp->gather_target(result)
+                                              : result;
   }
 
   // Wave 2: Single-GPU Batch-CFG (B=2) decode pass sharing time_, modulation_,

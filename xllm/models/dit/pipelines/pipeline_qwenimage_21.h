@@ -33,6 +33,7 @@ limitations under the License.
 #if defined(USE_MUSA)
 #include "core/framework/config/execution_config.h"
 #include "core/kernels/musa/dit_adaln_fused.h"
+#include "core/kernels/musa/dit_vae.h"
 #include "models/dit/pipelines/qwen_image_21_graph.h"
 #endif
 #include "core/framework/config/kv_cache_config.h"
@@ -511,7 +512,17 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     CHECK_GT(vae_size_, 0);
     CHECK_EQ(parallel.world_size() % vae_size_, 0)
         << "vae_size must divide the CFG x SP worker count";
-    CHECK_EQ(parallel.text_encoder_tp_size(), 1);
+    text_encoder_tp_size_ = parallel.text_encoder_tp_size();
+    CHECK_GT(text_encoder_tp_size_, 0);
+    CHECK_EQ(parallel.world_size() % text_encoder_tp_size_, 0)
+        << "text_encoder_tp_size must divide world_size";
+    if (cfg_size_ > 1) {
+      CHECK_EQ(sp_size_ % text_encoder_tp_size_, 0)
+          << "With cfg_size>1, text_encoder_tp_size must divide sp_size";
+    }
+#if defined(USE_NPU)
+    CHECK_EQ(text_encoder_tp_size_, 1);
+#endif
     CHECK_EQ(static_cast<int64_t>(parallel.world_size()),
              static_cast<int64_t>(cfg_size_) * sp_size_)
         << "Only CFG x SP supported";
@@ -600,10 +611,9 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       text_encoder_args_.encoder_embedding_mode() = false;
       auto* group = context.get_parallel_args().dit_text_encoder_tp_group_;
       CHECK(group != nullptr);
-      CHECK_EQ(group->world_size(), 1);
-      CHECK_EQ(group->rank(), 0);
-      ParallelArgs local(/*rank=*/0, /*world_size=*/1, group);
-      local.tp_size(1);
+      CHECK_EQ(group->world_size(), text_encoder_tp_size_);
+      ParallelArgs local(group->rank(), group->world_size(), group);
+      local.tp_size(group->world_size());
       local.tp_group_ = group;
       local.dp_local_process_group_ = group;
 #if defined(USE_NPU)
@@ -672,6 +682,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     LOG(INFO) << "QwenImage21 loaded: cfg_size=" << cfg_size_
               << " cfg_rank=" << cfg_rank_ << " sp_size=" << sp_size_
               << " sp_rank=" << sp_rank_ << " vae_size=" << vae_size_
+              << " te_tp_size=" << text_encoder_tp_size_
               << " vae_dtype=" << vae_dtype_ << "; rank_local_text_encoder="
               << static_cast<bool>(text_encoder_);
   }
@@ -805,7 +816,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     qwen_image_21::DecodeGraph* decode_graph = nullptr;
     const bool use_branch_graph = use_taylorseer_ || cfg_size_ > 1;
     if (ExecutionConfig::get_instance().enable_graph() && cache_enabled &&
-        sp_size_ == 1 && params.num_inference_steps > 2) {
+        params.num_inference_steps > 2) {
       const qwen_image_21::DecodeGraphKey key{
           target_tokens,
           plan.positive() ? positive_layout.prefix_tokens : 0,
@@ -814,14 +825,18 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           plan.negative() ? negative_layout.has_padding : false,
           use_cfg ? params.true_cfg_scale : 1.0f,
           cfg_size_,
+          sp_size_,
           use_taylorseer_};
+      const int64_t padded_target =
+          ((target_tokens + sp_size_ - 1) / sp_size_) * sp_size_;
       const int64_t pos_kv =
-          key.positive_prefix > 0 ? (key.positive_prefix + target_tokens) : 0;
+          key.positive_prefix > 0 ? (key.positive_prefix + padded_target) : 0;
       const int64_t neg_kv =
-          key.negative_prefix > 0 ? (key.negative_prefix + target_tokens) : 0;
+          key.negative_prefix > 0 ? (key.negative_prefix + padded_target) : 0;
+      const int64_t local_heads = transformer_config.num_heads / sp_size_;
       const int64_t prefix_bytes =
           (pos_kv + neg_kv) *
-          transformer_config.num_layers * transformer_config.num_heads *
+          transformer_config.num_layers * local_heads *
           transformer_config.head_dim * 2 *
           torch::elementSize(c10::typeMetaToScalarType(options_.dtype()));
       decode_graph_lock = std::unique_lock(decode_graph_mutex_);
@@ -855,10 +870,18 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       if (plan.positive()) {
         positive_sp = std::make_unique<qwen_image_21::UlyssesContext>(
             positive_layout, sp_group_);
+        if (positive_cache != nullptr) {
+          positive_cache->bind(positive_layout, positive.embeddings);
+          positive_cache->bind_sp(positive_sp->layout());
+        }
       }
       if (plan.negative()) {
         negative_sp = std::make_unique<qwen_image_21::UlyssesContext>(
             negative_layout, sp_group_);
+        if (negative_cache != nullptr) {
+          negative_cache->bind(negative_layout, negative.embeddings);
+          negative_cache->bind_sp(negative_sp->layout());
+        }
       }
     }
     auto conditions = encode_condition_images(conditions_u8);
@@ -890,7 +913,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     const auto& timesteps = scheduler->timesteps();
     auto predict_noise = [&](const torch::Tensor& sample,
                              const torch::Tensor& raw_timestep,
-                             int64_t i) {
+                             int64_t i,
+                             bool sp_sharded_io) {
       const auto* local_cache =
           plan.positive() ? positive_cache : negative_cache;
       const bool decode = local_cache != nullptr && local_cache->ready();
@@ -907,7 +931,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             is_positive ? positive_cache : negative_cache,
             is_positive ? positive_sp.get() : negative_sp.get(),
             is_positive ? positive_ts.get() : negative_ts.get(),
-            i + 1);
+            i + 1,
+            sp_sharded_io);
       };
       if (use_cfg) {
         auto [positive_noise, negative_noise] = exec_with_cfg(forward_branch);
@@ -921,7 +946,23 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     const auto sigmas_t = scheduler->sigmas();
     const auto deltas_t =
         sigmas_t.slice(0, 1) - sigmas_t.slice(0, 0, timesteps.size(0));
-    auto eager_step = [&](const torch::Tensor& sample, int64_t i) {
+    auto apply_euler = [&](const torch::Tensor& sample,
+                           const torch::Tensor& noise,
+                           const torch::Tensor& delta_sigma,
+                           const torch::Tensor& raw_t) {
+#if defined(USE_MUSA)
+      if (sample.device().type() == torch::kPrivateUse1 &&
+          sample.scalar_type() == torch::kBFloat16 &&
+          noise.scalar_type() == torch::kBFloat16) {
+        return kernel::musa::dit_euler_update_bf16(sample, noise, delta_sigma);
+      }
+#endif
+      (void)delta_sigma;
+      return scheduler->step(noise, raw_t, sample).to(options_);
+    };
+    auto eager_step = [&](const torch::Tensor& sample,
+                          int64_t i,
+                          bool sp_sharded_io) {
 #if defined(USE_MUSA)
       const bool can_batch_cfg =
           i >= 1 && cfg_size_ == 1 && use_cfg && sp_size_ == 1 &&
@@ -945,18 +986,34 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             sample, noise_pair, deltas_t[i], params.true_cfg_scale);
       }
 #endif
-      auto noise = predict_noise(sample, timesteps[i], i);
+      auto noise = predict_noise(sample, timesteps[i], i, sp_sharded_io);
+      if (sp_sharded_io) {
+        return apply_euler(sample, noise, deltas_t[i], timesteps[i]);
+      }
       return scheduler->step(noise, timesteps[i], sample).to(options_);
     };
-    latents = eager_step(latents, /*i=*/0);
+    latents = eager_step(latents, /*i=*/0, /*sp_sharded_io=*/false);
+    // Wave 3A: Keep latents sharded [1, S_loc, 64] across decode steps 1..N-1
+    // and gather ONCE before VAE (eliminates N-1 redundant allgathers).
+    const auto* shard_sp =
+        positive_sp != nullptr ? positive_sp.get() : negative_sp.get();
+    const bool use_sharded_decode =
+        sp_size_ > 1 && shard_sp != nullptr &&
+        (!plan.positive() ||
+         (positive_cache != nullptr && positive_cache->ready())) &&
+        (!plan.negative() ||
+         (negative_cache != nullptr && negative_cache->ready()));
+    auto work_latents =
+        use_sharded_decode ? shard_sp->layout().shard(latents, 1) : latents;
 #if defined(USE_MUSA)
     const bool batch_cfg_decode =
         cfg_size_ == 1 && use_cfg && sp_size_ == 1 &&
         positive_cache != nullptr && positive_cache->ready() &&
         negative_cache != nullptr && negative_cache->ready() &&
-        latents.device().type() == torch::kPrivateUse1 &&
-        latents.scalar_type() == torch::kBFloat16 &&
+        work_latents.device().type() == torch::kPrivateUse1 &&
+        work_latents.scalar_type() == torch::kBFloat16 &&
         !positive_layout.has_padding && !negative_layout.has_padding;
+    ProcessGroup* graph_sync_group = sp_size_ > 1 ? sp_group_ : nullptr;
     if (decode_graph != nullptr && !use_branch_graph) {
       auto decode_step = [&](const torch::Tensor& sample,
                              const torch::Tensor& timestep,
@@ -974,14 +1031,28 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           return kernel::musa::dit_cfg_euler_update_bf16(
               sample, noise_pair, delta_sigma, params.true_cfg_scale);
         }
-        auto noise = predict_noise(sample, timestep, /*i=*/0);
+        auto noise = predict_noise(
+            sample, timestep, /*i=*/0, /*sp_sharded_io=*/use_sharded_decode);
+        if (sample.device().type() == torch::kPrivateUse1 &&
+            sample.scalar_type() == torch::kBFloat16 &&
+            noise.scalar_type() == torch::kBFloat16) {
+          return kernel::musa::dit_euler_update_bf16(
+              sample, noise, delta_sigma);
+        }
         return FlowMatchEulerDiscreteSchedulerImpl::euler_update(
                    sample, noise, delta_sigma)
             .to(noise.dtype())
             .to(options_);
       };
-      latents = decode_graph->run(
-          latents, timesteps, sigmas_t, eager_step, decode_step);
+      auto eager_decode_step = [&](const torch::Tensor& sample, int64_t i) {
+        return eager_step(sample, i, use_sharded_decode);
+      };
+      work_latents = decode_graph->run(work_latents,
+                                       timesteps,
+                                       sigmas_t,
+                                       eager_decode_step,
+                                       decode_step,
+                                       graph_sync_group);
       decode_graph->reset_request();
       decode_graph_lock.unlock();
     } else if (decode_graph != nullptr && use_branch_graph) {
@@ -998,14 +1069,18 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           if (approx_pos && approx_neg) {
             auto t_in = raw_t.expand({1}).to(options_) / 1000.0;
             auto noise_pair = transformer_->forward_decode_taylorseer_hit_pair(
-                latents, t_in, positive_cache, positive_ts.get(), negative_ts.get());
-            latents = kernel::musa::dit_cfg_euler_update_bf16(
-                latents, noise_pair, deltas_t[i], params.true_cfg_scale);
+                work_latents,
+                t_in,
+                positive_cache,
+                positive_ts.get(),
+                negative_ts.get());
+            work_latents = kernel::musa::dit_cfg_euler_update_bf16(
+                work_latents, noise_pair, deltas_t[i], params.true_cfg_scale);
             continue;
           }
           if (!approx_pos && !approx_neg) {
             auto [joint_pair, noise_pair] = decode_graph->run_pair_branch(
-                latents,
+                work_latents,
                 raw_t,
                 [&](const torch::Tensor& g_sample,
                     const torch::Tensor& g_raw_t) {
@@ -1018,11 +1093,12 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
                       positive_cache,
                       negative_cache);
                 },
-                /*need_joint=*/true);
+                /*need_joint=*/true,
+                graph_sync_group);
             positive_ts->record(joint_pair.slice(0, 0, 1));
             negative_ts->record(joint_pair.slice(0, 1, 2));
-            latents = kernel::musa::dit_cfg_euler_update_bf16(
-                latents, noise_pair, deltas_t[i], params.true_cfg_scale);
+            work_latents = kernel::musa::dit_cfg_euler_update_bf16(
+                work_latents, noise_pair, deltas_t[i], params.true_cfg_scale);
             continue;
           }
           // Asymmetric fallback (unreachable with shared TaylorSeerOptions)
@@ -1034,18 +1110,19 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             if (approx) {
               auto t_in = raw_t.expand({1}).to(options_) / 1000.0;
               return transformer_->forward_decode_taylorseer_hit(
-                  latents, t_in, lay, c, ts, nullptr);
+                  work_latents, t_in, lay, c, ts, nullptr);
             }
             auto [j, n] = decode_graph->run_branch(
                 is_pos,
-                latents,
+                work_latents,
                 raw_t,
                 [&](const torch::Tensor& g_s, const torch::Tensor& g_rt) {
                   auto g_t = g_rt.expand({1}).to(options_) / 1000.0;
                   return transformer_->forward_decode_full_with_joint(
                       g_s, emb, g_t, lay, c, nullptr);
                 },
-                true);
+                true,
+                graph_sync_group);
             ts->record(j);
             return n;
           };
@@ -1053,7 +1130,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           auto nn = run_one(false, approx_neg);
           auto noise = qwen_image_21::combine_cfg_noise(
               pn, nn, params.true_cfg_scale);
-          latents = scheduler->step(noise, raw_t, latents).to(options_);
+          work_latents =
+              apply_euler(work_latents, noise, deltas_t[i], raw_t);
           continue;
         }
         auto forward_branch_graphed = [&](bool is_positive) {
@@ -1071,17 +1149,18 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             if (approx) {
               auto timestep = raw_t.expand({1}).to(options_) / 1000.0;
               return transformer_->forward_decode_taylorseer_hit(
-                  latents,
+                  work_latents,
                   timestep,
                   branch_layout,
                   branch_cache,
                   branch_ts,
-                  branch_sp);
+                  branch_sp,
+                  use_sharded_decode);
             }
           }
           auto [joint_out, noise_out] = decode_graph->run_branch(
               is_positive,
-              latents,
+              work_latents,
               raw_t,
               [&](const torch::Tensor& g_sample,
                   const torch::Tensor& g_raw_t) {
@@ -1092,9 +1171,11 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
                     g_t,
                     branch_layout,
                     branch_cache,
-                    branch_sp);
+                    branch_sp,
+                    use_sharded_decode);
               },
-              /*need_joint=*/branch_ts != nullptr);
+              /*need_joint=*/branch_ts != nullptr,
+              graph_sync_group);
           if (branch_ts != nullptr) {
             branch_ts->record(joint_out);
           }
@@ -1109,7 +1190,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         } else {
           noise = forward_branch_graphed(/*is_positive=*/true);
         }
-        latents = scheduler->step(noise, raw_t, latents).to(options_);
+        work_latents = apply_euler(work_latents, noise, deltas_t[i], raw_t);
       }
       decode_graph->log_branch_summary();
       decode_graph->reset_request();
@@ -1118,9 +1199,11 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
 #endif
     {
       for (int64_t i = 1; i < timesteps.size(0); ++i) {
-        latents = eager_step(latents, i);
+        work_latents = eager_step(work_latents, i, use_sharded_decode);
       }
     }
+    latents = use_sharded_decode ? shard_sp->gather_target(work_latents)
+                                 : work_latents;
     // Release eager prefix storage before FP32 VAE decoding. Graph entries
     // keep their fixed buffers, and each prefill overwrites them before replay.
     auto report_taylorseer = [&](const char* branch, const auto& state) {
@@ -1336,11 +1419,23 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     if (!is_driver_) {
       return {};
     }
+    CHECK_EQ(decoded.size(1), 4);
+#if defined(USE_MUSA)
+    if (decoded.device().type() == torch::kPrivateUse1 &&
+        (decoded.scalar_type() == torch::kBFloat16 ||
+         decoded.scalar_type() == torch::kFloat32)) {
+      auto image = kernel::musa::dit_vae_to_rgba_u8(decoded)
+                       .to(torch::kCPU)
+                       .contiguous();
+      DiTForwardOutput result;
+      result.tensors.emplace_back(std::move(image));
+      return result;
+    }
+#endif
     auto image = (decoded / 2.0 + 0.5)
                      .clamp(0.0, 1.0)
                      .to(torch::kCPU, torch::kFloat32)
                      .contiguous();
-    CHECK_EQ(image.size(1), 4);
     DiTForwardOutput result;
     result.tensors.emplace_back(std::move(image));
     return result;
@@ -1415,6 +1510,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
   qwen_image_21::DecodeGraphCache decode_graphs_;
 #endif
   int32_t vae_size_ = 1;
+  int32_t text_encoder_tp_size_ = 1;
   int32_t sp_size_ = 1;
   int32_t sp_rank_ = 0;
   bool is_driver_ = true;

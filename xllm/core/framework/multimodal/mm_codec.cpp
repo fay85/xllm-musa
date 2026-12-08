@@ -17,7 +17,15 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <mutex>
+#include <thread>
+#include <zlib.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -601,9 +609,369 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
   return true;
 }
 
+namespace {
+
+inline void append_be32(std::string& dst, uint32_t v) {
+  char buf[4] = {static_cast<char>((v >> 24) & 0xff),
+                 static_cast<char>((v >> 16) & 0xff),
+                 static_cast<char>((v >> 8) & 0xff),
+                 static_cast<char>(v & 0xff)};
+  dst.append(buf, 4);
+}
+
+class FastPngThreadPool final {
+ public:
+  explicit FastPngThreadPool(int32_t num_workers) {
+    workers_.reserve(static_cast<size_t>(num_workers));
+    for (int32_t i = 0; i < num_workers; ++i) {
+      workers_.emplace_back([this]() { worker_loop(); });
+    }
+  }
+  ~FastPngThreadPool() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& w : workers_) {
+      if (w.joinable()) {
+        w.join();
+      }
+    }
+  }
+
+  void parallel_for(int32_t count, const std::function<void(int32_t)>& fn) {
+    if (count <= 1) {
+      for (int32_t i = 0; i < count; ++i) {
+        fn(i);
+      }
+      return;
+    }
+    std::lock_guard<std::mutex> run_lock(run_mu_);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      fn_ = &fn;
+      total_ = count;
+      next_.store(0, std::memory_order_relaxed);
+      remaining_.store(count, std::memory_order_relaxed);
+      ++generation_;
+    }
+    cv_.notify_all();
+    // Caller thread participates to avoid waking an extra worker for strip 0.
+    while (true) {
+      const int32_t idx = next_.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= count) {
+        break;
+      }
+      fn(idx);
+      if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> lock(mu_);
+        done_cv_.notify_one();
+      }
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    done_cv_.wait(lock, [this]() {
+      return remaining_.load(std::memory_order_acquire) == 0;
+    });
+    fn_ = nullptr;
+  }
+
+ private:
+  void worker_loop() {
+    uint64_t seen_gen = 0;
+    while (true) {
+      const std::function<void(int32_t)>* fn = nullptr;
+      int32_t total = 0;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this, seen_gen]() {
+          return stop_ || generation_ != seen_gen;
+        });
+        if (stop_) {
+          return;
+        }
+        seen_gen = generation_;
+        fn = fn_;
+        total = total_;
+      }
+      while (true) {
+        const int32_t idx = next_.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= total) {
+          break;
+        }
+        (*fn)(idx);
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> lock(mu_);
+          done_cv_.notify_one();
+        }
+      }
+    }
+  }
+
+  std::mutex run_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::vector<std::thread> workers_;
+  const std::function<void(int32_t)>* fn_ = nullptr;
+  int32_t total_ = 0;
+  std::atomic<int32_t> next_{0};
+  std::atomic<int32_t> remaining_{0};
+  uint64_t generation_ = 0;
+  bool stop_ = false;
+};
+
+FastPngThreadPool& fast_png_pool() {
+  static FastPngThreadPool pool(15);  // 15 workers + 1 caller = 16 strips
+  return pool;
+}
+
+bool fast_png_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_FAST_PNG");
+    return env == nullptr || std::string_view(env) != "0";
+  }();
+  return enabled;
+}
+
+bool encode_png_parallel_fast(const uint8_t* rgba,
+                              int32_t width,
+                              int32_t height,
+                              int32_t channels,
+                              std::string& raw_data) {
+  if (width <= 0 || height <= 0 || (channels != 3 && channels != 4)) {
+    return false;
+  }
+  const int32_t num_strips = std::min<int32_t>(
+      16, std::max<int32_t>(1, height / 64));
+  const size_t row_bytes =
+      static_cast<size_t>(width) * static_cast<size_t>(channels);
+  const size_t filtered_row_bytes = row_bytes + 1;
+
+  struct StripResult {
+    std::vector<uint8_t> deflated;
+    size_t raw_len = 0;
+    uLong adler = 1;
+    uLong crc = 0;
+    bool ok = false;
+  };
+  std::vector<StripResult> strips(static_cast<size_t>(num_strips));
+
+  fast_png_pool().parallel_for(num_strips, [&](int32_t s) {
+    const int32_t r0 = static_cast<int32_t>(
+        (static_cast<int64_t>(s) * height) / num_strips);
+    const int32_t r1 = static_cast<int32_t>(
+        (static_cast<int64_t>(s + 1) * height) / num_strips);
+    const int32_t rows = r1 - r0;
+    if (rows <= 0) {
+      strips[s].ok = true;
+      return;
+    }
+    const size_t raw_len = static_cast<size_t>(rows) * filtered_row_bytes;
+    std::vector<uint8_t> filtered(raw_len);
+    for (int32_t r = 0; r < rows; ++r) {
+      const uint8_t* src_row =
+          rgba + static_cast<size_t>(r0 + r) * row_bytes;
+      uint8_t* dst_row =
+          filtered.data() + static_cast<size_t>(r) * filtered_row_bytes;
+      dst_row[0] = 1;  // PNG_FILTER_SUB
+      uint8_t* out = dst_row + 1;
+      for (int32_t c = 0; c < channels; ++c) {
+        out[c] = src_row[c];
+      }
+      for (size_t x = static_cast<size_t>(channels); x < row_bytes; ++x) {
+        out[x] = static_cast<uint8_t>(src_row[x] - src_row[x - channels]);
+      }
+    }
+
+    // Compute strip Adler-32 in chunks safe for uInt.
+    uLong strip_adler = adler32(0L, Z_NULL, 0);
+    size_t off = 0;
+    while (off < raw_len) {
+      const uInt chunk = static_cast<uInt>(
+          std::min<size_t>(raw_len - off, 1u << 28));
+      strip_adler = adler32(strip_adler, filtered.data() + off, chunk);
+      off += chunk;
+    }
+
+    z_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs,
+                     /*level=*/1,
+                     Z_DEFLATED,
+                     /*windowBits=*/-15,
+                     /*memLevel=*/8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+      return;
+    }
+    const bool is_last = (s + 1 == num_strips);
+    const int flush = is_last ? Z_FINISH : Z_SYNC_FLUSH;
+    std::vector<uint8_t> out_buf(deflateBound(&zs, raw_len) + 64);
+    zs.next_in = filtered.data();
+    zs.avail_in = static_cast<uInt>(raw_len);
+    zs.next_out = out_buf.data();
+    zs.avail_out = static_cast<uInt>(out_buf.size());
+
+    int ret = Z_OK;
+    while (true) {
+      ret = deflate(&zs, flush);
+      if (is_last) {
+        if (ret == Z_STREAM_END) {
+          break;
+        }
+        if (ret != Z_OK && ret != Z_BUF_ERROR) {
+          deflateEnd(&zs);
+          return;
+        }
+      } else {
+        if (ret == Z_OK && zs.avail_in == 0 && zs.avail_out > 0) {
+          break;
+        }
+        if (ret != Z_OK && ret != Z_BUF_ERROR) {
+          deflateEnd(&zs);
+          return;
+        }
+      }
+      if (zs.avail_out == 0) {
+        const size_t used = zs.total_out;
+        out_buf.resize(out_buf.size() * 2);
+        zs.next_out = out_buf.data() + used;
+        zs.avail_out = static_cast<uInt>(out_buf.size() - used);
+      }
+    }
+    const size_t comp_size = zs.total_out;
+    deflateEnd(&zs);
+    out_buf.resize(comp_size);
+
+    uLong strip_crc = crc32(0L, Z_NULL, 0);
+    size_t coff = 0;
+    while (coff < comp_size) {
+      const uInt chunk = static_cast<uInt>(
+          std::min<size_t>(comp_size - coff, 1u << 28));
+      strip_crc = crc32(strip_crc, out_buf.data() + coff, chunk);
+      coff += chunk;
+    }
+
+    strips[s].deflated = std::move(out_buf);
+    strips[s].raw_len = raw_len;
+    strips[s].adler = strip_adler;
+    strips[s].crc = strip_crc;
+    strips[s].ok = true;
+  });
+
+  size_t deflated_total = 0;
+  for (const auto& st : strips) {
+    if (!st.ok) {
+      return false;
+    }
+    deflated_total += st.deflated.size();
+  }
+  const size_t idat_len = 2 + deflated_total + 4;  // zlib hdr + data + adler32
+  if (idat_len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    return false;
+  }
+
+  raw_data.clear();
+  raw_data.reserve(8 + 25 + 12 + idat_len + 12);
+
+  // 1. PNG signature
+  static constexpr char kPngSig[8] = {
+      '\x89', 'P', 'N', 'G', '\r', '\n', '\x1a', '\n'};
+  raw_data.append(kPngSig, 8);
+
+  // 2. IHDR chunk
+  uint8_t ihdr[17] = {
+      'I', 'H', 'D', 'R',
+      static_cast<uint8_t>((width >> 24) & 0xff),
+      static_cast<uint8_t>((width >> 16) & 0xff),
+      static_cast<uint8_t>((width >> 8) & 0xff),
+      static_cast<uint8_t>(width & 0xff),
+      static_cast<uint8_t>((height >> 24) & 0xff),
+      static_cast<uint8_t>((height >> 16) & 0xff),
+      static_cast<uint8_t>((height >> 8) & 0xff),
+      static_cast<uint8_t>(height & 0xff),
+      8,                                         // bit depth
+      static_cast<uint8_t>(channels == 4 ? 6 : 2),  // RGBA or RGB
+      0,                                         // compression
+      0,                                         // filter
+      0                                          // interlace
+  };
+  append_be32(raw_data, 13);
+  raw_data.append(reinterpret_cast<const char*>(ihdr), 17);
+  append_be32(raw_data, static_cast<uint32_t>(crc32(0L, ihdr, 17)));
+
+  // 3. IDAT chunk (zlib header + parallel raw deflate strips + combined Adler32)
+  uLong total_adler = strips[0].adler;
+  for (int32_t s = 1; s < num_strips; ++s) {
+    if (strips[s].raw_len > 0) {
+      total_adler = adler32_combine(
+          total_adler, strips[s].adler, static_cast<z_off_t>(strips[s].raw_len));
+    }
+  }
+  const uint8_t adler_be[4] = {
+      static_cast<uint8_t>((total_adler >> 24) & 0xff),
+      static_cast<uint8_t>((total_adler >> 16) & 0xff),
+      static_cast<uint8_t>((total_adler >> 8) & 0xff),
+      static_cast<uint8_t>(total_adler & 0xff)};
+
+  static constexpr uint8_t kIdatPrefix[6] = {'I', 'D', 'A', 'T', 0x78, 0x01};
+  uLong idat_crc = crc32(0L, kIdatPrefix, 6);
+  for (int32_t s = 0; s < num_strips; ++s) {
+    if (!strips[s].deflated.empty()) {
+      idat_crc = crc32_combine(
+          idat_crc,
+          strips[s].crc,
+          static_cast<z_off_t>(strips[s].deflated.size()));
+    }
+  }
+  idat_crc = crc32(idat_crc, adler_be, 4);
+
+  append_be32(raw_data, static_cast<uint32_t>(idat_len));
+  raw_data.append(reinterpret_cast<const char*>(kIdatPrefix), 6);
+  for (int32_t s = 0; s < num_strips; ++s) {
+    if (!strips[s].deflated.empty()) {
+      raw_data.append(reinterpret_cast<const char*>(strips[s].deflated.data()),
+                      strips[s].deflated.size());
+    }
+  }
+  raw_data.append(reinterpret_cast<const char*>(adler_be), 4);
+  append_be32(raw_data, static_cast<uint32_t>(idat_crc));
+
+  // 4. IEND chunk
+  static constexpr uint8_t kIend[12] = {
+      0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+  raw_data.append(reinterpret_cast<const char*>(kIend), 12);
+  return true;
+}
+
+}  // namespace
+
 bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
   if (!valid(t)) {
     return false;
+  }
+
+  if (t.scalar_type() == torch::kUInt8) {
+    auto img = t.contiguous();
+    const int32_t height = static_cast<int32_t>(img.size(0));
+    const int32_t width = static_cast<int32_t>(img.size(1));
+    const int32_t channels = static_cast<int32_t>(img.size(2));
+    if (fast_png_enabled() &&
+        encode_png_parallel_fast(
+            img.data_ptr<uint8_t>(), width, height, channels, raw_data)) {
+      return true;
+    }
+    cv::Mat mat_8u(height, width, CV_MAKETYPE(CV_8U, channels), img.data_ptr<uint8_t>());
+    cv::Mat bgra;
+    cv::cvtColor(
+        mat_8u, bgra, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
+    std::vector<uchar> data;
+    if (!cv::imencode(".png", bgra, data)) {
+      LOG(ERROR) << "image encode failed";
+      return false;
+    }
+    raw_data.assign(data.begin(), data.end());
+    return true;
   }
 
   auto img = t.permute({1, 2, 0}).contiguous();
@@ -615,6 +983,14 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
 
   cv::Mat mat_8u;
   mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), 255.0);
+  if (fast_png_enabled() && mat_8u.isContinuous() &&
+      encode_png_parallel_fast(mat_8u.data,
+                               mat_8u.cols,
+                               mat_8u.rows,
+                               channels,
+                               raw_data)) {
+    return true;
+  }
   cv::cvtColor(
       mat_8u, mat_8u, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
 
@@ -629,17 +1005,26 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
 }
 
 bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
-  if (t.dim() != 3 || (t.size(0) != 3 && t.size(0) != 4)) {
-    LOG(ERROR) << "input tensor must be an RGB or RGBA CHW tensor";
+  if (!t.device().is_cpu() || t.dim() != 3) {
+    LOG(ERROR) << "input tensor must be a 3D CPU tensor";
     return false;
   }
-
-  if (t.scalar_type() != torch::kFloat32 || !t.device().is_cpu()) {
-    LOG(ERROR) << "tensor must be cpu float32";
-    return false;
+  if (t.scalar_type() == torch::kUInt8) {
+    if (t.size(2) != 3 && t.size(2) != 4) {
+      LOG(ERROR) << "uint8 image tensor must be HWC RGB or RGBA";
+      return false;
+    }
+    return true;
   }
-
-  return true;
+  if (t.scalar_type() == torch::kFloat32) {
+    if (t.size(0) != 3 && t.size(0) != 4) {
+      LOG(ERROR) << "float32 image tensor must be CHW RGB or RGBA";
+      return false;
+    }
+    return true;
+  }
+  LOG(ERROR) << "tensor must be cpu float32 CHW or cpu uint8 HWC";
+  return false;
 }
 
 bool FFmpegVideoDecoder::decode(std::string_view raw_data,

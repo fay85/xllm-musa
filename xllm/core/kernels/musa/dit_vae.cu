@@ -1,3 +1,4 @@
+#include <type_traits>
 /* Copyright 2026 The xLLM Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -429,6 +430,258 @@ __global__ void dit_vae_channel_norm_bf16_scalar_kernel(
     y_b[off] = __float2bfloat16_rn(out_f);
   }
 }
+
+__device__ __forceinline__ uint8_t vae_float_to_u8(float v) {
+  const float scaled = fminf(fmaxf(v * 0.5f + 0.5f, 0.0f), 1.0f) * 255.0f;
+  const int32_t iv = static_cast<int32_t>(rintf(scaled));
+  return static_cast<uint8_t>(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+}
+
+template <typename ScalarT, int32_t Channels>
+__global__ void dit_vae_to_rgba_u8_kernel(const ScalarT* __restrict__ src,
+                                          uint8_t* __restrict__ dst,
+                                          int64_t H,
+                                          int64_t W) {
+  const int64_t w = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t h = static_cast<int64_t>(blockIdx.y);
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  if (w >= W) {
+    return;
+  }
+  const int64_t HW = H * W;
+  const int64_t hw = h * W + w;
+  const ScalarT* base = src + b * Channels * HW + hw;
+  auto load_f = [](ScalarT val) -> float {
+    if constexpr (std::is_same_v<ScalarT, __mt_bfloat16>) {
+      return __bfloat162float(val);
+    } else {
+      return val;
+    }
+  };
+  const uint8_t r = vae_float_to_u8(load_f(base[0]));
+  const uint8_t g = vae_float_to_u8(load_f(base[HW]));
+  const uint8_t bl = vae_float_to_u8(load_f(base[2 * HW]));
+  if constexpr (Channels == 4) {
+    const uint8_t a = vae_float_to_u8(load_f(base[3 * HW]));
+    const uint32_t packed = static_cast<uint32_t>(r) |
+                            (static_cast<uint32_t>(g) << 8) |
+                            (static_cast<uint32_t>(bl) << 16) |
+                            (static_cast<uint32_t>(a) << 24);
+    reinterpret_cast<uint32_t*>(dst)[b * HW + hw] = packed;
+  } else {
+    uint8_t* out = dst + (b * HW + hw) * 3;
+    out[0] = r;
+    out[1] = g;
+    out[2] = bl;
+  }
+}
+
+template <int32_t kCSplit, bool ApplySiLU>
+__global__ void dit_vae_channel_norm_halo_bf16_vec2_2d_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    const __mt_bfloat16* __restrict__ gamma,
+    __mt_bfloat16* __restrict__ dst_pad,
+    __mt_bfloat16* __restrict__ left_col,
+    __mt_bfloat16* __restrict__ right_col,
+    int32_t C,
+    int64_t H,
+    int64_t W,
+    float scale) {
+  extern __shared__ float smem[];
+  float* s_sg = smem;
+  float* s_sq = smem + ((C + 7) & ~7);  // kCSplit * 32 * 2 floats
+
+  const int32_t tx = static_cast<int32_t>(threadIdx.x);
+  const int32_t ty = static_cast<int32_t>(threadIdx.y);
+  const int32_t lin_tid = ty * 32 + tx;
+  const int32_t total_threads = kCSplit * 32;
+  for (int32_t c = lin_tid; c < C; c += total_threads) {
+    s_sg[c] = scale * __bfloat162float(gamma[c]);
+  }
+  __syncthreads();
+
+  const int64_t W_vec = W >> 1;
+  const int64_t w_idx = static_cast<int64_t>(blockIdx.x) * 32 + tx;
+  const int64_t h = static_cast<int64_t>(blockIdx.y);
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  const bool valid = w_idx < W_vec;
+  const int64_t HW_vec = H * W_vec;
+  const int64_t W_pad = W + 2;
+  const int64_t HW_pad = H * W_pad;
+
+  const bf16x2_t* x_b =
+      reinterpret_cast<const bf16x2_t*>(src) + b * static_cast<int64_t>(C) * HW_vec;
+  __mt_bfloat16* y_b = dst_pad + b * static_cast<int64_t>(C) * HW_pad;
+  __mt_bfloat16* l_b = left_col + b * static_cast<int64_t>(C) * H;
+  __mt_bfloat16* r_b = right_col + b * static_cast<int64_t>(C) * H;
+
+  f32x2_t sq = {0.0f, 0.0f};
+  if (valid) {
+    const int64_t row_off = h * W_vec + w_idx;
+    for (int32_t c = ty; c < C; c += kCSplit) {
+      const f32x2_t v = __builtin_convertvector(
+          x_b[static_cast<int64_t>(c) * HW_vec + row_off], f32x2_t);
+      sq = sq + v * v;
+    }
+  }
+  float* slot = s_sq + (ty * 32 + tx) * 2;
+  slot[0] = sq[0];
+  slot[1] = sq[1];
+  __syncthreads();
+
+  float sq0 = 0.0f, sq1 = 0.0f;
+#pragma unroll
+  for (int32_t r = 0; r < kCSplit; ++r) {
+    const float* rslot = s_sq + (r * 32 + tx) * 2;
+    sq0 += rslot[0];
+    sq1 += rslot[1];
+  }
+  const f32x2_t inv_norm = {__frcp_rn(fmaxf(sqrtf(sq0), 1.0e-12f)),
+                            __frcp_rn(fmaxf(sqrtf(sq1), 1.0e-12f))};
+
+  if (valid) {
+    const int64_t row_off = h * W_vec + w_idx;
+    const int64_t w0 = w_idx << 1;
+    const int64_t dst_row_off = h * W_pad + 1 + w0;
+    const bool is_left = (w0 == 0);
+    const bool is_right = (w0 + 1 == W - 1);
+    for (int32_t c = ty; c < C; c += kCSplit) {
+      const f32x2_t v = __builtin_convertvector(
+          x_b[static_cast<int64_t>(c) * HW_vec + row_off], f32x2_t);
+      f32x2_t out_f = (v * inv_norm) * s_sg[c];
+      if constexpr (ApplySiLU) {
+        out_f[0] = vae_fast_silu(out_f[0]);
+        out_f[1] = vae_fast_silu(out_f[1]);
+      }
+      const __mt_bfloat16 b0 = __float2bfloat16_rn(out_f[0]);
+      const __mt_bfloat16 b1 = __float2bfloat16_rn(out_f[1]);
+      __mt_bfloat16* y_c = y_b + static_cast<int64_t>(c) * HW_pad + dst_row_off;
+      y_c[0] = b0;
+      y_c[1] = b1;
+      if (is_left) {
+        l_b[static_cast<int64_t>(c) * H + h] = b0;
+      }
+      if (is_right) {
+        r_b[static_cast<int64_t>(c) * H + h] = b1;
+      }
+    }
+  }
+}
+
+template <bool ApplySiLU>
+__global__ void dit_vae_channel_norm_halo_bf16_scalar_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    const __mt_bfloat16* __restrict__ gamma,
+    __mt_bfloat16* __restrict__ dst_pad,
+    __mt_bfloat16* __restrict__ left_col,
+    __mt_bfloat16* __restrict__ right_col,
+    int32_t C,
+    int64_t H,
+    int64_t W,
+    float scale) {
+  const int64_t w = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t h = static_cast<int64_t>(blockIdx.y);
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  if (w >= W) {
+    return;
+  }
+  const int64_t HW = H * W;
+  const int64_t W_pad = W + 2;
+  const int64_t HW_pad = H * W_pad;
+  const __mt_bfloat16* x_b = src + b * static_cast<int64_t>(C) * HW;
+  __mt_bfloat16* y_b = dst_pad + b * static_cast<int64_t>(C) * HW_pad;
+  __mt_bfloat16* l_b = left_col + b * static_cast<int64_t>(C) * H;
+  __mt_bfloat16* r_b = right_col + b * static_cast<int64_t>(C) * H;
+  float sq = 0.0f;
+  for (int32_t c = 0; c < C; ++c) {
+    const float v = __bfloat162float(x_b[static_cast<int64_t>(c) * HW + h * W + w]);
+    sq += v * v;
+  }
+  const float inv_norm = __frcp_rn(fmaxf(sqrtf(sq), 1.0e-12f));
+  const bool is_left = (w == 0);
+  const bool is_right = (w == W - 1);
+  for (int32_t c = 0; c < C; ++c) {
+    const float v = __bfloat162float(x_b[static_cast<int64_t>(c) * HW + h * W + w]);
+    float out_f = (v * inv_norm) * (scale * __bfloat162float(gamma[c]));
+    if constexpr (ApplySiLU) {
+      out_f = vae_fast_silu(out_f);
+    }
+    const __mt_bfloat16 bv = __float2bfloat16_rn(out_f);
+    y_b[static_cast<int64_t>(c) * HW_pad + h * W_pad + 1 + w] = bv;
+    if (is_left) {
+      l_b[static_cast<int64_t>(c) * H + h] = bv;
+    }
+    if (is_right) {
+      r_b[static_cast<int64_t>(c) * H + h] = bv;
+    }
+  }
+}
+
+__global__ void dit_vae_write_halos_inplace_bf16_kernel(
+    __mt_bfloat16* __restrict__ padded,
+    const __mt_bfloat16* __restrict__ left_halo,
+    const __mt_bfloat16* __restrict__ right_halo,
+    int64_t H,
+    int64_t W_pad,
+    bool has_left,
+    bool has_right) {
+  const int64_t h = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t bc = static_cast<int64_t>(blockIdx.y);
+  if (h >= H) {
+    return;
+  }
+  __mt_bfloat16* row = padded + (bc * H + h) * W_pad;
+  const __mt_bfloat16 zero = __float2bfloat16_rn(0.0f);
+  row[0] = has_left ? left_halo[bc * H + h] : zero;
+  row[W_pad - 1] = has_right ? right_halo[bc * H + h] : zero;
+}
+
+__global__ void dit_vae_extract_halos_bf16_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    __mt_bfloat16* __restrict__ left_col,
+    __mt_bfloat16* __restrict__ right_col,
+    int64_t H,
+    int64_t W) {
+  const int64_t h = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t bc = static_cast<int64_t>(blockIdx.y);
+  if (h >= H) {
+    return;
+  }
+  const __mt_bfloat16* row = src + (bc * H + h) * W;
+  left_col[bc * H + h] = row[0];
+  right_col[bc * H + h] = row[W - 1];
+}
+
+__global__ void dit_vae_pad_halos_bf16_kernel(
+    const __mt_bfloat16* __restrict__ src,
+    const __mt_bfloat16* __restrict__ left_halo,
+    const __mt_bfloat16* __restrict__ right_halo,
+    __mt_bfloat16* __restrict__ dst,
+    int64_t H,
+    int64_t W,
+    int64_t W_out,
+    int64_t left_off,
+    bool write_left,
+    bool write_right,
+    bool has_left,
+    bool has_right) {
+  const int64_t h = static_cast<int64_t>(blockIdx.x);
+  const int64_t bc = static_cast<int64_t>(blockIdx.y);
+  const __mt_bfloat16* s_row = src + (bc * H + h) * W;
+  __mt_bfloat16* d_row = dst + (bc * H + h) * W_out;
+  for (int64_t w = static_cast<int64_t>(threadIdx.x); w < W_out;
+       w += static_cast<int64_t>(blockDim.x)) {
+    if (write_left && w == 0) {
+      d_row[0] = has_left ? left_halo[bc * H + h] : __float2bfloat16_rn(0.0f);
+    } else if (write_right && w == W_out - 1) {
+      d_row[W_out - 1] =
+          has_right ? right_halo[bc * H + h] : __float2bfloat16_rn(0.0f);
+    } else {
+      d_row[w] = s_row[w - left_off];
+    }
+  }
+}
+
 }  // namespace
 
 torch::Tensor dit_vae_upsample2x_nearest(const torch::Tensor& input) {
@@ -584,7 +837,7 @@ torch::Tensor dit_vae_channel_norm_bf16(const torch::Tensor& input,
   const auto stream =
       c10::musa::getCurrentMUSAStream(x.device().index()).stream();
   const int64_t c_padded = (C + 7) & ~7;
-  if ((HW & 7) == 0 && HW >= 65536 && C <= 4096) {
+  if ((HW & 7) == 0 && HW >= 16384 && C <= 4096) {
     constexpr int32_t kCSplit = 4;
     const int64_t HW_vec = HW >> 3;
     const dim3 block(32u, kCSplit);
@@ -667,6 +920,295 @@ torch::Tensor dit_vae_channel_norm_bf16(const torch::Tensor& input,
           scale);
     }
   }
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+
+torch::Tensor dit_vae_to_rgba_u8(const torch::Tensor& input) {
+  CHECK_EQ(input.dim(), 4);
+  const int64_t B = input.size(0);
+  const int64_t C = input.size(1);
+  const int64_t H = input.size(2);
+  const int64_t W = input.size(3);
+  CHECK(C == 3 || C == 4) << "dit_vae_to_rgba_u8 expects C=3 or 4, got " << C;
+  CHECK(input.scalar_type() == torch::kBFloat16 ||
+        input.scalar_type() == torch::kFloat32);
+  const auto x = input.contiguous();
+  auto out = torch::empty(
+      {B, H, W, C},
+      torch::TensorOptions().dtype(torch::kUInt8).device(x.device()));
+  if (B == 0 || H == 0 || W == 0) {
+    return out;
+  }
+  const c10::DeviceGuard guard(x.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(x.device().index()).stream();
+  const dim3 grid(static_cast<uint32_t>((W + 255) / 256),
+                  static_cast<uint32_t>(H),
+                  static_cast<uint32_t>(B));
+  if (x.scalar_type() == torch::kBFloat16) {
+    if (C == 4) {
+      dit_vae_to_rgba_u8_kernel<__mt_bfloat16, 4><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+          out.data_ptr<uint8_t>(),
+          H,
+          W);
+    } else {
+      dit_vae_to_rgba_u8_kernel<__mt_bfloat16, 3><<<grid, 256, 0, stream>>>(
+          reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+          out.data_ptr<uint8_t>(),
+          H,
+          W);
+    }
+  } else {
+    if (C == 4) {
+      dit_vae_to_rgba_u8_kernel<float, 4><<<grid, 256, 0, stream>>>(
+          x.data_ptr<float>(), out.data_ptr<uint8_t>(), H, W);
+    } else {
+      dit_vae_to_rgba_u8_kernel<float, 3><<<grid, 256, 0, stream>>>(
+          x.data_ptr<float>(), out.data_ptr<uint8_t>(), H, W);
+    }
+  }
+  C10_MUSA_CHECK(musaGetLastError());
+  return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+dit_vae_channel_norm_halo_bf16(const torch::Tensor& input,
+                               const torch::Tensor& gamma,
+                               float scale,
+                               bool apply_silu) {
+  CHECK(input.dim() == 4 || (input.dim() == 5 && input.size(2) == 1));
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  CHECK(gamma.scalar_type() == torch::kBFloat16);
+  CHECK(input.device() == gamma.device());
+  const auto x = (input.dim() == 5 ? input.squeeze(2) : input).contiguous();
+  const auto g = gamma.contiguous();
+  const int64_t B = x.size(0);
+  const int64_t C = x.size(1);
+  const int64_t H = x.size(2);
+  const int64_t W = x.size(3);
+  CHECK_EQ(g.numel(), C);
+  auto padded = torch::empty({B, C, H, W + 2}, x.options());
+  auto left_col = torch::empty({B, C, H, 1}, x.options());
+  auto right_col = torch::empty({B, C, H, 1}, x.options());
+  if (B == 0 || C == 0 || H == 0 || W == 0) {
+    return {std::move(padded), std::move(left_col), std::move(right_col)};
+  }
+  const c10::DeviceGuard guard(x.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(x.device().index()).stream();
+  const int64_t c_padded = (C + 7) & ~7;
+  if ((W & 1) == 0 && C <= 4096) {
+    constexpr int32_t kCSplit = 8;
+    const int64_t W_vec = W >> 1;
+    const dim3 block(32u, kCSplit);
+    const dim3 grid(static_cast<uint32_t>((W_vec + 31) / 32),
+                    static_cast<uint32_t>(H),
+                    static_cast<uint32_t>(B));
+    const size_t smem =
+        static_cast<size_t>(c_padded + kCSplit * 32 * 2) * sizeof(float);
+    if (apply_silu) {
+      dit_vae_channel_norm_halo_bf16_vec2_2d_kernel<kCSplit, true>
+          <<<grid, block, smem, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  padded.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  left_col.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  right_col.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              H,
+              W,
+              scale);
+    } else {
+      dit_vae_channel_norm_halo_bf16_vec2_2d_kernel<kCSplit, false>
+          <<<grid, block, smem, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  padded.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  left_col.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  right_col.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              H,
+              W,
+              scale);
+    }
+  } else {
+    const dim3 grid(static_cast<uint32_t>((W + 255) / 256),
+                    static_cast<uint32_t>(H),
+                    static_cast<uint32_t>(B));
+    if (apply_silu) {
+      dit_vae_channel_norm_halo_bf16_scalar_kernel<true>
+          <<<grid, 256, 0, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  padded.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  left_col.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  right_col.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              H,
+              W,
+              scale);
+    } else {
+      dit_vae_channel_norm_halo_bf16_scalar_kernel<false>
+          <<<grid, 256, 0, stream>>>(
+              reinterpret_cast<const __mt_bfloat16*>(
+                  x.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  g.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  padded.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  left_col.data_ptr<c10::BFloat16>()),
+              reinterpret_cast<__mt_bfloat16*>(
+                  right_col.data_ptr<c10::BFloat16>()),
+              static_cast<int32_t>(C),
+              H,
+              W,
+              scale);
+    }
+  }
+  C10_MUSA_CHECK(musaGetLastError());
+  return {std::move(padded), std::move(left_col), std::move(right_col)};
+}
+
+void dit_vae_write_halos_inplace_bf16(torch::Tensor& padded,
+                                      const torch::Tensor& left_halo,
+                                      const torch::Tensor& right_halo,
+                                      bool has_left,
+                                      bool has_right) {
+  CHECK_EQ(padded.dim(), 4);
+  CHECK(padded.scalar_type() == torch::kBFloat16 && padded.is_contiguous());
+  const int64_t B = padded.size(0);
+  const int64_t C = padded.size(1);
+  const int64_t H = padded.size(2);
+  const int64_t W_pad = padded.size(3);
+  CHECK_GE(W_pad, 2);
+  if (B == 0 || C == 0 || H == 0) {
+    return;
+  }
+  const __mt_bfloat16* l_ptr = nullptr;
+  const __mt_bfloat16* r_ptr = nullptr;
+  torch::Tensor l_c, r_c;
+  if (has_left) {
+    l_c = left_halo.contiguous();
+    l_ptr = reinterpret_cast<const __mt_bfloat16*>(l_c.data_ptr<c10::BFloat16>());
+  }
+  if (has_right) {
+    r_c = right_halo.contiguous();
+    r_ptr = reinterpret_cast<const __mt_bfloat16*>(r_c.data_ptr<c10::BFloat16>());
+  }
+  const c10::DeviceGuard guard(padded.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(padded.device().index()).stream();
+  const dim3 grid(static_cast<uint32_t>((H + 255) / 256),
+                  static_cast<uint32_t>(B * C));
+  dit_vae_write_halos_inplace_bf16_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<__mt_bfloat16*>(padded.data_ptr<c10::BFloat16>()),
+      l_ptr,
+      r_ptr,
+      H,
+      W_pad,
+      has_left,
+      has_right);
+  C10_MUSA_CHECK(musaGetLastError());
+}
+
+std::pair<torch::Tensor, torch::Tensor> dit_vae_extract_halos_bf16(
+    const torch::Tensor& input) {
+  CHECK_EQ(input.dim(), 4);
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  const auto x = input.contiguous();
+  const int64_t B = x.size(0);
+  const int64_t C = x.size(1);
+  const int64_t H = x.size(2);
+  const int64_t W = x.size(3);
+  auto left_col = torch::empty({B, C, H, 1}, x.options());
+  auto right_col = torch::empty({B, C, H, 1}, x.options());
+  if (B == 0 || C == 0 || H == 0 || W == 0) {
+    return {std::move(left_col), std::move(right_col)};
+  }
+  const c10::DeviceGuard guard(x.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(x.device().index()).stream();
+  const dim3 grid(static_cast<uint32_t>((H + 255) / 256),
+                  static_cast<uint32_t>(B * C));
+  dit_vae_extract_halos_bf16_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(left_col.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(right_col.data_ptr<c10::BFloat16>()),
+      H,
+      W);
+  C10_MUSA_CHECK(musaGetLastError());
+  return {std::move(left_col), std::move(right_col)};
+}
+
+torch::Tensor dit_vae_pad_halos_bf16(const torch::Tensor& input,
+                                     const torch::Tensor& left_halo,
+                                     const torch::Tensor& right_halo,
+                                     bool has_left,
+                                     bool has_right,
+                                     bool pad_missing_zeros) {
+  CHECK_EQ(input.dim(), 4);
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  const auto x = input.contiguous();
+  const int64_t B = x.size(0);
+  const int64_t C = x.size(1);
+  const int64_t H = x.size(2);
+  const int64_t W = x.size(3);
+  const bool write_left = pad_missing_zeros || has_left;
+  const bool write_right = pad_missing_zeros || has_right;
+  const int64_t left_off = write_left ? 1 : 0;
+  const int64_t W_out = W + left_off + (write_right ? 1 : 0);
+  auto out = torch::empty({B, C, H, W_out}, x.options());
+  if (B == 0 || C == 0 || H == 0 || W == 0) {
+    return out;
+  }
+  const __mt_bfloat16* l_ptr = nullptr;
+  const __mt_bfloat16* r_ptr = nullptr;
+  torch::Tensor l_c, r_c;
+  if (has_left) {
+    l_c = left_halo.contiguous();
+    l_ptr = reinterpret_cast<const __mt_bfloat16*>(l_c.data_ptr<c10::BFloat16>());
+  }
+  if (has_right) {
+    r_c = right_halo.contiguous();
+    r_ptr = reinterpret_cast<const __mt_bfloat16*>(r_c.data_ptr<c10::BFloat16>());
+  }
+  const c10::DeviceGuard guard(x.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(x.device().index()).stream();
+  const int32_t threads = static_cast<int32_t>(std::min<int64_t>(W_out, 256));
+  const dim3 grid(static_cast<uint32_t>(H), static_cast<uint32_t>(B * C));
+  dit_vae_pad_halos_bf16_kernel<<<grid, threads, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
+      l_ptr,
+      r_ptr,
+      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+      H,
+      W,
+      W_out,
+      left_off,
+      write_left,
+      write_right,
+      has_left,
+      has_right);
   C10_MUSA_CHECK(musaGetLastError());
   return out;
 }

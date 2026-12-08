@@ -42,6 +42,19 @@ c10::intrusive_ptr<c10d::Store> create_tcp_store(const std::string& host,
                                                  int port,
                                                  int rank);
 
+#if defined(USE_MUSA)
+struct MusaSpIpcHandle {
+  static constexpr int32_t kMaxRanks = 16;
+  bool enabled = false;
+  int32_t rank = 0;
+  int32_t world_size = 0;
+  int64_t staging_bytes = 0;
+  void* local_staging = nullptr;
+  void* peer_staging[kMaxRanks] = {};
+  void* peer_signals[kMaxRanks] = {};
+};
+#endif
+
 class ProcessGroup {
  public:
   ProcessGroup(int32_t rank, int32_t world_size, const torch::Device& device)
@@ -107,6 +120,10 @@ class ProcessGroup {
   virtual c10::intrusive_ptr<c10d::Work> broadcast_async(torch::Tensor& input,
                                                          int32_t root_rank = 0);
 
+#if defined(USE_MUSA)
+  virtual const MusaSpIpcHandle* sp_ipc_handle() const { return nullptr; }
+#endif
+
   virtual void all_to_all_single(
       torch::Tensor output,
       torch::Tensor input,
@@ -120,6 +137,16 @@ class ProcessGroup {
   // src/dst are group-local ranks.
   virtual void send(const torch::Tensor& tensor, int dst, int tag = 0);
   virtual void recv(torch::Tensor& tensor, int src, int tag = 0);
+
+  // Coalesced 1D neighbor halo exchange (batches left/right send+recv in one
+  // group when supported by the backend, falling back to even/odd blocking P2P).
+  virtual void exchange_halos(const torch::Tensor& send_left,
+                              const torch::Tensor& send_right,
+                              torch::Tensor& recv_left,
+                              torch::Tensor& recv_right,
+                              bool has_left,
+                              bool has_right,
+                              int tag = 0);
 
   virtual std::string hccl_comm_name(bool init_comm = true);
 

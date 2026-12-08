@@ -64,4 +64,9 @@ torch::Tensor dit_cfg_euler_update_bf16(const torch::Tensor& sample,
                                         const torch::Tensor& delta_sigma,
                                         float cfg_scale);
 
+// Wave 3A: Fused single-branch Euler update: sample + delta_sigma * noise (BF16).
+torch::Tensor dit_euler_update_bf16(const torch::Tensor& sample,
+                                    const torch::Tensor& noise,
+                                    const torch::Tensor& delta_sigma);
+
 }  // namespace xllm::kernel::musa

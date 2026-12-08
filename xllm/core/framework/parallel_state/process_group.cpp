@@ -354,6 +354,59 @@ void ProcessGroup::recv(torch::Tensor& tensor, int src, int tag) {
   pg_->recv(tensors, src, tag)->wait();
 }
 
+void ProcessGroup::exchange_halos(const torch::Tensor& send_left,
+                                  const torch::Tensor& send_right,
+                                  torch::Tensor& recv_left,
+                                  torch::Tensor& recv_right,
+                                  bool has_left,
+                                  bool has_right,
+                                  int tag) {
+  CHECK(pg_ != nullptr) << "Process group is not initialized.";
+  if (!has_left && !has_right) {
+    return;
+  }
+  const int32_t r = rank();
+  if (pg_->supportsCoalescing()) {
+    pg_->startCoalescing();
+    if (has_right) {
+      std::vector<torch::Tensor> sr = {send_right};
+      std::vector<torch::Tensor> rr = {recv_right};
+      pg_->send(sr, r + 1, tag);
+      pg_->recv(rr, r + 1, tag);
+    }
+    if (has_left) {
+      std::vector<torch::Tensor> sl = {send_left};
+      std::vector<torch::Tensor> rl = {recv_left};
+      pg_->send(sl, r - 1, tag);
+      pg_->recv(rl, r - 1, tag);
+    }
+    auto work = pg_->endCoalescing();
+    if (work) {
+      work->wait();
+    }
+    return;
+  }
+  if (r % 2 == 0) {
+    if (has_right) {
+      send(send_right, r + 1, tag);
+      recv(recv_right, r + 1, tag);
+    }
+    if (has_left) {
+      send(send_left, r - 1, tag);
+      recv(recv_left, r - 1, tag);
+    }
+  } else {
+    if (has_left) {
+      recv(recv_left, r - 1, tag);
+      send(send_left, r - 1, tag);
+    }
+    if (has_right) {
+      recv(recv_right, r + 1, tag);
+      send(send_right, r + 1, tag);
+    }
+  }
+}
+
 std::string ProcessGroup::hccl_comm_name(bool init_comm) {
   (void)init_comm;
   CHECK(false) << "hccl_comm_name is only supported on NPU HCCL process group.";
