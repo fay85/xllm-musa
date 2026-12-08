@@ -195,6 +195,16 @@ struct has_create_graph_forward_metadata_state<
     : std::true_type {};
 
 template <typename T, typename = void>
+struct has_prepare_decode_graph_step : std::false_type {};
+
+template <typename T>
+struct has_prepare_decode_graph_step<
+    T,
+    std::void_t<decltype(std::declval<T>()->prepare_decode_graph_step(
+        std::declval<const torch::Tensor&>(),
+        std::declval<const ModelInputParams&>()))>> : std::true_type {};
+
+template <typename T, typename = void>
 struct has_prepare_graph_forward_metadata : std::false_type {};
 
 template <typename T>

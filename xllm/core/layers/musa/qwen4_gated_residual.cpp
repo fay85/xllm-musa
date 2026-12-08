@@ -17,14 +17,21 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include "kernels/musa/musa_ops_api.h"
+
 namespace xllm {
 namespace layer {
 namespace {
 
-torch::Tensor grouped_gemma_rms_norm(const torch::Tensor& streams,
-                                     const torch::Tensor& weight,
-                                     double eps,
-                                     int64_t hc_count) {
+bool can_use_fused_hc(const torch::Tensor& t, int64_t hidden_size) {
+  return !t.is_cpu() && t.scalar_type() == torch::kBFloat16 &&
+         (hidden_size % 8 == 0);
+}
+
+torch::Tensor grouped_gemma_rms_norm_ref(const torch::Tensor& streams,
+                                         const torch::Tensor& weight,
+                                         double eps,
+                                         int64_t hc_count) {
   const auto dtype = streams.scalar_type();
   auto flat = streams.reshape({-1, streams.size(-1)});
   const int64_t rows = flat.size(0);
@@ -37,27 +44,28 @@ torch::Tensor grouped_gemma_rms_norm(const torch::Tensor& streams,
   return y.view({rows, hc_count * hidden}).to(dtype);
 }
 
-torch::Tensor hc_silu(const torch::Tensor& hidden, int64_t hc_count) {
+torch::Tensor hc_silu_ref(const torch::Tensor& hidden, int64_t hc_count) {
   auto values = hidden.to(torch::kFloat32) / static_cast<double>(hc_count);
   return (values * torch::sigmoid(values)).to(hidden.scalar_type());
 }
 
-torch::Tensor hc_gate_mix(const torch::Tensor& streams,
-                          const torch::Tensor& gate,
-                          int64_t hc_count) {
+torch::Tensor hc_gate_mix_ref(const torch::Tensor& streams,
+                              const torch::Tensor& gate,
+                              int64_t hc_count) {
   const auto dtype = streams.scalar_type();
   auto flat = streams.reshape({-1, streams.size(-1)});
+  auto gate_flat = gate.reshape({-1, gate.size(-1)});
   const int64_t rows = flat.size(0);
   const int64_t hidden = flat.size(-1) / hc_count;
   auto values = flat.to(torch::kFloat32).view({rows, hc_count, hidden});
-  auto weights =
-      torch::sigmoid(gate.reshape({rows, hc_count, hidden}).to(torch::kFloat32));
+  auto weights = torch::sigmoid(
+      gate_flat.to(torch::kFloat32).view({rows, hc_count, hidden}));
   return (values * weights).mean(/*dim=*/1).to(dtype);
 }
 
 torch::Tensor apply_weight(const torch::Tensor& input,
-                            const torch::Tensor& weight) {
-  return torch::nn::functional::linear(input, weight);
+                           const torch::Tensor& weight) {
+  return xllm::kernel::musa::matmul(input, weight, std::nullopt);
 }
 
 }  // namespace
@@ -98,19 +106,44 @@ Qwen4GatedResidualImpl::Qwen4GatedResidualImpl(
 
 torch::Tensor Qwen4GatedResidualImpl::normalize(
     const torch::Tensor& streams) const {
-  return grouped_gemma_rms_norm(streams, norm_weight_, eps_, hc_count_);
+  if (can_use_fused_hc(streams, hidden_size_)) {
+    return xllm::kernel::musa::qwen4_hc_grouped_gemma_rms_norm(
+        streams, norm_weight_, eps_, hc_count_);
+  }
+  return grouped_gemma_rms_norm_ref(streams, norm_weight_, eps_, hc_count_);
 }
 
 Qwen4GatedResidualOut Qwen4GatedResidualImpl::mix(
     const torch::Tensor& streams) const {
   auto normed = normalize(streams);
-  auto lowrank = hc_silu(apply_weight(normed, down_weight_), hc_count_);
-  auto gate = apply_weight(lowrank, up_weight_);
+  const bool fused = can_use_fused_hc(normed, hidden_size_);
   Qwen4GatedResidualOut out;
   out.streams = streams;
-  out.block_input = hc_gate_mix(normed, gate, hc_count_);
-  if (use_combine_) {
-    out.injection = apply_weight(normed, inject_weight_);
+  torch::Tensor lowrank;
+  const torch::Tensor inj_w = use_combine_ ? inject_weight_ : torch::Tensor();
+  if (fused && xllm::kernel::musa::qwen4_hc_down_silu_inject_supported(
+                   normed, down_weight_, inj_w)) {
+    std::tie(lowrank, out.injection) =
+        xllm::kernel::musa::qwen4_hc_down_silu_inject(
+            normed, down_weight_, inj_w, hc_count_);
+  } else {
+    auto down = apply_weight(normed, down_weight_);
+    lowrank = (fused && (down.numel() % 8 == 0))
+                  ? xllm::kernel::musa::qwen4_hc_silu_scale(down, hc_count_)
+                  : hc_silu_ref(down, hc_count_);
+    if (use_combine_) {
+      out.injection = apply_weight(normed, inject_weight_);
+    }
+  }
+  if (fused && xllm::kernel::musa::qwen4_hc_up_gate_mix_supported(
+                   lowrank, up_weight_, normed, hc_count_)) {
+    out.block_input = xllm::kernel::musa::qwen4_hc_up_gate_mix(
+        lowrank, up_weight_, normed, hc_count_);
+  } else {
+    auto gate = apply_weight(lowrank, up_weight_);
+    out.block_input = fused ? xllm::kernel::musa::qwen4_hc_gate_mix(
+                                  normed, gate, hc_count_)
+                            : hc_gate_mix_ref(normed, gate, hc_count_);
   }
   return out;
 }
@@ -119,6 +152,12 @@ torch::Tensor Qwen4GatedResidualImpl::combine(
     const torch::Tensor& streams,
     const torch::Tensor& block_output,
     const torch::Tensor& injection) const {
+  if (can_use_fused_hc(streams, hidden_size_) &&
+      block_output.scalar_type() == torch::kBFloat16 &&
+      (!injection.defined() || injection.scalar_type() == torch::kBFloat16)) {
+    return xllm::kernel::musa::qwen4_hc_combine(
+        streams, block_output, injection, hc_count_);
+  }
   const auto dtype = streams.scalar_type();
   auto residual =
       streams.reshape({-1, hc_count_, hidden_size_}).to(torch::kFloat32);
@@ -141,6 +180,40 @@ Qwen4GatedResidualOut Qwen4GatedResidualImpl::combine_and_mix(
     const torch::Tensor& streams,
     const torch::Tensor& block_output,
     const torch::Tensor& injection) const {
+  if (can_use_fused_hc(streams, hidden_size_) &&
+      block_output.scalar_type() == torch::kBFloat16 &&
+      (!injection.defined() || injection.scalar_type() == torch::kBFloat16)) {
+    auto [mixed, normed] = xllm::kernel::musa::qwen4_hc_combine_and_norm(
+        streams, block_output, injection, norm_weight_, eps_, hc_count_);
+    Qwen4GatedResidualOut out;
+    out.streams = mixed;
+    torch::Tensor lowrank;
+    const torch::Tensor inj_w = use_combine_ ? inject_weight_ : torch::Tensor();
+    if (xllm::kernel::musa::qwen4_hc_down_silu_inject_supported(
+            normed, down_weight_, inj_w)) {
+      std::tie(lowrank, out.injection) =
+          xllm::kernel::musa::qwen4_hc_down_silu_inject(
+              normed, down_weight_, inj_w, hc_count_);
+    } else {
+      auto down = apply_weight(normed, down_weight_);
+      lowrank = (down.numel() % 8 == 0)
+                    ? xllm::kernel::musa::qwen4_hc_silu_scale(down, hc_count_)
+                    : hc_silu_ref(down, hc_count_);
+      if (use_combine_) {
+        out.injection = apply_weight(normed, inject_weight_);
+      }
+    }
+    if (xllm::kernel::musa::qwen4_hc_up_gate_mix_supported(
+            lowrank, up_weight_, normed, hc_count_)) {
+      out.block_input = xllm::kernel::musa::qwen4_hc_up_gate_mix(
+          lowrank, up_weight_, normed, hc_count_);
+    } else {
+      auto gate = apply_weight(lowrank, up_weight_);
+      out.block_input =
+          xllm::kernel::musa::qwen4_hc_gate_mix(normed, gate, hc_count_);
+    }
+    return out;
+  }
   return mix(combine(streams, block_output, injection));
 }
 

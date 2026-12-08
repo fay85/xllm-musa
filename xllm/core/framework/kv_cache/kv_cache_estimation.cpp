@@ -262,6 +262,10 @@ bool enable_hybrid_spec_verify(const ModelArgs& model_args,
   return effective_num_speculative_tokens(options) > 0 &&
          !options.is_draft_engine &&
          (is_qwen3_5_target_model_type(model_args.model_type()) ||
+#if defined(USE_MUSA)
+          model_args.model_type() == "qwen4_moe" ||
+          model_args.model_type() == "qwen4_moe_text" ||
+#endif
           model_args.model_type() == "glm5_next" ||
           model_args.model_type() == "glm5_next_text");
 }

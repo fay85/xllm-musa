@@ -201,6 +201,11 @@ Qwen4QSAImpl::Qwen4QSAImpl(const ModelArgs& args,
                         parallel_args,
                         options,
                         quant_args));
+  is_mtp_draft_ = args.model_type() == "qwen4_moe_mtp";
+  graph_decode_attention_ = register_module(
+      "graph_decode_attention",
+      Attention(
+          num_heads_, head_dim_, scale_, num_kv_heads_, /*sliding_window=*/-1));
   o_proj_ = register_module("o_proj",
                             RowParallelLinear(total_heads * head_dim_,
                                               args.hidden_size(),
@@ -423,6 +428,26 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
              mrope_interleaved_);
   query = flat_query.view({tokens, num_heads_, head_dim_});
   key = flat_key.view({tokens, num_kv_heads_, head_dim_});
+
+  const bool decode =
+      !attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill;
+  // When max_seq_len <= token_budget_ (2048), QSA sparse selection covers every
+  // prior token, so prefill is exact dense causal attention. Use FlashAttention
+  // directly instead of the O(T^2) chunked FP32 PyTorch fallback.
+  const bool dense_prefill_within_budget =
+      attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill &&
+      attn_metadata.max_seq_len > 0 &&
+      attn_metadata.max_seq_len <= token_budget_;
+  if (attn_metadata.is_spec_verify || decode || dense_prefill_within_budget) {
+    query = query.contiguous();
+    key = key.contiguous();
+    value = value.contiguous();
+    // Match the eager continuation's dense causal attention over live K/V.
+    auto [attended, lse] = graph_decode_attention_->forward(
+        attn_metadata, query, key, value, kv_cache);
+    xllm::kernel::musa::mul_sigmoid_gate_inplace(attended, gate);
+    return o_proj_->forward(attended);
+  }
 
   auto index_qk = index_qk_proj_->forward(hidden);
   const int64_t index_q_size = index_heads_ * index_head_dim_;

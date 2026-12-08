@@ -436,13 +436,15 @@ void fa3_decode_scheduler_metadata(const torch::Device& device,
                                  : fa3_metadata_uri(gqa_ratio, batch_size);
   // Use a fixed split count for FP8 decode unless the caller sets a policy.
   // Dynamic splitting on this kernel can corrupt long-context output.
+  static const int64_t gqa8_fixed_splits =
+      util::get_int_env("XLLM_MUSA_FA3_GQA8_DECODE_SPLITS", 1);
   const int64_t metadata_num_splits =
       num_splits > 0
           ? num_splits
           : (fp8_kv ? fp8_decode_fixed_splits()
                     : (gqa_ratio == 6
                            ? fa3_gqa6_num_splits(batch_size, max_seqlen_k)
-                           : int64_t{0}));
+                           : gqa8_fixed_splits));
 
   get_function(uri, uri)(
       static_cast<int64_t>(batch_size),
@@ -545,8 +547,13 @@ void fa3_decode(const torch::Tensor& query,
       fa3_kernel_query(query, k_cache, v_cache, gqa_ratio);
   const std::string uri =
       fp8_kv ? std::string(kFa3Fp8DecodeFwdUriGqa6) : fa3_fwd_uri(gqa_ratio);
+  static const int64_t gqa8_fwd_splits =
+      util::get_int_env("XLLM_MUSA_FA3_GQA8_DECODE_SPLITS", 1);
   const int64_t forward_num_splits =
-      fp8_kv && num_splits == 0 ? fp8_decode_fixed_splits() : num_splits;
+      num_splits > 0
+          ? num_splits
+          : (fp8_kv ? fp8_decode_fixed_splits()
+                    : (gqa_ratio == 8 ? gqa8_fwd_splits : num_splits));
   TvmffiStreamGuard stream_guard(query.device());
 
   auto fwd_result =

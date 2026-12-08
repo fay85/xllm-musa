@@ -2342,6 +2342,20 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
         {ModelConfig::get_instance().capture_hidden_state_layer()});
   }
 
+#if defined(USE_MUSA)
+  if (options_.enable_speculative_decode() && !options_.is_draft_engine() &&
+      is_qwen4_moe_model_type(args.model_type()) &&
+      SpeculativeConfig::is_mtp_algorithm(speculative_algorithm)) {
+    CHECK_EQ(options_.max_seqs_per_batch(), 1)
+        << "Qwen4 MTP currently needs single-sequence PLE state";
+    CHECK_EQ(parallel_args_.world_size(), 1)
+        << "Qwen4 MTP is currently supported on one MUSA GPU";
+    CHECK(!options_.enable_prefix_cache() && !options_.enable_disagg_pd())
+        << "Qwen4 MTP PLE state requires local prefill without prefix reuse";
+    args.layers_to_capture({static_cast<int32_t>(args.n_layers()) - 1});
+  }
+#endif
+
   setup_rl_sleep_weights();
 
   if (options_.is_draft_engine() || is_spec_draft_) {

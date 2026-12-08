@@ -41,16 +41,31 @@ class Qwen4PLEImpl : public torch::nn::Module {
   torch::Tensor forward(const torch::Tensor& streams,
                         const torch::Tensor& input_ids,
                         const std::vector<int32_t>& cu_seqlens,
-                        const torch::Tensor& positions);
+                        const torch::Tensor& positions,
+                        bool is_spec_verify = false);
+
+  void prepare_decode_graph_step(const torch::Tensor& cpu_tokens,
+                                 int64_t position);
+  torch::Tensor forward_decode_graph(const torch::Tensor& streams);
+  void commit_decode_graph_step(const torch::Tensor& cpu_tokens,
+                                int64_t position,
+                                bool is_spec_verify);
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix) const;
 
  private:
+  void advance_history(int64_t position);
+
   torch::Tensor compute_ngram_ids(const torch::Tensor& input_ids,
                                   const std::vector<int32_t>& cu_seqlens,
                                   const torch::Tensor& context) const;
   torch::Tensor embed(const torch::Tensor& ngram_ids) const;
+  torch::Tensor apply_embedding(const torch::Tensor& streams,
+                                const torch::Tensor& embedded,
+                                const std::vector<int32_t>& cu_seqlens,
+                                const torch::Tensor& history,
+                                torch::Tensor* conv_input) const;
   torch::Tensor gate(const torch::Tensor& key,
                      const torch::Tensor& value,
                      const torch::Tensor& streams,
@@ -101,6 +116,15 @@ class Qwen4PLEImpl : public torch::nn::Module {
   // One active sequence. A forward whose first position is 0 starts over.
   torch::Tensor context_tokens_;
   torch::Tensor conv_history_;
+  int64_t pending_position_ = 0;
+  torch::Tensor pending_tokens_;
+  torch::Tensor pending_conv_;
+  // Addresses are fixed across capture and replay. The staging history is
+  // read-only during capture warmup; the live history is committed on replay.
+  torch::Tensor graph_embedding_;
+  torch::Tensor graph_embedding_pinned_;
+  torch::Tensor graph_history_;
+  torch::Tensor graph_conv_input_;
 };
 TORCH_MODULE(Qwen4PLE);
 

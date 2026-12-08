@@ -31,6 +31,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -86,6 +87,14 @@ class CausalLM : public torch::nn::Module {
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_caches,
                               const ModelInputParams& parameters) = 0;
+
+  // Host preparation for decode graph inputs. A returned callback commits
+  // model state only after the graph has been launched for the real step.
+  virtual std::function<void()> prepare_decode_graph_step(
+      const torch::Tensor&,
+      const ModelInputParams&) {
+    return {};
+  }
 
   virtual bool requires_graph_forward_metadata() { return false; }
 
@@ -263,6 +272,15 @@ class CausalLMImpl : public CausalLM {
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& parameters) override {
     return model_->forward(tokens, positions, kv_caches, parameters);
+  }
+
+  std::function<void()> prepare_decode_graph_step(
+      const torch::Tensor& tokens,
+      const ModelInputParams& params) override {
+    if constexpr (detail::has_prepare_decode_graph_step<Model>::value) {
+      return model_->prepare_decode_graph_step(tokens, params);
+    }
+    return {};
   }
 
   bool requires_graph_forward_metadata() override {

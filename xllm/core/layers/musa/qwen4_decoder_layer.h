@@ -43,6 +43,8 @@ class Qwen4DecoderLayerImpl : public Qwen3HybridDecoderLayerModule {
  public:
   Qwen4DecoderLayerImpl(const ModelContext& context, int32_t layer_id);
 
+  Qwen4PLEImpl* ple() { return ple_ ? ple_.get() : nullptr; }
+
   void load_state_dict(const StateDict& state_dict) override;
   void verify_loaded_weights(const std::string& prefix) const override;
   torch::Tensor forward(torch::Tensor& x,

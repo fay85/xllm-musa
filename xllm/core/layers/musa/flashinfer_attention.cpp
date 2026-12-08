@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "framework/model/model_input_params.h"
-
 #include "core/layers/musa/pcp_context.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "kernels/musa/attention_runner.h"

@@ -28,6 +28,9 @@ inline int64_t mtp_hidden_state_width(const ModelArgs& model_args) {
   if (util::is_deepseek_v4_model_type(model_args.model_type())) {
     return model_args.hc_mult() * model_args.hidden_size();
   }
+  if (is_qwen4_moe_model_type(model_args.model_type())) {
+    return model_args.hc_count() * model_args.hidden_size();
+  }
   return model_args.hidden_size();
 }
 

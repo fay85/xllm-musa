@@ -161,7 +161,11 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
   const bool pcp_rows =
       pcp != nullptr && x.size(0) != pcp->row_offsets.back();
   if (ple_) {
-    if (pcp_rows) {
+    if (attn_metadata.enable_cuda_graph &&
+        (input_params.meta.batch_forward_type.is_decode() ||
+         input_params.is_spec_verify)) {
+      x = ple_->forward_decode_graph(x);
+    } else if (pcp_rows) {
       auto full_x = musa_pcp::gather_rows(x, *pcp);
       auto full_positions = pcp_full_token_axis(positions, *pcp);
       const std::vector<int32_t> full_cu = {
@@ -170,7 +174,14 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
           ple_->forward(full_x, qwen4_step_tokens(), full_cu, full_positions);
       x = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
     } else {
-      x = ple_->forward(x, qwen4_step_tokens(), cu, positions);
+      // Packed verify owns one PLE history. Take its live rows directly
+      // instead of interpreting the builder's cumulative host lengths twice.
+      if (input_params.is_spec_verify) {
+        CHECK_EQ(input_params.meta.num_sequences, 1);
+        x = ple_->forward(x, qwen4_step_tokens(), {}, positions, true);
+      } else {
+        x = ple_->forward(x, qwen4_step_tokens(), cu, positions);
+      }
     }
   }
   auto attention = attn_hc_->mix(x);

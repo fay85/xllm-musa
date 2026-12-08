@@ -72,6 +72,10 @@ class AuxHiddenCapture final {
   // Width of the concatenated aux hidden-state tensor the target produces and
   // the draft consumes.
   static int64_t aux_hidden_dim(const ModelArgs& model_args) {
+    if (is_qwen4_moe_model_type(model_args.model_type())) {
+      return num_aux_layers(model_args) * model_args.hc_count() *
+             model_args.hidden_size();
+    }
     return num_aux_layers(model_args) * model_args.hidden_size();
   }
 

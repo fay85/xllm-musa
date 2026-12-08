@@ -409,33 +409,53 @@ torch::Tensor matmul(torch::Tensor a,
                      torch::Tensor b,
                      std::optional<torch::Tensor> bias,
                      std::optional<torch::Tensor> output_buf) {
-  if (output_buf.has_value() && output_buf->defined() && a.dim() == 2 &&
-      b.dim() == 2) {
-    auto& out = *output_buf;
-    const int64_t output_features = b.size(0);
-    const bool has_bias = bias.has_value() && bias->defined();
-    const bool use_decode_gemv =
-        a.size(0) == 1 && a.scalar_type() == torch::kBFloat16 &&
-        b.scalar_type() == torch::kBFloat16 && a.size(1) == 2048 &&
-        (output_features == 64 || output_features == 256) && !has_bias &&
-        a.is_contiguous() && b.is_contiguous() && out.is_contiguous();
-    if (use_decode_gemv) {
-      auto out_flat = out.view({output_features});
-      auto input_flat = a.view({a.size(1)});
-      at::mv_out(out_flat, b, input_flat);
+  const bool has_bias = bias.has_value() && bias->defined();
+  if (a.dim() == 2 && b.dim() == 2) {
+    const bool use_out_buf = output_buf.has_value() && output_buf->defined();
+    if (!has_bias && a.scalar_type() == torch::kBFloat16 &&
+        b.scalar_type() == torch::kBFloat16 && a.size(0) >= 1 &&
+        a.size(0) <= 8 && b.size(0) >= 1 && b.size(0) <= 256) {
+      torch::Tensor out =
+          use_out_buf ? *output_buf
+                      : torch::empty({a.size(0), b.size(0)}, a.options());
+      if (skinny_bf16_gemm_supported(a, b, out)) {
+        skinny_bf16_gemm(a, b, out);
+        return out;
+      }
+    }
+    // On MUSA, BF16 M=1 dispatches to GEMV while M>=2 dispatches to GEMM,
+    // causing 1-ULP rounding drift between K=0 decode (M=1) and K>0 verify
+    // (M=K+1). Pad M=1 to M=2 so single-row decode uses the identical GEMM
+    // reduction path as multi-row verify.
+    if (a.size(0) == 1 && a.scalar_type() == torch::kBFloat16 &&
+        b.scalar_type() == torch::kBFloat16) {
+      auto a_pad = torch::empty({2, a.size(1)}, a.options());
+      a_pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/1).copy_(a);
+      a_pad.narrow(/*dim=*/0, /*start=*/1, /*length=*/1).zero_();
+      auto out_pad = torch::empty({2, b.size(0)}, a.options());
+      auto bt = b.t();
+      if (has_bias) {
+        torch::addmm_out(out_pad, *bias, a_pad, bt);
+      } else {
+        torch::mm_out(out_pad, a_pad, bt);
+      }
+      auto row0 = out_pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/1);
+      if (use_out_buf) {
+        output_buf->copy_(row0);
+        return *output_buf;
+      }
+      return row0;
+    }
+    if (use_out_buf) {
+      auto& out = *output_buf;
+      auto bt = b.t();
+      if (has_bias) {
+        torch::addmm_out(out, *bias, a, bt);
+      } else {
+        torch::mm_out(out, a, bt);
+      }
       return out;
     }
-    if (!has_bias && skinny_bf16_gemm_supported(a, b, out)) {
-      skinny_bf16_gemm(a, b, out);
-      return out;
-    }
-    auto bt = b.t();
-    if (bias.has_value() && bias->defined()) {
-      torch::addmm_out(out, *bias, a, bt);
-    } else {
-      torch::mm_out(out, a, bt);
-    }
-    return out;
   }
   namespace F = torch::nn::functional;
   return F::linear(a, b, bias.value_or(torch::Tensor()));

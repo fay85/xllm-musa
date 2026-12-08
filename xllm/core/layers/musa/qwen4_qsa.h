@@ -27,6 +27,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
+#include "layers/common/attention.h"
 #include "layers/common/linear.h"
 #include "layers/common/partial_rotary_embedding.h"
 #include "layers/common/qwen3_next_rms_norm.h"
@@ -88,6 +89,7 @@ class Qwen4QSAImpl : public torch::nn::Module {
   std::vector<int64_t> mrope_section_;
   bool mrope_interleaved_ = false;
 
+  Attention graph_decode_attention_{nullptr};
   QKVParallelLinear qkv_proj_{nullptr};
   RowParallelLinear o_proj_{nullptr};
   Qwen3NextRMSNorm q_norm_{nullptr};
@@ -98,6 +100,7 @@ class Qwen4QSAImpl : public torch::nn::Module {
   PartialRotaryEmbedding rotary_emb_{nullptr};
   PartialRotaryEmbedding index_rotary_emb_{nullptr};
   // Post-RoPE K/V for the one active sequence. Reset when position 0 arrives.
+  bool is_mtp_draft_ = false;
   torch::Tensor cached_k_;
   torch::Tensor cached_v_;
 };

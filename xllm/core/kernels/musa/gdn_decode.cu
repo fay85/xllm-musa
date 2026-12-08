@@ -969,6 +969,62 @@ torch::Tensor mate_gated_delta_rule_decode(
     return output;
   }
 
+  // For Qwen4 (hq=16, hv=32, BF16, B=1), route single-step decode through the
+  // same MATE MTP checkpoint kernel (t=2) as packed verify (t=4) so L2-norm
+  // (rsqrt vs exp2/log2) and softplus (log vs log2) match bit-for-bit.
+  // Slot 0 in xLLM linear state cache is reserved as the pad slot (or when
+  // state_indices[0] == 0, slot 1 is unused for B=1), used here as the dummy
+  // second checkpoint target.
+  if (batch_size == 1 && num_k_heads == 16 && num_v_heads == 32 &&
+      query.scalar_type() == torch::kBFloat16 && state_f32.size(0) >= 2 &&
+      mate_gdn_mtp_checkpoint_module_available(
+          num_k_heads, num_v_heads, query.scalar_type(), /*seq_len=*/2)) {
+    auto q2 = torch::zeros({1, 2, num_k_heads, head_k_dim}, query.options());
+    auto k2 = torch::zeros({1, 2, num_k_heads, head_k_dim}, key.options());
+    auto v2 = torch::zeros({1, 2, num_v_heads, head_v_dim}, value.options());
+    auto a2 = torch::zeros({1, 2, num_v_heads}, a.options());
+    auto b2 = torch::zeros({1, 2, num_v_heads}, b.options());
+    q2.select(1, 0).copy_(query);
+    k2.select(1, 0).copy_(key);
+    v2.select(1, 0).copy_(value);
+    a2.select(1, 0).copy_(a);
+    b2.select(1, 0).copy_(b);
+    auto out2 = torch::empty({1, 2, num_v_heads, head_v_dim}, output.options());
+    auto dummy_slot = torch::where(
+        state_indices.eq(0),
+        torch::ones_like(state_indices),
+        torch::zeros_like(state_indices));
+    auto ckpt_indices =
+        torch::stack({state_indices, dummy_slot}, /*dim=*/1).contiguous();
+    const std::string mtp_uri = "mate_gdn_mtp_checkpoint_hq16_hv32_bf16_t2";
+    auto mtp_run = get_function(mtp_uri, "main");
+    {
+      TvmffiStreamGuard stream_guard(query.device());
+      mtp_run(to_ffi_tensor(q2),
+              to_ffi_tensor(k2),
+              to_ffi_tensor(v2),
+              to_ffi_tensor(a_log_f32),
+              to_ffi_tensor(a2),
+              to_ffi_tensor(dt_bias_f32),
+              to_ffi_tensor(b2),
+              static_cast<float>(params.scale),
+              to_ffi_tensor(state_f32),
+              to_ffi_tensor(state_indices),
+              to_ffi_tensor(ckpt_indices),
+              to_ffi_tensor(out2));
+    }
+    output.copy_(out2.select(1, 0));
+    if (state_f32.data_ptr() != params.state.data_ptr()) {
+      auto updated_state =
+          state_f32.index_select(/*dim=*/0, state_indices.to(torch::kLong));
+      params.state.index_copy_(
+          /*dim=*/0,
+          state_indices.to(torch::kLong),
+          updated_state.to(params.state.scalar_type()));
+    }
+    return output;
+  }
+
   const std::string direct_uri = get_mate_gdn_decode_tvmffi_uri(
       num_k_heads, num_v_heads, query.scalar_type(), batch_size);
   const bool use_direct_tvmffi = mate_gdn_decode_module_available(direct_uri);
@@ -2929,7 +2985,7 @@ __device__ __forceinline__ void conv1d_mtp_verify_superstate_channel(
     }
     acc += xv * w[kWidth - 1];
     if (args.silu_activation) {
-      acc = acc / (1.0f + expf(-acc));
+      acc = silu_f32(acc);
     }
     out_row[t * args.o_ts] = from_f32<scalar_t>(acc);
 #pragma unroll

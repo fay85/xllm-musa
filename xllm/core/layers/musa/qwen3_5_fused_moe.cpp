@@ -119,10 +119,31 @@ bool use_aligned_ragged_fp8_moe_prefill(int64_t num_tokens) {
   return enabled && num_tokens <= max_tokens;
 }
 
+bool use_fp8_moe_gemv_decode(int64_t num_tokens,
+                             bool is_decode,
+                             int64_t topk,
+                             int64_t hidden_size,
+                             int64_t intermediate_size,
+                             bool default_enabled) {
+  const bool enabled =
+      util::get_bool_env("XLLM_MUSA_FP8_MOE_GEMV_DECODE", default_enabled);
+  static const int64_t max_tokens = std::clamp(
+      util::get_int_env("XLLM_MUSA_FP8_MOE_GEMV_DECODE_MAX_TOKENS",
+                        kMaxFusedMoeAotDecodeTokens),
+      int64_t{1}, int64_t{16});
+  return enabled && is_decode && num_tokens >= 1 && num_tokens <= max_tokens &&
+         topk >= 1 && topk <= 8 && (hidden_size % 128 == 0) &&
+         (intermediate_size % 128 == 0);
+}
+
 bool use_ragged_moe_decode(int64_t num_tokens, bool is_decode) {
   static const bool enabled =
       util::get_bool_env("XLLM_MUSA_RAGGED_MOE_DECODE", false);
-  return enabled && is_decode && num_tokens <= kMaxRaggedDecodeTokens;
+  static const int64_t max_tokens = std::clamp(
+      util::get_int_env("XLLM_MUSA_RAGGED_MOE_DECODE_MAX_TOKENS",
+                        kMaxFusedMoeAotDecodeTokens),
+      int64_t{1}, kMaxCompactPrefillTokens);
+  return enabled && is_decode && num_tokens <= max_tokens;
 }
 
 bool use_ragged_bf16_moe(int64_t num_tokens, bool is_decode) {
@@ -137,9 +158,11 @@ bool use_bf16_moe_decode_token_loop(int64_t num_tokens, bool is_decode) {
   return enabled && is_decode && num_tokens > 1;
 }
 
-bool use_fused_moe_aot(int64_t num_tokens, bool is_decode) {
-  static const bool enabled =
-      util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", true);
+bool use_fused_moe_aot(int64_t num_tokens,
+                       bool is_decode,
+                       bool default_enabled = true) {
+  const bool enabled =
+      util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", default_enabled);
   if (!enabled || !is_decode) {
     return false;
   }
@@ -250,6 +273,9 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(const ModelArgs& model_args,
       hidden_size_(model_args.hidden_size()),
       intermediate_size_(model_args.moe_intermediate_size()),
       use_fp8_(quant_args.quant_method() == kQuantMethodFp8),
+      is_qwen4_moe_(model_args.model_type() == "qwen4_moe" ||
+                    model_args.model_type() == "qwen4_moe_text" ||
+                    model_args.model_type() == "qwen4_moe_mtp"),
       use_contiguous_bf16_moe_(
           !use_fp8_ &&
           util::get_bool_env("XLLM_MUSA_CONTIGUOUS_BF16_MOE", true)),
@@ -333,7 +359,7 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(const ModelArgs& model_args,
                                         options_.dtype(torch::kFloat32)),
                            false);
 
-    if (util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", true) &&
+    if (util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", !is_qwen4_moe_) &&
         xllm::kernel::musa::fused_moe_aot_available(
             /*num_tokens=*/1)) {
       xllm::kernel::musa::prepare_fused_moe_aot(w13_.device());
@@ -483,7 +509,7 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
         hidden_states, w13_, w2_, topk_weights, topk_ids);
   }
 
-  if (use_fp8_ && use_fused_moe_aot(num_tokens, is_decode)) {
+  if (use_fp8_ && use_fused_moe_aot(num_tokens, is_decode, !is_qwen4_moe_)) {
     return xllm::kernel::musa::fused_moe_aot_fp8(hidden_states,
                                                  w13_,
                                                  w13_scale_inv_,
@@ -491,6 +517,35 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
                                                  w2_scale_inv_,
                                                  topk_weights,
                                                  topk_ids);
+  }
+
+  if (use_fp8_ &&
+      use_fp8_moe_gemv_decode(num_tokens,
+                              is_decode,
+                              topk_,
+                              hidden_size_,
+                              intermediate_size_,
+                              is_qwen4_moe_)) {
+    auto input_contig = hidden_states.contiguous();
+    auto ids_contig = topk_ids.contiguous();
+    auto weights_contig = topk_weights.contiguous();
+    auto activated = torch::empty({num_tokens * topk_, intermediate_size_},
+                                  input_contig.options());
+    auto routed_out = torch::empty({num_tokens * topk_, hidden_size_},
+                                   input_contig.options());
+    auto output = torch::empty_like(input_contig);
+    return xllm::kernel::musa::deepseek_v4_fp8_moe_gemv_decode(
+        input_contig,
+        ids_contig,
+        weights_contig,
+        w13_,
+        w13_scale_inv_,
+        w2_,
+        w2_scale_inv_,
+        activated,
+        routed_out,
+        output,
+        /*swiglu_limit=*/0.0);
   }
 
   if (use_fp8_ && use_contiguous_fp8_moe_ &&

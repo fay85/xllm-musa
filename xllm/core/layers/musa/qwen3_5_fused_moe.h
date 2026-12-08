@@ -62,6 +62,7 @@ class Qwen3_5FusedMoEImpl final : public torch::nn::Module {
   int64_t hidden_size_ = 0;
   int64_t intermediate_size_ = 0;
   bool use_fp8_ = false;
+  bool is_qwen4_moe_ = false;
   bool use_contiguous_bf16_moe_ = false;
   bool use_contiguous_fp8_moe_ = false;
 

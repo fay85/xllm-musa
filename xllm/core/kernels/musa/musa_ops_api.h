@@ -918,6 +918,51 @@ void block_copy(torch::Tensor key_cache_ptrs,
                 torch::Tensor cum_sum,
                 int64_t numel_per_block,
                 torch::ScalarType cache_dtype);
+
+torch::Tensor qwen4_hc_grouped_gemma_rms_norm(const torch::Tensor& streams,
+                                              const torch::Tensor& weight,
+                                              double eps,
+                                              int64_t hc_count);
+
+torch::Tensor qwen4_hc_silu_scale(const torch::Tensor& hidden,
+                                  int64_t hc_count);
+
+torch::Tensor qwen4_hc_gate_mix(const torch::Tensor& normed,
+                                const torch::Tensor& gate,
+                                int64_t hc_count);
+
+torch::Tensor qwen4_hc_combine(const torch::Tensor& streams,
+                               const torch::Tensor& block_output,
+                               const torch::Tensor& injection,
+                               int64_t hc_count);
+
+std::pair<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(
+    const torch::Tensor& streams,
+    const torch::Tensor& block_output,
+    const torch::Tensor& injection,
+    const torch::Tensor& norm_weight,
+    double eps,
+    int64_t hc_count);
+
+bool qwen4_hc_up_gate_mix_supported(const torch::Tensor& lowrank,
+                                    const torch::Tensor& up_weight,
+                                    const torch::Tensor& normed,
+                                    int64_t hc_count);
+
+torch::Tensor qwen4_hc_up_gate_mix(const torch::Tensor& lowrank,
+                                   const torch::Tensor& up_weight,
+                                   const torch::Tensor& normed,
+                                   int64_t hc_count);
+
+bool qwen4_hc_down_silu_inject_supported(const torch::Tensor& normed,
+                                         const torch::Tensor& down_weight,
+                                         const torch::Tensor& inject_weight);
+
+std::pair<torch::Tensor, torch::Tensor> qwen4_hc_down_silu_inject(
+    const torch::Tensor& normed,
+    const torch::Tensor& down_weight,
+    const torch::Tensor& inject_weight,
+    int64_t hc_count);
 }  // namespace xllm::kernel::musa
 
 // Shared CUDA-source helpers compiled into the MUSA kernel library via

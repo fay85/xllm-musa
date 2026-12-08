@@ -60,7 +60,9 @@ TargetSpecVerifyMode classify_target_spec_verify_mode(
        model_type == "deepseek_v4_dspark")) {
     return TargetSpecVerifyMode::EXPANDED_VERIFY;
   }
-  if (model_type == "mimo") {
+  if (model_type == "mimo" ||
+      (!is_python_model &&
+       (model_type == "qwen4_moe" || model_type == "qwen4_moe_text"))) {
     return TargetSpecVerifyMode::CAUSAL_CHUNKED_PREFILL;
   }
   return TargetSpecVerifyMode::GENERIC;
@@ -68,6 +70,7 @@ TargetSpecVerifyMode classify_target_spec_verify_mode(
 
 bool requires_uniform_spec_verify(std::string_view model_type) {
   return is_qwen3_5_target_model_type(model_type) ||
+         model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
          is_glm5_next_target_model_type(model_type) ||
          model_type == "glm5_next_text";
 }

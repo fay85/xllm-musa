@@ -14,11 +14,13 @@ limitations under the License.
 ==============================================================================*/
 
 #include "layers/musa/qwen4_ple.h"
+#include "kernels/musa/musa_ops_api.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace xllm {
 namespace layer {
@@ -395,10 +397,26 @@ void Qwen4PLEImpl::remember_conv(const torch::Tensor& conv_input) {
   conv_history_ = torch::cat({pad, joined}, /*dim=*/0);
 }
 
+void Qwen4PLEImpl::advance_history(int64_t position) {
+  if (position == 0) {
+    context_tokens_ = torch::Tensor();
+    conv_history_ = torch::Tensor();
+  } else if (pending_tokens_.defined()) {
+    const int64_t accepted = position - pending_position_;
+    CHECK_GT(accepted, 0);
+    CHECK_LE(accepted, pending_tokens_.size(0));
+    remember_context(pending_tokens_.slice(0, 0, accepted));
+    remember_conv(pending_conv_.slice(0, 0, accepted));
+  }
+  pending_tokens_ = torch::Tensor();
+  pending_conv_ = torch::Tensor();
+}
+
 torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
                                     const torch::Tensor& input_ids,
                                     const std::vector<int32_t>& cu_seqlens,
-                                    const torch::Tensor& positions) {
+                                    const torch::Tensor& positions,
+                                    bool is_spec_verify) {
   CHECK_EQ(input_ids.numel(), streams.size(0))
       << "Qwen4 PLE token rows must match the hyper-connection rows";
   std::vector<int32_t> bounds = cu_seqlens;
@@ -408,12 +426,11 @@ torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
   const bool one_sequence = bounds.size() == 2 && bounds[1] > bounds[0];
   int64_t first_position = 0;
   if (positions.defined() && positions.numel() > 0) {
-    first_position = positions.dim() == 1 ? positions.flatten()[0].item<int64_t>()
-                                          : positions.flatten()[0].item<int64_t>();
+    first_position = positions.flatten()[0].item<int64_t>();
   }
-  if (one_sequence && first_position == 0) {
-    context_tokens_ = torch::Tensor();
-    conv_history_ = torch::Tensor();
+  CHECK(!is_spec_verify || one_sequence);
+  if (one_sequence) {
+    advance_history(first_position);
   }
   const bool continue_sequence =
       one_sequence && first_position > 0 && context_tokens_.defined();
@@ -421,19 +438,151 @@ torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
       input_ids,
       cu_seqlens,
       continue_sequence ? context_tokens_ : torch::Tensor());
-  auto embedded = embed(ngram_ids).to(streams.device()).to(streams.scalar_type());
-  auto projected = torch::nn::functional::linear(embedded, kv_weight_);
-  auto key = projected.slice(-1, 0, hc_count_ * hidden_size_);
-  auto value = projected.slice(-1, hc_count_ * hidden_size_);
+  auto embedded = embed(ngram_ids).to(streams.options());
   torch::Tensor conv_input;
-  auto gated = gate(key, value, streams, &conv_input);
-  auto history = continue_sequence ? conv_history_ : torch::Tensor();
-  auto output = short_conv(conv_input, gated, streams, cu_seqlens, history);
-  if (one_sequence) {
+  auto output =
+      apply_embedding(streams,
+                      embedded,
+                      cu_seqlens,
+                      continue_sequence ? conv_history_ : torch::Tensor(),
+                      &conv_input);
+  if (is_spec_verify) {
+    // Only the next live position determines which verify rows enter history.
+    pending_position_ = first_position;
+    pending_tokens_ =
+        input_ids.to(torch::kCPU, /*non_blocking=*/false, /*copy=*/true);
+    pending_conv_ = conv_input.detach();
+  } else if (one_sequence) {
     remember_context(input_ids);
     remember_conv(conv_input.detach());
   }
   return output;
+}
+
+torch::Tensor Qwen4PLEImpl::apply_embedding(
+    const torch::Tensor& streams,
+    const torch::Tensor& embedded,
+    const std::vector<int32_t>& cu_seqlens,
+    const torch::Tensor& history,
+    torch::Tensor* conv_input) const {
+  auto projected = xllm::kernel::musa::matmul(embedded, kv_weight_, std::nullopt);
+  auto key = projected.slice(-1, 0, hc_count_ * hidden_size_);
+  auto value = projected.slice(-1, hc_count_ * hidden_size_);
+  auto gated = gate(key, value, streams, conv_input);
+  return short_conv(*conv_input, gated, streams, cu_seqlens, history);
+}
+
+void Qwen4PLEImpl::prepare_decode_graph_step(const torch::Tensor& cpu_tokens,
+                                             int64_t position) {
+  advance_history(position);
+  const int64_t rows = cpu_tokens.numel();
+  if (!graph_embedding_.defined()) {
+    graph_embedding_ = torch::empty({rows, embed_dim_}, kv_weight_.options());
+    graph_embedding_pinned_ = torch::empty(
+        {rows, embed_dim_},
+        torch::TensorOptions()
+            .dtype(kv_weight_.scalar_type())
+            .device(torch::kCPU)
+            .pinned_memory(true));
+    graph_history_ = torch::empty({state_len_, hc_count_ * hidden_size_},
+                                  kv_weight_.options());
+    graph_conv_input_ =
+        torch::empty({rows, hc_count_ * hidden_size_}, kv_weight_.options());
+  }
+  CHECK_EQ(graph_embedding_.size(0), rows);
+
+  // Fast scalar CPU ngram hash + direct memcpy into pinned buffer
+  // (avoids ~25 PyTorch tensor allocations/ops per decode round).
+  auto tok_i64 = cpu_tokens.reshape({-1}).to(torch::kLong).contiguous();
+  const int64_t* tok_ptr = tok_i64.data_ptr<int64_t>();
+  const int64_t ctx_len = ngram_size_ - 1;
+  std::vector<int64_t> seq(static_cast<size_t>(ctx_len + rows), eos_token_id_);
+  if (context_tokens_.defined()) {
+    auto ctx_i64 = context_tokens_.reshape({-1}).to(torch::kLong).contiguous();
+    const int64_t* ctx_ptr = ctx_i64.data_ptr<int64_t>();
+    const int64_t copy_n = std::min(ctx_len, ctx_i64.numel());
+    for (int64_t i = 0; i < copy_n; ++i) {
+      seq[static_cast<size_t>(ctx_len - copy_n + i)] = ctx_ptr[i];
+    }
+  }
+  for (int64_t i = 0; i < rows; ++i) {
+    seq[static_cast<size_t>(ctx_len + i)] = tok_ptr[i];
+  }
+  const int64_t total_len = ctx_len + rows;
+  std::vector<int64_t> pos_in_seg(static_cast<size_t>(total_len), 0);
+  int64_t last_eos = -1;
+  for (int64_t i = 0; i < total_len; ++i) {
+    pos_in_seg[static_cast<size_t>(i)] = i - last_eos - 1;
+    if (seq[static_cast<size_t>(i)] == eos_token_id_) {
+      last_eos = i;
+    }
+  }
+  const int64_t* mult = multipliers_.data_ptr<int64_t>();
+  const int64_t* sizes = vocab_sizes_.data_ptr<int64_t>();
+  const int64_t* offsets = vocab_offsets_.data_ptr<int64_t>();
+  const size_t elem_bytes = static_cast<size_t>(embedding_.element_size());
+  const size_t head_bytes = static_cast<size_t>(head_dim_) * elem_bytes;
+  const uint8_t* emb_base = static_cast<const uint8_t*>(embedding_.data_ptr());
+  uint8_t* dst_base = static_cast<uint8_t*>(graph_embedding_pinned_.data_ptr());
+
+  for (int64_t r = 0; r < rows; ++r) {
+    const int64_t p = ctx_len + r;
+    const int64_t seg_pos = pos_in_seg[static_cast<size_t>(p)];
+    int64_t shifted[8];
+    for (int32_t s = 0; s < ngram_size_; ++s) {
+      shifted[s] = (p >= s && seg_pos >= s) ? seq[static_cast<size_t>(p - s)]
+                                            : eos_token_id_;
+    }
+    int32_t col = 0;
+    for (int32_t ng = 2; ng <= ngram_size_; ++ng) {
+      int64_t mixed = shifted[0] * mult[0];
+      for (int32_t k = 1; k < ng; ++k) {
+        mixed ^= (shifted[k] * mult[k]);
+      }
+      const int32_t start = (ng - 2) * heads_per_ngram_;
+      for (int32_t h = 0; h < heads_per_ngram_; ++h, ++col) {
+        const int64_t sz = sizes[start + h];
+        int64_t rem = mixed % sz;
+        if (rem < 0) {
+          rem += sz;
+        }
+        const int64_t row_id = rem + offsets[start + h];
+        std::memcpy(dst_base + (static_cast<size_t>(r) * ngram_heads_ + col) *
+                                   head_bytes,
+                    emb_base + static_cast<size_t>(row_id) * head_bytes,
+                    head_bytes);
+      }
+    }
+  }
+  graph_embedding_.copy_(graph_embedding_pinned_, /*non_blocking=*/true);
+  if (conv_history_.defined()) {
+    graph_history_.copy_(conv_history_, /*non_blocking=*/true);
+  } else {
+    graph_history_.zero_();
+  }
+}
+
+torch::Tensor Qwen4PLEImpl::forward_decode_graph(const torch::Tensor& streams) {
+  CHECK(graph_embedding_.defined());
+  CHECK_EQ(streams.size(0), graph_embedding_.size(0));
+  torch::Tensor conv_input;
+  auto output = apply_embedding(
+      streams, graph_embedding_, {}, graph_history_, &conv_input);
+  graph_conv_input_.copy_(conv_input);
+  return output;
+}
+
+void Qwen4PLEImpl::commit_decode_graph_step(const torch::Tensor& cpu_tokens,
+                                            int64_t position,
+                                            bool is_spec_verify) {
+  if (is_spec_verify) {
+    pending_position_ = position;
+    pending_tokens_ = cpu_tokens;
+    pending_conv_ = graph_conv_input_;
+  } else {
+    remember_context(cpu_tokens);
+    remember_conv(graph_conv_input_);
+  }
 }
 
 void Qwen4PLEImpl::load_state_dict(const StateDict& state_dict) {

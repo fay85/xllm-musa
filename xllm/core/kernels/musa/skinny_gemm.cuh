@@ -26,7 +26,7 @@ constexpr int32_t kThreads = 256;
 constexpr int32_t kWarps = kThreads / kWarpThreads;
 constexpr int32_t kBf16PerVector = 8;
 constexpr int32_t kMaxRows = 8;
-constexpr int32_t kMaxVectorsPerThread = 3;
+constexpr int32_t kMaxVectorsPerThread = 4;
 
 __device__ __forceinline__ void unpack_bf16x8(const uint4& raw, float* out) {
   const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};

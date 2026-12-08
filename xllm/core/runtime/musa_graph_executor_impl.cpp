@@ -853,6 +853,14 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
                                 torch::dtype(dtype).device(device));
 
   if (should_capture_graph_aux_hidden_states(args_, options_) &&
+      is_qwen4_moe_model_type(args_.model_type())) {
+    const int64_t rows =
+        std::max<int64_t>(2, options_.num_speculative_tokens() + 1);
+    aux_hidden_states_ =
+        torch::zeros({rows, args_.hc_count() * args_.hidden_size()},
+                     torch::dtype(dtype).device(device));
+  }
+  if (should_capture_graph_aux_hidden_states(args_, options_) &&
       args_.model_type() == "deepseek_v4" && args_.hc_mult() > 1) {
     // MTP consumes pre-HC lanes; DSpark consumes selected layer outputs.
     // Allocate the matching auxiliary width before capture. Allocate the
@@ -2817,6 +2825,11 @@ bool MusaGraph::capture(CausalLM* model,
         persistent_param_.persistent_positions(padded_num_tokens_),
         graph_params_opt.value());
 
+    if (!is_piecewise_ &&
+        (params.meta.batch_forward_type.is_decode() || params.is_spec_verify)) {
+      (void)model->prepare_decode_graph_step(tokens, params);
+    }
+
     torch::Tensor& capture_fa3_scheduler_metadata =
         graph_params_opt.value()
             .attn_metadata->fa3_metadata.fa3_scheduler_metadata;
@@ -3238,6 +3251,11 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
         persistent_param_.persistent_positions(padded_num_tokens_),
         replay_params_opt.value());
 
+    auto commit_decode_step =
+        (params.meta.batch_forward_type.is_decode() || is_spec_verify_graph_)
+            ? model_->prepare_decode_graph_step(tokens, params)
+            : std::function<void()>{};
+
     // persistent_param_.update() and model-private DSA metadata preparation
     // run on the caller stream, while the captured graph replays on the
     // dedicated capture stream.  A host-side synchronize of the caller is
@@ -3339,6 +3357,10 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
                 << " replay_ms=" << replay_ms;
     } else {
       graph_.replay();
+    }
+
+    if (commit_decode_step) {
+      commit_decode_step();
     }
 
     // Optional completion barrier for cross-request isolation diagnostics.
@@ -3680,7 +3702,8 @@ ModelInputParams MusaGraphExecutorImpl::maybe_precompute_embedding_for_graph(
   // and fed through the persistent MTP token-embedding buffer.
   const bool is_qwen35_mtp = args_.model_type() == "qwen3_5_mtp" ||
                              args_.model_type() == "qwen3_5_moe_mtp";
-  if (is_qwen35_mtp && params.embedding.input_embedding.defined() &&
+  if ((is_qwen35_mtp || args_.model_type() == "qwen4_moe_mtp") &&
+      params.embedding.input_embedding.defined() &&
       !params.embedding.mtp_token_embedding.defined()) {
     const int64_t vocab = embed_layer->weight().size(0);
     // Placeholder (-1) rows are padding/rejected slots; clamp without a host
@@ -3849,6 +3872,17 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   torch::NoGradGuard no_grad;
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
   const bool is_decode = params.meta.batch_forward_type.is_decode();
+
+  if (is_qwen4_moe_model_type(args_.model_type()) && is_decode &&
+      (params.is_spec_verify || tokens.size(0) != 1 ||
+       params.meta.num_sequences != 1)) {
+    // The current Qwen4 PLE history is owned by one active sequence.
+    ModelInputParams eager_params = params;
+    eager_params.enable_graph = false;
+    eager_params.attn_metadata.reset();
+    COUNTER_INC(num_model_execution_total_eager);
+    return model_->forward(tokens, positions, kv_caches, eager_params);
+  }
 
   // Diagnostic correctness mode: a captured DeepSeek graph owns model-private
   // graph metadata/state carriers. Re-capturing at each new prefill isolates
@@ -4133,9 +4167,14 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
         s_failed_spec_verify_keys;
     const auto fail_key =
         std::make_pair(reinterpret_cast<uintptr_t>(this), key);
+    const ModelInputParams graph_params =
+        is_qwen4_moe_model_type(args_.model_type())
+            ? maybe_precompute_embedding_for_graph(tokens, params)
+            : params;
     auto it = spec_verify_graphs_.find(key);
     if (it != spec_verify_graphs_.end()) {
-      auto result = it->second->replay(tokens, positions, kv_caches, params);
+      auto result =
+          it->second->replay(tokens, positions, kv_caches, graph_params);
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
     if (s_failed_spec_verify_keys.contains(fail_key)) {
@@ -4162,7 +4201,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
                           options_,
                           tokens,
                           positions,
-                          params,
+                          graph_params,
                           kv_caches,
                           n_tokens,
                           mem_pool,
@@ -4184,7 +4223,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
       log_graph_memory_after_capture();
       auto& stored = spec_verify_graphs_[key];
       stored = std::move(graph);
-      auto result = stored->replay(tokens, positions, kv_caches, params);
+      auto result = stored->replay(tokens, positions, kv_caches, graph_params);
       return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
     }
     graph.reset();
@@ -4522,6 +4561,10 @@ bool MusaGraphExecutorImpl::use_prefill_piecewise_graph(
     bool has_interior_checkpoints,
     int64_t bucket_capture_min_hits,
     std::size_t& required_free_bytes) {
+  // Qwen4's host PLE lookup is staged only for single-token decode.
+  if (is_qwen4_moe_model_type(args_.model_type())) {
+    return false;
+  }
   const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
   if (!execution_config.enable_graph() ||
       !execution_config.enable_prefill_piecewise_graph()) {
