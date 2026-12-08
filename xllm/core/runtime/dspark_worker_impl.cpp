@@ -395,6 +395,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
           return e != nullptr && e[0] == '1';
         }();
+        static const int32_t w10e_t2l_min_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 1;
+        }();
         static const int32_t w10e_t2l_max_b = []() {
           const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 16;
@@ -517,7 +521,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
                   : ((target_k == 9 && w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w)
                          ? 9
                          : ((target_k == 7 &&
-                             ((w10e_t2l_en && bsz_s <= w10e_t2l_max_b) ||
+                             ((w10e_t2l_en && bsz_s >= w10e_t2l_min_b && bsz_s <= w10e_t2l_max_b) ||
                               (w10d_lin_q7_max_b_w > 0 && bsz_s <= w10d_lin_q7_max_b_w) ||
                               (w10c_1pass_hyb_max_b_w > 0 && bsz_s <= w10c_1pass_hyb_max_b_w)))
                                 ? 7
@@ -583,7 +587,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             }
             kernel::musa::v13_w8r_assemble_tree_step(
                 orig, suf_dev, mode_dev, out_draft, validate_input.positions,
-                target_k, w10e_t2l_en ? w10e_always_t2l : w8r_always_tree_q6);
+                target_k, (w10e_t2l_en && bsz_s >= w10e_t2l_min_b && bsz_s <= w10e_t2l_max_b) ? w10e_always_t2l : w8r_always_tree_q6);
             draft_block.proposal = DraftProposal(std::move(out_draft));
             last_step_tree_2b_active_ = true;
             if (target_k > k_spec_s) ++suf_stat_dyn_k_steps_;
@@ -740,6 +744,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
           return e != nullptr && e[0] == '1';
         }();
+        static const int32_t w10e_t2l_min_b_fb = []() {
+          const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MIN_B");
+          return (e && e[0]) ? std::atoi(e) : 1;
+        }();
         static const int32_t w10e_t2l_max_b_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 16;
@@ -780,7 +788,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
                 : ((target_k == 9 && w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb)
                        ? 9
                        : ((target_k == 7 &&
-                           ((w10e_t2l_en_fb && bsz_s <= w10e_t2l_max_b_fb) ||
+                           ((w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb) ||
                             (w10d_lin_q7_max_b_fb > 0 && bsz_s <= w10d_lin_q7_max_b_fb) ||
                             (w10c_1pass_hyb_max_b_fb > 0 && bsz_s <= w10c_1pass_hyb_max_b_fb)))
                               ? 7
@@ -803,7 +811,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           kernel::musa::v13_w8r_assemble_tree_step(
               orig, torch::Tensor{}, torch::Tensor{}, out_draft,
               validate_input.positions, target_k,
-              w10e_t2l_en_fb ? w10e_always_t2l_fb : w8r_always_tree_q6_fb);
+              (w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb) ? w10e_always_t2l_fb : w8r_always_tree_q6_fb);
           draft_block.proposal = DraftProposal(std::move(out_draft));
           last_step_tree_2b_active_ = true;
         } else if (draft_block.proposal.token_ids().defined() &&

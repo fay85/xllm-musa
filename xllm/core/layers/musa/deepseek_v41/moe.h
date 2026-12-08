@@ -1674,7 +1674,7 @@ class DeepseekV41Moe final {
         torch::Tensor rsc = rs_in.contiguous();
         // W6S-5: Configurable prefill IPC RS cap (default 2MB; up to 8MB with 16MB IPC buffer -> covers toks<=780!)
         static const int64_t prefill_ipc_rs_max_bytes =
-            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_RS_MAX_BYTES", 2 * 1024 * 1024);
+            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_MOE_RS_MAX_BYTES", 2 * 1024 * 1024);
         if (ipc_tiny_prefill && static_cast<int64_t>(rsc.nbytes()) <= prefill_ipc_rs_max_bytes) {
           if (auto crs = musa_reduce_scatter_custom(ep_group_, rsc)) {
             reduced_bf16 = std::move(*crs);

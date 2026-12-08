@@ -792,6 +792,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           // W10E_DRAFT_TREE2L
           static const bool w10e_tree_2l_en =
               util::get_bool_env("XLLM_DSV41_W10E_TREE_2L", false);
+          static const int64_t w10e_tree_2l_min_b = []() {
+            const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MIN_B");
+            return (e && e[0]) ? std::stoll(e) : int64_t{1};
+          }();
           static const int64_t w10e_tree_2l_max_b = []() {
             const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MAX_B");
             return (e && e[0]) ? std::stoll(e) : int64_t{16};
@@ -815,6 +819,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           const bool do_w10e_tree_2l =
               w10e_tree_2l_en && w8o_tree_2b && !do_chained &&
               (per_req_q == 5 || per_req_q == 7) &&
+              active_reqs >= w10e_tree_2l_min_b &&
               active_reqs <= w10e_tree_2l_max_b;
           const bool do_w10d_1pass_lin =
               !do_w10e_tree_2l && !do_chained &&
