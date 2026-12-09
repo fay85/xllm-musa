@@ -10,6 +10,21 @@ from setuptools import Distribution
 from scripts.build_support import testing
 
 
+def _load_python_test_runner():
+    runner_path = Path(__file__).resolve().parents[2] / "scripts" / "build_support" / "run_python_executor_tests.py"
+    spec = importlib.util.spec_from_file_location("xllm_run_python_executor_tests", runner_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+py_runner = _load_python_test_runner()
+
+
 class TestEnvironmentTest(unittest.TestCase):
     def test_runs_get_separate_caches_without_mutating_parent(self) -> None:
         parent = {"PATH": "/bin", "ASCEND_RT_VISIBLE_DEVICES": "0"}
@@ -110,6 +125,113 @@ class TestRunnerIntegrationTest(unittest.TestCase):
             with self.assertRaises(self.setup_module.subprocess.CalledProcessError) as raised:
                 command.build_cmake_targets(None, [], [], {"PATH": "/bin"}, build_dir, "unused")
             self.assertEqual(raised.exception.returncode, 8)
+
+
+class RunPythonExecutorTestsTest(unittest.TestCase):
+    def test_classification_sharding_and_die_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cpu_a = root / "test_cpu_a.py"
+            cpu_b = root / "test_cpu_b.py"
+            npu_a = root / "test_foo_npu.py"
+            npu_b = root / "test_bar.py"
+            npu_multi = root / "test_multi_npu.py"
+            ignored = root / "__pycache__" / "test_ignored.py"
+            ignored.parent.mkdir()
+            cpu_a.write_text("def test_ok(): assert True\n", encoding="utf-8")
+            cpu_b.write_text("def test_ok(): assert True\n" + "# pad\n" * 200, encoding="utf-8")
+            npu_a.write_text("def test_npu(): assert True\n", encoding="utf-8")
+            npu_b.write_text("import torch\nif torch.npu.is_available(): pass\n", encoding="utf-8")
+            npu_multi.write_text("def test_rank(world_size=2): pass\n", encoding="utf-8")
+            ignored.write_text("def test_bad(): assert False\n", encoding="utf-8")
+
+            discovered = py_runner.discover_python_test_files(root)
+            self.assertNotIn(ignored, discovered)
+            cpu, npu = py_runner.classify_python_test_files(discovered)
+            self.assertEqual(cpu, [cpu_a, cpu_b])
+            self.assertEqual(npu, [npu_b, npu_a, npu_multi])
+            single_die, multi_dev = py_runner.split_multi_device_files(npu)
+            self.assertEqual(single_die, [npu_b, npu_a])
+            self.assertEqual(multi_dev, [npu_multi])
+
+            shards = py_runner.partition_balanced_shards([cpu_a, cpu_b], 2)
+            self.assertEqual(len(shards), 2)
+            self.assertEqual({p for s in shards for p in s}, {cpu_a, cpu_b})
+
+        for env_case, expected in (
+            ({"ASCEND_RT_VISIBLE_DEVICES": ""}, (True, [])),
+            ({"ASCEND_RT_VISIBLE_DEVICES": "3"}, (False, [])),
+            ({"ASCEND_RT_VISIBLE_DEVICES": "0, 1, 2"}, (False, ["0", "1", "2"])),
+            ({"ASCEND_RT_VISIBLE_DEVICES": "0,1,2", "XLLM_PYTHON_TEST_NPU_WORKERS": "2"}, (False, ["0", "1"])),
+            ({"ASCEND_RT_VISIBLE_DEVICES": "0,1,2", "XLLM_PYTHON_TEST_NPU_WORKERS": "1"}, (False, [])),
+            ({}, (False, [])),
+        ):
+            with self.subTest(env=env_case):
+                self.assertEqual(py_runner._resolve_npu_dies(env_case), expected)
+
+    def test_parse_junit_xml_promotions_and_stem_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean_file = root / "test_clean.py"
+            skip_file = root / "test_skip.py"
+            missing_file = root / "test_missing.py"
+            xml_path = root / "shard.xml"
+            xml_path.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<testsuites><testsuite name="pytest" tests="3" failures="0" errors="0" skipped="1">'
+                '<testcase classname="tests.python.test_clean" name="test_one" />'
+                '<testcase classname="tests.python.test_clean" name="test_two" />'
+                '<testcase classname="tests.python.test_skip" name="test_gpu"><skipped message="no npu" /></testcase>'
+                "</testsuite></testsuites>",
+                encoding="utf-8",
+            )
+            total, clean, failures, errors, skipped, promoted = py_runner._parse_junit_xml(
+                xml_path, [clean_file, skip_file, missing_file]
+            )
+            self.assertEqual((total, clean, failures, errors, skipped), (3, 2, 0, 0, 1))
+            self.assertEqual(promoted, [missing_file, skip_file])
+
+            # Duplicate stems across nested directories must fail-closed to promoting all files.
+            sub_a, sub_b = root / "a" / "test_dup.py", root / "b" / "test_dup.py"
+            total_dup, clean_dup, _, _, _, promoted_dup = py_runner._parse_junit_xml(xml_path, [sub_a, sub_b])
+            self.assertEqual((total_dup, clean_dup), (3, 0))
+            self.assertEqual(promoted_dup, [sub_a, sub_b])
+
+    def test_parallel_run_promotion_failure_and_serial_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker_file = root / "promoted_ran.txt"
+            (root / "test_pure_cpu.py").write_text(
+                "import os\ndef test_cpu_env():\n    assert os.environ.get('TORCH_DEVICE_BACKEND_AUTOLOAD') == '0'\n",
+                encoding="utf-8",
+            )
+            (root / "test_needs_promotion.py").write_text(
+                "import os, pytest\nfrom pathlib import Path\n"
+                "def test_promoted():\n"
+                "    if os.environ.get('TORCH_DEVICE_BACKEND_AUTOLOAD') == '0':\n"
+                "        pytest.skip('needs NPU lane')\n"
+                f"    Path({str(marker_file)!r}).write_text('OK', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            (root / "test_mod_skip_npu.py").write_text(
+                "import pytest\npytest.skip('simulated platform skip', allow_module_level=True)\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="1", XLLM_PYTHON_TEST_CPU_WORKERS="2")
+            env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+
+            with self.subTest("parallel_promote"):
+                self.assertEqual(py_runner.run_python_executor_tests(root, env=env), 0)
+                self.assertEqual(marker_file.read_text(encoding="utf-8"), "OK")
+
+            with self.subTest("serial_escape_hatch"):
+                serial_env = dict(env, XLLM_PYTHON_TEST_SERIAL="1")
+                (root / "test_pure_cpu.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+                self.assertEqual(py_runner.run_python_executor_tests(root, env=serial_env), 0)
+
+            with self.subTest("real_failure_propagates"):
+                (root / "test_real_failure.py").write_text("def test_broken():\n    assert 1 == 2\n", encoding="utf-8")
+                self.assertNotEqual(py_runner.run_python_executor_tests(root, env=env), 0)
 
 
 if __name__ == "__main__":

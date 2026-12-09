@@ -195,6 +195,8 @@ def _build_engram_kernel_module(source: Path) -> Any:
 
     import hashlib
     import importlib.util
+    import os
+    import shutil
     import subprocess
     import sysconfig
     import tempfile
@@ -204,13 +206,37 @@ def _build_engram_kernel_module(source: Path) -> Any:
     # The pybind module name must match ``PyInit_<name>``; keying it on the
     # source digest keeps distinct builds (e.g. the mutation self-check) from
     # resolving to an already-loaded extension of the same name.
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    src_bytes = source.read_bytes()
+    digest = hashlib.sha256(src_bytes).hexdigest()[:12]
     module_name = f"{_ENGRAM_KERNEL_MODULE_NAME}_{digest}"
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+
+    full_hasher = hashlib.sha256()
+    full_hasher.update(src_bytes)
+    full_hasher.update(_ENGRAM_PYBIND_SHIM.encode())
+    full_hasher.update(
+        f"|{compiler}|{torch.__version__}|{sys.version_info[:2]}|{int(torch._C._GLIBCXX_USE_CXX11_ABI)}".encode()
+    )
+    full_digest = full_hasher.hexdigest()[:16]
+    ext_root = os.environ.get("TORCH_EXTENSIONS_DIR", "").strip()
+    cached_module_path = (
+        Path(ext_root) / "engram_kernel_disk_cache" / f"{module_name}_{full_digest}{suffix}" if ext_root else None
+    )
+    if cached_module_path is not None and cached_module_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(module_name, cached_module_path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                op = module.engram_int8_lookup_cpu
+                _engram_kernel_cache[cache_key] = op
+                return op
+        except Exception:
+            pass
 
     build_dir = tempfile.mkdtemp(prefix="engram_kernel_")
     shim = Path(build_dir) / "engram_pybind_shim.cpp"
     shim.write_text(_ENGRAM_PYBIND_SHIM, encoding="utf-8")
-    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     module_path = Path(build_dir) / f"{module_name}{suffix}"
 
     if sys.platform == "darwin":
@@ -241,6 +267,16 @@ def _build_engram_kernel_module(source: Path) -> Any:
         error = completed.stderr[-4000:]
     else:
         raise RuntimeError(f"failed to compile {source}:\n{error}")
+
+    if cached_module_path is not None:
+        tmp_dst = cached_module_path.with_name(f"{cached_module_path.name}.tmp.{os.getpid()}")
+        try:
+            cached_module_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(module_path, tmp_dst)
+            os.replace(tmp_dst, cached_module_path)
+            module_path = cached_module_path
+        except OSError:
+            tmp_dst.unlink(missing_ok=True)
 
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:

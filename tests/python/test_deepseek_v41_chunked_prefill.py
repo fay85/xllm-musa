@@ -1251,8 +1251,16 @@ assert metadata.last_ring_writes.__module__ == metadata.__name__
 assert backend.last_ring_writes is metadata.last_ring_writes
 assert engram.last_ring_writes is metadata.last_ring_writes
 """
+    import os
+
+    sub_env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0")
     completed = subprocess.run(
-        [sys.executable, "-c", program, *modules], cwd=root, capture_output=True, text=True, timeout=60
+        [sys.executable, "-c", program, *modules],
+        cwd=root,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert completed.returncode == 0, completed.stderr
 

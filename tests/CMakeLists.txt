@@ -34,7 +34,8 @@ if(USE_NPU)
       "${CMAKE_COMMAND}" -E env
       "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
       "XLLM_BATCH_TEST_BINARY=$<TARGET_FILE:batch_test>"
-      "${Python3_EXECUTABLE}" -m pytest -q "${CMAKE_CURRENT_SOURCE_DIR}/python"
+      "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build_support/run_python_executor_tests.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/python"
   )
   set_tests_properties(
     python_executor_test
