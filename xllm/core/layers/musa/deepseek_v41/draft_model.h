@@ -24,6 +24,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <shared_mutex>
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
 #include "core/platform/cuda/device_capture_lock.h"
+#include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
 #include "core/platform/musa_graph_handle.h"
 #include "core/util/env_var.h"
 namespace xllm::layer {
@@ -277,7 +278,7 @@ class DeepseekV41DraftModel final {
             cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
         const auto orig_s = c10::musa::getCurrentMUSAStream(dev_idx);
         if (!wctx_cap_stream_.has_value()) {
-          wctx_cap_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+          wctx_cap_stream_ = shared_dsv41_graph_capture_stream(dev_idx);
         }
         const auto& cap_s = wctx_cap_stream_.value();
         orig_s.synchronize();
@@ -285,19 +286,25 @@ class DeepseekV41DraftModel final {
         {
           c10::StreamGuard sg(cap_s.unwrap());
           // Warmup writes real current-step KV into exact current slots (pad slots=-1 are skipped!)
-          (void)run_eager(entry->captured, entry->positions, entry->slots, entry->caches);
+          torch::Tensor warmup_out = run_eager(
+              entry->captured, entry->positions, entry->slots, entry->caches);
+          torch::Tensor static_out = torch::empty_like(warmup_out);
+          warmup_out = torch::Tensor();
           cap_s.synchronize();
           if (!wctx_pool_.has_value()) {
-            wctx_pool_ = at::musa::graph_pool_handle();
+            wctx_pool_ = shared_dsv41_graph_pool_handle(dev_idx);
           }
           auto g = std::make_unique<MusaGraphHandle>();
           g->capture_begin(wctx_pool_.value(), musaStreamCaptureModeThreadLocal);
-          torch::Tensor out = run_eager(
-              entry->captured, entry->positions, entry->slots, entry->caches);
+          {
+            torch::Tensor out = run_eager(
+                entry->captured, entry->positions, entry->slots, entry->caches);
+            static_out.copy_(out);
+          }
           g->capture_end();
           cap_s.synchronize();
           entry->graph = std::move(g);
-          entry->output = std::move(out);
+          entry->output = std::move(static_out);
         }
         LOG_FIRST_N(INFO, 6) << "V41_W6H_WCTX_GRAPH_CAPTURED bucket=" << bucket_rows
                              << " rows=" << rows;

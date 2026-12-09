@@ -31,11 +31,12 @@ MODEL="${MODEL:-/data/models/DeepSeek-V4.1-Flash-1017-W4AFP8-mt}"
 MODEL_ID="${MODEL_ID:-DeepSeek-V4.1-Flash-1017-W4AFP8-mt}"
 XLLM_BIN_DIR="${XLLM_BIN_DIR:-/tmp/xllm_vlm_wave9p4_28c_bin}"
 XLLM_BIN="${XLLM_BIN_DIR}/xllm"
-# Production VRAM headroom default 0.865 (with Tier 1+2 eager BF16 dense enabled);
-# override MAX_MEM_UTIL=0.870 for max KV blocks (~3295 blocks on 80 GiB MTT S5000).
-MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.865}"
+# Production VRAM headroom default 0.835 (~17K KV blocks + ~3-4 GiB peak headroom at C=16 with P0+P1 VRAM opts);
+# override MAX_MEM_UTIL=0.860 for max KV blocks (~22,248 blocks / 2.85M tok on 80 GiB MTT S5000).
+MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.835}"
+MAX_ENCODER_CACHE_SIZE="${MAX_ENCODER_CACHE_SIZE:-512}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
-W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-512}"
+W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-0}"
 # On MUSA 4.3.8/4.3.10 (Py3.12), build custom MP31 .so kernels via
 # custom_kernels/build_custom_kernels.sh and pass CUSTOM_KERNELS_DIR=<out_dir>.
 DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "dense_prequant_fused")"
@@ -214,7 +215,7 @@ export XLLM_DSV41_FUSED_OB_TRANSPOSE_QUANT=1
 export XLLM_DSV41_FUSED_OUT_PROJ_FP8=0
 export XLLM_DSV41_FUSED_SPEC_SNAPSHOT=1
 export XLLM_DSV41_GATE_BF16_FP32=1
-export XLLM_DSV41_GATE_CACHE_FP32_WEIGHT=1
+export XLLM_DSV41_GATE_CACHE_FP32_WEIGHT="${XLLM_DSV41_GATE_CACHE_FP32_WEIGHT:-0}"
 export XLLM_DSV41_GATE_SIMT=0
 export XLLM_DSV41_GATHER_BF16_BITS=1
 export XLLM_DSV41_GRAPH_ONLY_POW2=0
@@ -259,7 +260,7 @@ export XLLM_DSV41_PREFILL_COMPRESSOR_PROJECTION_PARTITION=1
 export XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION=1
 export XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE=0
 export XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE=1
-export XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE=1
+export XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE="${XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE:-0}"
 export XLLM_DSV41_PREFILL_FFI_SYNC=0
 export XLLM_DSV41_PREFILL_FP8_EP_GATHER=1
 export XLLM_DSV41_PREFILL_FUSED_SWA_COMMIT=1
@@ -631,7 +632,7 @@ for rank in 0 1 2 3 4 5 6 7; do
     --port="${PORT}" \
     --master_node_addr="${HOST_IP}:${MASTER_PORT}" \
     --node_rank="${rank}" \
-    --max_encoder_cache_size=512 \
+    --max_encoder_cache_size="${MAX_ENCODER_CACHE_SIZE}" \
     --draft_model="${MODEL}" \
     > "${OUT}/rank${rank}.log" 2>&1 < /dev/null &
 done
