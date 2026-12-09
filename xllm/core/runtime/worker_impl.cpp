@@ -104,6 +104,7 @@ limitations under the License.
 #include "framework/block/musa/deepseek_v4_prefix_transfer.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "kernels/musa/gdn_int8_checkpoint.h"
+#include "layers/musa/qwen4_ple.h"
 #include "runtime/musa/deepseek_v4_prefix_block_copy.h"
 #include "runtime/musa/musa_model_args.h"
 #endif
@@ -588,13 +589,19 @@ bool WorkerImpl::allocate_kv_cache_storage(
   allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
 #if defined(USE_MUSA)
   if (enable_linear_attention) {
-    const int64_t gdn_ckpt_slots = resolve_musa_gdn_int8_ckpt_slots(
-        ::xllm::KVCacheConfig::get_instance().enable_prefix_cache(),
-        options_.instance_role(),
-        options_.is_draft_engine() || is_spec_draft_,
-        enable_linear_attention,
-        kv_cache_shape.has_kpool_tail_shape(),
-        ::xllm::KVCacheConfig::get_instance().max_linear_state_cache_slots());
+    const bool allow_int8_ckpt =
+        !is_qwen4_moe_model_type(args.model_type()) ||
+        (std::getenv("XLLM_MUSA_GDN_INT8_CKPT") != nullptr &&
+         std::string(std::getenv("XLLM_MUSA_GDN_INT8_CKPT")) == "1");
+    const int64_t gdn_ckpt_slots = allow_int8_ckpt
+        ? resolve_musa_gdn_int8_ckpt_slots(
+              ::xllm::KVCacheConfig::get_instance().enable_prefix_cache(),
+              options_.instance_role(),
+              options_.is_draft_engine() || is_spec_draft_,
+              enable_linear_attention,
+              kv_cache_shape.has_kpool_tail_shape(),
+              ::xllm::KVCacheConfig::get_instance().max_linear_state_cache_slots())
+        : 0;
     if (gdn_ckpt_slots > 0) {
       xllm::kernel::musa::init_gdn_int8_checkpoint_pool(kv_caches_,
                                                         gdn_ckpt_slots);
@@ -921,7 +928,8 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
 #elif defined(USE_MUSA)
   const ModelArgs& args = context_.get_model_args();
   reads_distinct_state = (is_qwen3_5_target_model_type(args.model_type()) ||
-                          args.model_type() == "qwen3_next") &&
+                          args.model_type() == "qwen3_next" ||
+                          is_qwen4_moe_model_type(args.model_type())) &&
                          is_prefill && !params.is_spec_verify;
 #endif
   if (is_prefill && params.meta.requires_host_restore) {
@@ -958,6 +966,9 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
           decoded.block_type == BlockType::LINEAR) {
         xllm::kernel::musa::store_gdn_int8_checkpoint(
             kv_caches_, decoded.src_block_id, decoded.dst_block_id);
+        if (is_qwen4_moe_model_type(args.model_type())) {
+          xllm::layer::qwen4_ple_save_prefix_checkpoint(decoded.dst_block_id);
+        }
       }
     }
     if (!params.embedding.linear_state_read_ids.empty() &&
@@ -982,6 +993,9 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
           const int32_t write_id = params.embedding.linear_state_ids[row];
           xllm::kernel::musa::restore_gdn_int8_checkpoint(
               kv_caches_, write_id, read_id);
+          if (is_qwen4_moe_model_type(args.model_type())) {
+            xllm::layer::qwen4_ple_restore_prefix_checkpoint(read_id);
+          }
           effective_read_ids[row] = write_id;
           const auto mbegin =
               params.linear_state_validity_mask.begin() + row * repeat;
@@ -1008,6 +1022,21 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
                                  params.linear_state_validity_mask,
                                  reads_distinct_state);
       return;
+    }
+  }
+#endif
+#if defined(USE_MUSA)
+  if (is_qwen4_moe_model_type(args.model_type()) && is_prefill &&
+      !params.is_spec_verify && !params.embedding.linear_state_read_ids.empty() &&
+      params.embedding.linear_state_read_ids.size() ==
+          params.embedding.linear_state_ids.size()) {
+    const int32_t read_id = params.embedding.linear_state_read_ids[0];
+    const int32_t write_id = params.embedding.linear_state_ids[0];
+    const bool has_valid_state =
+        !params.linear_state_validity_mask.empty() &&
+        params.linear_state_validity_mask[0] != 0;
+    if (has_valid_state && read_id > 0 && read_id != write_id) {
+      xllm::layer::qwen4_ple_restore_prefix_checkpoint(read_id);
     }
   }
 #endif
@@ -2350,8 +2379,8 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
         << "Qwen4 MTP currently needs single-sequence PLE state";
     CHECK_EQ(parallel_args_.world_size(), 1)
         << "Qwen4 MTP is currently supported on one MUSA GPU";
-    CHECK(!options_.enable_prefix_cache() && !options_.enable_disagg_pd())
-        << "Qwen4 MTP PLE state requires local prefill without prefix reuse";
+    CHECK(!options_.enable_disagg_pd())
+        << "Qwen4 MTP PLE state requires local prefill (disagg PD unsupported)";
     args.layers_to_capture({static_cast<int32_t>(args.n_layers()) - 1});
   }
 #endif

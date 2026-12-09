@@ -180,7 +180,14 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
         CHECK_EQ(input_params.meta.num_sequences, 1);
         x = ple_->forward(x, qwen4_step_tokens(), {}, positions, true);
       } else {
-        x = ple_->forward(x, qwen4_step_tokens(), cu, positions);
+        int32_t save_ckpt_id = -1;
+        if (input_params.meta.batch_forward_type.no_decode() &&
+            input_params.meta.num_sequences == 1 &&
+            !input_params.embedding.linear_state_ids.empty()) {
+          save_ckpt_id = input_params.embedding.linear_state_ids[0];
+        }
+        x = ple_->forward(
+            x, qwen4_step_tokens(), cu, positions, false, -1, save_ckpt_id);
       }
     }
   }

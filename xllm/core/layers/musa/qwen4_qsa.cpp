@@ -505,14 +505,6 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
                                    index_query.slice(0, begin, end),
                                    raw_index_key.slice(0, begin, end),
                                    request_positions);
-    } else if (one_sequence && cached_k_.defined() &&
-               cached_k_.size(0) == first_position) {
-      auto all_key = torch::cat({cached_k_, request_key}, /*dim=*/0);
-      auto all_value = torch::cat({cached_v_, request_value}, /*dim=*/0);
-      request_out =
-          attend_cached(request_query, all_key, all_value, first_position);
-      cached_k_ = all_key;
-      cached_v_ = all_value;
     } else if (one_sequence && first_position > 0) {
       const torch::Tensor k_cache = kv_cache.get_k_cache();
       const torch::Tensor v_cache = kv_cache.get_v_cache();

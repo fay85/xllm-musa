@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace xllm {
 namespace layer {
@@ -105,6 +106,16 @@ torch::Tensor gemma_norm_rows(const torch::Tensor& values,
   auto variance = flat.pow(2).mean(/*dim=*/-1, /*keepdim=*/true);
   auto normed = flat * torch::rsqrt(variance + eps);
   return (normed * (1.0 + weight.to(torch::kFloat32))).to(dtype);
+}
+
+std::mutex& ple_registry_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::vector<Qwen4PLEImpl*>& ple_registry() {
+  static std::vector<Qwen4PLEImpl*> reg;
+  return reg;
 }
 
 }  // namespace
@@ -210,6 +221,10 @@ Qwen4PLEImpl::Qwen4PLEImpl(const ModelArgs& args,
       "conv1d_weight",
       torch::empty({hyper, 1, conv_kernel_}, options),
       false);
+  {
+    std::lock_guard<std::mutex> lock(ple_registry_mutex());
+    ple_registry().push_back(this);
+  }
 }
 
 torch::Tensor Qwen4PLEImpl::compute_ngram_ids(
@@ -412,11 +427,55 @@ void Qwen4PLEImpl::advance_history(int64_t position) {
   pending_conv_ = torch::Tensor();
 }
 
+void Qwen4PLEImpl::save_prefix_checkpoint(int32_t ckpt_id) {
+  if (ckpt_id < 0 || !context_tokens_.defined() || !conv_history_.defined()) {
+    return;
+  }
+  // conv_history_ is never mutated in-place (remember_conv replaces it via cat),
+  // so storing a detached tensor avoids cross-stream GPU clone races when
+  // prepare_linear_state_cache runs on a different host thread.
+  prefix_checkpoints_[ckpt_id] = PrefixCheckpoint{
+      context_tokens_.clone(),
+      conv_history_.detach(),
+  };
+}
+
+void Qwen4PLEImpl::restore_prefix_checkpoint(int32_t ckpt_id) {
+  if (ckpt_id < 0) {
+    return;
+  }
+  pending_tokens_ = torch::Tensor();
+  pending_conv_ = torch::Tensor();
+  auto it = prefix_checkpoints_.find(ckpt_id);
+  if (it != prefix_checkpoints_.end()) {
+    context_tokens_ = it->second.context_tokens.clone();
+    conv_history_ = it->second.conv_history;
+  } else {
+    LOG(WARNING) << "Qwen4 PLE prefix checkpoint miss: ckpt_id=" << ckpt_id;
+  }
+}
+
+void qwen4_ple_save_prefix_checkpoint(int32_t ckpt_id) {
+  std::lock_guard<std::mutex> lock(ple_registry_mutex());
+  for (auto* ple : ple_registry()) {
+    ple->save_prefix_checkpoint(ckpt_id);
+  }
+}
+
+void qwen4_ple_restore_prefix_checkpoint(int32_t ckpt_id) {
+  std::lock_guard<std::mutex> lock(ple_registry_mutex());
+  for (auto* ple : ple_registry()) {
+    ple->restore_prefix_checkpoint(ckpt_id);
+  }
+}
+
 torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
                                     const torch::Tensor& input_ids,
                                     const std::vector<int32_t>& cu_seqlens,
                                     const torch::Tensor& positions,
-                                    bool is_spec_verify) {
+                                    bool is_spec_verify,
+                                    int32_t restore_ckpt_id,
+                                    int32_t save_ckpt_id) {
   CHECK_EQ(input_ids.numel(), streams.size(0))
       << "Qwen4 PLE token rows must match the hyper-connection rows";
   std::vector<int32_t> bounds = cu_seqlens;
@@ -430,7 +489,19 @@ torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
   }
   CHECK(!is_spec_verify || one_sequence);
   if (one_sequence) {
-    advance_history(first_position);
+    if (restore_ckpt_id >= 0) {
+      auto it = prefix_checkpoints_.find(restore_ckpt_id);
+      if (it != prefix_checkpoints_.end()) {
+        context_tokens_ = it->second.context_tokens.clone();
+        conv_history_ = it->second.conv_history.clone();
+        pending_tokens_ = torch::Tensor();
+        pending_conv_ = torch::Tensor();
+      } else {
+        advance_history(first_position);
+      }
+    } else {
+      advance_history(first_position);
+    }
   }
   const bool continue_sequence =
       one_sequence && first_position > 0 && context_tokens_.defined();
@@ -455,6 +526,9 @@ torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
   } else if (one_sequence) {
     remember_context(input_ids);
     remember_conv(conv_input.detach());
+    if (save_ckpt_id >= 0) {
+      save_prefix_checkpoint(save_ckpt_id);
+    }
   }
   return output;
 }

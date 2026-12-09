@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "framework/model/model_args.h"
@@ -42,7 +43,11 @@ class Qwen4PLEImpl : public torch::nn::Module {
                         const torch::Tensor& input_ids,
                         const std::vector<int32_t>& cu_seqlens,
                         const torch::Tensor& positions,
-                        bool is_spec_verify = false);
+                        bool is_spec_verify = false,
+                        int32_t restore_ckpt_id = -1,
+                        int32_t save_ckpt_id = -1);
+  void save_prefix_checkpoint(int32_t ckpt_id);
+  void restore_prefix_checkpoint(int32_t ckpt_id);
 
   void prepare_decode_graph_step(const torch::Tensor& cpu_tokens,
                                  int64_t position);
@@ -113,6 +118,12 @@ class Qwen4PLEImpl : public torch::nn::Module {
   bool norm_query_loaded_ = false;
   bool norm_conv_loaded_ = false;
   bool conv_loaded_ = false;
+  struct PrefixCheckpoint {
+    torch::Tensor context_tokens;
+    torch::Tensor conv_history;
+  };
+  // Keyed by linear state logical checkpoint ID (for prefix cache reuse).
+  std::unordered_map<int32_t, PrefixCheckpoint> prefix_checkpoints_;
   // One active sequence. A forward whose first position is 0 starts over.
   torch::Tensor context_tokens_;
   torch::Tensor conv_history_;
@@ -127,6 +138,11 @@ class Qwen4PLEImpl : public torch::nn::Module {
   torch::Tensor graph_conv_input_;
 };
 TORCH_MODULE(Qwen4PLE);
+
+// Global hooks invoked by WorkerImpl / GDN checkpointing so PLE's n-gram
+// context and conv history stay synchronized with linear-state prefix caches.
+void qwen4_ple_save_prefix_checkpoint(int32_t ckpt_id);
+void qwen4_ple_restore_prefix_checkpoint(int32_t ckpt_id);
 
 }  // namespace layer
 }  // namespace xllm

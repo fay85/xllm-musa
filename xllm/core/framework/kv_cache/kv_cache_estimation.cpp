@@ -896,12 +896,18 @@ void init_standard_counts(const ModelArgs& model_args,
         << "including " << kPaddingLinearStateBlocks << " padding slots.";
   }
 #endif
-  const bool use_musa_int8_ckpt = is_musa_gdn_int8_checkpoint_enabled(
-      options.enable_prefix_cache,
-      options.instance_role,
-      options.is_draft_engine,
-      kv_cache_cap->num_linear_attention_layers() > 0,
-      kv_cache_cap->kpool_tail_slot_size() > 0);
+  const bool allow_qwen4_int8 =
+      !is_qwen4_moe_model_type(model_args.model_type()) ||
+      (std::getenv("XLLM_MUSA_GDN_INT8_CKPT") != nullptr &&
+       std::string(std::getenv("XLLM_MUSA_GDN_INT8_CKPT")) == "1");
+  const bool use_musa_int8_ckpt =
+      allow_qwen4_int8 &&
+      is_musa_gdn_int8_checkpoint_enabled(
+          options.enable_prefix_cache,
+          options.instance_role,
+          options.is_draft_engine,
+          kv_cache_cap->num_linear_attention_layers() > 0,
+          kv_cache_cap->kpool_tail_slot_size() > 0);
   if (use_musa_int8_ckpt) {
     const int64_t active_slots =
         resolve_musa_gdn_active_slots(options.max_seqs_per_batch);

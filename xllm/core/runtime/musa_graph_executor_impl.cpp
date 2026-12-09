@@ -18,6 +18,7 @@ limitations under the License.
 #include "core/runtime/musa_graph_executor_impl.h"
 #include "core/framework/block/musa/deepseek_v4_prefix_transfer.h"
 #include "core/kernels/musa/gdn_int8_checkpoint.h"
+#include "core/layers/musa/qwen4_ple.h"
 
 #include <c10/core/Device.h>
 #include <c10/core/StreamGuard.h>
@@ -3860,6 +3861,7 @@ void finalize_gdn_singlepass_checkpoints(
   for (const auto& [live_slot_id, ckpt_id] : end_of_step) {
     ::xllm::kernel::musa::store_gdn_int8_checkpoint(
         kv_caches, live_slot_id, ckpt_id);
+    ::xllm::layer::qwen4_ple_save_prefix_checkpoint(ckpt_id);
   }
 }
 
