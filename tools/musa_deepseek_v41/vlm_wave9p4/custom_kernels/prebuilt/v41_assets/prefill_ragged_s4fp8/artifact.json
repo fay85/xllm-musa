@@ -1,0 +1,34 @@
+{
+  "role": "MATE ragged S4FP8, A per-token, B per row/K128",
+  "packs": {
+    "m128-hint0": {
+      "launch": "run_e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_256_128x256B128_epilogue_group_128_persis_stage2_stable",
+      "library": "760242220104ea749b8e2950d4d420420c7550a4817e6e6b2953d67b02d28f48",
+      "mubin": "f5162dd49c0cbfc1d0066051ece680fe60c0767db3a1a3d510e34901411bfed1",
+      "source": "d93df0d848505f2c13f1d38120cb48bfc6719ffea817861d3dc72c990aedfa66",
+      "vendor_object": "/usr/local/lib/python3.10/dist-packages/mate_mubin/mubin/gemm/fbd1a6df72047350033cb4c524dd8145b8f18698/mubin/e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_256_128x256B128_epilogue_group_128_persis_stage2_stable.o"
+    },
+    "m128-hint1": {
+      "launch": "run_e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_256_128x256B128_epilogue_group_128_persis_stage2_btmenc_stable",
+      "library": "c4c113727f1d9545c3918d85f3c7b07e57c8ddc9c47d2e28161de80ea6cef97c",
+      "mubin": "1810d4655d6e2727193051f1143e5ff5e726fa64834155919bf8365c8bca4b87",
+      "source": "27e9e54565db662a1542e568d0247606f0fc37b71233cce66ed25d02a4209611",
+      "vendor_object": "/usr/local/lib/python3.10/dist-packages/mate_mubin/mubin/gemm/fbd1a6df72047350033cb4c524dd8145b8f18698/mubin/e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_256_128x256B128_epilogue_group_128_persis_stage2_btmenc_stable.o"
+    },
+    "m256-hint0": {
+      "launch": "run_e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_512_256x256B128_epilogue_group_128_persis_stage2_nsplit_stable",
+      "library": "ddd44c457b44a706719826c32d7cdbbc86426eb294b25083b02ca226567b1dcf",
+      "mubin": "c565977a70c3138f41fb50d00120894df37e6dd0052962e6df69d5d361f3dde1",
+      "source": "b14f0dbf9d08d1f8c3ec37e5e0e9e0965c750d41bf38dc6010d10ff7e82223cc",
+      "vendor_object": "/usr/local/lib/python3.10/dist-packages/mate_mubin/mubin/gemm/fbd1a6df72047350033cb4c524dd8145b8f18698/mubin/e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_512_256x256B128_epilogue_group_128_persis_stage2_nsplit_stable.o"
+    },
+    "m256-hint1": {
+      "launch": "run_e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_512_256x256B128_epilogue_group_128_persis_stage2_btmenc_nsplit_stable",
+      "library": "1a6980dd30476e23e3b10edc1b5a32586c9a070597c72d62567bf34879209dd9",
+      "mubin": "0f77978e554a274cf4536b6a41f7fbf6ab2efd99382aad265c23a320ca82787d",
+      "source": "bda8ac62fc911b614a9f6f5bee0a06d9bd6f07e969eeb90b4fc14dd6c3d37e8c",
+      "vendor_object": "/usr/local/lib/python3.10/dist-packages/mate_mubin/mubin/gemm/fbd1a6df72047350033cb4c524dd8145b8f18698/mubin/e4m3s4bf16bf16sbf16gemm_gm3_nt_tce_512_256x256B128_epilogue_group_128_persis_stage2_btmenc_nsplit_stable.o"
+    }
+  },
+  "map_sha256": "ea051c7e23e3ea57eb77140c632097392ceae938ecd6ff3c41272b921e6c8844"
+}

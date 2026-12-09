@@ -1,0 +1,18 @@
+{
+  "library": "/data/nfs_shared/zhangyu/xllm/v41_assets/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so",
+  "sha256": "289cbd9a971e00fcd8f9bb9832d08fd96e5dc7f19ef92433e33e52b7d9efe6a3",
+  "bytes": 77664,
+  "target": {
+    "kind": "musa",
+    "arch": "mp_31"
+  },
+  "parameters": {
+    "num_heads": 8,
+    "dim": 512,
+    "has_attn_sink": true,
+    "has_topk_length": false,
+    "is_persistence": false
+  },
+  "source_reference": "mate==0.2.8.post2 + tilelang-musa==0.1.12+musa.5",
+  "invalid_index_fix": "bounded robust load zero-fills seq_len_kv instead of reading row0"
+}

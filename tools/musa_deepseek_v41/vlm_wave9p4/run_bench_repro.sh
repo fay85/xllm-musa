@@ -47,6 +47,7 @@ DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "dense_prequan
 W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "w4a8_wave9p" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p")"
 W4A8_W8_DIR="$(resolve_asset_dir "${W4A8_W8_DIR:-}" "w4a8_wave8" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave8")"
 IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "idx_sqmma_wave8k" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k")"
+V41_ASSETS_DIR="$(resolve_asset_dir "${V41_ASSETS_DIR:-}" "v41_assets" "/opt/xllm/v41_assets")"
 BIN_SRC="${BIN_SRC:?Please set BIN_SRC=/path/to/xllm}"
 ASIO_SRC="${ASIO_SRC:?Please set ASIO_SRC=/path/to/libasio.so}"
 BENCH_DIR="${BENCH_DIR:-/data/nfs_shared/zhangyu/bench/xllm_bench_sim_bundle}"
@@ -107,8 +108,8 @@ MOUNT_ARGS=(-v /dev:/dev)
 if [[ -d /data/nfs_shared ]]; then
   MOUNT_ARGS+=(-v /data/nfs_shared:/data/nfs_shared)
 fi
-for extra_dir in "${OUT_DIR}" "${BENCH_DIR}" "${MODEL}" "${DENSE_PREQUANT_DIR}" "${W4A8_W9P_DIR}" "${W4A8_W8_DIR}" "${IDX_SQMMA_DIR}"; do
-  if [[ -d "${extra_dir}" && "${extra_dir}" != /data/nfs_shared* ]]; then
+for extra_dir in "${OUT_DIR}" "${BENCH_DIR}" "${MODEL}" "${DENSE_PREQUANT_DIR}" "${W4A8_W9P_DIR}" "${W4A8_W8_DIR}" "${IDX_SQMMA_DIR}" "${V41_ASSETS_DIR}"; do
+  if [[ -d "${extra_dir}" && "${extra_dir}" != /data/nfs_shared* && "${extra_dir}" != /opt/xllm* ]]; then
     MOUNT_ARGS+=(-v "${extra_dir}:${extra_dir}")
   fi
 done
@@ -136,6 +137,7 @@ docker exec \
   -e W4A8_W9P_DIR="${W4A8_W9P_DIR}" \
   -e W4A8_W8_DIR="${W4A8_W8_DIR}" \
   -e IDX_SQMMA_DIR="${IDX_SQMMA_DIR}" \
+  -e V41_ASSETS_DIR="${V41_ASSETS_DIR}" \
   -e ENABLE_NUMA_PIN="${ENABLE_NUMA_PIN}" \
   -e XLLM_DSV41_MATE_WS_CACHE="${XLLM_DSV41_MATE_WS_CACHE}" \
   -e XLLM_DSV41_INDEXER_PLAN_DECODE="${XLLM_DSV41_INDEXER_PLAN_DECODE}" \

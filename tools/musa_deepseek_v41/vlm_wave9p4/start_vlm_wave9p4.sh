@@ -36,6 +36,7 @@ DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "dense_prequan
 W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "w4a8_wave9p" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p")"
 W4A8_W8_DIR="$(resolve_asset_dir "${W4A8_W8_DIR:-}" "w4a8_wave8" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave8")"
 IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "idx_sqmma_wave8k" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k")"
+V41_ASSETS_DIR="$(resolve_asset_dir "${V41_ASSETS_DIR:-}" "v41_assets" "/opt/xllm/v41_assets")"
 
 mkdir -p "${OUT}"
 
@@ -45,7 +46,10 @@ for req_so in \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s6.so" \
   "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so" \
   "${IDX_SQMMA_DIR}/bf16_paged_mqa_n1_ws4_fast.so" \
-  "${IDX_SQMMA_DIR}/bf16_paged_mqa_n2_ws4_fast.so"; do
+  "${IDX_SQMMA_DIR}/bf16_paged_mqa_n2_ws4_fast.so" \
+  "${V41_ASSETS_DIR}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so" \
+  "${V41_ASSETS_DIR}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so" \
+  "${V41_ASSETS_DIR}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so"; do
   if [[ ! -f "${req_so}" ]]; then
     echo "ERROR: Missing required MP31 kernel asset: ${req_so}" >&2
     exit 1
@@ -56,7 +60,8 @@ done
 source /opt/xllm/runtime_env.sh single
 export LD_LIBRARY_PATH="${XLLM_BIN_DIR}:${LD_LIBRARY_PATH}"
 export PYTHONPATH=""
-export LD_PRELOAD="/usr/local/lib/python3.10/dist-packages/torch_musa/lib/libmusa_python.so:/opt/xllm/lib/libmusa_backend_init.so"
+MUSA_BACKEND_INIT_SO="${MUSA_BACKEND_INIT_SO:-/opt/xllm/lib/libmusa_backend_init.so}"
+export LD_PRELOAD="/usr/local/lib/python3.10/dist-packages/torch_musa/lib/libmusa_python.so:${MUSA_BACKEND_INIT_SO}"
 export MKL_NUM_THREADS=16
 export MTHREADS_DRIVER_CAPABILITIES=all
 export MUSA_DEVICE_ORDER=PCI_BUS_ID
@@ -93,15 +98,15 @@ export XLLM_SPEC_VERIFY_LARGE_BATCH_EAGER=0
 export XLLM_USE_FA3=1
 export XLLM_USE_FA3_DECODE=1
 
-# 3. Model & external MP31 fused kernel assets (Wave 9P W4A8 + Wave 8K Indexer)
-export XLLM_DSV41_DECODE_PREQUANT_DIR=/opt/xllm/v41_assets/dense_prequant_tp1
+# 3. Model & external MP31 fused kernel assets (Wave 9P W4A8 + Wave 8K Indexer + v41_assets)
+export XLLM_DSV41_DECODE_PREQUANT_DIR="${XLLM_DSV41_DECODE_PREQUANT_DIR:-/opt/xllm/v41_assets/dense_prequant_tp1}"
 export XLLM_DSV41_DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR}"
-export XLLM_DSV41_ENGRAM_HASH_STATE=/opt/xllm/v41_assets/engram_hash_state.native
-export XLLM_DSV41_INDEXER_AOT_DIR=/opt/xllm/v41_assets/indexer_aot
-export XLLM_DSV41_MATE_MHC_DIR=/opt/xllm/v41_assets/mhc
-export XLLM_DSV41_MATE_SPARSE_SO=/opt/xllm/v41_assets/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so
-export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO=/opt/xllm/v41_assets/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so
-export XLLM_DSV41_TARGET_MATE_SPARSE_SO=/opt/xllm/v41_assets/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so
+export XLLM_DSV41_ENGRAM_HASH_STATE="${XLLM_DSV41_ENGRAM_HASH_STATE:-/opt/xllm/v41_assets/engram_hash_state.native}"
+export XLLM_DSV41_INDEXER_AOT_DIR="${XLLM_DSV41_INDEXER_AOT_DIR:-${V41_ASSETS_DIR}/indexer_aot}"
+export XLLM_DSV41_MATE_MHC_DIR="${XLLM_DSV41_MATE_MHC_DIR:-${V41_ASSETS_DIR}/mhc}"
+export XLLM_DSV41_MATE_SPARSE_SO="${XLLM_DSV41_MATE_SPARSE_SO:-${V41_ASSETS_DIR}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so}"
+export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO="${XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO:-${V41_ASSETS_DIR}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so}"
+export XLLM_DSV41_TARGET_MATE_SPARSE_SO="${XLLM_DSV41_TARGET_MATE_SPARSE_SO:-${V41_ASSETS_DIR}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so}"
 export XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so"
 export XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO="${W4A8_W8_DIR}/w4a8_16x128_s5_lookup.so"
 export XLLM_WAVE5_W4_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so"
