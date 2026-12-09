@@ -35,6 +35,18 @@ bool fused_qk_norm_rope_enabled() {
   return enabled;
 }
 
+bool pcp_kv_expect_after_qkv_enabled() {
+  static const bool enabled =
+      util::get_bool_env("XLLM_MUSA_PCP_KV_EXPECT_AFTER_QKV", true);
+  return enabled;
+}
+
+bool fused_qk_norm_mrope_fp8_enabled() {
+  static const bool enabled =
+      util::get_bool_env("XLLM_MUSA_FUSED_QK_NORM_MROPE_FP8", true);
+  return enabled;
+}
+
 }  // namespace
 
 Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
@@ -168,11 +180,11 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const torch::Tensor& mrope_cos_sin) {
-  if (attn_metadata.pcp_context != nullptr) {
-    // Transfer projected rows in the compute dtype, independently of the KV
-    // storage dtype. The norm weight uses the projection's constructor options;
-    // unlike hidden_states.values, it also exists with FP8-only norm output.
-    // Posting before the projection preserves overlap with its computation.
+  const bool expect_kv_after_qkv = pcp_kv_expect_after_qkv_enabled();
+  const auto post_expect_prefix_kv = [&]() {
+    if (attn_metadata.pcp_context == nullptr) {
+      return;
+    }
     const torch::ScalarType kv_cache_dtype =
         kv_cache.get_k_cache().defined() ? kv_cache.get_k_cache().scalar_type()
                                          : q_norm_->weight().scalar_type();
@@ -181,12 +193,21 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
                                q_norm_->weight().options(),
                                *attn_metadata.pcp_context,
                                kv_cache_dtype);
+  };
+  if (!expect_kv_after_qkv) {
+    post_expect_prefix_kv();
   }
   torch::Tensor qkv =
       hidden_states.has_fp8() && supports_fp8_input()
           ? qkv_proj_->forward_block_fp8_quantized(hidden_states.fp8_values,
                                                    hidden_states.fp8_scales)
           : qkv_proj_->forward(hidden_states.values);
+  if (expect_kv_after_qkv) {
+    // Post after persistent full-chip QKV GEMM so the spinning MCCL receive
+    // kernel cannot claim SMs ahead of qkv_proj; it overlaps with fused
+    // QK-norm/mRoPE and local KV cache writes instead.
+    post_expect_prefix_kv();
+  }
   if (use_fused_qkv_) {
     torch::Tensor q_flat;
     torch::Tensor k_flat;
@@ -236,6 +257,7 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
 
   // Fallback path: weight-reordered layout [Q | G | K | V]
   torch::Tensor q, k, v;
+  torch::Tensor kv_fp8_packed;
   torch::Tensor gate;
   bool kv_cache_written = false;
   {
@@ -324,20 +346,69 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
                qkv.is_contiguous()) {
       const int64_t k_head_offset =
           attn_output_gate_ ? num_heads_ * 2 : num_heads_;
-      std::tie(q, k) = xllm::kernel::musa::fused_qk_norm_partial_mrope(
-          qkv,
-          num_heads_,
-          num_kv_heads_,
-          head_dim_,
-          rotary_dim_,
-          rms_norm_eps_,
-          q_norm_->weight(),
-          k_norm_->weight(),
-          rotary_emb_->get_cos_sin_cache(),
-          positions,
-          k_head_offset,
-          mrope_section_,
-          is_interleaved_);
+      const torch::Tensor k_cache_t = kv_cache.get_k_cache();
+      const torch::Tensor v_cache_t = kv_cache.get_v_cache();
+      const bool has_cached_prefix_single_seq =
+          attn_metadata.q_seq_lens_vec.size() == 1 &&
+          attn_metadata.kv_seq_lens_vec.size() == 1 &&
+          attn_metadata.kv_seq_lens_vec[0] > attn_metadata.q_seq_lens_vec[0];
+      const bool can_fused_fp8_mrope =
+          fused_qk_norm_mrope_fp8_enabled() &&
+          qkv.scalar_type() == torch::kBFloat16 &&
+          (head_dim_ == 128 || head_dim_ == 256) &&
+          (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+          !attn_metadata.prefill_without_cache &&
+          !attn_metadata.attn_mask.defined() && !attn_metadata.is_spec_verify &&
+          !attn_metadata.non_causal_window_right.has_value() &&
+          has_cached_prefix_single_seq && attn_metadata.block_table.defined() &&
+          attn_metadata.kv_seq_lens.defined() &&
+          attn_metadata.kv_cu_seq_lens.defined() && k_cache_t.defined() &&
+          v_cache_t.defined() &&
+          k_cache_t.scalar_type() == torch::kFloat8_e4m3fn &&
+          v_cache_t.scalar_type() == torch::kFloat8_e4m3fn &&
+          xllm::kernel::musa::fa3_prefill_accepts_fp8_query(
+              num_heads_,
+              num_kv_heads_,
+              /*batch_size=*/1,
+              k_cache_t.scalar_type()) &&
+          (attn_metadata.pcp_context == nullptr ||
+           musa_pcp::uses_fp8_kv_wire(k_cache_t.scalar_type(),
+                                      qkv.scalar_type()));
+      if (can_fused_fp8_mrope) {
+        std::tie(q, kv_fp8_packed) =
+            xllm::kernel::musa::fused_qk_norm_partial_mrope_fp8(
+                qkv,
+                num_heads_,
+                num_kv_heads_,
+                head_dim_,
+                rotary_dim_,
+                rms_norm_eps_,
+                q_norm_->weight(),
+                k_norm_->weight(),
+                rotary_emb_->get_cos_sin_cache(),
+                positions,
+                k_head_offset,
+                mrope_section_,
+                is_interleaved_);
+        k = kv_fp8_packed.narrow(/*dim=*/-1, /*start=*/0, /*length=*/kv_size_);
+        v = kv_fp8_packed.narrow(
+            /*dim=*/-1, /*start=*/kv_size_, /*length=*/kv_size_);
+      } else {
+        std::tie(q, k) = xllm::kernel::musa::fused_qk_norm_partial_mrope(
+            qkv,
+            num_heads_,
+            num_kv_heads_,
+            head_dim_,
+            rotary_dim_,
+            rms_norm_eps_,
+            q_norm_->weight(),
+            k_norm_->weight(),
+            rotary_emb_->get_cos_sin_cache(),
+            positions,
+            k_head_offset,
+            mrope_section_,
+            is_interleaved_);
+      }
     } else {
       auto q_3d = q.view({T, num_heads_, head_dim_});
       q = std::get<0>(q_norm_->forward(q_3d)).view({T, q_size_});
@@ -364,8 +435,16 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
     }
   }
   if (attn_metadata.pcp_context != nullptr) {
-    musa_pcp::exchange_kv(
-        k, v, num_kv_heads_, head_dim_, kv_cache, *attn_metadata.pcp_context);
+    if (kv_fp8_packed.defined()) {
+      musa_pcp::exchange_kv_fp8(kv_fp8_packed,
+                                num_kv_heads_,
+                                head_dim_,
+                                kv_cache,
+                                *attn_metadata.pcp_context);
+    } else {
+      musa_pcp::exchange_kv(
+          k, v, num_kv_heads_, head_dim_, kv_cache, *attn_metadata.pcp_context);
+    }
     kv_cache_written = true;
   }
   torch::Tensor out;

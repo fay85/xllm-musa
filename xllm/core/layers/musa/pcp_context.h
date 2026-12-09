@@ -271,6 +271,9 @@ void expect_prefix_kv(int64_t num_kv_heads,
                       Context& context,
                       torch::ScalarType kv_cache_dtype = torch::kBFloat16);
 
+bool uses_fp8_kv_wire(torch::ScalarType cache_dtype,
+                      torch::ScalarType compute_dtype);
+
 // Writes this rank's key/value rows and every earlier rank's rows into this
 // rank's paged cache.
 void exchange_kv(const torch::Tensor& key,
@@ -279,6 +282,14 @@ void exchange_kv(const torch::Tensor& key,
                  int64_t head_dim,
                  KVCache& kv_cache,
                  Context& context);
+
+// Fast path when K and V have already been packed & cast to contiguous FP8
+// E4M3FN [T, 2 * num_kv_heads * head_dim] by fused_qk_norm_partial_mrope_fp8.
+void exchange_kv_fp8(const torch::Tensor& local_kv_fp8,
+                     int64_t num_kv_heads,
+                     int64_t head_dim,
+                     KVCache& kv_cache,
+                     Context& context);
 
 // Marks final recurrent-state rows that earlier ranks copy from the last rank
 // after the layers.

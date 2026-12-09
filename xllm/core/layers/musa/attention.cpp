@@ -80,7 +80,10 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
                          /*length=*/target_rows)
                  .view(target_sizes);
   } else {
-    output = torch::empty_like(query);
+    output = query.scalar_type() == torch::kFloat8_e4m3fn
+                 ? torch::empty(query.sizes(),
+                                query.options().dtype(torch::kBFloat16))
+                 : torch::empty_like(query);
   }
 
   return attention_impl_->forward(

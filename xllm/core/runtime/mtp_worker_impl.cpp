@@ -2151,10 +2151,29 @@ void MTPWorkerImpl::prepare_prefill_inputs(const ForwardInput& input,
     input_params.clear_linear_attention_state();
   }
 #if defined(USE_MUSA)
-  // The target and draft workers build different attention metadata.  Do not
-  // carry the target's paged/plan metadata into the draft prefill, especially
-  // when a batch contains multiple requests.
-  input_params.attn_metadata.reset();
+  // The target and draft workers build different attention metadata (plan_info,
+  // fa3_scheduler_metadata, etc.). Reset target's built metadata, but preserve
+  // the immutable CPU paged-KV host mirrors seeded by BatchInputBuilder so
+  // AttentionMetadataBuilder::build() avoids synchronous GPU->CPU DtoH copies.
+  if (input.input_params.attn_metadata != nullptr) {
+    const auto& src_fa3 = input.input_params.attn_metadata->fa3_metadata;
+    if (src_fa3.paged_kv_indptr_host.defined() ||
+        src_fa3.paged_kv_indices_host.defined() ||
+        src_fa3.paged_kv_last_page_len_host.defined()) {
+      auto draft_meta = std::make_shared<layer::AttentionMetadata>();
+      draft_meta->fa3_metadata.paged_kv_indptr_host =
+          src_fa3.paged_kv_indptr_host;
+      draft_meta->fa3_metadata.paged_kv_indices_host =
+          src_fa3.paged_kv_indices_host;
+      draft_meta->fa3_metadata.paged_kv_last_page_len_host =
+          src_fa3.paged_kv_last_page_len_host;
+      input_params.attn_metadata = std::move(draft_meta);
+    } else {
+      input_params.attn_metadata.reset();
+    }
+  } else {
+    input_params.attn_metadata.reset();
+  }
 #endif
   auto& extra_token_ids = input_params.embedding.extra_token_ids;
 

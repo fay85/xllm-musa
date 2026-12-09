@@ -66,7 +66,8 @@ bool use_fa3_prefill(const torch::Tensor& query,
     return std::string(env) == "1" ? int32_t{1} : int32_t{0};
   }();
   const bool fa3_shape_supported =
-      query.scalar_type() == torch::kBFloat16 &&
+      (query.scalar_type() == torch::kBFloat16 ||
+       query.scalar_type() == torch::kFloat8_e4m3fn) &&
       is_fa3_shape_supported(head_size, num_heads, num_kv_heads);
   return fa3_setting < 0 ? fa3_shape_supported : fa3_setting == 1;
 }
@@ -197,7 +198,6 @@ FlashInferAttentionImpl::FlashInferAttentionImpl(int64_t num_heads,
           .get_page_locked_int_workspace_buffer();
 }
 
-
 // DFlash2 drafts use head_dim 128, which is outside the FA3 shape set, and
 // they jointly denoise a proposal block. FlashInfer's prefill plan is causal,
 // so this path attends with an explicit left/right window over each sequence's
@@ -248,8 +248,7 @@ void run_dflash2_band_attention(const AttentionMetadata& attn_metadata,
   const torch::Tensor start_pos =
       (kv_lens_1d - gather_len).clamp(0, table_capacity - gather_len);
   const torch::Tensor rel_pos = torch::arange(gather_len, index_options);
-  const torch::Tensor k_pos_2d =
-      start_pos.unsqueeze(1) + rel_pos.unsqueeze(0);
+  const torch::Tensor k_pos_2d = start_pos.unsqueeze(1) + rel_pos.unsqueeze(0);
   const torch::Tensor block_index = torch::floor_divide(k_pos_2d, block_size);
   const torch::Tensor offsets = torch::remainder(k_pos_2d, block_size);
   const torch::Tensor table = attn_metadata.block_table.to(torch::kLong);
@@ -783,8 +782,10 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
         attn_metadata, query, key, output, output_lse, k_cache, v_cache);
     return;
   }
-  CHECK_EQ(query.scalar_type(), torch::kBFloat16)
-      << "MUSA FA3 chunked prefill requires bf16 query";
+  CHECK(query.scalar_type() == torch::kBFloat16 ||
+        (query.scalar_type() == torch::kFloat8_e4m3fn && k_cache.defined() &&
+         k_cache.scalar_type() == torch::kFloat8_e4m3fn))
+      << "MUSA FA3 chunked prefill requires bf16 (or fp8 with fp8 kv) query";
   CHECK(k_cache.defined() && v_cache.defined())
       << "MUSA FA3 chunked prefill requires paged KV cache";
   CHECK(attn_metadata.block_table.defined())
@@ -815,22 +816,21 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     scheduler_metadata = fa3_metadata.fa3_scheduler_metadata;
   }
   if (!scheduler_metadata.defined()) {
-    scheduler_metadata =
-        xllm::kernel::musa::fa3_prefill_scheduler_metadata(
-            query.device(),
-            batch_size,
-            static_cast<int32_t>(num_heads_),
-            static_cast<int32_t>(num_kv_heads_),
-            static_cast<int32_t>(head_size_),
-            static_cast<int32_t>(head_size_),
-            static_cast<int32_t>(attn_metadata.max_query_len),
-            static_cast<int32_t>(attn_metadata.max_seq_len),
-            static_cast<int32_t>(sliding_window_),
-            /*window_size_right=*/0,
-            cu_seqlens_q,
-            cu_seqlens_k_new,
-            seqused_k,
-            k_cache.scalar_type());
+    scheduler_metadata = xllm::kernel::musa::fa3_prefill_scheduler_metadata(
+        query.device(),
+        batch_size,
+        static_cast<int32_t>(num_heads_),
+        static_cast<int32_t>(num_kv_heads_),
+        static_cast<int32_t>(head_size_),
+        static_cast<int32_t>(head_size_),
+        static_cast<int32_t>(attn_metadata.max_query_len),
+        static_cast<int32_t>(attn_metadata.max_seq_len),
+        static_cast<int32_t>(sliding_window_),
+        /*window_size_right=*/0,
+        cu_seqlens_q,
+        cu_seqlens_k_new,
+        seqused_k,
+        k_cache.scalar_type());
     if (fa3_metadata.share_fa3_scheduler_metadata) {
       fa3_metadata.fa3_scheduler_metadata = scheduler_metadata;
     }

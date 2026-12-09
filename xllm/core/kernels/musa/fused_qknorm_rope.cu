@@ -14,9 +14,11 @@ limitations under the License.
 ==============================================================================*/
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/Float8_e4m3fn.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <musa_fp8.h>
 #include <torch/cuda.h>
 
 #include <cmath>
@@ -912,6 +914,426 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope(
   }
   C10_CUDA_CHECK(cudaGetLastError());
   return std::make_tuple(q_out, k_out);
+}
+
+namespace {
+
+__device__ __forceinline__ uint32_t
+fix_fp8_exception_bytes_mrope(uint32_t result, uint64_t input_bits) {
+  const uint32_t value0 = static_cast<uint32_t>(input_bits) & 0xffffu;
+  const uint32_t value1 = static_cast<uint32_t>(input_bits >> 16) & 0xffffu;
+  const uint32_t value2 = static_cast<uint32_t>(input_bits >> 32) & 0xffffu;
+  const uint32_t value3 = static_cast<uint32_t>(input_bits >> 48);
+  const uint32_t mask0 = (value0 & 0x7fffu) > 0x43e8u ? 0xffu : 0u;
+  const uint32_t mask1 = (value1 & 0x7fffu) > 0x43e8u ? 0xff00u : 0u;
+  const uint32_t mask2 = (value2 & 0x7fffu) > 0x43e8u ? 0xff0000u : 0u;
+  const uint32_t mask3 = (value3 & 0x7fffu) > 0x43e8u ? 0xff000000u : 0u;
+  const uint32_t mask = mask0 | mask1 | mask2 | mask3;
+  const uint32_t sign0 =
+      (value0 & 0x7fffu) > 0x7f80u ? 0u : ((value0 >> 8) & 0x80u);
+  const uint32_t sign1 =
+      (value1 & 0x7fffu) > 0x7f80u ? 0u : ((value1 >> 8) & 0x80u);
+  const uint32_t sign2 =
+      (value2 & 0x7fffu) > 0x7f80u ? 0u : ((value2 >> 8) & 0x80u);
+  const uint32_t sign3 =
+      (value3 & 0x7fffu) > 0x7f80u ? 0u : ((value3 >> 8) & 0x80u);
+  const uint32_t nan_bytes = (sign0 | 0x7fu) | ((sign1 | 0x7fu) << 8) |
+                             ((sign2 | 0x7fu) << 16) | ((sign3 | 0x7fu) << 24);
+  return (result & ~mask) | (nan_bytes & mask);
+}
+
+__device__ __forceinline__ uint32_t cvt_bf16x4_bits_to_fp8x4(uint64_t bits) {
+  const uint32_t lower = static_cast<uint32_t>(bits);
+  const uint32_t upper = static_cast<uint32_t>(bits >> 32);
+  const float4 values = make_float4(__uint_as_float(lower << 16),
+                                    __uint_as_float(lower & 0xffff0000u),
+                                    __uint_as_float(upper << 16),
+                                    __uint_as_float(upper & 0xffff0000u));
+  const uint32_t packed = static_cast<uint32_t>(
+      __musa_cvt_float4_to_fp8x4(values, __MT_SATFINITE, __MT_E4M3));
+  return fix_fp8_exception_bytes_mrope(packed, bits);
+}
+
+template <int head_dim, typename Position>
+__global__ void fused_qknorm_partial_mrope_fp8_kernel(
+    void const* __restrict__ qkv_void,
+    uint8_t* __restrict__ q_fp8_out,
+    uint8_t* __restrict__ kv_fp8_out,
+    int const num_tokens,
+    int const num_heads_q,
+    int const num_heads_k,
+    int const total_heads_per_token,
+    int const k_head_offset,
+    int const rotary_dim,
+    float const eps,
+    float const weight_offset,
+    void const* __restrict__ q_weight_void,
+    void const* __restrict__ k_weight_void,
+    void const* __restrict__ cos_sin_cache_void,
+    Position const* __restrict__ positions,
+    int64_t const axis_stride,
+    int64_t const position_stride,
+    int const time_section,
+    int const height_section,
+    int const width_section,
+    bool const mrope_interleaved) {
+  static_assert(head_dim == 128 || head_dim == 256,
+                "fused_qknorm_partial_mrope_fp8 supports head_dim 128 or 256");
+  constexpr int kNumElemsPerThread = head_dim / 32;  // 4 or 8
+  constexpr int kElemSizeBytes = kNumElemsPerThread * sizeof(__nv_bfloat16);
+  constexpr int kVecSize = kElemSizeBytes / 4;
+  using vec_T = typename packed_as<uint, kVecSize>::type;
+
+  int const warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  int const lane_id = threadIdx.x % 32;
+  int const heads_per_token = num_heads_q + 2 * num_heads_k;
+  int const total_warps = num_tokens * heads_per_token;
+  if (warp_id >= total_warps) {
+    return;
+  }
+
+  int const token_idx = warp_id / heads_per_token;
+  int const local_head_idx = warp_id % heads_per_token;
+  __nv_bfloat16 const* qkv = static_cast<__nv_bfloat16 const*>(qkv_void);
+
+  // V heads: direct BF16 -> FP8 E4M3FN cast into second half of kv_fp8_out.
+  if (local_head_idx >= num_heads_q + num_heads_k) {
+    int const v_head_idx = local_head_idx - (num_heads_q + num_heads_k);
+    int64_t const src_offset =
+        (static_cast<int64_t>(token_idx) * total_heads_per_token +
+         static_cast<int64_t>(k_head_offset + num_heads_k + v_head_idx)) *
+            head_dim +
+        lane_id * kNumElemsPerThread;
+    vec_T vec = *reinterpret_cast<vec_T const*>(&qkv[src_offset]);
+    int64_t const dst = (static_cast<int64_t>(token_idx) * (2 * num_heads_k) +
+                         num_heads_k + v_head_idx) *
+                            head_dim +
+                        lane_id * kNumElemsPerThread;
+    if constexpr (kNumElemsPerThread == 8) {
+      uint64_t const bits0 =
+          static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32);
+      uint64_t const bits1 =
+          static_cast<uint64_t>(vec.z) | (static_cast<uint64_t>(vec.w) << 32);
+      uint2 out_fp8;
+      out_fp8.x = cvt_bf16x4_bits_to_fp8x4(bits0);
+      out_fp8.y = cvt_bf16x4_bits_to_fp8x4(bits1);
+      *reinterpret_cast<uint2*>(&kv_fp8_out[dst]) = out_fp8;
+    } else {
+      uint64_t const bits0 =
+          static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32);
+      *reinterpret_cast<uint32_t*>(&kv_fp8_out[dst]) =
+          cvt_bf16x4_bits_to_fp8x4(bits0);
+    }
+    return;
+  }
+
+  __nv_bfloat16 const* q_weight =
+      static_cast<__nv_bfloat16 const*>(q_weight_void);
+  __nv_bfloat16 const* k_weight =
+      static_cast<__nv_bfloat16 const*>(k_weight_void);
+  __nv_bfloat16 const* cos_sin_cache =
+      static_cast<__nv_bfloat16 const*>(cos_sin_cache_void);
+
+  bool const is_q = local_head_idx < num_heads_q;
+  int const head_idx = is_q ? local_head_idx : local_head_idx - num_heads_q;
+
+  int64_t const src_head_offset =
+      static_cast<int64_t>(token_idx) * total_heads_per_token * head_dim +
+      static_cast<int64_t>(is_q ? head_idx : (k_head_offset + head_idx)) *
+          head_dim;
+  int64_t const src_thread = src_head_offset + lane_id * kNumElemsPerThread;
+
+  float elements[kNumElemsPerThread];
+  float sum_of_squares = 0.0f;
+  {
+    vec_T vec = *reinterpret_cast<vec_T const*>(&qkv[src_thread]);
+#pragma unroll
+    for (int i = 0; i < kNumElemsPerThread; ++i) {
+      float const fval =
+          static_cast<float>(*(reinterpret_cast<__nv_bfloat16*>(&vec) + i));
+      sum_of_squares += fval * fval;
+      elements[i] = fval;
+    }
+  }
+
+  sum_of_squares = warp_reduce_sum(sum_of_squares);
+  float const rms_rcp =
+      fast_rsqrt(sum_of_squares / static_cast<float>(head_dim) + eps);
+
+#pragma unroll
+  for (int i = 0; i < kNumElemsPerThread; ++i) {
+    int const dim = lane_id * kNumElemsPerThread + i;
+    float weight = is_q ? static_cast<float>(q_weight[dim])
+                        : static_cast<float>(k_weight[dim]);
+    weight += weight_offset;
+    elements[i] = static_cast<float>(
+        static_cast<__nv_bfloat16>(elements[i] * rms_rcp * weight));
+  }
+
+  int const half_rotary_dim = rotary_dim / 2;
+  int const pair_offset = half_rotary_dim / kNumElemsPerThread;
+  int const rotary_lanes = 2 * pair_offset;
+  int const partner =
+      (lane_id < pair_offset)
+          ? (lane_id + pair_offset)
+          : ((lane_id < rotary_lanes) ? (lane_id - pair_offset) : lane_id);
+
+  int64_t const pos0 = static_cast<int64_t>(
+      positions[0 * axis_stride +
+                static_cast<int64_t>(token_idx) * position_stride]);
+  int64_t const pos1 = static_cast<int64_t>(
+      positions[1 * axis_stride +
+                static_cast<int64_t>(token_idx) * position_stride]);
+  int64_t const pos2 = static_cast<int64_t>(
+      positions[2 * axis_stride +
+                static_cast<int64_t>(token_idx) * position_stride]);
+
+#pragma unroll
+  for (int i = 0; i < kNumElemsPerThread; ++i) {
+    float const other = __shfl_sync(kFinalMask, elements[i], partner);
+    if (lane_id < rotary_lanes) {
+      int const freq_idx =
+          (lane_id < pair_offset ? lane_id : (lane_id - pair_offset)) *
+              kNumElemsPerThread +
+          i;
+      int axis_idx = 0;
+      if (mrope_interleaved) {
+        int const phase = freq_idx % 3;
+        if (phase == 1 && freq_idx < height_section * 3) {
+          axis_idx = 1;
+        } else if (phase == 2 && freq_idx < width_section * 3) {
+          axis_idx = 2;
+        }
+      } else if (freq_idx >= time_section + height_section) {
+        axis_idx = 2;
+      } else if (freq_idx >= time_section) {
+        axis_idx = 1;
+      }
+      int64_t const pos =
+          (axis_idx == 0) ? pos0 : ((axis_idx == 1) ? pos1 : pos2);
+      __nv_bfloat16 const* cache_ptr = cos_sin_cache + pos * rotary_dim;
+      float const cosine = static_cast<float>(xllm_ldg(cache_ptr + freq_idx));
+      float const sine =
+          static_cast<float>(xllm_ldg(cache_ptr + half_rotary_dim + freq_idx));
+      if (lane_id < pair_offset) {
+        elements[i] = elements[i] * cosine - other * sine;
+      } else {
+        elements[i] = elements[i] * cosine + other * sine;
+      }
+    }
+  }
+
+  vec_T bf16_vec;
+#pragma unroll
+  for (int i = 0; i < kNumElemsPerThread; ++i) {
+    *(reinterpret_cast<__nv_bfloat16*>(&bf16_vec) + i) =
+        static_cast<__nv_bfloat16>(elements[i]);
+  }
+
+  uint8_t* dst_base = is_q ? q_fp8_out : kv_fp8_out;
+  int64_t const dst =
+      is_q ? ((static_cast<int64_t>(token_idx) * num_heads_q + head_idx) *
+                  head_dim +
+              lane_id * kNumElemsPerThread)
+           : ((static_cast<int64_t>(token_idx) * (2 * num_heads_k) + head_idx) *
+                  head_dim +
+              lane_id * kNumElemsPerThread);
+  if constexpr (kNumElemsPerThread == 8) {
+    uint64_t const bits0 = static_cast<uint64_t>(bf16_vec.x) |
+                           (static_cast<uint64_t>(bf16_vec.y) << 32);
+    uint64_t const bits1 = static_cast<uint64_t>(bf16_vec.z) |
+                           (static_cast<uint64_t>(bf16_vec.w) << 32);
+    uint2 out_fp8;
+    out_fp8.x = cvt_bf16x4_bits_to_fp8x4(bits0);
+    out_fp8.y = cvt_bf16x4_bits_to_fp8x4(bits1);
+    *reinterpret_cast<uint2*>(&dst_base[dst]) = out_fp8;
+  } else {
+    uint64_t const bits0 = static_cast<uint64_t>(bf16_vec.x) |
+                           (static_cast<uint64_t>(bf16_vec.y) << 32);
+    *reinterpret_cast<uint32_t*>(&dst_base[dst]) =
+        cvt_bf16x4_bits_to_fp8x4(bits0);
+  }
+}
+
+template <typename Position>
+void launch_fused_qknorm_partial_mrope_fp8(void const* qkv,
+                                           uint8_t* q_fp8_out,
+                                           uint8_t* kv_fp8_out,
+                                           int const num_tokens,
+                                           int const num_heads_q,
+                                           int const num_heads_k,
+                                           int const total_heads_per_token,
+                                           int const k_head_offset,
+                                           int const head_dim,
+                                           int const rotary_dim,
+                                           float const eps,
+                                           float const weight_offset,
+                                           void const* q_weight,
+                                           void const* k_weight,
+                                           void const* cos_sin_cache,
+                                           Position const* positions,
+                                           int64_t const axis_stride,
+                                           int64_t const position_stride,
+                                           int const time_section,
+                                           int const height_section,
+                                           int const width_section,
+                                           bool const mrope_interleaved,
+                                           cudaStream_t stream) {
+  constexpr int kBlockSize = 256;
+  constexpr int kWarpsPerBlock = kBlockSize / 32;
+  int const total_warps = num_tokens * (num_heads_q + 2 * num_heads_k);
+  int const grid_size = div_up(total_warps, kWarpsPerBlock);
+#define LAUNCH_MROPE_FP8_HD(HD)                                     \
+  fused_qknorm_partial_mrope_fp8_kernel<HD, Position>               \
+      <<<grid_size, kBlockSize, 0, stream>>>(qkv,                   \
+                                             q_fp8_out,             \
+                                             kv_fp8_out,            \
+                                             num_tokens,            \
+                                             num_heads_q,           \
+                                             num_heads_k,           \
+                                             total_heads_per_token, \
+                                             k_head_offset,         \
+                                             rotary_dim,            \
+                                             eps,                   \
+                                             weight_offset,         \
+                                             q_weight,              \
+                                             k_weight,              \
+                                             cos_sin_cache,         \
+                                             positions,             \
+                                             axis_stride,           \
+                                             position_stride,       \
+                                             time_section,          \
+                                             height_section,        \
+                                             width_section,         \
+                                             mrope_interleaved)
+  if (head_dim == 128) {
+    LAUNCH_MROPE_FP8_HD(128);
+  } else if (head_dim == 256) {
+    LAUNCH_MROPE_FP8_HD(256);
+  } else {
+    CHECK(false) << "Unsupported head_dim for fused_qk_norm_partial_mrope_fp8: "
+                 << head_dim;
+  }
+#undef LAUNCH_MROPE_FP8_HD
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved) {
+  CHECK(qkv.dim() == 2);
+  CHECK(qkv.is_contiguous());
+  CHECK(qkv.scalar_type() == torch::kBFloat16);
+  CHECK(positions.dim() == 2);
+  CHECK(positions.size(0) == 3);
+  CHECK(positions.size(1) == qkv.size(0));
+  CHECK(mrope_section.size() == 3u);
+  CHECK(head_dim == 128 || head_dim == 256);
+  const int64_t elems_per_thread = head_dim / 32;
+  CHECK(rotary_dim > 0);
+  CHECK(rotary_dim <= head_dim);
+  CHECK((rotary_dim / 2) % elems_per_thread == 0);
+  CHECK(qkv.size(1) % head_dim == 0);
+
+  const int64_t num_tokens = qkv.size(0);
+  const int64_t total_heads_per_token = qkv.size(1) / head_dim;
+  CHECK(total_heads_per_token >= k_head_offset + 2 * num_heads_k);
+
+  const auto fp8_opts = qkv.options().dtype(torch::kFloat8_e4m3fn);
+  torch::Tensor q_fp8 =
+      torch::empty({num_tokens, num_heads_q * head_dim}, fp8_opts);
+  torch::Tensor kv_fp8 =
+      torch::empty({num_tokens, 2 * num_heads_k * head_dim}, fp8_opts);
+  if (num_tokens == 0) {
+    return std::make_tuple(q_fp8, kv_fp8);
+  }
+
+  const torch::Tensor cos_sin_contig =
+      cos_sin_cache.scalar_type() == torch::kBFloat16 &&
+              cos_sin_cache.is_contiguous()
+          ? cos_sin_cache
+          : cos_sin_cache.to(torch::kBFloat16).contiguous();
+  const torch::Tensor q_w_contig =
+      q_weight.is_contiguous() ? q_weight : q_weight.contiguous();
+  const torch::Tensor k_w_contig =
+      k_weight.is_contiguous() ? k_weight : k_weight.contiguous();
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(qkv));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  auto* q_fp8_ptr =
+      reinterpret_cast<uint8_t*>(q_fp8.data_ptr<c10::Float8_e4m3fn>());
+  auto* kv_fp8_ptr =
+      reinterpret_cast<uint8_t*>(kv_fp8.data_ptr<c10::Float8_e4m3fn>());
+  if (positions.scalar_type() == torch::kInt64) {
+    launch_fused_qknorm_partial_mrope_fp8<int64_t>(
+        qkv.data_ptr(),
+        q_fp8_ptr,
+        kv_fp8_ptr,
+        static_cast<int>(num_tokens),
+        static_cast<int>(num_heads_q),
+        static_cast<int>(num_heads_k),
+        static_cast<int>(total_heads_per_token),
+        static_cast<int>(k_head_offset),
+        static_cast<int>(head_dim),
+        static_cast<int>(rotary_dim),
+        static_cast<float>(eps),
+        /*weight_offset=*/1.0f,
+        q_w_contig.data_ptr(),
+        k_w_contig.data_ptr(),
+        cos_sin_contig.data_ptr(),
+        positions.data_ptr<int64_t>(),
+        positions.stride(0),
+        positions.stride(1),
+        static_cast<int>(mrope_section[0]),
+        static_cast<int>(mrope_section[1]),
+        static_cast<int>(mrope_section[2]),
+        mrope_interleaved,
+        stream);
+  } else if (positions.scalar_type() == torch::kInt32) {
+    launch_fused_qknorm_partial_mrope_fp8<int32_t>(
+        qkv.data_ptr(),
+        q_fp8_ptr,
+        kv_fp8_ptr,
+        static_cast<int>(num_tokens),
+        static_cast<int>(num_heads_q),
+        static_cast<int>(num_heads_k),
+        static_cast<int>(total_heads_per_token),
+        static_cast<int>(k_head_offset),
+        static_cast<int>(head_dim),
+        static_cast<int>(rotary_dim),
+        static_cast<float>(eps),
+        /*weight_offset=*/1.0f,
+        q_w_contig.data_ptr(),
+        k_w_contig.data_ptr(),
+        cos_sin_contig.data_ptr(),
+        positions.data_ptr<int32_t>(),
+        positions.stride(0),
+        positions.stride(1),
+        static_cast<int>(mrope_section[0]),
+        static_cast<int>(mrope_section[1]),
+        static_cast<int>(mrope_section[2]),
+        mrope_interleaved,
+        stream);
+  } else {
+    CHECK(false)
+        << "Unsupported positions dtype for fused_qk_norm_partial_mrope_fp8: "
+        << positions.scalar_type();
+  }
+  C10_CUDA_CHECK(cudaGetLastError());
+  return std::make_tuple(q_fp8, kv_fp8);
 }
 
 }  // namespace xllm::kernel::musa

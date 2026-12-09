@@ -779,7 +779,7 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
       }
       torch::Tensor target_out = slice_seq_contig(core_attn_out);
       const bool use_direct_out =
-          (seg_len % 64 == 0) && target_out.size(0) == 1 &&
+          (seg_len > 0) && target_out.size(0) == 1 &&
           target_out.is_contiguous() &&
           target_out.scalar_type() == seg_params.v.scalar_type() &&
           target_out.device() == seg_params.v.device();

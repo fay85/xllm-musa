@@ -225,6 +225,11 @@ torch::Tensor fa3_prefill_scheduler_metadata(
     const torch::Tensor& seqused_k,
     torch::ScalarType kv_dtype = torch::kBFloat16);
 
+bool fa3_prefill_accepts_fp8_query(int64_t num_heads_q,
+                                   int64_t num_heads_kv,
+                                   int32_t batch_size,
+                                   torch::ScalarType kv_dtype);
+
 void fa3_prefill_paged(const torch::Tensor& query,
                        const torch::Tensor& k_cache,
                        const torch::Tensor& v_cache,
@@ -300,6 +305,25 @@ void fused_qk_norm_rope(torch::Tensor& qkv,
                         int64_t k_head_offset = 0);
 
 std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved);
+
+// Fused QK-norm + partial 3-axis mRoPE + FP8 E4M3FN cast for Q, K, and V.
+// Returns (q_fp8 [T, num_heads_q * head_dim], kv_fp8 [T, 2 * num_heads_k *
+// head_dim]) where kv_fp8 packs K followed by V per token, bit-exact with
+// separate fused_qk_norm_partial_mrope + cat(k, v) + query_cast_fp8_e4m3.
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
     const torch::Tensor& qkv,
     int64_t num_heads_q,
     int64_t num_heads_k,

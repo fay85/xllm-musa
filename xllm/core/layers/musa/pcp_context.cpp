@@ -65,7 +65,7 @@ constexpr int32_t kSupportedCpSize = 2;
 // causal attention over (query, key) pairs, whose keys include the rows
 // already in the cache, and writing the K/V rows of the other rank into its
 // cache. Measured for Qwen3.8 FP8 on MTT S5000.
-constexpr double kDefaultAttentionCostPerPair = 4.8e-6;
+constexpr double kDefaultAttentionCostPerPair = 8.5e-6;
 constexpr double kOtherRankKvCostPerRow = 0.04;
 
 double attention_cost_per_pair() {
@@ -1371,6 +1371,67 @@ void expect_prefix_kv(int64_t num_kv_heads,
           : projected_options;
   expect_prefix_rows(
       {first_rows, 2 * num_kv_heads * head_dim}, wire_options, context);
+}
+
+bool uses_fp8_kv_wire(torch::ScalarType cache_dtype,
+                      torch::ScalarType compute_dtype) {
+  return pcp_use_fp8_kv_wire(cache_dtype, compute_dtype);
+}
+
+void exchange_kv_fp8(const torch::Tensor& local_kv_fp8,
+                     int64_t num_kv_heads,
+                     int64_t head_dim,
+                     KVCache& kv_cache,
+                     Context& context) {
+  CHECK_EQ(local_kv_fp8.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK(local_kv_fp8.is_contiguous());
+  const int64_t kv_size = num_kv_heads * head_dim;
+  CHECK_EQ(local_kv_fp8.size(/*dim=*/-1), 2 * kv_size);
+  const torch::Tensor k_cache = kv_cache.get_k_cache();
+  const torch::Tensor v_cache = kv_cache.get_v_cache();
+  CHECK_EQ(k_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  write_kv_rows(local_kv_fp8,
+                slots_of(context, context.cp_rank),
+                k_cache,
+                v_cache,
+                num_kv_heads,
+                head_dim);
+  torch::Tensor wire_kv = local_kv_fp8.view(torch::kUInt8);
+  if (context.cp_rank == 0) {
+    send_prefix_rows(wire_kv, context);
+  } else {
+    const torch::Tensor prefix_kv = take_prefix_rows(context);
+    CHECK_EQ(prefix_kv.scalar_type(), wire_kv.scalar_type());
+    CHECK_EQ(prefix_kv.device(), wire_kv.device());
+    CHECK_EQ(prefix_kv.size(/*dim=*/-1), 2 * kv_size);
+    write_kv_rows(prefix_kv.view(torch::kFloat8_e4m3fn),
+                  slots_of(context, /*rank=*/0),
+                  k_cache,
+                  v_cache,
+                  num_kv_heads,
+                  head_dim);
+  }
+  if (!context.replicate_final_state) {
+    return;
+  }
+  const int32_t root_rank = last_rank(context);
+  DeferredKv deferred;
+  deferred.rows = context.cp_rank == root_rank
+                      ? wire_kv
+                      : torch::empty({rows_of(context, root_rank), 2 * kv_size},
+                                     wire_kv.options());
+  deferred.k_cache = k_cache;
+  deferred.v_cache = v_cache;
+  deferred.num_kv_heads = num_kv_heads;
+  deferred.head_dim = head_dim;
+  deferred.is_fp8_wire = true;
+  if (pcp_async_deferred_enabled() &&
+      !(pcp_custom_ar_requested() && pcp_custom_dtype(deferred.rows) &&
+        musa_custom_allreduce_enabled(context.cp_group))) {
+    deferred.work = context.cp_group->broadcast_async(deferred.rows, root_rank);
+  }
+  context.deferred_kv.emplace_back(std::move(deferred));
 }
 
 void exchange_kv(const torch::Tensor& key,

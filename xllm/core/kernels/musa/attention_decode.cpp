@@ -64,9 +64,12 @@ torch::Tensor fa3_kernel_query(const torch::Tensor& query,
     return query;
   }
   CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(gqa_ratio, 6) << "FP8 KV FA3 kernels are built for GQA 6 head 256";
+  if (query.scalar_type() == torch::kFloat8_e4m3fn) {
+    return query.is_contiguous() ? query : query.contiguous();
+  }
   CHECK_EQ(query.scalar_type(), torch::kBFloat16)
       << "FP8 KV FA3 quantizes a bf16 query";
-  CHECK_EQ(gqa_ratio, 6) << "FP8 KV FA3 kernels are built for GQA 6 head 256";
   return query_cast_fp8_e4m3(query);
 }
 constexpr int64_t kFa3PageSize = 64;
@@ -93,7 +96,7 @@ int64_t fa3_paged_prefill_num_splits(int32_t batch_size,
   if (env_splits >= 0) {
     return env_splits;
   }
-  // When Q-tiles already saturate >= 2 full waves across MP31 (60 SMs),
+  // When Q-tiles already saturate >= 2 full waves across MP31 (56 SMs target),
   // Split-KV adds heavy FP32 partial-output writes and FmhaFwdCombine overhead
   // (~0.5 ms/layer) without accelerating FMHA forward.
   if (num_heads_kv > 0 && tile_m > 0 && max_seqlen_q > 0) {
@@ -102,7 +105,7 @@ int64_t fa3_paged_prefill_num_splits(int32_t batch_size,
         (max_seqlen_q * gqa_ratio + tile_m - 1) / tile_m;
     const int64_t total_mblocks =
         static_cast<int64_t>(batch_size) * num_heads_kv * num_m_blocks;
-    if (total_mblocks >= 120) {
+    if (total_mblocks >= 112) {
       return 1;
     }
   }
@@ -891,6 +894,17 @@ torch::Tensor fa3_prefill_scheduler_metadata(
   return metadata;
 }
 
+bool fa3_prefill_accepts_fp8_query(int64_t num_heads_q,
+                                   int64_t num_heads_kv,
+                                   int32_t batch_size,
+                                   torch::ScalarType kv_dtype) {
+  if (num_heads_kv <= 0 || num_heads_q % num_heads_kv != 0) {
+    return false;
+  }
+  return use_fp8_paged_prefill_native_contig(
+      num_heads_q / num_heads_kv, batch_size, kv_dtype);
+}
+
 void fa3_prefill_paged(const torch::Tensor& query,
                        const torch::Tensor& k_cache,
                        const torch::Tensor& v_cache,
@@ -954,9 +968,13 @@ void fa3_prefill_paged(const torch::Tensor& query,
 
   if (use_fp8_paged_prefill_native_contig(
           gqa_ratio, batch_size, k_cache.scalar_type())) {
-    CHECK_EQ(query.scalar_type(), torch::kBFloat16);
+    CHECK(query.scalar_type() == torch::kBFloat16 ||
+          query.scalar_type() == torch::kFloat8_e4m3fn);
     CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
-    torch::Tensor query_fp8 = query_cast_fp8_e4m3(query);
+    torch::Tensor query_fp8 =
+        query.scalar_type() == torch::kFloat8_e4m3fn
+            ? (query.is_contiguous() ? query : query.contiguous())
+            : query_cast_fp8_e4m3(query);
     auto [k_contig, v_contig] =
         gather_fp8_paged_kv_contiguous(k_cache, v_cache, page_table, seqused_k);
     TvmffiStreamGuard stream_guard(query.device());

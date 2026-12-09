@@ -1113,19 +1113,18 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
   }
   const bool use_c1_partial_fixed =
       mate_gdn_c1_partial_fixed_enabled() && input_batch == 1 &&
-      inferred_num_seqs == 1 && input_seq_len >= kGdnChunkSize &&
+      inferred_num_seqs == 1 && input_seq_len > 0 &&
       input_seq_len % kGdnChunkSize != 0 &&
       (strided_padded_available || legacy_padded_available);
-  // Full-varlen kernels accept a partial final chunk.
+  // Full-varlen kernels accept a partial final chunk (including T < 64).
   const bool use_unpadded_c1_varlen =
       !use_c1_partial_fixed && mate_gdn_unpadded_c1_enabled() &&
-      input_batch == 1 && inferred_num_seqs == 1 &&
-      input_seq_len >= kGdnChunkSize && input_seq_len % kGdnChunkSize != 0 &&
-      varlen_available;
+      input_batch == 1 && inferred_num_seqs == 1 && input_seq_len > 0 &&
+      input_seq_len % kGdnChunkSize != 0 && varlen_available;
   const bool can_padded_direct_buffers =
       (strided_padded_available || legacy_padded_available) &&
-      !use_c1_partial_fixed && input_batch == 1 && inferred_num_seqs == 1 &&
-      input_seq_len % kGdnChunkSize == 0 &&
+      input_batch == 1 && inferred_num_seqs == 1 &&
+      (input_seq_len % kGdnChunkSize == 0 || use_c1_partial_fixed) &&
       !(params.kkt_output.has_value() && params.kkt_output->defined()) &&
       !mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len);
   const bool use_full_varlen =
@@ -1319,7 +1318,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       CHECK_EQ(h0.size(1), num_v_heads);
       CHECK_EQ(h0.size(2), head_v_dim);
       CHECK_EQ(h0.size(3), head_k_dim);
-      if (params.output.has_value() && params.output->defined()) {
+      if (params.output.has_value() && params.output->defined() &&
+          params.output->size(1) == num_tokens) {
         output = *params.output;
         CHECK_EQ(output.dim(), 4);
         CHECK_EQ(output.size(0), 1);
@@ -1492,7 +1492,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       CHECK_EQ(h0.size(1), num_v_heads);
       CHECK_EQ(h0.size(2), head_v_dim);
       CHECK_EQ(h0.size(3), head_k_dim);
-      if (params.output.has_value() && params.output->defined()) {
+      if (params.output.has_value() && params.output->defined() &&
+          params.output->size(1) == num_tokens) {
         output = *params.output;
         CHECK_EQ(output.dim(), 4);
         CHECK_EQ(output.size(0), batch_size);
