@@ -38,7 +38,8 @@ class SingleCheckpointSlotsScope {
   ~SingleCheckpointSlotsScope();
 
   SingleCheckpointSlotsScope(const SingleCheckpointSlotsScope&) = delete;
-  SingleCheckpointSlotsScope& operator=(const SingleCheckpointSlotsScope&) = delete;
+  SingleCheckpointSlotsScope& operator=(const SingleCheckpointSlotsScope&) =
+      delete;
 
  private:
   const std::vector<int32_t>* previous_;
@@ -52,7 +53,8 @@ class SingleCheckpointWarmupScope {
   ~SingleCheckpointWarmupScope();
 
   SingleCheckpointWarmupScope(const SingleCheckpointWarmupScope&) = delete;
-  SingleCheckpointWarmupScope& operator=(const SingleCheckpointWarmupScope&) = delete;
+  SingleCheckpointWarmupScope& operator=(const SingleCheckpointWarmupScope&) =
+      delete;
 
  private:
   bool previous_;
@@ -63,18 +65,24 @@ bool in_single_checkpoint_warmup();
 // Rows owned by the last rank that earlier ranks write into their KV cache
 // after the layers.
 struct DeferredKv final {
+  c10::intrusive_ptr<c10d::Work> work;
   torch::Tensor rows;
   torch::Tensor k_cache;
   torch::Tensor v_cache;
   int64_t num_kv_heads = 0;
   int64_t head_dim = 0;
+  bool is_fp8_wire = false;
 };
 
 // Recurrent-state rows that earlier ranks copy from the last rank after the
 // layers.
 struct DeferredState final {
+  c10::intrusive_ptr<c10d::Work> work;
+  torch::Tensor rows;
   torch::Tensor cache;
   torch::Tensor indices;
+  int64_t single_slot_id = -1;
+  bool in_place = false;
 };
 
 // Rows from the preceding rank whose transfer was posted ahead of their use.
@@ -93,11 +101,11 @@ struct Context final {
   int32_t cp_rank = 0;
   int32_t batch_size = 1;
   bool is_batch = false;
-  // Rank r owns packed local rows of count (row_offsets[r + 1] - row_offsets[r]).
-  // For single-sequence (!is_batch), rank r owns contiguous global rows
-  // [row_offsets[r], row_offsets[r + 1]). For multi-sequence (is_batch), rank 0
-  // owns all sequences' front halves [f_0, ..., f_{B-1}] and rank 1 owns all
-  // sequences' back halves [r_0, ..., r_{B-1}].
+  // Rank r owns packed local rows of count (row_offsets[r + 1] -
+  // row_offsets[r]). For single-sequence (!is_batch), rank r owns contiguous
+  // global rows [row_offsets[r], row_offsets[r + 1]). For multi-sequence
+  // (is_batch), rank 0 owns all sequences' front halves [f_0, ..., f_{B-1}] and
+  // rank 1 owns all sequences' back halves [r_0, ..., r_{B-1}].
   std::vector<int32_t> row_offsets;
   std::vector<int32_t> rank0_seq_ends;
   int32_t max_rows = 0;
@@ -234,7 +242,8 @@ void send_prefix_cache_row(const torch::Tensor& cache,
 void expect_prefix_kv(int64_t num_kv_heads,
                       int64_t head_dim,
                       const torch::TensorOptions& projected_options,
-                      Context& context);
+                      Context& context,
+                      torch::ScalarType kv_cache_dtype = torch::kBFloat16);
 
 // Writes this rank's key/value rows and every earlier rank's rows into this
 // rank's paged cache.
@@ -249,7 +258,8 @@ void exchange_kv(const torch::Tensor& key,
 // after the layers.
 void defer_final_state(const torch::Tensor& cache,
                        const torch::Tensor& indices,
-                       Context& context);
+                       Context& context,
+                       int64_t single_slot_id = -1);
 
 // Completes the deferred KV and recurrent-state copies and returns the hidden
 // states of every row in rank order.
@@ -257,7 +267,8 @@ torch::Tensor finish(const torch::Tensor& local_hidden_states,
                      Context& context);
 
 // Completes the deferred KV and recurrent-state copies without gathering hidden
-// states across ranks (for intermediate chunks where logits/bootstrap are absent).
+// states across ranks (for intermediate chunks where logits/bootstrap are
+// absent).
 torch::Tensor finish_state_only(const torch::Tensor& local_hidden_states,
                                 Context& context);
 

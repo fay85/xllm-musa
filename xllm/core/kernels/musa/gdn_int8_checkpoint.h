@@ -18,7 +18,9 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace xllm {
@@ -53,10 +55,27 @@ class ScopedGdnSinglepassCheckpointPlan final {
   bool was_written_locally(int32_t ckpt_logical_id) const {
     return written_ckpt_ids_.find(ckpt_logical_id) != written_ckpt_ids_.end();
   }
+  void record_cp2_ownership(int32_t ckpt_logical_id,
+                            bool r0_writes,
+                            bool r1_writes) {
+    cp2_ownership_[ckpt_logical_id] = {r0_writes ? 1 : 0, r1_writes ? 1 : 0};
+  }
+  bool try_get_cp2_ownership(int32_t ckpt_logical_id,
+                             int32_t* w0,
+                             int32_t* w1) const {
+    auto it = cp2_ownership_.find(ckpt_logical_id);
+    if (it == cp2_ownership_.end()) {
+      return false;
+    }
+    *w0 = it->second.first;
+    *w1 = it->second.second;
+    return true;
+  }
 
  private:
   std::vector<GdnSinglepassInteriorTarget> targets_;
   std::unordered_set<int32_t> written_ckpt_ids_;
+  std::unordered_map<int32_t, std::pair<int32_t, int32_t>> cp2_ownership_;
   ScopedGdnSinglepassCheckpointPlan* prev_ = nullptr;
 };
 
@@ -65,8 +84,13 @@ bool has_active_gdn_singlepass_checkpoints();
 std::vector<GdnSinglepassInteriorTarget>
 get_active_gdn_singlepass_checkpoints_for_slot(int32_t live_slot_id);
 
-void init_gdn_int8_checkpoint_pool(const std::vector<::xllm::KVCache>& kv_caches,
-                                   int64_t num_ckpt_slots);
+void record_active_gdn_singlepass_cp2_ownership(int32_t ckpt_logical_id,
+                                                bool r0_writes,
+                                                bool r1_writes);
+
+void init_gdn_int8_checkpoint_pool(
+    const std::vector<::xllm::KVCache>& kv_caches,
+    int64_t num_ckpt_slots);
 
 int64_t get_gdn_int8_checkpoint_slots(
     const std::vector<::xllm::KVCache>& kv_caches);

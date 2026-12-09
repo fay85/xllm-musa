@@ -15,10 +15,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/musa_graph_executor_impl.h"
-#include "core/framework/block/musa/deepseek_v4_prefix_transfer.h"
-#include "core/kernels/musa/gdn_int8_checkpoint.h"
-
 #include <c10/core/Device.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/core/TensorOptions.h>
@@ -34,12 +30,14 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/metrics.h"
+#include "core/framework/block/musa/deepseek_v4_prefix_transfer.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/rec_config.h"
+#include "core/framework/config/scheduler_config.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/kernels/musa/attention_runner.h"
+#include "core/kernels/musa/gdn_int8_checkpoint.h"
 #include "core/kernels/musa/global_capture_instance.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_ops_api.h"
@@ -57,6 +55,7 @@ limitations under the License.
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/musa/graph_memory_policy.h"
 #include "core/runtime/musa/prefill_graph_policy.h"
+#include "core/runtime/musa_graph_executor_impl.h"
 #include "core/util/env_var.h"
 #include "core/util/rec_model_utils.h"
 #include "core/util/utils.h"
@@ -92,11 +91,10 @@ void parse_gdn_singlepass_checkpoints(
 std::vector<int32_t> pcp_bucket_capacities(const ModelInputParams& params,
                                            const runtime::Options& options);
 
-int32_t single_checkpoint_runner_bucket_tokens(
-    uint32_t num_tokens,
-    const ModelInputParams& params,
-    const runtime::Options& options,
-    bool has_interior_checkpoints) {
+int32_t single_checkpoint_runner_bucket_tokens(uint32_t num_tokens,
+                                               const ModelInputParams& params,
+                                               const runtime::Options& options,
+                                               bool has_interior_checkpoints) {
   const auto& host = params.attention.host;
   const auto& type = params.meta.batch_forward_type;
   if (options.is_draft_engine() || options.cp_size() != 2 ||
@@ -108,11 +106,12 @@ int32_t single_checkpoint_runner_bucket_tokens(
       !util::get_bool_env("XLLM_MUSA_PCP", true)) {
     return 0;
   }
-  const int32_t max_chunk =
-      ::xllm::SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const int32_t stride = std::max<int32_t>(
-      1,
-      ::xllm::ExecutionConfig::get_instance().musa_prefill_graph_token_stride());
+  const int32_t max_chunk = ::xllm::SchedulerConfig::get_instance()
+                                .max_tokens_per_chunk_for_prefill();
+  const int32_t stride =
+      std::max<int32_t>(1,
+                        ::xllm::ExecutionConfig::get_instance()
+                            .musa_prefill_graph_token_stride());
   if (max_chunk <= 0 || static_cast<int32_t>(num_tokens) > max_chunk) {
     return 0;
   }
@@ -171,11 +170,10 @@ int32_t single_checkpoint_runner_bucket_tokens(
   return 0;
 }
 
-int32_t single_checkpoint_runner_front_rows(
-    uint32_t num_tokens,
-    const ModelInputParams& params,
-    const runtime::Options& options,
-    bool has_interior_checkpoints) {
+int32_t single_checkpoint_runner_front_rows(uint32_t num_tokens,
+                                            const ModelInputParams& params,
+                                            const runtime::Options& options,
+                                            bool has_interior_checkpoints) {
   const int32_t bucket_tokens = single_checkpoint_runner_bucket_tokens(
       num_tokens, params, options, has_interior_checkpoints);
   if (bucket_tokens <= 0) {
@@ -740,10 +738,9 @@ void restore_linear_attention_state(
     const torch::Tensor& indices) {
   for (IndexedTensorSnapshot& snapshot : snapshots) {
     (void)indices;
-    torch::Tensor dev_rows =
-        snapshot.rows.device() == snapshot.target.device()
-            ? snapshot.rows
-            : snapshot.rows.to(snapshot.target.device());
+    torch::Tensor dev_rows = snapshot.rows.device() == snapshot.target.device()
+                                 ? snapshot.rows
+                                 : snapshot.rows.to(snapshot.target.device());
     snapshot.target.index_copy_(/*dim=*/0, snapshot.indices, dev_rows);
   }
 }
@@ -2992,7 +2989,8 @@ bool MusaGraph::capture(CausalLM* model,
                         : kDecodeCaptureMinFreeBytes);
 
       // torch_musa's MUSAGraph::capture_begin(pool) already activates the
-      // graph capture pool directly via MUSACachingAllocator::beginAllocateToPool.
+      // graph capture pool directly via
+      // MUSACachingAllocator::beginAllocateToPool.
 
       // Begin graph capture (capture_mode defaults to
       // musaStreamCaptureModeGlobal)
@@ -3770,9 +3768,8 @@ bool has_interior_gdn_singlepass_checkpoints(const ModelInputParams& params) {
   for (const auto& transfer : params.block_copy.swap_blocks) {
     const auto decoded =
         ::xllm::musa::decode_deepseek_v4_prefix_transfer(transfer);
-    if (decoded.kind ==
-            ::xllm::musa::DeepseekV4PrefixTransferKind::
-                GDN_SINGLEPASS_CHECKPOINT &&
+    if (decoded.kind == ::xllm::musa::DeepseekV4PrefixTransferKind::
+                            GDN_SINGLEPASS_CHECKPOINT &&
         !decoded.gdn_ckpt_is_end_of_step) {
       return true;
     }
@@ -3784,7 +3781,8 @@ void finalize_gdn_singlepass_checkpoints(
     const std::vector<KVCache>& kv_caches,
     ProcessGroup* cp_group,
     const torch::Device& device,
-    const ::xllm::kernel::musa::ScopedGdnSinglepassCheckpointPlan* interior_plan,
+    const ::xllm::kernel::musa::ScopedGdnSinglepassCheckpointPlan*
+        interior_plan,
     const std::vector<std::pair<int32_t, int32_t>>& end_of_step,
     bool require_written = false) {
   if (::xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches) <= 0) {
@@ -3794,24 +3792,48 @@ void finalize_gdn_singlepass_checkpoints(
       cp_group != nullptr && cp_group->world_size() == 2) {
     const auto& targets = interior_plan->targets();
     const int64_t m = static_cast<int64_t>(targets.size());
-    std::vector<int32_t> wrote_host(static_cast<size_t>(m), 0);
-    for (int64_t i = 0; i < m; ++i) {
-      wrote_host[static_cast<size_t>(i)] =
-          interior_plan->was_written_locally(
-              targets[static_cast<size_t>(i)].ckpt_logical_id)
-              ? 1
-              : 0;
-    }
-    torch::Tensor local_flags =
-        torch::tensor(wrote_host, torch::TensorOptions().dtype(torch::kInt32))
-            .to(device);
-    torch::Tensor gathered =
-        cp_group->allgather_base_sync(local_flags).to(torch::kCPU).contiguous();
-    const int32_t* gptr = gathered.data_ptr<int32_t>();
     const int32_t my_rank = cp_group->rank();
+    std::vector<int32_t> w0_vec(static_cast<size_t>(m), 0);
+    std::vector<int32_t> w1_vec(static_cast<size_t>(m), 0);
+    bool have_cpu_ownership = true;
     for (int64_t i = 0; i < m; ++i) {
-      const int32_t w0 = gptr[i];
-      const int32_t w1 = gptr[m + i];
+      const int32_t ckpt_id = targets[static_cast<size_t>(i)].ckpt_logical_id;
+      const int32_t local_w =
+          interior_plan->was_written_locally(ckpt_id) ? 1 : 0;
+      if (!interior_plan->try_get_cp2_ownership(
+              ckpt_id,
+              &w0_vec[static_cast<size_t>(i)],
+              &w1_vec[static_cast<size_t>(i)]) ||
+          (my_rank == 0 ? w0_vec[static_cast<size_t>(i)]
+                        : w1_vec[static_cast<size_t>(i)]) != local_w) {
+        have_cpu_ownership = false;
+        break;
+      }
+    }
+    if (!have_cpu_ownership) {
+      std::vector<int32_t> wrote_host(static_cast<size_t>(m), 0);
+      for (int64_t i = 0; i < m; ++i) {
+        wrote_host[static_cast<size_t>(i)] =
+            interior_plan->was_written_locally(
+                targets[static_cast<size_t>(i)].ckpt_logical_id)
+                ? 1
+                : 0;
+      }
+      torch::Tensor local_flags =
+          torch::tensor(wrote_host, torch::TensorOptions().dtype(torch::kInt32))
+              .to(device);
+      torch::Tensor gathered = cp_group->allgather_base_sync(local_flags)
+                                   .to(torch::kCPU)
+                                   .contiguous();
+      const int32_t* gptr = gathered.data_ptr<int32_t>();
+      for (int64_t i = 0; i < m; ++i) {
+        w0_vec[static_cast<size_t>(i)] = gptr[i];
+        w1_vec[static_cast<size_t>(i)] = gptr[m + i];
+      }
+    }
+    for (int64_t i = 0; i < m; ++i) {
+      const int32_t w0 = w0_vec[static_cast<size_t>(i)];
+      const int32_t w1 = w1_vec[static_cast<size_t>(i)];
       if (require_written) {
         CHECK(w0 != 0 || w1 != 0) << "GDN checkpoint graph missed a cut";
       }
@@ -3822,8 +3844,8 @@ void finalize_gdn_singlepass_checkpoints(
       const int32_t ckpt_id = targets[static_cast<size_t>(i)].ckpt_logical_id;
       torch::Tensor packet =
           (my_rank == owner_rank)
-              ? ::xllm::kernel::musa::pack_gdn_int8_checkpoint_slot(
-                    kv_caches, ckpt_id)
+              ? ::xllm::kernel::musa::pack_gdn_int8_checkpoint_slot(kv_caches,
+                                                                    ckpt_id)
               : ::xllm::kernel::musa::allocate_gdn_int8_checkpoint_packet(
                     kv_caches);
       cp_group->broadcast(packet, owner_rank);
@@ -3963,12 +3985,11 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     try {
       graph_params_opt.emplace(
           maybe_precompute_embedding_for_graph(tokens, params));
-      graph = std::make_unique<MusaGraph>(
-          *persistent_param_,
-          device_.index(),
-          get_capture_stream(device_.index()),
-          /*is_piecewise=*/true,
-          /*skip_piecewise_warmup=*/false);
+      graph = std::make_unique<MusaGraph>(*persistent_param_,
+                                          device_.index(),
+                                          get_capture_stream(device_.index()),
+                                          /*is_piecewise=*/true,
+                                          /*skip_piecewise_warmup=*/false);
       graph->gdn_checkpoint_bucket_runner_ = checkpoint_bucket_runner;
       pool_owner = create_vmm_mempool(kPhysicalPoolIdPrefill);
       const c10::musa::MempoolId_t mem_pool =
@@ -4013,8 +4034,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
       if (checkpoint_bucket_runner) {
         COUNTER_INC(musa_gdn_checkpoint_bucket_captures_total);
         LOG(INFO) << "[GDN_CHECKPOINT_BUCKET_CAPTURE] graph=" << stored.get()
-                  << " bucket=" << graph_num_tokens
-                  << " rows=" << n_tokens
+                  << " bucket=" << graph_num_tokens << " rows=" << n_tokens
                   << " batch=" << effective_num_sequences
                   << " targets=" << interior_ckpts.size();
       }
@@ -4040,7 +4060,8 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     if (has_interior_checkpoints) {
       COUNTER_INC(musa_gdn_checkpoint_eager_forwards_total);
     }
-    std::vector<::xllm::kernel::musa::GdnSinglepassInteriorTarget> interior_ckpts;
+    std::vector<::xllm::kernel::musa::GdnSinglepassInteriorTarget>
+        interior_ckpts;
     std::vector<std::pair<int32_t, int32_t>> end_of_step_ckpts;
     if (has_gdn_ckpt_pool) {
       parse_gdn_singlepass_checkpoints(
@@ -4309,7 +4330,8 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
         (args_.model_type() == "deepseek_v4" &&
          options_.enable_speculative_decode() && !options_.is_draft_engine() &&
          params.meta.q_max_seq_len > 1) ||
-        (args_.model_type() == "deepseek_v4_mtp" && options_.is_draft_engine() &&
+        (args_.model_type() == "deepseek_v4_mtp" &&
+         options_.is_draft_engine() &&
          !params.embedding.linear_state_ids.empty() &&
          static_cast<size_t>(n_tokens) >
              params.embedding.linear_state_ids.size());
@@ -4335,14 +4357,14 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
 
     // Early return if conditions are not suitable for graph operations
     if (!seq_len_supported || !graph_capacity_supported) {
-      LOG(WARNING)
-          << "Not suitable for MUSA graph operations (kv_max_seq_len="
-          << params.meta.kv_max_seq_len << ", max_seq_len=" << max_seq_len
-          << ", graph_batch_size=" << graph_batch_size
-          << ", bucket_num_tokens=" << bucket_num_tokens
-          << ", graph_row_capacity=" << graph_row_capacity
-          << ", graph_token_capacity=" << graph_token_capacity
-          << "), falling back to eager mode.";
+      LOG(WARNING) << "Not suitable for MUSA graph operations (kv_max_seq_len="
+                   << params.meta.kv_max_seq_len
+                   << ", max_seq_len=" << max_seq_len
+                   << ", graph_batch_size=" << graph_batch_size
+                   << ", bucket_num_tokens=" << bucket_num_tokens
+                   << ", graph_row_capacity=" << graph_row_capacity
+                   << ", graph_token_capacity=" << graph_token_capacity
+                   << "), falling back to eager mode.";
       ModelInputParams eager_params = params;
       eager_params.enable_graph = false;
       eager_params.attn_metadata.reset();

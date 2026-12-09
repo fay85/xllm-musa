@@ -173,10 +173,14 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
     // storage dtype. The norm weight uses the projection's constructor options;
     // unlike hidden_states.values, it also exists with FP8-only norm output.
     // Posting before the projection preserves overlap with its computation.
+    const torch::ScalarType kv_cache_dtype =
+        kv_cache.get_k_cache().defined() ? kv_cache.get_k_cache().scalar_type()
+                                         : q_norm_->weight().scalar_type();
     musa_pcp::expect_prefix_kv(num_kv_heads_,
                                head_dim_,
                                q_norm_->weight().options(),
-                               *attn_metadata.pcp_context);
+                               *attn_metadata.pcp_context,
+                               kv_cache_dtype);
   }
   torch::Tensor qkv =
       hidden_states.has_fp8() && supports_fp8_input()
@@ -386,10 +390,9 @@ void Qwen3NextAttentionImpl::load_state_dict(const StateDict& state_dict) {
       auto qg_3d = qg_rows.view({num_heads_, 2 * head_dim_, hidden});
       auto q_part = qg_3d.slice(1, 0, head_dim_);
       auto g_part = qg_3d.slice(1, head_dim_, 2 * head_dim_);
-      auto reordered = torch::cat(
-          {q_part.reshape({q_size_, hidden}),
-           g_part.reshape({q_size_, hidden})},
-          0);
+      auto reordered = torch::cat({q_part.reshape({q_size_, hidden}),
+                                   g_part.reshape({q_size_, hidden})},
+                                  0);
       qg_rows.copy_(reordered);
       // The FP8 scale blocks must follow the same Q/G row permutation as the
       // checkpoint weights, otherwise each row uses another head's scale.

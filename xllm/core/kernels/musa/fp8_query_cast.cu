@@ -38,7 +38,8 @@ constexpr int32_t kPackedQueryHeadThreads =
 constexpr int32_t kPackedQueryLargeHeadsPerBlock = 4;
 constexpr int64_t kPackedQuerySmallTokenLimit = 16;
 constexpr int32_t kDequantKvThreads = 256;
-constexpr int64_t kDefaultMaxPrefillScratchBlocks = 2048;  // 128K tokens @ page=64
+constexpr int64_t kDefaultMaxPrefillScratchBlocks =
+    2048;  // 128K tokens @ page=64
 
 __host__ __device__ constexpr uint16_t fp8_e4m3fn_to_bf16_bits(uint8_t bits) {
   const uint16_t sign = static_cast<uint16_t>(bits & 0x80u) << 8;
@@ -61,7 +62,8 @@ __host__ __device__ constexpr uint16_t fp8_e4m3fn_to_bf16_bits(uint8_t bits) {
     // E4M3FN NaN -> BF16 quiet NaN preserving sign.
     return sign | 0x7fc0u;
   }
-  // Normal E4M3FN: bias 7 -> BF16 bias 127 (+120), 3-bit mantissa -> 7-bit (<<4).
+  // Normal E4M3FN: bias 7 -> BF16 bias 127 (+120), 3-bit mantissa -> 7-bit
+  // (<<4).
   return sign | static_cast<uint16_t>(((exp + 120u) << 7) | (mant << 4));
 }
 
@@ -79,9 +81,8 @@ static_assert(fp8_e4m3fn_to_bf16_bits(0x7eu) == 0x43e0u);
 static_assert(fp8_e4m3fn_to_bf16_bits(0x7fu) == 0x7fc0u);
 static_assert(fp8_e4m3fn_to_bf16_bits(0xffu) == 0xffc0u);
 
-__device__ __forceinline__ uint64_t lut_fp8x4_to_bf16x4(
-    uint32_t packed,
-    const uint16_t* __restrict__ s_lut) {
+__device__ __forceinline__ uint64_t
+lut_fp8x4_to_bf16x4(uint32_t packed, const uint16_t* __restrict__ s_lut) {
   const uint64_t b0 = s_lut[packed & 0xffu];
   const uint64_t b1 = s_lut[(packed >> 8) & 0xffu];
   const uint64_t b2 = s_lut[(packed >> 16) & 0xffu];
@@ -119,8 +120,9 @@ __global__ void dequant_fp8_paged_kv_to_bf16_kernel(
 
   const int32_t total_kv = seqused_k[0];
   const int64_t active_blocks =
-      total_kv > 0 ? (static_cast<int64_t>(total_kv) + page_size - 1) / page_size
-                   : 0;
+      total_kv > 0
+          ? (static_cast<int64_t>(total_kv) + page_size - 1) / page_size
+          : 0;
   if (logical_block >= active_blocks) {
     return;
   }
@@ -380,10 +382,10 @@ dequant_fp8_paged_kv_to_bf16(const torch::Tensor& k_cache,
           std::min<int64_t>(total_pool_blocks, max_prefill_scratch_blocks())));
 
   const auto bf16_opts = k_cache.options().dtype(torch::kBFloat16);
-  torch::Tensor k_bf16 =
-      torch::empty({scratch_blocks, page_size, n_kv_heads, head_dim}, bf16_opts);
-  torch::Tensor v_bf16 =
-      torch::empty({scratch_blocks, page_size, n_kv_heads, head_dim}, bf16_opts);
+  torch::Tensor k_bf16 = torch::empty(
+      {scratch_blocks, page_size, n_kv_heads, head_dim}, bf16_opts);
+  torch::Tensor v_bf16 = torch::empty(
+      {scratch_blocks, page_size, n_kv_heads, head_dim}, bf16_opts);
   torch::Tensor ident_page_table = torch::empty_like(page_table);
 
   const int64_t page_elems = page_size * n_kv_heads * head_dim;
@@ -398,7 +400,8 @@ dequant_fp8_paged_kv_to_bf16(const torch::Tensor& k_cache,
   dequant_fp8_paged_kv_to_bf16_kernel<<<grid,
                                         kDequantKvThreads,
                                         0,
-                                        current_musa_stream(k_cache.device())>>>(
+                                        current_musa_stream(
+                                            k_cache.device())>>>(
       reinterpret_cast<const uint8_t*>(k_cache.data_ptr<c10::Float8_e4m3fn>()),
       reinterpret_cast<const uint8_t*>(v_cache.data_ptr<c10::Float8_e4m3fn>()),
       page_table.data_ptr<int32_t>(),
@@ -414,6 +417,89 @@ dequant_fp8_paged_kv_to_bf16(const torch::Tensor& k_cache,
       vec8_aligned);
   check_musa_kernel_launch("dequant_fp8_paged_kv_to_bf16");
   return {std::move(k_bf16), std::move(v_bf16), std::move(ident_page_table)};
+}
+
+namespace {
+
+constexpr int32_t kMultiPtrCopyMaxTensors = 128;
+constexpr int32_t kMultiPtrCopyThreads = 256;
+
+struct MultiPtrCopyTable {
+  uint64_t ptrs[kMultiPtrCopyMaxTensors];
+};
+
+template <bool Pack>
+__global__ void multi_ptr_copy_u128_kernel(MultiPtrCopyTable table,
+                                           uint4* __restrict__ packed,
+                                           int64_t vec_per_item) {
+  const int32_t item = static_cast<int32_t>(blockIdx.y);
+  uint4* item_ptr = reinterpret_cast<uint4*>(table.ptrs[item]);
+  uint4* packed_item = packed + static_cast<int64_t>(item) * vec_per_item;
+  const int64_t stride =
+      static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (; idx < vec_per_item; idx += stride) {
+    if constexpr (Pack) {
+      packed_item[idx] = item_ptr[idx];
+    } else {
+      item_ptr[idx] = packed_item[idx];
+    }
+  }
+}
+
+template <bool Pack>
+bool launch_multi_tensor_copy_bytes(const std::vector<torch::Tensor>& tensors,
+                                    const torch::Tensor& packed) {
+  const size_t n = tensors.size();
+  if (n == 0 || n > static_cast<size_t>(kMultiPtrCopyMaxTensors)) {
+    return false;
+  }
+  const int64_t bytes_per_item = static_cast<int64_t>(tensors[0].nbytes());
+  if (bytes_per_item <= 0 || (bytes_per_item % 16) != 0 ||
+      !packed.is_contiguous() ||
+      static_cast<int64_t>(packed.nbytes()) <
+          bytes_per_item * static_cast<int64_t>(n) ||
+      (reinterpret_cast<uintptr_t>(packed.data_ptr()) % 16) != 0) {
+    return false;
+  }
+  const torch::Device dev = packed.device();
+  MultiPtrCopyTable table{};
+  for (size_t i = 0; i < n; ++i) {
+    const torch::Tensor& t = tensors[i];
+    if (!t.defined() || !t.is_contiguous() || t.device() != dev ||
+        static_cast<int64_t>(t.nbytes()) != bytes_per_item ||
+        (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16) != 0) {
+      return false;
+    }
+    table.ptrs[i] = reinterpret_cast<uint64_t>(t.data_ptr());
+  }
+  const int64_t vec_per_item = bytes_per_item / 16;
+  const int64_t target_blocks_per_item = std::max<int64_t>(
+      1,
+      std::min<int64_t>(
+          32,
+          (vec_per_item + kMultiPtrCopyThreads - 1) / kMultiPtrCopyThreads));
+  const dim3 grid(static_cast<uint32_t>(target_blocks_per_item),
+                  static_cast<uint32_t>(n));
+  const XLLMDeviceGuard device_guard(dev);
+  multi_ptr_copy_u128_kernel<Pack>
+      <<<grid, kMultiPtrCopyThreads, 0, current_musa_stream(dev)>>>(
+          table, reinterpret_cast<uint4*>(packed.data_ptr()), vec_per_item);
+  check_musa_kernel_launch(Pack ? "multi_ptr_pack_u128"
+                                : "multi_ptr_unpack_u128");
+  return true;
+}
+
+}  // namespace
+
+bool multi_tensor_pack_bytes(const std::vector<torch::Tensor>& srcs,
+                             torch::Tensor& packed_dst) {
+  return launch_multi_tensor_copy_bytes</*Pack=*/true>(srcs, packed_dst);
+}
+
+bool multi_tensor_unpack_bytes(const torch::Tensor& packed_src,
+                               const std::vector<torch::Tensor>& dsts) {
+  return launch_multi_tensor_copy_bytes</*Pack=*/false>(dsts, packed_src);
 }
 
 }  // namespace xllm::kernel::musa

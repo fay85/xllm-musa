@@ -101,8 +101,8 @@ __global__ void quantize_ssm_to_int8_kernel(
       reinterpret_cast<const SsmT*>(ssm_ptrs[layer]) +
       active_slot * slot_elems + head * head_elems;
   int8_t* __restrict__ dst_q =
-      qdata + ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) *
-                  head_elems;
+      qdata +
+      ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) * head_elems;
   __mt_bfloat16* __restrict__ dst_scale =
       scales +
       ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) * head_k_dim;
@@ -147,12 +147,11 @@ __global__ void dequantize_ssm_from_int8_kernel(
   const int64_t head = static_cast<int64_t>(blockIdx.x);
   const int64_t head_elems = head_v_dim * head_k_dim;
   const int64_t slot_elems = num_heads * head_elems;
-  SsmT* __restrict__ dst =
-      reinterpret_cast<SsmT*>(ssm_ptrs[layer]) + active_slot * slot_elems +
-      head * head_elems;
+  SsmT* __restrict__ dst = reinterpret_cast<SsmT*>(ssm_ptrs[layer]) +
+                           active_slot * slot_elems + head * head_elems;
   const int8_t* __restrict__ src_q =
-      qdata + ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) *
-                  head_elems;
+      qdata +
+      ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) * head_elems;
   const __mt_bfloat16* __restrict__ src_scale =
       scales +
       ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) * head_k_dim;
@@ -161,8 +160,7 @@ __global__ void dequantize_ssm_from_int8_kernel(
        k += static_cast<int64_t>(blockDim.x)) {
     const float q_scale = __bfloat162float(src_scale[k]);
     for (int64_t v = 0; v < head_v_dim; ++v) {
-      const float val =
-          static_cast<float>(src_q[v * head_k_dim + k]) * q_scale;
+      const float val = static_cast<float>(src_q[v * head_k_dim + k]) * q_scale;
       dst[v * head_k_dim + k] = float_to_ssm<SsmT>(val);
     }
   }
@@ -392,8 +390,8 @@ __global__ void quantize_single_layer_ssm_to_int8_kernel(
   const int64_t head_elems = head_v_dim * head_k_dim;
   const SsmT* __restrict__ src = src_layer_ssm + head * head_elems;
   int8_t* __restrict__ dst_q =
-      qdata + ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) *
-                  head_elems;
+      qdata +
+      ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) * head_elems;
   __mt_bfloat16* __restrict__ dst_scale =
       scales +
       ((layer * num_ckpt_slots + ckpt_slot) * num_heads + head) * head_k_dim;
@@ -694,8 +692,8 @@ void init_gdn_int8_checkpoint_pool(
   pool->head_v_dim = head_v_dim;
   pool->head_k_dim = head_k_dim;
   pool->conv_elems_per_slot = conv_elems;
-  pool->num_host_ckpt_slots = static_cast<int64_t>(
-      ::xllm::musa::resolve_gdn_host_ckpt_slots(
+  pool->num_host_ckpt_slots =
+      static_cast<int64_t>(::xllm::musa::resolve_gdn_host_ckpt_slots(
           static_cast<uint32_t>(num_ckpt_slots)));
   pool->q_layer_bytes = num_heads * head_v_dim * head_k_dim;
   pool->s_layer_bytes = num_heads * head_k_dim * 2;
@@ -718,16 +716,16 @@ void init_gdn_int8_checkpoint_pool(
   pool->qdata = torch::empty(
       {pool->num_layers, num_ckpt_slots, num_heads, head_v_dim, head_k_dim},
       torch::TensorOptions().dtype(torch::kInt8).device(*dev));
-  pool->scale = torch::empty(
-      {pool->num_layers, num_ckpt_slots, num_heads, head_k_dim},
-      torch::TensorOptions().dtype(torch::kBFloat16).device(*dev));
-  pool->conv_ckpt = torch::empty(
-      {pool->num_layers, num_ckpt_slots, conv_elems},
-      torch::TensorOptions().dtype(conv_dtype).device(*dev));
+  pool->scale =
+      torch::empty({pool->num_layers, num_ckpt_slots, num_heads, head_k_dim},
+                   torch::TensorOptions().dtype(torch::kBFloat16).device(*dev));
+  pool->conv_ckpt =
+      torch::empty({pool->num_layers, num_ckpt_slots, conv_elems},
+                   torch::TensorOptions().dtype(conv_dtype).device(*dev));
   if (pool->num_host_ckpt_slots > 0) {
-    pool->staging_buf = torch::empty(
-        {pool->total_slot_bytes},
-        torch::TensorOptions().dtype(torch::kUInt8).device(*dev));
+    pool->staging_buf =
+        torch::empty({pool->total_slot_bytes},
+                     torch::TensorOptions().dtype(torch::kUInt8).device(*dev));
   }
 
   torch::Tensor h_ssm_ptrs =
@@ -768,8 +766,8 @@ void init_gdn_int8_checkpoint_pool(
     }
   }
 
-  const int64_t total_bytes = pool->qdata.nbytes() + pool->scale.nbytes() +
-                              pool->conv_ckpt.nbytes();
+  const int64_t total_bytes =
+      pool->qdata.nbytes() + pool->scale.nbytes() + pool->conv_ckpt.nbytes();
   LOG(INFO) << "Initialized MUSA GDN Int8 Checkpoint Pool: layers="
             << pool->num_layers << ", active_slots=" << pool->num_active_slots
             << ", ssm_checkpoint_stride=" << pool->ssm_checkpoint_stride
@@ -881,6 +879,15 @@ ScopedGdnSinglepassCheckpointPlan::~ScopedGdnSinglepassCheckpointPlan() {
 bool has_active_gdn_singlepass_checkpoints() {
   return tls_active_singlepass_plan != nullptr &&
          !tls_active_singlepass_plan->targets().empty();
+}
+
+void record_active_gdn_singlepass_cp2_ownership(int32_t ckpt_logical_id,
+                                                bool r0_writes,
+                                                bool r1_writes) {
+  if (tls_active_singlepass_plan != nullptr) {
+    tls_active_singlepass_plan->record_cp2_ownership(
+        ckpt_logical_id, r0_writes, r1_writes);
+  }
 }
 
 std::vector<GdnSinglepassInteriorTarget>
@@ -1099,12 +1106,18 @@ torch::Tensor pack_gdn_int8_checkpoint_slot(
   CHECK_GE(ckpt_slot, 0);
   CHECK_LT(ckpt_slot, pool->num_ckpt_slots);
   const XLLMOptionalDeviceGuard device_guard(pool->device);
-  torch::Tensor q_part =
-      pool->qdata.select(1, ckpt_slot).contiguous().view(torch::kUInt8).view({-1});
-  torch::Tensor s_part =
-      pool->scale.select(1, ckpt_slot).contiguous().view(torch::kUInt8).view({-1});
-  torch::Tensor c_part =
-      pool->conv_ckpt.select(1, ckpt_slot).contiguous().view(torch::kUInt8).view({-1});
+  torch::Tensor q_part = pool->qdata.select(1, ckpt_slot)
+                             .contiguous()
+                             .view(torch::kUInt8)
+                             .view({-1});
+  torch::Tensor s_part = pool->scale.select(1, ckpt_slot)
+                             .contiguous()
+                             .view(torch::kUInt8)
+                             .view({-1});
+  torch::Tensor c_part = pool->conv_ckpt.select(1, ckpt_slot)
+                             .contiguous()
+                             .view(torch::kUInt8)
+                             .view({-1});
   return torch::cat({q_part, s_part, c_part}, /*dim=*/0);
 }
 
@@ -1131,14 +1144,12 @@ void unpack_gdn_int8_checkpoint_slot(
   torch::Tensor c_dst = pool->conv_ckpt.select(1, ckpt_slot);
   q_dst.copy_(
       packet.narrow(0, 0, q_bytes).view(torch::kInt8).view(q_dst.sizes()));
-  s_dst.copy_(
-      packet.narrow(0, q_bytes, s_bytes)
-          .view(pool->scale.scalar_type())
-          .view(s_dst.sizes()));
-  c_dst.copy_(
-      packet.narrow(0, q_bytes + s_bytes, c_bytes)
-          .view(pool->conv_dtype)
-          .view(c_dst.sizes()));
+  s_dst.copy_(packet.narrow(0, q_bytes, s_bytes)
+                  .view(pool->scale.scalar_type())
+                  .view(s_dst.sizes()));
+  c_dst.copy_(packet.narrow(0, q_bytes + s_bytes, c_bytes)
+                  .view(pool->conv_dtype)
+                  .view(c_dst.sizes()));
 }
 
 void demote_gdn_int8_checkpoint_to_host(
@@ -1238,8 +1249,8 @@ void restore_gdn_int8_checkpoint(std::vector<::xllm::KVCache>& kv_caches,
     qdata = reinterpret_cast<const int8_t*>(stage_ptr);
     scales =
         reinterpret_cast<const __mt_bfloat16*>(stage_ptr + pool->q_slot_bytes);
-    conv_src = reinterpret_cast<uint16_t*>(
-        stage_ptr + pool->q_slot_bytes + pool->s_slot_bytes);
+    conv_src = reinterpret_cast<uint16_t*>(stage_ptr + pool->q_slot_bytes +
+                                           pool->s_slot_bytes);
     effective_num_slots = 1;
     effective_slot = 0;
     LOG_FIRST_N(INFO, 6)

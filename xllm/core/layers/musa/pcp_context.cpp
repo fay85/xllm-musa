@@ -19,8 +19,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/kernels/musa/global_capture_instance.h"
+#include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/ops_api.h"
 #include "core/util/env_var.h"
 
@@ -38,7 +39,8 @@ namespace xllm::layer::musa_pcp {
 namespace {
 
 thread_local BucketInputs* active_bucket_inputs = nullptr;
-thread_local const std::vector<int32_t>* active_single_checkpoint_slots = nullptr;
+thread_local const std::vector<int32_t>* active_single_checkpoint_slots =
+    nullptr;
 std::atomic<bool> active_single_checkpoint_warmup{false};
 
 // Splits land on the 256-row tile of the FP8 prefill GEMMs, where a partial
@@ -164,6 +166,27 @@ bool pcp_custom_ar_requested() {
   return enabled;
 }
 
+bool pcp_async_deferred_enabled() {
+  static const bool enabled =
+      util::get_bool_env("XLLM_MUSA_PCP_ASYNC_DEFERRED", false);
+  return enabled;
+}
+
+bool pcp_coalesce_deferred_enabled() {
+  static const bool enabled =
+      util::get_bool_env("XLLM_MUSA_PCP_COALESCE_DEFERRED", true);
+  return enabled;
+}
+
+bool pcp_use_fp8_kv_wire(torch::ScalarType cache_dtype,
+                         torch::ScalarType compute_dtype) {
+  static const bool enabled =
+      util::get_bool_env("XLLM_MUSA_PCP_FP8_KV_WIRE", true);
+  return enabled && !pcp_custom_ar_requested() &&
+         cache_dtype == torch::kFloat8_e4m3fn &&
+         compute_dtype == torch::kBFloat16;
+}
+
 // CP=2 broadcast and allgather, expressed as a sum all-reduce. Chunks stay
 // inside the 8MiB custom-allreduce buffer. Both ranks must call together.
 std::optional<torch::Tensor> custom_sum(torch::Tensor input,
@@ -253,8 +276,24 @@ void broadcast_rows(torch::Tensor& rows, int32_t root_rank, Context& context) {
 void broadcast_cache_rows(torch::Tensor& cache,
                           const torch::Tensor& indices,
                           int32_t root_rank,
-                          Context& context) {
-  torch::Tensor rows = cache.index_select(/*dim=*/0, indices);
+                          Context& context,
+                          int64_t single_slot_id = -1) {
+  if (single_slot_id >= 0 && single_slot_id < cache.size(0) &&
+      indices.numel() == 1 && cache.is_contiguous()) {
+    // Eager single-sequence path: operate directly on the contiguous cache slot
+    // view, eliminating index_select on both ranks and index_put_ on receiver.
+    torch::Tensor slot_view = cache.narrow(/*dim=*/0, single_slot_id, 1);
+    broadcast_rows(slot_view, root_rank, context);
+    return;
+  }
+  torch::Tensor rows;
+  if (context.cp_rank == root_rank) {
+    rows = cache.index_select(/*dim=*/0, indices);
+  } else {
+    std::vector<int64_t> recv_shape = cache.sizes().vec();
+    recv_shape[0] = indices.numel();
+    rows = torch::empty(recv_shape, cache.options());
+  }
   broadcast_rows(rows, root_rank, context);
   if (context.cp_rank != root_rank) {
     cache.index_put_({indices}, rows);
@@ -338,10 +377,10 @@ std::vector<int32_t> multibatch_front_lens(
     const int32_t stride = static_cast<int32_t>(
         util::get_int_env("XLLM_MUSA_PCP_LOCAL_TOKEN_STRIDE", 1024));
     if (stride > 0 && stride % kBatchRowAlignment == 0) {
-      const int64_t total = std::accumulate(
-          q_seq_lens.begin(), q_seq_lens.end(), int64_t{0});
-      int64_t first = std::accumulate(
-          front_lens.begin(), front_lens.end(), int64_t{0});
+      const int64_t total =
+          std::accumulate(q_seq_lens.begin(), q_seq_lens.end(), int64_t{0});
+      int64_t first =
+          std::accumulate(front_lens.begin(), front_lens.end(), int64_t{0});
       const int64_t min_local_cap =
           ((total + 2 * static_cast<int64_t>(stride) - 1) /
            (2 * static_cast<int64_t>(stride))) *
@@ -626,7 +665,8 @@ const std::vector<int32_t>* single_checkpoint_slots() {
 
 SingleCheckpointWarmupScope::SingleCheckpointWarmupScope()
     : previous_(active_single_checkpoint_warmup.exchange(
-          true, std::memory_order_acq_rel)) {}
+          true,
+          std::memory_order_acq_rel)) {}
 
 SingleCheckpointWarmupScope::~SingleCheckpointWarmupScope() {
   active_single_checkpoint_warmup.store(previous_, std::memory_order_release);
@@ -846,7 +886,8 @@ void build_context(const AttentionMetadata& global_metadata,
           /*dim=*/0, /*start=*/2 * (b_i64 + 1) + b_i64, /*length=*/b_i64);
     }
     const bool capturing =
-        xllm::runtime::musa::GlobalCaptureInstance::get_instance().is_capturing();
+        xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+            .is_capturing();
     if (capturing) {
       if (is_rank0) {
         local.kv_cu_seq_lens = global_metadata.kv_cu_seq_lens -
@@ -1008,12 +1049,12 @@ torch::Tensor shard_rows(const torch::Tensor& global,
                          int64_t dim) {
   if (context.is_batch) {
     const int64_t norm_dim = dim < 0 ? global.dim() + dim : dim;
-    const torch::Tensor& raw_idx =
-        context.cp_rank == 0 ? context.rank0_row_indices
-                             : context.rank1_row_indices;
-    const torch::Tensor idx =
-        raw_idx.device() == global.device() ? raw_idx
-                                            : raw_idx.to(global.device());
+    const torch::Tensor& raw_idx = context.cp_rank == 0
+                                       ? context.rank0_row_indices
+                                       : context.rank1_row_indices;
+    const torch::Tensor idx = raw_idx.device() == global.device()
+                                  ? raw_idx
+                                  : raw_idx.to(global.device());
     return global.index_select(norm_dim, idx).contiguous();
   }
   return global
@@ -1192,15 +1233,21 @@ void send_prefix_cache_row(const torch::Tensor& cache,
 void expect_prefix_kv(int64_t num_kv_heads,
                       int64_t head_dim,
                       const torch::TensorOptions& projected_options,
-                      Context& context) {
-  const torch::ScalarType wire_dtype = projected_options.dtype().toScalarType();
-  CHECK(wire_dtype == torch::kBFloat16 || wire_dtype == torch::kFloat16 ||
-        wire_dtype == torch::kFloat32)
+                      Context& context,
+                      torch::ScalarType kv_cache_dtype) {
+  const torch::ScalarType compute_dtype =
+      projected_options.dtype().toScalarType();
+  CHECK(compute_dtype == torch::kBFloat16 || compute_dtype == torch::kFloat16 ||
+        compute_dtype == torch::kFloat32)
       << "PCP KV receive requires the projection compute dtype, not the cache "
          "storage dtype";
   const int64_t first_rows = rows_of(context, /*rank=*/0);
+  const torch::TensorOptions wire_options =
+      pcp_use_fp8_kv_wire(kv_cache_dtype, compute_dtype)
+          ? projected_options.dtype(torch::kUInt8)
+          : projected_options;
   expect_prefix_rows(
-      {first_rows, 2 * num_kv_heads * head_dim}, projected_options, context);
+      {first_rows, 2 * num_kv_heads * head_dim}, wire_options, context);
 }
 
 void exchange_kv(const torch::Tensor& key,
@@ -1220,20 +1267,41 @@ void exchange_kv(const torch::Tensor& key,
       {key.reshape({-1, kv_size}), value.reshape({-1, kv_size})}, /*dim=*/-1);
   const torch::Tensor k_cache = kv_cache.get_k_cache();
   const torch::Tensor v_cache = kv_cache.get_v_cache();
-  write_kv_rows(local_kv,
-                slots_of(context, context.cp_rank),
-                k_cache,
-                v_cache,
-                num_kv_heads,
-                head_dim);
+  const bool fp8_wire =
+      pcp_use_fp8_kv_wire(k_cache.scalar_type(), key.scalar_type());
+  torch::Tensor wire_kv;
+  if (fp8_wire) {
+    const int64_t num_tokens = local_kv.size(0);
+    torch::Tensor local_kv_fp8 =
+        xllm::kernel::musa::query_cast_fp8_e4m3(
+            local_kv.view({num_tokens, 2 * num_kv_heads, head_dim}))
+            .view({num_tokens, 2 * kv_size});
+    write_kv_rows(local_kv_fp8,
+                  slots_of(context, context.cp_rank),
+                  k_cache,
+                  v_cache,
+                  num_kv_heads,
+                  head_dim);
+    wire_kv = local_kv_fp8.view(torch::kUInt8);
+  } else {
+    write_kv_rows(local_kv,
+                  slots_of(context, context.cp_rank),
+                  k_cache,
+                  v_cache,
+                  num_kv_heads,
+                  head_dim);
+    wire_kv = local_kv;
+  }
   if (context.cp_rank == 0) {
-    send_prefix_rows(local_kv, context);
+    send_prefix_rows(wire_kv, context);
   } else {
     const torch::Tensor prefix_kv = take_prefix_rows(context);
-    CHECK_EQ(prefix_kv.scalar_type(), local_kv.scalar_type());
-    CHECK_EQ(prefix_kv.device(), local_kv.device());
+    CHECK_EQ(prefix_kv.scalar_type(), wire_kv.scalar_type());
+    CHECK_EQ(prefix_kv.device(), wire_kv.device());
     CHECK_EQ(prefix_kv.size(/*dim=*/-1), 2 * kv_size);
-    write_kv_rows(prefix_kv,
+    const torch::Tensor prefix_kv_write =
+        fp8_wire ? prefix_kv.view(torch::kFloat8_e4m3fn) : prefix_kv;
+    write_kv_rows(prefix_kv_write,
                   slots_of(context, /*rank=*/0),
                   k_cache,
                   v_cache,
@@ -1246,34 +1314,231 @@ void exchange_kv(const torch::Tensor& key,
   const int32_t root_rank = last_rank(context);
   DeferredKv deferred;
   deferred.rows = context.cp_rank == root_rank
-                      ? local_kv
+                      ? wire_kv
                       : torch::empty({rows_of(context, root_rank), 2 * kv_size},
-                                     local_kv.options());
+                                     wire_kv.options());
   deferred.k_cache = k_cache;
   deferred.v_cache = v_cache;
   deferred.num_kv_heads = num_kv_heads;
   deferred.head_dim = head_dim;
+  deferred.is_fp8_wire = fp8_wire;
+  if (pcp_async_deferred_enabled() &&
+      !(pcp_custom_ar_requested() && pcp_custom_dtype(deferred.rows) &&
+        musa_custom_allreduce_enabled(context.cp_group))) {
+    deferred.work = context.cp_group->broadcast_async(deferred.rows, root_rank);
+  }
   context.deferred_kv.emplace_back(std::move(deferred));
 }
 
 void defer_final_state(const torch::Tensor& cache,
                        const torch::Tensor& indices,
-                       Context& context) {
+                       Context& context,
+                       int64_t single_slot_id) {
   if (!context.replicate_final_state) {
     return;
   }
   DeferredState deferred;
   deferred.cache = cache;
   deferred.indices = indices;
+  deferred.single_slot_id = single_slot_id;
+  const int32_t root_rank = last_rank(context);
+  if (pcp_async_deferred_enabled() &&
+      !(pcp_custom_ar_requested() && pcp_custom_dtype(cache) &&
+        musa_custom_allreduce_enabled(context.cp_group))) {
+    if (single_slot_id >= 0 && single_slot_id < cache.size(0) &&
+        indices.numel() == 1 && cache.is_contiguous()) {
+      deferred.rows = cache.narrow(/*dim=*/0, single_slot_id, 1);
+      deferred.in_place = true;
+    } else if (context.cp_rank == root_rank) {
+      deferred.rows = cache.index_select(/*dim=*/0, indices);
+    } else {
+      std::vector<int64_t> recv_shape = cache.sizes().vec();
+      recv_shape[0] = indices.numel();
+      deferred.rows = torch::empty(recv_shape, cache.options());
+    }
+    deferred.work = context.cp_group->broadcast_async(deferred.rows, root_rank);
+  }
   context.deferred_states.emplace_back(std::move(deferred));
 }
 
 void complete_deferred_transfers(Context& context) {
   const int32_t root_rank = last_rank(context);
+  const bool use_coalesce =
+      pcp_coalesce_deferred_enabled() && !pcp_async_deferred_enabled() &&
+      !xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+           .is_capturing() &&
+      !(pcp_custom_ar_requested() &&
+        musa_custom_allreduce_enabled(context.cp_group));
+
+  if (use_coalesce) {
+    // Coalesce deferred KV and deferred state slots into at most 3 large
+    // pipelined MCCL broadcasts (1x KV + 1x Conv + 1x SSM) instead of 112
+    // serial small broadcasts, overlapping Rank 0 KV writes with state comms.
+    const bool is_root = (context.cp_rank == root_rank);
+
+    // Group 1: Coalesced deferred_kv (if >= 2 uniform entries)
+    bool kv_coalesced = false;
+    torch::Tensor packed_kv;
+    c10::intrusive_ptr<c10d::Work> kv_work;
+    int64_t kv_bytes_per = 0;
+    if (context.deferred_kv.size() >= 2 && context.deferred_kv.size() <= 128) {
+      kv_bytes_per = static_cast<int64_t>(context.deferred_kv[0].rows.nbytes());
+      bool uniform = (kv_bytes_per > 0 && (kv_bytes_per % 16) == 0);
+      for (const auto& d : context.deferred_kv) {
+        if (!d.rows.defined() || !d.rows.is_contiguous() ||
+            static_cast<int64_t>(d.rows.nbytes()) != kv_bytes_per ||
+            (reinterpret_cast<uintptr_t>(d.rows.data_ptr()) % 16) != 0) {
+          uniform = false;
+          break;
+        }
+      }
+      if (uniform) {
+        const auto u8_opts =
+            context.deferred_kv[0].rows.options().dtype(torch::kUInt8);
+        packed_kv = torch::empty(
+            {static_cast<int64_t>(context.deferred_kv.size()), kv_bytes_per},
+            u8_opts);
+        if (is_root) {
+          std::vector<torch::Tensor> kv_srcs;
+          kv_srcs.reserve(context.deferred_kv.size());
+          for (const auto& d : context.deferred_kv) {
+            kv_srcs.push_back(d.rows);
+          }
+          kv_coalesced =
+              xllm::kernel::musa::multi_tensor_pack_bytes(kv_srcs, packed_kv);
+        } else {
+          kv_coalesced = true;
+        }
+        if (kv_coalesced) {
+          kv_work = context.cp_group->broadcast_async(packed_kv, root_rank);
+        }
+      }
+    }
+
+    // Group 2+: Partition direct-slot deferred_states by bytes_per_item (e.g.
+    // 48x conv_cache 60KB and 48x ssm_cache 3MB) and issue 1 async broadcast
+    // per size group back-to-back onto the MCCL stream.
+    struct StateGroup {
+      int64_t bytes_per = 0;
+      std::vector<torch::Tensor> slot_views;
+      torch::Tensor packed;
+      c10::intrusive_ptr<c10d::Work> work;
+    };
+    std::vector<StateGroup> state_groups;
+    std::vector<size_t> uncoalesced_state_idx;
+    for (size_t i = 0; i < context.deferred_states.size(); ++i) {
+      DeferredState& d = context.deferred_states[i];
+      if (d.single_slot_id >= 0 && d.single_slot_id < d.cache.size(0) &&
+          d.indices.numel() == 1 && d.cache.is_contiguous()) {
+        torch::Tensor view = d.cache.narrow(/*dim=*/0, d.single_slot_id, 1);
+        const int64_t b = static_cast<int64_t>(view.nbytes());
+        if (b > 0 && (b % 16) == 0 &&
+            (reinterpret_cast<uintptr_t>(view.data_ptr()) % 16) == 0) {
+          StateGroup* target = nullptr;
+          for (auto& g : state_groups) {
+            if (g.bytes_per == b && g.slot_views.size() < 128) {
+              target = &g;
+              break;
+            }
+          }
+          if (target == nullptr) {
+            state_groups.emplace_back();
+            target = &state_groups.back();
+            target->bytes_per = b;
+          }
+          target->slot_views.push_back(std::move(view));
+          continue;
+        }
+      }
+      uncoalesced_state_idx.push_back(i);
+    }
+
+    for (auto& g : state_groups) {
+      const auto u8_opts = g.slot_views[0].options().dtype(torch::kUInt8);
+      g.packed = torch::empty(
+          {static_cast<int64_t>(g.slot_views.size()), g.bytes_per}, u8_opts);
+      if (is_root) {
+        CHECK(xllm::kernel::musa::multi_tensor_pack_bytes(g.slot_views,
+                                                          g.packed));
+      }
+      g.work = context.cp_group->broadcast_async(g.packed, root_rank);
+    }
+
+    // Now drain KV first so Rank 0 runs write_kv_rows on compute stream while
+    // state_groups finish transferring on MCCL stream!
+    if (kv_coalesced) {
+      if (kv_work.defined()) {
+        kv_work->wait();
+      }
+      if (!is_root) {
+        const torch::Tensor root_slots = slots_of(context, root_rank);
+        for (size_t i = 0; i < context.deferred_kv.size(); ++i) {
+          DeferredKv& deferred = context.deferred_kv[i];
+          const torch::Tensor slice =
+              packed_kv.select(/*dim=*/0, static_cast<int64_t>(i))
+                  .view(deferred.rows.scalar_type())
+                  .view(deferred.rows.sizes());
+          const torch::Tensor kv_to_write =
+              deferred.is_fp8_wire ? slice.view(torch::kFloat8_e4m3fn) : slice;
+          write_kv_rows(kv_to_write,
+                        root_slots,
+                        deferred.k_cache,
+                        deferred.v_cache,
+                        deferred.num_kv_heads,
+                        deferred.head_dim);
+        }
+      }
+    } else {
+      for (DeferredKv& deferred : context.deferred_kv) {
+        broadcast_rows(deferred.rows, root_rank, context);
+        if (!is_root) {
+          const torch::Tensor kv_to_write =
+              deferred.is_fp8_wire ? deferred.rows.view(torch::kFloat8_e4m3fn)
+                                   : deferred.rows;
+          write_kv_rows(kv_to_write,
+                        slots_of(context, root_rank),
+                        deferred.k_cache,
+                        deferred.v_cache,
+                        deferred.num_kv_heads,
+                        deferred.head_dim);
+        }
+      }
+    }
+
+    for (auto& g : state_groups) {
+      if (g.work.defined()) {
+        g.work->wait();
+      }
+      if (!is_root) {
+        CHECK(xllm::kernel::musa::multi_tensor_unpack_bytes(g.packed,
+                                                            g.slot_views));
+      }
+    }
+    for (size_t idx : uncoalesced_state_idx) {
+      DeferredState& deferred = context.deferred_states[idx];
+      broadcast_cache_rows(deferred.cache,
+                           deferred.indices,
+                           root_rank,
+                           context,
+                           deferred.single_slot_id);
+    }
+
+    context.deferred_kv.clear();
+    context.deferred_states.clear();
+    return;
+  }
+
   for (DeferredKv& deferred : context.deferred_kv) {
-    broadcast_rows(deferred.rows, root_rank, context);
+    if (deferred.work.defined()) {
+      deferred.work->wait();
+    } else {
+      broadcast_rows(deferred.rows, root_rank, context);
+    }
     if (context.cp_rank != root_rank) {
-      write_kv_rows(deferred.rows,
+      const torch::Tensor kv_to_write =
+          deferred.is_fp8_wire ? deferred.rows.view(torch::kFloat8_e4m3fn)
+                               : deferred.rows;
+      write_kv_rows(kv_to_write,
                     slots_of(context, root_rank),
                     deferred.k_cache,
                     deferred.v_cache,
@@ -1282,7 +1547,18 @@ void complete_deferred_transfers(Context& context) {
     }
   }
   for (DeferredState& deferred : context.deferred_states) {
-    broadcast_cache_rows(deferred.cache, deferred.indices, root_rank, context);
+    if (deferred.work.defined()) {
+      deferred.work->wait();
+      if (context.cp_rank != root_rank && !deferred.in_place) {
+        deferred.cache.index_put_({deferred.indices}, deferred.rows);
+      }
+    } else {
+      broadcast_cache_rows(deferred.cache,
+                           deferred.indices,
+                           root_rank,
+                           context,
+                           deferred.single_slot_id);
+    }
   }
   context.deferred_kv.clear();
   context.deferred_states.clear();

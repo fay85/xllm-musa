@@ -32,6 +32,13 @@ namespace xllm::kernel::musa {
 // Reads all three source strides; no intermediate contiguous BF16 tensor.
 torch::Tensor query_cast_fp8_e4m3(const torch::Tensor& query);
 
+// Pack or unpack up to 128 equal-sized 16-byte-aligned device buffers into/from
+// a single contiguous uint8 staging tensor in one kernel launch.
+bool multi_tensor_pack_bytes(const std::vector<torch::Tensor>& srcs,
+                             torch::Tensor& packed_dst);
+bool multi_tensor_unpack_bytes(const torch::Tensor& packed_src,
+                               const std::vector<torch::Tensor>& dsts);
+
 // Gather and dequantize active FP8 E4M3 paged KV blocks of a single sequence
 // into contiguous BF16 paged scratch buffers + an identity page table.
 // Graph-capture safe: grid size depends only on static tensor shapes while

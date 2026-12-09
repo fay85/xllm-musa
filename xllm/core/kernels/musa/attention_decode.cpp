@@ -73,6 +73,41 @@ constexpr int64_t kFa3PageSize = 64;
 // Metadata and forward must use the same split policy. Zero lets both invoke
 // Mate's dynamic heuristic for the current query and KV lengths.
 constexpr int64_t kFa3PagedPrefillNumSplits = 0;
+
+int64_t fa3_paged_prefill_num_splits(int32_t batch_size,
+                                     int64_t num_heads_q,
+                                     int64_t num_heads_kv,
+                                     int64_t max_seqlen_q,
+                                     int32_t tile_m) {
+  static const int64_t env_splits = []() -> int64_t {
+    const char* env = std::getenv("XLLM_FA3_PREFILL_NUM_SPLITS");
+    if (env != nullptr && env[0] != '\0') {
+      char* end = nullptr;
+      const long parsed = std::strtol(env, &end, 10);
+      if (end != env && parsed >= 0) {
+        return static_cast<int64_t>(parsed);
+      }
+    }
+    return -1;
+  }();
+  if (env_splits >= 0) {
+    return env_splits;
+  }
+  // When Q-tiles already saturate >= 2 full waves across MP31 (60 SMs),
+  // Split-KV adds heavy FP32 partial-output writes and FmhaFwdCombine overhead
+  // (~0.5 ms/layer) without accelerating FMHA forward.
+  if (num_heads_kv > 0 && tile_m > 0 && max_seqlen_q > 0) {
+    const int64_t gqa_ratio = num_heads_q / num_heads_kv;
+    const int64_t num_m_blocks =
+        (max_seqlen_q * gqa_ratio + tile_m - 1) / tile_m;
+    const int64_t total_mblocks =
+        static_cast<int64_t>(batch_size) * num_heads_kv * num_m_blocks;
+    if (total_mblocks >= 120) {
+      return 1;
+    }
+  }
+  return kFa3PagedPrefillNumSplits;
+}
 constexpr int32_t kFa3Gqa6MultiBatchDynamicSplitMinKvLength = 8192;
 
 // Paged-KV FA3 (decode / with_kvcache). Qwen3 uses head_dim=128,
@@ -315,10 +350,13 @@ void combine_fa3_split_k(const ffi::Any& fwd_result,
   CHECK_EQ(result_values.size(), 2)
       << "FA3 forward must return [accumulators, num_splits]";
   auto accumulators = result_values[0].cast<ffi::Array<ffi::Tensor>>();
-  CHECK_EQ(accumulators.size(), 3)
-      << "FA3 forward must return output, LSE, and optional max-logit accumulators";
+  CHECK_EQ(accumulators.size(), 3) << "FA3 forward must return output, LSE, "
+                                      "and optional max-logit accumulators";
   const int64_t num_splits = result_values[1].cast<int64_t>();
   CHECK_GT(num_splits, 0) << "FA3 forward returned invalid split count";
+  if (num_splits <= 1) {
+    return;
+  }
   CHECK_LE(num_splits, 64)
       << "deployed FA3 combine artifacts support at most 64 splits";
   const char* combine_uri =
@@ -785,6 +823,8 @@ torch::Tensor fa3_prefill_scheduler_metadata(
   const int32_t tile_m =
       paged_prefill_kernel ? kFa3PagedPrefillTileM : kFa3TileM;
   const int32_t tile_n = fp8_kv ? kFa3Fp8TileN : kFa3TileN;
+  const int64_t prefill_num_splits = fa3_paged_prefill_num_splits(
+      batch_size, num_heads_q, num_heads_kv, max_seqlen_q, tile_m);
   get_function(uri, uri)(static_cast<int64_t>(batch_size),
                          static_cast<int64_t>(num_heads_q),
                          static_cast<int64_t>(num_heads_kv),
@@ -802,7 +842,7 @@ torch::Tensor fa3_prefill_scheduler_metadata(
                          static_cast<int64_t>(window_size_right),
                          none_tensor(),
                          to_ffi_tensor(metadata),
-                         /*num_splits=*/kFa3PagedPrefillNumSplits,
+                         /*num_splits=*/prefill_num_splits,
                          static_cast<int64_t>(tile_m),
                          static_cast<int64_t>(tile_n),
                          /*mp_margin=*/static_cast<int64_t>(0));
@@ -897,6 +937,10 @@ void fa3_prefill_paged(const torch::Tensor& query,
                                   : std::string(kFa3Fp8DecodeFwdUriGqa6))
           : (paged_prefill_kernel ? std::string(kFa3PagedPrefillFwdUriGqa6)
                                   : fa3_fwd_uri(gqa_ratio));
+  const int32_t tile_m =
+      paged_prefill_kernel ? kFa3PagedPrefillTileM : kFa3TileM;
+  const int64_t prefill_num_splits = fa3_paged_prefill_num_splits(
+      batch_size, query.size(-2), k_cache.size(-2), max_seqlen_q, tile_m);
   TvmffiStreamGuard stream_guard(query.device());
 
   auto fwd_result =
@@ -929,7 +973,7 @@ void fa3_prefill_paged(const torch::Tensor& query,
                              /*attention_chunk=*/static_cast<int64_t>(0),
                              /*softcap=*/0.0,
                              /*mp_margin=*/static_cast<int64_t>(0),
-                             /*num_splits=*/kFa3PagedPrefillNumSplits,
+                             /*num_splits=*/prefill_num_splits,
                              to_ffi_tensor(scheduler_metadata),
                              none_tensor(),  // learnable_sink
                              to_ffi_tensor(output),
