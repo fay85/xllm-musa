@@ -14,6 +14,9 @@ limitations under the License.
 ==============================================================================*/
 
 #include "mtp_worker_impl.h"
+#if defined(USE_MUSA)
+#include "core/layers/musa/pcp_context.h"
+#endif
 
 #include <glog/logging.h>
 #if defined(USE_NPU)
@@ -62,8 +65,8 @@ limitations under the License.
 #include "core/framework/speculative/mtp_async_replay_builder.h"
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/framework/speculative/spec_input_builder.h"
-#include "core/framework/speculative/speculative_cache_utils.h"
 #include "core/framework/speculative/spec_verify.h"
+#include "core/framework/speculative/speculative_cache_utils.h"
 #include "core/framework/speculative/speculative_profile_registry.h"
 #include "core/layers/common/dsa_topk_share_plan.h"
 #if defined(USE_MUSA)
@@ -1640,6 +1643,22 @@ void MTPWorkerImpl::prepare_work_before_execute(const ForwardInput& input,
   // ForwardInput::to() can unpack a host buffer packed before the engine set
   // the phase. Keep the phase from the RPC payload.
   processed_input.mtp_prefill_phase = phase;
+#if defined(USE_MUSA)
+  if (parallel_args_.cp_size() == 2 &&
+      !input.input_params.meta.is_graph_warmup &&
+      input.input_params.meta.num_sequences == 1 &&
+      input.sampling_params.selected_token_idxes.defined() &&
+      input.sampling_params.selected_token_idxes.is_cpu() &&
+      input.sampling_params.selected_token_idxes.numel() > 0 &&
+      input.sampling_params.selected_token_idxes.numel() <= 16) {
+    torch::Tensor cpu_t =
+        input.sampling_params.selected_token_idxes.to(torch::kLong)
+            .contiguous();
+    const int64_t* ptr = cpu_t.data_ptr<int64_t>();
+    processed_input.input_params.pcp_selected_token_idxes_host.assign(
+        ptr, ptr + cpu_t.numel());
+  }
+#endif
 }
 
 bool MTPWorkerImpl::owns_npu_parallel_input_prepare() const { return false; }
@@ -1780,8 +1799,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     Timer timer;
     ForwardInput draft_prepared;
     ForwardOutput draft_output =
-        run_worker_no_sync(*draft_impl_, prefill_input, draft_prepared)
-            .value();
+        run_worker_no_sync(*draft_impl_, prefill_input, draft_prepared).value();
     {
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
       process_draft_sample_output(draft_output.sample_output);
@@ -1813,18 +1831,71 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     const char* env = std::getenv("XLLM_PROFILE_MTP_PREFILL");
     return env != nullptr && std::string(env) == "1";
   }();
+#if defined(USE_MUSA)
+  struct ScopedPcpDeferredSyncDrain {
+    Stream* stream = nullptr;
+    ~ScopedPcpDeferredSyncDrain() {
+      if (stream != nullptr) {
+        c10::StreamGuard guard = stream->set_stream_guard();
+        layer::musa_pcp::drain_pending_deferred_sync();
+      } else {
+        layer::musa_pcp::drain_pending_deferred_sync();
+      }
+    }
+  } pcp_deferred_sync_drain{compute_stream_.get()};
+#endif
   const bool has_selected_tokens =
       input.sampling_params.selected_token_idxes.defined();
-  const int64_t max_chunk_tokens =
-      ::xllm::SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+  const int64_t max_chunk_tokens = ::xllm::SchedulerConfig::get_instance()
+                                       .max_tokens_per_chunk_for_prefill();
+  auto extract_host_idxes = [](const torch::Tensor& t) {
+    std::vector<int64_t> out;
+    torch::Tensor cpu_t = t.to(torch::kLong).contiguous();
+    const int64_t* ptr = cpu_t.data_ptr<int64_t>();
+    out.assign(ptr, ptr + cpu_t.numel());
+    return out;
+  };
+  std::vector<int64_t> pcp_selected_idxes_host =
+      input.input_params.pcp_selected_token_idxes_host;
+  if (pcp_selected_idxes_host.empty() && has_selected_tokens &&
+      input.sampling_params.selected_token_idxes.is_cpu() &&
+      input.sampling_params.selected_token_idxes.numel() > 0 &&
+      input.sampling_params.selected_token_idxes.numel() <= 16) {
+    pcp_selected_idxes_host =
+        extract_host_idxes(input.sampling_params.selected_token_idxes);
+  }
+  if (pcp_selected_idxes_host.empty() && has_selected_tokens &&
+      input.input_params.meta.num_sequences == 1 &&
+      input.sampling_params.selected_token_idxes.numel() == 1 &&
+      input.token_ids.defined() && input.token_ids.numel() > 0) {
+    pcp_selected_idxes_host.push_back(input.token_ids.numel() - 1);
+  }
+  const bool can_skip_pcp_gather_selected =
+      parallel_args_.cp_size() == 2 && has_selected_tokens &&
+      !input.input_params.meta.is_graph_warmup &&
+      input.input_params.meta.num_sequences == 1 &&
+      !pcp_selected_idxes_host.empty();
+  if (can_skip_pcp_gather_selected) {
+    LOG_FIRST_N(INFO, 1) << "[PCP_V3] Plan 1+2+3 active: tokens="
+                         << input.token_ids.numel()
+                         << " selected_idx=" << pcp_selected_idxes_host[0];
+  }
   const bool skip_pcp_gather =
-      parallel_args_.cp_size() > 1 && !has_selected_tokens &&
-      input.input_params.meta.num_sequences == 1 && max_chunk_tokens > 0 &&
-      input.token_ids.defined() &&
-      input.token_ids.numel() == max_chunk_tokens;
+      (parallel_args_.cp_size() > 1 && !has_selected_tokens &&
+       input.input_params.meta.num_sequences == 1 && max_chunk_tokens > 0 &&
+       input.token_ids.defined() &&
+       input.token_ids.numel() == max_chunk_tokens) ||
+      can_skip_pcp_gather_selected;
+  const bool defer_pcp_state_sync =
+      parallel_args_.cp_size() == 2 && !input.input_params.meta.is_graph_warmup;
   ForwardInput target_input = input;
   if (skip_pcp_gather) {
     target_input.input_params.skip_pcp_gather = true;
+    target_input.input_params.pcp_selected_token_idxes_host =
+        pcp_selected_idxes_host;
+  }
+  if (defer_pcp_state_sync) {
+    target_input.input_params.defer_pcp_state_sync = true;
   }
   // run the target model to get first token and hidden states
   ForwardOutput output =
@@ -1855,8 +1926,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     // both axes; caching divergent tokens makes the first decode input disagree
     // with the non-driver CP shard's DecodeState.
     torch::Tensor warmup_tokens_host;
-#if defined(USE_MUSA) && \
-    (MUSA_VERSION == 40308 || MUSA_VERSION == 40310)
+#if defined(USE_MUSA) && (MUSA_VERSION == 40308 || MUSA_VERSION == 40310)
     if (input.input_params.meta.is_graph_warmup &&
         parallel_args_.cp_size() > 1 &&
         output.sample_output.next_tokens.defined()) {
@@ -1917,21 +1987,28 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
       }
     }
     if (embeddings.defined()) {
+      const bool need_clone =
+          has_selected_tokens &&
+          !output.sample_output.selected_embeddings.defined();
       prefill_input.input_params.embedding.input_embedding =
-          has_selected_tokens ? embeddings.clone() : std::move(embeddings);
+          need_clone ? embeddings.clone() : std::move(embeddings);
     }
     if (skip_pcp_gather) {
       prefill_input.input_params.skip_pcp_gather = true;
       prefill_input.input_params.pcp_input_is_sharded = true;
+      prefill_input.input_params.pcp_selected_token_idxes_host =
+          pcp_selected_idxes_host;
+    }
+    if (defer_pcp_state_sync) {
+      prefill_input.input_params.defer_pcp_state_sync = true;
     }
     if (output.sample_output.next_tokens.defined()) {
       const auto& sampled = output.sample_output.next_tokens;
       if (!sampled_tokens_host.defined()) {
-        sampled_tokens_host =
-            warmup_tokens_host.defined()
-                ? warmup_tokens_host
-                : speculative::copy_prefill_metadata_to_cpu(
-                      sampled, sampled.scalar_type());
+        sampled_tokens_host = warmup_tokens_host.defined()
+                                  ? warmup_tokens_host
+                                  : speculative::copy_prefill_metadata_to_cpu(
+                                        sampled, sampled.scalar_type());
       }
       replace_host_token_placeholders(prefill_input, -1, sampled_tokens_host);
     }
@@ -2667,8 +2744,7 @@ void MTPWorkerImpl::fill_validate_input_from_draft_outputs(
             next_tokens.is_contiguous())
           << "fused speculative verify input update requires one contiguous "
              "int64 token per sequence and draft step";
-      fused_draft_tokens.emplace_back(
-          embedding_safe_draft_tokens(next_tokens));
+      fused_draft_tokens.emplace_back(embedding_safe_draft_tokens(next_tokens));
     }
     validate_input.device_tensors_ready = true;
     return;
@@ -2701,10 +2777,10 @@ void MTPWorkerImpl::fill_validate_input_from_draft_outputs(
             draft_outputs[static_cast<size_t>(i)].sample_output.next_tokens;
         CHECK(next_tokens.defined())
             << "draft next_tokens must be defined for validate token fill";
-        draft_token_columns.push_back(safe_to(
-            embedding_safe_draft_tokens(next_tokens),
-            token_options,
-            /*non_blocking=*/true));
+        draft_token_columns.push_back(
+            safe_to(embedding_safe_draft_tokens(next_tokens),
+                    token_options,
+                    /*non_blocking=*/true));
       }
       torch::Tensor packed_drafts =
           torch::stack(draft_token_columns, /*dim=*/1);
@@ -2767,10 +2843,10 @@ void MTPWorkerImpl::fill_validate_input_from_draft_outputs(
             draft_outputs[static_cast<size_t>(step)].sample_output.next_tokens;
         CHECK(next_tokens.defined())
             << "draft next_tokens must be defined for validate token fill";
-        torch::Tensor flat_tokens = safe_to(
-            embedding_safe_draft_tokens(next_tokens),
-            token_options,
-            /*non_blocking=*/true);
+        torch::Tensor flat_tokens =
+            safe_to(embedding_safe_draft_tokens(next_tokens),
+                    token_options,
+                    /*non_blocking=*/true);
 
         torch::Tensor step_mask = step_all.eq(step);
         torch::Tensor step_dst = dst_idx_all.masked_select(step_mask);
@@ -3721,8 +3797,8 @@ bool MTPWorkerImpl::pending_draft_context_matches(
     const ForwardInput& input) const {
   const bool need_dp_sync =
       parallel_args_.dp_size() > 1 &&
-      (combined_draft_execution_path_ ==
-           mtp_async::CombinedDraftExecutionPath::GLM_MOE_DSA_SPARSE_ATTENTION ||
+      (combined_draft_execution_path_ == mtp_async::CombinedDraftExecutionPath::
+                                             GLM_MOE_DSA_SPARSE_ATTENTION ||
        parallel_args_.ep_size() > 1 ||
        context_.get_model_args().n_routed_experts() > 0 ||
        !parallel_args_.mapping_data().empty() ||
@@ -4156,7 +4232,8 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
 #if defined(USE_NPU) || defined(USE_MUSA)
   // update_sampling_params() uses torch::arange + repeat_interleave on device
   // tensors. For greedy decode batches without penalties or masks, reuse
-  // cached [0..total_num_val_tokens-1] indices and all-false do_sample controls.
+  // cached [0..total_num_val_tokens-1] indices and all-false do_sample
+  // controls.
 #if defined(USE_NPU)
   const bool allow_stable_greedy_controls =
       use_explicit_spec_verify_replay_update &&

@@ -3784,7 +3784,8 @@ void finalize_gdn_singlepass_checkpoints(
     const ::xllm::kernel::musa::ScopedGdnSinglepassCheckpointPlan*
         interior_plan,
     const std::vector<std::pair<int32_t, int32_t>>& end_of_step,
-    bool require_written = false) {
+    bool require_written = false,
+    bool defer_sync = false) {
   if (::xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches) <= 0) {
     return;
   }
@@ -3848,16 +3849,74 @@ void finalize_gdn_singlepass_checkpoints(
                                                                     ckpt_id)
               : ::xllm::kernel::musa::allocate_gdn_int8_checkpoint_packet(
                     kv_caches);
-      cp_group->broadcast(packet, owner_rank);
-      if (my_rank != owner_rank) {
-        ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
-            kv_caches, ckpt_id, packet);
+      const bool use_async =
+          defer_sync &&
+          !xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+               .is_capturing();
+      if (use_async) {
+        auto work = cp_group->broadcast_async(packet, owner_rank);
+        std::function<void()> post_wait;
+        if (my_rank != owner_rank) {
+          const std::vector<KVCache>* kv_caches_ptr = &kv_caches;
+          const int32_t target_ckpt_id = ckpt_id;
+          post_wait = [kv_caches_ptr, target_ckpt_id, packet]() {
+            ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+                *kv_caches_ptr, target_ckpt_id, packet);
+          };
+        }
+        ::xllm::layer::musa_pcp::enqueue_pending_deferred_work(
+            std::move(work), {packet}, std::move(post_wait));
+      } else {
+        cp_group->broadcast(packet, owner_rank);
+        if (my_rank != owner_rank) {
+          ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+              kv_caches, ckpt_id, packet);
+        }
       }
     }
   }
   for (const auto& [live_slot_id, ckpt_id] : end_of_step) {
-    ::xllm::kernel::musa::store_gdn_int8_checkpoint(
-        kv_caches, live_slot_id, ckpt_id);
+    if (cp_group != nullptr && cp_group->world_size() == 2) {
+      const int32_t owner_rank = cp_group->world_size() - 1;
+      const int32_t my_rank = cp_group->rank();
+      if (my_rank == owner_rank) {
+        ::xllm::kernel::musa::store_gdn_int8_checkpoint(
+            kv_caches, live_slot_id, ckpt_id);
+      }
+      torch::Tensor packet =
+          (my_rank == owner_rank)
+              ? ::xllm::kernel::musa::pack_gdn_int8_checkpoint_slot(kv_caches,
+                                                                    ckpt_id)
+              : ::xllm::kernel::musa::allocate_gdn_int8_checkpoint_packet(
+                    kv_caches);
+      const bool use_async =
+          defer_sync &&
+          !xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+               .is_capturing();
+      if (use_async) {
+        auto work = cp_group->broadcast_async(packet, owner_rank);
+        std::function<void()> post_wait;
+        if (my_rank != owner_rank) {
+          const std::vector<KVCache>* kv_caches_ptr = &kv_caches;
+          const int32_t target_ckpt_id = ckpt_id;
+          post_wait = [kv_caches_ptr, target_ckpt_id, packet]() {
+            ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+                *kv_caches_ptr, target_ckpt_id, packet);
+          };
+        }
+        ::xllm::layer::musa_pcp::enqueue_pending_deferred_work(
+            std::move(work), {packet}, std::move(post_wait));
+      } else {
+        cp_group->broadcast(packet, owner_rank);
+        if (my_rank != owner_rank) {
+          ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+              kv_caches, ckpt_id, packet);
+        }
+      }
+    } else {
+      ::xllm::kernel::musa::store_gdn_int8_checkpoint(
+          kv_caches, live_slot_id, ckpt_id);
+    }
   }
 }
 
@@ -4083,7 +4142,9 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
             cp_group_,
             device_,
             ckpt_scope.has_value() ? &(*ckpt_scope) : nullptr,
-            end_of_step_ckpts);
+            end_of_step_ckpts,
+            /*require_written=*/false,
+            /*defer_sync=*/params.defer_pcp_state_sync);
       }
       c10::musa::getCurrentMUSAStream(device_.index()).synchronize();
       const auto t1 = std::chrono::steady_clock::now();
@@ -4106,7 +4167,9 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
           cp_group_,
           device_,
           ckpt_scope.has_value() ? &(*ckpt_scope) : nullptr,
-          end_of_step_ckpts);
+          end_of_step_ckpts,
+          /*require_written=*/false,
+          /*defer_sync=*/params.defer_pcp_state_sync);
     }
     maybe_empty_prefill_cache();
     return result;

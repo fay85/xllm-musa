@@ -216,31 +216,45 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor selected_aux_hidden;
   torch::Tensor selected_hidden_for_target_cache;
   if (sampling_params.selected_token_idxes.defined()) {
-    lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
-        sampling_params.selected_token_idxes,
-        input.input_params,
-        context_.get_parallel_args(),
-        model_output.hidden_states.size(0),
-        model_output.hidden_states.device());
-    if (options_.enable_speculative_decode()) {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_selected_token_idxes,
-                              selected_hidden_from_lm_head);
-      if (has_aux_hidden_states) {
-        selected_aux_hidden = select_hidden_rows(model_output.aux_hidden_states,
-                                                 lm_head_selected_token_idxes);
-      } else if (selected_hidden_from_lm_head.defined()) {
-        selected_hidden_for_target_cache = selected_hidden_from_lm_head;
-      } else if (!input.input_params.meta.batch_forward_type.is_decode() &&
-                 !is_spec_draft_) {
-        selected_hidden_for_target_cache = select_hidden_rows(
-            has_aux_hidden_states ? model_output.aux_hidden_states
-                                  : model_output.hidden_states,
-            lm_head_selected_token_idxes);
+    if (model_output.selected_hidden_states.defined() &&
+        !has_aux_hidden_states) {
+      torch::Tensor empty_idxes;
+      if (options_.enable_speculative_decode()) {
+        logits = model_->logits(model_output.selected_hidden_states,
+                                empty_idxes,
+                                selected_hidden_from_lm_head);
+        selected_hidden_for_target_cache = model_output.selected_hidden_states;
+      } else {
+        logits =
+            model_->logits(model_output.selected_hidden_states, empty_idxes);
       }
     } else {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_selected_token_idxes);
+      lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
+          sampling_params.selected_token_idxes,
+          input.input_params,
+          context_.get_parallel_args(),
+          model_output.hidden_states.size(0),
+          model_output.hidden_states.device());
+      if (options_.enable_speculative_decode()) {
+        logits = model_->logits(model_output.hidden_states,
+                                lm_head_selected_token_idxes,
+                                selected_hidden_from_lm_head);
+        if (has_aux_hidden_states) {
+          selected_aux_hidden = select_hidden_rows(
+              model_output.aux_hidden_states, lm_head_selected_token_idxes);
+        } else if (selected_hidden_from_lm_head.defined()) {
+          selected_hidden_for_target_cache = selected_hidden_from_lm_head;
+        } else if (!input.input_params.meta.batch_forward_type.is_decode() &&
+                   !is_spec_draft_) {
+          selected_hidden_for_target_cache = select_hidden_rows(
+              has_aux_hidden_states ? model_output.aux_hidden_states
+                                    : model_output.hidden_states,
+              lm_head_selected_token_idxes);
+        }
+      } else {
+        logits = model_->logits(model_output.hidden_states,
+                                lm_head_selected_token_idxes);
+      }
     }
   }
 
@@ -274,7 +288,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   if (mm_data.valid()) {
     MMSideOutputCacheVisitor cache_visitor(mm_side_output_cache_);
     mm_data.foreach (static_cast<MMData::IVisitor&>(cache_visitor));
-    MMSideOutputCollectVisitor ctc_output(input.input_params.meta.num_sequences);
+    MMSideOutputCollectVisitor ctc_output(
+        input.input_params.meta.num_sequences);
     mm_data.foreach (static_cast<MMData::IVisitor&>(ctc_output));
     output.sample_output.mm_dict_vec = ctc_output.finish();
   }

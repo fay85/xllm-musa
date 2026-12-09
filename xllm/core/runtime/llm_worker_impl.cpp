@@ -335,45 +335,56 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   torch::Tensor lm_head_selected_token_idxes;
   torch::Tensor selected_hidden;
   if (sampling_params.selected_token_idxes.defined()) {
-    torch::Tensor selected_token_idxes = choose_lm_head_selected_token_idxes(
-        sampling_params.selected_token_idxes,
-        input.input_params,
-        context_.get_parallel_args(),
-        model_output.hidden_states.size(0),
-        model_output.hidden_states.device());
-    if (model_output.hidden_states.defined() &&
-        selected_token_idxes.device() != model_output.hidden_states.device()) {
-      selected_token_idxes = selected_token_idxes
-                                 .to(model_output.hidden_states.device(),
-                                     /*non_blocking=*/false)
-                                 .contiguous();
-    }
-    lm_head_selected_token_idxes = selected_token_idxes;
-    const bool need_selected_hidden =
-        input.return_selected_hidden ||
-        (options_.cp_size() > 1 && options_.enable_speculative_decode());
-    if (need_selected_hidden) {
-      // Emit both selected hidden and logits from a single lm_head pass so the
-      // ConfidenceHead and CP speculative paths can consume hidden without a
-      // second projection.
-      logits = model_->logits(
-          model_output.hidden_states, selected_token_idxes, selected_hidden);
-      if (!selected_hidden.defined() && model_output.hidden_states.defined()) {
-        // ATB lm_head backend does not expose a second output tensor
-        // (LmHeadParam::outputHidden is false), so we surface the hidden here.
-        // selected_hidden must align row-for-row with `logits`, which is
-        // produced in selected_token_idxes order. index_select reproduces that
-        // order for any selection. We deliberately do NOT alias the full
-        // hidden_states on a numel match: equal row count does not imply the
-        // idxes are the identity permutation, and a full-but-reordered
-        // selection would silently misalign hidden against logits. The gather
-        // is one [num_selected, hidden] copy per decode step (not per layer),
-        // negligible next to the forward.
-        selected_hidden = model_output.hidden_states.index_select(
-            /*dim=*/0, selected_token_idxes.to(torch::kLong));
+    if (model_output.selected_hidden_states.defined() &&
+        !model_output.aux_hidden_states.defined()) {
+      torch::Tensor empty_idxes;
+      const bool need_selected_hidden =
+          input.return_selected_hidden ||
+          (options_.cp_size() > 1 && options_.enable_speculative_decode());
+      if (need_selected_hidden) {
+        logits = model_->logits(
+            model_output.selected_hidden_states, empty_idxes, selected_hidden);
+        if (!selected_hidden.defined()) {
+          selected_hidden = model_output.selected_hidden_states;
+        }
+      } else {
+        logits =
+            model_->logits(model_output.selected_hidden_states, empty_idxes);
       }
     } else {
-      logits = model_->logits(model_output.hidden_states, selected_token_idxes);
+      torch::Tensor selected_token_idxes = choose_lm_head_selected_token_idxes(
+          sampling_params.selected_token_idxes,
+          input.input_params,
+          context_.get_parallel_args(),
+          model_output.hidden_states.size(0),
+          model_output.hidden_states.device());
+      if (model_output.hidden_states.defined() &&
+          selected_token_idxes.device() !=
+              model_output.hidden_states.device()) {
+        selected_token_idxes = selected_token_idxes
+                                   .to(model_output.hidden_states.device(),
+                                       /*non_blocking=*/false)
+                                   .contiguous();
+      }
+      lm_head_selected_token_idxes = selected_token_idxes;
+      const bool need_selected_hidden =
+          input.return_selected_hidden ||
+          (options_.cp_size() > 1 && options_.enable_speculative_decode());
+      if (need_selected_hidden) {
+        // Emit both selected hidden and logits from a single lm_head pass so
+        // the ConfidenceHead and CP speculative paths can consume hidden
+        // without a second projection.
+        logits = model_->logits(
+            model_output.hidden_states, selected_token_idxes, selected_hidden);
+        if (!selected_hidden.defined() &&
+            model_output.hidden_states.defined()) {
+          selected_hidden = model_output.hidden_states.index_select(
+              /*dim=*/0, selected_token_idxes.to(torch::kLong));
+        }
+      } else {
+        logits =
+            model_->logits(model_output.hidden_states, selected_token_idxes);
+      }
     }
   }
 
@@ -485,6 +496,10 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         !is_spec_draft_) {
       // Target prefill: keep full embeddings (global-real under model-side CP).
       output.sample_output.embeddings = embeddings;
+      if (model_output.selected_hidden_states.defined()) {
+        output.sample_output.selected_embeddings =
+            model_output.selected_hidden_states;
+      }
     } else if (sampling_params.selected_token_idxes.defined()) {
       if (options_.cp_size() > 1) {
         CHECK(selected_hidden.defined())

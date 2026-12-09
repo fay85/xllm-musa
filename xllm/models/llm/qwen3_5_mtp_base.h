@@ -149,19 +149,17 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     // graph supplies metadata of the live inputs for its eager runners, which
     // a captured forward must not bake in, so prefill and chunked prefill
     // build their own from the persistent inputs.
-    const BatchForwardType& forward_type =
-        input_params.meta.batch_forward_type;
+    const BatchForwardType& forward_type = input_params.meta.batch_forward_type;
     const bool reuse_graph_metadata = input_params.attn_metadata != nullptr &&
                                       !forward_type.is_prefill() &&
                                       !forward_type.is_chunked_prefill();
     layer::AttentionMetadata attn_metadata =
-        reuse_graph_metadata
-            ? *(input_params.attn_metadata)
-            : layer::AttentionMetadataBuilder::build(
-                  input_params,
-                  model_args_.enable_mla(),
-                  build_attention_mask(input_params),
-                  /*device=*/device_);
+        reuse_graph_metadata ? *(input_params.attn_metadata)
+                             : layer::AttentionMetadataBuilder::build(
+                                   input_params,
+                                   model_args_.enable_mla(),
+                                   build_attention_mask(input_params),
+                                   /*device=*/device_);
     attn_metadata.fa3_metadata.share_fa3_scheduler_metadata = true;
     if (reuse_graph_metadata) {
       attn_metadata.fa3_metadata.fa3_scheduler_metadata =
@@ -216,9 +214,9 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
 #endif
 
 #if defined(USE_MUSA)
-    torch::Tensor fc_input = torch::empty(
-        {embedding.size(0), embedding.size(-1) + hidden.size(-1)},
-        embedding.options());
+    torch::Tensor fc_input =
+        torch::empty({embedding.size(0), embedding.size(-1) + hidden.size(-1)},
+                     embedding.options());
     torch::Tensor norm_emb_view =
         fc_input.narrow(/*dim=*/-1, /*start=*/0, /*length=*/embedding.size(-1));
     torch::Tensor norm_hid_view = fc_input.narrow(/*dim=*/-1,
@@ -273,16 +271,29 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     auto [new_mtp_hidden, new_res] = norm_->forward(mtp_hidden, residual);
     mtp_hidden = new_mtp_hidden;
 #if defined(USE_MUSA)
+    torch::Tensor selected_h;
     if (pcp_context.has_value()) {
       if (input_params.skip_pcp_gather) {
-        mtp_hidden =
-            layer::musa_pcp::finish_state_only(mtp_hidden, *pcp_context);
+        if (!input_params.pcp_selected_token_idxes_host.empty()) {
+          selected_h = layer::musa_pcp::gather_selected_rows(
+              mtp_hidden,
+              input_params.pcp_selected_token_idxes_host,
+              *pcp_context);
+        }
+        mtp_hidden = layer::musa_pcp::finish_state_only(
+            mtp_hidden, *pcp_context, input_params.defer_pcp_state_sync);
       } else {
         mtp_hidden = layer::musa_pcp::finish(mtp_hidden, *pcp_context);
       }
     }
-#endif
+    ModelOutput model_output(mtp_hidden);
+    if (selected_h.defined()) {
+      model_output.selected_hidden_states = std::move(selected_h);
+    }
+    return model_output;
+#else
     return ModelOutput(mtp_hidden);
+#endif
   }
 
   void load_state_dict(const StateDict& state_dict) override {

@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -110,6 +111,7 @@ struct Context final {
   std::vector<int32_t> rank0_seq_ends;
   int32_t max_rows = 0;
   bool replicate_final_state = true;
+  bool replicate_live_gdn_state = true;
   torch::Tensor global_slot_mapping;
   torch::Tensor rank0_row_indices;
   torch::Tensor rank1_row_indices;
@@ -207,6 +209,30 @@ torch::Tensor shard_rows(const torch::Tensor& global,
 // Concatenates the rows of every rank in rank order.
 torch::Tensor gather_rows(const torch::Tensor& local, const Context& context);
 
+// Gathers only the global row indices in `selected_idxes` across CP ranks,
+// avoiding a full-sequence allgather when only a few rows (e.g. lm_head) are
+// needed.
+torch::Tensor gather_selected_rows(const torch::Tensor& local,
+                                   const std::vector<int64_t>& selected_idxes,
+                                   const Context& context);
+
+// Enqueues an async deferred CP broadcast whose completion and unpack can be
+// overlapped with subsequent compute (e.g. target lm_head + MTP draft) and
+// drained before step exit.
+void enqueue_pending_deferred_work(c10::intrusive_ptr<c10d::Work> work,
+                                   std::vector<torch::Tensor> keep_alive,
+                                   std::function<void()> post_wait);
+
+// Waits for and completes all pending deferred CP transfers on the current
+// compute stream.
+void drain_pending_deferred_sync();
+
+// Marks a CP2 prefill step as the final chunk for all sequences in the batch:
+// in PD-disaggregated prefill, Mooncake pulls live GDN state from Rank 1 alone
+// and prefix cache restores from INT8 checkpoints, so Rank 0 does not need
+// live Conv/SSM state replication.
+void mark_final_prefill_chunk(Context& context);
+
 // Data produced on the preceding rank flows to the rank that continues its
 // rows, one transfer per call in layer order on every rank. Receivers post a
 // transfer before the rows are needed so it overlaps their own work, then take
@@ -270,6 +296,7 @@ torch::Tensor finish(const torch::Tensor& local_hidden_states,
 // states across ranks (for intermediate chunks where logits/bootstrap are
 // absent).
 torch::Tensor finish_state_only(const torch::Tensor& local_hidden_states,
-                                Context& context);
+                                Context& context,
+                                bool defer_sync = false);
 
 }  // namespace xllm::layer::musa_pcp

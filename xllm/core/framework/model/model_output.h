@@ -30,6 +30,9 @@ struct ModelOutput {
   torch::Tensor residual;
   // [num_tokens, ...]
   torch::Tensor aux_hidden_states;
+  // Selected rows gathered across CP ranks when skip_pcp_gather is enabled
+  // ([num_selected, hidden_size]), aligned with pcp_selected_token_idxes_host.
+  torch::Tensor selected_hidden_states;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
 

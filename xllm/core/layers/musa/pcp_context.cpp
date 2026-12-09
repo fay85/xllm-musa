@@ -41,6 +41,12 @@ namespace {
 thread_local BucketInputs* active_bucket_inputs = nullptr;
 thread_local const std::vector<int32_t>* active_single_checkpoint_slots =
     nullptr;
+struct PendingDeferredWork {
+  c10::intrusive_ptr<c10d::Work> work;
+  std::vector<torch::Tensor> keep_alive;
+  std::function<void()> post_wait;
+};
+thread_local std::vector<PendingDeferredWork> active_pending_deferred_works;
 std::atomic<bool> active_single_checkpoint_warmup{false};
 
 // Splits land on the 256-row tile of the FP8 prefill GEMMs, where a partial
@@ -734,11 +740,13 @@ void build_context(const AttentionMetadata& global_metadata,
         }
       }
     }
+    const bool is_pd_prefill =
+        InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) ==
+        InstanceRole::PREFILL;
     const bool replicate_final_state =
-        InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) !=
-            InstanceRole::PREFILL ||
-        KVCacheConfig::get_instance().enable_prefix_cache() ||
+        !is_pd_prefill || KVCacheConfig::get_instance().enable_prefix_cache() ||
         !all_single_chunk;
+    const bool replicate_live_gdn_state = !is_pd_prefill || !all_single_chunk;
 
     const std::vector<int32_t> front_lens =
         multibatch_front_lens(global_metadata.q_seq_lens_vec,
@@ -767,6 +775,7 @@ void build_context(const AttentionMetadata& global_metadata,
         0, total_front_rows, total_front_rows + total_back_rows};
     pcp_context.max_rows = std::max(total_front_rows, total_back_rows);
     pcp_context.replicate_final_state = replicate_final_state;
+    pcp_context.replicate_live_gdn_state = replicate_live_gdn_state;
     pcp_context.global_slot_mapping = global_metadata.slot_mapping;
     pcp_context.rank0_seq_ends.reserve(num_seqs);
 
@@ -946,15 +955,21 @@ void build_context(const AttentionMetadata& global_metadata,
   // Later prompt chunks and prefix-cache hits read every rank's cache. Only a
   // prefill instance whose prompt fits one chunk, with prefix caching off,
   // hands its cache to decode from the last rank alone.
+  const int32_t max_chunk =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
   const bool single_chunk_prompt =
-      global_metadata.is_prefill &&
-      num_rows <
-          SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+      global_metadata.is_prefill && (max_chunk <= 0 || num_rows < max_chunk);
+  const bool is_pd_prefill =
+      InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) ==
+      InstanceRole::PREFILL;
   const bool replicate_final_state =
-      InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) !=
-          InstanceRole::PREFILL ||
-      KVCacheConfig::get_instance().enable_prefix_cache() ||
+      !is_pd_prefill || KVCacheConfig::get_instance().enable_prefix_cache() ||
       !single_chunk_prompt;
+  // In PD-disaggregated prefill, Mooncake pulls KV + live GDN states from the
+  // last CP rank alone, and prefix-cache hits restore GDN from INT8
+  // checkpoints rather than live slots. Only multi-chunk prompts or non-PD
+  // prefill instances need Rank 0 to receive live Conv/SSM states.
+  const bool replicate_live_gdn_state = !is_pd_prefill || !single_chunk_prompt;
   const int32_t first_rows =
       active_single_checkpoint_slots != nullptr
           ? single_prefill_front_rows(num_rows, history_rows)
@@ -969,6 +984,7 @@ void build_context(const AttentionMetadata& global_metadata,
   pcp_context.row_offsets = {0, first_rows, num_rows};
   pcp_context.max_rows = std::max(first_rows, num_rows - first_rows);
   pcp_context.replicate_final_state = replicate_final_state;
+  pcp_context.replicate_live_gdn_state = replicate_live_gdn_state;
   pcp_context.global_slot_mapping = global_metadata.slot_mapping;
 
   // `num_rows` may include graph padding past the prompt, and a captured graph
@@ -1111,6 +1127,113 @@ torch::Tensor gather_rows(const torch::Tensor& local, const Context& context) {
           ? context.unpermute_indices
           : context.unpermute_indices.to(packed.device());
   return packed.index_select(/*dim=*/0, idx);
+}
+
+torch::Tensor gather_selected_rows(const torch::Tensor& local,
+                                   const std::vector<int64_t>& selected_idxes,
+                                   const Context& context) {
+  CHECK(!selected_idxes.empty());
+  if (context.is_batch || context.row_offsets.size() != 3) {
+    torch::Tensor full = gather_rows(local, context);
+    torch::Tensor idx_t =
+        torch::tensor(selected_idxes,
+                      torch::TensorOptions().dtype(torch::kLong))
+            .to(full.device());
+    return full.index_select(/*dim=*/0, idx_t);
+  }
+  const int64_t split = static_cast<int64_t>(context.row_offsets[1]);
+  const int64_t total = static_cast<int64_t>(context.row_offsets[2]);
+  std::vector<int64_t> r0_local_idxes;
+  std::vector<int64_t> r0_out_pos;
+  std::vector<int64_t> r1_local_idxes;
+  std::vector<int64_t> r1_out_pos;
+  for (size_t i = 0; i < selected_idxes.size(); ++i) {
+    const int64_t g = selected_idxes[i];
+    CHECK_GE(g, 0);
+    CHECK_LT(g, total);
+    if (g < split) {
+      r0_local_idxes.push_back(g);
+      r0_out_pos.push_back(static_cast<int64_t>(i));
+    } else {
+      r1_local_idxes.push_back(g - split);
+      r1_out_pos.push_back(static_cast<int64_t>(i));
+    }
+  }
+  auto gather_from_owner = [&](int32_t owner_rank,
+                               const std::vector<int64_t>& local_idxes) {
+    const int64_t count = static_cast<int64_t>(local_idxes.size());
+    std::vector<int64_t> shape = local.sizes().vec();
+    shape[0] = count;
+    torch::Tensor buf;
+    if (context.cp_rank == owner_rank) {
+      if (count == 1) {
+        buf = local.narrow(/*dim=*/0, local_idxes[0], 1).contiguous();
+      } else {
+        torch::Tensor idx_t =
+            torch::tensor(local_idxes,
+                          torch::TensorOptions().dtype(torch::kLong))
+                .to(local.device());
+        buf = local.index_select(/*dim=*/0, idx_t).contiguous();
+      }
+    } else {
+      buf = torch::empty(shape, local.options());
+    }
+    context.cp_group->broadcast(buf, owner_rank);
+    return buf;
+  };
+  if (r0_local_idxes.empty()) {
+    return gather_from_owner(/*owner_rank=*/1, r1_local_idxes);
+  }
+  if (r1_local_idxes.empty()) {
+    return gather_from_owner(/*owner_rank=*/0, r0_local_idxes);
+  }
+  torch::Tensor r0_rows = gather_from_owner(/*owner_rank=*/0, r0_local_idxes);
+  torch::Tensor r1_rows = gather_from_owner(/*owner_rank=*/1, r1_local_idxes);
+  std::vector<int64_t> out_shape = local.sizes().vec();
+  out_shape[0] = static_cast<int64_t>(selected_idxes.size());
+  torch::Tensor out = torch::empty(out_shape, local.options());
+  for (size_t i = 0; i < r0_out_pos.size(); ++i) {
+    out.select(/*dim=*/0, r0_out_pos[i])
+        .copy_(r0_rows.select(/*dim=*/0, static_cast<int64_t>(i)));
+  }
+  for (size_t i = 0; i < r1_out_pos.size(); ++i) {
+    out.select(/*dim=*/0, r1_out_pos[i])
+        .copy_(r1_rows.select(/*dim=*/0, static_cast<int64_t>(i)));
+  }
+  return out;
+}
+
+void enqueue_pending_deferred_work(c10::intrusive_ptr<c10d::Work> work,
+                                   std::vector<torch::Tensor> keep_alive,
+                                   std::function<void()> post_wait) {
+  PendingDeferredWork item;
+  item.work = std::move(work);
+  item.keep_alive = std::move(keep_alive);
+  item.post_wait = std::move(post_wait);
+  active_pending_deferred_works.push_back(std::move(item));
+}
+
+void drain_pending_deferred_sync() {
+  if (active_pending_deferred_works.empty()) {
+    return;
+  }
+  auto works = std::move(active_pending_deferred_works);
+  active_pending_deferred_works.clear();
+  for (auto& item : works) {
+    if (item.work.defined()) {
+      item.work->wait();
+    }
+    if (item.post_wait) {
+      item.post_wait();
+    }
+  }
+}
+
+void mark_final_prefill_chunk(Context& context) {
+  if (InstanceRole(::xllm::DisaggPDConfig::get_instance().instance_role()) ==
+      InstanceRole::PREFILL) {
+    context.replicate_live_gdn_state = false;
+  }
 }
 
 void expect_prefix_rows(torch::IntArrayRef shape,
@@ -1334,7 +1457,7 @@ void defer_final_state(const torch::Tensor& cache,
                        const torch::Tensor& indices,
                        Context& context,
                        int64_t single_slot_id) {
-  if (!context.replicate_final_state) {
+  if (!context.replicate_live_gdn_state) {
     return;
   }
   DeferredState deferred;
@@ -1361,7 +1484,7 @@ void defer_final_state(const torch::Tensor& cache,
   context.deferred_states.emplace_back(std::move(deferred));
 }
 
-void complete_deferred_transfers(Context& context) {
+void complete_deferred_transfers(Context& context, bool defer_sync = false) {
   const int32_t root_rank = last_rank(context);
   const bool use_coalesce =
       pcp_coalesce_deferred_enabled() && !pcp_async_deferred_enabled() &&
@@ -1464,9 +1587,43 @@ void complete_deferred_transfers(Context& context) {
       g.work = context.cp_group->broadcast_async(g.packed, root_rank);
     }
 
+    const bool can_defer_kv =
+        defer_sync && state_groups.empty() && uncoalesced_state_idx.empty();
     // Now drain KV first so Rank 0 runs write_kv_rows on compute stream while
     // state_groups finish transferring on MCCL stream!
     if (kv_coalesced) {
+      if (can_defer_kv && kv_work.defined()) {
+        std::function<void()> post_wait;
+        if (!is_root) {
+          const torch::Tensor root_slots = slots_of(context, root_rank);
+          auto deferred_kv_copy = std::move(context.deferred_kv);
+          post_wait = [packed_kv,
+                       root_slots,
+                       deferred_kv = std::move(deferred_kv_copy)]() {
+            for (size_t i = 0; i < deferred_kv.size(); ++i) {
+              const DeferredKv& deferred = deferred_kv[i];
+              const torch::Tensor slice =
+                  packed_kv.select(/*dim=*/0, static_cast<int64_t>(i))
+                      .view(deferred.rows.scalar_type())
+                      .view(deferred.rows.sizes());
+              const torch::Tensor kv_to_write =
+                  deferred.is_fp8_wire ? slice.view(torch::kFloat8_e4m3fn)
+                                       : slice;
+              write_kv_rows(kv_to_write,
+                            root_slots,
+                            deferred.k_cache,
+                            deferred.v_cache,
+                            deferred.num_kv_heads,
+                            deferred.head_dim);
+            }
+          };
+        }
+        enqueue_pending_deferred_work(
+            std::move(kv_work), {packed_kv}, std::move(post_wait));
+        context.deferred_kv.clear();
+        context.deferred_states.clear();
+        return;
+      }
       if (kv_work.defined()) {
         kv_work->wait();
       }
@@ -1488,6 +1645,36 @@ void complete_deferred_transfers(Context& context) {
                         deferred.head_dim);
         }
       }
+    } else if (can_defer_kv && !context.deferred_kv.empty()) {
+      const torch::Tensor root_slots = slots_of(context, root_rank);
+      for (DeferredKv& deferred : context.deferred_kv) {
+        torch::Tensor rows = deferred.rows.contiguous();
+        auto work = context.cp_group->broadcast_async(rows, root_rank);
+        std::function<void()> post_wait;
+        if (!is_root) {
+          post_wait = [rows,
+                       root_slots,
+                       k_cache = deferred.k_cache,
+                       v_cache = deferred.v_cache,
+                       num_kv_heads = deferred.num_kv_heads,
+                       head_dim = deferred.head_dim,
+                       is_fp8_wire = deferred.is_fp8_wire]() {
+            const torch::Tensor kv_to_write =
+                is_fp8_wire ? rows.view(torch::kFloat8_e4m3fn) : rows;
+            write_kv_rows(kv_to_write,
+                          root_slots,
+                          k_cache,
+                          v_cache,
+                          num_kv_heads,
+                          head_dim);
+          };
+        }
+        enqueue_pending_deferred_work(
+            std::move(work), {rows}, std::move(post_wait));
+      }
+      context.deferred_kv.clear();
+      context.deferred_states.clear();
+      return;
     } else {
       for (DeferredKv& deferred : context.deferred_kv) {
         broadcast_rows(deferred.rows, root_rank, context);
@@ -1565,8 +1752,9 @@ void complete_deferred_transfers(Context& context) {
 }
 
 torch::Tensor finish_state_only(const torch::Tensor& local_hidden_states,
-                                Context& context) {
-  complete_deferred_transfers(context);
+                                Context& context,
+                                bool defer_sync) {
+  complete_deferred_transfers(context, defer_sync);
   // Join async MCCL sends onto the active compute/capture stream before
   // exiting the forward pass, since gather_rows is skipped here.
   join_pending_sends(context);

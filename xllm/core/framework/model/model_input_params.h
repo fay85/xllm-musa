@@ -19,9 +19,9 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <map>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -987,7 +987,6 @@ struct ExpertInput {
         safe_to(eplb_decode_token_mask, device, /*non_blocking=*/true);
     return out;
   }
-
 };
 
 struct GraphInput {
@@ -1114,6 +1113,8 @@ struct ModelInputParams {
     params.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     params.skip_pcp_gather = skip_pcp_gather;
     params.pcp_input_is_sharded = pcp_input_is_sharded;
+    params.pcp_selected_token_idxes_host = pcp_selected_token_idxes_host;
+    params.defer_pcp_state_sync = defer_pcp_state_sync;
     if (!params.embedding.linear_state_indices.defined() &&
         !params.embedding.linear_state_ids.empty()) {
       params.embedding.linear_state_indices =
@@ -1357,6 +1358,8 @@ struct ModelInputParams {
   // when only the local shard is needed by the MTP draft model.
   bool skip_pcp_gather = false;
   bool pcp_input_is_sharded = false;
+  std::vector<int64_t> pcp_selected_token_idxes_host;
+  bool defer_pcp_state_sync = false;
 };
 
 }  // namespace xllm

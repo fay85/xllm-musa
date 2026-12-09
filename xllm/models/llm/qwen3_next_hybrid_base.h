@@ -191,6 +191,9 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     const layer::AttentionMetadata* layer_metadata = &attn_metadata;
 #if defined(USE_MUSA)
     if (pcp_context.has_value()) {
+      if (!input_params.pcp_selected_token_idxes_host.empty()) {
+        layer::musa_pcp::mark_final_prefill_chunk(*pcp_context);
+      }
       h = layer::musa_pcp::shard_rows(h, *pcp_context, /*dim=*/0);
       positions = layer::musa_pcp::shard_rows(
           positions, *pcp_context, /*dim=*/positions.dim() - 1);
@@ -274,15 +277,27 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
       h = gather_sequence(h, fc1_ctx);
     }
 #if defined(USE_MUSA)
+    torch::Tensor selected_h;
     if (pcp_context.has_value()) {
       if (input_params.skip_pcp_gather) {
-        h = layer::musa_pcp::finish_state_only(h, *pcp_context);
+        if (!input_params.pcp_selected_token_idxes_host.empty()) {
+          selected_h = layer::musa_pcp::gather_selected_rows(
+              h, input_params.pcp_selected_token_idxes_host, *pcp_context);
+        }
+        h = layer::musa_pcp::finish_state_only(
+            h, *pcp_context, input_params.defer_pcp_state_sync);
       } else {
         h = layer::musa_pcp::finish(h, *pcp_context);
       }
     }
-#endif
+    ModelOutput model_output = aux_capture_.finalize(h);
+    if (selected_h.defined()) {
+      model_output.selected_hidden_states = std::move(selected_h);
+    }
+    return model_output;
+#else
     return aux_capture_.finalize(h);
+#endif
   }
 
   // load the weight from the checkpoint
