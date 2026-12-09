@@ -146,9 +146,9 @@ class MMData {
   }
 
   template <typename T>
-  void set(uint32_t type, const T& item) {
+  void set(uint32_t type, T&& item) {
     type_ = type;
-    items_ = item;
+    items_ = std::forward<T>(item);
   }
 
   template <typename T>

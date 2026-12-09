@@ -34,7 +34,7 @@ class MMBatchData {
  public:
   MMBatchData() = default;
   MMBatchData(const std::vector<MMData>& data);
-  MMBatchData(uint32_t type, const MMDict& items);
+  MMBatchData(uint32_t type, MMDict items);
 
   bool has(uint32_t type) const { return (type & type_) != 0; }
   bool valid() const { return type_ != MMType::NONE; }
@@ -64,7 +64,10 @@ class MMBatchData {
     }
   }
 
-  void replace(const MMDict& data) { data_ = std::move(data); }
+  void replace(MMDict data) {
+    data_ = std::move(data);
+    data_derived_from_items_ = false;
+  }
   const std::vector<MMData>& mm_data_vec() const { return mm_datas_; }
   std::vector<MMData> take_entries() && { return std::move(mm_datas_); }
 
@@ -89,6 +92,7 @@ class MMBatchData {
   uint32_t type_ = MMType::NONE;
   MMDict data_;
   std::vector<MMData> mm_datas_;
+  bool data_derived_from_items_ = false;
 };
 
 // Basic item/entry codec shared by batch transport and multimodal prompt

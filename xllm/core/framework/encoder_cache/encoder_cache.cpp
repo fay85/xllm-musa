@@ -66,9 +66,9 @@ std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
     return std::nullopt;
   }
 
+  evict_until_fit(size);
   torch::Tensor owned =
       share_storage ? std::move(embedding) : embedding.clone();
-  evict_until_fit(size);
 
   lru_keys_.push_back(key);
   entries_.emplace(key, Entry{owned, size, std::prev(lru_keys_.end())});
@@ -131,8 +131,10 @@ void MMSideOutputCache::insert(const XXH3Key& key,
     return;
   }
   // Own the tensors even when the incoming tensors are already on CPU.
-  ids = ids.cpu().contiguous().clone();
-  conf = conf.cpu().contiguous().clone();
+  ids =
+      ids.device().is_cpu() ? ids.contiguous().clone() : ids.cpu().contiguous();
+  conf = conf.device().is_cpu() ? conf.contiguous().clone()
+                                : conf.cpu().contiguous();
   while (!lru_keys_.empty() && current_size_ + size > max_size_) {
     auto it = entries_.find(lru_keys_.front());
     CHECK(it != entries_.end());

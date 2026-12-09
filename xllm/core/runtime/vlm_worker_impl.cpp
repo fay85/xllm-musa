@@ -567,7 +567,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   // Keep CTC side outputs independently of the encoder embedding cache.
   // Restore outputs by key for audio items carried in this step.
   auto& mm_data = input.input_params.multimodal.mm_data;
-  if (mm_data.valid()) {
+  if (mm_data.valid() && mm_data.has(MMType::AUDIO)) {
     MMSideOutputCacheVisitor cache_visitor(mm_side_output_cache_);
     mm_data.foreach (static_cast<MMData::IVisitor&>(cache_visitor));
     MMSideOutputCollectVisitor ctc_output(

@@ -88,6 +88,12 @@ class MMInput {
     items_.insert(items_.end(), inputs.begin(), inputs.end());
   }
 
+  void insert(std::vector<MMInputItem>&& inputs) {
+    items_.insert(items_.end(),
+                  std::make_move_iterator(inputs.begin()),
+                  std::make_move_iterator(inputs.end()));
+  }
+
   std::vector<torch::Tensor> get_decode_data(MMType type) const {
     std::vector<torch::Tensor> vec;
 

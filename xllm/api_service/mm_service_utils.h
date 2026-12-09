@@ -117,7 +117,7 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
         for (const auto& [k, v] : item.image_url().headers()) {
           image_url.headers[k] = v;
         }
-        contents.emplace_back(item.type(), image_url);
+        contents.emplace_back(item.type(), std::move(image_url));
 
       } else if (item.type() == "video_url") {
         VideoURL video_url;
@@ -125,7 +125,7 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
         for (const auto& [k, v] : item.video_url().headers()) {
           video_url.headers[k] = v;
         }
-        contents.emplace_back(item.type(), video_url);
+        contents.emplace_back(item.type(), std::move(video_url));
 
       } else if (item.type() == "audio_url") {
         AudioURL audio_url;
@@ -133,7 +133,7 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
         for (const auto& [k, v] : item.audio_url().headers()) {
           audio_url.headers[k] = v;
         }
-        contents.emplace_back(item.type(), audio_url);
+        contents.emplace_back(item.type(), std::move(audio_url));
       } else if (item.type() == "image_embedding") {
         contents.emplace_back("image_embedding", item.image_embedding());
       } else if (item.type() == "video_embedding") {

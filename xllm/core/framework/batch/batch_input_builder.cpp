@@ -231,7 +231,6 @@ BatchInputBuilder::BatchInputBuilder(
       state_.engram_lookback_token_ids.reserve(sequences.size() * depth);
     }
   }
-  write_block_ids_.clear();
   state_.batch_forward_type = batch_forward_type;
 }
 
@@ -529,9 +528,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
 
   // safe state for each thread
   std::vector<BuilderState> thread_builder_states;
-  std::vector<std::unordered_set<int32_t>> thread_write_block_ids;
   thread_builder_states.resize(threads_num);
-  thread_write_block_ids.resize(threads_num);
 
   for (auto& thread_state : thread_builder_states) {
     thread_state.batch_forward_type = state_.batch_forward_type;
@@ -569,14 +566,11 @@ void BatchInputBuilder::process_sequences_multithreaded() {
 
   // parallel processing function
   auto process_sequences_range =
-      [&](size_t thread_start_idx,
-          size_t thread_end_idx,
-          BuilderState& state,
-          std::unordered_set<int32_t>& write_block_ids) {
+      [&](size_t thread_start_idx, size_t thread_end_idx, BuilderState& state) {
         for (size_t i = thread_start_idx;
              i < thread_end_idx && i < static_cast<size_t>(num_sequences_);
              ++i) {
-          process_single_sequence(i, &state, &write_block_ids);
+          process_single_sequence(i, &state);
         }
       };
 
@@ -590,13 +584,10 @@ void BatchInputBuilder::process_sequences_multithreaded() {
                             thread_start_idx,
                             thread_end_idx,
                             &thread_builder_states,
-                            &thread_write_block_ids,
                             thread_idx,
                             &counter]() mutable {
-      process_sequences_range(thread_start_idx,
-                              thread_end_idx,
-                              thread_builder_states[thread_idx],
-                              thread_write_block_ids[thread_idx]);
+      process_sequences_range(
+          thread_start_idx, thread_end_idx, thread_builder_states[thread_idx]);
       counter.decrement_count();
     });
   }
@@ -847,15 +838,10 @@ void BatchInputBuilder::process_sequences_multithreaded() {
                                          state.paged_kv_last_page_len.begin(),
                                          state.paged_kv_last_page_len.end());
   }
-  for (const auto& write_block_ids : thread_write_block_ids) {
-    write_block_ids_.insert(write_block_ids.begin(), write_block_ids.end());
-  }
 }
 
-void BatchInputBuilder::process_single_sequence(
-    int32_t seq_index,
-    BuilderState* state_ptr,
-    std::unordered_set<int32_t>* write_block_ids_ptr) {
+void BatchInputBuilder::process_single_sequence(int32_t seq_index,
+                                                BuilderState* state_ptr) {
   BuilderState& state = state_ptr ? *state_ptr : state_;
 
   auto* sequence = sequences_[seq_index];
@@ -937,12 +923,8 @@ void BatchInputBuilder::process_single_sequence(
   append_linear_state_row(sequence, state);
 
   // Setup KV cache
-  setup_kv_cache_info(sequence,
-                      n_kv_cache_tokens,
-                      seq_len,
-                      padded_q_seq_len,
-                      state_ptr,
-                      write_block_ids_ptr);
+  setup_kv_cache_info(
+      sequence, n_kv_cache_tokens, seq_len, padded_q_seq_len, state_ptr);
 
   // Input for beam search kernel
   if (::xllm::BeamSearchConfig::get_instance().enable_beam_search_kernel() &&
@@ -1178,16 +1160,12 @@ torch::Tensor BatchInputBuilder::get_mrope_positions(Sequence* sequence,
   }
 }
 
-void BatchInputBuilder::setup_kv_cache_info(
-    Sequence* sequence,
-    uint32_t n_kv_cache_tokens,
-    uint32_t seq_len,
-    uint32_t q_seq_len,
-    BuilderState* state_ptr,
-    std::unordered_set<int32_t>* write_block_ids_ptr) {
+void BatchInputBuilder::setup_kv_cache_info(Sequence* sequence,
+                                            uint32_t n_kv_cache_tokens,
+                                            uint32_t seq_len,
+                                            uint32_t q_seq_len,
+                                            BuilderState* state_ptr) {
   BuilderState& state = state_ptr ? *state_ptr : state_;
-  std::unordered_set<int32_t>& write_block_ids =
-      write_block_ids_ptr ? *write_block_ids_ptr : write_block_ids_;
 
   apply_or_defer(state, [sequence, q_seq_len] {
     sequence->kv_state().incr_kv_cache_tokens_num(/*size=*/q_seq_len);
@@ -1235,15 +1213,6 @@ void BatchInputBuilder::setup_kv_cache_info(
     int32_t last_page_len =
         (seq_len % block_size == 0) ? block_size : seq_len % block_size;
     state.paged_kv_last_page_len.push_back(last_page_len);
-
-    // calculate the block ids that need to be written
-    const auto& kv_ids = state.typed_block_tables[BlockType::KV].back();
-    int32_t kv_cache_block_idx = n_kv_cache_tokens / block_size;
-    for (auto iter = kv_ids.cbegin() + kv_cache_block_idx;
-         iter != kv_ids.cend();
-         ++iter) {
-      write_block_ids.insert(*iter);
-    }
   }
 
   const std::optional<TransferKVInfo>& transfer_kv_info =
@@ -1422,14 +1391,16 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   // retained by each item.
   const size_t num_multimodal_slots =
       mm_data_vec_.size() + state_.scheduled_mm_data_vec.size();
-  std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
-  batch_mm_data_vec.reserve(num_multimodal_slots);
-  for (auto& slot : state_.scheduled_mm_data_vec) {
-    batch_mm_data_vec.emplace_back(std::move(slot));
+  if (num_multimodal_slots > 0) {
+    std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
+    batch_mm_data_vec.reserve(num_multimodal_slots);
+    for (auto& slot : state_.scheduled_mm_data_vec) {
+      batch_mm_data_vec.emplace_back(std::move(slot));
+    }
+    input_params.multimodal.mm_data.batch(
+        std::move(batch_mm_data_vec),
+        /*materialize_tensors=*/commit_sequence_state_);
   }
-  input_params.multimodal.mm_data.batch(
-      std::move(batch_mm_data_vec),
-      /*materialize_tensors=*/commit_sequence_state_);
 
   // Setup unified per-BlockType block tables.
   const auto swa_it = state_.typed_block_tables.find(BlockType::SWA);

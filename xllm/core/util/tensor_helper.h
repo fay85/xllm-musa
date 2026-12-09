@@ -227,6 +227,11 @@ inline bool safe_concat(const std::vector<torch::Tensor>& vec,
   if (!can_concat_tensors(vec, dim)) {
     return false;
   }
+  if (vec.size() == 1) {
+    const torch::Tensor& single = vec.front();
+    tar = single.is_contiguous() ? single : single.contiguous();
+    return true;
+  }
   tar = torch::cat(vec, dim);
   return true;
 }

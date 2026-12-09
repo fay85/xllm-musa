@@ -810,13 +810,13 @@ class MemoryVideoReader : public MemoryMediaReader {
     const int64_t src_ls = rgb_frame_->linesize[0];
     constexpr int64_t pixel_stride = 3;
 
-    auto rgb = torch::from_blob(rgb_frame_->data[0],
-                                {3, H, W},  // [C,H,W]
-                                {1, src_ls, pixel_stride},
-                                torch::TensorOptions().dtype(torch::kUInt8))
-                   .contiguous();
-
-    frames_.emplace_back(rgb.clone());
+    torch::Tensor rgb =
+        torch::from_blob(rgb_frame_->data[0],
+                         {3, H, W},  // [C,H,W]
+                         {1, src_ls, pixel_stride},
+                         torch::TensorOptions().dtype(torch::kUInt8));
+    // Ensure each stored frame owns its storage even if the view is contiguous.
+    frames_.emplace_back(rgb.is_contiguous() ? rgb.clone() : rgb.contiguous());
     return true;
   }
 
@@ -1041,12 +1041,15 @@ class MemoryAudioReader : public MemoryMediaReader {
     CHECK_EQ(pcm_.size() % static_cast<size_t>(target_ch_), 0);
     const int64_t sample_count =
         static_cast<int64_t>(pcm_.size() / static_cast<size_t>(target_ch_));
-    tensor = torch::from_blob(pcm_.data(),
-                              {sample_count, target_ch_},
-                              torch::TensorOptions().dtype(torch::kFloat32))
-                 .permute({1, 0})
-                 .clone()
-                 .contiguous();
+    torch::Tensor transposed =
+        torch::from_blob(pcm_.data(),
+                         {sample_count, target_ch_},
+                         torch::TensorOptions().dtype(torch::kFloat32))
+            .permute({1, 0});
+    // Guarantee an owned contiguous copy without double-copying multi-channel
+    // audio.
+    tensor = transposed.is_contiguous() ? transposed.clone()
+                                        : transposed.contiguous();
     metadata.duration = static_cast<double>(sample_count) / target_sr_;
     metadata.sample_rate = target_sr_;
     metadata.num_channels = target_ch_;
@@ -1067,9 +1070,12 @@ class MemoryAudioReader : public MemoryMediaReader {
       return 0;
     }
 
-    std::vector<float> out_buf(static_cast<size_t>(out_nb) *
-                               static_cast<size_t>(target_ch_));
-    uint8_t* out_data[1] = {reinterpret_cast<uint8_t*>(out_buf.data())};
+    const size_t required =
+        static_cast<size_t>(out_nb) * static_cast<size_t>(target_ch_);
+    if (out_buf_.size() < required) {
+      out_buf_.resize(required);
+    }
+    uint8_t* out_data[1] = {reinterpret_cast<uint8_t*>(out_buf_.data())};
 
     // convert input frame samples to target format
     int32_t converted =
@@ -1083,8 +1089,7 @@ class MemoryAudioReader : public MemoryMediaReader {
 
     // append converted samples to pcm buffer
     const int64_t n = static_cast<int64_t>(converted * target_ch_);
-    pcm_.reserve(pcm_.size() + static_cast<size_t>(n));
-    pcm_.insert(pcm_.end(), out_buf.data(), out_buf.data() + n);
+    pcm_.insert(pcm_.end(), out_buf_.data(), out_buf_.data() + n);
     return converted;
   }
 
@@ -1092,6 +1097,7 @@ class MemoryAudioReader : public MemoryMediaReader {
   SwrContext* swr_ctx_ = nullptr;
   int32_t target_sr_ = 16000;
   int32_t target_ch_ = 1;
+  std::vector<float> out_buf_;
   std::vector<float> pcm_;
 };
 
