@@ -47,6 +47,7 @@ struct MateGatedDeltaRulePrefillParams {
   torch::Tensor beta;
   std::optional<float> scale = std::nullopt;
   std::optional<torch::Tensor> initial_state = std::nullopt;
+  std::optional<torch::Tensor> has_initial_state = std::nullopt;
   std::optional<torch::Tensor> cu_seqlens = std::nullopt;
   std::optional<std::vector<int32_t>> cu_seqlens_host = std::nullopt;
   std::optional<torch::Tensor> output = std::nullopt;

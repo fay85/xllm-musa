@@ -18,10 +18,13 @@ limitations under the License.
 #include <glog/logging.h>
 #include <musa_bf16.h>
 #include <musa_fp8.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <string>
 #include <tuple>
 
 #include "core/kernels/musa/musa_ops_api.h"
@@ -1067,11 +1070,18 @@ __global__ void __launch_bounds__(kNormQuantMaxThreads / VectorsPerThread)
     warp_sums[warp] = sum;
   }
   __syncthreads();
-  float row_sum = 0.0f;
-  for (int32_t w = 0; w < num_warps; ++w) {
-    row_sum += warp_sums[w];
+  if (warp == 0) {
+    float val = (lane < num_warps) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+    for (int32_t offset = kHardwareWarpThreads / 2; offset > 0; offset >>= 1) {
+      val += __shfl_xor_sync(0xffffffff, val, offset, kHardwareWarpThreads);
+    }
+    if (lane == 0) {
+      warp_sums[0] = norm_fast_rsqrt(val * inv_hidden + eps);
+    }
   }
-  const float scale = norm_fast_rsqrt(row_sum * inv_hidden + eps);
+  __syncthreads();
+  const float scale = warp_sums[0];
 
   const int32_t group_lane = tid % kThreadsPerGroup;
 #pragma unroll
@@ -1129,6 +1139,63 @@ int32_t norm_quant_vectors_per_thread(int64_t hidden) {
     }
   }
   return 1;
+}
+
+bool mate_tilelang_rmsnorm_module_available(const char* uri) {
+  const char* ops_path = std::getenv("FLASHINFER_OPS_PATH");
+  if (ops_path == nullptr || ops_path[0] == '\0') {
+    return false;
+  }
+  const std::string so_path =
+      std::string(ops_path) + "/" + uri + "/" + uri + ".so";
+  return ::access(so_path.c_str(), R_OK) == 0;
+}
+
+bool try_mate_tilelang_gemma_rmsnorm_fp8(const torch::Tensor& input,
+                                         torch::Tensor* normed_out,
+                                         torch::Tensor* residual,
+                                         const torch::Tensor& weight,
+                                         torch::Tensor& output_q,
+                                         torch::Tensor& output_s,
+                                         double eps,
+                                         bool write_normed) {
+  if (input.size(1) != 5120 || input.size(0) < 32) {
+    return false;
+  }
+  const bool has_res = (residual != nullptr && residual->defined());
+  const bool wn =
+      (write_normed && normed_out != nullptr && normed_out->defined());
+  const int idx = (has_res ? 2 : 0) + (wn ? 1 : 0);
+  static constexpr const char* kUris[4] = {
+      "mate_gemma_rmsnorm_fp8_h5120_r0_wn0",
+      "mate_gemma_rmsnorm_fp8_h5120_r0_wn1",
+      "mate_gemma_rmsnorm_fp8_h5120_r1_wn0",
+      "mate_gemma_rmsnorm_fp8_h5120_r1_wn1",
+  };
+  static const bool avail[4] = {
+      mate_tilelang_rmsnorm_module_available(kUris[0]),
+      mate_tilelang_rmsnorm_module_available(kUris[1]),
+      mate_tilelang_rmsnorm_module_available(kUris[2]),
+      mate_tilelang_rmsnorm_module_available(kUris[3]),
+  };
+  if (!avail[idx]) {
+    return false;
+  }
+  static const bool loader_ok = ensure_tilelang_loader();
+  if (!loader_ok) {
+    return false;
+  }
+  TvmffiStreamGuard stream_guard(input.device());
+  const torch::Tensor& res_arg = has_res ? *residual : input;
+  const torch::Tensor& norm_arg = wn ? *normed_out : input;
+  get_function(kUris[idx], "main")(to_ffi_tensor(input),
+                                   to_ffi_tensor(res_arg),
+                                   to_ffi_tensor(weight),
+                                   to_ffi_tensor(output_q),
+                                   to_ffi_tensor(output_s),
+                                   to_ffi_tensor(norm_arg),
+                                   static_cast<float>(eps));
+  return true;
 }
 
 template <int32_t VectorsPerThread>
@@ -1389,6 +1456,16 @@ fused_gemma_rms_norm_quant_fp8(const torch::Tensor& input,
   if (rows == 0) {
     return std::make_tuple(normed_out, output_q, output_s);
   }
+  if (try_mate_tilelang_gemma_rmsnorm_fp8(input,
+                                          write_normed ? &normed_out : nullptr,
+                                          /*residual=*/nullptr,
+                                          weight,
+                                          output_q,
+                                          output_s,
+                                          eps,
+                                          write_normed)) {
+    return std::make_tuple(normed_out, output_q, output_s);
+  }
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -1446,6 +1523,16 @@ std::tuple<torch::Tensor, torch::Tensor> fused_add_gemma_rms_norm_quant_fp8(
   torch::Tensor output_s = torch::empty({rows, hidden_groups},
                                         input.options().dtype(torch::kFloat32));
   if (rows == 0) {
+    return std::make_tuple(output_q, output_s);
+  }
+  if (try_mate_tilelang_gemma_rmsnorm_fp8(input,
+                                          &input,
+                                          &residual,
+                                          weight,
+                                          output_q,
+                                          output_s,
+                                          eps,
+                                          write_normed)) {
     return std::make_tuple(output_q, output_s);
   }
 

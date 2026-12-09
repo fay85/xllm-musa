@@ -767,6 +767,16 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
       }
       seg_params.cu_seqlens_host = {int32_t{0}, static_cast<int32_t>(seg_len)};
       seg_params.initial_state = cur_state;
+      if (prev_c == 0 && mate_params.has_initial_state.has_value() &&
+          mate_params.has_initial_state->defined()) {
+        seg_params.has_initial_state =
+            mate_params.has_initial_state->narrow(0, s, 1);
+      }
+      if (num_seqs_in_pack == 1 && next_c == cut_points.back() &&
+          mate_params.final_state.has_value() &&
+          mate_params.final_state->defined()) {
+        seg_params.final_state = *mate_params.final_state;
+      }
       torch::Tensor target_out = slice_seq_contig(core_attn_out);
       const bool use_direct_out =
           (seg_len % 64 == 0) && target_out.size(0) == 1 &&
@@ -784,7 +794,9 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
       if (!use_direct_out || seg_out.data_ptr() != target_out.data_ptr()) {
         core_attn_out.narrow(1, local_start + prev_c, seg_len).copy_(seg_out);
       }
-      cur_state = seg_final.to(ssm_cache.dtype());
+      cur_state = seg_final.scalar_type() == ssm_cache.scalar_type()
+                      ? seg_final
+                      : seg_final.to(ssm_cache.dtype());
 
       while (target_cursor < targets_s.size()) {
         const int64_t rel_t =
@@ -1523,21 +1535,49 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       mate_params.cu_seqlens_host =
           std::vector<int32_t>{0, static_cast<int32_t>(seq_len)};
     }
+    const bool can_direct_ssm_slot =
+        !use_packed_multiseq_prefill && batch_size == 1 && !use_spec_verify &&
+        checkpoint_bucket_inputs == nullptr && !single_checkpoint_runner &&
+        !xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+             .is_capturing() &&
+        ssm_cache.scalar_type() == torch::kFloat32 &&
+        input_params.embedding.linear_state_ids.size() == 1 &&
+        input_params.embedding.linear_state_ids[0] >= 0;
+    const int64_t direct_write_slot =
+        can_direct_ssm_slot
+            ? static_cast<int64_t>(input_params.embedding.linear_state_ids[0]) *
+                  checkpoint_stride
+            : -1;
+    int64_t direct_read_slot = -1;
+    if (can_direct_ssm_slot) {
+      const auto& read_ids =
+          input_params.embedding.linear_state_read_ids.empty()
+              ? input_params.embedding.linear_state_ids
+              : input_params.embedding.linear_state_read_ids;
+      if (read_ids.size() == 1 && read_ids[0] >= 0) {
+        direct_read_slot =
+            static_cast<int64_t>(read_ids[0]) * checkpoint_stride;
+      }
+    }
     if (use_mate_gdn_chunked_prefill) {
       CHECK(attn_metadata.has_initial_states.defined())
           << "has_initial_states must be populated for Qwen3.5 chunked "
              "prefill";
-      torch::Tensor initial_state;
       if (pcp_context != nullptr &&
           musa_pcp::receives_prefix_state(*pcp_context)) {
-        initial_state = musa_pcp::take_prefix_rows(*pcp_context);
+        mate_params.initial_state = musa_pcp::take_prefix_rows(*pcp_context);
+      } else if (direct_read_slot >= 0 &&
+                 direct_read_slot < ssm_cache.size(0)) {
+        // Zero-copy view into ssm_cache; masked inside Mate TileLang kernel.
+        mate_params.initial_state = ssm_cache.narrow(0, direct_read_slot, 1);
+        mate_params.has_initial_state = attn_metadata.has_initial_states;
       } else {
-        initial_state =
+        torch::Tensor initial_state =
             torch::index_select(ssm_cache, 0, linear_state_read_base_indices);
         initial_state.mul_(attn_metadata.has_initial_states.view({-1, 1, 1, 1})
                                .to(initial_state.scalar_type()));
+        mate_params.initial_state = initial_state;
       }
-      mate_params.initial_state = initial_state;
     }
     const int64_t num_seqs_in_pack =
         use_packed_multiseq_prefill ? metadata_num_seqs : int64_t{1};
@@ -1765,11 +1805,19 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
             },
             core_attn_out);
       } else {
+        if (direct_write_slot >= 0 && direct_write_slot < ssm_cache.size(0)) {
+          mate_params.final_state = ssm_cache.narrow(0, direct_write_slot, 1);
+        }
         std::tie(core_attn_out, mate_final_state) =
             xllm::kernel::musa::mate_gated_delta_rule_prefill(mate_params);
       }
-      final_state = mate_final_state.to(ssm_cache.dtype());
+      final_state = mate_final_state.scalar_type() == ssm_cache.scalar_type()
+                        ? mate_final_state
+                        : mate_final_state.to(ssm_cache.dtype());
     } else {
+      if (direct_write_slot >= 0 && direct_write_slot < ssm_cache.size(0)) {
+        mate_params.final_state = ssm_cache.narrow(0, direct_write_slot, 1);
+      }
       std::tie(core_attn_out, final_state) =
           run_segmented_gdn_prefill(mate_params,
                                     local_seq_targets,
@@ -1778,7 +1826,14 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                                     ssm_cache,
                                     conv_state_len);
     }
-    ssm_cache.index_put_({linear_state_base_indices}, final_state);
+    const bool wrote_final_state_directly =
+        direct_write_slot >= 0 && direct_write_slot < ssm_cache.size(0) &&
+        mate_params.final_state.has_value() &&
+        mate_params.final_state->defined() &&
+        final_state.data_ptr() == mate_params.final_state->data_ptr();
+    if (!wrote_final_state_directly) {
+      ssm_cache.index_put_({linear_state_base_indices}, final_state);
+    }
     if (pcp_context != nullptr) {
       musa_pcp::send_prefix_rows(final_state, *pcp_context);
       const bool can_use_direct_slot =

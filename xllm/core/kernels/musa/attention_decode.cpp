@@ -128,6 +128,10 @@ constexpr const char* kFa3FwdUriHashGqa8 =
 constexpr int32_t kFa3PagedPrefillTileM = 192;
 constexpr const char* kFa3PagedPrefillFwdUriGqa6 =
     "fmha_fwd_a26e1456a24cd0303a54b37fc29ccfb61f0d85bea6f2bf0578e95edf4c541e8a";
+// Mate 0.2.8.post2 BF16 paged64 tile 192x64 with pack_gqa=True and
+// has_metadata=False for splits=1 prefill (bit-exact, faster on MP31).
+constexpr const char* kFa3PagedPrefillNoMetaPackGqaFwdUriGqa6 =
+    "fmha_fwd_16188e4359995d412fba3aa26c370ea86264401ed974e6c9f50d15bebcb4cb61";
 constexpr const char* kFa3PagedPrefillMetadataUriGqa6 =
     "fmha_get_metadata_6x1_bf16_ragged_q_padded_k_causal";
 constexpr const char* kFa3FwdCombine16Uri =
@@ -197,6 +201,16 @@ bool use_fa3_paged_prefill_kernel(int64_t gqa_ratio, int32_t batch_size) {
       fa3_module_available(kFa3PagedPrefillFwdUriGqa6) &&
       fa3_module_available(kFa3PagedPrefillMetadataUriGqa6);
   return available && gqa_ratio == 6 && fa3_metadata_num_warps(batch_size) == 1;
+}
+
+bool use_fa3_paged_prefill_nometa_packgqa_kernel(int64_t gqa_ratio,
+                                                 int64_t prefill_num_splits,
+                                                 bool effective_fp8_kv,
+                                                 bool paged_prefill_kernel) {
+  static const bool available =
+      fa3_module_available(kFa3PagedPrefillNoMetaPackGqaFwdUriGqa6);
+  return available && paged_prefill_kernel && !effective_fp8_kv &&
+         gqa_ratio == 6 && prefill_num_splits == 1;
 }
 
 bool use_fp8_paged_prefill_bf16_scratch(int64_t gqa_ratio,
@@ -825,6 +839,10 @@ torch::Tensor fa3_prefill_scheduler_metadata(
   const int32_t tile_n = fp8_kv ? kFa3Fp8TileN : kFa3TileN;
   const int64_t prefill_num_splits = fa3_paged_prefill_num_splits(
       batch_size, num_heads_q, num_heads_kv, max_seqlen_q, tile_m);
+  if (use_fa3_paged_prefill_nometa_packgqa_kernel(
+          gqa_ratio, prefill_num_splits, fp8_kv, paged_prefill_kernel)) {
+    return metadata;
+  }
   get_function(uri, uri)(static_cast<int64_t>(batch_size),
                          static_cast<int64_t>(num_heads_q),
                          static_cast<int64_t>(num_heads_kv),
@@ -931,64 +949,72 @@ void fa3_prefill_paged(const torch::Tensor& query,
   }
   CHECK(query_kernel.is_contiguous())
       << "fa3_prefill_paged: converted query must be contiguous";
-  const std::string uri =
-      effective_fp8_kv
-          ? (paged_prefill_kernel ? std::string(kFa3Fp8PagedPrefillFwdUriGqa6)
-                                  : std::string(kFa3Fp8DecodeFwdUriGqa6))
-          : (paged_prefill_kernel ? std::string(kFa3PagedPrefillFwdUriGqa6)
-                                  : fa3_fwd_uri(gqa_ratio));
   const int32_t tile_m =
       paged_prefill_kernel ? kFa3PagedPrefillTileM : kFa3TileM;
   const int64_t prefill_num_splits = fa3_paged_prefill_num_splits(
       batch_size, query.size(-2), k_cache.size(-2), max_seqlen_q, tile_m);
+  const bool use_nometa_packgqa = use_fa3_paged_prefill_nometa_packgqa_kernel(
+      gqa_ratio, prefill_num_splits, effective_fp8_kv, paged_prefill_kernel);
+  const std::string uri =
+      use_nometa_packgqa
+          ? std::string(kFa3PagedPrefillNoMetaPackGqaFwdUriGqa6)
+          : (effective_fp8_kv
+                 ? (paged_prefill_kernel
+                        ? std::string(kFa3Fp8PagedPrefillFwdUriGqa6)
+                        : std::string(kFa3Fp8DecodeFwdUriGqa6))
+                 : (paged_prefill_kernel
+                        ? std::string(kFa3PagedPrefillFwdUriGqa6)
+                        : fa3_fwd_uri(gqa_ratio)));
   TvmffiStreamGuard stream_guard(query.device());
 
-  auto fwd_result =
-      get_function(uri, uri)(to_ffi_tensor(query_kernel),
-                             to_ffi_tensor(k_kernel),
-                             to_ffi_tensor(v_kernel),
-                             none_tensor(),  // k_new
-                             none_tensor(),  // v_new
-                             none_tensor(),  // q_v
-                             to_ffi_tensor(cu_seqlens_q),
-                             none_tensor(),  // cu_seqlens_k
-                             none_tensor(),  // cu_seqlens_k_new
-                             none_tensor(),  // seqused_q
-                             to_ffi_tensor(seqused_k),
-                             static_cast<int64_t>(max_seqlen_q),
-                             none_int(),  // max_seqlen_k
-                             to_ffi_tensor(page_table_kernel),
-                             none_tensor(),  // kv_batch_idx
-                             none_tensor(),  // leftpad_k
-                             none_tensor(),  // rotary_cos
-                             none_tensor(),  // rotary_sin
-                             none_tensor(),  // seqlens_rotary
-                             none_tensor(),  // q_descale
-                             none_tensor(),  // k_descale
-                             none_tensor(),  // v_descale
-                             sm_scale,
-                             /*is_causal=*/true,
-                             window_left,
-                             window_right,
-                             /*attention_chunk=*/static_cast<int64_t>(0),
-                             /*softcap=*/0.0,
-                             /*mp_margin=*/static_cast<int64_t>(0),
-                             /*num_splits=*/prefill_num_splits,
-                             to_ffi_tensor(scheduler_metadata),
-                             none_tensor(),  // learnable_sink
-                             to_ffi_tensor(output),
-                             to_ffi_tensor(output_lse),
-                             /*cp_world_size=*/static_cast<int64_t>(1),
-                             /*cp_rank=*/static_cast<int64_t>(0),
-                             none_tensor(),
-                             /*max_logits=*/none_tensor(),
-                             /*skip_kernel_launch=*/false);
-  combine_fa3_split_k(fwd_result,
-                      cu_seqlens_q,
-                      max_seqlen_q,
-                      scheduler_metadata,
-                      output,
-                      output_lse);
+  auto fwd_result = get_function(uri, uri)(
+      to_ffi_tensor(query_kernel),
+      to_ffi_tensor(k_kernel),
+      to_ffi_tensor(v_kernel),
+      none_tensor(),  // k_new
+      none_tensor(),  // v_new
+      none_tensor(),  // q_v
+      to_ffi_tensor(cu_seqlens_q),
+      none_tensor(),  // cu_seqlens_k
+      none_tensor(),  // cu_seqlens_k_new
+      none_tensor(),  // seqused_q
+      to_ffi_tensor(seqused_k),
+      static_cast<int64_t>(max_seqlen_q),
+      none_int(),  // max_seqlen_k
+      to_ffi_tensor(page_table_kernel),
+      none_tensor(),  // kv_batch_idx
+      none_tensor(),  // leftpad_k
+      none_tensor(),  // rotary_cos
+      none_tensor(),  // rotary_sin
+      none_tensor(),  // seqlens_rotary
+      none_tensor(),  // q_descale
+      none_tensor(),  // k_descale
+      none_tensor(),  // v_descale
+      sm_scale,
+      /*is_causal=*/true,
+      window_left,
+      window_right,
+      /*attention_chunk=*/static_cast<int64_t>(0),
+      /*softcap=*/0.0,
+      /*mp_margin=*/static_cast<int64_t>(0),
+      /*num_splits=*/prefill_num_splits,
+      use_nometa_packgqa ? none_tensor() : to_ffi_tensor(scheduler_metadata),
+      none_tensor(),  // learnable_sink
+      to_ffi_tensor(output),
+      to_ffi_tensor(output_lse),
+      /*cp_world_size=*/static_cast<int64_t>(1),
+      /*cp_rank=*/static_cast<int64_t>(0),
+      none_tensor(),
+      /*max_logits=*/none_tensor(),
+      /*skip_kernel_launch=*/false);
+  if (!use_nometa_packgqa) {
+    combine_fa3_split_k(fwd_result,
+                        cu_seqlens_q,
+                        max_seqlen_q,
+                        scheduler_metadata,
+                        output,
+                        output_lse);
+  }
 }
 
 void batch_decode(const std::string& uri,

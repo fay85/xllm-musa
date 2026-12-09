@@ -313,6 +313,31 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
           /*start=*/attn_output_gate_ ? q_size_ * 2 : q_size_,
           /*end=*/
           attn_output_gate_ ? q_size_ * 2 + kv_size_ : q_size_ + kv_size_);
+    } else if (fused_qk_norm_rope_enabled() && positions.dim() == 2 &&
+               positions.size(0) == 3 &&
+               (positions.scalar_type() == torch::kInt32 ||
+                positions.scalar_type() == torch::kInt64) &&
+               (head_dim_ == 64 || head_dim_ == 128 || head_dim_ == 256) &&
+               mrope_section_.size() == 3 && rotary_dim_ > 0 &&
+               rotary_dim_ <= head_dim_ &&
+               (rotary_dim_ / 2) % (head_dim_ / 32) == 0 &&
+               qkv.is_contiguous()) {
+      const int64_t k_head_offset =
+          attn_output_gate_ ? num_heads_ * 2 : num_heads_;
+      std::tie(q, k) = xllm::kernel::musa::fused_qk_norm_partial_mrope(
+          qkv,
+          num_heads_,
+          num_kv_heads_,
+          head_dim_,
+          rotary_dim_,
+          rms_norm_eps_,
+          q_norm_->weight(),
+          k_norm_->weight(),
+          rotary_emb_->get_cos_sin_cache(),
+          positions,
+          k_head_offset,
+          mrope_section_,
+          is_interleaved_);
     } else {
       auto q_3d = q.view({T, num_heads_, head_dim_});
       q = std::get<0>(q_norm_->forward(q_3d)).view({T, q_size_});

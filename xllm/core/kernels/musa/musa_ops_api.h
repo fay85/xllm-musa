@@ -288,6 +288,21 @@ void fused_qk_norm_rope(torch::Tensor& qkv,
                         const torch::Tensor& position_ids,
                         int64_t k_head_offset = 0);
 
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved);
+
 // k_cache and v_cache are [n_blocks, block_size, num_heads_kv, head_dim].
 bool fused_qk_norm_rope_cache_supported(const torch::Tensor& qkv,
                                         const torch::Tensor& k_cache,

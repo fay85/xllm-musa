@@ -871,6 +871,26 @@ std::string get_mate_gdn_prefill_full_varlen_strided_uri(
   return oss.str();
 }
 
+std::string get_mate_gdn_prefill_full_strided_mask_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_strided_mask_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
+std::string get_mate_gdn_prefill_full_varlen_strided_mask_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_varlen_strided_mask_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
 bool mate_gdn_force_simple_kernel() {
   static const bool enabled = [] {
     const char* env = std::getenv("XLLM_MATE_GDN_PREFILL_SIMPLE");
@@ -1046,6 +1066,12 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           num_q_heads, num_v_heads, query.scalar_type());
   const std::string full_strided_uri = get_mate_gdn_prefill_full_strided_uri(
       num_q_heads, num_v_heads, query.scalar_type());
+  const std::string full_varlen_strided_mask_uri =
+      get_mate_gdn_prefill_full_varlen_strided_mask_uri(
+          num_q_heads, num_v_heads, query.scalar_type());
+  const std::string full_strided_mask_uri =
+      get_mate_gdn_prefill_full_strided_mask_uri(
+          num_q_heads, num_v_heads, query.scalar_type());
   const bool strided_input_supported =
       query.stride(-1) == 1 && key.stride(-1) == 1 && value.stride(-1) == 1;
   const bool allow_strided_abi =
@@ -1096,18 +1122,18 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       input_batch == 1 && inferred_num_seqs == 1 &&
       input_seq_len >= kGdnChunkSize && input_seq_len % kGdnChunkSize != 0 &&
       varlen_available;
-  const bool can_padded_direct_output =
+  const bool can_padded_direct_buffers =
       (strided_padded_available || legacy_padded_available) &&
       !use_c1_partial_fixed && input_batch == 1 && inferred_num_seqs == 1 &&
       input_seq_len % kGdnChunkSize == 0 &&
-      !(params.final_state.has_value() && params.final_state->defined()) &&
       !(params.kkt_output.has_value() && params.kkt_output->defined()) &&
       !mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len);
   const bool use_full_varlen =
       !use_c1_partial_fixed && varlen_available &&
       (((params.output.has_value() && params.output->defined()) &&
-        !can_padded_direct_output) ||
-       (params.final_state.has_value() && params.final_state->defined()) ||
+        !can_padded_direct_buffers) ||
+       ((params.final_state.has_value() && params.final_state->defined()) &&
+        !can_padded_direct_buffers) ||
        (params.kkt_output.has_value() && params.kkt_output->defined()) ||
        mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len) ||
        use_unpadded_c1_varlen);
@@ -1115,11 +1141,24 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       !use_full_varlen && (strided_padded_available || legacy_padded_available);
   const bool use_strided_abi = (use_full_varlen && strided_varlen_available) ||
                                (use_full_padded && strided_padded_available);
+  const bool want_initial_state_mask = params.has_initial_state.has_value() &&
+                                       params.has_initial_state->defined() &&
+                                       params.initial_state.has_value() &&
+                                       params.initial_state->defined();
+  const bool use_masked_kernel =
+      want_initial_state_mask && use_strided_abi &&
+      (use_full_varlen ? mate_gdn_module_available(full_varlen_strided_mask_uri)
+                       : (use_full_padded &&
+                          mate_gdn_module_available(full_strided_mask_uri)));
   const std::string uri =
       use_full_varlen
-          ? (use_strided_abi ? full_varlen_strided_uri : full_varlen_uri)
+          ? (use_masked_kernel ? full_varlen_strided_mask_uri
+                               : (use_strided_abi ? full_varlen_strided_uri
+                                                  : full_varlen_uri))
           : (use_full_padded
-                 ? (use_strided_abi ? full_strided_uri : full_uri)
+                 ? (use_masked_kernel
+                        ? full_strided_mask_uri
+                        : (use_strided_abi ? full_strided_uri : full_uri))
                  : get_mate_gdn_prefill_simple_uri(
                        num_q_heads, num_v_heads, query.scalar_type()));
 
@@ -1318,6 +1357,20 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                              .device(query.device()));
       }
 
+      torch::Tensor has_init_arg = cu_seqlens;
+      if (want_initial_state_mask) {
+        if (use_masked_kernel) {
+          has_init_arg =
+              params.has_initial_state->scalar_type() == torch::kBool &&
+                      params.has_initial_state->is_contiguous()
+                  ? *params.has_initial_state
+                  : params.has_initial_state->to(torch::kBool).contiguous();
+        } else {
+          h0 =
+              h0 *
+              params.has_initial_state->view({-1, 1, 1, 1}).to(torch::kFloat32);
+        }
+      }
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
@@ -1330,7 +1383,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(output),
           to_ffi_tensor(final_state),
           /*state_indices=*/to_ffi_tensor(cu_seqlens),
-          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+          /*has_initial_state=*/to_ffi_tensor(has_init_arg));
     }
 
     if (pad_size > 0) {
@@ -1346,8 +1399,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
   // Rectangular padded path.
   if (use_full_padded) {
     CHECK((!(params.output.has_value() && params.output->defined()) ||
-           can_padded_direct_output) &&
-          !(params.final_state.has_value() && params.final_state->defined()) &&
+           can_padded_direct_buffers) &&
+          (!(params.final_state.has_value() && params.final_state->defined()) ||
+           can_padded_direct_buffers) &&
           !(params.kkt_output.has_value() && params.kkt_output->defined()))
         << "caller-owned Mate GDN buffers require the varlen kernel";
     const int64_t batch_size = input_batch;
@@ -1455,11 +1509,41 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
             {batch_size, num_tokens, num_v_heads, head_v_dim},
             value.options());
       }
-      final_state = ensure_scratch_tensor(
-          scratch.final_state,
-          {batch_size, num_v_heads, head_v_dim, head_k_dim},
-          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+      if (params.final_state.has_value() && params.final_state->defined()) {
+        final_state = *params.final_state;
+        CHECK_EQ(final_state.dim(), 4);
+        CHECK_EQ(final_state.size(0), batch_size);
+        CHECK_EQ(final_state.size(1), num_v_heads);
+        CHECK_EQ(final_state.size(2), head_v_dim);
+        CHECK_EQ(final_state.size(3), head_k_dim);
+        CHECK(final_state.is_contiguous() &&
+              final_state.scalar_type() == torch::kFloat32 &&
+              final_state.device() == query.device())
+            << "Mate GDN final_state must be contiguous FP32 on the input "
+               "device";
+      } else {
+        final_state = ensure_scratch_tensor(
+            scratch.final_state,
+            {batch_size, num_v_heads, head_v_dim, head_k_dim},
+            torch::TensorOptions()
+                .dtype(torch::kFloat32)
+                .device(query.device()));
+      }
 
+      torch::Tensor has_init_arg = cu_seqlens;
+      if (want_initial_state_mask) {
+        if (use_masked_kernel) {
+          has_init_arg =
+              params.has_initial_state->scalar_type() == torch::kBool &&
+                      params.has_initial_state->is_contiguous()
+                  ? *params.has_initial_state
+                  : params.has_initial_state->to(torch::kBool).contiguous();
+        } else {
+          h0 =
+              h0 *
+              params.has_initial_state->view({-1, 1, 1, 1}).to(torch::kFloat32);
+        }
+      }
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
@@ -1472,7 +1556,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(output),
           to_ffi_tensor(final_state),
           /*state_indices=*/to_ffi_tensor(cu_seqlens),
-          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+          /*has_initial_state=*/to_ffi_tensor(has_init_arg));
     }
 
     if (pad_size > 0) {
