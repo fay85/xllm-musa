@@ -50,6 +50,9 @@ cc_library(
     glm5_next/glm5_next_kda.h
     glm5_next/glm5_next_kpool_indexer.h
     glm5_next/glm5_next_pcp_context.h
+    joyai/joyai_attention.h
+    joyai/joyai_decoder_layer.h
+    joyai/joyai_sparse_moe_block.h
     deepseek_v32/deepseek_v32_cp_context.h
     deepseek_v32/deepseek_v32_cp_plan.h
     moe_gate.h
@@ -101,6 +104,9 @@ cc_library(
     glm5_next/glm5_next_kpool_indexer.cpp
     glm5_next/glm5_next_kpool_indexer_pcp.cpp
     glm5_next/glm5_next_pcp_context.cpp
+    joyai/joyai_attention.cpp
+    joyai/joyai_decoder_layer.cpp
+    joyai/joyai_sparse_moe_block.cpp
     moe_gate.cpp
     fused_moe.cpp
     sparse_moe_block.cpp

@@ -440,10 +440,11 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       positions_.zero_();
     }
   }
-  tokens_.narrow(0, 0, tokens.size(0)).copy_(tokens);
+  tokens_.narrow(0, 0, tokens.size(0)).copy_(tokens, /*non_blocking=*/true);
   params_.graph.num_valid_token_rows.fill_(
       static_cast<int32_t>(tokens.size(0)));
-  positions_.narrow(dim, 0, positions.size(dim)).copy_(positions);
+  positions_.narrow(dim, 0, positions.size(dim))
+      .copy_(positions, /*non_blocking=*/true);
   params_.attention.host = params.attention.host;
   if (!cache_slots_required_) {
     params_.attention.host.new_cache_slots.clear();
@@ -456,10 +457,13 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
                                                    layout.tokens_per_request);
   }
   auto& attention = params_.attention.device;
-  copy_host(attention.q_seq_lens, params_.attention.host.q_seq_lens);
+  if (last_q_seq_lens_host_ != params_.attention.host.q_seq_lens) {
+    copy_host(attention.q_seq_lens, params_.attention.host.q_seq_lens);
+    last_q_seq_lens_host_ = params_.attention.host.q_seq_lens;
+  }
   const int64_t kv_rows = params.attention.device.kv_seq_lens.numel();
   attention.kv_seq_lens.narrow(0, 0, kv_rows)
-      .copy_(params.attention.device.kv_seq_lens);
+      .copy_(params.attention.device.kv_seq_lens, /*non_blocking=*/true);
   if (extra_rows > 0) {
     std::vector<int32_t> tail;
     tail.reserve(extra_rows);
@@ -481,7 +485,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       attention.new_cache_slots.fill_(layout.cache_pad_slot);
     }
     attention.new_cache_slots.narrow(0, 0, slot_rows)
-        .copy_(params.attention.device.new_cache_slots);
+        .copy_(params.attention.device.new_cache_slots, /*non_blocking=*/true);
   }
   if (attention.block_tables.defined()) {
     const int64_t block_rows = params.attention.device.block_tables.size(0);
@@ -491,7 +495,8 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       if (block_rows > 0 && copy_width > 0) {
         attention.block_tables.narrow(0, 0, block_rows)
             .narrow(1, 0, copy_width)
-            .copy_(params.attention.device.block_tables);
+            .copy_(params.attention.device.block_tables,
+                   /*non_blocking=*/true);
       }
     } else {
       const bool has_right = copy_width < attention.block_tables.size(1);
@@ -503,7 +508,8 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       if (block_rows > 0 && copy_width > 0) {
         attention.block_tables.narrow(0, 0, block_rows)
             .narrow(1, 0, copy_width)
-            .copy_(params.attention.device.block_tables);
+            .copy_(params.attention.device.block_tables,
+                   /*non_blocking=*/true);
       }
       if (block_rows > 0 && has_right && !has_bottom) {
         attention.block_tables.narrow(0, 0, block_rows)
@@ -528,7 +534,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       if (!padded_reqs && src.size(0) < dst.size(0)) {
         dst.fill_(fill);
       }
-      dst.narrow(0, 0, src.size(0)).copy_(src);
+      dst.narrow(0, 0, src.size(0)).copy_(src, /*non_blocking=*/true);
     } else if (!padded_reqs) {
       dst.fill_(fill);
     }
@@ -564,7 +570,8 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       copy_host(read_buffer.narrow(0, 0, layout.num_reqs),
                 embedding.linear_state_read_ids);
     } else {
-      read_buffer.copy_(params_.embedding.linear_state_indices);
+      read_buffer.copy_(params_.embedding.linear_state_indices,
+                        /*non_blocking=*/true);
     }
   }
   copy_rows(params_.num_accepted_tokens, params.num_accepted_tokens, 1);

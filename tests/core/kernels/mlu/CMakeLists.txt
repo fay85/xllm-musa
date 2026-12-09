@@ -225,3 +225,11 @@ cc_test(
   DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
   ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
+
+cc_test(
+  NAME joyai_mla_bangc_mlu_test
+  RUN_SERIAL
+  SRCS joyai_mla_bangc_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)

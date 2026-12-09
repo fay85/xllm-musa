@@ -162,9 +162,12 @@ std::optional<int64_t> get_flat_verify_query_width(
 }
 
 bool supports_ordinary_graph(const xllm::runtime::Options& options,
+                             const xllm::MtpModelCapabilities& capabilities,
                              const xllm::ModelInputParams& params) {
-  if (options.is_draft_engine() || params.is_spec_verify ||
-      !params.meta.batch_forward_type.is_decode()) {
+  if (params.is_spec_verify || !params.meta.batch_forward_type.is_decode()) {
+    return false;
+  }
+  if (options.is_draft_engine() && !capabilities.supports_ordinary_mtp_graph) {
     return false;
   }
   if (params.meta.q_max_seq_len == 0 ||
@@ -429,11 +432,12 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
                            params.meta.num_speculative_tokens > 0;
   const bool grouped = config_.capabilities.supports_grouped_mtp_graph &&
                        (config_.state_required || speculative);
-  if (grouped ? !supports_grouped_graph(
-                    options,
-                    params,
-                    config_.capabilities.graph_requires_cache_slots)
-              : !supports_ordinary_graph(options, params)) {
+  if (grouped
+          ? !supports_grouped_graph(
+                options,
+                params,
+                config_.capabilities.graph_requires_cache_slots)
+          : !supports_ordinary_graph(options, config_.capabilities, params)) {
     return EagerReason::UNSUPPORTED_INPUT;
   }
   const auto layout = get_graph_layout(step, grouped, speculative);

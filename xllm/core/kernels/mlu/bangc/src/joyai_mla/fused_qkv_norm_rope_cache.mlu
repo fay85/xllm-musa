@@ -1,0 +1,573 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/joyai_mla/launcher.h"
+
+static constexpr int32_t kQLora = 1536;
+static constexpr int32_t kKvLora = 512;
+static constexpr int32_t kRopeDim = 64;
+static constexpr int32_t kLatent = 576;
+static constexpr int32_t kQkvWidth = 2112;
+static constexpr int32_t kTile = 16;
+
+__nram__ char joyai_mla_nram_qkv_buf[464 * 1024];
+
+__mlu_func__ void joyai_mla_load_qkv_tile_async(bfloat16_t* row_bf16,
+                                                bfloat16_t* cos_bf16,
+                                                bfloat16_t* sin_bf16,
+                                                const bfloat16_t* qkv_a,
+                                                const bfloat16_t* cos_cache,
+                                                const bfloat16_t* sin_cache,
+                                                const int32_t* pos_tile_nram,
+                                                int32_t r_base,
+                                                int32_t cnt) {
+  __memcpy_async(row_bf16,
+                 qkv_a + static_cast<int64_t>(r_base) * kQkvWidth,
+                 static_cast<uint32_t>(cnt * kQkvWidth) * sizeof(bfloat16_t),
+                 GDRAM2NRAM);
+  // Run-length coalesced cos/sin loads (handles multi-seq/chunked prefill with minimal DMAs)
+  int32_t i = 0;
+  while (i < cnt) {
+    const int32_t raw0 = __load_nram(pos_tile_nram + i);
+    const int32_t p0 = (raw0 >= 0) ? raw0 : 0;
+    int32_t j = i + 1;
+    if (raw0 >= 0) {
+      while (j < cnt && __load_nram(pos_tile_nram + j) == p0 + (j - i)) {
+        ++j;
+      }
+    }
+    const int32_t run = j - i;
+    __memcpy_async(cos_bf16 + i * kRopeDim,
+                   cos_cache + static_cast<int64_t>(p0) * kRopeDim,
+                   static_cast<uint32_t>(run * kRopeDim) * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    __memcpy_async(sin_bf16 + i * kRopeDim,
+                   sin_cache + static_cast<int64_t>(p0) * kRopeDim,
+                   static_cast<uint32_t>(run * kRopeDim) * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    i = j;
+  }
+}
+
+__mlu_func__ void joyai_mla_store_qkv_tile_async(const bfloat16_t* qn_bf16,
+                                                 const bfloat16_t* lat_bf16,
+                                                 const bfloat16_t* ckv_contig,
+                                                 const bfloat16_t* kpe_contig,
+                                                 bfloat16_t* q_norm_out,
+                                                 bfloat16_t* k_cache,
+                                                 bfloat16_t* c_kv_out,
+                                                 bfloat16_t* k_pe_out,
+                                                 const int32_t* slot_tile_nram,
+                                                 int32_t r_base,
+                                                 int32_t cnt,
+                                                 int32_t write_k_cache) {
+  __memcpy_async(q_norm_out + static_cast<int64_t>(r_base) * kQLora,
+                 qn_bf16,
+                 static_cast<uint32_t>(cnt * kQLora) * sizeof(bfloat16_t),
+                 NRAM2GDRAM);
+  if (write_k_cache) {
+    int32_t i = 0;
+    while (i < cnt) {
+      const int32_t s0 = __load_nram(slot_tile_nram + i);
+      if (s0 < 0) {
+        ++i;
+        continue;
+      }
+      int32_t j = i + 1;
+      while (j < cnt && __load_nram(slot_tile_nram + j) == s0 + (j - i)) {
+        ++j;
+      }
+      const int32_t run = j - i;
+      __memcpy_async(k_cache + static_cast<int64_t>(s0) * kLatent,
+                     lat_bf16 + i * kLatent,
+                     static_cast<uint32_t>(run * kLatent) * sizeof(bfloat16_t),
+                     NRAM2GDRAM);
+      i = j;
+    }
+  }
+  if (c_kv_out != nullptr) {
+    // 100% contiguous 1D NRAM2GDRAM bursts (eliminates 2D strided HBM writes!)
+    __memcpy_async(c_kv_out + static_cast<int64_t>(r_base) * kKvLora,
+                   ckv_contig,
+                   static_cast<uint32_t>(cnt * kKvLora) * sizeof(bfloat16_t),
+                   NRAM2GDRAM);
+  }
+  if (k_pe_out != nullptr) {
+    __memcpy_async(k_pe_out + static_cast<int64_t>(r_base) * kRopeDim,
+                   kpe_contig,
+                   static_cast<uint32_t>(cnt * kRopeDim) * sizeof(bfloat16_t),
+                   NRAM2GDRAM);
+  }
+}
+
+__mlu_func__ void joyai_mla_vec_inv_rms_16(const float* sq_f32,
+                                           float* red64,
+                                           float* red_t,
+                                           float* sum16,
+                                           float* inv16,
+                                           int32_t cnt,
+                                           uint32_t width,
+                                           float inv_d,
+                                           float eps) {
+  const uint32_t pool_w = width >> 6;
+  __bang_sumpool(
+      red64, sq_f32, 64, static_cast<uint32_t>(cnt), pool_w, 1, pool_w, 1, 1);
+  if (cnt == 1) {
+    __sync_compute();
+    const float ms = __bang_sum(red64, 64) * inv_d + eps;
+    __bang_write_value(sum16, 16, ms);
+    __bang_rsqrt(inv16, sum16, 16);
+    return;
+  }
+  if (cnt < 16) {
+    __bang_write_value(
+        red64 + cnt * 64, static_cast<uint32_t>((16 - cnt) * 64), 0.0f);
+  }
+  __bang_transpose(red_t, red64, 16, 64);
+  __bang_sumpool(sum16, red_t, 16, 1, 64, 1, 64, 1, 1);
+  __bang_mul_scalar(sum16, sum16, inv_d, 16);
+  __bang_add_scalar(sum16, sum16, eps, 16);
+  __bang_rsqrt(inv16, sum16, 16);
+}
+
+__mlu_func__ void joyai_mla_compute_qkv_tile(const bfloat16_t* row_bf16,
+                                             const bfloat16_t* cos_bf16,
+                                             const bfloat16_t* sin_bf16,
+                                             bfloat16_t* qn_bf16,
+                                             bfloat16_t* lat_bf16,
+                                             bfloat16_t* ckv_contig,
+                                             bfloat16_t* kpe_contig,
+                                             const bfloat16_t* qa_w_bf16,
+                                             const bfloat16_t* kva_w_bf16,
+                                             const bfloat16_t* bf_sign,
+                                             float* f32_a,
+                                             float* f32_b,
+                                             float* red64,
+                                             float* red_t,
+                                             float* sum16,
+                                             float* inv16,
+                                             int32_t cnt,
+                                             int32_t write_k_cache,
+                                             bool need_split_out,
+                                             float eps) {
+  const float inv_qa = 1.0f / static_cast<float>(kQLora);
+  const float inv_kva = 1.0f / static_cast<float>(kKvLora);
+
+  if (cnt == 1) {
+    __memcpy(qn_bf16, row_bf16, kQLora * sizeof(bfloat16_t), NRAM2NRAM);
+  } else {
+    __memcpy(qn_bf16,
+             row_bf16,
+             kQLora * sizeof(bfloat16_t),
+             NRAM2NRAM,
+             kQLora * sizeof(bfloat16_t),
+             kQkvWidth * sizeof(bfloat16_t),
+             static_cast<uint32_t>(cnt - 1));
+  }
+  for (int32_t off = 0; off < cnt; off += 8) {
+    const int32_t c = (off + 8 <= cnt) ? 8 : (cnt - off);
+    bfloat16_t* qn_sub = qn_bf16 + off * kQLora;
+    __bang_bfloat162float(f32_a, qn_sub, c * kQLora);
+    __bang_mul(f32_b, f32_a, f32_a, c * kQLora);
+    joyai_mla_vec_inv_rms_16(
+        f32_b, red64, red_t, sum16, inv16, c, static_cast<uint32_t>(kQLora), inv_qa, eps);
+    __sync_compute();
+    for (int32_t i = 0; i < c; ++i) {
+      const float s = __load_nram(inv16 + i);
+      __bang_mul_scalar(f32_a + i * kQLora, f32_a + i * kQLora, s, kQLora);
+    }
+    __bang_float2bfloat16_rn(qn_sub, f32_a, c * kQLora);
+  }
+  __bang_cycle_mul(qn_bf16, qn_bf16, qa_w_bf16, cnt * kQLora, kQLora);
+
+  bfloat16_t* tmp_ckv = need_split_out ? ckv_contig : reinterpret_cast<bfloat16_t*>(f32_b);
+  if (cnt == 1) {
+    __memcpy(tmp_ckv, row_bf16 + kQLora, kKvLora * sizeof(bfloat16_t), NRAM2NRAM);
+  } else {
+    __memcpy(tmp_ckv,
+             row_bf16 + kQLora,
+             kKvLora * sizeof(bfloat16_t),
+             NRAM2NRAM,
+             kKvLora * sizeof(bfloat16_t),
+             kQkvWidth * sizeof(bfloat16_t),
+             static_cast<uint32_t>(cnt - 1));
+  }
+  __bang_bfloat162float(f32_a, tmp_ckv, cnt * kKvLora);
+  __bang_mul(f32_b, f32_a, f32_a, cnt * kKvLora);
+  joyai_mla_vec_inv_rms_16(
+      f32_b, red64, red_t, sum16, inv16, cnt, static_cast<uint32_t>(kKvLora), inv_kva, eps);
+  __sync_compute();
+  for (int32_t i = 0; i < cnt; ++i) {
+    const float s = __load_nram(inv16 + i);
+    __bang_mul_scalar(f32_a + i * kKvLora, f32_a + i * kKvLora, s, kKvLora);
+  }
+  __bang_float2bfloat16_rn(tmp_ckv, f32_a, cnt * kKvLora);
+  __bang_cycle_mul(tmp_ckv, tmp_ckv, kva_w_bf16, cnt * kKvLora, kKvLora);
+  if (write_k_cache) {
+    if (cnt == 1) {
+      __memcpy(lat_bf16, tmp_ckv, kKvLora * sizeof(bfloat16_t), NRAM2NRAM);
+    } else {
+      __memcpy(lat_bf16,
+               tmp_ckv,
+               kKvLora * sizeof(bfloat16_t),
+               NRAM2NRAM,
+               kLatent * sizeof(bfloat16_t),
+               kKvLora * sizeof(bfloat16_t),
+               static_cast<uint32_t>(cnt - 1));
+    }
+  }
+
+  bfloat16_t* kpe_in = reinterpret_cast<bfloat16_t*>(f32_a);
+  bfloat16_t* pe_t = kpe_in + 1024;
+  bfloat16_t* pe_swap = pe_t + 1024;
+  bfloat16_t* sgn_s = pe_swap + 1024;
+  bfloat16_t* t1 = sgn_s + 1024;
+  bfloat16_t* t2 = t1 + 1024;
+  bfloat16_t* kpe_res = need_split_out ? kpe_contig : kpe_in;
+  if (cnt == 1) {
+    __memcpy(kpe_in,
+             row_bf16 + kQLora + kKvLora,
+             kRopeDim * sizeof(bfloat16_t),
+             NRAM2NRAM);
+    __memcpy(pe_t,
+             kpe_in + 1,
+             sizeof(bfloat16_t),
+             NRAM2NRAM,
+             2 * sizeof(bfloat16_t),
+             2 * sizeof(bfloat16_t),
+             31);
+    __memcpy(pe_t + 1,
+             kpe_in,
+             sizeof(bfloat16_t),
+             NRAM2NRAM,
+             2 * sizeof(bfloat16_t),
+             2 * sizeof(bfloat16_t),
+             31);
+    __bang_mul(sgn_s, sin_bf16, bf_sign, kRopeDim);
+    __bang_mul(t1, kpe_in, cos_bf16, kRopeDim);
+    __bang_mul(t2, pe_t, sgn_s, kRopeDim);
+    __bang_add(kpe_res, t1, t2, kRopeDim);
+    if (write_k_cache) {
+      __memcpy(lat_bf16 + kKvLora, kpe_res, kRopeDim * sizeof(bfloat16_t), NRAM2NRAM);
+    }
+    return;
+  }
+
+  __memcpy(kpe_in,
+           row_bf16 + kQLora + kKvLora,
+           kRopeDim * sizeof(bfloat16_t),
+           NRAM2NRAM,
+           kRopeDim * sizeof(bfloat16_t),
+           kQkvWidth * sizeof(bfloat16_t),
+           static_cast<uint32_t>(cnt - 1));
+  __bang_transpose(pe_t, kpe_in, 16, 64);
+  __memcpy(pe_swap,
+           pe_t + 16,
+           16 * sizeof(bfloat16_t),
+           NRAM2NRAM,
+           32 * sizeof(bfloat16_t),
+           32 * sizeof(bfloat16_t),
+           31);
+  __memcpy(pe_swap + 16,
+           pe_t,
+           16 * sizeof(bfloat16_t),
+           NRAM2NRAM,
+           32 * sizeof(bfloat16_t),
+           32 * sizeof(bfloat16_t),
+           31);
+  __bang_transpose(pe_t, pe_swap, 64, 16);
+  __bang_cycle_mul(sgn_s, sin_bf16, bf_sign, cnt * kRopeDim, kRopeDim);
+  __bang_mul(t1, kpe_in, cos_bf16, cnt * kRopeDim);
+  __bang_mul(t2, pe_t, sgn_s, cnt * kRopeDim);
+  __bang_add(kpe_res, t1, t2, cnt * kRopeDim);
+  if (write_k_cache) {
+    __memcpy(lat_bf16 + kKvLora,
+             kpe_res,
+             kRopeDim * sizeof(bfloat16_t),
+             NRAM2NRAM,
+             kLatent * sizeof(bfloat16_t),
+             kRopeDim * sizeof(bfloat16_t),
+             static_cast<uint32_t>(cnt - 1));
+  }
+}
+
+__mlu_global__ void joyai_mla_qkv_norm_rope_cache_kernel(
+    const bfloat16_t* __restrict__ qkv_a,
+    const bfloat16_t* __restrict__ q_a_w,
+    const bfloat16_t* __restrict__ kv_a_w,
+    const bfloat16_t* __restrict__ cos_cache,
+    const bfloat16_t* __restrict__ sin_cache,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ slot_mapping,
+    bfloat16_t* __restrict__ q_norm_out,
+    bfloat16_t* __restrict__ k_cache,
+    bfloat16_t* __restrict__ c_kv_out,
+    bfloat16_t* __restrict__ k_pe_out,
+    int32_t T,
+    int32_t write_k_cache,
+    float eps) {
+  const int32_t tid = taskId;
+  const int32_t ntasks = taskDim;
+  const int32_t base = T / ntasks;
+  const int32_t rem = T % ntasks;
+  const int32_t total_rows = base + (tid < rem ? 1 : 0);
+  if (total_rows <= 0) return;
+  const int32_t row_start = tid * base + (tid < rem ? tid : rem);
+  const int32_t row_end = row_start + total_rows;
+  const uint32_t num_steps =
+      (static_cast<uint32_t>(total_rows) + static_cast<uint32_t>(kTile - 1)) >>
+      4;
+
+  // NRAM layout (~408 KB < 440 KB, 128B aligned)
+  bfloat16_t* qa_w_bf16 =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf);
+  bfloat16_t* kva_w_bf16 =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 4 * 1024);
+  int32_t* pos_all =
+      reinterpret_cast<int32_t*>(joyai_mla_nram_qkv_buf + 8 * 1024);
+  int32_t* slot_all =
+      reinterpret_cast<int32_t*>(joyai_mla_nram_qkv_buf + 12 * 1024);
+  float* red64 = reinterpret_cast<float*>(joyai_mla_nram_qkv_buf + 16 * 1024);
+  float* red_t = reinterpret_cast<float*>(joyai_mla_nram_qkv_buf + 20 * 1024);
+  float* sum16 = reinterpret_cast<float*>(joyai_mla_nram_qkv_buf + 24 * 1024);
+  float* inv16 = reinterpret_cast<float*>(joyai_mla_nram_qkv_buf + 25 * 1024);
+  bfloat16_t* bf_sign =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 26 * 1024);
+  // 2x16-entry NRAM metadata staging for total_rows > 1024 (at 27 KB, 256 B)
+  int32_t* pos_stg0 =
+      reinterpret_cast<int32_t*>(joyai_mla_nram_qkv_buf + 27 * 1024);
+  int32_t* pos_stg1 = pos_stg0 + 16;
+  int32_t* slot_stg0 = pos_stg0 + 32;
+  int32_t* slot_stg1 = pos_stg0 + 48;
+
+  bfloat16_t* row_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 28 * 1024);
+  bfloat16_t* row_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 96 * 1024);
+  bfloat16_t* qn_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 164 * 1024);
+  bfloat16_t* qn_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 212 * 1024);
+  bfloat16_t* lat_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 260 * 1024);
+  bfloat16_t* lat_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 280 * 1024);
+  bfloat16_t* cos_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 300 * 1024);
+  bfloat16_t* cos_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 302 * 1024);
+  bfloat16_t* sin_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 304 * 1024);
+  bfloat16_t* sin_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 306 * 1024);
+  float* f32_a = reinterpret_cast<float*>(joyai_mla_nram_qkv_buf + 312 * 1024);
+  float* f32_b = reinterpret_cast<float*>(joyai_mla_nram_qkv_buf + 360 * 1024);
+  bfloat16_t* ckv_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 408 * 1024);  // 16 KB
+  bfloat16_t* ckv_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 424 * 1024);  // 16 KB
+  bfloat16_t* kpe_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 440 * 1024);  // 2 KB
+  bfloat16_t* kpe_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qkv_buf + 442 * 1024);  // 2 KB (end 444 KB)
+  const bool need_split_out = (c_kv_out != nullptr);
+
+  // Vectorized {-1.0bf16 (0xBF80), +1.0bf16 (0x3F80)} sign mask in 1 op!
+  __bang_write_value(reinterpret_cast<int32_t*>(bf_sign),
+                     static_cast<uint32_t>(kRopeDim >> 1),
+                     static_cast<int32_t>(0x3F80BF80U));
+  __memcpy_async(qa_w_bf16, q_a_w, kQLora * sizeof(bfloat16_t), GDRAM2NRAM);
+  __memcpy_async(kva_w_bf16, kv_a_w, kKvLora * sizeof(bfloat16_t), GDRAM2NRAM);
+  const bool meta_in_nram = (total_rows <= 1024);
+  if (meta_in_nram) {
+    __memcpy_async(pos_all,
+                   positions + row_start,
+                   static_cast<uint32_t>(total_rows) * sizeof(int32_t),
+                   GDRAM2NRAM);
+    __memcpy_async(slot_all,
+                   slot_mapping + row_start,
+                   static_cast<uint32_t>(total_rows) * sizeof(int32_t),
+                   GDRAM2NRAM);
+  }
+  __sync();
+
+  auto get_meta = [&](uint32_t step,
+                      int32_t cnt,
+                      int32_t* p_stg,
+                      int32_t* s_stg,
+                      const int32_t*& p_out,
+                      const int32_t*& s_out) {
+    if (meta_in_nram) {
+      const int32_t off = static_cast<int32_t>(step) * kTile;
+      p_out = pos_all + off;
+      s_out = slot_all + off;
+    } else {
+      const int32_t r = row_start + static_cast<int32_t>(step) * kTile;
+      __memcpy(p_stg,
+               positions + r,
+               static_cast<uint32_t>(cnt) * sizeof(int32_t),
+               GDRAM2NRAM);
+      __memcpy(s_stg,
+               slot_mapping + r,
+               static_cast<uint32_t>(cnt) * sizeof(int32_t),
+               GDRAM2NRAM);
+      p_out = p_stg;
+      s_out = s_stg;
+    }
+  };
+
+  const int32_t cnt0 = (kTile <= total_rows) ? kTile : total_rows;
+  const int32_t* pos_cur = nullptr;
+  const int32_t* slot_cur = nullptr;
+  const int32_t* pos_nxt = nullptr;
+  const int32_t* slot_nxt = nullptr;
+  get_meta(0u, cnt0, pos_stg0, slot_stg0, pos_cur, slot_cur);
+  joyai_mla_load_qkv_tile_async(
+      row_cur, cos_cur, sin_cur, qkv_a, cos_cache, sin_cache, pos_cur, row_start, cnt0);
+  __sync();
+
+  const int32_t* slot_prev = nullptr;
+  for (uint32_t step = 0; step < num_steps; ++step) {
+    const int32_t r_cur = row_start + static_cast<int32_t>(step) * kTile;
+    const int32_t cnt_cur =
+        (r_cur + kTile <= row_end) ? kTile : (row_end - r_cur);
+
+    if (step > 0u) {
+      const int32_t r_prev = r_cur - kTile;
+      joyai_mla_store_qkv_tile_async(qn_nxt,
+                                     lat_nxt,
+                                     ckv_nxt,
+                                     kpe_nxt,
+                                     q_norm_out,
+                                     k_cache,
+                                     c_kv_out,
+                                     k_pe_out,
+                                     slot_prev,
+                                     r_prev,
+                                     kTile,
+                                     write_k_cache);
+    }
+    if (step + 1u < num_steps) {
+      const int32_t r_nxt = r_cur + kTile;
+      const int32_t cnt_nxt =
+          (r_nxt + kTile <= row_end) ? kTile : (row_end - r_nxt);
+      int32_t* p_stg = ((step + 1u) & 1u) ? pos_stg1 : pos_stg0;
+      int32_t* s_stg = ((step + 1u) & 1u) ? slot_stg1 : slot_stg0;
+      get_meta(step + 1u, cnt_nxt, p_stg, s_stg, pos_nxt, slot_nxt);
+      joyai_mla_load_qkv_tile_async(row_nxt,
+                                    cos_nxt,
+                                    sin_nxt,
+                                    qkv_a,
+                                    cos_cache,
+                                    sin_cache,
+                                    pos_nxt,
+                                    r_nxt,
+                                    cnt_nxt);
+    }
+
+    joyai_mla_compute_qkv_tile(row_cur,
+                               cos_cur,
+                               sin_cur,
+                               qn_cur,
+                               lat_cur,
+                               ckv_cur,
+                               kpe_cur,
+                               qa_w_bf16,
+                               kva_w_bf16,
+                               bf_sign,
+                               f32_a,
+                               f32_b,
+                               red64,
+                               red_t,
+                               sum16,
+                               inv16,
+                               cnt_cur,
+                               write_k_cache,
+                               need_split_out,
+                               eps);
+    __sync();
+
+    slot_prev = slot_cur;
+    slot_cur = slot_nxt;
+    pos_cur = pos_nxt;
+    bfloat16_t* t;
+    t = row_cur; row_cur = row_nxt; row_nxt = t;
+    t = qn_cur;  qn_cur  = qn_nxt;  qn_nxt  = t;
+    t = lat_cur; lat_cur = lat_nxt; lat_nxt = t;
+    t = ckv_cur; ckv_cur = ckv_nxt; ckv_nxt = t;
+    t = kpe_cur; kpe_cur = kpe_nxt; kpe_nxt = t;
+    t = cos_cur; cos_cur = cos_nxt; cos_nxt = t;
+    t = sin_cur; sin_cur = sin_nxt; sin_nxt = t;
+  }
+
+  const int32_t r_last =
+      row_start + static_cast<int32_t>(num_steps - 1u) * kTile;
+  const int32_t cnt_last = row_end - r_last;
+  joyai_mla_store_qkv_tile_async(qn_nxt,
+                                 lat_nxt,
+                                 ckv_nxt,
+                                 kpe_nxt,
+                                 q_norm_out,
+                                 k_cache,
+                                 c_kv_out,
+                                 k_pe_out,
+                                 slot_prev,
+                                 r_last,
+                                 cnt_last,
+                                 write_k_cache);
+  __sync();
+}
+
+extern "C" void joyai_mla_launch_qkv_norm_rope_cache(cnrtQueue_t queue,
+                                                     const void* qkv_a,
+                                                     const void* q_a_w,
+                                                     const void* kv_a_w,
+                                                     const void* cos_cache,
+                                                     const void* sin_cache,
+                                                     const int32_t* positions,
+                                                     const int32_t* slot_mapping,
+                                                     void* q_norm_out,
+                                                     void* k_cache,
+                                                     void* c_kv_out,
+                                                     void* k_pe_out,
+                                                     int32_t T,
+                                                     int32_t write_k_cache,
+                                                     float eps) {
+  if (T <= 0) return;
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  uint32_t clusters = (static_cast<uint32_t>(T) + 3u) >> 2;
+  if (clusters > max_clusters) clusters = max_clusters;
+  cnrtDim3_t dim = {4, clusters, 1};
+  joyai_mla_qkv_norm_rope_cache_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+      reinterpret_cast<const bfloat16_t*>(qkv_a),
+      reinterpret_cast<const bfloat16_t*>(q_a_w),
+      reinterpret_cast<const bfloat16_t*>(kv_a_w),
+      reinterpret_cast<const bfloat16_t*>(cos_cache),
+      reinterpret_cast<const bfloat16_t*>(sin_cache),
+      positions,
+      slot_mapping,
+      reinterpret_cast<bfloat16_t*>(q_norm_out),
+      reinterpret_cast<bfloat16_t*>(k_cache),
+      reinterpret_cast<bfloat16_t*>(c_kv_out),
+      reinterpret_cast<bfloat16_t*>(k_pe_out),
+      T,
+      write_k_cache,
+      eps);
+}

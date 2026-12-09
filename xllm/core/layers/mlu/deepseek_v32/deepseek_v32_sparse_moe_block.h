@@ -76,7 +76,7 @@ class DeepseekV32SparseMoEBlockImpl : public torch::nn::Module {
       const std::shared_ptr<Stream>& shared_compute_stream,
       const std::string& module_prefix = "");
 
-  void load_state_dict(const StateDict& state_dict);
+  virtual void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
 
   ExecCfg plan_exec(const ModelInputParams& input_params) const;
@@ -120,6 +120,8 @@ class DeepseekV32SparseMoEBlockImpl : public torch::nn::Module {
       int64_t target_tokens,
       PostAttnLayout attn_layout) const;
   torch::Tensor slice_tp_tokens(torch::Tensor x) const;
+
+ protected:
   ProcessGroup* routed_pg() const;
 
   ParallelArgs parallel_args_;

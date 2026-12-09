@@ -1,0 +1,526 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/joyai_mla/launcher.h"
+
+static constexpr int32_t kHidden = 2048;
+static constexpr int32_t kRowTileNorm = 16;
+
+__nram__ char joyai_mla_nram_rms_buf[472 * 1024];
+
+__mlu_global__ void joyai_mla_rmsnorm_2048_kernel(
+    const bfloat16_t* __restrict__ x,
+    const bfloat16_t* __restrict__ w,
+    bfloat16_t* __restrict__ out,
+    int32_t T,
+    float eps) {
+  const int32_t tid = taskId;
+  const int32_t ntasks = taskDim;
+  const int32_t base = T / ntasks;
+  const int32_t rem = T % ntasks;
+  const int32_t total_rows = base + (tid < rem ? 1 : 0);
+  if (total_rows <= 0) return;
+  const int32_t row_start = tid * base + (tid < rem ? tid : rem);
+
+  float* w_f32 = reinterpret_cast<float*>(joyai_mla_nram_rms_buf);  // 8 KB
+  bfloat16_t* w_bf16 =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 8 * 1024);  // 4 KB
+  float* red64 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 12 * 1024);  // 4 KB
+  float* red_t =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 16 * 1024);  // 4 KB
+  float* sum16 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 20 * 1024);  // 0.5 KB
+  float* inv16 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 21 * 1024);  // 0.5 KB
+  bfloat16_t* p_cur = reinterpret_cast<bfloat16_t*>(
+      joyai_mla_nram_rms_buf + 24 * 1024);  // 64 KB
+  bfloat16_t* p_nxt = reinterpret_cast<bfloat16_t*>(
+      joyai_mla_nram_rms_buf + 88 * 1024);  // 64 KB
+  bfloat16_t* p_prev = reinterpret_cast<bfloat16_t*>(
+      joyai_mla_nram_rms_buf + 152 * 1024);  // 64 KB
+  float* x_f32 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 216 * 1024);  // 128 KB
+  float* sq_f32 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 344 * 1024);  // 128 KB
+
+  constexpr float inv_d = 1.0f / static_cast<float>(kHidden);
+
+  // Fast single-row path (Decode T <= 32): zero ring, zero transpose, zero padding
+  if (total_rows == 1) {
+    __memcpy_async(w_bf16, w, kHidden * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(p_cur,
+                   x + static_cast<int64_t>(row_start) * kHidden,
+                   kHidden * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    __sync_io();
+    __bang_bfloat162float(w_f32, w_bf16, kHidden);
+    __bang_bfloat162float(x_f32, p_cur, kHidden);
+    __bang_mul(sq_f32, x_f32, x_f32, kHidden);
+    __bang_sumpool(red64, sq_f32, 64, 1, 32, 1, 32, 1, 1);
+    __sync_compute();
+    const float ms = __bang_sum(red64, 64) * inv_d + eps;
+    __bang_write_value(sum16, 16, ms);
+    __bang_rsqrt(inv16, sum16, 16);
+    __sync_compute();
+    const float inv = __load_nram(inv16);
+    __bang_mul_scalar(x_f32, x_f32, inv, kHidden);
+    __bang_mul(x_f32, x_f32, w_f32, kHidden);
+    __bang_float2bfloat16_rn(p_cur, x_f32, kHidden);
+    __sync_compute();
+    __memcpy_async(out + static_cast<int64_t>(row_start) * kHidden,
+                   p_cur,
+                   kHidden * sizeof(bfloat16_t),
+                   NRAM2GDRAM);
+    __sync();
+    return;
+  }
+
+  const int32_t row_end = row_start + total_rows;
+  const uint32_t num_steps =
+      (static_cast<uint32_t>(total_rows) +
+       static_cast<uint32_t>(kRowTileNorm - 1)) /
+      static_cast<uint32_t>(kRowTileNorm);
+
+  __memcpy_async(w_bf16, w, kHidden * sizeof(bfloat16_t), GDRAM2NRAM);
+  const int32_t cnt0 = (kRowTileNorm <= total_rows) ? kRowTileNorm : total_rows;
+  __memcpy_async(p_cur,
+                 x + static_cast<int64_t>(row_start) * kHidden,
+                 static_cast<uint32_t>(cnt0 * kHidden) * sizeof(bfloat16_t),
+                 GDRAM2NRAM);
+  __sync();
+
+  // Overlap tile-1 prefetch with w_bf16 -> w_f32 conversion
+  if (num_steps > 1u) {
+    const int32_t r1 = row_start + kRowTileNorm;
+    const int32_t cnt1 =
+        (r1 + kRowTileNorm <= row_end) ? kRowTileNorm : (row_end - r1);
+    __memcpy_async(p_nxt,
+                   x + static_cast<int64_t>(r1) * kHidden,
+                   static_cast<uint32_t>(cnt1 * kHidden) * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+  }
+  __bang_bfloat162float(w_f32, w_bf16, kHidden);
+
+  for (uint32_t step = 0; step < num_steps; ++step) {
+    const int32_t r_cur = row_start + static_cast<int32_t>(step) * kRowTileNorm;
+    const int32_t cnt_cur =
+        (r_cur + kRowTileNorm <= row_end) ? kRowTileNorm : (row_end - r_cur);
+
+    if (step > 0u && step + 1u < num_steps) {
+      const int32_t r_nxt = r_cur + kRowTileNorm;
+      const int32_t cnt_nxt =
+          (r_nxt + kRowTileNorm <= row_end) ? kRowTileNorm : (row_end - r_nxt);
+      __memcpy_async(
+          p_nxt,
+          x + static_cast<int64_t>(r_nxt) * kHidden,
+          static_cast<uint32_t>(cnt_nxt * kHidden) * sizeof(bfloat16_t),
+          GDRAM2NRAM);
+    }
+    if (step > 0u) {
+      const int32_t r_prev = r_cur - kRowTileNorm;
+      __memcpy_async(
+          out + static_cast<int64_t>(r_prev) * kHidden,
+          p_prev,
+          static_cast<uint32_t>(kRowTileNorm * kHidden) * sizeof(bfloat16_t),
+          NRAM2GDRAM);
+    }
+
+    const int32_t elems = cnt_cur * kHidden;
+    __bang_bfloat162float(x_f32, p_cur, elems);
+    __bang_mul(sq_f32, x_f32, x_f32, elems);
+    __bang_sumpool(
+        red64, sq_f32, 64, static_cast<uint32_t>(cnt_cur), 32, 1, 32, 1, 1);
+    if (cnt_cur < 16) {
+      __bang_write_value(red64 + cnt_cur * 64,
+                         static_cast<uint32_t>((16 - cnt_cur) * 64),
+                         0.0f);
+    }
+    __bang_transpose(red_t, red64, 16, 64);
+    __bang_sumpool(sum16, red_t, 16, 1, 64, 1, 64, 1, 1);
+    __bang_mul_scalar(sum16, sum16, inv_d, 16);
+    __bang_add_scalar(sum16, sum16, eps, 16);
+    __bang_rsqrt(inv16, sum16, 16);
+    __sync_compute();
+    for (int32_t i = 0; i < cnt_cur; ++i) {
+      const float inv = __load_nram(inv16 + i);
+      __bang_mul_scalar(x_f32 + i * kHidden, x_f32 + i * kHidden, inv, kHidden);
+    }
+    __bang_cycle_mul(x_f32, x_f32, w_f32, elems, kHidden);
+    __bang_float2bfloat16_rn(p_cur, x_f32, elems);
+    __sync();
+
+    bfloat16_t* tmp = p_prev;
+    p_prev = p_cur;
+    p_cur = p_nxt;
+    p_nxt = tmp;
+  }
+
+  const int32_t r_last =
+      row_start + static_cast<int32_t>(num_steps - 1u) * kRowTileNorm;
+  const int32_t cnt_last = row_end - r_last;
+  __memcpy_async(out + static_cast<int64_t>(r_last) * kHidden,
+                 p_prev,
+                 static_cast<uint32_t>(cnt_last * kHidden) * sizeof(bfloat16_t),
+                 NRAM2GDRAM);
+  __sync();
+}
+
+extern "C" void joyai_mla_launch_rmsnorm_2048(cnrtQueue_t queue,
+                                              const void* x,
+                                              const void* w,
+                                              void* out,
+                                              int32_t T,
+                                              float eps) {
+  if (T <= 0) return;
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  uint32_t clusters = (static_cast<uint32_t>(T) + 3u) >> 2;
+  if (clusters > max_clusters) clusters = max_clusters;
+  cnrtDim3_t dim = {4, clusters, 1};
+  joyai_mla_rmsnorm_2048_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+      reinterpret_cast<const bfloat16_t*>(x),
+      reinterpret_cast<const bfloat16_t*>(w),
+      reinterpret_cast<bfloat16_t*>(out),
+      T,
+      eps);
+}
+
+// Upgraded kTile = 16 (power-of-2, 64 KB DMA bursts) using 7-buffer layout:
+// a_ring[3] (192 KB) + b_buf[2] (128 KB) + c_buf[2] (128 KB) = 448 KB < 472 KB!
+__mlu_global__ void joyai_mla_add3_2048_kernel(const bfloat16_t* __restrict__ a,
+                                               const bfloat16_t* __restrict__ b,
+                                               const bfloat16_t* __restrict__ c,
+                                               bfloat16_t* __restrict__ out,
+                                               int32_t T) {
+  constexpr int32_t kD = 2048;
+  constexpr int32_t kTile = 16;
+  const int32_t tid = taskId;
+  const int32_t ntasks = taskDim;
+  const int32_t base = T / ntasks;
+  const int32_t rem = T % ntasks;
+  const int32_t total_rows = base + (tid < rem ? 1 : 0);
+  if (total_rows <= 0) return;
+  const int32_t row_start = tid * base + (tid < rem ? tid : rem);
+  const int32_t row_end = row_start + total_rows;
+  const uint32_t num_steps =
+      (static_cast<uint32_t>(total_rows) + static_cast<uint32_t>(kTile - 1)) >>
+      4;
+
+  bfloat16_t* a_cur = reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf);
+  bfloat16_t* a_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 64 * 1024);
+  bfloat16_t* a_prev =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 128 * 1024);
+  bfloat16_t* b_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 192 * 1024);
+  bfloat16_t* b_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 256 * 1024);
+  bfloat16_t* c_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 320 * 1024);
+  bfloat16_t* c_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 384 * 1024);
+
+  const int32_t cnt0 = (kTile <= total_rows) ? kTile : total_rows;
+  const uint32_t bytes0 = static_cast<uint32_t>(cnt0 * kD) * sizeof(bfloat16_t);
+  __memcpy_async(
+      a_cur, a + static_cast<int64_t>(row_start) * kD, bytes0, GDRAM2NRAM);
+  __memcpy_async(
+      b_cur, b + static_cast<int64_t>(row_start) * kD, bytes0, GDRAM2NRAM);
+  __memcpy_async(
+      c_cur, c + static_cast<int64_t>(row_start) * kD, bytes0, GDRAM2NRAM);
+  __sync();
+
+  for (uint32_t step = 0; step < num_steps; ++step) {
+    const int32_t r_cur = row_start + static_cast<int32_t>(step) * kTile;
+    const int32_t cnt_cur =
+        (r_cur + kTile <= row_end) ? kTile : (row_end - r_cur);
+
+    if (step + 1u < num_steps) {
+      const int32_t r_nxt = r_cur + kTile;
+      const int32_t cnt_nxt =
+          (r_nxt + kTile <= row_end) ? kTile : (row_end - r_nxt);
+      const uint32_t bn =
+          static_cast<uint32_t>(cnt_nxt * kD) * sizeof(bfloat16_t);
+      __memcpy_async(
+          a_nxt, a + static_cast<int64_t>(r_nxt) * kD, bn, GDRAM2NRAM);
+      __memcpy_async(
+          b_nxt, b + static_cast<int64_t>(r_nxt) * kD, bn, GDRAM2NRAM);
+      __memcpy_async(
+          c_nxt, c + static_cast<int64_t>(r_nxt) * kD, bn, GDRAM2NRAM);
+    }
+    if (step > 0u) {
+      const int32_t r_prev = r_cur - kTile;
+      __memcpy_async(out + static_cast<int64_t>(r_prev) * kD,
+                     a_prev,
+                     static_cast<uint32_t>(kTile * kD) * sizeof(bfloat16_t),
+                     NRAM2GDRAM);
+    }
+    const int32_t elems = cnt_cur * kD;
+    __bang_add(a_cur, a_cur, b_cur, elems);
+    __bang_add(a_cur, a_cur, c_cur, elems);
+    __sync();
+
+    bfloat16_t* ta = a_prev;
+    a_prev = a_cur;
+    a_cur = a_nxt;
+    a_nxt = ta;
+    bfloat16_t* tb = b_cur;
+    b_cur = b_nxt;
+    b_nxt = tb;
+    bfloat16_t* tc = c_cur;
+    c_cur = c_nxt;
+    c_nxt = tc;
+  }
+
+  const int32_t r_last =
+      row_start + static_cast<int32_t>(num_steps - 1u) * kTile;
+  const int32_t cnt_last = row_end - r_last;
+  __memcpy_async(out + static_cast<int64_t>(r_last) * kD,
+                 a_prev,
+                 static_cast<uint32_t>(cnt_last * kD) * sizeof(bfloat16_t),
+                 NRAM2GDRAM);
+  __sync();
+}
+
+extern "C" void joyai_mla_launch_add3_2048(cnrtQueue_t queue,
+                                           const void* a,
+                                           const void* b,
+                                           const void* c,
+                                           void* out,
+                                           int32_t tokens) {
+  if (tokens <= 0) return;
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  uint32_t clusters = (static_cast<uint32_t>(tokens) + 3u) >> 2;
+  if (clusters > max_clusters) clusters = max_clusters;
+  cnrtDim3_t dim = {4, clusters, 1};
+  joyai_mla_add3_2048_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+      reinterpret_cast<const bfloat16_t*>(a),
+      reinterpret_cast<const bfloat16_t*>(b),
+      reinterpret_cast<const bfloat16_t*>(c),
+      reinterpret_cast<bfloat16_t*>(out),
+      tokens);
+}
+
+// kTile = 10 with single-pass vectorized RMSNorm (only 1 __sync_compute per tile) + total_rows == 1 fast path!
+// meta(24 KB) + a_ring[3](120 KB) + b_ring[3](120 KB) + x_f32(80 KB) + sq_f32(80 KB) = 424 KB < 472 KB!
+__mlu_global__ void joyai_mla_add_rmsnorm_2048_kernel(
+    const bfloat16_t* __restrict__ a,
+    const bfloat16_t* __restrict__ b,
+    const bfloat16_t* __restrict__ w,
+    bfloat16_t* __restrict__ res_out,
+    bfloat16_t* __restrict__ norm_out,
+    int32_t T,
+    float eps) {
+  constexpr int32_t kD = 2048;
+  constexpr int32_t kTile = 10;
+  const int32_t tid = taskId;
+  const int32_t ntasks = taskDim;
+  const int32_t base = T / ntasks;
+  const int32_t rem = T % ntasks;
+  const int32_t total_rows = base + (tid < rem ? 1 : 0);
+  if (total_rows <= 0) return;
+  const int32_t row_start = tid * base + (tid < rem ? tid : rem);
+
+  bfloat16_t* w_bf =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf);  // 4 KB
+  float* w_f32 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 4 * 1024);  // 8 KB
+  float* red64 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 12 * 1024);  // 4 KB
+  float* red_t =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 16 * 1024);  // 4 KB
+  float* sum16 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 20 * 1024);  // 1 KB
+  float* inv16 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 21 * 1024);  // 1 KB
+  bfloat16_t* a_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 24 * 1024);
+  bfloat16_t* a_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 64 * 1024);
+  bfloat16_t* a_prev =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 104 * 1024);
+  bfloat16_t* b_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 144 * 1024);
+  bfloat16_t* b_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 184 * 1024);
+  bfloat16_t* b_prev =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_rms_buf + 224 * 1024);
+  float* x_f32 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 264 * 1024);  // 80 KB
+  float* sq_f32 =
+      reinterpret_cast<float*>(joyai_mla_nram_rms_buf + 344 * 1024);  // 80 KB
+
+  constexpr float inv_d = 1.0f / 2048.0f;
+
+  // Fast single-row path (Decode T <= 32): zero ring, zero transpose, zero padding
+  if (total_rows == 1) {
+    __memcpy_async(w_bf, w, kD * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(a_cur,
+                   a + static_cast<int64_t>(row_start) * kD,
+                   kD * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    __memcpy_async(b_cur,
+                   b + static_cast<int64_t>(row_start) * kD,
+                   kD * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    __sync_io();
+    __bang_bfloat162float(w_f32, w_bf, kD);
+    __bang_add(a_cur, a_cur, b_cur, kD);
+    __bang_bfloat162float(x_f32, a_cur, kD);
+    __bang_mul(sq_f32, x_f32, x_f32, kD);
+    __bang_sumpool(red64, sq_f32, 64, 1, 32, 1, 32, 1, 1);
+    __sync_compute();
+    const float ms = __bang_sum(red64, 64) * inv_d + eps;
+    __bang_write_value(sum16, 16, ms);
+    __bang_rsqrt(inv16, sum16, 16);
+    __sync_compute();
+    const float inv = __load_nram(inv16);
+    __bang_mul_scalar(x_f32, x_f32, inv, kD);
+    __bang_mul(x_f32, x_f32, w_f32, kD);
+    __bang_float2bfloat16_rn(b_cur, x_f32, kD);
+    __sync_compute();
+    __memcpy_async(res_out + static_cast<int64_t>(row_start) * kD,
+                   a_cur,
+                   kD * sizeof(bfloat16_t),
+                   NRAM2GDRAM);
+    __memcpy_async(norm_out + static_cast<int64_t>(row_start) * kD,
+                   b_cur,
+                   kD * sizeof(bfloat16_t),
+                   NRAM2GDRAM);
+    __sync();
+    return;
+  }
+
+  const int32_t row_end = row_start + total_rows;
+  const uint32_t num_steps =
+      (static_cast<uint32_t>(total_rows) + static_cast<uint32_t>(kTile - 1)) /
+      static_cast<uint32_t>(kTile);
+
+  __memcpy_async(w_bf, w, kD * sizeof(bfloat16_t), GDRAM2NRAM);
+  const int32_t cnt0 = (kTile <= total_rows) ? kTile : total_rows;
+  __memcpy_async(a_cur,
+                 a + static_cast<int64_t>(row_start) * kD,
+                 static_cast<uint32_t>(cnt0 * kD) * sizeof(bfloat16_t),
+                 GDRAM2NRAM);
+  __memcpy_async(b_cur,
+                 b + static_cast<int64_t>(row_start) * kD,
+                 static_cast<uint32_t>(cnt0 * kD) * sizeof(bfloat16_t),
+                 GDRAM2NRAM);
+  __sync();
+
+  if (num_steps > 1u) {
+    const int32_t r1 = row_start + kTile;
+    const int32_t cnt1 = (r1 + kTile <= row_end) ? kTile : (row_end - r1);
+    const uint32_t b1 = static_cast<uint32_t>(cnt1 * kD) * sizeof(bfloat16_t);
+    __memcpy_async(a_nxt, a + static_cast<int64_t>(r1) * kD, b1, GDRAM2NRAM);
+    __memcpy_async(b_nxt, b + static_cast<int64_t>(r1) * kD, b1, GDRAM2NRAM);
+  }
+  __bang_bfloat162float(w_f32, w_bf, kD);
+
+  for (uint32_t step = 0; step < num_steps; ++step) {
+    const int32_t r_cur = row_start + static_cast<int32_t>(step) * kTile;
+    const int32_t cnt_cur =
+        (r_cur + kTile <= row_end) ? kTile : (row_end - r_cur);
+
+    if (step > 0u && step + 1u < num_steps) {
+      const int32_t r_nxt = r_cur + kTile;
+      const int32_t cnt_nxt =
+          (r_nxt + kTile <= row_end) ? kTile : (row_end - r_nxt);
+      const uint32_t bn =
+          static_cast<uint32_t>(cnt_nxt * kD) * sizeof(bfloat16_t);
+      __memcpy_async(a_nxt, a + static_cast<int64_t>(r_nxt) * kD, bn, GDRAM2NRAM);
+      __memcpy_async(b_nxt, b + static_cast<int64_t>(r_nxt) * kD, bn, GDRAM2NRAM);
+    }
+    if (step > 0u) {
+      const int32_t r_prev = r_cur - kTile;
+      const uint32_t bp =
+          static_cast<uint32_t>(kTile * kD) * sizeof(bfloat16_t);
+      __memcpy_async(
+          res_out + static_cast<int64_t>(r_prev) * kD, a_prev, bp, NRAM2GDRAM);
+      __memcpy_async(
+          norm_out + static_cast<int64_t>(r_prev) * kD, b_prev, bp, NRAM2GDRAM);
+    }
+
+    const int32_t elems = cnt_cur * kD;
+    __bang_add(a_cur, a_cur, b_cur, elems);
+    __bang_bfloat162float(x_f32, a_cur, elems);
+    __bang_mul(sq_f32, x_f32, x_f32, elems);
+    __bang_sumpool(
+        red64, sq_f32, 64, static_cast<uint32_t>(cnt_cur), 32, 1, 32, 1, 1);
+    __bang_write_value(red64 + cnt_cur * 64,
+                       static_cast<uint32_t>((16 - cnt_cur) * 64),
+                       0.0f);
+    __bang_transpose(red_t, red64, 16, 64);
+    __bang_sumpool(sum16, red_t, 16, 1, 64, 1, 64, 1, 1);
+    __bang_mul_scalar(sum16, sum16, inv_d, 16);
+    __bang_add_scalar(sum16, sum16, eps, 16);
+    __bang_rsqrt(inv16, sum16, 16);
+    __sync_compute();
+    for (int32_t i = 0; i < cnt_cur; ++i) {
+      const float inv = __load_nram(inv16 + i);
+      __bang_mul_scalar(x_f32 + i * kD, x_f32 + i * kD, inv, kD);
+    }
+    __bang_cycle_mul(x_f32, x_f32, w_f32, elems, kD);
+    __bang_float2bfloat16_rn(b_cur, x_f32, elems);
+    __sync();
+
+    bfloat16_t* ta = a_prev;
+    a_prev = a_cur;
+    a_cur = a_nxt;
+    a_nxt = ta;
+    bfloat16_t* tb = b_prev;
+    b_prev = b_cur;
+    b_cur = b_nxt;
+    b_nxt = tb;
+  }
+
+  const int32_t r_last =
+      row_start + static_cast<int32_t>(num_steps - 1u) * kTile;
+  const int32_t cnt_last = row_end - r_last;
+  const uint32_t bl = static_cast<uint32_t>(cnt_last * kD) * sizeof(bfloat16_t);
+  __memcpy_async(
+      res_out + static_cast<int64_t>(r_last) * kD, a_prev, bl, NRAM2GDRAM);
+  __memcpy_async(
+      norm_out + static_cast<int64_t>(r_last) * kD, b_prev, bl, NRAM2GDRAM);
+  __sync();
+}
+
+extern "C" void joyai_mla_launch_add_rmsnorm_2048(cnrtQueue_t queue,
+                                                  const void* a,
+                                                  const void* b,
+                                                  const void* w,
+                                                  void* res_out,
+                                                  void* norm_out,
+                                                  int32_t tokens,
+                                                  float eps) {
+  if (tokens <= 0) return;
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  uint32_t clusters = (static_cast<uint32_t>(tokens) + 3u) >> 2;
+  if (clusters > max_clusters) clusters = max_clusters;
+  cnrtDim3_t dim = {4, clusters, 1};
+  joyai_mla_add_rmsnorm_2048_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+      reinterpret_cast<const bfloat16_t*>(a),
+      reinterpret_cast<const bfloat16_t*>(b),
+      reinterpret_cast<const bfloat16_t*>(w),
+      reinterpret_cast<bfloat16_t*>(res_out),
+      reinterpret_cast<bfloat16_t*>(norm_out),
+      tokens,
+      eps);
+}

@@ -14,15 +14,35 @@ limitations under the License.
 ==============================================================================*/
 #pragma once
 
-#include "models/llm/mlu/deepseek_mtp.h"
+#include "core/layers/mlu/joyai/joyai_decoder_layer.h"
+#include "models/llm/llm_model_base.h"
+#include "models/llm/mlu/mtp_model_base.h"
 
 namespace xllm::mlu::model {
 
-class JoyAILLMFlashMtpForCausalLMImpl
-    : public LlmForCausalLMImplBase<DeepseekMtpModel> {
+class JoyAILLMFlashMultiTokenPredictorLayerImpl final
+    : public MluMtpDecoderLayerImplBase<layer::JoyaiDecoderLayer> {
  public:
-  JoyAILLMFlashMtpForCausalLMImpl(const ModelContext& context)
-      : LlmForCausalLMImplBase<DeepseekMtpModel>(context) {}
+  JoyAILLMFlashMultiTokenPredictorLayerImpl(const ModelContext& context,
+                                            const int32_t layer_index)
+      : MluMtpDecoderLayerImplBase<layer::JoyaiDecoderLayer>(context,
+                                                             layer_index) {}
+};
+TORCH_MODULE(JoyAILLMFlashMultiTokenPredictorLayer);
+
+class JoyAILLMFlashMtpModelImpl final
+    : public MluMtpModelImplBase<JoyAILLMFlashMultiTokenPredictorLayer> {
+ public:
+  explicit JoyAILLMFlashMtpModelImpl(const ModelContext& context)
+      : MluMtpModelImplBase<JoyAILLMFlashMultiTokenPredictorLayer>(context) {}
+};
+TORCH_MODULE(JoyAILLMFlashMtpModel);
+
+class JoyAILLMFlashMtpForCausalLMImpl final
+    : public LlmForCausalLMImplBase<JoyAILLMFlashMtpModel> {
+ public:
+  explicit JoyAILLMFlashMtpForCausalLMImpl(const ModelContext& context)
+      : LlmForCausalLMImplBase<JoyAILLMFlashMtpModel>(context) {}
 
   bool reports_loaded_vocab_weights() const { return true; }
 
@@ -37,6 +57,14 @@ class JoyAILLMFlashMtpForCausalLMImpl
   }
 };
 TORCH_MODULE(JoyAILLMFlashMtpForCausalLM);
+
+const bool joyai_llm_flash_mtp_capabilities_registered = []() {
+  MtpModelCapabilities capabilities;
+  capabilities.supports_ordinary_mtp_graph = true;
+  capabilities.graph_cache_pad_slot = -1;
+  ModelRegistry::register_mtp_capabilities("joyai_llm_flash_mtp", capabilities);
+  return true;
+}();
 
 REGISTER_CAUSAL_MODEL(joyai_llm_flash_mtp, JoyAILLMFlashMtpForCausalLM);
 

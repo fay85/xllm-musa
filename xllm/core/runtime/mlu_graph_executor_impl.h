@@ -65,6 +65,7 @@ class GraphPersistentParam final {
   bool use_mrope_ = false;
   torch::Tensor output_;
   torch::Tensor aux_hidden_states_;
+  std::vector<int32_t> last_q_seq_lens_host_;
   std::unique_ptr<MtpTopkGraphBuffer> mtp_topk_input_;
   std::unique_ptr<MtpTopkGraphBuffer> mtp_topk_output_;
 

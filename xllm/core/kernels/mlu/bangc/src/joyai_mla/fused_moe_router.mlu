@@ -1,0 +1,435 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <mlu.h>
+
+#include <cstdint>
+#include <limits>
+
+#include "kernels/mlu/bangc/src/joyai_mla/launcher.h"
+
+namespace {
+
+constexpr int32_t kRouterHidden = 2048;
+constexpr int32_t kRouterExperts = 256;
+constexpr int32_t kRouterTopk = 8;
+constexpr int32_t kCoresPerCluster = 4;
+constexpr int32_t kExpertsPerCore = kRouterExperts / kCoresPerCluster;  // 64
+constexpr int32_t kTileRows = 32;
+constexpr int32_t kMaxCoreRows = kTileRows / kCoresPerCluster;  // 8
+
+constexpr uint32_t kMaxWramSize = __MLU_WRAM_SIZE__ * 1024;
+constexpr uint32_t kAntLtRow = 4;
+constexpr uint32_t kLtNumAnt = 16;
+constexpr uint32_t kWramLtMap16Stride = kMaxWramSize / 16;
+
+constexpr uint32_t kRowBytes =
+    static_cast<uint32_t>(kRouterHidden) * sizeof(bfloat16_t);  // 4096 B
+constexpr uint32_t kGroupBytes = kAntLtRow * kRowBytes;  // 16384 B
+static_assert(kGroupBytes <= kWramLtMap16Stride, "WRAM LT bank overflow");
+
+__mlu_func__ inline void loadRouterWeightIo0(void* wram_dst,
+                                             const bfloat16_t* gdram_w_slice) {
+  constexpr int64_t kLtStride = static_cast<int64_t>(kWramLtMap16Stride);
+  constexpr int64_t kGroupBytes64 = static_cast<int64_t>(kGroupBytes);
+  __asm__ volatile(
+      "ld.stride.async.wram.gdram.io0.scmnormal [%[dst]], [%[src]], %[sz], "
+      "%[ds], %[ss], %[seg];\n\t" ::[dst] "r"(wram_dst),
+      [src] "r"(gdram_w_slice),
+      [sz] "r"(kGroupBytes),
+      [ds] "r"(kLtStride),
+      [ss] "r"(kGroupBytes64),
+      [seg] "r"(kLtNumAnt - 1));
+}
+
+__mlu_func__ inline void convRouterBf16(bfloat16_t* nram_dst,
+                                        const bfloat16_t* nram_src,
+                                        const void* wram_filter,
+                                        int32_t num_rows) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[filter]], "
+      "%[ci], 1, %[h], 1, 1, 1, 1, %[co], .cvt.dst.rn.bf16();\n\t" ::[dst] "r"(
+          nram_dst),
+      [src] "r"(nram_src),
+      [filter] "r"(wram_filter),
+      [ci] "r"(kRouterHidden),
+      [h] "r"(num_rows),
+      [co] "r"(kExpertsPerCore));
+}
+
+__mlu_global__ void joyai_mla_bf16_moe_router_kernel(const void* hidden_in,
+                                                     const void* weight_in,
+                                                     const float* bias_f32_in,
+                                                     float* out_weights,
+                                                     int32_t* out_ids,
+                                                     int32_t rows,
+                                                     float route_scale) {
+  if (rows <= 0) {
+    return;
+  }
+  __mlu_shared__ bfloat16_t sram_logits[2][kTileRows * kRouterExperts];
+  __mlu_shared__ bfloat16_t sram_in[2][kTileRows * kRouterHidden];
+
+  // Cacheline-aligned (2-row = 64B) cluster split: guarantees every cluster's
+  // c_start is even, eliminating cross-cluster 32B half-cacheline false sharing!
+  const uint32_t n_clusters = static_cast<uint32_t>(taskDimY);
+  const uint32_t c_id = static_cast<uint32_t>(taskIdY);
+  const uint32_t total_pairs = (static_cast<uint32_t>(rows) + 1u) >> 1;
+  const uint32_t p_base = total_pairs / n_clusters;
+  const uint32_t p_rem = total_pairs % n_clusters;
+  const uint32_t p_start = c_id * p_base + (c_id < p_rem ? c_id : p_rem);
+  const uint32_t p_cnt = p_base + (c_id < p_rem ? 1u : 0u);
+  const int32_t c_start = static_cast<int32_t>(p_start << 1);
+  int32_t c_end = static_cast<int32_t>((p_start + p_cnt) << 1);
+  if (c_end > rows) {
+    c_end = rows;
+  }
+  const int32_t c_rows = (c_start < c_end) ? (c_end - c_start) : 0;
+  if (c_rows == 0) {
+    return;
+  }
+
+  const bfloat16_t* const hidden_ptr =
+      reinterpret_cast<const bfloat16_t*>(hidden_in);
+  const bool multi_tile = (c_rows > kTileRows);
+
+  if (__is_mpu()) {
+    int32_t tile_idx = 0;
+    for (int32_t off = 0; off < c_rows; off += kTileRows, ++tile_idx) {
+      if (multi_tile && off + kTileRows < c_rows) {
+        const int32_t nxt_off = off + kTileRows;
+        const int32_t nxt_m = (c_rows - nxt_off < kTileRows)
+                                  ? (c_rows - nxt_off)
+                                  : kTileRows;
+        __memcpy(
+            sram_in[(tile_idx + 1) & 1],
+            hidden_ptr + static_cast<size_t>(c_start + nxt_off) * kRouterHidden,
+            static_cast<size_t>(nxt_m) * kRouterHidden * sizeof(bfloat16_t),
+            GDRAM2SRAM);
+      }
+      __sync_cluster();
+    }
+    return;
+  }
+
+  __wram__ int8_t wram_w[kMaxWramSize];
+  __nram__ bfloat16_t nram_in[kTileRows * kRouterHidden];
+  __nram__ bfloat16_t nram_logits_bf16[kTileRows * kExpertsPerCore];
+  __nram__ float nram_bias[kRouterExperts];
+  __nram__ bfloat16_t nram_row_bf16[kMaxCoreRows * kRouterExperts];
+  __nram__ float nram_scores[kMaxCoreRows * kRouterExperts];
+  __nram__ float nram_biased[kMaxCoreRows * kRouterExperts];
+  __nram__ float nram_transposed[kRouterExperts * kMaxCoreRows];
+  __nram__ float nram_tmp[kMaxCoreRows * kRouterExperts];
+  __nram__ uint32_t nram_pooled[kRouterTopk * kMaxCoreRows];
+  __nram__ uint32_t nram_offsets[kRouterTopk * kMaxCoreRows];
+  __nram__ float nram_values[kRouterTopk * kMaxCoreRows];
+  __nram__ int32_t nram_row_index[kMaxCoreRows];
+  __nram__ float nram_fill[kMaxCoreRows];
+  __nram__ uint32_t nram_row_base[kMaxCoreRows];
+  __nram__ float nram_denom[kMaxCoreRows];
+  __nram__ float nram_out_w[2][kMaxCoreRows * kRouterTopk];
+  __nram__ int32_t nram_out_id[2][kMaxCoreRows * kRouterTopk];
+  __nram__ float nram_argmax0[16];
+  __nram__ float nram_argmax1[16];
+
+  const bfloat16_t* const weight_ptr =
+      reinterpret_cast<const bfloat16_t*>(weight_in) +
+      static_cast<size_t>(coreId) * kExpertsPerCore * kRouterHidden;
+
+  // Overlap tile-0 input load with WRAM weight and bias load!
+  const int32_t m_tile0 = (c_rows < kTileRows) ? c_rows : kTileRows;
+  loadRouterWeightIo0(wram_w, weight_ptr);
+  __memcpy_async(
+      nram_bias, bias_f32_in, kRouterExperts * sizeof(float), GDRAM2NRAM);
+  __memcpy_async(
+      nram_in,
+      hidden_ptr + static_cast<size_t>(c_start) * kRouterHidden,
+      static_cast<size_t>(m_tile0) * kRouterHidden * sizeof(bfloat16_t),
+      GDRAM2NRAM);
+  __sync_io();
+
+  int32_t built_rows = 0;
+  int32_t tile_idx = 0;
+
+  for (int32_t off = 0; off < c_rows; off += kTileRows, ++tile_idx) {
+    const int32_t cur_buf = tile_idx & 1;
+    const int32_t m_tile =
+        (c_rows - off) < kTileRows ? (c_rows - off) : kTileRows;
+    const int32_t global_tile_start = c_start + off;
+
+    if (tile_idx > 0) {
+      __memcpy(
+          nram_in,
+          sram_in[cur_buf],
+          static_cast<size_t>(m_tile) * kRouterHidden * sizeof(bfloat16_t),
+          SRAM2NRAM);
+    }
+
+    convRouterBf16(nram_logits_bf16, nram_in, wram_w, m_tile);
+    __sync_compute();
+
+    if (m_tile == 1) {
+      __memcpy(sram_logits[cur_buf] + coreId * kExpertsPerCore,
+               nram_logits_bf16,
+               kExpertsPerCore * sizeof(bfloat16_t),
+               NRAM2SRAM);
+    } else {
+      __memcpy(sram_logits[cur_buf] + coreId * kExpertsPerCore,
+               nram_logits_bf16,
+               kExpertsPerCore * sizeof(bfloat16_t),
+               NRAM2SRAM,
+               kRouterExperts * sizeof(bfloat16_t),
+               kExpertsPerCore * sizeof(bfloat16_t),
+               m_tile - 1);
+    }
+    __sync_cluster();
+
+    // Cacheline-aligned (2-row = 64B) core split inside each tile:
+    // eliminates 32B half-cacheline RMW false sharing across all 4 IPUs!
+    const uint32_t m_pairs = (static_cast<uint32_t>(m_tile) + 1u) >> 1;
+    const uint32_t cp_base = m_pairs >> 2;
+    const uint32_t cp_rem = m_pairs & 3u;
+    const uint32_t cid_u = static_cast<uint32_t>(coreId);
+    const uint32_t rp_start = cid_u * cp_base + (cid_u < cp_rem ? cid_u : cp_rem);
+    const uint32_t rp_cnt = cp_base + (cid_u < cp_rem ? 1u : 0u);
+    const int32_t r_start = static_cast<int32_t>(rp_start << 1);
+    int32_t r_end = static_cast<int32_t>((rp_start + rp_cnt) << 1);
+    if (r_end > m_tile) {
+      r_end = m_tile;
+    }
+    const int32_t r_cnt = (r_start < r_end) ? (r_end - r_start) : 0;
+
+    if (r_cnt > 0) {
+      const int32_t n = r_cnt * kRouterExperts;
+      __memcpy(nram_row_bf16,
+               sram_logits[cur_buf] + r_start * kRouterExperts,
+               static_cast<size_t>(n) * sizeof(bfloat16_t),
+               SRAM2NRAM);
+      __bang_bfloat162float(nram_scores, nram_row_bf16, n);
+
+      __bang_mul_scalar(nram_tmp, nram_scores, -1.4426950408889634f, n);
+      __bang_mineq_scalar(nram_tmp, nram_tmp, 115.41560327111707f, n);
+      __bang_pow2(nram_tmp, nram_tmp, n);
+      __bang_add_scalar(nram_tmp, nram_tmp, 1.0f, n);
+      __bang_recip(nram_scores, nram_tmp, n);
+
+      __bang_cycle_add(nram_biased, nram_scores, nram_bias, n, kRouterExperts);
+
+      if (tile_idx >= 2) {
+        __sync_io();
+      }
+
+      if (r_cnt == 1) {
+        // Fast single-row Top-8 path: zero transpose, zero scatter/gather, zero __sync_move!
+        float sum_w = 0.0f;
+        float top_w[kRouterTopk];
+        int32_t top_id[kRouterTopk];
+        for (int32_t k = 0; k < kRouterTopk; ++k) {
+          __bang_argmax(nram_argmax0, nram_biased, kRouterExperts);
+          __sync_compute();
+          const uint32_t idx =
+              *reinterpret_cast<const uint32_t*>(&nram_argmax0[1]);
+          const int32_t i_idx = static_cast<int32_t>(idx);
+          top_id[k] = i_idx;
+          const float wv = __load_nram(nram_scores + i_idx);
+          top_w[k] = wv;
+          sum_w += wv;
+          if (k + 1 < kRouterTopk) {
+            __store_nram(nram_biased + i_idx,
+                         -std::numeric_limits<float>::infinity());
+          }
+        }
+        const float inv = route_scale / (sum_w + 1.0e-20f);
+        float* ow = nram_out_w[cur_buf];
+        int32_t* oi = nram_out_id[cur_buf];
+        for (int32_t k = 0; k < kRouterTopk; ++k) {
+          __store_nram(ow + k, top_w[k] * inv);
+          __store_nram(oi + k, top_id[k]);
+        }
+        __sync_compute();
+      } else if (r_cnt == 2) {
+        // Interleaved 2-row Top-8 path: 2 argmax per __sync_compute(), zero transpose/scatter/gather!
+        float sum_w0 = 0.0f;
+        float sum_w1 = 0.0f;
+        float top_w0[kRouterTopk], top_w1[kRouterTopk];
+        int32_t top_id0[kRouterTopk], top_id1[kRouterTopk];
+        float* b1 = nram_biased + kRouterExperts;
+        const float* s1 = nram_scores + kRouterExperts;
+        for (int32_t k = 0; k < kRouterTopk; ++k) {
+          __bang_argmax(nram_argmax0, nram_biased, kRouterExperts);
+          __bang_argmax(nram_argmax1, b1, kRouterExperts);
+          __sync_compute();
+          const int32_t i0 = static_cast<int32_t>(
+              *reinterpret_cast<const uint32_t*>(&nram_argmax0[1]));
+          const int32_t i1 = static_cast<int32_t>(
+              *reinterpret_cast<const uint32_t*>(&nram_argmax1[1]));
+          top_id0[k] = i0;
+          top_id1[k] = i1;
+          const float w0 = __load_nram(nram_scores + i0);
+          const float w1 = __load_nram(s1 + i1);
+          top_w0[k] = w0;
+          top_w1[k] = w1;
+          sum_w0 += w0;
+          sum_w1 += w1;
+          if (k + 1 < kRouterTopk) {
+            __store_nram(nram_biased + i0,
+                         -std::numeric_limits<float>::infinity());
+            __store_nram(b1 + i1, -std::numeric_limits<float>::infinity());
+          }
+        }
+        const float inv0 = route_scale / (sum_w0 + 1.0e-20f);
+        const float inv1 = route_scale / (sum_w1 + 1.0e-20f);
+        float* ow = nram_out_w[cur_buf];
+        int32_t* oi = nram_out_id[cur_buf];
+        for (int32_t k = 0; k < kRouterTopk; ++k) {
+          __store_nram(ow + k, top_w0[k] * inv0);
+          __store_nram(oi + k, top_id0[k]);
+          __store_nram(ow + kRouterTopk + k, top_w1[k] * inv1);
+          __store_nram(oi + kRouterTopk + k, top_id1[k]);
+        }
+        __sync_compute();
+      } else {
+        __bang_transpose(nram_transposed, nram_biased, r_cnt, kRouterExperts);
+
+        if (built_rows != r_cnt) {
+          __bang_incseq(nram_row_index, r_cnt);
+          __bang_write_value(
+              nram_fill, r_cnt, -std::numeric_limits<float>::infinity());
+          __bang_mul_scalar(
+              nram_row_base,
+              reinterpret_cast<uint32_t*>(nram_row_index),
+              static_cast<uint32_t>(kRouterExperts * sizeof(float)),
+              r_cnt);
+          __bang_mul_scalar(reinterpret_cast<uint32_t*>(nram_row_index),
+                            reinterpret_cast<uint32_t*>(nram_row_index),
+                            static_cast<uint32_t>(sizeof(float)),
+                            r_cnt);
+          built_rows = r_cnt;
+        }
+
+        for (int32_t k = 0; k < kRouterTopk; ++k) {
+          uint32_t* const ids = nram_pooled + k * r_cnt;
+          __bang_maxpool_index(ids,
+                               nram_transposed,
+                               r_cnt,
+                               1,
+                               kRouterExperts,
+                               1,
+                               kRouterExperts,
+                               1,
+                               1);
+          if (k + 1 < kRouterTopk) {
+            __bang_fusion(FUSION_FMA,
+                          nram_offsets,
+                          ids,
+                          static_cast<uint32_t>(r_cnt * sizeof(float)),
+                          reinterpret_cast<uint32_t*>(nram_row_index),
+                          r_cnt,
+                          r_cnt);
+            __sync_compute();
+            __scatter(nram_transposed,
+                      nram_fill,
+                      nram_offsets,
+                      sizeof(float),
+                      NRAM2NRAM,
+                      sizeof(float),
+                      r_cnt);
+            __sync_move();
+          }
+        }
+
+        __bang_fusion(FUSION_FMA,
+                      nram_offsets,
+                      nram_pooled,
+                      static_cast<uint32_t>(sizeof(float)),
+                      nram_row_base,
+                      kRouterTopk * r_cnt,
+                      r_cnt);
+        __sync_compute();
+        __gather(nram_values,
+                 nram_scores,
+                 nram_offsets,
+                 sizeof(float),
+                 NRAM2NRAM,
+                 sizeof(float),
+                 kRouterTopk * r_cnt);
+        __sync_move();
+
+        __bang_sumpool(
+            nram_denom, nram_values, r_cnt, 1, kRouterTopk, 1, kRouterTopk);
+        __bang_add_scalar(nram_denom, nram_denom, 1.0e-20f, r_cnt);
+        __bang_recip(nram_denom, nram_denom, r_cnt);
+        __bang_mul_scalar(nram_denom, nram_denom, route_scale, r_cnt);
+        __bang_cycle_mul(
+            nram_values, nram_values, nram_denom, kRouterTopk * r_cnt, r_cnt);
+        __bang_transpose(nram_out_w[cur_buf], nram_values, kRouterTopk, r_cnt);
+        __bang_transpose(reinterpret_cast<uint32_t*>(nram_out_id[cur_buf]),
+                         nram_pooled,
+                         kRouterTopk,
+                         r_cnt);
+        __sync_compute();
+      }
+
+      const size_t out_offset =
+          static_cast<size_t>(global_tile_start + r_start) * kRouterTopk;
+      __memcpy_async(out_weights + out_offset,
+                     nram_out_w[cur_buf],
+                     static_cast<size_t>(r_cnt) * kRouterTopk * sizeof(float),
+                     NRAM2GDRAM);
+      __memcpy_async(out_ids + out_offset,
+                     nram_out_id[cur_buf],
+                     static_cast<size_t>(r_cnt) * kRouterTopk * sizeof(int32_t),
+                     NRAM2GDRAM);
+    }
+  }
+  __sync_io();
+}
+
+}  // namespace
+
+extern "C" cnrtRet_t joyai_mla_launch_bf16_moe_router(cnrtQueue_t queue,
+                                                      const void* hidden,
+                                                      const void* weight,
+                                                      const float* bias_f32,
+                                                      float* out_weights,
+                                                      int32_t* out_ids,
+                                                      int32_t rows,
+                                                      float route_scale) {
+  if (__builtin_expect(rows <= 0, 0)) {
+    return cnrtSuccess;
+  }
+  if (__builtin_expect(hidden == nullptr || weight == nullptr ||
+                           bias_f32 == nullptr || out_weights == nullptr ||
+                           out_ids == nullptr,
+                       0)) {
+    return cnrtErrorArgsInvalid;
+  }
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  constexpr uint32_t kMinRowsPerCluster = 8u;
+  uint32_t clusters =
+      (static_cast<uint32_t>(rows) + kMinRowsPerCluster - 1u) /
+      kMinRowsPerCluster;
+  if (clusters < 1u) {
+    clusters = 1u;
+  }
+  if (clusters > max_clusters) {
+    clusters = max_clusters;
+  }
+  const cnrtDim3_t k_dim = {4, clusters, 1};
+  joyai_mla_bf16_moe_router_kernel<<<k_dim, cnrtFuncTypeUnion1, queue>>>(
+      hidden, weight, bias_f32, out_weights, out_ids, rows, route_scale);
+  return cnrtGetLastError();
+}

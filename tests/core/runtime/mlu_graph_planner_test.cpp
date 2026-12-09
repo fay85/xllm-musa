@@ -706,5 +706,22 @@ TEST(MluGraphPlannerTest, Dflash2VerifyPreservesB16GroupsAt64kHistory) {
   expect_eager(MluGraphPlanner(config), 64, params, EagerReason::NON_DECODE);
 }
 
+TEST(MluGraphPlannerTest, OrdinaryDraftGraphRequiresCapability) {
+  GraphPlannerConfig config = qwen_config();
+  config.options.is_draft_engine(true);
+  ModelInputParams params = decode_input(/*history=*/16, /*rows=*/3);
+  params.embedding.input_embedding = torch::zeros({3, 16}, torch::kBFloat16);
+
+  expect_eager(
+      MluGraphPlanner(config), 3, params, EagerReason::UNSUPPORTED_INPUT);
+
+  config.capabilities.supports_ordinary_mtp_graph = true;
+  const MluGraphPlanner planner(config);
+  const auto decision = planner.plan({3, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
+  EXPECT_EQ(std::get<GraphPlan>(decision).layout.cache_pad_slot, -1);
+  EXPECT_TRUE(std::get<GraphPlan>(decision).key.has_input_embedding);
+}
+
 }  // namespace
 }  // namespace xllm::mlu

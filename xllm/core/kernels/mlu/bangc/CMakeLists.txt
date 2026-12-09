@@ -90,9 +90,16 @@ set(XLLM_SCORE_SELECT_SOURCES
 list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES ${XLLM_SCORE_SELECT_SOURCES})
 bang_add_library(xllm_mlu_score_select_kernel STATIC ${XLLM_SCORE_SELECT_SOURCES}
   OPTIONS -Xbang-cnas -fno-soft-pipeline -mcmodel=large)
+set(XLLM_JOYAI_MOE_ROUTER_SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/joyai_mla/fused_moe_router.mlu")
+list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES "${XLLM_JOYAI_MOE_ROUTER_SOURCE}")
+bang_add_library(xllm_mlu_joyai_moe_router_kernel STATIC
+  "${XLLM_JOYAI_MOE_ROUTER_SOURCE}"
+  OPTIONS -Xbang-cnas -fno-soft-pipeline -mcmodel=large)
 foreach(bangc_target xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
-    xllm_mlu_fused_mhc_decode_kernel)
+    xllm_mlu_fused_mhc_decode_kernel
+    xllm_mlu_joyai_moe_router_kernel)
   target_include_directories(${bangc_target} PRIVATE
     "${PROJECT_SOURCE_DIR}/xllm/core" "${NEUWARE_HOME}/include")
   set_target_properties(${bangc_target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -114,7 +121,8 @@ target_link_libraries(xllm_mlu_ops
   PUBLIC torch
   PRIVATE xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
-    xllm_mlu_fused_mhc_decode_kernel torch_mlu glog::glog
+    xllm_mlu_fused_mhc_decode_kernel
+    xllm_mlu_joyai_moe_router_kernel torch_mlu glog::glog
     ${XLLM_BANGC_CNRT_LIBRARY})
 # Keep private archive symbols local, including glog/gflags registries that
 # may also be linked statically into the executable loading this library.

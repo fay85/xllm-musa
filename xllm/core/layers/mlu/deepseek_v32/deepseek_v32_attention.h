@@ -78,7 +78,7 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
                                       KVCache& kv_cache,
                                       const glm5_next_pcp::Context& context);
 
-  void load_state_dict(const StateDict& state_dict);
+  virtual void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
 
  private:
@@ -149,6 +149,7 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
                           const AttentionMetadata& attn_metadata,
                           bool use_prompt_rope);
 
+ protected:
   void prepare_mla_inputs(torch::Tensor& q,
                           torch::Tensor& q_norm,
                           torch::Tensor& q_input,
@@ -161,6 +162,7 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
                           bool enable_fused_qkv,
                           bool use_prompt_rope);
 
+ private:
   void prepare_mla_query_side(torch::Tensor& q,
                               torch::Tensor& q_norm,
                               torch::Tensor& q_input,
@@ -179,6 +181,7 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
                                bool enable_fused_qkv,
                                bool use_prompt_rope);
 
+ protected:
   void update_mla_k_cache(
       const torch::Tensor& k_input,
       const AttentionMetadata& attn_metadata,
@@ -187,6 +190,7 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
       bool is_prefill_phase,
       const std::optional<torch::Tensor>& slot_mapping = std::nullopt) const;
 
+ private:
   std::optional<DsaTopkState> resolve_dsa_topk_state(
       const torch::Tensor& positions,
       const torch::Tensor& hidden_states,
@@ -239,8 +243,10 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
       const AttentionMetadata& attn_metadata,
       KVCache& kv_cache);
 
+ protected:
   torch::Tensor project_output(const torch::Tensor& attn_output, int64_t heads);
 
+ private:
   bool can_use_cp(const DsaTopkTransfer* topk_transfer) const {
     const bool reuses_topk =
         topk_transfer != nullptr && topk_transfer->input() != nullptr;
@@ -250,7 +256,7 @@ class DeepseekV32AttentionImpl : public torch::nn::Module {
   int64_t full_heads() const { return full_heads_; }
   int64_t local_heads() const { return tp_heads_; }
 
- private:
+ protected:
   bool use_fused_mla_qkv_ = false;
   bool enable_lighting_indexer_ = false;
   bool dcp_spans_tp_ = false;

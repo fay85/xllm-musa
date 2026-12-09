@@ -71,6 +71,7 @@ struct MtpModelCapabilities {
   bool supports_causal_replay_target = false;
   bool supports_expanded_replay_target = false;
   bool supports_grouped_mtp_graph = false;
+  bool supports_ordinary_mtp_graph = false;
   int64_t graph_block_table_extra_columns = 1;
   int64_t graph_cache_pad_slot = 0;
   // Models that derive cache addresses from their own grouped block tables

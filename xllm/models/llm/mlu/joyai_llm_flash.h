@@ -15,15 +15,136 @@ limitations under the License.
 
 #pragma once
 
-#include "models/llm/mlu/deepseek_v2.h"
+#include <torch/torch.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/framework/model/model_output.h"
+#include "core/layers/common/attention_metadata_builder.h"
+#include "core/layers/common/rms_norm.h"
+#include "core/layers/common/word_embedding.h"
+#include "core/layers/mlu/joyai/joyai_decoder_layer.h"
+#include "models/llm/llm_model_base.h"
 
 namespace xllm {
 
-class JoyAILLMFlashForCausalLMImpl
-    : public LlmForCausalLMImplBase<DeepseekV2Model> {
+class JoyAILLMFlashModelImpl final : public torch::nn::Module {
  public:
-  JoyAILLMFlashForCausalLMImpl(const ModelContext& context)
-      : LlmForCausalLMImplBase<DeepseekV2Model>(context) {}
+  explicit JoyAILLMFlashModelImpl(const ModelContext& context)
+      : model_args_(context.get_model_args()),
+        dp_size_(context.get_parallel_args().dp_size()),
+        device_(context.get_tensor_options().device()) {
+    const auto& options = context.get_tensor_options();
+    blocks_ = register_module("layers", torch::nn::ModuleList());
+    layers_.reserve(model_args_.n_layers());
+
+    embed_tokens_ =
+        register_module("embed_tokens",
+                        layer::WordEmbedding(model_args_.vocab_size(),
+                                             model_args_.hidden_size(),
+                                             context.get_parallel_args(),
+                                             options));
+    norm_ = register_module(
+        "norm",
+        layer::RMSNorm(
+            model_args_.hidden_size(), model_args_.rms_norm_eps(), options));
+
+    for (int32_t i = 0; i < model_args_.n_layers(); ++i) {
+      auto block = layer::JoyaiDecoderLayer(context, i);
+      layers_.emplace_back(block);
+      blocks_->push_back(block);
+    }
+  }
+
+  ModelOutput forward(const torch::Tensor& tokens,
+                      const torch::Tensor& positions,
+                      std::vector<KVCache>& kv_caches,
+                      const ModelInputParams& input_params) {
+    torch::Tensor input_tokens = tokens;
+    torch::Tensor input_positions = positions;
+    ModelInputParams modified_input_params = input_params;
+    if (dp_size_ > 1) {
+      if (input_tokens.sizes() == 0) {
+        input_tokens = torch::tensor({1}).to(torch::kInt32).to(device_);
+        input_positions = torch::tensor({1}).to(torch::kInt32).to(device_);
+      }
+      auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
+      std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
+    }
+    if (!modified_input_params.attn_metadata) {
+      modified_input_params.attn_metadata =
+          std::make_shared<layer::AttentionMetadata>(
+              layer::AttentionMetadataBuilder::build(modified_input_params,
+                                                     model_args_.enable_mla(),
+                                                     /*compute_dtype=*/"half",
+                                                     /*attn_mask=*/std::nullopt,
+                                                     /*device=*/device_));
+    }
+    auto& attn_metadata = *(modified_input_params.attn_metadata);
+    torch::Tensor hidden_states = embed_tokens_(input_tokens);
+    std::optional<torch::Tensor> residual;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      if (!modified_input_params.synchronize_layer(static_cast<uint32_t>(i))) {
+        return ModelOutput();
+      }
+      hidden_states = layers_[i](hidden_states,
+                                 residual,
+                                 input_positions,
+                                 attn_metadata,
+                                 kv_caches[i],
+                                 modified_input_params);
+      if (!modified_input_params.record_layer(static_cast<uint32_t>(i),
+                                              hidden_states.device())) {
+        return ModelOutput();
+      }
+    }
+    auto [h, res] = norm_(hidden_states, residual);
+    return ModelOutput(h, res);
+  }
+
+  void load_state_dict(const StateDict& state_dict) {
+    embed_tokens_->load_state_dict(
+        state_dict.get_dict_with_prefix("embed_tokens."));
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      layers_[i]->load_state_dict(
+          state_dict.get_dict_with_prefix("layers." + std::to_string(i) + "."));
+    }
+    norm_->load_state_dict(state_dict.get_dict_with_prefix("norm."));
+  }
+
+  void verify_loaded_weights() const {
+    for (const auto& layer : layers_) {
+      layer->verify_loaded_weights();
+    }
+  }
+
+  layer::WordEmbedding get_word_embedding() { return embed_tokens_; }
+
+  void set_word_embedding(layer::WordEmbedding& word_embedding) {
+    embed_tokens_ = word_embedding;
+  }
+
+ private:
+  ModelArgs model_args_;
+  int32_t dp_size_ = 1;
+  torch::Device device_;
+  torch::nn::ModuleList blocks_{nullptr};
+  std::vector<layer::JoyaiDecoderLayer> layers_;
+  layer::WordEmbedding embed_tokens_{nullptr};
+  layer::RMSNorm norm_{nullptr};
+};
+TORCH_MODULE(JoyAILLMFlashModel);
+
+class JoyAILLMFlashForCausalLMImpl final
+    : public LlmForCausalLMImplBase<JoyAILLMFlashModel> {
+ public:
+  explicit JoyAILLMFlashForCausalLMImpl(const ModelContext& context)
+      : LlmForCausalLMImplBase<JoyAILLMFlashModel>(context) {}
 };
 TORCH_MODULE(JoyAILLMFlashForCausalLM);
 

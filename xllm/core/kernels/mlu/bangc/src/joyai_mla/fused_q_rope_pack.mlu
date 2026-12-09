@@ -1,0 +1,581 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/joyai_mla/launcher.h"
+
+namespace {
+
+__mlu_func__ void load_cos_sin_coalesced_async(bfloat16_t* cos_bf16,
+                                               bfloat16_t* sin_bf16,
+                                               const bfloat16_t* cos_cache,
+                                               const bfloat16_t* sin_cache,
+                                               const int32_t* pos_tile_nram,
+                                               int32_t cnt) {
+  constexpr int32_t kRope = 64;
+  int32_t i = 0;
+  while (i < cnt) {
+    const int32_t raw0 = __load_nram(pos_tile_nram + i);
+    const int32_t p0 = (raw0 >= 0) ? raw0 : 0;
+    int32_t j = i + 1;
+    if (raw0 >= 0) {
+      while (j < cnt && __load_nram(pos_tile_nram + j) == p0 + (j - i)) {
+        ++j;
+      }
+    }
+    const int32_t run = j - i;
+    __memcpy_async(cos_bf16 + i * kRope,
+                   cos_cache + static_cast<int64_t>(p0) * kRope,
+                   static_cast<uint32_t>(run * kRope) * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    __memcpy_async(sin_bf16 + i * kRope,
+                   sin_cache + static_cast<int64_t>(p0) * kRope,
+                   static_cast<uint32_t>(run * kRope) * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    i = j;
+  }
+}
+
+}  // namespace
+
+static constexpr int32_t kHeads = 32;
+static constexpr int32_t kNope = 128;
+static constexpr int32_t kRope = 64;
+static constexpr int32_t kQkDim = 192;
+static constexpr int32_t kKvLora = 512;
+static constexpr int32_t kLatent = 576;
+static constexpr int32_t kHeadRopeElems = kHeads * kRope;  // 2048
+
+__nram__ char joyai_mla_nram_qrope_buf[440 * 1024];
+
+template <int32_t kDstHeadStride, int32_t kDstHeadOffset>
+__mlu_func__ void joyai_mla_q_rope_pipeline_bf16_impl(
+    const bfloat16_t* q,
+    const bfloat16_t* __restrict__ cos_cache,
+    const bfloat16_t* __restrict__ sin_cache,
+    const int32_t* __restrict__ positions,
+    bfloat16_t* dst,
+    int32_t T) {
+  constexpr int32_t kTile = 20;
+  const int32_t tid = taskId;
+  const int32_t ntasks = taskDim;
+  const int32_t base = T / ntasks;
+  const int32_t rem = T % ntasks;
+  const int32_t total_rows = base + (tid < rem ? 1 : 0);
+  if (total_rows <= 0) return;
+  const int32_t row_start = tid * base + (tid < rem ? tid : rem);
+  const int32_t row_end = row_start + total_rows;
+
+  const uint32_t num_steps =
+      (static_cast<uint32_t>(total_rows) + static_cast<uint32_t>(kTile - 1)) /
+      static_cast<uint32_t>(kTile);
+  int32_t* pos_all = reinterpret_cast<int32_t*>(joyai_mla_nram_qrope_buf);
+  bfloat16_t* bf_sign =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 4 * 1024);
+  bfloat16_t* sgn_s =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 5 * 1024);
+  bfloat16_t* t1 =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 8 * 1024);
+  bfloat16_t* t2 =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 12 * 1024);
+  bfloat16_t* cos_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 16 * 1024);
+  bfloat16_t* cos_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 19 * 1024);
+  bfloat16_t* sin_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 22 * 1024);
+  bfloat16_t* sin_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 25 * 1024);
+  bfloat16_t* r_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 28 * 1024);
+  bfloat16_t* r_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 108 * 1024);
+  bfloat16_t* r_prev =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 188 * 1024);
+  bfloat16_t* bf_t =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 268 * 1024);
+  bfloat16_t* bf_swap =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 348 * 1024);
+
+  __bang_write_value(reinterpret_cast<int32_t*>(bf_sign),
+                     static_cast<uint32_t>(kRope >> 1),
+                     static_cast<int32_t>(0x3F80BF80U));
+  if (total_rows <= 1024) {
+    __memcpy(pos_all,
+             positions + row_start,
+             static_cast<uint32_t>(total_rows) * sizeof(int32_t),
+             GDRAM2NRAM);
+  }
+  __sync();
+
+  auto get_pos = [&](uint32_t step, int32_t cnt) -> const int32_t* {
+    if (total_rows <= 1024) {
+      return pos_all + static_cast<int32_t>(step) * kTile;
+    }
+    __memcpy(pos_all,
+             positions + row_start + static_cast<int32_t>(step) * kTile,
+             static_cast<uint32_t>(cnt) * sizeof(int32_t),
+             GDRAM2NRAM);
+    return pos_all;
+  };
+
+  auto load_tile = [&](bfloat16_t* qpe,
+                       bfloat16_t* cb,
+                       bfloat16_t* sb,
+                       const int32_t* p_tile,
+                       int32_t r_base,
+                       int32_t cnt) {
+    __memcpy_async(qpe,
+                   q + static_cast<int64_t>(r_base) * kHeads * kQkDim + kNope,
+                   kRope * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   kRope * sizeof(bfloat16_t),
+                   kQkDim * sizeof(bfloat16_t),
+                   static_cast<uint32_t>(cnt * kHeads - 1));
+    load_cos_sin_coalesced_async(cb, sb, cos_cache, sin_cache, p_tile, cnt);
+  };
+
+  const int32_t cnt0 = (kTile <= total_rows) ? kTile : total_rows;
+  load_tile(r_cur, cos_cur, sin_cur, get_pos(0u, cnt0), row_start, cnt0);
+  __sync();
+
+  for (uint32_t step = 0; step < num_steps; ++step) {
+    const int32_t r_base = row_start + static_cast<int32_t>(step) * kTile;
+    const int32_t cnt_cur =
+        (r_base + kTile <= row_end) ? kTile : (row_end - r_base);
+
+    if (step + 1u < num_steps) {
+      const int32_t r_n = r_base + kTile;
+      const int32_t cnt_n =
+          (r_n + kTile <= row_end) ? kTile : (row_end - r_n);
+      load_tile(
+          r_nxt, cos_nxt, sin_nxt, get_pos(step + 1u, cnt_n), r_n, cnt_n);
+    }
+    if (step > 0u) {
+      const int32_t r_p = r_base - kTile;
+      __memcpy_async(
+          dst + static_cast<int64_t>(r_p) * kHeads * kDstHeadStride +
+              kDstHeadOffset,
+          r_prev,
+          kRope * sizeof(bfloat16_t),
+          NRAM2GDRAM,
+          kDstHeadStride * sizeof(bfloat16_t),
+          kRope * sizeof(bfloat16_t),
+          static_cast<uint32_t>(kTile * kHeads - 1));
+    }
+
+    const int32_t M = cnt_cur * kHeads;
+    const uint32_t rb = static_cast<uint32_t>(M) * sizeof(bfloat16_t);
+    __bang_transpose(bf_t, r_cur, static_cast<uint32_t>(M), kRope);
+    __memcpy(bf_swap, bf_t + M, rb, NRAM2NRAM, 2 * rb, 2 * rb, 31);
+    __memcpy(bf_swap + M, bf_t, rb, NRAM2NRAM, 2 * rb, 2 * rb, 31);
+    __bang_transpose(bf_t, bf_swap, kRope, static_cast<uint32_t>(M));
+    __bang_cycle_mul(sgn_s, sin_cur, bf_sign, cnt_cur * kRope, kRope);
+    for (int32_t i = 0; i < cnt_cur; ++i) {
+      bfloat16_t* row_q = r_cur + i * kHeadRopeElems;
+      bfloat16_t* row_s = bf_t + i * kHeadRopeElems;
+      __bang_cycle_mul(
+          t1, row_q, cos_cur + i * kRope, kHeadRopeElems, kRope);
+      __bang_cycle_mul(
+          t2, row_s, sgn_s + i * kRope, kHeadRopeElems, kRope);
+      __bang_add(row_q, t1, t2, kHeadRopeElems);
+    }
+    __sync();
+
+    bfloat16_t* tr = r_prev;
+    r_prev = r_cur;
+    r_cur = r_nxt;
+    r_nxt = tr;
+    bfloat16_t* tc = cos_cur;
+    cos_cur = cos_nxt;
+    cos_nxt = tc;
+    bfloat16_t* ts = sin_cur;
+    sin_cur = sin_nxt;
+    sin_nxt = ts;
+  }
+
+  const int32_t r_last =
+      row_start + static_cast<int32_t>(num_steps - 1u) * kTile;
+  const int32_t cnt_last = row_end - r_last;
+  __memcpy_async(
+      dst + static_cast<int64_t>(r_last) * kHeads * kDstHeadStride +
+          kDstHeadOffset,
+      r_prev,
+      kRope * sizeof(bfloat16_t),
+      NRAM2GDRAM,
+      kDstHeadStride * sizeof(bfloat16_t),
+      kRope * sizeof(bfloat16_t),
+      static_cast<uint32_t>(cnt_last * kHeads - 1));
+  __sync();
+}
+
+__mlu_global__ void joyai_mla_q_rope_pack_decode_kernel(
+    const bfloat16_t* __restrict__ q,
+    const bfloat16_t* __restrict__ cos_cache,
+    const bfloat16_t* __restrict__ sin_cache,
+    const int32_t* __restrict__ positions,
+    bfloat16_t* __restrict__ q_input,
+    int32_t T) {
+  joyai_mla_q_rope_pipeline_bf16_impl<kLatent, kKvLora>(
+      q, cos_cache, sin_cache, positions, q_input, T);
+}
+
+__mlu_global__ void joyai_mla_q_rope_inplace_prefill_kernel(
+    bfloat16_t* __restrict__ q,
+    const bfloat16_t* __restrict__ cos_cache,
+    const bfloat16_t* __restrict__ sin_cache,
+    const int32_t* __restrict__ positions,
+    int32_t T) {
+  joyai_mla_q_rope_pipeline_bf16_impl<kQkDim, kNope>(
+      q, cos_cache, sin_cache, positions, q, T);
+}
+
+extern "C" void joyai_mla_launch_q_rope_pack_decode(cnrtQueue_t queue,
+                                                    const void* q,
+                                                    const void* cos_cache,
+                                                    const void* sin_cache,
+                                                    const int32_t* positions,
+                                                    void* q_input,
+                                                    int32_t T) {
+  if (T <= 0) return;
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  uint32_t clusters = (static_cast<uint32_t>(T) + 3u) >> 2;
+  if (clusters > max_clusters) clusters = max_clusters;
+  cnrtDim3_t dim = {4, clusters, 1};
+  joyai_mla_q_rope_pack_decode_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+      reinterpret_cast<const bfloat16_t*>(q),
+      reinterpret_cast<const bfloat16_t*>(cos_cache),
+      reinterpret_cast<const bfloat16_t*>(sin_cache),
+      positions,
+      reinterpret_cast<bfloat16_t*>(q_input),
+      T);
+}
+
+extern "C" void joyai_mla_launch_q_rope_inplace_prefill(
+    cnrtQueue_t queue,
+    void* q,
+    const void* cos_cache,
+    const void* sin_cache,
+    const int32_t* positions,
+    int32_t T) {
+  if (T <= 0) return;
+  const uint32_t max_clusters = joyai_mla_hw_cluster_count();
+  uint32_t clusters = (static_cast<uint32_t>(T) + 3u) >> 2;
+  if (clusters > max_clusters) clusters = max_clusters;
+  cnrtDim3_t dim = {4, clusters, 1};
+  joyai_mla_q_rope_inplace_prefill_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+      reinterpret_cast<bfloat16_t*>(q),
+      reinterpret_cast<const bfloat16_t*>(cos_cache),
+      reinterpret_cast<const bfloat16_t*>(sin_cache),
+      positions,
+      T);
+}
+
+// =========================================================================
+// TP=2/4/8 (local_heads = 16 / 8 / 4) Q-RoPE 3-buffer BF16 pipeline
+// Whole-tile vectorized head broadcast: replaces 64x tiny 512-elem VPU calls
+// with 3 big whole-tile VPU ops + rotating register pointers + run-length cos/sin!
+// =========================================================================
+template <int32_t kH,
+          int32_t kTileH,
+          int32_t kDstHeadStride,
+          int32_t kDstHeadOffset>
+__mlu_func__ void joyai_mla_q_rope_pipeline_bf16_hn_impl(
+    const bfloat16_t* q,
+    const bfloat16_t* __restrict__ cos_cache,
+    const bfloat16_t* __restrict__ sin_cache,
+    const int32_t* __restrict__ positions,
+    bfloat16_t* dst,
+    int32_t T) {
+  constexpr int32_t kHRE = kH * kRope;
+  const int32_t tid = taskId;
+  const int32_t ntasks = taskDim;
+  const int32_t base = T / ntasks;
+  const int32_t rem = T % ntasks;
+  const int32_t total_rows = base + (tid < rem ? 1 : 0);
+  if (total_rows <= 0) return;
+  const int32_t row_start = tid * base + (tid < rem ? tid : rem);
+  const int32_t row_end = row_start + total_rows;
+  const uint32_t num_steps =
+      (static_cast<uint32_t>(total_rows) + static_cast<uint32_t>(kTileH - 1)) /
+      static_cast<uint32_t>(kTileH);
+
+  // NRAM layout (436 KB <= 440 KB):
+  //   [0..52KB]    meta + cos/sin[2] + sgn_s
+  //   [52..244KB]  r_cur/r_nxt/r_prev (3 x 64 KB)
+  //   [244..308KB] bf_t (64 KB)
+  //   [308..372KB] bf_swap / bcast_cos (64 KB, reused after 2nd transpose!)
+  //   [372..436KB] bcast_sin (64 KB)
+  int32_t* pos_all = reinterpret_cast<int32_t*>(joyai_mla_nram_qrope_buf);
+  bfloat16_t* bf_sign =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 4 * 1024);
+  bfloat16_t* cos_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 6 * 1024);
+  bfloat16_t* cos_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 14 * 1024);
+  bfloat16_t* sin_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 22 * 1024);
+  bfloat16_t* sin_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 30 * 1024);
+  bfloat16_t* sgn_s =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 38 * 1024);
+  bfloat16_t* r_cur =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 52 * 1024);
+  bfloat16_t* r_nxt =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 116 * 1024);
+  bfloat16_t* r_prev =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 180 * 1024);
+  bfloat16_t* bf_t =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 244 * 1024);
+  bfloat16_t* bf_swap =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 308 * 1024);
+  bfloat16_t* bcast_sin =
+      reinterpret_cast<bfloat16_t*>(joyai_mla_nram_qrope_buf + 372 * 1024);
+
+  __bang_write_value(reinterpret_cast<int32_t*>(bf_sign),
+                     static_cast<uint32_t>(kRope >> 1),
+                     static_cast<int32_t>(0x3F80BF80U));
+  if (total_rows <= 1024) {
+    __memcpy(pos_all,
+             positions + row_start,
+             static_cast<uint32_t>(total_rows) * sizeof(int32_t),
+             GDRAM2NRAM);
+  }
+
+  auto get_pos_tile = [&](uint32_t step, int32_t cnt) -> const int32_t* {
+    if (total_rows <= 1024) {
+      return pos_all + static_cast<int32_t>(step) * kTileH;
+    }
+    __memcpy(pos_all,
+             positions + row_start + static_cast<int32_t>(step) * kTileH,
+             static_cast<uint32_t>(cnt) * sizeof(int32_t),
+             GDRAM2NRAM);
+    return pos_all;
+  };
+
+  auto load_tile_hn = [&](bfloat16_t* qpe,
+                          bfloat16_t* cb,
+                          bfloat16_t* sb,
+                          const int32_t* p_tile,
+                          int32_t r_base,
+                          int32_t cnt) {
+    __memcpy_async(qpe,
+                   q + static_cast<int64_t>(r_base) * kH * kQkDim + kNope,
+                   kRope * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   kRope * sizeof(bfloat16_t),
+                   kQkDim * sizeof(bfloat16_t),
+                   static_cast<uint32_t>(cnt * kH - 1));
+    load_cos_sin_coalesced_async(cb, sb, cos_cache, sin_cache, p_tile, cnt);
+  };
+
+  const int32_t cnt0 = (kTileH <= total_rows) ? kTileH : total_rows;
+  load_tile_hn(
+      r_cur, cos_cur, sin_cur, get_pos_tile(0u, cnt0), row_start, cnt0);
+  __sync();
+
+  for (uint32_t step = 0; step < num_steps; ++step) {
+    const int32_t r_base = row_start + static_cast<int32_t>(step) * kTileH;
+    const int32_t cnt_cur =
+        (r_base + kTileH <= row_end) ? kTileH : (row_end - r_base);
+
+    if (step + 1u < num_steps) {
+      const int32_t r_n = r_base + kTileH;
+      const int32_t cnt_n =
+          (r_n + kTileH <= row_end) ? kTileH : (row_end - r_n);
+      load_tile_hn(
+          r_nxt, cos_nxt, sin_nxt, get_pos_tile(step + 1u, cnt_n), r_n, cnt_n);
+    }
+    if (step > 0u) {
+      const int32_t r_p = r_base - kTileH;
+      __memcpy_async(
+          dst + static_cast<int64_t>(r_p) * kH * kDstHeadStride +
+              kDstHeadOffset,
+          r_prev,
+          kRope * sizeof(bfloat16_t),
+          NRAM2GDRAM,
+          kDstHeadStride * sizeof(bfloat16_t),
+          kRope * sizeof(bfloat16_t),
+          static_cast<uint32_t>(kTileH * kH - 1));
+    }
+
+    const int32_t M = cnt_cur * kH;
+    const int32_t m_pad =
+        static_cast<int32_t>((static_cast<uint32_t>(M) + 15u) & ~15u);
+    const int32_t total_elems = M * kRope;
+
+    if (m_pad > M) {
+      __bang_write_value(r_cur + total_elems,
+                         static_cast<uint32_t>((m_pad - M) * kRope),
+                         static_cast<bfloat16_t>(0.0f));
+    }
+    __bang_cycle_mul(sgn_s, sin_cur, bf_sign, cnt_cur * kRope, kRope);
+    __bang_transpose(bf_t, r_cur, static_cast<uint32_t>(m_pad), kRope);
+    __memcpy(bf_swap,
+             bf_t + m_pad,
+             static_cast<uint32_t>(m_pad) * sizeof(bfloat16_t),
+             NRAM2NRAM,
+             static_cast<uint32_t>(2 * m_pad) * sizeof(bfloat16_t),
+             static_cast<uint32_t>(2 * m_pad) * sizeof(bfloat16_t),
+             31);
+    __memcpy(bf_swap + m_pad,
+             bf_t,
+             static_cast<uint32_t>(m_pad) * sizeof(bfloat16_t),
+             NRAM2NRAM,
+             static_cast<uint32_t>(2 * m_pad) * sizeof(bfloat16_t),
+             static_cast<uint32_t>(2 * m_pad) * sizeof(bfloat16_t),
+             31);
+    __bang_transpose(bf_t, bf_swap, kRope, static_cast<uint32_t>(m_pad));
+
+    // Whole-tile broadcast cos_cur & sgn_s -> [cnt_cur, kH, 64] (bf_swap is free!)
+    bfloat16_t* bcast_cos = bf_swap;
+    if (cnt_cur == 1) {
+      __memcpy(bcast_cos,
+               cos_cur,
+               kRope * sizeof(bfloat16_t),
+               NRAM2NRAM,
+               kRope * sizeof(bfloat16_t),
+               0,
+               kH - 1);
+      __memcpy(bcast_sin,
+               sgn_s,
+               kRope * sizeof(bfloat16_t),
+               NRAM2NRAM,
+               kRope * sizeof(bfloat16_t),
+               0,
+               kH - 1);
+    } else {
+      for (int32_t h = 0; h < kH; ++h) {
+        __memcpy(bcast_cos + h * kRope,
+                 cos_cur,
+                 kRope * sizeof(bfloat16_t),
+                 NRAM2NRAM,
+                 static_cast<uint32_t>(kHRE) * sizeof(bfloat16_t),
+                 kRope * sizeof(bfloat16_t),
+                 static_cast<uint32_t>(cnt_cur - 1));
+        __memcpy(bcast_sin + h * kRope,
+                 sgn_s,
+                 kRope * sizeof(bfloat16_t),
+                 NRAM2NRAM,
+                 static_cast<uint32_t>(kHRE) * sizeof(bfloat16_t),
+                 kRope * sizeof(bfloat16_t),
+                 static_cast<uint32_t>(cnt_cur - 1));
+      }
+    }
+    __sync_move();
+    __bang_mul(r_cur, r_cur, bcast_cos, total_elems);
+    __bang_mul(bf_t, bf_t, bcast_sin, total_elems);
+    __bang_add(r_cur, r_cur, bf_t, total_elems);
+    __sync();
+
+    bfloat16_t* tr = r_prev;
+    r_prev = r_cur;
+    r_cur = r_nxt;
+    r_nxt = tr;
+    bfloat16_t* tc = cos_cur;
+    cos_cur = cos_nxt;
+    cos_nxt = tc;
+    bfloat16_t* ts = sin_cur;
+    sin_cur = sin_nxt;
+    sin_nxt = ts;
+  }
+
+  const int32_t r_last =
+      row_start + static_cast<int32_t>(num_steps - 1u) * kTileH;
+  const int32_t cnt_last = row_end - r_last;
+  __memcpy_async(
+      dst + static_cast<int64_t>(r_last) * kH * kDstHeadStride + kDstHeadOffset,
+      r_prev,
+      kRope * sizeof(bfloat16_t),
+      NRAM2GDRAM,
+      kDstHeadStride * sizeof(bfloat16_t),
+      kRope * sizeof(bfloat16_t),
+      static_cast<uint32_t>(cnt_last * kH - 1));
+  __sync();
+}
+
+#define DEFINE_Q_ROPE_HN(H, TILE)                                              \
+  __mlu_global__ void joyai_mla_q_rope_pack_decode_h##H##_kernel(              \
+      const bfloat16_t* __restrict__ q,                                        \
+      const bfloat16_t* __restrict__ cos_cache,                                \
+      const bfloat16_t* __restrict__ sin_cache,                                \
+      const int32_t* __restrict__ positions,                                   \
+      bfloat16_t* __restrict__ q_input,                                        \
+      int32_t T) {                                                             \
+    joyai_mla_q_rope_pipeline_bf16_hn_impl<H, TILE, kLatent, kKvLora>(         \
+        q, cos_cache, sin_cache, positions, q_input, T);                       \
+  }                                                                            \
+  __mlu_global__ void joyai_mla_q_rope_inplace_prefill_h##H##_kernel(          \
+      bfloat16_t* __restrict__ q,                                              \
+      const bfloat16_t* __restrict__ cos_cache,                                \
+      const bfloat16_t* __restrict__ sin_cache,                                \
+      const int32_t* __restrict__ positions,                                   \
+      int32_t T) {                                                             \
+    joyai_mla_q_rope_pipeline_bf16_hn_impl<H, TILE, kQkDim, kNope>(            \
+        q, cos_cache, sin_cache, positions, q, T);                             \
+  }                                                                            \
+  extern "C" void joyai_mla_launch_q_rope_inplace_prefill_h##H(                \
+      cnrtQueue_t queue,                                                       \
+      void* q,                                                                 \
+      const void* cos_cache,                                                   \
+      const void* sin_cache,                                                   \
+      const int32_t* positions,                                                \
+      int32_t T) {                                                             \
+    if (T <= 0) return;                                                        \
+    const uint32_t max_clusters = joyai_mla_hw_cluster_count();                     \
+    uint32_t clusters = (static_cast<uint32_t>(T) + 3u) >> 2;                  \
+    if (clusters > max_clusters) clusters = max_clusters;                      \
+    cnrtDim3_t dim = {4, clusters, 1};                                         \
+    joyai_mla_q_rope_inplace_prefill_h##H##_kernel<<<dim,                      \
+                                                     cnrtFuncTypeUnion1,       \
+                                                     queue>>>(                 \
+        reinterpret_cast<bfloat16_t*>(q),                                      \
+        reinterpret_cast<const bfloat16_t*>(cos_cache),                        \
+        reinterpret_cast<const bfloat16_t*>(sin_cache),                        \
+        positions,                                                             \
+        T);                                                                    \
+  }                                                                            \
+  extern "C" void joyai_mla_launch_q_rope_pack_decode_h##H(                    \
+      cnrtQueue_t queue,                                                       \
+      const void* q,                                                           \
+      const void* cos_cache,                                                   \
+      const void* sin_cache,                                                   \
+      const int32_t* positions,                                                \
+      void* q_input,                                                           \
+      int32_t T) {                                                             \
+    if (T <= 0) return;                                                        \
+    const uint32_t max_clusters = joyai_mla_hw_cluster_count();                     \
+    uint32_t clusters = (static_cast<uint32_t>(T) + 3u) >> 2;                  \
+    if (clusters > max_clusters) clusters = max_clusters;                      \
+    cnrtDim3_t dim = {4, clusters, 1};                                         \
+    joyai_mla_q_rope_pack_decode_h##H##_kernel<<<dim,                          \
+                                                 cnrtFuncTypeUnion1,           \
+                                                 queue>>>(                     \
+        reinterpret_cast<const bfloat16_t*>(q),                                \
+        reinterpret_cast<const bfloat16_t*>(cos_cache),                        \
+        reinterpret_cast<const bfloat16_t*>(sin_cache),                        \
+        positions,                                                             \
+        reinterpret_cast<bfloat16_t*>(q_input),                                \
+        T);                                                                    \
+  }
+
+DEFINE_Q_ROPE_HN(16, 32)
+DEFINE_Q_ROPE_HN(8, 64)
+DEFINE_Q_ROPE_HN(4, 64)
+#undef DEFINE_Q_ROPE_HN
