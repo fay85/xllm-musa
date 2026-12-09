@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "runtime/dspark_worker_impl.h"
 #if defined(USE_MUSA)
+#include <musa_runtime_api.h>
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
+#include <torch_musa/csrc/core/MUSAGuard.h>
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #endif
 
@@ -1328,6 +1331,32 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
   update_local_suffix_prefill(input);
   std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
   consumed_context_tensors_.clear();
+#if defined(USE_MUSA)
+  // Proactively reclaim unused MUSACachingAllocator segments after heavy
+  // pure-MCCL prefills when driver-free VRAM drops below threshold, preventing
+  // torch_musa 2.9.0 / MUSA 4.3.10 DeviceCachingAllocator::release_block()
+  // fatal OOM on sticky musaErrorMemoryAllocation during long C=16 runs.
+  {
+    static const int64_t low_mem_mb = []() {
+      const char* v = std::getenv("XLLM_DSV41_PREFILL_LOW_MEM_EMPTY_CACHE_MB");
+      return (v && *v) ? std::max<int64_t>(0, std::atoll(v)) : 4608;
+    }();
+    if (low_mem_mb > 0) {
+      c10::musa::MUSAGuard guard(device_);
+      size_t free_b = 0, total_b = 0;
+      if (musaMemGetInfo(&free_b, &total_b) == musaSuccess &&
+          free_b < static_cast<size_t>(low_mem_mb) * 1024ULL * 1024ULL) {
+        c10::musa::MUSACachingAllocator::emptyCache();
+        size_t free_after = 0;
+        musaMemGetInfo(&free_after, &total_b);
+        LOG_FIRST_N(INFO, 16)
+            << "V41_PREFILL_LOW_MEM_EMPTY_CACHE free_before_mb="
+            << (free_b >> 20) << " free_after_mb=" << (free_after >> 20)
+            << " threshold_mb=" << low_mem_mb;
+      }
+    }
+  }
+#endif
   return output;
 }
 
