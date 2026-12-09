@@ -174,8 +174,10 @@ def main() -> None:
         (args.output / "artifact.json").write_text(
             json.dumps(artifact, indent=2) + "\n", encoding="utf-8"
         )
+        # C++ deepseek_v41_w4a8_gemm.cpp reads flat top-level keys ("m128-hint0".."m256-hint1")
+        # and each entry's "launch" symbol directly from provider-progress.json.
         (args.output / "provider-progress.json").write_text(
-            json.dumps({"packs": progress_packs}, indent=2) + "\n", encoding="utf-8"
+            json.dumps(artifact_packs, indent=2) + "\n", encoding="utf-8"
         )
     finally:
         if tmp_ws is not None:
