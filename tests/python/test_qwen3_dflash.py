@@ -434,6 +434,87 @@ def test_dflash_mixed_windows_preserve_dflash2_block_attention() -> None:
         DFlash2Qwen3Config.from_dict(values).validate()
 
 
+def test_dflash2_pd_prefill_keeps_context_projection_without_proposal_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python.models import qwen3_dflash
+    from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+
+    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", lambda weight: (weight, False), raising=False)
+    monkeypatch.setattr(
+        kernels,
+        "rms_norm",
+        lambda hidden, weight, eps: hidden * torch.rsqrt(hidden.square().mean(dim=-1, keepdim=True) + eps) * weight,
+        raising=False,
+    )
+    cache_write = Mock()
+    monkeypatch.setattr(kernels, "reshape_paged_cache", cache_write, raising=False)
+    adapt_projection = Mock(return_value=torch.eye(4))
+    load_vocab = Mock()
+    monkeypatch.setattr(DFlashQwen3Model, "adapt_weights_for_reference_model", adapt_projection)
+    monkeypatch.setattr(qwen3_dflash, "load_missing_draft_vocab_from_quarot_target", load_vocab)
+    config = _config_dict(
+        enable_disagg_pd=True,
+        sliding_window=8,
+        use_sliding_window=True,
+        dflash_config=dict(block_size=4, conv_group_size=2, conv_kernel_size=2, selector_rank=2, selector_top_k=2),
+    )
+    tensors = {
+        "fc.weight": torch.eye(4),
+        "hidden_norm.weight": torch.ones(4),
+        "layers.0.input_layernorm.weight": torch.ones(4),
+        "layers.0.post_attention_layernorm.weight": torch.ones(4),
+        "layers.0.self_attn.q_norm.weight": torch.ones(4),
+        "layers.0.self_attn.k_norm.weight": torch.ones(4),
+        "layers.0.self_attn.q_proj.weight": torch.full((4, 4), 2.0),
+        "layers.0.self_attn.k_proj.weight": torch.full((4, 4), 2.0),
+        "layers.0.self_attn.v_proj.weight": torch.full((4, 4), 2.0),
+        "layers.0.self_attn.o_proj.weight": torch.ones(4, 4),
+        "layers.0.mlp.gate_proj.weight": torch.ones(8, 4),
+        "layers.0.mlp.up_proj.weight": torch.ones(8, 4),
+        "layers.0.mlp.down_proj.weight": torch.ones(4, 8),
+        "layers.0.attention_conv.base_kernel": torch.ones(2, 2, 4),
+        "layers.0.attention_conv.kernel_projection.weight": torch.ones(8, 4),
+        "layers.0.mlp_conv.base_kernel": torch.ones(2, 2, 4),
+        "layers.0.mlp_conv.kernel_projection.weight": torch.ones(8, 4),
+        "norm.weight": torch.ones(4),
+        "candidate_selector.hidden_projection.weight": torch.ones(2, 4),
+        "candidate_selector.predecessor_codebook": torch.ones(8, 2),
+        "candidate_selector.successor_codebook": torch.ones(8, 2),
+        "embed_tokens.weight": torch.ones(8, 4),
+        "lm_head.weight": torch.ones(8, 4),
+    }
+    key_cache = torch.empty(1, 1, 1, 4)
+    value_cache = torch.empty_like(key_cache)
+
+    for role in ("DECODE", "PREFILL"):
+        model = DFlash2Qwen3ForCausalLM(dict(config, instance_role=role))
+        model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+        model.adapt_weights_for_reference_model("target")
+        model.model.write_context_kv(
+            torch.tensor([[1.0, 2.0, 3.0, 4.0]]),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            [(key_cache, value_cache, None, None, None)],
+            None,
+        )
+        assert model.model.layers[0].self_attn.qkv_proj.weight.is_meta == (role == "PREFILL")
+        assert model.model.candidate_selector.hidden_projection.weight.is_meta == (role == "PREFILL")
+        if role == "PREFILL":
+            assert model.model.embed_tokens is None
+            assert model.lm_head is None
+        else:
+            torch.testing.assert_close(model.model.embed_tokens.weight, tensors["embed_tokens.weight"])
+            torch.testing.assert_close(model.lm_head.weight, tensors["lm_head.weight"])
+
+    decode_write, prefill_write = cache_write.call_args_list
+    torch.testing.assert_close(prefill_write.args[1], decode_write.args[1])
+    torch.testing.assert_close(prefill_write.args[2], decode_write.args[2])
+    assert adapt_projection.call_count == 2
+    load_vocab.assert_called_once()
+    assert load_vocab.call_args.args[0]._prefill_context_only is False
+
+
 @pytest.mark.parametrize(
     "overrides,message",
     [

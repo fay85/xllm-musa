@@ -605,9 +605,7 @@ py::dict PyCausalLM::build_config_dict(
       SchedulerConfig::get_instance().max_tokens_per_batch();
 #endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
-  if (is_qwen3_5_target_model_type(model_args_.model_type())) {
-    d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
-  }
+  d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
   d["enable_eplb"] = EPLBConfig::get_instance().enable_eplb();
   d["use_ctc"] = MultimodalConfig::get_instance().use_ctc();
   d["enable_mm_encoder_dp"] =

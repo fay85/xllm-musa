@@ -332,6 +332,27 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     config_cls = DFlash2Qwen3Config
     model_cls = DFlash2Qwen3Model
 
+    def __init__(self, config: dict[str, Any]) -> None:
+        super().__init__(config)
+        self._prefill_context_only = bool(config.get("enable_disagg_pd")) and config.get("instance_role") == "PREFILL"
+
+    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
+        super().load_weights(state_dicts, tp_rank, tp_size)
+        if self._prefill_context_only:
+            # Prefill writes draft context with the fused K/V projections.
+            # Proposal layers, selector and vocabulary are used only on Decode.
+            model = cast(DFlash2Qwen3Model, self.model)
+            model.layers.to_empty(device="meta")
+            model.candidate_selector.to_empty(device="meta")
+            model.embed_tokens = None
+            self.lm_head = None
+
+    def adapt_weights_for_reference_model(self, reference_model_path: str) -> None:
+        if self._prefill_context_only:
+            self.model.adapt_weights_for_reference_model(reference_model_path)
+            return
+        super().adapt_weights_for_reference_model(reference_model_path)
+
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         window = (self.cfg.sliding_window - 1, self.cfg.num_speculative_tokens)
         return (
