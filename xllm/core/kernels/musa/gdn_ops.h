@@ -58,6 +58,11 @@ struct MateGatedDeltaRulePrefillParams {
   // Packed token storage is a capacity; live device cu_seqlens may be shorter
   // and change between graph replays. Keep padding outside recurrent state.
   bool use_fixed_token_capacity = false;
+  // Optional single-pass interior checkpoint capture: 0-based 64-token chunk
+  // index after which the recurrent state is written to interior_ckpt_state
+  // ([1, Hv, Dv, Dk] contiguous FP32). Ignored when < 0.
+  int32_t interior_ckpt_chunk_idx = -1;
+  std::optional<torch::Tensor> interior_ckpt_state = std::nullopt;
 };
 
 struct MateGatedDeltaRuleDecodeParams {
@@ -164,6 +169,11 @@ torch::Tensor recurrent_gated_delta_rule(
     const std::optional<torch::Tensor>& num_accepted_tokens,
     const std::optional<torch::Tensor>& g,
     const std::optional<torch::Tensor>& gk);
+
+bool mate_gdn_prefill_inline_ckpt_available(int64_t num_q_heads,
+                                            int64_t num_v_heads,
+                                            torch::ScalarType dtype,
+                                            bool need_initial_state_mask);
 
 std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     MateGatedDeltaRulePrefillParams& params);

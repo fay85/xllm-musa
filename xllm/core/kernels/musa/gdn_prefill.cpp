@@ -881,6 +881,26 @@ std::string get_mate_gdn_prefill_full_strided_mask_uri(
   return oss.str();
 }
 
+std::string get_mate_gdn_prefill_full_strided_ckpt_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_strided_ckpt_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
+std::string get_mate_gdn_prefill_full_strided_mask_ckpt_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_strided_mask_ckpt_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
 std::string get_mate_gdn_prefill_full_varlen_strided_mask_uri(
     int64_t num_q_heads,
     int64_t num_v_heads,
@@ -918,6 +938,14 @@ bool mate_gdn_unpadded_c1_enabled() {
 bool mate_gdn_c1_partial_fixed_enabled() {
   static const bool enabled = [] {
     const char* env = std::getenv("XLLM_MATE_GDN_C1_PARTIAL_FIXED");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+bool mate_gdn_inline_ckpt_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("XLLM_MATE_GDN_INLINE_CKPT");
     return env == nullptr || env[0] != '0';
   }();
   return enabled;
@@ -981,6 +1009,38 @@ bool mate_gdn_needs_varlen_packing(
     return input_batch == 1 && cu_n > 2;
   }
   return false;
+}
+
+bool mate_gdn_prefill_inline_ckpt_available(int64_t num_q_heads,
+                                            int64_t num_v_heads,
+                                            torch::ScalarType dtype,
+                                            bool need_initial_state_mask) {
+  if (!mate_gdn_inline_ckpt_enabled() || !mate_gdn_strided_abi_enabled() ||
+      mate_gdn_force_simple_kernel()) {
+    return false;
+  }
+  const int64_t key = (num_q_heads << 24) ^ (num_v_heads << 8) ^
+                      (static_cast<int64_t>(dtype) << 1) ^
+                      (need_initial_state_mask ? 1 : 0);
+  static thread_local std::unordered_map<int64_t, bool> cache;
+  auto it = cache.find(key);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  const std::string ckpt_uri =
+      need_initial_state_mask ? get_mate_gdn_prefill_full_strided_mask_ckpt_uri(
+                                    num_q_heads, num_v_heads, dtype)
+                              : get_mate_gdn_prefill_full_strided_ckpt_uri(
+                                    num_q_heads, num_v_heads, dtype);
+  const bool available =
+      mate_gdn_module_available(ckpt_uri) &&
+      mate_kkt_module_available(get_mate_kkt_solve_uri(num_q_heads,
+                                                       num_v_heads,
+                                                       dtype,
+                                                       /*is_varlen=*/false,
+                                                       /*is_strided=*/true));
+  cache.emplace(key, available);
+  return available;
 }
 
 std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
@@ -1144,22 +1204,52 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                                        params.has_initial_state->defined() &&
                                        params.initial_state.has_value() &&
                                        params.initial_state->defined();
+  const bool want_interior_ckpt = params.interior_ckpt_chunk_idx >= 0 &&
+                                  params.interior_ckpt_state.has_value() &&
+                                  params.interior_ckpt_state->defined();
+  const std::string full_strided_ckpt_uri =
+      get_mate_gdn_prefill_full_strided_ckpt_uri(
+          num_q_heads, num_v_heads, query.scalar_type());
+  const std::string full_strided_mask_ckpt_uri =
+      get_mate_gdn_prefill_full_strided_mask_ckpt_uri(
+          num_q_heads, num_v_heads, query.scalar_type());
+  const bool use_inline_ckpt_kernel =
+      want_interior_ckpt && mate_gdn_inline_ckpt_enabled() && use_full_padded &&
+      use_strided_abi && input_batch == 1 &&
+      (want_initial_state_mask
+           ? mate_gdn_module_available(full_strided_mask_ckpt_uri)
+           : mate_gdn_module_available(full_strided_ckpt_uri));
+  if (want_interior_ckpt) {
+    CHECK(use_inline_ckpt_kernel)
+        << "Mate GDN inline checkpoint requested (ckpt_chunk_idx="
+        << params.interior_ckpt_chunk_idx
+        << ") but inline-ckpt kernel is unavailable or launch is not "
+           "single-sequence strided fixed prefill";
+  }
   const bool use_masked_kernel =
       want_initial_state_mask && use_strided_abi &&
-      (use_full_varlen ? mate_gdn_module_available(full_varlen_strided_mask_uri)
-                       : (use_full_padded &&
-                          mate_gdn_module_available(full_strided_mask_uri)));
+      (use_inline_ckpt_kernel
+           ? true
+           : (use_full_varlen
+                  ? mate_gdn_module_available(full_varlen_strided_mask_uri)
+                  : (use_full_padded &&
+                     mate_gdn_module_available(full_strided_mask_uri))));
   const std::string uri =
-      use_full_varlen
-          ? (use_masked_kernel ? full_varlen_strided_mask_uri
-                               : (use_strided_abi ? full_varlen_strided_uri
-                                                  : full_varlen_uri))
-          : (use_full_padded
+      use_inline_ckpt_kernel
+          ? (use_masked_kernel ? full_strided_mask_ckpt_uri
+                               : full_strided_ckpt_uri)
+          : (use_full_varlen
                  ? (use_masked_kernel
-                        ? full_strided_mask_uri
-                        : (use_strided_abi ? full_strided_uri : full_uri))
-                 : get_mate_gdn_prefill_simple_uri(
-                       num_q_heads, num_v_heads, query.scalar_type()));
+                        ? full_varlen_strided_mask_uri
+                        : (use_strided_abi ? full_varlen_strided_uri
+                                           : full_varlen_uri))
+                 : (use_full_padded
+                        ? (use_masked_kernel
+                               ? full_strided_mask_uri
+                               : (use_strided_abi ? full_strided_uri
+                                                  : full_uri))
+                        : get_mate_gdn_prefill_simple_uri(
+                              num_q_heads, num_v_heads, query.scalar_type())));
 
   if (!use_strided_abi) {
     query = query.contiguous();
@@ -1546,18 +1636,47 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
         }
       }
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
-      run(to_ffi_tensor(query),
-          to_ffi_tensor(key),
-          to_ffi_tensor(value),
-          to_ffi_tensor(a),
-          to_ffi_tensor(g_log),
-          to_ffi_tensor(beta),
-          to_ffi_tensor(h0),
-          to_ffi_tensor(cu_seqlens),
-          to_ffi_tensor(output),
-          to_ffi_tensor(final_state),
-          /*state_indices=*/to_ffi_tensor(cu_seqlens),
-          /*has_initial_state=*/to_ffi_tensor(has_init_arg));
+      if (use_inline_ckpt_kernel) {
+        const torch::Tensor& h_ckpt = *params.interior_ckpt_state;
+        CHECK_EQ(h_ckpt.dim(), 4);
+        CHECK_EQ(h_ckpt.size(0), 1);
+        CHECK_EQ(h_ckpt.size(1), num_v_heads);
+        CHECK_EQ(h_ckpt.size(2), head_v_dim);
+        CHECK_EQ(h_ckpt.size(3), head_k_dim);
+        CHECK(h_ckpt.is_contiguous() &&
+              h_ckpt.scalar_type() == torch::kFloat32 &&
+              h_ckpt.device() == query.device())
+            << "Mate GDN interior_ckpt_state must be contiguous FP32 [1, Hv, "
+               "Dv, Dk] on the input device";
+        run(to_ffi_tensor(query),
+            to_ffi_tensor(key),
+            to_ffi_tensor(value),
+            to_ffi_tensor(a),
+            to_ffi_tensor(g_log),
+            to_ffi_tensor(beta),
+            to_ffi_tensor(h0),
+            to_ffi_tensor(cu_seqlens),
+            to_ffi_tensor(output),
+            to_ffi_tensor(final_state),
+            /*state_indices=*/to_ffi_tensor(cu_seqlens),
+            /*has_initial_state=*/to_ffi_tensor(has_init_arg),
+            /*h_ckpt=*/to_ffi_tensor(h_ckpt),
+            /*ckpt_chunk_idx=*/
+            static_cast<int32_t>(params.interior_ckpt_chunk_idx));
+      } else {
+        run(to_ffi_tensor(query),
+            to_ffi_tensor(key),
+            to_ffi_tensor(value),
+            to_ffi_tensor(a),
+            to_ffi_tensor(g_log),
+            to_ffi_tensor(beta),
+            to_ffi_tensor(h0),
+            to_ffi_tensor(cu_seqlens),
+            to_ffi_tensor(output),
+            to_ffi_tensor(final_state),
+            /*state_indices=*/to_ffi_tensor(cu_seqlens),
+            /*has_initial_state=*/to_ffi_tensor(has_init_arg));
+      }
     }
 
     if (pad_size > 0) {

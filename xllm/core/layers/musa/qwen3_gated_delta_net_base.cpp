@@ -693,6 +693,26 @@ CheckpointTargets collect_gdn_checkpoint_targets(
   return any ? std::move(targets) : CheckpointTargets{};
 }
 
+torch::Tensor get_reusable_inline_ckpt_state(int64_t num_v_heads,
+                                             int64_t head_v_dim,
+                                             int64_t head_k_dim,
+                                             torch::Device device) {
+  const auto opts =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  if (xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+          .is_capturing()) {
+    return torch::empty({1, num_v_heads, head_v_dim, head_k_dim}, opts);
+  }
+  static thread_local torch::Tensor scratch;
+  if (!scratch.defined() || scratch.size(0) != 1 ||
+      scratch.size(1) != num_v_heads || scratch.size(2) != head_v_dim ||
+      scratch.size(3) != head_k_dim || !scratch.is_contiguous() ||
+      scratch.scalar_type() != torch::kFloat32 || scratch.device() != device) {
+    scratch = torch::empty({1, num_v_heads, head_v_dim, head_k_dim}, opts);
+  }
+  return scratch;
+}
+
 std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
     const xllm::kernel::musa::MateGatedDeltaRulePrefillParams& mate_params,
     const CheckpointTargets& local_seq_targets,
@@ -733,9 +753,58 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
       cut_points.push_back(local_len);
     }
 
+    constexpr int64_t kGdnChunkSize = 64;
     int64_t prev_c = 0;
     size_t target_cursor = 0;
-    for (int64_t next_c : cut_points) {
+    auto flush_checkpoints_at = [&](int64_t cut_pos,
+                                    const torch::Tensor& state_1hvk) {
+      while (target_cursor < targets_s.size()) {
+        const int64_t rel_t =
+            static_cast<int64_t>(targets_s[target_cursor].offset_tokens) -
+            seq_global_offset;
+        if (rel_t != cut_pos) {
+          break;
+        }
+        torch::Tensor conv_3 =
+            pre_conv_rows
+                .narrow(
+                    0, local_start + cut_pos - conv_state_len, conv_state_len)
+                .t();
+        xllm::kernel::musa::store_gdn_int8_checkpoint_from_tensors(
+            ssm_cache,
+            state_1hvk.squeeze(0),
+            conv_3,
+            targets_s[target_cursor].ckpt_logical_id);
+        ++target_cursor;
+      }
+    };
+
+    const bool strided_inputs_ok = mate_params.q.stride(-1) == 1 &&
+                                   mate_params.k.stride(-1) == 1 &&
+                                   mate_params.v.stride(-1) == 1;
+    for (size_t cut_idx = 0; cut_idx < cut_points.size();) {
+      const bool seg_has_init_mask =
+          prev_c == 0 && mate_params.has_initial_state.has_value() &&
+          mate_params.has_initial_state->defined() && cur_state.has_value() &&
+          cur_state->defined();
+      int64_t inline_ckpt_c = -1;
+      int64_t next_c = cut_points[cut_idx];
+      size_t step_cuts = 1;
+      if (cut_idx + 1 < cut_points.size() && strided_inputs_ok) {
+        const int64_t ckpt_c = cut_points[cut_idx];
+        const int64_t ckpt_seg_len = ckpt_c - prev_c;
+        if (ckpt_seg_len > 0 && (ckpt_seg_len % kGdnChunkSize == 0) &&
+            xllm::kernel::musa::mate_gdn_prefill_inline_ckpt_available(
+                mate_params.q.size(2),
+                mate_params.v.size(2),
+                mate_params.q.scalar_type(),
+                seg_has_init_mask)) {
+          inline_ckpt_c = ckpt_c;
+          next_c = cut_points[cut_idx + 1];
+          step_cuts = 2;
+        }
+      }
+
       const int64_t seg_len = next_c - prev_c;
       CHECK_GT(seg_len, 0);
       xllm::kernel::musa::MateGatedDeltaRulePrefillParams seg_params;
@@ -777,6 +846,17 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
           mate_params.final_state->defined()) {
         seg_params.final_state = *mate_params.final_state;
       }
+      torch::Tensor inline_ckpt_state;
+      if (inline_ckpt_c >= 0) {
+        inline_ckpt_state =
+            get_reusable_inline_ckpt_state(mate_params.v.size(2),
+                                           mate_params.v.size(3),
+                                           mate_params.k.size(3),
+                                           device);
+        seg_params.interior_ckpt_chunk_idx =
+            static_cast<int32_t>((inline_ckpt_c - prev_c) / kGdnChunkSize - 1);
+        seg_params.interior_ckpt_state = inline_ckpt_state;
+      }
       torch::Tensor target_out = slice_seq_contig(core_attn_out);
       const bool use_direct_out =
           (seg_len > 0) && target_out.size(0) == 1 &&
@@ -798,26 +878,12 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
                       ? seg_final
                       : seg_final.to(ssm_cache.dtype());
 
-      while (target_cursor < targets_s.size()) {
-        const int64_t rel_t =
-            static_cast<int64_t>(targets_s[target_cursor].offset_tokens) -
-            seq_global_offset;
-        if (rel_t != next_c) {
-          break;
-        }
-        torch::Tensor conv_3 =
-            pre_conv_rows
-                .narrow(
-                    0, local_start + next_c - conv_state_len, conv_state_len)
-                .t();
-        xllm::kernel::musa::store_gdn_int8_checkpoint_from_tensors(
-            ssm_cache,
-            cur_state->squeeze(0),
-            conv_3,
-            targets_s[target_cursor].ckpt_logical_id);
-        ++target_cursor;
+      if (inline_ckpt_c >= 0) {
+        flush_checkpoints_at(inline_ckpt_c, inline_ckpt_state);
       }
+      flush_checkpoints_at(next_c, *cur_state);
       prev_c = next_c;
+      cut_idx += step_cuts;
     }
     seq_final_states.push_back(*cur_state);
   }
