@@ -372,6 +372,16 @@ class PrefixKVCache final {
                         src.rope_cos_interleaved);
     write_prefix_buffer(sp_decode_layout_.rope_sin_interleaved,
                         src.rope_sin_interleaved);
+    if (src.full_rope_cos.defined()) {
+      write_prefix_buffer(sp_decode_layout_.full_rope_cos, src.full_rope_cos);
+    } else {
+      sp_decode_layout_.full_rope_cos = torch::Tensor{};
+    }
+    if (src.full_rope_sin.defined()) {
+      write_prefix_buffer(sp_decode_layout_.full_rope_sin, src.full_rope_sin);
+    } else {
+      sp_decode_layout_.full_rope_sin = torch::Tensor{};
+    }
     const auto& mask = sp_layout.attention_mask(/*decode=*/true);
     if (mask.defined()) {
       write_prefix_buffer(sp_decode_layout_.allowed_attention, mask);
@@ -1648,7 +1658,7 @@ class AttentionImpl final : public torch::nn::Module {
       const int64_t auto_s_tot = sp->layout().size() * sp->layout().shard_tokens();
       const bool use_zpull =
           (m == SpIpcMode::kZPull || m == SpIpcMode::kZPullDout) ||
-          (m == SpIpcMode::kAuto && auto_s_tot > 4096);
+          (m == SpIpcMode::kAuto && auto_s_tot > 16384);
       if (use_zpull) {
         auto maybe = try_forward_sp_ipc_zpull(
             input, layout, cache, sp, /*direct_out=*/m == SpIpcMode::kZPullDout);
@@ -1817,7 +1827,7 @@ class AttentionImpl final : public torch::nn::Module {
           constexpr int64_t kDirectQkvSlotBytes = 60LL * 1024 * 1024;
           constexpr int64_t kDirectOutSlotBytes = 20LL * 1024 * 1024;
           const bool use_direct =
-              use_ipc && (ipc_mode == SpIpcMode::kDirect || (ipc_mode == SpIpcMode::kAuto && s_tot <= 4096)) &&
+              use_ipc && (ipc_mode == SpIpcMode::kDirect || (ipc_mode == SpIpcMode::kAuto && s_tot <= 16384)) &&
               (sp_ipc->total_staging_bytes >= 160LL * 1024 * 1024) &&
               (q_bytes + 2 * kv_bytes <= kDirectQkvSlotBytes) &&
               (out_bytes <= kDirectOutSlotBytes) &&
@@ -1834,33 +1844,58 @@ class AttentionImpl final : public torch::nn::Module {
             void* local_k = local_base + qkv_base + q_bytes;
             void* local_v = local_base + qkv_base + q_bytes + kv_bytes;
             void* local_out = local_base + out_base;
-            kernel::musa::dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
-                proj_contig,
-                norm_q_->weight(),
-                norm_k_->weight(),
-                layout.rope_cos,
-                layout.rope_sin,
-                sp_ipc->peer_staging,
-                sp_ipc->rank,
-                sp_ipc->world_size,
-                qkv_base,
-                q_bytes,
-                q_bytes + kv_bytes,
-                kv_len,
-                prefix,
-                eps);
-            kernel::musa::dit_sp_ipc_barrier_prefix_copy_bf16(
-                sp_ipc->peer_signals,
-                sp_ipc->rank,
-                sp_ipc->world_size,
-                ph_qkv,
-                active_k,
-                active_v,
-                local_k,
-                local_v,
-                kv_len,
-                prefix,
-                h_loc);
+            const bool use_push_v2 = sp_push_v2_enabled();
+            const int32_t sync_mode = sp_push_sync_mode();
+            if (use_push_v2) {
+              kernel::musa::dit_fused_qkv_qknorm_rope_sp_direct_push_v2_bf16(
+                  proj_contig,
+                  norm_q_->weight(),
+                  norm_k_->weight(),
+                  layout.rope_cos,
+                  layout.rope_sin,
+                  active_k,
+                  active_v,
+                  sp_ipc->peer_staging,
+                  sp_ipc->peer_signals,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  ph_qkv,
+                  qkv_base,
+                  q_bytes,
+                  q_bytes + kv_bytes,
+                  kv_len,
+                  prefix,
+                  eps,
+                  sync_mode);
+            } else {
+              kernel::musa::dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
+                  proj_contig,
+                  norm_q_->weight(),
+                  norm_k_->weight(),
+                  layout.rope_cos,
+                  layout.rope_sin,
+                  sp_ipc->peer_staging,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  qkv_base,
+                  q_bytes,
+                  q_bytes + kv_bytes,
+                  kv_len,
+                  prefix,
+                  eps);
+              kernel::musa::dit_sp_ipc_barrier_prefix_copy_bf16(
+                  sp_ipc->peer_signals,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  ph_qkv,
+                  active_k,
+                  active_v,
+                  local_k,
+                  local_v,
+                  kv_len,
+                  prefix,
+                  h_loc);
+            }
             auto q_ipc = torch::from_blob(
                 local_q, {1, h_loc, s_tot, head_dim_}, proj_contig.options());
             auto k_ipc = torch::from_blob(
@@ -1878,18 +1913,30 @@ class AttentionImpl final : public torch::nn::Module {
                                             layout.allowed_attention,
                                             prefix,
                                             /*is_causal=*/false);
-            kernel::musa::dit_sp_attn_out_direct_push_bshd_bf16(
-                head_output,
-                sp_ipc->peer_staging,
-                sp_ipc->rank,
-                sp_ipc->world_size,
-                out_base);
-            kernel::musa::dit_sp_ipc_barrier_phase(
-                sp_ipc->peer_signals,
-                sp_ipc->rank,
-                sp_ipc->world_size,
-                ph_out,
-                proj_contig.device());
+            if (use_push_v2) {
+              kernel::musa::dit_sp_attn_out_direct_push_bshd_v2_bf16(
+                  head_output,
+                  sp_ipc->peer_staging,
+                  sp_ipc->peer_signals,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  ph_out,
+                  out_base,
+                  sync_mode);
+            } else {
+              kernel::musa::dit_sp_attn_out_direct_push_bshd_bf16(
+                  head_output,
+                  sp_ipc->peer_staging,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  out_base);
+              kernel::musa::dit_sp_ipc_barrier_phase(
+                  sp_ipc->peer_signals,
+                  sp_ipc->rank,
+                  sp_ipc->world_size,
+                  ph_out,
+                  proj_contig.device());
+            }
             auto bshd_out = torch::from_blob(
                 local_out, {1, s_loc, heads_ * head_dim_}, proj_contig.options());
             return output_->forward(bshd_out);
@@ -2499,6 +2546,26 @@ class AttentionImpl final : public torch::nn::Module {
  private:
 #if defined(USE_MUSA)
   enum class SpIpcMode { kAuto, kPull, kPush, kDirect, kOverlap, kZPull, kZPullDout };
+
+  static bool sp_push_v2_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("XLLM_DIT_SP_PUSH_V2");
+      return !(env != nullptr && std::string_view(env) == "0");
+    }();
+    return enabled;
+  }
+
+  // 0 = fast (1cta_ZERO / Fused NOF+ZERO), 1 = safe (1cta_post stream-drain + 1-thr flushInv_byp).
+  static int32_t sp_push_sync_mode() {
+    static const int32_t mode = []() {
+      const char* env = std::getenv("XLLM_DIT_SP_PUSH_SYNC");
+      if (env != nullptr && std::string_view(env) == "safe") {
+        return 1;
+      }
+      return 0;
+    }();
+    return mode;
+  }
 
   static SpIpcMode sp_ipc_mode() {
     static const SpIpcMode mode = []() {

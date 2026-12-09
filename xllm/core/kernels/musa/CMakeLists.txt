@@ -8,6 +8,7 @@ include_directories(${CMAKE_CURRENT_LIST_DIR}/../cuda/moe)
 set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_api.h
   dit_rope.h
+  dit_smallm_bf16_gemm.h
   dit_fp8.h
   dit_adaln_fused.h
   dit_vae.h
@@ -41,6 +42,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   custom_all_reduce_ops.cu
   rope.cu
   dit_rope.cu
+  dit_smallm_bf16_gemm.cu
   dit_fp8.cu
   dit_fp8_gemm.cpp
   dit_adaln_fused.cu
@@ -146,6 +148,67 @@ set_source_files_properties(
   PROPERTIES
     COMPILE_OPTIONS "-ffast-math"
 )
+
+
+# Portable MUTLASS/MATE discovery & build rules for dit_smallm_bf16_gemm.cu
+set(XLLM_MUTLASS_INCLUDE_DIR "" CACHE PATH "Path to MUTLASS include dir (containing mutlass/mutlass.h)")
+set(XLLM_MATE_INCLUDE_DIR "" CACHE PATH "Path to MATE include dir (containing mate/common/mma_mp31_sqmma.hpp)")
+
+if(DEFINED ENV{MATE_HOME} AND NOT "$ENV{MATE_HOME}" STREQUAL "")
+  if(NOT XLLM_MUTLASS_INCLUDE_DIR AND EXISTS "$ENV{MATE_HOME}/data/mutlass/include/mutlass/mutlass.h")
+    set(XLLM_MUTLASS_INCLUDE_DIR "$ENV{MATE_HOME}/data/mutlass/include")
+  endif()
+  if(NOT XLLM_MATE_INCLUDE_DIR AND EXISTS "$ENV{MATE_HOME}/data/include/mate/common/mma_mp31_sqmma.hpp")
+    set(XLLM_MATE_INCLUDE_DIR "$ENV{MATE_HOME}/data/include")
+  endif()
+endif()
+
+if(NOT XLLM_MUTLASS_INCLUDE_DIR OR NOT XLLM_MATE_INCLUDE_DIR)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  set(_XLLM_PY_BIN "${Python3_EXECUTABLE}")
+  if(NOT _XLLM_PY_BIN)
+    find_program(_XLLM_PY_BIN NAMES python3 python)
+  endif()
+  if(_XLLM_PY_BIN)
+    execute_process(
+      COMMAND "${_XLLM_PY_BIN}" -c
+        "import os, mate; d=os.path.join(os.path.dirname(mate.__file__),'data'); print(os.path.join(d,'mutlass','include')); print(os.path.join(d,'include'))"
+      OUTPUT_VARIABLE _XLLM_MATE_DIRS
+      RESULT_VARIABLE _XLLM_MATE_RC
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_XLLM_MATE_RC EQUAL 0 AND _XLLM_MATE_DIRS)
+      string(REPLACE "\n" ";" _XLLM_MATE_LIST "${_XLLM_MATE_DIRS}")
+      list(LENGTH _XLLM_MATE_LIST _XLLM_MATE_LEN)
+      if(_XLLM_MATE_LEN GREATER_EQUAL 2)
+        list(GET _XLLM_MATE_LIST 0 _XLLM_PY_MUTLASS)
+        list(GET _XLLM_MATE_LIST 1 _XLLM_PY_MATE)
+        if(NOT XLLM_MUTLASS_INCLUDE_DIR AND EXISTS "${_XLLM_PY_MUTLASS}/mutlass/mutlass.h")
+          set(XLLM_MUTLASS_INCLUDE_DIR "${_XLLM_PY_MUTLASS}")
+        endif()
+        if(NOT XLLM_MATE_INCLUDE_DIR AND EXISTS "${_XLLM_PY_MATE}/mate/common/mma_mp31_sqmma.hpp")
+          set(XLLM_MATE_INCLUDE_DIR "${_XLLM_PY_MATE}")
+        endif()
+      endif()
+    endif()
+  endif()
+endif()
+
+if(EXISTS "${XLLM_MUTLASS_INCLUDE_DIR}/mutlass/mutlass.h" AND
+   EXISTS "${XLLM_MATE_INCLUDE_DIR}/mate/common/mma_mp31_sqmma.hpp")
+  message(STATUS "xLLM Small-M BF16 GEMM: MUTLASS enabled (${XLLM_MUTLASS_INCLUDE_DIR})")
+  set_source_files_properties(
+    dit_smallm_bf16_gemm.cu
+    PROPERTIES
+      COMPILE_DEFINITIONS "XLLM_HAS_MUTLASS=1"
+      INCLUDE_DIRECTORIES "${XLLM_MUTLASS_INCLUDE_DIR};${XLLM_MATE_INCLUDE_DIR}"
+      COMPILE_OPTIONS
+        "-Od3;-fno-strict-aliasing;-fno-signed-zeros;-mllvm;-mtgpu-load-cluster-mutation=1;-mllvm;--num-dwords-of-load-in-mutation=64"
+  )
+else()
+  message(STATUS "xLLM Small-M BF16 GEMM: MUTLASS headers not found; compiling fallback stub.")
+endif()
 
 cc_library(
   NAME

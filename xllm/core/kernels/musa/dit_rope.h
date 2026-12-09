@@ -246,6 +246,40 @@ void dit_sp_ipc_barrier_phase(
     int32_t num_blocks = 1,
     void* raw_stream = nullptr);
 
+// Wave 6 Track 1: High-throughput SP Direct Push V2 (token-tiled STWT bursts,
+// peer-interleaved scheduling, parallel prefix copy, NO_CFI 1-CTA / fused leader barrier).
+// sync_mode: 0 = fast (1cta_ZERO / Fused NOF+ZERO), 1 = safe (1cta_post stream-drain + 1-thr flushInv_byp).
+void dit_fused_qkv_qknorm_rope_sp_direct_push_v2_bf16(
+    const torch::Tensor& projected,
+    const torch::Tensor& q_norm_weight,
+    const torch::Tensor& k_norm_weight,
+    const torch::Tensor& cosine,
+    const torch::Tensor& sine,
+    const torch::Tensor& k_prefix_src,
+    const torch::Tensor& v_prefix_src,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    int64_t qkv_base_bytes,
+    int64_t k_rel_bytes,
+    int64_t v_rel_bytes,
+    int64_t kv_len,
+    int64_t prefix,
+    float eps,
+    int32_t sync_mode);
+
+void dit_sp_attn_out_direct_push_bshd_v2_bf16(
+    const torch::Tensor& attn_out,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int32_t sp_size,
+    int32_t phase,
+    int64_t out_base_bytes,
+    int32_t sync_mode);
+
 // Wave 4A Blueprint A1: Dual-Stream 2-Head-Group SP IPC kernels
 void dit_fused_qkv_qknorm_rope_sp_pack_group_into_bf16(
     const torch::Tensor& projected_group,

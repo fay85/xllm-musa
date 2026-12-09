@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kernels/cuda/device_utils.cuh"
+#include "core/kernels/musa/dit_smallm_bf16_gemm.h"
 #include "core/kernels/musa/musa_ops_api.h"
 
 namespace {
@@ -409,6 +410,20 @@ torch::Tensor matmul(torch::Tensor a,
                      torch::Tensor b,
                      std::optional<torch::Tensor> bias,
                      std::optional<torch::Tensor> output_buf) {
+  const bool has_bias_top = bias.has_value() && bias->defined();
+  if (!has_bias_top && dit_smallm_bf16_gemm_supported(a, b)) {
+    const int64_t m_rows = (a.dim() == 3) ? (a.size(0) * a.size(1)) : a.size(0);
+    const bool out_ok =
+        !output_buf.has_value() || !output_buf->defined() ||
+        (output_buf->scalar_type() == torch::kBFloat16 &&
+         output_buf->is_contiguous() &&
+         output_buf->device() == a.device() &&
+         output_buf->numel() == m_rows * b.size(0) &&
+         is_16byte_aligned_host(output_buf->data_ptr()));
+    if (out_ok) {
+      return dit_smallm_bf16_gemm(a, b, output_buf);
+    }
+  }
   if (output_buf.has_value() && output_buf->defined() && a.dim() == 2 &&
       b.dim() == 2) {
     auto& out = *output_buf;

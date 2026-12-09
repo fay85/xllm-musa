@@ -28,6 +28,9 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/parallel_state/process_group.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/dit_smallm_bf16_gemm.h"
+#endif
 #include "core/platform/musa_graph_handle.h"
 #include "core/util/timer.h"
 #include "models/dit/transformers/transformer_qwen_image_21.h"
@@ -641,6 +644,9 @@ class DecodeGraph final {
 
   c10::musa::MUSAStream ensure_stream(c10::DeviceIndex index) {
     if (!stream_.has_value()) {
+#if defined(USE_MUSA)
+      xllm::kernel::musa::dit_smallm_bf16_gemm_preinit(index);
+#endif
       stream_.emplace(c10::musa::getStreamFromPool(false, index));
     }
     return *stream_;
