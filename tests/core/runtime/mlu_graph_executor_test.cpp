@@ -1256,6 +1256,38 @@ TEST_F(MluGraphExecutorTest, MetadataAndStateSlotRequirementsAreIndependent) {
   }
 }
 
+TEST_F(MluGraphExecutorTest, KvOnlyPageRemapRefreshesHostAndSharedDeviceTable) {
+  auto input = prepare_inputs(/*batch_size=*/1, /*seed=*/114);
+  const auto params_for_page = [&](int32_t page) {
+    auto params = input.input_params;
+    const auto table = torch::full({1, 1}, page, torch::kInt32);
+    params.host_block_tables.set(BlockType::KV, table);
+    params.attention.host.block_tables = table;
+    params.attention.device.block_tables = table;
+    return params.to(tensor_options_.device());
+  };
+  mlu::GraphLayout layout;
+  layout.num_reqs = layout.padded_num_reqs = layout.padded_num_tokens = 1;
+  auto first = params_for_page(/*page=*/7);
+  mlu::GraphPersistentParam buffers(input.token_ids,
+                                    input.positions,
+                                    first,
+                                    layout,
+                                    /*main_block_table_columns=*/2);
+  buffers.update_input_buffer(input.token_ids, input.positions, first, layout);
+  const auto typed_device =
+      buffers.params_.device_block_tables.at(BlockType::KV);
+  ASSERT_TRUE(
+      typed_device.is_same(buffers.params_.attention.device.block_tables));
+
+  auto next = params_for_page(/*page=*/19);
+  buffers.update_input_buffer(input.token_ids, input.positions, next, layout);
+  EXPECT_TRUE(buffers.params_.host_block_tables.at(BlockType::KV)
+                  .is_same(next.host_block_tables.at(BlockType::KV)));
+  EXPECT_TRUE(torch::equal(typed_device,
+                           torch::tensor({{19, 0}}, typed_device.options())));
+}
+
 TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
   auto full = prepare_inputs(/*batch_size=*/4, /*seed=*/114);
   const auto ints = tensor_options_.dtype(torch::kInt32);
@@ -1348,10 +1380,10 @@ TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
       buffers.params_.host_block_tables.at(BlockType::SWA),
       torch::cat({short_params.host_block_tables.at(BlockType::SWA),
                   torch::zeros({2, 2}, ints)})));
-  EXPECT_TRUE(torch::equal(
-      buffers.params_.host_block_tables.at(BlockType::KV),
-      torch::cat({short_params.host_block_tables.at(BlockType::KV),
-                  torch::zeros({2, 3}, ints)})));
+  EXPECT_TRUE(
+      torch::equal(buffers.params_.host_block_tables.at(BlockType::KV),
+                   torch::cat({short_params.host_block_tables.at(BlockType::KV),
+                               torch::zeros({2, 3}, ints)})));
 
   short_params.embedding.linear_state_indices = torch::tensor({13, 14}, ints);
   short_params.embedding.linear_state_read_indices =
@@ -1994,13 +2026,17 @@ void MluGraphExecutorTest::
         .copy_(torch::arange(3, table.options()) + 513 +
                static_cast<int64_t>(step) * 3);
     input.input_params.meta.kv_max_seq_len = history;
-    input.input_params.attention.device.block_tables =
-        table.to(tensor_options_.dtype(torch::kInt32));
+    // Match the KV-only batch builder before the worker transfers the input.
+    const auto host_table = table.to(torch::kInt32);
+    input.input_params.host_block_tables.set(BlockType::KV, host_table);
+    input.input_params.attention.host.block_tables = host_table;
+    input.input_params.attention.device.block_tables = host_table;
     input.input_params.attention.host.kv_seq_lens = {
         0, history, 2 * history, 3 * history};
     input.input_params.attention.device.kv_seq_lens =
         torch::tensor(input.input_params.attention.host.kv_seq_lens,
                       tensor_options_.dtype(torch::kInt32));
+    input.input_params = input.input_params.to(tensor_options_.device());
     kv_caches_[0] = KVCache(KVCacheTensors{k_cache, v_cache});
     const auto expected = eager_model.forward(
         input.token_ids, input.positions, kv_caches_, input.input_params);

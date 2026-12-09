@@ -67,6 +67,11 @@ class GraphPersistentParam final {
   torch::Tensor aux_hidden_states_;
   std::unique_ptr<MtpTopkGraphBuffer> mtp_topk_input_;
   std::unique_ptr<MtpTopkGraphBuffer> mtp_topk_output_;
+
+ private:
+  bool owns_multi_block_tables() const {
+    return !dynamic_multi_block_tables_ && params_.has_swa_block_table();
+  }
 };
 
 // graph executor using libtorch MLUGraph for memory management

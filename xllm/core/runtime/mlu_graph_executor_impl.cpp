@@ -262,9 +262,16 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
     params_.attention.host.new_cache_slots.clear();
   }
   if (attention.block_tables.defined()) {
-    attention.block_tables = torch::empty(
+    auto main_table = torch::empty(
         {attention.block_tables.size(0) + extra_rows, main_block_table_columns},
         attention.block_tables.options());
+    torch::Tensor* typed_kv =
+        params_.device_block_tables.find_mutable(BlockType::KV);
+    if (typed_kv != nullptr && !params_.has_swa_block_table() &&
+        typed_kv->is_same(attention.block_tables)) {
+      *typed_kv = main_table;
+    }
+    attention.block_tables = std::move(main_table);
   }
   auto& embedding = params_.embedding;
   embedding.input_embedding =
@@ -292,7 +299,7 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
   }
   params_.expert.eplb_decode_token_mask = torch::Tensor();
   dynamic_multi_block_tables_ = dynamic_multi_block_tables;
-  if (!dynamic_multi_block_tables_) {
+  if (owns_multi_block_tables()) {
     for (auto& entry : params_.host_block_tables) {
       if (entry.block_type == BlockType::SWA ||
           entry.block_type == BlockType::KV) {
@@ -375,6 +382,14 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
     // storage.
     params_.execution_batch = params.execution_batch;
     params_.host_block_tables = params.host_block_tables;
+  } else if (!params_.has_swa_block_table()) {
+    // The KV-only host table describes the current batch and can change width.
+    const torch::Tensor* kv = params.host_block_tables.find(BlockType::KV);
+    if (kv != nullptr) {
+      params_.host_block_tables.set(BlockType::KV, *kv);
+    } else {
+      params_.host_block_tables.erase(BlockType::KV);
+    }
   } else {
     for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
       const torch::Tensor* dst = params_.host_block_tables.find(type);
@@ -573,7 +588,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
     params_.linear_state_validity_mask_tensor.narrow(0, 0, mask.numel())
         .copy_(mask);
   }
-  if (!dynamic_multi_block_tables_) {
+  if (owns_multi_block_tables()) {
     for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
       torch::Tensor* dst = params_.host_block_tables.find_mutable(type);
       const torch::Tensor* src = params.host_block_tables.find(type);
@@ -653,6 +668,9 @@ std::size_t GraphPersistentParam::get_persistent_tensor_bytes() const {
     total += buffer == nullptr ? 0 : buffer->tensor_bytes();
   }
   total += tensor_bytes(params_.graph.num_valid_token_rows);
+  if (!owns_multi_block_tables()) {
+    return total;
+  }
   for (const auto& entry : params_.host_block_tables) {
     if (entry.block_type == BlockType::SWA ||
         entry.block_type == BlockType::KV) {
