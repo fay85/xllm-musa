@@ -767,12 +767,23 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
       }
       seg_params.cu_seqlens_host = {int32_t{0}, static_cast<int32_t>(seg_len)};
       seg_params.initial_state = cur_state;
+      torch::Tensor target_out = slice_seq_contig(core_attn_out);
+      const bool use_direct_out =
+          (seg_len % 64 == 0) && target_out.size(0) == 1 &&
+          target_out.is_contiguous() &&
+          target_out.scalar_type() == seg_params.v.scalar_type() &&
+          target_out.device() == seg_params.v.device();
+      if (use_direct_out) {
+        seg_params.output = target_out;
+      }
 
       torch::Tensor seg_out;
       torch::Tensor seg_final;
       std::tie(seg_out, seg_final) =
           xllm::kernel::musa::mate_gated_delta_rule_prefill(seg_params);
-      core_attn_out.narrow(1, local_start + prev_c, seg_len).copy_(seg_out);
+      if (!use_direct_out || seg_out.data_ptr() != target_out.data_ptr()) {
+        core_attn_out.narrow(1, local_start + prev_c, seg_len).copy_(seg_out);
+      }
       cur_state = seg_final.to(ssm_cache.dtype());
 
       while (target_cursor < targets_s.size()) {

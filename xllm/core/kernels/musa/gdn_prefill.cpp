@@ -1096,9 +1096,17 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       input_batch == 1 && inferred_num_seqs == 1 &&
       input_seq_len >= kGdnChunkSize && input_seq_len % kGdnChunkSize != 0 &&
       varlen_available;
+  const bool can_padded_direct_output =
+      (strided_padded_available || legacy_padded_available) &&
+      !use_c1_partial_fixed && input_batch == 1 && inferred_num_seqs == 1 &&
+      input_seq_len % kGdnChunkSize == 0 &&
+      !(params.final_state.has_value() && params.final_state->defined()) &&
+      !(params.kkt_output.has_value() && params.kkt_output->defined()) &&
+      !mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len);
   const bool use_full_varlen =
       !use_c1_partial_fixed && varlen_available &&
-      ((params.output.has_value() && params.output->defined()) ||
+      (((params.output.has_value() && params.output->defined()) &&
+        !can_padded_direct_output) ||
        (params.final_state.has_value() && params.final_state->defined()) ||
        (params.kkt_output.has_value() && params.kkt_output->defined()) ||
        mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len) ||
@@ -1337,7 +1345,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
 
   // Rectangular padded path.
   if (use_full_padded) {
-    CHECK(!(params.output.has_value() && params.output->defined()) &&
+    CHECK((!(params.output.has_value() && params.output->defined()) ||
+           can_padded_direct_output) &&
           !(params.final_state.has_value() && params.final_state->defined()) &&
           !(params.kkt_output.has_value() && params.kkt_output->defined()))
         << "caller-owned Mate GDN buffers require the varlen kernel";
@@ -1429,10 +1438,23 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       CHECK_EQ(h0.size(1), num_v_heads);
       CHECK_EQ(h0.size(2), head_v_dim);
       CHECK_EQ(h0.size(3), head_k_dim);
-      output = ensure_scratch_tensor(
-          scratch.output,
-          {batch_size, num_tokens, num_v_heads, head_v_dim},
-          value.options());
+      if (params.output.has_value() && params.output->defined()) {
+        output = *params.output;
+        CHECK_EQ(output.dim(), 4);
+        CHECK_EQ(output.size(0), batch_size);
+        CHECK_EQ(output.size(1), num_tokens);
+        CHECK_EQ(output.size(2), num_v_heads);
+        CHECK_EQ(output.size(3), head_v_dim);
+        CHECK(output.is_contiguous() && output.device() == value.device() &&
+              output.scalar_type() == value.scalar_type())
+            << "Mate GDN output must match value dtype/device and be "
+               "contiguous";
+      } else {
+        output = ensure_scratch_tensor(
+            scratch.output,
+            {batch_size, num_tokens, num_v_heads, head_v_dim},
+            value.options());
+      }
       final_state = ensure_scratch_tensor(
           scratch.final_state,
           {batch_size, num_v_heads, head_v_dim, head_k_dim},

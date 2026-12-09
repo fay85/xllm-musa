@@ -64,15 +64,16 @@ fix_fp8_e4m3_exception_bytes(uint32_t result, uint64_t input_bits) {
   return (result & ~mask) | (nan_bytes & mask);
 }
 
-__global__ void XLLM_KERNEL_ATTR(256) reshape_paged_cache_bf16_to_fp8_vec4_kernel(
-    const int* __restrict__ slot_ids,
-    const c10::BFloat16* __restrict__ keys,
-    const c10::BFloat16* __restrict__ values,
-    c10::Float8_e4m3fn* __restrict__ key_cache,
-    c10::Float8_e4m3fn* __restrict__ value_cache,
-    int64_t k_stride,
-    int64_t v_stride,
-    int64_t row_elems) {
+__global__ void XLLM_KERNEL_ATTR(256)
+    reshape_paged_cache_bf16_to_fp8_vec4_kernel(
+        const int* __restrict__ slot_ids,
+        const c10::BFloat16* __restrict__ keys,
+        const c10::BFloat16* __restrict__ values,
+        c10::Float8_e4m3fn* __restrict__ key_cache,
+        c10::Float8_e4m3fn* __restrict__ value_cache,
+        int64_t k_stride,
+        int64_t v_stride,
+        int64_t row_elems) {
   const int64_t bid = blockIdx.x;
   const int64_t slot_id = slot_ids[bid];
   if (slot_id < 0) {
@@ -81,10 +82,13 @@ __global__ void XLLM_KERNEL_ATTR(256) reshape_paged_cache_bf16_to_fp8_vec4_kerne
   const int64_t dst_base = slot_id * row_elems;
   const int64_t k_base = bid * k_stride;
   const int64_t v_base = bid * v_stride;
-  for (int64_t vec_i = threadIdx.x; vec_i * 4 < row_elems; vec_i += blockDim.x) {
+  for (int64_t vec_i = threadIdx.x; vec_i * 4 < row_elems;
+       vec_i += blockDim.x) {
     const int64_t off = vec_i * 4;
-    const uint64_t k_bits = *reinterpret_cast<const uint64_t*>(keys + k_base + off);
-    const uint64_t v_bits = *reinterpret_cast<const uint64_t*>(values + v_base + off);
+    const uint64_t k_bits =
+        *reinterpret_cast<const uint64_t*>(keys + k_base + off);
+    const uint64_t v_bits =
+        *reinterpret_cast<const uint64_t*>(values + v_base + off);
     const uint32_t kl = static_cast<uint32_t>(k_bits);
     const uint32_t ku = static_cast<uint32_t>(k_bits >> 32);
     const uint32_t vl = static_cast<uint32_t>(v_bits);
@@ -105,6 +109,41 @@ __global__ void XLLM_KERNEL_ATTR(256) reshape_paged_cache_bf16_to_fp8_vec4_kerne
         fix_fp8_e4m3_exception_bytes(kp, k_bits);
     *reinterpret_cast<uint32_t*>(value_cache + dst_base + off) =
         fix_fp8_e4m3_exception_bytes(vp, v_bits);
+  }
+}
+
+__global__ void XLLM_KERNEL_ATTR(256)
+    reshape_paged_cache_same_dtype_vec16_kernel(
+        const int* __restrict__ slot_ids,
+        const uint8_t* __restrict__ keys,
+        const uint8_t* __restrict__ values,
+        uint8_t* __restrict__ key_cache,
+        uint8_t* __restrict__ value_cache,
+        int64_t n_tokens,
+        int64_t k_stride_bytes,
+        int64_t v_stride_bytes,
+        int64_t row_bytes) {
+  const int64_t token_idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+  if (token_idx >= n_tokens) {
+    return;
+  }
+  const int64_t slot_id = slot_ids[token_idx];
+  if (slot_id < 0) {
+    return;
+  }
+  const uint4* __restrict__ k_src =
+      reinterpret_cast<const uint4*>(keys + token_idx * k_stride_bytes);
+  const uint4* __restrict__ v_src =
+      reinterpret_cast<const uint4*>(values + token_idx * v_stride_bytes);
+  uint4* __restrict__ k_dst =
+      reinterpret_cast<uint4*>(key_cache + slot_id * row_bytes);
+  uint4* __restrict__ v_dst =
+      reinterpret_cast<uint4*>(value_cache + slot_id * row_bytes);
+  const int64_t vecs_per_row = row_bytes >> 4;
+  for (int64_t vec_i = threadIdx.x; vec_i < vecs_per_row; vec_i += blockDim.x) {
+    k_dst[vec_i] = k_src[vec_i];
+    v_dst[vec_i] = v_src[vec_i];
   }
 }
 #endif
@@ -148,8 +187,10 @@ __global__ void XLLM_KERNEL_ATTR(1024) reshape_paged_cache_kernel(
     // which dim within head to write to
     const int head_offset = i % head_dim;
     const int64_t dst_idx = head_base_idx + head_idx * head_dim + head_offset;
-    key_cache[dst_idx] = convert_paged_cache_elem<SourceT, CacheT>(keys[k_src_idx]);
-    value_cache[dst_idx] = convert_paged_cache_elem<SourceT, CacheT>(values[v_src_idx]);
+    key_cache[dst_idx] =
+        convert_paged_cache_elem<SourceT, CacheT>(keys[k_src_idx]);
+    value_cache[dst_idx] =
+        convert_paged_cache_elem<SourceT, CacheT>(values[v_src_idx]);
   }
 }
 
@@ -203,11 +244,10 @@ void reshape_paged_cache(
   dim3 grid(n_tokens);
   dim3 block(std::min<int>(n, 1024));
 #if defined(USE_MUSA)
-  if (convert_to_fp8 &&
-      keys.scalar_type() == torch::kBFloat16 &&
+  if (convert_to_fp8 && keys.scalar_type() == torch::kBFloat16 &&
       key_cache.scalar_type() == torch::kFloat8_e4m3fn &&
-      key_cache.is_contiguous() && value_cache.is_contiguous() &&
-      n % 4 == 0 && k_stride % 4 == 0 && v_stride % 4 == 0 &&
+      key_cache.is_contiguous() && value_cache.is_contiguous() && n % 4 == 0 &&
+      k_stride % 4 == 0 && v_stride % 4 == 0 &&
       reinterpret_cast<uintptr_t>(keys.data_ptr<c10::BFloat16>()) %
               (sizeof(c10::BFloat16) * 4) ==
           0 &&
@@ -221,17 +261,61 @@ void reshape_paged_cache(
               4 ==
           0) {
     dim3 vec_block(std::min<int>(static_cast<int>(n / 4), 256));
-    reshape_paged_cache_bf16_to_fp8_vec4_kernel
-        <<<grid, vec_block, 0, c10::cuda::getCurrentCUDAStream()>>>(
-            slot_ids.data_ptr<int>(),
-            keys.data_ptr<c10::BFloat16>(),
-            values.data_ptr<c10::BFloat16>(),
-            key_cache.data_ptr<c10::Float8_e4m3fn>(),
-            value_cache.data_ptr<c10::Float8_e4m3fn>(),
-            k_stride,
-            v_stride,
-            n);
+    reshape_paged_cache_bf16_to_fp8_vec4_kernel<<<
+        grid,
+        vec_block,
+        0,
+        c10::cuda::getCurrentCUDAStream()>>>(
+        slot_ids.data_ptr<int>(),
+        keys.data_ptr<c10::BFloat16>(),
+        values.data_ptr<c10::BFloat16>(),
+        key_cache.data_ptr<c10::Float8_e4m3fn>(),
+        value_cache.data_ptr<c10::Float8_e4m3fn>(),
+        k_stride,
+        v_stride,
+        n);
     return;
+  }
+  if (!convert_to_fp8 && key_cache.is_contiguous() &&
+      value_cache.is_contiguous()) {
+    const int64_t elem_size = static_cast<int64_t>(keys.element_size());
+    const int64_t row_bytes = n * elem_size;
+    const int64_t k_stride_bytes = k_stride * elem_size;
+    const int64_t v_stride_bytes = v_stride * elem_size;
+    const auto k_ptr = reinterpret_cast<uintptr_t>(keys.data_ptr());
+    const auto v_ptr = reinterpret_cast<uintptr_t>(values.data_ptr());
+    const auto kc_ptr = reinterpret_cast<uintptr_t>(key_cache.data_ptr());
+    const auto vc_ptr = reinterpret_cast<uintptr_t>(value_cache.data_ptr());
+    if (row_bytes > 0 && row_bytes % 16 == 0 && k_stride_bytes % 16 == 0 &&
+        v_stride_bytes % 16 == 0 && k_ptr % 16 == 0 && v_ptr % 16 == 0 &&
+        kc_ptr % 16 == 0 && vc_ptr % 16 == 0) {
+      const int64_t vecs_per_row = row_bytes >> 4;
+      const int32_t threads_per_token =
+          static_cast<int32_t>(std::min<int64_t>(vecs_per_row, 256));
+      int32_t tokens_per_block = std::max<int32_t>(1, 256 / threads_per_token);
+      if (n_tokens < tokens_per_block) {
+        tokens_per_block = static_cast<int32_t>(n_tokens);
+      }
+      const dim3 vec_grid(static_cast<unsigned int>(
+          (n_tokens + tokens_per_block - 1) / tokens_per_block));
+      const dim3 vec_block(static_cast<unsigned int>(threads_per_token),
+                           static_cast<unsigned int>(tokens_per_block));
+      reshape_paged_cache_same_dtype_vec16_kernel<<<
+          vec_grid,
+          vec_block,
+          0,
+          c10::cuda::getCurrentCUDAStream()>>>(
+          slot_ids.data_ptr<int>(),
+          reinterpret_cast<const uint8_t*>(keys.data_ptr()),
+          reinterpret_cast<const uint8_t*>(values.data_ptr()),
+          reinterpret_cast<uint8_t*>(key_cache.data_ptr()),
+          reinterpret_cast<uint8_t*>(value_cache.data_ptr()),
+          n_tokens,
+          k_stride_bytes,
+          v_stride_bytes,
+          row_bytes);
+      return;
+    }
   }
 #endif
 #define DISPATCH_PAGED_CACHE_TYPES(TYPE, NAME, ...)                          \

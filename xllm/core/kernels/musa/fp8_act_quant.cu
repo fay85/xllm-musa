@@ -765,14 +765,16 @@ __global__ void moe_ragged_swiglu_quant_kernel(
   }
 }
 
-__global__ void swiglu_quant_kernel(const __mt_bfloat16* __restrict__ input,
-                                    __mt_fp8_e4m3* __restrict__ output_q,
-                                    float* __restrict__ output_s,
-                                    int64_t row_count,
-                                    int64_t intermediate_size,
-                                    int32_t hidden_dim_num_groups,
-                                    int32_t groups_per_block,
-                                    int64_t row_stride) {
+template <int32_t MaxGroupsPerBlock>
+__global__ void __launch_bounds__(MaxGroupsPerBlock* kThreadsPerGroup)
+    swiglu_quant_kernel(const __mt_bfloat16* __restrict__ input,
+                        __mt_fp8_e4m3* __restrict__ output_q,
+                        float* __restrict__ output_s,
+                        int64_t row_count,
+                        int64_t intermediate_size,
+                        int32_t hidden_dim_num_groups,
+                        int32_t groups_per_block,
+                        int64_t row_stride) {
   const int64_t row_idx = static_cast<int64_t>(blockIdx.y);
   if (row_idx >= row_count) {
     return;
@@ -798,14 +800,15 @@ __global__ void swiglu_quant_kernel(const __mt_bfloat16* __restrict__ input,
   gate_values.vector = *reinterpret_cast<const int4*>(input + gate_base);
   up_values.vector = *reinterpret_cast<const int4*>(input + up_base);
 
+  constexpr float kLog2e = 1.4426950408889634f;
   float values[kElemsPerThread];
   float local_absmax = 0.0f;
 #pragma unroll
   for (int32_t j = 0; j < kElemsPerThread; ++j) {
     const float gate = __bfloat162float(gate_values.values[j]);
     const float up = __bfloat162float(up_values.values[j]);
-    const __mt_bfloat16 product =
-        __float2bfloat16_rn((gate / (1.0f + expf(-gate))) * up);
+    const float silu = gate * (1.0f / (1.0f + exp2f(-gate * kLog2e)));
+    const __mt_bfloat16 product = __float2bfloat16_rn(silu * up);
     const float value = __bfloat162float(product);
     values[j] = value;
     local_absmax = fmaxf(local_absmax, fabsf(value));
@@ -1235,8 +1238,12 @@ std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
   const int64_t intermediate_size = input.size(1) / 2;
   const int32_t hidden_dim_num_groups =
       static_cast<int32_t>(intermediate_size / kGroupSize);
-  // Prefer graph tile: MTP verify is captured; eager remains correct.
-  const int32_t groups_per_tile = kDenseSwigluGraphGroupsPerBlock;
+  // Use 16-group (256-thread) blocks for large prefill batches and preserve
+  // the 36-group graph tile for small decode/MTP-verify batches.
+  const bool use_eager_tile = num_rows >= 64;
+  const int32_t groups_per_tile = use_eager_tile
+                                      ? kDenseSwigluGroupsPerBlock
+                                      : kDenseSwigluGraphGroupsPerBlock;
   const int32_t groups_per_block =
       std::min(hidden_dim_num_groups, groups_per_tile);
   const int32_t group_tiles =
@@ -1253,20 +1260,37 @@ std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  swiglu_quant_kernel<<<dim3(static_cast<unsigned int>(group_tiles),
-                             static_cast<unsigned int>(num_rows)),
-                        static_cast<unsigned int>(groups_per_block *
-                                                  kThreadsPerGroup),
-                        0,
-                        stream>>>(
-      reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__mt_fp8_e4m3*>(output_q.data_ptr<c10::Float8_e4m3fn>()),
-      output_s.data_ptr<float>(),
-      num_rows,
-      intermediate_size,
-      hidden_dim_num_groups,
-      groups_per_tile,
-      /*row_stride=*/1);
+  const dim3 grid(static_cast<unsigned int>(group_tiles),
+                  static_cast<unsigned int>(num_rows));
+  const unsigned int threads =
+      static_cast<unsigned int>(groups_per_block * kThreadsPerGroup);
+  if (use_eager_tile) {
+    swiglu_quant_kernel<kDenseSwigluGroupsPerBlock>
+        <<<grid, threads, 0, stream>>>(
+            reinterpret_cast<const __mt_bfloat16*>(
+                input.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__mt_fp8_e4m3*>(
+                output_q.data_ptr<c10::Float8_e4m3fn>()),
+            output_s.data_ptr<float>(),
+            num_rows,
+            intermediate_size,
+            hidden_dim_num_groups,
+            groups_per_tile,
+            /*row_stride=*/1);
+  } else {
+    swiglu_quant_kernel<kDenseSwigluGraphGroupsPerBlock>
+        <<<grid, threads, 0, stream>>>(
+            reinterpret_cast<const __mt_bfloat16*>(
+                input.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__mt_fp8_e4m3*>(
+                output_q.data_ptr<c10::Float8_e4m3fn>()),
+            output_s.data_ptr<float>(),
+            num_rows,
+            intermediate_size,
+            hidden_dim_num_groups,
+            groups_per_tile,
+            /*row_stride=*/1);
+  }
   C10_CUDA_CHECK(cudaGetLastError());
   return std::make_tuple(output_q, output_s);
 }
