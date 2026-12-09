@@ -16,6 +16,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -703,7 +704,10 @@ torch::Tensor get_reusable_inline_ckpt_state(int64_t num_v_heads,
           .is_capturing()) {
     return torch::empty({1, num_v_heads, head_v_dim, head_k_dim}, opts);
   }
-  static thread_local torch::Tensor scratch;
+  static thread_local std::array<torch::Tensor, 2> scratch_ring;
+  static thread_local size_t ring_idx = 0;
+  torch::Tensor& scratch = scratch_ring[ring_idx];
+  ring_idx ^= 1u;
   if (!scratch.defined() || scratch.size(0) != 1 ||
       scratch.size(1) != num_v_heads || scratch.size(2) != head_v_dim ||
       scratch.size(3) != head_k_dim || !scratch.is_contiguous() ||
@@ -848,6 +852,10 @@ std::pair<torch::Tensor, torch::Tensor> run_segmented_gdn_prefill(
       }
       torch::Tensor inline_ckpt_state;
       if (inline_ckpt_c >= 0) {
+        // Ensure any prior side-stream quantize reading the ping-pong slot has
+        // completed on the GPU before GDN prefill overwrites it (0 stall when
+        // overlapped with preceding GEMMs).
+        xllm::kernel::musa::wait_gdn_int8_checkpoint_side_stream(ssm_cache);
         inline_ckpt_state =
             get_reusable_inline_ckpt_state(mate_params.v.size(2),
                                            mate_params.v.size(3),
@@ -1215,7 +1223,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     if (pcp_context != nullptr) {
       if (musa_pcp::receives_prefix_state(*pcp_context)) {
         // Post the receive after qkvz_proj_ finishes so the persistent FP8 GEMM
-        // runs uncontested on all SMs, and overlap the transfer with ba_proj_.
+        // runs uncontested on all SMs, and overlap the transfer with ba_proj_ /
+        // fused_gdn_gating / causal_conv1d.
         musa_pcp::expect_conv_prefix(
             conv_state_len, qkv_dim, qkvz.options(), *pcp_context);
         musa_pcp::expect_prefix_cache_row(kv_cache.get_ssm_cache(),
@@ -1355,6 +1364,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   bool qk_normalized_by_conv = false;
   xllm::kernel::musa::GdnPrefillQkv split_prefill_qkv;
   torch::Tensor pre_conv_rows;
+  torch::Tensor g;
+  torch::Tensor beta;
   if (!use_spec_verify && is_any_prefill) {
     torch::Tensor conv_input =
         use_packed_multiseq_prefill
@@ -1377,6 +1388,21 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     CHECK_EQ(has_initial_state.scalar_type(), torch::kBool);
     CHECK(has_initial_state.device() == mixed_qkv.device())
         << "has_initial_states must be on the same device as mixed_qkv";
+    if (!use_mate_mtp) {
+      // a/b are already ready from ba_proj; run gating before waiting on the
+      // CP2 conv_3 receive so Rank 1 fills the ~35us MCCL wait gap for free.
+      xllm::kernel::FusedGdnGatingParams gdn_params;
+      gdn_params.A_log = A_log_;
+      gdn_params.a = a.contiguous().view({-1, a.size(-1)});
+      gdn_params.b = b.contiguous().view({-1, b.size(-1)});
+      gdn_params.dt_bias = dt_bias_;
+      gdn_params.beta = 1.0f;
+      gdn_params.threshold = 20.0f;
+      std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
+      g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
+      beta =
+          beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
+    }
     std::optional<torch::Tensor> conv_prefix = std::nullopt;
     if (pcp_context != nullptr) {
       if (musa_pcp::receives_prefix_state(*pcp_context)) {
@@ -1498,8 +1524,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     }
   }
   const bool fla_ssm_state_layout = use_fla_ssm_state_layout();
-  torch::Tensor g;
-  torch::Tensor beta;
   // Compute gated delta net decay and beta terms. The Mate MTP kernel derives
   // both from A_log, a, dt_bias and b itself.
   const bool needs_explicit_gating =
@@ -1516,16 +1540,19 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     g = -A_log_exp * softplus_out;
     g = g.to(a.dtype()).contiguous();
   } else if (is_any_prefill && !use_mate_mtp) {
-    xllm::kernel::FusedGdnGatingParams gdn_params;
-    gdn_params.A_log = A_log_;
-    gdn_params.a = a.contiguous().view({-1, a.size(-1)});
-    gdn_params.b = b.contiguous().view({-1, b.size(-1)});
-    gdn_params.dt_bias = dt_bias_;
-    gdn_params.beta = 1.0f;
-    gdn_params.threshold = 20.0f;
-    std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
-    g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
-    beta = beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
+    if (!g.defined()) {
+      xllm::kernel::FusedGdnGatingParams gdn_params;
+      gdn_params.A_log = A_log_;
+      gdn_params.a = a.contiguous().view({-1, a.size(-1)});
+      gdn_params.b = b.contiguous().view({-1, b.size(-1)});
+      gdn_params.dt_bias = dt_bias_;
+      gdn_params.beta = 1.0f;
+      gdn_params.threshold = 20.0f;
+      std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
+      g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
+      beta =
+          beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
+    }
   } else if (!use_mate_mtp && !use_flat_mixed_qkv_decode) {
     xllm::kernel::FusedGdnGatingParams gdn_params;
     gdn_params.A_log = A_log_;

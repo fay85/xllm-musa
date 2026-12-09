@@ -105,6 +105,8 @@ void store_gdn_int8_checkpoint_from_tensors(
     const torch::Tensor& layer_conv_state,
     int32_t ckpt_logical_id);
 
+void wait_gdn_int8_checkpoint_side_stream(const torch::Tensor& layer_ssm_cache);
+
 torch::Tensor allocate_gdn_int8_checkpoint_packet(
     const std::vector<::xllm::KVCache>& kv_caches);
 
