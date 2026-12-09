@@ -101,8 +101,9 @@ target_link_libraries(example_test
 
 ## Test Design
 
-- Test behavior through public or stable internal interfaces used by nearby tests.
-- Cover the regression or edge case that motivated the test.
+- Follow [Test Scope](../../../../AGENTS.md#test-scope): reuse existing test files and `cc_test` targets by default, and stay within the routine budget unless distinct failure modes cannot be consolidated.
+- Test behavior through public or stable internal interfaces used by nearby tests; do not mirror implementation logic or assert internal mock call ordering.
+- Consolidate related success/edge/error checks into a compact focused case (or a small table with `SCOPED_TRACE` / `self.subTest`) instead of creating one `TEST`/`def test_` per branch or a Cartesian-product parameter sweep.
 - For parser and pure logic tests, keep inputs small and assert exact outputs/errors.
 - For tensor/device tests, keep tensor shapes small, check dtype/device expectations, and compare against a simple reference implementation.
 - For forked-process or device-init-sensitive tests, follow nearby standalone target patterns and leave a short CMake comment explaining why the target is isolated.
@@ -115,6 +116,7 @@ Before finishing:
 rg --files tests/<area>
 rg "old_file_name|old_target_name" tests xllm CMakeLists.txt
 git diff --check -- tests/<area>
+python3 .agents/skills/code-review/scripts/check_test_budget.py
 ```
 
 Run the narrowest feasible validation:

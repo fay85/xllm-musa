@@ -256,8 +256,11 @@ up the change.
    the computation needs a stable graph node, FakeTensor propagation, or
    mutation tracking. FakeTensor contracts for C++ operators go in the
    platform's `_custom_op.py`.
-4. Add launcher-level numerical tests and graph/FakeTensor tests for that
-   platform. Do not add peer stubs solely to keep export lists aligned.
+4. Add compact launcher-level numerical and graph/FakeTensor checks for that
+   platform following [AGENTS.md#test-scope](../../AGENTS.md#test-scope)
+   (reuse existing test files and representative shapes/dtypes; avoid exhaustive
+   parameter matrices or mock-only wiring tests). Do not add peer stubs solely
+   to keep export lists aligned.
 5. Update `model_platform_support.py` when the operator changes the supported
    model set.
 6. Verify that dependencies still flow from models through layers to kernels,

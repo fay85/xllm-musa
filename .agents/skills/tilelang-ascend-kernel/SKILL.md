@@ -71,7 +71,7 @@ Rules for semantic-preserving lowering:
 
 - Preserve Triton control-flow, masking, and parameter semantics. Do not substitute a numerically similar formula unless the runtime-visible behavior is unchanged for the supported input domain.
 - Keep the kernel ABI aligned with the lowering. Every runtime parameter must either participate in the TileLang implementation or be removed from the interface.
-- Add targeted tests for branch, mask, and boundary behavior. Do not rely only on random inputs if some paths are hit only under specific values.
+- Follow [Test Scope](../../../AGENTS.md#test-scope): add compact, targeted checks for distinct branch, mask, and boundary paths (consolidated into representative cases rather than exhaustive shape/parameter sweeps). Do not rely only on random inputs if a critical path requires specific values.
 - Choose the correct `VSEL_*` mode based on the source operands. `VSEL_CMPMASK_SPR` is the natural match for a mask produced by `T.tile.compare`; `VSEL_TENSOR_SCALAR_MODE` and `VSEL_TENSOR_TENSOR_MODE` are for explicit tensor/scalar or tensor/tensor selection modes.
 
 ## New kernel

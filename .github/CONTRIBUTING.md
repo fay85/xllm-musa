@@ -41,4 +41,4 @@ For developers who want to contribute to our code, here is the guidance:
 ## 4. Test
 
 After the PR is submitted, we will format and test the code.
-Our tests are still far from perfect, so you are welcomed to add tests to our project!
+When adding or updating tests, follow [AGENTS.md#test-scope](../AGENTS.md#test-scope): reuse existing test files/targets and keep new cases focused on uncovered changed behavior.

@@ -42,7 +42,9 @@ Thank you for contributing to xLLM. Before requesting review, please make sure t
 
 ### Build and Test Coverage
 
-- [ ] Tests have been added or updated as needed.
+- [ ] Tests follow `AGENTS.md#test-scope` (reused existing test files/targets and stayed within the routine budget, or justified distinct failure modes below).
+
+<!-- If this PR exceeds the routine budget in AGENTS.md#test-scope, list each distinct failure mode that cannot be consolidated. -->
 - [ ] CUDA: `python setup.py build test` has passed on a CUDA machine.
 - [ ] NPU: `python setup.py build test` has passed on an NPU machine.
 - [ ] MLU: `python setup.py build test` has passed on an MLU machine.
