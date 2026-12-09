@@ -329,7 +329,7 @@ class DeepseekV41Decoder final {
           util::get_bool_env("XLLM_DSV41_PREFILL_IPC_SMALL_COLL", false);
       // Wave 8H: Configurable query_allgather IPC cap (default 512KB; up to 2MB on 16MB IPC buffer!)
       static const int64_t w8_qag_ipc_max_bytes =
-          util::get_int_env("XLLM_DSV41_W8_QAG_IPC_MAX_BYTES", 524288);
+          util::get_int_env("XLLM_DSV41_W8_QAG_IPC_MAX_BYTES", 0);
       if (ipc_tiny_prefill && static_cast<int64_t>(lc.nbytes()) <= w8_qag_ipc_max_bytes) {
         if (auto cag = musa_allgather_custom(prefill_query_group_, lc)) {
           attn_output = cag->reshape({normalized.size(0), normalized.size(1)});

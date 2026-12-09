@@ -239,8 +239,9 @@ template <int ngpus>
 DINLINE void barrier_at_start(const RankSignals& sg,
                               Signal* self_sg,
                               int rank) {
-  uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
+  uint32_t flag = 0u;
   if (threadIdx.x < ngpus) {
+    flag = ld_flag_volatile(&self_sg->_flag[blockIdx.x]) + 1u;
     auto peer_counter_ptr = (flag & 1u)
         ? &sg.signals[threadIdx.x]->start[blockIdx.x][rank]
         : &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
@@ -251,7 +252,8 @@ DINLINE void barrier_at_start(const RankSignals& sg,
     while (ld_flag_volatile(self_counter_ptr) != flag);
   }
   __syncthreads();
-  if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+  if (threadIdx.x == 0) st_flag_volatile(&self_sg->_flag[blockIdx.x], flag);
+  __syncthreads();
 }
 
 // Wave 5D-2: Hoist flushInv_byp() OUT of spin loop!
@@ -296,10 +298,8 @@ DINLINE void barrier_at_start_release(const RankSignals& sg,
                                       Signal* self_sg,
                                       int rank) {
 #if 1  // USE_MUSA
-  if constexpr (FlushMode == 3) {
+  if constexpr (FlushMode == 3 || FlushMode == 5) {
     __threadfence_system();
-  } else if constexpr (FlushMode == 5) {
-    __threadfence();
   }
 #endif
   __syncthreads();
@@ -311,8 +311,9 @@ DINLINE void barrier_at_start_release(const RankSignals& sg,
     __syncthreads();
   }
 #endif
-  uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
+  uint32_t flag = 0u;
   if (threadIdx.x < ngpus) {
+    flag = ld_flag_volatile(&self_sg->_flag[blockIdx.x]) + 1u;
     auto peer_counter_ptr = (flag & 1u)
         ? &sg.signals[threadIdx.x]->start[blockIdx.x][rank]
         : &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
@@ -327,15 +328,15 @@ DINLINE void barrier_at_start_release(const RankSignals& sg,
   if constexpr (FlushMode == 2) {
     if (threadIdx.x == 0) {
       flushInv_byp();
-      self_sg->_flag[blockIdx.x] = flag;
+      st_flag_volatile(&self_sg->_flag[blockIdx.x], flag);
     }
-    __syncthreads();
   } else {
-    if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+    if (threadIdx.x == 0) st_flag_volatile(&self_sg->_flag[blockIdx.x], flag);
   }
 #else
-  if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+  if (threadIdx.x == 0) st_flag_volatile(&self_sg->_flag[blockIdx.x], flag);
 #endif
+  __syncthreads();
 }
 
 // Wave 5W-2: Single-Leader Grid Barrier (60x fewer P2P flags & 1 flushInv_byp instead of 60!)
@@ -346,7 +347,7 @@ DINLINE void barrier_at_start_leader_release(const RankSignals& sg,
                                              Signal* self_sg,
                                              int rank) {
 #if 1  // USE_MUSA
-  if constexpr (FlushMode == 3) {
+  if constexpr (FlushMode == 3 || FlushMode == 5) {
     __threadfence_system();
   } else {
     __threadfence();
@@ -392,7 +393,7 @@ DINLINE void barrier_at_start_leader_release(const RankSignals& sg,
         flushInv_byp();
       }
 #endif
-      self_sg->_flag[126] = gen;
+      st_flag_volatile(&self_sg->_flag[126], gen);
       __threadfence();
       st_flag_volatile(&self_sg->end[125][0], gen);
     }
@@ -407,8 +408,9 @@ DINLINE void barrier_at_start_leader_release(const RankSignals& sg,
 template <int ngpus, bool final_sync = false>
 DINLINE void barrier_at_end(const RankSignals& sg, Signal* self_sg, int rank) {
   __syncthreads();
-  uint32_t flag = self_sg->_flag[blockIdx.x] + 1;
+  uint32_t flag = 0u;
   if (threadIdx.x < ngpus) {
+    flag = ld_flag_volatile(&self_sg->_flag[blockIdx.x]) + 1u;
     auto peer_counter_ptr = (flag & 1u)
         ? &sg.signals[threadIdx.x]->start[blockIdx.x][rank]
         : &sg.signals[threadIdx.x]->end[blockIdx.x][rank];
@@ -425,10 +427,11 @@ DINLINE void barrier_at_end(const RankSignals& sg, Signal* self_sg, int rank) {
       while (ld_flag_volatile(self_counter_ptr) != flag);
     }
   }
-  if constexpr (!final_sync) __syncthreads();
+  __syncthreads();
 
   // use one thread to update flag
-  if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+  if (threadIdx.x == 0) st_flag_volatile(&self_sg->_flag[blockIdx.x], flag);
+  __syncthreads();
 }
 
 #else

@@ -617,9 +617,9 @@ class DeepseekV41Attention final {
     {
       const DeepseekV41ProfileRange ag_range("V41/Attention/tp8_sp_qa_kv_ag");
       static const bool w9_pf_ipc =
-          util::get_bool_env("XLLM_DSV41_W9_PREFILL_IPC_ATTN", true);
+          util::get_bool_env("XLLM_DSV41_W9_PREFILL_IPC_ATTN", false);
       static const bool w9x_fuse_qakv_ag =
-          util::get_bool_env("XLLM_DSV41_W9X_FUSE_PF_QAKV_AG", true);
+          util::get_bool_env("XLLM_DSV41_W9X_FUSE_PF_QAKV_AG", false);
       torch::Tensor qr_c = qr_local.contiguous();
       torch::Tensor kv_c = kv_local.contiguous();
       if (w9_pf_ipc && w9x_fuse_qakv_ag &&
@@ -743,7 +743,7 @@ class DeepseekV41Attention final {
         }
         torch::Tensor lt_c = local_topk.contiguous();
         static const bool w8k_pf_topk_ipc =
-            util::get_bool_env("XLLM_DSV41_W8K_PF_TOPK_IPC_AG", true);
+            util::get_bool_env("XLLM_DSV41_W8K_PF_TOPK_IPC_AG", false);
         static const int64_t w8k_pf_topk_ipc_max =
             util::get_int_env("XLLM_DSV41_W8K_PF_TOPK_IPC_MAX_BYTES", 2097152);
         static const bool w9x_pf_topk_u16 =
@@ -834,9 +834,9 @@ class DeepseekV41Attention final {
     // 5) ReduceScatter partial [T, 5120] -> local [T/8, 5120].
     const DeepseekV41ProfileRange rs_range("V41/Attention/tp8_out_rs");
     static const bool w9_pf_ipc_rs =
-        util::get_bool_env("XLLM_DSV41_W9_PREFILL_IPC_ATTN", true);
+        util::get_bool_env("XLLM_DSV41_W9_PREFILL_IPC_ATTN", false);
     static const int64_t w9_pf_rs_max =
-        util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_RS_MAX_BYTES", 8388608);
+        util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_RS_MAX_BYTES", 0);
     torch::Tensor po_c = partial_out.contiguous();
     if (w9_pf_ipc_rs && static_cast<int64_t>(po_c.nbytes()) <= w9_pf_rs_max) {
       if (auto crs = musa_reduce_scatter_custom(tp_group, po_c)) {
@@ -4419,7 +4419,7 @@ class DeepseekV41Attention final {
     CHECK_EQ(local.sizes(), torch::IntArrayRef({rank_rows, channels}));
     const DeepseekV41ProfileRange gather("V41/Attention/context_kv_allgather");
     static const bool w9_pf_ipc_ckv =
-        util::get_bool_env("XLLM_DSV41_W9_PREFILL_IPC_ATTN", true);
+        util::get_bool_env("XLLM_DSV41_W9_PREFILL_IPC_ATTN", false);
     torch::Tensor lc_ckv = local.contiguous();
     if (w9_pf_ipc_ckv && static_cast<int64_t>(lc_ckv.nbytes()) <= 1572864) {
       if (auto cag = musa_allgather_custom(&group, lc_ckv)) {
@@ -4527,8 +4527,8 @@ class DeepseekV41Attention final {
         const DeepseekV41ProfileRange gather(
             "V41/Attention/compressor_compressed_allgather");
         static const bool w6p_comp_ipc =
-            util::get_bool_env("XLLM_DSV41_W9X_COMP_IPC_AG", true) ||
-            util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", true);
+            util::get_bool_env("XLLM_DSV41_W9X_COMP_IPC_AG", false) ||
+            util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
         torch::Tensor li_c = local_idx.contiguous();
         torch::Tensor lf_c = local_fp4.contiguous();
         if (w6p_comp_ipc && static_cast<int64_t>(li_c.nbytes()) <= 2097152) {
@@ -4576,8 +4576,8 @@ class DeepseekV41Attention final {
       const DeepseekV41ProfileRange gather(
           "V41/Attention/compressor_projection_allgather");
       static const bool w6p_comp_ipc =
-          util::get_bool_env("XLLM_DSV41_W9X_COMP_IPC_AG", true) ||
-          util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", true);
+          util::get_bool_env("XLLM_DSV41_W9X_COMP_IPC_AG", false) ||
+          util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
       torch::Tensor loc_c = local.contiguous();
       if (w6p_comp_ipc && static_cast<int64_t>(loc_c.nbytes()) <= 2097152) {
         if (auto cag = musa_allgather_custom(&group, loc_c)) {

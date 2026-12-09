@@ -1019,10 +1019,8 @@ __global__ void __launch_bounds__(256, 1)
     }
   }
 #if 1  // USE_MUSA
-  if constexpr (FlushMode == 3) {
+  if constexpr (FlushMode == 3 || FlushMode == 5) {
     __threadfence_system();
-  } else if constexpr (FlushMode == 5) {
-    __threadfence();
   }
 #endif
   __syncthreads();
@@ -1035,7 +1033,7 @@ __global__ void __launch_bounds__(256, 1)
   __shared__ uint32_t s_flag;
   const int b = static_cast<int>(blockIdx.x);
   if (threadIdx.x == 0) {
-    const uint32_t fl = self_f[128 + b] + 1u;
+    const uint32_t fl = ld_flag_volatile(&self_f[128 + b]) + 1u;
     s_flag = fl;
     st_flag_volatile(&peer_f[b], fl);
     while (ld_flag_volatile(&self_f[b]) != fl) {}
@@ -1074,8 +1072,9 @@ __global__ void __launch_bounds__(256, 1)
     const uint32_t fl = s_flag;
     st_flag_volatile(&peer_f[64 + b], fl);
     while (ld_flag_volatile(&self_f[64 + b]) != fl) {}
-    self_f[128 + b] = fl;
+    st_flag_volatile(&self_f[128 + b], fl);
   }
+  __syncthreads();
 }
 
 // Wave 5G-2B: Fused 1-Barrier Custom AllGather + TP Argmax Pack for Draft Markov!
@@ -4917,8 +4916,9 @@ __device__ __forceinline__ void w9g_barrier_f1(
     const RankSignals& sg, Signal* self_sg, int rank) {
   __threadfence_system();
   __syncthreads();
-  const uint32_t flag = self_sg->_flag[blockIdx.x] + 1u;
+  uint32_t flag = 0u;
   if (threadIdx.x < 8) {
+    flag = ld_flag_volatile(&self_sg->_flag[blockIdx.x]) + 1u;
     const int peer = (rank + static_cast<int>(threadIdx.x)) & 7;
     uint32_t* peer_ptr = (flag & 1u) ? &sg.signals[peer]->start[blockIdx.x][rank]
                                      : &sg.signals[peer]->end[blockIdx.x][rank];
@@ -4928,7 +4928,8 @@ __device__ __forceinline__ void w9g_barrier_f1(
     while (ld_flag_volatile(self_ptr) != flag) {}
   }
   __syncthreads();
-  if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
+  if (threadIdx.x == 0) st_flag_volatile(&self_sg->_flag[blockIdx.x], flag);
+  __syncthreads();
 }
 
 template <int BlockThreads>
@@ -8474,7 +8475,8 @@ class CustomAllreduce {
     static const int flush_mode = []() {
       const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_FLUSH_MODE");
       int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 2;
-      return (v >= 0 && v <= 5) ? v : 2;
+      if (v == 5) v = 3;  // Upgrade unsafe device-only fence (5) to system fence (3)
+      return (v >= 0 && v <= 4) ? v : 2;
     }();
     return flush_mode;
   }
@@ -8493,9 +8495,9 @@ class CustomAllreduce {
     switch (fm) {
       case 0: fn(std::integral_constant<int, 0>{}); break;
       case 1: fn(std::integral_constant<int, 1>{}); break;
-      case 3: fn(std::integral_constant<int, 3>{}); break;
+      case 3:
+      case 5: fn(std::integral_constant<int, 3>{}); break;
       case 4: fn(std::integral_constant<int, 4>{}); break;
-      case 5: fn(std::integral_constant<int, 5>{}); break;
       default: fn(std::integral_constant<int, 2>{}); break;
     }
   }
@@ -9222,7 +9224,7 @@ class CustomAllreduce {
         const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_FLUSH_MODE");
         if (e && e[0]) return std::atoi(e);
         const char* e2 = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e2 && e2[0]) ? std::atoi(e2) : 5;
+        return (e2 && e2[0]) ? std::atoi(e2) : 3;
       }();
       static const int w7e_blocks_env = []() {
         const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_BLOCKS");
@@ -9270,7 +9272,7 @@ class CustomAllreduce {
         static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= (slot_stride_bytes >> 1)) {
       static const int w7d_fm = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e && e[0]) ? std::atoi(e) : 5;
+        return (e && e[0]) ? std::atoi(e) : 3;
       }();
       static const int w7d_blocks_env = []() {
         const char* e = std::getenv("XLLM_DSV41_W7D_60BLK_BLOCKS");
@@ -9315,7 +9317,7 @@ class CustomAllreduce {
     if (w7a_1bpr_mode > 0 && world_size_ == 8 && M >= w7a_1bpr_min_m && M <= 120 && hidden == 5120) {
       static const int w7a_fm = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e && e[0]) ? std::atoi(e) : 5;
+        return (e && e[0]) ? std::atoi(e) : 3;
       }();
       const size_t need_bytes = static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2;
       const int do_norm_i = do_norm ? 1 : 0;
@@ -9349,7 +9351,7 @@ class CustomAllreduce {
         slot_stride_bytes >= 1048576) {
       static const int w6q_fm = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e && e[0]) ? std::atoi(e) : 5;
+        return (e && e[0]) ? std::atoi(e) : 3;
       }();
       uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
       dispatch_flush_mode(w6q_fm, [&](auto fm_tag) {
@@ -9398,7 +9400,7 @@ class CustomAllreduce {
       else if (w6g_fm == 1) launch_2s(std::integral_constant<int, 1>{});
       else if (w6g_fm == 3) launch_2s(std::integral_constant<int, 3>{});
       else if (w6g_fm == 4) launch_2s(std::integral_constant<int, 4>{});
-      else if (w6g_fm == 5) launch_2s(std::integral_constant<int, 5>{});
+      else if (w6g_fm == 5) launch_2s(std::integral_constant<int, 3>{});
       else launch_2s(std::integral_constant<int, 2>{});
       if (do_norm) {
         w5p_mhc_rmsnorm_finish_inplace_kernel<<<sblocks, 64, 0, stream>>>(
@@ -9518,7 +9520,7 @@ class CustomAllreduce {
         else if (w6h_fm == 1) launch_v2(std::integral_constant<int, 1>{});
         else if (w6h_fm == 3) launch_v2(std::integral_constant<int, 3>{});
         else if (w6h_fm == 4) launch_v2(std::integral_constant<int, 4>{});
-        else if (w6h_fm == 5) launch_v2(std::integral_constant<int, 5>{});
+        else if (w6h_fm == 5) launch_v2(std::integral_constant<int, 3>{});
         else launch_v2(std::integral_constant<int, 2>{});
         return;
       }
@@ -9561,7 +9563,7 @@ class CustomAllreduce {
               else if (w5w_s_fm == 1) launch_s8(std::integral_constant<int, 1>{}, lb_tag);
               else if (w5w_s_fm == 3) launch_s8(std::integral_constant<int, 3>{}, lb_tag);
               else if (w5w_s_fm == 4) launch_s8(std::integral_constant<int, 4>{}, lb_tag);
-              else if (w5w_s_fm == 5) launch_s8(std::integral_constant<int, 5>{}, lb_tag);
+              else if (w5w_s_fm == 5) launch_s8(std::integral_constant<int, 3>{}, lb_tag);
               else launch_s8(std::integral_constant<int, 2>{}, lb_tag);
             };
             if (w5w_s_lb && sblocks <= mp_count_) disp_s8(std::true_type{});
@@ -9625,7 +9627,7 @@ class CustomAllreduce {
           else if (w5v_fm == 1) launch_split8(std::integral_constant<int, 1>{});
           else if (w5v_fm == 3) launch_split8(std::integral_constant<int, 3>{});
           else if (w5v_fm == 4) launch_split8(std::integral_constant<int, 4>{});
-          else if (w5v_fm == 5) launch_split8(std::integral_constant<int, 5>{});
+          else if (w5v_fm == 5) launch_split8(std::integral_constant<int, 3>{});
           else launch_split8(std::integral_constant<int, 2>{});
           break;
         default:
@@ -9671,7 +9673,7 @@ class CustomAllreduce {
         else if (w5w_pn_fm == 1) launch_pn8(std::integral_constant<int, 1>{});
         else if (w5w_pn_fm == 3) launch_pn8(std::integral_constant<int, 3>{});
         else if (w5w_pn_fm == 4) launch_pn8(std::integral_constant<int, 4>{});
-        else if (w5w_pn_fm == 5) launch_pn8(std::integral_constant<int, 5>{});
+        else if (w5w_pn_fm == 5) launch_pn8(std::integral_constant<int, 3>{});
         else launch_pn8(std::integral_constant<int, 2>{});
         break;
       }
@@ -9739,7 +9741,7 @@ class CustomAllreduce {
         else if (w5w_rs_fm == 1) launch_rs8(std::integral_constant<int, 1>{});
         else if (w5w_rs_fm == 3) launch_rs8(std::integral_constant<int, 3>{});
         else if (w5w_rs_fm == 4) launch_rs8(std::integral_constant<int, 4>{});
-        else if (w5w_rs_fm == 5) launch_rs8(std::integral_constant<int, 5>{});
+        else if (w5w_rs_fm == 5) launch_rs8(std::integral_constant<int, 3>{});
         else launch_rs8(std::integral_constant<int, 2>{});
         break;
       }
@@ -9784,7 +9786,7 @@ class CustomAllreduce {
     else if (fm == 1) launch(std::integral_constant<int, 1>{});
     else if (fm == 3) launch(std::integral_constant<int, 3>{});
     else if (fm == 4) launch(std::integral_constant<int, 4>{});
-    else if (fm == 5) launch(std::integral_constant<int, 5>{});
+    else if (fm == 5) launch(std::integral_constant<int, 3>{});
     else launch(std::integral_constant<int, 2>{});
   }
 
@@ -10083,7 +10085,7 @@ class CustomAllreduce {
         const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_FLUSH_MODE");
         if (e && e[0]) return std::atoi(e);
         const char* e2 = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e2 && e2[0]) ? std::atoi(e2) : 5;
+        return (e2 && e2[0]) ? std::atoi(e2) : 3;
       }();
       static const int w7e_blocks_env = []() {
         const char* e = std::getenv("XLLM_DSV41_W7E_SUB4_BLOCKS");
@@ -10133,7 +10135,7 @@ class CustomAllreduce {
         static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2 <= (slot_stride_bytes >> 1)) {
       static const int w7d_fm = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e && e[0]) ? std::atoi(e) : 5;
+        return (e && e[0]) ? std::atoi(e) : 3;
       }();
       static const int w7d_blocks_env = []() {
         const char* e = std::getenv("XLLM_DSV41_W7D_60BLK_BLOCKS");
@@ -10179,7 +10181,7 @@ class CustomAllreduce {
     if (w7a_w4_1bpr_mode > 0 && world_size_ == 8 && M >= w7a_w4_1bpr_min_m && M <= 120 && hidden == 5120) {
       static const int w7a_fm = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e && e[0]) ? std::atoi(e) : 5;
+        return (e && e[0]) ? std::atoi(e) : 3;
       }();
       const size_t need_bytes = static_cast<size_t>(M) * static_cast<size_t>(hidden) * 2;
       const int do_norm_i = do_norm ? 1 : 0;
@@ -10215,7 +10217,7 @@ class CustomAllreduce {
         slot_stride_bytes >= 1048576) {
       static const int w6q_fm = []() {
         const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-        return (e && e[0]) ? std::atoi(e) : 5;
+        return (e && e[0]) ? std::atoi(e) : 3;
       }();
       uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(mhc_psq_);
       dispatch_flush_mode(w6q_fm, [&](auto fm_tag) {
@@ -10267,7 +10269,7 @@ class CustomAllreduce {
       else if (w6g_w4_fm == 1) launch_w4_2s(std::integral_constant<int, 1>{});
       else if (w6g_w4_fm == 3) launch_w4_2s(std::integral_constant<int, 3>{});
       else if (w6g_w4_fm == 4) launch_w4_2s(std::integral_constant<int, 4>{});
-      else if (w6g_w4_fm == 5) launch_w4_2s(std::integral_constant<int, 5>{});
+      else if (w6g_w4_fm == 5) launch_w4_2s(std::integral_constant<int, 3>{});
       else launch_w4_2s(std::integral_constant<int, 2>{});
       if (do_norm) {
         w5p_mhc_rmsnorm_finish_inplace_kernel<<<sblocks, 64, 0, stream>>>(
@@ -10399,7 +10401,7 @@ class CustomAllreduce {
         else if (w6h_w4_fm == 1) launch_w4v2(std::integral_constant<int, 1>{});
         else if (w6h_w4_fm == 3) launch_w4v2(std::integral_constant<int, 3>{});
         else if (w6h_w4_fm == 4) launch_w4v2(std::integral_constant<int, 4>{});
-        else if (w6h_w4_fm == 5) launch_w4v2(std::integral_constant<int, 5>{});
+        else if (w6h_w4_fm == 5) launch_w4v2(std::integral_constant<int, 3>{});
         else launch_w4v2(std::integral_constant<int, 2>{});
         return;
       }
@@ -10446,7 +10448,7 @@ class CustomAllreduce {
           else if (w5x_w4_fm == 1) launch_w4s(std::integral_constant<int, 1>{});
           else if (w5x_w4_fm == 3) launch_w4s(std::integral_constant<int, 3>{});
           else if (w5x_w4_fm == 4) launch_w4s(std::integral_constant<int, 4>{});
-          else if (w5x_w4_fm == 5) launch_w4s(std::integral_constant<int, 5>{});
+          else if (w5x_w4_fm == 5) launch_w4s(std::integral_constant<int, 3>{});
           else launch_w4s(std::integral_constant<int, 2>{});
           break;
         }
@@ -10494,7 +10496,7 @@ class CustomAllreduce {
         else if (w5x_w4b_fm == 1) launch_w4b(std::integral_constant<int, 1>{});
         else if (w5x_w4b_fm == 3) launch_w4b(std::integral_constant<int, 3>{});
         else if (w5x_w4b_fm == 4) launch_w4b(std::integral_constant<int, 4>{});
-        else if (w5x_w4b_fm == 5) launch_w4b(std::integral_constant<int, 5>{});
+        else if (w5x_w4b_fm == 5) launch_w4b(std::integral_constant<int, 3>{});
         else launch_w4b(std::integral_constant<int, 2>{});
         break;
       }

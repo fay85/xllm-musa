@@ -1158,7 +1158,7 @@ class DeepseekV41Moe final {
     torch::Tensor weights;
     torch::Tensor indices;
     static const bool w6p_ipc_ag =
-        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", true);
+        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
     static const int64_t w6p_ipc_ag_max =
         util::get_int_env("XLLM_DSV41_W6P_IPC_PREFILL_AG_MAX_BYTES", 2097152);
     if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
@@ -1208,7 +1208,7 @@ class DeepseekV41Moe final {
       {
         const DeepseekV41ProfileRange grange("V41/MoE/gate_rows_allgather");
         static const bool w6j_gate_ipc =
-            util::get_bool_env("XLLM_DSV41_W6J_PREFILL_GATE_IPC_AG", true);
+            util::get_bool_env("XLLM_DSV41_W6J_PREFILL_GATE_IPC_AG", false);
         torch::Tensor pg_c = packed_gate.contiguous();
         torch::Tensor all;
         if (w6j_gate_ipc && static_cast<int64_t>(pg_c.nbytes()) <= 262144) {
@@ -1674,7 +1674,7 @@ class DeepseekV41Moe final {
         torch::Tensor rsc = rs_in.contiguous();
         // W6S-5: Configurable prefill IPC RS cap (default 2MB; up to 8MB with 16MB IPC buffer -> covers toks<=780!)
         static const int64_t prefill_ipc_rs_max_bytes =
-            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_MOE_RS_MAX_BYTES", 2 * 1024 * 1024);
+            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_MOE_RS_MAX_BYTES", 0);
         if (ipc_tiny_prefill && static_cast<int64_t>(rsc.nbytes()) <= prefill_ipc_rs_max_bytes) {
           if (auto crs = musa_reduce_scatter_custom(ep_group_, rsc)) {
             reduced_bf16 = std::move(*crs);
