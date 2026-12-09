@@ -1,5 +1,7 @@
 # DeepSeek-V4.1-Flash VLM（Wave 9P4+）：NUMA 绑核、工作区复用与 SWA 抗扫描缓存优化及消融报告
 
+> **28-Core（56-MP）/ MUSA 4.3.10 驱动与 `step_prefill` 死锁根治更新**：完整 Wave 10 28-Core 实测性能、死锁/低显存双加固方案与复现指南见 [`DSV41_VLM_WAVE10_MUSA4310_28CORE_20261209.md`](DSV41_VLM_WAVE10_MUSA4310_28CORE_20261209.md)。
+
 本文档记录在 `perf/dsv41-vlm-wave9-checkpoint-20261207` 分支上验证并合入的 4 项单机 8 卡通用性能优化（均严格 100% 确定性无损、带独立环境变量开关），包含实现原理、安全边界、单变量消融数据及同分支同二进制端到端实测结果。
 
 ---
