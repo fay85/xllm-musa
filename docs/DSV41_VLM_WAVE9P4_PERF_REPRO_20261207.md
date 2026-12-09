@@ -177,7 +177,8 @@ Wave 9P4 所需的全部外部 MP31 自定义算子（预编 `.so`/`.mubin`、�
 | `W4A8_W9P_DIR` | `custom_kernels/prebuilt/w4a8_wave9p` | 8 个 `.so`（`w9p_gu_swiglu_{16x128_s5,16x128_s6,16x256_s3,16x256_sB4A2,32x256_s3}.so`、`w9p_dn_vec_{16x128_s5,16x256_sB4A2,32x256_s3}.so`）；源码在 `src/w4a8_wave9p/`，生成与单测脚本在 `generators/{build,bench}_w9p_w4a8.py` |
 | `W4A8_W8_DIR` | `custom_kernels/prebuilt/w4a8_wave8` | 2 个 `.so`（`w4a8_16x128_s5_lookup.so`、`w4a8_16x256_s3_lookup.so`）；源码在 `src/w4a8_wave8/`，生成脚本在 `generators/gen_wave8_{tiles,s45,sB4}.py` |
 | `IDX_SQMMA_DIR` | `custom_kernels/prebuilt/idx_sqmma_wave8k` | 2 个 `.so`（`bf16_paged_mqa_n1_ws4_fast.so`、`bf16_paged_mqa_n2_ws4_fast.so`）；源码在 `src/idx_sqmma_wave8k/{mp31_bf16_paged_mqa_logits.hpp,bf16_paged_mqa_n{1,2}_ws4_fast.mu}` |
-| `DENSE_PREQUANT_DIR` | `custom_kernels/prebuilt/dense_prequant_fused` | 5 个 shape-generic FP8 block-32 Triton MUBIN（`{split4,reduce4,split16,reduce16,quant128}.mubin`）+ `manifest.json` / `export_summary.json` |
+| `DENSE_PREQUANT_DIR` | `custom_kernels/prebuilt/dense_prequant_fused` | 5 个 shape-generic FP8 block-32 Triton MUBIN（`{split4,reduce4,split16,reduce16,quant128}.mubin`）+ `manifest.json`；导出与校验源码在 `generators/{export_dense_prequant_fused,verify_fused_mubin}.py` |
+| `V41_ASSETS_DIR` | `custom_kernels/prebuilt/v41_assets` | 紧凑 SGLang/MATE 预编算子包（~4.8 MB）：`sparse_h{8,64}_028/*.so`（补丁源码在 `src/sparse_mla_028/`）、`indexer_mate/*.so`、`indexer_aot/*.mubin`、`mhc/*.so`、`engram_{gather,hash}_aot/*.mubin`、`prefill_ragged_s4fp8/`、`libdeepseek_v41_w4a8_{static,group128}.so`；另含 `src/musa_backend_init/musa_backend_init.cpp` 与 `generators/build_mate_ops.py` |
 
 #### 从源码一键重编全部 12 个自定义 `.so`（纯 CPU，6 并发约 50 秒，匹配目标运行容器 ABI）
 

@@ -1,0 +1,146 @@
+{
+  "target": {
+    "backend": "musa",
+    "arch": 31,
+    "warp_size": 32
+  },
+  "source_sha256": "ee0dcf35ff2d6079c9be99fcc9ecc766a2c7eaeb2e18b67fa84272fb51ee909e",
+  "source_reference": "JD SGLang7c97bb0 embeddings/engram_hash.py, adapted paged history",
+  "layers": 2,
+  "max_ngram": 4,
+  "heads_per_ngram": 8,
+  "max_chunk": 512,
+  "history_slot_dtype": "int32",
+  "mask_store_packed_bytes": 4,
+  "argument_signature": [
+    [
+      "ids",
+      "*i64"
+    ],
+    [
+      "positions",
+      "*i64"
+    ],
+    [
+      "table",
+      "*i64"
+    ],
+    [
+      "history",
+      "*i32"
+    ],
+    [
+      "token_map",
+      "*i64"
+    ],
+    [
+      "multipliers",
+      "*i64"
+    ],
+    [
+      "primes",
+      "*i64"
+    ],
+    [
+      "offsets",
+      "*i64"
+    ],
+    [
+      "lookback",
+      "*i64"
+    ],
+    [
+      "output",
+      "*i32"
+    ],
+    [
+      "active",
+      "*u32"
+    ],
+    [
+      "slots",
+      "*i32"
+    ],
+    [
+      "mapped_tokens",
+      "*i32"
+    ],
+    [
+      "count",
+      "i32"
+    ],
+    [
+      "map_size",
+      "i64"
+    ],
+    [
+      "history_size",
+      "i64"
+    ],
+    [
+      "table_size",
+      "i64"
+    ],
+    [
+      "block_size",
+      "i64"
+    ],
+    [
+      "start",
+      "i64"
+    ],
+    [
+      "lookback_size",
+      "i64"
+    ],
+    [
+      "pad_id",
+      "i64"
+    ]
+  ],
+  "kernels": {
+    "hash": {
+      "file": "hash.mubin",
+      "sha256": "0d3e4a2c7e929b273918ed890a87d829cd4e8bd09c1c3e0e1e28b7f84ac5a7dd",
+      "bytes": 46072,
+      "symbol": "paged_engram_hash",
+      "threads": 128,
+      "shared": 0,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    },
+    "commit32": {
+      "file": "commit32.mubin",
+      "sha256": "84bcb4d6b82a8cff0a53c64ed287865eb3586aeada77e596d738caf970321dad",
+      "bytes": 6064,
+      "symbol": "paged_engram_commit",
+      "threads": 128,
+      "shared": 0,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    },
+    "commit512": {
+      "file": "commit512.mubin",
+      "sha256": "f0e4a65b78d8d9fea1dab49eb0b285c6d91b2d65a71af0d9b2a1045ae6067834",
+      "bytes": 7904,
+      "symbol": "paged_engram_commit",
+      "threads": 128,
+      "shared": 16,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "status": "EXPORTED_NOT_YET_VALIDATED"
+}

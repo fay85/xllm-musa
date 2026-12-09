@@ -1,0 +1,28 @@
+{
+  "target": {
+    "backend": "musa",
+    "arch": 31,
+    "warp_size": 32
+  },
+  "source_sha256": "75c55025223efc00180488791354dc0012d7a75b8eeabab40168773f7cea4613",
+  "source_reference": "JD SGLang7c97bb0 kernels/ops/embeddings/engram_gather.py",
+  "head_dim": 256,
+  "scale_group": 32,
+  "kernels": {
+    "engram_gather": {
+      "file": "engram_gather.mubin",
+      "sha256": "a1c50357c263aade09fe83df9517f68b0ade175d9e5caefcf9f0d6838a518e4e",
+      "bytes": 7560,
+      "symbol": "engram_gather",
+      "threads": 128,
+      "shared": 0,
+      "num_ctas": 1,
+      "cluster_dims": [
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "status": "EXPORTED_NOT_YET_VALIDATED"
+}
