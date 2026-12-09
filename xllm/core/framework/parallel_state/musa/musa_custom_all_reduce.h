@@ -85,6 +85,7 @@ class MusaCustomAllReduce {
   bool enable_tp_allreduce_ = false;
   bool fully_connected_ = true;
   int64_t max_size_bytes_ = 8 * 1024 * 1024;
+  int64_t dit_tp_cutoff_bytes_ = 0;
   int64_t custom_ar_handle_ = 0;
   std::vector<int64_t> meta_ptrs_;
   std::vector<int64_t> buffer_ptrs_;

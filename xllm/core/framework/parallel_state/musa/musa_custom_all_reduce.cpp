@@ -273,11 +273,37 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
               << ", enabled=" << enable_tp_allreduce_
               << ", max_bytes=" << max_size_bytes_;
   }
+  if (group_name_ == "dit_tp_group") {
+    if (!enable_tp_allreduce_ ||
+        !util::get_bool_env("XLLM_MUSA_DIT_TP_CUSTOM_AR", true)) {
+      LOG(INFO) << "[MUSA_DIT_TP_AR] custom all-reduce disabled by env for "
+                   "dit_tp_group; using MCCL";
+      return;
+    }
+    // Empirically optimal 36 MiB hybrid boundary on 8x X10000: CustomAR 2-stage
+    // wins all <=36 MiB payloads (incl. 1024 Step-0 33.8 MiB & TP2xSP4 2048 32 MiB),
+    // while MCCL wins >=64 MiB (TP4xSP2 2048 64 MiB & TP8xSP1 2048 128 MiB).
+    max_size_bytes_ = 36LL * 1024 * 1024;
+    dit_tp_cutoff_bytes_ = 36LL * 1024 * 1024;
+    if (const char* max_env = std::getenv("XLLM_MUSA_DIT_TP_AR_MAX_BYTES");
+        max_env != nullptr && max_env[0] != '\0') {
+      const int64_t parsed = std::stoll(max_env);
+      if (parsed >= 1024 * 1024 && parsed <= 160LL * 1024 * 1024) {
+        max_size_bytes_ = (parsed + 15) & ~int64_t{15};
+      }
+    }
+    if (const char* cut_env = std::getenv("XLLM_MUSA_DIT_TP_AR_CUTOFF_BYTES");
+        cut_env != nullptr && cut_env[0] != '\0') {
+      const int64_t parsed = std::stoll(cut_env);
+      dit_tp_cutoff_bytes_ = (parsed > 0) ? parsed : 0;
+    }
+  }
   // cp_group is the prefill context-parallel pair. It uses the same two-stage
   // algorithm as the world group; one-stage stays limited to non-generic TP.
   if (group_name_ != "tp_group" && group_name_ != "world_group" &&
       group_name_ != "moe_tp_group" && group_name_ != "cp_group" &&
-      group_name_ != "text_encoder_tp_group") {
+      group_name_ != "text_encoder_tp_group" &&
+      group_name_ != "dit_tp_group") {
     return;
   }
   if (!supported_world_size(world_size_)) {
@@ -451,6 +477,14 @@ void MusaCustomAllReduce::init() {
     if (te_algo != nullptr && std::string_view(te_algo) == "1") {
       algorithm = 1;
     }
+  } else if (group_name_ == "dit_tp_group") {
+    algorithm = 2;
+    const char* dit_algo = std::getenv("XLLM_MUSA_DIT_TP_AR_ALGO");
+    if (dit_algo != nullptr && std::string_view(dit_algo) == "1") {
+      algorithm = 1;
+    } else if (dit_algo != nullptr && std::string_view(dit_algo) == "2") {
+      algorithm = 2;
+    }
   }
   custom_ar_handle_ =
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
@@ -494,7 +528,9 @@ void MusaCustomAllReduce::init() {
               << " staging_bytes=" << max_size_bytes_;
     prefill_graph_buffers_ = std::move(prefill);
   } else if (enable_tp_allreduce_ &&
-             group_name_ == "text_encoder_tp_group" && world_size_ > 1) {
+             (group_name_ == "text_encoder_tp_group" ||
+              group_name_ == "dit_tp_group") &&
+             world_size_ > 1) {
     auto prefill = std::make_unique<VerifyGraphBuffers>();
     prefill->signals = create_shared_buffer(meta_bytes + max_size_bytes_,
                                             "prefill_graph_signals");
@@ -716,11 +752,17 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_in_slices(
 std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_tp(
     torch::Tensor& input) {
   const bool is_te_tp = (group_name_ == "text_encoder_tp_group");
+  const bool is_dit_tp = (group_name_ == "dit_tp_group");
   if (!enable_tp_allreduce_ ||
-      (group_name_ != "tp_group" && !is_te_tp) || world_size_ <= 1) {
+      (group_name_ != "tp_group" && !is_te_tp && !is_dit_tp) ||
+      world_size_ <= 1) {
     return std::nullopt;
   }
-  if (is_te_tp && !enabled_) {
+  if ((is_te_tp || is_dit_tp) && !enabled_) {
+    return std::nullopt;
+  }
+  if (is_dit_tp && dit_tp_cutoff_bytes_ > 0 &&
+      static_cast<int64_t>(input.nbytes()) > dit_tp_cutoff_bytes_) {
     return std::nullopt;
   }
   CHECK(enabled_) << "Explicit MUSA TP custom all-reduce was not initialized";

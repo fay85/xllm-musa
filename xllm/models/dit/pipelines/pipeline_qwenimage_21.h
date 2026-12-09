@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/framework/config/dit_config.h"
 #if defined(USE_MUSA)
 #include "core/framework/config/execution_config.h"
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/kernels/musa/dit_adaln_fused.h"
 #include "core/kernels/musa/dit_vae.h"
 #include "models/dit/pipelines/qwen_image_21_graph.h"
@@ -516,29 +517,42 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     cfg_size_ = parallel.cfg_size();
     CHECK(cfg_size_ == 1 || cfg_size_ == 2)
         << "QwenImage21 supports cfg_size=1 or 2";
-    CHECK_EQ(parallel.tp_size(), 1);
+    tp_size_ = parallel.tp_size();
+    CHECK_GT(tp_size_, 0) << "QwenImage21 tp_size must be positive";
     sp_size_ = parallel.sp_size();
-    qwen_image_21::validate_ulysses_head_partition(
-        context.get_model_args("transformer").n_heads(), sp_size_);
+    const int64_t total_heads = context.get_model_args("transformer").n_heads();
+    CHECK_EQ(total_heads % tp_size_, 0)
+        << "QwenImage21 requires num_heads divisible by tp_size: num_heads="
+        << total_heads << ", tp_size=" << tp_size_;
+    qwen_image_21::validate_ulysses_head_partition(total_heads / tp_size_,
+                                                   sp_size_);
     CHECK_EQ(parallel.dp_size(), 1);
     vae_size_ = parallel.vae_size();
     CHECK_GT(vae_size_, 0);
     CHECK_EQ(parallel.world_size() % vae_size_, 0)
-        << "vae_size must divide the CFG x SP worker count";
+        << "vae_size must divide the CFG x SP x TP worker count";
     text_encoder_tp_size_ = parallel.text_encoder_tp_size();
     CHECK_GT(text_encoder_tp_size_, 0);
     CHECK_EQ(parallel.world_size() % text_encoder_tp_size_, 0)
         << "text_encoder_tp_size must divide world_size";
     if (cfg_size_ > 1) {
-      CHECK_EQ(sp_size_ % text_encoder_tp_size_, 0)
-          << "With cfg_size>1, text_encoder_tp_size must divide sp_size";
+      CHECK_EQ((sp_size_ * tp_size_) % text_encoder_tp_size_, 0)
+          << "With cfg_size>1, text_encoder_tp_size must divide tp_size * sp_size";
     }
 #if defined(USE_NPU)
     CHECK_EQ(text_encoder_tp_size_, 1);
 #endif
     CHECK_EQ(static_cast<int64_t>(parallel.world_size()),
-             static_cast<int64_t>(cfg_size_) * sp_size_)
-        << "Only CFG x SP supported";
+             static_cast<int64_t>(cfg_size_) * sp_size_ * tp_size_)
+        << "Only CFG x SP x TP supported";
+    world_group_ = parallel.process_group_;
+    tp_group_ = parallel.dit_tp_group_;
+    tp_rank_ = 0;
+    if (tp_size_ > 1) {
+      CHECK(tp_group_ != nullptr);
+      CHECK_EQ(tp_group_->world_size(), tp_size_);
+      tp_rank_ = tp_group_->rank();
+    }
     sp_group_ = parallel.dit_sp_group_;
     if (sp_size_ > 1) {
       CHECK(sp_group_ != nullptr);
@@ -553,8 +567,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       cfg_rank_ = cfg_group->rank();
     }
     CHECK_EQ(static_cast<int64_t>(parallel.rank()),
-             static_cast<int64_t>(cfg_rank_) * sp_size_ + sp_rank_)
-        << "Expected SP then CFG rank order";
+             (static_cast<int64_t>(cfg_rank_) * sp_size_ + sp_rank_) *
+                     tp_size_ +
+                 tp_rank_)
+        << "Expected TP then SP then CFG rank order";
     is_driver_ = parallel.rank() == 0;
     const auto& cache_config = context.get_dit_config();
     CHECK(cache_config.selected_policy == PolicyType::None ||
@@ -703,7 +719,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     eval();
     LOG(INFO) << "QwenImage21 loaded: cfg_size=" << cfg_size_
               << " cfg_rank=" << cfg_rank_ << " sp_size=" << sp_size_
-              << " sp_rank=" << sp_rank_ << " vae_size=" << vae_size_
+              << " sp_rank=" << sp_rank_ << " tp_size=" << tp_size_
+              << " tp_rank=" << tp_rank_ << " vae_size=" << vae_size_
               << " te_tp_size=" << text_encoder_tp_size_
               << " vae_dtype=" << vae_dtype_ << "; rank_local_text_encoder="
               << static_cast<bool>(text_encoder_);
@@ -854,6 +871,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           use_cfg ? params.true_cfg_scale : 1.0f,
           cfg_size_,
           sp_size_,
+          tp_size_,
           use_taylorseer_};
       const int64_t padded_target =
           ((target_tokens + sp_size_ - 1) / sp_size_) * sp_size_;
@@ -861,7 +879,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           key.positive_prefix > 0 ? (key.positive_prefix + padded_target) : 0;
       const int64_t neg_kv =
           key.negative_prefix > 0 ? (key.negative_prefix + padded_target) : 0;
-      const int64_t local_heads = transformer_config.num_heads / sp_size_;
+      const int64_t local_heads =
+          transformer_config.num_heads / (tp_size_ * sp_size_);
       const int64_t prefix_bytes =
           (pos_kv + neg_kv) *
           transformer_config.num_layers * local_heads *
@@ -1060,7 +1079,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         work_latents.device().type() == torch::kPrivateUse1 &&
         work_latents.scalar_type() == torch::kBFloat16 &&
         !positive_layout.has_padding && !negative_layout.has_padding;
-    ProcessGroup* graph_sync_group = sp_size_ > 1 ? sp_group_ : nullptr;
+    ProcessGroup* graph_sync_group =
+        (cfg_size_ == 1 && (tp_size_ > 1 || sp_size_ > 1))
+            ? world_group_
+            : (sp_size_ > 1 ? sp_group_ : (tp_size_ > 1 ? tp_group_ : nullptr));
     if (decode_graph != nullptr && !use_branch_graph) {
       auto decode_step = [&](const torch::Tensor& sample,
                              const torch::Tensor& timestep,
@@ -1121,7 +1143,22 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           sp_size_ > 1 && sp_group_ != nullptr &&
           sp_group_->sp_ipc_handle() != nullptr &&
           sp_group_->sp_ipc_handle()->enabled;
-      const bool need_mccl_sync = (sp_size_ > 1) && !sp_ipc_active;
+      bool tp_custom_ar_active = false;
+      if (tp_size_ > 1 && tp_group_ != nullptr &&
+          musa_custom_allreduce_enabled(tp_group_)) {
+        const int64_t tp_ar_bytes =
+            work_latents.size(1) *
+            (transformer_config.num_heads * transformer_config.head_dim) * 2;
+        const char* cut_env = std::getenv("XLLM_MUSA_DIT_TP_AR_CUTOFF_BYTES");
+        const int64_t cutoff =
+            (cut_env != nullptr && cut_env[0] != '\0')
+                ? std::stoll(cut_env)
+                : (36LL * 1024 * 1024);
+        tp_custom_ar_active = (cutoff <= 0 || tp_ar_bytes <= cutoff);
+      }
+      const bool need_mccl_sync =
+          ((sp_size_ > 1) && !sp_ipc_active) ||
+          ((tp_size_ > 1) && !tp_custom_ar_active);
       const bool use_fused_hit_graph =
           !use_cfg && cfg_size_ == 1 && positive_ts != nullptr &&
           positive_cache != nullptr && positive_cache->ready() &&
@@ -1437,7 +1474,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       }
     }
 #if defined(USE_MUSA)
-    if (use_sharded_decode && decode_graph != nullptr) {
+    if ((use_sharded_decode || tp_size_ > 1) && decode_graph != nullptr) {
       c10::musa::getCurrentMUSAStream(work_latents.device().index())
           .synchronize();
     }
@@ -1958,10 +1995,14 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
   ProcessGroup* text_encoder_tp_group_ = nullptr;  // Non-owning.
   int32_t vae_size_ = 1;
   int32_t text_encoder_tp_size_ = 1;
+  int32_t tp_size_ = 1;
+  int32_t tp_rank_ = 0;
   int32_t sp_size_ = 1;
   int32_t sp_rank_ = 0;
   bool is_driver_ = true;
-  ProcessGroup* sp_group_ = nullptr;  // Non-owning.
+  ProcessGroup* world_group_ = nullptr;  // Non-owning.
+  ProcessGroup* tp_group_ = nullptr;     // Non-owning.
+  ProcessGroup* sp_group_ = nullptr;     // Non-owning.
   int32_t cfg_size_ = 1;
   int32_t cfg_rank_ = 0;
   torch::TensorOptions options_;

@@ -695,7 +695,10 @@ inline std::string resolve_res_env_spec(const char* raw_env,
   }
   // Format: "1024:valA;2048:valB" (key matches side=sqrt(target_tokens)*16 or target_tokens)
   const int64_t approx_side =
-      (target_tokens == 4096) ? 1024 : ((target_tokens == 16384) ? 2048 : 0);
+      (target_tokens == 1024)
+          ? 512
+          : ((target_tokens == 4096) ? 1024
+                                     : ((target_tokens == 16384) ? 2048 : 0));
   const std::string k_side = approx_side > 0 ? std::to_string(approx_side) : "";
   const std::string k_tok = std::to_string(target_tokens);
   std::string fallback;
@@ -1586,17 +1589,23 @@ class AttentionImpl final : public torch::nn::Module {
                 double eps,
                 ProcessGroup* process_group,
                 const torch::TensorOptions& options)
-      : heads_(heads),
-        head_dim_(head_dim)
+      : head_dim_(head_dim),
+        full_dim_(heads * head_dim)
 #if defined(USE_MUSA)
         ,
         device_(options.device())
 #endif
   {
-    const int64_t dim = heads * head_dim;
+    const int64_t tp_size =
+        process_group != nullptr ? process_group->world_size() : 1;
+    CHECK_GT(tp_size, 0);
+    CHECK_EQ(heads % tp_size, 0)
+        << "Attention num_heads=" << heads
+        << " must be divisible by tp_size=" << tp_size;
+    heads_ = heads / tp_size;
     qkv_ = register_module("to_qkv",
-                           layer::ColumnParallelLinear(dim,
-                                                       3 * dim,
+                           layer::ColumnParallelLinear(full_dim_,
+                                                       3 * full_dim_,
                                                        /*bias=*/false,
                                                        /*gather_output=*/false,
                                                        QuantArgs{},
@@ -1605,8 +1614,15 @@ class AttentionImpl final : public torch::nn::Module {
     norm_q_ = register_module("norm_q", RmsNorm(head_dim, eps, false, options));
     norm_k_ = register_module("norm_k", RmsNorm(head_dim, eps, false, options));
     output_ = register_module("to_out",
-                              torch::nn::Sequential(layer::AddMatmul(
-                                  dim, dim, /*with_bias=*/false, options)));
+                              layer::RowParallelLinear(
+                                  full_dim_,
+                                  full_dim_,
+                                  /*bias=*/false,
+                                  /*input_is_parallelized=*/true,
+                                  /*enable_result_reduction=*/true,
+                                  QuantArgs{},
+                                  process_group,
+                                  options));
   }
   void set_layer_index(int64_t index) { layer_index_ = index; }
   bool uses_fp8_qkv() const {
@@ -1626,8 +1642,8 @@ class AttentionImpl final : public torch::nn::Module {
     if (decode && sp != nullptr && cache != nullptr && !qkv_fp8_ &&
         !output_fp8_ && input.size(0) == 1 &&
         input.device().type() == torch::kPrivateUse1 &&
-        input.scalar_type() == torch::kBFloat16 && heads_ == 32 &&
-        head_dim_ == 128) {
+        input.scalar_type() == torch::kBFloat16 && heads_ > 0 &&
+        heads_ <= 32 && head_dim_ == 128) {
       const auto m = sp_ipc_mode();
       const int64_t auto_s_tot = sp->layout().size() * sp->layout().shard_tokens();
       const bool use_zpull =
@@ -1760,8 +1776,9 @@ class AttentionImpl final : public torch::nn::Module {
                                        const UlyssesContext* sp) {
 #if defined(USE_MUSA)
     if (projected.device().type() == torch::kPrivateUse1 &&
-        projected.scalar_type() == torch::kBFloat16 && heads_ == 32 &&
-        head_dim_ == 128 && layout.rope_cos.scalar_type() == torch::kFloat32) {
+        projected.scalar_type() == torch::kBFloat16 && heads_ > 0 &&
+        heads_ <= 32 && head_dim_ == 128 &&
+        layout.rope_cos.scalar_type() == torch::kFloat32) {
       const auto proj_contig = projected.contiguous();
       const float eps = static_cast<float>(norm_q_->eps());
       torch::Tensor result;
@@ -2320,8 +2337,16 @@ class AttentionImpl final : public torch::nn::Module {
                                                   /*is_causal=*/false);
           result = torch::cat({prefix_out, target_out}, 2);
         } else {
-          result = transformer_attention(
-              q, k, v, layout.allowed_attention, layout.attention_query_offset);
+          const int32_t s2d = sparse_2d_mode(
+              decode, seq_len, layout.allowed_attention.defined());
+          result = (decode && s2d > 0)
+                       ? run_2d_sparse_attention(
+                             q, k, v, layout.attention_query_offset, s2d)
+                       : transformer_attention(q,
+                                               k,
+                                               v,
+                                               layout.allowed_attention,
+                                               layout.attention_query_offset);
         }
       }
       if (output_fp8_) {
@@ -2450,8 +2475,7 @@ class AttentionImpl final : public torch::nn::Module {
     } else
 #endif
     {
-      output_->at<layer::AddMatmulImpl>(0).load_state_dict(
-          state_dict.get_dict_with_prefix("to_out.0."));
+      output_->load_state_dict(state_dict.get_dict_with_prefix("to_out.0."));
     }
   }
 
@@ -2467,8 +2491,8 @@ class AttentionImpl final : public torch::nn::Module {
     norm_q_->verify_loaded_weights(prefix + "norm_q.");
     norm_k_->verify_loaded_weights(prefix + "norm_k.");
     if (output_) {
-      output_->at<layer::AddMatmulImpl>(0).verify_loaded_weights(prefix +
-                                                                 "to_out.0.");
+      CHECK(output_->is_weight_loaded())
+          << "weight is not loaded for " << prefix + "to_out.0.weight";
     }
   }
 
@@ -2514,10 +2538,12 @@ class AttentionImpl final : public torch::nn::Module {
       return;
     }
     const int64_t h_loc = heads_ / sp_size;
-    const int64_t dim = heads_ * head_dim_;
-    // Permute [3, sp_size, h_loc, head_dim, dim] -> [sp_size, 3, h_loc, head_dim, dim]
-    auto w = qkv_->weight().view({3, sp_size, h_loc, head_dim_, dim});
-    qkv_w_zpull_ = w.permute({1, 0, 2, 3, 4}).contiguous().view({3 * dim, dim});
+    const int64_t in_dim = full_dim_;
+    const int64_t out_dim = heads_ * head_dim_;
+    // Permute [3, sp_size, h_loc, head_dim, in_dim] -> [sp_size, 3, h_loc, head_dim, in_dim]
+    auto w = qkv_->weight().view({3, sp_size, h_loc, head_dim_, in_dim});
+    qkv_w_zpull_ =
+        w.permute({1, 0, 2, 3, 4}).contiguous().view({3 * out_dim, in_dim});
     qkv_w_zpull_sp_size_ = sp_size;
   }
 
@@ -2557,8 +2583,9 @@ class AttentionImpl final : public torch::nn::Module {
     const int32_t ph_out = pair ? 3 : 1;
 
     auto* local_base = static_cast<uint8_t*>(sp_ipc->local_staging);
+    const int64_t in_dim = full_dim_;
     const int64_t dim = heads_ * head_dim_;
-    auto in_2d = input.contiguous().view({s_loc, dim});
+    auto in_2d = input.contiguous().view({s_loc, in_dim});
     auto staging_2d = torch::from_blob(
         local_base + qkv_base, {s_loc, 3 * dim}, in_2d.options());
     at::mm_out(staging_2d, in_2d, qkv_w_zpull_.t());
@@ -2652,15 +2679,15 @@ class AttentionImpl final : public torch::nn::Module {
     }
     const int64_t h_loc = heads_ / sp_size;
     const int64_t h_half = h_loc / 2;
-    const int64_t dim = heads_ * head_dim_;
-    // qkv_->weight() is [3*heads*head_dim, dim] = [3, sp_size, h_loc, head_dim, dim]
-    auto w = qkv_->weight().view({3, sp_size, h_loc, head_dim_, dim});
+    const int64_t in_dim = full_dim_;
+    // qkv_->weight() is [3*heads*head_dim, in_dim] = [3, sp_size, h_loc, head_dim, in_dim]
+    auto w = qkv_->weight().view({3, sp_size, h_loc, head_dim_, in_dim});
     qkv_w_g0_ = w.slice(2, 0, h_half)
                     .contiguous()
-                    .view({3 * sp_size * h_half * head_dim_, dim});
+                    .view({3 * sp_size * h_half * head_dim_, in_dim});
     qkv_w_g1_ = w.slice(2, h_half, h_loc)
                     .contiguous()
-                    .view({3 * sp_size * h_half * head_dim_, dim});
+                    .view({3 * sp_size * h_half * head_dim_, in_dim});
     qkv_w_g_sp_size_ = sp_size;
   }
 
@@ -2900,10 +2927,10 @@ class AttentionImpl final : public torch::nn::Module {
 #endif
 
   int64_t layer_index_ = 0;
-  int64_t heads_, head_dim_;
+  int64_t heads_ = 0, head_dim_ = 0, full_dim_ = 0;
   layer::ColumnParallelLinear qkv_{nullptr};
   RmsNorm norm_q_{nullptr}, norm_k_{nullptr};
-  torch::nn::Sequential output_{nullptr};
+  layer::RowParallelLinear output_{nullptr};
 #if defined(USE_MUSA)
   torch::Device device_;
   RowwiseFp8Projection qkv_fp8_{nullptr}, output_fp8_{nullptr};
@@ -2936,7 +2963,15 @@ class SwiGluImpl final : public torch::nn::Module {
                                                     process_group,
                                                     options));
     output_ = register_module(
-        "out", layer::AddMatmul(hidden, dim, /*with_bias=*/false, options));
+        "out",
+        layer::RowParallelLinear(hidden,
+                                 dim,
+                                 /*bias=*/false,
+                                 /*input_is_parallelized=*/true,
+                                 /*enable_result_reduction=*/true,
+                                 QuantArgs{},
+                                 process_group,
+                                 options));
   }
   torch::Tensor forward(const torch::Tensor& input) {
     torch::Tensor projected;
@@ -3039,13 +3074,14 @@ class SwiGluImpl final : public torch::nn::Module {
           << "weight is not loaded for " << prefix + "gate_up.weight";
     }
     if (output_) {
-      output_->verify_loaded_weights(prefix + "out.");
+      CHECK(output_->is_weight_loaded())
+          << "weight is not loaded for " << prefix + "out.weight";
     }
   }
 
  private:
   layer::ColumnParallelLinear gate_up_{nullptr};
-  layer::AddMatmul output_{nullptr};
+  layer::RowParallelLinear output_{nullptr};
 #if defined(USE_MUSA)
   torch::Device device_;
   RowwiseFp8Projection gate_up_fp8_{nullptr}, output_fp8_{nullptr};
@@ -3243,10 +3279,13 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       : config_(std::move(config)) {
     CHECK(process_group != nullptr)
         << "QwenImage21 Transformer requires a TP process group";
-    CHECK_EQ(process_group->world_size(), 1)
-        << "QwenImage21 Transformer requires TP=1";
+    tp_size_ = process_group->world_size();
+    CHECK_GT(tp_size_, 0) << "QwenImage21 Transformer tp_size must be positive";
     CHECK_EQ(config_.patch_size, 1);
     CHECK_GT(config_.num_heads, 0);
+    CHECK_EQ(config_.num_heads % tp_size_, 0)
+        << "QwenImage21 Transformer requires num_heads divisible by tp_size: "
+        << config_.num_heads << " vs " << tp_size_;
     CHECK_GT(config_.num_layers, 0);
     CHECK_GT(config_.mlp_ratio, 0);
     CHECK_GT(config_.eps, 0);
@@ -3255,6 +3294,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
                              int64_t{0}),
              config_.head_dim);
     const int64_t dim = config_.num_heads * config_.head_dim;
+    CHECK_EQ((dim * config_.mlp_ratio) % tp_size_, 0)
+        << "QwenImage21 Transformer requires mlp hidden divisible by tp_size";
     image_in_ = register_module(
         "img_in",
         layer::AddMatmul(
@@ -3327,8 +3368,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
     CHECK(hidden.device() == encoder_hidden.device());
     CHECK(hidden.device() == layout.source_indices.device());
     if (sp != nullptr) {
-      qwen_image_21::validate_ulysses_head_partition(config_.num_heads,
-                                                     sp->layout().size());
+      qwen_image_21::validate_ulysses_head_partition(
+          config_.num_heads / tp_size_, sp->layout().size());
     }
     if (cache != nullptr) {
       CHECK(config_.causal_condition && config_.causal_block)
@@ -3998,6 +4039,7 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
 
  private:
   QwenImage21TransformerConfig config_;
+  int64_t tp_size_ = 1;
   layer::AddMatmul image_in_{nullptr}, output_{nullptr};
   qwen_image_21::TextProjection text_in_{nullptr};
   qwen_image_21::TimeProjection time_{nullptr};

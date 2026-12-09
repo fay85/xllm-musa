@@ -43,6 +43,7 @@ struct DecodeGraphKey {
   float cfg_scale;
   int32_t cfg_size;
   int32_t sp_size;
+  int32_t tp_size;
   bool use_taylorseer;
   bool operator==(const DecodeGraphKey&) const = default;
 };
@@ -186,6 +187,7 @@ class DecodeGraph final {
               << " positive_prefix=" << key_.positive_prefix
               << " negative_prefix=" << key_.negative_prefix
               << " sp_size=" << key_.sp_size
+              << " tp_size=" << key_.tp_size
               << " graph_hit=" << cache_hit << " replay_steps=" << (steps - start_step)
               << " capture_ms=" << capture_ms;
     auto result = latents_.clone();
@@ -471,6 +473,7 @@ class DecodeGraph final {
               << " negative_prefix=" << key_.negative_prefix
               << " cfg_size=" << key_.cfg_size
               << " sp_size=" << key_.sp_size
+              << " tp_size=" << key_.tp_size
               << " taylorseer=" << key_.use_taylorseer
               << " graph_hit=" << !branch_captured_this_req_
               << " branch_replays=" << branch_replays_

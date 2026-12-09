@@ -296,6 +296,7 @@ __global__ void dit_bhsd_to_bshd_bf16_kernel(
     const __mt_bfloat16* __restrict__ src,
     __mt_bfloat16* __restrict__ dst,
     int64_t seq_len,
+    int64_t out_dim,
     int64_t batch_stride,
     int64_t head_stride,
     int64_t seq_stride) {
@@ -308,7 +309,7 @@ __global__ void dit_bhsd_to_bshd_bf16_kernel(
   const int4 raw = *reinterpret_cast<const int4*>(
       src + b * batch_stride + static_cast<int64_t>(h) * head_stride +
       s * seq_stride + d);
-  reinterpret_cast<int4*>(dst + row * kDim)[tid] = raw;
+  reinterpret_cast<int4*>(dst + row * out_dim)[tid] = raw;
 }
 
 inline void resolve_mod_strides(const torch::Tensor& mod,
@@ -392,6 +393,7 @@ __global__ void dit_bhsd_pair_to_bshd_bf16_kernel(
     const __mt_bfloat16* __restrict__ src1,
     __mt_bfloat16* __restrict__ dst,
     int64_t seq_len,
+    int64_t out_dim,
     int64_t head_stride0,
     int64_t seq_stride0,
     int64_t head_stride1,
@@ -407,7 +409,7 @@ __global__ void dit_bhsd_pair_to_bshd_bf16_kernel(
   const int32_t d = (tid & 15) << 3;
   const int4 raw = *reinterpret_cast<const int4*>(
       base + static_cast<int64_t>(h) * h_stride + s * s_stride + d);
-  reinterpret_cast<int4*>(dst + row * kDim)[tid] = raw;
+  reinterpret_cast<int4*>(dst + row * out_dim)[tid] = raw;
 }
 
 __device__ __forceinline__ float fast_silu_mul_bf16(float g, float u) {
@@ -1058,32 +1060,36 @@ std::pair<torch::Tensor, torch::Tensor> dit_bhsd_to_fp8_per_row(
 
 torch::Tensor dit_bhsd_to_bshd_bf16(const torch::Tensor& input) {
   CHECK_EQ(input.dim(), 4);
-  CHECK_EQ(input.size(1), 32);
+  const int64_t num_heads = input.size(1);
+  CHECK(num_heads > 0 && num_heads <= 32);
   CHECK_EQ(input.size(3), 128);
   CHECK(input.scalar_type() == torch::kBFloat16);
   const int64_t batch = input.size(0);
   const int64_t seq_len = input.size(2);
+  const int64_t out_dim = num_heads * 128;
   if (input.stride(3) == 1 && input.stride(1) == 128 &&
-      input.stride(2) == kDim &&
-      (batch == 1 || input.stride(0) == seq_len * kDim)) {
-    return input.transpose(1, 2).reshape({batch, seq_len, kDim});
+      input.stride(2) == out_dim &&
+      (batch == 1 || input.stride(0) == seq_len * out_dim)) {
+    return input.transpose(1, 2).reshape({batch, seq_len, out_dim});
   }
   CHECK_EQ(input.stride(3), 1);
   CHECK_EQ(input.stride(0) % 8, 0);
   CHECK_EQ(input.stride(1) % 8, 0);
   CHECK_EQ(input.stride(2) % 8, 0);
   const int64_t rows = batch * seq_len;
-  auto out = torch::empty({batch, seq_len, kDim}, input.options());
+  auto out = torch::empty({batch, seq_len, out_dim}, input.options());
   if (rows == 0) {
     return out;
   }
   const c10::DeviceGuard guard(input.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(input.device().index()).stream();
-  dit_bhsd_to_bshd_bf16_kernel<<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), 512, 0, stream>>>(
+  const uint32_t threads = static_cast<uint32_t>(num_heads * 16);
+  dit_bhsd_to_bshd_bf16_kernel<<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), threads, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<c10::BFloat16>()),
       reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
       seq_len,
+      out_dim,
       input.stride(0),
       input.stride(1),
       input.stride(2));
@@ -1138,7 +1144,8 @@ torch::Tensor dit_bhsd_pair_to_bshd_bf16(const torch::Tensor& a0,
   CHECK_EQ(a0.dim(), 4);
   CHECK(a0.sizes() == a1.sizes());
   CHECK_EQ(a0.size(0), 1);
-  CHECK_EQ(a0.size(1), 32);
+  const int64_t num_heads = a0.size(1);
+  CHECK(num_heads > 0 && num_heads <= 32);
   CHECK_EQ(a0.size(3), 128);
   CHECK(a0.scalar_type() == torch::kBFloat16 &&
         a1.scalar_type() == torch::kBFloat16);
@@ -1149,19 +1156,22 @@ torch::Tensor dit_bhsd_pair_to_bshd_bf16(const torch::Tensor& a0,
   CHECK_EQ(a1.stride(1) % 8, 0);
   CHECK_EQ(a1.stride(2) % 8, 0);
   const int64_t seq_len = a0.size(2);
+  const int64_t out_dim = num_heads * 128;
   const int64_t rows = 2 * seq_len;
-  auto out = torch::empty({2, seq_len, kDim}, a0.options());
+  auto out = torch::empty({2, seq_len, out_dim}, a0.options());
   if (rows == 0) {
     return out;
   }
   const c10::DeviceGuard guard(a0.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(a0.device().index()).stream();
-  dit_bhsd_pair_to_bshd_bf16_kernel<<<rows, 512, 0, stream>>>(
+  const uint32_t threads = static_cast<uint32_t>(num_heads * 16);
+  dit_bhsd_pair_to_bshd_bf16_kernel<<<rows, threads, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(a0.data_ptr<c10::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(a1.data_ptr<c10::BFloat16>()),
       reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
       seq_len,
+      out_dim,
       a0.stride(1),
       a0.stride(2),
       a1.stride(1),

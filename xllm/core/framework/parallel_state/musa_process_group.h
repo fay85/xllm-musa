@@ -81,13 +81,14 @@ class ProcessGroupImpl : public ProcessGroup {
     // or node-1 text_encoder_tp=8 / vae=8) must bind TCPStore on 127.0.0.1 rather
     // than node-0's master host.
     std::string store_host = host;
+    bool all_same_node = (rank_size <= 1);
     if (rank_size <= 1) {
       store_host = "127.0.0.1";
     } else if (!group_ranks.empty()) {
       int32_t local_devs = 0;
       if (musaGetDeviceCount(&local_devs) == musaSuccess && local_devs > 0) {
         const int32_t my_node = global_rank / local_devs;
-        bool all_same_node = true;
+        all_same_node = true;
         for (int32_t r : group_ranks) {
           if (r / local_devs != my_node) {
             all_same_node = false;
@@ -107,6 +108,9 @@ class ProcessGroupImpl : public ProcessGroup {
     if (group_name == "cp_group" || group_name == "text_encoder_tp_group") {
       custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
           local_rank, rank_size, group_name, device, store);
+    } else if (group_name == "tp_group" && all_same_node && rank_size > 1) {
+      custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
+          local_rank, rank_size, "dit_tp_group", device, store);
     }
     if (group_name == "sp_group" || group_name == "vae_group") {
       init_sp_ipc(local_rank, rank_size, group_name, device, store);

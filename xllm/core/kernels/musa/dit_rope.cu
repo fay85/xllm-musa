@@ -101,19 +101,23 @@ dit_fused_qkv_qknorm_rope_kv_kernel(
     int64_t seq_len,
     int64_t kv_len,
     int64_t kv_offset,
+    int32_t num_heads,
     float eps) {
   const int64_t s = static_cast<int64_t>(blockIdx.x);
   const int32_t warp = static_cast<int32_t>(blockIdx.y) * 8 +
                        (static_cast<int32_t>(threadIdx.x) >> 5);
+  if (warp >= 3 * num_heads) {
+    return;
+  }
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
   const int64_t b = static_cast<int64_t>(blockIdx.z);
 
-  const int32_t kind = warp >> 5;   // 0=Q, 1=K, 2=V
-  const int32_t head = warp & 31;   // 0..31
+  const int32_t kind = warp / num_heads;       // 0=Q, 1=K, 2=V
+  const int32_t head = warp - kind * num_heads;
 
   const int64_t src_base =
-      (b * seq_len + s) * (3 * kNumHeads * kHeadDim) +
-      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      (b * seq_len + s) * (static_cast<int64_t>(3) * num_heads * kHeadDim) +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
       static_cast<int64_t>(head) * kHeadDim;
   typedef __bf16 bf16x4_t __attribute__((ext_vector_type(4)));
   typedef float f32x4_t __attribute__((ext_vector_type(4)));
@@ -123,7 +127,7 @@ dit_fused_qkv_qknorm_rope_kv_kernel(
 
   if (kind == 2) {
     const int64_t v_base =
-        ((b * kNumHeads + head) * kv_len + kv_offset + s) * kHeadDim;
+        ((b * num_heads + head) * kv_len + kv_offset + s) * kHeadDim;
     union { bf16x4_t v; uint64_t u; } box;
     box.v = raw;
     store_b64_slc_new(&reinterpret_cast<uint64_t*>(v_dst + v_base)[lane], box.u);
@@ -159,11 +163,11 @@ dit_fused_qkv_qknorm_rope_kv_kernel(
   union { bf16x4_t v; uint64_t u; } out_box;
   out_box.v = out_v;
   if (kind == 0) {
-    const int64_t q_base = ((b * kNumHeads + head) * seq_len + s) * kHeadDim;
+    const int64_t q_base = ((b * num_heads + head) * seq_len + s) * kHeadDim;
     store_b64_slc_new(&reinterpret_cast<uint64_t*>(q_dst + q_base)[lane], out_box.u);
   } else {
     const int64_t k_base =
-        ((b * kNumHeads + head) * kv_len + kv_offset + s) * kHeadDim;
+        ((b * num_heads + head) * kv_len + kv_offset + s) * kHeadDim;
     store_b64_slc_new(&reinterpret_cast<uint64_t*>(k_dst + k_base)[lane], out_box.u);
   }
 }
@@ -187,6 +191,7 @@ __global__ void dit_fused_qkv_qknorm_rope_kv_pair_kernel(
     int64_t kv_len_neg,
     int64_t kv_offset_neg,
     int64_t seq_len,
+    int32_t num_heads,
     float eps) {
   typedef __bf16 bf16x4_t __attribute__((ext_vector_type(4)));
   typedef float f32x4_t __attribute__((ext_vector_type(4)));
@@ -194,15 +199,18 @@ __global__ void dit_fused_qkv_qknorm_rope_kv_pair_kernel(
   const int64_t s = static_cast<int64_t>(blockIdx.x);
   const int32_t warp = static_cast<int32_t>(blockIdx.y) * 8 +
                        (static_cast<int32_t>(threadIdx.x) >> 5);
+  if (warp >= 3 * num_heads) {
+    return;
+  }
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
   const int64_t b = static_cast<int64_t>(blockIdx.z);  // 0=pos, 1=neg
 
-  const int32_t kind = warp >> 5;
-  const int32_t head = warp & 31;
+  const int32_t kind = warp / num_heads;
+  const int32_t head = warp - kind * num_heads;
 
   const int64_t src_base =
-      (b * seq_len + s) * (3 * kNumHeads * kHeadDim) +
-      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      (b * seq_len + s) * (static_cast<int64_t>(3) * num_heads * kHeadDim) +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
       static_cast<int64_t>(head) * kHeadDim;
   const bf16x4_t raw =
       reinterpret_cast<const bf16x4_t*>(projected + src_base)[lane];
@@ -251,7 +259,7 @@ __global__ void dit_fused_qkv_qknorm_rope_kv_pair_kernel(
   out_box.v = out_v;
 
   if (kind == 0) {
-    const int64_t q_base = ((b * kNumHeads + head) * seq_len + s) * kHeadDim;
+    const int64_t q_base = ((b * num_heads + head) * seq_len + s) * kHeadDim;
     store_b64_slc_new(&reinterpret_cast<uint64_t*>(q_dst + q_base)[lane], out_box.u);
   } else {
     __nv_bfloat16* k_ptr = (b == 0) ? k_pos : k_neg;
@@ -273,6 +281,7 @@ dit_fused_qkv_qknorm_rope_sp_pack_kernel(
     const float* __restrict__ sine,
     __nv_bfloat16* __restrict__ send_buf,
     int64_t s_loc,
+    int32_t num_heads,
     int32_t h_loc,
     float eps) {
   typedef __bf16 bf16x4_t __attribute__((ext_vector_type(4)));
@@ -281,16 +290,19 @@ dit_fused_qkv_qknorm_rope_sp_pack_kernel(
   const int64_t s = static_cast<int64_t>(blockIdx.x);
   const int32_t warp = static_cast<int32_t>(blockIdx.y) * 8 +
                        (static_cast<int32_t>(threadIdx.x) >> 5);
+  if (warp >= 3 * num_heads) {
+    return;
+  }
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
 
-  const int32_t kind = warp >> 5;   // 0=Q, 1=K, 2=V
-  const int32_t head = warp & 31;   // 0..31
+  const int32_t kind = warp / num_heads;       // 0=Q, 1=K, 2=V
+  const int32_t head = warp - kind * num_heads;
   const int32_t dst_rank = head / h_loc;
   const int32_t local_head = head - dst_rank * h_loc;
 
   const int64_t src_base =
-      s * (3 * kNumHeads * kHeadDim) +
-      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      s * (static_cast<int64_t>(3) * num_heads * kHeadDim) +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
       static_cast<int64_t>(head) * kHeadDim;
   const bf16x4_t raw =
       reinterpret_cast<const bf16x4_t*>(projected + src_base)[lane];
@@ -631,6 +643,7 @@ dit_fused_qkv_qknorm_rope_sp_push_kernel(
     SpIpcWritePeers peer_dst,
     int32_t rank,
     int64_t s_loc,
+    int32_t num_heads,
     int32_t h_loc,
     float eps) {
   typedef __bf16 bf16x4_t __attribute__((ext_vector_type(4)));
@@ -639,16 +652,19 @@ dit_fused_qkv_qknorm_rope_sp_push_kernel(
   const int64_t s = static_cast<int64_t>(blockIdx.x);
   const int32_t warp = static_cast<int32_t>(blockIdx.y) * 8 +
                        (static_cast<int32_t>(threadIdx.x) >> 5);
+  if (warp >= 3 * num_heads) {
+    return;
+  }
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
 
-  const int32_t kind = warp >> 5;   // 0=Q, 1=K, 2=V
-  const int32_t head = warp & 31;   // 0..31
+  const int32_t kind = warp / num_heads;       // 0=Q, 1=K, 2=V
+  const int32_t head = warp - kind * num_heads;
   const int32_t dst_rank = head / h_loc;
   const int32_t local_head = head - dst_rank * h_loc;
 
   const int64_t src_base =
-      s * (3 * kNumHeads * kHeadDim) +
-      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      s * (static_cast<int64_t>(3) * num_heads * kHeadDim) +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
       static_cast<int64_t>(head) * kHeadDim;
   const bf16x4_t raw =
       reinterpret_cast<const bf16x4_t*>(projected + src_base)[lane];
@@ -1056,6 +1072,7 @@ dit_fused_qkv_qknorm_rope_sp_direct_push_kernel(
     const float* __restrict__ sine,
     SpIpcWritePeers peer_qkv_base,
     int32_t rank,
+    int32_t num_heads,
     int32_t h_loc,
     int64_t s_loc,
     int64_t s_tot,
@@ -1070,17 +1087,20 @@ dit_fused_qkv_qknorm_rope_sp_direct_push_kernel(
   const int64_t s = static_cast<int64_t>(blockIdx.x);
   const int32_t slot16 = static_cast<int32_t>(blockIdx.y) * 16 +
                          (static_cast<int32_t>(threadIdx.x) >> 4);
+  if (slot16 >= 3 * num_heads) {
+    return;
+  }
   const int32_t lane16 = static_cast<int32_t>(threadIdx.x) & 15;
 
-  const int32_t kind = slot16 >> 5;  // 0=Q, 1=K, 2=V
+  const int32_t kind = slot16 / num_heads;  // 0=Q, 1=K, 2=V
   // Cyclic head remap spreads MTLink writes conflict-free across all peers.
-  const int32_t head = ((slot16 & 31) + rank * h_loc) & 31;
+  const int32_t head = ((slot16 - kind * num_heads) + rank * h_loc) % num_heads;
   const int32_t dst_rank = head / h_loc;
   const int32_t local_h = head - dst_rank * h_loc;
 
   const int64_t src_base =
-      s * (3 * kNumHeads * kHeadDim) +
-      static_cast<int64_t>(kind) * (kNumHeads * kHeadDim) +
+      s * (static_cast<int64_t>(3) * num_heads * kHeadDim) +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
       static_cast<int64_t>(head) * kHeadDim;
   const bf16x8_t raw =
       reinterpret_cast<const bf16x8_t*>(projected + src_base)[lane16];
@@ -1787,7 +1807,10 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
   CHECK_EQ(projected.dim(), 3);
   const int64_t batch = projected.size(0);
   const int64_t seq_len = projected.size(1);
-  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_EQ(k_dst.dim(), 4);
+  const int64_t num_heads = k_dst.size(1);
+  CHECK(num_heads > 0 && num_heads <= kNumHeads);
+  CHECK_EQ(projected.size(2), 3 * num_heads * kHeadDim);
   CHECK(projected.scalar_type() == torch::kBFloat16 &&
         projected.is_contiguous());
   CHECK(q_norm_weight.scalar_type() == torch::kBFloat16 &&
@@ -1798,10 +1821,8 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
   CHECK(sine.sizes() == cosine.sizes());
   CHECK(cosine.scalar_type() == torch::kFloat32 && cosine.is_contiguous());
   CHECK(sine.scalar_type() == torch::kFloat32 && sine.is_contiguous());
-  CHECK_EQ(k_dst.dim(), 4);
   CHECK(k_dst.sizes() == v_dst.sizes());
   CHECK_EQ(k_dst.size(0), batch);
-  CHECK_EQ(k_dst.size(1), kNumHeads);
   CHECK_EQ(k_dst.size(3), kHeadDim);
   CHECK(k_dst.scalar_type() == torch::kBFloat16 && k_dst.is_contiguous());
   CHECK(v_dst.scalar_type() == torch::kBFloat16 && v_dst.is_contiguous());
@@ -1809,13 +1830,14 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
   CHECK_GE(kv_offset, 0);
   CHECK_LE(kv_offset + seq_len, kv_len);
 
-  auto q_out = torch::empty({batch, kNumHeads, seq_len, kHeadDim},
+  auto q_out = torch::empty({batch, num_heads, seq_len, kHeadDim},
                             projected.options());
   if (batch == 0 || seq_len == 0) {
     return q_out;
   }
 
-  const dim3 grid(static_cast<uint32_t>(seq_len), 12u,
+  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+  const dim3 grid(static_cast<uint32_t>(seq_len), y_blks,
                   static_cast<uint32_t>(batch));
   const at::cuda::OptionalCUDAGuard guard(projected.device());
   dit_fused_qkv_qknorm_rope_kv_kernel<<<grid,
@@ -1836,6 +1858,7 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
       seq_len,
       kv_len,
       kv_offset,
+      static_cast<int32_t>(num_heads),
       eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return q_out;
@@ -1860,7 +1883,12 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
   CHECK_EQ(projected_pair.dim(), 3);
   CHECK_EQ(projected_pair.size(0), 2);
   const int64_t seq_len = projected_pair.size(1);
-  CHECK_EQ(projected_pair.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_EQ(k_pos.dim(), 4);
+  CHECK_EQ(k_neg.dim(), 4);
+  const int64_t num_heads = k_pos.size(1);
+  CHECK(num_heads > 0 && num_heads <= kNumHeads);
+  CHECK_EQ(k_neg.size(1), num_heads);
+  CHECK_EQ(projected_pair.size(2), 3 * num_heads * kHeadDim);
   CHECK(projected_pair.scalar_type() == torch::kBFloat16 &&
         projected_pair.is_contiguous());
   CHECK(q_norm_weight.scalar_type() == torch::kBFloat16 &&
@@ -1873,13 +1901,9 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
   CHECK(cos_neg.sizes() == torch::IntArrayRef({seq_len, kPairsPerHead}) &&
         sin_neg.sizes() == cos_neg.sizes() && cos_neg.is_contiguous() &&
         sin_neg.is_contiguous());
-  CHECK_EQ(k_pos.dim(), 4);
-  CHECK_EQ(k_neg.dim(), 4);
   CHECK(k_pos.sizes() == v_pos.sizes() && k_neg.sizes() == v_neg.sizes());
   CHECK_EQ(k_pos.size(0), 1);
   CHECK_EQ(k_neg.size(0), 1);
-  CHECK_EQ(k_pos.size(1), kNumHeads);
-  CHECK_EQ(k_neg.size(1), kNumHeads);
   CHECK_EQ(k_pos.size(3), kHeadDim);
   CHECK_EQ(k_neg.size(3), kHeadDim);
   CHECK(k_pos.is_contiguous() && v_pos.is_contiguous() &&
@@ -1887,12 +1911,13 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
   CHECK_LE(kv_offset_pos + seq_len, k_pos.size(2));
   CHECK_LE(kv_offset_neg + seq_len, k_neg.size(2));
 
-  auto q_out = torch::empty({2, kNumHeads, seq_len, kHeadDim},
+  auto q_out = torch::empty({2, num_heads, seq_len, kHeadDim},
                             projected_pair.options());
   if (seq_len == 0) {
     return q_out;
   }
-  const dim3 grid(static_cast<uint32_t>(seq_len), 12u, 2u);
+  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+  const dim3 grid(static_cast<uint32_t>(seq_len), y_blks, 2u);
   const at::cuda::OptionalCUDAGuard guard(projected_pair.device());
   dit_fused_qkv_qknorm_rope_kv_pair_kernel<<<grid,
                                              256,
@@ -1918,6 +1943,7 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
       k_neg.size(2),
       kv_offset_neg,
       seq_len,
+      static_cast<int32_t>(num_heads),
       eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return q_out;
@@ -1935,10 +1961,12 @@ torch::Tensor dit_fused_qkv_qknorm_rope_sp_pack_bf16(
   CHECK_EQ(projected.dim(), 3);
   CHECK_EQ(projected.size(0), 1);
   const int64_t s_loc = projected.size(1);
-  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_EQ(projected.size(2) % (3 * kHeadDim), 0);
+  const int64_t num_heads = projected.size(2) / (3 * kHeadDim);
+  CHECK(num_heads > 0 && num_heads <= kNumHeads);
   CHECK_GT(sp_size, 1);
-  CHECK_EQ(kNumHeads % sp_size, 0);
-  const int64_t h_loc = kNumHeads / sp_size;
+  CHECK_EQ(num_heads % sp_size, 0);
+  const int64_t h_loc = num_heads / sp_size;
   CHECK(projected.scalar_type() == torch::kBFloat16 &&
         projected.is_contiguous());
   CHECK(q_norm_weight.scalar_type() == torch::kBFloat16 &&
@@ -1954,7 +1982,8 @@ torch::Tensor dit_fused_qkv_qknorm_rope_sp_pack_bf16(
   if (s_loc == 0) {
     return send_buf;
   }
-  const dim3 grid(static_cast<uint32_t>(s_loc), 12u, 1u);
+  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+  const dim3 grid(static_cast<uint32_t>(s_loc), y_blks, 1u);
   const at::cuda::OptionalCUDAGuard guard(projected.device());
   dit_fused_qkv_qknorm_rope_sp_pack_kernel<<<grid,
                                              256,
@@ -1970,6 +1999,7 @@ torch::Tensor dit_fused_qkv_qknorm_rope_sp_pack_bf16(
       sine.data_ptr<float>(),
       reinterpret_cast<__nv_bfloat16*>(send_buf.data_ptr<c10::BFloat16>()),
       s_loc,
+      static_cast<int32_t>(num_heads),
       static_cast<int32_t>(h_loc),
       eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2080,19 +2110,22 @@ void dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
   CHECK_EQ(projected.dim(), 3);
   CHECK_EQ(projected.size(0), 1);
   const int64_t s_loc = projected.size(1);
-  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_EQ(projected.size(2) % (3 * kHeadDim), 0);
+  const int64_t num_heads = projected.size(2) / (3 * kHeadDim);
+  CHECK(num_heads > 0 && num_heads <= kNumHeads);
   CHECK(projected.scalar_type() == torch::kBFloat16 &&
         projected.is_contiguous());
   CHECK_GT(sp_size, 1);
-  CHECK_EQ(kNumHeads % sp_size, 0);
-  const int64_t h_loc = kNumHeads / sp_size;
+  CHECK_EQ(num_heads % sp_size, 0);
+  const int64_t h_loc = num_heads / sp_size;
   const int64_t needed_bytes =
       sp_size * 3 * h_loc * s_loc * kHeadDim * static_cast<int64_t>(sizeof(uint16_t));
   CHECK(dst_staging != nullptr && needed_bytes <= dst_staging_bytes);
   if (s_loc == 0) {
     return;
   }
-  const dim3 grid(static_cast<uint32_t>(s_loc), 12u, 1u);
+  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+  const dim3 grid(static_cast<uint32_t>(s_loc), y_blks, 1u);
   const at::cuda::OptionalCUDAGuard guard(projected.device());
   dit_fused_qkv_qknorm_rope_sp_pack_kernel<<<grid,
                                              256,
@@ -2108,6 +2141,7 @@ void dit_fused_qkv_qknorm_rope_sp_pack_into_bf16(
       sine.data_ptr<float>(),
       reinterpret_cast<__nv_bfloat16*>(dst_staging),
       s_loc,
+      static_cast<int32_t>(num_heads),
       static_cast<int32_t>(h_loc),
       eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2257,11 +2291,14 @@ void dit_fused_qkv_qknorm_rope_sp_push_bf16(
   CHECK_EQ(projected.dim(), 3);
   CHECK_EQ(projected.size(0), 1);
   const int64_t s_loc = projected.size(1);
-  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_EQ(projected.size(2) % (3 * kHeadDim), 0);
+  const int64_t num_heads = projected.size(2) / (3 * kHeadDim);
+  CHECK(num_heads > 0 && num_heads <= kNumHeads);
   CHECK(projected.scalar_type() == torch::kBFloat16 &&
         projected.is_contiguous());
   CHECK(sp_size == 2 || sp_size == 4 || sp_size == 8);
-  const int64_t h_loc = kNumHeads / sp_size;
+  CHECK_EQ(num_heads % sp_size, 0);
+  const int64_t h_loc = num_heads / sp_size;
   const int64_t needed_bytes =
       static_cast<int64_t>(sp_size) * 3 * h_loc * s_loc * kHeadDim * 2;
   CHECK_LE(needed_bytes, slot_bytes);
@@ -2272,7 +2309,8 @@ void dit_fused_qkv_qknorm_rope_sp_push_bf16(
   for (int32_t i = 0; i < sp_size; ++i) {
     peer_dst.staging[i] = reinterpret_cast<__nv_bfloat16*>(peer_staging[i]);
   }
-  const dim3 grid(static_cast<uint32_t>(s_loc), 12u, 1u);
+  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+  const dim3 grid(static_cast<uint32_t>(s_loc), y_blks, 1u);
   const at::cuda::OptionalCUDAGuard guard(projected.device());
   dit_fused_qkv_qknorm_rope_sp_push_kernel<<<grid,
                                              256,
@@ -2289,6 +2327,7 @@ void dit_fused_qkv_qknorm_rope_sp_push_bf16(
       peer_dst,
       rank,
       s_loc,
+      static_cast<int32_t>(num_heads),
       static_cast<int32_t>(h_loc),
       eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2572,10 +2611,13 @@ void dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
   CHECK_EQ(projected.dim(), 3);
   CHECK_EQ(projected.size(0), 1);
   const int64_t s_loc = projected.size(1);
-  CHECK_EQ(projected.size(2), 3 * kNumHeads * kHeadDim);
+  CHECK_EQ(projected.size(2) % (3 * kHeadDim), 0);
+  const int64_t num_heads = projected.size(2) / (3 * kHeadDim);
+  CHECK(num_heads > 0 && num_heads <= kNumHeads);
   CHECK(projected.scalar_type() == torch::kBFloat16 && projected.is_contiguous());
   CHECK(sp_size == 2 || sp_size == 4 || sp_size == 8);
-  const int32_t h_loc = kNumHeads / sp_size;
+  CHECK_EQ(num_heads % sp_size, 0);
+  const int32_t h_loc = static_cast<int32_t>(num_heads / sp_size);
   const int64_t s_tot = static_cast<int64_t>(sp_size) * s_loc;
   if (s_loc == 0) {
     return;
@@ -2585,7 +2627,8 @@ void dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
     peer_dst.staging[i] = reinterpret_cast<__nv_bfloat16*>(
         static_cast<uint8_t*>(peer_staging[i]) + qkv_base_bytes);
   }
-  const dim3 grid(static_cast<uint32_t>(s_loc), 6u, 1u);
+  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 15) / 16);
+  const dim3 grid(static_cast<uint32_t>(s_loc), y_blks, 1u);
   const at::cuda::OptionalCUDAGuard guard(projected.device());
   dit_fused_qkv_qknorm_rope_sp_direct_push_kernel<<<
       grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
@@ -2596,6 +2639,7 @@ void dit_fused_qkv_qknorm_rope_sp_direct_push_bf16(
       sine.data_ptr<float>(),
       peer_dst,
       rank,
+      static_cast<int32_t>(num_heads),
       h_loc,
       s_loc,
       s_tot,
