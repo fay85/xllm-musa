@@ -1158,7 +1158,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       }
       const bool need_mccl_sync =
           ((sp_size_ > 1) && !sp_ipc_active) ||
-          ((tp_size_ > 1) && !tp_custom_ar_active);
+          ((tp_size_ > 1) && !tp_custom_ar_active) ||
+          (use_cfg && cfg_size_ > 1);
       const bool use_fused_hit_graph =
           !use_cfg && cfg_size_ == 1 && positive_ts != nullptr &&
           positive_cache != nullptr && positive_cache->ready() &&

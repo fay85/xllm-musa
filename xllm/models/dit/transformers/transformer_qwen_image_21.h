@@ -1803,7 +1803,7 @@ class AttentionImpl final : public torch::nn::Module {
         const int64_t prefix = geometry.prefix_tokens();
         const int64_t s_loc = geometry.shard_tokens();
         const int64_t s_tot = sp_size * s_loc;
-        const auto* sp_ipc = (!output_fp8_ && sp->group() != nullptr)
+        const auto* sp_ipc = (sp->group() != nullptr)
                                  ? sp->group()->sp_ipc_handle()
                                  : nullptr;
         const int64_t qkv_bytes = sp_size * 3 * h_loc * s_loc * head_dim_ * 2;
@@ -1824,19 +1824,26 @@ class AttentionImpl final : public torch::nn::Module {
           const int64_t q_bytes = align256(h_loc * s_tot * head_dim_ * 2);
           const int64_t kv_bytes = align256(h_loc * kv_len * head_dim_ * 2);
           const int64_t out_bytes = s_loc * heads_ * head_dim_ * 2;
-          constexpr int64_t kDirectQkvSlotBytes = 60LL * 1024 * 1024;
-          constexpr int64_t kDirectOutSlotBytes = 20LL * 1024 * 1024;
+          const int64_t total_staging =
+              sp_ipc != nullptr ? sp_ipc->total_staging_bytes : 0;
+          const int64_t direct_qkv_slot_bytes =
+              (total_staging >= 288LL * 1024 * 1024) ? (108LL * 1024 * 1024)
+                                                     : (60LL * 1024 * 1024);
+          const int64_t direct_out_slot_bytes =
+              (total_staging >= 288LL * 1024 * 1024) ? (36LL * 1024 * 1024)
+                                                     : (20LL * 1024 * 1024);
+          const int64_t pair_stride_bytes =
+              direct_qkv_slot_bytes + direct_out_slot_bytes;
           const bool use_direct =
               use_ipc && (ipc_mode == SpIpcMode::kDirect || (ipc_mode == SpIpcMode::kAuto && s_tot <= 16384)) &&
-              (sp_ipc->total_staging_bytes >= 160LL * 1024 * 1024) &&
-              (q_bytes + 2 * kv_bytes <= kDirectQkvSlotBytes) &&
-              (out_bytes <= kDirectOutSlotBytes) &&
+              (total_staging >= 2 * pair_stride_bytes) &&
+              (q_bytes + 2 * kv_bytes <= direct_qkv_slot_bytes) &&
+              (out_bytes <= direct_out_slot_bytes) &&
               sp_ipc_direct_allowed_tls();
           if (use_direct) {
             const int32_t pair = (sp_ipc_direct_pair_tls()++) & 1;
-            const int64_t qkv_base = pair ? (80LL * 1024 * 1024) : 0LL;
-            const int64_t out_base =
-                pair ? (140LL * 1024 * 1024) : (60LL * 1024 * 1024);
+            const int64_t qkv_base = pair ? pair_stride_bytes : 0LL;
+            const int64_t out_base = qkv_base + direct_qkv_slot_bytes;
             const int32_t ph_qkv = pair ? 2 : 0;
             const int32_t ph_out = pair ? 3 : 1;
             auto* local_base = static_cast<uint8_t*>(sp_ipc->local_staging);
@@ -1939,7 +1946,8 @@ class AttentionImpl final : public torch::nn::Module {
             }
             auto bshd_out = torch::from_blob(
                 local_out, {1, s_loc, heads_ * head_dim_}, proj_contig.options());
-            return output_->forward(bshd_out);
+            return output_fp8_ ? output_fp8_->forward(bshd_out)
+                               : output_->forward(bshd_out);
           }
           torch::Tensor q_target;
           if (use_push) {
@@ -2028,7 +2036,8 @@ class AttentionImpl final : public torch::nn::Module {
                     h_loc,
                     sp_ipc->staging_bytes,
                     proj_contig.options());
-            return output_->forward(bshd_out);
+            return output_fp8_ ? output_fp8_->forward(bshd_out)
+                               : output_->forward(bshd_out);
           }
           if (use_ipc) {
             void* slot1_dst =
@@ -2044,7 +2053,8 @@ class AttentionImpl final : public torch::nn::Module {
                 h_loc,
                 sp_ipc->staging_bytes,
                 proj_contig.options());
-            return output_->forward(bshd_out);
+            return output_fp8_ ? output_fp8_->forward(bshd_out)
+                               : output_->forward(bshd_out);
           }
           auto send_out =
               kernel::musa::dit_sp_pack_attn_out_bf16(head_output, sp_size);
@@ -2177,8 +2187,9 @@ class AttentionImpl final : public torch::nn::Module {
                       sp_ipc->staging_bytes,
                       proj_contig.options());
               auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
-              return output_->forward(
-                  torch::cat({prefix_bshd, target_bshd}, 1));
+              auto joint_bshd = torch::cat({prefix_bshd, target_bshd}, 1);
+              return output_fp8_ ? output_fp8_->forward(joint_bshd)
+                                 : output_->forward(joint_bshd);
             }
             if (use_ipc) {
               void* slot1_dst =
@@ -2195,8 +2206,9 @@ class AttentionImpl final : public torch::nn::Module {
                   sp_ipc->staging_bytes,
                   proj_contig.options());
               auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
-              return output_->forward(
-                  torch::cat({prefix_bshd, target_bshd}, 1));
+              auto joint_bshd = torch::cat({prefix_bshd, target_bshd}, 1);
+              return output_fp8_ ? output_fp8_->forward(joint_bshd)
+                                 : output_->forward(joint_bshd);
             }
             auto send_out = kernel::musa::dit_sp_pack_attn_out_bf16(
                 head_tgt_out, sp_size);
@@ -2234,8 +2246,9 @@ class AttentionImpl final : public torch::nn::Module {
                       sp_ipc->staging_bytes,
                       proj_contig.options());
               auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
-              return output_->forward(
-                  torch::cat({prefix_bshd, target_bshd}, 1));
+              auto joint_bshd = torch::cat({prefix_bshd, target_bshd}, 1);
+              return output_fp8_ ? output_fp8_->forward(joint_bshd)
+                                 : output_->forward(joint_bshd);
             }
             if (use_ipc) {
               void* slot1_dst =
@@ -2253,8 +2266,9 @@ class AttentionImpl final : public torch::nn::Module {
                   sp_ipc->staging_bytes,
                   proj_contig.options());
               auto prefix_bshd = kernel::musa::dit_bhsd_to_bshd_bf16(prefix_out);
-              return output_->forward(
-                  torch::cat({prefix_bshd, target_bshd}, 1));
+              auto joint_bshd = torch::cat({prefix_bshd, target_bshd}, 1);
+              return output_fp8_ ? output_fp8_->forward(joint_bshd)
+                                 : output_->forward(joint_bshd);
             }
             auto send_out = kernel::musa::dit_sp_pack_attn_out_bf16(
                 head_output.slice(2, prefix), sp_size);
@@ -3531,6 +3545,9 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
         const auto out_scale = norm_->compute_scale(time, active_layout, decode);
         const bool fp8_blocks = all_blocks_fp8_;
         if (fp8_blocks) {
+          qwen_image_21::AttentionImpl::sp_ipc_direct_pair_tls() = 0;
+          qwen_image_21::AttentionImpl::sp_ipc_direct_allowed_tls() =
+              decode && ((config_.num_layers % 2) == 0);
           auto [q_in, s_in] = kernel::musa::dit_adaln_fp8(
               joint, block_modulation.scale1, eps);
           for (int64_t index = 0; index < config_.num_layers; ++index) {
@@ -3676,6 +3693,9 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
         config_.num_layers > 0) {
       const bool fp8_blocks = all_blocks_fp8_;
       if (fp8_blocks) {
+        qwen_image_21::AttentionImpl::sp_ipc_direct_pair_tls() = 0;
+        qwen_image_21::AttentionImpl::sp_ipc_direct_allowed_tls() =
+            ((config_.num_layers % 2) == 0);
         auto [q_in, s_in] =
             kernel::musa::dit_adaln_fp8(joint, block_modulation.scale1, eps);
         for (int64_t index = 0; index < config_.num_layers; ++index) {

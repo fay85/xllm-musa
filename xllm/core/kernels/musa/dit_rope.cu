@@ -172,6 +172,204 @@ dit_fused_qkv_qknorm_rope_kv_kernel(
   }
 }
 
+// Wave 7: Token-tiled 128-bit single-head contiguous burst QKV+QKNorm+RoPE+KV.
+// 16 threads/token (bf16x8_t = 128b), 16 tokens/CTA = 4 KiB contiguous writes per head!
+template <int32_t TileT>
+__global__ void __launch_bounds__(256, 4)
+dit_fused_qkv_qknorm_rope_kv_tiled_kernel(
+    const __nv_bfloat16* __restrict__ projected,
+    const __nv_bfloat16* __restrict__ q_norm_weight,
+    const __nv_bfloat16* __restrict__ k_norm_weight,
+    const float* __restrict__ cosine,
+    const float* __restrict__ sine,
+    __nv_bfloat16* __restrict__ q_dst,
+    __nv_bfloat16* __restrict__ k_dst,
+    __nv_bfloat16* __restrict__ v_dst,
+    int64_t seq_len,
+    int64_t kv_len,
+    int64_t kv_offset,
+    int32_t num_heads,
+    float eps) {
+  typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
+  typedef float f32x8_t __attribute__((ext_vector_type(8)));
+
+  const int32_t hw = static_cast<int32_t>(threadIdx.x) >> 4;
+  const int32_t lane16 = static_cast<int32_t>(threadIdx.x) & 15;
+  const int32_t kh = static_cast<int32_t>(blockIdx.y);
+  const int32_t kind = kh / num_heads;
+  const int32_t head = kh - kind * num_heads;
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  const int64_t s_start = static_cast<int64_t>(blockIdx.x) * TileT;
+  const int64_t tok_stride = static_cast<int64_t>(3) * num_heads * kHeadDim;
+  const int64_t src_head_off =
+      (b * seq_len) * tok_stride +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
+      static_cast<int64_t>(head) * kHeadDim;
+
+  if (kind == 2) {
+    uint4* dst_base = reinterpret_cast<uint4*>(
+        v_dst + ((b * num_heads + head) * kv_len + kv_offset) * kHeadDim);
+    for (int32_t t = hw; t < TileT; t += 16) {
+      const int64_t s = s_start + t;
+      if (s < seq_len) {
+        const uint4 raw = reinterpret_cast<const uint4*>(
+            projected + src_head_off + s * tok_stride)[lane16];
+        dst_base[s * 16 + lane16] = raw;
+      }
+    }
+    return;
+  }
+
+  const __nv_bfloat16* w_ptr = (kind == 0) ? q_norm_weight : k_norm_weight;
+  const f32x8_t wv = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(w_ptr)[lane16], f32x8_t);
+  uint4* dst_base = (kind == 0)
+      ? reinterpret_cast<uint4*>(
+            q_dst + (b * num_heads + head) * seq_len * kHeadDim)
+      : reinterpret_cast<uint4*>(
+            k_dst + ((b * num_heads + head) * kv_len + kv_offset) * kHeadDim);
+
+  for (int32_t t = hw; t < TileT; t += 16) {
+    const int64_t s = s_start + t;
+    if (s < seq_len) {
+      const bf16x8_t raw = reinterpret_cast<const bf16x8_t*>(
+          projected + src_head_off + s * tok_stride)[lane16];
+      const f32x8_t fv = __builtin_convertvector(raw, f32x8_t);
+      float sq = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3] +
+                 fv[4] * fv[4] + fv[5] * fv[5] + fv[6] * fv[6] + fv[7] * fv[7];
+#pragma unroll
+      for (int32_t off = 8; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      }
+      const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+      f32x8_t rv;
+      {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+        rv = (fv * inv_rms) * wv;
+      }
+      const float4 c =
+          reinterpret_cast<const float4*>(cosine + s * kPairsPerHead)[lane16];
+      const float4 sn =
+          reinterpret_cast<const float4*>(sine + s * kPairsPerHead)[lane16];
+      const f32x8_t out_f = {
+          rv[0] * c.x - rv[1] * sn.x, rv[0] * sn.x + rv[1] * c.x,
+          rv[2] * c.y - rv[3] * sn.y, rv[2] * sn.y + rv[3] * c.y,
+          rv[4] * c.z - rv[5] * sn.z, rv[4] * sn.z + rv[5] * c.z,
+          rv[6] * c.w - rv[7] * sn.w, rv[6] * sn.w + rv[7] * c.w,
+      };
+      union { bf16x8_t bv; uint4 uv; } box;
+      box.bv = __builtin_convertvector(out_f, bf16x8_t);
+      dst_base[s * 16 + lane16] = box.uv;
+    }
+  }
+}
+
+template <int32_t TileT>
+__global__ void __launch_bounds__(256, 4)
+dit_fused_qkv_qknorm_rope_kv_pair_tiled_kernel(
+    const __nv_bfloat16* __restrict__ projected,
+    const __nv_bfloat16* __restrict__ q_norm_weight,
+    const __nv_bfloat16* __restrict__ k_norm_weight,
+    const float* __restrict__ cos_pos,
+    const float* __restrict__ sin_pos,
+    const float* __restrict__ cos_neg,
+    const float* __restrict__ sin_neg,
+    __nv_bfloat16* __restrict__ q_dst,
+    __nv_bfloat16* __restrict__ k_pos,
+    __nv_bfloat16* __restrict__ v_pos,
+    int64_t kv_len_pos,
+    int64_t kv_offset_pos,
+    __nv_bfloat16* __restrict__ k_neg,
+    __nv_bfloat16* __restrict__ v_neg,
+    int64_t kv_len_neg,
+    int64_t kv_offset_neg,
+    int64_t seq_len,
+    int32_t num_heads,
+    float eps) {
+  typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
+  typedef float f32x8_t __attribute__((ext_vector_type(8)));
+
+  const int32_t hw = static_cast<int32_t>(threadIdx.x) >> 4;
+  const int32_t lane16 = static_cast<int32_t>(threadIdx.x) & 15;
+  const int32_t kh = static_cast<int32_t>(blockIdx.y);
+  const int32_t kind = kh / num_heads;
+  const int32_t head = kh - kind * num_heads;
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  const int64_t s_start = static_cast<int64_t>(blockIdx.x) * TileT;
+  const int64_t tok_stride = static_cast<int64_t>(3) * num_heads * kHeadDim;
+  const int64_t src_head_off =
+      (b * seq_len) * tok_stride +
+      static_cast<int64_t>(kind) * (static_cast<int64_t>(num_heads) * kHeadDim) +
+      static_cast<int64_t>(head) * kHeadDim;
+  const int64_t kv_len = (b == 0) ? kv_len_pos : kv_len_neg;
+  const int64_t kv_off = (b == 0) ? kv_offset_pos : kv_offset_neg;
+
+  if (kind == 2) {
+    __nv_bfloat16* v_ptr = (b == 0) ? v_pos : v_neg;
+    uint4* dst_base = reinterpret_cast<uint4*>(
+        v_ptr + (static_cast<int64_t>(head) * kv_len + kv_off) * kHeadDim);
+    for (int32_t t = hw; t < TileT; t += 16) {
+      const int64_t s = s_start + t;
+      if (s < seq_len) {
+        const uint4 raw = reinterpret_cast<const uint4*>(
+            projected + src_head_off + s * tok_stride)[lane16];
+        dst_base[s * 16 + lane16] = raw;
+      }
+    }
+    return;
+  }
+
+  const __nv_bfloat16* w_ptr = (kind == 0) ? q_norm_weight : k_norm_weight;
+  const f32x8_t wv = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(w_ptr)[lane16], f32x8_t);
+  const float* cos_ptr = (b == 0) ? cos_pos : cos_neg;
+  const float* sin_ptr = (b == 0) ? sin_pos : sin_neg;
+  uint4* dst_base = (kind == 0)
+      ? reinterpret_cast<uint4*>(
+            q_dst + (b * num_heads + head) * seq_len * kHeadDim)
+      : reinterpret_cast<uint4*>(
+            ((b == 0) ? k_pos : k_neg) +
+            (static_cast<int64_t>(head) * kv_len + kv_off) * kHeadDim);
+
+  for (int32_t t = hw; t < TileT; t += 16) {
+    const int64_t s = s_start + t;
+    if (s < seq_len) {
+      const bf16x8_t raw = reinterpret_cast<const bf16x8_t*>(
+          projected + src_head_off + s * tok_stride)[lane16];
+      const f32x8_t fv = __builtin_convertvector(raw, f32x8_t);
+      float sq = fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3] +
+                 fv[4] * fv[4] + fv[5] * fv[5] + fv[6] * fv[6] + fv[7] * fv[7];
+#pragma unroll
+      for (int32_t off = 8; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+      }
+      const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+      f32x8_t rv;
+      {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+        rv = (fv * inv_rms) * wv;
+      }
+      const float4 c =
+          reinterpret_cast<const float4*>(cos_ptr + s * kPairsPerHead)[lane16];
+      const float4 sn =
+          reinterpret_cast<const float4*>(sin_ptr + s * kPairsPerHead)[lane16];
+      const f32x8_t out_f = {
+          rv[0] * c.x - rv[1] * sn.x, rv[0] * sn.x + rv[1] * c.x,
+          rv[2] * c.y - rv[3] * sn.y, rv[2] * sn.y + rv[3] * c.y,
+          rv[4] * c.z - rv[5] * sn.z, rv[4] * sn.z + rv[5] * c.z,
+          rv[6] * c.w - rv[7] * sn.w, rv[6] * sn.w + rv[7] * c.w,
+      };
+      union { bf16x8_t bv; uint4 uv; } box;
+      box.bv = __builtin_convertvector(out_f, bf16x8_t);
+      dst_base[s * 16 + lane16] = box.uv;
+    }
+  }
+}
+
 
 __global__ void dit_fused_qkv_qknorm_rope_kv_pair_kernel(
     const __nv_bfloat16* __restrict__ projected,
@@ -1683,6 +1881,56 @@ dit_sp_attn_out_direct_push_bshd_h4_v2_kernel(
   }
 }
 
+// Peer-interleaved Direct BSHD Push V2 for h_loc == 8 (CFG2xSP4: 2 KiB contiguous burst/token,
+// 128 threads/token, 2 tokens/CTA, STWT, optional end-of-kernel fused leader barrier).
+template <int32_t P, int32_t TileT, int32_t FusedBar, int32_t MinBlocks>
+__global__ void __launch_bounds__(256, MinBlocks)
+dit_sp_attn_out_direct_push_bshd_h8_v2_kernel(
+    const uint4* __restrict__ attn_out,
+    SpIpcWritePeers peer_out_bshd,
+    SpIpcSignalPeers sigs,
+    int32_t rank,
+    int64_t s_loc,
+    int64_t stride_h_u4,
+    int64_t stride_s_u4,
+    int32_t phase) {
+  const int32_t tok_in_wave = static_cast<int32_t>(threadIdx.x) >> 7;  // 0..1
+  const int32_t within = static_cast<int32_t>(threadIdx.x) & 127;
+  const int32_t h = within >> 4;        // 0..7
+  const int32_t vec_lane = within & 15; // 0..15
+
+  const int64_t n_t_tiles = (s_loc + TileT - 1) / TileT;
+  const int64_t total_work = n_t_tiles * P;
+  constexpr int64_t total_heads = static_cast<int64_t>(P) * 8;
+  const int64_t global_h = static_cast<int64_t>(rank) * 8 + h;
+  const int64_t h_off = static_cast<int64_t>(h) * stride_h_u4;
+
+  for (int64_t w = static_cast<int64_t>(blockIdx.x); w < total_work;
+       w += static_cast<int64_t>(gridDim.x)) {
+    const int32_t p_idx = static_cast<int32_t>(w % P);
+    const int64_t t_tile = w / P;
+    const int32_t dst_rank = (rank + 1 + p_idx) % P;
+    uint4* peer_out = reinterpret_cast<uint4*>(peer_out_bshd.staging[dst_rank]);
+    const int64_t s_start = t_tile * TileT;
+    const int64_t src_base =
+        h_off + static_cast<int64_t>(dst_rank) * s_loc * stride_s_u4 + vec_lane;
+
+    for (int32_t t = tok_in_wave; t < TileT; t += 2) {
+      const int64_t s = s_start + t;
+      if (s < s_loc) {
+        const uint4 val = attn_out[src_base + s * stride_s_u4];
+        sp_v2_store_u4(&peer_out[(s * total_heads + global_h) * 16 + vec_lane], val);
+      }
+    }
+  }
+
+  if constexpr (FusedBar == 1) {
+    sp_v2_leader_barrier_end<P, 0>(sigs, rank, phase);
+  } else if constexpr (FusedBar == 2) {
+    sp_v2_leader_barrier_end<P, 1>(sigs, rank, phase);
+  }
+}
+
 // Peer-interleaved generic Direct BSHD Push V2 fallback for h_loc != 4 (e.g. TP1xSP4/SP2).
 template <int32_t P>
 __global__ void __launch_bounds__(256, 4)
@@ -2150,30 +2398,56 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_bf16(
     return q_out;
   }
 
-  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
-  const dim3 grid(static_cast<uint32_t>(seq_len), y_blks,
-                  static_cast<uint32_t>(batch));
   const at::cuda::OptionalCUDAGuard guard(projected.device());
-  dit_fused_qkv_qknorm_rope_kv_kernel<<<grid,
-                                        256,
-                                        0,
-                                        at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(
-          projected.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(
-          q_norm_weight.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(
-          k_norm_weight.data_ptr<c10::BFloat16>()),
-      cosine.data_ptr<float>(),
-      sine.data_ptr<float>(),
-      reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(k_dst.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(v_dst.data_ptr<c10::BFloat16>()),
-      seq_len,
-      kv_len,
-      kv_offset,
-      static_cast<int32_t>(num_heads),
-      eps);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  static const bool use_tiled_rope = []() {
+    const char* env = std::getenv("XLLM_DIT_ROPE_V2");
+    return !(env != nullptr && std::string_view(env) == "0");
+  }();
+  if (use_tiled_rope && seq_len >= 64) {
+    constexpr int32_t kTileT = 16;
+    const dim3 grid(static_cast<uint32_t>((seq_len + kTileT - 1) / kTileT),
+                    static_cast<uint32_t>(3 * num_heads),
+                    static_cast<uint32_t>(batch));
+    dit_fused_qkv_qknorm_rope_kv_tiled_kernel<kTileT><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(
+            projected.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(
+            q_norm_weight.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(
+            k_norm_weight.data_ptr<c10::BFloat16>()),
+        cosine.data_ptr<float>(),
+        sine.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(k_dst.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(v_dst.data_ptr<c10::BFloat16>()),
+        seq_len,
+        kv_len,
+        kv_offset,
+        static_cast<int32_t>(num_heads),
+        eps);
+  } else {
+    const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+    const dim3 grid(static_cast<uint32_t>(seq_len), y_blks,
+                    static_cast<uint32_t>(batch));
+    dit_fused_qkv_qknorm_rope_kv_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(
+            projected.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(
+            q_norm_weight.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(
+            k_norm_weight.data_ptr<c10::BFloat16>()),
+        cosine.data_ptr<float>(),
+        sine.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(k_dst.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(v_dst.data_ptr<c10::BFloat16>()),
+        seq_len,
+        kv_len,
+        kv_offset,
+        static_cast<int32_t>(num_heads),
+        eps);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return q_out;
 }
@@ -2230,35 +2504,68 @@ torch::Tensor dit_fused_qkv_qknorm_rope_kv_pair_bf16(
   if (seq_len == 0) {
     return q_out;
   }
-  const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
-  const dim3 grid(static_cast<uint32_t>(seq_len), y_blks, 2u);
   const at::cuda::OptionalCUDAGuard guard(projected_pair.device());
-  dit_fused_qkv_qknorm_rope_kv_pair_kernel<<<grid,
-                                             256,
-                                             0,
-                                             at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(
-          projected_pair.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(
-          q_norm_weight.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(
-          k_norm_weight.data_ptr<c10::BFloat16>()),
-      cos_pos.data_ptr<float>(),
-      sin_pos.data_ptr<float>(),
-      cos_neg.data_ptr<float>(),
-      sin_neg.data_ptr<float>(),
-      reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(k_pos.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(v_pos.data_ptr<c10::BFloat16>()),
-      k_pos.size(2),
-      kv_offset_pos,
-      reinterpret_cast<__nv_bfloat16*>(k_neg.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(v_neg.data_ptr<c10::BFloat16>()),
-      k_neg.size(2),
-      kv_offset_neg,
-      seq_len,
-      static_cast<int32_t>(num_heads),
-      eps);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  static const bool use_tiled_rope_pair = []() {
+    const char* env = std::getenv("XLLM_DIT_ROPE_V2");
+    return !(env != nullptr && std::string_view(env) == "0");
+  }();
+  if (use_tiled_rope_pair && seq_len >= 64) {
+    constexpr int32_t kTileT = 16;
+    const dim3 grid(static_cast<uint32_t>((seq_len + kTileT - 1) / kTileT),
+                    static_cast<uint32_t>(3 * num_heads),
+                    2u);
+    dit_fused_qkv_qknorm_rope_kv_pair_tiled_kernel<kTileT>
+        <<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(
+                projected_pair.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(
+                q_norm_weight.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(
+                k_norm_weight.data_ptr<c10::BFloat16>()),
+            cos_pos.data_ptr<float>(),
+            sin_pos.data_ptr<float>(),
+            cos_neg.data_ptr<float>(),
+            sin_neg.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(k_pos.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(v_pos.data_ptr<c10::BFloat16>()),
+            k_pos.size(2),
+            kv_offset_pos,
+            reinterpret_cast<__nv_bfloat16*>(k_neg.data_ptr<c10::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(v_neg.data_ptr<c10::BFloat16>()),
+            k_neg.size(2),
+            kv_offset_neg,
+            seq_len,
+            static_cast<int32_t>(num_heads),
+            eps);
+  } else {
+    const uint32_t y_blks = static_cast<uint32_t>((3 * num_heads + 7) / 8);
+    const dim3 grid(static_cast<uint32_t>(seq_len), y_blks, 2u);
+    dit_fused_qkv_qknorm_rope_kv_pair_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(
+            projected_pair.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(
+            q_norm_weight.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(
+            k_norm_weight.data_ptr<c10::BFloat16>()),
+        cos_pos.data_ptr<float>(),
+        sin_pos.data_ptr<float>(),
+        cos_neg.data_ptr<float>(),
+        sin_neg.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(k_pos.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(v_pos.data_ptr<c10::BFloat16>()),
+        k_pos.size(2),
+        kv_offset_pos,
+        reinterpret_cast<__nv_bfloat16*>(k_neg.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(v_neg.data_ptr<c10::BFloat16>()),
+        k_neg.size(2),
+        kv_offset_neg,
+        seq_len,
+        static_cast<int32_t>(num_heads),
+        eps);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return q_out;
 }
@@ -3162,7 +3469,13 @@ void dit_fused_qkv_qknorm_rope_sp_direct_push_v2_bf16(
   const int64_t qkv_tiles = ((s_loc + kTileT - 1) / kTileT) * static_cast<int64_t>(3 * h_loc) * sp_size;
   const int64_t pfx_tiles = (static_cast<int64_t>(h_loc) * prefix * 16 + 255) / 256;
   const int64_t total_work = qkv_tiles + pfx_tiles;
-  const bool use_fused = (sync_mode == 0 && s_loc <= 128 && total_work > 0);
+  const bool need_post_flush = (sync_mode != 0);
+  static const int64_t fused_max_s = []() {
+    const char* e = std::getenv("XLLM_SP_V2_QKV_FUSED_MAX_S");
+    return (e != nullptr && e[0] != '\0') ? std::stoll(e) : 128LL;
+  }();
+  const bool use_fused =
+      (!need_post_flush && s_loc <= fused_max_s && total_work > 0);
   const uint32_t grid = static_cast<uint32_t>(
       use_fused ? std::min<int64_t>(total_work, 240) : total_work);
 
@@ -3178,11 +3491,13 @@ void dit_fused_qkv_qknorm_rope_sp_direct_push_v2_bf16(
   do {                                                                         \
     if (use_fused) {                                                           \
       if (h_loc == 4) { LAUNCH_QKV_V2(PVAL, 4, 1); }                           \
+      else if (h_loc == 8) { LAUNCH_QKV_V2(PVAL, 8, 1); }                      \
       else { LAUNCH_QKV_V2(PVAL, 0, 1); }                                      \
     } else {                                                                   \
       if (h_loc == 4) { LAUNCH_QKV_V2(PVAL, 4, 0); }                           \
+      else if (h_loc == 8) { LAUNCH_QKV_V2(PVAL, 8, 0); }                      \
       else { LAUNCH_QKV_V2(PVAL, 0, 0); }                                      \
-      if (sync_mode == 0) {                                                    \
+      if (!need_post_flush) {                                                  \
         dit_sp_ipc_v2_sep_1cta_barrier_kernel<PVAL, 0><<<1, 128, 0, stream>>>( \
             sigs, rank, phase);                                                \
       } else {                                                                 \
@@ -3238,10 +3553,12 @@ void dit_sp_attn_out_direct_push_bshd_v2_bf16(
   const int64_t stride_h_u4 = attn_out.stride(1) / 8;
   const int64_t stride_s_u4 = attn_out.stride(2) / 8;
 
+  const bool need_post_flush = (sync_mode != 0);
+
 #define DISPATCH_OUT_P(PVAL)                                                   \
   do {                                                                         \
     if (h_loc == 4) {                                                          \
-      if (sync_mode == 0) {                                                    \
+      if (!need_post_flush) {                                                  \
         if (s_loc <= 128) {                                                    \
           const int64_t tw = ((s_loc + 15) / 16) * PVAL;                       \
           const uint32_t g = static_cast<uint32_t>(std::min<int64_t>(tw, 240));\
@@ -3266,6 +3583,24 @@ void dit_sp_attn_out_direct_push_bshd_v2_bf16(
         dit_sp_ipc_v2_sep_1cta_barrier_kernel<PVAL, 1><<<1, 128, 0, stream>>>( \
             sigs, rank, phase);                                                \
       }                                                                        \
+    } else if (h_loc == 8) {                                                   \
+      if (!need_post_flush) {                                                  \
+        const int64_t tw = ((s_loc + 7) / 8) * PVAL;                           \
+        const uint32_t g = static_cast<uint32_t>(                              \
+            std::min<int64_t>(tw, (s_loc <= 256) ? 240 : 120));                \
+        dit_sp_attn_out_direct_push_bshd_h8_v2_kernel<PVAL, 8, 1, 2>           \
+            <<<g, 256, 0, stream>>>(                                           \
+                src_ptr, peer_dst, sigs, rank, s_loc, stride_h_u4,             \
+                stride_s_u4, phase);                                           \
+      } else {                                                                 \
+        const uint32_t g = static_cast<uint32_t>(((s_loc + 7) / 8) * PVAL);    \
+        dit_sp_attn_out_direct_push_bshd_h8_v2_kernel<PVAL, 8, 0, 4>           \
+            <<<g, 256, 0, stream>>>(                                           \
+                src_ptr, peer_dst, sigs, rank, s_loc, stride_h_u4,             \
+                stride_s_u4, phase);                                           \
+        dit_sp_ipc_v2_sep_1cta_barrier_kernel<PVAL, 1><<<1, 128, 0, stream>>>( \
+            sigs, rank, phase);                                                \
+      }                                                                        \
     } else {                                                                   \
       const uint32_t g =                                                       \
           static_cast<uint32_t>(((s_loc + 15) / 16) * h_loc * PVAL);           \
@@ -3273,7 +3608,7 @@ void dit_sp_attn_out_direct_push_bshd_v2_bf16(
           <<<g, 256, 0, stream>>>(                                             \
               src_ptr, peer_dst, rank, s_loc, static_cast<int32_t>(h_loc),     \
               stride_h_u4, stride_s_u4);                                       \
-      if (sync_mode == 0) {                                                    \
+      if (!need_post_flush) {                                                  \
         dit_sp_ipc_v2_sep_1cta_barrier_kernel<PVAL, 0><<<1, 128, 0, stream>>>( \
             sigs, rank, phase);                                                \
       } else {                                                                 \

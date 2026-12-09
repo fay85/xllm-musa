@@ -265,12 +265,15 @@ class ProcessGroupImpl : public ProcessGroup {
     const c10::DeviceGuard guard(device);
     constexpr int64_t kSignalBytes = 65536;
     const bool is_vae = (group_name == "vae_group");
+    const bool large_sp = (!is_vae && rank_size <= 4);
     const int64_t kSlotBytes =
-        is_vae ? (16LL * 1024 * 1024) : (64LL * 1024 * 1024);
-    // sp_group: 160 MiB supports both legacy 2x64 MiB and Wave 4A 2-pair direct push
-    // (2x(60+20) MiB) or 4x32 MiB dual-stream overlap; vae_group: 2x16 MiB.
+        is_vae ? (16LL * 1024 * 1024)
+               : (large_sp ? (144LL * 1024 * 1024) : (64LL * 1024 * 1024));
+    // sp_group: 160 MiB for SP8 (2x(60+20) MiB), 288 MiB for SP4/SP2 (2x(108+36) MiB,
+    // unlocking CFG2xSP4 2048x2048 direct push without MCCL fallback); vae_group: 2x16 MiB.
     const int64_t kStagingBytes =
-        is_vae ? (2 * kSlotBytes) : (160LL * 1024 * 1024);
+        is_vae ? (2 * kSlotBytes)
+               : (large_sp ? (288LL * 1024 * 1024) : (160LL * 1024 * 1024));
     void* local_sig = nullptr;
     void* local_buf = nullptr;
     musaIpcMemHandle_t sig_h{};

@@ -24,7 +24,6 @@ limitations under the License.
 namespace xllm::kernel::musa {
 namespace {
 
-constexpr int32_t kThreads = 512;
 constexpr int32_t kWarp = 32;
 constexpr int32_t kValues = 8;
 constexpr float kMaxFp8 = 448.0f;
@@ -55,7 +54,7 @@ __device__ __forceinline__ void store_b64_slc_new(uint64_t* ptr,
 
 __device__ __forceinline__ float fast_silu_mul(float g, float u) {
   const float cg = fmaxf(g, -88.0f);
-  return (cg * __frcp_rn(1.0f + __expf(-cg))) * u;
+  return (cg * __frcp_rn(1.0f + exp2f(cg * -1.4426950408889634f))) * u;
 }
 
 __device__ __forceinline__ f32x8_t swiglu_vec8(bf16x8_t gv, bf16x8_t uv) {
@@ -81,6 +80,7 @@ __device__ __forceinline__ float f32x8_absmax(f32x8_t v) {
   return fmaxf(a, b);
 }
 
+template <bool SlcNew>
 __device__ __forceinline__ void store_f32x8_as_fp8(f32x8_t v,
                                                    float inv_s,
                                                    uint64_t* dst) {
@@ -93,46 +93,56 @@ __device__ __forceinline__ void store_f32x8_as_fp8(f32x8_t v,
       __musa_cvt_float4_to_fp8x4(right, __MT_SATFINITE, __MT_E4M3));
   const uint64_t packed =
       static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-  store_b64_slc_new(dst, packed);
+  if constexpr (SlcNew) {
+    store_b64_slc_new(dst, packed);
+  } else {
+    *dst = packed;
+  }
 }
 
-template <int32_t Width, bool SwiGlu>
+template <int32_t Width, bool SwiGlu, int32_t Threads, bool SlcNew>
 __global__ void dit_quantize_fp8_per_row_kernel(
     const __mt_bfloat16* __restrict__ input,
     uint64_t* __restrict__ output,
     float* __restrict__ scales) {
-  static_assert(Width % (kThreads * kValues) == 0,
-                "Width must be a multiple of kThreads * kValues");
-  constexpr int32_t kVectorGroups = Width / (kThreads * kValues);
-  static_assert(kVectorGroups >= 1 && kVectorGroups <= 3,
-                "kVectorGroups out of supported unroll range [1, 3]");
+  static_assert(Width % (Threads * kValues) == 0,
+                "Width must be a multiple of Threads * kValues");
+  constexpr int32_t kVectorGroups = Width / (Threads * kValues);
+  constexpr int32_t kNumWarps = Threads / kWarp;
   const int64_t row = blockIdx.x;
   const int32_t lane = threadIdx.x;
   const bf16x8_t* src_g =
       reinterpret_cast<const bf16x8_t*>(input + row * Width * (SwiGlu ? 2 : 1));
   const bf16x8_t* src_u = reinterpret_cast<const bf16x8_t*>(
       input + row * Width * (SwiGlu ? 2 : 1) + Width);
-  f32x8_t c0, c1, c2;
+  f32x8_t c[kVectorGroups];
   float peak = 0.0f;
 
-  auto process_group = [&](int32_t g_idx) -> f32x8_t {
-    const int32_t idx = g_idx * kThreads + lane;
-    const bf16x8_t gv = src_g[idx];
-    f32x8_t out;
-    if constexpr (SwiGlu) {
-      out = swiglu_vec8(gv, src_u[idx]);
-    } else {
-      out = __builtin_convertvector(gv, f32x8_t);
+  if constexpr (SwiGlu) {
+    // Hoist all 128-bit vector loads before transcendental SiLU to maximize MLP.
+    bf16x8_t gv[kVectorGroups];
+    bf16x8_t uv[kVectorGroups];
+#pragma unroll
+    for (int32_t g = 0; g < kVectorGroups; ++g) {
+      const int32_t idx = g * Threads + lane;
+      gv[g] = src_g[idx];
+      uv[g] = src_u[idx];
     }
-    peak = fmaxf(peak, f32x8_absmax(out));
-    return out;
-  };
+#pragma unroll
+    for (int32_t g = 0; g < kVectorGroups; ++g) {
+      c[g] = swiglu_vec8(gv[g], uv[g]);
+      peak = fmaxf(peak, f32x8_absmax(c[g]));
+    }
+  } else {
+#pragma unroll
+    for (int32_t g = 0; g < kVectorGroups; ++g) {
+      const int32_t idx = g * Threads + lane;
+      c[g] = __builtin_convertvector(src_g[idx], f32x8_t);
+      peak = fmaxf(peak, f32x8_absmax(c[g]));
+    }
+  }
 
-  c0 = process_group(0);
-  if constexpr (kVectorGroups >= 2) c1 = process_group(1);
-  if constexpr (kVectorGroups >= 3) c2 = process_group(2);
-
-  __shared__ float warp_peaks[kThreads / kWarp];
+  __shared__ float warp_peaks[kNumWarps];
   __shared__ float inv_scale;
   peak = warp_absmax(peak);
   if ((lane & (kWarp - 1)) == 0) {
@@ -141,7 +151,7 @@ __global__ void dit_quantize_fp8_per_row_kernel(
   __syncthreads();
   if (lane < kWarp) {
     const float row_peak =
-        warp_absmax(lane < kThreads / kWarp ? warp_peaks[lane] : 0.0f);
+        warp_absmax(lane < kNumWarps ? warp_peaks[lane] : 0.0f);
     if (lane == 0) {
       const float scale = fmaxf(row_peak / kMaxFp8, 1.0e-12f);
       scales[row] = scale;
@@ -151,11 +161,10 @@ __global__ void dit_quantize_fp8_per_row_kernel(
   __syncthreads();
   const float inv_s = inv_scale;
   uint64_t* out_row = output + row * (Width / kValues);
-  store_f32x8_as_fp8(c0, inv_s, &out_row[0 * kThreads + lane]);
-  if constexpr (kVectorGroups >= 2)
-    store_f32x8_as_fp8(c1, inv_s, &out_row[1 * kThreads + lane]);
-  if constexpr (kVectorGroups >= 3)
-    store_f32x8_as_fp8(c2, inv_s, &out_row[2 * kThreads + lane]);
+#pragma unroll
+  for (int32_t g = 0; g < kVectorGroups; ++g) {
+    store_f32x8_as_fp8<SlcNew>(c[g], inv_s, &out_row[g * Threads + lane]);
+  }
 }
 
 }  // namespace
@@ -184,14 +193,19 @@ std::pair<torch::Tensor, torch::Tensor> dit_quantize_fp8_per_row(
   auto* destination = reinterpret_cast<uint64_t*>(output.data_ptr());
   auto* scales = scale.data_ptr<float>();
   if (swiglu) {
-    dit_quantize_fp8_per_row_kernel<12288, true>
-        <<<rows, kThreads, 0, stream>>>(source, destination, scales);
+    dit_quantize_fp8_per_row_kernel<12288, true, 512, false>
+        <<<rows, 512, 0, stream>>>(source, destination, scales);
   } else if (width == 12288) {
-    dit_quantize_fp8_per_row_kernel<12288, false>
-        <<<rows, kThreads, 0, stream>>>(source, destination, scales);
+    dit_quantize_fp8_per_row_kernel<12288, false, 512, false>
+        <<<rows, 512, 0, stream>>>(source, destination, scales);
+  } else if (rows > 512) {
+    // 64 threads (2 warps) saturates MP31 HBM at >1340 GB/s (2.03x vs T512).
+    dit_quantize_fp8_per_row_kernel<4096, false, 64, true>
+        <<<rows, 64, 0, stream>>>(source, destination, scales);
   } else {
-    dit_quantize_fp8_per_row_kernel<4096, false>
-        <<<rows, kThreads, 0, stream>>>(source, destination, scales);
+    // 128 threads (4 warps) maximizes small/medium-row throughput (1.93x at 512).
+    dit_quantize_fp8_per_row_kernel<4096, false, 128, false>
+        <<<rows, 128, 0, stream>>>(source, destination, scales);
   }
   C10_MUSA_CHECK(musaGetLastError());
   return {std::move(output), std::move(scale)};

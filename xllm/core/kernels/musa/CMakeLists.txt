@@ -9,6 +9,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_api.h
   dit_rope.h
   dit_smallm_bf16_gemm.h
+  dit_fp8_mutlass_gemm.h
   dit_fp8.h
   dit_adaln_fused.h
   dit_vae.h
@@ -43,6 +44,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   rope.cu
   dit_rope.cu
   dit_smallm_bf16_gemm.cu
+  dit_fp8_mutlass_gemm.cu
   dit_fp8.cu
   dit_fp8_gemm.cpp
   dit_adaln_fused.cu
@@ -200,6 +202,7 @@ if(EXISTS "${XLLM_MUTLASS_INCLUDE_DIR}/mutlass/mutlass.h" AND
   message(STATUS "xLLM Small-M BF16 GEMM: MUTLASS enabled (${XLLM_MUTLASS_INCLUDE_DIR})")
   set_source_files_properties(
     dit_smallm_bf16_gemm.cu
+    dit_fp8_mutlass_gemm.cu
     PROPERTIES
       COMPILE_DEFINITIONS "XLLM_HAS_MUTLASS=1"
       INCLUDE_DIRECTORIES "${XLLM_MUTLASS_INCLUDE_DIR};${XLLM_MATE_INCLUDE_DIR}"

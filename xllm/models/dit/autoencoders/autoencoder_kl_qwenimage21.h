@@ -1509,6 +1509,7 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
     }
     auto local = vae_parallel_split(latent, 1)
                      .squeeze(2)
+                     .contiguous()
                      .to(torch::MemoryFormat::ChannelsLast);
     auto post = post_quant_->forward_nhwc_direct(local);
     auto dec_nhwc = decoder_->forward_nhwc(post, global_lat_w, &ipc_ctx);
@@ -1600,7 +1601,7 @@ class AutoencoderKLQwenImage21Impl final : public torch::nn::Module,
         vae_pool_ = at::musa::graph_pool_handle();
         has_vae_pool_ = true;
       }
-      entry.in_buf = torch::empty_like(latent);
+      entry.in_buf = torch::empty(latent.sizes(), latent.options());
       entry.in_buf.copy_(latent);
       auto warm = decode_to_rgba_u8_nhwc_eager(entry.in_buf, global_lat_w);
       entry.out_buf = torch::empty_like(warm);

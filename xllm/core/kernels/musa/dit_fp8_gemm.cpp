@@ -16,6 +16,7 @@ limitations under the License.
 #include <tvm/ffi/extra/stl.h>
 
 #include "core/kernels/musa/dit_fp8.h"
+#include "core/kernels/musa/dit_fp8_mutlass_gemm.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {
@@ -24,6 +25,11 @@ torch::Tensor dit_fp8_rowwise_gemm(const torch::Tensor& activation,
                                    const torch::Tensor& activation_scale,
                                    const torch::Tensor& weight,
                                    const torch::Tensor& weight_scale) {
+  if (auto fast = try_dit_fp8_mutlass_rowwise_gemm(
+          activation, activation_scale, weight, weight_scale);
+      fast.has_value()) {
+    return std::move(*fast);
+  }
   auto out = torch::empty({activation.size(0), weight.size(0)},
                           activation.options().dtype(torch::kBFloat16));
   TvmffiStreamGuard stream_guard(activation.device());

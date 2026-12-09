@@ -29,6 +29,7 @@ limitations under the License.
 
 #include "core/framework/parallel_state/process_group.h"
 #if defined(USE_MUSA)
+#include "core/kernels/musa/dit_fp8_mutlass_gemm.h"
 #include "core/kernels/musa/dit_smallm_bf16_gemm.h"
 #endif
 #include "core/platform/musa_graph_handle.h"
@@ -646,6 +647,7 @@ class DecodeGraph final {
     if (!stream_.has_value()) {
 #if defined(USE_MUSA)
       xllm::kernel::musa::dit_smallm_bf16_gemm_preinit(index);
+      xllm::kernel::musa::dit_fp8_mutlass_gemm_preinit(index);
 #endif
       stream_.emplace(c10::musa::getStreamFromPool(false, index));
     }
