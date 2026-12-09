@@ -3303,10 +3303,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         << "Prefill custom reduction requires the common full-world TP/EP "
            "communicator and enabled TP custom all-reduce";
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local =
-          torch::tensor({policy}, options_.dtype(torch::kInt32));
       const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+          allgather_scalar_i32_ipc_or_mccl(tp_group_, policy);
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3314,6 +3312,30 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             << "Native DSpark cache commit policy differs across TP ranks";
       }
     }
+  }
+
+  torch::Tensor allgather_scalar_i32_ipc_or_mccl(ProcessGroup* group,
+                                                 int32_t value) const {
+    torch::Tensor local4 =
+        torch::full({4}, value, options_.dtype(torch::kInt32));
+    if (auto custom = musa_allgather_custom(group, local4)) {
+      return custom->select(/*dim=*/1, /*index=*/0).to(torch::kCPU).contiguous();
+    }
+    return group->allgather_base_sync(local4.narrow(0, 0, 1))
+        .to(torch::kCPU)
+        .contiguous();
+  }
+
+  torch::Tensor allgather_scalar_i64_ipc_or_mccl(ProcessGroup* group,
+                                                 int64_t value) const {
+    torch::Tensor local2 =
+        torch::full({2}, value, options_.dtype(torch::kInt64));
+    if (auto custom = musa_allgather_custom(group, local2)) {
+      return custom->select(/*dim=*/1, /*index=*/0).to(torch::kCPU).contiguous();
+    }
+    return group->allgather_base_sync(local2.narrow(0, 0, 1))
+        .to(torch::kCPU)
+        .contiguous();
   }
 
   void initialize_ffn_tail_graph_policy() {
@@ -3326,10 +3348,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const int32_t policy = static_cast<int32_t>(enabled) |
                            (static_cast<int32_t>(fused_inputs) << 1);
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local =
-          torch::tensor({policy}, options_.dtype(torch::kInt32));
       const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+          allgather_scalar_i32_ipc_or_mccl(tp_group_, policy);
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3352,10 +3372,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     // Every TP rank votes, including disabled ranks. A mismatched selector
     // must fail before mixing MCCL with custom collectives during forward.
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local = torch::tensor({static_cast<int32_t>(enabled)},
-                                                options_.dtype(torch::kInt32));
-      const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      const torch::Tensor peers = allgather_scalar_i32_ipc_or_mccl(
+          tp_group_, static_cast<int32_t>(enabled));
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3376,10 +3394,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         static_cast<int64_t>(owner_attention_) |
         (static_cast<int64_t>(owner_gather_outside_graph_) << 1);
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local =
-          torch::tensor({policy}, options_.dtype(torch::kInt64));
       const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+          allgather_scalar_i64_ipc_or_mccl(tp_group_, policy);
       CHECK(peers.eq(policy).all().item<bool>())
           << "Owner/empty-rank DeepEP policy must agree on every rank";
     }
@@ -3411,10 +3427,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const bool enabled =
         util::get_bool_env("XLLM_DSV41_SHARED_EXPERT_TP", false);
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local = torch::tensor({static_cast<int32_t>(enabled)},
-                                                options_.dtype(torch::kInt32));
-      const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      const torch::Tensor peers = allgather_scalar_i32_ipc_or_mccl(
+          tp_group_, static_cast<int32_t>(enabled));
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3430,10 +3444,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   void initialize_decode_batch_policy() {
     const bool enabled = util::get_bool_env("XLLM_DSV41_BATCHED_DECODE", false);
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local = torch::tensor({static_cast<int32_t>(enabled)},
-                                                options_.dtype(torch::kInt32));
-      const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      const torch::Tensor peers = allgather_scalar_i32_ipc_or_mccl(
+          tp_group_, static_cast<int32_t>(enabled));
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3476,10 +3488,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                sched.max_tokens_per_chunk_for_prefill());
     }
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local = torch::tensor({static_cast<int32_t>(enabled)},
-                                                options_.dtype(torch::kInt32));
-      const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      const torch::Tensor peers = allgather_scalar_i32_ipc_or_mccl(
+          tp_group_, static_cast<int32_t>(enabled));
       const int32_t* policies = peers.data_ptr<int32_t>();
       CHECK_EQ(peers.numel(), tp_size());
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3501,10 +3511,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const bool enabled =
         util::get_bool_env("XLLM_DSV41_GATE_CACHE_FP32_WEIGHT", false);
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local = torch::tensor({static_cast<int32_t>(enabled)},
-                                                options_.dtype(torch::kInt32));
-      const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      const torch::Tensor peers = allgather_scalar_i32_ipc_or_mccl(
+          tp_group_, static_cast<int32_t>(enabled));
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
@@ -3535,11 +3543,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
 
   void initialize_attention_replication_policy() {
     if (tp_size() > 1) {
-      const torch::Tensor local =
-          torch::tensor({replicated_attention_ ? int64_t{1} : int64_t{0}},
-                        options_.dtype(torch::kInt64));
-      const torch::Tensor choices =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      const torch::Tensor choices = allgather_scalar_i64_ipc_or_mccl(
+          tp_group_, replicated_attention_ ? int64_t{1} : int64_t{0});
       const int64_t* values = choices.data_ptr<int64_t>();
       for (int64_t index = 0; index < choices.numel(); ++index) {
         CHECK_EQ(values[index], replicated_attention_ ? 1 : 0)

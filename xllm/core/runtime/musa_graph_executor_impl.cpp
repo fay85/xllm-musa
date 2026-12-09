@@ -1557,8 +1557,9 @@ MusaMemPool* MusaGraphExecutorImpl::get_or_create_vmm_mempool(
   if (found != mempools.end()) {
     return found->second.get();
   }
-  auto pool = std::make_unique<MusaMemPool>(state.torch_allocator.get(),
-                                            /*is_user_created=*/true);
+  auto pool =
+      xllm::make_musa_mempool(state.torch_allocator.get(),
+                              /*is_user_created=*/true);
   MusaMemPool* pool_ptr = pool.get();
   mempools[shape_id] = std::move(pool);
   VLOG(kGraphExecutorLogVerboseLevel)

@@ -1220,7 +1220,9 @@ std::optional<DeepseekV41W4A8Dispatch> dispatch(const torch::Tensor& input,
       util::get_bool_env("XLLM_DSV41_W9I_1WAVE_W4A8", false);
   if (use_nozero && w9i_1wave && local_experts <= 48 && capacity <= 128 &&
       (input.size(1) % 8) == 0) {
-    const uint32_t g = static_cast<uint32_t>(std::min<int64_t>(60, local_experts + 12));
+    const int64_t mps = static_cast<int64_t>(get_musa_mp_count(input.device().index()));
+    const uint32_t g = static_cast<uint32_t>(
+        std::max<int64_t>(local_experts + 1, std::min<int64_t>(mps, local_experts + 12)));
     w9i_dispatch_quant_static_60blk_kernel<<<g, 256, 0, current_musa_stream(input.device())>>>(
         input.data_ptr<c10::BFloat16>(),
         expert_ids.data_ptr<int64_t>(),
@@ -1802,7 +1804,9 @@ std::optional<DeepseekV41W4A8Dispatch> deepseek_v41_w4a8_dispatch_compact_prefil
   if ((input.scalar_type() == torch::kFloat8_e4m3fn ||
        input.scalar_type() == torch::kUInt8) &&
       w9i_pf_1wave && local_experts <= 48 && capacity <= 768 && (input.size(1) % 16) == 0) {
-    const uint32_t g = static_cast<uint32_t>(std::min<int64_t>(60, local_experts + 12));
+    const int64_t mps = static_cast<int64_t>(get_musa_mp_count(input.device().index()));
+    const uint32_t g = static_cast<uint32_t>(
+        std::max<int64_t>(local_experts + 1, std::min<int64_t>(mps, local_experts + 12)));
     w9i_dispatch_fp8_60blk_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const c10::Float8_e4m3fn*>(input.data_ptr()),
         expert_ids.data_ptr<int64_t>(),
@@ -1980,7 +1984,8 @@ std::pair<torch::Tensor, torch::Tensor> swiglu_quant(
               static_cast<float>(static_scale));
     }
   } else if (w5s_hw_fp8 && static_scale > 0.0 && (intermediate % kGroupSize) == 0) {
-    if (valid_prefix && w9i_1wave_sw && gate_up.size(0) <= 60 &&
+    const int64_t mps = static_cast<int64_t>(get_musa_mp_count(gate_up.device().index()));
+    if (valid_prefix && w9i_1wave_sw && gate_up.size(0) <= mps &&
         (intermediate % 8) == 0 && gate_up.size(1) <= 128) {
       w9i_swiglu_quant_48blk_kernel<<<static_cast<uint32_t>(gate_up.size(0)), 256, 0, current_musa_stream(gate_up.device())>>>(
           gate_up.data_ptr<c10::BFloat16>(),
@@ -1993,7 +1998,7 @@ std::pair<torch::Tensor, torch::Tensor> swiglu_quant(
           static_cast<float>(static_scale));
     } else if (valid_prefix && w6o_compact_swiglu && gate_up.size(0) <= 64 &&
         gate_up.size(1) >= w8_compact_swiglu_min_cap) {
-      w6o_swiglu_quant_static_compact_kernel<<<60, 256, 0, current_musa_stream(gate_up.device())>>>(
+      w6o_swiglu_quant_static_compact_kernel<<<static_cast<uint32_t>(mps), 256, 0, current_musa_stream(gate_up.device())>>>(
           gate_up.data_ptr<c10::BFloat16>(),
           counts.data_ptr<int32_t>(),
           output.data_ptr<c10::Float8_e4m3fn>(),
@@ -5187,8 +5192,9 @@ torch::Tensor deepseek_v41_w4a8_decode_wmma_int4(
   }
   check_musa_kernel_launch("w8_wmma_prep_x_sum");
 
+  const int64_t w8_mps = static_cast<int64_t>(get_musa_mp_count(xc.device().index()));
   const bool use_dn_qdq = do_qdq && (dn_s > 0.0f);
-  const uint32_t gu_grid = static_cast<uint32_t>(std::max<int64_t>(120, gu_ctas));
+  const uint32_t gu_grid = static_cast<uint32_t>(std::max<int64_t>(2 * w8_mps, gu_ctas));
   if (use_dn_qdq) {
     w8_wmma_gu_swiglu_v2_kernel<4, true><<<gu_grid, 128, 0, stream>>>(
         x_for_gu, sc.sum_x.data_ptr<float>(), gate_up.data_ptr<int8_t>(),
@@ -5212,7 +5218,7 @@ torch::Tensor deepseek_v41_w4a8_decode_wmma_int4(
   }
   check_musa_kernel_launch("w8_wmma_gu_swiglu_v2");
 
-  w8_wmma_sum_mid_v2_kernel<<<240, 128, 0, stream>>>(
+  w8_wmma_sum_mid_v2_kernel<<<static_cast<uint32_t>(4 * w8_mps), 128, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(sc.mid_bf16.data_ptr()),
       sc.tile_off.data_ptr<int32_t>(),
       sc.tile_cnt.data_ptr<int32_t>(),
@@ -5221,7 +5227,7 @@ torch::Tensor deepseek_v41_w4a8_decode_wmma_int4(
       static_cast<int32_t>(I));
   check_musa_kernel_launch("w8_wmma_sum_mid_v2");
 
-  const uint32_t dn_grid = static_cast<uint32_t>(std::max<int64_t>(120, dn_ctas));
+  const uint32_t dn_grid = static_cast<uint32_t>(std::max<int64_t>(2 * w8_mps, dn_ctas));
   w8_wmma_down_v2_kernel<3><<<dn_grid, 96, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(sc.mid_bf16.data_ptr()),
       sc.sum_mid.data_ptr<float>(),

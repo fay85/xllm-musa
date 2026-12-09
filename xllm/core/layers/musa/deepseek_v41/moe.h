@@ -168,27 +168,43 @@ class DeepseekV41Moe final {
               .contiguous();
         };
         const bool has_s = weights_.shared_fp8_scales.size() == 3;
+        const bool eager_bf16 = DeepseekV41Dense::eager_bf16_dense_enabled();
+        const torch::Tensor& sh_w1 =
+            eager_bf16 ? shared_.gate_weight() : weights_.shared[0];
+        const torch::Tensor& sh_w3 =
+            eager_bf16 ? shared_.up_weight() : weights_.shared[1];
+        const torch::Tensor& sh_w2 =
+            eager_bf16 ? shared_.down_weight() : weights_.shared[2];
         const torch::Tensor w1 = deq(
-            weights_.shared[0].narrow(0, rank * local_inter, local_inter).contiguous(),
-            has_s ? weights_.shared_fp8_scales[0]
-                        .narrow(0, rank * (local_inter / 32), local_inter / 32)
-                        .contiguous()
-                  : torch::Tensor{});
+            sh_w1.narrow(0, rank * local_inter, local_inter).contiguous(),
+            (has_s && !eager_bf16)
+                ? weights_.shared_fp8_scales[0]
+                      .narrow(0, rank * (local_inter / 32), local_inter / 32)
+                      .contiguous()
+                : torch::Tensor{});
         const torch::Tensor w3 = deq(
-            weights_.shared[1].narrow(0, rank * local_inter, local_inter).contiguous(),
-            has_s ? weights_.shared_fp8_scales[1]
-                        .narrow(0, rank * (local_inter / 32), local_inter / 32)
-                        .contiguous()
-                  : torch::Tensor{});
+            sh_w3.narrow(0, rank * local_inter, local_inter).contiguous(),
+            (has_s && !eager_bf16)
+                ? weights_.shared_fp8_scales[1]
+                      .narrow(0, rank * (local_inter / 32), local_inter / 32)
+                      .contiguous()
+                : torch::Tensor{});
         shared_w13_tp8_bf16_ = torch::cat({w1, w3}, 0).contiguous();
         shared_w2_tp8_bf16_ = deq(
-            weights_.shared[2].narrow(1, rank * local_inter, local_inter).contiguous(),
-            has_s ? weights_.shared_fp8_scales[2]
-                        .narrow(1, rank * (local_inter / 32), local_inter / 32)
-                        .contiguous()
-                  : torch::Tensor{});
-        // Wave 5T-1: Retain TP8 FP8 weights + padded W2 for ZERO-muBLAS TCU shared overlap!
-        if (has_s && weights_.shared[0].scalar_type() == torch::kFloat8_e4m3fn &&
+            sh_w2.narrow(1, rank * local_inter, local_inter).contiguous(),
+            (has_s && !eager_bf16)
+                ? weights_.shared_fp8_scales[2]
+                      .narrow(1, rank * (local_inter / 32), local_inter / 32)
+                      .contiguous()
+                : torch::Tensor{});
+        // Wave 5T-1: Only retain TP8 FP8 shared weights when W5T_SHARED_OV_MODE
+        // selects an FP8 shared path (1, 2, or 4).
+        const int64_t w5t_sh_ov =
+            util::get_int_env("XLLM_DSV41_W5T_SHARED_OV_MODE", 0);
+        const bool need_shared_tp8_fp8 =
+            (w5t_sh_ov == 1 || w5t_sh_ov == 2 || w5t_sh_ov == 4);
+        if (need_shared_tp8_fp8 && !eager_bf16 && has_s &&
+            weights_.shared[0].scalar_type() == torch::kFloat8_e4m3fn &&
             weights_.shared[1].scalar_type() == torch::kFloat8_e4m3fn &&
             weights_.shared[2].scalar_type() == torch::kFloat8_e4m3fn) {
           torch::Tensor w1_fp8 = weights_.shared[0].narrow(0, rank * local_inter, local_inter).contiguous();
@@ -215,6 +231,10 @@ class DeepseekV41Moe final {
         LOG_FIRST_N(INFO, 2) << "V41_DECODE_SHARED_TP8_ACTIVE local_inter="
                              << local_inter;
       }
+    }
+    if (DeepseekV41Dense::eager_bf16_dense_enabled()) {
+      weights_.shared.clear();
+      weights_.shared_fp8_scales.clear();
     }
     // Wave 5B-4: construct verify_shared_overlap_ whenever decode_shared_tp8_ready_ is active!
     // Wave 5C-OPT8c: Default OFF (side_ stream concurrent muBLAS inside MUSA Graph is unsafe).
@@ -279,12 +299,8 @@ class DeepseekV41Moe final {
     if (ep_group_ != nullptr && ep_group_->world_size() > 1 &&
         config_.w4a8_static_activation &&
         weights_.expert_input_scale[0] > 0.0) {
-      const auto scale = torch::full(
-          {1},
-          weights_.expert_input_scale[0],
-          weights_.gate.options().dtype(torch::kFloat32));
-      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
-      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+      common_gather_scale_ = check_common_gather_scale(
+          ep_group_, weights_.expert_input_scale[0], weights_.gate.options());
     }
     if (config_.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT) {
       const torch::Tensor own_gu = config_.buddy_prefill
@@ -1036,11 +1052,8 @@ class DeepseekV41Moe final {
         weights_.expert_input_scale[0] > 0.0 && rows >= ragged_min_rows &&
         rows <= kDeepseekV41PrefillMaxRows;
     if (fp8_eligible && !common_gather_scale_.has_value()) {
-      const auto scale = torch::full({1},
-                                     weights_.expert_input_scale[0],
-                                     local.options().dtype(torch::kFloat32));
-      const auto scales = ep_group_->allgather_base_sync(scale).reshape({-1});
-      common_gather_scale_ = scales.eq(scales.select(0, 0)).all().item<bool>();
+      common_gather_scale_ = check_common_gather_scale(
+          ep_group_, weights_.expert_input_scale[0], local.options());
     }
     static const bool overlap_shared_rs =
         util::get_bool_env("XLLM_DSV41_PREFILL_SHARED_RS_OVERLAP", true);
@@ -1086,7 +1099,7 @@ class DeepseekV41Moe final {
     torch::Tensor weights;
     torch::Tensor indices;
     static const bool w6p_ipc_ag =
-        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", true);
+        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
     static const int64_t w6p_ipc_ag_max =
         util::get_int_env("XLLM_DSV41_W6P_IPC_PREFILL_AG_MAX_BYTES", 2097152);
     if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
@@ -1136,7 +1149,7 @@ class DeepseekV41Moe final {
       {
         const DeepseekV41ProfileRange grange("V41/MoE/gate_rows_allgather");
         static const bool w6j_gate_ipc =
-            util::get_bool_env("XLLM_DSV41_W6J_PREFILL_GATE_IPC_AG", true);
+            util::get_bool_env("XLLM_DSV41_W6J_PREFILL_GATE_IPC_AG", false);
         torch::Tensor pg_c = packed_gate.contiguous();
         torch::Tensor all;
         if (w6j_gate_ipc && static_cast<int64_t>(pg_c.nbytes()) <= 262144) {
@@ -1602,7 +1615,7 @@ class DeepseekV41Moe final {
         torch::Tensor rsc = rs_in.contiguous();
         // W6S-5: Configurable prefill IPC RS cap (default 2MB; up to 8MB with 16MB IPC buffer -> covers toks<=780!)
         static const int64_t prefill_ipc_rs_max_bytes =
-            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_RS_MAX_BYTES", 2 * 1024 * 1024);
+            util::get_int_env("XLLM_DSV41_W6S_PREFILL_IPC_RS_MAX_BYTES", 0);
         if (ipc_tiny_prefill && static_cast<int64_t>(rsc.nbytes()) <= prefill_ipc_rs_max_bytes) {
           if (auto crs = musa_reduce_scatter_custom(ep_group_, rsc)) {
             reduced_bf16 = std::move(*crs);
@@ -2232,6 +2245,23 @@ class DeepseekV41Moe final {
   }
 
   DeepseekV41MoeConfig config_;
+  static bool check_common_gather_scale(ProcessGroup* group,
+                                        double scale_val,
+                                        const torch::TensorOptions& opts) {
+    // Pad to 16 bytes (4 float32s) and use IPC custom AllGather first so
+    // model load / init never enqueues WorkMCCL entries onto moe_ep_group
+    // right before startup graph precapture (prevents MUSA 4.x watchdog race).
+    torch::Tensor scale4 = torch::full(
+        {4}, static_cast<float>(scale_val), opts.dtype(torch::kFloat32));
+    torch::Tensor scales;
+    if (auto custom = musa_allgather_custom(group, scale4)) {
+      scales = custom->select(/*dim=*/1, /*index=*/0);
+    } else {
+      scales = group->allgather_base_sync(scale4.narrow(0, 0, 1)).reshape({-1});
+    }
+    return scales.eq(scales.select(0, 0)).all().item<bool>();
+  }
+
   DeepseekV41MoeWeights weights_;
   DeepseekV41SharedMlp shared_;
   std::unique_ptr<DeepseekV41Gate> gate_;

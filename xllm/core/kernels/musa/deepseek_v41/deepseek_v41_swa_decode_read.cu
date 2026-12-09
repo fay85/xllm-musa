@@ -1559,7 +1559,8 @@ deepseek_v41_swa_verify_read_batched_paged(
                 comp_ratio);  // W8O_SWA_DEDUP_CALL
       }
       const int64_t raw_gx = (rows_per_req + 3) / 4;
-      const int64_t cap_gx = std::max<int64_t>(8, 240 / std::max<int64_t>(1, num_reqs));
+      const int64_t swa_mps = static_cast<int64_t>(get_musa_mp_count(cache.device().index()));
+      const int64_t cap_gx = std::max<int64_t>(8, (4 * swa_mps) / std::max<int64_t>(1, num_reqs));
       const uint32_t gx = static_cast<uint32_t>(w9q_persist_copy ? std::min<int64_t>(raw_gx, cap_gx) : raw_gx);
       const dim3 copy_grid(gx, static_cast<uint32_t>(num_reqs), 1);
       w6j_swa_verify_copy_dedup_kernel<TableT, KeyTableT, PosT>

@@ -66,8 +66,7 @@ class MusaVmmCapturePool final {
     if (captures_created_ > 0) {
       allocator_.switch_to_new_virtual_space();
     }
-    auto pool = std::make_unique<c10::musa::MemPool>(&torch_allocator_,
-                                                     /*is_user_created=*/true);
+    auto pool = make_musa_mempool(&torch_allocator_, /*is_user_created=*/true);
     ++captures_created_;
     return pool;
   }

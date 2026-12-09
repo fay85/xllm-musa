@@ -105,19 +105,43 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
     }
   }
 
-  void reset() {
-    pool_ref_.reset([this]() { at::musa::MUSAGraph::reset(); },
-                    [this]() {
-                      return c10::musa::MUSACachingAllocator::getPoolUseCount(
-                          capture_dev_, mempool_id_);
-                    },
-                    [this]() {
-                      c10::musa::MUSACachingAllocator::releasePool(capture_dev_,
-                                                                   mempool_id_);
-                    });
-  }
+  void reset() { reset_impl(); }
 
  private:
+  template <typename AllocT = c10::musa::MUSACachingAllocator::MUSAAllocator>
+  void reset_impl() {
+    if constexpr (requires(AllocT* alloc,
+                           c10::DeviceIndex dev,
+                           c10::MempoolId_t id) {
+                    alloc->getPoolUseCount(dev, id);
+                  }) {
+      pool_ref_.reset(
+          [this]() { at::musa::MUSAGraph::reset(); },
+          [this]() -> int64_t {
+            AllocT* alloc = c10::musa::MUSACachingAllocator::get();
+            return static_cast<int64_t>(
+                alloc->getPoolUseCount(capture_dev_, mempool_id_));
+          },
+          [this]() {
+            c10::musa::MUSACachingAllocator::releasePool(capture_dev_,
+                                                         mempool_id_);
+          });
+    } else {
+      // TorchMUSA 2.9.0.post1 (training-suite:v2.2.0) omits getPoolUseCount()
+      // and comments out releasePool() inside native MUSAGraph::reset(). Track
+      // the single graph reference locally so GraphPoolRef reconciles
+      // releasePool().
+      int64_t synthetic_count = 2;
+      pool_ref_.reset(
+          [this]() { at::musa::MUSAGraph::reset(); },
+          [&synthetic_count]() -> int64_t { return synthetic_count; },
+          [this, &synthetic_count]() {
+            c10::musa::MUSACachingAllocator::releasePool(capture_dev_,
+                                                         mempool_id_);
+            --synthetic_count;
+          });
+    }
+  }
   void clear_generator_states_noexcept() noexcept {
     for (auto& kv : captured_generator_states_) {
       if (kv.first) {

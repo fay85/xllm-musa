@@ -9,6 +9,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #pragma once
 
 #include <glog/logging.h>
+#include <musa_runtime.h>
 #include <torch/torch.h>
 #include <torch/utils.h>
 
@@ -118,7 +119,27 @@ class DeepseekV41HyperConnection final {
         packed.scalar_type() == torch::kBFloat16 &&
         packed.size(0) >= 1 && packed.size(0) <= 8 &&
         (fn_bf16_.size(1) % 8) == 0) {
-      const int64_t sp = (w5r_adaptive_mhc && overlapped) ? w5r_ov_splits : 60;
+      const int64_t mps = [&]() {
+        int32_t dev = static_cast<int32_t>(packed.device().index());
+        if (dev < 0) {
+          int cur = 0;
+          if (musaGetDevice(&cur) == musaSuccess && cur >= 0) dev = cur;
+          else return int64_t{60};
+        }
+        static thread_local int32_t cached_dev = -1;
+        static thread_local int64_t cached_mps = 60;
+        if (cached_dev != dev) {
+          int v = 60;
+          if (musaDeviceGetAttribute(&v, musaDevAttrMultiProcessorCount, dev) ==
+                  musaSuccess &&
+              v > 0) {
+            cached_mps = v;
+          }
+          cached_dev = dev;
+        }
+        return cached_mps;
+      }();
+      const int64_t sp = (w5r_adaptive_mhc && overlapped) ? w5r_ov_splits : mps;
       if (sp > 0) {
         LOG_FIRST_N(INFO, 2) << "V41_W5R_ADAPTIVE_MHC_META_ACTIVE rows=" << packed.size(0)
                              << " overlapped=" << overlapped << " splits=" << sp;

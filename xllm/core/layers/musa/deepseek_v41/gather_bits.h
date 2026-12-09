@@ -6,6 +6,7 @@
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstdint>
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
@@ -23,21 +24,54 @@ inline torch::Tensor deepseek_v41_gather_bf16_bits(const torch::Tensor& input,
                                                    ProcessGroup* group,
                                                    bool enabled) {
   // Bit-exact IPC custom AllGather for small/batched decode & draft shards
-  // (rows <= 96). Safe inside MUSA Graph capture on both MUSA 4.3.10 and 5.3.0
+  // (rows <= 128). Safe inside MUSA Graph capture on both MUSA 4.3.10 and 5.3.0
   // because it never invokes ProcessGroupMCCL::WorkMCCL.
+  // Slice >kMusaCustomArMaxBytes payloads into <=kMusaCustomArMaxBytes row
+  // chunks so they never fall back to MCCL tp_group->allgather.
   if (group != nullptr && group->world_size() > 1 &&
       input.device().type() == torch::kPrivateUse1 && input.dim() == 2 &&
       input.size(0) > 0 && input.size(0) <= 128 && input.size(1) > 0) {
     const int64_t world_size = group->world_size();
-    const int64_t total_bytes =
-        static_cast<int64_t>(input.nbytes()) * world_size;
-    if (total_bytes > 0 && total_bytes <= kMusaCustomArMaxBytes) {
+    const int64_t rows = input.size(0);
+    const int64_t cols = input.size(1);
+    const int64_t row_local_bytes =
+        cols * static_cast<int64_t>(input.element_size());
+    const int64_t local_bytes = rows * row_local_bytes;
+    if (local_bytes > 0 && (local_bytes % 16) == 0 &&
+        local_bytes <= kMusaCustomArMaxBytes) {
       torch::DeviceGuard guard(input.device());
       torch::Tensor input_contig = input.contiguous();
       if (auto gathered = musa_allgather_custom(group, input_contig)) {
         return gathered->permute({1, 0, 2})
-            .reshape({input_contig.size(0), world_size * input_contig.size(1)})
+            .reshape({rows, world_size * cols})
             .contiguous();
+      }
+    } else if (row_local_bytes > 0 && (row_local_bytes % 16) == 0 &&
+               row_local_bytes <= kMusaCustomArMaxBytes) {
+      const int64_t max_rows =
+          std::min<int64_t>(rows, kMusaCustomArMaxBytes / row_local_bytes);
+      if (max_rows >= 1 && musa_custom_allreduce_enabled(group)) {
+        torch::DeviceGuard guard(input.device());
+        const torch::Tensor input_contig = input.contiguous();
+        torch::Tensor out =
+            torch::empty({rows, world_size * cols}, input_contig.options());
+        bool ok = true;
+        for (int64_t start = 0; start < rows; start += max_rows) {
+          const int64_t count = std::min<int64_t>(max_rows, rows - start);
+          torch::Tensor chunk =
+              input_contig.narrow(0, start, count).contiguous();
+          auto gathered = musa_allgather_custom(group, chunk);
+          if (!gathered.has_value()) {
+            ok = false;
+            break;
+          }
+          out.narrow(0, start, count)
+              .copy_(gathered->permute({1, 0, 2})
+                         .reshape({count, world_size * cols}));
+        }
+        if (ok) {
+          return out;
+        }
       }
     }
   }

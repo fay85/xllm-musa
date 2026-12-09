@@ -143,6 +143,14 @@ class DeepseekV41AttentionProjection final {
       wo_a_fp8_orig_ = weights_[5];
       weights_[5] = dequant_block32(weights_[5], fp8_scales[5]);
     }
+    if (DeepseekV41Dense::eager_bf16_dense_enabled()) {
+      weights_[0] = q_a_.weight();
+      weights_[2] = q_b_.weight();
+      weights_[3] = kv_.weight();
+      weights_[6] = o_b_.weight();
+      fp8_scales_orig_.clear();
+      wo_a_fp8_orig_ = torch::Tensor{};
+    }
     if (verify_skinny_projection && fp8_scales.empty() && !decode_packed_qkv &&
         util::get_bool_env("XLLM_DSV41_VERIFY_QKV_PROJECTION_OVERLAP", false)) {
       verify_kv_overlap_ =
@@ -156,10 +164,32 @@ class DeepseekV41AttentionProjection final {
       const torch::Tensor qa_bf16 = dequant_block32(weights_[0], get_s(0));
       const torch::Tensor kv_bf16 = dequant_block32(weights_[3], get_s(3));
       qkv_a_bf16_ = torch::cat({qa_bf16, kv_bf16}, 0).contiguous();
-      q_b_tp8_bf16_ = dequant_block32(weights_[2], get_s(2));
-      wo_a_tp8_bf16_ = weights_[5].contiguous();
-      o_b_tp8_bf16_ = dequant_block32(weights_[6], get_s(6));
-      if (weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
+      if (share_tp8_bf16_row_views_enabled() &&
+          !q_a_.has_fp8_scale() && !kv_.has_fp8_scale()) {
+        const int64_t qa_rows = qa_bf16.size(0);
+        const int64_t kv_rows = kv_bf16.size(0);
+        q_a_.reset_bf16_weight(qkv_a_bf16_.narrow(0, 0, qa_rows));
+        kv_.reset_bf16_weight(qkv_a_bf16_.narrow(0, qa_rows, kv_rows));
+        weights_[0] = q_a_.weight();
+        weights_[3] = kv_.weight();
+      }
+      q_b_tp8_bf16_ = (share_tp8_bf16_row_views_enabled() &&
+                       weights_[2].scalar_type() == torch::kBFloat16 &&
+                       weights_[2].is_contiguous())
+          ? weights_[2]
+          : dequant_block32(weights_[2], get_s(2));
+      wo_a_tp8_bf16_ = (share_tp8_bf16_row_views_enabled() &&
+                        weights_[5].scalar_type() == torch::kBFloat16 &&
+                        weights_[5].is_contiguous())
+          ? weights_[5]
+          : weights_[5].contiguous();
+      o_b_tp8_bf16_ = (share_tp8_bf16_row_views_enabled() &&
+                       weights_[6].scalar_type() == torch::kBFloat16 &&
+                       weights_[6].is_contiguous())
+          ? weights_[6]
+          : dequant_block32(weights_[6], get_s(6));
+      if (need_tp8_fp8_slices() &&
+          weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
           weights_[3].scalar_type() == torch::kFloat8_e4m3fn && get_s(3).defined() &&
           weights_[2].scalar_type() == torch::kFloat8_e4m3fn && get_s(2).defined() &&
           weights_[6].scalar_type() == torch::kFloat8_e4m3fn && get_s(6).defined()) {
@@ -174,12 +204,32 @@ class DeepseekV41AttentionProjection final {
           wo_a_tp8_fp8_ = wo_a_fp8_orig_.contiguous();
           wo_a_tp8_scale_ = get_s(5).to(torch::kFloat32).contiguous();
         }
-        wo_a_fp8_orig_ = torch::Tensor{};
         tp8_fp8_ready_ = true;
       }
+      wo_a_fp8_orig_ = torch::Tensor{};
       init_w9g_mudnn_fp8_weights();
+      fp8_scales_orig_.clear();
       tp8_decode_ready_ = true;
     }
+  }
+
+  int64_t head_dim() const { return head_dim_; }
+
+  static bool need_tp8_fp8_slices() {
+    static const bool needed =
+        util::get_bool_env("XLLM_DSV41_DECODE_TP8_FP8_GEMM", false) ||
+        util::get_bool_env("XLLM_DSV41_W6M_HW_FP8_ATTN", false) ||
+        util::get_bool_env("XLLM_DSV41_W6I_WMMA_FP8_ATTN", false) ||
+        util::get_bool_env("XLLM_DSV41_W9G_MUDNN_FP8_ATTN", false) ||
+        util::get_int_env("XLLM_DSV41_W5T_TP8_DENSE_BLOCK32", 0) != 0 ||
+        util::get_bool_env("XLLM_DSV41_W6R_HW_FP8_QKVA_SK2", false);
+    return needed;
+  }
+
+  static bool share_tp8_bf16_row_views_enabled() {
+    static const bool enabled =
+        util::get_bool_env("XLLM_DSV41_SHARE_TP8_BF16_ROW_VIEWS", false);
+    return enabled;
   }
 
   static torch::Tensor dequant_block32(const torch::Tensor& w,
@@ -214,19 +264,40 @@ class DeepseekV41AttentionProjection final {
     const torch::Tensor qa_bf16 = dequant_block32(weights_[0], get_s(0));
     const torch::Tensor kv_bf16 = dequant_block32(weights_[3], get_s(3));
     qkv_a_bf16_ = torch::cat({qa_bf16, kv_bf16}, 0).contiguous();
-    const torch::Tensor qb_w = weights_[2].narrow(0, rank * qb_rows, qb_rows).contiguous();
+    const bool share_row_views = share_tp8_bf16_row_views_enabled();
+    if (share_row_views && !q_a_.has_fp8_scale() && !kv_.has_fp8_scale()) {
+      const int64_t qa_rows = qa_bf16.size(0);
+      const int64_t kv_rows = kv_bf16.size(0);
+      q_a_.reset_bf16_weight(qkv_a_bf16_.narrow(0, 0, qa_rows));
+      kv_.reset_bf16_weight(qkv_a_bf16_.narrow(0, qa_rows, kv_rows));
+      weights_[0] = q_a_.weight();
+      weights_[3] = kv_.weight();
+      LOG_FIRST_N(INFO, 2) << "V41_SHARE_TP8_BF16_ROW_VIEWS_ACTIVE";
+    }
+    const torch::Tensor qb_w = weights_[2].narrow(0, rank * qb_rows, qb_rows);
     const torch::Tensor qb_s = get_s(2).defined()
         ? get_s(2).narrow(0, rank * (qb_rows / 32), qb_rows / 32).contiguous()
         : torch::Tensor{};
-    q_b_tp8_bf16_ = dequant_block32(qb_w, qb_s);
-    wo_a_tp8_bf16_ = weights_[5].narrow(0, rank * woa_rows, woa_rows).contiguous();
+    q_b_tp8_bf16_ = (share_row_views &&
+                     qb_w.scalar_type() == torch::kBFloat16 &&
+                     qb_w.is_contiguous())
+        ? qb_w
+        : dequant_block32(qb_w.contiguous(), qb_s);
+    const torch::Tensor woa_w = weights_[5].narrow(0, rank * woa_rows, woa_rows);
+    wo_a_tp8_bf16_ = (share_row_views &&
+                      woa_w.scalar_type() == torch::kBFloat16 &&
+                      woa_w.is_contiguous())
+        ? woa_w
+        : woa_w.contiguous();
     const torch::Tensor ob_w = weights_[6].narrow(1, rank * ob_cols, ob_cols).contiguous();
     const torch::Tensor ob_s = get_s(6).defined()
         ? get_s(6).narrow(1, rank * (ob_cols / 32), ob_cols / 32).contiguous()
         : torch::Tensor{};
     o_b_tp8_bf16_ = dequant_block32(ob_w, ob_s);
-    // Wave 5B-4: retain compact FP8-E4M3 + block32 FP32 scales for M<=24 skinny GEMV (2x less HBM!).
-    if (weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
+    // Wave 5B-4: only retain compact TP8 FP8 slices when a TP8 FP8 decode path
+    // is actually enabled (saves ~0.95 GB/rank VRAM when Wave 9P4 runs BF16).
+    if (need_tp8_fp8_slices() &&
+        weights_[0].scalar_type() == torch::kFloat8_e4m3fn && get_s(0).defined() &&
         weights_[3].scalar_type() == torch::kFloat8_e4m3fn && get_s(3).defined() &&
         qb_w.scalar_type() == torch::kFloat8_e4m3fn && qb_s.defined() &&
         ob_w.scalar_type() == torch::kFloat8_e4m3fn && ob_s.defined()) {
@@ -241,9 +312,9 @@ class DeepseekV41AttentionProjection final {
         wo_a_tp8_fp8_ = wo_a_fp8_orig_.narrow(0, rank * woa_rows, woa_rows).contiguous();
         wo_a_tp8_scale_ = get_s(5).narrow(0, rank * (woa_rows / 32), woa_rows / 32).to(torch::kFloat32).contiguous();
       }
-      wo_a_fp8_orig_ = torch::Tensor{};
       tp8_fp8_ready_ = true;
     }
+    wo_a_fp8_orig_ = torch::Tensor{};
     init_w9g_mudnn_fp8_weights();
     fp8_scales_orig_.clear();
     tp8_decode_ready_ = true;

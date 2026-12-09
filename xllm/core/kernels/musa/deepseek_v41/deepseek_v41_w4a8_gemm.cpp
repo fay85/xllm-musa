@@ -62,52 +62,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   // Both full-model shapes have an even number of K128 scale blocks. Reject
   // an unsupported shape before launch instead of silently changing strides.
   CHECK_EQ(weight_scale.size(2) % 2, 0);
-  if (library_path.empty()) {
-    torch::Tensor output =
-        torch::zeros({input.size(0), input.size(1), weight.size(1)},
-                     input.options().dtype(torch::kBFloat16));
-    // Pure-MUSA fallback when no external MATE W4A8 .so is provided:
-    // decode signed INT4 nibbles (low=even, high=odd, two's complement) + K128
-    // BF16 weight scales and FP8-E4M3 activations + FP32 group128/per-token scales.
-    const torch::Tensor host_counts = counts.to(torch::kCPU).contiguous();
-    const int32_t* cnt_ptr = host_counts.data_ptr<int32_t>();
-    const int64_t num_experts = input.size(0);
-    const int64_t k_dim = input.size(2);
-    for (int64_t e = 0; e < num_experts; ++e) {
-      const int64_t m = cnt_ptr[e];
-      if (m <= 0) {
-        continue;
-      }
-      CHECK_LE(m, input.size(1));
-      const torch::Tensor x_q =
-          input.select(0, e).narrow(0, 0, m).to(torch::kFloat32);
-      const torch::Tensor x_s =
-          input_scale.select(0, e)
-              .narrow(0, 0, m)
-              .repeat_interleave(per_token_scale ? k_dim : 128, /*dim=*/1);
-      const torch::Tensor x_bf16 = (x_q * x_s).to(torch::kBFloat16);
-      const torch::Tensor raw = weight.select(0, e).view(torch::kUInt8);
-      const torch::Tensor low = torch::bitwise_and(raw, 15).to(torch::kInt32);
-      const torch::Tensor high =
-          torch::bitwise_right_shift(raw, 4).to(torch::kInt32);
-      const torch::Tensor codes =
-          torch::stack({low, high}, /*dim=*/-1).flatten(-2);
-      const torch::Tensor signed_w =
-          torch::where(codes.ge(8), codes - 16, codes).to(torch::kBFloat16);
-      const torch::Tensor w_s =
-          weight_scale.select(0, e).repeat_interleave(128, /*dim=*/1);
-      const torch::Tensor w_bf16 = signed_w * w_s;
-      output.select(0, e).narrow(0, 0, m).copy_(torch::mm(x_bf16, w_bf16.t()));
-    }
-    return output;
-  }
-  torch::Tensor output =
-      torch::empty({input.size(0), input.size(1), weight.size(1)},
-                   input.options().dtype(torch::kBFloat16));
-  musaDeviceProp properties;
-  CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
-        musaSuccess);
-  // W6H-1: Codex bit-exact m=16 W4A8 masked GEMM tile provider (cuts C4 heavy rank -1.0ms/step)
+  // W6H-1: Codex bit-exact m=16 W4A8 masked GEMM tile provider (cuts C4 heavy rank -1.0ms/step).
+  // Evaluate small-tile eligibility BEFORE falling back to pure-MUSA CPU counts sync so
+  // Wave 9P4 small-tile providers still work even if XLLM_DSV41_MATE_W4A8_SO is unset.
   static const std::string small_tile_library = []() {
     const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_SO");
     return path == nullptr ? std::string{} : std::string(path);
@@ -197,6 +154,51 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                input.size(0) == 192 || is_draft_e16) &&
                               cap_ok &&
                               (is_gate_up || is_down);
+  if (!use_small_tile && library_path.empty()) {
+    torch::Tensor output =
+        torch::zeros({input.size(0), input.size(1), weight.size(1)},
+                     input.options().dtype(torch::kBFloat16));
+    // Pure-MUSA fallback when no external MATE W4A8 .so is provided:
+    // decode signed INT4 nibbles (low=even, high=odd, two's complement) + K128
+    // BF16 weight scales and FP8-E4M3 activations + FP32 group128/per-token scales.
+    const torch::Tensor host_counts = counts.to(torch::kCPU).contiguous();
+    const int32_t* cnt_ptr = host_counts.data_ptr<int32_t>();
+    const int64_t num_experts = input.size(0);
+    const int64_t k_dim = input.size(2);
+    for (int64_t e = 0; e < num_experts; ++e) {
+      const int64_t m = cnt_ptr[e];
+      if (m <= 0) {
+        continue;
+      }
+      CHECK_LE(m, input.size(1));
+      const torch::Tensor x_q =
+          input.select(0, e).narrow(0, 0, m).to(torch::kFloat32);
+      const torch::Tensor x_s =
+          input_scale.select(0, e)
+              .narrow(0, 0, m)
+              .repeat_interleave(per_token_scale ? k_dim : 128, /*dim=*/1);
+      const torch::Tensor x_bf16 = (x_q * x_s).to(torch::kBFloat16);
+      const torch::Tensor raw = weight.select(0, e).view(torch::kUInt8);
+      const torch::Tensor low = torch::bitwise_and(raw, 15).to(torch::kInt32);
+      const torch::Tensor high =
+          torch::bitwise_right_shift(raw, 4).to(torch::kInt32);
+      const torch::Tensor codes =
+          torch::stack({low, high}, /*dim=*/-1).flatten(-2);
+      const torch::Tensor signed_w =
+          torch::where(codes.ge(8), codes - 16, codes).to(torch::kBFloat16);
+      const torch::Tensor w_s =
+          weight_scale.select(0, e).repeat_interleave(128, /*dim=*/1);
+      const torch::Tensor w_bf16 = signed_w * w_s;
+      output.select(0, e).narrow(0, 0, m).copy_(torch::mm(x_bf16, w_bf16.t()));
+    }
+    return output;
+  }
+  torch::Tensor output =
+      torch::empty({input.size(0), input.size(1), weight.size(1)},
+                   input.options().dtype(torch::kBFloat16));
+  musaDeviceProp properties;
+  CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
+        musaSuccess);
   CHECK(use_small_tile || (input.size(1) % 128) == 0)
       << "Non-small-tile W4A8 kernel requires capacity % 128 == 0, got "
       << input.size(1);

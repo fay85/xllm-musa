@@ -1058,7 +1058,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             musaEvent_t e0, e1;
             musaEventCreate(&e0); musaEventCreate(&e1);
             auto g = std::make_unique<xllm::MusaGraphHandle>();
-            g->capture_begin(at::musa::graph_pool_handle(), musaStreamCaptureModeThreadLocal);
+            g->capture_begin(at::musa::graph_pool_handle(), musaStreamCaptureModeRelaxed);
             constexpr int kN = 12;
             for (int i = 0; i < kN; ++i) fn();
             g->capture_end();
@@ -1582,7 +1582,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             }
             entry->graph = std::make_unique<MusaGraphHandle>();
             entry->graph->capture_begin(markov_graph_pool_.value(),
-                                        musaStreamCaptureModeThreadLocal);
+                                        musaStreamCaptureModeRelaxed);
             run_markov_body(entry->static_hidden, entry->static_prev,
                             entry->static_token_ids, entry->static_packed);
             entry->graph->capture_end();
@@ -1756,10 +1756,18 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                            (static_cast<int32_t>(direct_rope_table_) << 4) |
                            (static_cast<int32_t>(draft_small_commit_) << 5);
     if (tp_group_ != nullptr && tp_size() > 1) {
-      const torch::Tensor local =
-          torch::tensor({policy}, options_.dtype(torch::kInt32));
-      const torch::Tensor peers =
-          tp_group_->allgather_base_sync(local).to(torch::kCPU).contiguous();
+      torch::Tensor local4 =
+          torch::full({4}, policy, options_.dtype(torch::kInt32));
+      torch::Tensor peers;
+      if (auto custom = musa_allgather_custom(tp_group_, local4)) {
+        peers = custom->select(/*dim=*/1, /*index=*/0)
+                    .to(torch::kCPU)
+                    .contiguous();
+      } else {
+        peers = tp_group_->allgather_base_sync(local4.narrow(0, 0, 1))
+                    .to(torch::kCPU)
+                    .contiguous();
+      }
       CHECK_EQ(peers.numel(), tp_size());
       const int32_t* policies = peers.data_ptr<int32_t>();
       for (int64_t rank = 0; rank < tp_size(); ++rank) {
