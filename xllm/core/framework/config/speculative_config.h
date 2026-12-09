@@ -91,6 +91,9 @@ class SpeculativeConfig final {
   // test_glm5_next_cp.py). Both the master admission gate and the draft
   // worker gate consume this predicate so the whitelist cannot drift when
   // further algorithms or models are cleared.
+  // Keep this spelling set in lockstep with validate_model_cp's GLM-5.3 CP
+  // admission. Only "glm5_next" has Python registry/loader entries today; the
+  // "glm5_3_flash" alias must not be admitted before that chain is wired.
   static bool is_glm5_next_dflash2(std::string_view model_type,
                                    std::string_view algorithm) {
     return model_type == "glm5_next" && is_dflash2_algorithm(algorithm);

@@ -149,7 +149,10 @@ def _make_model(events: list[str]) -> tuple[glm5_next.Glm5NextModel, list[_Decod
 def test_cp_model_loop_shards_rows_and_merges_final_hidden() -> None:
     events: list[str] = []
     model, layers = _make_model(events)
-    cp_context = SimpleNamespace(shard_valid_mask=torch.tensor([True, False]))
+    cp_context = SimpleNamespace(
+        shard_valid_mask=torch.tensor([True, False]),
+        restore_index=torch.arange(4),
+    )
     merged_output = torch.tensor([[13.0], [23.0], [33.0], [43.0]])
 
     def shard_rows(hidden: torch.Tensor, context: object) -> torch.Tensor:
@@ -3280,3 +3283,20 @@ def test_overlap_decode_token_replacement_is_byte_identical_across_cp_ranks() ->
     # And each row resolved to its own sampled token (row mapping is 1-based).
     torch.testing.assert_close(rank_replaced[0], rank_next_tokens[0])
     torch.testing.assert_close(rank_replaced[1], rank_next_tokens[1])
+
+
+def test_cp_input_contract_rejects_misaligned_rows() -> None:
+    model, _ = _make_model([])
+    context = SimpleNamespace(restore_index=torch.arange(4))
+    hidden = torch.zeros(4, 1)
+    positions = torch.zeros(4, dtype=torch.int32)
+    mask = torch.ones(4, dtype=torch.bool)
+
+    model._validate_cp_inputs(hidden, positions, mask, context)
+
+    with pytest.raises(ValueError, match="global, unsharded"):
+        model._validate_cp_inputs(torch.zeros(3, 1), positions, mask, context)
+    with pytest.raises(ValueError, match="one position id"):
+        model._validate_cp_inputs(hidden, torch.zeros(8, dtype=torch.int32), mask, context)
+    with pytest.raises(ValueError, match="one attention mask"):
+        model._validate_cp_inputs(hidden, positions, torch.ones(8, dtype=torch.bool), context)

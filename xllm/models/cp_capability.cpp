@@ -94,10 +94,19 @@ std::optional<std::string> validate_model_cp(const Options& options,
   }
 
   if (Platform::is_npu()) {
-    const bool is_python_qwen3_vl =
-        model_type == "qwen3_vl" &&
-        ModelConfig::is_python_model_impl(
-            ModelConfig::get_instance().model_impl());
+    const bool is_python_impl = ModelConfig::is_python_model_impl(
+        ModelConfig::get_instance().model_impl());
+    const bool is_python_qwen3_vl = model_type == "qwen3_vl" && is_python_impl;
+    // GLM-5.3-Flash-VL reuses the GLM-5.3-Flash Python text backbone, whose
+    // CP shard/merge is model-internal (Glm5NextModel::forward). The VLM
+    // engine only changes how the scheduled batch reaches each CP rank; it
+    // does not alter the text-side CP contract. Only "glm5_next" is admitted:
+    // "glm5_3_flash" has no Python registry/loader entry yet, so admitting it
+    // would pass this gate and then fail model creation.
+    const bool is_glm5_next_family = model_type == "glm5_next";
+    const bool is_python_glm5_next_vl =
+        is_glm5_next_family && is_python_impl &&
+        (engine_type == EngineType::VLM || engine_type == EngineType::VLMSSM);
     if (is_python_qwen3_vl) {
       if (engine_type != EngineType::VLM) {
         return "Python Qwen3-VL CP supports only non-speculative VLM "
@@ -136,9 +145,13 @@ std::optional<std::string> validate_model_cp(const Options& options,
         return "Python Qwen3-VL CP requires kv_split_size == 1";
       }
     }
+    const bool is_supported_vlm_engine =
+        (is_python_qwen3_vl && engine_type == EngineType::VLM) ||
+        is_python_glm5_next_vl;
     if (engine_type != EngineType::LLM && engine_type != EngineType::SSM &&
-        !(is_python_qwen3_vl && engine_type == EngineType::VLM)) {
-      return "Model-side CP supports only LLM text generation";
+        !is_supported_vlm_engine) {
+      return "Model-side CP supports only LLM/SSM generation and the "
+             "registered VLM CP models (qwen3_vl, glm5_next)";
     }
     if (options.task_type() != "generate") {
       return "Model-side CP supports only the generate task";
@@ -165,7 +178,9 @@ std::optional<std::string> validate_model_cp(const Options& options,
             model_type,
             options.speculative_algorithm(),
             ModelConfig::get_instance().model_impl());
-    if (engine_type == EngineType::SSM &&
+    const bool is_speculative_engine =
+        engine_type == EngineType::SSM || engine_type == EngineType::VLMSSM;
+    if (is_speculative_engine &&
         SpeculativeConfig::requires_aux_hidden_capture(
             options.speculative_algorithm()) &&
         !is_dsv4_model && !is_glm5_next_dflash2 && !is_glm_moe_dsa_dflash2) {
@@ -197,8 +212,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
     // off the shared world rendezvous endpoint. GLM-5 Next also restores
     // DP-local CP rows before routed MoE, supporting the dp * cp * tp layout.
     // Other Python CP models remain restricted to DP1.
-    if (ModelConfig::is_python_model_impl(
-            ModelConfig::get_instance().model_impl())) {
+    if (is_python_impl) {
       // Only models whose Python forward actually shards the sequence (via
       // cp_shard_rows / cp_merge_rows) may enable CP. Other Python models keep
       // a full-sequence forward, so a cp_context would be built but never
@@ -228,11 +242,26 @@ std::optional<std::string> validate_model_cp(const Options& options,
       // qualifier stays: this gate scopes a glm5_next-specific refusal,
       // and dropping the qualifier would newly refuse qwen3/glm_moe_dsa
       // SSM shapes that pass today with a glm5_next-specific message.
-      if (model_type == "glm5_next" && engine_type == EngineType::SSM &&
-          !is_glm5_next_dflash2) {
+      // MTP drafts consume the target's merged hidden state, so the CP
+      // contract matches the text path. The VLM engine drives the same MTP
+      // worker machinery; admit it alongside DFlash2 so GLM-5.3-VL can run
+      // speculative decoding on a CP instance.
+      const bool is_glm5_next_vl_mtp =
+          is_python_glm5_next_vl &&
+          SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm());
+      if (is_glm5_next_family && is_speculative_engine &&
+          !is_glm5_next_dflash2 && !is_glm5_next_vl_mtp) {
         return "Python GLM-5 Next CP does not support this target-side "
                "speculative algorithm; run speculation on a cp_size=1 "
                "Decode instance";
+      }
+      // MTP is standalone-only on NPU: the VLM speculative PD whitelist
+      // (vlm_speculative_pd_transfer_support) admits glm5_next+MTP only on
+      // MLU, so a PD MTP shape would pass this gate and then be refused by
+      // Master. Keep the two admissions consistent.
+      if (is_glm5_next_vl_mtp && options.enable_disagg_pd()) {
+        return "GLM-5.3-VL CP with MTP supports standalone execution only; "
+               "use DFlash2 with disaggregated PD";
       }
       if (model_type == "glm_moe_dsa" && engine_type == EngineType::SSM &&
           SpeculativeConfig::is_mtp_algorithm(
@@ -240,7 +269,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
         return "Python model-side CP does not support MTP speculative "
                "verification; run MTP on a cp_size=1 Decode instance";
       }
-      if (options.dp_size() != 1 && model_type != "glm5_next" &&
+      if (options.dp_size() != 1 && !is_glm5_next_family &&
           model_type != "deepseek_v41") {
         return "Python CP requires dp_size == 1";
       }
@@ -279,7 +308,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
                  "DSA CP and FlashComm1";
         }
       }
-      if (model_type == "glm5_next") {
+      if (is_glm5_next_family) {
         if (options.ep_size() == 0 ||
             global_world_size % options.ep_size() != 0) {
           return "Python GLM-5 Next CP requires ep_size to be a positive "

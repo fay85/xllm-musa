@@ -69,10 +69,53 @@ def test_cp_config_preserves_independent_attention_and_moe_axes(rank: int, ep_si
     assert config.tp_size * config.cp_size == config.ep_size * config.moe_tp_size
 
 
-def test_bf16_cp_is_rejected_before_using_tp_only_reduction() -> None:
-    layer = glm5_next.Glm5NextMoE(_config(0, 1), torch.bfloat16, torch.device("cpu"))
-    with pytest.raises(NotImplementedError, match="CP supports W8A8"):
-        layer(torch.zeros(2, 8, dtype=torch.bfloat16))
+def test_bf16_cp_uses_sharded_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    hidden = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    config = _config(0, 1)
+    layer = glm5_next.Glm5NextMoE(config, torch.float32, torch.device("cpu"))
+    layer.use_w8a8 = False
+
+    shard_indices = torch.tensor([0, 3, 0])
+    valid = torch.tensor([True, True, False])
+    context = SimpleNamespace(shard_gather_index=shard_indices, shard_valid_mask=valid)
+    local = hidden.index_select(0, shard_indices) * valid[:, None]
+    monkeypatch.setattr(glm5_next, "get_forward_context", lambda context=context: SimpleNamespace(cp_context=context))
+    monkeypatch.setattr(glm5_next, "cp_merge_rows", lambda value, ctx: hidden.clone())
+    monkeypatch.setattr(
+        glm5_next,
+        "cp_shard_rows",
+        lambda value, ctx: value.index_select(0, shard_indices) * valid[:, None],
+    )
+    monkeypatch.setattr(
+        glm5_next.kernels,
+        "moe_gate_routing",
+        lambda *args, **kwargs: (torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32)),
+        raising=False,
+    )
+    calls: list[torch.Tensor] = []
+
+    class _Experts(nn.Module):
+        def forward(self, flat: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+            # moe_gate_routing returns int32 ids; the BF16 dispatch must widen
+            # them because one_hot / gather require int64.
+            assert topk_ids.dtype == torch.int64
+            calls.append(flat.clone())
+            return flat * 2
+
+    layer.experts = _Experts()
+    layer.shared_experts = _SharedPartial(hidden, 1)
+    monkeypatch.setattr(glm5_next.distributed, "moe_tp_all_reduce", lambda value: None, raising=False)
+    monkeypatch.setattr(glm5_next.distributed, "moe_ep_all_reduce", lambda value: None, raising=False)
+
+    output = layer(local)
+
+    # The BF16 routed experts now see the CP-merged global rows, exactly like
+    # the W8A8 path, and the shared contribution is counted once on cp_rank 0.
+    torch.testing.assert_close(calls[0], hidden)
+    expected = hidden * 2 * config.routed_scaling_factor
+    if config.cp_rank == 0:
+        expected = expected + hidden
+    torch.testing.assert_close(output, expected.index_select(0, shard_indices) * valid[:, None])
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 4])
