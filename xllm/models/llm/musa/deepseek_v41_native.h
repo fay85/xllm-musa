@@ -3676,9 +3676,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     }
     config.attention.indexer_score_directory = indexer_aot_path_;
     const bool has_select_32768 =
-        !indexer_aot_path_.empty() &&
-        std::filesystem::is_regular_file(std::filesystem::path(indexer_aot_path_) /
-                                         "select_32768_0.mubin");
+        util::get_bool_env("XLLM_DSV41_NATIVE_RADIX_TOPK", true) ||
+        (!indexer_aot_path_.empty() &&
+         std::filesystem::is_regular_file(std::filesystem::path(indexer_aot_path_) /
+                                          "select_32768_0.mubin"));
     const int64_t explicit_select_width =
         util::get_int_env("XLLM_DSV41_INDEXER_MAX_SELECT_WIDTH", 0);
     if (explicit_select_width > 0) {

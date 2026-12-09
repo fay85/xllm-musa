@@ -272,7 +272,7 @@ class DeepseekV41EngramEmbedding final {
   }
 
   bool is_cpu_offload_aot() const {
-    return weight_.is_cpu() && !aot_directory_.empty() && weight_.size(1) == 256;
+    return weight_.is_cpu() && weight_.size(1) == 256;
   }
   int64_t head_start() const { return head_start_; }
   int64_t local_heads() const { return local_heads_; }
@@ -434,6 +434,24 @@ class DeepseekV41EngramEmbedding final {
       return torch::empty({rows, local_heads_, weight_.size(1)},
                           torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
     }
+    if (aot_directory_.empty()) {
+      const int64_t cols = weight_.size(1);
+      std::lock_guard<std::mutex> lock(pin_mu_);
+      if (!bf16_pin_.defined() || bf16_pin_.size(0) < total_rows) {
+        const int64_t cap = std::max<int64_t>(total_rows, 512);
+        bf16_pin_ = torch::empty(
+            {cap, cols},
+            torch::TensorOptions()
+                .device(torch::kCPU)
+                .dtype(torch::kBFloat16)
+                .pinned_memory(true));
+      }
+      dequant_cpu_columns_into(columns_cpu, bf16_pin_.data_ptr<c10::BFloat16>());
+      torch::DeviceGuard guard(dev);
+      return bf16_pin_.narrow(0, 0, total_rows)
+          .to(dev, /*non_blocking=*/false)
+          .view({rows, local_heads_, cols});
+    }
     const int64_t vocab_rows = weight_.size(0);
     const int64_t cols = weight_.size(1);
     const int64_t scale_cols = scales_.size(1);
@@ -486,6 +504,7 @@ class DeepseekV41EngramEmbedding final {
     int64_t total_rows = 0;
     std::promise<std::pair<int64_t, int64_t>> done_promise;
     std::future<std::pair<int64_t, int64_t>> done_future;
+    bool use_cpu_lut = false;
     bool prepared = false;
   };
 
@@ -497,6 +516,7 @@ class DeepseekV41EngramEmbedding final {
     auto job = std::make_shared<AsyncCpuGatherJob>();
     job->device = hash_ids.device();
     job->rows = hash_ids.size(0);
+    job->use_cpu_lut = aot_directory_.empty();
     job->columns_cpu = hash_ids.narrow(1, head_start_, local_heads_)
                            .to(torch::kCPU, torch::kInt64)
                            .contiguous();
@@ -506,7 +526,17 @@ class DeepseekV41EngramEmbedding final {
       std::lock_guard<std::mutex> lock(pin_mu_);
       const int64_t cols = weight_.size(1);
       const int64_t scale_cols = scales_.size(1);
-      if (!idx_pin_.defined() || idx_pin_.size(0) < job->total_rows) {
+      if (job->use_cpu_lut) {
+        if (!bf16_pin_.defined() || bf16_pin_.size(0) < job->total_rows) {
+          const int64_t cap = std::max<int64_t>(job->total_rows, 512);
+          bf16_pin_ = torch::empty(
+              {cap, cols},
+              torch::TensorOptions()
+                  .device(torch::kCPU)
+                  .dtype(torch::kBFloat16)
+                  .pinned_memory(true));
+        }
+      } else if (!idx_pin_.defined() || idx_pin_.size(0) < job->total_rows) {
         const int64_t cap = std::max<int64_t>(job->total_rows, 512);
         const auto pin_u8 = torch::TensorOptions()
                                 .device(torch::kCPU)
@@ -539,6 +569,69 @@ class DeepseekV41EngramEmbedding final {
     const uint8_t* w_src = weight_.data_ptr<uint8_t>();
     const uint8_t* s_src = scales_.data_ptr<uint8_t>();
     std::lock_guard<std::mutex> lock(pin_mu_);
+    if (job.use_cpu_lut) {
+      static const struct LutInit {
+        float fp8[256];
+        float scale[256];
+        LutInit() {
+          for (int b = 0; b < 256; ++b) {
+            const int mag = b & 127;
+            const int exp = (mag >> 3) & 15;
+            const float mant = static_cast<float>(mag & 7);
+            float v = (exp > 0) ? ((1.0f + mant * 0.125f) * std::ldexp(1.0f, exp - 7))
+                                : (mant * (1.0f / 512.0f));
+            if (mag == 127) v = std::numeric_limits<float>::quiet_NaN();
+            if (b >= 128) v = -v;
+            fp8[b] = v;
+          }
+          for (int s = 0; s < 256; ++s) {
+            const uint32_t bits = (s == 0) ? 0x00400000u
+                                : ((s == 255) ? 0x7fc00000u
+                                              : (static_cast<uint32_t>(s) << 23));
+            float sc;
+            std::memcpy(&sc, &bits, 4);
+            scale[s] = sc;
+          }
+        }
+      } lut;
+      c10::BFloat16* dst_bf16 = bf16_pin_.data_ptr<c10::BFloat16>();
+      constexpr int64_t kThreads = 8;
+      const int64_t chunk_sz = (total_rows + kThreads - 1) / kThreads;
+      int64_t counts[kThreads] = {};
+      auto lut_fn = [&](int64_t c) {
+        const int64_t b = c * chunk_sz;
+        const int64_t e = std::min<int64_t>(total_rows, b + chunk_sz);
+        int64_t owned_cnt = 0;
+        for (int64_t i = b; i < e; ++i) {
+          c10::BFloat16* out_row = dst_bf16 + i * cols;
+          const int64_t rel = col_ptr[i] - vocab_start_;
+          if (rel >= 0 && rel < vocab_rows) {
+            ++owned_cnt;
+            const uint8_t* w_row = w_src + rel * cols;
+            const uint8_t* s_row = s_src + rel * scale_cols;
+            for (int64_t g = 0; g < scale_cols; ++g) {
+              const float sc = lut.scale[s_row[g]];
+              const int64_t base = g << 5;
+              for (int64_t j = 0; j < 32; ++j) {
+                out_row[base + j] = c10::BFloat16(lut.fp8[w_row[base + j]] * sc);
+              }
+            }
+          } else {
+            std::memset(out_row, 0, static_cast<size_t>(cols) * sizeof(c10::BFloat16));
+          }
+        }
+        counts[c] = owned_cnt;
+      };
+      std::vector<std::thread> workers;
+      workers.reserve(kThreads - 1);
+      for (int64_t c = 1; c < kThreads; ++c) workers.emplace_back(lut_fn, c);
+      lut_fn(0);
+      for (auto& t : workers) t.join();
+      int64_t total_owned = 0;
+      for (int64_t c = 0; c < kThreads; ++c) total_owned += counts[c];
+      job.done_promise.set_value({total_owned, total_rows});
+      return;
+    }
     uint8_t* w_dst = w_pin_.data_ptr<uint8_t>();
     uint8_t* s_dst = s_pin_.data_ptr<uint8_t>();
     int64_t* local_ptr = idx_pin_.data_ptr<int64_t>();
@@ -613,6 +706,11 @@ class DeepseekV41EngramEmbedding final {
                          torch::TensorOptions()
                              .device(job.device)
                              .dtype(torch::kBFloat16));
+    } else if (job.use_cpu_lut) {
+      std::lock_guard<std::mutex> lock(pin_mu_);
+      loc = bf16_pin_.narrow(0, 0, job.total_rows)
+                .to(job.device, /*non_blocking=*/false)
+                .view({job.rows, local_heads_, weight_.size(1)});
     } else {
       std::lock_guard<std::mutex> lock(pin_mu_);
       const torch::Tensor w_gpu =
@@ -699,6 +797,7 @@ class DeepseekV41EngramEmbedding final {
   mutable torch::Tensor w_pin_;
   mutable torch::Tensor s_pin_;
   mutable torch::Tensor idx_pin_;
+  mutable torch::Tensor bf16_pin_;
 };
 
 }  // namespace xllm::layer

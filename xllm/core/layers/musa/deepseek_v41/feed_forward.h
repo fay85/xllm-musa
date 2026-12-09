@@ -105,9 +105,13 @@ class DeepseekV41Dense final {
     CHECK_GT(weight_.size(0), 0);
     CHECK_GT(weight_.size(1), 0);
     CHECK(!original_fp8_activation_ || weight_.size(1) % 32 == 0);
+    static const bool w5w_prefill_bf16_ctor = []() {
+      const char* e = std::getenv("XLLM_DSV41_W5W_PREFILL_BF16_DENSE");
+      return !(e && e[0] == '0');
+    }();
     if (fp8_scale_.defined()) {
       CHECK(original_fp8_activation_);
-      CHECK(!prequant_directory_.empty());
+      CHECK(!prequant_directory_.empty() || w5w_prefill_bf16_ctor);
       CHECK(weight_.is_contiguous() && fp8_scale_.is_contiguous());
       CHECK_EQ(fp8_scale_.device(), weight_.device());
       CHECK_EQ(fp8_scale_.scalar_type(), torch::kFloat32);
@@ -126,7 +130,7 @@ class DeepseekV41Dense final {
     }();
     static const bool decode_bf16_dense =
         util::get_bool_env("XLLM_DSV41_DECODE_BF16_DENSE", false);
-    if (enable_mate && fp8_scale_.defined() &&
+    if (enable_mate && fp8_scale_.defined() && !prequant_directory_.empty() &&
         kernel::musa::deepseek_v41_dense_mate_available(prequant_directory_)) {
       // Hybrid Wave 2A: optionally preserve 32-block FP8 (or BF16) weights for
       // small-batch decode (rows <= 48) while prefill uses 128-block MATE mubin.
@@ -332,7 +336,7 @@ class DeepseekV41Dense final {
                  flat, decode_weight_, decode_scale_, splits, decode_prequant_dir_)
           .reshape(shape);
     }
-    if (!mate_active_ && rows <= 48 &&
+    if (!mate_active_ && rows <= 48 && !prequant_directory_.empty() &&
         kernel::musa::deepseek_v41_dense_prequant_shape_exported(
             rows, columns, hidden, splits, prequant_directory_)) {
       return kernel::musa::deepseek_v41_dense_prequant_block32(
@@ -346,18 +350,21 @@ class DeepseekV41Dense final {
                  flat, weight_, fp8_scale_, prequant_directory_)
           .reshape(shape);
     }
-    if (kernel::musa::deepseek_v41_dense_block32_fused_available(
+    // W5W_NO_512_TILE: Pure in-repo .cu BF16 dequant + muBLAS runs all rows in
+    // one shot without requiring external dense_prequant_fused .mubin/manifest.
+    static const bool w5w_prefill_bf16 = []() {
+      const char* e = std::getenv("XLLM_DSV41_W5W_PREFILL_BF16_DENSE");
+      return !(e && e[0] == '0');
+    }();
+    if (w5w_prefill_bf16 &&
+        (reinterpret_cast<uintptr_t>(weight_.data_ptr()) & 15) == 0) {
+      return kernel::musa::deepseek_v41_dense_block32(
+                 flat, weight_, fp8_scale_, prequant_directory_)
+          .reshape(shape);
+    }
+    if (!prequant_directory_.empty() &&
+        kernel::musa::deepseek_v41_dense_block32_fused_available(
             prequant_directory_)) {
-      // W5W_NO_512_TILE: When BF16 dense dequant+muBLAS is active, run ALL rows in 1 shot!
-      static const bool w5w_prefill_bf16 = []() {
-        const char* e = std::getenv("XLLM_DSV41_W5W_PREFILL_BF16_DENSE");
-        return !(e && e[0] == '0');
-      }();
-      if (w5w_prefill_bf16) {
-        return kernel::musa::deepseek_v41_dense_block32(
-                   flat, weight_, fp8_scale_, prequant_directory_)
-            .reshape(shape);
-      }
       constexpr int64_t kFusedTileRows = 512;
       std::vector<torch::Tensor> output;
       output.reserve((rows + kFusedTileRows - 1) / kFusedTileRows);
