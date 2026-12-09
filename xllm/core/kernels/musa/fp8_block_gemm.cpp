@@ -51,18 +51,18 @@ torch::Tensor gemm_fp8_nt_groupwise(
   TvmffiStreamGuard stream_guard(a.device());
 
   static const std::string kGemmOpsUri = "gemm_ops";
-  get_function(kGemmOpsUri, "gemm_fp8_nt_groupwise")(
-      to_ffi_tensor(a),
-      to_ffi_tensor(b),
-      to_ffi_tensor(a_scale),
-      to_ffi_tensor(b_scale),
-      /*scale_major_mode=*/std::string("K"),
-      /*mma_sm=*/static_cast<int64_t>(1),
-      /*scale_granularity_mnk=*/
-      ffi::Tuple<int64_t, int64_t, int64_t>(
-          int64_t{1}, int64_t{128}, int64_t{128}),
-      to_ffi_tensor(out),
-      /*backend=*/std::string("mudnn"));
+  get_function(kGemmOpsUri, "bmm")(
+      to_ffi_tensor(a.unsqueeze(0)),
+      to_ffi_tensor(b.unsqueeze(0)),
+      to_ffi_tensor(out.unsqueeze(0)),
+      ffi::Optional<ffi::Tensor>{},
+      to_ffi_tensor(a_scale.unsqueeze(0)),
+      to_ffi_tensor(b_scale.unsqueeze(0)),
+      ffi::Tuple<int64_t, int64_t>(int64_t{1}, int64_t{128}),
+      ffi::Tuple<int64_t, int64_t>(int64_t{128}, int64_t{128}),
+      /*trans_a=*/false,
+      /*trans_b=*/true,
+      /*fixed_scale_layout=*/false);
 
   return out;
 }
