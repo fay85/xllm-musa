@@ -929,6 +929,94 @@ __global__ void __launch_bounds__(kGatedNormRowsPerBlock* kHardwareWarpThreads)
   }
 }
 
+// Prefill-optimized 2D gated RMSNorm + FP8 quant: eliminates per-thread
+// division/modulo by gate_heads, preloads weight once per 4 tokens, and reduces
+// grid launch size by 8x (512 threads = 16 warps x 4 tokens/CTA).
+template <int32_t kWarpsPerBlock, int32_t kTokensPerBlock>
+__global__ void __launch_bounds__(kWarpsPerBlock* kHardwareWarpThreads)
+    gated_rms_norm_quant_2d_kernel(const __mt_bfloat16* __restrict__ input,
+                                   const __mt_bfloat16* __restrict__ gate,
+                                   const __mt_bfloat16* __restrict__ weight,
+                                   __mt_fp8_e4m3* __restrict__ output_q,
+                                   float* __restrict__ output_s,
+                                   int64_t input_row_stride,
+                                   int64_t gate_token_stride,
+                                   int64_t gate_head_stride,
+                                   int32_t gate_heads,
+                                   int32_t num_tokens,
+                                   float eps) {
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) % kHardwareWarpThreads;
+  const int32_t head = static_cast<int32_t>(blockIdx.y) * kWarpsPerBlock +
+                       static_cast<int32_t>(threadIdx.x) / kHardwareWarpThreads;
+  if (head >= gate_heads) {
+    return;
+  }
+  const int32_t column = lane * kGatedNormValuesPerLane;
+  Bf16Pack4 w_pack;
+  w_pack.vector = *reinterpret_cast<const uint2*>(weight + column);
+  float w_values[kGatedNormValuesPerLane];
+#pragma unroll
+  for (int32_t i = 0; i < kGatedNormValuesPerLane; ++i) {
+    w_values[i] = __bfloat162float(w_pack.values[i]);
+  }
+  const int32_t tok0 = static_cast<int32_t>(blockIdx.x) * kTokensPerBlock;
+#pragma unroll
+  for (int32_t t = 0; t < kTokensPerBlock; ++t) {
+    const int32_t tok = tok0 + t;
+    if (tok >= num_tokens) {
+      return;
+    }
+    const int64_t row = static_cast<int64_t>(tok) * gate_heads + head;
+    Bf16Pack4 x_pack;
+    Bf16Pack4 z_pack;
+    x_pack.vector = *reinterpret_cast<const uint2*>(
+        input + row * input_row_stride + column);
+    z_pack.vector = *reinterpret_cast<const uint2*>(
+        gate + static_cast<int64_t>(tok) * gate_token_stride +
+        static_cast<int64_t>(head) * gate_head_stride + column);
+
+    float x_values[kGatedNormValuesPerLane];
+    float sum = 0.0f;
+#pragma unroll
+    for (int32_t i = 0; i < kGatedNormValuesPerLane; ++i) {
+      x_values[i] = __bfloat162float(x_pack.values[i]);
+      sum += x_values[i] * x_values[i];
+    }
+#pragma unroll
+    for (int32_t offset = kHardwareWarpThreads / 2; offset > 0; offset >>= 1) {
+      sum += __shfl_xor_sync(0xffffffffu, sum, offset, kHardwareWarpThreads);
+    }
+    const float inv_rms =
+        rsqrtf(sum * (1.0f / static_cast<float>(kGatedNormDim)) + eps);
+
+    float values[kGatedNormValuesPerLane];
+    float local_absmax = 0.0f;
+#pragma unroll
+    for (int32_t i = 0; i < kGatedNormValuesPerLane; ++i) {
+      const float z = __bfloat162float(z_pack.values[i]);
+      const float gated = z * (1.0f / (1.0f + exp2f(-z * kLog2e)));
+      const __mt_bfloat16 normed =
+          __float2bfloat16_rn(x_values[i] * inv_rms * w_values[i] * gated);
+      values[i] = __bfloat162float(normed);
+      local_absmax = fmaxf(local_absmax, fabsf(values[i]));
+    }
+    local_absmax = group_reduce_max<kHardwareWarpThreads>(local_absmax, lane);
+    const float scale_inv = fmaxf(local_absmax / kFp8E4M3Max, kEps);
+    const float scale = 1.0f / scale_inv;
+    const float4 scaled = make_float4(values[0] * scale,
+                                      values[1] * scale,
+                                      values[2] * scale,
+                                      values[3] * scale);
+    *reinterpret_cast<uint32_t*>(output_q + row * kGatedNormDim + column) =
+        static_cast<uint32_t>(
+            __musa_cvt_float4_to_fp8x4(scaled, __MT_SATFINITE, __MT_E4M3));
+    if (lane == 0) {
+      output_s[row] = scale_inv;
+    }
+  }
+}
+
 // out * sigmoid(gate), rounded to BF16 like mul_sigmoid_gate_inplace, then
 // quantized per group of 128 columns. One warp handles one group.
 __global__ void __launch_bounds__(kGatedNormRowsPerBlock* kHardwareWarpThreads)
@@ -1402,23 +1490,51 @@ std::tuple<torch::Tensor, torch::Tensor> fused_gated_rms_norm_quant_fp8(
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const int64_t blocks =
-      (rows + kGatedNormRowsPerBlock - 1) / kGatedNormRowsPerBlock;
-  gated_rms_norm_quant_kernel<<<static_cast<unsigned int>(blocks),
-                                kGatedNormRowsPerBlock * kHardwareWarpThreads,
-                                0,
-                                stream>>>(
-      reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __mt_bfloat16*>(gate.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __mt_bfloat16*>(weight.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__mt_fp8_e4m3*>(output_q.data_ptr<c10::Float8_e4m3fn>()),
-      output_s.data_ptr<float>(),
-      input.stride(0),
-      gate_3d.stride(0),
-      gate_3d.stride(1),
-      static_cast<int32_t>(gate_3d.size(1)),
-      static_cast<int32_t>(rows),
-      static_cast<float>(eps));
+  const int32_t gate_heads = static_cast<int32_t>(gate_3d.size(1));
+  const int32_t num_tokens = static_cast<int32_t>(gate_3d.size(0));
+  if (num_tokens >= 4 && gate_heads >= 8) {
+    constexpr int32_t kWarps2D = 8;
+    constexpr int32_t kToks2D = 1;
+    const dim3 grid(
+        static_cast<unsigned int>((num_tokens + kToks2D - 1) / kToks2D),
+        static_cast<unsigned int>((gate_heads + kWarps2D - 1) / kWarps2D));
+    gated_rms_norm_quant_2d_kernel<kWarps2D, kToks2D>
+        <<<grid, kWarps2D * kHardwareWarpThreads, 0, stream>>>(
+            reinterpret_cast<const __mt_bfloat16*>(
+                input.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __mt_bfloat16*>(
+                gate.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __mt_bfloat16*>(
+                weight.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__mt_fp8_e4m3*>(
+                output_q.data_ptr<c10::Float8_e4m3fn>()),
+            output_s.data_ptr<float>(),
+            input.stride(0),
+            gate_3d.stride(0),
+            gate_3d.stride(1),
+            gate_heads,
+            num_tokens,
+            static_cast<float>(eps));
+  } else {
+    const int64_t blocks =
+        (rows + kGatedNormRowsPerBlock - 1) / kGatedNormRowsPerBlock;
+    gated_rms_norm_quant_kernel<<<static_cast<unsigned int>(blocks),
+                                  kGatedNormRowsPerBlock * kHardwareWarpThreads,
+                                  0,
+                                  stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __mt_bfloat16*>(gate.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __mt_bfloat16*>(weight.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__mt_fp8_e4m3*>(
+            output_q.data_ptr<c10::Float8_e4m3fn>()),
+        output_s.data_ptr<float>(),
+        input.stride(0),
+        gate_3d.stride(0),
+        gate_3d.stride(1),
+        gate_heads,
+        static_cast<int32_t>(rows),
+        static_cast<float>(eps));
+  }
   C10_CUDA_CHECK(cudaGetLastError());
   return std::make_tuple(output_q, output_s);
 }

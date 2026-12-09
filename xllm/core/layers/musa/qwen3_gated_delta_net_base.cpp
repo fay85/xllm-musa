@@ -1393,15 +1393,16 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       // CP2 conv_3 receive so Rank 1 fills the ~35us MCCL wait gap for free.
       xllm::kernel::FusedGdnGatingParams gdn_params;
       gdn_params.A_log = A_log_;
-      gdn_params.a = a.contiguous().view({-1, a.size(-1)});
-      gdn_params.b = b.contiguous().view({-1, b.size(-1)});
+      gdn_params.a = a;
+      gdn_params.b = b;
       gdn_params.dt_bias = dt_bias_;
       gdn_params.beta = 1.0f;
       gdn_params.threshold = 20.0f;
       std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
-      g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
-      beta =
-          beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
+      if (g.sizes() != a.sizes()) {
+        g = g.view({batch_size, seq_len, a.size(-1)});
+        beta = beta.view({batch_size, seq_len, b.size(-1)});
+      }
     }
     std::optional<torch::Tensor> conv_prefix = std::nullopt;
     if (pcp_context != nullptr) {
@@ -1543,15 +1544,16 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     if (!g.defined()) {
       xllm::kernel::FusedGdnGatingParams gdn_params;
       gdn_params.A_log = A_log_;
-      gdn_params.a = a.contiguous().view({-1, a.size(-1)});
-      gdn_params.b = b.contiguous().view({-1, b.size(-1)});
+      gdn_params.a = a;
+      gdn_params.b = b;
       gdn_params.dt_bias = dt_bias_;
       gdn_params.beta = 1.0f;
       gdn_params.threshold = 20.0f;
       std::tie(g, beta) = xllm::kernel::fused_gdn_gating(gdn_params);
-      g = g.squeeze(0).contiguous().view({batch_size, seq_len, a.size(-1)});
-      beta =
-          beta.squeeze(0).contiguous().view({batch_size, seq_len, b.size(-1)});
+      if (g.sizes() != a.sizes()) {
+        g = g.view({batch_size, seq_len, a.size(-1)});
+        beta = beta.view({batch_size, seq_len, b.size(-1)});
+      }
     }
   } else if (!use_mate_mtp && !use_flat_mixed_qkv_decode) {
     xllm::kernel::FusedGdnGatingParams gdn_params;
