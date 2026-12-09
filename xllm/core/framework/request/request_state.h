@@ -187,6 +187,8 @@ class RequestState final {
   // Survives Sequence::reset() on local allocation failure. The RPC address is
   // populated only after Decode explicitly accepts the reservation.
   std::string pd_reservation_id;
+  // Prefill-local deadline, set before publishing to the dispatch queue.
+  RequestTiming::TimePoint pd_decode_admission_deadline;
   // Decode writes this once before publishing to the scheduler. Both stamps
   // use Decode's steady clock and never travel as absolute times.
   struct DecodeHandoffObservation {

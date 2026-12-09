@@ -389,6 +389,7 @@ class TestDisaggPDScheduler final
     cache_prefill_blocks(request);
   }
 
+  using DisaggPDScheduler::create_rpc_channel;
   using DisaggPDScheduler::do_permanent_rejection;
   using DisaggPDScheduler::submit_reserved_prefill;
 
@@ -671,6 +672,60 @@ std::shared_ptr<Request> make_request(
                                    /*source_xservice_addr=*/"service-source",
                                    rate_limiter,
                                    std::move(observation));
+}
+
+TEST(DisaggPDSchedulerTest, ExpiredAdmissionSkipsChannelDiscovery) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  // The uncached peer must not reach discovery after the deadline.
+  EXPECT_EQ(scheduler.create_rpc_channel(
+                "uncached-decode",
+                RequestTiming::Clock::now() - std::chrono::milliseconds(1)),
+            nullptr);
+}
+
+TEST(DisaggPDSchedulerTest, ExpiredDecodeAdmissionReleasesPrefillSlot) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  RateLimiter rate_limiter;
+  auto options = make_options();
+  TestDisaggPDScheduler scheduler(&engine, options);
+  ASSERT_FALSE(rate_limiter.is_limited());
+  auto request = make_request({1, 2},
+                              "expired-decode-admission",
+                              /*num_sequences=*/1,
+                              "x-request-id",
+                              "x-request-time",
+                              /*observation=*/nullptr,
+                              &rate_limiter);
+  request->state().decode_address = "decode";
+  auto failed = std::make_shared<std::promise<Status>>();
+  auto failure = failed->get_future();
+  request->state().output_func = [failed](const RequestOutput& output) {
+    failed->set_value(output.status.value());
+    return true;
+  };
+  scheduler.enqueue_dispatch(request);
+  // No dispatch thread yet. Expire the real queued request without sleeping.
+  request->state().pd_decode_admission_deadline =
+      RequestTiming::Clock::now() - std::chrono::milliseconds(1);
+  request.reset();
+  ASSERT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
+
+  auto dispatch =
+      std::async(std::launch::async, [&] { scheduler.dispatch_requests(); });
+  ScopeGuard stop_dispatch([&] {
+    scheduler.stop_dispatch();
+    dispatch.get();
+  });
+  ASSERT_EQ(failure.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_EQ(failure.get().reason(), FailureReason::TEMPORARY_OVERLOAD);
+  scheduler.stop_dispatch();
+  dispatch.get();
+  stop_dispatch.dismiss();
+  scheduler.wait_responses();
+  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 0);
+  EXPECT_FALSE(scheduler.has_channel("expired-decode-admission"));
 }
 
 void finish_prefill(Sequence* sequence) {

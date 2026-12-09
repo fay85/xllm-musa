@@ -262,12 +262,14 @@ class DisaggPDScheduler : public ContinuousScheduler {
                                      double upstream_elapsed_seconds);
 
   // check remote instance info, if not exist, get from master service
-  bool check_remote_instance_info(const std::string& instance_name);
+  bool check_remote_instance_info(const std::string& instance_name,
+                                  int64_t timeout_ms);
 
   // create rpc channel to remote instance,
   // we can get remote instance info from master service.
   proto::DisaggPDService_Stub* create_rpc_channel(
-      const std::string& instance_name);
+      const std::string& instance_name,
+      std::optional<RequestTiming::TimePoint> deadline = std::nullopt);
 
   virtual void start_rpc_server();
 
@@ -318,6 +320,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::atomic<size_t> dispatch_active_requests_{0};
   std::atomic<size_t> kv_preparing_requests_{0};
   bool discard_cancelled_dispatch_request(
+      const std::shared_ptr<Request>& request);
+  void _fail_queued_prefill(const std::shared_ptr<Request>& request,
+                            Status status);
+  // Positive RPC budget, or zero after terminating an expired admission.
+  int64_t _decode_admission_timeout_or_fail(
       const std::shared_ptr<Request>& request);
   void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>& queues) override;

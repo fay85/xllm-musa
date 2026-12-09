@@ -1038,10 +1038,13 @@ proto::KVCacheSnapshotPage XServiceClient::get_kv_cache_snapshot(
       PrefixCacheJournal::instance()->get_snapshot());
 }
 
-InstanceInfo XServiceClient::get_instance_info(
-    const std::string& instance_name) {
+InstanceInfo XServiceClient::get_instance_info(const std::string& instance_name,
+                                               int64_t timeout_ms) {
   InstanceInfo result;
   brpc::Controller cntl;
+  if (timeout_ms > 0) {
+    cntl.set_timeout_ms(timeout_ms);
+  }
   xllm_service::proto::InstanceID req;
   xllm_service::proto::InstanceMetaInfo resp;
   req.set_name(instance_name);

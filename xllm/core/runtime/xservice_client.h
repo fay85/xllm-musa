@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -72,7 +73,8 @@ class XServiceClient {
   void heartbeat();
   std::optional<std::pair<proto::ProviderDescriptor, std::string>>
   registered_provider_snapshot() const;
-  InstanceInfo get_instance_info(const std::string& instance_name);
+  InstanceInfo get_instance_info(const std::string& instance_name,
+                                 int64_t timeout_ms = -1);
   std::vector<std::string> get_static_decode_list();
   std::vector<std::string> get_static_prefill_list();
 

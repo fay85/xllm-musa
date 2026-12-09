@@ -76,6 +76,15 @@ bool should_log_prefill_handoff(int32_t outcome_level, int64_t elapsed_us) {
 
 namespace {
 
+int64_t _decode_admission_rpc_timeout_ms(RequestTiming::TimePoint deadline) {
+  const int64_t remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                                deadline - RequestTiming::Clock::now())
+                                .count();
+  const int32_t configured =
+      ServiceConfig::get_instance().rpc_channel_timeout_ms();
+  return configured > 0 ? std::min<int64_t>(remaining, configured) : remaining;
+}
+
 struct PrefillHandoff {
   std::shared_ptr<Request> request;
   std::unique_ptr<proto::EngineRequestTrace> trace;
@@ -731,14 +740,15 @@ void DisaggPDScheduler::cache_prefill_blocks(Request* request) {
 // TODO: maybe we should consider update info case even if info already exists
 // in local.
 bool DisaggPDScheduler::check_remote_instance_info(
-    const std::string& instance_name) {
+    const std::string& instance_name,
+    int64_t timeout_ms) {
   if (remote_instances_info_.find(instance_name) !=
       remote_instances_info_.end()) {
     return true;
   }
 
   InstanceInfo instance_info =
-      xservice_client_->get_instance_info(instance_name);
+      xservice_client_->get_instance_info(instance_name, timeout_ms);
   if (instance_info.name.empty()) {
     LOG(ERROR)
         << "Failed to get instance info from master server, instance name: "
@@ -751,13 +761,18 @@ bool DisaggPDScheduler::check_remote_instance_info(
 }
 
 proto::DisaggPDService_Stub* DisaggPDScheduler::create_rpc_channel(
-    const std::string& instance_name) {
+    const std::string& instance_name,
+    std::optional<RequestTiming::TimePoint> deadline) {
   std::lock_guard<std::mutex> lock(instance_channel_map_mutex_);
   auto it = instance_channel_map_.find(instance_name);
   if (it == instance_channel_map_.end()) {
     LOG(INFO) << "Create rpc channel to instance: " << instance_name;
-    // check prefill instance info
-    if (!check_remote_instance_info(instance_name)) {
+    const int64_t timeout_ms =
+        deadline.has_value() ? _decode_admission_rpc_timeout_ms(*deadline) : -1;
+    if (deadline.has_value() && timeout_ms <= 0) {
+      return nullptr;
+    }
+    if (!check_remote_instance_info(instance_name, timeout_ms)) {
       LOG(ERROR) << "Check remote instance info failed, instance name: "
                  << instance_name;
       return nullptr;
@@ -844,6 +859,10 @@ bool DisaggPDScheduler::enqueue_input_ready_request(
 
 void DisaggPDScheduler::enqueue_ready_request(
     std::shared_ptr<Request> request) {
+  request->state().pd_decode_admission_deadline =
+      RequestTiming::Clock::now() +
+      std::chrono::milliseconds(
+          DisaggPDConfig::get_instance().pd_decode_admission_timeout_ms());
   request->state().pd_dispatch_queued_at = RequestTiming::Clock::now();
   dispatch_waiting_requests_.fetch_add(1, std::memory_order_relaxed);
   if (request->offline()) {
@@ -887,9 +906,7 @@ bool DisaggPDScheduler::discard_cancelled_dispatch_request(
   if (!request->cancelled()) {
     return false;
   }
-  release_failed_request(request);
-  kv_cache_manager_->deallocate(request.get());
-  response_processor_->process_failed_request(
+  _fail_queued_prefill(
       request, {StatusCode::CANCELLED, "Request cancelled before PD dispatch"});
   return true;
 }
@@ -903,14 +920,36 @@ bool DisaggPDScheduler::submit_reserved_prefill(
              << request->request_id()
              << ", reservation_id=" << request->state().pd_reservation_id
              << ", peer=" << request->state().decode_rpc_address;
+  _fail_queued_prefill(request,
+                       {StatusCode::RESOURCE_EXHAUSTED,
+                        "Prefill scheduler queue is full",
+                        FailureReason::TEMPORARY_OVERLOAD});
+  return false;
+}
+
+void DisaggPDScheduler::_fail_queued_prefill(
+    const std::shared_ptr<Request>& request,
+    Status status) {
   release_failed_request(request);
   kv_cache_manager_->deallocate(request.get());
-  response_processor_->process_failed_request(
-      request,
-      {StatusCode::RESOURCE_EXHAUSTED,
-       "Prefill scheduler queue is full",
-       FailureReason::TEMPORARY_OVERLOAD});
-  return false;
+  response_processor_->process_failed_request(request, std::move(status));
+}
+
+int64_t DisaggPDScheduler::_decode_admission_timeout_or_fail(
+    const std::shared_ptr<Request>& request) {
+  const int64_t timeout_ms = _decode_admission_rpc_timeout_ms(
+      request->state().pd_decode_admission_deadline);
+  if (timeout_ms > 0) {
+    return timeout_ms;
+  }
+  LOG(WARNING) << "Timed out waiting for Decode KV admission, request_id="
+               << request->request_id()
+               << ", decode=" << request->state().decode_address;
+  _fail_queued_prefill(request,
+                       {StatusCode::RESOURCE_EXHAUSTED,
+                        "Timed out waiting for Decode KV admission",
+                        FailureReason::TEMPORARY_OVERLOAD});
+  return 0;
 }
 
 bool DisaggPDScheduler::discard_cancelled_dispatch_waiter(
@@ -1008,6 +1047,14 @@ void DisaggPDScheduler::dispatch_requests() {
       dispatch_active_requests_.fetch_sub(1, std::memory_order_relaxed);
     });
     PdHandoffAttempt attempt("prefill_allocation", *request);
+    auto admission_timeout_or_fail =
+        [&](const std::shared_ptr<Request>& queued) {
+          const int64_t timeout_ms = _decode_admission_timeout_or_fail(queued);
+          if (timeout_ms == 0) {
+            attempt.finish("failed", "decode_admission_timeout");
+          }
+          return timeout_ms;
+        };
     observe_pd_elapsed("prefill_dispatch_queue",
                        request->state().pd_dispatch_queued_at);
     if (discard_cancelled_dispatch_request(request)) {
@@ -1036,8 +1083,15 @@ void DisaggPDScheduler::dispatch_requests() {
     std::vector<std::shared_ptr<Request>> requests;
     requests.emplace_back(request);
 
-    const InstanceInfo remote_info =
-        xservice_client_->get_instance_info(selected_instance);
+    const int64_t lookup_timeout_ms = admission_timeout_or_fail(request);
+    if (lookup_timeout_ms == 0) {
+      continue;
+    }
+    const InstanceInfo remote_info = xservice_client_->get_instance_info(
+        selected_instance, lookup_timeout_ms);
+    if (admission_timeout_or_fail(request) == 0) {
+      continue;
+    }
     // Cleanup still needs this address if allocation times out before connect.
     if (remote_info.name.empty() || remote_info.rpc_address.empty()) {
       attempt.finish("failed", "peer_lookup");
@@ -1093,8 +1147,12 @@ void DisaggPDScheduler::dispatch_requests() {
               << ", remote dp/tp=" << remote_topo.dp_size << "/"
               << remote_topo.tp_size;
     }
-    proto::DisaggPDService_Stub* stub = create_rpc_channel(selected_instance);
+    proto::DisaggPDService_Stub* stub = create_rpc_channel(
+        selected_instance, request->state().pd_decode_admission_deadline);
     if (stub == nullptr) {
+      if (admission_timeout_or_fail(request) == 0) {
+        continue;
+      }
       attempt.finish("failed", "channel");
       response_processor_->process_failed_request(
           request, {StatusCode::UNKNOWN, "Fail to create rpc channel"});
@@ -1161,8 +1219,13 @@ void DisaggPDScheduler::dispatch_requests() {
     const double allocation_prepare_microseconds =
         decode_allocation_timer.elapsed_microseconds();
 
-    // TODO: sync rpc here currently
+    // Include every reservation RPC in the same non-renewable wait budget.
+    const int64_t reservation_timeout_ms = admission_timeout_or_fail(request);
+    if (reservation_timeout_ms == 0) {
+      continue;
+    }
     brpc::Controller cntl;
+    cntl.set_timeout_ms(reservation_timeout_ms);
     Timer allocation_rpc_timer;
     reqs.mutable_rpc_context()->set_rpc_attempt_id(
         attempt.new_rpc_attempt_id());
@@ -1172,6 +1235,11 @@ void DisaggPDScheduler::dispatch_requests() {
         observe_pd_elapsed("prefill_allocation_rpc", allocation_rpc_started));
     const double allocation_rpc_microseconds =
         allocation_rpc_timer.elapsed_microseconds();
+    // Use the actual reservation peer for both accepted and ambiguous replies.
+    const std::string allocation_peer =
+        cntl.remote_side().port == 0
+            ? remote_info.rpc_address
+            : butil::endpoint2str(cntl.remote_side()).c_str();
     const auto failure =
         decode_allocation_failure(cntl, requests.size(), resps.resps_size());
     if (failure.has_value()) {
@@ -1180,13 +1248,12 @@ void DisaggPDScheduler::dispatch_requests() {
                  << selected_instance << ", error text : " << cntl.ErrorText()
                  << ", expected_responses=" << requests.size()
                  << ", received_responses=" << resps.resps_size();
-      const std::string allocation_peer =
-          cntl.remote_side().port == 0
-              ? remote_info.rpc_address
-              : butil::endpoint2str(cntl.remote_side()).c_str();
       for (auto& request : requests) {
         // The RPC may have allocated Decode blocks before its reply was lost.
         request->state().decode_rpc_address = allocation_peer;
+        if (admission_timeout_or_fail(request) == 0) {
+          continue;
+        }
         release_failed_request(request);
         response_processor_->process_failed_request(request, failure->status);
       }
@@ -1225,6 +1292,9 @@ void DisaggPDScheduler::dispatch_requests() {
           do_permanent_rejection(requests[i]);
           continue;
         }
+        if (admission_timeout_or_fail(requests[i]) == 0) {
+          continue;
+        }
         // Keep created_time order: retry from the local pending queue instead
         // of the MPMC queue, which is not FIFO across HTTP threads.
         attempt.finish("retry",
@@ -1237,6 +1307,7 @@ void DisaggPDScheduler::dispatch_requests() {
         pending.push(requests[i]);
 
       } else {
+        requests[i]->state().decode_rpc_address = allocation_peer;
         const auto& resp = resps.resps()[i];
         attempt.record_reservation(resp);
         for (auto& sequence : requests[i]->sequences()) {
@@ -1278,12 +1349,11 @@ void DisaggPDScheduler::dispatch_requests() {
               static_cast<uint32_t>(instance_info_.kv_split_size));
         }
 
-        // Retain the peer that actually accepted this RPC, even if discovery
-        // changes before the asynchronous release task runs.
-        requests[i]->state().decode_rpc_address =
-            butil::endpoint2str(cntl.remote_side()).c_str();
         if (discard_cancelled_dispatch_request(requests[i])) {
           attempt.finish("cancelled", "cancelled");
+          continue;
+        }
+        if (admission_timeout_or_fail(requests[i]) == 0) {
           continue;
         }
         const auto enqueue_started = RequestTiming::Clock::now();
@@ -1676,12 +1746,9 @@ bool DisaggPDScheduler::reject_queued_request(
   LOG(WARNING) << "Decode instance unlinked before Prefill scheduling, "
                << "request_id=" << request->request_id()
                << ", decode_instance=" << decode_name;
-  release_failed_request(request);
-  kv_cache_manager_->deallocate(request.get());
-  response_processor_->process_failed_request(
-      request,
-      {StatusCode::UNAVAILABLE,
-       "Decode instance unlinked before Prefill KV transfer"});
+  _fail_queued_prefill(request,
+                       {StatusCode::UNAVAILABLE,
+                        "Decode instance unlinked before Prefill KV transfer"});
   return true;
 }
 

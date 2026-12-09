@@ -48,6 +48,7 @@ class DisaggPDConfig final {
         "DISAGGREGATED PREFILL-DECODE OPTIONS",
         {"enable_disagg_pd",
          "disagg_pd_port",
+         "pd_decode_admission_timeout_ms",
          "instance_role",
          "kv_cache_transfer_mode",
          "kv_unsafe_lease_seconds",
@@ -58,6 +59,8 @@ class DisaggPDConfig final {
   PROPERTY(bool, enable_disagg_pd) = false;
 
   PROPERTY(int32_t, disagg_pd_port) = 7777;
+
+  PROPERTY(int32_t, pd_decode_admission_timeout_ms) = 30000;
 
   PROPERTY(std::string, instance_role) = "DEFAULT";
 

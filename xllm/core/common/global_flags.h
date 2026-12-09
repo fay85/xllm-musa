@@ -195,6 +195,7 @@ DECLARE_string(master_node_addr);
 DECLARE_bool(enable_disagg_pd);
 
 DECLARE_int32(disagg_pd_port);
+DECLARE_int32(pd_decode_admission_timeout_ms);
 
 DECLARE_string(instance_role);
 
