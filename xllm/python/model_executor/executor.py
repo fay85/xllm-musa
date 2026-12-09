@@ -604,6 +604,14 @@ class ModelExecutor:
                     raise ValueError("Host KV requires a live sequence identity for every query group.")
             self.attention_backend.prepare_kv_offload_requests(sequence_ids, query_widths)
 
+        set_prefill_flags = getattr(self.attention_backend, "set_step_is_prefilling", None)
+        if set_prefill_flags is not None:
+            set_prefill_flags(
+                ()
+                if is_graph_warmup or bool(getattr(metadata, "is_dummy", False)) or input_batch_metadata is None
+                else tuple(bool(flag) for flag in input_batch_metadata.is_prefilling)
+            )
+
         mtp_reuse = self._mtp_topk_reuse
         if mtp_reuse is not None:
             is_prefill = metadata.is_prefill or metadata.is_chunked_prefill or metadata.is_mixed

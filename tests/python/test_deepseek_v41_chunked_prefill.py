@@ -454,8 +454,11 @@ class _CompressorHarness:
         seq_lens: list[int],
         q_lens: list[int],
         is_prefill: bool = False,
+        replay_end: int = 0,
     ) -> None:
         dsa = self.backend._builder.build(tables, seq_lens, q_lens, ctx.positions, None, is_prefill, True)
+        if replay_end:
+            dsa.swa_prefix_replay_ends = (replay_end,)
         self.backend._run_compressor(self.layer, ctx, dsa, self.cache, self.mapping, q_lens, dsa.seq_lens, self.shared)
 
 
@@ -520,6 +523,74 @@ def test_ratio2_compressor_reads_parked_prefix_before_wrapping(
         slots = _reference_compressor_state_slots(table[0], pending, cfg.window_size)
         torch.testing.assert_close(cache.compress_kv_state.view(-1, cfg.head_dim)[slots], kv[-1:].float())
         torch.testing.assert_close(cache.compress_score_state.view(-1, cfg.head_dim)[slots], score[-1:].float())
+
+
+@pytest.mark.parametrize("layer_id,ratio", [(2, 2), (4, 1)])
+def test_swa_prefix_replay_does_not_overwrite_shared_compressor_pages(
+    layer_id: int, ratio: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lm = _make_forward_lm(torch.float32, seed=11)
+    harness = _CompressorHarness(lm, layer_id=layer_id)
+    cache = harness.cache
+    replay_start, replay_end = 8, 16
+    tables = [torch.tensor([[0]], dtype=torch.int32)] * 2
+    shared_end = replay_end // ratio
+    shared_views = [plane[0, :shared_end] for plane in (cache.key, cache.index, cache.indexer_scale)]
+    for view in shared_views:
+        view.fill_(7)
+    shared_before = [view.clone() for view in shared_views]
+    cache.key[0, shared_end:].fill_(float("nan"))
+    state_before = None
+    if cache.compress_kv_state is not None:
+        cache.compress_kv_state.fill_(3.25)
+        cache.compress_score_state.fill_(-1.5)
+        state_before = (cache.compress_kv_state.clone(), cache.compress_score_state.clone())
+
+    # Distinct per-position embeddings catch any token_offset slicing bug on straddling chunks.
+    gen = torch.Generator().manual_seed(97 + layer_id)
+    full_x = torch.randn(replay_end + 2, harness.cfg.hidden_size, generator=gen)
+    full_qr = torch.randn(replay_end + 2, harness.cfg.q_lora_rank, generator=gen)
+    reference = _CompressorHarness(lm, layer_id=layer_id)
+    projection_rows = []
+    project = harness.layer.compress_kv_score
+
+    def record_projection(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        projection_rows.append(x.size(0))
+        return project(x)
+
+    monkeypatch.setattr(harness.layer, "compress_kv_score", record_projection)
+    with torch.inference_mode():
+        for start, end in ((replay_start, 11), (11, replay_end + 1), (replay_end + 1, replay_end + 2)):
+            count = end - start
+            ctx = Csa2LayerContext(
+                full_x[start:end],
+                full_qr[start:end],
+                torch.arange(start, end),
+                harness.cos_sin,
+            )
+            harness.run(ctx, tables, [end], [count], replay_end=replay_end if start < replay_end else 0)
+            for view, before in zip(shared_views, shared_before):
+                torch.testing.assert_close(view, before, atol=0, rtol=0)
+            if end <= replay_end and state_before is not None:
+                torch.testing.assert_close(cache.compress_kv_state, state_before[0], atol=0, rtol=0)
+                torch.testing.assert_close(cache.compress_score_state, state_before[1], atol=0, rtol=0)
+        assert projection_rows == [1, 1]
+        new_ctx = replace(
+            ctx,
+            x=full_x[replay_end : replay_end + 2],
+            qr=full_qr[replay_end : replay_end + 2],
+            positions=torch.arange(replay_end, replay_end + 2),
+        )
+        reference.run(new_ctx, tables, [replay_end + 2], [2])
+    written_slice = slice(shared_end, shared_end + 2 // ratio)
+    assert torch.isfinite(cache.key[0, written_slice]).all()
+    for name in ("key", "index", "indexer_scale"):
+        torch.testing.assert_close(
+            getattr(cache, name)[0, written_slice],
+            getattr(reference.cache, name)[0, written_slice],
+            atol=1e-6,
+            rtol=1e-6,
+        )
 
 
 @npu_only
@@ -789,6 +860,38 @@ def test_decode_drops_released_oldest_window_candidate(prefix: int) -> None:
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
 
 
+def test_swa_prefix_replay_reads_only_rebuilt_rows_across_chunks() -> None:
+    window, width, heads = 8, 4, 4
+    replay_start = 16
+    replay_end = replay_start + window
+    backend = _make_swa_backend(window, width, heads)
+    generator = torch.Generator().manual_seed(311)
+    values = torch.randn(27, width, generator=generator)
+    queries = torch.randn(11, heads, width, generator=generator)
+    cache = torch.full((3, window, width), float("nan"))
+    table = torch.tensor([[-1, -1, 1, 2]], dtype=torch.int32)
+    backend.bind_kv_caches([LayerCache(None, None, swa=cache)])
+    layer = SimpleNamespace(
+        mode=CSA2LayerMode(0, CSA2_MODE_SWA, 0, -1),
+        layer_id=0,
+        attn_sink=torch.zeros(heads),
+    )
+
+    for start, end, is_prefill in ((16, 19, True), (19, 20, True), (20, 26, True), (26, 27, False)):
+        positions = torch.arange(start, end)
+        layer._csa2_ctx = Csa2LayerContext(values[start:end], values[start:end], positions, torch.empty(0))
+        dsa = backend._builder.build([table], [end], [end - start], positions, None, False, is_prefill)
+        if start < replay_end:
+            dsa.swa_prefix_replay_ends = (replay_end,)
+        metadata = SimpleNamespace(dsa_metadata=dsa)
+        backend.prepare(metadata)
+        step_queries = queries[start - replay_start : end - replay_start]
+        with torch.inference_mode(), forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [])):
+            actual = backend.execute_csa2_layer(step_queries, values[start:end], layer)
+        expected = _reference_swa(step_queries, values[replay_start:end], start - replay_start, window, layer.attn_sink)
+        torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+
+
 def test_empty_dp_metadata_has_no_fabricated_csa2_history() -> None:
     """Shared V4 native tiling's dummy context must not become CSA2 KV."""
     backend = _make_swa_backend(8, 4, 4)
@@ -810,6 +913,8 @@ def test_empty_dp_metadata_has_no_fabricated_csa2_history() -> None:
     assert dsa.seq_lens_q.tolist() == [1]
     assert dsa.kv_cu_seq_lens.tolist() == [0, 0]
     assert dsa.start_pos.tolist() == [-1]
+    assert dsa.swa_prefix_replay_ends == ()
+    assert dsa.context_lengths_host == (0,)
     assert all((slots == -1).all() for layer in dsa.slot_mappings for slots in layer)
     metadata.dsa_metadata = dsa
     backend.prepare(metadata)
@@ -823,6 +928,140 @@ def test_empty_dp_metadata_has_no_fabricated_csa2_history() -> None:
         output = backend.execute_csa2_layer(torch.ones(1, 4, 4), torch.ones(1, 4), layer)
     assert torch.equal(output, torch.zeros_like(output))
     assert torch.isnan(cache).all()
+
+
+def test_swa_prefix_replay_metadata_derivation_and_graph_refresh() -> None:
+    backend = _make_swa_backend(8, 4, 4)
+    cache = torch.zeros((4, 8, 4))
+    backend.bind_kv_caches([LayerCache(None, None, swa=cache)])
+    # SWA replay starts at col 2 (token 16) with invalid placeholders before it.
+    replay_table = torch.tensor([[-1, -1, 1, 2]], dtype=torch.int32)
+    meta = SimpleNamespace(
+        multi_block_tables=[replay_table],
+        kv_seq_lens_host=torch.tensor([20], dtype=torch.int32),
+        q_seq_lens_host=torch.tensor([4], dtype=torch.int32),
+        dsa_positions=torch.arange(16, 20),
+        is_prefill=False,
+        is_chunked_prefill=True,
+        is_mixed=False,
+        is_dummy=False,
+        dsa_graph_mode=False,
+    )
+    dsa = backend._build_dsa_metadata_for_forward(meta)
+    assert dsa.swa_prefix_replay_ends == (24,)
+    assert dsa.context_lengths_host == (20,)
+    assert backend.has_active_swa_prefix_replay(meta) is True
+
+    # Second replay chunk [20, 24) still infers replay_end=24; chunk [24, 27)
+    # exits replay automatically once start reaches first_valid + window.
+    chunk2 = SimpleNamespace(
+        **{
+            **vars(meta),
+            "kv_seq_lens_host": torch.tensor([24], dtype=torch.int32),
+            "q_seq_lens_host": torch.tensor([4], dtype=torch.int32),
+            "dsa_positions": torch.arange(20, 24),
+        }
+    )
+    assert backend._build_dsa_metadata_for_forward(chunk2).swa_prefix_replay_ends == (24,)
+
+    post_replay = SimpleNamespace(
+        **{
+            **vars(meta),
+            "kv_seq_lens_host": torch.tensor([27], dtype=torch.int32),
+            "q_seq_lens_host": torch.tensor([3], dtype=torch.int32),
+            "dsa_positions": torch.arange(24, 27),
+        }
+    )
+    assert backend._build_dsa_metadata_for_forward(post_replay).swa_prefix_replay_ends == ()
+    assert backend.has_active_swa_prefix_replay(post_replay) is False
+
+    # Normal chunked prefill retains col 1 ([8, 16)) when starting at token 16.
+    normal_chunk = SimpleNamespace(
+        **{
+            **vars(meta),
+            "multi_block_tables": [torch.tensor([[-1, 0, 1, 2]], dtype=torch.int32)],
+        }
+    )
+    assert backend._build_dsa_metadata_for_forward(normal_chunk).swa_prefix_replay_ends == ()
+
+    # Pure decode and non-prefill rows in a mixed batch (e.g. PD decode receive
+    # at the block tail with a released older block) never trigger replay.
+    decode_meta = SimpleNamespace(
+        **{
+            **vars(meta),
+            "multi_block_tables": [torch.tensor([[-1, 1]], dtype=torch.int32)],
+            "kv_seq_lens_host": torch.tensor([16], dtype=torch.int32),
+            "q_seq_lens_host": torch.tensor([1], dtype=torch.int32),
+            "dsa_positions": torch.tensor([15]),
+            "is_chunked_prefill": False,
+        }
+    )
+    assert backend._build_dsa_metadata_for_forward(decode_meta).swa_prefix_replay_ends == ()
+    assert backend.has_active_swa_prefix_replay(decode_meta) is False
+
+    mixed_meta = SimpleNamespace(
+        multi_block_tables=[torch.tensor([[-1, -1, 1, -1], [-1, 1, -1, -1]], dtype=torch.int32)],
+        kv_seq_lens_host=torch.tensor([17, 16], dtype=torch.int32),
+        q_seq_lens_host=torch.tensor([1, 1], dtype=torch.int32),
+        dsa_positions=torch.tensor([16, 15]),
+        is_prefill=False,
+        is_chunked_prefill=False,
+        is_mixed=True,
+        is_dummy=False,
+        dsa_graph_mode=False,
+    )
+    backend.set_step_is_prefilling((True, False))
+    assert backend._build_dsa_metadata_for_forward(mixed_meta).swa_prefix_replay_ends == (24, 0)
+    assert backend.has_active_swa_prefix_replay(mixed_meta) is True
+    backend.set_step_is_prefilling((False, False))
+    assert backend._build_dsa_metadata_for_forward(mixed_meta).swa_prefix_replay_ends == ()
+    assert backend.has_active_swa_prefix_replay(mixed_meta) is False
+    backend.set_step_is_prefilling(())
+
+    # _copy_graph_dsa_metadata is the single writer for host metadata on persistent.
+    meta2 = SimpleNamespace(
+        **{
+            **vars(meta),
+            "multi_block_tables": [torch.tensor([[0]], dtype=torch.int32)],
+            "kv_seq_lens_host": torch.tensor([7], dtype=torch.int32),
+            "q_seq_lens_host": torch.tensor([1], dtype=torch.int32),
+            "dsa_positions": torch.tensor([6]),
+        }
+    )
+    dsa_single = backend._build_dsa_metadata_for_forward(meta2)
+    meta3 = SimpleNamespace(
+        **{
+            **vars(meta2),
+            "kv_seq_lens_host": torch.tensor([8], dtype=torch.int32),
+            "dsa_positions": torch.tensor([7]),
+        }
+    )
+    refreshed = backend._build_dsa_metadata_for_forward(meta3, inplace_target=dsa_single)
+    assert refreshed.context_lengths_host == (8,)
+    backend._copy_graph_dsa_metadata(dsa_single, refreshed, refreshed.refresh_inplace_fields)
+    assert dsa_single.context_lengths_host == (8,)
+
+    # Dummy batch clears any replay metadata and zeroes context_lengths_host,
+    # including when refreshing into an inplace_target.
+    dummy_meta = SimpleNamespace(**{**vars(meta2), "is_dummy": True})
+    dummy_dsa = backend._build_dsa_metadata_for_forward(dummy_meta, inplace_target=dsa_single)
+    assert dummy_dsa.swa_prefix_replay_ends == ()
+    assert dummy_dsa.context_lengths_host == (0,)
+    backend._copy_graph_dsa_metadata(dsa_single, dummy_dsa, dummy_dsa.refresh_inplace_fields)
+    assert dsa_single.context_lengths_host == (0,)
+
+    # ACL graph execution must fail closed if active SWA prefix replay arrives.
+    graph_meta = SimpleNamespace(
+        **{
+            **vars(meta),
+            "kv_seq_lens_host": torch.tensor([17], dtype=torch.int32),
+            "q_seq_lens_host": torch.tensor([1], dtype=torch.int32),
+            "dsa_positions": torch.tensor([16]),
+            "dsa_graph_mode": True,
+        }
+    )
+    with pytest.raises(RuntimeError, match="ACL graph mode"):
+        backend._build_dsa_metadata_for_forward(graph_meta)
 
 
 @pytest.mark.parametrize("graph_metadata", [False, True])

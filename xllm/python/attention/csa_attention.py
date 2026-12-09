@@ -624,6 +624,7 @@ class DsaAttentionBackend(AttentionBackend):
             )
 
         persistent.sparse_metadata_ori_win_left = getattr(refreshed, "sparse_metadata_ori_win_left", -1)
+        persistent.context_lengths_host = getattr(refreshed, "context_lengths_host", ())
 
         if len(persistent.block_tables) != len(refreshed.block_tables):
             raise RuntimeError("ACL graph DSA block-table layer count changed")

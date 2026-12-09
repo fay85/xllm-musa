@@ -48,6 +48,7 @@ from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
     _CompressedAttentionCacheMapping,
     _get_layer_cache_tensor,
+    _host_seq_lens,
     _scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import (
@@ -1300,6 +1301,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         ):
             raise ValueError("CSA2 block attention requires a single SWA cache group")
         self.window_size = window_size
+        self._step_is_prefilling: tuple[bool, ...] = ()
         self._compress_ratios = tuple(compress_ratios)
         self.index_topk = index_topk
         self.index_n_heads = index_n_heads
@@ -1488,6 +1490,95 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         state = self._qli_state.get(key)
         return [state] if state is not None else []
 
+    def set_step_is_prefilling(self, flags: Sequence[bool]) -> None:
+        self._step_is_prefilling = tuple(bool(flag) for flag in flags)
+
+    def _swa_block_size(self) -> int:
+        for group in self.group_infos:
+            if group.cache_type == DSA_CACHE_SLIDING_WINDOW and group.physical_dim > 0:
+                return int(group.physical_dim)
+        return DSV4_SWA_BLOCK_SIZE
+
+    def _infer_swa_prefix_replay_ends(
+        self,
+        metadata: Any,
+        *,
+        ctx_lens: Sequence[int] | None = None,
+        q_lens: Sequence[int] | None = None,
+        default_q_len: int | None = None,
+    ) -> tuple[int, ...]:
+        """Derive SWA prefix replay ends from the SWA block table and host lengths.
+
+        Normal prefill releases at most SWA blocks strictly before
+        ``max(start - window_size, 0)``. During SWA prefix replay, private SWA
+        blocks start at ``replay_start = hit_end - window_size`` with ``< 0``
+        placeholders before it, so the first valid SWA block sits strictly past
+        ``max(start - window_size, 0)`` iff ``start < hit_end``.
+        """
+        if bool(getattr(metadata, "is_dummy", False)):
+            return ()
+        is_prefill_batch = bool(
+            getattr(metadata, "is_prefill", False)
+            or getattr(metadata, "is_chunked_prefill", False)
+            or getattr(metadata, "is_mixed", False)
+        )
+        if not is_prefill_batch:
+            return ()
+        win = int(self.window_size)
+        swa_bs = self._swa_block_size()
+        if win <= 0 or swa_bs <= 0 or win % swa_bs != 0:
+            return ()
+        tables = list(getattr(metadata, "multi_block_tables", ()) or ())
+        raw_swa_bt = tables[0] if tables else None
+        if raw_swa_bt is None:
+            block_table_for = getattr(metadata, "block_table_for", None)
+            if callable(block_table_for):
+                raw_swa_bt = block_table_for(1)
+        if not isinstance(raw_swa_bt, torch.Tensor) or raw_swa_bt.dim() != 2 or raw_swa_bt.size(1) == 0:
+            return ()
+        if ctx_lens is None:
+            ctx_lens = _host_seq_lens(metadata, "kv")
+        if q_lens is None:
+            q_lens = _host_seq_lens(metadata, "q")
+            if not q_lens:
+                q_cu = getattr(metadata, "q_cu_seq_lens_host_values", None)
+                if q_cu is not None and len(q_cu) == len(ctx_lens) + 1:
+                    q_lens = [int(q_cu[i + 1]) - int(q_cu[i]) for i in range(len(ctx_lens))]
+                elif default_q_len is not None and ctx_lens:
+                    q_lens = [default_q_len] * len(ctx_lens)
+        num_reqs = min(len(ctx_lens), len(q_lens), int(raw_swa_bt.size(0)))
+        if num_reqs == 0:
+            return ()
+        if raw_swa_bt.device.type != "cpu":
+            raw_swa_bt = raw_swa_bt.cpu()
+        swa_rows = raw_swa_bt[:num_reqs].tolist()
+        prefill_flags = self._step_is_prefilling
+        ends = [0] * num_reqs
+        has_replay = False
+        for seq in range(num_reqs):
+            if seq < len(prefill_flags) and not prefill_flags[seq]:
+                continue
+            ctx_len = int(ctx_lens[seq])
+            q_len = int(q_lens[seq])
+            start = ctx_len - q_len
+            if start <= 0 or q_len <= 0:
+                continue
+            first_valid_col = -1
+            for col, block_id in enumerate(swa_rows[seq]):
+                if int(block_id) >= 0:
+                    first_valid_col = col
+                    break
+            if first_valid_col <= 0:
+                continue
+            first_valid_token = first_valid_col * swa_bs
+            if first_valid_token > max(start - win, 0):
+                ends[seq] = first_valid_token + win
+                has_replay = True
+        return tuple(ends) if has_replay else ()
+
+    def has_active_swa_prefix_replay(self, metadata: Any) -> bool:
+        return any(self._infer_swa_prefix_replay_ends(metadata, default_q_len=1))
+
     def _build_dsa_metadata_for_forward(
         self,
         metadata: Any,
@@ -1499,6 +1590,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             metadata,
             group_limit=group_limit,
             inplace_target=inplace_target,
+        )
+        dsa.swa_prefix_replay_ends = self._infer_swa_prefix_replay_ends(
+            metadata,
+            ctx_lens=dsa.context_lengths_host,
+            q_lens=dsa.query_lengths_host,
         )
         if bool(getattr(metadata, "is_dummy", False)):
             # The shared V4 builder gives empty-DP rows a synthetic 512-token
@@ -1512,6 +1608,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             dsa.kv_cu_seq_lens.zero_()
             dsa.max_seqlen_kv.zero_()
             dsa.max_seq_len = 0
+            dsa.swa_prefix_replay_ends = ()
+            dsa.context_lengths_host = (0,) * len(getattr(dsa, "context_lengths_host", ()))
             # Preserve start_pos = KV length - query length, including the
             # synthetic query. CSA2 RoPE uses ctx.positions instead; negative
             # history is clamped for gathers and masked before cache writes.
@@ -1519,6 +1617,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             slots_by_address = {slots.data_ptr(): slots for layer_slots in dsa.slot_mappings for slots in layer_slots}
             for slots in slots_by_address.values():
                 slots.fill_(-1)
+        if dsa.is_acl_graph and any(dsa.swa_prefix_replay_ends):
+            raise RuntimeError("SWA prefix replay requires eager execution and is unsupported in ACL graph mode")
         return dsa
 
     def _build_precomputed_metadata(
@@ -1916,6 +2016,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         slot_rows: list[torch.Tensor] = []
         slot_seqs: list[torch.Tensor] = []
         slot_masks: list[torch.Tensor] = []
+        replay_ends = getattr(dsa, "swa_prefix_replay_ends", ())
         batched_decode = dsa.is_acl_graph and ratio in (1, 2) and bool(q_lens) and all(q == 1 for q in q_lens)
         if batched_decode:
             latent, starts, rows, seqs, mask = self._compress_decode_rows(
@@ -1927,8 +2028,27 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             slot_seqs.append(seqs)
             slot_masks.append(mask)
         prefill_rows = () if batched_decode else enumerate(q_lens)
+        host_ctx_lens = getattr(dsa, "context_lengths_host", ()) if replay_ends else ()
         token_offset = 0
         for seq, q_len in prefill_rows:
+            replay_end = replay_ends[seq] if seq < len(replay_ends) else 0
+            if replay_end > 0:
+                if seq >= len(host_ctx_lens):
+                    raise ValueError(f"Missing host context length for replaying seq {seq} (len={len(host_ctx_lens)})")
+                if ratio > 1 and replay_end % ratio != 0:
+                    raise ValueError(
+                        f"SWA prefix replay_end {replay_end} for seq {seq} must align to compress_ratio {ratio}"
+                    )
+                if host_ctx_lens[seq] < q_len:
+                    raise ValueError(
+                        f"Host context length {host_ctx_lens[seq]} < q_len {q_len} for replaying seq {seq}"
+                    )
+                # Shared prefixes end at a compression-group boundary. Replayed
+                # rows need SWA but cannot contribute to a new compressed group.
+                start = host_ctx_lens[seq] - q_len
+                skip = max(0, min(q_len, replay_end - start))
+                token_offset += skip
+                q_len -= skip
             if q_len == 0:
                 # No chunk members exist to pool or park for this request.
                 # Decode graphs retain one synthetic row instead.
@@ -2929,6 +3049,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and win == 128
             and (topk is None or topk.size(-1) <= _SMLA_CMP_TOPK_MAX)
         )
+        replay_ends = getattr(dsa, "swa_prefix_replay_ends", ())
         if (
             use_smla
             and getattr(dsa, "is_acl_graph", False)
@@ -2975,7 +3096,16 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # Window rows at fixed capacity: [win ring candidates ; chunk].
             # Ring candidate c sits at absolute position prev - win + c; which
             # candidates a given query may read is decided per query below.
-            if use_smla and not shared_window and global_q_len == 1 and swa_flat is not None and swa_bt is not None:
+            replay_end = replay_ends[seq] if seq < len(replay_ends) else 0
+            replay_start = max(replay_end - win, 0) if replay_end > 0 else 0
+            if (
+                use_smla
+                and not shared_window
+                and not replay_start
+                and global_q_len == 1
+                and swa_flat is not None
+                and swa_bt is not None
+            ):
                 from xllm.python.kernels_npu.triton.smla_window_pack import (
                     can_pack_smla_window,
                     pack_smla_window,
@@ -3001,7 +3131,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             ring_pos = (global_prev_ctx - win) + torch.arange(win, device=q.device)
             replayed_suffix = seq < len(dropped_rows) and dropped_rows[seq] > 0
             if swa_flat is not None and swa_bt is not None and not replayed_suffix:
-                ring_rows = self._gather_swa_positions(swa_flat, swa_bt, seq, ring_pos.clamp_min(0), swa_bs)
+                ring_rows = self._gather_swa_positions(swa_flat, swa_bt, seq, ring_pos.clamp_min(replay_start), swa_bs)
             else:
                 # Replay excludes the old ring; profiling / warmup batches
                 # also carry no block tables. Keep the
@@ -3011,7 +3141,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # Negative history candidates (and padded graph requests) are not
             # real KV. Masking only scores is insufficient: 0 * NaN in the
             # value reduction still poisons every output, even on first prefill.
-            ring_rows = torch.where((ring_pos >= 0).unsqueeze(-1), ring_rows, 0)
+            ring_rows = torch.where((ring_pos >= replay_start).unsqueeze(-1), ring_rows, 0)
             kv_seq = torch.where(global_ctx_lens[seq] > 0, kv_seq, 0)
             window_kv = torch.cat((ring_rows, kv_seq), dim=0)
             if use_smla:
@@ -3028,6 +3158,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     shared,
                     sinks,
                     shared_window=shared_window,
+                    replay_start=replay_start,
                 )
                 token_offset += q_len
                 continue
@@ -3044,6 +3175,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 # Fixed chronological picks keep target reductions independent
                 # of chunk length; the draft retains its complete query block.
                 window_idxs = _window_visible_idxs(positions_seq, global_prev_ctx, win)
+                if replay_start:
+                    positions = global_prev_ctx - win + window_idxs
+                    window_idxs = torch.where(positions >= replay_start, window_idxs, -1)
             if replayed_suffix:
                 # The consumer has not computed the dropped rows. Its old ring
                 # can belong to another chunk or request; only this suffix is
@@ -3134,6 +3268,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         sinks: torch.Tensor,
         *,
         shared_window: bool = False,
+        replay_start: int = 0,
     ) -> torch.Tensor:
         """Run the vLLM DSV4.1 SMLA kernel with the existing cache layout.
 
@@ -3182,6 +3317,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             compressed_width,
             compressed_capacity,
             shared_window,
+            replay_start,
             ctx_lens,
             global_ctx_lens,
             None if torch.is_inference(ctx_lens) else ctx_lens._version,
@@ -3194,11 +3330,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             previous = global_ctx_lens[seq : seq + 1] - global_q_len
             local_end = ctx_lens[seq : seq + 1].to(torch.int32)
             ori_lens = (self.window_size + local_end - previous).clamp(min=0, max=window_kv.size(0)).to(torch.int32)
-            visible = (
-                (local_end - q_len + torch.arange(1, q_len + 1, device=q.device, dtype=torch.int32))
-                .clamp(min=0, max=self.window_size)
-                .view(-1, 1)
-            )
+            query_ends = local_end - q_len + torch.arange(1, q_len + 1, device=q.device, dtype=torch.int32)
+            visible = query_ends - replay_start if replay_start else query_ends
+            visible = visible.clamp(min=0, max=self.window_size).view(-1, 1)
             ori_indices = None
             ori_mask_mode = _SMLA_ORI_MASK_MODE
             ori_win_left, ori_win_right = self.window_size - 1, 0

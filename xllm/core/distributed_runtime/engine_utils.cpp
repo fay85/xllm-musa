@@ -22,6 +22,8 @@ limitations under the License.
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,6 +33,7 @@ limitations under the License.
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -65,6 +68,97 @@ auto run_on_cache_workers(
   }
   tasks.wait();
   return results;
+}
+
+// Python DeepSeek-V4.1 Flash runs consumer-layer compaction whenever
+// enable_swa_bounded_replay is set, skipping SWA writes for dropped rows in
+// consumer layers; those incomplete SWA blocks must never be shared via
+// SWA prefix caching.
+bool uses_python_dsv41_swa_compaction(const ModelArgs& args) {
+  const auto& model_config = ModelConfig::get_instance();
+  return Platform::is_npu() && model_config.enable_swa_bounded_replay() &&
+         util::is_deepseek_v41_model_type(args.model_type()) &&
+         ModelConfig::is_python_model_impl(model_config.model_impl()) &&
+         !ModelConfig::is_python_v2_model_impl(model_config.model_impl());
+}
+
+bool has_host_cache_blocks(std::span<const CacheBlockCounts> host_by_rank) {
+  return std::any_of(
+      host_by_rank.begin(),
+      host_by_rank.end(),
+      [](const CacheBlockCounts& counts) { return !counts.empty(); });
+}
+
+std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
+    const BlockManagerPool::Options& block_options,
+    const runtime::Options& runtime_options,
+    const ModelArgs& args,
+    const CacheBlockCounts& hbm) {
+  if (!uses_python_dsv41_swa_compaction(args)) {
+    return "requires Python DeepSeek-V4.1 with SWA bounded replay on NPU";
+  }
+  if (runtime_options.task_type() != "generate") {
+    return "requires autoregressive generation";
+  }
+  if (!hbm.contains(BlockType::KV) || !hbm.contains(BlockType::SWA)) {
+    return "requires both main KV and SWA caches";
+  }
+  const bool is_decode_instance =
+      block_options.instance_is_decode() ||
+      runtime_options.instance_role() == InstanceRole::DECODE;
+  if (runtime_options.enable_disagg_pd() ||
+      runtime_options.host_cache_enabled() ||
+      runtime_options.cache_store_enabled() || is_decode_instance) {
+    return "requires local device prefix caching";
+  }
+  if (runtime_options.embedding_receive_pool_size() > 0) {
+    // TODO: Remote embedding receive (EPD) uses
+    // kv_cache_tokens_num() - num_prefix_cache_tokens() on WAIT_EMBEDDING to
+    // distinguish unstarted vs. started prefills, while SWA replay rewinds
+    // kv_cache_tokens_num() below shared_tokens_num().
+    return "does not support remote embedding receive (EPD)";
+  }
+  if (KVCacheConfig::get_instance().enable_in_batch_prefix_cache() ||
+      SchedulerConfig::get_instance().use_zero_evict()) {
+    return "does not support in-batch prefix caching or zero eviction";
+  }
+  if (runtime_options.cp_size() != 1) {
+    return "does not support context parallelism";
+  }
+#if defined(USE_NPU)
+  if (KernelConfig::get_instance().enable_dsa_cp()) {
+    return "does not support DSA context parallelism";
+  }
+#endif
+  if (runtime_options.enable_prefill_piecewise_graph()) {
+    return "does not support piecewise prefill graphs";
+  }
+  if (runtime_options.num_speculative_tokens() != 0) {
+    return "does not support speculative decoding";
+  }
+  if (block_options.sliding_window_size() == 0) {
+    return "requires a positive SWA window";
+  }
+  if (block_options.swa_block_size() <= 0 ||
+      block_options.sliding_window_size() % block_options.swa_block_size() !=
+          0 ||
+      block_options.kv_block_size() % block_options.swa_block_size() != 0) {
+    return "requires SWA-block-aligned window and main KV blocks";
+  }
+  // Shared main KV must end on every compressor group boundary: replay rows
+  // rebuild SWA only and cannot restore a partially committed compressor group.
+  const auto& ratios = args.compress_ratios();
+  const bool aligned_main_kv =
+      !ratios.empty() && block_options.kv_block_size() > 0 &&
+      std::all_of(
+          ratios.begin(), ratios.end(), [&block_options](int32_t ratio) {
+            return ratio >= 0 &&
+                   (ratio <= 1 || block_options.kv_block_size() % ratio == 0);
+          });
+  if (!aligned_main_kv) {
+    return "requires compression-group-aligned main KV blocks";
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -177,6 +271,26 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
       .num_blocks(kv == hbm.end() ? 0U : static_cast<uint32_t>(kv->second))
       .num_speculative_tokens(runtime_options.num_speculative_tokens())
       .block_pools(std::move(pools));
+  block_options.enable_swa_prefix_replay(false);
+  if (!ModelConfig::get_instance().enable_swa_bounded_replay() ||
+      !block_options.enable_prefix_cache()) {
+    return;
+  }
+  const auto reason = swa_prefix_replay_unsupported_reason(
+      block_options, runtime_options, args, hbm);
+  if (!reason.has_value()) {
+    block_options.enable_swa_prefix_replay(true);
+    return;
+  }
+  if (uses_python_dsv41_swa_compaction(args)) {
+    block_options.enable_prefix_cache(false);
+    LOG(WARNING) << "SWA prefix replay is unavailable: " << reason.value()
+                 << "; disabling prefix cache because "
+                    "enable_swa_bounded_replay skips consumer-layer SWA writes";
+  } else {
+    LOG(WARNING) << "SWA prefix replay is unavailable: " << reason.value()
+                 << "; keeping the existing prefix cache policy";
+  }
 }
 
 std::vector<uint32_t> host_cache_store_workers(
@@ -236,12 +350,12 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
     std::span<const uint32_t> store_worker_by_dp,
     const std::vector<CacheBlockCounts>& host_by_rank) {
   CHECK(!host_by_rank.empty());
-  if (std::all_of(
-          host_by_rank.begin(),
-          host_by_rank.end(),
-          [](const CacheBlockCounts& counts) { return counts.empty(); })) {
+  if (!has_host_cache_blocks(host_by_rank) ||
+      !block_options.enable_prefix_cache()) {
     return std::make_unique<BlockManagerPool>(std::move(block_options));
   }
+  CHECK(!block_options.enable_swa_prefix_replay())
+      << "HierarchyBlockManagerPool does not support SWA prefix replay";
 
   CHECK_GT(block_options.dp_size(), 0);
   const uint32_t dp_size = static_cast<uint32_t>(block_options.dp_size());

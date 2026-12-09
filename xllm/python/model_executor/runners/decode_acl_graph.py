@@ -1246,6 +1246,13 @@ class DecodeAclGraphRunner(BaseRunner):
                     f"DP decode is missing linear_state_indices: rank={self.dp_rank}, tokens={batch_size}",
                 )
                 return False
+        has_replay = getattr(self.attention_backend, "has_active_swa_prefix_replay", None)
+        if has_replay is not None and has_replay(metadata):
+            self._reject_dp_all_decode(
+                dp_all_decode,
+                f"DP decode contains active SWA prefix replay: rank={self.dp_rank}, tokens={batch_size}",
+            )
+            return False
         # V4.1 CSA2 multi-manager paging: graph replay refreshes every DSA
         # manager's block table (_fill_dsa_block_tables raises without them),
         # so a batch whose manager table count does not match the backend's

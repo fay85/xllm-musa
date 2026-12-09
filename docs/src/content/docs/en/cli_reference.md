@@ -50,6 +50,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `mm_download_timeout_ms` | `int32` | `2000` | Timeout in milliseconds for each HTTP download of an image, audio, or video. Must be positive. |
 | `use_audio_in_video` | `bool` | `false` | Whether to decode both audio and video when the input is a video. |
 | `use_cpp_chat_template` | `bool` | `true` | Use native C++ chat templates for supported models, for example `deepseek_v32` and `deepseek_v4`. Set to `false` to fall back to Jinja for debugging. |
+| `enable_swa_bounded_replay` | `bool` | `false` | Experimental approximate SWA replay for Python DeepSeek-V4.1 Flash. Prefill consumer layers retain up to 128 query rows per request. On eligible local prefix cache hits during LLM or VLM generation on Ascend NPU, it also reuses main KV and recomputes the last 128 tokens of the hit to rebuild request-local SWA; prefix caching is disabled on ineligible topologies to avoid sharing incomplete consumer SWA blocks. |
 
 ## MultimodalConfig
 

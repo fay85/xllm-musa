@@ -4770,6 +4770,495 @@ TEST(VlmPDBestOfTest, OrdinaryTextBestOfRetainsPrefixSharing) {
   check_best_of_schedule(12, 3, false, false);
 }
 
+TEST(SchedulerPolicyTest, SwaPrefixReplayRollsBackSharedKvOnFirstChunkSwaOom) {
+  constexpr uint32_t kWindow = 128;
+  constexpr size_t kHitEnd = 4 * kWindow;
+  BlockManagerPool::Options pool_options;
+  pool_options.num_blocks(32)
+      .kv_block_size(kWindow)
+      .swa_block_size(kWindow)
+      .sliding_window_size(kWindow)
+      .swa_blocks_per_seq(2)
+      .block_pools({{BlockType::KV, 32},
+                    {BlockType::SWA,
+                     3}})  // Block 0 is reserved; 2 usable SWA blocks remain.
+      .enable_prefix_cache(true)
+      .enable_swa_prefix_replay(true)
+      .dp_size(1);
+  BlockManagerPool pool(pool_options);
+
+  const std::vector<int32_t> prompt(kHitEnd + 16, 7);
+  auto make_seq_req = [&](const std::string& id,
+                          const std::vector<int32_t>& tokens) {
+    RequestState req_state;
+    req_state.prompt_tokens = tokens;
+    req_state.n = 1;
+    req_state.best_of = 1;
+    req_state.seq_capacity = 2048;
+    req_state.stopping_checker.set_max_generated_tokens(4);
+    return std::make_shared<Request>(id, id, id, std::move(req_state), id);
+  };
+
+  // Seed main KV prefix cache with 4 full blocks chunk-by-chunk (<= 2 SWA
+  // blocks live), then release producer SWA blocks.
+  auto producer = make_seq_req("producer", prompt);
+  Sequence* prod_seq = producer->sequences()[0].get();
+  prod_seq->set_dp_rank(0);
+  for (size_t target = kWindow; target < prompt.size(); target += kWindow) {
+    ASSERT_TRUE(pool.allocate(prod_seq, target));
+    prod_seq->kv_state().set_kv_cache_tokens_num(target);
+  }
+  ASSERT_TRUE(pool.allocate(prod_seq, prompt.size()));
+  prod_seq->kv_state().set_kv_cache_tokens_num(prompt.size());
+  pool.deallocate(prod_seq);
+
+  // Occupy both usable SWA blocks with two active 1-block decode sequences that
+  // still have spare slots in their block, so consumer hits SWA OOM on replay.
+  constexpr size_t kBlockerPrompt = kWindow - 2;
+  auto blocker1 =
+      make_seq_req("blocker1", std::vector<int32_t>(kBlockerPrompt, 9));
+  auto blocker2 =
+      make_seq_req("blocker2", std::vector<int32_t>(kBlockerPrompt, 10));
+  Sequence* b1 = blocker1->sequences()[0].get();
+  Sequence* b2 = blocker2->sequences()[0].get();
+  b1->set_dp_rank(0);
+  b2->set_dp_rank(0);
+  ASSERT_TRUE(pool.allocate(b1, kBlockerPrompt));
+  ASSERT_TRUE(pool.allocate(b2, kBlockerPrompt));
+  b1->kv_state().set_kv_cache_tokens_num(kBlockerPrompt);
+  b2->kv_state().set_kv_cache_tokens_num(kBlockerPrompt);
+
+  auto options = make_restore_options(/*token_budget=*/256, /*dp_size=*/1);
+  BatchMode mode = decode_first_mode();
+  auto policy = create_scheduler_policy(mode, options);
+  RestoreHarness harness(&pool, options);
+  harness.state().enable_prefix_cache = true;
+  for (auto& b : {blocker1, blocker2}) {
+    harness.state().running_requests.push_back(b);
+    harness.state().running_sequences.push_back(b->sequences()[0].get());
+    harness.state().running_sequences_budgets.push_back(1);
+  }
+
+  auto consumer = make_seq_req("consumer", prompt);
+  harness.state().prefill_queue.push(consumer);
+  harness.schedule(*policy, /*token_budget=*/256);
+
+  // SWA OOM must leave consumer cleanly rolled back (no pinned KV blocks or
+  // replay cursor).
+  Sequence* cons_seq = consumer->sequences()[0].get();
+  EXPECT_EQ(harness.running_sequences().size(), 2u);
+  EXPECT_FALSE(cons_seq->has_any_blocks());
+  EXPECT_EQ(cons_seq->kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(cons_seq->kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(cons_seq->kv_state().num_blocks(BlockType::SWA), 0u);
+
+  // Once a blocker finishes and frees an SWA block, consumer schedules cleanly.
+  b2->finish();
+  pool.deallocate(b2);
+  harness.state().running_requests.pop_back();
+  harness.state().running_sequences.pop_back();
+  harness.state().running_sequences_budgets.pop_back();
+  // 1 token for b1 decode + 128 tokens for consumer replay chunk [384, 512)
+  // (1 SWA block).
+  harness.schedule(*policy, /*token_budget=*/129);
+  ASSERT_EQ(harness.running_sequences().size(), 2u);
+  EXPECT_EQ(harness.running_sequences().back(), cons_seq);
+  EXPECT_EQ(cons_seq->kv_cache_tokens_num(), kHitEnd - kWindow);
+  EXPECT_EQ(cons_seq->kv_state().shared_tokens_num(), kHitEnd);
+  pool.deallocate(b1);
+  pool.deallocate(cons_seq);
+}
+
+TEST(SchedulerPolicyTest,
+     SwaPrefixReplayDecodeQueueRollsBackCandidateOnBudgetAndSwaOom) {
+  constexpr uint32_t kWindow = 128;
+  constexpr size_t kHitEnd = 4 * kWindow;
+  BlockManagerPool::Options pool_options;
+  pool_options.num_blocks(32)
+      .kv_block_size(kWindow)
+      .swa_block_size(kWindow)
+      .sliding_window_size(kWindow)
+      .swa_blocks_per_seq(2)
+      .block_pools({{BlockType::KV, 32},
+                    {BlockType::SWA,
+                     3}})  // Block 0 is reserved; 2 usable SWA blocks remain.
+      .enable_prefix_cache(true)
+      .enable_swa_prefix_replay(true)
+      .dp_size(1);
+  BlockManagerPool pool(pool_options);
+
+  const std::vector<int32_t> prompt(kHitEnd + 16, 7);
+  auto make_req = [&](const std::string& id, size_t n) {
+    RequestState req_state;
+    req_state.prompt_tokens = prompt;
+    req_state.n = n;
+    req_state.best_of = n;
+    req_state.seq_capacity = 2048;
+    req_state.stopping_checker.set_max_generated_tokens(4);
+    return std::make_shared<Request>(id, id, id, std::move(req_state), id);
+  };
+
+  auto producer = make_req("producer", /*n=*/1);
+  Sequence* prod_seq = producer->sequences()[0].get();
+  prod_seq->set_dp_rank(0);
+  for (size_t target = kWindow; target < prompt.size(); target += kWindow) {
+    ASSERT_TRUE(pool.allocate(prod_seq, target));
+    prod_seq->kv_state().set_kv_cache_tokens_num(target);
+  }
+  ASSERT_TRUE(pool.allocate(prod_seq, prompt.size()));
+  prod_seq->kv_state().set_kv_cache_tokens_num(prompt.size());
+  pool.deallocate(prod_seq);
+
+  // seq0 holds both usable SWA blocks (blocks 3 and 4) in DECODE stage, while
+  // expanded candidate seq1 enters decode_queue as a fresh prefill sequence.
+  auto req = make_req("best_of", /*n=*/2);
+  Sequence* seq0 = req->sequences()[0].get();
+  seq0->set_dp_rank(0);
+  for (size_t target = kWindow; target < prompt.size(); target += kWindow) {
+    ASSERT_TRUE(pool.allocate(seq0, target));
+    seq0->kv_state().set_kv_cache_tokens_num(target);
+  }
+  ASSERT_TRUE(pool.allocate(seq0, prompt.size()));
+  seq0->kv_state().set_kv_cache_tokens_num(prompt.size());
+  seq0->append_token(Token(11));
+  ASSERT_TRUE(req->expand_sequences(/*force=*/true));
+  ASSERT_EQ(req->sequences().size(), 2u);
+  Sequence* seq1 = req->sequences()[1].get();
+  seq1->set_dp_rank(0);
+
+  auto options = make_restore_options(/*token_budget=*/256, /*dp_size=*/1);
+  auto policy = create_scheduler_policy(decode_first_mode(), options);
+  RestoreHarness harness(&pool, options);
+  harness.state().enable_prefix_cache = true;
+
+  // Budget exhaustion after seq0 consumes the 1-token budget must roll back
+  // seq1's probe-only replay state.
+  harness.state().decode_queue.push(req);
+  harness.schedule(*policy, /*token_budget=*/1);
+  ASSERT_EQ(harness.running_sequences().size(), 1u);
+  EXPECT_EQ(harness.running_sequences()[0], seq0);
+  EXPECT_FALSE(seq1->has_any_blocks());
+  EXPECT_EQ(seq1->kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), 0u);
+
+  // SWA OOM inside allocate_for_prefill(..., skip_shared=true) must also roll
+  // back seq1 rather than leaving shared KV pinned on an unscheduled candidate.
+  harness.schedule(*policy, /*token_budget=*/256);
+  ASSERT_EQ(harness.running_sequences().size(), 1u);
+  EXPECT_EQ(harness.running_sequences()[0], seq0);
+  EXPECT_FALSE(seq1->has_any_blocks());
+  EXPECT_EQ(seq1->kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), 0u);
+  pool.deallocate(req.get());
+}
+
+TEST(SchedulerPolicyTest,
+     UnifiedPolicyReleasesProbeOnlySwaReplayWaitersUnderKvAndSwaOom) {
+  constexpr uint32_t kWindow = 128;
+  constexpr size_t kHitEnd = 4 * kWindow;
+  const std::vector<int32_t> prompt_a(kHitEnd + 16, 7);
+  const std::vector<int32_t> prompt_b(2 * kWindow, 42);
+
+  auto make_req = [&](const std::string& id,
+                      const std::vector<int32_t>& tokens,
+                      RequestPriority priority) {
+    RequestState req_state;
+    req_state.prompt_tokens = tokens;
+    req_state.n = 1;
+    req_state.best_of = 1;
+    req_state.seq_capacity = 2048;
+    req_state.scheduler_param.priority = priority;
+    req_state.stopping_checker.set_max_generated_tokens(4);
+    return std::make_shared<Request>(id, id, id, std::move(req_state), id);
+  };
+  auto seed_prefix = [&](BlockManagerPool& pool,
+                         const std::vector<int32_t>& tokens) {
+    auto producer = make_req("producer", tokens, RequestPriority::NORMAL);
+    Sequence* prod = producer->sequences()[0].get();
+    prod->set_dp_rank(0);
+    for (size_t target = kWindow; target < tokens.size(); target += kWindow) {
+      ASSERT_TRUE(pool.allocate(prod, target));
+      prod->kv_state().set_kv_cache_tokens_num(target);
+    }
+    ASSERT_TRUE(pool.allocate(prod, tokens.size()));
+    prod->kv_state().set_kv_cache_tokens_num(tokens.size());
+    pool.deallocate(prod);
+  };
+
+  auto profile_engine = std::make_unique<FakeEngine>(512, 128);
+  ProfileManager::Options profile_options;
+  profile_options.max_tokens_per_batch(2048).max_seqs_per_batch(8);
+  ProfileManager profile_manager(profile_engine.get(), profile_options);
+
+  ContinuousScheduler::Options options = create_scheduler_options(
+      /*max_tokens_per_batch=*/2048,
+      /*max_seqs_per_batch=*/8,
+      /*num_speculative_tokens=*/0,
+      /*max_tokens_per_chunk_for_prefill=*/256,
+      /*dp_size=*/1,
+      /*priority_strategy=*/"priority");
+  BatchMode mode{
+      .enable_mix_batch = true,
+      .enable_chunked_prefill = true,
+      .priority_strategy = "priority",
+  };
+  UnifiedPolicy policy(mode, options);
+
+  // Case 1: Main-KV OOM caused by a lower-priority probe-only replay waiter
+  // pinning cached blocks; UnifiedPolicy unpins the waiter with 0 preemptions.
+  {
+    BlockManagerPool::Options pool_options;
+    pool_options
+        .num_blocks(6)  // Block 0 reserved; 5 usable KV blocks total.
+        .kv_block_size(kWindow)
+        .swa_block_size(kWindow)
+        .sliding_window_size(kWindow)
+        .swa_blocks_per_seq(2)
+        .block_pools({{BlockType::KV, 6}, {BlockType::SWA, 8}})
+        .enable_prefix_cache(true)
+        .enable_swa_prefix_replay(true)
+        .dp_size(1);
+    BlockManagerPool pool(pool_options);
+    seed_prefix(pool, prompt_a);  // 4 cached KV blocks, 1 free KV block.
+
+    auto high = make_req("high", prompt_b, RequestPriority::HIGH);
+    auto waiter = make_req("waiter", prompt_a, RequestPriority::LOW);
+    RestoreHarness harness(&pool, options);
+    harness.state().enable_prefix_cache = true;
+    harness.state().profile_manager = &profile_manager;
+    harness.state().unified_queue.push_back(waiter);
+    harness.state().unified_queue.push_back(high);
+
+    ScheduleBudget budget{
+        .remaining_token_budget = 256,
+        .remaining_seq_budget = 1,
+        .latency_budget = std::numeric_limits<double>::max(),
+        .estimate_latency = 0,
+        .num_preempted_requests = 0,
+    };
+    std::vector<std::shared_ptr<Request>> finished;
+    policy.schedule(harness.state(), budget, finished);
+
+    ASSERT_EQ(harness.running_sequences().size(), 1u);
+    EXPECT_EQ(harness.running_sequences()[0], high->sequences()[0].get());
+    EXPECT_EQ(budget.num_preempted_requests, 0u);
+    EXPECT_FALSE(waiter->preempted());
+    Sequence* waiter_seq = waiter->sequences()[0].get();
+    EXPECT_FALSE(waiter_seq->has_any_blocks());
+    EXPECT_EQ(waiter_seq->kv_state().shared_tokens_num(), 0u);
+    pool.deallocate(high.get());
+  }
+
+  // Case 2: SWA OOM skips probe-only replay waiter and preempts the running
+  // blocker that actually owns SWA execution blocks; unscheduled waiters are
+  // also unpinned when leaving schedule().
+  {
+    BlockManagerPool::Options pool_options;
+    pool_options.num_blocks(32)
+        .kv_block_size(kWindow)
+        .swa_block_size(kWindow)
+        .sliding_window_size(kWindow)
+        .swa_blocks_per_seq(2)
+        .block_pools({{BlockType::KV, 32},
+                      {BlockType::SWA,
+                       3}})  // Block 0 reserved; 2 usable SWA blocks total.
+        .enable_prefix_cache(true)
+        .enable_swa_prefix_replay(true)
+        .dp_size(1);
+    BlockManagerPool pool(pool_options);
+    seed_prefix(pool, prompt_a);
+
+    constexpr size_t kBlockerPrompt = kWindow - 2;
+    auto b1 = make_req(
+        "b1", std::vector<int32_t>(kBlockerPrompt, 9), RequestPriority::HIGH);
+    auto b2 = make_req("b2",
+                       std::vector<int32_t>(kBlockerPrompt, 10),
+                       RequestPriority::NORMAL);
+    for (auto& b : {b1, b2}) {
+      Sequence* s = b->sequences()[0].get();
+      s->set_dp_rank(0);
+      ASSERT_TRUE(pool.allocate(s, kBlockerPrompt));
+      s->kv_state().set_kv_cache_tokens_num(kBlockerPrompt);
+      s->append_token(Token(11));
+    }
+
+    auto consumer = make_req("consumer", prompt_a, RequestPriority::HIGH);
+    auto waiter = make_req("waiter", prompt_a, RequestPriority::LOW);
+    RestoreHarness harness(&pool, options);
+    harness.state().enable_prefix_cache = true;
+    harness.state().profile_manager = &profile_manager;
+    harness.state().running_requests.push_back(b1);
+    harness.state().running_requests.push_back(b2);
+    harness.state().unified_queue.push_back(consumer);
+    harness.state().unified_queue.push_back(waiter);
+
+    ScheduleBudget budget{
+        .remaining_token_budget = 129,  // 1 token b1 decode + 128 token replay.
+        .remaining_seq_budget = 2,
+        .latency_budget = std::numeric_limits<double>::max(),
+        .estimate_latency = 0,
+        .num_preempted_requests = 0,
+    };
+    std::vector<std::shared_ptr<Request>> finished;
+    policy.schedule(harness.state(), budget, finished);
+
+    EXPECT_EQ(budget.num_preempted_requests, 1u);
+    EXPECT_TRUE(b2->preempted());
+    EXPECT_FALSE(waiter->preempted());
+    ASSERT_EQ(harness.running_sequences().size(), 2u);
+    Sequence* cons_seq = consumer->sequences()[0].get();
+    EXPECT_TRUE(cons_seq->has_any_blocks());
+    EXPECT_GT(cons_seq->kv_state().num_blocks(BlockType::SWA), 0u);
+    EXPECT_EQ(cons_seq->kv_state().shared_tokens_num(), kHitEnd);
+    Sequence* waiter_seq = waiter->sequences()[0].get();
+    EXPECT_FALSE(waiter_seq->has_any_blocks());
+    EXPECT_EQ(waiter_seq->kv_state().shared_tokens_num(), 0u);
+    pool.deallocate(b1.get());
+    pool.deallocate(consumer.get());
+  }
+}
+
+TEST(
+    SchedulerPolicyTest,
+    SwaPrefixReplayMultimodalMetadataOnlyBestOfPreservesDonorPrefixAcrossFailures) {
+  constexpr uint32_t kWindow = 128;
+  constexpr size_t kHitEnd = 4 * kWindow;
+  constexpr size_t kPromptLen = kHitEnd + 16;
+  // Block 0 reserved; 16 KV blocks and 2 usable SWA blocks (just enough for
+  // donor seq0, causing SWA OOM for expanded sibling seq1).
+  BlockManagerPool::Options pool_options;
+  pool_options.num_blocks(17)
+      .kv_block_size(kWindow)
+      .swa_block_size(kWindow)
+      .sliding_window_size(kWindow)
+      .swa_blocks_per_seq(2)
+      .block_pools({{BlockType::KV, 17}, {BlockType::SWA, 3}})
+      .enable_prefix_cache(true)
+      .enable_swa_prefix_replay(true)
+      .dp_size(1);
+  BlockManagerPool pool(pool_options);
+
+  RequestState req_state;
+  req_state.prompt_tokens = std::vector<int32_t>(kPromptLen, 7);
+  req_state.n = 2;
+  req_state.best_of = 2;
+  req_state.seq_capacity = 2048;
+  req_state.multimodal_metadata_only = true;
+  req_state.stopping_checker.set_max_generated_tokens(4);
+  MMDataItem item(MMType::IMAGE);
+  auto& media = item.mutable_state();
+  media.mutable_token_pos().offset = 1;
+  media.mutable_token_pos().length = kWindow - 1;
+  media.mutable_mm_token_num() = kWindow - 1;
+  media.mutable_schedule_data().end_pos = kWindow - 1;
+  std::memset(media.mutable_schedule_data().key.data, 19, sizeof(XXH3Key));
+  req_state.mm_data = MMData(MMType::IMAGE, MMItemVec{item});
+  auto req = std::make_shared<Request>(
+      "mm-best-of", "1", "1", std::move(req_state), "1");
+
+  // Prefill donor seq0 chunk-by-chunk and generate 1 token.
+  Sequence* seq0 = req->sequences()[0].get();
+  seq0->set_dp_rank(0);
+  for (size_t target = kWindow; target < kPromptLen; target += kWindow) {
+    ASSERT_TRUE(pool.allocate(seq0, target));
+    seq0->kv_state().set_kv_cache_tokens_num(target);
+  }
+  ASSERT_TRUE(pool.allocate(seq0, kPromptLen));
+  seq0->kv_state().set_kv_cache_tokens_num(kPromptLen);
+  seq0->set_mrope_position_delta(-5);
+  seq0->append_token(Token(11));
+
+  ContinuousScheduler::Options options = create_scheduler_options(
+      /*max_tokens_per_batch=*/2048,
+      /*max_seqs_per_batch=*/4,
+      /*num_speculative_tokens=*/0,
+      /*max_tokens_per_chunk_for_prefill=*/256,
+      /*dp_size=*/1,
+      /*priority_strategy=*/"fcfs",
+      /*enable_profile_kv_blocks=*/false,
+      /*enable_latency_aware_schedule=*/false,
+      /*max_global_ttft_ms=*/10000,
+      /*max_global_tpot_ms=*/10000);
+  auto policy = create_scheduler_policy(decode_first_mode(), options);
+  RestoreHarness harness(&pool, options);
+  harness.state().enable_prefix_cache = true;
+  FakeEngine profile_engine(64, kWindow);
+  ProfileManager::Options profile_options;
+  profile_options.max_tokens_per_batch(2048).max_seqs_per_batch(4);
+  ProfileManager profile(&profile_engine, profile_options);
+  profile.train_prefill_time_predictor(std::vector<std::pair<int32_t, double>>{
+      {64, 10.0}, {128, 25.0}, {256, 60.0}, {512, 140.0}});
+  harness.state().profile_manager = &profile;
+
+  // First tick runs handle_running_requests (expands seq1 and mounts donor
+  // shared main-KV prefix in probe-only SWA replay state), then hits budget
+  // exhaustion after seq0 consumes the 1-token budget.
+  harness.state().running_requests.push_back(req);
+  harness.schedule(*policy, /*token_budget=*/1, /*seq_budget=*/4);
+  ASSERT_EQ(req->sequences().size(), 2u);
+  Sequence* seq1 = req->sequences()[1].get();
+  ASSERT_EQ(harness.running_sequences().size(), 1u);
+  EXPECT_EQ(harness.running_sequences()[0], seq0);
+  EXPECT_EQ(seq1->kv_cache_tokens_num(), kHitEnd - kWindow);
+  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::KV), 4u);
+  EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
+  const size_t free_kv_before_oom = pool.num_free_blocks()[0];
+
+  // Second tick: tight latency budget rejects seq1 symmetrically without
+  // tearing down its donor shared main-KV prefix.
+  {
+    ContinuousScheduler::Options tight_latency_opts = create_scheduler_options(
+        /*max_tokens_per_batch=*/2048,
+        /*max_seqs_per_batch=*/4,
+        /*num_speculative_tokens=*/0,
+        /*max_tokens_per_chunk_for_prefill=*/256,
+        /*dp_size=*/1,
+        /*priority_strategy=*/"fcfs",
+        /*enable_profile_kv_blocks=*/false,
+        /*enable_latency_aware_schedule=*/true,
+        /*max_global_ttft_ms=*/10000,
+        /*max_global_tpot_ms=*/1);
+    auto tight_policy =
+        create_scheduler_policy(decode_first_mode(), tight_latency_opts);
+    harness.schedule(*tight_policy, /*token_budget=*/256, /*seq_budget=*/4);
+    ASSERT_EQ(harness.running_sequences().size(), 1u);
+    EXPECT_EQ(harness.running_sequences()[0], seq0);
+    EXPECT_EQ(seq1->kv_cache_tokens_num(), kHitEnd - kWindow);
+    EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+    EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::KV), 4u);
+    EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
+  }
+
+  // Third tick: plenty of token/latency budget, but SWA pool OOMs when
+  // allocate_for_prefill(..., skip_shared=true) tries to grow seq1. Donor
+  // shared main-KV blocks must stay intact and any staged new KV block must
+  // be rolled back cleanly.
+  harness.schedule(*policy, /*token_budget=*/256, /*seq_budget=*/4);
+  ASSERT_EQ(harness.running_sequences().size(), 1u);
+  EXPECT_EQ(harness.running_sequences()[0], seq0);
+  EXPECT_EQ(seq1->kv_cache_tokens_num(), kHitEnd - kWindow);
+  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::KV), 4u);
+  EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
+  EXPECT_EQ(pool.num_free_blocks()[0], free_kv_before_oom);
+
+  // Fourth tick: once donor seq0 finishes and releases its SWA blocks, seq1
+  // allocates SWA execution blocks and schedules using its preserved prefix.
+  seq0->kv_state().set_kv_cache_tokens_num(seq0->num_tokens());
+  seq0->append_token(Token(12));
+  seq0->append_token(Token(13));
+  seq0->append_token(Token(14));
+  ASSERT_TRUE(seq0->finished());
+  harness.schedule(*policy, /*token_budget=*/256, /*seq_budget=*/4);
+  ASSERT_EQ(harness.running_sequences().size(), 1u);
+  EXPECT_EQ(harness.running_sequences()[0], seq1);
+  EXPECT_TRUE(seq1->has_any_blocks());
+  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_GT(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
+  pool.deallocate(req.get());
+}
+
 }  // namespace
 
 // With token granularity a fresh request starts only on a fully ready first

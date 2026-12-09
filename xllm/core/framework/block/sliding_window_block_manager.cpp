@@ -51,6 +51,11 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
   CHECK_GT(block_size, 0u);
   const size_t needed = (num_tokens + block_size - 1) / block_size;
 
+  const size_t held = kv_state.num_blocks(block_type());
+  if (needed <= held) {
+    return std::vector<Block>{};
+  }
+
   // Both cases pad invalid blocks through the window start, then the growth
   // below allocates only the missing tail. A cursor behind the sequence uses
   // the cached length; a PD receive uses the already-computed remote length.
@@ -61,11 +66,20 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
     window_basis = seq_cached_tokens;
   } else if (seq->cache_allocation_mode() ==
                  CacheAllocationMode::DECODE_RECEIVE &&
-             kv_state.num_blocks(block_type()) == 0 &&
-             options_.instance_is_decode()) {
+             held == 0 && options_.instance_is_decode()) {
     window_basis = num_tokens;
   }
-  if (window_basis > 0) {
+
+  // Defer placeholder padding until allocation succeeds so
+  // CompositeBlockManager rolls back atomically on failure without leaving
+  // invalid SWA slots behind.
+  size_t align_len = held;
+  if (kv_state.shared_tokens_num() > state_cached_tokens && held == 0) {
+    // Shared main KV extends past the execution cursor; allocate private SWA
+    // blocks from the cursor onward while keeping absolute column numbers for
+    // the slot and compressor-state tables.
+    align_len = std::min(state_cached_tokens / block_size, needed);
+  } else if (window_basis > 0) {
     const size_t sliding_window_tokens =
         std::max<size_t>(options_.sliding_window_size(), 1);
     const size_t window_start = window_basis > sliding_window_tokens
@@ -76,25 +90,30 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
     const size_t token_inactive = window_start / block_size;
     const size_t retained_blocks = std::max<size_t>(
         needed - token_inactive, options_.swa_blocks_per_seq());
-    const size_t align_len =
+    const size_t window_align_len =
         needed > retained_blocks ? needed - retained_blocks : 0;
-    std::vector<Block>* held_blocks = kv_state.mutable_blocks(block_type());
-    if (held_blocks->size() < align_len) {
-      held_blocks->resize(align_len);
+    align_len = std::max(held, window_align_len);
+  }
+
+  const size_t pad_blocks = align_len > held ? align_len - held : 0;
+  const size_t missing = needed - align_len;
+  std::vector<Block> allocated;
+  if (missing > 0) {
+    allocated = block_allocator()->allocate(missing);
+    if (allocated.size() != missing) {
+      return std::nullopt;
     }
   }
-
-  const size_t held = kv_state.num_blocks(block_type());
-  if (needed <= held) {
-    return std::vector<Block>{};
+  if (pad_blocks == 0) {
+    return allocated;
   }
-
-  const size_t missing = needed - held;
-  std::vector<Block> allocated = block_allocator()->allocate(missing);
-  if (allocated.size() != missing) {
-    return std::nullopt;
-  }
-  return allocated;
+  std::vector<Block> result;
+  result.reserve(pad_blocks + allocated.size());
+  result.resize(pad_blocks);
+  result.insert(result.end(),
+                std::make_move_iterator(allocated.begin()),
+                std::make_move_iterator(allocated.end()));
+  return result;
 }
 
 bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
@@ -197,12 +216,12 @@ void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
   if (seq == nullptr) {
     return;
   }
-  std::vector<Block>& swa_blocks = *kv_state.mutable_blocks(block_type());
   const size_t release_blocks =
       num_out_of_window_blocks(kv_state, seq->kv_cache_tokens_num());
   if (release_blocks == 0) {
     return;
   }
+  std::vector<Block>& swa_blocks = *kv_state.mutable_blocks(block_type());
   // Replace slid-out blocks with invalid placeholders so positional indexing
   // stays stable. The assignment releases the sequence reference; a cache
   // alias stays evictable when it is the only owner.

@@ -28,6 +28,8 @@ limitations under the License.
 #include "core/framework/block/block_manager_pool.h"
 #include "core/framework/block/concurrent_block_manager_impl.h"
 #include "core/framework/block/embedding_block_manager.h"
+#include "core/framework/multimodal/mm_batch_data.h"
+#include "core/framework/multimodal/mm_visitor.h"
 #include "framework/block/block_manager_test_access.h"
 #include "framework/block/block_utils.h"
 #include "framework/block/linear_state_block_manager.h"
@@ -1119,6 +1121,123 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(swa_leaf->num_blocks_in_prefix_cache(), 0u);
 
   manager.deallocate_for_sequence(&seq);
+}
+
+TEST(CompositeBlockManagerTest, SwaPrefixReplayMountsOnlyMainKv) {
+  constexpr uint32_t kWindow = 128;
+  constexpr size_t kHitEnd = 4 * kWindow;
+  constexpr size_t kReplayStart = kHitEnd - kWindow;
+  BlockManagerPool::Options pool_options = MakeCompositeOptions(
+      /*base_num_blocks=*/128,
+      kWindow,
+      kWindow,
+      /*max_seqs_per_batch=*/2,
+      kWindow);
+  pool_options.enable_swa_prefix_replay(true);
+  block_test::TestBlockManagerPool manager(pool_options);
+  const std::vector<int32_t> prompt(kHitEnd + 2, 7);
+
+  Sequence producer = MakeTestSequence(0, prompt);
+  ASSERT_TRUE(manager.allocate(&producer, prompt.size()));
+  producer.kv_state().incr_kv_cache_tokens_num(prompt.size());
+  manager.deallocate(&producer);
+  producer.reset();
+  EXPECT_EQ(block_test::leaf_of(manager, /*dp_rank=*/0, BlockType::SWA)
+                ->num_blocks_in_prefix_cache(),
+            0u);
+
+  Sequence consumer = MakeTestSequence(1, prompt);
+  EXPECT_EQ(manager.prefix_hit_tokens(consumer, /*rank=*/0), kHitEnd);
+  manager.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), kReplayStart);
+  EXPECT_EQ(consumer.kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(consumer.num_prefix_cache_tokens(), kReplayStart);
+  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 4u);
+  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::SWA), 0u);
+
+  const size_t first_chunk_end = kReplayStart + 64;
+  ASSERT_TRUE(manager.allocate(&consumer, first_chunk_end));
+  const std::vector<Block> swa = SwaBlocks(consumer);
+  ASSERT_EQ(swa.size(), 4u);
+  EXPECT_FALSE(swa.front().is_valid());
+  EXPECT_TRUE(swa.back().is_valid());
+  consumer.kv_state().incr_kv_cache_tokens_num(64);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), first_chunk_end);
+  ASSERT_TRUE(manager.allocate(&consumer, prompt.size()));
+  EXPECT_EQ(SwaBlocks(consumer).size(), 5u);
+  consumer.kv_state().incr_kv_cache_tokens_num(prompt.size() - first_chunk_end);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), prompt.size());
+  manager.deallocate(&consumer);
+  EXPECT_EQ(consumer.num_prefix_cache_tokens(), 0u);
+  consumer.reset();
+  EXPECT_EQ(consumer.kv_state().shared_tokens_num(), 0u);
+
+  // Prefix hits within one window skip replay and allocate fresh SWA blocks.
+  Sequence short_seq =
+      MakeTestSequence(2, std::vector<int32_t>(kWindow + 2, 7));
+  EXPECT_EQ(manager.prefix_hit_tokens(short_seq, /*rank=*/0), 0u);
+  manager.allocate_shared(&short_seq);
+  EXPECT_EQ(short_seq.kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(short_seq.kv_state().shared_blocks_num(BlockType::KV), 0u);
+}
+
+TEST(CompositeBlockManagerTest, SwaPrefixReplayOomRollsBackAtomically) {
+  constexpr uint32_t kWindow = 128;
+  constexpr size_t kHitEnd = 4 * kWindow;
+  constexpr size_t kReplayStart = kHitEnd - kWindow;
+  CompositeBlockManager::Options options = MakeCompositeOptions(
+      /*base_num_blocks=*/32,
+      kWindow,
+      kWindow,
+      /*max_seqs_per_batch=*/2,
+      kWindow);
+  // Block 0 is reserved by BlockAllocator, leaving 5 usable SWA blocks.
+  options.block_pools()[BlockType::SWA] = 6;
+  options.enable_swa_prefix_replay(true);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  const BlockManager* swa_leaf = block_test::leaf_of(manager, BlockType::SWA);
+  ASSERT_NE(swa_leaf, nullptr);
+  const std::vector<int32_t> prompt(kHitEnd + 2, 7);
+
+  // Seed main KV prefix cache (4 full KV blocks), then release producer SWA.
+  Sequence producer = MakeTestSequence(0, prompt);
+  ASSERT_TRUE(manager.allocate_sequence(&producer, prompt.size()));
+  producer.kv_state().incr_kv_cache_tokens_num(prompt.size());
+  manager.deallocate_for_sequence(&producer);
+  producer.reset();
+
+  // Occupy every usable SWA block so SWA allocation fails on OOM.
+  Sequence blocker = MakeTestSequence(1, std::vector<int32_t>(5 * kWindow, 9));
+  ASSERT_TRUE(manager.allocate_sequence(&blocker, 5 * kWindow));
+  EXPECT_EQ(swa_leaf->num_free_blocks(), 0u);
+
+  Sequence consumer = MakeTestSequence(2, prompt);
+  manager.allocate_shared_for_sequence(&consumer);
+  EXPECT_EQ(consumer.kv_cache_tokens_num(), kReplayStart);
+  EXPECT_EQ(consumer.kv_state().shared_tokens_num(), kHitEnd);
+
+  // First replay chunk fails on SWA OOM; kv_state must retain neither invalid
+  // SWA placeholders nor an empty BlockType::SWA entry.
+  EXPECT_FALSE(manager.allocate_sequence(&consumer, kReplayStart + 64));
+  EXPECT_EQ(consumer.kv_state().num_blocks(BlockType::SWA), 0u);
+  EXPECT_FALSE(consumer.kv_state().blocks().contains(BlockType::SWA));
+  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 4u);
+
+  // Once SWA blocks are freed, retrying the same sequence succeeds cleanly.
+  manager.deallocate_for_sequence(&blocker);
+  blocker.reset();
+  ASSERT_TRUE(manager.allocate_sequence(&consumer, kReplayStart + 64));
+  {
+    const std::vector<Block> swa = SwaBlocks(consumer);
+    ASSERT_EQ(swa.size(), 4u);
+    EXPECT_FALSE(swa[0].is_valid());
+    EXPECT_FALSE(swa[1].is_valid());
+    EXPECT_FALSE(swa[2].is_valid());
+    EXPECT_TRUE(swa[3].is_valid());
+  }
+  manager.deallocate_for_sequence(&consumer);
+  consumer.reset();
+  EXPECT_EQ(swa_leaf->num_used_blocks(), 0u);
 }
 
 // The post-grow hook advances KVCacheState::num_cached_blocks incrementally.
@@ -3440,6 +3559,74 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheHitsSameImageAndTextOnly) {
     EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::SWA), 6u);
     manager.deallocate_for_sequence(&hot);
   }
+}
+
+TEST_F(V41PrefixCacheTest, V41MMPrefixReplaySchedulesImageTailAcrossChunks) {
+  constexpr int32_t kImageStart = 512;
+  constexpr int32_t kImageLength = 256;
+  constexpr int32_t kHitEnd = kImageStart + kImageLength;
+  constexpr int32_t kReplayStart = kHitEnd - 128;
+  CompositeBlockManager::Options options = make_v41_prefix_options();
+  options.enable_swa_prefix_replay(true);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  MMData mm_data =
+      make_image_mm_data(kImageStart, kImageLength, /*key_byte=*/3);
+  auto& image = mm_data.items<MMItemVec>().front();
+  image.mutable_state().mutable_mm_token_num() = kImageLength;
+  image.mutable_state().mutable_mm_token_mask() =
+      torch::ones({kImageLength}, torch::kBool);
+  const torch::Tensor embeddings =
+      torch::arange(kImageLength * 2, torch::kFloat32)
+          .reshape({kImageLength, 2});
+  ASSERT_TRUE(image.add("image|embedding", embeddings));
+  const std::vector<int32_t> tokens(kHitEnd + 1, /*value=*/7);
+  publish_v41_prompt(manager, tokens, mm_data);
+
+  Sequence hot = MakeTestSequence(
+      /*index=*/1, tokens, /*sample_slots=*/nullptr, &mm_data);
+  EXPECT_EQ(manager.prefix_hit_tokens(hot), kHitEnd);
+  manager.allocate_shared_for_sequence(&hot);
+  EXPECT_EQ(hot.kv_cache_tokens_num(), kReplayStart);
+  EXPECT_EQ(hot.kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV), 6u);
+  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::SWA), 0u);
+
+  for (const int32_t chunk_size : {64, 65}) {
+    const int32_t start = static_cast<int32_t>(hot.kv_cache_tokens_num());
+    ASSERT_TRUE(manager.allocate_sequence(&hot, start + chunk_size));
+    MMData scheduled = hot.mm_data();
+    UpdateMMItemScheduleStateVisitor schedule(start, chunk_size, /*seq_idx=*/0);
+    ASSERT_TRUE(scheduled.foreach (schedule));
+    ASSERT_EQ(schedule.mm_data_items_.size(), 1u);
+    MMBatchData batch(std::vector<MMData>{
+        MMData(MMType::IMAGE, std::move(schedule.mm_data_items_))});
+    EncoderEmbeddingGatherVisitor gather(
+        /*num_computed_tokens=*/{start}, /*num_scheduled_tokens=*/{chunk_size});
+    ASSERT_TRUE(batch.foreach (gather));
+    ASSERT_TRUE(gather.finish(batch));
+    const int32_t image_rows = std::min(chunk_size, kHitEnd - start);
+    const torch::Tensor expected = embeddings.narrow(
+        /*dim=*/0, start - kImageStart, image_rows);
+    EXPECT_TRUE(torch::equal(
+        batch.get<torch::Tensor>("image|embedding").value(), expected));
+    torch::Tensor mask = torch::zeros({chunk_size}, torch::kBool);
+    mask.narrow(/*dim=*/0, /*start=*/0, image_rows).fill_(true);
+    EXPECT_TRUE(
+        torch::equal(batch.get<torch::Tensor>("image|mask").value(), mask));
+    hot.kv_state().incr_kv_cache_tokens_num(chunk_size);
+  }
+  manager.deallocate_for_sequence(&hot);
+
+  // Identical placeholder tokens cannot reuse the changed image's KV pages.
+  const MMData changed =
+      make_image_mm_data(kImageStart, kImageLength, /*key_byte=*/4);
+  Sequence other = MakeTestSequence(
+      /*index=*/2, tokens, /*sample_slots=*/nullptr, &changed);
+  EXPECT_EQ(manager.prefix_hit_tokens(other), kImageStart);
+  manager.allocate_shared_for_sequence(&other);
+  EXPECT_EQ(other.kv_state().shared_tokens_num(), kImageStart);
+  EXPECT_EQ(other.kv_state().shared_blocks_num(BlockType::KV), 4u);
+  manager.deallocate_for_sequence(&other);
 }
 
 TEST_F(V41PrefixCacheTest, V41MMPrefixCacheUsesImageIdentityAtBlockBoundary) {

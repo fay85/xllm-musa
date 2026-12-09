@@ -22,6 +22,9 @@ limitations under the License.
 #include <utility>
 
 #include "core/distributed_runtime/engine_utils.h"
+#include "core/framework/config/kernel_config.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
@@ -119,6 +122,161 @@ TEST(EngineUtilsTest, KeepsWindowAndLinearSchedulingFromCountTypes) {
   EXPECT_EQ(block_options.block_pools().at(BlockType::LINEAR), 2U);
   EXPECT_EQ(block_options.num_speculative_tokens(), 3U);
   EXPECT_FALSE(block_options.has_block_pool(BlockType::EMBEDDING));
+}
+
+#if defined(USE_NPU)
+class ScopedSwaReplayConfigs final {
+ public:
+  ScopedSwaReplayConfigs()
+      : saved_model_(ModelConfig::get_instance()),
+        saved_kernel_(KernelConfig::get_instance()),
+        saved_kv_(KVCacheConfig::get_instance()),
+        saved_scheduler_(SchedulerConfig::get_instance()) {}
+
+  ~ScopedSwaReplayConfigs() {
+    ModelConfig::get_instance() = saved_model_;
+    KernelConfig::get_instance() = saved_kernel_;
+    KVCacheConfig::get_instance() = saved_kv_;
+    SchedulerConfig::get_instance() = saved_scheduler_;
+  }
+
+  ModelConfig& model() { return ModelConfig::get_instance(); }
+  KernelConfig& kernel() { return KernelConfig::get_instance(); }
+  KVCacheConfig& kv() { return KVCacheConfig::get_instance(); }
+  SchedulerConfig& scheduler() { return SchedulerConfig::get_instance(); }
+
+ private:
+  ModelConfig saved_model_;
+  KernelConfig saved_kernel_;
+  KVCacheConfig saved_kv_;
+  SchedulerConfig saved_scheduler_;
+};
+#endif
+
+TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
+#if !defined(USE_NPU)
+  GTEST_SKIP() << "SWA prefix replay requires NPU configuration";
+#else
+  ScopedSwaReplayConfigs cfg;
+  auto check = [&](std::string_view name,
+                   auto mutate,
+                   bool expected_replay,
+                   bool expected_prefix_cache) {
+    SCOPED_TRACE(name);
+    cfg.model().model_impl("python").enable_swa_bounded_replay(true);
+    cfg.kernel().enable_dsa_cp(false);
+    cfg.kv().enable_in_batch_prefix_cache(false);
+    cfg.scheduler().use_zero_evict(false);
+    ModelArgs args;
+    args.model_type("deepseek_v41")
+        .n_layers(40)
+        .window_size(128)
+        .max_seq_len(4096)
+        .compress_ratios({0, 2, 1});
+    runtime::Options runtime_options;
+    runtime_options.backend("vlm").task_type("generate").tp_size(1).cp_size(1);
+    BlockManagerPool::Options block_options;
+    block_options.enable_prefix_cache(true);
+    CacheBlockCounts hbm{{BlockType::KV, 8}, {BlockType::SWA, 16}};
+    mutate(block_options, runtime_options, args);
+    configure_device_block_manager(block_options, runtime_options, args, hbm);
+    EXPECT_EQ(block_options.enable_swa_prefix_replay(), expected_replay);
+    EXPECT_EQ(block_options.enable_prefix_cache(), expected_prefix_cache);
+    return block_options;
+  };
+
+  check(
+      "eligible_baseline",
+      [](auto&, auto&, auto&) {},
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  check(
+      "eligible_non_hardcoded_geometry",
+      [](auto&, auto&, auto& a) { a.n_layers(20).window_size(256); },
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  check(
+      "replay_flag_disabled",
+      [&](auto&, auto&, auto&) {
+        cfg.model().enable_swa_bounded_replay(false);
+      },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/true);
+  check(
+      "native_model_impl",
+      [&](auto&, auto&, auto&) { cfg.model().model_impl("native"); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/true);
+  check(
+      "non_v41_model_type",
+      [](auto&, auto&, auto& a) { a.model_type("deepseek_v4"); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/true);
+  // Ineligible topologies with active Python V4.1 consumer compaction disable
+  // prefix caching instead of falling back to unsafe SWA sharing.
+  check(
+      "dsa_cp_enabled",
+      [&](auto&, auto&, auto&) { cfg.kernel().enable_dsa_cp(true); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "embed_task",
+      [](auto&, auto& r, auto&) { r.task_type("embed"); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  BlockManagerPool::Options host_disabled_options = check(
+      "host_cache_enabled",
+      [](auto& b, auto& r, auto&) {
+        r.max_host_memory_utilization(0.1).max_tokens_per_batch(256);
+        b.dp_size(1);
+      },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "disagg_pd_or_decode_role",
+      [](auto&, auto& r, auto&) { r.instance_role(InstanceRole::DECODE); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "embedding_receive_enabled",
+      [](auto&, auto& r, auto&) { r.embedding_receive_pool_size(64); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "speculative_decoding",
+      [](auto&, auto& r, auto&) { r.num_speculative_tokens(1); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "unaligned_compress_ratio",
+      [](auto&, auto&, auto& a) { a.compress_ratios({0, 3, 1}); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "unaligned_swa_window",
+      [](auto&, auto&, auto& a) { a.window_size(64); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+
+  BlockManagerPool::Options replay_options;
+  replay_options.dp_size(1)
+      .num_blocks(8)
+      .kv_block_size(128)
+      .enable_prefix_cache(true)
+      .enable_swa_prefix_replay(true);
+  const std::vector<CacheBlockCounts> non_empty_host{
+      CacheBlockCounts{{BlockType::KV, 8}}};
+  auto disabled_pool = make_cache_manager(
+      host_disabled_options, nullptr, std::vector<uint32_t>{0}, non_empty_host);
+  EXPECT_FALSE(disabled_pool->supports_host_cache_restore());
+  auto* block_pool = dynamic_cast<BlockManagerPool*>(disabled_pool.get());
+  ASSERT_NE(block_pool, nullptr);
+  EXPECT_FALSE(block_pool->options().enable_prefix_cache());
+  EXPECT_DEATH(
+      make_cache_manager(
+          replay_options, nullptr, std::vector<uint32_t>{0}, non_empty_host),
+      "HierarchyBlockManagerPool does not support SWA prefix replay");
+#endif
 }
 
 class RejectPrematurePrefetchWorker final : public WorkerClient {

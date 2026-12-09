@@ -50,6 +50,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `mm_download_timeout_ms` | `int32` | `2000` | 单次通过 HTTP 下载图片、音频或视频的超时时间，单位为毫秒。必须为正数。 |
 | `use_audio_in_video` | `bool` | `false` | 输入为视频时，是否同时解码音频和视频。 |
 | `use_cpp_chat_template` | `bool` | `true` | 对支持的模型使用原生 C++ chat template，例如 `deepseek_v32`、`deepseek_v4`；设为 `false` 可回退到 Jinja 以便调试。 |
+| `enable_swa_bounded_replay` | `bool` | `false` | Python DeepSeek-V4.1 Flash 的实验性近似 SWA replay。Prefill 消费层每请求最多保留 128 行 query。Ascend NPU 上 LLM/VLM 自回归生成中符合条件的本地前缀缓存命中还会复用主 KV，重算命中尾部 128 个 token，恢复请求私有 SWA；在不支持 replay 的配置下会关闭前缀缓存，避免共享未写完的消费层 SWA 块。 |
 
 ## MultimodalConfig
 

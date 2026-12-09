@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 
 #include "async_response_processor.h"
@@ -26,6 +27,33 @@ limitations under the License.
 #include "scheduler/scheduler_policy.h"
 
 namespace xllm {
+
+namespace {
+
+// True when allocate_shared() mounted read-only main KV for SWA prefix replay,
+// before private SWA execution blocks have been allocated.
+bool is_swa_prefix_replay_probe_only(const Sequence& sequence) {
+  const KVCacheState& kv_state = sequence.kv_state();
+  return kv_state.shared_tokens_num() > kv_state.kv_cache_tokens_num() &&
+         kv_state.num_blocks(BlockType::SWA) == 0;
+}
+
+bool release_probe_only_swa_replay_waiters(
+    std::list<std::shared_ptr<Request>>::iterator begin,
+    std::list<std::shared_ptr<Request>>::iterator end) {
+  bool released = false;
+  for (auto it = begin; it != end; ++it) {
+    for (auto& sequence : (*it)->sequences()) {
+      if (is_swa_prefix_replay_probe_only(*sequence)) {
+        sequence->reset();
+        released = true;
+      }
+    }
+  }
+  return released;
+}
+
+}  // namespace
 
 // =============================================================================
 // UnifiedPolicy::drain_request_queue
@@ -91,6 +119,10 @@ void UnifiedPolicy::schedule(SchedulerState& state,
   get_latency_budget_and_request_order(
       state.unified_queue, budget.latency_budget, state);
   schedule_from_unified_queue(state.unified_queue, state, budget, finished);
+  // Release probe-only SWA replay waiters left unscheduled so shared KV blocks
+  // do not stay pinned across ticks.
+  release_probe_only_swa_replay_waiters(state.unified_queue.begin(),
+                                        state.unified_queue.end());
   // Remaining unscheduled requests stay in unified_queue for next step.
 }
 
@@ -154,6 +186,10 @@ void UnifiedPolicy::schedule_from_unified_queue(
       if (sequence->finished()) {
         continue;
       }
+
+      const bool started_without_execution_blocks =
+          !sequence->has_any_blocks() ||
+          is_swa_prefix_replay_probe_only(*sequence);
 
       // Allocation failure can release a Host match before this loop preempts a
       // lower-priority request and retries the same candidate. Refresh the
@@ -258,6 +294,12 @@ void UnifiedPolicy::schedule_from_unified_queue(
 
       if (!state.kv_cache_manager->allocate(sequence.get(),
                                             max_handle_num_tokens)) {
+        if (started_without_execution_blocks) {
+          // Release mounted shared KV / replay state if first-chunk allocation
+          // fails so pinned prefix blocks do not linger on an unscheduled
+          // waiter.
+          sequence->reset();
+        }
         blocks_exhausted = true;
         break;
       }
@@ -324,14 +366,21 @@ void UnifiedPolicy::schedule_from_unified_queue(
       break;
     }
 
+    // Memory exhausted -- release probe-only SWA replay waiters before
+    // preempting running requests so their pinned shared KV becomes evictable.
+    if (release_probe_only_swa_replay_waiters(std::next(unified.begin()),
+                                              unified.end())) {
+      continue;
+    }
+
     // Memory exhausted -- preempt lowest priority request.
     bool find_preempt = false;
     while (is_preempt_iterator_valid && preempt_iterator != unified.begin()) {
       std::shared_ptr<Request> request_to_preempt = *preempt_iterator;
       if (request_to_preempt.get() != request.get()) {
-        if (request_to_preempt->sequences()[0]
-                ->kv_state()
-                .kv_cache_tokens_num() != 0) {
+        const Sequence* victim_seq = request_to_preempt->sequences()[0].get();
+        if (victim_seq->kv_state().kv_cache_tokens_num() != 0 &&
+            !is_swa_prefix_replay_probe_only(*victim_seq)) {
           ++budget.num_preempted_requests;
           auto prev = preempt_iterator;
           preempt_iterator--;

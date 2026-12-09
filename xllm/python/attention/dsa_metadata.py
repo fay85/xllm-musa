@@ -134,6 +134,8 @@ class DsaMetadata:
     # on the request-owned metadata makes every ACL graph entry retain the
     # stable tensor addresses captured by each layer.
     input_rope_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    # Absolute end of the already-cached main KV prefix for each replaying row.
+    swa_prefix_replay_ends: tuple[int, ...] = ()
     # Global-position RoPE for the KV / compressor / index-cache writes under
     # prefill CP. ``cos_table`` / ``sin_table`` are localized to this rank's
     # query rows, but the projected-attention KV path runs on the full
@@ -171,6 +173,8 @@ class DsaMetadata:
     # The query layout is fixed within a graph bucket. Keep its host truth so
     # replay only uploads query descriptors when that layout actually changes.
     query_lengths_host: tuple[int, ...] = ()
+    # Absolute host context lengths per sequence row from the scheduler.
+    context_lengths_host: tuple[int, ...] = ()
     qli_refresh_in_target_graph: bool = False
 
     is_acl_graph: bool = False
@@ -584,6 +588,7 @@ class DsaMetadataBuilder:
                 c128_pad_positions=torch.empty(0, dtype=torch.int64),
                 start_pos=torch.empty(0),
                 query_lengths_host=tuple(q_lens),
+                context_lengths_host=tuple(kv_seq_lens),
             )
         return DsaMetadata(
             layer_id=-1,
@@ -601,6 +606,7 @@ class DsaMetadataBuilder:
             c128_pad_positions=torch.empty(0, dtype=torch.int64),
             start_pos=torch.empty(0),
             query_lengths_host=tuple(q_lens),
+            context_lengths_host=tuple(kv_seq_lens),
         )
 
     @staticmethod

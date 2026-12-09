@@ -86,6 +86,9 @@ class BlockManagerOptions final {
   PROPERTY(uint32_t, sliding_window_size) = 0;
   // Base SWA block rows retained per sequence.
   PROPERTY(uint32_t, swa_blocks_per_seq) = 0;
+  // Rebuild a private SWA window by replaying the prefix tail instead of
+  // sharing cached SWA window blocks.
+  PROPERTY(bool, enable_swa_prefix_replay) = false;
 
   // LINEAR leaf / speculative decode configuration
   // Token stride between LINEAR prefix-cache / offload checkpoints.

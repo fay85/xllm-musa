@@ -42,6 +42,9 @@ class CompositeBlockManager final {
     std::unique_ptr<BlockManager> leaf;
     bool participates_in_admission = true;
     bool supports_prefix_cache = false;
+    // Tokens replayed before a main-KV hit boundary to rebuild private state.
+    // Zero means this leaf needs no prefix replay.
+    uint32_t prefix_replay_tokens = 0;
   };
   using LeafMap = std::map<BlockType, LeafEntry>;
 

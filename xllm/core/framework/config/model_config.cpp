@@ -73,8 +73,9 @@ DEFINE_bool(enable_qwen3_reranker, false, "Whether to enable qwen3 reranker.");
 DEFINE_bool(
     enable_swa_bounded_replay,
     false,
-    "Enable lossy DeepSeek-V4.1 SWA bounded replay during prefill. "
-    "Experimental approximate prefill optimization; disabled by default.");
+    "Enable experimental approximate DeepSeek-V4.1 SWA bounded replay. "
+    "Keeps the last 128 query rows in prefill consumer layers and rebuilds "
+    "the request-local SWA window on eligible local prefix cache hits.");
 
 DEFINE_int32(flashinfer_workspace_buffer_size,
              128 * 1024 * 1024,

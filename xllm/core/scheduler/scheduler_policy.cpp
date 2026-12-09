@@ -1068,6 +1068,7 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
     size_t* actual_tokens,
     SchedulerState& state,
     bool skip_shared) {
+  const bool owns_shared_probe = !skip_shared && !seq->has_any_blocks();
   if (!skip_shared) {
     allocate_shared_blocks_for(seq, state);
   }
@@ -1112,9 +1113,20 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
     return PrefillAllocation::WAIT_EMBEDDING;
   }
   *actual_tokens = target_tokens - cached_tokens;
-  return state.kv_cache_manager->allocate(seq, target_tokens)
-             ? PrefillAllocation::ALLOCATED
-             : PrefillAllocation::NO_BLOCKS;
+  if (!state.kv_cache_manager->allocate(seq, target_tokens)) {
+    if (owns_shared_probe) {
+      // allocate_shared_blocks_for may have mounted shared HBM/Host blocks or
+      // set prefix_cache_matched_ before allocate() ran, hiding the fresh
+      // state from the pool rollback path. Roll back only when this call
+      // owned the initial probe; skip_shared=true callers (such as
+      // multimodal_metadata_only best_of siblings holding donor shared KV)
+      // preserve pre-existing shared blocks while CompositeBlockManager rolls
+      // back any newly staged execution blocks.
+      seq->reset();
+    }
+    return PrefillAllocation::NO_BLOCKS;
+  }
+  return PrefillAllocation::ALLOCATED;
 }
 
 void SchedulerPolicy::allocate_shared_blocks_for(Sequence* seq,
@@ -1626,6 +1638,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
           continue;
         }
         const bool is_prefill = sequence->is_prefill_stage();
+        const bool started_empty = is_prefill && !sequence->has_any_blocks();
         const size_t remaining_tokens =
             budget.remaining_token_budget - allocated_tokens;
         size_t num_tokens = state.min_speculative_tokens_required + 1;
@@ -1637,6 +1650,9 @@ void SchedulerPolicy::schedule_decode_from_queue(
         }
         if (num_tokens == 0 || num_tokens > remaining_tokens ||
             allocated_seqs >= budget.remaining_seq_budget) {
+          if (started_empty && sequence->has_any_blocks()) {
+            sequence->reset();
+          }
           has_enough_budget = false;
           break;
         }
@@ -1654,6 +1670,9 @@ void SchedulerPolicy::schedule_decode_from_queue(
           if (budget.estimate_latency + allocated_estimate_latency +
                   seq_estimate_latency >
               budget.latency_budget) {
+            if (started_empty && sequence->has_any_blocks()) {
+              sequence->reset();
+            }
             has_enough_budget = false;
             break;
           }
@@ -1680,6 +1699,9 @@ void SchedulerPolicy::schedule_decode_from_queue(
           break;
         }
         if (allocation == PrefillAllocation::NO_BLOCKS) {
+          if (started_empty && sequence->has_any_blocks()) {
+            sequence->reset();
+          }
           has_enough_blocks = false;
           break;
         }
