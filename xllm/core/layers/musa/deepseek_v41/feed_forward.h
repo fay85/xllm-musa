@@ -898,9 +898,11 @@ class DeepseekV41Gate final {
     // Wave 5C-OPT4: Pair FAST MATE TensorCore BF16->FP32 gate with fused v13_dsv41_gate_topk_vbias
     static const bool fused_mate_gate_vbias =
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_GATE_VBIAS", true);
+    static const int64_t w10_max_m_fg =
+        util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
     if (fused_mate_gate_vbias && weight_bf16_.defined() &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 0 && input.size(0) <= 128 &&
+        input.size(0) > 0 && input.size(0) <= w10_max_m_fg &&
         use_bf16_fp32_projection_ && !use_simt_projection_) {
       torch::Tensor logits;
       {

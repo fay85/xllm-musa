@@ -768,8 +768,10 @@ class DeepseekV41Moe final {
       const int64_t w4 = util::get_int_env("XLLM_DSV41_DECODE_W4A8_AR_MHC_FUSED_MAX_M", 0);
       return w4 > 0 ? w4 : util::get_int_env("XLLM_DSV41_DECODE_AR_MHC_FUSED_MAX_M", 0);
     }();
+    static const int64_t w10_max_m_w4 =
+        util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
     const int64_t eff_w4_ar_max_m =
-        w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(128, w7f_moe_ar_mhc_max_m) : 128;
+        w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(w10_max_m_w4, w7f_moe_ar_mhc_max_m) : w10_max_m_w4;
     // W8B_BYPASS_OLD_FUSED_W4A8: use Wave 8B WMMA W4A8 + Wave 8C fast 2-stage AR+mHC instead of old 16lookup!
     const bool use_w8_wmma_here = (w4a8_ != nullptr && w4a8_->can_w8_wmma(input, indices));
     if (fused_w4a8_ar_mhc && fused_ar_mhc_top && fused_mhc != nullptr &&
@@ -955,9 +957,11 @@ class DeepseekV41Moe final {
         }
         static const bool fused_ar_mhc =
             util::get_bool_env("XLLM_DSV41_DECODE_AR_MHC_FUSED", true);
-        // W8C_EP_AR_MAX_M_128
+        // W8C_EP_AR_MAX_M_128 (env-gated up to XLLM_DSV41_W10_MAX_M=256)
+        static const int64_t w10_max_m_ep =
+            util::get_int_env("XLLM_DSV41_W10_MAX_M", 128);
         const int64_t eff_ep_ar_max_m =
-            w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(128, w7f_moe_ar_mhc_max_m) : 128;
+            w7f_moe_ar_mhc_max_m > 0 ? std::min<int64_t>(w10_max_m_ep, w7f_moe_ar_mhc_max_m) : w10_max_m_ep;
         if (fused_ar_mhc && fused_mhc != nullptr && fused_mhc->residual != nullptr &&
             use_direct_bf16_decode && routed.scalar_type() == torch::kBFloat16 &&
             shared_out.scalar_type() == torch::kBFloat16 &&

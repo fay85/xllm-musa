@@ -792,9 +792,13 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q5_MIN_B");
             return (e && e[0]) ? std::stoll(e) : int64_t{0};
           }();
+          static const int64_t w10_max_m_d10d = []() {
+            const char* e = std::getenv("XLLM_DSV41_W10_MAX_M");
+            return (e && e[0]) ? std::stoll(e) : int64_t{128};
+          }();
           const bool do_w10d_1pass_lin =
               !do_chained &&
-              ((per_req_q == 7 && w10d_lin_q7_max_b > 0 && active_reqs <= w10d_lin_q7_max_b && (active_reqs * 8 <= 128)) ||
+              ((per_req_q == 7 && w10d_lin_q7_max_b > 0 && active_reqs <= w10d_lin_q7_max_b && (active_reqs * 8 <= w10_max_m_d10d)) ||
                (per_req_q == 9 && w10d_lin_q9_max_b > 0 && active_reqs <= w10d_lin_q9_max_b && (active_reqs * 10 <= 128)) ||
                (per_req_q == 5 && w10d_lin_q5_min_b > 0 && active_reqs >= w10d_lin_q5_min_b));
           static const int64_t w10c_1pass_hyb_max_b = []() {

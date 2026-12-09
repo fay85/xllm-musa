@@ -9404,7 +9404,7 @@ W5xMhc1kSlot& get_w5x_mhc_1k_slot(const torch::Device& dev) {
     const auto i32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
     s.partial = torch::empty({16 * 64 * 8 * 24}, f32);
     s.sq = torch::empty({16 * 64 * 8}, f32);
-    s.done_cnt = torch::zeros({16}, i32);
+    s.done_cnt = torch::zeros({32}, i32);  // w10_max_m_mhc: supports up to 256 rows (32 x 8)
   }
   return s;
 }
@@ -9438,7 +9438,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_w5v_wmma_mhc_prenorm
     const char* e = std::getenv("XLLM_DSV41_W5X_WMMA_MHC_1KERNEL");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
   }();
-  if (w5x_1k && rows <= 128) {
+  static const int64_t w10_max_m_mhc = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10_MAX_M");
+    return (e && e[0]) ? std::min<int64_t>(256, std::stoll(e)) : int64_t{128};
+  }();
+  if (w5x_1k && rows <= w10_max_m_mhc) {
     auto& slot = get_w5x_mhc_1k_slot(xc.device());
     const dim3 g1k(static_cast<uint32_t>(eff_splits),
                    static_cast<uint32_t>((rows + 7) / 8), 1);

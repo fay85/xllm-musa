@@ -458,8 +458,12 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_GU_16_SM_MULT");
     return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
   }();
+  static const int64_t w10b_gu16_max_rows = []() {
+    const char* p = std::getenv("XLLM_DSV41_W10_MAX_M");
+    return (p && p[0] && std::stoll(p) > 128) ? int64_t{4096} : int64_t{2048};
+  }();
   const int64_t sm_cnt =
-      (use_dyn && alignment == 16 && input.size(0) <= 2048)
+      (use_dyn && alignment == 16 && input.size(0) <= w10b_gu16_max_rows)
           ? (base_sm * w10b_gu16_sm_mult)
           : base_sm;
   auto out = torch::empty({input.size(0), weight.size(1) / 2},
@@ -537,8 +541,12 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
       const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_DN_16_SM_MULT");
       return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
     }();
+    static const int64_t w10b_dn16_max_rows = []() {
+      const char* p = std::getenv("XLLM_DSV41_W10_MAX_M");
+      return (p && p[0] && std::stoll(p) > 128) ? int64_t{4096} : int64_t{2048};
+    }();
     const int64_t sm_cnt =
-        (use_dyn && alignment == 16 && input.size(0) <= 2048)
+        (use_dyn && alignment == 16 && input.size(0) <= w10b_dn16_max_rows)
             ? (base_sm * w10b_dn16_sm_mult)
             : base_sm;
     auto out = torch::empty({input.size(0), weight.size(1)},

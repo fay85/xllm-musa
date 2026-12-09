@@ -25,9 +25,13 @@ inline torch::Tensor deepseek_v41_gather_bf16_bits(const torch::Tensor& input,
   // Bit-exact IPC custom AllGather for small/batched decode & draft shards
   // (rows <= 96). Safe inside MUSA Graph capture on both MUSA 4.3.10 and 5.3.0
   // because it never invokes ProcessGroupMCCL::WorkMCCL.
+  static const int64_t w10_max_m_gb = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10_MAX_M");
+    return (e && e[0]) ? std::stoll(e) : int64_t{128};
+  }();
   if (group != nullptr && group->world_size() > 1 &&
       input.device().type() == torch::kPrivateUse1 && input.dim() == 2 &&
-      input.size(0) > 0 && input.size(0) <= 128 && input.size(1) > 0) {
+      input.size(0) > 0 && input.size(0) <= w10_max_m_gb && input.size(1) > 0) {
     const int64_t world_size = group->world_size();
     const int64_t total_bytes =
         static_cast<int64_t>(input.nbytes()) * world_size;

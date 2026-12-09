@@ -8965,8 +8965,13 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W9F_AR_MHC_MODE");
       return (e && e[0]) ? std::atoi(e) : 0;
     }();
+    static const int w9m_1pass_max_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
+      return (e && e[0]) ? std::atoi(e) : 128;
+    }();
+    const int w9f_outer_max_m = std::max(128, std::min(256, w9m_1pass_max_m));
     if (w9f_ar_mode > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
-        M >= 1 && M <= 128 && hidden == 5120) {
+        M >= 1 && M <= w9f_outer_max_m && hidden == 5120) {
       float* psq20 = mhc_psq_ + 4096 + static_cast<size_t>(slot_id & 3u) * 2560;
       const int do_norm_i = do_norm ? 1 : 0;
       const int total_vecs = M * 640;
@@ -8976,10 +8981,6 @@ class CustomAllreduce {
       static const int w9l_1pass_min_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9L_1PASS_MIN_M");
         return (e && e[0]) ? std::atoi(e) : 0;
-      }();
-      static const int w9m_1pass_max_m = []() {
-        const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
-        return (e && e[0]) ? std::atoi(e) : 128;
       }();
       static const int w9m_push1s_1pass_max_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9M_PUSH1S_1PASS_MAX_M");
@@ -9095,7 +9096,7 @@ class CustomAllreduce {
         }
         return;
       }
-      if (push2s_half_need <= (slot_stride_bytes >> 1)) {
+      if (M <= 128 && push2s_half_need <= (slot_stride_bytes >> 1)) {
         static const bool w9k_push2s_256 = []() {
           const char* e = std::getenv("XLLM_DSV41_W9K_PUSH2S_THR256");
           return e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -9856,8 +9857,13 @@ class CustomAllreduce {
       const char* e = std::getenv("XLLM_DSV41_W9F_AR_MHC_MODE");
       return (e && e[0]) ? std::atoi(e) : 0;
     }();
+    static const int w9m_w4_1pass_max_m = []() {
+      const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
+      return (e && e[0]) ? std::atoi(e) : 128;
+    }();
+    const int w9f_w4_outer_max_m = std::max(128, std::min(256, w9m_w4_1pass_max_m));
     if (w9f_w4_ar_mode > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
-        M >= 1 && M <= 128 && hidden == 5120) {
+        M >= 1 && M <= w9f_w4_outer_max_m && hidden == 5120) {
       float* psq20 = mhc_psq_ + 4096 + static_cast<size_t>(slot_id & 3u) * 2560;
       const int do_norm_i = do_norm ? 1 : 0;
       const int total_vecs = M * 640;
@@ -9867,10 +9873,6 @@ class CustomAllreduce {
       static const int w9l_w4_1pass_min_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9L_1PASS_MIN_M");
         return (e && e[0]) ? std::atoi(e) : 0;
-      }();
-      static const int w9m_w4_1pass_max_m = []() {
-        const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
-        return (e && e[0]) ? std::atoi(e) : 128;
       }();
       static const int w9m_w4_push1s_1pass_max_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9M_PUSH1S_1PASS_MAX_M");
@@ -9995,7 +9997,7 @@ class CustomAllreduce {
         }
         return;
       }
-      if (push2s_half_need <= (slot_stride_bytes >> 1)) {
+      if (M <= 128 && push2s_half_need <= (slot_stride_bytes >> 1)) {
         static const bool w9k_w4_push2s_256 = []() {
           const char* e = std::getenv("XLLM_DSV41_W9K_PUSH2S_THR256");
           return e != nullptr && e[0] == '1' && e[1] == '\0';

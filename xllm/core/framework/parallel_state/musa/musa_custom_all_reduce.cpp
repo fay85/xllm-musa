@@ -1084,8 +1084,14 @@ MusaCustomAllReduce::allreduce_mhc_post_norm(
   const int64_t M = input.size(0);
   const int64_t hidden = input.size(1);
   const int64_t input_bytes = M * hidden * 2;
-  // W6S5_SLOT_LIMIT_1: scales up to 2MB when max_size_bytes_=16MB (keeps 1MB at 8MB)
-  const int64_t slot_limit = std::min(int64_t{2097152}, max_size_bytes_ / 8);
+  // W6S5_SLOT_LIMIT_1 (env-gated up to max_size_bytes_/8 when XLLM_DSV41_W10_MAX_M > 128)
+  static const bool w10_slot_unlock_ar = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10_MAX_M");
+    return (e && e[0] && std::stoll(e) > 128);
+  }();
+  const int64_t slot_limit = w10_slot_unlock_ar
+      ? (max_size_bytes_ / 8)
+      : std::min(int64_t{2097152}, max_size_bytes_ / 8);
   if (M <= 0 || hidden % 8 != 0 || input_bytes > slot_limit) {
     return std::nullopt;
   }
@@ -1237,7 +1243,13 @@ MusaCustomAllReduce::w4a8_combine_ar_mhc(
   }
   const int64_t M = expert_ids.size(0);
   const int64_t hidden = expert_output.size(2);
-  const int64_t slot_limit = std::min(int64_t{2097152}, max_size_bytes_ / 8);
+  static const bool w10_slot_unlock_w4 = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10_MAX_M");
+    return (e && e[0] && std::stoll(e) > 128);
+  }();
+  const int64_t slot_limit = w10_slot_unlock_w4
+      ? (max_size_bytes_ / 8)
+      : std::min(int64_t{2097152}, max_size_bytes_ / 8);
   if (M <= 0 || hidden % 8 != 0 || M * hidden * 2 > slot_limit ||
       expert_output.scalar_type() != torch::kBFloat16 ||
       expert_ids.size(1) > 16) {
