@@ -19,9 +19,6 @@ limitations under the License.
 
 #include "core/common/instance_role_util.h"
 #include "core/common/options.h"
-#if defined(USE_NPU)
-#include "core/framework/config/kernel_config.h"
-#endif
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -31,6 +28,10 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/util/utils.h"
 #include "models/model_registry.h"
+
+#if defined(USE_NPU)
+#include "core/framework/config/kernel_config.h"
+#endif
 
 namespace xllm {
 
@@ -299,16 +300,20 @@ std::optional<std::string> validate_model_cp(const Options& options,
           return "Python V4.1 PCP requires EP to divide world_size and "
                  "expert_parallel_degree 0 or 2.";
         }
-        if (degree == 2 && (options.ep_size() != global_world_size ||
-                            KernelConfig::get_instance().enable_mega_moe())) {
-          return "Python V4.1 PCP EPLv2 requires world-wide EP and MegaMoE off";
+        if (degree == 2 && options.ep_size() != global_world_size) {
+          return "Python V4.1 PCP EPLv2 requires world-wide EP";
+        }
+        const auto& kernel_config = KernelConfig::get_instance();
+        if (degree == 2 && kernel_config.enable_mega_moe()) {
+          return "Python V4.1 PCP EPLv2 requires MegaMoE off";
         }
         if (kv_split != 1 || options.enable_graph() ||
-            options.enable_prefill_piecewise_graph() ||
-            KernelConfig::get_instance().enable_dsa_cp() ||
-            KernelConfig::get_instance().enable_flashcomm1()) {
-          return "Python V4.1 PCP requires replicated KV and disables graph, "
-                 "DSA CP and FlashComm1";
+            options.enable_prefill_piecewise_graph()) {
+          return "Python V4.1 PCP requires replicated KV and disables graph";
+        }
+        if (kernel_config.enable_dsa_cp() ||
+            kernel_config.enable_flashcomm1()) {
+          return "Python V4.1 PCP requires DSA CP and FlashComm1 off";
         }
       }
 #endif
