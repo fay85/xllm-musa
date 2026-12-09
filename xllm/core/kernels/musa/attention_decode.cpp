@@ -132,6 +132,12 @@ constexpr const char* kFa3PagedPrefillFwdUriGqa6 =
 // has_metadata=False for splits=1 prefill (bit-exact, faster on MP31).
 constexpr const char* kFa3PagedPrefillNoMetaPackGqaFwdUriGqa6 =
     "fmha_fwd_16188e4359995d412fba3aa26c370ea86264401ed974e6c9f50d15bebcb4cb61";
+// Mate 0.2.8.post2 native FP8 E4M3 contiguous-KV TME FMHA (tile 192x128,
+// stages 4, consumers 6, TileHeadDim=128, pack_gqa=False, has_metadata=False,
+// zero register spill: 131/136 regs, 0 private mem -> ~1.95 ms / 467 TF on
+// MP31).
+constexpr const char* kFa3Fp8ContigPrefillNoMetaFwdUriGqa6 =
+    "fmha_fwd_fbd86a380a9839674e61385c90585b0d540bdff42e252831ad5e21b0ca5370c9";
 constexpr const char* kFa3PagedPrefillMetadataUriGqa6 =
     "fmha_get_metadata_6x1_bf16_ragged_q_padded_k_causal";
 constexpr const char* kFa3FwdCombine16Uri =
@@ -211,6 +217,21 @@ bool use_fa3_paged_prefill_nometa_packgqa_kernel(int64_t gqa_ratio,
       fa3_module_available(kFa3PagedPrefillNoMetaPackGqaFwdUriGqa6);
   return available && paged_prefill_kernel && !effective_fp8_kv &&
          gqa_ratio == 6 && prefill_num_splits == 1;
+}
+
+bool use_fp8_paged_prefill_native_contig(int64_t gqa_ratio,
+                                         int32_t batch_size,
+                                         torch::ScalarType kv_dtype) {
+  if (!fa3_is_fp8_kv(kv_dtype) || batch_size != 1 || gqa_ratio != 6) {
+    return false;
+  }
+  static const bool enabled = [] {
+    const char* env = std::getenv("XLLM_FP8_PREFILL_NATIVE_FA3");
+    return env == nullptr || std::string(env) != "0";
+  }();
+  static const bool available =
+      fa3_module_available(kFa3Fp8ContigPrefillNoMetaFwdUriGqa6);
+  return enabled && available;
 }
 
 bool use_fp8_paged_prefill_bf16_scratch(int64_t gqa_ratio,
@@ -818,6 +839,9 @@ torch::Tensor fa3_prefill_scheduler_metadata(
       torch::empty({fa3_metadata_numel(batch_size)}, options);
 
   TvmffiStreamGuard stream_guard(device);
+  if (use_fp8_paged_prefill_native_contig(gqa_ratio, batch_size, kv_dtype)) {
+    return metadata;
+  }
   const torch::ScalarType effective_kv_dtype =
       use_fp8_paged_prefill_bf16_scratch(gqa_ratio, batch_size, kv_dtype)
           ? torch::kBFloat16
@@ -927,6 +951,58 @@ void fa3_prefill_paged(const torch::Tensor& query,
   const int32_t batch_size = static_cast<int32_t>(seqused_k.numel());
   CHECK_EQ(scheduler_metadata.numel(), fa3_metadata_numel(batch_size));
   CHECK_GT(max_seqlen_q, 0);
+
+  if (use_fp8_paged_prefill_native_contig(
+          gqa_ratio, batch_size, k_cache.scalar_type())) {
+    CHECK_EQ(query.scalar_type(), torch::kBFloat16);
+    CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
+    torch::Tensor query_fp8 = query_cast_fp8_e4m3(query);
+    auto [k_contig, v_contig] =
+        gather_fp8_paged_kv_contiguous(k_cache, v_cache, page_table, seqused_k);
+    TvmffiStreamGuard stream_guard(query.device());
+    get_function(kFa3Fp8ContigPrefillNoMetaFwdUriGqa6,
+                 kFa3Fp8ContigPrefillNoMetaFwdUriGqa6)(
+        to_ffi_tensor(query_fp8),
+        to_ffi_tensor(k_contig),
+        to_ffi_tensor(v_contig),
+        none_tensor(),  // k_new
+        none_tensor(),  // v_new
+        none_tensor(),  // q_v
+        to_ffi_tensor(cu_seqlens_q),
+        none_tensor(),  // cu_seqlens_k
+        none_tensor(),  // cu_seqlens_k_new
+        none_tensor(),  // seqused_q
+        to_ffi_tensor(seqused_k),
+        static_cast<int64_t>(max_seqlen_q),
+        none_int(),     // max_seqlen_k
+        none_tensor(),  // page_table (contiguous padded KV)
+        none_tensor(),  // kv_batch_idx
+        none_tensor(),  // leftpad_k
+        none_tensor(),  // rotary_cos
+        none_tensor(),  // rotary_sin
+        none_tensor(),  // seqlens_rotary
+        none_tensor(),  // q_descale
+        none_tensor(),  // k_descale
+        none_tensor(),  // v_descale
+        sm_scale,
+        /*is_causal=*/true,
+        window_left,
+        window_right,
+        /*attention_chunk=*/static_cast<int64_t>(0),
+        /*softcap=*/0.0,
+        /*mp_margin=*/static_cast<int64_t>(0),
+        /*num_splits=*/static_cast<int64_t>(1),
+        none_tensor(),  // scheduler_metadata
+        none_tensor(),  // learnable_sink
+        to_ffi_tensor(output),
+        to_ffi_tensor(output_lse),
+        /*cp_world_size=*/static_cast<int64_t>(1),
+        /*cp_rank=*/static_cast<int64_t>(0),
+        none_tensor(),
+        /*max_logits=*/none_tensor(),
+        /*skip_kernel_launch=*/false);
+    return;
+  }
 
   const bool bf16_scratch_prefill = use_fp8_paged_prefill_bf16_scratch(
       gqa_ratio, batch_size, k_cache.scalar_type());

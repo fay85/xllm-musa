@@ -166,6 +166,103 @@ __global__ void dequant_fp8_paged_kv_to_bf16_kernel(
   }
 }
 
+__global__ void gather_fp8_paged_kv_contiguous_kernel(
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ seqused_k,
+    uint8_t* __restrict__ k_out,
+    uint8_t* __restrict__ v_out,
+    int64_t total_pool_blocks,
+    int64_t page_size,
+    int64_t token_elems,
+    int64_t page_elems,
+    bool vec16_aligned) {
+  const int64_t logical_block = static_cast<int64_t>(blockIdx.x);
+  const int32_t total_kv = seqused_k[0];
+  const int64_t active_blocks =
+      total_kv > 0
+          ? (static_cast<int64_t>(total_kv) + page_size - 1) / page_size
+          : 0;
+  // MP31 FP8 TME FMHA uses TileN=128 (2 blocks of page_size=64). Zero any
+  // trailing odd 64-token pad block so 0 * NaN cannot occur in P @ V.
+  const int64_t padded_blocks = ((active_blocks + 1) / 2) * 2;
+  if (logical_block >= padded_blocks) {
+    return;
+  }
+
+  const int64_t dst_base = logical_block * page_elems;
+  const int32_t phys_block =
+      logical_block < active_blocks ? page_table[logical_block] : -1;
+  const bool valid_src = logical_block < active_blocks && phys_block >= 0 &&
+                         static_cast<int64_t>(phys_block) < total_pool_blocks;
+
+  if (!valid_src) {
+    if (vec16_aligned) {
+      const int64_t vec16_count = page_elems >> 4;
+      uint4* __restrict__ k_dst16 = reinterpret_cast<uint4*>(k_out + dst_base);
+      uint4* __restrict__ v_dst16 = reinterpret_cast<uint4*>(v_out + dst_base);
+      const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+      for (int64_t i = threadIdx.x; i < vec16_count; i += blockDim.x) {
+        k_dst16[i] = zero;
+        v_dst16[i] = zero;
+      }
+    } else {
+      for (int64_t i = threadIdx.x; i < page_elems; i += blockDim.x) {
+        k_out[dst_base + i] = 0u;
+        v_out[dst_base + i] = 0u;
+      }
+    }
+    return;
+  }
+
+  const int64_t src_base = static_cast<int64_t>(phys_block) * page_elems;
+  const int64_t valid_elems =
+      logical_block + 1 == active_blocks
+          ? (static_cast<int64_t>(total_kv) - logical_block * page_size) *
+                token_elems
+          : page_elems;
+
+  if (vec16_aligned) {
+    const int64_t vec16_count = page_elems >> 4;
+    const int64_t valid_vec16 = valid_elems >> 4;
+    const uint4* __restrict__ k_src16 =
+        reinterpret_cast<const uint4*>(k_cache + src_base);
+    const uint4* __restrict__ v_src16 =
+        reinterpret_cast<const uint4*>(v_cache + src_base);
+    uint4* __restrict__ k_dst16 = reinterpret_cast<uint4*>(k_out + dst_base);
+    uint4* __restrict__ v_dst16 = reinterpret_cast<uint4*>(v_out + dst_base);
+    if (valid_vec16 == vec16_count) {
+      for (int64_t i = threadIdx.x; i < vec16_count; i += blockDim.x) {
+        k_dst16[i] = k_src16[i];
+        v_dst16[i] = v_src16[i];
+      }
+    } else {
+      const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+      for (int64_t i = threadIdx.x; i < vec16_count; i += blockDim.x) {
+        if (i < valid_vec16) {
+          k_dst16[i] = k_src16[i];
+          v_dst16[i] = v_src16[i];
+        } else {
+          k_dst16[i] = zero;
+          v_dst16[i] = zero;
+        }
+      }
+    }
+    return;
+  }
+
+  for (int64_t i = threadIdx.x; i < page_elems; i += blockDim.x) {
+    if (i < valid_elems) {
+      k_out[dst_base + i] = k_cache[src_base + i];
+      v_out[dst_base + i] = v_cache[src_base + i];
+    } else {
+      k_out[dst_base + i] = 0u;
+      v_out[dst_base + i] = 0u;
+    }
+  }
+}
+
 int64_t max_prefill_scratch_blocks() {
   static const int64_t blocks = [] {
     const char* env = std::getenv("XLLM_FP8_PREFILL_SCRATCH_BLOCKS");
@@ -417,6 +514,76 @@ dequant_fp8_paged_kv_to_bf16(const torch::Tensor& k_cache,
       vec8_aligned);
   check_musa_kernel_launch("dequant_fp8_paged_kv_to_bf16");
   return {std::move(k_bf16), std::move(v_bf16), std::move(ident_page_table)};
+}
+
+std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const torch::Tensor& page_table,
+    const torch::Tensor& seqused_k) {
+  CHECK(k_cache.defined() && v_cache.defined() && page_table.defined() &&
+        seqused_k.defined());
+  CHECK(k_cache.device().is_privateuseone());
+  CHECK_EQ(k_cache.dim(), 4);
+  CHECK_EQ(k_cache.sizes(), v_cache.sizes());
+  CHECK_EQ(k_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(page_table.dim(), 2);
+  CHECK_EQ(page_table.size(0), 1)
+      << "gather_fp8_paged_kv_contiguous supports single-sequence prefill";
+  CHECK(k_cache.is_contiguous() && v_cache.is_contiguous() &&
+        page_table.is_contiguous() && seqused_k.is_contiguous());
+
+  const XLLMDeviceGuard device_guard(k_cache.device());
+  const int64_t total_pool_blocks = k_cache.size(0);
+  const int64_t page_size = k_cache.size(1);
+  const int64_t n_kv_heads = k_cache.size(2);
+  const int64_t head_dim = k_cache.size(3);
+  const int64_t page_table_cols = page_table.size(1);
+  const int64_t scratch_blocks = std::max<int64_t>(
+      1,
+      std::min<int64_t>(
+          page_table_cols,
+          std::min<int64_t>(total_pool_blocks, max_prefill_scratch_blocks())));
+  // Round up to an even number of 64-token pages so the contiguous scratch
+  // length is always a multiple of 128 tokens for MP31 FP8 TME FMHA.
+  const int64_t scratch_blocks_even = ((scratch_blocks + 1) / 2) * 2;
+  const int64_t total_tokens = scratch_blocks_even * page_size;
+
+  const auto fp8_opts = k_cache.options().dtype(torch::kFloat8_e4m3fn);
+  torch::Tensor k_contig =
+      torch::empty({1, total_tokens, n_kv_heads, head_dim}, fp8_opts);
+  torch::Tensor v_contig =
+      torch::empty({1, total_tokens, n_kv_heads, head_dim}, fp8_opts);
+
+  const int64_t token_elems = n_kv_heads * head_dim;
+  const int64_t page_elems = page_size * token_elems;
+  const bool vec16_aligned =
+      (token_elems % 16 == 0) && (page_elems % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(k_cache.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(v_cache.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(k_contig.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(v_contig.data_ptr()) % 16 == 0);
+
+  const dim3 grid(static_cast<uint32_t>(scratch_blocks_even));
+  gather_fp8_paged_kv_contiguous_kernel<<<grid,
+                                          kDequantKvThreads,
+                                          0,
+                                          current_musa_stream(
+                                              k_cache.device())>>>(
+      reinterpret_cast<const uint8_t*>(k_cache.data_ptr<c10::Float8_e4m3fn>()),
+      reinterpret_cast<const uint8_t*>(v_cache.data_ptr<c10::Float8_e4m3fn>()),
+      page_table.data_ptr<int32_t>(),
+      seqused_k.data_ptr<int32_t>(),
+      reinterpret_cast<uint8_t*>(k_contig.data_ptr<c10::Float8_e4m3fn>()),
+      reinterpret_cast<uint8_t*>(v_contig.data_ptr<c10::Float8_e4m3fn>()),
+      total_pool_blocks,
+      page_size,
+      token_elems,
+      page_elems,
+      vec16_aligned);
+  check_musa_kernel_launch("gather_fp8_paged_kv_contiguous");
+  return {std::move(k_contig), std::move(v_contig)};
 }
 
 namespace {

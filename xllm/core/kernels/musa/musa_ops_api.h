@@ -49,6 +49,17 @@ dequant_fp8_paged_kv_to_bf16(const torch::Tensor& k_cache,
                              const torch::Tensor& page_table,
                              const torch::Tensor& seqused_k);
 
+// Gather active FP8 E4M3 paged KV blocks of a single sequence into contiguous
+// FP8 [1, padded_tokens, n_kv_heads, head_dim] scratch buffers (padded to a
+// multiple of 128 tokens for MP31 FP8 TME FMHA, with NaN-safe tail zeroing).
+// Graph-capture safe: grid size depends only on static tensor shapes while
+// live block count is read on-device from seqused_k[0].
+std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const torch::Tensor& page_table,
+    const torch::Tensor& seqused_k);
+
 // Replaces negative dst entries with indexed values from src.
 void replace_token(torch::Tensor& dst,
                    torch::Tensor& src,
