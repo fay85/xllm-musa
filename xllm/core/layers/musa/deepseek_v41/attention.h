@@ -1891,7 +1891,7 @@ class DeepseekV41Attention final {
         if (any_needs_indexer) {
           // W8N_PRE_IDX_SHARD_Q16
           if (w6b_local_idx_prep && same_cap0 && num_reqs <= 64 &&
-              per_req_q <= 16 && indexer_->has_score_aot() &&
+              per_req_q <= 16 && indexer_->has_decode_fast_indexer() &&
               tp_group != nullptr && tp_group->world_size() > 1) {
             const int64_t world = tp_group->world_size();
             const int64_t rank = tp_group->rank();
@@ -2007,7 +2007,7 @@ class DeepseekV41Attention final {
             enable_batched_indexer && all_same_cap && num_reqs <= 64 &&
             per_req_q <= 16 &&
             (indexer_ == nullptr ||
-             (indexer_->has_score_aot() && pre_index_query.defined() &&
+             (indexer_->has_decode_fast_indexer() && pre_index_query.defined() &&
               pre_head_weights.defined()));
         if (can_batch_indexer) {
           // 1) Source layers publish new compressed KV/Index rows on main_stream.

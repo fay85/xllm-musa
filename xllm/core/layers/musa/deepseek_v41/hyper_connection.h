@@ -136,6 +136,13 @@ class DeepseekV41HyperConnection final {
               packed.flatten(1), fn_, scale_, base_, dot_sinkhorn_directory_);
       return {std::move(next_pre), std::move(post), std::move(comb)};
     }
+    if (mate_prenorm_directory_.empty() && fn_bf16_.defined() &&
+        packed.scalar_type() == torch::kBFloat16) {
+      const torch::Tensor flat = packed.flatten(1);
+      const torch::Tensor raw_bf16 = torch::linear(flat, fn_bf16_);
+      return kernel::musa::v13_mhc_bf16_rms_meta(
+          flat, raw_bf16, scale_, base_, norm_eps_, iterations_, eps_);
+    }
     return kernel::musa::v13_mhc_prenorm_meta(
         packed.flatten(1), fn_, scale_, base_, mate_prenorm_directory_,
         norm_eps_, iterations_, eps_);
@@ -167,7 +174,15 @@ class DeepseekV41HyperConnection final {
     static const bool enabled = util::get_bool_env("XLLM_DSV41_DECODE_MHC_FAST_FUSE", true);
     static const int64_t w7f_pf_mhc_max_r =
         util::get_bool_env("XLLM_DSV41_PREFILL_MHC_FAST_FUSE", false) ? 1024 : 128;
-    return enabled && !mate_prenorm_directory_.empty() && rows > 0 && rows <= w7f_pf_mhc_max_r;
+    static const bool w5v_wmma_mhc =
+        util::get_bool_env("XLLM_DSV41_W5V_WMMA_MHC_META", false);
+    static const int64_t w5v_wmma_mhc_max =
+        util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32);
+    const bool has_inrepo_meta =
+        (w5v_wmma_mhc && fn_bf16_pad32_.defined() && rows <= w5v_wmma_mhc_max) ||
+        fn_bf16_.defined();
+    return enabled && (!mate_prenorm_directory_.empty() || has_inrepo_meta) &&
+           rows > 0 && rows <= w7f_pf_mhc_max_r;
   }
 
   // Wave 5F-5: Accessors for 1-kernel fused post+pre+norm+meta+Sinkhorn!
@@ -204,17 +219,30 @@ class DeepseekV41HyperConnection final {
           packed, carried_pre.contiguous());
       return {input, next_pre, post, comb};
     }
-    torch::Tensor mixes;
-    if (!mate_prenorm_directory_.empty()) {
-      // The operator is validated for multiple rows, but keep that policy
-      // separately selectable from the accepted single-token fast path.
-      static const bool small_batch_fusion =
-          util::get_bool_env("XLLM_DSV41_MHC_SMALL_BATCH_FUSION", false);
+    {
       const int64_t rows = packed.size(0);
+      static const bool w5v_wmma_mhc =
+          util::get_bool_env("XLLM_DSV41_W5V_WMMA_MHC_META", false);
+      static const int64_t w5v_wmma_mhc_splits =
+          util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_SPLITS", 64);
+      static const int64_t w5v_wmma_mhc_max =
+          util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32);
+      if (mate_prenorm_directory_.empty() && w5v_wmma_mhc &&
+          fn_bf16_pad32_.defined() && packed.scalar_type() == torch::kBFloat16 &&
+          rows >= 1 && rows <= w5v_wmma_mhc_max &&
+          (fn_bf16_pad32_.size(1) % 32) == 0) {
+        auto [next_pre, post, comb] = kernel::musa::v13_w5v_wmma_mhc_prenorm_meta(
+            packed.flatten(1), fn_bf16_pad32_, scale_, base_,
+            norm_eps_, iterations_, eps_, w5v_wmma_mhc_splits);
+        torch::Tensor input = kernel::musa::deepseek_v4_hc_pre_combine(
+            packed, carried_pre.contiguous());
+        return {input, next_pre, post, comb};
+      }
       static const bool use_bf16_mhc_prefill =
           util::get_bool_env("XLLM_DSV41_MHC_PREFILL_BF16_GEMM", false);
-      if (use_bf16_mhc_prefill && rows >= 512 && rows <= 4096 &&
-          fn_bf16_.defined()) {
+      const int64_t bf16_min_rows = mate_prenorm_directory_.empty() ? 1 : 512;
+      if (use_bf16_mhc_prefill && rows >= bf16_min_rows && rows <= 4096 &&
+          fn_bf16_.defined() && packed.scalar_type() == torch::kBFloat16) {
         const torch::Tensor flat = packed.flatten(1);
         const torch::Tensor raw_bf16 = torch::linear(flat, fn_bf16_);
         auto [next_pre, post, comb] = kernel::musa::v13_mhc_bf16_rms_meta(
@@ -225,6 +253,14 @@ class DeepseekV41HyperConnection final {
             << "V41_P7_MHC_PREFILL_BF16_ACTIVE rows=" << rows;
         return {input, next_pre, post, comb};
       }
+    }
+    torch::Tensor mixes;
+    if (!mate_prenorm_directory_.empty()) {
+      // The operator is validated for multiple rows, but keep that policy
+      // separately selectable from the accepted single-token fast path.
+      static const bool small_batch_fusion =
+          util::get_bool_env("XLLM_DSV41_MHC_SMALL_BATCH_FUSION", false);
+      const int64_t rows = packed.size(0);
       static const bool use_v13_mhc_meta =
           util::get_bool_env("XLLM_DSV41_V13_MHC_META", true);
       if (use_v13_mhc_meta && rows >= 1 && rows <= 4096) {

@@ -99,7 +99,11 @@ export XLLM_USE_FA3=1
 export XLLM_USE_FA3_DECODE=1
 
 # 3. Model & external MP31 fused kernel assets (Wave 9P W4A8 + Wave 8K Indexer + v41_assets)
-export XLLM_DSV41_DECODE_PREQUANT_DIR="${XLLM_DSV41_DECODE_PREQUANT_DIR:-/opt/xllm/v41_assets/dense_prequant_tp1}"
+# Note: XLLM_DSV41_DECODE_PREQUANT_DIR (dense_prequant_tp1) is unused under
+# XLLM_DSV41_MATE_MUBIN_ENABLE=0 and omitted from prebuilt/v41_assets/.
+if [[ -n "${XLLM_DSV41_DECODE_PREQUANT_DIR:-}" ]]; then
+  export XLLM_DSV41_DECODE_PREQUANT_DIR
+fi
 export XLLM_DSV41_DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR}"
 export XLLM_DSV41_ENGRAM_HASH_STATE="${XLLM_DSV41_ENGRAM_HASH_STATE:-/opt/xllm/v41_assets/engram_hash_state.native}"
 export XLLM_DSV41_INDEXER_AOT_DIR="${XLLM_DSV41_INDEXER_AOT_DIR:-${V41_ASSETS_DIR}/indexer_aot}"

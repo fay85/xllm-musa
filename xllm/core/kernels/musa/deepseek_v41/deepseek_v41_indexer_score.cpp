@@ -52,7 +52,6 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
   CHECK_LE(committed, keys.size(0));
   CHECK_LE(keys.size(0), std::numeric_limits<int32_t>::max());
   CHECK(ratio == 1 || ratio == 2);
-  CHECK(!aot_directory.empty());
   torch::DeviceGuard guard(query.device());
   torch::Tensor output = torch::empty({query.size(0), keys.size(0)},
                                       query.options().dtype(torch::kFloat32));
@@ -112,6 +111,7 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
                          << " so=" << mate_indexer_so;
     return output;
   }
+  CHECK(!aot_directory.empty());
   static const bool enable_batched_q6 =
       util::get_bool_env("XLLM_DSV41_BATCHED_INDEXER_SCORE", true);
   if (enable_batched_q6 && query.size(0) >= 1 && query.size(0) <= 8 &&

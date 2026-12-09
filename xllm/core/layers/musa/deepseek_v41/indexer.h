@@ -143,6 +143,22 @@ class DeepseekV41Indexer final {
 
   bool has_score_aot() const { return !score_aot_directory_.empty(); }
 
+  static bool has_prefill_mate_indexer_so() {
+    static const bool has_so = []() {
+      const char* p = std::getenv("XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO");
+      return p != nullptr && p[0] != '\0';
+    }();
+    return has_so;
+  }
+
+  bool has_decode_fast_indexer() const {
+    static const bool sqmma_dec =
+        util::get_bool_env("XLLM_DSV41_W8K_SQMMA_IDX_DECODE", false);
+    static const bool wmma_dec =
+        util::get_bool_env("XLLM_DSV41_W6F_PAGED_WMMA_INDEXER_BATCHED", false);
+    return !score_aot_directory_.empty() || sqmma_dec || wmma_dec;
+  }
+
   torch::Tensor score_batched(const torch::Tensor& query,
                               const std::vector<torch::Tensor>& keys_views,
                               const torch::Tensor& head_weights,
@@ -150,16 +166,37 @@ class DeepseekV41Indexer final {
                               int64_t committed,
                               int64_t ratio,
                               const torch::Tensor& visible_prepared = {}) const {
-    CHECK(!score_aot_directory_.empty());
-    return kernel::musa::deepseek_v41_indexer_score_batched(
-        query,
-        keys_views,
-        head_weights,
-        positions,
-        committed,
-        ratio,
-        score_aot_directory_,
-        visible_prepared);
+    if (!score_aot_directory_.empty()) {
+      return kernel::musa::deepseek_v41_indexer_score_batched(
+          query,
+          keys_views,
+          head_weights,
+          positions,
+          committed,
+          ratio,
+          score_aot_directory_,
+          visible_prepared);
+    }
+    const int64_t num_reqs = static_cast<int64_t>(keys_views.size());
+    CHECK_GE(num_reqs, 1);
+    CHECK_EQ(query.size(0) % num_reqs, 0);
+    const int64_t per_req_q = query.size(0) / num_reqs;
+    std::vector<torch::Tensor> parts;
+    parts.reserve(num_reqs);
+    for (int64_t r = 0; r < num_reqs; ++r) {
+      const torch::Tensor vis_r =
+          visible_prepared.defined()
+              ? visible_prepared.narrow(0, r * per_req_q, per_req_q)
+              : torch::Tensor{};
+      parts.emplace_back(score(query.narrow(0, r * per_req_q, per_req_q),
+                               keys_views[r],
+                               head_weights.narrow(0, r * per_req_q, per_req_q),
+                               positions.narrow(0, r * per_req_q, per_req_q),
+                               committed,
+                               ratio,
+                               vis_r));
+    }
+    return torch::cat(parts, 0);
   }
 
   torch::Tensor score(const torch::Tensor& query,
@@ -187,7 +224,10 @@ class DeepseekV41Indexer final {
     CHECK_LE(committed, keys.size(0));
     CHECK(ratio == 1 || ratio == 2);
     torch::DeviceGuard guard(query.device());
-    if (!score_aot_directory_.empty()) {
+    static const int64_t w6f_mate_min_q =
+        util::get_int_env("XLLM_DSV41_W6F_MATE_INDEXER_MIN_Q", 16);
+    if (!score_aot_directory_.empty() ||
+        (has_prefill_mate_indexer_so() && query.size(0) >= w6f_mate_min_q)) {
       return kernel::musa::deepseek_v41_indexer_score(query,
                                                       keys,
                                                       head_weights,
