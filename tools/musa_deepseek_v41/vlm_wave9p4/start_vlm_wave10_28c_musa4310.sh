@@ -19,14 +19,17 @@ PORT="${3:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 MASTER_PORT="${4:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OPS_BASE="${XLLM_DSV41_OPS_DIR:-/opt/xllm/ops/dsv41}"
 PREBUILT_BASE="${SCRIPT_DIR}/custom_kernels/prebuilt"
-CUSTOM_KERNELS_DIR="${CUSTOM_KERNELS_DIR:-${SCRIPT_DIR}/custom_kernels/prebuilt_56mp_musa4310}"
+CUSTOM_KERNELS_DIR="${CUSTOM_KERNELS_DIR:-$(if [[ -d "${OPS_BASE}/custom_kernels" ]]; then echo "${OPS_BASE}/custom_kernels"; else echo "${SCRIPT_DIR}/custom_kernels/prebuilt_56mp_musa4310"; fi)}"
 resolve_asset_dir() {
   local override="$1" primary_root="$2" local_sub="$3"
   if [[ -n "${override}" ]]; then
     echo "${override}"
   elif [[ -d "${primary_root}/${local_sub}" ]]; then
     echo "${primary_root}/${local_sub}"
+  elif [[ -d "${OPS_BASE}/${local_sub}" ]]; then
+    echo "${OPS_BASE}/${local_sub}"
   elif [[ -d "${PREBUILT_BASE}/${local_sub}" ]]; then
     echo "${PREBUILT_BASE}/${local_sub}"
   else
@@ -52,7 +55,6 @@ mkdir -p "${OUT}"
 for req_so in \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_s3.so" \
-  "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s6.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_sB4A2.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_32x256_s3.so" \
   "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so" \
@@ -118,15 +120,22 @@ export XLLM_SPEC_VERIFY_LARGE_BATCH_EAGER=0
 export XLLM_USE_FA3=1
 export XLLM_USE_FA3_DECODE=1
 
-# 3. Model & external MP31 fused kernel assets (Wave 9P W4A8 + Wave 8K Indexer)
-export XLLM_DSV41_DECODE_PREQUANT_DIR=/opt/xllm/v41_assets/dense_prequant_tp1
+# 3. Model & compiled MP31 fused kernel ops (unified under /opt/xllm/ops/dsv41)
 export XLLM_DSV41_DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR}"
-export XLLM_DSV41_ENGRAM_HASH_STATE=/opt/xllm/v41_assets/engram_hash_state.native
-export XLLM_DSV41_INDEXER_AOT_DIR=/opt/xllm/v41_assets/indexer_aot
-export XLLM_DSV41_MATE_MHC_DIR=/opt/xllm/v41_assets/mhc
-export XLLM_DSV41_MATE_SPARSE_SO=/opt/xllm/v41_assets/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so
-export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO=/opt/xllm/v41_assets/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so
-export XLLM_DSV41_TARGET_MATE_SPARSE_SO=/opt/xllm/v41_assets/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so
+if [[ -z "${XLLM_DSV41_ENGRAM_HASH_STATE:-}" && ! -f "${MODEL}/engram_hash_state.native" ]]; then
+  if declare -F xllm_ensure_engram_state >/dev/null 2>&1; then
+    xllm_ensure_engram_state "${MODEL}"
+  else
+    _engram_cache="/tmp/xllm_engram_state_$(sha256sum "${MODEL}/config.json" | awk '{print substr($1,1,16)}').native"
+    python3 "${SCRIPT_DIR}/../prepare_native_engram_state.py" --model-view "${MODEL}" --output "${_engram_cache}" --if-missing
+    export XLLM_DSV41_ENGRAM_HASH_STATE="${_engram_cache}"
+  fi
+fi
+export XLLM_DSV41_INDEXER_AOT_DIR="${XLLM_DSV41_INDEXER_AOT_DIR:-${OPS_BASE}/indexer_aot}"
+export XLLM_DSV41_MATE_MHC_DIR="${XLLM_DSV41_MATE_MHC_DIR:-${OPS_BASE}/mhc}"
+export XLLM_DSV41_MATE_SPARSE_SO="${XLLM_DSV41_MATE_SPARSE_SO:-${OPS_BASE}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so}"
+export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO="${XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO:-${OPS_BASE}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so}"
+export XLLM_DSV41_TARGET_MATE_SPARSE_SO="${XLLM_DSV41_TARGET_MATE_SPARSE_SO:-${OPS_BASE}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so}"
 export XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
 export XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO="${W4A8_W8_DIR}/w4a8_16x128_s5_lookup.so"
 export XLLM_WAVE5_W4_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"

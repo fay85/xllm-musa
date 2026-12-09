@@ -32,24 +32,23 @@ XLLM_BIN="${XLLM_BIN_DIR}/xllm"
 MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.785}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
 W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-5400}"
-DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "dense_prequant_fused" "/data/nfs_shared/jiaming.wang/dsv41_flash_opt/assets/dense_prequant_fused")"
-W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "w4a8_wave9p" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave9p")"
-W4A8_W8_DIR="$(resolve_asset_dir "${W4A8_W8_DIR:-}" "w4a8_wave8" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/w4a8_wave8")"
-IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "idx_sqmma_wave8k" "/data/nfs_shared/jiaming.wang/ag_r25_c32_goal_20261203/assets/idx_sqmma_wave8k")"
-V41_ASSETS_DIR="$(resolve_asset_dir "${V41_ASSETS_DIR:-}" "v41_assets" "/opt/xllm/v41_assets")"
+DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "dense_prequant_fused" "/opt/xllm/ops/dsv41/dense_prequant_fused")"
+W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "w4a8_wave9p" "/opt/xllm/ops/dsv41/custom_kernels/w4a8_wave9p")"
+W4A8_W8_DIR="$(resolve_asset_dir "${W4A8_W8_DIR:-}" "w4a8_wave8" "/opt/xllm/ops/dsv41/custom_kernels/w4a8_wave8")"
+IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "idx_sqmma_wave8k" "/opt/xllm/ops/dsv41/custom_kernels/idx_sqmma_wave8k")"
+DSV41_OPS_DIR="${XLLM_DSV41_OPS_DIR:-$(if [[ -d /opt/xllm/ops/dsv41 ]]; then echo /opt/xllm/ops/dsv41; else echo "${PREBUILT_DIR}/v41_assets"; fi)}"
 
 mkdir -p "${OUT}"
 
 for req_so in \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_s3.so" \
-  "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s6.so" \
   "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so" \
   "${IDX_SQMMA_DIR}/bf16_paged_mqa_n1_ws4_fast.so" \
   "${IDX_SQMMA_DIR}/bf16_paged_mqa_n2_ws4_fast.so" \
-  "${V41_ASSETS_DIR}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so" \
-  "${V41_ASSETS_DIR}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so" \
-  "${V41_ASSETS_DIR}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so"; do
+  "${DSV41_OPS_DIR}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so" \
+  "${DSV41_OPS_DIR}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so" \
+  "${DSV41_OPS_DIR}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so"; do
   if [[ ! -f "${req_so}" ]]; then
     echo "ERROR: Missing required MP31 kernel asset: ${req_so}" >&2
     exit 1
@@ -105,12 +104,20 @@ if [[ -n "${XLLM_DSV41_DECODE_PREQUANT_DIR:-}" ]]; then
   export XLLM_DSV41_DECODE_PREQUANT_DIR
 fi
 export XLLM_DSV41_DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR}"
-export XLLM_DSV41_ENGRAM_HASH_STATE="${XLLM_DSV41_ENGRAM_HASH_STATE:-/opt/xllm/v41_assets/engram_hash_state.native}"
-export XLLM_DSV41_INDEXER_AOT_DIR="${XLLM_DSV41_INDEXER_AOT_DIR:-${V41_ASSETS_DIR}/indexer_aot}"
-export XLLM_DSV41_MATE_MHC_DIR="${XLLM_DSV41_MATE_MHC_DIR:-${V41_ASSETS_DIR}/mhc}"
-export XLLM_DSV41_MATE_SPARSE_SO="${XLLM_DSV41_MATE_SPARSE_SO:-${V41_ASSETS_DIR}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so}"
-export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO="${XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO:-${V41_ASSETS_DIR}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so}"
-export XLLM_DSV41_TARGET_MATE_SPARSE_SO="${XLLM_DSV41_TARGET_MATE_SPARSE_SO:-${V41_ASSETS_DIR}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so}"
+if [[ -z "${XLLM_DSV41_ENGRAM_HASH_STATE:-}" && ! -f "${MODEL}/engram_hash_state.native" ]]; then
+  if declare -F xllm_ensure_engram_state >/dev/null 2>&1; then
+    xllm_ensure_engram_state "${MODEL}"
+  else
+    _engram_cache="/tmp/xllm_engram_state_$(sha256sum "${MODEL}/config.json" | awk '{print substr($1,1,16)}').native"
+    python3 "${SCRIPT_DIR}/../prepare_native_engram_state.py" --model-view "${MODEL}" --output "${_engram_cache}" --if-missing
+    export XLLM_DSV41_ENGRAM_HASH_STATE="${_engram_cache}"
+  fi
+fi
+export XLLM_DSV41_INDEXER_AOT_DIR="${XLLM_DSV41_INDEXER_AOT_DIR:-${DSV41_OPS_DIR}/indexer_aot}"
+export XLLM_DSV41_MATE_MHC_DIR="${XLLM_DSV41_MATE_MHC_DIR:-${DSV41_OPS_DIR}/mhc}"
+export XLLM_DSV41_MATE_SPARSE_SO="${XLLM_DSV41_MATE_SPARSE_SO:-${DSV41_OPS_DIR}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so}"
+export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO="${XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO:-${DSV41_OPS_DIR}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so}"
+export XLLM_DSV41_TARGET_MATE_SPARSE_SO="${XLLM_DSV41_TARGET_MATE_SPARSE_SO:-${DSV41_OPS_DIR}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so}"
 export XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so"
 export XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO="${W4A8_W8_DIR}/w4a8_16x128_s5_lookup.so"
 export XLLM_WAVE5_W4_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so"
@@ -124,7 +131,7 @@ export XLLM_WAVE8_W4_PF_COMPACT_16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.s
 export XLLM_WAVE8_W4_PF_COMPACT_32_SO="${W4A8_W9P_DIR}/w9p_dn_vec_32x256_s3.so"
 export XLLM_WAVE9P_GU_SWIGLU_CAP32_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so"
 export XLLM_WAVE9P_GU_SWIGLU_CAP64_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_s3.so"
-export XLLM_WAVE9P_GU_SWIGLU_CAP96_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s6.so"
+export XLLM_WAVE9P_GU_SWIGLU_CAP96_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so"
 export XLLM_WAVE9P_GU_SWIGLU_DRAFT_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so"
 export XLLM_WAVE9P_GU_SWIGLU_PF16_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_sB4A2.so"
 export XLLM_WAVE9P_GU_SWIGLU_PF32_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_32x256_s3.so"
