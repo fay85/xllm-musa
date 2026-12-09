@@ -119,6 +119,7 @@ def test_compaction_preserves_source_cache_and_final_output_slot(
     shared = SimpleNamespace(
         topk_idxs=picks,
         candidate_blocks=torch.arange(rows),
+        candidate_block_lengths=torch.arange(rows, dtype=torch.int32).view(-1, 1),
         candidates=[torch.arange(rows), None],
         key_cache=source_cache,
     )
@@ -151,6 +152,7 @@ def test_compaction_preserves_source_cache_and_final_output_slot(
         assert hidden.size(0) == min(rows, 128)
         assert pos[-1].item() == rows - 1
         assert shared.key_cache is source_cache
+        torch.testing.assert_close(shared.candidate_block_lengths.flatten(), positions[-min(rows, 128) :].int())
         assert torch.all(shared.topk_idxs[:, :, 0] == 128 + min(rows, 128) + 7)
         assert torch.all(shared.topk_idxs[:, :, 1] == -1)
         seen.append(hidden.size(0))
@@ -182,9 +184,12 @@ def test_compaction_preserves_source_cache_and_final_output_slot(
     assert metadata.dp_execution_token_counts == (1024, 1)
 
 
-@pytest.mark.parametrize("persistent,pcp", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "persistent,pcp,empty_owner",
+    [(False, False, False), (True, False, False), (False, True, False), (False, True, True)],
+)
 def test_multiple_requests_keep_each_final_row_and_aux_capture(
-    persistent: bool, pcp: bool, monkeypatch: pytest.MonkeyPatch
+    persistent: bool, pcp: bool, empty_owner: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
@@ -195,41 +200,62 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(
     metadata = SimpleNamespace(
         dsa_metadata=dsa, dp_execution_token_counts=(total,), raw_dp_execution_token_counts=(total,)
     )
-    topk = torch.full((3, 200, 1), -1, dtype=torch.int32)
+    topk = torch.full((3, 200, 2), -1, dtype=torch.int32)
     for seq, length in enumerate(lengths):
         topk[seq, :length] = 128 + length + 9
-    shared = SimpleNamespace(topk_idxs=topk, candidate_blocks=positions, candidates=[torch.arange(n) for n in lengths])
+    block_lengths = positions.int().remainder(65).view(-1, 1)
+    shared = SimpleNamespace(
+        topk_idxs=topk,
+        candidate_blocks=positions,
+        candidate_block_lengths=block_lengths,
+        candidates=[torch.arange(n) for n in lengths],
+    )
     context = ForwardContext(SimpleNamespace(_shared_runtime=lambda: shared), torch.device("cpu"), metadata, [])
     if pcp:
         from xllm.python.model_executor.prefill_cp import PrefillCpRuntime
         from xllm.python.models import swa_bounded_replay
 
-        # Simulate the peer contributing the middle request, which has no
-        # local queries on this owner.
+        # Simulate the peer contributing queries that this owner does not have.
         def restore(values: torch.Tensor) -> torch.Tensor:
-            peer = topk[1, :3] if values.ndim == 2 else positions[200:203].view(-1, 1, 1)
+            if empty_owner:
+                assert values.size(0) == 0
+                if values.ndim == 3:
+                    return positions.view(-1, 1, 1)
+                if values.size(-1) == 2:
+                    return torch.cat([topk[i, :length] for i, length in enumerate(lengths)])
+                return block_lengths
+            if values.ndim == 3:
+                peer = positions[200:203].view(-1, 1, 1)
+            else:
+                peer = topk[1, :3] if values.size(-1) == 2 else block_lengths[200:203]
             return torch.cat((values[:200], peer, values[200:]))
 
         plan = SimpleNamespace(
             context=SimpleNamespace(cp_size=2),
-            local_q_lens=(200, 0, 180),
+            local_q_lens=() if empty_owner else (200, 0, 180),
             source_q_lens=tuple(lengths),
             source_indices_host=(0, 1, 2),
             restore=restore,
         )
         context.layer_shared_cache[(type(shared), "pcp")] = SimpleNamespace(
-            topk_idxs=topk,
-            candidate_blocks=torch.cat((positions[:200], positions[203:])).view(-1, 1, 1),
+            topk_idxs=None if empty_owner else topk,
+            candidate_blocks=(
+                None if empty_owner else torch.cat((positions[:200], positions[203:])).view(-1, 1, 1)
+            ),
+            candidate_block_lengths=(
+                None if empty_owner else torch.cat((block_lengths[:200], block_lengths[203:]))
+            ),
             candidates=None,
             topk_layer=20,
-            candidate_blocks_layer=20,
+            candidate_blocks_layer=-1 if empty_owner else 20,
             candidates_layer=None,
         )
         context.layer_shared_cache[PrefillCpRuntime] = PrefillCpRuntime(plan, torch.tensor(lengths))
 
         def gather_widths(value: torch.Tensor, dim: int, size: int, group: str) -> torch.Tensor:
             assert (dim, size, group) == (0, 2, "cp")
-            return torch.cat((value, value), dim=0)
+            peer = value.new_tensor([[2, 1, 1, -1]]) if empty_owner else value
+            return torch.cat((value, peer), dim=0)
 
         monkeypatch.setattr(swa_bounded_replay.distributed, "all_gather", gather_widths, raising=False)
     capture = AuxHiddenCapture((37, 38, 39), persistent_buffer=persistent)
@@ -247,7 +273,8 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(
                 assert torch.all(shared.topk_idxs[seq, :keep] == 128 + keep + 9)
             if pcp:
                 assert shared.topk_layer == shared.candidate_blocks_layer == 20
-                torch.testing.assert_close(shared.candidate_blocks.flatten(), kept)
+            torch.testing.assert_close(shared.candidate_blocks.flatten(), kept)
+            torch.testing.assert_close(shared.candidate_block_lengths, block_lengths[kept])
             return args[0] + 1, args[4]
 
     model = SimpleNamespace(
@@ -416,6 +443,7 @@ def test_dsa_cp_replay_redistributes_source_query_metadata(
         shared = SimpleNamespace(
             topk_idxs=topk,
             candidate_blocks=blocks,
+            candidate_block_lengths=None if blocks is None else ids.remainder(65).view(-1, 1),
             candidates=None if fused_candidates else candidates,
         )
         _redistribute_dsa_cp_queries(shared, old, new, torch.device("cpu"))
@@ -430,6 +458,7 @@ def test_dsa_cp_replay_redistributes_source_query_metadata(
             offset += length
         if fused_candidates and sum(lengths):
             torch.testing.assert_close(shared.candidate_blocks.flatten(), expected)
+            torch.testing.assert_close(shared.candidate_block_lengths.flatten(), expected.remainder(65))
         elif not fused_candidates and expected.numel():
             actual = torch.cat([value for value in shared.candidates if value is not None], dim=0)
             if expected.numel():

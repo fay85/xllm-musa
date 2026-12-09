@@ -216,6 +216,7 @@ class CSA2SharedRuntime:
     # dependency (source layer 20 runs before the consumers), so it needs no
     # persistent buffer; the layer id is kept for diagnostics.
     candidate_blocks: torch.Tensor | None = None
+    candidate_block_lengths: torch.Tensor | None = None
     candidate_blocks_layer: int = -1
 
 
@@ -1080,6 +1081,14 @@ def _get_qli_v3_ops() -> tuple[Any, Any] | None:
     return _qli_v3_ops
 
 
+def _get_candidate_qli_ops() -> tuple[Any, Any] | None:
+    namespace = getattr(torch.ops, "xllm_ops", None)
+    supports = getattr(namespace, "supports_quant_lightning_indexer_v3_va", None)
+    if supports is None or not supports():
+        return None
+    return namespace.quant_lightning_indexer_v3_va, namespace.quant_sparse_lightning_indexer_metadata_va
+
+
 _qli_v3_active_logged = False
 _qli_v3_fallback_logged = False
 _qli_v3_candidate_logged = False
@@ -1101,7 +1110,7 @@ def _log_qli_v3_active() -> None:
         logger.info("DeepSeek-V4.1 QLI v3 fused indexer active")
 
 
-def _log_qli_v3_candidate_active(layer_id: int) -> None:
+def _log_qli_v3_candidate_active(layer_id: int, aclnn_version: str) -> None:
     """One-shot info when a two-level candidate layer first fuses.
 
     A positive rank-log leg distinct from ``_log_qli_v3_active`` (which fires on
@@ -1114,7 +1123,7 @@ def _log_qli_v3_candidate_active(layer_id: int) -> None:
     global _qli_v3_candidate_logged
     if not _qli_v3_candidate_logged:
         _qli_v3_candidate_logged = True
-        logger.info(f"DeepSeek-V4.1 QLI v3 candidate indexer active (layer {layer_id})")
+        logger.info(f"DeepSeek-V4.1 QLI v3 candidate indexer active (layer {layer_id}), ACLNN={aclnn_version}")
 
 
 def _log_qli_v3_fallback(reason: str) -> None:
@@ -2682,7 +2691,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         block_table: torch.Tensor,
         capacity: int,
     ) -> torch.Tensor:
-        """One fused ``quant_lightning_indexer_v2_va`` call for a decode-graph step.
+        """Run the fused quantized indexer for a decode-graph step.
 
         ``q_idx`` is the RoPE-applied index query (pre-INT8-quant). The read side
         quantizes only the query per (token, head): the key is the persistent
@@ -2694,13 +2703,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         padding survives.
 
         With a configured candidate pool (``candidate_source_layer_id >= 0``)
-        the candidate source layer runs ``candidate_mode=1`` and publishes the
-        op's third output (the ``[rows, 1, candidate_topk_blocks]`` INT32
-        block-index pool) on ``shared.candidate_blocks``; the layers that
-        consume the pool run ``candidate_mode=2`` and feed that tensor back as
-        ``candidate_topk_index``. Every other layer runs
-        ``candidate_mode=3`` with no candidate operand, byte for byte the
-        historical call.
+        source and consumer layers share the block-index pool through
+        ``shared``. The V3 consumer also uses the source's per-row candidate
+        counts to build its sparse schedule for this forward.
 
         An *eager* prefill step (any ``q_len > 1``) routes to
         :meth:`_run_indexer_qli_v3_prefill`; every other step stays on the
@@ -2729,76 +2734,22 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             raise RuntimeError("DeepSeek-V4.1 QLI v3 INT8 index plane disappeared after dispatch")
         query_int8, query_scale = _quantize_indexer_rows_int8(q_idx)
         weights = layer.indexer_weights(ctx.x).to(torch.float16)
-        # Two-level candidate pool: the config-driven mode adds the candidate
-        # operands; a non-candidate call stays identical.
-        candidate_mode = _QLI_V3_CAND_MODE_OFF
-        candidate_kwargs: dict[str, Any] = {}
-        if self.candidate_source_layer_id >= 0:
-            if layer.layer_id == self.candidate_source_layer_id:
-                candidate_mode = _QLI_V3_CAND_MODE_SOURCE
-            elif self._uses_candidates(layer.layer_id):
-                candidate_mode = _QLI_V3_CAND_MODE_CONSUMER
-                pool = shared.candidate_blocks
-                # Defensive invariant: every guard above is step-uniform, so a
-                # consumer in this forward must have been preceded by the source
-                # layer, which republishes ``candidate_blocks`` and stamps its id.
-                # If a future path ever hands a consumer a pool this forward did
-                # not (re)produce -- e.g. an ACL-graph replay that skipped the
-                # source -- the marker mismatches and the layer fails loud instead
-                # of reading the previous forward's stale pool.
-                if (
-                    pool is None
-                    or int(pool.numel()) == 0
-                    or shared.candidate_blocks_layer != self.candidate_source_layer_id
-                ):
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 reindex layer {layer.layer_id} requires the candidate "
-                        f"pool from layer {self.candidate_source_layer_id} (this forward "
-                        f"published candidate_blocks_layer={shared.candidate_blocks_layer})"
-                    )
-                candidate_kwargs["candidate_topk_index"] = pool
-            if candidate_mode != _QLI_V3_CAND_MODE_OFF:
-                candidate_kwargs["candidate_topk_blocks"] = self.candidate_topk_blocks
-                candidate_kwargs["candidate_block_size"] = self.candidate_block_size
-        sparse_indices, _, candidate_out = indexer(
-            query_int8.contiguous(),
-            key,
-            weights.contiguous(),
-            query_scale.contiguous(),
-            key_scale,
+        sparse_indices = self._call_fused_qli_indexer(
+            indexer,
+            layer.layer_id,
+            shared,
+            query_int8,
+            weights,
+            query_scale,
+            block_table,
+            state.cu_seqlens_q,
+            state.seqused_k[ratio],
+            state.cmp_residual[ratio] if ratio > 1 else None,
             topk_width,
-            _QLI_V3_QUANT_MODE,
-            # PA_BBND: the paged index plane is addressed by the block table and
-            # the per-row seq-used lengths; cu_seqlens_k must NOT be provided
-            # (``...tiling.cpp:619-631``), exactly like vllm-ascend's call.
-            block_table=block_table,
-            cu_seqlens_q=state.cu_seqlens_q,
-            cu_seqlens_k=None,
-            seqused_k=state.seqused_k[ratio],
-            cmp_residual_k=state.cmp_residual[ratio] if ratio > 1 else None,
-            metadata=state.metadata[ratio],
             max_seqlen_q=1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=_QLI_V3_MASK_MODE,
-            cmp_ratio=ratio,
-            candidate_mode=candidate_mode,
-            **candidate_kwargs,
+            max_seqlen_k=max(state.capacity // ratio, 1),
+            metadata=state.metadata[ratio],
         )
-        if candidate_mode != _QLI_V3_CAND_MODE_OFF:
-            # The candidate operands reached the op (mode 1/2), so the fused
-            # two-level pool is genuinely in effect; the non-candidate path
-            # never calls this (candidate_mode stays OFF), keeping its run
-            # byte-identical.
-            _log_qli_v3_candidate_active(layer.layer_id)
-        if candidate_mode == _QLI_V3_CAND_MODE_SOURCE:
-            # Publish the block-index pool for this forward's consumers: the op
-            # returns ``[rows, 1, candidate_topk_blocks]`` INT32 for mode 1 (an
-            # empty tensor otherwise). The tensor is a graph-internal op output
-            # (the same allocation class as ``sparse_indices``), so the Python
-            # reference on the shared runtime adds no capture-time allocation.
-            shared.candidate_blocks = candidate_out
-            shared.candidate_blocks_layer = layer.layer_id
         # Per-sequence 0-based compressed rows -> the window-row offset of the
         # eager indexer (``offset = window_size + q_len`` with q_len == 1).
         # The op is the only place that can return a row at or past the
@@ -2825,7 +2776,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         block_table: torch.Tensor,
         capacity: int,
     ) -> torch.Tensor:
-        """One fused ``quant_lightning_indexer_v2_va`` call for an eager prefill step.
+        """Run the fused quantized indexer for an eager prefill step.
 
         Reachable on a step whose query has at least one sequence with
         ``q_len > 1`` (the dispatch opens the two decode-shape gates for this
@@ -2887,84 +2838,24 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # the sequence's last query (``(p + 1) // ratio`` for ``p = ctx_len - 1``).
         committed = torch.div(ctx_lens, ratio, rounding_mode="floor").to(torch.int32)
         cmp_residual = torch.remainder(ctx_lens, ratio).to(torch.int32) if ratio > 1 else None
-        # ratio==1 has no residual semantics: pass ``None`` exactly like the
-        # indexer call below. The vendor host check no longer dereferences
-        # ``cmp_residual_k`` before its IsTensorExist guard (fixed in xllm_ops
-        # ``...metadata_va_check.h``), so ``None`` is now canonical.
-        metadata_residual = cmp_residual
-        max_q = s_max
-        metadata = metadata_op(
-            self.index_n_heads,
-            1,
-            self.index_head_dim,
-            k_width,
-            _QLI_V3_QUANT_MODE,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=None,
-            seqused_k=committed,
-            cmp_residual_k=metadata_residual,
-            batch_size=seq_count,
-            max_seqlen_q=max_q,
-            max_seqlen_k=capacity,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=_QLI_V3_MASK_MODE,
-            cmp_ratio=ratio,
-            device=str(device),
-        )
         query_int8, query_scale = _quantize_indexer_rows_int8(q_idx)
         weights = layer.indexer_weights(ctx.x).to(torch.float16)
-        # Two-level candidate pool: kept in lockstep with the decode branch of
-        # :meth:`_run_indexer_qli_v3` (same modes, same fail-loud invariant).
-        candidate_mode = _QLI_V3_CAND_MODE_OFF
-        candidate_kwargs: dict[str, Any] = {}
-        if self.candidate_source_layer_id >= 0:
-            if layer.layer_id == self.candidate_source_layer_id:
-                candidate_mode = _QLI_V3_CAND_MODE_SOURCE
-            elif self._uses_candidates(layer.layer_id):
-                candidate_mode = _QLI_V3_CAND_MODE_CONSUMER
-                pool = shared.candidate_blocks
-                if (
-                    pool is None
-                    or int(pool.numel()) == 0
-                    or shared.candidate_blocks_layer != self.candidate_source_layer_id
-                ):
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 reindex layer {layer.layer_id} requires the candidate "
-                        f"pool from layer {self.candidate_source_layer_id} (this forward "
-                        f"published candidate_blocks_layer={shared.candidate_blocks_layer})"
-                    )
-                candidate_kwargs["candidate_topk_index"] = pool
-            if candidate_mode != _QLI_V3_CAND_MODE_OFF:
-                candidate_kwargs["candidate_topk_blocks"] = self.candidate_topk_blocks
-                candidate_kwargs["candidate_block_size"] = self.candidate_block_size
-        sparse_indices, _, candidate_out = indexer(
-            query_int8.contiguous(),
-            key,
-            weights.contiguous(),
-            query_scale.contiguous(),
-            key_scale,
+        sparse_indices = self._call_fused_qli_indexer(
+            indexer,
+            layer.layer_id,
+            shared,
+            query_int8,
+            weights,
+            query_scale,
+            block_table,
+            cu_seqlens_q,
+            committed,
+            cmp_residual,
             k_width,
-            _QLI_V3_QUANT_MODE,
-            block_table=block_table,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=None,
-            seqused_k=committed,
-            cmp_residual_k=cmp_residual,
-            metadata=metadata,
-            max_seqlen_q=max_q,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=_QLI_V3_MASK_MODE,
-            cmp_ratio=ratio,
-            candidate_mode=candidate_mode,
-            **candidate_kwargs,
+            max_seqlen_q=s_max,
+            max_seqlen_k=capacity,
+            metadata_op=metadata_op,
         )
-        if candidate_mode != _QLI_V3_CAND_MODE_OFF:
-            _log_qli_v3_candidate_active(layer.layer_id)
-        if candidate_mode == _QLI_V3_CAND_MODE_SOURCE:
-            shared.candidate_blocks = candidate_out
-            shared.candidate_blocks_layer = layer.layer_id
         # Packed per-token picks -> the eager rectangular hand-off. Each
         # sequence's slice is filtered/sorted/rebased with that sequence's own
         # window offset (``window_size + q_len``), exactly the eager
@@ -2995,6 +2886,109 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared.topk_idxs = topk
         shared.topk_layer = layer.layer_id
         return topk
+
+    def _call_fused_qli_indexer(
+        self,
+        indexer: Any,
+        layer_id: int,
+        shared: CSA2SharedRuntime,
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        query_scale: torch.Tensor,
+        block_table: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        seqused_k: torch.Tensor,
+        cmp_residual_k: torch.Tensor | None,
+        topk: int,
+        *,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        metadata: torch.Tensor | None = None,
+        metadata_op: Any = None,
+    ) -> torch.Tensor:
+        candidate_mode = _QLI_V3_CAND_MODE_OFF
+        if self.candidate_source_layer_id >= 0 and layer_id == self.candidate_source_layer_id:
+            candidate_mode = _QLI_V3_CAND_MODE_SOURCE
+        elif self._uses_candidates(layer_id):
+            candidate_mode = _QLI_V3_CAND_MODE_CONSUMER
+
+        candidate_ops = _get_candidate_qli_ops() if candidate_mode != _QLI_V3_CAND_MODE_OFF else None
+        candidate_kwargs: dict[str, Any] = {}
+        if candidate_mode != _QLI_V3_CAND_MODE_OFF:
+            candidate_kwargs.update(
+                candidate_topk_blocks=self.candidate_topk_blocks,
+                candidate_block_size=self.candidate_block_size,
+            )
+        if candidate_mode == _QLI_V3_CAND_MODE_CONSUMER:
+            pool = shared.candidate_blocks
+            if pool is None or pool.numel() == 0 or shared.candidate_blocks_layer != self.candidate_source_layer_id:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 reindex layer {layer_id} requires the candidate "
+                    f"pool from layer {self.candidate_source_layer_id} (this forward "
+                    f"published candidate_blocks_layer={shared.candidate_blocks_layer})"
+                )
+            candidate_kwargs["candidate_topk_index"] = pool
+
+        descriptors = dict(
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            max_seqlen_q=max_seqlen_q,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=_QLI_V3_MASK_MODE,
+            cmp_ratio=int(shared.compress_ratio),
+        )
+        metadata_args = (self.index_n_heads, _QLI_V3_KEY_NUM_HEADS, self.index_head_dim, topk, _QLI_V3_QUANT_MODE)
+        metadata_kwargs = dict(
+            **descriptors,
+            batch_size=seqused_k.numel(),
+            max_seqlen_k=max_seqlen_k,
+        )
+        if candidate_ops is not None and candidate_mode == _QLI_V3_CAND_MODE_CONSUMER:
+            lengths = shared.candidate_block_lengths
+            if lengths is None:
+                raise RuntimeError(f"DeepSeek-V4.1 reindex layer {layer_id} requires valid candidate block lengths")
+            if lengths.size(0) != query.size(0):
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 reindex layer {layer_id} has {lengths.size(0)} candidate block lengths "
+                    f"for {query.size(0)} query rows"
+                )
+            candidate_kwargs["candidate_block_length"] = lengths
+            # The sparse metadata host check dereferences cmp_residual_k even
+            # with cmp_ratio=1. Pass one zero per sequence for that case.
+            if cmp_residual_k is None:
+                metadata_kwargs["cmp_residual_k"] = torch.zeros_like(seqused_k)
+            # Keep this dependency on the source op in the captured graph.
+            metadata = candidate_ops[1](lengths, *metadata_args, **metadata_kwargs)
+        elif metadata is None:
+            metadata = metadata_op(*metadata_args, cu_seqlens_k=None, device=str(query.device), **metadata_kwargs)
+
+        if candidate_ops is not None:
+            indexer = candidate_ops[0]
+        # PA_BBND uses seqused_k and block_table for key addressing.
+        outputs = indexer(
+            query.contiguous(),
+            shared.index_cache,
+            weights.contiguous(),
+            query_scale.contiguous(),
+            shared.index_scale,
+            topk,
+            _QLI_V3_QUANT_MODE,
+            block_table=block_table,
+            cu_seqlens_k=None,
+            metadata=metadata,
+            candidate_mode=candidate_mode,
+            **descriptors,
+            **candidate_kwargs,
+        )
+        if candidate_mode != _QLI_V3_CAND_MODE_OFF:
+            _log_qli_v3_candidate_active(layer_id, "V3" if candidate_ops is not None else "V2")
+        if candidate_mode == _QLI_V3_CAND_MODE_SOURCE:
+            shared.candidate_blocks = outputs[2]
+            shared.candidate_block_lengths = outputs[3] if candidate_ops is not None else None
+            shared.candidate_blocks_layer = layer_id
+        return outputs[0]
 
     def _uses_candidates(self, layer_id: int) -> bool:
         return 0 <= self.candidate_source_layer_id < layer_id

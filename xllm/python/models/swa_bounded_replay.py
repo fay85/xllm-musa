@@ -92,11 +92,20 @@ def _redistribute_dsa_cp_queries(shared: Any, source: DsaCpContext, target: DsaC
     # Empty query owners may not have published a candidate plane. Every TP
     # peer agrees on plane presence before selecting the same collectives.
     planes = torch.tensor(
-        [[shared.topk_idxs is not None, shared.candidate_blocks is not None, shared.candidates is not None]],
+        [
+            [
+                shared.topk_idxs is not None,
+                shared.candidate_blocks is not None,
+                shared.candidate_block_lengths is not None,
+                shared.candidates is not None,
+            ]
+        ],
         dtype=torch.int32,
         device=device,
     )
-    has_topk, has_blocks, has_candidates = distributed.tp_all_gather(planes, 0, source.world_size).any(0).cpu().tolist()
+    has_topk, has_blocks, has_block_lengths, has_candidates = (
+        distributed.tp_all_gather(planes, 0, source.world_size).any(0).cpu().tolist()
+    )
     local_rows = sum(source.local_q_lens)
     if has_topk:
         width = 0 if shared.topk_idxs is None else shared.topk_idxs.size(-1)
@@ -124,6 +133,11 @@ def _redistribute_dsa_cp_queries(shared: Any, source: DsaCpContext, target: DsaC
             blocks = torch.empty((local_rows, 1, 0), dtype=torch.int32, device=device)
         shared.candidate_blocks = source.redistribute_suffix(blocks, target, fill_value=-1)
         shared.candidate_blocks_layer = SWA_BOUNDED_FIRST_CONSUMER - 1
+    if has_block_lengths:
+        lengths = shared.candidate_block_lengths
+        if lengths is None:
+            lengths = torch.zeros((local_rows, 1), dtype=torch.int32, device=device)
+        shared.candidate_block_lengths = source.redistribute_suffix(lengths, target)
     if has_candidates:
         candidates = shared.candidates
         width = max((p.size(-1) for p in candidates if p is not None), default=0) if candidates else 0
@@ -196,13 +210,14 @@ def run_swa_bounded_consumers(
                 [
                     -1 if shared.topk_idxs is None else shared.topk_idxs.size(-1),
                     -1 if shared.candidate_blocks is None else shared.candidate_blocks.size(-1),
+                    -1 if shared.candidate_block_lengths is None else shared.candidate_block_lengths.size(-1),
                     -1 if candidates is None else max((p.size(-1) for p in candidates if p is not None), default=0),
                 ]
             ],
             dtype=torch.int64,
             device=hidden.device,
         )
-        topk_width, blocks_width, candidates_width = (
+        topk_width, blocks_width, block_lengths_width, candidates_width = (
             distributed.all_gather(local_widths, 0, plan.context.cp_size, "cp").amax(0).cpu().tolist()
         )
 
@@ -247,6 +262,14 @@ def run_swa_bounded_consumers(
             else:
                 blocks = torch.nn.functional.pad(blocks, (0, blocks_width - blocks.size(-1)), value=-1)
             shared.candidate_blocks = plan.restore(blocks)
+            shared.candidate_blocks_layer = SWA_BOUNDED_FIRST_CONSUMER - 1
+        if block_lengths_width >= 0:
+            lengths = shared.candidate_block_lengths
+            if lengths is None:
+                lengths = torch.zeros(
+                    (sum(plan.local_q_lens), block_lengths_width), dtype=torch.int32, device=hidden.device
+                )
+            shared.candidate_block_lengths = plan.restore(lengths)
         if candidates_width >= 0:
             packed = hidden.new_zeros((sum(plan.local_q_lens), candidates_width), dtype=torch.bool)
             offset = 0
@@ -261,6 +284,7 @@ def run_swa_bounded_consumers(
             "topk_idxs",
             "topk_layer",
             "candidate_blocks",
+            "candidate_block_lengths",
             "candidate_blocks_layer",
             "candidates",
             "candidates_layer",
@@ -282,6 +306,8 @@ def run_swa_bounded_consumers(
         shared.topk_idxs = compact
     if cp_runtime is None and shared.candidate_blocks is not None:
         shared.candidate_blocks = shared.candidate_blocks.index_select(0, rows)
+    if cp_runtime is None and shared.candidate_block_lengths is not None:
+        shared.candidate_block_lengths = shared.candidate_block_lengths.index_select(0, rows)
     if cp_runtime is None and shared.candidates is not None:
         shared.candidates = [
             None if picks is None else picks[drop:].contiguous() for picks, drop in zip(shared.candidates, drops)

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -869,6 +870,71 @@ def _quant_lightning_indexer_v2_va_fake(
     return indices, values, candidate_out
 
 
+def _quant_lightning_indexer_v3_va_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    query_dequant_scale: torch.Tensor,
+    key_dequant_scale: torch.Tensor,
+    topk: int,
+    quant_mode: int,
+    candidate_topk_index: torch.Tensor | None = None,
+    candidate_block_length: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    cmp_residual_k: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    output_idx_offset: torch.Tensor | None = None,
+    metadata: torch.Tensor | None = None,
+    max_seqlen_q: int = -1,
+    layout_q: str = "TND",
+    layout_k: str = "PA_BBND",
+    mask_mode: int = 3,
+    cmp_ratio: int = 1,
+    candidate_mode: int = 3,
+    candidate_topk_blocks: int = 2048,
+    candidate_block_size: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del candidate_block_length
+    indices, values, candidates = _quant_lightning_indexer_v2_va_fake(
+        query,
+        key,
+        weights,
+        query_dequant_scale,
+        key_dequant_scale,
+        topk,
+        quant_mode,
+        candidate_topk_index=candidate_topk_index,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
+        block_table=block_table,
+        output_idx_offset=output_idx_offset,
+        metadata=metadata,
+        max_seqlen_q=max_seqlen_q,
+        layout_q=layout_q,
+        layout_k=layout_k,
+        mask_mode=mask_mode,
+        cmp_ratio=cmp_ratio,
+        candidate_mode=candidate_mode,
+        candidate_topk_blocks=candidate_topk_blocks,
+        candidate_block_size=candidate_block_size,
+    )
+    rows = query.size(0) * query.size(1) if layout_q == "BSND" else query.size(0)
+    shape = (rows, indices.size(-2)) if candidate_mode == 1 else (0,)
+    return indices, values, candidates, query.new_empty(shape, dtype=torch.int32)
+
+
+def _quant_sparse_lightning_indexer_metadata_va_fake(
+    candidate_block_length: torch.Tensor, *args: Any, **kwargs: Any
+) -> torch.Tensor:
+    return candidate_block_length.new_empty((_DSA_METADATA_BUFFER_ELEMENTS,), dtype=torch.int32)
+
+
 def _quant_lightning_indexer_v2_metadata_va_fake(
     num_heads_q: int,
     num_heads_k: int,
@@ -1651,6 +1717,14 @@ register_fake(
 register_fake(
     "xllm_ops::quant_lightning_indexer_v2_va",
     _quant_lightning_indexer_v2_va_fake,
+)
+register_fake(
+    "xllm_ops::quant_lightning_indexer_v3_va",
+    _quant_lightning_indexer_v3_va_fake,
+)
+register_fake(
+    "xllm_ops::quant_sparse_lightning_indexer_metadata_va",
+    _quant_sparse_lightning_indexer_metadata_va_fake,
 )
 register_fake(
     "xllm_ops::quant_lightning_indexer_v2_metadata_va",

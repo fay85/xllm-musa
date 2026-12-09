@@ -20,7 +20,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "xllm_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 // QuantLightningIndexerV2Va, DeepSeek-V4.1 "_va" variant: the fused candidate
 // entry of the two-level top-k index pool, dispatched to the ACLNN entry point
@@ -49,12 +49,13 @@ construct_quant_lightning_indexer_v2_va_output(const torch::Tensor& query,
   for (size_t i = 0; i < query.sizes().size(); i++) {
     CHECK(query.size(i) > 0)
         << "All values within query's shape should be greater "
-           "than 0, but shape[" << i << "] is " << query.size(i);
+           "than 0, but shape["
+        << i << "] is " << query.size(i);
   }
   for (size_t i = 0; i < key.sizes().size(); i++) {
-    CHECK(key.size(i) > 0)
-        << "All values within key's shape should be greater "
-           "than 0, but shape[" << i << "] is " << key.size(i);
+    CHECK(key.size(i) > 0) << "All values within key's shape should be greater "
+                              "than 0, but shape["
+                           << i << "] is " << key.size(i);
   }
   CHECK(sparse_count > 0)
       << "sparse count should be greater than 0, but now is " << sparse_count;
@@ -80,10 +81,8 @@ construct_quant_lightning_indexer_v2_va_output(const torch::Tensor& query,
                                                   sparse_values_out);
 }
 
-}  // namespace
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-quant_lightning_indexer_v2_va(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+run_quant_lightning_indexer_va(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& weights,
@@ -92,6 +91,7 @@ quant_lightning_indexer_v2_va(
     int64_t topk,
     int64_t quant_mode,
     const std::optional<torch::Tensor>& candidate_topk_index,
+    const std::optional<torch::Tensor>& candidate_block_length,
     const std::optional<torch::Tensor>& cu_seqlens_q,
     const std::optional<torch::Tensor>& cu_seqlens_k,
     const std::optional<torch::Tensor>& seqused_q,
@@ -107,7 +107,8 @@ quant_lightning_indexer_v2_va(
     int64_t cmp_ratio,
     int64_t candidate_mode,
     int64_t candidate_topk_blocks,
-    int64_t candidate_block_size) {
+    int64_t candidate_block_size,
+    bool use_v3) {
   CHECK(query.numel() > 0) << "Tensor query is empty.";
   CHECK(key.numel() > 0) << "Tensor key is empty.";
   // TODO(xllm_ops): the ACLNN interface requires quant_mode but the current
@@ -122,8 +123,7 @@ quant_lightning_indexer_v2_va(
         query_dequant_scale.scalar_type() == torch::kHalf &&
         key_dequant_scale.scalar_type() == torch::kHalf)
       << "QLI V2 weights/scales must be FP16";
-  CHECK(candidate_mode >= 1 && candidate_mode <= 3)
-      << "Invalid candidate_mode";
+  CHECK(candidate_mode >= 1 && candidate_mode <= 3) << "Invalid candidate_mode";
   CHECK(candidate_mode != 2 || candidate_topk_index.has_value())
       << "Consumer requires candidate blocks";
 
@@ -178,9 +178,27 @@ quant_lightning_indexer_v2_va(
         torch::zeros({0}, query.options().dtype(torch::kInt));
   }
 
+  std::optional<torch::Tensor> candidate_block_length_out;
+  torch::Tensor candidate_lengths;
+  if (use_v3) {
+    if (candidate_mode == 1) {
+      const int64_t query_rows =
+          query_layout_str == "BSND"
+              ? query.size(kQliDim0) * query.size(kQliDim1)
+              : query.size(kQliDim0);
+      const int64_t key_heads = candidate_topk_index_out.size(-2);
+      candidate_lengths = torch::zeros({query_rows, key_heads},
+                                       query.options().dtype(torch::kInt));
+      candidate_block_length_out = candidate_lengths;
+    } else {
+      candidate_lengths = torch::empty({0}, query.options().dtype(torch::kInt));
+    }
+  }
   if (query.device().is_meta()) {
-    return std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>(
-        sparse_indices_out, sparse_values_out, candidate_topk_index_out);
+    return {sparse_indices_out,
+            sparse_values_out,
+            candidate_topk_index_out,
+            candidate_lengths};
   }
 
   // Interface contract: the aclnn entry point declares its layout arguments
@@ -195,40 +213,217 @@ quant_lightning_indexer_v2_va(
   const int64_t key_stride0 = key.stride(0);
   const int64_t key_dequant_scale_stride0 = key_dequant_scale.stride(0);
 
-  EXEC_NPU_CMD(aclnnQuantLightningIndexerV2Va,
-               query,
-               key,
-               weights,
-               query_dequant_scale,
-               key_dequant_scale,
-               cu_seqlens_q,
-               cu_seqlens_k,
-               seqused_q,
-               seqused_k,
-               cmp_residual_k,
-               block_table,
-               output_idx_offset,
-               metadata,
-               candidate_topk_index,
-               topk,
-               quant_mode,
-               max_seqlen_q,
-               query_layout_ptr,
-               key_layout_ptr,
-               mask_mode,
-               cmp_ratio,
-               return_value_attr,
-               candidate_mode,
-               candidate_topk_blocks,
-               candidate_block_size,
-               key_stride0,
-               key_dequant_scale_stride0,
-               sparse_indices_out,
-               sparse_values_out,
-               candidate_topk_index_out);
+  if (use_v3) {
+    const std::optional<torch::Tensor> causal_seqlens_kv_global;
+    const bool enable_dcp = false;
+    const int64_t cp_world = 1;
+    const int64_t cp_rank = 0;
+    const int64_t cp_kv_cache_interleave_size = 1;
+    EXEC_NPU_CMD(aclnnQuantLightningIndexerV3Va,
+                 query,
+                 key,
+                 weights,
+                 query_dequant_scale,
+                 key_dequant_scale,
+                 cu_seqlens_q,
+                 cu_seqlens_k,
+                 seqused_q,
+                 seqused_k,
+                 cmp_residual_k,
+                 block_table,
+                 output_idx_offset,
+                 metadata,
+                 candidate_topk_index,
+                 candidate_block_length,
+                 causal_seqlens_kv_global,
+                 topk,
+                 quant_mode,
+                 max_seqlen_q,
+                 query_layout_ptr,
+                 key_layout_ptr,
+                 mask_mode,
+                 cmp_ratio,
+                 return_value_attr,
+                 candidate_mode,
+                 candidate_topk_blocks,
+                 candidate_block_size,
+                 key_stride0,
+                 key_dequant_scale_stride0,
+                 enable_dcp,
+                 cp_world,
+                 cp_rank,
+                 cp_kv_cache_interleave_size,
+                 sparse_indices_out,
+                 sparse_values_out,
+                 candidate_topk_index_out,
+                 candidate_block_length_out);
+  } else {
+    EXEC_NPU_CMD(aclnnQuantLightningIndexerV2Va,
+                 query,
+                 key,
+                 weights,
+                 query_dequant_scale,
+                 key_dequant_scale,
+                 cu_seqlens_q,
+                 cu_seqlens_k,
+                 seqused_q,
+                 seqused_k,
+                 cmp_residual_k,
+                 block_table,
+                 output_idx_offset,
+                 metadata,
+                 candidate_topk_index,
+                 topk,
+                 quant_mode,
+                 max_seqlen_q,
+                 query_layout_ptr,
+                 key_layout_ptr,
+                 mask_mode,
+                 cmp_ratio,
+                 return_value_attr,
+                 candidate_mode,
+                 candidate_topk_blocks,
+                 candidate_block_size,
+                 key_stride0,
+                 key_dequant_scale_stride0,
+                 sparse_indices_out,
+                 sparse_values_out,
+                 candidate_topk_index_out);
+  }
 
-  return std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>(
-      sparse_indices_out, sparse_values_out, candidate_topk_index_out);
+  return {sparse_indices_out,
+          sparse_values_out,
+          candidate_topk_index_out,
+          candidate_lengths};
+}
+
+}  // namespace
+
+bool supports_quant_lightning_indexer_v3_va() {
+  using aclnn::detail::get_op_api_func_addr;
+  static const bool supported =
+      get_op_api_func_addr("aclnnQuantLightningIndexerV3VaGetWorkspaceSize") &&
+      get_op_api_func_addr("aclnnQuantLightningIndexerV3Va") &&
+      get_op_api_func_addr(
+          "aclnnQuantSparseLightningIndexerMetadataVaGetWorkspaceSize") &&
+      get_op_api_func_addr("aclnnQuantSparseLightningIndexerMetadataVa");
+  return supported;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+quant_lightning_indexer_v2_va(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& weights,
+    const torch::Tensor& query_dequant_scale,
+    const torch::Tensor& key_dequant_scale,
+    int64_t topk,
+    int64_t quant_mode,
+    const std::optional<torch::Tensor>& candidate_topk_index,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_k,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_k,
+    const std::optional<torch::Tensor>& cmp_residual_k,
+    const std::optional<torch::Tensor>& block_table,
+    const std::optional<torch::Tensor>& output_idx_offset,
+    const std::optional<torch::Tensor>& metadata,
+    int64_t max_seqlen_q,
+    c10::string_view layout_q,
+    c10::string_view layout_k,
+    int64_t mask_mode,
+    int64_t cmp_ratio,
+    int64_t candidate_mode,
+    int64_t candidate_topk_blocks,
+    int64_t candidate_block_size) {
+  auto [indices, values, candidates, candidate_lengths] =
+      run_quant_lightning_indexer_va(query,
+                                     key,
+                                     weights,
+                                     query_dequant_scale,
+                                     key_dequant_scale,
+                                     topk,
+                                     quant_mode,
+                                     candidate_topk_index,
+                                     /*candidate_block_length=*/std::nullopt,
+                                     cu_seqlens_q,
+                                     cu_seqlens_k,
+                                     seqused_q,
+                                     seqused_k,
+                                     cmp_residual_k,
+                                     block_table,
+                                     output_idx_offset,
+                                     metadata,
+                                     max_seqlen_q,
+                                     layout_q,
+                                     layout_k,
+                                     mask_mode,
+                                     cmp_ratio,
+                                     candidate_mode,
+                                     candidate_topk_blocks,
+                                     candidate_block_size,
+                                     /*use_v3=*/false);
+  return {indices, values, candidates};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+quant_lightning_indexer_v3_va(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& weights,
+    const torch::Tensor& query_dequant_scale,
+    const torch::Tensor& key_dequant_scale,
+    int64_t topk,
+    int64_t quant_mode,
+    const std::optional<torch::Tensor>& candidate_topk_index,
+    const std::optional<torch::Tensor>& candidate_block_length,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& cu_seqlens_k,
+    const std::optional<torch::Tensor>& seqused_q,
+    const std::optional<torch::Tensor>& seqused_k,
+    const std::optional<torch::Tensor>& cmp_residual_k,
+    const std::optional<torch::Tensor>& block_table,
+    const std::optional<torch::Tensor>& output_idx_offset,
+    const std::optional<torch::Tensor>& metadata,
+    int64_t max_seqlen_q,
+    c10::string_view layout_q,
+    c10::string_view layout_k,
+    int64_t mask_mode,
+    int64_t cmp_ratio,
+    int64_t candidate_mode,
+    int64_t candidate_topk_blocks,
+    int64_t candidate_block_size) {
+  CHECK_EQ(candidate_mode == 2, candidate_block_length.has_value())
+      << "V3 candidate block lengths must be supplied in consumer mode only";
+  CHECK(!candidate_block_length.has_value() ||
+        candidate_block_length->numel() > 0)
+      << "V3 candidate block lengths must cover every query row";
+  return run_quant_lightning_indexer_va(query,
+                                        key,
+                                        weights,
+                                        query_dequant_scale,
+                                        key_dequant_scale,
+                                        topk,
+                                        quant_mode,
+                                        candidate_topk_index,
+                                        candidate_block_length,
+                                        cu_seqlens_q,
+                                        cu_seqlens_k,
+                                        seqused_q,
+                                        seqused_k,
+                                        cmp_residual_k,
+                                        block_table,
+                                        output_idx_offset,
+                                        metadata,
+                                        max_seqlen_q,
+                                        layout_q,
+                                        layout_k,
+                                        mask_mode,
+                                        cmp_ratio,
+                                        candidate_mode,
+                                        candidate_topk_blocks,
+                                        candidate_block_size,
+                                        /*use_v3=*/true);
 }
 
 }  // namespace xllm::kernel::npu

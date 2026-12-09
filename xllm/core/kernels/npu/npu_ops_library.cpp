@@ -1056,6 +1056,28 @@ TORCH_LIBRARY(xllm_ops, m) {
       "candidate_mode=3, int candidate_topk_blocks=2048, int "
       "candidate_block_size=8) -> (Tensor, Tensor, Tensor)");
   m.def(
+      "quant_lightning_indexer_v3_va(Tensor query, Tensor key, Tensor "
+      "weights, Tensor query_dequant_scale, Tensor key_dequant_scale, int "
+      "topk, int quant_mode, *, Tensor? candidate_topk_index=None, Tensor? "
+      "candidate_block_length=None, Tensor? cu_seqlens_q=None, Tensor? "
+      "cu_seqlens_k=None, Tensor? seqused_q=None, Tensor? seqused_k=None, "
+      "Tensor? cmp_residual_k=None, Tensor? "
+      "block_table=None, Tensor? output_idx_offset=None, Tensor? "
+      "metadata=None, int max_seqlen_q=-1, str layout_q='TND', str "
+      "layout_k='PA_BBND', int mask_mode=3, int cmp_ratio=1, int "
+      "candidate_mode=3, int candidate_topk_blocks=2048, int "
+      "candidate_block_size=8) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def("supports_quant_lightning_indexer_v3_va() -> bool");
+  m.def(
+      "quant_sparse_lightning_indexer_metadata_va(Tensor "
+      "candidate_block_length, "
+      "int num_heads_q, int num_heads_k, int head_dim, int topk, int "
+      "quant_mode, "
+      "*, Tensor? cu_seqlens_q=None, Tensor? seqused_k=None, "
+      "Tensor? cmp_residual_k=None, int batch_size=0, int max_seqlen_q=0, "
+      "int max_seqlen_k=0, str layout_q='TND', str layout_k='PA_BBND', "
+      "int mask_mode=3, int cmp_ratio=1) -> Tensor");
+  m.def(
       "lightning_indexer(Tensor query, Tensor key, Tensor weights, "
       "Tensor? query_seq_lengths, Tensor? key_seq_lengths, Tensor? "
       "block_table, str layout_query, str layout_key, int selected_count, int "
@@ -1305,6 +1327,11 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("rms_norm_cast_va", TORCH_FN(xllm::kernel::npu::rms_norm_cast_va));
   m.impl("quant_lightning_indexer_v2_va",
          TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_v2_va));
+  m.impl("quant_lightning_indexer_v3_va",
+         TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_v3_va));
+  m.impl(
+      "quant_sparse_lightning_indexer_metadata_va",
+      TORCH_FN(xllm::kernel::npu::quant_sparse_lightning_indexer_metadata_va));
   m.impl("compressor", TORCH_FN(xllm::kernel::npu::compressor));
   m.impl(/*name=*/"sparse_flash_mla_swa_metadata",
          TORCH_FN(xllm::kernel::npu::sparse_flash_mla_swa_metadata));
@@ -1328,6 +1355,8 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
 // runs only on the eager prefill path, so it needs no fake/meta registration;
 // decode graph capture is phase-disjoint.
 TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
+  m.impl("supports_quant_lightning_indexer_v3_va",
+         TORCH_FN(xllm::kernel::npu::supports_quant_lightning_indexer_v3_va));
   m.impl(/*name=*/"supports_sparse_flash_mla_swa",
          TORCH_FN(xllm::kernel::npu::supports_sparse_flash_mla_swa));
   m.impl("dsa_kv_offloading_selection_capacity",

@@ -13,12 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <glog/logging.h>
 #include <torch/library.h>
 
 #include <string>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "xllm_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 // QuantLightningIndexerV2 metadata factory, DeepSeek-V4.1 "_va" variant:
 // builds the 1024 x int32 per-core schedule buffer consumed by
@@ -110,6 +111,62 @@ at::Tensor quant_lightning_indexer_v2_metadata_va(
                cmp_ratio,
                output);
 
+  return output;
+}
+
+torch::Tensor quant_sparse_lightning_indexer_metadata_va(
+    const torch::Tensor& candidate_block_length,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t topk,
+    int64_t quant_mode,
+    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const std::optional<torch::Tensor>& seqused_k,
+    const std::optional<torch::Tensor>& cmp_residual_k,
+    int64_t batch_size,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_k,
+    c10::string_view layout_q,
+    c10::string_view layout_k,
+    int64_t mask_mode,
+    int64_t cmp_ratio) {
+  CHECK(cmp_residual_k.has_value())
+      << "V3 sparse metadata requires cmp_residual_k (zeros for cmp_ratio=1)";
+  const c10::OptionalDeviceGuard device_guard(candidate_block_length.device());
+  torch::Tensor output =
+      torch::zeros({kDsaMetadataBufferElements},
+                   candidate_block_length.options().dtype(torch::kInt));
+  if (output.device().is_meta()) {
+    return output;
+  }
+
+  const std::optional<torch::Tensor> cu_seqlens_k;
+  const std::optional<torch::Tensor> seqused_q;
+  std::string layout_q_str(layout_q);
+  std::string layout_k_str(layout_k);
+  char* layout_q_ptr = layout_q_str.data();
+  char* layout_k_ptr = layout_k_str.data();
+  EXEC_NPU_CMD(aclnnQuantSparseLightningIndexerMetadataVa,
+               cu_seqlens_q,
+               cu_seqlens_k,
+               seqused_q,
+               seqused_k,
+               cmp_residual_k,
+               candidate_block_length,
+               num_heads_q,
+               num_heads_k,
+               head_dim,
+               topk,
+               quant_mode,
+               batch_size,
+               max_seqlen_q,
+               max_seqlen_k,
+               layout_q_ptr,
+               layout_k_ptr,
+               mask_mode,
+               cmp_ratio,
+               output);
   return output;
 }
 

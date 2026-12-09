@@ -1157,6 +1157,51 @@ class _PerSeqPicksRecorder(_QliRecorder):
         return picks, torch.empty(0, dtype=torch.bfloat16), candidate_out
 
 
+@pytest.mark.parametrize("prefill", [False, True], ids=["decode", "prefill"])
+def test_candidate_qli_v3_builds_sparse_metadata_from_source_lengths(
+    monkeypatch: pytest.MonkeyPatch, prefill: bool
+) -> None:
+    legacy = _stub_qli(monkeypatch)
+    v3 = _QliRecorder()
+    metadata = torch.ones(csa2._QLI_V3_METADATA_SIZE, dtype=torch.int32)
+    sparse_calls: list[tuple[torch.Tensor, dict[str, Any]]] = []
+    q_lens = [2, 3] if prefill else [1] * _ROWS
+    lengths = torch.arange(sum(q_lens), dtype=torch.int32).unsqueeze(-1)
+
+    def indexer(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        indices, values, candidates = v3.indexer(*args, **kwargs)
+        return indices, values, candidates, lengths
+
+    def sparse_metadata(counts: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        sparse_calls.append((counts, kwargs))
+        return metadata
+
+    monkeypatch.setattr(csa2, "_get_candidate_qli_ops", lambda: (indexer, sparse_metadata))
+    shared = _make_shared(1)
+    if prefill:
+        backend = _make_prefill_backend(candidate_source_layer_id=1)
+        dsa = SimpleNamespace(seq_lens=torch.tensor([129, 255], dtype=torch.int32), is_acl_graph=False)
+        for layer_id in (1, 2):
+            _drive_prefill(backend, _StubIndexerLayer(layer_id, 1), dsa, shared, q_lens)
+    else:
+        backend = _candidate_plan_backend()
+        dsa = _make_dsa()
+        for layer_id in (1, 2):
+            _drive(backend, _StubIndexerLayer(layer_id, 1), dsa, shared)
+
+    assert not legacy.indexer_calls
+    assert [call["candidate_mode"] for call in v3.indexer_calls] == [1, 2]
+    assert shared.candidate_block_lengths is lengths
+    ((counts, sparse_kwargs),) = sparse_calls
+    assert counts is lengths
+    assert torch.equal(sparse_kwargs["cmp_residual_k"], torch.zeros_like(dsa.seq_lens))
+    consumer = v3.indexer_calls[1]
+    assert consumer["candidate_topk_index"] is shared.candidate_blocks
+    assert consumer["candidate_block_length"] is lengths
+    assert consumer["metadata"] is metadata
+    assert consumer["cmp_residual_k"] is None
+
+
 def test_qli_v3_prefill_op_missing_restores_eager_indexer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
