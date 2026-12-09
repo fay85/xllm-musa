@@ -4169,10 +4169,18 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK_GT(dim, 0);
     CHECK_EQ(dim % 2, 0);
     CHECK_GT(args_.max_position_embeddings(), 0);
+    const int64_t rope_cap =
+        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 131072);
+    const int64_t max_pos =
+        (rope_cap > 0)
+            ? std::min<int64_t>(args_.max_position_embeddings(), rope_cap)
+            : args_.max_position_embeddings();
+    CHECK_GT(max_pos, 0);
+    LOG_FIRST_N(INFO, 1) << "V41_ROPE_TABLES_ALLOC max_pos=" << max_pos
+                         << " model_max_pos=" << args_.max_position_embeddings();
     const auto cpu =
         torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32);
-    const torch::Tensor positions =
-        torch::arange(args_.max_position_embeddings(), cpu);
+    const torch::Tensor positions = torch::arange(max_pos, cpu);
     const torch::Tensor powers = torch::arange(0, dim, 2, cpu) / dim;
     const torch::Tensor plain = torch::outer(
         positions, torch::pow(args_.rope_theta(), powers).reciprocal());

@@ -377,7 +377,8 @@ class DeepseekV41Moe final {
           ep_group_->world_size() == 8 &&
           !config_.prefill_ragged_provider.empty() &&
           w4a8_->local_expert_count() == 48 &&
-          util::get_bool_env("XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE", true)) {
+          util::get_bool_env("XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE", true) &&
+          !util::get_bool_env("XLLM_DSV41_STRIDED_EXPERTS", false)) {
         static const int64_t kCacheSlots = []() {
           const char* p = std::getenv("XLLM_DSV41_EP_BALANCE_CACHE_SLOTS");
           int64_t v = (p && p[0]) ? std::stoll(p) : int64_t{20};

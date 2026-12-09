@@ -37,6 +37,7 @@ set(_MUSA_LAYERS_HDRS
   deepseek_v41/dp_context.h
   deepseek_v41/draft_graph.h
   deepseek_v41/draft_model.h
+  deepseek_v41/graph_pool_shared.h
   deepseek_v41/engram_embedding.h
   deepseek_v41/engram_hash.h
   deepseek_v41/engram_injection.h

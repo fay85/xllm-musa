@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include "core/layers/musa/deepseek_v41/deepseek_v41_vision.h"
+#include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
 
 #include <glog/logging.h>
 #include <torch/nn/functional.h>
@@ -488,7 +489,7 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
       cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
   const auto orig_stream = c10::musa::getCurrentMUSAStream(dev_idx);
   if (!vit_capture_stream_.has_value()) {
-    vit_capture_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+    vit_capture_stream_ = shared_dsv41_graph_capture_stream(dev_idx);
   }
   const auto& cap_stream = vit_capture_stream_.value();
   // Wave 5B-0: clone static_patches BEFORE synchronizing orig_stream so cap_stream sees valid data!
@@ -500,15 +501,22 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
     c10::StreamGuard guard(cap_stream.unwrap());
     // 2 warmups
     (void)vision_forward_batch_impl(entry->static_patches, grids);
-    (void)vision_forward_batch_impl(entry->static_patches, grids);
+    torch::Tensor warmup_out =
+        vision_forward_batch_impl(entry->static_patches, grids);
+    entry->static_out = torch::empty_like(warmup_out);
+    warmup_out = torch::Tensor();
     cap_stream.synchronize();
     if (!vit_graph_pool_.has_value()) {
-      vit_graph_pool_ = at::musa::graph_pool_handle();
+      vit_graph_pool_ = shared_dsv41_graph_pool_handle(dev_idx);
     }
     entry->graph = std::make_unique<MusaGraphHandle>();
     entry->graph->capture_begin(vit_graph_pool_.value(),
                                 musaStreamCaptureModeThreadLocal);
-    entry->static_out = vision_forward_batch_impl(entry->static_patches, grids);
+    {
+      torch::Tensor cap_out =
+          vision_forward_batch_impl(entry->static_patches, grids);
+      entry->static_out.copy_(cap_out);
+    }
     entry->graph->capture_end();
     cap_stream.synchronize();
   }
@@ -643,7 +651,7 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
       cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
   const auto orig_stream = c10::musa::getCurrentMUSAStream(dev_idx);
   if (!vit_capture_stream_.has_value()) {
-    vit_capture_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+    vit_capture_stream_ = shared_dsv41_graph_capture_stream(dev_idx);
   }
   const auto& cap_stream = vit_capture_stream_.value();
   auto entry = std::make_unique<VitGraphEntry>();
@@ -653,15 +661,22 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
   {
     c10::StreamGuard guard(cap_stream.unwrap());
     (void)vision_forward_batch_tp2_impl(entry->static_patches, grids);
-    (void)vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    torch::Tensor warmup_out =
+        vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    entry->static_out = torch::empty_like(warmup_out);
+    warmup_out = torch::Tensor();
     cap_stream.synchronize();
     if (!vit_graph_pool_.has_value()) {
-      vit_graph_pool_ = at::musa::graph_pool_handle();
+      vit_graph_pool_ = shared_dsv41_graph_pool_handle(dev_idx);
     }
     entry->graph = std::make_unique<MusaGraphHandle>();
     entry->graph->capture_begin(vit_graph_pool_.value(),
                                 musaStreamCaptureModeThreadLocal);
-    entry->static_out = vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    {
+      torch::Tensor cap_out =
+          vision_forward_batch_tp2_impl(entry->static_patches, grids);
+      entry->static_out.copy_(cap_out);
+    }
     entry->graph->capture_end();
     cap_stream.synchronize();
   }

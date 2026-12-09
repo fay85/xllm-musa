@@ -23,6 +23,7 @@ SPDX-License-Identifier: Apache-2.0
 #include "core/layers/musa/deepseek_v41/graph_ring_table.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 #include "core/platform/cuda/device_capture_lock.h"
+#include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
 #include "core/platform/musa_graph_handle.h"
 
 namespace xllm::layer {
@@ -228,7 +229,7 @@ class DeepseekV41DraftGraph final {
         cuda::DeviceCaptureLock::get_instance().get_write_lock(device_index));
     const auto original = c10::musa::getCurrentMUSAStream(device_index);
     if (!capture_stream_.has_value()) {
-      capture_stream_ = c10::musa::getStreamFromPool(false, device_index);
+      capture_stream_ = shared_dsv41_graph_capture_stream(device_index);
     }
     const auto& capture_stream = capture_stream_.value();
     original.synchronize();
@@ -236,21 +237,27 @@ class DeepseekV41DraftGraph final {
     c10::musa::MUSACachingAllocator::emptyCache();
     {
       c10::StreamGuard guard(capture_stream.unwrap());
+      torch::Tensor warmup_output;
       for (int32_t iteration = 0; iteration < 2; ++iteration) {
-        forward(entry.input);
+        warmup_output = forward(entry.input);
         capture_stream.synchronize();
       }
+      torch::Tensor static_output = torch::empty_like(warmup_output);
+      warmup_output = torch::Tensor();
       // W6T0_DRAFT_CAPTURE_BARRIER: align all ranks before/after MUSA graph capture.
       if (communication_capture_boundary_) {
         communication_capture_boundary_();
       }
       if (!pool_.has_value()) {
-        pool_ = at::musa::graph_pool_handle();
+        pool_ = shared_dsv41_graph_pool_handle(device_index);
       }
       auto captured_graph = std::make_unique<MusaGraphHandle>();
       captured_graph->capture_begin(pool_.value(),
                                     musaStreamCaptureModeThreadLocal);
-      torch::Tensor captured_output = forward(entry.input);
+      {
+        torch::Tensor captured_output = forward(entry.input);
+        static_output.copy_(captured_output);
+      }
       captured_graph->capture_end();
       capture_stream.synchronize();
       if (communication_capture_boundary_) {
@@ -259,9 +266,9 @@ class DeepseekV41DraftGraph final {
       finalize_musa_custom_allreduce_graphs();
       if (!keep_existing) {
         entry.graph = std::move(captured_graph);
-        entry.output = std::move(captured_output);
+        entry.output = std::move(static_output);
       } else {
-        captured_output = torch::Tensor();
+        static_output = torch::Tensor();
         captured_graph->reset();
         captured_graph.reset();
       }
