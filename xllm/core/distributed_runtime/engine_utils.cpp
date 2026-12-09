@@ -47,6 +47,7 @@ limitations under the License.
 #include "framework/block/block_utils.h"
 #include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
+#include "framework/kv_cache/host_cache_plan.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "runtime/worker_client.h"
 
@@ -72,18 +73,6 @@ auto run_on_cache_workers(
   return results;
 }
 
-// Python DeepSeek-V4.1 Flash runs consumer-layer compaction whenever
-// enable_swa_bounded_replay is set, skipping SWA writes for dropped rows in
-// consumer layers; those incomplete SWA blocks must never be shared via
-// SWA prefix caching.
-bool uses_python_dsv41_swa_compaction(const ModelArgs& args) {
-  const auto& model_config = ModelConfig::get_instance();
-  return Platform::is_npu() && model_config.enable_swa_bounded_replay() &&
-         util::is_deepseek_v41_model_type(args.model_type()) &&
-         ModelConfig::is_python_model_impl(model_config.model_impl()) &&
-         !ModelConfig::is_python_v2_model_impl(model_config.model_impl());
-}
-
 bool has_host_cache_blocks(std::span<const CacheBlockCounts> host_by_rank) {
   return std::any_of(
       host_by_rank.begin(),
@@ -96,7 +85,7 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
     const runtime::Options& runtime_options,
     const ModelArgs& args,
     const CacheBlockCounts& hbm) {
-  if (!uses_python_dsv41_swa_compaction(args)) {
+  if (!uses_python_dsv41_swa_compaction(args.model_type())) {
     return "requires Python DeepSeek-V4.1 with SWA bounded replay on NPU";
   }
   if (runtime_options.task_type() != "generate") {
@@ -108,10 +97,8 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
   const bool is_decode_instance =
       block_options.instance_is_decode() ||
       runtime_options.instance_role() == InstanceRole::DECODE;
-  if (runtime_options.enable_disagg_pd() ||
-      runtime_options.host_cache_enabled() ||
-      runtime_options.cache_store_enabled() || is_decode_instance) {
-    return "requires local device prefix caching";
+  if (runtime_options.enable_disagg_pd() || is_decode_instance) {
+    return "does not support disaggregated PD or decode instances";
   }
   if (runtime_options.embedding_receive_pool_size() > 0) {
     // TODO: Remote embedding receive (EPD) uses
@@ -316,7 +303,7 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
     block_options.enable_swa_prefix_replay(true);
     return;
   }
-  if (uses_python_dsv41_swa_compaction(args)) {
+  if (uses_python_dsv41_swa_compaction(args.model_type())) {
     block_options.enable_prefix_cache(false);
     LOG(WARNING) << "SWA prefix replay is unavailable: " << reason.value()
                  << "; disabling prefix cache because "
@@ -388,8 +375,6 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
       !block_options.enable_prefix_cache()) {
     return std::make_unique<BlockManagerPool>(std::move(block_options));
   }
-  CHECK(!block_options.enable_swa_prefix_replay())
-      << "HierarchyBlockManagerPool does not support SWA prefix replay";
 
   CHECK_GT(block_options.dp_size(), 0);
   const uint32_t dp_size = static_cast<uint32_t>(block_options.dp_size());

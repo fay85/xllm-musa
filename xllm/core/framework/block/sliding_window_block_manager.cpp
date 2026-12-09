@@ -74,11 +74,15 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
   // CompositeBlockManager rolls back atomically on failure without leaving
   // invalid SWA slots behind.
   size_t align_len = held;
-  if (kv_state.shared_tokens_num() > state_cached_tokens && held == 0) {
-    // Shared main KV extends past the execution cursor; allocate private SWA
-    // blocks from the cursor onward while keeping absolute column numbers for
-    // the slot and compressor-state tables.
-    align_len = std::min(state_cached_tokens / block_size, needed);
+  const bool swa_replay_pending =
+      kv_state.shared_tokens_num() > state_cached_tokens ||
+      (options_.enable_swa_prefix_replay() &&
+       seq->host_kv_state().shared_tokens_num() > seq_cached_tokens);
+  if (swa_replay_pending && held == 0) {
+    // Shared main KV (from HBM and/or Host restore) extends past the execution
+    // cursor; allocate private SWA blocks from the sequence cursor onward while
+    // keeping absolute column numbers for the slot and compressor-state tables.
+    align_len = std::min(seq_cached_tokens / block_size, needed);
   } else if (window_basis > 0) {
     const size_t sliding_window_tokens =
         std::max<size_t>(options_.sliding_window_size(), 1);

@@ -256,6 +256,11 @@ bool CompositeBlockManager::has_prefix_leaf(BlockType type) const {
          it->second.leaf != nullptr;
 }
 
+size_t CompositeBlockManager::swa_prefix_replay_tokens() const {
+  const auto swa_it = leaves_.find(BlockType::SWA);
+  return swa_it != leaves_.end() ? swa_it->second.prefix_replay_tokens : 0;
+}
+
 bool CompositeBlockManager::prefix_cache_enabled() const {
   return has_prefix_leaf(BlockType::KV);
 }
@@ -559,10 +564,8 @@ CompositeBlockManager::TrimOutcome CompositeBlockManager::trim_prefix_probes(
     std::vector<ProbeResult> probes,
     const Sequence& sequence) const {
   const bool has_swa_leaf = has_leaf(BlockType::SWA);
-  const auto swa_it = leaves_.find(BlockType::SWA);
-  const size_t swa_prefix_replay_tokens =
-      swa_it != leaves_.end() ? swa_it->second.prefix_replay_tokens : 0;
-  const bool requires_swa_probe = has_swa_leaf && swa_prefix_replay_tokens == 0;
+  const size_t replay_tokens = swa_prefix_replay_tokens();
+  const bool requires_swa_probe = has_swa_leaf && replay_tokens == 0;
   const bool has_linear_prefix_leaf = has_prefix_leaf(BlockType::LINEAR) &&
                                       sequence.stage() != SequenceStage::DECODE;
   const size_t unit_size = prefix_unit_size();
@@ -665,8 +668,7 @@ CompositeBlockManager::TrimOutcome CompositeBlockManager::trim_prefix_probes(
     safe_hit_tokens -= unit_size;
   }
   if (safe_hit_tokens < unit_size ||
-      (swa_prefix_replay_tokens > 0 &&
-       safe_hit_tokens <= swa_prefix_replay_tokens)) {
+      (replay_tokens > 0 && safe_hit_tokens <= replay_tokens)) {
     return out;
   }
 
@@ -797,13 +799,13 @@ void CompositeBlockManager::allocate_shared_for_sequence(
     for (ProbeResult& probe : trimmed.to_mount) {
       kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
     }
-    const auto swa_it = leaves_.find(BlockType::SWA);
-    const size_t prefix_replay_tokens =
-        swa_it != leaves_.end() ? swa_it->second.prefix_replay_tokens : 0;
+    const size_t prefix_replay_tokens = swa_prefix_replay_tokens();
     if (prefix_replay_tokens > 0 && trimmed.safe_hit_tokens > 0 &&
         seq->cache_allocation_mode() != CacheAllocationMode::DECODE_RECEIVE) {
-      // SWA prefix replay is device-only (HierarchyBlockManagerPool disables
-      // it) so this rewind never shifts host_kv_state_ load boundaries.
+      // Host managers omit BlockType::SWA under SWA prefix replay, so only the
+      // device composite carries prefix_replay_tokens > 0;
+      // HierarchyBlockManagerPool rewinds host_kv_state_ separately after
+      // probe/prefetch completes.
       DCHECK_EQ(&kv_state, &seq->kv_state())
           << "SWA prefix replay only applies to device HBM kv_state";
       const size_t start = trimmed.safe_hit_tokens - prefix_replay_tokens;

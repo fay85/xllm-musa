@@ -28,6 +28,7 @@ limitations under the License.
 #include <string>
 
 #include "framework/block/block_utils.h"
+#include "framework/config/model_config.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "platform/platform.h"
 #include "util/utils.h"
@@ -226,6 +227,14 @@ HostCacheBudget plan_host_cache_budget(double host_utilization,
   return {available - store_bytes, store_bytes};
 }
 
+bool uses_python_dsv41_swa_compaction(std::string_view model_type) {
+  const auto& model_config = ModelConfig::get_instance();
+  return Platform::is_npu() && model_config.enable_swa_bounded_replay() &&
+         util::is_deepseek_v41_model_type(model_type) &&
+         ModelConfig::is_python_model_impl(model_config.model_impl()) &&
+         !ModelConfig::is_python_v2_model_impl(model_config.model_impl());
+}
+
 HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
                                     const KVCacheShape& shape,
                                     const KVCacheCreateOptions& options,
@@ -266,6 +275,12 @@ HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
 
   if (instance_role == InstanceRole::DECODE) {
     plan.block_counts.erase(BlockType::LINEAR);
+  }
+  if (uses_python_dsv41_swa_compaction(options.model_type())) {
+    // Python DeepSeek-V4.1 bounded replay skips consumer-layer SWA writes and
+    // rebuilds device SWA privately on prefix hits; avoid reserving dead SWA
+    // capacity in the shared Host arena and Store index.
+    plan.block_counts.erase(BlockType::SWA);
   }
   if (target_plan != nullptr && plan.block_counts.count(BlockType::KV) != 0 &&
       target_plan->block_counts.count(BlockType::KV) != 0) {

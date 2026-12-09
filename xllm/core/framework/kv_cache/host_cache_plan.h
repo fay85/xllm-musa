@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string_view>
 #include <vector>
 
 #include "framework/kv_cache/kv_cache.h"
@@ -50,6 +51,8 @@ int64_t host_cache_groups_for_budget(
 HostCacheBudget plan_host_cache_budget(double host_utilization,
                                        double store_utilization,
                                        size_t base_bytes);
+
+bool uses_python_dsv41_swa_compaction(std::string_view model_type);
 
 HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
                                     const KVCacheShape& shape,

@@ -38,6 +38,71 @@ namespace xllm {
 
 namespace {
 
+// Logical KV token length held or tracked on Host (before SWA replay rewind).
+// Under SWA prefix replay, host_state.shared_tokens_num() retains the full
+// matched Host KV hit while host_state.kv_cache_tokens_num() holds the
+// replay-adjusted execution cursor (aligned_hit - window). Once D2H offload
+// clears host blocks, host_state.kv_cache_tokens_num() holds the offloaded end.
+size_t host_kv_tokens_num(const KVCacheState& host_state) {
+  return std::max(host_state.kv_cache_tokens_num(),
+                  host_state.shared_tokens_num());
+}
+
+struct HostKvGeometry {
+  const BlockManager* leaf = nullptr;
+  KvSplitGeometry geom;
+};
+
+HostKvGeometry host_kv_geometry(const BlockManagerOptions& options,
+                                const CompositeBlockManager& host_manager) {
+  const auto kv_it = host_manager.leaf_entries().find(BlockType::KV);
+  CHECK(kv_it != host_manager.leaf_entries().end() &&
+        kv_it->second.leaf != nullptr)
+      << "Host offload requires a KV leaf";
+  return {kv_it->second.leaf.get(),
+          resolve_kv_split_geometry(options, kv_it->second.leaf->block_size())};
+}
+
+size_t pending_host_load_kv_tokens(const BlockManagerOptions& options,
+                                   const CompositeBlockManager& host_manager,
+                                   size_t replay_tokens,
+                                   const Sequence& sequence) {
+  if (replay_tokens == 0 || sequence.host_kv_state().kv_cache_tokens_num() <=
+                                sequence.kv_state().kv_cache_tokens_num()) {
+    return 0;
+  }
+  const size_t unit_size =
+      host_kv_geometry(options, host_manager).geom.unit_size;
+  return (host_kv_tokens_num(sequence.host_kv_state()) / unit_size) * unit_size;
+}
+
+void apply_host_swa_prefix_replay_cursor(
+    const BlockManagerOptions& options,
+    const CompositeBlockManager& host_manager,
+    size_t replay_tokens,
+    Sequence& sequence) {
+  if (replay_tokens == 0 ||
+      sequence.cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE) {
+    return;
+  }
+  KVCacheState& host_state = sequence.host_kv_state();
+  const size_t shared_tokens = host_state.shared_tokens_num();
+  if (shared_tokens == 0) {
+    return;
+  }
+  const size_t unit_size =
+      host_kv_geometry(options, host_manager).geom.unit_size;
+  const size_t aligned_host_tokens = (shared_tokens / unit_size) * unit_size;
+  if (aligned_host_tokens <= replay_tokens) {
+    // A Host KV hit within one SWA window saves zero compute after replay;
+    // drop the Host blocks while keeping prefix_cache_matched() set.
+    host_state.reset();
+    host_state.set_prefix_cache_matched();
+    return;
+  }
+  host_state.set_kv_cache_tokens_num(aligned_host_tokens - replay_tokens);
+}
+
 void clear_host_blocks(KVCacheState& host_state,
                        const std::unordered_set<const Block*>& kept) {
   for (const auto& [type, blocks] : host_state.blocks()) {
@@ -268,6 +333,11 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
     const int32_t local_dp_count =
         host_counts_by_owner.empty() ? dp_count_by_owner[owner] : 1;
     for (const auto& [type, blocks_per_dp] : host_capacities) {
+      if (type == BlockType::SWA && composite->swa_prefix_replay_tokens() > 0) {
+        // Under SWA prefix replay, Host/Store only caches main KV; device SWA
+        // blocks are rebuilt privately by replaying the prefix tail.
+        continue;
+      }
       const uint64_t capacity =
           static_cast<uint64_t>(blocks_per_dp) * local_dp_count;
       CHECK_LE(capacity, std::numeric_limits<int32_t>::max());
@@ -351,15 +421,15 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const KVCacheState& hbm_state = sequence->kv_state();
   KVCacheState& host_state = sequence->host_kv_state();
   const auto& leaves = host_manager->leaf_entries();
-  const auto kv = leaves.find(BlockType::KV);
-  CHECK(kv != leaves.end()) << "Host offload requires a KV leaf";
-  const BlockManager& kv_leaf = *kv->second.leaf;
-  const KvSplitGeometry geom =
-      resolve_kv_split_geometry(options_, kv_leaf.block_size());
-  const size_t kv_block_size = geom.unit_size;
-  const size_t kv_split = geom.kv_split;
+  const HostKvGeometry host_kv = host_kv_geometry(options_, *host_manager);
+  const BlockManager& kv_leaf = *host_kv.leaf;
+  const size_t kv_block_size = host_kv.geom.unit_size;
+  const size_t kv_split = host_kv.geom.kv_split;
   const size_t cached_tokens = hbm_state.kv_cache_tokens_num();
-  const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
+  const size_t host_cached_tokens =
+      block_managers_[dp_rank]->swa_prefix_replay_tokens() > 0
+          ? host_kv_tokens_num(host_state)
+          : host_state.kv_cache_tokens_num();
   const size_t kv_begin = host_cached_tokens / kv_block_size;
   const size_t kv_limit = cached_tokens / kv_block_size;
   if (cached_tokens <= hbm_state.shared_tokens_num() || kv_limit <= kv_begin) {
@@ -378,6 +448,11 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   for (const auto& [host_type, blocks] : host_state.blocks()) {
     std::vector<Block>& slots = *host_state.mutable_blocks(host_type);
     std::fill(slots.begin(), slots.end(), Block{});
+  }
+  if (host_cached_tokens > host_state.kv_cache_tokens_num()) {
+    // Clearing host blocks drops shared_tokens_num() to 0; preserve the
+    // already-cached Host boundary even if enqueue_offload_pairs fails.
+    host_state.set_kv_cache_tokens_num(host_cached_tokens);
   }
   auto& queue = offload_block_pair_queues_[dp_rank];
   if (!enqueue_offload_pairs(
@@ -478,7 +553,13 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
   CHECK(host_manager);
 
   collect_offload_pairs(sequence);
-  if (!composite->allocate_sequence(sequence, num_tokens)) {
+  const size_t alloc_tokens = std::max(
+      num_tokens,
+      pending_host_load_kv_tokens(options_,
+                                  *host_manager,
+                                  composite->swa_prefix_replay_tokens(),
+                                  *sequence));
+  if (!composite->allocate_sequence(sequence, alloc_tokens)) {
     if (started_empty) {
       composite->deallocate_for_sequence(sequence);
       sequence->reset();
@@ -505,15 +586,24 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
   CHECK(host_manager);
   KVCacheState& host_state = sequence->host_kv_state();
   KVCacheState& hbm_state = sequence->kv_state();
-  const size_t raw_host_cached_tokens = host_state.kv_cache_tokens_num();
-  const KvSplitGeometry kv_geom = resolve_kv_split_geometry(
-      options_,
-      host_manager->leaf_entries().at(BlockType::KV).leaf->block_size());
+  const size_t hbm_cursor = hbm_state.kv_cache_tokens_num();
+  const size_t host_cursor = host_state.kv_cache_tokens_num();
+  const size_t replay_tokens =
+      block_managers_[dp_rank]->swa_prefix_replay_tokens();
+  if (replay_tokens > 0 && host_cursor <= hbm_cursor) {
+    return;
+  }
+  const size_t raw_host_cached_tokens =
+      replay_tokens > 0 ? host_kv_tokens_num(host_state) : host_cursor;
+  const KvSplitGeometry kv_geom =
+      host_kv_geometry(options_, *host_manager).geom;
   const size_t hbm_kv_block_size = kv_geom.unit_size;
   // Align Host/Store restore length down to the folded HBM kv_block_size.
   const size_t host_cached_tokens =
       (raw_host_cached_tokens / hbm_kv_block_size) * hbm_kv_block_size;
-  const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
+  const size_t hbm_cached_tokens =
+      replay_tokens > 0 ? std::max(hbm_cursor, hbm_state.shared_tokens_num())
+                        : hbm_cursor;
   if (host_cached_tokens <= hbm_cached_tokens) {
     return;
   }
@@ -651,7 +741,10 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
     load_sources.emplace(load.source);
   }
   clear_host_blocks(host_state, load_sources);
-  hbm_state.set_kv_cache_tokens_num(host_cached_tokens);
+  const size_t restored_hbm_cursor = host_cached_tokens > replay_tokens
+                                         ? host_cached_tokens - replay_tokens
+                                         : 0;
+  hbm_state.set_kv_cache_tokens_num(restored_hbm_cursor);
 }
 
 CompositeBlockManager* HierarchyBlockManagerPool::host_manager_for_dp(
@@ -702,6 +795,10 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
     auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
     CHECK(host_manager);
     host_manager->allocate_shared_for_sequence(sequence, host_state);
+    apply_host_swa_prefix_replay_cursor(options_,
+                                        *host_manager,
+                                        composite->swa_prefix_replay_tokens(),
+                                        *sequence);
     host_state.set_prefix_cache_matched();
   }
 }
@@ -725,7 +822,16 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
   // while HBM still contains only its immutable prefix aliases. Once forward
   // has advanced beyond that prefix, re-probing would detach computed DSV4
   // SWA/KV blocks and replace the cursor with a shorter cache match.
-  if (hbm_state.kv_cache_tokens_num() > hbm_state.shared_tokens_num()) {
+  const int32_t dp_rank = sequence->dp_rank();
+  const size_t rank =
+      dp_rank >= 0 && static_cast<size_t>(dp_rank) < block_managers_.size()
+          ? static_cast<size_t>(dp_rank)
+          : 0;
+  const bool has_swa_prefix_replay =
+      !block_managers_.empty() &&
+      block_managers_[rank]->swa_prefix_replay_tokens() > 0;
+  if (hbm_state.kv_cache_tokens_num() > hbm_state.shared_tokens_num() ||
+      (has_swa_prefix_replay && hbm_state.num_blocks(BlockType::SWA) > 0)) {
     return false;
   }
   return !sequence->host_kv_state().prefix_cache_matched();
@@ -769,10 +875,14 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
       *host_manager, options_, *sequence);
   host_manager->allocate_shared_for_sequence(sequence,
                                              sequence->host_kv_state());
+  const size_t replay_tokens =
+      block_managers_[dp_rank]->swa_prefix_replay_tokens();
   const size_t base_tokens = sequence->host_kv_state().kv_cache_tokens_num();
   VLOG(1) << "[HostCache][PrefetchHit] sequence_id=" << sequence->seq_id()
           << " host_hit_tokens=" << base_tokens;
   if (base_tokens >= target_tokens) {
+    apply_host_swa_prefix_replay_cursor(
+        options_, *host_manager, replay_tokens, *sequence);
     done(std::move(request));
     const size_t previous =
         prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);
@@ -788,8 +898,15 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
       base_tokens,
       target_tokens,
       std::move(request),
-      [this,
-       done = std::move(done)](std::shared_ptr<Request> completed) mutable {
+      [this, host_manager, replay_tokens, done = std::move(done)](
+          std::shared_ptr<Request> completed) mutable {
+        if (completed != nullptr && !completed->sequences().empty()) {
+          CHECK(completed->sequences().front() != nullptr);
+          apply_host_swa_prefix_replay_cursor(options_,
+                                              *host_manager,
+                                              replay_tokens,
+                                              *completed->sequences().front());
+        }
         done(std::move(completed));
         const size_t previous =
             prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);

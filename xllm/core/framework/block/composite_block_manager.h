@@ -61,6 +61,7 @@ class CompositeBlockManager final {
   bool has_prefix_leaf(BlockType type) const;
   bool prefix_cache_enabled() const;
   size_t prefix_unit_size() const;
+  size_t swa_prefix_replay_tokens() const;
 
   CompositeBlockManager(LeafMap leaves, const Options& options);
   ~CompositeBlockManager() = default;

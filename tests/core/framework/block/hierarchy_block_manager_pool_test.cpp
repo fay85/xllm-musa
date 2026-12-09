@@ -4643,5 +4643,220 @@ TEST(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 512u);
 }
 
+using P = HierarchyPoolTestPeer;
+auto swa_opts(uint32_t kv_bs = 128,
+              uint32_t win = 128,
+              uint32_t kv_split = 1,
+              bool store = false) {
+  auto opts = make_v41_options(kv_bs);
+  return opts.kv_split_size(static_cast<int32_t>(kv_split))
+      .swa_block_size(128)
+      .sliding_window_size(win)
+      .swa_blocks_per_seq(win / 128)
+      .enable_kvcache_store(store)
+      .enable_swa_prefix_replay(true);
+}
+std::vector<int32_t> make_iota_tokens(size_t n, int32_t seed) {
+  std::vector<int32_t> t(n);
+  std::iota(t.begin(), t.end(), seed);
+  return t;
+}
+auto warm_swa(HierarchyBlockManagerPool& pool,
+              const std::vector<int32_t>& tokens,
+              size_t n,
+              bool to_host,
+              bool reset_hbm) {
+  Sequence seq = make_test_sequence(to_host ? 101 : 102,
+                                    {tokens.begin(), tokens.begin() + n + 1});
+  EXPECT_TRUE(pool.allocate(&seq, n));
+  P::dispatch_pending_h2d(pool);
+  seq.kv_state().set_kv_cache_tokens_num(n);
+  pool.deallocate(&seq);
+  std::set<std::pair<BlockType, std::string>> stored;
+  if (to_host) {
+    stored = P::complete_offload_pairs(pool);
+  } else {
+    P::release_pending_offload_pairs(pool);
+  }
+  if (reset_hbm) {
+    P::device_composite(pool)->reset_prefix_cache();
+  }
+  return stored;
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     SwaPrefixReplayHostRestoreOffloadAndWindowEdges) {
+  FakePrefetchEngine engine(1);
+  const auto tokens = make_iota_tokens(640, 100);
+  {
+    SCOPED_TRACE("full_restore_multichunk_and_short_hit");
+    HierarchyBlockManagerPool pool(swa_opts(), &engine);
+    auto g = folly::makeGuard([&]() { shutdown_pool(pool, engine); });
+    EXPECT_TRUE(P::host_leaves(pool).contains(BlockType::KV));
+    EXPECT_FALSE(P::host_leaves(pool).contains(BlockType::SWA));
+    const auto stored = warm_swa(pool, tokens, 512, true, true);
+    ASSERT_EQ(stored.size(), 4u);
+    for (const auto& [type, _] : stored) {
+      EXPECT_EQ(type, BlockType::KV);
+    }
+    Sequence seq = make_test_sequence(1, tokens);
+    pool.allocate_shared(&seq);
+    EXPECT_EQ(seq.host_kv_state().shared_tokens_num(), 512u);
+    EXPECT_EQ(seq.host_kv_state().kv_cache_tokens_num(), 384u);
+    ASSERT_TRUE(pool.allocate(&seq, 448));
+    const auto h2d = P::pending_load_infos(pool);
+    ASSERT_EQ(h2d.size(), 4u);
+    const auto kv = seq.kv_state().blocks(BlockType::KV);
+    const auto hashes = seq.block_hashes(128);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(h2d[i].block_type, BlockType::KV);
+      EXPECT_EQ(h2d[i].dst_block_id, kv[i].id());
+      EXPECT_TRUE(XXH3Key(h2d[i].hash_key) == hashes[i]);
+    }
+    EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), 384u);
+    EXPECT_FALSE(seq.kv_state().blocks(BlockType::SWA)[2].is_valid());
+    EXPECT_TRUE(seq.kv_state().blocks(BlockType::SWA)[3].is_valid());
+    P::dispatch_pending_h2d(pool);
+    seq.kv_state().incr_kv_cache_tokens_num(64);
+    ASSERT_TRUE(pool.allocate(&seq, 640));
+    EXPECT_TRUE(P::pending_load_infos(pool).empty());
+    EXPECT_EQ(P::pending_offload_pair_count(pool), 0u);
+    seq.kv_state().incr_kv_cache_tokens_num(192);
+    pool.deallocate(&seq);
+    ASSERT_EQ(P::pending_offload_pair_count(pool), 1u);
+    auto pair = P::take_pending_offload_pair(pool);
+    ASSERT_NE(pair, nullptr);
+    EXPECT_TRUE(XXH3Key(pair->dst.get_immutable_hash_value()) == hashes[4]);
+    pool.reset_prefix_cache();
+    warm_swa(pool, tokens, 128, true, true);
+    Sequence s = make_test_sequence(2, {tokens.begin(), tokens.begin() + 384});
+    pool.allocate_shared(&s);
+    EXPECT_EQ(s.host_kv_state().shared_tokens_num(), 0u);
+    EXPECT_EQ(s.host_kv_state().kv_cache_tokens_num(), 0u);
+    EXPECT_TRUE(s.host_kv_state().prefix_cache_matched());
+    ASSERT_TRUE(pool.allocate(&s, 256));
+    EXPECT_TRUE(P::pending_load_infos(pool).empty());
+    EXPECT_TRUE(s.kv_state().blocks(BlockType::SWA)[0].is_valid());
+    pool.deallocate(&s);
+  }
+  {
+    SCOPED_TRACE("multi_block_window_tiny_first_chunk");
+    HierarchyBlockManagerPool pool(swa_opts(128, 256), &engine);
+    auto g = folly::makeGuard([&]() { shutdown_pool(pool, engine); });
+    warm_swa(pool, tokens, 512, true, true);
+    Sequence seq = make_test_sequence(3, tokens);
+    pool.allocate_shared(&seq);
+    EXPECT_EQ(seq.kv_cache_tokens_num(), 256u);
+    ASSERT_TRUE(pool.allocate(&seq, 320));
+    EXPECT_EQ(seq.kv_state().num_blocks(BlockType::KV), 4u);
+    EXPECT_EQ(P::pending_load_infos(pool).size(), 4u);
+    EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), 256u);
+    EXPECT_FALSE(seq.kv_state().blocks(BlockType::SWA)[1].is_valid());
+    EXPECT_TRUE(seq.kv_state().blocks(BlockType::SWA)[2].is_valid());
+    P::dispatch_pending_h2d(pool);
+    seq.kv_state().incr_kv_cache_tokens_num(64);
+    ASSERT_TRUE(pool.allocate(&seq, 384));
+    EXPECT_TRUE(P::pending_load_infos(pool).empty());
+    EXPECT_EQ(P::pending_offload_pair_count(pool), 0u);
+    pool.deallocate(&seq);
+  }
+}
+
+TEST(HierarchyBlockManagerPoolTest, SwaPrefixReplayTierMergeAndKvSplitRestore) {
+  FakePrefetchEngine engine(1);
+  const auto tokens = make_iota_tokens(640, 200);
+  {
+    SCOPED_TRACE("hbm_partial_host_longer_and_reverse");
+    HierarchyBlockManagerPool pool(swa_opts(), &engine);
+    auto g = folly::makeGuard([&]() { shutdown_pool(pool, engine); });
+    warm_swa(pool, tokens, 512, true, true);
+    warm_swa(pool, tokens, 256, false, false);
+    Sequence seq = make_test_sequence(1, tokens);
+    pool.allocate_shared(&seq);
+    const auto shared = seq.kv_state().blocks(BlockType::KV);
+    ASSERT_TRUE(pool.allocate(&seq, 448));
+    const auto h2d = P::pending_load_infos(pool);
+    ASSERT_EQ(h2d.size(), 2u);
+    const auto kv = seq.kv_state().blocks(BlockType::KV);
+    const auto hashes = seq.block_hashes(128);
+    for (size_t i = 0; i < 2; ++i) {
+      EXPECT_EQ(kv[i].id(), shared[i].id());
+      EXPECT_EQ(h2d[i].dst_block_id, kv[i + 2].id());
+      EXPECT_TRUE(XXH3Key(h2d[i].hash_key) == hashes[i + 2]);
+    }
+    EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), 384u);
+    EXPECT_TRUE(seq.kv_state().blocks(BlockType::SWA)[3].is_valid());
+    P::dispatch_pending_h2d(pool);
+    pool.deallocate(&seq);
+    P::release_pending_offload_pairs(pool);
+    pool.reset_prefix_cache();
+    warm_swa(pool, tokens, 256, true, false);
+    warm_swa(pool, tokens, 512, false, false);
+    Sequence rev = make_test_sequence(2, tokens);
+    ASSERT_TRUE(pool.allocate(&rev, 448));
+    EXPECT_TRUE(P::pending_load_infos(pool).empty());
+    ASSERT_TRUE(pool.allocate(&rev, 640));
+    rev.kv_state().incr_kv_cache_tokens_num(256);
+    pool.deallocate(&rev);
+    EXPECT_EQ(P::pending_offload_pair_count(pool), 3u);
+  }
+  {
+    SCOPED_TRACE("kv_split_2_stripe_h2d");
+    HierarchyBlockManagerPool pool(swa_opts(256, 128, 2), &engine);
+    auto g = folly::makeGuard([&]() { shutdown_pool(pool, engine); });
+    warm_swa(pool, tokens, 512, true, true);
+    warm_swa(pool, tokens, 256, false, false);
+    Sequence seq = make_test_sequence(3, tokens);
+    ASSERT_TRUE(pool.allocate(&seq, 448));
+    const auto& batch = P::pending_routed_load_batch(pool);
+    ASSERT_EQ(batch.kv_by_stripe.size(), 2u);
+    const auto kv = seq.kv_state().blocks(BlockType::KV);
+    const auto phys = seq.block_hashes(128);
+    for (size_t s = 0; s < 2; ++s) {
+      ASSERT_EQ(batch.kv_by_stripe[s].size(), 1u);
+      EXPECT_EQ(batch.kv_by_stripe[s][0].dst_block_id, kv[1].id());
+      EXPECT_TRUE(XXH3Key(batch.kv_by_stripe[s][0].hash_key) == phys[2 + s]);
+    }
+    EXPECT_EQ(seq.kv_state().kv_cache_tokens_num(), 384u);
+    EXPECT_TRUE(seq.kv_state().blocks(BlockType::SWA)[3].is_valid());
+    P::dispatch_pending_h2d(pool);
+    pool.deallocate(&seq);
+  }
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     SwaPrefixReplayStorePrefetchExtendsOrDiscardsShortHostBase) {
+  FakePrefetchEngine engine(1);
+  HierarchyBlockManagerPool pool(swa_opts(128, 128, 1, true), &engine);
+  auto g = folly::makeGuard([&]() { shutdown_pool(pool, engine); });
+  const auto tokens = make_iota_tokens(640, 500);
+  for (const bool hit : {true, false}) {
+    SCOPED_TRACE(hit ? "store_extends_short_base" : "store_miss_discards");
+    pool.reset_prefix_cache();
+    warm_swa(pool, tokens, 128, true, true);
+    auto req = make_test_request(tokens);
+    Sequence* seq = req->sequences().front().get();
+    bool done = false;
+    pool.prefetch_from_storage(req, [&](auto) { done = true; });
+    EXPECT_TRUE(engine.probed_blocks().empty());
+    ASSERT_EQ(engine.request().blocks.size(), 3u);
+    engine.finish_worker(0, hit ? 3 : 0);
+    ASSERT_TRUE(done);
+    EXPECT_EQ(seq->host_kv_state().shared_tokens_num(), hit ? 512u : 0u);
+    EXPECT_EQ(seq->host_kv_state().kv_cache_tokens_num(), hit ? 384u : 0u);
+    EXPECT_TRUE(seq->host_kv_state().prefix_cache_matched());
+    if (!hit) {
+      continue;
+    }
+    ASSERT_TRUE(pool.allocate(seq, 448));
+    EXPECT_EQ(P::pending_load_infos(pool).size(), 4u);
+    EXPECT_EQ(seq->kv_state().kv_cache_tokens_num(), 384u);
+    EXPECT_TRUE(seq->kv_state().blocks(BlockType::SWA)[3].is_valid());
+    P::dispatch_pending_h2d(pool);
+    pool.deallocate(seq);
+    P::release_pending_offload_pairs(pool);
+  }
+}
+
 }  // namespace
 }  // namespace xllm

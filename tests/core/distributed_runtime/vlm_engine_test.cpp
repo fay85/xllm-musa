@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
 #include "framework/block/block_utils.h"
+#include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -224,16 +225,34 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       [](auto&, auto& r, auto&) { r.task_type("embed"); },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
-  BlockManagerPool::Options host_disabled_options = check(
+  BlockManagerPool::Options host_enabled_options = check(
       "host_cache_enabled",
       [](auto& b, auto& r, auto&) {
         r.max_host_memory_utilization(0.1).max_tokens_per_batch(256);
         b.dp_size(1);
       },
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  check(
+      "cache_store_enabled",
+      [](auto& b, auto& r, auto&) {
+        r.max_host_memory_utilization(0.1)
+            .max_tokens_per_batch(256)
+            .enable_kvcache_store(true);
+        b.dp_size(1);
+      },
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  BlockManagerPool::Options disagg_disabled_options = check(
+      "disagg_pd_enabled",
+      [](auto& b, auto& r, auto&) {
+        r.enable_disagg_pd(true);
+        b.dp_size(1);
+      },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
   check(
-      "disagg_pd_or_decode_role",
+      "decode_role",
       [](auto&, auto& r, auto&) { r.instance_role(InstanceRole::DECODE); },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
@@ -258,24 +277,25 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
 
-  BlockManagerPool::Options replay_options;
-  replay_options.dp_size(1)
-      .num_blocks(8)
-      .kv_block_size(128)
-      .enable_prefix_cache(true)
-      .enable_swa_prefix_replay(true);
   const std::vector<CacheBlockCounts> non_empty_host{
-      CacheBlockCounts{{BlockType::KV, 8}}};
-  auto disabled_pool = make_cache_manager(
-      host_disabled_options, nullptr, std::vector<uint32_t>{0}, non_empty_host);
+      CacheBlockCounts{{BlockType::KV, 8}, {BlockType::SWA, 8}}};
+  auto host_replay_pool = make_cache_manager(
+      host_enabled_options, nullptr, std::vector<uint32_t>{0}, non_empty_host);
+  EXPECT_TRUE(host_replay_pool->supports_host_cache_restore());
+  auto* hierarchy_pool =
+      dynamic_cast<HierarchyBlockManagerPool*>(host_replay_pool.get());
+  ASSERT_NE(hierarchy_pool, nullptr);
+  EXPECT_TRUE(hierarchy_pool->options().enable_prefix_cache());
+  EXPECT_TRUE(hierarchy_pool->options().enable_swa_prefix_replay());
+
+  auto disabled_pool = make_cache_manager(disagg_disabled_options,
+                                          nullptr,
+                                          std::vector<uint32_t>{0},
+                                          non_empty_host);
   EXPECT_FALSE(disabled_pool->supports_host_cache_restore());
   auto* block_pool = dynamic_cast<BlockManagerPool*>(disabled_pool.get());
   ASSERT_NE(block_pool, nullptr);
   EXPECT_FALSE(block_pool->options().enable_prefix_cache());
-  EXPECT_DEATH(
-      make_cache_manager(
-          replay_options, nullptr, std::vector<uint32_t>{0}, non_empty_host),
-      "HierarchyBlockManagerPool does not support SWA prefix replay");
 #endif
 }
 
