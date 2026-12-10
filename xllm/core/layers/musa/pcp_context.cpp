@@ -998,26 +998,67 @@ void build_context(const AttentionMetadata& global_metadata,
 
   AttentionMetadata& local = pcp_context.local_metadata;
   local = global_metadata;
-  // A rank's keys cover the history and every row up to its own end.
-  local.q_cu_seq_lens =
-      (global_metadata.q_cu_seq_lens - begin).clamp(/*min=*/0, /*max=*/q_len);
-  local.kv_cu_seq_lens =
-      global_metadata.kv_cu_seq_lens -
-      (global_metadata.q_cu_seq_lens - end).clamp_min(/*min=*/0);
-  const torch::Tensor rows_after_end =
-      (global_metadata.q_cu_seq_lens.narrow(
-           /*dim=*/0, /*start=*/1, /*length=*/1) -
-       end)
-          .clamp_min(/*min=*/0);
-  if (global_metadata.q_seq_lens.defined()) {
-    local.q_seq_lens =
-        (global_metadata.q_seq_lens - begin).clamp(/*min=*/0, /*max=*/q_len);
-  }
-  if (global_metadata.kv_seq_lens.defined()) {
-    local.kv_seq_lens = global_metadata.kv_seq_lens - rows_after_end;
+  const int32_t local_kv_len = history_rows + end;
+  const bool can_use_eager_packed_lengths =
+      !runtime::musa::GlobalCaptureInstance::get_instance().is_capturing() &&
+      !global_metadata.enable_cuda_graph &&
+      global_metadata.q_cu_seq_lens.scalar_type() == torch::kInt32 &&
+      global_metadata.kv_cu_seq_lens.scalar_type() == torch::kInt32 &&
+      global_metadata.q_cu_seq_lens.numel() == 2 &&
+      global_metadata.kv_cu_seq_lens.numel() == 2;
+  if (can_use_eager_packed_lengths) {
+    // Replace 10 tiny SubOp/ClipOp GPU kernels (~500us launch overhead) with a
+    // single 16-byte async pinned H2D copy of [0, q_len, 0, local_kv_len].
+    constexpr int32_t kRingSlots = 8;
+    thread_local torch::Tensor pinned_ring;
+    thread_local int32_t ring_idx = 0;
+    if (!pinned_ring.defined()) {
+      pinned_ring = torch::empty({kRingSlots, 4},
+                                 torch::TensorOptions()
+                                     .dtype(torch::kInt32)
+                                     .device(torch::kCPU)
+                                     .pinned_memory(true));
+    }
+    torch::Tensor host_row = pinned_ring[ring_idx];
+    ring_idx = (ring_idx + 1) % kRingSlots;
+    int32_t* p = host_row.data_ptr<int32_t>();
+    p[0] = 0;
+    p[1] = q_len;
+    p[2] = 0;
+    p[3] = local_kv_len;
+    torch::Tensor dev_row =
+        host_row.to(torch::TensorOptions().dtype(torch::kInt32).device(device),
+                    /*non_blocking=*/true);
+    local.q_cu_seq_lens = dev_row.narrow(0, 0, 2);
+    local.kv_cu_seq_lens = dev_row.narrow(0, 2, 2);
+    if (global_metadata.q_seq_lens.defined()) {
+      local.q_seq_lens = dev_row.narrow(0, 1, 1);
+    }
+    if (global_metadata.kv_seq_lens.defined()) {
+      local.kv_seq_lens = dev_row.narrow(0, 3, 1);
+    }
+  } else {
+    // A rank's keys cover the history and every row up to its own end.
+    local.q_cu_seq_lens =
+        (global_metadata.q_cu_seq_lens - begin).clamp(/*min=*/0, /*max=*/q_len);
+    local.kv_cu_seq_lens =
+        global_metadata.kv_cu_seq_lens -
+        (global_metadata.q_cu_seq_lens - end).clamp_min(/*min=*/0);
+    const torch::Tensor rows_after_end =
+        (global_metadata.q_cu_seq_lens.narrow(
+             /*dim=*/0, /*start=*/1, /*length=*/1) -
+         end)
+            .clamp_min(/*min=*/0);
+    if (global_metadata.q_seq_lens.defined()) {
+      local.q_seq_lens =
+          (global_metadata.q_seq_lens - begin).clamp(/*min=*/0, /*max=*/q_len);
+    }
+    if (global_metadata.kv_seq_lens.defined()) {
+      local.kv_seq_lens = global_metadata.kv_seq_lens - rows_after_end;
+    }
   }
   local.q_seq_lens_vec = {q_len};
-  local.kv_seq_lens_vec = {history_rows + end};
+  local.kv_seq_lens_vec = {local_kv_len};
   local.slot_mapping = global_metadata.slot_mapping.narrow(
       /*dim=*/0, /*start=*/begin, /*length=*/q_len);
   if (global_metadata.mrope_cos.defined()) {
@@ -1034,15 +1075,21 @@ void build_context(const AttentionMetadata& global_metadata,
           ? global_metadata.block_table.size(/*dim=*/1) *
                 static_cast<int64_t>(KVCacheConfig::get_instance().block_size())
           : end;
-  local.total_kv_len = history_rows + end;
+  local.total_kv_len = local_kv_len;
   local.is_prefill = !continues_rows;
   local.is_chunked_prefill = continues_rows;
-  local.has_initial_states =
-      begin > 0 ? torch::full(
-                      {1},
-                      /*fill_value=*/true,
-                      torch::TensorOptions().dtype(torch::kBool).device(device))
-                : global_metadata.has_initial_states;
+  if (begin > 0) {
+    thread_local torch::Tensor cached_true_bool;
+    if (!cached_true_bool.defined() || cached_true_bool.device() != device) {
+      cached_true_bool = torch::full(
+          {1},
+          /*fill_value=*/true,
+          torch::TensorOptions().dtype(torch::kBool).device(device));
+    }
+    local.has_initial_states = cached_true_bool;
+  } else {
+    local.has_initial_states = global_metadata.has_initial_states;
+  }
   local.fa3_metadata.fa3_scheduler_metadata = torch::Tensor();
   local.pcp_context = &pcp_context;
 }

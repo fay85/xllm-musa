@@ -175,17 +175,33 @@ __global__ void copy_conv_slot_kernel(const uint64_t* __restrict__ conv_ptrs,
                                       int64_t ckpt_slot,
                                       bool to_ckpt) {
   const int64_t layer = static_cast<int64_t>(blockIdx.y);
-  const int64_t idx =
-      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-      static_cast<int64_t>(threadIdx.x);
-  if (idx >= conv_elems_per_slot) {
-    return;
-  }
   uint16_t* __restrict__ active_ptr =
       reinterpret_cast<uint16_t*>(conv_ptrs[layer]) +
       active_slot * conv_elems_per_slot;
   uint16_t* __restrict__ ckpt_ptr =
       conv_ckpt + (layer * num_ckpt_slots + ckpt_slot) * conv_elems_per_slot;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+      static_cast<int64_t>(threadIdx.x);
+  if ((conv_elems_per_slot & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(active_ptr) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(ckpt_ptr) & 15) == 0) {
+    const int64_t vec_elems = conv_elems_per_slot >> 3;
+    if (idx >= vec_elems) {
+      return;
+    }
+    uint4* __restrict__ a4 = reinterpret_cast<uint4*>(active_ptr);
+    uint4* __restrict__ c4 = reinterpret_cast<uint4*>(ckpt_ptr);
+    if (to_ckpt) {
+      c4[idx] = a4[idx];
+    } else {
+      a4[idx] = c4[idx];
+    }
+    return;
+  }
+  if (idx >= conv_elems_per_slot) {
+    return;
+  }
   if (to_ckpt) {
     ckpt_ptr[idx] = active_ptr[idx];
   } else {
@@ -287,9 +303,15 @@ struct GdnInt8CheckpointPool {
   std::vector<GdnHostSlab> host_slabs;
   std::mutex side_stream_mutex;
   std::optional<c10::musa::MUSAStream> side_stream;
+  std::optional<c10::musa::MUSAStream> demote_stream;
   musaEvent_t main_to_side_event = nullptr;
   musaEvent_t side_done_event = nullptr;
+  musaEvent_t main_to_demote_event = nullptr;
+  musaEvent_t demote_pack_done_event = nullptr;
+  musaEvent_t demote_done_event = nullptr;
   bool side_stream_has_pending = false;
+  bool demote_has_pending_pack = false;
+  bool demote_has_pending_d2h = false;
 
   ~GdnInt8CheckpointPool() {
     if (main_to_side_event != nullptr) {
@@ -299,6 +321,18 @@ struct GdnInt8CheckpointPool {
     if (side_done_event != nullptr) {
       musaEventDestroy(side_done_event);
       side_done_event = nullptr;
+    }
+    if (main_to_demote_event != nullptr) {
+      musaEventDestroy(main_to_demote_event);
+      main_to_demote_event = nullptr;
+    }
+    if (demote_pack_done_event != nullptr) {
+      musaEventDestroy(demote_pack_done_event);
+      demote_pack_done_event = nullptr;
+    }
+    if (demote_done_event != nullptr) {
+      musaEventDestroy(demote_done_event);
+      demote_done_event = nullptr;
     }
     for (auto& slab : host_slabs) {
       if (slab.ptr != nullptr) {
@@ -813,6 +847,29 @@ void sync_side_stream_to_stream(GdnInt8CheckpointPool* pool,
   }
 }
 
+void sync_demote_pack_to_stream(GdnInt8CheckpointPool* pool,
+                                musaStream_t target_stream) {
+  std::lock_guard<std::mutex> lock(pool->side_stream_mutex);
+  if (pool->demote_has_pending_pack &&
+      pool->demote_pack_done_event != nullptr) {
+    CHECK_EQ(
+        musaStreamWaitEvent(target_stream, pool->demote_pack_done_event, 0),
+        musaSuccess);
+    pool->demote_has_pending_pack = false;
+  }
+}
+
+void sync_demote_d2h_to_stream(GdnInt8CheckpointPool* pool,
+                               musaStream_t target_stream) {
+  std::lock_guard<std::mutex> lock(pool->side_stream_mutex);
+  if (pool->demote_has_pending_d2h && pool->demote_done_event != nullptr) {
+    CHECK_EQ(musaStreamWaitEvent(target_stream, pool->demote_done_event, 0),
+             musaSuccess);
+    pool->demote_has_pending_d2h = false;
+    pool->demote_has_pending_pack = false;
+  }
+}
+
 void store_gdn_int8_checkpoint(const std::vector<::xllm::KVCache>& kv_caches,
                                int32_t active_slot_id,
                                int32_t ckpt_logical_id) {
@@ -828,6 +885,7 @@ void store_gdn_int8_checkpoint(const std::vector<::xllm::KVCache>& kv_caches,
   const XLLMOptionalDeviceGuard device_guard(pool->device);
   musaStream_t stream = current_musa_stream(pool->device);
   sync_side_stream_to_stream(pool.get(), stream);
+  sync_demote_pack_to_stream(pool.get(), stream);
 
   const dim3 quant_grid(static_cast<uint32_t>(pool->num_heads),
                         static_cast<uint32_t>(pool->num_layers));
@@ -1052,12 +1110,19 @@ void store_gdn_int8_checkpoint_from_tensors(
                musaSuccess);
     }
     stream = pool->side_stream->stream();
+    if (pool->demote_has_pending_pack &&
+        pool->demote_pack_done_event != nullptr) {
+      CHECK_EQ(musaStreamWaitEvent(stream, pool->demote_pack_done_event, 0),
+               musaSuccess);
+      pool->demote_has_pending_pack = false;
+    }
     CHECK_EQ(musaEventRecord(pool->main_to_side_event, main_stream),
              musaSuccess);
     CHECK_EQ(musaStreamWaitEvent(stream, pool->main_to_side_event, 0),
              musaSuccess);
   } else {
     sync_side_stream_to_stream(pool.get(), main_stream);
+    sync_demote_pack_to_stream(pool.get(), main_stream);
   }
 
   const auto launch_quantize = [&](const auto* src) {
@@ -1221,7 +1286,9 @@ void unpack_gdn_int8_checkpoint_slot(
   CHECK_GE(ckpt_slot, 0);
   CHECK_LT(ckpt_slot, pool->num_ckpt_slots);
   const XLLMOptionalDeviceGuard device_guard(pool->device);
-  sync_side_stream_to_stream(pool.get(), current_musa_stream(pool->device));
+  musaStream_t unpack_stream = current_musa_stream(pool->device);
+  sync_side_stream_to_stream(pool.get(), unpack_stream);
+  sync_demote_pack_to_stream(pool.get(), unpack_stream);
   const int64_t q_bytes =
       pool->num_layers * pool->num_heads * pool->head_v_dim * pool->head_k_dim;
   const int64_t s_bytes =
@@ -1265,11 +1332,44 @@ void demote_gdn_int8_checkpoint_to_host(
       ensure_host_ckpt_slot_ptr(pool.get(), host_slot, &is_pinned);
 
   const XLLMOptionalDeviceGuard device_guard(pool->device);
-  musaStream_t stream = current_musa_stream(pool->device);
-  sync_side_stream_to_stream(pool.get(), stream);
+  musaStream_t main_stream = current_musa_stream(pool->device);
+  const bool use_async_demote =
+      is_pinned && !is_musa_stream_capturing(main_stream);
+
+  musaStream_t exec_stream = main_stream;
+  std::unique_lock<std::mutex> side_lock(pool->side_stream_mutex,
+                                         std::defer_lock);
+  if (use_async_demote) {
+    side_lock.lock();
+    if (!pool->demote_stream.has_value()) {
+      pool->demote_stream = c10::musa::getStreamFromPool(
+          /*isHighPriority=*/false, pool->device.index());
+      CHECK_EQ(musaEventCreateWithFlags(&pool->main_to_demote_event,
+                                        musaEventDisableTiming),
+               musaSuccess);
+      CHECK_EQ(musaEventCreateWithFlags(&pool->demote_pack_done_event,
+                                        musaEventDisableTiming),
+               musaSuccess);
+      CHECK_EQ(musaEventCreateWithFlags(&pool->demote_done_event,
+                                        musaEventDisableTiming),
+               musaSuccess);
+    }
+    exec_stream = pool->demote_stream->stream();
+    if (pool->side_stream_has_pending && pool->side_done_event != nullptr) {
+      CHECK_EQ(musaStreamWaitEvent(exec_stream, pool->side_done_event, 0),
+               musaSuccess);
+    }
+    CHECK_EQ(musaEventRecord(pool->main_to_demote_event, main_stream),
+             musaSuccess);
+    CHECK_EQ(musaStreamWaitEvent(exec_stream, pool->main_to_demote_event, 0),
+             musaSuccess);
+  } else {
+    sync_side_stream_to_stream(pool.get(), main_stream);
+    sync_demote_d2h_to_stream(pool.get(), main_stream);
+  }
 
   const dim3 pack_grid(64u, static_cast<uint32_t>(pool->num_layers));
-  pack_gdn_ckpt_slot_to_staging_kernel<<<pack_grid, 256, 0, stream>>>(
+  pack_gdn_ckpt_slot_to_staging_kernel<<<pack_grid, 256, 0, exec_stream>>>(
       reinterpret_cast<const uint8_t*>(pool->qdata.data_ptr()),
       reinterpret_cast<const uint8_t*>(pool->scale.data_ptr()),
       reinterpret_cast<const uint8_t*>(pool->conv_ckpt.data_ptr()),
@@ -1282,16 +1382,26 @@ void demote_gdn_int8_checkpoint_to_host(
       pool->q_slot_bytes,
       pool->s_slot_bytes);
   check_musa_kernel_launch("pack_gdn_ckpt_slot_to_staging_kernel");
+  if (use_async_demote) {
+    CHECK_EQ(musaEventRecord(pool->demote_pack_done_event, exec_stream),
+             musaSuccess);
+    pool->demote_has_pending_pack = true;
+  }
 
   CHECK_EQ(musaMemcpyAsync(dst_host,
                            pool->staging_buf.data_ptr(),
                            static_cast<size_t>(pool->total_slot_bytes),
                            musaMemcpyDeviceToHost,
-                           stream),
+                           exec_stream),
            musaSuccess)
       << "Failed D2H demote of GDN Int8 checkpoint to Host L2";
-  if (!is_pinned) {
-    musaStreamSynchronize(stream);
+  if (use_async_demote) {
+    CHECK_EQ(musaEventRecord(pool->demote_done_event, exec_stream),
+             musaSuccess);
+    pool->demote_has_pending_d2h = true;
+    side_lock.unlock();
+  } else if (!is_pinned) {
+    musaStreamSynchronize(exec_stream);
   }
   LOG_FIRST_N(INFO, 6)
       << "MUSA GDN Int8 Checkpoint L1->Host L2 demote: hbm_slot=" << hbm_slot
@@ -1326,6 +1436,9 @@ void restore_gdn_int8_checkpoint(std::vector<::xllm::KVCache>& kv_caches,
     scales = reinterpret_cast<const __mt_bfloat16*>(pool->scale.data_ptr());
     conv_src = reinterpret_cast<uint16_t*>(pool->conv_ckpt.data_ptr());
   } else {
+    // Host L2 restore reuses staging_buf and may read a freshly demoted slot:
+    // ensure any in-flight async demote D2H has finished before H2D restore.
+    sync_demote_d2h_to_stream(pool.get(), stream);
     const int64_t host_slot = ckpt_offset - pool->num_ckpt_slots;
     bool is_pinned = false;
     const uint8_t* src_host =

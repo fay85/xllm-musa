@@ -152,8 +152,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const KVCacheShape& target_kv_cache_shape) const override;
 
   // prepare inputs for draft model at Prefill phase.
-  void prepare_prefill_inputs(const ForwardInput& inputs,
-                              ForwardInput& prefill_inputs);
+  void prepare_prefill_inputs(
+      const ForwardInput& inputs,
+      ForwardInput& prefill_inputs,
+      std::vector<int64_t>* placeholder_positions = nullptr);
   void prepare_draft_sampling(SamplingParameters& sampling_params) const;
   bool supports_expanded_spec_verify() const;
   // Whether verify attention gets one expanded decode row per verify token.

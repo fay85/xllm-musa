@@ -1911,7 +1911,8 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
 
   // MTP path that depends on hidden states.
   ForwardInput prefill_input;
-  prepare_prefill_inputs(input, prefill_input);
+  std::vector<int64_t> draft_placeholder_positions;
+  prepare_prefill_inputs(input, prefill_input, &draft_placeholder_positions);
 
   // prepare input for draft model
   auto& embeddings = output.sample_output.embeddings;
@@ -1962,13 +1963,29 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
         constexpr int32_t root_rank = 0;
         const bool is_tp_root = !has_tp_peer || tp_group->rank() == root_rank;
         const bool is_cp_root = cp_group->rank() == root_rank;
-        sampled_tokens_host = is_tp_root
-                                  ? speculative::copy_prefill_metadata_to_cpu(
-                                        sampled, sampled.scalar_type())
-                                  : torch::empty(sampled.sizes(),
-                                                 sampled.options()
-                                                     .device(torch::kCPU)
-                                                     .pinned_memory(true));
+        if (is_tp_root) {
+          sampled_tokens_host = speculative::copy_prefill_metadata_to_cpu(
+              sampled, sampled.scalar_type());
+        } else if (sampled.dim() == 1 && sampled.numel() <= 64 &&
+                   (sampled.scalar_type() == torch::kInt64 ||
+                    sampled.scalar_type() == torch::kInt32)) {
+          // Reuse a static pinned staging buffer to avoid ~250us musaHostAlloc
+          // on every prefill request on non-root ranks.
+          thread_local torch::Tensor pinned_i64;
+          thread_local torch::Tensor pinned_i32;
+          torch::Tensor& pool =
+              sampled.scalar_type() == torch::kInt64 ? pinned_i64 : pinned_i32;
+          if (!pool.defined() || pool.numel() < sampled.numel()) {
+            pool = torch::empty(
+                {std::max<int64_t>(64, sampled.numel())},
+                sampled.options().device(torch::kCPU).pinned_memory(true));
+          }
+          sampled_tokens_host = pool.narrow(0, 0, sampled.numel());
+        } else {
+          sampled_tokens_host = torch::empty(
+              sampled.sizes(),
+              sampled.options().device(torch::kCPU).pinned_memory(true));
+        }
         if (has_tp_peer) {
           musa_broadcast_host_metadata(
               tp_group, sampled_tokens_host, root_rank);
@@ -2002,6 +2019,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     if (defer_pcp_state_sync) {
       prefill_input.input_params.defer_pcp_state_sync = true;
     }
+    bool token_ids_patched_on_device = false;
     if (output.sample_output.next_tokens.defined()) {
       const auto& sampled = output.sample_output.next_tokens;
       if (!sampled_tokens_host.defined()) {
@@ -2011,12 +2029,45 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
                                         sampled, sampled.scalar_type());
       }
       replace_host_token_placeholders(prefill_input, -1, sampled_tokens_host);
+#if defined(USE_MUSA)
+      // Fast path: draft token_ids were pre-uploaded on prepare_stream_ during
+      // target prefill. Patch only the sampled placeholder index(es) on GPU to
+      // avoid a ~700us synchronous pageable 32KB H2D copy + allocations.
+      if (prefill_input.token_ids.defined() &&
+          prefill_input.token_ids.device() ==
+              prefill_input.positions.device() &&
+          prefill_input.token_ids.scalar_type() ==
+              prefill_input.positions.scalar_type() &&
+          prefill_input.token_ids.numel() ==
+              prefill_input.token_ids_host.numel() &&
+          !draft_placeholder_positions.empty() &&
+          static_cast<int64_t>(draft_placeholder_positions.size()) ==
+              sampled.numel() &&
+          draft_placeholder_positions.size() <= 16) {
+        torch::Tensor sampled_flat = sampled.flatten();
+        for (size_t idx = 0; idx < draft_placeholder_positions.size(); ++idx) {
+          prefill_input.token_ids.narrow(0, draft_placeholder_positions[idx], 1)
+              .copy_(sampled_flat.narrow(0, static_cast<int64_t>(idx), 1),
+                     /*non_blocking=*/true);
+        }
+        token_ids_patched_on_device = true;
+      }
+#endif
+    } else if (prefill_input.token_ids.defined() &&
+               prefill_input.token_ids.device() ==
+                   prefill_input.positions.device() &&
+               prefill_input.token_ids.scalar_type() ==
+                   prefill_input.positions.scalar_type() &&
+               prefill_input.token_ids.numel() ==
+                   prefill_input.token_ids_host.numel()) {
+      token_ids_patched_on_device = true;
     }
-    // Send the final token IDs only once. The pinned CPU tensor must remain
-    // unchanged while the asynchronous H2D copy is in flight.
-    prefill_input.token_ids = safe_to(prefill_input.token_ids_host,
-                                      prefill_input.positions.options(),
-                                      /*non_blocking=*/true);
+    if (!token_ids_patched_on_device) {
+      // Fallback: send the final token IDs from CPU host tensor.
+      prefill_input.token_ids = safe_to(prefill_input.token_ids_host,
+                                        prefill_input.positions.options(),
+                                        /*non_blocking=*/true);
+    }
     prefill_input.device_tensors_ready = true;
     record_metadata_ready_event(*compute_stream_, prefill_input);
   }
@@ -2130,8 +2181,10 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   return output;
 }
 
-void MTPWorkerImpl::prepare_prefill_inputs(const ForwardInput& input,
-                                           ForwardInput& prefill_input) {
+void MTPWorkerImpl::prepare_prefill_inputs(
+    const ForwardInput& input,
+    ForwardInput& prefill_input,
+    std::vector<int64_t>* placeholder_positions) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   // The draft model feeds on the target's hidden states (input_embedding set
   // below), never on raw multimodal input: strip mm_data before input.to() so
@@ -2184,6 +2237,9 @@ void MTPWorkerImpl::prepare_prefill_inputs(const ForwardInput& input,
   int32_t start_idx = 0;
   std::vector<int32_t> new_token_ids;
   new_token_ids.reserve(token_ids.numel());
+  if (placeholder_positions != nullptr) {
+    placeholder_positions->clear();
+  }
   for (int32_t i = 0; i < input_params.meta.num_sequences; ++i) {
     int32_t q_len = input_params.get_q_seq_len(i);
     Slice<int32_t> tokens_ids_slice_i =
@@ -2192,12 +2248,55 @@ void MTPWorkerImpl::prepare_prefill_inputs(const ForwardInput& input,
     new_token_ids.insert(new_token_ids.end(),
                          tokens_ids_slice_i.begin(),
                          tokens_ids_slice_i.end());
+    if (placeholder_positions != nullptr && extra_token_ids[i] == -1) {
+      placeholder_positions->push_back(
+          static_cast<int64_t>(new_token_ids.size()));
+    }
     new_token_ids.emplace_back(extra_token_ids[i]);
   }
   prefill_input.device_tensors_ready = false;
   prefill_input.token_ids_host =
       specBuilder::make_cpu_int_tensor(new_token_ids);
-  // The compute stream fills the sampled-token placeholders before H2D.
+#if defined(USE_MUSA)
+  // Pre-upload shifted token_ids on prepare_stream_ while target prefill is
+  // executing on compute_stream_, so step_prefill only patches the 1 sampled
+  // placeholder on-device instead of copying 32KB synchronously afterwards.
+  if (placeholder_positions != nullptr && prefill_input.positions.defined() &&
+      !new_token_ids.empty()) {
+    const auto target_dtype = prefill_input.positions.scalar_type();
+    if (target_dtype == torch::kInt64 || target_dtype == torch::kInt32) {
+      const int64_t n = static_cast<int64_t>(new_token_ids.size());
+      // Reuse a persistent pinned staging buffer so async H2D never races with
+      // musaFreeHost and avoids per-request musaHostAlloc overhead.
+      thread_local torch::Tensor prefill_tok_pinned_i64;
+      thread_local torch::Tensor prefill_tok_pinned_i32;
+      torch::Tensor& pool = target_dtype == torch::kInt64
+                                ? prefill_tok_pinned_i64
+                                : prefill_tok_pinned_i32;
+      if (!pool.defined() || pool.numel() < n) {
+        pool = torch::empty({std::max<int64_t>(8192, n)},
+                            torch::TensorOptions()
+                                .dtype(target_dtype)
+                                .device(torch::kCPU)
+                                .pinned_memory(true));
+      }
+      torch::Tensor pinned_src = pool.narrow(0, 0, n);
+      if (target_dtype == torch::kInt64) {
+        int64_t* dst = pinned_src.data_ptr<int64_t>();
+        for (int64_t idx = 0; idx < n; ++idx) {
+          dst[idx] = static_cast<int64_t>(new_token_ids[idx]);
+        }
+      } else {
+        std::memcpy(pinned_src.data_ptr<int32_t>(),
+                    new_token_ids.data(),
+                    static_cast<size_t>(n) * sizeof(int32_t));
+      }
+      prefill_input.token_ids = pinned_src.to(prefill_input.positions.options(),
+                                              /*non_blocking=*/true);
+    }
+  }
+#endif
+  // The compute stream patches the sampled-token placeholders on-device.
   record_metadata_ready_event(*prepare_stream_, prefill_input);
 }
 
