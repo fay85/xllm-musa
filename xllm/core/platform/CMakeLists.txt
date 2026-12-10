@@ -17,8 +17,6 @@ cc_library(
     shared_vmm_allocator.h
     vmm_torch_allocator.h
     graph_pool_ref.h
-    $<$<BOOL:${USE_MUSA}>:musa_graph_handle.h>
-    $<$<BOOL:${USE_MUSA}>:musa_vmm_capture_pool.h>
     sleepable_allocator.h
     batch_memcpy.h
     layer_synchronizer.h
@@ -31,10 +29,13 @@ cc_library(
     $<$<BOOL:${USE_CUDA}>:cuda/cuda_utils.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_batch_memcpy.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_csrc_guards.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_graph_handle.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_host_memory.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_model_compute_stream.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_utils.h>
-    $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_vmm_capture_pool.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_vmm_torch_allocator.h>
     $<$<BOOL:${USE_CUDA}>:cuda_profiler.h>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:torch_profiler.h>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MUSA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>>:numa_utils.h>

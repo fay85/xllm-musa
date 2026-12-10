@@ -30,7 +30,7 @@ limitations under the License.
 #include <optional>
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
-#include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa/musa_graph_handle.h"
 
 namespace xllm::layer {
 

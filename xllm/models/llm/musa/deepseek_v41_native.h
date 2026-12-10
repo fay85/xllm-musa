@@ -52,7 +52,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/musa/deepseek_v41/request_metadata.h"
 #include "core/layers/musa/deepseek_v41/state_checkpoint.h"
 #include "core/layers/musa/deepseek_v41/text_model.h"
-#include "core/platform/musa_model_compute_stream.h"
+#include "core/platform/musa/musa_model_compute_stream.h"
 #include "core/util/env_var.h"
 #include "models/llm/musa/deepseek_v41_checkpoint.h"
 #include "models/model_registry.h"

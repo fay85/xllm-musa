@@ -34,8 +34,8 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <shared_mutex>
 #include <unordered_map>
 #include "core/platform/cuda/device_capture_lock.h"
-#include "core/platform/musa_graph_handle.h"
-#include "core/platform/musa_model_compute_stream.h"
+#include "core/platform/musa/musa_graph_handle.h"
+#include "core/platform/musa/musa_model_compute_stream.h"
 #include "core/util/env_var.h"
 #include "models/llm/musa/deepseek_v41_checkpoint.h"
 #include "models/model_registry.h"

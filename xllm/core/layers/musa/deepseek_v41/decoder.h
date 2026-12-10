@@ -36,7 +36,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
 #include <musa_runtime.h>
-#include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa/musa_graph_handle.h"
 
 namespace xllm::layer {
 

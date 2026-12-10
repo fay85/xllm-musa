@@ -22,7 +22,7 @@ limitations under the License.
 #include <mutex>
 #include <unordered_map>
 
-#include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa/musa_graph_handle.h"
 #include "core/util/env_var.h"
 
 namespace xllm::layer {

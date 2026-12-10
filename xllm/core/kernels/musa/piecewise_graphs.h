@@ -20,7 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kernels/musa/attention_runner.h"
-#include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa/musa_graph_handle.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::runtime::musa {

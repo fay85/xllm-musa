@@ -23,7 +23,7 @@ limitations under the License.
 #include <mutex>
 
 #include "core/platform/shared_vmm_allocator.h"
-#include "core/platform/vmm_torch_allocator.h"
+#include "core/platform/musa/musa_vmm_torch_allocator.h"
 
 namespace xllm {
 

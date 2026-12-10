@@ -25,7 +25,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include "core/layers/musa/deepseek_v41/rms_norm.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
-#include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa/musa_graph_handle.h"
 #include "core/util/env_var.h"
 namespace xllm::layer {
 

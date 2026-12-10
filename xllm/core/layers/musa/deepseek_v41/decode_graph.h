@@ -32,7 +32,7 @@ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/layers/musa/deepseek_v41/state_checkpoint.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
-#include "core/platform/musa_graph_handle.h"
+#include "core/platform/musa/musa_graph_handle.h"
 
 namespace xllm::layer {
 
