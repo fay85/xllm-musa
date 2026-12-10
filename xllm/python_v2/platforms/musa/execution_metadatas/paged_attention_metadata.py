@@ -39,6 +39,7 @@ class PagedAttentionMetadata:
     is_prefill: bool
     is_graph: bool = False
     schedulers: dict[tuple[object, ...], torch.Tensor] = field(default_factory=dict)
+    graph_scheduler: torch.Tensor | None = None
 
     def reset_step(self) -> None:
         self.schedulers.clear()
@@ -48,13 +49,23 @@ class PagedAttentionMetadataBuilder:
     metadata_type = PagedAttentionMetadata
 
     def __init__(
-        self, layer_ids: Sequence[int], kv_heads: int, head_dim: int, max_model_len: int, *, query_width: int = 1
+        self,
+        layer_ids: Sequence[int],
+        kv_heads: int,
+        head_dim: int,
+        max_model_len: int,
+        *,
+        query_width: int = 1,
+        num_heads: int = 0,
     ) -> None:
         self._query_width = query_width
         self._layer_ids = tuple(layer_ids)
         self._geometry = (kv_heads, head_dim)
+        self._num_heads = num_heads
         self._max_model_len = max_model_len
         self._max_blocks = 0
+        self._page_size = 0
+        self._kv_dtype: torch.dtype | None = None
         self._caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     @classmethod
@@ -73,7 +84,14 @@ class PagedAttentionMetadataBuilder:
         maximum = int(config.get("max_model_len", config.get("max_position_embeddings", 262144)))
         if maximum <= 0:
             raise ValueError("max_model_len must be positive")
-        return cls(ids, max(1, heads // tp), dim, maximum, query_width=int(config.get("query_width", 1)))
+        return cls(
+            ids,
+            max(1, heads // tp),
+            dim,
+            maximum,
+            query_width=int(config.get("query_width", 1)),
+            num_heads=max(1, query_heads // tp) if query_heads > 0 else 0,
+        )
 
     def bind_kv_caches(self, caches: Sequence[object]) -> None:
         normalized = normalize_layer_caches(caches)
@@ -99,6 +117,8 @@ class PagedAttentionMetadataBuilder:
             bound[layer] = key, value
         self._caches = bound
         self._max_blocks = (self._max_model_len + shape[1] - 1) // shape[1]
+        self._page_size = shape[1]
+        self._kv_dtype = next(iter(bound.values()))[0].dtype
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
         if not isinstance(metadata, AttentionMetadataView):
@@ -167,6 +187,44 @@ class PagedAttentionMetadataBuilder:
             and (metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)),
         )
 
+    def _build_graph_scheduler(
+        self,
+        requests: int,
+        kv_seq_lens: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seq_len: int,
+    ) -> torch.Tensor | None:
+        if (
+            kv_seq_lens.device.type != "musa"
+            or self._num_heads <= 0
+            or self._page_size <= 0
+            or self._kv_dtype is None
+        ):
+            return None
+        import os
+
+        if os.environ.get("XLLM_FA3_GRAPH_DYNAMIC_SPLIT", "1") == "0":
+            return None
+        from flash_attn_interface import get_scheduler_metadata
+
+        kv_heads, head_dim = self._geometry
+        width = self._query_width
+        return get_scheduler_metadata(
+            batch_size=requests,
+            max_seqlen_q=width,
+            max_seqlen_k=max(max_seq_len, width),
+            num_heads_q=self._num_heads,
+            num_heads_kv=kv_heads,
+            headdim=head_dim,
+            headdim_v=head_dim,
+            cache_seqlens=kv_seq_lens,
+            qkv_dtype=self._kv_dtype,
+            cu_seqlens_q=cu_seqlens if width > 1 else None,
+            page_size=self._page_size,
+            causal=True,
+            num_splits=0,
+        )
+
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
         current = self.build(input_batch, metadata)
         dummy = input_batch.is_dummy and input_batch.num_reqs == 0
@@ -179,18 +237,22 @@ class PagedAttentionMetadataBuilder:
         if rows % width:
             raise ValueError("Paged attention graph capacities must contain complete queries")
         requests = rows // width
+        kv_seq_lens = torch.full((requests,), width, dtype=torch.int32, device=device)
+        cu_seqlens = torch.arange(requests + 1, dtype=torch.int32, device=device) * width
+        graph_scheduler = self._build_graph_scheduler(requests, kv_seq_lens, cu_seqlens, width)
         return self.metadata_type(
             self._caches,
             torch.full((rows,), -1, dtype=torch.int32, device=device),
             torch.zeros(requests, self._max_blocks, dtype=torch.int32, device=device),
-            torch.full((requests,), width, dtype=torch.int32, device=device),
-            torch.arange(requests + 1, dtype=torch.int32, device=device) * width,
+            kv_seq_lens,
+            cu_seqlens,
             (width,) * requests,
             (width,) * requests,
             width,
             self._max_model_len,
             False,
             True,
+            graph_scheduler=graph_scheduler,
         )
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
@@ -220,3 +282,14 @@ class PagedAttentionMetadataBuilder:
             persistent_metadata.kv_seq_lens[:requests].fill_(self._query_width)
         else:
             persistent_metadata.kv_seq_lens[:requests].copy_(current.kv_seq_lens)
+        if persistent_metadata.graph_scheduler is not None:
+            capacity_reqs = persistent_metadata.kv_seq_lens.numel()
+            live_max_kv = self._query_width if dummy else max(current.max_seq_len, self._query_width)
+            fresh = self._build_graph_scheduler(
+                capacity_reqs,
+                persistent_metadata.kv_seq_lens,
+                persistent_metadata.cu_seqlens,
+                live_max_kv,
+            )
+            if fresh is not None and fresh.shape == persistent_metadata.graph_scheduler.shape:
+                persistent_metadata.graph_scheduler.copy_(fresh)
