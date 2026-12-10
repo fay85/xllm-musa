@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "linear.h"
 #if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/layers/musa/musa_fp8_linear.h"
 #include "kernels/musa/musa_ops_api.h"
 #include "layers/musa/linear_block_fp8.h"
@@ -1550,9 +1551,9 @@ void QKVParallelLinearImpl::load_state_dict(
 #if defined(USE_MUSA)
   if (is_block_fp8) {
     if (!block_fp8_resolved_unquantized_) {
-      const int64_t kv_world_size =
-          num_kv_head_replicas_ > 1 ? world_size_ / num_kv_head_replicas_
-                                    : world_size_;
+      const int64_t kv_world_size = num_kv_head_replicas_ > 1
+                                        ? world_size_ / num_kv_head_replicas_
+                                        : world_size_;
       const std::vector<int64_t> block_fp8_scale_rows = {
           num_heads_ * head_size_ * world_size_,
           num_kv_heads_ * head_size_ * kv_world_size,
@@ -1867,15 +1868,24 @@ torch::Tensor RowParallelLinearImpl::forward_block_fp8_quantized(
   auto bias = bias_.defined() && rank_ == 0
                   ? std::optional<torch::Tensor>(bias_)
                   : std::nullopt;
+  std::optional<torch::Tensor> ipc_output;
+  if (enable_result_reduction_ && world_size_ > 1) {
+    ipc_output = xllm::musa_get_tp_custom_allreduce_input_buffer(
+        process_group_, {input.size(0), weight_.size(0)}, torch::kBFloat16);
+  }
   torch::Tensor output =
       musa::block_fp8_quantized_forward(input,
                                         input_scale,
                                         weight_,
                                         weight_scale_inv_,
                                         bias,
-                                        matmul_output_buffer_);
+                                        matmul_output_buffer_,
+                                        ipc_output);
   if (enable_result_reduction_ && world_size_ > 1) {
     output = xllm::parallel_state::reduce(output, process_group_);
+    if (ipc_output.has_value() && output.data_ptr() == ipc_output->data_ptr()) {
+      output = output.clone();
+    }
   }
   return output;
 }
@@ -1923,6 +1933,9 @@ torch::Tensor RowParallelLinearImpl::forward_impl(
   const bool skip_scatter =
       use_fc1_reduce && fc1_ctx && is_sequence_sharded(*fc1_ctx);
 
+#if defined(USE_MUSA)
+  std::optional<torch::Tensor> musa_ipc_output;
+#endif
   torch::Tensor output;
   if (quant_args_.quant_method() == kQuantMethodSmoothquant) {
     log_mmrs_quant_skip(reduce_mode, fc1_ctx, "smoothquant", input);
@@ -1951,8 +1964,22 @@ torch::Tensor RowParallelLinearImpl::forward_impl(
     if (!input_is_parallelized_ && !skip_scatter) {
       input = xllm::parallel_state::scatter(input, process_group_);
     }
-    output = musa::block_fp8_or_bf16_forward(
-        input, weight_, weight_scale_inv_, bias, matmul_output_buffer_);
+    if (reduce_mode == RowParallelReduceMode::ALL_REDUCE &&
+        enable_result_reduction_ && world_size_ > 1 && input.dim() >= 1) {
+      std::vector<int64_t> out_shape = input.sizes().vec();
+      out_shape.back() = weight_.size(0);
+      const torch::ScalarType out_dtype =
+          weight_.scalar_type() == torch::kFloat8_e4m3fn ? torch::kBFloat16
+                                                         : input.scalar_type();
+      musa_ipc_output = xllm::musa_get_tp_custom_allreduce_input_buffer(
+          process_group_, out_shape, out_dtype);
+    }
+    output = musa::block_fp8_or_bf16_forward(input,
+                                             weight_,
+                                             weight_scale_inv_,
+                                             bias,
+                                             matmul_output_buffer_,
+                                             musa_ipc_output);
 #endif
   } else if (quant_args_.quant_method() == kQuantMethodFp8) {
     log_mmrs_quant_skip(reduce_mode, fc1_ctx, "fp8", input);
@@ -2178,6 +2205,12 @@ torch::Tensor RowParallelLinearImpl::forward_impl(
 
   if (enable_result_reduction_ && world_size_ > 1) {
     output = xllm::parallel_state::reduce(output, process_group_);
+#if defined(USE_MUSA)
+    if (musa_ipc_output.has_value() &&
+        output.data_ptr() == musa_ipc_output->data_ptr()) {
+      output = output.clone();
+    }
+#endif
   }
   return output;
 }

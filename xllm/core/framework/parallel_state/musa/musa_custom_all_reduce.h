@@ -55,6 +55,14 @@ class MusaCustomAllReduce {
   // fixed at group initialization; unsupported tensors retain the MCCL path.
   std::optional<torch::Tensor> allreduce_tp(torch::Tensor& input);
 
+  // Returns a non-owning contiguous view over buffer_ptrs_[rank_] when eager
+  // TP custom all-reduce will consume it directly (skipping D2D copy).
+  // Returns std::nullopt during stream capture, for oversized/MCCL-routed
+  // tensors, or when unsupported.
+  std::optional<torch::Tensor> get_tp_input_buffer(
+      torch::IntArrayRef sizes,
+      torch::ScalarType dtype) const;
+
   void finalize_graph_buffers();
   void long_prefill_host_barrier();
   void broadcast_host_metadata(torch::Tensor& tensor, int32_t root_rank);
@@ -85,6 +93,7 @@ class MusaCustomAllReduce {
   bool enable_tp_allreduce_ = false;
   bool fully_connected_ = true;
   int64_t max_size_bytes_ = 8 * 1024 * 1024;
+  int64_t tp_eager_max_bytes_ = 8 * 1024 * 1024;
   int64_t custom_ar_handle_ = 0;
   std::vector<int64_t> meta_ptrs_;
   std::vector<int64_t> buffer_ptrs_;
@@ -109,6 +118,11 @@ std::optional<torch::Tensor> musa_allreduce_custom(
 std::optional<torch::Tensor> musa_allreduce_tp_custom(
     ProcessGroup* process_group,
     torch::Tensor& input);
+
+std::optional<torch::Tensor> musa_get_tp_custom_allreduce_input_buffer(
+    ProcessGroup* process_group,
+    torch::IntArrayRef sizes,
+    torch::ScalarType dtype);
 
 std::vector<c10::DeviceIndex> musa_custom_allreduce_devices();
 

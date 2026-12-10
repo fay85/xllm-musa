@@ -120,11 +120,13 @@ void all_reduce(int64_t handle,
   TORCH_CHECK(!pre_registered_graph_buffer || buffer != nullptr);
   if (buffer != nullptr && !defer_graph_registration) {
     TORCH_CHECK(input_bytes <= registered_buffer_size);
-    CUDACHECK(cudaMemcpyAsync(buffer,
-                              input.data_ptr(),
-                              static_cast<size_t>(input_bytes),
-                              cudaMemcpyDeviceToDevice,
-                              stream));
+    if (buffer != input.data_ptr()) {
+      CUDACHECK(cudaMemcpyAsync(buffer,
+                                input.data_ptr(),
+                                static_cast<size_t>(input_bytes),
+                                cudaMemcpyDeviceToDevice,
+                                stream));
+    }
   } else if (buffer == nullptr) {
     buffer = input.data_ptr();
   }

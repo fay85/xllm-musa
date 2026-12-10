@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -221,6 +222,18 @@ std::optional<torch::Tensor> musa_allreduce_tp_custom(
   return musa_process_group->allreduce_tp_custom(input);
 }
 
+std::optional<torch::Tensor> musa_get_tp_custom_allreduce_input_buffer(
+    ProcessGroup* process_group,
+    torch::IntArrayRef sizes,
+    torch::ScalarType dtype) {
+  ProcessGroupImpl* musa_process_group =
+      dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (musa_process_group == nullptr) {
+    return std::nullopt;
+  }
+  return musa_process_group->get_tp_custom_allreduce_input_buffer(sizes, dtype);
+}
+
 ScopedMusaVerifyGraphCustomAllReduce::ScopedMusaVerifyGraphCustomAllReduce(
     bool is_verify_graph)
     : previous_(g_capturing_verify_graph) {
@@ -250,6 +263,20 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
       store_(std::move(store)),
       enable_tp_allreduce_(
           util::get_bool_env("XLLM_MUSA_ENABLE_TP_CUSTOM_AR", true)) {
+  if (group_name_ == "tp_group" && enable_tp_allreduce_ &&
+      world_size_ == kVerifyGraphTpSize) {
+    tp_eager_max_bytes_ = 4 * 1024 * 1024;
+    if (const char* env_max =
+            std::getenv("XLLM_MUSA_TP_CUSTOM_AR_EAGER_MAX_BYTES")) {
+      char* end = nullptr;
+      const long long parsed = std::strtoll(env_max, &end, 10);
+      CHECK(end != env_max && *end == '\0' && parsed >= 0)
+          << "Invalid XLLM_MUSA_TP_CUSTOM_AR_EAGER_MAX_BYTES: " << env_max;
+      tp_eager_max_bytes_ = static_cast<int64_t>(parsed);
+    }
+  } else {
+    tp_eager_max_bytes_ = max_size_bytes_;
+  }
   if (group_name_ == "tp_group" && world_size_ > 1) {
     CHECK(store_ != nullptr);
     const std::string prefix = "xllm_custom_ar/tp_group/generic_policy/";
@@ -258,10 +285,14 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
     for (int32_t peer = 0; peer < world_size_; ++peer) {
       keys.emplace_back(prefix + std::to_string(peer));
     }
-    const std::vector<uint8_t> policy{
+    std::vector<uint8_t> policy{
         static_cast<uint8_t>(enable_tp_allreduce_),
         static_cast<uint8_t>(enable_tp_allreduce_ &&
                              world_size_ == kVerifyGraphTpSize)};
+    for (int i = 0; i < 8; ++i) {
+      policy.push_back(static_cast<uint8_t>(
+          (static_cast<uint64_t>(tp_eager_max_bytes_) >> (i * 8)) & 0xff));
+    }
     store_->set(keys[rank_], policy);
     store_->wait(keys);
     for (const std::string& key : keys) {
@@ -271,7 +302,8 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
     LOG(INFO) << "[MUSA_TP_REDUCE_POLICY] group=" << group_name_
               << ", rank=" << rank_ << ", world_size=" << world_size_
               << ", enabled=" << enable_tp_allreduce_
-              << ", max_bytes=" << max_size_bytes_;
+              << ", max_bytes=" << max_size_bytes_
+              << ", eager_max_bytes=" << tp_eager_max_bytes_;
   }
   // cp_group is the prefill context-parallel pair. It uses the same two-stage
   // algorithm as the world group; one-stage stays limited to non-generic TP.
@@ -309,7 +341,8 @@ MusaCustomAllReduce::~MusaCustomAllReduce() {
     g_long_prefill_generations.erase(this);
   }
   const c10::DeviceGuard device_guard(device_);
-  for (auto* graph : {verify_graph_buffers_.get(), prefill_graph_buffers_.get()}) {
+  for (auto* graph :
+       {verify_graph_buffers_.get(), prefill_graph_buffers_.get()}) {
     if (graph == nullptr) {
       continue;
     }
@@ -370,9 +403,8 @@ void MusaCustomAllReduce::long_prefill_host_barrier() {
   }
 }
 
-
 void MusaCustomAllReduce::broadcast_host_metadata(torch::Tensor& tensor,
-                                                 int32_t root_rank) {
+                                                  int32_t root_rank) {
   CHECK(store_ != nullptr);
   CHECK(tensor.device().is_cpu() && tensor.is_contiguous());
   CHECK_GE(root_rank, 0);
@@ -397,7 +429,8 @@ void MusaCustomAllReduce::broadcast_host_metadata(torch::Tensor& tensor,
   }
 
   const auto* bytes = static_cast<const uint8_t*>(tensor.const_data_ptr());
-  store_->set(payload_key, std::vector<uint8_t>(bytes, bytes + tensor.nbytes()));
+  store_->set(payload_key,
+              std::vector<uint8_t>(bytes, bytes + tensor.nbytes()));
   std::vector<std::string> acknowledgements;
   for (int32_t rank = 0; rank < world_size_; ++rank) {
     if (rank != root_rank) {
@@ -415,7 +448,8 @@ void musa_broadcast_host_metadata(ProcessGroup* process_group,
                                   torch::Tensor& tensor,
                                   int32_t root_rank) {
   auto* musa_group = dynamic_cast<ProcessGroupImpl*>(process_group);
-  CHECK(musa_group != nullptr) << "Host metadata broadcast requires a MUSA group";
+  CHECK(musa_group != nullptr)
+      << "Host metadata broadcast requires a MUSA group";
   musa_group->broadcast_host_metadata(tensor, root_rank);
 }
 
@@ -444,7 +478,12 @@ void MusaCustomAllReduce::init() {
   // the existing world-group policy also uses two-stage communication.
   const bool tp2_generic =
       enable_tp_allreduce_ && group_name_ == "tp_group" && world_size_ == 2;
-  const int64_t algorithm = group_name_ == "tp_group" && !tp2_generic ? 1 : 2;
+  const bool tp4_generic =
+      enable_tp_allreduce_ && group_name_ == "tp_group" && world_size_ == 4;
+  // TP4 uses size-based dispatch (0): <512KB -> 1-stage (decode), >=512KB ->
+  // 2-stage.
+  const int64_t algorithm =
+      tp4_generic ? 0 : (group_name_ == "tp_group" && !tp2_generic ? 1 : 2);
   custom_ar_handle_ =
       op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
   op_set_algorithm(custom_ar_handle_, algorithm);
@@ -608,10 +647,11 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce(
                   capture_buffers->staging[rank_],
                   max_size_bytes_,
                   /*pre_registered_graph_buffer=*/true);
-    LOG_FIRST_N(INFO, 1)
-        << (g_capturing_verify_graph ? "[MUSA_TP4_VERIFY_GRAPH_CUSTOM_AR] "
-                                     : "[MUSA_TP4_PREFILL_GRAPH_CUSTOM_AR] ")
-        << "capturing rank=" << rank_ << " shape=" << input.sizes();
+    LOG_FIRST_N(INFO, 1) << (g_capturing_verify_graph
+                                 ? "[MUSA_TP4_VERIFY_GRAPH_CUSTOM_AR] "
+                                 : "[MUSA_TP4_PREFILL_GRAPH_CUSTOM_AR] ")
+                         << "capturing rank=" << rank_
+                         << " shape=" << input.sizes();
     return output;
   }
   const char* graph_two_shot = std::getenv("XLLM_DSV4_GRAPH_TP_BF16_TWO_SHOT");
@@ -675,8 +715,7 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_in_slices(
   torch::Tensor flat_input = input.view({-1});
   torch::Tensor output = torch::empty_like(input);
   torch::Tensor flat_output = output.view({-1});
-  for (int64_t offset = 0; offset < flat_input.numel();
-       offset += slice_elems) {
+  for (int64_t offset = 0; offset < flat_input.numel(); offset += slice_elems) {
     const int64_t count = std::min(slice_elems, flat_input.numel() - offset);
     torch::Tensor in_slice = flat_input.narrow(/*dim=*/0, offset, count);
     const std::optional<torch::Tensor> reduced =
@@ -689,12 +728,75 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_in_slices(
   return output;
 }
 
+std::optional<torch::Tensor> MusaCustomAllReduce::get_tp_input_buffer(
+    torch::IntArrayRef sizes,
+    torch::ScalarType dtype) const {
+  if (!enable_tp_allreduce_ || !enabled_ || group_name_ != "tp_group" ||
+      world_size_ <= 1) {
+    return std::nullopt;
+  }
+  if (buffer_ptrs_.empty() || rank_ < 0 ||
+      rank_ >= static_cast<int32_t>(buffer_ptrs_.size()) ||
+      buffer_ptrs_[rank_] == 0 || (buffer_ptrs_[rank_] % 16 != 0)) {
+    return std::nullopt;
+  }
+  if (!supported_dtype(dtype) || sizes.empty()) {
+    return std::nullopt;
+  }
+  int64_t numel = 1;
+  for (const int64_t dim : sizes) {
+    if (dim <= 0 || numel > std::numeric_limits<int64_t>::max() / dim) {
+      return std::nullopt;
+    }
+    numel *= dim;
+  }
+  const int64_t elem_size = static_cast<int64_t>(c10::elementSize(dtype));
+  if (numel > std::numeric_limits<int64_t>::max() / elem_size) {
+    return std::nullopt;
+  }
+  const int64_t bytes = numel * elem_size;
+  if (bytes <= 0 || bytes > max_size_bytes_ || bytes > tp_eager_max_bytes_ ||
+      bytes % 16 != 0) {
+    return std::nullopt;
+  }
+  musaStreamCaptureStatus capture_status = musaStreamCaptureStatusNone;
+  CHECK_EQ(
+      musaStreamIsCapturing(c10::musa::getCurrentMUSAStream(device_.index()),
+                            &capture_status),
+      musaSuccess);
+  if (capture_status != musaStreamCaptureStatusNone) {
+    return std::nullopt;
+  }
+  return torch::from_blob(
+      reinterpret_cast<void*>(buffer_ptrs_[rank_]),
+      sizes,
+      [](void* /*unused*/) {},
+      torch::TensorOptions().dtype(dtype).device(device_));
+}
+
 std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_tp(
     torch::Tensor& input) {
   if (!enable_tp_allreduce_ || group_name_ != "tp_group" || world_size_ <= 1) {
     return std::nullopt;
   }
   CHECK(enabled_) << "Explicit MUSA TP custom all-reduce was not initialized";
+  musaStreamCaptureStatus capture_status = musaStreamCaptureStatusNone;
+  CHECK_EQ(
+      musaStreamIsCapturing(c10::musa::getCurrentMUSAStream(device_.index()),
+                            &capture_status),
+      musaSuccess);
+  const bool capturing = capture_status == musaStreamCaptureStatusActive;
+  const int64_t input_bytes = static_cast<int64_t>(input.nbytes());
+  if (!capturing && world_size_ == kVerifyGraphTpSize &&
+      input_bytes > tp_eager_max_bytes_) {
+    LOG_FIRST_N(INFO, 1)
+        << "[MUSA_TP_REDUCE] backend=mccl, reason=large_eager_tensor, group="
+        << group_name_ << ", rank=" << rank_ << ", world_size=" << world_size_
+        << ", dtype=" << input.scalar_type() << ", shape=" << input.sizes()
+        << ", bytes=" << input_bytes
+        << ", eager_max_bytes=" << tp_eager_max_bytes_;
+    return std::nullopt;
+  }
   std::optional<torch::Tensor> output = allreduce(input);
   if (!output.has_value()) {
     output = allreduce_in_slices(input);

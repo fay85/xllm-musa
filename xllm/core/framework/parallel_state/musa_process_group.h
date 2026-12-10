@@ -97,6 +97,15 @@ class ProcessGroupImpl : public ProcessGroup {
     return std::nullopt;
   }
 
+  std::optional<torch::Tensor> get_tp_custom_allreduce_input_buffer(
+      torch::IntArrayRef sizes,
+      torch::ScalarType dtype) const {
+    if (custom_all_reduce_) {
+      return custom_all_reduce_->get_tp_input_buffer(sizes, dtype);
+    }
+    return std::nullopt;
+  }
+
   bool custom_allreduce_enabled() const {
     return custom_all_reduce_ != nullptr && custom_all_reduce_->enabled();
   }

@@ -68,17 +68,20 @@ std::vector<int64_t> block_fp8_scale_shard_sizes(
 std::tuple<torch::Tensor, torch::Tensor> quantize_weight_to_block_fp8(
     const torch::Tensor& weight);
 
-torch::Tensor matmul_forward(const torch::Tensor& input,
-                             const torch::Tensor& weight,
-                             const std::optional<torch::Tensor>& bias,
-                             torch::Tensor& output_buffer);
+torch::Tensor matmul_forward(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& bias,
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output = std::nullopt);
 
 torch::Tensor block_fp8_or_bf16_forward(
     const torch::Tensor& input,
     const torch::Tensor& weight,
     const torch::Tensor& weight_scale_inv,
     const std::optional<torch::Tensor>& bias,
-    torch::Tensor& output_buffer);
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output = std::nullopt);
 
 // Pre-quantized activation path (fused SwiGLU+FP8).
 torch::Tensor block_fp8_quantized_forward(
@@ -87,12 +90,12 @@ torch::Tensor block_fp8_quantized_forward(
     const torch::Tensor& weight,
     const torch::Tensor& weight_scale_inv,
     const std::optional<torch::Tensor>& bias,
-    torch::Tensor& output_buffer);
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output = std::nullopt);
 
-bool supports_block_fp8_quantized_input(
-    bool input_is_parallelized,
-    const QuantArgs& quant_args,
-    const torch::Tensor& weight,
-    const torch::Tensor& weight_scale_inv);
+bool supports_block_fp8_quantized_input(bool input_is_parallelized,
+                                        const QuantArgs& quant_args,
+                                        const torch::Tensor& weight,
+                                        const torch::Tensor& weight_scale_inv);
 
 }  // namespace xllm::layer::musa

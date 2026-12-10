@@ -98,11 +98,13 @@ torch::Tensor block_fp8_gemm(const torch::Tensor& quantized_input,
       /*output=*/output);
 }
 
-torch::Tensor block_fp8_linear_forward(const torch::Tensor& input,
-                                       const torch::Tensor& weight,
-                                       const torch::Tensor& weight_scale_inv,
-                                       const std::optional<torch::Tensor>& bias,
-                                       torch::Tensor& output_buffer) {
+torch::Tensor block_fp8_linear_forward(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale_inv,
+    const std::optional<torch::Tensor>& bias,
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output = std::nullopt) {
   CHECK_EQ(weight.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK_EQ(input.scalar_type(), torch::kBFloat16);
   std::vector<int64_t> input_shape = input.sizes().vec();
@@ -118,12 +120,14 @@ torch::Tensor block_fp8_linear_forward(const torch::Tensor& input,
   CHECK_EQ(weight_scale_inv.scalar_type(), torch::kFloat32);
   CHECK(weight_scale_inv.is_contiguous());
 
-  torch::Tensor output =
-      block_fp8_gemm(quantized_input,
-                     weight,
-                     input_scale,
-                     weight_scale_inv,
-                     get_matmul_output_buffer(input_2d, weight, output_buffer));
+  std::optional<torch::Tensor> out_buf;
+  if (explicit_output.has_value() && explicit_output->defined()) {
+    out_buf = explicit_output->reshape({input_2d.size(0), weight.size(0)});
+  } else {
+    out_buf = get_matmul_output_buffer(input_2d, weight, output_buffer);
+  }
+  torch::Tensor output = block_fp8_gemm(
+      quantized_input, weight, input_scale, weight_scale_inv, out_buf);
   if (bias.has_value() && bias->defined()) {
     output.add_(bias->to(output.scalar_type()));
   }
@@ -133,15 +137,18 @@ torch::Tensor block_fp8_linear_forward(const torch::Tensor& input,
 
 }  // namespace
 
-torch::Tensor matmul_forward(const torch::Tensor& input,
-                             const torch::Tensor& weight,
-                             const std::optional<torch::Tensor>& bias,
-                             torch::Tensor& output_buffer) {
+torch::Tensor matmul_forward(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& bias,
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output) {
+  std::optional<torch::Tensor> out_buf =
+      (explicit_output.has_value() && explicit_output->defined())
+          ? explicit_output
+          : get_matmul_output_buffer(input, weight, output_buffer);
   return xllm::kernel::musa::matmul(
-      input,
-      weight,
-      bias,
-      /*output_buf=*/get_matmul_output_buffer(input, weight, output_buffer));
+      input, weight, bias, /*output_buf=*/out_buf);
 }
 
 bool is_block_fp8_quant(const QuantArgs& quant_args) {
@@ -316,16 +323,17 @@ torch::Tensor block_fp8_or_bf16_forward(
     const torch::Tensor& weight,
     const torch::Tensor& weight_scale_inv,
     const std::optional<torch::Tensor>& bias,
-    torch::Tensor& output_buffer) {
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output) {
   if (weight.scalar_type() == torch::kFloat8_e4m3fn) {
     return block_fp8_linear_forward(
-        input, weight, weight_scale_inv, bias, output_buffer);
+        input, weight, weight_scale_inv, bias, output_buffer, explicit_output);
   }
   if (c10::isFloat8Type(weight.scalar_type())) {
     LOG(FATAL) << "MUSA block-FP8 supports only float8_e4m3fn weights; got "
                << weight.scalar_type();
   }
-  return matmul_forward(input, weight, bias, output_buffer);
+  return matmul_forward(input, weight, bias, output_buffer, explicit_output);
 }
 
 bool supports_block_fp8_quantized_input(bool input_is_parallelized,
@@ -345,7 +353,8 @@ torch::Tensor block_fp8_quantized_forward(
     const torch::Tensor& weight,
     const torch::Tensor& weight_scale_inv,
     const std::optional<torch::Tensor>& bias,
-    torch::Tensor& output_buffer) {
+    torch::Tensor& output_buffer,
+    const std::optional<torch::Tensor>& explicit_output) {
   CHECK_EQ(quantized_input.dim(), 2);
   CHECK_EQ(quantized_input.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK(quantized_input.is_contiguous());
@@ -358,8 +367,10 @@ torch::Tensor block_fp8_quantized_forward(
   CHECK(weight_scale_inv.is_contiguous());
 
   std::optional<torch::Tensor> out_buf = std::nullopt;
-  if (quantized_input.dim() == 2 && weight.dim() == 2 &&
-      quantized_input.size(0) > 0 && quantized_input.size(0) <= 256) {
+  if (explicit_output.has_value() && explicit_output->defined()) {
+    out_buf = explicit_output;
+  } else if (quantized_input.dim() == 2 && weight.dim() == 2 &&
+             quantized_input.size(0) > 0 && quantized_input.size(0) <= 256) {
     const int64_t rows = quantized_input.size(0);
     const int64_t columns = weight.size(0);
     if (xllm::kernel::musa::is_stream_capturing()) {
