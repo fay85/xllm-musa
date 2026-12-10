@@ -398,6 +398,8 @@ bool Glm4VVideoProcessor::process(const torch::Tensor& origin_video,
       MMType::VIDEO,
       MMDict{{"pixel_values_videos", pixel_values}, {"video_grid_thw", thw}},
       output_metadata);
+  output_item.mutable_state().mutable_mm_token_num() =
+      grid_thw_token_num(thw, video_merge_size_);
   return true;
 }
 

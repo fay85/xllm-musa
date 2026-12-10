@@ -15,7 +15,9 @@ cc_library(
     disagg_pd_scheduler.h
     async_response_processor.h
     scheduler.h
+    dynamic_batch_scheduler.h
     dit_scheduler.h
+    encode_scheduler.h
     scheduler_factory.h
     request_priority_queue.h
     perf_model.h
@@ -30,6 +32,7 @@ cc_library(
     continuous_scheduler.cpp
     disagg_pd_scheduler.cpp
     async_response_processor.cpp
+    dynamic_batch_scheduler.cpp
     dit_scheduler.cpp
     scheduler_factory.cpp
     perf_model.cpp

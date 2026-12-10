@@ -649,10 +649,6 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
     }
 
     if (output_idx < raw_output.outputs.size()) {
-      if (raw_output.outputs[output_idx].encoder_result) {
-        seq->update_encoder_result(
-            *raw_output.outputs[output_idx].encoder_result);
-      }
       if (raw_output.outputs[output_idx].speculative_token_stats.has_value()) {
         seq->record_speculative_token_stats(
             batch_id(),

@@ -53,4 +53,21 @@ inline std::map<ImageShape, ImageBatchBucket> group_images_by_shape(
   return buckets;
 }
 
+// Computes the encoder output token count from a [3] or [N, 3] grid_thw
+// tensor and spatial merge_size (each merge_size x merge_size patch group
+// produces one embedding token).
+inline int32_t grid_thw_token_num(const torch::Tensor& grid_thw,
+                                  int32_t merge_size) {
+  if (!grid_thw.defined() || grid_thw.numel() == 0) {
+    return 0;
+  }
+  const int64_t merge_area =
+      merge_size > 0 ? static_cast<int64_t>(merge_size) * merge_size : 1;
+  const torch::Tensor grid_i64 = grid_thw.to(torch::kCPU, torch::kInt64);
+  const int64_t patches = grid_i64.dim() >= 2
+                              ? grid_i64.prod(/*dim=*/-1).sum().item<int64_t>()
+                              : grid_i64.prod().item<int64_t>();
+  return static_cast<int32_t>(patches / merge_area);
+}
+
 }  // namespace xllm

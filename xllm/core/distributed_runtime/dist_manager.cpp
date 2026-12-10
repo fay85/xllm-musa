@@ -240,7 +240,9 @@ void DistManager::setup_multi_node_workers(
                  << " for llm model backend";
     }
   } else if (model_backend == "vlm") {
-    if (options.task_type() == "generate") {
+    if (options.instance_role() == InstanceRole::ENCODER) {
+      worker_type = WorkerType::ENCODER;
+    } else if (options.task_type() == "generate") {
       worker_type = WorkerType::VLM;
     } else if (options.task_type() == "embed") {
       worker_type = WorkerType::EVLM;

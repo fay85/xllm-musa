@@ -43,6 +43,7 @@ class SchedulerConfig final {
         "SCHEDULER OPTIONS",
         {"max_tokens_per_batch",
          "max_seqs_per_batch",
+         "max_queue_delay_us",
          "request_queue_size",
          "enable_schedule_overlap",
          "prefill_scheduling_memory_usage_threshold",
@@ -73,6 +74,8 @@ class SchedulerConfig final {
   PROPERTY(int32_t, max_tokens_per_batch) = 10240;
 
   PROPERTY(int32_t, max_seqs_per_batch) = 200;
+
+  PROPERTY(int64_t, max_queue_delay_us) = 0;
 
   PROPERTY(bool, enable_schedule_overlap) = false;
 

@@ -21,6 +21,7 @@ limitations under the License.
 #include <unordered_map>
 
 #include "anthropic_service_impl.h"
+#include "api_service/encoder_service_impl.h"
 #include "api_service/http_auth.h"
 #include "api_service/multimodal_preprocess_service_impl.h"
 #include "audio_generation_service_impl.h"
@@ -291,6 +292,7 @@ class APIService : public proto::XllmAPIService {
 
   std::unique_ptr<MultimodalPreprocessServiceImpl>
       multimodal_preprocess_service_impl_;
+  std::unique_ptr<EncoderServiceImpl> encoder_service_impl_;
   Master* master_;
   api_service::HttpBearerAuthenticator http_auth_;
   ChatHttpHandler chat_completions_handler_;

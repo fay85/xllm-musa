@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -40,6 +41,14 @@ namespace runtime {
 class Options;
 struct DecodeGraphWarmupConfig;
 }  // namespace runtime
+
+std::vector<int64_t> collect_active_activation_memory(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers);
+
+// Marks the engine unhealthy, cancels its workers and terminates the process.
+[[noreturn]] void abort_worker_group(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers,
+    const std::string& reason);
 
 CacheBlockCounts profile_worker_cache(
     const std::vector<std::shared_ptr<WorkerClient>>& workers);

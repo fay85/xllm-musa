@@ -189,13 +189,6 @@ bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery_async(
 }
 
 template <typename TargetEngine>
-void SpeculativeEngineBase<TargetEngine>::accept_embedding_delivery_async(
-    EmbeddingDeliveryPlan plan,
-    std::function<void(EmbeddingDeliveryAcceptance)> done) {
-  engine_->accept_embedding_delivery_async(std::move(plan), std::move(done));
-}
-
-template <typename TargetEngine>
 void SpeculativeEngineBase<TargetEngine>::set_embedding_report_endpoint(
     std::string endpoint) {
   engine_->set_embedding_report_endpoint(std::move(endpoint));

@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 #include <folly/futures/Future.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -94,6 +95,9 @@ class Engine {
 
   // return the active activation memory
   virtual std::vector<int64_t> get_active_activation_memory() const = 0;
+
+  // Only the ENCODER descriptor collector needs this; default fails closed.
+  virtual size_t device_count() const { return 0; }
 
   // Whether this engine is configured to receive embeddings from remote
   // encoders. Admission checks this before accepting a request that carries

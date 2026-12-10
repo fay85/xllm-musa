@@ -58,7 +58,7 @@ class XServiceClient {
   // Stop readers of borrowed scheduler/engine/cache pointers before their
   // owners are destroyed. Keep output RPC channels alive while callbacks drain.
   void stop_background_workers();
-  void set_scheduler(Scheduler* scheduler);
+  void set_scheduler(SchedulerBase* scheduler);
   void set_engine(Engine* engine);
   // Immutable discovery profile for one-shot engines. Real node selection and
   // in-flight admission stay in xllm-service. Must be set before init().
@@ -166,7 +166,7 @@ class XServiceClient {
   BlockManagerPool* block_manager_pool_ = nullptr;  // not own
   uint32_t one_shot_device_count_ = 0;
   uint32_t one_shot_tp_size_ = 0;
-  Scheduler* scheduler_ = nullptr;  // not own
+  SchedulerBase* scheduler_ = nullptr;  // not own
   Engine* engine_ =
       nullptr;  // not own; model and tokenizer args for registration
   std::shared_ptr<EngineStateBuilder> engine_state_builder_;

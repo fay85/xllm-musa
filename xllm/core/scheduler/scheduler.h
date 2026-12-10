@@ -18,8 +18,10 @@ limitations under the License.
 
 #include <absl/time/time.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "framework/request/request.h"
 
@@ -39,6 +41,14 @@ class SchedulerBase {
   virtual void incr_pending_requests(size_t count) {}
   virtual void decr_pending_requests() {}
   virtual size_t num_pending_requests() { return 0; }
+
+  virtual uint32_t get_waiting_requests_num() const { return 0; }
+
+  virtual void get_latency_metrics(std::vector<int64_t>& ttft,
+                                   std::vector<int64_t>& tbt) {
+    ttft.clear();
+    tbt.clear();
+  }
 };
 
 class Scheduler : public SchedulerBase {
@@ -55,11 +65,6 @@ class Scheduler : public SchedulerBase {
     return {StatusCode::INVALID_ARGUMENT,
             "Atomic rerank groups are unsupported by this scheduler"};
   }
-
-  virtual uint32_t get_waiting_requests_num() const = 0;
-
-  virtual void get_latency_metrics(std::vector<int64_t>& ttft,
-                                   std::vector<int64_t>& tbt) = 0;
 
   virtual const InstanceInfo& get_instance_info() = 0;
 

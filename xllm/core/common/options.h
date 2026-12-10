@@ -89,6 +89,10 @@ class Options {
   // max sequences num per batch
   PROPERTY(int32_t, max_seqs_per_batch) = 256;
 
+  // max wait time in microseconds to coalesce a dynamic batch; 0 disables
+  // waiting.
+  PROPERTY(int64_t, max_queue_delay_us) = 0;
+
   // the max tokens per chunk for request in prefill stage.
   PROPERTY(int32_t, max_tokens_per_chunk_for_prefill);
 

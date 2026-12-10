@@ -52,7 +52,7 @@ std::string get_backend_from_worker_type(const std::string& worker_type) {
     return "llm";
   }
   if (worker_type == "VLM" || worker_type == "EVLM" ||
-      worker_type == "MMEVLM") {
+      worker_type == "MMEVLM" || worker_type == "ENCODER") {
     return "vlm";
   }
   if (worker_type == "DIT") {

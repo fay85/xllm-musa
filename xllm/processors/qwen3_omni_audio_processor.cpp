@@ -199,6 +199,8 @@ bool Qwen3OmniAudioProcessor::process(const torch::Tensor& origin_audio,
   output_item.add<torch::Tensor>("input_features", input_features);
   output_item.add<torch::Tensor>("feat_length", feat_length);
   output_item.add<torch::Tensor>("feat_origin_lens", feat_origin_lens);
+  output_item.mutable_state().mutable_mm_token_num() =
+      static_cast<int32_t>(feat_length.sum().item<int64_t>());
   return true;
 }
 

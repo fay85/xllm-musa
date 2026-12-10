@@ -30,6 +30,7 @@ cc_library(
   HDRS
     request_token_accounting.h
     dit_request.h
+    encode_request.h
     dit_input_sources.h
     dit_source_decoder.h
     dit_request_params.h
@@ -61,6 +62,7 @@ cc_library(
     priority_comparator.h
   SRCS
     dit_request.cpp
+    encode_request.cpp
     dit_input_sources.cpp
     dit_source_decoder.cpp
     finish_reason.cpp

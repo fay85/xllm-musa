@@ -15,7 +15,10 @@ limitations under the License.
 
 #include "scheduler/scheduler_factory.h"
 
+#include <glog/logging.h>
+
 #include "core/common/global_flags.h"
+#include "core/distributed_runtime/dit_engine.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "scheduler/continuous_scheduler.h"
@@ -56,7 +59,15 @@ std::unique_ptr<ContinuousScheduler> create_continuous_scheduler(
 std::unique_ptr<DiTScheduler> create_dit_scheduler(
     Engine* engine,
     DiTScheduler::Options options) {
-  return std::make_unique<DiTDynamicBatchScheduler>(engine, options);
+  auto* dit_engine = dynamic_cast<DiTEngine*>(engine);
+  CHECK(dit_engine != nullptr);
+  return std::make_unique<DiTScheduler>(
+      [dit_engine](DiTBatch& batch) {
+        std::vector<DiTBatch> batches;
+        batches.emplace_back(std::move(batch));
+        dit_engine->step(batches);
+      },
+      options);
 }
 
 }  // namespace xllm

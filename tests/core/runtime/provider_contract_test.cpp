@@ -34,7 +34,9 @@ namespace {
 class DescriptorEngine final : public Engine {
  public:
   explicit DescriptorEngine(const std::string& model_type,
-                            int32_t compress_ratio = 1) {
+                            int32_t compress_ratio = 1,
+                            size_t device_count = 0)
+      : activation_memory_(device_count, 0) {
     args_.model_type(model_type)
         .dtype("bfloat16")
         .n_layers(2)
@@ -48,8 +50,12 @@ class DescriptorEngine final : public Engine {
   ForwardOutput step(std::vector<Batch>&) override { return {}; }
   void update_last_step_result(std::vector<Batch>&) override {}
   std::vector<int64_t> get_active_activation_memory() const override {
-    return {};
+    return activation_memory_;
   }
+  size_t device_count() const override { return activation_memory_.size(); }
+
+ private:
+  std::vector<int64_t> activation_memory_;
 };
 
 class ScopedProviderContractConfig final {
@@ -285,6 +291,26 @@ TEST(ProviderContractTest, AggregatedReceiverPublishesEmbeddingReceive) {
   };
   EXPECT_FALSE(publishes_receive(/*pool_size=*/0));
   EXPECT_TRUE(publishes_receive(/*pool_size=*/64));
+}
+
+TEST(ProviderContractTest, EncoderRegistersByRoleWithoutKvCache) {
+  const ScopedProviderContractConfig scoped_config;
+  ModelConfig::get_instance().backend("vlm").task("generate");
+  ParallelConfig::get_instance().tp_size(2);
+
+  const DescriptorEngine engine(
+      /*model_type=*/"", /*compress_ratio=*/1, /*device_count=*/2);
+  const InstanceInfo instance = make_default_instance("ENCODER");
+
+  std::string error;
+  const auto config =
+      collect_encoder_provider_descriptor_config(instance, engine, &error);
+  ASSERT_TRUE(config.has_value()) << error;
+  const auto descriptor = build_native_provider_descriptor(*config, &error);
+  ASSERT_TRUE(descriptor.has_value()) << error;
+  EXPECT_EQ(descriptor->serving().role(), proto::ENGINE_ROLE_ENCODER);
+  EXPECT_EQ(descriptor->topology().device_count(), 2u);
+  EXPECT_EQ(descriptor->topology().tp(), 2u);
 }
 
 }  // namespace

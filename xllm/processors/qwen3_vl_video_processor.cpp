@@ -242,6 +242,8 @@ bool Qwen3VLVideoProcessor::process(const torch::Tensor& origin_video,
                                   {"video_grid_thw", thw},
                                   {"second_per_grid_ts", second_per_grid_ts}},
                            output_metadata);
+  output_item.mutable_state().mutable_mm_token_num() =
+      grid_thw_token_num(thw, merge_size_);
   return true;
 }
 

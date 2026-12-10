@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/runtime/dflash2_worker_impl.h"
 #include "core/runtime/dflash_worker_impl.h"
 #include "core/runtime/embedding_delivery_manager.h"
+#include "core/runtime/encoder_worker_impl.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -90,6 +91,8 @@ Worker::Worker(const ParallelArgs& parallel_args,
     impl_ = new EmbedVLMWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::MMEVLM) {
     impl_ = new MMEmbedVLMWorkerImpl(parallel_args, device, options);
+  } else if (worker_type == WorkerType::ENCODER) {
+    impl_ = new EncoderWorkerImpl(parallel_args, device, options);
   } else if (worker_type == WorkerType::DIT) {
     impl_ = new DiTWorkerImpl(parallel_args, device, options);
   } else {

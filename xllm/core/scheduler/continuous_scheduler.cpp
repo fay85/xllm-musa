@@ -444,7 +444,6 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
 
   // Reject impossible prompts before queue reservation or Store prefetch.
   if (options_.instance_role() != InstanceRole::DECODE &&
-      options_.instance_role() != InstanceRole::ENCODER &&
       exceeds_capacity(request->state().prompt_tokens.size())) {
     response_processor_->process_failed_request(
         request,

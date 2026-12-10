@@ -82,7 +82,7 @@ void ServiceImplFactory::create(
 
          const InstanceRole role(vlm_master->options().instance_role());
          if (vlm_master->options().enable_service_routing() &&
-             (role == InstanceRole::PREFILL || role == InstanceRole::ENCODER)) {
+             role == InstanceRole::PREFILL) {
            self->multimodal_preprocess_service_impl_ =
                std::make_unique<MultimodalPreprocessServiceImpl>(vlm_master);
          }
@@ -98,6 +98,19 @@ void ServiceImplFactory::create(
          self->audio_translation_service_impl_ =
              std::make_unique<SpeechToTextServiceImpl>(
                  vlm_master, models, SpeechToTextTask::TRANSLATE);
+       }},
+      {static_cast<int8_t>(ServingMode::ENCODER),
+       [](APIService* self,
+          Master* master,
+          const std::vector<std::string>& /*models*/) {
+         auto* vlm_master = dynamic_cast<VLMMaster*>(master);
+         CHECK(vlm_master != nullptr);
+         self->encoder_service_impl_ =
+             std::make_unique<EncoderServiceImpl>(vlm_master);
+         if (vlm_master->options().enable_service_routing()) {
+           self->multimodal_preprocess_service_impl_ =
+               std::make_unique<MultimodalPreprocessServiceImpl>(vlm_master);
+         }
        }},
       {static_cast<int8_t>(ServingMode::DIT),
        [](APIService* self,

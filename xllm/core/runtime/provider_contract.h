@@ -104,6 +104,19 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
     const ProviderDescriptorConfig& config,
     std::string* error);
 
+// The four fields that fence one Engine incarnation.
+proto::ProviderEngineKey make_provider_engine_key(
+    const proto::ProviderDescriptor& descriptor,
+    const std::string& incarnation_id);
+
+bool provider_engine_key_matches(const proto::ProviderEngineKey& actual,
+                                 const proto::ProviderEngineKey& expected);
+
+// Descriptor overload; avoids building a key on the request path.
+bool provider_engine_key_matches(const proto::ProviderDescriptor& descriptor,
+                                 const std::string& incarnation_id,
+                                 const proto::ProviderEngineKey& expected);
+
 // Publish the API surface this Engine actually opens, mirroring the
 // ServiceImplFactory registry per serving mode. The returned vector is empty
 // when the backend cannot be resolved to a known EngineType; callers must
@@ -123,6 +136,13 @@ collect_native_provider_descriptor_config(
     const Engine& engine,
     const BlockManagerPool& block_manager_pool,
     std::string* error);
+
+// Collects the Native V2 inputs of a disaggregated multimodal encoder, which
+// owns no KV cache. The descriptor topology comes from the loaded workers.
+std::optional<ProviderDescriptorConfig>
+collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
+                                           const Engine& engine,
+                                           std::string* error);
 
 // Collects the immutable identity needed to discover a DiT Engine through
 // xllm-service. Runtime admission stays owned by the Service image-node permit.

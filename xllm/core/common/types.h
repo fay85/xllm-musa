@@ -36,6 +36,8 @@ class EngineType {
     VLM = 2,
     DIT = 3,
     VLMSSM = 5,
+    // Disaggregated multimodal encoder: runs only the vision tower.
+    ENCODER = 6,
     INVALID = -1,
   };
 
@@ -51,6 +53,8 @@ class EngineType {
       value_ = VLMSSM;
     } else if (str == "DIT" || str == "dit") {
       value_ = DIT;
+    } else if (str == "ENCODER" || str == "encoder") {
+      value_ = ENCODER;
     } else {
       value_ = INVALID;
     }
@@ -77,6 +81,8 @@ class EngineType {
       return "VLMSSM";
     } else if (this->value_ == DIT) {
       return "DIT";
+    } else if (this->value_ == ENCODER) {
+      return "ENCODER";
     } else {
       return "INVALID";
     }

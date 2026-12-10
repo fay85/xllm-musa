@@ -507,7 +507,7 @@ bool XServiceClient::init(const std::string& etcd_addr,
   return true;
 }
 
-void XServiceClient::set_scheduler(Scheduler* scheduler) {
+void XServiceClient::set_scheduler(SchedulerBase* scheduler) {
   scheduler_ = scheduler;
 }
 
@@ -735,6 +735,16 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
                                                        &error);
     if (!descriptor_config.has_value()) {
       LOG(FATAL) << "Failed to collect one-shot Engine registration: " << error;
+      return;
+    }
+  } else if (engine_ != nullptr &&
+             InstanceRole(registered_info.type) == InstanceRole::ENCODER) {
+    // Encoders own no KV cache, so their descriptor needs no block pool.
+    std::string error;
+    descriptor_config = collect_encoder_provider_descriptor_config(
+        registered_info, *engine_, &error);
+    if (!descriptor_config.has_value()) {
+      LOG(FATAL) << "Failed to collect Encoder registration: " << error;
       return;
     }
   } else if (engine_ != nullptr && block_manager_pool_ != nullptr) {
@@ -1087,8 +1097,7 @@ void XServiceClient::heartbeat() {
     if (!register_done_.load()) continue;
 
     const bool one_shot = one_shot_device_count_ > 0;
-    if (!one_shot &&
-        (block_manager_pool_ == nullptr || scheduler_ == nullptr)) {
+    if (!one_shot && scheduler_ == nullptr) {
       continue;
     }
 
@@ -1103,8 +1112,10 @@ void XServiceClient::heartbeat() {
     req.set_incarnation_id(incarnation_id_);
 
     if (!one_shot) {
-      req.mutable_load_metrics()->set_gpu_cache_usage_perc(
-          block_manager_pool_->get_gpu_cache_usage_perc());
+      if (block_manager_pool_ != nullptr) {
+        req.mutable_load_metrics()->set_gpu_cache_usage_perc(
+            block_manager_pool_->get_gpu_cache_usage_perc());
+      }
       req.mutable_load_metrics()->set_waiting_requests_num(
           scheduler_->get_waiting_requests_num());
     }
@@ -1122,18 +1133,18 @@ void XServiceClient::heartbeat() {
       } else {
         // Qualified calls stay on BlockManagerPool even when the object is a
         // HierarchyBlockManagerPool. available is free plus evictable prefix
-        // cache; used is the remainder of the scheduler-facing total. Encoder
-        // instances hold no KV cache and publish no block capacity.
-        const bool encoder =
-            InstanceRole(scheduler_->get_instance_info().type) ==
-            InstanceRole::ENCODER;
+        // cache; used is the remainder of the scheduler-facing total. An
+        // instance without a KV cache (an encoder) publishes no block
+        // capacity.
+        const bool has_kv_cache = block_manager_pool_ != nullptr;
         const std::vector<size_t> available =
-            encoder
-                ? std::vector<size_t>{}
-                : block_manager_pool_->BlockManagerPool::num_available_blocks();
+            has_kv_cache
+                ? block_manager_pool_->BlockManagerPool::num_available_blocks()
+                : std::vector<size_t>{};
         const std::vector<size_t> total =
-            encoder ? std::vector<size_t>{}
-                    : block_manager_pool_->BlockManagerPool::num_total_blocks();
+            has_kv_cache
+                ? block_manager_pool_->BlockManagerPool::num_total_blocks()
+                : std::vector<size_t>{};
         if (available.size() == total.size()) {
           snapshot.kv_free_blocks.reserve(available.size());
           snapshot.kv_used_blocks.reserve(available.size());

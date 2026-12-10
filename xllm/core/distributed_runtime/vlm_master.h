@@ -31,15 +31,16 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/util/binary_payload.h"
-#include "encoder.pb.h"
 #include "engine.h"
 #include "framework/chat_template/chat_template.h"
+#include "framework/request/encode_request.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
 #include "framework/request/vlm_request_factory.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "master.h"
 #include "scheduler/continuous_scheduler.h"
+#include "scheduler/encode_scheduler.h"
 #include "xllm/processors/multimodal_processor.h"
 
 namespace xllm {
@@ -82,12 +83,11 @@ class VLMMaster : public Master {
                       OutputCallback callback,
                       bool is_chat);
 
-  void handle_encoder_request(std::vector<Message> messages,
-                              uint32_t mm_item_index,
-                              std::optional<XXH3Key> media_key,
-                              RequestParams sp,
-                              std::optional<Call*> call,
-                              OutputCallback callback);
+  // Encoder stage: encodes one multimodal item and publishes its embedding.
+  // Only an ENCODER instance serves this entry.
+  void handle_encode_request(EncodeInput input,
+                             Call* call,
+                             EncodeRequest::Callback callback);
 
   // batch completion
   void handle_batch_request(std::vector<std::string> prompts,
@@ -148,19 +148,47 @@ class VLMMaster : public Master {
                        RequestLatency latency,
                        RequestFactory create_request);
 
+  // ENCODER assembly: the dynamic batch scheduler and its registration.
+  void create_encoder_scheduler();
+  // Non-ENCODER assembly: the continuous scheduler and its registration.
+  void create_generation_scheduler();
+  // Processor, request factory and request thread pools.
+  void initialize_request_handling();
   // Separate listener for encoder Accept and Prefill Report RPCs.
   std::string start_embedding_control_server();
   void stop_embedding_control_server();
-
   std::string embedding_control_server_name_;
 
-  std::unique_ptr<Scheduler> scheduler_;
+  // The scheduler serving this instance; the alternative encodes the role.
+  using SchedulerHolder = std::variant<std::monostate,
+                                       std::unique_ptr<Scheduler>,
+                                       std::unique_ptr<EncodeScheduler>>;
+  SchedulerHolder scheduler_;
+
+  SchedulerBase* active_scheduler() {
+    if (auto* holder = std::get_if<std::unique_ptr<Scheduler>>(&scheduler_)) {
+      return holder->get();
+    }
+    if (auto* holder =
+            std::get_if<std::unique_ptr<EncodeScheduler>>(&scheduler_)) {
+      return holder->get();
+    }
+    return nullptr;
+  }
+  Scheduler* generation_scheduler() {
+    auto* holder = std::get_if<std::unique_ptr<Scheduler>>(&scheduler_);
+    return holder != nullptr ? holder->get() : nullptr;
+  }
+  EncodeScheduler* encoder_scheduler() {
+    auto* holder = std::get_if<std::unique_ptr<EncodeScheduler>>(&scheduler_);
+    return holder != nullptr ? holder->get() : nullptr;
+  }
 
   // model args
   ModelArgs model_args_;
 
   // thread pool for handling requests. Its worker lambdas dereference
-  // request_factory_ and scheduler_, so the pool is explicitly reset
+  // request_factory_ and the schedulers, so the pool is explicitly reset
   // (drained/joined) in ~VLMMaster before those members are destroyed.
   std::unique_ptr<ThreadPool> threadpool_;
   std::unique_ptr<ThreadPool> preprocess_threadpool_;

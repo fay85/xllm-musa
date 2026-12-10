@@ -21,11 +21,13 @@ cc_library(
     batch
   HDRS
     dit_batch.h
+    encode_batch.h
     batch.h
     batch_factory.h
     batch_input_builder.h
   SRCS
     dit_batch.cpp
+    encode_batch.cpp
     batch.cpp
     batch_factory.cpp
     batch_input_builder.cpp

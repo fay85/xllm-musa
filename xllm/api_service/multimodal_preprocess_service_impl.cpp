@@ -23,6 +23,7 @@ limitations under the License.
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_codec.h"
+#include "core/runtime/provider_contract.h"
 #include "core/runtime/xservice_client.h"
 #include "provider.pb.h"
 
@@ -63,12 +64,8 @@ void MultimodalPreprocessServiceImpl::process_request(
   auto registered =
       XServiceClient::get_instance()->registered_provider_snapshot();
   if (registered) {
-    const auto& descriptor = registered->first;
-    auto* key = identity.mutable_engine();
-    key->set_provider_id(descriptor.identity().provider_id());
-    key->set_engine_uid(descriptor.identity().engine_uid());
-    key->set_profile_digest(descriptor.profile_digest());
-    key->set_incarnation_id(registered->second);
+    *identity.mutable_engine() =
+        make_provider_engine_key(registered->first, registered->second);
   }
   const auto finish =
       [controller, response, done](proto::PreprocessResponse result) {
@@ -107,15 +104,12 @@ void MultimodalPreprocessServiceImpl::process_request(
   }
   constexpr size_t kMaxRequestUidLength = 256;
   const auto& engine_identity = identity.engine();
-  const auto& expected_engine = request->expected_engine();
   if (engine_identity.provider_id() != proto::PROVIDER_ID_XLLM_NATIVE ||
       engine_identity.engine_uid().empty() ||
       engine_identity.incarnation_id().empty() ||
       engine_identity.profile_digest().empty() ||
-      engine_identity.provider_id() != expected_engine.provider_id() ||
-      engine_identity.engine_uid() != expected_engine.engine_uid() ||
-      engine_identity.incarnation_id() != expected_engine.incarnation_id() ||
-      engine_identity.profile_digest() != expected_engine.profile_digest()) {
+      !provider_engine_key_matches(engine_identity,
+                                   request->expected_engine())) {
     fail(proto::PREPROCESS_CODE_FENCED, "Preprocess target identity changed");
     return;
   }

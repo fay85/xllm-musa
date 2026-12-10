@@ -160,9 +160,12 @@ bool KimiK25ImageProcessor::process(
   output_items.reserve(images.size());
   const size_t image_size = images.size();
   for (size_t index = 0; index < image_size; ++index) {
-    output_items.emplace_back(MMType::IMAGE,
-                              MMDict{{"pixel_values", pixel_values[index]},
-                                     {"image_grid_thw", thw[index]}});
+    MMDataItem& item =
+        output_items.emplace_back(MMType::IMAGE,
+                                  MMDict{{"pixel_values", pixel_values[index]},
+                                         {"image_grid_thw", thw[index]}});
+    item.mutable_state().mutable_mm_token_num() =
+        grid_thw_token_num(thw[index], config_.merge_kernel_size);
   }
   return true;
 }
@@ -543,6 +546,8 @@ bool KimiK25VideoProcessor::process(const torch::Tensor& origin_video,
                                   {"video_grid_thw", thw},
                                   {"second_per_grid_ts", second_per_grid_ts}},
                            output_metadata);
+  output_item.mutable_state().mutable_mm_token_num() =
+      grid_thw_token_num(thw, config_.merge_kernel_size);
   return true;
 }
 

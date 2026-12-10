@@ -3128,16 +3128,7 @@ bool WorkerImpl::init_model_from_path(
               << torch::get_num_threads();
   }
 
-  if (options_.instance_role() == InstanceRole::ENCODER) {
-    // Encoder workers do not run the KV allocation step that marks workers
-    // ready.
-    // TODO: Move this role branch into the stateless encoder worker. See
-    // MMEmbedVLMWorkerImpl.
-    DeviceMonitor::get_instance().initialize({device_.unwrap()});
-    status_ = Status::READY;
-  } else {
-    status_ = Status::LOADED;
-  }
+  status_ = Status::LOADED;
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
     int32_t num_layers = args.n_layers() - args.first_k_dense_replace();
     const int32_t eplb_device_num =

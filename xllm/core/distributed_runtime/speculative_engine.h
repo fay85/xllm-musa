@@ -81,9 +81,6 @@ class SpeculativeEngineBase final : public Engine {
   bool report_embedding_delivery_async(
       std::vector<EmbeddingTargetReport> reports,
       std::function<void(std::vector<EmbeddingTargetAck>)> done) override;
-  void accept_embedding_delivery_async(
-      EmbeddingDeliveryPlan plan,
-      std::function<void(EmbeddingDeliveryAcceptance)> done) override;
   void set_embedding_report_endpoint(std::string endpoint) override;
   void shutdown_embedding_resources() override;
 

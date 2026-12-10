@@ -28,11 +28,14 @@ enum class ServingMode : int8_t {
   LLM = 0,
   VLM = 1,
   DIT = 2,
+  // Disaggregated multimodal encoder: serves only Encode (and Preprocess).
+  ENCODER = 3,
 };
 
 // Maps an engine-layer EngineType to its corresponding ServingMode.
 // SSM (speculative decoding) serves the same API as LLM. VLMSSM is the
-// speculative variant of VLM and keeps the VLM API surface.
+// speculative variant of VLM and keeps the VLM API surface. ENCODER is the
+// VLM encoder stage and serves no generation API.
 inline ServingMode to_serving_mode(EngineType engine_type) {
   switch (static_cast<EngineType::Value>(engine_type)) {
     case EngineType::VLM:
@@ -40,6 +43,8 @@ inline ServingMode to_serving_mode(EngineType engine_type) {
       return ServingMode::VLM;
     case EngineType::DIT:
       return ServingMode::DIT;
+    case EngineType::ENCODER:
+      return ServingMode::ENCODER;
     default:
       return ServingMode::LLM;
   }

@@ -14,16 +14,13 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-#include <chrono>
 #include <memory>
 
 #include "api_service/api_service_impl.h"
 #include "api_service/call.h"
 #include "api_service/non_stream_call.h"
 #include "core/distributed_runtime/vlm_master.h"
-#include "core/framework/encoder_result.h"
 #include "embedding.pb.h"
-#include "encoder.pb.h"
 
 namespace xllm {
 
@@ -44,20 +41,6 @@ class EmbeddingServiceImpl final : public APIServiceImpl<EmbeddingCall> {
   LLMMaster* master_ = nullptr;
 };
 
-class EncoderCall final
-    : public NonStreamCall<proto::EncoderRequest, proto::EncoderResponse> {
- public:
-  using NonStreamCall::NonStreamCall;
-  bool is_disconnected() const override {
-    return Clock::now() >= deadline_ || NonStreamCall::is_disconnected();
-  }
-
- private:
-  using Clock = std::chrono::steady_clock;
-  Clock::time_point request_deadline() const;
-  const Clock::time_point deadline_ = request_deadline();
-};
-
 using MMEmbeddingCall =
     NonStreamCall<proto::MMEmbeddingRequest, proto::EmbeddingResponse>;
 class MMEmbeddingServiceImpl final : public APIServiceImpl<MMEmbeddingCall> {
@@ -66,7 +49,6 @@ class MMEmbeddingServiceImpl final : public APIServiceImpl<MMEmbeddingCall> {
                          const std::vector<std::string>& models);
   // brpc call_data needs to use shared_ptr
   void process_async_impl(std::shared_ptr<MMEmbeddingCall> call) override;
-  void process_async_impl(std::shared_ptr<EncoderCall> call);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(MMEmbeddingServiceImpl);

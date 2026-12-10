@@ -88,6 +88,8 @@ DECLARE_int32(max_tokens_per_batch);
 
 DECLARE_int32(max_seqs_per_batch);
 
+DECLARE_int64(max_queue_delay_us);
+
 DECLARE_int32(max_tokens_per_chunk_for_prefill);
 DECLARE_int32(linear_checkpoint_align_size);
 

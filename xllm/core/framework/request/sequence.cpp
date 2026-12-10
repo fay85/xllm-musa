@@ -730,9 +730,6 @@ void Sequence::generate_sample_outputs(std::vector<SequenceOutput>& outputs,
 }
 
 SequenceOutputType Sequence::output_type() {
-  if (encoder_result_) {
-    return SequenceOutputType::ENCODER_RESULT;
-  }
   if (sequence_params_.sampling_param->is_embeddings) {
     if (output_mm_embeddings_.size() > 0) {
       return SequenceOutputType::MM_EMBEDDINGS;
@@ -788,9 +785,6 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
   SequenceOutput output;
   output.index = index_;
   switch (output_type()) {
-    case SequenceOutputType::ENCODER_RESULT:
-      output.encoder_result = encoder_result_;
-      return output;
     case SequenceOutputType::MM_EMBEDDINGS:
       generate_mm_embeddings_output(output);
       return output;
@@ -1207,16 +1201,6 @@ void Sequence::reset_finish_state_for_beam_search() {
   matched_stop_token_count_ = 0;
   finish_status_invalidated_ = true;
   finished();
-}
-
-void Sequence::update_encoder_result(const EncoderResult& result) {
-  if (finished_ || cancelled()) {
-    return;
-  }
-  encoder_result_ = result;
-  finished_ = true;
-  finish_status_invalidated_ = false;
-  finish_reason_ = FinishReason::STOP;
 }
 
 }  // namespace xllm

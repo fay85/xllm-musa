@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_receive_request.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/framework/request/encode_request.h"
 #include "core/framework/request/structured_output_compiler.h"
 #include "core/util/binary_payload.h"
 #include "core/util/hash_util.h"
@@ -98,13 +99,13 @@ class VLMRequestFactory final {
                                           std::optional<Call*> call,
                                           OutputCallback callback);
 
-  std::shared_ptr<Request> create_encoder_request(
-      std::vector<Message> messages,
-      uint32_t mm_item_index,
-      std::optional<XXH3Key> media_key,
-      const RequestParams& sp,
-      std::optional<Call*> call,
-      OutputCallback callback);
+  // Encoder stage: preprocesses the single item of input without a chat
+  // template or tokenization. Returns nullptr after invoking callback with the
+  // failure.
+  std::shared_ptr<EncodeRequest> create_encode_request(
+      EncodeInput input,
+      Call* call,
+      EncodeRequest::Callback callback);
 
  private:
   OutputsFunc rpc_response_handler_;
@@ -116,7 +117,6 @@ class VLMRequestFactory final {
   // Like process_media, but an encoder request carrying a media hash first
   // reuses the cached preprocessing result and verifies a fresh result.
   Status prepare_media(const std::vector<Message>& messages,
-                       BinaryPayload payload,
                        const std::optional<XXH3Key>& media_key,
                        MMData& mm_data) const;
 
@@ -130,9 +130,7 @@ class VLMRequestFactory final {
       BinaryPayload payload,
       std::optional<Call*> call,
       OutputCallback callback,
-      bool use_prompt_as_is,
-      std::optional<uint32_t> mm_item_index,
-      const std::optional<XXH3Key>& media_key);
+      bool use_prompt_as_is);
 
   std::shared_ptr<Request> create_request_from_prompt(
       std::string prompt,
@@ -140,7 +138,6 @@ class VLMRequestFactory final {
       const RequestParams& sp,
       std::optional<Call*> call,
       OutputCallback callback,
-      std::optional<uint32_t> mm_item_index,
       std::optional<ChatTemplateGenerationMode> generation_mode);
 
   // A request that receives embeddings carries the source manifest and the

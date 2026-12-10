@@ -83,10 +83,13 @@ bool MiniCPMVImageProcessor::process(
     torch::Tensor sizes =
         torch::tensor({orig_width, orig_height}, torch::kInt64);
     torch::Tensor target_sizes = torch::stack(tgt_sizes);
-    output_items.emplace_back(MMType::IMAGE,
-                              MMDict{{"pixel_values", new_images},
-                                     {"image_sizes", sizes},
-                                     {"tgt_sizes", target_sizes}});
+    MMDataItem& item =
+        output_items.emplace_back(MMType::IMAGE,
+                                  MMDict{{"pixel_values", new_images},
+                                         {"image_sizes", sizes},
+                                         {"tgt_sizes", target_sizes}});
+    item.mutable_state().mutable_mm_token_num() =
+        static_cast<int32_t>(new_images.size()) * image_feature_size_;
   }
   return true;
 }

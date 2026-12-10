@@ -57,6 +57,7 @@ std::string Options::to_string() const {
      << ", max_linear_state_cache_slots: " << max_linear_state_cache_slots()
      << ", max_tokens_per_batch: " << max_tokens_per_batch()
      << ", max_seqs_per_batch: " << max_seqs_per_batch()
+     << ", max_queue_delay_us: " << max_queue_delay_us()
      << ", max_tokens_per_chunk_for_prefill: "
      << max_tokens_per_chunk_for_prefill()
      << ", num_speculative_tokens: " << num_speculative_tokens()

@@ -233,9 +233,17 @@ bool DeepseekV41ImageProcessor::process(
     torch::Tensor pixel_values;
     torch::Tensor grid;
     process_image(image, pixel_values, grid);
-    output_items.emplace_back(
+    const int64_t n_vit_h = grid[0][0].item<int64_t>();
+    const int64_t n_vit_w = grid[0][1].item<int64_t>();
+    const int64_t n_llm_h =
+        (n_vit_h + downsample_ratio_ - 1) / downsample_ratio_;
+    const int64_t n_llm_w =
+        (n_vit_w + downsample_ratio_ - 1) / downsample_ratio_;
+    MMDataItem& item = output_items.emplace_back(
         MMType::IMAGE,
         MMDict{{"pixel_values", pixel_values}, {"image_grid_thw", grid}});
+    item.mutable_state().mutable_mm_token_num() =
+        static_cast<int32_t>(n_llm_h * (n_llm_w + 1) + 2);
   }
   return true;
 }

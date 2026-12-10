@@ -15,129 +15,38 @@ limitations under the License.
 
 #pragma once
 
-#include <absl/time/time.h>
-#include <bvar/status.h>
-#include <folly/MPMCQueue.h>
-#include <folly/futures/Future.h>
-
-#include <limits>
 #include <memory>
-#include <queue>
-#include <string>
-#include <unordered_map>
+#include <string_view>
 
-#include "common/macros.h"
-#include "common/types.h"
-#include "distributed_runtime/dit_engine.h"
-#include "distributed_runtime/engine.h"
-#include "framework/batch/dit_batch.h"
-#include "framework/request/dit_request.h"
-#include "scheduler.h"
-#include "util/threadpool.h"
+#include "core/common/metrics.h"
+#include "core/common/types.h"
+#include "core/framework/batch/dit_batch.h"
+#include "core/framework/request/dit_request.h"
+#include "core/scheduler/dynamic_batch_scheduler.h"
 
 namespace xllm {
 
-class DiTAsyncResponseProcessor final {
+// DiT wiring of the generic dynamic batch scheduler: one engine execution runs
+// the whole batch, so requests may share a step only when their generation
+// parameters, CFG conditioning and media signatures agree.
+template <>
+class DynamicBatchTraits<DiTRequest> final
+    : public DynamicBatchTraitsBase<DiTRequest> {
  public:
-  explicit DiTAsyncResponseProcessor(bool disable_log_stats = false);
-  ~DiTAsyncResponseProcessor();
+  using Batch = DiTBatch;
 
-  void process_completed_request(std::shared_ptr<DiTRequest> request);
-  void process_failed_request(std::shared_ptr<DiTRequest> request,
-                              Status status);
+  static bool compatible(const std::shared_ptr<DiTRequest>& batch_head,
+                         const std::shared_ptr<DiTRequest>& candidate);
 
-  // Wait for all previously scheduled response tasks to complete.
-  void wait_completion();
+  static void respond(const std::shared_ptr<DiTRequest>& request,
+                      bool disable_log_stats);
 
- private:
-  DISALLOW_COPY_AND_ASSIGN(DiTAsyncResponseProcessor);
+  static void fail(const std::shared_ptr<DiTRequest>& request, Status status);
 
-  // The thread pool handles output generation and the corresponding callback
-  // in one task. Different requests can run concurrently, while each request
-  // keeps generate_output() -> output_func() ordering.
-  ThreadPool response_threadpool_;
-
-  bool disable_log_stats_ = false;
+  static constexpr std::string_view kDeferredQueueMetric =
+      scheduler_queue_metric::kDiTDeferred;
 };
 
-class DiTScheduler : public SchedulerBase {
- public:
-  struct Options {
-    // the request per batch
-    PROPERTY(int32_t, max_request_per_batch) = 4;
-    PROPERTY(bool, disable_log_stats) = false;
-    PROPERTY(int64_t, server_idx) = 0;
-  };
-
-  ~DiTScheduler() override = default;
-
-  // add a new request to scheduler.
-  virtual bool add_request(std::shared_ptr<DiTRequest>& request) = 0;
-};
-
-class DiTDynamicBatchScheduler : public DiTScheduler {
- public:
-  DiTDynamicBatchScheduler(Engine* engine, const Options& options);
-  ~DiTDynamicBatchScheduler() override;
-
-  bool add_request(std::shared_ptr<DiTRequest>& request) override;
-
-  void step(const absl::Duration& timeout) override;
-
-  void generate() override;
-
-  // inc/dec pending requests
-  void incr_pending_requests(size_t count) override;
-
-  void decr_pending_requests() override;
-
-  size_t num_pending_requests() override {
-    return pending_requests_.load(std::memory_order_relaxed);
-  }
-
- protected:
-  explicit DiTDynamicBatchScheduler(const Options& options);
-
-  void report_request_queue_metrics();
-
-  const Options options_;
-
-  // the engine to run the batch
-  DiTEngine* engine_ = nullptr;
-
-  // a thread safe queue of requests, bounded by kRequestQueueSize
-  // the schedule owns the requests and manages their lifetimes.
-  folly::MPMCQueue<std::shared_ptr<DiTRequest>> request_queue_;
-
-  // a batch of requests in running state
-  std::vector<std::shared_ptr<DiTRequest>> running_requests_;
-
-  // Read deferred requests first. Batching stops at the first incompatible
-  // request, so at most one request remains deferred.
-  folly::MPMCQueue<std::shared_ptr<DiTRequest>> deferred_requests_;
-
-  // response handler
-  std::unique_ptr<DiTAsyncResponseProcessor> response_handler_;
-
-  // the number of requests whose input-handling tasks have not finished
-  std::atomic<size_t> pending_requests_{0};
-
-  // build a batch of requests from the priority queue
-  virtual std::vector<DiTBatch> prepare_batch();
-
- private:
-  const std::string server_label_;
-  bvar::Status<double>* ingress_requests_metric_ = nullptr;
-  bvar::Status<double>* deferred_requests_metric_ = nullptr;
-  bvar::Status<double>* waiting_requests_metric_ = nullptr;
-
-  std::vector<DiTBatch> schedule_request(const absl::Duration& timeout);
-
-  // process the batch output
-  void process_batch_output();
-
-  // Cancel queued/deferred/running requests and notify their callbacks.
-  void abort_all_requests();
-};
+using DiTScheduler = DynamicBatchScheduler<DiTRequest>;
 
 }  // namespace xllm

@@ -32,9 +32,22 @@ DEFINE_double(dp_cache_threshold,
               0.5,
               "Minimum prefix hit fraction for cache affinity.");
 
-DEFINE_int32(max_tokens_per_batch, 10240, "Max number of tokens per batch.");
+DEFINE_int32(max_tokens_per_batch,
+             10240,
+             "Max number of tokens per batch. On an ENCODER instance it bounds "
+             "the vision tokens of one encoder forward; a larger item runs "
+             "alone.");
 
-DEFINE_int32(max_seqs_per_batch, 200, "Max number of sequences per batch.");
+DEFINE_int32(max_seqs_per_batch,
+             200,
+             "Max number of sequences per batch. On an ENCODER instance it "
+             "bounds the items scheduled per step.");
+
+DEFINE_int64(max_queue_delay_us,
+             0,
+             "Max wait time in microseconds to coalesce a dynamic batch "
+             "(e.g. ENCODER) after the first item arrives; 0 disables "
+             "waiting.");
 
 DEFINE_bool(enable_schedule_overlap,
             false,
@@ -117,6 +130,7 @@ void SchedulerConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dp_cache_threshold);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_tokens_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_seqs_per_batch);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(max_queue_delay_us);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(request_queue_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_schedule_overlap);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_scheduling_memory_usage_threshold);
@@ -142,6 +156,7 @@ void SchedulerConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dp_cache_threshold);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_tokens_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_seqs_per_batch);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(max_queue_delay_us);
   XLLM_CONFIG_ASSIGN_FROM_JSON(request_queue_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_schedule_overlap);
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_scheduling_memory_usage_threshold);
@@ -174,6 +189,8 @@ void SchedulerConfig::append_config_json(
       config_json, default_config, max_tokens_per_batch);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_seqs_per_batch);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, max_queue_delay_us);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, request_queue_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -222,6 +239,7 @@ void SchedulerConfig::initialize() {
   }
   CHECK_GE(dp_balance_abs_threshold(), 0);
   CHECK_GE(linear_checkpoint_align_size(), 0);
+  CHECK_GE(max_queue_delay_us(), 0);
   CHECK(std::isfinite(dp_balance_rel_threshold()) &&
         dp_balance_rel_threshold() >= 1.0);
   CHECK(std::isfinite(dp_cache_threshold()) && dp_cache_threshold() >= 0.0 &&

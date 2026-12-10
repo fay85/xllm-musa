@@ -30,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/common/health_check_manager.h"
 #include "core/distributed_runtime/dist_manager.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/config/execution_config.h"
@@ -168,6 +169,33 @@ folly::Timekeeper* host_restore_timekeeper() {
 }
 
 }  // namespace
+
+std::vector<int64_t> collect_active_activation_memory(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers) {
+  std::vector<folly::SemiFuture<int64_t>> futures;
+  futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    futures.emplace_back(worker->get_active_activation_memory_async());
+  }
+  const auto results = folly::collectAll(futures).get();
+  std::vector<int64_t> memories;
+  memories.reserve(results.size());
+  for (const auto& result : results) {
+    memories.emplace_back(result.value());
+  }
+  return memories;
+}
+
+[[noreturn]] void abort_worker_group(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers,
+    const std::string& reason) {
+  HealthCheckManager::instance().set_unhealthy(reason);
+  for (const auto& worker : workers) {
+    worker->cancel_execution();
+  }
+  LOG(FATAL) << reason
+             << "; worker state is not recoverable, restart the worker group";
+}
 
 CacheBlockCounts profile_worker_cache(
     const std::vector<std::shared_ptr<WorkerClient>>& workers) {

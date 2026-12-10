@@ -218,6 +218,8 @@ bool JoyaiASRAudioProcessor::process(const torch::Tensor& origin_audio,
   output_item.add("speech_lengths",
                   torch::tensor({static_cast<int64_t>(frames)}, torch::kInt64));
   output_item.add("audio_token_num", torch::tensor({token_num}, torch::kInt64));
+  output_item.mutable_state().mutable_mm_token_num() =
+      static_cast<int32_t>(token_num);
   return true;
 }
 

@@ -36,8 +36,8 @@ message EncoderRequest {
   // Optional identity of the selected encoder, which can come from Preprocess.
   // Encode rejects the request if the registered identity differs.
   ProviderEngineKey expected_engine = 6;
-  // Original Service expiry, including time spent waiting for Encode.
-  optional int64 request_deadline_unix_ms = 7;
+  reserved 7;
+  reserved "request_deadline_unix_ms";
   // Media to encode: an image, video or audio URL. `type` selects the
   // modality and the matching URL field must be set.
   MMInputData media = 8;

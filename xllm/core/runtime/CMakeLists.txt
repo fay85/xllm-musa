@@ -57,6 +57,7 @@ cc_library(
     embed_worker_impl.h
     embed_vlm_worker_impl.h
     mm_embed_vlm_worker_impl.h
+    encoder_worker_impl.h
     worker_client.h
     xservice_client.h
     draft_model_spec_worker_impl.h
@@ -102,6 +103,7 @@ cc_library(
     embed_worker_impl.cpp
     embed_vlm_worker_impl.cpp
     mm_embed_vlm_worker_impl.cpp
+    encoder_worker_impl.cpp
     worker_client.cpp
     xservice_client.cpp
     params_utils.cpp

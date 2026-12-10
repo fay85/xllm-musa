@@ -317,9 +317,12 @@ bool Glm4VImageProcessor::process(const std::vector<torch::Tensor>& images,
   output_items.reserve(images.size());
   const size_t image_size = images.size();
   for (size_t index = 0; index < image_size; ++index) {
-    output_items.emplace_back(MMType::IMAGE,
-                              MMDict{{"pixel_values", pixel_values[index]},
-                                     {"image_grid_thw", thw[index]}});
+    MMDataItem& item =
+        output_items.emplace_back(MMType::IMAGE,
+                                  MMDict{{"pixel_values", pixel_values[index]},
+                                         {"image_grid_thw", thw[index]}});
+    item.mutable_state().mutable_mm_token_num() =
+        grid_thw_token_num(thw[index], merge_size_);
   }
   return true;
 }
