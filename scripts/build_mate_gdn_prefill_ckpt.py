@@ -11,6 +11,7 @@ ABI (14 arguments):
                          stored to h_ckpt; < 0 or >= num_iters disables checkpoint write)
 """
 
+import argparse
 import os
 import sys
 import time
@@ -748,13 +749,15 @@ def build_gdn_prefill_2phase_ckpt_prim_func(
     return tilelang_fused_chunk_gdn_prefill_ckpt_kernel.with_attr("global_symbol", symbol)
 
 
-def compile_and_export(ops_dir: str, use_mask: bool):
+def compile_and_export(ops_dir: str, use_mask: bool, hq: int = 16, hv: int = 48):
     suffix = "mask_ckpt" if use_mask else "ckpt"
-    uri = f"mate_gdn_prefill_full_strided_{suffix}_hq16_hv48_bf16"
-    so_path = os.path.join(ops_dir, uri, f"{uri}.so")
+    uri = f"mate_gdn_prefill_full_strided_{suffix}_hq{hq}_hv{hv}_bf16"
+    so_dir = os.path.join(ops_dir, uri)
+    os.makedirs(so_dir, exist_ok=True)
+    so_path = os.path.join(so_dir, f"{uri}.so")
     prim = build_gdn_prefill_2phase_ckpt_prim_func(
-        H=48,
-        Hg=16,
+        H=hv,
+        Hg=hq,
         DK=128,
         DV=128,
         chunk_size=64,
@@ -781,51 +784,47 @@ def compile_and_export(ops_dir: str, use_mask: bool):
     return so_path
 
 
-def run_verification(ops_dir: str, dev_idx: int):
+def run_verification(ops_dir: str, dev_idx: int, hq: int = 16, hv: int = 48):
     import tvm_ffi
 
     dev = torch.device(f"musa:{dev_idx}")
     torch.musa.set_device(dev)
 
+    tag = f"hq{hq}_hv{hv}_bf16"
     kkt_fn = tvm_ffi.load_module(
-        os.path.join(
-            ops_dir,
-            "mate_kkt_solve_strided_hq16_hv48_bf16",
-            "mate_kkt_solve_strided_hq16_hv48_bf16.so",
-        )
+        os.path.join(ops_dir, f"mate_kkt_solve_strided_{tag}", f"mate_kkt_solve_strided_{tag}.so")
     )["main"]
     ref_nomask_fn = tvm_ffi.load_module(
         os.path.join(
             ops_dir,
-            "mate_gdn_prefill_full_strided_hq16_hv48_bf16",
-            "mate_gdn_prefill_full_strided_hq16_hv48_bf16.so",
+            f"mate_gdn_prefill_full_strided_{tag}",
+            f"mate_gdn_prefill_full_strided_{tag}.so",
         )
     )["main"]
-    ref_mask_fn = tvm_ffi.load_module(
-        os.path.join(
-            ops_dir,
-            "mate_gdn_prefill_full_strided_mask_hq16_hv48_bf16",
-            "mate_gdn_prefill_full_strided_mask_hq16_hv48_bf16.so",
-        )
-    )["main"]
+    ref_mask_so = os.path.join(
+        ops_dir,
+        f"mate_gdn_prefill_full_strided_mask_{tag}",
+        f"mate_gdn_prefill_full_strided_mask_{tag}.so",
+    )
+    ref_mask_fn = tvm_ffi.load_module(ref_mask_so)["main"] if os.path.exists(ref_mask_so) else None
     ckpt_nomask_fn = tvm_ffi.load_module(
         os.path.join(
             ops_dir,
-            "mate_gdn_prefill_full_strided_ckpt_hq16_hv48_bf16",
-            "mate_gdn_prefill_full_strided_ckpt_hq16_hv48_bf16.so",
+            f"mate_gdn_prefill_full_strided_ckpt_{tag}",
+            f"mate_gdn_prefill_full_strided_ckpt_{tag}.so",
         )
     )["main"]
     ckpt_mask_fn = tvm_ffi.load_module(
         os.path.join(
             ops_dir,
-            "mate_gdn_prefill_full_strided_mask_ckpt_hq16_hv48_bf16",
-            "mate_gdn_prefill_full_strided_mask_ckpt_hq16_hv48_bf16.so",
+            f"mate_gdn_prefill_full_strided_mask_ckpt_{tag}",
+            f"mate_gdn_prefill_full_strided_mask_ckpt_{tag}.so",
         )
     )["main"]
 
     def run_kkt(k, beta):
         T_len = k.shape[1]
-        a = torch.empty((1, T_len, 48, 64), dtype=k.dtype, device=dev)
+        a = torch.empty((1, T_len, hv, 64), dtype=k.dtype, device=dev)
         kkt_fn(k, beta, a, (T_len + 63) // 64)
         return a
 
@@ -847,14 +846,14 @@ def run_verification(ops_dir: str, dev_idx: int):
     ]
 
     for T_len, ckpt_tok, use_mask, has_init_bool in cases:
-        q = torch.randn((1, T_len, 16, 128), dtype=torch.bfloat16, device=dev)
-        k = torch.randn((1, T_len, 16, 128), dtype=torch.bfloat16, device=dev)
+        q = torch.randn((1, T_len, hq, 128), dtype=torch.bfloat16, device=dev)
+        k = torch.randn((1, T_len, hq, 128), dtype=torch.bfloat16, device=dev)
         q = q / (q.float().pow(2).sum(-1, keepdim=True) + 1e-6).sqrt().to(torch.bfloat16)
         k = k / (k.float().pow(2).sum(-1, keepdim=True) + 1e-6).sqrt().to(torch.bfloat16)
-        v = torch.randn((1, T_len, 48, 128), dtype=torch.bfloat16, device=dev)
-        g = -torch.rand((1, T_len, 48), dtype=torch.float32, device=dev) * 0.1
-        beta = torch.rand((1, T_len, 48), dtype=torch.float32, device=dev) * 0.5
-        h0 = torch.randn((1, 48, 128, 128), dtype=torch.float32, device=dev) * 0.1
+        v = torch.randn((1, T_len, hv, 128), dtype=torch.bfloat16, device=dev)
+        g = -torch.rand((1, T_len, hv), dtype=torch.float32, device=dev) * 0.1
+        beta = torch.rand((1, T_len, hv), dtype=torch.float32, device=dev) * 0.5
+        h0 = torch.randn((1, hv, 128, 128), dtype=torch.float32, device=dev) * 0.1
         cu = torch.tensor([0, T_len], dtype=torch.int32, device=dev)
         has_init = torch.tensor([has_init_bool], dtype=torch.bool, device=dev)
 
@@ -875,10 +874,14 @@ def run_verification(ops_dir: str, dev_idx: int):
             b_s = beta[:, prev:nxt].contiguous()
             a_s = run_kkt(k_s, b_s)
             o_s = torch.empty_like(v_s)
-            ht_s = torch.empty((1, 48, 128, 128), dtype=torch.float32, device=dev)
+            ht_s = torch.empty((1, hv, 128, 128), dtype=torch.float32, device=dev)
             cu_s = torch.tensor([0, nxt - prev], dtype=torch.int32, device=dev)
             if use_mask and idx == 0:
-                ref_mask_fn(q_s, k_s, v_s, a_s, g_s, b_s, cur_h, cu_s, o_s, ht_s, cu_s, has_init)
+                if ref_mask_fn is not None:
+                    ref_mask_fn(q_s, k_s, v_s, a_s, g_s, b_s, cur_h, cu_s, o_s, ht_s, cu_s, has_init)
+                else:
+                    h_in = cur_h if has_init_bool else torch.zeros_like(cur_h)
+                    ref_nomask_fn(q_s, k_s, v_s, a_s, g_s, b_s, h_in, cu_s, o_s, ht_s, cu_s, cu_s)
             else:
                 ref_nomask_fn(q_s, k_s, v_s, a_s, g_s, b_s, cur_h, cu_s, o_s, ht_s, cu_s, cu_s)
             ref_outs.append(o_s)
@@ -892,8 +895,8 @@ def run_verification(ops_dir: str, dev_idx: int):
         # Single-pass 2-phase inline ckpt
         a_full = run_kkt(k, beta)
         o_sp = torch.empty_like(v)
-        ht_sp = torch.empty((1, 48, 128, 128), dtype=torch.float32, device=dev)
-        h_ckpt_sp = torch.full((1, 48, 128, 128), -123.0, dtype=torch.float32, device=dev)
+        ht_sp = torch.empty((1, hv, 128, 128), dtype=torch.float32, device=dev)
+        h_ckpt_sp = torch.full((1, hv, 128, 128), -123.0, dtype=torch.float32, device=dev)
         ckpt_chunk_idx = (ckpt_tok // 64 - 1) if ckpt_tok > 0 else -1
         fn = ckpt_mask_fn if use_mask else ckpt_nomask_fn
         mask_arg = has_init if use_mask else cu
@@ -908,7 +911,7 @@ def run_verification(ops_dir: str, dev_idx: int):
             # Verify h_ckpt untouched when disabled
             err_ckpt = (h_ckpt_sp + 123.0).abs().max().item()
         print(
-            f"[T={T_len:4d} ckpt_tok={ckpt_tok:4d} idx={ckpt_chunk_idx:2d} "
+            f"[{tag} T={T_len:4d} ckpt_tok={ckpt_tok:4d} idx={ckpt_chunk_idx:2d} "
             f"mask={str(use_mask):5s} init={str(has_init_bool):5s}] "
             f"max_err: o={err_o:.3e}, ht={err_ht:.3e}, h_ckpt={err_ckpt:.3e}"
         )
@@ -916,14 +919,36 @@ def run_verification(ops_dir: str, dev_idx: int):
         assert err_ht == 0.0, f"ht mismatch: {err_ht}"
         assert err_ckpt == 0.0, f"h_ckpt mismatch: {err_ckpt}"
 
-    print("ALL 10 VERIFICATION CASES BIT-EXACT (0.000e+00)!")
+    print(f"ALL 10 VERIFICATION CASES ({tag}) BIT-EXACT (0.000e+00)!")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Build and verify AOT GDN prefill inline-checkpoint kernels.")
+    parser.add_argument("ops_dir", help="Target cached_ops directory for exported .so modules")
+    parser.add_argument(
+        "dev_idx",
+        nargs="?",
+        type=int,
+        default=0,
+        help="MUSA device index for verification (default: 0)",
+    )
+    parser.add_argument("--hq", type=int, default=16, help="Local Q/K head count (default: 16)")
+    parser.add_argument("--hv", type=int, default=48, help="Local V head count (default: 48)")
+    parser.add_argument(
+        "--skip-verify",
+        action="store_true",
+        help="Only compile and export .so without running GPU verification",
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    ops_dir = sys.argv[1]
-    dev_idx = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-    compile_and_export(ops_dir, use_mask=False)
-    compile_and_export(ops_dir, use_mask=True)
-    run_verification(ops_dir, dev_idx)
+    args = parse_args()
+    if args.hq <= 0 or args.hv <= 0 or args.hv % args.hq != 0:
+        raise ValueError(f"Invalid head counts: hq={args.hq}, hv={args.hv} (require hv > 0, hq > 0, hv % hq == 0)")
+    compile_and_export(args.ops_dir, use_mask=False, hq=args.hq, hv=args.hv)
+    compile_and_export(args.ops_dir, use_mask=True, hq=args.hq, hv=args.hv)
+    if not args.skip_verify:
+        run_verification(args.ops_dir, args.dev_idx, hq=args.hq, hv=args.hv)
     sys.stdout.flush()
     os._exit(0)
