@@ -73,6 +73,13 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
   void load_state_dict(const StateDict& state_dict,
                        const std::vector<std::string>& prefixes);
 
+  // special load_state_dict for fused cases where each prefix may itself
+  // contain multiple independently sharded sub-partitions along dim 0
+  void load_state_dict(
+      const StateDict& state_dict,
+      const std::vector<std::string>& prefixes,
+      const std::vector<std::vector<int64_t>>& prefix_shard_sizes);
+
   // load_state_dict for merged weights with variable shard sizes
   void load_state_dict(const StateDict& state_dict,
                        int32_t shard_tensor_count,

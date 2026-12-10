@@ -1182,6 +1182,87 @@ std::optional<torch::Tensor> ColumnParallelLinearImpl::get_input_scale() const {
   return std::nullopt;
 }
 
+void ColumnParallelLinearImpl::load_state_dict(
+    const StateDict& state_dict,
+    const std::vector<std::string>& prefixes,
+    const std::vector<std::vector<int64_t>>& prefix_shard_sizes) {
+  if (state_dict.size() == 0) {
+    return;
+  }
+  const int64_t rank = weight_world_size_ == 1 ? 0 : weight_rank_;
+  const int64_t world_size = weight_world_size_;
+  resolve_weight_quant_method_for_linear_load(
+      quant_args_, state_dict, &prefixes, resolved_weight_quant_method_);
+  ensure_w8a8_params_for_linear_load(
+      this,
+      quant_args_,
+      options_,
+      resolved_weight_quant_method_,
+      /*shared_input_param_size=*/1,
+      W8A8LinearParamRefs{weight_,
+                          weight_is_loaded_,
+                          input_scale_,
+                          input_scale_is_loaded_,
+                          input_offset_,
+                          input_offset_is_loaded_,
+                          deq_scale_,
+                          deq_scale_is_loaded_,
+                          quant_bias_,
+                          quant_bias_is_loaded_,
+                          weight_scale_,
+                          weight_scale_is_loaded_,
+                          weight_offset_,
+                          weight_offset_is_loaded_,
+                          smooth_,
+                          smooth_is_loaded_});
+
+#if defined(USE_MUSA)
+  if (musa::is_block_fp8_quant(quant_args_)) {
+    musa::maybe_resolve_block_fp8_unquantized(state_dict,
+                                              /*prefixes=*/&prefixes,
+                                              options_,
+                                              weight_,
+                                              weight_is_loaded_,
+                                              weight_scale_inv_is_loaded_,
+                                              block_fp8_resolved_unquantized_);
+    if (!block_fp8_resolved_unquantized_) {
+      weight::load_fused_merged_block_fp8_scale(state_dict,
+                                                prefixes,
+                                                prefix_shard_sizes,
+                                                "weight_scale_inv",
+                                                /*dim=*/0,
+                                                rank,
+                                                world_size,
+                                                weight_scale_inv_list_,
+                                                weight_scale_inv_,
+                                                weight_scale_inv_is_loaded_);
+    }
+    weight::load_fused_merged_weight(state_dict,
+                                     prefixes,
+                                     prefix_shard_sizes,
+                                     "weight",
+                                     /*dim=*/0,
+                                     rank,
+                                     world_size,
+                                     weight_list_,
+                                     weight_,
+                                     weight_is_loaded_);
+    return;
+  }
+#endif
+
+  weight::load_fused_merged_weight(state_dict,
+                                   prefixes,
+                                   prefix_shard_sizes,
+                                   "weight",
+                                   /*dim=*/0,
+                                   rank,
+                                   world_size,
+                                   weight_list_,
+                                   weight_,
+                                   weight_is_loaded_);
+}
+
 // load_state_dict for merged weights with variable shard sizes
 void ColumnParallelLinearImpl::load_state_dict(
     const StateDict& state_dict,

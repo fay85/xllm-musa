@@ -18,8 +18,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-
-
 namespace xllm {
 
 namespace weight {
@@ -28,12 +26,11 @@ namespace {
 
 constexpr int64_t kBlockFp8Size = 128;
 
-torch::Tensor shard_block_fp8_scale(
-    const torch::Tensor& scale,
-    int64_t dim,
-    int32_t rank,
-    int32_t world_size,
-    const std::vector<int64_t>& shard_rows) {
+torch::Tensor shard_block_fp8_scale(const torch::Tensor& scale,
+                                    int64_t dim,
+                                    int32_t rank,
+                                    int32_t world_size,
+                                    const std::vector<int64_t>& shard_rows) {
   CHECK(scale.defined()) << "block-fp8 scale is undefined";
   CHECK(dim == 0 || dim == 1) << "block-fp8 scale dim must be 0 or 1";
   CHECK_GT(rank, -1);
@@ -197,13 +194,13 @@ void load_sharded_weight(const StateDict& state_dict,
           ? state_dict.get_sharded_tensor(name, dim, rank, world_size)
           : [&]() {
               torch::Tensor full = state_dict.get_tensor(name);
-              return full.defined() ? shard_block_fp8_scale(
-                                          full,
-                                          dim,
-                                          rank,
-                                          world_size,
-                                          *block_fp8_shard_rows)
-                                    : full;
+              return full.defined()
+                         ? shard_block_fp8_scale(full,
+                                                 dim,
+                                                 rank,
+                                                 world_size,
+                                                 *block_fp8_shard_rows)
+                         : full;
             }();
   if (tensor.defined()) {
     const auto reshaped_tensor =
@@ -710,6 +707,142 @@ void load_merged_block_fp8_scale(const StateDict& state_dict,
   CHECK_EQ(weight.sizes(), merged.sizes())
       << "block-fp8 scale size mismatch for " << state_dict.prefix() << name;
   weight.copy_(merged);
+  weight_is_loaded = true;
+}
+
+void load_fused_merged_weight(
+    const StateDict& state_dict,
+    const std::vector<std::string>& prefixes,
+    const std::vector<std::vector<int64_t>>& prefix_shard_sizes,
+    const std::string& name,
+    int64_t dim,
+    int32_t rank,
+    int32_t world_size,
+    std::vector<torch::Tensor>& accumulated_tensors,
+    torch::Tensor& weight,
+    bool& weight_is_loaded) {
+  if (weight_is_loaded) {
+    return;
+  }
+  CHECK_EQ(prefixes.size(), prefix_shard_sizes.size())
+      << "prefixes/prefix_shard_sizes count mismatch for "
+      << state_dict.prefix() << name;
+  if (accumulated_tensors.size() < prefixes.size()) {
+    accumulated_tensors.resize(prefixes.size());
+  }
+
+  for (size_t i = 0; i < prefixes.size(); ++i) {
+    if (accumulated_tensors[i].defined()) {
+      continue;
+    }
+    const std::string tensor_name = prefixes[i] + name;
+    const auto tensor = state_dict.get_tensor(tensor_name);
+    if (!tensor.defined()) {
+      continue;
+    }
+    const auto& shard_sizes = prefix_shard_sizes[i];
+    CHECK(!shard_sizes.empty())
+        << "empty shard_sizes for " << state_dict.prefix() << tensor_name;
+    int64_t total_expected_size = 0;
+    for (int64_t size : shard_sizes) {
+      total_expected_size += size * world_size;
+    }
+    CHECK_EQ(tensor.size(dim), total_expected_size)
+        << tensor_name << "[" << dim << "] size mismatch for "
+        << state_dict.prefix() << tensor_name;
+
+    std::vector<torch::Tensor> shard_tensors;
+    shard_tensors.reserve(shard_sizes.size());
+    int64_t base_offset = 0;
+    for (int64_t shard_size : shard_sizes) {
+      const int64_t shard_offset = base_offset + rank * shard_size;
+      shard_tensors.push_back(
+          tensor.slice(dim, shard_offset, shard_offset + shard_size));
+      base_offset += shard_size * world_size;
+    }
+    accumulated_tensors[i] = shard_tensors.size() == 1
+                                 ? shard_tensors.front()
+                                 : torch::cat(shard_tensors, dim);
+  }
+
+  const bool all_loaded =
+      std::all_of(accumulated_tensors.begin(),
+                  accumulated_tensors.end(),
+                  [](const torch::Tensor& t) { return t.defined(); });
+  if (!all_loaded) {
+    return;
+  }
+
+  auto merged_weight = torch::cat(accumulated_tensors, dim);
+  const auto reshaped_weight =
+      reshape_quant_vector_if_compatible(name, weight, merged_weight);
+  CHECK_EQ(weight.sizes(), reshaped_weight.sizes())
+      << "weight size mismatch for " << state_dict.prefix() << name;
+  weight.copy_(reshaped_weight);
+  accumulated_tensors.clear();
+  weight_is_loaded = true;
+}
+
+void load_fused_merged_block_fp8_scale(
+    const StateDict& state_dict,
+    const std::vector<std::string>& prefixes,
+    const std::vector<std::vector<int64_t>>& prefix_shard_sizes,
+    const std::string& name,
+    int64_t dim,
+    int32_t rank,
+    int32_t world_size,
+    std::vector<torch::Tensor>& accumulated_tensors,
+    torch::Tensor& weight,
+    bool& weight_is_loaded) {
+  if (weight_is_loaded) {
+    return;
+  }
+  CHECK_EQ(prefixes.size(), prefix_shard_sizes.size())
+      << "prefixes/prefix_shard_sizes count mismatch for "
+      << state_dict.prefix() << name;
+  if (accumulated_tensors.size() < prefixes.size()) {
+    accumulated_tensors.resize(prefixes.size());
+  }
+
+  for (size_t i = 0; i < prefixes.size(); ++i) {
+    if (accumulated_tensors[i].defined()) {
+      continue;
+    }
+    const std::string tensor_name = prefixes[i] + name;
+    const auto tensor = state_dict.get_tensor(tensor_name);
+    if (!tensor.defined()) {
+      continue;
+    }
+    const auto& shard_sizes = prefix_shard_sizes[i];
+    std::vector<int64_t> full_shard_rows;
+    full_shard_rows.reserve(shard_sizes.size());
+    for (int64_t shard_size : shard_sizes) {
+      full_shard_rows.emplace_back(shard_size * world_size);
+    }
+    accumulated_tensors[i] =
+        shard_block_fp8_scale(tensor, dim, rank, world_size, full_shard_rows);
+  }
+
+  const bool all_loaded =
+      std::all_of(accumulated_tensors.begin(),
+                  accumulated_tensors.end(),
+                  [](const torch::Tensor& t) { return t.defined(); });
+  if (!all_loaded) {
+    return;
+  }
+
+  torch::Tensor merged = torch::cat(accumulated_tensors, dim);
+  if (merged.scalar_type() != weight.scalar_type() &&
+      (merged.scalar_type() == torch::kBFloat16 ||
+       merged.scalar_type() == torch::kFloat16 ||
+       merged.scalar_type() == torch::kFloat32) &&
+      weight.scalar_type() == torch::kFloat32) {
+    merged = merged.to(weight.scalar_type());
+  }
+  CHECK_EQ(weight.sizes(), merged.sizes())
+      << "block-fp8 scale size mismatch for " << state_dict.prefix() << name;
+  weight.copy_(merged);
+  accumulated_tensors.clear();
   weight_is_loaded = true;
 }
 

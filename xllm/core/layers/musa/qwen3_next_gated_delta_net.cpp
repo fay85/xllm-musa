@@ -14,6 +14,10 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#if defined(USE_MUSA)
+#include "layers/musa/linear_block_fp8.h"
+#endif
+
 namespace xllm {
 namespace layer {
 
@@ -157,7 +161,14 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
                                  parallel_args,
                                  options,
                                  /*init_projections=*/false) {
-  if (tp_size_ == 1) {
+  const bool can_merge_projections =
+      tp_size_ == 1 || quant_args.quant_method().empty()
+#if defined(USE_MUSA)
+      || (musa::is_block_fp8_quant(quant_args) &&
+          (k_size_ / tp_size_) % 128 == 0 && (v_size_ / tp_size_) % 128 == 0)
+#endif
+      ;
+  if (can_merge_projections) {
     init_next_projections(args, quant_args, parallel_args, options);
     return;
   }
@@ -392,14 +403,19 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::project_ba(
 void Qwen3_5GatedDeltaNetImpl::load_projection_state_dict(
     const StateDict& state_dict) {
   if (use_merged_projections()) {
-    if (!qkvz_proj_->is_weight_loaded()) {
+    if (tp_size_ == 1) {
       qkvz_proj_->load_state_dict(state_dict,
                                   /*prefixes=*/{"in_proj_qkv.", "in_proj_z."});
+    } else {
+      qkvz_proj_->load_state_dict(
+          state_dict,
+          /*prefixes=*/{"in_proj_qkv.", "in_proj_z."},
+          /*prefix_shard_sizes=*/
+          {{k_size_ / tp_size_, k_size_ / tp_size_, v_size_ / tp_size_},
+           {v_size_ / tp_size_}});
     }
-    if (!ba_proj_->is_weight_loaded()) {
-      ba_proj_->load_state_dict(state_dict,
-                                /*prefixes=*/{"in_proj_b.", "in_proj_a."});
-    }
+    ba_proj_->load_state_dict(state_dict,
+                              /*prefixes=*/{"in_proj_b.", "in_proj_a."});
     return;
   }
 

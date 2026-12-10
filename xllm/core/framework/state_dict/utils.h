@@ -187,15 +187,38 @@ void load_merged_weight_v2(const StateDict& state_dict,
 std::vector<int64_t> block_fp8_scale_shard_sizes(
     const std::vector<int64_t>& weight_shard_sizes);
 
-void load_merged_block_fp8_scale(
+void load_merged_block_fp8_scale(const StateDict& state_dict,
+                                 const std::string& name,
+                                 int64_t dim,
+                                 int32_t rank,
+                                 int32_t world_size,
+                                 int32_t shard_tensor_count,
+                                 const std::vector<int64_t>& full_shard_rows,
+                                 const std::vector<int64_t>& scale_shard_sizes,
+                                 torch::Tensor& weight,
+                                 bool& weight_is_loaded);
+
+void load_fused_merged_weight(
     const StateDict& state_dict,
+    const std::vector<std::string>& prefixes,
+    const std::vector<std::vector<int64_t>>& prefix_shard_sizes,
     const std::string& name,
     int64_t dim,
     int32_t rank,
     int32_t world_size,
-    int32_t shard_tensor_count,
-    const std::vector<int64_t>& full_shard_rows,
-    const std::vector<int64_t>& scale_shard_sizes,
+    std::vector<torch::Tensor>& accumulated_tensors,
+    torch::Tensor& weight,
+    bool& weight_is_loaded);
+
+void load_fused_merged_block_fp8_scale(
+    const StateDict& state_dict,
+    const std::vector<std::string>& prefixes,
+    const std::vector<std::vector<int64_t>>& prefix_shard_sizes,
+    const std::string& name,
+    int64_t dim,
+    int32_t rank,
+    int32_t world_size,
+    std::vector<torch::Tensor>& accumulated_tensors,
     torch::Tensor& weight,
     bool& weight_is_loaded);
 
@@ -233,19 +256,19 @@ void load_merged_block_fp8_scale(
                             name##_,                     \
                             name##_is_loaded_,           \
                             num_kv_head_replicas);
-#define LOAD_QKV_BLOCK_FP8_SCALE(                                         \
-    name, dim, num_kv_head_replicas, shard_rows, scales_are_separate)       \
-  weight::load_fused_weight(state_dict,                                      \
-                            prefixes,                                        \
-                            #name,                                           \
-                            dim,                                             \
-                            rank,                                            \
-                            world_size,                                      \
-                            name##_list_,                                    \
-                            name##_,                                         \
-                            name##_is_loaded_,                               \
-                            num_kv_head_replicas,                            \
-                            &(shard_rows),                                   \
+#define LOAD_QKV_BLOCK_FP8_SCALE(                                     \
+    name, dim, num_kv_head_replicas, shard_rows, scales_are_separate) \
+  weight::load_fused_weight(state_dict,                               \
+                            prefixes,                                 \
+                            #name,                                    \
+                            dim,                                      \
+                            rank,                                     \
+                            world_size,                               \
+                            name##_list_,                             \
+                            name##_,                                  \
+                            name##_is_loaded_,                        \
+                            num_kv_head_replicas,                     \
+                            &(shard_rows),                            \
                             scales_are_separate);
 
 #define LOAD_SHARDED_WEIGHT(name, dim) \
@@ -356,17 +379,16 @@ void load_merged_block_fp8_scale(
                              name##_,            \
                              name##_is_loaded_);
 
-#define LOAD_MERGED_BLOCK_FP8_SCALE(                        \
-    name, dim, full_rows, scale_shard_sizes)               \
-  weight::load_merged_block_fp8_scale(state_dict,          \
-                                      #name,               \
-                                      dim,                 \
-                                      rank,                \
-                                      world_size,          \
-                                      shard_tensor_count,  \
-                                      full_rows,           \
-                                      scale_shard_sizes,   \
-                                      name##_,             \
+#define LOAD_MERGED_BLOCK_FP8_SCALE(name, dim, full_rows, scale_shard_sizes) \
+  weight::load_merged_block_fp8_scale(state_dict,                            \
+                                      #name,                                 \
+                                      dim,                                   \
+                                      rank,                                  \
+                                      world_size,                            \
+                                      shard_tensor_count,                    \
+                                      full_rows,                             \
+                                      scale_shard_sizes,                     \
+                                      name##_,                               \
                                       name##_is_loaded_);
 
 #define LOAD_MERGED_WEIGHT_V2(name, dim)            \
