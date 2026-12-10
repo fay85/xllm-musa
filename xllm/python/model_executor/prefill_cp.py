@@ -64,6 +64,12 @@ class PrefillCpPlan:
         """
         lengths = self.expand_requests(global_metadata.seq_lens.reshape(-1))
         queries = lengths.new_tensor(self.global_q_lens)
+        replay_ends = global_metadata.swa_prefix_replay_ends
+        if replay_ends:
+            expanded_replay_ends = tuple(
+                replay_ends[source] if source < len(replay_ends) else 0 for source in self.source_indices_host
+            )
+            replay_ends = expanded_replay_ends if any(expanded_replay_ends) else ()
         return replace(
             global_metadata,
             seq_lens=lengths,
@@ -71,6 +77,7 @@ class PrefillCpPlan:
             actual_seq_lengths_kv=lengths.cumsum(0).to(torch.int32),
             actual_seq_lengths_query=queries.cumsum(0).to(torch.int32),
             kv_cu_seq_lens=torch.cat((lengths.new_zeros(1), lengths.cumsum(0))).to(torch.int32),
+            swa_prefix_replay_ends=replay_ends,
             block_tables=[
                 [self.expand_requests(table) if table.ndim == 2 else table for table in layer_tables]
                 for layer_tables in global_metadata.block_tables

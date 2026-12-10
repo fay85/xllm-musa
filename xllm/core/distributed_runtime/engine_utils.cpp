@@ -111,14 +111,9 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
       SchedulerConfig::get_instance().use_zero_evict()) {
     return "does not support in-batch prefix caching or zero eviction";
   }
-  if (runtime_options.cp_size() != 1) {
-    return "does not support context parallelism";
+  if (block_options.kv_split_size() != 1) {
+    return "does not support KV-split context parallelism";
   }
-#if defined(USE_NPU)
-  if (KernelConfig::get_instance().enable_dsa_cp()) {
-    return "does not support DSA context parallelism";
-  }
-#endif
   if (runtime_options.enable_prefill_piecewise_graph()) {
     return "does not support piecewise prefill graphs";
   }

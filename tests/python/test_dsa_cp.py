@@ -338,3 +338,43 @@ def test_decode_projection_uses_only_its_tp_head_slice(
         full = projection(latent)
     actual = attention._q_b_proj_forward(latent, None, head_parallel=True)
     torch.testing.assert_close(actual, full[:, rank * 8 : (rank + 1) * 8], rtol=0, atol=0)
+
+
+def test_swa_prefix_replay_matches_global_under_dsa_cp() -> None:
+    torch.manual_seed(73)
+    # Two requests: req 0 replays from 4..8 (chunk [6..11), SWA valid from col 1=pos 4),
+    # req 1 has normal full SWA history (chunk [4..11)).
+    q_lens, heads, width = [5, 7], 8, 4
+    lengths = torch.tensor([11, 11], dtype=torch.int32)
+    swa_cache = torch.full((6, 4, width), float("nan"))
+    swa_cache[1, :2] = torch.randn(2, width)
+    swa_cache[3] = torch.randn(4, width)
+    global_dsa = SimpleNamespace(
+        seq_lens=lengths,
+        block_tables=[[torch.tensor([[-1, 1, 2], [3, 4, 5]], dtype=torch.int32)]],
+        swa_prefix_replay_ends=(8, 0),
+    )
+    q = torch.randn(sum(q_lens), heads, width)
+    kv = torch.randn(sum(q_lens), width)
+    backend = object.__new__(Csa2AttentionBackend)
+    backend.window_size = 4
+    backend.scale = width**-0.5
+    backend._kv_caches = [SimpleNamespace(swa=swa_cache)]
+    backend._resolve_cache_mapping = lambda *_: SimpleNamespace(ori_cache_idx=0)
+    layer = SimpleNamespace(mode=SimpleNamespace(compress_ratio=0), layer_id=0, attn_sink=torch.randn(heads))
+    expected = backend._csa2_attention(q, kv, layer, global_dsa, q_lens, lengths, None, CSA2SharedRuntime())
+    assert torch.isfinite(expected).all()
+    for rank in range(4):
+        plan = build_dsa_cp_context(sum(q_lens), q_lens, 4, rank)
+        actual = backend._csa2_attention(
+            plan.shard(q),
+            kv,
+            layer,
+            global_dsa,
+            list(plan.local_q_lens),
+            plan.local_context_lengths(lengths),
+            None,
+            CSA2SharedRuntime(),
+            plan,
+        )
+        torch.testing.assert_close(actual, plan.shard(expected))

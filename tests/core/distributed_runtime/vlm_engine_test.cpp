@@ -213,11 +213,27 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       [](auto&, auto&, auto& a) { a.model_type("deepseek_v4"); },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/true);
-  // Ineligible topologies with active Python V4.1 consumer compaction disable
-  // prefix caching instead of falling back to unsafe SWA sharing.
   check(
       "dsa_cp_enabled",
       [&](auto&, auto&, auto&) { cfg.kernel().enable_dsa_cp(true); },
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  check(
+      "prefill_cp_enabled",
+      [](auto& b, auto& r, auto&) {
+        r.cp_size(4);
+        b.kv_split_size(1);
+      },
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  // Ineligible topologies with active Python V4.1 consumer compaction disable
+  // prefix caching instead of falling back to unsafe SWA sharing.
+  check(
+      "kv_split_cp_enabled",
+      [](auto& b, auto& r, auto&) {
+        r.cp_size(4);
+        b.kv_split_size(2);
+      },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
   check(

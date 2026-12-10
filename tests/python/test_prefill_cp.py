@@ -181,6 +181,51 @@ def test_csa2_virtual_tail_matches_global_queries(rank: int) -> None:
     torch.testing.assert_close(actual, plan.shard(expected))
 
 
+def test_swa_prefix_replay_expands_virtual_segments_and_matches_global() -> None:
+    torch.manual_seed(59)
+    # _context() has Q=(7, 3), kv_lens=(17, 8) -> prev_ctx=(10, 5), window=4.
+    # Req 0 replays from 8..12 (prefix hit=12, partial replay already wrote 8..10 into SWA block 1 (col 2)).
+    # Req 1 has normal full SWA history (no replay).
+    metadata = replace(
+        _metadata(),
+        swa_prefix_replay_ends=(12, 0),
+        block_tables=[[torch.tensor([[-1, -1, 1, 2, 3], [4, 5, 6, -1, -1]], dtype=torch.int32)]],
+    )
+    swa_cache = torch.full((7, 4, 4), float("nan"))
+    # Valid SWA blocks: req 0 holds positions [8..10) in block 1 (col 2, slots 0..1);
+    # req 1 holds positions [0..5) in blocks 4 and 5 (cols 0..1).
+    swa_cache[1, :2] = torch.randn(2, 4)
+    swa_cache[4] = torch.randn(4, 4)
+    swa_cache[5, :1] = torch.randn(1, 4)
+    q = torch.randn(10, 2, 4)
+    kv = torch.randn(10, 4)
+    backend = object.__new__(Csa2AttentionBackend)
+    backend.window_size = 4
+    backend.scale = 0.5
+    backend._kv_caches = [SimpleNamespace(swa=swa_cache)]
+    backend._resolve_cache_mapping = lambda *_: SimpleNamespace(ori_cache_idx=0)
+    layer = SimpleNamespace(mode=SimpleNamespace(compress_ratio=0), layer_id=0, attn_sink=torch.randn(2))
+    expected = backend._csa2_attention(q, kv, layer, metadata, [7, 3], metadata.seq_lens, None, CSA2SharedRuntime())
+    assert torch.isfinite(expected).all()
+    for rank in (0, 1):
+        plan = build_prefill_cp_plan(_context(rank), (7, 3))
+        view = plan.query_metadata(metadata)
+        assert view.swa_prefix_replay_ends == ((12, 12, 0) if rank == 0 else (12, 12, 0, 0))
+        assert plan.query_metadata(replace(metadata, swa_prefix_replay_ends=(0, 0))).swa_prefix_replay_ends == ()
+        actual = backend._csa2_attention(
+            plan.shard(q),
+            kv,
+            layer,
+            view,
+            list(plan.local_q_lens),
+            plan.context.segment_kv_seq_lens_tensor,
+            None,
+            CSA2SharedRuntime(),
+            plan,
+        )
+        torch.testing.assert_close(actual, plan.shard(expected))
+
+
 @pytest.mark.parametrize("scenario", ["plain", "engram", "empty_owner"])
 def test_model_pcp_forward_keeps_local_rows_and_restores_outputs(
     monkeypatch: pytest.MonkeyPatch, scenario: str
