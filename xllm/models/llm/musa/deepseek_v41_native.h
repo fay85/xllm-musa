@@ -2187,7 +2187,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       int64_t r0,
       int64_t r1,
       bool is_first,
-      bool is_last) {
+      bool is_last,
+      bool compact_aux = false) {
     const int64_t g_reqs = r1 - r0;
     const int64_t g_toks = group_tokens.numel();
     const int64_t base_q = all_q_starts[static_cast<size_t>(r0)];
@@ -2426,24 +2427,30 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     torch::Tensor full_hidden =
         torch::zeros({g_toks, tail_out.hidden_states.size(1)},
                      tail_out.hidden_states.options());
-    torch::Tensor full_aux;
+    torch::Tensor out_aux;
     if (tail_out.aux_hidden_states.defined()) {
-      full_aux = torch::zeros({g_toks, tail_out.aux_hidden_states.size(1)},
-                              tail_out.aux_hidden_states.options());
+      if (compact_aux) {
+        // Tail rows are already packed in [tail(r0), ..., tail(r1-1)] order
+        // (length sum(min(q_len, replay_window))). Avoid zero-padding to g_toks.
+        out_aux = std::move(tail_out.aux_hidden_states);
+      } else {
+        out_aux = torch::zeros({g_toks, tail_out.aux_hidden_states.size(1)},
+                               tail_out.aux_hidden_states.options());
+      }
     }
     for (int64_t i = 0; i < g_reqs; ++i) {
       const size_t ui = static_cast<size_t>(i);
       full_hidden.narrow(0, t_src_starts[ui], t_lens[ui])
           .copy_(tail_out.hidden_states.narrow(0, t_dst_starts[ui], t_lens[ui]));
-      if (full_aux.defined()) {
-        full_aux.narrow(0, t_src_starts[ui], t_lens[ui])
+      if (out_aux.defined() && !compact_aux) {
+        out_aux.narrow(0, t_src_starts[ui], t_lens[ui])
             .copy_(tail_out.aux_hidden_states.narrow(
                 0, t_dst_starts[ui], t_lens[ui]));
       }
     }
     ModelOutput out(std::move(full_hidden));
-    if (full_aux.defined()) {
-      out.aux_hidden_states = std::move(full_aux);
+    if (out_aux.defined()) {
+      out.aux_hidden_states = std::move(out_aux);
     }
     (void)is_last;
     return out;
@@ -2581,6 +2588,17 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         g_start = g_end;
       }
       const int64_t total_toks = tokens.numel();
+      std::vector<int64_t> tail_starts(static_cast<size_t>(requests), 0);
+      int64_t total_tail_rows = 0;
+      for (int64_t r = 0; r < requests; ++r) {
+        tail_starts[static_cast<size_t>(r)] = total_tail_rows;
+        total_tail_rows += (rw > 0) ? std::min(q_lens[static_cast<size_t>(r)], rw)
+                                    : q_lens[static_cast<size_t>(r)];
+      }
+      static const bool compact_prefill_aux =
+          util::get_bool_env("XLLM_DSV41_COMPACT_PREFILL_AUX", true);
+      const bool use_compact_aux =
+          compact_prefill_aux && rw > 0 && total_tail_rows < total_toks;
       torch::Tensor combined_h;
       torch::Tensor combined_a;
       const bool single_packed =
@@ -2597,6 +2615,16 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         } else {
           dst.narrow(0, dst_off, expected_rows).copy_(src);
         }
+      };
+      auto store_compact_aux = [&](torch::Tensor& dst, const torch::Tensor& src,
+                                   int64_t tail_off, int64_t tail_rows) {
+        if (!dst.defined()) {
+          dst = torch::empty({total_tail_rows, src.size(1)}, src.options());
+        }
+        const int64_t n = src.size(0);
+        CHECK_GE(n, tail_rows);
+        dst.narrow(0, tail_off, tail_rows)
+            .copy_(n == tail_rows ? src : src.narrow(0, n - tail_rows, tail_rows));
       };
       for (size_t gi = 0; gi < groups.size(); ++gi) {
         const int64_t r0 = groups[gi].first;
@@ -2621,7 +2649,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
               r0,
               r1,
               is_first,
-              is_last);
+              is_last,
+              use_compact_aux);
           if (!out.hidden_states.defined()) {
             return ModelOutput();
           }
@@ -2634,7 +2663,18 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             store_slice(combined_h, out.hidden_states, tok_off, g_toks);
             out.hidden_states = torch::Tensor{};
             if (out.aux_hidden_states.defined()) {
-              store_slice(combined_a, out.aux_hidden_states, tok_off, g_toks);
+              if (use_compact_aux) {
+                const int64_t g_tail_off = tail_starts[static_cast<size_t>(r0)];
+                const int64_t g_tail_end =
+                    (r1 < requests) ? tail_starts[static_cast<size_t>(r1)]
+                                    : total_tail_rows;
+                store_compact_aux(combined_a,
+                                  out.aux_hidden_states,
+                                  g_tail_off,
+                                  g_tail_end - g_tail_off);
+              } else {
+                store_slice(combined_a, out.aux_hidden_states, tok_off, g_toks);
+              }
               out.aux_hidden_states = torch::Tensor{};
             }
           }
@@ -2654,7 +2694,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             store_slice(combined_h, out.hidden_states, q_starts[idx], q_lens[idx]);
             out.hidden_states = torch::Tensor{};
             if (out.aux_hidden_states.defined()) {
-              store_slice(combined_a, out.aux_hidden_states, q_starts[idx], q_lens[idx]);
+              if (use_compact_aux) {
+                const int64_t tl = std::min(q_lens[idx], rw);
+                store_compact_aux(
+                    combined_a, out.aux_hidden_states, tail_starts[idx], tl);
+              } else {
+                store_slice(combined_a, out.aux_hidden_states, q_starts[idx], q_lens[idx]);
+              }
               out.aux_hidden_states = torch::Tensor{};
             }
           }
@@ -2663,6 +2709,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       model_->reset_output_row_offset();
       ModelOutput combined(std::move(combined_h));
       if (combined_a.defined()) {
+        if (use_compact_aux) {
+          LOG_FIRST_N(INFO, 4) << "V41_COMPACT_PREFILL_AUX_ACTIVE reqs="
+                               << requests << " total_toks=" << total_toks
+                               << " tail_rows=" << combined_a.size(0)
+                               << " cols=" << combined_a.size(1);
+        }
         combined.aux_hidden_states = std::move(combined_a);
       }
       return combined;

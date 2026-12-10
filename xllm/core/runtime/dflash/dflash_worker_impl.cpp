@@ -953,6 +953,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
 
   double prof_wkv_ms = 0.0;
   const torch::Tensor& embeddings = output.sample_output.embeddings;
+  bool is_compact_multi_seq_tail = false;
+  int64_t compact_rw = 0;
   if (!cache_only && embeddings.defined()) {
     const int64_t emb_rows = embeddings.size(0);
     const int64_t total_pos =
@@ -990,89 +992,176 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     }
 
     const int64_t pos_count = processed_target_input.positions_host.numel();
-    const int64_t tail_off =
-        (emb_rows > 0 && emb_rows < pos_count) ? (pos_count - emb_rows) : 0;
-    CHECK_EQ(pos_count - tail_off, emb_rows)
-        << "DFlash prefill hidden/position count mismatch.";
-    // Wave 5F-1: Keep tail narrow/contiguous & slot upload strictly on compute_stream_!
-    torch::Tensor context_positions;
-    torch::Tensor context_cache_slots =
-        processed_target_input.input_params.attention.device.new_cache_slots;
-    {
-      c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-      context_positions =
-          tail_off > 0
-              ? processed_target_input.positions.narrow(0, tail_off, emb_rows)
-                    .contiguous()
-              : processed_target_input.positions;
-      if (!processed_target_input.input_params.multi_block_tables.empty()) {
-        const std::vector<int32_t> grouped_swa_slots =
-            specBuilder::build_grouped_prefill_swa_slots(processed_target_input,
-                                                         options_.block_size());
-        if (tail_off > 0) {
-          CHECK_EQ(static_cast<int64_t>(grouped_swa_slots.size()), pos_count);
-          std::vector<int32_t> tail_slots(
-              grouped_swa_slots.begin() + tail_off, grouped_swa_slots.end());
-          context_cache_slots = cpu_int_vec_to_device(tail_slots, device_);
-        } else {
-          context_cache_slots = cpu_int_vec_to_device(grouped_swa_slots, device_);
-        }
-      } else if (tail_off > 0) {
-        context_cache_slots =
-            context_cache_slots.narrow(0, tail_off, emb_rows).contiguous();
-      }
-    }
-    CHECK(context_cache_slots.defined())
-        << "DFlash prefill requires context cache slots.";
-    CHECK_EQ(context_cache_slots.numel(), emb_rows)
-        << "DFlash prefill hidden/cache slot count mismatch.";
-
-    // W7C_1_MULTI_SEQ_WKV_TAIL: For multi-request packed prefill, only write the last
-    // <= window_size rows per sequence into draft context KV (earlier rows are outside SWA
-    // window and zero-padded). Cuts bs=7 wkv_ms from ~111ms to ~1ms!
-    torch::Tensor wkv_emb = embeddings;
-    torch::Tensor wkv_pos = context_positions;
-    torch::Tensor wkv_slots = context_cache_slots;
 #if defined(USE_MUSA)
     {
       const auto& ip_wkv = processed_target_input.input_params;
       const int32_t n_seq_wkv = ip_wkv.meta.num_sequences;
       const auto& q_cu_wkv = ip_wkv.attention.host.q_seq_lens;
       const int64_t rw_wkv = impl_->context_.get_model_args().window_size();
-      if (tail_off == 0 && n_seq_wkv > 1 && rw_wkv > 0 &&
+      if (n_seq_wkv > 1 && rw_wkv > 0 &&
           util::is_deepseek_v41_model_type(
               impl_->context_.get_model_args().model_type()) &&
           q_cu_wkv.size() == static_cast<size_t>(n_seq_wkv + 1) &&
-          static_cast<int64_t>(q_cu_wkv.back()) == emb_rows) {
-        bool any_longer = false;
+          static_cast<int64_t>(q_cu_wkv.back()) == pos_count) {
+        int64_t expected_compact = 0;
         for (int32_t s = 0; s < n_seq_wkv; ++s) {
-          if (static_cast<int64_t>(q_cu_wkv[s + 1] - q_cu_wkv[s]) > rw_wkv) {
-            any_longer = true;
-            break;
-          }
+          const int64_t ql =
+              static_cast<int64_t>(q_cu_wkv[s + 1]) - q_cu_wkv[s];
+          expected_compact += std::min(ql, rw_wkv);
         }
-        if (any_longer) {
-          c10::StreamGuard sg = compute_stream_->set_stream_guard();
-          std::vector<torch::Tensor> e_parts, p_parts, s_parts;
-          e_parts.reserve(static_cast<size_t>(n_seq_wkv));
-          p_parts.reserve(static_cast<size_t>(n_seq_wkv));
-          s_parts.reserve(static_cast<size_t>(n_seq_wkv));
-          for (int32_t s = 0; s < n_seq_wkv; ++s) {
-            const int64_t qs = q_cu_wkv[s];
-            const int64_t ql = static_cast<int64_t>(q_cu_wkv[s + 1]) - qs;
-            const int64_t tl = std::min(ql, rw_wkv);
-            const int64_t off = qs + ql - tl;
-            e_parts.push_back(embeddings.narrow(0, off, tl));
-            p_parts.push_back(context_positions.narrow(0, off, tl));
-            s_parts.push_back(context_cache_slots.narrow(0, off, tl));
-          }
-          wkv_emb = torch::cat(e_parts, 0).contiguous();
-          wkv_pos = torch::cat(p_parts, 0).contiguous();
-          wkv_slots = torch::cat(s_parts, 0).contiguous();
+        if (expected_compact < pos_count && emb_rows == expected_compact) {
+          is_compact_multi_seq_tail = true;
+          compact_rw = rw_wkv;
         }
       }
     }
 #endif
+
+    torch::Tensor wkv_emb;
+    torch::Tensor wkv_pos;
+    torch::Tensor wkv_slots;
+    if (is_compact_multi_seq_tail) {
+      // DeepSeek-V4.1 SWA compact multi-seq aux_hidden_states: embeddings
+      // already holds the exact packed [tail(s0), ..., tail(s_{n-1})] rows
+      // without allocating a zero-padded total_toks x 25600 buffer.
+      const auto& ip_wkv = processed_target_input.input_params;
+      const int32_t n_seq_wkv = ip_wkv.meta.num_sequences;
+      const auto& q_cu_wkv = ip_wkv.attention.host.q_seq_lens;
+      wkv_emb = embeddings;
+      c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+      std::vector<torch::Tensor> p_parts;
+      p_parts.reserve(static_cast<size_t>(n_seq_wkv));
+      for (int32_t s = 0; s < n_seq_wkv; ++s) {
+        const int64_t qs = q_cu_wkv[s];
+        const int64_t ql = static_cast<int64_t>(q_cu_wkv[s + 1]) - qs;
+        const int64_t tl = std::min(ql, compact_rw);
+        p_parts.push_back(
+            processed_target_input.positions.narrow(0, qs + ql - tl, tl));
+      }
+      wkv_pos = torch::cat(p_parts, 0).contiguous();
+      if (!processed_target_input.input_params.multi_block_tables.empty()) {
+        const std::vector<int32_t> grouped_swa_slots =
+            specBuilder::build_grouped_prefill_swa_slots(processed_target_input,
+                                                         options_.block_size());
+        CHECK_EQ(static_cast<int64_t>(grouped_swa_slots.size()), pos_count);
+        std::vector<int32_t> compact_slots;
+        compact_slots.reserve(static_cast<size_t>(emb_rows));
+        for (int32_t s = 0; s < n_seq_wkv; ++s) {
+          const int64_t qs = q_cu_wkv[s];
+          const int64_t ql = static_cast<int64_t>(q_cu_wkv[s + 1]) - qs;
+          const int64_t tl = std::min(ql, compact_rw);
+          const int64_t off = qs + ql - tl;
+          compact_slots.insert(compact_slots.end(),
+                               grouped_swa_slots.begin() + off,
+                               grouped_swa_slots.begin() + off + tl);
+        }
+        wkv_slots = cpu_int_vec_to_device(compact_slots, device_);
+      } else {
+        const torch::Tensor all_slots =
+            processed_target_input.input_params.attention.device.new_cache_slots;
+        CHECK(all_slots.defined()) << "DFlash prefill requires context cache slots.";
+        std::vector<torch::Tensor> s_parts;
+        s_parts.reserve(static_cast<size_t>(n_seq_wkv));
+        for (int32_t s = 0; s < n_seq_wkv; ++s) {
+          const int64_t qs = q_cu_wkv[s];
+          const int64_t ql = static_cast<int64_t>(q_cu_wkv[s + 1]) - qs;
+          const int64_t tl = std::min(ql, compact_rw);
+          s_parts.push_back(all_slots.narrow(0, qs + ql - tl, tl));
+        }
+        wkv_slots = torch::cat(s_parts, 0).contiguous();
+      }
+      CHECK_EQ(wkv_pos.numel(), emb_rows)
+          << "DFlash compact prefill hidden/position count mismatch.";
+      CHECK_EQ(wkv_slots.numel(), emb_rows)
+          << "DFlash compact prefill hidden/cache slot count mismatch.";
+      LOG_FIRST_N(INFO, 4) << "V41_COMPACT_PREFILL_AUX_CONSUMED seqs="
+                           << n_seq_wkv << " pos_count=" << pos_count
+                           << " compact_rows=" << emb_rows;
+    } else {
+      const int64_t tail_off =
+          (emb_rows > 0 && emb_rows < pos_count) ? (pos_count - emb_rows) : 0;
+      CHECK_EQ(pos_count - tail_off, emb_rows)
+          << "DFlash prefill hidden/position count mismatch.";
+      // Wave 5F-1: Keep tail narrow/contiguous & slot upload strictly on compute_stream_!
+      torch::Tensor context_positions;
+      torch::Tensor context_cache_slots =
+          processed_target_input.input_params.attention.device.new_cache_slots;
+      {
+        c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+        context_positions =
+            tail_off > 0
+                ? processed_target_input.positions.narrow(0, tail_off, emb_rows)
+                      .contiguous()
+                : processed_target_input.positions;
+        if (!processed_target_input.input_params.multi_block_tables.empty()) {
+          const std::vector<int32_t> grouped_swa_slots =
+              specBuilder::build_grouped_prefill_swa_slots(processed_target_input,
+                                                           options_.block_size());
+          if (tail_off > 0) {
+            CHECK_EQ(static_cast<int64_t>(grouped_swa_slots.size()), pos_count);
+            std::vector<int32_t> tail_slots(
+                grouped_swa_slots.begin() + tail_off, grouped_swa_slots.end());
+            context_cache_slots = cpu_int_vec_to_device(tail_slots, device_);
+          } else {
+            context_cache_slots = cpu_int_vec_to_device(grouped_swa_slots, device_);
+          }
+        } else if (tail_off > 0) {
+          context_cache_slots =
+              context_cache_slots.narrow(0, tail_off, emb_rows).contiguous();
+        }
+      }
+      CHECK(context_cache_slots.defined())
+          << "DFlash prefill requires context cache slots.";
+      CHECK_EQ(context_cache_slots.numel(), emb_rows)
+          << "DFlash prefill hidden/cache slot count mismatch.";
+
+      // W7C_1_MULTI_SEQ_WKV_TAIL: For multi-request packed prefill, only write the last
+      // <= window_size rows per sequence into draft context KV (earlier rows are outside SWA
+      // window and zero-padded). Cuts bs=7 wkv_ms from ~111ms to ~1ms!
+      wkv_emb = embeddings;
+      wkv_pos = context_positions;
+      wkv_slots = context_cache_slots;
+#if defined(USE_MUSA)
+      {
+        const auto& ip_wkv = processed_target_input.input_params;
+        const int32_t n_seq_wkv = ip_wkv.meta.num_sequences;
+        const auto& q_cu_wkv = ip_wkv.attention.host.q_seq_lens;
+        const int64_t rw_wkv = impl_->context_.get_model_args().window_size();
+        if (tail_off == 0 && n_seq_wkv > 1 && rw_wkv > 0 &&
+            util::is_deepseek_v41_model_type(
+                impl_->context_.get_model_args().model_type()) &&
+            q_cu_wkv.size() == static_cast<size_t>(n_seq_wkv + 1) &&
+            static_cast<int64_t>(q_cu_wkv.back()) == emb_rows) {
+          bool any_longer = false;
+          for (int32_t s = 0; s < n_seq_wkv; ++s) {
+            if (static_cast<int64_t>(q_cu_wkv[s + 1] - q_cu_wkv[s]) > rw_wkv) {
+              any_longer = true;
+              break;
+            }
+          }
+          if (any_longer) {
+            c10::StreamGuard sg = compute_stream_->set_stream_guard();
+            std::vector<torch::Tensor> e_parts, p_parts, s_parts;
+            e_parts.reserve(static_cast<size_t>(n_seq_wkv));
+            p_parts.reserve(static_cast<size_t>(n_seq_wkv));
+            s_parts.reserve(static_cast<size_t>(n_seq_wkv));
+            for (int32_t s = 0; s < n_seq_wkv; ++s) {
+              const int64_t qs = q_cu_wkv[s];
+              const int64_t ql = static_cast<int64_t>(q_cu_wkv[s + 1]) - qs;
+              const int64_t tl = std::min(ql, rw_wkv);
+              const int64_t off = qs + ql - tl;
+              e_parts.push_back(embeddings.narrow(0, off, tl));
+              p_parts.push_back(context_positions.narrow(0, off, tl));
+              s_parts.push_back(context_cache_slots.narrow(0, off, tl));
+            }
+            wkv_emb = torch::cat(e_parts, 0).contiguous();
+            wkv_pos = torch::cat(p_parts, 0).contiguous();
+            wkv_slots = torch::cat(s_parts, 0).contiguous();
+          }
+        }
+      }
+#endif
+    }
     timer.reset();
     KvPushFailureIds failures =
         write_context_kv(processed_target_input,
@@ -1114,7 +1203,52 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
                   processed_target_input.positions_host.size(0) == 3
               ? processed_target_input.positions_host.size(1)
               : processed_target_input.positions_host.numel();
-      if (embeddings.size(0) > 0 && embeddings.size(0) < total_pos) {
+      if (is_compact_multi_seq_tail) {
+        // Map global prefill token indices into the packed multi-seq SWA tail
+        // layout [tail(s0), ..., tail(s_{n-1})] where each seq keeps its last
+        // min(q_len[s], compact_rw) rows.
+        const auto& ip_wkv = processed_target_input.input_params;
+        const int32_t n_seq_wkv = ip_wkv.meta.num_sequences;
+        const auto& q_cu_wkv = ip_wkv.attention.host.q_seq_lens;
+        torch::Tensor sel_cpu =
+            emb_selected.to(torch::kCPU, torch::kLong).contiguous();
+        const int64_t n_sel = sel_cpu.numel();
+        const int64_t* sel_ptr = sel_cpu.const_data_ptr<int64_t>();
+        std::vector<int64_t> mapped(static_cast<size_t>(n_sel));
+        for (int64_t i = 0; i < n_sel; ++i) {
+          const int64_t orig_idx = sel_ptr[i];
+          int64_t compact_off = 0;
+          int64_t found = -1;
+          for (int32_t s = 0; s < n_seq_wkv; ++s) {
+            const int64_t qs = q_cu_wkv[s];
+            const int64_t qe = q_cu_wkv[s + 1];
+            const int64_t tl = std::min(qe - qs, compact_rw);
+            if (orig_idx >= qs && orig_idx < qe) {
+              const int64_t tail_start = qe - tl;
+              CHECK_GE(orig_idx, tail_start)
+                  << "Selected prefill token idx " << orig_idx
+                  << " lies outside compact SWA tail [" << tail_start << ", "
+                  << qe << ") for seq " << s;
+              found = compact_off + (orig_idx - tail_start);
+              break;
+            }
+            compact_off += tl;
+          }
+          CHECK_GE(found, 0)
+              << "Selected prefill token idx " << orig_idx
+              << " out of range [0, " << total_pos << ")";
+          CHECK_LT(found, embeddings.size(0))
+              << "Mapped compact prefill idx " << found
+              << " out of range [0, " << embeddings.size(0) << ")";
+          mapped[static_cast<size_t>(i)] = found;
+        }
+        emb_selected =
+            torch::tensor(mapped,
+                          torch::TensorOptions()
+                              .dtype(torch::kLong)
+                              .device(torch::kCPU))
+                .to(embeddings.device());
+      } else if (embeddings.size(0) > 0 && embeddings.size(0) < total_pos) {
         const int64_t tail_off = total_pos - embeddings.size(0);
         emb_selected = emb_selected - tail_off;
       }
