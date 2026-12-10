@@ -294,9 +294,6 @@ void CompletionServiceImpl::process_async_rpc_impl(
     prompt_tokens = std::vector<int>(rpc_request.token_ids().begin(),
                                      rpc_request.token_ids().end());
   }
-  if (rpc_request.has_routing()) {
-    request_params.decode_address = rpc_request.routing().decode_name();
-  }
 
   // schedule the request
   master_->handle_request(std::move(rpc_request.prompt()),
@@ -336,9 +333,6 @@ void CompletionServiceImpl::process_async_impl(
   if (rpc_request.token_ids_size() > 0) {
     prompt_tokens = std::vector<int>(rpc_request.token_ids().begin(),
                                      rpc_request.token_ids().end());
-  }
-  if (rpc_request.has_routing()) {
-    request_params.decode_address = rpc_request.routing().decode_name();
   }
 
   auto saved_streaming = request_params.streaming;

@@ -181,7 +181,10 @@ class SchedulerPolicy {
   virtual void drain_request_queue(
       SchedulerState& state,
       folly::MPMCQueue<std::shared_ptr<Request>>& request_queue);
-  std::vector<std::shared_ptr<Request>> collect_finished(SchedulerState& state);
+  // The optional sweep is set only by ordinary PD Prefill cancellation.
+  std::vector<std::shared_ptr<Request>> collect_finished(
+      SchedulerState& state,
+      bool sweep_prefill_cancellations = false);
   void report_metrics(const SchedulerState& state,
                       double elapsed_seconds,
                       size_t num_preempted_requests);

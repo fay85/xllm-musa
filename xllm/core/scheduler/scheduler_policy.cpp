@@ -687,7 +687,8 @@ bool SchedulerPolicy::collect_terminal(
 }
 
 std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
-    SchedulerState& state) {
+    SchedulerState& state,
+    bool sweep_prefill_cancellations) {
   std::vector<std::shared_ptr<Request>> finished_requests;
   finished_requests.reserve(state.running_requests.size() +
                             pending_decode_handoffs_.size());
@@ -701,53 +702,65 @@ std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
        ++it) {
     collect_terminal(*it, state, finished_requests);
   }
-  // Poll every waiter: socket stop callbacks do not set Request::cancelled()
-  // until update_connection_status() observes them. A cancellation counter
-  // alone would miss disconnected clients that have no further SSE output.
-  // Avoid rebuilding ordered queues unless a waiter has terminated.
-  bool has_terminal_waiter = false;
-  size_t num_polled_waiters = 0;
-  for (const auto& request : state.decode_queue) {
-    request->update_embedding_receive_status();
-    request->update_connection_status();
-    ++num_polled_waiters;
-    if (request->finished() || request->cancelled()) {
-      has_terminal_waiter = true;
-      break;
+  const auto collect_queue_terminal = [&](RequestPriorityQueue& queue,
+                                          bool poll_connections) {
+    if (queue.empty()) {
+      return;
     }
-  }
-  if (!has_terminal_waiter) {
-    return finished_requests;
-  }
-  const size_t num_decode_waiters = state.decode_queue.size();
-  finished_requests.reserve(finished_requests.size() + num_decode_waiters);
+    size_t num_polled_waiters = 0;
+    // Decode polls sockets even without an RPC signal. Prefill can cheaply
+    // check deques before rebuilding; HeapQueue has no iterator.
+    if (poll_connections || queue.supports_sort()) {
+      bool has_terminal_waiter = false;
+      for (const auto& request : queue) {
+        if (poll_connections) {
+          ++num_polled_waiters;
+          if (request != nullptr) {
+            request->update_embedding_receive_status();
+            request->update_connection_status();
+          }
+        }
+        if (request != nullptr &&
+            (request->finished() || request->cancelled())) {
+          has_terminal_waiter = true;
+          break;
+        }
+      }
+      if (!has_terminal_waiter) {
+        return;
+      }
+    }
 
-  // Hold live waiters until the queue is drained: immediate reinsertion into
-  // an ordered queue would repeatedly visit the same live head and skip tails.
-  std::vector<std::shared_ptr<Request>> live_waiters;
-  live_waiters.reserve(num_decode_waiters);
-  // Iteration and pop_top visit the same order: reuse polling of the scanned
-  // prefix, but still update the suffix after the first terminal waiter.
-  for (size_t index = 0; index < num_decode_waiters; ++index) {
-    std::shared_ptr<Request> request = state.decode_queue.top();
-    state.decode_queue.pop_top();
-    if (collect_terminal(
-            request,
-            state,
-            finished_requests,
-            /*connection_status_updated=*/index < num_polled_waiters)) {
-      continue;
+    const size_t count = queue.size();
+    finished_requests.reserve(finished_requests.size() + count);
+    // Drain before reinserting so a live head cannot hide cancelled tails.
+    std::vector<std::shared_ptr<Request>> live;
+    live.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      std::shared_ptr<Request> request = queue.top();
+      queue.pop_top();
+      if (!collect_terminal(request,
+                            state,
+                            finished_requests,
+                            /*connection_status_updated=*/!poll_connections ||
+                                index < num_polled_waiters)) {
+        live.emplace_back(std::move(request));
+      }
     }
-    live_waiters.emplace_back(std::move(request));
-  }
-  for (std::shared_ptr<Request>& request : live_waiters) {
-    if (state.decode_queue.supports_sort()) {
-      // Deque queues retain their current order, including SLO reordering.
-      state.decode_queue.push(std::move(request), /*if_back=*/true);
-    } else {
-      state.decode_queue.push(std::move(request));
+    for (std::shared_ptr<Request>& request : live) {
+      if (queue.supports_sort()) {
+        // Deque queues retain their current order, including SLO reordering.
+        queue.push(std::move(request), /*if_back=*/true);
+      } else {
+        queue.push(std::move(request));
+      }
     }
+  };
+  if (sweep_prefill_cancellations) {
+    collect_queue_terminal(state.prefill_queue, /*poll_connections=*/false);
+    collect_queue_terminal(state.chunk_queue, /*poll_connections=*/false);
   }
+  collect_queue_terminal(state.decode_queue, /*poll_connections=*/true);
   return finished_requests;
 }
 

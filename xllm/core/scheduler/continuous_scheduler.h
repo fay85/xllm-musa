@@ -385,6 +385,9 @@ class ContinuousScheduler : public Scheduler {
   std::deque<std::shared_ptr<Request>> preemptable_requests_;
 
   std::shared_ptr<CancelRequestQueue> cancel_request_queue_;
+  // Only ordinary PD Prefill senders signal a batch-side waiter sweep.
+  // The dispatch thread consumes its own signal independently.
+  std::atomic<bool> prefill_cancel_pending_{false};
 
   std::unique_ptr<AsyncResponseProcessor> response_processor_;
 

@@ -141,13 +141,20 @@ std::vector<JsonTool> handle_tools(
   return tools;
 }
 
+void apply_routing(const proto::Routing& routing, RequestParams& params) {
+  params.decode_address = routing.decode_name();
+  if (routing.has_prefill_attempt_seq()) {
+    params.prefill_attempt_seq = routing.prefill_attempt_seq();
+  }
+}
+
 }  // namespace
 
 RequestParams::RequestParams(const proto::CompletionRequest& request,
                              const std::string& x_rid,
                              const std::string& x_rtime) {
   if (request.has_routing()) {
-    decode_address = request.routing().decode_name();
+    apply_routing(request.routing(), *this);
   }
   request_id = generate_completion_request_id();
   x_request_id = x_rid;
@@ -563,7 +570,7 @@ RequestParams::RequestParams(const proto::ChatRequest& request,
                              const std::string& x_rid,
                              const std::string& x_rtime) {
   if (request.has_routing()) {
-    decode_address = request.routing().decode_name();
+    apply_routing(request.routing(), *this);
   }
   request_id = generate_chat_request_id();
   x_request_id = x_rid;
@@ -582,7 +589,7 @@ RequestParams::RequestParams(const proto::MMChatRequest& request,
                              const std::string& x_rid,
                              const std::string& x_rtime) {
   if (request.has_routing()) {
-    decode_address = request.routing().decode_name();
+    apply_routing(request.routing(), *this);
   }
   request_id = generate_chat_request_id();
   x_request_id = x_rid;
@@ -644,6 +651,9 @@ RequestParams::RequestParams(const proto::RerankRequest& request,
 RequestParams::RequestParams(const proto::AnthropicMessagesRequest& request,
                              const std::string& x_rid,
                              const std::string& x_rtime) {
+  if (request.has_routing()) {
+    apply_routing(request.routing(), *this);
+  }
   request_id = generate_anthropic_chat_request_id();
   x_request_id = x_rid;
   x_request_time = x_rtime;

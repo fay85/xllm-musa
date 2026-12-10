@@ -18,8 +18,10 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <brpc/channel.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -138,8 +140,10 @@ class DisaggPDScheduler : public ContinuousScheduler {
                            bool unsafe = false,
                            bool* unsafe_leased = nullptr);
 
-  // Only cancels Decode requests after KV restore/handoff, on the scheduler
-  // thread. Never frees a reservation that Prefill may still be writing.
+  bool add_request(std::shared_ptr<Request>& request) override;
+
+  // Prefill cancellation signals the exact Router attempt. Decode keeps its
+  // existing scheduler-thread cancellation after KV restore/handoff.
   proto::CancelRequestResponse::Result cancel_request(
       const proto::CancelRequestRequest& request);
 
@@ -298,8 +302,18 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   moodycamel::BlockingConcurrentQueue<std::shared_ptr<Request>>
       prefill_request_queue_;
-  moodycamel::BlockingConcurrentQueue<std::shared_ptr<Request>>
-      prefill_request_queue_offline_;
+  // Ordinary PD offline work is only popped after the online wait expires.
+  // Its FIFO permits removing cancelled waiters without dispatching live ones.
+  std::mutex offline_dispatch_waiters_mutex_;
+  std::deque<std::shared_ptr<Request>> offline_dispatch_waiters_;
+
+  bool discard_cancelled_dispatch_waiter(
+      const std::shared_ptr<Request>& request);
+  void discard_cancelled_offline_dispatch_waiters();
+  std::shared_ptr<Request> pop_offline_dispatch_waiter();
+
+  // Independently consumed by the dispatch thread, not the batch scheduler.
+  std::atomic<bool> prefill_dispatch_cancel_pending_{false};
   std::atomic<size_t> dispatch_waiting_requests_{0};
   std::atomic<size_t> dispatch_active_requests_{0};
   std::atomic<size_t> kv_preparing_requests_{0};
@@ -346,6 +360,20 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // expiry.
   std::unordered_map<std::string, DecodeCancellationEntry>
       decode_cancellation_entries_;
+
+  // Both indexes share received_request_map_mutex_. Live registrations are
+  // weak and cannot hold a Request or consume the separate tombstone budget.
+  std::unordered_map<std::string, std::weak_ptr<std::atomic<bool>>>
+      prefill_cancellation_signals_;
+  std::unordered_map<std::string, absl::Time> prefill_cancel_tombstones_;
+  absl::Time next_prefill_cancellation_prune_ = absl::InfinitePast();
+  bool supports_router_prefill_cancel() const {
+    const auto role = options_.instance_role();
+    return role == InstanceRole::PREFILL || role == InstanceRole::MIX;
+  }
+  void prune_prefill_cancellations(absl::Time now);
+  proto::CancelRequestResponse::Result cancel_prefill_attempt(
+      const proto::CancelRequestRequest& cancellation);
   // A release can arrive before a timed-out AddNewRequests finishes on Decode.
   std::unordered_map<std::string, absl::Time> cancelled_reservations_;
   absl::Time next_cancellation_prune_ = absl::InfinitePast();

@@ -536,6 +536,22 @@ TEST(RequestParamsTest, AnthropicPreservesIgnoreEos) {
   EXPECT_TRUE(params.ignore_eos);
 }
 
+TEST(RequestParamsTest, AnthropicPreservesServicePdRouting) {
+  proto::AnthropicMessagesRequest request;
+  auto* routing = request.mutable_routing();
+  routing->set_decode_name("decode");
+
+  const RequestParams without_attempt(request, "", "");
+  EXPECT_EQ(without_attempt.decode_address, "decode");
+  EXPECT_FALSE(without_attempt.prefill_attempt_seq.has_value());
+
+  routing->set_prefill_attempt_seq(0);
+  const RequestParams with_attempt(request, "", "");
+  EXPECT_EQ(with_attempt.decode_address, "decode");
+  ASSERT_TRUE(with_attempt.prefill_attempt_seq.has_value());
+  EXPECT_EQ(*with_attempt.prefill_attempt_seq, 0u);
+}
+
 TEST(RequestParamsTest, AnthropicToolChoiceDefaults) {
   proto::AnthropicMessagesRequest request;
   request.set_model("claude-3");

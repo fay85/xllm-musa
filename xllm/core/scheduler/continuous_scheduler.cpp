@@ -464,6 +464,12 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
     return true;
   }
 
+  if (request->cancelled()) {
+    response_processor_->process_failed_request(
+        request, {StatusCode::CANCELLED, "Request cancelled before admission"});
+    return true;
+  }
+
   // Reserve first so concurrent admissions see each other in the check.
   const size_t pending_before_reservation =
       prefetching_requests_.fetch_add(1, std::memory_order_relaxed) +
@@ -857,7 +863,9 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
 
   // Common phases (strategy-independent)
   policy_->drain_request_queue(state, request_queue_);
-  auto finished = policy_->collect_finished(state);
+  auto finished = policy_->collect_finished(
+      state,
+      prefill_cancel_pending_.exchange(false, std::memory_order_acq_rel));
   drain_decode_restore_waiting(finished);
 
   // Initialize budget

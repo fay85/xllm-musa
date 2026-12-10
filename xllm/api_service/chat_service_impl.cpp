@@ -675,8 +675,6 @@ void ChatServiceImpl::process_async_rpc_impl(
     for (int i = 0; i < rpc_request.token_ids_size(); i++) {
       prompt_tokens->emplace_back(rpc_request.token_ids(i));
     }
-
-    request_params.decode_address = rpc_request.routing().decode_name();
   }
   // Preserve parser-relevant special tokens in decoded output
   // so tool call detectors can match their control markers.
@@ -778,8 +776,6 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     for (int i = 0; i < rpc_request.token_ids_size(); i++) {
       prompt_tokens->emplace_back(rpc_request.token_ids(i));
     }
-
-    request_params.decode_address = rpc_request.routing().decode_name();
   }
 
   api_service::preserve_special_tokens_for_tool_parser(

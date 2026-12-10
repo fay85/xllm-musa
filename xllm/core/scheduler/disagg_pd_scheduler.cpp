@@ -199,6 +199,27 @@ std::string reservation_key(const std::string& req_id,
 
 constexpr absl::Duration kCancellationTombstoneTtl = absl::Minutes(5);
 constexpr absl::Duration kCancellationPruneInterval = absl::Minutes(1);
+constexpr size_t kMaxPrefillCancelTombstones = 32768;
+
+std::string prefill_cancel_key(const std::string& service,
+                               const std::string& request_uid,
+                               uint64_t attempt_seq) {
+  // Length-prefix the tuple so arbitrary IDs cannot alias another Router.
+  return absl::StrCat(service.size(),
+                      ":",
+                      service,
+                      request_uid.size(),
+                      ":",
+                      request_uid,
+                      attempt_seq);
+}
+
+bool valid_prefill_cancel_identity(const std::string& service,
+                                   const std::string& request_uid) {
+  constexpr size_t kMaxIdLength = 256;
+  return !service.empty() && service.size() <= kMaxIdLength &&
+         !request_uid.empty() && request_uid.size() <= kMaxIdLength;
+}
 
 Status rpc_failure_status(const brpc::Controller& controller) {
   switch (controller.ErrorCode()) {
@@ -376,18 +397,37 @@ using PendingQueue = std::priority_queue<RequestPtr,
 
 // ConcurrentQueue is not FIFO across the HTTP handling threads. Drain what is
 // currently queued so dispatch can restore created_time order.
+template <typename Discard>
 void drain_dispatch_queue(
     moodycamel::BlockingConcurrentQueue<RequestPtr>& queue,
     PendingQueue* pending,
-    bool* exit_requested) {
+    bool* exit_requested,
+    const Discard& discard) {
   RequestPtr incoming;
   while (queue.try_dequeue(incoming)) {
     if (incoming == nullptr) {
       *exit_requested = true;
       return;
     }
-    pending->push(std::move(incoming));
+    // A cancel can arrive before a producer publishes this waiter.
+    if (!discard(incoming)) {
+      pending->push(std::move(incoming));
+    }
   }
+}
+
+template <typename Discard>
+void discard_cancelled_dispatch_waiters(PendingQueue& pending,
+                                        const Discard& discard) {
+  PendingQueue live;
+  while (!pending.empty()) {
+    auto request = pending.top();
+    pending.pop();
+    if (!discard(request)) {
+      live.push(std::move(request));
+    }
+  }
+  pending.swap(live);
 }
 
 void send_reservation_release(const std::string& req_id,
@@ -807,7 +847,13 @@ void DisaggPDScheduler::enqueue_ready_request(
   request->state().pd_dispatch_queued_at = RequestTiming::Clock::now();
   dispatch_waiting_requests_.fetch_add(1, std::memory_order_relaxed);
   if (request->offline()) {
-    prefill_request_queue_offline_.enqueue(std::move(request));
+    std::lock_guard<std::mutex> lock(offline_dispatch_waiters_mutex_);
+    offline_dispatch_waiters_.emplace_back(std::move(request));
+    // The RPC signal may have been consumed before this producer published.
+    // Check after publication so such a waiter triggers a new sweep.
+    if (offline_dispatch_waiters_.back()->cancelled()) {
+      prefill_dispatch_cancel_pending_.store(true, std::memory_order_release);
+    }
     return;
   }
   prefill_request_queue_.enqueue(std::move(request));
@@ -867,12 +913,60 @@ bool DisaggPDScheduler::submit_reserved_prefill(
   return false;
 }
 
+bool DisaggPDScheduler::discard_cancelled_dispatch_waiter(
+    const std::shared_ptr<Request>& request) {
+  if (!request->cancelled() || !discard_cancelled_dispatch_request(request)) {
+    return false;
+  }
+  dispatch_waiting_requests_.fetch_sub(1, std::memory_order_relaxed);
+  return true;
+}
+
+void DisaggPDScheduler::discard_cancelled_offline_dispatch_waiters() {
+  std::deque<std::shared_ptr<Request>> cancelled;
+  {
+    std::lock_guard<std::mutex> lock(offline_dispatch_waiters_mutex_);
+    std::erase_if(offline_dispatch_waiters_, [&cancelled](const auto& request) {
+      if (!request->cancelled()) {
+        return false;
+      }
+      cancelled.emplace_back(request);
+      return true;
+    });
+  }
+  // Reserve/KV cleanup and terminal output must not hold the queue lock.
+  for (const auto& request : cancelled) {
+    discard_cancelled_dispatch_waiter(request);
+  }
+}
+
+std::shared_ptr<Request> DisaggPDScheduler::pop_offline_dispatch_waiter() {
+  std::lock_guard<std::mutex> lock(offline_dispatch_waiters_mutex_);
+  if (offline_dispatch_waiters_.empty()) {
+    return nullptr;
+  }
+  auto request = std::move(offline_dispatch_waiters_.front());
+  offline_dispatch_waiters_.pop_front();
+  return request;
+}
+
 // prefill send new request to remote instance
 void DisaggPDScheduler::dispatch_requests() {
+  const auto discard_waiter = [this](const RequestPtr& request) {
+    return discard_cancelled_dispatch_waiter(request);
+  };
   PendingQueue pending;
   while (true) {
+    // A busy Decode can keep retrying the oldest entry. Remove cancelled
+    // tails at the next dispatch boundary without waiting for that retry.
+    if (prefill_dispatch_cancel_pending_.exchange(false,
+                                                  std::memory_order_acq_rel)) {
+      discard_cancelled_dispatch_waiters(pending, discard_waiter);
+      discard_cancelled_offline_dispatch_waiters();
+    }
     bool exit_requested = false;
-    drain_dispatch_queue(prefill_request_queue_, &pending, &exit_requested);
+    drain_dispatch_queue(
+        prefill_request_queue_, &pending, &exit_requested, discard_waiter);
     if (exit_requested) {
       break;
     }
@@ -885,17 +979,24 @@ void DisaggPDScheduler::dispatch_requests() {
       // blocking online request for too long time.
       std::shared_ptr<Request> incoming;
       if (!prefill_request_queue_.wait_dequeue_timed(incoming, timeout)) {
-        if (!prefill_request_queue_offline_.try_dequeue(incoming)) {
+        incoming = pop_offline_dispatch_waiter();
+        if (incoming == nullptr) {
           continue;
         }
       }
       if (incoming == nullptr) {
         break;
       }
-      pending.push(std::move(incoming));
-      drain_dispatch_queue(prefill_request_queue_, &pending, &exit_requested);
+      if (!discard_waiter(incoming)) {
+        pending.push(std::move(incoming));
+      }
+      drain_dispatch_queue(
+          prefill_request_queue_, &pending, &exit_requested, discard_waiter);
       if (exit_requested) {
         break;
+      }
+      if (pending.empty()) {
+        continue;
       }
     }
 
@@ -1459,6 +1560,14 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
             ->set_handoff_prepare_ms(static_cast<double>(prepare_us) / 1000.0);
       }
       const auto rpc_started = RequestTiming::Clock::now();
+      // A cancellation before the RPC still owns the reservation on P.
+      // Once sent, Decode may own it and its existing lifetime rules apply.
+      if (request->cancelled()) {
+        fail_handoff_request(
+            request,
+            {StatusCode::CANCELLED, "Request cancelled before handoff"});
+        continue;
+      }
       stub->FirstGeneration(&cntl, &gens, &resp, nullptr);
       attempt.record_rpc_elapsed(
           observe_pd_elapsed("prefill_first_generation_rpc", rpc_started));
@@ -1728,9 +1837,90 @@ void DisaggPDScheduler::release_expired_kv_unsafe_leases() {
   }
 }
 
+bool DisaggPDScheduler::add_request(std::shared_ptr<Request>& request) {
+  if (!supports_router_prefill_cancel() ||
+      !request->state().prefill_attempt_seq.has_value() ||
+      !valid_prefill_cancel_identity(request->source_xservice_addr(),
+                                     request->service_request_id())) {
+    return ContinuousScheduler::add_request(request);
+  }
+  {
+    const std::string key =
+        prefill_cancel_key(request->source_xservice_addr(),
+                           request->service_request_id(),
+                           *request->state().prefill_attempt_seq);
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_prefill_cancellations(now);
+    auto& slot = prefill_cancellation_signals_[key];
+    auto signal = slot.lock();
+    if (!signal) {
+      const auto tombstone = prefill_cancel_tombstones_.find(key);
+      const bool cancelled = tombstone != prefill_cancel_tombstones_.end() &&
+                             tombstone->second > now;
+      signal = std::make_shared<std::atomic<bool>>(cancelled);
+      slot = signal;
+    }
+    request->set_prefill_cancel_signal(std::move(signal));
+  }
+  return ContinuousScheduler::add_request(request);
+}
+
+void DisaggPDScheduler::prune_prefill_cancellations(absl::Time now) {
+  if (now < next_prefill_cancellation_prune_) {
+    return;
+  }
+  std::erase_if(prefill_cancellation_signals_,
+                [](const auto& entry) { return entry.second.expired(); });
+  std::erase_if(prefill_cancel_tombstones_,
+                [now](const auto& entry) { return entry.second <= now; });
+  next_prefill_cancellation_prune_ = now + kCancellationPruneInterval;
+}
+
+proto::CancelRequestResponse::Result DisaggPDScheduler::cancel_prefill_attempt(
+    const proto::CancelRequestRequest& cancellation) {
+  using Response = proto::CancelRequestResponse;
+  if (!supports_router_prefill_cancel()) {
+    return Response::NOT_SUPPORTED;
+  }
+  if (!valid_prefill_cancel_identity(cancellation.source_xservice_addr(),
+                                     cancellation.service_req_id())) {
+    return Response::INVALID_ARGUMENT;
+  }
+  const std::string key =
+      prefill_cancel_key(cancellation.source_xservice_addr(),
+                         cancellation.service_req_id(),
+                         cancellation.prefill_attempt_seq());
+  std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+  const absl::Time now = absl::Now();
+  prune_prefill_cancellations(now);
+  const auto live = prefill_cancellation_signals_.find(key);
+  const auto signal = live == prefill_cancellation_signals_.end()
+                          ? nullptr
+                          : live->second.lock();
+  if (signal && !signal->exchange(true, std::memory_order_acq_rel)) {
+    prefill_dispatch_cancel_pending_.store(true, std::memory_order_release);
+    prefill_cancel_pending_.store(true, std::memory_order_release);
+  }
+  // Keep a short receipt for cancel-before-create and duplicate dispatch. A
+  // full receipt cache must never prevent cancelling a live request.
+  const auto tombstone = prefill_cancel_tombstones_.find(key);
+  if (tombstone != prefill_cancel_tombstones_.end()) {
+    tombstone->second = now + kCancellationTombstoneTtl;
+  } else if (prefill_cancel_tombstones_.size() < kMaxPrefillCancelTombstones) {
+    prefill_cancel_tombstones_.emplace(key, now + kCancellationTombstoneTtl);
+  } else if (!signal) {
+    return Response::NOT_READY;
+  }
+  return Response::ACCEPTED;
+}
+
 proto::CancelRequestResponse::Result DisaggPDScheduler::cancel_request(
     const proto::CancelRequestRequest& cancellation) {
   using Response = proto::CancelRequestResponse;
+  if (cancellation.has_prefill_attempt_seq()) {
+    return cancel_prefill_attempt(cancellation);
+  }
   if (cancellation.req_id().empty() || cancellation.service_req_id().empty() ||
       cancellation.source_xservice_addr().empty()) {
     return Response::INVALID_ARGUMENT;

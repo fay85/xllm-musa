@@ -173,6 +173,9 @@ message Routing {
   string prefill_name = 1;
 
   string decode_name = 2;
+
+  // Router attempt identity for cancelling work on Prefill before handoff.
+  optional uint64 prefill_attempt_seq = 3;
 }
 
 message Empty {}

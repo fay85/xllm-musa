@@ -597,6 +597,7 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   req_state.publish_usage = sp.publish_usage;
   req_state.scheduler_param = sp.to_scheduler_param();
   req_state.timing = sp.timing;
+  req_state.prefill_attempt_seq = sp.prefill_attempt_seq;
   req_state.speculative_metrics = sp.speculative_metrics;
   if (json_object &&
       !apply_json_object_grammar(req_state, sp, generation_mode, callback)) {

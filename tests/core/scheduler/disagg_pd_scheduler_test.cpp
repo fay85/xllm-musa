@@ -42,6 +42,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/common/public_error.h"
+#include "core/common/rate_limiter.h"
 #include "core/framework/observability/request_observation_collector.h"
 #include "core/scheduler/perf_model.h"
 #include "core/scheduler/scheduler_test_adapter.h"
@@ -348,6 +349,21 @@ class TestDisaggPDScheduler final
     enqueue_ready_request(std::move(request));
   }
 
+  // Drive the ordinary dispatch cancellation boundary without a Decode RPC.
+  bool sweep_offline_dispatch_for_test() {
+    if (!prefill_dispatch_cancel_pending_.exchange(false)) {
+      return false;
+    }
+    discard_cancelled_offline_dispatch_waiters();
+    return true;
+  }
+
+  using DisaggPDScheduler::pop_offline_dispatch_waiter;
+
+  size_t dispatch_waiting() const {
+    return dispatch_waiting_requests_.load(std::memory_order_relaxed);
+  }
+
   void stop_dispatch() { prefill_request_queue_.enqueue(nullptr); }
 
   void start_dispatch_for_shutdown_test() {
@@ -621,7 +637,8 @@ std::shared_ptr<Request> make_request(
     size_t num_sequences = 1,
     const std::string& x_request_id = "x-request-id",
     const std::string& x_request_time = "x-request-time",
-    std::shared_ptr<RequestObservationCollector> observation = nullptr) {
+    std::shared_ptr<RequestObservationCollector> observation = nullptr,
+    RateLimiter* rate_limiter = nullptr) {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
 
@@ -652,7 +669,7 @@ std::shared_ptr<Request> make_request(
                                    std::move(state),
                                    "service-req",
                                    /*source_xservice_addr=*/"service-source",
-                                   /*rate_limiter=*/nullptr,
+                                   rate_limiter,
                                    std::move(observation));
 }
 
@@ -3043,6 +3060,133 @@ TEST(DisaggPDSchedulerTest, FullFirstGenerationQueueRollsBackOnlyTarget) {
   EXPECT_DOUBLE_EQ(successes->get_value(), successes_before + 1);
   EXPECT_EQ(enqueue_latency->count(), enqueue_samples_before + 2);
 }
+
+TEST(DisaggPDSchedulerTest, CancelledOfflineWaitersRetireWithOnlineBacklog) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  RateLimiter limiter;
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  // Leave the online head waiting: this boundary must not need to pop an
+  // online request, nor admit a live offline request to Decode.
+  scheduler.enqueue_dispatch(make_request({1, 2}, "online-head"));
+  auto keep_first = make_request({1, 2}, "offline-first");
+  keep_first->state().scheduler_param.offline = true;
+  scheduler.enqueue_dispatch(std::move(keep_first));
+
+  auto cancelled = std::make_shared<std::atomic<size_t>>(0);
+  const auto callback = [cancelled](const RequestOutput& output) {
+    if (output.status.has_value() &&
+        output.status->code() == StatusCode::CANCELLED) {
+      cancelled->fetch_add(1);
+    }
+    return true;
+  };
+  const auto make_cancel_candidate = [&](const char* id) {
+    auto request = make_request({1, 2},
+                                id,
+                                /*num_sequences=*/1,
+                                "x-request-id",
+                                "x-request-time",
+                                /*observation=*/nullptr,
+                                &limiter);
+    request->state().scheduler_param.offline = true;
+    request->state().output_func = callback;
+    return request;
+  };
+  ASSERT_FALSE(limiter.is_limited());
+  auto early = make_cancel_candidate("cancelled-before-publication");
+  // The first wake could already be consumed while prefetch still owns the
+  // request. Publication must re-arm the signal.
+  early->set_prefill_cancel_signal(std::make_shared<std::atomic<bool>>(true));
+  EXPECT_FALSE(scheduler.sweep_offline_dispatch_for_test());
+  scheduler.enqueue_dispatch(std::move(early));
+  EXPECT_TRUE(scheduler.sweep_offline_dispatch_for_test());
+
+  ASSERT_FALSE(limiter.is_limited());
+  auto late = make_cancel_candidate("cancelled-after-publication");
+  late->state().prefill_attempt_seq = 1;
+  ASSERT_TRUE(scheduler.add_request(late));
+  late.reset();
+  proto::CancelRequestRequest cancel;
+  cancel.set_service_req_id("service-req");
+  cancel.set_source_xservice_addr("service-source");
+  cancel.set_prefill_attempt_seq(1);
+  ASSERT_EQ(scheduler.cancel_request(cancel),
+            proto::CancelRequestResponse::ACCEPTED);
+
+  auto keep_last = make_request({1, 2}, "offline-last");
+  keep_last->state().scheduler_param.offline = true;
+  scheduler.enqueue_dispatch(std::move(keep_last));
+  EXPECT_TRUE(scheduler.sweep_offline_dispatch_for_test());
+  scheduler.wait_responses();
+  EXPECT_EQ(cancelled->load(), 2u);
+  EXPECT_EQ(limiter.get_num_concurrent_requests(), 0);
+  EXPECT_EQ(scheduler.dispatch_waiting(), 3u);
+  auto first = scheduler.pop_offline_dispatch_waiter();
+  auto last = scheduler.pop_offline_dispatch_waiter();
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(last, nullptr);
+  EXPECT_EQ(first->request_id(), "offline-first");
+  EXPECT_EQ(last->request_id(), "offline-last");
+  EXPECT_EQ(scheduler.pop_offline_dispatch_waiter(), nullptr);
+}
+
+class PrefillCancellationRoleTest
+    : public testing::TestWithParam<InstanceRole::RoleType> {};
+
+TEST_P(PrefillCancellationRoleTest, PrefillCancellationIsAttemptScoped) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.instance_role(GetParam());
+  TestDisaggPDScheduler scheduler(&engine, options);
+  using Cancellation = proto::CancelRequestResponse;
+  proto::CancelRequestRequest cancel;
+  cancel.set_service_req_id("service-req");
+  cancel.set_source_xservice_addr("service-source");
+  cancel.set_prefill_attempt_seq(0);
+  ASSERT_EQ(scheduler.cancel_request(cancel), Cancellation::ACCEPTED);
+
+  // Validation still wins when the same request was cancelled before arrival.
+  auto oversized = make_request(std::vector<int32_t>(34, 1), "oversized");
+  oversized->state().prefill_attempt_seq = 0;
+  std::optional<StatusCode> invalid_status;
+  oversized->state().output_func =
+      [&invalid_status](const RequestOutput& output) {
+        invalid_status = output.status->code();
+        return true;
+      };
+  ASSERT_TRUE(scheduler.add_request(oversized));
+  scheduler.wait_responses();
+  EXPECT_EQ(invalid_status, StatusCode::INVALID_ARGUMENT);
+
+  auto first = make_request({1, 2}, "old-engine-id");
+  first->state().prefill_attempt_seq = 0;
+  std::optional<StatusCode> status;
+  first->state().output_func = [&status](const RequestOutput& output) {
+    status = output.status->code();
+    return true;
+  };
+  ASSERT_TRUE(scheduler.add_request(first));
+  scheduler.wait_responses();
+  EXPECT_EQ(status, StatusCode::CANCELLED);
+  EXPECT_TRUE(first->cancelled());
+  EXPECT_TRUE(first->state().timing->snapshot().pd_local);
+
+  auto replacement = make_request({1, 2}, "new-engine-id");
+  replacement->state().prefill_attempt_seq = 1;
+  replacement->state().output_func = [](const RequestOutput&) { return true; };
+  ASSERT_TRUE(scheduler.add_request(replacement));
+  // A late duplicate from attempt zero must not cancel its replacement.
+  ASSERT_EQ(scheduler.cancel_request(cancel), Cancellation::ACCEPTED);
+  EXPECT_FALSE(replacement->cancelled());
+  cancel.set_prefill_attempt_seq(1);
+  ASSERT_EQ(scheduler.cancel_request(cancel), Cancellation::ACCEPTED);
+  EXPECT_TRUE(replacement->cancelled());
+}
+
+INSTANTIATE_TEST_SUITE_P(PrefillSender,
+                         PrefillCancellationRoleTest,
+                         testing::Values(InstanceRole::PREFILL,
+                                         InstanceRole::MIX));
 
 TEST(DisaggPDSchedulerTest, CancelAfterHandoffUsesSchedulerAndOneTerminal) {
   using Response = proto::CancelRequestResponse;

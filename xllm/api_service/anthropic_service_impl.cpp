@@ -733,7 +733,6 @@ void AnthropicServiceImpl::process_async_impl(
     for (int32_t i = 0; i < rpc_request.token_ids_size(); ++i) {
       prompt_tokens->emplace_back(rpc_request.token_ids(i));
     }
-    request_params.decode_address = rpc_request.routing().decode_name();
   }
 
   // Handle request

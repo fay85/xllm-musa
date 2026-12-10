@@ -232,6 +232,8 @@ class RequestState final {
   // Non-owning; the online output callback retains the Call's shared owner.
   std::optional<Call*> call_;
   std::shared_ptr<RequestTiming> timing;
+  // Router attempt identity used by Prefill cancellation.
+  std::optional<uint64_t> prefill_attempt_seq;
   // Remote encoder outputs this request receives, with the Service-owned
   // deadline that bounds the whole receive.
   EmbeddingReceiveRequest embedding_receive;

@@ -419,6 +419,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
       std::move(response_format_spec));
   req_state.sample_slots = sp.sample_slots;
   req_state.timing = sp.timing;
+  req_state.prefill_attempt_seq = sp.prefill_attempt_seq;
   req_state.speculative_metrics = sp.speculative_metrics;
   if (sp.adapter_id.has_value()) {
     req_state.adapter_id = sp.adapter_id.value();

@@ -22,9 +22,11 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common.pb.h"
@@ -79,7 +81,18 @@ class Request : public RequestBase {
 
   void set_cancel();
 
-  bool cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
+  bool cancelled() const {
+    return cancelled_.load(std::memory_order_relaxed) ||
+           (prefill_cancel_signal_ &&
+            prefill_cancel_signal_->load(std::memory_order_acquire));
+  }
+
+  // Installed by Prefill before publishing the Request to any queue. The RPC
+  // thread can only set the signal, never mutate sequences or release blocks.
+  void set_prefill_cancel_signal(
+      std::shared_ptr<const std::atomic<bool>> signal) {
+    prefill_cancel_signal_ = std::move(signal);
+  }
 
   // Drop blocks that never entered a forward. The Request stays alive.
   void reset();
@@ -358,6 +371,7 @@ class Request : public RequestBase {
   std::unique_ptr<SequencesGroup> sequences_group_;
 
   std::atomic<bool> cancelled_{false};
+  std::shared_ptr<const std::atomic<bool>> prefill_cancel_signal_;
 
   std::atomic<RequestTerminalOutcome> terminal_outcome_{
       RequestTerminalOutcome::NONE};

@@ -383,18 +383,21 @@ message ReleaseReservationResponse {
   bool unsafe_leased = 2;
 }
 
-// Internal Service -> Decode control RPC, not an external API request.
+// Internal Service -> Prefill/Decode control RPC, not an external API request.
 // req_id is the engine ID reported by Prefill, not the client x-request-id.
 message CancelRequestRequest {
+  // Engine-generated request ID for Decode; unused for a Prefill attempt.
   string req_id = 1;
   string service_req_id = 2;
   string source_xservice_addr = 3;
+  // Present only for Service -> Prefill, including attempt zero.
+  optional uint64 prefill_attempt_seq = 4;
 }
 
 message CancelRequestResponse {
   enum Result {
     UNKNOWN = 0;
-    // Queued for the scheduler; completion may win a concurrent cancellation.
+    // Cancellation recorded; completion may win a concurrent cancellation.
     ACCEPTED = 1;
     NOT_FOUND = 2;
     // Decode still owns a reservation/restore. Retry after FirstGeneration.
