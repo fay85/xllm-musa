@@ -382,6 +382,11 @@ void active(torch::Tensor& output,
             bool is_gated) {
   CHECK(is_gated) << "MUSA activation requires a gated input.";
   if (act_mode == "silu" || act_mode == "swiglu") {
+    if (input.scalar_type() == torch::kFloat32) {
+      auto chunks = input.chunk(2, -1);
+      output = torch::silu(chunks[0]) * chunks[1];
+      return;
+    }
     output = at::swish_glu(input);
     return;
   }

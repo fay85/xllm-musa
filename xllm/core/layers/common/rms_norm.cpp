@@ -119,6 +119,29 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> RMSNormImpl::forward(
         std::optional<torch::Tensor>(res_2d.view(org_shape)));
   }
 
+  // Full-FP32 RMSNorm fast-path (e.g., XLLM_DIT_TE_FP32=1 Qwen3-VL Text
+  // Encoder): exact FP32 residual accumulation + RMSNorm without relying on
+  // BF16/FP16-only fused MUSA kernels.
+  if (input.scalar_type() == torch::kFloat32 &&
+      weight_.scalar_type() == torch::kFloat32 && mode_ == kRmsNormMode &&
+      !bias_.defined() && !inplace_output.has_value()) {
+    auto inp_2d = input.reshape({-1, norm_dim_});
+    if (residual.has_value()) {
+      auto updated_res =
+          residual->reshape({-1, norm_dim_}).to(torch::kFloat32) + inp_2d;
+      auto inv_rms =
+          torch::rsqrt(updated_res.pow(2).mean(-1, /*keepdim=*/true) + eps_);
+      auto out = (updated_res * inv_rms) * weight_;
+      return std::make_tuple(
+          out.view(org_shape),
+          std::optional<torch::Tensor>(updated_res.view(org_shape)));
+    }
+    auto inv_rms =
+        torch::rsqrt(inp_2d.pow(2).mean(-1, /*keepdim=*/true) + eps_);
+    auto out = (inp_2d * inv_rms) * weight_;
+    return std::make_tuple(out.view(org_shape), std::nullopt);
+  }
+
   input = input.reshape({-1, norm_dim_});
 
   torch::Tensor output;

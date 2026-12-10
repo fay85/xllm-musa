@@ -206,6 +206,13 @@ void load_sharded_weight(const StateDict& state_dict,
                                     : full;
             }();
   if (tensor.defined()) {
+    if (tensor.scalar_type() != weight.scalar_type() &&
+        (tensor.scalar_type() == torch::kBFloat16 ||
+         tensor.scalar_type() == torch::kFloat16 ||
+         tensor.scalar_type() == torch::kFloat32) &&
+        weight.scalar_type() == torch::kFloat32) {
+      tensor = tensor.to(weight.scalar_type());
+    }
     const auto reshaped_tensor =
         reshape_quant_vector_if_compatible(name, weight, tensor);
     CHECK_EQ(weight.sizes(), reshaped_tensor.sizes())
@@ -226,6 +233,13 @@ void load_sharded_weight(const StateDict& state_dict,
   auto tensor = state_dict.get_sharded_tensor(name, dim, rank, world_size);
   if (tensor.defined()) {
     tensor = transform_func(tensor);
+    if (tensor.scalar_type() != weight.scalar_type() &&
+        (tensor.scalar_type() == torch::kBFloat16 ||
+         tensor.scalar_type() == torch::kFloat16 ||
+         tensor.scalar_type() == torch::kFloat32) &&
+        weight.scalar_type() == torch::kFloat32) {
+      tensor = tensor.to(weight.scalar_type());
+    }
     const auto reshaped_tensor =
         reshape_quant_vector_if_compatible(name, weight, tensor);
     CHECK(!weight_is_loaded)

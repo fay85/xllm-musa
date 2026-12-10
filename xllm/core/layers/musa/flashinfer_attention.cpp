@@ -357,6 +357,19 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
       k = k.repeat_interleave(groups, /*dim=*/1);
       v = v.repeat_interleave(groups, /*dim=*/1);
     }
+    if (query.scalar_type() == torch::kFloat32) {
+      const int64_t T = query.size(0);
+      auto scores = torch::matmul(q, k.transpose(-1, -2)) * scale_;
+      auto causal_mask = torch::triu(
+          torch::ones({T, T}, q.options().dtype(torch::kBool)),
+          /*diagonal=*/1);
+      scores = scores.masked_fill(causal_mask,
+                                  -std::numeric_limits<float>::infinity());
+      auto probs = torch::softmax(scores, /*dim=*/-1);
+      auto attended = torch::matmul(probs, v);
+      output.copy_(attended.squeeze(0).transpose(0, 1));
+      return {output.view({-1, num_heads_ * head_size_}), std::nullopt};
+    }
     auto attended =
         torch::scaled_dot_product_attention(q,
                                             k,
