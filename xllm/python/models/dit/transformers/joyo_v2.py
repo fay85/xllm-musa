@@ -152,6 +152,7 @@ class AttentionMeta:
         *,
         ec_top_p: float | None = None,
         routing_pack: bool = False,
+        cache_single_segment_ec: bool = False,
     ) -> AttentionMeta:
         """Build attention metadata from the stream's rope metadata."""
         if sp_size < 1:
@@ -189,7 +190,7 @@ class AttentionMeta:
             cu_host=real_bounds,
             freqs=freqs,
             ec_routing=_build_ec_routing_meta(lengths, sample_ids, ec_top_p, with_fusion=routing_pack)
-            if ec_top_p is not None and len(lengths) > 1
+            if ec_top_p is not None and (len(lengths) > 1 or cache_single_segment_ec)
             else None,
         )
 
@@ -482,6 +483,7 @@ def build_packed_attention_meta(
     *,
     ec_top_p: float | None = None,
     routing_pack: bool = False,
+    cfg_parallel: bool = False,
 ) -> PackedAttentionMeta:
     """Build metadata and RoPE tables once per request."""
     if rope_meta.pixel is None:
@@ -501,6 +503,7 @@ def build_packed_attention_meta(
             freqs=compute_freqs(rope_meta.mix.position_id),
             ec_top_p=ec_top_p,
             routing_pack=routing_pack,
+            cache_single_segment_ec=cfg_parallel and routing_pack,
         ),
     )
 
@@ -1097,7 +1100,11 @@ def _build_ec_routing_meta(
         start += length
     device = sample_ids.device
     fused = None
-    if with_fusion and len(lengths) == 2 and device.type == "npu":
+    if with_fusion and len(lengths) in (1, 2) and device.type == "npu":
+        if len(lengths) == 1:
+            # Encode the unused kernel slot as an empty segment.
+            starts.append(start)
+            ends.append(start)
         fused = ECFusedMeta(
             sample_ids.to(torch.int32).contiguous(),
             torch.tensor(starts, dtype=torch.int32, device=device),

@@ -408,6 +408,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
             self.transformer.compute_freqs_cis,
             ec_top_p=self.transformer.top_p,
             routing_pack=self.transformer.routing_pack,
+            cfg_parallel=cfg_parallel,
         )
 
         t_lin = torch.linspace(1, 0, num_steps + 1, device=device)
@@ -515,7 +516,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
     ) -> torch.Tensor:
         """One Euler step for a single stream (video or audio)."""
         if cfg_parallel:
-            pos_pred, neg_pred = collectives.gather(
+            pos_pred, neg_pred = collectives.all_gather(
                 noise_pred,
                 0,
                 self._cfg_world_size,
