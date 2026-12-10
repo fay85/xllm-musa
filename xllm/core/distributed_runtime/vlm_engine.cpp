@@ -122,7 +122,6 @@ VLMEngine::VLMEngine(const runtime::Options& options,
           /*dcp_size=*/1);
       dp_worker_ranks_.emplace_back(topology.dp_group_ranks());
     }
-    dp_local_tp_size_ = dp_local_size_ / cp_size_;
   }
   init_host_restore_threadpool(options_, dp_local_size_);
 
@@ -709,11 +708,10 @@ void VLMEngine::set_embedding_report_endpoint(std::string endpoint) {
   CHECK(embedding_receive_coordinator_ == nullptr)
       << "embedding report endpoint was already set";
   // Only the leader master initializes the engine, so it owns every worker.
-  // TODO: Pass the DP-local CP x TP layout once receive supports cp_size > 1.
   embedding_receive_coordinator_ =
       std::make_unique<EmbeddingReceiveCoordinator>(
           dp_size_,
-          dp_local_tp_size_,
+          dp_local_size_,
           worker_clients_,
           std::move(endpoint),
           std::chrono::milliseconds(

@@ -631,7 +631,9 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
   for (size_t pos = 0;
        pos < raw_output.mm_dict_vec.size() && pos < sequences.size();
        ++pos) {
-    if (!sequences[pos]->pd_decode_preempted() &&
+    if (!sequences[pos]->cancelled() &&
+        !sequences[pos]->error_status().has_value() &&
+        !sequences[pos]->pd_decode_preempted() &&
         !raw_output.mm_dict_vec[pos].empty()) {
       sequences[pos]->set_mm_dict(raw_output.mm_dict_vec[pos]);
     }
@@ -772,7 +774,9 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
   for (size_t pos = 0;
        pos < sample_output.mm_dict_vec.size() && pos < sequences_.size();
        ++pos) {
-    if (!sequences_[pos]->pd_decode_preempted() &&
+    if (!sequences_[pos]->cancelled() &&
+        !sequences_[pos]->error_status().has_value() &&
+        !sequences_[pos]->pd_decode_preempted() &&
         !sample_output.mm_dict_vec[pos].empty()) {
       sequences_[pos]->set_mm_dict(sample_output.mm_dict_vec[pos]);
     }
@@ -879,7 +883,8 @@ bool Batch::update_sequence_state(Sequence* seq, bool replace_fake_token) {
         seq->pre_scheduled_step_prefill_queue().pop();
       }
       return true;
-    } else if (replace_fake_token &&
+    } else if (replace_fake_token && !seq->cancelled() &&
+               !seq->error_status().has_value() &&
                seq->pre_scheduled_step_prefill_queue().front()) {
       seq->pre_scheduled_step_prefill_queue().pop();
       return true;
@@ -908,7 +913,7 @@ void Batch::append_token_for_sequence(Sequence* seq,
         seq->pre_scheduled_step_prefill_queue().pop();
       }
     }
-  } else if (!seq->cancelled()) {
+  } else if (!seq->cancelled() && !seq->error_status().has_value()) {
     // truly update the real token if replace_fake_token
     seq->update_last_step_token(token, token_idx);
     if (seq->error_status().has_value()) {
@@ -925,6 +930,7 @@ void Batch::process_beam_search() {
   for (auto* sequence_group : sequence_groups_) {
     const auto& sequences = sequence_group->sequences();
     if (!sequences.empty() && (sequences.front()->cancelled() ||
+                               sequences.front()->error_status().has_value() ||
                                sequences.front()->pd_decode_preempted())) {
       continue;
     }
@@ -942,7 +948,9 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
   for (size_t pos = 0;
        pos < raw_output.mm_dict_vec.size() && pos < sequences.size();
        ++pos) {
-    if (!sequences[pos]->pd_decode_preempted() &&
+    if (!sequences[pos]->cancelled() &&
+        !sequences[pos]->error_status().has_value() &&
+        !sequences[pos]->pd_decode_preempted() &&
         !raw_output.mm_dict_vec[pos].empty()) {
       sequences[pos]->set_mm_dict(raw_output.mm_dict_vec[pos]);
     }
@@ -963,6 +971,7 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
         sequence_groups_[sequence_group_id]->sequences();
     CHECK(!group_sequences.empty());
     if (group_sequences[0]->cancelled() ||
+        group_sequences[0]->error_status().has_value() ||
         group_sequences[0]->pd_decode_preempted() ||
         failed_request_ids.contains(group_sequences[0]->request_id())) {
       return;

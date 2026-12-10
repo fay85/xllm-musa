@@ -249,8 +249,9 @@ struct ParallelArgs {
   // different tensor-parallel strategies.
   ProcessGroup* lm_head_group_ = nullptr;
   ProcessGroup* encoder_dp_group_ = nullptr;
-  // TP rank set of the DP group, used to rebuild sharded received embeddings.
-  // ATB owns its TP communicator, so receivers need this dedicated group.
+  // Dedicated CP x TP rank group within one DP partition for rebuilding
+  // sharded received embeddings on prepare_stream_, isolated from forward
+  // collectives during schedule overlap.
   ProcessGroup* embedding_shard_group_ = nullptr;
   ProcessGroup* single_rank_group_ = nullptr;
   // PCP ProcessGroup for prefill AllGather (NPU standalone; MLU aliases TP).

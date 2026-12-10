@@ -593,25 +593,11 @@ Master::Master(const Options& options, EngineType type)
     CHECK(options_.instance_role() == receive_role)
         << "embedding_receive_pool_size requires a disaggregated PD Prefill "
            "or an aggregated DEFAULT instance";
-    // The receive coordinator indexes each DP group as a dense TP range.
-    // Context parallelism widens a DP group by cp_size, so it would prepare
-    // another group's workers.
-    CHECK_EQ(options_.cp_size(), 1)
-        << "embedding_receive_pool_size does not support context parallelism; "
-           "set cp_size=1 or embedding_receive_pool_size=0";
     if (!disagg_pd) {
       CHECK(options_.enable_service_routing())
           << "embedding_receive_pool_size requires enable_service_routing";
       CHECK(!SchedulerConfig::get_instance().use_zero_evict())
           << "embedding_receive_pool_size does not support use_zero_evict";
-      // Embedding receive relies on the synchronous schedule; PD Prefill
-      // disables overlap above.
-      // TODO: Support schedule overlap for E+PD receivers. Receive admission,
-      // dispatch pins and buffer release must follow the asynchronous step.
-      options_.enable_schedule_overlap(false);
-      SchedulerConfig::get_instance().enable_schedule_overlap(false);
-      LOG(WARNING) << "Force to disable schedule overlap for aggregated "
-                      "instance receiving embeddings.";
     }
   }
 

@@ -29,10 +29,11 @@ limitations under the License.
 
 namespace xllm {
 
-// Release is requested only on the scheduler thread between steps, while no
-// batch reads the received embeddings.
-// TODO: Pin the embeddings a batch reads once receivers support schedule
-// overlap, so release waits for the asynchronous step.
+// Release is requested on the scheduler thread after every batch that
+// schedules received items has finished worker step preparation. Under
+// schedule overlap, workers acquire and rebuild scheduled shards synchronously
+// during step preparation and fence the rebuilt tensors onto compute_stream_,
+// so releasing the receive state afterwards cannot race the overlapped forward.
 class EmbeddingReceiveState final {
  public:
   // Spans must be sorted and nonoverlapping. Without spans, every item is

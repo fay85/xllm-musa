@@ -47,7 +47,7 @@ constexpr auto kReceiveTimeout = std::chrono::minutes(3);
 constexpr char kRequest[] = "prefill-request";
 constexpr char kAttach[] = "prefill-request-attach";
 constexpr char kReportEndpoint[] = "127.0.0.1:19000";
-// The coordinator hands one row block per TP rank of the selected DP group.
+// The coordinator hands one row block per rank of the selected DP group.
 constexpr uint32_t kShardCount = 2;
 const EmbeddingReceiveItem kItem{.mm_item_index = 7, .rows = 1};
 using SourceList = std::vector<EmbeddingReceiveSource>;
@@ -80,8 +80,12 @@ struct FinishCall {
 
 class ReceiveWorker final : public WorkerClient {
  public:
-  explicit ReceiveWorker(uint32_t rank, bool lose_prepare_reply = false)
-      : rank_(rank), lose_prepare_reply_(lose_prepare_reply) {}
+  explicit ReceiveWorker(uint32_t rank,
+                         bool lose_prepare_reply = false,
+                         uint32_t shard_count = kShardCount)
+      : rank_(rank),
+        lose_prepare_reply_(lose_prepare_reply),
+        shard_count_(shard_count) {}
 
   folly::SemiFuture<EmbeddingReceivePreparation>
   prepare_embedding_receive_async(
@@ -102,7 +106,7 @@ class ReceiveWorker final : public WorkerClient {
     constexpr int64_t kRowBytes = 4;
     for (const auto& item : items) {
       const auto layout = embedding_shard_layout(
-          item.rows, kRowBytes, rank_, /*shard_count=*/kShardCount);
+          item.rows, kRowBytes, rank_ % shard_count_, shard_count_);
       targets.emplace_back(EmbeddingWriteTarget{
           .rank = rank_,
           .address = RegisteredSlabPool::kAlignment,
@@ -145,6 +149,7 @@ class ReceiveWorker final : public WorkerClient {
  private:
   const uint32_t rank_;
   const bool lose_prepare_reply_;
+  const uint32_t shard_count_;
   std::vector<FinishCall> finishes_;
 };
 
@@ -177,7 +182,7 @@ TEST(EmbeddingReceiveCoordinatorTest, PreparesAcceptsReportsAndFinishes) {
   auto first_finish = first->finished.get_future();
   auto second_finish = second->finished.get_future();
   EmbeddingReceiveCoordinator coordinator(/*dp_size=*/1,
-                                          /*local_tp_size=*/2,
+                                          /*dp_group_size=*/2,
                                           {first, second},
                                           kReportEndpoint,
                                           kReceiveTimeout,
@@ -281,7 +286,7 @@ TEST(EmbeddingReceiveCoordinatorTest, LostPrepareReplyRetriesFinish) {
   auto prepared = worker->prepared.get_future();
   auto finished = worker->finished.get_future();
   EmbeddingReceiveCoordinator coordinator(/*dp_size=*/1,
-                                          /*local_tp_size=*/1,
+                                          /*dp_group_size=*/1,
                                           {worker},
                                           kReportEndpoint,
                                           kReceiveTimeout,
@@ -315,19 +320,107 @@ TEST(EmbeddingReceiveCoordinatorTest, LostPrepareReplyRetriesFinish) {
   EXPECT_FALSE(state->can_admit());
 }
 
-TEST(EmbeddingReceiveCoordinatorTest, RejectsWorkersBeyondTpLayout) {
+TEST(EmbeddingReceiveCoordinatorTest, ShardsAcrossFullDpGroupWithCpAndTp) {
+  AcceptServer service;
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  auto accepted = service.accepted.get_future();
+
+  constexpr uint32_t kDpSize = 2;
+  constexpr uint32_t kDpGroupSize = 4;  // Models CP2 x TP2 per DP replica.
+  constexpr uint32_t kTotalWorkers = kDpSize * kDpGroupSize;
+  const EmbeddingReceiveItem kMultiRowItem{.mm_item_index = 9, .rows = 5};
+
+  std::vector<std::shared_ptr<WorkerClient>> workers;
+  std::vector<std::future<PrepareCall>> prepared_futures;
+  std::vector<std::future<std::vector<FinishCall>>> finish_futures;
+  workers.reserve(kTotalWorkers);
+  prepared_futures.reserve(kTotalWorkers);
+  finish_futures.reserve(kTotalWorkers);
+  for (uint32_t rank = 0; rank < kTotalWorkers; ++rank) {
+    auto worker = std::make_shared<ReceiveWorker>(
+        rank, /*lose_prepare_reply=*/false, /*shard_count=*/kDpGroupSize);
+    prepared_futures.emplace_back(worker->prepared.get_future());
+    finish_futures.emplace_back(worker->finished.get_future());
+    workers.emplace_back(std::move(worker));
+  }
+
+  EmbeddingReceiveCoordinator coordinator(kDpSize,
+                                          kDpGroupSize,
+                                          std::move(workers),
+                                          kReportEndpoint,
+                                          kReceiveTimeout,
+                                          kTimeout);
+  const std::string endpoint =
+      butil::endpoint2str(server.listen_address()).c_str();
+  auto state = coordinator.start(
+      kRequest,
+      kAttach,
+      /*dp_rank=*/1,
+      EmbeddingReceiveRequest{
+          .sources = make_sources({make_source(endpoint, kMultiRowItem)})});
+
+  ASSERT_EQ(accepted.wait_for(kTimeout), std::future_status::ready);
+  const auto plan = accepted.get();
+  ASSERT_TRUE(plan);
+  ASSERT_EQ(plan->targets.size(), kDpGroupSize);
+  uint64_t next_offset = 0;
+  for (uint32_t local_rank = 0; local_rank < kDpGroupSize; ++local_rank) {
+    EXPECT_EQ(plan->targets[local_rank].rank, kDpGroupSize + local_rank);
+    EXPECT_EQ(plan->targets[local_rank].source_offset, next_offset);
+    next_offset += plan->targets[local_rank].length;
+    EXPECT_EQ(
+        prepared_futures[local_rank].wait_for(std::chrono::milliseconds(0)),
+        std::future_status::timeout);
+  }
+  EXPECT_EQ(next_offset, static_cast<uint64_t>(kMultiRowItem.rows * 4));
+
+  auto report_batch = [&](std::vector<EmbeddingTargetReport> reports) {
+    std::promise<std::vector<EmbeddingTargetAck>> done;
+    auto acks = done.get_future();
+    coordinator.report_async(std::move(reports), [&done](auto result) {
+      done.set_value(std::move(result));
+    });
+    ASSERT_EQ(acks.wait_for(kTimeout), std::future_status::ready);
+  };
+  std::vector<EmbeddingTargetReport> partial_reports;
+  partial_reports.reserve(kDpGroupSize - 1);
+  for (uint32_t rank = kDpGroupSize; rank + 1 < kTotalWorkers; ++rank) {
+    partial_reports.emplace_back(EmbeddingTargetReport{
+        plan->identity, rank, EmbeddingTargetWriteState::SUCCEEDED});
+  }
+  report_batch(std::move(partial_reports));
+  EXPECT_FALSE(state->can_admit());
+
+  report_batch({{plan->identity,
+                 kTotalWorkers - 1,
+                 EmbeddingTargetWriteState::SUCCEEDED}});
+  ASSERT_TRUE(test::await_transfer([&] { return state->can_admit(); }));
+
+  state->request_release();
+  for (uint32_t rank = 0; rank < kTotalWorkers; ++rank) {
+    if (rank < kDpGroupSize) {
+      EXPECT_EQ(finish_futures[rank].wait_for(std::chrono::milliseconds(0)),
+                std::future_status::timeout);
+    } else {
+      ASSERT_EQ(finish_futures[rank].wait_for(kTimeout),
+                std::future_status::ready);
+      EXPECT_EQ(finish_futures[rank].get().size(), 1u);
+    }
+  }
+}
+
+TEST(EmbeddingReceiveCoordinatorTest, RejectsMismatchedDpGroupWorkers) {
   auto first = std::make_shared<ReceiveWorker>(0);
   auto second = std::make_shared<ReceiveWorker>(1);
-  // A CP-widened DP group prepares more workers than the coordinator's
-  // DP x TP indexing covers, so the layout must fail fast instead of
-  // preparing another group's ranks.
   EXPECT_DEATH(EmbeddingReceiveCoordinator(/*dp_size=*/1,
-                                           /*local_tp_size=*/1,
+                                           /*dp_group_size=*/1,
                                            {first, second},
                                            kReportEndpoint,
                                            kReceiveTimeout,
                                            kTimeout),
-               "exactly one worker per DP x TP rank");
+               "exactly one worker per DP group rank");
 }
 
 }  // namespace

@@ -170,31 +170,30 @@ class EmbeddingReceiveCoordinator::CallbackLink final {
 
 EmbeddingReceiveCoordinator::EmbeddingReceiveCoordinator(
     uint32_t dp_size,
-    uint32_t local_tp_size,
+    uint32_t dp_group_size,
     std::vector<std::shared_ptr<WorkerClient>> workers,
     std::string report_endpoint,
     std::chrono::milliseconds receive_timeout,
     std::chrono::milliseconds shutdown_timeout)
     : dp_size_(dp_size),
-      local_tp_size_(local_tp_size),
+      dp_group_size_(dp_group_size),
       workers_(std::move(workers)),
       receive_timeout_(receive_timeout),
       shutdown_timeout_(shutdown_timeout),
       callback_link_(std::make_shared<CallbackLink>(this)),
       report_endpoint_(std::move(report_endpoint)) {
   CHECK_GT(dp_size_, 0u);
-  CHECK_GT(local_tp_size_, 0u);
+  CHECK_GT(dp_group_size_, 0u);
   CHECK_GT(receive_timeout_.count(), 0)
       << "Embedding receive budget must be positive";
   CHECK(!report_endpoint_.empty())
       << "Embedding report endpoint must be set before the coordinator";
   const size_t required_workers =
-      static_cast<size_t>(dp_size_) * local_tp_size_;
+      static_cast<size_t>(dp_size_) * dp_group_size_;
   CHECK_EQ(workers_.size(), required_workers)
-      << "Embedding receive requires exactly one worker per DP x TP rank; got "
+      << "Embedding receive requires exactly one worker per DP group rank; got "
       << workers_.size() << " workers for dp_size=" << dp_size_
-      << " and local_tp_size=" << local_tp_size_
-      << ". Context parallelism is not supported.";
+      << " and dp_group_size=" << dp_group_size_;
   CHECK(std::all_of(workers_.begin(), workers_.end(), [](const auto& worker) {
     return worker != nullptr;
   }));
@@ -282,10 +281,8 @@ std::shared_ptr<EmbeddingReceiveState> EmbeddingReceiveCoordinator::start(
   // that iterates it.
   CHECK(!request.sources->empty())
       << "Embedding receive requires at least one source";
-  // TODO: Account for context parallelism. Workers of a DP group span
-  // cp_size * tp_size ranks, but this layout covers only the TP ranks.
   const uint32_t first_global_rank =
-      static_cast<uint32_t>(dp_rank) * local_tp_size_;
+      static_cast<uint32_t>(dp_rank) * dp_group_size_;
   auto on_consumer_done = [link = std::weak_ptr(callback_link_),
                            request_uid]() mutable {
     post(link, [request_uid = std::move(request_uid)](auto& coordinator) {
@@ -358,7 +355,7 @@ bool EmbeddingReceiveCoordinator::abort(
         const auto pos = receive->item_positions.find(*timed_out_item);
         if (pos == receive->item_positions.end() ||
             receive->items[pos->second].readable_rank_count ==
-                self.local_tp_size_) {
+                self.dp_group_size_) {
           return;
         }
         self.fail(
@@ -432,8 +429,8 @@ void EmbeddingReceiveCoordinator::start_on_control(
                        .mm_hash = source.mm_hash,
                        .rows = source.rows},
         .source_endpoint = source.endpoint,
-        .targets = std::vector<EmbeddingWriteTarget>(local_tp_size_),
-        .readable_by_local_rank = std::vector<bool>(local_tp_size_, false)});
+        .targets = std::vector<EmbeddingWriteTarget>(dp_group_size_),
+        .readable_by_local_rank = std::vector<bool>(dp_group_size_, false)});
   }
   schedule(
       receive.lease_expires_at,
@@ -468,9 +465,9 @@ EmbeddingReceiveCoordinator::require_receive(const std::string& request_uid) {
 void EmbeddingReceiveCoordinator::prepare(PendingReceive& receive) {
   const auto& request_uid = receive.request_uid;
   const std::weak_ptr link = callback_link_;
-  // Each TP rank reserves and receives only its own row block. The worker
-  // rebuilds the full embedding inside the group before forward.
-  receive.finish_pending_by_local_rank.resize(local_tp_size_, true);
+  // Each rank in the DP group reserves and receives only its own row block.
+  // The worker rebuilds the full embedding inside the group before forward.
+  receive.finish_pending_by_local_rank.resize(dp_group_size_, true);
   // Prepare takes the manifest as one contiguous list; each item keeps its own
   // identity, so the projection is built here for this attempt.
   std::vector<EmbeddingReceiveItem> manifest;
@@ -478,7 +475,7 @@ void EmbeddingReceiveCoordinator::prepare(PendingReceive& receive) {
   for (const auto& item : receive.items) {
     manifest.emplace_back(item.descriptor);
   }
-  for (uint32_t local_rank = 0; local_rank < local_tp_size_; ++local_rank) {
+  for (uint32_t local_rank = 0; local_rank < dp_group_size_; ++local_rank) {
     ++receive.pending_rpcs;
     auto worker = workers_[receive.first_global_rank + local_rank];
     worker
@@ -623,7 +620,7 @@ void EmbeddingReceiveCoordinator::apply_ack(const EmbeddingTargetAck& ack) {
   const uint32_t global_rank = ack.rank;
   if (receive.phase != Phase::DELIVERING ||
       global_rank < receive.first_global_rank ||
-      global_rank - receive.first_global_rank >= local_tp_size_) {
+      global_rank - receive.first_global_rank >= dp_group_size_) {
     return;
   }
   const auto position = receive.item_positions.find(mm_item_index);
@@ -646,7 +643,7 @@ void EmbeddingReceiveCoordinator::apply_ack(const EmbeddingTargetAck& ack) {
     return;
   }
   item.readable_by_local_rank[local_rank] = true;
-  if (++item.readable_rank_count == local_tp_size_ &&
+  if (++item.readable_rank_count == dp_group_size_ &&
       receive.consumer_state->mark_item_ready(mm_item_index)) {
     receive.phase = Phase::WAITING_TO_FINISH;
   }
@@ -671,7 +668,7 @@ void EmbeddingReceiveCoordinator::progress_finish(PendingReceive& receive) {
     receive.phase = Phase::FINISHING;
   }
   const std::weak_ptr link = callback_link_;
-  for (uint32_t local_rank = 0; local_rank < local_tp_size_; ++local_rank) {
+  for (uint32_t local_rank = 0; local_rank < dp_group_size_; ++local_rank) {
     if (!receive.finish_pending_by_local_rank[local_rank]) {
       continue;
     }

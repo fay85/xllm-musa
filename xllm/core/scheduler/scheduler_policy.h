@@ -156,8 +156,7 @@ enum class SchedulerPolicyKind {
 //   - UnifiedPolicy (mix batch + multi_slo_and_prio) allocates chunks itself
 //     and admits inputs at request granularity.
 //   - nnodes > 1 spreads prompt tokens over nodes the coordinator does not
-//     track here; cp_size > 1 splits them across context-parallel ranks, so a
-//     chunk boundary is no longer a local readiness boundary.
+//     track here.
 //   - speculative tokens extend the chunk past the host-visible prompt and
 //     read positions the receive state does not cover.
 // Other configurations wait for every received embedding before prefill.

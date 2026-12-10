@@ -380,10 +380,12 @@ void CollectiveCommunicator::create_process_groups(
     port += dp_size;
   }
 
-  // Embedding receive rebuilds each item with one AllGather across the DP
-  // group's TP ranks. ATB owns its TP communicator and returns before
-  // tp_group_ exists, so it needs a standalone group here; every other backend
-  // reuses tp_group_ below, whose rank set already matches (cp_size == 1).
+  // Embedding receive shards each item across the full DP replica (CP x TP,
+  // width world_size / dp_size) and rebuilds it on prepare_stream_ with one
+  // AllGather before forward. Under schedule overlap, prepare_stream_ can run
+  // concurrently with the previous step's forward collectives on
+  // compute_stream_, so multi-rank receive groups use a dedicated communicator
+  // rather than sharing encoder_dp_group_ or tp_group_.
 #if defined(USE_NPU)
   const bool uses_atb_backend =
       ::xllm::KernelConfig::get_instance().npu_kernel_backend() == "ATB";
@@ -394,19 +396,18 @@ void CollectiveCommunicator::create_process_groups(
       ::xllm::MultimodalConfig::get_instance().embedding_receive_pool_size() >
       0;
   if (embedding_shard_enabled) {
-    if (encoder_dp_group_) {
-      parallel_args_->embedding_shard_group_ = encoder_dp_group_.get();
-    } else if (uses_atb_backend) {
-      const int32_t shard_size = world_size / dp_size;
-      port_offset = global_rank / shard_size + 1;
-      embedding_shard_group_ = create_process_group(global_rank,
-                                                    world_size,
-                                                    shard_size,
-                                                    port + port_offset,
-                                                    false,
-                                                    host,
-                                                    "embedding_shard_group",
-                                                    device);
+    const int32_t shard_size = world_size / dp_size;
+    if (shard_size > 1 || uses_atb_backend) {
+      const int32_t group_index = global_rank / shard_size;
+      embedding_shard_group_ = create_process_group(
+          global_rank,
+          world_size,
+          shard_size,
+          port + group_index + 1,
+          /*trans=*/false,
+          get_context_parallel_group_host(group_index * shard_size, host),
+          "embedding_shard_group",
+          device);
       parallel_args_->embedding_shard_group_ = embedding_shard_group_.get();
       port += dp_size;
     }
@@ -526,10 +527,12 @@ void CollectiveCommunicator::create_process_groups(
                                    "tp_group",
                                    device);
   parallel_args_->tp_group_ = tp_group_.get();
-  // A non-ATB receive group is exactly one DP group's TP ranks, so reuse the
-  // group just created instead of a second communicator over the same ranks.
+  // Single-rank DP groups (shard_size == 1) rebuild received items via local
+  // clone() without issuing collectives, so non-ATB backends can bind the
+  // width-1 tp_group_ handle directly.
   if (embedding_shard_enabled &&
       parallel_args_->embedding_shard_group_ == nullptr) {
+    CHECK_EQ(world_size / dp_size, 1);
     parallel_args_->embedding_shard_group_ = tp_group_.get();
   }
   // Publish the narrowed width so consumers that read tp_size() (rather than

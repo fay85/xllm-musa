@@ -5374,4 +5374,16 @@ TEST(SchedulerPolicyTest, ShortPdPrefillCoalescesRemainingImages) {
   engine.block_manager_pool()->deallocate(request.get());
 }
 
+TEST(SchedulerPolicyTest, ContextParallelSupportsChunkedEmbeddingReceive) {
+  const BatchMode chunked{.enable_chunked_prefill = true};
+  ContinuousScheduler::Options options =
+      create_scheduler_options(16, 4, 0, 8, 1);
+  options.cp_size(2).nnodes(1);
+  EXPECT_TRUE(supports_chunked_embedding_receive(chunked, options));
+
+  ContinuousScheduler::Options multi_node = options;
+  multi_node.nnodes(2);
+  EXPECT_FALSE(supports_chunked_embedding_receive(chunked, multi_node));
+}
+
 }  // namespace xllm

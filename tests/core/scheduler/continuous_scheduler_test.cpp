@@ -33,6 +33,7 @@
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/request/request_params.h"
 #include "core/platform/device.h"
 #include "core/scheduler/scheduler_test_adapter.h"
@@ -591,7 +592,8 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
     int32_t max_context_len,
     const std::string& service_request_id = "1",
     const std::string& request_id = "1",
-    std::shared_ptr<RequestObservationCollector> collector = nullptr) {
+    std::shared_ptr<RequestObservationCollector> collector = nullptr,
+    bool enable_schedule_overlap = false) {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
 
@@ -612,7 +614,7 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
                          false,
                          false,
                          false,
-                         false,
+                         enable_schedule_overlap,
                          nullptr,
                          nullptr);
 
@@ -2222,7 +2224,7 @@ TEST(ContinuousSchedulerTest, CancelledOverlapRequestReleasesBeforeResult) {
 //
 // ===========================================================================
 
-class OverlapFinishEngine final : public FakeEngine {
+class OverlapFinishEngine : public FakeEngine {
  public:
   explicit OverlapFinishEngine(int32_t block_size = 4)
       : FakeEngine(32, block_size) {}
@@ -2266,7 +2268,8 @@ class OverlapFinishEngine final : public FakeEngine {
       for (Sequence* sequence : batch.get_sequences()) {
         collected_blocks_[sequence->request_id()].emplace_back(
             block_ids(*sequence));
-        if (sequence->finished() || sequence->cancelled()) {
+        if (sequence->finished() || sequence->cancelled() ||
+            sequence->error_status().has_value()) {
           dispatches_at_finished_collection_ = step_calls_;
           EXPECT_FALSE(sequence->has_any_blocks());
           EXPECT_EQ(sequence->kv_cache_tokens_num(), 0);
@@ -4383,6 +4386,134 @@ TEST(ContinuousSchedulerTest,
   // engine to skip the block manager's "all blocks freed" teardown check.
   scheduler.reset();
   (void)engine.release();
+}
+
+TEST(ContinuousSchedulerTest,
+     ScheduleOverlapReceivesEmbeddingsAndIsolatesAsyncFailure) {
+  class OverlapEmbeddingReceiveEngine final : public OverlapFinishEngine {
+   public:
+    bool can_receive_embeddings() const override { return true; }
+    void start_embedding_receive(Request& consumer) override {
+      const auto& receive = consumer.state().embedding_receive;
+      ASSERT_TRUE(has_remote_embeddings(receive));
+      auto state = std::make_shared<EmbeddingReceiveState>(
+          receive.sources->size(),
+          consumer.service_request_id(),
+          [this] { ++released_count_; },
+          receive.spans);
+      states_[consumer.request_id()] = state;
+      consumer.set_embedding_receive_state(std::move(state));
+    }
+    EmbeddingReceiveState& state_for(const std::string& id) const {
+      return *states_.at(id);
+    }
+    size_t released_count() const { return released_count_; }
+
+   private:
+    std::unordered_map<std::string, std::shared_ptr<EmbeddingReceiveState>>
+        states_;
+    size_t released_count_ = 0;
+  };
+
+  ScopedConfigValue<bool> overlap_guard(
+      SchedulerConfig::get_instance().enable_schedule_overlap(), true);
+  const auto make_epd_req = [](const std::string& id,
+                               const std::vector<int32_t>& prompt,
+                               int32_t max_tokens,
+                               std::vector<EmbeddingReceiveSource> sources,
+                               std::optional<std::vector<EmbeddingSpan>> spans =
+                                   std::nullopt) {
+    auto req =
+        generate_request_with_prompt_tokens(prompt,
+                                            max_tokens,
+                                            /*max_context_len=*/64,
+                                            id,
+                                            id,
+                                            /*collector=*/nullptr,
+                                            /*enable_schedule_overlap=*/true);
+    req->state().embedding_receive.sources =
+        std::make_shared<const std::vector<EmbeddingReceiveSource>>(
+            std::move(sources));
+    req->state().embedding_receive.spans = std::move(spans);
+    return req;
+  };
+  {
+    SCOPED_TRACE("complete_and_release");
+    OverlapEmbeddingReceiveEngine engine;
+    ContinuousScheduler::Options options =
+        create_scheduler_options(16, 4, 0, 8, 1);
+    options.enable_schedule_overlap(true).enable_chunked_prefill(false);
+    TestContinuousScheduler scheduler(&engine, options);
+    const size_t initial_free =
+        engine.block_manager_pool()->num_free_blocks().front();
+    bool completed = false;
+    auto request = make_epd_req(
+        "epd-ok",
+        {1, 2, 3, 4},
+        1,
+        {{.endpoint = "127.0.0.1:19010", .mm_item_index = 0, .rows = 2}});
+    request->state().output_func = [&completed](const RequestOutput& output) {
+      completed = !output.status.has_value() || output.status->ok();
+      return true;
+    };
+    ASSERT_TRUE(scheduler.add_request(request));
+    scheduler.step(absl::ZeroDuration());
+    EXPECT_EQ(engine.step_calls(), 0u);
+    EXPECT_EQ(engine.released_count(), 0u);
+    engine.state_for("epd-ok").mark_item_ready(0);
+    for (int32_t step = 0; step < 3; ++step) {
+      scheduler.step(absl::ZeroDuration());
+    }
+    scheduler.wait_for_responses();
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(engine.released_count(), 1u);
+    EXPECT_EQ(engine.block_manager_pool()->num_free_blocks().front(),
+              initial_free);
+  }
+  {
+    SCOPED_TRACE("async_failure_with_inflight_batch");
+    ScopedConfigValue<bool> chunk_guard(
+        SchedulerConfig::get_instance().enable_chunked_prefill(), true);
+    OverlapEmbeddingReceiveEngine engine;
+    ContinuousScheduler::Options options =
+        create_scheduler_options(16, 4, 0, 4, 1);
+    options.enable_schedule_overlap(true).enable_chunked_prefill(true);
+    TestContinuousScheduler scheduler(&engine, options);
+    const size_t initial_free =
+        engine.block_manager_pool()->num_free_blocks().front();
+    int32_t failure_callbacks = 0;
+    std::optional<Status> observed_status;
+    auto request = make_epd_req(
+        "epd-fail",
+        {1, 2, 3, 4, 5, 6, 7, 8},
+        2,
+        {{.endpoint = "127.0.0.1:19010", .mm_item_index = 0, .rows = 1},
+         {.endpoint = "127.0.0.1:19010", .mm_item_index = 1, .rows = 1}},
+        std::vector<EmbeddingSpan>{{0, 1, 2}, {1, 6, 7}});
+    request->state().output_func = [&](const RequestOutput& output) {
+      ++failure_callbacks;
+      observed_status = output.status;
+      return true;
+    };
+    ASSERT_TRUE(scheduler.add_request(request));
+    scheduler.step(absl::ZeroDuration());
+    engine.state_for("epd-fail").mark_item_ready(0);
+    scheduler.step(absl::ZeroDuration());
+    ASSERT_EQ(engine.step_calls(), 1u);
+    const size_t tokens_before = request->sequences().front()->num_tokens();
+    engine.state_for("epd-fail")
+        .publish_failure(
+            {StatusCode::DEADLINE_EXCEEDED, "embedding receive timed out"});
+    scheduler.step(absl::ZeroDuration());
+    scheduler.wait_for_responses();
+    EXPECT_EQ(failure_callbacks, 1);
+    ASSERT_TRUE(observed_status.has_value());
+    EXPECT_EQ(observed_status->code(), StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(request->sequences().front()->num_tokens(), tokens_before);
+    EXPECT_EQ(engine.released_count(), 1u);
+    EXPECT_EQ(engine.block_manager_pool()->num_free_blocks().front(),
+              initial_free);
+  }
 }
 
 }  // namespace xllm

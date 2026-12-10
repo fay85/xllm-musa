@@ -158,7 +158,6 @@ class VLMEngine : public Engine {
   // are partitioned only over TP; each CP rank keeps a complete token cache.
   uint32_t dp_local_size_;
   std::vector<std::vector<int32_t>> dp_worker_ranks_;
-  uint32_t dp_local_tp_size_ = 0;
 
   bool layer_forward_interrupted_ = false;
 

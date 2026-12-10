@@ -41,13 +41,12 @@ class WorkerClient;
 // queue. The scheduler sees readiness through EmbeddingReceiveState.
 class EmbeddingReceiveCoordinator final {
  public:
-  // workers must be dense, DP-major and TP-minor: index
-  // dp_rank * local_tp_size + local_rank is the local_rank-th worker of DP
-  // group dp_rank. Context parallelism is rejected by the engine because this
-  // layout covers only the TP ranks of each DP group.
+  // workers must be dense and DP-major: index
+  // dp_rank * dp_group_size + local_rank is the local_rank-th worker (spanning
+  // CP x TP) of DP group dp_rank.
   EmbeddingReceiveCoordinator(
       uint32_t dp_size,
-      uint32_t local_tp_size,
+      uint32_t dp_group_size,
       std::vector<std::shared_ptr<WorkerClient>> workers,
       std::string report_endpoint,
       std::chrono::milliseconds receive_timeout,
@@ -170,7 +169,7 @@ class EmbeddingReceiveCoordinator final {
   bool erase_if_finished(const PendingReceive& receive);
 
   const uint32_t dp_size_;
-  const uint32_t local_tp_size_;
+  const uint32_t dp_group_size_;
   const std::vector<std::shared_ptr<WorkerClient>> workers_;
   // Lifetime of one receive, measured from the moment it is dispatched. The
   // Service does not hand this down, so Prefill owns it.

@@ -48,7 +48,7 @@ bool supports_chunked_embedding_receive(
     const BatchMode& batch_mode,
     const ContinuousScheduler::Options& options) {
   return batch_mode.enable_chunked_prefill && options.nnodes() == 1 &&
-         options.cp_size() == 1 && options.num_speculative_tokens() == 0 &&
+         options.num_speculative_tokens() == 0 &&
          !(batch_mode.enable_mix_batch &&
            batch_mode.priority_strategy == "multi_slo_and_prio");
 }
