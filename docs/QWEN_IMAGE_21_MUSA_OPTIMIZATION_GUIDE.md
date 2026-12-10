@@ -210,31 +210,194 @@ CPU 基准实测环境：`sj9` `2× AMD EPYC 9T34`（128 物理核绑核 `taskse
 6. **Track C1 亚秒级 RefreshGraph 与 NHWC+IPC VAE Graph（Wave 3B–Wave 4B）**
    - `DecodeGraph` + 局部深度 `RefreshGraph`（`1024`: `12F+10R`；`2048`: `5F+12R` / `6F+10R`）在单机 8 卡上将 40 步去噪压至 **`556.5 ms` (`1024`, 30.38 dB)** 与 **`968.2 ms` (`2048`, `<1.0s`!)**；VAE 采用全 NHWC + 零 MCCL 直接 IPC Halo 交换 + GPU uint8 RGBA + 16 线程快速 PNG 编码，将 2048 后处理压至 `~25 ms`。
 
-7. **Wave 8 BF16 精度跃迁（Full-FP32 TE + 半 FP32 残差流 + FP32 Euler Latents）与 `CFG2×SP4` / 单卡全面再提速**
-   - **Qwen3-VL Text Encoder 全 FP32 路径（`XLLM_DIT_TE_FP32`，默认 `te_tp >= 4` 自动开启，均可用环境变量覆盖）**：在 `pipeline_qwenimage_21.h`、`flashinfer_attention.cpp`（原生 FP32 Causal GQA Attention，绕过 MUSA FlashAttention 半精度限制）、`rms_norm.cpp`（Full-FP32 RMSNorm）、`activation.cu`（FP32 SwiGLU）与 `state_dict/utils.cpp`（`load_sharded_weight` CPU 端安全 BF16→FP32 转换）中打通非量化 Text Encoder 全链路 IEEE FP32 推理。8 卡 `te_tp=8`（`SP8`）/ `te_tp=4`（`CFG2×SP4`）下每卡 TE 权重仅 2.1 / 4.1 GiB，**峰值显存比 BF16 `te_tp=1` 还省 `5.0–8.7 GiB`**，仅增 `+29–55 ms` 耗时即把 `512 CFG=1.0` 提至 **`31.67 dB`**（`+8.2 dB`）、`1024 CFG=1.0` 提至 **`41.57 dB / 0.9953`**（`MAE 0.831`）、`1024 CFG=3.0` 8G vs 1G 提至 **`39.35 dB / 0.9960`**。
-   - **Qwen3-VL Text Encoder 半 FP32 残差流 + FP32 RMSNorm（`XLLM_DIT_TE_FP32_RESIDUAL=1`，单卡/`te_tp < 4` 默认）**：在 `rms_norm.{h,cpp}` / `qwen2_decoder_layer.cpp` / `dit_adaln_fused.cu` 中通过 RAII `ScopedFp32ResidualGuard` 仅对 Text Encoder 启用 FP32 残差累积与 1-pass 精确 `1/sqrtf` RMSNorm（权重与 GEMM 保持 BF16，**+0 MiB 权重显存、0 ms 开销**），彻底消除 Qwen3-VL 异常值通道 BF16 累加漂移。
-   - **40 步 Euler FP32 潜变量累积（`XLLM_DIT_FP32_LATENTS=1`）**：在 `dit_adaln_fused.cu`、`dit_rope.cu`、`qwen_image_21_graph.h` 与 `pipeline_qwenimage_21.h` 中将 FP32 潜变量原地累加融合进单个 Euler / CFG-IPC 算子，并完整接入 `DecodeGraph` 静态缓冲（`0.25–4 MiB`，零额外 kernel、零额外同步、Graph 与 Eager 逐字节一致），在 `1024 CFG=1.0` 上将 1G 精度推至 **`39.31 dB / 0.9940`**、8G 推至 **`37.22 dB / 0.9889`**（`T128=0` 时 **`39.01 dB / 0.9936`**）、8G vs 1G 高达 **`41.74 dB / 0.9944`**。
-   - **SwiGLU 精确 `expf` + 移出 `-ffast-math`（`XLLM_DIT_SWIGLU_EXACT_EXP=1`）**：在 `CMakeLists.txt` 中将 `dit_adaln_fused.cu` 移出 `-ffast-math`，保证 IEEE 精度且零性能损失。
-   - **2-Rank CFG P2P IPC 直传 + 39 步单图 `Full DecodeGraph`（`XLLM_DIT_CFG_IPC=1`）**：为 `cfg_group`（`rank_size=2`）分配仅 `4 MiB`（`2×2 MiB` 乒乓槽）IPC 缓冲，新增 1-CTA `dit_cfg_ipc_combine_euler(_fp32_acc)_bf16` 融合算子，彻底消除每步 MCCL AllGather 与 Host 同步，首次实现 `CFG2×SP4` 全程 39 步单图回放（BF16 与 FP8 双向受益：FP8 `CFG2×SP4` `512/1024` 额外省 `-29.6 / -28.5 ms`！）。
-   - **BF16 `M=256` & `M=128 gate_up` MUTLASS SQMMA GEMM + BF16 `T128` AdaLN**：新增 `M=256` 4 组 MP31 SQMMA 核（冷权重 `+9.7%~+30.7%`，`max_diff=0.0000`）与 `M=128 gate_up` 核，配合 BF16 `T128` 预提升 AdaLN，将 `8G BF16 CFG2×SP4 512` 压至 **`835.0 ms`**（`-79.4 ms / +9.5%`）、`1024` 压至 **`2,522.1 ms`**（`-35.6 ms`）、`1G BF16 2048` 省 **`-405 ~ -639 ms`**。
+7. **Wave 8 官方 BF16 对齐默认策略、可选高精度 FP32 路径与 `CFG2×SP4` / 单卡全面再提速**
+   - **默认严格对齐官方 `diffusers`（`torch_dtype=torch.bfloat16`）**：Commit `400a1242a` 起，默认关闭 `XLLM_DIT_TE_FP32`、`XLLM_DIT_TE_FP32_RESIDUAL` 与 `XLLM_DIT_FP32_LATENTS`，使 Text Encoder / DiT / 40 步 Euler / VAE 与官方 `diffusers` Demo 及 CPU Ref 逐模块严格同精度，同时保留全部 Wave 8 无损性能加速（8G 与 1G 高度一致：`512/1024/2048 CFG=1.0` 达 `34.19 / 37.74 / 29.95 dB`）。
+   - **可选全 FP32 Text Encoder（`XLLM_DIT_TE_FP32=1` 或 `=auto`，需显式开启）**：在 `pipeline_qwenimage_21.h`、`flashinfer_attention.cpp`（原生 FP32 Causal GQA Attention，绕过 MUSA FlashAttention 半精度限制）、`rms_norm.cpp`（Full-FP32 RMSNorm）、`activation.cu`（FP32 SwiGLU）与 `state_dict/utils.cpp`（`load_sharded_weight` CPU 端安全 BF16→FP32 转换）中打通非量化 Text Encoder 全链路 IEEE FP32 推理。8 卡 `te_tp=8`（`SP8`）/ `te_tp=4`（`CFG2×SP4`）下每卡 TE 权重仅 2.1 / 4.1 GiB，**峰值显存比 BF16 `te_tp=1` 还省 `5.0–8.7 GiB`**，仅增 `+29–55 ms` 耗时即把 `512 CFG=1.0` 提至 **`31.67 dB`**、`1024 CFG=1.0` 提至 **`41.57 dB / 0.9953`**（`MAE 0.831`）。
+   - **可选半 FP32 残差流（`XLLM_DIT_TE_FP32_RESIDUAL=1`）与 40 步 Euler FP32 潜变量（`XLLM_DIT_FP32_LATENTS=1`）**：通过 RAII `ScopedFp32ResidualGuard` 仅升 TE 残差流+RMSNorm 为 FP32（+0 显存、0 ms 开销），并将 FP32 潜变量原地累加融合进 Euler / CFG-IPC 算子（完整兼容 Eager 与 `DecodeGraph`），可将单卡 `1024 CFG=1.0` 提至 **`39.31 dB / 0.9940`**。
+   - **SwiGLU 精确 `expf` + 移出 `-ffast-math`（`XLLM_DIT_SWIGLU_EXACT_EXP=1`，默认开启）**：在 `CMakeLists.txt` 中将 `dit_adaln_fused.cu` 移出 `-ffast-math`，与 PyTorch/diffusers `F.silu` 保持一致，在官方 BF16 对齐模式下将单卡 `1024` 精度提升 `+2.51 ~ +3.90 dB` 且零性能损失。
+   - **2-Rank CFG P2P IPC 直传 + 39 步单图 `Full DecodeGraph`（`XLLM_DIT_CFG_IPC=1`，默认开启）**：为 `cfg_group`（`rank_size=2`）分配仅 `4 MiB`（`2×2 MiB` 乒乓槽）IPC 缓冲，新增 1-CTA `dit_cfg_ipc_combine_euler(_fp32_acc)_bf16` 融合算子，彻底消除每步 MCCL AllGather 与 Host 同步，首次实现 `CFG2×SP4` 全程 39 步单图回放（BF16 与 FP8 双向受益：FP8 `CFG2×SP4` `512/1024` 额外省 `-29.6 / -28.5 ms`！）。
+   - **BF16 `M=256` & `M=128 gate_up` MUTLASS SQMMA GEMM + BF16 `T128` AdaLN（默认开启）**：新增 `M=256` 4 组 MP31 SQMMA 核（冷权重 `+9.7%~+30.7%`，`max_diff=0.0000`）与 `M=128 gate_up` 核，配合 BF16 `T128` 预提升 AdaLN，将 `8G BF16 CFG2×SP4 512` 压至 **`836.1 ms`**（`-79.1 ms / +9.5%`）、`1024` 压至 **`2,522.4 ms`**（`-35.3 ms`）、`1G BF16 2048` 省 **`-436 ~ -624 ms`**。
 
 ---
 
-## 4. 一键复现命令手册
+## 4. 生产部署指南、精度版本一键切换与跨机型性能对齐
 
-### 4.0 编译构建（容器内，MUSA 4.3.10 + MP31 + MATE/MUTLASS）
+### 4.1 官方 BF16 对齐版（默认） vs 高精度版（可选）逐模块精度与一键切换
+
+| 模型模块 | 官方 `diffusers` (`torch.bfloat16`) / CPU Ref | **xLLM 默认：官方 BF16 对齐版** | **可选：半 FP32 增强版** | **可选：Full-FP32 高精度低显存版** |
+|---|---|---|---|---|
+| **Text Encoder** (`Qwen3-VL-8B`) | 权重/GEMM/Attn/残差流 **BF16**（RMSNorm 内 FP32） | **完全一致（BF16）**；8G 推 `te_tp=1` 零 AllReduce 漂移 | 权重/GEMM/Attn **BF16**，残差流+RMSNorm **FP32** | **全链路 IEEE FP32**（含原生 FP32 GQA Attn 与 FP32 AllReduce） |
+| **DiT 主干**（32 层） | **BF16**（Norm/RoPE/Softmax/SwiGLU `expf` 内 FP32） | **完全一致（BF16 + 标准 `expf`）** | **完全一致** | **完全一致** |
+| **40 步 Euler 潜变量** | 单步 FP32 计算，**步间截断存回 BF16** | **完全一致（步间 BF16）** | **40 步全程 FP32 累积** | **40 步全程 FP32 累积** |
+| **VAE 解码器** | **BF16**（Norm 内 FP32） | **完全一致（BF16）** | **完全一致** | **完全一致** |
+
+**零重编一键切换速查表（同一份二进制，仅改环境变量与 `--text_encoder_tp_size`）**：
+
+| 目标版本 | 需设置的环境变量 | 8G 推荐 `--text_encoder_tp_size` | 8G `1024 CFG=1.0` 耗时 / 显存 | vs CPU Ref (`1024 CFG=1`) | 适用定位 |
+|---|---|---:|---|---|---|
+| **① 官方 BF16 对齐版（默认）★** | *(无需设置，全部默认 `0`)* | **`1`** | **`1,365.4 ms` / `37.2 GiB`** | `33.98 dB` (`8G/1G 37.74 dB`) | **生产默认**：与官方 Demo/CPU 同口径、速度最快、1G/8G 高度一致 |
+| **② 半 FP32 增强版（单卡推荐）** | `XLLM_DIT_TE_FP32_RESIDUAL=1` `XLLM_DIT_FP32_LATENTS=1` | `1` *(单卡/8G 通用)* | `1,357.8 ms` / `37.2 GiB` *(+0G)* | `37.22 dB` *(1G 达 `39.31 dB`)* | **单卡高精度首选**：零显存开销、零耗时开销，1024 精度提升 +3.5 dB |
+| **③ Full-FP32 高精度低显存版（8 卡进阶）** | `XLLM_DIT_TE_FP32=auto` `XLLM_DIT_FP32_LATENTS=1` *(或 `XLLM_DIT_TE_FP32=1`)* | **`8`** (`SP8`) / **`4`** (`CFG2×SP4`) | `1,392.9 ms` / **`28.5 GiB` (`-8.7G!`)** | **`41.57 dB / 0.9953` (`MAE 0.83`)** | **8 卡高保真+省显存**：比 BF16 `te_tp=1` 还省 `5–8.7 GiB` 显存，精度逼近 FP32 真值 |
+
+---
+
+### 4.2 单套 8 卡 BF16 服务拓扑选型：「全能通吃」 vs 「纯 CFG 专用」
+
+| 预设方案 | 核心启动参数 | `512 CFG=1` | `1024 CFG=1` | `512 CFG=3` | `1024 CFG=3` | `2048 CFG=1 / 3` | 适用业务 |
+|---|---|---:|---:|---:|---:|---:|---|
+| **方案 ① 全能通吃：`TP1×SP8` ★** | `--cfg_size=1 --sp_size=8 --vae_size=8 --text_encoder_tp_size=1 --enable_graph=false` | **`609 ms`** *(最优)* | **`1,365 ms`** *(最优)* | `~1,200 ms` | `~2,675 ms` *(仅慢 ~6%)* | **`5.96s / 11.80s`** *(最优)* | **一套服务同时接 `CFG=1.0` 和 `CFG>1.0` 或混跑 `512/1024/2048`** |
+| **方案 ② 纯 CFG 专用：`CFG2×SP4`** | `--cfg_size=2 --sp_size=4 --vae_size=8 --text_encoder_tp_size=1 --enable_graph=true` | *(兼容但仅用半数算力)* | *(兼容但仅用半数算力)* | **`836 ms`** *(最优)* | **`2,522 ms`** *(最优)* | `11.90s` (`CFG=3`) | **业务固定只跑 `CFG > 1.0`，且主攻 `512 / 1024`** |
+
+---
+
+### 4.3 生产级一键部署（8 卡 BF16「全能通吃」`TP1×SP8`，官方 BF16 对齐）
+
+#### 1) 启动容器（宿主机执行，务必保留 `--ipc=host --shm-size=64g --network=host`）
+```bash
+docker run -d --name qwen21_8g_sp8 \
+  --runtime=mthreads --privileged --network=host --ipc=host --shm-size=64g \
+  -v /你的宿主机模型目录:/mnt/models \
+  -v /var/log/qwen21:/var/log/qwen21 \
+  registry.mthreads.com/presale/devtech/xllm:musa-4310-dev-1208 \
+  sleep infinity
+docker exec -it qwen21_8g_sp8 bash
+```
+
+#### 2) 拉取最新分支并编译（容器内执行）
+```bash
+cd /workspace/xllm-mt-main
+git remote add keen https://github.com/fay85/xllm-musa.git 2>/dev/null || true
+git fetch keen perf/qwen-image21-musa-wave8-bf16
+git checkout -B perf/qwen-image21-musa-wave8-bf16 keen/perf/qwen-image21-musa-wave8-bf16
+JOBS=$(nproc) bash /workspace/build_xllm_1208.sh
+# 产出：/workspace/xllm-mt-main/build/musa4310/xllm/xllm
+```
+
+#### 3) 生产启停管理脚本（`/usr/local/bin/qwen21_sp8_ctl.sh`，支持 `start | stop | restart`）
+```bash
+cat <<'EOF' > /usr/local/bin/qwen21_sp8_ctl.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN="${BIN:-/workspace/xllm-mt-main/build/musa4310/xllm/xllm}"
+MODEL="${MODEL:-/mnt/models/Qwen-Image-2.1}"
+PORT="${PORT:-29100}"
+LOG_DIR="${LOG_DIR:-/var/log/qwen21}"
+PID_FILE="$LOG_DIR/qwen21_sp8.pids"
+# 默认官方 BF16 对齐（TE_TP=1）；若切至高精度低显存版，可设：
+# TE_TP=8 XLLM_DIT_TE_FP32=auto XLLM_DIT_FP32_LATENTS=1
+TE_TP="${TE_TP:-1}"
+
+start_svc() {
+  mkdir -p "$LOG_DIR"
+  [[ -f "$PID_FILE" ]] && { echo "PID file exists ($PID_FILE). Run stop first."; exit 1; }
+  source /workspace/musa4310_1202/activate.sh
+  export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
+  ulimit -c 0
+
+  : > "$PID_FILE"
+  for r in 0 1 2 3 4 5 6 7; do
+    HOST=$([ "$r" -eq 0 ] && echo "0.0.0.0" || echo "127.0.0.1")
+    RPORT=$([ "$r" -eq 0 ] && echo "$PORT" || echo $((PORT + 50 + r)))
+    "$BIN" --model="$MODEL" --model_id=qwen-image21 --backend=dit \
+      --host="$HOST" --port="$RPORT" --master_node_addr="127.0.0.1:$((PORT + 100))" \
+      --nnodes=8 --node_rank="$r" --tp_size=1 --sp_size=8 --cfg_size=1 \
+      --vae_size=8 --text_encoder_tp_size="$TE_TP" --dit_enable_text_encoder=true \
+      --dit_vae_dtype=bfloat16 --dit_vae_image_size=4194304 --dit_cache_policy=None \
+      --max_body_size=268435456 --enable_graph=false --enable_graph_vmm_pool=false \
+      --enable_schedule_overlap=false --max_requests_per_batch=1 \
+      --enable_online_profile=false --logtostderr=true \
+      > "$LOG_DIR/r${r}.log" 2>&1 &
+    echo $! >> "$PID_FILE"
+  done
+
+  for _ in $(seq 1 180); do
+    if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
+      echo "[OK] Ready on 0.0.0.0:${PORT}"
+      grep -m1 "QwenImage21 loaded:" "$LOG_DIR/r0.log" || true
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[ERR] Startup timed out; check $LOG_DIR/r0.log"; exit 1
+}
+
+stop_svc() {
+  if [[ -f "$PID_FILE" ]]; then
+    while read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < "$PID_FILE"
+    sleep 2
+    while read -r pid; do kill -KILL "$pid" 2>/dev/null || true; done < "$PID_FILE"
+    rm -f "$PID_FILE"
+    echo "[OK] Stopped."
+  fi
+}
+
+case "${1:-}" in
+  start) start_svc ;;
+  stop) stop_svc ;;
+  restart) stop_svc; start_svc ;;
+  *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+EOF
+chmod +x /usr/local/bin/qwen21_sp8_ctl.sh
+
+# 默认启动（官方 BF16 对齐）：
+/usr/local/bin/qwen21_sp8_ctl.sh start
+
+# 若切换至 8 卡高精度低显存版（28.5 GiB / 1024 41.57 dB），只需：
+# TE_TP=8 XLLM_DIT_TE_FP32=auto XLLM_DIT_FP32_LATENTS=1 /usr/local/bin/qwen21_sp8_ctl.sh restart
+```
+
+#### 4) 上线前预热与同端口 `CFG=1.0` / `CFG=3.0` 调用示例
+```bash
+# 上线前对常用分辨率各预热 1 次（首次编译/缓存约 12-15s，之后稳定在目标延迟）
+for sz in "512*512" "1024*1024" "2048*2048"; do
+  curl -sf http://127.0.0.1:29100/v1/image/generation \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"qwen-image21\",\"input\":{\"prompt\":\"warmup\"},\"parameters\":{\"size\":\"${sz}\",\"num_inference_steps\":40,\"true_cfg_scale\":1.0,\"seed\":\"42\",\"output_type\":\"base64\"}}" \
+    >/dev/null && echo "[WARMUP OK] ${sz}"
+done
+
+# 正式生图：CFG=1.0（不传 negative_prompt）与 CFG=3.0（补 negative_prompt + true_cfg_scale=3.0）共用同一端口 29100
+curl -s http://127.0.0.1:29100/v1/image/generation -H "Content-Type: application/json" \
+  -d '{"model":"qwen-image21","input":{"prompt":"A neon shop sign that reads \"QWEN IMAGE 2.1\", rainy night, reflections on wet pavement"},"parameters":{"size":"1024*1024","num_inference_steps":40,"true_cfg_scale":1.0,"seed":"42","output_type":"base64"}}' \
+  | python3 -c 'import sys,json,base64; open("out_cfg1.png","wb").write(base64.b64decode(json.load(sys.stdin)["output"]["results"][0]["image"]))'
+```
+
+---
+
+### 4.4 跨机型性能对齐：30-Core 液冷 (`X10000`) vs 28-Core 风冷 (`MTT S5000`) 实测与温控调优
+
+在相同镜像（`musa-4310-dev-1208`）与相同 Wave 8 二进制下，对 **30-Core 液冷（`sj5`, 60 MP, 驱动 `5.1.0`）** 与两台 **28-Core 风冷（`dev3`, 56 MP, 驱动 `3.3.10 / MTBios 4.3.46`；`10.20.36.77`, 56 MP, 驱动 `3.3.8 / MTBios 4.3.36`）** 实测 `1024×1024 BF16 40 步无损`（两台 28-core 输出 6/6 PNG SHA-256 逐字节一致）：
+
+| 场景 (`1024×1024 BF16 40步`) | **`sj5` 30c 液冷** (`60 MP`, `5.1.0`) | **`dev3` 28c 风冷** (`56 MP`, `3.3.10 / 4.3.46`) | **`36.77` 28c 风冷** (`56 MP`, `3.3.8 / 4.3.36`) | 28c 风冷 vs 30c 液冷 |
+|---|---:|---:|---:|---|
+| **8G `SP8` `CFG=1.0` (`te_tp=1`)** | **`1,357.8 ms`** | `1,459.4 ms` (`86°C`) | `1,462.3 ms` (`84°C`) | `+7.5% ~ +7.7%`（贴近 `60/56=+7.14%` 核数比） |
+| **8G `SP8` `CFG=1.0` (`te_tp=8` FP32)** | **`1,392.9 ms`** | `1,499.5 ms` (`87°C`) | `1,502.4 ms` (`83°C`) | `+7.7% ~ +7.9%` |
+| **8G `CFG2×SP4` `CFG=3.0` (`te_tp=1`)** | **`2,522.1 ms`** | `2,621.1 ms` (`84°C`) | `2,644.1 ms` (`min 2,615.8`, `88°C`) | **`+3.9% ~ +4.8%`**（风冷 HBM `1,410 vs 1,318 GB/s` 抵消部分核数差） |
+| **8G `CFG2×SP4` `CFG=3.0` (`te_tp=4` FP32)** | **`2,608.4 ms`** | `2,674.7 ms` (`86°C`) | `2,659.4 ms` (`89°C`) | **`+2.0% ~ +2.5%`** |
+| **1G Eager `CFG=1.0`（冷态不降频 `1747MHz`）** | **`7,729.0 ms`** (`70°C / 1720MHz`) | — | **`8,242.0 ms`** (`908W / 1747MHz`, `ts+0`) | **`+6.6%`**（证明驱动 `3.3.8` 本身无性能损失！） |
+| **1G Eager `CFG=1.0`（持续满载热饱和）** | **`7,735.7 ms`** (`70°C / 939W`) | `8,667.8 ms` (`91–92°C / 900W / 1643MHz`) | `8,679–8,871 ms` (`89–90°C / 800–825W / 1605–1641MHz`) | `+12.1% ~ +14.7%`（核数 `+6.6%` + 热降频 `+5.7% ~ +8.1%`） |
+| **1G Eager `CFG=3.0`（持续满载）** | **`15,526.6 ms`** | `17,253.1 ms` | `17,523.3 ms` | `+11.1% ~ +12.9%` |
+
+> **风冷 28-Core 部署调优要点**：
+> 1. **驱动 `3.3.8` 本身不拖慢推理**：未降频时 `36.77`（`3.3.8`）单卡实测 `8,242 ms`（仅慢 `+6.6%`），8 卡与 `dev3`（`3.3.10`）相差 `< 0.9%`。
+> 2. **单卡持续压测慢 ~5–8% 来自风冷结温/功耗撞墙**：`36.77` 旧版 `MTBios 4.3.36` 在 `89°C` 频繁触发 Thermal Slowdown（60 秒 61 次，功耗砍至 `800–825W`），建议拉高机箱 BMC 风扇策略并升级至 **`MTBios 4.3.46+`**（`dev3` 可稳吃 `900W` 不漂移），可为单卡直接找回 `~200–630 ms`。
+> 3. **单卡切勿开启 `--enable_graph=true`**：Kineto 显示 1G `1024` Eager 利用率已达 **`99.6%`**（Host 空隙仅 `35 ms`），开 Graph 在 `3.3.8` 和 `5.1.0` 上均会反向变慢 `+224 ~ +285 ms`。
+
+---
+
+## 5. 全场景一键复现命令手册
+
+### 5.0 编译构建（容器内，MUSA 4.3.10 + MP31 + MATE/MUTLASS）
 
 ```bash
 # 1. 拉取 Wave 8 统一优化分支
 git clone -b perf/qwen-image21-musa-wave8-bf16 git@github.com:fay85/xllm-musa.git /workspace/xllm-mt-main
 cd /workspace/xllm-mt-main
 
-# 2. 加载 MUSA + TorchMusa + MATE 工具链环境（按机器路径调整）
-source /workspace/kineto-4310-2.9.0/activate.sh
-
-# 3. 增量/全量编译 xllm（CMake 自动探测 MATE/MUTLASS 并启用 XLLM_HAS_MUTLASS=1）
-#    首次编译可执行 ./_build_cuda_graph_musa.sh，已有 build/musa4310 目录可直接 ninja 编译：
-cmake --build build/musa4310 --target xllm -j $(nproc)
+# 2. 使用镜像内置脚本一键编译（自动加载 /workspace/musa4310_1202/activate.sh 并启用 XLLM_HAS_MUTLASS=1）
+JOBS=$(nproc) bash /workspace/build_xllm_1208.sh
 ls -lh build/musa4310/xllm/xllm
 ```
 
@@ -310,10 +473,10 @@ EOF
 
 ### 场景 1：1-GPU BF16（`CFG=1.0` & `CFG=3.0`，Eager 最优）
 
-- 预期热耗时（Wave 8）：`CFG=1.0` **`1,968 / 7,736 / 41,586 ms`**（`1024` vs CPU **`39.31 dB / 0.9940`**）；`CFG=3.0` **`3,746 / 15,527 / 83,099 ms`**
+- 预期热耗时（Wave 8 默认官方 BF16 对齐）：`CFG=1.0` **`1,962 / 7,736 / 41,554 ms`**（`1024` vs CPU **`35.78 dB / 0.9862`**；开启 `XLLM_DIT_TE_FP32_RESIDUAL=1 XLLM_DIT_FP32_LATENTS=1` 可进一步提至 **`39.31 dB / 0.9940`**）；`CFG=3.0` **`3,745 / 15,524 / 83,114 ms`**（`1024` vs CPU **`28.51 dB / 0.9813`**）
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_BF16=/mnt/nfs_shared/models/Qwen-Image-2.1
 export MUSA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -340,7 +503,7 @@ python3 /tmp/req_qwen_image21.py 29160 1024 3.0 /tmp/1g_bf16_1024_cfg3.png
 - 若主跑 `2048` 或希望显存压至 `<=51.5 GiB`，将 `--enable_graph=true` 改为 **`--enable_graph=false`**（`2048` 更省 `18–26 GiB` 且更快：`30,982 / 60,569 ms`）。
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_FP8=/workspace/qwen-image21-1207/fp8-qualified
 export MUSA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -430,7 +593,7 @@ done
 - 预期热耗时：`512` **`448.4 ms`** | `1024` **`987.5 ms`**（srv `981.5 ms`，`763.3×` vs CPU） | `2048` **`4,588.7 ms`**（vs 1G BF16 **`27.25 dB / 0.9739`**，显存 `40.7 GiB`）
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_FP8=/workspace/qwen-image21-1207/fp8-qualified
 export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -462,7 +625,7 @@ done
 - **`CFG1×SP8`（2048 最优）**：直接向场景 5 端口 `29200` 发送 `cfg=3.0` 请求，`2048` **`9,079.2 ms`**（`40.7 GiB`）。
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_FP8=/workspace/qwen-image21-1207/fp8-qualified
 export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -493,7 +656,7 @@ python3 /tmp/req_qwen_image21.py 29200 2048 3.0 /tmp/8g_fp8_sp8_2048_cfg3.png
 - 同一套服务同时支持 `1024`（`12F+10R`，`30.38 dB`）与 `2048` 严格 `<1.0s`（`5F+12R`，`18.04 dB`）；若追求 `2048` 博物馆级画质（`1.11s`, `19.39 dB`），将 `2048` anchors/refresh 替换为 `2048:0,1,2,3,9,25` 与 `2048:5,6,12,15,18,21,29,33,36,38`。
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_BF16=/mnt/nfs_shared/models/Qwen-Image-2.1
 export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -572,9 +735,9 @@ PY
 
 ---
 
-## 5. 可视化展示页与延伸参考
+## 6. 可视化展示页与延伸参考
 
-- **官方 Case CPU vs GPU BF16 (Wave 8) vs GPU FP8 可视化对比页**：`http://10.20.34.28:8888/qwen-image-2.1/wave7_official_cpu_bf16_fp8_showcase.html`（已同步升级至 Wave 8 实测与出图，亦提供独立归档 `wave8_bf16_prec_perf_showcase.html`）
+- **官方 Case CPU vs GPU BF16 (Wave 8 官方对齐) vs GPU FP8 可视化对比页**：`http://10.20.34.28:8888/qwen-image-2.1/wave7_official_cpu_bf16_fp8_showcase.html`（已同步更新至官方 BF16 对齐实测与出图，亦提供独立入口 `wave8_bf16_prec_perf_showcase.html`）
 - **相关历史波次报告**：
   - Wave 4（8-GPU NHWC+IPC VAE & Track C1 亚秒级）：`http://10.20.34.28:8888/qwen-image-2.1/wave4_8gpu_gallery.html`
   - Wave 5（DiT TP8 vs 混合 TP×SP vs SP8 深度评测）：`http://10.20.34.28:8888/qwen-image-2.1/wave5_tp_vs_sp_report.html`
