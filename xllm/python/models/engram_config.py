@@ -20,27 +20,27 @@ the config dict), so this module is the single place that decodes and validates
 it. Parsing is deliberately strict: a malformed value raises instead of being
 coerced, so a typo cannot silently disable a requested switch.
 
-The two switches are ``cpu_offload`` (keep the int8 table in host memory -- the
-offload switch) and ``dp_shared_memory`` (share the host table across the DP
-group). ``dp_shared_memory`` is only meaningful together with ``cpu_offload``,
-so requesting it without ``cpu_offload`` is rejected at parse time.
+``cpu_offload`` keeps the int8 table in host memory and ``dp_shared_memory``
+shares the host table across the DP group. Fusion is configured independently:
+``{"fusion_backend":"torch"}`` selects the original Torch path for Gate, Hash
+and Lookback. The default ``"auto"`` enables fusion on eligible A3 devices.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 # The only keys the engram config accepts, in the order they are named in
 # error messages. Anything else is a hard error so a typo in
 # ``--engram-config`` fails loudly instead of being ignored.
-_ALLOWED_KEYS = ("cpu_offload", "dp_shared_memory")
+_ALLOWED_KEYS = ("cpu_offload", "dp_shared_memory", "fusion_backend")
 
 
 @dataclass(frozen=True)
 class EngramConfig:
-    """Immutable engram host-offload switches parsed from ``--engram-config``.
+    """Immutable Engram configuration parsed from ``--engram-config``.
 
     ``cpu_offload`` selects the host-resident table; ``dp_shared_memory``
     requests the DP-shared host table and is only legal together with
@@ -49,15 +49,16 @@ class EngramConfig:
 
     cpu_offload: bool = False
     dp_shared_memory: bool = False
+    fusion_backend: Literal["auto", "torch"] = "auto"
 
     @classmethod
     def from_value(cls, value: Any) -> EngramConfig:
         """Build from ``None`` / bool / dict / JSON string.
 
-        ``None`` disables both switches. A native ``bool`` (or a JSON string
+        ``None`` uses the defaults. A native ``bool`` (or a JSON string
         decoding to one) sets ``cpu_offload`` only. A ``dict`` -- or a JSON
-        string decoding to one -- is read key-by-key; field values must be real
-        booleans (``"true"``/``0``/``1`` are rejected).
+        string decoding to one -- validates the offload flags as booleans
+        and the fusion backend as one of the supported names.
         """
         if value is None:
             return cls()
@@ -106,7 +107,10 @@ class EngramConfig:
         dp_shared_memory = cls._bool_field(obj, "dp_shared_memory")
         if dp_shared_memory and not cpu_offload:
             raise ValueError("engram_config.dp_shared_memory=true requires engram_config.cpu_offload=true")
-        return cls(cpu_offload=cpu_offload, dp_shared_memory=dp_shared_memory)
+        fusion_backend = obj.get("fusion_backend", "auto")
+        if fusion_backend not in ("auto", "torch"):
+            raise ValueError("engram_config.fusion_backend must be 'auto' or 'torch'")
+        return cls(cpu_offload=cpu_offload, dp_shared_memory=dp_shared_memory, fusion_backend=fusion_backend)
 
     @staticmethod
     def _bool_field(obj: dict[str, Any], key: str) -> bool:

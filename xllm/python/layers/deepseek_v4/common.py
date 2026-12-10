@@ -12,14 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Backend-neutral contracts for DeepSeek-V4 MXFP8 layers."""
+"""Shared contracts and device checks for DeepSeek-V4 layers."""
 
 from __future__ import annotations
 
-from typing import Protocol
+from functools import cache
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    import torch
 
 # Lower bound for the magnitude before the signed square root.
 ENGRAM_GATE_CLAMP = 1e-6
+
+
+@cache
+def is_ascend_a3(device: torch.device) -> bool:
+    """Check the device name used by the Ascend A3 Engram kernels."""
+    if device.type != "npu":
+        return False
+
+    import torch
+
+    return torch.npu.get_device_name(device).startswith("Ascend910_93")
 
 
 class DeepseekV4LayerConfig(Protocol):

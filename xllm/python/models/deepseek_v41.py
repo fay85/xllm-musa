@@ -122,6 +122,7 @@ from xllm.python.models.deepseek_v41_engram import (
     EngramEmbedding,
     EngramHashState,
     EngramLayout,
+    a3_engram_fusion_available,
     engram_offload_warning_fields,
     image_sentinel_mask,
     load_quarot_gate_unrotate,
@@ -411,9 +412,9 @@ class DeepseekV41Config(DeepseekV4Config):
     # -- Vision (Phase 4); image_token_id also drives gate.bias_vl --
     # -1 = no image tokens (text-only), matching the C++ loader default.
     image_token_id: int = -1
-    # -- Engram host-offload switches (from --engram-config) --
+    # -- Engram host offload and fusion (from --engram-config) --
     # Parsed strictly from the raw ``engram_config`` JSON string by
-    # EngramConfig.from_value; {} (the C++ default) disables both switches.
+    # EngramConfig.from_value.
     engram_config: EngramConfig = field(default_factory=EngramConfig)
     # -- Parallel / weight-format contract --
     # Passed in by the C++ executor (py_causal_lm.cpp). Engram currently
@@ -3041,6 +3042,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         engram_offload: bool = False,
         engram_dp_shared_memory: bool = False,
         engram_dp_group: Any | None = None,
+        *,
+        use_a3_engram_fusion: bool | None = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -3067,6 +3070,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 offload=engram_offload,
                 dp_shared_memory=engram_dp_shared_memory,
                 dp_group=engram_dp_group,
+                allow_fused_gate=cfg.engram_config.fusion_backend == "auto",
+                use_a3_fusion=use_a3_engram_fusion,
             )
         # Dense vs MoE by first_k_dense_replace / moe_layer_freq.
         is_dense = (layer_id < cfg.first_k_dense_replace) or (
@@ -3334,6 +3339,7 @@ class DeepseekV41Model(nn.Module):
         # Engram layout (None when the checkpoint has no engram layers).
         self.engram_layout: EngramLayout | None = None
         self.engram_hash: EngramHashState | None = None
+        use_a3_engram_fusion = False
         if cfg.engram_layer_ids:
             if cfg.engram_pad_token_id < 0:
                 raise ValueError(
@@ -3350,11 +3356,13 @@ class DeepseekV41Model(nn.Module):
                 cfg.engram_compressed_vocab_size,
                 cfg.engram_pad_token_id,
             )
+            use_a3_engram_fusion = cfg.engram_config.fusion_backend == "auto" and a3_engram_fusion_available(device)
             # The sidecar-derived buffers (token_map / primes / offsets /
             # multipliers) load on CPU; move them onto the model device.
             self.engram_hash = EngramHashState.from_config(
                 self.engram_layout,
                 {**(config or {}), "vocab_size": cfg.vocab_size},
+                use_a3_fusion=use_a3_engram_fusion,
             ).to(device)
         # Engram runtime format per checkpoint family: the ascend (W8A8)
         # export stores the tables as symmetric int8 + fp32 group scales and
@@ -3413,6 +3421,13 @@ class DeepseekV41Model(nn.Module):
         self.engram_gate_unrotate = None
         if cfg.engram_layer_ids and quant_mode == V41_QUANT_ASCEND:
             self.engram_gate_unrotate = load_quarot_gate_unrotate(str((config or {}).get("model_path") or ""), device)
+        if self.engram_layout is not None:
+            hash_backend = "triton" if use_a3_engram_fusion else "torch"
+            gate_backend = "triton" if use_a3_engram_fusion and self.engram_gate_unrotate is not None else "torch"
+            logger.info(
+                f"Engram fusion on {device} (fusion_backend={cfg.engram_config.fusion_backend}): "
+                f"hash/lookback={hash_backend}, automatic gate={gate_backend}"
+            )
         tp = cfg.tp_size
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
@@ -3432,6 +3447,7 @@ class DeepseekV41Model(nn.Module):
                     engram_offload=self.engram_offload_active,
                     engram_dp_shared_memory=self.dp_shared_memory,
                     engram_dp_group=self.engram_dp_group,
+                    use_a3_engram_fusion=use_a3_engram_fusion,
                 )
                 for i in range(cfg.n_layers)
             ]

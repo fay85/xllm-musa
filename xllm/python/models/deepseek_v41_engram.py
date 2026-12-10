@@ -43,24 +43,26 @@ rewrite the same slots, so lookbacks read back exactly what the owning
 request wrote. The runner may pass ``lookback_token_ids`` (ids just before
 each request's chunk start), which take precedence over the slot cache.
 
-Everything is plain torch with static shapes and no host synchronization,
-so the whole module is ACL-graph safe.
+The torch and A3 Triton paths support eager execution and ACL Graph.
+On rotated A3 models the separate FP32 inverse rotation feeds the fused gate.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import unicodedata
 import weakref
+from functools import cache
 from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn as nn
 
 from xllm.python.attention.dsa_metadata import last_ring_writes
-from xllm.python.layers.deepseek_v4.common import ENGRAM_GATE_CLAMP
+from xllm.python.layers.deepseek_v4.common import ENGRAM_GATE_CLAMP, is_ascend_a3
 from xllm.python.model_executor.forward_context import in_acl_graph
 from xllm.python.models.engram_shared_memory import SharedHostEngramStorage
 
@@ -74,6 +76,12 @@ ENGRAM_IMAGE_PAD_ID = 129265
 _WHITESPACE_RE = re.compile(r"[ \t\r\n]+")
 # Private-use char so a token that is exactly one space survives Strip().
 _SENTINEL = "\ue000"
+
+
+@cache
+def a3_engram_fusion_available(device: torch.device) -> bool:
+    """Check whether to attempt the A3 Triton path for a device."""
+    return is_ascend_a3(device) and importlib.util.find_spec("triton") is not None
 
 
 def image_sentinel_mask(input_ids: torch.Tensor) -> torch.Tensor:
@@ -397,6 +405,8 @@ class EngramHashState(nn.Module):
         layout: EngramLayout,
         token_map: torch.Tensor,
         multipliers: torch.Tensor,
+        *,
+        use_a3_fusion: bool | None = None,
     ) -> None:
         super().__init__()
         self.layout = layout
@@ -409,12 +419,14 @@ class EngramHashState(nn.Module):
             persistent=False,
         )
         self.register_buffer("offsets", layout.offsets.to(torch.int64), persistent=False)
-        self.register_buffer("multipliers", multipliers.to(torch.int64), persistent=False)
+        # The fused hash kernel indexes the multipliers in row-major order.
+        self.register_buffer("multipliers", multipliers.to(torch.int64).contiguous(), persistent=False)
+        self._use_a3_fusion = use_a3_fusion
         self._cache: torch.Tensor | None = None
         self._kv_cache_ref: weakref.ReferenceType[torch.Tensor] | None = None
 
     @classmethod
-    def from_config(cls, layout: EngramLayout, config: dict) -> EngramHashState:
+    def from_config(cls, layout: EngramLayout, config: dict, *, use_a3_fusion: bool | None = None) -> EngramHashState:
         """Build from the model config dict, resolving the token map source.
 
         Order: explicit ``engram_token_map`` injection (tests) -> the
@@ -453,7 +465,7 @@ class EngramHashState(nn.Module):
                 f"{layout.compressed_vocab_size}; every hash multiplier derives from "
                 "it, so the engram tables would be silently rehashed"
             )
-        return cls(layout, token_map, multipliers)
+        return cls(layout, token_map, multipliers, use_a3_fusion=use_a3_fusion)
 
     def ensure_cache(self, swa_cache: torch.Tensor, block_size: int) -> bool:
         """Lazily size the slot cache from the bound SWA KV cache.
@@ -534,29 +546,31 @@ class EngramHashState(nn.Module):
         n_heads = self.layout.n_heads
         max_ngram = self.layout.max_ngram_size
         device = input_ids.device
-        output = torch.zeros(num_tokens, num_layers, self.layout.n_hash_cols, dtype=torch.int32, device=device)
-        if num_tokens == 0:
-            return output
-        pos = positions.reshape(-1).to(torch.int64)
+        if num_tokens == 0 or num_layers == 0 or n_heads == 0:
+            return torch.empty((num_tokens, num_layers, self.layout.n_hash_cols), dtype=torch.int32, device=device)
         ids = input_ids.reshape(-1).to(torch.int64)
-        req = self._sequence_index(pos, query_start_loc)
-        chunk_start = pos[query_start_loc.to(torch.int64)[req].clamp(0, num_tokens - 1)]
-        history_is_current = None
-        if lookback_positions is not None:
-            if (
-                lookback_token_ids is None
-                or lookback_positions.ndim != 1
-                or lookback_positions.numel() != lookback_token_ids.shape[0]
-            ):
-                raise ValueError("Engram lookback positions must contain one position per history row")
-            # Explicit history belongs to the scheduler's original chunk start.
-            # Overlapped speculative decode can advance or rewind that start;
-            # resolve shifted rows through the position-addressed slot cache.
-            history_req = req.clamp(0, lookback_positions.numel() - 1)
-            history_positions = lookback_positions[history_req]
-            # -1 marks absent history during graph warmup or padding.
-            history_is_current = (history_positions < 0) | (chunk_start == history_positions)
+        pos = positions.reshape(-1).to(torch.int64)
+        q_cu = query_start_loc.reshape(-1).to(torch.int64)
+        if lookback_positions is not None and (
+            lookback_token_ids is None
+            or lookback_positions.ndim != 1
+            or lookback_positions.numel() != lookback_token_ids.shape[0]
+        ):
+            raise ValueError("Engram lookback positions must contain one position per history row")
 
+        use_triton = (
+            device.type == "npu"
+            and q_cu.numel() >= 2
+            and (a3_engram_fusion_available(device) if self._use_a3_fusion is None else self._use_a3_fusion)
+        )
+        if use_triton:
+            from xllm.python.kernels_npu.triton.engram_hash import engram_hash_ids, engram_request_indices
+            from xllm.python.kernels_npu.triton.engram_lookback import gather_engram_lookbacks
+
+            q_cu = q_cu.contiguous()
+            req = engram_request_indices(q_cu, num_tokens)
+        else:
+            req = self._sequence_index(pos, q_cu)
         comp = self.token_map[ids.clamp(0, self.token_map.numel() - 1)]
         comp = torch.where(dead_mask.reshape(-1), ENGRAM_DEAD_ID, comp).to(torch.int64)
         # Expanded verify presents each candidate as a one-token sequence, so
@@ -566,7 +580,6 @@ class EngramHashState(nn.Module):
         # (length + lookback depth <= ring); the rest publish after the loop.
         early_slots = None
         if slot_mapping is not None and self._cache is not None:
-            q_cu = query_start_loc.to(torch.int64).reshape(-1)
             q_lens = q_cu[1:] - q_cu[:-1]
             fits_ring = q_lens[req] + self.lookback_depth <= swa_block_size
             slots = slot_mapping.reshape(-1).to(torch.int64)
@@ -577,34 +590,27 @@ class EngramHashState(nn.Module):
                 deduplicate=not in_acl_graph(),
             )
 
-        rows = torch.arange(num_tokens, device=device)
-        rolling = torch.zeros(num_tokens, num_layers, dtype=torch.int64, device=device)
-        blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
-        cache = self._cache
-        for shift in range(max_ngram):
-            lookback = pos - shift
-            in_batch = lookback >= chunk_start
-            source = self._chunk_source(comp, rows, shift, in_batch, num_tokens)
-            # ``known`` marks positions whose explicit history resolved to a
-            # real token id; the slot cache must not overwrite them. None means
-            # no explicit history was passed, so the cache stays the only
-            # history source (unchanged behavior).
-            known = None
-            if lookback_token_ids is not None:
-                source, known = self._lookback_source(
-                    source, comp, req, lookback, in_batch, chunk_start, lookback_token_ids, history_is_current
-                )
-            if cache is not None and block_table is not None:
-                source = self._cache_source(source, req, lookback, in_batch, known, block_table, swa_block_size)
-            blocked = blocked | (lookback < 0) | (source == ENGRAM_DEAD_ID)
-            value = torch.where(blocked, self.pad_id, source)
-            rolling ^= value.unsqueeze(1) * self.multipliers[:, shift].unsqueeze(0)
-            if shift > 0:
-                lo = (shift - 1) * n_heads
-                prime = self.primes[:, shift - 1, :]  # [L, n_heads]
-                offset = self.offsets[:, lo : lo + n_heads]  # [L, n_heads]
-                hashed = rolling.unsqueeze(-1) % prime.unsqueeze(0) + offset.unsqueeze(0)
-                output[:, :, lo : lo + n_heads] = hashed.to(torch.int32)
+        if use_triton:
+            lookbacks = gather_engram_lookbacks(
+                comp,
+                pos.contiguous(),
+                req,
+                q_cu,
+                self.token_map,
+                lookback_token_ids,
+                lookback_positions,
+                block_table,
+                self._cache,
+                swa_block_size,
+                max_ngram,
+                ENGRAM_IMAGE_SENTINEL_BASE_ID,
+                ENGRAM_IMAGE_PAD_ID,
+            )
+            output = engram_hash_ids(lookbacks, self.multipliers, self.primes, self.offsets, self.pad_id)
+        else:
+            output = self._torch_hash_ids(
+                comp, pos, req, q_cu, lookback_token_ids, lookback_positions, block_table, swa_block_size
+            )
         # The first n-grams in a chunk may still read the previous ring tail.
         # Publish the chunks that do not fit the ring only after those
         # lookbacks have been consumed; the others were published up front so
@@ -615,7 +621,6 @@ class EngramHashState(nn.Module):
         chunk_len_bound = num_tokens if max_chunk_len is None else max_chunk_len
         all_chunks_fit_ring = chunk_len_bound + self.lookback_depth <= swa_block_size
         if early_slots is not None and not all_chunks_fit_ring:
-            slots = slot_mapping.reshape(-1).to(torch.int64)
             late_slots = torch.where(early_slots >= 0, torch.full_like(slots, -1), slots)
             self._write_hash_cache(
                 comp,
@@ -626,6 +631,54 @@ class EngramHashState(nn.Module):
                 # slots: active writes must be distinct; padded rows use -1.
                 deduplicate=not in_acl_graph(),
             )
+        return output
+
+    def _torch_hash_ids(
+        self,
+        comp: torch.Tensor,
+        pos: torch.Tensor,
+        req: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        lookback_token_ids: torch.Tensor | None,
+        lookback_positions: torch.Tensor | None,
+        block_table: torch.Tensor | None,
+        swa_block_size: int,
+    ) -> torch.Tensor:
+        num_tokens = pos.numel()
+        num_layers = len(self.layout.layer_ids)
+        n_heads = self.layout.n_heads
+        device = pos.device
+        output = torch.empty((num_tokens, num_layers, self.layout.n_hash_cols), dtype=torch.int32, device=device)
+        chunk_start = pos[query_start_loc[req].clamp(0, num_tokens - 1)]
+        history_is_current = None
+        if lookback_positions is not None:
+            # Speculative decode can move the scheduler's original chunk start.
+            history_positions = lookback_positions[req.clamp(0, lookback_positions.numel() - 1)]
+            history_is_current = (history_positions < 0) | (chunk_start == history_positions)
+
+        rows = torch.arange(num_tokens, device=device)
+        rolling = torch.zeros(num_tokens, num_layers, dtype=torch.int64, device=device)
+        blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
+        for shift in range(self.layout.max_ngram_size):
+            lookback = pos - shift
+            in_batch = lookback >= chunk_start
+            source = self._chunk_source(comp, rows, shift, in_batch, num_tokens)
+            known = None
+            if lookback_token_ids is not None:
+                source, known = self._lookback_source(
+                    source, comp, req, lookback, in_batch, chunk_start, lookback_token_ids, history_is_current
+                )
+            if self._cache is not None and block_table is not None:
+                source = self._cache_source(source, req, lookback, in_batch, known, block_table, swa_block_size)
+            blocked = blocked | (lookback < 0) | (source == ENGRAM_DEAD_ID)
+            value = torch.where(blocked, self.pad_id, source)
+            rolling ^= value.unsqueeze(1) * self.multipliers[:, shift].unsqueeze(0)
+            if shift > 0:
+                lo = (shift - 1) * n_heads
+                prime = self.primes[:, shift - 1, :]
+                offset = self.offsets[:, lo : lo + n_heads]
+                hashed = rolling.unsqueeze(-1) % prime.unsqueeze(0) + offset.unsqueeze(0)
+                output[:, :, lo : lo + n_heads] = hashed.to(torch.int32)
         return output
 
     def _write_hash_cache(
@@ -1736,6 +1789,9 @@ class Engram(nn.Module):
         offload: bool = False,
         dp_shared_memory: bool = False,
         dp_group: Any = None,
+        *,
+        allow_fused_gate: bool = True,
+        use_a3_fusion: bool | None = None,
     ) -> None:
         super().__init__()
         if gate_unrotate is not None:
@@ -1785,6 +1841,12 @@ class Engram(nn.Module):
         # rotated (h_rot) while q/k/wkv-K are in the original basis, so the
         # gate dot uses h_rot @ Q.T. None on unrotated checkpoints.
         self.register_buffer("gate_unrotate", gate_unrotate, persistent=False)
+        self._allow_fused_gate = allow_fused_gate
+        self._has_a3_fused_gate = (
+            allow_fused_gate
+            and gate_unrotate is not None
+            and (a3_engram_fusion_available(device) if use_a3_fusion is None else use_a3_fusion)
+        )
         self._staged_rows: torch.Tensor | None = None
         # Offload: this rank's host-gathered block, staged by the runner outside
         # the graph. The TP all-gather stays in-graph (gather_heads below).
@@ -1945,6 +2007,26 @@ class Engram(nn.Module):
             self._staged_rows = self.embed_tokens.lookup(hash_ids)
         return self._staged_rows[: hash_ids.shape[0]]
 
+    def _use_a3_fused_gate(self, hidden: torch.Tensor, kv: torch.Tensor) -> bool:
+        # Automatic fusion applies to the rotated A3 path in eager and graph.
+        # PCP can request the existing fused gate separately.
+        return (
+            self._has_a3_fused_gate
+            and hidden.dtype in (torch.bfloat16, torch.float16)
+            and kv.dtype == hidden.dtype
+            and hidden.stride(-1) == 1
+            and kv.stride(-1) == 1
+            and hidden.shape[0] > 0
+        )
+
+    def _gate_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
+        # q/k and wkv Key use the original basis. wkv has already folded the
+        # forward rotation into Value, which is added to the rotated residual.
+        if self.gate_unrotate is None:
+            return hidden
+        rotation_width = self.gate_unrotate.shape[0]
+        return (hidden.reshape(-1, rotation_width) @ self.gate_unrotate).reshape_as(hidden)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1963,18 +2045,18 @@ class Engram(nn.Module):
                 the rows were staged by the pre-graph offload pass.
             token_mask: ``[T]``; False shuts the gate so those positions pass
                 through untouched (image spans).
+            use_fused_gate: Request the PCP fused gate when fusion is allowed.
         """
         rows = self.embed(hash_ids, num_tokens=hidden_states.shape[0]).to(self.wkv.weight.dtype)
         kv = self.wkv(rows.flatten(-2))
-        if use_fused_gate and hidden_states.device.type == "npu":
+        if (
+            self._allow_fused_gate
+            and hidden_states.device.type == "npu"
+            and (use_fused_gate or self._use_a3_fused_gate(hidden_states, kv))
+        ):
             from xllm.python.kernels_npu.triton.engram_gate import fused_engram_gate
 
-            gate_hidden = None
-            if self.gate_unrotate is not None:
-                rotation_width = self.gate_unrotate.shape[0]
-                gate_hidden = (hidden_states.float().reshape(-1, rotation_width) @ self.gate_unrotate).reshape_as(
-                    hidden_states
-                )
+            gate_hidden = None if self.gate_unrotate is None else self._gate_hidden(hidden_states.float())
             return fused_engram_gate(
                 hidden_states,
                 kv,
@@ -1989,14 +2071,7 @@ class Engram(nn.Module):
         keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
         value = kv[:, hc_mult * dim :].float()
         hidden = hidden_states.float()
-        # QuaRot: q/k/keys are original-basis, the stream is rotated; the
-        # gate dot must run on the un-rotated stream (h_rot @ Q.T). The value
-        # half of wkv is pre-folded to output the rotated basis, so the
-        # residual update below must NOT rotate the increment again.
-        gate_hidden = hidden
-        if self.gate_unrotate is not None:
-            rotation_width = self.gate_unrotate.shape[0]
-            gate_hidden = (hidden.reshape(-1, rotation_width) @ self.gate_unrotate).reshape_as(hidden)
+        gate_hidden = self._gate_hidden(hidden)
         hidden_rms = torch.rsqrt(gate_hidden.square().mean(-1) + self.eps)
         key_rms = torch.rsqrt(keys.square().mean(-1) + self.eps)
         dot = (gate_hidden * self.q_weight.float() * self.k_weight.float() * keys).sum(-1)

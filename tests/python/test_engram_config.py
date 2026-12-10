@@ -60,6 +60,15 @@ def test_from_value_object_reads_real_booleans() -> None:
     assert EngramConfig.from_value('{"cpu_offload": true, "dp_shared_memory": false}') == EngramConfig(cpu_offload=True)
 
 
+def test_fusion_backend_defaults_to_auto_and_can_select_torch() -> None:
+    assert EngramConfig.from_value("{}").fusion_backend == "auto"
+    assert EngramConfig.from_value('{"cpu_offload":true,"fusion_backend":"torch"}') == EngramConfig(
+        cpu_offload=True, fusion_backend="torch"
+    )
+    with pytest.raises(ValueError, match=r"engram_config\.fusion_backend"):
+        EngramConfig.from_value({"fusion_backend": True})
+
+
 @pytest.mark.parametrize("value", [1, 0, [], [True], "1", "0", 1.0])
 def test_from_value_rejects_non_object_non_bool(value: object) -> None:
     with pytest.raises(ValueError, match="must be a JSON object or boolean"):

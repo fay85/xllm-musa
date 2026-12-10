@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from tests.python._engram_reference import _reference_engram_lookup
-from xllm.python.layers.deepseek_v4.common import ENGRAM_GATE_CLAMP
+from xllm.python.layers.deepseek_v4.common import ENGRAM_GATE_CLAMP, is_ascend_a3
 from xllm.python.models.deepseek_v41 import DeepseekV41Config
 from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
@@ -772,6 +772,124 @@ def test_engram_mixed_batch_deduplicates_ring_writes() -> None:
     assert state._cache[16] == compressed[9]
 
 
+@torch.inference_mode()
+def test_rotated_engram_a3_fused_gate_eager_and_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python.model_executor.forward_context import (
+        AclGraphCaptureContext,
+        AclGraphExecutionState,
+        ForwardContext,
+        forward_context,
+    )
+
+    pytest.importorskip("torch_npu")
+    device = torch.device("npu:0")
+    if not torch.npu.is_available() or not is_ascend_a3(device):
+        pytest.skip("requires an Ascend A3 device")
+    pytest.importorskip("triton")
+    from xllm.python.kernels_npu.triton import engram_gate
+
+    generator = torch.Generator().manual_seed(17)
+    tokens, branches, dim = 7, 4, 5120
+
+    def random(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=generator).to(device=device, dtype=torch.bfloat16)
+
+    rotation = torch.linalg.qr(torch.randn((32, 32), generator=generator)).Q.T.contiguous().to(device)
+
+    def make_layer(allow_fused_gate: bool) -> Engram:
+        return Engram(
+            _tiny_engram_hash_state().layout,
+            0,
+            dim,
+            branches,
+            1e-6,
+            1,
+            0,
+            torch.bfloat16,
+            device,
+            storage=ENGRAM_STORAGE_INT8,
+            gate_unrotate=rotation,
+            allow_fused_gate=allow_fused_gate,
+        )
+
+    layer = make_layer(True)
+    layer.q_weight.copy_(random(branches, dim))
+    layer.k_weight.copy_(random(branches, dim))
+    torch_layer = make_layer(False)
+    torch_layer.q_weight = layer.q_weight
+    torch_layer.k_weight = layer.k_weight
+    torch_layer.wkv = layer.wkv
+    residual = random(tokens * 2, branches, dim)[::2]
+    kv = random(tokens * 2, (branches + 1) * dim)[::2]
+    mask = torch.arange(tokens, device=device) % 3 != 1
+    monkeypatch.setattr(layer, "embed", lambda *args, **kwargs: kv.unsqueeze(1))
+    monkeypatch.setattr(torch_layer, "embed", lambda *args, **kwargs: kv.unsqueeze(1))
+    monkeypatch.setattr(layer.wkv, "forward", lambda rows: rows)
+
+    def reference(token_mask: torch.Tensor | None) -> torch.Tensor:
+        # An explicit Torch selection also overrides the PCP request.
+        return torch_layer(residual, None, token_mask, use_fused_gate=True)
+
+    launches: list[torch.Tensor | None] = []
+    fused_gate = engram_gate.fused_engram_gate
+
+    def record_launch(*args: Any, **kwargs: Any) -> torch.Tensor:
+        launches.append(args[4])
+        return fused_gate(*args, **kwargs)
+
+    monkeypatch.setattr(engram_gate, "fused_engram_gate", record_launch)
+    for phase, metadata, token_mask in (
+        ("prefill", SimpleNamespace(is_prefill=True), mask),
+        ("chunked prefill", SimpleNamespace(is_chunked_prefill=True), None),
+        ("eager decode", SimpleNamespace(is_prefill=False, is_chunked_prefill=False), mask),
+        ("eager mixed batch", SimpleNamespace(is_mixed=True), mask),
+    ):
+        expected = reference(token_mask)
+        with forward_context(ForwardContext(None, device, metadata, [])):
+            actual = layer(residual, None, token_mask)
+        _assert_bf16_within_one_ulp(actual, expected, phase)
+    assert len(launches) == 4 and launches[1] is None
+
+    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+    state = AclGraphExecutionState({})
+    stream = torch.npu.Stream()
+    graph = torch.npu.NPUGraph()
+    torch.npu.synchronize()
+    with torch.npu.stream(stream), forward_context(ForwardContext(None, device, metadata, [], execution_state=state)):
+        layer(residual, None, mask)
+    stream.synchronize()
+    capture = ForwardContext(
+        None, device, metadata, [], execution_state=state, acl_graph=AclGraphCaptureContext(stream, [])
+    )
+    with forward_context(capture), torch.npu.graph(graph, stream=stream):
+        captured = layer(residual, None, mask)
+
+    residual.copy_(random(tokens, branches, dim))
+    kv.copy_(random(tokens, (branches + 1) * dim))
+    mask.logical_not_()
+    expected = reference(mask)
+    eager_fused = fused_gate(
+        residual,
+        kv,
+        layer.q_weight,
+        layer.k_weight,
+        mask,
+        1e-6,
+        gate_hidden=layer._gate_hidden(residual.float()),
+    )
+    torch.npu.synchronize()
+    graph.replay()
+    torch.npu.synchronize()
+    assert len(launches) == 6
+    torch.testing.assert_close(captured, eager_fused, atol=0, rtol=0)
+    # FP32 reduction order can move a nearly cancelled residual by multiple
+    # BF16 ULPs even when the absolute error is below one millionth.
+    torch.testing.assert_close(captured.float(), expected.float(), atol=1e-6, rtol=2.0**-7)
+    torch.testing.assert_close(captured[~mask], residual[~mask], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("device_name", ["cpu", "npu"])
 def test_engram_graph_writes_keep_active_slots_and_repeated_padding(
     device_name: str, monkeypatch: pytest.MonkeyPatch
@@ -948,6 +1066,154 @@ def test_engram_explicit_lookback_beats_slot_cache() -> None:
     dead_lookback = _hash_with_lookback(ENGRAM_IMAGE_SENTINEL_BASE_ID)
     assert torch.equal(dead_lookback[0, 0, 0], (chunk_roll % 67).to(torch.int32))
     assert not torch.equal(dead_lookback[0, 0, 0], (cache_roll % 67).to(torch.int32))
+
+
+def test_engram_a3_fused_hash_matches_torch_for_mixed_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        pytest.skip("NPU is unavailable")
+    device = torch.device("npu:0")
+    if not is_ascend_a3(device):
+        pytest.skip("A3 fused Engram hash requires an Ascend A3 device")
+    pytest.importorskip("triton")
+
+    from xllm.python.kernels_npu.triton import engram_hash
+
+    reference = _tiny_engram_hash_state()
+    actual = _tiny_engram_hash_state().to(device)
+    cpu_swa = torch.zeros((4, 8, 8))
+    npu_swa = cpu_swa.to(device)
+    assert reference.ensure_cache(cpu_swa, 8)
+    assert actual.ensure_cache(npu_swa, 8)
+    ring_positions = torch.arange(999_995, 1_000_012)
+    tokens = torch.arange(3, 26)
+    positions = torch.cat((ring_positions, torch.tensor([9, 10, 15, 16, 0, 1])))
+    bounds = torch.tensor([0, 0, 17, 19, 21, 23])
+    dead = torch.zeros_like(tokens, dtype=torch.bool)
+    dead[16] = True
+    history = torch.tensor([[-1, -1], [-1, -1], [7, ENGRAM_IMAGE_SENTINEL_BASE_ID], [7, -1], [-1, -1]])
+    starts = torch.tensor([-1, -1, 9, 16, -1])
+    table = torch.tensor([[0, 0], [1, 1], [2, 2], [-1, 3], [0, 0]], dtype=torch.int32)
+    slots = torch.cat((8 + ring_positions % 8, torch.tensor([17, 18, 31, -1, 0, 1])))
+    seed_history = torch.tensor([[8 + 999_994 % 8, 15], [8 + 999_993 % 8, 9], [16, 11], [30, 13]])
+    reference.restore_history(seed_history)
+    actual.restore_history(seed_history.to(device))
+
+    hash_calls = []
+    launch_hash = engram_hash.engram_hash_ids
+
+    def record_hash(*args: Any) -> torch.Tensor:
+        hash_calls.append(1)
+        return launch_hash(*args)
+
+    monkeypatch.setattr(engram_hash, "engram_hash_ids", record_hash)
+    args = (tokens, positions, bounds, dead, history, slots, table)
+    expected = reference(*args, 8, max_chunk_len=17, lookback_positions=starts)
+    result = actual(*(arg.to(device) for arg in args), 8, max_chunk_len=17, lookback_positions=starts.to(device))
+    assert len(hash_calls) == 1
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual._cache.cpu(), reference._cache, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_engram_a3_graph_replays_explicit_and_swa_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.model_executor.forward_context import (
+        AclGraphCaptureContext,
+        AclGraphExecutionState,
+        ForwardContext,
+        forward_context,
+    )
+
+    pytest.importorskip("torch_npu")
+    device = torch.device("npu:0")
+    if not torch.npu.is_available() or not is_ascend_a3(device):
+        pytest.skip("requires an Ascend A3 device")
+    pytest.importorskip("triton")
+    from xllm.python.kernels_npu.triton import engram_hash
+
+    layout = EngramLayout(
+        layer_ids=[1, 2],
+        num_embeddings=[512, 512],
+        max_ngram_size=3,
+        n_heads=2,
+        head_dim=32,
+        vocab_size=64,
+        compressed_vocab_size=16,
+        pad_token_id=0,
+    )
+    token_map = torch.tensor(_engram_test_token_map(), dtype=torch.int64)
+    multipliers = torch.tensor([[11, 13, 15], [17, 19, 21]], dtype=torch.int64)
+    strided_multipliers = multipliers.T.contiguous().T
+    assert not strided_multipliers.is_contiguous()
+    torch.save({"token_map": token_map, "multipliers": strided_multipliers}, tmp_path / "engram_hash_state.bin")
+    actual = EngramHashState.from_config(layout, {"model_path": str(tmp_path)}).to(device)
+    reference = EngramHashState(layout, token_map, multipliers, use_a3_fusion=False)
+    torch_state = EngramHashState(layout, token_map, multipliers, use_a3_fusion=False).to(device)
+    cpu_swa = torch.zeros((2, 8, 1))
+    npu_swa = cpu_swa.to(device)
+    assert reference.ensure_cache(cpu_swa, 8)
+    assert actual.ensure_cache(npu_swa, 8)
+    assert torch_state.ensure_cache(npu_swa, 8)
+    history_seed = torch.tensor([[8, 11], [15, 13]])
+    for state in (reference, actual, torch_state):
+        state.restore_history(history_seed)
+
+    args = (
+        torch.tensor([3, 5]),
+        torch.tensor([9, 10]),
+        torch.tensor([0, 2]),
+        torch.tensor([False, False]),
+        torch.tensor([[7, 6]]),
+        torch.tensor([9, 10], dtype=torch.int32),
+        torch.tensor([[1, 1]], dtype=torch.int32),
+    )
+    npu_args = tuple(arg.to(device) for arg in args)
+    starts = torch.tensor([9])
+    npu_starts = starts.to(device)
+    launch_hash = engram_hash.engram_hash_ids
+    launches = []
+
+    def record_hash(*args: Any) -> torch.Tensor:
+        launches.append(1)
+        return launch_hash(*args)
+
+    monkeypatch.setattr(engram_hash, "engram_hash_ids", record_hash)
+    stream = torch.npu.Stream()
+    graph = torch.npu.NPUGraph()
+    warmup = ForwardContext(None, device, None, [], execution_state=AclGraphExecutionState({}))
+    capture = ForwardContext(
+        None,
+        device,
+        None,
+        [],
+        execution_state=warmup.execution_state,
+        acl_graph=AclGraphCaptureContext(stream, []),
+    )
+    stream.wait_stream(torch.npu.current_stream(device))
+    with forward_context(warmup), torch.npu.stream(stream):
+        actual(*npu_args, 8, lookback_positions=npu_starts)
+    stream.synchronize()
+    with forward_context(capture), torch.npu.graph(graph, stream=stream):
+        captured = actual(*npu_args, 8, lookback_positions=npu_starts)
+    assert len(launches) == 2
+
+    expected_replays = []
+    # A matching start uses explicit history. A stale start must read SWA.
+    for history_start in (9, 8):
+        starts.fill_(history_start)
+        npu_starts.copy_(starts)
+        expected = reference(*args, 8, lookback_positions=starts)
+        torch_hashes = torch_state(*npu_args, 8, lookback_positions=npu_starts)
+        torch.npu.synchronize()
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(captured.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(torch_hashes.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(actual._cache.cpu(), reference._cache, atol=0, rtol=0)
+        torch.testing.assert_close(torch_state._cache.cpu(), reference._cache, atol=0, rtol=0)
+        expected_replays.append(expected)
+    explicit_hashes, swa_hashes = expected_replays
+    assert not torch.equal(explicit_hashes[0], swa_hashes[0])
+    assert len(launches) == 2
 
 
 def test_engram_hash_state_builder_roundtrip(tmp_path) -> None:
