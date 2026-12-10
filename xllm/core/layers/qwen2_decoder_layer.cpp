@@ -107,6 +107,10 @@ Qwen2DecoderLayerImpl::apply_norm(
 
   if (!residual.has_value()) {
     // First layer: initialize residual from input
+    if (!use_fp8_fusion && ScopedFp32ResidualGuard::active() &&
+        input.scalar_type() == torch::kBFloat16) {
+      return norm->forward_fp32_init(input);
+    }
     auto new_residual = input;
     auto output = use_fp8_fusion
                       ? std::get<0>(norm->forward_fp8(input, fp8_scale.value()))

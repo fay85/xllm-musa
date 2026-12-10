@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/kernels/musa/dit_adaln_fused.h"
+#include "core/kernels/musa/dit_rope.h"
 #include "core/kernels/musa/dit_vae.h"
 #include "models/dit/pipelines/qwen_image_21_graph.h"
 #endif
@@ -51,6 +52,7 @@ limitations under the License.
 #endif
 #include "core/framework/request/dit_request_state.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "core/layers/common/rms_norm.h"
 #include "core/layers/common/rotary_embedding_util.h"
 #include "core/runtime/dit_forward_params.h"
 #include "core/util/tensor_helper.h"
@@ -859,7 +861,24 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
 #if defined(USE_MUSA)
     std::unique_lock<std::mutex> decode_graph_lock;
     qwen_image_21::DecodeGraph* decode_graph = nullptr;
-    const bool use_branch_graph = use_taylorseer_ || cfg_size_ > 1;
+    const bool sp_ipc_active =
+        sp_size_ > 1 && sp_group_ != nullptr &&
+        sp_group_->sp_ipc_handle() != nullptr &&
+        sp_group_->sp_ipc_handle()->enabled;
+    const auto* cfg_ipc_handle =
+        (cfg_size_ == 2 && cfg_group() != nullptr && cfg_ipc_enabled())
+            ? cfg_group()->sp_ipc_handle()
+            : nullptr;
+    const bool cfg_ipc_active =
+        cfg_ipc_handle != nullptr && cfg_ipc_handle->enabled;
+    const bool use_fp32_latents =
+        fp32_latents_enabled() && !use_taylorseer_ &&
+        options_.dtype() == torch::kBFloat16;
+    const bool use_cfg_full_graph =
+        cfg_size_ == 2 && use_cfg && !use_taylorseer_ && cfg_ipc_active &&
+        (sp_size_ == 1 || sp_ipc_active) && tp_size_ == 1;
+    const bool use_branch_graph =
+        use_taylorseer_ || (cfg_size_ > 1 && !use_cfg_full_graph);
     if (ExecutionConfig::get_instance().enable_graph() && cache_enabled &&
         params.num_inference_steps > 2) {
       const qwen_image_21::DecodeGraphKey key{
@@ -872,7 +891,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           cfg_size_,
           sp_size_,
           tp_size_,
-          use_taylorseer_};
+          use_taylorseer_,
+          use_fp32_latents};
       const int64_t padded_target =
           ((target_tokens + sp_size_ - 1) / sp_size_) * sp_size_;
       const int64_t pos_kv =
@@ -985,6 +1005,24 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             sp_sharded_io);
       };
       if (use_cfg) {
+#if defined(USE_MUSA)
+        if (cfg_ipc_active &&
+            sample.device().type() == torch::kPrivateUse1 &&
+            sample.scalar_type() == torch::kBFloat16 &&
+            sample.numel() * 2 <= cfg_ipc_handle->staging_bytes &&
+            (sample.numel() % 8) == 0) {
+          auto local_noise = forward_branch(cfg_rank_ == 0);
+          auto [positive_noise, negative_noise] =
+              kernel::musa::dit_cfg_ipc_exchange_bf16(
+                  local_noise,
+                  cfg_ipc_handle->peer_staging,
+                  cfg_ipc_handle->peer_signals,
+                  cfg_ipc_handle->rank,
+                  cfg_ipc_handle->staging_bytes);
+          return qwen_image_21::combine_cfg_noise(
+              positive_noise, negative_noise, params.true_cfg_scale);
+        }
+#endif
         auto [positive_noise, negative_noise] = exec_with_cfg(forward_branch);
         // The 2.1 reference disables CFG norm renormalization.
         return qwen_image_21::combine_cfg_noise(
@@ -1012,6 +1050,12 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             target_tokens);
       }
     }
+#if defined(USE_MUSA)
+    torch::Tensor latents_f32 =
+        use_fp32_latents ? latents.to(torch::kFloat32).contiguous()
+                         : torch::Tensor{};
+    torch::Tensor work_latents_f32;
+#endif
     auto apply_euler = [&](const torch::Tensor& sample,
                            const torch::Tensor& noise,
                            const torch::Tensor& delta_sigma,
@@ -1020,6 +1064,11 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       if (sample.device().type() == torch::kPrivateUse1 &&
           sample.scalar_type() == torch::kBFloat16 &&
           noise.scalar_type() == torch::kBFloat16) {
+        if (use_fp32_latents && work_latents_f32.defined() &&
+            work_latents_f32.sizes() == sample.sizes()) {
+          return kernel::musa::dit_euler_update_fp32_acc_bf16(
+              work_latents_f32, noise, delta_sigma);
+        }
         return kernel::musa::dit_euler_update_bf16(sample, noise, delta_sigma);
       }
 #endif
@@ -1048,11 +1097,27 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             positive_cache,
             negative_cache);
         (void)joint_pair;
+        if (use_fp32_latents && work_latents_f32.defined() &&
+            work_latents_f32.sizes() == sample.sizes()) {
+          return kernel::musa::dit_cfg_euler_update_fp32_acc_bf16(
+              work_latents_f32, noise_pair, deltas_t[i], params.true_cfg_scale);
+        }
         return kernel::musa::dit_cfg_euler_update_bf16(
             sample, noise_pair, deltas_t[i], params.true_cfg_scale);
       }
 #endif
       auto noise = predict_noise(sample, timesteps[i], i, sp_sharded_io);
+#if defined(USE_MUSA)
+      if (use_fp32_latents && sample.device().type() == torch::kPrivateUse1 &&
+          sample.scalar_type() == torch::kBFloat16 &&
+          noise.scalar_type() == torch::kBFloat16) {
+        auto& acc_f32 = (i == 0) ? latents_f32 : work_latents_f32;
+        if (acc_f32.defined() && acc_f32.sizes() == sample.sizes()) {
+          return kernel::musa::dit_euler_update_fp32_acc_bf16(
+              acc_f32, noise, deltas_t[i]);
+        }
+      }
+#endif
       if (sp_sharded_io) {
         return apply_euler(sample, noise, deltas_t[i], timesteps[i]);
       }
@@ -1072,6 +1137,12 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     auto work_latents =
         use_sharded_decode ? shard_sp->layout().shard(latents, 1) : latents;
 #if defined(USE_MUSA)
+    if (use_fp32_latents && latents_f32.defined()) {
+      work_latents_f32 =
+          use_sharded_decode
+              ? shard_sp->layout().shard(latents_f32, 1).contiguous()
+              : latents_f32;
+    }
     const bool batch_cfg_decode =
         cfg_size_ == 1 && use_cfg && sp_size_ == 1 &&
         positive_cache != nullptr && positive_cache->ready() &&
@@ -1080,11 +1151,13 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         work_latents.scalar_type() == torch::kBFloat16 &&
         !positive_layout.has_padding && !negative_layout.has_padding;
     ProcessGroup* graph_sync_group =
-        (cfg_size_ == 1 && (tp_size_ > 1 || sp_size_ > 1))
+        ((cfg_size_ == 1 || use_cfg_full_graph) &&
+         (cfg_size_ > 1 || tp_size_ > 1 || sp_size_ > 1))
             ? world_group_
             : (sp_size_ > 1 ? sp_group_ : (tp_size_ > 1 ? tp_group_ : nullptr));
     if (decode_graph != nullptr && !use_branch_graph) {
       auto decode_step = [&](const torch::Tensor& sample,
+                             torch::Tensor& sample_f32,
                              const torch::Tensor& timestep,
                              const torch::Tensor& delta_sigma) {
         if (batch_cfg_decode) {
@@ -1097,14 +1170,60 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
               positive_cache,
               negative_cache);
           (void)joint_pair;
+          if (sample_f32.defined() && sample_f32.sizes() == sample.sizes()) {
+            return kernel::musa::dit_cfg_euler_update_fp32_acc_bf16(
+                sample_f32, noise_pair, delta_sigma, params.true_cfg_scale);
+          }
           return kernel::musa::dit_cfg_euler_update_bf16(
               sample, noise_pair, delta_sigma, params.true_cfg_scale);
+        }
+        if (use_cfg_full_graph &&
+            sample.device().type() == torch::kPrivateUse1 &&
+            sample.scalar_type() == torch::kBFloat16 &&
+            sample.numel() * 2 <= cfg_ipc_handle->staging_bytes &&
+            (sample.numel() % 8) == 0) {
+          const bool is_pos = (cfg_rank_ == 0);
+          auto g_t = timestep.expand({1}).to(options_) / 1000.0;
+          auto local_noise = transformer_->forward(
+              sample,
+              (is_pos ? positive : negative).embeddings,
+              g_t,
+              is_pos ? positive_layout : negative_layout,
+              is_pos ? positive_cache : negative_cache,
+              is_pos ? positive_sp.get() : negative_sp.get(),
+              is_pos ? positive_ts.get() : negative_ts.get(),
+              /*step_index=*/1,
+              /*sp_sharded_io=*/use_sharded_decode);
+          if (sample_f32.defined() && sample_f32.sizes() == sample.sizes()) {
+            return kernel::musa::dit_cfg_ipc_combine_euler_fp32_acc_bf16(
+                sample_f32,
+                local_noise,
+                delta_sigma,
+                params.true_cfg_scale,
+                cfg_ipc_handle->peer_staging,
+                cfg_ipc_handle->peer_signals,
+                cfg_ipc_handle->rank,
+                cfg_ipc_handle->staging_bytes);
+          }
+          return kernel::musa::dit_cfg_ipc_combine_euler_bf16(
+              sample,
+              local_noise,
+              delta_sigma,
+              params.true_cfg_scale,
+              cfg_ipc_handle->peer_staging,
+              cfg_ipc_handle->peer_signals,
+              cfg_ipc_handle->rank,
+              cfg_ipc_handle->staging_bytes);
         }
         auto noise = predict_noise(
             sample, timestep, /*i=*/0, /*sp_sharded_io=*/use_sharded_decode);
         if (sample.device().type() == torch::kPrivateUse1 &&
             sample.scalar_type() == torch::kBFloat16 &&
             noise.scalar_type() == torch::kBFloat16) {
+          if (sample_f32.defined() && sample_f32.sizes() == sample.sizes()) {
+            return kernel::musa::dit_euler_update_fp32_acc_bf16(
+                sample_f32, noise, delta_sigma);
+          }
           return kernel::musa::dit_euler_update_bf16(
               sample, noise, delta_sigma);
         }
@@ -1129,20 +1248,18 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         graph_start = dense_end;
       }
       qwen_image_21::AttentionImpl::current_decode_step_tls() = graph_start;
-      work_latents = decode_graph->run(work_latents,
-                                       timesteps,
-                                       sigmas_t,
-                                       eager_decode_step,
-                                       decode_step,
-                                       graph_sync_group,
-                                       graph_start);
+      work_latents = decode_graph->run(
+          work_latents,
+          timesteps,
+          sigmas_t,
+          eager_decode_step,
+          decode_step,
+          graph_sync_group,
+          graph_start,
+          use_fp32_latents ? work_latents_f32 : torch::Tensor{});
       decode_graph->reset_request();
       decode_graph_lock.unlock();
     } else if (decode_graph != nullptr && use_branch_graph) {
-      const bool sp_ipc_active =
-          sp_size_ > 1 && sp_group_ != nullptr &&
-          sp_group_->sp_ipc_handle() != nullptr &&
-          sp_group_->sp_ipc_handle()->enabled;
       bool tp_custom_ar_active = false;
       if (tp_size_ > 1 && tp_group_ != nullptr &&
           musa_custom_allreduce_enabled(tp_group_)) {
@@ -1159,7 +1276,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       const bool need_mccl_sync =
           ((sp_size_ > 1) && !sp_ipc_active) ||
           ((tp_size_ > 1) && !tp_custom_ar_active) ||
-          (use_cfg && cfg_size_ > 1);
+          (use_cfg && cfg_size_ > 1 && !cfg_ipc_active);
       const bool use_fused_hit_graph =
           !use_cfg && cfg_size_ == 1 && positive_ts != nullptr &&
           positive_cache != nullptr && positive_cache->ready() &&
@@ -1452,6 +1569,36 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         };
         torch::Tensor noise;
         if (use_cfg) {
+          if (cfg_ipc_active &&
+              work_latents.device().type() == torch::kPrivateUse1 &&
+              work_latents.scalar_type() == torch::kBFloat16 &&
+              work_latents.numel() * 2 <= cfg_ipc_handle->staging_bytes &&
+              (work_latents.numel() % 8) == 0) {
+            auto local_noise = forward_branch_graphed(cfg_rank_ == 0);
+            if (use_fp32_latents && work_latents_f32.defined() &&
+                work_latents_f32.sizes() == work_latents.sizes()) {
+              work_latents = kernel::musa::dit_cfg_ipc_combine_euler_fp32_acc_bf16(
+                  work_latents_f32,
+                  local_noise,
+                  deltas_t[i],
+                  params.true_cfg_scale,
+                  cfg_ipc_handle->peer_staging,
+                  cfg_ipc_handle->peer_signals,
+                  cfg_ipc_handle->rank,
+                  cfg_ipc_handle->staging_bytes);
+            } else {
+              work_latents = kernel::musa::dit_cfg_ipc_combine_euler_bf16(
+                  work_latents,
+                  local_noise,
+                  deltas_t[i],
+                  params.true_cfg_scale,
+                  cfg_ipc_handle->peer_staging,
+                  cfg_ipc_handle->peer_signals,
+                  cfg_ipc_handle->rank,
+                  cfg_ipc_handle->staging_bytes);
+            }
+            continue;
+          }
           auto [positive_noise, negative_noise] =
               exec_with_cfg(forward_branch_graphed);
           noise = qwen_image_21::combine_cfg_noise(
@@ -1567,8 +1714,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     CHECK_LE(length, text_encoder_token_capacity_)
         << "QwenImage21 input exceeds the configured encoder capture capacity";
 #if defined(USE_MUSA)
-    if (items.empty() && ExecutionConfig::get_instance().enable_graph() &&
-        te_graph_enabled() && length <= 256 &&
+    if (items.empty() && te_graph_enabled() && length <= 256 &&
         text_encoder_options_.device().type() == torch::kPrivateUse1) {
       const int32_t bucket = (length <= 64) ? 64 : ((length <= 128) ? 128 : 256);
       if (bucket <= text_encoder_token_capacity_) {
@@ -1687,8 +1833,12 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     CHECK(hidden.defined())
         << "QwenImage21 requires final-layer pre-norm capture";
 #else
-    const auto model_output = text_encoder_->forward(
-        tokens, positions, text_encoder_kv_caches_, params);
+    ModelOutput model_output;
+    {
+      layer::ScopedFp32ResidualGuard te_fp32_guard(te_fp32_residual_enabled());
+      model_output = text_encoder_->forward(
+          tokens, positions, text_encoder_kv_caches_, params);
+    }
     const auto& hidden = model_output.residual;
     CHECK(hidden.defined())
         << "QwenImage21 requires Qwen3-VL pre-norm hidden states";
@@ -1698,9 +1848,13 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     const int64_t prompt_length =
         static_cast<int64_t>(length) - branch.drop_idx;
     QwenImage21PromptInput result;
-    // Strip the system prefix and own storage before encoding another branch.
+    // Strip the system prefix and own BF16 storage before encoding another branch.
+    auto sliced = hidden.slice(0, branch.drop_idx, length);
     result.embeddings =
-        hidden.slice(0, branch.drop_idx, length).clone().unsqueeze(0);
+        (sliced.scalar_type() == options_.dtype().toScalarType()
+             ? sliced.clone()
+             : sliced.to(options_.dtype()))
+            .unsqueeze(0);
     result.valid_mask =
         torch::ones({1, prompt_length}, torch::dtype(torch::kBool));
     result.image_mask = torch::tensor(branch.image_mask, torch::kBool)
@@ -1824,6 +1978,39 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     return qwen_image_21::pack_latents(noise).to(options_);
   }
 
+  static bool te_fp32_residual_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("XLLM_DIT_TE_FP32_RESIDUAL");
+      if (env == nullptr || env[0] == '\0') {
+        return true;  // Wave 8 default: FP32 residual + FP32 RMSNorm in Qwen3-VL TE
+      }
+      return std::string_view(env) != "0" && std::string_view(env) != "false";
+    }();
+    return enabled;
+  }
+
+  static bool fp32_latents_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("XLLM_DIT_FP32_LATENTS");
+      if (env == nullptr || env[0] == '\0') {
+        return true;  // Wave 8 default: FP32 Euler latent accumulation (Eager & DecodeGraph)
+      }
+      return std::string_view(env) != "0" && std::string_view(env) != "false";
+    }();
+    return enabled;
+  }
+
+  static bool cfg_ipc_enabled() {
+    static const bool enabled = []() {
+      const char* env = std::getenv("XLLM_DIT_CFG_IPC");
+      if (env == nullptr || env[0] == '\0') {
+        return true;  // Wave 8 default: 2-rank P2P IPC for cfg_group
+      }
+      return std::string_view(env) != "0" && std::string_view(env) != "false";
+    }();
+    return enabled;
+  }
+
 #if defined(USE_MUSA)
   static bool te_graph_enabled() {
     static const bool enabled = []() {
@@ -1918,9 +2105,19 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       entry.q_cu_seq_lens = torch::tensor({0, bucket}, torch::kInt32).to(dev);
       entry.in_tokens.copy_(host_ids);
       auto warm_params = make_params();
-      auto warm_out = text_encoder_->forward(
-          entry.in_tokens, entry.positions, text_encoder_kv_caches_, warm_params);
-      auto warm_hidden = warm_out.residual.clone();
+      ModelOutput warm_out;
+      {
+        layer::ScopedFp32ResidualGuard te_fp32_guard(
+            te_fp32_residual_enabled());
+        warm_out = text_encoder_->forward(
+            entry.in_tokens, entry.positions, text_encoder_kv_caches_,
+            warm_params);
+      }
+      auto warm_hidden =
+          (warm_out.residual.scalar_type() ==
+           text_encoder_options_.dtype().toScalarType())
+              ? warm_out.residual.clone()
+              : warm_out.residual.to(text_encoder_options_.dtype());
       entry.out_hidden = torch::empty_like(warm_hidden);
       replay_stream.synchronize();
 
@@ -1928,6 +2125,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       bool local_ok = false;
       try {
         auto cap_params = make_params();
+        layer::ScopedFp32ResidualGuard te_fp32_guard(
+            te_fp32_residual_enabled());
         entry.graph.capture_begin(te_pool_, musaStreamCaptureModeRelaxed);
         auto cap_out = text_encoder_->forward(
             entry.in_tokens, entry.positions, text_encoder_kv_caches_, cap_params);

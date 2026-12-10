@@ -19,6 +19,9 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAException.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
 
+#include <cstdlib>
+#include <cstring>
+
 #include "core/kernels/musa/dit_adaln_fused.h"
 
 namespace xllm::kernel::musa {
@@ -103,7 +106,7 @@ __device__ __forceinline__ uint64_t pack_f32x8_fp8(f32x8_t v, float inv_s) {
 }
 
 // 256 threads/row, each thread processes 2 x 8 = 16 BF16 elements (2x 128-bit).
-template <bool HasResidual, bool OutFp8>
+template <bool HasResidual, bool OutFp8, bool ExactRsqrt = false>
 __global__ void dit_adaln_fused_kernel(
     __mt_bfloat16* __restrict__ hidden_inout,
     const __mt_bfloat16* __restrict__ proj,
@@ -174,7 +177,11 @@ __global__ void dit_adaln_fused_kernel(
         s_needs_two_pass = 1;
       } else {
         s_needs_two_pass = 0;
-        s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(fmaxf(var, 0.0f) + eps);
+        } else {
+          s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        }
       }
     }
   }
@@ -193,7 +200,11 @@ __global__ void dit_adaln_fused_kernel(
       float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
       if (lane == 0) {
         constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
-        s_inv_std = rsqrtf(tq * kInvDim + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(tq * kInvDim + eps);
+        } else {
+          s_inv_std = rsqrtf(tq * kInvDim + eps);
+        }
       }
     }
     __syncthreads();
@@ -237,15 +248,17 @@ __global__ void dit_adaln_fused_kernel(
 }
 
 
-// 128 threads/row (4 warps, 4x bf16x8/thread) specialized FP8 AdaLN kernel for
-// rows > 256: hoists scale loads and cuts barrier & warp overhead (1.29-1.46x
-// on MP31, >1500 GB/s effective BW, exact adaptive 2-pass variance preserved).
-template <bool HasResidual>
-__global__ void dit_adaln_fused_fp8_t128_kernel(
+// 128 threads/row (4 warps, 4x bf16x8/thread) specialized AdaLN kernel for
+// BF16 (OutFp8=false) and FP8 (OutFp8=true): hoists scale loads and cuts
+// barrier & warp overhead (1.29-1.46x on MP31, >1500 GB/s effective BW,
+// exact adaptive 2-pass variance preserved).
+template <bool HasResidual, bool OutFp8, bool ExactRsqrt = false>
+__global__ void dit_adaln_fused_t128_kernel(
     __mt_bfloat16* __restrict__ hidden_inout,
     const __mt_bfloat16* __restrict__ proj,
     const __mt_bfloat16* __restrict__ gate,
     const __mt_bfloat16* __restrict__ scale,
+    __mt_bfloat16* __restrict__ out_bf16,
     uint64_t* __restrict__ out_fp8,
     float* __restrict__ out_scales,
     int64_t seq_len,
@@ -330,7 +343,11 @@ __global__ void dit_adaln_fused_fp8_t128_kernel(
         s_needs_two_pass = 1;
       } else {
         s_needs_two_pass = 0;
-        s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(fmaxf(var, 0.0f) + eps);
+        } else {
+          s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        }
       }
     }
   }
@@ -356,38 +373,52 @@ __global__ void dit_adaln_fused_fp8_t128_kernel(
       float tq = warp_sum((lane < kW) ? smem_sq[lane] : 0.0f);
       if (lane == 0) {
         constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
-        s_inv_std = rsqrtf(tq * kInvDim + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(tq * kInvDim + eps);
+        } else {
+          s_inv_std = rsqrtf(tq * kInvDim + eps);
+        }
       }
     }
     __syncthreads();
   }
   const float inv_std = s_inv_std;
 
-  float peak = 0.0f;
+  if constexpr (!OutFp8) {
+    bf16x8_t* out_row = reinterpret_cast<bf16x8_t*>(out_bf16 + row * kDim);
 #pragma unroll
-  for (int32_t k = 0; k < kG; ++k) {
-    f[k] = f[k] * inv_std * sc[k];
-    peak = fmaxf(peak, f32x8_absmax(f[k]));
-  }
-  peak = warp_max(peak);
-  if (lane == 0) {
-    smem_red[warp] = peak;
-  }
-  __syncthreads();
-  if (warp == 0) {
-    float t = warp_max((lane < kW) ? smem_red[lane] : 0.0f);
-    if (lane == 0) {
-      const float row_scale = fmaxf(t / kMaxFp8, 1.0e-12f);
-      out_scales[row] = row_scale;
-      s_scalar = __frcp_rn(row_scale);
+    for (int32_t k = 0; k < kG; ++k) {
+      const f32x8_t y = f[k] * inv_std * sc[k];
+      store_b128_slc_new(&out_row[k * kT + tid],
+                         __builtin_convertvector(y, bf16x8_t));
     }
-  }
-  __syncthreads();
-  const float inv_scale = s_scalar;
-  uint64_t* out_row = out_fp8 + row * 512;
+  } else {
+    float peak = 0.0f;
 #pragma unroll
-  for (int32_t k = 0; k < kG; ++k) {
-    store_b64_slc_new(&out_row[k * kT + tid], pack_f32x8_fp8(f[k], inv_scale));
+    for (int32_t k = 0; k < kG; ++k) {
+      f[k] = f[k] * inv_std * sc[k];
+      peak = fmaxf(peak, f32x8_absmax(f[k]));
+    }
+    peak = warp_max(peak);
+    if (lane == 0) {
+      smem_red[warp] = peak;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float t = warp_max((lane < kW) ? smem_red[lane] : 0.0f);
+      if (lane == 0) {
+        const float row_scale = fmaxf(t / kMaxFp8, 1.0e-12f);
+        out_scales[row] = row_scale;
+        s_scalar = __frcp_rn(row_scale);
+      }
+    }
+    __syncthreads();
+    const float inv_scale = s_scalar;
+    uint64_t* out_row = out_fp8 + row * 512;
+#pragma unroll
+    for (int32_t k = 0; k < kG; ++k) {
+      store_b64_slc_new(&out_row[k * kT + tid], pack_f32x8_fp8(f[k], inv_scale));
+    }
   }
 }
 
@@ -571,26 +602,37 @@ __global__ void dit_bhsd_pair_to_bshd_bf16_kernel(
   reinterpret_cast<int4*>(dst + row * out_dim)[tid] = raw;
 }
 
-__device__ __forceinline__ float fast_silu_mul_bf16(float g, float u) {
+template <int ExpMode>
+__device__ __forceinline__ float silu_mul_bf16(float g, float u) {
   const float cg = fmaxf(g, -88.0f);
-  return (cg * __frcp_rn(1.0f + __expf(-cg))) * u;
+  if constexpr (ExpMode == 0) {
+    return (cg * __frcp_rn(1.0f + __expf(-cg))) * u;
+  } else if constexpr (ExpMode == 1) {
+    return (cg / (1.0f + expf(-cg))) * u;
+  } else if constexpr (ExpMode == 2) {
+    return (cg / (1.0f + exp2f(-cg * 1.4426950408889634f))) * u;
+  } else {
+    return (cg * __frcp_rn(1.0f + expf(-cg))) * u;
+  }
 }
 
+template <int ExpMode>
 __device__ __forceinline__ bf16x8_t swiglu_vec8_bf16(bf16x8_t gv, bf16x8_t uv) {
   const f32x8_t g = __builtin_convertvector(gv, f32x8_t);
   const f32x8_t u = __builtin_convertvector(uv, f32x8_t);
   f32x8_t r;
-  r[0] = fast_silu_mul_bf16(g[0], u[0]);
-  r[1] = fast_silu_mul_bf16(g[1], u[1]);
-  r[2] = fast_silu_mul_bf16(g[2], u[2]);
-  r[3] = fast_silu_mul_bf16(g[3], u[3]);
-  r[4] = fast_silu_mul_bf16(g[4], u[4]);
-  r[5] = fast_silu_mul_bf16(g[5], u[5]);
-  r[6] = fast_silu_mul_bf16(g[6], u[6]);
-  r[7] = fast_silu_mul_bf16(g[7], u[7]);
+  r[0] = silu_mul_bf16<ExpMode>(g[0], u[0]);
+  r[1] = silu_mul_bf16<ExpMode>(g[1], u[1]);
+  r[2] = silu_mul_bf16<ExpMode>(g[2], u[2]);
+  r[3] = silu_mul_bf16<ExpMode>(g[3], u[3]);
+  r[4] = silu_mul_bf16<ExpMode>(g[4], u[4]);
+  r[5] = silu_mul_bf16<ExpMode>(g[5], u[5]);
+  r[6] = silu_mul_bf16<ExpMode>(g[6], u[6]);
+  r[7] = silu_mul_bf16<ExpMode>(g[7], u[7]);
   return __builtin_convertvector(r, bf16x8_t);
 }
 
+template <int ExpMode>
 __global__ void dit_swiglu_bf16_vec8_kernel(
     const __mt_bfloat16* __restrict__ input,
     __mt_bfloat16* __restrict__ output,
@@ -602,7 +644,7 @@ __global__ void dit_swiglu_bf16_vec8_kernel(
   bf16x8_t* dst = reinterpret_cast<bf16x8_t*>(output) + row * width_vec;
   for (int64_t i = static_cast<int64_t>(threadIdx.x); i < width_vec;
        i += static_cast<int64_t>(blockDim.x)) {
-    store_b128_slc_new(&dst[i], swiglu_vec8_bf16(src_g[i], src_u[i]));
+    store_b128_slc_new(&dst[i], swiglu_vec8_bf16<ExpMode>(src_g[i], src_u[i]));
   }
 }
 
@@ -776,6 +818,7 @@ __global__ void dit_taylor_predict_adaln_bf16_kernel(
     f1 = f1 + c2 * d2_row[idx1];
   }
 
+  constexpr bool ExactRsqrt = false;
   __shared__ float smem_red[kNumWarps];
   __shared__ float smem_sq[kNumWarps];
   __shared__ float s_scalar;
@@ -802,7 +845,11 @@ __global__ void dit_taylor_predict_adaln_bf16_kernel(
         s_needs_two_pass = 1;
       } else {
         s_needs_two_pass = 0;
-        s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(fmaxf(var, 0.0f) + eps);
+        } else {
+          s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        }
       }
     }
   }
@@ -821,7 +868,11 @@ __global__ void dit_taylor_predict_adaln_bf16_kernel(
       float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
       if (lane == 0) {
         constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
-        s_inv_std = rsqrtf(tq * kInvDim + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(tq * kInvDim + eps);
+        } else {
+          s_inv_std = rsqrtf(tq * kInvDim + eps);
+        }
       }
     }
     __syncthreads();
@@ -938,6 +989,7 @@ __global__ void dit_taylor_add_adaln_bf16_kernel(
   f0 = __builtin_convertvector(h0_new, f32x8_t);
   f1 = __builtin_convertvector(h1_new, f32x8_t);
 
+  constexpr bool ExactRsqrt = false;
   __shared__ float smem_red[kNumWarps];
   __shared__ float smem_sq[kNumWarps];
   __shared__ float s_scalar;
@@ -964,7 +1016,11 @@ __global__ void dit_taylor_add_adaln_bf16_kernel(
         s_needs_two_pass = 1;
       } else {
         s_needs_two_pass = 0;
-        s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(fmaxf(var, 0.0f) + eps);
+        } else {
+          s_inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+        }
       }
     }
   }
@@ -983,7 +1039,11 @@ __global__ void dit_taylor_add_adaln_bf16_kernel(
       float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
       if (lane == 0) {
         constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
-        s_inv_std = rsqrtf(tq * kInvDim + eps);
+        if constexpr (ExactRsqrt) {
+          s_inv_std = 1.0f / sqrtf(tq * kInvDim + eps);
+        } else {
+          s_inv_std = rsqrtf(tq * kInvDim + eps);
+        }
       }
     }
     __syncthreads();
@@ -1001,6 +1061,194 @@ __global__ void dit_taylor_add_adaln_bf16_kernel(
   bf16x8_t* out_row = reinterpret_cast<bf16x8_t*>(out_bf16 + row * kDim);
   store_b128_slc_new(&out_row[idx0], __builtin_convertvector(f0, bf16x8_t));
   store_b128_slc_new(&out_row[idx1], __builtin_convertvector(f1, bf16x8_t));
+}
+
+// Wave 8 Track A1: Fused FP32 residual stream + exact IEEE FP32 RMSNorm for
+// Qwen3-VL Text Encoder (dim == 4096 fast 1-pass register kernel).
+template <bool HasResidual>
+__global__ void dit_rms_norm_fp32_residual_4096_kernel(
+    const __mt_bfloat16* __restrict__ input_bf16,
+    float* __restrict__ res_f32,
+    const __mt_bfloat16* __restrict__ weight_bf16,
+    __mt_bfloat16* __restrict__ out_bf16,
+    float eps) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t idx0 = tid;
+  const int32_t idx1 = tid + kThreads;
+
+  const bf16x8_t* in_row =
+      reinterpret_cast<const bf16x8_t*>(input_bf16 + row * kDim);
+  f32x8_t* res_row = reinterpret_cast<f32x8_t*>(res_f32 + row * kDim);
+
+  f32x8_t r0 = __builtin_convertvector(in_row[idx0], f32x8_t);
+  f32x8_t r1 = __builtin_convertvector(in_row[idx1], f32x8_t);
+  if constexpr (HasResidual) {
+    r0 = res_row[idx0] + r0;
+    r1 = res_row[idx1] + r1;
+  }
+  res_row[idx0] = r0;
+  res_row[idx1] = r1;
+
+  __shared__ float smem_sq[kNumWarps];
+  __shared__ float s_inv_rms;
+  float sq = warp_sum(f32x8_sqsum(r0) + f32x8_sqsum(r1));
+  if (lane == 0) {
+    smem_sq[warp] = sq;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
+    if (lane == 0) {
+      constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
+      s_inv_rms = 1.0f / sqrtf(tq * kInvDim + eps);
+    }
+  }
+  __syncthreads();
+  const float inv_rms = s_inv_rms;
+
+  const bf16x8_t* w_row = reinterpret_cast<const bf16x8_t*>(weight_bf16);
+  const f32x8_t w0 = __builtin_convertvector(w_row[idx0], f32x8_t);
+  const f32x8_t w1 = __builtin_convertvector(w_row[idx1], f32x8_t);
+  bf16x8_t* out_row = reinterpret_cast<bf16x8_t*>(out_bf16 + row * kDim);
+  store_b128_slc_new(&out_row[idx0],
+                     __builtin_convertvector((r0 * inv_rms) * w0, bf16x8_t));
+  store_b128_slc_new(&out_row[idx1],
+                     __builtin_convertvector((r1 * inv_rms) * w1, bf16x8_t));
+}
+
+template <bool HasResidual>
+__global__ void dit_rms_norm_fp32_residual_generic_kernel(
+    const __mt_bfloat16* __restrict__ input_bf16,
+    float* __restrict__ res_f32,
+    const __mt_bfloat16* __restrict__ weight_bf16,
+    __mt_bfloat16* __restrict__ out_bf16,
+    int64_t dim_vec,
+    float eps) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const bf16x8_t* in_row =
+      reinterpret_cast<const bf16x8_t*>(input_bf16) + row * dim_vec;
+  f32x8_t* res_row = reinterpret_cast<f32x8_t*>(res_f32) + row * dim_vec;
+  const bf16x8_t* w_row = reinterpret_cast<const bf16x8_t*>(weight_bf16);
+  bf16x8_t* out_row = reinterpret_cast<bf16x8_t*>(out_bf16) + row * dim_vec;
+
+  float sq = 0.0f;
+  for (int64_t i = tid; i < dim_vec; i += kThreads) {
+    f32x8_t r = __builtin_convertvector(in_row[i], f32x8_t);
+    if constexpr (HasResidual) {
+      r = res_row[i] + r;
+    }
+    res_row[i] = r;
+    sq += f32x8_sqsum(r);
+  }
+
+  __shared__ float smem_sq[kNumWarps];
+  __shared__ float s_inv_rms;
+  sq = warp_sum(sq);
+  if (lane == 0) {
+    smem_sq[warp] = sq;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float tq = warp_sum((lane < kNumWarps) ? smem_sq[lane] : 0.0f);
+    if (lane == 0) {
+      const float inv_dim = 1.0f / static_cast<float>(dim_vec * 8);
+      s_inv_rms = 1.0f / sqrtf(tq * inv_dim + eps);
+    }
+  }
+  __syncthreads();
+  const float inv_rms = s_inv_rms;
+
+  for (int64_t i = tid; i < dim_vec; i += kThreads) {
+    const f32x8_t r = res_row[i];
+    const f32x8_t w = __builtin_convertvector(w_row[i], f32x8_t);
+    store_b128_slc_new(&out_row[i],
+                       __builtin_convertvector((r * inv_rms) * w, bf16x8_t));
+  }
+}
+
+// Wave 8 Track A3: In-place FP32 latent accumulation + BF16 cast output.
+__global__ void dit_euler_update_fp32_acc_bf16_vec8_kernel(
+    float* __restrict__ latents_f32_ptr,
+    const __mt_bfloat16* __restrict__ noise_ptr,
+    const float* __restrict__ delta_sigma,
+    __mt_bfloat16* __restrict__ out_bf16_ptr,
+    int64_t numel_vec) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= numel_vec) {
+    return;
+  }
+  f32x8_t* lat = reinterpret_cast<f32x8_t*>(latents_f32_ptr);
+  const bf16x8_t* noise = reinterpret_cast<const bf16x8_t*>(noise_ptr);
+  bf16x8_t* out = reinterpret_cast<bf16x8_t*>(out_bf16_ptr);
+  const float dt = delta_sigma[0];
+  const f32x8_t n = __builtin_convertvector(noise[idx], f32x8_t);
+  const f32x8_t next = lat[idx] + n * dt;
+  lat[idx] = next;
+  store_b128_slc_new(&out[idx], __builtin_convertvector(next, bf16x8_t));
+}
+
+__global__ void dit_cfg_euler_update_fp32_acc_bf16_vec8_kernel(
+    float* __restrict__ latents_f32_ptr,
+    const __mt_bfloat16* __restrict__ pos_noise,
+    const __mt_bfloat16* __restrict__ neg_noise,
+    const float* __restrict__ delta_sigma,
+    __mt_bfloat16* __restrict__ out_bf16_ptr,
+    int64_t numel_vec,
+    float cfg_scale) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= numel_vec) {
+    return;
+  }
+  f32x8_t* lat = reinterpret_cast<f32x8_t*>(latents_f32_ptr);
+  const float dt = delta_sigma[0];
+  const f32x8_t p = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(pos_noise)[idx], f32x8_t);
+  const f32x8_t n = __builtin_convertvector(
+      reinterpret_cast<const bf16x8_t*>(neg_noise)[idx], f32x8_t);
+  const f32x8_t comb = n + cfg_scale * (p - n);
+  const f32x8_t next = lat[idx] + dt * comb;
+  lat[idx] = next;
+  store_b128_slc_new(&reinterpret_cast<bf16x8_t*>(out_bf16_ptr)[idx],
+                     __builtin_convertvector(next, bf16x8_t));
+}
+
+inline int64_t adaln_bf16_t128_min_rows() {
+  static const int64_t val = []() -> int64_t {
+    const char* env = std::getenv("XLLM_DIT_ADALN_BF16_T128_MIN_ROWS");
+    if (env == nullptr || env[0] == '\0') {
+      return 256;
+    }
+    return static_cast<int64_t>(std::stoll(env));
+  }();
+  return val;
+}
+
+inline bool adaln_exact_rsqrt() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_DIT_EXACT_RSQRT");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  return enabled;
+}
+
+inline int32_t swiglu_exact_exp_mode() {
+  static const int32_t mode = []() {
+    const char* env = std::getenv("XLLM_DIT_SWIGLU_EXACT_EXP");
+    if (env == nullptr || env[0] == '\0') {
+      return int32_t{1};  // Default: exact IEEE expf
+    }
+    return std::stoi(env);
+  }();
+  return mode;
 }
 
 }  // namespace
@@ -1025,21 +1273,36 @@ torch::Tensor dit_adaln_bf16(const torch::Tensor& hidden,
   const c10::DeviceGuard guard(hidden.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden.device().index()).stream();
-  dit_adaln_fused_kernel<false, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
-      const_cast<__mt_bfloat16*>(reinterpret_cast<const __mt_bfloat16*>(
-          hidden.data_ptr<c10::BFloat16>())),
-      nullptr,
-      nullptr,
-      reinterpret_cast<const __mt_bfloat16*>(sc.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
-      nullptr,
-      nullptr,
-      seq_len,
-      0,
-      0,
-      sc_b_stride,
-      sc_s_stride,
-      eps);
+  const int64_t min_t128 = adaln_bf16_t128_min_rows();
+  const bool use_t128 = (min_t128 > 0 && rows >= min_t128);
+  const bool exact_r = adaln_exact_rsqrt();
+  const dim3 grid(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch));
+  auto* h_ptr = const_cast<__mt_bfloat16*>(
+      reinterpret_cast<const __mt_bfloat16*>(hidden.data_ptr<c10::BFloat16>()));
+  const auto* sc_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(sc.data_ptr<c10::BFloat16>());
+  auto* o_ptr = reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>());
+  if (use_t128) {
+    if (exact_r) {
+      dit_adaln_fused_t128_kernel<false, false, true><<<grid, 128, 0, stream>>>(
+          h_ptr, nullptr, nullptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len, 0,
+          0, sc_b_stride, sc_s_stride, eps);
+    } else {
+      dit_adaln_fused_t128_kernel<false, false, false><<<grid, 128, 0, stream>>>(
+          h_ptr, nullptr, nullptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len, 0,
+          0, sc_b_stride, sc_s_stride, eps);
+    }
+  } else {
+    if (exact_r) {
+      dit_adaln_fused_kernel<false, false, true><<<grid, kThreads, 0, stream>>>(
+          h_ptr, nullptr, nullptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len, 0,
+          0, sc_b_stride, sc_s_stride, eps);
+    } else {
+      dit_adaln_fused_kernel<false, false, false><<<grid, kThreads, 0, stream>>>(
+          h_ptr, nullptr, nullptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len, 0,
+          0, sc_b_stride, sc_s_stride, eps);
+    }
+  }
   C10_MUSA_CHECK(musaGetLastError());
   return out;
 }
@@ -1069,12 +1332,13 @@ std::pair<torch::Tensor, torch::Tensor> dit_adaln_fp8(
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden.device().index()).stream();
   if (rows > 256) {
-    dit_adaln_fused_fp8_t128_kernel<false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), 128, 0, stream>>>(
+    dit_adaln_fused_t128_kernel<false, true, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), 128, 0, stream>>>(
         const_cast<__mt_bfloat16*>(reinterpret_cast<const __mt_bfloat16*>(
             hidden.data_ptr<c10::BFloat16>())),
         nullptr,
         nullptr,
         reinterpret_cast<const __mt_bfloat16*>(sc.data_ptr<c10::BFloat16>()),
+        nullptr,
         reinterpret_cast<uint64_t*>(out_q.data_ptr()),
         out_s.data_ptr<float>(),
         seq_len,
@@ -1084,7 +1348,7 @@ std::pair<torch::Tensor, torch::Tensor> dit_adaln_fp8(
         sc_s_stride,
         eps);
   } else {
-    dit_adaln_fused_kernel<false, true><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
+    dit_adaln_fused_kernel<false, true, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
         const_cast<__mt_bfloat16*>(reinterpret_cast<const __mt_bfloat16*>(
             hidden.data_ptr<c10::BFloat16>())),
         nullptr,
@@ -1132,20 +1396,40 @@ torch::Tensor dit_gated_add_adaln_bf16(torch::Tensor& hidden_inout,
   const c10::DeviceGuard guard(hidden_inout.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden_inout.device().index()).stream();
-  dit_adaln_fused_kernel<true, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
-      reinterpret_cast<__mt_bfloat16*>(hidden_inout.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __mt_bfloat16*>(p.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const __mt_bfloat16*>(sc.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
-      nullptr,
-      nullptr,
-      seq_len,
-      g_b_stride,
-      g_s_stride,
-      sc_b_stride,
-      sc_s_stride,
-      eps);
+  const int64_t min_t128 = adaln_bf16_t128_min_rows();
+  const bool use_t128 = (min_t128 > 0 && rows >= min_t128);
+  const bool exact_r = adaln_exact_rsqrt();
+  const dim3 grid(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch));
+  auto* h_ptr =
+      reinterpret_cast<__mt_bfloat16*>(hidden_inout.data_ptr<c10::BFloat16>());
+  const auto* p_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(p.data_ptr<c10::BFloat16>());
+  const auto* g_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>());
+  const auto* sc_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(sc.data_ptr<c10::BFloat16>());
+  auto* o_ptr = reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>());
+  if (use_t128) {
+    if (exact_r) {
+      dit_adaln_fused_t128_kernel<true, false, true><<<grid, 128, 0, stream>>>(
+          h_ptr, p_ptr, g_ptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len,
+          g_b_stride, g_s_stride, sc_b_stride, sc_s_stride, eps);
+    } else {
+      dit_adaln_fused_t128_kernel<true, false, false><<<grid, 128, 0, stream>>>(
+          h_ptr, p_ptr, g_ptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len,
+          g_b_stride, g_s_stride, sc_b_stride, sc_s_stride, eps);
+    }
+  } else {
+    if (exact_r) {
+      dit_adaln_fused_kernel<true, false, true><<<grid, kThreads, 0, stream>>>(
+          h_ptr, p_ptr, g_ptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len,
+          g_b_stride, g_s_stride, sc_b_stride, sc_s_stride, eps);
+    } else {
+      dit_adaln_fused_kernel<true, false, false><<<grid, kThreads, 0, stream>>>(
+          h_ptr, p_ptr, g_ptr, sc_ptr, o_ptr, nullptr, nullptr, seq_len,
+          g_b_stride, g_s_stride, sc_b_stride, sc_s_stride, eps);
+    }
+  }
   C10_MUSA_CHECK(musaGetLastError());
   return out;
 }
@@ -1183,11 +1467,12 @@ std::pair<torch::Tensor, torch::Tensor> dit_gated_add_adaln_fp8(
   const auto stream =
       c10::musa::getCurrentMUSAStream(hidden_inout.device().index()).stream();
   if (rows > 256) {
-    dit_adaln_fused_fp8_t128_kernel<true><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), 128, 0, stream>>>(
+    dit_adaln_fused_t128_kernel<true, true, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), 128, 0, stream>>>(
         reinterpret_cast<__mt_bfloat16*>(hidden_inout.data_ptr<c10::BFloat16>()),
         reinterpret_cast<const __mt_bfloat16*>(p.data_ptr<c10::BFloat16>()),
         reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
         reinterpret_cast<const __mt_bfloat16*>(sc.data_ptr<c10::BFloat16>()),
+        nullptr,
         reinterpret_cast<uint64_t*>(out_q.data_ptr()),
         out_s.data_ptr<float>(),
         seq_len,
@@ -1197,7 +1482,7 @@ std::pair<torch::Tensor, torch::Tensor> dit_gated_add_adaln_fp8(
         sc_s_stride,
         eps);
   } else {
-    dit_adaln_fused_kernel<true, true><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
+    dit_adaln_fused_kernel<true, true, false><<<dim3(static_cast<uint32_t>(seq_len), static_cast<uint32_t>(batch)), kThreads, 0, stream>>>(
         reinterpret_cast<__mt_bfloat16*>(hidden_inout.data_ptr<c10::BFloat16>()),
         reinterpret_cast<const __mt_bfloat16*>(p.data_ptr<c10::BFloat16>()),
         reinterpret_cast<const __mt_bfloat16*>(g.data_ptr<c10::BFloat16>()),
@@ -1391,10 +1676,23 @@ torch::Tensor dit_swiglu_bf16(const torch::Tensor& input) {
   const c10::DeviceGuard guard(x.device());
   const auto stream =
       c10::musa::getCurrentMUSAStream(x.device().index()).stream();
-  dit_swiglu_bf16_vec8_kernel<<<rows, threads, 0, stream>>>(
-      reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>()),
-      width_vec);
+  const int32_t exp_mode = swiglu_exact_exp_mode();
+  const auto* x_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(x.data_ptr<c10::BFloat16>());
+  auto* o_ptr = reinterpret_cast<__mt_bfloat16*>(out.data_ptr<c10::BFloat16>());
+  if (exp_mode == 0) {
+    dit_swiglu_bf16_vec8_kernel<0><<<rows, threads, 0, stream>>>(
+        x_ptr, o_ptr, width_vec);
+  } else if (exp_mode == 2) {
+    dit_swiglu_bf16_vec8_kernel<2><<<rows, threads, 0, stream>>>(
+        x_ptr, o_ptr, width_vec);
+  } else if (exp_mode == 3) {
+    dit_swiglu_bf16_vec8_kernel<3><<<rows, threads, 0, stream>>>(
+        x_ptr, o_ptr, width_vec);
+  } else {
+    dit_swiglu_bf16_vec8_kernel<1><<<rows, threads, 0, stream>>>(
+        x_ptr, o_ptr, width_vec);
+  }
   C10_MUSA_CHECK(musaGetLastError());
   return out;
 }
@@ -1675,6 +1973,148 @@ torch::Tensor dit_taylor_add_adaln_bf16(torch::Tensor& hidden_inout,
       eps);
   C10_MUSA_CHECK(musaGetLastError());
   return out;
+}
+
+std::pair<torch::Tensor, torch::Tensor> dit_rms_norm_fp32_residual_bf16(
+    const torch::Tensor& input_bf16,
+    std::optional<torch::Tensor> residual_f32_opt,
+    const torch::Tensor& weight_bf16,
+    float eps) {
+  CHECK_EQ(input_bf16.dim(), 2);
+  CHECK(input_bf16.scalar_type() == torch::kBFloat16 &&
+        input_bf16.is_contiguous());
+  CHECK(weight_bf16.scalar_type() == torch::kBFloat16 &&
+        weight_bf16.is_contiguous());
+  const int64_t rows = input_bf16.size(0);
+  const int64_t dim = input_bf16.size(1);
+  CHECK_EQ(weight_bf16.numel(), dim);
+  CHECK_EQ(dim % 8, 0);
+
+  const bool has_res =
+      residual_f32_opt.has_value() && residual_f32_opt->defined();
+  torch::Tensor res_f32;
+  if (has_res) {
+    res_f32 = residual_f32_opt.value();
+    CHECK(res_f32.sizes() == input_bf16.sizes());
+    CHECK(res_f32.scalar_type() == torch::kFloat32 && res_f32.is_contiguous());
+  } else {
+    res_f32 = torch::empty(
+        input_bf16.sizes(), input_bf16.options().dtype(torch::kFloat32));
+  }
+  auto out_bf16 = torch::empty_like(input_bf16);
+  if (rows == 0) {
+    return {std::move(out_bf16), std::move(res_f32)};
+  }
+  const c10::DeviceGuard guard(input_bf16.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(input_bf16.device().index()).stream();
+  const auto* in_ptr = reinterpret_cast<const __mt_bfloat16*>(
+      input_bf16.data_ptr<c10::BFloat16>());
+  auto* res_ptr = res_f32.data_ptr<float>();
+  const auto* w_ptr = reinterpret_cast<const __mt_bfloat16*>(
+      weight_bf16.data_ptr<c10::BFloat16>());
+  auto* out_ptr =
+      reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr<c10::BFloat16>());
+  if (dim == kDim) {
+    if (has_res) {
+      dit_rms_norm_fp32_residual_4096_kernel<true>
+          <<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+              in_ptr, res_ptr, w_ptr, out_ptr, eps);
+    } else {
+      dit_rms_norm_fp32_residual_4096_kernel<false>
+          <<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+              in_ptr, res_ptr, w_ptr, out_ptr, eps);
+    }
+  } else {
+    const int64_t dim_vec = dim / 8;
+    if (has_res) {
+      dit_rms_norm_fp32_residual_generic_kernel<true>
+          <<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+              in_ptr, res_ptr, w_ptr, out_ptr, dim_vec, eps);
+    } else {
+      dit_rms_norm_fp32_residual_generic_kernel<false>
+          <<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+              in_ptr, res_ptr, w_ptr, out_ptr, dim_vec, eps);
+    }
+  }
+  C10_MUSA_CHECK(musaGetLastError());
+  return {std::move(out_bf16), std::move(res_f32)};
+}
+
+torch::Tensor dit_euler_update_fp32_acc_bf16(torch::Tensor& latents_f32,
+                                             const torch::Tensor& noise_bf16,
+                                             const torch::Tensor& delta_sigma) {
+  CHECK(latents_f32.sizes() == noise_bf16.sizes());
+  CHECK(latents_f32.scalar_type() == torch::kFloat32 &&
+        latents_f32.is_contiguous());
+  CHECK(noise_bf16.scalar_type() == torch::kBFloat16);
+  const auto n_c = noise_bf16.contiguous();
+  const auto dt_f = delta_sigma.scalar_type() == torch::kFloat32
+                        ? delta_sigma
+                        : delta_sigma.to(torch::kFloat32);
+  const int64_t numel = latents_f32.numel();
+  CHECK_EQ(numel % 8, 0);
+  auto out_bf16 = torch::empty_like(n_c);
+  if (numel == 0) {
+    return out_bf16;
+  }
+  const int64_t numel_vec = numel >> 3;
+  const int64_t blocks = (numel_vec + 255) / 256;
+  const c10::DeviceGuard guard(latents_f32.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(latents_f32.device().index()).stream();
+  dit_euler_update_fp32_acc_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(
+      latents_f32.data_ptr<float>(),
+      reinterpret_cast<const __mt_bfloat16*>(n_c.data_ptr<c10::BFloat16>()),
+      dt_f.data_ptr<float>(),
+      reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr<c10::BFloat16>()),
+      numel_vec);
+  C10_MUSA_CHECK(musaGetLastError());
+  return out_bf16;
+}
+
+torch::Tensor dit_cfg_euler_update_fp32_acc_bf16(
+    torch::Tensor& latents_f32,
+    const torch::Tensor& noise_pair_bf16,
+    const torch::Tensor& delta_sigma,
+    float cfg_scale) {
+  CHECK_EQ(latents_f32.dim(), 3);
+  CHECK_EQ(noise_pair_bf16.dim(), 3);
+  CHECK_EQ(latents_f32.size(0), 1);
+  CHECK_EQ(noise_pair_bf16.size(0), 2);
+  CHECK_EQ(latents_f32.size(1), noise_pair_bf16.size(1));
+  CHECK_EQ(latents_f32.size(2), noise_pair_bf16.size(2));
+  CHECK(latents_f32.scalar_type() == torch::kFloat32 &&
+        latents_f32.is_contiguous());
+  CHECK(noise_pair_bf16.scalar_type() == torch::kBFloat16);
+  const auto n_c = noise_pair_bf16.contiguous();
+  const auto dt_f = delta_sigma.scalar_type() == torch::kFloat32
+                        ? delta_sigma
+                        : delta_sigma.to(torch::kFloat32);
+  const int64_t numel = latents_f32.numel();
+  CHECK_EQ(numel % 8, 0);
+  auto out_bf16 = torch::empty(latents_f32.sizes(), n_c.options());
+  if (numel == 0) {
+    return out_bf16;
+  }
+  const int64_t numel_vec = numel >> 3;
+  const int64_t blocks = (numel_vec + 255) / 256;
+  const c10::DeviceGuard guard(latents_f32.device());
+  const auto stream =
+      c10::musa::getCurrentMUSAStream(latents_f32.device().index()).stream();
+  const auto* pos_ptr =
+      reinterpret_cast<const __mt_bfloat16*>(n_c.data_ptr<c10::BFloat16>());
+  const auto* neg_ptr = pos_ptr + numel;
+  dit_cfg_euler_update_fp32_acc_bf16_vec8_kernel<<<blocks, 256, 0, stream>>>(
+      latents_f32.data_ptr<float>(),
+      pos_ptr,
+      neg_ptr,
+      dt_f.data_ptr<float>(),
+      reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr<c10::BFloat16>()),
+      numel_vec,
+      cfg_scale);
+  C10_MUSA_CHECK(musaGetLastError());
+  return out_bf16;
 }
 
 }  // namespace xllm::kernel::musa

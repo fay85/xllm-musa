@@ -381,4 +381,36 @@ torch::Tensor dit_2d_sparse_lse_merge_unpack_out_bf16(
     const torch::Tensor& lse_glb,
     float glb_lse_bias);
 
+// Wave 8 Track B4: 2-Rank CFG P2P IPC direct exchange + fused CFG combine &
+// Euler update (replaces 42ms MCCL AllGather in CFG2xSP4 with 1-CTA <5us P2P,
+// 2 ping-pong slots, 100% MUSA Graph capture-safe).
+std::pair<torch::Tensor, torch::Tensor> dit_cfg_ipc_exchange_bf16(
+    const torch::Tensor& local_noise,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int64_t slot_bytes);
+
+torch::Tensor dit_cfg_ipc_combine_euler_bf16(
+    const torch::Tensor& sample,
+    const torch::Tensor& local_noise,
+    const torch::Tensor& delta_sigma,
+    float cfg_scale,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int64_t slot_bytes);
+
+// Wave 8 Track A3+B4: 2-Rank CFG P2P IPC combine + in-place FP32 latent
+// accumulation + BF16 output (100% MUSA Graph capture-safe).
+torch::Tensor dit_cfg_ipc_combine_euler_fp32_acc_bf16(
+    torch::Tensor& latents_f32,
+    const torch::Tensor& local_noise,
+    const torch::Tensor& delta_sigma,
+    float cfg_scale,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int64_t slot_bytes);
+
 }  // namespace xllm::kernel::musa

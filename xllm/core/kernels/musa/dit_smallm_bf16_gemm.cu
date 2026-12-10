@@ -103,6 +103,17 @@ bool env_m128_qkv_enabled() {
   return enabled;
 }
 
+bool env_m128_gateup_enabled() {
+  static const bool enabled =
+      read_env_flag("XLLM_DIT_SMALLM_M128_GATEUP", true);
+  return enabled;
+}
+
+bool env_m256_enabled() {
+  static const bool enabled = read_env_flag("XLLM_DIT_SMALLM_M256", true);
+  return enabled;
+}
+
 inline bool is_16b_aligned(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0;
 }
@@ -921,6 +932,11 @@ enum class SmallMShapeKind {
   k512ToOut,    // (128,  4096,  4096) - 0 workspace!
   k512MlpOut,   // (128,  4096, 12288) - SK=3 (fp32/bf16 partials)
   k512ToQkv,    // (128, 12288,  4096) - 0 workspace!
+  k512GateUp,   // (128, 24576,  4096) - 0 workspace! (Wave 8)
+  k256ToOut,    // (256,  4096,  4096) - 0 workspace! (Wave 8 CFG2xSP4 512)
+  k256MlpOut,   // (256,  4096, 12288) - 256x256 SK=3 (12 MiB <= 20 MiB ws)
+  k256ToQkv,    // (256, 12288,  4096) - 256x256 SK=1, 0 workspace!
+  k256GateUp,   // (256, 24576,  4096) - 256x256 SK=1, 0 workspace!
   k1024MlpOut,  // (512,  4096, 12288) - HybSK 128x256
   k1024GateUp,  // (512, 24576,  4096) - HybSK 256x256
 };
@@ -932,8 +948,14 @@ SmallMShapeKind classify_shape(int64_t M, int64_t N, int64_t K) {
     if (N == 12288 && K == 4096 && env_m128_qkv_enabled()) {
       return SmallMShapeKind::k512ToQkv;
     }
-    // Note: (128, 24576, 4096) 512_gate_up stays on muDNN NT (148.6 us in MUSA
-    // Graph vs 151.6 us custom) to ensure zero regression on every shape.
+    if (N == 24576 && K == 4096 && env_m128_gateup_enabled()) {
+      return SmallMShapeKind::k512GateUp;
+    }
+  } else if (M == 256 && env_m256_enabled()) {
+    if (N == 4096 && K == 4096) return SmallMShapeKind::k256ToOut;
+    if (N == 4096 && K == 12288) return SmallMShapeKind::k256MlpOut;
+    if (N == 12288 && K == 4096) return SmallMShapeKind::k256ToQkv;
+    if (N == 24576 && K == 4096) return SmallMShapeKind::k256GateUp;
   } else if (M == 512 && env_m512_enabled()) {
     if (N == 4096 && K == 12288) return SmallMShapeKind::k1024MlpOut;
     if (N == 24576 && K == 4096 && env_m512_gateup_enabled()) {
@@ -945,6 +967,7 @@ SmallMShapeKind classify_shape(int64_t M, int64_t N, int64_t K) {
 
 inline bool shape_needs_workspace(SmallMShapeKind kind) {
   return kind == SmallMShapeKind::k512MlpOut ||
+         kind == SmallMShapeKind::k256MlpOut ||
          kind == SmallMShapeKind::k1024MlpOut ||
          kind == SmallMShapeKind::k1024GateUp;
 }
@@ -1120,7 +1143,26 @@ torch::Tensor dit_smallm_bf16_gemm(const torch::Tensor& a,
       }
       break;
     case SmallMShapeKind::k512ToQkv:
+    case SmallMShapeKind::k512GateUp:
       launch_np<128, 224, 4, 1, float, TME::CacheHint::CACHE_NONE>(
+          ptr_a, ptr_b, ptr_d, nullptr, int(M), int(N), int(K), stream);
+      break;
+    case SmallMShapeKind::k256ToOut:
+      launch_np<128, 160, 4, 1, float, TME::CacheHint::CACHE_NONE>(
+          ptr_a, ptr_b, ptr_d, nullptr, int(M), int(N), int(K), stream);
+      break;
+    case SmallMShapeKind::k256MlpOut:
+      if (fp32_partials) {
+        launch_np<256, 256, 3, 3, float, TME::CacheHint::CACHE_NONE>(
+            ptr_a, ptr_b, ptr_d, st.d_partials, int(M), int(N), int(K), stream);
+      } else {
+        launch_np<256, 256, 3, 3, mutlass::bfloat16_t, TME::CacheHint::CACHE_NONE>(
+            ptr_a, ptr_b, ptr_d, st.d_partials, int(M), int(N), int(K), stream);
+      }
+      break;
+    case SmallMShapeKind::k256ToQkv:
+    case SmallMShapeKind::k256GateUp:
+      launch_np<256, 256, 3, 1, float, TME::CacheHint::CACHE_NONE>(
           ptr_a, ptr_b, ptr_d, nullptr, int(M), int(N), int(K), stream);
       break;
     case SmallMShapeKind::k1024MlpOut:

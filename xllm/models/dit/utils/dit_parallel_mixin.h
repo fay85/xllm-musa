@@ -72,6 +72,8 @@ class CFGParallelMixin {
     return {chunks[0], chunks[1]};
   }
 
+  ProcessGroup* cfg_group() const { return cfg_group_; }
+
  private:
   ProcessGroup* cfg_group_ = nullptr;
 };

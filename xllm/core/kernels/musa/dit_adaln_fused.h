@@ -16,6 +16,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <optional>
 #include <utility>
 
 namespace xllm::kernel::musa {
@@ -110,6 +111,29 @@ torch::Tensor dit_taylor_add_adaln_bf16(torch::Tensor& hidden_inout,
                                         const torch::Tensor& coeffs_f32,
                                         const torch::Tensor& scale,
                                         float eps);
+
+// Wave 8 Track A1: Fused FP32 residual stream accumulation + exact FP32 RMSNorm
+// for Qwen3-VL Text Encoder (weights/GEMMs stay BF16, 0 extra weight VRAM).
+// - When residual_f32_opt is nullopt (layer 0): allocates FP32 residual from
+//   input_bf16 and computes exact FP32 RMSNorm -> BF16 output.
+// - When residual_f32_opt is defined (FP32): updates residual_f32 += fp32(input_bf16)
+//   in-place and computes exact FP32 RMSNorm -> BF16 output.
+std::pair<torch::Tensor, torch::Tensor> dit_rms_norm_fp32_residual_bf16(
+    const torch::Tensor& input_bf16,
+    std::optional<torch::Tensor> residual_f32_opt,
+    const torch::Tensor& weight_bf16,
+    float eps);
+
+// Wave 8 Track A3: In-place FP32 latent Euler update -> BF16 output for DiT.
+torch::Tensor dit_euler_update_fp32_acc_bf16(torch::Tensor& latents_f32,
+                                             const torch::Tensor& noise_bf16,
+                                             const torch::Tensor& delta_sigma);
+
+torch::Tensor dit_cfg_euler_update_fp32_acc_bf16(
+    torch::Tensor& latents_f32,
+    const torch::Tensor& noise_pair_bf16,
+    const torch::Tensor& delta_sigma,
+    float cfg_scale);
 
 }  // namespace xllm::kernel::musa
 

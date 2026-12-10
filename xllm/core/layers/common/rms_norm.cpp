@@ -17,12 +17,30 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#if defined(USE_MUSA)
+#include "core/kernels/musa/dit_adaln_fused.h"
+#endif
 #include "kernels/ops_api.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 
 namespace xllm {
 namespace layer {
+
+namespace {
+thread_local bool g_fp32_residual_active = false;
+}  // namespace
+
+ScopedFp32ResidualGuard::ScopedFp32ResidualGuard(bool enabled)
+    : prev_(g_fp32_residual_active) {
+  g_fp32_residual_active = enabled;
+}
+
+ScopedFp32ResidualGuard::~ScopedFp32ResidualGuard() {
+  g_fp32_residual_active = prev_;
+}
+
+bool ScopedFp32ResidualGuard::active() { return g_fp32_residual_active; }
 
 const static std::string kLayerNormMode = "layernorm";
 const static std::string kRmsNormMode = "rmsnorm";
@@ -41,11 +59,65 @@ RMSNormImpl::RMSNormImpl(const ModelContext& context)
                   context.get_model_args().rms_norm_eps(),
                   context.get_tensor_options()) {}
 
+std::tuple<torch::Tensor, std::optional<torch::Tensor>>
+RMSNormImpl::forward_fp32_init(torch::Tensor& input) {
+  auto org_shape = input.sizes().vec();
+  auto inp_2d = input.reshape({-1, norm_dim_});
+#if defined(USE_MUSA)
+  if (mode_ == kRmsNormMode && !bias_.defined() &&
+      inp_2d.device().type() == torch::kPrivateUse1 &&
+      inp_2d.scalar_type() == torch::kBFloat16 &&
+      weight_.scalar_type() == torch::kBFloat16 && (norm_dim_ % 8) == 0) {
+    auto [out, res_f32] = xllm::kernel::musa::dit_rms_norm_fp32_residual_bf16(
+        inp_2d.contiguous(), std::nullopt, weight_, static_cast<float>(eps_));
+    return std::make_tuple(out.view(org_shape),
+                           std::optional<torch::Tensor>(res_f32.view(org_shape)));
+  }
+#endif
+  auto res_f32 = inp_2d.to(torch::kFloat32);
+  auto inv_rms = torch::rsqrt(res_f32.pow(2).mean(-1, /*keepdim=*/true) + eps_);
+  auto out = (res_f32 * inv_rms * weight_.to(torch::kFloat32)).to(input.scalar_type());
+  return std::make_tuple(out.view(org_shape),
+                         std::optional<torch::Tensor>(res_f32.view(org_shape)));
+}
+
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> RMSNormImpl::forward(
     torch::Tensor& input,
     std::optional<torch::Tensor> residual,
     std::optional<torch::Tensor> inplace_output) {
   auto org_shape = input.sizes().vec();
+
+  // FP32 residual stream fast-path: triggered strictly when caller passes an
+  // FP32 residual tensor alongside BF16 input (never touches QK RMSNorm or
+  // standard BF16 LLM serving paths).
+  if (residual.has_value() &&
+      residual->scalar_type() == torch::kFloat32 &&
+      input.scalar_type() == torch::kBFloat16 &&
+      mode_ == kRmsNormMode && !bias_.defined() && !inplace_output.has_value()) {
+    auto inp_2d = input.reshape({-1, norm_dim_});
+    auto res_2d = residual->reshape({-1, norm_dim_});
+#if defined(USE_MUSA)
+    if (inp_2d.device().type() == torch::kPrivateUse1 &&
+        weight_.scalar_type() == torch::kBFloat16 && (norm_dim_ % 8) == 0) {
+      auto [out, res_f32] = xllm::kernel::musa::dit_rms_norm_fp32_residual_bf16(
+          inp_2d.contiguous(),
+          res_2d.contiguous(),
+          weight_,
+          static_cast<float>(eps_));
+      return std::make_tuple(
+          out.view(org_shape),
+          std::optional<torch::Tensor>(res_f32.view(org_shape)));
+    }
+#endif
+    res_2d.add_(inp_2d.to(torch::kFloat32));
+    auto inv_rms =
+        torch::rsqrt(res_2d.pow(2).mean(-1, /*keepdim=*/true) + eps_);
+    auto out = (res_2d * inv_rms * weight_.to(torch::kFloat32))
+                   .to(input.scalar_type());
+    return std::make_tuple(
+        out.view(org_shape),
+        std::optional<torch::Tensor>(res_2d.view(org_shape)));
+  }
 
   input = input.reshape({-1, norm_dim_});
 

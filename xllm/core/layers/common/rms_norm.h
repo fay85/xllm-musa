@@ -24,6 +24,20 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
+// Thread-local RAII guard enabling FP32 residual stream + FP32 RMSNorm inside
+// scoped decoder stacks (e.g., Qwen3-VL Text Encoder in Qwen-Image-2.1).
+class ScopedFp32ResidualGuard {
+ public:
+  explicit ScopedFp32ResidualGuard(bool enabled = true);
+  ~ScopedFp32ResidualGuard();
+  ScopedFp32ResidualGuard(const ScopedFp32ResidualGuard&) = delete;
+  ScopedFp32ResidualGuard& operator=(const ScopedFp32ResidualGuard&) = delete;
+  static bool active();
+
+ private:
+  bool prev_;
+};
+
 class RMSNormImpl : public torch::nn::Module {
  public:
   RMSNormImpl(int64_t dim, double eps, const torch::TensorOptions& options);
@@ -34,6 +48,11 @@ class RMSNormImpl : public torch::nn::Module {
       torch::Tensor& input,
       std::optional<torch::Tensor> residual = std::nullopt,
       std::optional<torch::Tensor> inplace_output = std::nullopt);
+
+  // Layer-0 initializer for FP32 residual stream: promotes input to FP32
+  // residual and returns (normalized_bf16_output, residual_fp32).
+  std::tuple<torch::Tensor, std::optional<torch::Tensor>> forward_fp32_init(
+      torch::Tensor& input);
 
   // Fused forward with FP8 quantization output (for static quantization)
   // Returns: (fp8_quantized_output, updated_residual)

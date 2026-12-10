@@ -145,7 +145,6 @@ set_source_files_properties(
   fp8_act_quant.cu
   dit_fp8.cu
   dit_rope.cu
-  dit_adaln_fused.cu
   dit_vae.cu
   PROPERTIES
     COMPILE_OPTIONS "-ffast-math"

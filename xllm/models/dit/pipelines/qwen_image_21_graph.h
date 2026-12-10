@@ -49,6 +49,7 @@ struct DecodeGraphKey {
   int32_t sp_size;
   int32_t tp_size;
   bool use_taylorseer;
+  bool fp32_latents = false;
   bool operator==(const DecodeGraphKey&) const = default;
 };
 
@@ -111,7 +112,8 @@ class DecodeGraph final {
                     const EagerStep& eager_step,
                     const DecodeStep& decode_step,
                     ProcessGroup* sync_group = nullptr,
-                    int64_t start_step = 1) {
+                    int64_t start_step = 1,
+                    const torch::Tensor& prefilled_f32 = torch::Tensor{}) {
     const c10::DeviceIndex index = prefilled.device().index();
     const auto caller_stream = c10::musa::getCurrentMUSAStream(index);
     const auto replay_stream = ensure_stream(index);
@@ -126,30 +128,42 @@ class DecodeGraph final {
 
     if (capture_failed_) {
       return run_eager(
-          prefilled, timesteps, eager_step, replay_stream, caller_stream);
+          prefilled, timesteps, eager_step, replay_stream, caller_stream, start_step);
     }
 
     const int64_t steps = timesteps.size(0);
     const auto deltas = sigmas.slice(0, 1) - sigmas.slice(0, 0, steps);
+    const bool use_f32 = prefilled_f32.defined();
     const bool cache_hit = latents_.defined();
 
     double capture_ms = 0.0;
     if (!cache_hit) {
       latents_ = torch::empty_like(prefilled);
+      if (use_f32) {
+        latents_f32_ = torch::empty_like(prefilled_f32);
+      } else {
+        latents_f32_.reset();
+      }
       timestep_ = torch::empty({}, timesteps.options());
       delta_ = torch::empty({}, sigmas.options());
       // Initialize valid scalars & warm up lazy FFI/MCCL/allocator state.
       latents_.copy_(prefilled);
+      if (use_f32) {
+        latents_f32_.copy_(prefilled_f32);
+      }
       timestep_.copy_(timesteps[start_step]);
       delta_.copy_(deltas[start_step]);
-      (void)decode_step(latents_, timestep_, delta_);
+      (void)decode_step(latents_, latents_f32_, timestep_, delta_);
       latents_.copy_(prefilled);
+      if (use_f32) {
+        latents_f32_.copy_(prefilled_f32);
+      }
       replay_stream.synchronize();
       Timer capture_timer;
       bool local_ok = false;
       try {
         graph_.capture_begin(shared_pool_, musaStreamCaptureModeRelaxed);
-        latents_.copy_(decode_step(latents_, timestep_, delta_));
+        latents_.copy_(decode_step(latents_, latents_f32_, timestep_, delta_));
         graph_.capture_end();
         local_ok = true;
       } catch (const std::exception& error) {
@@ -169,6 +183,7 @@ class DecodeGraph final {
         }
         capture_failed_ = true;
         latents_.reset();
+        latents_f32_.reset();
         timestep_.reset();
         delta_.reset();
         return run_eager(
@@ -177,8 +192,14 @@ class DecodeGraph final {
       capture_ms = capture_timer.elapsed_seconds() * 1000.0;
       // Restore prefilled latents in case capture mutated the buffer in place.
       latents_.copy_(prefilled);
+      if (use_f32) {
+        latents_f32_.copy_(prefilled_f32);
+      }
     } else {
       latents_.copy_(prefilled);
+      if (use_f32) {
+        latents_f32_.copy_(prefilled_f32);
+      }
     }
 
     for (int64_t i = start_step; i < steps; ++i) {
@@ -192,6 +213,7 @@ class DecodeGraph final {
               << " negative_prefix=" << key_.negative_prefix
               << " sp_size=" << key_.sp_size
               << " tp_size=" << key_.tp_size
+              << " fp32_latents=" << use_f32
               << " graph_hit=" << cache_hit << " replay_steps=" << (steps - start_step)
               << " capture_ms=" << capture_ms;
     auto result = latents_.clone();
@@ -677,6 +699,7 @@ class DecodeGraph final {
   at::musa::MUSAEvent last_done_;
   bool has_last_done_ = false;
   torch::Tensor latents_;
+  torch::Tensor latents_f32_;
   torch::Tensor timestep_;
   torch::Tensor delta_;
   MusaGraphHandle graph_;

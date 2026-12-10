@@ -112,7 +112,8 @@ class ProcessGroupImpl : public ProcessGroup {
       custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
           local_rank, rank_size, "dit_tp_group", device, store);
     }
-    if (group_name == "sp_group" || group_name == "vae_group") {
+    if (group_name == "sp_group" || group_name == "vae_group" ||
+        group_name == "cfg_group") {
       init_sp_ipc(local_rank, rank_size, group_name, device, store);
     }
   }
@@ -261,19 +262,24 @@ class ProcessGroupImpl : public ProcessGroup {
       }
     }
 
-    // 2) Allocate symmetric signal (64 KiB) + staging (64 MiB) IPC buffers.
+    // 2) Allocate symmetric signal (64 KiB) + staging IPC buffers.
     const c10::DeviceGuard guard(device);
     constexpr int64_t kSignalBytes = 65536;
     const bool is_vae = (group_name == "vae_group");
-    const bool large_sp = (!is_vae && rank_size <= 4);
+    const bool is_cfg = (group_name == "cfg_group");
+    const bool large_sp = (!is_vae && !is_cfg && rank_size <= 4);
     const int64_t kSlotBytes =
-        is_vae ? (16LL * 1024 * 1024)
-               : (large_sp ? (144LL * 1024 * 1024) : (64LL * 1024 * 1024));
+        is_cfg ? (2LL * 1024 * 1024)
+               : (is_vae ? (16LL * 1024 * 1024)
+                         : (large_sp ? (144LL * 1024 * 1024)
+                                     : (64LL * 1024 * 1024)));
     // sp_group: 160 MiB for SP8 (2x(60+20) MiB), 288 MiB for SP4/SP2 (2x(108+36) MiB,
-    // unlocking CFG2xSP4 2048x2048 direct push without MCCL fallback); vae_group: 2x16 MiB.
+    // unlocking CFG2xSP4 2048x2048 direct push without MCCL fallback);
+    // vae_group: 2x16 MiB; cfg_group: 2x2 MiB ping-pong slots for 2-rank noise exchange.
     const int64_t kStagingBytes =
-        is_vae ? (2 * kSlotBytes)
-               : (large_sp ? (288LL * 1024 * 1024) : (160LL * 1024 * 1024));
+        (is_cfg || is_vae) ? (2 * kSlotBytes)
+                           : (large_sp ? (288LL * 1024 * 1024)
+                                       : (160LL * 1024 * 1024));
     void* local_sig = nullptr;
     void* local_buf = nullptr;
     musaIpcMemHandle_t sig_h{};

@@ -2310,6 +2310,171 @@ __global__ void dit_2d_sparse_lse_merge_unpack_out_kernel(
       *reinterpret_cast<const uint4*>(&merged);
 }
 
+// Wave 8 Track B4: 1-CTA 2-Rank CFG P2P IPC direct exchange (2 ping-pong slots,
+// 1 barrier per call, 100% MUSA Graph capture-safe & race-free).
+__global__ void __launch_bounds__(512, 1)
+dit_cfg_ipc_exchange_bf16_kernel(
+    const uint4* __restrict__ local_noise,
+    uint4* __restrict__ peer_staging,
+    const uint4* __restrict__ local_staging,
+    uint4* __restrict__ peer_out,
+    SpIpcSignal* __restrict__ self_sg,
+    SpIpcSignal* __restrict__ peer_sg,
+    int32_t rank,
+    int64_t numel_u4,
+    int64_t slot_u4_stride) {
+  __shared__ uint32_t s_f;
+  if (threadIdx.x == 0) {
+    s_f = self_sg->v2_flag[2] + 1u;
+  }
+  __syncthreads();
+  const uint32_t f = s_f;
+  const int64_t slot_off = static_cast<int64_t>(f & 1u) * slot_u4_stride;
+  uint4* dst_peer = peer_staging + slot_off;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < numel_u4;
+       i += static_cast<int64_t>(blockDim.x)) {
+    sp_v2_store_u4(&dst_peer[i], local_noise[i]);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int32_t peer = 1 - rank;
+    flushInv_byp();
+    volatile_store(f, &peer_sg->v2_peer_flag[2][rank]);
+    while (sp_v2_poll_u32(&self_sg->v2_peer_flag[2][peer]) != f) {}
+    flushInv_byp();
+    self_sg->v2_flag[2] = f;
+  }
+  __syncthreads();
+  const uint4* src_local = local_staging + slot_off;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < numel_u4;
+       i += static_cast<int64_t>(blockDim.x)) {
+    peer_out[i] = src_local[i];
+  }
+}
+
+__global__ void __launch_bounds__(512, 1)
+dit_cfg_ipc_combine_euler_bf16_kernel(
+    const uint4* __restrict__ sample,
+    const uint4* __restrict__ local_noise,
+    const float* __restrict__ delta_sigma,
+    uint4* __restrict__ peer_staging,
+    const uint4* __restrict__ local_staging,
+    uint4* __restrict__ out,
+    SpIpcSignal* __restrict__ self_sg,
+    SpIpcSignal* __restrict__ peer_sg,
+    int32_t rank,
+    int64_t numel_u4,
+    int64_t slot_u4_stride,
+    float cfg_scale) {
+  typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
+  typedef float f32x8_t __attribute__((ext_vector_type(8)));
+
+  __shared__ uint32_t s_f;
+  if (threadIdx.x == 0) {
+    s_f = self_sg->v2_flag[2] + 1u;
+  }
+  __syncthreads();
+  const uint32_t f = s_f;
+  const int64_t slot_off = static_cast<int64_t>(f & 1u) * slot_u4_stride;
+  uint4* dst_peer = peer_staging + slot_off;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < numel_u4;
+       i += static_cast<int64_t>(blockDim.x)) {
+    sp_v2_store_u4(&dst_peer[i], local_noise[i]);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int32_t peer = 1 - rank;
+    flushInv_byp();
+    volatile_store(f, &peer_sg->v2_peer_flag[2][rank]);
+    while (sp_v2_poll_u32(&self_sg->v2_peer_flag[2][peer]) != f) {}
+    flushInv_byp();
+    self_sg->v2_flag[2] = f;
+  }
+  __syncthreads();
+  const uint4* src_local = local_staging + slot_off;
+  const float dt = delta_sigma[0];
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < numel_u4;
+       i += static_cast<int64_t>(blockDim.x)) {
+    const uint4 u_loc = local_noise[i];
+    const uint4 u_rem = src_local[i];
+    const uint4 u_s = sample[i];
+    const bf16x8_t v_pos =
+        *reinterpret_cast<const bf16x8_t*>(rank == 0 ? &u_loc : &u_rem);
+    const bf16x8_t v_neg =
+        *reinterpret_cast<const bf16x8_t*>(rank == 0 ? &u_rem : &u_loc);
+    const f32x8_t fp = __builtin_convertvector(v_pos, f32x8_t);
+    const f32x8_t fn = __builtin_convertvector(v_neg, f32x8_t);
+    // Bit-exact match with combine_cfg_noise BF16 rounding + FP32 Euler -> BF16.
+    const bf16x8_t comb_bf16 =
+        __builtin_convertvector(fn + cfg_scale * (fp - fn), bf16x8_t);
+    const f32x8_t comb = __builtin_convertvector(comb_bf16, f32x8_t);
+    const f32x8_t fs =
+        __builtin_convertvector(*reinterpret_cast<const bf16x8_t*>(&u_s), f32x8_t);
+    const bf16x8_t nxt = __builtin_convertvector(fs + dt * comb, bf16x8_t);
+    out[i] = *reinterpret_cast<const uint4*>(&nxt);
+  }
+}
+
+__global__ void __launch_bounds__(512, 1)
+dit_cfg_ipc_combine_euler_fp32_acc_bf16_kernel(
+    float* __restrict__ latents_f32,
+    const uint4* __restrict__ local_noise,
+    const float* __restrict__ delta_sigma,
+    uint4* __restrict__ peer_staging,
+    const uint4* __restrict__ local_staging,
+    uint4* __restrict__ out,
+    SpIpcSignal* __restrict__ self_sg,
+    SpIpcSignal* __restrict__ peer_sg,
+    int32_t rank,
+    int64_t numel_u4,
+    int64_t slot_u4_stride,
+    float cfg_scale) {
+  typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
+  typedef float f32x8_t __attribute__((ext_vector_type(8)));
+
+  __shared__ uint32_t s_f;
+  if (threadIdx.x == 0) {
+    s_f = self_sg->v2_flag[2] + 1u;
+  }
+  __syncthreads();
+  const uint32_t f = s_f;
+  const int64_t slot_off = static_cast<int64_t>(f & 1u) * slot_u4_stride;
+  uint4* dst_peer = peer_staging + slot_off;
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < numel_u4;
+       i += static_cast<int64_t>(blockDim.x)) {
+    sp_v2_store_u4(&dst_peer[i], local_noise[i]);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int32_t peer = 1 - rank;
+    flushInv_byp();
+    volatile_store(f, &peer_sg->v2_peer_flag[2][rank]);
+    while (sp_v2_poll_u32(&self_sg->v2_peer_flag[2][peer]) != f) {}
+    flushInv_byp();
+    self_sg->v2_flag[2] = f;
+  }
+  __syncthreads();
+  const uint4* src_local = local_staging + slot_off;
+  f32x8_t* lat_v = reinterpret_cast<f32x8_t*>(latents_f32);
+  const float dt = delta_sigma[0];
+  for (int64_t i = static_cast<int64_t>(threadIdx.x); i < numel_u4;
+       i += static_cast<int64_t>(blockDim.x)) {
+    const uint4 u_loc = local_noise[i];
+    const uint4 u_rem = src_local[i];
+    const bf16x8_t v_pos =
+        *reinterpret_cast<const bf16x8_t*>(rank == 0 ? &u_loc : &u_rem);
+    const bf16x8_t v_neg =
+        *reinterpret_cast<const bf16x8_t*>(rank == 0 ? &u_rem : &u_loc);
+    const f32x8_t fp = __builtin_convertvector(v_pos, f32x8_t);
+    const f32x8_t fn = __builtin_convertvector(v_neg, f32x8_t);
+    const f32x8_t comb = fn + cfg_scale * (fp - fn);
+    const f32x8_t next = lat_v[i] + dt * comb;
+    lat_v[i] = next;
+    const bf16x8_t nxt_bf16 = __builtin_convertvector(next, bf16x8_t);
+    out[i] = *reinterpret_cast<const uint4*>(&nxt_bf16);
+  }
+}
+
 }  // namespace
 
 std::pair<torch::Tensor, torch::Tensor> dit_interleaved_rope_bf16(
@@ -4030,6 +4195,134 @@ torch::Tensor dit_2d_sparse_lse_merge_unpack_out_bf16(
       glb_lse_bias);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out_full;
+}
+
+std::pair<torch::Tensor, torch::Tensor> dit_cfg_ipc_exchange_bf16(
+    const torch::Tensor& local_noise,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int64_t slot_bytes) {
+  CHECK(rank == 0 || rank == 1);
+  CHECK(local_noise.scalar_type() == torch::kBFloat16);
+  const auto loc_c = local_noise.contiguous();
+  const int64_t numel = loc_c.numel();
+  const int64_t nbytes = numel * 2;
+  CHECK_EQ(numel % 8, 0);
+  CHECK_LE(nbytes, slot_bytes);
+  auto peer_out = torch::empty_like(loc_c);
+  if (numel == 0) {
+    return rank == 0 ? std::make_pair(loc_c, peer_out)
+                     : std::make_pair(peer_out, loc_c);
+  }
+  const int32_t peer = 1 - rank;
+  const at::cuda::OptionalCUDAGuard guard(loc_c.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dit_cfg_ipc_exchange_bf16_kernel<<<1, 512, 0, stream>>>(
+      reinterpret_cast<const uint4*>(loc_c.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<uint4*>(peer_staging[peer]),
+      reinterpret_cast<const uint4*>(peer_staging[rank]),
+      reinterpret_cast<uint4*>(peer_out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<SpIpcSignal*>(peer_signals[rank]),
+      reinterpret_cast<SpIpcSignal*>(peer_signals[peer]),
+      rank,
+      numel >> 3,
+      slot_bytes >> 4);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return rank == 0 ? std::make_pair(loc_c, peer_out)
+                   : std::make_pair(peer_out, loc_c);
+}
+
+torch::Tensor dit_cfg_ipc_combine_euler_bf16(
+    const torch::Tensor& sample,
+    const torch::Tensor& local_noise,
+    const torch::Tensor& delta_sigma,
+    float cfg_scale,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int64_t slot_bytes) {
+  CHECK(rank == 0 || rank == 1);
+  CHECK(sample.sizes() == local_noise.sizes());
+  CHECK(sample.scalar_type() == torch::kBFloat16);
+  CHECK(local_noise.scalar_type() == torch::kBFloat16);
+  const auto s_c = sample.contiguous();
+  const auto loc_c = local_noise.contiguous();
+  const auto dt_f = delta_sigma.scalar_type() == torch::kFloat32
+                        ? delta_sigma
+                        : delta_sigma.to(torch::kFloat32);
+  const int64_t numel = s_c.numel();
+  const int64_t nbytes = numel * 2;
+  CHECK_EQ(numel % 8, 0);
+  CHECK_LE(nbytes, slot_bytes);
+  auto out = torch::empty_like(s_c);
+  if (numel == 0) {
+    return out;
+  }
+  const int32_t peer = 1 - rank;
+  const at::cuda::OptionalCUDAGuard guard(s_c.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dit_cfg_ipc_combine_euler_bf16_kernel<<<1, 512, 0, stream>>>(
+      reinterpret_cast<const uint4*>(s_c.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const uint4*>(loc_c.data_ptr<c10::BFloat16>()),
+      dt_f.data_ptr<float>(),
+      reinterpret_cast<uint4*>(peer_staging[peer]),
+      reinterpret_cast<const uint4*>(peer_staging[rank]),
+      reinterpret_cast<uint4*>(out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<SpIpcSignal*>(peer_signals[rank]),
+      reinterpret_cast<SpIpcSignal*>(peer_signals[peer]),
+      rank,
+      numel >> 3,
+      slot_bytes >> 4,
+      cfg_scale);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor dit_cfg_ipc_combine_euler_fp32_acc_bf16(
+    torch::Tensor& latents_f32,
+    const torch::Tensor& local_noise,
+    const torch::Tensor& delta_sigma,
+    float cfg_scale,
+    void* const* peer_staging,
+    void* const* peer_signals,
+    int32_t rank,
+    int64_t slot_bytes) {
+  CHECK(rank == 0 || rank == 1);
+  CHECK(latents_f32.sizes() == local_noise.sizes());
+  CHECK(latents_f32.scalar_type() == torch::kFloat32 &&
+        latents_f32.is_contiguous());
+  CHECK(local_noise.scalar_type() == torch::kBFloat16);
+  const auto loc_c = local_noise.contiguous();
+  const auto dt_f = delta_sigma.scalar_type() == torch::kFloat32
+                        ? delta_sigma
+                        : delta_sigma.to(torch::kFloat32);
+  const int64_t numel = latents_f32.numel();
+  const int64_t nbytes = numel * 2;
+  CHECK_EQ(numel % 8, 0);
+  CHECK_LE(nbytes, slot_bytes);
+  auto out = torch::empty_like(loc_c);
+  if (numel == 0) {
+    return out;
+  }
+  const int32_t peer = 1 - rank;
+  const at::cuda::OptionalCUDAGuard guard(latents_f32.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dit_cfg_ipc_combine_euler_fp32_acc_bf16_kernel<<<1, 512, 0, stream>>>(
+      latents_f32.data_ptr<float>(),
+      reinterpret_cast<const uint4*>(loc_c.data_ptr<c10::BFloat16>()),
+      dt_f.data_ptr<float>(),
+      reinterpret_cast<uint4*>(peer_staging[peer]),
+      reinterpret_cast<const uint4*>(peer_staging[rank]),
+      reinterpret_cast<uint4*>(out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<SpIpcSignal*>(peer_signals[rank]),
+      reinterpret_cast<SpIpcSignal*>(peer_signals[peer]),
+      rank,
+      numel >> 3,
+      slot_bytes >> 4,
+      cfg_scale);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 }  // namespace xllm::kernel::musa
