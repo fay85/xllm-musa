@@ -41,8 +41,14 @@ limitations under the License.
 
 #include <shared_mutex>
 
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
+
+#include <unordered_map>
+
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/platform/musa/musa_layer_synchronizer.h"
+#include "core/platform/shared_vmm_allocator.h"
+#include "core/platform/vmm_torch_allocator.h"
 #endif
 
 #if defined(USE_NPU)
@@ -58,6 +64,61 @@ namespace py = pybind11;
 
 namespace xllm {
 namespace {
+
+#if defined(USE_MUSA)
+class MusaVmmGraphPool final {
+ public:
+  explicit MusaVmmGraphPool(c10::DeviceIndex device_index)
+      : device_index_(device_index) {
+    allocator_ = std::make_unique<xllm::SharedVMMAllocator>();
+    allocator_->init(device_index_);
+    CHECK(allocator_->is_initialized())
+        << "SharedVMMAllocator init failed for device " << static_cast<int>(device_index_);
+    torch_allocator_ =
+        std::make_unique<xllm::VMMTorchAllocator>(allocator_.get());
+    LOG(INFO) << "PythonV2 created MUSA VMM graph pool on device "
+              << static_cast<int>(device_index_);
+  }
+
+  ~MusaVmmGraphPool() {
+    reset();
+  }
+
+  std::pair<uint64_t, uint64_t> prepare_shape_pool(uint32_t shape_id) {
+    allocator_->switch_to_new_virtual_space();
+    auto found = mempools_by_shape_.find(shape_id);
+    if (found != mempools_by_shape_.end() && found->second) {
+      auto id = found->second->id();
+      return {static_cast<uint64_t>(id.first),
+              static_cast<uint64_t>(id.second)};
+    }
+    auto pool = std::make_unique<c10::musa::MemPool>(torch_allocator_.get(),
+                                                     /*is_user_created=*/true);
+    auto id = pool->id();
+    mempools_by_shape_[shape_id] = std::move(pool);
+    return {static_cast<uint64_t>(id.first), static_cast<uint64_t>(id.second)};
+  }
+
+  size_t high_water_mark_bytes() const {
+    return allocator_ ? allocator_->high_water_mark() : 0;
+  }
+
+  size_t mapped_bytes() const {
+    return allocator_ ? allocator_->mapped_size() : 0;
+  }
+
+  void reset() {
+    mempools_by_shape_.clear();
+  }
+
+ private:
+  c10::DeviceIndex device_index_ = 0;
+  std::unique_ptr<xllm::SharedVMMAllocator> allocator_;
+  std::unique_ptr<xllm::VMMTorchAllocator> torch_allocator_;
+  std::unordered_map<uint32_t, std::unique_ptr<c10::musa::MemPool>>
+      mempools_by_shape_;
+};
+#endif
 
 #if defined(USE_NPU) || defined(USE_MUSA)
 class DeviceCaptureGuard final {
@@ -261,6 +322,14 @@ void register_xllm_runtime_module(py::module_& m) {
     py_causal_lm->eplb_wait_batch_isend_irecv();
   });
 
+#if defined(USE_MUSA)
+  py::class_<MusaVmmGraphPool>(m, "MusaVmmGraphPool")
+      .def(py::init<c10::DeviceIndex>())
+      .def("prepare_shape_pool", &MusaVmmGraphPool::prepare_shape_pool)
+      .def("high_water_mark_bytes", &MusaVmmGraphPool::high_water_mark_bytes)
+      .def("mapped_bytes", &MusaVmmGraphPool::mapped_bytes)
+      .def("reset", &MusaVmmGraphPool::reset);
+#endif
 #if defined(USE_NPU) || defined(USE_MUSA)
   py::class_<DeviceCaptureGuard>(m, "DeviceCaptureGuard")
       .def(py::init<c10::DeviceIndex>())

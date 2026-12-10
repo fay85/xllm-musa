@@ -670,6 +670,8 @@ py::dict PyCausalLM::build_config_dict(
   // target reads this to publish its capture through a persistent buffer
   // instead of returning the tuple the graph runner cannot accept.
   d["enable_graph_aux_hidden_states"] = allow_graph_aux_hidden_states;
+  d["enable_graph_vmm_pool"] =
+      ExecutionConfig::get_instance().enable_graph_vmm_pool();
   // Engram host-offload switches, forwarded as the raw JSON string; the Python
   // executor parses/validates it (xllm/python/models/engram_config.py).
   d["engram_config"] = ModelConfig::get_instance().engram_config();

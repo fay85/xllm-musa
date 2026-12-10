@@ -120,6 +120,9 @@ class MusaGraphRunner:
         self._lock = Lock()
         self._stream: object | None = None
         self._pool: object | None = None
+        self._enable_vmm_pool = bool(config.model_config.get("enable_graph_vmm_pool", False))
+        self._vmm_pool: object | None = None
+        self._capture_shape_id: int = 0
         self._capture_snapshots: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = ()
         self._dp_size = int(config.model_config.get("dp_size", 1))
         self._dp_rank = int(config.model_config.get("dp_rank", 0))
@@ -342,6 +345,7 @@ class MusaGraphRunner:
                 return cast(StageOutput, self.model(tokens, positions, embedding))
 
         self._capture_snapshots = snapshots
+        self._capture_shape_id = rows
         try:
             entry.graph, entry.output = self._capture(forward)
         finally:
@@ -365,10 +369,20 @@ class MusaGraphRunner:
         index = self.config.device.index
         if index is None:
             index = torch.musa.current_device()
+        capture_pool = self._pool
+        if self._enable_vmm_pool and hasattr(xllm_runtime, "MusaVmmGraphPool"):
+            if self._vmm_pool is None:
+                self._vmm_pool = xllm_runtime.MusaVmmGraphPool(index)
+            capture_pool = self._vmm_pool.prepare_shape_pool(self._capture_shape_id)
         with (
             xllm_runtime.DeviceCaptureGuard(index),
             registration.capture(),
-            torch.musa.graph(graph, stream=self._stream, pool=self._pool),
+            torch.musa.graph(
+                graph,
+                stream=self._stream,
+                pool=capture_pool,
+                capture_error_mode="relaxed",
+            ),
         ):
             output = forward()
         graph._tp_norm_resources = registration.bind()
@@ -415,5 +429,8 @@ class MusaGraphRunner:
             for entry in self._entries.values():
                 entry.graph.reset()
             self._entries.clear()
+            if self._vmm_pool is not None:
+                self._vmm_pool.reset()
+                self._vmm_pool = None
             self._stream = self._pool = None
             self.last_graph_rows = None
