@@ -28,9 +28,15 @@ from xllm.python_v2.model_executor.model_output import StageOutput
 class EagerRunner:
     last_graph_rows: int | None = None
 
-    def __init__(self, model: nn.Module, builders: Sequence[ExecutionMetadataBuilder]) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        builders: Sequence[ExecutionMetadataBuilder],
+        piecewise_runner: object | None = None,
+    ) -> None:
         self.model = model
         self.builders = tuple(builders)
+        self._piecewise = piecewise_runner
 
     def can_execute(self, inputs: ModelInput) -> bool:
         return True
@@ -39,9 +45,12 @@ class EagerRunner:
         return self.execute(inputs)
 
     def reset_graphs(self) -> None:
-        return None
+        if self._piecewise is not None:
+            self._piecewise.reset_graphs()
 
     def execute(self, inputs: ModelInput) -> StageOutput:
+        if self._piecewise is not None and self._piecewise.can_execute(inputs):
+            return self._piecewise.execute(inputs)
         contexts = {}
         for builder in self.builders:
             value = builder.build(inputs.input_batch, inputs.metadata)

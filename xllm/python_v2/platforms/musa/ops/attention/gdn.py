@@ -42,6 +42,7 @@ from xllm.python_v2.platforms.musa.ops.linear import (
     RowParallelLinear,
 )
 from xllm.python_v2.platforms.musa.ops.distributed.pcp import MusaPcpContext
+from xllm.python_v2.platforms.musa.runners.piecewise_graph import active_piecewise_session
 from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated, rms_norm_gated_fp8
 
 
@@ -149,6 +150,71 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             z = z.view(-1, self.num_v_heads, self.value_head_dim)
             if isinstance(metadata, GdnSpecVerifyMetadata):
                 output = self._spec_verify(mixed_qkv, a, b, metadata, cache)
+            elif metadata.is_prefill and active_piecewise_session() is not None:
+                session = active_piecewise_session()
+                assert session is not None
+                bucket_rows = mixed_qkv.shape[0]
+                out_buf = torch.empty(
+                    (bucket_rows, self.num_v_heads, self.value_head_dim),
+                    dtype=mixed_qkv.dtype,
+                    device=mixed_qkv.device,
+                )
+                live_tokens = session.capture_num_tokens
+                layer_id = self.layer_id
+
+                def _replay_gdn_prefill(contexts: dict, num_tokens: int) -> None:
+                    live_meta = contexts[GdnMetadata]
+                    live_cache = live_meta.state_caches[layer_id]
+                    r, w = live_meta.read_state_indices, live_meta.write_state_indices
+                    v_mask = live_meta.valid_state_mask
+                    copy_gdn_state_rows(live_cache.conv_state, r, w, v_mask)
+                    c_state = live_cache.conv_state[:, : self.conv_kernel_size - 1, :]
+                    c_slots = live_meta.conv_slots
+                    s_read, s_write = live_meta.ssm_read_indices, live_meta.ssm_write_indices
+                    mq = mixed_qkv[:num_tokens]
+                    la = a[:num_tokens]
+                    lb = b[:num_tokens]
+                    cu = live_meta.cu_seqlens
+                    normalized = self.key_head_dim == self.value_head_dim == 128 and mq.shape[0] > 1
+                    fused_conv = (
+                        normalized
+                        and self.conv_kernel_size == 4
+                        and self.conv1d_weight.is_contiguous()
+                        and mq.stride(1) == 1
+                        and mq.stride(0) % 4 == 0
+                        and mq.storage_offset() % 4 == 0
+                    )
+                    if fused_conv:
+                        q_t, k_t, v_t = gdn_prefill_conv_norm(
+                            mq, self.conv1d_weight, c_state, c_slots, v_mask, cu, self.num_k_heads
+                        )
+                        g_t, beta_t = prepare_gdn_prefill_gates(la, lb, self.dt_bias, self.A_log)
+                    else:
+                        mq = causal_conv1d_prefill(mq, self.conv1d_weight, c_state, c_slots, v_mask, cu)
+                        q_t, k_t, v_t, g_t, beta_t = fused_gdn_prefill_post_conv(
+                            mq,
+                            la,
+                            lb,
+                            self.A_log,
+                            self.dt_bias,
+                            self.num_k_heads,
+                            self.key_head_dim,
+                            self.value_head_dim,
+                            normalize_qk=normalized,
+                        )
+                    init_s = prepare_gdn_prefill_state(live_cache.ssm_state, s_read, v_mask)
+                    out_t, final_s = chunk_gated_delta_rule(
+                        q_t, k_t, v_t, g_t, beta_t, init_s, cu, qk_normalized=normalized
+                    )
+                    out_t = finalize_gdn_prefill_state(out_t, final_s, live_cache.ssm_state, s_write, cu)
+                    out_buf[:num_tokens].copy_(out_t.view(num_tokens, self.num_v_heads, self.value_head_dim))
+
+                output = session.run_eager(
+                    _replay_gdn_prefill,
+                    {GdnMetadata: metadata},
+                    live_tokens,
+                    out_buf,
+                )
             else:
                 read, write = metadata.read_state_indices, metadata.write_state_indices
                 valid = metadata.valid_state_mask

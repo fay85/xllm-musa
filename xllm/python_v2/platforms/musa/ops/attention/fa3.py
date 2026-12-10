@@ -27,6 +27,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_m
 from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels as kernels
 from xllm.python_v2.platforms.musa.ops.cache import reshape_paged_cache
 from xllm.python_v2.platforms.musa.ops.distributed.pcp import MusaPcpContext
+from xllm.python_v2.platforms.musa.runners.piecewise_graph import active_piecewise_session
 
 
 class AttentionParameters(Protocol):
@@ -43,6 +44,25 @@ class PagedFA3Kernel:
         metadata = get_execution_context(PagedAttentionMetadata)
         if metadata is None:
             raise RuntimeError("Paged attention metadata is unavailable")
+        session = active_piecewise_session()
+        if session is not None:
+            bucket_rows = q.shape[0]
+            out_buf = torch.empty(
+                (bucket_rows, layer.num_heads * layer.head_dim), dtype=q.dtype, device=q.device
+            )
+            live_tokens = session.capture_num_tokens
+
+            def _replay_fa3(contexts: dict, num_tokens: int) -> None:
+                live_meta = contexts[PagedAttentionMetadata]
+                res = self._execute(q[:num_tokens], k[:num_tokens], v[:num_tokens], layer, live_meta)
+                out_buf[:num_tokens].copy_(res)
+
+            return session.run_eager(
+                _replay_fa3,
+                {PagedAttentionMetadata: metadata},
+                live_tokens,
+                out_buf,
+            )
         return self._execute(q, k, v, layer, metadata)
 
     def _execute(
