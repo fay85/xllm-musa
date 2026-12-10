@@ -23,7 +23,10 @@ from xllm.python_v2.platforms.musa.ops.distributed import communication as distr
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import fp8_linear, fp8_linear_quantized
 
-_GDN_GATE_PROJECTION_WEIGHT_SHAPES = ((2, (48, 5120)), (4, (24, 5120)))
+_GDN_GATE_PROJECTION_SUPPORTED = {
+    (2, 48, 5120): (4, 8),
+    (4, 24, 5120): (4,),  # TP4 width 8 has not passed reference model acceptance.
+}
 # Model/performance acceptance limit; the native kernel supports 128 rows.
 _GDN_GATE_PROJECTION_MAX_ACCEPTED_ROWS = 64
 
@@ -141,13 +144,15 @@ class MusaMixedGDNProjection(nn.Module):
         self.qkv_z = qkv_z
         self.ba = ba
         weight = ba.weight
+        widths = _GDN_GATE_PROJECTION_SUPPORTED.get((ba.tp_size, *weight.shape), ())
         supported = (
             weight.device.type == "musa"
             and weight.dtype == torch.bfloat16
-            and (ba.tp_size, tuple(weight.shape)) in _GDN_GATE_PROJECTION_WEIGHT_SHAPES
+            and bool(widths)
             and ba.bias is None
             and not ba.gather_output
         )
+        self._native_verify_widths = frozenset(widths) if supported else frozenset()
         self.register_buffer("_gate_weight", weight.detach().contiguous() if supported else None, persistent=False)
 
     def forward(self, x: torch.Tensor, *, verify_query_width: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
@@ -167,8 +172,7 @@ class MusaMixedGDNProjection(nn.Module):
         weight = self._gate_weight
         if (
             weight is not None
-            # TP4 DFlash2 width 8 has not passed reference model acceptance.
-            and (verify_query_width == 4 or (verify_query_width == 8 and self.ba.tp_size == 2))
+            and verify_query_width in self._native_verify_widths
             and hidden.ndim == 2
             and 1 <= hidden.shape[0] <= _GDN_GATE_PROJECTION_MAX_ACCEPTED_ROWS
             and hidden.shape[1] == weight.shape[1]

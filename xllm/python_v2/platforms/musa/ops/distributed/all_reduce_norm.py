@@ -32,7 +32,7 @@ import torch.distributed as dist
 
 from scripts.logger import logger
 
-from .communication import tp_group
+from .communication import register_tp_reducer, tp_group
 
 # Must match kMaxRanks in xllm/core/kernels/musa/all_reduce_norm.cu.
 _MAX_TP_RANKS = 8
@@ -164,10 +164,10 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             with torch.musa.device(self.device):
                 self._signals = self._shared_buffer(torch.ops.xllm_ops.tp_norm_signal_size())
                 self._staging = self._shared_buffer(max_rows * hidden * 2)
-                # TP4 reduces disjoint rows into FP32 before gathering for RMSNorm.
+                # TP4 stores the complete FP32 reduction at the existing BF16 rounding boundary.
                 shard_rows = (max_rows + self.world_size - 1) // self.world_size
                 self._partials = (
-                    self._shared_buffer(shard_rows * hidden * 4)
+                    self._shared_buffer(shard_rows * hidden * 2)
                     if self.world_size == 4
                     else torch.zeros(_MAX_TP_RANKS, dtype=torch.int64)
                 )
@@ -206,6 +206,24 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             and x.is_contiguous()
             and x.data_ptr() % 16 == 0
         )
+
+    def _reduce_inplace(self, x: torch.Tensor) -> bool:
+        registration = _graph_input_registration.get()
+        if registration is None or self.world_size != 2 or not self.can_fuse(x):
+            return False
+        rank_data = registration.record(self, x)
+        if not registration._capturing:
+            return False
+        output = torch.ops.xllm_ops.tp_all_reduce(
+            rank_data,
+            self._signals,
+            x,
+            self.rank,
+            self.world_size,
+        )
+        # Peer reads finish before any rank overwrites its original input.
+        x.copy_(output)
+        return True
 
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
@@ -378,4 +396,5 @@ def get_tp_all_reduce_norm(device: torch.device, hidden: int, tp_size: int, max_
     communicator = _communicators[key]
     if communicator.hidden != hidden or communicator.max_rows < max_rows:
         return None
+    register_tp_reducer(device, group, communicator._reduce_inplace)
     return communicator

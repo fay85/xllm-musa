@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -38,6 +39,68 @@ from xllm.python_v2.model_executor.runner import Runner, RunnerConfig
 from xllm.python_v2.platforms.npu.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.npu.runners.acl_graph import AclGraphRunner
 from xllm.python_v2.platforms.npu.runners.factory import NpuRunnerBackendFactory
+
+
+def test_tp_all_reduce_uses_native_owner_without_skipping_or_repeating_reduction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python_v2.platforms.musa.ops.distributed import communication
+
+    value = torch.zeros(1)
+    group = object()
+    native = Mock(side_effect=lambda tensor: tensor.add_(2))
+    fallback = Mock(side_effect=lambda tensor, *, group: tensor.add_(3))
+    monkeypatch.setitem(sys.modules, "xllm_runtime", SimpleNamespace(tp_all_reduce=native))
+    monkeypatch.setattr(communication, "_group", lambda name, device: group)
+    monkeypatch.setattr(communication.dist, "all_reduce", fallback)
+
+    communication.tp_all_reduce(value)
+    assert value.item() == 2
+    fallback.assert_not_called()
+
+    value.zero_()
+    native.side_effect = None
+    native.return_value = None
+    communication.tp_all_reduce(value)
+    assert value.item() == 3
+    fallback.assert_called_once_with(value, group=group)
+
+    fallback.reset_mock()
+    native.side_effect = RuntimeError("native reduction failed")
+    with pytest.raises(RuntimeError, match="native reduction failed"):
+        communication.tp_all_reduce(value)
+    fallback.assert_not_called()
+
+    native.reset_mock()
+    reducer = Mock(side_effect=lambda tensor: (tensor.add_(5), True)[1])
+    monkeypatch.setattr(communication, "_TP_REDUCERS", {("cpu", group): reducer})
+    value.zero_()
+    communication.tp_all_reduce(value)
+    assert value.item() == 5
+    native.assert_not_called()
+    fallback.assert_not_called()
+
+    reducer.side_effect = RuntimeError("IPC reduction failed")
+    with pytest.raises(RuntimeError, match="IPC reduction failed"):
+        communication.tp_all_reduce(value)
+    native.assert_not_called()
+    fallback.assert_not_called()
+
+
+def test_gdn_verify_fp8_model_admission_keeps_measured_batch_boundary() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_norm_fp8 import can_fuse_gdn_verify_norm_fp8
+
+    supported = {"tp_size": 2, "requests": 16, "width": 4, "head_geometry": (8, 24, 128, 128)}
+    assert can_fuse_gdn_verify_norm_fp8(**supported)
+    assert can_fuse_gdn_verify_norm_fp8(**{**supported, "requests": 32})
+    for change in (
+        {"requests": 8},
+        {"requests": 15},
+        {"width": 8},
+        {"tp_size": 4},
+        {"head_geometry": (4, 12, 128, 128)},
+    ):
+        assert not can_fuse_gdn_verify_norm_fp8(**{**supported, **change})
 
 
 def test_tp_communicator_initialization_releases_partial_resources(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -118,14 +181,17 @@ def test_tp_norm_cache_incompatible_capacity_keeps_unfused_path(monkeypatch: pyt
     device = SimpleNamespace(type="musa", index=0)
     group = Mock()
     group.size.return_value = 2
-    cached = SimpleNamespace(hidden=128, max_rows=4)
+    cached = SimpleNamespace(hidden=128, max_rows=4, _reduce_inplace=Mock())
+    register_reducer = Mock()
     monkeypatch.setattr(all_reduce_norm, "_communicators", {(str(device), group): cached})
     monkeypatch.setattr(all_reduce_norm, "tp_group", lambda device: group)
+    monkeypatch.setattr(all_reduce_norm, "register_tp_reducer", register_reducer)
 
     assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 4) is cached
     assert all_reduce_norm.get_tp_all_reduce_norm(device, 256, 2, 4) is None
     assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 5) is None
     assert list(all_reduce_norm._communicators.values()) == [cached]
+    register_reducer.assert_called_once_with(device, group, cached._reduce_inplace)
 
 
 def test_tp_norm_runner_initializes_model_capability(monkeypatch: pytest.MonkeyPatch) -> None:

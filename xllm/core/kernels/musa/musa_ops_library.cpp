@@ -194,6 +194,9 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def("gdn_gate_projection(Tensor input, Tensor weight) -> Tensor");
   m.def("tp_norm_signal_size() -> int");
   m.def(
+      "tp_all_reduce(Tensor rank_data, Tensor signal_pointers, Tensor input, "
+      "int rank, int world_size) -> Tensor");
+  m.def(
       "tp_norm_staging_view(Tensor rank_data, int rank, int rows, "
       "int hidden, Device device) -> Tensor");
   m.def(
@@ -248,6 +251,7 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("tp_all_reduce", TORCH_FN(xllm::kernel::musa::tp_all_reduce));
   m.impl("gdn_gate_projection",
          TORCH_FN(xllm::kernel::musa::gdn_gate_projection));
   m.impl("tp_all_reduce_gemma_rms_norm",

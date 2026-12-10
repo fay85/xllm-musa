@@ -70,6 +70,18 @@ class ProcessGroupImpl : public ProcessGroup {
     }
   }
 
+  void allreduce(torch::Tensor& input,
+                 c10d::ReduceOp op = c10d::ReduceOp::SUM) override {
+    if (op == c10d::ReduceOp::SUM && input.is_contiguous()) {
+      std::optional<torch::Tensor> output = allreduce_tp_custom(input);
+      if (output.has_value()) {
+        input.copy_(*output);
+        return;
+      }
+    }
+    ProcessGroup::allreduce(input, op);
+  }
+
   std::optional<torch::Tensor> allreduce_custom(
       const torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt) {
@@ -109,6 +121,13 @@ class ProcessGroupImpl : public ProcessGroup {
     auto store = create_tcp_store(host, port, local_rank);
     pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
         store, local_rank, rank_size, pg_options);
+    if (group_name == "tp_group" && rank_size > 1) {
+      // Custom eager reductions must not leave MCCL initialization to capture.
+      torch::Tensor warmup = torch::zeros(
+          {1}, torch::TensorOptions().device(device()).dtype(torch::kBFloat16));
+      std::vector<torch::Tensor> tensors = {warmup};
+      pg_->allreduce(tensors)->wait();
+    }
     return store;
   }
 

@@ -368,6 +368,7 @@ def test_gdn_verify_shared_indices_replay_changed_acceptance_and_slots(width: in
         layer.conv1d_weight.normal_(std=0.1)
         layer.dt_bias.zero_()
         layer.A_log.zero_()
+        layer.out_proj.weight.normal_(std=0.01)
     builder = _musa_verify_builder(width, device, key_heads=8, value_heads=24)
     batch = _batch(num_tokens=4 * width, query_widths=(width,) * 4)
     batch = replace(batch, input_ids=batch.input_ids.to(device), positions=batch.positions.to(device))
@@ -387,11 +388,12 @@ def test_gdn_verify_shared_indices_replay_changed_acceptance_and_slots(width: in
     qkv = torch.randn(4, width, layer.conv_dim, dtype=torch.bfloat16, device=device) * 0.1
     a = torch.zeros(4, width, layer.num_v_heads, dtype=torch.bfloat16, device=device)
     b = torch.zeros_like(a)
+    z = torch.randn(4 * width, layer.num_v_heads, layer.value_head_dim, dtype=torch.bfloat16, device=device)
 
     def run(indices: MusaGdnSpecVerifyMetadata) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cache.conv_state.copy_(initial_conv)
         cache.ssm_state.copy_(initial_ssm)
-        output = layer._spec_verify(qkv, a, b, indices, cache)
+        output = layer._spec_verify(qkv, a, b, z, indices, cache, None)
         return output, cache.conv_state.clone(), cache.ssm_state.clone()
 
     with torch.no_grad():
@@ -519,6 +521,141 @@ def test_gdn_fp8_gated_norm_preserves_rounding_and_graph_replay() -> None:
     gate_storage.neg_()
     graph.replay()
     _check(captured, _reference(value, gate))
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+@pytest.mark.parametrize("width", [4, 8])
+def test_gdn_verify_fused_publication_preserves_state_norm_and_graph_replay(width: int) -> None:
+    from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated, rms_norm_gated_fp8
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import (
+        publish_gdn_verify_checkpoints_and_norm,
+        publish_gdn_verify_checkpoints_and_norm_fp8,
+    )
+
+    torch.manual_seed(654)
+    requests, slots, heads = 4, 5, 3
+    rows = requests * width
+    initial = torch.randn(slots * width, heads, 128, 128, dtype=torch.float32, device="musa")
+    intermediate = torch.randn(requests, width, heads, 128, 128, device="musa")
+    indices = torch.tensor([2, 1, 0, -1], dtype=torch.int32, device="musa")
+    raw = torch.randn(rows, heads, 128, dtype=torch.bfloat16, device="musa")
+    packed = torch.randn(rows, (heads + 1) * 128, dtype=torch.bfloat16, device="musa")
+    gate = packed[:, 128:].view(rows, heads, 128)
+    weight = torch.randn(128, dtype=torch.bfloat16, device="musa")
+    raw[0].zero_()
+    gate[1].fill_(-100)
+    gate[2].fill_(100)
+
+    def _reference(quantize: bool) -> tuple[torch.Tensor, ...]:
+        expected_state = initial.clone().view(slots, width, heads, 128, 128)
+        for request, slot in enumerate(indices.cpu().tolist()):
+            if slot > 0:
+                expected_state[slot].copy_(intermediate[request])
+        if quantize:
+            normalized = rms_norm_gated_fp8(raw, gate, weight, 1e-6)
+        else:
+            normalized = (rms_norm_gated(raw, gate, weight, 1e-6),)
+        return expected_state.flatten(0, 1), *normalized
+
+    def _check(actual: tuple[torch.Tensor, ...], expected: tuple[torch.Tensor, ...]) -> None:
+        for value, baseline in zip(actual, expected, strict=True):
+            if value.dtype == torch.float8_e4m3fn:
+                value, baseline = value.view(torch.uint8), baseline.view(torch.uint8)
+            torch.testing.assert_close(value, baseline, rtol=0, atol=0)
+
+    for quantize in (False, True):
+        state = initial.clone()
+        indices.copy_(torch.tensor([2, 1, 0, -1], dtype=torch.int32, device="musa"))
+
+        def _fused(state: torch.Tensor = state, quantize: bool = quantize) -> tuple[torch.Tensor, ...]:
+            state.copy_(initial)
+            output = raw.clone()
+            if quantize:
+                normalized = publish_gdn_verify_checkpoints_and_norm_fp8(
+                    intermediate, state, indices, output, gate, weight, 1e-6
+                )
+            else:
+                normalized = (
+                    publish_gdn_verify_checkpoints_and_norm(intermediate, state, indices, output, gate, weight, 1e-6),
+                )
+            return state, *normalized
+
+        _check(_fused(), _reference(quantize))
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            captured = _fused()
+        indices[:2].copy_(torch.tensor([1, 3], dtype=torch.int32, device="musa"))
+        intermediate.add_(0.125)
+        initial.neg_()
+        raw.add_(0.125)
+        packed.neg_()
+        graph.replay()
+        _check(captured, _reference(quantize))
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+def test_gdn_verify_norm_fp8_preserves_checkpoints_and_changed_graph_inputs() -> None:
+    from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated_fp8
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
+        gated_delta_rule_spec_verify,
+        gated_delta_rule_spec_verify_norm_fp8,
+    )
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import publish_gdn_verify_checkpoints
+
+    torch.manual_seed(765)
+    requests, width, heads, slots = 8, 4, 24, 9
+    initial = torch.randn(slots * width, heads, 128, 128, device="musa") * 0.1
+    state = initial.clone()
+    qkv = torch.randn(requests, width, 5120, dtype=torch.bfloat16, device="musa") * 0.1
+    gates = torch.randn(requests, width, 48, dtype=torch.bfloat16, device="musa") * 0.1
+    b, a = gates.split(heads, dim=-1)
+    a_log = torch.randn(heads, device="musa") * 0.1
+    dt_bias = torch.randn(heads, device="musa") * 0.1
+    packed = torch.randn(requests * width, 8192, dtype=torch.bfloat16, device="musa")
+    z = packed[:, 5120:].view(requests * width, heads, 128)
+    weight = torch.randn(128, dtype=torch.bfloat16, device="musa")
+    write = torch.arange(1, requests + 1, dtype=torch.int32, device="musa")
+    read = write * width + width - 1
+    read[-1], write[-1] = -1, 0
+    read[:2].copy_(torch.tensor([2 * width, width + 2], dtype=torch.int32, device="musa"))
+
+    def _reference() -> tuple[torch.Tensor, ...]:
+        raw, scratch = gated_delta_rule_spec_verify(qkv, a, b, a_log, dt_bias, initial, read, 128**-0.5)
+        quantized, scales = rms_norm_gated_fp8(raw, z, weight, 1e-6)
+        expected = initial.clone().view(slots, width, heads, 128, 128)
+        for request, slot in enumerate(write.cpu().tolist()):
+            if slot > 0:
+                expected[slot].copy_(scratch[request])
+        return expected.flatten(0, 1), quantized, scales, scratch[:-1]
+
+    def _fused() -> tuple[torch.Tensor, ...]:
+        state.copy_(initial)
+        quantized, scales, scratch = gated_delta_rule_spec_verify_norm_fp8(
+            qkv, a, b, a_log, dt_bias, state, read, 128**-0.5, z, weight, 1e-6
+        )
+        publish_gdn_verify_checkpoints(scratch, state, write)
+        return state, quantized, scales, scratch[:-1]
+
+    def _check(actual: tuple[torch.Tensor, ...]) -> None:
+        for value, expected in zip(actual, _reference(), strict=True):
+            if value.dtype == torch.float8_e4m3fn:
+                value, expected = value.view(torch.uint8), expected.view(torch.uint8)
+            torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+    gated_delta_rule_spec_verify_norm_fp8(qkv, a, b, a_log, dt_bias, state, read, 128**-0.5, z, weight, 1e-6)
+    torch.testing.assert_close(state, initial, rtol=0, atol=0)
+    _check(_fused())
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        captured = _fused()
+    read[:2].copy_(torch.tensor([2 * width + 3, width], dtype=torch.int32, device="musa"))
+    write[:2].copy_(torch.tensor([2, 1], dtype=torch.int32, device="musa"))
+    initial.neg_()
+    qkv.add_(0.125)
+    gates.neg_()
+    packed.neg_()
+    graph.replay()
+    _check(captured)
 
 
 @pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")

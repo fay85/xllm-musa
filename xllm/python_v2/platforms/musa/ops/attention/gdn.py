@@ -120,7 +120,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             mixed_qkv, z, b, a = self.in_proj(hidden).split(self._projection_sizes, dim=-1)
         z = z.view(-1, self.num_v_heads, self.value_head_dim)
         if isinstance(metadata, GdnSpecVerifyMetadata):
-            output = self._spec_verify(mixed_qkv, a, b, metadata, cache)
+            return self._spec_verify(mixed_qkv, a, b, z, metadata, cache, projection_output)
         else:
             read, write = metadata.read_state_indices, metadata.write_state_indices
             valid = metadata.has_initial_state & (read > 0)
@@ -188,11 +188,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        z: torch.Tensor,
         metadata: GdnSpecVerifyMetadata,
         cache: GdnStateCache,
+        projection_output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import gated_delta_rule_spec_verify
-        from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import copy_gdn_state_rows
+        from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
+            gated_delta_rule_spec_verify,
+            gated_delta_rule_spec_verify_norm_fp8,
+        )
+        from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import (
+            copy_gdn_state_rows,
+            publish_gdn_verify_checkpoints,
+            publish_gdn_verify_checkpoints_and_norm,
+            publish_gdn_verify_checkpoints_and_norm_fp8,
+        )
+        from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_norm_fp8 import can_fuse_gdn_verify_norm_fp8
 
         requests, width = metadata.read_state_indices.numel(), metadata.query_width
         read, write = metadata.read_state_indices, metadata.write_state_indices
@@ -204,7 +215,28 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             metadata.conv_state_indices,
             metadata.conv_num_accepted_tokens,
         )
-        return gated_delta_rule_spec_verify(
+        if isinstance(self.out_proj, MusaFP8RowParallelLinear) and can_fuse_gdn_verify_norm_fp8(
+            tp_size=self.cfg.tp_size,
+            requests=requests,
+            width=width,
+            head_geometry=(self.num_k_heads, self.num_v_heads, self.key_head_dim, self.value_head_dim),
+        ):
+            quantized, scales, intermediate = gated_delta_rule_spec_verify_norm_fp8(
+                mixed_qkv,
+                a.reshape(requests, width, self.num_v_heads),
+                b.reshape(requests, width, self.num_v_heads),
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                metadata.checkpoint_read_indices,
+                self.key_head_dim**-0.5,
+                z,
+                self.norm_weight,
+                self.cfg.rms_norm_eps,
+            )
+            publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
+            return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
+        output, intermediate = gated_delta_rule_spec_verify(
             mixed_qkv,
             a.reshape(requests, width, self.num_v_heads),
             b.reshape(requests, width, self.num_v_heads),
@@ -212,6 +244,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.dt_bias,
             cache.ssm_state,
             metadata.checkpoint_read_indices,
-            write,
             self.key_head_dim**-0.5,
         )
+        if self.value_head_dim == 128:
+            if isinstance(self.out_proj, MusaFP8RowParallelLinear):
+                quantized, scales = publish_gdn_verify_checkpoints_and_norm_fp8(
+                    intermediate, cache.ssm_state, write, output, z, self.norm_weight, self.cfg.rms_norm_eps
+                )
+                return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
+            output = publish_gdn_verify_checkpoints_and_norm(
+                intermediate, cache.ssm_state, write, output, z, self.norm_weight, self.cfg.rms_norm_eps
+            )
+        else:
+            publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
+            output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
+        return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)

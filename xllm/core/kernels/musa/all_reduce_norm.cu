@@ -73,7 +73,7 @@ struct alignas(32) FloatPacket final {
 };
 
 struct alignas(16) RankPartials final {
-  float* pointers[kMaxRanks];
+  __mt_bfloat16* pointers[kMaxRanks];
 };
 
 template <int32_t Ranks, bool Start>
@@ -97,6 +97,36 @@ __device__ __forceinline__ void barrier(const RankSignals& signals,
   if constexpr (Start) {
     __syncthreads_lm();
   }
+}
+
+template <int32_t Ranks>
+__global__ void __launch_bounds__(256) all_reduce_kernel(const RankData* data,
+                                                         RankSignals signals,
+                                                         Signal* self,
+                                                         Packet* output,
+                                                         int32_t rank,
+                                                         int32_t packets) {
+  barrier<Ranks, true>(signals, self, rank);
+  for (int32_t index = blockIdx.x * blockDim.x + threadIdx.x; index < packets;
+       index += gridDim.x * blockDim.x) {
+    FloatPacket sum{};
+#pragma unroll
+    for (int32_t peer = 0; peer < Ranks; ++peer) {
+      const Packet input =
+          reinterpret_cast<const Packet*>(data->pointers[peer])[index];
+#pragma unroll
+      for (int32_t element = 0; element < kPack; ++element) {
+        sum.values[element] += __bfloat162float(input.values[element]);
+      }
+    }
+    Packet result;
+#pragma unroll
+    for (int32_t element = 0; element < kPack; ++element) {
+      result.values[element] = __float2bfloat16(sum.values[element]);
+    }
+    output[index] = result;
+  }
+  barrier<Ranks, false>(signals, self, rank);
 }
 
 template <int32_t Ranks>
@@ -129,7 +159,12 @@ __global__ void __launch_bounds__(256)
         sum.values[element] += __bfloat162float(input.values[element]);
       }
     }
-    reinterpret_cast<FloatPacket*>(partials.pointers[rank])[index] = sum;
+    Packet reduced;
+#pragma unroll
+    for (int32_t element = 0; element < kPack; ++element) {
+      reduced.values[element] = __float2bfloat16(sum.values[element]);
+    }
+    reinterpret_cast<Packet*>(partials.pointers[rank])[index] = reduced;
   }
   // Publish every thread's shard writes before peers can gather them.
   __musa_barrier_slc();
@@ -172,12 +207,12 @@ __global__ void __launch_bounds__(1024, 1)
     Packet result;
     if (tid < packed_hidden) {
       if constexpr (Sharded) {
-        const FloatPacket sum = reinterpret_cast<const FloatPacket*>(
+        const Packet sum = reinterpret_cast<const Packet*>(
             partials
                 .pointers[row % Ranks])[(row / Ranks) * packed_hidden + tid];
 #pragma unroll
         for (int32_t element = 0; element < kPack; ++element) {
-          values[element] = sum.values[element];
+          values[element] = __bfloat162float(sum.values[element]);
         }
       } else {
 #pragma unroll
@@ -251,6 +286,48 @@ __global__ void __launch_bounds__(1024, 1)
 
 int64_t tp_norm_signal_size() { return sizeof(Signal); }
 
+torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
+                            const torch::Tensor& signal_pointers,
+                            const torch::Tensor& input,
+                            int64_t rank,
+                            int64_t world_size) {
+  CHECK_EQ(world_size, 2);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(input.device().type() == torch::kPrivateUse1);
+  CHECK(input.dim() == 2 && input.is_contiguous());
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  CHECK(input.size(1) > 0 && input.size(1) <= 8192 &&
+        input.size(1) % kPack == 0);
+  CHECK(input.size(0) > 0 && input.size(0) <= INT32_MAX / input.size(1));
+  CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+  for (const torch::Tensor& pointers : {rank_data, signal_pointers}) {
+    CHECK(pointers.scalar_type() == torch::kInt64);
+    CHECK(pointers.is_contiguous() && pointers.numel() == kMaxRanks);
+  }
+  CHECK(signal_pointers.device().type() == torch::kCPU);
+  CHECK(rank_data.device() == input.device());
+  RankSignals signals{};
+  const int64_t* pointers = signal_pointers.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    signals.pointers[peer] = reinterpret_cast<Signal*>(pointers[peer]);
+  }
+  const c10::cuda::CUDAGuard guard(input.device());
+  torch::Tensor output = torch::empty_like(input);
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const int32_t packets = static_cast<int32_t>(input.numel() / kPack);
+  const int32_t blocks = std::min<int32_t>(kMaxBlocks, (packets + 255) / 256);
+  const RankData* data = static_cast<const RankData*>(rank_data.data_ptr());
+  all_reduce_kernel<2>
+      <<<blocks, 256, 0, stream>>>(data,
+                                   signals,
+                                   signals.pointers[rank],
+                                   static_cast<Packet*>(output.data_ptr()),
+                                   static_cast<int32_t>(rank),
+                                   packets);
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+  return output;
+}
+
 torch::Tensor tp_norm_staging_view(const torch::Tensor& rank_data,
                                    int64_t rank,
                                    int64_t rows,
@@ -312,7 +389,8 @@ void launch_tp_norm(const torch::Tensor& rank_data,
   const int64_t* shard_pointers =
       static_cast<const int64_t*>(partial_pointers.data_ptr());
   for (int32_t peer = 0; peer < world_size; ++peer) {
-    partials.pointers[peer] = reinterpret_cast<float*>(shard_pointers[peer]);
+    partials.pointers[peer] =
+        reinterpret_cast<__mt_bfloat16*>(shard_pointers[peer]);
   }
   RankSignals signals{};
   const int64_t* pointers =

@@ -36,7 +36,7 @@ _PASS_CONFIG = {
 
 @T.macro
 def _gated_norm_values(
-    x: T.Buffer,
+    xf: T.Buffer,
     z: T.Buffer,
     weight: T.Buffer,
     token: T.int32,
@@ -45,11 +45,8 @@ def _gated_norm_values(
     eps: T.float32,
     values: T.Buffer,
 ) -> None:
-    xf = T.alloc_local((4,), "float32")
     sum_sq = T.alloc_local((1,), "float32")
     sum_sq[0] = 0.0
-    for index in T.vectorized(4):
-        xf[index] = T.cast(x[token, head, lane * 4 + index], "float32")
     for index in range(4):
         sum_sq[0] += xf[index] * xf[index]
     for shift in T.unroll(5):
@@ -74,8 +71,11 @@ def _gated_norm_row(
     lane: T.int32,
     eps: T.float32,
 ) -> None:
+    xf = T.alloc_local((4,), "float32")
     values = T.alloc_local((4,), "float32")
-    _gated_norm_values(x, z, weight, token, head, lane, eps, values)
+    for index in T.vectorized(4):
+        xf[index] = T.cast(x[token, head, lane * 4 + index], "float32")
+    _gated_norm_values(xf, z, weight, token, head, lane, eps, values)
     for index in T.vectorized(4):
         out[token, head, lane * 4 + index] = T.cast(values[index], "bfloat16")
 
@@ -107,6 +107,31 @@ def fused_gated_norm_kernel(heads: int) -> object:
 
 
 @T.macro
+def _gated_norm_quant_values(
+    xf: T.Buffer,
+    z: T.Buffer,
+    weight: T.Buffer,
+    token: T.int32,
+    head: T.int32,
+    lane: T.int32,
+    eps: T.float32,
+    quantized_values: T.Buffer,
+    scale: T.Buffer,
+) -> None:
+    values = T.alloc_local((4,), "float32")
+    maximum = T.alloc_local((1,), "float32")
+    maximum[0] = 1e-10
+    _gated_norm_values(xf, z, weight, token, head, lane, eps, values)
+    for index in range(4):
+        maximum[0] = T.max(maximum[0], T.abs(values[index]))
+    for shift in T.unroll(5):
+        maximum[0] = T.max(maximum[0], T.shfl_xor(maximum[0], 16 >> shift))
+    scale[0] = maximum[0] / 448.0
+    for index in T.vectorized(4):
+        quantized_values[index] = T.min(448.0, T.max(-448.0, values[index] / scale[0]))
+
+
+@T.macro
 def _gated_norm_quant_row(
     x: T.Buffer,
     z: T.Buffer,
@@ -118,21 +143,16 @@ def _gated_norm_quant_row(
     lane: T.int32,
     eps: T.float32,
 ) -> None:
-    values = T.alloc_local((4,), "float32")
-    maximum = T.alloc_local((1,), "float32")
-    maximum[0] = 1e-10
-    _gated_norm_values(x, z, weight, token, head, lane, eps, values)
-    for index in range(4):
-        maximum[0] = T.max(maximum[0], T.abs(values[index]))
-    for shift in T.unroll(5):
-        maximum[0] = T.max(maximum[0], T.shfl_xor(maximum[0], 16 >> shift))
-    scale = maximum[0] / 448.0
-    if lane == 0:
-        scales[token, head] = scale
+    xf = T.alloc_local((4,), "float32")
+    quantized_values = T.alloc_local((4,), "float32")
+    scale = T.alloc_local((1,), "float32")
     for index in T.vectorized(4):
-        quantized[token, head, lane * 4 + index] = T.cast(
-            T.min(448.0, T.max(-448.0, values[index] / scale)), "float8_e4m3fn"
-        )
+        xf[index] = T.cast(x[token, head, lane * 4 + index], "float32")
+    _gated_norm_quant_values(xf, z, weight, token, head, lane, eps, quantized_values, scale)
+    if lane == 0:
+        scales[token, head] = scale[0]
+    for index in T.vectorized(4):
+        quantized[token, head, lane * 4 + index] = T.cast(quantized_values[index], "float8_e4m3fn")
 
 
 @tilelang.jit(pass_configs=_PASS_CONFIG)

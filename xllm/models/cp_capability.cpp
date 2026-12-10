@@ -19,7 +19,9 @@ limitations under the License.
 
 #include "core/common/instance_role_util.h"
 #include "core/common/options.h"
+#if defined(USE_NPU)
 #include "core/framework/config/kernel_config.h"
+#endif
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -283,6 +285,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
           static_cast<uint64_t>(global_world_size) / parallel_width);
       const int32_t kv_split =
           ParallelConfig::get_instance().kv_split_size_effective();
+#if defined(USE_NPU)
       if (model_type == "deepseek_v41") {
         if (attn_tp_size != 1 ||
             (options.enable_disagg_pd() && !is_pd_prefill_role(options))) {
@@ -308,6 +311,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
                  "DSA CP and FlashComm1";
         }
       }
+#endif
       if (is_glm5_next_family) {
         if (options.ep_size() == 0 ||
             global_world_size % options.ep_size() != 0) {

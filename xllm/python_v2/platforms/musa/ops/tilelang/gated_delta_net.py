@@ -130,6 +130,25 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     return out.squeeze(1)
 
 
+def _prepare_gdn_verify_inputs(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    requests, width, value_heads = a.shape
+    value_dim, key_dim = state.shape[-2:]
+    key_features = (mixed_qkv.shape[-1] - value_heads * value_dim) // 2
+    key_heads = key_features // key_dim
+    q, k, v = mixed_qkv.split((key_features, key_features, value_heads * value_dim), dim=-1)
+    intermediate = torch.empty((requests, width, *state.shape[1:]), dtype=state.dtype, device=state.device)
+    return (
+        q.reshape(requests, width, key_heads, key_dim),
+        k.reshape(requests, width, key_heads, key_dim),
+        v.reshape(requests, width, value_heads, value_dim),
+        intermediate,
+    )
+
+
 def gated_delta_rule_spec_verify(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -138,24 +157,19 @@ def gated_delta_rule_spec_verify(
     dt_bias: torch.Tensor,
     state: torch.Tensor,
     checkpoint_read_indices: torch.Tensor,
-    write_indices: torch.Tensor,
     scale: float,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return raw output and unpublished checkpoints after all recurrence reads."""
     from mate.gdn_kernels.tilelang.gdn_mtp import run_gated_delta_rule_mtp_vk_fp32
 
-    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import publish_gdn_verify_checkpoints
-
     requests, width, value_heads = a.shape
-    value_dim, key_dim = state.shape[-2:]
-    key_features = (mixed_qkv.shape[-1] - value_heads * value_dim) // 2
-    key_heads = key_features // key_dim
-    q, k, v = mixed_qkv.split((key_features, key_features, value_heads * value_dim), dim=-1)
-    intermediate = torch.empty((requests, width, *state.shape[1:]), dtype=state.dtype, device=state.device)
+    value_dim = state.shape[-2]
+    q, k, v, intermediate = _prepare_gdn_verify_inputs(mixed_qkv, a, state)
     output = torch.empty((requests, width, value_heads, value_dim), dtype=mixed_qkv.dtype, device=state.device)
     run_gated_delta_rule_mtp_vk_fp32(
-        q.reshape(requests, width, key_heads, key_dim),
-        k.reshape(requests, width, key_heads, key_dim),
-        v.reshape(requests, width, value_heads, value_dim),
+        q,
+        k,
+        v,
         state,
         a_log,
         a,
@@ -168,5 +182,26 @@ def gated_delta_rule_spec_verify(
         disable_state_update=True,
         use_qk_l2norm=True,
     )
-    publish_gdn_verify_checkpoints(intermediate, state, write_indices)
-    return output.reshape(requests * width, value_heads, value_dim)
+    return output.reshape(requests * width, value_heads, value_dim), intermediate
+
+
+def gated_delta_rule_spec_verify_norm_fp8(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    checkpoint_read_indices: torch.Tensor,
+    scale: float,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_norm_fp8 import fused_gdn_verify_norm_fp8
+
+    q, k, v, intermediate = _prepare_gdn_verify_inputs(mixed_qkv, a, state)
+    quantized, scales = fused_gdn_verify_norm_fp8(
+        q, k, v, state, checkpoint_read_indices, a_log, a, dt_bias, b, scale, intermediate, z, norm_weight, norm_eps
+    )
+    return quantized, scales, intermediate

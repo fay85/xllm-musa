@@ -14,10 +14,20 @@
 
 from __future__ import annotations
 
+import sys
+from typing import Callable
+
 import torch
 import torch.distributed as dist
 
 _GROUPS: dict[tuple[str, str], dist.ProcessGroup] = {}
+_TP_REDUCERS: dict[tuple[str, dist.ProcessGroup], Callable[[torch.Tensor], bool]] = {}
+
+
+def register_tp_reducer(
+    device: torch.device, group: dist.ProcessGroup, reducer: Callable[[torch.Tensor], bool]
+) -> None:
+    _TP_REDUCERS[(_device_key(device), group)] = reducer
 
 
 def _device_key(device: torch.device | str) -> str:
@@ -61,7 +71,14 @@ def tp_all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Te
 
 
 def tp_all_reduce(value: torch.Tensor) -> None:
-    dist.all_reduce(value, group=_group("tp", value.device))
+    group = _group("tp", value.device)
+    reducer = _TP_REDUCERS.get((_device_key(value.device), group))
+    if reducer is not None and reducer(value):
+        return
+    runtime = sys.modules.get("xllm_runtime")
+    if runtime is not None and runtime.tp_all_reduce(value) is not None:
+        return
+    dist.all_reduce(value, group=group)
 
 
 def dp_all_true(value: bool, *, device: torch.device | str, world_size: int) -> bool:
