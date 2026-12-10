@@ -175,8 +175,11 @@ class MusaExecutor:
         is_dflash2 = str(config.get("model_type")) in DFLASH2_REGISTRATION.model_types
         if is_draft and not is_dflash2 and str(config.get("model_type")) not in QWEN3_5_MTP_REGISTRATION.model_types:
             raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP and DFlash2 drafts only")
-        if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
-            raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
+        if any(int(config.get(name, 1)) > 1 for name in ("kv_split_size", "layerwise_split_size")):
+            raise NotImplementedError("python_v2 MUSA base supports replicated KV caches only")
+        cp_size = int(config.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("python_v2 MUSA CP supports cp_size=1 or 2 only")
         default_width = model.draft_query_width if is_dflash2 else (1 if is_draft else speculative_tokens + 1)
         query_width = int(
             config.get(
@@ -203,6 +206,10 @@ class MusaExecutor:
             group = distributed.tp_group(str(config["device"]))
             if group.size() != tp_size or group.rank() != int(config.get("tp_rank", 0)):
                 raise ValueError("MUSA TP process group does not match the model configuration")
+        if cp_size > 1:
+            cgrp = distributed.cp_group(str(config["device"]))
+            if cgrp.size() != cp_size or cgrp.rank() != int(config.get("cp_rank", 0)):
+                raise ValueError("MUSA CP process group does not match the model configuration")
         self.model = model
         self._is_draft = is_draft
         if is_draft:

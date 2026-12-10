@@ -21,7 +21,16 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from xllm.python_v2.model_executor.forward_context import record_layer_event, wait_for_layer_load
+from xllm.python_v2.model_executor.forward_context import (
+    ForwardContext,
+    get_execution_context,
+    get_forward_context,
+    record_layer_event,
+    set_forward_context,
+    wait_for_layer_load,
+)
+from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+from xllm.python_v2.platforms.musa.ops.distributed.pcp import MusaPcpContext, maybe_build_pcp_context
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.platforms.musa.models.base import PyModelBase, lookup_state_tensor
 from xllm.python_v2.platforms.musa.ops.activation import silu_and_mul
@@ -122,6 +131,11 @@ class Qwen3_5Config:
     tp_rank: int = 0
     dp_size: int = 1
     dp_rank: int = 0
+    cp_size: int = 1
+    cp_rank: int = 0
+    instance_role: str = "DEFAULT"
+    enable_prefix_cache: bool = False
+    max_tokens_per_chunk_for_prefill: int = 4096
     layers_to_capture: tuple[int, ...] = ()
     jev_prompt_attention: str = "causal"
     weight_quant_method: str = ""
@@ -131,8 +145,11 @@ class Qwen3_5Config:
         d = merge_text_config(config)
         if int(d.get("num_experts", d.get("n_routed_experts", 0))) > 0:
             raise NotImplementedError("This migration supports dense Qwen3.5 models only")
-        if any(int(d.get(name, 1)) != 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size", "pp_size")):
-            raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no CP or PP")
+        if any(int(d.get(name, 1)) != 1 for name in ("kv_split_size", "layerwise_split_size", "pp_size")):
+            raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no PP")
+        cp_size = int(d.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("MUSA python_v2 Qwen3.5 CP supports cp_size=1 or 2 only")
         quantization = d.get("quantization_config") or {}
         if not isinstance(quantization, Mapping):
             raise TypeError("quantization_config must be an object")
@@ -189,6 +206,11 @@ class Qwen3_5Config:
             tp_rank=int(d.get("tp_rank", 0)),
             dp_size=dp,
             dp_rank=int(d.get("dp_rank", 0)),
+            cp_size=cp_size,
+            cp_rank=int(d.get("cp_rank", 0)),
+            instance_role=str(d.get("instance_role", "DEFAULT")),
+            enable_prefix_cache=bool(d.get("enable_prefix_cache", False)),
+            max_tokens_per_chunk_for_prefill=int(d.get("max_tokens_per_chunk_for_prefill", 4096)),
             layers_to_capture=tuple(d.get("layers_to_capture", ())),
             jev_prompt_attention=str(d.get("jev_prompt_attention", "causal")),
             weight_quant_method=quant_method,
@@ -330,6 +352,11 @@ class Qwen3_5Attention(nn.Module):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cfg = self.cfg
+        pcp = get_execution_context(MusaPcpContext)
+        if pcp is not None and pcp.receives_prefix_state:
+            pcp.expect_prefix_rows(
+                (pcp.rows_of(0), 2 * self.kv_size), hidden.dtype, hidden.device
+            )
         if quantized_input is None:
             qkv = self.qkv_proj(hidden)
         else:
@@ -437,6 +464,18 @@ class Qwen3_5DecoderLayer(nn.Module):
                 hidden, residual = self._tp_norm.forward(hidden, residual, norm.weight, norm.eps)
                 return self.mlp(hidden), residual
             distributed.tp_all_reduce(hidden)
+        if (
+            isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape[0] > 0
+            and 0 < hidden.shape[-1] <= 8192
+            and hidden.shape[-1] % 128 == 0
+        ):
+            quantized, scales, _, residual = self.post_attention_layernorm.forward_quantized(
+                hidden, residual, keep_hidden=False
+            )
+            return self.mlp.forward_quantized(quantized, scales), residual
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         return self.mlp(hidden), residual
 
@@ -474,19 +513,61 @@ class Qwen3_5Model(nn.Module):
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         if hidden.ndim != 2 or positions.shape[-1] != hidden.shape[0]:
             raise ValueError("Qwen3.5 positions and embeddings must share token rows")
+        pcp = (
+            maybe_build_pcp_context(
+                cp_size=self.cfg.cp_size,
+                cp_rank=self.cfg.cp_rank,
+                num_rows=hidden.shape[0],
+                device=hidden.device,
+                attn_metadata=get_execution_context(PagedAttentionMetadata),
+                instance_role=self.cfg.instance_role,
+                enable_prefix_cache=self.cfg.enable_prefix_cache,
+                max_tokens_per_chunk_for_prefill=self.cfg.max_tokens_per_chunk_for_prefill,
+            )
+            if self.cfg.cp_size > 1
+            else None
+        )
+        if pcp is not None:
+            hidden = pcp.shard_rows(hidden, dim=0)
+            positions = pcp.shard_rows(positions, dim=-1)
         residual = None
         captures = {layer: slot for slot, layer in enumerate(self.cfg.layers_to_capture)}
         auxiliary = hidden.new_empty(hidden.shape[0], hidden.shape[1] * len(captures)) if captures else None
-        for layer_id, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions)
-            record_layer_event(layer_id)
-            if auxiliary is not None and layer_id in captures:
-                torch.add(
-                    hidden,
-                    residual,
-                    out=auxiliary[:, captures[layer_id] * hidden.shape[1] : (captures[layer_id] + 1) * hidden.shape[1]],
-                )
+        if pcp is not None:
+            from dataclasses import replace
+
+            parent_ctx = get_forward_context()
+            merged = dict(parent_ctx.execution_contexts)
+            merged[MusaPcpContext] = pcp
+            with set_forward_context(replace(parent_ctx, execution_contexts=merged)):
+                for layer_id, layer in enumerate(self.layers):
+                    hidden, residual = layer(hidden, residual, positions)
+                    record_layer_event(layer_id)
+                    if auxiliary is not None and layer_id in captures:
+                        torch.add(
+                            hidden,
+                            residual,
+                            out=auxiliary[
+                                :, captures[layer_id] * hidden.shape[1] : (captures[layer_id] + 1) * hidden.shape[1]
+                            ],
+                        )
+        else:
+            for layer_id, layer in enumerate(self.layers):
+                hidden, residual = layer(hidden, residual, positions)
+                record_layer_event(layer_id)
+                if auxiliary is not None and layer_id in captures:
+                    torch.add(
+                        hidden,
+                        residual,
+                        out=auxiliary[
+                            :, captures[layer_id] * hidden.shape[1] : (captures[layer_id] + 1) * hidden.shape[1]
+                        ],
+                    )
         hidden, _ = self.norm(hidden, residual)
+        if pcp is not None:
+            hidden = pcp.finish(hidden)
+            if auxiliary is not None:
+                auxiliary = pcp.gather_rows(auxiliary)
         return hidden if auxiliary is None else (hidden, auxiliary)
 
     @torch.no_grad()

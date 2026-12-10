@@ -33,6 +33,7 @@ from datetime import timedelta
 from functools import cache
 from typing import Callable
 
+import os
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
@@ -93,6 +94,7 @@ def _shared_store(
     store_key = (host, port)
     store = _stores.get(store_key)
     if store is None:
+        use_libuv = os.environ.get("USE_LIBUV", "1") != "0"
         store = dist.TCPStore(
             host,
             port,
@@ -101,6 +103,7 @@ def _shared_store(
             timeout,
             wait_for_workers=False,
             multi_tenant=True,
+            use_libuv=use_libuv,
         )
         _stores[store_key] = store
     return store

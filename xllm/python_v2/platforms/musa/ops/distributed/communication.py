@@ -28,7 +28,7 @@ def _device_key(device: torch.device | str) -> str:
 
 
 def register_group(name: str, group: dist.ProcessGroup, *, device: torch.device | str) -> None:
-    if name not in {"tp", "dp"}:
+    if name not in {"tp", "dp", "cp"}:
         raise ValueError(f"Unsupported MUSA group: {name}")
     key = (name, _device_key(device))
     if key in _GROUPS and _GROUPS[key] is not group:
@@ -38,6 +38,10 @@ def register_group(name: str, group: dist.ProcessGroup, *, device: torch.device 
 
 def tp_group(device: torch.device | str) -> dist.ProcessGroup:
     return _group("tp", device)
+
+
+def cp_group(device: torch.device | str) -> dist.ProcessGroup:
+    return _group("cp", device)
 
 
 def _group(name: str, device: torch.device | str) -> dist.ProcessGroup:

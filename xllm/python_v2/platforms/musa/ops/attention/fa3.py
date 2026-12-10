@@ -26,6 +26,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_m
 )
 from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels as kernels
 from xllm.python_v2.platforms.musa.ops.cache import reshape_paged_cache
+from xllm.python_v2.platforms.musa.ops.distributed.pcp import MusaPcpContext
 
 
 class AttentionParameters(Protocol):
@@ -56,6 +57,40 @@ class PagedFA3Kernel:
         key_cache, value_cache = metadata.caches[layer.layer_id]
         q = q.view(-1, layer.num_heads, layer.head_dim)
         k, v = (part.view(-1, layer.num_kv_heads, layer.head_dim) for part in (k, v))
+        pcp = get_execution_context(MusaPcpContext)
+        if pcp is not None:
+            pcp.exchange_kv(k, v, key_cache, value_cache, layer.num_kv_heads, layer.head_dim)
+            if metadata.block_table is None:
+                raise ValueError("PCP paged prefill requires a block table")
+            local_q_len = pcp.local_rows
+            local_kv_len = pcp.history_rows + pcp.end
+            sched = kernels.prepare_paged_prefill_scheduler(
+                q,
+                pcp.local_kv_seq_lens,
+                pcp.local_cu_seqlens,
+                local_q_len,
+                local_kv_len,
+                layer.num_kv_heads,
+                key_cache.shape[1],
+                layer.causal,
+                window,
+                kv_dtype=key_cache.dtype,
+            )
+            output = kernels.paged_prefill_attention(
+                q,
+                key_cache,
+                value_cache,
+                pcp.local_kv_seq_lens,
+                metadata.block_table,
+                pcp.local_cu_seqlens,
+                local_q_len,
+                layer.scale,
+                layer.causal,
+                sched,
+                window,
+                num_splits=0,
+            )
+            return output.reshape(-1, layer.num_heads * layer.head_dim)
         reshape_paged_cache(metadata.slot_mapping, k, v, key_cache, value_cache)
         if q.device.type == "cpu":
             return self._execute_cpu(q, k, v, key_cache, value_cache, layer, metadata, window)
