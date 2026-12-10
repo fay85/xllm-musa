@@ -111,6 +111,55 @@ def test_fused_vae_rmsnorm_follows_the_device_support(monkeypatch: pytest.Monkey
         torch.testing.assert_close(output, expected)
 
 
+def test_rms_norm_channels_supports_a3_or_a5(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A3 and A5 platform detection select support without real hardware."""
+    monkeypatch.setattr(
+        torch.ops,
+        "xllm_ops",
+        SimpleNamespace(
+            rms_norm=object(),
+            fused_add_rms_norm=object(),
+            fused_add_gemma_rms_norm=object(),
+            rms_norm_cast_va=object(),
+            rms_norm_dynamic_quant=object(),
+        ),
+        raising=False,
+    )
+    import xllm.python.kernels_npu.normalization as normalization
+    import xllm.python.platform as platform_module
+
+    platform = SimpleNamespace(is_ascend_a5=lambda: False, is_ascend_a3=lambda: True)
+    monkeypatch.setattr(platform_module, "current_platform", platform)
+    assert normalization.supports_rms_norm_channels(torch.device("npu"))
+
+    platform.is_ascend_a5 = lambda: True
+    platform.is_ascend_a3 = lambda: False
+    assert normalization.supports_rms_norm_channels(torch.device("npu"))
+
+
+def test_platform_a3_detection_uses_soc_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Platform identifies A3 without depending on the native runtime module."""
+    import xllm.python.platform as platform_module
+
+    cases = (
+        (250, "unused", None, True),
+        (260, "unused", None, False),
+        (None, "Ascend910_93", None, True),
+        (None, "Ascend910B", "a2", False),
+    )
+    for version, device_name, generation, expected in cases:
+
+        class TestPlatform(platform_module.Platform):
+            pass
+
+        monkeypatch.setattr(TestPlatform, "get_ascend_soc_version", classmethod(lambda cls, value=version: value))
+        monkeypatch.setattr(
+            TestPlatform, "get_device_name", classmethod(lambda cls, device_id=0, name=device_name: name)
+        )
+        monkeypatch.setattr(TestPlatform, "get_ascend_soc_generation", classmethod(lambda cls, value=generation: value))
+        assert TestPlatform.is_ascend_a3() is expected
+
+
 def _fused_vae_rmsnorm_recorder(monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
     """Route the VAE RMSNorm to the fused kernel and record the flat gamma each call receives."""
     import xllm.python.models.dit.autoencoders.common as common

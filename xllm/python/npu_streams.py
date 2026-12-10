@@ -20,6 +20,7 @@ import torch
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 _GATE_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
+_VAE_AUDIO_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
 
 def _cached_stream(
@@ -52,3 +53,12 @@ def gate_stream(device: torch.device) -> torch.npu.Stream:
 def release_gate_stream(device: torch.device) -> None:
     """Drop the cached attention-gate stream for ``device``."""
     _GATE_STREAMS.pop((device.type, device.index), None)
+
+
+def vae_audio_stream(device: torch.device) -> torch.npu.Stream:
+    """Lazily return the audio-VAE stream that overlaps video VAE decode.
+
+    One stream per device is reused across requests: a stream per request
+    would retain a separate allocator pool for every decoded video.
+    """
+    return _cached_stream(_VAE_AUDIO_STREAMS, device)

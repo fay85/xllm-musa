@@ -58,6 +58,8 @@ class DiTConfig final {
          "dit_generation_image_area_max",
          "dit_vae_image_size",
          "dit_vae_dtype",
+         "dit_vae_dual_stream",
+         "dit_vae_tail_slice",
          "dit_enable_vae_tiling",
          "dit_vae_tail_chunk_frames",
          "dit_h3_vae_max_window_clips",
@@ -105,6 +107,10 @@ class DiTConfig final {
   PROPERTY(int64_t, dit_vae_image_size) = 1048576;
 
   PROPERTY(std::string, dit_vae_dtype) = "auto";
+
+  PROPERTY(bool, dit_vae_dual_stream) = true;
+
+  PROPERTY(int64_t, dit_vae_tail_slice) = 16;
 
   PROPERTY(bool, dit_enable_vae_tiling) = false;
 

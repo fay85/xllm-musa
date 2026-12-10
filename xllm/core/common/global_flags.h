@@ -373,6 +373,10 @@ DECLARE_bool(dit_debug_print);
 
 DECLARE_bool(dit_enable_vae_tiling);
 
+DECLARE_bool(dit_vae_dual_stream);
+
+DECLARE_int64(dit_vae_tail_slice);
+
 DECLARE_int64(dit_vae_tail_chunk_frames);
 
 DECLARE_int64(dit_h3_vae_max_window_clips);

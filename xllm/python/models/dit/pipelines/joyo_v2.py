@@ -50,10 +50,14 @@ from xllm.python.models.dit.transformers.joyo_v2 import (
     RopeMeta,
     build_packed_attention_meta,
 )
+from xllm.python.npu_streams import vae_audio_stream
 
 # CFG Zero-Star defaults, matching the C++ pipeline.
 _ZERO_CFG_STAR_STEP = 0
 _ZERO_INIT_STEPS = 0
+# Bound peak VAE memory by default. Raise the configured value when HBM headroom
+# allows less context recomputation and a longer audio-overlap window.
+_VAE_TAIL_SLICE_FRAMES = 16
 
 
 def _zero_star_mix(
@@ -339,6 +343,10 @@ class JoyOV2Pipeline(DiffusionPipeline):
 
         self._rolling_slots: int | None = config.get("rolling_load_slots")
         self._output_rank = config.get("global_rank", 0) == 0
+        self._vae_dual_stream = bool(config.get("vae_dual_stream", True))
+        self._vae_tail_slice = int(config.get("vae_tail_slice", _VAE_TAIL_SLICE_FRAMES))
+        if self._vae_tail_slice <= 0:
+            raise ValueError(f"dit_vae_tail_slice must be positive, got {self._vae_tail_slice}")
 
         self.latent_channels = int(self.transformer.latent_channels)
         self.text_dim = int(self.transformer.text_dim)
@@ -395,6 +403,19 @@ class JoyOV2Pipeline(DiffusionPipeline):
     @property
     def dtype(self) -> torch.dtype:
         return self._dtype
+
+    def _prepare_audio_latents(
+        self,
+        audio_hidden_states: torch.Tensor,
+        batch_size: int,
+        audio_latent_t: int,
+    ) -> torch.Tensor:
+        return self.audio_vae.denormalize_latents(
+            audio_hidden_states.to(torch.float32)
+            .view(batch_size, audio_latent_t, self.latent_channels)
+            .permute(0, 2, 1)
+            .contiguous()
+        )
 
     # ---- entry point ---------------------------------------------------------
 
@@ -646,7 +667,40 @@ class JoyOV2Pipeline(DiffusionPipeline):
             .contiguous()
         )
         video_latents = self.vae.denormalize_latents(video_latents)
-        video = self.vae.decode(video_latents)
+
+        # Audio decode overlapping the video tail on a dedicated NPU stream.
+        dual_vae_stream = audio_hidden_states is not None and self._vae_dual_stream and device.type == "npu"
+        audio_holder: dict[str, torch.Tensor] = {}
+        audio_ready: list[torch.npu.Event] = []
+
+        def _start_audio_decode() -> None:
+            if audio_holder:
+                return
+            side = vae_audio_stream(device)
+            main = torch.npu.current_stream(device)
+            audio_latents = self._prepare_audio_latents(audio_hidden_states, batch_size, audio_latent_t)
+            # Wait for main-stream production and keep inputs alive on the side stream.
+            side.wait_event(main.record_event())
+            audio_latents.record_stream(side)
+            with torch.npu.stream(side):
+                audio_holder["tensor"] = self.audio_vae.decode(audio_latents)
+            audio_ready.append(side.record_event())
+
+        after_head_callback = _start_audio_decode if dual_vae_stream else None
+        video = self.vae.decode(video_latents, self._vae_tail_slice, after_head_callback)
+        audio = None
+        video_ready: torch.npu.Event | None = None
+        audio_joined: torch.npu.Event | None = None
+        if audio_holder:
+            main = torch.npu.current_stream(device)
+            if self._output_rank:
+                video_ready = main.record_event()
+            main.wait_event(audio_ready[0])
+            audio = audio_holder["tensor"]
+            audio.record_stream(main)
+            if self._output_rank:
+                audio_joined = main.record_event()
+
         from xllm_dit_runtime import DiTForwardOutput
 
         result = DiTForwardOutput()
@@ -660,25 +714,27 @@ class JoyOV2Pipeline(DiffusionPipeline):
         del video, video_latents
         t_video = time.perf_counter()
 
+        audio_wait = 0.0
+        if video_ready is not None and audio_joined is not None:
+            # Main-stream event delta isolates audio wait from concurrent video decode.
+            audio_wait = video_ready.elapsed_time(audio_joined) / 1000.0
+
         if audio_hidden_states is not None:
-            audio_latents = (
-                audio_hidden_states.to(torch.float32)
-                .view(batch_size, audio_latent_t, self.latent_channels)
-                .permute(0, 2, 1)
-                .contiguous()
-            )
-            audio_latents = self.audio_vae.denormalize_latents(audio_latents)
-            audio = self.audio_vae.decode(audio_latents)
+            if audio is None:
+                audio_latents = self._prepare_audio_latents(audio_hidden_states, batch_size, audio_latent_t)
+                audio = self.audio_vae.decode(audio_latents)
             if self._output_rank:
                 result.audio_tensors = [audio.to(device="cpu", dtype=torch.float32)]
         t_audio = time.perf_counter()
         logger.info(
             f"[joyo-timing {time.strftime('%H:%M:%S')}] "
             f"cfg={'par' if cfg_parallel else 'packed'} "
+            f"dual={int(dual_vae_stream)} "
             f"encode={t_encode - t_start:.2f}s "
             f"setup={t_denoise0 - t_encode:.2f}s "
             f"denoise={t_denoise1 - t_denoise0:.2f}s "
-            f"video_decode={t_video - t_denoise1:.2f}s "
+            f"video_decode={t_video - t_denoise1 - audio_wait:.2f}s "
+            f"audio_wait={audio_wait:.2f}s "
             f"audio_decode={t_audio - t_video:.2f}s "
             f"total={t_audio - t_start:.2f}s"
         )

@@ -620,7 +620,12 @@ class AutoencoderKLXVAE(DiTComponentBase, VaeParallelMixin):
         std = torch.tensor(self.latents_std, dtype=dtype, device=latents.device).view(1, -1, 1, 1, 1)
         return latents.to(dtype) * std + mean
 
-    def decode(self, latent: torch.Tensor, slice_frames: int = 16) -> torch.Tensor:
+    def decode(
+        self,
+        latent: torch.Tensor,
+        slice_frames: int = 16,
+        after_head_callback: Callable[[], None] | None = None,
+    ) -> torch.Tensor:
         if latent.dim() != 5:
             raise ValueError(f"XVAE decode expects [B,C,T,H,W], got {latent.shape}")
         if latent.size(1) != self.latent_channels:
@@ -630,6 +635,9 @@ class AutoencoderKLXVAE(DiTComponentBase, VaeParallelMixin):
         decoder = self.decoder
         if decoder.tail_start is None:
             decoded = decoder(z)
+            # Without a separable tail, wait for the full decoder to bound overlap memory.
+            if after_head_callback is not None:
+                after_head_callback()
         else:
             # The head (through the last temporal upsample) must run
             # full-sequence; the tail is T-preserving with a bounded causal
@@ -638,19 +646,27 @@ class AutoencoderKLXVAE(DiTComponentBase, VaeParallelMixin):
             # the deepest-scale fp32 transients to a slice instead of the
             # whole video.
             h = decoder.forward_head(z)
+            # The head is complete; audio decoding can overlap the tail.
+            if after_head_callback is not None:
+                after_head_callback()
             t = h.size(2)
             ctx = decoder.tail_receptive_field
             if t <= slice_frames + ctx:
                 decoded = decoder.forward_tail(h)
             else:
-                outs = []
+                out = None
                 p = 0
                 while p < t:
                     q = min(p + slice_frames, t)
                     lo = max(0, p - ctx) if p > 0 else 0
                     seg = decoder.forward_tail(h[:, :, lo:q])
-                    outs.append(seg if p == 0 else seg[:, :, p - lo :])
+                    valid = seg if p == 0 else seg[:, :, p - lo :]
+                    if out is None:
+                        sizes = list(valid.shape)
+                        sizes[2] = t
+                        out = valid.new_empty(sizes)
+                    out[:, :, p:q].copy_(valid)
                     p = q
-                decoded = torch.cat(outs, dim=2)
+                decoded = out
         decoded = self.merge(decoded)
         return unpatchify(decoded, self.patch_size)

@@ -313,6 +313,23 @@ class Platform:
 
     @classmethod
     @functools.lru_cache(maxsize=1)
+    def is_ascend_a3(cls) -> bool:
+        """Whether the NPU is an Ascend910_93 (A3) generation part."""
+        version = cls.get_ascend_soc_version()
+        if version is not None:
+            generation = cls.get_ascend_soc_generation_from_version(version)
+            if generation == "a3":
+                return True
+            if generation == "a5":
+                return False
+
+        device_name = cls.get_device_name(0).lower()
+        if "910_93" in device_name or "910c" in device_name:
+            return True
+        return cls.get_ascend_soc_generation() == "a3"
+
+    @classmethod
+    @functools.lru_cache(maxsize=1)
     def is_ascend_a5(cls) -> bool:
         """Whether the NPU is an Ascend950 (A5) generation part.
 

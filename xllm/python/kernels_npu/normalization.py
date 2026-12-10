@@ -93,17 +93,12 @@ def rms_norm_channels(
 
 
 def supports_rms_norm_channels(device: torch.device) -> bool:
-    """Return whether ``rms_norm_channels`` has a kernel for ``device``.
-
-    ``aclnnRmsNormChannels`` is built into the Ascend950 (A5) operator package
-    only; this is the single place to update when that support domain changes.
-    The chip query is cached once by ``Platform.is_ascend_a5``.
-    """
+    """Return whether ``rms_norm_channels`` has an A3 or A5 kernel for ``device``."""
     if device.type != "npu":
         return False
     from xllm.python.platform import current_platform
 
-    return current_platform.is_ascend_a5()
+    return current_platform.is_ascend_a5() or current_platform.is_ascend_a3()
 
 
 def ada_rms_norm(

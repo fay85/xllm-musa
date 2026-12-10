@@ -150,10 +150,13 @@ void PyDiTExecutor::load_model(std::unique_ptr<DiTModelLoader> loader) {
   config["dit_moe_tp_group"] = py::str("dit_moe_tp");
 
   // A Python VAE keeps its component precision unless the user overrides it.
-  const auto& vae_dtype = DiTConfig::get_instance().dit_vae_dtype();
+  const auto& dit_config = DiTConfig::get_instance();
+  const auto& vae_dtype = dit_config.dit_vae_dtype();
   if (vae_dtype != "auto") {
     config["vae_dtype"] = py::str(vae_dtype);
   }
+  config["vae_dual_stream"] = py::bool_(dit_config.dit_vae_dual_stream());
+  config["vae_tail_slice"] = py::int_(dit_config.dit_vae_tail_slice());
 
   config["dit_text_encoder_tp_group"] = "dit_text_encoder_tp";
   config["model_path"] = py::str(loader->model_root_path());

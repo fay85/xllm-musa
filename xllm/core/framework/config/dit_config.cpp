@@ -78,6 +78,16 @@ DEFINE_string(dit_vae_dtype,
               "auto",
               "Video or image VAE dtype. Use auto for the model default.");
 
+DEFINE_bool(dit_vae_dual_stream,
+            true,
+            "Python JoyOV2: overlap audio VAE decode with the video VAE tail.");
+
+DEFINE_int64(
+    dit_vae_tail_slice,
+    16,
+    "Python JoyOV2: video VAE tail frames per slice; must be positive. "
+    "Larger values reduce context recomputation but increase peak memory.");
+
 // --- dit vae tiling ---
 
 DEFINE_bool(
@@ -167,6 +177,8 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_dtype);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_dual_stream);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_tail_slice);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_tail_chunk_frames);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_vae_max_window_clips);
@@ -198,6 +210,8 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_dtype);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_dual_stream);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_tail_slice);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_tail_chunk_frames);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_vae_max_window_clips);
@@ -247,6 +261,10 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_vae_image_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_vae_dtype);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_vae_dual_stream);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_vae_tail_slice);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_enable_vae_tiling);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
