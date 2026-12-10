@@ -761,7 +761,7 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
   bool success = false;
   auto report = folly::makeGuard([&] {
     observe_transfer_span(observation, "PULL");
-    if (!success || VLOG_IS_ON(2)) {
+    if (!success || VLOG_IS_ON(3)) {
       log_transfer(observation,
                    "PULL",
                    src_addr,
@@ -925,7 +925,7 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
   for (const std::string& key : keys) {
     const bool success = failed_keys.find(key) == failed_keys.end();
     observe_transfer_span(observations.at(key), "PUSH");
-    if (!success || VLOG_IS_ON(2)) {
+    if (!success || VLOG_IS_ON(3)) {
       const auto& info = merged_kv_infos.at(key);
       log_transfer(observations.at(key),
                    "PUSH",

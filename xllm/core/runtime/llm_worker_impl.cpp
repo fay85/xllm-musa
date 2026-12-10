@@ -460,7 +460,9 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
                                       double sync_ms) {
     if (options_.instance_role() == InstanceRole::PREFILL) {
       VLOG(1) << "PD prefill worker execution batch_id="
-              << input.input_params.meta.batch_id
+              << input.input_params.meta.batch_id << ", model_role="
+              << (is_spec_draft_ || options_.is_draft_engine() ? "draft"
+                                                               : "target")
               << ", transfer_requests=" << canonical_request_ids.size()
               << ", forward_return_ms=" << forward_return_ms
               << ", sync_ms=" << sync_ms << ", push_wait_ms=" << kv_push_wait_ms

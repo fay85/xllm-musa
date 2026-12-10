@@ -30,6 +30,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/distributed_runtime/engine.h"
+#include "core/framework/block/block.h"
 #include "core/framework/block/block_utils.h"
 #include "core/framework/block/composite_block_manager.h"
 #include "core/framework/config/scheduler_config.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/sequence.h"
+#include "core/util/log_field.h"
 #include "util/env_var.h"
 #include "util/timer.h"
 
@@ -101,6 +103,49 @@ void log_prefetch_summary(const Request& request,
             << prefetch_stop_reason_name(summary.stop_reason) << std::fixed
             << std::setprecision(1) << ", latency: " << summary.latency_ms
             << "ms";
+}
+
+// Store data a read targets; a probe names its target the same way.
+enum class StoreReadKind { KV, LINEAR, SWA };
+
+// Named fields keep the two adjacent sizes from being swapped at the call site.
+struct StoreReadContext {
+  StoreReadKind kind = StoreReadKind::KV;
+  bool probe = false;
+  size_t base_tokens = 0;
+  size_t target_tokens = 0;
+  size_t store_blocks = 0;
+};
+
+// Shares the block-type spelling so the label has one owner.
+const char* store_read_kind_label(StoreReadKind kind) {
+  switch (kind) {
+    case StoreReadKind::KV:
+      return block_type_label(BlockType::KV);
+    case StoreReadKind::LINEAR:
+      return block_type_label(BlockType::LINEAR);
+    case StoreReadKind::SWA:
+      return block_type_label(BlockType::SWA);
+  }
+  // Log-only caller: a value not covered here must not stop the service.
+  return "unhandled";
+}
+
+// Logged before the read is submitted so a stall is visible before completion.
+void log_store_start(const Request& request,
+                     int32_t dp_rank,
+                     const StoreReadContext& read) {
+  const auto& context = request.observation_context();
+  const char* operation = read.probe ? "probe" : "get";
+  VLOG(1) << "event=storage_prefetch_started request_id="
+          << encode_log_field(request.request_id()) << " request_uid="
+          << (context ? encode_log_field(context->correlation().request_uid())
+                      : "")
+          << " dp_rank=" << dp_rank << " host_hit_tokens=" << read.base_tokens
+          << " target_tokens=" << read.target_tokens
+          << " operation=" << operation
+          << " read_type=" << store_read_kind_label(read.kind)
+          << " store_blocks=" << read.store_blocks;
 }
 
 bool has_prefix_leaf(const CompositeBlockManager::LeafMap& leaves,
@@ -444,6 +489,14 @@ class ParallelAuxSession final
       auto phase2_req_ptr =
           std::make_shared<const StoragePrefetchRequest>(std::move(phase2_req));
       auto self = shared_from_this();
+      // A probe hit submits this second read after the KV stream; log it so
+      // the request's I/O sequence is complete when one of them stalls.
+      log_store_start(*request,
+                      dp_rank,
+                      {.kind = StoreReadKind::LINEAR,
+                       .base_tokens = base_tokens,
+                       .target_tokens = cand.tokens,
+                       .store_blocks = phase2_req_ptr->blocks.size()});
       engine->prefetch_from_storage(
           dp_rank,
           phase2_req_ptr,
@@ -601,6 +654,14 @@ class ParallelAuxSession final
       auto phase2_req_ptr =
           std::make_shared<const StoragePrefetchRequest>(std::move(phase2_req));
       auto self = shared_from_this();
+      // The probed SWA window is a separate read from the KV stream; log it
+      // with the window depth so a partial prefetch is traceable per request.
+      log_store_start(*request,
+                      dp_rank,
+                      {.kind = StoreReadKind::SWA,
+                       .base_tokens = base_tokens,
+                       .target_tokens = tokens,
+                       .store_blocks = phase2_req_ptr->blocks.size()});
       engine->prefetch_from_storage(
           dp_rank,
           phase2_req_ptr,
@@ -806,6 +867,12 @@ void PrefetchSession::start(Engine* engine,
     };
 
     CHECK(storage_request_ptr->valid());
+    log_store_start(*request,
+                    dp_rank,
+                    {.kind = StoreReadKind::KV,
+                     .base_tokens = base_tokens,
+                     .target_tokens = target_tokens,
+                     .store_blocks = storage_request_ptr->blocks.size()});
     engine->prefetch_from_storage(
         dp_rank,
         storage_request_ptr,
@@ -929,6 +996,14 @@ void PrefetchSession::start(Engine* engine,
 
   // Launch auxiliary ProbeStorage first so it hits the wire immediately in
   // parallel with KV streaming.
+  log_store_start(
+      *request,
+      dp_rank,
+      {.kind = has_linear ? StoreReadKind::LINEAR : StoreReadKind::SWA,
+       .probe = true,
+       .base_tokens = base_tokens,
+       .target_tokens = target_tokens,
+       .store_blocks = probe_blocks.size()});
   engine->probe_from_storage(dp_rank, probe_blocks)
       .via(&folly::InlineExecutor::instance())
       .thenTry([session](folly::Try<std::vector<uint8_t>> result) {
@@ -967,6 +1042,14 @@ void PrefetchSession::start(Engine* engine,
   auto kv_request_ptr =
       std::make_shared<const StoragePrefetchRequest>(std::move(kv_request));
   CHECK(kv_request_ptr->valid());
+  // The probe above is a separate Store read; record this one too so a
+  // KV+LINEAR/SWA model reports both reads like the single-phase path does.
+  log_store_start(*request,
+                  dp_rank,
+                  {.kind = StoreReadKind::KV,
+                   .base_tokens = base_tokens,
+                   .target_tokens = target_tokens,
+                   .store_blocks = kv_request_ptr->blocks.size()});
   engine->prefetch_from_storage(
       dp_rank,
       kv_request_ptr,

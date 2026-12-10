@@ -20,6 +20,9 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+constexpr uint64_t kOrdinaryWindow =
+    SequenceStepHistory::kMaxOrdinaryDecodeRecords;
+
 TEST(SequenceStepHistoryTest, AttributesDraftsToOriginalOverlappingBatch) {
   SequenceStepHistory history;
   history.record({.batch_id = 10});
@@ -56,16 +59,16 @@ TEST(SequenceStepHistoryTest, PreservesPrefillAndExceptionsThroughLongDecode) {
   // A terminal snapshot can precede the final overlap reclaim.
   history.record({.batch_id = kLastBatch});
   const auto snapshot = history.snapshot();
-  ASSERT_EQ(snapshot.steps.size(), 4 + 32);
+  ASSERT_EQ(snapshot.steps.size(), 4 + kOrdinaryWindow);
   EXPECT_EQ(snapshot.steps[0].batch_id, 10u);
   EXPECT_EQ(snapshot.steps[1].batch_id, 1u);
   EXPECT_EQ(snapshot.steps[2].batch_id, 2u);
   EXPECT_EQ(snapshot.steps[2].got_real_result, false);
   EXPECT_EQ(snapshot.steps[3].batch_id, 3u);
-  EXPECT_EQ(snapshot.steps[4].batch_id, kLastBatch - 31);
+  EXPECT_EQ(snapshot.steps[4].batch_id, kLastBatch - kOrdinaryWindow + 1);
   EXPECT_EQ(snapshot.steps.back().batch_id, kLastBatch);
   EXPECT_FALSE(snapshot.steps.back().got_real_result.has_value());
-  EXPECT_EQ(snapshot.dropped_steps, (kLastBatch - 10) - 32);
+  EXPECT_EQ(snapshot.dropped_steps, kLastBatch - 10 - kOrdinaryWindow);
   EXPECT_EQ(snapshot.dropped_prefill_steps, 0u);
   EXPECT_EQ(snapshot.dropped_exception_steps, 0u);
 }
@@ -76,12 +79,13 @@ TEST(SequenceStepHistoryTest, KeepsDecodeTransitionWithinOrdinaryBudget) {
   history.record({.batch_id = 2, .scheduled_at_ns = 15});
   history.reclaim(1, true, 20);
   history.reclaim(2, true, 18);
-  for (uint64_t id = 3; id <= 80; ++id) {
+  constexpr uint64_t kLastBatch = kOrdinaryWindow + 48;
+  for (uint64_t id = 3; id <= kLastBatch; ++id) {
     history.record({.batch_id = id});
     history.reclaim(id, true);
   }
   const auto snapshot = history.snapshot();
-  ASSERT_EQ(snapshot.steps.size(), 33u);
+  ASSERT_EQ(snapshot.steps.size(), 1 + kOrdinaryWindow);
   EXPECT_EQ(snapshot.steps[1].batch_id, 2u);
   EXPECT_EQ(snapshot.steps[1].scheduled_at_ns, 15);
   EXPECT_EQ(snapshot.steps[0].batch_elapsed_ns, 20);
@@ -93,12 +97,13 @@ TEST(SequenceStepHistoryTest, RetainsFirstRemoteDecodeWithoutLocalPrefill) {
   SequenceStepHistory history;
   history.record({.batch_id = 1, .receive_to_first_dispatch_ns = 0});
   history.reclaim(1, true);
-  for (uint64_t batch_id = 2; batch_id <= 80; ++batch_id) {
+  constexpr uint64_t kLastBatch = kOrdinaryWindow + 48;
+  for (uint64_t batch_id = 2; batch_id <= kLastBatch; ++batch_id) {
     history.record({.batch_id = batch_id});
     history.reclaim(batch_id, true);
   }
   const auto snapshot = history.snapshot();
-  ASSERT_EQ(snapshot.steps.size(), SequenceStepHistory::kMaxOrdinaryDecodeRecords);
+  ASSERT_EQ(snapshot.steps.size(), kOrdinaryWindow);
   EXPECT_EQ(snapshot.steps.front().batch_id, 1u);
   EXPECT_EQ(snapshot.steps.front().receive_to_first_dispatch_ns, 0);
   EXPECT_EQ(snapshot.steps[1].batch_id, 50u);
@@ -127,7 +132,6 @@ TEST(SequenceStepHistoryTest, PrefillCapAccountsForDisplacedDiagnostics) {
 
 TEST(SequenceStepHistoryTest, NewMissedStepReplacesOldestRetainedException) {
   SequenceStepHistory history;
-  constexpr uint64_t kOrdinaryWindow = 32;
   constexpr uint64_t kLastException = SequenceStepHistory::kMaxRecords;
   for (uint64_t batch_id = 1; batch_id <= kLastException; ++batch_id) {
     history.record({.batch_id = batch_id});

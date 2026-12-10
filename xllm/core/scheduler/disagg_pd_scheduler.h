@@ -47,6 +47,9 @@ inline constexpr int32_t kDecodeConstraintRejectedStatusCode = 422;
 
 bool is_permanent_rejection(int32_t status_code);
 
+// Attempts taking at least one second use V1, subject to module verbosity.
+bool should_log_prefill_handoff(int32_t outcome_level, int64_t elapsed_us);
+
 bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 // The KV-split admission decision one dispatched request resolves to: the

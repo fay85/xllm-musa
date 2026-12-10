@@ -150,10 +150,11 @@ void commit_token(Request& request, int32_t token, int64_t milliseconds) {
   request.sequences().front()->record_core_output_time(at_ms(milliseconds));
 }
 
-std::shared_ptr<RequestObservationCollector> returned_trace_context() {
+std::shared_ptr<RequestObservationCollector> returned_trace_context(
+    uint32_t level = 3) {
   proto::RequestObservationContext context;
   context.set_schema_version(1);
-  context.set_trace_level(3);
+  context.set_trace_level(level);
   context.set_return_trace(true);
   context.mutable_correlation()->set_request_uid("phase-trace-uid");
   return RequestObservationCollector::resolve(
@@ -161,6 +162,21 @@ std::shared_ptr<RequestObservationCollector> returned_trace_context() {
 }
 
 TEST(RequestPhaseOutputTest, ClientTraceCarriesTerminalTimingAndBatchSummary) {
+  const auto summary_request =
+      make_request(2, false, false, "", returned_trace_context(/*level=*/1));
+  const auto level_one_trace = summary_request->snapshot_engine_trace();
+  ASSERT_TRUE(level_one_trace);
+  EXPECT_TRUE(level_one_trace->has_timing_summary());
+  EXPECT_FALSE(level_one_trace->mix().has_batch_summary());
+  EXPECT_TRUE(level_one_trace->mix().sequences().empty());
+
+  const auto execution_request =
+      make_request(2, false, false, "", returned_trace_context(/*level=*/2));
+  const auto execution = execution_request->snapshot_engine_trace();
+  ASSERT_TRUE(execution);
+  EXPECT_TRUE(execution->mix().has_batch_summary());
+  EXPECT_TRUE(execution->mix().sequences().empty());
+
   const auto collector = returned_trace_context();
   auto request = make_request(2, false, false, "", collector);
   commit_token(*request, /*token=*/65, /*milliseconds=*/30);
@@ -451,7 +467,7 @@ TEST(RequestPhaseOutputTest, ClientTraceKeepsPdTimingBoundaries) {
             prefill_sequence.dropped_steps());
   EXPECT_EQ(prefill_sequence.dropped_exception_steps(), 0u);
   const int32_t step_count = prefill_sequence.steps_size();
-  ASSERT_EQ(step_count, 128);
+  ASSERT_EQ(step_count, static_cast<int32_t>(SequenceStepHistory::kMaxRecords));
   EXPECT_EQ(prefill_sequence.steps(0).batch_id(),
             prefill_sequence.dropped_steps() + 1);
   EXPECT_EQ(prefill_sequence.steps(0).dispatch_offset_ms(), 3.0);
@@ -482,7 +498,8 @@ TEST(RequestPhaseOutputTest, ClientTraceKeepsPdTimingBoundaries) {
   const auto& pending = prefill_sequence.steps(step_count - 1);
   EXPECT_EQ(pending.batch_id(), kDispatchedSteps);
   EXPECT_EQ(pending.result(), proto::EngineSequenceTraceStep::PENDING);
-  EXPECT_EQ(pending.dispatch_offset_ms(), 130.0);
+  EXPECT_EQ(pending.dispatch_offset_ms(),
+            static_cast<double>(kDispatchedSteps - 1));
   EXPECT_EQ(pending.total_tokens(), 9);
   EXPECT_EQ(pending.sequence_count(), 2);
   EXPECT_FALSE(pending.has_elapsed_ms());

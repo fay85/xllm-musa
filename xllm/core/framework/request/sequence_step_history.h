@@ -72,8 +72,8 @@ struct SequenceStepHistorySnapshot {
 // logger to copy a consistent view while overlap reclaims the final batch.
 class SequenceStepHistory final {
  public:
-  static constexpr size_t kMaxRecords = 128;
-  static constexpr size_t kMaxOrdinaryDecodeRecords = 32;
+  static constexpr size_t kMaxRecords = 256;
+  static constexpr size_t kMaxOrdinaryDecodeRecords = 96;
 
   void record(const SequenceStepRecord& step);
   void add_speculative_tokens(uint64_t batch_id,
@@ -94,6 +94,9 @@ class SequenceStepHistory final {
   struct Entry {
     SequenceStepRecord step;
     uint64_t ordinal = 0;
+    // Cached at insertion and refreshed by mark_reclaimed, so heap comparisons
+    // do not re-derive it from the record on every call.
+    Priority rank = Priority::DECODE;
     bool starts_decode = false;
   };
 

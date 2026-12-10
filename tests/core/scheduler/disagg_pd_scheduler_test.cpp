@@ -1096,6 +1096,8 @@ TEST(DisaggPDSchedulerTest, PrefillTerminalTokenDoesNotHandoff) {
           EXPECT_EQ(first, std::string::npos) << logged;
         } else {
           ASSERT_NE(first, std::string::npos) << logged;
+          EXPECT_NE(logged.find("prefill_generated_tokens: ", first),
+                    std::string::npos);
           EXPECT_EQ(logged.find(record, first + 1), std::string::npos)
               << logged;
         }
@@ -2870,6 +2872,22 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
 class HandoffLogLevelTest : public ReservationTest,
                             public ::testing::WithParamInterface<int> {};
 
+TEST(DisaggPDSchedulerTest, PrefillHandoffHonorsVerbosityAtOneSecond) {
+  const auto previous = google::SetVLOGLevel("disagg_pd_scheduler", 0);
+  ScopeGuard restore(
+      [previous] { google::SetVLOGLevel("disagg_pd_scheduler", previous); });
+  for (int32_t level : {0, 1, 2}) {
+    SCOPED_TRACE(level);
+    google::SetVLOGLevel("disagg_pd_scheduler", level);
+    EXPECT_EQ(should_log_prefill_handoff(/*outcome_level=*/2, 999'999),
+              level >= 2);
+    EXPECT_EQ(should_log_prefill_handoff(/*outcome_level=*/2, 1'000'000),
+              level >= 1);
+    EXPECT_EQ(should_log_prefill_handoff(/*outcome_level=*/1, 999'999),
+              level >= 1);
+  }
+}
+
 TEST_P(HandoffLogLevelTest, RecordsOneDecodeOutcomePerAttempt) {
   const int level = GetParam();
   const auto previous = google::SetVLOGLevel("disagg_pd_scheduler", level);
@@ -2910,6 +2928,9 @@ TEST_P(HandoffLogLevelTest, RecordsOneDecodeOutcomePerAttempt) {
                 std::string::npos);
       EXPECT_NE(line.find("transfer_mode=PUSH"), std::string::npos);
       EXPECT_NE(line.find("elapsed_us="), std::string::npos);
+      const bool enqueued = outcome == "succeeded reason=none";
+      EXPECT_EQ(line.find(" prepare_us=") != std::string::npos, enqueued);
+      EXPECT_EQ(line.find(" enqueue_us=") != std::string::npos, enqueued);
     }
   }
   std::shared_ptr<Request> queued;

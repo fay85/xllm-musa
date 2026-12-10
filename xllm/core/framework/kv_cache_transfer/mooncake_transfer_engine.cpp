@@ -1415,8 +1415,8 @@ bool MooncakeTransferEngine::move_memory_regions(
     }
   }
 
-  const int64_t latency_microseconds = static_cast<int64_t>(
-      transfer_timer.elapsed_seconds() * static_cast<double>(1000000));
+  const int64_t latency_microseconds =
+      static_cast<int64_t>(transfer_timer.elapsed_microseconds());
   if (move_opcode == MoveOpcode::READ) {
     COUNTER_INC(mooncake_transfer_completed_total_read);
     COUNTER_ADD(mooncake_transfer_bytes_total_read, total_bytes);

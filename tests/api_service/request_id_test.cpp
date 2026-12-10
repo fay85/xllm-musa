@@ -54,6 +54,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/request/request.h"
+#include "core/framework/request/sequence.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/closure_guard.h"
 #include "core/util/scope_guard.h"
@@ -291,7 +292,12 @@ TEST(RequestIdTest, HttpTraceLevelCapAppliesToHeaderAndTerminalTrace) {
                   "",
                   nullptr,
                   call.observation_collector());
-  EXPECT_FALSE(request.snapshot_engine_trace().has_value());
+  request.sequences().front()->record_step({.batch_id = 1});
+  const auto trace = request.snapshot_engine_trace();
+  ASSERT_TRUE(trace.has_value());
+  EXPECT_TRUE(trace->has_timing_summary());
+  EXPECT_TRUE(trace->mix().has_batch_summary());
+  EXPECT_TRUE(trace->mix().sequences().empty());
 }
 
 TEST(RequestIdTest, HeaderTakesPrecedenceOverBody) {

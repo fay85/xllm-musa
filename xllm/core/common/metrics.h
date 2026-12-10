@@ -94,11 +94,13 @@ class AutoCounter final {
       : counter_(counter), latency_(latency) {}
 
   ~AutoCounter() {
-    // add the elapsed time to the counter
-    const double seconds = timer_.elapsed_seconds();
-    counter_ << seconds;
+    // One clock read feeds both sinks: the cumulative counter keeps the full
+    // precision, and only the recorder truncates at its integer-microsecond
+    // boundary.
+    const double microseconds = timer_.elapsed_microseconds();
+    counter_ << microseconds / 1e6;
     if (latency_ != nullptr) {
-      *latency_ << static_cast<int64_t>(seconds * 1e6);
+      *latency_ << static_cast<int64_t>(microseconds);
     }
   }
 

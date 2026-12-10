@@ -265,7 +265,7 @@ message ChatResponse {
   // Generic extension slot for side outputs (e.g. the audio CTC
   // transcript/confidence).
   ExternalData external_data = 7;
-  RequestTraceResponse xllm_trace = 8 [json_name = "xllm_trace"];
+  RequestTraceResponse x_trace = 8 [json_name = "x_trace"];
 
   // Request-level response metrics. Present only when at least one enabled
   // metric family is valid.

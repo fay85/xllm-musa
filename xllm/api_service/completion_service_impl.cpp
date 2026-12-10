@@ -140,7 +140,7 @@ bool send_delta_to_client_brpc(std::shared_ptr<CompletionCall> call,
       api_service::set_proto_usage(response.mutable_usage(), *output.usage);
     }
     if (write_trace) {
-      api_service::set_response_trace(response.mutable_xllm_trace(), output);
+      api_service::set_response_trace(response.mutable_x_trace(), output);
     }
     api_service::attach_per_request_metrics(
         &response, output, call->first_content_token_time());
@@ -202,7 +202,7 @@ bool send_result_to_client_brpc(std::shared_ptr<CompletionCall> call,
   api_service::attach_per_request_metrics(&response, req_output);
 
   if (req_output.engine_trace.has_value()) {
-    api_service::set_response_trace(response.mutable_xllm_trace(), req_output);
+    api_service::set_response_trace(response.mutable_x_trace(), req_output);
   }
   return call->write_and_finish(response);
 }

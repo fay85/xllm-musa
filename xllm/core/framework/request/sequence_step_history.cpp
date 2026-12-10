@@ -16,7 +16,6 @@ limitations under the License.
 #include "core/framework/request/sequence_step_history.h"
 
 #include <algorithm>
-#include <tuple>
 
 namespace xllm {
 
@@ -34,24 +33,38 @@ SequenceStepHistory::Priority SequenceStepHistory::priority(
 
 bool SequenceStepHistory::prefer(const Entry& left, const Entry& right) {
   // Protect the Prefill/Decode boundary within the ordinary Decode quota.
-  const auto key = [](const Entry& entry) {
-    const Priority rank = priority(entry.step);
-    return std::make_tuple(
-        rank, rank == Priority::DECODE && entry.starts_decode, entry.ordinal);
-  };
-  return key(left) > key(right);
+  // Compared field by field so a heap operation does not build two tuples per
+  // comparison and does not re-derive the rank.
+  if (left.rank != right.rank) {
+    return left.rank > right.rank;
+  }
+  const bool left_starts = left.rank == Priority::DECODE && left.starts_decode;
+  const bool right_starts =
+      right.rank == Priority::DECODE && right.starts_decode;
+  if (left_starts != right_starts) {
+    return left_starts > right_starts;
+  }
+  return left.ordinal > right.ordinal;
 }
 
 void SequenceStepHistory::retain(const Entry& entry) {
-  const bool ordinary = priority(entry.step) == Priority::DECODE;
+  const bool ordinary = entry.rank == Priority::DECODE;
   if (retained_.size() < kMaxRecords &&
       (!ordinary || retained_decode_ < kMaxOrdinaryDecodeRecords)) {
+    if (retained_.size() == retained_.capacity()) {
+      // Grow geometrically from a small first block, capped at the retention
+      // limit: the default policy can overshoot 256 by half a step on the
+      // final reallocation, and short histories must not reserve the budget.
+      const size_t next =
+          std::min(kMaxRecords, std::max<size_t>(4, retained_.capacity() * 2));
+      retained_.reserve(next);
+    }
     retained_.push_back(entry);
   } else {
     if (!prefer(entry, retained_.front())) {
       return;
     }
-    retained_decode_ -= priority(retained_.front().step) == Priority::DECODE;
+    retained_decode_ -= retained_.front().rank == Priority::DECODE;
     std::pop_heap(retained_.begin(), retained_.end(), prefer);
     retained_.back() = entry;
   }
@@ -74,11 +87,15 @@ void SequenceStepHistory::record(const SequenceStepRecord& step) {
   if (!first_dispatch_at_ns_.has_value()) {
     first_dispatch_at_ns_ = step.scheduled_at_ns;
   }
-  pending_[pending_size_++] = {
-      step,
-      observed_++,
+  // Fill in place: assigning a braced Entry would build a temporary and copy
+  // the whole record into it first. The rank is derived once here.
+  Entry& entry = pending_[pending_size_++];
+  entry.step = step;
+  entry.ordinal = observed_++;
+  entry.rank = rank;
+  entry.starts_decode =
       !step.prefill &&
-          (previous_prefill_ || step.receive_to_first_dispatch_ns.has_value())};
+      (previous_prefill_ || step.receive_to_first_dispatch_ns.has_value());
   previous_prefill_ = step.prefill;
 }
 
@@ -113,9 +130,12 @@ void SequenceStepHistory::mark_reclaimed(
   if (entry.step.got_real_result.has_value()) {
     return;
   }
-  const bool ordinary = priority(entry.step) == Priority::DECODE;
+  const bool ordinary = entry.rank == Priority::DECODE;
   entry.step.got_real_result = got_real_result;
   entry.step.batch_elapsed_ns = batch_elapsed_ns;
+  // Only an ordinary Decode step can change rank here; the cached value must
+  // be current before a later retain or snapshot reads it.
+  entry.rank = priority(entry.step);
   observed_exception_ += ordinary && !got_real_result;
 }
 
@@ -142,9 +162,9 @@ void SequenceStepHistory::reclaim(uint64_t batch_id,
   if (it == retained_.end()) {
     return;
   }
-  const Priority previous = priority(it->step);
+  const Priority previous = it->rank;
   mark_reclaimed(*it, got_real_result, batch_elapsed_ns);
-  if (previous != priority(it->step)) {
+  if (previous != it->rank) {
     --retained_decode_;
     std::make_heap(retained_.begin(), retained_.end(), prefer);
   }
@@ -161,7 +181,7 @@ SequenceStepHistorySnapshot SequenceStepHistory::snapshot() const {
   uint64_t prefill = 0;
   uint64_t exception = 0;
   for (const Entry& entry : selected) {
-    const Priority rank = priority(entry.step);
+    const Priority rank = entry.rank;
     ordinary += rank == Priority::DECODE;
     if (kept == kMaxRecords || ordinary > kMaxOrdinaryDecodeRecords) {
       break;

@@ -199,7 +199,7 @@ std::vector<Block> BlockManagerImpl::allocate_shared(
   std::vector<Block> shared_blocks =
       prefix_cache_->match(match_tokens, existed, mm_data, block_hashes);
 
-  VLOG(1) << "Prefix cache matched manager=" << typeid(*this).name()
+  VLOG(3) << "Prefix cache matched manager=" << typeid(*this).name()
           << " this=" << this << " decode=" << options_.instance_is_decode()
           << " blocks=" << shared_blocks.size()
           << " prefix_length=" << shared_blocks.size() * block_size_;

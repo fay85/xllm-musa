@@ -478,6 +478,7 @@ DEFINE_MULTI_HISTOGRAM(xllm_pd_request_tpot_microseconds,
 DEFINE_MULTI_HISTOGRAM(xllm_pd_handoff_latency_microseconds,
                        "phase",
                        "Role-local P/D handoff stage duration in microseconds");
+
 bvar::MultiDimension<bvar::Adder<double>>
     MULTI_COUNTER_xllm_pd_handoff_attempts_total(
         "xllm_pd_handoff_attempts_total",

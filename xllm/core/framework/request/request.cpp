@@ -256,15 +256,15 @@ Request::Request(
 Request::~Request() {
   end_inflight();
   release_embedding_receive();
-  if (!VLOG_IS_ON(1)) {
+  if (!VLOG_IS_ON(3)) {
     return;
   }
   const RequestTokenCounts counts = request_tokens_.snapshot();
   if (counts.enabled) {
-    VLOG(1) << "record_type: request_token_summary, request_id: " << request_id_
+    VLOG(3) << "record_type: request_token_summary, request_id: " << request_id_
             << ", service_request_id: " << service_request_id_
-            << ", input_tokens: " << counts.input_tokens
-            << ", output_tokens: " << counts.output_tokens;
+            << ", local_input_tokens: " << counts.input_tokens
+            << ", local_output_tokens: " << counts.output_tokens;
   }
 }
 
@@ -655,6 +655,22 @@ RequestTerminalOutcome Request::claim_terminal_outcome(
 
 namespace {
 
+std::string_view log_request_uid(const Request& request) {
+  const auto& context = request.observation_context();
+  if (context) {
+    return context->correlation().request_uid();
+  }
+  return {};
+}
+
+void append_duration(std::ostream& out,
+                     const char* field,
+                     const RequestTimingSample& sample) {
+  if (complete(sample)) {
+    out << field << *sample.milliseconds;
+  }
+}
+
 // The Collector formats its local aggregate. The terminal log adds correlation
 // presence and marks the dispatch-time coverage visible to log consumers.
 void log_request_observation_summary(
@@ -675,6 +691,97 @@ void log_request_observation_summary(
 
 }  // namespace
 
+std::string Request::terminal_fields(const RequestTimingSnapshot& timing,
+                                     double total_latency,
+                                     RequestTerminalOutcome outcome) const {
+  std::ostringstream out;
+  out << optional_field(", request_uid: ", log_request_uid(*this));
+  const auto& context = observation_context();
+  if (context && context->correlation().has_attempt_seq()) {
+    out << ", attempt_seq: " << context->correlation().attempt_seq();
+  }
+  const auto& seqs = sequences_group_->sequences();
+  uint64_t generated = 0;
+  for (const auto& seq : seqs) {
+    generated += seq->num_committed_generated_tokens();
+  }
+  out << ", stream: " << state_.stream << ", sequence_count: " << seqs.size()
+      << ", prompt_tokens: " << state_.prompt_tokens.size()
+      << ", generated_tokens: " << generated
+      << ", cached_tokens: " << num_prefix_cache_tokens();
+  if (num_decode_cached_tokens_) {
+    out << ", decode_cached_tokens: " << *num_decode_cached_tokens_;
+  }
+  if (seqs.size() == 1) {
+    const auto& sequence = *seqs.front();
+    out << optional_field(", finish_reason: ",
+                          sequence.finish_reason().to_string().value_or(""))
+        << ", max_tokens: "
+        << sequence.stopping_checker()->get_max_generated_tokens()
+        << ", temperature: "
+        << sequence.sampling_param()->temperature
+        // Keep the retired sequence_terminal's one-decimal shape so offline
+        // parsers read the same values from this record.
+        << ", queue_to_batch: " << std::fixed << std::setprecision(1)
+        << queue_to_batch_latency_ms() << "ms";
+    const double ttft = sequence.time_to_first_token_latency_seconds();
+    if (generated > 1 && total_latency > ttft && ttft > 0) {
+      out << ", generation speed: " << generated / (total_latency - ttft)
+          << " tokens/s";
+    }
+    // The duration fields below use the stream's default float format.
+    out << std::defaultfloat << std::setprecision(6);
+  }
+  // Decode imports the Prefill duration and cache hit; its queue is local.
+  out << ", timing_scope: "
+      << (timing.pd_imported ? "decode"
+          : timing.pd_local  ? "prefill"
+                             : "mix");
+  append_duration(
+      out,
+      ", queue_ms: ",
+      timing.pd_imported ? timing.pd_queued_time : timing.queued_time);
+  append_duration(out, ", prefill_ms: ", timing.prefill_time);
+  append_duration(
+      out,
+      ", decode_ms: ",
+      timing.pd_imported ? timing.pd_decode_time : timing.decode_time);
+  append_duration(out, ", ttft_ms: ", timing.server_ttft);
+  if (const auto tpot = trace_tpot_ms(timing)) {
+    out << ", tpot_ms: " << *tpot;
+  }
+  out << token_diagnostic_fields();
+  if (outcome != RequestTerminalOutcome::SUCCESS) {
+    // Failure diagnostics keep the original meaning; the value includes
+    // execution up to this log, so it is not a queue latency. Successful
+    // requests read queue_ms and queue_to_batch instead.
+    out << ", local_enqueue_elapsed_s: " << std::fixed << std::setprecision(3)
+        << state_.timing->local_elapsed_since_queued_seconds().value_or(-1.0);
+  }
+  return out.str();
+}
+
+std::string Request::token_diagnostic_fields() const {
+  std::ostringstream out;
+  if (speculative_token_stats_->proposed_tokens > 0) {
+    const double acceptance_rate =
+        static_cast<double>(speculative_token_stats_->accepted_tokens) /
+        static_cast<double>(speculative_token_stats_->proposed_tokens);
+    out << ", speculative_accepted_tokens: "
+        << speculative_token_stats_->accepted_tokens
+        << ", speculative_proposed_tokens: "
+        << speculative_token_stats_->proposed_tokens << std::fixed
+        << std::setprecision(4)
+        << ", speculative_token_acceptance_rate: " << acceptance_rate;
+  }
+  if (util::store_prefetch_stats_enabled()) {
+    out << ", store_prefetch_tokens: " << store_prefetch_tokens_ << std::fixed
+        << std::setprecision(1)
+        << ", store_prefetch_latency: " << store_prefetch_latency_ms_ << "ms";
+  }
+  return out.str();
+}
+
 void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
                                      const Status& status,
                                      double total_latency) {
@@ -688,22 +795,28 @@ void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
       outcome == RequestTerminalOutcome::SUCCESS     ? "success"
       : outcome == RequestTerminalOutcome::CANCELLED ? "cancelled"
                                                      : "failure";
+  const RequestTimingSnapshot timing = state_.timing->snapshot();
   LOG(INFO) << "record_type: request_terminal, request_id: " << request_id_
             << optional_field(", x-request-id: ", x_request_id_)
             << ", outcome: " << outcome_name
             << ", status_code: " << static_cast<int32_t>(logged_status.code())
+            << optional_field(", status_msg: ", logged_status.message())
+            << ", elapsed_ms: " << total_latency * 1000
+            << terminal_fields(timing, total_latency, outcome)
             << optional_field(", x-request-time: ", x_request_time_);
-  if (VLOG_IS_ON(1) && observation_context()) {
-    const auto& ids = observation_context()->correlation();
-    VLOG(1) << "event=request_finished request_uid=" << ids.request_uid()
-            << " request_id=" << request_id_
-            << (ids.has_attempt_seq()
-                    ? " attempt_seq=" + std::to_string(ids.attempt_seq())
-                    : "")
-            << " stream=" << state_.stream
-            << " elapsed_ms=" << total_latency * 1000;
-  }
-  if (VLOG_IS_ON(2) && observation_collector_ != nullptr) {
+  constexpr double kSlowQueueMs = 100;
+  constexpr double kSlowRequestSeconds = 5;
+  const auto& queue =
+      timing.pd_imported ? timing.pd_queued_time : timing.queued_time;
+  if (VLOG_IS_ON(2) && observation_collector_ &&
+      (VLOG_IS_ON(3) || outcome != RequestTerminalOutcome::SUCCESS ||
+       observation_collector_->context().trace_level() > 0 ||
+       total_latency >= kSlowRequestSeconds ||
+       (complete(queue) && *queue.milliseconds >= kSlowQueueMs) ||
+       num_preemptions() > 0 ||
+       std::any_of(sequences().begin(), sequences().end(), [](const auto& seq) {
+         return seq->num_rescheduled() > 0;
+       }))) {
     // Sum per-sequence dispatch counts; a batch can contain multiple siblings.
     SequenceScheduleSummary schedule;
     schedule.preemptions = num_preemptions();
@@ -789,10 +902,11 @@ void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
       ++sequence_index;
     }
     schedule.steps_min = schedule.sequence_count == 0 ? 0 : steps_min;
-    log_request_observation_summary(request_id_,
-                                    *observation_collector_,
-                                    state_.timing->snapshot(),
-                                    schedule);
+    log_request_observation_summary(
+        request_id_, *observation_collector_, timing, schedule);
+  }
+  if (sequences().size() <= 1 && !VLOG_IS_ON(3)) {
+    return;
   }
   if (outcome == RequestTerminalOutcome::SUCCESS) {
     log_statistic(total_latency, /*prefill_stage=*/false);
@@ -846,41 +960,20 @@ void Request::log_statistic(double total_latency, bool prefill_stage) {
              << "queue_to_batch: " << queue_to_batch_latency_ms() << "ms, ";
       queue_to_batch_log = stream.str();
     }
-    std::string speculative_stats_log;
-    if (speculative_token_stats_->proposed_tokens > 0) {
-      const double acceptance_rate =
-          static_cast<double>(speculative_token_stats_->accepted_tokens) /
-          static_cast<double>(speculative_token_stats_->proposed_tokens);
-      std::ostringstream stream;
-      stream << ", speculative_accepted_tokens: "
-             << speculative_token_stats_->accepted_tokens
-             << ", speculative_proposed_tokens: "
-             << speculative_token_stats_->proposed_tokens << std::fixed
-             << std::setprecision(4)
-             << ", speculative_token_acceptance_rate: " << acceptance_rate;
-      speculative_stats_log = stream.str();
-    }
-    std::string store_prefetch_log;
-    if (util::store_prefetch_stats_enabled()) {
-      std::ostringstream stream;
-      stream << ", store_prefetch_tokens: " << store_prefetch_tokens_
-             << std::fixed << std::setprecision(1)
-             << ", store_prefetch_latency: " << store_prefetch_latency_ms_
-             << "ms";
-      store_prefetch_log = stream.str();
-    }
     const std::string finish_reason =
         seq->finish_reason().to_string().value_or("");
     LOG(INFO) << "record_type: "
               << (prefill_stage ? "pd_prefill_stage" : "sequence_terminal")
               << ", request_id: " << request_id_
               << optional_field(", x-request-id: ", x_request_id_)
+              << optional_field(", request_uid: ", log_request_uid(*this))
               << ", sequence: " << idx++
               << optional_field(", finish_reason: ", finish_reason)
               << ", prompt_tokens: " << seq->num_prompt_tokens() << ", "
-              << "generated_tokens: " << gen_tokens << ", "
-              << queue_to_batch_log << std::fixed << std::setprecision(1)
-              << "ttft: " << ttft * 1000 << "ms, "
+              << (prefill_stage ? "prefill_generated_tokens: "
+                                : "generated_tokens: ")
+              << gen_tokens << ", " << queue_to_batch_log << std::fixed
+              << std::setprecision(1) << "ttft: " << ttft * 1000 << "ms, "
               << "total_latency: " << total_latency * 1000 << "ms, "
               << "avg tpot: " << tpot << "ms, "
               << "generation speed: " << gen_speed << " tokens/s"
@@ -889,7 +982,7 @@ void Request::log_statistic(double total_latency, bool prefill_stage) {
               << ", temperature: " << std::defaultfloat << std::setprecision(6)
               << seq->sampling_param()->temperature
               << ", num_prefix_cache_tokens: " << seq->num_prefix_cache_tokens()
-              << speculative_stats_log << store_prefetch_log
+              << token_diagnostic_fields()
               << optional_field(", x-request-time: ", request_time);
     // only log once when beam search is enabled
     if (check_beam_search()) {
@@ -908,6 +1001,7 @@ void Request::log_error_statistic(const Status& status,
   for (const auto& seq : sequences()) {
     LOG(INFO) << "record_type: sequence_terminal, request_id: " << request_id_
               << optional_field(", x-request-id: ", x_request_id_)
+              << optional_field(", request_uid: ", log_request_uid(*this))
               << ", sequence: " << idx++ << ", "
               << "outcome: " << outcome_name << ", "
               << "status_code: " << static_cast<int32_t>(status.code())
@@ -945,7 +1039,7 @@ void Request::handle_last_token() {
 
 bool Request::can_return_engine_trace() const {
   const auto& context = observation_context();
-  return context.has_value() && context->trace_level() >= 3 &&
+  return context.has_value() && context->trace_level() > 0 &&
          context->return_trace();
 }
 
@@ -1126,6 +1220,18 @@ std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
   } else {
     visit = trace.mutable_mix();
   }
+  if (context.correlation().has_attempt_seq()) {
+    trace.set_attempt_seq(context.correlation().attempt_seq());
+  }
+  visit->set_producer_id(absl::AsciiStrToLower(role.to_string()) + ":" +
+                         InstanceName::name()->get_name_hash());
+  if (prefill_engine_trace_ != nullptr) {
+    *trace.mutable_prefill() = *prefill_engine_trace_;
+  }
+  fill_engine_trace_timing(role, trace);
+  if (context.trace_level() < 2) {
+    return trace;
+  }
   if (role != InstanceRole::PREFILL) {
     visit->set_scheduling_mode(state_.enable_schedule_overlap ? "overlap"
                                                               : "sequential");
@@ -1155,15 +1261,6 @@ std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
                                                   observation->received)
             .count());
   }
-  if (context.correlation().has_attempt_seq()) {
-    trace.set_attempt_seq(context.correlation().attempt_seq());
-  }
-  visit->set_producer_id(absl::AsciiStrToLower(role.to_string()) + ":" +
-                         InstanceName::name()->get_name_hash());
-  if (prefill_engine_trace_ != nullptr) {
-    *trace.mutable_prefill() = *prefill_engine_trace_;
-  }
-  fill_engine_trace_timing(role, trace);
   if (const auto& collector = observation_collector()) {
     auto summary = collector->snapshot_batch_summary();
     // Freeze the request-wide output counters before handing the terminal
@@ -1179,6 +1276,9 @@ std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
   // sequences in this request's group and preserve their batch IDs.
   for (const auto& sequence : sequences_group_->sequences()) {
     locally_committed += sequence->num_locally_committed_output_tokens();
+    if (context.trace_level() < 3) {
+      continue;
+    }
     const auto history = sequence->snapshot_step_history();
     if (history.steps.empty()) {
       continue;
@@ -1261,8 +1361,22 @@ void Request::import_prefill_engine_trace(
             << request_id_;
     return;
   }
-  prefill_engine_trace_ =
-      std::make_unique<proto::EngineTraceVisit>(trace->prefill());
+  // P and D can enforce different caps. Keep the imported visit within D's
+  // effective level before attaching it to a client response.
+  const uint32_t level = observation_context()->trace_level();
+  const auto& prefill = trace->prefill();
+  prefill_engine_trace_ = std::make_unique<proto::EngineTraceVisit>();
+  if (level == 1) {
+    prefill_engine_trace_->set_producer_id(prefill.producer_id());
+    if (prefill.has_timing()) {
+      *prefill_engine_trace_->mutable_timing() = prefill.timing();
+    }
+  } else {
+    *prefill_engine_trace_ = prefill;
+    if (level < 3) {
+      prefill_engine_trace_->clear_sequences();
+    }
+  }
 }
 
 RequestOutput Request::generate_output(const Tokenizer& tokenizer,

@@ -69,6 +69,11 @@ limitations under the License.
 
 namespace xllm {
 
+bool should_log_prefill_handoff(int32_t outcome_level, int64_t elapsed_us) {
+  constexpr int64_t kSlowHandoffLogUs = 1'000'000;
+  return VLOG_IS_ON(elapsed_us >= kSlowHandoffLogUs ? 1 : outcome_level);
+}
+
 namespace {
 
 struct PrefillHandoff {
@@ -95,7 +100,7 @@ class PdHandoffAttempt final {
   ~PdHandoffAttempt() {
     const int64_t elapsed_us = observe_pd_elapsed(phase_, started_);
     record_pd_handoff_result(phase_, result_, reason_);
-    const bool process_log = VLOG_IS_ON(log_level_);
+    const bool process_log = should_log_prefill_handoff(log_level_, elapsed_us);
     if (process_log || VerboseTraceLogger::get_instance().enabled()) {
       const auto& context = request_.observation_context();
       std::ostringstream line;
@@ -116,6 +121,13 @@ class PdHandoffAttempt final {
       if (rpc_elapsed_us_) {
         line << " rpc_elapsed_us=" << *rpc_elapsed_us_;
       }
+      if (prepare_us_) {
+        line << " prepare_us=" << *prepare_us_;
+      }
+      if (reserved_groups_) {
+        line << " reserved_groups=" << *reserved_groups_
+             << " reserved_block_ids=" << reserved_block_ids_;
+      }
       const std::string message = line.str();
       LOG_IF(INFO, process_log) << message;
       XLLM_VERBOSE_TRACE() << message;
@@ -129,6 +141,16 @@ class PdHandoffAttempt final {
   }
 
   void record_rpc_elapsed(int64_t elapsed_us) { rpc_elapsed_us_ = elapsed_us; }
+  void record_prepare(int64_t prepare_us) { prepare_us_ = prepare_us; }
+
+  // Reservation IDs describe the destination layout before workers merge
+  // PUSHes.
+  void record_reservation(const proto::DisaggResponse& status) {
+    reserved_groups_ = status.groups_size();
+    for (const auto& group : status.groups()) {
+      reserved_block_ids_ += group.ids_size();
+    }
+  }
 
   const std::string& new_rpc_attempt_id() {
     rpc_attempt_id_ = ShortUUID().random();
@@ -144,6 +166,9 @@ class PdHandoffAttempt final {
   int32_t log_level_ = 1;
   std::string rpc_attempt_id_;
   std::optional<int64_t> rpc_elapsed_us_;
+  std::optional<int64_t> prepare_us_;
+  std::optional<int32_t> reserved_groups_;
+  uint64_t reserved_block_ids_ = 0;
 };
 
 bool fill_multimodal_metadata(Request& request, proto::DisaggRequest* output) {
@@ -1030,10 +1055,10 @@ void DisaggPDScheduler::dispatch_requests() {
     reqs.mutable_cluster_infos()->mutable_ports()->Add(
         instance_info_.ports.begin(), instance_info_.ports.end());
     reqs.mutable_cluster_infos()->set_dp_size(options_.dp_size());
-    observe_pd_elapsed("prefill_allocation_prepare",
-                       allocation_prepare_started);
-    const double allocation_prepare_seconds =
-        decode_allocation_timer.elapsed_seconds();
+    attempt.record_prepare(observe_pd_elapsed("prefill_allocation_prepare",
+                                              allocation_prepare_started));
+    const double allocation_prepare_microseconds =
+        decode_allocation_timer.elapsed_microseconds();
 
     // TODO: sync rpc here currently
     brpc::Controller cntl;
@@ -1042,9 +1067,10 @@ void DisaggPDScheduler::dispatch_requests() {
         attempt.new_rpc_attempt_id());
     const auto allocation_rpc_started = RequestTiming::Clock::now();
     stub->AddNewRequests(&cntl, &reqs, &resps, nullptr);
-    observe_pd_elapsed("prefill_allocation_rpc", allocation_rpc_started);
-    const double allocation_rpc_seconds =
-        allocation_rpc_timer.elapsed_seconds();
+    attempt.record_rpc_elapsed(
+        observe_pd_elapsed("prefill_allocation_rpc", allocation_rpc_started));
+    const double allocation_rpc_microseconds =
+        allocation_rpc_timer.elapsed_microseconds();
     const auto failure =
         decode_allocation_failure(cntl, requests.size(), resps.resps_size());
     if (failure.has_value()) {
@@ -1111,6 +1137,7 @@ void DisaggPDScheduler::dispatch_requests() {
 
       } else {
         const auto& resp = resps.resps()[i];
+        attempt.record_reservation(resp);
         for (auto& sequence : requests[i]->sequences()) {
           TransferKVInfo info;
           info.request_id = requests[i]->request_id();
@@ -1169,9 +1196,10 @@ void DisaggPDScheduler::dispatch_requests() {
     VLOG(20) << "Prefill Decode allocation request_id="
              << requests.front()->request_id()
              << ", request_count=" << requests.size()
-             << ", prepare_ms=" << allocation_prepare_seconds * 1000.0
-             << ", rpc_ms=" << allocation_rpc_seconds * 1000.0 << ", total_ms="
-             << decode_allocation_timer.elapsed_seconds() * 1000.0;
+             << ", prepare_ms=" << allocation_prepare_microseconds / 1000.0
+             << ", rpc_ms=" << allocation_rpc_microseconds / 1000.0
+             << ", total_ms="
+             << decode_allocation_timer.elapsed_microseconds() / 1000.0;
   }
 }
 
@@ -1309,7 +1337,6 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
     for (auto& [request, prefill_trace] : requests) {
       PdHandoffAttempt attempt("prefill_first_generation", *request);
       const auto prepare_started = RequestTiming::Clock::now();
-      Timer first_generation_timer;
       // TODO: support batch request later
       proto::DisaggGenerationsRequests gens;
       auto gen = gens.mutable_multi_gens()->Add();
@@ -1392,7 +1419,6 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
         }
         request->sequences()[0]->clear_mtp_bootstrap_embedding();
       }
-      const double prepare_seconds = first_generation_timer.elapsed_seconds();
 
       // send first gens to remote instance
       proto::DisaggPDService_Stub* stub = nullptr;
@@ -1418,7 +1444,6 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
       // TODO: Async call later
       proto::Status resp;
       brpc::Controller cntl;
-      Timer rpc_timer;
       // Covers this one FirstGeneration RPC as a whole; see
       // RpcObservationContext in observability.proto.
       gens.mutable_rpc_context()->set_schema_version(1);
@@ -1426,6 +1451,7 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
           attempt.new_rpc_attempt_id());
       const int64_t prepare_us = observe_pd_elapsed(
           "prefill_first_generation_prepare", prepare_started);
+      attempt.record_prepare(prepare_us);
       if (gen->has_prefill_engine_trace()) {
         gen->mutable_prefill_engine_trace()
             ->mutable_prefill()
@@ -1436,11 +1462,6 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
       stub->FirstGeneration(&cntl, &gens, &resp, nullptr);
       attempt.record_rpc_elapsed(
           observe_pd_elapsed("prefill_first_generation_rpc", rpc_started));
-      const double rpc_seconds = rpc_timer.elapsed_seconds();
-      VLOG(2) << "Prefill first-generation request_id=" << request->request_id()
-              << ", prepare_ms=" << prepare_seconds * 1000.0
-              << ", rpc_ms=" << rpc_seconds * 1000.0 << ", total_ms="
-              << first_generation_timer.elapsed_seconds() * 1000.0;
 
       const bool sent_first_generation = !cntl.Failed() && resp.ok();
       if (!sent_first_generation) {
@@ -1461,7 +1482,7 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
       // This completes ingress TTFT only; generation stages remain pd_local.
       // Never subtract clocks across hosts.
       request->state().timing->mark_pd_handoff_accepted();
-      attempt.finish("succeeded", "none");
+      attempt.finish("succeeded", "none", /*log_level=*/2);
       request->record_server_first_token();
       request->end_inflight();
 
@@ -1815,6 +1836,8 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     const proto::RequestObservationContext* rpc_observation) {
   Timer receive_timer;
   const auto receive_started = RequestTiming::Clock::now();
+  std::optional<int64_t> prepare_us;
+  std::optional<int64_t> enqueue_us;
   const char* result = "failed";
   const char* reason = "missing_reservation";
   // Keep the owner alive until the receive outcome has been logged, even
@@ -1834,6 +1857,12 @@ bool DisaggPDScheduler::decode_recv_first_generation(
            << std::chrono::duration_cast<std::chrono::nanoseconds>(
                   receive_started.time_since_epoch())
                   .count();
+      if (prepare_us) {
+        line << " prepare_us=" << *prepare_us;
+      }
+      if (enqueue_us) {
+        line << " enqueue_us=" << *enqueue_us;
+      }
       if (request) {
         line << " reservation_id="
              << encode_log_field(request->state().pd_reservation_id);
@@ -1928,7 +1957,7 @@ bool DisaggPDScheduler::decode_recv_first_generation(
 
   const auto receive_token_time = RequestTiming::Clock::now();
   const auto receive_sequence_time = absl::Now();
-  double pull_seconds = 0;
+  double pull_microseconds = 0;
   std::optional<RequestTiming::TimePoint> kv_ready_observed;
   std::optional<RequestTiming::TimePoint> pull_call_started;
   if (kv_cache_transfer_mode == "PUSH") {
@@ -1994,9 +2023,9 @@ bool DisaggPDScheduler::decode_recv_first_generation(
       return false;
     }
     kv_ready_observed = RequestTiming::Clock::now();
-    pull_seconds = pull_timer.elapsed_seconds();
+    pull_microseconds = pull_timer.elapsed_microseconds();
     VLOG(2) << "Decode KV restore request_id=" << req_id
-            << ", pull_ms=" << pull_seconds * 1000.0;
+            << ", pull_ms=" << pull_microseconds / 1000.0;
   }
 
   if (confirmed_upstream_output_tokens.has_value()) {
@@ -2038,13 +2067,13 @@ bool DisaggPDScheduler::decode_recv_first_generation(
   sequence->mark_imported_output_tokens();
   request->state().timing->record_pd_decode_start(
       sequence->num_committed_generated_tokens(), receive_token_time);
-  const double prepare_seconds = receive_timer.elapsed_seconds() - pull_seconds;
 
-  observe_pd_handoff_latency("decode_first_generation_prepare",
-                             static_cast<int64_t>(prepare_seconds * 1000000.0));
+  const double prepare_microseconds =
+      receive_timer.elapsed_microseconds() - pull_microseconds;
+  prepare_us = static_cast<int64_t>(prepare_microseconds);
+  observe_pd_handoff_latency("decode_first_generation_prepare", *prepare_us);
   kv_restored = true;
   reason = "decode_queue_full";
-  Timer enqueue_timer;
   // Merge the upstream visit before publishing the request to the scheduler.
   request->import_prefill_engine_trace(prefill_engine_trace);
   const auto enqueue_started = RequestTiming::Clock::now();
@@ -2058,7 +2087,7 @@ bool DisaggPDScheduler::decode_recv_first_generation(
   // Until ready is published, concurrent cancellation returns NOT_READY.
   request->state().timing->record_queued();
   const bool enqueued = request_queue_.write(request);
-  observe_pd_elapsed("decode_enqueue", enqueue_started);
+  enqueue_us = observe_pd_elapsed("decode_enqueue", enqueue_started);
   if (!enqueued) {
     LOG(ERROR) << "Failed to enqueue decode request, request_id: " << req_id;
     return false;
@@ -2071,10 +2100,6 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     }
   }
   release_unqueued_blocks.dismiss();
-  VLOG(2) << "Decode first-generation request_id=" << req_id
-          << ", prepare_ms=" << prepare_seconds * 1000.0
-          << ", enqueue_ms=" << enqueue_timer.elapsed_seconds() * 1000.0
-          << ", total_ms=" << receive_timer.elapsed_seconds() * 1000.0;
   result = "succeeded";
   reason = "none";
   return true;

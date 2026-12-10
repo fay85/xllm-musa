@@ -325,6 +325,10 @@ class Request : public RequestBase {
  private:
   void set_sequence_embedding_receive_state();
   bool can_return_engine_trace() const;
+  std::string terminal_fields(const RequestTimingSnapshot& timing,
+                              double total_latency,
+                              RequestTerminalOutcome outcome) const;
+  std::string token_diagnostic_fields() const;
   void fill_engine_trace_timing(InstanceRole role,
                                 proto::EngineRequestTrace& trace) const;
   std::optional<double> trace_tpot_ms(

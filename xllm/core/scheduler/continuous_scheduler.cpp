@@ -46,6 +46,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/observability/request_observation_collector.h"
+#include "core/util/log_field.h"
 #include "core/util/verbose_trace_logger.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
@@ -65,6 +66,19 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+std::string admission_event(const Request& request, std::string_view outcome) {
+  std::string line = "event=scheduler_admission outcome=";
+  line.append(outcome);
+  line.append(" request_id=");
+  append_log_field(line, request.request_id());
+  const auto& context = request.observation_context();
+  if (context && !context->correlation().request_uid().empty()) {
+    line.append(" request_uid=");
+    append_log_field(line, context->correlation().request_uid());
+  }
+  return line;
+}
 
 int64_t steady_now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -474,11 +488,13 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
     // receive start and the storage prefetch, so the scheduler thread does
     // all three. Ingress admits embedding sources only where this holds.
     CHECK(receives_embeddings_);
+    // Only this branch waits with no other entry record; the prefetch branch
+    // reports storage_prefetch_started when it submits the Store read.
+    VLOG(1) << admission_event(*request, "waiting_for_routing");
     embedding_routing_.submit(request);
   } else {
     prefetch_for_admission(request);
   }
-  VLOG(1) << "[Mooncake][AdmissionPending] request=" << request->request_id();
   return true;
 }
 
@@ -492,6 +508,7 @@ void ContinuousScheduler::route_embedding_receives() {
   for (auto& request : routing) {
     if (retire_terminal_input_request(request)) {
       decrement_pending(prefetching_requests_);
+      VLOG(1) << admission_event(*request, "terminal");
       continue;
     }
     live.emplace_back(std::move(request));
@@ -519,6 +536,7 @@ void ContinuousScheduler::prefetch_for_admission(
   kv_cache_manager_->prefetch_from_storage(
       std::move(request), [this](std::shared_ptr<Request> completed) {
         const bool terminal = retire_terminal_input_request(completed);
+        const char* outcome = "terminal";
         if (!terminal) {
           // Chunked receive admits at once; its chunks wait in the policy.
           if (has_remote_embeddings(completed->state().embedding_receive) &&
@@ -526,14 +544,15 @@ void ContinuousScheduler::prefetch_for_admission(
               !completed->can_admit_embedding_receive()) {
             // Counted by embedding admission before prefetch lets go below.
             queue_embedding_admission(completed);
+            outcome = "waiting_for_embedding";
           } else {
             enqueue_ready_request(completed);
+            outcome = "queued";
           }
         }
         decrement_pending(prefetching_requests_);
-        VLOG(1) << (terminal ? "[Mooncake][AdmissionCancelled] request="
-                             : "[Mooncake][AdmissionReady] request=")
-                << completed->request_id();
+        LOG_IF(INFO, terminal ? VLOG_IS_ON(1) : VLOG_IS_ON(2))
+            << admission_event(*completed, outcome);
       });
 }
 
@@ -1469,7 +1488,8 @@ void ContinuousScheduler::record_step_observation(std::vector<Batch>& batch) {
   const bool verbose_trace_enabled =
       ::xllm::VerboseTraceLogger::get_instance().enabled();
   // Ordinary members need request attribution only for a sampled batch or
-  // the process-level batch summary. L3 requests are always indexed.
+  // the process-level batch summary. A returned L2 summary and L3 step
+  // retention also need attribution independently of process logging.
   const bool sampled =
       std::any_of(batch.begin(), batch.end(), [](const Batch& one_batch) {
         return one_batch.selected_for_batch_log();
@@ -1542,9 +1562,9 @@ void ContinuousScheduler::rebuild_current_request_index(
       continue;
     }
     const auto& context = request->observation_context();
-    // Level 3 retention is request-scoped and independent of file logging.
-    if (collect_all_requests ||
-        (context.has_value() && context->trace_level() >= 3)) {
+    if (collect_all_requests || (context && (context->trace_level() >= 3 ||
+                                             (context->trace_level() == 2 &&
+                                              context->return_trace())))) {
       current_request_by_id_.emplace(request->request_id(), request.get());
     }
   }
