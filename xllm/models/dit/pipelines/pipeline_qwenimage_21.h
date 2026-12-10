@@ -1989,21 +1989,25 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
 
   static bool te_full_fp32_enabled(int32_t te_tp_size) {
     const char* env = std::getenv("XLLM_DIT_TE_FP32");
-    if (env != nullptr && env[0] != '\0') {
-      return std::string_view(env) != "0" && std::string_view(env) != "false";
+    if (env == nullptr || env[0] == '\0') {
+      // Default: align with official diffusers QwenImage21Pipeline
+      // (torch_dtype=torch.bfloat16) across Text Encoder, DiT, Scheduler & VAE.
+      // Opt in to Full-FP32 TE via XLLM_DIT_TE_FP32=1 (or =auto for te_tp>=4).
+      return false;
     }
-    // Auto-enable Full-FP32 Text Encoder when sharded across >= 4 ranks:
-    // lowers per-card VRAM below BF16 te_tp=1 (-5 to -8.7 GiB), eliminates
-    // BF16 TP AllReduce drift, and adds only ~35-55 ms latency while lifting
-    // 512/1024 CFG=1.0 accuracy by +4.4 to +8.2 dB (up to 41.57 dB vs CPU).
-    return te_tp_size >= 4;
+    if (std::string_view(env) == "auto") {
+      return te_tp_size >= 4;
+    }
+    return std::string_view(env) != "0" && std::string_view(env) != "false";
   }
 
   static bool te_fp32_residual_enabled() {
     static const bool enabled = []() {
       const char* env = std::getenv("XLLM_DIT_TE_FP32_RESIDUAL");
       if (env == nullptr || env[0] == '\0') {
-        return true;  // Wave 8 default: FP32 residual + FP32 RMSNorm in Qwen3-VL TE
+        // Default: match official diffusers Qwen3-VL BF16 residual stream.
+        // Opt in to Half-FP32 TE residual via XLLM_DIT_TE_FP32_RESIDUAL=1.
+        return false;
       }
       return std::string_view(env) != "0" && std::string_view(env) != "false";
     }();
@@ -2014,7 +2018,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     static const bool enabled = []() {
       const char* env = std::getenv("XLLM_DIT_FP32_LATENTS");
       if (env == nullptr || env[0] == '\0') {
-        return true;  // Wave 8 default: FP32 Euler latent accumulation (Eager & DecodeGraph)
+        // Default: match official diffusers FlowMatchEulerDiscreteScheduler
+        // (step computed in FP32, stored as BF16 between steps).
+        // Opt in to persistent FP32 Euler latents via XLLM_DIT_FP32_LATENTS=1.
+        return false;
       }
       return std::string_view(env) != "0" && std::string_view(env) != "false";
     }();

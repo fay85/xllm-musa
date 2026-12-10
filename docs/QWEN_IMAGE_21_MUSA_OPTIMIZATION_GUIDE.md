@@ -1,6 +1,6 @@
 # Qwen-Image-2.1 MUSA (8× MTT X10000 / S5000) 全场景推理优化指南与复现手册
 
-> **适用版本与分支**：`xllm-musa` **Wave 8 统一优化分支 `perf/qwen-image21-musa-wave8-bf16`**（基于 Wave 7 `59ad03c89`，完整集成 Wave 3A–Wave 8 全部 BF16 & FP8 无损系统优化：**Qwen3-VL Text Encoder 全 FP32 模式（`te_tp >= 4` 自动开启，含原生 FP32 Causal GQA Attention / RMSNorm / SwiGLU）与半 FP32 残差流模式（单卡/小 TP 默认）**、**40 步 Euler FP32 潜变量累积（Eager & DecodeGraph 全覆盖）**、**SwiGLU 精确 `expf`**、**2-Rank CFG P2P IPC 直传 + 39 步整图 `Full DecodeGraph`**、**`M=256` & `M=128 gate_up` BF16 MUTLASS SQMMA GEMM**、**BF16 `T128` AdaLN**、1-GPU VAE NHWC 修复、`CFG2×SP4` 288 MiB Direct Push V2 解锁、Small-M FP8 MUTLASS 算子与 Track C1 亚秒级 RefreshGraph）。
+> **适用版本与分支**：`xllm-musa` **Wave 8 统一优化分支 `perf/qwen-image21-musa-wave8-bf16`**（默认精度与官方 `diffusers` `QwenImage21Pipeline(..., torch_dtype=torch.bfloat16)` 全模块严格对齐：Text Encoder / DiT / Scheduler / VAE 均为原生 BF16 混合精度；完整集成 Wave 3A–Wave 8 全部无损系统优化：**SwiGLU 精确 IEEE `expf`**、**2-Rank CFG P2P IPC 直传 + 39 步整图 `Full DecodeGraph`**、**`M=256` & `M=128 gate_up` BF16 MUTLASS SQMMA GEMM**、**BF16 `T128` AdaLN**、1-GPU VAE NHWC 修复、`CFG2×SP4` 288 MiB Direct Push V2 解锁、Small-M FP8 MUTLASS 算子与 Track C1 亚秒级 RefreshGraph；同时保留可选高精度开关：`XLLM_DIT_TE_FP32=1/auto` 全 FP32 Text Encoder、`XLLM_DIT_TE_FP32_RESIDUAL=1` 半 FP32 残差流、`XLLM_DIT_FP32_LATENTS=1` 40 步 FP32 Euler 潜变量累积）。
 >
 > **统一基准测试条件**：
 > - **官方模型**：`Qwen-Image-2.1`（BF16）与 `Qwen-Image-2.1-FP8`（FP8 E4M3 Rowwise 量化 DiT + FP8->BF16 TextEncoder + BF16 VAE）
@@ -17,17 +17,17 @@
 
 下表给出 `(1-GPU, 8-GPU) × (512, 1024, 2048) × (CFG=1.0, CFG=3.0) × (BF16 40步无损, FP8 40步优化, Track C1 亚秒级)` 每个网格的**Wave 8 实测最优生产配置**、端到端 Warm HTTP 耗时、峰值显存、相对单卡与 128 核 CPU 加速比，以及相对 CPU 参考图和单卡 BF16 参考图的真实 PSNR / SSIM。
 
-### 1.1 8-GPU 最优生产配置（单机 8× X10000；BF16 推荐 Full-FP32 TE `te_tp=8/4` 降显存+提精度，FP8 推荐 `te_tp=1` 保亚秒级）
+### 1.1 8-GPU 最优生产配置（单机 8× X10000；默认严格对齐官方 `diffusers` BF16，推荐 `te_tp=1` 兼顾极限时延与 8G/1G 高度一致）
 
 | 场景 / 模式 | 分辨率 | CFG | 最优拓扑 `(cfg, tp, sp, vae, te_tp)` | `enable_graph` | Wave 8 HTTP Med (ms) | 相对 W7 变化 | 峰值显存 / 卡 | 相对 1G 加速 | 相对 128核 CPU 加速 | vs CPU Ref (PSNR / SSIM) | vs 1G BF16 W8 (PSNR / SSIM) |
 |---|---|---:|---|:---:|---:|---:|---:|---:|---:|---:|---:|
-| **BF16 40步无损 (Full-FP32 TE) ★** | `512×512` | `1.0` | `(1, 1, 8, 8, 8)` `TP1×SP8` | `false` *(te_tp=1: 609.8)* | **649.95** *(te_tp=1: 609.8)* | **`+7.8 dB` vs CPU + `-8.7G`!** 🔥 | **28.0 GiB** | 3.03× | **171.8×** | **`31.67 dB / 0.9851`** *(FP32-TE: **32.86 dB**)* | `26.54 dB` *(tp8 vs tp1: **32.28 dB**)* |
-| **BF16 40步无损 (Full-FP32 TE) ★** | `1024×1024` | `1.0` | `(1, 1, 8, 8, 8)` `TP1×SP8` | `false` *(te_tp=1: 1357.8)* | **1,392.90** *(te_tp=1: 1357.8)* | **`+8.8 dB` vs CPU + `-8.7G`!** 🔥 | **28.5 GiB** | 5.55× | **541.1×** | **`41.57 dB / 0.9953` (`MAE 0.831`!)** | **`41.25 dB / 0.9972`** *(tp8 vs tp1: **39.58 dB**)* |
-| **BF16 40步无损 (Full-FP32 TE)** | `2048×2048` | `1.0` | `(1, 1, 8, 8, 8)` `TP1×SP8` | `false` *(te_tp=1: 5958.6)* | **5,987.98** *(te_tp=1: 5958.6)* | **`-8.7 GiB` 显存!** | **30.4 GiB** | 6.94× | **~562.6×** | *(CPU ETA 56.2m)* | `22.80 dB / 0.9479` *(te_tp=1: 26.69 dB)* |
-| **BF16 40步无损 (Full-FP32 TE) ★** | `512×512` | `3.0` | `(2, 1, 4, 8, 4)` `CFG2×SP4` | `true` *(Full Single-Graph)* | **890.28** *(te_tp=1: **835.01**)* | **`-24.1 ms` + `-5.0G`** *(te_tp=1: -79.4 ms)* | **33.3 GiB** | 4.21× | **224.7×** | `15.69 dB / 0.7447`† *(TE_FP32=0: 32.07 dB)* | **`30.42 dB / 0.9881`** *(tp4 vs tp1: **38.02 dB**)* |
-| **BF16 40步无损 (Full-FP32 TE) ★** | `1024×1024` | `3.0` | `(2, 1, 4, 8, 4)` `CFG2×SP4` | `true` *(Full Single-Graph)* | **2,608.41** *(te_tp=1: **2,522.14**)* | **`-5.0G` + 8G/1G `+12.8 dB`!** 🔥 | **34.8 GiB** | 5.95× | **553.2×** | **`25.06 dB / 0.9703`** | **`39.35 dB / 0.9960` (`MAE 0.672`!)** |
-| **BF16 40步无损 (Full-FP32 TE)** | `2048×2048` | `3.0` | `(2, 1, 4, 8, 4)` `CFG2×SP4` | `true` *(Full Single-Graph)* | **11,946.47** *(te_tp=1: 11,901.4)* | **`-5.0 GiB` 显存!** | **40.4 GiB** | 6.96× | **~558×** | *(CPU ETA ~111m)* | **`28.48 dB / 0.9862`** *(tp4 vs tp1: **32.36 dB**)* |
-| **BF16 40步无损 (极速低显存备选)** | `2048×2048` | `3.0` | `(1, 1, 8, 8, 8)` `CFG1×SP8` | `false` *(te_tp=1: **11,798.5**)* | **11,876.42** *(te_tp=1: 11,798.5)* | **`-8.7 GiB` 显存!** | **30.8 GiB** | 7.00× | **~562×** | *(CPU ETA ~111m)* | `18.39 dB` *(te_tp=1 半FP32: **31.88 dB**)* |
+| **BF16 40步无损（官方对齐）★** | `512×512` | `1.0` | `(1, 1, 8, 8, 1)` `TP1×SP8` | `false` *(Eager)* | **609.03** *(min 608.3)* | **`+1.1 dB` vs CPU + `-5.3 ms`** | 36.7 GiB *(FP32 tp8: 28.0G)* | 3.22× | **183.3×** | **`24.46 dB / 0.9313`** *(FP32 tp8: 31.67 dB)* | **`34.19 dB / 0.9940`** |
+| **BF16 40步无损（官方对齐）★** | `1024×1024` | `1.0` | `(1, 1, 8, 8, 1)` `TP1×SP8` | `false` *(Eager)* | **1,365.42** *(min 1,356.6)* | **`+0.8 dB` vs CPU** | 37.2 GiB *(FP32 tp8: 28.5G)* | 5.67× | **552.0×** | **`33.98 dB / 0.9814` (`MAE 1.57`)** *(FP32 tp8: 41.57 dB)* | **`37.74 dB / 0.9942` (`MAE 0.88`)** |
+| **BF16 40步无损（官方对齐）** | `2048×2048` | `1.0` | `(1, 1, 8, 8, 1)` `TP1×SP8` | `false` *(Eager)* | **5,961.97** *(min 5,957.0)* | 稳定持平 | 39.1 GiB *(FP32 tp8: 30.4G)* | 6.97× | **~565.1×** | *(CPU ETA 56.2m)* | **`29.95 dB / 0.9852`** |
+| **BF16 40步无损（官方对齐）★** | `512×512` | `3.0` | `(2, 1, 4, 8, 1)` `CFG2×SP4` | `true` *(Full Single-Graph)* | **836.06** *(min 835.9)* | **`-79.1 ms` (`+9.5%`)!** 🔥 | 38.3 GiB *(FP32 tp4: 33.3G)* | 4.48× | **239.3×** | `15.79 dB / 0.7486`† *(同官方 GPU BF16 2行分支)* | **`23.09 dB / 0.9534`** |
+| **BF16 40步无损（官方对齐）★** | `1024×1024` | `3.0` | `(2, 1, 4, 8, 1)` `CFG2×SP4` | `true` *(Full Single-Graph)* | **2,522.40** *(min 2,520.2)* | **`-35.3 ms`!** 🔥 | 39.7 GiB *(FP32 tp4: 34.8G)* | 6.15× | **572.1×** | **`24.31 dB / 0.9567`** | **`26.02 dB / 0.9711`** |
+| **BF16 40步无损（官方对齐）** | `2048×2048` | `3.0` | `(2, 1, 4, 8, 1)` `CFG2×SP4` | `true` *(Full Single-Graph)* | **11,902.50** *(min 11,888.6)* | **`-48.1 ms`** | 45.4 GiB *(FP32 tp4: 40.4G)* | 6.98× | **~560×** | *(CPU ETA ~111m)* | **`28.98 dB / 0.9890`** |
+| **BF16 40步无损（2048 CFG3 最快）** | `2048×2048` | `3.0` | `(1, 1, 8, 8, 1)` `CFG1×SP8` | `false` *(Eager)* | **11,802.99** *(min 11,799.6)* | **`-20.0 ms`** | **39.3 GiB** | **7.04×** | **~565×** | *(CPU ETA ~111m)* | **`30.20 dB / 0.9911`** |
 | **FP8 40步优化 (W8)** | `512×512` | `1.0` | `(1, 1, 8, 8, 1)` `TP1×SP8` | `true` | **450.44** | *(W7: 448.4)* | 37.8 GiB | 3.04× / **4.37×** | **247.9×** | `19.06 dB / 0.8284` | `21.01 dB / 0.8918` |
 | **FP8 40步优化 (亚秒级!)** | `1024×1024` | `1.0` | `(1, 1, 8, 8, 1)` `TP1×SP8` | `true` | **996.74** | *(W7: 987.5; 保持 `<1s`!)* | 38.4 GiB | 5.20× / **7.76×** | **756.2×** | **`21.20 dB / 0.8228`** | `21.52 dB / 0.8415` |
 | **FP8 40步优化 (W7/W8)** | `2048×2048` | `1.0` | `(1, 1, 8, 8, 1)` `TP1×SP8` | `true` | **4,588.68** | *(W7 实测)* | 40.7 GiB | 6.75× / **9.06×** | **~734.2×** | *(CPU ETA 56.2m)* | **`27.25 dB / 0.9739`** |
@@ -39,23 +39,23 @@
 | **BF16 Track C1 亚秒级** | `2048×2048` | `1.0` | `(1, 1, 8, 8, 1)` `5F+12R` | `true` | **968.20** | *(W4B/W7 实测)* | ~44 GiB | 42.95× | **~3,479×** | — | `18.04 dB / 0.6751` |
 
 > **选型速记**：
-> - **Wave 8 Full-FP32 Text Encoder（`te_tp >= 4` 自动开启）三赢突破**：在 8 卡 BF16 下将 `--text_encoder_tp_size` 设为 `8`（`SP8`）或 `4`（`CFG2×SP4`）时，系统自动开启全 FP32 Qwen3-VL Text Encoder（原生 FP32 Causal GQA Attention + FP32 RMSNorm + FP32 SwiGLU + 精确 IEEE FP32 GEMM/AllReduce），相比 BF16 `te_tp=1` **显存直降 `-5.0 ~ -8.7 GiB`**（`SP8` 仅 **28.0–30.4 GiB**，`CFG2×SP4` 仅 **33.3–40.4 GiB**），彻底消除 BF16 TP AllReduce 漂移，同时将 `512 CFG=1.0` 推升至 **`31.67 dB / 0.9851`**（**+8.2 dB**）、`1024 CFG=1.0` 推升至 **`41.57 dB / 0.9953 (MAE 0.831)`**（较 W7 **+8.8 dB**、较半 FP32 **+4.35 dB**），`1024 CFG=3.0` 8G vs 1G 一致性跃升至 **`39.35 dB / 0.9960`**，端到端耗时仅增加 `+29 ~ +55 ms`。
-> - **单卡 / `te_tp < 4` 与极限时延模式**：单卡与 `te_tp=1` 默认保持半 FP32 残差流（`XLLM_DIT_TE_FP32_RESIDUAL=1` + `XLLM_DIT_FP32_LATENTS=1`，+0 MiB 权重显存、0 ms 开销），`1G 1024 CFG=1.0` 达 **`39.31 dB / 0.9940`**、`2048 CFG=3.0` 显存仅 `64.0 GiB`；8 卡若追求极致极限时延（`512 609.8 ms` / `1024 1357.8 ms` / `CFG2×SP4 512 835.0 ms`）或跑 FP8 亚秒级（`987.5–996.7 ms`），使用 `--text_encoder_tp_size=1`（或显式 `XLLM_DIT_TE_FP32=0`）即可。
-> - **注 `†`（`512 CFG=3.0 seed=42` 鞍点说明）**：该低分辨率高引导 Case 处于 BF16 DiT 40 步去噪环路本身的单行/双行排版临界鞍点（即便官方未改 `diffusers` GPU BF16 也绘制同一双行蓝粉招牌 `15.99 dB`）。在半 FP32 与 Full-FP32 TE 下，xLLM 1G 与 8G（`te_tp=1/4`）均高度一致地落入稳定的双行清晰排版（`te_tp=4 vs te_tp=1 = 38.02 dB / 0.9941`，`vs 1G = 30.42 dB / 0.9881`）；若特定回归需复现旧单行分支，设 `XLLM_DIT_TE_FP32=0 XLLM_DIT_TE_FP32_RESIDUAL=0` 即可。
-> - **8-GPU 40步无损 / FP8 通用法则**：`CFG=1.0` 全分辨率选 **`TP1×SP8`**（BF16 推 `te_tp=8`、FP8 推 `te_tp=1`）；`CFG=3.0` 在 `512` / `1024` 选 **`CFG2×SP4`**（BF16 推 `te_tp=4`、FP8 推 `te_tp=1`），`2048` 选 `CFG2×SP4 (te_tp=4)` 或 `CFG1×SP8`；单服同时服务全分辨率时，BF16 `SP8` 选 `Eager`、`CFG2×SP4` 选 `Graph`，FP8 选 `Graph`。
-> - **显存受限场景（Wave 5 拓扑）**：单卡显存 < 20 GiB 时，可配 `te_tp=8` + `TP8×SP1`（`512/1024` 显存砍半至 `11.2–14.7 GiB`）或 `TP2×SP4`（`2048` 显存 `-26%` 至 `19.2–23.5 GiB`）。
+> - **默认与官方 `diffusers`（`torch_dtype=torch.bfloat16`）全模块权重与精度严格对齐**：Text Encoder（BF16 权重+残差流）、DiT（BF16 主干+精确 `expf` SwiGLU）、Scheduler（步间 BF16 潜变量）、VAE（BF16）与官方 Demo / CPU Ref 完全同口径。8 卡 BF16 推荐使用 `--text_encoder_tp_size=1`（消除 BF16 TP AllReduce 漂移），兼得最快延迟（`512 609.0 ms` / `1024 1,365.4 ms` / `CFG3 512 836.1 ms` / `CFG3 1024 2,522.4 ms`）与极高 8G vs 1G 一致性（`512/1024/2048 CFG=1.0` 达 **`34.19 / 37.74 / 29.95 dB`**，`SSIM 0.985–0.994`）。
+> - **可选高精度 & 降显存进阶开关（Wave 8 内置，默认关闭）**：若 8 卡希望进一步提精至 **`41.57 dB`**（`1024`）并降低 `-5.0 ~ -8.7 GiB` 显存（`28.0–30.4 GiB`），启动时加 `XLLM_DIT_TE_FP32=auto XLLM_DIT_FP32_LATENTS=1` 并将 `--text_encoder_tp_size` 设为 `8`（`SP8`）或 `4`（`CFG2×SP4`）；单卡可按需开 `XLLM_DIT_TE_FP32_RESIDUAL=1 XLLM_DIT_FP32_LATENTS=1`（+0 显存，1024 提至 `39.31 dB`）。
+> - **注 `†`（`512 CFG=3.0 seed=42` 鞍点说明）**：该低分辨率高引导 Case 在官方 `diffusers` GPU BF16（`15.99 dB`）与 xLLM 官方对齐 BF16（1G `15.94 dB` / 8G `15.79 dB`）下均一致落在清晰双行蓝粉招牌分支（1G vs 8G `23.09 dB / SSIM 0.9534`），与 CPU AVX-512 单行紫字属于同一模型在不同 BF16 矩阵乘归约顺序下的分叉鞍点。
+> - **8-GPU 40步无损 / FP8 通用法则**：`CFG=1.0` 全分辨率选 **`TP1×SP8`**（`te_tp=1`）；`CFG=3.0` 在 `512` / `1024` 选 **`CFG2×SP4`**（`te_tp=1`），`2048` 选 `CFG1×SP8` 或 `CFG2×SP4`；单服同时服务全分辨率时，BF16 `SP8` 选 `Eager`、`CFG2×SP4` 选 `Graph`，FP8 选 `Graph`。
+> - **显存受限场景**：8 卡可开 `XLLM_DIT_TE_FP32=auto` + `te_tp=8` 压至 `28.0–30.4 GiB`；单卡显存 < 20 GiB 时，可配 `TP8×SP1`（`512/1024` 显存 `11.2–14.7 GiB`）或 `TP2×SP4`（`2048` 显存 `19.2–23.5 GiB`）。
 > - 注 `*`：FP8 量化在 `512/2048 CFG=3.0` 高引导尺度下存在招牌字号缩放/局部构图分支偏移，视觉清晰度均为满格，仅逐像素 PSNR 受排版偏移影响。
 
-### 1.2 1-GPU 最优生产配置（单卡 X10000 80 GiB，Wave 8 最新实测）
+### 1.2 1-GPU 最优生产配置（单卡 X10000 80 GiB，Wave 8 官方 BF16 对齐实测）
 
 | 场景 / 模式 | 分辨率 | CFG | 最优拓扑 `(cfg, tp, sp, vae, te_tp)` | `enable_graph` | Wave 8 HTTP Med (ms) | 相对 W7 变化 | 峰值显存 | vs 1G BF16 | vs 128核 CPU | vs CPU Ref (PSNR / SSIM) | vs 1G BF16 Ref |
 |---|---|---:|---|:---:|---:|---:|---:|---:|---:|---:|---:|
-| **BF16 40步无损 (W8)** | `512×512` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **1,967.51** | **`-18.9 ms`** | 36.0 GiB | 1.00× | **56.7×** | `23.42 dB / 0.9126` | Ref (`∞`) |
-| **BF16 40步无损 (W8) ★** | `1024×1024` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **7,735.68** | **`-86.6 ms` + `+6.04 dB`!** 🔥 | 39.9 GiB | 1.00× | **97.4×** | **`39.31 dB / 0.9940`** *(RoPE/T128关: **40.97 dB**)* | Ref (`∞`) |
-| **BF16 40步无损 (W8)** | `2048×2048` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **41,585.76** | **`-404.5 ms`** 🔥 | 52.4 GiB | 1.00× | **~81.0×** | *(CPU ETA 56.2m)* | Ref (`∞`) |
-| **BF16 40步无损 (W8)** | `512×512` | `3.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **3,745.96** | **`-36.3 ms`** | 36.6 GiB | 1.00× | **53.4×** | `15.82 dB / 0.7485`† | Ref (`∞`) |
-| **BF16 40步无损 (W8)** | `1024×1024` | `3.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **15,526.63** | **`-92.1 ms`** | 42.2 GiB | 1.00× | **92.9×** | `24.02 dB / 0.9578` | Ref (`∞`) |
-| **BF16 40步无损 (W8)** | `2048×2048` | `3.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **83,099.47** | **`-638.8 ms`** 🔥 | 64.0 GiB | 1.00× | **~80.3×** | *(CPU ETA ~111m)* | Ref (`∞`) |
+| **BF16 40步无损（官方对齐）** | `512×512` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **1,962.49** | **`-24.0 ms`** | 36.0 GiB | 1.00× | **56.9×** | `24.06 dB / 0.9274` | Ref (`∞`) |
+| **BF16 40步无损（官方对齐）★** | `1024×1024` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **7,736.34** | **`-85.9 ms` + `+2.51 dB`!** 🔥 | 39.9 GiB | 1.00× | **97.4×** | **`35.78 dB / 0.9862` (`MAE 1.32`)** | Ref (`∞`) |
+| **BF16 40步无损（官方对齐）** | `2048×2048` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **41,554.15** | **`-436.1 ms`** 🔥 | 54.3 GiB | 1.00× | **~81.1×** | *(CPU ETA 56.2m)* | Ref (`∞`) |
+| **BF16 40步无损（官方对齐）** | `512×512` | `3.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **3,745.40** | **`-36.8 ms`** | 36.6 GiB | 1.00× | **53.4×** | `15.94 dB / 0.7578`† | Ref (`∞`) |
+| **BF16 40步无损（官方对齐）★** | `1024×1024` | `3.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **15,524.06** | **`-94.7 ms` + `+3.90 dB`!** 🔥 | 42.2 GiB | 1.00× | **93.0×** | **`28.51 dB / 0.9813` (`MAE 2.00`)** | Ref (`∞`) |
+| **BF16 40步无损（官方对齐）** | `2048×2048` | `3.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager)* | **83,114.26** | **`-624.0 ms`** 🔥 | 58.1 GiB | 1.00× | **~80.3×** | *(CPU ETA ~111m)* | Ref (`∞`) |
 | **FP8 40步优化 (W7)** | `512×512` | `1.0` | `(1, 1, 1, 1, 1)` | `true` *(Eager 1410.8)* | **1,368.76** | — | 36.0 GiB | **1.44×** | **81.6×** | `19.99 dB / 0.8482` | `21.71 dB / 0.9016` |
 | **FP8 40步优化 (W7)** | `1024×1024` | `1.0` | `(1, 1, 1, 1, 1)` | `true` *(Eager 5282.7)* | **5,178.26** | — | 40.4 GiB | **1.49×** | **145.6×** | `21.58 dB / 0.8208` | `21.97 dB / 0.8405` |
 | **FP8 40步优化 (W7)** | `2048×2048` | `1.0` | `(1, 1, 1, 1, 1)` | `false` *(Eager, -18G!)* | **30,982.47** | — | 48.0 GiB | **1.34×** | **~108.7×** | *(CPU ETA 56.2m)* | `21.06 dB / 0.9286` |
@@ -243,10 +243,10 @@ ls -lh build/musa4310/xllm/xllm
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `QWEN_IMAGE21_CONDITION_AREA` | `4194304`（建议显式设置） | 支持最大 `2048×2048` 条件分辨率 |
-| `XLLM_DIT_TE_FP32` | 自动（`te_tp >= 4` 为 `1`，否则 `0`） | Wave 8：非量化 Qwen3-VL Text Encoder 全 FP32 推理（`te_tp=4/8` 显存更低且 `1024` 达 `41.57 dB`；可显式设 `1`/`0` 覆盖） |
-| `XLLM_DIT_TE_FP32_RESIDUAL` | `1` | Wave 8：半 FP32 模式（`te_tp < 4` 默认）下的 TE FP32 残差流 + FP32 RMSNorm（+0 MiB 权重显存） |
-| `XLLM_DIT_FP32_LATENTS` | `1` | Wave 8：40 步 Euler FP32 潜变量累积（支持 Eager 与 `DecodeGraph` / CFG IPC） |
-| `XLLM_DIT_SWIGLU_EXACT_EXP` | `1` | Wave 8：SwiGLU 精确 IEEE `expf`（`0`=`__expf`，`2`=`exp2f`） |
+| `XLLM_DIT_TE_FP32` | `0`（对齐官方 BF16；可选 `1` / `auto`） | 可选高精度开关：非量化 Qwen3-VL Text Encoder 全 FP32 推理（设 `auto` 时 `te_tp>=4` 自动启用，显存降 `-5~8.7G` 且 `1024` 达 `41.57 dB`） |
+| `XLLM_DIT_TE_FP32_RESIDUAL` | `0`（对齐官方 BF16；可选 `1`） | 可选高精度开关：BF16 TE 下的 FP32 残差流 + FP32 RMSNorm（+0 MiB 权重显存） |
+| `XLLM_DIT_FP32_LATENTS` | `0`（对齐官方 BF16；可选 `1`） | 可选高精度开关：40 步 Euler 全程 FP32 潜变量累积（支持 Eager 与 `DecodeGraph` / CFG IPC） |
+| `XLLM_DIT_SWIGLU_EXACT_EXP` | `1` | Wave 8：SwiGLU 标准 IEEE `expf`（与 PyTorch/diffusers 一致；`0`=`__expf`，`2`=`exp2f`） |
 | `XLLM_DIT_CFG_IPC` | `1` | Wave 8：2-Rank `cfg_group` P2P IPC 直传 + 39 步单图 `Full DecodeGraph` |
 | `XLLM_DIT_ADALN_BF16_T128_MIN_ROWS` | `256` | Wave 8：BF16 `T128` 预提升 AdaLN 启用行数阈值（`0` 关闭） |
 | `XLLM_DIT_SMALLM_M256` / `M128_GATEUP` | `1` / `1` | Wave 8：`M=256`（`CFG2×SP4 512`）与 `M=128 gate_up` BF16 MUTLASS SQMMA 核 |
@@ -360,13 +360,13 @@ python3 /tmp/req_qwen_image21.py 29161 1024 3.0 /tmp/1g_fp8_1024_cfg3.png
 
 ---
 
-### 场景 3：8-GPU BF16 `CFG=1.0`（`TP1×SP8`, `--text_encoder_tp_size=8` 自动全 FP32 TE 最优）
+### 场景 3：8-GPU BF16 `CFG=1.0`（`TP1×SP8`, `--text_encoder_tp_size=1` 默认官方 BF16 对齐最优）
 
-- 预期热耗时与显存（Wave 8，`te_tp=8` 自动开启 Full-FP32 TE）：`512` **`650.0 ms`**（`28.0 GiB`，vs CPU **`31.67 dB / 0.9851`**） | `1024` **`1,392.9 ms`**（`28.5 GiB`，vs CPU **`41.57 dB / 0.9953 / MAE 0.831`**，vs 1G **`41.25 dB / 0.9972`**） | `2048` **`5,988.0 ms`**（`30.4 GiB`）
-- 若追求极致低延迟（`-30~40 ms`，显存 `36.7–39.1 GiB`），将 `--text_encoder_tp_size=8` 改为 `1`（自动走半 FP32：`609.8 / 1,357.8 / 5,958.6 ms`）。
+- 预期热耗时与显存（默认官方 BF16 对齐）：`512` **`609.0 ms`**（`36.7 GiB`，vs CPU `24.46 dB`，vs 1G **`34.19 dB / 0.9940`**） | `1024` **`1,365.4 ms`**（`37.2 GiB`，vs CPU **`33.98 dB / 0.9814`**，vs 1G **`37.74 dB / 0.9942`**） | `2048` **`5,962.0 ms`**（`39.1 GiB`，vs 1G **`29.95 dB / 0.9852`**）
+- 若希望进一步省 `-8.7 GiB` 显存（`28.0–30.4 GiB`）并将 `1024` 精升至 `41.57 dB`，加 `XLLM_DIT_TE_FP32=auto XLLM_DIT_FP32_LATENTS=1` 并将 `--text_encoder_tp_size` 改为 `8` 即可。
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_BF16=/mnt/nfs_shared/models/Qwen-Image-2.1
 export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -377,7 +377,7 @@ for r in 0 1 2 3 4 5 6 7; do
   $BIN --model="$MODEL_BF16" --model_id=qwen-image21 --backend=dit \
     --host=127.0.0.1 --port="$RPORT" --master_node_addr="127.0.0.1:$((PORT + 100))" \
     --nnodes=8 --node_rank="$r" --tp_size=1 --sp_size=8 --cfg_size=1 \
-    --vae_size=8 --text_encoder_tp_size=8 --dit_enable_text_encoder=true \
+    --vae_size=8 --text_encoder_tp_size=1 --dit_enable_text_encoder=true \
     --dit_vae_dtype=bfloat16 --dit_vae_image_size=4194304 --dit_cache_policy=None \
     --max_body_size=268435456 --enable_graph=false --enable_graph_vmm_pool=false \
     --enable_schedule_overlap=false --max_requests_per_batch=1 \
@@ -393,13 +393,13 @@ done
 
 ---
 
-### 场景 4：8-GPU BF16 `CFG=3.0`（`CFG2×SP4` + `--text_encoder_tp_size=4` 自动全 FP32 TE 最优）
+### 场景 4：8-GPU BF16 `CFG=3.0`（`CFG2×SP4` + `--text_encoder_tp_size=1` 默认官方 BF16 对齐最优）
 
-- **`CFG2×SP4`（`te_tp=4` 自动开启 Full-FP32 TE + Full Single-Graph + CFG P2P IPC + M=256 SQMMA）**：`512` **`890.3 ms`**（`33.3 GiB`，vs 1G **`30.42 dB / 0.9881`**） | `1024` **`2,608.4 ms`**（`34.8 GiB`，vs CPU `25.06 dB / 0.9703`，vs 1G **`39.35 dB / 0.9960`**！） | `2048` **`11,946.5 ms`**（`40.4 GiB`，vs 1G **`28.48 dB / 0.9862`**）
-- 若追求极致低延迟（显存 `38.3–45.4 GiB`），将 `--text_encoder_tp_size=4` 改为 `1`（自动走半 FP32：`835.0 / 2,522.1 / 11,901.4 ms`，`2048` 复用 `SP8 te_tp=1` 达 **`11,798.5 ms`** / `31.88 dB` vs 1G）。
+- **`CFG2×SP4`（默认官方 BF16 对齐 + Full Single-Graph + CFG P2P IPC + M=256 SQMMA）**：`512` **`836.1 ms`**（`38.3 GiB`，较 W7 `-79.1 ms`） | `1024` **`2,522.4 ms`**（`39.7 GiB`，vs CPU `24.31 dB / 0.9567`，vs 1G `26.02 dB / 0.9711`） | `2048` **`11,902.5 ms`**（`45.4 GiB`，vs 1G **`28.98 dB / 0.9890`**；或直接复用场景 3 `SP8` 跑 `2048 CFG=3.0` 达 **`11,803.0 ms`** / `39.3 GiB` / **`30.20 dB`**）
+- 若需高保真低显存模式（`33.3–40.4 GiB`），加 `XLLM_DIT_TE_FP32=auto XLLM_DIT_FP32_LATENTS=1` 并将 `--text_encoder_tp_size` 改为 `4`。
 
 ```bash
-source /workspace/kineto-4310-2.9.0/activate.sh
+source /workspace/musa4310_1202/activate.sh
 export BIN=/workspace/xllm-mt-main/build/musa4310/xllm/xllm
 export MODEL_BF16=/mnt/nfs_shared/models/Qwen-Image-2.1
 export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
@@ -410,7 +410,7 @@ for r in 0 1 2 3 4 5 6 7; do
   $BIN --model="$MODEL_BF16" --model_id=qwen-image21 --backend=dit \
     --host=127.0.0.1 --port="$RPORT" --master_node_addr="127.0.0.1:$((PORT + 100))" \
     --nnodes=8 --node_rank="$r" --tp_size=1 --sp_size=4 --cfg_size=2 \
-    --vae_size=8 --text_encoder_tp_size=4 --dit_enable_text_encoder=true \
+    --vae_size=8 --text_encoder_tp_size=1 --dit_enable_text_encoder=true \
     --dit_vae_dtype=bfloat16 --dit_vae_image_size=4194304 --dit_cache_policy=None \
     --max_body_size=268435456 --enable_graph=true --enable_graph_vmm_pool=false \
     --enable_schedule_overlap=false --max_requests_per_batch=1 \
