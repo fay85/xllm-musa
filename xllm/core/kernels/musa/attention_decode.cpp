@@ -19,8 +19,10 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "core/common/global_flags.h"
 #include "core/kernels/musa/musa_ops_api.h"
@@ -141,6 +143,8 @@ constexpr const char* kFa3PagedPrefillNoMetaPackGqaFwdUriGqa6 =
 // MP31).
 constexpr const char* kFa3Fp8ContigPrefillNoMetaFwdUriGqa6 =
     "fmha_fwd_fbd86a380a9839674e61385c90585b0d540bdff42e252831ad5e21b0ca5370c9";
+constexpr const char* kFa3Fp8ContigPrefillNoMetaGateQuantFwdUriGqa6 =
+    "fmha_fwd_fp8_contig_gqa6_gate_quant";
 constexpr const char* kFa3PagedPrefillMetadataUriGqa6 =
     "fmha_get_metadata_6x1_bf16_ragged_q_padded_k_causal";
 constexpr const char* kFa3FwdCombine16Uri =
@@ -903,6 +907,120 @@ bool fa3_prefill_accepts_fp8_query(int64_t num_heads_q,
   }
   return use_fp8_paged_prefill_native_contig(
       num_heads_q / num_heads_kv, batch_size, kv_dtype);
+}
+
+bool fa3_prefill_fp8_gate_quant_supported(int64_t num_heads_q,
+                                          int64_t num_heads_kv,
+                                          int64_t head_dim,
+                                          int32_t batch_size,
+                                          torch::ScalarType kv_dtype) {
+  if (head_dim != 256 || batch_size != 1 || num_heads_kv <= 0 ||
+      num_heads_q % num_heads_kv != 0 || (num_heads_q / num_heads_kv) != 6 ||
+      !fa3_is_fp8_kv(kv_dtype)) {
+    return false;
+  }
+  static const bool enabled = [] {
+    const char* native_env = std::getenv("XLLM_FP8_PREFILL_NATIVE_FA3");
+    if (native_env != nullptr && std::string(native_env) == "0") {
+      return false;
+    }
+    const char* gate_env = std::getenv("XLLM_FP8_FA3_GATE_QUANT");
+    return gate_env == nullptr || std::string(gate_env) != "0";
+  }();
+  static const bool available =
+      fa3_module_available(kFa3Fp8ContigPrefillNoMetaGateQuantFwdUriGqa6);
+  return enabled && available;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fa3_prefill_paged_fp8_gate_quant(
+    const torch::Tensor& query,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const torch::Tensor& cu_seqlens_q,
+    const torch::Tensor& seqused_k,
+    const torch::Tensor& page_table,
+    int64_t max_seqlen_q,
+    double sm_scale,
+    const torch::Tensor& gate) {
+  CHECK(query.defined() && k_cache.defined() && v_cache.defined());
+  CHECK(cu_seqlens_q.defined() && seqused_k.defined() && page_table.defined());
+  CHECK(gate.defined());
+  CHECK_EQ(query.dim(), 3);
+  CHECK_EQ(k_cache.dim(), 4);
+  CHECK_EQ(v_cache.dim(), 4);
+  CHECK_EQ(k_cache.sizes(), v_cache.sizes());
+  CHECK_EQ(k_cache.size(1), kFa3PageSize);
+  CHECK_EQ(query.size(2), 256);
+  CHECK_EQ(k_cache.size(3), 256);
+  CHECK_EQ(k_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
+  CHECK(k_cache.is_contiguous() && v_cache.is_contiguous());
+  CHECK_EQ(gate.dim(), 2);
+  CHECK_EQ(gate.size(0), query.size(0));
+  CHECK_EQ(gate.size(1), query.size(1) * query.size(2));
+  CHECK_EQ(gate.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(gate.stride(1), 1);
+
+  const int64_t num_tokens = query.size(0);
+  const int64_t num_heads_q = query.size(1);
+  const int64_t head_dim = query.size(2);
+  CHECK_EQ(num_heads_q / k_cache.size(2), 6);
+  CHECK_EQ(page_table.size(0), 1);
+  CHECK_EQ(seqused_k.numel(), 1);
+  CHECK_GT(max_seqlen_q, 0);
+
+  torch::Tensor query_fp8 =
+      query.scalar_type() == torch::kFloat8_e4m3fn
+          ? (query.is_contiguous() ? query : query.contiguous())
+          : query_cast_fp8_e4m3(query);
+  torch::Tensor cu_q = cu_seqlens_q.scalar_type() == torch::kInt32
+                           ? cu_seqlens_q.contiguous()
+                           : cu_seqlens_q.to(torch::kInt32).contiguous();
+  torch::Tensor seq_k = seqused_k.scalar_type() == torch::kInt32
+                            ? seqused_k.contiguous()
+                            : seqused_k.to(torch::kInt32).contiguous();
+  torch::Tensor pt =
+      page_table.is_contiguous() ? page_table : page_table.contiguous();
+
+  auto [k_contig, v_contig] =
+      gather_fp8_paged_kv_contiguous(k_cache, v_cache, pt, seq_k);
+
+  auto out_q = torch::empty({num_tokens, num_heads_q * head_dim},
+                            query_fp8.options().dtype(torch::kFloat8_e4m3fn));
+  auto out_s = torch::empty({num_tokens, num_heads_q * (head_dim / 128)},
+                            query_fp8.options().dtype(torch::kFloat32));
+
+  // Reusable per-device LSE scratch buffer (avoids per-layer allocation).
+  static std::mutex lse_mu;
+  static std::unordered_map<int, torch::Tensor> lse_scratch;
+  torch::Tensor lse;
+  {
+    std::lock_guard<std::mutex> lock(lse_mu);
+    const int dev_idx = query.device().index();
+    const int64_t required = num_heads_q * num_tokens;
+    auto& buf = lse_scratch[dev_idx];
+    if (!buf.defined() || buf.numel() < required) {
+      buf =
+          torch::empty({required}, query_fp8.options().dtype(torch::kFloat32));
+    }
+    lse = buf.narrow(0, 0, required).view({num_heads_q, num_tokens});
+  }
+
+  TvmffiStreamGuard stream_guard(query.device());
+  get_function(kFa3Fp8ContigPrefillNoMetaGateQuantFwdUriGqa6,
+               kFa3Fp8ContigPrefillNoMetaGateQuantFwdUriGqa6)(
+      to_ffi_tensor(query_fp8),
+      to_ffi_tensor(k_contig),
+      to_ffi_tensor(v_contig),
+      to_ffi_tensor(cu_q),
+      to_ffi_tensor(seq_k),
+      static_cast<int64_t>(max_seqlen_q),
+      sm_scale,
+      to_ffi_tensor(gate),
+      to_ffi_tensor(out_q),
+      to_ffi_tensor(out_s),
+      to_ffi_tensor(lse));
+  return std::make_tuple(out_q, out_s);
 }
 
 void fa3_prefill_paged(const torch::Tensor& query,

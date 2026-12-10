@@ -20,6 +20,7 @@ limitations under the License.
 #include <cmath>
 #include <tuple>
 
+#include "core/kernels/musa/global_capture_instance.h"
 #include "core/kernels/musa/mrope.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/layers/musa/pcp_context.h"
@@ -125,12 +126,11 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
                                              options));
 
   // 6. Attention
-  const int64_t sliding_window =
-      args.use_sliding_window() ? args.sliding_window() : -1;
+  sliding_window_ = args.use_sliding_window() ? args.sliding_window() : -1;
   attn_ = register_module(
       "attn",
       Attention(
-          num_heads_, head_dim_, scaling_, num_kv_heads_, sliding_window));
+          num_heads_, head_dim_, scaling_, num_kv_heads_, sliding_window_));
 
   // 7. Fused split_qkv_rmsnorm_mrope kernel setup
   rotary_dim_ = static_cast<int64_t>(head_dim_ * args.partial_rotary_factor());
@@ -260,6 +260,7 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
   torch::Tensor kv_fp8_packed;
   torch::Tensor gate;
   bool kv_cache_written = false;
+  bool local_kv_scattered = false;
   {
     if (attn_output_gate_) {
       q = qkv.slice(/*dim=*/-1, /*start=*/0, /*end=*/q_size_);
@@ -375,6 +376,20 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
            musa_pcp::uses_fp8_kv_wire(k_cache_t.scalar_type(),
                                       qkv.scalar_type()));
       if (can_fused_fp8_mrope) {
+        const torch::Tensor local_slots =
+            attn_metadata.pcp_context != nullptr
+                ? musa_pcp::local_slot_mapping(*attn_metadata.pcp_context)
+                : attn_metadata.slot_mapping;
+        const bool can_scatter_local_kv =
+            k_cache_t.defined() && v_cache_t.defined() &&
+            k_cache_t.is_contiguous() && v_cache_t.is_contiguous() &&
+            k_cache_t.dim() == 4 && k_cache_t.sizes() == v_cache_t.sizes() &&
+            k_cache_t.size(2) == num_kv_heads_ &&
+            k_cache_t.size(3) == head_dim_ && local_slots.defined() &&
+            local_slots.dim() == 1 && local_slots.is_contiguous() &&
+            local_slots.size(0) >= T &&
+            (local_slots.scalar_type() == torch::kInt32 ||
+             local_slots.scalar_type() == torch::kInt64);
         std::tie(q, kv_fp8_packed) =
             xllm::kernel::musa::fused_qk_norm_partial_mrope_fp8(
                 qkv,
@@ -389,7 +404,19 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
                 positions,
                 k_head_offset,
                 mrope_section_,
-                is_interleaved_);
+                is_interleaved_,
+                can_scatter_local_kv ? std::optional<torch::Tensor>(k_cache_t)
+                                     : std::nullopt,
+                can_scatter_local_kv ? std::optional<torch::Tensor>(v_cache_t)
+                                     : std::nullopt,
+                can_scatter_local_kv ? std::optional<torch::Tensor>(local_slots)
+                                     : std::nullopt);
+        if (can_scatter_local_kv) {
+          local_kv_scattered = true;
+          if (attn_metadata.pcp_context == nullptr) {
+            kv_cache_written = true;
+          }
+        }
         k = kv_fp8_packed.narrow(/*dim=*/-1, /*start=*/0, /*length=*/kv_size_);
         v = kv_fp8_packed.narrow(
             /*dim=*/-1, /*start=*/kv_size_, /*length=*/kv_size_);
@@ -440,13 +467,60 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
                                 num_kv_heads_,
                                 head_dim_,
                                 kv_cache,
-                                *attn_metadata.pcp_context);
+                                *attn_metadata.pcp_context,
+                                local_kv_scattered);
     } else {
       musa_pcp::exchange_kv(
           k, v, num_kv_heads_, head_dim_, kv_cache, *attn_metadata.pcp_context);
     }
     kv_cache_written = true;
   }
+
+  // Fused FP8 contiguous-KV Mate FMHA + sigmoid(gate) + block-128 FP8 quant:
+  // skips materializing BF16 attention output [T, 6144] and the standalone
+  // mul_sigmoid_gate_quant kernel, feeding (quantized, scales) directly into
+  // o_proj_->forward_block_fp8_quantized().
+  if (kv_cache_written && attn_output_gate_ &&
+      o_proj_->supports_block_fp8_quantized_input() &&
+      !xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+           .is_capturing() &&
+      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+      !attn_metadata.prefill_without_cache &&
+      !attn_metadata.attn_mask.defined() && !attn_metadata.is_spec_verify &&
+      !attn_metadata.non_causal_window_right.has_value() &&
+      sliding_window_ < 0 && attn_metadata.q_seq_lens_vec.size() == 1 &&
+      attn_metadata.kv_seq_lens_vec.size() == 1 &&
+      attn_metadata.kv_seq_lens_vec[0] > attn_metadata.q_seq_lens_vec[0] &&
+      attn_metadata.block_table.defined() &&
+      attn_metadata.block_table.size(0) == 1 &&
+      attn_metadata.q_cu_seq_lens.defined() &&
+      attn_metadata.kv_seq_lens.defined() && gate.defined() &&
+      gate.scalar_type() == torch::kBFloat16 && gate.stride(-1) == 1 &&
+      kv_cache.get_k_cache().defined() && kv_cache.get_v_cache().defined() &&
+      xllm::kernel::musa::fa3_prefill_fp8_gate_quant_supported(
+          num_heads_,
+          num_kv_heads_,
+          head_dim_,
+          /*batch_size=*/1,
+          kv_cache.get_k_cache().scalar_type())) {
+    const int64_t num_tokens = q.size(0);
+    LOG_FIRST_N(INFO, 1) << "[FA3_FP8_GATE_QUANT] active on layer " << layer_id_
+                         << " rank=" << rank_ << " T=" << num_tokens
+                         << " kv_len=" << attn_metadata.kv_seq_lens_vec[0];
+    auto [quantized, scales] =
+        xllm::kernel::musa::fa3_prefill_paged_fp8_gate_quant(
+            q.view({num_tokens, num_heads_, head_dim_}),
+            kv_cache.get_k_cache(),
+            kv_cache.get_v_cache(),
+            attn_metadata.q_cu_seq_lens,
+            attn_metadata.kv_seq_lens,
+            attn_metadata.block_table,
+            attn_metadata.max_query_len,
+            scaling_,
+            gate);
+    return o_proj_->forward_block_fp8_quantized(quantized, scales);
+  }
+
   torch::Tensor out;
   if (kv_cache_written) {
     AttentionMetadata cached_metadata = attn_metadata;

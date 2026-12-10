@@ -230,6 +230,23 @@ bool fa3_prefill_accepts_fp8_query(int64_t num_heads_q,
                                    int32_t batch_size,
                                    torch::ScalarType kv_dtype);
 
+bool fa3_prefill_fp8_gate_quant_supported(int64_t num_heads_q,
+                                          int64_t num_heads_kv,
+                                          int64_t head_dim,
+                                          int32_t batch_size,
+                                          torch::ScalarType kv_dtype);
+
+std::tuple<torch::Tensor, torch::Tensor> fa3_prefill_paged_fp8_gate_quant(
+    const torch::Tensor& query,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const torch::Tensor& cu_seqlens_q,
+    const torch::Tensor& seqused_k,
+    const torch::Tensor& page_table,
+    int64_t max_seqlen_q,
+    double sm_scale,
+    const torch::Tensor& gate);
+
 void fa3_prefill_paged(const torch::Tensor& query,
                        const torch::Tensor& k_cache,
                        const torch::Tensor& v_cache,
@@ -336,7 +353,10 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
     const torch::Tensor& positions,
     int64_t k_head_offset,
     const std::vector<int64_t>& mrope_section,
-    bool mrope_interleaved);
+    bool mrope_interleaved,
+    std::optional<torch::Tensor> k_cache = std::nullopt,
+    std::optional<torch::Tensor> v_cache = std::nullopt,
+    std::optional<torch::Tensor> slot_mapping = std::nullopt);
 
 // k_cache and v_cache are [n_blocks, block_size, num_heads_kv, head_dim].
 bool fused_qk_norm_rope_cache_supported(const torch::Tensor& qkv,

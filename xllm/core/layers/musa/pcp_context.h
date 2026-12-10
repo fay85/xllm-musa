@@ -283,13 +283,21 @@ void exchange_kv(const torch::Tensor& key,
                  KVCache& kv_cache,
                  Context& context);
 
+// Returns the local rank's slot_mapping slice (same tensor written by
+// exchange_kv / exchange_kv_fp8 for this rank's rows).
+torch::Tensor local_slot_mapping(const Context& context);
+
 // Fast path when K and V have already been packed & cast to contiguous FP8
 // E4M3FN [T, 2 * num_kv_heads * head_dim] by fused_qk_norm_partial_mrope_fp8.
+// When local_kv_written is true, the caller already scattered local_kv_fp8 into
+// kv_cache at local_slot_mapping(context) and the local write_kv_rows is
+// skipped.
 void exchange_kv_fp8(const torch::Tensor& local_kv_fp8,
                      int64_t num_kv_heads,
                      int64_t head_dim,
                      KVCache& kv_cache,
-                     Context& context);
+                     Context& context,
+                     bool local_kv_written = false);
 
 // Marks final recurrent-state rows that earlier ranks copy from the last rank
 // after the layers.

@@ -64,6 +64,7 @@ class Qwen3NextAttentionImpl final : public torch::nn::Module {
   int64_t q_size_;
   int64_t kv_size_;
   float scaling_;
+  int64_t sliding_window_ = -1;
   bool attn_output_gate_;
   int32_t layer_id_;
   int32_t rank_;

@@ -1378,11 +1378,16 @@ bool uses_fp8_kv_wire(torch::ScalarType cache_dtype,
   return pcp_use_fp8_kv_wire(cache_dtype, compute_dtype);
 }
 
+torch::Tensor local_slot_mapping(const Context& context) {
+  return slots_of(context, context.cp_rank);
+}
+
 void exchange_kv_fp8(const torch::Tensor& local_kv_fp8,
                      int64_t num_kv_heads,
                      int64_t head_dim,
                      KVCache& kv_cache,
-                     Context& context) {
+                     Context& context,
+                     bool local_kv_written) {
   CHECK_EQ(local_kv_fp8.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK(local_kv_fp8.is_contiguous());
   const int64_t kv_size = num_kv_heads * head_dim;
@@ -1391,12 +1396,14 @@ void exchange_kv_fp8(const torch::Tensor& local_kv_fp8,
   const torch::Tensor v_cache = kv_cache.get_v_cache();
   CHECK_EQ(k_cache.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
-  write_kv_rows(local_kv_fp8,
-                slots_of(context, context.cp_rank),
-                k_cache,
-                v_cache,
-                num_kv_heads,
-                head_dim);
+  if (!local_kv_written) {
+    write_kv_rows(local_kv_fp8,
+                  slots_of(context, context.cp_rank),
+                  k_cache,
+                  v_cache,
+                  num_kv_heads,
+                  head_dim);
+  }
   torch::Tensor wire_kv = local_kv_fp8.view(torch::kUInt8);
   if (context.cp_rank == 0) {
     send_prefix_rows(wire_kv, context);
