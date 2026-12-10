@@ -796,6 +796,12 @@ void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
       : outcome == RequestTerminalOutcome::CANCELLED ? "cancelled"
                                                      : "failure";
   const RequestTimingSnapshot timing = state_.timing->snapshot();
+  // Decode may carry the same image spans from Prefill; do not log them again.
+  const ImagePromptStats image_stats =
+      !state_.multimodal_metadata_only && !state_.is_graph_warmup &&
+              !prefill_statistic_logged_.load(std::memory_order_relaxed)
+          ? state_.mm_data.image_prompt_stats()
+          : ImagePromptStats{};
   LOG(INFO) << "record_type: request_terminal, request_id: " << request_id_
             << optional_field(", x-request-id: ", x_request_id_)
             << ", outcome: " << outcome_name
@@ -803,7 +809,8 @@ void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
             << optional_field(", status_msg: ", logged_status.message())
             << ", elapsed_ms: " << total_latency * 1000
             << terminal_fields(timing, total_latency, outcome)
-            << optional_field(", x-request-time: ", x_request_time_);
+            << optional_field(", x-request-time: ", x_request_time_)
+            << image_stats;
   constexpr double kSlowQueueMs = 100;
   constexpr double kSlowRequestSeconds = 5;
   const auto& queue =
@@ -962,6 +969,10 @@ void Request::log_statistic(double total_latency, bool prefill_stage) {
     }
     const std::string finish_reason =
         seq->finish_reason().to_string().value_or("");
+    const ImagePromptStats image_stats =
+        prefill_stage && idx == 0 && !state_.is_graph_warmup
+            ? state_.mm_data.image_prompt_stats()
+            : ImagePromptStats{};
     LOG(INFO) << "record_type: "
               << (prefill_stage ? "pd_prefill_stage" : "sequence_terminal")
               << ", request_id: " << request_id_
@@ -983,7 +994,8 @@ void Request::log_statistic(double total_latency, bool prefill_stage) {
               << seq->sampling_param()->temperature
               << ", num_prefix_cache_tokens: " << seq->num_prefix_cache_tokens()
               << token_diagnostic_fields()
-              << optional_field(", x-request-time: ", request_time);
+              << optional_field(", x-request-time: ", request_time)
+              << image_stats;
     // only log once when beam search is enabled
     if (check_beam_search()) {
       break;

@@ -48,6 +48,30 @@ bool MMData::has(const MMKey& key) const {
   return false;
 }
 
+ImagePromptStats MMData::image_prompt_stats() const {
+  ImagePromptStats stats;
+  if (!hold<MMItemVec>()) {
+    return stats;
+  }
+  for (const auto& item : items<MMItemVec>()) {
+    if (item.type() != MMType::IMAGE) {
+      continue;
+    }
+    ++stats.image_count;
+    // Include any alignment padding inside the bound prompt span.
+    stats.image_prompt_tokens += item.state().token_pos().length;
+  }
+  return stats;
+}
+
+std::ostream& operator<<(std::ostream& out, const ImagePromptStats& stats) {
+  if (stats.image_count > 0) {
+    out << ", image_count: " << stats.image_count
+        << ", image_prompt_tokens: " << stats.image_prompt_tokens;
+  }
+  return out;
+}
+
 size_t MMData::size() const {
   if (!valid()) return 0;
 

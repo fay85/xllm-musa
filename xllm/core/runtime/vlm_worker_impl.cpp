@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/sampling/sampler.h"
+#include "core/runtime/py_multimodal_executor.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -589,8 +590,19 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       holds_received_embeddings(input.input_params.multimodal.mm_data);
   // TODO guojinrong, to adapt multi stream parallel later
   // call model executor forward to get hidden states
+  input.input_params.multimodal.image_encode_timing =
+      sync_policy == ForwardSyncPolicy::LEGACY
+          ? MultiModalInput::ImageEncodeTiming::DEVICE_IF_READY
+          : MultiModalInput::ImageEncodeTiming::HOST;
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, input.input_params);
+  const auto image_encode_stats =
+      std::move(input.input_params.multimodal.image_encode_stats);
+  ScopeGuard log_image_encode([&image_encode_stats] {
+    if (image_encode_stats) {
+      image_encode_stats->log();
+    }
+  });
   if (!model_output.hidden_states.defined()) {
     fail_aborted_push();
     KvPushFailureIds failures = finish_push();

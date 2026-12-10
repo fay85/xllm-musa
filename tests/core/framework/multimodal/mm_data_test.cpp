@@ -27,6 +27,25 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+TEST(MMDataTest, ImagePromptStatsIncludePaddingAndIgnoreAudio) {
+  MMDataItem first(MMType::IMAGE);
+  first.mutable_state().mutable_token_pos() = {2, 6};
+  first.mutable_state().mutable_mm_token_num() = 4;
+  MMDataItem second(MMType::IMAGE);
+  second.mutable_state().mutable_token_pos() = {8, 3};
+  second.mutable_state().mutable_mm_token_num() = 3;
+  MMDataItem audio(MMType::AUDIO);
+  audio.mutable_state().mutable_token_pos() = {11, 5};
+  audio.mutable_state().mutable_mm_token_num() = 5;
+  const MMData data(MMType::IMAGE | MMType::AUDIO,
+                    MMItemVec{first, second, audio});
+
+  const ImagePromptStats stats = data.image_prompt_stats();
+  EXPECT_EQ(stats.image_count, 2);
+  EXPECT_EQ(stats.image_prompt_tokens, 9);
+  EXPECT_EQ(MMData().image_prompt_stats().image_count, 0);
+}
+
 struct TypeMaskCase {
   uint32_t stored_type;
   uint32_t query_type;

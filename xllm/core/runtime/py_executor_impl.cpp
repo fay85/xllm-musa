@@ -64,9 +64,16 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
 
   py::gil_scoped_acquire gil;
   if (py_causal_lm_->config_dict()["is_multimodal"].cast<bool>()) {
+    const bool log_image_encode_stats =
+        !options.is_draft_engine() &&
+        py_causal_lm_->config_dict()["tp_rank"].cast<int32_t>() == 0 &&
+        py_causal_lm_->config_dict()["cp_rank"].cast<int32_t>() == 0;
     multimodal_executor_ = std::make_unique<PyMultimodalExecutor>(
         py_causal_lm_->python_model(),
-        options.max_encoder_cache_size() * 1024 * 1024);
+        options.max_encoder_cache_size() * 1024 * 1024,
+        device_,
+        log_image_encode_stats,
+        py_causal_lm_->config_dict()["dp_rank"].cast<int32_t>());
   }
   py::module_::import("xllm_runtime");
   const bool use_v2 = ModelConfig::is_python_v2_model_impl(

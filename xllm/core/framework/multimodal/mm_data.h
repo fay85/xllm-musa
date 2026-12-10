@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -44,6 +45,13 @@ class IVisitor {
 }  // namespace MMDictItem
 
 using MMItemVec = std::vector<MMDataItem>;
+
+struct ImagePromptStats {
+  int64_t image_count = 0;
+  int64_t image_prompt_tokens = 0;
+};
+
+std::ostream& operator<<(std::ostream& out, const ImagePromptStats& stats);
 
 class MMData {
  public:
@@ -78,6 +86,9 @@ class MMData {
 
   uint32_t type() const { return type_; }
   size_t size() const;
+
+  // Read the processor's bound spans; never inspect or transfer tensors.
+  ImagePromptStats image_prompt_stats() const;
 
   // Returns sorted, non-overlapping spans on success.
   Status collect_embedding_spans(size_t num_prompt_tokens,

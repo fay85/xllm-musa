@@ -19,11 +19,17 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
+#include <chrono>
+#include <exception>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#if defined(USE_NPU)
+#include "core/platform/stream.h"
+#endif
 #include "core/util/pybind_helper.h"
 
 namespace py = pybind11;
@@ -54,9 +60,71 @@ EncoderTokenCounts collect_encoder_token_counts(const MMBatchData& data) {
 
 }  // namespace
 
+ImageEncodeStats::ImageEncodeStats(uint64_t batch_id,
+                                   int32_t dp_rank,
+                                   size_t images)
+    : batch_id_(batch_id), dp_rank_(dp_rank), images_(images) {}
+
+#if defined(USE_NPU)
+void ImageEncodeStats::record_device_start(const c10_npu::NPUStream& stream) {
+  try {
+    // Use the Torch-NPU queue instead of raw aclrtRecordEvent: when task
+    // queueing is enabled, the event must not jump ahead of queued operators.
+    device_start_.record(stream);
+    start_recorded_ = true;
+  } catch (const std::exception&) {
+    LOG_FIRST_N(WARNING, 1) << "Unable to record image encoder start event";
+  }
+}
+
+void ImageEncodeStats::record_device_end(const c10_npu::NPUStream& stream) {
+  if (!start_recorded_) {
+    return;
+  }
+  try {
+    device_end_.record(stream);
+    end_recorded_ = true;
+  } catch (const std::exception&) {
+    LOG_FIRST_N(WARNING, 1) << "Unable to record image encoder stop event";
+  }
+}
+#endif
+
+void ImageEncodeStats::log() const {
+  // Use the host duration if the device events aren't ready; never wait.
+  double duration_ms = host_elapsed_ms_;
+  const char* duration_field = ", encode_host_ms: ";
+#if defined(USE_NPU)
+  try {
+    if (end_recorded_ && device_start_.query() && device_end_.query()) {
+      float elapsed_ms = 0.0f;
+      // Both queue-aware events are ready. Read the timestamp without a wait.
+      if (aclrtEventElapsedTime(&elapsed_ms,
+                                device_start_.event(),
+                                device_end_.event()) == ACL_SUCCESS) {
+        duration_ms = elapsed_ms;
+        duration_field = ", encode_npu_stream_ms: ";
+      }
+    }
+  } catch (const std::exception&) {
+    LOG_FIRST_N(WARNING, 1) << "Unable to query image encoder event timing";
+  }
+#endif
+  LOG(INFO) << "record_type: image_encode_batch, batch_id: " << batch_id_
+            << ", dp_rank: " << dp_rank_
+            << ", uncached_image_count: " << images_ << duration_field
+            << duration_ms;
+}
+
 PyMultimodalExecutor::PyMultimodalExecutor(py::object model,
-                                           int64_t max_cache_bytes)
-    : model_(std::move(model)) {
+                                           int64_t max_cache_bytes,
+                                           const torch::Device& device,
+                                           bool log_image_encode_stats,
+                                           int32_t dp_rank)
+    : model_(std::move(model)),
+      device_(device),
+      log_image_encode_stats_(log_image_encode_stats),
+      dp_rank_(dp_rank) {
   py::gil_scoped_acquire gil;
   py::object protocol = py::module_::import("xllm.python.models.multimodal")
                             .attr("SupportsMultimodal");
@@ -70,11 +138,49 @@ PyMultimodalExecutor::PyMultimodalExecutor(py::object model,
 
 PyMultimodalExecutor::~PyMultimodalExecutor() { clear_python_object(model_); }
 
-MMDict PyMultimodalExecutor::encode(const MMBatchData& data) {
+MMDict PyMultimodalExecutor::encode(const ModelInputParams& params) {
+  const auto& data = params.multimodal.mm_data;
   const EncoderTokenCounts token_counts = collect_encoder_token_counts(data);
-  return model_
-      .attr("encode_multimodal")(py::cast(data.data()), py::cast(token_counts))
-      .cast<MMDict>();
+  const auto run_encoder = [&] {
+    return model_
+        .attr("encode_multimodal")(py::cast(data.data()),
+                                   py::cast(token_counts))
+        .cast<MMDict>();
+  };
+  using Timing = MultiModalInput::ImageEncodeTiming;
+  const Timing timing = params.multimodal.image_encode_timing;
+  if (timing == Timing::DISABLED || !log_image_encode_stats_ ||
+      params.meta.is_graph_warmup) {
+    return run_encoder();
+  }
+  static const std::string kImageModality =
+      MMType(MMType::IMAGE).to_string().value();
+  const auto images = token_counts.find(kImageModality);
+  if (images == token_counts.end() || images->second.empty()) {
+    return run_encoder();
+  }
+  auto stats = std::make_shared<ImageEncodeStats>(
+      params.meta.batch_id, dp_rank_, images->second.size());
+#if defined(USE_NPU)
+  std::optional<c10_npu::NPUStream> stream;
+  if (timing == Timing::DEVICE_IF_READY &&
+      device_.type() == torch::kPrivateUse1) {
+    stream.emplace(c10_npu::getCurrentNPUStream(device_.index()));
+    stats->record_device_start(*stream);
+  }
+#endif
+  const auto started = std::chrono::steady_clock::now();
+  auto outputs = run_encoder();
+  stats->set_host_elapsed_ms(std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count());
+#if defined(USE_NPU)
+  if (stream) {
+    stats->record_device_end(*stream);
+  }
+#endif
+  params.multimodal.image_encode_stats = std::move(stats);
+  return outputs;
 }
 
 py::object PyMultimodalExecutor::prepare(const torch::Tensor& tokens,
@@ -85,7 +191,7 @@ py::object PyMultimodalExecutor::prepare(const torch::Tensor& tokens,
     return py::none();
   }
   executor_->prepare(params, [this](const ModelInputParams& inputs) {
-    return encode(inputs.multimodal.mm_data);
+    return encode(inputs);
   });
   return model_.attr("prepare_multimodal_inputs")(tokens,
                                                   py::cast(data.data()));

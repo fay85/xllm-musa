@@ -730,12 +730,21 @@ struct BlockCopyInput {
   }
 };
 
+class ImageEncodeStats;
+
 struct MultiModalInput {
   // multimodal
   mutable MMBatchData mm_data;
 
   // deep_stack for Qwen3-VL
   mutable std::vector<torch::Tensor> deep_stacks;
+
+  enum class ImageEncodeTiming : uint8_t { DISABLED, HOST, DEVICE_IF_READY };
+  // Worker-local opt-in by the consumer; never serialized. Only use device
+  // events when the forward already has a completion sync.
+  mutable ImageEncodeTiming image_encode_timing = ImageEncodeTiming::DISABLED;
+  // The VLM worker consumes this before it retains any input for overlap.
+  mutable std::shared_ptr<ImageEncodeStats> image_encode_stats;
 
   MultiModalInput to(const torch::Device& device) const {
     MultiModalInput out;

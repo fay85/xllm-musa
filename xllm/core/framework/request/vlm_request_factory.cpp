@@ -490,7 +490,15 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
         std::min(prompt_token_limit, options_->max_tokens_per_batch());
   }
   if (prompt_tokens.size() >= static_cast<size_t>(prompt_token_limit)) {
-    LOG(ERROR) << "Prompt is too long: " << prompt_tokens.size();
+    const ImagePromptStats stats = mm_data.image_prompt_stats();
+    if (stats.image_count > 0) {
+      const bool has_client_id = !sp.x_request_id.empty();
+      LOG(ERROR) << "Prompt is too long: " << prompt_tokens.size()
+                 << (has_client_id ? ", x-request-id: " : ", request_id: ")
+                 << (has_client_id ? sp.x_request_id : sp.request_id) << stats;
+    } else {
+      LOG(ERROR) << "Prompt is too long: " << prompt_tokens.size();
+    }
     callback({Status{StatusCode::INVALID_ARGUMENT,
                      "Prompt is too long",
                      FailureReason::PROMPT_TOO_LONG},

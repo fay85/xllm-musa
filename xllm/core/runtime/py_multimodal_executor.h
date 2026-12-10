@@ -18,26 +18,67 @@ limitations under the License.
 #include <pybind11/pybind11.h>
 #include <torch/torch.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+
+#if defined(USE_NPU)
+#include <torch_npu/csrc/core/npu/NPUEvent.h>
+#endif
 
 #include "core/framework/model/model_input_params.h"
 #include "core/runtime/encoder_executor.h"
 
 namespace xllm {
 
+// One sample covers the actual miss batch on a representative Python VLM
+// rank. Device timing is best effort and never waits for pending work.
+class ImageEncodeStats final {
+ public:
+  ImageEncodeStats(uint64_t batch_id, int32_t dp_rank, size_t images);
+  ImageEncodeStats(const ImageEncodeStats&) = delete;
+  ImageEncodeStats& operator=(const ImageEncodeStats&) = delete;
+
+  void set_host_elapsed_ms(double elapsed_ms) { host_elapsed_ms_ = elapsed_ms; }
+#if defined(USE_NPU)
+  void record_device_start(const c10_npu::NPUStream& stream);
+  void record_device_end(const c10_npu::NPUStream& stream);
+#endif
+  // Called at the existing VLM step boundary, after any normal worker sync.
+  void log() const;
+
+ private:
+  uint64_t batch_id_;
+  int32_t dp_rank_;
+  size_t images_;
+  double host_elapsed_ms_ = 0.0;
+#if defined(USE_NPU)
+  c10_npu::NPUEvent device_start_{ACL_EVENT_TIME_LINE};
+  c10_npu::NPUEvent device_end_{ACL_EVENT_TIME_LINE};
+  bool start_recorded_ = false;
+  bool end_recorded_ = false;
+#endif
+};
+
 class __attribute__((visibility("hidden"))) PyMultimodalExecutor final {
  public:
-  PyMultimodalExecutor(pybind11::object model, int64_t max_cache_bytes);
+  PyMultimodalExecutor(pybind11::object model,
+                       int64_t max_cache_bytes,
+                       const torch::Device& device,
+                       bool log_image_encode_stats,
+                       int32_t dp_rank);
   ~PyMultimodalExecutor();
 
   pybind11::object prepare(const torch::Tensor& tokens,
                            const ModelInputParams& params);
 
  private:
-  MMDict encode(const MMBatchData& data);
+  MMDict encode(const ModelInputParams& params);
 
   pybind11::object model_;
+  [[maybe_unused]] torch::Device device_;
+  bool log_image_encode_stats_;
+  int32_t dp_rank_;
   std::unique_ptr<EncoderExecutor> executor_;
 };
 
