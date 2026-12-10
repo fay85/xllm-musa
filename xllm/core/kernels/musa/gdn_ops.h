@@ -242,6 +242,25 @@ torch::Tensor causal_conv1d_prefill(const torch::Tensor& x,
 torch::Tensor fused_sigmoid_gating_delta_rule_update(
     FusedSigmoidGatingDeltaRuleUpdateParams& params);
 
+bool causal_conv1d_mtp_verify_with_projection_supported(
+    int64_t batch,
+    int64_t seq_len,
+    int64_t conv_width,
+    torch::ScalarType dtype,
+    const torch::Tensor& proj_input,
+    const torch::Tensor& proj_weight);
+
+void causal_conv1d_mtp_verify_with_projection(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    torch::Tensor conv_state,
+    const torch::Tensor& cache_indices,
+    const torch::Tensor& num_accepted_tokens,
+    torch::Tensor output,
+    const torch::Tensor& proj_input,
+    const torch::Tensor& proj_weight,
+    torch::Tensor proj_output);
+
 }  // namespace musa
 }  // namespace kernel
 }  // namespace xllm

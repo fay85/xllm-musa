@@ -61,7 +61,9 @@ class PyModelBase(nn.Module):
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         if self.lm_head is None:
             raise RuntimeError("LM head must be loaded or shared before computing logits")
-        if selected_idxes is not None and selected_idxes.numel() > 0:
+        if selected_idxes is not None and selected_idxes.numel() > 0 and not (
+            hidden.shape[0] == 1 and selected_idxes.numel() == 1
+        ):
             hidden = hidden.index_select(0, selected_idxes)
         return self.lm_head(hidden)
 

@@ -186,6 +186,41 @@ std::tuple<torch::Tensor, torch::Tensor> fused_add_gemma_rms_norm_op(
 
 }  // namespace
 
+torch::Tensor skinny_bf16_gemm_op(const torch::Tensor& input,
+                                  const torch::Tensor& weight) {
+  auto out = torch::empty({input.size(0), weight.size(0)}, input.options());
+  xllm::kernel::musa::skinny_bf16_gemm(input, weight, out);
+  return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> causal_conv1d_spec_verify_with_proj_op(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    torch::Tensor& state,
+    const torch::Tensor& state_indices,
+    const torch::Tensor& num_accepted_tokens,
+    const torch::Tensor& proj_input,
+    const torch::Tensor& proj_weight) {
+  torch::Tensor output =
+      torch::empty({input.size(0), input.size(2), input.size(1)},
+                   input.options())
+          .transpose(1, 2);
+  torch::Tensor proj_output =
+      torch::empty({proj_input.size(0), proj_weight.size(0)},
+                   proj_input.options());
+  xllm::kernel::musa::causal_conv1d_mtp_verify_with_projection(
+      input,
+      weight,
+      state,
+      state_indices,
+      num_accepted_tokens,
+      output,
+      proj_input,
+      proj_weight,
+      proj_output);
+  return std::make_tuple(output, proj_output);
+}
+
 void ensure_xllm_ops_registered() {}
 
 }  // namespace xllm
@@ -241,6 +276,14 @@ TORCH_LIBRARY(xllm_ops, m) {
       "int num_heads_v, int head_dim, float eps, Tensor q_weight, Tensor "
       "k_weight, Tensor cos_sin_cache, bool interleaved, Tensor position_ids) "
       "-> Tensor");
+  m.def("skinny_bf16_gemm(Tensor input, Tensor weight) -> Tensor");
+  m.def(
+      "causal_conv1d_spec_verify_with_proj(Tensor input, Tensor weight, "
+      "Tensor(a!) state, Tensor state_indices, Tensor num_accepted_tokens, "
+      "Tensor proj_input, Tensor proj_weight) -> (Tensor, Tensor)");
+  m.def("per_token_group_quant_fp8(Tensor input, int group_size) -> (Tensor, Tensor)");
+  m.def("fused_swiglu_quant_fp8(Tensor input, int group_size) -> (Tensor, Tensor)");
+  m.def("fused_gated_rms_norm_quant_fp8(Tensor input, Tensor gate, Tensor weight, float eps) -> (Tensor, Tensor)");
   m.def(
       "reshape_paged_cache(Tensor slot_mapping, Tensor keys, Tensor values, "
       "Tensor(a!) key_cache, Tensor(b!) value_cache) -> Tensor");
@@ -267,6 +310,12 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("silu_and_mul", TORCH_FN(xllm::silu_and_mul));
   m.impl("moe_fused_topk", TORCH_FN(xllm::moe_fused_topk));
   m.impl("fused_qk_norm_rope", TORCH_FN(xllm::fused_qk_norm_rope));
+  m.impl("skinny_bf16_gemm", TORCH_FN(xllm::skinny_bf16_gemm_op));
+  m.impl("causal_conv1d_spec_verify_with_proj",
+         TORCH_FN(xllm::causal_conv1d_spec_verify_with_proj_op));
+  m.impl("per_token_group_quant_fp8", TORCH_FN(xllm::kernel::musa::per_token_group_quant_fp8));
+  m.impl("fused_swiglu_quant_fp8", TORCH_FN(xllm::kernel::musa::fused_swiglu_quant_fp8));
+  m.impl("fused_gated_rms_norm_quant_fp8", TORCH_FN(xllm::kernel::musa::fused_gated_rms_norm_quant_fp8));
   m.impl("reshape_paged_cache", TORCH_FN(xllm::reshape_paged_cache_op));
 }
 

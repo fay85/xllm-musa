@@ -75,6 +75,8 @@ def quantize_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128:
         raise ValueError("MUSA FP8 activations require a BF16 matrix with K divisible by 128")
     x = x.contiguous()
+    if x.device.type == "musa" and x.data_ptr() % 16 == 0:
+        return torch.ops.xllm_ops.per_token_group_quant_fp8(x, 128)
     quantized = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     scales = torch.empty((x.shape[0], x.shape[1] // 128), dtype=torch.float32, device=x.device)
     _quantize_kernel(x.shape[1], vector_width=8 if x.shape[0] >= 128 else 4)(x, quantized, scales)
@@ -86,6 +88,8 @@ def quantize_swiglu_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 256:
         raise ValueError("MUSA FP8 SwiGLU requires packed BF16 gate/up groups divisible by 128")
     x = x.contiguous()
+    if x.device.type == "musa" and x.data_ptr() % 16 == 0:
+        return torch.ops.xllm_ops.fused_swiglu_quant_fp8(x, 128)
     hidden = x.shape[1] // 2
     quantized = torch.empty((x.shape[0], hidden), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((x.shape[0], hidden // 128), dtype=torch.float32, device=x.device)

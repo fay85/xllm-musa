@@ -648,6 +648,8 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   // "auto" (default): cache dtype aligns with model dtype (no quantization)
   // "int8": enables INT8 quantization
   const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
+  const bool fp8_kv_cache = options_.kv_cache_dtype() == "fp8_e4m3";
+  const torch::ScalarType fp8_kv_dtype = torch::kFloat8_e4m3fn;
 
   bool enable_indexer_cache_quant =
       ::xllm::KVCacheConfig::get_instance().indexer_cache_dtype() == "int8";
@@ -712,6 +714,8 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .layer_cache_owned(std::move(layer_cache_owned))
       .indexer_cache_enabled_layers(std::move(indexer_cache_enabled_layers))
       .enable_kv_cache_quant(enable_kv_cache_quant)
+      .fp8_kv_cache(fp8_kv_cache)
+      .fp8_kv_dtype(fp8_kv_dtype)
       .enable_indexer_cache_quant(enable_indexer_cache_quant)
       .tensor_allocator(std::move(tensor_allocator))
       .block_size(options_.block_size())

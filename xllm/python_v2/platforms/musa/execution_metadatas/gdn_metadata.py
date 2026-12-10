@@ -40,12 +40,18 @@ class GdnMetadata:
     has_initial_state: torch.Tensor
     cu_seqlens: torch.Tensor
     is_prefill: bool
+    valid_state_mask: torch.Tensor
+    conv_slots: torch.Tensor
+    ssm_read_indices: torch.Tensor
+    ssm_write_indices: torch.Tensor
+    ssm_slots: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
 class GdnSpecVerifyMetadata(GdnMetadata):
     num_accepted_tokens: torch.Tensor
     query_width: int
+    accepted_ssm_indices: torch.Tensor
 
 
 class GdnMetadataBuilder:
@@ -121,6 +127,7 @@ class GdnMetadataBuilder:
                 raise ValueError("MUSA GDN state pools must use contiguous storage")
             bound[layer] = GdnStateCache(conv, ssm, stride)
         self._caches = bound
+        self._checkpoint_stride = next(iter(bound.values())).checkpoint_stride if bound else 1
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
         if not isinstance(metadata, AttentionMetadataView):
@@ -164,8 +171,25 @@ class GdnMetadataBuilder:
             cu = torch.tensor(boundaries, dtype=torch.int32, device=device)
         if cu.shape != (rows + 1,):
             raise ValueError(f"GDN cumulative query boundaries require shape {(rows + 1,)}, got {tuple(cu.shape)}")
+        init_bool = initial.to(device=device, dtype=torch.bool)
+        valid_mask = init_bool & (read > 0)
+        conv_slots = torch.where(write > 0, write, -1)
+        stride = self._checkpoint_stride
+        ssm_read = read if stride == 1 else read * stride
+        ssm_write = write if stride == 1 else write * stride
+        ssm_slots = conv_slots if stride == 1 else torch.where(write > 0, ssm_write, -1)
         return GdnMetadata(
-            self._caches, read, write, initial.to(device=device, dtype=torch.bool), cu.contiguous(), prefill
+            self._caches,
+            read,
+            write,
+            init_bool,
+            cu.contiguous(),
+            prefill,
+            valid_mask,
+            conv_slots,
+            ssm_read,
+            ssm_write,
+            ssm_slots,
         )
 
     def _build_spec_verify(self, batch: InputBatch, metadata: AttentionMetadataView) -> GdnSpecVerifyMetadata:
@@ -191,15 +215,31 @@ class GdnMetadataBuilder:
         read, write, accepted = (
             value.to(device=device, dtype=torch.int32).contiguous() for value in (read, write, accepted)
         )
+        valid_mask = read > 0
+        conv_slots = torch.where(write > 0, write, -1)
+        ssm_read = read * width
+        ssm_write = write * width
+        ssm_slots = torch.where(write > 0, ssm_write, -1)
+        accepted_ssm = torch.where(
+            write > 0,
+            torch.where(read > 0, read * width + accepted - 1, 0),
+            -1,
+        ).to(torch.int32).contiguous()
         return GdnSpecVerifyMetadata(
             self._caches,
             read,
             write,
-            read > 0,
+            valid_mask,
             torch.arange(rows + 1, device=device, dtype=torch.int32) * width,
             False,
+            valid_mask,
+            conv_slots,
+            ssm_read,
+            ssm_write,
+            ssm_slots,
             accepted,
             width,
+            accepted_ssm,
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
@@ -221,8 +261,14 @@ class GdnMetadataBuilder:
                 indices.bool(),
                 torch.arange(requests + 1, dtype=torch.int32, device=device) * current.query_width,
                 False,
+                indices.bool(),
+                torch.full((requests,), -1, dtype=torch.int32, device=device),
+                indices.clone(),
+                indices.clone(),
+                torch.full((requests,), -1, dtype=torch.int32, device=device),
                 torch.ones_like(indices),
                 current.query_width,
+                torch.full((requests,), -1, dtype=torch.int32, device=device),
             )
         return GdnMetadata(
             self._caches,
@@ -231,6 +277,11 @@ class GdnMetadataBuilder:
             torch.zeros(rows, dtype=torch.bool, device=device),
             torch.arange(rows + 1, dtype=torch.int32, device=device),
             False,
+            torch.zeros(rows, dtype=torch.bool, device=device),
+            torch.full((rows,), -1, dtype=torch.int32, device=device),
+            torch.zeros(rows, dtype=torch.int32, device=device),
+            torch.zeros(rows, dtype=torch.int32, device=device),
+            torch.full((rows,), -1, dtype=torch.int32, device=device),
         )
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
@@ -249,15 +300,29 @@ class GdnMetadataBuilder:
             raise ValueError("GDN graph phase changed")
         if input_batch.num_tokens_after_padding != capacity * width:
             raise ValueError("GDN graph capacity changed")
+        n = current.read_state_indices.numel()
         for destination, source in (
             (persistent_metadata.read_state_indices, current.read_state_indices),
             (persistent_metadata.write_state_indices, current.write_state_indices),
             (persistent_metadata.has_initial_state, current.has_initial_state),
+            (persistent_metadata.valid_state_mask, current.valid_state_mask),
+            (persistent_metadata.ssm_read_indices, current.ssm_read_indices),
+            (persistent_metadata.ssm_write_indices, current.ssm_write_indices),
         ):
-            destination.zero_()
-            destination[: source.numel()].copy_(source)
+            if n < capacity:
+                destination[n:].zero_()
+            destination[:n].copy_(source)
+        for destination, source in (
+            (persistent_metadata.conv_slots, current.conv_slots),
+            (persistent_metadata.ssm_slots, current.ssm_slots),
+        ):
+            if n < capacity:
+                destination[n:].fill_(-1)
+            destination[:n].copy_(source)
         if isinstance(persistent_metadata, GdnSpecVerifyMetadata):
-            persistent_metadata.num_accepted_tokens.fill_(1)
-            persistent_metadata.num_accepted_tokens[: current.num_accepted_tokens.numel()].copy_(
-                current.num_accepted_tokens
-            )
+            assert isinstance(current, GdnSpecVerifyMetadata)
+            if n < capacity:
+                persistent_metadata.num_accepted_tokens[n:].fill_(1)
+                persistent_metadata.accepted_ssm_indices[n:].fill_(-1)
+            persistent_metadata.num_accepted_tokens[:n].copy_(current.num_accepted_tokens)
+            persistent_metadata.accepted_ssm_indices[:n].copy_(current.accepted_ssm_indices)

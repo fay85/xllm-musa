@@ -208,11 +208,15 @@ class PagedAttentionMetadataBuilder:
         if current.block_table.shape[1] > self._max_blocks:
             raise ValueError("Paged attention block table exceeds graph capacity")
         requests = current.block_table.shape[0]
-        persistent_metadata.block_table[requests:].zero_()
+        if requests < persistent_metadata.block_table.shape[0]:
+            persistent_metadata.block_table[requests:].zero_()
         persistent_metadata.block_table[:requests, : current.block_table.shape[1]].copy_(current.block_table)
-        persistent_metadata.slot_mapping.fill_(-1)
+        if input_batch.num_tokens < rows:
+            persistent_metadata.slot_mapping[input_batch.num_tokens :].fill_(-1)
         persistent_metadata.slot_mapping[: input_batch.num_tokens].copy_(current.slot_mapping)
-        persistent_metadata.kv_seq_lens.fill_(self._query_width)
-        persistent_metadata.kv_seq_lens[:requests].copy_(
-            torch.full_like(current.kv_seq_lens, self._query_width) if dummy else current.kv_seq_lens
-        )
+        if requests < persistent_metadata.kv_seq_lens.numel():
+            persistent_metadata.kv_seq_lens[requests:].fill_(self._query_width)
+        if dummy:
+            persistent_metadata.kv_seq_lens[:requests].fill_(self._query_width)
+        else:
+            persistent_metadata.kv_seq_lens[:requests].copy_(current.kv_seq_lens)

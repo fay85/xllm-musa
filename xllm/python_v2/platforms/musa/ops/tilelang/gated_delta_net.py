@@ -120,7 +120,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         a.reshape(rows, 1, num_value_heads),
         dt_bias,
         b.reshape(rows, 1, num_value_heads),
-        state_indices=state_indices.to(torch.int32).contiguous(),
+        state_indices=state_indices if (state_indices.dtype == torch.int32 and state_indices.is_contiguous()) else state_indices.to(torch.int32).contiguous(),
         output=out,
         intermediate_states_buffer=None,
         scale=scale,
@@ -128,6 +128,18 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         use_qk_l2norm=True,
     )
     return out.squeeze(1)
+
+
+_SPEC_VERIFY_INTERMEDIATE_CACHE: dict[tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
+
+
+def _get_spec_verify_intermediate(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    key = (shape, dtype, device)
+    buf = _SPEC_VERIFY_INTERMEDIATE_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(shape, dtype=dtype, device=device)
+        _SPEC_VERIFY_INTERMEDIATE_CACHE[key] = buf
+    return buf
 
 
 def gated_delta_rule_spec_verify(
@@ -141,6 +153,8 @@ def gated_delta_rule_spec_verify(
     write_indices: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
     scale: float,
+    *,
+    accepted_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from mate.gdn_kernels.tilelang.gdn_mtp import run_gated_delta_rule_mtp_vk_fp32
 
@@ -151,14 +165,15 @@ def gated_delta_rule_spec_verify(
     key_features = (mixed_qkv.shape[-1] - value_heads * value_dim) // 2
     key_heads = key_features // key_dim
     q, k, v = mixed_qkv.split((key_features, key_features, value_heads * value_dim), dim=-1)
-    intermediate = torch.empty((requests, width, *state.shape[1:]), dtype=state.dtype, device=state.device)
+    intermediate = _get_spec_verify_intermediate((requests, width, *state.shape[1:]), state.dtype, state.device)
     output = torch.empty((requests, width, value_heads, value_dim), dtype=mixed_qkv.dtype, device=state.device)
     # Read accepted checkpoints before publishing any of this step's candidates.
-    accepted_indices = torch.where(
-        write_indices > 0,
-        torch.where(read_indices > 0, read_indices * width + num_accepted_tokens - 1, 0),
-        -1,
-    )
+    if accepted_indices is None:
+        accepted_indices = torch.where(
+            write_indices > 0,
+            torch.where(read_indices > 0, read_indices * width + num_accepted_tokens - 1, 0),
+            -1,
+        )
     run_gated_delta_rule_mtp_vk_fp32(
         q.reshape(requests, width, key_heads, key_dim),
         k.reshape(requests, width, key_heads, key_dim),
@@ -168,7 +183,7 @@ def gated_delta_rule_spec_verify(
         a,
         dt_bias,
         b,
-        state_indices=accepted_indices.to(torch.int32).contiguous(),
+        state_indices=accepted_indices if (accepted_indices.dtype == torch.int32 and accepted_indices.is_contiguous()) else accepted_indices.to(torch.int32).contiguous(),
         output=output,
         intermediate_states_buffer=intermediate,
         scale=scale,

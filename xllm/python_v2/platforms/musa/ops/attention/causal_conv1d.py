@@ -43,6 +43,27 @@ def causal_conv1d_spec_verify(
         x.transpose(1, 2), weight, conv_state.transpose(1, 2), state_indices, num_accepted_tokens
     ).transpose(1, 2)
 
+def causal_conv1d_spec_verify_with_proj(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    proj_input: torch.Tensor,
+    proj_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out, proj = torch.ops.xllm_ops.causal_conv1d_spec_verify_with_proj(
+        x.transpose(1, 2),
+        weight,
+        conv_state.transpose(1, 2),
+        state_indices,
+        num_accepted_tokens,
+        proj_input,
+        proj_weight,
+    )
+    return out.transpose(1, 2), proj
+
+
 
 def causal_conv1d_prefill(
     x: torch.Tensor,

@@ -205,7 +205,7 @@ void KVCacheConfig::validate() const {
   // feeds the size estimator but not the allocation, so a non-auto value
   // would under-count the block budget while tensors stay in the model
   // dtype. Reject it at startup until the fp8/int8 storage path is ported.
-  if (Platform::is_musa() && kv_cache_dtype_ != "auto") {
+  if (Platform::is_musa() && kv_cache_dtype_ != "auto" && kv_cache_dtype_ != "fp8_e4m3") {
     LOG(FATAL) << "kv_cache_dtype=\"" << kv_cache_dtype_
                << "\" is not supported on MUSA yet; the KV cache is always "
                << "allocated in the model dtype. Set --kv_cache_dtype=auto.";

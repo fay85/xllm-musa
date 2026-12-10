@@ -366,6 +366,38 @@ torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
                                  int64_t N,
                                  int32_t topk);
 
+bool skinny_bf16_gemm_supported(const torch::Tensor& input,
+                                const torch::Tensor& weight,
+                                const torch::Tensor& output);
+void skinny_bf16_gemm(const torch::Tensor& input,
+                      const torch::Tensor& weight,
+                      torch::Tensor& output);
+
+std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
+    const torch::Tensor& input,
+    int64_t group_size);
+std::tuple<torch::Tensor, torch::Tensor> fused_gated_rms_norm_quant_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& gate,
+    const torch::Tensor& weight,
+    double eps);
+bool fused_gemma_rms_norm_quant_supported(const torch::Tensor& input,
+                                          const torch::Tensor& weight);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+fused_gemma_rms_norm_quant_fp8(const torch::Tensor& input,
+                               const torch::Tensor& weight,
+                               double eps,
+                               bool write_normed);
+bool fused_add_gemma_rms_norm_quant_supported(const torch::Tensor& input,
+                                              const torch::Tensor& residual,
+                                              const torch::Tensor& weight);
+std::tuple<torch::Tensor, torch::Tensor> fused_add_gemma_rms_norm_quant_fp8(
+    torch::Tensor& input,
+    torch::Tensor& residual,
+    const torch::Tensor& weight,
+    double eps,
+    bool write_normed);
+
 }  // namespace xllm::kernel::musa
 
 #include "core/kernels/musa/gdn_ops.h"

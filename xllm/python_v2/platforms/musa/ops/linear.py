@@ -67,7 +67,22 @@ class ColumnParallelLinear(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch.nn.functional.linear(x, self.weight, self.bias)
+        if (
+            self.bias is None
+            and x.device.type == "musa"
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and 1 <= x.shape[0] <= 8
+            and 1 <= self.weight.shape[0] <= 256
+            and x.shape[1] % 8 == 0
+            and x.shape[1] <= 8192
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
+            out = torch.ops.xllm_ops.skinny_bf16_gemm(x, self.weight)
+        else:
+            out = torch.nn.functional.linear(x, self.weight, self.bias)
         if self.gather_output and self.tp_size > 1:
             out = distributed.tp_all_gather(out, dim=-1, world_size=self.tp_size)
         return out

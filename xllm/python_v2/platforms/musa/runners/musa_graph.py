@@ -258,11 +258,19 @@ class MusaGraphRunner:
             if self.config.device.type == "musa":
                 source.record_stream(self._stream)
             count = source.shape[axis]
-            destination.narrow(axis, 0, count).copy_(source)
-            destination.narrow(axis, count, destination.shape[axis] - count).zero_()
+            cap = destination.shape[axis]
+            if count == cap:
+                destination.copy_(source)
+            else:
+                destination.narrow(axis, 0, count).copy_(source)
+                destination.narrow(axis, count, cap - count).zero_()
         padding = entry.inputs.input_batch.is_padding
-        padding.fill_(True)
-        padding[: inputs.input_batch.num_tokens].fill_(False)
+        ntok = inputs.input_batch.num_tokens
+        if ntok == padding.numel():
+            padding.fill_(False)
+        else:
+            padding[:ntok].fill_(False)
+            padding[ntok:].fill_(True)
         batch = replace(
             inputs.input_batch,
             input_ids=entry.inputs.input_ids,

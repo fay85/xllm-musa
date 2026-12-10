@@ -116,6 +116,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   gdn_conv_prefill.cu
   gemma_norm.cu
   gemma_rms_norm_fp8.cu
+  skinny_gemm.cu
   all_reduce_norm.cu
   activation.cu
   custom_all_reduce_ops.cu

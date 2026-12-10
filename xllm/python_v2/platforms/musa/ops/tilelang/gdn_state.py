@@ -40,11 +40,39 @@ def _copy_state_rows_kernel(state_size: int, dtype: str) -> object:
     return _kernel
 
 
+@tilelang.jit(pass_configs=_PASS_CONFIG)
+def _copy_single_state_row_kernel(state_size: int, dtype: str) -> object:
+    slots = T.dynamic("slots")
+
+    @T.prim_func
+    def _kernel(
+        state: T.Tensor((slots, state_size), dtype),
+        read_indices: T.Tensor((1,), "int32"),
+        write_indices: T.Tensor((1,), "int32"),
+        valid: T.Tensor((1,), "bool"),
+    ) -> None:
+        with T.Kernel(T.ceildiv(state_size, 512), threads=256) as (block,):
+            w = write_indices[0]
+            r = read_indices[0]
+            v = valid[0]
+            if w > 0 and (not v or r != w):
+                for offset in T.Parallel(512):
+                    column = block * 512 + offset
+                    if column < state_size:
+                        state[w, column] = T.if_then_else(v, state[r, column], T.cast(0, dtype))
+
+    return _kernel
+
+
 def copy_gdn_state_rows(state: torch.Tensor, read: torch.Tensor, write: torch.Tensor, valid: torch.Tensor) -> None:
+    size = state.numel() // state.shape[0]
+    dtype = str(state.dtype).removeprefix("torch.")
+    if read.numel() == 1:
+        _copy_single_state_row_kernel(size, dtype)(state.view(state.shape[0], size), read, write, valid)
+        return
     # Gather all sources before writing; compaction can exchange two live slots.
     source = state.index_select(0, read.clamp_min(0).to(torch.long)).contiguous()
-    size = source.numel() // read.numel()
-    _copy_state_rows_kernel(size, str(state.dtype).removeprefix("torch."))(
+    _copy_state_rows_kernel(size, dtype)(
         source.view(read.numel(), size), state.view(state.shape[0], size), write, valid
     )
 

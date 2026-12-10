@@ -27,10 +27,26 @@ if TYPE_CHECKING:
 _INITIALIZED = False
 
 
+
+def _prefer_musa_tilelang_target() -> None:
+    try:
+        from tilelang.backend import target as tl_target
+    except Exception:
+        return
+    detectors = getattr(tl_target, "_TARGET_DETECTORS", None)
+    if isinstance(detectors, dict) and "musa" in detectors:
+        musa_spec = detectors.pop("musa")
+        reordered = {"musa": musa_spec}
+        reordered.update(detectors)
+        detectors.clear()
+        detectors.update(reordered)
+
+
 def initialize_runtime() -> None:
     global _INITIALIZED
     if _INITIALIZED:
         return
+    _prefer_musa_tilelang_target()
     for registration in MUSA_REGISTRATIONS:
         register_pipeline("musa", registration)
     _INITIALIZED = True

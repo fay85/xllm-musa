@@ -150,6 +150,19 @@ def rms_norm_gated_fp8(
     ):
         raise ValueError("MUSA FP8 gated normalization requires BF16 H=128 inputs and a dense weight")
     rows, heads = x.shape[:2]
+    if (
+        x.device.type == "musa"
+        and x.is_contiguous()
+        and x.data_ptr() % 8 == 0
+        and z.data_ptr() % 8 == 0
+        and weight.data_ptr() % 8 == 0
+        and z.stride(0) % 4 == 0
+        and z.stride(1) % 4 == 0
+    ):
+        q, s = torch.ops.xllm_ops.fused_gated_rms_norm_quant_fp8(
+            x.view(rows * heads, 128), z, weight, eps
+        )
+        return q.view(rows, heads * 128), s.view(rows, heads)
     quantized = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((rows, heads), dtype=torch.float32, device=x.device)
     if rows > 0:
