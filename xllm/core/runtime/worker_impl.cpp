@@ -566,23 +566,6 @@ bool WorkerImpl::cancel_embedding_request(const std::string& /*uid*/,
                                           int64_t /*deadline_unix_ms*/) {
   return false;
 }
-void WorkerImpl::retire_pending_steps() {
-  // The single step thread runs tasks in FIFO order.
-  folly::Promise<folly::Unit> drained;
-  auto steps_retired = drained.getSemiFuture();
-  threadpool_.schedule(
-      [&drained]() mutable { drained.setValue(folly::Unit{}); });
-  std::move(steps_retired).get();
-  std::lock_guard<std::mutex> lock(mtx_);
-  if (last_step_output_.ready_event != nullptr) {
-    CHECK(last_step_output_.ready_event->synchronize())
-        << "failed to retire the last step output";
-  }
-  last_step_output_valid_ = false;
-  last_step_output_ = ForwardOutput();
-  last_step_request_ids_.clear();
-  last_step_sample_sequence_ids_.clear();
-}
 
 void WorkerImpl::attach_received_embeddings(ForwardInput& /*input*/) {}
 

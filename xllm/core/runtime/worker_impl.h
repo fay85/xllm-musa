@@ -85,8 +85,6 @@ class WorkerImpl {
   virtual bool shutdown_embedding_resources() { return false; }
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
-  // True when received embeddings may be aliased by the last step output.
-  virtual bool has_embedding_receive_pool() const { return false; }
   // Embedding receive control. Implementations without a receive resource keep
   // the defaults: Prepare reports the pool unavailable, reports are unacked and
   // Finish/cancel are refused.
@@ -379,9 +377,7 @@ class WorkerImpl {
   std::optional<KVCacheCapacity> profiled_cache_capacity_;
   bool allocating_profiled_cache_ = false;
 
-  // Waits for scheduled steps, then retires the retained overlap output and
-  // the inputs it keeps alive after its device work completes.
-  void retire_pending_steps();
+  // Binds rebuilt embeddings received over EPD onto the scheduled items.
   virtual void attach_received_embeddings(ForwardInput& input);
 
   struct HierarchyKVCacheTransferContext {

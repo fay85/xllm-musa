@@ -59,6 +59,7 @@ class CollectiveCommunicator : public CollectiveCommunicatorBase {
   std::unique_ptr<ProcessGroup> tp_group_;
   std::unique_ptr<ProcessGroup> tp_cp_group_;
   std::unique_ptr<ProcessGroup> encoder_dp_group_;
+  std::unique_ptr<ProcessGroup> embedding_shard_group_;
   std::unique_ptr<ProcessGroup> single_rank_group_;
   // Owns a standalone CP ProcessGroup for orthogonal model-side CP.
   std::unique_ptr<ProcessGroup> cp_group_;

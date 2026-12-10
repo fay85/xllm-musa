@@ -194,7 +194,8 @@ void MooncakeEmbeddingTransfer::write_batch(
     // One submission lets the transport group writes to the same target.
     mooncake::TransferRequest request;
     request.opcode = mooncake::TransferRequest::WRITE;
-    request.source = writes[index].source->data_ptr();
+    request.source = static_cast<char*>(writes[index].source->data_ptr()) +
+                     target.source_offset;
     request.target_id = handle;
     request.target_offset = target.address;
     request.length = target.length;

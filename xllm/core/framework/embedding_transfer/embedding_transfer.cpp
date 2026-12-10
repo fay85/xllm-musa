@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -105,6 +106,7 @@ void embedding_write_target_to_proto(
   proto_target->set_address(target.address);
   proto_target->set_length(target.length);
   proto_target->set_endpoint(target.endpoint);
+  proto_target->set_source_offset(target.source_offset);
 }
 
 EmbeddingWriteTarget proto_to_embedding_write_target(
@@ -112,7 +114,8 @@ EmbeddingWriteTarget proto_to_embedding_write_target(
   return EmbeddingWriteTarget{.rank = proto_target.rank(),
                               .address = proto_target.address(),
                               .length = proto_target.length(),
-                              .endpoint = proto_target.endpoint()};
+                              .endpoint = proto_target.endpoint(),
+                              .source_offset = proto_target.source_offset()};
 }
 
 proto::EmbeddingAcceptCode embedding_accept_code_to_proto(
@@ -166,17 +169,12 @@ void embedding_delivery_identity_to_proto(
   mm_hash_to_proto(identity.mm_hash, proto_identity->mutable_mm_hash());
 }
 
-// A target must be a nonnull range of exactly the embedding byte count.
-bool is_valid_target_range(const EmbeddingWriteTarget& target,
-                           uint64_t nbytes) {
-  return target.address != 0 && target.length == nbytes &&
-         target.address <= std::numeric_limits<uint64_t>::max() - target.length;
-}
-
 // A plan is decoded before the source exists, so only its range structure can
-// be checked here; the sender checks each length against the staged tensor.
+// be checked here; the sender checks each slice against the staged tensor. A
+// rank whose row block is empty still receives a zero-length target, so the
+// length may be zero but address + length must not wrap.
 bool is_valid_unbounded_target(const EmbeddingWriteTarget& target) {
-  return target.address != 0 && target.length != 0 &&
+  return target.address != 0 &&
          target.address <= std::numeric_limits<uint64_t>::max() - target.length;
 }
 
@@ -381,6 +379,31 @@ bool is_valid_embedding_receive_target(const EmbeddingWriteTarget& target,
                                        uint32_t rank) {
   return target.rank == rank && is_valid_unbounded_target(target) &&
          target.address % RegisteredSlabPool::kAlignment == 0;
+}
+
+// A target must be a nonnull range that stays inside the source tensor. Every
+// rank receives a slice of the source, so the length need not span it.
+bool is_valid_source_target(const EmbeddingWriteTarget& target,
+                            uint64_t nbytes) {
+  return target.address != 0 && target.source_offset <= nbytes &&
+         target.length <= nbytes - target.source_offset;
+}
+
+EmbeddingShardLayout embedding_shard_layout(int64_t rows,
+                                            int64_t row_bytes,
+                                            uint32_t shard_index,
+                                            uint32_t shard_count) {
+  EmbeddingShardLayout layout;
+  layout.rows = rows;
+  layout.row_bytes = row_bytes;
+  layout.slot_rows = (rows + shard_count - 1) / shard_count;
+  const int64_t begin = static_cast<int64_t>(shard_index) * layout.slot_rows;
+  layout.count = std::clamp<int64_t>(rows - begin, 0, layout.slot_rows);
+  // A rank past the last row receives nothing; its slice is the empty range at
+  // the end of the source, not one that starts beyond it.
+  layout.source_offset = std::min(begin, rows) * row_bytes;
+  layout.length = layout.count * row_bytes;
+  return layout;
 }
 
 }  // namespace xllm

@@ -396,10 +396,32 @@ bool EmbeddingDeliveryManager::targets_match_source(
     const std::vector<TargetProgress>& targets,
     const torch::Tensor& source) {
   const auto bytes = static_cast<uint64_t>(source.nbytes());
-  return std::all_of(
-      targets.begin(), targets.end(), [bytes](const TargetProgress& progress) {
-        return progress.target.length == bytes;
+  // Every TP rank of the receive group takes its own row block, so a target is
+  // an in-bounds slice rather than the whole source; a rank without rows gets
+  // an empty slice.
+  std::vector<const EmbeddingWriteTarget*> slices;
+  slices.reserve(targets.size());
+  for (const auto& progress : targets) {
+    if (!is_valid_source_target(progress.target, bytes)) {
+      return false;
+    }
+    slices.push_back(&progress.target);
+  }
+  // The slices must tile the source exactly once. Otherwise a rank writes rows
+  // another rank already owns, or part of the source is never sent, and the
+  // receiving model's row layout is silently wrong.
+  std::sort(
+      slices.begin(), slices.end(), [](const auto* left, const auto* right) {
+        return left->source_offset < right->source_offset;
       });
+  uint64_t next = 0;
+  for (const auto* slice : slices) {
+    if (slice->source_offset != next) {
+      return false;
+    }
+    next += slice->length;
+  }
+  return next == bytes;
 }
 
 EmbeddingDeliveryAcceptance EmbeddingDeliveryManager::accept_on_control(
@@ -686,13 +708,20 @@ void EmbeddingDeliveryManager::start_writes(
   total_pending_write_count_ += delivery.pending_target_write_count;
   const auto owner = find_delivery(key);
   bool start_drain = false;
+  std::vector<size_t> empty_targets;
   {
     std::lock_guard<std::mutex> lock(writes_mutex_);
     pending_writes_.reserve(pending_writes_.size() + targets.size());
     pending_write_owners_.reserve(pending_write_owners_.size() +
                                   targets.size());
     // The control thread keeps the source alive until the final completion.
+    // A rank whose row block is empty has nothing to receive, so its target
+    // completes without a transport submission.
     for (size_t index = 0; index < targets.size(); ++index) {
+      if (targets[index].target.length == 0) {
+        empty_targets.emplace_back(index);
+        continue;
+      }
       pending_writes_.emplace_back(
           EmbeddingWrite{&delivery.source, targets[index].target});
       pending_write_owners_.emplace_back(WriteOwner{key, index, owner});
@@ -701,6 +730,9 @@ void EmbeddingDeliveryManager::start_writes(
   }
   if (start_drain) {
     writers_.schedule([this] { drain_writes(); });
+  }
+  for (size_t index : empty_targets) {
+    complete_write(key, index, EmbeddingTargetWriteState::SUCCEEDED);
   }
 }
 

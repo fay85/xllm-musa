@@ -169,20 +169,11 @@ RegisteredSlabPool::Allocation::Allocation(std::shared_ptr<State> state,
     : state_(std::move(state)), range_(range) {}
 
 RegisteredSlabPool::Allocation::~Allocation() {
-  if (release_) {
-    release_(range_.offset, range_.length);
-    return;
-  }
   state_->release(range_.offset, range_.length);
 }
 
 uint64_t RegisteredSlabPool::Allocation::address() const {
   return reinterpret_cast<uint64_t>(state_->bytes_.data_ptr()) + range_.offset;
-}
-
-void RegisteredSlabPool::Allocation::defer_release(ReleaseRange release) {
-  CHECK(release);
-  release_ = std::move(release);
 }
 
 torch::Tensor RegisteredSlabPool::Allocation::tensor(

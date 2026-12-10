@@ -142,9 +142,9 @@ class EmbeddingDeliveryManager final {
                  std::vector<torch::Tensor> sources,
                  TimePoint staged_at);
   void start_writes(const EmbeddingDeliveryIdentity& key, Delivery& delivery);
-  // True when every target is exactly one source-sized write. The receiving
-  // side owns the layout, so its target lengths are the only shape the sender
-  // must agree with.
+  // True when every target is an in-bounds slice of the source. Each TP rank
+  // of the receive group owns one row block, so no target spans the source on
+  // its own; the receiving side owns the layout.
   static bool targets_match_source(const std::vector<TargetProgress>& targets,
                                    const torch::Tensor& source);
   // Submits every queued write together until the queue is empty.

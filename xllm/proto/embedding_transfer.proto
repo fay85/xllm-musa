@@ -33,13 +33,16 @@ message EmbeddingWriteTarget {
   uint64 address = 2;
   uint64 length = 3;
   string endpoint = 4;
+  // Byte offset of the first source byte this target receives.
+  uint64 source_offset = 5;
 }
 
 message EmbeddingDeliveryPlan {
   EmbeddingDeliveryIdentity identity = 1;
   string report_endpoint = 2;
-  // Each target length must equal the source output byte count. The layout
-  // comes from the matching Prepare, so the plan does not repeat it.
+  // Each target receives the source bytes
+  // [source_offset, source_offset + length). Together they cover the source
+  // output exactly once; a rank with no rows gets a zero-length target.
   repeated EmbeddingWriteTarget targets = 3;
   // How much of `request_deadline` is left, measured on the receiver's clock at
   // submission. The relative form travels across processes safely; the absolute
@@ -123,6 +126,8 @@ message PrepareEmbeddingReceiveRequest {
   // attach received embeddings to the exact receive session instead of
   // matching on content.
   string attach_id = 4;
+  reserved 5, 6;
+  reserved "shard_index", "shard_count";
 }
 
 enum EmbeddingReceiveCode {

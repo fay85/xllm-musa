@@ -47,6 +47,8 @@ constexpr auto kReceiveTimeout = std::chrono::minutes(3);
 constexpr char kRequest[] = "prefill-request";
 constexpr char kAttach[] = "prefill-request-attach";
 constexpr char kReportEndpoint[] = "127.0.0.1:19000";
+// The coordinator hands one row block per TP rank of the selected DP group.
+constexpr uint32_t kShardCount = 2;
 const EmbeddingReceiveItem kItem{.mm_item_index = 7, .rows = 1};
 using SourceList = std::vector<EmbeddingReceiveSource>;
 
@@ -65,6 +67,7 @@ std::shared_ptr<const SourceList> make_sources(
 
 struct PrepareCall {
   std::string uid;
+  std::string attach_id;
   int64_t deadline;
   std::vector<EmbeddingReceiveItem> items;
 };
@@ -83,19 +86,32 @@ class ReceiveWorker final : public WorkerClient {
   folly::SemiFuture<EmbeddingReceivePreparation>
   prepare_embedding_receive_async(
       const std::string& request_uid,
-      const std::string& /*attach_id*/,
+      const std::string& attach_id,
       int64_t late_prepare_fence_unix_ms,
       const std::vector<EmbeddingReceiveItem>& items) override {
-    prepared.set_value({request_uid, late_prepare_fence_unix_ms, items});
+    prepared.set_value(
+        {request_uid, attach_id, late_prepare_fence_unix_ms, items});
     if (lose_prepare_reply_) {
       return folly::makeSemiFuture(proto_to_embedding_receive_preparation({}));
     }
-    EmbeddingReceivePreparation result{
-        .targets = {{.rank = rank_,
-                     .address = RegisteredSlabPool::kAlignment,
-                     .length = 16,
-                     .endpoint = "127.0.0.1:19001"}}};
-    return folly::makeSemiFuture(std::move(result));
+    std::vector<EmbeddingWriteTarget> targets;
+    targets.reserve(items.size());
+    // The worker owns the row layout, so the mock only needs a well-formed
+    // target for this rank: four float32 bytes per row, in shard order. The
+    // mock group splits each item across the ranks it is given.
+    constexpr int64_t kRowBytes = 4;
+    for (const auto& item : items) {
+      const auto layout = embedding_shard_layout(
+          item.rows, kRowBytes, rank_, /*shard_count=*/kShardCount);
+      targets.emplace_back(EmbeddingWriteTarget{
+          .rank = rank_,
+          .address = RegisteredSlabPool::kAlignment,
+          .length = static_cast<uint64_t>(layout.length),
+          .endpoint = "127.0.0.1:19001",
+          .source_offset = static_cast<uint64_t>(layout.source_offset)});
+    }
+    return folly::makeSemiFuture(
+        EmbeddingReceivePreparation{.targets = std::move(targets)});
   }
 
   folly::SemiFuture<std::vector<EmbeddingTargetAck>>

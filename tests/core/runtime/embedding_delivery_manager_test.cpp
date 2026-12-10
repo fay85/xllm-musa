@@ -40,6 +40,19 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+// Targets are byte ranges into the staged source, so a test compares each
+// target against the source's [source_offset, source_offset + length) bytes.
+torch::Tensor source_byte_slice(const torch::Tensor& source,
+                                uint64_t source_offset,
+                                uint64_t length) {
+  return source.contiguous()
+      .flatten()
+      .view(torch::kByte)
+      .narrow(/*dim=*/0,
+              static_cast<int64_t>(source_offset),
+              static_cast<int64_t>(length));
+}
+
 std::unique_ptr<EmbeddingSendPool> make_send_pool() {
   return std::make_unique<EmbeddingSendPool>(RegisteredSlabPool::Options{
       .capacity_bytes = 4096, .register_memory = [](const torch::Tensor&) {
@@ -188,7 +201,8 @@ class CpuWrite final : public EmbeddingTransfer {
     for (size_t index = 0; index < writes.size(); ++index) {
       const auto& write = writes[index];
       std::memcpy(reinterpret_cast<void*>(write.target.address),
-                  write.source->data_ptr(),
+                  static_cast<const char*>(write.source->data_ptr()) +
+                      write.target.source_offset,
                   write.target.length);
       complete(index, EmbeddingTargetWriteState::SUCCEEDED);
     }
@@ -230,12 +244,20 @@ class EmbeddingDeliveryManagerTest : public ::testing::Test {
                                .remaining_budget = budget};
     targets_.reserve(2);
     plan.targets.reserve(2);
-    for (uint32_t rank : {2u, 3u}) {
-      targets_.emplace_back(torch::zeros_like(source));
+    // The two ranks split the source, so their slices tile it exactly once.
+    const auto bytes = static_cast<uint64_t>(source.nbytes());
+    const uint64_t half = bytes / 2;
+    for (auto [rank, offset] :
+         {std::pair{2u, uint64_t{0}}, std::pair{3u, half}}) {
+      const uint64_t length = offset == 0 ? half : bytes - half;
+      targets_.emplace_back(
+          torch::zeros({static_cast<int64_t>(length)}, torch::kByte));
       plan.targets.emplace_back(EmbeddingWriteTarget{
           rank,
           reinterpret_cast<uint64_t>(targets_.back().data_ptr()),
-          source.nbytes()});
+          length,
+          /*endpoint=*/{},
+          offset});
     }
     return plan;
   }
@@ -274,11 +296,14 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
   const auto reports = reports_.reports();
   ASSERT_EQ(reports.size(), delivery.targets.size());
   for (size_t index = 0; index < delivery.targets.size(); ++index) {
-    const auto report = reports_.report(delivery.targets[index].rank);
+    const auto& target = delivery.targets[index];
+    const auto report = reports_.report(target.rank);
     ASSERT_TRUE(report);
     EXPECT_EQ(report->write_state(),
               proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
-    EXPECT_TRUE(torch::equal(targets_[index], source));
+    EXPECT_TRUE(torch::equal(
+        targets_[index],
+        source_byte_slice(source, target.source_offset, target.length)));
   }
 }
 
@@ -323,13 +348,12 @@ TEST_F(EmbeddingDeliveryManagerTest, StagedSourceWaitsForPlanBeforeLease) {
             proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
 }
 
-TEST_F(EmbeddingDeliveryManagerTest,
-       RejectsTargetsThatAreNotOneSourceSizedWrite) {
+TEST_F(EmbeddingDeliveryManagerTest, RejectsSlicesOutsideTheStagedSource) {
   ASSERT_NO_FATAL_FAILURE(create());
   const auto source = torch::ones({1, 8}, torch::kBFloat16);
   auto delivery = plan(source);
-  // The receiver allocated for a different layout than the staged output.
-  delivery.targets.front().length /= 2;
+  // A rank may claim only its own row block, never bytes the source lacks.
+  delivery.targets.front().source_offset = source.nbytes();
   ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
   // Staging copies the output off the calling thread. Wait for it to land so
   // Accept compares against the staged tensor instead of taking the
@@ -386,7 +410,11 @@ TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
       test::await_transfer([&] { return reports_.reports().size() == 6; }));
   EXPECT_EQ(writer_->batch_sizes(), (std::vector<size_t>{2, 4}));
   for (size_t index = 0; index < targets_.size(); ++index) {
-    EXPECT_TRUE(torch::equal(targets_[index], sources[index / 2]));
+    const auto& target = plans[index / 2].targets[index % 2];
+    EXPECT_TRUE(torch::equal(
+        targets_[index],
+        source_byte_slice(
+            sources[index / 2], target.source_offset, target.length)));
   }
 }
 
@@ -422,8 +450,14 @@ TEST_F(EmbeddingDeliveryManagerTest,
             EmbeddingAcceptCode::ACCEPTED);
   ASSERT_TRUE(test::await_transfer(
       [&] { return reports_.report(2) && rank_three_calls->load() >= 2; }));
-  EXPECT_TRUE(torch::equal(targets_[0], source));
-  EXPECT_TRUE(torch::equal(targets_[1], source));
+  EXPECT_TRUE(torch::equal(targets_[0],
+                           source_byte_slice(source,
+                                             delivery.targets[0].source_offset,
+                                             delivery.targets[0].length)));
+  EXPECT_TRUE(torch::equal(targets_[1],
+                           source_byte_slice(source,
+                                             delivery.targets[1].source_offset,
+                                             delivery.targets[1].length)));
   EXPECT_EQ(accept_embedding(*manager_, delivery).code,
             EmbeddingAcceptCode::REJECTED);
   EXPECT_EQ(publish_embedding(*manager_, source).status.code(),
@@ -438,6 +472,59 @@ TEST_F(EmbeddingDeliveryManagerTest,
   ASSERT_TRUE(test::await_transfer([&] {
     return publish_embedding(*manager_, source).mm_item.has_value();
   }));
+}
+
+TEST(EmbeddingDeliveryPlanValidation, AcceptsOnlyInBoundsShardSlices) {
+  constexpr uint64_t kSourceBytes = 32;
+  const EmbeddingDeliveryPlan plan{.identity = {"plan-request", 0},
+                                   .report_endpoint = "127.0.0.1:1",
+                                   .targets = {{2, 0x1000, 8, "endpoint", 8}},
+                                   .remaining_budget = std::chrono::seconds(1)};
+  proto::EmbeddingDeliveryPlan proto_plan;
+  embedding_delivery_plan_to_proto(plan, &proto_plan);
+  auto decoded = proto_to_embedding_delivery_plan(proto_plan);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->targets.front().source_offset, 8u);
+  EXPECT_EQ(decoded->targets.front().length, 8u);
+  // Their row blocks together must stay inside the staged source.
+  EXPECT_TRUE(is_valid_source_target(decoded->targets.front(), kSourceBytes));
+
+  // A rank whose row block is empty still receives a zero-length target.
+  proto_plan.mutable_targets(0)->set_source_offset(kSourceBytes);
+  proto_plan.mutable_targets(0)->set_length(0);
+  const auto empty = proto_to_embedding_delivery_plan(proto_plan);
+  ASSERT_TRUE(empty.has_value());
+  EXPECT_TRUE(is_valid_source_target(empty->targets.front(), kSourceBytes));
+
+  // A slice that runs past the source is rejected by the sender.
+  proto_plan.mutable_targets(0)->set_source_offset(8);
+  proto_plan.mutable_targets(0)->set_length(kSourceBytes);
+  const auto overrun = proto_to_embedding_delivery_plan(proto_plan);
+  ASSERT_TRUE(overrun.has_value());
+  EXPECT_FALSE(is_valid_source_target(overrun->targets.front(), kSourceBytes));
+
+  // Prefill checks each range structure against the worker rank.
+  EXPECT_TRUE(is_valid_embedding_receive_target(
+      EmbeddingWriteTarget{.rank = 5,
+                           .address = 0x1000,
+                           .length = 8,
+                           .endpoint = "endpoint",
+                           .source_offset = 8},
+      /*rank=*/5));
+  EXPECT_TRUE(is_valid_embedding_receive_target(
+      EmbeddingWriteTarget{.rank = 5,
+                           .address = 0x1000,
+                           .length = 0,
+                           .endpoint = "endpoint",
+                           .source_offset = kSourceBytes},
+      /*rank=*/5));
+  EXPECT_FALSE(is_valid_embedding_receive_target(
+      EmbeddingWriteTarget{.rank = 4,
+                           .address = 0x1000,
+                           .length = 8,
+                           .endpoint = "endpoint",
+                           .source_offset = 8},
+      /*rank=*/5));
 }
 
 }  // namespace

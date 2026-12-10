@@ -178,13 +178,37 @@ struct EmbeddingWriteTarget {
   uint64_t address = 0;
   uint64_t length = 0;
   std::string endpoint;
+  // Byte offset of the first source byte this target receives.
+  uint64_t source_offset = 0;
 };
+
+// Row range one TP rank of a receive group writes into its own buffer. The
+// layout is fixed-block: every rank reserves `slot_rows` rows and the rows past
+// `count` are dropped after the gather.
+struct EmbeddingShardLayout {
+  int64_t rows = 0;
+  int64_t row_bytes = 0;
+  int64_t slot_rows = 0;
+  int64_t count = 0;
+  int64_t source_offset = 0;
+  int64_t length = 0;
+};
+
+// Splits `rows` rows of `row_bytes` into one fixed-block slice per shard. The
+// caller has already checked that (rows, row_bytes) describe a usable dense
+// two-dimensional tensor and that shard_index is below shard_count.
+EmbeddingShardLayout embedding_shard_layout(int64_t rows,
+                                            int64_t row_bytes,
+                                            uint32_t shard_index,
+                                            uint32_t shard_count);
 
 struct EmbeddingDeliveryPlan {
   EmbeddingDeliveryIdentity identity;
   std::string report_endpoint;
-  // Targets are in ascending rank order. Each length must equal one source
-  // output, which the sender checks against the staged tensor.
+  // Targets are in ascending rank order. Each target receives
+  // [source_offset, source_offset + length) of the staged source, and together
+  // they cover it exactly once; a rank with no rows gets a zero-length target.
+  // The sender checks that tiling against the staged tensor.
   std::vector<EmbeddingWriteTarget> targets;
   // The part of the receiver's lease still left when the plan is submitted. It
   // travels as a relative budget because an absolute instant would need both
@@ -295,5 +319,9 @@ EmbeddingReceivePreparation proto_to_embedding_receive_preparation(
 // rank are checked here.
 bool is_valid_embedding_receive_target(const EmbeddingWriteTarget& target,
                                        uint32_t rank);
+
+// Checks that a target delivers an in-bounds slice of the source tensor.
+bool is_valid_source_target(const EmbeddingWriteTarget& target,
+                            uint64_t nbytes);
 
 }  // namespace xllm

@@ -46,7 +46,6 @@ class RegisteredSlabPool final {
 
   using RegisterMemory =
       std::function<RegistrationResult(const torch::Tensor&)>;
-  using ReleaseRange = std::function<void(int64_t, int64_t)>;
 
   struct Options {
     int64_t capacity_bytes = 0;
@@ -61,24 +60,17 @@ class RegisteredSlabPool final {
     Allocation(const Allocation&) = delete;
     Allocation& operator=(const Allocation&) = delete;
 
-    int64_t length() const { return range_.length; }
     uint64_t address() const;
     // The dense view must fit in the allocation and use the slab device;
     // callers validate their descriptors.
     torch::Tensor tensor(torch::IntArrayRef sizes,
                          const torch::TensorOptions& options);
 
-    // Install while holding the allocation, before any alias can release it.
-    // The callback must eventually release the range or retain the pool. It
-    // must not throw.
-    void defer_release(ReleaseRange release);
-
    private:
     friend class RegisteredSlabPool;
     Allocation(std::shared_ptr<State> state, Range range);
     std::shared_ptr<State> state_;
     Range range_;
-    ReleaseRange release_;
   };
 
   explicit RegisteredSlabPool(Options options);

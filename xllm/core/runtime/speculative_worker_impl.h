@@ -118,9 +118,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   // Received embeddings are owned and read by the target worker only; the
   // speculative wrapper forwards control to it.
-  bool has_embedding_receive_pool() const override {
-    return impl_->has_embedding_receive_pool();
-  }
   EmbeddingReceivePreparation prepare_embedding_receive(
       const std::string& request_uid,
       const std::string& attach_id,

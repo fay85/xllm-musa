@@ -468,9 +468,8 @@ EmbeddingReceiveCoordinator::require_receive(const std::string& request_uid) {
 void EmbeddingReceiveCoordinator::prepare(PendingReceive& receive) {
   const auto& request_uid = receive.request_uid;
   const std::weak_ptr link = callback_link_;
-  // TODO: Reserve and write only the driver rank of the DP group, then
-  // broadcast the received embeddings to the other TP ranks on the device.
-  // Each TP rank currently receives its own copy over the network.
+  // Each TP rank reserves and receives only its own row block. The worker
+  // rebuilds the full embedding inside the group before forward.
   receive.finish_pending_by_local_rank.resize(local_tp_size_, true);
   // Prepare takes the manifest as one contiguous list; each item keeps its own
   // identity, so the projection is built here for this attempt.
