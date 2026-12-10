@@ -472,13 +472,19 @@ inline torch::Tensor apply_rotary(const torch::Tensor& hidden_states,
                                   const torch::Tensor& cos,
                                   const torch::Tensor& sin) {
   const int64_t rotary_dim = cos.size(-1);
-  torch::Tensor rotary = hidden_states.slice(-1, 0, rotary_dim);
-  torch::Tensor pass = hidden_states.slice(-1, rotary_dim);
-  std::vector<torch::Tensor> chunks = rotary.chunk(2, -1);
-  torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, -1);
-  rotary = rotary * cos.to(hidden_states.scalar_type()) +
-           rotated * sin.to(hidden_states.scalar_type());
-  return torch::cat({rotary, pass}, -1).contiguous();
+  torch::Tensor rotary =
+      hidden_states.slice(/*dim=*/-1, /*start=*/0, rotary_dim);
+#if defined(USE_NPU)
+  rotary = at_npu::native::custom_ops::npu_rotary_mul(
+      rotary, cos, sin, /*rotary_mode=*/"half");
+#else
+  const std::vector<torch::Tensor> chunks =
+      rotary.chunk(/*chunks=*/2, /*dim=*/-1);
+  const torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, /*dim=*/-1);
+  rotary = rotary * cos + rotated * sin;
+#endif
+  const torch::Tensor pass = hidden_states.slice(/*dim=*/-1, rotary_dim);
+  return torch::cat({rotary, pass}, /*dim=*/-1);
 }
 
 class AttentionImpl final : public torch::nn::Module {
@@ -528,16 +534,13 @@ class AttentionImpl final : public torch::nn::Module {
 #endif
     query = apply_rotary(query, cos, sin);
     key = apply_rotary(key, cos, sin);
-    query = query.permute({0, 2, 1, 3}).contiguous();
-    key = key.permute({0, 2, 1, 3}).contiguous();
-    value = value.permute({0, 2, 1, 3}).contiguous();
 #if defined(USE_NPU)
     const auto results = at_npu::native::custom_ops::npu_fusion_attention(
         query,
         key,
-        value,
+        value.contiguous(),
         heads_,
-        /*input_layout=*/"BNSD",
+        /*input_layout=*/"BSND",
         /*pse=*/torch::nullopt,
         /*padding_mask=*/torch::nullopt,
         /*atten_mask=*/torch::nullopt,
@@ -545,15 +548,17 @@ class AttentionImpl final : public torch::nn::Module {
         /*keep_prob=*/1.0,
         /*pre_tockens=*/sequence_length,
         /*next_tockens=*/sequence_length);
-    torch::Tensor output = std::get<0>(results);
+    const torch::Tensor output = std::get<0>(results);
 #else
+    query = query.permute({0, 2, 1, 3}).contiguous();
+    key = key.permute({0, 2, 1, 3}).contiguous();
+    value = value.permute({0, 2, 1, 3}).contiguous();
     torch::Tensor output = torch::scaled_dot_product_attention(
         query, key, value, torch::nullopt, 0.0, false);
-#endif
     output = output.permute({0, 2, 1, 3}).contiguous();
-    output = output.view({batch_size, sequence_length, heads_ * head_dim_});
-    output = to_out_->forward(output);
-    return output;
+#endif
+    return to_out_->forward(
+        output.reshape({batch_size, sequence_length, heads_ * head_dim_}));
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -768,13 +773,14 @@ class ImageDecoderBlockImpl final : public torch::nn::Module {
     torch::Tensor residual = hidden_states.to(torch::kFloat32);
     const torch::Tensor norm1 =
         H3RMSNormImpl::rms_norm(residual, norm1_weight_, norm_eps_);
-    residual =
-        residual +
-        attention_->forward(norm1.to(torch::kBFloat16), cos, sin) * scale1_;
+    residual = torch::addcmul(
+        residual,
+        attention_->forward(norm1.to(torch::kBFloat16), cos, sin),
+        scale1_);
     const torch::Tensor norm2 =
         H3RMSNormImpl::rms_norm(residual, norm2_weight_, norm_eps_);
-    return residual +
-           feed_forward_->forward(norm2.to(torch::kBFloat16)) * scale2_;
+    return torch::addcmul(
+        residual, feed_forward_->forward(norm2.to(torch::kBFloat16)), scale2_);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -980,8 +986,8 @@ class ImageViTDecoderImpl final : public torch::nn::Module {
                            inv_freq.view({1, 1, 1, -1});
     angles = angles.flatten(/*start_dim=*/2, /*end_dim=*/3);
     angles = torch::cat({angles, angles}, /*dim=*/-1).unsqueeze(2);
-    rotary_cos_ = torch::cos(angles);
-    rotary_sin_ = torch::sin(angles);
+    rotary_cos_ = torch::cos(angles).to(torch::kBFloat16);
+    rotary_sin_ = torch::sin(angles).to(torch::kBFloat16);
     rotary_height_ = height;
     rotary_width_ = width;
   }
@@ -1014,18 +1020,15 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
  public:
   MiniMaxH3ImageVaeImpl(const ModelArgs& args,
                         const torch::Device& device,
-                        int64_t spatial_ratio,
-                        bool load_encoder)
+                        int64_t spatial_ratio)
       : spatial_ratio_(spatial_ratio), channels_(args.latent_channels()) {
-    if (load_encoder) {
-      encoder_ =
-          register_module("encoder", minimax_h3_image_vae::Encoder3d(args));
-      quant_conv_ = register_module(
-          "quant_conv",
-          minimax_h3_image_vae::Conv3d1x1(2 * channels_, 2 * channels_));
-      encoder_->to(device, torch::kFloat32);
-      quant_conv_->to(device, torch::kFloat32);
-    }
+    encoder_ =
+        register_module("encoder", minimax_h3_image_vae::Encoder3d(args));
+    quant_conv_ = register_module(
+        "quant_conv",
+        minimax_h3_image_vae::Conv3d1x1(2 * channels_, 2 * channels_));
+    encoder_->to(device, torch::kFloat32);
+    quant_conv_->to(device, torch::kFloat32);
     post_quant_conv_ =
         register_module("post_quant_conv",
                         minimax_h3_image_vae::Conv3d1x1(channels_, channels_));
@@ -1041,10 +1044,11 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
                       .view({1, channels_, 1, 1, 1});
   }
 
+  // With a VAE group, only its root samples the stitched moments. Other
+  // members return an empty tensor.
   torch::Tensor encode(const torch::Tensor& pixels,
-                       torch::Generator& generator) {
-    CHECK(encoder_)
-        << "MiniMax-H3 image VAE encoder is only loaded on the output rank";
+                       torch::Generator& generator,
+                       ProcessGroup* vae_group) {
     torch::Tensor moments = forward_and_stitch_image_tiles(
         pixels,
         spatial_ratio_,
@@ -1052,7 +1056,12 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
         [this](const torch::Tensor& tiles) {
           return quant_conv_->forward(encoder_->forward(tiles))
               .slice(/*dim=*/2, /*start=*/-1);
-        });
+        },
+        /*input_divisor=*/1,
+        vae_group);
+    if (moments.numel() == 0) {
+      return moments;
+    }
     const std::vector<torch::Tensor> stats =
         moments.chunk(/*chunks=*/2, /*dim=*/1);
     torch::Tensor noise =
@@ -1078,16 +1087,14 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
           return decoder_->forward(projected).unsqueeze(2);
         },
         spatial_ratio_,
-        vae_group);
+        vae_group,
+        /*write_direct=*/true);
   }
 
   void load_model(std::unique_ptr<DiTFolderLoader> loader) {
     for (const auto& shard : loader->get_state_dicts()) {
-      if (encoder_) {
-        encoder_->load_state_dict(shard->get_dict_with_prefix("encoder."));
-        quant_conv_->load_state_dict(
-            shard->get_dict_with_prefix("quant_conv."));
-      }
+      encoder_->load_state_dict(shard->get_dict_with_prefix("encoder."));
+      quant_conv_->load_state_dict(shard->get_dict_with_prefix("quant_conv."));
       // The image checkpoint stores a 2D 1x1 kernel. The shared 3D helper
       // operates on a singleton frame and uses the identical channel matrix.
       post_quant_conv_->load_state_dict(shard->get_dict_with_prefix(
@@ -1097,10 +1104,8 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
           }));
       decoder_->load_state_dict(shard->get_dict_with_prefix("decoder."));
     }
-    if (encoder_) {
-      encoder_->verify_loaded_weights("encoder.");
-      quant_conv_->verify_loaded_weights("quant_conv.");
-    }
+    encoder_->verify_loaded_weights("encoder.");
+    quant_conv_->verify_loaded_weights("quant_conv.");
     post_quant_conv_->verify_loaded_weights("post_quant_conv.");
     decoder_->verify_loaded_weights("decoder.");
   }
@@ -1116,7 +1121,8 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
       int64_t tile_batch_size,
       const RunTile& run_tile,
       int64_t input_divisor = 1,
-      ProcessGroup* vae_group = nullptr) const {
+      ProcessGroup* vae_group = nullptr,
+      bool write_direct = false) const {
     constexpr int64_t kTileSize = 256;
     constexpr int64_t kTileOverlap = 64;
     auto height = minimax_h3_vae_tile::plan_tile_axis_layout(
@@ -1156,7 +1162,8 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
         tiles,
         height.overlaps,
         width.overlaps,
-        /*blend_dtype=*/torch::kFloat32);
+        /*blend_dtype=*/torch::kFloat32,
+        write_direct);
   }
 
   int64_t spatial_ratio_;

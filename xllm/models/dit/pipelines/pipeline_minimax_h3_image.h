@@ -139,10 +139,7 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
         "transformer", MiniMaxH3ImageTransformer(context, use_rolling_load_));
     if (output_rank_ || vae_group_ != nullptr) {
       vae_ = register_module(
-          "vae",
-          MiniMaxH3ImageVae(vae_args, device_, spatial_ratio_, output_rank_));
-    }
-    if (output_rank_) {
+          "vae", MiniMaxH3ImageVae(vae_args, device_, spatial_ratio_));
       const auto options = torch::dtype(torch::kFloat32).device(device_);
       pixel_mean_ =
           torch::tensor({0.485f, 0.456f, 0.406f}, options).view({1, 3, 1, 1});
@@ -308,18 +305,26 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
       positions.emplace_back(
           frame_positions(latent_h, latent_w, frame_position++));
       reference_count += positions.back().size(0);
+      if (!vae_) {
+        continue;
+      }
+
+      torch::Tensor pixels =
+          resize(
+              media.tensor.to(device_, torch::kFloat32), resized_h, resized_w)
+              .slice(/*dim=*/2,
+                     /*start=*/0,
+                     resized_h / spatial_ratio_ * spatial_ratio_)
+              .slice(/*dim=*/3,
+                     /*start=*/0,
+                     resized_w / spatial_ratio_ * spatial_ratio_);
+      pixels = ((pixels.round().clamp(0.0, 255.0).div(255.0) - pixel_mean_) /
+                pixel_std_)
+                   .unsqueeze(2);
+      torch::Tensor latent = vae_->encode(pixels, generator, vae_group_);
       if (output_rank_) {
-        torch::Tensor pixels =
-            resize(
-                media.tensor.to(device_, torch::kFloat32), resized_h, resized_w)
-                .slice(2, 0, resized_h / spatial_ratio_ * spatial_ratio_)
-                .slice(3, 0, resized_w / spatial_ratio_ * spatial_ratio_);
-        pixels = ((pixels.round().clamp(0.0, 255.0).div(255.0) - pixel_mean_) /
-                  pixel_std_)
-                     .unsqueeze(2);
-        references.emplace_back(vae_->encode(pixels, generator)
-                                    .slice(3, 0, latent_h)
-                                    .slice(4, 0, latent_w));
+        references.emplace_back(latent.slice(/*dim=*/3, /*start=*/0, latent_h)
+                                    .slice(/*dim=*/4, /*start=*/0, latent_w));
       }
     }
     positions.emplace_back(frame_positions(height, width, frame_position));

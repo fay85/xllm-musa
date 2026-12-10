@@ -30,6 +30,7 @@ limitations under the License.
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <numbers>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -511,13 +512,21 @@ inline torch::Tensor apply_rotary(const torch::Tensor& hidden_states,
                                   const torch::Tensor& cos,
                                   const torch::Tensor& sin) {
   const int64_t rotary_dim = cos.size(-1);
-  torch::Tensor rotary = hidden_states.slice(-1, 0, rotary_dim);
-  torch::Tensor pass = hidden_states.slice(-1, rotary_dim);
-  std::vector<torch::Tensor> chunks = rotary.chunk(2, -1);
-  torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, -1);
-  rotary = rotary * cos.to(hidden_states.scalar_type()) +
-           rotated * sin.to(hidden_states.scalar_type());
-  return torch::cat({rotary, pass}, -1).contiguous();
+  torch::Tensor rotary =
+      hidden_states.slice(/*dim=*/-1, /*start=*/0, rotary_dim);
+  const torch::Tensor rotary_cos = cos.to(hidden_states.scalar_type());
+  const torch::Tensor rotary_sin = sin.to(hidden_states.scalar_type());
+#if defined(USE_NPU)
+  rotary = at_npu::native::custom_ops::npu_rotary_mul(
+      rotary, rotary_cos, rotary_sin, /*rotary_mode=*/"half");
+#else
+  const std::vector<torch::Tensor> chunks =
+      rotary.chunk(/*chunks=*/2, /*dim=*/-1);
+  const torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, /*dim=*/-1);
+  rotary = rotary * rotary_cos + rotated * rotary_sin;
+#endif
+  const torch::Tensor pass = hidden_states.slice(/*dim=*/-1, rotary_dim);
+  return torch::cat({rotary, pass}, /*dim=*/-1);
 }
 
 class AttentionImpl final : public torch::nn::Module {
@@ -567,16 +576,13 @@ class AttentionImpl final : public torch::nn::Module {
 #endif
     query = apply_rotary(query, cos, sin);
     key = apply_rotary(key, cos, sin);
-    query = query.permute({0, 2, 1, 3}).contiguous();
-    key = key.permute({0, 2, 1, 3}).contiguous();
-    value = value.permute({0, 2, 1, 3}).contiguous();
 #if defined(USE_NPU)
     const auto results = at_npu::native::custom_ops::npu_fusion_attention(
         query,
         key,
-        value,
+        value.contiguous(),
         heads_,
-        /*input_layout=*/"BNSD",
+        /*input_layout=*/"BSND",
         /*pse=*/torch::nullopt,
         /*padding_mask=*/torch::nullopt,
         /*atten_mask=*/torch::nullopt,
@@ -584,15 +590,17 @@ class AttentionImpl final : public torch::nn::Module {
         /*keep_prob=*/1.0,
         /*pre_tockens=*/sequence_length,
         /*next_tockens=*/sequence_length);
-    torch::Tensor output = std::get<0>(results);
+    const torch::Tensor output = std::get<0>(results);
 #else
+    query = query.permute({0, 2, 1, 3}).contiguous();
+    key = key.permute({0, 2, 1, 3}).contiguous();
+    value = value.permute({0, 2, 1, 3}).contiguous();
     torch::Tensor output = torch::scaled_dot_product_attention(
         query, key, value, torch::nullopt, 0.0, false);
-#endif
     output = output.permute({0, 2, 1, 3}).contiguous();
-    output = output.view({batch_size, sequence_length, heads_ * head_dim_});
-    output = to_out_->forward(output);
-    return output;
+#endif
+    return to_out_->forward(
+        output.reshape({batch_size, sequence_length, heads_ * head_dim_}));
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -769,8 +777,8 @@ class TransformerBlockImpl final : public torch::nn::Module {
     torch::Tensor normalized = minimax_h3::H3RMSNormImpl::rms_norm(
         hidden_states, norm1_weight_, norm_eps_);
 #endif
-    torch::Tensor output =
-        hidden_states + attention_->forward(normalized, cos, sin) * scale1_;
+    const torch::Tensor output = torch::addcmul(
+        hidden_states, attention_->forward(normalized, cos, sin), scale1_);
 #if defined(USE_NPU)
     normalized = kernel::npu::rms_norm(
         output, norm2_weight_, norm_eps_, /*mode=*/"rmsnorm");
@@ -778,8 +786,7 @@ class TransformerBlockImpl final : public torch::nn::Module {
     normalized =
         minimax_h3::H3RMSNormImpl::rms_norm(output, norm2_weight_, norm_eps_);
 #endif
-    output = output + feed_forward_->forward(normalized) * scale2_;
-    return output;
+    return torch::addcmul(output, feed_forward_->forward(normalized), scale2_);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -1376,7 +1383,11 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
               return decode_latent_batch(batch);
             });
     return minimax_h3_vae_tile::stitch_spatial_tiles(
-        tiles, height_layout.overlaps, width_layout.overlaps);
+        tiles,
+        height_layout.overlaps,
+        width_layout.overlaps,
+        /*blend_dtype=*/std::nullopt,
+        /*write_direct=*/true);
   }
 
   torch::Tensor decode_latent_batch(const torch::Tensor& latent) {
@@ -1481,7 +1492,11 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
                      tiles_in_order[static_cast<size_t>(tile_index)];
           }
           consume_clip(minimax_h3_vae_tile::stitch_spatial_tiles(
-                           tiles, heights.overlaps, widths.overlaps),
+                           tiles,
+                           heights.overlaps,
+                           widths.overlaps,
+                           /*blend_dtype=*/std::nullopt,
+                           /*write_direct=*/true),
                        /*frames_packed=*/true);
         };
     minimax_h3_video::decode_tile_windows(clip_count,

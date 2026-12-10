@@ -785,14 +785,13 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
     const torch::Tensor& gate_mlp = chunks[5];
 
     torch::Tensor norm_h = norm1_->forward(hidden_states);
-    norm_h = norm_h * (1.0 + scale_msa) + shift_msa;
+    norm_h = torch::addcmul(shift_msa, norm_h, 1.0 + scale_msa);
     torch::Tensor attention_update =
         gate_msa * attn_->forward(norm_h, cos, sin);
     auto [norm_mlp, h] =
         norm2_->forward_with_residual(hidden_states, attention_update);
-    norm_mlp = norm_mlp * (1.0 + scale_mlp) + shift_mlp;
-    h = h + gate_mlp * ff_->forward(norm_mlp);
-    return h;
+    norm_mlp = torch::addcmul(shift_mlp, norm_mlp, 1.0 + scale_mlp);
+    return torch::addcmul(h, ff_->forward(norm_mlp), gate_mlp);
   }
 
   void load_state_dict(const StateDict& state_dict) {

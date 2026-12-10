@@ -24,6 +24,7 @@ limitations under the License.
 #include <functional>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,20 +67,36 @@ inline TileAxisLayout plan_tile_axis_layout(int64_t length,
           std::move(overlaps)};
 }
 
-inline torch::Tensor blend_overlap(const torch::Tensor& left,
-                                   const torch::Tensor& right,
-                                   int64_t extent,
-                                   int64_t dimension,
-                                   bool cast_left_tail = false) {
+struct BlendOverlapWeights {
+  torch::Tensor left;
+  torch::Tensor right;
+};
+
+using BlendOverlapWeightCache =
+    std::unordered_map<int64_t, BlendOverlapWeights>;
+
+inline torch::Tensor blend_overlap(
+    const torch::Tensor& left,
+    const torch::Tensor& right,
+    int64_t extent,
+    int64_t dimension,
+    bool cast_left_tail = false,
+    BlendOverlapWeightCache* weight_cache = nullptr) {
   const int64_t blend_extent =
       std::min({left.size(dimension), right.size(dimension), extent});
-  torch::Tensor positions = torch::arange(blend_extent, right.options());
+  BlendOverlapWeights local_weights;
+  BlendOverlapWeights& weights =
+      weight_cache != nullptr ? (*weight_cache)[blend_extent] : local_weights;
+  if (!weights.left.defined()) {
+    const torch::Tensor positions =
+        torch::arange(blend_extent, right.options());
+    weights.left = 1.0 - positions / static_cast<double>(blend_extent);
+    weights.right = positions / static_cast<double>(blend_extent);
+  }
   std::vector<int64_t> shape(static_cast<size_t>(right.dim()), 1);
   shape[static_cast<size_t>(dimension)] = blend_extent;
-  torch::Tensor left_weight =
-      (1.0 - positions / static_cast<double>(blend_extent)).view(shape);
-  torch::Tensor right_weight =
-      (positions / static_cast<double>(blend_extent)).view(shape);
+  const torch::Tensor left_weight = weights.left.view(shape);
+  const torch::Tensor right_weight = weights.right.view(shape);
   torch::Tensor left_tail =
       left.slice(dimension, left.size(dimension) - blend_extent);
   if (cast_left_tail) {
@@ -99,14 +116,53 @@ inline torch::Tensor stitch_spatial_tiles(
     const TileGrid& tiles,
     const std::vector<int64_t>& height_overlaps,
     const std::vector<int64_t>& width_overlaps,
-    std::optional<torch::ScalarType> blend_dtype = std::nullopt) {
-  const int64_t height_dim = tiles.front().front().dim() - 2;
+    std::optional<torch::ScalarType> blend_dtype = std::nullopt,
+    bool write_direct = false) {
+  const torch::Tensor& first_tile = tiles.front().front();
+  const int64_t height_dim = first_tile.dim() - 2;
   const int64_t width_dim = height_dim + 1;
+  // This stitch uses one device and blend dtype for all tiles.
+  BlendOverlapWeightCache cached_weights;
+  BlendOverlapWeightCache* weight_cache =
+      write_direct ? &cached_weights : nullptr;
+  std::vector<int64_t> row_offsets;
+  std::vector<int64_t> column_offsets;
+  torch::Tensor canvas;
+  if (write_direct) {
+    CHECK_EQ(height_overlaps.size() + 1, tiles.size());
+    CHECK_EQ(width_overlaps.size() + 1, tiles.front().size());
+    const auto make_offsets = [](const std::vector<int64_t>& overlaps,
+                                 const auto& tile_length) {
+      std::vector<int64_t> offsets;
+      offsets.reserve(overlaps.size() + 2);
+      offsets.emplace_back(0);
+      for (size_t index = 0; index < overlaps.size(); ++index) {
+        const int64_t kept_length = tile_length(index) - overlaps[index];
+        CHECK_GE(kept_length, 0);
+        offsets.emplace_back(offsets.back() + kept_length);
+      }
+      offsets.emplace_back(offsets.back() + tile_length(overlaps.size()));
+      return offsets;
+    };
+    row_offsets = make_offsets(height_overlaps, [&](size_t row) {
+      return tiles[row].front().size(height_dim);
+    });
+    column_offsets = make_offsets(width_overlaps, [&](size_t column) {
+      return tiles.front()[column].size(width_dim);
+    });
+    std::vector<int64_t> shape = first_tile.sizes().vec();
+    shape[static_cast<size_t>(height_dim)] = row_offsets.back();
+    shape[static_cast<size_t>(width_dim)] = column_offsets.back();
+    canvas = torch::empty(shape,
+                          first_tile.options().dtype(
+                              blend_dtype.value_or(first_tile.scalar_type())));
+  }
+
   std::vector<torch::Tensor> result_rows;
-  result_rows.reserve(tiles.size());
+  result_rows.reserve(write_direct ? 0 : tiles.size());
   for (size_t row = 0; row < tiles.size(); ++row) {
     std::vector<torch::Tensor> result_row;
-    result_row.reserve(tiles[row].size());
+    result_row.reserve(write_direct ? 0 : tiles[row].size());
     for (size_t column = 0; column < tiles[row].size(); ++column) {
       torch::Tensor tile = tiles[row][column];
       if (blend_dtype) {
@@ -117,14 +173,16 @@ inline torch::Tensor stitch_spatial_tiles(
                              tile,
                              height_overlaps[row - 1],
                              height_dim,
-                             blend_dtype.has_value());
+                             blend_dtype.has_value(),
+                             weight_cache);
       }
       if (column > 0) {
         tile = blend_overlap(tiles[row][column - 1],
                              tile,
                              width_overlaps[column - 1],
                              width_dim,
-                             blend_dtype.has_value());
+                             blend_dtype.has_value(),
+                             weight_cache);
       }
       if (row + 1 < tiles.size()) {
         tile = tile.slice(height_dim,
@@ -136,9 +194,27 @@ inline torch::Tensor stitch_spatial_tiles(
                           /*start=*/0,
                           tile.size(width_dim) - width_overlaps[column]);
       }
-      result_row.emplace_back(std::move(tile));
+      if (write_direct) {
+        torch::Tensor destination =
+            canvas
+                .narrow(height_dim,
+                        row_offsets[row],
+                        row_offsets[row + 1] - row_offsets[row])
+                .narrow(width_dim,
+                        column_offsets[column],
+                        column_offsets[column + 1] - column_offsets[column]);
+        CHECK(destination.sizes() == tile.sizes());
+        destination.copy_(tile);
+      } else {
+        result_row.emplace_back(std::move(tile));
+      }
     }
-    result_rows.emplace_back(torch::cat(result_row, width_dim));
+    if (!write_direct) {
+      result_rows.emplace_back(torch::cat(result_row, width_dim));
+    }
+  }
+  if (write_direct) {
+    return canvas;
   }
   return torch::cat(result_rows, height_dim);
 }
