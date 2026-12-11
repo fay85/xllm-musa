@@ -78,6 +78,9 @@ class Options {
   // the number of speculative tokens per step
   PROPERTY(int32_t, num_speculative_tokens) = 0;
 
+  // Proposal width inside a draft engine, independent of its own scheduling.
+  PROPERTY(int32_t, num_draft_steps) = 1;
+
   PROPERTY(std::string, speculative_algorithm) = "mtp";
 
   PROPERTY(bool, enable_probabilistic_draft) = false;

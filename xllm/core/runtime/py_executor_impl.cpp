@@ -90,6 +90,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config[/*key=*/"is_draft_engine"] = options_.is_draft_engine();
   executor_config[/*key=*/"num_speculative_tokens"] =
       options_.num_speculative_tokens();
+  executor_config[/*key=*/"num_draft_steps"] = options_.num_draft_steps();
   const int64_t tokens_per_sequence =
       SpeculativeConfig::num_decode_tokens_per_req(
           options_.num_speculative_tokens(),

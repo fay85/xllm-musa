@@ -15,6 +15,7 @@
 from xllm.python_v2.model_executor.execution_pipeline import create_single_model_pipeline
 from xllm.python_v2.platforms.musa.execution_metadatas.dflash2_candidate_metadata import DFlash2CandidateMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder
+from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import MtpDraftMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
     PlannedPagedAttentionMetadataBuilder,
@@ -24,6 +25,7 @@ from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditiona
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from xllm.python_v2.platforms.musa.pipelines.dflash2_pipeline import create_dflash2_pipeline
+from xllm.python_v2.platforms.musa.pipelines.qwen3_5_mtp_pipeline import create_qwen3_5_mtp_pipeline
 from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
 from xllm.python_v2.registry import ModelResource, PipelineRegistration
 
@@ -57,12 +59,14 @@ QWEN3_5_MTP_REGISTRATION = PipelineRegistration(
     model_types=("qwen3_5_mtp", "Qwen3_5MtpForCausalLM"),
     models=(
         ModelResource(
-            name="draft", model_class=Qwen3_5MtpForCausalLM, metadata_builder_classes=(PagedAttentionMetadataBuilder,)
+            name="draft",
+            model_class=Qwen3_5MtpForCausalLM,
+            metadata_builder_classes=(PagedAttentionMetadataBuilder, MtpDraftMetadataBuilder),
         ),
     ),
     metadata_builder_classes=(),
     backend_factory=MusaRunnerBackendFactory,
-    pipeline_factory=create_single_model_pipeline,
+    pipeline_factory=create_qwen3_5_mtp_pipeline,
 )
 DFLASH2_REGISTRATION = PipelineRegistration(
     model_types=("qwen3_dflash2", "DFlash2DraftModel", "DFlash2Qwen3Model"),

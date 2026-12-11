@@ -312,7 +312,7 @@ TEST(MusaGdnTest, SpecVerifyMatchesCheckpointRecurrenceAndConvHistory) {
   constexpr int64_t kDim = 128;
   const double scale = 1.0 / std::sqrt(static_cast<double>(kDim));
   // Cover VK/KV layouts and a non-specialized runtime verification length.
-  for (int64_t seq_len : {3, 4}) {
+  for (int64_t seq_len : {3, 4, 8}) {
     SCOPED_TRACE(seq_len);
     const torch::Tensor conv_input = torch::randn({kBatch, 8, seq_len}, bf16);
     const torch::Tensor weight = torch::randn({8, 4}, bf16);
@@ -338,12 +338,12 @@ TEST(MusaGdnTest, SpecVerifyMatchesCheckpointRecurrenceAndConvHistory) {
     torch::Tensor device_storage = transfer(state.transpose(1, 2).contiguous());
     torch::Tensor device_state =
         seq_len == 3 ? transfer(state) : device_storage.transpose(1, 2);
-    if (seq_len == 4) {
+    if (seq_len != 3) {
       ASSERT_FALSE(device_state.is_contiguous());
       ASSERT_EQ(device_state.data_ptr(), device_storage.data_ptr());
     }
     torch::Tensor device_input = transfer(conv_input);
-    if (seq_len == 4) {
+    if (seq_len != 3) {
       const torch::Tensor packed =
           torch::zeros({kBatch, seq_len, 16}, device_input.options());
       device_input = packed.narrow(2, 4, 8).transpose(1, 2);
@@ -362,7 +362,7 @@ TEST(MusaGdnTest, SpecVerifyMatchesCheckpointRecurrenceAndConvHistory) {
                                 1e-2,
                                 1e-3));
     EXPECT_TRUE(torch::equal(device_state.cpu(), expected_state));
-    if (seq_len == 4) {
+    if (seq_len != 3) {
       EXPECT_TRUE(
           torch::equal(device_storage.cpu(), expected_state.transpose(1, 2)));
     }

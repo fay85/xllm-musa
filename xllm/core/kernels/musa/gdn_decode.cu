@@ -2735,7 +2735,7 @@ torch::Tensor fused_gated_delta_rule_decode(
 
 namespace {
 
-template <typename Scalar>
+template <typename Scalar, int32_t Width>
 __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
                                                const Scalar* weight,
                                                Scalar* state,
@@ -2760,14 +2760,16 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
   const int64_t slot = state_indices[row];
   const int64_t input_offset =
       row * input_batch_stride + channel * input_channel_stride;
-  const int64_t output_offset = row * dim * seq_len + channel;
+  const int64_t token_count = Width > 0 ? Width : seq_len;
+  const int64_t output_offset = row * dim * token_count + channel;
   if (slot < 0) {
-    for (int64_t token = 0; token < seq_len; ++token) {
+    for (int64_t token = 0; token < token_count; ++token) {
       output[output_offset + token * dim] = static_cast<Scalar>(0);
     }
     return;
   }
-  if (slot >= num_state_slots || accepted[row] < 1 || accepted[row] > seq_len) {
+  if (slot >= num_state_slots || accepted[row] < 1 ||
+      accepted[row] > token_count) {
     __trap();
     return;
   }
@@ -2781,7 +2783,7 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
   }
   const float prefix0 = history[1];
   const float prefix1 = history[2];
-  for (int64_t token = 0; token < seq_len; ++token) {
+  for (int64_t token = 0; token < token_count; ++token) {
     const float x =
         static_cast<float>(input[input_offset + token * input_token_stride]);
     float value = x * static_cast<float>(weight[channel * 4 + 3]);
@@ -2796,10 +2798,38 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
   }
   state[state_offset] = static_cast<Scalar>(prefix0);
   state[state_offset + state_history_stride] = static_cast<Scalar>(prefix1);
-  for (int64_t token = 0; token < seq_len; ++token) {
+  for (int64_t token = 0; token < token_count; ++token) {
     state[state_offset + (2 + token) * state_history_stride] =
         input[input_offset + token * input_token_stride];
   }
+}
+
+template <typename Scalar, int32_t Width>
+void launch_causal_conv_spec_verify(const torch::Tensor& input,
+                                    const torch::Tensor& weight,
+                                    torch::Tensor& state,
+                                    const torch::Tensor& indices,
+                                    const torch::Tensor& accepted,
+                                    torch::Tensor& output,
+                                    dim3 grid,
+                                    cudaStream_t stream) {
+  constexpr int32_t kThreads = 256;
+  causal_conv_spec_verify_kernel<Scalar, Width>
+      <<<grid, kThreads, 0, stream>>>(input.data_ptr<Scalar>(),
+                                      weight.data_ptr<Scalar>(),
+                                      state.data_ptr<Scalar>(),
+                                      indices.data_ptr<int64_t>(),
+                                      accepted.data_ptr<int64_t>(),
+                                      state.size(0),
+                                      input.size(1),
+                                      input.size(2),
+                                      input.stride(0),
+                                      input.stride(1),
+                                      input.stride(2),
+                                      state.stride(0),
+                                      state.stride(1),
+                                      state.stride(2),
+                                      output.data_ptr<Scalar>());
 }
 
 }  // namespace
@@ -2852,22 +2882,16 @@ torch::Tensor causal_conv1d_spec_verify(
       static_cast<uint32_t>(input.size(0)));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   DISPATCH_HALF_TYPES(input.scalar_type(), "causal_conv1d_spec_verify", [&] {
-    causal_conv_spec_verify_kernel<scalar_t>
-        <<<grid, kThreads, 0, stream>>>(input.data_ptr<scalar_t>(),
-                                        w.data_ptr<scalar_t>(),
-                                        state.data_ptr<scalar_t>(),
-                                        indices.data_ptr<int64_t>(),
-                                        accepted.data_ptr<int64_t>(),
-                                        state.size(0),
-                                        input.size(1),
-                                        input.size(2),
-                                        input.stride(0),
-                                        input.stride(1),
-                                        input.stride(2),
-                                        state.stride(0),
-                                        state.stride(1),
-                                        state.stride(2),
-                                        output.data_ptr<scalar_t>());
+    if (input.size(2) == 4) {
+      launch_causal_conv_spec_verify<scalar_t, 4>(
+          input, w, state, indices, accepted, output, grid, stream);
+    } else if (input.size(2) == 8) {
+      launch_causal_conv_spec_verify<scalar_t, 8>(
+          input, w, state, indices, accepted, output, grid, stream);
+    } else {
+      launch_causal_conv_spec_verify<scalar_t, 0>(
+          input, w, state, indices, accepted, output, grid, stream);
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;

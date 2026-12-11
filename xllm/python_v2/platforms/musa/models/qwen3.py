@@ -249,11 +249,21 @@ class Qwen3DecoderLayer(nn.Module):
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
 
-        hidden = self._attn_block(hidden, positions, cos_sin_cache, cos, sin)
-
-        hidden, residual = self.post_attention_layernorm(hidden, residual)
+        hidden, residual = self._attn_block_with_norm(hidden, residual, positions, cos_sin_cache, cos, sin)
         hidden = self._mlp_block(hidden)
         return hidden, residual
+
+    def _attn_block_with_norm(
+        self,
+        hidden: torch.Tensor,
+        residual: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = self._attn_block(hidden, positions, cos_sin_cache, cos, sin)
+        return self.post_attention_layernorm(hidden, residual)
 
     def _attn_block(
         self,

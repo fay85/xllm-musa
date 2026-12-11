@@ -70,6 +70,30 @@ def tp_all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Te
     return all_gather(value, dim=dim, world_size=world_size)
 
 
+def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
+    """Exchange local score bits and IDs instead of the full vocabulary."""
+    if logits.ndim != 2 or logits.shape[1] == 0 or world_size < 1:
+        raise ValueError("TP argmax requires a nonempty local vocabulary matrix")
+    if world_size == 1:
+        return logits.argmax(-1)
+    if logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("TP argmax requires floating-point logits")
+    if logits.shape[1] > torch.iinfo(torch.int32).max:
+        raise ValueError("TP argmax local token IDs must fit in INT32")
+    from xllm.python_v2.platforms.musa.ops.tilelang.distributed_argmax import (
+        pack_candidates_kernel,
+        select_candidate_kernel,
+    )
+
+    values, indices = logits.max(-1)
+    packed = torch.empty((logits.shape[0], 2), device=logits.device, dtype=torch.int32)
+    pack_candidates_kernel(str(logits.dtype).removeprefix("torch."), logits.shape[1])(values, indices, packed)
+    candidates = tp_all_gather(packed, dim=0, world_size=world_size).view(world_size, logits.shape[0], 2)
+    tokens = logits.new_empty(logits.shape[0], dtype=torch.int64)
+    select_candidate_kernel(world_size, logits.shape[1])(candidates, tokens)
+    return tokens
+
+
 def tp_all_reduce(value: torch.Tensor) -> None:
     group = _group("tp", value.device)
     reducer = _TP_REDUCERS.get((_device_key(value.device), group))

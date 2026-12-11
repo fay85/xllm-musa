@@ -161,7 +161,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const std::vector<EmbeddingCache::DecodeState>& last_states,
       ForwardInput& extend_input,
       bool force_two_rows = false,
-      bool wait_for_compute_stream = true);
+      bool wait_for_compute_stream = true,
+      std::optional<SamplingParameters> prepared_sampling = std::nullopt);
 
   void prepare_draft_replay_inputs(
       const ForwardInput& base_input,

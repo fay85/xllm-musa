@@ -16,8 +16,19 @@
 
 from __future__ import annotations
 
+from functools import cache
+from importlib import import_module
+from types import ModuleType
+
 import torch
 import torch.nn as nn
+
+from xllm.python_v2.platforms.musa.ops.normalization import fused_add_rms_norm
+
+
+@cache
+def _musa_convolution_ops() -> ModuleType:
+    return import_module("xllm.python_v2.platforms.musa.ops.tilelang.block_grouped_conv")
 
 
 class BlockGroupedConv(nn.Module):
@@ -59,12 +70,39 @@ class BlockGroupedConv(nn.Module):
     def finish(self, hidden: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
         return self._convolve(hidden, coefficients, self.base_kernel[1])
 
+    def finish_with_norm(
+        self,
+        hidden: torch.Tensor,
+        coefficients: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if hidden.device.type == "musa":
+            result = _musa_convolution_ops().block_grouped_conv_norm(
+                hidden,
+                coefficients,
+                self.base_kernel[1],
+                residual,
+                weight,
+                group_size=self.group_size,
+                block_size=self.block_size,
+                eps=eps,
+            )
+            if result is not None:
+                return result
+        return fused_add_rms_norm(self.finish(hidden, coefficients), residual, weight, eps)
+
     def _convolve(self, hidden: torch.Tensor, delta: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
         num_tokens = hidden.size(0)
         if num_tokens == 0:
             return hidden.new_empty((0, self.num_groups * self.group_size))
         if num_tokens % self.block_size:
             raise ValueError("block convolution rows must contain complete blocks")
+        if hidden.device.type == "musa":
+            return _musa_convolution_ops().block_grouped_conv(
+                hidden, delta, base, group_size=self.group_size, block_size=self.block_size
+            )
         num_blocks = num_tokens // self.block_size
         blocks = hidden.view(num_blocks, self.block_size, self.num_groups, self.group_size)
         coefficients = base.view(1, self.taps, self.num_groups, self.group_size) + delta.unsqueeze(-1)

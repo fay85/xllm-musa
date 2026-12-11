@@ -175,6 +175,32 @@ __global__ void __launch_bounds__(256)
   barrier<Ranks, false>(signals, self, rank);
 }
 
+template <int32_t Ranks>
+__global__ void __launch_bounds__(256) gather_kernel(RankPartials partials,
+                                                     RankSignals signals,
+                                                     Signal* self,
+                                                     Packet* output,
+                                                     int32_t rank,
+                                                     int32_t packets,
+                                                     int32_t packed_hidden) {
+  for (int32_t index = blockIdx.x * blockDim.x + threadIdx.x; index < packets;
+       index += gridDim.x * blockDim.x) {
+    const int32_t row = index / packed_hidden;
+    const int32_t source =
+        (row / Ranks) * packed_hidden + index % packed_hidden;
+    output[index] =
+        reinterpret_cast<const Packet*>(partials.pointers[row % Ranks])[source];
+  }
+  // Publish input writeback before peers enter the next reduction.
+  __musa_barrier_slc();
+  __syncthreads_lm();
+  if (threadIdx.x == 0) {
+    __threadfence_system_noflush();
+  }
+  // All peer shard reads finish before the next reduction can reuse them.
+  barrier<Ranks, false>(signals, self, rank);
+}
+
 template <int32_t Ranks, bool Sharded, typename Output>
 __global__ void __launch_bounds__(1024, 1)
     all_reduce_norm_kernel(RankData data,
@@ -287,11 +313,12 @@ __global__ void __launch_bounds__(1024, 1)
 int64_t tp_norm_signal_size() { return sizeof(Signal); }
 
 torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
+                            const torch::Tensor& partial_pointers,
                             const torch::Tensor& signal_pointers,
                             const torch::Tensor& input,
                             int64_t rank,
                             int64_t world_size) {
-  CHECK_EQ(world_size, 2);
+  CHECK(world_size == 2 || world_size == 4);
   CHECK(rank >= 0 && rank < world_size);
   CHECK(input.device().type() == torch::kPrivateUse1);
   CHECK(input.dim() == 2 && input.is_contiguous());
@@ -300,11 +327,13 @@ torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
         input.size(1) % kPack == 0);
   CHECK(input.size(0) > 0 && input.size(0) <= INT32_MAX / input.size(1));
   CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
-  for (const torch::Tensor& pointers : {rank_data, signal_pointers}) {
+  for (const torch::Tensor& pointers :
+       {rank_data, partial_pointers, signal_pointers}) {
     CHECK(pointers.scalar_type() == torch::kInt64);
     CHECK(pointers.is_contiguous() && pointers.numel() == kMaxRanks);
   }
   CHECK(signal_pointers.device().type() == torch::kCPU);
+  CHECK(partial_pointers.device().type() == torch::kCPU);
   CHECK(rank_data.device() == input.device());
   RankSignals signals{};
   const int64_t* pointers = signal_pointers.data_ptr<int64_t>();
@@ -312,18 +341,58 @@ torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
     signals.pointers[peer] = reinterpret_cast<Signal*>(pointers[peer]);
   }
   const c10::cuda::CUDAGuard guard(input.device());
-  torch::Tensor output = torch::empty_like(input);
   const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   const int32_t packets = static_cast<int32_t>(input.numel() / kPack);
-  const int32_t blocks = std::min<int32_t>(kMaxBlocks, (packets + 255) / 256);
+  const bool two_stage = world_size == 4 && packets > kTp4NormBlocks * 256;
+  // Reduce-scatter finishes peer input reads before gather writes them back.
+  torch::Tensor output = two_stage ? input : torch::empty_like(input);
+  const int32_t block_limit = world_size == 2 ? kMaxBlocks : kTp4NormBlocks;
+  const int32_t blocks = std::min<int32_t>(block_limit, (packets + 255) / 256);
   const RankData* data = static_cast<const RankData*>(rank_data.data_ptr());
-  all_reduce_kernel<2>
-      <<<blocks, 256, 0, stream>>>(data,
-                                   signals,
-                                   signals.pointers[rank],
-                                   static_cast<Packet*>(output.data_ptr()),
-                                   static_cast<int32_t>(rank),
-                                   packets);
+  if (world_size == 2) {
+    all_reduce_kernel<2>
+        <<<blocks, 256, 0, stream>>>(data,
+                                     signals,
+                                     signals.pointers[rank],
+                                     static_cast<Packet*>(output.data_ptr()),
+                                     static_cast<int32_t>(rank),
+                                     packets);
+  } else if (!two_stage) {
+    all_reduce_kernel<4>
+        <<<blocks, 256, 0, stream>>>(data,
+                                     signals,
+                                     signals.pointers[rank],
+                                     static_cast<Packet*>(output.data_ptr()),
+                                     static_cast<int32_t>(rank),
+                                     packets);
+  } else {
+    RankPartials partials{};
+    const int64_t* shard_pointers = partial_pointers.data_ptr<int64_t>();
+    for (int32_t peer = 0; peer < world_size; ++peer) {
+      CHECK(shard_pointers[peer] != 0 && shard_pointers[peer] % 16 == 0);
+      partials.pointers[peer] =
+          reinterpret_cast<__mt_bfloat16*>(shard_pointers[peer]);
+    }
+    const int32_t rows = static_cast<int32_t>(input.size(0));
+    const int32_t packed_hidden = static_cast<int32_t>(input.size(1) / kPack);
+    reduce_scatter_kernel<4>
+        <<<blocks, 256, 0, stream>>>(RankData{},
+                                     data,
+                                     partials,
+                                     signals,
+                                     signals.pointers[rank],
+                                     static_cast<int32_t>(rank),
+                                     rows,
+                                     packed_hidden);
+    gather_kernel<4>
+        <<<blocks, 256, 0, stream>>>(partials,
+                                     signals,
+                                     signals.pointers[rank],
+                                     static_cast<Packet*>(output.data_ptr()),
+                                     static_cast<int32_t>(rank),
+                                     packets,
+                                     packed_hidden);
+  }
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return output;
 }

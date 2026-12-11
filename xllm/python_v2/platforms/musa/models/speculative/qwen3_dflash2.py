@@ -141,17 +141,20 @@ class DFlash2DecoderLayer(Qwen3DecoderLayer):
         self.attention_conv = make_conv()
         self.mlp_conv = make_conv()
 
-    def _attn_block(
+    def _attn_block_with_norm(
         self,
         hidden: torch.Tensor,
+        residual: torch.Tensor,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden, coefficients = self.attention_conv.prepare(hidden)
         hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin)
-        return self.attention_conv.finish(hidden, coefficients)
+        return self.attention_conv.finish_with_norm(
+            hidden, coefficients, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+        )
 
     def _mlp_block(self, hidden: torch.Tensor) -> torch.Tensor:
         hidden, coefficients = self.mlp_conv.prepare(hidden)

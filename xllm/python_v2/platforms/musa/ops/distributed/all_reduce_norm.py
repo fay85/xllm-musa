@@ -36,6 +36,7 @@ from .communication import register_tp_reducer, tp_group
 
 # Must match kMaxRanks in xllm/core/kernels/musa/all_reduce_norm.cu.
 _MAX_TP_RANKS = 8
+_MAX_TP4_GRAPH_REDUCE_BYTES = 8 * 1024 * 1024
 _communicators: dict[tuple[str, dist.ProcessGroup], MusaAllReduceNorm] = {}
 
 
@@ -209,20 +210,26 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
 
     def _reduce_inplace(self, x: torch.Tensor) -> bool:
         registration = _graph_input_registration.get()
-        if registration is None or self.world_size != 2 or not self.can_fuse(x):
+        if (
+            registration is None
+            or not self.can_fuse(x)
+            or (self.world_size == 4 and x.numel() * x.element_size() > _MAX_TP4_GRAPH_REDUCE_BYTES)
+        ):
             return False
         rank_data = registration.record(self, x)
         if not registration._capturing:
             return False
         output = torch.ops.xllm_ops.tp_all_reduce(
             rank_data,
+            self._partials,
             self._signals,
             x,
             self.rank,
             self.world_size,
         )
         # Peer reads finish before any rank overwrites its original input.
-        x.copy_(output)
+        if output.data_ptr() != x.data_ptr():
+            x.copy_(output)
         return True
 
     def forward(

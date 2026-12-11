@@ -66,6 +66,10 @@ limitations under the License.
 #include "runtime/llm_worker_impl.h"
 #include "runtime/speculative_worker_impl.h"
 #include "runtime/speculative_worker_utils.h"
+#if defined(USE_MUSA)
+#include "core/framework/model/model_sampling_input.h"
+#include "core/runtime/musa_mtp_draft.h"
+#endif
 #include "util/pretty_print.h"
 #include "util/slice.h"
 #include "util/timer.h"
@@ -451,6 +455,7 @@ runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
       .backend(/*value=*/"llm")
       .is_draft_engine(/*value=*/true)
       .num_speculative_tokens(/*value=*/0)
+      .num_draft_steps(std::max(1, options.num_speculative_tokens()))
       .enable_graph_aux_hidden_states(/*value=*/true);
   return draft_options;
 }
@@ -1171,6 +1176,21 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   }
 
   ForwardInput metadata_template = input;
+  bool use_recursive_draft = false;
+  std::optional<SamplingParameters> draft_sampling;
+#if defined(USE_MUSA)
+  draft_sampling.emplace(input.sampling_params);
+  {
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    prepare_draft_sampling(*draft_sampling);
+  }
+  use_recursive_draft = musa::supports_recursive_mtp(
+      draft_impl_->context_,
+      parallel_args_,
+      input,
+      *draft_sampling,
+      draft_impl_->get_causal_lm()->d2t().defined());
+#endif
   // A prelaunched draft already owns its first-step inputs.
   if (!use_prelaunched_first_draft && use_device_target_context) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
@@ -1186,7 +1206,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     prepare_draft_extend_inputs(metadata_template,
                                 template_states,
                                 current_draft_input,
-                                /*force_two_rows=*/true);
+                                /*force_two_rows=*/true,
+                                /*wait_for_compute_stream=*/true,
+                                std::move(draft_sampling));
     wait_metadata_ready_event(current_draft_input, *compute_stream_);
     clear_ready_events(current_draft_input);
 
@@ -1221,7 +1243,18 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     }
     update_decode_step_input(input, last_states);
     metadata_template = input;
-    prepare_draft_extend_inputs(input, last_states, current_draft_input);
+    prepare_draft_extend_inputs(input,
+                                last_states,
+                                current_draft_input,
+                                /*force_two_rows=*/use_recursive_draft,
+                                /*wait_for_compute_stream=*/true,
+                                std::move(draft_sampling));
+  }
+  if (use_recursive_draft) {
+    ModelSamplingInput sampling;
+    sampling.parameters = current_draft_input.sampling_params;
+    sampling.num_draft_steps = num_speculative_tokens;
+    current_draft_input.input_params.sampling = std::move(sampling);
   }
   const bool use_continuous_dsa_drafts =
       (use_device_target_context || use_prelaunched_first_draft) &&
@@ -1314,6 +1347,27 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
                                                  *compute_stream_,
                                                  *compute_stream_,
                                                  draft_prepared[draft_idx]);
+    }
+
+    if (use_recursive_draft) {
+      CHECK_EQ(draft_idx, 0);
+      CHECK(draft_output_opt.has_value() &&
+            draft_output_opt->draft_token_ids.defined())
+          << "recursive MTP must return a complete draft proposal";
+      const torch::Tensor& tokens = draft_output_opt->draft_token_ids;
+      CHECK_EQ(tokens.dim(), 2);
+      CHECK_EQ(tokens.size(0), input.input_params.meta.num_sequences);
+      CHECK_EQ(tokens.size(1), num_speculative_tokens);
+      CHECK(!draft_output_opt->draft_logits.defined());
+      prepare_validate_inputs(metadata_template, validate_input);
+      for (int32_t step = 0; step < num_speculative_tokens; ++step) {
+        ForwardOutput output;
+        output.sample_output.next_tokens = tokens.select(1, step);
+        draft_outputs.emplace_back(std::move(output));
+      }
+      append_request_failures(draft_outputs.front(), *draft_output_opt);
+      transfer_retained_inputs(draft_outputs.front(), *draft_output_opt);
+      break;
     }
 
     if ((use_device_target_context || use_prelaunched_first_draft) &&
@@ -2771,7 +2825,8 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
     const std::vector<EmbeddingCache::DecodeState>& last_states,
     ForwardInput& extend_input,
     bool force_two_rows,
-    bool wait_for_compute_stream) {
+    bool wait_for_compute_stream,
+    std::optional<SamplingParameters> prepared_sampling) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   // Regular draft preparation may consume tensors produced by the previous
   // compute. The placeholder-only first-draft prelaunch has no such dependency.
@@ -2779,7 +2834,11 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
     prepare_stream_->wait_stream(*compute_stream_);
   }
   extend_input = base_input;
-  prepare_draft_sampling(extend_input.sampling_params);
+  if (prepared_sampling.has_value()) {
+    extend_input.sampling_params = std::move(*prepared_sampling);
+  } else {
+    prepare_draft_sampling(extend_input.sampling_params);
+  }
   clear_ready_events(extend_input);
   extend_input.device_tensors_ready = false;
   if (requires_full_target_replay()) {
@@ -2876,6 +2935,12 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
         // Redirect to padding block 0 to avoid overwriting correct KV cache.
         buf.out_new_cache_slots.back() = 0;
       }
+#if defined(USE_MUSA)
+      if (force_two_rows) {
+        buf.out_new_cache_slots.back() = musa::mtp_repair_cache_slot(
+            buf.out_new_cache_slots.back(), state.all_draft_accepted);
+      }
+#endif
     }
 
     selected_row_idx.emplace_back(

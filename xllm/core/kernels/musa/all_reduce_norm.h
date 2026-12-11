@@ -24,6 +24,7 @@ limitations under the License.
 namespace xllm::kernel::musa {
 int64_t tp_norm_signal_size();
 torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
+                            const torch::Tensor& partial_pointers,
                             const torch::Tensor& signal_pointers,
                             const torch::Tensor& input,
                             int64_t rank,

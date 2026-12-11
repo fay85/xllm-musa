@@ -126,6 +126,7 @@ void register_xllm_runtime_module(py::module_& m) {
       m, "ModelSamplingInput")
       .def(py::init<const ModelSamplingInput&>())
       .def_readwrite("parameters", &ModelSamplingInput::parameters)
+      .def_readonly("num_draft_steps", &ModelSamplingInput::num_draft_steps)
       .def_readonly("return_confidence", &ModelSamplingInput::return_confidence)
       .def_readonly("gumbel_noise", &ModelSamplingInput::gumbel_noise)
       .def_readonly(/*name=*/"return_draft_logits",

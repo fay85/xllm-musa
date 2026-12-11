@@ -194,8 +194,9 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def("gdn_gate_projection(Tensor input, Tensor weight) -> Tensor");
   m.def("tp_norm_signal_size() -> int");
   m.def(
-      "tp_all_reduce(Tensor rank_data, Tensor signal_pointers, Tensor input, "
-      "int rank, int world_size) -> Tensor");
+      "tp_all_reduce(Tensor rank_data, Tensor partial_pointers, Tensor "
+      "signal_pointers, Tensor(a!) input, "
+      "int rank, int world_size) -> Tensor(a)");
   m.def(
       "tp_norm_staging_view(Tensor rank_data, int rank, int rows, "
       "int hidden, Device device) -> Tensor");

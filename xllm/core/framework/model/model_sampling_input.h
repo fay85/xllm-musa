@@ -15,12 +15,15 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+
 #include "core/framework/sampling/sampling_params.h"
 
 namespace xllm {
 
 struct ModelSamplingInput {
   SamplingParameters parameters;
+  int32_t num_draft_steps = 1;
   bool return_draft_logits = false;
   bool return_confidence = false;
   torch::Tensor gumbel_noise;
