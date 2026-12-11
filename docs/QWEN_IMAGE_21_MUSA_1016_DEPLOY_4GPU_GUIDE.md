@@ -12,11 +12,13 @@
 | 产物 | 大小 / 标识 | 存放路径 / 获取方式 | 是否运行时必需 |
 |---|---|---|---|
 | **① 部署镜像** | `17.9 GB`（Image ID `f4fe17414db8`） | `registry.mthreads.com/presale/devtech/xllm-base:musa-1016-deploy` | **必需** |
-| **② 原生 `xllm` 单文件二进制** | `333 MB`<br>SHA-256: `3fd1498009293473b9faf6f5a9e514f32857ff53a6d54be93babd34d2f658918` | - **内网 HTTP 直下（推荐，任意内网机可用）**：<br>`http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/xllm_1016_native`<br>- **sj5–sj12 共享 NFS**：<br>`/data/nfs_shared/jiaming.wang/qwen_image21_1016_deploy/xllm_1016_native`<br>- **dev3 (`10.20.36.91`) 本地**：<br>`/data/ag_dev3_28c_opt/build1016/xllm_1016_native` | **必需**（挂载到容器 `/opt/xllm/bin/xllm`） |
-| **③ 模型权重目录 (`Qwen-Image-2.1` BF16)** | `31 GB`（含 `transformer / text_encoder / vae / processor / scheduler`） | - **sj5–sj12 共享 NFS**：`/data/nfs_shared/models/Qwen-Image-2.1`<br>- **dev3 (`10.20.36.91`) 本地**：`/data/ag_dev3_28c_opt/qwen_image21/models/Qwen-Image-2.1`<br>- **公网官方源**：ModelScope `Qwen/Qwen-Image-2.1` / HuggingFace `Qwen/Qwen-Image-2.1` | **必需**（挂载到容器 `/mnt/models/Qwen-Image-2.1`） |
-| **④ 4 卡启停脚本（可选，方便运维）** | `~2.5 KB` | - **内网 HTTP**：`http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/qwen21_4gpu_ctl.sh`<br>- **sj5–sj12 NFS**：`/data/nfs_shared/jiaming.wang/qwen_image21_1016_deploy/qwen21_4gpu_ctl.sh` | 可选（下文亦附完整脚本） |
-| **⑤ `mate 0.2.8` 纯头文件（仅重编源码时用）** | `5.4 MB`（`data/mutlass/include` + `data/include`） | `dev3:/data/ag_dev3_28c_opt/build1016/mate028_hdrs` | **运行时不需要**（已静态编入 `xllm_1016_native`） |
+| **② 原生 `xllm` 单文件二进制** | `333 MB`<br>SHA-256: `3fd1498009293473b9faf6f5a9e514f32857ff53a6d54be93babd34d2f658918` | - **dev3 共享盘（`10.20.120.3:/data/training`，推荐）**：<br>`/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy/xllm_1016_native`<br>- **dev3 (`10.20.36.91`) 本地**：<br>`/data/ag_dev3_28c_opt/build1016/xllm_1016_native`<br>- **内网 HTTP 直下（任意内网机可用）**：<br>`http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/xllm_1016_native` | **必需**（挂载到容器 `/opt/xllm/bin/xllm`） |
+| **③ 模型权重目录 (`Qwen-Image-2.1` BF16)** | `31 GB`（含 `transformer / text_encoder / vae / processor / scheduler`） | - **dev3 共享盘（`10.20.120.3:/data/training`，推荐）**：<br>`/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy/Qwen-Image-2.1`<br>- **dev3 (`10.20.36.91`) 本地**：<br>`/data/ag_dev3_28c_opt/qwen_image21/models/Qwen-Image-2.1`<br>- **公网官方源**：ModelScope `Qwen/Qwen-Image-2.1` / HuggingFace `Qwen/Qwen-Image-2.1` | **必需**（挂载到容器 `/mnt/models/Qwen-Image-2.1`） |
+| **④ 4 卡启停脚本（可选，方便运维）** | `2.6 KB`<br>SHA-256: `648741cd469568597f85a3a57bdbd6fb1bd2c820c33425557df9185930a3d375` | - **dev3 共享盘**：`/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy/qwen21_4gpu_ctl.sh`<br>- **内网 HTTP**：`http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/qwen21_4gpu_ctl.sh` | 可选（下文亦附完整脚本） |
+| **⑤ `mate 0.2.8` 纯头文件（仅重编源码时用）** | `5.4 MB`（`data/mutlass/include` + `data/include`） | - **dev3 共享盘**：`/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy/mate028_hdrs`<br>- **dev3 本地**：`/data/ag_dev3_28c_opt/build1016/mate028_hdrs` | **运行时不需要**（已静态编入 `xllm_1016_native`） |
 | **⑥ 源码分支（仅重编时用）** | GitHub 分支 | `https://github.com/fay85/xllm-musa/tree/perf/qwen-image21-musa-wave8-bf16` | **运行时不需要** |
+
+> **说明**：`dev3` 上的 `/mnt/nfs_shared`（`10.20.34.24:/data/nfs_shared`）当前剩余空间为 `0`（100% 满），因此统一将全部部署产物存放在同机挂载的共享盘 **`/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy/`**（`10.20.120.3:/data/training`，余量 `7.6 TB`），并同步保留 `10.20.34.28:8888` HTTP 下载入口。
 
 > **为什么不能复用 `musa-4310-dev-1208` 编出的 `xllm`？**  
 > `1208` 基于 `torch_musa 2.9.0`（7 参 Flash SDPA + `RegisteredMemPool`），而 `musa-1016-deploy` 内置 `torch_musa 2.9.1`（8 参 Flash SDPA + `MemPool` + 新 `MUSAAllocator` 虚函数签名）。上述 `xllm_1016_native` 是在 `musa-1016-deploy` 内原生编译链接的，已验证在纯净容器内 `ldd` **0 缺失依赖**。
@@ -33,40 +35,42 @@
 
 ## 3. 4 卡一步步部署步骤
 
-### Step 1：拉取镜像并准备二进制与权重（宿主机执行）
+### Step 1：拉取镜像并准备产物路径（宿主机执行）
 
 ```bash
 # 1. 拉取基础镜像
 docker pull registry.mthreads.com/presale/devtech/xllm-base:musa-1016-deploy
 
-# 2. 准备部署目录并下载原生单文件二进制 + 校验 SHA-256
+# 2. 若宿主机已挂载共享盘 /mnt/his_test（10.20.120.3:/data/training），直接校验并复用：
+export DEPLOY_DIR=/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy
+(cd "$DEPLOY_DIR" && sha256sum -c SHA256SUMS)
 mkdir -p /opt/qwen21_deploy/logs
-curl -fL http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/xllm_1016_native \
-  -o /opt/qwen21_deploy/xllm_1016_native
-curl -fL http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/qwen21_4gpu_ctl.sh \
-  -o /opt/qwen21_deploy/qwen21_4gpu_ctl.sh
-chmod +x /opt/qwen21_deploy/xllm_1016_native /opt/qwen21_deploy/qwen21_4gpu_ctl.sh
-
-# 校验完整性（应输出 OK）
-echo "3fd1498009293473b9faf6f5a9e514f32857ff53a6d54be93babd34d2f658918  /opt/qwen21_deploy/xllm_1016_native" | sha256sum -c -
 ```
-> 若机器位于 `sj5–sj12` 集群，可直接跳过 `curl`，将下文挂载路径直接指向 `/data/nfs_shared/jiaming.wang/qwen_image21_1016_deploy/xllm_1016_native` 与 `/data/nfs_shared/models/Qwen-Image-2.1`。
+
+> **若宿主机未挂载 `/mnt/his_test`**，可通过内网 HTTP 下载二进制与启停脚本（模型目录替换为本地权重路径即可）：
+> ```bash
+> mkdir -p /opt/qwen21_deploy/logs
+> curl -fL http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/xllm_1016_native \
+>   -o /opt/qwen21_deploy/xllm_1016_native
+> curl -fL http://10.20.34.28:8888/qwen-image-2.1/deploy_1016/qwen21_4gpu_ctl.sh \
+>   -o /opt/qwen21_deploy/qwen21_4gpu_ctl.sh
+> chmod +x /opt/qwen21_deploy/xllm_1016_native /opt/qwen21_deploy/qwen21_4gpu_ctl.sh
+> echo "3fd1498009293473b9faf6f5a9e514f32857ff53a6d54be93babd34d2f658918  /opt/qwen21_deploy/xllm_1016_native" | sha256sum -c -
+> ```
 
 ### Step 2：启动纯净 `musa-1016-deploy` 容器（宿主机执行）
 
-将宿主机模型路径 `MODEL_DIR` 替换为你的实际目录（如 `/data/nfs_shared/models/Qwen-Image-2.1` 或 `/data/ag_dev3_28c_opt/qwen_image21/models/Qwen-Image-2.1`）：
-
 ```bash
-export MODEL_DIR=/data/nfs_shared/models/Qwen-Image-2.1
+export DEPLOY_DIR=/mnt/his_test/jiaming.wang/qwen_image21_1016_deploy
 
 docker run -d --name qwen21_1016_4gpu \
   --runtime=mthreads --privileged --ipc=host --shm-size=64g \
   -e MTHREADS_VISIBLE_DEVICES=all \
   -e MTHREADS_DRIVER_CAPABILITIES=all \
   -p 29100:29100 \
-  -v /opt/qwen21_deploy/xllm_1016_native:/opt/xllm/bin/xllm:ro \
-  -v /opt/qwen21_deploy/qwen21_4gpu_ctl.sh:/usr/local/bin/qwen21_4gpu_ctl.sh:ro \
-  -v "${MODEL_DIR}":/mnt/models/Qwen-Image-2.1:ro \
+  -v "${DEPLOY_DIR}/xllm_1016_native":/opt/xllm/bin/xllm:ro \
+  -v "${DEPLOY_DIR}/qwen21_4gpu_ctl.sh":/usr/local/bin/qwen21_4gpu_ctl.sh:ro \
+  -v "${DEPLOY_DIR}/Qwen-Image-2.1":/mnt/models/Qwen-Image-2.1:ro \
   -v /opt/qwen21_deploy/logs:/var/log/qwen21 \
   registry.mthreads.com/presale/devtech/xllm-base:musa-1016-deploy \
   sleep infinity
