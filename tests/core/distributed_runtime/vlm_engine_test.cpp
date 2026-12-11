@@ -77,6 +77,35 @@ TEST(EngineUtilsTest, UsesPerTypeMinimumAndChecksActualAllocation) {
       workers, {{BlockType::KV, 12}, {BlockType::LINEAR, 4}}, &host_by_rank));
 }
 
+TEST(EngineUtilsTest, ForwardsOnlyDesignatedStoreKeyPrefixes) {
+  const CacheBlockCounts capacity{{BlockType::KV, 8}};
+  CacheAllocation other{true, capacity, capacity};
+  other.store_key_prefixes.kv.emplace_back("other-key");
+  CacheAllocation designated{true, capacity, {{BlockType::KV, 16}}};
+  designated.store_key_prefixes.kv.emplace_back("key");
+  designated.store_key_prefixes.linear.emplace_back("state");
+  std::vector<std::shared_ptr<WorkerClient>> workers = {
+      std::make_shared<CacheCapacityWorker>(capacity, other),
+      std::make_shared<CacheCapacityWorker>(capacity, designated)};
+  const std::vector<uint32_t> owners{1, 0};
+  std::vector<CacheBlockCounts> host;
+  StoreProbeKeyGroups prefixes;
+  ASSERT_TRUE(
+      allocate_worker_cache(workers, capacity, &host, owners, &prefixes));
+  EXPECT_EQ(prefixes.kv, designated.store_key_prefixes.kv);
+  EXPECT_EQ(prefixes.linear, designated.store_key_prefixes.linear);
+  EXPECT_EQ(prefixes.swa, designated.store_key_prefixes.swa);
+  EXPECT_EQ(host, (std::vector<CacheBlockCounts>{other.host, designated.host}));
+
+  // No report from the designated owner: do not substitute another rank or
+  // keep a stale report. Host/HBM allocation still succeeds.
+  designated.store_key_prefixes = {};
+  workers[1] = std::make_shared<CacheCapacityWorker>(capacity, designated);
+  ASSERT_TRUE(
+      allocate_worker_cache(workers, capacity, &host, owners, &prefixes));
+  EXPECT_TRUE(store_probe_key_groups_empty(prefixes));
+}
+
 TEST(EngineUtilsTest, RejectsDifferentReportedHostCapacitiesOnOneMachine) {
   BlockManagerPool::Options options;
   options.num_blocks(16).kv_block_size(128).enable_prefix_cache(true);

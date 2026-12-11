@@ -240,6 +240,9 @@ bool same_provider_identity(proto::ProviderId provider_id,
          incarnation_id == expected.incarnation_id();
 }
 
+void store_probe_manifest_to_provider(const StoreProbeManifest& manifest,
+                                      proto::KVDescriptor* descriptor);
+
 }  // namespace
 
 proto::ProviderEngineKey make_provider_engine_key(
@@ -560,7 +563,12 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
         proto::PROVIDER_CAPABILITY_STRUCTURED_ADMISSION);
   }
 
-  return finalize_provider_descriptor(std::move(descriptor), error);
+  // Store keys are a routing hint, not part of the execution profile.
+  auto result = finalize_provider_descriptor(std::move(descriptor), error);
+  if (result && store_probe_manifest_has_report(config.store_probe)) {
+    store_probe_manifest_to_provider(config.store_probe, result->mutable_kv());
+  }
+  return result;
 }
 
 EngineStateBuilder::EngineStateBuilder(proto::ProviderDescriptor descriptor)
@@ -911,6 +919,59 @@ std::optional<std::vector<std::string>> native_api_features(
   return api_features;
 }
 
+void copy_store_probe_bytes(
+    const std::vector<std::string>& values,
+    google::protobuf::RepeatedPtrField<std::string>* target) {
+  target->Clear();
+  target->Reserve(static_cast<int32_t>(values.size()));
+  for (const std::string& value : values) {
+    *target->Add() = value;
+  }
+}
+
+void copy_store_probe_key_groups(const StoreProbeKeyGroups& keys,
+                                 proto::StoreProbeKeyGroups* target) {
+  copy_store_probe_bytes(keys.kv, target->mutable_kv());
+  copy_store_probe_bytes(keys.linear, target->mutable_linear());
+  copy_store_probe_bytes(keys.swa, target->mutable_swa());
+}
+
+void store_probe_manifest_to_provider(const StoreProbeManifest& manifest,
+                                      proto::KVDescriptor* descriptor) {
+  proto::StoreProbeManifest* target = descriptor->mutable_store_probe();
+  copy_store_probe_bytes(manifest.required_key_prefixes,
+                         target->mutable_required_key_prefixes());
+  if (manifest.physical_block_size > 0) {
+    target->set_physical_block_size(manifest.physical_block_size);
+  }
+  if (has_grouped_store_probe_keys(manifest)) {
+    copy_store_probe_key_groups(manifest.grouped_keys,
+                                target->mutable_grouped_keys());
+  }
+  if (manifest.linear_checkpoint_alignment > 0) {
+    target->set_linear_checkpoint_alignment(
+        manifest.linear_checkpoint_alignment);
+  }
+  if (manifest.swa_block_size > 0) {
+    target->set_swa_block_size(manifest.swa_block_size);
+  }
+  if (manifest.swa_window_blocks > 0) {
+    target->set_swa_window_blocks(manifest.swa_window_blocks);
+  }
+}
+
+StoreProbeManifest collect_store_probe_manifest(
+    proto::EngineRole role,
+    const Engine& engine,
+    const BlockManagerPool& block_manager_pool) {
+  // Store restore hints are published only by roles that admit requests. Keep
+  // the observed keys and reporting DP geometry behind one registration seam.
+  if (role == proto::ENGINE_ROLE_DECODE) {
+    return {};
+  }
+  return block_manager_pool.store_probe_manifest(engine.store_key_prefixes());
+}
+
 }  // namespace
 
 std::optional<ProviderDescriptorConfig>
@@ -1015,6 +1076,8 @@ collect_native_provider_descriptor_config(
   config.kv_cache_dtype = kv_cache.kv_cache_dtype();
   config.block_size = static_cast<uint32_t>(block_manager_pool.block_size());
   config.hash_seed = kv_cache.xxh3_128bits_seed();
+  config.store_probe =
+      collect_store_probe_manifest(*role, engine, block_manager_pool);
   config.cache_groups = cache_groups(block_manager_pool);
   config.head_shard_mapping_contract =
       head_shard_mapping_contract(model_args,

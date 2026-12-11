@@ -32,6 +32,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
+#include "provider.pb.h"
 #include "tests/core/common/scoped_environment_variable.h"
 #include "tests/core/framework/kv_cache_transfer/kv_cache_store_test_utils.h"
 
@@ -332,6 +333,17 @@ TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
 
   ASSERT_EQ(target_only_keys.size(), 1U);
   ASSERT_EQ(speculative_keys.size(), 2U);
+  const auto groups = speculative_store.store_key_prefixes();
+  std::vector<std::string> prefixes = groups.kv;
+  ASSERT_EQ(prefixes.size(), speculative_keys.size());
+  for (auto& prefix : prefixes) {
+    prefix.append(reinterpret_cast<const char*>(block_info.front().hash_key),
+                  XXH3_128BITS_HASH_VALUE_LEN);
+  }
+  auto expected_keys = speculative_keys;
+  std::sort(expected_keys.begin(), expected_keys.end());
+  EXPECT_EQ(prefixes, expected_keys);
+
   EXPECT_EQ(target_only_keys.front(),
             key_for_component(speculative_keys, "main"));
   EXPECT_NE(
@@ -659,6 +671,20 @@ TEST(KVCacheStoreTest, DeduplicatesPhysicalKeysAndRespectsBlockTypeEntries) {
       {canonical_store_group(linear_cache, BlockType::LINEAR)}});
   initialize_store(&store, make_store_config(), std::move(index));
 
+  const auto report = store.store_key_prefixes();
+  for (const BlockType type : {BlockType::KV, BlockType::LINEAR}) {
+    const auto item = make_block_info(11, type);
+    const auto& group = type == BlockType::KV ? report.kv : report.linear;
+    std::vector<std::string> actual;
+    for (const auto& prefix : group) {
+      actual.emplace_back(prefix).append(
+          reinterpret_cast<const char*>(item.hash_key),
+          XXH3_128BITS_HASH_VALUE_LEN);
+    }
+    auto expected = observe_keys(store, {item});
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(actual, expected);
+  }
   const std::vector<BlockTransferInfo> duplicate_kv = {
       make_block_info(11, BlockType::KV, /*destination_block_id=*/0),
       make_block_info(11, BlockType::KV, /*destination_block_id=*/1)};

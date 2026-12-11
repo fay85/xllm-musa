@@ -50,6 +50,8 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
     return should_probe_prefix_cache(sequence);
   }
   bool supports_host_cache_restore() const override { return true; }
+  StoreProbeManifest store_probe_manifest(
+      const StoreProbeKeyGroups& keys) const override;
   bool has_pending_async_block_release() const override;
 
   void deallocate(Sequence* sequence) override;

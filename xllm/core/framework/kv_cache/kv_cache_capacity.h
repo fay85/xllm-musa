@@ -19,8 +19,11 @@ limitations under the License.
 
 #include <cstdint>
 #include <map>
+#include <string>
+#include <vector>
 
 #include "common/macros.h"
+#include "common/store_probe_types.h"
 #include "framework/block/block.h"
 #include "framework/kv_cache/cache_layout_types.h"
 
@@ -36,6 +39,7 @@ struct CacheAllocation final {
   bool ok = false;
   CacheBlockCounts hbm;
   CacheBlockCounts host;
+  StoreProbeKeyGroups store_key_prefixes;  // Only set by a Store owner.
 };
 
 class KVCacheCapacity final {

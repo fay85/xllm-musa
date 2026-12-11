@@ -758,9 +758,7 @@ size_t PrefetchSession::compute_target_tokens(
     const Sequence& sequence) {
   const size_t align_tokens =
       prefetch_align_size(host_manager.leaf_entries(), options);
-  const size_t max_prefix_tokens =
-      sequence.tokens().empty() ? 0 : sequence.tokens().size() - 1;
-  return (max_prefix_tokens / align_tokens) * align_tokens;
+  return store_prefetch_target_tokens(sequence.tokens().size(), align_tokens);
 }
 
 void PrefetchSession::start(Engine* engine,

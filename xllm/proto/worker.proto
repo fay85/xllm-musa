@@ -21,6 +21,7 @@ option cc_enable_arenas = true;
 option cc_generic_services = true;
 
 import "common.proto";
+import "provider.proto";
 import "encoder.proto";
 import "embedding_transfer.proto";
 import "tensor.proto";
@@ -64,6 +65,10 @@ message AllocateKVCacheResponse {
   bool ok = 1;
   CacheBlockCounts hbm = 2;
   CacheBlockCounts host = 3;
+  repeated bytes store_key_prefixes = 4;  // Flat KV only, including older workers.
+  StoreProbeKeyGroups grouped_store_keys = 7;  // Mutually exclusive with field 4.
+  reserved 5, 6;
+  reserved "store_master_address", "store_cluster_id";
 }
 
 message SpeculativeValidateTimePredictor {

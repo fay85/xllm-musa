@@ -19,6 +19,7 @@ cc_library(
     options.h
     public_error.h
     rate_limiter.h
+    store_probe_types.h
     types.h
     device_monitor.h
     version_singleton.h

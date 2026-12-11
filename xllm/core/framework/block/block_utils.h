@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -22,6 +23,15 @@ namespace xllm {
 
 int64_t get_swa_blocks_per_seq(int64_t window_size, int64_t block_size);
 
-size_t swa_tail_blocks(size_t available_blocks, size_t blocks_per_window);
+inline size_t swa_tail_blocks(size_t available_blocks,
+                              size_t blocks_per_window) {
+  return std::min(available_blocks, blocks_per_window);
+}
+
+// Both prefetch and metadata-only routing must leave one token for forward
+// and must never request a partial logical KV allocation unit.
+inline size_t store_prefetch_target_tokens(size_t input_tokens, size_t unit) {
+  return input_tokens == 0 ? 0 : (input_tokens - 1) / unit * unit;
+}
 
 }  // namespace xllm

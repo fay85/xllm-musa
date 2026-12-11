@@ -378,6 +378,28 @@ message TopologyDescriptor {
   string super_node_id = 8;
 }
 
+// Each list contains all target/draft objects needed at one boundary of the
+// corresponding resource. Prefixes are opaque binary bytes from the Store.
+message StoreProbeKeyGroups {
+  repeated bytes kv = 1;
+  repeated bytes linear = 2;
+  repeated bytes swa = 3;
+}
+
+// Flat reports retain fields 2/4. Hybrid reports leave 2 EMPTY so older
+// readers cannot credit a KV-only hit. KVDescriptor supplies the hash version,
+// seed and logical alignment (block_size); physical_block_size is the KV grid.
+message StoreProbeManifest {
+  reserved 1, 3;
+  reserved "schema_version", "digest";
+  repeated bytes required_key_prefixes = 2;
+  uint32 physical_block_size = 4;
+  StoreProbeKeyGroups grouped_keys = 5;  // KV + exactly one auxiliary group.
+  uint32 linear_checkpoint_alignment = 6;  // Tokens; hash at the end of the KV chain.
+  uint32 swa_block_size = 7;  // Tokens; independent hash chain.
+  uint32 swa_window_blocks = 8;  // Trailing SWA pages needed at a candidate boundary.
+}
+
 message KVDescriptor {
   string kv_layout_digest = 1;
   string cache_dtype = 2;
@@ -395,6 +417,9 @@ message KVDescriptor {
   // negotiated by the P/D link. Local hashing MUST continue using fields 3/10.
   // Absent on older Engines: peers then require the legacy exact KV contract.
   string transfer_compatibility_digest = 14;
+  reserved 15;
+  reserved "mooncake_store";
+  StoreProbeManifest store_probe = 16;
 }
 
 message SchedulerDescriptor {

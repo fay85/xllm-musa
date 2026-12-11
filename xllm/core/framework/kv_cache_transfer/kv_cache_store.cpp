@@ -240,6 +240,38 @@ std::string KVCacheStore::build_schema_hash(
                      sizeof(schema_hash.data));
 }
 
+StoreProbeKeyGroups KVCacheStore::store_key_prefixes() const {
+  StoreProbeKeyGroups keys;
+  if (!is_initialized_ || !store_index_.contains(BlockType::KV)) {
+    return keys;
+  }
+  size_t count = 0;
+  for (const auto& [type, entries] : store_index_) {
+    std::vector<std::string>* group = nullptr;
+    switch (type) {
+      case BlockType::KV:
+        group = &keys.kv;
+        break;
+      case BlockType::LINEAR:
+        group = &keys.linear;
+        break;
+      case BlockType::SWA:
+        group = &keys.swa;
+        break;
+      default:
+        return {};
+    }
+    for (const StoreEntry& entry : entries) {
+      if (++count > 64 || entry.key_prefix.size() > 1024) {
+        return {};
+      }
+      group->emplace_back(entry.key_prefix);
+    }
+    std::sort(group->begin(), group->end());
+  }
+  return keys;
+}
+
 std::string KVCacheStore::build_key_prefix(
     const std::string& key_component,
     BlockType block_type,

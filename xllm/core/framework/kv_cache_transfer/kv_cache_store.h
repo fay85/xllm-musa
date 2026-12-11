@@ -23,6 +23,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "common/store_probe_types.h"
 #include "common/types.h"
 #include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache.h"
@@ -93,6 +94,10 @@ class KVCacheStore final {
   std::vector<uint8_t> batch_get_with_status(
       Slice<BlockTransferInfo>& block_transfer_info,
       StoreGetStats* stats = nullptr);
+  // Export the very prefixes used by batch_get, grouped by logical resource.
+  // An unrepresentable or oversized layout is omitted, never truncated.
+  StoreProbeKeyGroups store_key_prefixes() const;
+
   // Metadata-only check whether every object of each logical block is present.
   std::vector<uint8_t> batch_exist(
       Slice<BlockTransferInfo>& block_transfer_info);

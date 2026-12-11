@@ -24,6 +24,7 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
+#include "common/store_probe_types.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
@@ -56,7 +57,9 @@ CacheBlockCounts profile_worker_cache(
 bool allocate_worker_cache(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,
     const CacheBlockCounts& hbm,
-    std::vector<CacheBlockCounts>* host_by_rank);
+    std::vector<CacheBlockCounts>* host_by_rank,
+    std::span<const uint32_t> store_worker_by_dp = {},
+    StoreProbeKeyGroups* store_key_prefixes = nullptr);
 
 std::vector<uint32_t> build_store_worker_by_dp(const runtime::Options& options,
                                                uint32_t worker_count,

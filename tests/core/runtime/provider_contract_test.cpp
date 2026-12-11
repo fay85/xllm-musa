@@ -27,9 +27,18 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/util/scope_guard.h"
+#include "runtime/params_utils.h"
+#include "worker.pb.h"
 
 namespace xllm {
 namespace {
+
+bool store_probe_manifest_empty(const StoreProbeManifest& manifest) {
+  return !store_probe_manifest_has_report(manifest) &&
+         manifest.physical_block_size == 0 &&
+         manifest.linear_checkpoint_alignment == 0 &&
+         manifest.swa_block_size == 0 && manifest.swa_window_blocks == 0;
+}
 
 class DescriptorEngine final : public Engine {
  public:
@@ -95,6 +104,34 @@ InstanceInfo make_default_instance(const std::string& type) {
   return instance;
 }
 
+TEST(ProviderContractTest, ConvertsStoreProbeKeysAcrossWorkerBoundary) {
+  StoreProbeKeyGroups flat;
+  flat.kv.emplace_back("flat-kv");
+  proto::AllocateKVCacheResponse response;
+  store_probe_keys_to_worker_response(flat, &response);
+  EXPECT_FALSE(response.has_grouped_store_keys());
+  EXPECT_EQ(response.store_key_prefixes(0), "flat-kv");
+  EXPECT_EQ(store_probe_keys_from_worker_response(response).kv, flat.kv);
+
+  StoreProbeKeyGroups grouped;
+  grouped.kv.emplace_back("grouped-kv");
+  grouped.linear.emplace_back("linear");
+  response.Clear();
+  store_probe_keys_to_worker_response(grouped, &response);
+  EXPECT_TRUE(response.store_key_prefixes().empty());
+  ASSERT_TRUE(response.has_grouped_store_keys());
+  EXPECT_EQ(response.grouped_store_keys().linear(0), "linear");
+  const StoreProbeKeyGroups grouped_roundtrip =
+      store_probe_keys_from_worker_response(response);
+  EXPECT_EQ(grouped_roundtrip.kv, grouped.kv);
+  EXPECT_EQ(grouped_roundtrip.linear, grouped.linear);
+
+  // A mixed legacy/grouped worker response is ambiguous and disables the hint.
+  response.add_store_key_prefixes("ambiguous");
+  EXPECT_TRUE(store_probe_key_groups_empty(
+      store_probe_keys_from_worker_response(response)));
+}
+
 TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
   const ScopedProviderContractConfig config;
   auto& disagg = DisaggPDConfig::get_instance();
@@ -127,9 +164,12 @@ TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
     if (!config.has_value()) {
       continue;
     }
+    EXPECT_TRUE(store_probe_manifest_empty(
+        pool.store_probe_manifest({})));  // Non-hierarchical pool.
     EXPECT_EQ(config->cache_groups, expected[index]);
     const auto descriptor = build_native_provider_descriptor(*config, &error);
     ASSERT_TRUE(descriptor.has_value()) << error;
+    EXPECT_FALSE(descriptor->kv().has_store_probe());
     EXPECT_EQ(descriptor->contract_version(), 1u);
     EXPECT_EQ(descriptor->identity().protocol_version(), 1u);
     EXPECT_FALSE(config->kv_layout_contract.empty());
@@ -152,6 +192,52 @@ TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
               descriptor->kv().kv_layout_digest());
     EXPECT_TRUE(
         different_descriptor->kv().transfer_compatibility_digest().empty());
+  }
+}
+
+TEST(ProviderContractTest, PublishesOnlyStoreKeyGeometryOutsideTheProfile) {
+  const ScopedProviderContractConfig settings;
+  auto instance = make_default_instance("DEFAULT");
+  instance.dp_size = 1;
+  const DescriptorEngine engine("");
+  BlockManagerPool::Options options;
+  options.num_blocks(4).kv_block_size(128);
+  const BlockManagerPool pool(options);
+  std::string error;
+  auto config =
+      collect_native_provider_descriptor_config(instance, engine, pool, &error);
+  ASSERT_TRUE(config) << error;
+  const auto baseline = build_native_provider_descriptor(*config, &error);
+  ASSERT_TRUE(baseline) << error;
+  const std::string prefix("kv\0", 3);
+  config->store_probe.required_key_prefixes.emplace_back(prefix);
+  // A hybrid-only report survives registration without making a legacy reader
+  // believe that KV alone is sufficient, or changing the execution profile.
+  auto hybrid = *config;
+  hybrid.store_probe.required_key_prefixes.clear();
+  hybrid.store_probe.physical_block_size = 128;
+  hybrid.store_probe.linear_checkpoint_alignment = 256;
+  hybrid.store_probe.grouped_keys.kv.emplace_back(prefix);
+  hybrid.store_probe.grouped_keys.linear.emplace_back("state");
+  const auto grouped = build_native_provider_descriptor(hybrid, &error);
+  ASSERT_TRUE(grouped) << error;
+  EXPECT_EQ(grouped->kv().store_probe().physical_block_size(), 128U);
+  EXPECT_EQ(grouped->kv().store_probe().linear_checkpoint_alignment(), 256U);
+  ASSERT_EQ(grouped->kv().store_probe().grouped_keys().kv_size(), 1);
+  EXPECT_EQ(grouped->kv().store_probe().grouped_keys().kv(0), prefix);
+  ASSERT_EQ(grouped->kv().store_probe().grouped_keys().linear_size(), 1);
+  EXPECT_EQ(grouped->kv().store_probe().grouped_keys().linear(0), "state");
+  EXPECT_EQ(grouped->profile_digest(), baseline->profile_digest());
+  // The Store grid is reported as observed (including non-divisors); it does
+  // not replace the HBM grid or affect the execution profile.
+  for (uint32_t width : {128u, 64u, 96u}) {
+    SCOPED_TRACE(width);
+    config->store_probe.physical_block_size = width;
+    const auto actual = build_native_provider_descriptor(*config, &error);
+    ASSERT_TRUE(actual) << error;
+    EXPECT_EQ(actual->kv().block_size(), 128u);
+    EXPECT_EQ(actual->kv().store_probe().physical_block_size(), width);
+    EXPECT_EQ(actual->profile_digest(), baseline->profile_digest());
   }
 }
 

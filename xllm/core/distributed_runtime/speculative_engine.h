@@ -48,6 +48,10 @@ class SpeculativeEngineBase final : public Engine {
     engine_->step_dp_group(dp_rank, batch);
   }
 
+  const StoreProbeKeyGroups& store_key_prefixes() const override {
+    return engine_->store_key_prefixes();
+  }
+
   const Tokenizer* tokenizer() const override { return engine_->tokenizer(); }
 
   BlockManagerPool* block_manager_pool() const override {

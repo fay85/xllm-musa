@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "runtime/params_utils.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -197,6 +198,8 @@ CacheAllocation CommChannel::allocate_kv_cache(const CacheBlockCounts& hbm) {
     LOG(ERROR) << "AllocateKVCache failed: " << controller.ErrorText();
     return {};
   }
+  allocation.store_key_prefixes =
+      store_probe_keys_from_worker_response(response);
   allocation.ok = true;
   return allocation;
 }

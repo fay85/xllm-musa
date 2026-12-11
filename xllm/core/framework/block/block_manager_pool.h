@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "block_manager.h"
 #include "block_manager_options.h"
+#include "common/store_probe_types.h"
 #include "composite_block_manager.h"
 #include "framework/block/kv_cache_manager.h"
 
@@ -33,6 +34,13 @@ namespace xllm {
 class BlockManagerPool : public KVCacheManager {
  public:
   using Options = BlockManagerOptions;
+
+  // Only a hierarchical pool can describe its reporting DP's Store restore
+  // geometry. This optional registration hint never gates allocation or I/O.
+  virtual StoreProbeManifest store_probe_manifest(
+      const StoreProbeKeyGroups&) const {
+    return {};
+  }
 
   explicit BlockManagerPool(Options options);
 

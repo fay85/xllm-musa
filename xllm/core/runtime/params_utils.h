@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <optional>
 
+#include "common/store_probe_types.h"
 #include "core/framework/encoder_result.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/model_input_params.h"
@@ -99,6 +100,15 @@ bool storage_prefetch_request_to_proto(const StoragePrefetchRequest& request,
 bool proto_to_storage_prefetch_request(
     const proto::PrefetchRequest& proto_request,
     StoragePrefetchRequest* request);
+
+// Worker RPC StoreProbe codec. Grouped reports take precedence over the legacy
+// flat field; ambiguous responses decode to empty metadata.
+void store_probe_keys_to_worker_response(
+    const StoreProbeKeyGroups& keys,
+    proto::AllocateKVCacheResponse* response);
+
+StoreProbeKeyGroups store_probe_keys_from_worker_response(
+    const proto::AllocateKVCacheResponse& response);
 
 bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
                                  DiTForwardOutput& dit_outputs);

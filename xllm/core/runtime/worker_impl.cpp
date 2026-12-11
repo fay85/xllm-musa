@@ -3292,6 +3292,7 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
     const auto transfer = owner.get_hierarchy_kv_cache_transfer();
     if (transfer != nullptr) {
       result.host = transfer->host_block_counts();
+      result.store_key_prefixes = transfer->store_key_prefixes();
     }
   }
   return result;

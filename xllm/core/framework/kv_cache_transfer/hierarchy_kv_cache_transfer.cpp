@@ -1207,6 +1207,11 @@ bool HierarchyKVCacheTransfer::owns_canonical_store() const {
   return kv_cache_store_ != nullptr;
 }
 
+StoreProbeKeyGroups HierarchyKVCacheTransfer::store_key_prefixes() const {
+  return kv_cache_store_ ? kv_cache_store_->store_key_prefixes()
+                         : StoreProbeKeyGroups{};
+}
+
 CacheBlockCounts HierarchyKVCacheTransfer::host_block_counts() const {
   CHECK(registration_finalized_);
   for (const CacheDomain& domain : cache_domains_) {

@@ -25,6 +25,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "common/store_probe_types.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
@@ -91,6 +92,11 @@ class Engine {
   // return the tokenizer args
   virtual const TokenizerArgs& tokenizer_args() const {
     return tokenizer_args_;
+  }
+
+  // Metadata observed by the Store owner mapped to DP 0; empty if unavailable.
+  virtual const StoreProbeKeyGroups& store_key_prefixes() const {
+    return store_key_prefixes_;
   }
 
   // return the active activation memory
@@ -254,6 +260,7 @@ class Engine {
   };
 
  protected:
+  StoreProbeKeyGroups store_key_prefixes_;
   void init_host_restore_threadpool(const runtime::Options& options,
                                     uint32_t dp_group_size);
 

@@ -846,6 +846,44 @@ BlockManager* HierarchyBlockManagerPool::leaf_of(BlockType type,
   return leaf == leaves.end() ? nullptr : leaf->second.leaf.get();
 }
 
+StoreProbeManifest HierarchyBlockManagerPool::store_probe_manifest(
+    const StoreProbeKeyGroups& keys) const {
+  const auto* host = host_manager_for_dp(/*rank=*/0);
+  if (!options_.enable_prefix_cache() || !options_.enable_kvcache_store() ||
+      !host || !host->has_prefix_leaf(BlockType::KV) || keys.kv.empty()) {
+    return {};
+  }
+  // Prefetch dispatches by target Host leaf, not by every resource in a
+  // draft's index. Keep every object of a required type, but do not require
+  // a draft-only window for which the Engine itself would never issue a GET.
+  StoreProbeManifest report;
+  report.physical_block_size = static_cast<uint32_t>(
+      host->leaf_entries().at(BlockType::KV).leaf->block_size());
+  if (host->has_prefix_leaf(BlockType::LINEAR)) {
+    if (keys.linear.empty()) {
+      return {};
+    }
+    // Checkpoints use the last physical KV hash at the scheduler boundary.
+    report.linear_checkpoint_alignment = static_cast<uint32_t>(
+        SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
+            options_.kv_block_size()));
+    report.grouped_keys.linear = keys.linear;
+  } else if (host->has_leaf(BlockType::SWA)) {
+    if (keys.swa.empty()) {
+      return {};
+    }
+    report.swa_block_size = static_cast<uint32_t>(options_.swa_block_size());
+    report.swa_window_blocks =
+        static_cast<uint32_t>(options_.swa_blocks_per_seq());
+    report.grouped_keys.swa = keys.swa;
+  } else {
+    report.required_key_prefixes = keys.kv;
+    return report;
+  }
+  report.grouped_keys.kv = keys.kv;
+  return report;
+}
+
 void HierarchyBlockManagerPool::prefetch_from_storage(
     std::shared_ptr<Request> request,
     PrefetchDoneCallback done) {

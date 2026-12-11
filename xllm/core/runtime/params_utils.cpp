@@ -557,6 +557,75 @@ bool proto_to_storage_prefetch_request(
   return request->valid();
 }
 
+namespace {
+
+std::vector<std::string> store_probe_bytes_from_proto(
+    const google::protobuf::RepeatedPtrField<std::string>& values) {
+  std::vector<std::string> copied;
+  copied.reserve(static_cast<size_t>(values.size()));
+  for (const std::string& value : values) {
+    copied.emplace_back(value);
+  }
+  return copied;
+}
+
+void store_probe_bytes_to_proto(
+    const std::vector<std::string>& values,
+    google::protobuf::RepeatedPtrField<std::string>* target) {
+  CHECK(target != nullptr);
+  target->Clear();
+  target->Reserve(static_cast<int32_t>(values.size()));
+  for (const std::string& value : values) {
+    *target->Add() = value;
+  }
+}
+
+StoreProbeKeyGroups store_probe_key_groups_from_proto(
+    const proto::StoreProbeKeyGroups& keys) {
+  StoreProbeKeyGroups copied;
+  copied.kv = store_probe_bytes_from_proto(keys.kv());
+  copied.linear = store_probe_bytes_from_proto(keys.linear());
+  copied.swa = store_probe_bytes_from_proto(keys.swa());
+  return copied;
+}
+
+void store_probe_key_groups_to_proto(const StoreProbeKeyGroups& keys,
+                                     proto::StoreProbeKeyGroups* target) {
+  CHECK(target != nullptr);
+  store_probe_bytes_to_proto(keys.kv, target->mutable_kv());
+  store_probe_bytes_to_proto(keys.linear, target->mutable_linear());
+  store_probe_bytes_to_proto(keys.swa, target->mutable_swa());
+}
+
+}  // namespace
+
+void store_probe_keys_to_worker_response(
+    const StoreProbeKeyGroups& keys,
+    proto::AllocateKVCacheResponse* response) {
+  CHECK(response != nullptr);
+  response->clear_store_key_prefixes();
+  response->clear_grouped_store_keys();
+  if (!keys.linear.empty() || !keys.swa.empty()) {
+    store_probe_key_groups_to_proto(keys,
+                                    response->mutable_grouped_store_keys());
+    return;
+  }
+  store_probe_bytes_to_proto(keys.kv, response->mutable_store_key_prefixes());
+}
+
+StoreProbeKeyGroups store_probe_keys_from_worker_response(
+    const proto::AllocateKVCacheResponse& response) {
+  if (!response.has_grouped_store_keys()) {
+    StoreProbeKeyGroups keys;
+    keys.kv = store_probe_bytes_from_proto(response.store_key_prefixes());
+    return keys;
+  }
+  if (!response.store_key_prefixes().empty()) {
+    return {};
+  }
+  return store_probe_key_groups_from_proto(response.grouped_store_keys());
+}
+
 bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
                                  DiTForwardOutput& dit_outputs) {
   const auto& pb_tensor_list = pb_dit_outputs.tensors();

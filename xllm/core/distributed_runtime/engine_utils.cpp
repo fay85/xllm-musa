@@ -207,7 +207,9 @@ CacheBlockCounts profile_worker_cache(
 bool allocate_worker_cache(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,
     const CacheBlockCounts& hbm,
-    std::vector<CacheBlockCounts>* host_by_rank) {
+    std::vector<CacheBlockCounts>* host_by_rank,
+    std::span<const uint32_t> store_worker_by_dp,
+    StoreProbeKeyGroups* store_key_prefixes) {
   auto results = run_on_cache_workers(workers, [&](WorkerClient& worker) {
     return worker.allocate_kv_cache(hbm);
   });
@@ -222,6 +224,14 @@ bool allocate_worker_cache(
       return false;
     }
     host.emplace_back(std::move(result.host));
+  }
+  if (store_key_prefixes != nullptr) {
+    // Report DP 0's mapped Store owner, not an agreement among replicas.
+    const size_t rank = store_worker_by_dp.empty() ? results.size()
+                                                   : store_worker_by_dp.front();
+    *store_key_prefixes = rank < results.size()
+                              ? std::move(results[rank].store_key_prefixes)
+                              : StoreProbeKeyGroups{};
   }
   *host_by_rank = std::move(host);
   return true;

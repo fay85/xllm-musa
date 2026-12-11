@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "common/store_probe_types.h"
 #include "provider.pb.h"
 
 namespace xllm {
@@ -72,6 +73,7 @@ struct ProviderDescriptorConfig {
   // 1 is the ordinary block window; 2 includes one chain lookahead token.
   uint32_t hash_version = 1;
   uint64_t hash_seed = 1024;
+  StoreProbeManifest store_probe;
   std::string cache_isolation_domain = "single-tenant-default";
   std::vector<std::string> cache_groups;
   std::string head_shard_mapping_contract;

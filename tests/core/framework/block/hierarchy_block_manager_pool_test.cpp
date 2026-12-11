@@ -208,6 +208,13 @@ class HierarchyPoolTestPeer final {
 
 namespace {
 
+bool store_probe_manifest_empty(const StoreProbeManifest& manifest) {
+  return !store_probe_manifest_has_report(manifest) &&
+         manifest.physical_block_size == 0 &&
+         manifest.linear_checkpoint_alignment == 0 &&
+         manifest.swa_block_size == 0 && manifest.swa_window_blocks == 0;
+}
+
 struct CapturedTransfer {
   uint32_t dp_rank = 0;
   uint64_t batch_id = 0;
@@ -677,6 +684,56 @@ size_t transfer_count(const FakePrefetchEngine& engine, BlockType type) {
                       }));
   }
   return count;
+}
+
+TEST(HierarchyBlockManagerPoolTest, ReportsOnlyRecoverableStoreLayouts) {
+  FakePrefetchEngine engine(/*worker_count=*/1);
+  StoreProbeKeyGroups keys;
+  keys.kv.emplace_back("target");
+  auto flat = make_flat_kv_options();
+  EXPECT_TRUE(store_probe_manifest_empty(
+      HierarchyBlockManagerPool(flat, &engine).store_probe_manifest(keys)));
+  flat.enable_kvcache_store(true)
+      .dp_size(2)
+      .host_num_blocks(0)
+      .host_counts_by_owner({{{BlockType::KV, 16}}, {}});
+  const auto plain =
+      HierarchyBlockManagerPool(flat, &engine).store_probe_manifest(keys);
+  EXPECT_EQ(plain.physical_block_size, 128U);
+  EXPECT_EQ(plain.required_key_prefixes, (std::vector<std::string>{"target"}));
+  EXPECT_FALSE(has_grouped_store_probe_keys(plain));
+  auto grouped = make_typed_cache_options();
+  grouped.enable_kvcache_store(true);
+  const HierarchyBlockManagerPool window(grouped, &engine);
+  EXPECT_TRUE(store_probe_manifest_empty(window.store_probe_manifest(keys)));
+  keys.swa.emplace_back("swa");
+  const auto report = window.store_probe_manifest(keys);
+  EXPECT_TRUE(report.required_key_prefixes.empty());
+  EXPECT_EQ(report.grouped_keys.kv, keys.kv);
+  EXPECT_EQ(report.grouped_keys.swa, keys.swa);
+  EXPECT_EQ(report.swa_block_size, grouped.swa_block_size());
+  EXPECT_EQ(report.swa_window_blocks, grouped.swa_blocks_per_seq());
+  auto linear = make_flat_kv_options();
+  linear.enable_kvcache_store(true)
+      .kv_split_size(2)
+      .kv_block_size(256)
+      .host_num_blocks_by_type({{BlockType::KV, 32}, {BlockType::LINEAR, 8}});
+  linear.block_pools()[BlockType::KV] = 32;
+  linear.block_pools()[BlockType::LINEAR] = 8;
+  // A window-only draft can have a Store index without a target SWA leaf.
+  // PrefetchSession dispatches KV + LINEAR here, never a draft-only SWA GET.
+  StoreProbeKeyGroups required = keys;
+  required.swa.clear();
+  required.linear.emplace_back("checkpoint");
+  keys.linear.emplace_back("checkpoint");
+  const auto ckpt =
+      HierarchyBlockManagerPool(linear, &engine).store_probe_manifest(keys);
+  EXPECT_EQ(ckpt.physical_block_size, 128U);
+  EXPECT_EQ(ckpt.linear_checkpoint_alignment, 256U);
+  EXPECT_TRUE(ckpt.required_key_prefixes.empty());
+  EXPECT_EQ(ckpt.grouped_keys.kv, required.kv);
+  EXPECT_EQ(ckpt.grouped_keys.linear, required.linear);
+  EXPECT_TRUE(ckpt.grouped_keys.swa.empty());
 }
 
 TEST(HierarchyBlockManagerPoolTest, V41TokenGroupsOffloadAndRestoreCommonUnit) {

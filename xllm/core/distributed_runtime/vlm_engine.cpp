@@ -261,7 +261,11 @@ bool VLMEngine::initialize_kv_cache() {
   }
   const CacheBlockCounts hbm = profile_worker_cache(worker_clients_);
   std::vector<CacheBlockCounts> host_by_rank;
-  if (!allocate_worker_cache(worker_clients_, hbm, &host_by_rank)) {
+  if (!allocate_worker_cache(worker_clients_,
+                             hbm,
+                             &host_by_rank,
+                             store_worker_by_dp_,
+                             &store_key_prefixes_)) {
     return false;
   }
 

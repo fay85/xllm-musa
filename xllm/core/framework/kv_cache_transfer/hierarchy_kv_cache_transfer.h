@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/macros.h"
+#include "common/store_probe_types.h"
 #include "common/types.h"
 #include "framework/block/block.h"
 #include "framework/kv_cache/cache_layout_types.h"
@@ -126,6 +127,7 @@ class HierarchyKVCacheTransfer final {
       Slice<BlockTransferInfo>& block_transfer_info);
 
   bool owns_canonical_store() const;
+  StoreProbeKeyGroups store_key_prefixes() const;
   CacheBlockCounts host_block_counts() const;
   std::optional<HostKVLoadHandle> take_load_handle(uint64_t batch_id);
   void set_layer_synchronizer(ModelInputParams& params);
