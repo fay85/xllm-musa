@@ -509,20 +509,13 @@ void validate_config(const std::string& model_type) {
     support_inputs.enable_service_routing =
         DistributedConfig::get_instance().enable_service_routing();
     support_inputs.enable_prefix_cache = kv_cache_config.enable_prefix_cache();
-#if defined(USE_XGRAMMAR) && defined(USE_NPU)
-    const DistributedConfig& distributed_config =
-        DistributedConfig::get_instance();
-    support_inputs.nnodes = distributed_config.nnodes();
-    support_inputs.node_rank = distributed_config.node_rank();
-    support_inputs.dp_size = parallel_config.dp_size();
-    support_inputs.cp_size = parallel_config.cp_size();
-    support_inputs.tp_size = parallel_config.tp_size();
-    support_inputs.visible_device_count =
-        static_cast<int32_t>(DeviceNameUtils::parse_devices("auto").size());
-#endif
-    // Native NPU lm_head uses column-parallel vocab shards and does not gather
-    // full-vocabulary logits before the framework sampler. Python executors
-    // return full-vocabulary logits, so only native has the single-device gate.
+    // XGrammar masks full-vocabulary logits, and every executor path already
+    // delivers them: Python returns full vocab, and the native NPU lm_head's
+    // ATB ColumnParallelLinear all-gathers its vocab shards inside the
+    // operation, so tensor-parallel ranks sample full logits too (measured on
+    // an nnodes=2 pair: token ids span both shards). DP and CP shapes were
+    // verified the same way end to end, so no topology dimension is fed in
+    // here anymore.
     const std::vector<std::string> unsupported =
         xgrammar_unsupported_features(support_inputs);
     if (service_config.use_xgrammar()) {

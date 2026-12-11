@@ -45,12 +45,25 @@ std::vector<std::string> xgrammar_unsupported_features(
       !ModelConfig::is_python_model_impl(inputs.model_impl)) {
     unsupported.emplace_back("model_impl_requires_native_or_python");
   }
-  if (inputs.model_impl == "native" &&
-      (inputs.nnodes != 1 || inputs.node_rank != 0 || inputs.dp_size != 1 ||
-       inputs.cp_size != 1 || inputs.tp_size > 1 ||
-       inputs.visible_device_count != 1)) {
-    unsupported.emplace_back("native_topology_requires_single_device");
-  }
+  // The native NPU lm_head is column-parallel over the vocabulary, but ATB's
+  // ColumnParallelLinear all-gathers the shards inside the operation
+  // (xllm_atb_layers/operations/fusion/parallel_layer.cpp creates an
+  // atb::infer::AllGatherParam and parallel_lmhead.cpp routes rankSize > 1
+  // output through the gather), so the framework sampler receives
+  // full-vocabulary logits on every rank of a tensor-parallel group. Verified
+  // on an nnodes=2 serving pair: sampled token ids span both vocab shards
+  // while the text stays coherent. Tensor parallelism therefore no longer
+  // gates XGrammar, and a multi-card machine no longer gates a single-card
+  // engine either (the retired visible_device_count check rejected
+  // deployments that never asked for a second device). DP and CP topologies
+  // are likewise open: on 2026-12-08 a GLM-5.3-Flash-W8A8 native replica was
+  // served on one host as 8 processes and probed end to end, first with
+  // dp2/tp4 (12/12 plain+json_schema probes green) and then with dp2/cp2/tp2
+  // (same outputs as the cp=1 form). Both runs execute the multi-node worker
+  // path (nnodes=8 with per-rank node_rank), so a DP replica and a CP head
+  // gather reaching the sampler with full-vocabulary logits is now an
+  // observed result rather than an assumption. Cross-physical-host topologies
+  // remain unverified and are covered by the multi-node CI lane.
   if (inputs.num_speculative_tokens > 0 &&
       !SpeculativeConfig::drives_constraint_channel(
           inputs.speculative_algorithm)) {

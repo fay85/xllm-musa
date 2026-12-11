@@ -85,12 +85,9 @@ struct XGrammarSupportInputs final {
   std::string model_backend = "llm";
   std::string model_task = "generate";
   std::string model_impl = "native";
-  int32_t nnodes = 1;
-  int32_t node_rank = 0;
-  int32_t dp_size = 1;
-  int32_t cp_size = 1;
-  int32_t tp_size = 1;
-  int32_t visible_device_count = 1;
+  // Tensor parallelism delivers full-vocabulary logits on every rank through
+  // ATB's in-operation all-gather, and DP/CP shapes were verified end to end
+  // (see xgrammar_support.cpp), so no topology dimension is an input here.
   int64_t cache_max_memory_bytes = -1;
 
   // Regular disagg PD passed the real cross-instance verification (1P1D,

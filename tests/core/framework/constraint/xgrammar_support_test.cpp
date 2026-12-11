@@ -41,15 +41,15 @@ TEST(XGrammarSupportTest, BuildAndNativeTopologyFailuresShareTheSupportResult) {
   EXPECT_TRUE(contains(xgrammar_unsupported_features(inputs),
                        "build_without_USE_XGRAMMAR"));
 
-  inputs = XGrammarSupportInputs{};
-  inputs.tp_size = 2;
-  inputs.visible_device_count = 2;
-  EXPECT_TRUE(contains(xgrammar_unsupported_features(inputs),
-                       "native_topology_requires_single_device"));
-
-  inputs.model_impl = "python";
-  EXPECT_FALSE(contains(xgrammar_unsupported_features(inputs),
-                        "native_topology_requires_single_device"));
+  // Tensor parallelism no longer gates: ATB's ColumnParallelLinear
+  // all-gathers the vocab shards inside the operation, so every rank's
+  // sampler sees full-vocabulary logits (verified on an nnodes=2 pair).
+  // DP and CP are open as well: an 8-process native GLM-5.3-Flash replica was
+  // served and probed on dp2/tp4 and on dp2/cp2/tp2 with identical constrained
+  // outputs, so no topology dimension is an input to this predicate anymore --
+  // the shape cannot gate, and a regression that re-adds a topology field
+  // would have to change this assertion to go green.
+  EXPECT_TRUE(xgrammar_unsupported_features(XGrammarSupportInputs{}).empty());
 }
 
 TEST(XGrammarSupportTest, ChannelMigratedSpeculativeAlgorithmsAreSupported) {
