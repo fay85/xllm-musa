@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -25,8 +27,10 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/parallel_state/parallel_args.h"
+#include "framework/parallel_state/process_group.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
+#include "kernels/mlu/bangc/include/bangc_gdn.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/common/linear.h"
 #include "layers/common/rms_norm_gated.h"
@@ -50,7 +54,7 @@ torch::Tensor build_rebased_ssm_state_indices(
     int64_t checkpoint_stride,
     int64_t q_max_seq_len);
 
-class Qwen3_5GatedDeltaNetImpl : public torch::nn::Module {
+class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
  public:
   Qwen3_5GatedDeltaNetImpl() = default;
   Qwen3_5GatedDeltaNetImpl(const ModelArgs& args,
@@ -61,12 +65,36 @@ class Qwen3_5GatedDeltaNetImpl : public torch::nn::Module {
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix) const;
 
+  // Stages 1 -> 6 fused MLU BangC GDN forward (input already normalized).
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
                         const ModelInputParams& input_params);
 
+  // Stages 0 -> 6 fused MLU BangC GDN forward (fuses pre-attention
+  // GemmaRMSNorm + residual addition with projections, conv1d, GDN, gated
+  // RMSNorm, and o_proj).
+  std::tuple<torch::Tensor, std::optional<torch::Tensor>>
+  forward_with_input_norm(const torch::Tensor& hidden_states,
+                          const std::optional<torch::Tensor>& residual,
+                          const torch::Tensor& input_norm_weight,
+                          double input_norm_eps,
+                          const AttentionMetadata& attn_metadata,
+                          KVCache& kv_cache,
+                          const ModelInputParams& input_params);
+
  private:
+  void ensure_packed_weights() const;
+
+  std::tuple<torch::Tensor, std::optional<torch::Tensor>> run_fused_gdn(
+      const torch::Tensor& hidden_states,
+      const std::optional<torch::Tensor>& residual,
+      const std::optional<torch::Tensor>& input_norm_weight,
+      double input_norm_eps,
+      const AttentionMetadata& attn_metadata,
+      KVCache& kv_cache,
+      const ModelInputParams& input_params);
+
   torch::Tensor get_linear_state_indices(const ModelInputParams& input_params,
                                          const torch::Device& device,
                                          int64_t max_logical_slots) const;
@@ -81,6 +109,10 @@ class Qwen3_5GatedDeltaNetImpl : public torch::nn::Module {
   int64_t tp_size_ = 1;
   int64_t rank_ = 0;
   int32_t conv_kernel_size_ = 0;
+  double rms_norm_eps_ = 1e-6;
+  ProcessGroup* tp_group_ = nullptr;
+  xllm::kernel::mlu::bangc::GdnGateType output_gate_type_ =
+      xllm::kernel::mlu::bangc::GdnGateType::SILU;
 
   ColumnParallelLinear conv1d_{nullptr};
   ColumnParallelLinear in_proj_qkv_{nullptr};
@@ -89,6 +121,8 @@ class Qwen3_5GatedDeltaNetImpl : public torch::nn::Module {
   ColumnParallelLinear in_proj_a_{nullptr};
   RowParallelLinear o_proj_{nullptr};
   RmsNormGated norm_{nullptr};
+
+  mutable xllm::kernel::mlu::bangc::GdnCommWeights packed_weights_;
 
   DEFINE_WEIGHT(dt_bias);
   DEFINE_WEIGHT(A_log);

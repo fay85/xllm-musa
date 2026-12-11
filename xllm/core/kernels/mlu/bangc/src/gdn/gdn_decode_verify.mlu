@@ -1,0 +1,1639 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "kernels/mlu/bangc/src/gdn/gdn_common.h"
+
+// v6 Async-DMA Metadata/b/a + Cross-Req Zero-Drain Verify + 3-Deep Store + FUSION_FMA Conv1d
+// Driven by v5 PMU analysis:
+// 1. Replace ALL scalar __load_gdram(b_in/a_in/metadata) loops in Path 1A (12.2% = 27us) and
+//    Path 2A (22.6% = 174us!!) with batched 1D/2D __memcpy_async overlapped with conv_w load!
+// 2. Tile Path 2A (GQA Verify) by m<=16 requests per hk with cross-req zero-drain prefetching:
+//    overlap next req's Q/K/V0/Z0/S0 DMA with current req's final S_out stores (eliminates 16 drains/core!).
+// 3. Upgrade Verify store pipeline from in_flight>=2 to in_flight>=3 (keeps all 3 S_buf slots active!).
+// 4. Replace 7-op 4-tap conv1d (mul+3*(mul+add)) with 4-op FUSION_FMA (mul+3*FMA) across Q/K/V!
+
+#define MAX_DEC_TILE 16
+#define MAX_VER_TILE 8
+#define MAX_GQA_G 4
+
+// ============================================================================
+// DEDICATED KERNEL 2: gdn_decode_verify_v6_kernel (Lean Zero-SRAM Full-State Engine)
+// ============================================================================
+template <int GATE_TYPE>
+__mlu_global__ void gdn_decode_verify_v6_kernel(
+    bfloat16_t *__restrict__ output,          // [T, Hv, 128]
+    bfloat16_t *__restrict__ conv_cache,      // [pool, H_cap, C] stride0=conv_stride0
+    float *__restrict__ state_cache,          // [pool, Hv, 128, 128] stride0=state_stride0
+    const bfloat16_t *__restrict__ qkv,       // [T, C] stride0=qkv_stride
+    const bfloat16_t *__restrict__ z,         // [T, Hv, 128] stride0=z_stride
+    const bfloat16_t *__restrict__ b_in,      // [T, Hv] stride0=b_stride
+    const bfloat16_t *__restrict__ a_in,      // [T, Hv] stride0=a_stride
+    const int32_t *__restrict__ starts,       // [B+1]
+    const int64_t *__restrict__ conv_indices, // [B]
+    const int64_t *__restrict__ slots,        // [B, Qcap] stride0=slots_stride0
+    const int32_t *__restrict__ accepted,     // [B]
+    const int8_t *__restrict__ initial,       // [B]
+    const bfloat16_t *__restrict__ conv_w,    // [C, 4]
+    const void *__restrict__ A_log,           // [Hv] BF16 or FP32
+    const void *__restrict__ dt_bias,         // [Hv] BF16 or FP32
+    const void *__restrict__ norm_w,          // [128] BF16 or FP32
+    int B, int fixed_q, int is_verify,
+    int Hk, int Hv, int weight_dtype_flags,
+    int64_t qkv_stride, int64_t z_stride,
+    int64_t b_stride, int64_t a_stride,
+    int64_t conv_stride0, int64_t state_stride0,
+    int64_t slots_stride0) {
+  if (coreId == 0x80) return;
+
+  const int tid = taskId;
+  const int tdim = taskDim;
+  const int C = (2 * Hk + Hv) * 128;
+  const int group_size = Hv / Hk;
+  const bool balanced_gqa = (group_size <= MAX_GQA_G) &&
+                            (((B * Hk) % tdim == 0) || ((B * Hk) >= 4 * tdim));
+
+  // NRAM (~418 KiB out of 480 KiB usable)
+  __nram__ float S_buf[3][128 * 128];              // 192 KiB
+  __nram__ float kq_mat[64 * 128];                 // 32 KiB
+  __nram__ float tmp_16x128[16 * 128];             // 8 KiB
+  __nram__ float k_mat[128 * 16];                  // 8 KiB
+  __nram__ float delta_mat[128 * 16];              // 8 KiB
+  __nram__ float col_mask_32[MAX_VER_TILE][32];    // 1 KiB
+
+  __nram__ float Q_bat[MAX_DEC_TILE * 128];        // 8 KiB
+  __nram__ float K_bat[MAX_DEC_TILE * 128];        // 8 KiB
+  __nram__ float V_bat[MAX_DEC_TILE * 128];        // 8 KiB
+  __nram__ float ZG_bat[MAX_DEC_TILE * 128];       // 8 KiB
+  __nram__ float delta_bat[MAX_VER_TILE * 128];    // 4 KiB
+  __nram__ float out_128x16[128 * 16];             // 8 KiB
+  __nram__ float out_16x128[16 * 128];             // 8 KiB
+  __nram__ bfloat16_t OUT_bat[MAX_DEC_TILE * 128]; // 4 KiB
+
+  __nram__ bfloat16_t win_q_bf16[MAX_DEC_TILE * 4 * 128]; // 16 KiB
+  __nram__ bfloat16_t win_k_bf16[MAX_DEC_TILE * 4 * 128]; // 16 KiB
+  __nram__ bfloat16_t win_v_bf16[MAX_DEC_TILE * 4 * 128]; // 16 KiB
+  __nram__ bfloat16_t win_z_bf16[MAX_DEC_TILE * 128];     // 4 KiB
+  __nram__ float win_f32[MAX_DEC_TILE * 4 * 128];         // 32 KiB
+  __nram__ float bat_tmp[MAX_DEC_TILE * 128];             // 8 KiB
+
+  __nram__ bfloat16_t h_q[3 * 128];
+  __nram__ bfloat16_t h_k[3 * 128];
+  __nram__ bfloat16_t h_v[3 * 128];
+
+  __nram__ bfloat16_t b_g_bf16[MAX_GQA_G][128];    // 1 KiB
+  __nram__ bfloat16_t a_g_bf16[MAX_GQA_G][128];    // 1 KiB
+  __nram__ bfloat16_t b_raw_nram[MAX_DEC_TILE * MAX_VER_TILE * 4]; // 1 KiB
+  __nram__ bfloat16_t a_raw_nram[MAX_DEC_TILE * MAX_VER_TILE * 4]; // 1 KiB
+  __nram__ int32_t acc_nram[MAX_DEC_TILE];
+  __nram__ int8_t init_nram[MAX_DEC_TILE];
+  __nram__ int64_t cidx_nram[MAX_DEC_TILE];
+  __nram__ int64_t slots_tile_nram[MAX_DEC_TILE * MAX_VER_TILE];   // 1 KiB
+  __nram__ float beta_tile[MAX_GQA_G][128];        // 2 KiB
+  __nram__ float decay_tile[MAX_GQA_G][128];       // 2 KiB
+  __nram__ float bg_tmp1[128];
+  __nram__ float bg_tmp2[128];
+  float *beta_bat = beta_tile[0];
+  float *decay_bat = decay_tile[0];
+
+  int64_t lslot_bat[MAX_DEC_TILE];
+  int64_t wslot_bat[MAX_DEC_TILE];
+  int64_t cidx_bat[MAX_DEC_TILE];
+  int32_t acc_bat[MAX_DEC_TILE];
+  int8_t init_bat[MAX_DEC_TILE];
+  int32_t tok_bat[MAX_DEC_TILE];
+
+  __nram__ float cw_q[4 * 128];
+  __nram__ float cw_k[4 * 128];
+  __nram__ float cw_v_g[MAX_GQA_G][4 * 128];       // 8 KiB
+  __nram__ float norm_w_f32[128];
+  __nram__ float delta_vec[128];
+  __nram__ float y_vec[128];
+  __nram__ float vec_tmp[128];
+
+  // WRAM (40 KiB out of 512 KiB)
+  __wram__ float kq_wram[64 * 128];     // 32 KiB
+  __wram__ float k_col_wram[128 * 16];  // 8 KiB
+
+  __bang_write_value(kq_mat, 64 * 128, 0.0f);
+  __bang_write_value(tmp_16x128, 16 * 128, 0.0f);
+  __bang_write_value(col_mask_32[0], MAX_VER_TILE * 32, 0.0f);
+  __bang_write_value(b_g_bf16[0], MAX_GQA_G * 128, (bfloat16_t)0.0f);
+  __bang_write_value(a_g_bf16[0], MAX_GQA_G * 128, (bfloat16_t)0.0f);
+
+  const int a_is_f32 = weight_dtype_flags & GDN_WDTYPE_A_F32;
+  const int dt_is_f32 = weight_dtype_flags & GDN_WDTYPE_DT_F32;
+  load_weight_vec_f32(norm_w_f32, win_z_bf16, norm_w, 0, 128, 128,
+                      weight_dtype_flags & GDN_WDTYPE_NORM_F32);
+  __sync_compute();
+  for (int t = 0; t < MAX_VER_TILE; ++t) {
+    __store_nram(col_mask_32[t] + t, 1.0f);
+    __store_nram(col_mask_32[t] + t + 16, 1.0f);
+  }
+
+  int cached_hv = -1;
+  int cached_hk = -1;
+  float neg_exp_A_log = 0.0f;
+  float dt_bias_val = 0.0f;
+  float neg_exp_A_log_g[MAX_GQA_G];
+  float dt_bias_g[MAX_GQA_G];
+
+  // ============================================================================
+  // PATH 1A: GQA-CACHED bh_v-BALANCED ZERO-STALL DECODE (q==1)
+  // Uses exact (hk, req, g) partitioning for all balanced_gqa batches AND odd-B G>=3
+  // (flash 3x1 -8.4%, 5x1 -6.3%); odd-B G<=2 (moe 1x1/3x1/5x1 where bh_v%32==0)
+  // routes to Path 1B below (-3.6%..-7.2% faster due to 1x cw_v load).
+  // ============================================================================
+  if (!is_verify && fixed_q == 1 && (balanced_gqa || (group_size >= 3 && group_size <= MAX_GQA_G && B >= 2))) {
+    const int total_hv = B * Hv;
+    const int hv_start = (total_hv * tid) / tdim;
+    const int hv_end = (total_hv * (tid + 1)) / tdim;
+
+    int hv_pos = hv_start;
+    while (hv_pos < hv_end) {
+      const int pos0 = hv_pos / group_size;
+      const int first_g = hv_pos - pos0 * group_size;
+      const int hk = pos0 / B;
+      const int hk_hv_end = (hk + 1) * B * group_size;
+      int hv_tile_end = (hk_hv_end < hv_end) ? hk_hv_end : hv_end;
+      const int pos_last = (hv_tile_end - 1) / group_size;
+      int m = pos_last - pos0 + 1;
+      if (m > MAX_DEC_TILE) {
+        m = MAX_DEC_TILE;
+        hv_tile_end = (pos0 + m) * group_size;
+      }
+      const int last_g_end = hv_tile_end - (pos0 + m - 1) * group_size;
+      const int req0 = pos0 - hk * B;
+      const int hv0 = hk * group_size;
+
+      int active_g[MAX_GQA_G], active_ilo[MAX_GQA_G], active_ihi[MAX_GQA_G];
+      int n_act = 0;
+      for (int g = 0; g < group_size; ++g) {
+        int ilo = (g < first_g) ? 1 : 0;
+        int ihi = (g < last_g_end) ? m : (m - 1);
+        if (ilo < ihi) {
+          active_g[n_act] = g;
+          active_ilo[n_act] = ilo;
+          active_ihi[n_act] = ihi;
+          ++n_act;
+        }
+      }
+
+      const int q_ch_off = hk * 128;
+      const int k_ch_off = (Hk + hk) * 128;
+
+      // Issue async DMA for metadata + b_in/a_in IN PARALLEL with conv_w load (zero scalar b/a GDRAM loads!)
+      // Always read strictly 1 int64 (slots[req, 0]) per row for 100% cnsanitizer bounds safety!
+      __memcpy_async(acc_nram, accepted + req0, (size_t)m * sizeof(int32_t), GDRAM2NRAM);
+      __memcpy_async(init_nram, initial + req0, (size_t)m * sizeof(int8_t), GDRAM2NRAM);
+      __memcpy_async(cidx_nram, conv_indices + req0, (size_t)m * sizeof(int64_t), GDRAM2NRAM);
+      __memcpy_async(slots_tile_nram, slots + (int64_t)req0 * slots_stride0,
+                     sizeof(int64_t), GDRAM2NRAM,
+                     sizeof(int64_t), slots_stride0 * sizeof(int64_t), m - 1);
+      __memcpy_async(b_raw_nram, b_in + (int64_t)req0 * b_stride + hv0,
+                     (size_t)group_size * sizeof(bfloat16_t), GDRAM2NRAM,
+                     4 * sizeof(bfloat16_t), b_stride * sizeof(bfloat16_t), m - 1);
+      __memcpy_async(a_raw_nram, a_in + (int64_t)req0 * a_stride + hv0,
+                     (size_t)group_size * sizeof(bfloat16_t), GDRAM2NRAM,
+                     4 * sizeof(bfloat16_t), a_stride * sizeof(bfloat16_t), m - 1);
+
+      // Load cw_q, cw_k, AND ALL G cw_v_g[g] + A_log/dt_bias ONCE per hk (overlapped with metadata/b/a DMA!)
+      if (hk != cached_hk) {
+        cached_hk = hk;
+        __memcpy_async(win_q_bf16, conv_w + (int64_t)q_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(win_k_bf16, conv_w + (int64_t)k_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+        for (int g = 0; g < group_size; ++g) {
+          int v_off = (2 * Hk + hv0 + g) * 128;
+          __memcpy_async(win_v_bf16 + g * 512, conv_w + (int64_t)v_off * 4,
+                         512 * sizeof(bfloat16_t), GDRAM2NRAM);
+          neg_exp_A_log_g[g] = -expf(load_weight_scalar_f32(A_log, hv0 + g, a_is_f32));
+          dt_bias_g[g] = load_weight_scalar_f32(dt_bias, hv0 + g, dt_is_f32);
+        }
+        __sync_io();
+        __bang_bfloat162float(win_f32, win_q_bf16, 512);
+        __sync_compute();
+        __bang_transpose(cw_q, win_f32, 128, 4);
+        __sync_move();
+        __bang_bfloat162float(win_f32, win_k_bf16, 512);
+        __sync_compute();
+        __bang_transpose(cw_k, win_f32, 128, 4);
+        __sync_move();
+        for (int g = 0; g < group_size; ++g) {
+          __bang_bfloat162float(win_f32, win_v_bf16 + g * 512, 512);
+          __sync_compute();
+          __bang_transpose(cw_v_g[g], win_f32, 128, 4);
+          __sync_move();
+        }
+      } else {
+        __sync_io();
+      }
+
+      // Unpack metadata AND b/a from NRAM (~2 cycles each, ZERO scalar GDRAM stalls!)
+      for (int i = 0; i < m; ++i) {
+        int32_t acc = __load_nram(acc_nram + i) - 1;
+        tok_bat[i] = req0 + i;
+        acc_bat[i] = acc;
+        cidx_bat[i] = __load_nram(cidx_nram + i);
+        int64_t wsl = __load_nram(slots_tile_nram + i);
+        wslot_bat[i] = wsl;
+        if (acc <= 0 || wsl <= 0) {
+          lslot_bat[i] = wsl;
+        } else {
+          lslot_bat[i] = __load_gdram(slots + (int64_t)(req0 + i) * slots_stride0 + acc);
+        }
+        init_bat[i] = (cidx_bat[i] > 0 && wsl > 0 && lslot_bat[i] > 0) ? __load_nram(init_nram + i) : 0;
+        for (int g = 0; g < group_size; ++g) {
+          __store_nram(b_g_bf16[g] + i, __load_nram(b_raw_nram + i * 4 + g));
+          __store_nram(a_g_bf16[g] + i, __load_nram(a_raw_nram + i * 4 + g));
+        }
+      }
+
+      // Single-barrier async load of Q, K + active_g[0]'s V, Z, and S_buf[0] ALL AT ONCE!
+      const int g0 = active_g[0];
+      const int ilo0 = active_ilo[0];
+      const int ihi0 = active_ihi[0];
+      const int m0 = ihi0 - ilo0;
+      const int hv_g0 = hv0 + g0;
+      const int v0_ch_off = (2 * Hk + hv_g0) * 128;
+      for (int i = 0; i < m; ++i) {
+        bfloat16_t *dq = win_q_bf16 + i * 512;
+        bfloat16_t *dk = win_k_bf16 + i * 512;
+        if (init_bat[i]) {
+          const bfloat16_t *c_base = conv_cache + cidx_bat[i] * conv_stride0 + (int64_t)acc_bat[i] * C;
+          __memcpy_async(dq, c_base + q_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          __memcpy_async(dk, c_base + k_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          if (i >= ilo0 && i < ihi0) {
+            __memcpy_async(win_v_bf16 + i * 512, c_base + v0_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          }
+        } else {
+          __bang_write_value(dq, 384, (bfloat16_t)0.0f);
+          __bang_write_value(dk, 384, (bfloat16_t)0.0f);
+          if (i >= ilo0 && i < ihi0) {
+            __bang_write_value(win_v_bf16 + i * 512, 384, (bfloat16_t)0.0f);
+          }
+        }
+      }
+      __memcpy_async(win_q_bf16 + 384, qkv + (int64_t)req0 * qkv_stride + q_ch_off,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m - 1);
+      __memcpy_async(win_k_bf16 + 384, qkv + (int64_t)req0 * qkv_stride + k_ch_off,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m - 1);
+      __memcpy_async(win_v_bf16 + ilo0 * 512 + 384, qkv + (int64_t)(req0 + ilo0) * qkv_stride + v0_ch_off,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m0 - 1);
+      __memcpy_async(win_z_bf16 + ilo0 * 128, z + (int64_t)(req0 + ilo0) * z_stride + (int64_t)hv_g0 * 128,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), m0 - 1);
+      if (init_bat[ilo0]) {
+        __memcpy_async(S_buf[0],
+                       state_cache + lslot_bat[ilo0] * state_stride0 + (int64_t)hv_g0 * 16384,
+                       16384 * sizeof(float), GDRAM2NRAM);
+      } else {
+        __bang_write_value(S_buf[0], 16384, 0.0f);
+      }
+      compute_beta_decay_vec_f32(beta_bat, decay_bat, b_g_bf16[g0], a_g_bf16[g0],
+                                 neg_exp_A_log_g[g0], dt_bias_g[g0], bg_tmp1, bg_tmp2, 64);
+      __sync_io();
+
+      // Overlap S_buf[1] load of g0 with Q/K/V0/Z0 compute!
+      if (m0 > 1) {
+        if (init_bat[ilo0 + 1]) {
+          __memcpy_async(S_buf[1],
+                         state_cache + lslot_bat[ilo0 + 1] * state_stride0 + (int64_t)hv_g0 * 16384,
+                         16384 * sizeof(float), GDRAM2NRAM);
+        } else {
+          __bang_write_value(S_buf[1], 16384, 0.0f);
+        }
+      }
+
+      // Compute Q_bat & K_bat ONCE for all G V-heads (4-op FUSION_FMA conv1d)!
+      __bang_bfloat162float(win_f32, win_q_bf16, m * 512);
+      for (int i = 0; i < m; ++i) {
+        float *w = win_f32 + i * 512;
+        float *dst = Q_bat + i * 128;
+        __bang_mul(dst, w, cw_q, 128);
+        __bang_fusion(FUSION_FMA, dst, w + 128, cw_q + 128, dst, 128, 128);
+        __bang_fusion(FUSION_FMA, dst, w + 256, cw_q + 256, dst, 128, 128);
+        __bang_fusion(FUSION_FMA, dst, w + 384, cw_q + 384, dst, 128, 128);
+      }
+      vec_silu_fast_f32(Q_bat, Q_bat, bat_tmp, m * 128);
+      for (int i = 0; i < m; ++i) {
+        float *qv = Q_bat + i * 128;
+        __bang_square(vec_tmp, qv, 128);
+        float inv = GDN_INV_SQRT_128 / sqrtf(sum_128_f32(vec_tmp) + GDN_EPS);
+        __bang_mul_scalar(qv, qv, inv, 128);
+      }
+
+      __bang_bfloat162float(win_f32, win_k_bf16, m * 512);
+      for (int i = 0; i < m; ++i) {
+        float *w = win_f32 + i * 512;
+        float *dst = K_bat + i * 128;
+        __bang_mul(dst, w, cw_k, 128);
+        __bang_fusion(FUSION_FMA, dst, w + 128, cw_k + 128, dst, 128, 128);
+        __bang_fusion(FUSION_FMA, dst, w + 256, cw_k + 256, dst, 128, 128);
+        __bang_fusion(FUSION_FMA, dst, w + 384, cw_k + 384, dst, 128, 128);
+      }
+      vec_silu_fast_f32(K_bat, K_bat, bat_tmp, m * 128);
+      float kq_dot_bat[MAX_DEC_TILE];
+      for (int i = 0; i < m; ++i) {
+        float *kv = K_bat + i * 128;
+        __bang_square(vec_tmp, kv, 128);
+        float inv = 1.0f / sqrtf(sum_128_f32(vec_tmp) + GDN_EPS);
+        __bang_mul_scalar(kv, kv, inv, 128);
+        __bang_mul(vec_tmp, kv, Q_bat + i * 128, 128);
+        kq_dot_bat[i] = sum_128_f32(vec_tmp);
+      }
+      // Pack ALL m K and Q vectors into kq_wram ONCE before g-loop (48x fewer 32 KiB WRAM loads!)
+      __memcpy(kq_mat, K_bat, (size_t)(m * 128) * sizeof(float), NRAM2NRAM);
+      __memcpy(kq_mat + m * 128, Q_bat, (size_t)(m * 128) * sizeof(float), NRAM2NRAM);
+      if (2 * m < 64) {
+        __bang_write_value(kq_mat + 2 * m * 128, (64 - 2 * m) * 128, 0.0f);
+      }
+      if (m < MAX_DEC_TILE) {
+        __bang_write_value(K_bat + m * 128, (MAX_DEC_TILE - m) * 128, 0.0f);
+      }
+      __bang_transpose(k_mat, K_bat, 16, 128);
+      __sync_compute();
+      __bang_load_matrix_async(kq_wram, kq_mat, NRAM2WRAM, 64, 128, 128 * sizeof(float), false);
+      __bang_load_matrix_async(k_col_wram, k_mat, NRAM2WRAM, 128, 16, 16 * sizeof(float), false);
+      float *out_128x32 = kq_mat;
+      float *out_32x128 = kq_mat + 4096;
+
+      int cur_slot = 0;
+      for (int ga = 0; ga < n_act; ++ga) {
+        const int g = active_g[ga];
+        const int ilo = active_ilo[ga];
+        const int ihi = active_ihi[ga];
+        const int m_g = ihi - ilo;
+        const int hv = hv0 + g;
+        int nxt_slot = (cur_slot == 2) ? 0 : (cur_slot + 1);
+        int prv_slot = (nxt_slot == 2) ? 0 : (nxt_slot + 1);
+
+        if (ga > 0) {
+          // Seamless ga-1 -> ga: S_buf[cur_slot], win_v_bf16, win_z_bf16 ALREADY loaded during ga-1's last i!
+          // Overlap ga's S_buf[nxt_slot] (i=ilo+1) load + beta/decay + V/Z with ga-1's final S & OUT_bat stores!
+          if (m_g > 1) {
+            if (init_bat[ilo + 1]) {
+              __memcpy_async(S_buf[nxt_slot],
+                             state_cache + lslot_bat[ilo + 1] * state_stride0 + (int64_t)hv * 16384,
+                             16384 * sizeof(float), GDRAM2NRAM);
+            } else {
+              __bang_write_value(S_buf[nxt_slot], 16384, 0.0f);
+            }
+          }
+          compute_beta_decay_vec_f32(beta_bat, decay_bat, b_g_bf16[g], a_g_bf16[g],
+                                     neg_exp_A_log_g[g], dt_bias_g[g], bg_tmp1, bg_tmp2, 64);
+        }
+
+        // Compute V_bat & ZG_bat for [ilo..ihi-1] using cached cw_v_g[g] + 4-op FUSION_FMA!
+        __bang_bfloat162float(win_f32 + ilo * 512, win_v_bf16 + ilo * 512, m_g * 512);
+        float *cwv = cw_v_g[g];
+        for (int i = ilo; i < ihi; ++i) {
+          float *w = win_f32 + i * 512;
+          float *dst = V_bat + i * 128;
+          __bang_mul(dst, w, cwv, 128);
+          __bang_fusion(FUSION_FMA, dst, w + 128, cwv + 128, dst, 128, 128);
+          __bang_fusion(FUSION_FMA, dst, w + 256, cwv + 256, dst, 128, 128);
+          __bang_fusion(FUSION_FMA, dst, w + 384, cwv + 384, dst, 128, 128);
+        }
+        vec_silu_fast_f32(V_bat + ilo * 128, V_bat + ilo * 128, bat_tmp, m_g * 128);
+
+        __bang_bfloat162float(ZG_bat + ilo * 128, win_z_bf16 + ilo * 128, m_g * 128);
+        vec_output_gate_fast_f32<GATE_TYPE>(ZG_bat + ilo * 128, ZG_bat + ilo * 128, bat_tmp, m_g * 128);
+        __bang_cycle_mul(ZG_bat + ilo * 128, ZG_bat + ilo * 128, norm_w_f32, m_g * 128, 128);
+
+        __bang_write_value(tmp_16x128, 16 * 128, 0.0f);
+        if (ga == 0) __sync_move();
+
+        // PURE 3-STAGE STATE PIPELINE
+        for (int i = ilo; i < ihi; ++i) {
+          if (i > ilo && cidx_bat[i - 1] > 0 && wslot_bat[i - 1] > 0 && lslot_bat[i - 1] > 0) {
+            __memcpy_async(state_cache + wslot_bat[i - 1] * state_stride0 + (int64_t)hv * 16384,
+                           S_buf[prv_slot], 16384 * sizeof(float), NRAM2GDRAM);
+          }
+          bool nxt_zero = false;
+          if (i > ilo && i + 1 < ihi) {
+            if (init_bat[i + 1]) {
+              __memcpy_async(S_buf[nxt_slot],
+                             state_cache + lslot_bat[i + 1] * state_stride0 + (int64_t)hv * 16384,
+                             16384 * sizeof(float), GDRAM2NRAM);
+            } else {
+              nxt_zero = true;
+            }
+          } else if (i == ihi - 1 && ga + 1 < n_act) {
+            // Seamless ga->ga+1 prefetch: S_buf[nxt_slot] + win_v_bf16 + win_z_bf16 overlapped with last i!
+            if (i == ilo) __sync_compute();  // m_g==1: ensure bf2f(win_v/z) finishes before IO0 overwrites them!
+            const int g_nxt = active_g[ga + 1];
+            const int ilo_n = active_ilo[ga + 1];
+            const int ihi_n = active_ihi[ga + 1];
+            const int m_n = ihi_n - ilo_n;
+            const int hv_nxt = hv0 + g_nxt;
+            const int v_nxt_off = (2 * Hk + hv_nxt) * 128;
+            if (init_bat[ilo_n]) {
+              __memcpy_async(S_buf[nxt_slot],
+                             state_cache + lslot_bat[ilo_n] * state_stride0 + (int64_t)hv_nxt * 16384,
+                             16384 * sizeof(float), GDRAM2NRAM);
+            } else {
+              nxt_zero = true;
+            }
+            for (int r = ilo_n; r < ihi_n; ++r) {
+              bfloat16_t *dv = win_v_bf16 + r * 512;
+              if (init_bat[r]) {
+                const bfloat16_t *c_base = conv_cache + cidx_bat[r] * conv_stride0 + (int64_t)acc_bat[r] * C;
+                __memcpy_async(dv, c_base + v_nxt_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                               128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+              } else {
+                __bang_write_value(dv, 384, (bfloat16_t)0.0f);
+              }
+            }
+            __memcpy_async(win_v_bf16 + ilo_n * 512 + 384,
+                           qkv + (int64_t)(req0 + ilo_n) * qkv_stride + v_nxt_off,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m_n - 1);
+            __memcpy_async(win_z_bf16 + ilo_n * 128,
+                           z + (int64_t)(req0 + ilo_n) * z_stride + (int64_t)hv_nxt * 128,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), m_n - 1);
+          }
+
+          float *S_cur = S_buf[cur_slot];
+          float *vv = V_bat + i * 128;
+          float decay_v = __load_nram(decay_bat + i);
+          float beta_v = __load_nram(beta_bat + i);
+
+          __bang_mul_scalar(S_cur, S_cur, decay_v, 16384);
+          __bang_conv(out_128x32, S_cur, kq_wram, 128, 128, 1, 1, 1, 1, 1, 2 * m);
+          __bang_transpose(out_32x128, out_128x32, 128, 2 * m);
+
+          __bang_sub(delta_vec, vv, out_32x128 + i * 128, 128);
+          __bang_mul_scalar(delta_vec, delta_vec, beta_v, 128);
+          __bang_fusion(FUSION_FMA, bat_tmp + i * 128, delta_vec, kq_dot_bat[i], out_32x128 + (m + i) * 128, 128, 128);
+
+          if (i > ilo) {
+            __bang_write_value(tmp_16x128 + (i - 1) * 128, 128, 0.0f);
+          }
+          __memcpy(tmp_16x128 + i * 128, delta_vec, 128 * sizeof(float), NRAM2NRAM);
+          __bang_transpose(delta_mat, tmp_16x128, 16, 128);
+          __bang_conv_partial(S_cur, delta_mat, k_col_wram, S_cur, 16, 128, 1, 1, 1, 1, 1, 128);
+
+          if (nxt_zero) {
+            __bang_write_value(S_buf[nxt_slot], 16384, 0.0f);
+          }
+          __sync_io_move_compute();
+
+          prv_slot = cur_slot;
+          cur_slot = nxt_slot;
+          nxt_slot = (nxt_slot == 2) ? 0 : (nxt_slot + 1);
+        }
+
+        // Epilogue for ga: store final S_buf[prv_slot], then vectorized RMSNorm + Z-gate + f2bf over m_g rows ONCE!
+        if (cidx_bat[ihi - 1] > 0 && wslot_bat[ihi - 1] > 0 && lslot_bat[ihi - 1] > 0) {
+          __memcpy_async(state_cache + wslot_bat[ihi - 1] * state_stride0 + (int64_t)hv * 16384,
+                         S_buf[prv_slot], 16384 * sizeof(float), NRAM2GDRAM);
+        }
+        for (int i = ilo; i < ihi; ++i) {
+          if (cidx_bat[i] <= 0 || wslot_bat[i] <= 0 || lslot_bat[i] <= 0) {
+            __bang_write_value(bat_tmp + i * 128, 128, 0.0f);
+          }
+        }
+        if (m_g <= 3) {
+          for (int i = ilo; i < ihi; ++i) {
+            float *yv = bat_tmp + i * 128;
+            __bang_square(vec_tmp, yv, 128);
+            float rms_inv = 1.0f / sqrtf(sum_128_f32(vec_tmp) * (1.0f / 128.0f) + GDN_EPS);
+            __bang_mul_scalar(yv, yv, rms_inv, 128);
+          }
+          __bang_mul(bat_tmp + ilo * 128, bat_tmp + ilo * 128, ZG_bat + ilo * 128, m_g * 128);
+          __bang_float2bfloat16_rn(OUT_bat, bat_tmp + ilo * 128, m_g * 128);
+        } else {
+          __memcpy(out_128x32, bat_tmp + ilo * 128, (size_t)(m_g * 128) * sizeof(float), NRAM2NRAM);
+          __bang_write_value(out_128x32 + m_g * 128, (32 - m_g) * 128, 0.0f);
+          __bang_transpose(out_32x128, out_128x32, 32, 128);
+          __bang_square(out_128x32, out_32x128, 32 * 128);
+          __bang_sumpool(vec_tmp, out_128x32, 32, 1, 128, 1, 128);
+          __bang_mul_scalar(vec_tmp, vec_tmp, 1.0f / 128.0f, 32);
+          __bang_add_scalar(vec_tmp, vec_tmp, GDN_EPS, 32);
+          __bang_rsqrt(vec_tmp, vec_tmp, 32);
+          __bang_cycle_mul(out_32x128, out_32x128, vec_tmp, 32 * 128, 32);
+          __bang_transpose(out_128x32, out_32x128, 128, 32);
+          __bang_mul(out_128x32, out_128x32, ZG_bat + ilo * 128, m_g * 128);
+          __bang_float2bfloat16_rn(OUT_bat, out_128x32, m_g * 128);
+        }
+        __sync_compute();
+        __memcpy_async(output + ((int64_t)(req0 + ilo) * Hv + hv) * 128,
+                       OUT_bat, 128 * sizeof(bfloat16_t), NRAM2GDRAM,
+                       (int64_t)Hv * 128 * sizeof(bfloat16_t), 128 * sizeof(bfloat16_t), m_g - 1);
+
+        if (ga + 1 == n_act) {
+          __sync_io();
+        }
+      }
+      hv_pos = hv_tile_end;
+    }
+  }
+  // ============================================================================
+  // PATH 1B: SMALL-B / B=3 BALANCED DECODE (full 32-core Hv parallel)
+  // ============================================================================
+  else if (!is_verify && fixed_q == 1) {
+    const int total_tasks = B * Hv;
+    const int task_start = (total_tasks * tid) / tdim;
+    const int task_end = (total_tasks * (tid + 1)) / tdim;
+
+    int pos = task_start;
+    while (pos < task_end) {
+      const int hv = pos / B;
+      const int hk = hv / group_size;
+      const int hv_end = (hv + 1) * B;
+      int tile_end = (hv_end < task_end) ? hv_end : task_end;
+      if (tile_end - pos > MAX_DEC_TILE) tile_end = pos + MAX_DEC_TILE;
+      const int m = tile_end - pos;
+      const int req0 = pos - hv * B;
+
+      const int q_ch_off = hk * 128;
+      const int k_ch_off = (Hk + hk) * 128;
+      const int v_ch_off = (2 * Hk + hv) * 128;
+
+      // Async-DMA metadata + b/a IN PARALLEL with conv_w load (eliminates 7*m serial scalar GDRAM loads!)
+      __memcpy_async(acc_nram, accepted + req0, (size_t)m * sizeof(int32_t), GDRAM2NRAM);
+      __memcpy_async(init_nram, initial + req0, (size_t)m * sizeof(int8_t), GDRAM2NRAM);
+      __memcpy_async(cidx_nram, conv_indices + req0, (size_t)m * sizeof(int64_t), GDRAM2NRAM);
+      if (m == 1) {
+        __memcpy_async(slots_tile_nram, slots + (int64_t)req0 * slots_stride0,
+                       sizeof(int64_t), GDRAM2NRAM);
+        __memcpy_async(b_g_bf16[0], b_in + (int64_t)req0 * b_stride + hv,
+                       sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(a_g_bf16[0], a_in + (int64_t)req0 * a_stride + hv,
+                       sizeof(bfloat16_t), GDRAM2NRAM);
+      } else {
+        __memcpy_async(slots_tile_nram, slots + (int64_t)req0 * slots_stride0,
+                       sizeof(int64_t), GDRAM2NRAM,
+                       sizeof(int64_t), (size_t)slots_stride0 * sizeof(int64_t), m - 1);
+        __memcpy_async(b_g_bf16[0], b_in + (int64_t)req0 * b_stride + hv,
+                       sizeof(bfloat16_t), GDRAM2NRAM,
+                       sizeof(bfloat16_t), b_stride * sizeof(bfloat16_t), m - 1);
+        __memcpy_async(a_g_bf16[0], a_in + (int64_t)req0 * a_stride + hv,
+                       sizeof(bfloat16_t), GDRAM2NRAM,
+                       sizeof(bfloat16_t), a_stride * sizeof(bfloat16_t), m - 1);
+      }
+
+      if (hv != cached_hv) {
+        cached_hv = hv;
+        neg_exp_A_log = -expf(load_weight_scalar_f32(A_log, hv, a_is_f32));
+        dt_bias_val = load_weight_scalar_f32(dt_bias, hv, dt_is_f32);
+        __memcpy_async(win_v_bf16, conv_w + (int64_t)v_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+        if (hk != cached_hk) {
+          cached_hk = hk;
+          __memcpy_async(win_q_bf16, conv_w + (int64_t)q_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(win_k_bf16, conv_w + (int64_t)k_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+          __sync_io();
+          __bang_bfloat162float(win_f32, win_v_bf16, 512);
+          __bang_transpose(cw_v_g[0], win_f32, 128, 4);
+          __bang_bfloat162float(win_f32, win_q_bf16, 512);
+          __bang_transpose(cw_q, win_f32, 128, 4);
+          __bang_bfloat162float(win_f32, win_k_bf16, 512);
+          __bang_transpose(cw_k, win_f32, 128, 4);
+        } else {
+          __sync_io();
+          __bang_bfloat162float(win_f32, win_v_bf16, 512);
+          __bang_transpose(cw_v_g[0], win_f32, 128, 4);
+        }
+        __sync_move();
+      } else {
+        __sync_io();
+      }
+
+      for (int i = 0; i < m; ++i) {
+        int req = req0 + i;
+        int32_t acc = __load_nram(acc_nram + i) - 1;
+        tok_bat[i] = req;
+        acc_bat[i] = acc;
+        cidx_bat[i] = __load_nram(cidx_nram + i);
+        wslot_bat[i] = __load_nram(slots_tile_nram + i);
+        lslot_bat[i] = (acc <= 0 || wslot_bat[i] <= 0)
+                           ? wslot_bat[i]
+                           : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+        init_bat[i] = (cidx_bat[i] > 0 && wslot_bat[i] > 0 && lslot_bat[i] > 0) ? __load_nram(init_nram + i) : 0;
+      }
+      for (int i = 0; i < m; ++i) {
+        bfloat16_t *dq = win_q_bf16 + i * 512;
+        bfloat16_t *dk = win_k_bf16 + i * 512;
+        bfloat16_t *dv = win_v_bf16 + i * 512;
+        if (init_bat[i]) {
+          const bfloat16_t *c_base = conv_cache + cidx_bat[i] * conv_stride0 + (int64_t)acc_bat[i] * C;
+          __memcpy_async(dq, c_base + q_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          __memcpy_async(dk, c_base + k_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          __memcpy_async(dv, c_base + v_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+        } else {
+          __bang_write_value(dq, 384, (bfloat16_t)0.0f);
+          __bang_write_value(dk, 384, (bfloat16_t)0.0f);
+          __bang_write_value(dv, 384, (bfloat16_t)0.0f);
+        }
+      }
+      __memcpy_async(win_q_bf16 + 384, qkv + (int64_t)req0 * qkv_stride + q_ch_off,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m - 1);
+      __memcpy_async(win_k_bf16 + 384, qkv + (int64_t)req0 * qkv_stride + k_ch_off,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m - 1);
+      __memcpy_async(win_v_bf16 + 384, qkv + (int64_t)req0 * qkv_stride + v_ch_off,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     512 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), m - 1);
+      __memcpy_async(win_z_bf16, z + (int64_t)req0 * z_stride + (int64_t)hv * 128,
+                     128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                     128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), m - 1);
+      if (init_bat[0]) {
+        __memcpy_async(S_buf[0],
+                       state_cache + lslot_bat[0] * state_stride0 + (int64_t)hv * 16384,
+                       16384 * sizeof(float), GDRAM2NRAM);
+      } else {
+        __bang_write_value(S_buf[0], 16384, 0.0f);
+      }
+      compute_beta_decay_vec_f32(beta_bat, decay_bat, b_g_bf16[0], a_g_bf16[0],
+                                 neg_exp_A_log, dt_bias_val, bg_tmp1, bg_tmp2, 64);
+      __sync_io();
+
+      if (m > 1) {
+        if (init_bat[1]) {
+          __memcpy_async(S_buf[1],
+                         state_cache + lslot_bat[1] * state_stride0 + (int64_t)hv * 16384,
+                         16384 * sizeof(float), GDRAM2NRAM);
+        } else {
+          __bang_write_value(S_buf[1], 16384, 0.0f);
+        }
+      }
+
+      __bang_bfloat162float(win_f32, win_q_bf16, m * 512);
+      for (int i = 0; i < m; ++i) {
+        __bang_mul(Q_bat + i * 128, win_f32 + i * 512, cw_q, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, Q_bat + i * 128, win_f32 + i * 512 + 128, cw_q + 128, Q_bat + i * 128, 128, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, Q_bat + i * 128, win_f32 + i * 512 + 256, cw_q + 256, Q_bat + i * 128, 128, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, Q_bat + i * 128, win_f32 + i * 512 + 384, cw_q + 384, Q_bat + i * 128, 128, 128);
+      }
+      vec_silu_fast_f32(Q_bat, Q_bat, bat_tmp, m * 128);
+      __bang_square(bat_tmp, Q_bat, m * 128);
+      for (int i = 0; i < m; ++i) {
+        float inv = GDN_INV_SQRT_128 / sqrtf(sum_128_f32(bat_tmp + i * 128) + GDN_EPS);
+        __bang_mul_scalar(Q_bat + i * 128, Q_bat + i * 128, inv, 128);
+      }
+
+      __bang_bfloat162float(win_f32, win_k_bf16, m * 512);
+      for (int i = 0; i < m; ++i) {
+        __bang_mul(K_bat + i * 128, win_f32 + i * 512, cw_k, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, K_bat + i * 128, win_f32 + i * 512 + 128, cw_k + 128, K_bat + i * 128, 128, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, K_bat + i * 128, win_f32 + i * 512 + 256, cw_k + 256, K_bat + i * 128, 128, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, K_bat + i * 128, win_f32 + i * 512 + 384, cw_k + 384, K_bat + i * 128, 128, 128);
+      }
+      vec_silu_fast_f32(K_bat, K_bat, bat_tmp, m * 128);
+      float kq_dot_bat[MAX_DEC_TILE];
+      __bang_square(bat_tmp, K_bat, m * 128);
+      for (int i = 0; i < m; ++i) {
+        float *kv = K_bat + i * 128;
+        float inv = 1.0f / sqrtf(sum_128_f32(bat_tmp + i * 128) + GDN_EPS);
+        __bang_mul_scalar(kv, kv, inv, 128);
+        __bang_mul(vec_tmp, kv, Q_bat + i * 128, 128);
+        kq_dot_bat[i] = sum_128_f32(vec_tmp);
+      }
+      // Pack ALL m K and Q vectors into kq_wram ONCE before g-loop (48x fewer 32 KiB WRAM loads!)
+      __memcpy(kq_mat, K_bat, (size_t)(m * 128) * sizeof(float), NRAM2NRAM);
+      __memcpy(kq_mat + m * 128, Q_bat, (size_t)(m * 128) * sizeof(float), NRAM2NRAM);
+      if (2 * m < 64) {
+        __bang_write_value(kq_mat + 2 * m * 128, (64 - 2 * m) * 128, 0.0f);
+      }
+      if (m < MAX_DEC_TILE) {
+        __bang_write_value(K_bat + m * 128, (MAX_DEC_TILE - m) * 128, 0.0f);
+      }
+      __bang_transpose(k_mat, K_bat, 16, 128);
+      __sync_compute();
+      __bang_load_matrix_async(kq_wram, kq_mat, NRAM2WRAM, 64, 128, 128 * sizeof(float), false);
+      __bang_load_matrix_async(k_col_wram, k_mat, NRAM2WRAM, 128, 16, 16 * sizeof(float), false);
+      float *out_128x32 = kq_mat;
+      float *out_32x128 = kq_mat + 4096;
+
+      __bang_bfloat162float(win_f32, win_v_bf16, m * 512);
+      for (int i = 0; i < m; ++i) {
+        __bang_mul(V_bat + i * 128, win_f32 + i * 512, cw_v_g[0], 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, V_bat + i * 128, win_f32 + i * 512 + 128, cw_v_g[0] + 128, V_bat + i * 128, 128, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, V_bat + i * 128, win_f32 + i * 512 + 256, cw_v_g[0] + 256, V_bat + i * 128, 128, 128);
+      }
+      for (int i = 0; i < m; ++i) {
+        __bang_fusion(FUSION_FMA, V_bat + i * 128, win_f32 + i * 512 + 384, cw_v_g[0] + 384, V_bat + i * 128, 128, 128);
+      }
+      vec_silu_fast_f32(V_bat, V_bat, bat_tmp, m * 128);
+
+      __bang_bfloat162float(ZG_bat, win_z_bf16, m * 128);
+      vec_output_gate_fast_f32<GATE_TYPE>(ZG_bat, ZG_bat, bat_tmp, m * 128);
+      __bang_cycle_mul(ZG_bat, ZG_bat, norm_w_f32, m * 128, 128);
+
+      __bang_write_value(tmp_16x128, 16 * 128, 0.0f);
+      __sync_move();
+
+      int cur_slot = 0, nxt_slot = 1, prv_slot = 2;
+      for (int i = 0; i < m; ++i) {
+        if (i > 0 && cidx_bat[i - 1] > 0 && wslot_bat[i - 1] > 0 && lslot_bat[i - 1] > 0) {
+          __memcpy_async(state_cache + wslot_bat[i - 1] * state_stride0 + (int64_t)hv * 16384,
+                         S_buf[prv_slot], 16384 * sizeof(float), NRAM2GDRAM);
+        }
+        bool nxt_zero = false;
+        if (i > 0 && i + 1 < m) {
+          if (init_bat[i + 1]) {
+            __memcpy_async(S_buf[nxt_slot],
+                           state_cache + lslot_bat[i + 1] * state_stride0 + (int64_t)hv * 16384,
+                           16384 * sizeof(float), GDRAM2NRAM);
+          } else {
+            nxt_zero = true;
+          }
+        }
+
+        float *S_cur = S_buf[cur_slot];
+        float *vv = V_bat + i * 128;
+        float decay_v = __load_nram(decay_bat + i);
+        float beta_v = __load_nram(beta_bat + i);
+
+        __bang_mul_scalar(S_cur, S_cur, decay_v, 16384);
+        __bang_conv(out_128x32, S_cur, kq_wram, 128, 128, 1, 1, 1, 1, 1, 2 * m);
+        __bang_transpose(out_32x128, out_128x32, 128, 2 * m);
+
+        __bang_sub(delta_vec, vv, out_32x128 + i * 128, 128);
+        __bang_mul_scalar(delta_vec, delta_vec, beta_v, 128);
+        __bang_fusion(FUSION_FMA, bat_tmp + i * 128, delta_vec, kq_dot_bat[i], out_32x128 + (m + i) * 128, 128, 128);
+
+        if (i > 0) {
+          __bang_write_value(tmp_16x128 + (i - 1) * 128, 128, 0.0f);
+        }
+        __memcpy(tmp_16x128 + i * 128, delta_vec, 128 * sizeof(float), NRAM2NRAM);
+        __bang_transpose(delta_mat, tmp_16x128, 16, 128);
+        __bang_conv_partial(S_cur, delta_mat, k_col_wram, S_cur, 16, 128, 1, 1, 1, 1, 1, 128);
+
+        if (nxt_zero) {
+          __bang_write_value(S_buf[nxt_slot], 16384, 0.0f);
+        }
+        __sync_io_move_compute();
+
+        prv_slot = cur_slot;
+        cur_slot = nxt_slot;
+        nxt_slot = (nxt_slot == 2) ? 0 : (nxt_slot + 1);
+      }
+
+      if (cidx_bat[m - 1] > 0 && wslot_bat[m - 1] > 0 && lslot_bat[m - 1] > 0) {
+        __memcpy_async(state_cache + wslot_bat[m - 1] * state_stride0 + (int64_t)hv * 16384,
+                       S_buf[prv_slot], 16384 * sizeof(float), NRAM2GDRAM);
+      }
+      for (int i = 0; i < m; ++i) {
+        if (cidx_bat[i] <= 0 || wslot_bat[i] <= 0 || lslot_bat[i] <= 0) {
+          __bang_write_value(bat_tmp + i * 128, 128, 0.0f);
+        }
+      }
+      if (m <= 3) {
+        for (int i = 0; i < m; ++i) {
+          float *yv = bat_tmp + i * 128;
+          __bang_square(vec_tmp, yv, 128);
+          float rms_inv = 1.0f / sqrtf(sum_128_f32(vec_tmp) * (1.0f / 128.0f) + GDN_EPS);
+          __bang_mul_scalar(yv, yv, rms_inv, 128);
+        }
+        __bang_mul(bat_tmp, bat_tmp, ZG_bat, m * 128);
+        __bang_float2bfloat16_rn(OUT_bat, bat_tmp, m * 128);
+      } else {
+        __memcpy(out_128x32, bat_tmp, (size_t)(m * 128) * sizeof(float), NRAM2NRAM);
+        __bang_write_value(out_128x32 + m * 128, (32 - m) * 128, 0.0f);
+        __bang_transpose(out_32x128, out_128x32, 32, 128);
+        __bang_square(out_128x32, out_32x128, 32 * 128);
+        __bang_sumpool(vec_tmp, out_128x32, 32, 1, 128, 1, 128);
+        __bang_mul_scalar(vec_tmp, vec_tmp, 1.0f / 128.0f, 32);
+        __bang_add_scalar(vec_tmp, vec_tmp, GDN_EPS, 32);
+        __bang_rsqrt(vec_tmp, vec_tmp, 32);
+        __bang_cycle_mul(out_32x128, out_32x128, vec_tmp, 32 * 128, 32);
+        __bang_transpose(out_128x32, out_32x128, 128, 32);
+        __bang_mul(out_128x32, out_128x32, ZG_bat, m * 128);
+        __bang_float2bfloat16_rn(OUT_bat, out_128x32, m * 128);
+      }
+      __sync_compute();
+      __memcpy_async(output + ((int64_t)req0 * Hv + hv) * 128,
+                     OUT_bat, 128 * sizeof(bfloat16_t), NRAM2GDRAM,
+                     (int64_t)Hv * 128 * sizeof(bfloat16_t), 128 * sizeof(bfloat16_t), m - 1);
+      __sync_io();
+
+      pos = tile_end;
+    }
+  }
+  // ============================================================================
+  // PATH 2A: TILED ASYNC-DMA CROSS-REQ ZERO-DRAIN 3-DEEP Eng9 VERIFY (q in 1..8)
+  // Eliminates 174us (22.6%) scalar b/a loads + 16x req IO drains + in_flight>=2 stalls!
+  // ============================================================================
+  else if (is_verify && fixed_q > 0 && fixed_q <= MAX_VER_TILE && balanced_gqa) {
+    const int total_gqa = B * Hk;
+    const int gqa_start = (total_gqa * tid) / tdim;
+    const int gqa_end = (total_gqa * (tid + 1)) / tdim;
+    const int cnt = fixed_q;
+    const int elems = cnt * 128;
+    const int slots_cols = cnt;  // Strictly within slots.size(1) >= cnt for 100% bounds safety!
+
+    int pos = gqa_start;
+    while (pos < gqa_end) {
+      const int hk = pos / B;
+      const int hk_end = (hk + 1) * B;
+      int tile_end = (hk_end < gqa_end) ? hk_end : gqa_end;
+      if (tile_end - pos > MAX_DEC_TILE) tile_end = pos + MAX_DEC_TILE;
+      const int m = tile_end - pos;
+      const int req0 = pos - hk * B;
+      const int hv0 = hk * group_size;
+      const int q_ch_off = hk * 128;
+      const int k_ch_off = (Hk + hk) * 128;
+      const int v0_ch_off = (2 * Hk + hv0) * 128;
+      const int seq_start0 = req0 * cnt;
+      const int total_rows = m * cnt;
+
+      // Batch-DMA ALL metadata + ALL m*cnt rows of b_in & a_in IN PARALLEL with conv_w!
+      __memcpy_async(acc_nram, accepted + req0, (size_t)m * sizeof(int32_t), GDRAM2NRAM);
+      __memcpy_async(init_nram, initial + req0, (size_t)m * sizeof(int8_t), GDRAM2NRAM);
+      __memcpy_async(cidx_nram, conv_indices + req0, (size_t)m * sizeof(int64_t), GDRAM2NRAM);
+      __memcpy_async(slots_tile_nram, slots + (int64_t)req0 * slots_stride0,
+                     (size_t)slots_cols * sizeof(int64_t), GDRAM2NRAM,
+                     (size_t)slots_cols * sizeof(int64_t), slots_stride0 * sizeof(int64_t), m - 1);
+      __memcpy_async(b_raw_nram, b_in + (int64_t)seq_start0 * b_stride + hv0,
+                     (size_t)group_size * sizeof(bfloat16_t), GDRAM2NRAM,
+                     4 * sizeof(bfloat16_t), b_stride * sizeof(bfloat16_t), total_rows - 1);
+      __memcpy_async(a_raw_nram, a_in + (int64_t)seq_start0 * a_stride + hv0,
+                     (size_t)group_size * sizeof(bfloat16_t), GDRAM2NRAM,
+                     4 * sizeof(bfloat16_t), a_stride * sizeof(bfloat16_t), total_rows - 1);
+
+      if (hk != cached_hk) {
+        cached_hk = hk;
+        __memcpy_async(win_q_bf16, conv_w + (int64_t)q_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(win_k_bf16, conv_w + (int64_t)k_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+        for (int g = 0; g < group_size; ++g) {
+          int v_off = (2 * Hk + hv0 + g) * 128;
+          __memcpy_async(win_v_bf16 + g * 512, conv_w + (int64_t)v_off * 4,
+                         512 * sizeof(bfloat16_t), GDRAM2NRAM);
+          neg_exp_A_log_g[g] = -expf(load_weight_scalar_f32(A_log, hv0 + g, a_is_f32));
+          dt_bias_g[g] = load_weight_scalar_f32(dt_bias, hv0 + g, dt_is_f32);
+        }
+        __sync_io();
+        __bang_bfloat162float(win_f32, win_q_bf16, 512);
+        __bang_transpose(cw_q, win_f32, 128, 4);
+        __bang_bfloat162float(win_f32, win_k_bf16, 512);
+        __bang_transpose(cw_k, win_f32, 128, 4);
+        for (int g = 0; g < group_size; ++g) {
+          __bang_bfloat162float(win_f32, win_v_bf16 + g * 512, 512);
+          __bang_transpose(cw_v_g[g], win_f32, 128, 4);
+        }
+        __sync_compute();
+      } else {
+        __sync_io();
+      }
+
+      // Unpack ALL m requests' metadata from NRAM + compute ALL m*cnt beta & decay ONCE per G-head!
+      // (3 vector calls per tile instead of 48 -> eliminates 124us beta/decay hotspot while keeping S_buf[3]!)
+      for (int i = 0; i < m; ++i) {
+        int32_t acc = __load_nram(acc_nram + i) - 1;
+        acc_bat[i] = acc;
+        cidx_bat[i] = __load_nram(cidx_nram + i);
+        int64_t slot0_i = __load_nram(slots_tile_nram + i * slots_cols);
+        if (acc <= 0 || slot0_i <= 0) {
+          lslot_bat[i] = slot0_i;
+        } else if (acc < slots_cols) {
+          lslot_bat[i] = __load_nram(slots_tile_nram + i * slots_cols + acc);
+        } else {
+          lslot_bat[i] = __load_gdram(slots + (int64_t)(req0 + i) * slots_stride0 + acc);
+        }
+        init_bat[i] = (cidx_bat[i] > 0 && slot0_i > 0 && lslot_bat[i] > 0) ? __load_nram(init_nram + i) : 0;
+      }
+      for (int r = 0; r < total_rows; ++r) {
+        for (int gg = 0; gg < group_size; ++gg) {
+          __store_nram(b_g_bf16[gg] + r, __load_nram(b_raw_nram + r * 4 + gg));
+          __store_nram(a_g_bf16[gg] + r, __load_nram(a_raw_nram + r * 4 + gg));
+        }
+      }
+      const int bg_pad = ((total_rows + 63) / 64) * 64;
+
+      // Prefetch i=0's Q, K, V0, Z0, S_buf[0] overlapped with tile-batched beta/decay!
+      int cur = 0;
+      int in_flight = 0;
+      {
+        const int seq_start = seq_start0;
+        if (init_bat[0]) {
+          const bfloat16_t *c_base = conv_cache + cidx_bat[0] * conv_stride0 + (int64_t)acc_bat[0] * C;
+          __memcpy_async(win_q_bf16, c_base + q_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          __memcpy_async(win_k_bf16, c_base + k_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          __memcpy_async(win_v_bf16, c_base + v0_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                         128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+          __memcpy_async(S_buf[0],
+                         state_cache + lslot_bat[0] * state_stride0 + (int64_t)hv0 * 16384,
+                         16384 * sizeof(float), GDRAM2NRAM);
+        } else {
+          __bang_write_value(win_q_bf16, 384, (bfloat16_t)0.0f);
+          __bang_write_value(win_k_bf16, 384, (bfloat16_t)0.0f);
+          __bang_write_value(win_v_bf16, 384, (bfloat16_t)0.0f);
+          __bang_write_value(S_buf[0], 16384, 0.0f);
+        }
+        __memcpy_async(win_q_bf16 + 384, qkv + (int64_t)seq_start * qkv_stride + q_ch_off,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+        __memcpy_async(win_k_bf16 + 384, qkv + (int64_t)seq_start * qkv_stride + k_ch_off,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+        __memcpy_async(win_v_bf16 + 384, qkv + (int64_t)seq_start * qkv_stride + v0_ch_off,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+        __memcpy_async(win_z_bf16, z + (int64_t)seq_start * z_stride + (int64_t)hv0 * 128,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), cnt - 1);
+        for (int gg = 0; gg < group_size; ++gg) {
+          compute_beta_decay_vec_f32(beta_tile[gg], decay_tile[gg], b_g_bf16[gg], a_g_bf16[gg],
+                                     neg_exp_A_log_g[gg], dt_bias_g[gg], bg_tmp1, bg_tmp2, bg_pad);
+        }
+      }
+
+      // CROSS-REQ ZERO-DRAIN LOOP ACROSS ALL m REQUESTS x G V-HEADS!
+      for (int i = 0; i < m; ++i) {
+        const int seq_start = seq_start0 + i * cnt;
+        const int64_t cidx = cidx_bat[i];
+        const int32_t acc = acc_bat[i];
+        const bool init_flag = (init_bat[i] != 0);
+        const int64_t load_slot = lslot_bat[i];
+
+        __sync_io();
+        in_flight = 0;
+        if (i > 0 && !init_flag) {
+          __bang_write_value(win_q_bf16, 384, (bfloat16_t)0.0f);
+          __bang_write_value(win_k_bf16, 384, (bfloat16_t)0.0f);
+          __bang_write_value(win_v_bf16, 384, (bfloat16_t)0.0f);
+          __bang_write_value(S_buf[cur], 16384, 0.0f);
+        }
+
+        for (int t = 0; t < cnt; ++t) {
+          wslot_bat[t] = __load_nram(slots_tile_nram + i * slots_cols + t);
+        }
+
+        // Compute Q_bat & K_bat ONCE for all G V-heads (wide elems cycle_mul + add, zero 128-elem RAW stalls!)
+        __bang_bfloat162float(win_f32, win_q_bf16, (3 + cnt) * 128);
+        __bang_cycle_mul(Q_bat,   win_f32,       cw_q,       elems, 128);
+        __bang_cycle_mul(bat_tmp, win_f32 + 128, cw_q + 128, elems, 128);
+        __bang_add(Q_bat, Q_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 256, cw_q + 256, elems, 128);
+        __bang_add(Q_bat, Q_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 384, cw_q + 384, elems, 128);
+        __bang_add(Q_bat, Q_bat, bat_tmp, elems);
+        vec_silu_fast_f32(Q_bat, Q_bat, bat_tmp, elems);
+        __bang_square(bat_tmp, Q_bat, elems);
+        for (int t = 0; t < cnt; ++t) {
+          float inv = GDN_INV_SQRT_128 / sqrtf(sum_128_f32(bat_tmp + t * 128) + GDN_EPS);
+          __bang_mul_scalar(Q_bat + t * 128, Q_bat + t * 128, inv, 128);
+        }
+
+        __bang_bfloat162float(win_f32, win_k_bf16, (3 + cnt) * 128);
+        __bang_cycle_mul(K_bat,   win_f32,       cw_k,       elems, 128);
+        __bang_cycle_mul(bat_tmp, win_f32 + 128, cw_k + 128, elems, 128);
+        __bang_add(K_bat, K_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 256, cw_k + 256, elems, 128);
+        __bang_add(K_bat, K_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 384, cw_k + 384, elems, 128);
+        __bang_add(K_bat, K_bat, bat_tmp, elems);
+        vec_silu_fast_f32(K_bat, K_bat, bat_tmp, elems);
+        __bang_square(bat_tmp, K_bat, elems);
+        for (int t = 0; t < cnt; ++t) {
+          float inv = 1.0f / sqrtf(sum_128_f32(bat_tmp + t * 128) + GDN_EPS);
+          __bang_mul_scalar(K_bat + t * 128, K_bat + t * 128, inv, 128);
+        }
+
+        __memcpy(kq_mat, K_bat, (size_t)elems * sizeof(float), NRAM2NRAM);
+        __memcpy(kq_mat + elems, Q_bat, (size_t)elems * sizeof(float), NRAM2NRAM);
+        if (2 * cnt < 16) {
+          __bang_write_value(kq_mat + 2 * elems, (16 - 2 * cnt) * 128, 0.0f);
+        }
+        if (cnt < 16) {
+          __bang_write_value(K_bat + elems, (16 - cnt) * 128, 0.0f);
+        }
+        __bang_transpose(k_mat, K_bat, 16, 128);
+        __sync_compute();
+        __bang_load_matrix_async(kq_wram, kq_mat, NRAM2WRAM, 64, 128, 128 * sizeof(float), false);
+        __bang_load_matrix_async(k_col_wram, k_mat, NRAM2WRAM, 128, 16, 16 * sizeof(float), false);
+
+        float kk_dot[MAX_VER_TILE][MAX_VER_TILE];
+        float kq_dot[MAX_VER_TILE][MAX_VER_TILE];
+        for (int t = 0; t < cnt; ++t) {
+          float *kt = K_bat + t * 128;
+          float *qt = Q_bat + t * 128;
+          for (int j = 0; j < t; ++j) {
+            __bang_mul(vec_tmp, K_bat + j * 128, kt, 128);
+            kk_dot[t][j] = sum_128_f32(vec_tmp);
+          }
+          for (int j = 0; j <= t; ++j) {
+            __bang_mul(vec_tmp, K_bat + j * 128, qt, 128);
+            kq_dot[t][j] = sum_128_f32(vec_tmp);
+          }
+        }
+        __sync_move();
+
+        for (int g = 0; g < group_size; ++g) {
+          const int hv = hv0 + g;
+          // Hoist scalar decay/beta loads & rel_dec BEFORE IO sync + SIMD queue (0 scalar stalls!)
+          float D_cum[MAX_VER_TILE];
+          float rel_dec[MAX_VER_TILE][MAX_VER_TILE];
+          float d_loc[MAX_VER_TILE];
+          float b_loc[MAX_VER_TILE];
+          const int row_base = i * cnt;
+          for (int t = 0; t < cnt; ++t) {
+            d_loc[t] = __load_nram(decay_tile[g] + row_base + t);
+            b_loc[t] = __load_nram(beta_tile[g] + row_base + t);
+            D_cum[t] = (t == 0) ? d_loc[0] : (D_cum[t - 1] * d_loc[t]);
+            rel_dec[t][t] = 1.0f;
+            for (int j = 0; j < t; ++j) {
+              rel_dec[j][t] = rel_dec[j][t - 1] * d_loc[t];
+            }
+          }
+
+          if (g > 0) {
+            __sync_io();
+            in_flight = 0;
+            if (!init_flag) {
+              __bang_write_value(win_v_bf16, 384, (bfloat16_t)0.0f);
+              __bang_write_value(S_buf[cur], 16384, 0.0f);
+            }
+          }
+
+          float *cwv = cw_v_g[g];
+          // Convert BOTH win_v and win_z to FP32 FIRST so win_v_bf16 & win_z_bf16 become free after 2 tiny bf2f ops!
+          __bang_bfloat162float(win_f32, win_v_bf16, (3 + cnt) * 128);
+          __bang_bfloat162float(ZG_bat, win_z_bf16, elems);
+          __sync_compute();
+
+          // EARLY PREFETCH of next head's (or next req's) conv/qkv/z windows!
+          // Overlaps with g's ENTIRE V conv1d + V SiLU + Z sigmoid + __bang_conv + delta/y + RMSNorm + S_out!
+          if (g + 1 < group_size) {
+            const int hv_nxt = hv + 1;
+            const int v_nxt_off = (2 * Hk + hv_nxt) * 128;
+            if (init_flag) {
+              const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+              __memcpy_async(win_v_bf16, c_base + v_nxt_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                             128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+            }
+            __memcpy_async(win_v_bf16 + 384, qkv + (int64_t)seq_start * qkv_stride + v_nxt_off,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+            __memcpy_async(win_z_bf16, z + (int64_t)seq_start * z_stride + (int64_t)hv_nxt * 128,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), cnt - 1);
+          } else if (i + 1 < m) {
+            const int ni = i + 1;
+            const int n_seq = seq_start0 + ni * cnt;
+            if (init_bat[ni]) {
+              const bfloat16_t *c_base = conv_cache + cidx_bat[ni] * conv_stride0 + (int64_t)acc_bat[ni] * C;
+              __memcpy_async(win_q_bf16, c_base + q_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                             128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+              __memcpy_async(win_k_bf16, c_base + k_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                             128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+              __memcpy_async(win_v_bf16, c_base + v0_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                             128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+            }
+            __memcpy_async(win_q_bf16 + 384, qkv + (int64_t)n_seq * qkv_stride + q_ch_off,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+            __memcpy_async(win_k_bf16 + 384, qkv + (int64_t)n_seq * qkv_stride + k_ch_off,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+            __memcpy_async(win_v_bf16 + 384, qkv + (int64_t)n_seq * qkv_stride + v0_ch_off,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+            __memcpy_async(win_z_bf16, z + (int64_t)n_seq * z_stride + (int64_t)hv0 * 128,
+                           128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                           128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), cnt - 1);
+          }
+
+          __bang_conv(out_128x16, S_buf[cur], kq_wram, 128, 128, 1, 1, 1, 1, 1, 2 * cnt);
+          __sync_compute();
+          __bang_transpose(out_16x128, out_128x16, 128, 2 * cnt);
+
+          // Compute V conv1d + SiLU + Z sigmoid + norm_w IN PARALLEL with out_16x128 MV transpose AND win_v/z IO!
+          __bang_cycle_mul(V_bat,   win_f32,       cwv,       elems, 128);
+          __bang_cycle_mul(bat_tmp, win_f32 + 128, cwv + 128, elems, 128);
+          __bang_add(V_bat, V_bat, bat_tmp, elems);
+          __bang_cycle_mul(bat_tmp, win_f32 + 256, cwv + 256, elems, 128);
+          __bang_add(V_bat, V_bat, bat_tmp, elems);
+          __bang_cycle_mul(bat_tmp, win_f32 + 384, cwv + 384, elems, 128);
+          __bang_add(V_bat, V_bat, bat_tmp, elems);
+          vec_silu_fast_f32(V_bat, V_bat, bat_tmp, elems);
+
+          vec_output_gate_fast_f32<GATE_TYPE>(ZG_bat, ZG_bat, bat_tmp, elems);
+          __bang_cycle_mul(ZG_bat, ZG_bat, norm_w_f32, elems, 128);
+          __sync_move();
+
+          // Compute deltas directly into tmp_16x128[0..cnt-1] (rows cnt..15 remain 0.0f forever!),
+          // then issue ONE 16x128 MV transpose -> out_128x16 hidden behind y + RMSNorm + Z-gate + f2bf!
+          for (int t = 0; t < cnt; ++t) {
+            float *dt = tmp_16x128 + t * 128;
+            __bang_mul_scalar(delta_vec, out_16x128 + t * 128, D_cum[t], 128);
+            for (int j = 0; j < t; ++j) {
+              float coeff = rel_dec[j][t] * kk_dot[t][j];
+              __bang_fusion(FUSION_FMA, delta_vec, tmp_16x128 + j * 128, coeff, delta_vec, 128, 128);
+            }
+            __bang_sub(dt, V_bat + t * 128, delta_vec, 128);
+            __bang_mul_scalar(dt, dt, b_loc[t], 128);
+          }
+          __sync_compute();
+          __bang_transpose(out_128x16, tmp_16x128, 16, 128);
+
+          for (int t = 0; t < cnt; ++t) {
+            __bang_mul_scalar(bat_tmp + t * 128, out_16x128 + (cnt + t) * 128, D_cum[t], 128);
+          }
+          for (int j = 0; j < cnt; ++j) {
+            float *dj = tmp_16x128 + j * 128;
+            for (int t = j; t < cnt; ++t) {
+              float coeff = rel_dec[j][t] * kq_dot[t][j];
+              __bang_fusion(FUSION_FMA, bat_tmp + t * 128, dj, coeff, bat_tmp + t * 128, 128, 128);
+            }
+          }
+          __bang_square(V_bat, bat_tmp, elems);
+          for (int t = 0; t < cnt; ++t) {
+            float rms_inv = 1.0f / sqrtf(sum_128_f32(V_bat + t * 128) * (1.0f / 128.0f) + GDN_EPS);
+            __bang_mul_scalar(bat_tmp + t * 128, bat_tmp + t * 128, rms_inv, 128);
+          }
+          __bang_mul(bat_tmp, bat_tmp, ZG_bat, elems);
+          if (cidx > 0 && wslot_bat[0] > 0 && load_slot > 0) {
+            __bang_float2bfloat16_rn(OUT_bat, bat_tmp, elems);
+          } else {
+            __bang_write_value(OUT_bat, elems, (bfloat16_t)0.0f);
+          }
+          __sync_compute();
+          __memcpy_async(output + ((int64_t)seq_start * Hv + hv) * 128,
+                         OUT_bat, 128 * sizeof(bfloat16_t), NRAM2GDRAM,
+                         (int64_t)Hv * 128 * sizeof(bfloat16_t), 128 * sizeof(bfloat16_t), cnt - 1);
+          __sync_move();
+
+          // 3-deep store pipeline + ZERO-MV/ZERO-COPY col_mask_32 delta_mat + early 64 KiB S_0 prefetch!
+          bool s0_prefetched = false;
+          int next_cur = 0;
+          for (int t = 0; t < cnt; ++t) {
+            int nxt = (cur == 2) ? 0 : (cur + 1);
+            if (in_flight >= 3) {
+              __sync_io();
+              in_flight = 0;
+            }
+            if (t == cnt - 1 && in_flight <= 1) {
+              int free_slot = (nxt == 2) ? 0 : (nxt + 1);
+              if (g + 1 < group_size) {
+                if (init_flag) {
+                  __memcpy_async(S_buf[free_slot],
+                                 state_cache + load_slot * state_stride0 + (int64_t)(hv + 1) * 16384,
+                                 16384 * sizeof(float), GDRAM2NRAM);
+                }
+                s0_prefetched = true;
+                next_cur = free_slot;
+              } else if (i + 1 < m) {
+                if (init_bat[i + 1]) {
+                  __memcpy_async(S_buf[free_slot],
+                                 state_cache + lslot_bat[i + 1] * state_stride0 + (int64_t)hv0 * 16384,
+                                 16384 * sizeof(float), GDRAM2NRAM);
+                }
+                s0_prefetched = true;
+                next_cur = free_slot;
+              }
+            }
+            float *S_in = S_buf[cur];
+            float *S_out = S_buf[nxt];
+            __bang_cycle_mul(delta_mat, out_128x16, col_mask_32[t], 2048, 32);
+            __bang_mul_scalar(S_out, S_in, d_loc[t], 16384);
+            __bang_conv_partial(S_out, delta_mat, k_col_wram, S_out, 16, 128, 1, 1, 1, 1, 1, 128);
+            __sync_compute();
+            if (cidx > 0 && wslot_bat[0] > 0 && load_slot > 0 && wslot_bat[t] > 0) {
+              __memcpy_async(state_cache + wslot_bat[t] * state_stride0 + (int64_t)hv * 16384,
+                             S_out, 16384 * sizeof(float), NRAM2GDRAM);
+              in_flight++;
+            }
+            cur = nxt;
+          }
+
+          if (s0_prefetched) {
+            cur = next_cur;
+          } else if (g + 1 < group_size) {
+            if (in_flight >= 3) {
+              __sync_io();
+              in_flight = 0;
+            }
+            next_cur = (cur == 2) ? 0 : (cur + 1);
+            if (init_flag) {
+              __memcpy_async(S_buf[next_cur],
+                             state_cache + load_slot * state_stride0 + (int64_t)(hv + 1) * 16384,
+                             16384 * sizeof(float), GDRAM2NRAM);
+            }
+            cur = next_cur;
+          } else if (i + 1 < m) {
+            if (in_flight >= 3) {
+              __sync_io();
+              in_flight = 0;
+            }
+            next_cur = (cur == 2) ? 0 : (cur + 1);
+            if (init_bat[i + 1]) {
+              __memcpy_async(S_buf[next_cur],
+                             state_cache + lslot_bat[i + 1] * state_stride0 + (int64_t)hv0 * 16384,
+                             16384 * sizeof(float), GDRAM2NRAM);
+            }
+            cur = next_cur;
+          } else {
+            __sync_io();
+            in_flight = 0;
+          }
+        }
+      }
+      pos = tile_end;
+    }
+  }
+  // ============================================================================
+  // PATH 2B: GENERAL Eng9 VERIFY / VARLEN (small B, B=3, K > 7, or varlen q)
+  // ============================================================================
+  else {
+    const int total_tasks = B * Hv;
+    const int task_start = (total_tasks * tid) / tdim;
+    const int task_end = (total_tasks * (tid + 1)) / tdim;
+    const int n_tasks = task_end - task_start;
+
+    for (int k = 0; k < n_tasks; ++k) {
+      const int idx = task_start + k;
+      const int hv = idx / B;
+      const int req = idx - hv * B;
+      const int hk = hv / group_size;
+
+      const int q_ch_off = hk * 128;
+      const int k_ch_off = (Hk + hk) * 128;
+      const int v_ch_off = (2 * Hk + hv) * 128;
+
+      int seq_start, q;
+      if (fixed_q > 0) {
+        seq_start = req * fixed_q;
+        q = fixed_q;
+      } else {
+        seq_start = __load_gdram(starts + req);
+        q = __load_gdram(starts + req + 1) - seq_start;
+      }
+
+      if (q <= 0) continue;
+      const int64_t cidx = __load_gdram(conv_indices + req);
+      const int32_t acc = __load_gdram(accepted + req) - 1;
+      const int64_t slot0 = __load_gdram(slots + (int64_t)req * slots_stride0);
+      const int64_t load_slot =
+          (acc <= 0 || slot0 <= 0) ? slot0 : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+      const bool valid_slot = (cidx > 0 && slot0 > 0 && load_slot > 0);
+      const bool init_flag = valid_slot && (__load_gdram(initial + req) != 0);
+
+      int cur = 0;
+      if (init_flag) {
+        __memcpy_async(S_buf[0],
+                       state_cache + load_slot * state_stride0 + (int64_t)hv * 16384,
+                       16384 * sizeof(float), GDRAM2NRAM);
+      } else {
+        __bang_write_value(S_buf[0], 16384, 0.0f);
+      }
+
+      if (hv != cached_hv) {
+        cached_hv = hv;
+        neg_exp_A_log = -expf(load_weight_scalar_f32(A_log, hv, a_is_f32));
+        dt_bias_val = load_weight_scalar_f32(dt_bias, hv, dt_is_f32);
+        __memcpy_async(win_v_bf16, conv_w + (int64_t)v_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+        if (hk != cached_hk) {
+          cached_hk = hk;
+          __memcpy_async(win_q_bf16, conv_w + (int64_t)q_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(win_k_bf16, conv_w + (int64_t)k_ch_off * 4, 512 * sizeof(bfloat16_t), GDRAM2NRAM);
+          __sync_io();
+          __bang_bfloat162float(win_f32, win_v_bf16, 512);
+          __bang_transpose(cw_v_g[0], win_f32, 128, 4);
+          __bang_bfloat162float(win_f32, win_q_bf16, 512);
+          __bang_transpose(cw_q, win_f32, 128, 4);
+          __bang_bfloat162float(win_f32, win_k_bf16, 512);
+          __bang_transpose(cw_k, win_f32, 128, 4);
+        } else {
+          __sync_io();
+          __bang_bfloat162float(win_f32, win_v_bf16, 512);
+          __bang_transpose(cw_v_g[0], win_f32, 128, 4);
+        }
+        __sync_compute();
+      }
+
+      if (init_flag) {
+        const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+        __memcpy_async(h_q, c_base + q_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+        __memcpy_async(h_k, c_base + k_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+        __memcpy_async(h_v, c_base + v_ch_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), (int64_t)C * sizeof(bfloat16_t), 2);
+      } else {
+        __bang_write_value(h_q, 384, (bfloat16_t)0.0f);
+        __bang_write_value(h_k, 384, (bfloat16_t)0.0f);
+        __bang_write_value(h_v, 384, (bfloat16_t)0.0f);
+      }
+
+      int total_ver_writes = 0;
+
+      for (int t0 = 0; t0 < q; t0 += MAX_VER_TILE) {
+        int cnt = (t0 + MAX_VER_TILE <= q) ? MAX_VER_TILE : (q - t0);
+        int elems = cnt * 128;
+
+        for (int i = 0; i < cnt; ++i) {
+          int tok = seq_start + t0 + i;
+          __store_nram(b_g_bf16[0] + i, __load_gdram(b_in + (int64_t)tok * b_stride + hv));
+          __store_nram(a_g_bf16[0] + i, __load_gdram(a_in + (int64_t)tok * a_stride + hv));
+          if (is_verify) {
+            wslot_bat[i] = __load_gdram(slots + (int64_t)req * slots_stride0 + t0 + i);
+          }
+        }
+        __memcpy_async(win_q_bf16 + 384, qkv + (int64_t)(seq_start + t0) * qkv_stride + q_ch_off,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+        __memcpy_async(win_k_bf16 + 384, qkv + (int64_t)(seq_start + t0) * qkv_stride + k_ch_off,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+        __memcpy_async(win_v_bf16 + 384, qkv + (int64_t)(seq_start + t0) * qkv_stride + v_ch_off,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), qkv_stride * sizeof(bfloat16_t), cnt - 1);
+        __memcpy_async(win_z_bf16, z + (int64_t)(seq_start + t0) * z_stride + (int64_t)hv * 128,
+                       128 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       128 * sizeof(bfloat16_t), z_stride * sizeof(bfloat16_t), cnt - 1);
+        compute_beta_decay_vec_f32(beta_bat, decay_bat, b_g_bf16[0], a_g_bf16[0],
+                                   neg_exp_A_log, dt_bias_val, bg_tmp1, bg_tmp2, 64);
+        __sync_io();
+
+        __memcpy(win_q_bf16, h_q, 384 * sizeof(bfloat16_t), NRAM2NRAM);
+        if (t0 + cnt < q) __memcpy(h_q, win_q_bf16 + elems, 384 * sizeof(bfloat16_t), NRAM2NRAM);
+        __bang_bfloat162float(win_f32, win_q_bf16, (3 + cnt) * 128);
+        __bang_cycle_mul(Q_bat, win_f32, cw_q, elems, 128);
+        __bang_cycle_mul(bat_tmp, win_f32 + 128, cw_q + 128, elems, 128);
+        __bang_add(Q_bat, Q_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 256, cw_q + 256, elems, 128);
+        __bang_add(Q_bat, Q_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 384, cw_q + 384, elems, 128);
+        __bang_add(Q_bat, Q_bat, bat_tmp, elems);
+        vec_silu_fast_f32(Q_bat, Q_bat, bat_tmp, elems);
+        for (int i = 0; i < cnt; ++i) {
+          float *qv = Q_bat + i * 128;
+          __bang_square(vec_tmp, qv, 128);
+          float inv = GDN_INV_SQRT_128 / sqrtf(sum_128_f32(vec_tmp) + GDN_EPS);
+          __bang_mul_scalar(qv, qv, inv, 128);
+        }
+
+        __memcpy(win_k_bf16, h_k, 384 * sizeof(bfloat16_t), NRAM2NRAM);
+        if (t0 + cnt < q) __memcpy(h_k, win_k_bf16 + elems, 384 * sizeof(bfloat16_t), NRAM2NRAM);
+        __bang_bfloat162float(win_f32, win_k_bf16, (3 + cnt) * 128);
+        __bang_cycle_mul(K_bat, win_f32, cw_k, elems, 128);
+        __bang_cycle_mul(bat_tmp, win_f32 + 128, cw_k + 128, elems, 128);
+        __bang_add(K_bat, K_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 256, cw_k + 256, elems, 128);
+        __bang_add(K_bat, K_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 384, cw_k + 384, elems, 128);
+        __bang_add(K_bat, K_bat, bat_tmp, elems);
+        vec_silu_fast_f32(K_bat, K_bat, bat_tmp, elems);
+        for (int i = 0; i < cnt; ++i) {
+          float *kv = K_bat + i * 128;
+          __bang_square(vec_tmp, kv, 128);
+          float inv = 1.0f / sqrtf(sum_128_f32(vec_tmp) + GDN_EPS);
+          __bang_mul_scalar(kv, kv, inv, 128);
+        }
+        __memcpy(kq_mat, K_bat, (size_t)elems * sizeof(float), NRAM2NRAM);
+        __memcpy(kq_mat + elems, Q_bat, (size_t)elems * sizeof(float), NRAM2NRAM);
+        if (2 * cnt < 16) {
+          __bang_write_value(kq_mat + 2 * elems, (16 - 2 * cnt) * 128, 0.0f);
+        }
+        if (cnt < 16) {
+          __bang_write_value(K_bat + elems, (16 - cnt) * 128, 0.0f);
+        }
+        __bang_transpose(k_mat, K_bat, 16, 128);
+        __sync_compute();
+        __bang_load_matrix_async(kq_wram, kq_mat, NRAM2WRAM, 64, 128, 128 * sizeof(float), false);
+        __bang_load_matrix_async(k_col_wram, k_mat, NRAM2WRAM, 128, 16, 16 * sizeof(float), false);
+
+        __memcpy(win_v_bf16, h_v, 384 * sizeof(bfloat16_t), NRAM2NRAM);
+        if (t0 + cnt < q) __memcpy(h_v, win_v_bf16 + elems, 384 * sizeof(bfloat16_t), NRAM2NRAM);
+        __bang_bfloat162float(win_f32, win_v_bf16, (3 + cnt) * 128);
+        __bang_cycle_mul(V_bat, win_f32, cw_v_g[0], elems, 128);
+        __bang_cycle_mul(bat_tmp, win_f32 + 128, cw_v_g[0] + 128, elems, 128);
+        __bang_add(V_bat, V_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 256, cw_v_g[0] + 256, elems, 128);
+        __bang_add(V_bat, V_bat, bat_tmp, elems);
+        __bang_cycle_mul(bat_tmp, win_f32 + 384, cw_v_g[0] + 384, elems, 128);
+        __bang_add(V_bat, V_bat, bat_tmp, elems);
+        vec_silu_fast_f32(V_bat, V_bat, bat_tmp, elems);
+
+        __bang_bfloat162float(ZG_bat, win_z_bf16, elems);
+        vec_output_gate_fast_f32<GATE_TYPE>(ZG_bat, ZG_bat, bat_tmp, elems);
+        __bang_cycle_mul(ZG_bat, ZG_bat, norm_w_f32, elems, 128);
+
+        float D_cum[MAX_VER_TILE];
+        float rel_dec[MAX_VER_TILE][MAX_VER_TILE];
+        float d_loc[MAX_VER_TILE];
+        float b_loc[MAX_VER_TILE];
+        for (int t = 0; t < cnt; ++t) {
+          d_loc[t] = __load_nram(decay_bat + t);
+          b_loc[t] = __load_nram(beta_bat + t);
+          D_cum[t] = (t == 0) ? d_loc[0] : (D_cum[t - 1] * d_loc[t]);
+          rel_dec[t][t] = 1.0f;
+          for (int j = 0; j < t; ++j) {
+            rel_dec[j][t] = rel_dec[j][t - 1] * d_loc[t];
+          }
+        }
+        __sync_move();
+
+        __bang_conv(out_128x16, S_buf[cur], kq_wram, 128, 128, 1, 1, 1, 1, 1, 2 * cnt);
+        __bang_transpose(out_16x128, out_128x16, 128, 2 * cnt);
+
+        for (int t = 0; t < cnt; ++t) {
+          float *kt = K_bat + t * 128;
+          float *qt = Q_bat + t * 128;
+          float *dt = delta_bat + t * 128;
+
+          __bang_mul_scalar(delta_vec, out_16x128 + t * 128, D_cum[t], 128);
+          for (int j = 0; j < t; ++j) {
+            __bang_mul(vec_tmp, K_bat + j * 128, kt, 128);
+            float coeff = rel_dec[j][t] * sum_128_f32(vec_tmp);
+            __bang_fusion(FUSION_FMA, delta_vec, delta_bat + j * 128, coeff, delta_vec, 128, 128);
+          }
+          __bang_sub(dt, V_bat + t * 128, delta_vec, 128);
+          __bang_mul_scalar(dt, dt, b_loc[t], 128);
+
+          __bang_mul_scalar(y_vec, out_16x128 + (cnt + t) * 128, D_cum[t], 128);
+          for (int j = 0; j <= t; ++j) {
+            __bang_mul(vec_tmp, K_bat + j * 128, qt, 128);
+            float coeff = rel_dec[j][t] * sum_128_f32(vec_tmp);
+            __bang_fusion(FUSION_FMA, y_vec, delta_bat + j * 128, coeff, y_vec, 128, 128);
+          }
+
+          __bang_square(vec_tmp, y_vec, 128);
+          float rms_inv = 1.0f / sqrtf(sum_128_f32(vec_tmp) * (1.0f / 128.0f) + GDN_EPS);
+          __bang_mul_scalar(y_vec, y_vec, rms_inv, 128);
+          __bang_mul(bat_tmp + t * 128, y_vec, ZG_bat + t * 128, 128);
+        }
+        if (valid_slot) {
+          __bang_float2bfloat16_rn(OUT_bat, bat_tmp, elems);
+        } else {
+          __bang_write_value(OUT_bat, elems, (bfloat16_t)0.0f);
+        }
+        __sync_compute();
+
+        __memcpy_async(output + ((int64_t)(seq_start + t0) * Hv + hv) * 128,
+                       OUT_bat, 128 * sizeof(bfloat16_t), NRAM2GDRAM,
+                       (int64_t)Hv * 128 * sizeof(bfloat16_t), 128 * sizeof(bfloat16_t), cnt - 1);
+
+        if (is_verify) {
+          __bang_write_value(tmp_16x128, 16 * 128, 0.0f);
+          for (int t = 0; t < cnt; ++t) {
+            int nxt = (cur == 2) ? 0 : (cur + 1);
+            if (total_ver_writes >= 2) {
+              __sync_io();
+              total_ver_writes = 0;
+            }
+            float *S_in = S_buf[cur];
+            float *S_out = S_buf[nxt];
+            if (t > 0) {
+              __bang_write_value(tmp_16x128 + (t - 1) * 128, 128, 0.0f);
+            }
+            __memcpy(tmp_16x128 + t * 128, delta_bat + t * 128, 128 * sizeof(float), NRAM2NRAM);
+            __bang_transpose(delta_mat, tmp_16x128, 16, 128);
+            __bang_mul_scalar(S_out, S_in, d_loc[t], 16384);
+            __bang_conv_partial(S_out, delta_mat, k_col_wram, S_out, 16, 128, 1, 1, 1, 1, 1, 128);
+            __sync_compute();
+            if (valid_slot && wslot_bat[t] > 0) {
+              __memcpy_async(state_cache + wslot_bat[t] * state_stride0 + (int64_t)hv * 16384,
+                             S_out, 16384 * sizeof(float), NRAM2GDRAM);
+              total_ver_writes++;
+            }
+            cur = nxt;
+          }
+        } else {
+          __bang_write_value(tmp_16x128, 16 * 128, 0.0f);
+          for (int t = 0; t < cnt; ++t) {
+            __bang_mul_scalar(tmp_16x128 + t * 128, delta_bat + t * 128, rel_dec[t][cnt - 1], 128);
+          }
+          __bang_transpose(delta_mat, tmp_16x128, 16, 128);
+          __bang_mul_scalar(S_buf[cur], S_buf[cur], D_cum[cnt - 1], 16384);
+          __bang_conv_partial(S_buf[cur], delta_mat, k_col_wram, S_buf[cur], 16, 128, 1, 1, 1, 1, 1, 128);
+        }
+      }
+
+      if (!is_verify) {
+        __sync_compute();
+        int64_t wr_slot = __load_gdram(slots + (int64_t)req * slots_stride0);
+        if (valid_slot && wr_slot > 0) {
+          __memcpy(state_cache + wr_slot * state_stride0 + (int64_t)hv * 16384,
+                   S_buf[cur], 16384 * sizeof(float), NRAM2GDRAM);
+        }
+      }
+      __sync_io();
+    }
+  }
+
+  __sync_all_ipu();
+  update_conv_cache_fast(
+      conv_cache, qkv, starts, conv_indices, accepted, initial,
+      B, fixed_q, is_verify, C, qkv_stride, conv_stride0,
+      reinterpret_cast<bfloat16_t *>(S_buf[0]), tid, tdim);
+}
+
+extern "C" bool try_launch_gdn_decode_592(
+    void *output, void *conv_cache, void *state_cache,
+    const void *qkv, const void *z, const void *b_in, const void *a_in,
+    const void *conv_indices, const void *slots,
+    const void *accepted, const void *initial,
+    const void *conv_w, const void *A_log, const void *dt_bias, const void *norm_w,
+    int B, int Hk, int Hv, int output_gate_type, int weight_dtype_flags,
+    int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
+    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
+    cnrtQueue_t queue);
+
+extern "C" void launch_gdn_decode_verify_v0(
+    void *output, void *conv_cache, void *state_cache,
+    const void *qkv, const void *z, const void *b_in, const void *a_in,
+    const void *starts, const void *conv_indices, const void *slots,
+    const void *accepted, const void *initial,
+    const void *conv_w, const void *A_log, const void *dt_bias, const void *norm_w,
+    int B, int fixed_q, int is_verify, int Hk, int Hv,
+    int output_gate_type, int weight_dtype_flags,
+    int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
+    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
+    cnrtQueue_t queue) {
+  if (!is_verify && fixed_q == 1) {
+    if (try_launch_gdn_decode_592(
+            output, conv_cache, state_cache, qkv, z, b_in, a_in,
+            conv_indices, slots, accepted, initial,
+            conv_w, A_log, dt_bias, norm_w,
+            B, Hk, Hv, output_gate_type, weight_dtype_flags,
+            qkv_stride, z_stride, b_stride, a_stride,
+            conv_stride0, state_stride0, slots_stride0, queue)) {
+      return;
+    }
+  }
+  const int bh_v = B * Hv;
+
+  // Dynamic cluster count selection for full-state kernels (reduces launch/sync latency on TP4/8!)
+  int tdim = 32;
+  cnrtFunctionType_t ft = cnrtFuncTypeUnion8;
+  if (bh_v <= 4) {
+    tdim = 4;
+    ft = cnrtFuncTypeUnion1;
+  } else if (bh_v <= 8) {
+    tdim = 8;
+    ft = cnrtFuncTypeUnion2;
+  } else if (bh_v <= 16) {
+    tdim = 16;
+    ft = cnrtFuncTypeUnion4;
+  }
+
+  cnrtDim3_t dim = {(unsigned int)tdim, 1, 1};
+  if (output_gate_type == GDN_GATE_SILU) {
+    gdn_decode_verify_v6_kernel<GDN_GATE_SILU><<<dim, ft, queue>>>(
+        (bfloat16_t *)output, (bfloat16_t *)conv_cache, (float *)state_cache,
+        (const bfloat16_t *)qkv, (const bfloat16_t *)z,
+        (const bfloat16_t *)b_in, (const bfloat16_t *)a_in,
+        (const int32_t *)starts, (const int64_t *)conv_indices,
+        (const int64_t *)slots, (const int32_t *)accepted, (const int8_t *)initial,
+        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+        B, fixed_q, is_verify, Hk, Hv, weight_dtype_flags,
+        qkv_stride, z_stride, b_stride, a_stride,
+        conv_stride0, state_stride0, slots_stride0);
+  } else {
+    gdn_decode_verify_v6_kernel<GDN_GATE_SIGMOID><<<dim, ft, queue>>>(
+        (bfloat16_t *)output, (bfloat16_t *)conv_cache, (float *)state_cache,
+        (const bfloat16_t *)qkv, (const bfloat16_t *)z,
+        (const bfloat16_t *)b_in, (const bfloat16_t *)a_in,
+        (const int32_t *)starts, (const int64_t *)conv_indices,
+        (const int64_t *)slots, (const int32_t *)accepted, (const int8_t *)initial,
+        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+        B, fixed_q, is_verify, Hk, Hv, weight_dtype_flags,
+        qkv_stride, z_stride, b_stride, a_stride,
+        conv_stride0, state_stride0, slots_stride0);
+  }
+}
+
+

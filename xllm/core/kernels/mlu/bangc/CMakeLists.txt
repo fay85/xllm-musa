@@ -27,6 +27,8 @@ if(NOT BANG_CNCC_EXECUTABLE)
 endif()
 find_library(XLLM_BANGC_CNRT_LIBRARY NAMES cnrt
   HINTS "${NEUWARE_HOME}/lib64" "${NEUWARE_HOME}/lib" REQUIRED)
+find_library(XLLM_BANGC_CNNL_LIBRARY NAMES cnnl
+  HINTS "${NEUWARE_HOME}/lib64" "${NEUWARE_HOME}/lib" REQUIRED)
 
 # Keep kernel compilation separate from Torch headers and host registration.
 # FindBANG tracks the .mlu sources and their includes for incremental builds.
@@ -96,10 +98,26 @@ list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES "${XLLM_JOYAI_MOE_ROUTER_SOURCE}")
 bang_add_library(xllm_mlu_joyai_moe_router_kernel STATIC
   "${XLLM_JOYAI_MOE_ROUTER_SOURCE}"
   OPTIONS -Xbang-cnas -fno-soft-pipeline -mcmodel=large)
+set(XLLM_GDN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/gdn")
+set(XLLM_GDN_SOURCES
+  "${XLLM_GDN_DIR}/gdn_conv1d_silu_packed.mlu"
+  "${XLLM_GDN_DIR}/gdn_decode_592.mlu"
+  "${XLLM_GDN_DIR}/gdn_decode_verify.mlu"
+  "${XLLM_GDN_DIR}/gdn_fast_oproj.mlu"
+  "${XLLM_GDN_DIR}/gdn_fused_dec_oproj.mlu"
+  "${XLLM_GDN_DIR}/gdn_fused_ln_inproj.mlu"
+  "${XLLM_GDN_DIR}/gdn_fused_t128_proj.mlu"
+  "${XLLM_GDN_DIR}/gdn_mega_gdn.mlu"
+  "${XLLM_GDN_DIR}/gdn_prefill_592.mlu"
+  "${XLLM_GDN_DIR}/gdn_verify_2stage_592.mlu"
+  "${XLLM_GDN_DIR}/gemma_rmsnorm_residual.mlu")
+list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES ${XLLM_GDN_SOURCES})
+bang_add_library(xllm_mlu_gdn_kernels STATIC ${XLLM_GDN_SOURCES}
+  OPTIONS -mcmodel=large)
 foreach(bangc_target xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
     xllm_mlu_fused_mhc_decode_kernel
-    xllm_mlu_joyai_moe_router_kernel)
+    xllm_mlu_joyai_moe_router_kernel xllm_mlu_gdn_kernels)
   target_include_directories(${bangc_target} PRIVATE
     "${PROJECT_SOURCE_DIR}/xllm/core" "${NEUWARE_HOME}/include")
   set_target_properties(${bangc_target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -122,8 +140,8 @@ target_link_libraries(xllm_mlu_ops
   PRIVATE xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
     xllm_mlu_fused_mhc_decode_kernel
-    xllm_mlu_joyai_moe_router_kernel torch_mlu glog::glog
-    ${XLLM_BANGC_CNRT_LIBRARY})
+    xllm_mlu_joyai_moe_router_kernel xllm_mlu_gdn_kernels torch_mlu glog::glog
+    ${XLLM_BANGC_CNRT_LIBRARY} ${XLLM_BANGC_CNNL_LIBRARY})
 # Keep private archive symbols local, including glog/gflags registries that
 # may also be linked statically into the executable loading this library.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

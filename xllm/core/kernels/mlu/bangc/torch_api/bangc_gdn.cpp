@@ -15,12 +15,20 @@ limitations under the License.
 
 #include "kernels/mlu/bangc/include/bangc_gdn.h"
 
+#include <cnnl.h>
+#include <cnrt.h>
 #include <framework/core/MLUStream.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
+#include "kernels/mlu/bangc/src/gdn/gdn_mm_select.h"
 #include "kernels/mlu/bangc/src/gdn/launch.h"
 #include "kernels/mlu/bangc/torch_api/tensor_checks.h"
 
@@ -29,37 +37,493 @@ namespace {
 
 constexpr int64_t kHeadDim = 128;
 constexpr int64_t kMaxValueHeads = 128;
-constexpr int64_t kMaxSharedWorkspaceBytes = 512LL << 20;
+constexpr int32_t kMaxPinnedStarts = 4096;
+constexpr int64_t kFlatScratchBytes = 64LL * 1024LL * 1024LL;
+constexpr int64_t kMatMulWsBytes = 16LL * 1024LL * 1024LL;
+constexpr int64_t kCachedOnesElems = 4096;
 
-torch::Tensor as_contiguous(const torch::Tensor& tensor,
-                            torch::ScalarType dtype) {
-  if (tensor.scalar_type() == dtype && tensor.is_contiguous()) {
-    return tensor;
-  }
-  return tensor.to(dtype).contiguous();
+inline size_t align256(size_t value) { return (value + 255ULL) & ~255ULL; }
+
+inline const void* tensor_ptr_or_null(const torch::Tensor& tensor) {
+  return tensor.defined() ? tensor.const_data_ptr() : nullptr;
 }
 
-torch::Tensor normalize_slots_to_int32(const torch::Tensor& slots,
-                                       int64_t num_slots) {
-  if (slots.scalar_type() == torch::kInt32) {
-    return slots.is_contiguous() ? slots : slots.contiguous();
-  }
-  auto valid = (slots > 0) & (slots < num_slots);
-  auto zero = torch::zeros_like(slots);
-  return torch::where(valid, slots, zero).to(torch::kInt32).contiguous();
+inline bool is_queue_capturing(cnrtQueue_t queue) {
+  cnrtQueueCaptureStatus_t status = cnrtQueueCaptureStatusNone;
+  return (cnrtQueueIsCapturing(queue, &status) == cnrtSuccess) &&
+         (status != cnrtQueueCaptureStatusNone);
 }
 
-torch::Tensor normalize_range_to_int32(const torch::Tensor& tensor,
-                                       int64_t lo_inclusive,
-                                       int64_t hi_inclusive,
-                                       int64_t invalid_val) {
-  if (tensor.scalar_type() == torch::kInt32) {
-    return tensor.is_contiguous() ? tensor : tensor.contiguous();
+int32_t pick_k_blk(int32_t hidden_size) {
+  if (hidden_size <= 0 || (hidden_size % 64 != 0)) {
+    return 0;
   }
-  auto valid = (tensor >= lo_inclusive) & (tensor <= hi_inclusive);
-  return torch::where(valid, tensor, torch::full_like(tensor, invalid_val))
-      .to(torch::kInt32)
-      .contiguous();
+  if (hidden_size <= 2048) {
+    return hidden_size;
+  }
+  if ((hidden_size / 2) <= 2048 && (hidden_size % 128 == 0)) {
+    return hidden_size / 2;
+  }
+  if (hidden_size % 1280 == 0) {
+    return 1280;
+  }
+  constexpr std::array<int32_t, 8> kCandidates = {
+      1024, 768, 640, 512, 384, 256, 128, 64};
+  for (int32_t cand : kCandidates) {
+    if (hidden_size % cand == 0) {
+      return cand;
+    }
+  }
+  return 0;
+}
+
+torch::Tensor pack_w_ba_wram(const torch::Tensor& w_ba) {
+  const int64_t n_ba = w_ba.size(0);
+  const int64_t hidden_size = w_ba.size(1);
+  if (w_ba.scalar_type() != torch::kBFloat16 || hidden_size <= 0 ||
+      (hidden_size % 64 != 0)) {
+    return torch::Tensor();
+  }
+  const torch::TensorOptions opts = w_ba.options();
+  if (n_ba == 96 && hidden_size == 2560) {
+    const int64_t half_d = hidden_size / 2;
+    torch::Tensor w_a = w_ba.narrow(/*dim=*/0, /*start=*/0, /*length=*/64)
+                            .reshape({16, 4 * hidden_size});
+    torch::Tensor w_b_tail =
+        w_ba.narrow(/*dim=*/0, /*start=*/64, /*length=*/32);
+    torch::Tensor w_b =
+        torch::cat({w_b_tail.narrow(/*dim=*/1, /*start=*/0, /*length=*/half_d),
+                    w_b_tail.narrow(
+                        /*dim=*/1, /*start=*/half_d, /*length=*/half_d)},
+                   /*dim=*/0)
+            .reshape({16, 4 * half_d});
+    return torch::cat({w_a, w_b}, /*dim=*/1).contiguous();
+  }
+  if (n_ba <= 64 && (64 * hidden_size * 2 <= 480 * 1024)) {
+    if (n_ba == 64) {
+      return w_ba.contiguous();
+    }
+    torch::Tensor out = torch::zeros({64, hidden_size}, opts);
+    out.narrow(/*dim=*/0, /*start=*/0, /*length=*/n_ba).copy_(w_ba);
+    return out;
+  }
+  if (n_ba <= 96 && hidden_size > 2560 && hidden_size <= 7168 &&
+      (hidden_size % 256 == 0)) {
+    const int64_t half_d = hidden_size / 2;
+    if (n_ba <= 32) {
+      torch::Tensor pad = torch::zeros({32, hidden_size}, opts);
+      pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/n_ba).copy_(w_ba);
+      return torch::cat({pad.narrow(/*dim=*/1, /*start=*/0, /*length=*/half_d),
+                         pad.narrow(
+                             /*dim=*/1, /*start=*/half_d, /*length=*/half_d)},
+                        /*dim=*/0)
+          .contiguous();
+    }
+    const int64_t n_pad = (n_ba <= 64) ? 64 : 96;
+    torch::Tensor pad = torch::zeros({n_pad, hidden_size}, opts);
+    pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/n_ba).copy_(w_ba);
+    torch::Tensor top = pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/64);
+    torch::Tensor s0 = top.narrow(/*dim=*/1, /*start=*/0, /*length=*/half_d);
+    torch::Tensor s1 =
+        top.narrow(/*dim=*/1, /*start=*/half_d, /*length=*/half_d);
+    if (n_ba <= 64) {
+      return torch::stack({s0, s1}, /*dim=*/0).contiguous();
+    }
+    torch::Tensor bot = pad.narrow(/*dim=*/0, /*start=*/64, /*length=*/32);
+    torch::Tensor s2 =
+        torch::cat({bot.narrow(/*dim=*/1, /*start=*/0, /*length=*/half_d),
+                    bot.narrow(/*dim=*/1, /*start=*/half_d, /*length=*/half_d)},
+                   /*dim=*/0);
+    return torch::stack({s0, s1, s2}, /*dim=*/0).contiguous();
+  }
+  return torch::Tensor();
+}
+
+class MatMulKey final {
+ public:
+  int32_t dev;
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t has_t0;
+  bool operator==(const MatMulKey& other) const {
+    return dev == other.dev && m == other.m && n == other.n && k == other.k &&
+           has_t0 == other.has_t0;
+  }
+};
+
+class MatMulKeyHash final {
+ public:
+  size_t operator()(const MatMulKey& key) const {
+    uint64_t h =
+        static_cast<uint64_t>(static_cast<uint32_t>(key.m)) * 2654435761ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.n)) * 2246822519ULL +
+         0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.k)) * 3266489917ULL +
+         0x9e3779b9ULL + (h << 6) + (h >> 2);
+    const uint32_t tag =
+        static_cast<uint32_t>((key.dev << 1) | (key.has_t0 & 1));
+    h ^= static_cast<uint64_t>(tag) * 668265263ULL;
+    return static_cast<size_t>(h);
+  }
+};
+
+struct MatMulPlan {
+  bool is_ex = false;
+  int32_t transb = 1;
+  cnnlTensorDescriptor_t a_desc = nullptr;
+  cnnlTensorDescriptor_t b_desc = nullptr;
+  cnnlTensorDescriptor_t c_desc = nullptr;
+  cnnlMatMulDescriptor_t mm_desc = nullptr;
+  cnnlMatMulAlgo_t algo = nullptr;
+  cnnlMatMulExDescriptor_t ex_desc = nullptr;
+  cnnlMatMulExAlgo_t ex_algo = nullptr;
+  size_t ws_size = 0;
+  bool valid = false;
+};
+
+struct CnnlDevCtx {
+  std::mutex mu;
+  cnnlHandle_t handle = nullptr;
+  cnrtQueue_t copy_queue = nullptr;
+  cnrtNotifier_t starts_evt = nullptr;
+  int32_t* h_starts_pinned = nullptr;
+  torch::Tensor flat_scratch;
+  torch::Tensor mm_ws;
+  torch::Tensor ones_i32;
+  torch::Tensor ones_bool;
+  std::unordered_map<MatMulKey, MatMulPlan, MatMulKeyHash> plans;
+};
+
+CnnlDevCtx& get_cnnl_ctx(int32_t dev_id, cnrtQueue_t queue) {
+  thread_local cnrtQueue_t tls_queue = nullptr;
+  thread_local CnnlDevCtx* tls_ctx = nullptr;
+  if (tls_ctx != nullptr && tls_queue == queue) {
+    return *tls_ctx;
+  }
+  static std::mutex ctx_map_mu;
+  static std::unordered_map<cnrtQueue_t, std::unique_ptr<CnnlDevCtx>> ctx_map;
+  std::lock_guard<std::mutex> lock(ctx_map_mu);
+  std::unique_ptr<CnnlDevCtx>& slot = ctx_map[queue];
+  if (!slot) {
+    slot = std::make_unique<CnnlDevCtx>();
+    CHECK_EQ(cnrtSetDevice(static_cast<int>(dev_id)), cnrtSuccess);
+    CHECK_EQ(cnnlCreate(&slot->handle), CNNL_STATUS_SUCCESS);
+    CHECK_EQ(cnnlSetQueue(slot->handle, queue), CNNL_STATUS_SUCCESS);
+  }
+  tls_queue = queue;
+  tls_ctx = slot.get();
+  return *tls_ctx;
+}
+
+void ensure_dev_buffers(CnnlDevCtx& ctx,
+                        const torch::Device& device,
+                        bool capturing) {
+  if (ctx.flat_scratch.defined() || capturing) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(ctx.mu);
+  if (ctx.flat_scratch.defined()) {
+    return;
+  }
+  const torch::TensorOptions u8_opts =
+      torch::TensorOptions().dtype(torch::kUInt8).device(device);
+  ctx.flat_scratch = torch::empty({kFlatScratchBytes}, u8_opts);
+  ctx.mm_ws = torch::empty({kMatMulWsBytes}, u8_opts);
+  ctx.ones_i32 =
+      torch::ones({kCachedOnesElems},
+                  torch::TensorOptions().dtype(torch::kInt32).device(device));
+  ctx.ones_bool =
+      torch::ones({kCachedOnesElems},
+                  torch::TensorOptions().dtype(torch::kBool).device(device));
+}
+
+void ensure_copy_ctx(CnnlDevCtx& ctx, int32_t dev_id) {
+  if (ctx.copy_queue != nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(ctx.mu);
+  if (ctx.copy_queue != nullptr) {
+    return;
+  }
+  CHECK_EQ(cnrtSetDevice(static_cast<int>(dev_id)), cnrtSuccess);
+  CHECK_EQ(cnrtQueueCreate(&ctx.copy_queue), cnrtSuccess);
+  CHECK_EQ(cnrtNotifierCreateWithFlags(&ctx.starts_evt,
+                                       CNRT_NOTIFIER_DISABLE_TIMING),
+           cnrtSuccess);
+  CHECK_EQ(
+      cnrtHostMalloc(reinterpret_cast<void**>(&ctx.h_starts_pinned),
+                     static_cast<size_t>(kMaxPinnedStarts) * sizeof(int32_t)),
+      cnrtSuccess);
+}
+
+bool init_plan_from_spec(CnnlDevCtx& ctx,
+                         int32_t m,
+                         int32_t n,
+                         int32_t k,
+                         const gdn_mm::MatMulSpec& spec,
+                         size_t max_ws_bytes,
+                         MatMulPlan& plan) {
+  plan = MatMulPlan{};
+  plan.is_ex = spec.is_ex;
+  plan.transb = spec.transb;
+  int dims_a[2] = {static_cast<int>(m), static_cast<int>(k)};
+  int dims_b[2] = {spec.transb ? static_cast<int>(n) : static_cast<int>(k),
+                   spec.transb ? static_cast<int>(k) : static_cast<int>(n)};
+  int dims_c[2] = {static_cast<int>(m), static_cast<int>(n)};
+
+  if (cnnlCreateTensorDescriptor(&plan.a_desc) != CNNL_STATUS_SUCCESS ||
+      cnnlCreateTensorDescriptor(&plan.b_desc) != CNNL_STATUS_SUCCESS ||
+      cnnlCreateTensorDescriptor(&plan.c_desc) != CNNL_STATUS_SUCCESS) {
+    return false;
+  }
+  cnnlSetTensorDescriptor(
+      plan.a_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_BFLOAT16, 2, dims_a);
+  cnnlSetTensorDescriptor(
+      plan.b_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_BFLOAT16, 2, dims_b);
+  cnnlSetTensorDescriptor(
+      plan.c_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_BFLOAT16, 2, dims_c);
+
+  cnnlDataType_t compute_type = CNNL_DTYPE_FLOAT;
+
+  if (!spec.is_ex) {
+    int32_t transa = 0;
+    int32_t transb = spec.transb;
+    int32_t use_beta = 0;
+    if (cnnlCreateMatMulDescriptor(&plan.mm_desc) != CNNL_STATUS_SUCCESS ||
+        cnnlCreateMatMulAlgo(&plan.algo) != CNNL_STATUS_SUCCESS) {
+      return false;
+    }
+    cnnlSetMatMulDescAttr(plan.mm_desc,
+                          CNNL_MATMUL_DESC_COMPUTE_TYPE,
+                          &compute_type,
+                          sizeof(compute_type));
+    cnnlSetMatMulDescAttr(
+        plan.mm_desc, CNNL_MATMUL_DESC_TRANSA, &transa, sizeof(transa));
+    cnnlSetMatMulDescAttr(
+        plan.mm_desc, CNNL_MATMUL_DESC_TRANSB, &transb, sizeof(transb));
+    cnnlSetMatMulDescAttr(
+        plan.mm_desc, CNNL_MATMUL_USE_BETA, &use_beta, sizeof(use_beta));
+
+    if (spec.algo_id >= 0) {
+      const cnnlStatus_t st =
+          cnnlInitialMatMulAlgo(ctx.handle,
+                                plan.mm_desc,
+                                plan.a_desc,
+                                plan.b_desc,
+                                plan.c_desc,
+                                plan.c_desc,
+                                CNNL_MATMUL_ALGO_INIT_LIMITED_BY_ALGO_ID,
+                                spec.algo_id,
+                                plan.algo,
+                                &plan.ws_size);
+      if (st == CNNL_STATUS_SUCCESS && plan.ws_size <= max_ws_bytes) {
+        plan.valid = true;
+        return true;
+      }
+    } else {
+      cnnlMatMulHeuristicResult_t hres = nullptr;
+      cnnlCreateMatMulHeuristicResult(&hres);
+      int ret_cnt = 0;
+      const cnnlStatus_t st = cnnlGetMatMulAlgoHeuristic(ctx.handle,
+                                                         plan.mm_desc,
+                                                         plan.a_desc,
+                                                         plan.b_desc,
+                                                         plan.c_desc,
+                                                         plan.c_desc,
+                                                         nullptr,
+                                                         1,
+                                                         &hres,
+                                                         &ret_cnt);
+      if (st == CNNL_STATUS_SUCCESS && ret_cnt > 0) {
+        cnnlGetMatMulHeuristicResult(hres, plan.algo, &plan.ws_size);
+        if (plan.ws_size <= max_ws_bytes) {
+          plan.valid = true;
+        }
+      }
+      if (hres != nullptr) {
+        cnnlDestroyMatMulHeuristicResult(hres);
+      }
+      if (plan.valid) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (cnnlCreateMatMulExDescriptor(&plan.ex_desc) != CNNL_STATUS_SUCCESS ||
+      cnnlCreateMatMulExAlgo(&plan.ex_algo) != CNNL_STATUS_SUCCESS) {
+    return false;
+  }
+  cnnlSetMatMulExDescAttrBase(plan.ex_desc,
+                              CNNL_MATMUL_OP_N,
+                              spec.transb ? CNNL_MATMUL_OP_T : CNNL_MATMUL_OP_N,
+                              false,
+                              CNNL_MATMUL_EPI_NONE);
+  cnnlSetMatMulExDescAttr(plan.ex_desc,
+                          CNNL_MATMUL_EX_DESC_COMPUTE_TYPE,
+                          &compute_type,
+                          sizeof(compute_type));
+  cnnlSetMatMulExDescAttr(plan.ex_desc,
+                          CNNL_MATMUL_EX_PREF_MAX_WORKSPACE_BYTES,
+                          &max_ws_bytes,
+                          sizeof(max_ws_bytes));
+
+  if (spec.bm > 0) {
+    const cnnlStatus_t st = cnnlSetMatMulExAlgo(ctx.handle,
+                                                plan.ex_desc,
+                                                plan.a_desc,
+                                                plan.b_desc,
+                                                plan.c_desc,
+                                                plan.c_desc,
+                                                spec.bm,
+                                                spec.bn,
+                                                spec.bk,
+                                                spec.wsch,
+                                                spec.sk,
+                                                plan.ex_algo,
+                                                &plan.ws_size);
+    if (st == CNNL_STATUS_SUCCESS && plan.ws_size <= max_ws_bytes) {
+      if (spec.swz > 0) {
+        const cnnlGemmRasterOrder_t ro = (spec.dir == 1)
+                                             ? CNNL_GEMM_RASTER_ALONG_M
+                                             : CNNL_GEMM_RASTER_ALONG_N;
+        if (cnnlSetMatMulExAlgoSwizzle(
+                ctx.handle, spec.swz, ro, plan.ex_algo) !=
+            CNNL_STATUS_SUCCESS) {
+          return false;
+        }
+      }
+      plan.valid = true;
+      return true;
+    }
+  } else if (spec.algo_id >= 0) {
+    const cnnlStatus_t st =
+        cnnlInitialMatMulExAlgo(ctx.handle,
+                                plan.ex_desc,
+                                plan.a_desc,
+                                plan.b_desc,
+                                plan.c_desc,
+                                plan.c_desc,
+                                CNNL_MATMUL_ALGO_INIT_LIMITED_BY_ALGO_ID,
+                                spec.algo_id,
+                                plan.ex_algo,
+                                &plan.ws_size);
+    if (st == CNNL_STATUS_SUCCESS && plan.ws_size <= max_ws_bytes) {
+      plan.valid = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+void destroy_mm_plan(MatMulPlan& plan) {
+  if (plan.algo != nullptr) {
+    cnnlDestroyMatMulAlgo(plan.algo);
+    plan.algo = nullptr;
+  }
+  if (plan.mm_desc != nullptr) {
+    cnnlDestroyMatMulDescriptor(plan.mm_desc);
+    plan.mm_desc = nullptr;
+  }
+  if (plan.ex_algo != nullptr) {
+    cnnlDestroyMatMulExAlgo(plan.ex_algo);
+    plan.ex_algo = nullptr;
+  }
+  if (plan.ex_desc != nullptr) {
+    cnnlDestroyMatMulExDescriptor(plan.ex_desc);
+    plan.ex_desc = nullptr;
+  }
+  if (plan.a_desc != nullptr) {
+    cnnlDestroyTensorDescriptor(plan.a_desc);
+    plan.a_desc = nullptr;
+  }
+  if (plan.b_desc != nullptr) {
+    cnnlDestroyTensorDescriptor(plan.b_desc);
+    plan.b_desc = nullptr;
+  }
+  if (plan.c_desc != nullptr) {
+    cnnlDestroyTensorDescriptor(plan.c_desc);
+    plan.c_desc = nullptr;
+  }
+  plan.valid = false;
+}
+
+const MatMulPlan* get_or_create_mm_plan(CnnlDevCtx& ctx,
+                                        int32_t dev_id,
+                                        int32_t m,
+                                        int32_t n,
+                                        int32_t k,
+                                        bool has_t0,
+                                        size_t max_ws_bytes) {
+  const MatMulKey key{dev_id, m, n, k, has_t0 ? 1 : 0};
+  std::lock_guard<std::mutex> lock(ctx.mu);
+  auto it = ctx.plans.find(key);
+  if (it != ctx.plans.end()) {
+    return it->second.valid ? &it->second : nullptr;
+  }
+  MatMulPlan plan;
+  const gdn_mm::MatMulSpec spec = gdn_mm::select_mm_spec(m, n, k, has_t0);
+  if (!init_plan_from_spec(ctx, m, n, k, spec, max_ws_bytes, plan)) {
+    destroy_mm_plan(plan);
+    gdn_mm::MatMulSpec fallback;
+    fallback.is_ex = false;
+    fallback.transb = 1;
+    fallback.algo_id = -1;
+    if (!init_plan_from_spec(ctx, m, n, k, fallback, max_ws_bytes, plan)) {
+      destroy_mm_plan(plan);
+    }
+  }
+  auto res = ctx.plans.emplace(key, plan);
+  return res.first->second.valid ? &res.first->second : nullptr;
+}
+
+inline void exec_mm_plan(CnnlDevCtx& ctx,
+                         const MatMulPlan* plan,
+                         const void* a_ptr,
+                         const void* w_nk,
+                         const void* w_kn,
+                         void* c_ptr,
+                         void* mm_ws_ptr) {
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const void* b_ptr = plan->transb ? w_nk : w_kn;
+  void* ws = (plan->ws_size > 0) ? mm_ws_ptr : nullptr;
+  if (!plan->is_ex) {
+    CHECK_EQ(cnnlMatMul_v2(ctx.handle,
+                           plan->mm_desc,
+                           plan->algo,
+                           &alpha,
+                           plan->a_desc,
+                           a_ptr,
+                           plan->b_desc,
+                           b_ptr,
+                           &beta,
+                           plan->c_desc,
+                           c_ptr,
+                           ws,
+                           plan->ws_size,
+                           plan->c_desc,
+                           c_ptr),
+             CNNL_STATUS_SUCCESS);
+  } else {
+    CHECK_EQ(cnnlMatMulEx_v2(ctx.handle,
+                             plan->ex_desc,
+                             plan->ex_algo,
+                             &alpha,
+                             plan->a_desc,
+                             a_ptr,
+                             plan->b_desc,
+                             b_ptr,
+                             &beta,
+                             plan->c_desc,
+                             c_ptr,
+                             ws,
+                             plan->ws_size,
+                             plan->c_desc,
+                             c_ptr),
+             CNNL_STATUS_SUCCESS);
+  }
 }
 
 void check_ssm_cache_shape(const torch::Tensor& ssm_cache, int64_t hv) {
@@ -110,50 +574,210 @@ void check_index_vector(const torch::Tensor& tensor,
               length);
 }
 
-void check_packed_qkv(const torch::Tensor& packed_qkv,
-                      int64_t key_heads,
-                      int64_t value_heads) {
-  TORCH_CHECK(gdn_supports_heads(key_heads, value_heads, kHeadDim, kHeadDim),
-              "BangC GDN invalid head config h=",
-              key_heads,
-              ", hv=",
-              value_heads);
-  TORCH_CHECK(packed_qkv.dim() == 2, "BangC GDN expects 2D packed_qkv");
-  TORCH_CHECK(packed_qkv.size(1) == (2 * key_heads + value_heads) * kHeadDim,
-              "BangC GDN packed_qkv width mismatch");
+bool try_compute_n_lead_from_cpu(const std::optional<torch::Tensor>& starts_cpu,
+                                 int32_t batch_size,
+                                 int32_t& n_lead_out) {
+  if (!starts_cpu.has_value() || !starts_cpu->defined()) {
+    return false;
+  }
+  const torch::Tensor& tensor = *starts_cpu;
+  if (!tensor.device().is_cpu() ||
+      tensor.numel() < static_cast<int64_t>(batch_size) + 1) {
+    return false;
+  }
+  torch::Tensor contig = tensor.is_contiguous() ? tensor : tensor.contiguous();
+  int32_t n_lead = 0;
+  if (contig.scalar_type() == torch::kInt32) {
+    const int32_t* p = contig.const_data_ptr<int32_t>();
+    while (n_lead < batch_size && (p[n_lead + 1] - p[n_lead]) == 1) {
+      ++n_lead;
+    }
+    n_lead_out = n_lead;
+    return true;
+  }
+  if (contig.scalar_type() == torch::kInt64) {
+    const int64_t* p = contig.const_data_ptr<int64_t>();
+    while (n_lead < batch_size && (p[n_lead + 1] - p[n_lead]) == 1) {
+      ++n_lead;
+    }
+    n_lead_out = n_lead;
+    return true;
+  }
+  return false;
 }
 
-void check_gate_tensors(const torch::Tensor& a,
-                        const torch::Tensor& b,
-                        const torch::Tensor& a_log,
-                        const torch::Tensor& dt_bias,
-                        const torch::Device& device,
-                        int32_t rows,
-                        int32_t hv) {
-  CHECK(a.device() == device && b.device() == device &&
-        a_log.device() == device && dt_bias.device() == device)
-      << "BangC GDN expects gate tensors on " << device;
-  TORCH_CHECK(a.dim() == 2 && a.size(0) == rows && a.size(1) == hv,
-              "BangC GDN expects a shape [",
-              rows,
-              ", ",
-              hv,
-              "], got ",
-              a.sizes());
-  TORCH_CHECK(b.dim() == 2 && b.size(0) == rows && b.size(1) == hv,
-              "BangC GDN expects b shape [",
-              rows,
-              ", ",
-              hv,
-              "], got ",
-              b.sizes());
-  TORCH_CHECK(
-      a_log.dim() == 1, "BangC GDN expects 1D a_log, got dim=", a_log.dim());
-  TORCH_CHECK(dt_bias.dim() == 1 && dt_bias.numel() == hv,
-              "BangC GDN expects 1D dt_bias of length ",
-              hv,
-              ", got ",
-              dt_bias.sizes());
+void run_prefill_592_seg(cnrtQueue_t queue,
+                         const torch::Device& device,
+                         void* y_ptr,
+                         const void* qkv_ptr,
+                         int64_t qkv_stride,
+                         const void* z_ptr,
+                         int64_t z_stride,
+                         const void* b_ptr,
+                         int64_t b_stride,
+                         const void* a_ptr,
+                         int64_t a_stride,
+                         const int32_t* starts_ptr,
+                         const int64_t* conv_indices_ptr,
+                         const int64_t* slots_ptr,
+                         int64_t slots_stride0,
+                         const int32_t* accepted_ptr,
+                         const bool* initial_ptr,
+                         void* conv_cache_ptr,
+                         int64_t conv_stride0,
+                         float* state_cache_ptr,
+                         int32_t num_slots,
+                         int64_t state_stride0,
+                         const GdnCommWeights& w,
+                         int32_t b_seg,
+                         int32_t t_seg,
+                         int32_t t_offset,
+                         uint8_t* scratch_rem_ptr,
+                         size_t scratch_rem_bytes) {
+  const int32_t hk = w.key_heads;
+  const int32_t hv = w.value_heads;
+  const int32_t conv_ch = w.conv_channels;
+
+  const bool ba_already_contig = (b_stride == static_cast<int64_t>(hv) &&
+                                  a_stride == static_cast<int64_t>(hv));
+  const size_t p_sz = align256(static_cast<size_t>(t_seg) *
+                               static_cast<size_t>(conv_ch) * 2ULL);
+  const size_t b_sz = ba_already_contig
+                          ? 0ULL
+                          : align256(static_cast<size_t>(t_seg) *
+                                     static_cast<size_t>(hv) * 2ULL);
+  const size_t a_sz = b_sz;
+
+  const int32_t total_chunks_ub =
+      (b_seg == 1) ? ((t_seg + 63) / 64) : ((t_seg + 63) / 64 + b_seg - 1);
+  const int32_t nh = b_seg * hk;
+  const int32_t nhv = b_seg * hv;
+  const int32_t npairs = nhv >> 1;
+  const bool is_even_pair = ((hv % (2 * hk)) == 0) && (hv <= 128);
+  const bool short_ctx = (total_chunks_ub <= 2 * b_seg) && (hv <= 128);
+  const bool use_cluster_3to1_tp4_hybrid =
+      (b_seg == 1 && hv == 12 && hk == 4 && total_chunks_ub >= 2);
+  const bool use_cluster_1to1 =
+      (b_seg == 1 && hv == hk && hk >= 2 && hk <= 16 && (hk % 2 == 0) &&
+       total_chunks_ub >= 2);
+  const bool use_cluster_2to1_4core = (b_seg == 1 && hv == 2 * hk && hk >= 6 &&
+                                       hk <= 8 && total_chunks_ub >= 2);
+  const bool use_cluster_2to1 =
+      (b_seg == 1 && hv == 32 && hk == 16 && total_chunks_ub >= 2);
+  const bool use_cluster_3to1 =
+      (b_seg == 1 && hv == 3 * hk && hk >= 10 && hk <= 16 && (hk % 2 == 0) &&
+       total_chunks_ub >= 2);
+  const bool use_any_cluster = use_cluster_3to1_tp4_hybrid ||
+                               use_cluster_1to1 || use_cluster_2to1_4core ||
+                               use_cluster_2to1 || use_cluster_3to1;
+  const bool use_fused_paired = !use_any_cluster && is_even_pair &&
+                                (npairs >= 25 || (short_ctx && npairs >= 17));
+  const bool use_fused_3to1 =
+      !use_any_cluster && (hv == 3 * hk && hv <= 128 && nh >= 22);
+  const bool use_fused_single =
+      (!use_any_cluster && !use_fused_paired && !use_fused_3to1) &&
+      (hv <= 128 && (nhv == 32 || short_ctx));
+
+  size_t ws_sz = 0;
+  size_t o_fb_sz = 0;
+  if (!(use_any_cluster || use_fused_paired || use_fused_3to1 ||
+        use_fused_single)) {
+    const int64_t ws_chunks = std::max<int64_t>(
+        total_chunks_ub, static_cast<int64_t>((t_seg + 63) / 64 + b_seg));
+    ws_sz = static_cast<size_t>(ws_chunks) * static_cast<size_t>(hv) *
+                (2ULL * 64 * 128 * 2 + 64 * 64 * 2 + 2 * 64 * 4) +
+            static_cast<size_t>(ws_chunks) * static_cast<size_t>(hk) *
+                (2ULL * 64 * 128 * 2) +
+            4096ULL;
+    if (nhv <= 16) {
+      o_fb_sz =
+          static_cast<size_t>(t_seg) * static_cast<size_t>(hv) * 128ULL * 2ULL;
+    }
+  } else if (use_fused_single && nhv <= 16) {
+    o_fb_sz =
+        static_cast<size_t>(t_seg) * static_cast<size_t>(hv) * 128ULL * 2ULL;
+  }
+  ws_sz = align256(ws_sz);
+  o_fb_sz = align256(o_fb_sz);
+  const size_t need = p_sz + b_sz + a_sz + ws_sz + o_fb_sz;
+
+  torch::Tensor transient_buf;
+  uint8_t* base_ptr = nullptr;
+  if (scratch_rem_ptr != nullptr && need <= scratch_rem_bytes) {
+    base_ptr = scratch_rem_ptr;
+  } else {
+    transient_buf = torch::empty(
+        {static_cast<int64_t>(need)},
+        torch::TensorOptions().dtype(torch::kUInt8).device(device));
+    base_ptr = transient_buf.data_ptr<uint8_t>();
+  }
+
+  void* packed_ptr = base_ptr;
+  void* b_pack_ptr =
+      ba_already_contig ? nullptr : static_cast<void*>(base_ptr + p_sz);
+  void* a_pack_ptr =
+      ba_already_contig ? nullptr : static_cast<void*>(base_ptr + p_sz + b_sz);
+  void* ws_ptr =
+      (ws_sz > 0) ? static_cast<void*>(base_ptr + p_sz + b_sz + a_sz) : nullptr;
+  void* o_fb_ptr =
+      (o_fb_sz > 0) ? static_cast<void*>(base_ptr + p_sz + b_sz + a_sz + ws_sz)
+                    : nullptr;
+
+  launch_gdn_conv1d_silu_packed(packed_ptr,
+                                b_pack_ptr,
+                                a_pack_ptr,
+                                conv_cache_ptr,
+                                qkv_ptr,
+                                b_ptr,
+                                a_ptr,
+                                starts_ptr,
+                                conv_indices_ptr,
+                                accepted_ptr,
+                                initial_ptr,
+                                w.conv_w.const_data_ptr(),
+                                b_seg,
+                                t_seg,
+                                t_offset,
+                                hk,
+                                hv,
+                                qkv_stride,
+                                b_stride,
+                                a_stride,
+                                conv_stride0,
+                                queue);
+
+  const void* mr_b_ptr = ba_already_contig ? b_ptr : b_pack_ptr;
+  const void* mr_a_ptr = ba_already_contig ? a_ptr : a_pack_ptr;
+  const int32_t rc = launch_gdn_prefill_592(reinterpret_cast<void*>(queue),
+                                            packed_ptr,
+                                            mr_a_ptr,
+                                            mr_b_ptr,
+                                            w.a_log.const_data_ptr(),
+                                            w.dt_bias.const_data_ptr(),
+                                            z_ptr,
+                                            w.norm_w.const_data_ptr(),
+                                            state_cache_ptr,
+                                            slots_ptr,
+                                            accepted_ptr,
+                                            initial_ptr,
+                                            starts_ptr,
+                                            /*chunk_indices=*/nullptr,
+                                            y_ptr,
+                                            o_fb_ptr,
+                                            ws_ptr,
+                                            total_chunks_ub,
+                                            b_seg,
+                                            hk,
+                                            hv,
+                                            t_seg,
+                                            num_slots,
+                                            w.wflags,
+                                            w.gate_id,
+                                            t_offset,
+                                            z_stride,
+                                            slots_stride0,
+                                            state_stride0);
+  CHECK_EQ(rc, 0) << "launch_gdn_prefill_592 failed with rc=" << rc;
 }
 
 }  // namespace
@@ -182,13 +806,13 @@ void check_gdn_cache(const torch::Tensor& ssm_cache,
   check_ssm_cache_shape(ssm_cache, value_heads);
 }
 
-void check_gdn_prefill_metadata(const torch::Tensor& packed_qkv,
+void check_gdn_prefill_metadata(const torch::Tensor& tokens_tensor,
                                 int64_t requests,
                                 const torch::Tensor& has_initial,
                                 const torch::Tensor& cu_seqlens,
                                 const torch::Tensor& chunk_indices) {
-  const auto device = packed_qkv.device();
-  const int64_t tokens = packed_qkv.size(0);
+  const torch::Device device = tokens_tensor.device();
+  const int64_t tokens = tokens_tensor.size(0);
   TORCH_CHECK(has_initial.defined() && has_initial.dim() == 1,
               "gdn_prefill expects 1D has_initial");
   TORCH_CHECK(has_initial.size(0) == requests,
@@ -208,12 +832,12 @@ void check_gdn_prefill_metadata(const torch::Tensor& packed_qkv,
   }
 }
 
-void check_gdn_spec_metadata(const torch::Tensor& packed_qkv,
+void check_gdn_spec_metadata(const torch::Tensor& tokens_tensor,
                              int64_t requests,
                              int64_t width,
                              const torch::Tensor& cu_seqlens,
                              const torch::Tensor& num_accepted) {
-  const int64_t tokens = packed_qkv.size(0);
+  const int64_t tokens = tokens_tensor.size(0);
   if (requests == 0) {
     TORCH_CHECK(tokens == 0,
                 "gdn_spec_verify expects tokens == 0 when slot_table is empty");
@@ -225,289 +849,1470 @@ void check_gdn_spec_metadata(const torch::Tensor& packed_qkv,
                 "gdn_spec_verify packed token count exceeds requests * width");
   }
   check_index_vector(
-      cu_seqlens, packed_qkv.device(), requests + 1, "cu_seqlens");
+      cu_seqlens, tokens_tensor.device(), requests + 1, "cu_seqlens");
   check_index_vector(
-      num_accepted, packed_qkv.device(), requests, "num_accepted");
+      num_accepted, tokens_tensor.device(), requests, "num_accepted");
 }
 
-torch::Tensor gdn_prefill(const torch::Tensor& packed_qkv,
-                          const torch::Tensor& a,
-                          const torch::Tensor& b,
-                          const torch::Tensor& a_log,
-                          const torch::Tensor& dt_bias,
-                          torch::Tensor ssm_cache,
-                          const torch::Tensor& slots,
-                          const torch::Tensor& has_initial,
-                          const torch::Tensor& cu_seqlens,
-                          const torch::Tensor& chunk_indices,
-                          int64_t key_heads) {
-  const torch::Device device = packed_qkv.device();
+GdnCommWeights pack_gdn_comm_weights(const torch::Tensor& in_proj_qkv_w,
+                                     const torch::Tensor& in_proj_z_w,
+                                     const torch::Tensor& in_proj_b_w,
+                                     const torch::Tensor& in_proj_a_w,
+                                     const torch::Tensor& o_proj_w,
+                                     const torch::Tensor& conv1d_w,
+                                     const torch::Tensor& a_log,
+                                     const torch::Tensor& dt_bias,
+                                     const torch::Tensor& norm_w,
+                                     int64_t key_heads,
+                                     int64_t value_heads,
+                                     GdnGateType gate_type) {
+  CHECK(gdn_supports_heads(key_heads, value_heads, kHeadDim, kHeadDim))
+      << "Unsupported BangC GDN head config (Hk, Hv): " << key_heads << ", "
+      << value_heads;
+  const torch::Device device = in_proj_qkv_w.device();
   CHECK(gdn_is_supported(device))
       << "BangC GDN kernels require MLU590 (mtp_592) with at least 8 clusters";
   torch::DeviceGuard guard(device);
 
-  check_packed_qkv(packed_qkv, key_heads, a_log.numel());
-  const int32_t hv = static_cast<int32_t>(a_log.numel());
-  const int32_t h = static_cast<int32_t>(key_heads);
-  const int32_t tokens = static_cast<int32_t>(packed_qkv.size(0));
-  check_gdn_cache(ssm_cache, device, hv);
-  check_gate_tensors(a, b, a_log, dt_bias, device, tokens, hv);
-  check_index_tensor(slots, device, /*rank=*/1, "slots");
-  const int32_t n = static_cast<int32_t>(slots.size(0));
-  const torch::Tensor has_init_c = as_contiguous(has_initial, torch::kBool);
-  check_gdn_prefill_metadata(packed_qkv,
-                             n,
-                             has_init_c,
-                             cu_seqlens,
-                             tokens > 0 ? chunk_indices : torch::Tensor());
+  const int32_t hk = static_cast<int32_t>(key_heads);
+  const int32_t hv = static_cast<int32_t>(value_heads);
+  const int32_t conv_ch = (2 * hk + hv) * static_cast<int32_t>(kHeadDim);
+  const int32_t val_size = hv * static_cast<int32_t>(kHeadDim);
+  const int32_t hidden_size = static_cast<int32_t>(in_proj_qkv_w.size(1));
+  const int32_t n_qkvz = conv_ch + val_size;
 
-  const torch::Tensor packed_c = as_contiguous(packed_qkv, torch::kBFloat16);
-  const torch::Tensor a_c = as_contiguous(a, torch::kBFloat16);
-  const torch::Tensor b_c = as_contiguous(b, torch::kBFloat16);
-  const torch::Tensor a_log_c = as_contiguous(a_log, torch::kBFloat16);
-  const torch::Tensor dt_bias_c = as_contiguous(dt_bias, torch::kBFloat16);
-  const torch::Tensor slots_c =
-      normalize_slots_to_int32(slots, ssm_cache.size(0));
-  const torch::Tensor cu_c =
-      normalize_range_to_int32(cu_seqlens, 0, tokens, -1);
+  CHECK_EQ(in_proj_qkv_w.dim(), 2);
+  CHECK_EQ(in_proj_qkv_w.size(0), conv_ch);
+  CHECK_EQ(in_proj_z_w.sizes(), torch::IntArrayRef({val_size, hidden_size}));
+  CHECK_EQ(in_proj_b_w.sizes(), torch::IntArrayRef({hv, hidden_size}));
+  CHECK_EQ(in_proj_a_w.sizes(), torch::IntArrayRef({hv, hidden_size}));
+  CHECK_EQ(o_proj_w.sizes(), torch::IntArrayRef({hidden_size, val_size}));
+  CHECK_EQ(conv1d_w.numel(), static_cast<int64_t>(conv_ch) * 4);
+  CHECK_EQ(a_log.numel(), hv);
+  CHECK_EQ(dt_bias.numel(), hv);
+  CHECK_EQ(norm_w.numel(), kHeadDim);
+
+  auto as_bf16 = [](const torch::Tensor& tensor) -> torch::Tensor {
+    if (tensor.scalar_type() == torch::kBFloat16 && tensor.is_contiguous()) {
+      return tensor;
+    }
+    return tensor.to(torch::kBFloat16).contiguous();
+  };
+  auto as_contig_w = [](const torch::Tensor& tensor) -> torch::Tensor {
+    if (tensor.scalar_type() == torch::kBFloat16 ||
+        tensor.scalar_type() == torch::kFloat32) {
+      return tensor.is_contiguous() ? tensor : tensor.contiguous();
+    }
+    return tensor.to(torch::kBFloat16).contiguous();
+  };
+
+  torch::Tensor w_qkv = as_bf16(in_proj_qkv_w);
+  torch::Tensor w_z = as_bf16(in_proj_z_w);
+  torch::Tensor w_b = as_bf16(in_proj_b_w);
+  torch::Tensor w_a = as_bf16(in_proj_a_w);
+  torch::Tensor w_o = as_bf16(o_proj_w);
+
+  torch::Tensor w_in_all =
+      torch::cat({w_qkv, w_z, w_b, w_a}, /*dim=*/0).contiguous();
+  torch::Tensor w_qkvz = w_in_all.narrow(/*dim=*/0, /*start=*/0, n_qkvz);
+  torch::Tensor w_ba = w_in_all.narrow(/*dim=*/0, /*start=*/n_qkvz, 2 * hv);
+
+  GdnCommWeights packed;
+  packed.in_proj_all_w = w_in_all;
+  packed.in_proj_all_w_t = w_in_all.t().contiguous();
+  packed.in_proj_qkvz_w = w_qkvz;
+  packed.in_proj_qkvz_w_t = w_qkvz.t().contiguous();
+  packed.o_proj_w = w_o;
+  packed.o_proj_w_t = w_o.t().contiguous();
+  packed.w_ba_packed = pack_w_ba_wram(w_ba);
+
+  const int32_t k_blk_cand = pick_k_blk(hidden_size);
+  const int32_t k_sub_o = val_size / 4;
+  const bool can_oproj_k =
+      (k_sub_o > 0) &&
+      ((k_sub_o <= 1024) || ((k_sub_o % 128 == 0) && (k_sub_o / 2 <= 1024)));
+  const bool can_lnip =
+      (n_qkvz > 0) && (n_qkvz % (32 * 64) == 0) && (hidden_size > 0) &&
+      (hidden_size % 256 == 0) && (hidden_size <= 16384) && (k_blk_cand > 0) &&
+      (hidden_size % k_blk_cand == 0) && (hv > 0) && (hv <= 64);
+  const bool can_oproj = (hidden_size > 0) && (hidden_size % (8 * 64) == 0) &&
+                         (val_size > 0) && (val_size % (4 * 64) == 0) &&
+                         can_oproj_k;
+
+  packed.can_small_t = (can_lnip && can_oproj) ? 1 : 0;
+  packed.ba_combined = (2 * hv <= 64) ? 1 : 0;
+  packed.lnip_k_blk = 0;
+  packed.t128_k_blk = 0;
+
+  if (packed.can_small_t != 0) {
+    const int32_t k_blk = k_blk_cand;
+    const int32_t ks = hidden_size / k_blk;
+    const int32_t tpc = (n_qkvz / 64) / 32;
+    packed.lnip_k_blk = k_blk;
+    packed.w_qkvz_packed = w_qkvz.view({32, tpc, 64, ks, k_blk})
+                               .permute({1, 3, 0, 2, 4})
+                               .contiguous();
+    if (hidden_size == 2560 && (n_qkvz % (32 * 128) == 0)) {
+      packed.t128_k_blk = 320;
+      const int32_t tpc128 = (n_qkvz / 128) / 32;
+      packed.w_qkvz_t128 = w_qkvz.view({32, tpc128, 2, 16, 4, 8, 320})
+                               .permute({5, 1, 0, 3, 2, 4, 6})
+                               .contiguous();
+    } else if (hidden_size == 2048 && (n_qkvz % (32 * 64) == 0)) {
+      packed.t128_k_blk = 512;
+      packed.w_qkvz_t128 = w_qkvz.view({32, tpc, 64, 4, 512})
+                               .permute({3, 1, 0, 2, 4})
+                               .contiguous();
+    }
+    if (packed.ba_combined != 0) {
+      torch::Tensor w_b_pad = torch::zeros({64, hidden_size}, w_ba.options());
+      w_b_pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/2 * hv).copy_(w_ba);
+      packed.w_b_packed = w_b_pad.view({64, 4, hidden_size / 4})
+                              .permute({1, 0, 2})
+                              .contiguous();
+      packed.w_a_packed = packed.w_b_packed;
+    } else {
+      torch::Tensor w_b_pad = torch::zeros({64, hidden_size}, w_ba.options());
+      w_b_pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/hv)
+          .copy_(w_ba.narrow(/*dim=*/0, /*start=*/0, /*length=*/hv));
+      packed.w_b_packed = w_b_pad.view({64, 4, hidden_size / 4})
+                              .permute({1, 0, 2})
+                              .contiguous();
+      torch::Tensor w_a_pad = torch::zeros({64, hidden_size}, w_ba.options());
+      w_a_pad.narrow(/*dim=*/0, /*start=*/0, /*length=*/hv)
+          .copy_(w_ba.narrow(/*dim=*/0, /*start=*/hv, /*length=*/hv));
+      packed.w_a_packed = w_a_pad.view({64, 4, hidden_size / 4})
+                              .permute({1, 0, 2})
+                              .contiguous();
+    }
+    const int32_t tpc_o = (hidden_size / 64) / 8;
+    const int32_t ks_o = (k_sub_o <= 1024) ? 1 : 2;
+    const int32_t k_blk_o = (k_sub_o <= 1024) ? k_sub_o : (k_sub_o / 2);
+    packed.w_o_packed = w_o.view({8, tpc_o, 64, 4, ks_o, k_blk_o})
+                            .permute({1, 4, 0, 3, 2, 5})
+                            .contiguous();
+  }
+
+  packed.conv_w = as_bf16(conv1d_w).reshape({conv_ch, 4}).contiguous();
+  packed.conv_w_t = packed.conv_w.t().contiguous();
+  packed.a_log = as_contig_w(a_log).reshape({hv});
+  packed.dt_bias = as_contig_w(dt_bias).reshape({hv});
+  packed.norm_w = as_contig_w(norm_w).reshape({kHeadDim});
+
+  const int32_t a_f32 = (packed.a_log.scalar_type() == torch::kFloat32) ? 1 : 0;
+  const int32_t dt_f32 =
+      (packed.dt_bias.scalar_type() == torch::kFloat32) ? 1 : 0;
+  const int32_t nw_f32 =
+      (packed.norm_w.scalar_type() == torch::kFloat32) ? 1 : 0;
+
+  packed.hidden_size = hidden_size;
+  packed.conv_channels = conv_ch;
+  packed.value_size = val_size;
+  packed.key_heads = hk;
+  packed.value_heads = hv;
+  packed.proj_stride = conv_ch + val_size + 2 * hv;
+  packed.qkvz_stride = conv_ch + val_size;
+  packed.gate_id = static_cast<int32_t>(gate_type);
+  packed.wflags = (a_f32 << 0) | (dt_f32 << 1) | (nw_f32 << 2);
+
+  const bool has_mega_raw_w =
+      packed.in_proj_qkvz_w.defined() && packed.o_proj_w.defined() &&
+      (packed.ba_combined != 0) && ((hidden_size & 511) == 0) &&
+      ((n_qkvz & 63) == 0) && ((val_size & 255) == 0) &&
+      ((val_size / 4) <= 2048);
+  if (packed.can_small_t == 0 && has_mega_raw_w) {
+    if (hidden_size <= 2560 && packed.w_ba_packed.defined()) {
+      packed.w_ba_rm = packed.w_ba_packed;
+    } else {
+      torch::Tensor rm = torch::zeros({64, hidden_size}, w_ba.options());
+      rm.narrow(/*dim=*/0, /*start=*/0, /*length=*/2 * hv).copy_(w_ba);
+      packed.w_ba_rm = rm;
+    }
+  }
+  packed.can_try_p1 = ((packed.can_small_t != 0) || has_mega_raw_w) ? 1 : 0;
+
+  return packed;
+}
+
+std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& residual,
+    const std::optional<torch::Tensor>& input_norm_w,
+    double rms_norm_eps,
+    const GdnCommWeights& weights,
+    torch::Tensor conv_cache,
+    torch::Tensor ssm_cache,
+    const torch::Tensor& conv_indices,
+    const torch::Tensor& slots,
+    const std::optional<torch::Tensor>& starts,
+    const std::optional<torch::Tensor>& accepted,
+    const std::optional<torch::Tensor>& initial,
+    GdnPhase phase,
+    int32_t fixed_query,
+    const std::optional<torch::Tensor>& starts_cpu) {
+  const torch::Device device = x.device();
+  CHECK(gdn_is_supported(device))
+      << "BangC GDN kernels require MLU590 (mtp_592) with at least 8 clusters";
+  torch::DeviceGuard guard(device);
+
+  CHECK_EQ(x.dim(), 2) << "BangC GDN expects 2D input x [T, D]";
+  CHECK_EQ(x.size(1), weights.hidden_size)
+      << "BangC GDN input hidden_size mismatch";
+  check_gdn_cache(ssm_cache, device, weights.value_heads);
+  CHECK(conv_cache.defined() && conv_cache.device() == device)
+      << "BangC GDN requires conv_cache on " << device;
+  CHECK_EQ(conv_cache.scalar_type(), torch::kBFloat16)
+      << "BangC GDN requires bfloat16 conv_cache";
+  CHECK(conv_cache.is_contiguous())
+      << "BangC GDN requires contiguous conv_cache";
+  CHECK_EQ(conv_cache.dim(), 3)
+      << "BangC GDN expects 3D conv_cache [num_slots, state_len, C]";
+  CHECK_EQ(conv_cache.size(2), weights.conv_channels)
+      << "BangC GDN conv_cache channel mismatch";
+  CHECK_GE(conv_cache.size(1), 3)
+      << "BangC GDN conv_cache state_len must be >= 3";
+
+  const bool has_input_norm =
+      input_norm_w.has_value() && input_norm_w->defined();
+  const int32_t num_tokens = static_cast<int32_t>(x.size(0));
+  const int32_t batch_size = static_cast<int32_t>(conv_indices.numel());
+  const torch::TensorOptions bf16_opts =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+
+  torch::Tensor x_c = (x.scalar_type() == torch::kBFloat16 && x.is_contiguous())
+                          ? x
+                          : x.to(torch::kBFloat16).contiguous();
+
+  if (num_tokens == 0 || batch_size == 0) {
+    torch::Tensor out =
+        torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
+    std::optional<torch::Tensor> res_out_opt = std::nullopt;
+    if (has_input_norm) {
+      if (residual.has_value() && residual->defined()) {
+        res_out_opt = (x_c + residual->to(torch::kBFloat16)).contiguous();
+      } else {
+        res_out_opt = x_c.clone();
+      }
+    }
+    if (phase == GdnPhase::PREFILL && num_tokens == 0 && batch_size > 0 &&
+        ssm_cache.size(0) > 0 && initial.has_value() && initial->defined()) {
+      torch::Tensor slots_1d =
+          (slots.dim() == 2 ? slots.select(/*dim=*/1, /*index=*/0) : slots)
+              .to(torch::kInt64)
+              .contiguous();
+      torch::Tensor init_b = initial->to(torch::kBool).contiguous();
+      torch::Tensor valid_reset = (slots_1d > 0) &
+                                  (slots_1d < ssm_cache.size(0)) &
+                                  init_b.logical_not();
+      torch::Tensor safe_idx =
+          torch::where(valid_reset, slots_1d, torch::zeros_like(slots_1d));
+      torch::Tensor orig = ssm_cache.index_select(/*dim=*/0, safe_idx);
+      torch::Tensor updated =
+          torch::where(valid_reset.view({batch_size, 1, 1, 1}),
+                       torch::zeros_like(orig),
+                       orig);
+      ssm_cache.index_copy_(/*dim=*/0, safe_idx, updated);
+    }
+    return {out, res_out_opt};
+  }
+
+  const int32_t dev_id = static_cast<int32_t>(device.index());
+  cnrtQueue_t queue = torch_mlu::getCurMLUStream(dev_id);
+  const bool capturing = is_queue_capturing(queue);
+  CnnlDevCtx& ctx = get_cnnl_ctx(dev_id, queue);
+  ensure_dev_buffers(ctx, device, capturing);
+
+  uint8_t* scratch = ctx.flat_scratch.defined()
+                         ? ctx.flat_scratch.data_ptr<uint8_t>()
+                         : nullptr;
+  const size_t scratch_bytes = ctx.flat_scratch.defined()
+                                   ? static_cast<size_t>(kFlatScratchBytes)
+                                   : 0ULL;
+  void* mm_ws_ptr = ctx.mm_ws.defined()
+                        ? static_cast<void*>(ctx.mm_ws.data_ptr<uint8_t>())
+                        : nullptr;
+  const size_t mm_ws_bytes =
+      ctx.mm_ws.defined() ? static_cast<size_t>(kMatMulWsBytes) : 0ULL;
+
+  // Normalize metadata tensors (100% MLU Graph capture safe).
+  torch::Tensor conv_indices_i64 =
+      (conv_indices.scalar_type() == torch::kInt64 &&
+       conv_indices.is_contiguous())
+          ? conv_indices
+          : conv_indices.to(torch::kInt64).contiguous();
+
+  torch::Tensor slots_2d;
+  if (slots.dim() == 1 && slots.is_contiguous() &&
+      conv_indices.is_contiguous() &&
+      slots.scalar_type() == conv_indices.scalar_type() &&
+      slots.numel() == conv_indices.numel() &&
+      slots.data_ptr() == conv_indices.data_ptr()) {
+    slots_2d = conv_indices_i64.unsqueeze(/*dim=*/1);
+  } else {
+    slots_2d = (slots.dim() == 1) ? slots.unsqueeze(/*dim=*/1) : slots;
+    if (slots_2d.scalar_type() != torch::kInt64 || !slots_2d.is_contiguous()) {
+      slots_2d = slots_2d.to(torch::kInt64).contiguous();
+    }
+  }
+  CHECK_EQ(slots_2d.dim(), 2);
+  CHECK_EQ(slots_2d.size(0), batch_size);
+
+  torch::Tensor starts_i32;
+  if (starts.has_value() && starts->defined()) {
+    starts_i32 =
+        (starts->scalar_type() == torch::kInt32 && starts->is_contiguous())
+            ? *starts
+            : starts->to(torch::kInt32).contiguous();
+  }
+
+  torch::Tensor accepted_i32;
+  if (accepted.has_value() && accepted->defined()) {
+    accepted_i32 =
+        (accepted->scalar_type() == torch::kInt32 && accepted->is_contiguous())
+            ? *accepted
+            : accepted->to(torch::kInt32).contiguous();
+  } else if (ctx.ones_i32.defined() && batch_size <= kCachedOnesElems) {
+    accepted_i32 = ctx.ones_i32.narrow(/*dim=*/0, /*start=*/0, batch_size);
+  } else {
+    accepted_i32 =
+        torch::ones({batch_size},
+                    torch::TensorOptions().dtype(torch::kInt32).device(device));
+  }
+
+  torch::Tensor initial_i8;
+  if (initial.has_value() && initial->defined()) {
+    if ((initial->scalar_type() == torch::kBool ||
+         initial->scalar_type() == torch::kInt8) &&
+        initial->is_contiguous()) {
+      initial_i8 = *initial;
+    } else {
+      initial_i8 = initial->to(torch::kBool).contiguous();
+    }
+  } else if (ctx.ones_bool.defined() && batch_size <= kCachedOnesElems) {
+    initial_i8 = ctx.ones_bool.narrow(/*dim=*/0, /*start=*/0, batch_size);
+  } else {
+    initial_i8 =
+        torch::ones({batch_size},
+                    torch::TensorOptions().dtype(torch::kBool).device(device));
+  }
+
+  torch::Tensor residual_in;
+  torch::Tensor in_norm_w_c;
+  int32_t in_nw_f32 = 0;
+  const float eps_f32 = static_cast<float>(rms_norm_eps);
+  if (has_input_norm) {
+    in_norm_w_c =
+        (input_norm_w->scalar_type() == torch::kBFloat16 ||
+         input_norm_w->scalar_type() == torch::kFloat32)
+            ? (input_norm_w->is_contiguous() ? *input_norm_w
+                                             : input_norm_w->contiguous())
+            : input_norm_w->to(torch::kBFloat16).contiguous();
+    CHECK_EQ(in_norm_w_c.numel(), weights.hidden_size)
+        << "BangC GDN input_norm_w length mismatch";
+    in_nw_f32 = (in_norm_w_c.scalar_type() == torch::kFloat32) ? 1 : 0;
+    if (residual.has_value() && residual->defined()) {
+      residual_in = (residual->scalar_type() == torch::kBFloat16 &&
+                     residual->is_contiguous())
+                        ? *residual
+                        : residual->to(torch::kBFloat16).contiguous();
+    } else {
+      // Layer 0 (no prior residual): residual_out = x + 0 = x.
+      residual_in = torch::zeros_like(x_c);
+    }
+  }
+
+  const bool is_dec = (phase == GdnPhase::DECODE);
+  const bool is_ver = (phase == GdnPhase::VERIFY);
+  const bool is_decver = is_dec || is_ver;
+  const bool is_mix = (phase == GdnPhase::MIXED);
+
+  const int32_t fq_resolved =
+      is_dec ? ((fixed_query > 0) ? fixed_query : 1)
+             : (is_ver ? ((fixed_query > 0)
+                              ? fixed_query
+                              : static_cast<int32_t>(slots_2d.size(1)))
+                       : 0);
+  const bool uniform_ver =
+      is_ver && (fq_resolved >= 1) && (num_tokens == batch_size * fq_resolved);
+  const int32_t decver_fq =
+      is_ver ? (uniform_ver ? fq_resolved : 0) : fq_resolved;
+  CHECK(!is_ver || uniform_ver || starts_i32.defined())
+      << "BangC GDN non-uniform verify phase requires starts";
+
+  const bool use_decver_path = is_decver;
+
+  const int64_t conv_s0 = conv_cache.stride(0);
+  const int64_t state_s0 = ssm_cache.stride(0);
+  const int64_t slots_s0 = slots_2d.stride(0);
+
+  const void* w_ba_packed_ptr = tensor_ptr_or_null(weights.w_ba_packed);
+  const void* w_ba_rm_ptr = tensor_ptr_or_null(weights.w_ba_rm);
+  const void* w_qkvz_packed_ptr = tensor_ptr_or_null(weights.w_qkvz_packed);
+  const void* w_b_packed_ptr = tensor_ptr_or_null(weights.w_b_packed);
+  const void* w_a_packed_ptr = tensor_ptr_or_null(weights.w_a_packed);
+  const void* w_o_packed_ptr = tensor_ptr_or_null(weights.w_o_packed);
+  const void* w_qkvz_t128_ptr = tensor_ptr_or_null(weights.w_qkvz_t128);
+
+  // =========================================================================
+  // PATH 1: Small-T (T <= 32) Fused 0 -> 6 (Mega-GDN & 2/3-Kernel Small-T)
+  // =========================================================================
+  const int64_t td_prod = static_cast<int64_t>(num_tokens) *
+                          static_cast<int64_t>(weights.hidden_size);
+  const bool p1_wided_win =
+      (!is_ver) && (td_prod <= 229376LL) &&
+      ((weights.qkvz_stride == 4096) ||
+       (weights.hidden_size <= 5120 &&
+        (num_tokens <= 18 || weights.qkvz_stride <= 8192)));
+
+  if (has_input_norm && use_decver_path && (weights.can_try_p1 != 0) &&
+      num_tokens <= 32 &&
+      ((td_prod <= 81920LL) || (weights.hidden_size <= 3584) || p1_wided_win)) {
+    const size_t qkvz_bytes =
+        align256(static_cast<size_t>(num_tokens) *
+                 static_cast<size_t>(weights.qkvz_stride) * 2ULL);
+    const size_t ba_row_stride = 64ULL;
+    const size_t b_bytes =
+        align256(static_cast<size_t>(num_tokens) * ba_row_stride * 2ULL);
+    const size_t a_bytes = (weights.ba_combined != 0) ? 0ULL : b_bytes;
+    const size_t y_bytes =
+        align256(static_cast<size_t>(num_tokens) *
+                 static_cast<size_t>(weights.value_size) * 2ULL);
+    const size_t qkv_ws_bytes =
+        is_ver ? align256(static_cast<size_t>(num_tokens) *
+                          static_cast<size_t>(weights.conv_channels) * 2ULL)
+               : 0ULL;
+    const size_t p1_need =
+        qkvz_bytes + b_bytes + a_bytes + y_bytes + qkv_ws_bytes;
+
+    torch::Tensor p1_trans;
+    uint8_t* p_cur = nullptr;
+    if (scratch != nullptr && p1_need <= scratch_bytes) {
+      p_cur = scratch;
+    } else {
+      p1_trans = torch::empty(
+          {static_cast<int64_t>(p1_need)},
+          torch::TensorOptions().dtype(torch::kUInt8).device(device));
+      p_cur = p1_trans.data_ptr<uint8_t>();
+    }
+    void* qkvz_ws = p_cur;
+    p_cur += qkvz_bytes;
+    void* b_ws = p_cur;
+    p_cur += b_bytes;
+    void* a_ws = (weights.ba_combined != 0) ? b_ws : static_cast<void*>(p_cur);
+    p_cur += a_bytes;
+    void* y_ws = p_cur;
+    p_cur += y_bytes;
+    void* qkv_conv_ws = is_ver ? static_cast<void*>(p_cur) : nullptr;
+
+    // PATH 1A: 1-Kernel Mega-GDN (Stages 0 -> 6 in one single Union8 kernel)
+    const bool try_mega_dec =
+        (!is_ver && fq_resolved == 1 && batch_size <= 32 &&
+         batch_size * weights.value_heads > 0);
+    const bool is_ver2s_shape =
+        (qkv_conv_ws != nullptr &&
+         ((batch_size >= 4) || (batch_size == 3 && fq_resolved >= 3)) &&
+         (batch_size * weights.key_heads >= 32));
+    const bool try_mega_ver2s =
+        (uniform_ver && fq_resolved <= 8 && batch_size <= 32 &&
+         num_tokens <= 32 && is_ver2s_shape &&
+         (fq_resolved <= 4 ||
+          (weights.value_heads <= 32 &&
+           (weights.value_heads / weights.key_heads) <= 3)));
+    const bool try_mega_ver =
+        (uniform_ver && fq_resolved <= 8 && batch_size <= 32 &&
+         num_tokens <= 32 && !is_ver2s_shape &&
+         batch_size * weights.value_heads > 0);
+
+    if (try_mega_dec || try_mega_ver || try_mega_ver2s) {
+      torch::Tensor out =
+          torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
+      torch::Tensor res_out =
+          torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
+      bool mega_ok = false;
+      if (try_mega_dec) {
+        mega_ok =
+            try_launch_gdn_mega_dec_592(out.data_ptr(),
+                                        res_out.data_ptr(),
+                                        qkvz_ws,
+                                        b_ws,
+                                        a_ws,
+                                        y_ws,
+                                        conv_cache.data_ptr(),
+                                        ssm_cache.data_ptr(),
+                                        x_c.const_data_ptr(),
+                                        residual_in.const_data_ptr(),
+                                        in_norm_w_c.const_data_ptr(),
+                                        w_qkvz_packed_ptr,
+                                        w_b_packed_ptr,
+                                        w_a_packed_ptr,
+                                        w_o_packed_ptr,
+                                        weights.in_proj_qkvz_w.const_data_ptr(),
+                                        w_ba_rm_ptr,
+                                        weights.o_proj_w.const_data_ptr(),
+                                        conv_indices_i64.const_data_ptr(),
+                                        slots_2d.const_data_ptr(),
+                                        accepted_i32.const_data_ptr(),
+                                        initial_i8.const_data_ptr(),
+                                        weights.conv_w.const_data_ptr(),
+                                        weights.a_log.const_data_ptr(),
+                                        weights.dt_bias.const_data_ptr(),
+                                        weights.norm_w.const_data_ptr(),
+                                        batch_size,
+                                        weights.hidden_size,
+                                        weights.key_heads,
+                                        weights.value_heads,
+                                        weights.lnip_k_blk,
+                                        eps_f32,
+                                        in_nw_f32,
+                                        weights.ba_combined,
+                                        weights.gate_id,
+                                        weights.wflags,
+                                        conv_s0,
+                                        state_s0,
+                                        slots_s0,
+                                        queue);
+      } else if (try_mega_ver2s) {
+        mega_ok = try_launch_gdn_mega_ver2s_592(
+            out.data_ptr(),
+            res_out.data_ptr(),
+            qkvz_ws,
+            b_ws,
+            a_ws,
+            y_ws,
+            qkv_conv_ws,
+            conv_cache.data_ptr(),
+            ssm_cache.data_ptr(),
+            x_c.const_data_ptr(),
+            residual_in.const_data_ptr(),
+            in_norm_w_c.const_data_ptr(),
+            w_qkvz_packed_ptr,
+            w_b_packed_ptr,
+            w_a_packed_ptr,
+            w_o_packed_ptr,
+            weights.in_proj_qkvz_w.const_data_ptr(),
+            w_ba_rm_ptr,
+            weights.o_proj_w.const_data_ptr(),
+            conv_indices_i64.const_data_ptr(),
+            slots_2d.const_data_ptr(),
+            accepted_i32.const_data_ptr(),
+            initial_i8.const_data_ptr(),
+            weights.conv_w.const_data_ptr(),
+            weights.a_log.const_data_ptr(),
+            weights.dt_bias.const_data_ptr(),
+            weights.norm_w.const_data_ptr(),
+            batch_size,
+            fq_resolved,
+            weights.hidden_size,
+            weights.key_heads,
+            weights.value_heads,
+            weights.lnip_k_blk,
+            eps_f32,
+            in_nw_f32,
+            weights.ba_combined,
+            weights.gate_id,
+            weights.wflags,
+            conv_s0,
+            state_s0,
+            slots_s0,
+            queue);
+      } else {
+        mega_ok =
+            try_launch_gdn_mega_ver_592(out.data_ptr(),
+                                        res_out.data_ptr(),
+                                        qkvz_ws,
+                                        b_ws,
+                                        a_ws,
+                                        y_ws,
+                                        conv_cache.data_ptr(),
+                                        ssm_cache.data_ptr(),
+                                        x_c.const_data_ptr(),
+                                        residual_in.const_data_ptr(),
+                                        in_norm_w_c.const_data_ptr(),
+                                        w_qkvz_packed_ptr,
+                                        w_b_packed_ptr,
+                                        w_a_packed_ptr,
+                                        w_o_packed_ptr,
+                                        weights.in_proj_qkvz_w.const_data_ptr(),
+                                        w_ba_rm_ptr,
+                                        weights.o_proj_w.const_data_ptr(),
+                                        conv_indices_i64.const_data_ptr(),
+                                        slots_2d.const_data_ptr(),
+                                        accepted_i32.const_data_ptr(),
+                                        initial_i8.const_data_ptr(),
+                                        weights.conv_w.const_data_ptr(),
+                                        weights.a_log.const_data_ptr(),
+                                        weights.dt_bias.const_data_ptr(),
+                                        weights.norm_w.const_data_ptr(),
+                                        batch_size,
+                                        fq_resolved,
+                                        weights.hidden_size,
+                                        weights.key_heads,
+                                        weights.value_heads,
+                                        weights.lnip_k_blk,
+                                        eps_f32,
+                                        in_nw_f32,
+                                        weights.ba_combined,
+                                        weights.gate_id,
+                                        weights.wflags,
+                                        conv_s0,
+                                        state_s0,
+                                        slots_s0,
+                                        queue);
+      }
+      if (mega_ok) {
+        return {out, res_out};
+      }
+    }
+
+    // PATH 1B: 2-kernel (LN+InProj -> Fused Dec+OProj) or 3-kernel fallback
+    if ((weights.can_small_t != 0) && num_tokens <= 32 && td_prod <= 81920LL) {
+      torch::Tensor out =
+          torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
+      torch::Tensor res_out =
+          torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
+
+      launch_gdn_fused_ln_inproj(qkvz_ws,
+                                 b_ws,
+                                 a_ws,
+                                 res_out.data_ptr(),
+                                 x_c.const_data_ptr(),
+                                 residual_in.const_data_ptr(),
+                                 in_norm_w_c.const_data_ptr(),
+                                 w_qkvz_packed_ptr,
+                                 w_b_packed_ptr,
+                                 w_a_packed_ptr,
+                                 num_tokens,
+                                 weights.hidden_size,
+                                 weights.qkvz_stride,
+                                 weights.lnip_k_blk,
+                                 eps_f32,
+                                 in_nw_f32,
+                                 weights.ba_combined,
+                                 queue);
+
+      const int32_t iv = is_ver ? 1 : 0;
+      const uint16_t* qkv_p = reinterpret_cast<const uint16_t*>(qkvz_ws);
+      const void* z_p = qkv_p + weights.conv_channels;
+      const uint16_t* b_p = reinterpret_cast<const uint16_t*>(b_ws);
+      const void* a_p =
+          (weights.ba_combined != 0)
+              ? static_cast<const void*>(b_p + weights.value_heads)
+              : a_ws;
+      const int64_t qkv_s = static_cast<int64_t>(weights.qkvz_stride);
+
+      if ((iv == 0) && fq_resolved == 1 && batch_size <= 32 &&
+          (batch_size * weights.value_heads >= 32)) {
+        if (try_launch_gdn_fused_dec_oproj_592(
+                out.data_ptr(),
+                w_o_packed_ptr,
+                weights.hidden_size,
+                y_ws,
+                conv_cache.data_ptr(),
+                ssm_cache.data_ptr(),
+                qkv_p,
+                z_p,
+                b_p,
+                a_p,
+                conv_indices_i64.const_data_ptr(),
+                slots_2d.const_data_ptr(),
+                accepted_i32.const_data_ptr(),
+                initial_i8.const_data_ptr(),
+                weights.conv_w.const_data_ptr(),
+                weights.a_log.const_data_ptr(),
+                weights.dt_bias.const_data_ptr(),
+                weights.norm_w.const_data_ptr(),
+                batch_size,
+                weights.key_heads,
+                weights.value_heads,
+                weights.gate_id,
+                weights.wflags,
+                qkv_s,
+                qkv_s,
+                /*b_stride=*/64,
+                /*a_stride=*/64,
+                conv_s0,
+                state_s0,
+                slots_s0,
+                queue)) {
+          return {out, res_out};
+        }
+      }
+
+      bool launched_2s = false;
+      if (uniform_ver && qkv_conv_ws != nullptr &&
+          ((batch_size >= 4 && fq_resolved <= 4) ||
+           (batch_size == 3 && fq_resolved >= 3 && fq_resolved <= 4)) &&
+          batch_size <= 256) {
+        launched_2s =
+            try_launch_gdn_verify_2stage_592(y_ws,
+                                             qkv_conv_ws,
+                                             conv_cache.data_ptr(),
+                                             ssm_cache.data_ptr(),
+                                             qkv_p,
+                                             z_p,
+                                             b_p,
+                                             a_p,
+                                             tensor_ptr_or_null(starts_i32),
+                                             conv_indices_i64.const_data_ptr(),
+                                             slots_2d.const_data_ptr(),
+                                             accepted_i32.const_data_ptr(),
+                                             initial_i8.const_data_ptr(),
+                                             weights.conv_w.const_data_ptr(),
+                                             weights.conv_w_t.const_data_ptr(),
+                                             weights.a_log.const_data_ptr(),
+                                             weights.dt_bias.const_data_ptr(),
+                                             weights.norm_w.const_data_ptr(),
+                                             batch_size,
+                                             fq_resolved,
+                                             weights.key_heads,
+                                             weights.value_heads,
+                                             weights.gate_id,
+                                             weights.wflags,
+                                             qkv_s,
+                                             qkv_s,
+                                             /*b_stride=*/64,
+                                             /*a_stride=*/64,
+                                             conv_s0,
+                                             state_s0,
+                                             slots_s0,
+                                             queue);
+      }
+      if (!launched_2s) {
+        launch_gdn_decode_verify_v0(y_ws,
+                                    conv_cache.data_ptr(),
+                                    ssm_cache.data_ptr(),
+                                    qkv_p,
+                                    z_p,
+                                    b_p,
+                                    a_p,
+                                    tensor_ptr_or_null(starts_i32),
+                                    conv_indices_i64.const_data_ptr(),
+                                    slots_2d.const_data_ptr(),
+                                    accepted_i32.const_data_ptr(),
+                                    initial_i8.const_data_ptr(),
+                                    weights.conv_w.const_data_ptr(),
+                                    weights.a_log.const_data_ptr(),
+                                    weights.dt_bias.const_data_ptr(),
+                                    weights.norm_w.const_data_ptr(),
+                                    batch_size,
+                                    decver_fq,
+                                    iv,
+                                    weights.key_heads,
+                                    weights.value_heads,
+                                    weights.gate_id,
+                                    weights.wflags,
+                                    qkv_s,
+                                    qkv_s,
+                                    /*b_stride=*/64,
+                                    /*a_stride=*/64,
+                                    conv_s0,
+                                    state_s0,
+                                    slots_s0,
+                                    queue);
+      }
+      launch_gdn_fast_oproj(out.data_ptr(),
+                            y_ws,
+                            w_o_packed_ptr,
+                            num_tokens,
+                            weights.hidden_size,
+                            weights.value_size,
+                            queue);
+      return {out, res_out};
+    }
+  }
+
+  // =========================================================================
+  // PATH 2: Mid/Large Decode/Verify, ALL Prefill/Mixed, & ALL 1 -> 6 Calls
+  // =========================================================================
+  const int32_t n_ba = 2 * weights.value_heads;
+  const bool use_fused_ba =
+      has_input_norm && (w_ba_packed_ptr != nullptr) && (num_tokens > 1) &&
+      ((weights.hidden_size == 2560 && (num_tokens > 32 || n_ba <= 64)) ||
+       (weights.hidden_size == 2048) ||
+       (weights.hidden_size >= 3072 && num_tokens >= 129));
+  const bool want_t128_lnip =
+      has_input_norm && can_launch_gdn_fused_ln_inproj_t128(
+                            weights.in_proj_qkvz_w.const_data_ptr(),
+                            w_qkvz_t128_ptr,
+                            w_b_packed_ptr,
+                            w_a_packed_ptr,
+                            num_tokens,
+                            weights.hidden_size,
+                            weights.qkvz_stride,
+                            weights.value_heads,
+                            weights.t128_k_blk,
+                            weights.ba_combined);
+  const bool ba_separate = use_fused_ba || want_t128_lnip;
+  const int32_t n_in = ba_separate ? weights.qkvz_stride : weights.proj_stride;
+  const void* w_in_nk = ba_separate ? weights.in_proj_qkvz_w.const_data_ptr()
+                                    : weights.in_proj_all_w.const_data_ptr();
+  const void* w_in_kn = ba_separate ? weights.in_proj_qkvz_w_t.const_data_ptr()
+                                    : weights.in_proj_all_w_t.const_data_ptr();
+
+  const size_t x_norm_bytes =
+      has_input_norm ? align256(static_cast<size_t>(num_tokens) *
+                                static_cast<size_t>(weights.hidden_size) * 2ULL)
+                     : 0ULL;
+  const size_t ba_bytes = ba_separate
+                              ? align256(static_cast<size_t>(num_tokens) *
+                                         static_cast<size_t>(n_ba) * 2ULL)
+                              : 0ULL;
+  const size_t xn_ba_need = x_norm_bytes + ba_bytes;
+  const size_t proj_bytes = align256(static_cast<size_t>(num_tokens) *
+                                     static_cast<size_t>(n_in) * 2ULL);
+  const size_t y_bytes =
+      align256(static_cast<size_t>(num_tokens) *
+               static_cast<size_t>(weights.value_size) * 2ULL);
+  const size_t qkv_ws_bytes =
+      is_ver ? align256(static_cast<size_t>(num_tokens) *
+                        static_cast<size_t>(weights.conv_channels) * 2ULL)
+             : 0ULL;
+  const size_t rest_need = proj_bytes + y_bytes + qkv_ws_bytes;
+
+  torch::Tensor xn_ba_trans;
+  uint8_t* p_xn = nullptr;
+  bool xn_in_scratch = false;
+  if (xn_ba_need > 0) {
+    if (scratch != nullptr && xn_ba_need <= scratch_bytes) {
+      p_xn = scratch;
+      xn_in_scratch = true;
+    } else {
+      xn_ba_trans = torch::empty(
+          {static_cast<int64_t>(xn_ba_need)},
+          torch::TensorOptions().dtype(torch::kUInt8).device(device));
+      p_xn = xn_ba_trans.data_ptr<uint8_t>();
+    }
+  } else {
+    xn_in_scratch = (scratch != nullptr);
+  }
+  void* x_norm_ptr = has_input_norm ? static_cast<void*>(p_xn) : nullptr;
+  const void* in_proj_act_ptr = has_input_norm
+                                    ? static_cast<const void*>(x_norm_ptr)
+                                    : x_c.const_data_ptr();
+  void* ba_ptr =
+      ba_separate ? static_cast<void*>(p_xn + x_norm_bytes) : nullptr;
 
   torch::Tensor out =
-      torch::empty({1, tokens, hv, kHeadDim}, packed_c.options());
-  if (n == 0) {
-    return out;
+      torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
+  torch::Tensor res_out;
+  if (has_input_norm) {
+    res_out = torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
   }
-  if (tokens == 0) {
-    if (ssm_cache.size(0) > 0) {
-      auto valid_reset = (slots_c > 0) & (slots_c < ssm_cache.size(0)) &
-                         has_init_c.logical_not();
-      auto safe_idx =
-          torch::where(valid_reset, slots_c, torch::zeros_like(slots_c))
-              .to(torch::kInt64);
-      auto orig = ssm_cache.index_select(0, safe_idx);
-      auto updated = torch::where(
-          valid_reset.view({n, 1, 1, 1}), torch::zeros_like(orig), orig);
-      ssm_cache.index_copy_(0, safe_idx, updated);
+
+  torch::Tensor pre_trans;
+  uint8_t* scratch_rem_ptr = nullptr;
+  size_t scratch_rem_bytes = 0;
+  void* proj_ptr = nullptr;
+  void* y_ptr = nullptr;
+  void* qkv_ws_ptr = nullptr;
+  auto init_proj_bufs = [&]() {
+    uint8_t* p_cur = nullptr;
+    if (xn_in_scratch && scratch != nullptr &&
+        (xn_ba_need + rest_need <= scratch_bytes)) {
+      p_cur = scratch + xn_ba_need;
+      scratch_rem_ptr = scratch + xn_ba_need + rest_need;
+      scratch_rem_bytes = scratch_bytes - (xn_ba_need + rest_need);
+    } else {
+      pre_trans = torch::empty(
+          {static_cast<int64_t>(rest_need)},
+          torch::TensorOptions().dtype(torch::kUInt8).device(device));
+      p_cur = pre_trans.data_ptr<uint8_t>();
+      if (xn_in_scratch && scratch != nullptr) {
+        scratch_rem_ptr = scratch + xn_ba_need;
+        scratch_rem_bytes = scratch_bytes - xn_ba_need;
+      }
     }
-    return out;
+    proj_ptr = p_cur;
+    p_cur += proj_bytes;
+    y_ptr = p_cur;
+    p_cur += y_bytes;
+    qkv_ws_ptr = is_ver ? static_cast<void*>(p_cur) : nullptr;
+  };
+
+  bool used_t128_lnip = false;
+  if (want_t128_lnip) {
+    init_proj_bufs();
+    void* a_out_ptr =
+        static_cast<void*>(reinterpret_cast<uint16_t*>(ba_ptr) +
+                           static_cast<int64_t>(num_tokens) *
+                               static_cast<int64_t>(weights.value_heads));
+    used_t128_lnip = try_launch_gdn_fused_ln_inproj_t128(
+        proj_ptr,
+        ba_ptr,
+        a_out_ptr,
+        res_out.data_ptr(),
+        x_norm_ptr,
+        x_c.const_data_ptr(),
+        residual_in.const_data_ptr(),
+        in_norm_w_c.const_data_ptr(),
+        weights.in_proj_qkvz_w.const_data_ptr(),
+        w_qkvz_t128_ptr,
+        w_b_packed_ptr,
+        w_a_packed_ptr,
+        num_tokens,
+        weights.hidden_size,
+        weights.qkvz_stride,
+        weights.value_heads,
+        weights.t128_k_blk,
+        eps_f32,
+        in_nw_f32,
+        weights.ba_combined,
+        queue);
   }
 
-  const int32_t min_chunks_bound = (tokens + 63) / 64;
-  const int32_t max_chunks_bound = min_chunks_bound + n;
-  const int32_t* ci_ptr = nullptr;
-  int32_t total_chunks = 0;
-  if (chunk_indices.defined() && chunk_indices.numel() > 0) {
-    const int64_t raw_chunks = chunk_indices.size(0);
-    // Clamp the 64-bit row count before narrowing to int32 and skip copying
-    // chunk_indices since Stage 1/2 derive authoritative spans from cu_seqlens.
-    total_chunks = static_cast<int32_t>(
-        std::min<int64_t>(raw_chunks, static_cast<int64_t>(max_chunks_bound)));
-    ci_ptr = nullptr;
+  if (has_input_norm && !used_t128_lnip) {
+    if (use_fused_ba) {
+      launch_gemma_rmsnorm_residual_ba(x_norm_ptr,
+                                       res_out.data_ptr(),
+                                       ba_ptr,
+                                       x_c.const_data_ptr(),
+                                       residual_in.const_data_ptr(),
+                                       in_norm_w_c.const_data_ptr(),
+                                       w_ba_packed_ptr,
+                                       num_tokens,
+                                       weights.hidden_size,
+                                       n_ba,
+                                       eps_f32,
+                                       in_nw_f32,
+                                       queue);
+    } else {
+      CHECK(weights.hidden_size <= 16384 && (weights.hidden_size % 32) == 0)
+          << "BangC GDN generic Gemma RMSNorm requires hidden_size <= 16384 "
+             "and "
+             "64B-aligned (hidden_size % 32 == 0), got "
+          << weights.hidden_size;
+      launch_gemma_rmsnorm_residual(x_norm_ptr,
+                                    res_out.data_ptr(),
+                                    x_c.const_data_ptr(),
+                                    residual_in.const_data_ptr(),
+                                    in_norm_w_c.const_data_ptr(),
+                                    num_tokens,
+                                    weights.hidden_size,
+                                    eps_f32,
+                                    in_nw_f32,
+                                    queue);
+    }
+  }
+
+  const bool need_mixed_split =
+      (!use_decver_path && is_mix && batch_size > 1 && fq_resolved == 0);
+  const bool use_t128_oproj =
+      can_launch_gdn_oproj_t128(weights.o_proj_w.const_data_ptr(),
+                                num_tokens,
+                                weights.hidden_size,
+                                weights.value_size);
+
+  bool have_cpu_n_lead = false;
+  int32_t cpu_n_lead = 0;
+  bool do_mixed_dtoh = false;
+  if (need_mixed_split && !capturing) {
+    have_cpu_n_lead =
+        try_compute_n_lead_from_cpu(starts_cpu, batch_size, cpu_n_lead);
+    if (!have_cpu_n_lead && !capturing) {
+      do_mixed_dtoh = true;
+    }
+  }
+
+  // Per-stream CNNL handle is bound to `queue` once in get_cnnl_ctx.
+
+  bool starts_dtoh_issued = false;
+  if (do_mixed_dtoh && (batch_size + 1 <= kMaxPinnedStarts)) {
+    CHECK(starts_i32.defined()) << "BangC GDN mixed phase requires starts";
+    ensure_copy_ctx(ctx, dev_id);
+    CHECK_EQ(cnrtPlaceNotifier(ctx.starts_evt, queue), cnrtSuccess);
+    CHECK_EQ(cnrtQueueWaitNotifier(
+                 ctx.starts_evt, ctx.copy_queue, CNRT_NOTIFIER_WAIT_DEFAULT),
+             cnrtSuccess);
+    CHECK_EQ(
+        cnrtMemcpyAsync(ctx.h_starts_pinned,
+                        starts_i32.data_ptr(),
+                        static_cast<size_t>(batch_size + 1) * sizeof(int32_t),
+                        ctx.copy_queue,
+                        cnrtMemcpyDevToHost),
+        cnrtSuccess);
+    starts_dtoh_issued = true;
+  }
+
+  const size_t plan_ws_cap =
+      (mm_ws_bytes > 0) ? mm_ws_bytes : static_cast<size_t>(kMatMulWsBytes);
+  const MatMulPlan* plan_in = nullptr;
+  const MatMulPlan* plan_o = nullptr;
+  if (!used_t128_lnip) {
+    plan_in = get_or_create_mm_plan(ctx,
+                                    dev_id,
+                                    num_tokens,
+                                    n_in,
+                                    weights.hidden_size,
+                                    w_in_kn != nullptr,
+                                    plan_ws_cap);
+    CHECK(plan_in != nullptr)
+        << "BangC GDN failed to create CNNL in_proj MatMul plan";
+  }
+  if (!use_t128_oproj) {
+    plan_o = get_or_create_mm_plan(ctx,
+                                   dev_id,
+                                   num_tokens,
+                                   weights.hidden_size,
+                                   weights.value_size,
+                                   weights.o_proj_w_t.defined(),
+                                   plan_ws_cap);
+    CHECK(plan_o != nullptr)
+        << "BangC GDN failed to create CNNL o_proj MatMul plan";
+  }
+
+  if (!want_t128_lnip) {
+    init_proj_bufs();
+  }
+
+  torch::Tensor mm_ws_trans;
+  void* active_mm_ws = mm_ws_ptr;
+  if (!used_t128_lnip || !use_t128_oproj) {
+    const size_t max_mm_ws =
+        std::max(used_t128_lnip ? static_cast<size_t>(0) : plan_in->ws_size,
+                 use_t128_oproj ? static_cast<size_t>(0) : plan_o->ws_size);
+    if (max_mm_ws > mm_ws_bytes) {
+      mm_ws_trans = torch::empty(
+          {static_cast<int64_t>(max_mm_ws)},
+          torch::TensorOptions().dtype(torch::kUInt8).device(device));
+      active_mm_ws = mm_ws_trans.data_ptr<uint8_t>();
+    }
+  }
+
+  // Stage (1)+(2): Tuned CNNL MatMul / MatMulEx
+  if (!used_t128_lnip) {
+    exec_mm_plan(ctx,
+                 plan_in,
+                 in_proj_act_ptr,
+                 w_in_nk,
+                 w_in_kn,
+                 proj_ptr,
+                 active_mm_ws);
+  }
+
+  const uint16_t* proj_u16 = reinterpret_cast<const uint16_t*>(proj_ptr);
+  const void* qkv = proj_u16;
+  const void* z = proj_u16 + weights.conv_channels;
+  const void* b_in =
+      ba_separate ? ba_ptr
+                  : static_cast<const void*>(proj_u16 + weights.conv_channels +
+                                             weights.value_size);
+  const void* a_in =
+      ba_separate
+          ? static_cast<const void*>(
+                reinterpret_cast<const uint16_t*>(ba_ptr) +
+                static_cast<int64_t>(num_tokens) *
+                    static_cast<int64_t>(weights.value_heads))
+          : static_cast<const void*>(proj_u16 + weights.conv_channels +
+                                     weights.value_size + weights.value_heads);
+  const int64_t qkv_s = static_cast<int64_t>(n_in);
+  const int64_t ba_s = ba_separate ? static_cast<int64_t>(weights.value_heads)
+                                   : static_cast<int64_t>(n_in);
+
+  bool fused_dec_oproj_done = false;
+  if (use_decver_path) {
+    const int32_t iv = is_ver ? 1 : 0;
+    bool launched_fast = false;
+    if ((iv == 0) && fq_resolved == 1) {
+      if (batch_size <= 64 && (batch_size > 32 || !has_input_norm)) {
+        if (batch_size > 32 && ((weights.hidden_size & 2047) == 0)) {
+          fused_dec_oproj_done = try_launch_gdn_fused_dec_oproj_nsplit64_592(
+              out.data_ptr(),
+              weights.o_proj_w.const_data_ptr(),
+              weights.hidden_size,
+              y_ptr,
+              conv_cache.data_ptr(),
+              ssm_cache.data_ptr(),
+              qkv,
+              z,
+              b_in,
+              a_in,
+              conv_indices_i64.const_data_ptr(),
+              slots_2d.const_data_ptr(),
+              accepted_i32.const_data_ptr(),
+              initial_i8.const_data_ptr(),
+              weights.conv_w.const_data_ptr(),
+              weights.conv_w_t.const_data_ptr(),
+              weights.a_log.const_data_ptr(),
+              weights.dt_bias.const_data_ptr(),
+              weights.norm_w.const_data_ptr(),
+              batch_size,
+              weights.key_heads,
+              weights.value_heads,
+              weights.gate_id,
+              weights.wflags,
+              qkv_s,
+              qkv_s,
+              ba_s,
+              ba_s,
+              conv_s0,
+              state_s0,
+              slots_s0,
+              queue);
+        }
+        if (!fused_dec_oproj_done && weights.hidden_size != 5120 &&
+            w_o_packed_ptr != nullptr) {
+          fused_dec_oproj_done = try_launch_gdn_fused_dec_oproj_592_v2(
+              out.data_ptr(),
+              w_o_packed_ptr,
+              weights.hidden_size,
+              y_ptr,
+              conv_cache.data_ptr(),
+              ssm_cache.data_ptr(),
+              qkv,
+              z,
+              b_in,
+              a_in,
+              conv_indices_i64.const_data_ptr(),
+              slots_2d.const_data_ptr(),
+              accepted_i32.const_data_ptr(),
+              initial_i8.const_data_ptr(),
+              weights.conv_w.const_data_ptr(),
+              weights.conv_w_t.const_data_ptr(),
+              weights.a_log.const_data_ptr(),
+              weights.dt_bias.const_data_ptr(),
+              weights.norm_w.const_data_ptr(),
+              batch_size,
+              weights.key_heads,
+              weights.value_heads,
+              weights.gate_id,
+              weights.wflags,
+              qkv_s,
+              qkv_s,
+              ba_s,
+              ba_s,
+              conv_s0,
+              state_s0,
+              slots_s0,
+              queue);
+        }
+        launched_fast = fused_dec_oproj_done;
+      }
+      if (!launched_fast) {
+        launched_fast =
+            try_launch_gdn_decode_592_v2(y_ptr,
+                                         conv_cache.data_ptr(),
+                                         ssm_cache.data_ptr(),
+                                         qkv,
+                                         z,
+                                         b_in,
+                                         a_in,
+                                         conv_indices_i64.const_data_ptr(),
+                                         slots_2d.const_data_ptr(),
+                                         accepted_i32.const_data_ptr(),
+                                         initial_i8.const_data_ptr(),
+                                         weights.conv_w.const_data_ptr(),
+                                         weights.conv_w_t.const_data_ptr(),
+                                         weights.a_log.const_data_ptr(),
+                                         weights.dt_bias.const_data_ptr(),
+                                         weights.norm_w.const_data_ptr(),
+                                         batch_size,
+                                         weights.key_heads,
+                                         weights.value_heads,
+                                         weights.gate_id,
+                                         weights.wflags,
+                                         qkv_s,
+                                         qkv_s,
+                                         ba_s,
+                                         ba_s,
+                                         conv_s0,
+                                         state_s0,
+                                         slots_s0,
+                                         queue);
+      }
+    } else if (uniform_ver && qkv_ws_ptr != nullptr && fq_resolved <= 4 &&
+               batch_size <= 256) {
+      launched_fast =
+          try_launch_gdn_verify_2stage_592(y_ptr,
+                                           qkv_ws_ptr,
+                                           conv_cache.data_ptr(),
+                                           ssm_cache.data_ptr(),
+                                           qkv,
+                                           z,
+                                           b_in,
+                                           a_in,
+                                           tensor_ptr_or_null(starts_i32),
+                                           conv_indices_i64.const_data_ptr(),
+                                           slots_2d.const_data_ptr(),
+                                           accepted_i32.const_data_ptr(),
+                                           initial_i8.const_data_ptr(),
+                                           weights.conv_w.const_data_ptr(),
+                                           weights.conv_w_t.const_data_ptr(),
+                                           weights.a_log.const_data_ptr(),
+                                           weights.dt_bias.const_data_ptr(),
+                                           weights.norm_w.const_data_ptr(),
+                                           batch_size,
+                                           fq_resolved,
+                                           weights.key_heads,
+                                           weights.value_heads,
+                                           weights.gate_id,
+                                           weights.wflags,
+                                           qkv_s,
+                                           qkv_s,
+                                           ba_s,
+                                           ba_s,
+                                           conv_s0,
+                                           state_s0,
+                                           slots_s0,
+                                           queue);
+    }
+    if (!launched_fast) {
+      launch_gdn_decode_verify_v0(y_ptr,
+                                  conv_cache.data_ptr(),
+                                  ssm_cache.data_ptr(),
+                                  qkv,
+                                  z,
+                                  b_in,
+                                  a_in,
+                                  tensor_ptr_or_null(starts_i32),
+                                  conv_indices_i64.const_data_ptr(),
+                                  slots_2d.const_data_ptr(),
+                                  accepted_i32.const_data_ptr(),
+                                  initial_i8.const_data_ptr(),
+                                  weights.conv_w.const_data_ptr(),
+                                  weights.a_log.const_data_ptr(),
+                                  weights.dt_bias.const_data_ptr(),
+                                  weights.norm_w.const_data_ptr(),
+                                  batch_size,
+                                  decver_fq,
+                                  iv,
+                                  weights.key_heads,
+                                  weights.value_heads,
+                                  weights.gate_id,
+                                  weights.wflags,
+                                  qkv_s,
+                                  qkv_s,
+                                  ba_s,
+                                  ba_s,
+                                  conv_s0,
+                                  state_s0,
+                                  slots_s0,
+                                  queue);
+    }
   } else {
-    // Upper bound for workspace sizing when caller omits chunk_indices.
-    total_chunks = max_chunks_bound;
-  }
-  // Size workspaces using max_chunks_bound so stage 2 (which derives chunk
-  // counts from cu_seqlens) can never read past workspace bounds even if an
-  // explicit chunk_indices table under-counts sequences.
-  const int32_t ws_chunks = max_chunks_bound;
+    CHECK(starts_i32.defined())
+        << "BangC GDN prefill/mixed phase requires starts (cu_seqlens)";
+    int32_t n_lead = 0;
+    if (have_cpu_n_lead) {
+      n_lead = cpu_n_lead;
+    } else if (do_mixed_dtoh) {
+      if (starts_dtoh_issued) {
+        CHECK_EQ(cnrtQueueSync(ctx.copy_queue), cnrtSuccess);
+        const int32_t* bounds = ctx.h_starts_pinned;
+        while (n_lead < batch_size &&
+               (bounds[n_lead + 1] - bounds[n_lead]) == 1) {
+          ++n_lead;
+        }
+      } else {
+        std::vector<int32_t> bounds(static_cast<size_t>(batch_size) + 1);
+        CHECK_EQ(cnrtMemcpyAsync(
+                     bounds.data(),
+                     starts_i32.data_ptr(),
+                     static_cast<size_t>(batch_size + 1) * sizeof(int32_t),
+                     queue,
+                     cnrtMemcpyDevToHost),
+                 cnrtSuccess);
+        CHECK_EQ(cnrtQueueSync(queue), cnrtSuccess);
+        while (n_lead < batch_size &&
+               (bounds[n_lead + 1] - bounds[n_lead]) == 1) {
+          ++n_lead;
+        }
+      }
+    }
 
-  const int64_t nh = static_cast<int64_t>(n) * h;
-  const int64_t nhv = static_cast<int64_t>(n) * hv;
-  const int64_t npairs = nhv >> 1;
-  const int64_t p_per_seq = hv >> 1;
-  const int64_t full_pairs = (npairs / 32) * 32;
-  const int64_t rem_pairs = npairs - full_pairs;
-  const int64_t n_ch = static_cast<int64_t>(ws_chunks) * hv;
-  const int64_t n_cq = static_cast<int64_t>(ws_chunks) * h;
-  const int64_t shared_ws_bytes =
-      n_ch * (2 * 64 * 128 * 2 + 64 * 64 * 2 + 128 * 4) +
-      n_cq * (2 * 64 * 128 * 2) + 128;
+    const int32_t num_slots = static_cast<int32_t>(ssm_cache.size(0));
+    const int32_t* starts_p = starts_i32.const_data_ptr<int32_t>();
+    const int64_t* cidx_p = conv_indices_i64.const_data_ptr<int64_t>();
+    const int64_t* slots_p = slots_2d.const_data_ptr<int64_t>();
+    const int32_t* acc_p = accepted_i32.const_data_ptr<int32_t>();
+    const bool* init_p = static_cast<const bool*>(initial_i8.const_data_ptr());
+    float* state_p = ssm_cache.data_ptr<float>();
 
-  const bool is_even_pair_ratio =
-      ((hv % (2 * h)) == 0) && (hv <= kMaxValueHeads);
-  const bool short_ctx = (total_chunks <= 2 * n) && (hv <= kMaxValueHeads);
-  const bool use_fused_paired =
-      is_even_pair_ratio && (npairs >= 25 || (short_ctx && npairs >= 17));
-  const bool use_fused_3to1 = (hv == 3 * h && hv <= kMaxValueHeads && nh >= 22);
-  const bool use_fused_single =
-      (!use_fused_paired && !use_fused_3to1) &&
-      (hv <= kMaxValueHeads && (nhv == 32 || short_ctx));
-  const bool use_hybrid_2stage_tail =
-      use_fused_paired && (full_pairs >= 32) &&
-      (p_per_seq > 0 && (32 % p_per_seq == 0)) &&
-      (rem_pairs >= 1 && rem_pairs <= 8) && (total_chunks >= 4 * n) &&
-      (shared_ws_bytes <= kMaxSharedWorkspaceBytes);
-  const int64_t full_nh_3 = (nh / 32) * 32;
-  const int64_t rem_nh_3 = nh - full_nh_3;
-  const bool use_3to1_hybrid_tail =
-      use_fused_3to1 && (rem_nh_3 >= 11 && rem_nh_3 <= 16) &&
-      (full_nh_3 % h == 0) && (total_chunks >= 4 * n) &&
-      (shared_ws_bytes <= kMaxSharedWorkspaceBytes);
-  const bool use_fused = (use_fused_paired && !use_hybrid_2stage_tail) ||
-                         (use_fused_3to1 && !use_3to1_hybrid_tail) ||
-                         use_fused_single;
+    if (0 < n_lead && n_lead < batch_size) {
+      if (!try_launch_gdn_decode_592_v2(y_ptr,
+                                        conv_cache.data_ptr(),
+                                        ssm_cache.data_ptr(),
+                                        qkv,
+                                        z,
+                                        b_in,
+                                        a_in,
+                                        cidx_p,
+                                        slots_p,
+                                        acc_p,
+                                        init_p,
+                                        weights.conv_w.const_data_ptr(),
+                                        weights.conv_w_t.const_data_ptr(),
+                                        weights.a_log.const_data_ptr(),
+                                        weights.dt_bias.const_data_ptr(),
+                                        weights.norm_w.const_data_ptr(),
+                                        n_lead,
+                                        weights.key_heads,
+                                        weights.value_heads,
+                                        weights.gate_id,
+                                        weights.wflags,
+                                        qkv_s,
+                                        qkv_s,
+                                        ba_s,
+                                        ba_s,
+                                        conv_s0,
+                                        state_s0,
+                                        slots_s0,
+                                        queue)) {
+        launch_gdn_decode_verify_v0(y_ptr,
+                                    conv_cache.data_ptr(),
+                                    ssm_cache.data_ptr(),
+                                    qkv,
+                                    z,
+                                    b_in,
+                                    a_in,
+                                    starts_p,
+                                    cidx_p,
+                                    slots_p,
+                                    acc_p,
+                                    init_p,
+                                    weights.conv_w.const_data_ptr(),
+                                    weights.a_log.const_data_ptr(),
+                                    weights.dt_bias.const_data_ptr(),
+                                    weights.norm_w.const_data_ptr(),
+                                    n_lead,
+                                    /*fixed_q=*/1,
+                                    /*is_verify=*/0,
+                                    weights.key_heads,
+                                    weights.value_heads,
+                                    weights.gate_id,
+                                    weights.wflags,
+                                    qkv_s,
+                                    qkv_s,
+                                    ba_s,
+                                    ba_s,
+                                    conv_s0,
+                                    state_s0,
+                                    slots_s0,
+                                    queue);
+      }
 
-  torch::Tensor ws;
-  void* ws_ptr = nullptr;
-  if (!use_fused) {
-    const int64_t w128 = ((nhv + 31) / 32) * 128;
-    const int64_t w64 = ((nhv * 2 + 31) / 32) * 64;
-    const bool use_shared_qk = use_hybrid_2stage_tail || use_3to1_hybrid_tail ||
-                               (nhv <= 16) || (nhv <= 60 && w64 <= w128);
-    const int64_t ws_bytes =
-        use_shared_qk ? shared_ws_bytes
-                      : (n_ch * (4 * 64 * 128 * 2 + 64 * 64 * 2 + 4) + 128);
-    ws = torch::empty({ws_bytes}, packed_c.options().dtype(torch::kUInt8));
-    ws_ptr = ws.mutable_data_ptr();
-  }
+      const uint16_t* qkv_u16 = static_cast<const uint16_t*>(qkv);
+      const uint16_t* z_u16 = static_cast<const uint16_t*>(z);
+      const uint16_t* b_u16 = static_cast<const uint16_t*>(b_in);
+      const uint16_t* a_u16 = static_cast<const uint16_t*>(a_in);
+      uint16_t* y_u16 = static_cast<uint16_t*>(y_ptr);
 
-  void* queue = static_cast<void*>(torch_mlu::getCurMLUStream());
-  const int32_t rc = bangc_gdn_prefill(queue,
-                                       packed_c.const_data_ptr(),
-                                       a_c.const_data_ptr(),
-                                       b_c.const_data_ptr(),
-                                       a_log_c.const_data_ptr(),
-                                       dt_bias_c.const_data_ptr(),
-                                       ssm_cache.mutable_data_ptr<float>(),
-                                       slots_c.const_data_ptr<int32_t>(),
-                                       has_init_c.const_data_ptr<bool>(),
-                                       cu_c.const_data_ptr<int32_t>(),
-                                       ci_ptr,
-                                       out.mutable_data_ptr(),
-                                       ws_ptr,
-                                       total_chunks,
-                                       n,
-                                       h,
-                                       hv,
-                                       tokens,
-                                       static_cast<int32_t>(ssm_cache.size(0)));
-  CHECK_EQ(rc, 0) << "bangc_gdn_prefill failed with rc=" << rc;
-  return out;
-}
-
-torch::Tensor gdn_decode(const torch::Tensor& packed_qkv,
-                         const torch::Tensor& a,
-                         const torch::Tensor& b,
-                         const torch::Tensor& a_log,
-                         const torch::Tensor& dt_bias,
-                         torch::Tensor ssm_cache,
-                         const torch::Tensor& slots,
-                         int64_t key_heads,
-                         double scale,
-                         bool normalize) {
-  const torch::Device device = packed_qkv.device();
-  CHECK(gdn_is_supported(device))
-      << "BangC GDN kernels require MLU590 (mtp_592) with at least 8 clusters";
-  torch::DeviceGuard guard(device);
-
-  check_packed_qkv(packed_qkv, key_heads, a_log.numel());
-  const int32_t hv = static_cast<int32_t>(a_log.numel());
-  const int32_t h = static_cast<int32_t>(key_heads);
-  const int32_t n = static_cast<int32_t>(packed_qkv.size(0));
-  check_gdn_cache(ssm_cache, device, hv);
-  check_gate_tensors(a, b, a_log, dt_bias, device, n, hv);
-  check_index_vector(slots, device, packed_qkv.size(0), "slots");
-
-  const torch::Tensor packed_c = as_contiguous(packed_qkv, torch::kBFloat16);
-  const torch::Tensor a_c = as_contiguous(a, torch::kBFloat16);
-  const torch::Tensor b_c = as_contiguous(b, torch::kBFloat16);
-  const torch::Tensor a_log_c = as_contiguous(a_log, torch::kBFloat16);
-  const torch::Tensor dt_bias_c = as_contiguous(dt_bias, torch::kBFloat16);
-  const torch::Tensor slots_c =
-      normalize_slots_to_int32(slots, ssm_cache.size(0));
-
-  torch::Tensor out = torch::empty({n, 1, hv, kHeadDim}, packed_c.options());
-  if (n == 0) {
-    return out;
-  }
-
-  void* queue = static_cast<void*>(torch_mlu::getCurMLUStream());
-  const int32_t rc = bangc_gdn_decode(queue,
-                                      packed_c.const_data_ptr(),
-                                      a_c.const_data_ptr(),
-                                      b_c.const_data_ptr(),
-                                      a_log_c.const_data_ptr(),
-                                      dt_bias_c.const_data_ptr(),
-                                      ssm_cache.mutable_data_ptr<float>(),
-                                      out.mutable_data_ptr(),
-                                      slots_c.const_data_ptr<int32_t>(),
-                                      n,
-                                      h,
-                                      hv,
-                                      static_cast<float>(scale),
-                                      normalize,
-                                      static_cast<int32_t>(ssm_cache.size(0)));
-  CHECK_EQ(rc, 0) << "bangc_gdn_decode failed with rc=" << rc;
-  return out;
-}
-
-torch::Tensor gdn_spec_verify(const torch::Tensor& packed_qkv,
-                              const torch::Tensor& a,
-                              const torch::Tensor& b,
-                              const torch::Tensor& a_log,
-                              const torch::Tensor& dt_bias,
-                              torch::Tensor ssm_cache,
-                              const torch::Tensor& slot_table,
-                              const torch::Tensor& cu_seqlens,
-                              const torch::Tensor& num_accepted,
-                              int64_t key_heads,
-                              double scale,
-                              bool normalize) {
-  const torch::Device device = packed_qkv.device();
-  CHECK(gdn_is_supported(device))
-      << "BangC GDN kernels require MLU590 (mtp_592) with at least 8 clusters";
-  torch::DeviceGuard guard(device);
-
-  check_packed_qkv(packed_qkv, key_heads, a_log.numel());
-  const int32_t hv = static_cast<int32_t>(a_log.numel());
-  const int32_t h = static_cast<int32_t>(key_heads);
-  const int32_t tokens = static_cast<int32_t>(packed_qkv.size(0));
-  check_gdn_cache(ssm_cache, device, hv);
-  check_gate_tensors(a, b, a_log, dt_bias, device, tokens, hv);
-  check_index_tensor(slot_table, device, /*rank=*/2, "slot_table");
-  const int32_t n = static_cast<int32_t>(slot_table.size(0));
-  const int32_t width = static_cast<int32_t>(slot_table.size(1));
-  check_gdn_spec_metadata(packed_qkv, n, width, cu_seqlens, num_accepted);
-
-  const torch::Tensor packed_c = as_contiguous(packed_qkv, torch::kBFloat16);
-  const torch::Tensor a_c = as_contiguous(a, torch::kBFloat16);
-  const torch::Tensor b_c = as_contiguous(b, torch::kBFloat16);
-  const torch::Tensor a_log_c = as_contiguous(a_log, torch::kBFloat16);
-  const torch::Tensor dt_bias_c = as_contiguous(dt_bias, torch::kBFloat16);
-  const torch::Tensor slots_c =
-      normalize_slots_to_int32(slot_table, ssm_cache.size(0));
-  const torch::Tensor cu_c =
-      normalize_range_to_int32(cu_seqlens, 0, tokens, -1);
-  const torch::Tensor accepted_c =
-      normalize_range_to_int32(num_accepted, 1, width, 0);
-
-  torch::Tensor out = torch::empty({tokens, hv, kHeadDim}, packed_c.options());
-  if (tokens == 0 || n == 0) {
-    return out;
+      run_prefill_592_seg(
+          queue,
+          device,
+          y_u16 + static_cast<int64_t>(n_lead) * weights.value_size,
+          qkv_u16 + static_cast<int64_t>(n_lead) * qkv_s,
+          qkv_s,
+          z_u16 + static_cast<int64_t>(n_lead) * qkv_s,
+          qkv_s,
+          b_u16 + static_cast<int64_t>(n_lead) * ba_s,
+          ba_s,
+          a_u16 + static_cast<int64_t>(n_lead) * ba_s,
+          ba_s,
+          starts_p + n_lead,
+          cidx_p + n_lead,
+          slots_p + static_cast<int64_t>(n_lead) * slots_s0,
+          slots_s0,
+          acc_p + n_lead,
+          init_p + n_lead,
+          conv_cache.data_ptr(),
+          conv_s0,
+          state_p,
+          num_slots,
+          state_s0,
+          weights,
+          batch_size - n_lead,
+          num_tokens - n_lead,
+          n_lead,
+          scratch_rem_ptr,
+          scratch_rem_bytes);
+    } else {
+      run_prefill_592_seg(queue,
+                          device,
+                          y_ptr,
+                          qkv,
+                          qkv_s,
+                          z,
+                          qkv_s,
+                          b_in,
+                          ba_s,
+                          a_in,
+                          ba_s,
+                          starts_p,
+                          cidx_p,
+                          slots_p,
+                          slots_s0,
+                          acc_p,
+                          init_p,
+                          conv_cache.data_ptr(),
+                          conv_s0,
+                          state_p,
+                          num_slots,
+                          state_s0,
+                          weights,
+                          batch_size,
+                          num_tokens,
+                          /*t_offset=*/0,
+                          scratch_rem_ptr,
+                          scratch_rem_bytes);
+    }
   }
 
-  void* queue = static_cast<void*>(torch_mlu::getCurMLUStream());
-  const int32_t rc = bangc_gdn_spec(queue,
-                                    packed_c.const_data_ptr(),
-                                    a_c.const_data_ptr(),
-                                    b_c.const_data_ptr(),
-                                    a_log_c.const_data_ptr(),
-                                    dt_bias_c.const_data_ptr(),
-                                    ssm_cache.mutable_data_ptr<float>(),
-                                    out.mutable_data_ptr(),
-                                    slots_c.const_data_ptr<int32_t>(),
-                                    cu_c.const_data_ptr<int32_t>(),
-                                    accepted_c.const_data_ptr<int32_t>(),
-                                    width,
-                                    n,
-                                    h,
-                                    hv,
-                                    static_cast<float>(scale),
-                                    normalize,
-                                    tokens,
-                                    static_cast<int32_t>(ssm_cache.size(0)));
-  CHECK_EQ(rc, 0) << "bangc_gdn_spec failed with rc=" << rc;
-  return out;
+  // Stage (6): Fast o_proj / zero-repack T128 o_proj / Tuned CNNL MatMul
+  if (!fused_dec_oproj_done) {
+    if (num_tokens <= 32 && w_o_packed_ptr != nullptr &&
+        static_cast<int64_t>(num_tokens) *
+                static_cast<int64_t>(weights.hidden_size) <=
+            262144LL &&
+        (weights.hidden_size <= 3584 || weights.value_size > 4096)) {
+      launch_gdn_fast_oproj(out.data_ptr(),
+                            y_ptr,
+                            w_o_packed_ptr,
+                            num_tokens,
+                            weights.hidden_size,
+                            weights.value_size,
+                            queue);
+    } else if (!use_t128_oproj ||
+               !try_launch_gdn_oproj_t128(out.data_ptr(),
+                                          y_ptr,
+                                          weights.o_proj_w.const_data_ptr(),
+                                          num_tokens,
+                                          weights.hidden_size,
+                                          weights.value_size,
+                                          queue)) {
+      if (plan_o == nullptr) {
+        plan_o = get_or_create_mm_plan(ctx,
+                                       dev_id,
+                                       num_tokens,
+                                       weights.hidden_size,
+                                       weights.value_size,
+                                       weights.o_proj_w_t.defined(),
+                                       plan_ws_cap);
+        CHECK(plan_o != nullptr)
+            << "BangC GDN failed to create fallback CNNL o_proj MatMul plan";
+        const size_t active_mm_ws_bytes =
+            mm_ws_trans.defined() ? static_cast<size_t>(mm_ws_trans.numel())
+                                  : mm_ws_bytes;
+        if (plan_o->ws_size > active_mm_ws_bytes) {
+          mm_ws_trans = torch::empty(
+              {static_cast<int64_t>(plan_o->ws_size)},
+              torch::TensorOptions().dtype(torch::kUInt8).device(device));
+          active_mm_ws = mm_ws_trans.data_ptr<uint8_t>();
+        }
+      }
+      exec_mm_plan(ctx,
+                   plan_o,
+                   y_ptr,
+                   weights.o_proj_w.const_data_ptr(),
+                   weights.o_proj_w_t.const_data_ptr(),
+                   out.data_ptr(),
+                   active_mm_ws);
+    }
+  }
+
+  if (has_input_norm) {
+    return {out, res_out};
+  }
+  return {out, std::nullopt};
 }
 
 }  // namespace xllm::kernel::mlu::bangc

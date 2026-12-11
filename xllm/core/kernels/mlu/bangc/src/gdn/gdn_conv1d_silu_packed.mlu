@@ -1,0 +1,1085 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "kernels/mlu/bangc/src/gdn/gdn_common.h"
+
+// Wave-3 Track B3 (r2): Zero-Spill 5-Engine Concurrent LT-Accelerated Conv1D(k=4) + SiLU -> packed [T_seg, C] BF16
+// Key architecture:
+//   - Wide HBM strip NC=256 (512B/row) -> near-peak strided HBM bandwidth on IO0 (load) + IO1 (store)
+//   - Zero-unpack LT Conv1D via conv.nram(ci=32, co=64, kh=5, sh=2, wi=8, sw=8) directly on wide [SUB_T+3, 256]!
+//   - On-chip vectorized WRAM MAP16 diagonal filter construction via eye32 + __bang_cycle_mul (~2.3 us/slab)
+//   - Multi-slab WRAM caching (up to 3 slabs = 480 KiB / 512 KiB WRAM) -> zero drain across slabs
+//   - True 5-engine concurrent software pipeline with Mode-5 1:1 LT/VFU interleaving:
+//       IO0 (load t+1) || LT (conv t) || VFU (1:1 interleaved SiLU t-1) || MV (scatter t-2 + halo) || IO1 (store t-3)
+//   - Register-shifted pipeline metadata (m0..m3, ZERO stack spill!) + O(1) monotonic tile cursor (ZERO binary search!)
+//   - Constexpr unrolled fast path for full tiles (ch_len == 128) + exact odd-ch_len zero-padded general path
+//   - Adaptive dispatch: long_total_tiles > 4 -> LT 5-engine; small T_seg (<= 512), short reqs (<= 32), odd total_heads, or B > 256 -> VFU!
+
+__mlu_func__ __attribute__((always_inline)) void conv1d_lt_sw_bf16(
+    bfloat16_t *dst, const bfloat16_t *src, const bfloat16_t *filter,
+    uint32_t ci, uint32_t hi, uint32_t wi, uint32_t kh, uint32_t sw, uint32_t sh, uint32_t co) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[filter]], "
+      "%[ci], %[hi], %[wi], %[kh], 0x1, %[sw], %[sh], %[co], .cvt.dst.rn.bf16();\n\t"
+      ::[dst] "p"(dst), [src] "p"(src), [filter] "p"(filter),
+        [ci] "r"(ci), [hi] "r"(hi), [wi] "r"(wi), [kh] "r"(kh), [sw] "r"(sw), [sh] "r"(sh), [co] "r"(co)
+      : "memory");
+}
+
+__mlu_func__ inline void update_conv_cache_offset(
+    bfloat16_t *__restrict__ conv_cache,
+    const bfloat16_t *__restrict__ qkv,
+    const int32_t *__restrict__ starts,
+    const int64_t *__restrict__ conv_indices,
+    const int32_t *__restrict__ accepted,
+    const int8_t *__restrict__ initial,
+    int B, int T_seg, int cu_base_offset,
+    int C, int64_t qkv_stride, int64_t conv_stride0,
+    bfloat16_t *__restrict__ nram_buf,
+    int tid, int tdim) {
+  int chunks_per_req = (tdim + B - 1) / B;
+  if (chunks_per_req < 1) chunks_per_req = 1;
+  int num_128 = C >> 7;
+  int blocks_per_chunk = (num_128 + chunks_per_req - 1) / chunks_per_req;
+  int chunk_w = blocks_per_chunk << 7;
+  if (chunk_w > 10240) chunk_w = 10240;
+  chunks_per_req = (C + chunk_w - 1) / chunk_w;
+
+  int total_tasks = B * chunks_per_req;
+  for (int idx = tid; idx < total_tasks; idx += tdim) {
+    int req = idx / chunks_per_req;
+    int ck = idx - req * chunks_per_req;
+    int ch_off = ck * chunk_w;
+    int w = (ch_off + chunk_w <= C) ? chunk_w : (C - ch_off);
+    size_t row_bytes = (size_t)w * sizeof(bfloat16_t);
+
+    int seq_start, q;
+    if (B == 1) {
+      seq_start = 0;
+      q = T_seg;
+    } else {
+      int raw_s = __load_gdram(starts + req);
+      int raw_e = __load_gdram(starts + req + 1);
+      seq_start = raw_s - cu_base_offset;
+      q = raw_e - raw_s;
+    }
+    if (q <= 0) continue;
+    int64_t cidx = __load_gdram(conv_indices + req);
+    if (cidx <= 0) continue;
+    int32_t acc = __load_gdram(accepted + req) - 1;
+    bool init_flag = (__load_gdram(initial + req) != 0);
+
+    bfloat16_t *conv_base = conv_cache + cidx * conv_stride0 + ch_off;
+
+    if (q >= 3) {
+      __memcpy(nram_buf,
+               qkv + (int64_t)(seq_start + q - 3) * qkv_stride + ch_off,
+               row_bytes, GDRAM2NRAM,
+               row_bytes, qkv_stride * sizeof(bfloat16_t), 2);
+    } else {
+      int need_h = 3 - q;
+      if (init_flag) {
+        __memcpy_io0_async(nram_buf, conv_base + (int64_t)(acc + q) * C,
+                       row_bytes, GDRAM2NRAM,
+                       row_bytes, (int64_t)C * sizeof(bfloat16_t), need_h - 1);
+      } else {
+        __bang_write_value(nram_buf, need_h * w, (bfloat16_t)0.0f);
+        __sync_compute();
+      }
+      __memcpy_io0_async(nram_buf + need_h * w,
+                     qkv + (int64_t)seq_start * qkv_stride + ch_off,
+                     row_bytes, GDRAM2NRAM,
+                     row_bytes, qkv_stride * sizeof(bfloat16_t), q - 1);
+      __sync_io();
+    }
+    __memcpy(conv_base, nram_buf, row_bytes, NRAM2GDRAM,
+             (int64_t)C * sizeof(bfloat16_t), row_bytes, 2);
+  }
+}
+
+// Compact register-resident tile descriptor (ONLY 20 bytes -> 5 registers, ZERO stack spill!)
+struct PipeTile {
+  int slab;        // slab index
+  int seq_t;       // seq_start + t_off (row index in packed_out / qkv)
+  int ch_len;        // 1..128
+  int ch_len_even;   // (ch_len + 1) & ~1
+  int t_off;       // offset within request (0 iff start of request)
+  int is_last_req; // 1 iff final tile of request
+  int orig_req;    // request index
+};
+
+template <int NC>
+__mlu_func__ inline void run_lt_conv1d_5engine(
+    bfloat16_t *__restrict__ packed_out,
+    bfloat16_t *__restrict__ conv_cache,
+    const bfloat16_t *__restrict__ qkv,
+    const bfloat16_t *__restrict__ conv_w,
+    uint8_t *__restrict__ nram_pool,
+    bfloat16_t *__restrict__ wram_pool,
+    const int64_t *__restrict__ cidx_nram,
+    const int32_t *__restrict__ acc_nram,
+    const int8_t *__restrict__ init_nram,
+    const int32_t *__restrict__ lr_tile_end,
+    const int32_t *__restrict__ lr_seq_start,
+    const int32_t *__restrict__ lr_q_req,
+    const int32_t *__restrict__ lr_orig_req,
+    int num_long_reqs, int long_total_tiles,
+    bool any_init_long, bool inline_cache_update,
+    int C, int64_t qkv_stride, int64_t conv_stride0,
+    int tid, int tdim) {
+    constexpr int SUB_T = 128;
+    constexpr int B_CH = 32;
+    constexpr int NSTRIPS = NC / B_CH;                         // 8
+    constexpr int CI = 32, CO = 64, KH = 5, SH = 2;
+    constexpr int FILT_ELEMS = CO * KH * CI;                   // 10240 bf16 = 20 KiB
+    constexpr int FILT_LT_STRIDE = FILT_ELEMS / 16;            // 640 bf16 = 1280B per LT bank
+    constexpr int SLAB_WRAM_STRIDE = NSTRIPS * FILT_LT_STRIDE; // 5120 bf16 = 10 KiB per LT bank
+    constexpr int MAX_WRAM_SLABS = (NC == 128) ? 6 : 3;        // 30 KiB <= 32 KiB per LT bank
+    constexpr int FULL_STRIP_ELEMS = SUB_T * B_CH;             // 4096
+    constexpr int FULL_STRIP_STRIDE = FULL_STRIP_ELEMS + 32;   // 4128 bf16 = 8256B (bank-conflict-free!)
+    constexpr int FULL_PAIR_ELEMS  = 2 * FULL_STRIP_ELEMS;     // 8192
+    constexpr int FULL_HI_IN       = SUB_T + 3;                // 131
+
+    bfloat16_t *win0      = (bfloat16_t *)(nram_pool);          // 67584 B
+    bfloat16_t *win1      = (bfloat16_t *)(nram_pool + 67584);  // 67584 B
+    bfloat16_t *conv_buf0 = (bfloat16_t *)(nram_pool + 135168); // 66048 B (8 x 8256 B)
+    bfloat16_t *conv_buf1 = (bfloat16_t *)(nram_pool + 201216); // 66048 B
+    bfloat16_t *conv_buf2 = (bfloat16_t *)(nram_pool + 267264); // 66048 B
+    bfloat16_t *out_wide0 = (bfloat16_t *)(nram_pool + 333312); // 65536 B
+    bfloat16_t *out_wide1 = (bfloat16_t *)(nram_pool + 398848); // 65536 B
+    bfloat16_t *tmp_silu  = (bfloat16_t *)(nram_pool + 464384); // 16384 B
+    bfloat16_t *eye32     = (bfloat16_t *)(nram_pool + 481024); //  2048 B
+    bfloat16_t *zero_halo = (bfloat16_t *)(nram_pool + 483072); //  1536 B
+
+    const int total_slabs = C / NC;
+    const int tiles_per_slab = long_total_tiles;
+    const int total_work = total_slabs * tiles_per_slab;
+    const int flat_s = (total_work * tid) / tdim;
+    const int flat_e = (total_work * (tid + 1)) / tdim;
+
+    if (flat_s < flat_e) {
+      __bang_write_value(eye32, 1024, (bfloat16_t)0.0f);
+      __bang_write_value(zero_halo, 3 * NC, (bfloat16_t)0.0f);
+      __sync_compute();
+      for (int i = 0; i < 32; ++i) {
+        eye32[i * 33] = (bfloat16_t)1.0f;
+      }
+      __sync_compute();
+
+      const size_t rb = (size_t)NC * sizeof(bfloat16_t);       // 512 B
+      const size_t qkv_sb = (size_t)qkv_stride * sizeof(bfloat16_t);
+      const size_t out_sb = (size_t)C * sizeof(bfloat16_t);
+
+      const int slab_lo = flat_s / tiles_per_slab;
+      const int slab_hi = (flat_e - 1) / tiles_per_slab;
+
+      for (int cs = slab_lo; cs <= slab_hi; cs += MAX_WRAM_SLABS) {
+        int ce = cs + MAX_WRAM_SLABS - 1;
+        if (ce > slab_hi) ce = slab_hi;
+        int num_chunk_slabs = ce - cs + 1;
+        int c_flat_s = (flat_s > cs * tiles_per_slab) ? flat_s : (cs * tiles_per_slab);
+        int c_flat_e = (flat_e < (ce + 1) * tiles_per_slab) ? flat_e : ((ce + 1) * tiles_per_slab);
+        int n_tiles = c_flat_e - c_flat_s;
+        if (n_tiles <= 0) continue;
+
+        // O(1) register-resident monotonic cursor for IO0 tile decoding!
+        int cur_slab = c_flat_s / tiles_per_slab;
+        int cur_rem  = c_flat_s - cur_slab * tiles_per_slab;
+        int cur_lr   = 0;
+        if (num_long_reqs > 1) {
+          int lo = 0, hi = num_long_reqs - 1;
+          while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (lr_tile_end[mid] > cur_rem) hi = mid;
+            else lo = mid + 1;
+          }
+          cur_lr = lo;
+        }
+        int cur_lr_end   = lr_tile_end[cur_lr];
+        int cur_lr_start = (cur_lr > 0) ? lr_tile_end[cur_lr - 1] : 0;
+        int cur_seq_start = lr_seq_start[cur_lr];
+        int cur_q_req     = lr_q_req[cur_lr];
+        int cur_orig_req  = lr_orig_req[cur_lr];
+
+        auto make_cur_tile = [&]() -> PipeTile {
+          PipeTile t;
+          t.slab = cur_slab;
+          int tt = cur_rem - cur_lr_start;
+          t.t_off = tt * SUB_T;
+          t.seq_t = cur_seq_start + t.t_off;
+          int rem_q = cur_q_req - t.t_off;
+          t.ch_len = (rem_q >= SUB_T) ? SUB_T : rem_q;
+          t.ch_len_even = (t.ch_len + 1) & ~1;
+          t.is_last_req = (t.t_off + t.ch_len == cur_q_req) ? 1 : 0;
+          t.orig_req = cur_orig_req;
+          return t;
+        };
+
+        auto advance_cursor = [&]() {
+          cur_rem++;
+          if (cur_rem == tiles_per_slab) {
+            cur_slab++;
+            cur_rem = 0;
+            cur_lr = 0;
+            cur_lr_start = 0;
+            cur_lr_end    = lr_tile_end[0];
+            cur_seq_start = lr_seq_start[0];
+            cur_q_req     = lr_q_req[0];
+            cur_orig_req  = lr_orig_req[0];
+          } else if (cur_rem == cur_lr_end) {
+            cur_lr++;
+            cur_lr_start  = cur_lr_end;
+            cur_lr_end    = lr_tile_end[cur_lr];
+            cur_seq_start = lr_seq_start[cur_lr];
+            cur_q_req     = lr_q_req[cur_lr];
+            cur_orig_req  = lr_orig_req[cur_lr];
+          }
+        };
+
+        // Tile 0 metadata in registers
+        PipeTile m0 = make_cur_tile();
+        PipeTile m1 = m0, m2 = m0, m3 = m0;
+
+        // Load conv_w for slabs [cs .. ce] FIRST (contiguous, tiny 2-6 KiB!), then kick tile 0 IO0 IN PARALLEL with WRAM build!
+        {
+          bfloat16_t *w_raw_all = conv_buf0;                                  // num_chunk_slabs * 1024 bf16 (<= 6 KiB)
+          bfloat16_t *w_t_all   = conv_buf0 + MAX_WRAM_SLABS * NC * 4;        // <= 6 KiB
+          bfloat16_t *filt_buf[4];
+          filt_buf[0] = out_wide0;
+          filt_buf[1] = out_wide0 + FILT_ELEMS;
+          filt_buf[2] = out_wide0 + 2 * FILT_ELEMS;
+          filt_buf[3] = out_wide0 + 3 * FILT_ELEMS;                           // 4 * 20 KiB = 80 KiB <= 128 KiB
+
+          __memcpy_io0_async(w_raw_all, conv_w + (int64_t)(cs * NC) * 4,
+                             (size_t)(num_chunk_slabs * NC * 4) * sizeof(bfloat16_t), GDRAM2NRAM);
+          __bang_write_value(filt_buf[0], 4 * FILT_ELEMS, (bfloat16_t)0.0f);
+          __sync_io0_io1_move_compute<true, false, false, true, false, false, false, true>();
+
+          // Kick off tile 0 IO0 + halo load RIGHT NOW so it overlaps 100% with WRAM build!
+          int ch0 = m0.slab * NC;
+          if (m0.t_off == 0) {
+            int64_t cidx = __load_nram(cidx_nram + cur_orig_req);
+            if (any_init_long && cidx > 0 && __load_nram(init_nram + cur_orig_req) != 0) {
+              int32_t acc  = __load_nram(acc_nram + cur_orig_req) - 1;
+              __memcpy_io0_async(win0,
+                             conv_cache + cidx * conv_stride0 + (int64_t)acc * C + ch0,
+                             rb, GDRAM2NRAM, rb, out_sb, 2);
+            } else {
+              __memcpy_async(win0, zero_halo, 3 * rb, NRAM2NRAM);
+            }
+          } else {
+            __memcpy_io0_async(win0,
+                           qkv + (int64_t)(m0.seq_t - 3) * qkv_stride + ch0,
+                           rb, GDRAM2NRAM, rb, qkv_sb, 2);
+          }
+          __memcpy_io0_async(win0 + 3 * NC,
+                         qkv + (int64_t)m0.seq_t * qkv_stride + ch0,
+                         rb, GDRAM2NRAM, rb, qkv_sb, m0.ch_len - 1);
+          if (m0.ch_len & 1) {
+            __memcpy_async(win0 + (3 + m0.ch_len) * NC, zero_halo, rb, NRAM2NRAM);
+          }
+
+          // Transpose all slabs upfront
+          for (int k = 0; k < num_chunk_slabs; ++k) {
+            __bang_transpose(w_t_all + k * NC * 4, w_raw_all + k * NC * 4, NC, 4);
+          }
+          __sync_compute();
+
+          // Batched diag (conv_buf1 + conv_buf2 = 128 KiB = 16 strips, 0 cross-sync!) + paired filt_buf[0..1] MV!
+          bfloat16_t *diag_pool = conv_buf1; // conv_buf1 + conv_buf2 contiguous = 128 KiB = 16 strips x 4096 bf16
+          const int total_st = num_chunk_slabs * NSTRIPS;
+          for (int base_g = 0; base_g < total_st; base_g += 16) {
+            const int batch_st = (base_g + 16 <= total_st) ? 16 : (total_st - base_g);
+            if (base_g > 0) {
+              __sync_io0_io1_move_compute<false, false, true, false, false, false, false, true>();
+            }
+            for (int b = 0; b < batch_st; ++b) {
+              const int g = base_g + b;
+              const int k = g / NSTRIPS;
+              const int s = g - k * NSTRIPS;
+              bfloat16_t *w_tk = w_t_all + k * NC * 4;
+              bfloat16_t *db = diag_pool + b * 4096;
+              #pragma unroll
+              for (int tap = 0; tap < 4; ++tap) {
+                __bang_cycle_mul(db + tap * 1024, eye32, w_tk + tap * NC + s * 32, 1024, 32);
+              }
+            }
+            __sync_io0_io1_move_compute<false, false, false, true, false, false, true, false>();
+            for (int b = 0; b < batch_st; b += 4) {
+              const int nb = (b + 4 <= batch_st) ? 4 : (batch_st - b);
+              for (int u = 0; u < nb; ++u) {
+                bfloat16_t *db = diag_pool + (b + u) * 4096;
+                #pragma unroll
+                for (int tap = 0; tap < 4; ++tap) {
+                  bfloat16_t *d_ptr = db + tap * 1024;
+                  __memcpy_async(filt_buf[u] + tap * 32, d_ptr, 64, NRAM2NRAM, 320, 64, 31);
+                  __memcpy_async(filt_buf[u] + 32 * KH * CI + (tap + 1) * 32, d_ptr, 64, NRAM2NRAM, 320, 64, 31);
+                }
+              }
+              __sync_move();
+              for (int u = 0; u < nb; ++u) {
+                const int gu = base_g + b + u;
+                const int ku = gu / NSTRIPS, su = gu - ku * NSTRIPS;
+                bfloat16_t *wramu = wram_pool + ku * SLAB_WRAM_STRIDE + su * FILT_LT_STRIDE;
+                __bang_load_matrix_async(wramu, filt_buf[u], NRAM2WRAM, CO, KH * CI, KH * CI * 2, false);
+              }
+              if (b + 4 < batch_st) {
+                __sync_move();
+              }
+            }
+          }
+          __sync_io0_io1_move_compute<true, false, true, true, true, true, true, true>();
+        }
+
+        // Main continuous 5-engine pipeline: pure pointer & register rotation (ZERO stack spill!)
+        bfloat16_t *win_cur = win0, *win_nxt = win1;
+        bfloat16_t *cb0 = conv_buf0, *cb1 = conv_buf2, *cb2 = conv_buf1;
+        bfloat16_t *ow_cur = out_wide0, *ow_nxt = out_wide1;
+
+        for (int idx = 0; idx < n_tiles + 3; ++idx) {
+          PipeTile mn = m0;
+
+          // Stage 0 (IO0 + MV halo): advance cursor & load tile idx + 1 into win_nxt
+          if (idx + 1 < n_tiles) {
+            advance_cursor();
+            mn = make_cur_tile();
+            int nch = mn.slab * NC;
+            if (mn.t_off == 0) {
+              int64_t cidx = __load_nram(cidx_nram + cur_orig_req);
+              if (any_init_long && cidx > 0 && __load_nram(init_nram + cur_orig_req) != 0) {
+                int32_t acc  = __load_nram(acc_nram + cur_orig_req) - 1;
+                __memcpy_io0_async(win_nxt,
+                               conv_cache + cidx * conv_stride0 + (int64_t)acc * C + nch,
+                               rb, GDRAM2NRAM, rb, out_sb, 2);
+              } else {
+                __memcpy_async(win_nxt, zero_halo, 3 * rb, NRAM2NRAM);
+              }
+            } else if (mn.slab == m0.slab) {
+              // Same slab & same req (since mn.t_off > 0): slide 3 halo rows via MV!
+              __memcpy_async(win_nxt, win_cur + SUB_T * NC, 3 * rb, NRAM2NRAM);
+            } else {
+              __memcpy_io0_async(win_nxt,
+                             qkv + (int64_t)(mn.seq_t - 3) * qkv_stride + nch,
+                             rb, GDRAM2NRAM, rb, qkv_sb, 2);
+            }
+            __memcpy_io0_async(win_nxt + 3 * NC,
+                           qkv + (int64_t)mn.seq_t * qkv_stride + nch,
+                           rb, GDRAM2NRAM, rb, qkv_sb, mn.ch_len - 1);
+            if (mn.ch_len & 1) {
+              __memcpy_async(win_nxt + (3 + mn.ch_len) * NC, zero_halo, rb, NRAM2NRAM);
+            }
+          }
+
+          // Wave-5 Track A5: inline conv_cache store via IO1 directly from win_cur on final tile of each req
+          if (inline_cache_update && idx < n_tiles && m0.is_last_req) {
+            int64_t cidx = __load_nram(cidx_nram + m0.orig_req);
+            if (cidx > 0) {
+              __memcpy_io1_async(conv_cache + cidx * conv_stride0 + m0.slab * NC,
+                                 win_cur + m0.ch_len * NC, rb, NRAM2GDRAM, out_sb, rb, 2);
+            }
+          }
+
+          // Stage 4 (IO1): store tile idx - 3 from ow_nxt
+          if (idx >= 3 && idx - 3 < n_tiles) {
+            __memcpy_io1_async(packed_out + (int64_t)m3.seq_t * C + m3.slab * NC,
+                           ow_nxt, rb, NRAM2GDRAM, out_sb, rb, m3.ch_len - 1);
+          }
+
+          // Stage 3 (MV): single flipped 3D bank-conflict-free scatter (contiguous 512B writes, 8256B bank-coprime reads!)
+          if (idx >= 2 && idx - 2 < n_tiles) {
+            if (m2.ch_len == SUB_T) {
+              __memcpy_async(ow_cur, cb2, 64, NRAM2NRAM,
+                             64, NSTRIPS - 1, NC * 2, SUB_T - 1,
+                             FULL_STRIP_STRIDE * 2, NSTRIPS - 1, 64, SUB_T - 1);
+            } else {
+              const int m2_strip_elems = m2.ch_len_even * B_CH;
+              __memcpy_async(ow_cur, cb2, 64, NRAM2NRAM,
+                             64, NSTRIPS - 1, NC * 2, m2.ch_len - 1,
+                             m2_strip_elems * 2, NSTRIPS - 1, 64, m2.ch_len - 1);
+            }
+          }
+
+          // Stage 1 (LT) || Stage 2 (VFU Mode-5 1:1 interleaved SiLU)
+          const bool do_lt  = (idx < n_tiles);
+          const bool do_vfu = (idx >= 1 && idx - 1 < n_tiles);
+
+          if (do_lt && do_vfu) {
+            bfloat16_t *wram_cur = wram_pool + (m0.slab - cs) * SLAB_WRAM_STRIDE;
+            if (m0.ch_len == SUB_T && m1.ch_len == SUB_T) {
+              // Constexpr unrolled fast path with bank-conflict-free FULL_STRIP_STRIDE!
+              #pragma unroll
+              for (int g = 0; g < NSTRIPS / 2; ++g) {
+                int s = g * 2;
+                bfloat16_t *vp = cb1 + s * FULL_STRIP_STRIDE;
+                constexpr int PAIR_STRIDE_ELEMS = FULL_STRIP_STRIDE + FULL_STRIP_ELEMS;
+                __bang_active_sigmoid(tmp_silu, vp, PAIR_STRIDE_ELEMS);
+                conv1d_lt_sw_bf16(cb0 + s * FULL_STRIP_STRIDE, win_cur + s * B_CH,
+                                  wram_cur + s * FILT_LT_STRIDE,
+                                  CI, FULL_HI_IN, NSTRIPS, KH, NSTRIPS, SH, CO);
+                __bang_mul(vp, vp, tmp_silu, PAIR_STRIDE_ELEMS);
+                conv1d_lt_sw_bf16(cb0 + (s + 1) * FULL_STRIP_STRIDE, win_cur + (s + 1) * B_CH,
+                                  wram_cur + (s + 1) * FILT_LT_STRIDE,
+                                  CI, FULL_HI_IN, NSTRIPS, KH, NSTRIPS, SH, CO);
+              }
+            } else {
+              const int hi_in = m0.ch_len_even + 3;
+              const int s0_stride = (m0.ch_len == SUB_T) ? FULL_STRIP_STRIDE : (m0.ch_len_even * B_CH);
+              const int s1_stride = (m1.ch_len == SUB_T) ? FULL_STRIP_STRIDE : (m1.ch_len_even * B_CH);
+              const int p1_elems = s1_stride + m1.ch_len_even * B_CH;
+              #pragma unroll
+              for (int g = 0; g < NSTRIPS / 2; ++g) {
+                int s = g * 2;
+                bfloat16_t *vp = cb1 + s * s1_stride;
+                __bang_active_sigmoid(tmp_silu, vp, p1_elems);
+                conv1d_lt_sw_bf16(cb0 + s * s0_stride, win_cur + s * B_CH,
+                                  wram_cur + s * FILT_LT_STRIDE,
+                                  CI, hi_in, NSTRIPS, KH, NSTRIPS, SH, CO);
+                __bang_mul(vp, vp, tmp_silu, p1_elems);
+                conv1d_lt_sw_bf16(cb0 + (s + 1) * s0_stride, win_cur + (s + 1) * B_CH,
+                                  wram_cur + (s + 1) * FILT_LT_STRIDE,
+                                  CI, hi_in, NSTRIPS, KH, NSTRIPS, SH, CO);
+              }
+            }
+          } else if (do_lt) {
+            bfloat16_t *wram_cur = wram_pool + (m0.slab - cs) * SLAB_WRAM_STRIDE;
+            const int hi_in = m0.ch_len_even + 3;
+            const int s0_stride = (m0.ch_len == SUB_T) ? FULL_STRIP_STRIDE : (m0.ch_len_even * B_CH);
+            #pragma unroll
+            for (int s = 0; s < NSTRIPS; ++s) {
+              conv1d_lt_sw_bf16(cb0 + s * s0_stride, win_cur + s * B_CH,
+                                wram_cur + s * FILT_LT_STRIDE,
+                                CI, hi_in, NSTRIPS, KH, NSTRIPS, SH, CO);
+            }
+          } else if (do_vfu) {
+            const int s1_stride = (m1.ch_len == SUB_T) ? FULL_STRIP_STRIDE : (m1.ch_len_even * B_CH);
+            const int p1_elems = s1_stride + m1.ch_len_even * B_CH;
+            #pragma unroll
+            for (int g = 0; g < NSTRIPS / 2; ++g) {
+              bfloat16_t *vp = cb1 + (g * 2) * s1_stride;
+              __bang_active_sigmoid(tmp_silu, vp, p1_elems);
+              __bang_mul(vp, vp, tmp_silu, p1_elems);
+            }
+          }
+
+          __sync_io0_io1_move_compute<true, true, true, true, true, true, true, true>();
+
+          // Pure register shift & pointer swap (ZERO stack traffic!)
+          m3 = m2; m2 = m1; m1 = m0; m0 = mn;
+          bfloat16_t *tw = win_cur; win_cur = win_nxt; win_nxt = tw;
+          bfloat16_t *to = ow_cur;  ow_cur  = ow_nxt;  ow_nxt  = to;
+          bfloat16_t *tc = cb2;     cb2     = cb1;     cb1     = cb0; cb0 = tc;
+        }
+      }
+    }
+
+}
+
+__mlu_global__ void gdn_conv1d_silu_packed_kernel(
+    bfloat16_t *__restrict__ packed_out,      // [T_seg, C] contiguous
+    bfloat16_t *__restrict__ b_packed,        // [T_seg, Hv] contiguous (optional)
+    bfloat16_t *__restrict__ a_packed,        // [T_seg, Hv] contiguous (optional)
+    bfloat16_t *__restrict__ conv_cache,      // [pool, H_cap, C] stride0=conv_stride0
+    const bfloat16_t *__restrict__ qkv,       // [T_seg+, C] stride0=qkv_stride
+    const bfloat16_t *__restrict__ b_in,      // [T_seg+, Hv] stride0=b_stride
+    const bfloat16_t *__restrict__ a_in,      // [T_seg+, Hv] stride0=a_stride
+    const int32_t *__restrict__ starts,       // [B+1]
+    const int64_t *__restrict__ conv_indices, // [B]
+    const int32_t *__restrict__ accepted,     // [B]
+    const int8_t *__restrict__ initial,       // [B]
+    const bfloat16_t *__restrict__ conv_w,    // [C, 4]
+    int B, int T_seg, int cu_base_offset, int Hk, int Hv,
+    int64_t qkv_stride, int64_t b_stride, int64_t a_stride, int64_t conv_stride0) {
+  if (coreId == 0x80) return;
+  if (B <= 0 || T_seg <= 0) return;
+
+  const int tid = taskId;
+  const int tdim = taskDim;
+  const int qk_heads = 2 * Hk;
+  const int total_heads = qk_heads + Hv;
+  const int C = total_heads * 128;
+
+  // Shared 476 KiB NRAM pool (64B aligned by __nram__)
+  __nram__ uint8_t nram_pool[489472];              // 476 KiB
+  __wram__ bfloat16_t wram_pool[262144];           // 512 KiB WRAM
+
+  constexpr int MAX_META_B = 256;
+  __nram__ int32_t starts_nram[MAX_META_B + 1];
+  __nram__ int64_t cidx_nram[MAX_META_B];
+  __nram__ int32_t acc_nram[MAX_META_B];
+  __nram__ int8_t init_nram[MAX_META_B];
+  const bool meta_cached = (B <= MAX_META_B);
+  if (meta_cached) {
+    if (B > 1) {
+      __memcpy_io0_async(starts_nram, starts, (size_t)(B + 1) * sizeof(int32_t), GDRAM2NRAM);
+    }
+    __memcpy_io0_async(cidx_nram, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(acc_nram, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_io0_async(init_nram, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
+    __sync_io();
+  }
+
+  // ---- PART 1: Double-buffered fused [b, a] pack into contiguous [T_seg, Hv] ----
+  if (b_packed != nullptr && a_packed != nullptr) {
+    const int t_lo = (T_seg * tid) / tdim;
+    const int t_hi = (T_seg * (tid + 1)) / tdim;
+    if (t_lo < t_hi) {
+      bfloat16_t *ba_win[2];
+      ba_win[0] = (bfloat16_t *)(nram_pool);
+      ba_win[1] = (bfloat16_t *)(nram_pool + 65536);
+      bfloat16_t *ba_out[2];
+      ba_out[0] = (bfloat16_t *)(nram_pool + 131072);
+      ba_out[1] = (bfloat16_t *)(nram_pool + 196608);
+
+      const size_t hv_bytes = (size_t)Hv * sizeof(bfloat16_t);
+      const bool ba_adj = (a_in == b_in + Hv && b_stride == a_stride);
+      if (ba_adj) {
+        int max_rows = 32768 / (2 * Hv);
+        if (max_rows > 256) max_rows = 256;
+        if (max_rows < 1) max_rows = 1;
+        int cur = 0;
+        int cnt0 = (t_lo + max_rows <= t_hi) ? max_rows : (t_hi - t_lo);
+        __memcpy_io0_async(ba_win[0], b_in + (int64_t)t_lo * b_stride, 2 * hv_bytes, GDRAM2NRAM,
+                       2 * hv_bytes, b_stride * sizeof(bfloat16_t), cnt0 - 1);
+        for (int t = t_lo; t < t_hi; t += max_rows) {
+          int cnt = (t + max_rows <= t_hi) ? max_rows : (t_hi - t);
+          int nxt = cur ^ 1;
+          __sync_io0_io1_move_compute<true, false, false, false, false, false, true, false>();
+          if (t + max_rows < t_hi) {
+            int nt = t + max_rows;
+            int ncnt = (nt + max_rows <= t_hi) ? max_rows : (t_hi - nt);
+            __memcpy_io0_async(ba_win[nxt], b_in + (int64_t)nt * b_stride, 2 * hv_bytes, GDRAM2NRAM,
+                           2 * hv_bytes, b_stride * sizeof(bfloat16_t), ncnt - 1);
+          }
+          bfloat16_t *b_out_buf = ba_out[cur];
+          bfloat16_t *a_out_buf = ba_out[cur] + max_rows * Hv;
+          if (t > t_lo) {
+            __sync_io0_io1_move_compute<false, true, false, false, false, false, true, false>();
+          }
+          __memcpy_async(b_out_buf, ba_win[cur], hv_bytes, NRAM2NRAM, hv_bytes, 2 * hv_bytes, cnt - 1);
+          __memcpy_async(a_out_buf, ba_win[cur] + Hv, hv_bytes, NRAM2NRAM, hv_bytes, 2 * hv_bytes, cnt - 1);
+          __sync_io0_io1_move_compute<false, false, true, false, true, true, false, false>();
+          __memcpy_io1_async(b_packed + (int64_t)t * Hv, b_out_buf, (size_t)cnt * hv_bytes, NRAM2GDRAM);
+          __memcpy_io1_async(a_packed + (int64_t)t * Hv, a_out_buf, (size_t)cnt * hv_bytes, NRAM2GDRAM);
+          cur = nxt;
+        }
+        __sync_io();
+      } else {
+        int max_rows = 32768 / Hv;
+        if (max_rows > 512) max_rows = 512;
+        if (max_rows < 1) max_rows = 1;
+        for (int t = t_lo; t < t_hi; t += max_rows) {
+          int cnt = (t + max_rows <= t_hi) ? max_rows : (t_hi - t);
+          __memcpy_io0_async(ba_out[0], b_in + (int64_t)t * b_stride, hv_bytes, GDRAM2NRAM,
+                         hv_bytes, b_stride * sizeof(bfloat16_t), cnt - 1);
+          __memcpy_io0_async(ba_out[1], a_in + (int64_t)t * a_stride, hv_bytes, GDRAM2NRAM,
+                         hv_bytes, a_stride * sizeof(bfloat16_t), cnt - 1);
+          __sync_io();
+          __memcpy_io1_async(b_packed + (int64_t)t * Hv, ba_out[0], (size_t)cnt * hv_bytes, NRAM2GDRAM);
+          __memcpy_io1_async(a_packed + (int64_t)t * Hv, ba_out[1], (size_t)cnt * hv_bytes, NRAM2GDRAM);
+          __sync_io();
+        }
+      }
+    }
+  }
+
+  // ---- PART 2: Classify requests & choose LT 5-Engine vs low-latency VFU ----
+  constexpr int SUB_T_LT = 128;
+  int num_long_reqs = 0;
+  int long_total_tiles = 0;
+  int min_q_long = 1 << 30;
+  bool has_short_req_lt = false;
+  bool any_init_long = false;
+  int32_t *lr_tile_end  = (int32_t *)(nram_pool + 484608);     // 1024 B
+  int32_t *lr_seq_start = (int32_t *)(nram_pool + 485632);     // 1024 B
+  int32_t *lr_q_req     = (int32_t *)(nram_pool + 486656);     // 1024 B
+  int32_t *lr_orig_req  = (int32_t *)(nram_pool + 487680);     // 1024 B
+
+  if (meta_cached) {
+    for (int req = 0; req < B; ++req) {
+      int seq_start, q_req;
+      if (B == 1) {
+        seq_start = 0;
+        q_req = T_seg;
+      } else {
+        int raw_s = __load_nram(starts_nram + req);
+        seq_start = raw_s - cu_base_offset;
+        q_req = __load_nram(starts_nram + req + 1) - raw_s;
+      }
+      if (q_req > 32) {
+        int nt = (q_req + SUB_T_LT - 1) / SUB_T_LT;
+        long_total_tiles += nt;
+        if (q_req < min_q_long) min_q_long = q_req;
+        lr_tile_end[num_long_reqs]  = long_total_tiles;
+        lr_seq_start[num_long_reqs] = seq_start;
+        lr_q_req[num_long_reqs]     = q_req;
+        lr_orig_req[num_long_reqs]  = req;
+        if (__load_nram(init_nram + req) != 0) any_init_long = true;
+        num_long_reqs++;
+      } else if (q_req > 0) {
+        has_short_req_lt = true;
+      }
+    }
+  }
+
+  // Dispatch rule: use LT 5-engine when long_total_tiles >= 4.
+  // Race-free inline conv_cache update:
+  //   - When !any_init_long: nobody reads conv_cache, always race-free!
+  //   - When any_init_long && (C/256) % tdim == 0 && min_q_long > 128: every slab is owned by a single
+  //     IPU core (tid), which reads tile 0 strictly before writing the final tile of each request -> 100% race-free!
+  // Wave-8 Track B8: NC=128 LT 5-engine eliminates 2x WRAM build & core underutilization on C<=6144 (TP=2/4/8) & T<=512;
+  // NC=256 LT 5-engine retains peak 512B/row HBM bandwidth on C>=8192 & T>512; Dual-Port VFU handles short batches!
+  const bool use_nc128 = ((total_heads & 1) != 0) || (C <= 6144) || (long_total_tiles <= 4);
+  const bool use_lt = meta_cached && (long_total_tiles >= 4);
+  const int lt_nc = use_nc128 ? 128 : 256;
+  bool inline_cache_update = use_lt && (!has_short_req_lt) && (
+      (!any_init_long) || (((C / lt_nc) % tdim == 0) && (min_q_long > SUB_T_LT)));
+
+  if (use_lt) {
+    if (use_nc128) {
+      run_lt_conv1d_5engine<128>(
+          packed_out, conv_cache, qkv, conv_w, nram_pool, wram_pool,
+          cidx_nram, acc_nram, init_nram,
+          lr_tile_end, lr_seq_start, lr_q_req, lr_orig_req,
+          num_long_reqs, long_total_tiles, any_init_long, inline_cache_update,
+          C, qkv_stride, conv_stride0, tid, tdim);
+    } else {
+      run_lt_conv1d_5engine<256>(
+          packed_out, conv_cache, qkv, conv_w, nram_pool, wram_pool,
+          cidx_nram, acc_nram, init_nram,
+          lr_tile_end, lr_seq_start, lr_q_req, lr_orig_req,
+          num_long_reqs, long_total_tiles, any_init_long, inline_cache_update,
+          C, qkv_stride, conv_stride0, tid, tdim);
+    }
+    // Handle short requests (1 <= q_req <= 32, e.g., decode tokens in mixed batches)
+    if (has_short_req_lt) {
+      constexpr int SUB_H_S = 8;
+      bfloat16_t *win_s = (bfloat16_t *)(nram_pool);
+      bfloat16_t *out_s = (bfloat16_t *)(nram_pool + 73728);
+      bfloat16_t *cw_s  = (bfloat16_t *)(nram_pool + 139264);
+      bfloat16_t *tmp_s = (bfloat16_t *)(nram_pool + 270336);
+
+      const int total_strips = (total_heads + SUB_H_S - 1) / SUB_H_S;
+      int cached_st = -1;
+      int global_task = 0;
+
+      for (int req = 0; req < B; ++req) {
+        int seq_start, q_req;
+        if (B == 1) {
+          seq_start = 0;
+          q_req = T_seg;
+        } else {
+          int raw_s = __load_nram(starts_nram + req);
+          seq_start = raw_s - cu_base_offset;
+          q_req = __load_nram(starts_nram + req + 1) - raw_s;
+        }
+        if (q_req <= 0 || q_req > 32) continue;
+
+        const int64_t cidx = __load_nram(cidx_nram + req);
+        const int32_t acc = __load_nram(acc_nram + req) - 1;
+        const bool init_flag = (cidx > 0) && (__load_nram(init_nram + req) != 0);
+        const int req_tasks = total_strips;
+        int rem = (tid - (global_task % tdim) + tdim) % tdim;
+        for (int lt = rem; lt < req_tasks; lt += tdim) {
+          int st_idx = lt;
+          int hb = st_idx * SUB_H_S;
+          int nh = (hb + SUB_H_S <= total_heads) ? SUB_H_S : (total_heads - hb);
+          int ch_off = hb * 128;
+          int nc = nh * 128;
+          size_t strip_bytes = (size_t)nc * sizeof(bfloat16_t);
+          int blk = 16 * nc;
+          int ch_len = q_req;
+          int elems = ch_len * nc;
+
+          if (st_idx != cached_st) {
+            cached_st = st_idx;
+            __memcpy(out_s, conv_w + (int64_t)ch_off * 4, nc * 4 * sizeof(bfloat16_t), GDRAM2NRAM);
+            __bang_transpose(tmp_s, out_s, nc, 4);
+            __sync_compute();
+            for (int tap = 0; tap < 4; ++tap) {
+              bfloat16_t *dst_t = cw_s + tap * blk;
+              __memcpy(dst_t,          tmp_s + tap * nc, (size_t)nc * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + nc,     dst_t,            (size_t)nc * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + 2 * nc, dst_t,            (size_t)(2 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + 4 * nc, dst_t,            (size_t)(4 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + 8 * nc, dst_t,            (size_t)(8 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+            }
+            __sync_move();
+          }
+
+          if (init_flag) {
+            __memcpy_io0_async(win_s,
+                           conv_cache + cidx * conv_stride0 + (int64_t)acc * C + ch_off,
+                           strip_bytes, GDRAM2NRAM,
+                           strip_bytes, (int64_t)C * sizeof(bfloat16_t), 2);
+          } else {
+            __bang_write_value(win_s, 3 * nc, (bfloat16_t)0.0f);
+            __sync_compute();
+          }
+          __memcpy_io0_async(win_s + 3 * nc,
+                         qkv + (int64_t)seq_start * qkv_stride + ch_off,
+                         strip_bytes, GDRAM2NRAM,
+                         strip_bytes, qkv_stride * sizeof(bfloat16_t), ch_len - 1);
+          __sync_io();
+
+          for (int t = 0; t < ch_len; t += 16) {
+            int n = (t + 16 <= ch_len) ? blk : ((ch_len - t) * nc);
+            bfloat16_t *r0 = win_s + t * nc;
+            bfloat16_t *d = out_s + t * nc;
+            __bang_mul(d, r0, cw_s, n);
+            __bang_fusion(FUSION_FMA, d, r0 + nc, cw_s + blk, d, n, n);
+            __bang_fusion(FUSION_FMA, d, r0 + 2 * nc, cw_s + 2 * blk, d, n, n);
+            __bang_fusion(FUSION_FMA, d, r0 + 3 * nc, cw_s + 3 * blk, d, n, n);
+          }
+          __bang_active_sigmoid(tmp_s, out_s, elems);
+          __bang_mul(out_s, out_s, tmp_s, elems);
+          __sync_compute();
+          __memcpy(packed_out + (int64_t)seq_start * C + ch_off,
+                   out_s, strip_bytes, NRAM2GDRAM,
+                   (int64_t)C * sizeof(bfloat16_t), strip_bytes, ch_len - 1);
+        }
+        global_task += req_tasks;
+      }
+    }
+  } else {
+    // Wave-8 Track B8: Dual-Port IO0(load) || IO1(store) || MV(halo) || VFU + Adaptive SUB_H + Inline conv_cache!
+    constexpr int SUB_T = 32;
+    int SUB_H = 8;
+    if (total_heads < 32) {
+      if ((total_heads & 3) == 0 && (total_heads >> 2) >= 4) SUB_H = 4;
+      else if ((total_heads & 1) == 0 && (total_heads >> 1) >= 4) SUB_H = 2;
+      else if (total_heads <= 16) SUB_H = (total_heads >= 4) ? 2 : 1;
+    }
+    bfloat16_t *win_bf[2];
+    win_bf[0] = (bfloat16_t *)(nram_pool);
+    win_bf[1] = (bfloat16_t *)(nram_pool + 71680);
+    bfloat16_t *out_bf[2];
+    out_bf[0] = (bfloat16_t *)(nram_pool + 143360);
+    out_bf[1] = (bfloat16_t *)(nram_pool + 208896);
+    bfloat16_t *cw_bf  = (bfloat16_t *)(nram_pool + 274432);
+    bfloat16_t *tmp_bf = (bfloat16_t *)(nram_pool + 405504);
+
+    int vfu_long_tiles = 0;
+    bool has_short_req = false;
+    bool any_init_vfu = false;
+    for (int req = 0; req < B; ++req) {
+      int q_req;
+      if (B == 1) q_req = T_seg;
+      else if (meta_cached) q_req = __load_nram(starts_nram + req + 1) - __load_nram(starts_nram + req);
+      else q_req = __load_gdram(starts + req + 1) - __load_gdram(starts + req);
+      int nt = (q_req + SUB_T - 1) / SUB_T;
+      if (nt >= 2) {
+        vfu_long_tiles += nt;
+        bool inf = ((meta_cached ? __load_nram(init_nram + req) : __load_gdram(initial + req)) != 0);
+        if (inf) any_init_vfu = true;
+      } else if (q_req > 0) {
+        has_short_req = true;
+      }
+    }
+    const bool vfu_inline_cache = (!has_short_req) && (!any_init_vfu) && (vfu_long_tiles > 0);
+    if (vfu_inline_cache) inline_cache_update = true;
+
+    const int total_strips = (total_heads + SUB_H - 1) / SUB_H;
+    const int total_work = total_strips * vfu_long_tiles;
+    const int flat_start = (total_work * tid) / tdim;
+    const int flat_end = (total_work * (tid + 1)) / tdim;
+    int cached_st = -1;
+
+    if (flat_start < flat_end) {
+      for (int st_idx = 0; st_idx < total_strips; ++st_idx) {
+        const int st_base = st_idx * vfu_long_tiles;
+        const int g_tile_start = (flat_start > st_base) ? (flat_start - st_base) : 0;
+        const int g_tile_end =
+            (flat_end < st_base + vfu_long_tiles) ? (flat_end - st_base) : vfu_long_tiles;
+        if (g_tile_start >= g_tile_end) continue;
+
+        const int hb = st_idx * SUB_H;
+        const int nh = (hb + SUB_H <= total_heads) ? SUB_H : (total_heads - hb);
+        const int ch_off = hb * 128;
+        const int nc = nh * 128;
+        const size_t strip_bytes = (size_t)nc * sizeof(bfloat16_t);
+        const int blk_rows = (nc <= 512) ? 32 : 16;
+        const int blk = blk_rows * nc;
+
+        int cum_tt = 0;
+        for (int req = 0; req < B; ++req) {
+          int seq_start, q_req;
+          if (B == 1) {
+            seq_start = 0;
+            q_req = T_seg;
+          } else if (meta_cached) {
+            int raw_s = __load_nram(starts_nram + req);
+            seq_start = raw_s - cu_base_offset;
+            q_req = __load_nram(starts_nram + req + 1) - raw_s;
+          } else {
+            int raw_s = __load_gdram(starts + req);
+            seq_start = raw_s - cu_base_offset;
+            q_req = __load_gdram(starts + req + 1) - raw_s;
+          }
+          const int num_t_tiles = (q_req + SUB_T - 1) / SUB_T;
+          if (num_t_tiles < 2) continue;
+          const int req_g0 = cum_tt;
+          const int req_g1 = cum_tt + num_t_tiles;
+          cum_tt = req_g1;
+
+          const int lo = (g_tile_start > req_g0) ? g_tile_start : req_g0;
+          const int hi = (g_tile_end < req_g1) ? g_tile_end : req_g1;
+          if (lo >= hi) continue;
+          const int tt_start = lo - req_g0;
+          const int n_tt = hi - lo;
+
+          const int64_t cidx = meta_cached ? __load_nram(cidx_nram + req) : __load_gdram(conv_indices + req);
+          const int32_t acc = (meta_cached ? __load_nram(acc_nram + req) : __load_gdram(accepted + req)) - 1;
+          const bool init_flag = (cidx > 0) && ((meta_cached ? __load_nram(init_nram + req) : __load_gdram(initial + req)) != 0);
+
+          if (st_idx != cached_st) {
+            cached_st = st_idx;
+            __memcpy_io0_async(out_bf[0], conv_w + (int64_t)ch_off * 4, nc * 4 * sizeof(bfloat16_t), GDRAM2NRAM);
+            __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+            __bang_transpose(tmp_bf, out_bf[0], nc, 4);
+            __sync_io0_io1_move_compute<false, false, false, true, false, false, true, false>();
+            for (int tap = 0; tap < 4; ++tap) {
+              bfloat16_t *dst_t = cw_bf + tap * blk;
+              __memcpy_async(dst_t,          tmp_bf + tap * nc, (size_t)nc * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy_async(dst_t + nc,     dst_t,             (size_t)nc * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy_async(dst_t + 2 * nc, dst_t,             (size_t)(2 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy_async(dst_t + 4 * nc, dst_t,             (size_t)(4 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy_async(dst_t + 8 * nc, dst_t,             (size_t)(8 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              if (blk_rows == 32) {
+                __memcpy_async(dst_t + 16 * nc, dst_t,          (size_t)(16 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              }
+            }
+          }
+
+          {
+            int t_off = tt_start * SUB_T;
+            int ch_len = (t_off + SUB_T <= q_req) ? SUB_T : (q_req - t_off);
+            if (t_off == 0) {
+              if (init_flag) {
+                __memcpy_io0_async(win_bf[0],
+                               conv_cache + cidx * conv_stride0 + (int64_t)acc * C + ch_off,
+                               strip_bytes, GDRAM2NRAM,
+                               strip_bytes, (int64_t)C * sizeof(bfloat16_t), 2);
+              } else {
+                __bang_write_value(win_bf[0], 3 * nc, (bfloat16_t)0.0f);
+              }
+            } else {
+              __memcpy_io0_async(win_bf[0],
+                             qkv + (int64_t)(seq_start + t_off - 3) * qkv_stride + ch_off,
+                             strip_bytes, GDRAM2NRAM,
+                             strip_bytes, qkv_stride * sizeof(bfloat16_t), 2);
+            }
+            __memcpy_io0_async(win_bf[0] + 3 * nc,
+                           qkv + (int64_t)(seq_start + t_off) * qkv_stride + ch_off,
+                           strip_bytes, GDRAM2NRAM,
+                           strip_bytes, qkv_stride * sizeof(bfloat16_t), ch_len - 1);
+            __sync_io0_io1_move_compute<true, false, true, true, false, false, true, true>();
+          }
+
+          int prev_t_off = 0, prev_ch_len = 0;
+          for (int idx = 0; idx < n_tt; ++idx) {
+            const int cur = idx & 1;
+            const int nxt = cur ^ 1;
+            const int t_off = (tt_start + idx) * SUB_T;
+            const int ch_len = (t_off + SUB_T <= q_req) ? SUB_T : (q_req - t_off);
+            const int elems = ch_len * nc;
+            bfloat16_t *win_cur = win_bf[cur];
+            bfloat16_t *win_nxt = win_bf[nxt];
+            bfloat16_t *ob = out_bf[cur];
+
+            // Wait for prior store of out_bf[cur] BEFORE queuing store of out_bf[nxt]!
+            if (idx >= 2) {
+              __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+            }
+            if (idx + 1 < n_tt) {
+              int nt_off = (tt_start + idx + 1) * SUB_T;
+              int nclen = (nt_off + SUB_T <= q_req) ? SUB_T : (q_req - nt_off);
+              __memcpy_io0_async(win_nxt + 3 * nc,
+                             qkv + (int64_t)(seq_start + nt_off) * qkv_stride + ch_off,
+                             strip_bytes, GDRAM2NRAM,
+                             strip_bytes, qkv_stride * sizeof(bfloat16_t), nclen - 1);
+              __memcpy_async(win_nxt, win_cur + ch_len * nc, 3 * nc * sizeof(bfloat16_t), NRAM2NRAM);
+            }
+            if (idx > 0) {
+              bfloat16_t *p_addr = packed_out + (int64_t)(seq_start + prev_t_off) * C + ch_off;
+              __memcpy_io1_async(p_addr, out_bf[nxt], strip_bytes, NRAM2GDRAM,
+                             (int64_t)C * sizeof(bfloat16_t), strip_bytes, prev_ch_len - 1);
+            }
+            if (vfu_inline_cache && cidx > 0 && (tt_start + idx == num_t_tiles - 1)) {
+              __memcpy_io1_async(conv_cache + cidx * conv_stride0 + ch_off,
+                                 win_cur + ch_len * nc, strip_bytes, NRAM2GDRAM,
+                                 (int64_t)C * sizeof(bfloat16_t), strip_bytes, 2);
+            }
+
+            if (blk_rows == 32) {
+              __bang_mul(ob, win_cur, cw_bf, elems);
+              __bang_fusion(FUSION_FMA, ob, win_cur + nc, cw_bf + blk, ob, elems, elems);
+              __bang_fusion(FUSION_FMA, ob, win_cur + 2 * nc, cw_bf + 2 * blk, ob, elems, elems);
+              __bang_fusion(FUSION_FMA, ob, win_cur + 3 * nc, cw_bf + 3 * blk, ob, elems, elems);
+            } else {
+              for (int t = 0; t < ch_len; t += 16) {
+                int n = (t + 16 <= ch_len) ? blk : ((ch_len - t) * nc);
+                bfloat16_t *r0 = win_cur + t * nc;
+                bfloat16_t *d = ob + t * nc;
+                __bang_mul(d, r0, cw_bf, n);
+                __bang_fusion(FUSION_FMA, d, r0 + nc, cw_bf + blk, d, n, n);
+                __bang_fusion(FUSION_FMA, d, r0 + 2 * nc, cw_bf + 2 * blk, d, n, n);
+                __bang_fusion(FUSION_FMA, d, r0 + 3 * nc, cw_bf + 3 * blk, d, n, n);
+              }
+            }
+            __bang_active_sigmoid(tmp_bf, ob, elems);
+            __bang_mul(ob, ob, tmp_bf, elems);
+
+            // Sync IO0+MV+comp -> IO0+IO1+MV+comp (do NOT stall on IO1 so store overlaps!)
+            __sync_io0_io1_move_compute<true, false, true, true, true, true, true, true>();
+            prev_t_off = t_off;
+            prev_ch_len = ch_len;
+          }
+          {
+            int last_cur = (n_tt - 1) & 1;
+            bfloat16_t *p_addr = packed_out + (int64_t)(seq_start + prev_t_off) * C + ch_off;
+            __memcpy_io1_async(p_addr, out_bf[last_cur], strip_bytes, NRAM2GDRAM,
+                           (int64_t)C * sizeof(bfloat16_t), strip_bytes, prev_ch_len - 1);
+            __sync_io();
+          }
+        }
+      }
+    }
+
+    int global_task = 0;
+    cached_st = -1;
+    if (has_short_req) {
+      for (int req = 0; req < B; ++req) {
+        int seq_start, q_req;
+        if (B == 1) {
+          seq_start = 0;
+          q_req = T_seg;
+        } else if (meta_cached) {
+          int raw_s = __load_nram(starts_nram + req);
+          seq_start = raw_s - cu_base_offset;
+          q_req = __load_nram(starts_nram + req + 1) - raw_s;
+        } else {
+          int raw_s = __load_gdram(starts + req);
+          seq_start = raw_s - cu_base_offset;
+          q_req = __load_gdram(starts + req + 1) - raw_s;
+        }
+        if (q_req <= 0) continue;
+        const int num_t_tiles = (q_req + SUB_T - 1) / SUB_T;
+        if (num_t_tiles >= 2) continue;
+        const int64_t cidx = meta_cached ? __load_nram(cidx_nram + req) : __load_gdram(conv_indices + req);
+        const int32_t acc = (meta_cached ? __load_nram(acc_nram + req) : __load_gdram(accepted + req)) - 1;
+        const bool init_flag = (cidx > 0) && ((meta_cached ? __load_nram(init_nram + req) : __load_gdram(initial + req)) != 0);
+        const int req_tasks = num_t_tiles * total_strips;
+        int rem = (tid - (global_task % tdim) + tdim) % tdim;
+        for (int lt = rem; lt < req_tasks; lt += tdim) {
+          int st_idx = lt / num_t_tiles;
+          int tt = lt - st_idx * num_t_tiles;
+          int hb = st_idx * SUB_H;
+          int nh = (hb + SUB_H <= total_heads) ? SUB_H : (total_heads - hb);
+          int ch_off = hb * 128;
+          int nc = nh * 128;
+          size_t strip_bytes = (size_t)nc * sizeof(bfloat16_t);
+          int blk = 16 * nc;
+          int t_off = tt * SUB_T;
+          int ch_len = (t_off + SUB_T <= q_req) ? SUB_T : (q_req - t_off);
+          int elems = ch_len * nc;
+
+          if (st_idx != cached_st) {
+            cached_st = st_idx;
+            __memcpy(out_bf[0], conv_w + (int64_t)ch_off * 4, nc * 4 * sizeof(bfloat16_t), GDRAM2NRAM);
+            __bang_transpose(tmp_bf, out_bf[0], nc, 4);
+            __sync_compute();
+            for (int tap = 0; tap < 4; ++tap) {
+              bfloat16_t *dst_t = cw_bf + tap * blk;
+              __memcpy(dst_t,          tmp_bf + tap * nc, (size_t)nc * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + nc,     dst_t,             (size_t)nc * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + 2 * nc, dst_t,             (size_t)(2 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + 4 * nc, dst_t,             (size_t)(4 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+              __memcpy(dst_t + 8 * nc, dst_t,             (size_t)(8 * nc) * sizeof(bfloat16_t), NRAM2NRAM);
+            }
+            __sync_move();
+          }
+
+          if (t_off == 0) {
+            if (init_flag) {
+              __memcpy_async(win_bf[0],
+                             conv_cache + cidx * conv_stride0 + (int64_t)acc * C + ch_off,
+                             strip_bytes, GDRAM2NRAM,
+                             strip_bytes, (int64_t)C * sizeof(bfloat16_t), 2);
+            } else {
+              __bang_write_value(win_bf[0], 3 * nc, (bfloat16_t)0.0f);
+              __sync_compute();
+            }
+            __memcpy_async(win_bf[0] + 3 * nc,
+                           qkv + (int64_t)seq_start * qkv_stride + ch_off,
+                           strip_bytes, GDRAM2NRAM,
+                           strip_bytes, qkv_stride * sizeof(bfloat16_t), ch_len - 1);
+          } else {
+            __memcpy_async(win_bf[0],
+                           qkv + (int64_t)(seq_start + t_off - 3) * qkv_stride + ch_off,
+                           strip_bytes, GDRAM2NRAM,
+                           strip_bytes, qkv_stride * sizeof(bfloat16_t), (3 + ch_len) - 1);
+          }
+          __sync_io();
+
+          for (int t = 0; t < ch_len; t += 16) {
+            int n = (t + 16 <= ch_len) ? blk : ((ch_len - t) * nc);
+            bfloat16_t *r0 = win_bf[0] + t * nc;
+            bfloat16_t *d = out_bf[0] + t * nc;
+            __bang_mul(d, r0, cw_bf, n);
+            __bang_fusion(FUSION_FMA, d, r0 + nc, cw_bf + blk, d, n, n);
+            __bang_fusion(FUSION_FMA, d, r0 + 2 * nc, cw_bf + 2 * blk, d, n, n);
+            __bang_fusion(FUSION_FMA, d, r0 + 3 * nc, cw_bf + 3 * blk, d, n, n);
+          }
+          __bang_active_sigmoid(tmp_bf, out_bf[0], elems);
+          __bang_mul(out_bf[0], out_bf[0], tmp_bf, elems);
+          __sync_compute();
+          __memcpy(packed_out + (int64_t)(seq_start + t_off) * C + ch_off,
+                   out_bf[0], strip_bytes, NRAM2GDRAM,
+                   (int64_t)C * sizeof(bfloat16_t), strip_bytes, ch_len - 1);
+        }
+        global_task += req_tasks;
+      }
+    }
+  }
+
+  // ---- PART 3: Race-free conv_cache update (skipped when already written inline!) ----
+  if (!inline_cache_update) {
+    __sync_all_ipu();
+    update_conv_cache_offset(
+        conv_cache, qkv, starts, conv_indices, accepted, initial,
+        B, T_seg, cu_base_offset, C, qkv_stride, conv_stride0,
+        (bfloat16_t *)nram_pool, tid, tdim);
+  }
+}
+
+extern "C" void launch_gdn_conv1d_silu_packed(
+    void *packed_out, void *b_packed, void *a_packed, void *conv_cache,
+    const void *qkv, const void *b_in, const void *a_in,
+    const void *starts, const void *conv_indices, const void *accepted, const void *initial,
+    const void *conv_w,
+    int B, int T_seg, int cu_base_offset, int Hk, int Hv,
+    int64_t qkv_stride, int64_t b_stride, int64_t a_stride, int64_t conv_stride0,
+    cnrtQueue_t queue) {
+  cnrtDim3_t dim = {32, 1, 1};
+  gdn_conv1d_silu_packed_kernel<<<dim, cnrtFuncTypeUnion8, queue>>>(
+      (bfloat16_t *)packed_out, (bfloat16_t *)b_packed, (bfloat16_t *)a_packed,
+      (bfloat16_t *)conv_cache,
+      (const bfloat16_t *)qkv, (const bfloat16_t *)b_in, (const bfloat16_t *)a_in,
+      (const int32_t *)starts, (const int64_t *)conv_indices,
+      (const int32_t *)accepted, (const int8_t *)initial,
+      (const bfloat16_t *)conv_w,
+      B, T_seg, cu_base_offset, Hk, Hv,
+      qkv_stride, b_stride, a_stride, conv_stride0);
+}

@@ -591,12 +591,12 @@ std::pair<torch::Tensor, torch::Tensor> fused_sigmoid_gating_delta_rule_update(
     torch::Tensor& ssm_state_indices,
     torch::Tensor& cu_seqlens,
     double scale,
-    bool use_qk_l2norm_in_kernel = true,
-    float softplus_beta = 1.0f,
-    float softplus_threshold = 20.0f,
-    const std::optional<torch::Tensor>& num_accepted_tokens_opt = std::nullopt,
-    bool inplace_final_state = true,
-    bool is_kda = false,
+    bool use_qk_l2norm_in_kernel,
+    float softplus_beta,
+    float softplus_threshold,
+    const std::optional<torch::Tensor>& num_accepted_tokens_opt,
+    bool inplace_final_state,
+    bool is_kda,
     bool kda_use_safe_gate = false,
     float kda_gate_lower_bound = -5.0f);
 

@@ -1,0 +1,483 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "kernels/mlu/bangc/src/gdn/gdn_oproj_epilogue.h"
+
+namespace gdn_oproj {
+namespace {
+
+constexpr int32_t kNramBytes = 460 * 1024;
+constexpr int32_t kWramBytes = 512 * 1024;
+constexpr int32_t kSramBytes = 512 * 1024;
+
+__nram__ static int8_t g_nram[kNramBytes];
+__wram__ static int8_t g_wram[kWramBytes];
+__mlu_shared__ static int8_t g_sram[kSramBytes];
+
+__mlu_func__ __attribute__((always_inline)) void op_store_2d_io0(
+    void *dst, const void *src, uint32_t s0, uint32_t dst_stride, uint32_t src_stride, uint32_t d1) {
+  __memcpy_io0_async(dst, src, static_cast<size_t>(s0), NRAM2GDRAM,
+                     static_cast<size_t>(dst_stride), static_cast<size_t>(src_stride), d1);
+}
+
+template <bool IsT1>
+__mlu_global__ void gdn_fast_oproj_592_kernel(
+    bfloat16_t *__restrict__ out,
+    const bfloat16_t *__restrict__ y,
+    const bfloat16_t *__restrict__ w_o_packed,
+    int32_t T_arg, int32_t D, int32_t V) {
+  using namespace gdn_oproj_epi;
+  const int32_t T = IsT1 ? 1 : T_arg;
+  const int32_t cid = clusterId;
+  const int32_t lid = coreId;
+  const int32_t tid = cid * 4 + lid;
+
+  int32_t k_sub, k_blk, ks;
+  oproj_get_kblk(V, k_sub, k_blk, ks);
+  const int32_t tpc = (D / 64) / 8;
+  const int32_t total_steps = tpc * ks;
+  const int32_t slot_stride = 4 * k_blk * 2;
+  const int32_t n_slots = (slot_stride <= 8192) ? 4 : 2;
+  const int64_t step_elems = static_cast<int64_t>(64) * k_blk;
+  float *sram_part = reinterpret_cast<float *>(g_sram);
+  char *wram_c = reinterpret_cast<char *>(g_wram);
+
+  auto load_s_io1 = [&](char *dst, int32_t s_idx) {
+    op_load_tile64_io1(dst, w_o_packed + (static_cast<int64_t>(s_idx) * 32 + tid) * step_elems, k_blk);
+  };
+  auto load_s_io0 = [&](char *dst, int32_t s_idx) {
+    op_load_tile64_io0(dst, w_o_packed + (static_cast<int64_t>(s_idx) * 32 + tid) * step_elems, k_blk);
+  };
+
+  if constexpr (!IsT1) {
+    // 2-Wave Overlapped-Epilogue fast path for Wide-D T>=8 (hides 75-85% of SRAM reduction + stores behind Wave-1 W_o loads!)
+    const int32_t w1_tiles = 2;
+    const int32_t split_t = (T >= 8 && n_slots == 4 && tpc >= w1_tiles + 4) ? (tpc - w1_tiles) : 0;
+    const int32_t w0_base = split_t >> 2;
+    const int32_t w0_rem = split_t & 3;
+    const int32_t my_t0_w0 = lid * w0_base + (lid < w0_rem ? lid : w0_rem);
+    const int32_t my_nt_w0 = w0_base + (lid < w0_rem ? 1 : 0);
+    const int32_t max_nt_w0 = w0_base + (w0_rem > 0 ? 1 : 0);
+    const int32_t part_elems = T * 64;
+    const int32_t y_bytes = op_align64(T * k_sub * 2);
+    const int32_t acc_bytes = op_align64(part_elems * 4);
+    const int32_t grp_bytes = 4 * part_elems * 4;
+    const int32_t bf_bytes = op_align64(part_elems * 2);
+    const int32_t epi_need = y_bytes + 2 * acc_bytes + 2 * grp_bytes + max_nt_w0 * bf_bytes;
+
+    if (split_t == 0 || epi_need > kNramBytes) {
+      run_fused_oproj_epilogue<false>(
+          out, y, w_o_packed,
+          sram_part,
+          reinterpret_cast<char *>(g_nram),
+          wram_c,
+          T, D, V, false);
+      if (__is_ipu()) {
+        __sync_io();
+      }
+      return;
+    }
+
+    if (__is_ipu()) {
+      bfloat16_t *y_slice = reinterpret_cast<bfloat16_t *>(g_nram);
+      float *acc[2] = {
+        reinterpret_cast<float *>(g_nram + y_bytes),
+        reinterpret_cast<float *>(g_nram + y_bytes + acc_bytes)
+      };
+      char *epi_base = reinterpret_cast<char *>(g_nram + y_bytes + 2 * acc_bytes);
+      float *w0_p[2] = {
+        reinterpret_cast<float *>(epi_base),
+        reinterpret_cast<float *>(epi_base + grp_bytes)
+      };
+      bfloat16_t *w0_bf_base = reinterpret_cast<bfloat16_t *>(epi_base + 2 * grp_bytes);
+      const int32_t bf_stride_elems = bf_bytes / 2;
+
+      // Cycle-0 triple-issue: W_o[0..1] on io0 IMMEDIATELY || y_slice on io1!
+      load_s_io0(wram_c + 0 * slot_stride, 0);
+      load_s_io0(wram_c + 1 * slot_stride, 1);
+      if (ks == 1) {
+        __memcpy_io1_async(y_slice, y + lid * k_sub,
+                           static_cast<size_t>(k_sub) * 2, GDRAM2NRAM,
+                           static_cast<size_t>(k_sub) * 2,
+                           static_cast<size_t>(V) * 2,
+                           T - 1);
+      } else {
+        for (int32_t ki = 0; ki < ks; ++ki) {
+          __memcpy_io1_async(y_slice + static_cast<int64_t>(ki) * T * k_blk,
+                             y + lid * k_sub + ki * k_blk,
+                             static_cast<size_t>(k_blk) * 2, GDRAM2NRAM,
+                             static_cast<size_t>(k_blk) * 2,
+                             static_cast<size_t>(V) * 2,
+                             T - 1);
+        }
+      }
+      __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory");
+      load_s_io1(wram_c + 2 * slot_stride, 2);
+
+      const int32_t split_s = split_t * ks;
+      const int32_t cluster_col_base = cid * tpc * 64;
+
+      // Wave 0: tiles [0 .. split_t - 1]
+#pragma clang loop unroll(disable)
+      for (int32_t s = 0; s < split_s; ++s) {
+        const int32_t slot = s & 3;
+        const int32_t ch = s & 1;  // for s>=2: even->io1, odd->io0
+        const int32_t tile_i = (ks == 1) ? s : (s >> 1);
+        const int32_t k_i = (ks == 1) ? 0 : (s & 1);
+        const int32_t ab = tile_i & 1;
+
+        if (s == 0) {
+          __asm__ volatile("sync.pio0.csimd;\n\t" ::: "memory");
+          load_s_io0(wram_c + 3 * slot_stride, 3);
+        } else if (s >= 2) {
+          if (ch == 0) __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory");
+          else         __asm__ volatile("sync.pio0.csimd;\n\t" ::: "memory");
+          if (s + 2 < total_steps) {
+            const int32_t nxt_slot = (s + 2) & 3;
+            if (ch == 0) load_s_io1(wram_c + nxt_slot * slot_stride, s + 2);
+            else         load_s_io0(wram_c + nxt_slot * slot_stride, s + 2);
+          }
+        }
+
+        if (k_i == 0 && tile_i >= 2) {
+          __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+        }
+
+        bfloat16_t *y_cur = y_slice + static_cast<int64_t>(k_i) * T * k_blk;
+        bfloat16_t *w_cur = reinterpret_cast<bfloat16_t *>(wram_c + slot * slot_stride);
+        if (k_i == 0) {
+          __bang_conv(acc[ab], y_cur, w_cur, k_blk, T, 1, 1, 1, 1, 1, 64);
+        } else {
+          __bang_conv_partial(acc[ab], y_cur, w_cur, acc[ab], k_blk, T, 1, 1, 1, 1, 1, 64);
+        }
+
+        if (s + 4 < total_steps) {
+          if (ch == 0) __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          else         __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory");
+        }
+
+        if (k_i == ks - 1) {
+          __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+          __memcpy_async(sram_part + static_cast<int64_t>(tile_i * 4 + lid) * part_elems,
+                         acc[ab], static_cast<size_t>(part_elems) * 4, NRAM2SRAM);
+        }
+      }
+
+      // W_o[split_s] (io1) and W_o[split_s+1] (io0) are ALREADY IN FLIGHT across this MV-only cluster barrier!
+      op_sync_cluster_mv();
+
+      // Prefetch first Wave-0 epilogue tile from SRAM while W_o[split_s..split_s+1] stream in!
+      if (my_nt_w0 > 0) {
+        __memcpy_async(w0_p[0], sram_part + static_cast<int64_t>(my_t0_w0 * 4) * part_elems,
+                       static_cast<size_t>(grp_bytes), SRAM2NRAM);
+      }
+
+      // Wave 1: tiles [split_t .. tpc - 1] (2 tiles -> 2 or 4 steps), overlapping Wave-0 SRAM reduction + GDRAM stores!
+      const int32_t w1_steps = total_steps - split_s;
+      int32_t epi_reduced = 0;
+      int32_t epi_stored = 0;
+#pragma clang loop unroll(disable)
+      for (int32_t k = 0; k < w1_steps; ++k) {
+        const int32_t s = split_s + k;
+        const int32_t slot = s & 3;
+        const int32_t ch = s & 1;  // even->io1, odd->io0
+        const int32_t tile_i = (ks == 1) ? s : (s >> 1);
+        const int32_t k_i = (ks == 1) ? 0 : (s & 1);
+        const int32_t ab = tile_i & 1;
+
+        if (ch == 0) __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory");
+        else         __asm__ volatile("sync.pio0.csimd;\n\t" ::: "memory");
+        if (s + 2 < total_steps) {
+          const int32_t nxt_slot = (s + 2) & 3;
+          if (ch == 0) load_s_io1(wram_c + nxt_slot * slot_stride, s + 2);
+          else         load_s_io0(wram_c + nxt_slot * slot_stride, s + 2);
+        }
+
+        // Wait MV (covers both acc[ab] NRAM2SRAM from 2 tiles ago AND w0_p[k&1] SRAM2NRAM!)
+        if ((k_i == 0 && tile_i >= 2) || (k < my_nt_w0)) {
+          __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+        }
+        // Kick off next Wave-0 SRAM2NRAM concurrently with LT + VFU!
+        // (For k>=1, w0_p[(k+1)&1] was read by VFU at k-1 which already emitted sync.psimd.cmv!)
+        if (k + 1 < my_nt_w0) {
+          __memcpy_async(w0_p[(k + 1) & 1],
+                         sram_part + static_cast<int64_t>((my_t0_w0 + k + 1) * 4) * part_elems,
+                         static_cast<size_t>(grp_bytes), SRAM2NRAM);
+        }
+
+        bfloat16_t *y_cur = y_slice + static_cast<int64_t>(k_i) * T * k_blk;
+        bfloat16_t *w_cur = reinterpret_cast<bfloat16_t *>(wram_c + slot * slot_stride);
+        if (k_i == 0) {
+          __bang_conv(acc[ab], y_cur, w_cur, k_blk, T, 1, 1, 1, 1, 1, 64);
+        } else {
+          __bang_conv_partial(acc[ab], y_cur, w_cur, acc[ab], k_blk, T, 1, 1, 1, 1, 1, 64);
+        }
+
+        if (s + 4 < total_steps) {
+          if (ch == 0) __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          else         __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory");
+        }
+
+        if (k_i == ks - 1) {
+          __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+          __memcpy_async(sram_part + static_cast<int64_t>(tile_i * 4 + lid) * part_elems,
+                         acc[ab], static_cast<size_t>(part_elems) * 4, NRAM2SRAM);
+        }
+
+        // Reduce Wave-0 tile k on VFU right after LT conv!
+        if (k < my_nt_w0) {
+          float *q0 = w0_p[k & 1];
+          float *q1 = q0 + part_elems;
+          float *q2 = q0 + 2 * part_elems;
+          float *q3 = q0 + 3 * part_elems;
+          __bang_add(q0, q0, q1, part_elems);
+          __bang_add(q2, q2, q3, part_elems);
+          __bang_add(q0, q0, q2, part_elems);
+          __bang_float2bfloat16_rn(w0_bf_base + k * bf_stride_elems, q0, part_elems);
+          if (k + 2 < my_nt_w0) {
+            __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+          }
+          epi_reduced = k + 1;
+        }
+
+        // Fire Wave-0 stores on io0 ONLY once io0 has finished queuing ALL W_o loads!
+        if (epi_stored < epi_reduced && (s + 2 >= total_steps || (ch == 1 && s + 2 >= total_steps - 1))) {
+          __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory");
+          while (epi_stored < epi_reduced) {
+            const int32_t ti = my_t0_w0 + epi_stored;
+            op_store_2d_io0(out + cluster_col_base + ti * 64,
+                            w0_bf_base + epi_stored * bf_stride_elems,
+                            64 * 2, static_cast<uint32_t>(D * 2), 64 * 2,
+                            static_cast<uint32_t>(T - 1));
+            epi_stored++;
+          }
+        }
+      }
+
+      // Finish any remaining Wave-0 tiles (e.g., tile #2 on ks==1 where w1_steps==2 and my_nt_w0==3)
+      for (int32_t i = w1_steps; i < my_nt_w0; ++i) {
+        __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+        if (i + 1 < my_nt_w0) {
+          __memcpy_async(w0_p[(i + 1) & 1],
+                         sram_part + static_cast<int64_t>((my_t0_w0 + i + 1) * 4) * part_elems,
+                         static_cast<size_t>(grp_bytes), SRAM2NRAM);
+        }
+        float *q0 = w0_p[i & 1];
+        __bang_add(q0, q0, q0 + part_elems, part_elems);
+        __bang_add(q0 + 2 * part_elems, q0 + 2 * part_elems, q0 + 3 * part_elems, part_elems);
+        __bang_add(q0, q0, q0 + 2 * part_elems, part_elems);
+        __bang_float2bfloat16_rn(w0_bf_base + i * bf_stride_elems, q0, part_elems);
+        if (i + 2 < my_nt_w0) {
+          __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+        }
+        epi_reduced = i + 1;
+      }
+      if (epi_stored < epi_reduced) {
+        __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory");
+        while (epi_stored < epi_reduced) {
+          const int32_t ti = my_t0_w0 + epi_stored;
+          op_store_2d_io0(out + cluster_col_base + ti * 64,
+                          w0_bf_base + epi_stored * bf_stride_elems,
+                          64 * 2, static_cast<uint32_t>(D * 2), 64 * 2,
+                          static_cast<uint32_t>(T - 1));
+          epi_stored++;
+        }
+      }
+
+      // Tiny exposed tail: ONLY Wave-1 tiles [split_t .. tpc - 1] (2 tiles, 4-core row-split!)
+      op_sync_cluster_mv();
+      const int32_t rem_tiles = tpc - split_t;
+      const int32_t r_base = T >> 2;
+      const int32_t r_rem = T & 3;
+      const int32_t r0 = lid * r_base + (lid < r_rem ? lid : r_rem);
+      const int32_t nr = r_base + (lid < r_rem ? 1 : 0);
+      if (nr > 0) {
+        const int32_t sub_elems = nr * 64;
+        const int32_t sub_f_bytes = sub_elems * 4;
+        const int32_t sub_bf_bytes = op_align64(sub_elems * 2);
+        const int32_t sub_grp_bytes = 4 * sub_f_bytes;
+        float *rp[2] = {
+          reinterpret_cast<float *>(g_nram),
+          reinterpret_cast<float *>(g_nram + sub_grp_bytes)
+        };
+        bfloat16_t *rbf[2] = {
+          reinterpret_cast<bfloat16_t *>(g_nram + 2 * sub_grp_bytes),
+          reinterpret_cast<bfloat16_t *>(g_nram + 2 * sub_grp_bytes + sub_bf_bytes)
+        };
+        auto load_rem_tile = [&](int32_t slot_idx, int32_t ti) {
+          const float *s_src = sram_part + static_cast<int64_t>(ti * 4) * part_elems + r0 * 64;
+          __memcpy_async(rp[slot_idx], s_src,
+                         static_cast<size_t>(sub_f_bytes), SRAM2NRAM,
+                         static_cast<size_t>(sub_f_bytes),
+                         static_cast<size_t>(part_elems) * 4,
+                         3);
+        };
+        load_rem_tile(0, split_t);
+        for (int32_t i = 0; i < rem_tiles; ++i) {
+          const int32_t slot_idx = i & 1;
+          const int32_t ti = split_t + i;
+          __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+          if (i + 1 < rem_tiles) {
+            if (i >= 1) {
+              __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+            }
+            load_rem_tile(slot_idx ^ 1, ti + 1);
+          }
+          float *q0 = rp[slot_idx];
+          __bang_add(q0, q0, q0 + sub_elems, sub_elems);
+          __bang_add(q0 + 2 * sub_elems, q0 + 2 * sub_elems, q0 + 3 * sub_elems, sub_elems);
+          __bang_add(q0, q0, q0 + 2 * sub_elems, sub_elems);
+          if (i >= 2) {
+            __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory");
+          }
+          __bang_float2bfloat16_rn(rbf[slot_idx], q0, sub_elems);
+          __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          op_store_2d_io1(out + static_cast<int64_t>(r0) * D + cluster_col_base + ti * 64,
+                          rbf[slot_idx], 64 * 2, static_cast<uint32_t>(D * 2), 64 * 2,
+                          static_cast<uint32_t>(nr - 1));
+        }
+      }
+      __sync_io();
+    }
+    return;
+  }
+
+  // Ultra-lean T==1 standalone path: Cycle-0 W_o[0](io1) || y_slice(io0) -> W_o[1](io0),
+  // single __sync_cluster(), and 1-shot contiguous st.async per core!
+  if (__is_ipu()) {
+    const int32_t y_bytes = op_align64(k_sub * 2);
+    const int32_t acc_bytes = 256;
+    bfloat16_t *y_slice = reinterpret_cast<bfloat16_t *>(g_nram);
+    float *acc[2] = {
+      reinterpret_cast<float *>(g_nram + y_bytes),
+      reinterpret_cast<float *>(g_nram + y_bytes + acc_bytes)
+    };
+
+    // Cycle 0: W_o[0] on io1 immediately, y_slice on io0!
+    load_s_io1(wram_c + 0 * slot_stride, 0);
+    __memcpy_io0_async(y_slice, y + lid * k_sub, static_cast<size_t>(k_sub) * 2, GDRAM2NRAM);
+    __asm__ volatile("sync.pio0.csimd;\n\t" ::: "memory");
+    if (total_steps > 1) {
+      load_s_io0(wram_c + 1 * slot_stride, 1);
+    }
+
+    for (int32_t s = 0; s < total_steps; ++s) {
+      const int32_t slot = (n_slots == 4) ? (s & 3) : (s & 1);
+      const int32_t ch = s & 1;  // 0 -> io1, 1 -> io0
+      const int32_t tile_i = (ks == 1) ? s : (s >> 1);
+      const int32_t k_i = (ks == 1) ? 0 : (s & 1);
+      const int32_t ab = tile_i & 1;
+
+      if (ch == 0) __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory");
+      else         __asm__ volatile("sync.pio0.csimd;\n\t" ::: "memory");
+
+      if (n_slots == 4 && s + 2 < total_steps) {
+        const int32_t nxt_slot = (s + 2) & 3;
+        if (ch == 0) load_s_io1(wram_c + nxt_slot * slot_stride, s + 2);
+        else         load_s_io0(wram_c + nxt_slot * slot_stride, s + 2);
+      }
+
+      if (k_i == 0 && tile_i >= 2) {
+        __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+      }
+
+      bfloat16_t *y_cur = y_slice + k_i * k_blk;
+      bfloat16_t *w_cur = reinterpret_cast<bfloat16_t *>(wram_c + slot * slot_stride);
+      if (k_i == 0) {
+        __bang_conv(acc[ab], y_cur, w_cur, k_blk, 1, 1, 1, 1, 1, 1, 64);
+      } else {
+        __bang_conv_partial(acc[ab], y_cur, w_cur, acc[ab], k_blk, 1, 1, 1, 1, 1, 1, 64);
+      }
+
+      if (n_slots == 4) {
+        if (s + 4 < total_steps) {
+          if (ch == 0) __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          else         __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory");
+        }
+      } else if (s + 2 < total_steps) {
+        if (ch == 0) {
+          __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          load_s_io1(wram_c + 0 * slot_stride, s + 2);
+        } else {
+          __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory");
+          load_s_io0(wram_c + 1 * slot_stride, s + 2);
+        }
+      }
+
+      if (k_i == ks - 1) {
+        __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+        __memcpy_async(sram_part + static_cast<int64_t>(tile_i * 4 + lid) * 64,
+                       acc[ab], 64 * 4, NRAM2SRAM);
+      }
+    }
+    __sync_cluster_wait(0, coreDim, false, true, false, false, true, false);
+    const int32_t base_t = tpc / 4;
+    const int32_t rem_t = tpc % 4;
+    const int32_t my_t0 = lid * base_t + (lid < rem_t ? lid : rem_t);
+    const int32_t my_nt = base_t + (lid < rem_t ? 1 : 0);
+    if (my_nt > 0) {
+      float *p0 = reinterpret_cast<float *>(g_nram);
+      float *p1 = reinterpret_cast<float *>(g_nram + 256);
+      float *p2 = reinterpret_cast<float *>(g_nram + 512);
+      float *p3 = reinterpret_cast<float *>(g_nram + 768);
+      bfloat16_t *bf_pack = reinterpret_cast<bfloat16_t *>(g_nram + 1024);
+
+      for (int32_t i = 0; i < my_nt; ++i) {
+        const int32_t ti = my_t0 + i;
+        if (i > 0) {
+          __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+        }
+        const float *base = sram_part + static_cast<int64_t>(ti * 4) * 64;
+        __memcpy_async(p0, base + 0 * 64, 64 * 4, SRAM2NRAM);
+        __memcpy_async(p1, base + 1 * 64, 64 * 4, SRAM2NRAM);
+        __memcpy_async(p2, base + 2 * 64, 64 * 4, SRAM2NRAM);
+        __memcpy_async(p3, base + 3 * 64, 64 * 4, SRAM2NRAM);
+        __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+        __bang_add(p0, p0, p1, 64);
+        __bang_add(p2, p2, p3, 64);
+        __bang_add(p0, p0, p2, 64);
+        __bang_float2bfloat16_rn(bf_pack + i * 64, p0, 64);
+      }
+      __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+      const int32_t cluster_col_base = cid * tpc * 64;
+      op_store_2d_io1(out + cluster_col_base + my_t0 * 64, bf_pack,
+                      static_cast<uint32_t>(my_nt * 64 * 2), 0, 0, 0);
+    }
+    __sync_io();
+  }
+}
+
+}  // namespace
+}  // namespace gdn_oproj
+
+extern "C" void launch_gdn_fast_oproj(
+    void *out, const void *y, const void *w_o_packed,
+    int T, int D, int V, cnrtQueue_t queue) {
+  if (T <= 0) return;
+  const cnrtDim3_t dim = {32, 1, 1};
+  if (T == 1) {
+    gdn_oproj::gdn_fast_oproj_592_kernel<true><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        reinterpret_cast<bfloat16_t *>(out),
+        reinterpret_cast<const bfloat16_t *>(y),
+        reinterpret_cast<const bfloat16_t *>(w_o_packed),
+        1, D, V);
+  } else {
+    gdn_oproj::gdn_fast_oproj_592_kernel<false><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        reinterpret_cast<bfloat16_t *>(out),
+        reinterpret_cast<const bfloat16_t *>(y),
+        reinterpret_cast<const bfloat16_t *>(w_o_packed),
+        T, D, V);
+  }
+}

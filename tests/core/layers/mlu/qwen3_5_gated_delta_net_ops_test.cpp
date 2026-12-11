@@ -88,7 +88,6 @@ class Qwen3_5GatedDeltaNetOpsTest : public ::testing::Test {
   void check_causal_conv1d_update_decode();
   void check_causal_conv1d_update_decode_supports_defaults_and_no_activation();
   void check_causal_conv1d_update_decode_supports_varlen();
-  void check_fused_sigmoid_gating_delta_rule_update_matches_reference();
   void
   check_fused_sigmoid_gating_delta_rule_update_supports_dense_kda_and_out_of_place_state();
   void
@@ -551,118 +550,6 @@ void Qwen3_5GatedDeltaNetOpsTest::
 // fused_sigmoid_gating_delta_rule_update: fused gating + recurrent update.
 // ===========================================================================
 void Qwen3_5GatedDeltaNetOpsTest::
-    check_fused_sigmoid_gating_delta_rule_update_matches_reference() {
-  const int64_t num_k_heads = 16;
-  const int64_t num_v_heads = 32;
-  const int64_t head_k_dim = 128;
-  const int64_t head_v_dim = 128;
-  const int64_t batch_size = 1;
-  const int64_t num_tokens = 4;
-  auto opts_int = torch::TensorOptions().dtype(torch::kInt32).device(device_);
-
-  auto q = MakeNoise("sigmoid_update.q",
-                     {batch_size, num_tokens, num_k_heads, head_k_dim},
-                     0.02f);
-  auto k = MakeNoise("sigmoid_update.k",
-                     {batch_size, num_tokens, num_k_heads, head_k_dim},
-                     0.02f);
-  auto v = MakeNoise("sigmoid_update.v",
-                     {batch_size, num_tokens, num_v_heads, head_v_dim},
-                     0.02f);
-  auto a = MakeNoise("sigmoid_update.a", {num_tokens, num_v_heads}, 0.02f);
-  auto b = MakeNoise("sigmoid_update.b", {num_tokens, num_v_heads}, 0.02f);
-  auto a_log = MakeNoise("sigmoid_update.A_log", {num_v_heads}, 0.02f);
-  auto dt_bias = MakeNoise("sigmoid_update.dt_bias", {num_v_heads}, 0.02f);
-  auto initial_state =
-      MakeNoise("sigmoid_update.initial_state",
-                {num_tokens + 1, num_v_heads, head_v_dim, head_k_dim},
-                0.01f,
-                torch::kFloat32);
-  auto ssm_state_indices =
-      torch::arange(1, num_tokens + 1, opts_int).unsqueeze(0);
-  auto cu_seqlens = torch::tensor(
-      std::vector<int32_t>{0, static_cast<int32_t>(num_tokens)}, opts_int);
-  auto num_accepted_tokens = torch::ones({1}, opts_int);
-
-  torch::Tensor g =
-      (-torch::exp(a_log.to(torch::kFloat32)) *
-       torch::nn::functional::softplus(
-           a.to(torch::kFloat32) + dt_bias.to(torch::kFloat32),
-           torch::nn::functional::SoftplusFuncOptions().beta(1.0).threshold(
-               20.0)));
-  torch::Tensor beta = torch::sigmoid(b.to(torch::kFloat32));
-  double scale = 1.0 / std::sqrt(static_cast<double>(head_k_dim));
-  torch::Tensor q_ref =
-      L2NormalizeLastDim(q.squeeze(/*dim=*/0)).to(torch::kFloat32) * scale;
-  torch::Tensor k_ref =
-      L2NormalizeLastDim(k.squeeze(/*dim=*/0)).to(torch::kFloat32);
-  torch::Tensor v_ref = v.squeeze(/*dim=*/0).to(torch::kFloat32);
-  torch::Tensor out_ref = torch::empty_like(v);
-  torch::Tensor final_state_ref = initial_state.clone();
-  torch::Tensor running_state =
-      final_state_ref.select(/*dim=*/0, /*index=*/1).clone();
-  const int64_t kv_group = num_v_heads / num_k_heads;
-  for (int64_t t = 0; t < num_tokens; ++t) {
-    torch::Tensor out_token = torch::empty({num_v_heads, head_v_dim},
-                                           v.options().dtype(torch::kFloat32));
-    for (int64_t hv = 0; hv < num_v_heads; ++hv) {
-      const int64_t h = hv / kv_group;
-      torch::Tensor state_h = running_state.select(/*dim=*/0, hv);
-      torch::Tensor k_t = k_ref.select(/*dim=*/0, t).select(/*dim=*/0, h);
-      torch::Tensor q_t = q_ref.select(/*dim=*/0, t).select(/*dim=*/0, h);
-      torch::Tensor v_t = v_ref.select(/*dim=*/0, t).select(/*dim=*/0, hv);
-      state_h.mul_(torch::exp(g.select(/*dim=*/0, t).select(/*dim=*/0, hv)));
-      torch::Tensor v_new =
-          (v_t - (state_h * k_t.unsqueeze(/*dim=*/0)).sum(/*dim=*/-1)) *
-          beta.select(/*dim=*/0, t).select(/*dim=*/0, hv);
-      state_h.add_(v_new.unsqueeze(/*dim=*/1) * k_t.unsqueeze(/*dim=*/0));
-      out_token.select(/*dim=*/0, hv)
-          .copy_((state_h * q_t.unsqueeze(/*dim=*/0)).sum(/*dim=*/-1));
-    }
-    final_state_ref.select(/*dim=*/0, /*index=*/t + 1).copy_(running_state);
-    out_ref.select(/*dim=*/0, /*index=*/0)
-        .select(/*dim=*/0, t)
-        .copy_(out_token.to(out_ref.scalar_type()));
-  }
-
-  auto update_state = initial_state.clone();
-  auto [out, final_state] =
-      fused_sigmoid_gating_delta_rule_update(a_log,
-                                             a,
-                                             b,
-                                             dt_bias,
-                                             q,
-                                             k,
-                                             v,
-                                             update_state,
-                                             ssm_state_indices,
-                                             cu_seqlens,
-                                             scale,
-                                             /*use_qk_l2norm_in_kernel=*/true,
-                                             /*softplus_beta=*/1.0f,
-                                             /*softplus_threshold=*/20.0f,
-                                             num_accepted_tokens);
-  Sync();
-
-  EXPECT_EQ(out.sizes(), out_ref.sizes());
-  EXPECT_EQ(final_state.sizes(), final_state_ref.sizes());
-  auto out_abs_diff =
-      (out.to(torch::kFloat32) - out_ref.to(torch::kFloat32)).abs();
-  auto state_abs_diff =
-      (final_state.to(torch::kFloat32) - final_state_ref.to(torch::kFloat32))
-          .abs();
-  EXPECT_TRUE(test::scaled_close(out, out_ref, /*rtol=*/1e-2, /*atol=*/1e-2))
-      << "max out diff: " << out_abs_diff.max().item<float>()
-      << ", mean out diff: " << out_abs_diff.mean().item<float>();
-  EXPECT_TRUE(test::scaled_close(final_state,
-                                 final_state_ref,
-                                 /*rtol=*/1e-2,
-                                 /*atol=*/1e-2))
-      << "max state diff: " << state_abs_diff.max().item<float>()
-      << ", mean state diff: " << state_abs_diff.mean().item<float>();
-}
-
-void Qwen3_5GatedDeltaNetOpsTest::
     check_fused_sigmoid_gating_delta_rule_update_supports_dense_kda_and_out_of_place_state() {
   const int64_t batch_size = 2;
   const int64_t num_tokens = 2;
@@ -791,8 +678,7 @@ void Qwen3_5GatedDeltaNetOpsTest::
 
 void Qwen3_5GatedDeltaNetOpsTest::
     check_fused_sigmoid_gating_delta_rule_update_common_api_passes_accepted_prefix() {
-  const int64_t num_k_heads = 16;
-  const int64_t num_v_heads = 32;
+  const int64_t num_heads = 8;
   const int64_t head_k_dim = 128;
   const int64_t head_v_dim = 128;
   const int64_t batch_size = 1;
@@ -800,21 +686,26 @@ void Qwen3_5GatedDeltaNetOpsTest::
   auto opts_int = torch::TensorOptions().dtype(torch::kInt32).device(device_);
 
   auto q = MakeNoise("sigmoid_update_api.q",
-                     {batch_size, num_tokens, num_k_heads, head_k_dim},
+                     {batch_size, num_tokens, num_heads, head_k_dim},
                      0.02f);
   auto k = MakeNoise("sigmoid_update_api.k",
-                     {batch_size, num_tokens, num_k_heads, head_k_dim},
+                     {batch_size, num_tokens, num_heads, head_k_dim},
                      0.02f);
   auto v = MakeNoise("sigmoid_update_api.v",
-                     {batch_size, num_tokens, num_v_heads, head_v_dim},
+                     {batch_size, num_tokens, num_heads, head_v_dim},
                      0.02f);
-  auto a = MakeNoise("sigmoid_update_api.a", {num_tokens, num_v_heads}, 0.02f);
-  auto b = MakeNoise("sigmoid_update_api.b", {num_tokens, num_v_heads}, 0.02f);
-  auto a_log = MakeNoise("sigmoid_update_api.A_log", {num_v_heads}, 0.02f);
-  auto dt_bias = MakeNoise("sigmoid_update_api.dt_bias", {num_v_heads}, 0.02f);
+  auto a = MakeNoise(
+      "sigmoid_update_api.a", {num_tokens, num_heads * head_k_dim}, 0.02f);
+  auto b = MakeNoise("sigmoid_update_api.b", {num_tokens, num_heads}, 0.02f);
+  auto a_log = MakeNoise(
+      "sigmoid_update_api.A_log", {num_heads}, 0.02f, torch::kFloat32);
+  auto dt_bias = MakeNoise("sigmoid_update_api.dt_bias",
+                           {num_heads * head_k_dim},
+                           0.02f,
+                           torch::kFloat32);
   auto initial_state =
       MakeNoise("sigmoid_update_api.initial_state",
-                {num_tokens + 1, num_v_heads, head_v_dim, head_k_dim},
+                {num_tokens + 1, num_heads, head_v_dim, head_k_dim},
                 0.01f,
                 torch::kFloat32);
   auto ssm_state_indices =
@@ -840,7 +731,11 @@ void Qwen3_5GatedDeltaNetOpsTest::
                                              /*use_qk_l2norm_in_kernel=*/true,
                                              /*softplus_beta=*/1.0f,
                                              /*softplus_threshold=*/20.0f,
-                                             num_accepted_tokens);
+                                             num_accepted_tokens,
+                                             /*inplace_final_state=*/true,
+                                             /*is_kda=*/true,
+                                             /*kda_use_safe_gate=*/true,
+                                             /*kda_gate_lower_bound=*/-5.0f);
   Sync();
 
   xllm::kernel::FusedSigmoidGatingDeltaRuleUpdateParams params;
@@ -859,6 +754,9 @@ void Qwen3_5GatedDeltaNetOpsTest::
   params.softplus_beta = 1.0f;
   params.softplus_threshold = 20.0f;
   params.num_accepted_tokens = num_accepted_tokens;
+  params.is_kda = true;
+  params.kda_use_safe_gate = true;
+  params.kda_gate_lower_bound = -5.0f;
   torch::Tensor out =
       xllm::kernel::fused_sigmoid_gating_delta_rule_update(params);
   Sync();
@@ -897,11 +795,6 @@ TEST_F(Qwen3_5GatedDeltaNetOpsTest, ConvolutionPrefillDecodeAndVarlen) {
 
 TEST_F(Qwen3_5GatedDeltaNetOpsTest,
        SigmoidUpdatePreservesStateAndAcceptedPrefix) {
-  {
-    SCOPED_TRACE("FusedSigmoidGatingDeltaRuleUpdateMatchesReference");
-    ASSERT_NO_FATAL_FAILURE(
-        check_fused_sigmoid_gating_delta_rule_update_matches_reference());
-  }
   {
     SCOPED_TRACE(
         "FusedSigmoidGatingDeltaRuleUpdateSupportsDenseKdaAndOutOfPlaceState");

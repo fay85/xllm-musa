@@ -164,14 +164,19 @@ torch::Tensor Qwen3_5DecoderLayerImpl::forward(
   // MLU attention/GDN does not use the mrope split; accept the argument to
   // satisfy the hybrid interface and discard it.
   (void)mrope_cos_sin;
-  // Pre-attention norm
-  std::tie(x, residual) = apply_norm(input_norm_, x, residual);
-
-  // Attention
+  // Pre-attention norm + Attention
   if (full_attention_) {
+    std::tie(x, residual) = apply_norm(input_norm_, x, residual);
     x = full_attention_->forward(positions, x, attn_metadata, kv_cache);
   } else {
-    x = linear_attention_->forward(x, attn_metadata, kv_cache, input_params);
+    std::tie(x, residual) =
+        linear_attention_->forward_with_input_norm(x,
+                                                   residual,
+                                                   input_norm_->weight(),
+                                                   input_norm_->eps(),
+                                                   attn_metadata,
+                                                   kv_cache,
+                                                   input_params);
   }
 
   auto orig_dtype = x.dtype();

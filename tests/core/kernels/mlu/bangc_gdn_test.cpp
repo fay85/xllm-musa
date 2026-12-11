@@ -24,6 +24,7 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -31,1536 +32,1003 @@ namespace xllm::kernel::mlu::bangc {
 namespace {
 
 constexpr int64_t kHeadDim = 128;
-constexpr double kL2Eps = 1.0e-6;
-constexpr double kSoftplusThreshold = 20.0;
+constexpr double kDefaultEps = 1.0e-6;
 
-inline double softplus_f64(double x) {
-  return x > kSoftplusThreshold ? x : std::log1p(std::exp(x));
+struct RawWeights {
+  torch::Tensor in_norm_w;
+  torch::Tensor w_qkv;
+  torch::Tensor w_z;
+  torch::Tensor w_b;
+  torch::Tensor w_a;
+  torch::Tensor w_o;
+  torch::Tensor conv_w;  // [C, 4]
+  torch::Tensor a_log;
+  torch::Tensor dt_bias;
+  torch::Tensor norm_w;
+};
+
+RawWeights make_weights(int64_t hidden_size,
+                        int64_t hk,
+                        int64_t hv,
+                        const torch::Device& device,
+                        int64_t seed) {
+  torch::manual_seed(seed);
+  const int64_t conv_ch = (2 * hk + hv) * kHeadDim;
+  const int64_t val_size = hv * kHeadDim;
+  const auto rand_bf16 = [&](torch::IntArrayRef shape, double scale) {
+    return (torch::randn(shape, torch::kFloat32) * scale)
+        .to(torch::kBFloat16)
+        .to(device)
+        .contiguous();
+  };
+  RawWeights w;
+  w.in_norm_w = rand_bf16({hidden_size}, 0.1);
+  const double in_scale = 1.0 / std::sqrt(static_cast<double>(hidden_size));
+  const double out_scale = 1.0 / std::sqrt(static_cast<double>(val_size));
+  w.w_qkv = rand_bf16({conv_ch, hidden_size}, in_scale);
+  w.w_z = rand_bf16({val_size, hidden_size}, in_scale);
+  w.w_b = rand_bf16({hv, hidden_size}, in_scale);
+  w.w_a = rand_bf16({hv, hidden_size}, in_scale);
+  w.w_o = rand_bf16({hidden_size, val_size}, out_scale);
+  w.conv_w = rand_bf16({conv_ch, 4}, 0.25);
+  w.a_log = rand_bf16({hv}, 0.5);
+  w.dt_bias = rand_bf16({hv}, 0.5);
+  w.norm_w = (torch::ones({kHeadDim}, torch::kFloat32) +
+              torch::randn({kHeadDim}, torch::kFloat32) * 0.1)
+                 .to(torch::kBFloat16)
+                 .to(device)
+                 .contiguous();
+  return w;
 }
 
-inline double sigmoid_f64(double x) {
-  if (x >= 0.0) {
-    const double z = std::exp(-x);
-    return 1.0 / (1.0 + z);
-  }
-  const double z = std::exp(x);
-  return z / (1.0 + z);
+GdnCommWeights pack_from_raw(const RawWeights& w,
+                             int64_t hk,
+                             int64_t hv,
+                             GdnGateType gate_type) {
+  return pack_gdn_comm_weights(w.w_qkv,
+                               w.w_z,
+                               w.w_b,
+                               w.w_a,
+                               w.w_o,
+                               w.conv_w,
+                               w.a_log,
+                               w.dt_bias,
+                               w.norm_w,
+                               hk,
+                               hv,
+                               gate_type);
 }
 
-// Single-token FP64 reference step updating ssm_state [V, K] in place.
-void gdn_step_ref_f64(const double* q_raw,
-                      const double* k_raw,
-                      const double* v_raw,
-                      double a_val,
-                      double b_val,
-                      double a_log_val,
-                      double dt_bias_val,
-                      double scale,
-                      bool normalize,
-                      double* state_vk,
-                      double* out_v) {
-  double q[kHeadDim];
-  double k[kHeadDim];
-  if (normalize) {
-    double q_sq = 0.0;
-    double k_sq = 0.0;
-    for (int64_t d = 0; d < kHeadDim; ++d) {
-      q_sq += q_raw[d] * q_raw[d];
-      k_sq += k_raw[d] * k_raw[d];
+// Pure CPU FP32 reference for Stages 0 -> 6 (or 1 -> 6 when !use_input_norm).
+// Matches exact padding semantics: slot <= 0 leaves conv_cache & ssm_cache
+// untouched and produces 0.0 in out while preserving residual_out.
+std::tuple<torch::Tensor, std::optional<torch::Tensor>> run_gdn_comm_ref_cpu(
+    const torch::Tensor& x_in,
+    const std::optional<torch::Tensor>& residual_in,
+    bool use_input_norm,
+    double eps,
+    const RawWeights& w,
+    int64_t hk,
+    int64_t hv,
+    GdnGateType gate_type,
+    torch::Tensor& conv_cache_cpu,
+    torch::Tensor& ssm_cache_cpu,
+    const torch::Tensor& conv_indices_cpu,
+    const torch::Tensor& slots_cpu,
+    const torch::Tensor& starts_cpu,
+    const torch::Tensor& accepted_cpu,
+    const torch::Tensor& initial_cpu,
+    GdnPhase phase) {
+  const int64_t num_tokens = x_in.size(0);
+  const int64_t hidden_size = x_in.size(1);
+  const int64_t conv_ch = (2 * hk + hv) * kHeadDim;
+  const int64_t val_size = hv * kHeadDim;
+  const int64_t group_size = hv / hk;
+  const int64_t batch_size = conv_indices_cpu.numel();
+  const bool is_verify = (phase == GdnPhase::VERIFY);
+
+  torch::Tensor x_f32 = x_in.to(torch::kCPU).to(torch::kFloat32);
+  torch::Tensor act_f32;
+  std::optional<torch::Tensor> res_out_opt = std::nullopt;
+  if (use_input_norm) {
+    torch::Tensor res_f32;
+    if (residual_in.has_value() && residual_in->defined()) {
+      res_f32 = x_f32 + residual_in->to(torch::kCPU).to(torch::kFloat32);
+    } else {
+      res_f32 = x_f32.clone();
     }
-    const double q_inv = 1.0 / std::sqrt(q_sq + kL2Eps);
-    const double k_inv = 1.0 / std::sqrt(k_sq + kL2Eps);
-    for (int64_t d = 0; d < kHeadDim; ++d) {
-      q[d] = q_raw[d] * q_inv * scale;
-      k[d] = k_raw[d] * k_inv;
-    }
+    res_f32 = res_f32.to(torch::kBFloat16).to(torch::kFloat32);
+    res_out_opt = res_f32.to(torch::kBFloat16);
+    torch::Tensor gamma = w.in_norm_w.to(torch::kCPU).to(torch::kFloat32);
+    torch::Tensor inv_rms =
+        torch::rsqrt(res_f32.square().mean(/*dim=*/-1, /*keepdim=*/true) + eps);
+    act_f32 = (res_f32 * inv_rms * (1.0f + gamma))
+                  .to(torch::kBFloat16)
+                  .to(torch::kFloat32);
   } else {
-    for (int64_t d = 0; d < kHeadDim; ++d) {
-      q[d] = q_raw[d] * scale;
-      k[d] = k_raw[d];
-    }
+    act_f32 = x_f32;
   }
 
-  const double g = -std::exp(a_log_val) * softplus_f64(a_val + dt_bias_val);
-  const double decay = std::exp(g);
-  const double beta = sigmoid_f64(b_val);
+  torch::Tensor qkv_all =
+      torch::linear(act_f32, w.w_qkv.to(torch::kCPU).to(torch::kFloat32));
+  torch::Tensor z_all =
+      torch::linear(act_f32, w.w_z.to(torch::kCPU).to(torch::kFloat32))
+          .view({num_tokens, hv, kHeadDim});
+  torch::Tensor b_all =
+      torch::linear(act_f32, w.w_b.to(torch::kCPU).to(torch::kFloat32));
+  torch::Tensor a_all =
+      torch::linear(act_f32, w.w_a.to(torch::kCPU).to(torch::kFloat32));
 
-  for (int64_t v = 0; v < kHeadDim; ++v) {
-    double* row = state_vk + v * kHeadDim;
-    double kv_mem = 0.0;
-    for (int64_t j = 0; j < kHeadDim; ++j) {
-      row[j] *= decay;
-      kv_mem += row[j] * k[j];
-    }
-    const double delta = (v_raw[v] - kv_mem) * beta;
-    double acc = 0.0;
-    for (int64_t j = 0; j < kHeadDim; ++j) {
-      row[j] += delta * k[j];
-      acc += row[j] * q[j];
-    }
-    out_v[v] = acc;
-  }
-}
+  torch::Tensor conv_w_f32 =
+      w.conv_w.to(torch::kCPU).to(torch::kFloat32).view({conv_ch, 1, 4});
+  torch::Tensor a_log_f32 = w.a_log.to(torch::kCPU).to(torch::kFloat32);
+  torch::Tensor dt_bias_f32 = w.dt_bias.to(torch::kCPU).to(torch::kFloat32);
+  torch::Tensor norm_w_f32 = w.norm_w.to(torch::kCPU).to(torch::kFloat32);
 
-std::tuple<torch::Tensor, torch::Tensor> prefill_reference(
-    const torch::Tensor& packed_bf16,
-    const torch::Tensor& a_bf16,
-    const torch::Tensor& b_bf16,
-    const torch::Tensor& a_log_bf16,
-    const torch::Tensor& dt_bias_bf16,
-    const torch::Tensor& cache_f32,
-    const std::vector<int32_t>& slots,
-    const std::vector<bool>& has_initial,
-    const std::vector<int32_t>& cu_seqlens,
-    int64_t key_heads,
-    int64_t value_heads) {
-  auto packed = packed_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto a = a_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto b = b_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto a_log = a_log_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto dt_bias = dt_bias_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto cache = cache_f32.cpu().to(torch::kFloat64).clone().contiguous();
+  torch::Tensor starts_i64 = starts_cpu.to(torch::kCPU).to(torch::kInt64);
+  torch::Tensor cidx_i64 = conv_indices_cpu.to(torch::kCPU).to(torch::kInt64);
+  torch::Tensor slots_2d =
+      (slots_cpu.dim() == 1 ? slots_cpu.unsqueeze(/*dim=*/1) : slots_cpu)
+          .to(torch::kCPU)
+          .to(torch::kInt64);
+  torch::Tensor acc_i64 = accepted_cpu.to(torch::kCPU).to(torch::kInt64);
+  torch::Tensor init_b = initial_cpu.to(torch::kCPU).to(torch::kBool);
 
-  const int64_t tokens = packed.size(0);
-  const int64_t qkv_stride = packed.size(1);
-  const int64_t heads_per_q = value_heads / key_heads;
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
+  torch::Tensor y_all =
+      torch::zeros({num_tokens, hv, kHeadDim}, torch::kFloat32);
+  const float q_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
 
-  auto out = torch::zeros({1, tokens, value_heads, kHeadDim}, torch::kFloat64);
-  const double* p_ptr = packed.data_ptr<double>();
-  const double* a_ptr = a.data_ptr<double>();
-  const double* b_ptr = b.data_ptr<double>();
-  const double* alog_ptr = a_log.data_ptr<double>();
-  const double* bias_ptr = dt_bias.data_ptr<double>();
-  double* c_ptr = cache.data_ptr<double>();
-  double* o_ptr = out.data_ptr<double>();
-
-  const int64_t num_seqs = static_cast<int64_t>(slots.size());
-  for (int64_t s = 0; s < num_seqs; ++s) {
-    const int32_t slot = slots[s];
-    const int32_t begin = cu_seqlens[s];
-    const int32_t end = cu_seqlens[s + 1];
-    if (slot <= 0) {
+  for (int64_t r = 0; r < batch_size; ++r) {
+    const int64_t bos = starts_i64[r].item<int64_t>();
+    const int64_t eos = starts_i64[r + 1].item<int64_t>();
+    const int64_t qlen = eos - bos;
+    if (qlen <= 0) {
       continue;
     }
-    for (int64_t vh = 0; vh < value_heads; ++vh) {
-      const int64_t qh = vh / heads_per_q;
-      double* st = c_ptr + (static_cast<int64_t>(slot) * value_heads + vh) *
-                               kHeadDim * kHeadDim;
-      if (!has_initial[s]) {
-        std::fill(st, st + kHeadDim * kHeadDim, 0.0);
-      }
-      for (int32_t t = begin; t < end; ++t) {
-        const double* tok = p_ptr + static_cast<int64_t>(t) * qkv_stride;
-        const double* q = tok + qh * kHeadDim;
-        const double* k = tok + (key_heads + qh) * kHeadDim;
-        const double* v = tok + (2 * key_heads + vh) * kHeadDim;
-        double* dst =
-            o_ptr + (static_cast<int64_t>(t) * value_heads + vh) * kHeadDim;
-        gdn_step_ref_f64(q,
-                         k,
-                         v,
-                         a_ptr[static_cast<int64_t>(t) * value_heads + vh],
-                         b_ptr[static_cast<int64_t>(t) * value_heads + vh],
-                         alog_ptr[vh],
-                         bias_ptr[vh],
-                         scale,
-                         /*normalize=*/true,
-                         st,
-                         dst);
-      }
-    }
-  }
-  return {out.to(torch::kFloat32), cache.to(torch::kFloat32)};
-}
-
-std::tuple<torch::Tensor, torch::Tensor> decode_reference(
-    const torch::Tensor& packed_bf16,
-    const torch::Tensor& a_bf16,
-    const torch::Tensor& b_bf16,
-    const torch::Tensor& a_log_bf16,
-    const torch::Tensor& dt_bias_bf16,
-    const torch::Tensor& cache_f32,
-    const std::vector<int32_t>& slots,
-    int64_t key_heads,
-    int64_t value_heads,
-    double scale) {
-  auto packed = packed_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto a = a_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto b = b_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto a_log = a_log_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto dt_bias = dt_bias_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto cache = cache_f32.cpu().to(torch::kFloat64).clone().contiguous();
-
-  const int64_t batch = static_cast<int64_t>(slots.size());
-  const int64_t qkv_stride = packed.size(1);
-  const int64_t heads_per_q = value_heads / key_heads;
-  auto out = torch::zeros({batch, 1, value_heads, kHeadDim}, torch::kFloat64);
-
-  const double* p_ptr = packed.data_ptr<double>();
-  const double* a_ptr = a.data_ptr<double>();
-  const double* b_ptr = b.data_ptr<double>();
-  const double* alog_ptr = a_log.data_ptr<double>();
-  const double* bias_ptr = dt_bias.data_ptr<double>();
-  double* c_ptr = cache.data_ptr<double>();
-  double* o_ptr = out.data_ptr<double>();
-
-  for (int64_t i = 0; i < batch; ++i) {
-    const int32_t slot = slots[i];
-    if (slot <= 0) {
+    const int64_t cidx = cidx_i64[r].item<int64_t>();
+    const int64_t acc = acc_i64[r].item<int64_t>() - 1;
+    const int64_t slot0 = slots_2d[r][0].item<int64_t>();
+    const int64_t lslot =
+        (acc <= 0 || slot0 <= 0) ? slot0 : slots_2d[r][acc].item<int64_t>();
+    if (cidx <= 0 || slot0 <= 0 || lslot <= 0) {
       continue;
     }
-    const double* tok = p_ptr + i * qkv_stride;
-    for (int64_t vh = 0; vh < value_heads; ++vh) {
-      const int64_t qh = vh / heads_per_q;
-      double* st = c_ptr + (static_cast<int64_t>(slot) * value_heads + vh) *
-                               kHeadDim * kHeadDim;
-      double* dst = o_ptr + (i * value_heads + vh) * kHeadDim;
-      gdn_step_ref_f64(tok + qh * kHeadDim,
-                       tok + (key_heads + qh) * kHeadDim,
-                       tok + (2 * key_heads + vh) * kHeadDim,
-                       a_ptr[i * value_heads + vh],
-                       b_ptr[i * value_heads + vh],
-                       alog_ptr[vh],
-                       bias_ptr[vh],
-                       scale,
-                       /*normalize=*/true,
-                       st,
-                       dst);
-    }
-  }
-  return {out.to(torch::kFloat32), cache.to(torch::kFloat32)};
-}
+    const bool has_init = init_b[r].item<bool>();
 
-std::tuple<torch::Tensor, torch::Tensor> spec_verify_reference(
-    const torch::Tensor& packed_bf16,
-    const torch::Tensor& a_bf16,
-    const torch::Tensor& b_bf16,
-    const torch::Tensor& a_log_bf16,
-    const torch::Tensor& dt_bias_bf16,
-    const torch::Tensor& cache_f32,
-    const std::vector<std::vector<int32_t>>& slot_table,
-    const std::vector<int32_t>& num_accepted,
-    int64_t key_heads,
-    int64_t value_heads,
-    double scale) {
-  auto packed = packed_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto a = a_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto b = b_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto a_log = a_log_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto dt_bias = dt_bias_bf16.cpu().to(torch::kFloat64).contiguous();
-  auto cache = cache_f32.cpu().to(torch::kFloat64).clone().contiguous();
+    torch::Tensor conv_row = conv_cache_cpu[cidx].to(torch::kFloat32);
+    torch::Tensor history =
+        has_init ? conv_row.narrow(/*dim=*/0, /*start=*/acc, /*length=*/3)
+                 : torch::zeros({3, conv_ch}, torch::kFloat32);
+    torch::Tensor qkv_req = qkv_all.narrow(/*dim=*/0, bos, qlen);
+    torch::Tensor window = torch::cat({history, qkv_req}, /*dim=*/0);
 
-  const int64_t batch = static_cast<int64_t>(slot_table.size());
-  const int64_t width = static_cast<int64_t>(slot_table[0].size());
-  const int64_t qkv_stride = packed.size(1);
-  const int64_t heads_per_q = value_heads / key_heads;
-  auto out =
-      torch::zeros({batch * width, value_heads, kHeadDim}, torch::kFloat64);
+    // Update conv_cache in-place
+    torch::Tensor new_conv =
+        is_verify ? window.narrow(/*dim=*/0, /*start=*/1, /*length=*/2 + qlen)
+                  : window.narrow(/*dim=*/0, /*start=*/qlen, /*length=*/3);
+    conv_cache_cpu[cidx]
+        .narrow(/*dim=*/0, /*start=*/0, /*length=*/new_conv.size(0))
+        .copy_(new_conv.to(torch::kBFloat16));
 
-  const double* p_ptr = packed.data_ptr<double>();
-  const double* a_ptr = a.data_ptr<double>();
-  const double* b_ptr = b.data_ptr<double>();
-  const double* alog_ptr = a_log.data_ptr<double>();
-  const double* bias_ptr = dt_bias.data_ptr<double>();
-  double* c_ptr = cache.data_ptr<double>();
-  double* o_ptr = out.data_ptr<double>();
+    // Causal Conv1D + SiLU
+    torch::Tensor conv_in = window.transpose(0, 1).unsqueeze(0);  // [1, C, 3+q]
+    torch::Tensor conv_out =
+        torch::nn::functional::silu(torch::conv1d(conv_in,
+                                                  conv_w_f32,
+                                                  /*bias=*/std::nullopt,
+                                                  torch::IntArrayRef{1},
+                                                  torch::IntArrayRef{0},
+                                                  torch::IntArrayRef{1},
+                                                  /*groups=*/conv_ch))
+            .squeeze(0)
+            .transpose(0, 1);  // [q, C]
 
-  std::vector<double> work(kHeadDim * kHeadDim);
-  for (int64_t s = 0; s < batch; ++s) {
-    const int32_t init_idx = num_accepted[s] - 1;
-    const int32_t src_slot = slot_table[s][init_idx];
-    if (src_slot <= 0) {
-      continue;
-    }
-    for (int64_t vh = 0; vh < value_heads; ++vh) {
-      const int64_t qh = vh / heads_per_q;
-      const double* init_st =
-          c_ptr + (static_cast<int64_t>(src_slot) * value_heads + vh) *
-                      kHeadDim * kHeadDim;
-      std::copy(init_st, init_st + kHeadDim * kHeadDim, work.begin());
+    torch::Tensor q_seq = conv_out.narrow(1, 0, hk * kHeadDim)
+                              .reshape({qlen, hk, kHeadDim})
+                              .repeat_interleave(group_size, /*dim=*/1);
+    torch::Tensor k_seq = conv_out.narrow(1, hk * kHeadDim, hk * kHeadDim)
+                              .reshape({qlen, hk, kHeadDim})
+                              .repeat_interleave(group_size, /*dim=*/1);
+    torch::Tensor v_seq = conv_out.narrow(1, 2 * hk * kHeadDim, hv * kHeadDim)
+                              .reshape({qlen, hv, kHeadDim});
 
-      for (int64_t w = 0; w < width; ++w) {
-        const int64_t t = s * width + w;
-        const double* tok = p_ptr + t * qkv_stride;
-        double* dst = o_ptr + (t * value_heads + vh) * kHeadDim;
-        gdn_step_ref_f64(tok + qh * kHeadDim,
-                         tok + (key_heads + qh) * kHeadDim,
-                         tok + (2 * key_heads + vh) * kHeadDim,
-                         a_ptr[t * value_heads + vh],
-                         b_ptr[t * value_heads + vh],
-                         alog_ptr[vh],
-                         bias_ptr[vh],
-                         scale,
-                         /*normalize=*/true,
-                         work.data(),
-                         dst);
-        const int32_t dst_slot = slot_table[s][w];
-        if (dst_slot > 0) {
-          double* dst_st =
-              c_ptr + (static_cast<int64_t>(dst_slot) * value_heads + vh) *
-                          kHeadDim * kHeadDim;
-          std::copy(work.begin(), work.end(), dst_st);
+    q_seq = q_seq *
+            torch::rsqrt(q_seq.square().sum(/*dim=*/-1, /*keepdim=*/true) +
+                         kDefaultEps) *
+            q_scale;
+    k_seq =
+        k_seq * torch::rsqrt(k_seq.square().sum(/*dim=*/-1, /*keepdim=*/true) +
+                             kDefaultEps);
+
+    torch::Tensor b_req = b_all.narrow(0, bos, qlen).sigmoid();
+    torch::Tensor a_req = a_all.narrow(0, bos, qlen);
+    torch::Tensor g_req = -a_log_f32.exp().unsqueeze(0) *
+                          torch::softplus(a_req + dt_bias_f32.unsqueeze(0));
+
+    torch::Tensor state =
+        has_init ? ssm_cache_cpu[lslot].clone()
+                 : torch::zeros({hv, kHeadDim, kHeadDim}, torch::kFloat32);
+
+    for (int64_t t = 0; t < qlen; ++t) {
+      torch::Tensor decay = g_req[t].exp().view({hv, 1, 1});
+      state = state * decay;
+      torch::Tensor k_t = k_seq[t].unsqueeze(1);           // [hv, 1, K]
+      torch::Tensor pred = (state * k_t).sum(/*dim=*/-1);  // [hv, V]
+      torch::Tensor delta = (v_seq[t] - pred) * b_req[t].unsqueeze(-1);
+      state = state + delta.unsqueeze(-1) * k_t;
+      torch::Tensor q_t = q_seq[t].unsqueeze(1);            // [hv, 1, K]
+      torch::Tensor out_t = (state * q_t).sum(/*dim=*/-1);  // [hv, V]
+
+      // Per-head RMSNorm + output gate
+      torch::Tensor rms_inv = torch::rsqrt(
+          out_t.square().mean(/*dim=*/-1, /*keepdim=*/true) + kDefaultEps);
+      torch::Tensor z_t = z_all[bos + t];
+      torch::Tensor gate = (gate_type == GdnGateType::SILU)
+                               ? torch::nn::functional::silu(z_t)
+                               : z_t.sigmoid();
+      y_all[bos + t] = (out_t * rms_inv * norm_w_f32.unsqueeze(0) * gate);
+
+      if (is_verify) {
+        const int64_t wslot_t = slots_2d[r][t].item<int64_t>();
+        if (wslot_t > 0) {
+          ssm_cache_cpu[wslot_t].copy_(state);
         }
       }
     }
-  }
-  return {out.to(torch::kFloat32), cache.to(torch::kFloat32)};
-}
-
-torch::Tensor make_chunk_indices(const std::vector<int32_t>& seqlens,
-                                 const torch::Device& device) {
-  std::vector<int32_t> flat;
-  for (int32_t s = 0; s < static_cast<int32_t>(seqlens.size()); ++s) {
-    const int32_t chunks = (seqlens[s] + 63) / 64;
-    for (int32_t c = 0; c < chunks; ++c) {
-      flat.push_back(s);
-      flat.push_back(c);
+    if (!is_verify) {
+      ssm_cache_cpu[slot0].copy_(state);
     }
   }
-  const int64_t total_chunks = static_cast<int64_t>(flat.size()) / 2;
-  return torch::tensor(flat, torch::kInt32).view({total_chunks, 2}).to(device);
+
+  torch::Tensor out_f32 =
+      torch::linear(y_all.view({num_tokens, val_size}),
+                    w.w_o.to(torch::kCPU).to(torch::kFloat32));
+  return {out_f32.to(torch::kBFloat16), res_out_opt};
 }
 
-TEST(BangcGdnTest, PrefillMultiRatioVarlenAndDispatchPaths) {
-  const torch::Device device(torch::kPrivateUse1, 0);
-  torch::manual_seed(101);
+double relative_l2_error(const torch::Tensor& actual,
+                         const torch::Tensor& expected) {
+  torch::Tensor a = actual.to(torch::kCPU).to(torch::kFloat32);
+  torch::Tensor e = expected.to(torch::kCPU).to(torch::kFloat32);
+  const double denom = torch::norm(e, 2.0).item<double>();
+  const double diff = torch::norm(a - e, 2.0).item<double>();
+  return denom > 1.0e-6 ? (diff / denom) : diff;
+}
 
-  struct PrefillCase {
-    int64_t key_heads;
-    int64_t value_heads;
-    std::vector<int32_t> seqlens;
-    std::vector<bool> has_initial;
-  };
-
-  // Covers 1:1 (Qwen3.5-0.8B/2B), 2:1 (35B-A3B), 3:1 (27B/Qwen3.8-27B),
-  // 4:1 (122B/397B), and 8:1 (Qwen3.8-2.4T), across short-context zero-ws,
-  // multi-chunk non-64-aligned varlen, 2-stage BV=32/64/128, fused_paired,
-  // and true-3:1 fused_triple paths.
-  const std::vector<PrefillCase> cases = {
-      {4, 4, {73, 19}, {true, false}},
-      {8, 16, {64, 100}, {false, true}},
-      {8, 16, {135, 65, 96, 128}, {true, false, true, false}},
-      {16, 32, {64, 128}, {true, false}},
-      {16, 48, {130, 70}, {true, false}},
-      {8, 32, {80, 140}, {false, true}},
-      {16, 64, {128, 64}, {true, true}},
-      {2, 16, {192, 50}, {true, false}},
-      {16, 128, {64}, {true}},
-  };
-
-  for (const auto& tc : cases) {
-    const int64_t num_seqs = static_cast<int64_t>(tc.seqlens.size());
-    std::vector<int32_t> cu_vec(num_seqs + 1, 0);
-    for (int64_t i = 0; i < num_seqs; ++i) {
-      cu_vec[i + 1] = cu_vec[i] + tc.seqlens[i];
+class BangcGdnTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (torch_mlu::device_count() == 0) {
+      GTEST_SKIP() << "MLU device is required";
     }
-    const int64_t total_tokens = cu_vec.back();
-    const int64_t qkv_dim = (2 * tc.key_heads + tc.value_heads) * kHeadDim;
+    device_ = torch::Device(torch::kPrivateUse1, 0);
+    if (!gdn_is_supported(device_)) {
+      GTEST_SKIP() << "BangC GDN requires mtp_592 Union8 support";
+    }
+  }
 
-    auto packed_cpu = (torch::randn({total_tokens, qkv_dim}) * 0.25f)
-                          .to(torch::kBFloat16)
-                          .contiguous();
-    auto a_cpu = (torch::randn({total_tokens, tc.value_heads}) * 0.5f)
-                     .to(torch::kBFloat16)
-                     .contiguous();
-    auto b_cpu = (torch::randn({total_tokens, tc.value_heads}) * 0.5f)
-                     .to(torch::kBFloat16)
-                     .contiguous();
-    auto a_log_cpu = (torch::randn({tc.value_heads}) * 0.3f - 1.0f)
-                         .to(torch::kBFloat16)
-                         .contiguous();
-    auto dt_bias_cpu = (torch::randn({tc.value_heads}) * 0.2f)
-                           .to(torch::kBFloat16)
-                           .contiguous();
+  void Sync() { torch_mlu::getCurrentMLUStream(0).synchronize(); }
 
-    const int64_t num_slots = num_seqs + 2;
-    auto cache_cpu =
-        (torch::randn({num_slots, tc.value_heads, kHeadDim, kHeadDim}) * 0.1f)
-            .to(torch::kFloat32)
+  void VerifyCase(int64_t hidden_size,
+                  int64_t hk,
+                  int64_t hv,
+                  GdnGateType gate_type,
+                  GdnPhase phase,
+                  const std::vector<int32_t>& seq_lens,
+                  const std::vector<int64_t>& conv_ids,
+                  const std::vector<std::vector<int64_t>>& ssm_slots,
+                  const std::vector<int32_t>& accepted_vec,
+                  const std::vector<uint8_t>& init_vec,
+                  bool use_input_norm,
+                  bool has_residual,
+                  int32_t fixed_query,
+                  int64_t seed,
+                  bool pass_starts_cpu = false) {
+    const int64_t batch_size = static_cast<int64_t>(seq_lens.size());
+    const int64_t conv_ch = (2 * hk + hv) * kHeadDim;
+    int64_t total_tokens = 0;
+    std::vector<int32_t> starts_vec;
+    starts_vec.reserve(seq_lens.size() + 1);
+    starts_vec.emplace_back(0);
+    for (int32_t len : seq_lens) {
+      total_tokens += len;
+      starts_vec.emplace_back(static_cast<int32_t>(total_tokens));
+    }
+
+    const int64_t slot_cols = static_cast<int64_t>(ssm_slots[0].size());
+    const int64_t conv_state_len =
+        (phase == GdnPhase::VERIFY) ? (slot_cols - 1 + 3) : 3;
+    const int64_t num_conv_slots = batch_size + 4;
+    const int64_t num_ssm_slots = num_conv_slots * slot_cols + 4;
+
+    RawWeights raw = make_weights(hidden_size, hk, hv, device_, seed);
+    GdnCommWeights packed = pack_from_raw(raw, hk, hv, gate_type);
+
+    torch::manual_seed(seed + 77);
+    const torch::TensorOptions bf16_mlu =
+        torch::TensorOptions().dtype(torch::kBFloat16).device(device_);
+    const torch::TensorOptions f32_mlu =
+        torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+
+    torch::Tensor x =
+        (torch::randn({total_tokens, hidden_size}, torch::kFloat32) * 0.25f)
+            .to(torch::kBFloat16)
+            .to(device_)
             .contiguous();
-    // Sentinel values on slot 0 to verify untouched slots remain bit-exact.
-    cache_cpu.select(0, 0).fill_(3.25f);
-
-    std::vector<int32_t> slots(num_seqs);
-    for (int64_t i = 0; i < num_seqs; ++i) {
-      slots[i] = static_cast<int32_t>(i + 1);
+    std::optional<torch::Tensor> residual = std::nullopt;
+    if (use_input_norm && has_residual) {
+      residual =
+          (torch::randn({total_tokens, hidden_size}, torch::kFloat32) * 0.25f)
+              .to(torch::kBFloat16)
+              .to(device_)
+              .contiguous();
+    }
+    std::optional<torch::Tensor> in_norm_w = std::nullopt;
+    if (use_input_norm) {
+      in_norm_w = raw.in_norm_w;
     }
 
-    auto [ref_out, ref_cache] = prefill_reference(packed_cpu,
-                                                  a_cpu,
-                                                  b_cpu,
-                                                  a_log_cpu,
-                                                  dt_bias_cpu,
-                                                  cache_cpu,
-                                                  slots,
-                                                  tc.has_initial,
-                                                  cu_vec,
-                                                  tc.key_heads,
-                                                  tc.value_heads);
+    torch::Tensor conv_init =
+        (torch::randn({num_conv_slots, conv_state_len, conv_ch},
+                      torch::kFloat32) *
+         0.2f)
+            .to(torch::kBFloat16);
+    torch::Tensor ssm_init =
+        (torch::randn({num_ssm_slots, hv, kHeadDim, kHeadDim},
+                      torch::kFloat32) *
+         0.05f);
 
-    auto cache_mlu = cache_cpu.to(device).contiguous();
-    std::vector<uint8_t> has_init_u8(tc.has_initial.begin(),
-                                     tc.has_initial.end());
-    auto has_init_mlu =
-        torch::tensor(has_init_u8, torch::kUInt8).to(torch::kBool).to(device);
-    auto slots_mlu = torch::tensor(slots, torch::kInt32).to(device);
-    auto cu_mlu = torch::tensor(cu_vec, torch::kInt32).to(device);
-    auto ci_mlu = make_chunk_indices(tc.seqlens, device);
+    torch::Tensor conv_mlu = conv_init.to(device_).contiguous();
+    torch::Tensor ssm_mlu = ssm_init.to(device_).contiguous();
+    torch::Tensor conv_ref = conv_init.clone();
+    torch::Tensor ssm_ref = ssm_init.clone();
 
-    auto out_mlu = gdn_prefill(packed_cpu.to(device),
-                               a_cpu.to(device),
-                               b_cpu.to(device),
-                               a_log_cpu.to(device),
-                               dt_bias_cpu.to(device),
-                               cache_mlu,
-                               slots_mlu,
-                               has_init_mlu,
-                               cu_mlu,
-                               ci_mlu,
-                               tc.key_heads);
-    torch_mlu::synchronize();
-
-    const double out_max_diff = (out_mlu.cpu().to(torch::kFloat32) - ref_out)
-                                    .abs()
-                                    .max()
-                                    .item<double>();
-    const double state_max_diff =
-        (cache_mlu.cpu() - ref_cache).abs().max().item<double>();
-    EXPECT_LT(out_max_diff, 1.5e-2)
-        << "Prefill out mismatch for H=" << tc.key_heads
-        << " HV=" << tc.value_heads;
-    EXPECT_LT(state_max_diff, 2.0e-2)
-        << "Prefill state mismatch for H=" << tc.key_heads
-        << " HV=" << tc.value_heads;
-    EXPECT_TRUE(
-        torch::equal(cache_mlu.cpu().select(0, 0), cache_cpu.select(0, 0)));
-  }
-}
-
-TEST(BangcGdnTest, DecodeMultiRatioDispatchAndPaddingProtection) {
-  const torch::Device device(torch::kPrivateUse1, 0);
-  torch::manual_seed(202);
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
-
-  struct DecodeCase {
-    int64_t key_heads;
-    int64_t value_heads;
-    int64_t batch;
-  };
-
-  // Exercises 1:1, 2:1, 3:1, 4:1, 8:1 across small-batch direct (<64 heads),
-  // odd-wave single128, and large-batch paired paths.
-  const std::vector<DecodeCase> cases = {
-      {4, 4, 3},
-      {8, 16, 2},
-      {8, 16, 5},
-      {16, 32, 4},
-      {16, 48, 3},
-      {8, 32, 3},
-      {16, 64, 2},
-      {2, 16, 5},
-      {16, 128, 2},
-  };
-
-  for (const auto& tc : cases) {
-    const int64_t batch = tc.batch + 1;  // Last row is a padded slot (-1).
-    const int64_t qkv_dim = (2 * tc.key_heads + tc.value_heads) * kHeadDim;
-    auto packed_cpu = (torch::randn({batch, qkv_dim}) * 0.25f)
-                          .to(torch::kBFloat16)
-                          .contiguous();
-    auto a_cpu = (torch::randn({batch, tc.value_heads}) * 0.5f)
-                     .to(torch::kBFloat16)
-                     .contiguous();
-    auto b_cpu = (torch::randn({batch, tc.value_heads}) * 0.5f)
-                     .to(torch::kBFloat16)
-                     .contiguous();
-    auto a_log_cpu = (torch::randn({tc.value_heads}) * 0.3f - 1.0f)
-                         .to(torch::kBFloat16)
-                         .contiguous();
-    auto dt_bias_cpu = (torch::randn({tc.value_heads}) * 0.2f)
-                           .to(torch::kBFloat16)
-                           .contiguous();
-
-    auto cache_cpu =
-        (torch::randn({tc.batch + 2, tc.value_heads, kHeadDim, kHeadDim}) *
-         0.1f)
-            .to(torch::kFloat32)
-            .contiguous();
-    cache_cpu.select(0, 0).fill_(5.5f);
-
-    std::vector<int32_t> slots(batch);
-    for (int64_t i = 0; i < tc.batch; ++i) {
-      slots[i] = static_cast<int32_t>(i + 1);
-    }
-    slots[tc.batch] = -1;
-
-    auto [ref_out, ref_cache] = decode_reference(packed_cpu,
-                                                 a_cpu,
-                                                 b_cpu,
-                                                 a_log_cpu,
-                                                 dt_bias_cpu,
-                                                 cache_cpu,
-                                                 slots,
-                                                 tc.key_heads,
-                                                 tc.value_heads,
-                                                 scale);
-
-    auto cache_mlu = cache_cpu.to(device).contiguous();
-    auto slots_mlu = torch::tensor(slots, torch::kInt32).to(device);
-    auto out_mlu = gdn_decode(packed_cpu.to(device),
-                              a_cpu.to(device),
-                              b_cpu.to(device),
-                              a_log_cpu.to(device),
-                              dt_bias_cpu.to(device),
-                              cache_mlu,
-                              slots_mlu,
-                              tc.key_heads,
-                              scale,
-                              /*normalize=*/true);
-    torch_mlu::synchronize();
-
-    auto out_cpu = out_mlu.cpu().to(torch::kFloat32);
-    const double out_max_diff = (out_cpu - ref_out).abs().max().item<double>();
-    const double state_max_diff =
-        (cache_mlu.cpu() - ref_cache).abs().max().item<double>();
-    EXPECT_LT(out_max_diff, 5.0e-3)
-        << "Decode out mismatch for H=" << tc.key_heads
-        << " HV=" << tc.value_heads << " B=" << tc.batch;
-    EXPECT_LT(state_max_diff, 5.0e-3)
-        << "Decode state mismatch for H=" << tc.key_heads
-        << " HV=" << tc.value_heads << " B=" << tc.batch;
-    EXPECT_TRUE(torch::equal(out_cpu.select(0, tc.batch),
-                             torch::zeros_like(out_cpu.select(0, tc.batch))));
-    EXPECT_TRUE(
-        torch::equal(cache_mlu.cpu().select(0, 0), cache_cpu.select(0, 0)));
-  }
-}
-
-TEST(BangcGdnTest, SpecVerifyMultiRatioWidthsPartialAcceptAndPadding) {
-  const torch::Device device(torch::kPrivateUse1, 0);
-  torch::manual_seed(303);
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
-
-  struct SpecCase {
-    int64_t key_heads;
-    int64_t value_heads;
-    int64_t batch;
-    int64_t width;
-  };
-
-  const std::vector<SpecCase> cases = {
-      {4, 4, 2, 2},
-      {8, 16, 3, 1},
-      {8, 16, 4, 3},
-      {16, 32, 3, 4},
-      {16, 48, 2, 4},
-      {8, 32, 3, 2},
-      {16, 64, 2, 4},
-      {4, 32, 2, 4},
-  };
-
-  for (const auto& tc : cases) {
-    const int64_t batch = tc.batch + 1;  // Last sequence is padded (-1).
-    const int64_t total_tokens = batch * tc.width;
-    const int64_t qkv_dim = (2 * tc.key_heads + tc.value_heads) * kHeadDim;
-
-    auto packed_cpu = (torch::randn({total_tokens, qkv_dim}) * 0.25f)
-                          .to(torch::kBFloat16)
-                          .contiguous();
-    auto a_cpu = (torch::randn({total_tokens, tc.value_heads}) * 0.5f)
-                     .to(torch::kBFloat16)
-                     .contiguous();
-    auto b_cpu = (torch::randn({total_tokens, tc.value_heads}) * 0.5f)
-                     .to(torch::kBFloat16)
-                     .contiguous();
-    auto a_log_cpu = (torch::randn({tc.value_heads}) * 0.3f - 1.0f)
-                         .to(torch::kBFloat16)
-                         .contiguous();
-    auto dt_bias_cpu = (torch::randn({tc.value_heads}) * 0.2f)
-                           .to(torch::kBFloat16)
-                           .contiguous();
-
-    const int64_t num_slots = tc.batch * tc.width + 2;
-    auto cache_cpu =
-        (torch::randn({num_slots, tc.value_heads, kHeadDim, kHeadDim}) * 0.1f)
-            .to(torch::kFloat32)
-            .contiguous();
-    cache_cpu.select(0, 0).fill_(7.25f);
-
-    std::vector<std::vector<int32_t>> slot_table(
-        batch, std::vector<int32_t>(tc.width, -1));
-    std::vector<int32_t> slot_flat;
-    std::vector<int32_t> accepted(batch, 1);
-    std::vector<int32_t> cu_vec(batch + 1, 0);
-    for (int64_t s = 0; s < batch; ++s) {
-      cu_vec[s + 1] = static_cast<int32_t>((s + 1) * tc.width);
-      if (s < tc.batch) {
-        accepted[s] = static_cast<int32_t>((s % tc.width) + 1);
-        for (int64_t w = 0; w < tc.width; ++w) {
-          slot_table[s][w] = static_cast<int32_t>(1 + s * tc.width + w);
-        }
-      }
-      for (int64_t w = 0; w < tc.width; ++w) {
-        slot_flat.push_back(slot_table[s][w]);
+    torch::Tensor starts_cpu =
+        torch::tensor(starts_vec, torch::TensorOptions().dtype(torch::kInt32));
+    torch::Tensor conv_ids_cpu =
+        torch::tensor(conv_ids, torch::TensorOptions().dtype(torch::kInt64));
+    std::vector<int64_t> flat_slots;
+    flat_slots.reserve(static_cast<size_t>(batch_size * slot_cols));
+    for (const auto& row : ssm_slots) {
+      for (int64_t s : row) {
+        flat_slots.emplace_back(s);
       }
     }
-
-    auto [ref_out, ref_cache] = spec_verify_reference(packed_cpu,
-                                                      a_cpu,
-                                                      b_cpu,
-                                                      a_log_cpu,
-                                                      dt_bias_cpu,
-                                                      cache_cpu,
-                                                      slot_table,
-                                                      accepted,
-                                                      tc.key_heads,
-                                                      tc.value_heads,
-                                                      scale);
-
-    auto cache_mlu = cache_cpu.to(device).contiguous();
-    auto slot_table_mlu = torch::tensor(slot_flat, torch::kInt32)
-                              .view({batch, tc.width})
-                              .to(device);
-    auto cu_mlu = torch::tensor(cu_vec, torch::kInt32).to(device);
-    auto acc_mlu = torch::tensor(accepted, torch::kInt32).to(device);
-
-    auto out_mlu = gdn_spec_verify(packed_cpu.to(device),
-                                   a_cpu.to(device),
-                                   b_cpu.to(device),
-                                   a_log_cpu.to(device),
-                                   dt_bias_cpu.to(device),
-                                   cache_mlu,
-                                   slot_table_mlu,
-                                   cu_mlu,
-                                   acc_mlu,
-                                   tc.key_heads,
-                                   scale,
-                                   /*normalize=*/true);
-    torch_mlu::synchronize();
-
-    auto out_cpu = out_mlu.cpu().to(torch::kFloat32);
-    const double out_max_diff = (out_cpu - ref_out).abs().max().item<double>();
-    const double state_max_diff =
-        (cache_mlu.cpu() - ref_cache).abs().max().item<double>();
-    EXPECT_LT(out_max_diff, 5.0e-3)
-        << "SpecVerify out mismatch for H=" << tc.key_heads
-        << " HV=" << tc.value_heads << " W=" << tc.width;
-    EXPECT_LT(state_max_diff, 5.0e-3)
-        << "SpecVerify state mismatch for H=" << tc.key_heads
-        << " HV=" << tc.value_heads << " W=" << tc.width;
-    EXPECT_TRUE(
-        torch::equal(cache_mlu.cpu().select(0, 0), cache_cpu.select(0, 0)));
-  }
-}
-
-TEST(BangcGdnTest, DecodeAndSpecVerifyMluGraphReplayBitExact) {
-  const torch::Device device(torch::kPrivateUse1, 0);
-  torch::manual_seed(404);
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
-
-  // 1) Decode MLU Graph capture & replay (3:1, H=16, HV=48, B=5).
-  {
-    const int64_t H = 16;
-    const int64_t HV = 48;
-    const int64_t B = 5;
-    const int64_t qkv_dim = (2 * H + HV) * kHeadDim;
-    auto packed =
-        (torch::randn({B, qkv_dim}) * 0.25f).to(torch::kBFloat16).to(device);
-    auto a = (torch::randn({B, HV}) * 0.5f).to(torch::kBFloat16).to(device);
-    auto b = (torch::randn({B, HV}) * 0.5f).to(torch::kBFloat16).to(device);
-    auto a_log =
-        (torch::randn({HV}) * 0.3f - 1.0f).to(torch::kBFloat16).to(device);
-    auto dt_bias = (torch::randn({HV}) * 0.2f).to(torch::kBFloat16).to(device);
-    auto cache_init = (torch::randn({B + 2, HV, kHeadDim, kHeadDim}) * 0.1f)
-                          .to(torch::kFloat32)
-                          .to(device);
-    auto slots = torch::arange(1, B + 1, torch::kInt32).to(device);
-
-    auto cache_eager = cache_init.clone();
-    auto out_eager = gdn_decode(
-        packed, a, b, a_log, dt_bias, cache_eager, slots, H, scale, true);
-    torch_mlu::synchronize();
-
-    auto cache_graph = cache_init.clone();
-    torch::Tensor out_graph;
-    {
-      torch_mlu::mlu::MLUStreamGuard stream(
-          torch_mlu::getStreamFromPool(false, 0));
-      // Warmup on capture stream before beginning capture.
-      gdn_decode(
-          packed, a, b, a_log, dt_bias, cache_graph, slots, H, scale, true);
-      torch_mlu::synchronize();
-
-      torch_mlu::MLUGraph graph;
-      cache_graph.copy_(cache_init);
-      graph.capture_begin();
-      out_graph = gdn_decode(
-          packed, a, b, a_log, dt_bias, cache_graph, slots, H, scale, true);
-      graph.capture_end();
-
-      cache_graph.copy_(cache_init);
-      graph.replay();
-      torch_mlu::synchronize();
+    torch::Tensor slots_cpu =
+        torch::tensor(flat_slots, torch::TensorOptions().dtype(torch::kInt64))
+            .view({batch_size, slot_cols});
+    torch::Tensor accepted_cpu = torch::tensor(
+        accepted_vec, torch::TensorOptions().dtype(torch::kInt32));
+    std::vector<bool> init_bool_vec;
+    init_bool_vec.reserve(init_vec.size());
+    for (uint8_t v : init_vec) {
+      init_bool_vec.emplace_back(v != 0);
     }
-    EXPECT_TRUE(torch::equal(out_graph.cpu(), out_eager.cpu()));
-    EXPECT_TRUE(torch::equal(cache_graph.cpu(), cache_eager.cpu()));
-  }
-
-  // 2) SpecVerify MLU Graph capture & replay (4:1, H=16, HV=64, B=3, W=4).
-  {
-    const int64_t H = 16;
-    const int64_t HV = 64;
-    const int64_t B = 3;
-    const int64_t W = 4;
-    const int64_t ntok = B * W;
-    const int64_t qkv_dim = (2 * H + HV) * kHeadDim;
-    auto packed =
-        (torch::randn({ntok, qkv_dim}) * 0.25f).to(torch::kBFloat16).to(device);
-    auto a = (torch::randn({ntok, HV}) * 0.5f).to(torch::kBFloat16).to(device);
-    auto b = (torch::randn({ntok, HV}) * 0.5f).to(torch::kBFloat16).to(device);
-    auto a_log =
-        (torch::randn({HV}) * 0.3f - 1.0f).to(torch::kBFloat16).to(device);
-    auto dt_bias = (torch::randn({HV}) * 0.2f).to(torch::kBFloat16).to(device);
-    auto cache_init = (torch::randn({ntok + 2, HV, kHeadDim, kHeadDim}) * 0.1f)
-                          .to(torch::kFloat32)
-                          .to(device);
-    auto slot_table =
-        torch::arange(1, ntok + 1, torch::kInt32).view({B, W}).to(device);
-    auto cu = torch::arange(0, (B + 1) * W, W, torch::kInt32).to(device);
-    auto acc = torch::tensor({1, 3, 4}, torch::kInt32).to(device);
-
-    auto cache_eager = cache_init.clone();
-    auto out_eager = gdn_spec_verify(packed,
-                                     a,
-                                     b,
-                                     a_log,
-                                     dt_bias,
-                                     cache_eager,
-                                     slot_table,
-                                     cu,
-                                     acc,
-                                     H,
-                                     scale,
-                                     true);
-    torch_mlu::synchronize();
-
-    auto cache_graph = cache_init.clone();
-    torch::Tensor out_graph;
-    {
-      torch_mlu::mlu::MLUStreamGuard stream(
-          torch_mlu::getStreamFromPool(false, 0));
-      gdn_spec_verify(packed,
-                      a,
-                      b,
-                      a_log,
-                      dt_bias,
-                      cache_graph,
-                      slot_table,
-                      cu,
-                      acc,
-                      H,
-                      scale,
-                      true);
-      torch_mlu::synchronize();
-
-      torch_mlu::MLUGraph graph;
-      cache_graph.copy_(cache_init);
-      graph.capture_begin();
-      out_graph = gdn_spec_verify(packed,
-                                  a,
-                                  b,
-                                  a_log,
-                                  dt_bias,
-                                  cache_graph,
-                                  slot_table,
-                                  cu,
-                                  acc,
-                                  H,
-                                  scale,
-                                  true);
-      graph.capture_end();
-
-      cache_graph.copy_(cache_init);
-      graph.replay();
-      torch_mlu::synchronize();
+    torch::Tensor initial_cpu =
+        torch::zeros({batch_size}, torch::TensorOptions().dtype(torch::kBool));
+    for (int64_t i = 0; i < batch_size; ++i) {
+      initial_cpu[i] = static_cast<bool>(init_bool_vec[static_cast<size_t>(i)]);
     }
-    EXPECT_TRUE(torch::equal(out_graph.cpu(), out_eager.cpu()));
-    EXPECT_TRUE(torch::equal(cache_graph.cpu(), cache_eager.cpu()));
-  }
-}
-TEST(BangcGdnTest, PrefillPrescaledHighHeadsAndOmittedChunkIndices) {
-  torch::manual_seed(20261130);
-  const torch::Device device(torch::kPrivateUse1, 0);
-  EXPECT_TRUE(gdn_is_supported(device));
-  EXPECT_FALSE(gdn_is_supported(torch::kCPU));
 
-  // Regression #1 & #2: H=64, HV=64, L=256 forces stage1_wu_prescaled +
-  // stage2_prescaled_128 with HV > 32 and multi-chunk prefetch.
-  // Verify both explicit chunk_indices (#1: no B-overwrites-A prefetch overlap)
-  // and omitted/empty chunk_indices (#2: cu_seqlens chunk derivation).
-  const std::vector<std::tuple<int64_t, int64_t, std::vector<int32_t>>> cases =
-      {
-          {64, 64, {256}},
-          {64, 64, {192, 130}},
+    auto [out_mlu, res_mlu] = gdn_comm_forward(
+        x,
+        residual,
+        in_norm_w,
+        kDefaultEps,
+        packed,
+        conv_mlu,
+        ssm_mlu,
+        conv_ids_cpu.to(device_),
+        slots_cpu.to(device_),
+        starts_cpu.to(device_),
+        accepted_cpu.to(device_),
+        initial_cpu.to(device_),
+        phase,
+        fixed_query,
+        pass_starts_cpu ? std::optional<torch::Tensor>(starts_cpu)
+                        : std::nullopt);
+    Sync();
+
+    auto [out_ref, res_ref] = run_gdn_comm_ref_cpu(x,
+                                                   residual,
+                                                   use_input_norm,
+                                                   kDefaultEps,
+                                                   raw,
+                                                   hk,
+                                                   hv,
+                                                   gate_type,
+                                                   conv_ref,
+                                                   ssm_ref,
+                                                   conv_ids_cpu,
+                                                   slots_cpu,
+                                                   starts_cpu,
+                                                   accepted_cpu,
+                                                   initial_cpu,
+                                                   phase);
+
+    EXPECT_EQ(out_mlu.sizes(), out_ref.sizes());
+    EXPECT_TRUE(torch::isfinite(out_mlu.to(torch::kCPU).to(torch::kFloat32))
+                    .all()
+                    .item<bool>());
+    EXPECT_LE(relative_l2_error(out_mlu, out_ref), 0.02)
+        << "Output mismatch for D=" << hidden_size << " Hk=" << hk
+        << " Hv=" << hv << " phase=" << static_cast<int32_t>(phase);
+
+    if (use_input_norm) {
+      ASSERT_TRUE(res_mlu.has_value());
+      ASSERT_TRUE(res_ref.has_value());
+      EXPECT_LE(relative_l2_error(*res_mlu, *res_ref), 0.01);
+    } else {
+      EXPECT_FALSE(res_mlu.has_value());
+    }
+
+    EXPECT_LE(relative_l2_error(conv_mlu, conv_ref), 0.02);
+    EXPECT_LE(relative_l2_error(ssm_mlu, ssm_ref), 0.02);
+  }
+
+  torch::Device device_ = torch::kCPU;
+};
+
+TEST_F(BangcGdnTest, DecodeFused0To6And1To6MultiRatioAndGates) {
+  // 2:1 production D=2048: B=1 (Mega-GDN h1), B=8 (Mega-GDN gh), B=40 (Fused
+  // Dec+OProj / Decode592), both kSilu & kSigmoid, with & without residual,
+  // and 1 -> 6 without input_norm.
+  for (int32_t batch : {1, 8, 40}) {
+    std::vector<int32_t> lens(static_cast<size_t>(batch), 1);
+    std::vector<int64_t> cids;
+    std::vector<std::vector<int64_t>> slots;
+    std::vector<int32_t> acc(static_cast<size_t>(batch), 1);
+    std::vector<uint8_t> init(static_cast<size_t>(batch), 1);
+    cids.reserve(static_cast<size_t>(batch));
+    slots.reserve(static_cast<size_t>(batch));
+    for (int32_t i = 0; i < batch; ++i) {
+      cids.emplace_back(i + 1);
+      slots.emplace_back(std::vector<int64_t>{i + 1});
+    }
+    VerifyCase(/*hidden_size=*/2048,
+               /*hk=*/16,
+               /*hv=*/32,
+               GdnGateType::SILU,
+               GdnPhase::DECODE,
+               lens,
+               cids,
+               slots,
+               acc,
+               init,
+               /*use_input_norm=*/true,
+               /*has_residual=*/(batch != 1),
+               /*fixed_query=*/1,
+               /*seed=*/100 + batch);
+  }
+
+  // 1 -> 6 path (no input_norm) + kSigmoid gate
+  VerifyCase(/*hidden_size=*/2048,
+             /*hk=*/16,
+             /*hv=*/32,
+             GdnGateType::SIGMOID,
+             GdnPhase::DECODE,
+             /*seq_lens=*/{1, 1, 1, 1},
+             /*conv_ids=*/{1, 2, 3, 4},
+             /*ssm_slots=*/{{1}, {2}, {3}, {4}},
+             /*accepted=*/{1, 1, 1, 1},
+             /*initial=*/{1, 0, 1, 1},
+             /*use_input_norm=*/false,
+             /*has_residual=*/false,
+             /*fixed_query=*/1,
+             /*seed=*/201);
+
+  // 3:1 (D=2560, Hk=16, Hv=48), 1:1 (D=2048, Hk=16, Hv=16), 4:1 (D=2048, Hk=8,
+  // Hv=32), and small D=512 (Hk=4, Hv=8)
+  const std::vector<std::tuple<int64_t, int64_t, int64_t, GdnGateType>>
+      configs = {
+          {2560, 16, 48, GdnGateType::SIGMOID},
+          {2048, 16, 16, GdnGateType::SILU},
+          {2048, 8, 32, GdnGateType::SIGMOID},
+          {512, 4, 8, GdnGateType::SILU},
+          {5120, 2, 4, GdnGateType::SILU},
       };
-  for (const auto& [H, HV, seq_lens] : cases) {
-    const int64_t n = static_cast<int64_t>(seq_lens.size());
-    std::vector<int32_t> cu_vec = {0};
-    for (int32_t l : seq_lens) {
-      cu_vec.push_back(cu_vec.back() + l);
-    }
-    const int64_t tokens = cu_vec.back();
-    const int64_t qkv_dim = (2 * H + HV) * kHeadDim;
+  int64_t seed = 300;
+  for (const auto& [hidden_size, hk, hv, gate] : configs) {
+    VerifyCase(hidden_size,
+               hk,
+               hv,
+               gate,
+               GdnPhase::DECODE,
+               /*seq_lens=*/{1, 1, 1, 1},
+               /*conv_ids=*/{1, 2, 3, 4},
+               /*ssm_slots=*/{{1}, {2}, {3}, {4}},
+               /*accepted=*/{1, 1, 1, 1},
+               /*initial=*/{1, 1, 0, 1},
+               /*use_input_norm=*/true,
+               /*has_residual=*/true,
+               /*fixed_query=*/1,
+               seed++);
+  }
+  // TP=8 D=5120 Hk=2 Hv=4 single-token Decode hits Mega raw-weight w_ba_rm
+  // path.
+  VerifyCase(/*hidden_size=*/5120,
+             /*hk=*/2,
+             /*hv=*/4,
+             GdnGateType::SILU,
+             GdnPhase::DECODE,
+             /*seq_lens=*/{1},
+             /*conv_ids=*/{1},
+             /*ssm_slots=*/{{1}},
+             /*accepted=*/{1},
+             /*initial=*/{1},
+             /*use_input_norm=*/true,
+             /*has_residual=*/true,
+             /*fixed_query=*/1,
+             seed++);
+}
 
-    auto packed_cpu =
-        (torch::randn({tokens, qkv_dim}) * 0.25f).to(torch::kBFloat16);
-    auto a_cpu = (torch::randn({tokens, HV}) * 0.5f).to(torch::kBFloat16);
-    auto b_cpu = (torch::randn({tokens, HV}) * 0.5f).to(torch::kBFloat16);
-    auto a_log_cpu = (torch::randn({HV}) * 0.3f - 1.0f).to(torch::kBFloat16);
-    auto dt_bias_cpu = (torch::randn({HV}) * 0.2f).to(torch::kBFloat16);
-    auto cache_init_cpu = (torch::randn({n + 2, HV, kHeadDim, kHeadDim}) * 0.1f)
-                              .to(torch::kFloat32);
-
-    std::vector<int32_t> slots_vec;
-    std::vector<bool> has_init_vec;
-    for (int64_t s = 0; s < n; ++s) {
-      slots_vec.push_back(static_cast<int32_t>(s + 1));
-      has_init_vec.push_back((s % 2) == 0);
-    }
-    auto [ref_out, ref_cache] = prefill_reference(packed_cpu,
-                                                  a_cpu,
-                                                  b_cpu,
-                                                  a_log_cpu,
-                                                  dt_bias_cpu,
-                                                  cache_init_cpu,
-                                                  slots_vec,
-                                                  has_init_vec,
-                                                  cu_vec,
-                                                  H,
-                                                  HV);
-
-    auto packed_mlu = packed_cpu.to(device);
-    auto a_mlu = a_cpu.to(device);
-    auto b_mlu = b_cpu.to(device);
-    auto a_log_mlu = a_log_cpu.to(device);
-    auto dt_bias_mlu = dt_bias_cpu.to(device);
-    auto slots_mlu = torch::tensor(slots_vec, torch::kInt32).to(device);
-    auto has_init_mlu = torch::empty({n}, torch::kBool);
-    for (int64_t s = 0; s < n; ++s) {
-      has_init_mlu[s] = static_cast<bool>(has_init_vec[s]);
-    }
-    has_init_mlu = has_init_mlu.to(device);
-    auto cu_mlu = torch::tensor(cu_vec, torch::kInt32).to(device);
-
-    // Build explicit chunk_indices [total_chunks, 2].
-    std::vector<int32_t> ci_flat;
-    for (int64_t s = 0; s < n; ++s) {
-      const int32_t nc = (seq_lens[s] + 63) / 64;
-      for (int32_t c = 0; c < nc; ++c) {
-        ci_flat.push_back(static_cast<int32_t>(s));
-        ci_flat.push_back(c);
+TEST_F(BangcGdnTest, SpecVerifyWidthsAndPartialAccepted) {
+  for (int32_t width : {1, 2, 3, 4}) {
+    const int32_t batch = (width == 4) ? 16 : 4;  // width=4,B=16 -> T=64 (T128)
+    std::vector<int32_t> lens(static_cast<size_t>(batch), width);
+    std::vector<int64_t> cids;
+    std::vector<std::vector<int64_t>> slots;
+    std::vector<int32_t> acc;
+    std::vector<uint8_t> init(static_cast<size_t>(batch), 1);
+    cids.reserve(static_cast<size_t>(batch));
+    slots.reserve(static_cast<size_t>(batch));
+    acc.reserve(static_cast<size_t>(batch));
+    for (int32_t r = 0; r < batch; ++r) {
+      cids.emplace_back(r + 1);
+      std::vector<int64_t> row;
+      row.reserve(static_cast<size_t>(width));
+      for (int32_t c = 0; c < width; ++c) {
+        row.emplace_back(static_cast<int64_t>(r + 1) * width + c);
       }
+      slots.emplace_back(std::move(row));
+      acc.emplace_back((r % width) + 1);
     }
-    auto ci_mlu = torch::tensor(ci_flat, torch::kInt32)
-                      .view({static_cast<int64_t>(ci_flat.size() / 2), 2})
-                      .to(device);
-
-    // 1) Explicit chunk_indices (#1)
-    auto cache_explicit = cache_init_cpu.to(device);
-    auto out_explicit = gdn_prefill(packed_mlu,
-                                    a_mlu,
-                                    b_mlu,
-                                    a_log_mlu,
-                                    dt_bias_mlu,
-                                    cache_explicit,
-                                    slots_mlu,
-                                    has_init_mlu,
-                                    cu_mlu,
-                                    ci_mlu,
-                                    H);
-    torch_mlu::synchronize();
-    const float explicit_out_err =
-        (out_explicit.cpu().to(torch::kFloat32) - ref_out)
-            .abs()
-            .max()
-            .item<float>();
-    const float explicit_st_err =
-        (cache_explicit.cpu() - ref_cache).abs().max().item<float>();
-    EXPECT_LT(explicit_out_err, 0.02f)
-        << "prescaled explicit chunk_indices out_err H=" << H << " HV=" << HV;
-    EXPECT_LT(explicit_st_err, 0.02f)
-        << "prescaled explicit chunk_indices state_err H=" << H << " HV=" << HV;
-
-    // 2) Omitted chunk_indices (#2)
-    auto cache_omitted = cache_init_cpu.to(device);
-    auto out_omitted = gdn_prefill(packed_mlu,
-                                   a_mlu,
-                                   b_mlu,
-                                   a_log_mlu,
-                                   dt_bias_mlu,
-                                   cache_omitted,
-                                   slots_mlu,
-                                   has_init_mlu,
-                                   cu_mlu,
-                                   torch::Tensor(),
-                                   H);
-    torch_mlu::synchronize();
-    const float omitted_out_err =
-        (out_omitted.cpu().to(torch::kFloat32) - ref_out)
-            .abs()
-            .max()
-            .item<float>();
-    const float omitted_st_err =
-        (cache_omitted.cpu() - ref_cache).abs().max().item<float>();
-    EXPECT_LT(omitted_out_err, 0.02f)
-        << "prescaled omitted chunk_indices out_err H=" << H << " HV=" << HV;
-    EXPECT_LT(omitted_st_err, 0.02f)
-        << "prescaled omitted chunk_indices state_err H=" << H << " HV=" << HV;
-    EXPECT_TRUE(torch::equal(out_omitted.cpu(), out_explicit.cpu()));
-    EXPECT_TRUE(torch::equal(cache_omitted.cpu(), cache_explicit.cpu()));
+    VerifyCase(/*hidden_size=*/2048,
+               /*hk=*/16,
+               /*hv=*/32,
+               (width % 2 == 0) ? GdnGateType::SILU : GdnGateType::SIGMOID,
+               GdnPhase::VERIFY,
+               lens,
+               cids,
+               slots,
+               acc,
+               init,
+               /*use_input_norm=*/true,
+               /*has_residual=*/true,
+               /*fixed_query=*/width,
+               /*seed=*/400 + width);
   }
+
+  // Non-uniform varlen verify (T=6 < B*width=9) must route via starts without
+  // uniform-width OOB reads.
+  VerifyCase(/*hidden_size=*/2048,
+             /*hk=*/16,
+             /*hv=*/32,
+             GdnGateType::SILU,
+             GdnPhase::VERIFY,
+             /*seq_lens=*/{2, 1, 3},
+             /*conv_ids=*/{1, 2, 3},
+             /*ssm_slots=*/{{3, 4, 5}, {6, 7, 8}, {9, 10, 11}},
+             /*accepted=*/{2, 1, 2},
+             /*initial=*/{1, 1, 0},
+             /*use_input_norm=*/true,
+             /*has_residual=*/true,
+             /*fixed_query=*/3,
+             /*seed=*/450);
+
+  // 1 -> 6 verify path on small D=512 (Hk=4, Hv=8)
+  VerifyCase(/*hidden_size=*/512,
+             /*hk=*/4,
+             /*hv=*/8,
+             GdnGateType::SILU,
+             GdnPhase::VERIFY,
+             /*seq_lens=*/{3, 3},
+             /*conv_ids=*/{1, 2},
+             /*ssm_slots=*/{{3, 4, 5}, {6, 7, 8}},
+             /*accepted=*/{1, 3},
+             /*initial=*/{1, 1},
+             /*use_input_norm=*/false,
+             /*has_residual=*/false,
+             /*fixed_query=*/3,
+             /*seed=*/499);
 }
 
-TEST(BangcGdnTest, PrefillHighHeadsPerQExceeds16) {
-  torch::manual_seed(20261131);
-  const torch::Device device(torch::kPrivateUse1, 0);
-
-  // Regression #3: heads_per_q > 16 must not overflow a_t[kBT*16]/b_t[kBT*16].
-  // Case 1 (H=1, HV=24, B=1, nhv=24) exercises stage1_wu (shared Q/K);
-  // Case 2 (H=1, HV=21, B=3, nhv=63, odd HV) exercises stage1_wu_prescaled.
-  struct HighRatioCase {
-    int64_t H;
-    int64_t HV;
-    std::vector<int32_t> seq_lens;
-  };
-  const std::vector<HighRatioCase> cases = {
-      {1, 24, {256}},
-      {1, 21, {256, 256, 256}},
-  };
-  for (const auto& c : cases) {
-    const int64_t H = c.H;
-    const int64_t HV = c.HV;
-    const auto& seq_lens = c.seq_lens;
-    const int64_t n = static_cast<int64_t>(seq_lens.size());
-    std::vector<int32_t> cu_vec = {0};
-    for (int32_t l : seq_lens) {
-      cu_vec.push_back(cu_vec.back() + l);
-    }
-    const int64_t tokens = cu_vec.back();
-    const int64_t qkv_dim = (2 * H + HV) * kHeadDim;
-
-    auto packed_cpu =
-        (torch::randn({tokens, qkv_dim}) * 0.25f).to(torch::kBFloat16);
-    auto a_cpu = (torch::randn({tokens, HV}) * 0.5f).to(torch::kBFloat16);
-    auto b_cpu = (torch::randn({tokens, HV}) * 0.5f).to(torch::kBFloat16);
-    auto a_log_cpu = (torch::randn({HV}) * 0.3f - 1.0f).to(torch::kBFloat16);
-    auto dt_bias_cpu = (torch::randn({HV}) * 0.2f).to(torch::kBFloat16);
-    auto cache_init_cpu = (torch::randn({n + 2, HV, kHeadDim, kHeadDim}) * 0.1f)
-                              .to(torch::kFloat32);
-
-    std::vector<int32_t> slots_vec;
-    std::vector<bool> has_init_vec;
-    for (int64_t s = 0; s < n; ++s) {
-      slots_vec.push_back(static_cast<int32_t>(s + 1));
-      has_init_vec.push_back(true);
-    }
-    auto [ref_out, ref_cache] = prefill_reference(packed_cpu,
-                                                  a_cpu,
-                                                  b_cpu,
-                                                  a_log_cpu,
-                                                  dt_bias_cpu,
-                                                  cache_init_cpu,
-                                                  slots_vec,
-                                                  has_init_vec,
-                                                  cu_vec,
-                                                  H,
-                                                  HV);
-
-    auto cache_mlu = cache_init_cpu.to(device);
-    auto slots_mlu = torch::tensor(slots_vec, torch::kInt32).to(device);
-    auto has_init_mlu = torch::ones({n}, torch::kBool).to(device);
-    auto cu_mlu = torch::tensor(cu_vec, torch::kInt32).to(device);
-    auto out_mlu = gdn_prefill(packed_cpu.to(device),
-                               a_cpu.to(device),
-                               b_cpu.to(device),
-                               a_log_cpu.to(device),
-                               dt_bias_cpu.to(device),
-                               cache_mlu,
-                               slots_mlu,
-                               has_init_mlu,
-                               cu_mlu,
-                               torch::Tensor(),
-                               H);
-    torch_mlu::synchronize();
-
-    const float out_err =
-        (out_mlu.cpu().to(torch::kFloat32) - ref_out).abs().max().item<float>();
-    const float st_err =
-        (cache_mlu.cpu() - ref_cache).abs().max().item<float>();
-    EXPECT_LT(out_err, 0.02f) << "heads_per_q=24 n=" << n;
-    EXPECT_LT(st_err, 0.02f) << "heads_per_q=24 n=" << n;
+TEST_F(BangcGdnTest, PrefillSingleMultiAndChunked) {
+  // Single-seq prefill with has_initial=false and has_initial=true (chunked)
+  for (uint8_t has_init : {uint8_t{0}, uint8_t{1}}) {
+    VerifyCase(/*hidden_size=*/2048,
+               /*hk=*/16,
+               /*hv=*/32,
+               GdnGateType::SILU,
+               GdnPhase::PREFILL,
+               /*seq_lens=*/{128},
+               /*conv_ids=*/{1},
+               /*ssm_slots=*/{{1}},
+               /*accepted=*/{1},
+               /*initial=*/{has_init},
+               /*use_input_norm=*/true,
+               /*has_residual=*/true,
+               /*fixed_query=*/0,
+               /*seed=*/500 + has_init);
   }
+
+  // Multi-seq variable-length prefill (T=196 -> T256 LN+InProj + MR161 + T128)
+  VerifyCase(/*hidden_size=*/2048,
+             /*hk=*/16,
+             /*hv=*/32,
+             GdnGateType::SIGMOID,
+             GdnPhase::PREFILL,
+             /*seq_lens=*/{65, 1, 130},
+             /*conv_ids=*/{1, 2, 3},
+             /*ssm_slots=*/{{1}, {2}, {3}},
+             /*accepted=*/{1, 1, 1},
+             /*initial=*/{0, 1, 0},
+             /*use_input_norm=*/true,
+             /*has_residual=*/false,
+             /*fixed_query=*/0,
+             /*seed=*/510);
+
+  // 3:1 D=2560 (Hk=16, Hv=48) prefill & 1 -> 6 path
+  VerifyCase(/*hidden_size=*/2560,
+             /*hk=*/16,
+             /*hv=*/48,
+             GdnGateType::SILU,
+             GdnPhase::PREFILL,
+             /*seq_lens=*/{96, 64},
+             /*conv_ids=*/{1, 2},
+             /*ssm_slots=*/{{1}, {2}},
+             /*accepted=*/{1, 1},
+             /*initial=*/{0, 1},
+             /*use_input_norm=*/false,
+             /*has_residual=*/false,
+             /*fixed_query=*/0,
+             /*seed=*/520);
 }
 
-TEST(BangcGdnTest, PrefillPaddingSlotsUntouchedAndZeroOutput) {
-  torch::manual_seed(20261132);
-  const torch::Device device(torch::kPrivateUse1, 0);
+TEST_F(BangcGdnTest, MixedDecodeAndPrefill) {
+  // Leading decode + trailing prefill (split decode + MR161)
+  VerifyCase(/*hidden_size=*/2048,
+             /*hk=*/16,
+             /*hv=*/32,
+             GdnGateType::SILU,
+             GdnPhase::MIXED,
+             /*seq_lens=*/{1, 1, 64, 32},
+             /*conv_ids=*/{1, 2, 3, 4},
+             /*ssm_slots=*/{{1}, {2}, {3}, {4}},
+             /*accepted=*/{1, 1, 1, 1},
+             /*initial=*/{1, 1, 0, 1},
+             /*use_input_norm=*/true,
+             /*has_residual=*/true,
+             /*fixed_query=*/0,
+             /*seed=*/600,
+             /*pass_starts_cpu=*/true);
 
-  // Regression #7: Exercise all 5 prefill kernel paths with both slot == 0
-  // (reserved padding row) and slot < 0 (negative padding slot).
-  struct PadCase {
-    const char* name;
-    int64_t H;
-    int64_t HV;
-    std::vector<int32_t> seq_lens;
-    std::vector<int32_t> slots;
-  };
-  const std::vector<PadCase> cases = {
-      {"fused_tile", 4, 8, {64, 32, 48}, {0, 1, -1}},
-      {"fused_paired", 8, 16, {192, 96, 64, 130}, {1, 0, -1, 2}},
-      {"fused_triple", 8, 24, {128, 192, 70}, {0, 1, -1}},
-      {"stage2_recurrence_o", 4, 8, {256, 192, 256}, {0, 1, -1}},
-      {"stage2_prescaled_128", 64, 64, {192, 130, 64}, {0, 1, -1}},
-  };
-
-  for (const auto& tc : cases) {
-    const int64_t n = static_cast<int64_t>(tc.seq_lens.size());
-    std::vector<int32_t> cu_vec = {0};
-    for (int32_t l : tc.seq_lens) {
-      cu_vec.push_back(cu_vec.back() + l);
-    }
-    const int64_t tokens = cu_vec.back();
-    const int64_t qkv_dim = (2 * tc.H + tc.HV) * kHeadDim;
-
-    auto packed_cpu =
-        (torch::randn({tokens, qkv_dim}) * 0.25f).to(torch::kBFloat16);
-    auto a_cpu = (torch::randn({tokens, tc.HV}) * 0.5f).to(torch::kBFloat16);
-    auto b_cpu = (torch::randn({tokens, tc.HV}) * 0.5f).to(torch::kBFloat16);
-    auto a_log_cpu = (torch::randn({tc.HV}) * 0.3f - 1.0f).to(torch::kBFloat16);
-    auto dt_bias_cpu = (torch::randn({tc.HV}) * 0.2f).to(torch::kBFloat16);
-    auto cache_init_cpu =
-        (torch::randn({n + 2, tc.HV, kHeadDim, kHeadDim}) * 0.1f)
-            .to(torch::kFloat32);
-    // Sentinel in reserved padding row cache[0] must never be modified.
-    cache_init_cpu[0].fill_(123.0f);
-
-    std::vector<bool> has_init_vec(static_cast<size_t>(n), true);
-    auto [ref_out, ref_cache] = prefill_reference(packed_cpu,
-                                                  a_cpu,
-                                                  b_cpu,
-                                                  a_log_cpu,
-                                                  dt_bias_cpu,
-                                                  cache_init_cpu,
-                                                  tc.slots,
-                                                  has_init_vec,
-                                                  cu_vec,
-                                                  tc.H,
-                                                  tc.HV);
-
-    auto cache_mlu = cache_init_cpu.to(device);
-    auto slots_mlu = torch::tensor(tc.slots, torch::kInt32).to(device);
-    auto has_init_mlu = torch::ones({n}, torch::kBool).to(device);
-    auto cu_mlu = torch::tensor(cu_vec, torch::kInt32).to(device);
-    auto out_mlu = gdn_prefill(packed_cpu.to(device),
-                               a_cpu.to(device),
-                               b_cpu.to(device),
-                               a_log_cpu.to(device),
-                               dt_bias_cpu.to(device),
-                               cache_mlu,
-                               slots_mlu,
-                               has_init_mlu,
-                               cu_mlu,
-                               torch::Tensor(),
-                               tc.H);
-    torch_mlu::synchronize();
-
-    auto out_cpu = out_mlu.cpu().to(torch::kFloat32);
-    auto cache_cpu = cache_mlu.cpu();
-
-    // Padding row 0 must remain bit-exact equal to sentinel 123.0f.
-    EXPECT_TRUE(torch::equal(cache_cpu[0], cache_init_cpu[0]))
-        << "cache[0] modified on path " << tc.name;
-
-    // Padding sequences must emit exact zeros.
-    for (int64_t s = 0; s < n; ++s) {
-      if (tc.slots[s] <= 0) {
-        auto pad_out = out_cpu.narrow(1, cu_vec[s], cu_vec[s + 1] - cu_vec[s]);
-        EXPECT_EQ(pad_out.abs().max().item<float>(), 0.0f)
-            << "non-zero padding output on path " << tc.name << " seq=" << s;
-      }
-    }
-
-    const float out_err = (out_cpu - ref_out).abs().max().item<float>();
-    const float st_err = (cache_cpu - ref_cache).abs().max().item<float>();
-    EXPECT_LT(out_err, 0.02f) << "out_err on path " << tc.name;
-    EXPECT_LT(st_err, 0.02f) << "state_err on path " << tc.name;
-  }
+  // Interleaved mixed layout (triggers zero-sync on-device mix cluster engine)
+  VerifyCase(/*hidden_size=*/2048,
+             /*hk=*/16,
+             /*hv=*/32,
+             GdnGateType::SIGMOID,
+             GdnPhase::MIXED,
+             /*seq_lens=*/{64, 1, 32},
+             /*conv_ids=*/{1, 2, 3},
+             /*ssm_slots=*/{{1}, {2}, {3}},
+             /*accepted=*/{1, 1, 1},
+             /*initial=*/{0, 1, 1},
+             /*use_input_norm=*/true,
+             /*has_residual=*/true,
+             /*fixed_query=*/0,
+             /*seed=*/610,
+             /*pass_starts_cpu=*/true);
 }
 
-TEST(BangcGdnTest, RejectsInvalidTensorShapes) {
-  const torch::Device device(torch::kPrivateUse1, 0);
-  const int64_t H = 8;
-  const int64_t HV = 16;
-  const int64_t n = 2;
-  const int64_t qkv_dim = (2 * H + HV) * kHeadDim;
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
+TEST_F(BangcGdnTest, PaddingSlotsAndEmptyRequestsPreserveState) {
+  const int64_t hidden_size = 2048;
+  const int64_t hk = 16;
+  const int64_t hv = 32;
+  const int64_t conv_ch = (2 * hk + hv) * kHeadDim;
+  RawWeights raw = make_weights(hidden_size, hk, hv, device_, /*seed=*/700);
+  GdnCommWeights packed = pack_from_raw(raw, hk, hv, GdnGateType::SILU);
 
-  auto bf16_opts =
-      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
-  auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
-  auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(device);
-  auto bool_opts = torch::TensorOptions().dtype(torch::kBool).device(device);
+  const torch::TensorOptions bf16_mlu =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device_);
+  const torch::TensorOptions f32_mlu =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+  const torch::TensorOptions i32_mlu =
+      torch::TensorOptions().dtype(torch::kInt32).device(device_);
+  const torch::TensorOptions b_mlu =
+      torch::TensorOptions().dtype(torch::kBool).device(device_);
 
-  auto packed = torch::zeros({n, qkv_dim}, bf16_opts);
-  auto a = torch::zeros({n, HV}, bf16_opts);
-  auto b = torch::zeros({n, HV}, bf16_opts);
-  auto a_log = torch::zeros({HV}, bf16_opts);
-  auto dt_bias = torch::zeros({HV}, bf16_opts);
-  auto slots = torch::tensor({1, 2}, i32_opts);
-  auto bad_cache = torch::zeros({4, HV / 2, kHeadDim, kHeadDim}, f32_opts);
-  auto good_cache = torch::zeros({4, HV, kHeadDim, kHeadDim}, f32_opts);
-  auto bad_a = torch::zeros({n, HV / 2}, bf16_opts);
-
-  auto expect_torch_error = [](auto&& fn, const char* substr) {
-    try {
-      fn();
-      FAIL() << "Expected c10::Error containing: " << substr;
-    } catch (const c10::Error& e) {
-      EXPECT_NE(std::string(e.what()).find(substr), std::string::npos)
-          << "Actual error: " << e.what();
-    }
-  };
-
-  // Regression #4: decode must reject wrong ssm_cache heads and wrong gate
-  // shapes.
-  expect_torch_error(
-      [&]() {
-        gdn_decode(
-            packed, a, b, a_log, dt_bias, bad_cache, slots, H, scale, true);
-      },
-      "ssm_cache value_heads mismatch");
-  expect_torch_error(
-      [&]() {
-        gdn_decode(packed,
-                   bad_a,
-                   b,
-                   a_log,
-                   dt_bias,
-                   good_cache,
-                   slots,
-                   H,
-                   scale,
-                   true);
-      },
-      "expects a shape");
-
-  // Regression #4: spec_verify must reject wrong ssm_cache heads and cu_seqlens
-  // len.
-  auto slot_table = torch::tensor({{1, 2}, {3, 4}}, i32_opts);
-  auto good_cu = torch::tensor({0, 1, 2}, i32_opts);
-  auto bad_cu = torch::tensor({0, 2}, i32_opts);
-  auto acc = torch::tensor({1, 1}, i32_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_spec_verify(packed,
-                        a,
-                        b,
-                        a_log,
-                        dt_bias,
-                        bad_cache,
-                        slot_table,
-                        good_cu,
-                        acc,
-                        H,
-                        scale,
-                        true);
-      },
-      "ssm_cache value_heads mismatch");
-  expect_torch_error(
-      [&]() {
-        gdn_spec_verify(packed,
-                        a,
-                        b,
-                        a_log,
-                        dt_bias,
-                        good_cache,
-                        slot_table,
-                        bad_cu,
-                        acc,
-                        H,
-                        scale,
-                        true);
-      },
-      "cu_seqlens length mismatch");
-
-  // Regression #4: spec_verify must reject width > 4, tokens > n*width, and
-  // n == 0 with tokens > 0.
-  auto wide_slot_table = torch::ones({n, 5}, i32_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_spec_verify(packed,
-                        a,
-                        b,
-                        a_log,
-                        dt_bias,
-                        good_cache,
-                        wide_slot_table,
-                        good_cu,
-                        acc,
-                        H,
-                        scale,
-                        true);
-      },
-      "width in [1, 4]");
-  auto packed_5 = torch::zeros({5, qkv_dim}, bf16_opts);
-  auto a_5 = torch::zeros({5, HV}, bf16_opts);
-  auto b_5 = torch::zeros({5, HV}, bf16_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_spec_verify(packed_5,
-                        a_5,
-                        b_5,
-                        a_log,
-                        dt_bias,
-                        good_cache,
-                        slot_table,
-                        good_cu,
-                        acc,
-                        H,
-                        scale,
-                        true);
-      },
-      "exceeds");
-  auto empty_slots_2d = torch::zeros({0, 2}, i32_opts);
-  auto empty_cu = torch::zeros({1}, i32_opts);
-  auto empty_acc = torch::zeros({0}, i32_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_spec_verify(packed,
-                        a,
-                        b,
-                        a_log,
-                        dt_bias,
-                        good_cache,
-                        empty_slots_2d,
-                        empty_cu,
-                        empty_acc,
-                        H,
-                        scale,
-                        true);
-      },
-      "tokens == 0");
-
-  // Regression #4: prefill must reject wrong has_initial / cu_seqlens / gate
-  // shapes, n == 0 with tokens > 0, and undersized chunk_indices.
-  auto bad_has_init = torch::ones({n + 1}, bool_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_prefill(packed,
-                    a,
-                    b,
-                    a_log,
-                    dt_bias,
-                    good_cache,
-                    slots,
-                    bad_has_init,
-                    good_cu,
-                    torch::Tensor(),
-                    H);
-      },
-      "has_initial length mismatch");
-  auto empty_slots_1d = torch::zeros({0}, i32_opts);
-  auto empty_has_init = torch::zeros({0}, bool_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_prefill(packed,
-                    a,
-                    b,
-                    a_log,
-                    dt_bias,
-                    good_cache,
-                    empty_slots_1d,
-                    empty_has_init,
-                    empty_cu,
-                    torch::Tensor(),
-                    H);
-      },
-      "tokens == 0");
-  auto packed_256 = torch::zeros({256, qkv_dim}, bf16_opts);
-  auto a_256 = torch::zeros({256, HV}, bf16_opts);
-  auto b_256 = torch::zeros({256, HV}, bf16_opts);
-  auto slots_1 = torch::tensor({1}, i32_opts);
-  auto has_init_1 = torch::ones({1}, bool_opts);
-  auto cu_256 = torch::tensor({0, 256}, i32_opts);
-  auto undersized_ci = torch::tensor({{0, 0}, {0, 1}, {0, 2}}, i32_opts);
-  expect_torch_error(
-      [&]() {
-        gdn_prefill(packed_256,
-                    a_256,
-                    b_256,
-                    a_log,
-                    dt_bias,
-                    good_cache,
-                    slots_1,
-                    has_init_1,
-                    cu_256,
-                    undersized_ci,
-                    H);
-      },
-      "smaller than ceil(tokens/64)");
-}
-
-TEST(BangcGdnTest, OutOfBoundsSlotsAndEmptyPrefillAreSafe) {
-  torch::manual_seed(20261133);
-  const torch::Device device(torch::kPrivateUse1, 0);
-  const int64_t H = 4;
-  const int64_t HV = 8;
-  const int64_t num_slots = 4;
-  const int64_t qkv_dim = (2 * H + HV) * kHeadDim;
-  const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
-
-  auto bf16_opts =
-      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
-  auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
-  auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(device);
-  auto bool_opts = torch::TensorOptions().dtype(torch::kBool).device(device);
-
-  auto a_log =
-      (torch::randn({HV}, f32_opts) * 0.2f - 1.0f).to(torch::kBFloat16);
-  auto dt_bias = (torch::randn({HV}, f32_opts) * 0.1f).to(torch::kBFloat16);
-
-  // 1) Positive OOB slot == num_slots in decode must emit zeros & leave cache
-  // untouched.
+  // 1. Decode with padding slots {1, 0, -1, 2} (tests Mega-GDN 0 -> 6)
   {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 7.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed =
-        (torch::randn({2, qkv_dim}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto a = (torch::randn({2, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto b = (torch::randn({2, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto slots = torch::tensor({static_cast<int32_t>(num_slots), 1}, i32_opts);
-    auto out =
-        gdn_decode(packed, a, b, a_log, dt_bias, cache, slots, H, scale, true);
-    torch_mlu::synchronize();
-    EXPECT_EQ(out.cpu()[0].to(torch::kFloat32).abs().max().item<float>(), 0.0f);
-    EXPECT_TRUE(torch::equal(cache.cpu()[0], cache_before.cpu()[0]));
-    EXPECT_TRUE(torch::equal(cache.cpu()[2], cache_before.cpu()[2]));
-    EXPECT_TRUE(torch::equal(cache.cpu()[3], cache_before.cpu()[3]));
+    torch::Tensor conv_cache = torch::zeros({6, 3, conv_ch}, bf16_mlu);
+    torch::Tensor ssm_cache =
+        torch::zeros({6, hv, kHeadDim, kHeadDim}, f32_mlu);
+    conv_cache.select(0, 0).fill_(3.0f);
+    ssm_cache.select(0, 0).fill_(7.0f);
+    torch::Tensor conv0_before = conv_cache.select(0, 0).clone();
+    torch::Tensor ssm0_before = ssm_cache.select(0, 0).clone();
+
+    torch::Tensor x = (torch::randn({4, hidden_size}, torch::kFloat32) * 0.25f)
+                          .to(torch::kBFloat16)
+                          .to(device_);
+    torch::Tensor res =
+        (torch::randn({4, hidden_size}, torch::kFloat32) * 0.25f)
+            .to(torch::kBFloat16)
+            .to(device_);
+    torch::Tensor ids = torch::tensor({1, 0, -1, 2}, i32_mlu);
+
+    auto [out, res_out] = gdn_comm_forward(x,
+                                           res,
+                                           raw.in_norm_w,
+                                           kDefaultEps,
+                                           packed,
+                                           conv_cache,
+                                           ssm_cache,
+                                           ids,
+                                           ids,
+                                           std::nullopt,
+                                           std::nullopt,
+                                           std::nullopt,
+                                           GdnPhase::DECODE,
+                                           /*fixed_query=*/1);
+    Sync();
+
+    EXPECT_TRUE(
+        torch::equal(conv_cache.select(0, 0).cpu(), conv0_before.cpu()));
+    EXPECT_TRUE(torch::equal(ssm_cache.select(0, 0).cpu(), ssm0_before.cpu()));
+    EXPECT_EQ(out.select(0, 1).to(torch::kFloat32).abs().max().item<float>(),
+              0.0f);
+    EXPECT_EQ(out.select(0, 2).to(torch::kFloat32).abs().max().item<float>(),
+              0.0f);
+    ASSERT_TRUE(res_out.has_value());
+    EXPECT_LE(relative_l2_error(*res_out, (x + res)), 0.01);
   }
 
-  // 2) Positive OOB slot == num_slots in prefill must emit zeros & leave other
-  // slots untouched.
+  // 2. Verify width=3 with padding slots {1, 0, 2, 0}
   {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 9.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed =
-        (torch::randn({128, qkv_dim}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto a = (torch::randn({128, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto b = (torch::randn({128, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto slots = torch::tensor({static_cast<int32_t>(num_slots), 1}, i32_opts);
-    auto has_init = torch::ones({2}, bool_opts);
-    auto cu = torch::tensor({0, 64, 128}, i32_opts);
-    auto out = gdn_prefill(packed,
-                           a,
-                           b,
-                           a_log,
-                           dt_bias,
-                           cache,
-                           slots,
-                           has_init,
-                           cu,
-                           torch::Tensor(),
-                           H);
-    torch_mlu::synchronize();
-    EXPECT_EQ(out.cpu()
-                  .narrow(1, 0, 64)
+    constexpr int32_t kWidth = 3;
+    torch::Tensor conv_cache =
+        torch::zeros({6, kWidth - 1 + 3, conv_ch}, bf16_mlu);
+    torch::Tensor ssm_cache =
+        torch::zeros({6 * kWidth, hv, kHeadDim, kHeadDim}, f32_mlu);
+    conv_cache.select(0, 0).fill_(3.0f);
+    ssm_cache.narrow(0, 0, kWidth).fill_(7.0f);
+    torch::Tensor conv0_before = conv_cache.select(0, 0).clone();
+    torch::Tensor ssm0_before = ssm_cache.narrow(0, 0, kWidth).clone();
+
+    torch::Tensor x =
+        (torch::randn({4 * kWidth, hidden_size}, torch::kFloat32) * 0.25f)
+            .to(torch::kBFloat16)
+            .to(device_);
+    torch::Tensor res =
+        (torch::randn({4 * kWidth, hidden_size}, torch::kFloat32) * 0.25f)
+            .to(torch::kBFloat16)
+            .to(device_);
+    torch::Tensor cids = torch::tensor({1, 0, 2, 0}, i32_mlu);
+    torch::Tensor slots =
+        torch::tensor({{3, 4, 5}, {0, 0, 0}, {6, 7, 8}, {0, 0, 0}}, i32_mlu);
+    torch::Tensor starts = torch::tensor({0, 3, 6, 9, 12}, i32_mlu);
+    torch::Tensor acc = torch::tensor({1, 1, 3, 1}, i32_mlu);
+
+    auto [out, res_out] = gdn_comm_forward(x,
+                                           res,
+                                           raw.in_norm_w,
+                                           kDefaultEps,
+                                           packed,
+                                           conv_cache,
+                                           ssm_cache,
+                                           cids,
+                                           slots,
+                                           starts,
+                                           acc,
+                                           std::nullopt,
+                                           GdnPhase::VERIFY,
+                                           /*fixed_query=*/kWidth);
+    Sync();
+
+    EXPECT_TRUE(
+        torch::equal(conv_cache.select(0, 0).cpu(), conv0_before.cpu()));
+    EXPECT_TRUE(
+        torch::equal(ssm_cache.narrow(0, 0, kWidth).cpu(), ssm0_before.cpu()));
+    EXPECT_EQ(out.narrow(0, kWidth, kWidth)
                   .to(torch::kFloat32)
                   .abs()
                   .max()
                   .item<float>(),
               0.0f);
-    EXPECT_TRUE(torch::equal(cache.cpu()[0], cache_before.cpu()[0]));
-    EXPECT_TRUE(torch::equal(cache.cpu()[2], cache_before.cpu()[2]));
-    EXPECT_TRUE(torch::equal(cache.cpu()[3], cache_before.cpu()[3]));
+    EXPECT_EQ(out.narrow(0, 3 * kWidth, kWidth)
+                  .to(torch::kFloat32)
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0.0f);
   }
 
-  // 3) Spec verify with OOB slot AND per-row count > width (cu=[0, 5, 8],
-  // width=4) must stay within NRAM and cache bounds without corrupting
-  // cache[0].
+  // 3. Prefill with empty request + padding slot + T=0 reset
   {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 5.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed =
-        (torch::randn({8, qkv_dim}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto a = (torch::randn({8, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto b = (torch::randn({8, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto slot_table =
-        torch::tensor({{1, 2, 3, static_cast<int32_t>(num_slots)},
-                       {static_cast<int32_t>(num_slots), 2, 3, 1}},
-                      i32_opts);
-    auto cu = torch::tensor({0, 5, 8}, i32_opts);
-    auto acc = torch::tensor({1, 1}, i32_opts);
-    auto out = gdn_spec_verify(packed,
-                               a,
-                               b,
-                               a_log,
-                               dt_bias,
-                               cache,
-                               slot_table,
-                               cu,
-                               acc,
-                               H,
-                               scale,
-                               true);
-    torch_mlu::synchronize();
-    EXPECT_TRUE(torch::equal(cache.cpu()[0], cache_before.cpu()[0]));
-    EXPECT_EQ(out.sizes(), torch::IntArrayRef({8, HV, kHeadDim}));
-    // Skipped over-wide row 0 (tokens [0, 5)) must emit deterministic zeros.
-    EXPECT_EQ(
-        out.cpu().narrow(0, 0, 5).to(torch::kFloat32).abs().max().item<float>(),
-        0.0f);
-  }
+    torch::Tensor conv_cache = torch::zeros({4, 3, conv_ch}, bf16_mlu);
+    torch::Tensor ssm_cache =
+        torch::zeros({4, hv, kHeadDim, kHeadDim}, f32_mlu);
+    conv_cache.select(0, 0).fill_(3.0f);
+    ssm_cache.select(0, 0).fill_(7.0f);
 
-  // 3b) Spec verify with valid width=1 but invalid absolute endpoints cu=[1, 2]
-  // on tokens=1.
+    torch::Tensor x = (torch::randn({16, hidden_size}, torch::kFloat32) * 0.25f)
+                          .to(torch::kBFloat16)
+                          .to(device_);
+    torch::Tensor ids = torch::tensor({0, 2}, i32_mlu);
+    torch::Tensor starts = torch::tensor({0, 0, 16}, i32_mlu);
+    torch::Tensor init = torch::zeros({2}, b_mlu);
+
+    auto [out, res_out] = gdn_comm_forward(x,
+                                           std::nullopt,
+                                           std::nullopt,
+                                           kDefaultEps,
+                                           packed,
+                                           conv_cache,
+                                           ssm_cache,
+                                           ids,
+                                           ids,
+                                           starts,
+                                           std::nullopt,
+                                           init,
+                                           GdnPhase::PREFILL,
+                                           /*fixed_query=*/0);
+    Sync();
+    EXPECT_FALSE(res_out.has_value());
+    EXPECT_TRUE(torch::isfinite(out.to(torch::kCPU).to(torch::kFloat32))
+                    .all()
+                    .item<bool>());
+    EXPECT_TRUE(conv_cache.select(0, 0).eq(3.0f).all().item<bool>());
+    EXPECT_TRUE(ssm_cache.select(0, 0).eq(7.0f).all().item<bool>());
+    EXPECT_GT(ssm_cache.select(0, 2).abs().sum().item<float>(), 0.0f);
+
+    // T=0 prefill with has_initial=false resets active slot 2 cleanly.
+    torch::Tensor empty_x = torch::empty({0, hidden_size}, bf16_mlu);
+    torch::Tensor empty_starts = torch::tensor({0, 0}, i32_mlu);
+    torch::Tensor reset_ids = torch::tensor({2}, i32_mlu);
+    torch::Tensor reset_init = torch::zeros({1}, b_mlu);
+    auto [empty_out, empty_res] = gdn_comm_forward(empty_x,
+                                                   std::nullopt,
+                                                   std::nullopt,
+                                                   kDefaultEps,
+                                                   packed,
+                                                   conv_cache,
+                                                   ssm_cache,
+                                                   reset_ids,
+                                                   reset_ids,
+                                                   empty_starts,
+                                                   std::nullopt,
+                                                   reset_init,
+                                                   GdnPhase::PREFILL,
+                                                   /*fixed_query=*/0);
+    Sync();
+    EXPECT_EQ(empty_out.size(0), 0);
+    EXPECT_EQ(ssm_cache.select(0, 2).abs().max().item<float>(), 0.0f);
+  }
+}
+
+TEST_F(BangcGdnTest, MluGraphCaptureAndDynamicPaddingReplay) {
+  const int64_t hidden_size = 2048;
+  const int64_t hk = 16;
+  const int64_t hv = 32;
+  const int64_t conv_ch = (2 * hk + hv) * kHeadDim;
+  RawWeights raw = make_weights(hidden_size, hk, hv, device_, /*seed=*/800);
+  GdnCommWeights packed = pack_from_raw(raw, hk, hv, GdnGateType::SILU);
+
+  const torch::TensorOptions bf16_mlu =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device_);
+  const torch::TensorOptions f32_mlu =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+  const torch::TensorOptions i64_mlu =
+      torch::TensorOptions().dtype(torch::kInt64).device(device_);
+  const torch::TensorOptions i32_mlu =
+      torch::TensorOptions().dtype(torch::kInt32).device(device_);
+  const torch::TensorOptions b_mlu =
+      torch::TensorOptions().dtype(torch::kBool).device(device_);
+
+  constexpr int32_t kWidth = 2;
+  constexpr int32_t kBatch = 2;
+  torch::Tensor conv_cache =
+      torch::zeros({4, kWidth - 1 + 3, conv_ch}, bf16_mlu);
+  torch::Tensor ssm_cache =
+      torch::zeros({4 * kWidth, hv, kHeadDim, kHeadDim}, f32_mlu);
+  torch::Tensor x =
+      (torch::randn({kBatch * kWidth, hidden_size}, torch::kFloat32) * 0.25f)
+          .to(torch::kBFloat16)
+          .to(device_);
+  torch::Tensor res =
+      (torch::randn({kBatch * kWidth, hidden_size}, torch::kFloat32) * 0.25f)
+          .to(torch::kBFloat16)
+          .to(device_);
+  torch::Tensor cids = torch::tensor({1, 2}, i64_mlu);
+  torch::Tensor slots = torch::tensor({{2, 3}, {4, 5}}, i64_mlu);
+  torch::Tensor starts = torch::tensor({0, 2, 4}, i32_mlu);
+  torch::Tensor acc = torch::tensor({1, 2}, i32_mlu);
+  torch::Tensor init = torch::ones({kBatch}, b_mlu);
+
+  // Eager warmup + reference capture
+  conv_cache.zero_();
+  ssm_cache.zero_();
+  auto [eager_out, eager_res] = gdn_comm_forward(x,
+                                                 res,
+                                                 raw.in_norm_w,
+                                                 kDefaultEps,
+                                                 packed,
+                                                 conv_cache,
+                                                 ssm_cache,
+                                                 cids,
+                                                 slots,
+                                                 starts,
+                                                 acc,
+                                                 init,
+                                                 GdnPhase::VERIFY,
+                                                 /*fixed_query=*/kWidth);
+  Sync();
+  torch::Tensor eager_out_cpu = eager_out.cpu().clone();
+  torch::Tensor eager_res_cpu = eager_res->cpu().clone();
+
+  torch_mlu::MLUStream capture_stream = torch_mlu::getStreamFromPool();
+  torch_mlu::MLUGraph graph;
+  torch::Tensor graph_out;
+  std::optional<torch::Tensor> graph_res;
   {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 6.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed =
-        (torch::randn({1, qkv_dim}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto a = (torch::randn({1, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto b = (torch::randn({1, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto slot_table = torch::tensor({{1}}, i32_opts);
-    auto cu = torch::tensor({1, 2}, i32_opts);
-    auto acc = torch::tensor({1}, i32_opts);
-    auto out = gdn_spec_verify(packed,
-                               a,
-                               b,
-                               a_log,
-                               dt_bias,
-                               cache,
-                               slot_table,
-                               cu,
-                               acc,
-                               H,
-                               scale,
-                               true);
-    torch_mlu::synchronize();
-    EXPECT_TRUE(torch::equal(cache.cpu(), cache_before.cpu()));
-    EXPECT_EQ(out.cpu().to(torch::kFloat32).abs().max().item<float>(), 0.0f);
+    torch_mlu::mlu::MLUStreamGuard stream_guard(capture_stream);
+    conv_cache.zero_();
+    ssm_cache.zero_();
+    graph.capture_begin();
+    std::tie(graph_out, graph_res) = gdn_comm_forward(x,
+                                                      res,
+                                                      raw.in_norm_w,
+                                                      kDefaultEps,
+                                                      packed,
+                                                      conv_cache,
+                                                      ssm_cache,
+                                                      cids,
+                                                      slots,
+                                                      starts,
+                                                      acc,
+                                                      init,
+                                                      GdnPhase::VERIFY,
+                                                      /*fixed_query=*/kWidth);
+    graph.capture_end();
   }
+  capture_stream.synchronize();
 
-  // 3c) Prefill with malformed chunk_indices (OOB seq / negative chunk) & OOB
-  // cu endpoints.
+  // Replay 1: identical slots -> bit-exact match with eager
   {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 8.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed =
-        (torch::randn({256, qkv_dim}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto a = (torch::randn({256, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto b = (torch::randn({256, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto slots = torch::tensor({1}, i32_opts);
-    auto has_init = torch::ones({1}, bool_opts);
-    auto cu = torch::tensor({0, 300}, i32_opts);
-    auto bad_ci = torch::tensor({{0, 0}, {5, 0}, {0, -1}, {0, 10}}, i32_opts);
-    auto out = gdn_prefill(
-        packed, a, b, a_log, dt_bias, cache, slots, has_init, cu, bad_ci, H);
-    torch_mlu::synchronize();
-    EXPECT_TRUE(torch::equal(cache.cpu(), cache_before.cpu()));
-    EXPECT_EQ(out.sizes(), torch::IntArrayRef({1, 256, HV, kHeadDim}));
-    EXPECT_EQ(out.cpu().to(torch::kFloat32).abs().max().item<float>(), 0.0f);
-
-    // Valid cu=[0,256] with bad explicit chunk_indices must still match omitted
-    // chunk_indices.
-    auto cache_ok = cache_before.clone();
-    auto cache_ref = cache_before.clone();
-    auto cu_ok = torch::tensor({0, 256}, i32_opts);
-    auto out_bad_ci = gdn_prefill(packed,
-                                  a,
-                                  b,
-                                  a_log,
-                                  dt_bias,
-                                  cache_ok,
-                                  slots,
-                                  has_init,
-                                  cu_ok,
-                                  bad_ci,
-                                  H);
-    auto out_omitted = gdn_prefill(packed,
-                                   a,
-                                   b,
-                                   a_log,
-                                   dt_bias,
-                                   cache_ref,
-                                   slots,
-                                   has_init,
-                                   cu_ok,
-                                   torch::Tensor(),
-                                   H);
-    torch_mlu::synchronize();
-    EXPECT_TRUE(torch::equal(out_bad_ci.cpu(), out_omitted.cpu()));
-    EXPECT_TRUE(torch::equal(cache_ok.cpu(), cache_ref.cpu()));
+    torch_mlu::mlu::MLUStreamGuard stream_guard(capture_stream);
+    conv_cache.zero_();
+    ssm_cache.zero_();
+    graph.replay();
   }
+  capture_stream.synchronize();
+  EXPECT_TRUE(torch::equal(graph_out.cpu(), eager_out_cpu));
+  ASSERT_TRUE(graph_res.has_value());
+  EXPECT_TRUE(torch::equal(graph_res->cpu(), eager_res_cpu));
 
-  // 3d) Wide int64 slot (2^32 + 1) must not wrap to valid slot 1 on direct
-  // BangC decode.
+  // Replay 2: dynamically flip req 1 to padding slot 0
   {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 4.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed =
-        (torch::randn({1, qkv_dim}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto a = (torch::randn({1, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto b = (torch::randn({1, HV}, f32_opts) * 0.2f).to(torch::kBFloat16);
-    auto wide_slots = torch::tensor(
-        {static_cast<int64_t>((1LL << 32) + 1)},
-        torch::TensorOptions().dtype(torch::kInt64).device(device));
-    auto out = gdn_decode(
-        packed, a, b, a_log, dt_bias, cache, wide_slots, H, scale, true);
-    torch_mlu::synchronize();
-    EXPECT_TRUE(torch::equal(cache.cpu(), cache_before.cpu()));
-    EXPECT_EQ(out.cpu().to(torch::kFloat32).abs().max().item<float>(), 0.0f);
+    torch_mlu::mlu::MLUStreamGuard stream_guard(capture_stream);
+    conv_cache.zero_();
+    ssm_cache.zero_();
+    conv_cache.select(0, 0).fill_(3.0f);
+    ssm_cache.narrow(0, 0, kWidth).fill_(7.0f);
+    cids.copy_(torch::tensor({1, 0}, i64_mlu));
+    slots.copy_(torch::tensor({{2, 3}, {0, 0}}, i64_mlu));
+    graph.replay();
   }
+  capture_stream.synchronize();
 
-  // 4) All-empty prefill (n > 0, tokens == 0) must still reset !has_initial
-  // positive slots, including when an OOB slot (4 == num_slots) accompanies the
-  // last valid slot (3).
-  {
-    auto cache =
-        torch::full({num_slots, HV, kHeadDim, kHeadDim}, 11.0f, f32_opts);
-    auto cache_before = cache.clone();
-    auto packed = torch::empty({0, qkv_dim}, bf16_opts);
-    auto a = torch::empty({0, HV}, bf16_opts);
-    auto b = torch::empty({0, HV}, bf16_opts);
-    auto slots =
-        torch::tensor({1, 2, 0, 3, static_cast<int32_t>(num_slots)}, i32_opts);
-    auto has_init =
-        torch::tensor({false, true, false, false, false}, bool_opts);
-    auto cu = torch::tensor({0, 0, 0, 0, 0, 0}, i32_opts);
-    auto out = gdn_prefill(packed,
-                           a,
-                           b,
-                           a_log,
-                           dt_bias,
-                           cache,
-                           slots,
-                           has_init,
-                           cu,
-                           torch::Tensor(),
-                           H);
-    torch_mlu::synchronize();
-    EXPECT_EQ(out.sizes(), torch::IntArrayRef({1, 0, HV, kHeadDim}));
-    EXPECT_EQ(cache.cpu()[1].abs().max().item<float>(), 0.0f);
-    EXPECT_EQ(cache.cpu()[3].abs().max().item<float>(), 0.0f);
-    EXPECT_TRUE(torch::equal(cache.cpu()[2], cache_before.cpu()[2]));
-    EXPECT_TRUE(torch::equal(cache.cpu()[0], cache_before.cpu()[0]));
-  }
+  EXPECT_TRUE(conv_cache.select(0, 0).eq(3.0f).all().item<bool>());
+  EXPECT_TRUE(ssm_cache.narrow(0, 0, kWidth).eq(7.0f).all().item<bool>());
+  EXPECT_GT(ssm_cache.select(0, 2).abs().sum().item<float>(), 0.0f);
+  EXPECT_EQ(ssm_cache.narrow(0, 4, kWidth).abs().max().item<float>(), 0.0f);
+  EXPECT_EQ(graph_out.narrow(0, kWidth, kWidth)
+                .to(torch::kFloat32)
+                .abs()
+                .max()
+                .item<float>(),
+            0.0f);
 }
 
 }  // namespace

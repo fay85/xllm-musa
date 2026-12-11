@@ -19,15 +19,12 @@ limitations under the License.
 
 #include <cstdint>
 
-// Unit lower-triangular inverse shared by the KDA chunk kernels.
+// Wave-7 Track B7 r2:
+// Same zero-RAW interleaved simd_inv_8x8_N<16> & barrier-cut merge_two/merge_three as r1,
+// BUT keeps overlapped 2-call (mat0/1 || unpack mat2; scatter mat0/1 || simd mat2) in invert_three
+// (zero extra 2D copy of mat0/1!) for clean A/B benchmarking against r1's single-shot N8=32!
 namespace xllm::kernel::mlu::gdn_inverse {
 
-// Fast exact FP32 block-recursive 16->32->64 inverse of (I - P) for 64x64 strictly
-// lower-triangular P. Pipelines all 4 16x16 diagonal inversions concurrently using
-// double-buffered 8x(1KB) WRAM slots (cutting 48 barriers -> 12) and pipelines both
-// 16->32 merges concurrently before the final 2x(32x32) Schur merge.
-// Scratch: scratch0 (4096 floats = 16 KB) and scratch1 (4096 floats = 16 KB);
-// weights (WRAM >= 8 KB at base offset < 32 KB).
 __mlu_func__ inline void init_eye4x16(float* eye4x16) {
   __bang_write_value(eye4x16, 1024, 0.f);
   __sync_compute();
@@ -40,194 +37,51 @@ __mlu_func__ inline void init_eye4x16(float* eye4x16) {
   }
 }
 
-__mlu_func__ inline void invert_unit_lower_64_schur(float* inverse,
-                                                    const float* power,
-                                                    float* scratch0,
-                                                    float* scratch1,
-                                                    float* weights,
-                                                    const float* eye4x16) {
-  float* d_blk0 = scratch0;
-  float* d_blk1 = scratch0 + 256;
-  float* d_blk2 = scratch0 + 512;
-  float* d_blk3 = scratch0 + 768;
-  float* p_blk0 = scratch0 + 1024;
-  float* p_blk1 = scratch0 + 1280;
-  float* p_blk2 = scratch0 + 1536;
-  float* p_blk3 = scratch0 + 1792;
-  float* a0 = scratch0 + 2048;
-  float* a1 = scratch0 + 2304;
-  float* a2 = scratch0 + 2560;
-  float* a3 = scratch0 + 2816;
-  float* b0 = scratch0 + 3072;
-  float* b1 = scratch0 + 3328;
-  float* b2 = scratch0 + 3584;
-  float* b3 = scratch0 + 3840;
-
-  float* T0 = scratch1;
-  float* T1 = scratch1 + 1024;
-  float* A_bot = scratch1 + 2048;
-  float* M32 = scratch1 + 3072;
-
-  float* w0 = weights;
-  float* w1 = weights + 256;
-  float* w2 = weights + 512;
-  float* w3 = weights + 768;
-  // Second disjoint 4x(16x16) WRAM bank at +4096..+7232 B (< 8192 B) for 100% MV||CSIMD overlap!
-  float* w4 = weights + 1024;
-  float* w5 = weights + 1280;
-  float* w6 = weights + 1536;
-  float* w7 = weights + 1792;
-
-  // 1. Extract all 4 16x16 diagonal blocks + P10/P32 (into dead T0/T0+256) + bottom-left 32x32 block from P
-  __sync_compute();
-  __memcpy_async(p_blk0, power, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
-  __memcpy_async(p_blk1, power + 16 * 64 + 16, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
-  __memcpy_async(p_blk2, power + 32 * 64 + 32, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
-  __memcpy_async(p_blk3, power + 48 * 64 + 48, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
-  __memcpy_async(T0, power + 16 * 64, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
-  __memcpy_async(T0 + 256, power + 48 * 64 + 32, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
-  __memcpy_async(A_bot, power + 32 * 64, 32 * 4, NRAM2NRAM, 32 * 4, 64 * 4, 31);
-  // Zero inverse (4096 floats) overlapped with the 7 NRAM2NRAM extracts!
-  __bang_write_value(inverse, 4096, 0.f);
-  __sync_move();
-
-  // Overlap p_blk0..3 WRAM load (w0..w3) with d_blk = eye4x16 + p_blk0 (ZERO scalar loop!)
-  __bang_load_matrix_async(w0, p_blk0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w1, p_blk1, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w2, p_blk2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w3, p_blk3, NRAM2WRAM, 16, 16, 64, true);
-  __bang_add(d_blk0, eye4x16, p_blk0, 1024);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Stage A: P^2 (reads w0..w3) OVERLAPPED with loading d_blk0..3 into w4..w7!
-  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w5, d_blk1, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w6, d_blk2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w7, d_blk3, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv(a0, p_blk0, w0, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a1, p_blk1, w1, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a2, p_blk2, w2, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a3, p_blk3, w3, 16, 16, 1, 1, 1, 1, 1, 16);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Stage B: D[2:16] += P^2[2:16] * D (rows 0..1 of P^2 are 0!) OVERLAPPED with loading a0..a3 into w0..w3!
-  __bang_load_matrix_async(w0, a0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w1, a1, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w2, a2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w3, a3, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv_partial(d_blk0 + 32, a0 + 32, w4, d_blk0 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk1 + 32, a1 + 32, w5, d_blk1 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk2 + 32, a2 + 32, w6, d_blk2 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk3 + 32, a3 + 32, w7, d_blk3 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Stage C: P^4 (reads w0..w3) OVERLAPPED with loading updated d_blk0..3 into w4..w7!
-  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w5, d_blk1, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w6, d_blk2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w7, d_blk3, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv(b0, a0, w0, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(b1, a1, w1, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(b2, a2, w2, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(b3, a3, w3, 16, 16, 1, 1, 1, 1, 1, 16);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Stage D: D[4:16] += P^4[4:16] * D (rows 0..3 of P^4 are 0!) OVERLAPPED with loading b0..b3 into w0..w3!
-  __bang_load_matrix_async(w0, b0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w1, b1, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w2, b2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w3, b3, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv_partial(d_blk0 + 64, b0 + 64, w4, d_blk0 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk1 + 64, b1 + 64, w5, d_blk1 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk2 + 64, b2 + 64, w6, d_blk2 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk3 + 64, b3 + 64, w7, d_blk3 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Stage E: P^8 rows 8..15 ONLY (rows 0..7 are identically 0 for strictly LT 16x16 P!)
-  // Overlapped with loading updated d_blk0..3 into w4..w7!
-  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w5, d_blk1, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w6, d_blk2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w7, d_blk3, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv(a0 + 128, b0 + 128, w0, 16, 8, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a1 + 128, b1 + 128, w1, 16, 8, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a2 + 128, b2 + 128, w2, 16, 8, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a3 + 128, b3 + 128, w3, 16, 8, 1, 1, 1, 1, 1, 16);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Stage F: D[8:16] += P^8[8:16] * D (reads w4..w7) OVERLAPPED with loading pre-extracted P10/P32 into w0/w1!
-  __bang_load_matrix_async(w0, T0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w1, T0 + 256, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv_partial(d_blk0 + 128, a0 + 128, w4, d_blk0 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk1 + 128, a1 + 128, w5, d_blk1 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk2 + 128, a2 + 128, w6, d_blk2 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
-  __bang_conv_partial(d_blk3 + 128, a3 + 128, w7, d_blk3 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // 2. Pipelined 16->32 merge: w0(P10) & w1(P32) ALREADY LOADED!
-  // Overlap w4(d_blk0) & w5(d_blk2) WRAM loads with b1=d_blk1@w0, b3=d_blk3@w1, and T0/T1 zeroing!
-  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
-  __bang_load_matrix_async(w5, d_blk2, NRAM2WRAM, 16, 16, 64, true);
-  __bang_conv(b1, d_blk1, w0, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(b3, d_blk3, w1, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_write_value(T0, 2048, 0.f);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
-  // Overlap w32_a (A_bot into +0) + 4x d_blk0..3->T0/T1 scatters with a0=b1@w4 & a2=b3@w5 (reads +4096/+5120)!
-  float* w32_a = weights;
-  float* w32_b = weights + 1024;
-  __bang_load_matrix_async(w32_a, A_bot, NRAM2WRAM, 32, 32, 32 * sizeof(float), true);
-  __memcpy_async(T0, d_blk0, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
-  __memcpy_async(T0 + 16 * 32 + 16, d_blk1, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
-  __memcpy_async(T1, d_blk2, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
-  __memcpy_async(T1 + 16 * 32 + 16, d_blk3, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
-  __bang_conv(a0, b1, w4, 16, 16, 1, 1, 1, 1, 1, 16);
-  __bang_conv(a2, b3, w5, 16, 16, 1, 1, 1, 1, 1, 16);
-  __sync_compute();
-
-  __memcpy_async(T0 + 16 * 32, a0, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
-  __memcpy_async(T1 + 16 * 32, a2, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
-  __sync_move();
-
-  // 3. Merge 32->64: overlap w32_b (T0) WRAM load with M32 = T1 @ w32_a (A_bot),
-  // then overlap T0 & T1 NRAM2NRAM scatter into inverse with final 32x32x32 MMA (A_bot = M32 @ w32_b)!
-  __bang_load_matrix_async(w32_b, T0, NRAM2WRAM, 32, 32, 32 * sizeof(float), true);
-  __bang_conv(M32, T1, w32_a, 32, 32, 1, 1, 1, 1, 1, 32);
-  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-  __memcpy_async(inverse, T0, 32 * 4, NRAM2NRAM, 64 * 4, 32 * 4, 31);
-  __memcpy_async(inverse + 32 * 64 + 32, T1, 32 * 4, NRAM2NRAM, 64 * 4, 32 * 4, 31);
-  __bang_conv(A_bot, M32, w32_b, 32, 32, 1, 1, 1, 1, 1, 32);
-  __sync_compute();
-  __memcpy_async(inverse + 32 * 64, A_bot, 32 * 4, NRAM2NRAM, 64 * 4, 32 * 4, 31);
-  __sync_move();
-}
-
-// ============================================================================
-// Batched 2-matrix 4->8->16->32->64 unit lower-triangular inverse for (I + A)^{-1}
-// (adapted for MLU590 mtp_592): inverts TWO 64x64 matrices simultaneously in-place!
-//   - 4x4 diagonal blocks: closed-form 7-op SIMD FMA/FMS across all 32 blocks at once
-//   - K = 4, 8, 16, 32 merges: trans.tiling.async.wram.nram.b32 + CO=32 conv.nram
-//     overlapped across mat0 & mat1 (16 convs total vs 60 CO=16 convs!).
-//   - WRAM footprint: mat0 at weights+0..+1024B/bank, mat1 at weights+4096..+5120B/bank
-//     (strictly within [0, 8192) B/bank -> disjoint from w_k_trans/+8192 & w_state/+16384!).
-// ============================================================================
-
 __mlu_func__ inline void init_4x4_pair_offsets(uint32_t* offsets_192) {
   constexpr int32_t kDim64 = 64;
   constexpr int32_t kN4 = 16;
-  constexpr int32_t kDataNum = 32;  // 2 matrices x 16 blocks
+  constexpr int32_t kDataNum = 32;
   for (int32_t m = 0; m < 2; ++m) {
     for (int32_t b = 0; b < kN4; ++b) {
       const uint32_t a_off = static_cast<uint32_t>((m * kDim64 * kDim64 + b * 4 * (kDim64 + 1) + kDim64) * 4);
       const int32_t idx = m * kN4 + b;
-      offsets_192[idx] = a_off;                               // a: (4b+1, 4b+0)
-      offsets_192[kDataNum + idx] = a_off + kDim64 * 4;       // b: (4b+2, 4b+0)
-      offsets_192[2 * kDataNum + idx] = a_off + (kDim64 + 1) * 4;  // c: (4b+2, 4b+1)
-      offsets_192[3 * kDataNum + idx] = a_off + (2 * kDim64) * 4;  // d: (4b+3, 4b+0)
-      offsets_192[4 * kDataNum + idx] = a_off + (2 * kDim64 + 1) * 4;  // e: (4b+3, 4b+1)
-      offsets_192[5 * kDataNum + idx] = a_off + (2 * kDim64 + 2) * 4;  // f: (4b+3, 4b+2)
+      offsets_192[idx] = a_off;
+      offsets_192[kDataNum + idx] = a_off + kDim64 * 4;
+      offsets_192[2 * kDataNum + idx] = a_off + (kDim64 + 1) * 4;
+      offsets_192[3 * kDataNum + idx] = a_off + (2 * kDim64) * 4;
+      offsets_192[4 * kDataNum + idx] = a_off + (2 * kDim64 + 1) * 4;
+      offsets_192[5 * kDataNum + idx] = a_off + (2 * kDim64 + 2) * 4;
     }
   }
+}
+
+__mlu_func__ inline void conv_f32_plain(float* dst,
+                                        const float* src,
+                                        const float* wram_w,
+                                        int m,
+                                        int n,
+                                        int k) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[kernel]], %[k], "
+      "1, %[m], 1, 1, 1, 1, %[n];\n\t"
+      ::[dst] "r"(dst), [src] "r"(src), [kernel] "r"(wram_w),
+        [k] "r"(k), [m] "r"(m), [n] "r"(n)
+      : "memory");
+}
+
+__mlu_func__ inline void conv_f32_strided(float* dst,
+                                          const float* src,
+                                          const float* wram_w,
+                                          int wi,
+                                          int sw,
+                                          int n,
+                                          int k) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[kernel]], %[k], "
+      "1, %[wi], 1, 1, %[sw], 1, %[n];\n\t"
+      ::[dst] "r"(dst), [src] "r"(src), [kernel] "r"(wram_w),
+        [k] "r"(k), [wi] "r"(wi), [sw] "r"(sw), [n] "r"(n)
+      : "memory");
 }
 
 __mlu_func__ inline void fuse_conv_f32_mul_scalar(float* dst,
@@ -355,6 +209,150 @@ __mlu_func__ inline void trans_tiling_ab_to_wram_64(float* wram_dst, const float
   }
 }
 
+
+__mlu_func__ inline void trans_tiling_ab8_from_blk8_and_mat(float* wram_dst,
+                                                            const float* blk8,
+                                                            const float* mat_b0) {
+  constexpr int K = 8;
+  constexpr int DIM = 64;
+  constexpr int pad_k_size = 64;
+  constexpr int LT_ROW_NUM = 4;
+  const int lt = __wram_size__ / __wram_num__;
+  // A: 4 even 8x8 blocks in blk8 (each 64 floats contiguous, stride 128 floats)
+  {
+    const int in0 = K * 4, in1 = K, is1 = K * 4;
+    const int in2 = 1, is2 = 0, in3 = 1, is3 = 0;
+    const int in4 = 4, is4 = 128 * 4, in5 = 1, is5 = 0;
+    const int dn0 = K * 4, dn1 = LT_ROW_NUM, ds1 = pad_k_size;
+    const int dn2 = K / LT_ROW_NUM, ds2 = lt, dn3 = 1, ds3 = 0;
+    const int dn4 = 4, ds4 = pad_k_size * LT_ROW_NUM * 2, dn5 = 1, ds5 = 0;
+    __asm__ volatile(
+        "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+        "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+        "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+        ::[dst] "r"(wram_dst), [src] "r"(blk8),
+          [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+          [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+          [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+          [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+        : "memory");
+  }
+  // B: 4 off-diagonal 8x8 blocks in mat (untouched by 8x8 inv!) -> Bw = wram_dst + 64 floats (+256B)
+  {
+    float* bw_dst = wram_dst + LT_ROW_NUM * 16;
+    const int in0 = K * 4, in1 = K, is1 = DIM * 4;
+    const int in2 = 1, is2 = 0, in3 = 1, is3 = 0;
+    const int in4 = 4, is4 = K * (DIM + 1) * 2 * 4, in5 = 1, is5 = 0;
+    const int dn0 = K * 4, dn1 = LT_ROW_NUM, ds1 = pad_k_size;
+    const int dn2 = K / LT_ROW_NUM, ds2 = lt, dn3 = 1, ds3 = 0;
+    const int dn4 = 4, ds4 = pad_k_size * LT_ROW_NUM * 2, dn5 = 1, ds5 = 0;
+    __asm__ volatile(
+        "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+        "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+        "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+        ::[dst] "r"(bw_dst), [src] "r"(mat_b0),
+          [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+          [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+          [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+          [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+        : "memory");
+  }
+}
+
+__mlu_func__ inline void trans_tiling_a8_only(float* wram_dst, const float* blk8) {
+  constexpr int K = 8;
+  constexpr int pad_k_size = 64;
+  constexpr int LT_ROW_NUM = 4;
+  const int lt = __wram_size__ / __wram_num__;
+  const int in0 = K * 4, in1 = K, is1 = K * 4;
+  const int in2 = 1, is2 = 0, in3 = 1, is3 = 0;
+  const int in4 = 4, is4 = 128 * 4, in5 = 1, is5 = 0;
+  const int dn0 = K * 4, dn1 = LT_ROW_NUM, ds1 = pad_k_size;
+  const int dn2 = K / LT_ROW_NUM, ds2 = lt, dn3 = 1, ds3 = 0;
+  const int dn4 = 4, ds4 = pad_k_size * LT_ROW_NUM * 2, dn5 = 1, ds5 = 0;
+  __asm__ volatile(
+      "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+      "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+      "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+      ::[dst] "r"(wram_dst), [src] "r"(blk8),
+        [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+        [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+        [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+        [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+      : "memory");
+}
+
+__mlu_func__ inline void trans_tiling_b8_only(float* wram_dst, const float* mat_b0) {
+  constexpr int K = 8;
+  constexpr int DIM = 64;
+  constexpr int pad_k_size = 64;
+  constexpr int LT_ROW_NUM = 4;
+  const int lt = __wram_size__ / __wram_num__;
+  float* bw_dst = wram_dst + LT_ROW_NUM * 16;
+  const int in0 = K * 4, in1 = K, is1 = DIM * 4;
+  const int in2 = 1, is2 = 0, in3 = 1, is3 = 0;
+  const int in4 = 4, is4 = K * (DIM + 1) * 2 * 4, in5 = 1, is5 = 0;
+  const int dn0 = K * 4, dn1 = LT_ROW_NUM, ds1 = pad_k_size;
+  const int dn2 = K / LT_ROW_NUM, ds2 = lt, dn3 = 1, ds3 = 0;
+  const int dn4 = 4, ds4 = pad_k_size * LT_ROW_NUM * 2, dn5 = 1, ds5 = 0;
+  __asm__ volatile(
+      "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+      "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+      "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+      ::[dst] "r"(bw_dst), [src] "r"(mat_b0),
+        [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+        [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+        [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+        [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+      : "memory");
+}
+
+
+__mlu_func__ inline void trans_tiling_ab16_co16(float* wram_dst, const float* nram_src) {
+  constexpr int K = 16;
+  constexpr int DIM = 64;
+  constexpr int pad_k_size = 64;
+  constexpr int LT_ROW_NUM = 4;
+  const int lt = __wram_size__ / __wram_num__;
+  const int in0 = K * 4;
+  const int in1 = K;
+  const int is1 = DIM * 4;
+  const int in2 = 1;
+  const int is2 = 0;
+  const int in3 = 2;
+  const int is3 = DIM * K * 4;
+  const int in4 = 2;
+  const int is4 = K * (DIM + 1) * 2 * 4;
+  const int in5 = 1;
+  const int is5 = 0;
+  const int dn0 = K * 4;
+  const int dn1 = LT_ROW_NUM;
+  const int ds1 = pad_k_size;
+  const int dn2 = K / LT_ROW_NUM;
+  const int ds2 = lt;
+  const int dn3 = 2;
+  const int ds3 = pad_k_size * LT_ROW_NUM;
+  const int dn4 = 2;
+  const int ds4 = pad_k_size * LT_ROW_NUM * 2;
+  const int dn5 = 1;
+  const int ds5 = 0;
+  __asm__ volatile(
+      "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+      "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+      "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+      ::[dst] "r"(wram_dst), [src] "r"(nram_src),
+        [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+        [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+        [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+        [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+      : "memory");
+}
+
+__mlu_func__ inline void copy_c8_from_blk8(float* cb_dst, const float* blk8) {
+  __memcpy_async(cb_dst, const_cast<float*>(blk8 + 64), 64 * sizeof(float), NRAM2NRAM,
+                 64 * sizeof(float), 128 * sizeof(float), 3);
+}
+
 template <int K>
 __mlu_func__ inline void merge_two_tril_64_step(float* mat0,
                                                 float* mat1,
@@ -367,7 +365,6 @@ __mlu_func__ inline void merge_two_tril_64_step(float* mat0,
   constexpr int tril_stride = K * (DIM + 1) * 2;
   constexpr int pad_k = ((K + 15) / 16) * 16;
   constexpr int LT_ROW_NUM = 4;
-  // Per-bank stride = 1024 floats (4096 B) -> mat0 in [0..1024B), mat1 in [4096..5120B) (< 8192 B!)
   constexpr int wram_batch_stride = 1024;
 
   float* A0 = mat0;
@@ -389,43 +386,30 @@ __mlu_func__ inline void merge_two_tril_64_step(float* mat0,
   move_nxkxk_from_dxd(conv_src_0, C0, N, K, DIM, tril_stride);
   __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
 
-  fuse_conv_f32_mul_scalar(conv_dst_0, conv_src_0, Bw0, 1.0f, CO, CO, K);
+  conv_f32_plain(conv_dst_0, conv_src_0, Bw0, CO, CO, K);
   trans_tiling_ab_to_wram_64<K>(Aw1, A1);
   move_nxkxk_from_dxd(conv_src_1, C1, N, K, DIM, tril_stride);
-
   if constexpr (K == 32) {
-    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
-    fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Bw1, 1.0f, CO, CO, K);
     fuse_conv_f32_mul_scalar(conv_src_0, conv_dst_0, Aw0, -1.0f, CO, CO, K);
-    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
-
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
     move_nxkxk_to_dxd<true>(B0, conv_src_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    conv_f32_plain(conv_dst_1, conv_src_1, Bw1, CO, CO, K);
     fuse_conv_f32_mul_scalar(conv_src_1, conv_dst_1, Aw1, -1.0f, CO, CO, K);
     move_nxkxk_to_dxd<false>(B1, conv_src_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
     __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
   } else {
-    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-    move_nxkxk_from_dxd(conv_src_0, conv_dst_0, N, K, CO, K * (CO + 1));
-    fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Bw1, 1.0f, CO, CO, K);
-    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
+    move_nxkxk_to_dxd<false>(conv_src_0, conv_dst_0, N, K, K, K * K, CO, K * (CO + 1));
     fuse_conv_f32_mul_scalar(conv_dst_0, conv_src_0, Aw0, -1.0f, CO, CO, K);
-    move_nxkxk_from_dxd(conv_src_1, conv_dst_1, N, K, CO, K * (CO + 1));
     __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
-
     move_nxkxk_to_dxd<true>(B0, conv_dst_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    conv_f32_plain(conv_dst_1, conv_src_1, Bw1, CO, CO, K);
+    move_nxkxk_to_dxd<false>(conv_src_1, conv_dst_1, N, K, K, K * K, CO, K * (CO + 1));
     fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Aw1, -1.0f, CO, CO, K);
     move_nxkxk_to_dxd<false>(B1, conv_dst_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
     __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
   }
 }
 
-// In-place inversion of TWO contiguous 64x64 strictly lower-triangular matrices:
-//   mats_pair[0..4095]    = A0  ->  (I + A0)^{-1}
-//   mats_pair[4096..8191] = A1  ->  (I + A1)^{-1}
-// scratch_cb: >= 4480 floats (cb0[2048] + cb1[2048] + abcdef[192] + abcdef_ivs[192])
-// weights: WRAM base with [0..8192) B/bank free
-// offsets_192: precomputed by init_4x4_pair_offsets()
 __mlu_func__ inline void invert_two_unit_lower_64_batched(float* mats_pair,
                                                           float* scratch_cb,
                                                           float* weights,
@@ -438,7 +422,6 @@ __mlu_func__ inline void invert_two_unit_lower_64_batched(float* mats_pair,
   float* abcdef_ivs = scratch_cb + 4096 + 192;
   constexpr int kDataNum = 32;
 
-  // 1. Set unit diagonals (1.0f) on BOTH matrices + gather all 32 4x4 sub-blocks via MV
   __bang_write_value(mats_pair, 1, 1.0f, 65 * sizeof(float), 63, 4096 * sizeof(float), 1);
   __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
   __asm__ volatile(
@@ -447,7 +430,6 @@ __mlu_func__ inline void invert_two_unit_lower_64_batched(float* mats_pair,
       : "memory");
   __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
 
-  // 2. Closed-form 7-op SIMD 4x4 inverse across all 32 blocks simultaneously
   float* a = abcdef;
   float* b = a + kDataNum;
   float* c = a + 2 * kDataNum;
@@ -463,23 +445,831 @@ __mlu_func__ inline void invert_two_unit_lower_64_batched(float* mats_pair,
   __bang_fusion(FUSION_FMS, e_ivs, c, f, e, kDataNum, kDataNum);
   __bang_fusion(FUSION_FMS, d_ivs, b, f, d, kDataNum, kDataNum);
   __bang_mul_scalar(a_ivs, a, -1.0f, kDataNum);
-  __bang_fusion(FUSION_FMA, d_ivs, a_ivs, e_ivs, d_ivs, kDataNum, kDataNum);
   __bang_mul_scalar(c_ivs, c, -1.0f, kDataNum);
   __bang_mul_scalar(f_ivs, f, -1.0f, kDataNum);
   __bang_fusion(FUSION_FMS, b_ivs, a, c, b, kDataNum, kDataNum);
+  __bang_fusion(FUSION_FMA, d_ivs, a_ivs, e_ivs, d_ivs, kDataNum, kDataNum);
   __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
 
-  // 3. Scatter inverted 4x4 blocks back into mats_pair (in-order on MV before K=4 trans_tiling!)
   __asm__ volatile(
       "scatter.async.nram.nram.nram.b32.u32 [%[dst]], [%[src]], [%[off]], 192;\n\t"
       ::[dst] "r"(mats_pair), [src] "r"(abcdef_ivs), [off] "r"(offsets_192)
       : "memory");
 
-  // 4. Pipelined 4 -> 8 -> 16 -> 32 -> 64 Schur merges across BOTH matrices simultaneously!
   merge_two_tril_64_step<4>(mat0, mat1, cb0, cb1, weights);
   merge_two_tril_64_step<8>(mat0, mat1, cb0, cb1, weights);
   merge_two_tril_64_step<16>(mat0, mat1, cb0, cb1, weights);
   merge_two_tril_64_step<32>(mat0, mat1, cb0, cb1, weights);
+}
+
+__mlu_func__ inline void init_8x8_offsets(uint32_t* off, int32_t num_mats) {
+  constexpr int32_t D = 64;
+  const int32_t N8 = num_mats * 8;
+  const uint32_t offs6[6] = {
+      (1 * D + 0) * 4u, (2 * D + 0) * 4u, (2 * D + 1) * 4u,
+      (3 * D + 0) * 4u, (3 * D + 1) * 4u, (3 * D + 2) * 4u};
+  for (int32_t m = 0; m < num_mats; ++m) {
+    for (int32_t b = 0; b < 8; ++b) {
+      const int32_t idx = m * 8 + b;
+      const uint32_t base = static_cast<uint32_t>((m * D * D + b * 8 * (D + 1)) * 4);
+      const uint32_t baseC = base + 4 * (D + 1) * 4;
+      for (int32_t f = 0; f < 6; ++f) {
+        off[f * (2 * N8) + idx] = base + offs6[f];
+        off[f * (2 * N8) + N8 + idx] = baseC + offs6[f];
+      }
+      const uint32_t baseB = base + 4 * D * 4;
+      for (int32_t r = 0; r < 4; ++r) {
+        for (int32_t c = 0; c < 4; ++c) {
+          off[(12 + r * 4 + c) * N8 + idx] = baseB + (r * D + c) * 4;
+        }
+      }
+    }
+  }
+}
+
+template <int N8>
+__mlu_func__ inline void simd_inv_8x8_N(float* dst_buf, float* src_buf, float* t_buf, float* tmp6) {
+  constexpr int M4 = 2 * N8;
+  constexpr int R4 = 4 * N8;
+
+  float* a = src_buf;
+  float* b = a + M4;
+  float* c = a + 2 * M4;
+  float* d = a + 3 * M4;
+  float* e = a + 4 * M4;
+  float* f = a + 5 * M4;
+  float* ai = dst_buf;
+  float* bi = ai + M4;
+  float* ci = ai + 2 * M4;
+  float* di = ai + 3 * M4;
+  float* ei = ai + 4 * M4;
+  float* fi = ai + 5 * M4;
+
+  __bang_fusion(FUSION_FMS, ei, c, f, e, M4, M4);
+  __bang_fusion(FUSION_FMS, di, b, f, d, M4, M4);
+  __bang_mul_scalar(ai, a, -1.0f, M4);
+  __bang_mul_scalar(ci, c, -1.0f, M4);
+  __bang_mul_scalar(fi, f, -1.0f, M4);
+  __bang_fusion(FUSION_FMS, bi, a, c, b, M4, M4);
+  __bang_fusion(FUSION_FMA, di, ai, ei, di, M4, M4);
+
+  float* Aa = ai;
+  float* Ab = bi;
+  float* Ac = ci;
+  float* Ad = di;
+  float* Ae = ei;
+  float* Af = fi;
+  float* Ca = ai + N8;
+  float* Cb = bi + N8;
+  float* Cc = ci + N8;
+  float* Cd = di + N8;
+  float* Ce = ei + N8;
+  float* Cf = fi + N8;
+
+  float* B = src_buf + 6 * M4;
+  float* Bi = dst_buf + 6 * M4;
+  float* B0 = B;
+  float* B1 = B + R4;
+  float* B2 = B + 2 * R4;
+  float* B3 = B + 3 * R4;
+  float* T1 = t_buf;
+  float* T2 = t_buf + R4;
+  float* T3 = t_buf + 2 * R4;
+
+  float* tmp0 = tmp6;
+  float* tmp1 = tmp6 + R4;
+  float* tmp2 = tmp6 + 2 * R4;
+  float* tmp3 = tmp6 + 3 * R4;
+  float* tmp4 = tmp6 + 4 * R4;
+  float* tmp5 = tmp6 + 5 * R4;
+
+  __bang_cycle_mul(tmp0, B0, Ca, R4, N8);
+  __bang_cycle_mul(tmp1, B0, Cb, R4, N8);
+  __bang_cycle_mul(tmp2, B1, Cc, R4, N8);
+  __bang_cycle_mul(tmp3, B0, Cd, R4, N8);
+  __bang_cycle_mul(tmp4, B1, Ce, R4, N8);
+  __bang_cycle_mul(tmp5, B2, Cf, R4, N8);
+
+  __bang_add(T1, B1, tmp0, R4);
+  __bang_add(T2, B2, tmp1, R4);
+  __bang_add(T3, B3, tmp3, R4);
+  __bang_add(tmp4, tmp4, tmp5, R4);
+
+  __bang_add(T2, T2, tmp2, R4);
+  __bang_add(T3, T3, tmp4, R4);
+
+  float* Trows[4] = {B0, T1, T2, T3};
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_fusion(FUSION_FMA, Bi + r * R4 + 0 * N8, Trows[r] + 1 * N8, Aa, Trows[r] + 0 * N8, N8, N8);
+  }
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_fusion(FUSION_FMA, Bi + r * R4 + 1 * N8, Trows[r] + 2 * N8, Ac, Trows[r] + 1 * N8, N8, N8);
+  }
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_add_scalar(Bi + r * R4 + 3 * N8, Trows[r] + 3 * N8, 0.0f, N8);
+  }
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_fusion(FUSION_FMA, Bi + r * R4 + 0 * N8, Trows[r] + 2 * N8, Ab, Bi + r * R4 + 0 * N8, N8, N8);
+  }
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_fusion(FUSION_FMA, Bi + r * R4 + 2 * N8, Trows[r] + 3 * N8, Af, Trows[r] + 2 * N8, N8, N8);
+  }
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_fusion(FUSION_FMA, Bi + r * R4 + 1 * N8, Trows[r] + 3 * N8, Ae, Bi + r * R4 + 1 * N8, N8, N8);
+  }
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    __bang_fusion(FUSION_FMA, Bi + r * R4 + 0 * N8, Trows[r] + 3 * N8, Ad, Bi + r * R4 + 0 * N8, N8, N8);
+  }
+  __bang_mul_scalar(Bi, Bi, -1.0f, 16 * N8);
+}
+
+__mlu_func__ inline void simd_inv_8x8_16(float* dst_buf, float* src_buf, float* t_buf) {
+  simd_inv_8x8_N<16>(dst_buf, src_buf, t_buf, t_buf + 192);
+}
+
+template <int N8>
+__mlu_func__ inline void simd_inv_8x8_transposed(float* src_t, float* tmp6) {
+  (void)tmp6;
+  auto S = [src_t](int r, int c) -> float* { return src_t + (r * 8 + c) * N8; };
+#if defined(__BANG_ARCH__) && (__BANG_ARCH__ == 592)
+  asm volatile(".opt_begin inst_pack_lookahead(15, 5);\n\t");
+  asm volatile("vv.begin;\n\t" ::: "memory");
+  vv_float Aa, Ab, Ac, Ad, Ae, Af;
+  vv_float Ca, Cb, Cc, Cd, Ce, Cf;
+  __vv_load(Aa, S(1, 0), N8);
+  __vv_load(Ab, S(2, 0), N8);
+  __vv_load(Ac, S(2, 1), N8);
+  __vv_load(Ad, S(3, 0), N8);
+  __vv_load(Ae, S(3, 1), N8);
+  __vv_load(Af, S(3, 2), N8);
+
+  __vv_load(Ca, S(5, 4), N8);
+  __vv_load(Cb, S(6, 4), N8);
+  __vv_load(Cc, S(6, 5), N8);
+  __vv_load(Cd, S(7, 4), N8);
+  __vv_load(Ce, S(7, 5), N8);
+  __vv_load(Cf, S(7, 6), N8);
+
+  vv_float B00, B01, B02, B03;
+  vv_float B10, B11, B12, B13;
+  vv_float B20, B21, B22, B23;
+  vv_float B30, B31, B32, B33;
+  __vv_load(B00, S(4, 0), N8);
+  __vv_load(B01, S(4, 1), N8);
+  __vv_load(B02, S(4, 2), N8);
+  __vv_load(B03, S(4, 3), N8);
+  __vv_load(B10, S(5, 0), N8);
+  __vv_load(B11, S(5, 1), N8);
+  __vv_load(B12, S(5, 2), N8);
+  __vv_load(B13, S(5, 3), N8);
+  __vv_load(B20, S(6, 0), N8);
+  __vv_load(B21, S(6, 1), N8);
+  __vv_load(B22, S(6, 2), N8);
+  __vv_load(B23, S(6, 3), N8);
+  __vv_load(B30, S(7, 0), N8);
+  __vv_load(B31, S(7, 1), N8);
+  __vv_load(B32, S(7, 2), N8);
+  __vv_load(B33, S(7, 3), N8);
+
+  // Invert 4x4 A and C in registers
+  vv_float nAe, num_ce, nAd, nCd, nAb, nCb;
+  __vv_neg(nAe, Ae);
+  __vv_neg(num_ce, Ce);
+  __vv_neg(nAd, Ad);
+  __vv_neg(nCd, Cd);
+  __vv_neg(nAb, Ab);
+  __vv_neg(nCb, Cb);
+
+  __vv_fma(Ae, Ac, Af, nAe);
+  __vv_fma(Ce, Cc, Cf, num_ce);
+  __vv_fma(Ad, Ab, Af, nAd);
+  __vv_fma(Cd, Cb, Cf, nCd);
+  __vv_fma(Ab, Aa, Ac, nAb);
+  __vv_fma(Cb, Ca, Cc, nCb);
+
+  __vv_neg(Aa, Aa);
+  __vv_neg(Ca, Ca);
+  __vv_neg(Ac, Ac);
+  __vv_neg(Cc, Cc);
+  __vv_neg(Af, Af);
+  __vv_neg(Cf, Cf);
+
+  __vv_fma(Ad, Aa, Ae, Ad);
+  __vv_fma(Cd, Ca, Ce, Cd);
+
+  // Negate B
+  __vv_neg(B00, B00); __vv_neg(B01, B01); __vv_neg(B02, B02); __vv_neg(B03, B03);
+  __vv_neg(B10, B10); __vv_neg(B11, B11); __vv_neg(B12, B12); __vv_neg(B13, B13);
+  __vv_neg(B20, B20); __vv_neg(B21, B21); __vv_neg(B22, B22); __vv_neg(B23, B23);
+  __vv_neg(B30, B30); __vv_neg(B31, B31); __vv_neg(B32, B32); __vv_neg(B33, B33);
+
+  // Store A_inv and C_inv early
+  __vv_store(S(1, 0), Aa, N8);
+  __vv_store(S(2, 0), Ab, N8);
+  __vv_store(S(2, 1), Ac, N8);
+  __vv_store(S(3, 0), Ad, N8);
+  __vv_store(S(3, 1), Ae, N8);
+  __vv_store(S(3, 2), Af, N8);
+
+  __vv_store(S(5, 4), Ca, N8);
+  __vv_store(S(6, 4), Cb, N8);
+  __vv_store(S(6, 5), Cc, N8);
+  __vv_store(S(7, 4), Cd, N8);
+  __vv_store(S(7, 5), Ce, N8);
+  __vv_store(S(7, 6), Cf, N8);
+
+  // T = C_inv * (-B) in-place (zero-RAW interleaved across rows 3/2/1)
+  __vv_fma(B30, Cf, B20, B30); __vv_fma(B31, Cf, B21, B31); __vv_fma(B32, Cf, B22, B32); __vv_fma(B33, Cf, B23, B33);
+  __vv_fma(B20, Cc, B10, B20); __vv_fma(B21, Cc, B11, B21); __vv_fma(B22, Cc, B12, B22); __vv_fma(B23, Cc, B13, B23);
+  __vv_fma(B30, Ce, B10, B30); __vv_fma(B31, Ce, B11, B31); __vv_fma(B32, Ce, B12, B32); __vv_fma(B33, Ce, B13, B33);
+  __vv_fma(B10, Ca, B00, B10); __vv_fma(B11, Ca, B01, B11); __vv_fma(B12, Ca, B02, B12); __vv_fma(B13, Ca, B03, B13);
+  __vv_fma(B20, Cb, B00, B20); __vv_fma(B21, Cb, B01, B21); __vv_fma(B22, Cb, B02, B22); __vv_fma(B23, Cb, B03, B23);
+  __vv_fma(B30, Cd, B00, B30); __vv_fma(B31, Cd, B01, B31); __vv_fma(B32, Cd, B02, B32); __vv_fma(B33, Cd, B03, B33);
+
+  // Bi = T * A_inv in-place: col0 -> col1 -> col2
+  __vv_fma(B00, B01, Aa, B00); __vv_fma(B10, B11, Aa, B10); __vv_fma(B20, B21, Aa, B20); __vv_fma(B30, B31, Aa, B30);
+  __vv_fma(B01, B02, Ac, B01); __vv_fma(B11, B12, Ac, B11); __vv_fma(B21, B22, Ac, B21); __vv_fma(B31, B32, Ac, B31);
+  __vv_fma(B00, B02, Ab, B00); __vv_fma(B10, B12, Ab, B10); __vv_fma(B20, B22, Ab, B20); __vv_fma(B30, B32, Ab, B30);
+  __vv_fma(B02, B03, Af, B02); __vv_fma(B12, B13, Af, B12); __vv_fma(B22, B23, Af, B22); __vv_fma(B32, B33, Af, B32);
+  __vv_fma(B01, B03, Ae, B01); __vv_fma(B11, B13, Ae, B11); __vv_fma(B21, B23, Ae, B21); __vv_fma(B31, B33, Ae, B31);
+  __vv_fma(B00, B03, Ad, B00); __vv_fma(B10, B13, Ad, B10); __vv_fma(B20, B23, Ad, B20); __vv_fma(B30, B33, Ad, B30);
+
+  // Store Bi and diagonal 1.0f
+  vv_float vOne;
+  __vv_move(vOne, 1.0f);
+  __vv_store(S(4, 0), B00, N8); __vv_store(S(4, 1), B01, N8); __vv_store(S(4, 2), B02, N8); __vv_store(S(4, 3), B03, N8);
+  __vv_store(S(5, 0), B10, N8); __vv_store(S(5, 1), B11, N8); __vv_store(S(5, 2), B12, N8); __vv_store(S(5, 3), B13, N8);
+  __vv_store(S(6, 0), B20, N8); __vv_store(S(6, 1), B21, N8); __vv_store(S(6, 2), B22, N8); __vv_store(S(6, 3), B23, N8);
+  __vv_store(S(7, 0), B30, N8); __vv_store(S(7, 1), B31, N8); __vv_store(S(7, 2), B32, N8); __vv_store(S(7, 3), B33, N8);
+
+  __vv_store(S(0, 0), vOne, N8);
+  __vv_store(S(1, 1), vOne, N8);
+  __vv_store(S(2, 2), vOne, N8);
+  __vv_store(S(3, 3), vOne, N8);
+  __vv_store(S(4, 4), vOne, N8);
+  __vv_store(S(5, 5), vOne, N8);
+  __vv_store(S(6, 6), vOne, N8);
+  __vv_store(S(7, 7), vOne, N8);
+  asm volatile("vv.end;\n\t" ::: "memory");
+  asm volatile(".opt_end;\n\t");
+#endif
+}
+
+template <int K, bool PRELOADED, bool PRELOAD_NEXT, bool M1_FROM_BLK8 = false>
+__mlu_func__ inline void merge_two_tril_64_pipe(float* mat0,
+                                                float* mat1,
+                                                float* cb0,
+                                                float* cb1,
+                                                float* wram_base,
+                                                const float* blk8_base = nullptr) {
+  constexpr int DIM = 64;
+  constexpr int CO = 32;
+  constexpr int N = DIM / (K * 2);
+  constexpr int tril_stride = K * (DIM + 1) * 2;
+  constexpr int pad_k = ((K + 15) / 16) * 16;
+  constexpr int LT_ROW_NUM = 4;
+  constexpr int wram_batch_stride = 1024;
+
+  float* A0 = mat0;
+  float* B0 = A0 + K * DIM;
+  float* C0 = A0 + K * (DIM + 1);
+  float* A1 = mat1;
+  float* B1 = A1 + K * DIM;
+  float* C1 = A1 + K * (DIM + 1);
+  float* Aw0 = wram_base;
+  float* Bw0 = Aw0 + LT_ROW_NUM * pad_k;
+  float* Aw1 = wram_base + wram_batch_stride;
+  float* Bw1 = Aw1 + LT_ROW_NUM * pad_k;
+  float* conv_src_0 = cb0;
+  float* conv_dst_0 = cb0 + CO * CO;
+  float* conv_src_1 = cb1;
+  float* conv_dst_1 = cb1 + CO * CO;
+
+  if constexpr (!PRELOADED) {
+    if constexpr (K == 16) {
+      trans_tiling_ab16_co16(Aw0, A0);
+    } else {
+      trans_tiling_ab_to_wram_64<K>(Aw0, A0);
+      if constexpr (K != 32) {
+        move_nxkxk_from_dxd(conv_src_0, C0, N, K, DIM, tril_stride);
+      }
+    }
+  }
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+
+  if constexpr (K == 16) {
+    // Zero-copy strided conv reads C0 directly from mat0 (wi=61, sw=4 => 16 rows at stride 64 floats)!
+    conv_f32_strided(conv_dst_0,       C0,               Aw0 + 64,  61, 4, 16, 16);
+    trans_tiling_ab16_co16(Aw1, A1);
+    conv_f32_strided(conv_dst_0 + 256, C0 + tril_stride, Aw0 + 192, 61, 4, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_0,       conv_dst_0,       Aw0,       -1.0f, 16, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_0 + 256, conv_dst_0 + 256, Aw0 + 128, -1.0f, 16, 16, 16);
+    move_nxkxk_to_dxd<false>(B0, conv_src_0, 2, 16, DIM, tril_stride, 16, 256);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+    if constexpr (PRELOAD_NEXT) {
+      trans_tiling_ab_to_wram_64<32>(Aw0, mat0);
+    }
+    conv_f32_strided(conv_dst_1,       C1,               Aw1 + 64,  61, 4, 16, 16);
+    conv_f32_strided(conv_dst_1 + 256, C1 + tril_stride, Aw1 + 192, 61, 4, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_1,       conv_dst_1,       Aw1,       -1.0f, 16, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_1 + 256, conv_dst_1 + 256, Aw1 + 128, -1.0f, 16, 16, 16);
+    move_nxkxk_to_dxd<false>(B1, conv_src_1, 2, 16, DIM, tril_stride, 16, 256);
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  } else {
+    if constexpr (K == 32) {
+      // Zero-copy strided conv reads C0/C1 directly from mat0/mat1 + MV-overlapped B0 writeback!
+      conv_f32_strided(conv_dst_0, C0, Bw0, 63, 2, CO, K);
+      trans_tiling_ab_to_wram_64<K>(Aw1, A1);
+      fuse_conv_f32_mul_scalar(conv_src_0, conv_dst_0, Aw0, -1.0f, CO, CO, K);
+      __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+      __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+      __memcpy_async(B0, conv_src_0, 32 * sizeof(float), NRAM2NRAM,
+                     64 * sizeof(float), 32 * sizeof(float), 31);
+
+      conv_f32_strided(conv_dst_1, C1, Bw1, 63, 2, CO, K);
+      fuse_conv_f32_mul_scalar(conv_src_1, conv_dst_1, Aw1, -1.0f, CO, CO, K);
+      move_nxkxk_to_dxd<false>(B1, conv_src_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
+      __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+      __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    } else if constexpr (K == 8 && M1_FROM_BLK8) {
+      // Zero-copy K=8: B8 already preloaded during 8x8 SIMD; overlap A8(m1) + MV wb(mat1) with m0 K=8!
+      const float* blk8_m0 = blk8_base;
+      const float* blk8_m1 = blk8_base + 512;
+      conv_f32_plain(conv_dst_0 +   0, blk8_m0 +  64, Aw0 +  64, 8, 8, 8);
+      trans_tiling_a8_only(Aw1, blk8_m1);
+      move_nxkxk_to_dxd<true>(mat1, blk8_m1, 8, 8, DIM, 8 * 65, 8, 64);
+      conv_f32_plain(conv_dst_0 +  64, blk8_m0 + 192, Aw0 + 192, 8, 8, 8);
+      conv_f32_plain(conv_dst_0 + 128, blk8_m0 + 320, Aw0 + 320, 8, 8, 8);
+      conv_f32_plain(conv_dst_0 + 192, blk8_m0 + 448, Aw0 + 448, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_0 +   0, conv_dst_0 +   0, Aw0 +   0, -1.0f, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_0 +  64, conv_dst_0 +  64, Aw0 + 128, -1.0f, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_0 + 128, conv_dst_0 + 128, Aw0 + 256, -1.0f, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_0 + 192, conv_dst_0 + 192, Aw0 + 384, -1.0f, 8, 8, 8);
+      move_nxkxk_to_dxd<false>(B0, conv_src_0, 4, 8, DIM, tril_stride, 8, 64);
+      __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+      __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+      if constexpr (PRELOAD_NEXT) {
+        trans_tiling_ab16_co16(Aw0, mat0);
+      }
+      conv_f32_plain(conv_dst_1 +   0, blk8_m1 +  64, Aw1 +  64, 8, 8, 8);
+      conv_f32_plain(conv_dst_1 +  64, blk8_m1 + 192, Aw1 + 192, 8, 8, 8);
+      conv_f32_plain(conv_dst_1 + 128, blk8_m1 + 320, Aw1 + 320, 8, 8, 8);
+      conv_f32_plain(conv_dst_1 + 192, blk8_m1 + 448, Aw1 + 448, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_1 +   0, conv_dst_1 +   0, Aw1 +   0, -1.0f, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_1 +  64, conv_dst_1 +  64, Aw1 + 128, -1.0f, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_1 + 128, conv_dst_1 + 128, Aw1 + 256, -1.0f, 8, 8, 8);
+      fuse_conv_f32_mul_scalar(conv_src_1 + 192, conv_dst_1 + 192, Aw1 + 384, -1.0f, 8, 8, 8);
+      move_nxkxk_to_dxd<false>(B1, conv_src_1, 4, 8, DIM, tril_stride, 8, 64);
+      __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    } else {
+      conv_f32_plain(conv_dst_0, conv_src_0, Bw0, CO, CO, K);
+      trans_tiling_ab_to_wram_64<K>(Aw1, A1);
+      move_nxkxk_from_dxd(conv_src_1, C1, N, K, DIM, tril_stride);
+      move_nxkxk_to_dxd<false>(conv_src_0, conv_dst_0, N, K, K, K * K, CO, K * (CO + 1));
+      fuse_conv_f32_mul_scalar(conv_dst_0, conv_src_0, Aw0, -1.0f, CO, CO, K);
+      move_nxkxk_to_dxd<false>(B0, conv_dst_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+      __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+      __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+      if constexpr (PRELOAD_NEXT) {
+        constexpr int NK = K * 2;
+        if constexpr (NK == 16) {
+          trans_tiling_ab16_co16(Aw0, mat0);
+        } else {
+          trans_tiling_ab_to_wram_64<NK>(Aw0, mat0);
+        }
+      }
+      conv_f32_plain(conv_dst_1, conv_src_1, Bw1, CO, CO, K);
+      move_nxkxk_to_dxd<false>(conv_src_1, conv_dst_1, N, K, K, K * K, CO, K * (CO + 1));
+      fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Aw1, -1.0f, CO, CO, K);
+      move_nxkxk_to_dxd<false>(B1, conv_dst_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
+      __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    }
+  }
+}
+
+__mlu_func__ inline void invert_two_unit_lower_64_v2(float* mats_pair,
+                                                     float* scratch_cb,
+                                                     float* weights,
+                                                     const uint32_t* off448) {
+  (void)off448;
+  float* mat0 = mats_pair;
+  float* mat1 = mats_pair + 4096;
+  float* cb0 = scratch_cb;                 // [0..2048)
+  float* cb1 = scratch_cb + 2048;          // [2048..4096)
+  float* blk8 = scratch_cb + 4096;         // [4096..5120) = 16 x 64
+  float* src_t = scratch_cb + 5120;        // [5120..6144) = 64 x 16
+  float* tmp6 = scratch_cb + 6144;         // [6144..6528) < 8192
+
+  // Overlap K=8 B8 WRAM preloads (untouched by 8x8 inv!) on MV with 8x8 SIMD inverse!
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  trans_tiling_b8_only(weights,        mat0 + 8 * 64);
+  trans_tiling_b8_only(weights + 1024, mat1 + 8 * 64);
+
+  move_nxkxk_to_dxd<false>(blk8, mat0, 8, 8, 8, 64, 64, 8 * 65);
+  move_nxkxk_to_dxd<false>(blk8 + 512, mat1, 8, 8, 8, 64, 64, 8 * 65);
+  __bang_transpose(src_t, blk8, 16, 64);
+  simd_inv_8x8_transposed<16>(src_t, tmp6);
+  __bang_transpose(blk8, src_t, 64, 16);
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+  // Overlap K=8 mat0 A8-only MV load (~50 cyc) with CSIMD mat0 writeback (~69 cyc); mat1 wb+A8 overlap with m0 K=8!
+  trans_tiling_a8_only(weights, blk8);
+  move_nxkxk_to_dxd<false>(mat0, blk8, 8, 8, 64, 8 * 65, 8, 64);
+
+  merge_two_tril_64_pipe<8, true, true, true>(mat0, mat1, cb0, cb1, weights, blk8);
+  merge_two_tril_64_pipe<16, true, true>(mat0, mat1, cb0, cb1, weights);
+  merge_two_tril_64_pipe<32, true, false>(mat0, mat1, cb0, cb1, weights);
+}
+
+template <int K, bool PRELOADED_M0, bool PRELOAD_NEXT_M0>
+__mlu_func__ inline void merge_three_tril_64_pipe(float* mat0,
+                                                  float* mat1,
+                                                  float* mat2,
+                                                  float* cb0,
+                                                  float* cb1,
+                                                  float* cb2,
+                                                  float* wram_base) {
+  constexpr int DIM = 64;
+  constexpr int CO = 32;
+  constexpr int N = DIM / (K * 2);
+  constexpr int tril_stride = K * (DIM + 1) * 2;
+  constexpr int pad_k = ((K + 15) / 16) * 16;
+  constexpr int LT_ROW_NUM = 4;
+
+  float* A0 = mat0;
+  float* B0 = A0 + K * DIM;
+  float* C0 = A0 + K * (DIM + 1);
+  float* A1 = mat1;
+  float* B1 = A1 + K * DIM;
+  float* C1 = A1 + K * (DIM + 1);
+  float* A2 = mat2;
+  float* B2 = A2 + K * DIM;
+  float* C2 = A2 + K * (DIM + 1);
+
+  float* Aw0 = wram_base;
+  float* Bw0 = Aw0 + LT_ROW_NUM * pad_k;
+  float* Aw2 = wram_base + 512;
+  float* Bw2 = Aw2 + LT_ROW_NUM * pad_k;
+  float* Aw1 = wram_base + 1024;
+  float* Bw1 = Aw1 + LT_ROW_NUM * pad_k;
+
+  float* conv_src_0 = cb0;
+  float* conv_dst_0 = cb0 + CO * CO;
+  float* conv_src_1 = cb1;
+  float* conv_dst_1 = cb1 + CO * CO;
+  float* conv_src_2 = cb2;
+  float* conv_dst_2 = cb2 + CO * CO;
+
+  if constexpr (!PRELOADED_M0) {
+    trans_tiling_ab_to_wram_64<K>(Aw0, A0);
+    move_nxkxk_from_dxd(conv_src_0, C0, N, K, DIM, tril_stride);
+  }
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+
+  conv_f32_plain(conv_dst_0, conv_src_0, Bw0, CO, CO, K);
+  trans_tiling_ab_to_wram_64<K>(Aw1, A1);
+  move_nxkxk_from_dxd(conv_src_1, C1, N, K, DIM, tril_stride);
+  trans_tiling_ab_to_wram_64<K>(Aw2, A2);
+  move_nxkxk_from_dxd(conv_src_2, C2, N, K, DIM, tril_stride);
+
+  if constexpr (K == 32) {
+    fuse_conv_f32_mul_scalar(conv_src_0, conv_dst_0, Aw0, -1.0f, CO, CO, K);
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+    move_nxkxk_to_dxd<true>(B0, conv_src_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    conv_f32_plain(conv_dst_1, conv_src_1, Bw1, CO, CO, K);
+    fuse_conv_f32_mul_scalar(conv_src_1, conv_dst_1, Aw1, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B1, conv_src_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    conv_f32_plain(conv_dst_2, conv_src_2, Bw2, CO, CO, K);
+    fuse_conv_f32_mul_scalar(conv_src_2, conv_dst_2, Aw2, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B2, conv_src_2, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+  } else {
+    move_nxkxk_to_dxd<false>(conv_src_0, conv_dst_0, N, K, K, K * K, CO, K * (CO + 1));
+    fuse_conv_f32_mul_scalar(conv_dst_0, conv_src_0, Aw0, -1.0f, CO, CO, K);
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+    move_nxkxk_to_dxd<true>(B0, conv_dst_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    if constexpr (PRELOAD_NEXT_M0) {
+      constexpr int NK = K * 2;
+      constexpr int NN = DIM / (NK * 2);
+      constexpr int Nts = NK * (DIM + 1) * 2;
+      trans_tiling_ab_to_wram_64<NK>(Aw0, mat0);
+      move_nxkxk_from_dxd(conv_src_0, mat0 + NK * (DIM + 1), NN, NK, DIM, Nts);
+    }
+    conv_f32_plain(conv_dst_1, conv_src_1, Bw1, CO, CO, K);
+    move_nxkxk_to_dxd<false>(conv_src_1, conv_dst_1, N, K, K, K * K, CO, K * (CO + 1));
+    fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Aw1, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B1, conv_dst_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
+
+    conv_f32_plain(conv_dst_2, conv_src_2, Bw2, CO, CO, K);
+    move_nxkxk_to_dxd<false>(conv_src_2, conv_dst_2, N, K, K, K * K, CO, K * (CO + 1));
+    fuse_conv_f32_mul_scalar(conv_dst_2, conv_src_2, Aw2, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B2, conv_dst_2, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  }
+}
+
+template <int K, bool UNPACK_M2, bool PRELOAD_NEXT_M01, bool M2_FROM_BLK8 = false>
+__mlu_func__ inline void merge_three_tril_64_pingpong(float* mat0,
+                                                      float* mat1,
+                                                      float* mat2,
+                                                      float* cb0,
+                                                      float* cb1,
+                                                      float* cb2,
+                                                      float* wram_base,
+                                                      float* dst2_pad,
+                                                      float* dst2_pack,
+                                                      const uint32_t* off224,
+                                                      const float* blk8_base = nullptr) {
+  constexpr int DIM = 64;
+  constexpr int CO = 32;
+  constexpr int N = DIM / (K * 2);
+  constexpr int tril_stride = K * (DIM + 1) * 2;
+  constexpr int pad_k = ((K + 15) / 16) * 16;
+  constexpr int LT_ROW_NUM = 4;
+
+  float* A0 = mat0;
+  float* B0 = A0 + K * DIM;
+  float* C0 = A0 + K * (DIM + 1);
+  float* A1 = mat1;
+  float* B1 = A1 + K * DIM;
+  float* C1 = A1 + K * (DIM + 1);
+  float* A2 = mat2;
+  float* B2 = A2 + K * DIM;
+  float* C2 = A2 + K * (DIM + 1);
+
+  float* Aw0 = wram_base;
+  float* Bw0 = Aw0 + LT_ROW_NUM * pad_k;
+  float* Aw2 = wram_base + 512;
+  float* Bw2 = Aw2 + LT_ROW_NUM * pad_k;
+  float* Aw1 = wram_base + 1024;
+  float* Bw1 = Aw1 + LT_ROW_NUM * pad_k;
+
+  float* conv_src_0 = cb0;
+  float* conv_dst_0 = cb0 + CO * CO;
+  float* conv_src_1 = cb1;
+  float* conv_dst_1 = cb1 + CO * CO;
+  float* conv_src_2 = cb2;
+  float* conv_dst_2 = cb2 + CO * CO;
+
+  if constexpr (UNPACK_M2) {
+    __memcpy_async(dst2_pack, dst2_pad, 8 * sizeof(float), NRAM2NRAM,
+                   8 * sizeof(float), 16 * sizeof(float), 27);
+    __asm__ volatile(
+        "scatter.async.nram.nram.nram.b32.u32 [%[d]], [%[s]], [%[o]], 224;\n\t"
+        ::[d] "r"(mat2), [s] "r"(dst2_pack), [o] "r"(off224)
+        : "memory");
+  }
+  if constexpr (M2_FROM_BLK8 && K == 8) {
+    // Aw0, Aw1, Aw2 already in WRAM (B8 preloaded during 8x8 SIMD, A8 loaded right after trans_out)!
+    // Offload mat1 diagonal writeback to MV overlapped with m0 K=8 compute!
+    move_nxkxk_to_dxd<true>(mat1, blk8_base + 512, 8, 8, DIM, 8 * 65, 8, 64);
+  } else if constexpr (K == 16) {
+    trans_tiling_ab16_co16(Aw2, A2);
+  } else {
+    trans_tiling_ab_to_wram_64<K>(Aw2, A2);
+  }
+
+  if constexpr (K == 32) {
+    // Zero-copy strided conv + interleave m0/m1/m2 + non-blocking MV B0/B1 (drain Aw2 BEFORE B0 MV copy!)
+    conv_f32_strided(conv_dst_0, C0, Bw0, 63, 2, CO, K);
+    conv_f32_strided(conv_dst_1, C1, Bw1, 63, 2, CO, K);
+    fuse_conv_f32_mul_scalar(conv_src_0, conv_dst_0, Aw0, -1.0f, CO, CO, K);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    __memcpy_async(B0, conv_src_0, 32 * sizeof(float), NRAM2NRAM,
+                   64 * sizeof(float), 32 * sizeof(float), 31);
+
+    conv_f32_strided(conv_dst_2, C2, Bw2, 63, 2, CO, K);
+    fuse_conv_f32_mul_scalar(conv_src_1, conv_dst_1, Aw1, -1.0f, CO, CO, K);
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    __memcpy_async(B1, conv_src_1, 32 * sizeof(float), NRAM2NRAM,
+                   64 * sizeof(float), 32 * sizeof(float), 31);
+
+    fuse_conv_f32_mul_scalar(conv_src_2, conv_dst_2, Aw2, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B2, conv_src_2, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  } else if constexpr (K == 16) {
+    // Interleave m0/m1/m2 conv1 & conv2 to eliminate LT->LT RAW bubbles!
+    conv_f32_strided(conv_dst_0,       C0,               Aw0 + 64,  61, 4, 16, 16);
+    conv_f32_strided(conv_dst_0 + 256, C0 + tril_stride, Aw0 + 192, 61, 4, 16, 16);
+    conv_f32_strided(conv_dst_1,       C1,               Aw1 + 64,  61, 4, 16, 16);
+    conv_f32_strided(conv_dst_1 + 256, C1 + tril_stride, Aw1 + 192, 61, 4, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_0,       conv_dst_0,       Aw0,       -1.0f, 16, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_0 + 256, conv_dst_0 + 256, Aw0 + 128, -1.0f, 16, 16, 16);
+    move_nxkxk_to_dxd<false>(B0, conv_src_0, 2, 16, DIM, tril_stride, 16, 256);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+    if constexpr (PRELOAD_NEXT_M01) {
+      trans_tiling_ab_to_wram_64<32>(Aw0, mat0);
+    }
+
+    conv_f32_strided(conv_dst_2,       C2,               Aw2 + 64,  61, 4, 16, 16);
+    conv_f32_strided(conv_dst_2 + 256, C2 + tril_stride, Aw2 + 192, 61, 4, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_1,       conv_dst_1,       Aw1,       -1.0f, 16, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_1 + 256, conv_dst_1 + 256, Aw1 + 128, -1.0f, 16, 16, 16);
+    move_nxkxk_to_dxd<false>(B1, conv_src_1, 2, 16, DIM, tril_stride, 16, 256);
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+    if constexpr (PRELOAD_NEXT_M01) {
+      trans_tiling_ab_to_wram_64<32>(Aw1, mat1);
+    }
+    fuse_conv_f32_mul_scalar(conv_src_2,       conv_dst_2,       Aw2,       -1.0f, 16, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src_2 + 256, conv_dst_2 + 256, Aw2 + 128, -1.0f, 16, 16, 16);
+    move_nxkxk_to_dxd<false>(B2, conv_src_2, 2, 16, DIM, tril_stride, 16, 256);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  } else {
+    // Zero-copy K=8: read C0/C1/C2 directly from contiguous odd blocks in blk8!
+    // Note: blk8_base == cb2 == scratch_cb+4096; blk8 uses [4096..5632), so place mat2 conv_dst/out at +1536/+1792 (< 6144)!
+    const float* blk8_m0 = blk8_base;
+    const float* blk8_m1 = blk8_base + 512;
+    const float* blk8_m2 = blk8_base + 1024;
+    float* c2_dst = cb2 + 1536;
+    float* c2_out = cb2 + 1792;
+
+    conv_f32_plain(conv_dst_0 +   0, blk8_m0 +  64, Aw0 +  64, 8, 8, 8);
+    conv_f32_plain(conv_dst_0 +  64, blk8_m0 + 192, Aw0 + 192, 8, 8, 8);
+    conv_f32_plain(conv_dst_0 + 128, blk8_m0 + 320, Aw0 + 320, 8, 8, 8);
+    conv_f32_plain(conv_dst_0 + 192, blk8_m0 + 448, Aw0 + 448, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_0 +   0, conv_dst_0 +   0, Aw0 +   0, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_0 +  64, conv_dst_0 +  64, Aw0 + 128, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_0 + 128, conv_dst_0 + 128, Aw0 + 256, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_0 + 192, conv_dst_0 + 192, Aw0 + 384, -1.0f, 8, 8, 8);
+    move_nxkxk_to_dxd<false>(B0, conv_src_0, 4, 8, DIM, tril_stride, 8, 64);
+
+    // Ensure MV wb(mat1) is done (already finished during m0!) before m1 writes B1 (racecheck-clean!)
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    if constexpr (PRELOAD_NEXT_M01) {
+      trans_tiling_ab16_co16(Aw0, mat0);
+    }
+    if constexpr (M2_FROM_BLK8) {
+      move_nxkxk_to_dxd<true>(mat2, blk8_m2, 8, 8, DIM, 8 * 65, 8, 64);
+    }
+
+    conv_f32_plain(conv_dst_1 +   0, blk8_m1 +  64, Aw1 +  64, 8, 8, 8);
+    conv_f32_plain(conv_dst_1 +  64, blk8_m1 + 192, Aw1 + 192, 8, 8, 8);
+    conv_f32_plain(conv_dst_1 + 128, blk8_m1 + 320, Aw1 + 320, 8, 8, 8);
+    conv_f32_plain(conv_dst_1 + 192, blk8_m1 + 448, Aw1 + 448, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_1 +   0, conv_dst_1 +   0, Aw1 +   0, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_1 +  64, conv_dst_1 +  64, Aw1 + 128, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_1 + 128, conv_dst_1 + 128, Aw1 + 256, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src_1 + 192, conv_dst_1 + 192, Aw1 + 384, -1.0f, 8, 8, 8);
+    move_nxkxk_to_dxd<false>(B1, conv_src_1, 4, 8, DIM, tril_stride, 8, 64);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+    if constexpr (PRELOAD_NEXT_M01) {
+      trans_tiling_ab16_co16(Aw1, mat1);
+    }
+    conv_f32_plain(c2_dst +   0, blk8_m2 +  64, Aw2 +  64, 8, 8, 8);
+    conv_f32_plain(c2_dst +  64, blk8_m2 + 192, Aw2 + 192, 8, 8, 8);
+    conv_f32_plain(c2_dst + 128, blk8_m2 + 320, Aw2 + 320, 8, 8, 8);
+    conv_f32_plain(c2_dst + 192, blk8_m2 + 448, Aw2 + 448, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(c2_out +   0, c2_dst +   0, Aw2 +   0, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(c2_out +  64, c2_dst +  64, Aw2 + 128, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(c2_out + 128, c2_dst + 128, Aw2 + 256, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(c2_out + 192, c2_dst + 192, Aw2 + 384, -1.0f, 8, 8, 8);
+    move_nxkxk_to_dxd<false>(B2, c2_out, 4, 8, DIM, tril_stride, 8, 64);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  }
+}
+
+__mlu_func__ inline void invert_three_unit_lower_64_v2(float* mat0,
+                                                       float* mat1,
+                                                       float* mat2,
+                                                       float* scratch_cb,
+                                                       float* weights,
+                                                       const uint32_t* off448,
+                                                       const uint32_t* off224) {
+  (void)off448;
+  float* cb0 = scratch_cb;                 // [0..2048)
+  float* cb1 = scratch_cb + 2048;          // [2048..4096)
+  float* cb2 = scratch_cb + 4096;          // [4096..6144)
+
+  float* blk8  = scratch_cb + 4096;        // [4096..5632) = 24 x 64
+  float* src_t = scratch_cb + 6144;        // [6144..7680) = 64 x 24
+  float* tmp6  = scratch_cb;               // [0..768)
+
+  // Overlap K=8 B8 WRAM preloads for ALL 3 mats on MV with 24x64 8x8 SIMD inverse!
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  trans_tiling_b8_only(weights,        mat0 + 8 * 64);
+  trans_tiling_b8_only(weights + 1024, mat1 + 8 * 64);
+  trans_tiling_b8_only(weights + 512,  mat2 + 8 * 64);
+
+  move_nxkxk_to_dxd<false>(blk8,        mat0, 8, 8, 8, 64, 64, 8 * 65);
+  move_nxkxk_to_dxd<false>(blk8 + 512,  mat1, 8, 8, 8, 64, 64, 8 * 65);
+  move_nxkxk_to_dxd<false>(blk8 + 1024, mat2, 8, 8, 8, 64, 64, 8 * 65);
+  __bang_transpose(src_t, blk8, 24, 64);
+  simd_inv_8x8_transposed<24>(src_t, tmp6);
+  __bang_transpose(blk8, src_t, 64, 24);
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+  // Load A8-only for ALL 3 mats on MV overlapped with CSIMD mat0 writeback; mat1/mat2 wb offloaded to MV in K=8!
+  trans_tiling_a8_only(weights,        blk8);
+  trans_tiling_a8_only(weights + 1024, blk8 + 512);
+  trans_tiling_a8_only(weights + 512,  blk8 + 1024);
+  move_nxkxk_to_dxd<false>(mat0, blk8, 8, 8, 64, 8 * 65, 8, 64);
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+
+  merge_three_tril_64_pingpong<8, false, true, true>(mat0, mat1, mat2, cb0, cb1, cb2, weights, nullptr, nullptr, off224, blk8);
+  merge_three_tril_64_pingpong<16, false, true>(mat0, mat1, mat2, cb0, cb1, cb2, weights, nullptr, nullptr, off224);
+  merge_three_tril_64_pingpong<32, false, false>(mat0, mat1, mat2, cb0, cb1, cb2, weights, nullptr, nullptr, off224);
+}
+
+
+template <int K>
+__mlu_func__ inline void merge_one_tril_64_step(float* mat, float* cb, float* wram_base, bool preloaded, const float* blk8 = nullptr) {
+  constexpr int DIM = 64;
+  constexpr int CO = 32;
+  constexpr int N = DIM / (K * 2);
+  constexpr int tril_stride = K * (DIM + 1) * 2;
+  constexpr int pad_k = ((K + 15) / 16) * 16;
+  constexpr int LT_ROW_NUM = 4;
+  float* A = mat;
+  float* B = A + K * DIM;
+  float* C = A + K * (DIM + 1);
+  float* Aw = wram_base;
+  float* Bw = Aw + LT_ROW_NUM * pad_k;
+  float* conv_src = cb;
+  float* conv_dst = cb + CO * CO;
+  if (!preloaded) {
+    if constexpr (K == 16) {
+      trans_tiling_ab16_co16(Aw, A);
+    } else {
+      trans_tiling_ab_to_wram_64<K>(Aw, A);
+    }
+  }
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+  if constexpr (K == 8) {
+    conv_f32_plain(conv_dst +   0, blk8 +  64, Aw +  64, 8, 8, 8);
+    conv_f32_plain(conv_dst +  64, blk8 + 192, Aw + 192, 8, 8, 8);
+    conv_f32_plain(conv_dst + 128, blk8 + 320, Aw + 320, 8, 8, 8);
+    conv_f32_plain(conv_dst + 192, blk8 + 448, Aw + 448, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src +   0, conv_dst +   0, Aw +   0, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src +  64, conv_dst +  64, Aw + 128, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src + 128, conv_dst + 128, Aw + 256, -1.0f, 8, 8, 8);
+    fuse_conv_f32_mul_scalar(conv_src + 192, conv_dst + 192, Aw + 384, -1.0f, 8, 8, 8);
+    move_nxkxk_to_dxd<false>(B, conv_src, 4, 8, DIM, tril_stride, 8, 64);
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  } else if constexpr (K == 16) {
+    conv_f32_strided(conv_dst,       C,               Aw + 64,  61, 4, 16, 16);
+    conv_f32_strided(conv_dst + 256, C + tril_stride, Aw + 192, 61, 4, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src,       conv_dst,       Aw,       -1.0f, 16, 16, 16);
+    fuse_conv_f32_mul_scalar(conv_src + 256, conv_dst + 256, Aw + 128, -1.0f, 16, 16, 16);
+    move_nxkxk_to_dxd<false>(B, conv_src, 2, 16, DIM, tril_stride, 16, 256);
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  } else {
+    conv_f32_strided(conv_dst, C, Bw, 63, 2, CO, K);
+    fuse_conv_f32_mul_scalar(conv_src, conv_dst, Aw, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B, conv_src, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  }
+}
+
+__mlu_func__ inline void invert_unit_lower_64_schur(float* inverse,
+                                                    const float* power,
+                                                    float* scratch0,
+                                                    float* scratch1,
+                                                    float* weights,
+                                                    const float* eye4x16) {
+  (void)eye4x16;
+  __bang_mul_scalar(inverse, const_cast<float*>(power), -1.0f, 4096);
+  float* blk8  = scratch0;
+  float* src_t = scratch0 + 1024;
+  float* tmp6  = scratch0 + 2048;
+  float* cb    = scratch1;
+
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  trans_tiling_b8_only(weights, inverse + 8 * 64);
+
+  move_nxkxk_to_dxd<false>(blk8, inverse, 8, 8, 8, 64, 64, 8 * 65);
+  __bang_transpose(src_t, blk8, 8, 64);
+  simd_inv_8x8_transposed<8>(src_t, tmp6);
+  __bang_transpose(blk8, src_t, 64, 8);
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+  trans_tiling_a8_only(weights, blk8);
+  move_nxkxk_to_dxd<false>(inverse, blk8, 8, 8, 64, 8 * 65, 8, 64);
+  merge_one_tril_64_step<8>(inverse, cb, weights, true, blk8);
+  merge_one_tril_64_step<16>(inverse, cb, weights, false);
+  merge_one_tril_64_step<32>(inverse, cb, weights, false);
 }
 
 }  // namespace xllm::kernel::mlu::gdn_inverse
