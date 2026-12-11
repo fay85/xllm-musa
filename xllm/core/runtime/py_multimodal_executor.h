@@ -64,6 +64,7 @@ class __attribute__((visibility("hidden"))) PyMultimodalExecutor final {
  public:
   PyMultimodalExecutor(pybind11::object model,
                        int64_t max_cache_bytes,
+                       bool single_rank,
                        const torch::Device& device,
                        bool log_image_encode_stats,
                        int32_t dp_rank);

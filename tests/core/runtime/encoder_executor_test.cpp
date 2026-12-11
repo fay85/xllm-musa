@@ -169,7 +169,8 @@ TEST_F(MMCacheLookupMetricsTest, CountsEncoderHitAndMiss) {
                        /*encoder_samples=*/1);
 
   const torch::Tensor embedding = torch::tensor({{5.0f, 6.0f}});
-  cache.insert(item.state().schedule_data().key, embedding);
+  cache.insert_read_only(
+      item.state().schedule_data().key, embedding, item.type());
   ASSERT_TRUE(lookup.visit(item));
   EXPECT_TRUE(item.is_embedded());
   EXPECT_TRUE(torch::equal(
@@ -248,32 +249,96 @@ TEST_F(MMCacheLookupMetricsTest, DisabledEncoderCacheDoesNotCountLookups) {
 }
 
 TEST(EncoderExecutorTest, CacheHitStillCallsEncode) {
-  MMDataItem item =
+  const auto pixels = torch::tensor({{1.0f, 2.0f}});
+  auto supplied =
       make_item(MMType::IMAGE, /*offset=*/0, torch::tensor({true}), /*key=*/31);
-  const torch::Tensor pixels = torch::tensor({{1.0f, 2.0f}});
-  item.add(/*key=*/"pixel_values", pixels);
+  auto item = supplied;
+  item.add("pixel_values", pixels);
+  supplied.add("image|embedding", -pixels);
   EncoderExecutor executor(/*max_cache_bytes=*/1024);
-  int32_t calls = 0;
-  for (int32_t iteration = 0; iteration < 2; ++iteration) {
-    auto params = schedule(MMData(MMType::IMAGE, MMItemVec{item}),
+  // A supplied embedding must leave the same key cold for the next request.
+  const std::pair<const MMDataItem*, bool> requests[] = {
+      {&supplied, false}, {&item, true}, {&item, false}};
+  for (const auto& [input, needs_encode] : requests) {
+    auto params = schedule(MMData(MMType::IMAGE, MMItemVec{*input}),
                            /*computed=*/0,
                            /*query_length=*/1);
-    executor.prepare(
-        params, [&calls](const ModelInputParams& inputs) -> MMDict {
-          ++calls;
-          const auto pixels =
-              inputs.multimodal.mm_data.get<torch::Tensor>("pixel_values");
-          if (!pixels.has_value()) {
-            return {};
-          }
-          return {
-              {"image|embedding", std::vector<torch::Tensor>{pixels.value()}}};
-        });
+    int32_t calls = 0;
+    executor.prepare(params, [&](const ModelInputParams& inputs) -> MMDict {
+      ++calls;
+      const auto raw =
+          inputs.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+      EXPECT_EQ(raw.has_value(), needs_encode);
+      return raw ? MMDict{{"image|embedding", std::vector{*raw}}} : MMDict{};
+    });
+    EXPECT_EQ(calls, 1);
     EXPECT_TRUE(torch::equal(
         params.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
-        pixels));
+        input == &supplied ? -pixels : pixels));
   }
-  EXPECT_EQ(calls, 2);
+}
+
+TEST(EncoderExecutorTest, EncodesDuplicateColdItemsOnceAcrossModalities) {
+  const std::pair<MMType, const char*> media[] = {
+      {MMType::IMAGE, "pixel_values"},
+      {MMType::VIDEO, "pixel_values_videos"},
+      {MMType::AUDIO, "input_features"}};
+  MMItemVec items;
+  items.reserve(6);
+  for (int32_t pos = 0; pos < 6; ++pos) {
+    const auto& [type, raw_key] = media[pos % 3];
+    // Same source hash across modalities must not alias different embeddings.
+    auto item = make_item(type, pos, torch::tensor({true}), /*key=*/1);
+    item.add(raw_key, torch::full({1, 2}, pos % 3 + 1.0f));
+    items.emplace_back(std::move(item));
+  }
+  const MMData request(MMType::IMAGE | MMType::VIDEO | MMType::AUDIO,
+                       std::move(items));
+  for (bool with_ctc : {false, true}) {
+    SCOPED_TRACE(with_ctc);
+    EncoderExecutor executor(/*max_cache_bytes=*/1024, /*single_rank=*/true);
+    for (int32_t step = 0; step < 2; ++step) {
+      SCOPED_TRACE(step);
+      auto params = schedule(request, /*computed=*/0, /*query_length=*/6);
+      executor.prepare(params, [&](const ModelInputParams& inputs) {
+        MMDict results;
+        for (const auto& [type, raw_key] : media) {
+          const auto raw =
+              inputs.multimodal.mm_data.get<torch::Tensor>(raw_key);
+          EXPECT_EQ(raw.has_value(),
+                    step == 0 || (with_ctc && type == MMType::AUDIO));
+          if (!raw) {
+            continue;
+          }
+          EXPECT_EQ(raw->size(0), 1);
+          results.emplace(get_embedding_key(type),
+                          raw->split(/*split_size=*/1, /*dim=*/0));
+        }
+        if (with_ctc && results.contains("audio|embedding")) {
+          results["audio|ctc_ids"] = std::vector{torch::tensor({9})};
+          results["audio|ctc_conf"] = std::vector{torch::tensor(0.75f)};
+        }
+        return results;
+      });
+      const auto& data = params.multimodal.mm_data;
+      for (size_t i = 0; i < std::size(media); ++i) {
+        EXPECT_TRUE(torch::equal(
+            data.get<torch::Tensor>(get_embedding_key(media[i].first)).value(),
+            torch::full({2, 2}, static_cast<float>(i) + 1.0f)));
+      }
+      if (!with_ctc) {
+        continue;
+      }
+      const auto& encoded = data.mm_data_vec().front().items<MMItemVec>();
+      ASSERT_EQ(encoded.size(), 6);
+      for (size_t pos : {2u, 5u}) {
+        const auto ids = encoded[pos].get<torch::Tensor>("audio|ctc_ids");
+        const auto conf = encoded[pos].get<torch::Tensor>("audio|ctc_conf");
+        EXPECT_EQ(ids.value().item<int32_t>(), 9);
+        EXPECT_FLOAT_EQ(conf.value().item<float>(), 0.75f);
+      }
+    }
+  }
 }
 
 TEST(EncoderExecutorTest, MissingMultimodalDataSkipsEncode) {
@@ -442,7 +507,7 @@ TEST(EncoderExecutorTest, EncodesOnlyCacheMissesInMixedModalityBatch) {
   MMDataItem video =
       make_item(MMType::VIDEO, 1, torch::tensor({true, false, true}), 8);
   video.add("pixel_values_videos", torch::tensor({{3.0f, 4.0f}, {5.0f, 6.0f}}));
-  EncoderExecutor executor(1024);
+  EncoderExecutor executor(/*max_cache_bytes=*/1024, /*single_rank=*/true);
   int32_t image_encodes = 0;
   int32_t video_encodes = 0;
   const auto encode = [&image_encodes, &video_encodes](
@@ -455,6 +520,7 @@ TEST(EncoderExecutorTest, EncodesOnlyCacheMissesInMixedModalityBatch) {
           inputs.get<torch::Tensor>("pixel_values").value() * 10};
     }
     if (inputs.has("pixel_values_videos")) {
+      EXPECT_EQ(inputs.mm_data_vec().front().size(), 2);
       ++video_encodes;
       outputs["video|embedding"] = std::vector<torch::Tensor>{
           inputs.get<torch::Tensor>("pixel_values_videos").value() * 10};

@@ -112,12 +112,16 @@ class EncoderInputGatherVisitor : public MMDataItem::IVisitor {
   std::string filter_prefix_ = "embedding";
 };
 
+class EncoderCache;
+
 // Distributes the encoder output dict onto freshly-encoded items. Every
 // "<modality>|<field>" key is per-item: a vector<Tensor> contributes its i-th
 // element, a Tensor its i-th row; all keys of a modality advance in lockstep.
 class EncoderOutputScatterVisitor : public MMDataItem::IVisitor {
  public:
-  EncoderOutputScatterVisitor(const MMDict& data) : data_(data) {}
+  explicit EncoderOutputScatterVisitor(const MMDict& data,
+                                       EncoderCache* cache = nullptr)
+      : data_(data), cache_(cache) {}
 
   bool visit(MMDataItem& data) override;
   bool finish() const;
@@ -127,6 +131,9 @@ class EncoderOutputScatterVisitor : public MMDataItem::IVisitor {
   int32_t image_idx = 0;
   int32_t video_idx = 0;
   int32_t audio_idx = 0;
+
+ private:
+  EncoderCache* cache_;
 };
 
 class EncoderEmbeddingGatherVisitor final : public MMDataItem::IVisitor {
@@ -168,7 +175,6 @@ class UpdateMMItemScheduleStateVisitor : public MMDataItem::IVisitor {
   int32_t seq_idx_ = 0;
 };
 
-class EncoderCache;
 class MMSideOutputCache;
 class ProcessorCache;
 
@@ -196,15 +202,6 @@ class ProcessorCacheInsertVisitor final : public MMDataItem::IVisitor {
 class EncoderCacheLookupVisitor : public MMDataItem::IVisitor {
  public:
   explicit EncoderCacheLookupVisitor(EncoderCache* cache);
-  bool visit(MMDataItem& item) override;
-
- private:
-  EncoderCache* cache_;
-};
-
-class EncoderCacheInsertVisitor : public MMDataItem::IVisitor {
- public:
-  explicit EncoderCacheInsertVisitor(EncoderCache* cache);
   bool visit(MMDataItem& item) override;
 
  private:

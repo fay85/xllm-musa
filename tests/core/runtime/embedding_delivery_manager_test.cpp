@@ -229,10 +229,7 @@ class EmbeddingDeliveryManagerTest : public ::testing::Test {
     auto transfer = std::make_unique<CpuWrite>();
     writer_ = transfer.get();
     manager_ = std::make_unique<EmbeddingDeliveryManager>(
-        EmbeddingDeliveryManager::Options{.max_inflight_deliveries =
-                                              max_inflight_deliveries},
-        make_send_pool(),
-        std::move(transfer));
+        max_inflight_deliveries, make_send_pool(), std::move(transfer));
   }
 
   EmbeddingDeliveryPlan plan(

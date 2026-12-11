@@ -28,6 +28,7 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/framework/embedding_transfer/embedding_send_pool.h"
@@ -43,23 +44,17 @@ struct Options;
 
 class EmbeddingDeliveryManager final {
  public:
-  struct Options {
-    // Caps in-flight deliveries counted from key reservation until removal.
-    size_t max_inflight_deliveries = 4096;
-    // Device memory (MiB) reserved for the enabled encoder cache when sizing
-    // the send pool; 0 when no cache is enabled. Only create() reads it.
-    int64_t encoder_cache_mib = 0;
-  };
-
-  EmbeddingDeliveryManager(Options options,
+  EmbeddingDeliveryManager(size_t max_inflight_deliveries,
                            std::unique_ptr<EmbeddingSendPool> pool,
                            std::shared_ptr<EmbeddingTransfer> transfer);
   ~EmbeddingDeliveryManager();
 
-  static std::unique_ptr<EmbeddingDeliveryManager> create(
-      const torch::Device& device,
-      const runtime::Options& options,
-      Options manager_options);
+  // Returns the manager and the resolved encoder cache budget in bytes.
+  [[nodiscard]] static std::pair<std::unique_ptr<EmbeddingDeliveryManager>,
+                                 int64_t>
+  create(const torch::Device& device,
+         const runtime::Options& options,
+         size_t max_inflight_deliveries);
 
   struct StageOutcome {
     // True once staging takes responsibility for the producer input lifetime.

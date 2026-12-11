@@ -37,7 +37,8 @@ TEST(EncoderCacheTest, InsertAndLookup) {
   torch::Tensor embedding = make_embedding(1.0);
   EncoderCache cache(/*max_bytes=*/tensor_bytes(embedding));
 
-  const auto inserted = cache.insert(hash_string("IMAGE_0"), embedding);
+  const auto inserted =
+      cache.insert_read_only(hash_string("IMAGE_0"), embedding);
   std::optional<torch::Tensor> cached = cache.lookup(hash_string("IMAGE_0"));
 
   ASSERT_TRUE(cached.has_value());
@@ -80,9 +81,9 @@ TEST(EncoderCacheTest, LruEvictsLeastRecentlyUsed) {
   const int64_t bytes = tensor_bytes(embedding);
   EncoderCache cache(/*max_bytes=*/bytes * 2);
 
-  cache.insert(hash_string("IMAGE_0"), make_embedding(1.0));
-  cache.insert(hash_string("IMAGE_1"), make_embedding(2.0));
-  cache.insert(hash_string("IMAGE_2"), make_embedding(3.0));
+  cache.insert_read_only(hash_string("IMAGE_0"), make_embedding(1.0));
+  cache.insert_read_only(hash_string("IMAGE_1"), make_embedding(2.0));
+  cache.insert_read_only(hash_string("IMAGE_2"), make_embedding(3.0));
 
   EXPECT_FALSE(cache.lookup(hash_string("IMAGE_0")).has_value());
   EXPECT_TRUE(cache.lookup(hash_string("IMAGE_1")).has_value());
@@ -94,10 +95,10 @@ TEST(EncoderCacheTest, LookupTouchesEntry) {
   const int64_t bytes = tensor_bytes(embedding);
   EncoderCache cache(/*max_bytes=*/bytes * 2);
 
-  cache.insert(hash_string("IMAGE_0"), make_embedding(1.0));
-  cache.insert(hash_string("IMAGE_1"), make_embedding(2.0));
+  cache.insert_read_only(hash_string("IMAGE_0"), make_embedding(1.0));
+  cache.insert_read_only(hash_string("IMAGE_1"), make_embedding(2.0));
   ASSERT_TRUE(cache.lookup(hash_string("IMAGE_0")).has_value());
-  cache.insert(hash_string("IMAGE_2"), make_embedding(3.0));
+  cache.insert_read_only(hash_string("IMAGE_2"), make_embedding(3.0));
 
   EXPECT_TRUE(cache.lookup(hash_string("IMAGE_0")).has_value());
   EXPECT_FALSE(cache.lookup(hash_string("IMAGE_1")).has_value());
@@ -108,24 +109,29 @@ TEST(EncoderCacheTest, SingleEntryLargerThanCapacityIsSkipped) {
   torch::Tensor embedding = make_embedding(1.0);
   EncoderCache cache(/*max_bytes=*/tensor_bytes(embedding) - 1);
 
-  cache.insert(hash_string("IMAGE_0"), embedding);
-
-  EXPECT_FALSE(cache.insert(hash_string("IMAGE_0"), embedding).has_value());
+  EXPECT_FALSE(
+      cache.insert_read_only(hash_string("IMAGE_0"), embedding).has_value());
   EXPECT_FALSE(cache.lookup(hash_string("IMAGE_0")).has_value());
 }
 
-TEST(EncoderCacheTest, ClearResetsState) {
-  torch::Tensor embedding = make_embedding(1.0);
-  EncoderCache cache(/*max_bytes=*/tensor_bytes(embedding) * 2);
-  cache.insert(hash_string("IMAGE_0"), make_embedding(1.0));
-  cache.insert(hash_string("IMAGE_1"), make_embedding(2.0));
-
-  cache.clear();
-
-  EXPECT_FALSE(cache.lookup(hash_string("IMAGE_0")).has_value());
-  EXPECT_FALSE(cache.lookup(hash_string("IMAGE_1")).has_value());
-  cache.insert(hash_string("IMAGE_2"), make_embedding(3.0));
-  EXPECT_TRUE(cache.lookup(hash_string("IMAGE_2")).has_value());
+TEST(EncoderCacheTest, BorrowedViewAffectsOnlyLiveAccountingEviction) {
+  const auto key = hash_string("old");
+  const auto next = hash_string("next");
+  const auto embedding = make_embedding(1.0);
+  for (bool account_live : {true, false}) {
+    SCOPED_TRACE(account_live);
+    EncoderCache cache(tensor_bytes(embedding), account_live);
+    auto stored = cache.insert_read_only(key, make_embedding(1.0));
+    ASSERT_TRUE(stored);
+    auto view = stored->select(/*dim=*/0, /*index=*/0);
+    stored.reset();
+    EXPECT_EQ(cache.insert_read_only(next, embedding).has_value(),
+              !account_live);
+    EXPECT_EQ(cache.lookup(key).has_value(), account_live);
+    view.reset();
+    EXPECT_TRUE(cache.insert_read_only(next, embedding));
+    EXPECT_FALSE(cache.lookup(key));
+  }
 }
 
 }  // namespace

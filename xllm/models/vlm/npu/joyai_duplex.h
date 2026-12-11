@@ -184,6 +184,8 @@ class JoyaiDuplexThinkerImpl
             tower.ptr()));
   }
 
+  bool cache_multimodal_embeddings() const { return false; }
+
   MMDict get_multimodal_embeddings(const ModelInputParams& input_params) {
     // The duplex model is audio-only and the tower is always the CTC one.
     auto* tower =

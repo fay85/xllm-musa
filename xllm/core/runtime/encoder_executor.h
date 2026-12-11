@@ -30,11 +30,16 @@ class EncoderExecutor final {
  public:
   using EncodeFunction = std::function<MMDict(const ModelInputParams&)>;
 
-  explicit EncoderExecutor(int64_t max_cache_bytes);
+  explicit EncoderExecutor(int64_t max_cache_bytes, bool single_rank = false);
 
-  void prepare(const ModelInputParams& params, const EncodeFunction& encode);
+  // Resolve complete embeddings; LM token windows are handled by prepare().
+  void encode(const ModelInputParams& params,
+              const EncodeFunction& run_encoder);
+  void prepare(const ModelInputParams& params,
+               const EncodeFunction& run_encoder);
 
  private:
+  bool single_rank_;
   std::unique_ptr<EncoderCache> cache_;
 };
 

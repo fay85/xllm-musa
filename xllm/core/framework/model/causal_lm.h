@@ -99,6 +99,8 @@ class CausalLM : public torch::nn::Module {
 
   virtual bool is_hybrid_linear_attention() { return false; }
 
+  virtual bool cache_multimodal_embeddings() const { return false; }
+
   virtual bool supports_mla_graph_kv_bucketing() const { return false; }
 
   virtual std::unique_ptr<ModelGraphMetadataState>

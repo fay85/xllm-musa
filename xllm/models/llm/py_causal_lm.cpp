@@ -545,6 +545,12 @@ std::shared_ptr<WeightForwardContext> PyCausalLM::prepare_weight_forward(
   return context;
 }
 
+bool PyCausalLM::cache_multimodal_embeddings() const {
+  py::gil_scoped_acquire gil;
+  return config_dict_["is_multimodal"].cast<bool>() &&
+         py_model_.attr("cache_multimodal_embeddings").cast<bool>();
+}
+
 PyCausalLM::~PyCausalLM() {
   if (weight_stream_runtime_) {
     try {

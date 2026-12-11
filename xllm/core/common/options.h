@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/common/constants.h"
 
 namespace xllm {
 
@@ -72,8 +73,8 @@ class Options {
   // Embedding send pool capacity in MiB.
   PROPERTY(int64_t, embedding_send_pool_size) = 4096;
 
-  // maximum encoder cache size in MB (0 disables encoder cache)
-  PROPERTY(int64_t, max_encoder_cache_size) = 0;
+  // Encoder HBM cache MiB; 0 disables, -1 selects automatic sizing.
+  PROPERTY(int64_t, max_encoder_cache_size) = kDefaultEncoderCacheMiB;
 
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;

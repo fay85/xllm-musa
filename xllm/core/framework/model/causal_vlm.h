@@ -44,6 +44,13 @@ class CausalVLMImpl : public CausalVLM {
   CausalVLMImpl(Model model, const torch::TensorOptions& options)
       : model_(std::move(model)), options_(options) {}
 
+  bool cache_multimodal_embeddings() const override {
+    if constexpr (requires { model_->cache_multimodal_embeddings(); }) {
+      return model_->cache_multimodal_embeddings();
+    }
+    return true;
+  }
+
   MMDict encode(const ModelInputParams& parameters) override {
     return model_->get_multimodal_embeddings(parameters);
   }

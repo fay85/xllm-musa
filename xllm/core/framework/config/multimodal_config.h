@@ -19,6 +19,7 @@ limitations under the License.
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "core/common/constants.h"
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
 
@@ -91,8 +92,8 @@ class MultimodalConfig final {
 
   PROPERTY(int32_t, max_vit_attention_units_per_chunk) = 0;
 
-  // maximum encoder cache size in MB (0 disables encoder cache)
-  PROPERTY(int64_t, max_encoder_cache_size) = 0;
+  // Encoder HBM cache MiB; 0 disables, -1 selects automatic sizing.
+  PROPERTY(int64_t, max_encoder_cache_size) = kDefaultEncoderCacheMiB;
 
   PROPERTY(int64_t, max_processor_cache_items) = 256;
 

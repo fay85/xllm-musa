@@ -61,6 +61,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
  public:
   explicit PyCausalLM(const ModelContext& context, bool is_vlm);
   ~PyCausalLM() override;
+  bool cache_multimodal_embeddings() const override;
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,

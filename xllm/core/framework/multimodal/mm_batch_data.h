@@ -69,6 +69,7 @@ class MMBatchData {
     data_derived_from_items_ = false;
   }
   const std::vector<MMData>& mm_data_vec() const { return mm_datas_; }
+  std::vector<MMData>& mm_data_vec() { return mm_datas_; }
   std::vector<MMData> take_entries() && { return std::move(mm_datas_); }
 
   bool foreach (MMData::IVisitor& v) {

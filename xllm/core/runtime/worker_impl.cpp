@@ -981,7 +981,10 @@ int64_t WorkerImpl::cache_budget_bytes() {
   if (options_.max_cache_size() > 0) {
     available = std::min(available, options_.max_cache_size());
   }
-  return available - options_.max_encoder_cache_size() * 1024 * 1024;
+  return available - (options_.task_type() != "mm_embed" &&
+                              model_->cache_multimodal_embeddings()
+                          ? options_.encoder_cache_bytes()
+                          : 0);
 }
 
 KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {

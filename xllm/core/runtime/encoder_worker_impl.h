@@ -24,8 +24,8 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/runtime/embedding_delivery_manager.h"
+#include "core/runtime/encoder_executor.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_impl.h"
@@ -59,9 +59,7 @@ class EncoderWorkerImpl final : public WorkerImpl {
  private:
   EmbeddingDeliveryManager* embedding_delivery();
 
-  // A rank-local cache can diverge across TP ranks, so it is disabled when
-  // the encoder spans several ranks.
-  std::unique_ptr<EncoderCache> encoder_cache_;
+  EncoderExecutor encoder_executor_{/*max_cache_bytes=*/0};
   std::mutex embedding_delivery_mutex_;
   // Lives until worker destruction once published.
   std::unique_ptr<EmbeddingDeliveryManager> embedding_delivery_;

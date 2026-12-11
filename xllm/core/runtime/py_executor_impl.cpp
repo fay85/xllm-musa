@@ -70,7 +70,10 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
         py_causal_lm_->config_dict()["cp_rank"].cast<int32_t>() == 0;
     multimodal_executor_ = std::make_unique<PyMultimodalExecutor>(
         py_causal_lm_->python_model(),
-        options.max_encoder_cache_size() * 1024 * 1024,
+        py_causal_lm_->cache_multimodal_embeddings()
+            ? options.encoder_cache_bytes()
+            : 0,
+        /*single_rank=*/options.world_size() == 1,
         device_,
         log_image_encode_stats,
         py_causal_lm_->config_dict()["dp_rank"].cast<int32_t>());

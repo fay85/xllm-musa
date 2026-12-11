@@ -269,10 +269,20 @@ bool EncoderOutputScatterVisitor::visit(MMDataItem& item) {
   const std::string embedding_key = get_embedding_key(item.type());
   const auto& vec =
       std::get<std::vector<torch::Tensor>>(data_.at(embedding_key));
-  item.add(embedding_key, vec[*idx]);
+  auto embedding = vec[*idx];
+  const bool has_ctc = item.type() == MMType::AUDIO &&
+                       data_.contains("audio|ctc_ids") &&
+                       data_.contains("audio|ctc_conf");
+  // Neither supplied embeddings nor outputs with CTC can prime this cache.
+  if (cache_ != nullptr && !has_ctc) {
+    if (auto cached = cache_->insert_read_only(
+            item.state().schedule_data().key, embedding, item.type())) {
+      embedding = std::move(*cached);
+    }
+  }
+  item.add(embedding_key, std::move(embedding));
 
-  if (item.type() == MMType::AUDIO && data_.count("audio|ctc_ids") &&
-      data_.count("audio|ctc_conf")) {
+  if (has_ctc) {
     item.add(
         "audio|ctc_ids",
         std::get<std::vector<torch::Tensor>>(data_.at("audio|ctc_ids"))[*idx]);
@@ -478,7 +488,7 @@ bool EncoderCacheLookupVisitor::visit(MMDataItem& item) {
     return true;
   }
   std::optional<torch::Tensor> cached =
-      cache_->lookup(item.state().schedule_data().key);
+      cache_->lookup(item.state().schedule_data().key, item.type());
   MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
                              "encoder",
                              cached.has_value() ? "hit" : "miss",
@@ -488,23 +498,6 @@ bool EncoderCacheLookupVisitor::visit(MMDataItem& item) {
     return true;
   }
   item.add(get_embedding_key(item.type()), cached.value());
-  return true;
-}
-
-EncoderCacheInsertVisitor::EncoderCacheInsertVisitor(EncoderCache* cache)
-    : cache_(cache) {}
-
-bool EncoderCacheInsertVisitor::visit(MMDataItem& item) {
-  if (!item.is_embedded()) {
-    return true;
-  }
-  const XXH3Key& key = item.state().schedule_data().key;
-  std::optional<torch::Tensor> embedding =
-      item.get<torch::Tensor>(get_embedding_key(item.type()));
-  if (!embedding.has_value()) {
-    return true;
-  }
-  cache_->insert_read_only(key, std::move(embedding.value()));
   return true;
 }
 

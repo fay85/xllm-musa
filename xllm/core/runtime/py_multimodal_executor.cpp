@@ -118,6 +118,7 @@ void ImageEncodeStats::log() const {
 
 PyMultimodalExecutor::PyMultimodalExecutor(py::object model,
                                            int64_t max_cache_bytes,
+                                           bool single_rank,
                                            const torch::Device& device,
                                            bool log_image_encode_stats,
                                            int32_t dp_rank)
@@ -130,10 +131,7 @@ PyMultimodalExecutor::PyMultimodalExecutor(py::object model,
                             .attr("SupportsMultimodal");
   CHECK(py::isinstance(model_, protocol))
       << "Python VLM requires encode_multimodal and prepare_multimodal_inputs";
-  const bool enable_encoder_cache =
-      model_.attr("cache_multimodal_embeddings").cast<bool>();
-  executor_ = std::make_unique<EncoderExecutor>(
-      enable_encoder_cache ? max_cache_bytes : 0);
+  executor_ = std::make_unique<EncoderExecutor>(max_cache_bytes, single_rank);
 }
 
 PyMultimodalExecutor::~PyMultimodalExecutor() { clear_python_object(model_); }

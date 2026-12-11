@@ -21,12 +21,14 @@ limitations under the License.
 
 namespace xllm {
 
-EncoderCache::EncoderCache(int64_t max_size) : max_size_(max_size) {
+EncoderCache::EncoderCache(int64_t max_size, bool account_live)
+    : account_live_(account_live), max_size_(max_size) {
   CHECK_GE(max_size, 0) << "EncoderCache max_size must be non-negative";
 }
 
-std::optional<torch::Tensor> EncoderCache::lookup(const XXH3Key& key) {
-  EntryMap::iterator it = entries_.find(key);
+std::optional<torch::Tensor> EncoderCache::lookup(const XXH3Key& hash,
+                                                  uint32_t modality) {
+  EntryMap::iterator it = entries_.find({hash, modality});
   if (it == entries_.end()) {
     return std::nullopt;
   }
@@ -35,23 +37,11 @@ std::optional<torch::Tensor> EncoderCache::lookup(const XXH3Key& key) {
   return it->second.tensor;
 }
 
-std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
-                                                  torch::Tensor embedding) {
-  return insert(key, std::move(embedding), /*share_storage=*/false);
-}
-
 std::optional<torch::Tensor> EncoderCache::insert_read_only(
-    const XXH3Key& key,
-    torch::Tensor embedding) {
-  const bool share_storage = embedding.defined() && embedding.is_contiguous() &&
-                             embedding.storage_offset() == 0 &&
-                             embedding.storage().nbytes() == embedding.nbytes();
-  return insert(key, std::move(embedding), share_storage);
-}
-
-std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
-                                                  torch::Tensor embedding,
-                                                  bool share_storage) {
+    const XXH3Key& hash,
+    torch::Tensor embedding,
+    uint32_t modality) {
+  const Key key{hash, modality};
   if (!embedding.defined() || embedding.numel() == 0) {
     return std::nullopt;
   }
@@ -67,8 +57,15 @@ std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
   }
 
   evict_until_fit(size);
+  if (size > max_size_ - current_size_) {
+    return std::nullopt;
+  }
+  const bool share_storage = embedding.is_contiguous() &&
+                             embedding.storage_offset() == 0 &&
+                             embedding.storage().nbytes() == embedding.nbytes();
   torch::Tensor owned =
-      share_storage ? std::move(embedding) : embedding.clone();
+      share_storage ? std::move(embedding)
+                    : embedding.detach().clone(torch::MemoryFormat::Contiguous);
 
   lru_keys_.push_back(key);
   entries_.emplace(key, Entry{owned, size, std::prev(lru_keys_.end())});
@@ -76,28 +73,22 @@ std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
   return owned;
 }
 
-void EncoderCache::clear() {
-  entries_.clear();
-  lru_keys_.clear();
-  current_size_ = 0;
-}
-
 void EncoderCache::touch(EntryMap::iterator it) {
   lru_keys_.splice(lru_keys_.end(), lru_keys_, it->second.lru_it);
 }
 
-void EncoderCache::erase(EntryMap::iterator it) {
-  current_size_ -= it->second.size;
-  lru_keys_.erase(it->second.lru_it);
-  entries_.erase(it);
-}
-
 void EncoderCache::evict_until_fit(int64_t size) {
-  while (!lru_keys_.empty() && current_size_ + size > max_size_) {
-    const XXH3Key& evict_key = lru_keys_.front();
-    EntryMap::iterator it = entries_.find(evict_key);
-    CHECK(it != entries_.end());
-    erase(it);
+  auto oldest = lru_keys_.begin();
+  while (oldest != lru_keys_.end() && size > max_size_ - current_size_) {
+    auto it = entries_.find(*oldest++);
+    const auto& [tensor, bytes, lru_it] = it->second;
+    if (account_live_ &&
+        (tensor.use_count() > 1 || tensor.storage().use_count() > 1)) {
+      continue;
+    }
+    current_size_ -= bytes;
+    lru_keys_.erase(lru_it);
+    entries_.erase(it);
   }
 }
 

@@ -78,9 +78,9 @@ DEFINE_int32(
     "visual attention chunking.");
 
 DEFINE_int64(max_encoder_cache_size,
-             0,
-             "Max gpu/npu memory size in MB for encoder cache per worker. "
-             "Default is 0, which disables encoder cache.");
+             xllm::kDefaultEncoderCacheMiB,
+             "Encoder HBM cache MiB per worker. 0 disables; -1 auto-sizes "
+             "single-rank E (up to 4096 MiB) and uses 256 MiB otherwise.");
 
 DEFINE_int64(max_processor_cache_items,
              256,
@@ -305,7 +305,9 @@ void MultimodalConfig::validate_embedding_pool_sizes(
   };
   validate_capacity(receive_mib, "embedding_receive_pool_size");
   validate_capacity(send_mib, "embedding_send_pool_size");
-  validate_capacity(encoder_cache_mib, "max_encoder_cache_size");
+  if (encoder_cache_mib != -1) {
+    validate_capacity(encoder_cache_mib, "max_encoder_cache_size");
+  }
 }
 
 void MultimodalConfig::validate() const {

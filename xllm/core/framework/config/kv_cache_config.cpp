@@ -186,6 +186,8 @@ void KVCacheConfig::initialize() {
 }
 
 void KVCacheConfig::validate() const {
+  CHECK(max_memory_utilization_ > 0.0 && max_memory_utilization_ <= 1.0)
+      << "max_memory_utilization must be in (0, 1]";
   constexpr int64_t kDecodeHostBudgetExclusiveLimitGiB =
       std::numeric_limits<int64_t>::max() / (int64_t{1} << 30) + 1;
   CHECK(decode_dsa_host_memory_gb_ >= 0.0 &&

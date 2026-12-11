@@ -27,23 +27,30 @@ limitations under the License.
 
 namespace xllm {
 
-class EncoderCache {
+// Byte-bounded LRU. Single-rank callers can keep referenced storage charged
+// without changing Tensor ownership or device allocator behavior.
+class EncoderCache final {
  public:
-  explicit EncoderCache(int64_t max_size);
-  ~EncoderCache() = default;
+  // The same submitted bytes can be decoded as different modalities.
+  using Key = std::pair<XXH3Key, uint32_t>;
+  struct KeyHash {
+    size_t operator()(const Key& key) const {
+      return FixedStringKeyHash{}(key.first) ^ key.second;
+    }
+  };
 
-  std::optional<torch::Tensor> lookup(const XXH3Key& key);
-  // Both inserts return the cached tensor, or nullopt when it is not cached.
-  std::optional<torch::Tensor> insert(const XXH3Key& key,
-                                      torch::Tensor embedding);
+  explicit EncoderCache(int64_t max_size, bool account_live = true);
+
+  std::optional<torch::Tensor> lookup(const XXH3Key& hash,
+                                      uint32_t modality = 0);
   // The caller keeps the output read-only. Views of larger storage are copied
   // so the cache budget counts the bytes kept alive by the entry.
-  std::optional<torch::Tensor> insert_read_only(const XXH3Key& key,
-                                                torch::Tensor embedding);
-  void clear();
+  std::optional<torch::Tensor> insert_read_only(const XXH3Key& hash,
+                                                torch::Tensor embedding,
+                                                uint32_t modality = 0);
 
  private:
-  using LruList = std::list<XXH3Key>;
+  using LruList = std::list<Key>;
 
   struct Entry {
     torch::Tensor tensor;
@@ -51,16 +58,12 @@ class EncoderCache {
     LruList::iterator lru_it;
   };
 
-  using EntryMap = std::
-      unordered_map<XXH3Key, Entry, FixedStringKeyHash, FixedStringKeyEqual>;
+  using EntryMap = std::unordered_map<Key, Entry, KeyHash>;
 
-  std::optional<torch::Tensor> insert(const XXH3Key& key,
-                                      torch::Tensor embedding,
-                                      bool share_storage);
   void touch(EntryMap::iterator it);
-  void erase(EntryMap::iterator it);
   void evict_until_fit(int64_t size);
 
+  const bool account_live_;
   int64_t max_size_ = 0;
   int64_t current_size_ = 0;
   LruList lru_keys_;

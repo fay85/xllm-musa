@@ -21,14 +21,12 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/common/constants.h"
 #include "core/common/device_monitor.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/model/causal_vlm.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
-#include "core/framework/multimodal/mm_visitor.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
 #include "models/model_registry.h"
@@ -39,10 +37,6 @@ EncoderWorkerImpl::EncoderWorkerImpl(const ParallelArgs& parallel_args,
                                      const torch::Device& device,
                                      const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {
-  const int64_t cache_bytes = options.max_encoder_cache_size() * kBytesPerMiB;
-  if (cache_bytes > 0 && parallel_args.world_size() == 1) {
-    encoder_cache_ = std::make_unique<EncoderCache>(cache_bytes);
-  }
   // Every forward is synchronous, even when the worker runs without Master.
   options_.enable_schedule_overlap(false);
 }
@@ -54,6 +48,13 @@ bool EncoderWorkerImpl::init_model(ModelContext& context) {
   context.set_encoder_embedding_mode(true);
   model_ = create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
+  if (!model_->cache_multimodal_embeddings()) {
+    options_.max_encoder_cache_size(0);
+  }
+  // The driver gets its cache budget alongside the send pool.
+  if (!driver_) {
+    encoder_executor_ = EncoderExecutor(options_.encoder_cache_bytes());
+  }
   return true;
 }
 
@@ -77,18 +78,16 @@ bool EncoderWorkerImpl::init_embedding_resources() {
   if (embedding_delivery_) {
     return true;
   }
-  const int64_t encoder_cache_mib =
-      encoder_cache_ ? options_.max_encoder_cache_size() : 0;
-  const int64_t max_inflight_deliveries =
-      MultimodalConfig::get_instance()
-          .embedding_delivery_max_inflight_deliveries();
-  embedding_delivery_ = EmbeddingDeliveryManager::create(
+  auto [delivery, cache_bytes] = EmbeddingDeliveryManager::create(
       device_.unwrap(),
       options_,
-      EmbeddingDeliveryManager::Options{
-          .max_inflight_deliveries =
-              static_cast<size_t>(max_inflight_deliveries),
-          .encoder_cache_mib = encoder_cache_mib});
+      static_cast<size_t>(MultimodalConfig::get_instance()
+                              .embedding_delivery_max_inflight_deliveries()));
+  if (delivery) {
+    encoder_executor_ = EncoderExecutor(
+        cache_bytes, /*single_rank=*/parallel_args_.world_size() == 1);
+  }
+  embedding_delivery_ = std::move(delivery);
   return embedding_delivery_ != nullptr;
 }
 
@@ -184,47 +183,34 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   }
 
   ModelInputParams gathered = input.input_params;
+  ModelInputParams inputs;
+  MMDict host_cold;
+  std::vector<torch::Tensor> embeddings;
   const auto wait_for_production = [&] {
     CHECK_EQ(compute_stream_->synchronize(), 0)
         << "Encoder completion is unknown";
   };
-  ScopeGuard finish_gather_on_error(wait_for_production);
-  gathered.meta.num_sequences = static_cast<int32_t>(mm_inputs.size());
-  auto& mm_data = gathered.multimodal.mm_data;
-  std::vector<MMData> items_for_encode = std::move(mm_data).take_entries();
-  for (MMData& mm_input : items_for_encode) {
-    for (MMDataItem& item : mm_input.items<MMItemVec>()) {
-      std::optional<torch::Tensor> cached =
-          encoder_cache_ && item.type() != MMType::AUDIO
-              ? encoder_cache_->lookup(item.state().schedule_data().key)
-              : std::nullopt;
-      if (cached) {
-        item.mutable_data().insert_or_assign(get_embedding_key(item.type()),
-                                             std::move(*cached));
-      }
-    }
-  }
-
-  mm_data.batch(std::move(items_for_encode), /*materialize_tensors=*/false);
-  EncoderInputGatherVisitor gather;
-  CHECK(mm_data.foreach (gather));
-  CHECK(gather.finish(mm_data));
-  auto* model = dynamic_cast<CausalVLM*>(model_.get());
-  CHECK(model != nullptr);
-  ModelInputParams inputs;
-  MMDict model_outputs;
-  std::vector<torch::Tensor> embeddings;
-  // Finish device work before the inputs and outputs go out of scope on error.
   ScopeGuard complete(wait_for_production);
-  finish_gather_on_error.dismiss();
-  inputs = gathered.to(device_.unwrap());
-  if (!gather.datas_.empty()) {
-    model_outputs = model->encode(inputs);
-  }
-  EncoderOutputScatterVisitor scatter(model_outputs);
-  auto& encoded = inputs.multimodal.mm_data;
-  CHECK(encoded.foreach (scatter));
-  CHECK(scatter.finish());
+  auto* model = static_cast<CausalVLM*>(model_.get());
+  gathered.meta.num_sequences = static_cast<int32_t>(mm_inputs.size());
+  encoder_executor_.encode(gathered, [&](const ModelInputParams& params) {
+    host_cold = params.multimodal.mm_data.data();
+    if (host_cold.empty()) {
+      return MMDict{};
+    }
+    inputs = params;
+    // The gathered tensors contain only misses. Do not upload the raw media
+    // of cached items through the per-item device conversion either.
+    for (auto& entry : inputs.multimodal.mm_data.mm_data_vec()) {
+      std::erase_if(entry.items<MMItemVec>(),
+                    [](const MMDataItem& item) { return item.is_embedded(); });
+    }
+    inputs.multimodal.mm_data.to(device_.unwrap());
+    return model->encode(inputs);
+  });
+  auto& mm_data = gathered.multimodal.mm_data;
+  // Staging keeps the actual H2D sources alive until the producer completes.
+  mm_data.replace(std::move(host_cold));
 
   if (!driver_) {
     // Non-driver ranks only take part in the encoder collectives.
@@ -234,20 +220,14 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   }
 
   embeddings.reserve(mm_inputs.size());
-  for (const MMData& mm_output : encoded.mm_data_vec()) {
-    for (const MMDataItem& item : mm_output.items<MMItemVec>()) {
-      std::optional<torch::Tensor> tensor =
-          item.get<torch::Tensor>(get_embedding_key(item.type()));
-      CHECK(tensor && tensor->defined());
-      // insert_read_only returns a cache hit injected above.
-      std::optional<torch::Tensor> cached;
-      if (encoder_cache_ && item.type() != MMType::AUDIO) {
-        cached = encoder_cache_->insert_read_only(
-            item.state().schedule_data().key, *tensor);
-      }
-      // Staging copies into contiguous storage and owns the source until done.
-      embeddings.emplace_back(cached ? std::move(*cached) : std::move(*tensor));
+  for (const MMData& mm_output : mm_data.mm_data_vec()) {
+    const MMDataItem& item = mm_output.items<MMItemVec>().front();
+    auto tensor = item.get<torch::Tensor>(get_embedding_key(item.type()));
+    CHECK(tensor && tensor->defined());
+    if (tensor->device() != device_.unwrap()) {
+      *tensor = tensor->to(device_.unwrap(), /*non_blocking=*/false);
     }
+    embeddings.emplace_back(std::move(*tensor));
   }
 
   auto* delivery = embedding_delivery();
@@ -260,7 +240,7 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   auto stage = delivery->stage_and_publish(std::move(delivery_ids),
                                            embeddings,
                                            mm_data,
-                                           encoded,
+                                           inputs.multimodal.mm_data,
                                            std::move(producer_event));
   if (producer_pending && !stage.retains_producer_inputs) {
     wait_for_production();

@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,6 +26,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/common/constants.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 
 namespace xllm {
@@ -64,8 +67,23 @@ class Options {
   // Embedding send pool capacity in MiB; 0 uses the encoder memory budget.
   PROPERTY(int64_t, embedding_send_pool_size) = 4096;
 
-  // maximum encoder cache size in MB (0 disables encoder cache)
-  PROPERTY(int64_t, max_encoder_cache_size) = 0;
+  // Encoder cache cap in MiB; -1 selects a role default, 0 disables.
+  PROPERTY(int64_t, max_encoder_cache_size) = kDefaultEncoderCacheMiB;
+
+  // Only single-rank E uses the HBM budget left after reserving its send pool.
+  int64_t encoder_cache_bytes(int64_t auto_budget_bytes = 0) const {
+    int64_t mib = max_encoder_cache_size();
+    if (mib == -1) {
+      mib = instance_role() == InstanceRole::ENCODER && world_size() == 1
+                ? std::clamp<int64_t>(auto_budget_bytes / kBytesPerMiB,
+                                      0,
+                                      kMaxAutoEncoderCacheMiB)
+                : kDefaultEncoderCacheMiB;
+    }
+    return mib >= 0 && mib <= std::numeric_limits<int64_t>::max() / kBytesPerMiB
+               ? mib * kBytesPerMiB
+               : 0;
+  }
 
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;

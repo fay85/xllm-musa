@@ -56,7 +56,7 @@ class VLM:
         max_cache_size: int = 0,
         max_memory_utilization: float = 0.8,
         enable_prefix_cache: bool = True,
-        max_encoder_cache_size: int = 0,
+        max_encoder_cache_size: int = 256,
         max_processor_cache_items: int = 256,
         max_tokens_per_batch: int = 10240,
         max_seqs_per_batch: int = 1024,
