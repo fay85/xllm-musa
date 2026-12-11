@@ -224,7 +224,7 @@ bool s_use_fa3_decode(int64_t gqa_ratio) {
     }
     return std::string(env) == "1" ? int32_t{1} : int32_t{0};
   }();
-  return setting < 0 ? gqa_ratio == 8 : setting == 1;
+  return setting < 0 ? (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8) : setting == 1;
 }
 
 // Phase D: wall+device time for packed/eager pure-prefill forwards.
@@ -2361,7 +2361,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
                                dtype == torch::ScalarType::Float8_e4m3fn;
   const bool fa3_graph_decode =
       s_use_fa3_decode(gqa_ratio) && fa3_cache_dtype && head_dim == 256 &&
-      (gqa_ratio == 6 || gqa_ratio == 8) && !attn_metadata->is_prefill &&
+      (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8) && !attn_metadata->is_prefill &&
       !attn_metadata->is_chunked_prefill &&
       attn_metadata->block_table.defined();
 
@@ -2424,7 +2424,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
   if (fa3_graph_decode && !attn_metadata->is_chunked_prefill &&
       attn_metadata->block_table.defined()) {
     const int64_t batch_size = attn_metadata->block_table.size(0);
-    if (batch_size > 0 && (gqa_ratio == 6 || gqa_ratio == 8)) {
+    if (batch_size > 0 && (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8)) {
       const torch::Tensor cu_seqlens_q =
           attn_metadata->qo_indptr.has_value() &&
                   attn_metadata->qo_indptr->defined()
@@ -2453,7 +2453,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
   // replay (same contract as ordinary decode above).
   if (use_expanded_spec_verify && s_use_fa3_decode(gqa_ratio) &&
       fa3_cache_dtype && head_dim == 256 &&
-      (gqa_ratio == 6 || gqa_ratio == 8) && expanded_rows > 0) {
+      (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8) && expanded_rows > 0) {
     attn_metadata->fa3_metadata.share_fa3_scheduler_metadata = true;
     attn_metadata->fa3_metadata.fa3_scheduler_metadata =
         xllm::kernel::musa::fa3_decode_scheduler_metadata(
@@ -2472,7 +2472,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
             k_cache.scalar_type());
   } else if (params.is_spec_verify && attn_metadata->is_chunked_prefill &&
              s_use_fa3_decode(gqa_ratio) && fa3_cache_dtype &&
-             head_dim == 256 && (gqa_ratio == 6 || gqa_ratio == 8) &&
+             head_dim == 256 && (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8) &&
              attn_metadata->block_table.defined() &&
              attn_metadata->kv_seq_lens.defined()) {
     // MUSA spec verify (no expanded rows): FA3 decode with q_len=K+1 per

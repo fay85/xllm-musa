@@ -50,7 +50,7 @@ bool is_fa3_shape_supported(int64_t head_size,
     return false;
   }
   const int64_t gqa_ratio = num_heads / num_kv_heads;
-  return head_size == 256 && (gqa_ratio == 6 || gqa_ratio == 8);
+  return head_size == 256 && (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8);
 }
 
 // XLLM_USE_FA3 overrides the default of FA3 prefill for supported BF16 shapes.
@@ -521,8 +521,9 @@ void FlashInferAttentionImpl::prefill_forward(
         << "XLLM_USE_FA3=1 requires head_dim=256, got " << head_size_;
     CHECK_GT(num_kv_heads_, 0)
         << "XLLM_USE_FA3=1 requires at least one KV head";
-    CHECK(num_heads_ == num_kv_heads_ * 6 || num_heads_ == num_kv_heads_ * 8)
-        << "XLLM_USE_FA3=1 requires GQA ratio 6 or 8 (nq=" << num_heads_
+    CHECK(num_heads_ == num_kv_heads_ * 4 || num_heads_ == num_kv_heads_ * 6 ||
+          num_heads_ == num_kv_heads_ * 8)
+        << "XLLM_USE_FA3=1 requires GQA ratio 4, 6, or 8 (nq=" << num_heads_
         << ", nkv=" << num_kv_heads_ << ", ratio=" << gqa_ratio << ")";
     CHECK_EQ(query.scalar_type(), torch::kBFloat16)
         << "XLLM_USE_FA3=1 requires bf16 query";

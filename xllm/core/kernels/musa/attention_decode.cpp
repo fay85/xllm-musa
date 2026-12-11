@@ -123,6 +123,8 @@ constexpr const char* kFa3FwdUriHashGqa2 =
     "dfced5e5e01a6151b94ebe792f5fb6a125ae8c4d39add457c0b52a7e5321fab4";
 constexpr const char* kFa3FwdUriHashGqa4 =
     "c3e22a354954752b17a7c4f4ee52d035f6052a043a85c9f1474aba9f0152f682";
+constexpr const char* kFa3FwdUriHashGqa4Hd256 =
+    "1da7efefb627d2d7f5ad4e7ae05f42c7ff29dcfd1273ce6b01c0d2dda3eb99c2";
 constexpr const char* kFa3FwdUriHashGqa7 =
     "83616583ddc213f94251d2993281b3fa1a5ccd5939c55dff11e6d9ad979306cb";
 constexpr const char* kFa3FwdUriHashGqa8 =
@@ -163,6 +165,8 @@ constexpr const char* kFa3PrefillFwdUriHashGqa2 =
     "506d4dc691698bd18af62bcc2e2fe2cfe87d10f2b51f34f529d35a2d35fbb7e4";
 constexpr const char* kFa3PrefillFwdUriHashGqa4 =
     "b4531c0d048ce50f14b49ef415a61127e46f6cccc7804f97c059de054eae1b54";
+constexpr const char* kFa3PrefillFwdUriHashGqa4Hd256 =
+    "5c58f7a0c1cb6f2c814fec37d74171e16ce88d5705bcfd125b7f86f986990694";
 // GQA8 dense prefill uses the M=192 tile configuration.
 constexpr const char* kFa3PrefillFwdUriHashGqa8 =
     "3c319be5ad6952b77e51c55060c55e2dc3da6090a8fc6a8734dbd8baf0f6ed53";
@@ -288,7 +292,11 @@ std::string fa3_metadata_uri(int64_t gqa_ratio,
          "_ragged_q_padded_k_causal_packgqa";
 }
 
-std::string fa3_fwd_uri(int64_t gqa_ratio) {
+int32_t fa3_decode_tile_m(int64_t gqa_ratio, int64_t head_dim) {
+  return (gqa_ratio == 4 && head_dim == 256) ? 16 : kFa3TileM;
+}
+
+std::string fa3_fwd_uri(int64_t gqa_ratio, int64_t head_dim = 128) {
   CHECK(gqa_ratio == 2 || gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 7 ||
         gqa_ratio == 8)
       << "MUSA FA3 decode supports GQA ratios 2, 4, 6, 7, and 8, got "
@@ -297,7 +305,7 @@ std::string fa3_fwd_uri(int64_t gqa_ratio) {
   if (gqa_ratio == 2) {
     hash = kFa3FwdUriHashGqa2;
   } else if (gqa_ratio == 4) {
-    hash = kFa3FwdUriHashGqa4;
+    hash = (head_dim == 256) ? kFa3FwdUriHashGqa4Hd256 : kFa3FwdUriHashGqa4;
   } else if (gqa_ratio == 6) {
     hash = kFa3FwdUriHashGqa6;
   } else if (gqa_ratio == 7) {
@@ -306,7 +314,7 @@ std::string fa3_fwd_uri(int64_t gqa_ratio) {
   return std::string("fmha_fwd_") + hash;
 }
 
-std::string fa3_prefill_fwd_uri(int64_t gqa_ratio) {
+std::string fa3_prefill_fwd_uri(int64_t gqa_ratio, int64_t head_dim = 128) {
   CHECK(gqa_ratio == 2 || gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 7 ||
         gqa_ratio == 8)
       << "MUSA FA3 prefill supports GQA ratios 2, 4, 6, 7, and 8, got "
@@ -317,6 +325,9 @@ std::string fa3_prefill_fwd_uri(int64_t gqa_ratio) {
     return uri;
   }
   if (gqa_ratio == 4) {
+    if (head_dim == 256) {
+      return std::string("fmha_fwd_") + kFa3PrefillFwdUriHashGqa4Hd256;
+    }
     static const std::string uri = resolve_fa3_prefill_uri(
         kFa3PrefillFwdUriHashGqa4, kFa3PrefillFwdUriHashGqa4V025);
     return uri;
@@ -342,7 +353,7 @@ bool is_fa3_shape_supported(int64_t head_dim_qk,
           (gqa_ratio == 2 || gqa_ratio == 4 || gqa_ratio == 7 ||
            gqa_ratio == 8)) ||
          (head_dim_qk == 256 && head_dim_vo == 256 &&
-          (gqa_ratio == 6 || gqa_ratio == 8));
+          (gqa_ratio == 4 || gqa_ratio == 6 || gqa_ratio == 8));
 }
 
 int64_t fp8_decode_fixed_splits() {
@@ -543,7 +554,7 @@ void fa3_decode_scheduler_metadata(const torch::Device& device,
       none_tensor(),
       to_ffi_tensor(metadata),
       metadata_num_splits,
-      static_cast<int64_t>(kFa3TileM),
+      static_cast<int64_t>(fa3_decode_tile_m(gqa_ratio, head_dim_qk)),
       static_cast<int64_t>(fp8_kv ? kFa3Fp8TileN : kFa3TileN),
       /*mp_margin=*/static_cast<int64_t>(0));
 }
@@ -624,7 +635,7 @@ void fa3_decode(const torch::Tensor& query,
   torch::Tensor query_kernel =
       fa3_kernel_query(query, k_cache, v_cache, gqa_ratio);
   const std::string uri =
-      fp8_kv ? std::string(kFa3Fp8DecodeFwdUriGqa6) : fa3_fwd_uri(gqa_ratio);
+      fp8_kv ? std::string(kFa3Fp8DecodeFwdUriGqa6) : fa3_fwd_uri(gqa_ratio, query.size(-1));
   const int64_t forward_num_splits =
       fp8_kv && num_splits == 0 ? fp8_decode_fixed_splits() : num_splits;
   TvmffiStreamGuard stream_guard(query.device());
@@ -764,7 +775,7 @@ void fa3_prefill(const torch::Tensor& query,
   CHECK_GT(max_seqlen_q, 0);
   CHECK_GT(max_seqlen_k, 0);
 
-  const std::string uri = fa3_prefill_fwd_uri(gqa_ratio);
+  const std::string uri = fa3_prefill_fwd_uri(gqa_ratio, query.size(-1));
   TvmffiStreamGuard stream_guard(query.device());
 
   get_function(uri, uri)(to_ffi_tensor(query),
@@ -866,7 +877,7 @@ torch::Tensor fa3_prefill_scheduler_metadata(
                                : kFa3PagedPrefillMetadataUriGqa6)
           : fa3_metadata_uri(gqa_ratio, batch_size, effective_kv_dtype);
   const int32_t tile_m =
-      paged_prefill_kernel ? kFa3PagedPrefillTileM : kFa3TileM;
+      paged_prefill_kernel ? kFa3PagedPrefillTileM : fa3_decode_tile_m(gqa_ratio, head_dim_qk);
   const int32_t tile_n = fp8_kv ? kFa3Fp8TileN : kFa3TileN;
   const int64_t prefill_num_splits = fa3_paged_prefill_num_splits(
       batch_size, num_heads_q, num_heads_kv, max_seqlen_q, tile_m);
@@ -1162,7 +1173,7 @@ void fa3_prefill_paged(const torch::Tensor& query,
   CHECK(query_kernel.is_contiguous())
       << "fa3_prefill_paged: converted query must be contiguous";
   const int32_t tile_m =
-      paged_prefill_kernel ? kFa3PagedPrefillTileM : kFa3TileM;
+      paged_prefill_kernel ? kFa3PagedPrefillTileM : fa3_decode_tile_m(gqa_ratio, query.size(-1));
   const int64_t prefill_num_splits = fa3_paged_prefill_num_splits(
       batch_size, query.size(-2), k_cache.size(-2), max_seqlen_q, tile_m);
   const bool use_nometa_packgqa = use_fa3_paged_prefill_nometa_packgqa_kernel(
@@ -1176,7 +1187,7 @@ void fa3_prefill_paged(const torch::Tensor& query,
                         : std::string(kFa3Fp8DecodeFwdUriGqa6))
                  : (paged_prefill_kernel
                         ? std::string(kFa3PagedPrefillFwdUriGqa6)
-                        : fa3_fwd_uri(gqa_ratio)));
+                        : fa3_fwd_uri(gqa_ratio, query.size(-1))));
   TvmffiStreamGuard stream_guard(query.device());
 
   auto fwd_result = get_function(uri, uri)(
