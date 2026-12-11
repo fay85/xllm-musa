@@ -230,7 +230,7 @@ HostCacheBudget plan_host_cache_budget(double host_utilization,
 bool uses_python_dsv41_swa_compaction(std::string_view model_type) {
   const auto& model_config = ModelConfig::get_instance();
   return Platform::is_npu() && model_config.enable_swa_bounded_replay() &&
-         util::is_deepseek_v41_model_type(model_type) &&
+         util::is_deepseek_v41_family_model_type(model_type) &&
          ModelConfig::is_python_model_impl(model_config.model_impl()) &&
          !ModelConfig::is_python_v2_model_impl(model_config.model_impl());
 }

@@ -121,8 +121,11 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
   if (runtime_options.enable_prefill_piecewise_graph()) {
     return "does not support piecewise prefill graphs";
   }
-  if (runtime_options.num_speculative_tokens() != 0) {
-    return "does not support speculative decoding";
+  if (runtime_options.num_speculative_tokens() != 0 &&
+      (!SpeculativeConfig::is_dspark_algorithm(
+           runtime_options.speculative_algorithm()) ||
+       runtime_options.draft_model_path().value_or("").empty())) {
+    return "only supports DSpark speculative decoding with a draft model";
   }
   if (block_options.sliding_window_size() == 0) {
     return "requires a positive SWA window";

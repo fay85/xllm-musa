@@ -603,6 +603,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     for (size_t index = 0; index < domain_plans.size(); ++index) {
       CacheDomain& domain = cache_domains_[index];
       std::vector<HostKVGroupLayout>& groups = domain_plans[index];
+      if (groups.empty()) {
+        continue;
+      }
       allocate_host_kv_groups(&domain, &groups);
       const int64_t layers =
           static_cast<int64_t>(domain.device_kv_caches->size());
@@ -662,103 +665,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       options_.host_cache_local_rank() == 0) {
     CHECK(use_budget || !explicit_counts.empty())
         << "Mooncake Store requires Host cache capacity.";
-    HostCacheStoreIndex store_index;
-    const bool has_split_masks = options_.kv_split_size() > 1;
-    std::vector<uint8_t> local_stripe_mask;
-    std::vector<uint8_t> all_stripe_mask;
-    if (has_split_masks) {
-      local_stripe_mask.assign(static_cast<size_t>(options_.kv_split_size()),
-                               0);
-      all_stripe_mask.assign(static_cast<size_t>(options_.kv_split_size()), 1);
-      for (const int32_t stripe : local_stripes_) {
-        CHECK_GE(stripe, 0);
-        CHECK_LT(stripe, options_.kv_split_size());
-        local_stripe_mask[static_cast<size_t>(stripe)] = 1;
-      }
-    }
-
-    const bool owns_unsplit_put =
-        !is_cross_node_dp_ ||
-        (!local_dp_offsets_.empty() && local_dp_offsets_.front() == 0);
-    for (CacheDomain& domain : cache_domains_) {
-      CHECK(!domain.store_key_component.empty())
-          << "Mooncake Store requires a cache key component.";
-      struct StoreBucket {
-        std::vector<HostCacheStoreGroup> groups;
-        bool has_replicated_flag = false;
-        bool is_token_replicated = false;
-      };
-      std::map<std::pair<BlockType, KVCacheTensorRole::Value>, StoreBucket>
-          resource_role_buckets;
-      for (const HostKVGroupLayout& group : domain.host_layout->groups()) {
-        std::vector<int64_t> layer_ids;
-        layer_ids.reserve(group.layers.size());
-        for (const HostKVLayerLayout& layer : group.layers) {
-          CHECK_EQ(layer.group_layer_slot,
-                   static_cast<int64_t>(layer_ids.size()));
-          layer_ids.emplace_back(layer.absolute_layer_id);
-        }
-        const BlockType resource = domain.group_resources.at(group.group_id);
-        const GroupTransferOwnership& group_owner =
-            domain.group_ownership.at(group.group_id);
-        std::map<KVCacheTensorRole::Value, HostCacheStoreGroup> split_by_role;
-        auto& canonical_group_planes =
-            domain.canonical_planes.at(group.group_id);
-        for (const auto& [role, host_tensor] : group.host_roles) {
-          const KVCacheTensorRole::Value store_role =
-              canonical_store_role(role);
-          auto [it, inserted] = split_by_role.try_emplace(store_role);
-          if (inserted) {
-            it->second.layer_ids = layer_ids;
-          }
-          it->second.tensors.emplace(role, host_tensor);
-          it->second.logical_components.emplace(
-              role,
-              std::move(canonical_group_planes.at(role).layout.components));
-        }
-        for (auto& [store_role, store_group] : split_by_role) {
-          StoreBucket& bucket = resource_role_buckets[{resource, store_role}];
-          if (!bucket.has_replicated_flag) {
-            bucket.has_replicated_flag = true;
-            bucket.is_token_replicated = group_owner.is_token_replicated;
-          } else {
-            CHECK_EQ(bucket.is_token_replicated,
-                     group_owner.is_token_replicated)
-                << "Inconsistent token-replicated layout within Store role "
-                << KVCacheTensorRole(store_role).to_string();
-          }
-          bucket.groups.emplace_back(std::move(store_group));
-        }
-      }
-      const std::string base_component =
-          (domain.role == CacheRole::TARGET ? "target:" : "draft:") +
-          domain.store_key_component;
-      for (auto& [key, bucket] : resource_role_buckets) {
-        const BlockType resource = key.first;
-        const KVCacheTensorRole::Value store_role = key.second;
-        const std::string key_component =
-            base_component + ":" + KVCacheTensorRole(store_role).to_string();
-        std::vector<uint8_t> put_mask;
-        std::vector<uint8_t> get_mask;
-        if (has_split_masks && resource == BlockType::KV) {
-          put_mask = local_stripe_mask;
-          get_mask =
-              bucket.is_token_replicated ? all_stripe_mask : local_stripe_mask;
-        }
-        store_index[resource].emplace_back(HostCacheStoreEntry{
-            domain.handle,
-            key_component,
-            std::move(bucket.groups),
-            resource == BlockType::KV    ? domain.host_plan.block_size
-            : resource == BlockType::SWA ? domain.host_plan.window_block_size
-                                         : 0,
-            store_role,
-            std::move(put_mask),
-            std::move(get_mask),
-            owns_unsplit_put,
-            /*host_block_id_offset=*/0});
-      }
-    }
+    HostCacheStoreIndex store_index = build_host_cache_store_index();
 
     KVCacheStoreInitConfig store_config;
     store_config.global_segment_size = store_bytes;
@@ -793,9 +700,6 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
               << options_.kv_split_full_domain_size()
               << ", kv_split_size=" << options_.kv_split_size();
   }
-  for (CacheDomain& domain : cache_domains_) {
-    domain.canonical_planes.clear();
-  }
   registration_finalized_ = true;
   return true;
 }
@@ -814,6 +718,7 @@ void HierarchyKVCacheTransfer::shutdown() {
   }
   kv_cache_store_.reset();
   for (CacheDomain& domain : cache_domains_) {
+    domain.canonical_planes.clear();
     domain.host_layout.reset();
   }
   host_cache_arena_.reset();
@@ -1440,6 +1345,108 @@ std::vector<uint8_t> HierarchyKVCacheTransfer::probe_kv_blocks(
     return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
   }
   return kv_cache_store_->batch_exist(block_transfer_info);
+}
+
+HostCacheStoreIndex HierarchyKVCacheTransfer::build_host_cache_store_index()
+    const {
+  CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
+  HostCacheStoreIndex store_index;
+  const bool has_split_masks = options_.kv_split_size() > 1;
+  std::vector<uint8_t> local_stripe_mask;
+  std::vector<uint8_t> all_stripe_mask;
+  if (has_split_masks) {
+    local_stripe_mask.assign(static_cast<size_t>(options_.kv_split_size()), 0);
+    all_stripe_mask.assign(static_cast<size_t>(options_.kv_split_size()), 1);
+    for (const int32_t stripe : local_stripes_) {
+      CHECK_GE(stripe, 0);
+      CHECK_LT(stripe, options_.kv_split_size());
+      local_stripe_mask[static_cast<size_t>(stripe)] = 1;
+    }
+  }
+
+  const bool owns_unsplit_put =
+      !is_cross_node_dp_ ||
+      (!local_dp_offsets_.empty() && local_dp_offsets_.front() == 0);
+  for (const CacheDomain& domain : cache_domains_) {
+    if (domain.host_layout == nullptr) {
+      continue;
+    }
+    CHECK(!domain.store_key_component.empty())
+        << "Mooncake Store requires a cache key component.";
+    struct StoreBucket {
+      std::vector<HostCacheStoreGroup> groups;
+      bool has_replicated_flag = false;
+      bool is_token_replicated = false;
+    };
+    std::map<std::pair<BlockType, KVCacheTensorRole::Value>, StoreBucket>
+        resource_role_buckets;
+    for (const HostKVGroupLayout& group : domain.host_layout->groups()) {
+      std::vector<int64_t> layer_ids;
+      layer_ids.reserve(group.layers.size());
+      for (const HostKVLayerLayout& layer : group.layers) {
+        CHECK_EQ(layer.group_layer_slot,
+                 static_cast<int64_t>(layer_ids.size()));
+        layer_ids.emplace_back(layer.absolute_layer_id);
+      }
+      const BlockType resource = domain.group_resources.at(group.group_id);
+      const GroupTransferOwnership& group_owner =
+          domain.group_ownership.at(group.group_id);
+      std::map<KVCacheTensorRole::Value, HostCacheStoreGroup> split_by_role;
+      const auto& canonical_group_planes =
+          domain.canonical_planes.at(group.group_id);
+      for (const auto& [role, host_tensor] : group.host_roles) {
+        const KVCacheTensorRole::Value store_role = canonical_store_role(role);
+        auto [it, inserted] = split_by_role.try_emplace(store_role);
+        if (inserted) {
+          it->second.layer_ids = layer_ids;
+        }
+        it->second.tensors.emplace(role, host_tensor);
+        it->second.logical_components.emplace(
+            role, canonical_group_planes.at(role).layout.components);
+      }
+      for (auto& [store_role, store_group] : split_by_role) {
+        StoreBucket& bucket = resource_role_buckets[{resource, store_role}];
+        if (!bucket.has_replicated_flag) {
+          bucket.has_replicated_flag = true;
+          bucket.is_token_replicated = group_owner.is_token_replicated;
+        } else {
+          CHECK_EQ(bucket.is_token_replicated, group_owner.is_token_replicated)
+              << "Inconsistent token-replicated layout within Store role "
+              << KVCacheTensorRole(store_role).to_string();
+        }
+        bucket.groups.emplace_back(std::move(store_group));
+      }
+    }
+    const std::string base_component =
+        (domain.role == CacheRole::TARGET ? "target:" : "draft:") +
+        domain.store_key_component;
+    for (auto& [key, bucket] : resource_role_buckets) {
+      const BlockType resource = key.first;
+      const KVCacheTensorRole::Value store_role = key.second;
+      const std::string key_component =
+          base_component + ":" + KVCacheTensorRole(store_role).to_string();
+      std::vector<uint8_t> put_mask;
+      std::vector<uint8_t> get_mask;
+      if (has_split_masks && resource == BlockType::KV) {
+        put_mask = local_stripe_mask;
+        get_mask =
+            bucket.is_token_replicated ? all_stripe_mask : local_stripe_mask;
+      }
+      store_index[resource].emplace_back(HostCacheStoreEntry{
+          domain.handle,
+          key_component,
+          std::move(bucket.groups),
+          resource == BlockType::KV    ? domain.host_plan.block_size
+          : resource == BlockType::SWA ? domain.host_plan.window_block_size
+                                       : 0,
+          store_role,
+          std::move(put_mask),
+          std::move(get_mask),
+          owns_unsplit_put,
+          /*host_block_id_offset=*/0});
+    }
+  }
+  return store_index;
 }
 
 bool HierarchyKVCacheTransfer::owns_canonical_store() const {

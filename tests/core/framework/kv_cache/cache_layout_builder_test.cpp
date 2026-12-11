@@ -492,6 +492,24 @@ TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
           build_host_cache_plan(caches, shape, create, InstanceRole::PREFILL);
       EXPECT_EQ(replay_plan.block_counts.contains(BlockType::SWA),
                 !(is_v41 && Platform::is_npu()));
+      if (is_v41) {
+        KVCacheCreateOptions draft_create = create;
+        draft_create.model_type("deepseek_v41_dspark")
+            .num_layers(1)
+            .compress_ratios({0})
+            .kv_source_layer_ids({});
+        std::vector<KVCache> draft_caches;
+        allocate_kv_caches(draft_caches, shape, draft_create);
+        const HostCachePlan draft_plan =
+            build_host_cache_plan(draft_caches,
+                                  shape,
+                                  draft_create,
+                                  InstanceRole::PREFILL,
+                                  &replay_plan);
+        EXPECT_EQ(draft_plan.block_counts.contains(BlockType::SWA),
+                  !Platform::is_npu());
+        EXPECT_EQ(draft_plan.block_counts.empty(), Platform::is_npu());
+      }
     }
     int64_t allocated_bytes = 0;
     int64_t kv_block_bytes = 0;

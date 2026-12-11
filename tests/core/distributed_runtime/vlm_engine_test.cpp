@@ -328,8 +328,26 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
   check(
-      "speculative_decoding",
-      [](auto&, auto& r, auto&) { r.num_speculative_tokens(1); },
+      "dspark_speculative_decoding",
+      [](auto&, auto& r, auto&) {
+        r.num_speculative_tokens(5)
+            .speculative_algorithm("DSpark")
+            .draft_model_path("/tmp/dspark-draft");
+      },
+      /*expected_replay=*/true,
+      /*expected_prefix_cache=*/true);
+  check(
+      "dspark_without_draft_model",
+      [](auto&, auto& r, auto&) {
+        r.num_speculative_tokens(5).speculative_algorithm("DSpark");
+      },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "non_dspark_speculative_decoding",
+      [](auto&, auto& r, auto&) {
+        r.num_speculative_tokens(1).speculative_algorithm("MTP");
+      },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
   check(

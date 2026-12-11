@@ -28,6 +28,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
@@ -36,6 +37,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_args.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -1558,6 +1560,155 @@ TEST(HierarchyKVCacheTransferTest,
       EXPECT_TRUE(torch::equal(tensor[kSentinelBlock],
                                torch::full_like(tensor[kSentinelBlock], -22)));
     }
+  }
+}
+
+TEST(HierarchyKVCacheTransferTest, SkipsDraftSwaDomainUnderV41BoundedReplay) {
+  if (!Platform::is_npu() || Platform::device_count() < 1) {
+    GTEST_SKIP() << "Requires an NPU device.";
+  }
+
+  auto& model_cfg = ModelConfig::get_instance();
+  const std::string prev_impl = model_cfg.model_impl();
+  const bool prev_replay = model_cfg.enable_swa_bounded_replay();
+  const ScopeGuard restore([&] {
+    model_cfg.model_impl(prev_impl).enable_swa_bounded_replay(prev_replay);
+  });
+  model_cfg.model_impl("python").enable_swa_bounded_replay(true);
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  std::unique_ptr<Stream> compute_stream = device.current_stream();
+
+  constexpr int64_t kNumBlocks = 4;
+  KVCacheCapacity capacity;
+  capacity.block_size(128).swa_count(kNumBlocks).n_blocks(kNumBlocks);
+  ModelArgs args;
+  args.model_type("deepseek_v41");
+  const KVCacheShape shape(capacity, args, /*world_size=*/1);
+
+  KVCacheCreateOptions target_options;
+  target_options.device(device.unwrap())
+      .dtype(torch::kBFloat16)
+      .num_layers(2)
+      .model_type("deepseek_v41")
+      .block_size(128)
+      .head_dim(16)
+      .index_head_dim(8)
+      .window_size(128)
+      .compress_ratios({0, 2})
+      .kv_source_layer_ids({1});
+
+  KVCacheCreateOptions draft_options = target_options;
+  draft_options.model_type("deepseek_v41_dspark")
+      .compress_ratios({0, 0})
+      .kv_source_layer_ids({});
+
+  std::vector<KVCache> target_caches;
+  std::vector<KVCache> draft_caches;
+  allocate_kv_caches(target_caches, shape, target_options);
+  allocate_kv_caches(draft_caches, shape, draft_options);
+
+  CacheTensorLayoutContext layout;
+  layout.block_token_capacity = 128;
+  apply_cache_shape_layout(shape, &layout);
+
+  HierarchyKVCacheTransfer::Options transfer_options =
+      make_canonical_options("v41-dspark-swa-replay");
+  transfer_options.host_block_counts({{BlockType::KV, 8}})
+      .layers_wise_copy_batchs(1);
+  HierarchyKVCacheTransfer transfer(transfer_options, device.unwrap());
+
+  HierarchyKVCacheTransfer::CacheRegistration target_reg;
+  target_reg.role = HierarchyKVCacheTransfer::CacheRole::TARGET;
+  target_reg.device_kv_caches = &target_caches;
+  target_reg.kv_cache_shape = shape;
+  target_reg.create_options = target_options;
+  target_reg.tensor_layout = layout;
+  target_reg.producer_stream = compute_stream.get();
+  target_reg.store_key_component = "main";
+  transfer.register_cache(std::move(target_reg));
+
+  HierarchyKVCacheTransfer::CacheRegistration draft_reg;
+  draft_reg.role = HierarchyKVCacheTransfer::CacheRole::DRAFT;
+  draft_reg.device_kv_caches = &draft_caches;
+  draft_reg.kv_cache_shape = shape;
+  draft_reg.create_options = draft_options;
+  draft_reg.tensor_layout = layout;
+  draft_reg.producer_stream = compute_stream.get();
+  draft_reg.store_key_component = "draft";
+  transfer.register_cache(std::move(draft_reg));
+
+  ASSERT_TRUE(transfer.finalize_registration());
+  const CacheBlockCounts host_counts = transfer.host_block_counts();
+  ASSERT_EQ(host_counts.size(), 1U);
+  EXPECT_EQ(host_counts.at(BlockType::KV), 8);
+  EXPECT_TRUE(transfer.supports_block_type(
+      HierarchyKVCacheTransfer::CacheRole::TARGET, BlockType::KV));
+  EXPECT_FALSE(transfer.supports_block_type(
+      HierarchyKVCacheTransfer::CacheRole::TARGET, BlockType::SWA));
+  EXPECT_FALSE(transfer.supports_block_type(
+      HierarchyKVCacheTransfer::CacheRole::DRAFT, BlockType::SWA));
+  EXPECT_FALSE(transfer.supports_block_type(
+      HierarchyKVCacheTransfer::CacheRole::DRAFT, BlockType::KV));
+
+  const HostCacheStoreIndex store_index =
+      transfer.build_host_cache_store_index();
+  ASSERT_EQ(store_index.size(), 1U);
+  ASSERT_TRUE(store_index.contains(BlockType::KV));
+  EXPECT_FALSE(store_index.contains(BlockType::SWA));
+  const auto& kv_entries = store_index.at(BlockType::KV);
+  ASSERT_EQ(kv_entries.size(), 2U);
+  EXPECT_EQ(kv_entries[0].key_component, "target:main:key");
+  EXPECT_EQ(kv_entries[1].key_component, "target:main:index");
+  for (const HostCacheStoreEntry& entry : kv_entries) {
+    EXPECT_FALSE(entry.groups.empty());
+    EXPECT_EQ(entry.block_size, 128);
+  }
+
+  const auto target_kv_tensors =
+      transfer_tensors(target_caches[1], BlockType::KV);
+  const auto draft_swa_tensors =
+      transfer_tensors(draft_caches[0], BlockType::SWA);
+  ASSERT_FALSE(target_kv_tensors.empty());
+  ASSERT_FALSE(draft_swa_tensors.empty());
+  for (const auto& [role, tensor] : target_kv_tensors) {
+    tensor.zero_();
+    tensor[0].fill_(static_cast<int32_t>(static_cast<int32_t>(role) + 7));
+  }
+  for (const auto& [role, tensor] : draft_swa_tensors) {
+    (void)role;
+    tensor.fill_(-13);
+  }
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+
+  BlockTransferInfo offload(/*src_block_id=*/0, /*dst_block_id=*/2);
+  offload.block_type = BlockType::KV;
+  offload.transfer_type = TransferType::D2H;
+  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/91, {offload}), 1U);
+
+  BlockTransferInfo load(/*src_block_id=*/2, /*dst_block_id=*/1);
+  load.block_type = BlockType::KV;
+  load.transfer_type = TransferType::H2D;
+  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/92, {load}), 1U);
+
+  ModelInputParams params;
+  params.meta.batch_id = 92;
+  params.meta.requires_host_restore = true;
+  transfer.set_layer_synchronizer(params);
+  EXPECT_FALSE(params.parallel.draft_load_event_index.has_value());
+  ASSERT_TRUE(params.synchronize_all_layers());
+  ASSERT_TRUE(params.synchronize_draft_layer());
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+
+  for (const auto& [role, tensor] : target_kv_tensors) {
+    (void)role;
+    EXPECT_TRUE(torch::equal(tensor[0], tensor[1]));
+  }
+  for (const auto& [role, tensor] : draft_swa_tensors) {
+    (void)role;
+    EXPECT_TRUE(torch::equal(tensor, torch::full_like(tensor, -13)));
   }
 }
 

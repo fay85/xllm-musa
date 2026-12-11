@@ -36,14 +36,13 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/host_transfer/transfer.h"
+#include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/kv_transfer_types.h"
 #include "framework/model/model_input_params.h"
 #include "platform/device.h"
 #include "util/threadpool.h"
 
 namespace xllm {
-
-class KVCacheStore;
 
 class HierarchyKVCacheTransfer final {
  public:
@@ -136,6 +135,7 @@ class HierarchyKVCacheTransfer final {
   [[nodiscard]] bool supports_block_type(BlockType block_type) const;
   [[nodiscard]] bool supports_block_type(CacheRole role,
                                          BlockType block_type) const;
+  [[nodiscard]] HostCacheStoreIndex build_host_cache_store_index() const;
 
  private:
   struct HostPlanePlan {
