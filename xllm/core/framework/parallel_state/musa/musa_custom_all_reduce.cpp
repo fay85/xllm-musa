@@ -46,7 +46,9 @@ std::mutex g_custom_allreduce_algorithm_mutex;
 std::unordered_set<MusaCustomAllReduce*> g_custom_allreduce_instances;
 std::unordered_map<MusaCustomAllReduce*, uint64_t> g_long_prefill_generations;
 thread_local bool g_capturing_verify_graph = false;
-constexpr int32_t kVerifyGraphTpSize = 4;
+constexpr bool supported_verify_graph_tp_size(int32_t world_size) {
+  return world_size == 2 || world_size == 4;
+}
 
 int64_t op_meta_size() {
   static auto op = c10::Dispatcher::singleton()
@@ -264,7 +266,7 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
       enable_tp_allreduce_(
           util::get_bool_env("XLLM_MUSA_ENABLE_TP_CUSTOM_AR", true)) {
   if (group_name_ == "tp_group" && enable_tp_allreduce_ &&
-      world_size_ == kVerifyGraphTpSize) {
+      supported_verify_graph_tp_size(world_size_)) {
     tp_eager_max_bytes_ = 4 * 1024 * 1024;
     if (const char* env_max =
             std::getenv("XLLM_MUSA_TP_CUSTOM_AR_EAGER_MAX_BYTES")) {
@@ -288,7 +290,7 @@ MusaCustomAllReduce::MusaCustomAllReduce(int32_t rank,
     std::vector<uint8_t> policy{
         static_cast<uint8_t>(enable_tp_allreduce_),
         static_cast<uint8_t>(enable_tp_allreduce_ &&
-                             world_size_ == kVerifyGraphTpSize)};
+                             supported_verify_graph_tp_size(world_size_))};
     for (int i = 0; i < 8; ++i) {
       policy.push_back(static_cast<uint8_t>(
           (static_cast<uint64_t>(tp_eager_max_bytes_) >> (i * 8)) & 0xff));
@@ -489,7 +491,7 @@ void MusaCustomAllReduce::init() {
   op_set_algorithm(custom_ar_handle_, algorithm);
   op_register_buffer(custom_ar_handle_, buffer_ptrs_);
   if (enable_tp_allreduce_ && group_name_ == "tp_group" &&
-      world_size_ == kVerifyGraphTpSize) {
+      supported_verify_graph_tp_size(world_size_)) {
     // Verify graphs share the target compute stream. Keep their IPC buffers
     // and inter-rank barriers independent of the eager and draft paths.
     auto graph = std::make_unique<VerifyGraphBuffers>();
@@ -787,7 +789,7 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_tp(
       musaSuccess);
   const bool capturing = capture_status == musaStreamCaptureStatusActive;
   const int64_t input_bytes = static_cast<int64_t>(input.nbytes());
-  if (!capturing && world_size_ == kVerifyGraphTpSize &&
+  if (!capturing && supported_verify_graph_tp_size(world_size_) &&
       input_bytes > tp_eager_max_bytes_) {
     LOG_FIRST_N(INFO, 1)
         << "[MUSA_TP_REDUCE] backend=mccl, reason=large_eager_tensor, group="

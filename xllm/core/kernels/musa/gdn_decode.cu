@@ -19,13 +19,17 @@ limitations under the License.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <glog/logging.h>
+#include <musa_runtime_api.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <type_traits>
 #include <unordered_map>
@@ -3498,6 +3502,175 @@ void causal_conv1d_mtp_verify_with_projection(
         stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+
+struct LinearStateCopyRing {
+  static constexpr size_t kNumSlots = 16;
+  struct Slot {
+    void* host_ptrs = nullptr;
+    void* dev_ptrs = nullptr;
+    size_t cap_bytes = 0;
+    musaEvent_t event = nullptr;
+    bool event_created = false;
+    bool event_recorded = false;
+  };
+  std::mutex mutex;
+  std::array<Slot, kNumSlots> slots;
+  size_t next_slot = 0;
+};
+
+LinearStateCopyRing& linear_state_copy_ring(c10::DeviceIndex device_idx) {
+  static std::mutex map_mutex;
+  static std::unordered_map<int, std::unique_ptr<LinearStateCopyRing>> rings;
+  std::lock_guard<std::mutex> lock(map_mutex);
+  auto& entry = rings[static_cast<int>(device_idx)];
+  if (!entry) {
+    entry = std::make_unique<LinearStateCopyRing>();
+  }
+  return *entry;
+}
+
+template <typename T>
+__global__ void batch_copy_linear_state_slots_kernel(
+    const void* const* __restrict__ ptr_pairs,
+    size_t count_per_pair,
+    int32_t pair_offset,
+    int32_t chunk_pairs) {
+  const int32_t local_pair = static_cast<int32_t>(blockIdx.y);
+  if (local_pair >= chunk_pairs) {
+    return;
+  }
+  const int32_t pair_idx = pair_offset + local_pair;
+  const T* __restrict__ src = static_cast<const T*>(ptr_pairs[2 * pair_idx]);
+  T* __restrict__ dst =
+      static_cast<T*>(const_cast<void*>(ptr_pairs[2 * pair_idx + 1]));
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = tid; idx < count_per_pair; idx += stride) {
+    dst[idx] = src[idx];
+  }
+}
+
+template <typename T>
+void launch_batch_copy_linear_state_slots_kernel(const void* const* dev_pairs,
+                                                 size_t count_per_pair,
+                                                 size_t num_pairs,
+                                                 cudaStream_t stream) {
+  constexpr size_t kThreads = 256;
+  constexpr size_t kMaxChunkPairs = 32768;
+  const size_t blocks_per_pair = std::min<size_t>(
+      32, std::max<size_t>(1, (count_per_pair + kThreads - 1) / kThreads));
+  for (size_t offset = 0; offset < num_pairs; offset += kMaxChunkPairs) {
+    const size_t chunk = std::min(kMaxChunkPairs, num_pairs - offset);
+    const dim3 block(static_cast<unsigned int>(kThreads));
+    const dim3 grid(static_cast<unsigned int>(blocks_per_pair),
+                    static_cast<unsigned int>(chunk));
+    batch_copy_linear_state_slots_kernel<T>
+        <<<grid, block, 0, stream>>>(dev_pairs,
+                                     count_per_pair,
+                                     static_cast<int32_t>(offset),
+                                     static_cast<int32_t>(chunk));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+}  // namespace
+
+void batch_copy_linear_state_slots(const torch::Tensor& anchor,
+                                   const std::vector<const void*>& src_ptrs,
+                                   const std::vector<void*>& dst_ptrs,
+                                   size_t copy_bytes) {
+  TORCH_CHECK(src_ptrs.size() == dst_ptrs.size(),
+              "src_ptrs and dst_ptrs must have matching sizes");
+  if (src_ptrs.empty() || copy_bytes == 0) {
+    return;
+  }
+  const at::cuda::OptionalCUDAGuard guard(device_of(anchor));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const musaStream_t musa_stream = static_cast<musaStream_t>(stream);
+  const size_t num_pairs = src_ptrs.size();
+  const size_t table_bytes = num_pairs * 2 * sizeof(void*);
+
+  LinearStateCopyRing& ring = linear_state_copy_ring(anchor.device().index());
+  void* dev_pairs_raw = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    LinearStateCopyRing::Slot& slot = ring.slots[ring.next_slot];
+    ring.next_slot = (ring.next_slot + 1) % LinearStateCopyRing::kNumSlots;
+    if (!slot.event_created) {
+      TORCH_CHECK(
+          musaEventCreateWithFlags(&slot.event, musaEventDisableTiming) ==
+              musaSuccess,
+          "Failed to create MUSA event for batch_copy_linear_state_slots");
+      slot.event_created = true;
+    }
+    if (slot.event_recorded) {
+      const musaError_t q = musaEventQuery(slot.event);
+      if (q == musaErrorNotReady) {
+        TORCH_CHECK(musaEventSynchronize(slot.event) == musaSuccess,
+                    "Failed to wait for recycled linear-state copy slot");
+      } else {
+        TORCH_CHECK(q == musaSuccess,
+                    "Failed to query linear-state copy slot event");
+      }
+      slot.event_recorded = false;
+    }
+    if (slot.cap_bytes < table_bytes) {
+      if (slot.host_ptrs != nullptr) {
+        TORCH_CHECK(musaFreeHost(slot.host_ptrs) == musaSuccess,
+                    "Failed to free old host linear-state pointer buffer");
+        slot.host_ptrs = nullptr;
+      }
+      if (slot.dev_ptrs != nullptr) {
+        TORCH_CHECK(musaFree(slot.dev_ptrs) == musaSuccess,
+                    "Failed to free old device linear-state pointer buffer");
+        slot.dev_ptrs = nullptr;
+      }
+      const size_t alloc_bytes = std::max(table_bytes, size_t{64 * 1024});
+      TORCH_CHECK(
+          musaHostAlloc(&slot.host_ptrs, alloc_bytes, musaHostAllocDefault) ==
+              musaSuccess,
+          "Failed to allocate pinned host buffer for linear-state copy");
+      TORCH_CHECK(musaMalloc(&slot.dev_ptrs, alloc_bytes) == musaSuccess,
+                  "Failed to allocate device buffer for linear-state copy");
+      slot.cap_bytes = alloc_bytes;
+    }
+
+    auto* host_table = static_cast<const void**>(slot.host_ptrs);
+    for (size_t i = 0; i < num_pairs; ++i) {
+      host_table[2 * i] = src_ptrs[i];
+      host_table[2 * i + 1] = dst_ptrs[i];
+    }
+    TORCH_CHECK(musaMemcpyAsync(slot.dev_ptrs,
+                                slot.host_ptrs,
+                                table_bytes,
+                                musaMemcpyHostToDevice,
+                                musa_stream) == musaSuccess,
+                "Failed async H2D copy of linear-state pointer table");
+    dev_pairs_raw = slot.dev_ptrs;
+
+    uintptr_t align_mask = static_cast<uintptr_t>(copy_bytes);
+    for (size_t i = 0; i < num_pairs; ++i) {
+      align_mask |= reinterpret_cast<uintptr_t>(src_ptrs[i]);
+      align_mask |= reinterpret_cast<uintptr_t>(dst_ptrs[i]);
+    }
+    const auto* dev_pairs = static_cast<const void* const*>(dev_pairs_raw);
+    if ((align_mask & 15) == 0) {
+      launch_batch_copy_linear_state_slots_kernel<uint4>(
+          dev_pairs, copy_bytes / sizeof(uint4), num_pairs, stream);
+    } else if ((align_mask & 3) == 0) {
+      launch_batch_copy_linear_state_slots_kernel<uint32_t>(
+          dev_pairs, copy_bytes / sizeof(uint32_t), num_pairs, stream);
+    } else {
+      launch_batch_copy_linear_state_slots_kernel<uint8_t>(
+          dev_pairs, copy_bytes, num_pairs, stream);
+    }
+    TORCH_CHECK(musaEventRecord(slot.event, musa_stream) == musaSuccess,
+                "Failed to record linear-state copy slot event");
+    slot.event_recorded = true;
+  }
 }
 
 }  // namespace musa
