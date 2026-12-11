@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from threading import Barrier, local
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from xllm.python.model_executor.forward_context import ForwardContext, get_forward_context
+from xllm.python.model_executor.forward_context import ForwardContext, get_forward_context, persistent_aux_capture
 from xllm.python.models.deepseek_v41 import CSA2LayerPlan, DeepseekV41Config
 from xllm.python.models.swa_bounded_replay import (
     run_swa_bounded_consumers,
@@ -239,12 +240,8 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(
         )
         context.layer_shared_cache[(type(shared), "pcp")] = SimpleNamespace(
             topk_idxs=None if empty_owner else topk,
-            candidate_blocks=(
-                None if empty_owner else torch.cat((positions[:200], positions[203:])).view(-1, 1, 1)
-            ),
-            candidate_block_lengths=(
-                None if empty_owner else torch.cat((block_lengths[:200], block_lengths[203:]))
-            ),
+            candidate_blocks=(None if empty_owner else torch.cat((positions[:200], positions[203:])).view(-1, 1, 1)),
+            candidate_block_lengths=(None if empty_owner else torch.cat((block_lengths[:200], block_lengths[203:]))),
             candidates=None,
             topk_layer=20,
             candidate_blocks_layer=-1 if empty_owner else 20,
@@ -260,7 +257,8 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(
         monkeypatch.setattr(swa_bounded_replay.distributed, "all_gather", gather_widths, raising=False)
     capture = AuxHiddenCapture((37, 38, 39), persistent_buffer=persistent)
     hidden = positions.float().view(-1, 1, 1)
-    aux_buffer = capture.create_buffer(hidden.mean(1))
+    with persistent_aux_capture() if persistent else nullcontext():
+        aux_buffer = capture.create_buffer(hidden.mean(1))
 
     class _Layer:
         hc = SimpleNamespace(hc_pre=lambda value, mix: value[:, 0])

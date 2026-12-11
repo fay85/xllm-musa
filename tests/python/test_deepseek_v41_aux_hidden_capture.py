@@ -45,6 +45,7 @@ import xllm.python.models.deepseek_v41 as deepseek_v41_module
 from tests.python.test_deepseek_v41_model import _DEEPSEEK_V41_TINY_CONFIG
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
 from xllm.python.model_executor.executor import ModelExecutor
+from xllm.python.model_executor.forward_context import persistent_aux_capture
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.deepseek_v41 import DeepseekV41Config, DeepseekV41Model
 
@@ -163,7 +164,8 @@ def test_graph_flag_switches_the_model_capture_to_persistent(monkeypatch: pytest
     model, cfg = _capture_model(monkeypatch, (2, 0), enable_graph_aux_hidden_states=True)
 
     assert model.aux_hidden_capture.persistent_buffer is True
-    output = model(torch.tensor([1, 2]), torch.tensor([0, 1]))
+    with persistent_aux_capture():
+        output = model(torch.tensor([1, 2]), torch.tensor([0, 1]))
 
     # The graph runner only accepts a single Tensor, so the capture is published
     # out of band through ``buffer`` instead of in a tuple.
@@ -183,14 +185,24 @@ def test_graph_flag_switches_the_model_capture_to_persistent(monkeypatch: pytest
 def test_persistent_capture_is_reused_across_graph_steps(monkeypatch: pytest.MonkeyPatch) -> None:
     model, _ = _capture_model(monkeypatch, (2, 0), enable_graph_aux_hidden_states=True)
 
-    model(torch.tensor([1, 2]), torch.tensor([0, 1]))
-    first = model.aux_hidden_capture.buffer
-    model(torch.tensor([3, 4]), torch.tensor([2, 3]))
-    second = model.aux_hidden_capture.buffer
+    with persistent_aux_capture():
+        model(torch.tensor([1, 2]), torch.tensor([0, 1]))
+        first = model.aux_hidden_capture.buffer
+        model(torch.tensor([3, 4]), torch.tensor([2, 3]))
+        second = model.aux_hidden_capture.buffer
 
     # Same fixed address across steps: graph capture/replay requires it.
     assert first is not None and second is not None
     assert first.data_ptr() == second.data_ptr()
+
+    # Eager steps, including one of graph-bucket width, cannot cache or alias
+    # a graph buffer, nor change the buffer that graph replay will publish.
+    _, eager_same = model(torch.tensor([5, 6]), torch.tensor([0, 1]))
+    _, eager_larger = model(torch.tensor([5, 6, 7]), torch.tensor([0, 1, 2]))
+    assert eager_same.data_ptr() != first.data_ptr()
+    assert eager_larger.size(0) == 3
+    assert model.aux_hidden_capture.persistent_buffer_for(3) is None
+    assert model.aux_hidden_capture.buffer is first
 
 
 def test_transient_buffers_are_allocated_per_forward() -> None:
@@ -213,11 +225,12 @@ def test_transient_buffers_are_allocated_per_forward() -> None:
 def test_persistent_buffer_reallocates_only_when_the_shape_changes() -> None:
     capture = AuxHiddenCapture((4, 1), persistent_buffer=True)
 
-    small = capture.create_buffer(torch.randn(3, 8))
-    # A new bucket shape gets its own fixed buffer...
-    large = capture.create_buffer(torch.randn(5, 8))
-    # ...while the original shape keeps the buffer captured for its graph.
-    small_again = capture.create_buffer(torch.randn(3, 8))
+    with persistent_aux_capture():
+        small = capture.create_buffer(torch.randn(3, 8))
+        # A new bucket shape gets its own fixed buffer...
+        large = capture.create_buffer(torch.randn(5, 8))
+        # ...while the original shape keeps the buffer captured for its graph.
+        small_again = capture.create_buffer(torch.randn(3, 8))
 
     assert small is not None and large is not None and small_again is not None
     assert small.shape == (3, 16)
@@ -252,7 +265,8 @@ def _executor(capture: AuxHiddenCapture | None, *, top_level: bool = False) -> M
 
 def _filled_persistent_capture(rows: int, padded_rows: int, hidden: int = 8) -> AuxHiddenCapture:
     capture = AuxHiddenCapture((7,), persistent_buffer=True)
-    buffer = capture.create_buffer(torch.zeros(padded_rows, hidden))
+    with persistent_aux_capture():
+        buffer = capture.create_buffer(torch.zeros(padded_rows, hidden))
     assert buffer is not None
     buffer[:rows] = 1.0
     buffer[rows:] = 99.0

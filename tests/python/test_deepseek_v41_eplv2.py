@@ -221,7 +221,11 @@ def test_source_rows_are_dispatched_once_and_shared_expert_is_not_reduced(
         assert_route(value, weights, indices)
         assert mask.tolist() == [i < ep.active_rows for i in range(dispatch_rows)]
         assert group == "ep-test"
-        assert max_output_size == dispatch_rows * 2 * cfg.ep_size
+        # Workspace is bounded by real routing assignments, not the
+        # padded shape submitted by every EP peer. All ranks use one cap.
+        expected_receive_rows = {(7, 3): 24, (7, 0): 16, (0, 7): 16, (1, 1): 8}
+        assert max_output_size == expected_receive_rows[raw]
+        assert 2 * sum(raw) <= max_output_size <= dispatch_rows * 2 * cfg.ep_size
         assert limit == cfg.swiglu_limit
         return value * (0.25 + 0.75 * 4)
 

@@ -59,6 +59,7 @@ from xllm.python.model_executor.forward_context import (
     ForwardContext,
     LayerSynchronizer,
     forward_context,
+    persistent_aux_capture,
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.model_input import ModelInput
@@ -3058,6 +3059,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 )
         entry.graph_tasks = capture_context.tasks
 
+    @persistent_aux_capture()
     def _forward_static(self, entry: _DecodeGraphEntry) -> ModelExecutionOutput:
         if lora_routing.slot_mode():
             # Capture bakes this buffer's address into the graph; replay picks

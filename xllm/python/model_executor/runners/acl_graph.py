@@ -29,6 +29,7 @@ from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
     forward_context,
+    persistent_aux_capture,
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.model_input import ModelInput
@@ -192,7 +193,7 @@ class AclGraphRunner(BaseRunner):
     def _forward(
         self, input_batch: InputBatch, context: ForwardContext, input_embedding: torch.Tensor | None
     ) -> ModelExecutionOutput:
-        with forward_context(context):
+        with forward_context(context), persistent_aux_capture():
             if input_embedding is None:
                 return self.model(input_batch.input_ids, input_batch.positions)
             return self.model(input_batch.input_ids, input_batch.positions, input_embedding)

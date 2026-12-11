@@ -2395,6 +2395,9 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
     ) -> torch.Tensor:
         # This fused kernel reserves workspace proportional to source extent
         # on every expert peer. All peers submit the same number of tiles.
+        # DP token totals count the whole prefill, not the active rows in each
+        # CP-owned tile. Keep the conservative per-tile capacity; a narrower
+        # bound needs per-tile occupancy known to every EP peer.
         pieces = []
         for start in range(0, dispatch_rows, 1024):
             stop = min(start + 1024, dispatch_rows)
@@ -2417,6 +2420,8 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         mask: torch.Tensor,
         dispatch_rows: int,
         use_ffn_combine: bool,
+        *,
+        active_rows_total: int | None = None,
     ) -> torch.Tensor:
         # Fixed-capacity dispatch requires identical source extents on
         # every EP peer. Idle DP replicas retain a false-masked dummy row.
@@ -2431,6 +2436,14 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             group = _distributed.moe_ep_comm_name(normalized.device)
             if group is None:
                 raise RuntimeError("DispatchFFNCombine requires the native EP communicator")
+            ep_size = self.cfg.ep_size
+            receive_rows = dispatch_rows * ep_size
+            if active_rows_total is not None:
+                # The native mask routes dummy rows to a sentinel outside
+                # all real experts, excluding them from the receive count but
+                # not the input-side routing scratch. Bound even fully skewed
+                # routing by total active rows * top-k, with EP alignment.
+                receive_rows = max(1, (active_rows_total + ep_size - 1) // ep_size) * ep_size
             routed = kernels.dispatch_ffn_combine(
                 dispatch_hidden.contiguous(),
                 dispatch_indices,
@@ -2441,7 +2454,7 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 self.ffn_combine_w2_scale,
                 dispatch_mask,
                 group,
-                dispatch_rows * self.topk * self.cfg.ep_size,
+                receive_rows * self.topk,
                 self.cfg.swiglu_limit,
             )
         else:
@@ -2658,7 +2671,15 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         use_mega_moe = self._eplv2_mega_moe_enabled and dispatch_rows <= self._mega_moe_num_max_tokens_per_rank
         use_ffn_combine = self._eplv2_ffn_combine_enabled
         if use_mega_moe or use_ffn_combine:
-            routed = self._fixed_expert_dispatch(normalized, indices, weights, mask, dispatch_rows, use_ffn_combine)
+            routed = self._fixed_expert_dispatch(
+                normalized,
+                indices,
+                weights,
+                mask,
+                dispatch_rows,
+                use_ffn_combine,
+                active_rows_total=sum(metadata.raw_dp_execution_token_counts),
+            )
         else:
             routed = kernels.ep_moe_w8a8_alltoall(
                 normalized,
@@ -3477,9 +3498,8 @@ class DeepseekV41Model(nn.Module):
         # DSpark target side: buffer the residual stream of ``layers_to_capture``
         # into the [tokens, n_captured * hidden] tensor the draft's ``main_proj``
         # fuses. Disabled (and free) while the list is empty, which is every
-        # non-speculative run. The graph opt-in switches the buffer to the
-        # persistent mode the decode graph runner needs; the eager paths then
-        # publish it out of band through ``executor.execute``.
+        # non-speculative run. The graph opt-in only keeps buffers persistent
+        # for ACL Graph warmup/capture; eager steps return their buffer directly.
         self.aux_hidden_capture = AuxHiddenCapture(
             tuple(cfg.layers_to_capture),
             persistent_buffer=cfg.enable_graph_aux_hidden_states,

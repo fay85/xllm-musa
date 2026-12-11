@@ -20,6 +20,8 @@ from collections.abc import Callable
 
 import torch
 
+from xllm.python.model_executor.forward_context import needs_persistent_aux_capture
+
 
 class AuxHiddenCapture:
     """Captures selected hidden states into a buffer in config order.
@@ -97,10 +99,11 @@ class AuxHiddenCapture:
         return layer_id in self._capture_slots
 
     def create_buffer(self, hidden: torch.Tensor) -> torch.Tensor | None:
+        """Use a fixed address only when the runner declares that contract."""
         if not self.enabled:
             return None
         shape = (*hidden.shape[:-1], hidden.shape[-1] * len(self._layers_to_capture))
-        if not self._persistent_buffer:
+        if not self._persistent_buffer or not needs_persistent_aux_capture():
             return hidden.new_empty(shape)
         key = (tuple(shape), hidden.dtype, hidden.device)
         buffer = self._buffers.get(key)
@@ -137,7 +140,7 @@ class AuxHiddenCapture:
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if buffer is None:
             return hidden
-        if self._persistent_buffer:
+        if self._persistent_buffer and self._buffers.get((tuple(buffer.shape), buffer.dtype, buffer.device)) is buffer:
             # Keep the model output a single Tensor so the graph runner can
             # capture it; the capture is consumed through ``buffer``.
             return hidden
