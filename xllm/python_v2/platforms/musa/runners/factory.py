@@ -24,7 +24,7 @@ from xllm.python_v2.model_executor.runner import ExecutionBackend, RunnerConfig
 
 from .eager import EagerRunner
 from .musa_graph import Capture, MusaGraphRunner
-from .piecewise_graph import MusaPiecewisePrefillRunner
+from .piecewise_graph import MusaPiecewisePrefillRunner, prefill_piecewise_enabled
 
 
 @runtime_checkable
@@ -43,8 +43,7 @@ class MusaRunnerBackendFactory:
             model.initialize_tp_norm(config)
         piecewise = (
             MusaPiecewisePrefillRunner(model, builders, config)
-            if bool(config.model_config.get("enable_prefill_piecewise_graph", False))
-            and config.device.type == "musa"
+            if prefill_piecewise_enabled(config)
             else None
         )
         eager = EagerRunner(model, builders, piecewise_runner=piecewise)

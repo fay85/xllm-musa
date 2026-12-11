@@ -27,7 +27,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_m
 from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels as kernels
 from xllm.python_v2.platforms.musa.ops.cache import reshape_paged_cache
 from xllm.python_v2.platforms.musa.ops.distributed.pcp import MusaPcpContext
-from xllm.python_v2.platforms.musa.runners.piecewise_graph import active_piecewise_session
+from xllm.python_v2.platforms.musa.piecewise_session import active_piecewise_session
 
 
 class AttentionParameters(Protocol):

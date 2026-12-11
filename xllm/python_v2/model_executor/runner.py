@@ -122,6 +122,9 @@ class Runner:
             reset = getattr(self.graph_runner, "reset_graphs", None)
             if reset is not None:
                 reset()
+        # Prefill piecewise graphs live on the eager backend. KV rebind and
+        # engine reset only reach this method, so the eager runner must reset too.
+        self.eager_runner.reset_graphs()
         self.execution_mode = None
         self.last_graph_rows = None
         self._graph_warmup_used = False

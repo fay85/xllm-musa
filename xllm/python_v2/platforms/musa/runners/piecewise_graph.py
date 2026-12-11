@@ -23,84 +23,48 @@ eagerly on the live unpadded token slice with live KV/GDN metadata.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping, Sequence
-from contextvars import ContextVar
-from dataclasses import dataclass, field
-from typing import Any, cast
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.nn as nn
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.execution_context import ExecutionMetadataBuilder, validate_metadata
 from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import StageOutput
 from xllm.python_v2.model_executor.runner import RunnerConfig
-
-EagerStepFn = Callable[[Mapping[type[object], object], int], None]
-
-_ACTIVE_PIECEWISE: ContextVar[PiecewiseCaptureSession | None] = ContextVar(
-    "musa_piecewise_capture_session", default=None
+from xllm.python_v2.platforms.musa.piecewise_session import (
+    EagerStepFn,
+    PiecewiseCaptureSession,
+    bind_piecewise_session,
+    reset_piecewise_session,
 )
+from xllm.python_v2.platforms.musa.runners.musa_graph import _trim_graph_output
 
 
-def active_piecewise_session() -> PiecewiseCaptureSession | None:
-    return _ACTIVE_PIECEWISE.get()
+def prefill_piecewise_enabled(config: RunnerConfig) -> bool:
+    return (
+        bool(config.model_config.get("enable_prefill_piecewise_graph", False))
+        and config.device.type == "musa"
+        and int(config.model_config.get("cp_size", 1)) == 1
+    )
 
 
-class PiecewiseCaptureSession:
-    """Tracks graph segments and eager attention/GDN boundaries during capture."""
-
-    def __init__(self, stream: torch.musa.Stream, pool: object, capture_num_tokens: int) -> None:
-        self._stream = stream
-        self._pool = pool
-        self.capture_num_tokens = capture_num_tokens
-        self.segments: list[torch.musa.MUSAGraph] = []
-        self.eager_ops: list[EagerStepFn] = []
-        self._current_graph: torch.musa.MUSAGraph | None = None
-
-    def begin(self) -> None:
-        self._start_segment()
-
-    def _start_segment(self) -> None:
-        g = torch.musa.MUSAGraph()
-        g.capture_begin(
-            *(self._pool,) if self._pool is not None else (),
-            capture_error_mode="relaxed",
-        )
-        self._current_graph = g
-
-    def _end_segment(self) -> None:
-        assert self._current_graph is not None
-        self._current_graph.capture_end()
-        self.segments.append(self._current_graph)
-        self._current_graph = None
-
-    def finish(self) -> None:
-        if self._current_graph is not None:
-            self._end_segment()
-
-    def abort(self) -> None:
-        if self._current_graph is not None:
-            try:
-                self._current_graph.capture_end()
-            except Exception:
-                pass
-            self._current_graph = None
-
-    def run_eager(
-        self,
-        replay_fn: EagerStepFn,
-        capture_contexts: Mapping[type[object], object],
-        capture_num_tokens: int,
-        output_buffer: torch.Tensor,
-    ) -> torch.Tensor:
-        """Split the graph, run an eager op on the live slice, and resume capture."""
-        self._end_segment()
-        replay_fn(capture_contexts, capture_num_tokens)
-        self.eager_ops.append(replay_fn)
-        self._start_segment()
-        return output_buffer
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}")
+    return value
 
 
 @dataclass
@@ -126,16 +90,18 @@ class MusaPiecewisePrefillRunner:
         self.model = model
         self.builders = tuple(builders)
         self.config = config
-        self._enabled = (
-            bool(config.model_config.get("enable_prefill_piecewise_graph", False))
-            and config.device.type == "musa"
-            and int(config.model_config.get("cp_size", 1)) == 1
-        )
-        self._stride = int(os.environ.get("XLLM_MUSA_PREFILL_GRAPH_STRIDE", "256"))
+        self._enabled = prefill_piecewise_enabled(config)
+        self._stride = _positive_int_env("XLLM_MUSA_PREFILL_GRAPH_STRIDE", 256)
         self._max_tokens = int(config.model_config.get("max_tokens_for_graph_mode", 2048))
-        self._max_entries = int(os.environ.get("XLLM_MUSA_PREFILL_GRAPH_MAX_ENTRIES", "16"))
+        self._max_entries = _positive_int_env("XLLM_MUSA_PREFILL_GRAPH_MAX_ENTRIES", 16)
         self._enable_vmm = bool(config.model_config.get("enable_graph_vmm_pool", False))
-        self._entries: dict[tuple[object, ...], _PiecewiseEntry] = {}
+        if self._enabled and self._stride > self._max_tokens:
+            logger.warning(
+                f"Piecewise prefill stride {self._stride} exceeds "
+                f"max_tokens_for_graph_mode {self._max_tokens}; "
+                "buckets are clamped to the token cap."
+            )
+        self._entries: OrderedDict[tuple[object, ...], _PiecewiseEntry] = OrderedDict()
         self._stream: torch.musa.Stream | None = None
         self._pool: object | None = None
         self._vmm_pool: object | None = None
@@ -147,8 +113,8 @@ class MusaPiecewisePrefillRunner:
     def _bucket(self, num_tokens: int) -> int | None:
         if not self._enabled or num_tokens <= 0 or num_tokens > self._max_tokens:
             return None
-        bucket = ((num_tokens + self._stride - 1) // self._stride) * self._stride
-        return bucket if bucket <= self._max_tokens else None
+        aligned = ((num_tokens + self._stride - 1) // self._stride) * self._stride
+        return self._max_tokens if aligned > self._max_tokens else aligned
 
     def can_execute(self, inputs: ModelInput) -> bool:
         if not self._enabled:
@@ -234,14 +200,21 @@ class MusaPiecewisePrefillRunner:
                 tensor.index_copy_(0, indices, saved)
 
         fwd_ctx = ForwardContext(live_contexts)
-        # Dry-run with capture-sized inputs using a no-op eager session first to warm all padded GEMMs
-        with set_forward_context(fwd_ctx):
-            _ = self.model(inputs.input_ids, inputs.positions, inputs.input_embedding)
-        _restore()
+        # Warm the bucket-shaped GEMMs before capture. Attention still runs on
+        # the live slice, so the padded kernels are compiled outside the graph.
+        warmup = PiecewiseCaptureSession(self._stream, None, num_tokens, recording=False)
+        warmup_token = bind_piecewise_session(warmup)
+        try:
+            for _ in range(2):
+                with set_forward_context(fwd_ctx):
+                    _ = self.model(static_tokens, static_positions, static_embedding)
+                _restore()
+        finally:
+            reset_piecewise_session(warmup_token)
         self._stream.synchronize()
 
         session = PiecewiseCaptureSession(self._stream, capture_pool, num_tokens)
-        token = _ACTIVE_PIECEWISE.set(session)
+        token = bind_piecewise_session(session)
         try:
             with xllm_runtime.DeviceCaptureGuard(index), set_forward_context(fwd_ctx):
                 session.begin()
@@ -255,7 +228,7 @@ class MusaPiecewisePrefillRunner:
             _restore()
             raise
         finally:
-            _ACTIVE_PIECEWISE.reset(token)
+            reset_piecewise_session(token)
 
         _restore()
         return _PiecewiseEntry(
@@ -267,13 +240,6 @@ class MusaPiecewisePrefillRunner:
             segments=session.segments,
             eager_ops=session.eager_ops,
         )
-
-    def _trim(self, output: StageOutput, num_tokens: int) -> StageOutput:
-        if isinstance(output, torch.Tensor):
-            return output[:num_tokens]
-        if isinstance(output, tuple):
-            return tuple(x[:num_tokens] if isinstance(x, torch.Tensor) else x for x in output)  # type: ignore[return-value]
-        return output
 
     def execute(self, inputs: ModelInput) -> StageOutput:
         num_tokens = inputs.input_batch.num_tokens
@@ -291,11 +257,17 @@ class MusaPiecewisePrefillRunner:
                 entry = self._entries.get(key)
                 if entry is None:
                     if len(self._entries) >= self._max_entries:
-                        # Fallback to eager when cache is full
-                        with set_forward_context(ForwardContext(live_contexts)):
-                            return cast(StageOutput, self.model(inputs.input_ids, inputs.positions, inputs.input_embedding))
+                        _, evicted = self._entries.popitem(last=False)
+                        for segment in evicted.segments:
+                            segment.reset()
+                        logger.warning(
+                            f"Evicting piecewise prefill graph bucket={evicted.bucket_rows} "
+                            f"to capture bucket={bucket} (max_entries={self._max_entries})"
+                        )
                     entry = self._capture(inputs, bucket, live_contexts)
                     self._entries[key] = entry
+                else:
+                    self._entries.move_to_end(key)
 
                 # Replay path: copy live inputs into static buffers and interleave graph segments & eager ops
                 entry.static_tokens[:num_tokens].copy_(inputs.input_ids)
@@ -314,7 +286,7 @@ class MusaPiecewisePrefillRunner:
                     for idx, eager_op in enumerate(entry.eager_ops):
                         eager_op(live_contexts, num_tokens)
                         entry.segments[idx + 1].replay()
-                return self._trim(entry.static_output, num_tokens)
+                return _trim_graph_output(entry.static_output, inputs, self.config.query_width)
             finally:
                 caller.wait_stream(self._stream)
 

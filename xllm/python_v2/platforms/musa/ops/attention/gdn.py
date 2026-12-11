@@ -42,7 +42,7 @@ from xllm.python_v2.platforms.musa.ops.linear import (
     RowParallelLinear,
 )
 from xllm.python_v2.platforms.musa.ops.distributed.pcp import MusaPcpContext
-from xllm.python_v2.platforms.musa.runners.piecewise_graph import active_piecewise_session
+from xllm.python_v2.platforms.musa.piecewise_session import active_piecewise_session
 from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated, rms_norm_gated_fp8
 
 
