@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Launch 8-rank single-node DeepSeek-V4.1-Flash VLM (Wave 10, 28-Core / 56-MP)
-# on MUSA 4.3.10 host driver (3.3.10-server) & MUSA 4.3.10 runtime container
-# (Python 3.12 / TorchMUSA 2.9.0.post1).
+# Launch 8-rank single-node DeepSeek-V4.1-Flash VLM (Wave 10, Auto 28-Core/56-MP & 30-Core/60-MP)
+# on MUSA 4.3.8 / 4.3.10 / 5.3.0 host drivers & Py3.10 / Py3.12 runtime containers.
+# Auto-detects GPU multiProcessorCount (override via GPU_MP_COUNT=56|60).
 #
 # Includes full step_prefill DM Run Timeout deadlock hardening (FLUSH_MODE=3,
 # W9F_PUSH_COLL=0, pure MCCL Prefill collectives) and low-VRAM prefill cache
@@ -63,13 +63,61 @@ IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "${CUSTOM_KERNELS_DIR}" 
 
 mkdir -p "${OUT}"
 
+# 1. Base runtime & MUSA / MCCL environment
+if [[ -f /opt/xllm/runtime_env.sh ]]; then
+  source /opt/xllm/runtime_env.sh single
+fi
+export LD_LIBRARY_PATH="${XLLM_BIN_DIR}:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH=""
+_PY_PLATLIB="${XLLM_PYTHON_PLATLIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')}"
+
+# 1b. Auto-detect GPU multiProcessorCount (56 = 28-core, 60 = 30-core); override via GPU_MP_COUNT
+if [[ -z "${GPU_MP_COUNT:-}" ]]; then
+  _PROBED_MP="$(LD_PRELOAD="" MTHREADS_VISIBLE_DEVICES="${GPU_MP_PROBE_DEV:-0}" python3 -c \
+    'import torch, torch_musa; print(torch.musa.get_device_properties(0).multi_processor_count)' \
+    2>/dev/null | tail -n 1 | tr -dc '0-9' || true)"
+  if [[ -n "${_PROBED_MP}" && "${_PROBED_MP}" -gt 0 ]]; then
+    GPU_MP_COUNT="${_PROBED_MP}"
+  else
+    GPU_MP_COUNT=60
+    echo "[WARN] GPU_MP_COUNT probe failed; defaulting to GPU_MP_COUNT=60 (30c-60mp)" >&2
+  fi
+fi
+if (( GPU_MP_COUNT < 60 )); then
+  _MP_PROFILE="28c-56mp"
+  _MP_AR_BLOCKS=56
+  _MP_1PASS_M=56
+  _MP_2ROW_M=112
+  _MP_GATE_SK=8
+  _MP_TOPK3_SK=7
+  _MP_SQMMA_M=48
+  if [[ -f "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so" ]]; then
+    _MP_DN16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
+  else
+    _MP_DN16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so"
+  fi
+else
+  _MP_PROFILE="30c-60mp"
+  _MP_AR_BLOCKS=60
+  _MP_1PASS_M=60
+  _MP_2ROW_M=120
+  _MP_GATE_SK=10
+  _MP_TOPK3_SK=10
+  _MP_SQMMA_M=60
+  if [[ -f "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so" ]]; then
+    _MP_DN16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so"
+  else
+    _MP_DN16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
+  fi
+fi
+echo "[INFO] GPU_MP_COUNT=${GPU_MP_COUNT} -> profile=${_MP_PROFILE} (AR_BLOCKS=${_MP_AR_BLOCKS}, 1PASS_M=${_MP_1PASS_M}, 2ROW_M=${_MP_2ROW_M}, GATE_SK=${_MP_GATE_SK}, TOPK3_SK=${_MP_TOPK3_SK}, SQMMA_M=${_MP_SQMMA_M}, DN16_SO=$(basename "${_MP_DN16_SO}"))"
+
 for req_so in \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_s3.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_sB4A2.so" \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_32x256_s3.so" \
-  "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2.so" \
-  "${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so" \
+  "${_MP_DN16_SO}" \
   "${W4A8_W9P_DIR}/w9p_dn_vec_32x256_s3.so" \
   "${W4A8_W9P_DIR}/w10d_rag_gu_16x128_s5_live.so" \
   "${W4A8_W9P_DIR}/w10d_rag_gu_16x256_sB4A2_live.so" \
@@ -89,12 +137,8 @@ for req_so in \
   fi
 done
 
-# 1. Base runtime & MUSA / MCCL environment
-source /opt/xllm/runtime_env.sh single
-export LD_LIBRARY_PATH="${XLLM_BIN_DIR}:${LD_LIBRARY_PATH}"
-export PYTHONPATH=""
-_PY_PLATLIB="${XLLM_PYTHON_PLATLIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')}"
-export LD_PRELOAD="${XLLM_MUSA_PYTHON_LIB:-${_PY_PLATLIB}/torch_musa/lib/libmusa_python.so}:/opt/xllm/lib/libmusa_backend_init.so"
+MUSA_BACKEND_INIT_SO="${MUSA_BACKEND_INIT_SO:-/opt/xllm/lib/libmusa_backend_init.so}"
+export LD_PRELOAD="${XLLM_MUSA_PYTHON_LIB:-${_PY_PLATLIB}/torch_musa/lib/libmusa_python.so}:${MUSA_BACKEND_INIT_SO}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export MTHREADS_DRIVER_CAPABILITIES=all
 export MUSA_DEVICE_ORDER=PCI_BUS_ID
@@ -116,7 +160,7 @@ export XLLM_MUSA_CUSTOM_AR_FLUSH_MODE=3
 export XLLM_MUSA_CUSTOM_AR_FUSED_1BARRIER=1
 export XLLM_MUSA_CUSTOM_AR_IN_GRAPH=1
 export XLLM_MUSA_CUSTOM_AR_MAX_BYTES="${XLLM_MUSA_CUSTOM_AR_MAX_BYTES:-16777216}"
-export XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS=56
+export XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS="${XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS:-${_MP_AR_BLOCKS}}"
 export XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BYTES=65536
 export XLLM_MUSA_CUSTOM_AR_SMALL_THREADS=64
 export XLLM_MUSA_CUSTOM_AR_STATIC_GRAPH_BUF=1
@@ -149,16 +193,16 @@ export XLLM_DSV41_MATE_MHC_DIR="${XLLM_DSV41_MATE_MHC_DIR:-${OPS_BASE}/mhc}"
 export XLLM_DSV41_MATE_SPARSE_SO="${XLLM_DSV41_MATE_SPARSE_SO:-${OPS_BASE}/sparse_h8_028/libdeepseek_v41_sparse_h8_bf16.so}"
 export XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO="${XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO:-${OPS_BASE}/indexer_mate/mate_fp8_mqa_logits_h32_d128_q4_kv128_full_out.so}"
 export XLLM_DSV41_TARGET_MATE_SPARSE_SO="${XLLM_DSV41_TARGET_MATE_SPARSE_SO:-${OPS_BASE}/sparse_h64_028/libdeepseek_v41_sparse_h64_bf16.so}"
-export XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
+export XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO="${XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO:-${_MP_DN16_SO}}"
 export XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO="${W4A8_W8_DIR}/w4a8_16x128_s5_lookup.so"
-export XLLM_WAVE5_W4_SMALL_TILE_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
+export XLLM_WAVE5_W4_SMALL_TILE_SO="${XLLM_WAVE5_W4_SMALL_TILE_SO:-${_MP_DN16_SO}}"
 export XLLM_WAVE8K_IDX_SQMMA_N1_SO="${IDX_SQMMA_DIR}/bf16_paged_mqa_n1_ws4_fast.so"
 export XLLM_WAVE8K_IDX_SQMMA_N2_MIN_Q=24
 export XLLM_WAVE8K_IDX_SQMMA_N2_SO="${IDX_SQMMA_DIR}/bf16_paged_mqa_n2_ws4_fast.so"
 export XLLM_WAVE8_W4_DRAFT_GATE_UP_SO="${W4A8_W8_DIR}/w4a8_16x128_s5_lookup.so"
 export XLLM_WAVE8_W4_GATE_UP_CAP32_SO="${W4A8_W8_DIR}/w4a8_16x256_s3_lookup.so"
 export XLLM_WAVE8_W4_GATE_UP_CAP96_SO="${W4A8_W8_DIR}/w4a8_16x256_s3_lookup.so"
-export XLLM_WAVE8_W4_PF_COMPACT_16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
+export XLLM_WAVE8_W4_PF_COMPACT_16_SO="${XLLM_WAVE8_W4_PF_COMPACT_16_SO:-${_MP_DN16_SO}}"
 export XLLM_WAVE8_W4_PF_COMPACT_32_SO="${W4A8_W9P_DIR}/w9p_dn_vec_32x256_s3.so"
 export XLLM_WAVE9P_GU_SWIGLU_CAP32_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so"
 export XLLM_WAVE9P_GU_SWIGLU_CAP64_SO="${W4A8_W9P_DIR}/w9p_gu_swiglu_16x256_sB4A2.so"
@@ -439,8 +483,8 @@ export XLLM_DSV41_W6P_PARTITION_LATE=0
 export XLLM_DSV41_W6P_SHARED_MARKOV_B4=1
 export XLLM_DSV41_W6R_BATCHED_ENGRAM_HASH=1
 export XLLM_DSV41_W6R_ENGRAM_TP8_KSHARD=1
-export XLLM_DSV41_W6R_GATE_PAR_SPLITK="${W6R_GATE_PAR_SPLITK:-8}"
-export XLLM_DSV41_W6L_GATE_TOPK3_SPLITK="${W6L_GATE_TOPK3_SPLITK:-7}"
+export XLLM_DSV41_W6R_GATE_PAR_SPLITK="${W6R_GATE_PAR_SPLITK:-${XLLM_DSV41_W6R_GATE_PAR_SPLITK:-${_MP_GATE_SK}}}"
+export XLLM_DSV41_W6L_GATE_TOPK3_SPLITK="${W6L_GATE_TOPK3_SPLITK:-${XLLM_DSV41_W6L_GATE_TOPK3_SPLITK:-${_MP_TOPK3_SK}}}"
 export XLLM_DSV41_W6R_HW_FP8_QKVA_SK2=0
 export XLLM_DSV41_W6S_AR_SELF_REG_MODE=0
 export XLLM_DSV41_W6S_DRAFT_W4A8_SMALL_TILE=1
@@ -462,7 +506,7 @@ export XLLM_DSV41_W7B_PACKED_PREFILL=1
 export XLLM_DSV41_W7B_PAGED_IDX_B8=1
 export XLLM_DSV41_W7D_AR_60BLK_MIN_M=0
 export XLLM_DSV41_W7E_AR_SUB4_MIN_M=48
-export XLLM_DSV41_W7E_SUB4_BLOCKS=56
+export XLLM_DSV41_W7E_SUB4_BLOCKS="${XLLM_DSV41_W7E_SUB4_BLOCKS:-${_MP_AR_BLOCKS}}"
 export XLLM_DSV41_W7E_SUB4_FLUSH_MODE=3
 export XLLM_DSV41_W7F_MHC_POSTNORM_REG=1
 export XLLM_DSV41_W7G_W4A8_CAP64_MAX_M=64
@@ -535,7 +579,7 @@ export XLLM_DSV41_W9K_PUSH2S_THR256=1
 export XLLM_DSV41_W9K_SKIP_DRAFT_K9_MAX_B=2
 export XLLM_DSV41_W9L_1PASS_MIN_M="${W9L_1PASS_MIN_M:-25}"
 export XLLM_DSV41_W9L_DRAFT_LMHEAD_PAD16=1
-export XLLM_DSV41_W9M_1PASS_MAX_M=56
+export XLLM_DSV41_W9M_1PASS_MAX_M="${W9M_1PASS_MAX_M:-${XLLM_DSV41_W9M_1PASS_MAX_M:-${_MP_1PASS_M}}}"
 export XLLM_DSV41_W9M_HYBRID_TREE_GATED=0
 export XLLM_DSV41_W9M_MARKOV_PAD16=1
 export XLLM_DSV41_W9M_PUSH1S_1PASS_MAX_M=0
@@ -547,8 +591,8 @@ export XLLM_DSV41_W9P_FAST_SMEM_SELECT=0
 export XLLM_DSV41_W9P_FUSED_GU_SWIGLU=1
 # Wave 9Q / 9W / 9Z-1 / 10B 56-MP optimizations (overrideable for A/B)
 export XLLM_DSV41_W9Q_1PASS_256="${W9Q_1PASS_256:-1}"
-export XLLM_DSV41_W9Q_1PASS_256_MAX_M="${W9Q_1PASS_256_MAX_M:-56}"
-export XLLM_DSV41_W9W_1PASS_2ROW_MAX_M="${W9W_1PASS_2ROW_MAX_M:-112}"
+export XLLM_DSV41_W9Q_1PASS_256_MAX_M="${W9Q_1PASS_256_MAX_M:-${XLLM_DSV41_W9Q_1PASS_256_MAX_M:-${_MP_1PASS_M}}}"
+export XLLM_DSV41_W9W_1PASS_2ROW_MAX_M="${W9W_1PASS_2ROW_MAX_M:-${XLLM_DSV41_W9W_1PASS_2ROW_MAX_M:-${_MP_2ROW_M}}}"
 export XLLM_DSV41_W9W_1PASS_2ROW_GRID60="${W9W_1PASS_2ROW_GRID60:-1}"
 export XLLM_DSV41_W9Z_AR_1PASS_M96_128T="${W9Z_AR_1PASS_M96_128T:-0}"
 export XLLM_DSV41_W10B_FUSED_TOPK_U16_AG="${W10B_FUSED_TOPK_U16_AG:-1}"
@@ -572,12 +616,12 @@ export XLLM_DSV41_SHARE_TP8_BF16_ROW_VIEWS="${SHARE_TP8_BF16_ROW_VIEWS:-1}"
 export XLLM_DSV41_W9T_DENSE_BF16_SO="${W4A8_W9P_DIR}/w9t_dense_bf16.so"
 export XLLM_DSV41_W9Q_SQMMA_QB_ROPE_SO="${W4A8_W9P_DIR}/w9w_qb_rope_bf16.so"
 export XLLM_DSV41_W9Q_SQMMA_GATE="${W9Q_SQMMA_GATE:-1}"
-export XLLM_DSV41_W9Q_SQMMA_GATE_MAX_M="${W9Q_SQMMA_GATE_MAX_M:-48}"
+export XLLM_DSV41_W9Q_SQMMA_GATE_MAX_M="${W9Q_SQMMA_GATE_MAX_M:-${XLLM_DSV41_W9Q_SQMMA_GATE_MAX_M:-${_MP_SQMMA_M}}}"
 export XLLM_DSV41_W9Q_SQMMA_GATE_SO="${W4A8_W9P_DIR}/w9q_gate_bf16_sk10.so"
 export XLLM_DSV41_W9X_PUSH1S_M16_BPR4=0
-export XLLM_DSV41_W9T_SQMMA_QKVA_MAX_M="${W9T_SQMMA_QKVA_MAX_M:-48}"
-export XLLM_DSV41_W9T_SQMMA_OPROJ_MAX_M="${W9T_SQMMA_OPROJ_MAX_M:-48}"
-export XLLM_DSV41_W9Q_SQMMA_QB_ROPE_MAX_M="${W9Q_SQMMA_QB_ROPE_MAX_M:-48}"
+export XLLM_DSV41_W9T_SQMMA_QKVA_MAX_M="${W9T_SQMMA_QKVA_MAX_M:-${XLLM_DSV41_W9T_SQMMA_QKVA_MAX_M:-${_MP_SQMMA_M}}}"
+export XLLM_DSV41_W9T_SQMMA_OPROJ_MAX_M="${W9T_SQMMA_OPROJ_MAX_M:-${XLLM_DSV41_W9T_SQMMA_OPROJ_MAX_M:-${_MP_SQMMA_M}}}"
+export XLLM_DSV41_W9Q_SQMMA_QB_ROPE_MAX_M="${W9Q_SQMMA_QB_ROPE_MAX_M:-${XLLM_DSV41_W9Q_SQMMA_QB_ROPE_MAX_M:-${_MP_SQMMA_M}}}"
 export XLLM_DSV41_W9S_SQMMA_IDX_QB="${W9S_SQMMA_IDX_QB:-1}"
 export XLLM_DSV41_W9T_SQMMA_SHARED="${W9T_SQMMA_SHARED:-0}"
 export XLLM_DSV41_W5U_WMMA_SHARED_MAX_ROWS="${W5U_WMMA_SHARED_MAX_ROWS:-96}"
