@@ -311,9 +311,70 @@ class VMMTorchAllocator
 #include <torch_musa/csrc/core/MUSACachingAllocator.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
 
+#include <type_traits>
+#include <utility>
+
 #include "shared_vmm_allocator.h"
 
 namespace xllm {
+
+namespace detail {
+
+template <typename T, typename = void>
+struct HasMusaMempoolIdEmptyCache : std::false_type {};
+
+template <typename T>
+struct HasMusaMempoolIdEmptyCache<
+    T,
+    std::void_t<decltype(std::declval<T&>().emptyCache(
+        c10::MempoolId_t{0, 0}))>> : std::true_type {};
+
+template <typename Base,
+          bool HasMempoolId = HasMusaMempoolIdEmptyCache<Base>::value>
+class MusaVmmAllocatorCompatBase : public Base {
+ public:
+  void emptyCache() override {
+    LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
+  }
+
+  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot() override {
+    LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
+    return {};
+  }
+
+  void recordHistory(
+      bool /*enabled*/,
+      c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
+      size_t /*alloc_trace_max_entries*/,
+      c10::musa::MUSACachingAllocator::RecordContext /*when*/) override {
+    LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
+  }
+};
+
+template <typename Base>
+class MusaVmmAllocatorCompatBase<Base, true> : public Base {
+ public:
+  void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+    LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
+  }
+
+  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot(
+      c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+    LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
+    return {};
+  }
+
+  void recordHistory(
+      bool /*enabled*/,
+      c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
+      size_t /*alloc_trace_max_entries*/,
+      c10::musa::MUSACachingAllocator::RecordContext /*when*/,
+      bool /*clearHistory*/) override {
+    LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
+  }
+};
+
+}  // namespace detail
 
 /**
  * @brief VMMTorchAllocator (MUSA) - PyTorch MemPool-compatible wrapper around
@@ -321,7 +382,8 @@ namespace xllm {
  * expected at runtime; other overrides satisfy the interface.
  */
 class VMMTorchAllocator
-    : public c10::musa::MUSACachingAllocator::MUSAAllocator {
+    : public detail::MusaVmmAllocatorCompatBase<
+          c10::musa::MUSACachingAllocator::MUSAAllocator> {
  public:
   explicit VMMTorchAllocator(SharedVMMAllocator* vmm_allocator)
       : vmm_allocator_(vmm_allocator) {}
@@ -518,23 +580,6 @@ class VMMTorchAllocator
     LOG(FATAL)
         << "VMMTorchAllocator::getCheckpointState() called unexpectedly!";
     return nullptr;
-  }
-
-  void emptyCache() override {
-    LOG(FATAL) << "VMMTorchAllocator::emptyCache() called unexpectedly!";
-  }
-
-  c10::musa::MUSACachingAllocator::SnapshotInfo snapshot() override {
-    LOG(FATAL) << "VMMTorchAllocator::snapshot() called unexpectedly!";
-    return {};
-  }
-
-  void recordHistory(
-      bool /*enabled*/,
-      c10::musa::MUSACachingAllocator::CreateContextFn /*context_recorder*/,
-      size_t /*alloc_trace_max_entries*/,
-      c10::musa::MUSACachingAllocator::RecordContext /*when*/) override {
-    LOG(FATAL) << "VMMTorchAllocator::recordHistory() called unexpectedly!";
   }
 
  private:

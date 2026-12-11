@@ -387,6 +387,60 @@ curl -s http://127.0.0.1:29100/v1/image/generation -H "Content-Type: application
 
 ---
 
+### 4.5 在 `xllm-base:musa-1016-deploy`（MUSA 5.1.0 + TorchMUSA 2.9.1）纯净镜像中编译与部署
+
+`registry.mthreads.com/presale/devtech/xllm-base:musa-1016-deploy` 是轻量化部署镜像（内置 **`MUSA 5.1.0` + `muDNN 3.4.0` + `MCCL 2.3.0` + `torch/torch_musa 2.9.1` + `mate 0.2.7`**，以及预置部署入口 `/opt/xllm/bin/run_xllm.sh`）。需要注意两点：
+
+1. **不可直接挂载 `musa-4310-dev-1208` 编译的 `xllm` 二进制**：`1208` 基于 `torch_musa 2.9.0`（7 参数 `_scaled_dot_product_attention_flash_musa` + `c10::musa::RegisteredMemPool`），与 `1016-deploy` 的 `torch_musa 2.9.1`（8 参数 SDPA + `c10::musa::MemPool` + 新 `MUSAAllocator` 虚函数签名）存在 C++ ABI 差异；本分支已通过编译期 SFINAE 同时兼容 `torch_musa 2.9.0` 与 `2.9.1`。
+2. **原生编译无需升级镜像内的 `mate 0.2.7` Python 包**：只需在**编译期**提供 `mate 0.2.8` 的纯头文件目录（`data/mutlass/include` + `data/include`，共 `5.4 MB`，通过 `-DXLLM_MUTLASS_INCLUDE_DIR=... -DXLLM_MATE_INCLUDE_DIR=...` 传入），即可启用全部 Wave 6/7/8 MUTLASS SQMMA 算子（`XLLM_HAS_MUTLASS=1`）；编出的单文件 `xllm` 二进制静态内嵌所有算子，**运行时零外部 `.so`/`.mubin` 依赖**（纯净 `1016-deploy` 容器内 `ldd` 0 缺失）。
+
+#### 1) 在纯净 `musa-1016-deploy` 容器中直接启动（仅挂载原生编出的单文件 `xllm` + 权重）
+
+```bash
+# 1. 启动纯净 musa-1016-deploy 容器（直接覆盖 /opt/xllm/bin/xllm，无需修改镜像内任何环境）
+docker run -d --name qwen21_1016_sp8 \
+  --runtime=mthreads --privileged --ipc=host --shm-size=64g \
+  -e MTHREADS_VISIBLE_DEVICES=all -e MTHREADS_DRIVER_CAPABILITIES=all \
+  -p 29100:29100 \
+  -v /path/to/xllm_1016_native:/opt/xllm/bin/xllm:ro \
+  -v /path/to/Qwen-Image-2.1:/mnt/models/Qwen-Image-2.1:ro \
+  registry.mthreads.com/presale/devtech/xllm-base:musa-1016-deploy \
+  sleep infinity
+
+# 2. 容器内使用镜像内置 /opt/xllm/bin/run_xllm.sh（自动 LD_PRELOAD=/opt/artifacts/libmusa_backend_init.so）启动 8 卡 TP1×SP8 全能服务
+docker exec -it qwen21_1016_sp8 bash -c '
+export MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=8 QWEN_IMAGE21_CONDITION_AREA=4194304
+PORT=29100
+for r in 0 1 2 3 4 5 6 7; do
+  HOST=$([ "$r" -eq 0 ] && echo "0.0.0.0" || echo "127.0.0.1")
+  RPORT=$([ "$r" -eq 0 ] && echo "$PORT" || echo $((PORT + 50 + r)))
+  /opt/xllm/bin/run_xllm.sh --model=/mnt/models/Qwen-Image-2.1 --model_id=qwen-image21 --backend=dit \
+    --host="$HOST" --port="$RPORT" --master_node_addr="127.0.0.1:$((PORT + 100))" \
+    --nnodes=8 --node_rank="$r" --tp_size=1 --sp_size=8 --cfg_size=1 \
+    --vae_size=8 --text_encoder_tp_size=1 --dit_enable_text_encoder=true \
+    --dit_vae_dtype=bfloat16 --dit_vae_image_size=4194304 --dit_cache_policy=None \
+    --max_body_size=268435456 --enable_graph=false --enable_graph_vmm_pool=false \
+    --enable_schedule_overlap=false --max_requests_per_batch=1 \
+    --enable_online_profile=false --logtostderr=true > "/tmp/r${r}.log" 2>&1 &
+done
+'
+```
+
+> **原生编译关键注意事项**（在 `musa-1016-deploy` 内执行 CMake/Ninja 编译时）：
+> - `1016-deploy` 将 `muDNN 3.4.0` 与 `MCCL 2.3.0` 分别放在 `/opt/mudnn/3.4.0` 与 `/opt/mccl/2.3.0/mccl`，编译容器中需先软链到 `/usr/local/musa/{lib,include}/` 供 `mudnnTargets.cmake` 查找（运行时无需软链，镜像默认 `LD_LIBRARY_PATH` 已包含两目录）。
+> - 对 `.cu` 文件编译需显式携带 `--offload-arch=mp_31 -std=c++17 -DCCCL_DISABLE_NVFP8_SUPPORT`（否则 `mcc 5.1.0` 默认旧架构会导致 `bf16` LLVM 后端报错及 CCCL FP8 头文件报错）。
+
+#### 2) 纯净 `musa-1016-deploy` 容器端到端实测（`dev3` 28-Core MTT S5000，Driver `3.3.10`，官方 BF16 默认对齐）
+
+| 场景（40 步严格无损） | `musa-1016-deploy` 热耗时 | 单卡显存 | vs CPU Ref (PSNR / SSIM) | vs `1208` 基准对照 |
+|---|---:|---:|---|---|
+| **1G BF16 Eager (`1024`, `CFG=1.0`)** | **`8,811.3 ms`** | `39.3 GiB` | `33.60 dB / 0.9776` | vs `dev3 1208` (`8,667.8 ms`) `+1.7%`；出图一致性 **`40.41 dB / 0.9964`** |
+| **8G `TP1×SP8` Eager (`512`, `CFG=1.0`)** | **`736.0 ms`** | `36.8 GiB` | `24.27 dB / 0.9233` | 100% 确定性（`det=True`），Small-M MUTLASS SQMMA 正常生效 |
+| **8G `TP1×SP8` Eager (`1024`, `CFG=1.0`)** | **`1,546.5–1,552.8 ms`** | `36.8 GiB` | `33.74 dB / 0.9807` | vs `dev3 1208` (`1,459.4 ms`) `+6.0%`；出图一致性 **`40.81 dB / 0.9945`**；vs 1G **`38.43 dB`** |
+| **8G `CFG2×SP4` Graph (`1024`, `CFG=3.0`)** | **`2,793.9 ms`** | `38.5 GiB` | **`29.25 dB / 0.9829`** | vs `dev3 1208` (`2,621.1 ms`) `+6.6%`；39 步 Full DecodeGraph + NHWC VAE Graph + CFG IPC 全通 |
+
+---
+
 ## 5. 全场景一键复现命令手册
 
 ### 5.0 编译构建（容器内，MUSA 4.3.10 + MP31 + MATE/MUTLASS）

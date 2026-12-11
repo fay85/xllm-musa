@@ -2970,6 +2970,30 @@ class AttentionImpl final : public torch::nn::Module {
                : 0;
   }
 
+  template <typename Fn>
+  static auto invoke_flash_musa_sdpa_impl(
+      Fn fn,
+      const torch::Tensor& q,
+      const torch::Tensor& k,
+      const torch::Tensor& v,
+      double scale,
+      int) -> decltype(fn(q, k, v, std::nullopt, 0.0, false, false, scale)) {
+    // torch_musa >= 2.9.1 (8 args: ..., bool is_causal, bool return_debug_mask, scale)
+    return fn(q, k, v, std::nullopt, 0.0, false, /*return_debug_mask=*/false, scale);
+  }
+
+  template <typename Fn>
+  static auto invoke_flash_musa_sdpa_impl(
+      Fn fn,
+      const torch::Tensor& q,
+      const torch::Tensor& k,
+      const torch::Tensor& v,
+      double scale,
+      long) -> decltype(fn(q, k, v, std::nullopt, 0.0, false, scale)) {
+    // torch_musa 2.9.0 (7 args: ..., bool is_causal, scale)
+    return fn(q, k, v, std::nullopt, 0.0, false, scale);
+  }
+
   static torch::Tensor run_2d_sparse_attention(const torch::Tensor& q_target,
                                                const torch::Tensor& k_cache,
                                                const torch::Tensor& v_cache,
@@ -2980,10 +3004,14 @@ class AttentionImpl final : public torch::nn::Module {
           kernel::musa::dit_2d_sparse_pack_qkv_split_bf16(
               q_target, k_cache, v_cache, prefix, mode);
       const double scale = 1.0 / std::sqrt(static_cast<double>(q_t.size(-1)));
-      auto res_loc = at::_scaled_dot_product_attention_flash_musa(
-          q_t, k_loc, v_loc, std::nullopt, 0.0, false, scale);
-      auto res_glb = at::_scaled_dot_product_attention_flash_musa(
-          q_t, k_glb, v_glb, std::nullopt, 0.0, false, scale);
+      auto sdpa_fn = [](auto&&... args)
+          -> decltype(at::_scaled_dot_product_attention_flash_musa(
+              std::forward<decltype(args)>(args)...)) {
+        return at::_scaled_dot_product_attention_flash_musa(
+            std::forward<decltype(args)>(args)...);
+      };
+      auto res_loc = invoke_flash_musa_sdpa_impl(sdpa_fn, q_t, k_loc, v_loc, scale, 0);
+      auto res_glb = invoke_flash_musa_sdpa_impl(sdpa_fn, q_t, k_glb, v_glb, scale, 0);
       const float glb_bias =
           (mode == 11) ? std::log(4.0f) : std::log(16.0f);
       return kernel::musa::dit_2d_sparse_lse_merge_unpack_out_bf16(
