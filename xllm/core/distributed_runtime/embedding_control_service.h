@@ -25,11 +25,6 @@ class Engine;
 class EmbeddingControlService final : public proto::EmbeddingControlService {
  public:
   explicit EmbeddingControlService(Engine& engine) : engine_(engine) {}
-  void NotifyEmbeddingTimeout(
-      ::google::protobuf::RpcController* controller,
-      const proto::NotifyEmbeddingTimeoutRequest* request,
-      proto::NotifyEmbeddingTimeoutResponse* response,
-      ::google::protobuf::Closure* done) override;
   void ReportEmbeddingDelivery(
       google::protobuf::RpcController* controller,
       const proto::ReportEmbeddingDeliveryRequest* request,

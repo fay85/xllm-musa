@@ -173,17 +173,7 @@ message AbortEmbeddingReceiveRequest {
 }
 message AbortEmbeddingReceiveResponse {}
 
-// Reports that one source item missed its delivery deadline. The receiver
-// applies it only while that item is still outstanding.
-message NotifyEmbeddingTimeoutRequest {
-  string request_uid = 1;
-  uint32 mm_item_index = 2;
-}
-message NotifyEmbeddingTimeoutResponse {}
-
 service EmbeddingControlService {
-  rpc NotifyEmbeddingTimeout(NotifyEmbeddingTimeoutRequest)
-      returns (NotifyEmbeddingTimeoutResponse);
   rpc ReportEmbeddingDelivery(ReportEmbeddingDeliveryRequest)
       returns (ReportEmbeddingDeliveryResponse);
   rpc AcceptEmbeddingDelivery(AcceptEmbeddingDeliveryRequest)

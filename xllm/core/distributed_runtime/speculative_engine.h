@@ -76,11 +76,9 @@ class SpeculativeEngineBase final : public Engine {
   void start_embedding_receive(Request& consumer) override;
   bool cancel_embedding_receive(std::string uid,
                                 int64_t deadline_unix_ms) override;
-  bool notify_embedding_timeout(std::string uid,
-                                uint32_t mm_item_index) override;
   bool report_embedding_delivery_async(
       std::vector<EmbeddingTargetReport> reports,
-      std::function<void(std::vector<EmbeddingTargetAck>)> done) override;
+      EmbeddingReportAckCallback done) override;
   void set_embedding_report_endpoint(std::string endpoint) override;
   void shutdown_embedding_resources() override;
 

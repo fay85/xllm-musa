@@ -174,16 +174,9 @@ bool SpeculativeEngineBase<TargetEngine>::cancel_embedding_receive(
 }
 
 template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::notify_embedding_timeout(
-    std::string uid,
-    uint32_t mm_item_index) {
-  return engine_->notify_embedding_timeout(std::move(uid), mm_item_index);
-}
-
-template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery_async(
     std::vector<EmbeddingTargetReport> reports,
-    std::function<void(std::vector<EmbeddingTargetAck>)> done) {
+    EmbeddingReportAckCallback done) {
   return engine_->report_embedding_delivery_async(std::move(reports),
                                                   std::move(done));
 }

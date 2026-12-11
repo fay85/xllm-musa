@@ -124,15 +124,6 @@ class DeliveryReportServer final : public proto::EmbeddingControlService {
     server_.Join();
   }
 
-  std::atomic<size_t> timeouts{0};
-  void NotifyEmbeddingTimeout(
-      google::protobuf::RpcController* /*controller*/,
-      const proto::NotifyEmbeddingTimeoutRequest* /*request*/,
-      proto::NotifyEmbeddingTimeoutResponse* /*response*/,
-      google::protobuf::Closure* done) override {
-    ++timeouts;
-    done->Run();
-  }
   void ReportEmbeddingDelivery(
       google::protobuf::RpcController* /*controller*/,
       const proto::ReportEmbeddingDeliveryRequest* request,
@@ -287,7 +278,6 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
   ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
   ASSERT_TRUE(
       test::await_transfer([&] { return reports_.report(3).has_value(); }));
-  ASSERT_TRUE(manager_->shutdown(std::chrono::seconds(3)));
   EXPECT_EQ(writer_->batches.load(), 1u);
   EXPECT_EQ(reports_.request_count(), 1u);
   const auto reports = reports_.reports();
@@ -302,6 +292,28 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
         targets_[index],
         source_byte_slice(source, target.source_offset, target.length)));
   }
+
+  // Once an accepted plan is waiting for output, a synchronous stage_async
+  // failure must report NOT_WRITTEN immediately rather than waiting out the
+  // 10s receive lease.
+  auto failed_plan = plan(source, /*index=*/1, std::chrono::seconds(10));
+  ASSERT_TRUE(test::await_transfer([&] {
+    return accept_embedding(*manager_, failed_plan).code ==
+           EmbeddingAcceptCode::ACCEPTED;
+  }));
+  const auto invalid_source = torch::ones({1, 8}, torch::kInt64);
+  EXPECT_EQ(
+      publish_embedding(*manager_, invalid_source, /*index=*/1).status.code(),
+      StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(
+      test::await_transfer([&] { return reports_.reports().size() == 4u; }));
+  for (const auto& entry : reports_.reports()) {
+    if (entry.identity().mm_item_index() == 1) {
+      EXPECT_EQ(entry.write_state(),
+                proto::EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN);
+    }
+  }
+  ASSERT_TRUE(manager_->shutdown(std::chrono::seconds(3)));
 }
 
 TEST_F(EmbeddingDeliveryManagerTest, LeaseExpiryDoesNotRetireAnActiveWrite) {
@@ -316,10 +328,12 @@ TEST_F(EmbeddingDeliveryManagerTest, LeaseExpiryDoesNotRetireAnActiveWrite) {
             EmbeddingAcceptCode::ACCEPTED);
   ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
   ASSERT_TRUE(
-      test::await_transfer([&] { return reports_.timeouts.load() == 1; }));
-  EXPECT_EQ(writer_->batches.load(), 1u);
-  // Expiry only reports the timeout; the writer still owns the buffer.
+      test::await_transfer([&] { return writer_->batches.load() == 1; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  // Lease expiry does not retire an in-flight write while the writer owns it.
   EXPECT_FALSE(reports_.report(2).has_value());
+  EXPECT_EQ(publish_embedding(*manager_, source, /*index=*/1).status.code(),
+            StatusCode::RESOURCE_EXHAUSTED);
   release_writer.set_value();
   release.dismiss();
   ASSERT_TRUE(
@@ -406,6 +420,7 @@ TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
   ASSERT_TRUE(
       test::await_transfer([&] { return reports_.reports().size() == 6; }));
   EXPECT_EQ(writer_->batch_sizes(), (std::vector<size_t>{2, 4}));
+  EXPECT_EQ(reports_.request_count(), 2u);
   for (size_t index = 0; index < targets_.size(); ++index) {
     const auto& target = plans[index / 2].targets[index % 2];
     EXPECT_TRUE(torch::equal(

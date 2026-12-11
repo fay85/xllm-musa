@@ -726,16 +726,9 @@ bool VLMEngine::cancel_embedding_receive(std::string uid,
                                                         deadline_unix_ms);
 }
 
-bool VLMEngine::notify_embedding_timeout(std::string uid,
-                                         uint32_t mm_item_index) {
-  return embedding_receive_coordinator_ &&
-         embedding_receive_coordinator_->notify_item_timeout(std::move(uid),
-                                                             mm_item_index);
-}
-
 bool VLMEngine::report_embedding_delivery_async(
     std::vector<EmbeddingTargetReport> reports,
-    std::function<void(std::vector<EmbeddingTargetAck>)> done) {
+    EmbeddingReportAckCallback done) {
   if (!embedding_receive_coordinator_) {
     return false;
   }

@@ -25,19 +25,6 @@ limitations under the License.
 
 namespace xllm {
 
-void EmbeddingControlService::NotifyEmbeddingTimeout(
-    ::google::protobuf::RpcController* controller,
-    const proto::NotifyEmbeddingTimeoutRequest* request,
-    proto::NotifyEmbeddingTimeoutResponse* /*response*/,
-    ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard guard(done);
-  if (request->request_uid().empty() ||
-      !engine_.notify_embedding_timeout(request->request_uid(),
-                                        request->mm_item_index())) {
-    controller->SetFailed("Embedding timeout notification is unavailable");
-  }
-}
-
 void EmbeddingControlService::ReportEmbeddingDelivery(
     google::protobuf::RpcController* controller,
     const proto::ReportEmbeddingDeliveryRequest* request,
@@ -46,7 +33,7 @@ void EmbeddingControlService::ReportEmbeddingDelivery(
   // Reports without a terminal write state stay unacknowledged.
   const bool is_forwarded = engine_.report_embedding_delivery_async(
       proto_to_embedding_target_reports(*request),
-      [response, done](std::vector<EmbeddingTargetAck> acks) {
+      [response, done](const std::vector<EmbeddingTargetAck>& acks) {
         brpc::ClosureGuard guard(done);
         embedding_target_acks_to_proto(acks, response);
       });

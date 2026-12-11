@@ -255,6 +255,9 @@ struct EmbeddingTargetAck {
   std::optional<EmbeddingTargetWriteState> write_state;
 };
 
+using EmbeddingReportAckCallback =
+    std::function<void(const std::vector<EmbeddingTargetAck>&)>;
+
 // One source-to-target write. The caller keeps the source alive until this
 // write completes.
 struct EmbeddingWrite {

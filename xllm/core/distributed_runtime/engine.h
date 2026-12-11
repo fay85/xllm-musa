@@ -121,18 +121,11 @@ class Engine {
     return false;
   }
 
-  // Reports that one item missed its delivery deadline. False means the engine
-  // has no receiver or is shutting down.
-  virtual bool notify_embedding_timeout(std::string /*uid*/,
-                                        uint32_t /*mm_item_index*/) {
-    return false;
-  }
-
   // Applies encoder reports to the embedding receiver. An implementation
   // without a receiver returns false and does not invoke done.
   virtual bool report_embedding_delivery_async(
       std::vector<EmbeddingTargetReport> /*reports*/,
-      std::function<void(std::vector<EmbeddingTargetAck>)> /*done*/) {
+      EmbeddingReportAckCallback /*done*/) {
     return false;
   }
 
