@@ -242,6 +242,15 @@ bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
   }
 
   brpc::ServerOptions options;
+  int mooncake_rpc_num_threads = 8;
+  if (const char* env_threads = std::getenv("XLLM_MOONCAKE_RPC_NUM_THREADS");
+      env_threads != nullptr && env_threads[0] != '\0') {
+    const int parsed = std::atoi(env_threads);
+    if (parsed > 0) {
+      mooncake_rpc_num_threads = parsed;
+    }
+  }
+  options.num_threads = mooncake_rpc_num_threads;
   if (server_.Start(listen_port_, &options) != 0) {
     LOG(ERROR) << "Fail to start Brpc rpc server on port " << listen_port_;
     return false;
