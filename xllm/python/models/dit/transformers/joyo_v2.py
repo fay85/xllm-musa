@@ -703,10 +703,19 @@ class JoyOV2MoEFeedForward(nn.Module):
                 side = _shared_expert_stream(x_local.device)
                 side.wait_stream(main)
                 x_local.record_stream(side)
+                # Routing overlaps the shared expert on `side`, but W1 must not be enqueued
+                # while `side` still owns cube cores (see _dispatch_bucketed).
                 try:
                     with torch.npu.stream(side):
                         shared = self._shared_expert_forward(x_local)
-                    routed, _ = self._route_from_token_owners(x_local, lengths, sample_ids, routing_meta)
+                        shared_ready = side.record_event()
+                    routed, _ = self._route_from_token_owners(
+                        x_local,
+                        lengths,
+                        sample_ids,
+                        routing_meta,
+                        before_expert_matmul=lambda: main.wait_event(shared_ready),
+                    )
                 finally:
                     # Protect activations and any rolling weight owners on failure too.
                     main.wait_stream(side)
@@ -770,8 +779,17 @@ class JoyOV2MoEFeedForward(nn.Module):
         routing_meta: ECRoutingMeta | None,
         *,
         overlap_dispatch: bool = False,
+        before_expert_matmul: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Gather gate scores, then exchange only the selected hidden states and their slots."""
+        """Gather gate scores, then exchange only the selected hidden states and their slots.
+
+        ``before_expert_matmul`` runs on the compute stream right before the expert W1
+        matmul is enqueued, on both the bucketed and the plain transport path. The caller
+        uses it to order W1 after cube work that it overlapped with routing (the shared
+        expert on its side stream). It stays optional because the ``overlap_dispatch``
+        caller runs the shared expert on the compute stream itself, where no ordering is
+        needed.
+        """
         group = collectives.named_group(EP_GROUP, x.device)
         local_rows, hidden_size = x.shape
         gate_prob = torch.sigmoid(self.gate(x).float())
@@ -779,7 +797,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         first = local_rows * self.ep_rank
         shared = None
         if routing_meta is not None and routing_meta.fused is not None:
-            local_ids, route_weights, metadata, send_counts, capacity = _fused_ec_routing(
+            local_ids, route_weights, slots, send_counts, capacity = _fused_ec_routing(
                 gate_prob.contiguous(),
                 routing_meta,
                 local_rows,
@@ -788,7 +806,6 @@ class JoyOV2MoEFeedForward(nn.Module):
             )
             if capacity == 0:
                 return torch.zeros_like(x), self._shared_expert_forward(x) if overlap_dispatch else None
-            slots = metadata[:, 0] * capacity + metadata[:, 1]
         else:
             ids, weights = expert_chosen_routing(
                 gate_prob,
@@ -820,6 +837,7 @@ class JoyOV2MoEFeedForward(nn.Module):
                 send_counts,
                 capacity,
                 overlap_dispatch,
+                before_expert_matmul=before_expert_matmul,
             )
         recv_counts = torch.empty_like(send_counts)
         torch.distributed.all_to_all_single(recv_counts, send_counts, group=group)
@@ -848,6 +866,10 @@ class JoyOV2MoEFeedForward(nn.Module):
             raise RuntimeError(f"JoyOV2 expert transport received {recv_rows} rows for {total_slots} slots")
         expert_input = x.new_empty((total_slots, hidden_size))
         expert_input.index_copy_(0, recv_slots, recv_tokens)
+        # W1 needs every cube core here too: _project_experts issues it directly, and the
+        # shared expert may still be running on the side stream (see _dispatch_bucketed).
+        if before_expert_matmul is not None:
+            before_expert_matmul()
         expert_out = self._project_experts(expert_input.view(self.num_local_experts, capacity, hidden_size))
         send_output = expert_out.flatten(0, 1).index_select(0, recv_slots)
         recv_output = x.new_empty(selected.shape, dtype=send_output.dtype)
@@ -866,6 +888,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         send_counts: torch.Tensor,
         capacity: int,
         overlap_dispatch: bool,
+        before_expert_matmul: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Overlap dispatch preparation and per-expert W2 with EP communication."""
         dist = torch.distributed
@@ -932,6 +955,11 @@ class JoyOV2MoEFeedForward(nn.Module):
                 matmul = kernels.grouped_expert_matmul
                 w1, w2 = self._expert_w1, self._expert_w2
                 expert_input = expert_input.to(self.experts_w1.dtype)
+            # W1 needs every cube core. If it is enqueued while another stream still has
+            # cube work queued, the scheduler starts only part of its blocks and runs the
+            # rest after those finish, which doubles its wall time (28 ms -> 55 ms).
+            if before_expert_matmul is not None:
+                before_expert_matmul()
             activated = _swiglu(matmul(expert_input, w1)).contiguous()
 
             with torch.npu.stream(prep):
@@ -1138,13 +1166,21 @@ def _build_ec_routing_meta(
 
 
 def _fused_ec_routing(gate, meta, local_rows, first, ep_size):
-    """Route with the Python Triton interfaces and cached request metadata."""
+    """Route with the Python Triton interfaces and cached request metadata.
+
+    The [48, T] sort key comes from one ``ec_sortkey`` kernel instead of
+    transpose + broadcast-sub + contiguous, and ``ec_owner_map`` emits the flat
+    slot ``(expert % local_experts) * capacity + slot`` directly instead of an
+    [n, 2] (local expert, slot) matrix that the host then folds. Both are
+    bit-exact against the pre-optimisation path, and the third return value is
+    that flat int64 slot vector.
+    """
     from xllm.python.kernels_npu.triton import expert_choice_routing as ops
 
     fused = meta.fused
     assert fused is not None
     capacity = meta.kept_columns.numel()
-    sort_key = (gate.transpose(0, 1) - meta.sample_offsets).contiguous()
+    sort_key = ops.ec_sortkey(gate, meta.sample_offsets)
     values, ids = torch.sort(sort_key, dim=1, descending=True, stable=True)
     mask, thresholds, tie = ops.ec_owner_mask_thresholds(
         values,
@@ -1157,7 +1193,8 @@ def _fused_ec_routing(gate, meta, local_rows, first, ep_size):
         ep_size,
     )
     positions = torch.nonzero(mask).flatten()
-    mapped = ops.ec_owner_map(gate, ids, meta.kept_columns, positions, first, ep_size)
+    # flat_slots=True makes expert_slots the flat (expert * capacity + slot) vector already.
+    mapped = ops.ec_owner_map(gate, ids, meta.kept_columns, positions, first, ep_size, flat_slots=True)
     weights = mapped.raw_weights
     if positions.numel():
         sums, counts = ops.ec_owner_statistics(
