@@ -18,9 +18,15 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <utility>
 
 #include "core/common/constants.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/gdn_ops.h"
+#endif
 
 namespace xllm {
 
@@ -82,6 +88,101 @@ void copy_linear_state_slot(std::vector<KVCache>& kv_caches,
   }
 }
 
+void copy_linear_state_slot_pairs(
+    std::vector<KVCache>& kv_caches,
+    const std::vector<std::pair<int32_t, int32_t>>& slot_pairs) {
+  if (slot_pairs.empty()) {
+    return;
+  }
+#if defined(USE_MUSA)
+  struct ByteCopyGroup {
+    torch::Tensor anchor;
+    std::vector<const void*> src_ptrs;
+    std::vector<void*> dst_ptrs;
+  };
+  // Group contiguous MUSA device spans by (device_index, copy_bytes) so all
+  // layers/rows with identical slot byte size execute in one batched kernel.
+  std::map<std::pair<int, size_t>, ByteCopyGroup> conv_groups;
+  std::map<std::pair<int, size_t>, ByteCopyGroup> ssm_groups;
+
+  for (const KVCache& kv_cache : kv_caches) {
+    const torch::Tensor kpool_tail = kv_cache.get_kpool_tail();
+    const torch::Tensor conv_cache = kv_cache.get_conv_cache();
+    const torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
+    if (kpool_tail.defined()) {
+      for (const auto& [write_id, read_id] : slot_pairs) {
+        kpool_tail.select(0, write_id).copy_(kpool_tail.select(0, read_id));
+      }
+    }
+    if (!conv_cache.defined()) {
+      continue;
+    }
+    const int64_t stride = ssm_cache.size(0) / conv_cache.size(0);
+    if (!conv_cache.is_cpu() && conv_cache.is_contiguous() &&
+        conv_cache.dim() >= 1) {
+      const size_t conv_slot_bytes =
+          static_cast<size_t>(conv_cache.stride(0)) *
+          static_cast<size_t>(conv_cache.element_size());
+      auto& group = conv_groups[{conv_cache.device().index(), conv_slot_bytes}];
+      if (!group.anchor.defined()) {
+        group.anchor = conv_cache;
+      }
+      const auto* base_ro = static_cast<const uint8_t*>(conv_cache.data_ptr());
+      auto* base_rw = static_cast<uint8_t*>(conv_cache.data_ptr());
+      for (const auto& [write_id, read_id] : slot_pairs) {
+        group.src_ptrs.push_back(base_ro + static_cast<size_t>(read_id) *
+                                               conv_slot_bytes);
+        group.dst_ptrs.push_back(base_rw + static_cast<size_t>(write_id) *
+                                               conv_slot_bytes);
+      }
+    } else {
+      for (const auto& [write_id, read_id] : slot_pairs) {
+        conv_cache.select(0, write_id).copy_(conv_cache.select(0, read_id));
+      }
+    }
+
+    if (ssm_cache.defined() && !ssm_cache.is_cpu() &&
+        ssm_cache.is_contiguous() && ssm_cache.dim() >= 1) {
+      const size_t ssm_slot_bytes =
+          static_cast<size_t>(stride) *
+          static_cast<size_t>(ssm_cache.stride(0)) *
+          static_cast<size_t>(ssm_cache.element_size());
+      auto& group = ssm_groups[{ssm_cache.device().index(), ssm_slot_bytes}];
+      if (!group.anchor.defined()) {
+        group.anchor = ssm_cache;
+      }
+      const auto* base_ro = static_cast<const uint8_t*>(ssm_cache.data_ptr());
+      auto* base_rw = static_cast<uint8_t*>(ssm_cache.data_ptr());
+      for (const auto& [write_id, read_id] : slot_pairs) {
+        group.src_ptrs.push_back(base_ro +
+                                 static_cast<size_t>(read_id) * ssm_slot_bytes);
+        group.dst_ptrs.push_back(base_rw + static_cast<size_t>(write_id) *
+                                               ssm_slot_bytes);
+      }
+    } else {
+      for (const auto& [write_id, read_id] : slot_pairs) {
+        ssm_cache.narrow(0, static_cast<int64_t>(write_id) * stride, stride)
+            .copy_(ssm_cache.narrow(
+                0, static_cast<int64_t>(read_id) * stride, stride));
+      }
+    }
+  }
+
+  for (const auto& [key, group] : conv_groups) {
+    xllm::kernel::musa::batch_copy_linear_state_slots(
+        group.anchor, group.src_ptrs, group.dst_ptrs, key.second);
+  }
+  for (const auto& [key, group] : ssm_groups) {
+    xllm::kernel::musa::batch_copy_linear_state_slots(
+        group.anchor, group.src_ptrs, group.dst_ptrs, key.second);
+  }
+#else
+  for (const auto& [write_id, read_id] : slot_pairs) {
+    copy_linear_state_slot(kv_caches, write_id, read_id);
+  }
+#endif
+}
+
 }  // namespace
 
 std::vector<int64_t> build_linear_state_mask(
@@ -119,7 +220,7 @@ void restore_linear_state_slot(std::vector<KVCache>& kv_caches,
   if (write_id == read_id) {
     return;
   }
-  copy_linear_state_slot(kv_caches, write_id, read_id);
+  copy_linear_state_slot_pairs(kv_caches, {{write_id, read_id}});
 }
 
 void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
@@ -155,6 +256,10 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
         << "linear-state validity entries must be 0 or 1";
   }
 
+  std::vector<std::pair<int32_t, int32_t>> copy_pairs;
+  if (!reads_distinct_state) {
+    copy_pairs.reserve(write_ids.size());
+  }
   const size_t repeat = validity_mask.size() / write_ids.size();
   for (size_t row = 0; row < write_ids.size(); ++row) {
     const auto mask_begin = validity_mask.begin() + row * repeat;
@@ -180,9 +285,12 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
       continue;
     }
     if (!reads_distinct_state) {
-      copy_linear_state_slot(kv_caches, write_ids[row], source_ids[row]);
+      copy_pairs.emplace_back(write_ids[row], source_ids[row]);
     }
     std::fill(mask_begin, mask_end, 1);
+  }
+  if (!copy_pairs.empty()) {
+    copy_linear_state_slot_pairs(kv_caches, copy_pairs);
   }
 }
 

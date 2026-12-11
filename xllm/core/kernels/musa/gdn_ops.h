@@ -315,6 +315,13 @@ void scatter_gdn_mtp_verify_states(torch::Tensor& ssm_cache,
                                    const torch::Tensor& accepted_tokens,
                                    int64_t checkpoint_stride);
 
+// Copies `copy_bytes` bytes for each (src_ptrs[i], dst_ptrs[i]) span on the
+// device and current stream of `anchor` in one batched launch.
+void batch_copy_linear_state_slots(const torch::Tensor& anchor,
+                                   const std::vector<const void*>& src_ptrs,
+                                   const std::vector<void*>& dst_ptrs,
+                                   size_t copy_bytes);
+
 }  // namespace musa
 }  // namespace kernel
 }  // namespace xllm

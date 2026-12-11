@@ -82,6 +82,7 @@ cc_library(
     linear_state_restore.cpp
   DEPS
     :common
+    $<$<BOOL:${USE_MUSA}>::kernels>
     :kv_cache
     :platform
     :util
