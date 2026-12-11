@@ -106,6 +106,14 @@ if [[ -f "${MUSA_HOME}/include/mccl.h" && -L "${MUSA_HOME}/lib/libmccl.so.2" ]];
   fi
 fi
 
+# Fix missing leading space in musaMapping CMakeCUDAInformation.cmake
+# (CMake 4.4 strips trailing space from -DCMAKE_CUDA_FLAGS:STRING="... ",
+# otherwise producing -I/usr/local/include/python3.12-Od3 and -O0 device code!)
+if [[ -f "${MUSAMAPPING_PATH}/cmake/Modules/CMakeCUDAInformation.cmake" ]]; then
+  sed -i 's/string(APPEND CMAKE_CUDA_FLAGS "-Od3")/string(APPEND CMAKE_CUDA_FLAGS " -Od3")/' \
+    "${MUSAMAPPING_PATH}/cmake/Modules/CMakeCUDAInformation.cmake"
+fi
+
 CMAKE_RUST_UUID="3cc9b32c-47d3-4056-8953-d74e69fc0d6c"
 _cmake_ver=$(cmake --version | head -n1 | awk '{print $3}')
 if [[ "$_cmake_ver" == 4.4.* ]]; then

@@ -24,6 +24,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include "core/layers/musa/deepseek_v41/batch_metadata.h"
 #include "core/layers/musa/deepseek_v41/dp_context.h"
 #include "core/layers/musa/deepseek_v41/draft_graph.h"
+#include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
 #include "core/layers/musa/deepseek_v41/draft_model.h"
 #include "core/layers/musa/deepseek_v41/markov_head.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
@@ -131,7 +132,13 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                                  ? "mtp.2.head.weight"
                                  : "head.weight";
     const int64_t rotary = args_.qk_rope_head_dim();
-    const int64_t length = args_.max_position_embeddings();
+    const int64_t rope_cap =
+        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 131072);
+    const int64_t length =
+        (rope_cap > 0)
+            ? std::min<int64_t>(args_.max_position_embeddings(), rope_cap)
+            : args_.max_position_embeddings();
+    CHECK_GT(length, 0);
     const auto rope_options = options_.dtype(torch::kFloat32);
     const torch::Tensor exponents =
         torch::arange(0, rotary, 2, rope_options) / rotary;
@@ -158,16 +165,21 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         checkpoint.copy("mtp.2.markov_head.embed.weight", torch::kBFloat16);
     markov_head_ =
         checkpoint.copy("mtp.2.markov_head.head.weight", torch::kBFloat16);
+    CHECK_EQ(markov_embed_.sizes(),
+             torch::IntArrayRef({args_.vocab_size(), args_.markov_rank()}));
+    CHECK_EQ(markov_head_.sizes(), markov_embed_.sizes());
     if (tp_group_ != nullptr && tp_group_->world_size() > 1 &&
         markov_head_.size(0) % tp_group_->world_size() == 0) {
       const int64_t local_v = markov_head_.size(0) / tp_group_->world_size();
       markov_head_shard_ =
           markov_head_.narrow(0, tp_group_->rank() * local_v, local_v).contiguous();
       markov_vocab_offset_ = tp_group_->rank() * local_v;
+      // Release full replicated [vocab, markov_rank] BF16 head (+64 MiB/rank);
+      // hot paths use markov_head_shard_ and dspark_markov_bias() allgathers on demand.
+      markov_head_ = torch::Tensor{};
+      LOG_FIRST_N(INFO, 1) << "V41_MARKOV_HEAD_RELEASED_SHARD_ONLY local_v="
+                           << local_v;
     }
-    CHECK_EQ(markov_embed_.sizes(),
-             torch::IntArrayRef({args_.vocab_size(), args_.markov_rank()}));
-    CHECK_EQ(markov_head_.sizes(), markov_embed_.sizes());
     if (args_.enable_confidence_head()) {
       confidence_weight_ = checkpoint.copy("mtp.2.confidence_head.proj.weight",
                                            torch::kBFloat16);
@@ -2077,7 +2089,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
               torch::TensorOptions().dtype(torch::kInt32).device(hidden.device()));
           const auto orig_stream = c10::musa::getCurrentMUSAStream(dev_idx);
           if (!markov_cap_stream_.has_value()) {
-            markov_cap_stream_ = c10::musa::getStreamFromPool(false, dev_idx);
+            markov_cap_stream_ =
+                layer::shared_dsv41_graph_capture_stream(dev_idx);
           }
           const auto& cap_stream = markov_cap_stream_.value();
           orig_stream.synchronize();
@@ -2093,7 +2106,8 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             entry->static_prev.copy_(prev_in);
             cap_stream.synchronize();
             if (!markov_graph_pool_.has_value()) {
-              markov_graph_pool_ = at::musa::graph_pool_handle();
+              markov_graph_pool_ =
+                  layer::shared_dsv41_graph_pool_handle(dev_idx);
             }
             entry->graph = std::make_unique<MusaGraphHandle>();
             entry->graph->capture_begin(markov_graph_pool_.value(),
@@ -2177,8 +2191,24 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     return model_->logits(output);
   }
   torch::Tensor dspark_markov_bias(const torch::Tensor& previous) override {
-    return layer::deepseek_v41_markov_bias(
-        previous, markov_embed_, markov_head_, markov_fp32_logits_);
+    if (markov_head_.defined()) {
+      return layer::deepseek_v41_markov_bias(
+          previous, markov_embed_, markov_head_, markov_fp32_logits_);
+    }
+    CHECK(markov_head_shard_.defined() && tp_group_ != nullptr);
+    CHECK_EQ(previous.dim(), 1);
+    const torch::Tensor local_bias = torch::nn::functional::linear(
+        torch::embedding(markov_embed_, previous.to(torch::kInt64)),
+        markov_head_shard_);
+    const torch::Tensor local_out =
+        markov_fp32_logits_ ? local_bias.to(torch::kFloat32) : local_bias;
+    const int64_t world = tp_group_->world_size();
+    const int64_t b = local_out.size(0);
+    const int64_t local_v = local_out.size(1);
+    return tp_group_->allgather_base_sync(local_out.contiguous())
+        .view({world, b, local_v})
+        .transpose(0, 1)
+        .reshape({b, world * local_v});
   }
 
   // Wave 5B-6: TP8-sharded fused 5-step Markov greedy sampler (8x less HBM, 0 temp vocab alloc!).

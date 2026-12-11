@@ -19,7 +19,15 @@ PORT="${3:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 MASTER_PORT="${4:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OPS_BASE="${XLLM_DSV41_OPS_DIR:-/opt/xllm/ops/dsv41}"
+if [[ -n "${XLLM_DSV41_OPS_DIR:-}" ]]; then
+  OPS_BASE="${XLLM_DSV41_OPS_DIR}"
+elif [[ -d /opt/xllm/ops/dsv41 ]]; then
+  OPS_BASE="/opt/xllm/ops/dsv41"
+elif [[ -d /opt/xllm/v41_assets ]]; then
+  OPS_BASE="/opt/xllm/v41_assets"
+else
+  OPS_BASE="/opt/xllm/ops/dsv41"
+fi
 PREBUILT_BASE="${SCRIPT_DIR}/custom_kernels/prebuilt"
 CUSTOM_KERNELS_DIR="${CUSTOM_KERNELS_DIR:-$(if [[ -d "${OPS_BASE}/custom_kernels" ]]; then echo "${OPS_BASE}/custom_kernels"; else echo "${SCRIPT_DIR}/custom_kernels/prebuilt_56mp_musa4310"; fi)}"
 resolve_asset_dir() {
@@ -41,9 +49,12 @@ MODEL="${MODEL:?Set MODEL=/path/to/DeepSeek-V4.1-Flash-1017-W4AFP8-mt}"
 MODEL_ID="${MODEL_ID:-DeepSeek-V4.1-Flash-1017-W4AFP8-mt}"
 XLLM_BIN_DIR="${XLLM_BIN_DIR:-/tmp/xllm_vlm_wave10_bin}"
 XLLM_BIN="${XLLM_BIN_DIR}/xllm"
-MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.865}"
+# Production VRAM headroom default 0.835 (~25K+ KV blocks + >8 GiB peak headroom at C=16
+# with combined W10 cont-opt + P0+P1 VRAM opts); override MAX_MEM_UTIL as needed.
+MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.835}"
+MAX_ENCODER_CACHE_SIZE="${MAX_ENCODER_CACHE_SIZE:-512}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
-W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-512}"
+W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-0}"
 PREFILL_LOW_MEM_EMPTY_CACHE_MB="${PREFILL_LOW_MEM_EMPTY_CACHE_MB:-4608}"
 DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "${PREBUILT_BASE}" "dense_prequant_fused")"
 W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "${CUSTOM_KERNELS_DIR}" "w4a8_wave9p")"
@@ -123,7 +134,9 @@ export XLLM_USE_FA3_DECODE=1
 # 3. Model & compiled MP31 fused kernel ops (unified under /opt/xllm/ops/dsv41)
 export XLLM_DSV41_DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR}"
 if [[ -z "${XLLM_DSV41_ENGRAM_HASH_STATE:-}" && ! -f "${MODEL}/engram_hash_state.native" ]]; then
-  if declare -F xllm_ensure_engram_state >/dev/null 2>&1; then
+  if [[ -f "${OPS_BASE}/engram_hash_state.native" ]]; then
+    export XLLM_DSV41_ENGRAM_HASH_STATE="${OPS_BASE}/engram_hash_state.native"
+  elif declare -F xllm_ensure_engram_state >/dev/null 2>&1; then
     xllm_ensure_engram_state "${MODEL}"
   else
     _engram_cache="/tmp/xllm_engram_state_$(sha256sum "${MODEL}/config.json" | awk '{print substr($1,1,16)}').native"
@@ -237,7 +250,7 @@ export XLLM_DSV41_FUSED_OB_TRANSPOSE_QUANT=1
 export XLLM_DSV41_FUSED_OUT_PROJ_FP8=0
 export XLLM_DSV41_FUSED_SPEC_SNAPSHOT=1
 export XLLM_DSV41_GATE_BF16_FP32=1
-export XLLM_DSV41_GATE_CACHE_FP32_WEIGHT=1
+export XLLM_DSV41_GATE_CACHE_FP32_WEIGHT="${XLLM_DSV41_GATE_CACHE_FP32_WEIGHT:-0}"
 export XLLM_DSV41_GATE_SIMT=0
 export XLLM_DSV41_GATHER_BF16_BITS=1
 export XLLM_DSV41_GRAPH_ONLY_POW2=0
@@ -282,7 +295,7 @@ export XLLM_DSV41_PREFILL_COMPRESSOR_PROJECTION_PARTITION=1
 export XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION=1
 export XLLM_DSV41_PREFILL_CUSTOM_ALLREDUCE=0
 export XLLM_DSV41_PREFILL_DIRECT_ROPE_TABLE=1
-export XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE=1
+export XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE="${XLLM_DSV41_PREFILL_EP_DYNAMIC_BALANCE:-0}"
 export XLLM_DSV41_PREFILL_FFI_SYNC=0
 export XLLM_DSV41_PREFILL_FP8_EP_GATHER=1
 export XLLM_DSV41_PREFILL_FUSED_SWA_COMMIT=1
@@ -608,7 +621,7 @@ export XLLM_DSV41_W9Z_41216_ONLY_Q6=1
 export XLLM_DSV41_W10D_1PASS_LINEAR_Q9_MAX_B="${W10D_Q9_MAX_B:-0}"
 export XLLM_DSV41_W10D_1PASS_LINEAR_Q7_MAX_B="${W10D_Q7_MAX_B:-4}"
 export XLLM_DSV41_W10D_1PASS_LINEAR_Q5_MIN_B="${W10D_Q5_MIN_B:-0}"
-export XLLM_DSV41_W10C_1PASS_HYB_Q8_MAX_B=0
+export XLLM_DSV41_W10C_1PASS_HYB_Q8_MAX_B="${XLLM_DSV41_W10C_1PASS_HYB_Q8_MAX_B:-0}"
 export XLLM_DSV41_W10E_TREE_2L="${W10E_TREE_2L:-1}"
 export XLLM_DSV41_W10E_TREE_2L_MIN_B="${W10E_TREE_2L_MIN_B:-5}"
 export XLLM_DSV41_W10E_TREE_2L_MAX_B="${W10E_TREE_2L_MAX_B:-16}"
@@ -669,7 +682,7 @@ export XLLM_VLM_PREFILL_COALESCE_MIN_DECODE=6
 export XLLM_VLM_PREFILL_COALESCE_TARGET_REQS=3
 export XLLM_VLM_SCHED_PROF="${XLLM_VLM_SCHED_PROF:-0}"
 export XLLM_VLM_SHM_OUT_SPIN_US="${XLLM_VLM_SHM_OUT_SPIN_US:-80000}"
-export XLLM_VLM_SHM_SPIN_US="${XLLM_VLM_SHM_SPIN_US:-3000}"
+export XLLM_VLM_SHM_SPIN_US="${XLLM_VLM_SHM_SPIN_US:-80000}"
 export XLLM_VLM_SKIP_NONDRIVER_INPUT_COPY=1
 export XLLM_VLM_STAGE_PROFILE=0
 
@@ -716,6 +729,7 @@ for rank in 0 1 2 3 4 5 6 7; do
     --communication_backend=mccl \
     --block_size=128 \
     --max_memory_utilization="${MAX_MEM_UTIL}" \
+    --max_encoder_cache_size="${MAX_ENCODER_CACHE_SIZE}" \
     --kv_cache_dtype=auto \
     --enable_prefix_cache=true \
     --enable_in_batch_prefix_cache=false \
