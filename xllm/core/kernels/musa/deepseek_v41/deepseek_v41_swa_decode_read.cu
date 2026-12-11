@@ -1560,7 +1560,18 @@ deepseek_v41_swa_verify_read_batched_paged(
       }
       const int64_t raw_gx = (rows_per_req + 3) / 4;
       const int64_t swa_mps = static_cast<int64_t>(get_musa_mp_count(cache.device().index()));
-      const int64_t cap_gx = std::max<int64_t>(8, (4 * swa_mps) / std::max<int64_t>(1, num_reqs));
+      static const bool wide_persist_copy = []() {
+        const char* e = std::getenv("XLLM_DSV41_W9Q_WIDE_PERSIST_COPY");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+      }();
+      // A wider grid lets more CTAs share the deduplicated KV rows at these
+      // decode shapes.
+      const bool use_wide_grid =
+          wide_persist_copy && can_w9q_bitmap && swa_mps == 60 &&
+          (num_reqs == 10 || num_reqs == 11) && queries == 6 && window == 128 &&
+          cache.size(2) == 512 && extra_columns == 512;
+      const int64_t cap_gx =
+          std::max<int64_t>(8, ((use_wide_grid ? 8 : 4) * swa_mps) / num_reqs);
       const uint32_t gx = static_cast<uint32_t>(w9q_persist_copy ? std::min<int64_t>(raw_gx, cap_gx) : raw_gx);
       const dim3 copy_grid(gx, static_cast<uint32_t>(num_reqs), 1);
       w6j_swa_verify_copy_dedup_kernel<TableT, KeyTableT, PosT>
