@@ -152,7 +152,7 @@ class AttentionMeta:
         *,
         ec_top_p: float | None = None,
         routing_pack: bool = False,
-        cache_single_segment_ec: bool = False,
+        single_segment_ec: bool = False,
     ) -> AttentionMeta:
         """Build attention metadata from the stream's rope metadata."""
         if sp_size < 1:
@@ -189,8 +189,13 @@ class AttentionMeta:
             cu_seqlens=cu_seqlens,
             cu_host=real_bounds,
             freqs=freqs,
-            ec_routing=_build_ec_routing_meta(lengths, sample_ids, ec_top_p, with_fusion=routing_pack)
-            if ec_top_p is not None and (len(lengths) > 1 or cache_single_segment_ec)
+            ec_routing=_build_ec_routing_meta(
+                lengths,
+                sample_ids,
+                ec_top_p,
+                with_fusion=(routing_pack and len(lengths) == 2) or (single_segment_ec and len(lengths) == 1),
+            )
+            if ec_top_p is not None and (len(lengths) > 1 or single_segment_ec)
             else None,
         )
 
@@ -483,12 +488,21 @@ def build_packed_attention_meta(
     *,
     ec_top_p: float | None = None,
     routing_pack: bool = False,
-    cfg_parallel: bool = False,
+    single_segment_ec: bool = False,
 ) -> PackedAttentionMeta:
     """Build metadata and RoPE tables once per request."""
     if rope_meta.pixel is None:
         raise ValueError("pixel rope metadata is required")
 
+    device = rope_meta.mix.seqlens.device
+    # cfg-parallel and no-CFG / DMD requests both have one mix segment.
+    cache_single_segment_ec = (
+        single_segment_ec
+        and routing_pack
+        and device.type == "npu"
+        and sp_size in (8, 16)
+        and collectives.named_group_size(EP_GROUP, device) == sp_size
+    )
     return PackedAttentionMeta(
         text=AttentionMeta.from_rope_meta(rope_meta.text, sp_size, freqs=compute_freqs(rope_meta.text.position_id)),
         pixel=AttentionMeta.from_rope_meta(rope_meta.pixel, sp_size, freqs=compute_freqs(rope_meta.pixel.position_id)),
@@ -503,7 +517,7 @@ def build_packed_attention_meta(
             freqs=compute_freqs(rope_meta.mix.position_id),
             ec_top_p=ec_top_p,
             routing_pack=routing_pack,
-            cache_single_segment_ec=cfg_parallel and routing_pack,
+            single_segment_ec=cache_single_segment_ec,
         ),
     )
 
@@ -1101,14 +1115,17 @@ def _build_ec_routing_meta(
     device = sample_ids.device
     fused = None
     if with_fusion and len(lengths) in (1, 2) and device.type == "npu":
+        fused_starts = list(starts)
+        fused_ends = list(ends)
         if len(lengths) == 1:
-            # Encode the unused kernel slot as an empty segment.
-            starts.append(start)
-            ends.append(start)
+            # The fused kernel ABI has a second slot. A one-segment request
+            # (DMD / no CFG / cfg-parallel) leaves that slot empty.
+            fused_starts.append(start)
+            fused_ends.append(start)
         fused = ECFusedMeta(
             sample_ids.to(torch.int32).contiguous(),
-            torch.tensor(starts, dtype=torch.int32, device=device),
-            torch.tensor(ends, dtype=torch.int32, device=device),
+            torch.tensor(fused_starts, dtype=torch.int32, device=device),
+            torch.tensor(fused_ends, dtype=torch.int32, device=device),
             torch.arange(49, dtype=torch.float32, device=device).pow(0.5),
         )
     # Offsets larger than the sigmoid score range [0, 1] keep samples
@@ -2116,12 +2133,20 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         timestep: torch.Tensor,  # [N]
         attn_meta: PackedAttentionMeta,
         audio_hidden_states: torch.Tensor | None = None,  # [A, latent_channels]
+        audio_timestep: torch.Tensor | None = None,  # [N], DMD audio nodes
         *,
         preload_next_step: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         rolling = self._rolling_weights
         if rolling is None:
-            return self._forward_impl(hidden_states, text_embeddings, timestep, attn_meta, audio_hidden_states)
+            return self._forward_impl(
+                hidden_states,
+                text_embeddings,
+                timestep,
+                attn_meta,
+                audio_hidden_states,
+                audio_timestep,
+            )
         text_cached = (
             self._request_attn_meta is attn_meta
             and self._cached_text_input is text_embeddings
@@ -2132,7 +2157,14 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             blocks = blocks[len(self.context_text_refiner) :]
         with rolling.lock:
             rolling.begin_step(blocks, preload_next_step=preload_next_step)
-            return self._forward_impl(hidden_states, text_embeddings, timestep, attn_meta, audio_hidden_states)
+            return self._forward_impl(
+                hidden_states,
+                text_embeddings,
+                timestep,
+                attn_meta,
+                audio_hidden_states,
+                audio_timestep,
+            )
 
     def _forward_impl(
         self,
@@ -2141,11 +2173,16 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         timestep: torch.Tensor,
         attn_meta: PackedAttentionMeta,
         audio_hidden_states: torch.Tensor | None,
+        audio_timestep: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         dtype = hidden_states.dtype
 
         t_emb = timestep_embedding(timestep * 1000.0, 256).to(dtype)
         timestep_emb = self.time_embedder_linear_2(F.silu(self.time_embedder_linear_1(t_emb)))
+        audio_timestep_emb = timestep_emb
+        if audio_timestep is not None:
+            audio_t_emb = timestep_embedding(audio_timestep * 1000.0, 256).to(dtype)
+            audio_timestep_emb = self.time_embedder_linear_2(F.silu(self.time_embedder_linear_1(audio_t_emb)))
 
         text_lens = attn_meta.text.lengths
         pixel_lens = attn_meta.pixel.lengths
@@ -2194,7 +2231,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             audio_emb = self._run_sp_stage(
                 self.audio_refiner,
                 audio_input,
-                timestep_emb,
+                audio_timestep_emb,
                 self._cfg_audio_meta if self._cfg_audio_meta is not None else audio_meta,
                 embedder=self.audio_embedder,
             )

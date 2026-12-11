@@ -156,6 +156,9 @@ void PyDiTExecutor::load_model(std::unique_ptr<DiTModelLoader> loader) {
   }
 
   config["dit_text_encoder_tp_group"] = "dit_text_encoder_tp";
+  config["model_path"] = py::str(loader->model_root_path());
+  config["dit_cache_policy"] =
+      py::str(DiTConfig::get_instance().dit_cache_policy());
   py::dict components;
   // StateDict wrappers borrow from these loaders only during synchronous
   // create.

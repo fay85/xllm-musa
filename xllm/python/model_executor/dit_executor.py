@@ -36,14 +36,39 @@ _PARALLEL_GROUP_KEY = {
 }
 _NEEDS_DTYPE = frozenset(("transformer", "vae", "audio_vae", "text_encoder"))
 _NEEDS_DEVICE = frozenset(("transformer",))
+_SUPPORTED_CACHE_POLICIES = frozenset(("None", "RACE"))
+
+
+def _resolve_cache_policy(config: dict) -> tuple[str, dict]:
+    """Read the policy from C++ config. RACE knobs stay at RaceCache defaults."""
+    policy = str(config.get("dit_cache_policy") or "None").strip()
+    if policy.upper() == "RACE":
+        policy = "RACE"
+    elif policy.upper() in ("", "NONE"):
+        policy = "None"
+    options: dict = {}
+    cfg_group = config.get("dit_cfg_group")
+    if cfg_group:
+        options["cfg_group"] = cfg_group
+    return policy, options
 
 
 class DiTPipelineExecutor:
     """Assemble, load and run a Python DiT pipeline."""
 
     def __init__(self, config: dict) -> None:
-        if config.get("dit_cache_policy") not in (None, "", "None"):
+        policy, options = _resolve_cache_policy(config)
+        if policy not in _SUPPORTED_CACHE_POLICIES:
             raise ValueError("The Python DiT backend does not support dit_cache_policy; use None.")
+        self.cache_hooks = None
+        if policy == "RACE":
+            from xllm.python.model_executor.dit_cache import create_cache_hooks
+
+            self.cache_hooks = create_cache_hooks(
+                policy,
+                sp_group=config.get("dit_sp_group"),
+                options=options,
+            )
         self.config = config
         self.device = torch.device(config["device"])
         self.dtype = self._resolve_dtype(config.get("dtype"))
@@ -94,7 +119,10 @@ class DiTPipelineExecutor:
     @torch.inference_mode()
     def execute(self, request: DiTForwardInput) -> DiTForwardOutput:
         """Pass one bound C++ request to the pipeline without a dict conversion."""
-        return self.pipeline(request)
+        hooks = getattr(self, "cache_hooks", None)
+        if hooks is None:
+            return self.pipeline(request)
+        return self.pipeline(request, cache_hooks=hooks)
 
     # ---- internals ----------------------------------------------------------
 

@@ -35,8 +35,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from xllm_dit_runtime import DiTForwardInput, DiTForwardOutput, DiTGenerationParams
 
+import json
 import math
 import time
+from pathlib import Path
 
 import torch
 
@@ -54,9 +56,76 @@ _ZERO_CFG_STAR_STEP = 0
 _ZERO_INIT_STEPS = 0
 
 
+def _zero_star_mix(
+    pos_pred: torch.Tensor,
+    neg_pred: torch.Tensor,
+    guidance_scale: float,
+    zero_cfg_star_step: int,
+) -> torch.Tensor:
+    if zero_cfg_star_step >= 0:
+        st_star = torch.sum(neg_pred * pos_pred) / (torch.sum(neg_pred * neg_pred) + 1e-8)
+    else:
+        st_star = torch.ones((), dtype=pos_pred.dtype, device=pos_pred.device)
+    return torch.lerp(neg_pred * st_star, pos_pred, guidance_scale)
+
+
 def sd3_timeshift(t: torch.Tensor, shift: float) -> torch.Tensor:
     """SD3-style time-shift: sigma(t) = 1 - (shift*t) / (1 + (shift-1)*t)."""
     return 1.0 - (shift * t) / (1.0 + (shift - 1.0) * t)
+
+
+def load_dmd_schedule(path: str | Path) -> dict | None:
+    """Load ``dmd_schedule.json`` when the distilled checkpoint ships one."""
+    schedule_path = Path(path)
+    if not schedule_path.is_file():
+        return None
+    with schedule_path.open("r", encoding="utf-8") as handle:
+        schedule = json.load(handle)
+    return validate_dmd_schedule(schedule)
+
+
+def validate_dmd_schedule(schedule: dict) -> dict:
+    """Validate the JoyOV2 DMD fixed-node schedule fields."""
+    total = int(schedule["num_diffusion_timesteps"])
+    if total <= 1:
+        raise ValueError("num_diffusion_timesteps must be an integer > 1")
+    for key in ("generator_timesteps", "audio_generator_timesteps"):
+        nodes = schedule.get(key)
+        if (
+            not isinstance(nodes, (list, tuple))
+            or not nodes
+            or nodes[0] != total - 1
+            or any(type(node) is not int or not 0 <= node < total for node in nodes)
+            or any(left <= right for left, right in zip(nodes, nodes[1:]))
+        ):
+            raise ValueError(
+                f"{key} must be a strictly decreasing integer list in [0, {total}), starting at {total - 1}"
+            )
+    video_nodes = list(schedule["generator_timesteps"])
+    audio_nodes = list(schedule["audio_generator_timesteps"])
+    if len(audio_nodes) != len(video_nodes):
+        raise ValueError(
+            f"audio_generator_timesteps length ({len(audio_nodes)}) must match generator_timesteps ({len(video_nodes)})"
+        )
+    return {
+        "num_diffusion_timesteps": total,
+        "generator_timesteps": video_nodes,
+        "audio_generator_timesteps": audio_nodes,
+    }
+
+
+def fixed_dmd_sigmas(
+    nodes: list[int],
+    num_diffusion_timesteps: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Map noise-index nodes to clean-time sigmas. Do not timeshift them."""
+    denominator = num_diffusion_timesteps - 1
+    return torch.tensor(
+        [1.0 - node / denominator for node in nodes] + [1.0],
+        device=device,
+        dtype=torch.float32,
+    )
 
 
 def compute_audio_latent_length(sampling_rate: int, hop_length: int, num_frames: int, fps: float) -> int:
@@ -195,6 +264,8 @@ def denoise_update(
     zero_init_steps: int,
     do_cfg: bool,
     out_dtype: torch.dtype,
+    *,
+    preserve_fp32: bool = False,
 ) -> torch.Tensor:
     """Joytron GaussianDenoiser step — CFG Zero-Star + Euler.
 
@@ -208,19 +279,14 @@ def denoise_update(
     if do_cfg:
         hs_pos, _hs_neg = hidden_states.chunk(2, dim=0)
         np_pos, np_neg = noise_pred.chunk(2, dim=0)
-        if zero_cfg_star_step >= 0:
-            dot = torch.sum(np_neg * np_pos)
-            sq = torch.sum(np_neg * np_neg) + 1e-8
-            st_star = dot / sq
-        else:
-            st_star = torch.ones((), dtype=np_pos.dtype, device=np_pos.device)
-        scaled_neg = np_neg * st_star
-        combined = torch.lerp(scaled_neg, np_pos, guidance_scale)
+        combined = _zero_star_mix(np_pos, np_neg, guidance_scale, zero_cfg_star_step)
         if step_idx >= zero_init_steps:
             hs_pos = torch.addcmul(hs_pos, combined, dt)
         hidden_states = torch.cat([hs_pos, hs_pos], dim=0)
     elif step_idx >= zero_init_steps:
         hidden_states = torch.addcmul(hidden_states, noise_pred, dt)
+    if preserve_fp32:
+        return hidden_states
     return hidden_states.to(out_dtype)
 
 
@@ -234,29 +300,23 @@ def denoise_update_cfg_parallel(
     zero_cfg_star_step: int,
     zero_init_steps: int,
     out_dtype: torch.dtype,
+    *,
+    preserve_fp32: bool = False,
 ) -> torch.Tensor:
     dt = sigmas[step_idx + 1] - sigmas[step_idx]
     hidden_states = hidden_states.to(torch.float32)
-    np_pos = pos_pred.to(torch.float32)
-    np_neg = neg_pred.to(torch.float32)
-
-    if zero_cfg_star_step >= 0:
-        dot = torch.sum(np_neg * np_pos)
-        sq = torch.sum(np_neg * np_neg) + 1e-8
-        st_star = dot / sq
-    else:
-        st_star = torch.ones(
-            (),
-            dtype=np_pos.dtype,
-            device=np_pos.device,
-        )
-
-    scaled_neg = np_neg * st_star
-    combined = torch.lerp(scaled_neg, np_pos, guidance_scale)
+    combined = _zero_star_mix(
+        pos_pred.to(torch.float32),
+        neg_pred.to(torch.float32),
+        guidance_scale,
+        zero_cfg_star_step,
+    )
 
     if step_idx >= zero_init_steps:
         hidden_states = torch.addcmul(hidden_states, combined, dt)
 
+    if preserve_fp32:
+        return hidden_states
     return hidden_states.to(out_dtype)
 
 
@@ -300,6 +360,17 @@ class JoyOV2Pipeline(DiffusionPipeline):
         self._dtype = config["dtype"]
         self._cfg_world_size = collectives.named_group_size(self.cfg_group, self._device)
         self._cfg_rank = collectives.named_group_rank(self.cfg_group, self._device) if self._cfg_world_size > 1 else 0
+        self._model_path = config.get("model_path")
+        self._dmd_schedule = None
+        if self._model_path:
+            self._dmd_schedule = load_dmd_schedule(Path(self._model_path) / "dmd_schedule.json")
+            if self._dmd_schedule is not None:
+                logger.info(
+                    "JoyOV2 DMD schedule loaded from %s: %s video / %s audio nodes",
+                    Path(self._model_path) / "dmd_schedule.json",
+                    len(self._dmd_schedule["generator_timesteps"]),
+                    len(self._dmd_schedule["audio_generator_timesteps"]),
+                )
 
     @property
     def device(self) -> torch.device:
@@ -327,13 +398,25 @@ class JoyOV2Pipeline(DiffusionPipeline):
 
     # ---- entry point ---------------------------------------------------------
 
-    def __call__(self, request: DiTForwardInput) -> DiTForwardOutput:
+    def __call__(self, request: DiTForwardInput, cache_hooks: object | None = None) -> DiTForwardOutput:
         gp = request.generation_params
         height = int(gp.height or 0) or 288
         width = int(gp.width or 0) or 512
         num_frames = int(gp.num_frames or 0) or 161
-        num_steps = int(gp.num_inference_steps or 0) or 50
+        requested_steps = int(gp.num_inference_steps or 0) or 50
+        dmd_schedule = self._dmd_schedule
         guidance = self._resolve_guidance(gp)
+        num_steps = requested_steps
+        if dmd_schedule is not None:
+            schedule_steps = len(dmd_schedule["generator_timesteps"])
+            if requested_steps != schedule_steps:
+                logger.warning(
+                    "JoyOV2 DMD schedule has %s nodes; overriding num_inference_steps=%s -> %s",
+                    schedule_steps,
+                    requested_steps,
+                    schedule_steps,
+                )
+            num_steps = schedule_steps
         timeshift = float(gp.flow_shift or 0) or 8.0
         fps = float(gp.video_fps or 0) or 16.0
         seed = int(gp.seed or 0)
@@ -355,6 +438,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
 
         device = self._device
         dtype = self._dtype
+        state_dtype = torch.float32 if dmd_schedule is not None else dtype
         # ---- text embeds ----
         t_start = time.perf_counter()
         text_embeddings, text_seqlens = self._resolve_prompt_embeds(
@@ -371,7 +455,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
         if do_cfg and not cfg_parallel:
             latents = torch.cat([latents, latents], dim=0)
         num_samples = latents.size(0)
-        hidden_states = latents.permute(0, 2, 3, 4, 1).reshape(-1, self.latent_channels).to(dtype)
+        hidden_states = latents.permute(0, 2, 3, 4, 1).reshape(-1, self.latent_channels).to(state_dtype)
 
         audio_hidden_states = None
         audio_latent_t = 0
@@ -386,7 +470,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
             audio_noise = self._randn_tensor((batch_size, audio_latent_t, self.latent_channels), seed + 1)
             if do_cfg and not cfg_parallel:
                 audio_noise = torch.cat([audio_noise, audio_noise], dim=0)
-            audio_hidden_states = audio_noise.reshape(-1, self.latent_channels).to(dtype)
+            audio_hidden_states = audio_noise.reshape(-1, self.latent_channels).to(state_dtype)
             audio_seqlens = torch.full((num_samples,), audio_latent_t, dtype=torch.int32, device=device)
         else:
             audio_seqlens = None
@@ -408,24 +492,121 @@ class JoyOV2Pipeline(DiffusionPipeline):
             self.transformer.compute_freqs_cis,
             ec_top_p=self.transformer.top_p,
             routing_pack=self.transformer.routing_pack,
-            cfg_parallel=cfg_parallel,
+            single_segment_ec=(n_cfg == 1),
         )
 
-        t_lin = torch.linspace(1, 0, num_steps + 1, device=device)
-        sigmas = sd3_timeshift(t_lin, timeshift)
+        if dmd_schedule is not None:
+            # Training nodes are noise indices. Do not timeshift them.
+            sigmas = fixed_dmd_sigmas(
+                dmd_schedule["generator_timesteps"],
+                dmd_schedule["num_diffusion_timesteps"],
+                device,
+            )
+            audio_sigmas = None
+            if audio_hidden_states is not None:
+                audio_sigmas = fixed_dmd_sigmas(
+                    dmd_schedule["audio_generator_timesteps"],
+                    dmd_schedule["num_diffusion_timesteps"],
+                    device,
+                )
+            logger.info(
+                "JoyOV2 DMD active steps=%s video_nodes=%s audio_nodes=%s",
+                num_steps,
+                dmd_schedule["generator_timesteps"],
+                dmd_schedule.get("audio_generator_timesteps"),
+            )
+        else:
+            t_lin = torch.linspace(1, 0, num_steps + 1, device=device)
+            sigmas = sd3_timeshift(t_lin, timeshift)
+            audio_sigmas = sigmas if audio_hidden_states is not None else None
+        video_tokens = latent_t * latent_h * latent_w
+        use_race = cache_hooks is not None
+        if use_race:
+            cache_hooks.set_context(
+                num_steps,
+                len(self.transformer.transformer_blocks),
+                sigmas=sigmas,
+                audio_sigmas=audio_sigmas,
+                target_patch_count=video_tokens,
+                target_spatial_grid=(latent_t, latent_h, latent_w),
+                race_replicated_state=True,
+                race_gate_noise_levels=1.0 - sigmas,
+                race_audio_gate_noise_levels=(1.0 - audio_sigmas) if audio_sigmas is not None else None,
+                race_dual_modality_gate=True,
+            )
 
         # ---- denoise ----
         t_denoise0 = time.perf_counter()
         for step_idx in range(num_steps):
             timestep = sigmas[step_idx].reshape(1).expand(num_samples)
-            noise_pred, audio_pred = self.transformer(
-                hidden_states,
-                text_embeddings,
-                timestep,
-                attn_meta,
-                audio_hidden_states,
-                preload_next_step=step_idx + 1 < num_steps,
-            )
+            audio_timestep = None
+            if audio_sigmas is not None and dmd_schedule is not None:
+                audio_timestep = audio_sigmas[step_idx].reshape(1).expand(num_samples)
+            cache_tensors: dict | None = None
+            skip_transformer = False
+            if use_race:
+                cache_tensors = {
+                    "state": hidden_states[:video_tokens].unsqueeze(0).to(torch.float32),
+                    "video_gate_feature": hidden_states[:video_tokens]
+                    .reshape(1, video_tokens, -1)
+                    .mean(-1, keepdim=True),
+                }
+                if audio_hidden_states is not None:
+                    cache_tensors["audio_state"] = audio_hidden_states[:audio_latent_t].unsqueeze(0).to(torch.float32)
+                    cache_tensors["audio_gate_feature"] = (
+                        audio_hidden_states[:audio_latent_t].reshape(1, audio_latent_t, -1).mean(-1, keepdim=True)
+                    )
+                skip_transformer = bool(cache_hooks.on_before_step(step_idx + 1, cache_tensors, False))
+            if skip_transformer:
+                noise_pred, audio_pred = None, None
+            else:
+                model_hidden = hidden_states.to(dtype) if dmd_schedule is not None else hidden_states
+                model_audio = None
+                if audio_hidden_states is not None:
+                    model_audio = audio_hidden_states.to(dtype) if dmd_schedule is not None else audio_hidden_states
+                noise_pred, audio_pred = self.transformer(
+                    model_hidden,
+                    text_embeddings,
+                    timestep,
+                    attn_meta,
+                    model_audio,
+                    audio_timestep=audio_timestep,
+                    preload_next_step=step_idx + 1 < num_steps,
+                )
+            step_sigmas = audio_sigmas if audio_sigmas is not None else sigmas
+            if use_race:
+                if noise_pred is not None:
+                    mixed = self._cfg_mixed_velocity(noise_pred, guidance, do_cfg, cfg_parallel)
+                    cache_tensors["output"] = mixed[:video_tokens].unsqueeze(0)
+                    if audio_pred is not None:
+                        mixed_audio = self._cfg_mixed_velocity(audio_pred, guidance, do_cfg, cfg_parallel)
+                        cache_tensors["audio_output"] = mixed_audio[:audio_latent_t].unsqueeze(0)
+                cached = cache_hooks.on_after_step(step_idx + 1, cache_tensors)
+                video_vel = cached["output"].squeeze(0)
+                race_do_cfg = do_cfg and not cfg_parallel
+                hidden_states = self._euler_race(
+                    hidden_states,
+                    video_vel,
+                    video_tokens,
+                    sigmas,
+                    step_idx,
+                    race_do_cfg,
+                    dtype,
+                    preserve_fp32=dmd_schedule is not None,
+                )
+                if audio_hidden_states is not None:
+                    audio_vel = cached["audio_output"].squeeze(0)
+                    audio_hidden_states = self._euler_race(
+                        audio_hidden_states,
+                        audio_vel,
+                        audio_latent_t,
+                        step_sigmas,
+                        step_idx,
+                        race_do_cfg,
+                        dtype,
+                        preserve_fp32=dmd_schedule is not None,
+                    )
+                continue
             hidden_states = self._denoise_step(
                 hidden_states,
                 noise_pred,
@@ -435,17 +616,19 @@ class JoyOV2Pipeline(DiffusionPipeline):
                 cfg_parallel,
                 do_cfg,
                 dtype,
+                preserve_fp32=dmd_schedule is not None,
             )
             if audio_hidden_states is not None:
                 audio_hidden_states = self._denoise_step(
                     audio_hidden_states,
                     audio_pred,
-                    sigmas,
+                    step_sigmas,
                     step_idx,
                     guidance,
                     cfg_parallel,
                     do_cfg,
                     dtype,
+                    preserve_fp32=dmd_schedule is not None,
                 )
 
         if do_cfg and not cfg_parallel:
@@ -513,6 +696,8 @@ class JoyOV2Pipeline(DiffusionPipeline):
         cfg_parallel: bool,
         do_cfg: bool,
         out_dtype: torch.dtype,
+        *,
+        preserve_fp32: bool = False,
     ) -> torch.Tensor:
         """One Euler step for a single stream (video or audio)."""
         if cfg_parallel:
@@ -532,6 +717,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
                 _ZERO_CFG_STAR_STEP,
                 _ZERO_INIT_STEPS,
                 out_dtype,
+                preserve_fp32=preserve_fp32,
             )
         return denoise_update(
             hidden_states,
@@ -543,14 +729,61 @@ class JoyOV2Pipeline(DiffusionPipeline):
             _ZERO_INIT_STEPS,
             do_cfg,
             out_dtype,
+            preserve_fp32=preserve_fp32,
         )
+
+    def _cfg_mixed_velocity(
+        self,
+        noise_pred: torch.Tensor,
+        guidance: float,
+        do_cfg: bool,
+        cfg_parallel: bool,
+    ) -> torch.Tensor:
+        """Post-CFG mixed velocity for RACE. cfg_size=2 gathers before Zero-Star."""
+        if not do_cfg:
+            return noise_pred
+        noise_pred = noise_pred.to(torch.float32)
+        if cfg_parallel:
+            pos_pred, neg_pred = collectives.all_gather(
+                noise_pred,
+                0,
+                self._cfg_world_size,
+                self.cfg_group,
+            ).chunk(2, 0)
+        else:
+            pos_pred, neg_pred = noise_pred.chunk(2, dim=0)
+        return _zero_star_mix(pos_pred, neg_pred, guidance, _ZERO_CFG_STAR_STEP)
+
+    def _euler_race(
+        self,
+        hidden_states: torch.Tensor,
+        velocity: torch.Tensor,
+        tokens: int,
+        sigmas: torch.Tensor,
+        step_idx: int,
+        do_cfg: bool,
+        out_dtype: torch.dtype,
+        *,
+        preserve_fp32: bool = False,
+    ) -> torch.Tensor:
+        dt = sigmas[step_idx + 1] - sigmas[step_idx]
+        hs_pos = hidden_states[:tokens].to(torch.float32)
+        if step_idx >= _ZERO_INIT_STEPS:
+            hs_pos = torch.addcmul(hs_pos, velocity.to(torch.float32), dt)
+        result = torch.cat([hs_pos, hs_pos], dim=0) if do_cfg else hs_pos
+        if preserve_fp32:
+            return result
+        return result.to(out_dtype)
 
     # ---- text embeds ---------------------------------------------------------
 
     def _resolve_guidance(self, gp: DiTGenerationParams) -> float:
         # Match the native JoyOV2 pipeline; true_cfg_scale belongs to other pipelines.
+        # Distilled DMD checkpoints are trained around guidance 2.0.
         guidance = float(gp.guidance_scale or 0)
-        return guidance if guidance > 0 else 4.0
+        if guidance > 0:
+            return guidance
+        return 2.0 if self._dmd_schedule is not None else 4.0
 
     def _normalize_text_emb(self, t: torch.Tensor) -> torch.Tensor:
         # H3 uses [1, T, D]; the JoyO DiT consumes packed [T, D].

@@ -92,7 +92,7 @@ class CausalConv3d(nn.Module, VaeParallelMixin):
             ) // self.conv.stride[0] + 1
             out = out[:, :, :output_frames]
         if use_halo:
-            out = out[..., 1 : out.size(-1) - 1]
+            out = self.crop_conv_halo(out)
         return out
 
     def load_weights(self, state_dicts: list) -> None:
