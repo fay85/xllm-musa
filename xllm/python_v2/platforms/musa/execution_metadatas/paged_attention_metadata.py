@@ -192,7 +192,6 @@ class PagedAttentionMetadataBuilder:
         requests: int,
         kv_seq_lens: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        max_seq_len: int,
     ) -> torch.Tensor | None:
         if (
             kv_seq_lens.device.type != "musa"
@@ -201,18 +200,16 @@ class PagedAttentionMetadataBuilder:
             or self._kv_dtype is None
         ):
             return None
-        import os
-
-        if os.environ.get("XLLM_FA3_GRAPH_DYNAMIC_SPLIT", "1") == "0":
-            return None
         from flash_attn_interface import get_scheduler_metadata
 
         kv_heads, head_dim = self._geometry
         width = self._query_width
+        # max_seqlen_k stays at the model length so the captured tensor keeps
+        # one shape. Live lengths are cache_seqlens, which are copied in place.
         return get_scheduler_metadata(
             batch_size=requests,
             max_seqlen_q=width,
-            max_seqlen_k=max(max_seq_len, width),
+            max_seqlen_k=max(self._max_model_len, width),
             num_heads_q=self._num_heads,
             num_heads_kv=kv_heads,
             headdim=head_dim,
@@ -239,7 +236,7 @@ class PagedAttentionMetadataBuilder:
         requests = rows // width
         kv_seq_lens = torch.full((requests,), width, dtype=torch.int32, device=device)
         cu_seqlens = torch.arange(requests + 1, dtype=torch.int32, device=device) * width
-        graph_scheduler = self._build_graph_scheduler(requests, kv_seq_lens, cu_seqlens, width)
+        graph_scheduler = self._build_graph_scheduler(requests, kv_seq_lens, cu_seqlens)
         return self.metadata_type(
             self._caches,
             torch.full((rows,), -1, dtype=torch.int32, device=device),
@@ -284,12 +281,13 @@ class PagedAttentionMetadataBuilder:
             persistent_metadata.kv_seq_lens[:requests].copy_(current.kv_seq_lens)
         if persistent_metadata.graph_scheduler is not None:
             capacity_reqs = persistent_metadata.kv_seq_lens.numel()
-            live_max_kv = self._query_width if dummy else max(current.max_seq_len, self._query_width)
             fresh = self._build_graph_scheduler(
                 capacity_reqs,
                 persistent_metadata.kv_seq_lens,
                 persistent_metadata.cu_seqlens,
-                live_max_kv,
             )
-            if fresh is not None and fresh.shape == persistent_metadata.graph_scheduler.shape:
-                persistent_metadata.graph_scheduler.copy_(fresh)
+            if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
+                raise ValueError(
+                    "FA3 graph scheduler shape changed; max_seqlen_k stays at the model length"
+                )
+            persistent_metadata.graph_scheduler.copy_(fresh)
