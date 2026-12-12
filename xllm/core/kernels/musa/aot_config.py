@@ -30,9 +30,9 @@ PINNED_VERSIONS = {
     "mate-mubin": "0.2.8.post2",
     "apache-tvm-ffi": "0.1.11.post1+musa.1",
     "tilelang-musa": "0.1.12+musa.5",
-    "torch": "2.9.1",
-    "torch_musa": "2.9.1",
-    "triton": "3.2.0",
+    "torch": "2.9.0.post1",
+    "torch_musa": "2.9.0.post1",
+    "triton": "3.2.0+musa4.3.10",
 }
 
 _TENSOR = {"type": "DLTensor*"}

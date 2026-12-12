@@ -47,7 +47,7 @@ from xllm.core.kernels.musa.aot_config import (
 
 _TRITON_COMPILER_HASHES = {
     "backends/mtgpu/compiler.py": "1fd6922102a7e93c123026a19995965cc9a5c4fb9f985e9cbf52967a65eb1e02",
-    "_C/libtriton.so": "d824a3a71db07db1d5bca3dc0e5fe6c1662a2b25a62b9b03bcc9aa49dac7b4a2",
+    "_C/libtriton.so": "8e1c31583f1f694e02a26787025cb8f9c0c814ad073a3b0c0d03139087ea04d7",
 }
 _INPUT_FILES: set[Path] = set()
 
@@ -138,7 +138,11 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
         for pattern in ("libmusa.so*", "libmusart.so*", "libmudnn*.so*")
         for path in (musa_home / "lib").glob(pattern)
     }
-    for name in ("libmusa.so", "libmusart.so", "libmudnncxx.so"):
+    if "libmusa.so" not in libraries:
+        for path in Path("/usr/lib/x86_64-linux-gnu").glob("libmusa.so*"):
+            libraries.setdefault(path.name, path)
+    mudnn_library = "libmudnncxx.so" if cpp_ext._musa_header_version(musa_home) >= 50100 else "libmudnn.so"
+    for name in ("libmusa.so", "libmusart.so", mudnn_library):
         if name not in libraries:
             raise RuntimeError(f"MUSA operator runtime library is missing: {name}")
     packages = {}
