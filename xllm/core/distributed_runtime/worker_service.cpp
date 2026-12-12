@@ -350,11 +350,11 @@ void WorkerService::step(
           c10::StreamGuard stream_guard = stream_->set_stream_guard();
           copy_output_to_host();
         }
-        if (use_default_stream) {
-          device_.synchronize_default_stream();
-        } else {
-          stream_->synchronize();
-        }
+        const int sync_status = use_default_stream
+                                    ? device_.synchronize_default_stream()
+                                    : stream_->synchronize();
+        CHECK_EQ(sync_status, 0)
+            << "Failed to synchronize the forward result stream";
         speculative_token_stats = record_speculative_metrics_from_output(
             forward_outputs.value(), next_tokens);
       }
@@ -1066,15 +1066,17 @@ void WorkerService::GetLastStepResult(
                 << "wait forward output ready event failed.";
             copy_output_to_host();
           }
-          if (use_default_stream) {
-            device_.synchronize_default_stream();
-          } else {
-            stream_->synchronize();
+          const int sync_status = use_default_stream
+                                      ? device_.synchronize_default_stream()
+                                      : stream_->synchronize();
+          CHECK_EQ(sync_status, 0)
+              << "Failed to synchronize the last step result stream";
 #if defined(USE_NPU)
+          if (!use_default_stream) {
             DeviceMonitor::get_instance().update_active_activation_memory(
                 device_.index());
-#endif
           }
+#endif
           speculative_token_stats = record_speculative_metrics_from_output(
               forward_output, next_tokens);
 

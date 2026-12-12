@@ -191,8 +191,7 @@ std::vector<Block> BlockManagerPool::allocate(size_t num_tokens,
 bool BlockManagerPool::try_allocate(Sequence* sequence) {
   int32_t dp_rank = get_dp_rank(sequence);
 
-  // Composite path: prefix-share + grow via the leaves, then advance the token
-  // counter (try_allocate admits the full prompt up front).
+  // Admit the full prompt for Decode receive without recording device writes.
   auto* composite = block_managers_[dp_rank].get();
   composite->allocate_shared_for_sequence(sequence);
   if (!composite->allocate_sequence(sequence, sequence->num_tokens())) {
@@ -200,9 +199,8 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
     sequence->reset();
     return false;
   }
-  // add_shared_blocks (called inside allocate_shared_for_sequence) may have
-  // already advanced kv_cache_tokens_num_ to num_shared_tokens on a prefix hit.
-  // Only increment the remaining delta so the total reaches tokens().size().
+  // Prefix sharing may have advanced the input cursor. Only account for the
+  // rest of the prompt admitted for the Decode receive.
   const size_t already_counted = sequence->kv_state().kv_cache_tokens_num();
   const size_t total_tokens = sequence->tokens().size();
   if (total_tokens > already_counted) {

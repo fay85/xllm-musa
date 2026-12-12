@@ -482,29 +482,29 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
   }
   probes.reserve(leaves.size());
   const Slice<int32_t> tokens = seq->hash_tokens();
-  const auto match_leaf =
-      [&](BlockType type, const LeafEntry& entry, size_t token_limit) {
-        BlockManager& leaf = *entry.leaf;
-        const size_t block_size = leaf.block_size();
-        const size_t lookahead = leaf.options().num_lookahead_tokens();
-        const size_t match_tokens =
-            token_limit + std::min(tokens.size() - token_limit,
-                                   lookahead + (type == BlockType::LINEAR));
-        const LeafBlockHashes owned_hashes =
-            compute_leaf_block_hashes(*seq, leaf);
-        const Slice<XXH3Key> hashes = owned_hashes.slice();
-        Slice<Block> existed;
-        if (type != BlockType::LINEAR) {
-          existed = existing_state.blocks(type).slice(
-              0, existing_state.shared_blocks_num(type));
-        }
-        probes.push_back(ProbeResult{
-            type,
-            &leaf,
-            leaf.allocate_shared(
-                tokens.slice(0, match_tokens), existed, seq->mm_data(), hashes),
-            block_size});
-      };
+  const auto match_leaf = [&](BlockType type,
+                              const LeafEntry& entry,
+                              size_t token_limit) {
+    BlockManager& leaf = *entry.leaf;
+    const size_t block_size = leaf.block_size();
+    const size_t lookahead = leaf.options().num_lookahead_tokens();
+    const size_t match_tokens =
+        token_limit + std::min(tokens.size() - token_limit,
+                               lookahead + (type == BlockType::LINEAR));
+    const LeafBlockHashes owned_hashes = compute_leaf_block_hashes(*seq, leaf);
+    const Slice<XXH3Key> hashes = owned_hashes.slice();
+    Slice<Block> existed;
+    if (type != BlockType::LINEAR) {
+      existed = existing_state.blocks(type).slice(
+          0, existing_state.shared_blocks_num(type));
+    }
+    probes.push_back(ProbeResult{
+        type,
+        &leaf,
+        leaf.allocate_shared(
+            tokens.slice(0, match_tokens), existed, seq->mm_data(), hashes),
+        block_size});
+  };
 
   const auto kv = leaves.find(BlockType::KV);
   if (kv == leaves.end() || !kv->second.supports_prefix_cache ||
@@ -755,7 +755,16 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   if (seq == nullptr) {
     return;
   }
-  allocate_shared_for_sequence(seq, seq->kv_state());
+  KVCacheState& kv_state = seq->kv_state();
+  if (seq->kv_state().kv_cache_tokens_num() > 0) {
+    return;
+  }
+  allocate_shared_for_sequence(seq, kv_state);
+  // A device-local prefix hit is already backed by HBM. Keep the scheduler
+  // cursor and the completed-HBM cursor distinct while recording that fact.
+  if (&kv_state == &seq->kv_state()) {
+    seq->set_num_hbm_cached_tokens(kv_state.kv_cache_tokens_num());
+  }
 }
 
 void CompositeBlockManager::allocate_shared_for_sequence(
@@ -840,8 +849,9 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
   const size_t block_size = kv_leaf.block_size();
   const size_t num_lookahead_tokens = kv_leaf.options().num_lookahead_tokens();
   const Slice<int32_t> tokens = seq->hash_tokens();
-  const size_t completed_tokens =
-      num_lookahead_tokens == 0 ? num_tokens : kv_state.kv_cache_tokens_num();
+  const size_t completed_tokens = num_lookahead_tokens == 0
+                                      ? num_tokens
+                                      : seq->kv_state().kv_cache_tokens_num();
   const size_t available_tokens_num =
       std::min({num_tokens,
                 completed_tokens,

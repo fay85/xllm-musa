@@ -2331,6 +2331,11 @@ bool DisaggPDScheduler::decode_recv_first_generation(
       receive_timer.elapsed_microseconds() - pull_microseconds;
   prepare_us = static_cast<int64_t>(prepare_microseconds);
   observe_pd_handoff_latency("decode_first_generation_prepare", *prepare_us);
+  // Remote KV transfer (PUSH or PULL) has completed; record the imported
+  // prefix as confirmed HBM progress so Decode offload and subsequent
+  // update_hbm_token_progress() use the same cursor as local compute.
+  sequence->set_num_hbm_cached_tokens(
+      sequence->kv_state().kv_cache_tokens_num());
   kv_restored = true;
   reason = "decode_queue_full";
   // Merge the upstream visit before publishing the request to the scheduler.

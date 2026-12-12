@@ -322,6 +322,7 @@ TEST(CompositeBlockManagerTest, HostBlockAllocationNeverPublishesProgress) {
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(9, 7));
   ASSERT_TRUE(device.allocate_sequence(&sequence, 9));
   sequence.kv_state().set_kv_cache_tokens_num(8);
+  sequence.kv_state().set_kv_cache_tokens_num(8);
   const int32_t device_id = sequence.kv_state().blocks(BlockType::KV)[0].id();
 
   sequence.host_kv_state().add_blocks(BlockType::KV,
@@ -3258,6 +3259,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCachePreservesSharedBlocksOnContinuation) {
   first.kv_state().incr_kv_cache_tokens_num(/*size=*/1);
   manager.allocate_shared_for_sequence(&first);
   EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 769u);
+  EXPECT_EQ(first.num_hbm_cached_tokens(), 768u);
   manager.deallocate_for_sequence(&first);
   manager.deallocate_for_sequence(&second);
 }

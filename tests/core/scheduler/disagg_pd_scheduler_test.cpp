@@ -1439,6 +1439,7 @@ TEST(DisaggPDSchedulerTest, V41DecodePrefixHitWaitsForSwaHandoff) {
     ASSERT_EQ(sequence->kv_state().shared_blocks_num(BlockType::KV), 4u);
     ASSERT_EQ(sequence->kv_state().shared_blocks_num(BlockType::SWA), 0u);
     ASSERT_EQ(sequence->kv_state().kv_cache_tokens_num(), tokens.size());
+    EXPECT_EQ(sequence->num_hbm_cached_tokens(), 512u);
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     std::shared_ptr<Request> queued;
     // Even a real Device-prefix hit and allocated SWA cannot execute yet.
@@ -1536,6 +1537,7 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   sequence->kv_state().add_blocks(BlockType::SWA,
                                   std::move(logical_swa_blocks));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
+  EXPECT_EQ(sequence->num_hbm_cached_tokens(), 0u);
 
   KVTransferMapping source_mapping;
   source_mapping.group_id = cache_group_id(BlockType::SWA);
@@ -1557,6 +1559,7 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
       /*src_dp_rank=*/0,
       /*prefill_text_withheld=*/false));
 
+  EXPECT_EQ(sequence->num_hbm_cached_tokens(), sequence->num_prompt_tokens());
   ASSERT_EQ(engine.pulled_mappings.size(), 1U);
   EXPECT_EQ(engine.pulled_mappings[0].group_id, cache_group_id(BlockType::SWA));
   EXPECT_EQ(engine.pulled_mappings[0].local_ids, live_swa_ids);

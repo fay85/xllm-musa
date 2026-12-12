@@ -56,7 +56,6 @@ limitations under the License.
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "models/model_registry.h"
-#include "platform/platform.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/params_utils.h"
 #include "util/env_var.h"
@@ -479,6 +478,10 @@ void VLMEngine::execute_batch(
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(worker_clients_num_);
 
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    batch[dp_rank].record_scheduled_token_ranges(forward_inputs[dp_rank]);
+  }
+
   // Each DP input is sent to every CP and TP worker in that replica.
   for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
     for (const int32_t worker_rank : dp_worker_ranks_[dp_rank]) {
@@ -530,6 +533,11 @@ void VLMEngine::execute_batch(
     // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
     batch[dp_rank].refresh_sequences_from_groups();
   }
+  if (!options_.enable_schedule_overlap() && !layer_forward_interrupted_) {
+    for (Batch& dp_batch : batch) {
+      dp_batch.update_hbm_token_progress();
+    }
+  }
 }
 
 void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
@@ -571,6 +579,13 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
                                         options_.enable_schedule_overlap());
     // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
     last_batch[i].refresh_sequences_from_groups();
+  }
+  // An overlap submission ACK is not a completed write. Retire the ranges
+  // carried by this Batch only here, even when an interim chunk has no output.
+  if (!layer_forward_interrupted_) {
+    for (Batch& dp_batch : last_batch) {
+      dp_batch.update_hbm_token_progress();
+    }
   }
 }
 

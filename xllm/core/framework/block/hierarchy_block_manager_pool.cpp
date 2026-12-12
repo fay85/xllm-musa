@@ -242,45 +242,54 @@ struct OffloadCheckpoint {
 };
 
 OffloadCheckpoint resolve_offload_checkpoint(const Sequence& sequence,
-                                             bool instance_is_decode,
+                                             size_t host_cached_tokens,
+                                             size_t offloaded_tokens,
+                                             size_t confirmed_tokens,
+                                             size_t prompt_tokens,
+                                             bool received_decode_prefix,
                                              size_t kv_block_size) {
-  const size_t cached_tokens = sequence.kv_state().kv_cache_tokens_num();
-  const size_t offloaded_tokens =
-      sequence.host_kv_state().kv_cache_tokens_num();
-  const bool is_decode =
-      !sequence.is_prefill_stage() &&
-      (instance_is_decode || cached_tokens != sequence.num_prompt_tokens());
+  // SWA and LINEAR checkpoints follow the prompt tail first, then the decode
+  // chunk grid once confirmed HBM progress passes the prompt.
   const int32_t chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const size_t checkpoint_size = is_decode && chunk_size > 0
-                                     ? static_cast<size_t>(chunk_size)
-                                     : kv_block_size;
   const size_t tail_align =
       SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
           kv_block_size);
+  const size_t prompt_tail_checkpoint =
+      sequence.num_prompt_tokens() / tail_align * tail_align;
+  const bool emit_prompt_tail = !received_decode_prefix &&
+                                prompt_tail_checkpoint > host_cached_tokens &&
+                                prompt_tail_checkpoint <= offloaded_tokens;
+  const bool is_decode_checkpoint =
+      !emit_prompt_tail &&
+      (received_decode_prefix || confirmed_tokens > prompt_tokens);
+  const size_t checkpoint_size = is_decode_checkpoint && chunk_size > 0
+                                     ? static_cast<size_t>(chunk_size)
+                                     : kv_block_size;
   const size_t checkpoint_tokens =
-      is_decode ? offloaded_tokens / checkpoint_size * checkpoint_size
-                : sequence.num_prompt_tokens() / tail_align * tail_align;
-  return OffloadCheckpoint{checkpoint_tokens, checkpoint_size, is_decode};
+      is_decode_checkpoint
+          ? offloaded_tokens / checkpoint_size * checkpoint_size
+          : prompt_tail_checkpoint;
+  return OffloadCheckpoint{
+      checkpoint_tokens, checkpoint_size, is_decode_checkpoint};
 }
 
 void enqueue_linear_offload_pair(
     Sequence& sequence,
     BlockManager& linear_leaf,
     const OffloadCheckpoint& checkpoint,
+    size_t confirmed_tokens,
+    size_t scheduled_tokens,
+    bool enable_schedule_overlap,
     HierarchyBlockManagerPool::OffloadBlockPairQueue& queue) {
   const KVCacheState& hbm_state = sequence.kv_state();
   const Slice<Block> linear_blocks = hbm_state.blocks(BlockType::LINEAR);
-  if (linear_blocks.empty() ||
-      hbm_state.kv_cache_tokens_num() != checkpoint.tokens) {
+  if (linear_blocks.empty() || confirmed_tokens != checkpoint.tokens) {
     return;
   }
-  if (!checkpoint.is_decode && !sequence.is_prefill_stage() &&
-      sequence.num_committed_generated_tokens() != 1) {
-    return;
-  }
-  const bool use_front =
-      checkpoint.is_decode && linear_leaf.options().enable_schedule_overlap();
+  const bool use_front = checkpoint.is_decode
+                             ? enable_schedule_overlap
+                             : scheduled_tokens > checkpoint.tokens;
   if (use_front && linear_blocks.size() != 2) {
     return;
   }
@@ -516,11 +525,22 @@ void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
 }
 
 void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
+  const KVCacheState& hbm_state = sequence->kv_state();
+  const size_t scheduled_tokens = hbm_state.kv_cache_tokens_num();
+  const size_t confirmed_tokens = sequence->num_hbm_cached_tokens();
+  const bool received_decode_prefix =
+      sequence->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE;
+  const size_t prompt_tokens = std::max(sequence->num_prompt_tokens(),
+                                        sequence->volatile_num_prompt_tokens());
+  if (!received_decode_prefix && confirmed_tokens <= prompt_tokens &&
+      (sequence->cancelled() || sequence->error_status().has_value())) {
+    return;
+  }
+
   const int32_t dp_rank = sequence->dp_rank();
   auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
 
-  const KVCacheState& hbm_state = sequence->kv_state();
   KVCacheState& host_state = sequence->host_kv_state();
   const BlockManager& device_kv_leaf =
       *block_managers_[dp_rank]->leaf_entries().at(BlockType::KV).leaf;
@@ -530,7 +550,6 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   BlockManager& host_kv_leaf = *kv->second.leaf;
   const size_t kv_block_size = device_kv_leaf.block_size();
   const size_t kv_ratio = leaf_block_ratio(device_kv_leaf, host_kv_leaf);
-  const size_t cached_tokens = hbm_state.kv_cache_tokens_num();
   // Release of Host block handles leaves the prefix-cache cursor intact.
   // Use the Host block size here because KV split can fold HBM blocks.
   const size_t host_cached_tokens =
@@ -540,8 +559,9 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
                          host_kv_leaf.block_size())
           : host_state.kv_cache_tokens_num();
   const size_t kv_begin = host_cached_tokens / kv_block_size;
-  const size_t kv_limit = cached_tokens / kv_block_size;
-  if (cached_tokens <= hbm_state.shared_tokens_num() || kv_limit <= kv_begin) {
+  const size_t kv_limit = confirmed_tokens / kv_block_size;
+  if (confirmed_tokens <= hbm_state.shared_tokens_num() ||
+      kv_limit <= kv_begin) {
     return;
   }
 
@@ -562,8 +582,14 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const size_t offloaded_tokens = kv_end * kv_block_size;
   host_state.set_kv_cache_tokens_num(offloaded_tokens);
 
-  const OffloadCheckpoint checkpoint = resolve_offload_checkpoint(
-      *sequence, options_.instance_is_decode(), kv_block_size);
+  const OffloadCheckpoint checkpoint =
+      resolve_offload_checkpoint(*sequence,
+                                 host_cached_tokens,
+                                 offloaded_tokens,
+                                 confirmed_tokens,
+                                 prompt_tokens,
+                                 received_decode_prefix,
+                                 kv_block_size);
   if (checkpoint.tokens <= host_cached_tokens ||
       checkpoint.tokens > offloaded_tokens ||
       checkpoint.tokens % kv_block_size != 0) {
@@ -582,8 +608,13 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   }
   if (const auto linear = leaves.find(BlockType::LINEAR);
       linear != leaves.end()) {
-    enqueue_linear_offload_pair(
-        *sequence, *linear->second.leaf, checkpoint, queue);
+    enqueue_linear_offload_pair(*sequence,
+                                *linear->second.leaf,
+                                checkpoint,
+                                confirmed_tokens,
+                                scheduled_tokens,
+                                options_.enable_schedule_overlap(),
+                                queue);
   }
 }
 

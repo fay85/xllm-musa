@@ -264,6 +264,9 @@ class Sequence final {
   size_t num_tokens() const { return num_tokens_; }
   // get the number of prompt tokens
   size_t num_prompt_tokens() const { return num_prompt_tokens_; }
+  size_t volatile_num_prompt_tokens() const {
+    return volatile_num_prompt_tokens_;
+  }
   // get the number of generated tokens
   // returns 0 in prefill stage
   size_t num_generated_tokens() const {
@@ -356,9 +359,9 @@ class Sequence final {
   // Same total, split by the reason recorded at preemption time.
   uint32_t num_rescheduled(PreemptionReason reason) const;
   Slice<int32_t> tokens() const { return {tokens_, num_tokens_}; }
-  // get tokens in kv cache
+  // Return the prefix whose KV is known to be present in HBM.
   Slice<int32_t> cached_tokens() const {
-    return {tokens_, kv_state_.kv_cache_tokens_num()};
+    return {tokens_, num_hbm_cached_tokens()};
   }
 
   // get token ids in host kv cache
@@ -366,15 +369,21 @@ class Sequence final {
     return {tokens_, host_kv_state_.kv_cache_tokens_num()};
   }
 
-  // get the number of tokens need compute
   size_t num_need_compute_tokens() const {
     return num_tokens_ - kv_cache_tokens_num();
   }
 
+  // Logical input position for the next forward. Includes reused Host prefix
+  // and work committed by the scheduler, not just completed device writes.
   size_t kv_cache_tokens_num() const {
     return std::max(kv_state_.kv_cache_tokens_num(),
                     host_kv_state_.kv_cache_tokens_num());
   }
+
+  // Prefix whose KV writes have completed on HBM. This is deliberately
+  // separate from the scheduler cursor above.
+  size_t num_hbm_cached_tokens() const { return num_hbm_cached_tokens_; }
+  void set_num_hbm_cached_tokens(size_t num_tokens);
 
   size_t accepted_length() const { return accepted_length_; }
   void set_accepted_length(size_t length) { accepted_length_ = length; }
@@ -728,6 +737,7 @@ class Sequence final {
   size_t index_ = 0;
   uint64_t instance_id_ = 0;
 
+  size_t num_hbm_cached_tokens_ = 0;
   KVCacheState kv_state_;
 
   KVCacheState host_kv_state_;

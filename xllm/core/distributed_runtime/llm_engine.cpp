@@ -762,6 +762,9 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
       << " and actual batch size as " << batch.size() << ".";
 
   auto forward_inputs = prepare_inputs(batch);
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    batch[dp_rank].record_scheduled_token_ranges(forward_inputs[dp_rank]);
+  }
   std::shared_ptr<std::vector<int64_t>> rank_dispatch_us;
   const bool is_graph_warmup = contains_graph_warmup(forward_inputs);
   int64_t dispatched_activation_token = -1;
@@ -869,6 +872,11 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
     batch[dp_rank].refresh_sequences_from_groups();
     ++dp_rank;
   }
+  if (!options_.enable_schedule_overlap() && !layer_forward_interrupted_) {
+    for (Batch& dp_batch : batch) {
+      dp_batch.update_hbm_token_progress();
+    }
+  }
 
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
   return {};
@@ -933,6 +941,11 @@ void LLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
                                         options_.enable_schedule_overlap());
     // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
     last_batch[i].refresh_sequences_from_groups();
+  }
+  if (!layer_forward_interrupted_) {
+    for (Batch& dp_batch : last_batch) {
+      dp_batch.update_hbm_token_progress();
+    }
   }
 }
 

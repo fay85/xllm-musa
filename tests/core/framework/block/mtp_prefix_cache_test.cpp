@@ -566,9 +566,11 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadWaitsForCompletedLookahead) {
   EXPECT_EQ(pool.num_blocks(), 256u);
   EXPECT_EQ(pool.num_free_blocks().front(), 255u);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(unit_tokens, 7));
+  sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
   ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+  sequence.set_num_hbm_cached_tokens(unit_tokens);
   pool.deallocate(&sequence);
   coordinator.flush_offload();
   EXPECT_TRUE(engine.offloads().empty());
@@ -582,9 +584,11 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadUsesConfirmedMtpIdentity) {
   HierarchyCacheCoordinator coordinator(&engine, &pool);
   const size_t unit_tokens = static_cast<size_t>(kDsv4FixedBlockSize);
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(unit_tokens, 7));
+  sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
   ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+  sequence.set_num_hbm_cached_tokens(unit_tokens);
   sequence.append_token(Token(8));
   ASSERT_EQ(sequence.kv_cache_tokens_num(), unit_tokens);
   ASSERT_EQ(sequence.hash_tokens().size(), unit_tokens + 1);
@@ -627,9 +631,11 @@ TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
         make_mtp_sequence(std::vector<int32_t>(unit_tokens, token));
     // Decode receives the completed prefix from prefill rather than probing
     // the grouped device prefix cache locally.
+    sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
     sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
     ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
     sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+    sequence.set_num_hbm_cached_tokens(unit_tokens);
     // An offload-only device block has no content stamp. Give it a known
     // unrelated value so copying it fails deterministically.
     sequence.kv_state()
@@ -667,6 +673,7 @@ TEST(HierarchyMtpPrefixCacheTest,
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(16, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
   sequence.kv_state().set_kv_cache_tokens_num(16);
+  sequence.set_num_hbm_cached_tokens(16);
   sequence.append_token(Token(8));
   ASSERT_EQ(sequence.kv_cache_tokens_num(), 16u);
   ASSERT_EQ(sequence.hash_tokens().size(), 17u);

@@ -117,6 +117,13 @@ class Batch {
       std::string_view speculative_algorithm = {});
   ForwardInput commit_forward_input(PreparedForwardInput prepared);
 
+  // Record the exact scheduled token ranges in the committed ForwardInput. The
+  // next overlap step may advance the Sequence cursors before this result
+  // retires.
+  void record_scheduled_token_ranges(const ForwardInput& input);
+  // Apply the recorded ranges after the worker result is recovered.
+  void update_hbm_token_progress();
+
   // Preserve each request (including its beams) as one scheduling unit.
   std::vector<Batch> split_by_request() const;
 
@@ -160,6 +167,14 @@ class Batch {
   std::vector<Sequence*> get_sequences() const;
 
  private:
+  struct ScheduledTokenRange {
+    Sequence* sequence = nullptr;
+    size_t begin = 0;
+    size_t end = 0;
+    bool restores_prefix = false;
+    bool prefilling = false;
+  };
+
   struct OutputTarget {
     Sequence* sequence = nullptr;
     size_t sample_id = 0;
@@ -185,6 +200,8 @@ class Batch {
 
   std::vector<Sequence*> sequences_;
   std::vector<Block> inflight_blocks_;
+  // Submitted token ranges awaiting worker-result retirement.
+  std::vector<ScheduledTokenRange> scheduled_token_ranges_;
   // FixedSteps exposes each internal result batch to the frontend observer.
   std::function<void()> output_observer_;
   std::vector<SequencesGroup*> sequence_groups_;

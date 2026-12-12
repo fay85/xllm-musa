@@ -1170,7 +1170,7 @@ void BatchInputBuilder::setup_kv_cache_info(Sequence* sequence,
   BuilderState& state = state_ptr ? *state_ptr : state_;
 
   apply_or_defer(state, [sequence, q_seq_len] {
-    sequence->kv_state().incr_kv_cache_tokens_num(/*size=*/q_seq_len);
+    sequence->kv_state().incr_kv_cache_tokens_num(q_seq_len);
   });
 
   const size_t seq_row_idx = state.num_scheduled_tokens.size() - 1;

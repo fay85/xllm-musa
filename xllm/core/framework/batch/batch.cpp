@@ -538,6 +538,63 @@ ForwardInput Batch::commit_forward_input(PreparedForwardInput prepared) {
   return input;
 }
 
+void Batch::record_scheduled_token_ranges(const ForwardInput& input) {
+  const auto& params = input.input_params;
+  const auto& rows = params.execution_batch;
+  if (rows.num_reqs <= 0 || params.meta.is_graph_warmup) {
+    return;
+  }
+  const auto batch_sequences = get_sequences();
+  const size_t num_rows = static_cast<size_t>(rows.num_reqs);
+  if (batch_sequences.size() != num_rows ||
+      rows.is_prefilling.size() != num_rows ||
+      rows.num_computed_tokens.size() != num_rows ||
+      rows.num_scheduled_tokens.size() != num_rows) {
+    LOG(ERROR) << "Cannot record scheduled token ranges: submitted rows do not "
+                  "match the batch";
+    return;
+  }
+  DCHECK(scheduled_token_ranges_.empty());
+  scheduled_token_ranges_.reserve(num_rows);
+  for (size_t i = 0; i < num_rows; ++i) {
+    Sequence* sequence = batch_sequences[i];
+    if (sequence->check_beam_search() || rows.num_computed_tokens[i] < 0 ||
+        rows.num_scheduled_tokens[i] <= 0) {
+      continue;
+    }
+    const bool prefilling = rows.is_prefilling[i] != 0;
+    const size_t begin = static_cast<size_t>(rows.num_computed_tokens[i]);
+    const size_t end =
+        begin + static_cast<size_t>(rows.num_scheduled_tokens[i]);
+    const bool restores_prefix =
+        prefilling && params.meta.requires_host_restore &&
+        sequence->host_kv_state().kv_cache_tokens_num() == begin;
+    scheduled_token_ranges_.emplace_back(
+        ScheduledTokenRange{sequence, begin, end, restores_prefix, prefilling});
+  }
+}
+
+void Batch::update_hbm_token_progress() {
+  for (const auto& range : scheduled_token_ranges_) {
+    Sequence& sequence = *range.sequence;
+    if (sequence.cancelled() || sequence.error_status().has_value()) {
+      continue;
+    }
+    const size_t cached_tokens = sequence.num_hbm_cached_tokens();
+    // Decode may verify extra MTP tokens beyond the submitted query row. The
+    // accepted length, not the speculative width, defines the valid HBM prefix.
+    const size_t completed_end =
+        range.prefilling ? range.end
+                         : range.begin + 1 + sequence.accepted_length();
+    if (completed_end > cached_tokens &&
+        completed_end <= sequence.kv_state().kv_cache_tokens_num() &&
+        (range.begin <= cached_tokens || range.restores_prefix)) {
+      sequence.set_num_hbm_cached_tokens(completed_end);
+    }
+  }
+  scheduled_token_ranges_.clear();
+}
+
 std::vector<Batch> Batch::split_by_request() const {
   // Block-copy operations may depend on sources belonging to another request.
   // Such a batch must remain atomic rather than replay its copies per split.

@@ -35,9 +35,11 @@ limitations under the License.
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/request/stopping_checker.h"
 #include "runtime/worker_client.h"
 
 namespace xllm {
+
 namespace {
 
 class CacheCapacityWorker final : public WorkerClient {
@@ -394,6 +396,66 @@ TEST(EngineUtilsTest, RejectsPrefetchIndicesBeforeAnyWorkerDispatch) {
                    [] { return false; },
                    [](PrefetchSummary /*unused*/) {}),
                "Prefetch worker index exceeds client count");
+}
+
+TEST(VLMEngineTest, HbmTokenProgressUsesSubmittedEnd) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .kv_block_size(4)
+      .num_speculative_tokens(1)
+      .enable_prefix_cache(false)
+      .block_pools({{BlockType::KV, 16}, {BlockType::EMBEDDING, 8}});
+  BlockManagerPool pool(options);
+  RequestSamplingParam sampling;
+  StoppingChecker stopping;
+  SequenceParams params{};
+  params.seq_capacity = 16;
+  params.sampling_param = &sampling;
+  params.stopping_checker = &stopping;
+  params.enable_schedule_overlap = true;
+  Sequence sequence(0,
+                    {1, 2, 3, 4, 5, 6},
+                    {},
+                    {},
+                    IncrementalDecoder("", 1, false, false),
+                    params);
+
+  ASSERT_TRUE(pool.allocate(&sequence, 4));
+  Batch first;
+  first.add(&sequence, 4);
+  sequence.kv_state().incr_kv_cache_tokens_num(4);
+  ForwardInput first_input;
+  first_input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  auto& first_rows = first_input.input_params.execution_batch;
+  first_rows.num_reqs = 1;
+  first_rows.set_scheduled_tokens({4});
+  first_rows.num_computed_tokens = {0};
+  first_rows.is_prefilling = {1};
+  first.record_scheduled_token_ranges(first_input);
+  Batch carried_first = std::move(first);
+
+  ASSERT_TRUE(pool.allocate(&sequence, 6));
+  Batch next;
+  next.add(&sequence, 2);
+  sequence.kv_state().incr_kv_cache_tokens_num(2);
+  ForwardInput next_input;
+  next_input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  auto& next_rows = next_input.input_params.execution_batch;
+  next_rows.num_reqs = 1;
+  next_rows.set_scheduled_tokens({2});
+  next_rows.num_computed_tokens = {4};
+  next_rows.is_prefilling = {1};
+  next.record_scheduled_token_ranges(next_input);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 6u);
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+  carried_first.update_hbm_token_progress();
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 4u);
+  next.update_hbm_token_progress();
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 6u);
+  carried_first.update_hbm_token_progress();
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 6u);
+
+  pool.deallocate(&sequence);
 }
 
 TEST(VLMEngineTest, DpGroupWorkerIndicesPartitionWorkersExactlyOnce) {

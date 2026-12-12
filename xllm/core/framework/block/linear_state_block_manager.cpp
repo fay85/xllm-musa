@@ -202,7 +202,7 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
     KVCacheState& kv_state) {
   CHECK_LE(kv_state.blocks(BlockType::LINEAR).size(), 2u);
 
-  if (seq->kv_cache_tokens_num() > kv_state.kv_cache_tokens_num()) {
+  if (seq->kv_cache_tokens_num() > seq->kv_state().kv_cache_tokens_num()) {
     kv_state.erase_blocks(BlockType::LINEAR);
     std::vector<Block> allocated = block_allocator()->allocate(2);
     if (allocated.size() != 2) {
@@ -266,7 +266,7 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
   CHECK(blocks->back().is_valid());
   const bool can_write_in_place = blocks->back().ref_count() == 1;
   const size_t checkpoint_stride = block_size();
-  const size_t cached_tokens = kv_state.kv_cache_tokens_num();
+  const size_t cached_tokens = seq->kv_state().kv_cache_tokens_num();
 
   if (blocks->size() == 2) {
     const Block& previous_read = blocks->front();

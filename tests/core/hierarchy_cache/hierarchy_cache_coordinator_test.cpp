@@ -259,6 +259,7 @@ TEST(HierarchyCacheCoordinatorTest,
   Sequence producer = make_sequence(1, tokens);
   ASSERT_TRUE(pool.allocate(&producer, 17));
   producer.kv_state().set_kv_cache_tokens_num(16);
+  producer.set_num_hbm_cached_tokens(16);
   pool.deallocate(&producer);
 
   std::vector<OffloadBlockPair> offload_pairs =
@@ -315,6 +316,7 @@ TEST(HierarchyCacheCoordinatorTest,
   Sequence source = make_sequence(1, tokens);
   ASSERT_TRUE(pool.allocate(&source, tokens.size()));
   source.kv_state().set_kv_cache_tokens_num(8);
+  source.set_num_hbm_cached_tokens(8);
   pool.deallocate(&source);
   coordinator.flush_offload();
   pool.BlockManagerPool::reset_prefix_cache();
@@ -370,6 +372,7 @@ TEST(HierarchyCacheCoordinatorTest,
   Sequence seq_a = make_sequence(1, tokens_a);
   ASSERT_TRUE(pool.allocate(&seq_a, tokens_a.size()));
   seq_a.kv_state().set_kv_cache_tokens_num(4);
+  seq_a.set_num_hbm_cached_tokens(4);
   pool.deallocate(&seq_a);
   coordinator.flush_offload();
   ASSERT_EQ(engine.offloads().size(), 1u);
@@ -384,6 +387,7 @@ TEST(HierarchyCacheCoordinatorTest,
   Sequence seq_b = make_sequence(3, tokens_b);
   ASSERT_TRUE(pool.allocate(&seq_b, tokens_b.size()));
   seq_b.kv_state().set_kv_cache_tokens_num(4);
+  seq_b.set_num_hbm_cached_tokens(4);
   pool.deallocate(&seq_b);
 
   // Empty-round flush_offload() must dispatch D2H offload and drop orphan H2D.
@@ -412,12 +416,14 @@ TEST(HierarchyCacheCoordinatorTest, DispatchBeforeStepForDpIsolatesRanks) {
   seed0.set_dp_rank(0);
   ASSERT_TRUE(pool.allocate(&seed0, tokens0.size()));
   seed0.kv_state().set_kv_cache_tokens_num(4);
+  seed0.set_num_hbm_cached_tokens(4);
   pool.deallocate(&seed0);
 
   Sequence seed1 = make_sequence(2, tokens1);
   seed1.set_dp_rank(1);
   ASSERT_TRUE(pool.allocate(&seed1, tokens1.size()));
   seed1.kv_state().set_kv_cache_tokens_num(4);
+  seed1.set_num_hbm_cached_tokens(4);
   pool.deallocate(&seed1);
   coordinator.flush_offload();
   pool.BlockManagerPool::reset_prefix_cache();
@@ -544,6 +550,7 @@ TEST(HierarchyCacheCoordinatorTest,
   Sequence seq = make_sequence(1, tokens);
   ASSERT_TRUE(pool.allocate(&seq, tokens.size()));
   seq.kv_state().set_kv_cache_tokens_num(4);
+  seq.set_num_hbm_cached_tokens(4);
   pool.deallocate(&seq);
 
   // Queued OffloadBlockPair in pool.

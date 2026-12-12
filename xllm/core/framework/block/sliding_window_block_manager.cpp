@@ -60,7 +60,7 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
   // below allocates only the missing tail. A cursor behind the sequence uses
   // the cached length; a PD receive uses the already-computed remote length.
   const size_t seq_cached_tokens = seq->kv_cache_tokens_num();
-  const size_t state_cached_tokens = kv_state.kv_cache_tokens_num();
+  const size_t state_cached_tokens = seq->kv_state().kv_cache_tokens_num();
   size_t window_basis = 0;
   if (seq_cached_tokens > state_cached_tokens) {
     window_basis = seq_cached_tokens;
@@ -220,8 +220,13 @@ void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
   if (seq == nullptr) {
     return;
   }
+  // Under schedule overlap, keep the previous step's tail blocks intact until
+  // its HBM writes are confirmed and available for offload.
+  const size_t window_cursor = options_.enable_schedule_overlap()
+                                   ? seq->num_hbm_cached_tokens()
+                                   : seq->kv_cache_tokens_num();
   const size_t release_blocks =
-      num_out_of_window_blocks(kv_state, seq->kv_cache_tokens_num());
+      num_out_of_window_blocks(kv_state, window_cursor);
   if (release_blocks == 0) {
     return;
   }

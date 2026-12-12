@@ -332,9 +332,9 @@ TEST(SequenceGeneratedTokensTest, IgnoresOverlapFakeTokens) {
   sequence.append_token(Token(-1));
 
   EXPECT_EQ(sequence.generated_tokens_since_latency(), 0u);
-  // Each placeholder returns before the cache cursor moves, so two fakes
-  // leave the decode-ready cursor unchanged.
+  // Placeholders can move the scheduling cursor without certifying HBM writes.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
 }
 
 TEST(SequenceGeneratedTokensTest, CountsOverlapCommittedTokens) {

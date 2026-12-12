@@ -881,6 +881,7 @@ TEST_P(HostRestoreInputTest,
   Sequence source = make_basic_sequence(tokens);
   ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/4));
   source.kv_state().set_kv_cache_tokens_num(4);
+  source.set_num_hbm_cached_tokens(4);
   pool.deallocate(&source);
   coordinator.flush_offload();
   pool.BlockManagerPool::reset_prefix_cache();
@@ -1346,8 +1347,7 @@ TEST(SequenceTest, JsonObjectOverlapMismatchKeepsPlaceholderToken) {
 
   EXPECT_EQ(sequence.num_tokens(), original_num_tokens);
   EXPECT_EQ(sequence.tokens()[sequence.num_prompt_tokens()], -1);
-  // The placeholder append already wrote the cache cursor. A rejected
-  // grammar token returns before update_last_step_token moves it again.
+  // A rejected grammar token does not change the scheduling cursor.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2u);
   ASSERT_TRUE(sequence.error_status().has_value());
   EXPECT_TRUE(sequence.finished());
@@ -1633,7 +1633,7 @@ TEST(BatchTest, Basic) {
   ForwardInput forward_input = batch.prepare_forward_input(
       /*num_decoding_tokens=*/1, /*min_decoding_bach_size=*/0, ModelArgs());
 
-  // check num tokens in kv cache
+  // Check the scheduling cursor for each input.
   EXPECT_EQ(seq1.kv_state().kv_cache_tokens_num(), 9);
   EXPECT_EQ(seq2.kv_state().kv_cache_tokens_num(), 8);
   EXPECT_EQ(seq3.kv_state().kv_cache_tokens_num(), 16);
@@ -3380,7 +3380,7 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   prefill.prepare_forward_input(1, 0, args);
   prefill.process_sample_output(fake, false);
   EXPECT_FALSE(timing->has_generated_token());
-  // A placeholder does not move the HBM cache cursor.
+  // The first placeholder leaves the scheduling cursor at the prompt end.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2046u);
   prefill.process_sample_output(first_token, true);
   EXPECT_TRUE(timing->has_generated_token());
@@ -3416,8 +3416,8 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   first.process_sample_output(accepted, true);
   first = Batch();
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 2051u);
-  // Four committed tokens (offset 0..3) each advance the HBM cursor once
-  // from the placeholder cursor of 2047.
+  // Retiring the result adds three accepted positions to the current
+  // scheduling cursor (2048); offset 0 replaces the placeholder.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2051u);
   EXPECT_EQ(sequence.accepted_length(), 3u);
   const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
@@ -3438,7 +3438,7 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   accepted.outputs.front().tokens.resize(2);
   second.process_sample_output(accepted, true);
   second = Batch();
-  // The resized row commits two tokens from the post-placeholder cursor 2051.
+  // The third batch scheduled one position; the resized result adds one more.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2053u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   const auto linear = sequence.kv_state().blocks(BlockType::LINEAR);
@@ -3502,7 +3502,7 @@ TEST(BatchTest, IntermediatePrefillAdvancesCacheProgress) {
   }
 }
 
-TEST(BatchTest, ResultConfirmsForwardCacheProgress) {
+TEST(BatchTest, SchedulingAndSamplingDoNotMarkHbmWritesComplete) {
   BlockManager::Options options;
   options.num_blocks(4).kv_block_size(16);
   BlockManagerImpl manager(options);
@@ -3512,13 +3512,67 @@ TEST(BatchTest, ResultConfirmsForwardCacheProgress) {
   Batch batch;
   batch.add(&sequence, 3);
   batch.prepare_forward_input(1, 0, ModelArgs());
-  EXPECT_EQ(sequence.kv_cache_tokens_num(), 3u);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
 
   RawForwardOutput output;
   output.outputs.emplace_back(make_raw_sample_output(8, std::nullopt));
   batch.process_sample_output(output, /*replace_fake_token=*/false);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+}
+
+TEST(BatchTest, DecodeHbmProgressUsesAcceptedPrefix) {
+  BlockManager::Options options;
+  options.num_blocks(4).kv_block_size(16);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_basic_sequence({1, 2, 3});
+  sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  sequence.kv_state().set_kv_cache_tokens_num(5);
+  sequence.set_num_hbm_cached_tokens(3);
+  sequence.set_accepted_length(1);
+
+  Batch batch;
+  batch.add(&sequence, 1);
+  ForwardInput input;
+  input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+  auto& rows = input.input_params.execution_batch;
+  rows.num_reqs = 1;
+  rows.is_prefilling = {0};
+  rows.num_computed_tokens = {3};
+  rows.num_scheduled_tokens = {1};
+
+  batch.record_scheduled_token_ranges(input);
+  batch.update_hbm_token_progress();
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 5u);
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 5u);
+}
+
+TEST(BatchTest, UpdateHbmTokenProgressSkipsResetSequence) {
+  BlockManager::Options options;
+  options.num_blocks(4).kv_block_size(16);
+  BlockManagerImpl manager(options);
+  Sequence sequence = make_basic_sequence({1, 2, 3, 4});
+  sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  sequence.kv_state().set_kv_cache_tokens_num(4);
+
+  Batch batch;
+  batch.add(&sequence, 4);
+  ForwardInput input;
+  input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  auto& rows = input.input_params.execution_batch;
+  rows.num_reqs = 1;
+  rows.is_prefilling = {1};
+  rows.num_computed_tokens = {0};
+  rows.num_scheduled_tokens = {4};
+
+  batch.record_scheduled_token_ranges(input);
+  // Simulate preemption resetting the sequence before the in-flight batch
+  // retires.
+  sequence.reset();
+  batch.update_hbm_token_progress();
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
 }
 
 TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
@@ -3715,7 +3769,8 @@ TEST(BatchTest, OverlapTensorAcceptanceUpdatesCacheProgress) {
   accepted.next_tokens = torch::tensor({{9, 10, 11, -1}}, torch::kInt64);
   first.process_sample_output(accepted, true);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 7u);
-  // Three committed tokens advance the HBM cursor from the placeholder value.
+  // Two extra accepted positions advance the scheduling cursor past the
+  // placeholder.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 7u);
 }
 

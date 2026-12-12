@@ -167,6 +167,7 @@ Sequence::Sequence(const Sequence& other) : Sequence(other, other.index_) {}
 Sequence::Sequence(const Sequence& other, size_t index)
     : index_(index),
       instance_id_(next_host_kv_sequence_id()),
+      num_hbm_cached_tokens_(other.num_hbm_cached_tokens_),
       kv_state_(other.kv_state_),
       host_kv_state_(other.host_kv_state_),
       accepted_length_(other.accepted_length_),
@@ -397,6 +398,12 @@ void Sequence::prepare_mrope_text_suffix() {
                     mrope_position_delta_ + static_cast<int64_t>(num_tokens_),
                     torch::kInt32)
           .expand({3, -1}));
+}
+
+void Sequence::set_num_hbm_cached_tokens(size_t num_tokens) {
+  CHECK_LE(num_tokens, kv_state_.kv_cache_tokens_num());
+  CHECK_GE(num_tokens, num_hbm_cached_tokens_);
+  num_hbm_cached_tokens_ = num_tokens;
 }
 
 void Sequence::append_token(const Token& token) {
@@ -1019,6 +1026,7 @@ uint32_t Sequence::num_rescheduled(PreemptionReason reason) const {
 
 void Sequence::reset() {
   is_engram_history_restored_ = false;
+  num_hbm_cached_tokens_ = 0;
   kv_state_.reset();
   host_kv_state_.reset();
   accepted_length_ = 0;
