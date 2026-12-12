@@ -723,22 +723,15 @@ void VLMEngine::set_embedding_report_endpoint(std::string endpoint) {
           kEmbeddingShutdownTimeout);
 }
 
-bool VLMEngine::cancel_embedding_receive(std::string uid,
-                                         int64_t deadline_unix_ms) {
+bool VLMEngine::cancel_embedding_receive(std::string uid) {
   return embedding_receive_coordinator_ &&
-         embedding_receive_coordinator_->cancel_receive(std::move(uid),
-                                                        deadline_unix_ms);
+         embedding_receive_coordinator_->cancel_receive(std::move(uid));
 }
 
-bool VLMEngine::report_embedding_delivery_async(
-    std::vector<EmbeddingTargetReport> reports,
-    EmbeddingReportAckCallback done) {
-  if (!embedding_receive_coordinator_) {
-    return false;
-  }
-  embedding_receive_coordinator_->report_async(std::move(reports),
-                                               std::move(done));
-  return true;
+bool VLMEngine::report_embedding_delivery(
+    std::vector<EmbeddingItemDelivery> items) {
+  return embedding_receive_coordinator_ &&
+         embedding_receive_coordinator_->report(std::move(items));
 }
 
 void VLMEngine::start_embedding_receive(Request& consumer) {

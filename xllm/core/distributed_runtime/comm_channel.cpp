@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "runtime/params_utils.h"
 #include "worker.pb.h"
 
@@ -822,14 +823,12 @@ void ProbeStorageClosure::Run() {
 
 folly::SemiFuture<EmbeddingReceivePreparation>
 CommChannel::prepare_embedding_receive_async(
-    const std::string& request_uid,
     const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
+    uint32_t quarantine_ttl_ms,
     const std::vector<EmbeddingReceiveItem>& items) {
   proto::PrepareEmbeddingReceiveRequest request;
-  request.set_request_uid(request_uid);
   request.set_attach_id(attach_id);
-  request.set_late_prepare_fence_unix_ms(late_prepare_fence_unix_ms);
+  request.set_quarantine_ttl_ms(quarantine_ttl_ms);
   request.mutable_items()->Reserve(static_cast<int32_t>(items.size()));
   for (const auto& item : items) {
     embedding_receive_item_to_proto(item, request.add_items());
@@ -844,38 +843,18 @@ CommChannel::prepare_embedding_receive_async(
       });
 }
 
-folly::SemiFuture<bool> CommChannel::finish_embedding_receive_async(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    const std::vector<uint32_t>& not_written_mm_item_indices) {
-  proto::FinishEmbeddingReceiveRequest request;
-  request.set_request_uid(request_uid);
-  request.set_late_prepare_fence_unix_ms(late_prepare_fence_unix_ms);
-  request.mutable_not_written_mm_item_indices()->Assign(
-      not_written_mm_item_indices.begin(), not_written_mm_item_indices.end());
-  return send_embedding_rpc(
-             *stub_,
-             request,
-             kEmbeddingRpcTimeoutMs,
-             &proto::DistributeWorker_Stub::FinishEmbeddingReceive)
-      .deferValue([](const proto::FinishEmbeddingReceiveResponse& response) {
-        return response.writes_drained();
-      });
-}
-
-folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-CommChannel::report_embedding_delivery_async(
-    const std::vector<EmbeddingTargetReport>& reports) {
-  proto::ReportEmbeddingDeliveryRequest request;
-  embedding_target_reports_to_proto(reports, &request);
-  return send_embedding_rpc(
-             *stub_,
-             request,
-             kEmbeddingRpcTimeoutMs,
-             &proto::DistributeWorker_Stub::ReportEmbeddingDelivery)
-      .deferValue([](const proto::ReportEmbeddingDeliveryResponse& response) {
-        return proto_to_embedding_target_acks(response);
-      });
+folly::SemiFuture<bool> CommChannel::free_embedding_receive_async(
+    const std::string& attach_id,
+    bool immediate) {
+  proto::FreeEmbeddingReceiveRequest request;
+  request.set_attach_id(attach_id);
+  request.set_immediate(immediate);
+  return send_embedding_rpc(*stub_,
+                            request,
+                            kEmbeddingRpcTimeoutMs,
+                            &proto::DistributeWorker_Stub::FreeEmbeddingReceive,
+                            /*max_retry=*/3)
+      .deferValue([](const proto::Status& response) { return response.ok(); });
 }
 
 folly::SemiFuture<EmbeddingDeliveryAcceptance>
@@ -894,11 +873,9 @@ CommChannel::accept_embedding_delivery_async(
 }
 
 folly::SemiFuture<bool> CommChannel::cancel_embedding_request_async(
-    const std::string& uid,
-    int64_t deadline_unix_ms) {
+    const std::string& uid) {
   proto::AbortEmbeddingReceiveRequest request;
   request.set_request_uid(uid);
-  request.set_request_deadline_unix_ms(deadline_unix_ms);
   return send_embedding_rpc(
              *stub_,
              request,

@@ -281,7 +281,7 @@ TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
   ASSERT_TRUE(input.embedding_receive.sources);
   ASSERT_EQ(input.embedding_receive.sources->size(), 1u);
   EXPECT_EQ(input.embedding_receive.sources->front().endpoint, "encoder:1234");
-  const auto& descriptor = input.embedding_receive.sources->front();
+  const auto& descriptor = input.embedding_receive.sources->front().item;
   EXPECT_EQ(descriptor.mm_item_index, 7u);
   EXPECT_EQ(descriptor.mm_hash, image_hash);
   EXPECT_EQ(descriptor.rows, 1);

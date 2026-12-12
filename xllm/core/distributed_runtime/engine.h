@@ -119,19 +119,10 @@ class Engine {
     NOT_IMPLEMENTED();
   }
 
-  // Cancels logical readiness. Physical write retirement still requires Report.
-  // True means the cancel was accepted for processing; it does not mean the
-  // session exists. False means the engine is shutting down or has no receiver.
-  virtual bool cancel_embedding_receive(std::string /*uid*/,
-                                        int64_t /*deadline_unix_ms*/) {
-    return false;
-  }
+  virtual bool cancel_embedding_receive(std::string /*uid*/) { return false; }
 
-  // Applies encoder reports to the embedding receiver. An implementation
-  // without a receiver returns false and does not invoke done.
-  virtual bool report_embedding_delivery_async(
-      std::vector<EmbeddingTargetReport> /*reports*/,
-      EmbeddingReportAckCallback /*done*/) {
+  virtual bool report_embedding_delivery(
+      std::vector<EmbeddingItemDelivery> /*items*/) {
     return false;
   }
 

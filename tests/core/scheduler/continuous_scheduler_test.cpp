@@ -4447,11 +4447,11 @@ TEST(ContinuousSchedulerTest,
     const size_t initial_free =
         engine.block_manager_pool()->num_free_blocks().front();
     bool completed = false;
-    auto request = make_epd_req(
-        "epd-ok",
-        {1, 2, 3, 4},
-        1,
-        {{.endpoint = "127.0.0.1:19010", .mm_item_index = 0, .rows = 2}});
+    auto request = make_epd_req("epd-ok",
+                                {1, 2, 3, 4},
+                                1,
+                                {{.endpoint = "127.0.0.1:19010",
+                                  .item = {.mm_item_index = 0, .rows = 2}}});
     request->state().output_func = [&completed](const RequestOutput& output) {
       completed = !output.status.has_value() || output.status->ok();
       return true;
@@ -4483,13 +4483,15 @@ TEST(ContinuousSchedulerTest,
         engine.block_manager_pool()->num_free_blocks().front();
     int32_t failure_callbacks = 0;
     std::optional<Status> observed_status;
-    auto request = make_epd_req(
-        "epd-fail",
-        {1, 2, 3, 4, 5, 6, 7, 8},
-        2,
-        {{.endpoint = "127.0.0.1:19010", .mm_item_index = 0, .rows = 1},
-         {.endpoint = "127.0.0.1:19010", .mm_item_index = 1, .rows = 1}},
-        std::vector<EmbeddingSpan>{{0, 1, 2}, {1, 6, 7}});
+    auto request =
+        make_epd_req("epd-fail",
+                     {1, 2, 3, 4, 5, 6, 7, 8},
+                     2,
+                     {{.endpoint = "127.0.0.1:19010",
+                       .item = {.mm_item_index = 0, .rows = 1}},
+                      {.endpoint = "127.0.0.1:19010",
+                       .item = {.mm_item_index = 1, .rows = 1}}},
+                     std::vector<EmbeddingSpan>{{0, 1, 2}, {1, 6, 7}});
     request->state().output_func = [&](const RequestOutput& output) {
       ++failure_callbacks;
       observed_status = output.status;

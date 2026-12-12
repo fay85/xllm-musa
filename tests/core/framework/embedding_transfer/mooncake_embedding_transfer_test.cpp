@@ -36,7 +36,8 @@ TEST(MooncakeEmbeddingTransferTest, WriteWaitsForTerminalStatus) {
   for (bool submitted : {true, false}) {
     SCOPED_TRACE(submitted);
     std::array<int32_t, 2> queries{};
-    std::vector<std::pair<size_t, EmbeddingTargetWriteState>> results;
+    std::vector<std::pair<size_t, bool>> results;
+    results.reserve(queries.size());
     size_t frees = 0;
     wait_for_writes(
         /*task_count=*/2,
@@ -51,9 +52,9 @@ TEST(MooncakeEmbeddingTransferTest, WriteWaitsForTerminalStatus) {
           }
           return queries[index] == 1 ? State::PENDING : State::COMPLETED;
         },
-        [&](size_t index, EmbeddingTargetWriteState state) {
+        [&](size_t index, bool ok) {
           EXPECT_EQ(frees, submitted && index == 0 ? 1u : 0u);
-          results.emplace_back(index, state);
+          results.emplace_back(index, ok);
         },
         [&] {
           // A rejected batch completes every task before the release.
@@ -65,16 +66,11 @@ TEST(MooncakeEmbeddingTransferTest, WriteWaitsForTerminalStatus) {
     EXPECT_EQ(queries[1], submitted ? 1 : 0);
     ASSERT_EQ(results.size(), 2u);
     if (submitted) {
-      EXPECT_EQ(results[0],
-                std::make_pair(size_t{1}, EmbeddingTargetWriteState::FAILED));
-      EXPECT_EQ(
-          results[1],
-          std::make_pair(size_t{0}, EmbeddingTargetWriteState::SUCCEEDED));
+      EXPECT_EQ(results[0], std::make_pair(size_t{1}, false));
+      EXPECT_EQ(results[1], std::make_pair(size_t{0}, true));
     } else {
-      EXPECT_EQ(results[0],
-                std::make_pair(size_t{0}, EmbeddingTargetWriteState::FAILED));
-      EXPECT_EQ(results[1],
-                std::make_pair(size_t{1}, EmbeddingTargetWriteState::FAILED));
+      EXPECT_EQ(results[0], std::make_pair(size_t{0}, false));
+      EXPECT_EQ(results[1], std::make_pair(size_t{1}, false));
     }
     EXPECT_EQ(frees, 1u);
   }
@@ -96,12 +92,12 @@ TEST(MooncakeEmbeddingTransferTest, RegisteredStayPinnedWhileTransferLives) {
   ASSERT_EQ(registration.error_code, 0);
   ASSERT_TRUE(registration.owner);
 
-  // Peers may write into registered storage, so it outlives the slab tensor
-  // until the transfer and every registration owner are gone.
   slab.reset();
   transfer.reset();
-  EXPECT_FALSE(storage.expired());
   registration.owner.reset();
+  EXPECT_FALSE(storage.expired());
+  core.shutdown();
+  shutdown.dismiss();
   EXPECT_TRUE(storage.expired());
 }
 

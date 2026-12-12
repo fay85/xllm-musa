@@ -168,17 +168,14 @@ void SpeculativeEngineBase<TargetEngine>::start_embedding_receive(
 
 template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::cancel_embedding_receive(
-    std::string uid,
-    int64_t deadline_unix_ms) {
-  return engine_->cancel_embedding_receive(std::move(uid), deadline_unix_ms);
+    std::string uid) {
+  return engine_->cancel_embedding_receive(std::move(uid));
 }
 
 template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery_async(
-    std::vector<EmbeddingTargetReport> reports,
-    EmbeddingReportAckCallback done) {
-  return engine_->report_embedding_delivery_async(std::move(reports),
-                                                  std::move(done));
+bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery(
+    std::vector<EmbeddingItemDelivery> items) {
+  return engine_->report_embedding_delivery(std::move(items));
 }
 
 template <typename TargetEngine>

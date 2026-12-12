@@ -149,6 +149,7 @@ class MooncakeTransferEngineCore {
       uint64_t cluster_id);
 
   void retain_registered_host_cache(torch::Tensor tensor);
+  void retain_registered_embedding_storage(torch::Tensor tensor);
 
  private:
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub_locked(
@@ -175,6 +176,7 @@ class MooncakeTransferEngineCore {
 
   std::unique_ptr<TransferEngine> engine_;
   std::vector<torch::Tensor> registered_host_caches_;
+  std::vector<torch::Tensor> registered_embedding_storage_;
   brpc::Server server_;
   std::shared_ptr<MooncakeTransferEngineService> service_;
 

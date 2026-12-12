@@ -212,23 +212,15 @@ folly::SemiFuture<int64_t> WorkerClient::get_active_activation_memory_async() {
 
 folly::SemiFuture<EmbeddingReceivePreparation>
 WorkerClient::prepare_embedding_receive_async(
-    const std::string& /*request_uid*/,
     const std::string& /*attach_id*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
+    uint32_t /*quarantine_ttl_ms*/,
     const std::vector<EmbeddingReceiveItem>& /*items*/) {
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<bool> WorkerClient::finish_embedding_receive_async(
-    const std::string& /*request_uid*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
-    const std::vector<uint32_t>& /*not_written_mm_item_indices*/) {
-  NOT_IMPLEMENTED();
-}
-
-folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-WorkerClient::report_embedding_delivery_async(
-    const std::vector<EmbeddingTargetReport>& /*reports*/) {
+folly::SemiFuture<bool> WorkerClient::free_embedding_receive_async(
+    const std::string& /*attach_id*/,
+    bool /*immediate*/) {
   NOT_IMPLEMENTED();
 }
 
@@ -239,8 +231,7 @@ WorkerClient::accept_embedding_delivery_async(
 }
 
 folly::SemiFuture<bool> WorkerClient::cancel_embedding_request_async(
-    const std::string& uid,
-    int64_t deadline_unix_ms) {
+    const std::string& /*uid*/) {
   return folly::makeSemiFuture(false);
 }
 

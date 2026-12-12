@@ -160,57 +160,33 @@ EmbeddingReceivePool* VLMWorkerImpl::ready_pool() {
 }
 
 EmbeddingReceivePreparation VLMWorkerImpl::prepare_embedding_receive(
-    const std::string& request_uid,
     const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
+    uint32_t quarantine_ttl_ms,
     std::vector<EmbeddingReceiveItem> items) {
   auto* pool = ready_pool();
   if (pool == nullptr) {
     return WorkerImpl::prepare_embedding_receive(
-        request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+        attach_id, quarantine_ttl_ms, std::move(items));
   }
-  // The master sends only the rows; the pool owns columns and dtype, and each
-  // rank reserves only its own row block.
-  return pool->prepare(
-      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+  return pool->prepare(attach_id, quarantine_ttl_ms, std::move(items));
 }
 
-std::vector<EmbeddingTargetAck> VLMWorkerImpl::report_embedding_delivery(
-    std::span<const EmbeddingTargetReport> reports) {
-  auto* pool = ready_pool();
-  if (pool == nullptr) {
-    return {};
-  }
-  return pool->report_batch(reports);
-}
-
-bool VLMWorkerImpl::finish_embedding_receive(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices) {
-  auto* pool = ready_pool();
-  if (pool == nullptr) {
-    return false;
-  }
-  // The pool owns the authoritative request_uid -> attach_id mapping, so
-  // Finish retrieves it there instead of maintaining a second racy index.
-  std::string attach_id;
-  const bool drained = pool->finish(request_uid,
-                                    late_prepare_fence_unix_ms,
-                                    not_written_mm_item_indices,
-                                    &attach_id);
+void VLMWorkerImpl::free_embedding_receive(const std::string& attach_id,
+                                           bool immediate) {
   if (!attach_id.empty()) {
     received_embeddings_.erase_request(attach_id);
   }
-  return drained;
+  auto* pool = ready_pool();
+  if (pool == nullptr) {
+    return;
+  }
+  pool->free(attach_id, immediate);
 }
 
 bool VLMWorkerImpl::init_embedding_resources() {
   if (embedding_receive_pool_ == nullptr) {
     return false;
   }
-  // The pool sizes every received row from the loaded model, and takes its row
-  // block from the group this rank receives on.
   const auto dim = embedding_dim(context_.get_model_args());
   ProcessGroup* group = context_.get_parallel_args().embedding_shard_group_;
   if (!dim || group == nullptr ||
@@ -226,8 +202,7 @@ bool VLMWorkerImpl::shutdown_embedding_resources() {
   if (embedding_receive_pool_ == nullptr) {
     return false;
   }
-  // The pool acknowledges reports while it drains, so readiness must stay set
-  // until it has stopped; only then do the control RPCs get refused here.
+  // Drain in-flight releases before clearing readiness.
   embedding_receive_pool_->shutdown(kEmbeddingShutdownTimeout);
   embedding_receive_ready_ = false;
   return true;

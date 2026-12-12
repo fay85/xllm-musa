@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/hash/hash.h>
 #include <folly/Function.h>
 
 #include <atomic>
@@ -28,6 +29,7 @@ limitations under the License.
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -71,29 +73,15 @@ class EmbeddingDeliveryManager final {
       const MMBatchData& cpu_inputs,
       const MMBatchData& device_inputs,
       StreamEventPtr producer_event);
-  // The plan must come from proto_to_embedding_delivery_plan, which validates
-  // its targets and budget.
   void accept(EmbeddingDeliveryPlan plan,
               std::function<void(EmbeddingDeliveryAcceptance)> done);
-  bool cancel_embedding_request(const std::string& uid,
-                                int64_t deadline_unix_ms);
-  // Returns whether report draining finished within the shutdown deadline.
+  bool cancel_embedding_request(const std::string& uid);
   bool shutdown(std::chrono::milliseconds timeout);
 
  private:
   using TimePoint = std::chrono::steady_clock::time_point;
 
-  // Plan lifecycle on control_, orthogonal to `staging_in_flight`:
-  //   UNCLAIMED      - no plan accepted yet (staging or waiting under TTL).
-  //   WAITING_SOURCE - plan accepted, waiting for on_staged() output.
-  //   WRITING        - source and plan joined; target writes in flight.
-  //   REPORTING      - writes completed or skipped; awaiting Report ACKs.
-  enum class PlanState : uint8_t {
-    UNCLAIMED,
-    WAITING_SOURCE,
-    WRITING,
-    REPORTING
-  };
+  enum class PlanState : uint8_t { UNCLAIMED, WAITING_SOURCE, WRITING };
 
   struct DeliveryHandle {
     EmbeddingDeliveryIdentity key;
@@ -104,28 +92,20 @@ class EmbeddingDeliveryManager final {
     uint64_t generation = 0;
     PlanState plan_state = PlanState::UNCLAIMED;
     bool staging_in_flight = false;
-    bool report_retry_scheduled = false;
+    bool all_writes_ok = true;
     std::shared_ptr<std::atomic<bool>> cancelled =
         std::make_shared<std::atomic<bool>>(false);
-    // Unclaimed source TTL, independent of the receive lease.
-    TimePoint unclaimed_expires_at{};
-    // Receiver's lease deadline; shortened on cancel to stop Report retries.
-    TimePoint lease_expires_at{};
+    // Unclaimed output TTL while UNCLAIMED; receiver lease deadline afterwards.
+    TimePoint expires_at{};
     torch::Tensor source;
+    std::string attach_id;
     std::string report_endpoint;
-    // Populated on Accept while WAITING_SOURCE; moved to QueuedWrite on write.
     std::vector<EmbeddingWriteTarget> targets;
-    // Unacknowledged terminal reports waiting to be sent or retried.
-    std::vector<EmbeddingTargetReport> pending_reports;
     size_t pending_writes = 0;
-    size_t inflight_reports = 0;
   };
 
-  // Self-contained write task handed from control_ to writers_. Retains the
-  // staged slab via Tensor refcount without sharing Delivery across threads.
   struct QueuedWrite {
     DeliveryHandle handle;
-    size_t target_index = 0;
     torch::Tensor source;
     EmbeddingWriteTarget target;
     TimePoint lease_expires_at{};
@@ -134,13 +114,22 @@ class EmbeddingDeliveryManager final {
 
   struct WriteResult {
     DeliveryHandle handle;
-    size_t target_index = 0;
-    EmbeddingTargetWriteState state = EmbeddingTargetWriteState::NOT_WRITTEN;
+    bool ok = false;
   };
 
-  using Deliveries = std::unordered_map<EmbeddingDeliveryIdentity,
-                                        Delivery,
-                                        EmbeddingDeliveryIdentityHash>;
+  class IdentityHash final {
+   public:
+    size_t operator()(const EmbeddingDeliveryIdentity& identity) const {
+      return absl::HashOf(
+          identity.request_uid,
+          identity.mm_item_index,
+          std::string_view(reinterpret_cast<const char*>(identity.mm_hash.data),
+                           sizeof(identity.mm_hash.data)));
+    }
+  };
+
+  using Deliveries =
+      std::unordered_map<EmbeddingDeliveryIdentity, Delivery, IdentityHash>;
 
   class CallbackLink;
   using Event = folly::Function<void(EmbeddingDeliveryManager&)>;
@@ -168,16 +157,13 @@ class EmbeddingDeliveryManager final {
   void settle_not_written(const EmbeddingDeliveryIdentity& key,
                           Delivery& delivery,
                           const char* reason);
-  void flush_reports();
-  void complete_report_batch(const std::vector<uint64_t>& generations,
-                             std::vector<EmbeddingTargetReport> sent_reports,
-                             const std::vector<EmbeddingTargetAck>& acks);
+  void enqueue_notification(const std::string& endpoint,
+                            EmbeddingDeliveryIdentity identity,
+                            std::string attach_id,
+                            bool ok);
+  void flush_notifications();
   Delivery* find_delivery(const EmbeddingDeliveryIdentity& key);
-  Delivery* find_delivery(const EmbeddingDeliveryIdentity& key,
-                          uint64_t generation);
   Delivery* find_delivery(const DeliveryHandle& handle);
-  void erase_if_finished(const EmbeddingDeliveryIdentity& key,
-                         Delivery& delivery);
   void erase_delivery(const EmbeddingDeliveryIdentity& key);
   void index_delivery(const EmbeddingDeliveryIdentity& key);
   void unindex_delivery(const EmbeddingDeliveryIdentity& key);
@@ -190,7 +176,7 @@ class EmbeddingDeliveryManager final {
 
   std::mutex shutdown_mutex_;
   std::atomic<bool> stopping_{false};
-  bool reports_drained_on_shutdown_ = false;
+  bool notifications_drained_on_shutdown_ = false;
 
   // Accessed exclusively on control_.
   uint64_t next_generation_ = 1;
@@ -198,11 +184,12 @@ class EmbeddingDeliveryManager final {
   std::unordered_map<std::string, std::vector<EmbeddingDeliveryIdentity>>
       deliveries_by_uid_;
   std::unordered_set<std::string> cancelled_requests_;
-  std::vector<DeliveryHandle> ready_report_handles_;
-  size_t accepted_delivery_count_ = 0;
+  std::unordered_map<std::string, std::vector<EmbeddingItemDelivery>>
+      pending_notifications_;
+  size_t inflight_notifications_ = 0;
   size_t total_pending_write_count_ = 0;
   std::optional<std::promise<void>> writes_drained_;
-  std::optional<std::promise<void>> reports_drained_;
+  std::optional<std::promise<void>> notifications_drained_;
   ThreadPool control_{/*num_threads=*/1,
                       /*cpu_binding=*/false,
                       /*pool_name=*/"embedding-delivery"};

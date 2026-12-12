@@ -15,12 +15,16 @@ limitations under the License.
 
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 
+#include <brpc/channel.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "core/util/registered_slab_pool.h"
 
 namespace xllm {
@@ -85,20 +89,6 @@ Status proto_to_embedding_receive_error(proto::EmbeddingReceiveCode code,
   }
 }
 
-std::optional<EmbeddingTargetWriteState> proto_to_target_write_state(
-    proto::EmbeddingTargetWriteState state) {
-  switch (state) {
-    case proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED:
-      return EmbeddingTargetWriteState::SUCCEEDED;
-    case proto::EMBEDDING_TARGET_WRITE_STATE_FAILED:
-      return EmbeddingTargetWriteState::FAILED;
-    case proto::EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN:
-      return EmbeddingTargetWriteState::NOT_WRITTEN;
-    default:
-      return std::nullopt;
-  }
-}
-
 void embedding_write_target_to_proto(
     const EmbeddingWriteTarget& target,
     proto::EmbeddingWriteTarget* proto_target) {
@@ -133,21 +123,6 @@ std::optional<EmbeddingAcceptCode> proto_to_embedding_accept_code(
   return static_cast<EmbeddingAcceptCode>(code);
 }
 
-proto::EmbeddingTargetWriteState target_write_state_to_proto(
-    EmbeddingTargetWriteState state) {
-  switch (state) {
-    case EmbeddingTargetWriteState::SUCCEEDED:
-      return proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED;
-    case EmbeddingTargetWriteState::FAILED:
-      return proto::EMBEDDING_TARGET_WRITE_STATE_FAILED;
-    case EmbeddingTargetWriteState::NOT_WRITTEN:
-      return proto::EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN;
-    case EmbeddingTargetWriteState::PENDING:
-      break;
-  }
-  LOG(FATAL) << "Embedding report requires a terminal write state";
-}
-
 // A wire hash is either the full key or an encoding error. It must not fold
 // into the all-zero key, which is itself a legal identity.
 std::optional<XXH3Key> proto_to_mm_hash(const std::string& bytes) {
@@ -180,11 +155,40 @@ bool is_valid_unbounded_target(const EmbeddingWriteTarget& target) {
 
 }  // namespace
 
+std::shared_ptr<brpc::Channel> open_embedding_control_channel(
+    const std::string& endpoint) {
+  static std::mutex cache_mutex;
+  static std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
+      channel_cache;
+
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto it = channel_cache.find(endpoint);
+    if (it != channel_cache.end()) {
+      return it->second;
+    }
+  }
+
+  auto channel = std::make_shared<brpc::Channel>();
+  brpc::ChannelOptions options;
+  options.connection_type = "pooled";
+  options.timeout_ms = kEmbeddingRpcTimeoutMs;
+  options.connect_timeout_ms = kEmbeddingRpcTimeoutMs;
+  options.max_retry = 0;
+  if (channel->Init(endpoint.c_str(), "", &options) != 0) {
+    return nullptr;
+  }
+
+  std::lock_guard<std::mutex> lock(cache_mutex);
+  return channel_cache.try_emplace(endpoint, std::move(channel)).first->second;
+}
+
 void embedding_delivery_plan_to_proto(
     const EmbeddingDeliveryPlan& plan,
     proto::EmbeddingDeliveryPlan* proto_plan) {
   embedding_delivery_identity_to_proto(plan.identity,
                                        proto_plan->mutable_identity());
+  proto_plan->set_attach_id(plan.attach_id);
   proto_plan->set_report_endpoint(plan.report_endpoint);
   proto_plan->mutable_targets()->Reserve(
       static_cast<int32_t>(plan.targets.size()));
@@ -199,13 +203,14 @@ std::optional<EmbeddingDeliveryPlan> proto_to_embedding_delivery_plan(
     const proto::EmbeddingDeliveryPlan& proto_plan) {
   const auto& identity = proto_plan.identity();
   const auto mm_hash = proto_to_mm_hash(identity.mm_hash());
-  if (identity.request_uid().empty() || proto_plan.report_endpoint().empty() ||
-      proto_plan.targets_size() == 0 || proto_plan.remaining_budget_ms() == 0 ||
-      !mm_hash) {
+  if (identity.request_uid().empty() || proto_plan.attach_id().empty() ||
+      proto_plan.report_endpoint().empty() || proto_plan.targets_size() == 0 ||
+      proto_plan.remaining_budget_ms() == 0 || !mm_hash) {
     return std::nullopt;
   }
   EmbeddingDeliveryPlan plan;
   plan.identity = {identity.request_uid(), identity.mm_item_index(), *mm_hash};
+  plan.attach_id = proto_plan.attach_id();
   plan.report_endpoint = proto_plan.report_endpoint();
   plan.remaining_budget =
       std::chrono::milliseconds(proto_plan.remaining_budget_ms());
@@ -240,81 +245,39 @@ EmbeddingDeliveryAcceptance proto_to_embedding_delivery_acceptance(
   return {*code, std::move(*response.mutable_detail())};
 }
 
-void embedding_target_reports_to_proto(
-    const std::vector<EmbeddingTargetReport>& reports,
+void embedding_item_deliveries_to_proto(
+    const std::vector<EmbeddingItemDelivery>& items,
     proto::ReportEmbeddingDeliveryRequest* request) {
-  request->mutable_reports()->Reserve(static_cast<int32_t>(reports.size()));
-  for (const auto& report : reports) {
-    auto* proto_report = request->add_reports();
-    embedding_delivery_identity_to_proto(report.identity,
-                                         proto_report->mutable_identity());
-    proto_report->set_rank(report.rank);
-    proto_report->set_write_state(
-        target_write_state_to_proto(report.write_state));
+  request->mutable_items()->Reserve(static_cast<int32_t>(items.size()));
+  for (const EmbeddingItemDelivery& item : items) {
+    auto* proto_item = request->add_items();
+    embedding_delivery_identity_to_proto(item.identity,
+                                         proto_item->mutable_identity());
+    proto_item->set_attach_id(item.attach_id);
+    proto_item->set_ok(item.ok);
   }
 }
 
-std::vector<EmbeddingTargetReport> proto_to_embedding_target_reports(
+std::vector<EmbeddingItemDelivery> proto_to_embedding_item_deliveries(
     const proto::ReportEmbeddingDeliveryRequest& request) {
-  std::vector<EmbeddingTargetReport> reports;
-  reports.reserve(request.reports_size());
-  for (const auto& proto_report : request.reports()) {
-    const auto write_state =
-        proto_to_target_write_state(proto_report.write_state());
-    if (!write_state) {
-      continue;
-    }
-    const auto& identity = proto_report.identity();
+  std::vector<EmbeddingItemDelivery> items;
+  items.reserve(request.items_size());
+  for (const auto& proto_item : request.items()) {
+    const auto& identity = proto_item.identity();
     const auto mm_hash = proto_to_mm_hash(identity.mm_hash());
-    if (!mm_hash) {
-      LOG(ERROR) << "Dropping embedding report with an invalid mm_hash";
+    if (identity.request_uid().empty() || proto_item.attach_id().empty() ||
+        !mm_hash) {
+      LOG(ERROR) << "Dropping malformed embedding delivery item notification";
       continue;
     }
-    reports.emplace_back(
-        EmbeddingTargetReport{.identity = {identity.request_uid(),
+    items.emplace_back(
+        EmbeddingItemDelivery{.identity = {identity.request_uid(),
                                            identity.mm_item_index(),
                                            *mm_hash},
-                              .rank = proto_report.rank(),
-                              .write_state = *write_state});
+                              .attach_id = proto_item.attach_id(),
+                              .ok = proto_item.ok()});
   }
-  return reports;
-}
-
-void embedding_target_acks_to_proto(
-    const std::vector<EmbeddingTargetAck>& acks,
-    proto::ReportEmbeddingDeliveryResponse* response) {
-  response->mutable_acknowledged_targets()->Reserve(
-      static_cast<int32_t>(acks.size()));
-  for (const auto& ack : acks) {
-    auto* proto_ack = response->add_acknowledged_targets();
-    proto_ack->set_rank(ack.rank);
-    embedding_delivery_identity_to_proto(ack.identity,
-                                         proto_ack->mutable_identity());
-    if (ack.write_state) {
-      proto_ack->set_write_state(target_write_state_to_proto(*ack.write_state));
-    }
-  }
-}
-
-std::vector<EmbeddingTargetAck> proto_to_embedding_target_acks(
-    const proto::ReportEmbeddingDeliveryResponse& response) {
-  std::vector<EmbeddingTargetAck> acks;
-  acks.reserve(response.acknowledged_targets_size());
-  for (const auto& proto_ack : response.acknowledged_targets()) {
-    const auto& identity = proto_ack.identity();
-    const auto mm_hash = proto_to_mm_hash(identity.mm_hash());
-    if (!mm_hash) {
-      LOG(ERROR) << "Dropping embedding ack with an invalid mm_hash";
-      continue;
-    }
-    acks.emplace_back(EmbeddingTargetAck{
-        .identity = {identity.request_uid(),
-                     identity.mm_item_index(),
-                     *mm_hash},
-        .rank = proto_ack.rank(),
-        .write_state = proto_to_target_write_state(proto_ack.write_state())});
-  }
-  return acks;
+  return items;
 }
 
 void embedding_receive_item_to_proto(const EmbeddingReceiveItem& item,
@@ -387,23 +350,6 @@ bool is_valid_source_target(const EmbeddingWriteTarget& target,
                             uint64_t nbytes) {
   return target.address != 0 && target.source_offset <= nbytes &&
          target.length <= nbytes - target.source_offset;
-}
-
-EmbeddingShardLayout embedding_shard_layout(int64_t rows,
-                                            int64_t row_bytes,
-                                            uint32_t shard_index,
-                                            uint32_t shard_count) {
-  EmbeddingShardLayout layout;
-  layout.rows = rows;
-  layout.row_bytes = row_bytes;
-  layout.slot_rows = (rows + shard_count - 1) / shard_count;
-  const int64_t begin = static_cast<int64_t>(shard_index) * layout.slot_rows;
-  layout.count = std::clamp<int64_t>(rows - begin, 0, layout.slot_rows);
-  // A rank past the last row receives nothing; its slice is the empty range at
-  // the end of the source, not one that starts beyond it.
-  layout.source_offset = std::min(begin, rows) * row_bytes;
-  layout.length = layout.count * row_bytes;
-  return layout;
 }
 
 }  // namespace xllm

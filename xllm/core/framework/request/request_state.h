@@ -27,7 +27,7 @@ limitations under the License.
 
 #include "core/framework/constraint/snapshot.h"
 #include "core/framework/constraint/state_machine.h"
-#include "core/framework/embedding_transfer/embedding_receive_request.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/request/request_timing.h"

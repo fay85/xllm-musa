@@ -21,10 +21,8 @@ option cc_generic_services = true;
 
 message EmbeddingDeliveryIdentity {
   string request_uid = 1;
-  // Zero-based index of the multimodal item within this request, in input order.
   uint32 mm_item_index = 2;
-  // 16-byte XXH3 content key of the multimodal item. The Worker indexes
-  // received embeddings by (mm_hash, mm_item_index).
+  // 16-byte XXH3 content key.
   bytes mm_hash = 3;
 }
 
@@ -33,40 +31,24 @@ message EmbeddingWriteTarget {
   uint64 address = 2;
   uint64 length = 3;
   string endpoint = 4;
-  // Byte offset of the first source byte this target receives.
   uint64 source_offset = 5;
 }
 
 message EmbeddingDeliveryPlan {
   EmbeddingDeliveryIdentity identity = 1;
   string report_endpoint = 2;
-  // Each target receives the source bytes
-  // [source_offset, source_offset + length). Together they cover the source
-  // output exactly once; a rank with no rows gets a zero-length target.
   repeated EmbeddingWriteTarget targets = 3;
-  // How much of `request_deadline` is left, measured on the receiver's clock at
-  // submission. The relative form travels across processes safely; the absolute
-  // deadline would depend on both hosts agreeing on time.
   uint32 remaining_budget_ms = 4;
   reserved 5;
   reserved "request_deadline_unix_ms";
+  string attach_id = 6;
 }
 
 enum EmbeddingAcceptCode {
   EMBEDDING_ACCEPT_CODE_UNSPECIFIED = 0;
   EMBEDDING_ACCEPT_CODE_ACCEPTED = 1;
-  // The source never wrote the targets.
   EMBEDDING_ACCEPT_CODE_REJECTED = 2;
-  // The outcome is unknown; the source may have written the targets.
   EMBEDDING_ACCEPT_CODE_UNKNOWN = 3;
-}
-
-// A terminal write state guarantees that no target write remains.
-enum EmbeddingTargetWriteState {
-  EMBEDDING_TARGET_WRITE_STATE_UNSPECIFIED = 0;
-  EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED = 1;
-  EMBEDDING_TARGET_WRITE_STATE_FAILED = 2;
-  EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN = 3;
 }
 
 message AcceptEmbeddingDeliveryRequest {
@@ -78,60 +60,39 @@ message AcceptEmbeddingDeliveryResponse {
   string detail = 2;
 }
 
-message EmbeddingTargetReport {
+message EmbeddingItemDelivery {
   EmbeddingDeliveryIdentity identity = 1;
-  EmbeddingTargetWriteState write_state = 2;
-  // Global worker rank (index into worker_clients_).
-  uint32 rank = 3;
-  // The receiver already owns the deadline it handed out in the plan, so a
-  // Report carries only the write outcome.
-  reserved 4;
-  reserved "writer_deadline_unix_ms";
+  bool ok = 2;
+  string attach_id = 3;
 }
 
 message ReportEmbeddingDeliveryRequest {
-  repeated EmbeddingTargetReport reports = 1;
-}
-
-message EmbeddingTargetReportAck {
-  uint32 rank = 1;
-  EmbeddingDeliveryIdentity identity = 2;
-  // UNSPECIFIED acknowledges the report without an associated receive item.
-  EmbeddingTargetWriteState write_state = 3;
+  reserved 1;
+  reserved "reports";
+  repeated EmbeddingItemDelivery items = 2;
 }
 
 message ReportEmbeddingDeliveryResponse {
-  repeated EmbeddingTargetReportAck acknowledged_targets = 1;
+  reserved 1;
+  reserved "acknowledged_targets";
 }
 
-// One encoder output the receiver must materialize. It carries no layout:
-// columns and dtype belong to the receiving model.
 message EmbeddingReceiveItem {
   optional uint32 mm_item_index = 1;
-  // 16-byte XXH3 content key of the multimodal item.
   bytes mm_hash = 2;
-  // Rows of the encoder output. Columns and dtype belong to the receiving
-  // model, so only the row count travels.
   uint64 rows = 3;
 }
 
 message PrepareEmbeddingReceiveRequest {
   repeated EmbeddingReceiveItem items = 1;
-  string request_uid = 2;
-  // The worker rejects this Prepare once the fence deadline has passed, and a
-  // Finish that arrives first keeps rejecting late Prepares for this UID until
-  // the same deadline.
-  int64 late_prepare_fence_unix_ms = 3;
-  // Internal request id carried by the scheduled sequence; lets the worker
-  // attach received embeddings to the exact receive session instead of
-  // matching on content.
+  reserved 2, 3, 5, 6;
+  reserved "request_uid", "late_prepare_fence_unix_ms", "shard_index",
+      "shard_count";
   string attach_id = 4;
-  reserved 5, 6;
-  reserved "shard_index", "shard_count";
+  uint32 quarantine_ttl_ms = 7;
 }
 
 enum EmbeddingReceiveCode {
-  // Failed RPCs clear the response to this default; the outcome is unknown.
   EMBEDDING_RECEIVE_CODE_UNSPECIFIED = 0;
   EMBEDDING_RECEIVE_CODE_OK = 1;
   EMBEDDING_RECEIVE_CODE_INVALID = 2;
@@ -143,32 +104,20 @@ enum EmbeddingReceiveCode {
 message PrepareEmbeddingReceiveResponse {
   EmbeddingReceiveCode code = 1;
   string detail = 2;
-  // Target order matches the request manifest.
   repeated EmbeddingWriteTarget targets = 3;
-  // False when the worker rejects this Prepare without reserving memory for
-  // it. When absent, the coordinator still sends Finish.
+  // False when Prepare rejected before reserving memory.
   optional bool may_hold_allocation = 4;
 }
 
-message FinishEmbeddingReceiveRequest {
-  string request_uid = 1;
-  // Items that will never be written: their deliveries were never submitted or
-  // were rejected. The worker records them as NOT_WRITTEN without a Report.
-  repeated uint32 not_written_mm_item_indices = 2;
-  // How long the worker still rejects a late Prepare for this request after it
-  // became unusable, so a dead request never reserves target buffers.
-  int64 late_prepare_fence_unix_ms = 3;
+message FreeEmbeddingReceiveRequest {
+  string attach_id = 1;
+  // True releases slabs immediately; false quarantines until quarantine_ttl_ms.
+  bool immediate = 2;
 }
 
-message FinishEmbeddingReceiveResponse {
-  // The worker closed acquisition and all possible target writes have ended.
-  bool writes_drained = 1;
-}
-
-// Cancels the logical request without making any statement about outstanding
-// writes.
 message AbortEmbeddingReceiveRequest {
   string request_uid = 1;
+  // Deprecated; kept for xllm-service compatibility and ignored.
   int64 request_deadline_unix_ms = 3;
 }
 message AbortEmbeddingReceiveResponse {}

@@ -51,11 +51,9 @@ class VLMEngine : public Engine {
 
   bool can_receive_embeddings() const override;
   void start_embedding_receive(Request& consumer) override;
-  bool cancel_embedding_receive(std::string uid,
-                                int64_t deadline_unix_ms) override;
-  bool report_embedding_delivery_async(
-      std::vector<EmbeddingTargetReport> reports,
-      EmbeddingReportAckCallback done) override;
+  bool cancel_embedding_receive(std::string uid) override;
+  bool report_embedding_delivery(
+      std::vector<EmbeddingItemDelivery> items) override;
   void set_embedding_report_endpoint(std::string endpoint) override;
   void shutdown_embedding_resources() override;
 

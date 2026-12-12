@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "embedding_transfer.pb.h"
 
 namespace xllm {
@@ -31,6 +32,7 @@ proto::EmbeddingDeliveryPlan delivery_plan(const std::string& mm_hash) {
   proto::EmbeddingDeliveryPlan plan;
   plan.mutable_identity()->set_request_uid("request-uid");
   plan.mutable_identity()->set_mm_hash(mm_hash);
+  plan.set_attach_id("attach-id");
   plan.set_report_endpoint("report-endpoint");
   plan.set_remaining_budget_ms(1'000);
   auto* target = plan.add_targets();
@@ -58,6 +60,10 @@ TEST(EmbeddingTransferProtoTest, DecodeRejectsMalformedHash) {
   ASSERT_TRUE(
       proto_to_embedding_receive_items(receive_request(full)).has_value());
 
+  auto missing_attach = delivery_plan(full);
+  missing_attach.clear_attach_id();
+  EXPECT_FALSE(proto_to_embedding_delivery_plan(missing_attach).has_value());
+
   for (const size_t size : {size_t{0}, kHashBytes - 1, kHashBytes + 1}) {
     const std::string malformed = hash_bytes(size);
     EXPECT_FALSE(
@@ -70,12 +76,18 @@ TEST(EmbeddingTransferProtoTest, DecodeRejectsMalformedHash) {
 TEST(EmbeddingTransferProtoTest, DropsReportsWithMalformedHash) {
   proto::ReportEmbeddingDeliveryRequest request;
   for (const std::string& mm_hash : {hash_bytes(kHashBytes), std::string()}) {
-    auto* report = request.add_reports();
-    report->mutable_identity()->set_mm_hash(mm_hash);
-    report->set_write_state(proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
+    auto* item = request.add_items();
+    item->mutable_identity()->set_request_uid("request-uid");
+    item->mutable_identity()->set_mm_hash(mm_hash);
+    item->set_attach_id("attach-id");
+    item->set_ok(true);
   }
+  auto* missing_attach = request.add_items();
+  missing_attach->mutable_identity()->set_request_uid("request-uid");
+  missing_attach->mutable_identity()->set_mm_hash(hash_bytes(kHashBytes));
+  missing_attach->set_ok(true);
 
-  EXPECT_EQ(proto_to_embedding_target_reports(request).size(), 1u);
+  EXPECT_EQ(proto_to_embedding_item_deliveries(request).size(), 1u);
 }
 
 }  // namespace

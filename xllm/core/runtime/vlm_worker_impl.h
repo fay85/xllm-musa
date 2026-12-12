@@ -49,19 +49,12 @@ class VLMWorkerImpl : public WorkerImpl {
                 const runtime::Options& options);
 
   ~VLMWorkerImpl() override;
-  // The pool object exists from construction, but every receive is sized from
-  // the loaded model, so operations are refused until init succeeds.
   EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
       const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
+      uint32_t quarantine_ttl_ms,
       std::vector<EmbeddingReceiveItem> items) override;
-  std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports) override;
-  bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices) override;
+  void free_embedding_receive(const std::string& attach_id,
+                              bool immediate) override;
   bool init_embedding_resources() override;
   bool shutdown_embedding_resources() override;
 
@@ -79,14 +72,10 @@ class VLMWorkerImpl : public WorkerImpl {
       ForwardInput& input) override;
 
  private:
-  // Null unless the pool was initialized from the loaded model and has not
-  // been shut down. Every receive and attach entry point goes through this.
   EmbeddingReceivePool* ready_pool();
 
   void attach_received_embeddings(ForwardInput& input) override;
 
-  // Rebuilds full embeddings from this rank's shards with one AllGather across
-  // the DP group's TP ranks. The result is parallel to `shards`.
   std::vector<torch::Tensor> rebuild_received_embeddings(
       std::span<const EmbeddingReceivePool::Shard> shards);
 
@@ -114,7 +103,7 @@ class VLMWorkerImpl : public WorkerImpl {
 
   // Rebuilt [rows, hidden] embeddings keyed by attach id and multimodal item
   // index. The receive slab returns right after AllGather, so entries survive
-  // until the item's last chunk runs or Finish returns the receive's attach id.
+  // until the item's last chunk runs or Free releases the receive.
   ReceivedEmbeddingCache received_embeddings_;
 };
 

@@ -413,26 +413,17 @@ folly::SemiFuture<bool> RemoteWorker::stop_profile_async() {
 
 folly::SemiFuture<EmbeddingReceivePreparation>
 RemoteWorker::prepare_embedding_receive_async(
-    const std::string& request_uid,
     const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
+    uint32_t quarantine_ttl_ms,
     const std::vector<EmbeddingReceiveItem>& items) {
   return channel_->prepare_embedding_receive_async(
-      request_uid, attach_id, late_prepare_fence_unix_ms, items);
+      attach_id, quarantine_ttl_ms, items);
 }
 
-folly::SemiFuture<bool> RemoteWorker::finish_embedding_receive_async(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    const std::vector<uint32_t>& not_written_mm_item_indices) {
-  return channel_->finish_embedding_receive_async(
-      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
-}
-
-folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-RemoteWorker::report_embedding_delivery_async(
-    const std::vector<EmbeddingTargetReport>& reports) {
-  return channel_->report_embedding_delivery_async(reports);
+folly::SemiFuture<bool> RemoteWorker::free_embedding_receive_async(
+    const std::string& attach_id,
+    bool immediate) {
+  return channel_->free_embedding_receive_async(attach_id, immediate);
 }
 
 folly::SemiFuture<EmbeddingDeliveryAcceptance>
@@ -442,9 +433,8 @@ RemoteWorker::accept_embedding_delivery_async(
 }
 
 folly::SemiFuture<bool> RemoteWorker::cancel_embedding_request_async(
-    const std::string& uid,
-    int64_t deadline_unix_ms) {
-  return channel_->cancel_embedding_request_async(uid, deadline_unix_ms);
+    const std::string& uid) {
+  return channel_->cancel_embedding_request_async(uid);
 }
 
 folly::SemiFuture<bool> RemoteWorker::init_embedding_resources_async() {

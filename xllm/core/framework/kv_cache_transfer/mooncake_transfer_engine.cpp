@@ -346,6 +346,7 @@ void MooncakeTransferEngineCore::shutdown() {
   local_cache_layout_.reset();
   engine_.reset();
   registered_host_caches_.clear();
+  registered_embedding_storage_.clear();
   initialized_ = false;
 }
 
@@ -353,6 +354,12 @@ void MooncakeTransferEngineCore::retain_registered_host_cache(
     torch::Tensor tensor) {
   std::lock_guard<std::mutex> lock(mutex_);
   registered_host_caches_.emplace_back(std::move(tensor));
+}
+
+void MooncakeTransferEngineCore::retain_registered_embedding_storage(
+    torch::Tensor tensor) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  registered_embedding_storage_.emplace_back(std::move(tensor));
 }
 
 bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
@@ -1373,8 +1380,8 @@ bool MooncakeTransferEngine::move_memory_regions(
         engine->submitTransfer(batch_id, batch_entries);
     if (!submit_status.ok()) {
       if (observation) {
-        observation->finish_batch(submitted, MoveObservation::Clock::now(),
-                                  batch_entries, "submit");
+        observation->finish_batch(
+            submitted, MoveObservation::Clock::now(), batch_entries, "submit");
       }
       // A failed submit can leave unsubmitted tasks with zero slices, which
       // status queries report as COMPLETED; no retirement can be proven for
@@ -1397,10 +1404,11 @@ bool MooncakeTransferEngine::move_memory_regions(
     const BatchRetirement retirement =
         wait_batch_and_free(engine, batch_id, task_count);
     if (observation) {
-      observation->finish_batch(submitted, MoveObservation::Clock::now(),
-                                batch_entries,
-                                retirement == BatchRetirement::RETIRED
-                                    ? nullptr : "completion");
+      observation->finish_batch(
+          submitted,
+          MoveObservation::Clock::now(),
+          batch_entries,
+          retirement == BatchRetirement::RETIRED ? nullptr : "completion");
     }
     if (retirement != BatchRetirement::RETIRED) {
       if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {

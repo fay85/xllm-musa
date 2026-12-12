@@ -20,7 +20,6 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <optional>
-#include <span>
 #include <vector>
 
 #include "common/types.h"
@@ -153,20 +152,13 @@ class Worker {
   folly::SemiFuture<int64_t> get_active_activation_memory_async();
 
   // Creates or releases the embedding send resources of an encoder worker.
-  bool cancel_embedding_request(const std::string& uid,
-                                int64_t deadline_unix_ms);
+  bool cancel_embedding_request(const std::string& uid);
   // Embedding receive control completes inline on the caller thread.
   EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
       const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
+      uint32_t quarantine_ttl_ms,
       std::vector<EmbeddingReceiveItem> items);
-  std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports);
-  bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices);
+  void free_embedding_receive(const std::string& attach_id, bool immediate);
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
   bool init_embedding_resources();

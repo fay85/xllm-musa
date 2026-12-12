@@ -21,8 +21,8 @@ limitations under the License.
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <iterator>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,6 +39,8 @@ namespace {
 
 constexpr std::chrono::milliseconds kConsumerQueryInterval{10};
 constexpr size_t kMaxReceiveRecords = 4096;
+constexpr std::chrono::milliseconds kLatePrepareTombstoneTtl{
+    2 * kEmbeddingRpcTimeoutMs};
 
 // Every rejected Prepare returns before allocating, so it holds no memory.
 EmbeddingReceivePreparation reject_preparation(StatusCode code,
@@ -48,290 +50,131 @@ EmbeddingReceivePreparation reject_preparation(StatusCode code,
 
 }  // namespace
 
-class EmbeddingReceivePool::State final {
- public:
-  explicit State(Options options) : options_(std::move(options)) {}
+EmbeddingShardLayout embedding_shard_layout(int64_t rows,
+                                            int64_t row_bytes,
+                                            uint32_t shard_index,
+                                            uint32_t shard_count) {
+  EmbeddingShardLayout layout;
+  layout.rows = rows;
+  layout.row_bytes = row_bytes;
+  layout.slot_rows = (rows + shard_count - 1) / shard_count;
+  const int64_t begin = static_cast<int64_t>(shard_index) * layout.slot_rows;
+  layout.count = std::clamp<int64_t>(rows - begin, 0, layout.slot_rows);
+  // A rank past the last row receives nothing; its slice is the empty range at
+  // the end of the source, not one that starts beyond it.
+  layout.source_offset = std::min(begin, rows) * row_bytes;
+  layout.length = layout.count * row_bytes;
+  return layout;
+}
 
-  bool init(int64_t columns, torch::ScalarType dtype, uint32_t shard_count);
-  EmbeddingReceivePreparation prepare(const std::string& request_uid,
-                                      const std::string& attach_id,
-                                      int64_t late_prepare_fence_unix_ms,
-                                      std::vector<EmbeddingReceiveItem> items);
-  bool finish(const std::string& request_uid,
-              int64_t late_prepare_fence_unix_ms,
-              std::span<const uint32_t> not_written_mm_item_indices,
-              std::string* attach_id);
-  std::vector<std::optional<Shard>> acquire_received_shards(
-      std::span<const Acquisition> acquisitions);
-  void release_received_shards(std::span<std::optional<Shard>> shards);
-  // A missing bound releases every item of the receive.
-  void release_unconsumed_shards(const std::string& attach_id,
-                                 std::optional<uint32_t> before_mm_item_index);
-  std::vector<EmbeddingTargetAck> report_batch(
-      std::span<const EmbeddingTargetReport> reports);
-  void shutdown(std::chrono::milliseconds timeout);
+EmbeddingReceivePool::EmbeddingReceivePool(Options options)
+    : options_(std::move(options)) {}
 
- private:
-  struct ReceiveItem {
-    // Held until this rank's shard returns, so no tensor alias keeps the
-    // range. Every drop below pairs with one return_shard.
-    std::shared_ptr<RegisteredSlabPool::Allocation> allocation;
-    // This rank's row block. Rows past `count` are padding that the gather
-    // drops, so the transport writes only `count` of them.
-    torch::Tensor slot;
-    int64_t rows = 0;
-    int64_t slot_rows = 0;
-    EmbeddingTargetWriteState write_state = EmbeddingTargetWriteState::PENDING;
-    bool acquired = false;
-    bool released = false;
-    // The receiver ran past this item, so its shard returns without a gather.
-    bool abandoned = false;
-  };
+EmbeddingReceivePool::~EmbeddingReceivePool() {
+  shutdown(std::chrono::milliseconds::zero());
+}
 
-  struct Request {
-    int64_t late_prepare_fence_unix_ms = 0;
-    // Internal request id of the scheduled sequence that owns this receive.
-    std::string attach_id;
-    std::unordered_map<uint32_t, size_t> mm_item_positions;
-    // Manifest positions also index items.
-    std::vector<ReceiveItem> items;
-    // Shards not yet returned to the pool.
-    size_t live_allocations = 0;
-    // Acquisition is closed; Finish has arrived.
-    bool finished = false;
-    // The request already waits in reap_candidates_. Several paths can observe
-    // the same drained request, and one reap entry per request is required.
-    bool reap_queued = false;
-  };
-
-  using Requests = std::unordered_map<std::string, Request>;
-  using ClosedExpiry = std::pair<int64_t, std::string>;
-  // Scheduled-sequence id -> receive request UID.
-  using AttachIndex = std::unordered_map<std::string, std::string>;
-
-  void remove_attach_ref(const std::string& request_uid,
-                         const Request& request) {
-    const auto found = attach_index_.find(request.attach_id);
-    if (found != attach_index_.end() && found->second == request_uid) {
-      attach_index_.erase(found);
+void EmbeddingReceivePool::progress() {
+  const TimePoint now = std::chrono::steady_clock::now();
+  for (auto batch = pending_releases_.begin();
+       batch != pending_releases_.end();) {
+    const StreamEventQueryStatus status = batch->query();
+    CHECK(status != StreamEventQueryStatus::ERROR)
+        << "Receive consumer event completion is unknown";
+    if (status != StreamEventQueryStatus::COMPLETE) {
+      ++batch;
+      continue;
     }
+    batch = pending_releases_.erase(batch);
   }
-
-  void record_closed_request(const std::string& request_uid,
-                             int64_t late_prepare_fence_unix_ms) {
-    const bool inserted = closed_requests_.insert(request_uid).second;
-    CHECK(inserted);
-    closed_expiries_.emplace(late_prepare_fence_unix_ms, request_uid);
+  std::erase_if(quarantined_, [now](const QuarantinedBatch& batch) {
+    return batch.release_at <= now;
+  });
+  while (!tombstone_expiries_.empty() &&
+         tombstone_expiries_.front().first <= now) {
+    tombstones_.erase(tombstone_expiries_.front().second);
+    tombstone_expiries_.pop_front();
   }
+}
 
-  bool has_capacity() const {
-    return requests_.size() + closed_requests_.size() < kMaxReceiveRecords;
+void EmbeddingReceivePool::record_tombstone(const std::string& attach_id) {
+  if (tombstones_.contains(attach_id)) {
+    return;
   }
-
-  // Visits only expired fences and receives whose last shard was returned.
-  void reap() {
-    // A backwards clock adjustment must not reopen an expired Prepare.
-    latest_unix_ms_ = std::max(latest_unix_ms_, unix_ms_now());
-    while (!closed_expiries_.empty() &&
-           closed_expiries_.top().first <= latest_unix_ms_) {
-      // Each closed request has exactly one heap entry.
-      const size_t erased =
-          closed_requests_.erase(closed_expiries_.top().second);
-      CHECK_EQ(erased, 1u);
-      closed_expiries_.pop();
-    }
-    for (const auto& request_uid : reap_candidates_) {
-      const auto entry = requests_.find(request_uid);
-      CHECK(entry != requests_.end());
-      const auto& request = entry->second;
-      CHECK(request.finished && request.live_allocations == 0);
-      CHECK(writes_drained(request));
-      if (latest_unix_ms_ < request.late_prepare_fence_unix_ms) {
-        record_closed_request(entry->first, request.late_prepare_fence_unix_ms);
-      }
-      remove_attach_ref(entry->first, request);
-      requests_.erase(entry);
-    }
-    reap_candidates_.clear();
-    live_requests_.store(requests_.size(), std::memory_order_release);
+  if (tombstones_.size() >= kMaxReceiveRecords) {
+    tombstones_.erase(tombstone_expiries_.front().second);
+    tombstone_expiries_.pop_front();
   }
+  tombstones_.insert(attach_id);
+  tombstone_expiries_.emplace_back(
+      std::chrono::steady_clock::now() + kLatePrepareTombstoneTtl, attach_id);
+}
 
-  bool writes_drained(const Request& request) const {
-    return std::none_of(
-        request.items.begin(), request.items.end(), [](const auto& item) {
-          return item.write_state == EmbeddingTargetWriteState::PENDING;
-        });
+void EmbeddingReceivePool::record_seen_attach(const std::string& attach_id) {
+  if (!seen_attaches_.insert(attach_id).second) {
+    return;
   }
-
-  // Both inputs run under mutex_. A receive becomes reapable once Finish has
-  // arrived and every shard has returned.
-  void note_drained_if_complete(const std::string& request_uid,
-                                Request& request) {
-    if (request.finished && request.live_allocations == 0 &&
-        !request.reap_queued) {
-      request.reap_queued = true;
-      reap_candidates_.emplace_back(request_uid);
-    }
+  if (seen_attach_ring_.size() >= kMaxReceiveRecords) {
+    seen_attaches_.erase(seen_attach_ring_.front());
+    seen_attach_ring_.pop_front();
   }
+  seen_attach_ring_.emplace_back(attach_id);
+}
 
-  // Releases one shard no consumer will read. Writes must have ended first so
-  // no transport targets a reused range.
-  void release_unconsumed_item(const std::string& request_uid,
-                               const Request& request,
-                               ReceiveItem& item) {
-    if (item.acquired || item.released ||
-        item.write_state == EmbeddingTargetWriteState::PENDING) {
-      return;
-    }
-    if (!request.finished && !item.abandoned) {
-      return;
-    }
-    item.released = true;
-    item.slot.reset();
-    return_shard(request_uid);
-    item.allocation.reset();
+void EmbeddingReceivePool::enqueue_quarantine_or_drop(
+    const std::string& attach_id,
+    TimePoint quarantine_until,
+    std::vector<AllocationPtr> allocations,
+    std::vector<AllocationPtr>& immediate_allocations) {
+  if (allocations.empty()) {
+    return;
   }
-
-  void release_unconsumed(const std::string& request_uid, Request& request) {
-    for (auto& item : request.items) {
-      release_unconsumed_item(request_uid, request, item);
-    }
+  if (quarantine_until <= std::chrono::steady_clock::now()) {
+    immediate_allocations.insert(immediate_allocations.end(),
+                                 std::make_move_iterator(allocations.begin()),
+                                 std::make_move_iterator(allocations.end()));
+    return;
   }
+  quarantined_.emplace_back(
+      QuarantinedBatch{attach_id, quarantine_until, std::move(allocations)});
+}
 
-  // Called with mutex_ held when one shard range returns to the pool.
-  void return_shard(const std::string& request_uid) {
-    const auto found = requests_.find(request_uid);
-    if (found == requests_.end()) {
-      // Shutdown drops the records; late releases still return their ranges.
-      CHECK(stopping_) << "Embedding receive shard has no owner: request_uid="
-                       << request_uid;
-      return;
-    }
-    auto& request = found->second;
-    CHECK_GT(request.live_allocations, 0u);
-    --request.live_allocations;
-    note_drained_if_complete(request_uid, request);
+bool EmbeddingReceivePool::try_stop(std::vector<torch::Tensor>& dropped_tensors,
+                                    bool allow_drop_quarantined) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  progress();
+  if (!in_flight_.empty() || recording_releases_ != 0 ||
+      !pending_releases_.empty()) {
+    return false;
   }
-
-  void record_write_result(const std::string& request_uid,
-                           uint32_t mm_item_index,
-                           ReceiveItem& item,
-                           EmbeddingTargetWriteState write_state) {
-    // The first terminal write state wins, including NOT_WRITTEN.
-    if (item.write_state != EmbeddingTargetWriteState::PENDING) {
-      return;
-    }
-    CHECK(write_state != EmbeddingTargetWriteState::PENDING);
-    item.write_state = write_state;
-    if (write_state != EmbeddingTargetWriteState::SUCCEEDED) {
-      LOG(WARNING) << "Embedding target failed: request_uid=" << request_uid
-                   << ", mm_item_index=" << mm_item_index << ", detail="
-                   << (write_state == EmbeddingTargetWriteState::NOT_WRITTEN
-                           ? "write was not submitted"
-                           : "write failed");
-    }
+  if (!allow_drop_quarantined &&
+      (!requests_.empty() || !quarantined_.empty())) {
+    return false;
   }
-
-  void record_unwritten_items(const std::string& request_uid,
-                              Request& request,
-                              std::span<const uint32_t> mm_item_indices) {
-    for (uint32_t mm_item_index : mm_item_indices) {
-      const auto position = request.mm_item_positions.find(mm_item_index);
-      if (position != request.mm_item_positions.end()) {
-        record_write_result(request_uid,
-                            mm_item_index,
-                            request.items[position->second],
-                            EmbeddingTargetWriteState::NOT_WRITTEN);
+  if (!requests_.empty() || !quarantined_.empty()) {
+    LOG(WARNING) << "Stopping embedding receive pool with " << requests_.size()
+                 << " unconsumed receives and " << quarantined_.size()
+                 << " quarantined batches";
+    for (auto& [unused_id, request] : requests_) {
+      for (auto& [unused_index, item] : request.items) {
+        dropped_tensors.emplace_back(std::move(item.slot));
       }
     }
-  }
-
-  struct PendingReleaseBatch {
-    std::vector<std::shared_ptr<RegisteredSlabPool::Allocation>> allocations;
-    std::vector<std::string> owners;
-    std::function<StreamEventQueryStatus()> query;
-  };
-
-  // Called with mutex_ held. Event queries must not block or reenter the pool.
-  void progress() {
-    for (auto batch = pending_releases_.begin();
-         batch != pending_releases_.end();) {
-      const StreamEventQueryStatus status = batch->query();
-      CHECK(status != StreamEventQueryStatus::ERROR)
-          << "Receive consumer event completion is unknown";
-      if (status != StreamEventQueryStatus::COMPLETE) {
-        ++batch;
-        continue;
-      }
-      for (const auto& owner : batch->owners) {
-        return_shard(owner);
-      }
-      batch = pending_releases_.erase(batch);
-    }
-    reap();
-  }
-
-  // Destroys drained requests after dropping the lock.
-  bool try_stop(Requests& stopped) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    progress();
-    const bool drained =
-        pending_releases_.empty() &&
-        std::all_of(
-            requests_.begin(), requests_.end(), [this](const auto& entry) {
-              // A shard a consumer still holds is being read, so the slab must
-              // outlive its release.
-              return entry.second.live_allocations == 0 &&
-                     writes_drained(entry.second);
-            });
-    if (!drained) {
-      return false;
-    }
-    stopping_ = true;
-    stopped.swap(requests_);
+    requests_.clear();
+    quarantined_.clear();
     live_requests_.store(0, std::memory_order_release);
-    attach_index_.clear();
-    closed_requests_.clear();
-    closed_expiries_ = {};
-    reap_candidates_.clear();
-    return true;
   }
+  seen_attaches_.clear();
+  seen_attach_ring_.clear();
+  tombstones_.clear();
+  tombstone_expiries_.clear();
+  stopping_ = true;
+  return true;
+}
 
-  // Guards receive state. Backend registration during init and event queries
-  // run under this lock. Drop tensor aliases after unlocking.
-  std::mutex mutex_;
-  std::once_flag shutdown_once_;
-  std::vector<PendingReleaseBatch> pending_releases_;
-  std::shared_ptr<RegisteredSlabPool> pool_;
-  Requests requests_;
-  // requests_.size(), republished under mutex_ so the release entry points can
-  // skip the lock when no receive is open. Zero is the only value they read.
-  std::atomic<size_t> live_requests_{0};
-  AttachIndex attach_index_;
-  // Receives whose last shard returned, reaped on the next progress().
-  std::vector<std::string> reap_candidates_;
-  std::unordered_set<std::string> closed_requests_;
-  // Min-heap of closed request deadlines.
-  std::priority_queue<ClosedExpiry,
-                      std::vector<ClosedExpiry>,
-                      std::greater<ClosedExpiry>>
-      closed_expiries_;
-  int64_t latest_unix_ms_ = 0;
-  // Fixed by the local model; every prepared row uses this shape and dtype.
-  int64_t columns_ = 0;
-  torch::ScalarType dtype_ = torch::ScalarType::Undefined;
-  // This rank's row block of the receive group, fixed for the pool's lifetime.
-  uint32_t shard_index_ = 0;
-  uint32_t shard_count_ = 0;
-  const Options options_;
-  std::string endpoint_;
-  bool stopping_ = false;
-  bool accepting_ = true;
-};
-
-bool EmbeddingReceivePool::State::init(int64_t columns,
-                                       torch::ScalarType dtype,
-                                       uint32_t shard_count) {
+bool EmbeddingReceivePool::init(int64_t columns,
+                                torch::ScalarType dtype,
+                                uint32_t shard_count) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!accepting_) {
     return false;
@@ -347,9 +190,6 @@ bool EmbeddingReceivePool::State::init(int64_t columns,
     LOG(ERROR) << "Embedding receive pool requires a valid shard count";
     return false;
   }
-  // options_.rank is the process-wide rank the writer addresses; this rank's
-  // slot inside its receive group is that rank folded into the group. Groups
-  // are contiguous runs of shard_count ranks.
   const uint32_t shard_index = options_.rank % shard_count;
   columns_ = columns;
   dtype_ = dtype;
@@ -377,63 +217,50 @@ bool EmbeddingReceivePool::State::init(int64_t columns,
   return true;
 }
 
-EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
-    const std::string& request_uid,
+EmbeddingReceivePreparation EmbeddingReceivePool::prepare(
     const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
+    uint32_t quarantine_ttl_ms,
     std::vector<EmbeddingReceiveItem> items) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!accepting_) {
     return reject_preparation(StatusCode::UNAVAILABLE,
                               "receive pool is stopping");
   }
-  // Reclaim finished receives first so their ranges can serve this Prepare.
   progress();
   CHECK(pool_) << "Embedding receive pool is not initialized";
-  if (request_uid.empty()) {
-    return reject_preparation(StatusCode::INVALID_ARGUMENT,
-                              "missing receive request UID");
-  }
   if (attach_id.empty()) {
     return reject_preparation(StatusCode::INVALID_ARGUMENT,
                               "missing receive attach id");
+  }
+  if (quarantine_ttl_ms == 0) {
+    return reject_preparation(StatusCode::INVALID_ARGUMENT,
+                              "receive quarantine TTL must be positive");
   }
   if (items.empty()) {
     return reject_preparation(StatusCode::INVALID_ARGUMENT,
                               "embedding receive requires at least one item");
   }
-  if (late_prepare_fence_unix_ms <= latest_unix_ms_) {
-    return reject_preparation(StatusCode::DEADLINE_EXCEEDED,
-                              "receive Prepare deadline has expired");
-  }
-  // Finish can arrive before Prepare. Reject late Prepare calls for that UID.
-  if (closed_requests_.contains(request_uid)) {
+  if (tombstones_.contains(attach_id)) {
     return reject_preparation(StatusCode::UNAVAILABLE,
-                              "receive request already finished");
+                              "receive attach id already freed");
   }
-  if (requests_.contains(request_uid)) {
-    return reject_preparation(StatusCode::UNAVAILABLE,
-                              "receive request already prepared");
-  }
-  if (attach_index_.contains(attach_id)) {
+  if (requests_.contains(attach_id) || in_flight_.contains(attach_id) ||
+      seen_attaches_.contains(attach_id)) {
     return reject_preparation(StatusCode::UNAVAILABLE,
                               "receive attach id already prepared");
   }
-  if (!has_capacity()) {
-    return reject_preparation(
-        StatusCode::RESOURCE_EXHAUSTED,
-        "receive records await completion acknowledgement");
+  if (requests_.size() >= kMaxReceiveRecords) {
+    return reject_preparation(StatusCode::RESOURCE_EXHAUSTED,
+                              "receive records capacity exhausted");
   }
   std::vector<int64_t> lengths;
   lengths.reserve(items.size());
   std::vector<EmbeddingShardLayout> layouts;
   layouts.reserve(items.size());
-  Request request;
-  request.attach_id = attach_id;
-  request.mm_item_positions.reserve(items.size());
-  for (size_t index = 0; index < items.size(); ++index) {
-    const auto& item = items[index];
-    if (!request.mm_item_positions.emplace(item.mm_item_index, index).second) {
+  std::unordered_set<uint32_t> seen_indices;
+  seen_indices.reserve(items.size());
+  for (const auto& item : items) {
+    if (!seen_indices.insert(item.mm_item_index).second) {
       return reject_preparation(StatusCode::INVALID_ARGUMENT,
                                 "preparation requires a unique index per item");
     }
@@ -454,8 +281,9 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
         StatusCode::RESOURCE_EXHAUSTED,
         "fixed receive pool has no complete exclusive range plan");
   }
-  request.late_prepare_fence_unix_ms = late_prepare_fence_unix_ms;
-  request.live_allocations = items.size();
+  Request request;
+  request.quarantine_until = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(quarantine_ttl_ms);
   request.items.reserve(items.size());
   std::vector<EmbeddingWriteTarget> targets;
   targets.reserve(items.size());
@@ -469,147 +297,151 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
                              static_cast<uint64_t>(layout.length),
                              endpoint_,
                              static_cast<uint64_t>(layout.source_offset)});
-    ReceiveItem item;
-    item.allocation = allocation;
-    item.slot = allocation->tensor(
+    ReceiveItem receive_item;
+    receive_item.allocation = allocation;
+    receive_item.slot = allocation->tensor(
         {layout.slot_rows, columns_},
         torch::TensorOptions().dtype(dtype_).device(options_.slab.device));
-    item.rows = layout.rows;
-    item.slot_rows = layout.slot_rows;
-    request.items.emplace_back(std::move(item));
+    receive_item.rows = layout.rows;
+    receive_item.slot_rows = layout.slot_rows;
+    request.items.emplace(descriptor.mm_item_index, std::move(receive_item));
   }
-  const bool inserted =
-      requests_.emplace(request_uid, std::move(request)).second;
+  const bool inserted = requests_.emplace(attach_id, std::move(request)).second;
   CHECK(inserted);
+  record_seen_attach(attach_id);
   live_requests_.store(requests_.size(), std::memory_order_release);
-  const bool attach_inserted =
-      attach_index_.emplace(attach_id, request_uid).second;
-  CHECK(attach_inserted);
   return {{}, std::move(targets)};
 }
 
-bool EmbeddingReceivePool::State::finish(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices,
-    std::string* attach_id) {
-  if (attach_id != nullptr) {
-    attach_id->clear();
+void EmbeddingReceivePool::free(const std::string& attach_id, bool immediate) {
+  if (attach_id.empty()) {
+    return;
   }
-  if (request_uid.empty() || late_prepare_fence_unix_ms <= 0) {
-    return false;
-  }
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (stopping_) {
-    return false;
-  }
-  progress();
-  CHECK(pool_) << "Embedding receive pool is not initialized";
-  const auto existing = requests_.find(request_uid);
-  if (existing == requests_.end()) {
-    if (!accepting_) {
-      return false;
+  std::vector<torch::Tensor> dropped_tensors;
+  std::vector<AllocationPtr> immediate_allocations;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) {
+      return;
     }
-    if (closed_requests_.contains(request_uid)) {
-      return true;
+    progress();
+    bool had_quarantined = false;
+    if (immediate) {
+      std::erase_if(quarantined_, [&](QuarantinedBatch& batch) {
+        if (batch.attach_id != attach_id) {
+          return false;
+        }
+        had_quarantined = true;
+        immediate_allocations.insert(
+            immediate_allocations.end(),
+            std::make_move_iterator(batch.allocations.begin()),
+            std::make_move_iterator(batch.allocations.end()));
+        return true;
+      });
     }
-    if (latest_unix_ms_ < late_prepare_fence_unix_ms) {
-      if (!has_capacity()) {
-        return false;
+    const auto found = requests_.find(attach_id);
+    if (found == requests_.end()) {
+      if (!seen_attaches_.contains(attach_id) && !had_quarantined &&
+          !in_flight_.contains(attach_id)) {
+        record_tombstone(attach_id);
       }
-      record_closed_request(request_uid, late_prepare_fence_unix_ms);
+      return;
     }
-    return true;
+    const TimePoint quarantine_until = found->second.quarantine_until;
+    std::vector<AllocationPtr> remaining;
+    dropped_tensors.reserve(found->second.items.size());
+    remaining.reserve(found->second.items.size());
+    for (auto& [unused_index, item] : found->second.items) {
+      dropped_tensors.emplace_back(std::move(item.slot));
+      remaining.emplace_back(std::move(item.allocation));
+    }
+    requests_.erase(found);
+    live_requests_.store(requests_.size(), std::memory_order_release);
+    if (immediate) {
+      immediate_allocations.insert(immediate_allocations.end(),
+                                   std::make_move_iterator(remaining.begin()),
+                                   std::make_move_iterator(remaining.end()));
+    } else {
+      enqueue_quarantine_or_drop(attach_id,
+                                 quarantine_until,
+                                 std::move(remaining),
+                                 immediate_allocations);
+    }
   }
-  auto& request = existing->second;
-  if (attach_id != nullptr) {
-    *attach_id = request.attach_id;
-  }
-  record_unwritten_items(request_uid, request, not_written_mm_item_indices);
-  request.finished = true;
-  // Items this rank never acquired keep their shard until Finish, then return
-  // as soon as their writes end.
-  release_unconsumed(request_uid, request);
-  note_drained_if_complete(request_uid, request);
-  return writes_drained(request);
 }
 
 std::vector<std::optional<EmbeddingReceivePool::Shard>>
-EmbeddingReceivePool::State::acquire_received_shards(
+EmbeddingReceivePool::acquire_received_shards(
     std::span<const Acquisition> acquisitions) {
   std::vector<std::optional<Shard>> shards;
   shards.reserve(acquisitions.size());
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(!stopping_) << "Receive pool is stopped";
   for (const auto& acquisition : acquisitions) {
-    const auto attach = attach_index_.find(acquisition.attach_id);
-    if (attach == attach_index_.end()) {
+    const auto request = requests_.find(acquisition.attach_id);
+    if (request == requests_.end()) {
       shards.emplace_back(std::nullopt);
       continue;
     }
-    const auto request = requests_.find(attach->second);
-    CHECK(request != requests_.end()) << "Unknown or retired receive: "
-                                      << "request_uid=" << attach->second;
-    const auto position =
-        request->second.mm_item_positions.find(acquisition.mm_item_index);
-    CHECK(position != request->second.mm_item_positions.end())
-        << "Embedding item is not part of the receive: request_uid="
-        << attach->second << ", mm_item_index=" << acquisition.mm_item_index;
-    auto& item = request->second.items[position->second];
-    // The scheduler keeps the receive open until every item it reads is
-    // readable.
-    CHECK(item.write_state == EmbeddingTargetWriteState::SUCCEEDED)
-        << "Embedding is not readable: request_uid=" << attach->second
+    const auto found = request->second.items.find(acquisition.mm_item_index);
+    CHECK(found != request->second.items.end())
+        << "Embedding item is not available in receive pool: attach_id="
+        << acquisition.attach_id
         << ", mm_item_index=" << acquisition.mm_item_index;
-    CHECK(!item.acquired && !item.released)
-        << "Embedding shard acquired twice: request_uid=" << attach->second
-        << ", mm_item_index=" << acquisition.mm_item_index;
-    item.acquired = true;
-    shards.emplace_back(Shard{.request_uid = attach->second,
-                              .attach_id = request->second.attach_id,
+    ReceiveItem& item = found->second;
+    const bool tracked =
+        in_flight_[acquisition.attach_id]
+            .emplace(acquisition.mm_item_index, std::move(item.allocation))
+            .second;
+    CHECK(tracked) << "Embedding shard acquired twice: attach_id="
+                   << acquisition.attach_id
+                   << ", mm_item_index=" << acquisition.mm_item_index;
+    shards.emplace_back(Shard{.attach_id = acquisition.attach_id,
                               .mm_item_index = acquisition.mm_item_index,
-                              .slot = item.slot,
+                              .slot = std::move(item.slot),
                               .rows = item.rows,
                               .slot_rows = item.slot_rows,
                               .shard_count = shard_count_});
+    request->second.items.erase(found);
+    if (request->second.items.empty()) {
+      requests_.erase(request);
+      live_requests_.store(requests_.size(), std::memory_order_release);
+    }
   }
   return shards;
 }
 
-void EmbeddingReceivePool::State::release_received_shards(
+void EmbeddingReceivePool::release_received_shards(
     std::span<std::optional<Shard>> shards) {
   if (shards.empty()) {
     return;
   }
-  std::vector<std::shared_ptr<RegisteredSlabPool::Allocation>> returned;
-  std::vector<std::string> owners;
+  std::vector<AllocationPtr> returned;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     CHECK(!stopping_) << "Receive pool is stopped";
     returned.reserve(shards.size());
-    owners.reserve(shards.size());
     for (auto& shard : shards) {
       if (!shard) {
         continue;
       }
-      const auto found = requests_.find(shard->request_uid);
-      CHECK(found != requests_.end())
-          << "Unknown or retired receive: request_uid=" << shard->request_uid;
-      const auto position =
-          found->second.mm_item_positions.find(shard->mm_item_index);
-      CHECK(position != found->second.mm_item_positions.end());
-      auto& item = found->second.items[position->second];
-      CHECK(item.acquired && !item.released)
-          << "Embedding shard released twice or never acquired: request_uid="
-          << shard->request_uid << ", mm_item_index=" << shard->mm_item_index;
-      item.acquired = false;
-      item.released = true;
-      item.slot.reset();
-      returned.emplace_back(std::move(item.allocation));
-      owners.emplace_back(shard->request_uid);
-      // The caller's copy outlives this call but not the range, so drop it
-      // here instead of leaving a tensor that reads returned memory.
+      const auto found_req = in_flight_.find(shard->attach_id);
+      CHECK(found_req != in_flight_.end())
+          << "Unknown or already-released receive: attach_id="
+          << shard->attach_id;
+      const auto found_item = found_req->second.find(shard->mm_item_index);
+      CHECK(found_item != found_req->second.end())
+          << "Embedding shard released twice or never acquired: attach_id="
+          << shard->attach_id << ", mm_item_index=" << shard->mm_item_index;
+      returned.emplace_back(std::move(found_item->second));
+      found_req->second.erase(found_item);
+      if (found_req->second.empty()) {
+        in_flight_.erase(found_req);
+      }
       shard->slot = torch::Tensor();
+    }
+    if (!returned.empty()) {
+      ++recording_releases_;
     }
   }
   if (returned.empty()) {
@@ -629,194 +461,94 @@ void EmbeddingReceivePool::State::release_received_shards(
     }
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  CHECK_GT(recording_releases_, 0u);
+  --recording_releases_;
   if (stopping_) {
-    // The worker drains every pending release before shutting down its pool,
-    // so no shard with unfinished consumers can reach a stopped receiver.
     LOG(FATAL) << "Embedding receive shard outlived its receiver";
   }
   if (query) {
-    pending_releases_.emplace_back(PendingReleaseBatch{
-        std::move(returned), std::move(owners), std::move(query)});
-    return;
-  }
-  for (size_t index = 0; index < returned.size(); ++index) {
-    return_shard(owners[index]);
-    returned[index].reset();
+    pending_releases_.emplace_back(
+        PendingReleaseBatch{std::move(returned), std::move(query)});
   }
 }
 
-void EmbeddingReceivePool::State::release_unconsumed_shards(
+void EmbeddingReceivePool::release_unconsumed_impl(
     const std::string& attach_id,
     std::optional<uint32_t> before_mm_item_index) {
-  // The decode loop calls this for every non-prefilling sequence on every
-  // step. With no open receive there is nothing to release, and taking mutex_
-  // here would contend with Prepare and report on that same hot path.
+  // Fast-skip lock acquisition on decode steps when no receive is open.
   if (live_requests_.load(std::memory_order_acquire) == 0) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (stopping_) {
-    return;
-  }
-  const auto attach = attach_index_.find(attach_id);
-  if (attach == attach_index_.end()) {
-    return;
-  }
-  const auto found = requests_.find(attach->second);
-  if (found == requests_.end()) {
-    return;
-  }
-  auto& request = found->second;
-  for (const auto& [mm_item_index, position] : request.mm_item_positions) {
-    if (before_mm_item_index.has_value() &&
-        mm_item_index >= *before_mm_item_index) {
-      continue;
+  std::vector<torch::Tensor> dropped_tensors;
+  std::vector<AllocationPtr> immediate_allocations;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) {
+      return;
     }
-    auto& item = request.items[position];
-    if (item.acquired || item.released) {
-      continue;
+    const auto found = requests_.find(attach_id);
+    if (found == requests_.end()) {
+      return;
     }
-    item.abandoned = true;
-  }
-  release_unconsumed(attach->second, request);
-  note_drained_if_complete(attach->second, request);
-}
-
-std::vector<EmbeddingTargetAck> EmbeddingReceivePool::State::report_batch(
-    std::span<const EmbeddingTargetReport> reports) {
-  std::vector<EmbeddingTargetAck> acks;
-  acks.reserve(reports.size());
-  std::lock_guard<std::mutex> lock(mutex_);
-  // A stopping pool acknowledges every report so writers stop waiting.
-  const bool accept_all = stopping_;
-  if (!accept_all) {
-    // Reaping once per batch is equivalent: record_write_result does not reap
-    // and the lock keeps other reporters out.
-    progress();
-    CHECK(pool_) << "Embedding receive pool is not initialized";
-  }
-  for (const auto& report : reports) {
-    const auto& request_uid = report.identity.request_uid;
-    const uint32_t mm_item_index = report.identity.mm_item_index;
-    if (!accept_all && report.rank != options_.rank) {
-      LOG(ERROR) << "Embedding report reached the wrong rank: request_uid="
-                 << request_uid << ", target_rank=" << report.rank
-                 << ", local_rank=" << options_.rank;
-      continue;
-    }
-    std::optional<EmbeddingTargetWriteState> write_state;
-    if (!accept_all) {
-      const auto found = requests_.find(request_uid);
-      if (found == requests_.end()) {
-        acks.push_back({.identity = report.identity, .rank = report.rank});
+    Request& request = found->second;
+    const TimePoint quarantine_until = request.quarantine_until;
+    std::vector<AllocationPtr> unconsumed;
+    dropped_tensors.reserve(request.items.size());
+    unconsumed.reserve(request.items.size());
+    for (auto it = request.items.begin(); it != request.items.end();) {
+      if (before_mm_item_index.has_value() &&
+          it->first >= *before_mm_item_index) {
+        ++it;
         continue;
       }
-      auto& request = found->second;
-      const auto position = request.mm_item_positions.find(mm_item_index);
-      if (position == request.mm_item_positions.end()) {
-        LOG(ERROR) << "Embedding report allocation mismatch: request_uid="
-                   << request_uid << ", mm_item_index=" << mm_item_index;
-        acks.push_back({.identity = report.identity, .rank = report.rank});
-        continue;
-      }
-      auto& item = request.items[position->second];
-      record_write_result(request_uid, mm_item_index, item, report.write_state);
-      // An abandoned shard returns as soon as its write stops targeting it.
-      // Only this item can have changed state, so the batch costs one release
-      // per report instead of a scan of the receive.
-      if (item.write_state != EmbeddingTargetWriteState::PENDING) {
-        release_unconsumed_item(request_uid, request, item);
-        note_drained_if_complete(request_uid, request);
-      }
-      write_state = item.write_state;
+      dropped_tensors.emplace_back(std::move(it->second.slot));
+      unconsumed.emplace_back(std::move(it->second.allocation));
+      it = request.items.erase(it);
     }
-    acks.push_back({.identity = report.identity,
-                    .rank = report.rank,
-                    .write_state = write_state});
+    if (request.items.empty()) {
+      requests_.erase(found);
+      live_requests_.store(requests_.size(), std::memory_order_release);
+    }
+    enqueue_quarantine_or_drop(attach_id,
+                               quarantine_until,
+                               std::move(unconsumed),
+                               immediate_allocations);
   }
-  return acks;
-}
-
-void EmbeddingReceivePool::State::shutdown(std::chrono::milliseconds timeout) {
-  std::call_once(shutdown_once_, [&] {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      accepting_ = false;
-    }
-    // Poll unlocked between attempts so terminal reports and events can drain.
-    Requests stopped;
-    while (!try_stop(stopped)) {
-      CHECK(std::chrono::steady_clock::now() < deadline)
-          << "Embedding receive shutdown timed out with active memory access";
-      std::this_thread::sleep_for(kConsumerQueryInterval);
-    }
-    pool_.reset();
-  });
-}
-
-EmbeddingReceivePool::EmbeddingReceivePool(Options options)
-    : state_(std::make_shared<State>(std::move(options))) {}
-
-EmbeddingReceivePool::~EmbeddingReceivePool() {
-  shutdown(std::chrono::milliseconds::zero());
-}
-
-bool EmbeddingReceivePool::init(int64_t columns,
-                                torch::ScalarType dtype,
-                                uint32_t shard_count) {
-  return state_->init(columns, dtype, shard_count);
-}
-
-EmbeddingReceivePreparation EmbeddingReceivePool::prepare(
-    const std::string& request_uid,
-    const std::string& attach_id,
-    int64_t late_prepare_fence_unix_ms,
-    std::vector<EmbeddingReceiveItem> items) {
-  return state_->prepare(
-      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
-}
-
-bool EmbeddingReceivePool::finish(
-    const std::string& request_uid,
-    int64_t late_prepare_fence_unix_ms,
-    std::span<const uint32_t> not_written_mm_item_indices,
-    std::string* attach_id) {
-  return state_->finish(request_uid,
-                        late_prepare_fence_unix_ms,
-                        not_written_mm_item_indices,
-                        attach_id);
-}
-
-std::vector<std::optional<EmbeddingReceivePool::Shard>>
-EmbeddingReceivePool::acquire_received_shards(
-    std::span<const Acquisition> acquisitions) {
-  return state_->acquire_received_shards(acquisitions);
-}
-
-void EmbeddingReceivePool::release_received_shards(
-    std::span<std::optional<Shard>> shards) {
-  state_->release_received_shards(shards);
 }
 
 void EmbeddingReceivePool::release_unconsumed_shards(
     const std::string& attach_id,
     uint32_t before_mm_item_index) {
-  state_->release_unconsumed_shards(attach_id, before_mm_item_index);
+  release_unconsumed_impl(attach_id, before_mm_item_index);
 }
 
 void EmbeddingReceivePool::release_all_unconsumed_shards(
     const std::string& attach_id) {
-  state_->release_unconsumed_shards(attach_id, std::nullopt);
-}
-
-std::vector<EmbeddingTargetAck> EmbeddingReceivePool::report_batch(
-    std::span<const EmbeddingTargetReport> reports) {
-  return state_->report_batch(reports);
+  release_unconsumed_impl(attach_id, std::nullopt);
 }
 
 void EmbeddingReceivePool::shutdown(std::chrono::milliseconds timeout) {
-  state_->shutdown(timeout);
+  std::call_once(shutdown_once_, [&] {
+    const TimePoint deadline = std::chrono::steady_clock::now() + timeout;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      accepting_ = false;
+    }
+    std::vector<torch::Tensor> dropped_tensors;
+    while (!try_stop(dropped_tensors, /*allow_drop_quarantined=*/false)) {
+      dropped_tensors.clear();
+      if (std::chrono::steady_clock::now() >= deadline) {
+        // Backing storage stays pinned in MooncakeTransferEngineCore until
+        // TransferEngine teardown.
+        CHECK(try_stop(dropped_tensors, /*allow_drop_quarantined=*/true))
+            << "Embedding receive shutdown timed out with active consumer read";
+        break;
+      }
+      std::this_thread::sleep_for(kConsumerQueryInterval);
+    }
+    dropped_tensors.clear();
+    pool_.reset();
+  });
 }
 
 std::vector<torch::Tensor> rebuild_received_embedding_shards(
@@ -868,8 +600,6 @@ std::vector<torch::Tensor> rebuild_received_embedding_shards(
   CHECK_EQ(gathered.size(2), columns);
 
   if (shards.size() == 1) {
-    // A single item owns the whole gathered tensor, so flattening is zero-copy
-    // and contiguous without pinning any neighbour item.
     rebuilt.emplace_back(
         gathered.contiguous()
             .reshape({-1, columns})
@@ -877,9 +607,8 @@ std::vector<torch::Tensor> rebuild_received_embedding_shards(
     return rebuilt;
   }
 
-  // Copy each item's valid rows explicitly instead of relying on reshape() to
-  // copy: when slot_rows == 1, narrow(1, offset, 1).reshape({-1, columns})
-  // returns a non-contiguous view that pins the entire packed gather buffer.
+  // Copy each item's valid rows so `slot_rows == 1` views never pin the packed
+  // gather buffer.
   for (size_t index = 0; index < shards.size(); ++index) {
     const auto& shard = shards[index];
     torch::Tensor out = torch::empty({shard.rows, columns}, gathered.options());

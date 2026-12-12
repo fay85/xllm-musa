@@ -21,11 +21,9 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
-#include <vector>
 
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/kv_cache_transfer/mooncake_transfer_engine.h"
@@ -75,9 +73,6 @@ class MooncakeEmbeddingTransfer final
 
   TransferEngine* const engine_;
   const std::string endpoint_;
-  // Registered storage stays pinned while peers may write into it.
-  std::mutex mutex_;
-  std::vector<torch::Tensor> registered_storage_;
 };
 
 }  // namespace xllm

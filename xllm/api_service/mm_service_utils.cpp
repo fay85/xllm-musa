@@ -138,10 +138,10 @@ Status decode_multimodal_prompt_impl(const Request& request,
       return {StatusCode::INVALID_ARGUMENT,
               "Embedding receive requires a known row count"};
     }
-    decoded.rows = state.mm_token_num();
-    decoded.mm_hash = state.schedule_data().key;
     decoded.endpoint = source.endpoint();
-    decoded.mm_item_index = source.mm_item_index();
+    decoded.item.mm_item_index = source.mm_item_index();
+    decoded.item.mm_hash = state.schedule_data().key;
+    decoded.item.rows = state.mm_token_num();
     sources->emplace_back(std::move(decoded));
     items_by_index.erase(item_spec);
   }

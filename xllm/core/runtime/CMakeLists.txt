@@ -184,6 +184,6 @@ cc_library(
   HDRS embedding_delivery_manager.h
   SRCS embedding_delivery_manager.cpp
   DEPS :embedding_send_pool :embedding_transfer :encoder_result :platform
-       :multimodal :util :config Folly::folly torch brpc glog::glog
+       :multimodal :util :config absl::hash Folly::folly torch brpc glog::glog
        $<$<BOOL:${USE_NPU}>:mooncake_embedding_transfer>
 )

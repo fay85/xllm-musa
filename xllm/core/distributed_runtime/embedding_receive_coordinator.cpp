@@ -25,21 +25,17 @@ limitations under the License.
 #include <algorithm>
 #include <atomic>
 #include <functional>
-#include <iterator>
-#include <mutex>
-#include <unordered_map>
+#include <limits>
 #include <utility>
 #include <vector>
 
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "core/runtime/worker_client.h"
 
 namespace xllm {
 namespace {
-
-using ForwardReportCallback =
-    std::function<void(std::vector<EmbeddingTargetAck>)>;
 
 uint64_t make_all_ranks_mask(uint32_t rank_count) {
   CHECK_GT(rank_count, 0u);
@@ -48,37 +44,23 @@ uint64_t make_all_ranks_mask(uint32_t rank_count) {
   return rank_count == 64 ? ~uint64_t{0} : ((uint64_t{1} << rank_count) - 1);
 }
 
+uint32_t compute_quarantine_ttl_ms(
+    std::chrono::milliseconds receive_timeout,
+    std::chrono::milliseconds write_quarantine_guard) {
+  CHECK_GT(receive_timeout.count(), 0)
+      << "Embedding receive budget must be positive";
+  CHECK_GE(write_quarantine_guard.count(), 0)
+      << "Embedding write quarantine guard must be non-negative";
+  const int64_t total_ms =
+      receive_timeout.count() + write_quarantine_guard.count();
+  return static_cast<uint32_t>(std::min<int64_t>(
+      total_ms, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+}
+
 // Receive timers must run without libevent.
 folly::Timekeeper* embedding_receive_timekeeper() {
   static folly::HeapTimekeeper timekeeper;
   return &timekeeper;
-}
-
-std::shared_ptr<brpc::Channel> open_delivery_control_channel(
-    const std::string& endpoint) {
-  static std::mutex cache_mutex;
-  static std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
-      channel_cache;
-
-  {
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    auto it = channel_cache.find(endpoint);
-    if (it != channel_cache.end()) {
-      return it->second;
-    }
-  }
-
-  auto channel = std::make_shared<brpc::Channel>();
-  brpc::ChannelOptions options;
-  options.timeout_ms = kEmbeddingRpcTimeoutMs;
-  options.connect_timeout_ms = kEmbeddingRpcTimeoutMs;
-  options.max_retry = 0;
-  if (channel->Init(endpoint.c_str(), "", &options) != 0) {
-    return nullptr;
-  }
-
-  std::lock_guard<std::mutex> lock(cache_mutex);
-  return channel_cache.try_emplace(endpoint, std::move(channel)).first->second;
 }
 
 class DeliveryClosure final : public google::protobuf::Closure {
@@ -103,12 +85,13 @@ void accept_delivery_async(
     const EmbeddingDeliveryPlan& plan,
     std::function<void(EmbeddingDeliveryAcceptance)> done) {
   std::shared_ptr<brpc::Channel> channel =
-      open_delivery_control_channel(endpoint);
+      open_embedding_control_channel(endpoint);
   if (channel == nullptr) {
     done({EmbeddingAcceptCode::REJECTED, "source endpoint is unavailable"});
     return;
   }
   auto call = std::make_unique<DeliveryClosure>();
+  call->controller_.set_max_retry(0);
   embedding_delivery_plan_to_proto(plan, call->request_.mutable_plan());
   call->channel_ = channel;
   call->done_ = std::move(done);
@@ -116,54 +99,6 @@ void accept_delivery_async(
   DeliveryClosure* pending = call.release();
   stub.AcceptEmbeddingDelivery(
       &pending->controller_, &pending->request_, &pending->response_, pending);
-}
-
-void forward_reports(const std::vector<std::shared_ptr<WorkerClient>>& workers,
-                     std::vector<EmbeddingTargetReport> reports,
-                     ForwardReportCallback done) {
-  std::unordered_map<uint32_t, std::vector<EmbeddingTargetReport>> groups;
-  groups.reserve(reports.size());
-  for (EmbeddingTargetReport& report : reports) {
-    const uint32_t global_rank = report.rank;
-    if (global_rank >= workers.size()) {
-      LOG(ERROR) << "Invalid embedding report global_rank=" << global_rank;
-      continue;
-    }
-    groups[global_rank].emplace_back(std::move(report));
-  }
-  std::vector<std::shared_ptr<WorkerClient>> targets;
-  std::vector<folly::SemiFuture<std::vector<EmbeddingTargetAck>>> futures;
-  targets.reserve(groups.size());
-  futures.reserve(groups.size());
-  for (const auto& [global_rank, rank_reports] : groups) {
-    targets.emplace_back(workers[global_rank]);
-    futures.emplace_back(
-        targets.back()->report_embedding_delivery_async(rank_reports));
-  }
-  // The callback retains the workers through shutdown. It must not capture the
-  // engine or master.
-  folly::collectAll(std::move(futures))
-      .via(&folly::InlineExecutor::instance())
-      .thenValue([targets = std::move(targets), done = std::move(done)](
-                     std::vector<folly::Try<std::vector<EmbeddingTargetAck>>>
-                         results) {
-        size_t total_acks = 0;
-        for (const auto& result : results) {
-          if (result.hasValue()) {
-            total_acks += result->size();
-          }
-        }
-        std::vector<EmbeddingTargetAck> acks;
-        acks.reserve(total_acks);
-        for (auto& result : results) {
-          if (result.hasValue()) {
-            acks.insert(acks.end(),
-                        std::make_move_iterator(result->begin()),
-                        std::make_move_iterator(result->end()));
-          }
-        }
-        done(std::move(acks));
-      });
 }
 
 }  // namespace
@@ -183,18 +118,19 @@ EmbeddingReceiveCoordinator::EmbeddingReceiveCoordinator(
     std::vector<std::shared_ptr<WorkerClient>> workers,
     std::string report_endpoint,
     std::chrono::milliseconds receive_timeout,
-    std::chrono::milliseconds shutdown_timeout)
+    std::chrono::milliseconds shutdown_timeout,
+    std::chrono::milliseconds write_quarantine_guard)
     : dp_size_(dp_size),
       dp_group_size_(dp_group_size),
       all_ranks_mask_(make_all_ranks_mask(dp_group_size)),
       workers_(std::move(workers)),
       receive_timeout_(receive_timeout),
       shutdown_timeout_(shutdown_timeout),
+      quarantine_ttl_ms_(
+          compute_quarantine_ttl_ms(receive_timeout, write_quarantine_guard)),
       callback_link_(std::make_shared<CallbackLink>(this)),
       report_endpoint_(std::move(report_endpoint)) {
   CHECK_GT(dp_size_, 0u);
-  CHECK_GT(receive_timeout_.count(), 0)
-      << "Embedding receive budget must be positive";
   CHECK(!report_endpoint_.empty())
       << "Embedding report endpoint must be set before the coordinator";
   const size_t required_workers =
@@ -246,18 +182,19 @@ void EmbeddingReceiveCoordinator::shutdown() {
   }
   std::promise<void> drained;
   std::future<void> future = drained.get_future();
-  post(callback_link_,
-       [drained = std::move(drained)](
-           EmbeddingReceiveCoordinator& coordinator) mutable {
-         if (coordinator.receives_.empty()) {
-           drained.set_value();
-           return;
-         }
-         coordinator.drained_.emplace(std::move(drained));
-         for (const auto& [request_uid, receive] : coordinator.receives_) {
-           receive.consumer_state->request_release();
-         }
-       });
+  post(
+      callback_link_,
+      [drained = std::move(drained)](
+          EmbeddingReceiveCoordinator& coordinator) mutable {
+        if (coordinator.receives_.empty() && coordinator.inflight_frees_ == 0) {
+          drained.set_value();
+          return;
+        }
+        coordinator.drained_.emplace(std::move(drained));
+        for (const auto& [request_uid, receive] : coordinator.receives_) {
+          receive.consumer_state->request_release();
+        }
+      });
   if (future.wait_for(shutdown_timeout_) != std::future_status::ready) {
     LOG(WARNING) << "Embedding receive coordinator shutdown timed out";
   }
@@ -299,7 +236,7 @@ std::shared_ptr<EmbeddingReceiveState> EmbeddingReceiveCoordinator::start(
              EmbeddingReceiveCoordinator& coordinator) {
            PendingReceive* receive = coordinator.find_receive(request_uid);
            if (receive != nullptr) {
-             coordinator.progress_finish(*receive);
+             coordinator.progress_cleanup(*receive);
            }
          });
   };
@@ -329,8 +266,7 @@ std::shared_ptr<EmbeddingReceiveState> EmbeddingReceiveCoordinator::start(
   return consumer_state;
 }
 
-bool EmbeddingReceiveCoordinator::cancel_receive(std::string uid,
-                                                 int64_t /*deadline_unix_ms*/) {
+bool EmbeddingReceiveCoordinator::cancel_receive(std::string uid) {
   if (uid.empty() || stopping_.load()) {
     return false;
   }
@@ -339,9 +275,6 @@ bool EmbeddingReceiveCoordinator::cancel_receive(std::string uid,
                 PendingReceive* receive = coordinator.find_receive(uid);
                 if (receive == nullptr) {
                   coordinator.record_early_cancel(std::move(uid));
-                  return;
-                }
-                if (receive->finish_started) {
                   return;
                 }
                 coordinator.fail(
@@ -388,23 +321,18 @@ void EmbeddingReceiveCoordinator::start_on_control(
   receive.attach_id = std::move(attach_id);
   receive.first_global_rank = first_global_rank;
   const TimePoint now = std::chrono::steady_clock::now();
-  const int64_t wall_ms = unix_ms_now();
-  const auto lease =
-      std::chrono::ceil<std::chrono::milliseconds>(receive_timeout_);
-  receive.lease_expires_at = now + lease;
-  receive.late_prepare_fence_unix_ms = wall_ms + lease.count();
+  receive.lease_expires_at = now + receive_timeout_;
   receive.items.reserve(request.sources->size());
   receive.item_positions.reserve(request.sources->size());
   for (const EmbeddingReceiveSource& source : *request.sources) {
     const bool unique_index =
         receive.item_positions
-            .emplace(source.mm_item_index, receive.items.size())
+            .emplace(source.item.mm_item_index, receive.items.size())
             .second;
-    CHECK(unique_index) << "Duplicate mm_item_index: " << source.mm_item_index;
+    CHECK(unique_index) << "Duplicate mm_item_index: "
+                        << source.item.mm_item_index;
     receive.items.emplace_back(ItemProgress{
-        .descriptor = {.mm_item_index = source.mm_item_index,
-                       .mm_hash = source.mm_hash,
-                       .rows = source.rows},
+        .descriptor = source.item,
         .source_endpoint = source.endpoint,
         .targets = std::vector<EmbeddingWriteTarget>(dp_group_size_)});
   }
@@ -417,6 +345,14 @@ void EmbeddingReceiveCoordinator::start_on_control(
             pending->delivery_settled) {
           return;
         }
+        const size_t settled_items = std::count_if(
+            pending->items.begin(),
+            pending->items.end(),
+            [](const ItemProgress& item) { return item.settled; });
+        LOG(WARNING) << "Embedding receive timed out: request_uid="
+                     << request_uid << ", attach_id=" << pending->attach_id
+                     << ", settled_items=" << settled_items << "/"
+                     << pending->items.size();
         coordinator.fail(
             *pending,
             {StatusCode::DEADLINE_EXCEEDED, "embedding receive timed out"});
@@ -430,18 +366,11 @@ EmbeddingReceiveCoordinator::find_receive(const std::string& request_uid) {
   return found == receives_.end() ? nullptr : &found->second;
 }
 
-EmbeddingReceiveCoordinator::PendingReceive&
-EmbeddingReceiveCoordinator::require_receive(const std::string& request_uid) {
-  PendingReceive* receive = find_receive(request_uid);
-  CHECK(receive != nullptr)
-      << "Missing embedding receive: request_uid=" << request_uid;
-  return *receive;
-}
-
 void EmbeddingReceiveCoordinator::prepare(PendingReceive& receive) {
   const std::string& request_uid = receive.request_uid;
+  const std::string& attach_id = receive.attach_id;
   const std::weak_ptr<CallbackLink> link = callback_link_;
-  receive.finish_pending_ranks_mask = all_ranks_mask_;
+  receive.allocated_ranks_mask = all_ranks_mask_;
   receive.inflight_prepares = dp_group_size_;
 
   std::vector<EmbeddingReceiveItem> manifest;
@@ -450,15 +379,14 @@ void EmbeddingReceiveCoordinator::prepare(PendingReceive& receive) {
     manifest.emplace_back(item.descriptor);
   }
   for (uint32_t local_rank = 0; local_rank < dp_group_size_; ++local_rank) {
-    std::shared_ptr<WorkerClient> worker =
-        workers_[receive.first_global_rank + local_rank];
-    worker
-        ->prepare_embedding_receive_async(request_uid,
-                                          receive.attach_id,
-                                          receive.late_prepare_fence_unix_ms,
-                                          manifest)
+    workers_[receive.first_global_rank + local_rank]
+        ->prepare_embedding_receive_async(
+            receive.attach_id, quarantine_ttl_ms_, manifest)
         .via(&folly::InlineExecutor::instance())
-        .thenTry([link, request_uid = request_uid, local_rank, worker](
+        .thenTry([link,
+                  request_uid = request_uid,
+                  attach_id = attach_id,
+                  local_rank](
                      folly::Try<EmbeddingReceivePreparation> result) mutable {
           EmbeddingReceivePreparation preparation =
               result.hasValue()
@@ -468,13 +396,17 @@ void EmbeddingReceiveCoordinator::prepare(PendingReceive& receive) {
                          "worker receive response is unavailable"}};
           post(link,
                [request_uid = std::move(request_uid),
+                attach_id = std::move(attach_id),
                 local_rank,
                 preparation = std::move(preparation)](
                    EmbeddingReceiveCoordinator& coordinator) mutable {
+                 PendingReceive* pending =
+                     coordinator.find_receive(request_uid);
+                 if (pending == nullptr || pending->attach_id != attach_id) {
+                   return;
+                 }
                  coordinator.complete_prepare(
-                     coordinator.require_receive(request_uid),
-                     local_rank,
-                     std::move(preparation));
+                     *pending, local_rank, std::move(preparation));
                });
         });
   }
@@ -488,10 +420,10 @@ void EmbeddingReceiveCoordinator::complete_prepare(
   --receive.inflight_prepares;
   const bool prepared = preparation.status.ok();
   if (!prepared && !preparation.may_hold_allocation) {
-    receive.finish_pending_ranks_mask &= ~(uint64_t{1} << local_rank);
+    receive.allocated_ranks_mask &= ~(uint64_t{1} << local_rank);
   }
   if (receive.delivery_settled) {
-    progress_finish(receive);
+    progress_cleanup(receive);
     return;
   }
   if (!prepared) {
@@ -516,16 +448,18 @@ void EmbeddingReceiveCoordinator::complete_prepare(
   }
   if (receive.inflight_prepares == 0 && !receive.consumer_state->can_finish()) {
     submit_accepts(receive);
+    return;
   }
-  progress_finish(receive);
+  progress_cleanup(receive);
 }
 
 void EmbeddingReceiveCoordinator::submit_accepts(PendingReceive& receive) {
   const std::string& request_uid = receive.request_uid;
+  const std::string& attach_id = receive.attach_id;
   const std::weak_ptr<CallbackLink> link = callback_link_;
   for (size_t index = 0; index < receive.items.size(); ++index) {
     if (receive.consumer_state->can_finish()) {
-      progress_finish(receive);
+      progress_cleanup(receive);
       return;
     }
     const auto remaining_budget =
@@ -540,35 +474,48 @@ void EmbeddingReceiveCoordinator::submit_accepts(PendingReceive& receive) {
     const EmbeddingReceiveItem& descriptor = item.descriptor;
     item.may_write = true;
     ++receive.inflight_accepts;
-    const std::string source_endpoint = std::move(item.source_endpoint);
     EmbeddingDeliveryPlan plan{
         .identity = {request_uid, descriptor.mm_item_index, descriptor.mm_hash},
+        .attach_id = attach_id,
         .report_endpoint = report_endpoint_,
         .targets = std::move(item.targets),
         .remaining_budget = remaining_budget};
     accept_delivery_async(
-        source_endpoint,
+        item.source_endpoint,
         plan,
-        [link, request_uid = request_uid, index](
+        [link, request_uid = request_uid, attach_id = attach_id, index](
             EmbeddingDeliveryAcceptance acceptance) mutable {
           post(link,
                [request_uid = std::move(request_uid),
+                attach_id = std::move(attach_id),
                 index,
                 acceptance = std::move(acceptance)](
                    EmbeddingReceiveCoordinator& coordinator) mutable {
-                 PendingReceive& pending =
-                     coordinator.require_receive(request_uid);
-                 CHECK_GT(pending.inflight_accepts, 0u);
-                 --pending.inflight_accepts;
+                 PendingReceive* pending =
+                     coordinator.find_receive(request_uid);
+                 if (pending == nullptr || pending->attach_id != attach_id) {
+                   return;
+                 }
+                 CHECK_GT(pending->inflight_accepts, 0u);
+                 --pending->inflight_accepts;
                  if (acceptance.code == EmbeddingAcceptCode::ACCEPTED) {
-                   coordinator.progress_finish(pending);
+                   coordinator.progress_cleanup(*pending);
                    return;
                  }
                  if (acceptance.code == EmbeddingAcceptCode::REJECTED) {
-                   pending.items[index].may_write = false;
+                   pending->items[index].may_write = false;
+                   coordinator.fail(
+                       *pending,
+                       {StatusCode::UNAVAILABLE, std::move(acceptance.detail)});
+                   return;
+                 }
+                 // Preserve settled state if Report arrived before UNKNOWN.
+                 if (pending->items[index].settled) {
+                   coordinator.progress_cleanup(*pending);
+                   return;
                  }
                  coordinator.fail(
-                     pending,
+                     *pending,
                      {StatusCode::UNAVAILABLE, std::move(acceptance.detail)});
                });
         });
@@ -578,164 +525,131 @@ void EmbeddingReceiveCoordinator::submit_accepts(PendingReceive& receive) {
 void EmbeddingReceiveCoordinator::fail(PendingReceive& receive, Status status) {
   receive.delivery_settled = true;
   receive.consumer_state->publish_failure(std::move(status));
-  progress_finish(receive);
+  progress_cleanup(receive);
 }
 
-void EmbeddingReceiveCoordinator::apply_ack(const EmbeddingTargetAck& ack) {
-  if (!ack.write_state.has_value()) {
-    return;
-  }
-  const std::string& request_uid = ack.identity.request_uid;
-  const uint32_t mm_item_index = ack.identity.mm_item_index;
+void EmbeddingReceiveCoordinator::apply_delivery(
+    const EmbeddingItemDelivery& delivery) {
+  const std::string& request_uid = delivery.identity.request_uid;
+  const uint32_t mm_item_index = delivery.identity.mm_item_index;
   PendingReceive* receive = find_receive(request_uid);
-  if (receive == nullptr) {
-    return;
-  }
-  const uint32_t global_rank = ack.rank;
-  if (receive->delivery_settled || receive->inflight_prepares > 0 ||
-      global_rank < receive->first_global_rank ||
-      global_rank - receive->first_global_rank >= dp_group_size_) {
+  if (receive == nullptr || receive->attach_id != delivery.attach_id ||
+      receive->inflight_prepares != 0) {
     return;
   }
   const auto position = receive->item_positions.find(mm_item_index);
   if (position == receive->item_positions.end()) {
+    LOG(ERROR) << "Embedding delivery allocation mismatch: request_uid="
+               << request_uid << ", mm_item_index=" << mm_item_index;
     return;
   }
-  const uint32_t local_rank = global_rank - receive->first_global_rank;
-  const uint64_t rank_bit = uint64_t{1} << local_rank;
   ItemProgress& item = receive->items[position->second];
-  if (!item.may_write || item.descriptor.mm_hash != ack.identity.mm_hash ||
-      (item.readable_ranks_mask & rank_bit) != 0) {
+  if (item.descriptor.mm_hash != delivery.identity.mm_hash || !item.may_write ||
+      item.settled) {
+    return;
+  }
+  item.settled = true;
+  if (!delivery.ok) {
+    LOG(WARNING) << "Embedding item delivery failed: request_uid="
+                 << request_uid << ", mm_item_index=" << mm_item_index;
+  }
+  if (receive->delivery_settled) {
     return;
   }
   if (std::chrono::steady_clock::now() >= receive->lease_expires_at) {
     fail(*receive,
          {StatusCode::DEADLINE_EXCEEDED, "embedding receive timed out"});
-    return;
-  }
-  if (*ack.write_state != EmbeddingTargetWriteState::SUCCEEDED) {
+  } else if (!delivery.ok) {
     fail(*receive,
-         {StatusCode::UNAVAILABLE, "worker delivery did not succeed"});
-    return;
-  }
-  item.readable_ranks_mask |= rank_bit;
-  if (item.readable_ranks_mask == all_ranks_mask_ &&
-      receive->consumer_state->mark_item_ready(mm_item_index)) {
+         {StatusCode::UNAVAILABLE, "encoder item delivery did not succeed"});
+  } else if (receive->consumer_state->mark_item_ready(mm_item_index)) {
     receive->delivery_settled = true;
-    progress_finish(*receive);
+    progress_cleanup(*receive);
   }
 }
 
-void EmbeddingReceiveCoordinator::progress_finish(PendingReceive& receive) {
-  if (!receive.consumer_state->can_finish() || receive.inflight_prepares != 0 ||
-      receive.inflight_accepts != 0 || receive.inflight_finishes != 0 ||
-      receive.retry_scheduled || erase_if_finished(receive)) {
-    return;
-  }
-  const std::string& request_uid = receive.request_uid;
-  if (!receive.finish_started) {
-    receive.delivery_settled = true;
-    receive.finish_started = true;
-    receive.not_written_mm_item_indices.reserve(receive.items.size());
-    for (const ItemProgress& item : receive.items) {
-      if (!item.may_write) {
-        receive.not_written_mm_item_indices.emplace_back(
-            item.descriptor.mm_item_index);
-      }
+bool EmbeddingReceiveCoordinator::all_writes_settled(
+    const PendingReceive& receive) const {
+  for (const ItemProgress& item : receive.items) {
+    if (item.may_write && !item.settled) {
+      return false;
     }
-    std::vector<ItemProgress>{}.swap(receive.items);
-    decltype(receive.item_positions){}.swap(receive.item_positions);
-  }
-
-  const std::weak_ptr<CallbackLink> link = callback_link_;
-  for (uint32_t local_rank = 0; local_rank < dp_group_size_; ++local_rank) {
-    if ((receive.finish_pending_ranks_mask & (uint64_t{1} << local_rank)) ==
-        0) {
-      continue;
-    }
-    ++receive.inflight_finishes;
-    std::shared_ptr<WorkerClient> worker =
-        workers_[receive.first_global_rank + local_rank];
-    worker
-        ->finish_embedding_receive_async(request_uid,
-                                         receive.late_prepare_fence_unix_ms,
-                                         receive.not_written_mm_item_indices)
-        .via(&folly::InlineExecutor::instance())
-        .thenTry([link, request_uid = request_uid, local_rank, worker](
-                     folly::Try<bool> result) mutable {
-          const bool writes_drained = result.hasValue() && result.value();
-          post(link,
-               [request_uid = std::move(request_uid),
-                local_rank,
-                writes_drained](EmbeddingReceiveCoordinator& coordinator) {
-                 coordinator.complete_finish(
-                     request_uid, local_rank, writes_drained);
-               });
-        });
-  }
-}
-
-void EmbeddingReceiveCoordinator::complete_finish(
-    const std::string& request_uid,
-    uint32_t local_rank,
-    bool writes_drained) {
-  PendingReceive& pending = require_receive(request_uid);
-  CHECK(pending.finish_started);
-  CHECK_GT(pending.inflight_finishes, 0u);
-  if (writes_drained) {
-    pending.finish_pending_ranks_mask &= ~(uint64_t{1} << local_rank);
-  }
-  if (--pending.inflight_finishes != 0 || erase_if_finished(pending)) {
-    return;
-  }
-  const TimePoint due =
-      std::chrono::steady_clock::now() + kEmbeddingRetryInterval;
-  pending.retry_scheduled = true;
-  schedule(due, [request_uid](EmbeddingReceiveCoordinator& coordinator) {
-    PendingReceive& retry = coordinator.require_receive(request_uid);
-    retry.retry_scheduled = false;
-    coordinator.progress_finish(retry);
-  });
-}
-
-bool EmbeddingReceiveCoordinator::erase_if_finished(
-    const PendingReceive& receive) {
-  if (receive.finish_pending_ranks_mask != 0) {
-    return false;
-  }
-  CHECK_EQ(receive.inflight_prepares, 0u);
-  CHECK_EQ(receive.inflight_accepts, 0u);
-  CHECK_EQ(receive.inflight_finishes, 0u);
-  CHECK(!receive.retry_scheduled);
-  const auto entry = receives_.find(receive.request_uid);
-  CHECK(entry != receives_.end());
-  receives_.erase(entry);
-  if (drained_.has_value() && receives_.empty()) {
-    drained_->set_value();
-    drained_.reset();
   }
   return true;
 }
 
-void EmbeddingReceiveCoordinator::report_async(
-    std::vector<EmbeddingTargetReport> reports,
-    EmbeddingReportAckCallback done) {
+void EmbeddingReceiveCoordinator::progress_cleanup(PendingReceive& receive) {
+  if (!receive.consumer_state->can_finish() || receive.inflight_prepares != 0 ||
+      receive.inflight_accepts != 0) {
+    return;
+  }
+  const std::string request_uid = receive.request_uid;
+  const std::string attach_id = receive.attach_id;
+  const uint32_t first_global_rank = receive.first_global_rank;
+  const uint64_t allocated_ranks_mask = receive.allocated_ranks_mask;
+  const bool immediate = all_writes_settled(receive);
+  erase_receive(request_uid);
+  if (allocated_ranks_mask == 0) {
+    notify_drained();
+    return;
+  }
   const std::weak_ptr<CallbackLink> link = callback_link_;
-  forward_reports(workers_,
-                  std::move(reports),
-                  [link, done = std::move(done)](
-                      std::vector<EmbeddingTargetAck> acks) mutable {
-                    done(acks);
-                    if (!acks.empty()) {
-                      post(link,
-                           [observed = std::move(acks)](
-                               EmbeddingReceiveCoordinator& coordinator) {
-                             for (const EmbeddingTargetAck& ack : observed) {
-                               coordinator.apply_ack(ack);
-                             }
-                           });
-                    }
-                  });
+  for (uint32_t local_rank = 0; local_rank < dp_group_size_; ++local_rank) {
+    if ((allocated_ranks_mask & (uint64_t{1} << local_rank)) == 0) {
+      continue;
+    }
+    ++inflight_frees_;
+    const uint32_t global_rank = first_global_rank + local_rank;
+    workers_[global_rank]
+        ->free_embedding_receive_async(attach_id, immediate)
+        .via(&folly::InlineExecutor::instance())
+        .thenTry([link, request_uid, attach_id, global_rank](
+                     folly::Try<bool> result) {
+          if (!result.hasValue() || !result.value()) {
+            LOG(ERROR) << "Embedding receive Free RPC failed: request_uid="
+                       << request_uid << ", attach_id=" << attach_id
+                       << ", rank=" << global_rank;
+          }
+          post(link, [](EmbeddingReceiveCoordinator& coordinator) {
+            CHECK_GT(coordinator.inflight_frees_, 0u);
+            --coordinator.inflight_frees_;
+            coordinator.notify_drained();
+          });
+        });
+  }
+}
+
+void EmbeddingReceiveCoordinator::erase_receive(
+    const std::string& request_uid) {
+  const auto entry = receives_.find(request_uid);
+  CHECK(entry != receives_.end());
+  CHECK_EQ(entry->second.inflight_prepares, 0u);
+  CHECK_EQ(entry->second.inflight_accepts, 0u);
+  receives_.erase(entry);
+}
+
+void EmbeddingReceiveCoordinator::notify_drained() {
+  if (drained_.has_value() && receives_.empty() && inflight_frees_ == 0) {
+    drained_->set_value();
+    drained_.reset();
+  }
+}
+
+bool EmbeddingReceiveCoordinator::report(
+    std::vector<EmbeddingItemDelivery> items) {
+  if (stopping_.load()) {
+    return false;
+  }
+  if (items.empty()) {
+    return true;
+  }
+  return post(
+      callback_link_,
+      [items = std::move(items)](EmbeddingReceiveCoordinator& coordinator) {
+        for (const EmbeddingItemDelivery& item : items) {
+          coordinator.apply_delivery(item);
+        }
+      });
 }
 
 }  // namespace xllm

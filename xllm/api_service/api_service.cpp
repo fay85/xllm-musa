@@ -175,8 +175,7 @@ void APIService::AbortEmbeddingReceive(
   brpc::ClosureGuard guard(done);
   auto* master = dynamic_cast<VLMMaster*>(master_);
   if (!master || request->request_uid().empty() ||
-      !master->cancel_embedding_receive(request->request_uid(),
-                                        request->request_deadline_unix_ms())) {
+      !master->cancel_embedding_receive(request->request_uid())) {
     controller->SetFailed("Embedding cancellation is unavailable");
   }
 }

@@ -541,29 +541,18 @@ WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
 }
 
 EmbeddingReceivePreparation WorkerImpl::prepare_embedding_receive(
-    const std::string& /*request_uid*/,
     const std::string& /*attach_id*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
+    uint32_t /*quarantine_ttl_ms*/,
     std::vector<EmbeddingReceiveItem> /*items*/) {
   return {{StatusCode::UNAVAILABLE, "receive pool is unavailable"},
           {},
           /*may_hold_allocation=*/false};
 }
 
-std::vector<EmbeddingTargetAck> WorkerImpl::report_embedding_delivery(
-    std::span<const EmbeddingTargetReport> /*reports*/) {
-  return {};
-}
+void WorkerImpl::free_embedding_receive(const std::string& /*attach_id*/,
+                                        bool /*immediate*/) {}
 
-bool WorkerImpl::finish_embedding_receive(
-    const std::string& /*request_uid*/,
-    int64_t /*late_prepare_fence_unix_ms*/,
-    std::span<const uint32_t> /*not_written_mm_item_indices*/) {
-  return false;
-}
-
-bool WorkerImpl::cancel_embedding_request(const std::string& /*uid*/,
-                                          int64_t /*deadline_unix_ms*/) {
+bool WorkerImpl::cancel_embedding_request(const std::string& /*uid*/) {
   return false;
 }
 

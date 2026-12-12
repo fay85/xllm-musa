@@ -18,36 +18,36 @@ limitations under the License.
 #include <brpc/closure_guard.h>
 
 #include <utility>
-#include <vector>
 
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 
 namespace xllm {
 
 void EmbeddingControlService::ReportEmbeddingDelivery(
     google::protobuf::RpcController* controller,
     const proto::ReportEmbeddingDeliveryRequest* request,
-    proto::ReportEmbeddingDeliveryResponse* response,
+    proto::ReportEmbeddingDeliveryResponse* /*response*/,
     google::protobuf::Closure* done) {
-  // Reports without a terminal write state stay unacknowledged.
-  const bool is_forwarded = engine_.report_embedding_delivery_async(
-      proto_to_embedding_target_reports(*request),
-      [response, done](const std::vector<EmbeddingTargetAck>& acks) {
-        brpc::ClosureGuard guard(done);
-        embedding_target_acks_to_proto(acks, response);
-      });
-  if (!is_forwarded) {
-    brpc::ClosureGuard guard(done);
+  brpc::ClosureGuard guard(done);
+  if (!engine_.report_embedding_delivery(
+          proto_to_embedding_item_deliveries(*request))) {
     controller->SetFailed("Embedding receiver is unavailable");
   }
 }
 
 void EmbeddingControlService::AcceptEmbeddingDelivery(
-    google::protobuf::RpcController* /*controller*/,
+    google::protobuf::RpcController* controller,
     const proto::AcceptEmbeddingDeliveryRequest* request,
     proto::AcceptEmbeddingDeliveryResponse* response,
     google::protobuf::Closure* done) {
+  if (controller != nullptr && controller->IsCanceled()) {
+    brpc::ClosureGuard guard(done);
+    embedding_delivery_acceptance_to_proto(
+        {EmbeddingAcceptCode::REJECTED, "accept RPC was cancelled"}, response);
+    return;
+  }
   auto plan = proto_to_embedding_delivery_plan(request->plan());
   if (!plan) {
     brpc::ClosureGuard guard(done);

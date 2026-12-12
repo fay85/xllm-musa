@@ -1370,10 +1370,10 @@ TEST_F(TypedImageRequestTest, MetadataOnlyExpansionMatchesPreparedImages) {
               from_grid.state().token_pos().length);
     EXPECT_TRUE(torch::equal(*from_media.get<torch::Tensor>("image_grid_thw"),
                              *from_grid.get<torch::Tensor>("image_grid_thw")));
-    embedding_sources.emplace_back(
-        EmbeddingReceiveSource{.endpoint = "127.0.0.1:23456",
-                               .mm_item_index = static_cast<uint32_t>(index),
-                               .rows = from_grid.state().mm_token_num()});
+    embedding_sources.emplace_back(EmbeddingReceiveSource{
+        .endpoint = "127.0.0.1:23456",
+        .item = {.mm_item_index = static_cast<uint32_t>(index),
+                 .rows = from_grid.state().mm_token_num()}});
   }
   input.metadata = std::move(projected.metadata);
   input.embedding_receive.sources =
@@ -1390,8 +1390,8 @@ TEST_F(TypedImageRequestTest, MetadataOnlyExpansionMatchesPreparedImages) {
   const auto& receive_sources = request->state().embedding_receive.sources;
   ASSERT_TRUE(receive_sources);
   ASSERT_EQ(receive_sources->size(), 2u);
-  EXPECT_EQ(receive_sources->front().mm_item_index, 0u);
-  EXPECT_EQ(receive_sources->back().mm_item_index, 1u);
+  EXPECT_EQ(receive_sources->front().item.mm_item_index, 0u);
+  EXPECT_EQ(receive_sources->back().item.mm_item_index, 1u);
   request.reset();
   EXPECT_EQ(limiter_.get_num_concurrent_requests(), 0);
 }

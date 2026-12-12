@@ -49,8 +49,7 @@ class EncoderWorkerImpl final : public WorkerImpl {
   bool shutdown_embedding_resources() override;
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) override;
-  bool cancel_embedding_request(const std::string& uid,
-                                int64_t deadline_unix_ms) override;
+  bool cancel_embedding_request(const std::string& uid) override;
 
   void prepare_work_before_execute(const ForwardInput& input,
                                    ForwardInput& processed_input) override;

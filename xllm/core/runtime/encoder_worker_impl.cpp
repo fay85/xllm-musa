@@ -122,11 +122,9 @@ EncoderWorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
   return future;
 }
 
-bool EncoderWorkerImpl::cancel_embedding_request(const std::string& uid,
-                                                 int64_t deadline_unix_ms) {
+bool EncoderWorkerImpl::cancel_embedding_request(const std::string& uid) {
   EmbeddingDeliveryManager* delivery = embedding_delivery();
-  return delivery != nullptr &&
-         delivery->cancel_embedding_request(uid, deadline_unix_ms);
+  return delivery != nullptr && delivery->cancel_embedding_request(uid);
 }
 
 void EncoderWorkerImpl::prepare_work_before_execute(

@@ -52,8 +52,7 @@ class WorkerClient {
   virtual void cancel_execution() {}
   // Encoder workers create and release their embedding send resources.
   virtual folly::SemiFuture<bool> cancel_embedding_request_async(
-      const std::string& uid,
-      int64_t deadline_unix_ms);
+      const std::string& uid);
   virtual folly::SemiFuture<bool> init_embedding_resources_async();
   virtual bool shutdown_embedding_resources();
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
@@ -171,18 +170,12 @@ class WorkerClient {
 
   virtual folly::SemiFuture<EmbeddingReceivePreparation>
   prepare_embedding_receive_async(
-      const std::string& request_uid,
       const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
+      uint32_t quarantine_ttl_ms,
       const std::vector<EmbeddingReceiveItem>& items);
-  // Resolves true once the worker has closed acquisition and drained writes.
-  virtual folly::SemiFuture<bool> finish_embedding_receive_async(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      const std::vector<uint32_t>& not_written_mm_item_indices);
-  virtual folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-  report_embedding_delivery_async(
-      const std::vector<EmbeddingTargetReport>& reports);
+  virtual folly::SemiFuture<bool> free_embedding_receive_async(
+      const std::string& attach_id,
+      bool immediate);
 
  private:
   Worker* worker_ = nullptr;  // not owend

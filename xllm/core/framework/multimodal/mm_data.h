@@ -27,7 +27,7 @@ limitations under the License.
 
 #include "core/common/message.h"
 #include "core/common/types.h"
-#include "core/framework/embedding_transfer/embedding_receive_request.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/embedding_span.h"
 #include "core/framework/multimodal/mm_data_item.h"
 #include "core/framework/multimodal/mm_type.h"

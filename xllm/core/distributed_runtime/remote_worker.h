@@ -160,22 +160,16 @@ class RemoteWorker : public WorkerClient {
 
   folly::SemiFuture<EmbeddingReceivePreparation>
   prepare_embedding_receive_async(
-      const std::string& request_uid,
       const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
+      uint32_t quarantine_ttl_ms,
       const std::vector<EmbeddingReceiveItem>& items) override;
-  folly::SemiFuture<bool> finish_embedding_receive_async(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      const std::vector<uint32_t>& not_written_mm_item_indices) override;
-  folly::SemiFuture<std::vector<EmbeddingTargetAck>>
-  report_embedding_delivery_async(
-      const std::vector<EmbeddingTargetReport>& reports) override;
+  folly::SemiFuture<bool> free_embedding_receive_async(
+      const std::string& attach_id,
+      bool immediate) override;
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan) override;
   folly::SemiFuture<bool> cancel_embedding_request_async(
-      const std::string& uid,
-      int64_t deadline_unix_ms) override;
+      const std::string& uid) override;
   folly::SemiFuture<bool> init_embedding_resources_async() override;
   bool shutdown_embedding_resources() override;
 

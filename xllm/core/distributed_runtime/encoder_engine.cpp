@@ -203,13 +203,12 @@ void EncoderEngine::accept_embedding_delivery_async(
       .thenValue(std::move(done));
 }
 
-bool EncoderEngine::cancel_embedding_receive(std::string uid,
-                                             int64_t deadline_unix_ms) {
+bool EncoderEngine::cancel_embedding_receive(std::string uid) {
   if (worker_clients_.empty()) {
     return false;
   }
   worker_clients_.front()
-      ->cancel_embedding_request_async(uid, deadline_unix_ms)
+      ->cancel_embedding_request_async(uid)
       .via(&folly::InlineExecutor::instance())
       .thenTry([uid](folly::Try<bool> result) {
         if (!result.hasValue() || !result.value()) {

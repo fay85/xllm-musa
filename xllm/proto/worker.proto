@@ -453,9 +453,6 @@ service DistributeWorker {
       returns (PrepareEmbeddingReceiveResponse);
   rpc AcceptEmbeddingDelivery(AcceptEmbeddingDeliveryRequest)
       returns (AcceptEmbeddingDeliveryResponse);
-  rpc ReportEmbeddingDelivery(ReportEmbeddingDeliveryRequest)
-      returns (ReportEmbeddingDeliveryResponse);
-  rpc FinishEmbeddingReceive(FinishEmbeddingReceiveRequest)
-      returns (FinishEmbeddingReceiveResponse);
+  rpc FreeEmbeddingReceive(FreeEmbeddingReceiveRequest) returns (Status);
   rpc ShutdownEmbeddingResources(Empty) returns (Status);
 }

@@ -55,9 +55,8 @@ class VLMMaster : public Master {
   void shutdown();
 
   void prepare_embedding_shutdown();
-  bool cancel_embedding_receive(const std::string& uid,
-                                int64_t deadline_unix_ms) {
-    return engine_->cancel_embedding_receive(uid, deadline_unix_ms);
+  bool cancel_embedding_receive(const std::string& uid) {
+    return engine_->cancel_embedding_receive(uid);
   }
 
   // completion

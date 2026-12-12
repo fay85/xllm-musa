@@ -23,7 +23,6 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -94,22 +93,13 @@ class WorkerImpl {
   virtual bool shutdown_embedding_resources() { return false; }
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
-  // Embedding receive control. Implementations without a receive resource keep
-  // the defaults: Prepare reports the pool unavailable, reports are unacked and
-  // Finish/cancel are refused.
   virtual EmbeddingReceivePreparation prepare_embedding_receive(
-      const std::string& request_uid,
       const std::string& attach_id,
-      int64_t late_prepare_fence_unix_ms,
+      uint32_t quarantine_ttl_ms,
       std::vector<EmbeddingReceiveItem> items);
-  virtual std::vector<EmbeddingTargetAck> report_embedding_delivery(
-      std::span<const EmbeddingTargetReport> reports);
-  virtual bool finish_embedding_receive(
-      const std::string& request_uid,
-      int64_t late_prepare_fence_unix_ms,
-      std::span<const uint32_t> not_written_mm_item_indices);
-  virtual bool cancel_embedding_request(const std::string& uid,
-                                        int64_t deadline_unix_ms);
+  virtual void free_embedding_receive(const std::string& attach_id,
+                                      bool immediate);
+  virtual bool cancel_embedding_request(const std::string& uid);
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(ModelContext& context) = 0;

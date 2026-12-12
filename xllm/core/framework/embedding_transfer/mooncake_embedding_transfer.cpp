@@ -29,6 +29,17 @@ limitations under the License.
 #include <vector>
 
 namespace xllm {
+namespace {
+
+bool is_write_expired(const EmbeddingWrite& write,
+                      std::chrono::steady_clock::time_point now) {
+  return (write.cancelled != nullptr &&
+          write.cancelled->load(std::memory_order_relaxed)) ||
+         (write.deadline != std::chrono::steady_clock::time_point{} &&
+          now >= write.deadline);
+}
+
+}  // namespace
 
 namespace mooncake_embedding_internal {
 
@@ -41,7 +52,7 @@ void wait_for_writes(size_t task_count,
   if (!submitted) {
     // A batch the transport never accepted has no queryable completion.
     for (size_t task_index = 0; task_index < task_count; ++task_index) {
-      complete(task_index, EmbeddingTargetWriteState::FAILED);
+      complete(task_index, /*ok=*/false);
     }
     CHECK(free_batch()) << "Mooncake embedding batch release failed";
     return;
@@ -64,10 +75,7 @@ void wait_for_writes(size_t task_count,
         if (pending.empty()) {
           CHECK(free_batch()) << "Mooncake embedding batch release failed";
         }
-        complete(task_index,
-                 *status == State::COMPLETED
-                     ? EmbeddingTargetWriteState::SUCCEEDED
-                     : EmbeddingTargetWriteState::FAILED);
+        complete(task_index, *status == State::COMPLETED);
         continue;
       }
       CHECK(*status == State::WAITING || *status == State::PENDING)
@@ -158,10 +166,8 @@ MooncakeEmbeddingTransfer::register_memory(const torch::Tensor& storage) {
   if (error != 0) {
     return {.error_code = error};
   }
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    registered_storage_.emplace_back(storage);
-  }
+  MooncakeTransferEngineCore::get_instance()
+      .retain_registered_embedding_storage(storage);
   return {.owner =
               std::shared_ptr<const void>(shared_from_this(), storage_address)};
 }
@@ -180,6 +186,10 @@ void MooncakeEmbeddingTransfer::write_batch(
   std::vector<size_t> write_indices;
   write_indices.reserve(writes.size());
   for (size_t index = 0; index < writes.size(); ++index) {
+    if (is_write_expired(writes[index], std::chrono::steady_clock::now())) {
+      complete(index, /*ok=*/false);
+      continue;
+    }
     const auto& target = writes[index].target;
     const mooncake::SegmentHandle handle = engine->openSegment(target.endpoint);
     // MultiTransport expects all target segments to route to valid transports.
@@ -188,7 +198,7 @@ void MooncakeEmbeddingTransfer::write_batch(
             ? nullptr
             : engine->getMetadata()->getSegmentDescByID(handle);
     if (!segment || segment->protocol != "ascend") {
-      complete(index, EmbeddingTargetWriteState::FAILED);
+      complete(index, /*ok=*/false);
       continue;
     }
     // One submission lets the transport group writes to the same target.
@@ -202,6 +212,23 @@ void MooncakeEmbeddingTransfer::write_batch(
     requests.emplace_back(request);
     write_indices.emplace_back(index);
   }
+  // Re-check deadlines after segment lookup before submitting writes.
+  const auto submit_now = std::chrono::steady_clock::now();
+  size_t kept = 0;
+  for (size_t pos = 0; pos < requests.size(); ++pos) {
+    const size_t write_index = write_indices[pos];
+    if (is_write_expired(writes[write_index], submit_now)) {
+      complete(write_index, /*ok=*/false);
+      continue;
+    }
+    if (kept != pos) {
+      requests[kept] = requests[pos];
+      write_indices[kept] = write_index;
+    }
+    ++kept;
+  }
+  requests.resize(kept);
+  write_indices.resize(kept);
   if (requests.empty()) {
     return;
   }
@@ -210,7 +237,7 @@ void MooncakeEmbeddingTransfer::write_batch(
   if (id == static_cast<mooncake::BatchID>(ERR_MEMORY) ||
       id == mooncake::INVALID_BATCH_ID) {
     for (size_t index : write_indices) {
-      complete(index, EmbeddingTargetWriteState::FAILED);
+      complete(index, /*ok=*/false);
     }
     return;
   }
@@ -231,9 +258,7 @@ void MooncakeEmbeddingTransfer::write_batch(
         }
         return status.s;
       },
-      [&](size_t index, EmbeddingTargetWriteState state) {
-        complete(write_indices[index], state);
-      },
+      [&](size_t index, bool ok) { complete(write_indices[index], ok); },
       [&] {
         const auto released = engine->freeBatchID(id);
         if (!released.ok()) {

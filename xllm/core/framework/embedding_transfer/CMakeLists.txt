@@ -15,16 +15,16 @@
 include(cc_library)
 cc_library(
   NAME embedding_transfer
-  HDRS embedding_transfer.h
+  HDRS embedding_transfer.h embedding_transfer_codec.h
   SRCS embedding_transfer.cpp
-  DEPS :common :encoder_result :util torch absl::hash absl::time glog::glog proto::xllm_proto
+  DEPS :common :encoder_result :util torch brpc glog::glog proto::xllm_proto
 )
 
 cc_library(
   NAME embedding_receive_pool
   HDRS embedding_receive_pool.h
   SRCS embedding_receive_pool.cpp
-  DEPS torch :encoder_result :embedding_transfer :platform :util glog::glog Threads::Threads absl::time
+  DEPS torch :encoder_result :embedding_transfer :platform :util glog::glog Threads::Threads
 )
 
 cc_library(

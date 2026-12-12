@@ -23,7 +23,6 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -34,6 +33,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "core/util/scope_guard.h"
 #include "tests/core/framework/embedding_transfer/transfer_test_helpers.h"
 
@@ -71,11 +71,12 @@ MMData encoder_input(uint32_t index) {
 
 EncoderResult publish_embedding(EmbeddingDeliveryManager& manager,
                                 const torch::Tensor& source,
-                                uint32_t index = 0) {
+                                uint32_t index = 0,
+                                std::string request_uid = "encoder-request") {
   MMBatchData inputs;
   inputs.batch({encoder_input(index)});
   auto stage = manager.stage_and_publish(
-      {{"encoder-request", index}}, {source}, inputs, {}, nullptr);
+      {{std::move(request_uid), index}}, {source}, inputs, {}, nullptr);
   EXPECT_EQ(stage.results.size(), 1u);
   return std::move(stage.results.front());
 }
@@ -95,21 +96,8 @@ EmbeddingDeliveryAcceptance accept_embedding(
   return future.get();
 }
 
-proto::EmbeddingTargetReportAck* acknowledge_report(
-    const proto::EmbeddingTargetReport& report,
-    proto::ReportEmbeddingDeliveryResponse& response) {
-  auto* ack = response.add_acknowledged_targets();
-  ack->set_rank(report.rank());
-  *ack->mutable_identity() = report.identity();
-  ack->set_write_state(report.write_state());
-  return ack;
-}
-
 class DeliveryReportServer final : public proto::EmbeddingControlService {
  public:
-  using Handler = std::function<void(const proto::EmbeddingTargetReport&,
-                                     proto::ReportEmbeddingDeliveryResponse&)>;
-
   bool start() {
     return server_.AddService(this, brpc::SERVER_DOESNT_OWN_SERVICE) == 0 &&
            server_.Start("127.0.0.1:0", nullptr) == 0;
@@ -127,29 +115,28 @@ class DeliveryReportServer final : public proto::EmbeddingControlService {
   void ReportEmbeddingDelivery(
       google::protobuf::RpcController* /*controller*/,
       const proto::ReportEmbeddingDeliveryRequest* request,
-      proto::ReportEmbeddingDeliveryResponse* response,
+      proto::ReportEmbeddingDeliveryResponse* /*response*/,
       google::protobuf::Closure* done) override {
+    entered_.store(true);
+    if (gate.valid()) {
+      gate.wait();
+    }
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ++request_count_;
-    }
-    for (const auto& report : request->reports()) {
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        reports_.emplace_back(report);
-      }
-      if (handler) {
-        handler(report, *response);
-      } else {
-        acknowledge_report(report, *response);
+      for (const auto& item : request->items()) {
+        items_.emplace_back(item);
       }
     }
     done->Run();
   }
 
-  std::vector<proto::EmbeddingTargetReport> reports() const {
+  bool entered() const { return entered_.load(); }
+  std::shared_future<void> gate;
+
+  std::vector<proto::EmbeddingItemDelivery> items() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return reports_;
+    return items_;
   }
 
   size_t request_count() const {
@@ -157,23 +144,22 @@ class DeliveryReportServer final : public proto::EmbeddingControlService {
     return request_count_;
   }
 
-  std::optional<proto::EmbeddingTargetReport> report(uint32_t rank) const {
+  std::optional<proto::EmbeddingItemDelivery> item(
+      uint32_t mm_item_index) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& entry : reports_) {
-      if (entry.rank() == rank) {
+    for (const auto& entry : items_) {
+      if (entry.identity().mm_item_index() == mm_item_index) {
         return entry;
       }
     }
     return std::nullopt;
   }
 
-  // Assigned before Start and kept immutable while RPCs are served.
-  Handler handler;
-
  private:
+  std::atomic<bool> entered_{false};
   mutable std::mutex mutex_;
   size_t request_count_ = 0;
-  std::vector<proto::EmbeddingTargetReport> reports_;
+  std::vector<proto::EmbeddingItemDelivery> items_;
   brpc::Server server_;
 };
 
@@ -189,14 +175,24 @@ class CpuWrite final : public EmbeddingTransfer {
     if (gate.valid()) {
       gate.wait();
     }
+    const int64_t fail_rank = fail_rank_.load();
     for (size_t index = 0; index < writes.size(); ++index) {
       const auto& write = writes[index];
+      if (fail_rank >= 0 &&
+          write.target.rank == static_cast<uint32_t>(fail_rank)) {
+        complete(index, /*ok=*/false);
+        continue;
+      }
       std::memcpy(reinterpret_cast<void*>(write.target.address),
                   static_cast<const char*>(write.source->data_ptr()) +
                       write.target.source_offset,
                   write.target.length);
-      complete(index, EmbeddingTargetWriteState::SUCCEEDED);
+      complete(index, /*ok=*/true);
     }
+  }
+
+  void set_fail_rank(uint32_t rank) {
+    fail_rank_.store(static_cast<int64_t>(rank));
   }
 
   std::vector<size_t> batch_sizes() const {
@@ -209,6 +205,7 @@ class CpuWrite final : public EmbeddingTransfer {
   std::shared_future<void> gate;
 
  private:
+  std::atomic<int64_t> fail_rank_{-1};
   mutable std::mutex mutex_;
   std::vector<size_t> batch_sizes_;
 };
@@ -228,6 +225,7 @@ class EmbeddingDeliveryManagerTest : public ::testing::Test {
       uint32_t index = 0,
       std::chrono::milliseconds budget = std::chrono::seconds(10)) {
     EmbeddingDeliveryPlan plan{.identity = {"encoder-request", index},
+                               .attach_id = "attach-" + std::to_string(index),
                                .report_endpoint = reports_.endpoint(),
                                .remaining_budget = budget};
     targets_.reserve(2);
@@ -277,42 +275,30 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
 
   ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
   ASSERT_TRUE(
-      test::await_transfer([&] { return reports_.report(3).has_value(); }));
+      test::await_transfer([&] { return reports_.item(0).has_value(); }));
   EXPECT_EQ(writer_->batches.load(), 1u);
   EXPECT_EQ(reports_.request_count(), 1u);
-  const auto reports = reports_.reports();
-  ASSERT_EQ(reports.size(), delivery.targets.size());
+  const auto items = reports_.items();
+  ASSERT_EQ(items.size(), 1u);
+  EXPECT_TRUE(items.front().ok());
   for (size_t index = 0; index < delivery.targets.size(); ++index) {
     const auto& target = delivery.targets[index];
-    const auto report = reports_.report(target.rank);
-    ASSERT_TRUE(report);
-    EXPECT_EQ(report->write_state(),
-              proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
     EXPECT_TRUE(torch::equal(
         targets_[index],
         source_byte_slice(source, target.source_offset, target.length)));
   }
 
-  // Once an accepted plan is waiting for output, a synchronous stage_async
-  // failure must report NOT_WRITTEN immediately rather than waiting out the
-  // 10s receive lease.
+  // Stage failure after Accept notifies ok=false immediately.
   auto failed_plan = plan(source, /*index=*/1, std::chrono::seconds(10));
-  ASSERT_TRUE(test::await_transfer([&] {
-    return accept_embedding(*manager_, failed_plan).code ==
-           EmbeddingAcceptCode::ACCEPTED;
-  }));
+  ASSERT_EQ(accept_embedding(*manager_, failed_plan).code,
+            EmbeddingAcceptCode::ACCEPTED);
   const auto invalid_source = torch::ones({1, 8}, torch::kInt64);
   EXPECT_EQ(
       publish_embedding(*manager_, invalid_source, /*index=*/1).status.code(),
       StatusCode::INVALID_ARGUMENT);
   ASSERT_TRUE(
-      test::await_transfer([&] { return reports_.reports().size() == 4u; }));
-  for (const auto& entry : reports_.reports()) {
-    if (entry.identity().mm_item_index() == 1) {
-      EXPECT_EQ(entry.write_state(),
-                proto::EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN);
-    }
-  }
+      test::await_transfer([&] { return reports_.item(1).has_value(); }));
+  EXPECT_FALSE(reports_.item(1)->ok());
   ASSERT_TRUE(manager_->shutdown(std::chrono::seconds(3)));
 }
 
@@ -331,15 +317,14 @@ TEST_F(EmbeddingDeliveryManagerTest, LeaseExpiryDoesNotRetireAnActiveWrite) {
       test::await_transfer([&] { return writer_->batches.load() == 1; }));
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   // Lease expiry does not retire an in-flight write while the writer owns it.
-  EXPECT_FALSE(reports_.report(2).has_value());
+  EXPECT_FALSE(reports_.item(0).has_value());
   EXPECT_EQ(publish_embedding(*manager_, source, /*index=*/1).status.code(),
             StatusCode::RESOURCE_EXHAUSTED);
   release_writer.set_value();
   release.dismiss();
   ASSERT_TRUE(
-      test::await_transfer([&] { return reports_.report(2).has_value(); }));
-  EXPECT_EQ(reports_.report(2)->write_state(),
-            proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
+      test::await_transfer([&] { return reports_.item(0).has_value(); }));
+  EXPECT_TRUE(reports_.item(0)->ok());
 }
 
 TEST_F(EmbeddingDeliveryManagerTest, StagedSourceWaitsForPlanBeforeLease) {
@@ -353,10 +338,8 @@ TEST_F(EmbeddingDeliveryManagerTest, StagedSourceWaitsForPlanBeforeLease) {
   ASSERT_EQ(accept_embedding(*manager_, plan(source)).code,
             EmbeddingAcceptCode::ACCEPTED);
   ASSERT_TRUE(
-      test::await_transfer([&] { return reports_.report(2).has_value(); }));
-  const auto report = reports_.report(2);
-  EXPECT_EQ(report->write_state(),
-            proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
+      test::await_transfer([&] { return reports_.item(0).has_value(); }));
+  EXPECT_TRUE(reports_.item(0)->ok());
 }
 
 TEST_F(EmbeddingDeliveryManagerTest, RejectsSlicesOutsideTheStagedSource) {
@@ -376,21 +359,41 @@ TEST_F(EmbeddingDeliveryManagerTest, RejectsSlicesOutsideTheStagedSource) {
 }
 
 TEST_F(EmbeddingDeliveryManagerTest, CancellationBeforeAcceptFencesLateSource) {
-  ASSERT_NO_FATAL_FAILURE(create());
+  ASSERT_NO_FATAL_FAILURE(create(/*max_inflight_deliveries=*/2));
   const auto source = torch::ones({1, 8}, torch::kBFloat16);
   auto delivery = plan(source);
-  const auto future =
-      std::chrono::system_clock::now() + std::chrono::seconds(10);
-  const int64_t expiry = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             future.time_since_epoch())
-                             .count();
-  ASSERT_TRUE(manager_->cancel_embedding_request(delivery.identity.request_uid,
-                                                 expiry));
+  ASSERT_TRUE(
+      manager_->cancel_embedding_request(delivery.identity.request_uid));
   EXPECT_EQ(accept_embedding(*manager_, delivery).code,
             EmbeddingAcceptCode::REJECTED);
   EXPECT_EQ(publish_embedding(*manager_, source).status.code(),
             StatusCode::CANCELLED);
   EXPECT_EQ(writer_->batches.load(), 0u);
+
+  // Shutdown drains failure notifications before returning.
+  ASSERT_TRUE(
+      publish_embedding(*manager_, source, /*index=*/1, "unclaimed-request")
+          .status.ok());
+  EmbeddingDeliveryPlan waiting = plan(source, /*index=*/2);
+  waiting.identity.request_uid = "waiting-request";
+  ASSERT_EQ(accept_embedding(*manager_, waiting).code,
+            EmbeddingAcceptCode::ACCEPTED);
+
+  std::promise<void> release_report;
+  reports_.gate = release_report.get_future().share();
+  ScopeGuard release([&] { release_report.set_value(); });
+  auto shutdown_done = std::async(std::launch::async, [&] {
+    return manager_->shutdown(std::chrono::seconds(3));
+  });
+  ASSERT_TRUE(test::await_transfer([&] { return reports_.entered(); }));
+  EXPECT_EQ(shutdown_done.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  release_report.set_value();
+  release.dismiss();
+  EXPECT_TRUE(shutdown_done.get());
+  ASSERT_TRUE(reports_.item(2).has_value());
+  EXPECT_FALSE(reports_.item(2)->ok());
+  EXPECT_EQ(reports_.item(2)->attach_id(), "attach-2");
 }
 
 TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
@@ -418,9 +421,12 @@ TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
   release.dismiss();
 
   ASSERT_TRUE(
-      test::await_transfer([&] { return reports_.reports().size() == 6; }));
+      test::await_transfer([&] { return reports_.items().size() == 3u; }));
   EXPECT_EQ(writer_->batch_sizes(), (std::vector<size_t>{2, 4}));
   EXPECT_EQ(reports_.request_count(), 2u);
+  for (const auto& entry : reports_.items()) {
+    EXPECT_TRUE(entry.ok());
+  }
   for (size_t index = 0; index < targets_.size(); ++index) {
     const auto& target = plans[index / 2].targets[index % 2];
     EXPECT_TRUE(torch::equal(
@@ -431,56 +437,22 @@ TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
 }
 
 TEST_F(EmbeddingDeliveryManagerTest,
-       ExactTargetAckControlsRetryAndRetainedCapacity) {
-  auto rank_three_calls = std::make_shared<std::atomic<size_t>>(0);
-  std::promise<void> allow_retry_ack;
-  const auto allow_ack = allow_retry_ack.get_future().share();
-  reports_.handler = [rank_three_calls, allow_ack](const auto& report,
-                                                   auto& response) {
-    if (report.rank() == 2) {
-      acknowledge_report(report, response);
-      return;
-    }
-    if (rank_three_calls->fetch_add(1) > 0) {
-      if (allow_ack.wait_for(std::chrono::seconds(3)) ==
-          std::future_status::ready) {
-        acknowledge_report(report, response)->clear_write_state();
-      }
-      return;
-    }
-    auto* wrong_request = acknowledge_report(report, response);
-    wrong_request->mutable_identity()->set_request_uid("another-request");
-    auto* wrong_item = acknowledge_report(report, response)->mutable_identity();
-    wrong_item->set_mm_item_index(wrong_item->mm_item_index() + 1);
-  };
-  ASSERT_NO_FATAL_FAILURE(create());
-  ScopeGuard release_ack([&] { allow_retry_ack.set_value(); });
+       PartialWriteFailureNotifiesFailedAndReleasesCapacityImmediately) {
+  ASSERT_NO_FATAL_FAILURE(create(/*max_inflight_deliveries=*/1));
+  writer_->set_fail_rank(3u);
   const auto source = torch::tensor({2.f, 4.f, 6.f, 8.f});
   ASSERT_TRUE(publish_embedding(*manager_, source, /*index=*/7).mm_item);
   const auto delivery = plan(source, /*index=*/7);
   ASSERT_EQ(accept_embedding(*manager_, delivery).code,
             EmbeddingAcceptCode::ACCEPTED);
-  ASSERT_TRUE(test::await_transfer(
-      [&] { return reports_.report(2) && rank_three_calls->load() >= 2; }));
+  ASSERT_TRUE(
+      test::await_transfer([&] { return reports_.item(7).has_value(); }));
+  EXPECT_FALSE(reports_.item(7)->ok());
   EXPECT_TRUE(torch::equal(targets_[0],
                            source_byte_slice(source,
                                              delivery.targets[0].source_offset,
                                              delivery.targets[0].length)));
-  EXPECT_TRUE(torch::equal(targets_[1],
-                           source_byte_slice(source,
-                                             delivery.targets[1].source_offset,
-                                             delivery.targets[1].length)));
-  EXPECT_EQ(accept_embedding(*manager_, delivery).code,
-            EmbeddingAcceptCode::REJECTED);
-  EXPECT_EQ(publish_embedding(*manager_, source).status.code(),
-            StatusCode::RESOURCE_EXHAUSTED);
-  size_t rank_two_reports = 0;
-  for (const auto& report : reports_.reports()) {
-    rank_two_reports += report.rank() == 2;
-  }
-  EXPECT_EQ(rank_two_reports, 1u);
-  allow_retry_ack.set_value();
-  release_ack.dismiss();
+  // Capacity returns right after writes complete without waiting on ACK retry.
   ASSERT_TRUE(test::await_transfer([&] {
     return publish_embedding(*manager_, source).mm_item.has_value();
   }));
@@ -489,6 +461,7 @@ TEST_F(EmbeddingDeliveryManagerTest,
 TEST(EmbeddingDeliveryPlanValidation, AcceptsOnlyInBoundsShardSlices) {
   constexpr uint64_t kSourceBytes = 32;
   const EmbeddingDeliveryPlan plan{.identity = {"plan-request", 0},
+                                   .attach_id = "plan-attach",
                                    .report_endpoint = "127.0.0.1:1",
                                    .targets = {{2, 0x1000, 8, "endpoint", 8}},
                                    .remaining_budget = std::chrono::seconds(1)};

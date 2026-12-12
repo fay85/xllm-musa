@@ -14,8 +14,10 @@ limitations under the License.
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -23,6 +25,7 @@ limitations under the License.
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -32,9 +35,24 @@ limitations under the License.
 
 namespace xllm {
 
-// Worker-side protocol in embedding_transfer.h. Each receive reserves one shard
-// per item for this rank and hands the shard back once its consumer stops
-// reading. Shutdown drains writes and pending shard releases.
+// Fixed-block row slice for one rank; rows past `count` are padding dropped
+// after AllGather.
+struct EmbeddingShardLayout {
+  int64_t rows = 0;
+  int64_t row_bytes = 0;
+  int64_t slot_rows = 0;
+  int64_t count = 0;
+  int64_t source_offset = 0;
+  int64_t length = 0;
+};
+
+EmbeddingShardLayout embedding_shard_layout(int64_t rows,
+                                            int64_t row_bytes,
+                                            uint32_t shard_index,
+                                            uint32_t shard_count);
+
+// Stateless worker receive pool keyed by `attach_id`, with stream-event release
+// for consumed shards and local monotonic quarantine for unconfirmed writes.
 class EmbeddingReceivePool final {
  public:
   using RecordReleaseEvent =
@@ -42,105 +60,122 @@ class EmbeddingReceivePool final {
   struct Options {
     RegisteredSlabPool::Options slab;
     uint32_t rank = 0;
-    // Required. Registration runs under the receive mutex and must not
-    // reenter the pool.
     std::function<bool(RegisteredSlabPool::Options&, std::string&)> open_memory;
-    // Required. release_received_shards calls this on the caller's current
-    // stream, which must fence every stream that read the shard. The returned
-    // query may be empty only when no device read can still access the buffer.
     RecordReleaseEvent record_release_event;
   };
   struct Acquisition {
-    // Attach id of the scheduled sequence (its internal request id).
     std::string attach_id;
     uint32_t mm_item_index = 0;
   };
-  // One rank's rows of a received embedding. `slot` has `slot_rows` rows; the
-  // rows past this rank's own count are padding that the gather drops.
   struct Shard {
-    std::string request_uid;
-    // Internal request id of the scheduled sequence this receive feeds. The
-    // consumer keys its rebuilt embeddings by it, and Finish only carries the
-    // request UID.
     std::string attach_id;
     uint32_t mm_item_index = 0;
     torch::Tensor slot;
-    // Rows of the whole embedding; this rank's block holds `slot_rows` of them.
     int64_t rows = 0;
     int64_t slot_rows = 0;
     uint32_t shard_count = 1;
   };
+
   explicit EmbeddingReceivePool(Options options);
   ~EmbeddingReceivePool();
-  // Returns false if the memory backend cannot open or after shutdown.
-  // Prepare, finish, report and acquisition require a successful init.
-  // Columns and dtype describe one embedding row of the local model; together
-  // with the shard position they are fixed for the lifetime of the pool.
-  // shard_count is the width of the group this rank receives on; the rank's
-  // slot inside that group is derived from options.rank.
+  EmbeddingReceivePool(const EmbeddingReceivePool&) = delete;
+  EmbeddingReceivePool& operator=(const EmbeddingReceivePool&) = delete;
+
   bool init(int64_t columns, torch::ScalarType dtype, uint32_t shard_count);
-  // `attach_id` is the scheduled sequence's internal request id; acquisition
-  // uses it (plus item index) to find this receive exactly. This rank reserves
-  // one row block of the group it receives on, sized since init.
-  EmbeddingReceivePreparation prepare(const std::string& request_uid,
-                                      const std::string& attach_id,
-                                      int64_t late_prepare_fence_unix_ms,
+  EmbeddingReceivePreparation prepare(const std::string& attach_id,
+                                      uint32_t quarantine_ttl_ms,
                                       std::vector<EmbeddingReceiveItem> items);
-  // Returns true once acquisition is closed and all target writes have ended.
-  // When `attach_id` is non-null and the receive is active, writes its attach
-  // id so the worker can drop rebuilt embeddings without keeping a second map.
-  bool finish(const std::string& request_uid,
-              int64_t late_prepare_fence_unix_ms,
-              std::span<const uint32_t> not_written_mm_item_indices,
-              std::string* attach_id = nullptr);
-  // Returns one entry per acquisition, in the same order. An empty entry means
-  // no prepared receive matches that (attach_id, mm_item_index), which is the
-  // normal case for locally processed media. The scheduler keeps the receive
-  // open until this call returns.
+  // Releases remaining shards immediately when `immediate` is true, otherwise
+  // quarantines them until `quarantine_ttl_ms`; fences unseen `attach_id`s.
+  void free(const std::string& attach_id, bool immediate);
   std::vector<std::optional<Shard>> acquire_received_shards(
       std::span<const Acquisition> acquisitions);
-  // Releases acquired shards once the caller's current stream stops reading
-  // them; empty entries are ignored. Every present shard must come from this
-  // pool and be released exactly once. Entries stay in place but their `slot`
-  // is cleared, so a caller keeps nothing that reads returned memory.
+  // Clears each present shard's `slot` and reclaims ranges after its stream
+  // event completes.
   void release_received_shards(std::span<std::optional<Shard>> shards);
-  // Returns the shards of items below `before_mm_item_index` that were never
-  // acquired, once their writes end. Prefix-cached items are written but never
-  // gathered, so the receiver abandons them without waiting for Finish.
   void release_unconsumed_shards(const std::string& attach_id,
                                  uint32_t before_mm_item_index);
-  // Returns every unacquired shard of the receive once its write ends. A
-  // sequence that finished prefill never reads another multimodal item.
   void release_all_unconsumed_shards(const std::string& attach_id);
   void shutdown(std::chrono::milliseconds timeout);
-  // Returns one ack per delivered report, in input order. A report routed to
-  // another rank is dropped without an ack; a report with no matching receive
-  // item is still acknowledged with no write state.
-  std::vector<EmbeddingTargetAck> report_batch(
-      std::span<const EmbeddingTargetReport> reports);
 
  private:
-  class State;
-  const std::shared_ptr<State> state_;
+  using TimePoint = std::chrono::steady_clock::time_point;
+  using AllocationPtr = std::shared_ptr<RegisteredSlabPool::Allocation>;
+
+  struct ReceiveItem {
+    AllocationPtr allocation;
+    torch::Tensor slot;
+    int64_t rows = 0;
+    int64_t slot_rows = 0;
+  };
+
+  struct Request {
+    TimePoint quarantine_until{};
+    std::unordered_map<uint32_t, ReceiveItem> items;
+  };
+
+  struct PendingReleaseBatch {
+    std::vector<AllocationPtr> allocations;
+    std::function<StreamEventQueryStatus()> query;
+  };
+
+  struct QuarantinedBatch {
+    std::string attach_id;
+    TimePoint release_at{};
+    std::vector<AllocationPtr> allocations;
+  };
+
+  void progress();
+  void record_tombstone(const std::string& attach_id);
+  void record_seen_attach(const std::string& attach_id);
+  void enqueue_quarantine_or_drop(
+      const std::string& attach_id,
+      TimePoint quarantine_until,
+      std::vector<AllocationPtr> allocations,
+      std::vector<AllocationPtr>& immediate_allocations);
+  void release_unconsumed_impl(const std::string& attach_id,
+                               std::optional<uint32_t> before_mm_item_index);
+  bool try_stop(std::vector<torch::Tensor>& dropped_tensors,
+                bool allow_drop_quarantined);
+
+  std::mutex mutex_;
+  std::once_flag shutdown_once_;
+  std::vector<PendingReleaseBatch> pending_releases_;
+  std::vector<QuarantinedBatch> quarantined_;
+  // Bounded FIFO of recent prepared `attach_id`s plus short-lived tombstones
+  // for unseen `Free` arriving ahead of a delayed `Prepare`.
+  std::unordered_set<std::string> seen_attaches_;
+  std::deque<std::string> seen_attach_ring_;
+  std::unordered_set<std::string> tombstones_;
+  std::deque<std::pair<TimePoint, std::string>> tombstone_expiries_;
+  size_t recording_releases_ = 0;
+  std::shared_ptr<RegisteredSlabPool> pool_;
+  std::unordered_map<std::string, Request> requests_;
+  std::unordered_map<std::string, std::unordered_map<uint32_t, AllocationPtr>>
+      in_flight_;
+  // Mirrors `requests_.size()` for lock-free fast skip on decode steps.
+  std::atomic<size_t> live_requests_{0};
+  int64_t columns_ = 0;
+  torch::ScalarType dtype_ = torch::ScalarType::Undefined;
+  uint32_t shard_index_ = 0;
+  uint32_t shard_count_ = 0;
+  const Options options_;
+  std::string endpoint_;
+  bool stopping_ = false;
+  bool accepting_ = true;
 };
 
-// Rebuilds full [rows, columns] embeddings from one rank's acquired shards.
-// For shard_count > 1, packs all shards back to back, runs `allgather` once
-// to get [shard_count, packed_rows, columns], and copies each item's exact
-// valid rows when multiple items are packed so rebuilt tensors stay contiguous
-// and never pin padding or neighbour storage.
+// Rebuilds contiguous [rows, columns] embeddings from one rank's shards via a
+// single packed AllGather when `shard_count > 1`.
 std::vector<torch::Tensor> rebuild_received_embedding_shards(
     std::span<const EmbeddingReceivePool::Shard> shards,
     const std::function<torch::Tensor(const torch::Tensor&)>& allgather);
 
-// Holds rebuilt [rows, hidden] embeddings keyed by attach id and multimodal
-// item index so receive slabs can return right after AllGather while chunked
-// prefill continues across steps.
+// Caches rebuilt embeddings across chunked prefill steps after slabs return.
 class ReceivedEmbeddingCache final {
  public:
-  // Returns uncached acquisitions in first-seen order, deduplicating repeated
-  // (attach_id, mm_item_index) keys within the same batch so every TP rank
-  // acquires and packs the same items once in the same order.
+  // Deduplicates uncached `(attach_id, mm_item_index)` keys in first-seen
+  // order.
   std::vector<EmbeddingReceivePool::Acquisition> collect_missing(
       std::span<const EmbeddingReceivePool::Acquisition> requested) const;
 

@@ -24,8 +24,8 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -43,44 +43,24 @@ XXH3Key hash_key(uint8_t seed) {
 // Every fixture item is a single float32 column, so bytes determine rows.
 constexpr int64_t kColumns = 1;
 constexpr auto kDtype = torch::kFloat32;
+constexpr uint32_t kQuarantineTtlMs = 15'000;
+constexpr uint32_t kShortQuarantineTtlMs = 60;
 
 EmbeddingReceiveItem embedding(int64_t bytes = 16, uint8_t seed = 0) {
   return {.mm_item_index = 0, .mm_hash = hash_key(seed), .rows = bytes / 4};
 }
 
-EmbeddingTargetReport succeeded(const std::string& request_uid,
-                                uint32_t mm_item_index,
-                                uint32_t rank = 0) {
-  return {.identity = {request_uid, mm_item_index},
-          .rank = rank,
-          .write_state = EmbeddingTargetWriteState::SUCCEEDED};
-}
-
-EmbeddingTargetAck apply_report(EmbeddingReceivePool& receiver,
-                                const EmbeddingTargetReport& report) {
-  const std::span<const EmbeddingTargetReport> reports(&report, 1);
-  return receiver.report_batch(reports).front();
-}
-
 class EmbeddingReceivePoolTest : public ::testing::Test {
  protected:
-  // Any future wall-clock instant works: the pool only compares it against
-  // "now" to decide whether a late Prepare is fenced.
-  const int64_t deadline_ =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch() +
-          std::chrono::seconds(15))
-          .count();
-
   void prepare_readable(EmbeddingReceivePool& receiver,
-                        const std::string& uid,
+                        const std::string& attach_id,
                         const std::vector<EmbeddingReceiveItem>& items,
-                        EmbeddingReceivePreparation& prepared) {
-    prepared = receiver.prepare(uid, /*attach_id=*/uid, deadline_, items);
+                        EmbeddingReceivePreparation& prepared,
+                        uint32_t quarantine_ttl_ms = kQuarantineTtlMs) {
+    prepared = receiver.prepare(attach_id, quarantine_ttl_ms, items);
     ASSERT_TRUE(prepared.status.ok());
     ASSERT_EQ(prepared.targets.size(), items.size());
     for (size_t index = 0; index < items.size(); ++index) {
-      const uint32_t mm_item_index = items[index].mm_item_index;
       const auto source = torch::zeros({items[index].rows, kColumns}, kDtype);
       const auto& target = prepared.targets[index];
       // Each rank owns one row block of the source instead of a full copy.
@@ -90,21 +70,34 @@ class EmbeddingReceivePoolTest : public ::testing::Test {
           reinterpret_cast<char*>(target.address),
           static_cast<const char*>(source.data_ptr()) + target.source_offset,
           target.length);
-      const auto ack =
-          apply_report(receiver, succeeded(uid, mm_item_index, target.rank));
-      ASSERT_EQ(ack.write_state, EmbeddingTargetWriteState::SUCCEEDED);
     }
   }
 
   void expect_pool_full(EmbeddingReceivePool& receiver) {
     const auto rejected =
-        receiver.prepare("probe", "probe", deadline_, {embedding(4)});
+        receiver.prepare("probe", kQuarantineTtlMs, {embedding(4)});
     EXPECT_EQ(rejected.status.code(), StatusCode::RESOURCE_EXHAUSTED);
     EXPECT_TRUE(rejected.targets.empty());
     if (rejected.status.ok()) {
-      EXPECT_TRUE(
-          receiver.finish("probe", deadline_, std::array<uint32_t, 1>{0}));
+      receiver.free("probe", /*immediate=*/true);
     }
+  }
+
+  EmbeddingReceivePreparation wait_until_prepare_succeeds(
+      EmbeddingReceivePool& receiver,
+      const std::string& attach_id,
+      const std::vector<EmbeddingReceiveItem>& items) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    EmbeddingReceivePreparation prepared;
+    while (std::chrono::steady_clock::now() < deadline) {
+      prepared = receiver.prepare(attach_id, kQuarantineTtlMs, items);
+      if (prepared.status.ok()) {
+        return prepared;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return prepared;
   }
 };
 
@@ -147,7 +140,7 @@ TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
     ASSERT_EQ(shards.size(), 3u);
     ASSERT_TRUE(shards[0].has_value() && shards[1].has_value() &&
                 shards[2].has_value());
-    EXPECT_EQ(shards[0]->request_uid, second_uid);
+    EXPECT_EQ(shards[0]->attach_id, second_uid);
     EXPECT_EQ(shards[0]->mm_item_index, 0u);
     EXPECT_EQ(reinterpret_cast<uint64_t>(shards[0]->slot.data_ptr()),
               second.targets[0].address);
@@ -159,53 +152,66 @@ TEST_F(EmbeddingReceivePoolTest, AcquiresBatchInRequestAndItemOrder) {
     EXPECT_EQ(shards[2]->slot_rows, 4);
     receiver.release_received_shards(shards);
   }
-  EXPECT_TRUE(receiver.finish(first_uid, deadline_, {}));
-  EXPECT_TRUE(receiver.finish(first_uid, deadline_, {}));
-  EXPECT_TRUE(receiver.finish(second_uid, deadline_, {}));
-  // Finished receives release their ranges, so a new request fits again.
+  receiver.free(first_uid, /*immediate=*/true);
+  receiver.free(first_uid, /*immediate=*/true);
+  receiver.free(second_uid, /*immediate=*/true);
+  // Freed receives release their ranges, so a new request fits again.
   EmbeddingReceivePreparation reused;
   ASSERT_NO_FATAL_FAILURE(
       prepare_readable(receiver, "reused-request", {embedding()}, reused));
   EXPECT_EQ(reused.targets.front().address, first.targets.front().address);
-  EXPECT_TRUE(
-      receiver.finish("reused-request", deadline_, std::array<uint32_t, 1>{0}));
+  receiver.free("reused-request", /*immediate=*/true);
 }
 
 TEST_F(EmbeddingReceivePoolTest,
        ReleasedShardsReuseRangeOnlyAfterConsumerEvent) {
   auto event_status = std::make_shared<std::atomic<StreamEventQueryStatus>>(
       StreamEventQueryStatus::PENDING);
-  auto options = pool_options(16);
-  options.record_release_event = [event_status] {
+  int32_t record_calls = 0;
+  auto options = pool_options(128);
+  options.record_release_event = [event_status, &record_calls] {
+    ++record_calls;
     return [event_status] { return event_status->load(); };
   };
   EmbeddingReceivePool receiver(std::move(options));
   ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   ScopeGuard complete(
       [&] { event_status->store(StreamEventQueryStatus::COMPLETE); });
+
+  std::array<std::optional<EmbeddingReceivePool::Shard>, 2> empty_shards{};
+  receiver.release_received_shards(empty_shards);
+  EXPECT_EQ(record_calls, 0);
+
   constexpr char kRequest[] = "prefill-request";
+  EmbeddingReceiveItem item0 = embedding(16, 1);
+  EmbeddingReceiveItem item1 = embedding(16, 2);
+  item1.mm_item_index = 1;
   EmbeddingReceivePreparation prepared;
   ASSERT_NO_FATAL_FAILURE(
-      prepare_readable(receiver, kRequest, {embedding()}, prepared));
-  const std::array acquisition{EmbeddingReceivePool::Acquisition{kRequest, 0}};
-  auto shards = receiver.acquire_received_shards(acquisition);
-  ASSERT_EQ(shards.size(), 1u);
-  ASSERT_TRUE(shards.front().has_value());
-  EXPECT_EQ(reinterpret_cast<uint64_t>(shards.front()->slot.data_ptr()),
-            prepared.targets.front().address);
-  EXPECT_TRUE(receiver.finish(kRequest, deadline_, {}));
-  // The slot returns only after the release event completes.
+      prepare_readable(receiver, kRequest, {item0, item1}, prepared));
+  const std::array acquisitions{EmbeddingReceivePool::Acquisition{kRequest, 0},
+                                EmbeddingReceivePool::Acquisition{kRequest, 1},
+                                EmbeddingReceivePool::Acquisition{kRequest, 9}};
+  auto shards = receiver.acquire_received_shards(acquisitions);
+  ASSERT_EQ(shards.size(), 3u);
+  ASSERT_TRUE(shards[0].has_value() && shards[1].has_value());
+  EXPECT_FALSE(shards[2].has_value());
+  EXPECT_EQ(reinterpret_cast<uint64_t>(shards[0]->slot.data_ptr()),
+            prepared.targets[0].address);
+  receiver.free(kRequest, /*immediate=*/true);
+  // Batched release records one shared event; all ranges return once complete.
   receiver.release_received_shards(shards);
+  EXPECT_EQ(record_calls, 1);
   shards.clear();
   expect_pool_full(receiver);
   event_status->store(StreamEventQueryStatus::COMPLETE);
   constexpr char kReused[] = "reused-prefill-request";
   EmbeddingReceivePreparation reused;
   ASSERT_NO_FATAL_FAILURE(
-      prepare_readable(receiver, kReused, {embedding()}, reused));
-  EXPECT_EQ(reused.targets.front().address, prepared.targets.front().address);
+      prepare_readable(receiver, kReused, {item0, item1}, reused));
+  EXPECT_EQ(reused.targets[0].address, prepared.targets[0].address);
   expect_pool_full(receiver);
-  EXPECT_TRUE(receiver.finish(kReused, deadline_, {}));
+  receiver.free(kReused, /*immediate=*/true);
   receiver.shutdown(std::chrono::seconds(3));
 }
 
@@ -269,7 +275,7 @@ TEST_F(EmbeddingReceivePoolTest, ShardedPrepareWritesOnlyOwnRows) {
     // Every rank reserves the same block; the real rows stay at the front.
     EXPECT_EQ(shards.front()->slot_rows, 4);
     receiver.release_received_shards(shards);
-    EXPECT_TRUE(receiver.finish("shared-request", deadline_, {}));
+    receiver.free("shared-request", /*immediate=*/true);
     receiver.shutdown(std::chrono::seconds(1));
   }
 }
@@ -288,11 +294,10 @@ TEST_F(EmbeddingReceivePoolTest, AcquisitionWithoutReceiveYieldsNoShard) {
   EmbeddingReceivePreparation prepared;
   ASSERT_NO_FATAL_FAILURE(
       prepare_readable(receiver, "local-media-next", {embedding()}, prepared));
-  EXPECT_TRUE(receiver.finish(
-      "local-media-next", deadline_, std::array<uint32_t, 1>{0}));
+  receiver.free("local-media-next", /*immediate=*/true);
 }
 
-TEST_F(EmbeddingReceivePoolTest, FinishKeepsRangeUntilWriteEnds) {
+TEST_F(EmbeddingReceivePoolTest, FreeQuarantinesUntilTtlExpires) {
   EmbeddingReceivePool receiver(pool_options(16));
   ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
   const std::vector<EmbeddingReceiveItem> tensors = {
@@ -300,66 +305,92 @@ TEST_F(EmbeddingReceivePoolTest, FinishKeepsRangeUntilWriteEnds) {
   const std::string first = "prefill-request-1";
   const std::string next = "prefill-request-2";
 
-  ASSERT_TRUE(receiver.prepare(first, first, deadline_, tensors).status.ok());
-  const bool pending = receiver.finish(first, deadline_, {});
-  EXPECT_FALSE(pending);
-  const auto rejected = receiver.prepare(next, next, deadline_, tensors);
+  const auto prepared = receiver.prepare(first, kShortQuarantineTtlMs, tensors);
+  ASSERT_TRUE(prepared.status.ok());
+  receiver.free(first, /*immediate=*/false);
+  const auto rejected = receiver.prepare(next, kQuarantineTtlMs, tensors);
   EXPECT_EQ(rejected.status.code(), StatusCode::RESOURCE_EXHAUSTED);
   EXPECT_FALSE(rejected.may_hold_allocation);
 
-  const auto ack =
-      apply_report(receiver, succeeded(first, /*mm_item_index=*/0));
-  EXPECT_EQ(ack.write_state, EmbeddingTargetWriteState::SUCCEEDED);
-  EXPECT_TRUE(receiver.finish(first, deadline_, {}));
-  EXPECT_TRUE(receiver.prepare(next, next, deadline_, tensors).status.ok());
-  EXPECT_TRUE(receiver.finish(next, deadline_, std::array<uint32_t, 1>{0}));
+  const auto reused = wait_until_prepare_succeeds(receiver, next, tensors);
+  ASSERT_TRUE(reused.status.ok());
+  EXPECT_EQ(reused.targets.front().address, prepared.targets.front().address);
+
+  // Immediate free returns the range with no quarantine delay.
+  receiver.free(next, /*immediate=*/true);
+  const auto immediate =
+      receiver.prepare("prefill-request-3", kQuarantineTtlMs, tensors);
+  ASSERT_TRUE(immediate.status.ok());
+  EXPECT_EQ(immediate.targets.front().address,
+            prepared.targets.front().address);
+  receiver.free("prefill-request-3", /*immediate=*/true);
 }
 
-TEST_F(EmbeddingReceivePoolTest, AbandonedShardReturnsOnceItsWriteEnds) {
+TEST_F(EmbeddingReceivePoolTest, AbandonedShardQuarantinesUntilTtlExpires) {
   // Ranges align to 64 bytes, so the slab needs room for two aligned blocks
   // and nothing more; the probe below then reports a full pool.
   EmbeddingReceivePool receiver(pool_options(96));
   ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
-  const std::string uid = "prefix-covered";
+  const std::string attach_id = "prefix-covered";
   EmbeddingReceiveItem first = embedding(16, 1);
   first.mm_item_index = 0;
   EmbeddingReceiveItem second = embedding(16, 2);
   second.mm_item_index = 1;
   const std::vector<EmbeddingReceiveItem> items = {first, second};
-  const auto prepared = receiver.prepare(uid, uid, deadline_, items);
+  const auto prepared =
+      receiver.prepare(attach_id, kShortQuarantineTtlMs, items);
   ASSERT_TRUE(prepared.status.ok());
-  // Only the item below the scheduled one is abandoned; the other stays open.
-  receiver.release_unconsumed_shards(uid, /*before_mm_item_index=*/1);
+  // Only the item below the scheduled one is quarantined; the other stays open.
+  receiver.release_unconsumed_shards(attach_id, /*before_mm_item_index=*/1);
   expect_pool_full(receiver);
 
-  const auto abandoned =
-      apply_report(receiver, succeeded(uid, /*mm_item_index=*/0));
-  EXPECT_EQ(abandoned.write_state, EmbeddingTargetWriteState::SUCCEEDED);
-  EmbeddingReceivePreparation reused;
-  ASSERT_NO_FATAL_FAILURE(
-      prepare_readable(receiver, "reused", {embedding(16)}, reused));
-  EXPECT_EQ(reused.targets.front().address, prepared.targets.front().address);
-  // The item above the cutoff still holds its slot until its write ends.
+  // The remaining open item can still be acquired and released immediately.
+  const std::array acquisition{EmbeddingReceivePool::Acquisition{attach_id, 1}};
+  auto shards = receiver.acquire_received_shards(acquisition);
+  ASSERT_EQ(shards.size(), 1u);
+  ASSERT_TRUE(shards.front().has_value());
+  receiver.release_received_shards(shards);
+
+  EmbeddingReceivePreparation reused_second;
+  ASSERT_NO_FATAL_FAILURE(prepare_readable(
+      receiver, "reused-second", {embedding(16)}, reused_second));
+  EXPECT_EQ(reused_second.targets.front().address, prepared.targets[1].address);
+  // Item 0 stays quarantined until its TTL expires.
   expect_pool_full(receiver);
-  EXPECT_EQ(
-      apply_report(receiver, succeeded(uid, /*mm_item_index=*/1)).write_state,
-      EmbeddingTargetWriteState::SUCCEEDED);
-  receiver.release_all_unconsumed_shards(uid);
-  EXPECT_TRUE(receiver.finish(uid, deadline_, {}));
-  EXPECT_TRUE(receiver.finish("reused", deadline_, std::array<uint32_t, 1>{0}));
+
+  const auto reused_first =
+      wait_until_prepare_succeeds(receiver, "reused-first", {embedding(16)});
+  ASSERT_TRUE(reused_first.status.ok());
+  EXPECT_EQ(reused_first.targets.front().address, prepared.targets[0].address);
+  receiver.release_all_unconsumed_shards(attach_id);
+  receiver.free(attach_id, /*immediate=*/true);
+  receiver.free("reused-second", /*immediate=*/true);
+  receiver.free("reused-first", /*immediate=*/true);
+
+  // Immediate Free also reclaims already-quarantined unconsumed shards.
+  const std::string settled = "settled-unconsumed";
+  ASSERT_TRUE(
+      receiver.prepare(settled, kQuarantineTtlMs, {first, second}).status.ok());
+  receiver.release_unconsumed_shards(settled, /*before_mm_item_index=*/1);
+  expect_pool_full(receiver);
+  receiver.free(settled, /*immediate=*/true);
+  ASSERT_TRUE(
+      receiver.prepare("after-settled", kQuarantineTtlMs, items).status.ok());
+  receiver.free("after-settled", /*immediate=*/true);
 }
 
 TEST_F(EmbeddingReceivePoolTest, InvalidManifestHoldsNoAllocation) {
   EmbeddingReceivePool receiver(pool_options(64));
   ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
-  const auto empty =
-      receiver.prepare("empty-manifest", "empty-manifest", deadline_, {});
+  const auto empty = receiver.prepare("empty-manifest", kQuarantineTtlMs, {});
   EXPECT_EQ(empty.status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_FALSE(empty.may_hold_allocation);
-  const auto duplicate = receiver.prepare("duplicate-index",
-                                          "duplicate-index",
-                                          deadline_,
-                                          {embedding(), embedding()});
+  const auto zero_ttl =
+      receiver.prepare("zero-ttl", /*quarantine_ttl_ms=*/0, {embedding()});
+  EXPECT_EQ(zero_ttl.status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_FALSE(zero_ttl.may_hold_allocation);
+  const auto duplicate = receiver.prepare(
+      "duplicate-index", kQuarantineTtlMs, {embedding(), embedding()});
   EXPECT_EQ(duplicate.status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_FALSE(duplicate.may_hold_allocation);
   // An empty shard group has no valid position and is refused when built.
@@ -395,7 +426,7 @@ TEST_F(EmbeddingReceivePoolTest, ShardPositionFoldsTheGlobalRankIntoItsGroup) {
   ASSERT_TRUE(shards.front().has_value());
   EXPECT_EQ(shards.front()->shard_count, 4u);
   receiver.release_received_shards(shards);
-  EXPECT_TRUE(receiver.finish("folded-request", deadline_, {}));
+  receiver.free("folded-request", /*immediate=*/true);
   receiver.shutdown(std::chrono::seconds(1));
 }
 
@@ -430,7 +461,6 @@ TEST_F(EmbeddingReceivePoolTest,
         rank_slots[rank].emplace_back(slot);
         if (rank == 0) {
           rank0_shards.emplace_back(EmbeddingReceivePool::Shard{
-              .request_uid = "req",
               .attach_id = "attach",
               .mm_item_index = static_cast<uint32_t>(item),
               .slot = slot,
@@ -482,24 +512,6 @@ TEST_F(EmbeddingReceivePoolTest,
     EXPECT_NE(rebuilt[0].storage().data(), rebuilt[1].storage().data());
   }
 
-  // [3, 4] slot_rows: multi-item unpack copies only valid rows, dropping
-  // padding storage (10 rows instead of 12; 14 rows instead of 16).
-  {
-    const std::vector<torch::Tensor> sources = {
-        make_source(/*rows=*/10, /*base=*/0.0f),
-        make_source(/*rows=*/14, /*base=*/200.0f)};
-    torch::Tensor gathered;
-    const auto rebuilt = run_tp4_rebuild(sources, &gathered);
-    ASSERT_EQ(rebuilt.size(), 2u);
-    for (size_t index = 0; index < sources.size(); ++index) {
-      EXPECT_TRUE(rebuilt[index].is_contiguous());
-      EXPECT_TRUE(torch::equal(rebuilt[index], sources[index]));
-      EXPECT_EQ(rebuilt[index].storage().nbytes(),
-                static_cast<size_t>(sources[index].nbytes()));
-      EXPECT_NE(rebuilt[index].storage().data(), gathered.storage().data());
-    }
-  }
-
   // [3] single-item fast path stays zero-copy and contiguous.
   {
     const std::vector<torch::Tensor> sources = {
@@ -514,22 +526,17 @@ TEST_F(EmbeddingReceivePoolTest,
 }
 
 TEST_F(EmbeddingReceivePoolTest,
-       CacheDeduplicatesSameBatchKeysInOrderAndFinishReturnsAttachId) {
+       CacheDeduplicatesSameBatchKeysInOrderAndFreeFencesLatePrepare) {
   EmbeddingReceivePool receiver(pool_options(256));
   ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
-  const std::string request_uid = "epd-uid-n2";
   const std::string attach_id = "req-n2";
   EmbeddingReceiveItem first = embedding(16, 1);
   first.mm_item_index = 0;
   EmbeddingReceiveItem second = embedding(16, 2);
   second.mm_item_index = 1;
   const auto prepared =
-      receiver.prepare(request_uid, attach_id, deadline_, {first, second});
+      receiver.prepare(attach_id, kQuarantineTtlMs, {first, second});
   ASSERT_TRUE(prepared.status.ok());
-  ASSERT_EQ(apply_report(receiver, succeeded(request_uid, 0)).write_state,
-            EmbeddingTargetWriteState::SUCCEEDED);
-  ASSERT_EQ(apply_report(receiver, succeeded(request_uid, 1)).write_state,
-            EmbeddingTargetWriteState::SUCCEEDED);
 
   // Two expanded sequences (n=2) share the same attach_id and mm_item_index in
   // one batch. Deduplication preserves first-seen order so all TP ranks pack
@@ -555,82 +562,23 @@ TEST_F(EmbeddingReceivePoolTest,
   receiver.release_received_shards(raw_shards);
   EXPECT_TRUE(cache.collect_missing(requested).empty());
 
-  // Finish retrieves the pool's authoritative attach_id so the worker drops
-  // cached tensors without keeping a separate request_uid -> attach_id map.
-  std::string finished_attach_id;
-  EXPECT_TRUE(receiver.finish(request_uid, deadline_, {}, &finished_attach_id));
-  EXPECT_EQ(finished_attach_id, attach_id);
-  cache.erase_request(finished_attach_id);
+  receiver.free(attach_id, /*immediate=*/true);
+  cache.erase_request(attach_id);
   EXPECT_FALSE(cache.find(attach_id, 0).has_value());
   EXPECT_FALSE(cache.find(attach_id, 1).has_value());
 
-  // Compensating Finish arriving before a timed-out Prepare leaves no attach
-  // id and fences the late Prepare.
-  std::string unseen_attach_id = "stale";
-  EXPECT_TRUE(
-      receiver.finish("timed-out-uid", deadline_, {}, &unseen_attach_id));
-  EXPECT_TRUE(unseen_attach_id.empty());
+  // Unseen Free fences a delayed Prepare; FIFO eviction bounds tombstones.
+  receiver.free("timed-out-attach", /*immediate=*/true);
   const auto late =
-      receiver.prepare("timed-out-uid", "late-attach", deadline_, {first});
+      receiver.prepare("timed-out-attach", kQuarantineTtlMs, {first});
   EXPECT_EQ(late.status.code(), StatusCode::UNAVAILABLE);
-}
-
-TEST_F(EmbeddingReceivePoolTest,
-       ReleaseBatchesEventQueriesAndSkipsEmptyRelease) {
-  int32_t record_calls = 0;
-  int32_t query_calls = 0;
-  StreamEventQueryStatus event_status = StreamEventQueryStatus::PENDING;
-  EmbeddingReceivePool::Options options = pool_options(256);
-  options.record_release_event = [&]() {
-    ++record_calls;
-    return [&]() {
-      ++query_calls;
-      return event_status;
-    };
-  };
-  EmbeddingReceivePool receiver(std::move(options));
-  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
-
-  // Releasing an all-empty span must neither record nor query a stream event.
-  std::array<std::optional<EmbeddingReceivePool::Shard>, 2> empty_shards{
-      std::nullopt, std::nullopt};
-  receiver.release_received_shards(empty_shards);
-  EXPECT_EQ(record_calls, 0);
-  EXPECT_EQ(query_calls, 0);
-
-  EmbeddingReceiveItem item0 = embedding(16, 1);
-  item0.mm_item_index = 0;
-  EmbeddingReceiveItem item1 = embedding(16, 2);
-  item1.mm_item_index = 1;
-  EmbeddingReceiveItem item2 = embedding(16, 3);
-  item2.mm_item_index = 2;
-  EmbeddingReceivePreparation prepared;
-  ASSERT_NO_FATAL_FAILURE(prepare_readable(
-      receiver, "batched-release", {item0, item1, item2}, prepared));
-
-  const std::array acquisitions{
-      EmbeddingReceivePool::Acquisition{"batched-release", 0},
-      EmbeddingReceivePool::Acquisition{"batched-release", 1},
-      EmbeddingReceivePool::Acquisition{"batched-release", 2}};
-  auto shards = receiver.acquire_received_shards(acquisitions);
-  ASSERT_EQ(shards.size(), 3u);
-  receiver.release_received_shards(shards);
-  // One record + one immediate poll on release.
-  EXPECT_EQ(record_calls, 1);
-  EXPECT_EQ(query_calls, 1);
-
-  // Triggering progress() queries the shared batch event once, not 3 times.
-  EXPECT_TRUE(receiver.finish("batched-release", deadline_, {}));
-  EXPECT_EQ(query_calls, 2);
-
-  // Completing the single event returns all 3 shards together.
-  event_status = StreamEventQueryStatus::COMPLETE;
-  EmbeddingReceivePreparation reused;
-  ASSERT_NO_FATAL_FAILURE(
-      prepare_readable(receiver, "after-batch", {embedding(16, 4)}, reused));
-  EXPECT_EQ(query_calls, 3);
-  EXPECT_TRUE(
-      receiver.finish("after-batch", deadline_, std::array<uint32_t, 1>{0}));
+  EXPECT_FALSE(late.may_hold_allocation);
+  for (size_t i = 0; i < 4100; ++i) {
+    receiver.free("uncertain-" + std::to_string(i), /*immediate=*/true);
+  }
+  ASSERT_TRUE(
+      receiver.prepare("fresh-attach", kQuarantineTtlMs, {first}).status.ok());
+  receiver.free("fresh-attach", /*immediate=*/true);
 }
 
 }  // namespace

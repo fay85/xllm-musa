@@ -29,6 +29,7 @@ limitations under the License.
 #include <unordered_map>
 #include <utility>
 
+#include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "core/runtime/options.h"
 #include "core/util/scope_guard.h"
 
@@ -43,68 +44,49 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-using ReportCallback = std::function<void(std::vector<EmbeddingTargetReport>,
-                                          std::vector<EmbeddingTargetAck>)>;
-// Must outlive one receive lease: an encoder can finish staging before the
-// receiver sends Accept, and the output has to survive that gap. Twice the
-// default lease leaves room for a late Accept and network jitter.
+// Outlives one receive lease so staged outputs survive delayed Accept RPCs.
 constexpr std::chrono::seconds kUnclaimedOutputTtl{120};
 
 class ReportCall final : public google::protobuf::Closure {
  public:
   void Run() override {
     std::unique_ptr<ReportCall> self(this);
-    done_(std::move(sent_reports_),
-          controller_.Failed() ? std::vector<EmbeddingTargetAck>{}
-                               : proto_to_embedding_target_acks(response_));
-  }
-
-  std::shared_ptr<brpc::Channel> channel_;
-  brpc::Controller controller_;
-  proto::ReportEmbeddingDeliveryRequest request_;
-  proto::ReportEmbeddingDeliveryResponse response_;
-  std::vector<EmbeddingTargetReport> sent_reports_;
-  ReportCallback done_;
-};
-
-std::shared_ptr<brpc::Channel> get_report_channel(const std::string& endpoint) {
-  static std::mutex cache_mutex;
-  static std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
-      channel_cache;
-
-  {
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    auto it = channel_cache.find(endpoint);
-    if (it != channel_cache.end()) {
-      return it->second;
+    if (controller_.Failed()) {
+      LOG(WARNING) << "Embedding item delivery notification failed: endpoint="
+                   << endpoint_ << ", items=" << request_.items_size()
+                   << ", error=" << controller_.ErrorText();
+    }
+    if (done_) {
+      done_();
     }
   }
 
-  auto channel = std::make_shared<brpc::Channel>();
-  brpc::ChannelOptions channel_options;
-  channel_options.timeout_ms = kEmbeddingRpcTimeoutMs;
-  channel_options.connect_timeout_ms = kEmbeddingRpcTimeoutMs;
-  channel_options.max_retry = 0;
-  if (channel->Init(endpoint.c_str(), "", &channel_options) != 0) {
-    return nullptr;
-  }
+  std::shared_ptr<brpc::Channel> channel_;
+  std::string endpoint_;
+  brpc::Controller controller_;
+  proto::ReportEmbeddingDeliveryRequest request_;
+  proto::ReportEmbeddingDeliveryResponse response_;
+  std::function<void()> done_;
+};
 
-  std::lock_guard<std::mutex> lock(cache_mutex);
-  return channel_cache.try_emplace(endpoint, std::move(channel)).first->second;
-}
-
-void report_embedding_delivery(const std::string& endpoint,
-                               std::vector<EmbeddingTargetReport> reports,
-                               ReportCallback done) {
-  std::shared_ptr<brpc::Channel> channel = get_report_channel(endpoint);
+void notify_embedding_delivery(const std::string& endpoint,
+                               const std::vector<EmbeddingItemDelivery>& items,
+                               std::function<void()> done) {
+  std::shared_ptr<brpc::Channel> channel =
+      open_embedding_control_channel(endpoint);
   if (channel == nullptr) {
-    done(std::move(reports), {});
+    LOG(WARNING) << "Embedding item delivery channel unavailable: endpoint="
+                 << endpoint << ", items=" << items.size();
+    if (done) {
+      done();
+    }
     return;
   }
   auto call = std::make_unique<ReportCall>();
+  call->controller_.set_max_retry(3);
   call->channel_ = channel;
-  embedding_target_reports_to_proto(reports, &call->request_);
-  call->sent_reports_ = std::move(reports);
+  call->endpoint_ = endpoint;
+  embedding_item_deliveries_to_proto(items, &call->request_);
   call->done_ = std::move(done);
   proto::EmbeddingControlService_Stub stub(channel.get());
   ReportCall* pending = call.release();
@@ -112,7 +94,6 @@ void report_embedding_delivery(const std::string& endpoint,
       &pending->controller_, &pending->request_, &pending->response_, pending);
 }
 
-// A heap and one thread serve report retries and expiries without libevent.
 folly::Timekeeper* embedding_delivery_timekeeper() {
   static folly::HeapTimekeeper timekeeper;
   return &timekeeper;
@@ -222,7 +203,7 @@ bool EmbeddingDeliveryManager::post(const std::weak_ptr<CallbackLink>& link,
     if (manager != nullptr) {
       manager->control_.schedule([manager, event = std::move(event)]() mutable {
         event(*manager);
-        manager->flush_reports();
+        manager->flush_notifications();
       });
       return true;
     }
@@ -294,9 +275,7 @@ EmbeddingDeliveryManager::stage_and_publish(
                                  "Encoder delivery is stopping"}});
     return outcome;
   }
-  // Intentional once-per-batch control_ round-trip: serializing admission with
-  // host-side slab reservation keeps Delivery state single-threaded and
-  // lock-free on control_ while copies still run asynchronously on pool_.
+  // Serialize admission and slab reservation on control_; copies run on pool_.
   staged_future.wait();
   if (!outcome.retains_producer_inputs) {
     return outcome;
@@ -339,8 +318,7 @@ void EmbeddingDeliveryManager::stage_on_control(
   auto handles = std::make_shared<std::vector<DeliveryHandle>>();
   handles->reserve(max_batch_embeddings);
   output_indices.reserve(max_batch_embeddings);
-  std::unordered_set<EmbeddingDeliveryIdentity, EmbeddingDeliveryIdentityHash>
-      batch_keys;
+  std::unordered_set<EmbeddingDeliveryIdentity, IdentityHash> batch_keys;
   batch_keys.reserve(max_batch_embeddings);
 
   size_t projected_inflight = deliveries_.size();
@@ -452,8 +430,7 @@ bool EmbeddingDeliveryManager::targets_match_source(
     const std::vector<EmbeddingWriteTarget>& targets,
     const torch::Tensor& source) {
   const uint64_t bytes = static_cast<uint64_t>(source.nbytes());
-  // Fast path: receiver shards are normally in ascending source_offset order
-  // and tile [0, bytes) contiguously without needing any heap allocation.
+  // Fast path: shards already ordered by ascending `source_offset`.
   uint64_t next = 0;
   bool ordered_tiling = true;
   for (const EmbeddingWriteTarget& target : targets) {
@@ -521,7 +498,7 @@ EmbeddingDeliveryAcceptance EmbeddingDeliveryManager::accept_on_control(
     index_delivery(key);
     delivery = &inserted->second;
   } else if (!delivery->staging_in_flight) {
-    if (received_at >= delivery->unclaimed_expires_at) {
+    if (received_at >= delivery->expires_at) {
       erase_delivery(key);
       return {EmbeddingAcceptCode::REJECTED, "source output has expired"};
     }
@@ -533,10 +510,10 @@ EmbeddingDeliveryAcceptance EmbeddingDeliveryManager::accept_on_control(
   }
 
   delivery->plan_state = PlanState::WAITING_SOURCE;
-  delivery->lease_expires_at = plan_lease_expires_at;
+  delivery->expires_at = plan_lease_expires_at;
+  delivery->attach_id = std::move(plan.attach_id);
   delivery->report_endpoint = std::move(plan.report_endpoint);
   delivery->targets = std::move(plan.targets);
-  ++accepted_delivery_count_;
 
   if (!delivery->staging_in_flight && delivery->source.defined()) {
     start_writes(key, *delivery);
@@ -559,55 +536,41 @@ EmbeddingDeliveryAcceptance EmbeddingDeliveryManager::accept_on_control(
 }
 
 bool EmbeddingDeliveryManager::cancel_embedding_request(
-    const std::string& uid,
-    int64_t deadline_unix_ms) {
+    const std::string& uid) {
   if (uid.empty() || stopping_.load()) {
     return false;
   }
-  return post(
-      callback_link_,
-      [uid, deadline_unix_ms](EmbeddingDeliveryManager& manager) {
-        const TimePoint now = std::chrono::steady_clock::now();
-        const auto wait = remaining_wait_unix_ms(deadline_unix_ms);
-        if (wait.has_value() &&
-            manager.cancelled_requests_.insert(uid).second) {
-          manager.schedule(now + *wait, [uid](EmbeddingDeliveryManager& owner) {
-            owner.cancelled_requests_.erase(uid);
-          });
+  return post(callback_link_, [uid](EmbeddingDeliveryManager& manager) {
+    const TimePoint now = std::chrono::steady_clock::now();
+    if (manager.cancelled_requests_.insert(uid).second) {
+      manager.schedule(now + kUnclaimedOutputTtl,
+                       [uid](EmbeddingDeliveryManager& owner) {
+                         owner.cancelled_requests_.erase(uid);
+                       });
+    }
+    const auto indexed = manager.deliveries_by_uid_.find(uid);
+    if (indexed == manager.deliveries_by_uid_.end()) {
+      return;
+    }
+    const std::vector<EmbeddingDeliveryIdentity> keys = indexed->second;
+    for (const EmbeddingDeliveryIdentity& key : keys) {
+      Delivery* delivery = manager.find_delivery(key);
+      if (delivery == nullptr) {
+        continue;
+      }
+      delivery->cancelled->store(true, std::memory_order_relaxed);
+      if (delivery->plan_state == PlanState::UNCLAIMED) {
+        if (!delivery->staging_in_flight) {
+          manager.erase_delivery(key);
         }
-        const auto indexed = manager.deliveries_by_uid_.find(uid);
-        if (indexed == manager.deliveries_by_uid_.end()) {
-          return;
-        }
-        const std::vector<EmbeddingDeliveryIdentity> keys = indexed->second;
-        for (const EmbeddingDeliveryIdentity& key : keys) {
-          Delivery* delivery = manager.find_delivery(key);
-          if (delivery == nullptr) {
-            continue;
-          }
-          delivery->cancelled->store(true, std::memory_order_relaxed);
-          if (delivery->lease_expires_at > now) {
-            delivery->lease_expires_at = now;
-          }
-          if (delivery->plan_state == PlanState::UNCLAIMED) {
-            if (!delivery->staging_in_flight) {
-              manager.erase_delivery(key);
-            }
-            continue;
-          }
-          if (delivery->plan_state == PlanState::WAITING_SOURCE) {
-            manager.settle_not_written(
-                key, *delivery, "encoder request cancelled");
-            continue;
-          }
-          if (delivery->plan_state == PlanState::REPORTING &&
-              delivery->inflight_reports == 0 &&
-              !delivery->pending_reports.empty()) {
-            delivery->pending_reports.clear();
-            manager.erase_if_finished(key, *delivery);
-          }
-        }
-      });
+        continue;
+      }
+      if (delivery->plan_state == PlanState::WAITING_SOURCE) {
+        manager.settle_not_written(key, *delivery, "encoder request cancelled");
+        continue;
+      }
+    }
+  });
 }
 
 void EmbeddingDeliveryManager::on_staged(
@@ -635,7 +598,7 @@ void EmbeddingDeliveryManager::on_staged(
         erase_delivery(handle.key);
       } else {
         delivery->source = std::move(sources[index]);
-        delivery->unclaimed_expires_at = unclaimed_expiry;
+        delivery->expires_at = unclaimed_expiry;
         if (unclaimed.empty()) {
           unclaimed.reserve(handles.size());
         }
@@ -648,7 +611,6 @@ void EmbeddingDeliveryManager::on_staged(
       if (!sources.empty()) {
         sources[index].reset();
       }
-      erase_if_finished(handle.key, *delivery);
       continue;
     }
 
@@ -657,7 +619,7 @@ void EmbeddingDeliveryManager::on_staged(
     } else if (sources.empty()) {
       settle_not_written(
           handle.key, *delivery, "encoder output could not be staged");
-    } else if (std::chrono::steady_clock::now() >= delivery->lease_expires_at) {
+    } else if (std::chrono::steady_clock::now() >= delivery->expires_at) {
       settle_not_written(handle.key,
                          *delivery,
                          "request deadline expired waiting for encoder output");
@@ -695,17 +657,11 @@ void EmbeddingDeliveryManager::settle_not_written(
   LOG(WARNING) << "Embedding delivery abandoned: request_uid="
                << key.request_uid << ", mm_item_index=" << key.mm_item_index
                << ", reason=" << reason;
-  delivery.source.reset();
-  delivery.plan_state = PlanState::REPORTING;
-  delivery.pending_reports.reserve(delivery.targets.size());
-  for (const EmbeddingWriteTarget& target : delivery.targets) {
-    delivery.pending_reports.emplace_back(EmbeddingTargetReport{
-        .identity = key,
-        .rank = target.rank,
-        .write_state = EmbeddingTargetWriteState::NOT_WRITTEN});
-  }
-  delivery.targets.clear();
-  ready_report_handles_.emplace_back(DeliveryHandle{key, delivery.generation});
+  enqueue_notification(delivery.report_endpoint,
+                       key,
+                       std::move(delivery.attach_id),
+                       /*ok=*/false);
+  erase_delivery(key);
 }
 
 void EmbeddingDeliveryManager::start_writes(
@@ -714,54 +670,49 @@ void EmbeddingDeliveryManager::start_writes(
   CHECK(delivery.plan_state == PlanState::WAITING_SOURCE);
   CHECK(delivery.source.defined() && !delivery.targets.empty() &&
         delivery.pending_writes == 0);
-  if (std::chrono::steady_clock::now() >= delivery.lease_expires_at) {
+  if (std::chrono::steady_clock::now() >= delivery.expires_at) {
     settle_not_written(key, delivery, "receive lease expired before writing");
+    return;
+  }
+
+  size_t non_empty_writes = 0;
+  for (const EmbeddingWriteTarget& target : delivery.targets) {
+    if (target.length != 0) {
+      ++non_empty_writes;
+    }
+  }
+  if (non_empty_writes == 0) {
+    enqueue_notification(delivery.report_endpoint,
+                         key,
+                         std::move(delivery.attach_id),
+                         /*ok=*/true);
+    erase_delivery(key);
     return;
   }
 
   const DeliveryHandle handle{key, delivery.generation};
   delivery.plan_state = PlanState::WRITING;
-  delivery.pending_reports.reserve(delivery.targets.size());
-  size_t non_empty_writes = 0;
-  for (const EmbeddingWriteTarget& target : delivery.targets) {
-    const EmbeddingTargetWriteState initial_state =
-        target.length == 0 ? EmbeddingTargetWriteState::SUCCEEDED
-                           : EmbeddingTargetWriteState::PENDING;
-    delivery.pending_reports.emplace_back(EmbeddingTargetReport{
-        .identity = key, .rank = target.rank, .write_state = initial_state});
-    if (target.length != 0) {
-      ++non_empty_writes;
-    }
-  }
-
-  if (non_empty_writes == 0) {
-    delivery.targets.clear();
-    delivery.source.reset();
-    delivery.plan_state = PlanState::REPORTING;
-    ready_report_handles_.emplace_back(handle);
-    return;
-  }
-
+  delivery.all_writes_ok = true;
   delivery.pending_writes = non_empty_writes;
   total_pending_write_count_ += non_empty_writes;
   bool start_drain = false;
   {
     std::lock_guard<std::mutex> lock(writes_mutex_);
     pending_writes_.reserve(pending_writes_.size() + non_empty_writes);
-    for (size_t index = 0; index < delivery.targets.size(); ++index) {
-      if (delivery.targets[index].length == 0) {
+    for (EmbeddingWriteTarget& target : delivery.targets) {
+      if (target.length == 0) {
         continue;
       }
       pending_writes_.emplace_back(
           QueuedWrite{.handle = handle,
-                      .target_index = index,
                       .source = delivery.source,
-                      .target = std::move(delivery.targets[index]),
-                      .lease_expires_at = delivery.lease_expires_at,
+                      .target = std::move(target),
+                      .lease_expires_at = delivery.expires_at,
                       .cancelled = delivery.cancelled});
     }
     start_drain = !std::exchange(writes_draining_, true);
   }
+  delivery.source.reset();
   delivery.targets.clear();
   if (start_drain) {
     writers_.schedule([this] { drain_writes(); });
@@ -786,9 +737,7 @@ void EmbeddingDeliveryManager::drain_writes() {
     if (stopping_.load()) {
       for (QueuedWrite& item : batch) {
         completions.emplace_back(
-            WriteResult{.handle = std::move(item.handle),
-                        .target_index = item.target_index,
-                        .state = EmbeddingTargetWriteState::NOT_WRITTEN});
+            WriteResult{.handle = std::move(item.handle), .ok = false});
       }
     } else {
       const TimePoint now = std::chrono::steady_clock::now();
@@ -801,24 +750,24 @@ void EmbeddingDeliveryManager::drain_writes() {
         if (item.cancelled->load(std::memory_order_relaxed) ||
             now >= item.lease_expires_at) {
           completions.emplace_back(
-              WriteResult{.handle = std::move(item.handle),
-                          .target_index = item.target_index,
-                          .state = EmbeddingTargetWriteState::NOT_WRITTEN});
+              WriteResult{.handle = std::move(item.handle), .ok = false});
           continue;
         }
-        active_writes.emplace_back(EmbeddingWrite{&item.source, item.target});
+        active_writes.emplace_back(
+            EmbeddingWrite{.source = &item.source,
+                           .target = item.target,
+                           .deadline = item.lease_expires_at,
+                           .cancelled = item.cancelled});
         active_indices.emplace_back(index);
       }
       if (!active_writes.empty()) {
         transfer_->write_batch(
             active_writes,
-            [&batch, &active_indices, &completions](
-                size_t active_pos, EmbeddingTargetWriteState state) {
+            [&batch, &active_indices, &completions](size_t active_pos,
+                                                    bool ok) {
               QueuedWrite& item = batch[active_indices[active_pos]];
               completions.emplace_back(
-                  WriteResult{.handle = std::move(item.handle),
-                              .target_index = item.target_index,
-                              .state = state});
+                  WriteResult{.handle = std::move(item.handle), .ok = ok});
             });
       }
     }
@@ -838,148 +787,50 @@ void EmbeddingDeliveryManager::complete_writes(
     Delivery* delivery = find_delivery(result.handle);
     CHECK(delivery != nullptr);
     CHECK(delivery->plan_state == PlanState::WRITING);
-    CHECK_LT(result.target_index, delivery->pending_reports.size());
-    delivery->pending_reports[result.target_index].write_state = result.state;
+    delivery->all_writes_ok = delivery->all_writes_ok && result.ok;
     CHECK_GT(total_pending_write_count_, 0u);
     --total_pending_write_count_;
     CHECK_GT(delivery->pending_writes, 0u);
     if (--delivery->pending_writes == 0) {
-      delivery->source.reset();
-      delivery->plan_state = PlanState::REPORTING;
-      ready_report_handles_.emplace_back(std::move(result.handle));
+      enqueue_notification(delivery->report_endpoint,
+                           result.handle.key,
+                           std::move(delivery->attach_id),
+                           delivery->all_writes_ok);
+      erase_delivery(result.handle.key);
     }
   }
   notify_drain();
 }
 
-void EmbeddingDeliveryManager::flush_reports() {
-  if (ready_report_handles_.empty()) {
-    return;
-  }
-  // Single pass to sum pending reports per endpoint so each outgoing vector
-  // reserves its exact final capacity once without quadratic reallocations.
-  std::unordered_map<std::string_view, size_t> counts_by_endpoint;
-  counts_by_endpoint.reserve(ready_report_handles_.size());
-  for (const DeliveryHandle& handle : ready_report_handles_) {
-    const Delivery* delivery = find_delivery(handle);
-    if (delivery == nullptr || delivery->pending_reports.empty()) {
-      continue;
-    }
-    counts_by_endpoint[delivery->report_endpoint] +=
-        delivery->pending_reports.size();
-  }
-  if (counts_by_endpoint.empty()) {
-    ready_report_handles_.clear();
-    return;
-  }
-
-  struct EndpointBatch {
-    std::vector<uint64_t> generations;
-    std::vector<EmbeddingTargetReport> reports;
-  };
-  std::unordered_map<std::string, EndpointBatch> batches_by_endpoint;
-  batches_by_endpoint.reserve(counts_by_endpoint.size());
-  for (const auto& [endpoint, total_reports] : counts_by_endpoint) {
-    EndpointBatch& batch = batches_by_endpoint[std::string(endpoint)];
-    batch.generations.reserve(total_reports);
-    batch.reports.reserve(total_reports);
-  }
-
-  // Each EmbeddingTargetReport already owns its EmbeddingDeliveryIdentity, so
-  // only the 8-byte generation scalar travels alongside it.
-  for (const DeliveryHandle& handle : ready_report_handles_) {
-    Delivery* delivery = find_delivery(handle);
-    if (delivery == nullptr || delivery->pending_reports.empty()) {
-      continue;
-    }
-    auto batch_it = batches_by_endpoint.find(delivery->report_endpoint);
-    CHECK(batch_it != batches_by_endpoint.end());
-    EndpointBatch& batch = batch_it->second;
-    delivery->inflight_reports += delivery->pending_reports.size();
-    for (EmbeddingTargetReport& report : delivery->pending_reports) {
-      batch.generations.emplace_back(handle.generation);
-      batch.reports.emplace_back(std::move(report));
-    }
-    delivery->pending_reports.clear();
-  }
-  ready_report_handles_.clear();
-
-  const std::weak_ptr<CallbackLink> link = callback_link_;
-  for (auto& [endpoint, batch] : batches_by_endpoint) {
-    report_embedding_delivery(
-        endpoint,
-        std::move(batch.reports),
-        [link, generations = std::move(batch.generations)](
-            std::vector<EmbeddingTargetReport> sent_reports,
-            std::vector<EmbeddingTargetAck> acks) mutable {
-          post(link,
-               [generations = std::move(generations),
-                sent_reports = std::move(sent_reports),
-                acks = std::move(acks)](
-                   EmbeddingDeliveryManager& manager) mutable {
-                 manager.complete_report_batch(
-                     generations, std::move(sent_reports), acks);
-               });
-        });
-  }
+void EmbeddingDeliveryManager::enqueue_notification(
+    const std::string& endpoint,
+    EmbeddingDeliveryIdentity identity,
+    std::string attach_id,
+    bool ok) {
+  pending_notifications_[endpoint].emplace_back(
+      EmbeddingItemDelivery{.identity = std::move(identity),
+                            .attach_id = std::move(attach_id),
+                            .ok = ok});
 }
 
-void EmbeddingDeliveryManager::complete_report_batch(
-    const std::vector<uint64_t>& generations,
-    std::vector<EmbeddingTargetReport> sent_reports,
-    const std::vector<EmbeddingTargetAck>& acks) {
-  CHECK_EQ(generations.size(), sent_reports.size());
-  const TimePoint now = std::chrono::steady_clock::now();
-  std::vector<DeliveryHandle> retry_handles;
-
-  for (size_t index = 0; index < sent_reports.size(); ++index) {
-    EmbeddingTargetReport& report = sent_reports[index];
-    const uint64_t generation = generations[index];
-    Delivery* delivery = find_delivery(report.identity, generation);
-    if (delivery == nullptr) {
-      continue;
-    }
-    CHECK_GT(delivery->inflight_reports, 0u);
-    --delivery->inflight_reports;
-
-    const bool acknowledged =
-        std::ranges::any_of(acks, [&report](const EmbeddingTargetAck& ack) {
-          return ack.rank == report.rank && ack.identity == report.identity;
-        });
-    const bool lease_closed = now >= delivery->lease_expires_at;
-    if (acknowledged || lease_closed) {
-      if (!acknowledged) {
-        LOG(WARNING) << "Embedding Report abandoned at lease expiry: endpoint="
-                     << delivery->report_endpoint << " rank=" << report.rank
-                     << " request_uid=" << report.identity.request_uid
-                     << " mm_item_index=" << report.identity.mm_item_index;
-      }
-      if (delivery->inflight_reports == 0 &&
-          delivery->pending_reports.empty()) {
-        erase_if_finished(report.identity, *delivery);
-      }
-    } else {
-      if (!delivery->report_retry_scheduled) {
-        delivery->report_retry_scheduled = true;
-        retry_handles.emplace_back(DeliveryHandle{report.identity, generation});
-      }
-      delivery->pending_reports.emplace_back(std::move(report));
-    }
+void EmbeddingDeliveryManager::flush_notifications() {
+  if (pending_notifications_.empty()) {
+    return;
   }
+  std::unordered_map<std::string, std::vector<EmbeddingItemDelivery>>
+      batches_by_endpoint;
+  batches_by_endpoint.swap(pending_notifications_);
 
-  if (!retry_handles.empty()) {
-    const TimePoint retry_at = now + kEmbeddingRetryInterval;
-    schedule(retry_at,
-             [retry_handles =
-                  std::move(retry_handles)](EmbeddingDeliveryManager& manager) {
-               for (const DeliveryHandle& handle : retry_handles) {
-                 Delivery* delivery = manager.find_delivery(handle);
-                 if (delivery != nullptr) {
-                   delivery->report_retry_scheduled = false;
-                   manager.ready_report_handles_.emplace_back(handle);
-                 }
-               }
-             });
+  const std::weak_ptr<CallbackLink> link = callback_link_;
+  for (auto& [endpoint, items] : batches_by_endpoint) {
+    ++inflight_notifications_;
+    notify_embedding_delivery(endpoint, items, [link]() {
+      post(link, [](EmbeddingDeliveryManager& manager) {
+        CHECK_GT(manager.inflight_notifications_, 0u);
+        --manager.inflight_notifications_;
+        manager.notify_drain();
+      });
+    });
   }
 }
 
@@ -990,28 +841,13 @@ EmbeddingDeliveryManager::Delivery* EmbeddingDeliveryManager::find_delivery(
 }
 
 EmbeddingDeliveryManager::Delivery* EmbeddingDeliveryManager::find_delivery(
-    const EmbeddingDeliveryIdentity& key,
-    uint64_t generation) {
-  const auto found = deliveries_.find(key);
-  if (found == deliveries_.end() || found->second.generation != generation) {
+    const DeliveryHandle& handle) {
+  const auto found = deliveries_.find(handle.key);
+  if (found == deliveries_.end() ||
+      found->second.generation != handle.generation) {
     return nullptr;
   }
   return &found->second;
-}
-
-EmbeddingDeliveryManager::Delivery* EmbeddingDeliveryManager::find_delivery(
-    const DeliveryHandle& handle) {
-  return find_delivery(handle.key, handle.generation);
-}
-
-void EmbeddingDeliveryManager::erase_if_finished(
-    const EmbeddingDeliveryIdentity& key,
-    Delivery& delivery) {
-  if (!delivery.staging_in_flight &&
-      delivery.plan_state == PlanState::REPORTING &&
-      delivery.pending_reports.empty() && delivery.inflight_reports == 0) {
-    erase_delivery(key);
-  }
 }
 
 void EmbeddingDeliveryManager::index_delivery(
@@ -1035,16 +871,9 @@ void EmbeddingDeliveryManager::erase_delivery(
     const EmbeddingDeliveryIdentity& key) {
   const auto found = deliveries_.find(key);
   CHECK(found != deliveries_.end());
-  const bool had_accepted_plan =
-      found->second.plan_state != PlanState::UNCLAIMED;
   found->second.source.reset();
   unindex_delivery(key);
   deliveries_.erase(found);
-  if (had_accepted_plan) {
-    CHECK_GT(accepted_delivery_count_, 0u);
-    --accepted_delivery_count_;
-  }
-  notify_drain();
 }
 
 void EmbeddingDeliveryManager::notify_drain() {
@@ -1052,50 +881,64 @@ void EmbeddingDeliveryManager::notify_drain() {
     writes_drained_->set_value();
     writes_drained_.reset();
   }
-  if (reports_drained_.has_value() && accepted_delivery_count_ == 0) {
-    reports_drained_->set_value();
-    reports_drained_.reset();
+  if (notifications_drained_.has_value() && total_pending_write_count_ == 0 &&
+      inflight_notifications_ == 0 && pending_notifications_.empty()) {
+    notifications_drained_->set_value();
+    notifications_drained_.reset();
   }
 }
 
 bool EmbeddingDeliveryManager::shutdown(std::chrono::milliseconds timeout) {
   std::lock_guard<std::mutex> lock(shutdown_mutex_);
   if (stopping_.exchange(true)) {
-    return reports_drained_on_shutdown_;
+    return notifications_drained_on_shutdown_;
   }
   std::promise<void> writes_drained;
-  std::promise<void> reports_drained;
+  std::promise<void> notifications_drained;
   std::future<void> writes = writes_drained.get_future();
-  std::future<void> reports = reports_drained.get_future();
+  std::future<void> notifications = notifications_drained.get_future();
   const TimePoint deadline = std::chrono::steady_clock::now() + timeout;
   post(callback_link_,
        [writes_drained = std::move(writes_drained),
-        reports_drained = std::move(reports_drained)](
+        notifications_drained = std::move(notifications_drained)](
            EmbeddingDeliveryManager& manager) mutable {
-         manager.writes_drained_.emplace(std::move(writes_drained));
-         manager.reports_drained_.emplace(std::move(reports_drained));
          std::vector<EmbeddingDeliveryIdentity> unclaimed_to_erase;
-         for (auto& [key, delivery] : manager.deliveries_) {
+         std::vector<EmbeddingDeliveryIdentity> waiting_to_settle;
+         unclaimed_to_erase.reserve(manager.deliveries_.size());
+         waiting_to_settle.reserve(manager.deliveries_.size());
+         for (const auto& [key, delivery] : manager.deliveries_) {
            if (delivery.plan_state == PlanState::UNCLAIMED) {
              if (!delivery.staging_in_flight) {
                unclaimed_to_erase.emplace_back(key);
              }
            } else if (delivery.plan_state == PlanState::WAITING_SOURCE) {
-             manager.settle_not_written(
-                 key, delivery, "encoder delivery is stopping");
+             waiting_to_settle.emplace_back(key);
            }
          }
          for (const EmbeddingDeliveryIdentity& key : unclaimed_to_erase) {
            manager.erase_delivery(key);
          }
+         for (const EmbeddingDeliveryIdentity& key : waiting_to_settle) {
+           Delivery* delivery = manager.find_delivery(key);
+           if (delivery != nullptr &&
+               delivery->plan_state == PlanState::WAITING_SOURCE) {
+             manager.settle_not_written(
+                 key, *delivery, "encoder delivery is stopping");
+           }
+         }
+         manager.flush_notifications();
+         manager.writes_drained_.emplace(std::move(writes_drained));
+         manager.notifications_drained_.emplace(
+             std::move(notifications_drained));
          manager.notify_drain();
        });
   CHECK(writes.wait_until(deadline) == std::future_status::ready)
       << "Embedding delivery shutdown timed out with active writes";
-  reports_drained_on_shutdown_ =
-      reports.wait_until(deadline) == std::future_status::ready;
-  if (!reports_drained_on_shutdown_) {
-    LOG(WARNING) << "Embedding delivery shutdown timed out waiting for reports";
+  notifications_drained_on_shutdown_ =
+      notifications.wait_until(deadline) == std::future_status::ready;
+  if (!notifications_drained_on_shutdown_) {
+    LOG(WARNING)
+        << "Embedding delivery shutdown timed out waiting for notifications";
   }
   pool_->shutdown();
 
@@ -1108,13 +951,12 @@ bool EmbeddingDeliveryManager::shutdown(std::chrono::milliseconds timeout) {
       deliveries_.clear();
       deliveries_by_uid_.clear();
       cancelled_requests_.clear();
-      ready_report_handles_.clear();
-      accepted_delivery_count_ = 0;
+      pending_notifications_.clear();
       closed.set_value();
     });
   }
   completion.wait();
-  return reports_drained_on_shutdown_;
+  return notifications_drained_on_shutdown_;
 }
 
 }  // namespace xllm
