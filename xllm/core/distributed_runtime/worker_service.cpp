@@ -29,6 +29,11 @@ limitations under the License.
 #include <exception>
 #include <memory>
 #include <mutex>
+#if defined(USE_MUSA)
+#include <shared_mutex>
+
+#include "platform/cuda/device_capture_lock.h"
+#endif
 #include <optional>
 #include <span>
 #include <string>
@@ -1057,22 +1062,29 @@ void WorkerService::GetLastStepResult(
             }
           };
 
-          if (use_default_stream) {
-            copy_output_to_host();
-          } else {
-            c10::StreamGuard stream_guard = stream_->set_stream_guard();
-            CHECK(stream_->wait_event(forward_outputs.value().ready_event))
-                << "wait forward output ready event failed.";
-            copy_output_to_host();
-          }
-          if (use_default_stream) {
-            device_.synchronize_default_stream();
-          } else {
-            stream_->synchronize();
-#if defined(USE_NPU)
-            DeviceMonitor::get_instance().update_active_activation_memory(
-                device_.index());
+          {
+#if defined(USE_MUSA)
+            std::shared_lock<std::shared_mutex> capture_lock(
+                ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+                    device_.index()));
 #endif
+            if (use_default_stream) {
+              copy_output_to_host();
+            } else {
+              c10::StreamGuard stream_guard = stream_->set_stream_guard();
+              CHECK(stream_->wait_event(forward_outputs.value().ready_event))
+                  << "wait forward output ready event failed.";
+              copy_output_to_host();
+            }
+            if (use_default_stream) {
+              device_.synchronize_default_stream();
+            } else {
+              stream_->synchronize();
+#if defined(USE_NPU)
+              DeviceMonitor::get_instance().update_active_activation_memory(
+                  device_.index());
+#endif
+            }
           }
           speculative_token_stats = record_speculative_metrics_from_output(
               forward_output, next_tokens);

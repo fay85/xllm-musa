@@ -35,6 +35,11 @@ limitations under the License.
 #include "framework/kv_cache_transfer/push_route.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "platform/platform.h"
+#if defined(USE_MUSA)
+#include <shared_mutex>
+
+#include "platform/cuda/device_capture_lock.h"
+#endif
 #include "util/log_field.h"
 #include "util/net.h"
 #include "util/utils.h"
@@ -242,6 +247,16 @@ void MooncakeKVCacheTransferBase::configure_cache_layout(
   context.coordinates.cp_size = parallel_args.cp_size();
   context.coordinates.kv_split_rank = parallel_args.kv_split_rank();
   context.coordinates.kv_split_size = parallel_args.kv_split_size_effective();
+#if defined(USE_MUSA)
+  // MUSA prefill context parallelism leaves the full KV cache and recurrent
+  // state on the last CP rank, which alone serves transfer as a CP1 worker
+  // (see LLMEngine::get_cache_info).
+  if (context.coordinates.cp_size > 1 &&
+      context.coordinates.kv_split_size == 1) {
+    context.coordinates.cp_rank = 0;
+    context.coordinates.cp_size = 1;
+  }
+#endif
 
   context.tensor_layout = make_cache_tensor_layout_context(
       parallel_args, model_args, block_token_capacity, linear_policy);
@@ -770,6 +785,65 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
                    success);
     }
   });
+#if defined(USE_MUSA)
+  std::shared_lock<std::shared_mutex> capture_lock(
+      ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+          device_id_));
+  CHECK(main_layout_.registered) << "Main KV cache is not registered.";
+  std::vector<ByteRegion> all_regions;
+  for (CacheNamespace cache_namespace :
+       {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
+    const BufLayout& layout =
+        cache_namespace == CacheNamespace::MAIN ? main_layout_ : spec_layout_;
+    if (!layout.registered || layout.num_layers <= 0) {
+      continue;
+    }
+    std::vector<ByteRegion> ns_regions;
+    const Status bind_status = mooncake_te_->bind_incoming_regions(
+        src_addr, mappings, cache_namespace, /*layer_id=*/-1, &ns_regions);
+    if (!bind_status.ok()) {
+      observation.failure_stage = "bind";
+      LOG(ERROR) << "Bind incoming KV byte regions failed, remote=" << src_addr
+                 << ", namespace=" << static_cast<int>(cache_namespace) << ": "
+                 << bind_status.message();
+      return false;
+    }
+    all_regions.insert(all_regions.end(),
+                       std::make_move_iterator(ns_regions.begin()),
+                       std::make_move_iterator(ns_regions.end()));
+  }
+  if (all_regions.empty()) {
+    observation.failure_stage = nullptr;
+    success = true;
+    return true;
+  }
+  constexpr size_t kMaxRegionsPerBatch = 4096;
+  for (size_t begin = 0; begin < all_regions.size();
+       begin += kMaxRegionsPerBatch) {
+    const size_t end =
+        std::min(begin + kMaxRegionsPerBatch, all_regions.size());
+    std::vector<ByteRegion> batch(all_regions.begin() + begin,
+                                  all_regions.begin() + end);
+    bool unsafe = false;
+    if (!mooncake_te_->move_memory_regions(
+            src_addr,
+            batch,
+            MooncakeTransferEngine::MoveOpcode::READ,
+            &unsafe,
+            &observation)) {
+      LOG(ERROR) << "Pull KV byte regions failed, remote=" << src_addr
+                 << ", regions=[" << begin << "," << end << ")/"
+                 << all_regions.size() << ", unsafe=" << unsafe;
+      return false;
+    }
+  }
+  success = true;
+  VLOG(1) << "[Mooncake][PDTransfer] direction=pull, cluster_id="
+          << src_cluster_id << ", remote=" << src_addr
+          << ", mapping_groups=" << mappings.size()
+          << ", regions=" << all_regions.size() << ", success=true";
+  return true;
+#else
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(
@@ -795,6 +869,7 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
           << ", mapping_groups=" << mappings.size()
           << ", buffers=" << buffer_mappings.size() << ", success=true";
   return true;
+#endif
 }
 
 void MooncakeKVCacheTransferBase::merge_kv_blocks(

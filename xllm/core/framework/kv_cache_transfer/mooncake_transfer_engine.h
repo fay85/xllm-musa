@@ -22,6 +22,9 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#if defined(USE_MUSA)
+#include <memory>
+#endif
 #include <optional>
 #include <string_view>
 #include <thread>
@@ -289,6 +292,13 @@ class MooncakeTransferEngine {
       CacheNamespace cache_namespace,
       int64_t layer_id,
       std::vector<ByteRegion>* regions) const;
+#if defined(USE_MUSA)
+  Status bind_incoming_regions(const std::string& remote_addr,
+                               const std::vector<KVTransferMapping>& mappings,
+                               CacheNamespace cache_namespace,
+                               int64_t layer_id,
+                               std::vector<ByteRegion>* regions);
+#endif
 
   virtual bool pull_memory_blocks(const std::string& remote_addr,
                                   const std::vector<uint64_t>& src_blocks,
@@ -330,6 +340,10 @@ class MooncakeTransferEngine {
   struct LocalCachePeer {
     WorkerCacheLayoutManifest local_manifest;
     WorkerCacheLayoutManifest remote_manifest;
+#if defined(USE_MUSA)
+    CachePeerMode mode = CachePeerMode::PLAN_ONLY;
+    std::shared_ptr<const ReshardPlanTemplate> incoming_plan;
+#endif
   };
 
   uint16_t listen_port_;

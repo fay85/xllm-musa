@@ -2698,12 +2698,24 @@ void packed_proto_to_forward_input_impl(
     ForwardInput& forward_input,
     const torch::Device& device,
     Stream* stream) {
-  (void)device;
   (void)stream;
   const std::string& payload = packed_forward_input.payload();
   if (payload.empty()) {
     return;
   }
+
+#if defined(USE_MUSA)
+  std::optional<std::shared_lock<std::shared_mutex>> capture_lock_guard;
+  if (::xllm::ExecutionConfig::get_instance().enable_graph() &&
+      device.index() >= 0) {
+    auto& replay_lock =
+        ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+            device.index());
+    capture_lock_guard.emplace(replay_lock);
+  }
+#else
+  (void)device;
+#endif
 
   forward_input.input_host_buffer =
       torch::empty({static_cast<int64_t>(payload.size())},

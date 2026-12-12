@@ -1280,7 +1280,7 @@ bool MusaGraph::capture(CausalLM* model,
         ffi_capture_stream_guard;
     ffi_capture_stream_guard.emplace(persistent_param_.device(),
                                      capture_stream_handle);
-    graph_.capture_begin(pool, musaStreamCaptureModeThreadLocal);
+    graph_.capture_begin(pool, musaStreamCaptureModeRelaxed);
 
     xllm::kernel::musa::begin_ffi_alloc_replay(&recorded_ffi_allocs_);
     // Execute forward pass; the MUSA graph captures this work.

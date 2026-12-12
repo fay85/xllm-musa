@@ -1075,6 +1075,25 @@ bool MooncakeTransferEngine::link_sessions(
 
   const std::unordered_set<size_t> selected_set(selected_indices.begin(),
                                                 selected_indices.end());
+#if defined(USE_MUSA)
+  std::vector<std::shared_ptr<const ReshardPlanTemplate>> incoming_plans(
+      remote_manifests.size());
+  for (size_t index : selected_indices) {
+    ReshardPlanTemplate incoming_plan;
+    const Status plan_status =
+        planner.build_outgoing_plan(remote_manifests[index],
+                                    *local_manifest,
+                                    &incoming_plan,
+                                    /*include_replicas=*/true);
+    if (!plan_status.ok()) {
+      LOG(ERROR) << "Failed to build incoming cache transfer plan from "
+                 << remote_addrs[index] << ": " << plan_status.message();
+      return false;
+    }
+    incoming_plans[index] =
+        std::make_shared<ReshardPlanTemplate>(std::move(incoming_plan));
+  }
+#endif
   bool linked = true;
   for (size_t index = 0; index < remote_manifests.size(); ++index) {
     const bool active = selected_set.find(index) != selected_set.end();
@@ -1113,6 +1132,12 @@ bool MooncakeTransferEngine::link_sessions(
     LocalCachePeer cache_peer;
     cache_peer.local_manifest = *local_manifest;
     cache_peer.remote_manifest = remote_manifests[index];
+#if defined(USE_MUSA)
+    cache_peer.mode = selected_set.find(index) != selected_set.end()
+                          ? CachePeerMode::ACTIVE
+                          : CachePeerMode::PLAN_ONLY;
+    cache_peer.incoming_plan = std::move(incoming_plans[index]);
+#endif
     cache_peers_[remote_addrs[index]] = std::move(cache_peer);
   }
   return true;
@@ -1153,6 +1178,60 @@ Status MooncakeTransferEngine::bind_outgoing_regions_explicit(
   return core_.bind_outgoing_regions_explicit(
       remote_addr, mappings, cache_namespace, layer_id, regions);
 }
+
+#if defined(USE_MUSA)
+Status MooncakeTransferEngine::bind_incoming_regions(
+    const std::string& remote_addr,
+    const std::vector<KVTransferMapping>& mappings,
+    CacheNamespace cache_namespace,
+    int64_t layer_id,
+    std::vector<ByteRegion>* regions) {
+  if (regions == nullptr) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "incoming KV region output must not be null");
+  }
+  std::shared_ptr<const ReshardPlanTemplate> plan;
+  {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    const auto peer = cache_peers_.find(remote_addr);
+    if (peer == cache_peers_.end()) {
+      return Status(StatusCode::UNAVAILABLE,
+                    "incoming KV peer is not currently linked");
+    }
+    if (peer->second.mode == CachePeerMode::PLAN_ONLY) {
+      regions->clear();
+      return Status();
+    }
+    if (peer->second.mode != CachePeerMode::ACTIVE ||
+        !peer->second.incoming_plan) {
+      return Status(StatusCode::UNAVAILABLE,
+                    "active incoming KV peer has no transfer plan");
+    }
+    plan = peer->second.incoming_plan;
+  }
+  std::vector<KVTransferMapping> source_mappings;
+  source_mappings.reserve(mappings.size());
+  for (const KVTransferMapping& mapping : mappings) {
+    KVTransferMapping source_mapping;
+    source_mapping.group_id = mapping.group_id;
+    source_mapping.local_ids = mapping.remote_ids;
+    source_mapping.remote_ids = mapping.local_ids;
+    source_mappings.emplace_back(std::move(source_mapping));
+  }
+  std::vector<ByteRegion> source_regions;
+  const Status status = RequestRegionBinder().bind(
+      *plan, source_mappings, cache_namespace, layer_id, &source_regions);
+  if (!status.ok()) {
+    return status;
+  }
+  for (ByteRegion& region : source_regions) {
+    std::swap(region.local_buffer_id, region.remote_buffer_id);
+    std::swap(region.local_offset, region.remote_offset);
+  }
+  *regions = std::move(source_regions);
+  return Status();
+}
+#endif
 
 // Merge the source and destination block ids into a single block when both are
 // consecutive.
@@ -1373,8 +1452,8 @@ bool MooncakeTransferEngine::move_memory_regions(
         engine->submitTransfer(batch_id, batch_entries);
     if (!submit_status.ok()) {
       if (observation) {
-        observation->finish_batch(submitted, MoveObservation::Clock::now(),
-                                  batch_entries, "submit");
+        observation->finish_batch(
+            submitted, MoveObservation::Clock::now(), batch_entries, "submit");
       }
       // A failed submit can leave unsubmitted tasks with zero slices, which
       // status queries report as COMPLETED; no retirement can be proven for
@@ -1397,10 +1476,11 @@ bool MooncakeTransferEngine::move_memory_regions(
     const BatchRetirement retirement =
         wait_batch_and_free(engine, batch_id, task_count);
     if (observation) {
-      observation->finish_batch(submitted, MoveObservation::Clock::now(),
-                                batch_entries,
-                                retirement == BatchRetirement::RETIRED
-                                    ? nullptr : "completion");
+      observation->finish_batch(
+          submitted,
+          MoveObservation::Clock::now(),
+          batch_entries,
+          retirement == BatchRetirement::RETIRED ? nullptr : "completion");
     }
     if (retirement != BatchRetirement::RETIRED) {
       if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {

@@ -846,8 +846,18 @@ std::optional<NativeTopology> validate_native_topology(
     set_error("Native V2 runtime and registered DP topology disagree", error);
     return std::nullopt;
   }
-  const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
-                              static_cast<uint64_t>(parallel.cp_size());
+  const uint32_t dp = static_cast<uint32_t>(parallel.dp_size());
+  uint32_t cp = static_cast<uint32_t>(parallel.cp_size());
+  uint64_t dp_cp_size = static_cast<uint64_t>(dp) * cp;
+  // MUSA context parallelism publishes only the last CP rank (see
+  // LLMEngine::get_cache_info). That rank holds the full KV cache, so peers
+  // see a tensor-parallel endpoint list.
+  if (Platform::is_musa() && cp > 1 &&
+      parallel.kv_split_size_effective() == 1 && device_count > 0 &&
+      device_count % dp == 0 && device_count % dp_cp_size != 0) {
+    cp = 1;
+    dp_cp_size = dp;
+  }
   if (device_count == 0 ||
       device_count > std::numeric_limits<uint32_t>::max() ||
       device_count % dp_cp_size != 0) {
@@ -856,8 +866,8 @@ std::optional<NativeTopology> validate_native_topology(
   }
   return NativeTopology{
       .tp = static_cast<uint32_t>(device_count / dp_cp_size),
-      .dp = static_cast<uint32_t>(parallel.dp_size()),
-      .cp = static_cast<uint32_t>(parallel.cp_size()),
+      .dp = dp,
+      .cp = cp,
       .ep = static_cast<uint32_t>(parallel.ep_size()),
   };
 }
@@ -994,8 +1004,13 @@ collect_native_provider_descriptor_config(
     if (disagg.enable_disagg_pd()) {
       return std::nullopt;
     }
+    // MUSA disagg PD uses PULL over Mooncake (publishing last CP rank), while
+    // still publishing a LAYERWISE_PUSH descriptor so xllm-service schedules
+    // it.
   } else if (!disagg.enable_disagg_pd() ||
-             disagg.kv_cache_transfer_mode() != "PUSH") {
+             (disagg.kv_cache_transfer_mode() != "PUSH" &&
+              !(Platform::is_musa() &&
+                disagg.kv_cache_transfer_mode() == "PULL"))) {
     return std::nullopt;
   }
 
