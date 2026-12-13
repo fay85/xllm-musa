@@ -93,6 +93,8 @@ class WorkerImpl {
   virtual bool shutdown_embedding_resources() { return false; }
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
+  virtual folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+  accept_embedding_deliveries_async(std::vector<EmbeddingDeliveryPlan> plans);
   virtual EmbeddingReceivePreparation prepare_embedding_receive(
       const std::string& attach_id,
       uint32_t quarantine_ttl_ms,

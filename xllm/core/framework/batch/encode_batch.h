@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "core/framework/request/encode_request.h"
@@ -31,7 +32,8 @@ class EncodeBatch final {
   size_t size() const { return requests_.size(); }
   bool empty() const { return requests_.empty(); }
 
-  std::vector<EncodeBatch> split_by_request() const;
+  // Splits a batch of size >= 2 into two non-empty ordered halves.
+  std::pair<EncodeBatch, EncodeBatch> split_halves() const;
 
   // Item tensors are shared, not copied, so a rejected input can be rebuilt
   // from sub-batches.

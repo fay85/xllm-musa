@@ -285,55 +285,66 @@ void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
     pool->release_received_shards(raw_shards);
   }
 
-  // A rebuilt embedding must survive until its item's last chunk, so an item
-  // that finished its last chunk drops its entry now.
-  std::vector<std::pair<std::string, uint32_t>> completed;
   // A request's earlier items are consumed or fully prefix-cached once a later
   // item of the same request is scheduled, so their rebuild and their shard
   // return now.
   std::unordered_map<std::string, uint32_t> earliest_item;
-  auto entries = std::move(mm_data).take_entries();
-  for (auto& entry : entries) {
-    if (entry.empty() || !entry.hold<MMItemVec>()) {
-      continue;
-    }
-    for (auto& item : entry.items<MMItemVec>()) {
-      const auto& state = item.state();
-      const auto item_identity = state.mm_item_index();
-      if (!item_identity.has_value()) {
+  if (!requested.empty()) {
+    // A rebuilt embedding must survive until its item's last chunk, so an item
+    // that finished its last chunk drops its entry now.
+    std::vector<std::pair<std::string, uint32_t>> completed;
+    const std::vector<std::optional<torch::Tensor>> cached_rebuilt =
+        received_embeddings_.find_batch(requested);
+    size_t requested_index = 0;
+    auto entries = std::move(mm_data).take_entries();
+    for (auto& entry : entries) {
+      if (entry.empty() || !entry.hold<MMItemVec>()) {
         continue;
       }
-      const int32_t seq_index = state.seq_index();
-      CHECK(seq_index >= 0 &&
-            static_cast<size_t>(seq_index) < sequence_attach_ids.size());
-      const std::string& attach_id = sequence_attach_ids[seq_index];
-      // Items are scheduled in increasing index order, so the earliest one
-      // seen here bounds every item the request already moved past.
-      auto [earliest, inserted] =
-          earliest_item.try_emplace(attach_id, *item_identity);
-      if (!inserted) {
-        earliest->second = std::min(earliest->second, *item_identity);
-      }
-      const std::optional<torch::Tensor> rebuilt =
-          received_embeddings_.find(attach_id, *item_identity);
-      if (!rebuilt.has_value()) {
-        continue;
-      }
-      item.mutable_data()[get_embedding_key(item.type())] = *rebuilt;
-      // Earlier chunks of the same item reuse the same entry.
-      if (state.schedule_data().end_pos == state.token_pos().length) {
-        completed.emplace_back(attach_id, *item_identity);
+      for (auto& item : entry.items<MMItemVec>()) {
+        const auto& state = item.state();
+        const auto item_identity = state.mm_item_index();
+        if (!item_identity.has_value()) {
+          continue;
+        }
+        const int32_t seq_index = state.seq_index();
+        CHECK(seq_index >= 0 &&
+              static_cast<size_t>(seq_index) < sequence_attach_ids.size());
+        const std::string& attach_id = sequence_attach_ids[seq_index];
+        // Items are scheduled in increasing index order, so the earliest one
+        // seen here bounds every item the request already moved past.
+        auto [earliest, inserted] =
+            earliest_item.try_emplace(attach_id, *item_identity);
+        if (!inserted) {
+          earliest->second = std::min(earliest->second, *item_identity);
+        }
+        const size_t cached_index = requested_index++;
+        CHECK_LT(cached_index, cached_rebuilt.size());
+        CHECK(requested[cached_index].attach_id == attach_id &&
+              requested[cached_index].mm_item_index == *item_identity);
+        const std::optional<torch::Tensor>& rebuilt =
+            cached_rebuilt[cached_index];
+        if (!rebuilt.has_value()) {
+          continue;
+        }
+        item.mutable_data()[get_embedding_key(item.type())] = *rebuilt;
+        // Earlier chunks of the same item reuse the same entry.
+        if (state.schedule_data().end_pos == state.token_pos().length) {
+          completed.emplace_back(attach_id, *item_identity);
+        }
       }
     }
-  }
-  received_embeddings_.retire(completed, earliest_item);
-  for (const auto& [attach_id, before] : earliest_item) {
-    pool->release_unconsumed_shards(attach_id, before);
+    CHECK_EQ(requested_index, cached_rebuilt.size());
+    received_embeddings_.retire(completed, earliest_item);
+    // EncoderExecutor gathers the scheduled tensors from these entries.
+    mm_data.batch(std::move(entries), /*materialize_tensors=*/false);
   }
   // A sequence past prefill never reads another multimodal item. A prefill
   // chunk can still fall between two items of the same request, so it waits
   // for the bound that the next item establishes.
   const auto& is_prefilling = input.input_params.execution_batch.is_prefilling;
+  std::vector<std::string> release_all_attach_ids;
+  release_all_attach_ids.reserve(sequence_attach_ids.size());
   for (size_t seq_index = 0; seq_index < sequence_attach_ids.size();
        ++seq_index) {
     if (seq_index < is_prefilling.size() && is_prefilling[seq_index] != 0) {
@@ -343,10 +354,9 @@ void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
     if (attach_id.empty() || earliest_item.contains(attach_id)) {
       continue;
     }
-    pool->release_all_unconsumed_shards(attach_id);
+    release_all_attach_ids.emplace_back(attach_id);
   }
-  // EncoderExecutor gathers the scheduled tensors from these entries.
-  mm_data.batch(std::move(entries), /*materialize_tensors=*/false);
+  pool->release_unconsumed_shards_batch(earliest_item, release_all_attach_ids);
 }
 
 std::vector<torch::Tensor> VLMWorkerImpl::rebuild_received_embeddings(

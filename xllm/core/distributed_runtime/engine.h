@@ -137,6 +137,12 @@ class Engine {
     NOT_IMPLEMENTED();
   }
 
+  virtual void accept_embedding_deliveries_async(
+      std::vector<EmbeddingDeliveryPlan> /*plans*/,
+      std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> /*done*/) {
+    NOT_IMPLEMENTED();
+  }
+
   // Encoders send Reports to this disaggregated PD control address.
   virtual void set_embedding_report_endpoint(std::string /*endpoint*/) {
     NOT_IMPLEMENTED();

@@ -96,6 +96,10 @@ class EmbeddingReceivePool final {
   void release_unconsumed_shards(const std::string& attach_id,
                                  uint32_t before_mm_item_index);
   void release_all_unconsumed_shards(const std::string& attach_id);
+  // Batches per-step unconsumed shard releases under a single lock acquisition.
+  void release_unconsumed_shards_batch(
+      const std::unordered_map<std::string, uint32_t>& before_by_attach_id,
+      std::span<const std::string> release_all_attach_ids);
   void shutdown(std::chrono::milliseconds timeout);
 
  private:
@@ -132,6 +136,11 @@ class EmbeddingReceivePool final {
       const std::string& attach_id,
       TimePoint quarantine_until,
       std::vector<AllocationPtr> allocations,
+      std::vector<AllocationPtr>& immediate_allocations);
+  void release_unconsumed_locked(
+      const std::string& attach_id,
+      std::optional<uint32_t> before_mm_item_index,
+      std::vector<torch::Tensor>& dropped_tensors,
       std::vector<AllocationPtr>& immediate_allocations);
   void release_unconsumed_impl(const std::string& attach_id,
                                std::optional<uint32_t> before_mm_item_index);
@@ -184,6 +193,9 @@ class ReceivedEmbeddingCache final {
 
   std::optional<torch::Tensor> find(const std::string& attach_id,
                                     uint32_t mm_item_index) const;
+  // One entry per acquisition, in input order (duplicates kept).
+  std::vector<std::optional<torch::Tensor>> find_batch(
+      std::span<const EmbeddingReceivePool::Acquisition> acquisitions) const;
 
   // Drops completed items and any item below each attach id's earliest active
   // item index in one critical section.

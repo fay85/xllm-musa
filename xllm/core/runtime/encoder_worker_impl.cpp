@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/model/causal_vlm.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
+#include "core/framework/multimodal/mm_visitor.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
 #include "models/model_registry.h"
@@ -122,6 +123,24 @@ EncoderWorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
   return future;
 }
 
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+EncoderWorkerImpl::accept_embedding_deliveries_async(
+    std::vector<EmbeddingDeliveryPlan> plans) {
+  auto* delivery = embedding_delivery();
+  if (delivery == nullptr) {
+    return WorkerImpl::accept_embedding_deliveries_async(std::move(plans));
+  }
+  auto promise = std::make_shared<
+      folly::Promise<std::vector<EmbeddingDeliveryAcceptance>>>();
+  auto future = promise->getSemiFuture();
+  delivery->accept_batch(
+      std::move(plans),
+      [promise](std::vector<EmbeddingDeliveryAcceptance> results) {
+        promise->setValue(std::move(results));
+      });
+  return future;
+}
+
 bool EncoderWorkerImpl::cancel_embedding_request(const std::string& uid) {
   EmbeddingDeliveryManager* delivery = embedding_delivery();
   return delivery != nullptr && delivery->cancel_embedding_request(uid);
@@ -203,6 +222,10 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
       std::erase_if(entry.items<MMItemVec>(),
                     [](const MMDataItem& item) { return item.is_embedded(); });
     }
+    // Drop per-item raw inputs already consolidated into mm_data.data_ so
+    // mm_data.to(device) transfers each tensor at most once.
+    DropGatheredInputsVisitor drop_gathered(host_cold);
+    CHECK(inputs.multimodal.mm_data.foreach (drop_gathered));
     inputs.multimodal.mm_data.to(device_.unwrap());
     return model->encode(inputs);
   });

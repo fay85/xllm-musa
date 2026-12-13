@@ -168,6 +168,9 @@ class RemoteWorker : public WorkerClient {
       bool immediate) override;
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan) override;
+  folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+  accept_embedding_deliveries_async(
+      const std::vector<EmbeddingDeliveryPlan>& plans) override;
   folly::SemiFuture<bool> cancel_embedding_request_async(
       const std::string& uid) override;
   folly::SemiFuture<bool> init_embedding_resources_async() override;

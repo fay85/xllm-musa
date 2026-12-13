@@ -43,6 +43,10 @@ class EncoderEngine final : public Engine {
   void accept_embedding_delivery_async(
       EmbeddingDeliveryPlan plan,
       std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  void accept_embedding_deliveries_async(
+      std::vector<EmbeddingDeliveryPlan> plans,
+      std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> done)
+      override;
   bool cancel_embedding_receive(std::string uid) override;
   void shutdown_embedding_resources() override;
   std::vector<int64_t> get_active_activation_memory() const override;

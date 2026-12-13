@@ -140,11 +140,11 @@ void EncoderEngine::execute_within_limit(EncodeBatch& batch,
     return;
   }
   LOG_EVERY_N(INFO, 100)
-      << "Splitting encoder batch before dispatch: transport capacity "
+      << "Splitting encoder batch in half before dispatch: transport capacity "
          "exceeded";
-  for (auto& single_batch : batch.split_by_request()) {
-    execute_within_limit(single_batch, input_limit);
-  }
+  auto [first_half, second_half] = batch.split_halves();
+  execute_within_limit(first_half, input_limit);
+  execute_within_limit(second_half, input_limit);
 }
 
 void EncoderEngine::fail_over_capacity(EncodeBatch& batch,
@@ -199,6 +199,27 @@ void EncoderEngine::accept_embedding_delivery_async(
   }
   worker_clients_.front()
       ->accept_embedding_delivery_async(plan)
+      .via(&folly::InlineExecutor::instance())
+      .thenValue(std::move(done));
+}
+
+void EncoderEngine::accept_embedding_deliveries_async(
+    std::vector<EmbeddingDeliveryPlan> plans,
+    std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> done) {
+  if (plans.empty()) {
+    done({});
+    return;
+  }
+  if (worker_clients_.empty()) {
+    done(std::vector<EmbeddingDeliveryAcceptance>(
+        plans.size(),
+        EmbeddingDeliveryAcceptance{
+            EmbeddingAcceptCode::REJECTED,
+            "Embedding delivery is served by the encoder driver only"}));
+    return;
+  }
+  worker_clients_.front()
+      ->accept_embedding_deliveries_async(plans)
       .via(&folly::InlineExecutor::instance())
       .thenValue(std::move(done));
 }

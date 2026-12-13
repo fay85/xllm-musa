@@ -380,21 +380,35 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
     LOG(ERROR) << "Scheduled mask selects embedding rows outside " << key;
     return false;
   }
-  const auto update_mask = [&](torch::Tensor& mask) {
+  const auto update_mask = [&](torch::Tensor& mask,
+                               torch::Device& mask_device) {
+    const torch::Device target_device = embedding.device();
+    torch::Tensor item_mask = state.mm_token_mask().slice(
+        /*dim=*/0, /*start=*/start_pos, /*end=*/end_pos);
     if (!mask.defined()) {
-      mask = torch::zeros({total_scheduled_tokens_},
-                          embedding.options().dtype(torch::kBool));
+      // Accumulate on the token mask's device to avoid a per-item D2H; a host
+      // token mask is assembled on pinned memory and uploaded once.
+      const torch::Device source_device = item_mask.device();
+      mask_device = target_device;
+      const auto options =
+          torch::TensorOptions()
+              .dtype(torch::kBool)
+              .device(source_device)
+              .pinned_memory(source_device.is_cpu() && !target_device.is_cpu());
+      mask = torch::zeros({total_scheduled_tokens_}, options);
     }
-    mask.slice(/*dim=*/0, /*start=*/req_start_pos, /*end=*/req_end_pos) =
-        state.mm_token_mask().slice(
-            /*dim=*/0, /*start=*/start_pos, /*end=*/end_pos);
+    if (item_mask.device() != mask.device()) {
+      item_mask = item_mask.to(mask.device());
+    }
+    mask.slice(/*dim=*/0, /*start=*/req_start_pos, /*end=*/req_end_pos)
+        .copy_(item_mask);
   };
   if (item.type() == MMType::IMAGE) {
-    update_mask(image_mask_);
+    update_mask(image_mask_, image_mask_device_);
   } else if (item.type() == MMType::VIDEO) {
-    update_mask(video_mask_);
+    update_mask(video_mask_, video_mask_device_);
   } else if (item.type() == MMType::AUDIO) {
-    update_mask(audio_mask_);
+    update_mask(audio_mask_, audio_mask_device_);
   }
   datas_[key].emplace_back(
       embedding.narrow(/*dim=*/0, emb_start, emb_end - emb_start));
@@ -412,15 +426,22 @@ bool EncoderEmbeddingGatherVisitor::finish(MMBatchData& mm_data) {
       return false;
     }
   }
+  // Upload only a host-assembled mask; a device mask needs no transfer.
+  const auto finalize_mask = [](const torch::Tensor& mask,
+                                const torch::Device& target_device) {
+    return mask.device() == target_device
+               ? mask
+               : mask.to(target_device, /*non_blocking=*/true);
+  };
   // mask for merge multimodal embeddings into text.
   if (image_mask_.defined()) {
-    data["image|mask"] = image_mask_;
+    data["image|mask"] = finalize_mask(image_mask_, image_mask_device_);
   }
   if (video_mask_.defined()) {
-    data["video|mask"] = video_mask_;
+    data["video|mask"] = finalize_mask(video_mask_, video_mask_device_);
   }
   if (audio_mask_.defined()) {
-    data["audio|mask"] = audio_mask_;
+    data["audio|mask"] = finalize_mask(audio_mask_, audio_mask_device_);
   }
   mm_data.replace(data);
   return true;
@@ -572,6 +593,21 @@ bool MMSideOutputCollectVisitor::visit(MMDataItem& item) {
 
 std::vector<MMDict> MMSideOutputCollectVisitor::finish() {
   return std::move(outputs_);
+}
+
+DropGatheredInputsVisitor::DropGatheredInputsVisitor(const MMDict& gathered)
+    : gathered_(gathered) {}
+
+bool DropGatheredInputsVisitor::visit(MMDataItem& item) {
+  auto& dict = item.mutable_data();
+  // Keep audio_in_video_mask for models (e.g. Qwen3-Omni) that read it
+  // per item from mm_data_vec during encode(); all other gathered inputs
+  // are already consolidated in mm_data.data_.
+  std::erase_if(dict, [&](const auto& entry) {
+    return entry.first != "audio_in_video_mask" &&
+           gathered_.contains(entry.first);
+  });
+  return true;
 }
 
 }  // namespace xllm

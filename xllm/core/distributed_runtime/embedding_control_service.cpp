@@ -42,6 +42,18 @@ void EmbeddingControlService::AcceptEmbeddingDelivery(
     const proto::AcceptEmbeddingDeliveryRequest* request,
     proto::AcceptEmbeddingDeliveryResponse* response,
     google::protobuf::Closure* done) {
+  if (handle_batched_accept_embedding_delivery(
+          controller,
+          *request,
+          response,
+          done,
+          [this](std::vector<EmbeddingDeliveryPlan> plans,
+                 EmbeddingDeliveryBatchCallback complete) {
+            engine_.accept_embedding_deliveries_async(std::move(plans),
+                                                      std::move(complete));
+          })) {
+    return;
+  }
   if (controller != nullptr && controller->IsCanceled()) {
     brpc::ClosureGuard guard(done);
     embedding_delivery_acceptance_to_proto(

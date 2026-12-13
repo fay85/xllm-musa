@@ -75,6 +75,9 @@ class EmbeddingDeliveryManager final {
       StreamEventPtr producer_event);
   void accept(EmbeddingDeliveryPlan plan,
               std::function<void(EmbeddingDeliveryAcceptance)> done);
+  void accept_batch(
+      std::vector<EmbeddingDeliveryPlan> plans,
+      std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> done);
   bool cancel_embedding_request(const std::string& uid);
   bool shutdown(std::chrono::milliseconds timeout);
 

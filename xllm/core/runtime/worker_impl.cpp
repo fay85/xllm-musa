@@ -540,6 +540,16 @@ WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
       "embedding transfer backend is not configured"});
 }
 
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+WorkerImpl::accept_embedding_deliveries_async(
+    std::vector<EmbeddingDeliveryPlan> plans) {
+  return folly::makeSemiFuture(std::vector<EmbeddingDeliveryAcceptance>(
+      plans.size(),
+      EmbeddingDeliveryAcceptance{
+          EmbeddingAcceptCode::REJECTED,
+          "embedding transfer backend is not configured"}));
+}
+
 EmbeddingReceivePreparation WorkerImpl::prepare_embedding_receive(
     const std::string& /*attach_id*/,
     uint32_t /*quarantine_ttl_ms*/,

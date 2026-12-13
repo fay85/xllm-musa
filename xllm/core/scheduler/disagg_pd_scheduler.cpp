@@ -1436,6 +1436,8 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
     }
     // Check if the request is a recently completed prefill request
     if (request->sequences()[0]->num_generated_tokens() == 1) {
+      // Prefill forward finished; release receive sessions before handoff.
+      request->release_embedding_receive();
       dp_request_load_.remove(request);
       if (!options_.disable_log_stats()) {
         request->log_prefill_statistic(request->elapsed_seconds());

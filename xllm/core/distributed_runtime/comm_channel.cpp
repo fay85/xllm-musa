@@ -881,6 +881,30 @@ CommChannel::accept_embedding_delivery_async(
       });
 }
 
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+CommChannel::accept_embedding_deliveries_async(
+    const std::vector<EmbeddingDeliveryPlan>& plans) {
+  const size_t expected_count = plans.size();
+  if (expected_count == 0) {
+    return folly::makeSemiFuture(std::vector<EmbeddingDeliveryAcceptance>{});
+  }
+  proto::AcceptEmbeddingDeliveryRequest request;
+  request.mutable_plans()->Reserve(static_cast<int>(expected_count));
+  for (const auto& plan : plans) {
+    embedding_delivery_plan_to_proto(plan, request.add_plans());
+  }
+  return send_embedding_rpc(
+             *stub_,
+             request,
+             kEmbeddingRpcTimeoutMs,
+             &proto::DistributeWorker_Stub::AcceptEmbeddingDelivery)
+      .deferValue(
+          [expected_count](proto::AcceptEmbeddingDeliveryResponse response) {
+            return proto_to_embedding_delivery_acceptances(std::move(response),
+                                                           expected_count);
+          });
+}
+
 folly::SemiFuture<bool> CommChannel::cancel_embedding_request_async(
     const std::string& uid) {
   proto::AbortEmbeddingReceiveRequest request;

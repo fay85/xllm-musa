@@ -432,6 +432,12 @@ RemoteWorker::accept_embedding_delivery_async(
   return channel_->accept_embedding_delivery_async(plan);
 }
 
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+RemoteWorker::accept_embedding_deliveries_async(
+    const std::vector<EmbeddingDeliveryPlan>& plans) {
+  return channel_->accept_embedding_deliveries_async(plans);
+}
+
 folly::SemiFuture<bool> RemoteWorker::cancel_embedding_request_async(
     const std::string& uid) {
   return channel_->cancel_embedding_request_async(uid);

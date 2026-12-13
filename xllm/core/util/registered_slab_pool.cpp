@@ -17,6 +17,9 @@ limitations under the License.
 
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
+#if defined(USE_NPU)
+#include <torch_npu/csrc/core/NPUStorageImpl.h>
+#endif
 
 #include <iterator>
 #include <limits>
@@ -185,10 +188,47 @@ torch::Tensor RegisteredSlabPool::Allocation::tensor(
     strides[dimension] = stride;
     stride *= sizes[dimension];
   }
-  // On NPU, from_blob must preserve the registered device address as a dense,
-  // base-format tensor without allocating/reformatting storage. Both callers
-  // rely on that backend behavior; CPU tests cannot establish it. Verify with
-  // NPU E2E for source copy, remote write, and consumer stream/event fencing.
+#if defined(USE_NPU)
+  if (options.device().is_privateuseone()) {
+    const torch::DeviceGuard guard(options.device());
+    // On NPU, torch::from_blob creates a plain c10::StorageImpl rather than
+    // torch_npu::NPUStorageImpl, so NPU/HCCL ops that read NPUStorageDesc
+    // access out-of-bounds format metadata. Build an NPUStorageImpl backed by
+    // the registered slab address and bind it via set_() so the tensor stays
+    // zero-copy with valid ACL_FORMAT_ND storage metadata.
+    torch::Tensor tensor = torch::empty({0}, options);
+    const size_t tensor_nbytes = at::detail::computeStorageNbytesContiguous(
+        sizes, tensor.dtype().itemsize());
+    CHECK_LE(tensor_nbytes, static_cast<size_t>(range_.length))
+        << "Registered slab tensor exceeds allocated range";
+    void* raw_ptr = reinterpret_cast<void*>(address());
+    auto* owner = new std::shared_ptr<Allocation>(shared_from_this());
+    torch::DataPtr data_ptr(
+        raw_ptr,
+        owner,
+        [](void* ctx) {
+          delete static_cast<std::shared_ptr<Allocation>*>(ctx);
+        },
+        options.device());
+    auto storage_impl_create =
+        c10::GetStorageImplCreate(c10::DeviceType::PrivateUse1);
+    c10::Allocator* allocator = c10::GetAllocator(c10::DeviceType::PrivateUse1);
+    torch::Storage storage(
+        storage_impl_create(c10::StorageImpl::use_byte_size_t(),
+                            c10::SymInt(tensor_nbytes),
+                            std::move(data_ptr),
+                            allocator,
+                            /*resizable=*/false));
+    tensor.set_(storage, /*storage_offset=*/0, sizes, strides);
+    auto* npu_storage = static_cast<torch_npu::NPUStorageImpl*>(
+        tensor.storage().unsafeGetStorageImpl());
+    npu_storage->npu_desc_.origin_format_ = ACL_FORMAT_ND;
+    npu_storage->npu_desc_.npu_format_ = ACL_FORMAT_ND;
+    CHECK_EQ(tensor.data_ptr(), raw_ptr)
+        << "Registered slab NPU tensor must preserve the registered address";
+    return tensor;
+  }
+#endif
   return torch::from_blob(
       reinterpret_cast<void*>(address()),
       sizes,

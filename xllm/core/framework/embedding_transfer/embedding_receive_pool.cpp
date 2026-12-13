@@ -472,6 +472,39 @@ void EmbeddingReceivePool::release_received_shards(
   }
 }
 
+void EmbeddingReceivePool::release_unconsumed_locked(
+    const std::string& attach_id,
+    std::optional<uint32_t> before_mm_item_index,
+    std::vector<torch::Tensor>& dropped_tensors,
+    std::vector<AllocationPtr>& immediate_allocations) {
+  const auto found = requests_.find(attach_id);
+  if (found == requests_.end()) {
+    return;
+  }
+  Request& request = found->second;
+  const TimePoint quarantine_until = request.quarantine_until;
+  std::vector<AllocationPtr> unconsumed;
+  unconsumed.reserve(request.items.size());
+  for (auto it = request.items.begin(); it != request.items.end();) {
+    if (before_mm_item_index.has_value() &&
+        it->first >= *before_mm_item_index) {
+      ++it;
+      continue;
+    }
+    dropped_tensors.emplace_back(std::move(it->second.slot));
+    unconsumed.emplace_back(std::move(it->second.allocation));
+    it = request.items.erase(it);
+  }
+  if (request.items.empty()) {
+    requests_.erase(found);
+    live_requests_.store(requests_.size(), std::memory_order_release);
+  }
+  enqueue_quarantine_or_drop(attach_id,
+                             quarantine_until,
+                             std::move(unconsumed),
+                             immediate_allocations);
+}
+
 void EmbeddingReceivePool::release_unconsumed_impl(
     const std::string& attach_id,
     std::optional<uint32_t> before_mm_item_index) {
@@ -486,33 +519,10 @@ void EmbeddingReceivePool::release_unconsumed_impl(
     if (stopping_) {
       return;
     }
-    const auto found = requests_.find(attach_id);
-    if (found == requests_.end()) {
-      return;
-    }
-    Request& request = found->second;
-    const TimePoint quarantine_until = request.quarantine_until;
-    std::vector<AllocationPtr> unconsumed;
-    dropped_tensors.reserve(request.items.size());
-    unconsumed.reserve(request.items.size());
-    for (auto it = request.items.begin(); it != request.items.end();) {
-      if (before_mm_item_index.has_value() &&
-          it->first >= *before_mm_item_index) {
-        ++it;
-        continue;
-      }
-      dropped_tensors.emplace_back(std::move(it->second.slot));
-      unconsumed.emplace_back(std::move(it->second.allocation));
-      it = request.items.erase(it);
-    }
-    if (request.items.empty()) {
-      requests_.erase(found);
-      live_requests_.store(requests_.size(), std::memory_order_release);
-    }
-    enqueue_quarantine_or_drop(attach_id,
-                               quarantine_until,
-                               std::move(unconsumed),
-                               immediate_allocations);
+    release_unconsumed_locked(attach_id,
+                              before_mm_item_index,
+                              dropped_tensors,
+                              immediate_allocations);
   }
 }
 
@@ -525,6 +535,31 @@ void EmbeddingReceivePool::release_unconsumed_shards(
 void EmbeddingReceivePool::release_all_unconsumed_shards(
     const std::string& attach_id) {
   release_unconsumed_impl(attach_id, std::nullopt);
+}
+
+void EmbeddingReceivePool::release_unconsumed_shards_batch(
+    const std::unordered_map<std::string, uint32_t>& before_by_attach_id,
+    std::span<const std::string> release_all_attach_ids) {
+  if ((before_by_attach_id.empty() && release_all_attach_ids.empty()) ||
+      live_requests_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  std::vector<torch::Tensor> dropped_tensors;
+  std::vector<AllocationPtr> immediate_allocations;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) {
+      return;
+    }
+    for (const auto& [attach_id, before] : before_by_attach_id) {
+      release_unconsumed_locked(
+          attach_id, before, dropped_tensors, immediate_allocations);
+    }
+    for (const std::string& attach_id : release_all_attach_ids) {
+      release_unconsumed_locked(
+          attach_id, std::nullopt, dropped_tensors, immediate_allocations);
+    }
+  }
 }
 
 void EmbeddingReceivePool::shutdown(std::chrono::milliseconds timeout) {
@@ -594,6 +629,9 @@ std::vector<torch::Tensor> rebuild_received_embedding_shards(
   const int64_t columns = contribution.size(1);
   CHECK(allgather) << "Embedding shard rebuild requires an allgather callback";
   const torch::Tensor gathered = allgather(contribution);
+  // Free the packed input before allocating unpacked outputs.
+  contribution.reset();
+  slots.clear();
   CHECK_EQ(gathered.dim(), 3);
   CHECK_EQ(gathered.size(0), static_cast<int64_t>(shard_count));
   CHECK_EQ(gathered.size(1), packed_rows);
@@ -684,6 +722,27 @@ std::optional<torch::Tensor> ReceivedEmbeddingCache::find(
     return std::nullopt;
   }
   return found->second;
+}
+
+std::vector<std::optional<torch::Tensor>> ReceivedEmbeddingCache::find_batch(
+    std::span<const EmbeddingReceivePool::Acquisition> acquisitions) const {
+  std::vector<std::optional<torch::Tensor>> results;
+  results.reserve(acquisitions.size());
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& acquisition : acquisitions) {
+    const auto cached = entries_.find(acquisition.attach_id);
+    if (cached == entries_.end()) {
+      results.emplace_back(std::nullopt);
+      continue;
+    }
+    const auto found = cached->second.find(acquisition.mm_item_index);
+    if (found == cached->second.end()) {
+      results.emplace_back(std::nullopt);
+      continue;
+    }
+    results.emplace_back(found->second);
+  }
+  return results;
 }
 
 void ReceivedEmbeddingCache::retire(

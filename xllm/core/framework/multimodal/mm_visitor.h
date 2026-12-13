@@ -150,6 +150,9 @@ class EncoderEmbeddingGatherVisitor final : public MMDataItem::IVisitor {
   std::vector<int32_t> num_computed_tokens_;
   std::vector<int32_t> per_seq_scheduled_offsets_;
   int32_t total_scheduled_tokens_ = 0;
+  torch::Device image_mask_device_{torch::kCPU};
+  torch::Device video_mask_device_{torch::kCPU};
+  torch::Device audio_mask_device_{torch::kCPU};
   torch::Tensor image_mask_;
   torch::Tensor video_mask_;
   torch::Tensor audio_mask_;
@@ -231,6 +234,17 @@ class MMSideOutputCollectVisitor final : public MMData::IVisitor,
 
  private:
   std::vector<MMDict> outputs_;
+};
+
+// Drops per-item raw inputs already consolidated into `gathered` so
+// MMBatchData::to(device) transfers each miss tensor at most once.
+class DropGatheredInputsVisitor final : public MMDataItem::IVisitor {
+ public:
+  explicit DropGatheredInputsVisitor(const MMDict& gathered);
+  bool visit(MMDataItem& item) override;
+
+ private:
+  const MMDict& gathered_;
 };
 
 }  // namespace xllm

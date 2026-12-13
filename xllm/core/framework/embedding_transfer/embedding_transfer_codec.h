@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -42,8 +44,48 @@ std::optional<EmbeddingDeliveryPlan> proto_to_embedding_delivery_plan(
 void embedding_delivery_acceptance_to_proto(
     const EmbeddingDeliveryAcceptance& acceptance,
     proto::AcceptEmbeddingDeliveryResponse* response);
+void embedding_delivery_acceptance_to_proto(
+    const EmbeddingDeliveryAcceptance& acceptance,
+    proto::EmbeddingDeliveryAcceptance* proto_acceptance);
 EmbeddingDeliveryAcceptance proto_to_embedding_delivery_acceptance(
     proto::AcceptEmbeddingDeliveryResponse response);
+EmbeddingDeliveryAcceptance proto_to_embedding_delivery_acceptance(
+    proto::EmbeddingDeliveryAcceptance acceptance);
+// A count mismatch yields one UNKNOWN per expected plan.
+std::vector<EmbeddingDeliveryAcceptance>
+proto_to_embedding_delivery_acceptances(
+    proto::AcceptEmbeddingDeliveryResponse response,
+    size_t expected_count);
+
+// Decoded batched Accept; rejected plans keep their placeholder.
+struct EmbeddingDeliveryPlanBatch {
+  std::vector<EmbeddingDeliveryPlan> plans;
+  // Request index of each decoded plan.
+  std::vector<size_t> plan_indices;
+  // One result per request plan, pre-filled as rejected.
+  std::vector<EmbeddingDeliveryAcceptance> results;
+};
+EmbeddingDeliveryPlanBatch proto_to_embedding_delivery_plan_batch(
+    const proto::AcceptEmbeddingDeliveryRequest& request);
+// Merges per-plan acceptances and emits them in request plan order.
+void embedding_delivery_acceptance_batch_to_proto(
+    std::vector<EmbeddingDeliveryAcceptance> acceptances,
+    const std::vector<size_t>& plan_indices,
+    std::vector<EmbeddingDeliveryAcceptance> results,
+    proto::AcceptEmbeddingDeliveryResponse* response);
+using EmbeddingDeliveryBatchCallback =
+    std::function<void(std::vector<EmbeddingDeliveryAcceptance>)>;
+using EmbeddingDeliveryBatchDispatch =
+    std::function<void(std::vector<EmbeddingDeliveryPlan>,
+                       EmbeddingDeliveryBatchCallback)>;
+// Handles a batched Accept RPC when `request.plans_size() > 0`.
+// Returns false for single-plan requests so the caller takes the single path.
+bool handle_batched_accept_embedding_delivery(
+    google::protobuf::RpcController* controller,
+    const proto::AcceptEmbeddingDeliveryRequest& request,
+    proto::AcceptEmbeddingDeliveryResponse* response,
+    google::protobuf::Closure* done,
+    const EmbeddingDeliveryBatchDispatch& dispatch);
 
 void embedding_item_deliveries_to_proto(
     const std::vector<EmbeddingItemDelivery>& items,

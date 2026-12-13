@@ -297,6 +297,12 @@ Worker::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
   return impl_->accept_embedding_delivery_async(std::move(plan));
 }
 
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+Worker::accept_embedding_deliveries_async(
+    std::vector<EmbeddingDeliveryPlan> plans) {
+  return impl_->accept_embedding_deliveries_async(std::move(plans));
+}
+
 bool Worker::shutdown_embedding_resources() {
   return impl_->shutdown_embedding_resources();
 }

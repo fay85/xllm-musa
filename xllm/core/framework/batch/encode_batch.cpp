@@ -28,12 +28,16 @@ void EncodeBatch::add(const std::shared_ptr<EncodeRequest>& request) {
   requests_.emplace_back(request);
 }
 
-std::vector<EncodeBatch> EncodeBatch::split_by_request() const {
-  std::vector<EncodeBatch> batches(requests_.size());
-  for (size_t index = 0; index < requests_.size(); ++index) {
-    batches[index].add(requests_[index]);
-  }
-  return batches;
+std::pair<EncodeBatch, EncodeBatch> EncodeBatch::split_halves() const {
+  CHECK_GE(requests_.size(), 2u);
+  const size_t mid = requests_.size() / 2;
+  EncodeBatch first;
+  EncodeBatch second;
+  first.requests_.assign(requests_.begin(),
+                         requests_.begin() + static_cast<ptrdiff_t>(mid));
+  second.requests_.assign(requests_.begin() + static_cast<ptrdiff_t>(mid),
+                          requests_.end());
+  return {std::move(first), std::move(second)};
 }
 
 ForwardInput EncodeBatch::prepare_forward_input() const {

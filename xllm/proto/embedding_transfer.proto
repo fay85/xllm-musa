@@ -53,11 +53,21 @@ enum EmbeddingAcceptCode {
 
 message AcceptEmbeddingDeliveryRequest {
   EmbeddingDeliveryPlan plan = 1;
+  // Batched plans for one encoder endpoint; responses follow this order.
+  repeated EmbeddingDeliveryPlan plans = 2;
+}
+
+// One per-plan outcome; field numbers match the single-plan response.
+message EmbeddingDeliveryAcceptance {
+  EmbeddingAcceptCode code = 1;
+  string detail = 2;
 }
 
 message AcceptEmbeddingDeliveryResponse {
   EmbeddingAcceptCode code = 1;
   string detail = 2;
+  // Populated by a batched Accept, in request plan order.
+  repeated EmbeddingDeliveryAcceptance acceptances = 3;
 }
 
 message EmbeddingItemDelivery {

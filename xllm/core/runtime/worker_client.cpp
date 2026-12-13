@@ -230,6 +230,12 @@ WorkerClient::accept_embedding_delivery_async(
   NOT_IMPLEMENTED();
 }
 
+folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+WorkerClient::accept_embedding_deliveries_async(
+    const std::vector<EmbeddingDeliveryPlan>& /*plans*/) {
+  NOT_IMPLEMENTED();
+}
+
 folly::SemiFuture<bool> WorkerClient::cancel_embedding_request_async(
     const std::string& /*uid*/) {
   return folly::makeSemiFuture(false);

@@ -57,6 +57,9 @@ class WorkerClient {
   virtual bool shutdown_embedding_resources();
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
+  virtual folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+  accept_embedding_deliveries_async(
+      const std::vector<EmbeddingDeliveryPlan>& plans);
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(const std::string& model_weights_path,

@@ -426,6 +426,32 @@ void EmbeddingDeliveryManager::accept(
   }
 }
 
+void EmbeddingDeliveryManager::accept_batch(
+    std::vector<EmbeddingDeliveryPlan> plans,
+    std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> done) {
+  const TimePoint received_at = std::chrono::steady_clock::now();
+  const size_t count = plans.size();
+  auto completion = std::make_shared<
+      std::function<void(std::vector<EmbeddingDeliveryAcceptance>)>>(
+      std::move(done));
+  if (!post(callback_link_,
+            [plans = std::move(plans), completion, received_at](
+                EmbeddingDeliveryManager& manager) mutable {
+              std::vector<EmbeddingDeliveryAcceptance> results;
+              results.reserve(plans.size());
+              for (auto& plan : plans) {
+                results.emplace_back(
+                    manager.accept_on_control(std::move(plan), received_at));
+              }
+              (*completion)(std::move(results));
+            })) {
+    (*completion)(std::vector<EmbeddingDeliveryAcceptance>(
+        count,
+        EmbeddingDeliveryAcceptance{EmbeddingAcceptCode::REJECTED,
+                                    "embedding delivery is stopped"}));
+  }
+}
+
 bool EmbeddingDeliveryManager::targets_match_source(
     const std::vector<EmbeddingWriteTarget>& targets,
     const torch::Tensor& source) {

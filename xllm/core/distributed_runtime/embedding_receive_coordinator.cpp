@@ -63,40 +63,60 @@ folly::Timekeeper* embedding_receive_timekeeper() {
   return &timekeeper;
 }
 
-class DeliveryClosure final : public google::protobuf::Closure {
+class DeliveryBatchClosure final : public google::protobuf::Closure {
  public:
   void Run() override {
-    std::unique_ptr<DeliveryClosure> owner(this);
+    std::unique_ptr<DeliveryBatchClosure> owner(this);
     if (controller_.Failed()) {
-      done_({EmbeddingAcceptCode::UNKNOWN, controller_.ErrorText()});
+      done_(std::vector<EmbeddingDeliveryAcceptance>(
+          expected_count_,
+          EmbeddingDeliveryAcceptance{EmbeddingAcceptCode::UNKNOWN,
+                                      controller_.ErrorText()}));
       return;
     }
-    done_(proto_to_embedding_delivery_acceptance(std::move(response_)));
+    if (expected_count_ == 1) {
+      done_({proto_to_embedding_delivery_acceptance(std::move(response_))});
+      return;
+    }
+    done_(proto_to_embedding_delivery_acceptances(std::move(response_),
+                                                  expected_count_));
   }
+  size_t expected_count_ = 1;
   std::shared_ptr<brpc::Channel> channel_;
   brpc::Controller controller_;
   proto::AcceptEmbeddingDeliveryRequest request_;
   proto::AcceptEmbeddingDeliveryResponse response_;
-  std::function<void(EmbeddingDeliveryAcceptance)> done_;
+  std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> done_;
 };
 
-void accept_delivery_async(
+void accept_deliveries_async(
     const std::string& endpoint,
-    const EmbeddingDeliveryPlan& plan,
-    std::function<void(EmbeddingDeliveryAcceptance)> done) {
+    const std::vector<EmbeddingDeliveryPlan>& plans,
+    std::function<void(std::vector<EmbeddingDeliveryAcceptance>)> done) {
   std::shared_ptr<brpc::Channel> channel =
       open_embedding_control_channel(endpoint);
   if (channel == nullptr) {
-    done({EmbeddingAcceptCode::REJECTED, "source endpoint is unavailable"});
+    done(std::vector<EmbeddingDeliveryAcceptance>(
+        plans.size(),
+        EmbeddingDeliveryAcceptance{EmbeddingAcceptCode::REJECTED,
+                                    "source endpoint is unavailable"}));
     return;
   }
-  auto call = std::make_unique<DeliveryClosure>();
+  auto call = std::make_unique<DeliveryBatchClosure>();
   call->controller_.set_max_retry(0);
-  embedding_delivery_plan_to_proto(plan, call->request_.mutable_plan());
+  call->expected_count_ = plans.size();
+  if (call->expected_count_ == 1) {
+    embedding_delivery_plan_to_proto(plans.front(),
+                                     call->request_.mutable_plan());
+  } else {
+    for (const auto& plan : plans) {
+      embedding_delivery_plan_to_proto(plan, call->request_.add_plans());
+    }
+  }
   call->channel_ = channel;
   call->done_ = std::move(done);
   proto::EmbeddingControlService_Stub stub(channel.get());
-  DeliveryClosure* pending = call.release();
+  DeliveryBatchClosure* pending = call.release();
   stub.AcceptEmbeddingDelivery(
       &pending->controller_, &pending->request_, &pending->response_, pending);
 }
@@ -456,40 +476,61 @@ void EmbeddingReceiveCoordinator::complete_prepare(
 void EmbeddingReceiveCoordinator::submit_accepts(PendingReceive& receive) {
   const std::string& request_uid = receive.request_uid;
   const std::string& attach_id = receive.attach_id;
-  const std::weak_ptr<CallbackLink> link = callback_link_;
+  if (receive.consumer_state->can_finish()) {
+    progress_cleanup(receive);
+    return;
+  }
+  const auto remaining_budget =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          receive.lease_expires_at - std::chrono::steady_clock::now());
+  if (remaining_budget <= std::chrono::milliseconds::zero()) {
+    fail(receive,
+         {StatusCode::DEADLINE_EXCEEDED, "embedding receive timed out"});
+    return;
+  }
+  struct EndpointAcceptGroup {
+    std::string endpoint;
+    std::vector<size_t> item_indices;
+    std::vector<EmbeddingDeliveryPlan> plans;
+  };
+  std::vector<EndpointAcceptGroup> groups;
+  std::unordered_map<std::string, size_t> group_by_endpoint;
+  groups.reserve(receive.items.size());
   for (size_t index = 0; index < receive.items.size(); ++index) {
-    if (receive.consumer_state->can_finish()) {
-      progress_cleanup(receive);
-      return;
-    }
-    const auto remaining_budget =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            receive.lease_expires_at - std::chrono::steady_clock::now());
-    if (remaining_budget <= std::chrono::milliseconds::zero()) {
-      fail(receive,
-           {StatusCode::DEADLINE_EXCEEDED, "embedding receive timed out"});
-      return;
-    }
     ItemProgress& item = receive.items[index];
     const EmbeddingReceiveItem& descriptor = item.descriptor;
     item.may_write = true;
-    ++receive.inflight_accepts;
-    EmbeddingDeliveryPlan plan{
+    auto [it, inserted] =
+        group_by_endpoint.try_emplace(item.source_endpoint, groups.size());
+    if (inserted) {
+      groups.emplace_back(
+          EndpointAcceptGroup{.endpoint = item.source_endpoint});
+    }
+    EndpointAcceptGroup& group = groups[it->second];
+    group.item_indices.emplace_back(index);
+    group.plans.emplace_back(EmbeddingDeliveryPlan{
         .identity = {request_uid, descriptor.mm_item_index, descriptor.mm_hash},
         .attach_id = attach_id,
         .report_endpoint = report_endpoint_,
         .targets = std::move(item.targets),
-        .remaining_budget = remaining_budget};
-    accept_delivery_async(
-        item.source_endpoint,
-        plan,
-        [link, request_uid = request_uid, attach_id = attach_id, index](
-            EmbeddingDeliveryAcceptance acceptance) mutable {
+        .remaining_budget = remaining_budget});
+  }
+  const std::weak_ptr<CallbackLink> link = callback_link_;
+  for (EndpointAcceptGroup& group : groups) {
+    ++receive.inflight_accepts;
+    accept_deliveries_async(
+        group.endpoint,
+        group.plans,
+        [link,
+         request_uid = request_uid,
+         attach_id = attach_id,
+         item_indices = std::move(group.item_indices)](
+            std::vector<EmbeddingDeliveryAcceptance> acceptances) mutable {
           post(link,
                [request_uid = std::move(request_uid),
                 attach_id = std::move(attach_id),
-                index,
-                acceptance = std::move(acceptance)](
+                item_indices = std::move(item_indices),
+                acceptances = std::move(acceptances)](
                    EmbeddingReceiveCoordinator& coordinator) mutable {
                  PendingReceive* pending =
                      coordinator.find_receive(request_uid);
@@ -498,25 +539,38 @@ void EmbeddingReceiveCoordinator::submit_accepts(PendingReceive& receive) {
                  }
                  CHECK_GT(pending->inflight_accepts, 0u);
                  --pending->inflight_accepts;
-                 if (acceptance.code == EmbeddingAcceptCode::ACCEPTED) {
-                   coordinator.progress_cleanup(*pending);
-                   return;
+                 std::optional<std::string> failure_detail;
+                 for (size_t i = 0; i < item_indices.size(); ++i) {
+                   const size_t item_index = item_indices[i];
+                   EmbeddingDeliveryAcceptance acceptance =
+                       i < acceptances.size()
+                           ? std::move(acceptances[i])
+                           : EmbeddingDeliveryAcceptance{
+                                 EmbeddingAcceptCode::UNKNOWN,
+                                 "missing embedding Accept response"};
+                   if (acceptance.code == EmbeddingAcceptCode::ACCEPTED) {
+                     continue;
+                   }
+                   if (acceptance.code == EmbeddingAcceptCode::REJECTED) {
+                     pending->items[item_index].may_write = false;
+                     if (!failure_detail.has_value()) {
+                       failure_detail = std::move(acceptance.detail);
+                     }
+                     continue;
+                   }
+                   // Preserve settled state if Report arrived before UNKNOWN.
+                   if (!pending->items[item_index].settled &&
+                       !failure_detail.has_value()) {
+                     failure_detail = std::move(acceptance.detail);
+                   }
                  }
-                 if (acceptance.code == EmbeddingAcceptCode::REJECTED) {
-                   pending->items[index].may_write = false;
+                 if (failure_detail.has_value()) {
                    coordinator.fail(
                        *pending,
-                       {StatusCode::UNAVAILABLE, std::move(acceptance.detail)});
+                       {StatusCode::UNAVAILABLE, std::move(*failure_detail)});
                    return;
                  }
-                 // Preserve settled state if Report arrived before UNKNOWN.
-                 if (pending->items[index].settled) {
-                   coordinator.progress_cleanup(*pending);
-                   return;
-                 }
-                 coordinator.fail(
-                     *pending,
-                     {StatusCode::UNAVAILABLE, std::move(acceptance.detail)});
+                 coordinator.progress_cleanup(*pending);
                });
         });
   }

@@ -581,5 +581,45 @@ TEST_F(EmbeddingReceivePoolTest,
   receiver.free("fresh-attach", /*immediate=*/true);
 }
 
+TEST_F(EmbeddingReceivePoolTest, BatchReleaseUnconsumedAndFindBatch) {
+  // Single-item slab: release_unconsumed_shards_batch quarantines until TTL,
+  // after which a follow-up prepare reuses the range.
+  EmbeddingReceivePool receiver(pool_options(16));
+  ASSERT_TRUE(receiver.init(kColumns, kDtype, /*shard_count=*/1));
+  ASSERT_TRUE(
+      receiver.prepare("active-1", kShortQuarantineTtlMs, {embedding(16, 1)})
+          .status.ok());
+  expect_pool_full(receiver);
+
+  const std::array<std::string, 1> release_all{"active-1"};
+  receiver.release_unconsumed_shards_batch({}, release_all);
+  expect_pool_full(receiver);
+  std::this_thread::sleep_for(
+      std::chrono::milliseconds(kShortQuarantineTtlMs + 10));
+
+  ASSERT_TRUE(
+      receiver.prepare("reused-2", kShortQuarantineTtlMs, {embedding(16, 2)})
+          .status.ok());
+
+  ReceivedEmbeddingCache cache;
+  const std::array queries{EmbeddingReceivePool::Acquisition{"reused-2", 0},
+                           EmbeddingReceivePool::Acquisition{"missing", 0}};
+  auto raw_shards = receiver.acquire_received_shards(
+      std::span<const EmbeddingReceivePool::Acquisition>(queries.data(), 1));
+  ASSERT_EQ(raw_shards.size(), 1u);
+  ASSERT_TRUE(raw_shards[0].has_value());
+  const std::vector<EmbeddingReceivePool::Shard> acquired = {*raw_shards[0]};
+  cache.insert_batch(
+      acquired,
+      rebuild_received_embedding_shards(acquired, /*allgather=*/nullptr));
+  receiver.release_received_shards(raw_shards);
+
+  const auto found = cache.find_batch(queries);
+  ASSERT_EQ(found.size(), 2u);
+  EXPECT_TRUE(found[0].has_value());
+  EXPECT_FALSE(found[1].has_value());
+  receiver.free("reused-2", /*immediate=*/true);
+}
+
 }  // namespace
 }  // namespace xllm

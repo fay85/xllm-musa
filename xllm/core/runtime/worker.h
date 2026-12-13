@@ -161,6 +161,8 @@ class Worker {
   void free_embedding_receive(const std::string& attach_id, bool immediate);
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
+  folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+  accept_embedding_deliveries_async(std::vector<EmbeddingDeliveryPlan> plans);
   bool init_embedding_resources();
   bool shutdown_embedding_resources();
 

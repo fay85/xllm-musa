@@ -145,6 +145,9 @@ class CommChannel {
       bool immediate);
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
+  folly::SemiFuture<std::vector<EmbeddingDeliveryAcceptance>>
+  accept_embedding_deliveries_async(
+      const std::vector<EmbeddingDeliveryPlan>& plans);
   folly::SemiFuture<bool> cancel_embedding_request_async(
       const std::string& uid);
   folly::SemiFuture<bool> init_embedding_resources_async();
