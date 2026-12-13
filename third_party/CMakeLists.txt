@@ -39,11 +39,16 @@ if(USE_NPU)
 endif()
 add_subdirectory(Mooncake)
 
+include(mooncake_allocator)
+xllm_configure_mooncake_allocator()
+
 target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include
 )
 
-find_package(yalantinglibs CONFIG REQUIRED)
+if(NOT TARGET yalantinglibs::yalantinglibs)
+  find_package(yalantinglibs CONFIG REQUIRED)
+endif()
 if(TARGET ascend_transport)
   target_link_libraries(ascend_transport PUBLIC yalantinglibs::yalantinglibs)
 endif()
@@ -81,4 +86,3 @@ endif()
 ## -> In modern CMake, the best practice is to explicitly declare a target's dependencies, allowing CMake to automatically determine the correct linking order. 
 ## -> The following code is added to prevent symbol resolution errors when xllm links against mooncake-related static libraries.
 target_link_libraries(mooncake_store PUBLIC transfer_engine cachelib_memory_allocator)
-target_link_libraries(cachelib_memory_allocator PRIVATE Folly::folly glog::glog)

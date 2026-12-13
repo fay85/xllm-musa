@@ -238,8 +238,17 @@ class PrefetchResult final {
         return;
       }
       const bool stopped = worker.state == WorkerState::WAITING_CLOSE;
-      if (!stopped && may_have_started) {
-        worker.unconfirmed_batch = worker.batch_index;
+      if (!stopped) {
+        LOG_EVERY_N(WARNING, 32)
+            << "PREFILL_DIAG event=prefetch_worker_unacknowledged_close"
+            << " request_tag=" << std::hash<std::string>{}(request_.request_id)
+            << " worker=" << worker_index
+            << " worker_state=" << static_cast<uint32_t>(worker.state)
+            << " remaining_workers=" << remaining_workers_
+            << " may_have_started=" << may_have_started;
+        if (may_have_started) {
+          worker.unconfirmed_batch = worker.batch_index;
+        }
       }
       if (!stopped || !worker_ok) {
         failed_ = true;

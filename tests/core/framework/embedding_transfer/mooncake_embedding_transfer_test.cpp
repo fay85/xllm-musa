@@ -53,12 +53,12 @@ TEST(MooncakeEmbeddingTransferTest, WriteWaitsForTerminalStatus) {
           return queries[index] == 1 ? State::PENDING : State::COMPLETED;
         },
         [&](size_t index, bool ok) {
-          EXPECT_EQ(frees, submitted && index == 0 ? 1u : 0u);
+          EXPECT_EQ(frees, !submitted || index == 0 ? 1u : 0u);
           results.emplace_back(index, ok);
         },
         [&] {
-          // A rejected batch completes every task before the release.
-          EXPECT_EQ(results.size(), submitted ? 1u : 2u);
+          // Rejected submission needs synchronous cleanup before callbacks.
+          EXPECT_EQ(results.size(), submitted ? 1u : 0u);
           ++frees;
           return true;
         });

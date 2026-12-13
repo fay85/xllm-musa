@@ -15,6 +15,11 @@ limitations under the License.
 
 #pragma once
 
+// Replica::Descriptor is nested, so its definition is needed here.
+#pragma push_macro("BLOCK_SIZE")
+#include <Mooncake/mooncake-store/include/replica.h>
+#pragma pop_macro("BLOCK_SIZE")
+
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 
 namespace xllm::internal {

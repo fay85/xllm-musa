@@ -26,8 +26,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "Mooncake/mooncake-store/include/utils.h"
-#include "Mooncake/mooncake-store/tests/test_server_helpers.h"
+#pragma push_macro("BLOCK_SIZE")
+#include <Mooncake/mooncake-store/include/embedded_master.h>
+#pragma pop_macro("BLOCK_SIZE")
+
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "tests/core/framework/kv_cache_transfer/kv_cache_store_test_utils.h"
@@ -101,7 +103,7 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
     return config;
   }
 
-  mooncake::testing::InProcMaster local_master_;
+  mooncake::EmbeddedMaster local_master_;
   MooncakeStoreBackend storage_node_;
   KVCacheStoreInitConfig config_;
 };
@@ -140,46 +142,43 @@ TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
   EXPECT_EQ(cache.get_v_cache()[3].count_nonzero().item<int64_t>(), 0);
 }
 
-TEST_F(KVCacheStoreIntegrationTest, ReusesCanonicalBlocksAcrossTopologies) {
+TEST_F(KVCacheStoreIntegrationTest, ReusesCanonicalBlocksWithMatchingSchema) {
   constexpr int64_t kBlockSize = 4;
-  const auto make_index = [](const torch::Tensor& keys) {
+  const auto make_index = [](const torch::Tensor& keys, int64_t block_size) {
     HostCacheStoreGroup group{
         /*layer_ids=*/{0},
         {{KVCacheTensorRole::KEY, keys}},
         {{KVCacheTensorRole::KEY, {{"key", keys[0].nbytes()}}}}};
     HostCacheStoreIndex index;
     index[BlockType::KV].emplace_back(
-        HostCacheStoreEntry{0, "main", {std::move(group)}, kBlockSize});
+        HostCacheStoreEntry{0, "main", {std::move(group)}, block_size});
     return index;
   };
-  config_.kv_split_size = 2;
   const std::vector<BlockTransferInfo> blocks = {make_block_info(98)};
   const torch::Tensor source = torch::arange(8).reshape({1, 1, 8});
   {
     KVCacheStore writer;
-    ASSERT_TRUE(writer.init(config_, make_index(source)));
+    ASSERT_TRUE(writer.init(config_, make_index(source, kBlockSize)));
     ASSERT_EQ(writer.batch_put(blocks), 1U);
   }
   torch::Tensor restored = torch::full_like(source, -1);
   {
     KVCacheStore reader;
-    ASSERT_TRUE(reader.init(config_, make_index(restored)));
+    ASSERT_TRUE(reader.init(config_, make_index(restored, kBlockSize)));
     ASSERT_EQ(reader.batch_get(blocks), 1U);
     EXPECT_TRUE(torch::equal(source, restored));
   }
-  config_.kv_split_size = 1;
   restored.fill_(-1);
   KVCacheStore incompatible;
-  ASSERT_TRUE(incompatible.init(config_, make_index(restored)));
+  ASSERT_TRUE(incompatible.init(config_, make_index(restored, 2 * kBlockSize)));
   EXPECT_EQ(incompatible.batch_get(blocks), 0U);
   EXPECT_TRUE(restored.eq(-1).all().item<bool>());
 }
 
-TEST_F(KVCacheStoreIntegrationTest, MlaReplicaReadsTpZeroPublishedSplit) {
+TEST_F(KVCacheStoreIntegrationTest, CanonicalReplicaReadsPublishedBlock) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   cache.get_k_cache().fill_(23);
   cache.get_v_cache().fill_(47);
-  config_.kv_split_size = 4;
   const std::vector<BlockTransferInfo> infos = {make_block_info(92)};
   {
     KVCacheStore writer;

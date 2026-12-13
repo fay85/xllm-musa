@@ -50,11 +50,12 @@ void wait_for_writes(size_t task_count,
                      const FreeBatch& free_batch) {
   CHECK_GT(task_count, 0u);
   if (!submitted) {
-    // A batch the transport never accepted has no queryable completion.
+    // Submission may have failed after some tasks were dispatched. Require
+    // synchronous cleanup before notifying callers that may reuse buffers.
+    CHECK(free_batch()) << "Mooncake embedding batch release failed";
     for (size_t task_index = 0; task_index < task_count; ++task_index) {
       complete(task_index, /*ok=*/false);
     }
-    CHECK(free_batch()) << "Mooncake embedding batch release failed";
     return;
   }
   using State = mooncake::TransferStatusEnum;
@@ -261,11 +262,18 @@ void MooncakeEmbeddingTransfer::write_batch(
       [&](size_t index, bool ok) { complete(write_indices[index], ok); },
       [&] {
         const auto released = engine->freeBatchID(id);
-        if (!released.ok()) {
-          LOG(ERROR) << "Mooncake embedding free failed: "
-                     << released.message();
+        if (released.ok()) {
+          return true;
         }
-        return released.ok();
+        // On accepted submission, wait_for_writes has observed COMPLETED or
+        // FAILED for every task before calling this. Ascend reports TIMEOUT
+        // instead of FAILED when buffer retirement is unconfirmed.
+        if (submitted.ok() && released.IsBatchCleanupDeferred()) {
+          VLOG(1) << "Mooncake embedding batch descriptor cleanup deferred";
+          return true;
+        }
+        LOG(ERROR) << "Mooncake embedding free failed: " << released.message();
+        return false;
       });
 }
 

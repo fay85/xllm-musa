@@ -12,6 +12,7 @@ from scripts.build_support.go_toolchain import ensure_go_toolchain
 from scripts.logger import logger
 
 _MOONCAKE_DEPENDENCIES_COMMAND = "bash dependencies.sh -y"
+_MSGPACK_CXX_REPO_URL_DEFAULT = "https://gitcode.com/msgpack/msgpack-c.git"
 _GO_DEFAULT_PROXY = "https://proxy.golang.org,direct"
 _MOONCAKE_GO_PROXY = "https://goproxy.cn|https://goproxy.io|direct"
 _MLU_SUBMODULES = (
@@ -397,6 +398,8 @@ def _get_required_dependency_files() -> dict[str, list[str]]:
             ]
         )
 
+    # msgpack-cxx is only needed for optional Mooncake Conductor/KV Events.
+    # Explicit --deps still invokes the full SDK dependency installer.
     return {
         "yalantinglibs": [
             os.path.join(
@@ -422,10 +425,6 @@ def _get_required_dependency_files() -> dict[str, list[str]]:
             "/usr/local/include/xxhash.h",
         ],
         "xxhash-library": [os.path.join(path, "libxxhash.so") for path in library_dirs],
-        "msgpack-cxx": [
-            "/usr/include/msgpack.hpp",
-            "/usr/local/include/msgpack.hpp",
-        ],
     }
 
 
@@ -465,20 +464,27 @@ def _export_cmake_prefix_paths(prefix_paths: list[str]) -> None:
     logger.info(f"✅ Export CMAKE_PREFIX_PATH to environment: {os.environ['CMAKE_PREFIX_PATH']}")
 
 
+def _mooncake_dependency_manual_commands(mooncake_source_dir: str) -> list[str]:
+    # Keep a caller-provided repository URL out of build logs. The shell
+    # expansion resolves the environment value when the command is run.
+    repo_url_fallback = _MSGPACK_CXX_REPO_URL_DEFAULT
+    return [
+        f"cd {shlex.quote(mooncake_source_dir)}",
+        f'MSGPACK_CXX_REPO_URL="${{MSGPACK_CXX_REPO_URL:-{repo_url_fallback}}}" {_MOONCAKE_DEPENDENCIES_COMMAND}',
+    ]
+
+
 def _run_dependencies_script_or_exit(script_path: str) -> None:
     mooncake_source_dir = _get_mooncake_source_dir(script_path)
+    if not os.environ.get("MSGPACK_CXX_REPO_URL"):
+        os.environ["MSGPACK_CXX_REPO_URL"] = _MSGPACK_CXX_REPO_URL_DEFAULT
     if not _run_shell_command(
         _MOONCAKE_DEPENDENCIES_COMMAND,
         cwd=mooncake_source_dir,
         passthrough_output=True,
     ):
         logger.error(f"❌ Run shell command '{_MOONCAKE_DEPENDENCIES_COMMAND}' failed!")
-        _print_manual_check_commands(
-            [
-                f"cd {mooncake_source_dir}",
-                _MOONCAKE_DEPENDENCIES_COMMAND,
-            ]
-        )
+        _print_manual_check_commands(_mooncake_dependency_manual_commands(mooncake_source_dir))
         exit(1)
 
 
@@ -511,6 +517,9 @@ def _ensure_prebuild_dependencies_installed(
 ) -> None:
     mooncake_source_dir = _get_mooncake_source_dir(script_path)
     dependency_files = _get_required_dependency_files()
+    # Mooncake v0.3.14 provides YLT during CMake configuration.
+    if os.path.isfile(os.path.join(mooncake_source_dir, "mooncake-common", "FindYLT.cmake")):
+        dependency_files.pop("yalantinglibs", None)
     missing_dependencies = _collect_missing_dependencies(dependency_files)
     required_go_version = _get_mooncake_go_version(mooncake_source_dir)
     if required_go_version is None:
@@ -535,7 +544,7 @@ def _ensure_prebuild_dependencies_installed(
         missing_dependencies = _collect_missing_dependencies(dependency_files)
         if missing_dependencies:
             logger.error("❌ Some third-party dependencies are still missing after running dependencies.sh:")
-            manual_commands = [f"cd {mooncake_source_dir}", _MOONCAKE_DEPENDENCIES_COMMAND]
+            manual_commands = _mooncake_dependency_manual_commands(mooncake_source_dir)
             for name in sorted(missing_dependencies):
                 logger.error(f"   - {name}")
                 for file_path in missing_dependencies[name]:
@@ -704,10 +713,43 @@ def _ensure_xllm_ops_rebuild_state(device: str) -> None:
         exit(1)
 
 
+def _ensure_openeuler_arm_linker_dependencies() -> None:
+    """Provision the linker inputs used by Folly and FFmpeg on openEuler ARM."""
+    compiler = shlex.split(os.environ.get("CXX") or "c++")
+    libraries = {"libunwind.so": "libunwind-devel", "libatomic.so": "libatomic"}
+
+    def missing_libraries() -> list[str]:
+        missing = []
+        for library in libraries:
+            ok, path, error = _run_command([*compiler, f"-print-file-name={library}"])
+            if not ok:
+                raise RuntimeError(f"Failed to query {library} with the C++ compiler: {error}")
+            if path == library or not os.path.isfile(path):
+                missing.append(library)
+        return missing
+
+    missing = missing_libraries()
+    if not missing:
+        return
+    install = ["dnf", "install", "-y", *(libraries[library] for library in missing)]
+    if os.geteuid() != 0:
+        raise RuntimeError(f"Missing linker inputs: {', '.join(missing)}. Install with: sudo {shlex.join(install)}")
+    logger.info("Installing openEuler ARM linker dependencies: %s", ", ".join(missing))
+    ok, _, error = _run_command(install, passthrough_output=True)
+    if not ok:
+        raise RuntimeError(f"Failed to install linker dependencies with {shlex.join(install)}: {error}")
+    missing = missing_libraries()
+    if missing:
+        raise RuntimeError(f"Linker inputs still missing after installation: {', '.join(missing)}")
+
+
 def pre_build(device: str, force_dependencies: bool = False) -> None:
     script_path = get_base_dir()
 
     _ensure_git_safe_directory_or_exit(_get_mooncake_source_dir(script_path))
     _prepare_submodules_or_exit(script_path, device)
+    if device == "npu" and platform.system() == "Linux" and get_cpu_arch() == "arm":
+        if platform.freedesktop_os_release().get("ID", "").lower() == "openeuler":
+            _ensure_openeuler_arm_linker_dependencies()
     _ensure_prebuild_dependencies_installed(script_path, force_install=force_dependencies)
     _ensure_xllm_ops_rebuild_state(device)

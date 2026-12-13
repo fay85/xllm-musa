@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <utility>
@@ -247,6 +248,7 @@ void WorkerPrefetchSession::on_failed(brpc::StreamId id,
 void WorkerPrefetchSession::on_closed(brpc::StreamId /*id*/) {
   std::shared_ptr<WorkerPrefetchSession> self = shared_from_this();
   std::optional<PrefetchSessionReport> report;
+  bool active_get = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!finished_) {
@@ -256,9 +258,15 @@ void WorkerPrefetchSession::on_closed(brpc::StreamId /*id*/) {
     }
     state_ = State::CLOSED;
     stream_closed_ = true;
+    active_get = batch_running_;
     report = report_ready();
     keepalive_.reset();
     closed_.notify_all();
+  }
+  if (active_get) {
+    LOG_EVERY_N(WARNING, 16)
+        << "PREFILL_DIAG event=worker_stream_closed_during_get"
+        << " request_tag=" << std::hash<std::string>{}(request_.request_id);
   }
   report_metrics(report);
 }
@@ -347,6 +355,15 @@ void WorkerPrefetchSession::run_batch() {
       close_after_result = stop_after_batch_;
       state_ = close_after_result ? State::COMPLETED : State::WAITING_DECISION;
     }
+  }
+  if (session_finished || !valid_result || call_us >= 1000000) {
+    LOG_EVERY_N(WARNING, 32)
+        << "PREFILL_DIAG event=worker_store_get_return"
+        << " request_tag=" << std::hash<std::string>{}(request_.request_id)
+        << " batch_index=" << batch_index << " blocks=" << block_count
+        << " elapsed_us=" << call_us << " read_bytes=" << get_stats.read_bytes
+        << " valid_result=" << valid_result
+        << " stream_finished_before_get=" << session_finished;
   }
   if (session_finished) {
     report_metrics(report);

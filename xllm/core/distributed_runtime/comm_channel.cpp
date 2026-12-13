@@ -573,11 +573,20 @@ class ClientStreamReceiver final : public brpc::StreamInputHandler {
     return 0;
   }
 
-  void on_idle_timeout(brpc::StreamId id) override { fail_and_close(id); }
+  void on_idle_timeout(brpc::StreamId id) override {
+    LOG_EVERY_N(WARNING, 32)
+        << "PREFILL_DIAG event=prefetch_stream_idle_timeout"
+        << " worker=" << worker_index_
+        << " worker_io_retirement_confirmed=false";
+    fail_and_close(id);
+  }
 
   void on_failed(brpc::StreamId /*id*/,
-                 int /*error_code*/,
+                 int error_code,
                  const std::string& /*error_text*/) override {
+    LOG_EVERY_N(WARNING, 32)
+        << "PREFILL_DIAG event=prefetch_stream_error"
+        << " worker=" << worker_index_ << " error_code=" << error_code;
     result_->mark_worker_failed();
   }
 

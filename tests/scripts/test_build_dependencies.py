@@ -12,6 +12,7 @@
 # limitations under the License.
 
 import os
+import shlex
 import tempfile
 import unittest
 from unittest import mock
@@ -24,7 +25,6 @@ class BuildDependenciesTest(unittest.TestCase):
         with mock.patch.object(utils.sysconfig, "get_config_var", return_value="x86_64-linux-gnu"):
             dependencies = utils._get_required_dependency_files()
 
-        self.assertIn("/usr/include/msgpack.hpp", dependencies["msgpack-cxx"])
         self.assertIn("/usr/include/xxhash.h", dependencies["xxhash-header"])
         self.assertIn(
             "/usr/lib/x86_64-linux-gnu/libxxhash.so",
@@ -76,6 +76,64 @@ class BuildDependenciesTest(unittest.TestCase):
             passthrough_output=True,
         )
 
+    def test_dependency_failures_print_repository_override(self) -> None:
+        for repo_url in (None, "", "https://mirror.example/msgpack-c.git?name=a b&tag='c'"):
+            for script_succeeds in (False, True):
+                environment = {} if repo_url is None else {"MSGPACK_CXX_REPO_URL": repo_url}
+                with (
+                    self.subTest(repo_url=repo_url, script_succeeds=script_succeeds),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(utils, "_run_shell_command", return_value=script_succeeds),
+                    mock.patch.object(
+                        utils, "_get_required_dependency_files", return_value={"fmt": ["/missing/fmt.h"]}
+                    ),
+                    mock.patch.object(utils, "_get_mooncake_go_version", return_value="1.26.10"),
+                    mock.patch.object(utils, "ensure_go_toolchain") as ensure_go,
+                    mock.patch.object(utils, "_print_manual_check_commands") as manual,
+                ):
+                    with self.assertRaises(SystemExit):
+                        utils._ensure_prebuild_dependencies_installed("/repo with spaces")
+
+                    ensure_go.assert_called_once_with("1.26.10")
+                    effective_repo_url = repo_url or utils._MSGPACK_CXX_REPO_URL_DEFAULT
+                    self.assertEqual(os.environ["MSGPACK_CXX_REPO_URL"], effective_repo_url)
+                    manual.assert_called_once()
+                    commands = manual.call_args.args[0]
+                    self.assertEqual(shlex.split(commands[0]), ["cd", "/repo with spaces/third_party/Mooncake"])
+                    self.assertEqual(
+                        shlex.split(commands[1]),
+                        [
+                            "MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-"
+                            + utils._MSGPACK_CXX_REPO_URL_DEFAULT
+                            + "}",
+                            "bash",
+                            "dependencies.sh",
+                            "-y",
+                        ],
+                    )
+                    if repo_url:
+                        self.assertNotIn(repo_url, commands[1])
+                    expected_checks = ["test -f /missing/fmt.h"] if script_succeeds else []
+                    self.assertEqual(commands[2:], expected_checks)
+
+    def test_manual_mooncake_commands_without_repository_override(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            commands = utils._mooncake_dependency_manual_commands("/repo with spaces")
+        self.assertEqual(
+            shlex.split(commands[1])[0],
+            "MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-"
+            + utils._MSGPACK_CXX_REPO_URL_DEFAULT
+            + "}",
+        )
+
+    def test_manual_mooncake_commands_do_not_log_credentialed_url(self) -> None:
+        secret_url = "https://user:secret@mirror.example/msgpack-c.git"
+        with mock.patch.dict(os.environ, {"MSGPACK_CXX_REPO_URL": secret_url}, clear=True):
+            commands = utils._mooncake_dependency_manual_commands("/repo")
+        self.assertNotIn("user", commands[1])
+        self.assertNotIn("secret", commands[1])
+        self.assertNotIn(secret_url, commands[1])
+
     def test_prebuild_skips_installed_mooncake_dependencies(self) -> None:
         with (
             mock.patch.dict(os.environ, {}, clear=True),
@@ -90,6 +148,51 @@ class BuildDependenciesTest(unittest.TestCase):
             self.assertEqual(os.environ["GOPROXY"], utils._MOONCAKE_GO_PROXY)
             ensure_go.assert_called_once_with("1.26.10")
         run.assert_not_called()
+
+    def test_default_prebuild_does_not_install_optional_msgpack(self) -> None:
+        def dependency_is_installed(candidate_files: list[str]) -> bool:
+            return all(not path.endswith("/msgpack.hpp") for path in candidate_files)
+
+        with (
+            mock.patch.object(utils, "_is_dependency_installed", side_effect=dependency_is_installed),
+            mock.patch.object(utils, "_get_mooncake_go_version", return_value="1.26.10"),
+            mock.patch.object(utils, "ensure_go_toolchain"),
+            mock.patch.object(utils, "_export_mooncake_go_proxy"),
+            mock.patch.object(utils, "_export_cmake_prefix_paths"),
+            mock.patch.object(utils, "_run_dependencies_script_or_exit") as install,
+        ):
+            utils._ensure_prebuild_dependencies_installed("/repo")
+
+        install.assert_not_called()
+
+    def test_openeuler_arm_linker_prerequisites_install_only_missing_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            unwind = os.path.join(temp_dir, "libunwind.so")
+            atomic = os.path.join(temp_dir, "libatomic.so")
+            open(atomic, "w", encoding="utf-8").close()
+
+            def run_command(args: list[str], **kwargs: object) -> tuple[bool, str, str]:
+                if args == ["dnf", "install", "-y", "libunwind-devel"]:
+                    open(unwind, "w", encoding="utf-8").close()
+                    return True, "", ""
+                return (
+                    True,
+                    {"-print-file-name=libunwind.so": unwind, "-print-file-name=libatomic.so": atomic}[args[-1]],
+                    "",
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"CXX": "c++"}),
+                mock.patch.object(utils.os, "geteuid", return_value=0),
+                mock.patch.object(utils, "_run_command", side_effect=run_command) as run,
+            ):
+                utils._ensure_openeuler_arm_linker_dependencies()
+                utils._ensure_openeuler_arm_linker_dependencies()
+
+            self.assertEqual(
+                [call.args[0] for call in run.call_args_list if call.args[0][0] == "dnf"],
+                [["dnf", "install", "-y", "libunwind-devel"]],
+            )
 
     def test_go_is_selected_before_dependencies_script(self) -> None:
         calls = mock.Mock()

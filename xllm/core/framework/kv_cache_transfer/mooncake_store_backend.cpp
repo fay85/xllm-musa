@@ -13,9 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "framework/kv_cache_transfer/mooncake_store_backend.h"
+
+#pragma push_macro("BLOCK_SIZE")
+#include <Mooncake/mooncake-store/include/real_client.h>
+#pragma pop_macro("BLOCK_SIZE")
+
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <exception>
 #include <limits>
 #include <utility>
@@ -23,6 +31,61 @@ limitations under the License.
 #include "framework/kv_cache_transfer/mooncake_store_backend_internal.h"
 
 namespace xllm {
+namespace {
+
+// Capture the start even if the worker disappears before it can report a
+// result. Subsequent fast requests stay off the logging path.
+bool claim_first_store_call(std::atomic<bool>& seen) {
+  // The load skips repeated read-modify-write traffic after the first claim.
+  return !seen.load(std::memory_order_relaxed) &&
+         !seen.exchange(true, std::memory_order_relaxed);
+}
+
+class StoreCallDiagnostic final {
+ public:
+  StoreCallDiagnostic(const char* operation, size_t key_count, bool first)
+      : operation_(operation), key_count_(key_count), first_(first) {
+    LOG_IF(INFO, first_) << "PREFILL_DIAG event=store_sdk_begin op="
+                         << operation_ << " keys=" << key_count_;
+  }
+
+  ~StoreCallDiagnostic() {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start_);
+    if (first_) {
+      LOG(INFO) << "PREFILL_DIAG event=store_sdk_end op=" << operation_
+                << " keys=" << key_count_ << " sdk_returned=" << returned_
+                << " successful_keys=" << successful_keys_
+                << " elapsed_ms=" << elapsed.count();
+    } else if (!returned_ || elapsed >= std::chrono::milliseconds(500)) {
+      LOG_EVERY_N(WARNING, 32)
+          << "PREFILL_DIAG event=store_sdk_slow_or_error op=" << operation_
+          << " keys=" << key_count_ << " sdk_returned=" << returned_
+          << " successful_keys=" << successful_keys_
+          << " elapsed_ms=" << elapsed.count();
+    }
+  }
+
+  void mark_returned(size_t successful_keys) {
+    returned_ = true;
+    successful_keys_ = successful_keys;
+  }
+
+ private:
+  const char* operation_;
+  size_t key_count_;
+  bool first_;
+  bool returned_ = false;
+  size_t successful_keys_ = 0;
+  const std::chrono::steady_clock::time_point start_ =
+      std::chrono::steady_clock::now();
+};
+
+}  // namespace
+
+static_assert(mooncake::RealClient::kOwnedStoreTransferVersion >= 1,
+              "The paired Mooncake Store SDK with owned transfer buffers and "
+              "I/O admission deadlines is required");
 
 MooncakeStoreBackend::~MooncakeStoreBackend() { unregister_ranges(); }
 
@@ -57,7 +120,17 @@ bool MooncakeStoreBackend::init(
       client_ptr_.reset();
       return false;
     }
-    rep_config_.replica_num = config.replica_num;
+    // These buffers are registered host KV tensors. Keep the caller's block
+    // memory out of any classic RDMA work that survives a Store timeout.
+    if (config.protocol == "rdma" &&
+        !client_ptr_->enable_classic_rdma_host_buffer_staging()) {
+      LOG(ERROR) << "Mooncake Store cannot pre-register protected Host KV "
+                    "staging for classic RDMA: client="
+                 << config.localhost_name << " devices=" << config.rdma_devices;
+      client_ptr_.reset();
+      return false;
+    }
+    replica_num_ = config.replica_num;
     registered_ranges_.reserve(unique->size());
     for (const StoreRegisteredRange& range : *unique) {
       const int register_result =
@@ -103,9 +176,14 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
     all_sizes.emplace_back(buffer.sizes);
   }
 
+  static std::atomic<bool> put_seen{false};
+  StoreCallDiagnostic diagnostic(
+      "put", keys.size(), claim_first_store_call(put_seen));
   try {
+    mooncake::ReplicateConfig rep_config;
+    rep_config.replica_num = static_cast<size_t>(replica_num_);
     const std::vector<int> results = client_ptr_->batch_put_from_multi_buffers(
-        keys, all_buffers, all_sizes, rep_config_);
+        keys, all_buffers, all_sizes, rep_config);
     if (results.size() > keys.size()) {
       LOG(ERROR) << "Mooncake Put returned extra result items.";
     }
@@ -114,6 +192,7 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
       statuses[result_index] =
           internal::put_succeeded(results[result_index]) ? 1 : 0;
     }
+    diagnostic.mark_returned(std::count(statuses.begin(), statuses.end(), 1));
   } catch (const std::exception& error) {
     LOG(ERROR) << "Mooncake Put failed: " << error.what();
   } catch (...) {
@@ -176,6 +255,9 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
   // true selects Mooncake's endpoint-grouped BatchGet, which submits one RDMA
   // batch per transport endpoint. A failure in that group fails every key on
   // the same endpoint. This path accepts memory replicas only.
+  static std::atomic<bool> get_seen{false};
+  StoreCallDiagnostic diagnostic(
+      "get", get_keys.size(), claim_first_store_call(get_seen));
   const std::vector<int> results = client_ptr_->batch_get_into_multi_buffers(
       get_keys, all_buffers, all_sizes, /*prefer_same_node=*/true);
   if (results.size() != get_keys.size()) {
@@ -189,6 +271,8 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
   for (size_t index = 0; index < request_indices.size(); ++index) {
     statuses[request_indices[index]] = get_results[index];
   }
+  diagnostic.mark_returned(
+      std::count(get_results.begin(), get_results.end(), 1));
   return statuses;
 }
 

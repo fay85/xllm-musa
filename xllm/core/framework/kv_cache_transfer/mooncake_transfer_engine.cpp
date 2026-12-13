@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -222,65 +223,72 @@ enum class BatchRetirement {
 };
 
 constexpr std::chrono::seconds kBatchRetirementDeadline{30};
-// Back off while the batch stays busy: a stuck transfer would otherwise issue
-// up to 4096 status queries plus one free per 100us for the whole deadline.
+// Poll status before releasing the handle: with the paired SDK, freeBatchID
+// on a busy batch transfers cleanup ownership and closes I/O admission. It is
+// no longer a non-destructive way to check whether the batch is still busy.
 constexpr std::chrono::microseconds kBatchRetirementPollMin{100};
 constexpr std::chrono::microseconds kBatchRetirementPollMax{10000};
 
-// getBatchTransferStatus reports FAILED as soon as one task fails, while its
-// siblings may still be writing into the caller's buffers. Poll every task and
-// use freeBatchID as the retirement signal. A failure with any sibling still
-// running, a timed-out slice, or an unbounded wait all mean the caller must
-// lease the affected ranges instead of returning them to the free pool.
 BatchRetirement wait_batch_and_free(TransferEngine* engine,
                                     BatchID batch_id,
                                     size_t task_count) {
   const auto started_at = std::chrono::steady_clock::now();
-  bool failed = false;
   std::chrono::microseconds poll_interval = kBatchRetirementPollMin;
+  bool failed = false;
+  bool unsafe = false;
+  bool deadline_exceeded = false;
   while (true) {
-    bool unsafe = false;
+    bool pending = false;
     for (size_t task_id = 0; task_id < task_count; ++task_id) {
-      TransferStatus status;
-      const mooncake::Status queried =
-          engine->getTransferStatus(batch_id, task_id, status);
-      if (!queried.ok()) {
-        failed = true;
-        continue;
-      }
-      if (status.s == TransferStatusEnum::TIMEOUT) {
+      TransferStatus status{};
+      const auto queried = engine->getTransferStatus(batch_id, task_id, status);
+      if (!queried.ok() || status.s == TransferStatusEnum::TIMEOUT ||
+          status.s == TransferStatusEnum::INVALID ||
+          status.s == TransferStatusEnum::CANCELED) {
         unsafe = true;
       } else if (status.s == TransferStatusEnum::FAILED) {
         failed = true;
+      } else if (status.s != TransferStatusEnum::COMPLETED) {
+        pending = true;
       }
     }
-    const mooncake::Status freed = engine->freeBatchID(batch_id);
-    if (unsafe) {
-      return BatchRetirement::UNSAFE;
-    }
-    if (freed.ok()) {
-      return failed ? BatchRetirement::FAILED_RETIRED
-                    : BatchRetirement::RETIRED;
-    }
-    if (!freed.IsBatchBusy()) {
-      LOG(ERROR) << "Mooncake batch cleanup failed, batch=" << batch_id
-                 << ", status=" << freed.ToString();
-      return BatchRetirement::UNSAFE;
-    }
-    if (failed) {
-      // A terminal failure with siblings still running cannot prove those
-      // siblings stopped touching the buffers; fail fast and lease them.
-      return BatchRetirement::UNSAFE;
-    }
-    if (std::chrono::steady_clock::now() - started_at >=
-        kBatchRetirementDeadline) {
-      LOG(ERROR) << "Mooncake batch retirement deadline exceeded, batch="
-                 << batch_id << ", tasks=" << task_count;
-      return BatchRetirement::UNSAFE;
+    if (unsafe || !pending) break;
+    deadline_exceeded = std::chrono::steady_clock::now() - started_at >=
+                        kBatchRetirementDeadline;
+    if (failed || deadline_exceeded) {
+      unsafe = true;
+      break;
     }
     std::this_thread::sleep_for(poll_interval);
     poll_interval = std::min(poll_interval * 2, kBatchRetirementPollMax);
   }
+
+  const auto freed = engine->freeBatchID(batch_id);
+  if (!freed.ok() && !freed.IsBatchCleanupDeferred()) {
+    LOG(ERROR) << "Mooncake batch cleanup failed, batch=" << batch_id
+               << ", cleanup=" << freed.ToString();
+    return BatchRetirement::UNSAFE;
+  }
+  if (unsafe) {
+    if (deadline_exceeded) {
+      LOG(ERROR) << "Mooncake batch retirement deadline exceeded, batch="
+                 << batch_id << ", cleanup=" << freed.ToString();
+    } else {
+      LOG(WARNING) << "Mooncake batch retirement unconfirmed, batch="
+                   << batch_id << ", cleanup=" << freed.ToString();
+    }
+    // Freeing the batch handle is not evidence that a timed-out task stopped
+    // touching its buffers. The caller's reservation covers the whole batch.
+    return BatchRetirement::UNSAFE;
+  }
+  // All tasks reported COMPLETED on the success path. The SDK can still defer
+  // descriptor reclamation while a completion callback holds a metadata pin.
+  // On failure, require synchronous cleanup as well as terminal statuses.
+  if (failed) {
+    return freed.ok() ? BatchRetirement::FAILED_RETIRED
+                      : BatchRetirement::UNSAFE;
+  }
+  return BatchRetirement::RETIRED;
 }
 
 }  // namespace
@@ -1375,21 +1383,42 @@ bool MooncakeTransferEngine::move_memory_regions(
                                                entries.begin() + end);
     const size_t task_count = batch_entries.size();
     const BatchID batch_id = engine->allocateBatchID(task_count);
-    const auto submitted = MoveObservation::Clock::now();
-    const mooncake::Status submit_status =
-        engine->submitTransfer(batch_id, batch_entries);
-    if (!submit_status.ok()) {
+    if (batch_id == mooncake::INVALID_BATCH_ID ||
+        batch_id == static_cast<BatchID>(ERR_MEMORY)) {
+      LOG(ERROR) << "Cannot allocate Mooncake byte-region batch";
+      COUNTER_INC(mooncake_transfer_failed_total);
+      return false;
+    }
+    const auto submission_started = MoveObservation::Clock::now();
+    bool submitted = false;
+    try {
+      const auto submit_status =
+          engine->submitTransfer(batch_id, batch_entries);
+      submitted = submit_status.ok();
+      if (!submitted) {
+        LOG(ERROR) << "submit byte regions failed, batch=" << batch_id
+                   << ", regions=[" << begin << "," << end << ")"
+                   << ", status=" << submit_status.ToString();
+      }
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "submit byte regions threw, batch=" << batch_id
+                 << ", regions=[" << begin << "," << end << ")"
+                 << ", error=" << error.what();
+    } catch (...) {
+      LOG(ERROR) << "submit byte regions threw an unknown exception, batch="
+                 << batch_id << ", regions=[" << begin << "," << end << ")";
+    }
+    if (!submitted) {
       if (observation) {
-        observation->finish_batch(
-            submitted, MoveObservation::Clock::now(), batch_entries, "submit");
+        observation->finish_batch(submission_started,
+                                  MoveObservation::Clock::now(),
+                                  batch_entries,
+                                  "submit");
       }
       // A failed submit can leave unsubmitted tasks with zero slices, which
       // status queries report as COMPLETED; no retirement can be proven for
       // entries whose submission was rejected. Match the pre-existing failure
       // contract: one cleanup attempt, then fail without waiting.
-      LOG(ERROR) << "submit byte regions failed, batch=" << batch_id
-                 << ", regions=[" << begin << "," << end << ")"
-                 << ", status=" << submit_status.ToString();
       const mooncake::Status free_status = engine->freeBatchID(batch_id);
       if (!free_status.ok()) {
         LOG(ERROR) << "submit-failed batch cleanup deferred, batch=" << batch_id
@@ -1405,7 +1434,7 @@ bool MooncakeTransferEngine::move_memory_regions(
         wait_batch_and_free(engine, batch_id, task_count);
     if (observation) {
       observation->finish_batch(
-          submitted,
+          submission_started,
           MoveObservation::Clock::now(),
           batch_entries,
           retirement == BatchRetirement::RETIRED ? nullptr : "completion");
@@ -1414,8 +1443,14 @@ bool MooncakeTransferEngine::move_memory_regions(
       if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {
         *unsafe = true;
       }
-      LOG(ERROR) << "MoonCake byte-region batch failed, batch=" << batch_id
-                 << ", regions=[" << begin << "," << end << ")"
+      LOG(ERROR) << "PREFILL_DIAG event=pd_transfer_batch_failed"
+                 << ", operation="
+                 << (move_opcode == MoveOpcode::READ ? "read" : "write")
+                 << ", tasks=" << task_count << ", elapsed_us="
+                 << static_cast<int64_t>(transfer_timer.elapsed_seconds() *
+                                         1000000.0)
+                 << ", batch=" << batch_id << ", regions=[" << begin << ","
+                 << end << ")"
                  << ", retired="
                  << (retirement == BatchRetirement::FAILED_RETIRED);
       COUNTER_INC(mooncake_transfer_failed_total);

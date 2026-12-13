@@ -400,19 +400,26 @@ def _stage_triton_jit_scripts(base_dir: str, extdir: str) -> None:
     logger.info(f"Staged triton_jit compile script into {dest_dir}")
 
 
-def _get_cmake_library(cmake_dir: str, variable: str) -> str:
+def _get_cmake_library(cmake_dir: str, variable: str, fallback_variable: str | None = None) -> str:
     cache_path = os.path.join(cmake_dir, "CMakeCache.txt")
     try:
         with open(cache_path, encoding="utf-8") as cache_file:
-            prefix = f"{variable}:FILEPATH="
-            for line in cache_file:
-                if line.startswith(prefix):
-                    library = line[len(prefix) :].strip()
-                    if library and not library.endswith("-NOTFOUND"):
-                        return library
-                    break
+            cache_lines = cache_file.readlines()
     except OSError as error:
         raise RuntimeError(f"Failed to read CMake cache {cache_path}: {error}") from error
+
+    for candidate in (variable, fallback_variable):
+        if candidate is None:
+            continue
+        prefix = f"{candidate}:FILEPATH="
+        for line in cache_lines:
+            if line.startswith(prefix):
+                library = line[len(prefix) :].strip()
+                if library and not library.endswith("-NOTFOUND"):
+                    return library
+                # A present but unresolved current key must not use a stale
+                # library left under the legacy key by an earlier build.
+                raise RuntimeError(f"CMake did not resolve {candidate} in {cache_path}")
 
     raise RuntimeError(f"CMake did not resolve {variable} in {cache_path}")
 
@@ -425,11 +432,26 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
     must carry its soname for deployment on images without liburing installed.
     The binaries' ``$ORIGIN`` rpath resolves these copies beside them.
     """
-    uring_library = _get_cmake_library(cmake_dir, "URING_LIB")
+    uring_library = _get_cmake_library(cmake_dir, "MOONCAKE_LIBURING_LIBRARY", "URING_LIB")
     resolved_uring_library = os.path.realpath(uring_library)
-    if not os.path.basename(resolved_uring_library).startswith("liburing.so.2"):
+    if not os.path.isfile(resolved_uring_library):
+        raise RuntimeError(f"Mooncake runtime library was not found: {resolved_uring_library}")
+    try:
+        dynamic_section = subprocess.run(
+            ["readelf", "-d", resolved_uring_library],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"Failed to inspect Mooncake runtime ELF: {resolved_uring_library}") from error
+    soname_match = re.search(r"\(SONAME\)\s+Library soname: \[([^]]+)\]", dynamic_section)
+    resolved_soname = soname_match.group(1) if soname_match else ""
+    if resolved_soname != "liburing.so.2":
         raise RuntimeError(
-            f"Mooncake requires liburing.so.2, but CMake resolved an incompatible library: {uring_library}"
+            f"Mooncake requires DT_SONAME liburing.so.2, but CMake resolved "
+            f"{uring_library} with SONAME {resolved_soname or '<absent>'}"
         )
 
     libraries = {
