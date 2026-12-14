@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "processors/cacheable_multimodal_processor.h"
 #include "processors/glm4v_image_processor.h"
 #include "processors/glm4v_video_processor.h"
 #include "processors/kimi25_image_processor.h"
@@ -521,6 +522,101 @@ TEST(MultimodalProcessorTest, MiniCpmSlicesAndPromptShareConfiguration) {
     }
     EXPECT_EQ(unknown_count, pixels->size() * 4);
   }
+}
+
+TEST(MultimodalProcessorTest,
+     CacheableProcessorUuidHitSkipsDownloadAndForwardsSelector) {
+  constexpr char kTinyPngDataUrl[] =
+      "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMB"
+      "AQBb2/lEAAAAAElFTkSuQmCC";
+
+  class StubProcessor final : public MultimodalProcessorBase {
+   public:
+    StubProcessor() : MultimodalProcessorBase(/*tokenizer=*/nullptr) {}
+    bool process_prompt(std::string& /*prompt*/,
+                        MMData& /*mm_data*/,
+                        std::vector<int32_t>& /*token_ids*/) override {
+      return true;
+    }
+    VideoFrameSelector video_frame_selector() const override {
+      ++selector_calls_;
+      return {};
+    }
+    bool process_multimodal(const MMInput& inputs,
+                            MMData& data) const override {
+      ++process_calls_;
+      MMItemVec items;
+      items.reserve(inputs.size());
+      for (const MMInputItem& input : inputs.items()) {
+        MMDataItem item(static_cast<MMType::Value>(input.type));
+        item.add("pixel_values", torch::ones({1, 3}));
+        items.emplace_back(std::move(item));
+      }
+      data.set(MMType::IMAGE, std::move(items));
+      assign_mm_hash_keys(inputs, data);
+      return true;
+    }
+    int32_t selector_calls() const { return selector_calls_; }
+    int32_t process_calls() const { return process_calls_; }
+
+   private:
+    mutable int32_t selector_calls_ = 0;
+    mutable int32_t process_calls_ = 0;
+  };
+
+  auto inner = std::make_unique<StubProcessor>();
+  const StubProcessor* inner_ptr = inner.get();
+  CacheableMultimodalProcessor processor(std::move(inner),
+                                         /*max_cache_items=*/8);
+
+  auto make_msg = [](MMContent content, const std::string& uuid) {
+    content.uuid = uuid;
+    return std::vector<Message>{{"user", MMContentVec{std::move(content)}}};
+  };
+
+  MMData out;
+  ASSERT_TRUE(
+      processor
+          .process_mm_input(
+              make_msg({"image_url", ImageURL{.url = kTinyPngDataUrl}}, "u1"),
+              BinaryPayload(),
+              out)
+          .ok());
+  EXPECT_EQ(inner_ptr->selector_calls(), 1);
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+
+  ASSERT_TRUE(
+      processor
+          .process_mm_input(
+              make_msg({"image_url", ImageURL{.url = "invalid://skip"}}, "u1"),
+              BinaryPayload(),
+              out)
+          .ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+  EXPECT_TRUE(out.items<MMItemVec>().front().state().schedule_data().key ==
+              hash_string("u1"));
+
+  EXPECT_EQ(
+      processor
+          .process_mm_input(
+              make_msg({"video_url", VideoURL{.url = "invalid://skip"}}, "u1"),
+              BinaryPayload(),
+              out)
+          .code(),
+      StatusCode::INVALID_ARGUMENT);
+
+  MMContent img("image_url", ImageURL{.url = kTinyPngDataUrl});
+  img.uuid = "u2";
+  MMContent vid("video_url", VideoURL{.url = "invalid://skip"});
+  vid.uuid = "u2";
+  EXPECT_EQ(processor
+                .process_mm_input(
+                    {{"user", MMContentVec{std::move(img), std::move(vid)}}},
+                    BinaryPayload(),
+                    out)
+                .code(),
+            StatusCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

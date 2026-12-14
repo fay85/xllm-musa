@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -83,6 +84,7 @@ class MMInput {
   size_t size() const { return items_.size(); }
 
   const std::vector<MMInputItem>& items() const { return items_; }
+  std::vector<MMInputItem>& mutable_items() { return items_; }
 
   void insert(const std::vector<MMInputItem>& inputs) {
     items_.insert(items_.end(), inputs.begin(), inputs.end());
@@ -93,6 +95,10 @@ class MMInput {
                   std::make_move_iterator(inputs.begin()),
                   std::make_move_iterator(inputs.end()));
   }
+
+  void reserve(size_t count) { items_.reserve(count); }
+
+  void insert(MMInputItem input) { items_.emplace_back(std::move(input)); }
 
   std::vector<torch::Tensor> get_decode_data(MMType type) const {
     std::vector<torch::Tensor> vec;
@@ -161,25 +167,35 @@ inline const char* MMErrToString(MMErrCode code) {
 
 class MMHandlerSet;
 class ThreadPool;
+
 class MMInputTransfer {
  public:
   explicit MMInputTransfer(const VideoFrameSelector& select_frames = {});
   ~MMInputTransfer();
 
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);
+  MMErrCode trans(const std::vector<Message>& messages,
+                  MMInput& inputs,
+                  const std::vector<bool>& skip_items);
 
  private:
   MMErrCode process_item(const MMContent& content,
                          MMInputItem& input,
                          const BinaryPayload& payload);
+  MMErrCode trans_impl(const std::vector<Message>& messages,
+                       MMInput& inputs,
+                       const std::vector<bool>* skip_items);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
-                           const BinaryPayload& payload);
-  MMErrCode trans(const MMContentVec& mmc,
-                  std::vector<MMInputItem>& inputs,
-                  const BinaryPayload& payload);
+                           const BinaryPayload& payload,
+                           const std::vector<bool>* skip_items,
+                           size_t item_offset);
+
+  // Lazily creates threadpool_ on first use.
+  ThreadPool& pool();
 
   std::unique_ptr<MMHandlerSet> mm_handlers_;
+  std::once_flag pool_once_;
   std::unique_ptr<ThreadPool> threadpool_;
 };
 

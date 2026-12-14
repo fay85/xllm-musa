@@ -36,7 +36,6 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "core/framework/multimodal/mm_input.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "util/hash_util.h"
 #include "util/scope_guard.h"
@@ -124,9 +123,7 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
       tokenizer_(tokenizer),
       model_args_(model_args),
       options_(options),
-      rate_limiter_(rate_limiter),
-      mm_input_transfer_(processor ? processor->video_frame_selector()
-                                   : VideoFrameSelector{}) {
+      rate_limiter_(rate_limiter) {
   CHECK(processor_ != nullptr);
   CHECK(chat_template_ != nullptr);
   CHECK(tokenizer_ != nullptr);
@@ -188,44 +185,7 @@ Status VLMRequestFactory::prepare_media(const std::vector<Message>& messages,
 Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
                                         BinaryPayload payload,
                                         MMData& mm_data) const {
-  const bool has_mm_content =
-      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
-        return message.has_mm_content();
-      });
-  MMInput mm_inputs(std::move(payload));
-  Timer transfer_timer;
-  const MMErrCode code = mm_input_transfer_.trans(messages, mm_inputs);
-  if (has_mm_content) {
-    HISTOGRAM_OBSERVE(
-        mm_transfer_latency_milliseconds,
-        static_cast<int64_t>(transfer_timer.elapsed_milliseconds()));
-    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
-                      "transfer",
-                      code == MMErrCode::SUCCESS ? 0 : 1);
-  }
-  if (code != MMErrCode::SUCCESS) {
-    const std::string error_message = MMErrToString(code);
-    LOG(ERROR) << error_message;
-    if (code == MMErrCode::VIDEO_DECODE_BUSY) {
-      return {StatusCode::RESOURCE_EXHAUSTED,
-              error_message,
-              FailureReason::TEMPORARY_OVERLOAD};
-    }
-    return {StatusCode::INVALID_ARGUMENT, error_message};
-  }
-  if (!mm_inputs.empty()) {
-    Timer processor_timer;
-    const bool ok = processor_->process_multimodal(mm_inputs, mm_data);
-    HISTOGRAM_OBSERVE(
-        mm_processor_latency_milliseconds,
-        static_cast<int64_t>(processor_timer.elapsed_milliseconds()));
-    MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
-    if (!ok) {
-      return {StatusCode::INVALID_ARGUMENT,
-              "Failed to process multimodal input."};
-    }
-  }
-  return {};
+  return processor_->process_mm_input(messages, std::move(payload), mm_data);
 }
 
 Status VLMRequestFactory::process_prepared_input(PreparedMultimodalInput& input,

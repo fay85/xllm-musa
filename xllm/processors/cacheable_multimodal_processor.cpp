@@ -19,11 +19,18 @@ limitations under the License.
 
 #include <cstddef>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-namespace xllm {
+#include "core/common/metrics.h"
+#include "core/framework/multimodal/mm_visitor.h"
+#include "core/util/hash_util.h"
+#include "core/util/scope_guard.h"
+#include "core/util/timer.h"
 
+namespace xllm {
 CacheableMultimodalProcessor::CacheableMultimodalProcessor(
     std::unique_ptr<MultimodalProcessorBase> inner,
     int64_t max_cache_items)
@@ -119,6 +126,137 @@ void CacheableMultimodalProcessor::assemble(
   CHECK_EQ(miss_index, miss_items.size());
 
   data.set(full_type, std::move(full_items));
+}
+
+Status CacheableMultimodalProcessor::process_mm_input(
+    const std::vector<Message>& messages,
+    BinaryPayload payload,
+    MMData& out) const {
+  std::vector<std::optional<MMDataItem>> slots;
+  std::vector<bool> skip_items;
+  std::vector<bool> uuid_checked;
+  std::unordered_map<std::string_view, MMType> seen_uuid_types;
+  bool any_non_skipped = false;
+
+  // Pre-fetch uuid hits before download so they skip transfer.
+  for (const Message& message : messages) {
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
+      continue;
+    }
+    for (const MMContent& content : *mmc) {
+      if (content.type == "text") {
+        continue;
+      }
+      const MMType expected_type = raw_content_type_to_mm_type(content.type);
+      if (expected_type != MMType::NONE && content.uuid.has_value()) {
+        const auto [it, inserted] =
+            seen_uuid_types.emplace(content.uuid.value(), expected_type);
+        if (!inserted && it->second != expected_type) {
+          LOG(ERROR) << "Multimodal input uuid reused with different "
+                        "modalities in one request.";
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Multimodal input uuid cannot be reused across different "
+                  "modalities."};
+        }
+        std::optional<MMDataItem> hit =
+            cache_->lookup(hash_string(content.uuid.value()));
+        MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                                   "processor",
+                                   hit.has_value() ? "hit" : "miss",
+                                   1);
+        uuid_checked.emplace_back(true);
+        if (hit.has_value()) {
+          if (hit->type() != expected_type) {
+            LOG(ERROR) << "Multimodal input uuid matched cached item with "
+                          "different modality.";
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Multimodal input uuid was cached with a different "
+                    "modality."};
+          }
+          slots.emplace_back(std::move(hit.value()));
+          skip_items.emplace_back(true);
+          continue;
+        }
+      } else {
+        uuid_checked.emplace_back(false);
+      }
+      slots.emplace_back(std::nullopt);
+      skip_items.emplace_back(false);
+      any_non_skipped = true;
+    }
+  }
+
+  MMInput inputs(std::move(payload));
+  Status transfer_status = transfer_mm_input(
+      messages, inputs, &skip_items, /*skip_all=*/!any_non_skipped);
+  if (!transfer_status.ok() || slots.empty()) {
+    return transfer_status;
+  }
+
+  Timer processor_timer;
+  bool success = false;
+  ScopeGuard metrics_guard(
+      [&] { record_processor_metrics(processor_timer, success); });
+
+  const int32_t item_count = static_cast<int32_t>(slots.size());
+  if (any_non_skipped) {
+    std::vector<MMInputItem>& items = inputs.mutable_items();
+    CHECK_EQ(items.size(), slots.size());
+    std::vector<int32_t> to_process;
+    to_process.reserve(item_count);
+
+    for (int32_t i = 0; i < item_count; ++i) {
+      if (slots[i].has_value()) {
+        continue;
+      }
+      MMInputItem& item = items[i];
+      if (!uuid_checked[i] && !item.is_embedding() &&
+          item.hash_key.has_value()) {
+        std::optional<MMDataItem> hit = cache_->lookup(item.hash_key.value());
+        MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                                   "processor",
+                                   hit.has_value() ? "hit" : "miss",
+                                   1);
+        if (hit.has_value()) {
+          slots[i] = std::move(hit.value());
+          continue;
+        }
+      }
+      to_process.emplace_back(i);
+    }
+
+    if (!to_process.empty()) {
+      MMInput pending;
+      pending.reserve(to_process.size());
+      for (int32_t i : to_process) {
+        pending.insert(std::move(items[i]));
+      }
+      MMData produced;
+      if (!inner_->process_multimodal(pending, produced)) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "Failed to process multimodal input."};
+      }
+      MMItemVec& produced_items = produced.items<MMItemVec>();
+      CHECK_EQ(produced_items.size(), to_process.size());
+      ProcessorCacheInsertVisitor insert(*cache_);
+      CHECK(produced.foreach (insert));
+      for (size_t k = 0; k < to_process.size(); ++k) {
+        slots[to_process[k]] = std::move(produced_items[k]);
+      }
+    }
+  }
+
+  uint32_t full_type = MMType::NONE;
+  MMItemVec out_items;
+  out_items.reserve(item_count);
+  for (std::optional<MMDataItem>& slot : slots) {
+    full_type |= slot->type();
+    out_items.emplace_back(std::move(*slot));
+  }
+  out = MMData(full_type, std::move(out_items));
+  success = true;
+  return {};
 }
 
 }  // namespace xllm

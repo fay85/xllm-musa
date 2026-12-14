@@ -36,6 +36,76 @@ MultimodalProcessorBase::MultimodalProcessorBase(
 
 MultimodalProcessorBase::~MultimodalProcessorBase() = default;
 
+MMInputTransfer& MultimodalProcessorBase::transfer() const {
+  std::call_once(transfer_once_, [this] {
+    transfer_ = std::make_unique<MMInputTransfer>(video_frame_selector());
+  });
+  return *transfer_;
+}
+
+Status MultimodalProcessorBase::transfer_mm_input(
+    const std::vector<Message>& messages,
+    MMInput& inputs,
+    const std::vector<bool>* skip_items,
+    bool skip_all) const {
+  if (skip_all) {
+    return {};
+  }
+  const bool has_mm_content =
+      std::any_of(messages.begin(), messages.end(), [](const Message& message) {
+        return message.has_mm_content();
+      });
+  Timer load_timer;
+  const MMErrCode code = skip_items != nullptr
+                             ? transfer().trans(messages, inputs, *skip_items)
+                             : transfer().trans(messages, inputs);
+  if (has_mm_content) {
+    HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
+                      static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
+                      "transfer",
+                      code == MMErrCode::SUCCESS ? 0 : 1);
+  }
+  if (code != MMErrCode::SUCCESS) {
+    const std::string error_message = MMErrToString(code);
+    LOG(ERROR) << error_message;
+    if (code == MMErrCode::VIDEO_DECODE_BUSY) {
+      return {StatusCode::RESOURCE_EXHAUSTED,
+              error_message,
+              FailureReason::TEMPORARY_OVERLOAD};
+    }
+    return {StatusCode::INVALID_ARGUMENT, error_message};
+  }
+  return {};
+}
+
+void MultimodalProcessorBase::record_processor_metrics(const Timer& timer,
+                                                       bool ok) const {
+  HISTOGRAM_OBSERVE(mm_processor_latency_milliseconds,
+                    static_cast<int64_t>(timer.elapsed_milliseconds()));
+  MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
+}
+
+Status MultimodalProcessorBase::process_mm_input(
+    const std::vector<Message>& messages,
+    BinaryPayload payload,
+    MMData& out) const {
+  MMInput inputs(std::move(payload));
+  Status status = transfer_mm_input(messages, inputs);
+  if (!status.ok() || inputs.empty()) {
+    return status;
+  }
+
+  Timer preprocess_timer;
+  bool ok = process_multimodal(inputs, out);
+  record_processor_metrics(preprocess_timer, ok);
+  if (!ok) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Failed to process multimodal input."};
+  }
+  return {};
+}
+
 bool MultimodalProcessorBase::tokenize(const std::string& prompt,
                                        std::vector<int32_t>& token_ids) const {
   Timer timer;

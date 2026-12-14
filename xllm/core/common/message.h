@@ -66,6 +66,7 @@ struct MMContent {
   Embedding embedding;
 
   std::optional<std::string> binary;
+  std::optional<std::string> uuid;
 };
 using MMContentVec = std::vector<MMContent>;
 
