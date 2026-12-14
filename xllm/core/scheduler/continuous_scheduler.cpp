@@ -51,6 +51,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
 #endif
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "distributed_runtime/engine.h"
 #include "framework/batch/batch_factory.h"
 #include "framework/model/model_args.h"
@@ -400,8 +401,8 @@ ContinuousScheduler::~ContinuousScheduler() {
   rerank_groups_.clear();
   rerank_waiting_members_.store(0, std::memory_order_relaxed);
   clear_embedding_admission();
-  CHECK_EQ(prefetching_requests_.load(std::memory_order_acquire), 0u)
-      << "ContinuousScheduler destroyed with pending prefetch callbacks";
+  CHECK_EQ(embedding_routing_requests_.load(std::memory_order_acquire), 0u)
+      << "ContinuousScheduler destroyed with pending embedding routing";
   CHECK_EQ(embedding_admission_requests_.load(std::memory_order_acquire), 0u)
       << "ContinuousScheduler destroyed with pending embedding admission";
   if (options_.enable_schedule_overlap() && !is_first_step_ &&
@@ -464,43 +465,49 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
   }
 
   if (request->cancelled()) {
-    response_processor_->process_failed_request(
-        request, {StatusCode::CANCELLED, "Request cancelled before admission"});
+    retire_terminal_input_request(request);
     return true;
   }
 
   // Reserve first so concurrent admissions see each other in the check.
   const size_t pending_before_reservation =
-      prefetching_requests_.fetch_add(1, std::memory_order_relaxed) +
+      embedding_routing_requests_.fetch_add(1, std::memory_order_relaxed) +
       embedding_admission_requests_.load(std::memory_order_relaxed);
   const size_t queued_requests =
       static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0));
   if (queued_requests + pending_before_reservation >=
       request_queue_.capacity()) {
-    decrement_pending(prefetching_requests_);
+    decrement_pending(embedding_routing_requests_);
     return false;
   }
 
   // Input counts admission, including requests that later fail or cancel.
   request->begin_inflight();
   request->record_token_admission();
-  // Accepted into the scheduler's waiting domain, before asynchronous KV
-  // prefetch. Rejected admission is not a QUEUED event.
+  // Accepted into the scheduler's waiting domain. Rejected admission is not a
+  // QUEUED event.
   request->state().timing->record_queued();
   if (has_remote_embeddings(request->state().embedding_receive) &&
       !request->cancelled() && !request->finished()) {
-    // DP routing reads scheduler-thread state and must precede both the
-    // receive start and the storage prefetch, so the scheduler thread does
-    // all three. Ingress admits embedding sources only where this holds.
+    // DP routing reads scheduler-thread state and must precede the receive
+    // start, so the scheduler thread handles both.
     CHECK(receives_embeddings_);
     // Only this branch waits with no other entry record; the prefetch branch
     // reports storage_prefetch_started when it submits the Store read.
     VLOG(1) << admission_event(*request, "waiting_for_routing");
     embedding_routing_.submit(request);
   } else {
-    prefetch_for_admission(request);
+    admit_ready_request(request);
   }
   return true;
+}
+
+size_t ContinuousScheduler::pending_admission_requests() const {
+  return embedding_routing_requests_.load(std::memory_order_relaxed) +
+         embedding_admission_requests_.load(std::memory_order_relaxed) +
+         (hierarchy_cache_coordinator_ != nullptr
+              ? hierarchy_cache_coordinator_->inflight_prefetch_count()
+              : 0u);
 }
 
 void ContinuousScheduler::route_embedding_receives() {
@@ -512,7 +519,7 @@ void ContinuousScheduler::route_embedding_receives() {
   live.reserve(routing.size());
   for (auto& request : routing) {
     if (retire_terminal_input_request(request)) {
-      decrement_pending(prefetching_requests_);
+      decrement_pending(embedding_routing_requests_);
       VLOG(1) << admission_event(*request, "terminal");
       continue;
     }
@@ -532,33 +539,30 @@ void ContinuousScheduler::route_embedding_receives() {
       receive_spans.reset();
     }
     engine_->start_embedding_receive(*request);
-    prefetch_for_admission(std::move(request));
+    admit_ready_request(std::move(request));
   }
 }
 
-void ContinuousScheduler::prefetch_for_admission(
+void ContinuousScheduler::admit_ready_request(
     std::shared_ptr<Request> request) {
-  kv_cache_manager_->prefetch_from_storage(
-      std::move(request), [this](std::shared_ptr<Request> completed) {
-        const bool terminal = retire_terminal_input_request(completed);
-        const char* outcome = "terminal";
-        if (!terminal) {
-          // Chunked receive admits at once; its chunks wait in the policy.
-          if (has_remote_embeddings(completed->state().embedding_receive) &&
-              !overlaps_decode_admission(*completed) &&
-              !completed->can_admit_embedding_receive()) {
-            // Counted by embedding admission before prefetch lets go below.
-            queue_embedding_admission(completed);
-            outcome = "waiting_for_embedding";
-          } else {
-            enqueue_ready_request(completed);
-            outcome = "queued";
-          }
-        }
-        decrement_pending(prefetching_requests_);
-        LOG_IF(INFO, terminal ? VLOG_IS_ON(1) : VLOG_IS_ON(2))
-            << admission_event(*completed, outcome);
-      });
+  const bool terminal = retire_terminal_input_request(request);
+  const char* outcome = "terminal";
+  if (!terminal) {
+    // Chunked receive admits at once; its chunks wait in the policy.
+    if (has_remote_embeddings(request->state().embedding_receive) &&
+        !overlaps_decode_admission(*request) &&
+        !request->can_admit_embedding_receive()) {
+      // Counted by embedding admission before routing counter lets go below.
+      queue_embedding_admission(request);
+      outcome = "waiting_for_embedding";
+    } else {
+      enqueue_ready_request(request);
+      outcome = "queued";
+    }
+  }
+  decrement_pending(embedding_routing_requests_);
+  LOG_IF(INFO, terminal ? VLOG_IS_ON(1) : VLOG_IS_ON(2))
+      << admission_event(*request, outcome);
 }
 
 Status ContinuousScheduler::add_rerank_group(
@@ -994,9 +998,6 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
       batches.begin(), batches.end(), [](const Batch& b) { return b.empty(); });
   if (!is_batches_empty) {
     COUNTER_ADD(scheduling_latency_seconds, timer.elapsed_seconds());
-    kv_cache_manager_->transfer_blocks(batches);
-  } else {
-    kv_cache_manager_->transfer_blocks();
   }
 
   policy_->report_metrics(
@@ -1050,6 +1051,9 @@ SchedulerState ContinuousScheduler::make_state() {
       .dp_request_load = &dp_request_load_,
       .busy_dp_ranks = std::move(busy_dp_ranks),
       .has_active_dp_groups = has_active_dp_groups,
+      .has_pending_async_block_release =
+          hierarchy_cache_coordinator_ != nullptr &&
+          hierarchy_cache_coordinator_->has_pending_async_block_release(),
       .admit_new_prefill =
           inflight_dp_slots_.empty() ||
           pause_state_.load(std::memory_order_acquire) == PauseState::RUNNING,
@@ -1175,12 +1179,18 @@ void ContinuousScheduler::step(const absl::Duration& timeout) {
           return one_batch.empty();
         });
     if (all_empty) {
+      if (hierarchy_cache_coordinator_ != nullptr) {
+        hierarchy_cache_coordinator_->flush_offload();
+      }
       return;
     }
 
     record_step_observation(batch);
 
     const int64_t step_started_ns = steady_now_ns();
+    if (hierarchy_cache_coordinator_ != nullptr) {
+      hierarchy_cache_coordinator_->dispatch_before_step(batch);
+    }
     engine_->step(batch);
     record_synchronous_step_duration(batch, steady_now_ns() - step_started_ns);
 
@@ -1204,14 +1214,23 @@ void ContinuousScheduler::step_with_schedule_overlap(
         return one_batch.empty();
       });
   if (cur_batch_all_empty && last_batch_all_empty) {
+    if (hierarchy_cache_coordinator_ != nullptr) {
+      hierarchy_cache_coordinator_->flush_offload();
+    }
     return;
   }
 
   pending_batch_observations_.clear();
   if (!cur_batch_all_empty) {
     record_step_observation(batch);
+    if (hierarchy_cache_coordinator_ != nullptr) {
+      hierarchy_cache_coordinator_->dispatch_before_step(batch);
+    }
     engine_->step(batch);
   } else {
+    if (hierarchy_cache_coordinator_ != nullptr) {
+      hierarchy_cache_coordinator_->flush_offload();
+    }
     // Nothing scheduled this round: keep current_request_by_id_ from going
     // stale so the rotation below does not hand an old map to the completion
     // accounting of a batch it does not describe.
@@ -1235,9 +1254,9 @@ void ContinuousScheduler::step_with_schedule_overlap(
 void ContinuousScheduler::generate() {
   if (use_async_prefill_dp()) {
     while (num_pending_requests() > 0 || request_queue_.size() > 0 ||
-           !prefill_queue_->empty() || !chunk_queue_->empty() ||
-           !decode_queue_->empty() || !running_requests_.empty() ||
-           has_inflight_dp_groups()) {
+           pending_admission_requests() > 0 || !prefill_queue_->empty() ||
+           !chunk_queue_->empty() || !decode_queue_->empty() ||
+           !running_requests_.empty() || has_inflight_dp_groups()) {
       step(absl::Milliseconds(50));
     }
     wait_prefill_handoffs();
@@ -1246,7 +1265,7 @@ void ContinuousScheduler::generate() {
   }
   bool batch_empty = false;
   while (num_pending_requests() > 0 || !batch_empty ||
-         request_queue_.size() > 0 ||
+         request_queue_.size() > 0 || pending_admission_requests() > 0 ||
          rerank_waiting_members_.load(std::memory_order_relaxed) > 0) {
     // build a batch of requests/sequences
     const auto timeout = absl::Milliseconds(50);
@@ -1256,12 +1275,18 @@ void ContinuousScheduler::generate() {
       batch_empty &= b.empty();
     }
     if (batch_empty) {
+      if (hierarchy_cache_coordinator_ != nullptr) {
+        hierarchy_cache_coordinator_->flush_offload();
+      }
       continue;
     }
 
     // run inference for the batch
     record_step_observation(batch);
     const int64_t step_started_ns = steady_now_ns();
+    if (hierarchy_cache_coordinator_ != nullptr) {
+      hierarchy_cache_coordinator_->dispatch_before_step(batch);
+    }
     engine_->step(batch);
     record_synchronous_step_duration(batch, steady_now_ns() - step_started_ns);
 
@@ -2352,10 +2377,10 @@ void ContinuousScheduler::clear_embedding_admission() {
       embedding_routing_.take_all();
   const std::vector<std::shared_ptr<Request>> pending =
       embedding_admission_.take_all();
-  // Unrouted requests have not started a receive or a prefetch.
+  // Unrouted requests have not started a receive.
   for (const auto& request : routing) {
     release_failed_request(request);
-    decrement_pending(prefetching_requests_);
+    decrement_pending(embedding_routing_requests_);
   }
   for (const auto& request : pending) {
     request->release_embedding_receive();
@@ -2642,7 +2667,14 @@ void ContinuousScheduler::step_async_prefill_dp(const absl::Duration& timeout) {
       }
     }
 
+    if (!any_free_rank && hierarchy_cache_coordinator_ != nullptr) {
+      hierarchy_cache_coordinator_->flush_offload();
+    }
     for (size_t rank = 0; rank < batches.size(); ++rank) {
+      if (hierarchy_cache_coordinator_ != nullptr) {
+        hierarchy_cache_coordinator_->dispatch_before_step_for_dp(
+            rank, batches[rank]);
+      }
       if (batches[rank].empty()) {
         continue;
       }

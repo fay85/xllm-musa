@@ -73,6 +73,18 @@ class Batch {
   uint64_t batch_id() const { return batch_id_; }
 
   void require_host_restore() { requires_host_restore_ = true; }
+  bool requires_host_restore() const { return requires_host_restore_; }
+
+  void add_inflight_blocks(std::vector<Block> blocks) {
+    if (blocks.empty()) {
+      return;
+    }
+    inflight_blocks_.insert(inflight_blocks_.end(),
+                            std::make_move_iterator(blocks.begin()),
+                            std::make_move_iterator(blocks.end()));
+  }
+
+  const std::vector<Block>& inflight_blocks() const { return inflight_blocks_; }
 
   // get the number of sequences in the batch
   size_t size() const { return sequences_.size(); }

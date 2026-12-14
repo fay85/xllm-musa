@@ -196,6 +196,10 @@ size_t KVCacheState::shared_tokens_num() const {
     if (shared == 0) {
       continue;
     }
+    if (const auto size_it = block_sizes_.find(type);
+        size_it != block_sizes_.end() && size_it->second > 0) {
+      return static_cast<size_t>(shared) * size_it->second;
+    }
     const Slice<Block> bs = blocks(type);
     for (const auto& b : bs) {
       if (b.is_valid()) {

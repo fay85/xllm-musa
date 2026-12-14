@@ -29,12 +29,14 @@
 #include "api_service/rerank_service_impl.h"
 #include "common/interruption_bus.h"
 #include "common/metrics.h"
+#include "core/framework/block/hierarchy_block_manager_pool.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/request/request_params.h"
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "core/platform/device.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "core/util/verbose_trace_logger.h"
@@ -95,39 +97,10 @@ class ControllableBlockManagerPool final : public BlockManagerPool {
     return blocked_allocation_calls_.load();
   }
 
-  void prefetch_from_storage(std::shared_ptr<Request> request,
-                             PrefetchDoneCallback done) override {
-    ++prefetch_calls_;
-    if (prefetch_ready_) {
-      done(std::move(request));
-      return;
-    }
-    pending_.emplace_back(std::move(request), std::move(done));
-  }
-
-  void set_prefetch_ready(bool ready) {
-    prefetch_ready_ = ready;
-    if (!prefetch_ready_) {
-      return;
-    }
-
-    auto pending = std::move(pending_);
-    pending_.clear();
-    for (auto& [request, done] : pending) {
-      done(std::move(request));
-    }
-  }
-
-  size_t prefetch_calls() const { return prefetch_calls_; }
-
  private:
   std::atomic<bool> pending_async_release_{false};
   std::atomic<size_t> blocked_allocation_calls_{0};
   Sequence* rejected_sequence_ = nullptr;
-  bool prefetch_ready_ = true;
-  size_t prefetch_calls_ = 0;
-  std::vector<std::pair<std::shared_ptr<Request>, PrefetchDoneCallback>>
-      pending_;
 };
 
 class FakeTokenizer : public Tokenizer {
@@ -208,20 +181,12 @@ class FakeEngine : public Engine {
         std::make_unique<ControllableBlockManagerPool>(options);
   }
 
-  void set_prefetch_ready(bool ready) {
-    fake_block_manager_->set_prefetch_ready(ready);
-  }
-
   void set_pending_async_release(bool pending) {
     fake_block_manager_->set_pending_async_release(pending);
   }
 
   size_t blocked_allocation_calls() const {
     return fake_block_manager_->blocked_allocation_calls();
-  }
-
-  size_t prefetch_calls() const {
-    return fake_block_manager_->prefetch_calls();
   }
 
  private:
@@ -2546,11 +2511,9 @@ TEST(ContinuousSchedulerTest,
                   "Beam search and best_of > 1 are not supported with LINEAR "
                   "attention.");
         EXPECT_EQ(scheduler.scheduler_queue_size(), 0u);
-        EXPECT_EQ(engine.prefetch_calls(), 0u);
       } else {
         EXPECT_EQ(callback_count, 0);
         EXPECT_EQ(scheduler.scheduler_queue_size(), 1u);
-        EXPECT_EQ(engine.prefetch_calls(), 1u);
       }
       EXPECT_EQ(engine.block_manager_pool()->num_free_blocks().front(),
                 free_blocks);
@@ -2560,14 +2523,89 @@ TEST(ContinuousSchedulerTest,
   }
 }
 
+namespace {
+
+class GatedPrefetchEngine final : public Engine {
+ public:
+  GatedPrefetchEngine(size_t num_blocks, size_t block_size) {
+    BlockManagerPool::Options opts;
+    opts.num_blocks(num_blocks)
+        .host_num_blocks(num_blocks * 2)
+        .kv_block_size(block_size)
+        .enable_prefix_cache(true)
+        .enable_host_offload(true)
+        .enable_kvcache_store(true);
+    pool_ = std::make_unique<HierarchyBlockManagerPool>(opts);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+  }
+
+  ForwardOutput step(std::vector<Batch>& /*batch*/) override { return {}; }
+  void update_last_step_result(std::vector<Batch>& /*batch*/) override {}
+  const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
+  BlockManagerPool* block_manager_pool() const override { return pool_.get(); }
+  HierarchyBlockManagerPool* hierarchy_block_manager_pool() const override {
+    return pool_.get();
+  }
+  const ModelArgs& model_args() const override { return model_args_; }
+  const TokenizerArgs& tokenizer_args() const override { NOT_IMPLEMENTED(); }
+  std::vector<int64_t> get_active_activation_memory() const override {
+    return {0};
+  }
+  bool init() override { return true; }
+
+  void prefetch_from_storage(
+      const uint32_t /*dp_rank*/,
+      std::shared_ptr<const StoragePrefetchRequest> request,
+      PrefetchResult::StopPredicate /*stop_requested*/,
+      PrefetchResult::DoneCallback on_complete) override {
+    ++prefetch_calls_;
+    PrefetchSummary summary;
+    summary.hits.assign(request->blocks.size(), 0);
+    if (prefetch_ready_) {
+      on_complete(std::move(summary));
+      return;
+    }
+    pending_.emplace_back(std::move(summary), std::move(on_complete));
+  }
+
+  void set_prefetch_ready(bool ready) {
+    prefetch_ready_ = ready;
+    if (!prefetch_ready_) {
+      return;
+    }
+    auto pending = std::move(pending_);
+    pending_.clear();
+    for (auto& [summary, done] : pending) {
+      done(std::move(summary));
+    }
+  }
+
+  size_t prefetch_calls() const { return prefetch_calls_; }
+
+ private:
+  std::unique_ptr<HierarchyBlockManagerPool> pool_;
+  std::unique_ptr<Tokenizer> tokenizer_;
+  ModelArgs model_args_;
+  bool prefetch_ready_ = true;
+  size_t prefetch_calls_ = 0;
+  std::vector<std::pair<PrefetchSummary, std::function<void(PrefetchSummary)>>>
+      pending_;
+};
+
+}  // namespace
+
 TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
   const double input_before = COUNTER_VALUE(request_input_tokens_total);
   ContinuousScheduler::Options options =
       create_scheduler_options(64, 4, 0, 64, 1);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
+  auto engine = std::make_unique<GatedPrefetchEngine>(64, 4);
   engine->set_prefetch_ready(false);
   auto scheduler =
       std::make_unique<TestContinuousScheduler>(engine.get(), options);
+  HierarchyCacheCoordinator coordinator(
+      engine.get(), engine->hierarchy_block_manager_pool(), scheduler.get());
+  scheduler->set_hierarchy_cache_coordinator(&coordinator);
+
   std::shared_ptr<Request> request =
       generate_request({8},
                        {4},
@@ -2577,8 +2615,7 @@ TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
                        std::nullopt,
                        /*max_context_len=*/30000)[0];
 
-  ASSERT_TRUE(scheduler->add_request(request));
-  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 8);
+  ASSERT_TRUE(coordinator.submit(request));
   scheduler->report_queues();
   auto* prefetch_gauge =
       MULTI_GAUGE_scheduler_queue_requests.get_stats({"prefetch", "0"});
@@ -2598,6 +2635,7 @@ TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
 
   engine->set_prefetch_ready(true);
+  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 8);
   scheduler->report_queues();
   EXPECT_DOUBLE_EQ(prefetch_gauge->get_value(), 0.0);
   auto* ingress =
@@ -2753,10 +2791,14 @@ TEST(ContinuousSchedulerTest,
      CancelledPendingPrefetchReleasesAdmissionWithoutEnqueue) {
   ContinuousScheduler::Options options =
       create_scheduler_options(64, 4, 0, 64, 1);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
+  auto engine = std::make_unique<GatedPrefetchEngine>(64, 4);
   engine->set_prefetch_ready(false);
   auto scheduler =
       std::make_unique<TestContinuousScheduler>(engine.get(), options);
+  HierarchyCacheCoordinator coordinator(
+      engine.get(), engine->hierarchy_block_manager_pool(), scheduler.get());
+  scheduler->set_hierarchy_cache_coordinator(&coordinator);
+
   std::shared_ptr<Request> request =
       generate_request({8},
                        {4},
@@ -2773,11 +2815,12 @@ TEST(ContinuousSchedulerTest,
     return true;
   };
 
-  ASSERT_TRUE(scheduler->add_request(request));
+  ASSERT_TRUE(coordinator.submit(request));
   ASSERT_EQ(scheduler->get_waiting_requests_num(), 1u);
   request->set_cancel();
 
-  auto completed = generate_request_with_prompt_tokens({1, 2}, 4, 32, "");
+  auto completed =
+      generate_request_with_prompt_tokens({1, 2, 3, 4, 5}, 4, 32, "");
   std::atomic<int32_t> completed_outputs{0};
   completed->state().output_func = [&](const RequestOutput& output) {
     EXPECT_TRUE(output.finished);
@@ -2787,7 +2830,7 @@ TEST(ContinuousSchedulerTest,
     ++completed_outputs;
     return true;
   };
-  ASSERT_TRUE(scheduler->add_request(completed));
+  ASSERT_TRUE(coordinator.submit(completed));
   completed->sequences().front()->finish();
 
   std::vector<Batch> batches = scheduler->prepare();
@@ -2831,10 +2874,14 @@ TEST(ContinuousSchedulerTest, QueueCapacityRejectsBeforePrefetchStarts) {
       SchedulerConfig::get_instance().request_queue_size(), 1);
   ContinuousScheduler::Options options =
       create_scheduler_options(64, 4, 0, 64, 1);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
+  auto engine = std::make_unique<GatedPrefetchEngine>(64, 4);
   engine->set_prefetch_ready(false);
   auto scheduler =
       std::make_unique<TestContinuousScheduler>(engine.get(), options);
+  HierarchyCacheCoordinator coordinator(
+      engine.get(), engine->hierarchy_block_manager_pool(), scheduler.get());
+  scheduler->set_hierarchy_cache_coordinator(&coordinator);
+
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({8, 8},
                        {4, 4},
@@ -2844,15 +2891,15 @@ TEST(ContinuousSchedulerTest, QueueCapacityRejectsBeforePrefetchStarts) {
                        std::nullopt,
                        /*max_context_len=*/30000);
 
-  ASSERT_TRUE(scheduler->add_request(requests[0]));
+  ASSERT_TRUE(coordinator.submit(requests[0]));
   EXPECT_EQ(engine->prefetch_calls(), 1u);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
 
-  EXPECT_FALSE(scheduler->add_request(requests[1]));
-  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 8);
+  EXPECT_FALSE(coordinator.submit(requests[1]));
   EXPECT_EQ(engine->prefetch_calls(), 1u);
   engine->set_prefetch_ready(true);
+  EXPECT_EQ(COUNTER_VALUE(request_input_tokens_total) - input_before, 8);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 1u);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
 }
@@ -2875,7 +2922,6 @@ TEST(ContinuousSchedulerTest, RejectedPdAdmissionCannotClaimQueuedOrValidTtft) {
   requests[1]->state().timing->record_arrival();
   requests[1]->state().output_func = [](const RequestOutput&) { return true; };
   EXPECT_FALSE(scheduler.add_request(requests[1]));
-  EXPECT_EQ(engine->prefetch_calls(), 0u);
   // The master owns the rejected-admission terminal update.
   requests[1]->state().timing->update_from_finished_request(
       /*generation_complete=*/false);
@@ -2890,52 +2936,6 @@ TEST(ContinuousSchedulerTest, RejectedPdAdmissionCannotClaimQueuedOrValidTtft) {
   EXPECT_FALSE(sample.decode_time.valid);
   std::shared_ptr<Request> queued;
   ASSERT_TRUE(scheduler.dequeue_direct(queued));
-}
-
-TEST(ContinuousSchedulerTest,
-     CompletedPrefetchWaitsWhenAnotherProducerFillsQueue) {
-  ScopedConfigValue<int32_t> request_queue_size(
-      SchedulerConfig::get_instance().request_queue_size(), 1);
-  ContinuousScheduler::Options options =
-      create_scheduler_options(64, 4, 0, 64, 1);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
-  engine->set_prefetch_ready(false);
-  auto scheduler =
-      std::make_unique<TestContinuousScheduler>(engine.get(), options);
-  std::vector<std::shared_ptr<Request>> requests =
-      generate_request({8, 8},
-                       {4, 4},
-                       std::nullopt,
-                       std::nullopt,
-                       std::nullopt,
-                       std::nullopt,
-                       /*max_context_len=*/30000);
-
-  ASSERT_TRUE(scheduler->add_request(requests[0]));
-  ASSERT_TRUE(scheduler->enqueue_direct(requests[1]));
-
-  auto completion = std::async(std::launch::async,
-                               [&engine] { engine->set_prefetch_ready(true); });
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(1);
-  while (scheduler->queue_write_count() < 2 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
-  }
-  EXPECT_EQ(scheduler->queue_write_count(), 2u);
-  EXPECT_EQ(completion.wait_for(std::chrono::milliseconds(0)),
-            std::future_status::timeout);
-
-  std::shared_ptr<Request> queued;
-  ASSERT_TRUE(scheduler->dequeue_direct(queued));
-  EXPECT_EQ(queued, requests[1]);
-  ASSERT_EQ(completion.wait_for(std::chrono::seconds(1)),
-            std::future_status::ready);
-  completion.get();
-
-  ASSERT_TRUE(scheduler->dequeue_direct(queued));
-  EXPECT_EQ(queued, requests[0]);
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
 }
 
 TEST(ContinuousSchedulerTest, ContextParallelPrefillDoesNotMixDecode) {

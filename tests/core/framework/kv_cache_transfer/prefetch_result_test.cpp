@@ -175,5 +175,61 @@ TEST(PrefetchResultTest, CappedByMaxUsefulBlocksIsReported) {
   EXPECT_STREQ(prefetch_stop_reason_name(summary->stop_reason), "capped");
 }
 
+TEST(PrefetchResultTest, FastWorkerMissDoesNotTruncateSlowWorkerEarlierPrefix) {
+  // 12 blocks across 3 batches of 4. Fast worker 0 hits batches 0 & 1 and
+  // misses at block 9 (batch 2, index 1). Slow worker 1 is still at batch 0
+  // and must be allowed to finish batches 1 and 2 up to miss_upper_bound_=9.
+  PrefetchResultHarness harness(
+      /*worker_count=*/2, /*block_count=*/12, /*batch_size=*/4);
+  PrefetchResult& result = harness.result();
+
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::CONTINUE);
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::CONTINUE);
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 0, 1, 1}),
+            PrefetchControl::STOP);
+  result.mark_worker_ended(0);
+
+  // Slow worker 1 finishes batch 0 (next_begin=4 < 9) -> CONTINUE.
+  EXPECT_EQ(result.record_batch_result(1, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::CONTINUE);
+  // Slow worker 1 finishes batch 1 (next_begin=8 < 9) -> CONTINUE.
+  EXPECT_EQ(result.record_batch_result(1, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::CONTINUE);
+  // Slow worker 1 finishes batch 2 (last batch) -> STOP.
+  EXPECT_EQ(result.record_batch_result(1, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::STOP);
+  result.mark_worker_ended(1);
+
+  ASSERT_TRUE(harness.summary().has_value());
+  EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::MISS);
+  EXPECT_EQ(harness.summary()->hits,
+            (std::vector<uint8_t>{1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1}));
+}
+
+TEST(PrefetchResultTest, FastWorkerMissAtBatchBoundaryStopsSlowWorker) {
+  // Fast worker 0 misses at block 4 (batch 1, index 0 -> miss_upper_bound_=4).
+  // Slow worker 1 finishes batch 0 (next_begin=4 >= 4) and stops immediately.
+  PrefetchResultHarness harness(
+      /*worker_count=*/2, /*block_count=*/12, /*batch_size=*/4);
+  PrefetchResult& result = harness.result();
+
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::CONTINUE);
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{0, 1, 1, 1}),
+            PrefetchControl::STOP);
+  result.mark_worker_ended(0);
+
+  EXPECT_EQ(result.record_batch_result(1, std::vector<uint8_t>{1, 1, 1, 1}),
+            PrefetchControl::STOP);
+  result.mark_worker_ended(1);
+
+  ASSERT_TRUE(harness.summary().has_value());
+  EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::MISS);
+  EXPECT_EQ(harness.summary()->hits,
+            (std::vector<uint8_t>{1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0}));
+}
+
 }  // namespace
 }  // namespace xllm

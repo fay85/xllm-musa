@@ -1386,7 +1386,7 @@ void SchedulerPolicy::publish_decode_load(const SchedulerState& state) {
 
 void SchedulerPolicy::maybe_reopen_decode_admission(SchedulerState& state) {
   if (!state.decode_restore_waiting.empty() || !inflight_restores_.empty() ||
-      state.kv_cache_manager->has_pending_async_block_release()) {
+      state.pending_async_block_release()) {
     return;
   }
   state.decode_admission->reopen();
@@ -1498,8 +1498,8 @@ void SchedulerPolicy::schedule_decode_restore(SchedulerState& state,
   admission->pause();
   // Blocks freed by a preemption belong to the decode that needed them; a
   // restore only starts once that decode has been served.
-  if (state.kv_cache_manager->has_pending_async_block_release() ||
-      has_blocked_decode(state) || budget.num_preempted_requests > 0) {
+  if (state.pending_async_block_release() || has_blocked_decode(state) ||
+      budget.num_preempted_requests > 0) {
     return;
   }
 
@@ -1935,7 +1935,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
     // another victim. The released blocks remain unavailable until the
     // transfer completes. The mark clears once the request gets its blocks.
     blocked_decode_ = request;
-    if (state.kv_cache_manager->has_pending_async_block_release()) {
+    if (state.pending_async_block_release()) {
       return;
     }
 
@@ -1947,7 +1947,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
       ++budget.num_preempted_requests;
       state.chunk_queue.pop_back();
       requeue_preempted(request_to_preempt, state);
-      if (state.kv_cache_manager->has_pending_async_block_release()) {
+      if (state.pending_async_block_release()) {
         return;
       }
       continue;
@@ -1958,7 +1958,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
         ++budget.num_preempted_requests;
         queue->pop_back();
         requeue_preempted(request_to_preempt, state);
-        if (state.kv_cache_manager->has_pending_async_block_release()) {
+        if (state.pending_async_block_release()) {
           return;
         }
         continue;
@@ -2141,8 +2141,7 @@ void SchedulerPolicy::handle_unschedulable_head(
   if (state.has_active_dp_groups && !head_over_budget) {
     return;
   }
-  if (blocks_exhausted &&
-      state.kv_cache_manager->has_pending_async_block_release()) {
+  if (blocks_exhausted && state.pending_async_block_release()) {
     return;
   }
   // A skipped chunked prefill, e.g. one waiting for inputs, keeps its KV and

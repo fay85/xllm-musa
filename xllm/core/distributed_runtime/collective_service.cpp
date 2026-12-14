@@ -17,19 +17,34 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 #include <glog/logging.h>
+#include <sys/stat.h>
 
 #include <chrono>
+#include <fstream>
 #include <sstream>
 #include <vector>
 
 #include "core/framework/config/service_config.h"
 namespace xllm {
 
+std::string detect_host_cache_shm_domain() {
+  std::ifstream boot_id_file("/proc/sys/kernel/random/boot_id");
+  std::string boot_id;
+  CHECK(boot_id_file >> boot_id) << "Cannot read the Linux boot ID";
+  struct stat shm_stat{};
+  CHECK_EQ(stat("/dev/shm", &shm_stat), 0) << "Cannot inspect /dev/shm";
+  return boot_id + ':' + std::to_string(shm_stat.st_dev) + ':' +
+         std::to_string(shm_stat.st_ino);
+}
+
 CollectiveService::CollectiveService(int dp_group_num,
                                      int total_num,
                                      int device_idx,
-                                     int32_t host_cache_dp_size)
-    : total_num_(total_num), host_cache_dp_size_(host_cache_dp_size) {
+                                     int32_t host_cache_dp_size,
+                                     std::string master_host_cache_shm_domain)
+    : total_num_(total_num),
+      host_cache_dp_size_(host_cache_dp_size),
+      master_host_cache_shm_domain_(std::move(master_host_cache_shm_domain)) {
 #if defined(USE_NPU)
   root_infos_.reserve(dp_group_num + 1);
   for (size_t i = 0; i < (dp_group_num + 1); ++i) {
@@ -96,28 +111,26 @@ void CollectiveService::Sync(::google::protobuf::RpcController* /*controller*/,
     }
     const bool ready = addrs_map_.size() == total_num_;
     if (ready && host_cache_dp_size_ > 0 && host_cache_machines_.empty()) {
-      const int32_t dp_width = total_num_ / host_cache_dp_size_;
-      CHECK_GT(dp_width, 0);
-      CHECK_EQ(total_num_ % host_cache_dp_size_, 0);
-      for (int32_t rank = 0; rank < total_num_; ++rank) {
-        if (host_cache_domains_by_rank_.at(rank) !=
-            host_cache_domains_by_rank_.at(rank / dp_width * dp_width)) {
-          startup_error_ = "Shared Host cache requires each DP on one machine";
-          response->set_startup_error(startup_error_);
-          registration_changed_.notify_all();
-          return;
-        }
+      const std::string master_domain = master_host_cache_shm_domain_.empty()
+                                            ? detect_host_cache_shm_domain()
+                                            : master_host_cache_shm_domain_;
+      std::vector<int32_t> machines;
+      int32_t probe_rank = 0;
+      const std::string placement_error =
+          resolve_host_cache_placement(total_num_,
+                                       host_cache_dp_size_,
+                                       host_cache_domains_by_rank_,
+                                       master_domain,
+                                       &machines,
+                                       &probe_rank);
+      if (!placement_error.empty()) {
+        startup_error_ = placement_error;
+        response->set_startup_error(startup_error_);
+        registration_changed_.notify_all();
+        return;
       }
-      std::unordered_map<std::string, int32_t> machine_by_domain;
-      host_cache_machines_.reserve(total_num_);
-      for (int32_t rank = 0; rank < total_num_; ++rank) {
-        const auto entry =
-            machine_by_domain
-                .try_emplace(host_cache_domains_by_rank_.at(rank),
-                             machine_by_domain.size())
-                .first;
-        host_cache_machines_.emplace_back(entry->second);
-      }
+      host_cache_machines_ = std::move(machines);
+      host_cache_probe_worker_rank_ = probe_rank;
     }
     response->set_host_cache_topology_ready(ready);
     if (ready) {
@@ -158,6 +171,92 @@ std::unordered_map<int32_t, std::string> CollectiveService::wait(
 std::vector<int32_t> CollectiveService::host_cache_machines() {
   std::lock_guard<std::mutex> lock(mutex_);
   return host_cache_machines_;
+}
+
+int32_t CollectiveService::host_cache_probe_worker_rank() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return host_cache_probe_worker_rank_;
+}
+
+std::string CollectiveService::resolve_host_cache_placement(
+    int32_t total_num,
+    int32_t host_cache_dp_size,
+    const std::unordered_map<int32_t, std::string>& domains_by_rank,
+    const std::string& master_domain,
+    std::vector<int32_t>* machines_out,
+    int32_t* probe_worker_rank_out) {
+  CHECK(machines_out != nullptr);
+  CHECK(probe_worker_rank_out != nullptr);
+  CHECK_GT(host_cache_dp_size, 0);
+  CHECK_EQ(total_num % host_cache_dp_size, 0);
+  const int32_t dp_width = total_num / host_cache_dp_size;
+  CHECK_GT(dp_width, 0);
+
+  std::unordered_map<std::string, int32_t> machine_by_domain;
+  std::vector<int32_t> machines;
+  machines.reserve(total_num);
+  for (int32_t rank = 0; rank < total_num; ++rank) {
+    const auto entry =
+        machine_by_domain
+            .try_emplace(domains_by_rank.at(rank),
+                         static_cast<int32_t>(machine_by_domain.size()))
+            .first;
+    machines.emplace_back(entry->second);
+  }
+
+  const int32_t machine_count = static_cast<int32_t>(machine_by_domain.size());
+  std::vector<int32_t> machine_rank_counts(machine_count, 0);
+  std::vector<int32_t> machine_owner_dp(machine_count, -1);
+  bool has_cross_node_dp = false;
+  bool has_mixed_dp_machine = false;
+  for (int32_t rank = 0; rank < total_num; ++rank) {
+    const int32_t dp = rank / dp_width;
+    const int32_t machine = machines[rank];
+    ++machine_rank_counts[machine];
+    if (machine != machines[dp * dp_width]) {
+      has_cross_node_dp = true;
+    }
+    if (machine_owner_dp[machine] < 0) {
+      machine_owner_dp[machine] = dp;
+    } else if (machine_owner_dp[machine] != dp) {
+      has_mixed_dp_machine = true;
+    }
+  }
+
+  if (has_cross_node_dp) {
+    if (has_mixed_dp_machine) {
+      return "Cross-node DP Host cache requires each physical machine to "
+             "belong to a single DP";
+    }
+    const int32_t node_width = machine_rank_counts[0];
+    if (node_width <= 0 || dp_width % node_width != 0) {
+      return "Cross-node DP Host cache requires uniform node width "
+             "dividing DP width";
+    }
+    for (int32_t machine = 0; machine < machine_count; ++machine) {
+      if (machine_rank_counts[machine] != node_width) {
+        return "Cross-node DP Host cache requires uniform node width "
+               "across all physical machines";
+      }
+    }
+  }
+
+  int32_t probe_rank = -1;
+  for (int32_t rank = 0; rank < total_num; ++rank) {
+    if (domains_by_rank.at(rank) == master_domain) {
+      probe_rank = rank;
+      break;
+    }
+  }
+  if (probe_rank >= 0) {
+    *probe_worker_rank_out = probe_rank;
+  } else {
+    *probe_worker_rank_out = 0;
+    LOG(WARNING) << "Master Host cache domain did not match any worker; "
+                    "falling back to rank 0 for ProbeStorage.";
+  }
+  *machines_out = std::move(machines);
+  return "";
 }
 
 #if defined(USE_NPU)

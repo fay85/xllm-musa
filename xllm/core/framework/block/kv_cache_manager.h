@@ -39,22 +39,12 @@ inline bool operator==(const PrefixCacheHit& lhs, const PrefixCacheHit& rhs) {
 
 class KVCacheManager {
  public:
-  using PrefetchDoneCallback = std::function<void(std::shared_ptr<Request>)>;
-
   virtual ~KVCacheManager() = default;
 
   virtual bool allocate(Sequence* sequence) = 0;
   virtual bool allocate(std::vector<Sequence*>& sequences) = 0;
   virtual bool allocate(Sequence* sequence, size_t num_tokens) = 0;
   virtual bool try_allocate(Sequence* sequence) = 0;
-
-  virtual void transfer_blocks(std::vector<Batch>& batches) {};
-  virtual void transfer_blocks() {};
-
-  virtual void prefetch_from_storage(std::shared_ptr<Request> request,
-                                     PrefetchDoneCallback done) {
-    done(std::move(request));
-  }
 
   virtual std::vector<Block> allocate(size_t num_tokens, int32_t& dp_rank) = 0;
   virtual void deallocate(Request* request) = 0;

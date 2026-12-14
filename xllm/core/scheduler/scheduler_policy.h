@@ -92,7 +92,14 @@ struct SchedulerState {
   // while a live group exists.
   std::vector<char> busy_dp_ranks;
   bool has_active_dp_groups = false;
+  bool has_pending_async_block_release = false;
   bool admit_new_prefill = true;
+
+  bool pending_async_block_release() const {
+    return has_pending_async_block_release ||
+           (kv_cache_manager != nullptr &&
+            kv_cache_manager->has_pending_async_block_release());
+  }
 };
 
 // ScheduleBudget tracks the remaining resources for the current scheduling

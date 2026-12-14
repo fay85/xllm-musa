@@ -13,9 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/block/prefetch_session.h"
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 
 #include <folly/executors/InlineExecutor.h>
+#include <folly/futures/Future.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,26 +35,177 @@ limitations under the License.
 #include "core/framework/block/block.h"
 #include "core/framework/block/block_utils.h"
 #include "core/framework/block/composite_block_manager.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/kv_cache_transfer/prefetch_result.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/sequence.h"
+#include "core/scheduler/scheduler.h"
 #include "core/util/log_field.h"
 #include "util/env_var.h"
 #include "util/timer.h"
 
 namespace xllm {
 
-KvSplitGeometry resolve_kv_split_geometry(const BlockManagerOptions& options,
-                                          size_t host_kv_block_size) {
-  CHECK_GT(host_kv_block_size, 0u);
-  const size_t unit_size = options.kv_block_size() > 0
-                               ? static_cast<size_t>(options.kv_block_size())
-                               : host_kv_block_size;
-  CHECK_GT(unit_size, 0u);
-  CHECK_EQ(unit_size % host_kv_block_size, 0u);
-  return {unit_size, host_kv_block_size, unit_size / host_kv_block_size};
+class HierarchyCacheCoordinator::OffloadTask final {
+ public:
+  void add(OffloadBlockPair pair);
+  [[nodiscard]] folly::Future<folly::Unit> start(
+      Engine& engine,
+      uint32_t dp_rank,
+      CompositeBlockManager& host_manager,
+      bool store_enabled) &&;
+
+ private:
+  std::vector<BlockTransferInfo> transfers_;
+  std::vector<BlockType> host_block_types_;
+  std::vector<Block> device_blocks_;
+  std::vector<Block> host_blocks_;
+};
+
+class HierarchyCacheCoordinator::PrefetchTask final {
+ public:
+  using DoneCallback = HierarchyCacheCoordinator::PrefetchDoneCallback;
+
+  static size_t compute_target_tokens(const CompositeBlockManager& host_manager,
+                                      const BlockManagerOptions& options,
+                                      const Sequence& sequence);
+
+  static void start(Engine* engine,
+                    CompositeBlockManager* host_manager,
+                    const BlockManagerOptions& options,
+                    int32_t dp_rank,
+                    size_t base_tokens,
+                    size_t target_tokens,
+                    std::shared_ptr<Request> request,
+                    DoneCallback done);
+};
+
+namespace {
+// An RPC error can arrive while the worker still has a DMA or Store request
+// in flight. Only a reply from each worker establishes buffer lifetime.
+bool host_transfer_succeeded(const std::vector<folly::Try<uint32_t>>& results,
+                             size_t workers,
+                             const std::vector<size_t>& expected_counts,
+                             size_t default_blocks,
+                             size_t dp_rank,
+                             const char* operation) {
+  CHECK_GT(workers, 0U);
+  CHECK_EQ(results.size(), workers)
+      << operation << " missing worker acknowledgement at dp_rank=" << dp_rank;
+  CHECK(expected_counts.empty() || expected_counts.size() == workers);
+  bool success = true;
+  for (size_t i = 0; i < results.size(); ++i) {
+    const auto& result = results[i];
+    CHECK(result.hasValue())
+        << operation << " completion unknown at dp_rank=" << dp_rank << ": "
+        << result.exception().what();
+    const size_t expected =
+        expected_counts.empty() ? default_blocks : expected_counts[i];
+    if (result.value() != expected) {
+      LOG(WARNING) << operation << " at dp_rank=" << dp_rank << " completed "
+                   << result.value() << " of " << expected << " blocks";
+      success = false;
+    }
+  }
+  return success;
+}
+
+void publish_host_blocks(const std::vector<Block>& host_blocks,
+                         const std::vector<BlockType>& host_block_types,
+                         CompositeBlockManager& host_manager) {
+  CHECK_EQ(host_blocks.size(), host_block_types.size());
+  std::unordered_map<BlockType, std::vector<Block>> blocks_by_type;
+  for (size_t i = 0; i < host_blocks.size(); ++i) {
+    blocks_by_type[host_block_types[i]].emplace_back(host_blocks[i]);
+  }
+  for (const auto& [type, blocks] : blocks_by_type) {
+    VLOG(1) << "[HostCache][OffloadComplete] type="
+            << static_cast<int32_t>(type) << " blocks=" << blocks.size()
+            << " publish=1";
+    host_manager.cache_blocks(type, blocks);
+  }
+}
+
+}  // namespace
+
+void HierarchyCacheCoordinator::OffloadTask::add(OffloadBlockPair pair) {
+  const bool is_split = pair.dsts.size() > 1;
+  bool any_dst = false;
+  for (size_t stripe = 0; stripe < pair.dsts.size(); ++stripe) {
+    Block& dst = pair.dsts[stripe];
+    if (!dst.is_valid()) {
+      continue;
+    }
+    BlockTransferInfo info(pair.src.id(),
+                           dst.id(),
+                           dst.get_immutable_hash_value(),
+                           TransferType::D2H,
+                           pair.block_type);
+    info.checkpoint_row = pair.checkpoint_row;
+    info.token_stripe = is_split ? static_cast<int32_t>(stripe) : -1;
+    transfers_.emplace_back(std::move(info));
+    host_block_types_.emplace_back(pair.block_type);
+    host_blocks_.emplace_back(std::move(dst));
+    any_dst = true;
+  }
+  if (any_dst) {
+    device_blocks_.emplace_back(std::move(pair.src));
+  }
+}
+
+folly::Future<folly::Unit> HierarchyCacheCoordinator::OffloadTask::start(
+    Engine& engine,
+    uint32_t dp_rank,
+    CompositeBlockManager& host_manager,
+    bool store_enabled) && {
+  auto copy = engine.transfer_kv_blocks(dp_rank, transfers_);
+  return folly::collectAll(std::move(copy.replies))
+      .via(&folly::InlineExecutor::instance())
+      .thenValue([session = std::move(*this),
+                  &engine,
+                  dp_rank,
+                  &host_manager,
+                  store_enabled,
+                  expected_workers = copy.target_count,
+                  expected_counts = std::move(copy.expected_counts)](
+                     std::vector<folly::Try<uint32_t>>&& results) mutable
+                     -> folly::Future<folly::Unit> {
+        const bool copied = host_transfer_succeeded(results,
+                                                    expected_workers,
+                                                    expected_counts,
+                                                    session.host_blocks_.size(),
+                                                    dp_rank,
+                                                    "D2H");
+        session.device_blocks_.clear();
+        if (!copied) {
+          return folly::makeFuture();
+        }
+        publish_host_blocks(
+            session.host_blocks_, session.host_block_types_, host_manager);
+        if (!store_enabled) {
+          return folly::makeFuture();
+        }
+        for (BlockTransferInfo& info : session.transfers_) {
+          info.transfer_type = TransferType::H2G;
+        }
+        auto put = engine.transfer_kv_blocks(dp_rank, session.transfers_);
+        return folly::collectAll(std::move(put.replies))
+            .via(&folly::InlineExecutor::instance())
+            .thenValue([host_blocks = std::move(session.host_blocks_),
+                        dp_rank,
+                        expected_workers = put.target_count,
+                        put_expected_counts = std::move(put.expected_counts)](
+                           std::vector<folly::Try<uint32_t>>&& results) {
+              host_transfer_succeeded(results,
+                                      expected_workers,
+                                      put_expected_counts,
+                                      host_blocks.size(),
+                                      dp_rank,
+                                      "H2G");
+            });
+      });
 }
 
 namespace {
@@ -181,7 +334,9 @@ struct FlatKvPrefetchPlan {
   size_t base_kv_blocks = 0;
 };
 
-FlatKvPrefetchPlan build_flat_kv_prefetch_request(const Sequence* sequence) {
+FlatKvPrefetchPlan build_flat_kv_prefetch_request(
+    const Sequence* sequence,
+    const BlockManagerOptions& options) {
   CHECK(sequence != nullptr);
   const KVCacheState& host_state = sequence->host_kv_state();
   const Slice<Block> kv_blocks = host_state.blocks(BlockType::KV);
@@ -189,6 +344,12 @@ FlatKvPrefetchPlan build_flat_kv_prefetch_request(const Sequence* sequence) {
   if (host_kv_block_size == 0 || kv_blocks.empty()) {
     return {};
   }
+  const size_t unit_size = options.kv_block_size() > 0
+                               ? static_cast<size_t>(options.kv_block_size())
+                               : host_kv_block_size;
+  CHECK_GT(host_kv_block_size, 0u);
+  CHECK_EQ(unit_size % host_kv_block_size, 0u);
+  const size_t kv_split = unit_size / host_kv_block_size;
   const size_t base_kv_blocks =
       host_state.shared_tokens_num() / host_kv_block_size;
   if (base_kv_blocks >= kv_blocks.size()) {
@@ -204,12 +365,16 @@ FlatKvPrefetchPlan build_flat_kv_prefetch_request(const Sequence* sequence) {
     if (!kv_blocks[block_index].is_valid()) {
       break;
     }
-    plan.request.blocks.emplace_back(
+    BlockTransferInfo info(
         /*src_id=*/-1,
         /*dst_id=*/kv_blocks[block_index].id(),
         kv_blocks[block_index].get_immutable_hash_value(),
         TransferType::G2H,
         BlockType::KV);
+    if (kv_split > 1) {
+      info.token_stripe = static_cast<int32_t>(block_index % kv_split);
+    }
+    plan.request.blocks.emplace_back(std::move(info));
   }
   return plan;
 }
@@ -293,7 +458,7 @@ class ParallelAuxSession final
   std::shared_ptr<std::atomic<size_t>> max_useful_blocks;
   std::vector<LinearProbeCandidate> linear_candidates;
   SwaProbePlan swa_plan;
-  PrefetchSession::DoneCallback done;
+  HierarchyCacheCoordinator::PrefetchDoneCallback done;
   Timer timer;
 
   std::mutex mutex;
@@ -752,7 +917,7 @@ class ParallelAuxSession final
 
 }  // namespace
 
-size_t PrefetchSession::compute_target_tokens(
+size_t HierarchyCacheCoordinator::PrefetchTask::compute_target_tokens(
     const CompositeBlockManager& host_manager,
     const BlockManagerOptions& options,
     const Sequence& sequence) {
@@ -761,14 +926,15 @@ size_t PrefetchSession::compute_target_tokens(
   return store_prefetch_target_tokens(sequence.tokens().size(), align_tokens);
 }
 
-void PrefetchSession::start(Engine* engine,
-                            CompositeBlockManager* host_manager,
-                            const BlockManagerOptions& options,
-                            int32_t dp_rank,
-                            size_t base_tokens,
-                            size_t target_tokens,
-                            std::shared_ptr<Request> request,
-                            DoneCallback done) {
+void HierarchyCacheCoordinator::PrefetchTask::start(
+    Engine* engine,
+    CompositeBlockManager* host_manager,
+    const BlockManagerOptions& options,
+    int32_t dp_rank,
+    size_t base_tokens,
+    size_t target_tokens,
+    std::shared_ptr<Request> request,
+    DoneCallback done) {
   CHECK(host_manager != nullptr);
   CHECK(request != nullptr);
   CHECK(done != nullptr);
@@ -802,7 +968,8 @@ void PrefetchSession::start(Engine* engine,
   host_leaves.at(BlockType::KV)
       .leaf->allocate_for_prefetch(sequence, target_tokens);
 
-  FlatKvPrefetchPlan kv_plan = build_flat_kv_prefetch_request(sequence);
+  FlatKvPrefetchPlan kv_plan =
+      build_flat_kv_prefetch_request(sequence, options);
   StoragePrefetchRequest kv_request = std::move(kv_plan.request);
   kv_request.request_id = request->request_id();
   if (kv_request.blocks.empty()) {
@@ -1055,6 +1222,272 @@ void PrefetchSession::start(Engine* engine,
       [session](PrefetchSummary summary) {
         session->on_kv_done(std::move(summary));
       });
+}
+
+HierarchyCacheCoordinator::HierarchyCacheCoordinator(
+    Engine* engine,
+    HierarchyBlockManagerPool* pool,
+    Scheduler* scheduler)
+    : engine_(engine), pool_(pool), scheduler_(scheduler) {
+  CHECK(engine_ != nullptr) << "HierarchyCacheCoordinator requires an Engine.";
+  CHECK(pool_ != nullptr)
+      << "HierarchyCacheCoordinator requires a HierarchyBlockManagerPool.";
+  const BlockManagerPool::Options& opts = pool_->options();
+  write_store_ =
+      opts.enable_kvcache_store() &&
+      !(opts.enable_disagg_pd() && opts.instance_is_decode() &&
+        KVCacheStoreConfig::get_instance().decode_store_memory_only());
+}
+
+HierarchyCacheCoordinator::~HierarchyCacheCoordinator() { stop_ingress(); }
+
+void HierarchyCacheCoordinator::bind_scheduler(Scheduler* scheduler) {
+  scheduler_ = scheduler;
+}
+
+void HierarchyCacheCoordinator::stop_ingress() {
+  stopping_.store(true, std::memory_order_release);
+  prefetch_transfers_.wait();
+}
+
+bool HierarchyCacheCoordinator::should_skip_pre_admission_prefetch(
+    Request& request) const {
+  if (request.cancelled() || request.finished() ||
+      request.sequences().empty()) {
+    return true;
+  }
+  const BlockManagerPool::Options& opts = pool_->options();
+  if (!opts.enable_prefix_cache() || !opts.enable_kvcache_store()) {
+    return true;
+  }
+  // Multi-DP remote embedding requests need scheduler-thread DP routing before
+  // starting parallel embedding receive; pass through directly.
+  if (has_remote_embeddings(request.state().embedding_receive) &&
+      opts.dp_size() > 1) {
+    return true;
+  }
+  const Sequence* seq = request.sequences().front().get();
+  if (seq == nullptr || seq->has_any_blocks()) {
+    return true;
+  }
+  const uint64_t usable_blocks =
+      pool_->num_blocks() > 1 ? pool_->num_blocks() - 1 : 0;
+  const uint64_t max_tokens =
+      usable_blocks * static_cast<uint64_t>(std::max(pool_->block_size(), 1));
+  if (max_tokens > 0 && seq->num_tokens() > max_tokens) {
+    return true;
+  }
+  return false;
+}
+
+bool HierarchyCacheCoordinator::submit(std::shared_ptr<Request> request) {
+  if (request == nullptr || stopping_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  CHECK(scheduler_ != nullptr)
+      << "HierarchyCacheCoordinator::submit requires a bound Scheduler.";
+
+  if (should_skip_pre_admission_prefetch(*request)) {
+    return scheduler_->add_request(request);
+  }
+
+  const size_t inflight_before =
+      inflight_prefetches_.fetch_add(1, std::memory_order_relaxed);
+  const size_t queue_capacity = scheduler_->request_queue_capacity();
+  if (queue_capacity > 0) {
+    const size_t pending = scheduler_->admission_pending_requests();
+    if (pending + inflight_before >= queue_capacity) {
+      const size_t prev =
+          inflight_prefetches_.fetch_sub(1, std::memory_order_acq_rel);
+      CHECK_GT(prev, 0u);
+      return false;
+    }
+  }
+
+  prefetch(std::move(request), [this](std::shared_ptr<Request> completed) {
+    if (!stopping_.load(std::memory_order_acquire) && completed != nullptr) {
+      scheduler_->add_request(completed);
+    }
+    const size_t prev =
+        inflight_prefetches_.fetch_sub(1, std::memory_order_acq_rel);
+    CHECK_GT(prev, 0u);
+  });
+  return true;
+}
+
+void HierarchyCacheCoordinator::prefetch(std::shared_ptr<Request> request,
+                                         PrefetchDoneCallback done) {
+  CHECK(request != nullptr);
+  CHECK(done != nullptr);
+  const BlockManagerPool::Options& opts = pool_->options();
+  if (!opts.enable_prefix_cache() || !opts.enable_kvcache_store() ||
+      request->sequences().empty()) {
+    done(std::move(request));
+    return;
+  }
+
+  Sequence* sequence = request->sequences().front().get();
+  CHECK(sequence != nullptr);
+  CHECK(!sequence->has_any_blocks())
+      << "Mooncake prefetch admission requires an empty Sequence state.";
+
+  const int32_t dp_rank = pool_->resolve_dp_rank(sequence);
+  CompositeBlockManager* host_manager =
+      pool_->host_manager_for_dp(static_cast<size_t>(dp_rank));
+  CHECK(host_manager != nullptr);
+  if (!host_manager->prefix_cache_enabled()) {
+    done(std::move(request));
+    return;
+  }
+
+  auto completion = prefetch_transfers_.track();
+  const size_t target_tokens =
+      PrefetchTask::compute_target_tokens(*host_manager, opts, *sequence);
+  host_manager->allocate_shared_for_sequence(sequence,
+                                             sequence->host_kv_state());
+  const size_t base_tokens = sequence->host_kv_state().kv_cache_tokens_num();
+  VLOG(1) << "[HostCache][PrefetchHit] request_id=" << request->request_id()
+          << " dp_rank=" << dp_rank << " host_hit_tokens=" << base_tokens;
+  if (base_tokens >= target_tokens) {
+    pool_->apply_host_swa_prefix_replay_cursor(static_cast<size_t>(dp_rank),
+                                               sequence);
+    done(std::move(request));
+    completion.reset();
+    return;
+  }
+
+  PrefetchTask::start(
+      engine_,
+      host_manager,
+      opts,
+      dp_rank,
+      base_tokens,
+      target_tokens,
+      std::move(request),
+      [this,
+       dp_rank = static_cast<size_t>(dp_rank),
+       completion = std::move(completion),
+       done = std::move(done)](std::shared_ptr<Request> completed) mutable {
+        if (completed != nullptr && !completed->sequences().empty()) {
+          CHECK(completed->sequences().front() != nullptr);
+          pool_->apply_host_swa_prefix_replay_cursor(
+              dp_rank, completed->sequences().front().get());
+        }
+        done(std::move(completed));
+        completion.reset();
+      });
+}
+
+std::vector<BlockTransferInfo>
+HierarchyCacheCoordinator::build_load_transfer_batch(
+    const std::vector<LoadBlockPair>& pairs) {
+  std::vector<BlockTransferInfo> transfers;
+  for (const LoadBlockPair& pair : pairs) {
+    const bool is_split = pair.srcs.size() > 1;
+    for (size_t stripe = 0; stripe < pair.srcs.size(); ++stripe) {
+      const Block& src = pair.srcs[stripe];
+      if (!src.is_valid()) {
+        continue;
+      }
+      BlockTransferInfo info(src.id(),
+                             pair.dst.id(),
+                             src.get_immutable_hash_value(),
+                             TransferType::H2D,
+                             pair.block_type);
+      info.token_stripe = is_split ? static_cast<int32_t>(stripe) : -1;
+      transfers.emplace_back(std::move(info));
+    }
+  }
+  return transfers;
+}
+
+void HierarchyCacheCoordinator::dispatch_load_for_dp(size_t dp_rank,
+                                                     Batch& batch) {
+  std::vector<LoadBlockPair> pairs = pool_->take_pending_load_pairs(dp_rank);
+  if (pairs.empty()) {
+    return;
+  }
+  std::vector<BlockTransferInfo> transfers = build_load_transfer_batch(pairs);
+  if (transfers.empty()) {
+    return;
+  }
+  std::vector<Block> source_host_blocks;
+  std::unordered_set<uint64_t> pinned_keys;
+  source_host_blocks.reserve(pairs.size());
+  pinned_keys.reserve(pairs.size());
+  for (LoadBlockPair& pair : pairs) {
+    const uint64_t type_key = static_cast<uint64_t>(pair.block_type) << 32;
+    for (Block& src : pair.srcs) {
+      if (!src.is_valid()) {
+        continue;
+      }
+      const uint64_t key = type_key | static_cast<uint32_t>(src.id());
+      if (pinned_keys.emplace(key).second) {
+        source_host_blocks.emplace_back(std::move(src));
+      }
+    }
+  }
+  batch.add_inflight_blocks(std::move(source_host_blocks));
+  batch.set_batch_id();
+  batch.require_host_restore();
+  engine_->transfer_kv_blocks(
+      static_cast<uint32_t>(dp_rank), batch.batch_id(), transfers);
+}
+
+void HierarchyCacheCoordinator::flush_offload_for_dp(size_t dp_rank) {
+  std::vector<OffloadBlockPair> pairs =
+      pool_->take_pending_offload_pairs(dp_rank);
+  if (pairs.empty()) {
+    return;
+  }
+  OffloadTask task;
+  for (OffloadBlockPair& pair : pairs) {
+    task.add(std::move(pair));
+  }
+  CompositeBlockManager* host_manager = pool_->host_manager_for_dp(dp_rank);
+  CHECK(host_manager != nullptr);
+  auto completion = offload_transfers_.track();
+  std::move(task)
+      .start(
+          *engine_, static_cast<uint32_t>(dp_rank), *host_manager, write_store_)
+      .ensure([completion = std::move(completion)]() mutable {
+        completion.reset();
+      });
+}
+
+void HierarchyCacheCoordinator::dispatch_before_step(
+    std::vector<Batch>& batches) {
+  const size_t num_dp = pool_->dp_size();
+  for (size_t dp = 0; dp < num_dp; ++dp) {
+    if (dp < batches.size() && !batches[dp].empty()) {
+      dispatch_load_for_dp(dp, batches[dp]);
+    } else {
+      (void)pool_->take_pending_load_pairs(dp);
+    }
+    flush_offload_for_dp(dp);
+  }
+}
+
+void HierarchyCacheCoordinator::dispatch_before_step_for_dp(size_t dp_rank,
+                                                            Batch& batch) {
+  if (!batch.empty()) {
+    dispatch_load_for_dp(dp_rank, batch);
+  } else {
+    (void)pool_->take_pending_load_pairs(dp_rank);
+  }
+  flush_offload_for_dp(dp_rank);
+}
+
+void HierarchyCacheCoordinator::flush_offload() {
+  const size_t num_dp = pool_->dp_size();
+  for (size_t dp = 0; dp < num_dp; ++dp) {
+    (void)pool_->take_pending_load_pairs(dp);
+    flush_offload_for_dp(dp);
+  }
+}
+
+bool HierarchyCacheCoordinator::has_pending_async_block_release() const {
+  return offload_transfers_.has_pending() || pool_->has_pending_offload_pairs();
 }
 
 }  // namespace xllm

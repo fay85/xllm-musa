@@ -460,6 +460,10 @@ uint64_t proto_to_block_transfer_info(
             pb_block_transfer_info.transfer_infos(i).block_type()));
     block_transfer_info.back().checkpoint_row =
         pb_block_transfer_info.transfer_infos(i).checkpoint_row();
+    const uint32_t stripe_plus_one =
+        pb_block_transfer_info.transfer_infos(i).token_stripe_plus_one();
+    block_transfer_info.back().token_stripe =
+        stripe_plus_one > 0 ? static_cast<int32_t>(stripe_plus_one - 1) : -1;
   }
 
   return pb_block_transfer_info.batch_id();
@@ -487,6 +491,9 @@ bool block_transfer_info_to_proto(
     pb_cache.set_block_type(
         static_cast<proto::BlockType>(static_cast<int8_t>(info.block_type)));
     pb_cache.set_checkpoint_row(info.checkpoint_row);
+    pb_cache.set_token_stripe_plus_one(
+        info.token_stripe >= 0 ? static_cast<uint32_t>(info.token_stripe + 1)
+                               : 0U);
 
     *pb_block_transfer_info->mutable_transfer_infos()->Add() =
         std::move(pb_cache);
@@ -522,6 +529,9 @@ bool storage_prefetch_request_to_proto(const StoragePrefetchRequest& request,
     proto_info->set_block_type(
         static_cast<proto::BlockType>(static_cast<int8_t>(info.block_type)));
     proto_info->set_checkpoint_row(info.checkpoint_row);
+    proto_info->set_token_stripe_plus_one(
+        info.token_stripe >= 0 ? static_cast<uint32_t>(info.token_stripe + 1)
+                               : 0U);
   };
   proto_request->set_request_id(request.request_id);
   proto_request->mutable_blocks()->Reserve(request.blocks.size());
@@ -552,6 +562,9 @@ bool proto_to_storage_prefetch_request(
         TransferType::G2H,
         static_cast<BlockType>(proto_info.block_type()));
     info.checkpoint_row = proto_info.checkpoint_row();
+    const uint32_t stripe_plus_one = proto_info.token_stripe_plus_one();
+    info.token_stripe =
+        stripe_plus_one > 0 ? static_cast<int32_t>(stripe_plus_one - 1) : -1;
     request->blocks.emplace_back(std::move(info));
   }
   return request->valid();

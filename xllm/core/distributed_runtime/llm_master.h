@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/options.h"
 #include "common/rate_limiter.h"
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/llm_request_factory.h"
 #include "framework/request/request_output.h"
@@ -124,6 +125,9 @@ class LLMMaster : public Master {
  private:
   XServiceClient* xservice_client_ = nullptr;
 
+  // Declared before scheduler_ so teardown destroys scheduler_ before the
+  // coordinator and engine_.
+  std::unique_ptr<HierarchyCacheCoordinator> hierarchy_cache_coordinator_;
   std::unique_ptr<Scheduler> scheduler_;
 
   // model args

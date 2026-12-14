@@ -433,8 +433,16 @@ TEST(KVCacheStoreTest, KvOnlyStoreLeavesCompressedKPoolTailUntouched) {
   }
   ASSERT_EQ(store.batch_put(kv_info), 1U);
   EXPECT_EQ(store.batch_put(tail_info), 0U);
-  ASSERT_EQ(store.batch_get({make_block_info(81, BlockType::KV, 1)}), 1U);
-  EXPECT_EQ(store.batch_get({make_block_info(81, BlockType::LINEAR, 1)}), 0U);
+  std::vector<BlockTransferInfo> kv_get = {
+      make_block_info(81, BlockType::KV, 1)};
+  Slice<BlockTransferInfo> kv_get_slice(kv_get);
+  ASSERT_EQ(store.batch_get_with_status(kv_get_slice),
+            std::vector<uint8_t>({1}));
+  std::vector<BlockTransferInfo> lin_get = {
+      make_block_info(81, BlockType::LINEAR, 1)};
+  Slice<BlockTransferInfo> lin_get_slice(lin_get);
+  EXPECT_EQ(store.batch_get_with_status(lin_get_slice),
+            std::vector<uint8_t>({0}));
   for (const auto& [role, tensor] : kv_tensors) {
     EXPECT_TRUE(torch::equal(tensor[0], tensor[1]))
         << KVCacheTensorRole(role).to_string();
@@ -477,7 +485,7 @@ TEST(KVCacheStoreTest, CanonicalKeyUsesFullHostPrefixAndTracksSlotTokens) {
 
   const std::string key_64 = build_key(/*block_size=*/64);
   const std::string key_128 = build_key(/*block_size=*/128);
-  EXPECT_EQ(key_64.rfind("xllm-kv-full-host-v1:", 0), 0U);
+  EXPECT_EQ(key_64.rfind("xllm-kv-full-host-v2:", 0), 0U);
   EXPECT_NE(key_64, key_128);
 }
 
@@ -839,6 +847,232 @@ TEST(KVCacheStoreTest, RestoresRoleBytesAndRequiresEveryRegisteredShard) {
   EXPECT_EQ(store.batch_put(put_info), 1U);
   EXPECT_EQ(store.batch_exist(get_slice), std::vector<uint8_t>({1}));
   EXPECT_EQ(store.batch_get_with_status(get_slice), std::vector<uint8_t>({1}));
+}
+
+TEST(KVCacheStoreTest, RoleGroupSplitFiltersPutGetButNotExist) {
+  const auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+  torch::Tensor node0_k = torch::zeros({4, 1, 2, 4}, options);
+  torch::Tensor node0_idx =
+      torch::zeros({4, 1, 2, 2}, options.dtype(torch::kInt8));
+  torch::Tensor node1_k = torch::zeros({4, 1, 2, 4}, options);
+  torch::Tensor node1_idx =
+      torch::zeros({4, 1, 2, 2}, options.dtype(torch::kInt8));
+  // Stripe 0 lives on node0 (host block 0); stripe 1 lives on node1 (host block
+  // 1).
+  node0_k[0].fill_(11.0f);
+  node0_idx[0].fill_(21);
+  node1_k[1].fill_(31.0f);
+  node1_idx[1].fill_(41);
+
+  auto make_role_group = [](KVCacheTensorRole::Value role,
+                            const torch::Tensor& tensor,
+                            const std::string& comp_name) {
+    HostCacheStoreGroup group;
+    group.layer_ids = {0};
+    group.tensors.emplace(role, tensor);
+    group.logical_components.emplace(
+        role,
+        std::vector<HostCacheLogicalComponent>{
+            {comp_name, static_cast<size_t>(tensor[0][0].nbytes())}});
+    return group;
+  };
+
+  auto objects = std::make_shared<StoreObjects>();
+  auto init_node = [&](KVCacheStore* store,
+                       const torch::Tensor& k_tensor,
+                       const torch::Tensor& idx_tensor,
+                       std::vector<uint8_t> local_mask) {
+    HostCacheStoreIndex index;
+    index[BlockType::KV].emplace_back(HostCacheStoreEntry{
+        /*cache_handle=*/0,
+        "target:main:key",
+        {make_role_group(KVCacheTensorRole::KEY, k_tensor, "key")},
+        /*block_size=*/64,
+        KVCacheTensorRole::KEY,
+        /*put_stripe_mask=*/local_mask,
+        /*get_stripe_mask=*/local_mask,
+        /*owns_unsplit_put=*/true,
+        /*host_block_id_offset=*/0});
+    index[BlockType::KV].emplace_back(HostCacheStoreEntry{
+        /*cache_handle=*/0,
+        "target:main:index",
+        {make_role_group(KVCacheTensorRole::INDEX, idx_tensor, "index")},
+        /*block_size=*/64,
+        KVCacheTensorRole::INDEX,
+        /*put_stripe_mask=*/local_mask,
+        /*get_stripe_mask=*/std::vector<uint8_t>{1, 1},
+        /*owns_unsplit_put=*/true,
+        /*host_block_id_offset=*/0});
+    initialize_store(store, make_store_config("glm53"), std::move(index));
+    use_transport(store, std::make_unique<MemoryStoreTransport>(objects));
+  };
+
+  KVCacheStore node0_store;
+  KVCacheStore node1_store;
+  init_node(&node0_store, node0_k, node0_idx, /*local_mask=*/{1, 0});
+  init_node(&node1_store, node1_k, node1_idx, /*local_mask=*/{0, 1});
+
+  BlockTransferInfo b0 =
+      make_block_info(/*hash_value=*/100, BlockType::KV, /*dst=*/0);
+  b0.token_stripe = 0;
+  BlockTransferInfo b1 =
+      make_block_info(/*hash_value=*/101, BlockType::KV, /*dst=*/1);
+  b1.token_stripe = 1;
+
+  // All-skipped batch_put on node0 (stripe 1 only) still reports logical
+  // success.
+  std::vector<BlockTransferInfo> only_b1 = {b1};
+  EXPECT_EQ(node0_store.batch_put(only_b1), 1U);
+  EXPECT_EQ(objects->size(), 0U);
+
+  // Each node puts only its owned stripe (2 objects per stripe, 4 total).
+  std::vector<BlockTransferInfo> both = {b0, b1};
+  EXPECT_EQ(node0_store.batch_put(both), 2U);
+  EXPECT_EQ(objects->size(), 2U);
+  EXPECT_EQ(node1_store.batch_put(both), 2U);
+  EXPECT_EQ(objects->size(), 4U);
+
+  // G2H into slots 2 (stripe 0) and 3 (stripe 1):
+  // Node 0 fetches DATA+INDEX for stripe 0, and ONLY INDEX for stripe 1.
+  BlockTransferInfo g0 =
+      make_block_info(/*hash_value=*/100, BlockType::KV, /*dst=*/2);
+  g0.token_stripe = 0;
+  BlockTransferInfo g1 =
+      make_block_info(/*hash_value=*/101, BlockType::KV, /*dst=*/3);
+  g1.token_stripe = 1;
+  std::vector<BlockTransferInfo> get_both = {g0, g1};
+  Slice<BlockTransferInfo> get_slice(get_both);
+
+  EXPECT_EQ(node0_store.batch_get_with_status(get_slice),
+            (std::vector<uint8_t>{1, 1}));
+  EXPECT_TRUE(torch::equal(node0_k[2], node0_k[0]));
+  EXPECT_TRUE(torch::equal(node0_idx[2], node0_idx[0]));
+  EXPECT_EQ(node0_k[3].count_nonzero().item<int64_t>(), 0);
+  EXPECT_TRUE(torch::equal(node0_idx[3], node1_idx[1]));
+
+  EXPECT_EQ(node1_store.batch_get_with_status(get_slice),
+            (std::vector<uint8_t>{1, 1}));
+  EXPECT_EQ(node1_k[2].count_nonzero().item<int64_t>(), 0);
+  EXPECT_TRUE(torch::equal(node1_idx[2], node0_idx[0]));
+  EXPECT_TRUE(torch::equal(node1_k[3], node1_k[1]));
+  EXPECT_TRUE(torch::equal(node1_idx[3], node1_idx[1]));
+
+  // batch_exist on node0 ignores ownership and checks BOTH data and index for
+  // stripe 1. Evicting stripe 1's data object must make node0 batch_exist miss!
+  EXPECT_EQ(node0_store.batch_exist(get_slice), (std::vector<uint8_t>{1, 1}));
+  std::string stripe1_data_key;
+  for (const auto& [k, v] : *objects) {
+    (void)v;
+    if (k.find("target:main:key") != std::string::npos &&
+        k.compare(k.size() - XXH3_128BITS_HASH_VALUE_LEN,
+                  XXH3_128BITS_HASH_VALUE_LEN,
+                  reinterpret_cast<const char*>(b1.hash_key),
+                  XXH3_128BITS_HASH_VALUE_LEN) == 0) {
+      stripe1_data_key = k;
+      break;
+    }
+  }
+  ASSERT_FALSE(stripe1_data_key.empty());
+  objects->erase(stripe1_data_key);
+  EXPECT_EQ(node0_store.batch_exist(get_slice), (std::vector<uint8_t>{1, 0}));
+  // Node 0 still sees stripe 1's INDEX, but Node 1 misses stripe 1's DATA ->
+  // cross-node intersection marks stripe 1 as a miss.
+  EXPECT_EQ(node0_store.batch_get_with_status(get_slice),
+            (std::vector<uint8_t>{1, 1}));
+  EXPECT_EQ(node1_store.batch_get_with_status(get_slice),
+            (std::vector<uint8_t>{1, 0}));
+}
+
+TEST(KVCacheStoreTest, DataOnlyAllSkippedBatchGetReturnsOne) {
+  const auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+  torch::Tensor k_tensor = torch::zeros({2, 1, 2, 4}, options);
+  HostCacheStoreGroup group;
+  group.layer_ids = {0};
+  group.tensors.emplace(KVCacheTensorRole::KEY, k_tensor);
+  group.logical_components.emplace(
+      KVCacheTensorRole::KEY,
+      std::vector<HostCacheLogicalComponent>{
+          {"key", static_cast<size_t>(k_tensor[0][0].nbytes())}});
+
+  HostCacheStoreIndex index;
+  index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{/*cache_handle=*/0,
+                          "target:main:key",
+                          {std::move(group)},
+                          /*block_size=*/64,
+                          KVCacheTensorRole::KEY,
+                          /*put_stripe_mask=*/{1, 0},
+                          /*get_stripe_mask=*/{1, 0},
+                          /*owns_unsplit_put=*/true,
+                          /*host_block_id_offset=*/0});
+  KVCacheStore store;
+  initialize_store(&store, make_store_config("plain-kv"), std::move(index));
+  auto objects = std::make_shared<StoreObjects>();
+  use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+
+  BlockTransferInfo b1 =
+      make_block_info(/*hash_value=*/77, BlockType::KV, /*dst=*/1);
+  b1.token_stripe = 1;
+  std::vector<BlockTransferInfo> req = {b1};
+  Slice<BlockTransferInfo> slice(req);
+  EXPECT_EQ(store.batch_get_with_status(slice), std::vector<uint8_t>({1}));
+}
+
+TEST(KVCacheStoreTest, CanonicalStoreRoleAndUnsplitPutOwnership) {
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::KEY),
+            KVCacheTensorRole::KEY);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::KEY_SCALE),
+            KVCacheTensorRole::KEY);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::VALUE),
+            KVCacheTensorRole::VALUE);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::VALUE_SCALE),
+            KVCacheTensorRole::VALUE);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::INDEX),
+            KVCacheTensorRole::INDEX);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::INDEX_SCALE),
+            KVCacheTensorRole::INDEX);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::CONV),
+            KVCacheTensorRole::CONV);
+  EXPECT_EQ(canonical_store_role(KVCacheTensorRole::SSM),
+            KVCacheTensorRole::SSM);
+
+  const auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+  torch::Tensor k_tensor = torch::ones({2, 1, 2, 4}, options);
+  HostCacheStoreGroup group;
+  group.layer_ids = {0};
+  group.tensors.emplace(KVCacheTensorRole::KEY, k_tensor);
+  group.logical_components.emplace(
+      KVCacheTensorRole::KEY,
+      std::vector<HostCacheLogicalComponent>{
+          {"key", static_cast<size_t>(k_tensor[0][0].nbytes())}});
+
+  HostCacheStoreIndex index;
+  index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{/*cache_handle=*/0,
+                          "target:main:key",
+                          {std::move(group)},
+                          /*block_size=*/64,
+                          KVCacheTensorRole::KEY,
+                          /*put_stripe_mask=*/{},
+                          /*get_stripe_mask=*/{},
+                          /*owns_unsplit_put=*/false,
+                          /*host_block_id_offset=*/0});
+  KVCacheStore store;
+  initialize_store(&store, make_store_config("unsplit-skip"), std::move(index));
+  auto objects = std::make_shared<StoreObjects>();
+  use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+
+  // Unsplit block (token_stripe == -1) skipped on secondary node, still reports
+  // logical success without writing duplicate objects.
+  BlockTransferInfo b0 =
+      make_block_info(/*hash_value=*/88, BlockType::KV, /*dst=*/0);
+  b0.token_stripe = -1;
+  std::vector<BlockTransferInfo> req = {b0};
+  EXPECT_EQ(store.batch_put(req), 1U);
+  EXPECT_EQ(objects->size(), 0U);
 }
 
 }  // namespace

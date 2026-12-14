@@ -26,6 +26,7 @@ limitations under the License.
 #include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,6 +49,7 @@ limitations under the License.
 #include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/host_cache_plan.h"
+#include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "runtime/worker_client.h"
 
@@ -97,8 +99,10 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
   const bool is_decode_instance =
       block_options.instance_is_decode() ||
       runtime_options.instance_role() == InstanceRole::DECODE;
-  if (runtime_options.enable_disagg_pd() || is_decode_instance) {
-    return "does not support disaggregated PD or decode instances";
+  if (is_decode_instance ||
+      (runtime_options.enable_disagg_pd() &&
+       runtime_options.instance_role() != InstanceRole::PREFILL)) {
+    return "requires a Prefill role in disaggregated PD";
   }
   if (runtime_options.embedding_receive_pool_size() > 0) {
     // TODO: Remote embedding receive (EPD) uses
@@ -319,61 +323,189 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
   }
 }
 
-std::vector<uint32_t> host_cache_store_workers(
+HostCacheTopology build_host_cache_topology(
     uint32_t dp_size,
-    std::span<const int32_t> machine_by_rank) {
+    std::span<const int32_t> machine_by_rank,
+    std::span<const int32_t> token_stripe_by_local_rank,
+    int32_t kv_split_size,
+    uint32_t probe_worker_rank,
+    const CacheBlockCounts* hbm,
+    int32_t prefill_layerwise_num_buffers) {
   CHECK_GT(dp_size, 0U);
   CHECK(!machine_by_rank.empty());
   CHECK_LE(machine_by_rank.size(), std::numeric_limits<uint32_t>::max());
   CHECK_EQ(machine_by_rank.size() % dp_size, 0U);
-  const uint32_t dp_width =
-      static_cast<uint32_t>(machine_by_rank.size() / dp_size);
+  const uint32_t worker_count = static_cast<uint32_t>(machine_by_rank.size());
+  const uint32_t dp_width = worker_count / dp_size;
+  CHECK_LT(probe_worker_rank, worker_count);
+
   std::unordered_map<int32_t, uint32_t> first_worker_by_machine;
-  std::vector<uint32_t> owners;
-  owners.reserve(dp_size);
+  std::unordered_map<int32_t, std::unordered_set<uint32_t>> dps_by_machine;
+  for (uint32_t rank = 0; rank < worker_count; ++rank) {
+    const int32_t machine = machine_by_rank[rank];
+    CHECK_GE(machine, 0);
+    first_worker_by_machine.try_emplace(machine, rank);
+    dps_by_machine[machine].insert(rank / dp_width);
+  }
+
+  HostCacheTopology topology;
+  topology.probe_worker_rank = probe_worker_rank;
+  topology.dp_topologies.reserve(dp_size);
+
   for (uint32_t dp = 0; dp < dp_size; ++dp) {
     const uint32_t begin = dp * dp_width;
-    const int32_t machine = machine_by_rank[begin];
-    CHECK_GE(machine, 0);
-    for (uint32_t rank = begin + 1; rank < begin + dp_width; ++rank) {
-      CHECK_EQ(machine_by_rank[rank], machine)
-          << "Shared Host cache requires each DP on one machine.";
+    HostCacheDpTopology dp_topo;
+    std::unordered_map<int32_t, size_t> arena_idx_by_machine;
+    for (uint32_t local_r = 0; local_r < dp_width; ++local_r) {
+      const uint32_t global_r = begin + local_r;
+      const int32_t machine = machine_by_rank[global_r];
+      auto [it, inserted] =
+          arena_idx_by_machine.try_emplace(machine, dp_topo.arenas.size());
+      if (inserted) {
+        HostCacheArenaInfo arena;
+        arena.machine_id = machine;
+        arena.store_worker_rank = first_worker_by_machine.at(machine);
+        dp_topo.arenas.emplace_back(std::move(arena));
+      }
+      dp_topo.arenas[it->second].worker_ranks.emplace_back(global_r);
     }
-    const auto owner =
-        first_worker_by_machine.try_emplace(machine, begin).first;
-    owners.emplace_back(owner->second);
+
+    dp_topo.is_cross_node = dp_topo.arenas.size() > 1;
+    if (!dp_topo.is_cross_node) {
+      const uint32_t owner_rank = dp_topo.arenas[0].store_worker_rank;
+      dp_topo.host_owner_dp = static_cast<int32_t>(owner_rank / dp_width);
+      dp_topo.store_workers.emplace_back(owner_rank);
+    } else {
+      const size_t num_arenas = dp_topo.arenas.size();
+      CHECK_EQ(dp_width % num_arenas, 0U)
+          << "Cross-node DP Host cache requires equal-width nodes.";
+      const size_t expected_node_width = dp_width / num_arenas;
+      for (const HostCacheArenaInfo& arena : dp_topo.arenas) {
+        CHECK_EQ(dps_by_machine.at(arena.machine_id).size(), 1U)
+            << "Cross-node DP Host cache forbids sharing a physical node "
+               "across multiple DPs.";
+        CHECK_EQ(arena.worker_ranks.size(), expected_node_width)
+            << "Cross-node DP Host cache requires uniform node width.";
+        dp_topo.store_workers.emplace_back(arena.store_worker_rank);
+      }
+      dp_topo.host_owner_dp = static_cast<int32_t>(dp);
+
+      if (hbm != nullptr) {
+        CHECK_EQ(prefill_layerwise_num_buffers, 0)
+            << "Cross-node DP Host cache does not support prefill layerwise "
+               "offload.";
+        CHECK(hbm->contains(BlockType::KV))
+            << "Cross-node DP Host cache requires BlockType::KV.";
+        CHECK(!hbm->contains(BlockType::SWA) &&
+              !hbm->contains(BlockType::LINEAR))
+            << "Cross-node DP Host cache does not support SWA or LINEAR "
+               "caches.";
+      }
+
+      if (!token_stripe_by_local_rank.empty()) {
+        CHECK_GT(kv_split_size, 1)
+            << "Cross-node DP Host cache requires kv_split_size > 1.";
+        CHECK_EQ(static_cast<size_t>(kv_split_size) % num_arenas, 0U)
+            << "Cross-node DP Host cache requires node count to divide "
+               "kv_split_size.";
+        CHECK_EQ(token_stripe_by_local_rank.size(), dp_width);
+        std::vector<int32_t> arena_by_stripe(kv_split_size, -1);
+        for (uint32_t local_r = 0; local_r < dp_width; ++local_r) {
+          const int32_t stripe = token_stripe_by_local_rank[local_r];
+          CHECK_GE(stripe, 0);
+          CHECK_LT(stripe, kv_split_size);
+          const int32_t arena_idx = static_cast<int32_t>(
+              arena_idx_by_machine.at(machine_by_rank[begin + local_r]));
+          if (arena_by_stripe[stripe] < 0) {
+            arena_by_stripe[stripe] = arena_idx;
+          } else {
+            CHECK_EQ(arena_by_stripe[stripe], arena_idx)
+                << "Cross-node DP Host cache requires token stripe " << stripe
+                << " to stay within one physical machine.";
+          }
+        }
+        const size_t stripes_per_arena =
+            static_cast<size_t>(kv_split_size) / num_arenas;
+        std::vector<size_t> stripe_counts(num_arenas);
+        for (int32_t stripe = 0; stripe < kv_split_size; ++stripe) {
+          const int32_t arena_idx = arena_by_stripe[stripe];
+          CHECK_GE(arena_idx, 0)
+              << "Cross-node DP Host cache missing owner for stripe " << stripe;
+          ++stripe_counts[arena_idx];
+        }
+        for (size_t count : stripe_counts) {
+          CHECK_EQ(count, stripes_per_arena)
+              << "Cross-node DP Host cache requires equal stripe count per "
+                 "physical machine.";
+        }
+      }
+    }
+    topology.dp_topologies.emplace_back(std::move(dp_topo));
   }
-  return owners;
+
+  return topology;
 }
 
-std::vector<uint32_t> build_store_worker_by_dp(
+HostCacheTopology build_host_cache_topology(
     const runtime::Options& options,
     uint32_t worker_count,
-    const DistManager* dist_manager) {
+    const DistManager* dist_manager,
+    std::span<const int32_t> token_stripe_by_local_rank,
+    int32_t kv_split_size,
+    const CacheBlockCounts* hbm) {
   if (!options.host_cache_enabled() || worker_count == 0) {
     return {};
   }
+  std::vector<int32_t> fallback_machines;
+  std::span<const int32_t> machine_by_rank;
+  uint32_t probe_worker_rank = 0;
   if (dist_manager != nullptr && !dist_manager->host_cache_machines().empty()) {
-    const auto& machine_by_rank = dist_manager->host_cache_machines();
+    machine_by_rank = dist_manager->host_cache_machines();
     CHECK_EQ(machine_by_rank.size(), worker_count);
-    return host_cache_store_workers(options.dp_size(), machine_by_rank);
+    probe_worker_rank =
+        static_cast<uint32_t>(dist_manager->host_cache_probe_worker_rank());
+  } else {
+    CHECK_GT(options.nnodes(), 0);
+    const uint32_t node_count = static_cast<uint32_t>(options.nnodes());
+    CHECK_EQ(worker_count % node_count, 0U);
+    const uint32_t node_width = worker_count / node_count;
+    fallback_machines.reserve(worker_count);
+    for (uint32_t rank = 0; rank < worker_count; ++rank) {
+      fallback_machines.emplace_back(static_cast<int32_t>(rank / node_width));
+    }
+    machine_by_rank = fallback_machines;
+    probe_worker_rank = 0;
   }
-  CHECK_GT(options.nnodes(), 0);
-  const uint32_t node_count = static_cast<uint32_t>(options.nnodes());
-  CHECK_EQ(worker_count % node_count, 0U);
-  const uint32_t node_width = worker_count / node_count;
-  std::vector<int32_t> machine_by_rank;
-  machine_by_rank.reserve(worker_count);
-  for (uint32_t rank = 0; rank < worker_count; ++rank) {
-    machine_by_rank.emplace_back(static_cast<int32_t>(rank / node_width));
-  }
-  return host_cache_store_workers(options.dp_size(), machine_by_rank);
+  return build_host_cache_topology(
+      options.dp_size(),
+      machine_by_rank,
+      token_stripe_by_local_rank,
+      kv_split_size,
+      probe_worker_rank,
+      hbm,
+      KVCacheConfig::get_instance().prefill_layerwise_num_buffers());
+}
+
+HostCacheTopology build_profiled_host_cache_topology(
+    const runtime::Options& options,
+    uint32_t worker_count,
+    uint32_t dp_local_size,
+    const DistManager* dist_manager,
+    const ModelArgs& args,
+    int32_t kv_split,
+    const CacheBlockCounts& hbm) {
+  const auto stripes = build_token_stripe_by_local_rank(
+      dp_local_size,
+      kv_split,
+      uses_adjacent_dcp_token_stripes(
+          options.cp_size(), kv_split, args.model_type()));
+  return build_host_cache_topology(
+      options, worker_count, dist_manager, stripes, kv_split, &hbm);
 }
 
 std::unique_ptr<KVCacheManager> make_cache_manager(
     BlockManagerPool::Options block_options,
-    Engine* engine,
-    std::span<const uint32_t> store_worker_by_dp,
+    const HostCacheTopology& topology,
     const std::vector<CacheBlockCounts>& host_by_rank) {
   CHECK(!host_by_rank.empty());
   if (!has_host_cache_blocks(host_by_rank) ||
@@ -383,6 +515,10 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
 
   CHECK_GT(block_options.dp_size(), 0);
   const uint32_t dp_size = static_cast<uint32_t>(block_options.dp_size());
+  CHECK_EQ(topology.dp_topologies.size(), dp_size);
+  CHECK_EQ(host_by_rank.size() % dp_size, 0U);
+  const size_t dp_width = host_by_rank.size() / dp_size;
+
   std::vector<int32_t> owners(dp_size);
   std::vector<BlockCounts> capacities(dp_size);
   const auto install = [&](uint32_t owner, const CacheBlockCounts& counts) {
@@ -395,30 +531,70 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
           type, static_cast<uint32_t>(count));
     }
   };
-  CHECK_EQ(store_worker_by_dp.size(), dp_size);
-  CHECK_EQ(host_by_rank.size() % dp_size, 0U);
-  const size_t dp_width = host_by_rank.size() / dp_size;
+
   for (uint32_t dp = 0; dp < dp_size; ++dp) {
-    const size_t begin = dp * dp_width;
-    const size_t owner = store_worker_by_dp[dp];
-    CHECK_LE(owner, begin);
-    CHECK_EQ(owner % dp_width, 0U);
-    const CacheBlockCounts& counts = host_by_rank[owner];
-    for (size_t rank = begin; rank < begin + dp_width; ++rank) {
-      CHECK(host_by_rank[rank] == counts)
-          << "Inconsistent Host cache capacity at rank " << rank
-          << " for owner rank " << owner;
-    }
-    owners[dp] = static_cast<int32_t>(owner / dp_width);
-    if (owner == begin) {
-      install(dp, counts);
+    const HostCacheDpTopology& dp_topo = topology.dp_topologies[dp];
+    CHECK(!dp_topo.arenas.empty());
+    if (!dp_topo.is_cross_node) {
+      const size_t begin = dp * dp_width;
+      const size_t owner = dp_topo.arenas[0].store_worker_rank;
+      const CacheBlockCounts& counts = host_by_rank[owner];
+      for (size_t rank = begin; rank < begin + dp_width; ++rank) {
+        CHECK(host_by_rank[rank] == counts)
+            << "Inconsistent Host cache capacity at rank " << rank
+            << " for owner rank " << owner;
+      }
+      owners[dp] = dp_topo.host_owner_dp;
+      if (dp_topo.host_owner_dp == static_cast<int32_t>(dp)) {
+        install(dp, counts);
+      }
+    } else {
+      CacheBlockCounts min_counts;
+      bool capacity_differs = false;
+      for (size_t arena_idx = 0; arena_idx < dp_topo.arenas.size();
+           ++arena_idx) {
+        const HostCacheArenaInfo& arena = dp_topo.arenas[arena_idx];
+        CHECK(!arena.worker_ranks.empty());
+        const CacheBlockCounts& arena_counts =
+            host_by_rank[arena.store_worker_rank];
+        for (const uint32_t rank : arena.worker_ranks) {
+          CHECK(host_by_rank[rank] == arena_counts)
+              << "Inconsistent Host cache capacity at rank " << rank
+              << " within machine " << arena.machine_id;
+        }
+        if (arena_idx == 0) {
+          min_counts = arena_counts;
+        } else {
+          CHECK_EQ(min_counts.size(), arena_counts.size())
+              << "Mismatched Host cache block types across arenas for DP "
+              << dp;
+          for (auto& [type, count] : min_counts) {
+            const auto it = arena_counts.find(type);
+            CHECK(it != arena_counts.end())
+                << "Missing Host cache block type "
+                << static_cast<int32_t>(type) << " on machine "
+                << arena.machine_id;
+            if (it->second != count) {
+              capacity_differs = true;
+              count = std::min(count, it->second);
+            }
+          }
+        }
+      }
+      if (capacity_differs) {
+        LOG(WARNING)
+            << "Cross-node DP " << dp
+            << " Host cache arenas reported different capacities; clamping to "
+               "minimum across all arenas.";
+      }
+      owners[dp] = static_cast<int32_t>(dp);
+      install(dp, min_counts);
     }
   }
   block_options.enable_host_offload(true)
       .host_owner_by_dp(std::move(owners))
       .host_counts_by_owner(std::move(capacities));
-  return std::make_unique<HierarchyBlockManagerPool>(std::move(block_options),
-                                                     engine);
+  return std::make_unique<HierarchyBlockManagerPool>(std::move(block_options));
 }
 
 runtime::Options build_draft_engine_options(const runtime::Options& options,
@@ -516,55 +692,24 @@ void Engine::init_host_restore_threadpool(const runtime::Options& options,
 std::vector<uint32_t> storage_worker_indices(
     uint32_t dp_rank,
     size_t worker_count,
-    std::span<const uint32_t> store_worker_by_dp) {
-  CHECK_LT(dp_rank, store_worker_by_dp.size());
-  const uint32_t owner = store_worker_by_dp[dp_rank];
-  CHECK_LT(owner, worker_count);
-  return {owner};
+    const HostCacheTopology& topology) {
+  CHECK_LT(dp_rank, topology.dp_topologies.size());
+  const std::vector<uint32_t>& workers =
+      topology.dp_topologies[dp_rank].store_workers;
+  CHECK(!workers.empty());
+  for (const uint32_t worker_rank : workers) {
+    CHECK_LT(worker_rank, worker_count);
+  }
+  return workers;
 }
 
-namespace {
-
-size_t resolve_routed_stripe_count(
-    const RoutedTransferBatch& batch,
-    std::span<const int32_t> token_stripe_by_local_rank) {
-  int32_t max_rank_stripe = -1;
-  for (const int32_t stripe : token_stripe_by_local_rank) {
-    CHECK_GE(stripe, 0);
-    max_rank_stripe = std::max(max_rank_stripe, stripe);
-  }
-  const size_t rank_stripes =
-      max_rank_stripe >= 0 ? static_cast<size_t>(max_rank_stripe) + 1 : 0;
-  for (size_t s = rank_stripes; s < batch.kv_by_stripe.size(); ++s) {
-    CHECK(batch.kv_by_stripe[s].empty())
-        << "RoutedTransferBatch carries KV transfers for unmapped stripe " << s;
-  }
-  return rank_stripes;
+std::vector<uint32_t> probe_storage_worker_indices(
+    size_t worker_count,
+    const HostCacheTopology& topology) {
+  CHECK(!topology.dp_topologies.empty());
+  CHECK_LT(topology.probe_worker_rank, worker_count);
+  return {topology.probe_worker_rank};
 }
-
-std::vector<std::vector<BlockTransferInfo>> build_payloads_by_stripe(
-    const RoutedTransferBatch& batch,
-    size_t num_stripes) {
-  std::vector<std::vector<BlockTransferInfo>> payloads_by_stripe(num_stripes);
-  for (size_t stripe = 0; stripe < num_stripes; ++stripe) {
-    auto& payload = payloads_by_stripe[stripe];
-    const size_t kv_count = stripe < batch.kv_by_stripe.size()
-                                ? batch.kv_by_stripe[stripe].size()
-                                : 0;
-    payload.reserve(kv_count + batch.shared_transfers.size());
-    if (kv_count > 0) {
-      payload.insert(payload.end(),
-                     batch.kv_by_stripe[stripe].begin(),
-                     batch.kv_by_stripe[stripe].end());
-    }
-    payload.insert(payload.end(),
-                   batch.shared_transfers.begin(),
-                   batch.shared_transfers.end());
-  }
-  return payloads_by_stripe;
-}
-
-}  // namespace
 
 bool uses_adjacent_dcp_token_stripes(int32_t cp_size,
                                      int32_t kv_split_size,
@@ -594,9 +739,8 @@ void Engine::register_host_restore(
     uint32_t dp_size,
     uint32_t dp_width,
     uint64_t batch_id,
-    const RoutedTransferBatch& batch,
-    std::span<const int32_t> token_stripe_by_local_rank) {
-  if (batch.empty()) {
+    const std::vector<BlockTransferInfo>& blocks) {
+  if (blocks.empty()) {
     return;
   }
   CHECK(host_restore_threadpool_) << "Host restore thread pool is unavailable";
@@ -604,38 +748,12 @@ void Engine::register_host_restore(
       dp_rank, dp_size, dp_width, worker_clients.size());
 
   using PayloadPtr = std::shared_ptr<const std::vector<BlockTransferInfo>>;
+  PayloadPtr payload =
+      std::make_shared<const std::vector<BlockTransferInfo>>(blocks);
   std::vector<std::pair<uint32_t, PayloadPtr>> dispatches;
   dispatches.reserve(worker_indices.size());
-
-  if (batch.kv_by_stripe.empty() || token_stripe_by_local_rank.empty()) {
-    PayloadPtr blocks =
-        std::make_shared<const std::vector<BlockTransferInfo>>(batch.flatten());
-    for (const uint32_t worker_rank : worker_indices) {
-      dispatches.emplace_back(worker_rank, blocks);
-    }
-  } else {
-    CHECK_EQ(token_stripe_by_local_rank.size(), worker_indices.size());
-    const size_t num_stripes =
-        resolve_routed_stripe_count(batch, token_stripe_by_local_rank);
-    auto raw_payloads = build_payloads_by_stripe(batch, num_stripes);
-    std::vector<PayloadPtr> payloads_by_stripe;
-    payloads_by_stripe.reserve(num_stripes);
-    for (auto& payload : raw_payloads) {
-      payloads_by_stripe.emplace_back(
-          std::make_shared<const std::vector<BlockTransferInfo>>(
-              std::move(payload)));
-    }
-    for (size_t local_rank = 0; local_rank < worker_indices.size();
-         ++local_rank) {
-      const int32_t stripe = token_stripe_by_local_rank[local_rank];
-      CHECK_GE(stripe, 0);
-      CHECK_LT(static_cast<size_t>(stripe), num_stripes);
-      const PayloadPtr& payload =
-          payloads_by_stripe[static_cast<size_t>(stripe)];
-      if (!payload->empty()) {
-        dispatches.emplace_back(worker_indices[local_rank], payload);
-      }
-    }
+  for (const uint32_t worker_rank : worker_indices) {
+    dispatches.emplace_back(worker_rank, payload);
   }
   if (dispatches.empty()) {
     return;
@@ -683,55 +801,23 @@ HostTransferDispatch dispatch_host_transfer(
     uint32_t dp_rank,
     uint32_t dp_size,
     uint32_t dp_width,
-    std::span<const uint32_t> store_worker_by_dp,
-    std::span<const int32_t> token_stripe_by_local_rank,
-    const RoutedTransferBatch& batch) {
-  CHECK(!batch.empty());
+    const HostCacheTopology& topology,
+    const std::vector<BlockTransferInfo>& blocks) {
+  CHECK(!blocks.empty());
   const size_t worker_count = worker_clients.size();
-  if (batch.transfer_type() == TransferType::H2G ||
-      batch.kv_by_stripe.empty() || token_stripe_by_local_rank.empty()) {
-    const std::vector<BlockTransferInfo> flat = batch.flatten();
-    const auto worker_indices =
-        batch.transfer_type() == TransferType::H2G
-            ? storage_worker_indices(dp_rank, worker_count, store_worker_by_dp)
-            : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
-    std::vector<folly::SemiFuture<uint32_t>> futures;
-    futures.reserve(worker_indices.size());
-    for (const uint32_t worker_rank : worker_indices) {
-      futures.emplace_back(
-          worker_clients[worker_rank]->transfer_kv_blocks(flat));
-    }
-    std::vector<size_t> expected_counts(worker_indices.size(), flat.size());
-    return {
-        worker_indices.size(), std::move(futures), std::move(expected_counts)};
-  }
-  const auto worker_indices =
-      dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
-  CHECK_EQ(token_stripe_by_local_rank.size(), worker_indices.size());
-
-  const size_t num_stripes =
-      resolve_routed_stripe_count(batch, token_stripe_by_local_rank);
-  const auto payloads_by_stripe = build_payloads_by_stripe(batch, num_stripes);
-
+  const std::vector<uint32_t> worker_indices =
+      blocks.front().transfer_type == TransferType::H2G
+          ? storage_worker_indices(dp_rank, worker_count, topology)
+          : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
   std::vector<folly::SemiFuture<uint32_t>> futures;
-  std::vector<size_t> expected_counts;
   futures.reserve(worker_indices.size());
-  expected_counts.reserve(worker_indices.size());
-  for (size_t local_rank = 0; local_rank < worker_indices.size();
-       ++local_rank) {
-    const int32_t stripe = token_stripe_by_local_rank[local_rank];
-    CHECK_GE(stripe, 0);
-    CHECK_LT(static_cast<size_t>(stripe), num_stripes);
-    const auto& payload = payloads_by_stripe[static_cast<size_t>(stripe)];
-    if (payload.empty()) {
-      continue;
-    }
-    const uint32_t worker_rank = worker_indices[local_rank];
+  for (const uint32_t worker_rank : worker_indices) {
     futures.emplace_back(
-        worker_clients[worker_rank]->transfer_kv_blocks(payload));
-    expected_counts.emplace_back(payload.size());
+        worker_clients[worker_rank]->transfer_kv_blocks(blocks));
   }
-  return {futures.size(), std::move(futures), std::move(expected_counts)};
+  std::vector<size_t> expected_counts(worker_indices.size(), blocks.size());
+  return {
+      worker_indices.size(), std::move(futures), std::move(expected_counts)};
 }
 
 void dispatch_storage_prefetch(

@@ -39,6 +39,7 @@ cc_library(
   DEPS
     :batch
     :distributed_runtime
+    :hierarchy_cache_coordinator
     :observability
     :request
     :runtime

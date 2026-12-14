@@ -109,6 +109,16 @@ LLMMaster::LLMMaster(const Options& options)
       .max_global_tpot_ms(options_.max_global_tpot_ms())
       .server_idx(options_.server_idx());
   scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
+  if (auto* hierarchy_pool = engine_->hierarchy_block_manager_pool();
+      hierarchy_pool != nullptr) {
+    auto* continuous_scheduler =
+        dynamic_cast<ContinuousScheduler*>(scheduler_.get());
+    CHECK(continuous_scheduler != nullptr);
+    hierarchy_cache_coordinator_ = std::make_unique<HierarchyCacheCoordinator>(
+        engine_.get(), hierarchy_pool, scheduler_.get());
+    continuous_scheduler->set_hierarchy_cache_coordinator(
+        hierarchy_cache_coordinator_.get());
+  }
 
   if (options_.enable_service_routing()) {
     auto& instance_info = scheduler_->get_instance_info();
@@ -155,6 +165,9 @@ void LLMMaster::shutdown() {
   // Done before joining loop_thread_ so the scheduler keeps advancing while the
   // pool drains.
   threadpool_.reset();
+  if (hierarchy_cache_coordinator_ != nullptr) {
+    hierarchy_cache_coordinator_->stop_ingress();
+  }
 
   // wait for the loop thread to finish
   if (loop_thread_.joinable()) {
@@ -175,6 +188,7 @@ void LLMMaster::shutdown() {
   tokenizer_.reset();
   chat_template_.reset();
   scheduler_.reset();
+  hierarchy_cache_coordinator_.reset();
   engine_.reset();
 }
 
@@ -368,7 +382,10 @@ void LLMMaster::handle_request(std::string prompt,
       return;
     }
 
-    if (!scheduler_->add_request(request)) {
+    const bool admitted = hierarchy_cache_coordinator_ != nullptr
+                              ? hierarchy_cache_coordinator_->submit(request)
+                              : scheduler_->add_request(request);
+    if (!admitted) {
       // Set the terminal outcome before the callback. The scope guard repeats
       // this idempotent update on exit intentionally.
       Status status(StatusCode::RESOURCE_EXHAUSTED,
@@ -426,7 +443,10 @@ void LLMMaster::handle_request(std::vector<Message> messages,
       return;
     }
 
-    if (!scheduler_->add_request(request)) {
+    const bool admitted = hierarchy_cache_coordinator_ != nullptr
+                              ? hierarchy_cache_coordinator_->submit(request)
+                              : scheduler_->add_request(request);
+    if (!admitted) {
       // Set the terminal outcome before the callback. The scope guard repeats
       // this idempotent update on exit intentionally.
       Status status(StatusCode::RESOURCE_EXHAUSTED,

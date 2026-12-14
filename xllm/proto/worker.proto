@@ -152,6 +152,8 @@ message BlockTransferInfo {
   bytes hash_key = 3;
   BlockType block_type = 4;
   uint64 checkpoint_row = 5;
+  // 0 means unset / non-split; stripe + 1 encodes token_stripe = stripe.
+  uint32 token_stripe_plus_one = 6;
 }
 
 message BlockTransferInfos {

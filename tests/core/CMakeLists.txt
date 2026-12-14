@@ -10,6 +10,7 @@ cc_test(
 add_subdirectory(common)
 add_subdirectory(distributed_runtime)
 add_subdirectory(framework)
+add_subdirectory(hierarchy_cache)
 add_subdirectory(kernels)
 add_subdirectory(layers)
 add_subdirectory(platform)

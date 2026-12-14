@@ -98,6 +98,8 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(int32_t, host_cache_local_world_size) = 1;
     PROPERTY(std::string, host_cache_instance_key) = "";
     PROPERTY(std::vector<int32_t>, host_cache_token_stripe_by_rank) = {};
+    PROPERTY(std::vector<int32_t>, host_cache_local_ranks) = {};
+    PROPERTY(std::string, master_node_addr) = "";
   };
 
   HierarchyKVCacheTransfer(const Options& options, const torch::Device& device);
@@ -145,6 +147,15 @@ class HierarchyKVCacheTransfer final {
     bool local_writer = false;
   };
 
+  struct GroupTransferOwnership {
+    int32_t page_stride = 1;
+    bool is_token_replicated = false;
+    bool has_d2h_writer = false;
+    std::vector<uint8_t> d2h_stripe_mask;
+    std::vector<uint8_t> h2d_stripe_mask;
+    int32_t host_block_id_offset = 0;
+  };
+
   struct CacheDomain {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
@@ -157,6 +168,7 @@ class HierarchyKVCacheTransfer final {
     HostCachePlan host_plan;
     std::map<int32_t, BlockType> group_resources;
     std::map<int32_t, int32_t> group_replicated_page_strides;
+    std::map<int32_t, GroupTransferOwnership> group_ownership;
     std::map<int32_t, std::map<KVCacheTensorRole::Value, HostPlanePlan>>
         canonical_planes;
     std::shared_ptr<const HostKVLayout> host_layout;
@@ -190,6 +202,9 @@ class HierarchyKVCacheTransfer final {
   std::shared_ptr<HostCacheSharedArena> host_cache_arena_;
   std::vector<CacheDomain> cache_domains_;
   int32_t my_token_stripe_ = 0;
+  std::vector<size_t> local_dp_offsets_;
+  std::vector<int32_t> local_stripes_;
+  bool is_cross_node_dp_ = false;
   bool registration_finalized_ = false;
   bool shutdown_ = false;
 

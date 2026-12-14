@@ -30,6 +30,7 @@ limitations under the License.
 #include "common/options.h"
 #include "common/types.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "core/util/binary_payload.h"
 #include "engine.h"
 #include "framework/chat_template/chat_template.h"
@@ -157,6 +158,10 @@ class VLMMaster : public Master {
   std::string start_embedding_control_server();
   void stop_embedding_control_server();
   std::string embedding_control_server_name_;
+
+  // Declared before scheduler_ so teardown destroys scheduler_ before the
+  // coordinator and engine_.
+  std::unique_ptr<HierarchyCacheCoordinator> hierarchy_cache_coordinator_;
 
   // The scheduler serving this instance; the alternative encodes the role.
   using SchedulerHolder = std::variant<std::monostate,

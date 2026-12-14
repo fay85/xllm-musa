@@ -16,19 +16,17 @@ limitations under the License.
 #include "hierarchy_block_manager_pool.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <sstream>
-#include <unordered_set>
+#include <utility>
 
 #include "block_manager_impl.h"
 #include "composite_block_manager.h"
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/block/block_utils.h"
-#include "core/framework/block/offload_session.h"
-#include "core/framework/block/prefetch_session.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/util/utils.h"
 #include "linear_state_block_manager.h"
@@ -41,46 +39,35 @@ namespace {
 // Logical KV token length held or tracked on Host (before SWA replay rewind).
 // Under SWA prefix replay, host_state.shared_tokens_num() retains the full
 // matched Host KV hit while host_state.kv_cache_tokens_num() holds the
-// replay-adjusted execution cursor (aligned_hit - window). Once D2H offload
-// clears host blocks, host_state.kv_cache_tokens_num() holds the offloaded end.
+// replay-adjusted execution cursor (aligned_hit - window).
 size_t host_kv_tokens_num(const KVCacheState& host_state) {
   return std::max(host_state.kv_cache_tokens_num(),
                   host_state.shared_tokens_num());
 }
 
-struct HostKvGeometry {
-  const BlockManager* leaf = nullptr;
-  KvSplitGeometry geom;
-};
-
-HostKvGeometry host_kv_geometry(const BlockManagerOptions& options,
-                                const CompositeBlockManager& host_manager) {
-  const auto kv_it = host_manager.leaf_entries().find(BlockType::KV);
-  CHECK(kv_it != host_manager.leaf_entries().end() &&
+size_t device_kv_block_size(const CompositeBlockManager& device_manager) {
+  const auto kv_it = device_manager.leaf_entries().find(BlockType::KV);
+  CHECK(kv_it != device_manager.leaf_entries().end() &&
         kv_it->second.leaf != nullptr)
       << "Host offload requires a KV leaf";
-  return {kv_it->second.leaf.get(),
-          resolve_kv_split_geometry(options, kv_it->second.leaf->block_size())};
+  return kv_it->second.leaf->block_size();
 }
 
-size_t pending_host_load_kv_tokens(const BlockManagerOptions& options,
-                                   const CompositeBlockManager& host_manager,
-                                   size_t replay_tokens,
+size_t pending_host_load_kv_tokens(const CompositeBlockManager& device_manager,
                                    const Sequence& sequence) {
+  const size_t replay_tokens = device_manager.swa_prefix_replay_tokens();
   if (replay_tokens == 0 || sequence.host_kv_state().kv_cache_tokens_num() <=
                                 sequence.kv_state().kv_cache_tokens_num()) {
     return 0;
   }
-  const size_t unit_size =
-      host_kv_geometry(options, host_manager).geom.unit_size;
+  const size_t unit_size = device_kv_block_size(device_manager);
   return (host_kv_tokens_num(sequence.host_kv_state()) / unit_size) * unit_size;
 }
 
-void apply_host_swa_prefix_replay_cursor(
-    const BlockManagerOptions& options,
-    const CompositeBlockManager& host_manager,
-    size_t replay_tokens,
+void apply_host_swa_prefix_replay_cursor_impl(
+    const CompositeBlockManager& device_manager,
     Sequence& sequence) {
+  const size_t replay_tokens = device_manager.swa_prefix_replay_tokens();
   if (replay_tokens == 0 ||
       sequence.cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE) {
     return;
@@ -90,8 +77,7 @@ void apply_host_swa_prefix_replay_cursor(
   if (shared_tokens == 0) {
     return;
   }
-  const size_t unit_size =
-      host_kv_geometry(options, host_manager).geom.unit_size;
+  const size_t unit_size = device_kv_block_size(device_manager);
   const size_t aligned_host_tokens = (shared_tokens / unit_size) * unit_size;
   if (aligned_host_tokens <= replay_tokens) {
     // A Host KV hit within one SWA window saves zero compute after replay;
@@ -103,18 +89,40 @@ void apply_host_swa_prefix_replay_cursor(
   host_state.set_kv_cache_tokens_num(aligned_host_tokens - replay_tokens);
 }
 
-void clear_host_blocks(KVCacheState& host_state,
-                       const std::unordered_set<const Block*>& kept) {
+void clear_host_blocks(KVCacheState& host_state) {
   for (const auto& [type, blocks] : host_state.blocks()) {
     if (blocks.empty()) {
       continue;
     }
     for (Block& block : *host_state.mutable_blocks(type)) {
-      if (block.is_valid() && kept.find(&block) == kept.end()) {
+      if (block.is_valid()) {
         block = Block{};
       }
     }
+    host_state.set_shared_blocks_num(type, 0);
   }
+}
+
+size_t leaf_block_ratio(const BlockManager& device_leaf,
+                        const BlockManager& host_leaf) {
+  const size_t hbm_block_size = device_leaf.block_size();
+  const size_t host_block_size = host_leaf.block_size();
+  CHECK_GT(host_block_size, 0u);
+  CHECK_GE(hbm_block_size, host_block_size);
+  CHECK_EQ(hbm_block_size % host_block_size, 0u);
+  return hbm_block_size / host_block_size;
+}
+
+bool all_blocks_valid(Slice<Block> blocks, size_t begin, size_t end) {
+  if (end > blocks.size()) {
+    return false;
+  }
+  for (size_t i = begin; i < end; ++i) {
+    if (!blocks[i].is_valid()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Wrap a leaf in the concurrency adapter when the D2H offload callback frees
@@ -128,159 +136,253 @@ std::unique_ptr<BlockManager> wrap_for_offload(
   return l;
 }
 
-struct OffloadSource {
-  const Block* block;
-  XXH3Key hash;
-  size_t checkpoint_row = 0;
-  int32_t token_stripe = -1;
-};
-
-bool enqueue_offload_pairs(
-    CompositeBlockManager& host_manager,
-    HierarchyBlockManagerPool::OffloadBlockPairQueue& queue,
-    BlockType type,
-    Slice<OffloadSource> sources) {
-  if (sources.empty()) {
-    return true;
+std::optional<std::vector<Block>> allocate_offload_dsts(Sequence& sequence,
+                                                        BlockManager& host_leaf,
+                                                        size_t begin_block,
+                                                        size_t end_block,
+                                                        bool skip_cached) {
+  if (end_block <= begin_block) {
+    return std::vector<Block>{};
   }
-  std::vector<Block> destinations =
-      host_manager.allocate_blocks(type, sources.size());
-  if (destinations.size() != sources.size()) {
+  const LeafBlockHashes hashes = compute_leaf_block_hashes(sequence, host_leaf);
+  if (end_block > hashes.size()) {
+    return std::nullopt;
+  }
+  const Slice<XXH3Key> range = hashes.slice().slice(begin_block, end_block);
+  const std::vector<uint8_t> existing_hits =
+      skip_cached && host_leaf.options().enable_prefix_cache()
+          ? host_leaf.probe_prefix_hits(range)
+          : std::vector<uint8_t>{};
+  const size_t count = end_block - begin_block;
+  size_t needed = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (i < existing_hits.size() && existing_hits[i] != 0) {
+      continue;
+    }
+    ++needed;
+  }
+  std::vector<Block> result(count);
+  if (needed == 0) {
+    return result;
+  }
+  std::vector<Block> allocated = host_leaf.allocate(needed);
+  if (allocated.size() != needed) {
+    return std::nullopt;
+  }
+  size_t cursor = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (i < existing_hits.size() && existing_hits[i] != 0) {
+      continue;
+    }
+    Block& dst = allocated[cursor++];
+    dst.set_hash_value(range[i].data);
+    result[i] = std::move(dst);
+  }
+  CHECK_EQ(cursor, allocated.size());
+  return result;
+}
+
+// Allocates Host offload destinations for HBM blocks [begin_hbm, end_hbm) at
+// HBM/Host block-size ratio (each stamped with its content hash by the leaf),
+// and enqueues non-empty 1:N OffloadBlockPairs. Returns false on Host block
+// shortage or invalid source blocks.
+bool enqueue_range_offload_pairs(
+    Sequence& sequence,
+    BlockManager& host_leaf,
+    size_t begin_hbm,
+    size_t end_hbm,
+    HierarchyBlockManagerPool::OffloadBlockPairQueue& queue) {
+  const BlockType type = host_leaf.block_type();
+  const Slice<Block> hbm_blocks = sequence.kv_state().blocks(type);
+  if (end_hbm <= begin_hbm ||
+      !all_blocks_valid(hbm_blocks, begin_hbm, end_hbm)) {
     return false;
   }
-  std::vector<std::shared_ptr<OffloadBlockPair>> pairs;
-  pairs.reserve(sources.size());
-  for (size_t index = 0; index < sources.size(); ++index) {
-    const OffloadSource& source = sources[index];
-    Block& dst = destinations[index];
-    dst.set_hash_value(source.hash.data);
-    pairs.emplace_back(std::make_shared<OffloadBlockPair>(
-        OffloadBlockPair{*source.block,
-                         std::move(dst),
-                         type,
-                         source.checkpoint_row,
-                         source.token_stripe}));
+  const size_t host_block_size = host_leaf.block_size();
+  const size_t hbm_block_size = hbm_blocks[begin_hbm].size();
+  CHECK_GT(host_block_size, 0u);
+  CHECK_GE(hbm_block_size, host_block_size);
+  CHECK_EQ(hbm_block_size % host_block_size, 0u);
+  const size_t ratio = hbm_block_size / host_block_size;
+
+  std::optional<std::vector<Block>> host_dsts = allocate_offload_dsts(
+      sequence, host_leaf, begin_hbm * ratio, end_hbm * ratio, ratio > 1);
+  if (!host_dsts.has_value()) {
+    return false;
   }
-  return queue.enqueue_bulk(pairs.begin(), pairs.size());
+  std::vector<OffloadBlockPair> pairs;
+  pairs.reserve(end_hbm - begin_hbm);
+  for (size_t hbm_idx = begin_hbm; hbm_idx < end_hbm; ++hbm_idx) {
+    const auto stripe_begin =
+        host_dsts->begin() +
+        static_cast<std::ptrdiff_t>((hbm_idx - begin_hbm) * ratio);
+    const auto stripe_end = stripe_begin + static_cast<std::ptrdiff_t>(ratio);
+    if (std::any_of(stripe_begin, stripe_end, [](const Block& block) {
+          return block.is_valid();
+        })) {
+      pairs.emplace_back(OffloadBlockPair{
+          hbm_blocks[hbm_idx],
+          std::vector<Block>(std::make_move_iterator(stripe_begin),
+                             std::make_move_iterator(stripe_end)),
+          type,
+          0});
+    }
+  }
+  if (pairs.empty()) {
+    return true;
+  }
+  return queue.enqueue_bulk(std::make_move_iterator(pairs.begin()),
+                            pairs.size());
 }
 
-struct KvOffloadPlan {
-  std::vector<OffloadSource> sources;
-  size_t kv_end = 0;
+struct OffloadCheckpoint {
+  size_t tokens = 0;
+  size_t size = 0;
+  bool is_decode = false;
 };
 
-KvOffloadPlan kv_offload_sources(Sequence& sequence,
-                                 const BlockManager& leaf,
-                                 Slice<Block> blocks,
-                                 size_t kv_begin,
-                                 size_t kv_limit,
-                                 size_t kv_split) {
-  CHECK_GT(kv_split, 0u);
-  const uint32_t stride = static_cast<uint32_t>(leaf.block_size());
-  const Slice<XXH3Key> hashes =
-      sequence.block_hashes(stride, leaf.options().num_lookahead_tokens());
-  const size_t max_hbm_blocks = hashes.size() / kv_split;
-  const size_t kv_end = std::min(kv_limit, max_hbm_blocks);
-  if (kv_end <= kv_begin || kv_end > blocks.size()) {
-    return {};
-  }
-  const bool probe_existing =
-      kv_split > 1 && leaf.options().enable_prefix_cache();
-  const size_t hash_range_begin = kv_begin * kv_split;
-  const size_t hash_range_end = kv_end * kv_split;
-  const std::vector<uint8_t> existing_hits =
-      probe_existing ? leaf.probe_prefix_hits(
-                           hashes.slice(hash_range_begin, hash_range_end))
-                     : std::vector<uint8_t>{};
-  KvOffloadPlan plan;
-  plan.kv_end = kv_end;
-  plan.sources.reserve(hash_range_end - hash_range_begin);
-  for (size_t index = kv_begin; index < kv_end; ++index) {
-    if (!blocks[index].is_valid()) {
-      return {};
-    }
-    for (size_t stripe = 0; stripe < kv_split; ++stripe) {
-      const size_t hash_index = index * kv_split + stripe;
-      const size_t hit_offset = hash_index - hash_range_begin;
-      if (hit_offset < existing_hits.size() && existing_hits[hit_offset] != 0) {
-        continue;
-      }
-      plan.sources.emplace_back(
-          OffloadSource{&blocks[index],
-                        hashes[hash_index],
-                        /*checkpoint_row=*/0,
-                        kv_split > 1 ? static_cast<int32_t>(stripe) : -1});
-    }
-  }
-  return plan;
+OffloadCheckpoint resolve_offload_checkpoint(const Sequence& sequence,
+                                             bool instance_is_decode,
+                                             size_t kv_block_size) {
+  const size_t cached_tokens = sequence.kv_state().kv_cache_tokens_num();
+  const size_t offloaded_tokens =
+      sequence.host_kv_state().kv_cache_tokens_num();
+  const bool is_decode =
+      !sequence.is_prefill_stage() &&
+      (instance_is_decode || cached_tokens != sequence.num_prompt_tokens());
+  const int32_t chunk_size =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+  const size_t checkpoint_size = is_decode && chunk_size > 0
+                                     ? static_cast<size_t>(chunk_size)
+                                     : kv_block_size;
+  const size_t tail_align =
+      SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
+          kv_block_size);
+  const size_t checkpoint_tokens =
+      is_decode ? offloaded_tokens / checkpoint_size * checkpoint_size
+                : sequence.num_prompt_tokens() / tail_align * tail_align;
+  return OffloadCheckpoint{checkpoint_tokens, checkpoint_size, is_decode};
 }
 
-std::vector<OffloadSource> swa_offload_sources(Sequence& sequence,
-                                               const BlockManager& leaf,
-                                               size_t swa_blocks_per_seq,
-                                               Slice<Block> blocks,
-                                               size_t checkpoint_tokens) {
-  const uint32_t stride = static_cast<uint32_t>(leaf.block_size());
-  CHECK_GT(stride, 0u);
-  CHECK_EQ(checkpoint_tokens % stride, 0u);
-  const Slice<XXH3Key> hashes =
-      sequence.block_hashes(stride, leaf.options().num_lookahead_tokens());
-  const size_t end = checkpoint_tokens / stride;
-  const size_t tail = swa_tail_blocks(end, swa_blocks_per_seq);
-  if (end > std::min(blocks.size(), hashes.size())) {
-    return {};
+void enqueue_linear_offload_pair(
+    Sequence& sequence,
+    BlockManager& linear_leaf,
+    const OffloadCheckpoint& checkpoint,
+    HierarchyBlockManagerPool::OffloadBlockPairQueue& queue) {
+  const KVCacheState& hbm_state = sequence.kv_state();
+  const Slice<Block> linear_blocks = hbm_state.blocks(BlockType::LINEAR);
+  if (linear_blocks.empty() ||
+      hbm_state.kv_cache_tokens_num() != checkpoint.tokens) {
+    return;
   }
-  std::vector<OffloadSource> sources;
-  sources.reserve(tail);
-  for (size_t page = end - tail; page < end; ++page) {
-    if (!blocks[page].is_valid()) {
-      return {};
-    }
-    sources.emplace_back(OffloadSource{&blocks[page], hashes[page]});
-  }
-  return sources;
-}
-
-std::vector<OffloadSource> linear_offload_sources(Sequence& sequence,
-                                                  const BlockManager& leaf,
-                                                  Slice<Block> blocks,
-                                                  size_t checkpoint_index,
-                                                  bool is_decode,
-                                                  size_t checkpoint_size,
-                                                  bool schedule_overlap) {
-  if (!is_decode && !sequence.is_prefill_stage() &&
+  if (!checkpoint.is_decode && !sequence.is_prefill_stage() &&
       sequence.num_committed_generated_tokens() != 1) {
-    return {};
+    return;
   }
-  const bool use_front = is_decode && schedule_overlap;
-  if (use_front && blocks.size() != 2) {
-    return {};
+  const bool use_front =
+      checkpoint.is_decode && linear_leaf.options().enable_schedule_overlap();
+  if (use_front && linear_blocks.size() != 2) {
+    return;
   }
-  const Block& src = use_front ? blocks.front() : blocks.back();
+  const Block& src = use_front ? linear_blocks.front() : linear_blocks.back();
   const std::optional<size_t> row =
-      is_decode ? last_decode_step_checkpoint_row(sequence, checkpoint_size)
-                : std::optional<size_t>{0};
+      checkpoint.is_decode
+          ? last_decode_step_checkpoint_row(sequence, checkpoint.size)
+          : std::optional<size_t>{0};
   if (!src.is_valid() || !row.has_value()) {
-    return {};
+    return;
   }
-  const LeafBlockHashes owned_hashes =
-      compute_leaf_block_hashes(sequence, leaf);
-  const Slice<XXH3Key> hashes = owned_hashes.slice();
-  if (checkpoint_index >= hashes.size() ||
-      !leaf.probe_prefix_hits(
-               hashes.slice(checkpoint_index, checkpoint_index + 1))
-           .empty()) {
-    return {};
+  const size_t stride = linear_leaf.block_size();
+  CHECK_GT(stride, 0u);
+  CHECK_EQ(checkpoint.tokens % stride, 0u);
+  const size_t ckpt_idx = checkpoint.tokens / stride - 1;
+  std::optional<std::vector<Block>> dsts = allocate_offload_dsts(
+      sequence, linear_leaf, ckpt_idx, ckpt_idx + 1, /*skip_cached=*/true);
+  if (dsts.has_value() && !dsts->empty() && dsts->front().is_valid()) {
+    queue.enqueue(
+        OffloadBlockPair{src, std::move(*dsts), BlockType::LINEAR, *row});
   }
-  return {{&src, hashes[checkpoint_index], *row, /*token_stripe=*/-1}};
+}
+
+bool collect_linear_load_pair(Sequence& sequence,
+                              std::vector<LoadBlockPair>& load_pairs) {
+  const KVCacheState& host_state = sequence.host_kv_state();
+  const Slice<Block> host_blocks = host_state.blocks(BlockType::LINEAR);
+  std::vector<Block>& hbm_blocks =
+      *sequence.kv_state().mutable_blocks(BlockType::LINEAR);
+  if (host_blocks.empty() || !host_blocks.front().is_valid() ||
+      hbm_blocks.size() < 2 || !hbm_blocks.front().is_valid()) {
+    return false;
+  }
+  const size_t stride = host_blocks.front().size();
+  const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
+  if (stride == 0 || host_cached_tokens < stride ||
+      host_cached_tokens % stride != 0) {
+    return false;
+  }
+  hbm_blocks.front().set_hash_value(
+      host_blocks.front().get_immutable_hash_value());
+  load_pairs.emplace_back(LoadBlockPair{
+      {host_blocks.front()}, hbm_blocks.front(), BlockType::LINEAR});
+  return true;
+}
+
+bool collect_range_load_pairs(Sequence& sequence,
+                              const BlockManager& device_leaf,
+                              const BlockManager& host_leaf,
+                              size_t begin_tokens,
+                              size_t end_tokens,
+                              std::vector<LoadBlockPair>& load_pairs) {
+  const BlockType type = device_leaf.block_type();
+  const size_t ratio = leaf_block_ratio(device_leaf, host_leaf);
+  const size_t host_block_size = host_leaf.block_size();
+  const size_t begin_host = begin_tokens / host_block_size;
+  const size_t end_host = end_tokens / host_block_size;
+  if (end_host <= begin_host) {
+    return true;
+  }
+  const size_t begin_hbm = begin_host / ratio;
+  const size_t end_hbm = (end_host + ratio - 1) / ratio;
+  const size_t required_begin =
+      type == BlockType::SWA
+          ? end_hbm - swa_tail_blocks(
+                          end_hbm, device_leaf.options().swa_blocks_per_seq())
+          : begin_hbm;
+
+  const Slice<Block> host_blocks = sequence.host_kv_state().blocks(type);
+  std::vector<Block>& hbm_blocks = *sequence.kv_state().mutable_blocks(type);
+  for (size_t hbm_index = begin_hbm; hbm_index < end_hbm; ++hbm_index) {
+    const size_t stripe_begin = std::max(begin_host, hbm_index * ratio);
+    const size_t stripe_end = std::min(end_host, (hbm_index + 1) * ratio);
+    const bool valid = hbm_index < hbm_blocks.size() &&
+                       hbm_blocks[hbm_index].is_valid() &&
+                       all_blocks_valid(host_blocks, stripe_begin, stripe_end);
+    if (!valid) {
+      if (hbm_index >= required_begin) {
+        return false;
+      }
+      continue;
+    }
+    std::vector<Block> srcs(ratio);
+    for (size_t host_index = stripe_begin; host_index < stripe_end;
+         ++host_index) {
+      srcs[host_index - hbm_index * ratio] = host_blocks[host_index];
+    }
+    if (ratio == 1) {
+      hbm_blocks[hbm_index].set_hash_value(
+          srcs.front().get_immutable_hash_value());
+    }
+    load_pairs.emplace_back(
+        LoadBlockPair{std::move(srcs), hbm_blocks[hbm_index], type});
+  }
+  return true;
 }
 
 }  // namespace
 
 HierarchyBlockManagerPool::HierarchyBlockManagerPool(
-    BlockManagerPool::Options options,
-    Engine* engine)
-    : BlockManagerPool(std::move(options)), engine_(engine) {
+    BlockManagerPool::Options options)
+    : BlockManagerPool(std::move(options)) {
   const int32_t dp_size = options_.dp_size();
   auto& host_owner_by_dp = options_.host_owner_by_dp();
   const auto& host_counts_by_owner = options_.host_counts_by_owner();
@@ -288,7 +390,7 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
     host_owner_by_dp.resize(dp_size);
     std::iota(host_owner_by_dp.begin(), host_owner_by_dp.end(), 0);
   }
-  CHECK_EQ(host_owner_by_dp.size(), dp_size);
+  CHECK_EQ(host_owner_by_dp.size(), static_cast<size_t>(dp_size));
   CHECK(host_counts_by_owner.empty() ||
         host_counts_by_owner.size() == host_owner_by_dp.size());
   std::vector<int32_t> dp_count_by_owner(dp_size, 0);
@@ -380,8 +482,8 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
       host_block_managers_.emplace_back(std::move(manager));
     }
   }
-  load_block_transfer_infos_.resize(host_block_managers_.size());
-  offload_block_pair_queues_.resize(dp_size);
+  pending_load_pairs_.resize(host_block_managers_.size());
+  pending_offload_pairs_.resize(dp_size);
 }
 
 void HierarchyBlockManagerPool::reset_prefix_cache() {
@@ -420,102 +522,72 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
 
   const KVCacheState& hbm_state = sequence->kv_state();
   KVCacheState& host_state = sequence->host_kv_state();
+  const BlockManager& device_kv_leaf =
+      *block_managers_[dp_rank]->leaf_entries().at(BlockType::KV).leaf;
   const auto& leaves = host_manager->leaf_entries();
-  const HostKvGeometry host_kv = host_kv_geometry(options_, *host_manager);
-  const BlockManager& kv_leaf = *host_kv.leaf;
-  const size_t kv_block_size = host_kv.geom.unit_size;
-  const size_t kv_split = host_kv.geom.kv_split;
+  const auto kv = leaves.find(BlockType::KV);
+  CHECK(kv != leaves.end()) << "Host offload requires a KV leaf";
+  BlockManager& host_kv_leaf = *kv->second.leaf;
+  const size_t kv_block_size = device_kv_leaf.block_size();
+  const size_t kv_ratio = leaf_block_ratio(device_kv_leaf, host_kv_leaf);
   const size_t cached_tokens = hbm_state.kv_cache_tokens_num();
+  // Release of Host block handles leaves the prefix-cache cursor intact.
+  // Use the Host block size here because KV split can fold HBM blocks.
   const size_t host_cached_tokens =
       block_managers_[dp_rank]->swa_prefix_replay_tokens() > 0
-          ? host_kv_tokens_num(host_state)
+          ? std::max(host_state.kv_cache_tokens_num(),
+                     host_state.num_cached_blocks(BlockType::KV) *
+                         host_kv_leaf.block_size())
           : host_state.kv_cache_tokens_num();
   const size_t kv_begin = host_cached_tokens / kv_block_size;
   const size_t kv_limit = cached_tokens / kv_block_size;
   if (cached_tokens <= hbm_state.shared_tokens_num() || kv_limit <= kv_begin) {
     return;
   }
-  const KvOffloadPlan kv_plan =
-      kv_offload_sources(*sequence,
-                         kv_leaf,
-                         hbm_state.blocks(BlockType::KV),
-                         kv_begin,
-                         kv_limit,
-                         kv_split);
-  if (kv_plan.kv_end <= kv_begin) {
+
+  const size_t max_hbm_blocks =
+      compute_leaf_block_hashes(*sequence, host_kv_leaf).size() / kv_ratio;
+  const size_t kv_end = std::min(kv_limit, max_hbm_blocks);
+  if (kv_end <= kv_begin) {
     return;
-  }
-  for (const auto& [host_type, blocks] : host_state.blocks()) {
-    std::vector<Block>& slots = *host_state.mutable_blocks(host_type);
-    std::fill(slots.begin(), slots.end(), Block{});
   }
   if (host_cached_tokens > host_state.kv_cache_tokens_num()) {
-    // Clearing host blocks drops shared_tokens_num() to 0; preserve the
-    // already-cached Host boundary even if enqueue_offload_pairs fails.
     host_state.set_kv_cache_tokens_num(host_cached_tokens);
   }
-  auto& queue = offload_block_pair_queues_[dp_rank];
-  if (!enqueue_offload_pairs(
-          *host_manager, queue, BlockType::KV, kv_plan.sources)) {
+  OffloadBlockPairQueue& queue = pending_offload_pairs_[dp_rank];
+  if (!enqueue_range_offload_pairs(
+          *sequence, host_kv_leaf, kv_begin, kv_end, queue)) {
     return;
   }
-  const size_t offloaded_tokens = kv_plan.kv_end * kv_block_size;
+  const size_t offloaded_tokens = kv_end * kv_block_size;
   host_state.set_kv_cache_tokens_num(offloaded_tokens);
 
-  // SWA and LINEAR checkpoints follow the prompt tail or the decode chunk.
-  const bool is_decode = !sequence->is_prefill_stage() &&
-                         (options_.instance_is_decode() ||
-                          cached_tokens != sequence->num_prompt_tokens());
-  const int32_t chunk_size =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const size_t checkpoint_size = is_decode && chunk_size > 0
-                                     ? static_cast<size_t>(chunk_size)
-                                     : kv_block_size;
-  const size_t tail_align =
-      SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
-          kv_block_size);
-  const size_t checkpoint_tokens =
-      is_decode ? offloaded_tokens / checkpoint_size * checkpoint_size
-                : sequence->num_prompt_tokens() / tail_align * tail_align;
-
-  if (checkpoint_tokens <= host_cached_tokens ||
-      checkpoint_tokens > offloaded_tokens ||
-      checkpoint_tokens % kv_block_size != 0) {
+  const OffloadCheckpoint checkpoint = resolve_offload_checkpoint(
+      *sequence, options_.instance_is_decode(), kv_block_size);
+  if (checkpoint.tokens <= host_cached_tokens ||
+      checkpoint.tokens > offloaded_tokens ||
+      checkpoint.tokens % kv_block_size != 0) {
     return;
   }
-
-  const Slice<Block> swa_blocks = hbm_state.blocks(BlockType::SWA);
   if (const auto swa = leaves.find(BlockType::SWA);
-      swa != leaves.end() && !swa_blocks.empty()) {
-    const auto swa_sources = swa_offload_sources(*sequence,
-                                                 *swa->second.leaf,
-                                                 options_.swa_blocks_per_seq(),
-                                                 swa_blocks,
-                                                 checkpoint_tokens);
-    enqueue_offload_pairs(*host_manager, queue, BlockType::SWA, swa_sources);
+      swa != leaves.end() && !hbm_state.blocks(BlockType::SWA).empty()) {
+    BlockManager& swa_leaf = *swa->second.leaf;
+    const size_t stride = swa_leaf.block_size();
+    CHECK_GT(stride, 0u);
+    CHECK_EQ(checkpoint.tokens % stride, 0u);
+    const size_t end = checkpoint.tokens / stride;
+    const size_t begin =
+        end - swa_tail_blocks(end, swa_leaf.options().swa_blocks_per_seq());
+    enqueue_range_offload_pairs(*sequence, swa_leaf, begin, end, queue);
   }
-
-  const Slice<Block> linear_blocks = hbm_state.blocks(BlockType::LINEAR);
   if (const auto linear = leaves.find(BlockType::LINEAR);
-      linear != leaves.end() && !linear_blocks.empty() &&
-      cached_tokens == checkpoint_tokens) {
-    const auto linear_sources =
-        linear_offload_sources(*sequence,
-                               *linear->second.leaf,
-                               linear_blocks,
-                               checkpoint_tokens / kv_block_size - 1,
-                               is_decode,
-                               checkpoint_size,
-                               options_.enable_schedule_overlap());
-    enqueue_offload_pairs(
-        *host_manager, queue, BlockType::LINEAR, linear_sources);
+      linear != leaves.end()) {
+    enqueue_linear_offload_pair(
+        *sequence, *linear->second.leaf, checkpoint, queue);
   }
 }
 
-HierarchyBlockManagerPool::~HierarchyBlockManagerPool() {
-  CHECK_EQ(prefetching_requests_.load(std::memory_order_acquire), 0u)
-      << "HierarchyBlockManagerPool destroyed with pending prefetch callbacks";
-}
+HierarchyBlockManagerPool::~HierarchyBlockManagerPool() = default;
 
 bool HierarchyBlockManagerPool::try_allocate(Sequence* sequence) {
   CHECK(sequence != nullptr);
@@ -553,12 +625,8 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
   CHECK(host_manager);
 
   collect_offload_pairs(sequence);
-  const size_t alloc_tokens = std::max(
-      num_tokens,
-      pending_host_load_kv_tokens(options_,
-                                  *host_manager,
-                                  composite->swa_prefix_replay_tokens(),
-                                  *sequence));
+  const size_t alloc_tokens =
+      std::max(num_tokens, pending_host_load_kv_tokens(*composite, *sequence));
   if (!composite->allocate_sequence(sequence, alloc_tokens)) {
     if (started_empty) {
       composite->deallocate_for_sequence(sequence);
@@ -566,7 +634,7 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
     }
     return false;
   }
-  collect_load_block_transfer_infos(sequence);
+  collect_load_pairs(sequence);
 
   for (const auto& [type, entry] : host_manager->leaf_entries()) {
     if (type != BlockType::EMBEDDING) {
@@ -579,11 +647,12 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
   return true;
 }
 
-void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
-    Sequence* sequence) {
+void HierarchyBlockManagerPool::collect_load_pairs(Sequence* sequence) {
   const int32_t dp_rank = sequence->dp_rank();
   const auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
+
+  CompositeBlockManager& device_manager = *block_managers_[dp_rank];
   KVCacheState& host_state = sequence->host_kv_state();
   KVCacheState& hbm_state = sequence->kv_state();
   const size_t hbm_cursor = hbm_state.kv_cache_tokens_num();
@@ -591,156 +660,52 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
   const size_t replay_tokens =
       block_managers_[dp_rank]->swa_prefix_replay_tokens();
   if (replay_tokens > 0 && host_cursor <= hbm_cursor) {
+    clear_host_blocks(host_state);
     return;
   }
-  const size_t raw_host_cached_tokens =
-      replay_tokens > 0 ? host_kv_tokens_num(host_state) : host_cursor;
-  const KvSplitGeometry kv_geom =
-      host_kv_geometry(options_, *host_manager).geom;
-  const size_t hbm_kv_block_size = kv_geom.unit_size;
-  // Align Host/Store restore length down to the folded HBM kv_block_size.
+  const size_t hbm_kv_block_size =
+      device_manager.leaf_entries().at(BlockType::KV).leaf->block_size();
   const size_t host_cached_tokens =
-      (raw_host_cached_tokens / hbm_kv_block_size) * hbm_kv_block_size;
+      replay_tokens > 0 ? (host_kv_tokens_num(host_state) / hbm_kv_block_size) *
+                              hbm_kv_block_size
+                        : host_cursor;
   const size_t hbm_cached_tokens =
       replay_tokens > 0 ? std::max(hbm_cursor, hbm_state.shared_tokens_num())
                         : hbm_cursor;
   if (host_cached_tokens <= hbm_cached_tokens) {
+    // HBM already covers the Host hit; release any matched Host block handles
+    // immediately instead of retaining them until offload.
+    clear_host_blocks(host_state);
     return;
   }
-  struct PendingLoad {
-    BlockType type;
-    Block* source;
-    Block* destination;
-    XXH3Key hash;
-    int32_t token_stripe = -1;
-  };
-  std::vector<PendingLoad> pending;
-  const auto& groups = host_state.blocks();
-  pending.reserve(std::accumulate(groups.begin(),
-                                  groups.end(),
-                                  size_t{0},
-                                  [](size_t count, const auto& group) {
-                                    return count + group.second.size();
-                                  }));
+
+  std::vector<LoadBlockPair>& load_pairs = pending_load_pairs_[dp_rank];
+  const size_t saved_size = load_pairs.size();
   for (const auto& [type, entry] : host_manager->leaf_entries()) {
-    const size_t block_size = entry.leaf->block_size();
-    CHECK_GT(block_size, 0u);
-    const size_t num_lookahead_tokens =
-        entry.leaf->options().num_lookahead_tokens();
-    auto& host_blocks = *host_state.mutable_blocks(type);
-    auto& hbm_blocks = *hbm_state.mutable_blocks(type);
-    if (type == BlockType::LINEAR) {
-      if (host_blocks.empty() || !host_blocks.front().is_valid() ||
-          hbm_blocks.size() < 2 || !hbm_blocks.front().is_valid() ||
-          host_cached_tokens < block_size ||
-          host_cached_tokens % block_size != 0) {
-        return;
-      }
-      const size_t checkpoint_index = host_cached_tokens / block_size - 1;
-      const LeafBlockHashes hashes =
-          compute_leaf_block_hashes(*sequence, *entry.leaf);
-      if (checkpoint_index >= hashes.size()) {
-        return;
-      }
-      pending.push_back({type,
-                         &host_blocks.front(),
-                         &hbm_blocks.front(),
-                         hashes[checkpoint_index],
-                         /*token_stripe=*/-1});
-      continue;
-    }
-
-    if (type == BlockType::KV && kv_geom.kv_split > 1) {
-      const size_t kv_split = kv_geom.kv_split;
-      const size_t begin_hbm = hbm_cached_tokens / hbm_kv_block_size;
-      const size_t end_hbm = host_cached_tokens / hbm_kv_block_size;
-      const Slice<XXH3Key> hashes = sequence->block_hashes(
-          static_cast<uint32_t>(block_size), num_lookahead_tokens);
-      for (size_t hbm_index = begin_hbm; hbm_index < end_hbm; ++hbm_index) {
-        if (hbm_index >= hbm_blocks.size() ||
-            !hbm_blocks[hbm_index].is_valid()) {
-          return;
-        }
-        for (size_t stripe = 0; stripe < kv_split; ++stripe) {
-          const size_t host_index = hbm_index * kv_split + stripe;
-          if (host_index >= host_blocks.size() ||
-              !host_blocks[host_index].is_valid() ||
-              host_index >= hashes.size()) {
-            return;
-          }
-          pending.push_back({type,
-                             &host_blocks[host_index],
-                             &hbm_blocks[hbm_index],
-                             hashes[host_index],
-                             static_cast<int32_t>(stripe)});
-        }
-      }
-      continue;
-    }
-
-    const size_t begin_block = hbm_cached_tokens / block_size;
-    const size_t end_block = host_cached_tokens / block_size;
-    const size_t required_begin =
-        type == BlockType::SWA
-            ? end_block -
-                  swa_tail_blocks(end_block, options_.swa_blocks_per_seq())
-            : begin_block;
-    const Slice<XXH3Key> hashes = sequence->block_hashes(
-        static_cast<uint32_t>(block_size), num_lookahead_tokens);
-    for (size_t block_index = begin_block; block_index < end_block;
-         ++block_index) {
-      if (block_index >= host_blocks.size() ||
-          block_index >= hbm_blocks.size() ||
-          !host_blocks[block_index].is_valid() ||
-          !hbm_blocks[block_index].is_valid()) {
-        if (block_index >= required_begin) {
-          return;
-        }
-        continue;
-      }
-      if (block_index >= hashes.size()) {
-        return;
-      }
-      pending.push_back({type,
-                         &host_blocks[block_index],
-                         &hbm_blocks[block_index],
-                         hashes[block_index],
-                         /*token_stripe=*/-1});
+    const bool ok = type == BlockType::LINEAR
+                        ? collect_linear_load_pair(*sequence, load_pairs)
+                        : collect_range_load_pairs(
+                              *sequence,
+                              *device_manager.leaf_entries().at(type).leaf,
+                              *entry.leaf,
+                              hbm_cached_tokens,
+                              host_cached_tokens,
+                              load_pairs);
+    if (!ok) {
+      load_pairs.resize(saved_size);
+      return;
     }
   }
-  if (pending.empty()) {
+  if (load_pairs.size() == saved_size) {
+    clear_host_blocks(host_state);
     return;
   }
-  RoutedTransferBatch& load_batch = load_block_transfer_infos_[dp_rank];
-  std::unordered_set<const Block*> load_sources;
-  load_sources.reserve(pending.size());
-  for (const PendingLoad& load : pending) {
-    load.source->set_hash_value(load.hash.data);
-    if (load.token_stripe < 0) {
-      load.destination->set_hash_value(load.hash.data);
-    }
-    if (load.type == BlockType::LINEAR) {
-      const auto& hbm_linear =
-          block_managers_[dp_rank]->leaf_entries().at(load.type);
-      hbm_linear.leaf->cache(std::vector<Block>{*load.destination});
-    }
-    BlockTransferInfo info(load.source->id(),
-                           load.destination->id(),
-                           load.hash.data,
-                           TransferType::H2D,
-                           load.type);
-    if (load.token_stripe >= 0) {
-      const size_t stripe = static_cast<size_t>(load.token_stripe);
-      if (load_batch.kv_by_stripe.size() <= stripe) {
-        load_batch.kv_by_stripe.resize(stripe + 1);
-      }
-      load_batch.kv_by_stripe[stripe].emplace_back(std::move(info));
-    } else {
-      load_batch.shared_transfers.emplace_back(std::move(info));
-    }
-    load_sources.emplace(load.source);
+  if (host_manager->leaf_entries().contains(BlockType::LINEAR)) {
+    device_manager.leaf_entries()
+        .at(BlockType::LINEAR)
+        .leaf->cache({hbm_state.blocks(BlockType::LINEAR).front()});
   }
-  clear_host_blocks(host_state, load_sources);
+  clear_host_blocks(host_state);
   const size_t restored_hbm_cursor = host_cached_tokens > replay_tokens
                                          ? host_cached_tokens - replay_tokens
                                          : 0;
@@ -788,6 +753,9 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
   KVCacheState& hbm_state = sequence->kv_state();
   if (!hbm_state.prefix_cache_matched()) {
     composite->allocate_shared_for_sequence(sequence);
+    VLOG(1) << "[HBMCache][PrefixHit] request_id=" << sequence->request_id()
+            << " dp_rank=" << dp_rank
+            << " hbm_hit_tokens=" << hbm_state.shared_tokens_num();
   }
 
   KVCacheState& host_state = sequence->host_kv_state();
@@ -795,10 +763,7 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
     auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
     CHECK(host_manager);
     host_manager->allocate_shared_for_sequence(sequence, host_state);
-    apply_host_swa_prefix_replay_cursor(options_,
-                                        *host_manager,
-                                        composite->swa_prefix_replay_tokens(),
-                                        *sequence);
+    apply_host_swa_prefix_replay_cursor_impl(*composite, *sequence);
     host_state.set_prefix_cache_matched();
   }
 }
@@ -837,13 +802,8 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
   return !sequence->host_kv_state().prefix_cache_matched();
 }
 
-BlockManager* HierarchyBlockManagerPool::leaf_of(BlockType type,
-                                                 int32_t dp_rank) const {
-  const auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
-  CHECK(host_manager);
-  const auto& leaves = host_manager->leaf_entries();
-  const auto leaf = leaves.find(type);
-  return leaf == leaves.end() ? nullptr : leaf->second.leaf.get();
+int32_t HierarchyBlockManagerPool::resolve_dp_rank(Sequence* sequence) {
+  return BlockManagerPool::get_dp_rank(sequence);
 }
 
 StoreProbeManifest HierarchyBlockManagerPool::store_probe_manifest(
@@ -884,129 +844,44 @@ StoreProbeManifest HierarchyBlockManagerPool::store_probe_manifest(
   return report;
 }
 
-void HierarchyBlockManagerPool::prefetch_from_storage(
-    std::shared_ptr<Request> request,
-    PrefetchDoneCallback done) {
-  CHECK(request != nullptr);
-  CHECK(done != nullptr);
-  if (!options_.enable_prefix_cache() || !options_.enable_kvcache_store() ||
-      request->sequences().empty()) {
-    done(std::move(request));
-    return;
-  }
-
-  Sequence* sequence = request->sequences().front().get();
+void HierarchyBlockManagerPool::apply_host_swa_prefix_replay_cursor(
+    size_t dp_rank,
+    Sequence* sequence) const {
   CHECK(sequence != nullptr);
-  CHECK(!sequence->has_any_blocks())
-      << "Mooncake prefetch admission requires an empty Sequence state.";
-
-  const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
-  auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
-  CHECK(host_manager);
-  if (!host_manager->prefix_cache_enabled()) {
-    done(std::move(request));
-    return;
-  }
-
-  prefetching_requests_.fetch_add(1, std::memory_order_relaxed);
-  const size_t target_tokens = PrefetchSession::compute_target_tokens(
-      *host_manager, options_, *sequence);
-  host_manager->allocate_shared_for_sequence(sequence,
-                                             sequence->host_kv_state());
-  const size_t replay_tokens =
-      block_managers_[dp_rank]->swa_prefix_replay_tokens();
-  const size_t base_tokens = sequence->host_kv_state().kv_cache_tokens_num();
-  VLOG(1) << "[HostCache][PrefetchHit] sequence_id=" << sequence->seq_id()
-          << " host_hit_tokens=" << base_tokens;
-  if (base_tokens >= target_tokens) {
-    apply_host_swa_prefix_replay_cursor(
-        options_, *host_manager, replay_tokens, *sequence);
-    done(std::move(request));
-    const size_t previous =
-        prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);
-    CHECK_GT(previous, 0u);
-    return;
-  }
-
-  PrefetchSession::start(
-      engine_,
-      host_manager,
-      options_,
-      dp_rank,
-      base_tokens,
-      target_tokens,
-      std::move(request),
-      [this, host_manager, replay_tokens, done = std::move(done)](
-          std::shared_ptr<Request> completed) mutable {
-        if (completed != nullptr && !completed->sequences().empty()) {
-          CHECK(completed->sequences().front() != nullptr);
-          apply_host_swa_prefix_replay_cursor(options_,
-                                              *host_manager,
-                                              replay_tokens,
-                                              *completed->sequences().front());
-        }
-        done(std::move(completed));
-        const size_t previous =
-            prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);
-        CHECK_GT(previous, 0u);
-      });
+  CHECK_LT(dp_rank, block_managers_.size());
+  apply_host_swa_prefix_replay_cursor_impl(*block_managers_[dp_rank],
+                                           *sequence);
 }
 
-void HierarchyBlockManagerPool::transfer_blocks(std::vector<Batch>& batches) {
-  for (size_t i = 0; i < load_block_transfer_infos_.size(); ++i) {
-    if (load_block_transfer_infos_[i].empty()) {
-      continue;
-    }
-    CHECK_LT(i, batches.size())
-        << "Missing batch for pending H2D transfer at dp_rank=" << i;
-    batches[i].set_batch_id();
-    batches[i].require_host_restore();
-    engine_->transfer_kv_blocks(
-        i, batches[i].batch_id(), load_block_transfer_infos_[i]);
-    load_block_transfer_infos_[i] = RoutedTransferBatch{};
-  }
-
-  transfer_offload_blocks();
+std::vector<LoadBlockPair> HierarchyBlockManagerPool::take_pending_load_pairs(
+    size_t dp_rank) {
+  CHECK_LT(dp_rank, pending_load_pairs_.size());
+  return std::exchange(pending_load_pairs_[dp_rank], {});
 }
 
-void HierarchyBlockManagerPool::transfer_blocks() { transfer_offload_blocks(); }
-
-void HierarchyBlockManagerPool::transfer_offload_blocks() {
-  const bool write_store =
-      options_.enable_kvcache_store() &&
-      !(options_.enable_disagg_pd() && options_.instance_is_decode() &&
-        KVCacheStoreConfig::get_instance().decode_store_memory_only());
-  for (size_t dp_rank = 0; dp_rank < offload_block_pair_queues_.size();
-       ++dp_rank) {
-    auto& queue = offload_block_pair_queues_[dp_rank];
-    std::shared_ptr<OffloadBlockPair> pair;
-    if (!queue.try_dequeue(pair)) {
-      continue;
-    }
-    OffloadSession session;
-    do {
-      session.add(std::move(*pair));
-    } while (queue.try_dequeue(pair));
-
-    auto completion = offload_transfers_.track();
-    std::move(session)
-        .start(*engine_, dp_rank, *host_block_managers_[dp_rank], write_store)
-        .ensure([completion = std::move(completion)]() mutable {
-          completion.reset();
-        });
+std::vector<OffloadBlockPair>
+HierarchyBlockManagerPool::take_pending_offload_pairs(size_t dp_rank) {
+  CHECK_LT(dp_rank, pending_offload_pairs_.size());
+  auto& queue = pending_offload_pairs_[dp_rank];
+  std::vector<OffloadBlockPair> pairs;
+  OffloadBlockPair pair;
+  while (queue.try_dequeue(pair)) {
+    pairs.emplace_back(std::move(pair));
   }
+  return pairs;
 }
 
-bool HierarchyBlockManagerPool::has_pending_async_block_release() const {
-  if (offload_transfers_.has_pending()) {
-    return true;
-  }
-  for (const OffloadBlockPairQueue& queue : offload_block_pair_queues_) {
+bool HierarchyBlockManagerPool::has_pending_offload_pairs() const {
+  for (const OffloadBlockPairQueue& queue : pending_offload_pairs_) {
     if (queue.size_approx() > 0) {
       return true;
     }
   }
   return false;
+}
+
+bool HierarchyBlockManagerPool::has_pending_async_block_release() const {
+  return has_pending_offload_pairs();
 }
 
 }  // namespace xllm

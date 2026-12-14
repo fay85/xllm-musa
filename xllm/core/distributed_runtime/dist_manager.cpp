@@ -317,6 +317,8 @@ void DistManager::setup_multi_node_workers(
 
     auto worker_addrs_map = collective_service->wait(startup_deadline);
     host_cache_machines_ = collective_service->host_cache_machines();
+    host_cache_probe_worker_rank_ =
+        collective_service->host_cache_probe_worker_rank();
 
     // check if all workers connected
     // and then create worker clients

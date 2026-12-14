@@ -58,6 +58,11 @@ class Scheduler : public SchedulerBase {
   // add a new request to scheduler.
   virtual bool add_request(std::shared_ptr<Request>& request) = 0;
 
+  // Admission queue capacity and current pending count shared with
+  // HierarchyCacheCoordinator so backpressure enforces one unified queue limit.
+  virtual size_t request_queue_capacity() const { return 0; }
+  virtual size_t admission_pending_requests() const { return 0; }
+
   // Rerank-only atomic submission. Other scheduler implementations reject it
   // explicitly rather than silently scheduling members independently.
   virtual Status add_rerank_group(

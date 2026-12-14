@@ -36,6 +36,10 @@ class DistManager {
     return host_cache_machines_;
   }
 
+  int32_t host_cache_probe_worker_rank() const {
+    return host_cache_probe_worker_rank_;
+  }
+
  private:
   DistManager() = default;
   DISALLOW_COPY_AND_ASSIGN(DistManager);
@@ -62,6 +66,7 @@ class DistManager {
   std::vector<std::unique_ptr<WorkerServer>> servers_;
 
   std::vector<int32_t> host_cache_machines_;
+  int32_t host_cache_probe_worker_rank_ = 0;
   std::string server_name_;
 };
 }  // namespace xllm

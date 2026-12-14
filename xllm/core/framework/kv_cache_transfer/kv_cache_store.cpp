@@ -22,6 +22,7 @@ limitations under the License.
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -116,7 +117,7 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
   CHECK(!store_index.empty()) << "KVCacheStore requires Host caches.";
   for (auto& [block_type, entries] : store_index) {
     CHECK(!entries.empty()) << "KVCacheStore block type has no entries.";
-    std::unordered_set<uint32_t> cache_handles;
+    std::set<std::pair<uint32_t, KVCacheTensorRole::Value>> cache_handle_roles;
     std::unordered_set<std::string> key_components;
     std::vector<StoreEntry>& store_entries = store_index_[block_type];
     store_entries.reserve(entries.size());
@@ -126,8 +127,9 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
           << "KVCacheStore entry requires Host tensor groups.";
       CHECK(!entry.key_component.empty())
           << "KVCacheStore key component must not be empty.";
-      CHECK(cache_handles.emplace(entry.cache_handle).second)
-          << "Duplicate KVCacheStore cache handle for BlockType "
+      CHECK(cache_handle_roles.emplace(entry.cache_handle, entry.store_role)
+                .second)
+          << "Duplicate KVCacheStore (cache_handle, store_role) for BlockType "
           << static_cast<int32_t>(block_type) << ".";
       CHECK(key_components.emplace(entry.key_component).second)
           << "Duplicate KVCacheStore key component for BlockType "
@@ -197,7 +199,12 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
                                             block_type,
                                             std::move(key_prefix),
                                             std::move(planes),
-                                            std::move(registration_tensors)});
+                                            std::move(registration_tensors),
+                                            entry.store_role,
+                                            std::move(entry.put_stripe_mask),
+                                            std::move(entry.get_stripe_mask),
+                                            entry.owns_unsplit_put,
+                                            entry.host_block_id_offset});
     }
   }
 }
@@ -206,7 +213,7 @@ std::string KVCacheStore::build_schema_hash(
     BlockType block_type,
     const std::vector<StorePlane>& planes,
     int64_t block_size) const {
-  std::string cache_schema = "full-host-v1|type=";
+  std::string cache_schema = "full-host-v2|type=";
   cache_schema.append(store_block_type_name(block_type));
   cache_schema.append("|block_size=");
   cache_schema.append(std::to_string(block_size));
@@ -276,7 +283,7 @@ std::string KVCacheStore::build_key_prefix(
     const std::string& key_component,
     BlockType block_type,
     const std::string& schema_hash) const {
-  std::string prefix = "xllm-kv-full-host-v1:";
+  std::string prefix = "xllm-kv-full-host-v2:";
   append_key_field(prefix, config_.model_id);
   append_key_field(prefix, key_component);
   append_key_field(prefix, store_block_type_name(block_type));
@@ -293,10 +300,34 @@ std::string KVCacheStore::build_key(const StoreEntry& entry,
   return key;
 }
 
-std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
-    Slice<BlockTransferInfo>& block_transfer_info) const {
-  std::vector<PhysicalRequest> requests;
-  requests.reserve(block_transfer_info.size() * max_entries_per_type_);
+bool KVCacheStore::matches_entry_for_op(const StoreEntry& entry,
+                                        const BlockTransferInfo& block_info,
+                                        StoreOp op) {
+  if (op == StoreOp::EXIST) {
+    // ProbeStorage / PrefetchTailProbe runs on a single store worker and must
+    // verify presence of every object across all roles and stripes.
+    return true;
+  }
+  if (block_info.token_stripe < 0) {
+    return op == StoreOp::PUT ? entry.owns_unsplit_put : true;
+  }
+  const std::vector<uint8_t>& mask =
+      op == StoreOp::PUT ? entry.put_stripe_mask : entry.get_stripe_mask;
+  if (mask.empty()) {
+    return true;
+  }
+  CHECK_LT(static_cast<size_t>(block_info.token_stripe), mask.size())
+      << "Block token_stripe " << block_info.token_stripe
+      << " exceeds Store stripe mask size " << mask.size();
+  return mask[static_cast<size_t>(block_info.token_stripe)] != 0;
+}
+
+KVCacheStore::BuiltRequests KVCacheStore::build_requests(
+    Slice<BlockTransferInfo>& block_transfer_info,
+    StoreOp op) const {
+  BuiltRequests built;
+  built.requests.reserve(block_transfer_info.size() * max_entries_per_type_);
+  built.skipped_by_ownership.assign(block_transfer_info.size(), /*value=*/0);
   for (size_t logical_index = 0; logical_index < block_transfer_info.size();
        ++logical_index) {
     const BlockTransferInfo& block_info = block_transfer_info[logical_index];
@@ -306,12 +337,20 @@ std::vector<KVCacheStore::PhysicalRequest> KVCacheStore::build_requests(
                  << static_cast<int32_t>(block_info.block_type) << ".";
       continue;
     }
+    size_t matched_entries = 0;
     for (const StoreEntry& entry : entries_it->second) {
-      requests.emplace_back(
+      if (!matches_entry_for_op(entry, block_info, op)) {
+        continue;
+      }
+      built.requests.emplace_back(
           PhysicalRequest{logical_index, &entry, build_key(entry, block_info)});
+      ++matched_entries;
+    }
+    if (matched_entries == 0 && !entries_it->second.empty()) {
+      built.skipped_by_ownership[logical_index] = 1;
     }
   }
-  return requests;
+  return built;
 }
 
 std::vector<KVCacheStore::RequestGroup> KVCacheStore::group_requests(
@@ -334,17 +373,22 @@ std::vector<KVCacheStore::RequestGroup> KVCacheStore::group_requests(
 }
 
 KVCacheStore::GroupedRequests KVCacheStore::build_grouped_requests(
-    Slice<BlockTransferInfo>& block_transfer_info) const {
+    Slice<BlockTransferInfo>& block_transfer_info,
+    StoreOp op) const {
+  BuiltRequests built = build_requests(block_transfer_info, op);
   GroupedRequests grouped;
-  grouped.requests = build_requests(block_transfer_info);
+  grouped.requests = std::move(built.requests);
   grouped.groups = group_requests(grouped.requests);
+  grouped.skipped_by_ownership = std::move(built.skipped_by_ownership);
   return grouped;
 }
 
 std::vector<uint8_t> KVCacheStore::aggregate_results(
     size_t logical_count,
     const std::vector<PhysicalRequest>& requests,
-    const std::vector<uint8_t>& physical_results) {
+    const std::vector<uint8_t>& physical_results,
+    const std::vector<uint8_t>& skipped_by_ownership) {
+  CHECK_EQ(skipped_by_ownership.size(), logical_count);
   std::vector<uint32_t> required_counts(logical_count, 0);
   std::vector<uint32_t> success_counts(logical_count, 0);
   for (size_t request_index = 0; request_index < requests.size();
@@ -361,8 +405,11 @@ std::vector<uint8_t> KVCacheStore::aggregate_results(
   std::vector<uint8_t> logical_results(logical_count, /*value=*/0);
   for (size_t logical_index = 0; logical_index < logical_count;
        ++logical_index) {
-    if (required_counts[logical_index] > 0 &&
-        required_counts[logical_index] == success_counts[logical_index]) {
+    if (skipped_by_ownership[logical_index] != 0) {
+      logical_results[logical_index] = 1;
+    } else if (required_counts[logical_index] > 0 &&
+               required_counts[logical_index] ==
+                   success_counts[logical_index]) {
       logical_results[logical_index] = 1;
     }
   }
@@ -374,62 +421,57 @@ uint32_t KVCacheStore::batch_put(
   if (!is_initialized_ || block_transfer_info.empty()) {
     return 0;
   }
-  const GroupedRequests grouped = build_grouped_requests(block_transfer_info);
+  const GroupedRequests grouped =
+      build_grouped_requests(block_transfer_info, StoreOp::PUT);
   const std::vector<PhysicalRequest>& requests = grouped.requests;
   const std::vector<RequestGroup>& groups = grouped.groups;
-  if (groups.empty()) {
-    return 0;
-  }
 
   std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
-  std::vector<std::string> put_keys;
-  std::vector<MultiBuffer> put_buffers;
-  std::vector<size_t> put_group_indices;
-  put_keys.reserve(groups.size());
-  put_buffers.reserve(groups.size());
-  put_group_indices.reserve(groups.size());
-  for (size_t group_index = 0; group_index < groups.size(); ++group_index) {
-    const RequestGroup& group = groups[group_index];
-    const PhysicalRequest& request = requests[group.request_indices.front()];
-    const std::optional<MultiBuffer> buffer = build_multi_buffer(
-        *request.entry,
-        block_transfer_info[request.logical_index].dst_block_id);
-    if (!buffer.has_value()) {
-      continue;
-    }
-    put_keys.emplace_back(group.key);
-    put_buffers.emplace_back(*buffer);
-    put_group_indices.emplace_back(group_index);
-  }
-
-  if (!put_keys.empty() && transport_ != nullptr) {
-    const std::vector<uint8_t> results =
-        transport_->batch_put(put_keys, put_buffers);
-    CHECK_EQ(results.size(), put_keys.size());
-    for (size_t result_index = 0; result_index < put_group_indices.size();
-         ++result_index) {
-      if (results[result_index] == 0) {
+  if (!groups.empty()) {
+    std::vector<std::string> put_keys;
+    std::vector<MultiBuffer> put_buffers;
+    std::vector<size_t> put_group_indices;
+    put_keys.reserve(groups.size());
+    put_buffers.reserve(groups.size());
+    put_group_indices.reserve(groups.size());
+    for (size_t group_index = 0; group_index < groups.size(); ++group_index) {
+      const RequestGroup& group = groups[group_index];
+      const PhysicalRequest& request = requests[group.request_indices.front()];
+      const std::optional<MultiBuffer> buffer = build_multi_buffer(
+          *request.entry,
+          block_transfer_info[request.logical_index].dst_block_id);
+      if (!buffer.has_value()) {
         continue;
       }
-      for (size_t request_index :
-           groups[put_group_indices[result_index]].request_indices) {
-        physical_results[request_index] = 1;
+      put_keys.emplace_back(group.key);
+      put_buffers.emplace_back(*buffer);
+      put_group_indices.emplace_back(group_index);
+    }
+
+    if (!put_keys.empty() && transport_ != nullptr) {
+      const std::vector<uint8_t> results =
+          transport_->batch_put(put_keys, put_buffers);
+      CHECK_EQ(results.size(), put_keys.size());
+      for (size_t result_index = 0; result_index < put_group_indices.size();
+           ++result_index) {
+        if (results[result_index] == 0) {
+          continue;
+        }
+        for (size_t request_index :
+             groups[put_group_indices[result_index]].request_indices) {
+          physical_results[request_index] = 1;
+        }
       }
     }
   }
 
   const std::vector<uint8_t> logical_results =
-      aggregate_results(block_transfer_info.size(), requests, physical_results);
+      aggregate_results(block_transfer_info.size(),
+                        requests,
+                        physical_results,
+                        grouped.skipped_by_ownership);
   return static_cast<uint32_t>(std::count(
       logical_results.begin(), logical_results.end(), static_cast<uint8_t>(1)));
-}
-
-uint32_t KVCacheStore::batch_get(
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  const std::vector<uint8_t> statuses =
-      batch_get_with_status(block_transfer_info);
-  return static_cast<uint32_t>(
-      std::count(statuses.begin(), statuses.end(), static_cast<uint8_t>(1)));
 }
 
 std::vector<uint8_t> KVCacheStore::batch_get_with_status(
@@ -440,10 +482,13 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
     return statuses;
   }
 
-  const std::vector<PhysicalRequest> requests =
-      build_requests(block_transfer_info);
+  const BuiltRequests built = build_requests(block_transfer_info, StoreOp::GET);
+  const std::vector<PhysicalRequest>& requests = built.requests;
   if (requests.empty()) {
-    return statuses;
+    return aggregate_results(block_transfer_info.size(),
+                             requests,
+                             /*physical_results=*/{},
+                             built.skipped_by_ownership);
   }
 
   std::unordered_set<std::string> unique_keys;
@@ -508,8 +553,10 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
       record_get(tiers[request_index], bytes, stats);
     }
   }
-  return aggregate_results(
-      block_transfer_info.size(), requests, physical_results);
+  return aggregate_results(block_transfer_info.size(),
+                           requests,
+                           physical_results,
+                           built.skipped_by_ownership);
 }
 
 std::vector<uint8_t> KVCacheStore::batch_exist(
@@ -518,8 +565,9 @@ std::vector<uint8_t> KVCacheStore::batch_exist(
       transport_ == nullptr) {
     return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
   }
-  const std::vector<PhysicalRequest> requests =
-      build_requests(block_transfer_info);
+  const BuiltRequests built =
+      build_requests(block_transfer_info, StoreOp::EXIST);
+  const std::vector<PhysicalRequest>& requests = built.requests;
   std::vector<std::string> keys;
   keys.reserve(requests.size());
   for (const PhysicalRequest& request : requests) {
@@ -528,8 +576,10 @@ std::vector<uint8_t> KVCacheStore::batch_exist(
   const std::vector<MooncakeReplicaTier> tiers =
       transport_->batch_query_tiers(keys);
   CHECK_EQ(tiers.size(), requests.size());
-  return aggregate_results(
-      block_transfer_info.size(), requests, present_objects(tiers));
+  return aggregate_results(block_transfer_info.size(),
+                           requests,
+                           present_objects(tiers),
+                           built.skipped_by_ownership);
 }
 
 std::vector<uint8_t> KVCacheStore::present_objects(
@@ -573,13 +623,15 @@ std::optional<MultiBuffer> KVCacheStore::build_multi_buffer(
   MultiBuffer buffer;
   buffer.addresses.reserve(entry.planes.size());
   buffer.sizes.reserve(entry.planes.size());
+  const int32_t tensor_row = block_id - entry.host_block_id_offset;
   for (const StorePlane& plane : entry.planes) {
     const torch::Tensor& tensor = plane.tensor;
-    if (block_id < 0 || block_id >= tensor.size(0)) {
-      LOG(ERROR) << "Invalid Host cache block id=" << block_id;
+    if (tensor_row < 0 || tensor_row >= tensor.size(0)) {
+      LOG(ERROR) << "Invalid Host cache block id=" << block_id
+                 << " (offset=" << entry.host_block_id_offset << ")";
       return std::nullopt;
     }
-    torch::Tensor block = tensor[block_id];
+    torch::Tensor block = tensor[tensor_row];
     if (!block.is_contiguous() || block.numel() <= 0 ||
         static_cast<uint64_t>(block.numel()) >
             std::numeric_limits<size_t>::max() /

@@ -43,11 +43,34 @@ struct HostCacheStoreGroup {
       logical_components{};
 };
 
+// Groups companion quantization scales with their primary tensor role so Store
+// keys stay per-role without fragmenting tiny scale tensors into separate
+// Mooncake objects. Any future non-scale KVCacheTensorRole automatically gets
+// its own independent Store key.
+inline KVCacheTensorRole::Value canonical_store_role(
+    KVCacheTensorRole::Value role) {
+  switch (role) {
+    case KVCacheTensorRole::KEY_SCALE:
+      return KVCacheTensorRole::KEY;
+    case KVCacheTensorRole::VALUE_SCALE:
+      return KVCacheTensorRole::VALUE;
+    case KVCacheTensorRole::INDEX_SCALE:
+      return KVCacheTensorRole::INDEX;
+    default:
+      return role;
+  }
+}
+
 struct HostCacheStoreEntry {
   uint32_t cache_handle = 0;
   std::string key_component;
   std::vector<HostCacheStoreGroup> groups;
   int64_t block_size = 0;
+  KVCacheTensorRole::Value store_role = KVCacheTensorRole::KEY;
+  std::vector<uint8_t> put_stripe_mask{};
+  std::vector<uint8_t> get_stripe_mask{};
+  bool owns_unsplit_put = true;
+  int32_t host_block_id_offset = 0;
 };
 
 using HostCacheStoreIndex =
@@ -78,14 +101,7 @@ class KVCacheStore final {
     return batch_put(slice);
   }
 
-  uint32_t batch_get(
-      const std::vector<BlockTransferInfo>& block_transfer_info) {
-    Slice<BlockTransferInfo> slice(block_transfer_info);
-    return batch_get(slice);
-  }
-
   uint32_t batch_put(Slice<BlockTransferInfo>& block_transfer_info);
-  uint32_t batch_get(Slice<BlockTransferInfo>& block_transfer_info);
   // When stats is non-null, the replica tier of every object is queried
   // synchronously before the Get and successful reads are accumulated into
   // stats. The query is an extra Mooncake master RPC on the prefetch path, so
@@ -111,6 +127,12 @@ class KVCacheStore final {
     std::vector<int64_t> layer_ids;
   };
 
+  enum class StoreOp : uint8_t {
+    PUT = 0,
+    GET = 1,
+    EXIST = 2,
+  };
+
   struct StoreEntry {
     uint32_t cache_handle = 0;
     std::string key_component;
@@ -120,12 +142,22 @@ class KVCacheStore final {
     std::vector<StorePlane> planes;
     // Complete contiguous allocations backing possibly strided layer views.
     std::vector<torch::Tensor> registration_tensors;
+    KVCacheTensorRole::Value store_role = KVCacheTensorRole::KEY;
+    std::vector<uint8_t> put_stripe_mask;
+    std::vector<uint8_t> get_stripe_mask;
+    bool owns_unsplit_put = true;
+    int32_t host_block_id_offset = 0;
   };
 
   struct PhysicalRequest {
     size_t logical_index = 0;
     const StoreEntry* entry = nullptr;
     std::string key;
+  };
+
+  struct BuiltRequests {
+    std::vector<PhysicalRequest> requests;
+    std::vector<uint8_t> skipped_by_ownership;
   };
 
   struct RequestGroup {
@@ -136,6 +168,7 @@ class KVCacheStore final {
   struct GroupedRequests {
     std::vector<PhysicalRequest> requests;
     std::vector<RequestGroup> groups;
+    std::vector<uint8_t> skipped_by_ownership;
   };
 
   KVCacheStore(const KVCacheStore&) = delete;
@@ -150,16 +183,21 @@ class KVCacheStore final {
                                const std::string& schema_hash) const;
   std::string build_key(const StoreEntry& entry,
                         const BlockTransferInfo& block_info) const;
-  std::vector<PhysicalRequest> build_requests(
-      Slice<BlockTransferInfo>& block_transfer_info) const;
+  static bool matches_entry_for_op(const StoreEntry& entry,
+                                   const BlockTransferInfo& block_info,
+                                   StoreOp op);
+  BuiltRequests build_requests(Slice<BlockTransferInfo>& block_transfer_info,
+                               StoreOp op) const;
   static std::vector<RequestGroup> group_requests(
       const std::vector<PhysicalRequest>& requests);
   GroupedRequests build_grouped_requests(
-      Slice<BlockTransferInfo>& block_transfer_info) const;
+      Slice<BlockTransferInfo>& block_transfer_info,
+      StoreOp op) const;
   static std::vector<uint8_t> aggregate_results(
       size_t logical_count,
       const std::vector<PhysicalRequest>& requests,
-      const std::vector<uint8_t>& physical_results);
+      const std::vector<uint8_t>& physical_results,
+      const std::vector<uint8_t>& skipped_by_ownership);
   static std::optional<std::string> get_store_device_names(
       const KVCacheStoreInitConfig& config);
   std::optional<MultiBuffer> build_multi_buffer(const StoreEntry& entry,

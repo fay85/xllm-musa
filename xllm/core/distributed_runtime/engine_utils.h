@@ -34,7 +34,6 @@ limitations under the License.
 namespace xllm {
 
 class DistManager;
-class Engine;
 struct HostTransferDispatch;
 class WorkerClient;
 
@@ -61,13 +60,49 @@ bool allocate_worker_cache(
     std::span<const uint32_t> store_worker_by_dp = {},
     StoreProbeKeyGroups* store_key_prefixes = nullptr);
 
-std::vector<uint32_t> build_store_worker_by_dp(const runtime::Options& options,
-                                               uint32_t worker_count,
-                                               const DistManager* dist_manager);
+struct HostCacheArenaInfo {
+  int32_t machine_id = -1;
+  uint32_t store_worker_rank = 0;      // min global rank on this physical node
+  std::vector<uint32_t> worker_ranks;  // DP worker ranks on this physical node
+};
 
-std::vector<uint32_t> host_cache_store_workers(
+struct HostCacheDpTopology {
+  int32_t host_owner_dp = 0;
+  bool is_cross_node = false;
+  std::vector<HostCacheArenaInfo> arenas;
+  std::vector<uint32_t> store_workers;
+};
+
+struct HostCacheTopology {
+  std::vector<HostCacheDpTopology> dp_topologies;
+  uint32_t probe_worker_rank = 0;
+};
+
+HostCacheTopology build_host_cache_topology(
     uint32_t dp_size,
-    std::span<const int32_t> machine_by_rank);
+    std::span<const int32_t> machine_by_rank,
+    std::span<const int32_t> token_stripe_by_local_rank,
+    int32_t kv_split_size,
+    uint32_t probe_worker_rank,
+    const CacheBlockCounts* hbm = nullptr,
+    int32_t prefill_layerwise_num_buffers = 0);
+
+HostCacheTopology build_host_cache_topology(
+    const runtime::Options& options,
+    uint32_t worker_count,
+    const DistManager* dist_manager,
+    std::span<const int32_t> token_stripe_by_local_rank = {},
+    int32_t kv_split_size = 1,
+    const CacheBlockCounts* hbm = nullptr);
+
+HostCacheTopology build_profiled_host_cache_topology(
+    const runtime::Options& options,
+    uint32_t worker_count,
+    uint32_t dp_local_size,
+    const DistManager* dist_manager,
+    const ModelArgs& args,
+    int32_t kv_split,
+    const CacheBlockCounts& hbm);
 
 void configure_device_block_manager(BlockManagerPool::Options& block_options,
                                     const runtime::Options& runtime_options,
@@ -75,8 +110,7 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
                                     const CacheBlockCounts& hbm);
 std::unique_ptr<KVCacheManager> make_cache_manager(
     BlockManagerPool::Options block_options,
-    Engine* engine,
-    std::span<const uint32_t> store_worker_by_dp,
+    const HostCacheTopology& topology,
     const std::vector<CacheBlockCounts>& host_by_rank);
 
 // Builds draft options from the target options. On the controller
@@ -108,10 +142,13 @@ std::vector<uint32_t> dp_group_worker_indices(uint32_t dp_rank,
                                               uint32_t local_worker_count,
                                               size_t worker_count);
 
-std::vector<uint32_t> storage_worker_indices(
-    uint32_t dp_rank,
+std::vector<uint32_t> storage_worker_indices(uint32_t dp_rank,
+                                             size_t worker_count,
+                                             const HostCacheTopology& topology);
+
+std::vector<uint32_t> probe_storage_worker_indices(
     size_t worker_count,
-    std::span<const uint32_t> store_worker_by_dp);
+    const HostCacheTopology& topology);
 
 bool uses_adjacent_dcp_token_stripes(int32_t cp_size,
                                      int32_t kv_split_size,
@@ -122,9 +159,8 @@ HostTransferDispatch dispatch_host_transfer(
     uint32_t dp_rank,
     uint32_t dp_size,
     uint32_t dp_width,
-    std::span<const uint32_t> store_worker_by_dp,
-    std::span<const int32_t> token_stripe_by_local_rank,
-    const RoutedTransferBatch& batch);
+    const HostCacheTopology& topology,
+    const std::vector<BlockTransferInfo>& blocks);
 
 // Shares request validation, timeout (0 means no deadline), result aggregation,
 // and local worker ordinals between text and multimodal engines.

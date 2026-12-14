@@ -422,6 +422,7 @@ struct BlockTransferInfo {
   BlockType block_type = BlockType::KV;
   TransferType transfer_type = TransferType::G2H;
   size_t checkpoint_row = 0;
+  int32_t token_stripe = -1;
 
   BlockTransferInfo(int32_t src_block_id, int32_t dst_block_id) {
     this->src_block_id = src_block_id;
@@ -445,7 +446,8 @@ struct BlockTransferInfo {
         dst_block_id(other.dst_block_id),
         block_type(other.block_type),
         transfer_type(other.transfer_type),
-        checkpoint_row(other.checkpoint_row) {
+        checkpoint_row(other.checkpoint_row),
+        token_stripe(other.token_stripe) {
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
   }
 
@@ -454,7 +456,8 @@ struct BlockTransferInfo {
         dst_block_id(other.dst_block_id),
         block_type(other.block_type),
         transfer_type(other.transfer_type),
-        checkpoint_row(other.checkpoint_row) {
+        checkpoint_row(other.checkpoint_row),
+        token_stripe(other.token_stripe) {
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
 
     other.src_block_id = -1;
@@ -467,6 +470,7 @@ struct BlockTransferInfo {
     block_type = other.block_type;
     transfer_type = other.transfer_type;
     checkpoint_row = other.checkpoint_row;
+    token_stripe = other.token_stripe;
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
     return *this;
   }
@@ -477,6 +481,7 @@ struct BlockTransferInfo {
     block_type = other.block_type;
     transfer_type = other.transfer_type;
     checkpoint_row = other.checkpoint_row;
+    token_stripe = other.token_stripe;
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
 
     other.src_block_id = -1;
@@ -503,69 +508,6 @@ struct BlockTransferInfo {
            ", transfer=" +
            std::to_string(static_cast<uint32_t>(transfer_type)) +
            ", hash=" + hash_hex();
-  }
-};
-
-class RoutedTransferBatch {
- public:
-  // Split-token KV transfers partitioned by token_stripe (0 .. kv_split_size -
-  // 1).
-  std::vector<std::vector<BlockTransferInfo>> kv_by_stripe;
-  // Non-split transfers (LINEAR / SWA / replicated) shared across all ranks in
-  // the DP.
-  std::vector<BlockTransferInfo> shared_transfers;
-
-  bool empty() const {
-    if (!shared_transfers.empty()) {
-      return false;
-    }
-    for (const auto& stripe : kv_by_stripe) {
-      if (!stripe.empty()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  size_t total_blocks() const {
-    size_t total = shared_transfers.size();
-    for (const auto& stripe : kv_by_stripe) {
-      total += stripe.size();
-    }
-    return total;
-  }
-
-  std::vector<BlockTransferInfo> flatten() const {
-    std::vector<BlockTransferInfo> flat;
-    flat.reserve(total_blocks());
-    for (const auto& stripe : kv_by_stripe) {
-      flat.insert(flat.end(), stripe.begin(), stripe.end());
-    }
-    flat.insert(flat.end(), shared_transfers.begin(), shared_transfers.end());
-    return flat;
-  }
-
-  void set_transfer_type(TransferType type) {
-    for (auto& stripe : kv_by_stripe) {
-      for (auto& info : stripe) {
-        info.transfer_type = type;
-      }
-    }
-    for (auto& info : shared_transfers) {
-      info.transfer_type = type;
-    }
-  }
-
-  TransferType transfer_type() const {
-    for (const auto& stripe : kv_by_stripe) {
-      if (!stripe.empty()) {
-        return stripe.front().transfer_type;
-      }
-    }
-    if (!shared_transfers.empty()) {
-      return shared_transfers.front().transfer_type;
-    }
-    return TransferType::D2H;
   }
 };
 

@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
+#include "core/distributed_runtime/collective_service.h"
 #include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
+#include "core/runtime/params_utils.h"
 #include "framework/block/block_utils.h"
 #include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
@@ -109,21 +111,35 @@ TEST(EngineUtilsTest, ForwardsOnlyDesignatedStoreKeyPrefixes) {
 TEST(EngineUtilsTest, RejectsDifferentReportedHostCapacitiesOnOneMachine) {
   BlockManagerPool::Options options;
   options.num_blocks(16).kv_block_size(128).enable_prefix_cache(true);
-  const std::vector<uint32_t> store_worker_by_dp{0};
+  const HostCacheTopology topology = build_host_cache_topology(
+      /*dp_size=*/1,
+      std::vector<int32_t>{0, 0},
+      /*token_stripe_by_local_rank=*/{},
+      /*kv_split_size=*/1,
+      /*probe_worker_rank=*/0);
   const CacheBlockCounts host{{BlockType::KV, 64}};
-  auto pool =
-      make_cache_manager(options, nullptr, store_worker_by_dp, {host, host});
+  auto pool = make_cache_manager(options, topology, {host, host});
   ASSERT_TRUE(pool->supports_host_cache_restore());
   EXPECT_DEATH(
-      make_cache_manager(
-          options, nullptr, store_worker_by_dp, {host, {{BlockType::KV, 65}}}),
+      make_cache_manager(options, topology, {host, {{BlockType::KV, 65}}}),
       "Inconsistent Host cache capacity");
 }
 
 TEST(EngineUtilsTest, RoutesInterleavedLocalDpsToOneStoreOwnerPerMachine) {
   const std::vector<int32_t> machine_by_rank{0, 0, 1, 1, 0, 0};
-  EXPECT_EQ(host_cache_store_workers(/*dp_size=*/3, machine_by_rank),
-            (std::vector<uint32_t>{0, 2, 0}));
+  const HostCacheTopology topology = build_host_cache_topology(
+      /*dp_size=*/3,
+      machine_by_rank,
+      /*token_stripe_by_local_rank=*/{},
+      /*kv_split_size=*/1,
+      /*probe_worker_rank=*/0);
+  ASSERT_EQ(topology.dp_topologies.size(), 3U);
+  EXPECT_EQ(topology.dp_topologies[0].store_workers,
+            (std::vector<uint32_t>{0}));
+  EXPECT_EQ(topology.dp_topologies[1].store_workers,
+            (std::vector<uint32_t>{2}));
+  EXPECT_EQ(topology.dp_topologies[2].store_workers,
+            (std::vector<uint32_t>{0}));
 }
 
 TEST(EngineUtilsTest, KeepsWindowAndLinearSchedulingFromCountTypes) {
@@ -271,9 +287,12 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
   BlockManagerPool::Options host_enabled_options = check(
-      "host_cache_enabled",
+      "pd_prefill_host_cache_enabled",
       [](auto& b, auto& r, auto&) {
-        r.max_host_memory_utilization(0.1).max_tokens_per_batch(256);
+        r.enable_disagg_pd(true)
+            .instance_role(InstanceRole::PREFILL)
+            .max_host_memory_utilization(0.1)
+            .max_tokens_per_batch(256);
         b.dp_size(1);
       },
       /*expected_replay=*/true,
@@ -289,7 +308,7 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       /*expected_replay=*/true,
       /*expected_prefix_cache=*/true);
   BlockManagerPool::Options disagg_disabled_options = check(
-      "disagg_pd_enabled",
+      "disagg_pd_without_prefill_role",
       [](auto& b, auto& r, auto&) {
         r.enable_disagg_pd(true);
         b.dp_size(1);
@@ -324,8 +343,14 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
 
   const std::vector<CacheBlockCounts> non_empty_host{
       CacheBlockCounts{{BlockType::KV, 8}, {BlockType::SWA, 8}}};
-  auto host_replay_pool = make_cache_manager(
-      host_enabled_options, nullptr, std::vector<uint32_t>{0}, non_empty_host);
+  const HostCacheTopology single_topo = build_host_cache_topology(
+      /*dp_size=*/1,
+      std::vector<int32_t>{0},
+      /*token_stripe_by_local_rank=*/{},
+      /*kv_split_size=*/1,
+      /*probe_worker_rank=*/0);
+  auto host_replay_pool =
+      make_cache_manager(host_enabled_options, single_topo, non_empty_host);
   EXPECT_TRUE(host_replay_pool->supports_host_cache_restore());
   auto* hierarchy_pool =
       dynamic_cast<HierarchyBlockManagerPool*>(host_replay_pool.get());
@@ -333,10 +358,8 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
   EXPECT_TRUE(hierarchy_pool->options().enable_prefix_cache());
   EXPECT_TRUE(hierarchy_pool->options().enable_swa_prefix_replay());
 
-  auto disabled_pool = make_cache_manager(disagg_disabled_options,
-                                          nullptr,
-                                          std::vector<uint32_t>{0},
-                                          non_empty_host);
+  auto disabled_pool =
+      make_cache_manager(disagg_disabled_options, single_topo, non_empty_host);
   EXPECT_FALSE(disabled_pool->supports_host_cache_restore());
   auto* block_pool = dynamic_cast<BlockManagerPool*>(disabled_pool.get());
   ASSERT_NE(block_pool, nullptr);
@@ -399,10 +422,213 @@ TEST(VLMEngineTest, DpGroupWorkerIndicesPartitionWorkersExactlyOnce) {
                "DP-local worker width does not partition the worker group");
 }
 
-TEST(EngineUtilsTest, RejectsHostCacheDpAcrossMachines) {
+TEST(EngineUtilsTest, RejectsHostCacheDpAcrossMachinesSharingPhysicalNode) {
   const std::vector<int32_t> machine_by_rank{0, 0, 0, 1, 1, 1};
-  EXPECT_DEATH(host_cache_store_workers(/*dp_size=*/3, machine_by_rank),
-               "Shared Host cache requires each DP on one machine");
+  EXPECT_DEATH(build_host_cache_topology(
+                   /*dp_size=*/3,
+                   machine_by_rank,
+                   /*token_stripe_by_local_rank=*/{},
+                   /*kv_split_size=*/1,
+                   /*probe_worker_rank=*/0),
+               "forbids sharing a physical node across multiple DPs");
+}
+
+TEST(EngineUtilsTest, BuildsCrossNodeHostCacheTopologyAndClampsCapacity) {
+  // Dual-node 32-card dp=1, cp=32, kv_split=8:
+  // Node 0: ranks 0..15 (stripes 0..3), Node 1: ranks 16..31 (stripes 4..7).
+  std::vector<int32_t> machine_by_rank(32, 0);
+  for (size_t r = 16; r < 32; ++r) {
+    machine_by_rank[r] = 1;
+  }
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(/*dp_local_size=*/32,
+                                       /*kv_split_size=*/8,
+                                       /*adjacent_dcp=*/false);
+  const CacheBlockCounts hbm{{BlockType::KV, 128}};
+  const HostCacheTopology topo = build_host_cache_topology(
+      /*dp_size=*/1,
+      machine_by_rank,
+      stripes,
+      /*kv_split_size=*/8,
+      /*probe_worker_rank=*/0,
+      &hbm,
+      /*prefill_layerwise_num_buffers=*/0);
+  ASSERT_EQ(topo.dp_topologies.size(), 1U);
+  EXPECT_EQ(topo.probe_worker_rank, 0U);
+  const HostCacheDpTopology& dp0 = topo.dp_topologies[0];
+  EXPECT_TRUE(dp0.is_cross_node);
+  EXPECT_EQ(dp0.host_owner_dp, 0);
+  EXPECT_EQ(dp0.store_workers, (std::vector<uint32_t>{0, 16}));
+  ASSERT_EQ(dp0.arenas.size(), 2U);
+  EXPECT_EQ(probe_storage_worker_indices(32, topo), (std::vector<uint32_t>{0}));
+
+  // Cross-arena capacity differs (Node 0: 512, Node 1: 480) -> clamp to 480.
+  std::vector<CacheBlockCounts> host_by_rank(32);
+  for (size_t r = 0; r < 16; ++r) {
+    host_by_rank[r] = {{BlockType::KV, 512}};
+  }
+  for (size_t r = 16; r < 32; ++r) {
+    host_by_rank[r] = {{BlockType::KV, 480}};
+  }
+  BlockManagerPool::Options block_options;
+  block_options.dp_size(1)
+      .kv_block_size(512)
+      .kv_split_size(8)
+      .num_blocks(128)
+      .block_pools({{BlockType::KV, 128}})
+      .enable_prefix_cache(true);
+  auto pool = make_cache_manager(block_options, topo, host_by_rank);
+  ASSERT_NE(pool, nullptr);
+
+  // Within-arena mismatch must fail.
+  host_by_rank[1] = {{BlockType::KV, 500}};
+  EXPECT_DEATH(make_cache_manager(block_options, topo, host_by_rank),
+               "Inconsistent Host cache capacity at rank 1");
+}
+
+TEST(EngineUtilsTest, RejectsInvalidCrossNodeHostCacheTopologies) {
+  const std::vector<int32_t> machine_by_rank{0, 0, 0, 0, 1, 1, 1, 1};
+  const CacheBlockCounts pure_kv{{BlockType::KV, 64}};
+
+  // Stripe 0 spans machine 0 (rank 0) and machine 1 (rank 4).
+  const std::vector<int32_t> split_stripe{0, 1, 2, 3, 0, 1, 2, 3};
+  EXPECT_DEATH(build_host_cache_topology(
+                   1, machine_by_rank, split_stripe, 4, 0, &pure_kv),
+               "stay within one physical machine");
+
+  // KV + EMBEDDING (speculative draft enabled) is allowed on cross-node DP.
+  const std::vector<int32_t> valid_stripes{0, 0, 1, 1, 2, 2, 3, 3};
+  const CacheBlockCounts with_embedding{{BlockType::KV, 64},
+                                        {BlockType::EMBEDDING, 16}};
+  const HostCacheTopology draft_topo = build_host_cache_topology(
+      1, machine_by_rank, valid_stripes, 4, 0, &with_embedding);
+  EXPECT_TRUE(draft_topo.dp_topologies.front().is_cross_node);
+
+  // Hybrid LINEAR rejected.
+  const CacheBlockCounts hybrid{{BlockType::KV, 64}, {BlockType::LINEAR, 8}};
+  EXPECT_DEATH(build_host_cache_topology(
+                   1, machine_by_rank, valid_stripes, 4, 0, &hybrid),
+               "does not support SWA or LINEAR caches");
+
+  // Hybrid SWA rejected.
+  const CacheBlockCounts with_swa{{BlockType::KV, 64}, {BlockType::SWA, 8}};
+  EXPECT_DEATH(build_host_cache_topology(
+                   1, machine_by_rank, valid_stripes, 4, 0, &with_swa),
+               "does not support SWA or LINEAR caches");
+
+  // Prefill layerwise rejected.
+  EXPECT_DEATH(build_host_cache_topology(1,
+                                         machine_by_rank,
+                                         valid_stripes,
+                                         4,
+                                         0,
+                                         &pure_kv,
+                                         /*prefill_layerwise_num_buffers=*/2),
+               "does not support prefill layerwise offload");
+}
+
+TEST(CollectiveServicePlacementTest, ResolvesCrossNodePlacementAndMasterProbe) {
+  std::unordered_map<int32_t, std::string> domains;
+  for (int32_t r = 0; r < 4; ++r) {
+    domains[r] = "boot0:1:2";
+  }
+  for (int32_t r = 4; r < 8; ++r) {
+    domains[r] = "boot1:1:2";
+  }
+  std::vector<int32_t> machines;
+  int32_t probe_rank = -1;
+  // Master runs on node 1 -> probe_worker_rank resolves to rank 4.
+  EXPECT_EQ(CollectiveService::resolve_host_cache_placement(
+                /*total_num=*/8,
+                /*host_cache_dp_size=*/1,
+                domains,
+                "boot1:1:2",
+                &machines,
+                &probe_rank),
+            "");
+  EXPECT_EQ(machines, (std::vector<int32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
+  EXPECT_EQ(probe_rank, 4);
+
+  // Master on standalone node -> fallback to rank 0.
+  EXPECT_EQ(CollectiveService::resolve_host_cache_placement(
+                /*total_num=*/8,
+                /*host_cache_dp_size=*/1,
+                domains,
+                "boot_master:9:9",
+                &machines,
+                &probe_rank),
+            "");
+  EXPECT_EQ(probe_rank, 0);
+
+  // Uneven node width (5 on node 0, 3 on node 1) must fail.
+  domains[4] = "boot0:1:2";
+  EXPECT_FALSE(CollectiveService::resolve_host_cache_placement(
+                   /*total_num=*/8,
+                   /*host_cache_dp_size=*/1,
+                   domains,
+                   "boot0:1:2",
+                   &machines,
+                   &probe_rank)
+                   .empty());
+
+  // Mixed DP sharing one physical machine while another DP is cross-node must
+  // fail.
+  std::unordered_map<int32_t, std::string> mixed;
+  mixed[0] = "boot0:1:2";
+  mixed[1] = "boot0:1:2";
+  mixed[2] = "boot1:1:2";
+  mixed[3] = "boot1:1:2";
+  mixed[4] = "boot1:1:2";
+  mixed[5] = "boot1:1:2";
+  EXPECT_FALSE(CollectiveService::resolve_host_cache_placement(
+                   /*total_num=*/6,
+                   /*host_cache_dp_size=*/2,
+                   mixed,
+                   "boot0:1:2",
+                   &machines,
+                   &probe_rank)
+                   .empty());
+}
+
+TEST(BlockTransferInfoProtoTest,
+     RoundTripsTokenStripeAcrossTransferAndPrefetch) {
+  std::vector<BlockTransferInfo> infos;
+  uint8_t hash[XXH3_128BITS_HASH_VALUE_LEN] = {};
+  hash[0] = 0x5a;
+  BlockTransferInfo unset(/*src_id=*/1, /*dst_id=*/2, hash, TransferType::D2H);
+  EXPECT_EQ(unset.token_stripe, -1);
+  BlockTransferInfo stripe0(
+      /*src_id=*/3, /*dst_id=*/4, hash, TransferType::D2H);
+  stripe0.token_stripe = 0;
+  BlockTransferInfo stripe7(
+      /*src_id=*/5, /*dst_id=*/6, hash, TransferType::D2H);
+  stripe7.token_stripe = 7;
+  infos = {unset, stripe0, stripe7};
+
+  proto::BlockTransferInfos pb_infos;
+  ASSERT_TRUE(block_transfer_info_to_proto(/*batch_id=*/42, infos, &pb_infos));
+  std::vector<BlockTransferInfo> decoded;
+  EXPECT_EQ(proto_to_block_transfer_info(pb_infos, decoded), 42U);
+  ASSERT_EQ(decoded.size(), 3U);
+  EXPECT_EQ(decoded[0].token_stripe, -1);
+  EXPECT_EQ(decoded[1].token_stripe, 0);
+  EXPECT_EQ(decoded[2].token_stripe, 7);
+
+  StoragePrefetchRequest prefetch_req;
+  prefetch_req.request_id = "req-1";
+  for (auto info : infos) {
+    info.transfer_type = TransferType::G2H;
+    prefetch_req.blocks.emplace_back(std::move(info));
+  }
+  proto::PrefetchRequest pb_prefetch;
+  ASSERT_TRUE(storage_prefetch_request_to_proto(prefetch_req, &pb_prefetch));
+  StoragePrefetchRequest decoded_prefetch;
+  ASSERT_TRUE(
+      proto_to_storage_prefetch_request(pb_prefetch, &decoded_prefetch));
+  ASSERT_EQ(decoded_prefetch.blocks.size(), 3U);
+  EXPECT_EQ(decoded_prefetch.blocks[0].token_stripe, -1);
+  EXPECT_EQ(decoded_prefetch.blocks[1].token_stripe, 0);
+  EXPECT_EQ(decoded_prefetch.blocks[2].token_stripe, 7);
 }
 
 }  // namespace

@@ -280,6 +280,7 @@ struct ParallelArgs {
 
   int32_t host_cache_local_rank_ = -1;
   int32_t host_cache_local_world_size_ = 0;
+  std::vector<int32_t> host_cache_local_ranks_;
 
   // ProcessGroups for DiT models
   ProcessGroup* dit_tp_group_ = nullptr;

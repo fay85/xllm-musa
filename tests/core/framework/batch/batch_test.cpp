@@ -37,6 +37,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/distributed_runtime/engine.h"
 #include "core/framework/batch/batch_input_builder.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/encoder_result.h"
 #include "core/framework/speculative/rejection_sampler.h"
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "framework/block/block.h"
 #include "framework/block/block_manager_impl.h"
 #include "framework/block/block_manager_pool.h"
@@ -844,18 +846,19 @@ class ImmediateHostEngine final : public Engine {
   }
   HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
-      const RoutedTransferBatch& batch) override {
+      const std::vector<BlockTransferInfo>& blocks) override {
     std::vector<folly::SemiFuture<uint32_t>> results;
     results.reserve(1);
     results.emplace_back(
-        folly::makeSemiFuture(static_cast<uint32_t>(batch.total_blocks())));
+        folly::makeSemiFuture(static_cast<uint32_t>(blocks.size())));
     return {1, std::move(results)};
   }
-  void transfer_kv_blocks(uint32_t dp_rank,
-                          uint64_t batch_id,
-                          const RoutedTransferBatch& batch) override {
+  void transfer_kv_blocks(
+      uint32_t dp_rank,
+      uint64_t batch_id,
+      const std::vector<BlockTransferInfo>& blocks) override {
     EXPECT_EQ(dp_rank, 0U);
-    EXPECT_EQ(batch.total_blocks(), 1U);
+    EXPECT_EQ(blocks.size(), 1U);
     load_batch_id_ = batch_id;
   }
   uint64_t load_batch_id_ = 0;
@@ -872,13 +875,14 @@ TEST_P(HostRestoreInputTest,
       .kv_block_size(4)
       .enable_prefix_cache(true)
       .enable_host_offload(true);
-  HierarchyBlockManagerPool pool(options, &engine);
+  HierarchyBlockManagerPool pool(options);
+  HierarchyCacheCoordinator coordinator(&engine, &pool);
   const std::vector<int32_t> tokens = {1, 2, 3, 4, 5};
   Sequence source = make_basic_sequence(tokens);
   ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/4));
   source.kv_state().set_kv_cache_tokens_num(4);
   pool.deallocate(&source);
-  pool.transfer_blocks();
+  coordinator.flush_offload();
   pool.BlockManagerPool::reset_prefix_cache();
 
   Sequence restored = make_basic_sequence(tokens);
@@ -887,7 +891,7 @@ TEST_P(HostRestoreInputTest,
   ASSERT_TRUE(pool.allocate(&restored, /*num_tokens=*/5));
   std::vector<Batch> batches(1);
   batches.front().add(&restored);
-  pool.transfer_blocks(batches);
+  coordinator.dispatch_before_step(batches);
   EXPECT_NE(engine.load_batch_id_, 0U);
   auto build_input = [&]() {
     if (GetParam()) {

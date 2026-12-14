@@ -3377,6 +3377,8 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
       .host_cache_local_rank(host_cache_local_rank)
       .host_cache_local_world_size(host_cache_local_world_size)
       .host_cache_token_stripe_by_rank(std::move(token_stripes))
+      .host_cache_local_ranks(parallel_args.host_cache_local_ranks_)
+      .master_node_addr(launch_address)
       .host_cache_instance_key(std::move(host_cache_instance_key));
   return std::make_shared<HierarchyKVCacheTransfer>(transfer_options, device_);
 }

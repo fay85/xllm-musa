@@ -58,6 +58,10 @@ class SpeculativeEngineBase final : public Engine {
     return engine_->block_manager_pool();
   }
 
+  HierarchyBlockManagerPool* hierarchy_block_manager_pool() const override {
+    return engine_->hierarchy_block_manager_pool();
+  }
+
   const ModelArgs& model_args() const override { return model_args_; }
 
   runtime::DecodeGraphWarmupConfig decode_graph_warmup_config() const override;
@@ -92,6 +96,25 @@ class SpeculativeEngineBase final : public Engine {
                       const int32_t dst_dp_rank,
                       const std::vector<KVTransferMapping>& mappings,
                       const std::string& rpc_attempt_id = {}) override;
+
+  HostTransferDispatch transfer_kv_blocks(
+      const uint32_t dp_rank,
+      const std::vector<BlockTransferInfo>& blocks) override;
+
+  void transfer_kv_blocks(
+      const uint32_t dp_rank,
+      const uint64_t batch_id,
+      const std::vector<BlockTransferInfo>& blocks) override;
+
+  void prefetch_from_storage(
+      const uint32_t dp_rank,
+      std::shared_ptr<const StoragePrefetchRequest> request,
+      PrefetchResult::StopPredicate stop_requested,
+      PrefetchResult::DoneCallback done) override;
+
+  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      const uint32_t dp_rank,
+      const std::vector<BlockTransferInfo>& blocks) override;
 
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,

@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
+#include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/config/kv_cache_config.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/model_args.h"
@@ -80,6 +81,10 @@ class Engine {
       LOG(FATAL) << "kv_cache_manager_ is not BlockManagerPool type!";
     }
     return p;
+  }
+
+  virtual HierarchyBlockManagerPool* hierarchy_block_manager_pool() const {
+    return dynamic_cast<HierarchyBlockManagerPool*>(kv_cache_manager_.get());
   }
 
   // return the model args
@@ -153,14 +158,15 @@ class Engine {
 
   virtual HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,
-      const RoutedTransferBatch& batch) {
+      const std::vector<BlockTransferInfo>& blocks) {
     NOT_IMPLEMENTED();
     return {};
   };
 
-  virtual void transfer_kv_blocks(const uint32_t dp_rank,
-                                  const uint64_t batch_id,
-                                  const RoutedTransferBatch& batch) {
+  virtual void transfer_kv_blocks(
+      const uint32_t dp_rank,
+      const uint64_t batch_id,
+      const std::vector<BlockTransferInfo>& blocks) {
     NOT_IMPLEMENTED();
   };
 
@@ -261,8 +267,7 @@ class Engine {
       uint32_t dp_size,
       uint32_t dp_width,
       uint64_t batch_id,
-      const RoutedTransferBatch& batch,
-      std::span<const int32_t> token_stripe_by_local_rank);
+      const std::vector<BlockTransferInfo>& blocks);
 
   void configure_prefix_cache(runtime::Options& options) const {
     if (!options.is_draft_engine()) {

@@ -53,6 +53,7 @@ limitations under the License.
 
 namespace xllm {
 class Engine;
+class HierarchyCacheCoordinator;
 class RequestPriorityQueue;
 class SchedulerPolicy;
 class LinearPrefixAdmissionPolicy;
@@ -200,6 +201,20 @@ class ContinuousScheduler : public Scheduler {
 
   ContinuousScheduler(Engine* engine, const Options& options);
   ~ContinuousScheduler() override;
+
+  void set_hierarchy_cache_coordinator(HierarchyCacheCoordinator* coordinator) {
+    hierarchy_cache_coordinator_ = coordinator;
+  }
+
+  size_t request_queue_capacity() const override {
+    return request_queue_.capacity();
+  }
+
+  size_t admission_pending_requests() const override {
+    return static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0)) +
+           embedding_routing_requests_.load(std::memory_order_relaxed) +
+           embedding_admission_requests_.load(std::memory_order_relaxed);
+  }
 
   bool add_request(std::shared_ptr<Request>& request) override;
 
@@ -354,6 +369,7 @@ class ContinuousScheduler : public Scheduler {
   Engine* engine_;
 
   KVCacheManager* kv_cache_manager_;
+  HierarchyCacheCoordinator* hierarchy_cache_coordinator_ = nullptr;
   // Fixed usable capacity of one idle DP group; unset without history KV.
   std::optional<size_t> idle_kv_capacity_blocks_;
 
@@ -361,13 +377,9 @@ class ContinuousScheduler : public Scheduler {
   // owns the requests and manages their lifetimes.
   folly::MPMCQueue<std::shared_ptr<Request>> request_queue_;
 
-  // Accepted requests not yet enqueued or retired: DP routing and storage
-  // prefetch plus embedding admission. get_waiting_requests_num() and the
-  // prefetch gauge read it as waiting work.
-  size_t pending_admission_requests() const {
-    return prefetching_requests_.load(std::memory_order_relaxed) +
-           embedding_admission_requests_.load(std::memory_order_relaxed);
-  }
+  // Accepted requests not yet enqueued or retired: DP routing, embedding
+  // admission, plus coordinator in-flight storage prefetches.
+  size_t pending_admission_requests() const;
 
   // a batch of requests in running state, sorted by priority from high to low.
   // This may include decoding requests and prefill requests in chunked prefill
@@ -610,10 +622,10 @@ class ContinuousScheduler : public Scheduler {
   void create_queues(const Options& options);
 
   // On the scheduler thread: pins each queued receive request to a DP rank,
-  // starts its receive, then hands it to storage prefetch.
+  // starts its receive, then admits it to embedding admission or ready queue.
   void route_embedding_receives();
-  // Storage prefetch, then embedding admission or the ready queue.
-  void prefetch_for_admission(std::shared_ptr<Request> request);
+  // Admits a request into embedding admission or the ready queue.
+  void admit_ready_request(std::shared_ptr<Request> request);
 
   // Chunked prefill waits only for the received embeddings each chunk reads.
   // Derived from supports_chunked_embedding_receive() so the policy's wait
@@ -622,10 +634,9 @@ class ContinuousScheduler : public Scheduler {
   // Fixed by engine initialization. Without it no request can carry received
   // embeddings, so the scheduler skips embedding routing and admission.
   bool receives_embeddings_ = false;
-  // Requests waiting for DP routing or storage prefetch. Incremented by
-  // add_request(); decremented by the prefetch callback, or for a request
-  // retired before routing.
-  std::atomic<size_t> prefetching_requests_{0};
+  // Requests reserved by add_request() waiting for DP routing or ready-queue
+  // handoff.
+  std::atomic<size_t> embedding_routing_requests_{0};
   // Requests owned by embedding admission, including a batch being drained.
   // Changed only where requests enter or leave embedding_admission_.
   std::atomic<size_t> embedding_admission_requests_{0};

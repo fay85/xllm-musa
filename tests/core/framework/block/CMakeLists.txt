@@ -13,6 +13,7 @@ cc_test(
     :batch
     :block
     :config
+    :hierarchy_cache_coordinator
     :request
     :prefix_cache
     GTest::gtest_main

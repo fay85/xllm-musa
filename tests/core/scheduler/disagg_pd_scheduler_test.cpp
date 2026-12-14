@@ -43,7 +43,9 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/common/public_error.h"
 #include "core/common/rate_limiter.h"
+#include "core/framework/block/hierarchy_block_manager_pool.h"
 #include "core/framework/observability/request_observation_collector.h"
+#include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "core/scheduler/perf_model.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "distributed_runtime/engine.h"
@@ -125,7 +127,7 @@ class FakeTokenizer final : public Tokenizer {
   }
 };
 
-class FakeEngine final : public Engine {
+class FakeEngine : public Engine {
  public:
   FakeEngine(int32_t num_blocks,
              int32_t block_size,
@@ -2045,30 +2047,40 @@ TEST(DisaggPDSchedulerTest, OversizedDecodePromptIsPermanent) {
 }
 
 TEST(DisaggPDSchedulerTest, OversizedPromptSkipsStorePrefetch) {
-  class PrefetchProbe final : public BlockManagerPool {
+  class PrefetchCountingEngine final : public FakeEngine {
    public:
-    explicit PrefetchProbe(Options options)
-        : BlockManagerPool(std::move(options)) {}
-    void prefetch_from_storage(std::shared_ptr<Request> request,
-                               PrefetchDoneCallback done) override {
-      ++calls;
-      done(std::move(request));
+    PrefetchCountingEngine() : FakeEngine(/*num_blocks=*/4, /*block_size=*/2) {}
+    void prefetch_from_storage(
+        const uint32_t /*dp_rank*/,
+        std::shared_ptr<const StoragePrefetchRequest> /*request*/,
+        PrefetchResult::StopPredicate /*stop_requested*/,
+        PrefetchResult::DoneCallback on_complete) override {
+      ++prefetch_calls;
+      on_complete(PrefetchSummary{});
     }
-    size_t calls = 0;
+    size_t prefetch_calls = 0;
   };
   BlockManagerPool::Options cache_options;
-  cache_options.num_blocks(4).enable_disagg_pd(true).enable_kvcache_store(true);
-  cache_options.kv_block_size(2).dp_size(2);
+  cache_options.num_blocks(4)
+      .host_num_blocks(8)
+      .kv_block_size(2)
+      .dp_size(2)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .enable_disagg_pd(true)
+      .enable_kvcache_store(true);
   for (const auto role : {InstanceRole::PREFILL, InstanceRole::MIX}) {
-    FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
-    auto pool = std::make_unique<PrefetchProbe>(cache_options);
-    const auto& probe = *pool;
+    PrefetchCountingEngine engine;
+    auto pool = std::make_unique<HierarchyBlockManagerPool>(cache_options);
+    HierarchyBlockManagerPool* raw_pool = pool.get();
     engine.replace_block_manager(std::move(pool));
     auto options = make_options();
     options.instance_role(role)
         .enable_disagg_pd(role == InstanceRole::PREFILL)
         .dp_size(2);
     ContinuousScheduler scheduler(&engine, options);
+    HierarchyCacheCoordinator coordinator(&engine, raw_pool, &scheduler);
+    scheduler.set_hierarchy_cache_coordinator(&coordinator);
     auto request = make_request({1, 2, 3, 4, 5, 6, 7});
     auto result = std::make_shared<std::promise<FailureReason>>();
     auto future = result->get_future();
@@ -2076,8 +2088,8 @@ TEST(DisaggPDSchedulerTest, OversizedPromptSkipsStorePrefetch) {
       result->set_value(output.status.value().reason());
       return true;
     };
-    ASSERT_TRUE(scheduler.add_request(request));
-    EXPECT_EQ(probe.calls, 0u);
+    ASSERT_TRUE(coordinator.submit(request));
+    EXPECT_EQ(engine.prefetch_calls, 0u);
     EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
     ASSERT_EQ(future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
@@ -3775,10 +3787,12 @@ TEST(VlmPDMetadataTest, ProductionFirstGenerationSendsNegativeDelta) {
   EXPECT_EQ(*channel.delta, -9);
   ASSERT_TRUE(channel.prefill_trace.has_value());
   EXPECT_EQ(channel.prefill_trace->request_uid(), "handoff-uid");
-  EXPECT_TRUE(channel.prefill_trace->prefill().producer_id().starts_with("prefill:"));
+  EXPECT_TRUE(
+      channel.prefill_trace->prefill().producer_id().starts_with("prefill:"));
   ASSERT_EQ(channel.prefill_trace->prefill().sequences_size(), 1);
   ASSERT_EQ(channel.prefill_trace->prefill().sequences(0).steps_size(), 1);
-  EXPECT_EQ(channel.prefill_trace->prefill().sequences(0).steps(0).batch_id(), 17u);
+  EXPECT_EQ(channel.prefill_trace->prefill().sequences(0).steps(0).batch_id(),
+            17u);
 }
 
 }  // namespace

@@ -30,6 +30,7 @@ cc_test(
   DEPS
     :config
     :batch
+    :hierarchy_cache_coordinator
     absl::time
     GTest::gtest_main
     $<$<BOOL:${USE_MLU}>:torch_mlu>

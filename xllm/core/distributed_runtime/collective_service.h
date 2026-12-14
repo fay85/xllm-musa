@@ -31,12 +31,15 @@ limitations under the License.
 
 namespace xllm {
 
+std::string detect_host_cache_shm_domain();
+
 class CollectiveService : public proto::Collective {
  public:
   CollectiveService(int dp_group_num,
                     int total_num,
                     int device_idx,
-                    int32_t host_cache_dp_size = 0);
+                    int32_t host_cache_dp_size = 0,
+                    std::string master_host_cache_shm_domain = {});
   virtual ~CollectiveService() = default;
 
   void Sync(::google::protobuf::RpcController* controller,
@@ -50,6 +53,19 @@ class CollectiveService : public proto::Collective {
       std::chrono::steady_clock::time_point deadline);
 
   std::vector<int32_t> host_cache_machines();
+  int32_t host_cache_probe_worker_rank();
+
+  // Validates worker /dev/shm domain placement across single-node and
+  // cross-node DP topologies, assigns machine IDs, and resolves the probe
+  // worker rank matching master_domain (or 0 if unmatched). Returns an empty
+  // string on success or a startup error message on failure.
+  static std::string resolve_host_cache_placement(
+      int32_t total_num,
+      int32_t host_cache_dp_size,
+      const std::unordered_map<int32_t, std::string>& domains_by_rank,
+      const std::string& master_domain,
+      std::vector<int32_t>* machines_out,
+      int32_t* probe_worker_rank_out);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(CollectiveService);
@@ -73,6 +89,8 @@ class CollectiveService : public proto::Collective {
   std::unordered_map<int32_t, std::string> host_cache_domains_by_rank_;
   std::unordered_map<std::string, std::string> host_cache_domains_by_boot_id_;
   std::vector<int32_t> host_cache_machines_;
+  std::string master_host_cache_shm_domain_;
+  int32_t host_cache_probe_worker_rank_ = 0;
   std::string startup_error_;
 };
 

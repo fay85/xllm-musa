@@ -60,6 +60,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/lora/lora_config.h"
 #include "core/platform/platform.h"
+#include "distributed_runtime/collective_service.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
@@ -88,16 +89,6 @@ extern char** environ;
 namespace xllm {
 
 namespace {
-
-std::string detect_host_cache_shm_domain() {
-  std::ifstream boot_id_file("/proc/sys/kernel/random/boot_id");
-  std::string boot_id;
-  CHECK(boot_id_file >> boot_id) << "Cannot read the Linux boot ID";
-  struct stat shm_stat{};
-  CHECK_EQ(stat("/dev/shm", &shm_stat), 0) << "Cannot inspect /dev/shm";
-  return boot_id + ':' + std::to_string(shm_stat.st_dev) + ':' +
-         std::to_string(shm_stat.st_ino);
-}
 
 class HostCacheRankRegistration final {
  public:
@@ -308,6 +299,7 @@ void WorkerServer::create_server(const runtime::Options& options,
         static_cast<int32_t>(own_rank - local_ranks.begin());
     worker_parallel_args.host_cache_local_world_size_ =
         static_cast<int32_t>(local_ranks.size());
+    worker_parallel_args.host_cache_local_ranks_ = local_ranks;
   }
   if (worker_type == WorkerType::DIT) {
     worker_parallel_args.sp_mode(options.sp_mode());

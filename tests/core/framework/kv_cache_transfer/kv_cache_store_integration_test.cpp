@@ -165,13 +165,17 @@ TEST_F(KVCacheStoreIntegrationTest, ReusesCanonicalBlocksWithMatchingSchema) {
   {
     KVCacheStore reader;
     ASSERT_TRUE(reader.init(config_, make_index(restored, kBlockSize)));
-    ASSERT_EQ(reader.batch_get(blocks), 1U);
+    Slice<BlockTransferInfo> read_slice(blocks);
+    ASSERT_EQ(reader.batch_get_with_status(read_slice),
+              std::vector<uint8_t>({1}));
     EXPECT_TRUE(torch::equal(source, restored));
   }
   restored.fill_(-1);
   KVCacheStore incompatible;
   ASSERT_TRUE(incompatible.init(config_, make_index(restored, 2 * kBlockSize)));
-  EXPECT_EQ(incompatible.batch_get(blocks), 0U);
+  Slice<BlockTransferInfo> incompatible_slice(blocks);
+  EXPECT_EQ(incompatible.batch_get_with_status(incompatible_slice),
+            std::vector<uint8_t>({0}));
   EXPECT_TRUE(restored.eq(-1).all().item<bool>());
 }
 
@@ -190,7 +194,9 @@ TEST_F(KVCacheStoreIntegrationTest, CanonicalReplicaReadsPublishedBlock) {
   cache.get_v_cache().zero_();
   KVCacheStore replica;
   ASSERT_TRUE(init_store(replica, cache, config_));
-  ASSERT_EQ(replica.batch_get(infos), 1U);
+  Slice<BlockTransferInfo> replica_slice(infos);
+  ASSERT_EQ(replica.batch_get_with_status(replica_slice),
+            std::vector<uint8_t>({1}));
   EXPECT_TRUE(torch::equal(cache.get_k_cache()[0],
                            torch::full_like(cache.get_k_cache()[0], 23)));
   EXPECT_TRUE(torch::equal(cache.get_v_cache()[0],

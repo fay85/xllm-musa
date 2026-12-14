@@ -72,6 +72,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:xllm_atb_layers>
     $<$<BOOL:${USE_NPU}>:unified_dlog>
     :collective_service
+    :hierarchy_cache_coordinator
     :worker_prefetch_session
 )
 
