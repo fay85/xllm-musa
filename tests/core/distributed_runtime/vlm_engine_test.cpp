@@ -325,9 +325,39 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
+  BlockManagerPool::Options decode_options = check(
+      "pd_decode_role",
+      [](auto& b, auto& r, auto&) {
+        r.enable_disagg_pd(true)
+            .instance_role(InstanceRole::DECODE)
+            .max_host_memory_utilization(0.1)
+            .max_tokens_per_batch(256);
+        b.dp_size(1);
+      },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/true);
+  EXPECT_TRUE(decode_options.instance_is_decode());
   check(
-      "decode_role",
+      "decode_role_without_disagg_pd",
       [](auto&, auto& r, auto&) { r.instance_role(InstanceRole::DECODE); },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "pd_prefill_pull_transfer_mode",
+      [](auto&, auto& r, auto&) {
+        r.enable_disagg_pd(true)
+            .instance_role(InstanceRole::PREFILL)
+            .kv_cache_transfer_mode("PULL");
+      },
+      /*expected_replay=*/false,
+      /*expected_prefix_cache=*/false);
+  check(
+      "pd_decode_pull_transfer_mode",
+      [](auto&, auto& r, auto&) {
+        r.enable_disagg_pd(true)
+            .instance_role(InstanceRole::DECODE)
+            .kv_cache_transfer_mode("PULL");
+      },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/false);
   check(
@@ -385,6 +415,17 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
   ASSERT_NE(hierarchy_pool, nullptr);
   EXPECT_TRUE(hierarchy_pool->options().enable_prefix_cache());
   EXPECT_TRUE(hierarchy_pool->options().enable_swa_prefix_replay());
+
+  const std::vector<CacheBlockCounts> kv_only_host{
+      CacheBlockCounts{{BlockType::KV, 8}}};
+  auto decode_host_pool =
+      make_cache_manager(decode_options, single_topo, kv_only_host);
+  EXPECT_TRUE(decode_host_pool->supports_host_cache_restore());
+  auto* decode_hierarchy_pool =
+      dynamic_cast<HierarchyBlockManagerPool*>(decode_host_pool.get());
+  ASSERT_NE(decode_hierarchy_pool, nullptr);
+  EXPECT_TRUE(decode_hierarchy_pool->options().enable_prefix_cache());
+  EXPECT_FALSE(decode_hierarchy_pool->options().enable_swa_prefix_replay());
 
   auto disabled_pool =
       make_cache_manager(disagg_disabled_options, single_topo, non_empty_host);

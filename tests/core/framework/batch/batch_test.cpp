@@ -45,6 +45,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/encoder_result.h"
+#include "core/framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "framework/block/block.h"
@@ -4813,6 +4814,80 @@ TEST(BatchTest, TypedBlockTablesExportsAllFourTypesSingleAndParallelAndPad) {
     ASSERT_TRUE(par_tables.contains(bt));
     EXPECT_TRUE(torch::equal(par_tables.at(bt), host_tables.at(bt)));
   }
+}
+
+TEST(BatchTest, SwaPrefixReplayPushSkipsDecodeSharedKvAndSentinelSwa) {
+  BlockManager::Options kv_opts, swa_opts;
+  kv_opts.num_blocks(16).kv_block_size(4);
+  swa_opts.num_blocks(16).kv_block_size(2);
+  BlockManagerImpl kv_mgr(kv_opts);
+  BlockManagerImpl swa_mgr(swa_opts);
+  Sequence seq = make_basic_sequence(
+      {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, /*seq_id=*/0);
+  // Prefill hit KV [0..12), rewound to 8 for 4-token SWA replay:
+  // KV holds 4 valid blocks; SWA holds 4 placeholders + 4 valid tail blocks.
+  std::vector<Block> kv_blocks = kv_mgr.allocate(4);
+  const uint64_t kv2 = static_cast<uint64_t>(kv_blocks[2].id());
+  const uint64_t kv3 = static_cast<uint64_t>(kv_blocks[3].id());
+  std::vector<Block> swa_live = swa_mgr.allocate(4);
+  const std::vector<uint64_t> swa_tail = {
+      static_cast<uint64_t>(swa_live[2].id()),
+      static_cast<uint64_t>(swa_live[3].id())};
+  std::vector<Block> swa_blocks(4);
+  swa_blocks.insert(swa_blocks.end(),
+                    std::make_move_iterator(swa_live.begin()),
+                    std::make_move_iterator(swa_live.end()));
+  seq.kv_state().add_blocks(BlockType::KV, std::move(kv_blocks));
+  seq.kv_state().add_blocks(BlockType::SWA, std::move(swa_blocks));
+  seq.kv_state().set_kv_cache_tokens_num(8);
+
+  constexpr uint64_t kSent = std::numeric_limits<uint64_t>::max();
+  TransferKVInfo info;
+  info.request_id = "req-swa-replay-push";
+  KVTransferMapping kv_map = make_mapping(BlockType::KV, {100, 101, 102, 103});
+  kv_map.remote_shared_num = 2;
+  info.mappings = {
+      std::move(kv_map),
+      make_mapping(BlockType::SWA,
+                   {kSent, kSent, kSent, kSent, kSent, kSent, 206, 207})};
+  info.dp_rank = 0;
+  info.remote_instance_info.dp_size = 1;
+  seq.kv_state().set_transfer_kv_info(std::move(info));
+  advance_transfer_cursor_to_shared_prefix(&seq, /*kv_split_size=*/1);
+
+  std::vector<Sequence*> seqs = {&seq};
+  std::vector<uint32_t> budget = {4};
+  auto build = [&](uint64_t batch_id) {
+    return BatchInputBuilder(seqs,
+                             budget,
+                             {},
+                             {},
+                             nullptr,
+                             batch_id,
+                             nullptr,
+                             BatchForwardType::PREFILL)
+        .build_forward_input(/*num_decoding_tokens=*/1, 0);
+  };
+
+  // Chunk 1: pure replay [8, 12) skips shared KV [0..1] and sentinel SWA.
+  ForwardInput c1 = build(1);
+  ASSERT_EQ(c1.transfer_kv_infos.size(), 1u);
+  const auto& c1_kv = find_mapping(c1.transfer_kv_infos[0], BlockType::KV);
+  EXPECT_EQ(c1_kv.local_ids, (std::vector<uint64_t>{kv2}));
+  EXPECT_EQ(c1_kv.remote_ids, (std::vector<uint64_t>{102}));
+  EXPECT_TRUE(
+      find_mapping(c1.transfer_kv_infos[0], BlockType::SWA).local_ids.empty());
+
+  // Chunk 2: final [12, 16) pushes KV[3] and trailing SWA[6..7].
+  seq.kv_state().set_kv_cache_tokens_num(12);
+  ForwardInput c2 = build(2);
+  ASSERT_EQ(c2.transfer_kv_infos.size(), 1u);
+  const auto& c2_kv = find_mapping(c2.transfer_kv_infos[0], BlockType::KV);
+  EXPECT_EQ(c2_kv.local_ids, (std::vector<uint64_t>{kv3}));
+  EXPECT_EQ(c2_kv.remote_ids, (std::vector<uint64_t>{103}));
+  const auto& c2_swa = find_mapping(c2.transfer_kv_infos[0], BlockType::SWA);
+  EXPECT_EQ(c2_swa.local_ids, swa_tail);
+  EXPECT_EQ(c2_swa.remote_ids, (std::vector<uint64_t>{206, 207}));
 }
 
 }  // namespace xllm

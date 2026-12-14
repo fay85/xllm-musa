@@ -96,6 +96,13 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
   if (!hbm.contains(BlockType::KV) || !hbm.contains(BlockType::SWA)) {
     return "requires both main KV and SWA caches";
   }
+  if (runtime_options.enable_disagg_pd() &&
+      runtime_options.kv_cache_transfer_mode() != "PUSH") {
+    // TODO: PULL mode requires trimming excess leading Prefill SWA blocks and
+    // skipping Decode shared KV blocks in
+    // DisaggPDScheduler::decode_recv_first_generation().
+    return "only supports PUSH transfer mode in disaggregated PD";
+  }
   const bool is_decode_instance =
       block_options.instance_is_decode() ||
       runtime_options.instance_role() == InstanceRole::DECODE;
@@ -307,6 +314,17 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
   block_options.enable_swa_prefix_replay(false);
   if (!ModelConfig::get_instance().enable_swa_bounded_replay() ||
       !block_options.enable_prefix_cache()) {
+    return;
+  }
+  const bool is_decode_instance =
+      block_options.instance_is_decode() ||
+      runtime_options.instance_role() == InstanceRole::DECODE;
+  if (runtime_options.enable_disagg_pd() && is_decode_instance &&
+      runtime_options.kv_cache_transfer_mode() == "PUSH") {
+    // PD Decode never runs prefill compaction and keeps its SWA leaf private;
+    // preserve main KV prefix caching and KV-only Host/Store offload under
+    // PUSH transfer (PULL is not yet supported for SWA bounded replay).
+    block_options.instance_is_decode(true);
     return;
   }
   const auto reason = swa_prefix_replay_unsupported_reason(
