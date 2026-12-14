@@ -568,7 +568,9 @@ export XLLM_DSV41_W9_PREFILL_IPC_ATTN=0
 export XLLM_DSV41_W9G_DRAFT_MAX_M=80
 export XLLM_DSV41_W9G_LINEAR_GATE_MAX_ROWS=0
 export XLLM_DSV41_W9G_MUDNN_FP8_ATTN=0
-export XLLM_DSV41_W9G_SELECT_NOSORT=1
+# Atomic collection does not guarantee index order. Keep the same reduction
+# order across repeated greedy requests unless explicitly benchmarking nosort.
+export XLLM_DSV41_W9G_SELECT_NOSORT="${XLLM_DSV41_W9G_SELECT_NOSORT:-0}"
 export XLLM_DSV41_W9I_1WAVE_W4A8=0
 export XLLM_DSV41_W9J_FP8_N64=0
 export XLLM_DSV41_W9Q_BITMAP_DEDUP=1
