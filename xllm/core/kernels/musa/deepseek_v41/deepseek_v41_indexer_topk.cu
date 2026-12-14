@@ -3737,8 +3737,12 @@ torch::Tensor deepseek_v41_indexer_select_native(
                          << " width=" << width << " count=" << count;
     return output;
   }
-  if (w5q_mb_select && num_q >= 1 && num_q <= w6d_mb_max_q &&
-      num_q <= kMaxMbQ && width >= 4096 && count <= kMaxTopK) {
+  // The multiblock selectors only handle BF16-rounded scores. A nonzero
+  // low half can leave a row unwritten, so use full radix selection unless
+  // the scorer guarantees that the low bits are zero.
+  if (w5q_mb_select && bf16_scores_guaranteed && num_q >= 1 &&
+      num_q <= w6d_mb_max_q && num_q <= kMaxMbQ && width >= 4096 &&
+      count <= kMaxTopK) {
     auto& sc = get_w5q_mb_scratch(s_contig.device());
     auto stream = current_musa_stream(s_contig.device());
     uint32_t* ph0 = reinterpret_cast<uint32_t*>(sc.part_hist0.data_ptr<int32_t>());
@@ -3765,7 +3769,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
         const char* e = std::getenv("XLLM_DSV41_W9G_SELECT_NOSORT");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
       }();
-      if (bf16_scores_guaranteed && w8_single_sel_max_q > 0 && num_q >= 1 && num_q <= w8_single_sel_max_q && num_q <= kMaxMbQ) {
+      if (num_q <= w8_single_sel_max_q) {
         if (num_q <= 3) {
           auto* st16 = reinterpret_cast<W5qMbSelectState*>(sc.state_b16.data_ptr<uint8_t>());
           w8_mb_select_single_multiq_kernel<VT, 16><<<dim3(16u, static_cast<uint32_t>(num_q), 1u), kThreads, 0, stream>>>(
