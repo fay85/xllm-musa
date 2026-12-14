@@ -88,6 +88,7 @@ class ServiceConfig final {
          "num_response_handling_threads",
          "health_check_interval_ms",
          "enable_json_object_output",
+         "json_object_reasoning_budget",
          "enable_per_request_metrics",
          "enable_force_include_usage",
          "per_request_spec_decode_metrics",
@@ -131,6 +132,10 @@ class ServiceConfig final {
   PROPERTY(int32_t, health_check_interval_ms) = 3000;
 
   PROPERTY(bool, enable_json_object_output) = true;
+
+  // Upper bound on reasoning tokens before the JSON grammar forces the model
+  // out of the reasoning phase. 0 disables the budget (legacy behaviour).
+  PROPERTY(int32_t, json_object_reasoning_budget) = 0;
 
   // Return request-level timing metrics in the public response body. Keep
   // this disabled by default for wire compatibility with existing clients.

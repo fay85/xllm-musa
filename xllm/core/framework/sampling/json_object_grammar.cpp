@@ -15,6 +15,10 @@ limitations under the License.
 
 #include "core/framework/sampling/json_object_grammar.h"
 
+#include <gflags/gflags.h>
+
+DECLARE_int32(json_object_reasoning_budget);
+
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -120,7 +124,16 @@ void JsonObjectGrammarState::copy_trial_state_from(
   reasoning_phase_ = other.reasoning_phase_;
   reasoning_enabled_ = other.reasoning_enabled_;
   reasoning_marker_index_ = other.reasoning_marker_index_;
+  reasoning_tokens_ = other.reasoning_tokens_;
   // Intentionally leave committed_token_ids_ empty: acceptance never reads it.
+}
+
+bool JsonObjectGrammarState::reasoning_budget_exhausted() const {
+  if (grammar_ == nullptr || !reasoning_phase_) {
+    return false;
+  }
+  const int32_t budget = grammar_->reasoning_budget_;
+  return budget > 0 && reasoning_tokens_ >= static_cast<size_t>(budget);
 }
 
 bool JsonObjectGrammarState::can_accept_token(int32_t token_id) const {
@@ -146,10 +159,17 @@ bool JsonObjectGrammarState::accept_token(int32_t token_id) {
 
   if (reasoning_phase_) {
     if (grammar_->reasoning_end_token_ids_.empty()) {
+      ++reasoning_tokens_;
       committed_token_ids_.push_back(token_id);
       return true;
     }
     const auto& marker = grammar_->reasoning_end_token_ids_;
+    if (reasoning_budget_exhausted() &&
+        token_id != marker[reasoning_marker_index_]) {
+      // Budget spent: the only way forward is finishing the end marker so the
+      // model is forced out of the reasoning phase and into the JSON body.
+      return false;
+    }
     if (token_id == marker[reasoning_marker_index_]) {
       ++reasoning_marker_index_;
       if (reasoning_marker_index_ == marker.size()) {
@@ -161,6 +181,13 @@ bool JsonObjectGrammarState::accept_token(int32_t token_id) {
         root_complete_ = false;
       }
     } else {
+      // A marker-prefix token that turns out to be body text counts toward
+      // the budget; genuine marker tokens never do, so reasoning_tokens()
+      // keeps meaning "reasoning body length" (marker emission is the forced
+      // exit once the budget is spent and must not push the counter further).
+      if (!reasoning_budget_exhausted()) {
+        ++reasoning_tokens_;
+      }
       reasoning_marker_index_ = token_id == marker.front() ? 1 : 0;
     }
     committed_token_ids_.push_back(token_id);
@@ -189,6 +216,7 @@ JsonObjectGrammarSnapshot JsonObjectGrammarState::snapshot() const {
   snapshot.reasoning_enabled = reasoning_enabled_;
   snapshot.token_ids = committed_token_ids_;
   snapshot.invalid = !valid_;
+  snapshot.reasoning_tokens = static_cast<int64_t>(reasoning_tokens_);
   return snapshot;
 }
 
@@ -203,6 +231,12 @@ uint64_t JsonObjectGrammarState::fingerprint() const {
   hash = hash_uint64(hash, reasoning_phase_ ? 1U : 0U);
   hash = hash_uint64(hash, reasoning_enabled_ ? 1U : 0U);
   hash = hash_uint64(hash, static_cast<uint64_t>(reasoning_marker_index_));
+  hash = hash_uint64(hash, reasoning_budget_exhausted() ? 1U : 0U);
+  // The counter participates in future transitions while the reasoning phase
+  // is open (the budget gate reads it), so two states that only differ in the
+  // exact count must not share a fingerprint; after the phase closes the
+  // counter is inert, but hashing it unconditionally is simpler and stable.
+  hash = hash_uint64(hash, static_cast<uint64_t>(reasoning_tokens_));
   hash = hash_uint64(hash, static_cast<uint64_t>(parse_mode_));
   hash = hash_uint64(hash, static_cast<uint64_t>(string_role_));
   hash = hash_uint64(hash, static_cast<uint64_t>(number_state_));
@@ -601,10 +635,12 @@ bool JsonObjectGrammarState::has_complete_number() const {
 JsonObjectGrammar::JsonObjectGrammar(
     std::vector<std::string> token_pieces,
     std::unordered_set<int32_t> stop_token_ids,
-    std::vector<int32_t> reasoning_end_token_ids)
+    std::vector<int32_t> reasoning_end_token_ids,
+    int32_t reasoning_budget)
     : token_pieces_(std::move(token_pieces)),
       stop_token_ids_(std::move(stop_token_ids)),
       reasoning_end_token_ids_(std::move(reasoning_end_token_ids)),
+      reasoning_budget_(reasoning_budget > 0 ? reasoning_budget : 0),
       filter_mask_cache_(std::make_shared<FilterMaskCache>()) {
   reasoning_bitmask_.assign(bitmask_num_words(), 0xFFFFFFFFu);
   for (const int32_t stop_token_id : stop_token_ids_) {
@@ -624,6 +660,50 @@ JsonObjectGrammar::JsonObjectGrammar(
   }
   reasoning_cached_mask_ =
       std::make_shared<const CachedMask>(CachedMask{reasoning_bitmask_});
+  // One single-bit mask per marker position. If any marker id is outside the
+  // vocabulary the budget would deadlock the phase, so it fails open instead.
+  if (reasoning_budget_ > 0 && !reasoning_end_token_ids_.empty()) {
+    // Bound by the mask capacity the budget masks are written into, not by
+    // the tokenizer piece count: the two differ when the model vocab and the
+    // tokenizer vocab disagree, and only the mask bound is safe for the
+    // single-bit writes below.
+    const size_t mask_capacity = bitmask_num_words() * 32U;
+    const bool markers_in_vocab = std::all_of(
+        reasoning_end_token_ids_.begin(),
+        reasoning_end_token_ids_.end(),
+        [mask_capacity](int32_t token_id) {
+          return token_id >= 0 && static_cast<size_t>(token_id) < mask_capacity;
+        });
+    // A marker that is also a stop token would deadlock the budget phase:
+    // the exhausted mask only allows the marker, but accept_token rejects
+    // stop tokens while the reasoning phase is open. Fail open (legacy
+    // behaviour) instead of letting every candidate be rejected.
+    const bool marker_conflicts_with_stop = std::any_of(
+        reasoning_end_token_ids_.begin(),
+        reasoning_end_token_ids_.end(),
+        [this](int32_t token_id) {
+          return stop_token_ids_.find(token_id) != stop_token_ids_.end();
+        });
+    if (!markers_in_vocab) {
+      LOG(WARNING) << "JSON object reasoning budget disabled: reasoning end "
+                      "marker is outside the vocabulary";
+      reasoning_budget_ = 0;
+    } else if (marker_conflicts_with_stop) {
+      LOG(WARNING) << "JSON object reasoning budget disabled: reasoning end "
+                      "marker is also a stop token, which the accept layer "
+                      "rejects during the reasoning phase";
+      reasoning_budget_ = 0;
+    } else {
+      budget_masks_.reserve(reasoning_end_token_ids_.size());
+      for (const int32_t marker_token_id : reasoning_end_token_ids_) {
+        std::vector<uint32_t> mask(bitmask_num_words(), 0U);
+        mask[static_cast<size_t>(marker_token_id) / 32U] |=
+            1U << (static_cast<uint32_t>(marker_token_id) & 31U);
+        budget_masks_.push_back(
+            std::make_shared<const CachedMask>(CachedMask{std::move(mask)}));
+      }
+    }
+  }
 }
 
 std::shared_ptr<const JsonObjectGrammar>
@@ -633,7 +713,8 @@ JsonObjectGrammar::create_from_tokenizer(
     const std::unordered_set<int32_t>& stop_token_ids,
     int64_t model_vocab_size,
     const std::vector<int32_t>& reasoning_end_token_ids,
-    std::string* error) {
+    std::string* error,
+    int32_t reasoning_budget) {
   const size_t tokenizer_vocab_size = tokenizer.vocab_size();
   if (tokenizer_vocab_size == 0) {
     if (error != nullptr) {
@@ -682,8 +763,10 @@ JsonObjectGrammar::create_from_tokenizer(
   if (eos_token_id >= 0) {
     terminal_token_ids.insert(eos_token_id);
   }
-  return std::make_shared<const JsonObjectGrammar>(
-      std::move(token_pieces), terminal_token_ids, reasoning_end_token_ids);
+  return std::make_shared<const JsonObjectGrammar>(std::move(token_pieces),
+                                                   terminal_token_ids,
+                                                   reasoning_end_token_ids,
+                                                   reasoning_budget);
 }
 
 std::shared_ptr<const JsonObjectGrammar>
@@ -693,7 +776,8 @@ JsonObjectGrammar::create_from_tokenizer(
     const std::unordered_set<int32_t>& stop_token_ids,
     int64_t model_vocab_size,
     bool reasoning_enabled,
-    std::string* error) {
+    std::string* error,
+    int32_t reasoning_budget) {
   std::vector<int32_t> reasoning_end_token_ids;
   if (reasoning_enabled) {
     if (!tokenizer.encode("</think>",
@@ -706,12 +790,17 @@ JsonObjectGrammar::create_from_tokenizer(
       return nullptr;
     }
   }
-  return create_from_tokenizer(tokenizer,
-                               eos_token_id,
-                               stop_token_ids,
-                               model_vocab_size,
-                               reasoning_end_token_ids,
-                               error);
+  return create_from_tokenizer(
+      tokenizer,
+      eos_token_id,
+      stop_token_ids,
+      model_vocab_size,
+      reasoning_end_token_ids,
+      error,
+      reasoning_enabled
+          ? (reasoning_budget >= 0 ? reasoning_budget
+                                   : FLAGS_json_object_reasoning_budget)
+          : 0);
 }
 
 JsonObjectGrammarState JsonObjectGrammar::initial_state(
@@ -731,6 +820,11 @@ JsonObjectGrammarState JsonObjectGrammar::restore_from_snapshot(
       break;
     }
   }
+  // Replay may under-count the budget (marker tokens never increment), so the
+  // migrated counter is authoritative once the tokens are back.
+  if (snapshot.reasoning_enabled && snapshot.reasoning_tokens > 0) {
+    state.reasoning_tokens_ = static_cast<size_t>(snapshot.reasoning_tokens);
+  }
   // A frozen snapshot stays frozen even when its committed history would
   // replay back to a valid state (a positional RESPECT rejection leaves the
   // history itself clean).
@@ -740,6 +834,14 @@ JsonObjectGrammarState JsonObjectGrammar::restore_from_snapshot(
   return state;
 }
 
+std::shared_ptr<const JsonObjectGrammar::CachedMask>
+JsonObjectGrammar::budget_cached_mask_for(size_t marker_index) const {
+  CHECK(!budget_masks_.empty())
+      << "JSON reasoning budget mask requested without a budget";
+  const size_t clamped = std::min(marker_index, budget_masks_.size() - 1);
+  return budget_masks_[clamped];
+}
+
 std::vector<uint32_t> JsonObjectGrammar::compute_allowed_bitmask(
     const JsonObjectGrammarState& state) const {
   std::vector<uint32_t> bitmask(bitmask_num_words(), 0U);
@@ -747,6 +849,9 @@ std::vector<uint32_t> JsonObjectGrammar::compute_allowed_bitmask(
     return bitmask;
   }
   if (state.in_reasoning()) {
+    if (state.reasoning_budget_exhausted() && !budget_masks_.empty()) {
+      return budget_cached_mask_for(state.reasoning_marker_index_)->bitmask;
+    }
     return reasoning_bitmask_;
   }
   for (size_t token_id = 0; token_id < token_pieces_.size(); ++token_id) {
@@ -782,6 +887,9 @@ JsonObjectGrammar::cached_mask_for_state(
       << "JSON grammar state belongs to a different grammar";
   CHECK(state.is_valid()) << "JSON object grammar state is invalid";
   if (state.in_reasoning()) {
+    if (state.reasoning_budget_exhausted() && !budget_masks_.empty()) {
+      return budget_cached_mask_for(state.reasoning_marker_index_);
+    }
     return reasoning_cached_mask_;
   }
 

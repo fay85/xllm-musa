@@ -61,6 +61,10 @@ struct JsonObjectGrammarSnapshot final {
   // Frozen (halted) states round-trip their invalid flag so a RESPECT
   // freeze survives snapshot/restore instead of replaying back to valid.
   bool invalid = false;
+  // Reasoning tokens spent in this phase (the budget counter). Not derivable
+  // from token_ids alone: marker tokens do not count, so a PD-migrated state
+  // must carry the exact counter or restore would reset the budget.
+  int64_t reasoning_tokens = 0;
   // Grammar identity for per-request grammars (xgrammar); null means the
   // builtin fixed grammar, which receivers construct at init. Immutable and
   // shared with the machine's retained spec so per-step snapshot copies stay
@@ -86,6 +90,14 @@ class JsonObjectGrammarState final {
   void invalidate() { valid_ = false; }
   bool in_reasoning() const { return reasoning_phase_; }
   bool reasoning_enabled() const { return reasoning_enabled_; }
+  // Reasoning tokens committed so far in this phase (the budget counter).
+  size_t reasoning_tokens() const { return reasoning_tokens_; }
+  // Progress into the reasoning end marker (test visibility only).
+  size_t reasoning_marker_progress() const { return reasoning_marker_index_; }
+  // True when the grammar carries a finite budget and it is used up: from here
+  // on only the reasoning end marker may be produced, which forces the model
+  // into the JSON body instead of letting it ramble forever.
+  bool reasoning_budget_exhausted() const;
   bool initialized() const { return grammar_ != nullptr; }
   const JsonObjectGrammar* grammar() const { return grammar_; }
   JsonObjectGrammarSnapshot snapshot() const;
@@ -166,6 +178,7 @@ class JsonObjectGrammarState final {
   bool reasoning_phase_ = false;
   bool reasoning_enabled_ = false;
   size_t reasoning_marker_index_ = 0;
+  size_t reasoning_tokens_ = 0;
   std::vector<int32_t> committed_token_ids_;
 };
 
@@ -177,7 +190,8 @@ class JsonObjectGrammar final {
 
   JsonObjectGrammar(std::vector<std::string> token_pieces,
                     std::unordered_set<int32_t> stop_token_ids = {},
-                    std::vector<int32_t> reasoning_end_token_ids = {});
+                    std::vector<int32_t> reasoning_end_token_ids = {},
+                    int32_t reasoning_budget = 0);
 
   static std::shared_ptr<const JsonObjectGrammar> create_from_tokenizer(
       const Tokenizer& tokenizer,
@@ -185,7 +199,8 @@ class JsonObjectGrammar final {
       const std::unordered_set<int32_t>& stop_token_ids,
       int64_t model_vocab_size,
       const std::vector<int32_t>& reasoning_end_token_ids,
-      std::string* error);
+      std::string* error,
+      int32_t reasoning_budget = 0);
 
   static std::shared_ptr<const JsonObjectGrammar> create_from_tokenizer(
       const Tokenizer& tokenizer,
@@ -193,7 +208,8 @@ class JsonObjectGrammar final {
       const std::unordered_set<int32_t>& stop_token_ids,
       int64_t model_vocab_size,
       bool reasoning_enabled,
-      std::string* error);
+      std::string* error,
+      int32_t reasoning_budget = -1);
 
   JsonObjectGrammarState initial_state(bool reasoning_phase = false) const;
 
@@ -251,6 +267,11 @@ class JsonObjectGrammar final {
       const JsonObjectGrammarState& state) const;
   std::shared_ptr<const CachedMask> cached_mask_for_state(
       const JsonObjectGrammarState& state) const;
+  // The budget mask for a marker position: exactly one bit, the marker token
+  // the model still has to emit. Kept in its own family so the unrestricted
+  // reasoning mask and its cache entry stay untouched.
+  std::shared_ptr<const CachedMask> budget_cached_mask_for(
+      size_t marker_index) const;
   static torch::Tensor float_mask_from_bitmask(
       const std::vector<uint32_t>& bitmask,
       size_t vocab_size);
@@ -260,6 +281,10 @@ class JsonObjectGrammar final {
   std::vector<int32_t> reasoning_end_token_ids_;
   std::vector<uint32_t> reasoning_bitmask_;
   std::shared_ptr<const CachedMask> reasoning_cached_mask_;
+  // 0 disables the budget (legacy behaviour, bit-for-bit).
+  int32_t reasoning_budget_ = 0;
+  // Indexed by reasoning_marker_index_; never shared with the cache above.
+  std::vector<std::shared_ptr<const CachedMask>> budget_masks_;
 
   std::shared_ptr<FilterMaskCache> filter_mask_cache_;
 };

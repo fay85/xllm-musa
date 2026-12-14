@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -90,31 +91,6 @@ class StructuredOutputCompiler final {
                                  bool reasoning_enabled,
                                  const OutputCallback& callback);
 
- private:
-  // Rejects a structured-output request when the configured speculative
-  // algorithm does not drive the per-position constraint channel. This is
-  // backend-independent: the builtin json_object machine applies the same
-  // target-vocabulary mask as the xgrammar path, so the builtin route must be
-  // rejected too.
-  bool validate_speculative_support(const RequestParams& sp,
-                                    std::string& error) const;
-
-  // Compiles the per-request grammar; on success `spec` carries the exact
-  // source the grammar was built from, so snapshot receivers rebuild an
-  // equivalent grammar (G9).
-  StructuredOutputRoute route_for(const RequestParams& sp) const;
-
-  std::shared_ptr<const CompiledXGrammar> compile_response_format(
-      const RequestParams& sp,
-      StructuredOutputRoute route,
-      bool reasoning_enabled,
-      GrammarSpec& spec,
-      std::string& error);
-
-  std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
-      bool reasoning_enabled,
-      std::string& error);
-
   // Verdict for one request's `stop` entries on the builtin route. Only a body
   // conflict is about the entry's meaning; an unencodable entry and a body
   // conflict need different user-facing advice, so they stay distinct.
@@ -141,6 +117,31 @@ class StructuredOutputCompiler final {
   // response_format parameter.
   StopEntryClassification classify_stop_entries(
       const std::vector<std::string>& stop) const;
+
+ private:
+  // Rejects a structured-output request when the configured speculative
+  // algorithm does not drive the per-position constraint channel. This is
+  // backend-independent: the builtin json_object machine applies the same
+  // target-vocabulary mask as the xgrammar path, so the builtin route must be
+  // rejected too.
+  bool validate_speculative_support(const RequestParams& sp,
+                                    std::string& error) const;
+
+  // Compiles the per-request grammar; on success `spec` carries the exact
+  // source the grammar was built from, so snapshot receivers rebuild an
+  // equivalent grammar (G9).
+  StructuredOutputRoute route_for(const RequestParams& sp) const;
+
+  std::shared_ptr<const CompiledXGrammar> compile_response_format(
+      const RequestParams& sp,
+      StructuredOutputRoute route,
+      bool reasoning_enabled,
+      GrammarSpec& spec,
+      std::string& error);
+
+  std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
+      bool reasoning_enabled,
+      std::string& error);
 
   const Tokenizer& tokenizer_;
   const ModelArgs& model_args_;

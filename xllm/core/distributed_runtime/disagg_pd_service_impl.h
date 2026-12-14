@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "disagg_pd.pb.h"
 #include "framework/constraint/xgrammar_support.h"
@@ -68,14 +70,19 @@ class DisaggPDServiceImpl {
 
   std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
       bool reasoning_enabled,
-      std::string* error);
+      std::optional<int32_t> budget = std::nullopt,
+      std::string* error = nullptr);
 
   DisaggPDScheduler* scheduler_;  // not owned
   Engine* engine_;                // not owned
   XServiceClient* xservice_client_ = nullptr;
   std::mutex json_object_grammar_mutex_;
   std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;
-  std::shared_ptr<const JsonObjectGrammar> json_reasoning_grammar_;
+  // The reasoning budget is part of the grammar's identity: keep one entry per
+  // effective budget so a migrated request cannot silently reuse a grammar
+  // built for a different prefill policy.
+  std::unordered_map<int32_t, std::shared_ptr<const JsonObjectGrammar>>
+      json_reasoning_grammars_;
 #if defined(USE_XGRAMMAR)
   // Decode-side pool of xgrammar machines for migrated requests: rebuilds
   // the exact per-request grammar from the shipped spec (G9).

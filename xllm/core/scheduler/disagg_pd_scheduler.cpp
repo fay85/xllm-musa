@@ -331,6 +331,7 @@ bool fill_decode_allocation_request(Request& request,
   // factory-level effective gate held, so decode rebuilds the same
   // contract. Older senders leave it absent (legacy).
   req->set_split_reasoning_body(state.split_reasoning_body);
+  req->set_json_object_reasoning_budget(state.json_object_reasoning_budget);
   // Forward the grammar identity so Decode rebuilds the same constraint.
   const GrammarSpec& spec = state.xgrammar_spec;
   req->set_grammar_type(static_cast<int32_t>(spec.type));

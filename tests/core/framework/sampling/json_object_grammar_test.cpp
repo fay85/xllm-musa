@@ -244,6 +244,150 @@ TEST(JsonObjectGrammarTest, ReasoningDisabledRejectsEndMarkerAtJsonStart) {
   EXPECT_TRUE(state.can_accept_token(/*open_object=*/0));
 }
 
+TEST(JsonObjectGrammarTest, ReasoningBudgetForcesMarkerOnly) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1},
+                            {3, 4},
+                            /*reasoning_budget=*/3);
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_FALSE(state.reasoning_budget_exhausted());
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.reasoning_budget_exhausted());
+  EXPECT_EQ(state.reasoning_tokens(), 3U);
+  // With the budget spent only the end marker may be produced.
+  EXPECT_FALSE(state.can_accept_token(2));
+  EXPECT_EQ(grammar.allowed_token_ids(state), std::vector<int32_t>({3}));
+  ASSERT_TRUE(state.accept_token(3));
+  EXPECT_TRUE(state.in_reasoning());
+  // Marker progress never counts as reasoning body (round-2 accounting).
+  EXPECT_EQ(state.reasoning_tokens(), 3U);
+  EXPECT_EQ(grammar.allowed_token_ids(state), std::vector<int32_t>({4}));
+  ASSERT_TRUE(state.accept_token(4));
+  EXPECT_FALSE(state.in_reasoning());
+  EXPECT_EQ(state.reasoning_tokens(), 3U);
+  EXPECT_TRUE(state.can_accept_token(/*open_object=*/0));
+}
+
+// Marker tokens are never reasoning body - both before and after exhaustion
+// (round-2 accounting): a partial marker prefix that turns out to be body
+// text counts, genuine marker tokens do not, and the counter freezes at the
+// budget through the forced marker exit.
+TEST(JsonObjectGrammarTest, ReasoningBudgetCounterFreezesAtBudget) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1},
+                            {3, 4},
+                            /*reasoning_budget=*/1);
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.reasoning_budget_exhausted());
+  // The marker sequence is the forced exit; it must not bump the counter.
+  ASSERT_TRUE(state.accept_token(3));
+  ASSERT_TRUE(state.accept_token(4));
+  EXPECT_FALSE(state.in_reasoning());
+  EXPECT_EQ(state.reasoning_tokens(), 1U);
+}
+
+// A marker-prefix token that turns out to be body text counts toward the
+// budget: emitting marker[0] then a non-marker token resets the progress and
+// still charges exactly that one body token.
+TEST(JsonObjectGrammarTest, MarkerPrefixDivergenceCountsAsBody) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1},
+                            {3, 4},
+                            /*reasoning_budget=*/2);
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+
+  // marker[0]=3 emitted (progress, not counted), then body token 2 (counted
+  // 1, marker progress resets to 0).
+  EXPECT_TRUE(state.accept_token(3));
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_EQ(state.reasoning_tokens(), 1U);
+  EXPECT_EQ(state.reasoning_marker_progress(), 0U);
+}
+
+// A marker that is also a stop token would deadlock the budget phase: the
+// exhausted mask only allows the marker, but the accept layer rejects stop
+// tokens while the reasoning phase is open, so every candidate would be
+// rejected at exhaustion. The constructor must fail open (disable the
+// budget): reasoning then keeps its legacy behaviour - non-marker tokens
+// stay acceptable forever and the state never enters the exhausted branch.
+TEST(JsonObjectGrammarTest, ReasoningBudgetDisabledWhenMarkerIsStopToken) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1, 3},
+                            /*reasoning_end_token_ids=*/{3},
+                            /*reasoning_budget=*/2);
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+
+  // Budget disabled: tokens keep being accepted past the configured budget
+  // and the state never reports exhaustion (no mask-vs-accept live-lock).
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.accept_token(2));
+  EXPECT_FALSE(state.reasoning_budget_exhausted());
+  EXPECT_TRUE(state.can_accept_token(2));
+}
+
+TEST(JsonObjectGrammarTest, ReasoningBudgetZeroKeepsReasoningOpen) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1},
+                            {3, 4});
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(state.accept_token(2));
+  }
+  EXPECT_FALSE(state.reasoning_budget_exhausted());
+  EXPECT_TRUE(state.can_accept_token(2));
+  EXPECT_TRUE(state.can_accept_token(3));
+}
+
+TEST(JsonObjectGrammarTest, ReasoningBudgetMaskIsSingleBitAndDistinct) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1},
+                            {3, 4},
+                            /*reasoning_budget=*/1);
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+  const std::vector<uint32_t> open_mask = grammar.allowed_token_bitmask(state);
+  ASSERT_TRUE(state.accept_token(2));
+  ASSERT_TRUE(state.reasoning_budget_exhausted());
+  const std::vector<uint32_t> spent_mask = grammar.allowed_token_bitmask(state);
+  EXPECT_NE(spent_mask, open_mask);
+  size_t set_bits = 0;
+  for (const uint32_t word : spent_mask) {
+    for (uint32_t value = word; value != 0U; value >>= 1U) {
+      set_bits += value & 1U;
+    }
+  }
+  EXPECT_EQ(set_bits, 1U);
+}
+
+TEST(JsonObjectGrammarTest, ReasoningBudgetCrossesTrialCopy) {
+  JsonObjectGrammar grammar({"{", "}", "reasoning", "<think>", "</think>"},
+                            /*stop_token_ids=*/{1},
+                            {3, 4},
+                            /*reasoning_budget=*/2);
+  JsonObjectGrammarState state =
+      grammar.initial_state(/*reasoning_phase=*/true);
+  ASSERT_TRUE(state.accept_token(2));
+  EXPECT_TRUE(state.can_accept_token(2));
+  ASSERT_TRUE(state.accept_token(2));
+  // can_accept_token() decides on a trial copy; a copy that dropped the
+  // counter would still treat token 2 as acceptable here.
+  EXPECT_TRUE(state.reasoning_budget_exhausted());
+  EXPECT_FALSE(state.can_accept_token(2));
+  EXPECT_TRUE(state.can_accept_token(3));
+}
+
 TEST(JsonObjectGrammarTest, RejectsNonEmptyStopTokensBeforeRootCompletion) {
   JsonObjectGrammar grammar({"{",
                              "\"",

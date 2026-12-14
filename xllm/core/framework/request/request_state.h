@@ -273,6 +273,10 @@ class RequestState final {
     return xgrammar_constraint != nullptr || split_reasoning_body ||
            (json_object_grammar != nullptr && !json_reasoning_enabled);
   }
+
+  // Reasoning-token budget the builtin json grammar was built with; shipped
+  // with the migrated request so decode rebuilds the identical constraint.
+  int32_t json_object_reasoning_budget = 0;
 };
 
 // A response may publish the SPLIT_REASONING_BODY contract only when the

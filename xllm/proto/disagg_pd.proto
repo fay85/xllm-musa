@@ -92,6 +92,9 @@ message DisaggRequest {
   bool include_stop_str_in_output = 39;
   bool json_object = 40;
   bool json_reasoning_enabled = 41;
+  // Reasoning-token budget fixed at prefill's grammar creation; decode must
+  // rebuild the grammar with the same value or restore_from_snapshot breaks.
+  optional int32 json_object_reasoning_budget = 56;
   // Identifies this reservation even when callers reuse a request ID.
   string reservation_id = 42;
 

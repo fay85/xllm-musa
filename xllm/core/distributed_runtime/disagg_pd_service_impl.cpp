@@ -80,10 +80,17 @@ DisaggPDServiceImpl::DisaggPDServiceImpl(DisaggPDScheduler* scheduler,
 
 std::shared_ptr<const JsonObjectGrammar>
 DisaggPDServiceImpl::get_json_object_grammar(bool reasoning_enabled,
+                                             std::optional<int32_t> budget,
                                              std::string* error) {
   std::lock_guard<std::mutex> lock(json_object_grammar_mutex_);
+  const int32_t effective_budget =
+      reasoning_enabled
+          ? budget.value_or(
+                ServiceConfig::get_instance().json_object_reasoning_budget())
+          : 0;
   std::shared_ptr<const JsonObjectGrammar>& grammar =
-      reasoning_enabled ? json_reasoning_grammar_ : json_object_grammar_;
+      reasoning_enabled ? json_reasoning_grammars_[effective_budget]
+                        : json_object_grammar_;
   if (grammar == nullptr) {
     grammar = JsonObjectGrammar::create_from_tokenizer(
         *engine_->tokenizer(),
@@ -91,7 +98,11 @@ DisaggPDServiceImpl::get_json_object_grammar(bool reasoning_enabled,
         engine_->model_args().stop_token_ids(),
         engine_->model_args().vocab_size(),
         reasoning_enabled,
-        error);
+        error,
+        // Decode rebuilds the exact constraint prefill admitted: the migrated
+        // budget wins; a legacy prefill (field unset) falls back to this
+        // instance's flag, matching the pre-447 behaviour.
+        effective_budget);
   }
   return grammar;
 }
@@ -243,8 +254,12 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
       return nullptr;
     } else {
       std::string grammar_error;
-      req_state.json_object_grammar =
-          get_json_object_grammar(req.json_reasoning_enabled(), &grammar_error);
+      req_state.json_object_grammar = get_json_object_grammar(
+          req.json_reasoning_enabled(),
+          req.has_json_object_reasoning_budget()
+              ? std::optional<int32_t>(req.json_object_reasoning_budget())
+              : std::nullopt,
+          &grammar_error);
       if (req_state.json_object_grammar == nullptr) {
         LOG(ERROR) << "Failed to initialize json_object constraint: "
                    << grammar_error << ", request_id=" << req.req_id();

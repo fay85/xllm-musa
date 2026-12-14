@@ -393,3 +393,15 @@ if(TARGET vlm_request_factory_test)
     endif()
   endforeach()
 endif()
+
+cc_test(
+  NAME
+    structured_output_compiler_test
+  CPU_ONLY
+  SRCS
+    structured_output_compiler_test.cpp
+  DEPS
+    :config
+    :request
+    GTest::gtest_main
+)

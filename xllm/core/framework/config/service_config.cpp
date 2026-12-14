@@ -70,6 +70,12 @@ DEFINE_bool(enable_json_object_output,
             "disabled, builtin and auto accept json_object requests without "
             "constraints; xgrammar rejects them.");
 
+DEFINE_int32(
+    json_object_reasoning_budget,
+    0,
+    "Upper bound on reasoning tokens before the JSON constraint forces "
+    "the reasoning end marker. 0 disables the budget.");
+
 DEFINE_bool(enable_per_request_metrics,
             false,
             "Return request-level timing metrics in public response bodies. "
@@ -165,6 +171,7 @@ void ServiceConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(num_response_handling_threads);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(health_check_interval_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_json_object_output);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(json_object_reasoning_budget);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_per_request_metrics);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_force_include_usage);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(per_request_spec_decode_metrics);
@@ -193,6 +200,7 @@ void ServiceConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(num_response_handling_threads);
   XLLM_CONFIG_ASSIGN_FROM_JSON(health_check_interval_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_json_object_output);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(json_object_reasoning_budget);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_per_request_metrics);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_force_include_usage);
   XLLM_CONFIG_ASSIGN_FROM_JSON(per_request_spec_decode_metrics);
@@ -231,6 +239,8 @@ void ServiceConfig::append_config_json(
       config_json, default_config, health_check_interval_ms);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_json_object_output);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, json_object_reasoning_budget);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_per_request_metrics);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

@@ -502,6 +502,9 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     // Decode-side split reconstruction reads the request-level thinking phase
     // from the json_reasoning_enabled wire field.
     req_state.json_reasoning_enabled = reasoning_enabled;
+    // This route is xgrammar-constrained, not builtin: any budget a previous
+    // builtin compile left on a reused state must not ride the migration.
+    req_state.json_object_reasoning_budget = 0;
     // Same marker source the composed thinking grammar was built with.
     const std::string* marker =
         DetectorRegistry::get_instance().think_end_token(

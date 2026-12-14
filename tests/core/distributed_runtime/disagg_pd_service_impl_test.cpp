@@ -54,10 +54,18 @@ class FakeTokenizer final : public Tokenizer {
   // deterministically ("requires a non-empty tokenizer vocabulary").
   explicit FakeTokenizer(size_t vocab_size = 14) : vocab_size_(vocab_size) {}
 
-  bool encode(const std::string_view& /*text*/,
-              std::vector<int32_t>* /*ids*/,
+  bool encode(const std::string_view& text,
+              std::vector<int32_t>* ids,
               bool /*add_special_tokens*/) const override {
-    NOT_IMPLEMENTED();
+    if (vocab_size_ == 0) {
+      return false;
+    }
+    ids->clear();
+    for (const char c : text) {
+      ids->push_back(static_cast<int32_t>(static_cast<unsigned char>(c)) %
+                     static_cast<int32_t>(vocab_size_));
+    }
+    return true;
   }
 
   std::string decode(const Slice<int32_t>& ids,
@@ -232,6 +240,7 @@ class TestDisaggPDServiceImpl final : public DisaggPDServiceImpl {
  public:
   using DisaggPDServiceImpl::DisaggPDServiceImpl;
   using DisaggPDServiceImpl::generate_request;
+  using DisaggPDServiceImpl::get_json_object_grammar;
 };
 
 class GenerationReceiver final : public xllm_service::proto::XllmRpcService {
@@ -406,6 +415,34 @@ TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
   release.set_reservation_id("temporarily-blocked");
   impl.release_reservation(&release, &released);
   EXPECT_EQ(released.result(), proto::ReleaseReservationResponse::RELEASED);
+}
+
+TEST_F(DisaggPDServiceImplTest, ReasoningGrammarCacheIsKeyedByBudget) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  DisaggPDScheduler::Options scheduler_options;
+  scheduler_options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, scheduler_options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  std::string error;
+  const auto budget8 = impl.get_json_object_grammar(
+      /*reasoning_enabled=*/true, /*budget=*/8, &error);
+  ASSERT_NE(budget8, nullptr) << error;
+  const auto budget16 = impl.get_json_object_grammar(
+      /*reasoning_enabled=*/true, /*budget=*/16, &error);
+  ASSERT_NE(budget16, nullptr) << error;
+  const auto budget8_again = impl.get_json_object_grammar(
+      /*reasoning_enabled=*/true, /*budget=*/8, &error);
+  ASSERT_NE(budget8_again, nullptr) << error;
+
+  EXPECT_NE(budget8.get(), budget16.get());
+  EXPECT_EQ(budget8.get(), budget8_again.get());
 }
 
 TEST_F(DisaggPDServiceImplTest, AutoReceivesBuiltinAndXGrammarConstraints) {

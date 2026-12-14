@@ -182,6 +182,10 @@ bool StructuredOutputCompiler::apply_json_object_grammar(
   req_state.constraint_machine =
       wrap_builtin_machine(req_state.json_object_grammar);
   req_state.json_reasoning_enabled = reasoning_enabled;
+  req_state.json_object_reasoning_budget =
+      reasoning_enabled
+          ? ServiceConfig::get_instance().json_object_reasoning_budget()
+          : 0;
   return true;
 }
 
@@ -257,18 +261,56 @@ StructuredOutputCompiler::classify_stop_entries(
   if (eos_token_id >= 0) {
     terminators.insert(eos_token_id);
   }
+  // An id outside the vocabulary can never be sampled (the builtin grammar
+  // sizes its bitmasks by tokenizer.vocab_size(), falling back to the model
+  // vocab only when the tokenizer does not report one), so it cannot
+  // terminate a generated stream; keeping it in the set would only loosen the
+  // id-axis acceptance rule. Drop it instead. The tokenizer size is the last
+  // fallback so an unknown model vocab never turns the guard into a no-op.
+  int64_t vocab_size = model_args_.vocab_size();
+  if (vocab_size <= 0) {
+    vocab_size = static_cast<int64_t>(tokenizer_.vocab_size());
+  }
+  if (vocab_size > 0) {
+    for (auto it = terminators.begin(); it != terminators.end();) {
+      if (*it < 0 || static_cast<int64_t>(*it) >= vocab_size) {
+        LOG(WARNING) << "structured output stop classification: dropping "
+                        "out-of-vocabulary terminator id "
+                     << *it;
+        it = terminators.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  } else {
+    // No usable bound at all: prune ids that can never appear in any
+    // vocabulary — negatives — and keep the rest (legacy behaviour).
+    for (auto it = terminators.begin(); it != terminators.end();) {
+      if (*it < 0) {
+        LOG(WARNING) << "structured output stop classification: dropping "
+                        "negative terminator id "
+                     << *it;
+        it = terminators.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   for (const auto& entry : stop) {
     if (entry.empty()) {
       // "" encodes to no tokens and is dropped by the stopping checker.
       continue;
     }
-    // Same encode call build_stopping_checker makes, so classification sees
-    // the token ids the checker would match.
+    // Same encode call build_stopping_checker makes (same tokenizer, default
+    // add_special_tokens), so classification sees the token ids the checker
+    // would match.
     std::vector<int32_t> ids;
     if (!tokenizer_.encode(entry, &ids)) {
-      // The stopping checker rejects an unencodable entry later, without the
-      // response_format parameter. Report it here so the user learns which
-      // entry is at fault.
+      // The stopping checker rejects any entry it cannot encode (same encode
+      // call, llm/vlm_request_factory "Failed to encode stop sequence"), so
+      // the request fails either way; reporting it here keeps the entry name
+      // and the fix advice in the error message instead of the checker's
+      // generic text.
       return {StopEntryVerdict::UNENCODABLE, entry};
     }
     if (ids.empty()) {
@@ -277,6 +319,12 @@ StructuredOutputCompiler::classify_stop_entries(
       // resulting empty sequence.
       continue;
     }
+    // Id axis: an entry is only benign when every token it encodes to is a
+    // terminator, because the builtin machine masks exactly the terminator
+    // set while the body is incomplete. Text equality alone is NOT enough:
+    // a tokenizer may split the terminator's text into ordinary tokens,
+    // which the stopping checker suffix-matches anywhere - including inside
+    // a JSON string value - and would truncate a legal body.
     const bool pure_terminator =
         std::all_of(ids.begin(), ids.end(), [&terminators](int32_t id) {
           return terminators.count(id) > 0;
