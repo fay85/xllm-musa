@@ -69,19 +69,12 @@ def _shared_expert_stream(device: torch.device) -> torch.Stream:
     return _moe_side_stream(device, _SHARED_EXPERT_STREAMS)
 
 
-def _expert_bucket_order(peer_counts: list[list[int]]) -> tuple[list[int], list[int]]:
-    """Transpose contiguous (peer, expert) blocks and return both row orders."""
-    buckets: list[list[int]] = [[] for _ in peer_counts[0]]
-    offset = 0
-    for counts in peer_counts:
-        for bucket, count in zip(buckets, counts):
-            bucket.extend(range(offset, offset + count))
-            offset += count
-    order = [index for bucket in buckets for index in bucket]
-    inverse = [0] * len(order)
-    for position, index in enumerate(order):
-        inverse[index] = position
-    return order, inverse
+def _transpose_expert_buckets(counts: torch.Tensor, rows: int) -> torch.Tensor:
+    """Gather contiguous buckets in transposed order, retaining order within each bucket."""
+    old_ends = counts.flatten().cumsum(0).view_as(counts)
+    transposed = counts.T.contiguous().flatten()
+    shift = old_ends.T.contiguous().flatten() - transposed.cumsum(0)
+    return torch.arange(rows, device=counts.device) + torch.repeat_interleave(shift, transposed, output_size=rows)
 
 
 # (cos, sin), each [1, S, head_dim // 2].
@@ -797,7 +790,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         first = local_rows * self.ep_rank
         shared = None
         if routing_meta is not None and routing_meta.fused is not None:
-            local_ids, route_weights, slots, send_counts, capacity = _fused_ec_routing(
+            local_ids, route_weights, slots, send_hist, capacity = _fused_ec_routing(
                 gate_prob.contiguous(),
                 routing_meta,
                 local_rows,
@@ -822,11 +815,12 @@ class JoyOV2MoEFeedForward(nn.Module):
             local_ids = ids.index_select(0, positions) - first
             # nonzero preserves expert-major order, so destinations are contiguous.
             rows_per_peer = self.num_local_experts * capacity
-            dest = positions // rows_per_peer
             slots = positions.remainder(rows_per_peer)
             route_weights = weights.flatten().index_select(0, positions)
-            send_counts = torch.zeros(self.ep_size, dtype=torch.int64, device=x.device)
-            send_counts.scatter_add_(0, dest, torch.ones_like(dest))
+            destinations = positions // capacity
+            send_hist = positions.new_zeros(self.ep_size * self.num_local_experts)
+            send_hist.scatter_add_(0, destinations, torch.ones_like(destinations))
+            send_hist = send_hist.view(self.ep_size, self.num_local_experts)
         if x.dtype == torch.bfloat16 and self.num_local_experts * capacity < 16777215:
             return self._dispatch_bucketed(
                 x,
@@ -834,11 +828,12 @@ class JoyOV2MoEFeedForward(nn.Module):
                 local_ids,
                 slots,
                 route_weights,
-                send_counts,
+                send_hist,
                 capacity,
                 overlap_dispatch,
                 before_expert_matmul=before_expert_matmul,
             )
+        send_counts = send_hist.sum(dim=1)
         recv_counts = torch.empty_like(send_counts)
         torch.distributed.all_to_all_single(recv_counts, send_counts, group=group)
         send_splits, recv_splits = torch.stack((send_counts, recv_counts)).cpu().tolist()
@@ -885,7 +880,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         local_ids: torch.Tensor,
         slots: torch.Tensor,
         route_weights: torch.Tensor,
-        send_counts: torch.Tensor,
+        send_hist: torch.Tensor,
         capacity: int,
         overlap_dispatch: bool,
         before_expert_matmul: Callable[[], None] | None = None,
@@ -896,7 +891,6 @@ class JoyOV2MoEFeedForward(nn.Module):
         prep = _moe_side_stream(x.device, _MOE_PREP_STREAMS)
         experts, width = self.num_local_experts, x.size(1)
         pending: list[dist.Work] = []
-        hist_work = None
         shared = None
 
         def wait_pending() -> None:
@@ -906,45 +900,40 @@ class JoyOV2MoEFeedForward(nn.Module):
 
         try:
             prep.wait_stream(main)
-            for tensor in (x, local_ids, send_counts, slots):
+            for tensor in (x, local_ids):
                 tensor.record_stream(prep)
             with torch.npu.stream(prep):
                 selected = x.index_select(0, local_ids)
                 selected_ready = prep.record_event()
 
-            recv_counts = torch.empty_like(send_counts)
-            dist.all_to_all_single(recv_counts, send_counts, group=group)
-            send_splits, recv_splits = torch.stack((send_counts, recv_counts)).cpu().tolist()
+            recv_hist = torch.empty_like(send_hist)
+            dist.all_to_all_single(recv_hist, send_hist, group=group)
+            # HCCL needs host splits for both dispatch and return. Read them together.
+            send, recv = torch.stack((send_hist, recv_hist)).cpu().tolist()
+            send_splits = [sum(bucket) for bucket in send]
+            recv_splits = [sum(bucket) for bucket in recv]
+            send_by_expert = [list(bucket) for bucket in zip(*send)]
+            recv_by_expert = [list(bucket) for bucket in zip(*recv)]
             recv_rows = sum(recv_splits)
             if recv_rows != experts * capacity:
                 raise RuntimeError(f"JoyOV2 expert transport received {recv_rows} rows for {experts * capacity} slots")
+            if sum(send_splits) != local_ids.numel() or any(sum(bucket) != capacity for bucket in recv_by_expert):
+                raise RuntimeError("JoyOV2 EP bucket metadata disagrees with expert capacity")
             recv_tokens = x.new_empty((recv_rows, width))
             recv_slots = slots.new_empty(recv_rows)
             recv_weights = route_weights.new_empty(recv_rows)
-            all_histograms = send_counts.new_empty(self.ep_size * self.ep_size * experts)
 
             main.wait_event(selected_ready)
             selected.record_stream(main)
             for recv, send in ((recv_tokens, selected), (recv_slots, slots), (recv_weights, route_weights)):
                 pending.append(dist.all_to_all_single(recv, send, recv_splits, send_splits, group=group, async_op=True))
-            all_histograms.record_stream(prep)
-            with torch.npu.stream(prep):
-                peers = torch.repeat_interleave(
-                    torch.arange(self.ep_size, dtype=torch.int64, device=x.device),
-                    send_counts,
-                    output_size=local_ids.numel(),
-                )
-                keys = peers * experts + torch.div(slots, capacity, rounding_mode="floor")
-                histogram = send_counts.new_zeros(self.ep_size * experts)
-                histogram.scatter_add_(0, keys, torch.ones_like(keys))
-                hist_work = dist.all_gather_into_tensor(all_histograms, histogram, group=group, async_op=True)
             if overlap_dispatch:
                 shared = self._shared_expert_forward(x)
             wait_pending()
 
-            # Prepare per-expert return metadata while W1 runs on the compute stream.
+            # Capture the dispatch dependency before queuing the expert matmuls.
             prep.wait_stream(main)
-            for tensor in (recv_slots, recv_weights):
+            for tensor in (send_hist, recv_hist, recv_slots, recv_weights):
                 tensor.record_stream(prep)
             expert_input = kernels.permute_expert_slots(recv_tokens, recv_slots, experts, capacity)
             del selected, recv_tokens
@@ -961,31 +950,22 @@ class JoyOV2MoEFeedForward(nn.Module):
             if before_expert_matmul is not None:
                 before_expert_matmul()
             activated = _swiglu(matmul(expert_input, w1)).contiguous()
+            # Queue the first W2 while the preparation stream builds the return indices.
+            out = matmul(activated[:1], w2[:1])[0]
 
             with torch.npu.stream(prep):
-                hist_work.wait()
-                hist_work = None
-                my_recv = all_histograms.view(self.ep_size, self.ep_size, experts)[:, self.ep_rank, :]
-                send_hist, recv_hist = torch.stack((histogram.view(self.ep_size, experts), my_recv)).cpu().tolist()
-                _, inverse = _expert_bucket_order(send_hist)
-                recv_order, _ = _expert_bucket_order(recv_hist)
-                inverse_order = torch.tensor(inverse, dtype=torch.int64, device=x.device)
-                recv_order_tensor = torch.tensor(recv_order, dtype=torch.int64, device=x.device)
-                bucket_slots = (
-                    recv_slots.index_select(0, recv_order_tensor).remainder_(capacity).view(experts, capacity)
-                )
-                bucket_weights = recv_weights.index_select(0, recv_order_tensor).view(experts, capacity)
-            send_by_expert = [list(bucket) for bucket in zip(*send_hist)]
-            recv_by_expert = [list(bucket) for bucket in zip(*recv_hist)]
-            if len(inverse) != local_ids.numel() or any(sum(bucket) != capacity for bucket in recv_by_expert):
-                raise RuntimeError("JoyOV2 EP bucket metadata disagrees with expert capacity")
+                inverse_order = _transpose_expert_buckets(send_hist.T, local_ids.numel())
+                recv_order = _transpose_expert_buckets(recv_hist, recv_rows)
+                bucket_slots = recv_slots.index_select(0, recv_order).remainder_(capacity).view(experts, capacity)
+                bucket_weights = recv_weights.index_select(0, recv_order).view(experts, capacity)
 
             reply_buffer = x.new_empty((local_ids.numel(), width))
             reply_buffer.record_stream(prep)
             send_buffers: list[torch.Tensor] = []
             offset = 0
             for expert, (send_counts_e, recv_counts_e) in enumerate(zip(send_by_expert, recv_by_expert)):
-                out = matmul(activated[expert : expert + 1], w2[expert : expert + 1])[0]
+                if expert > 0:
+                    out = matmul(activated[expert : expert + 1], w2[expert : expert + 1])[0]
                 prep.wait_stream(main)
                 out.record_stream(prep)
                 with torch.npu.stream(prep):
@@ -1013,8 +993,6 @@ class JoyOV2MoEFeedForward(nn.Module):
             return torch.zeros_like(x).index_add_(0, local_ids, contribution), shared
         finally:
             wait_pending()
-            if hist_work is not None:
-                hist_work.wait()
             main.wait_stream(prep)
 
     def _shared_expert_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1192,6 +1170,8 @@ def _fused_ec_routing(gate, meta, local_rows, first, ep_size):
         local_rows,
         ep_size,
     )
+    # The owner mask is expert-major. Count rows before compacting away the expert axis.
+    send_hist = mask.view(gate.size(1), capacity).sum(dim=1, dtype=torch.int32).view(ep_size, -1).to(torch.int64)
     positions = torch.nonzero(mask).flatten()
     # flat_slots=True makes expert_slots the flat (expert * capacity + slot) vector already.
     mapped = ops.ec_owner_map(gate, ids, meta.kept_columns, positions, first, ep_size, flat_slots=True)
@@ -1207,8 +1187,7 @@ def _fused_ec_routing(gate, meta, local_rows, first, ep_size):
             ep_size,
         )
         weights = ops.ec_normalize_weights(mapped.local_token_ids, weights, sums, counts, fused.sqrt_count)
-    send_counts = mapped.block_counts.sum(dim=1, dtype=torch.int32).to(torch.int64)
-    return mapped.local_token_ids, weights, mapped.expert_slots, send_counts, capacity
+    return mapped.local_token_ids, weights, mapped.expert_slots, send_hist, capacity
 
 
 def expert_chosen_routing(

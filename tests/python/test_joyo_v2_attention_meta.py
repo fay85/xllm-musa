@@ -46,6 +46,7 @@ from xllm.python.models.dit.transformers.joyo_v2 import (
     PackedRopeMeta,
     RopeInput,
     RopeMeta,
+    _transpose_expert_buckets,
     build_packed_attention_meta,
     expert_chosen_routing,
     sdpa_varlen,
@@ -76,6 +77,15 @@ def test_attention_meta_builds_sample_ids_without_sp() -> None:
     assert meta.sp_size == 1
     assert meta.sample_ids.tolist() == [0, 0, 0, 1, 1, 1, 1]
     assert meta.cu_seqlens.tolist() == [0, 3, 7]
+
+
+def test_expert_bucket_transpose_preserves_peer_order_with_empty_buckets() -> None:
+    counts = torch.tensor([[0, 2, 1], [1, 0, 2]])
+    order = _transpose_expert_buckets(counts, 6)
+    inverse = _transpose_expert_buckets(counts.T, 6)
+
+    assert order.tolist() == [3, 0, 1, 2, 4, 5]
+    assert order[inverse].tolist() == list(range(6))
 
 
 def test_expert_chosen_routing_keeps_samples_separate() -> None:
