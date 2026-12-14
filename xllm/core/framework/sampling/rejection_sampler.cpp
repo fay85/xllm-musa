@@ -46,11 +46,11 @@ torch::Tensor index_select_2d(const torch::Tensor& input,
 
 torch::Tensor normalize_recovered_probs(torch::Tensor recovered_probs) {
   const auto sums = recovered_probs.sum(/*dim=*/-1, /*keepdim=*/true);
-  // A zero residual has no valid normalization; fall back to uniform.
+  // A zero or non-finite residual has no valid normalization; fall back to uniform.
   const double uniform_prob =
       1.0 / static_cast<double>(recovered_probs.size(-1));
   recovered_probs.div_(sums.clamp_min(1e-6));
-  recovered_probs.masked_fill_(sums <= 0, uniform_prob);
+  recovered_probs.masked_fill_(~(sums > 0), uniform_prob);
   return recovered_probs;
 }
 
@@ -103,11 +103,7 @@ torch::Tensor sample_recovered_tokens(const DraftProposal& draft_proposal,
               .sub_(compact_probs)
               .clamp_min_(0.0f);
       flat_rec.index_copy_(/*dim=*/1, compact_col_ids, updated);
-#if defined(USE_MUSA)
-      return Sampler::random_sample(recovered_probs);
-#else
       return Sampler::random_sample(normalize_recovered_probs(recovered_probs));
-#endif
     }
   }
   if (draft_probs.has_value() &&
@@ -125,11 +121,7 @@ torch::Tensor sample_recovered_tokens(const DraftProposal& draft_proposal,
             .sub_(candidate_probs)
             .clamp_min_(0.0f);
     recovered_probs.scatter_(/*dim=*/-1, candidate_ids, updated);
-#if defined(USE_MUSA)
-    return Sampler::random_sample(recovered_probs);
-#else
     return Sampler::random_sample(normalize_recovered_probs(recovered_probs));
-#endif
   }
   if (draft_probs.has_value()) {
     if (allow_inplace_target) {
@@ -143,11 +135,7 @@ torch::Tensor sample_recovered_tokens(const DraftProposal& draft_proposal,
     recovered_probs.scatter_(
         /*dim=*/-1, draft_token_ids.unsqueeze(-1), /*value=*/0);
   }
-#if defined(USE_MUSA)
-  return Sampler::random_sample(recovered_probs);
-#else
   return Sampler::random_sample(normalize_recovered_probs(recovered_probs));
-#endif
 }
 
 torch::Tensor mask_out_after_first_reject(
