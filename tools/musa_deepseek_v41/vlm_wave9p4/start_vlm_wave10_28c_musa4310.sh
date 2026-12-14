@@ -220,6 +220,9 @@ export XLLM_DSV41_ATTN_QUANT_V2=1
 export XLLM_DSV41_BATCHED_DECODE=1
 export XLLM_DSV41_BATCHED_INDEXER_SCORE=1
 export XLLM_DSV41_BOUNDED_PREFILL_REPLAY=1
+# A partial prefix hit changes the FP8 prefill shapes relative to a cold
+# request. Set to 0 only to trade cold/warm repeatability for deeper hits.
+export XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK="${XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK:-1}"
 export XLLM_DSV41_COMPRESSOR_NO_TILE=1
 export XLLM_DSV41_CUSTOM_AR_BF16=1
 export XLLM_DSV41_CUSTOM_RS_BF16=1

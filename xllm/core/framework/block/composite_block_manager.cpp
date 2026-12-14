@@ -30,6 +30,7 @@ limitations under the License.
 #include "framework/xtensor/xtensor_block_manager_impl.h"
 #include "linear_state_block_manager.h"
 #include "sliding_window_block_manager.h"
+#include "util/env_var.h"
 
 namespace xllm {
 
@@ -658,6 +659,20 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes) {
   return out;
 }
 
+// Predict and mount the same prefix. Sample selectors need the preceding
+// hidden row, and bounded V4.1 replay needs at least 512 fresh rows.
+size_t swa_prefix_limit(const Sequence& sequence) {
+  const size_t replay =
+      util::get_bool_env("XLLM_DSV41_BOUNDED_PREFILL_REPLAY", false) ? 512 : 1;
+  size_t limit =
+      sequence.num_tokens() > replay ? sequence.num_tokens() - replay : 0;
+  for (const SampleSlot& slot : sequence.sample_slots()) {
+    limit =
+        std::min(limit, slot.token_position == 0 ? 0 : slot.token_position - 1);
+  }
+  return limit;
+}
+
 // SWA_KV: cross-leaf min -> largest-block clamp -> SWA tail-continuity
 // (fallback in complete KV blocks) -> per-leaf trim.
 TrimOutcome trim_swa_kv(std::vector<ProbeResult> probes,
@@ -697,16 +712,31 @@ TrimOutcome trim_swa_kv(std::vector<ProbeResult> probes,
       (std::min(safe_hit_tokens, max_prefix_tokens) / cache_unit_size) *
       cache_unit_size;
 
+  // For bounded V4.1 replay the last rows must be recomputed. Restoring
+  // part of a cold prefill chunk changes the matrix shapes and reduction
+  // order, so strict mode also replays from a complete chunk boundary.
+  size_t restore_stride = cache_unit_size;
+  if (util::get_bool_env("XLLM_DSV41_BOUNDED_PREFILL_REPLAY", false) &&
+      util::get_bool_env("XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK", false)) {
+    const auto chunk =
+        SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+    if (chunk <= 0 || chunk % cache_unit_size != 0) {
+      return out;
+    }
+    restore_stride = chunk;
+    safe_hit_tokens -= safe_hit_tokens % restore_stride;
+  }
+
   // SWA attention reads the last `swa_blocks_per_seq` base blocks; a middle
   // invalid placeholder in that tail means garbage KV. Fall back in
-  // KV block steps until the tail is fully valid.
+  // restore steps until the tail is fully valid.
   if (safe_hit_tokens > 0) {
     const size_t swa_block_size = swa_it->block_size;
     const size_t window_blocks =
         static_cast<size_t>(swa_it->leaf->options().swa_blocks_per_seq());
     const auto& swa_vector = swa_it->blocks;
     if (swa_block_size > 0 && window_blocks > 0) {
-      while (safe_hit_tokens >= cache_unit_size) {
+      while (safe_hit_tokens >= restore_stride) {
         const size_t trimmed_len = safe_hit_tokens / swa_block_size;
         // The trimmed prefix needs only the window within the sequence.
         const size_t tail_required = std::min(trimmed_len, window_blocks);
@@ -720,10 +750,7 @@ TrimOutcome trim_swa_kv(std::vector<ProbeResult> probes,
         if (tail_ok) {
           break;
         }
-        safe_hit_tokens -= cache_unit_size;
-      }
-      if (safe_hit_tokens < cache_unit_size) {
-        safe_hit_tokens = 0;
+        safe_hit_tokens -= restore_stride;
       }
     }
   }
@@ -821,12 +848,8 @@ size_t CompositeBlockManager::prefix_hit_tokens(
       auto kv = take_probe(probes, BlockType::KV);
       return kv.has_value() ? kv->blocks.size() * kv->block_size : 0;
     }
-    size_t max_tokens = sequence.num_tokens() - 1;
-    for (const SampleSlot& slot : sequence.sample_slots()) {
-      max_tokens = std::min(
-          max_tokens, slot.token_position == 0 ? 0 : slot.token_position - 1);
-    }
-    return trim_swa_kv(std::move(probes), max_tokens).safe_hit_tokens;
+    return trim_swa_kv(std::move(probes), swa_prefix_limit(sequence))
+        .safe_hit_tokens;
   }
   if (combination_ == LeafCombination::FLAT_KV_LINEAR) {
     return trim_flat_kv_linear(std::move(probes)).safe_hit_tokens;
@@ -889,25 +912,10 @@ void CompositeBlockManager::allocate_shared_for_sequence(
         probes.clear();
         break;
       }
-      size_t max_prefix_tokens =
-          seq->tokens().empty() ? 0 : seq->tokens().size() - 1;
-      // KV aliases do not retain hidden states needed by /v1/sample. Keep the
-      // earliest selector's preceding token in the next forward.
-      for (const SampleSlot& slot : seq->sample_slots()) {
-        const size_t source_position =
-            slot.token_position == 0 ? 0 : slot.token_position - 1;
-        max_prefix_tokens = std::min(max_prefix_tokens, source_position);
-      }
-      const char* br = std::getenv("XLLM_DSV41_BOUNDED_PREFILL_REPLAY");
-      if (br != nullptr && br[0] == '1' && br[1] == '\0') {
-        const size_t replay_max =
-            seq->tokens().size() > 512u ? seq->tokens().size() - 512u : 0u;
-        max_prefix_tokens = std::min(max_prefix_tokens, replay_max);
-      }
       const bool drop_out_of_window_swa =
           (publish_mode_ == PrefixCachePublishMode::AUTOMATIC);
       trimmed = trim_swa_kv(
-          std::move(probes), max_prefix_tokens, drop_out_of_window_swa);
+          std::move(probes), swa_prefix_limit(*seq), drop_out_of_window_swa);
       break;
     }
     case LeafCombination::UNSUPPORTED:

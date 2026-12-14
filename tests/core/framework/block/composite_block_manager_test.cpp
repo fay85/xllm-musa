@@ -40,6 +40,7 @@ limitations under the License.
 #include "framework/sampling/sampling_params.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "tests/core/common/scoped_environment_variable.h"
 #include "tests/core/framework/block/mm_test_utils.h"
 
 namespace xllm {
@@ -2944,6 +2945,72 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheRejectsMissingHistoryLeaves) {
   EXPECT_DEATH(
       { CompositeBlockManager manager(std::move(leaves), options); },
       "SWA prefix cache requires a KV leaf");
+}
+
+TEST_F(V41PrefixCacheTest, BoundedReplayUsesCompletePrefillChunks) {
+  tests::ScopedEnvironmentVariable bounded("XLLM_DSV41_BOUNDED_PREFILL_REPLAY");
+  tests::ScopedEnvironmentVariable align("XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK");
+  ASSERT_TRUE(bounded.set("1"));
+  ASSERT_TRUE(align.set("1"));
+  auto& chunk =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+  const auto saved_chunk = chunk;
+  const auto check = [](size_t tokens, size_t expected) {
+    const auto options = make_v41_prefix_options();
+    CompositeBlockManager manager(build_composite_leaves(options), options);
+    const std::vector<int32_t> prompt(tokens, 7);
+    publish_v41_prompt(manager, prompt);
+    Sequence hot = MakeTestSequence(/*index=*/1, prompt);
+    EXPECT_EQ(manager.prefix_hit_tokens(hot), expected);
+    manager.allocate_shared_for_sequence(&hot);
+    EXPECT_EQ(hot.kv_cache_tokens_num(), expected);
+    manager.deallocate_for_sequence(&hot);
+  };
+  chunk = 512;
+  check(512, 0);
+  check(1023, 0);
+  check(1024, 512);
+  check(1281, 512);
+  chunk = 513;
+  check(1281, 0);
+  chunk = saved_chunk;
+  ASSERT_TRUE(align.set("0"));
+  check(1281, 768);
+}
+
+TEST_F(V41PrefixCacheTest, BoundedReplaySkipsChunksWithMissingSwaHistory) {
+  tests::ScopedEnvironmentVariable bounded("XLLM_DSV41_BOUNDED_PREFILL_REPLAY");
+  tests::ScopedEnvironmentVariable align("XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK");
+  ASSERT_TRUE(bounded.set("1"));
+  ASSERT_TRUE(align.set("1"));
+  const auto options = make_v41_prefix_options();
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  const std::vector<int32_t> tokens(1664, 7);
+  Sequence producer = MakeTestSequence(/*index=*/0, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&producer, tokens.size()));
+  producer.kv_state().set_kv_cache_tokens_num(tokens.size());
+  manager.cache_full_blocks_for_sequence(&producer);
+  auto retained = SwaBlocks(producer);
+  ASSERT_GE(retained.size(), 8u);
+  // The last page of the second chunk is missing; the previous chunk is intact.
+  retained.erase(retained.begin() + 7);
+  manager.deallocate_for_sequence(&producer);
+  auto* swa = block_test::leaf_of(manager, BlockType::SWA);
+  ASSERT_NE(swa, nullptr);
+  swa->reset_prefix_cache();
+  swa->cache(retained);
+  retained.clear();
+
+  Sequence hot = MakeTestSequence(/*index=*/1, tokens);
+  auto& chunk =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+  const auto saved_chunk = chunk;
+  chunk = 512;
+  EXPECT_EQ(manager.prefix_hit_tokens(hot), 512u);
+  manager.allocate_shared_for_sequence(&hot);
+  EXPECT_EQ(hot.kv_cache_tokens_num(), 512u);
+  chunk = saved_chunk;
+  manager.deallocate_for_sequence(&hot);
 }
 
 TEST_F(V41PrefixCacheTest, V41SingleTokenGroupUsesItsOwnRestoreUnit) {
