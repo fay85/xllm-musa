@@ -93,8 +93,8 @@ class MultimodalConfig final {
 
   PROPERTY(int32_t, max_vit_attention_units_per_chunk) = 0;
 
-  // Encoder HBM cache MiB; 0 disables, -1 selects automatic sizing.
-  PROPERTY(int64_t, max_encoder_cache_size) = kDefaultEncoderCacheMiB;
+  // Encoder HBM cache MiB; 0 disables, -1 uses role-specific sizing.
+  PROPERTY(int64_t, max_encoder_cache_size) = -1;
 
   PROPERTY(int64_t, max_processor_cache_items) = 256;
 

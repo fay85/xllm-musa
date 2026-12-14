@@ -112,6 +112,10 @@ std::optional<std::string> KVCacheStore::get_store_device_names(
 
 KVCacheStore::~KVCacheStore() = default;
 
+MooncakeStoreBackend* KVCacheStore::mooncake_backend() const {
+  return dynamic_cast<MooncakeStoreBackend*>(transport_.get());
+}
+
 void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
   CHECK(store_index_.empty()) << "KVCacheStore index is already initialized.";
   CHECK(!store_index.empty()) << "KVCacheStore requires Host caches.";

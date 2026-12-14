@@ -239,7 +239,7 @@ void WorkerServer::create_server(const runtime::Options& options,
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(worker_global_rank);
   std::optional<HostCacheRankRegistration> host_cache_registration;
-  if (options.host_cache_enabled()) {
+  if (options.host_cache_enabled() && worker_type != WorkerType::ENCODER) {
     addr_info.set_host_cache_shm_domain(detect_host_cache_shm_domain());
     host_cache_registration.emplace(master_node_addr, worker_global_rank);
   }
@@ -267,6 +267,9 @@ void WorkerServer::create_server(const runtime::Options& options,
     // Layerwise Prefill shares a Host pool among compatible local ranks
     // within each DP replica's TP x CP group.
     const bool needs_tp_cp_group =
+        (worker_type == WorkerType::ENCODER
+             ? world_size > dp_size
+             : options.vlm_encoder_host_cache_enabled()) ||
         (Platform::uses_cp_independent_tp_for_block_diffusion_draft() &&
          options.enable_speculative_decode() &&
          SpeculativeConfig::is_block_diffusion_algorithm(

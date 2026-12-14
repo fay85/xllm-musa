@@ -18,16 +18,21 @@ limitations under the License.
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
 #include "core/common/device_monitor.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/embedding_transfer/encoder_host_cache.h"
+#include "core/framework/kv_cache/host_cache_plan.h"
+#include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "core/framework/model/causal_vlm.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
 #include "models/model_registry.h"
@@ -52,10 +57,6 @@ bool EncoderWorkerImpl::init_model(ModelContext& context) {
   if (!model_->cache_multimodal_embeddings()) {
     options_.max_encoder_cache_size(0);
   }
-  // The driver gets its cache budget alongside the send pool.
-  if (!driver_) {
-    encoder_executor_ = EncoderExecutor(options_.encoder_cache_bytes());
-  }
   return true;
 }
 
@@ -64,6 +65,80 @@ bool EncoderWorkerImpl::init_model(const std::string& model_weights_path,
                                    MasterStatus master_status) {
   if (!WorkerImpl::init_model(model_weights_path, random_seed, master_status)) {
     return false;
+  }
+  const bool use_host_cache = options_.max_host_memory_utilization() > 0.0 &&
+                              model_->cache_multimodal_embeddings();
+  encoder_device_budget_bytes_ =
+      std::max<int64_t>(0, device_cache_budget_bytes());
+  const int64_t configured_send_pool_bytes =
+      options_.embedding_send_pool_size() * kBytesPerMiB;
+  embedding_send_pool_capacity_bytes_ = configured_send_pool_bytes > 0
+                                            ? configured_send_pool_bytes
+                                            : encoder_device_budget_bytes_ / 2;
+  int64_t local_encoder_cache_bytes = encoder_device_budget_bytes_;
+  if (driver_) {
+    local_encoder_cache_bytes -= embedding_send_pool_capacity_bytes_;
+  }
+  local_encoder_cache_bytes = std::max<int64_t>(0, local_encoder_cache_bytes);
+  if (options_.max_encoder_cache_size() == 0) {
+    local_encoder_cache_bytes = 0;
+  } else if (options_.max_encoder_cache_size() > 0) {
+    local_encoder_cache_bytes =
+        std::min(local_encoder_cache_bytes, options_.encoder_cache_bytes());
+  }
+  CHECK_GT(parallel_args_.dp_size(), 0);
+  const int32_t encoder_group_size =
+      parallel_args_.world_size() / parallel_args_.dp_size();
+  if (encoder_group_size > 1) {
+    ProcessGroup* cache_group = parallel_args_.tp_cp_group_;
+    CHECK(cache_group != nullptr)
+        << "Independent E cache sizing requires a TP x CP process group.";
+    auto cache_budget = torch::full({1},
+                                    local_encoder_cache_bytes,
+                                    torch::TensorOptions()
+                                        .dtype(torch::kInt64)
+                                        .device(cache_group->device()));
+    cache_group->allreduce(cache_budget, c10d::ReduceOp::MIN);
+    encoder_cache_bytes_ = cache_budget.cpu().item<int64_t>();
+  } else {
+    encoder_cache_bytes_ = local_encoder_cache_bytes;
+  }
+  encoder_executor_ = EncoderExecutor(
+      encoder_cache_bytes_, /*single_rank=*/parallel_args_.world_size() == 1);
+  if (driver_ && use_host_cache) {
+    const size_t page_size = host_page_size();
+    const size_t base_bytes = options_.cache_store_enabled()
+                                  ? EncoderHostCache::min_bytes() + page_size
+                                  : 0;
+    const HostCacheBudget budget =
+        plan_host_cache_budget(options_.max_host_memory_utilization(),
+                               options_.store_memory_utilization(),
+                               base_bytes);
+    const size_t encoder_bytes =
+        budget.payload_bytes > page_size
+            ? (budget.payload_bytes - page_size) / page_size * page_size
+            : 0;
+    if (encoder_bytes < EncoderHostCache::min_bytes()) {
+      LOG(WARNING)
+          << "Insufficient Host budget for Encoder Cache; using HBM only.";
+    } else {
+      encoder_host_cache_ = std::make_unique<EncoderHostCache>(
+          options_.model_id() + ":" +
+              options_.master_node_addr().value_or("local") + ":encoder",
+          options_.model_id() + ":" + c10::toString(dtype_),
+          /*local_rank=*/0,
+          /*local_world_size=*/1,
+          encoder_bytes);
+      if (options_.cache_store_enabled()) {
+        CHECK(encoder_host_cache_->init_store(
+            {.localhost_name = options_.store_local_hostname(),
+             .protocol = options_.store_protocol(),
+             .rdma_devices = options_.store_rdma_devices(),
+             .metadata_server = options_.store_metadata_server(),
+             .master_server_address = options_.store_master_server_address(),
+             .global_segment_size = budget.store_bytes}));
+      }
+    }
   }
   // Encoders allocate no KV cache, which is the step that marks others READY.
   DeviceMonitor::get_instance().initialize({device_.unwrap()});
@@ -83,10 +158,12 @@ bool EncoderWorkerImpl::init_embedding_resources() {
       device_.unwrap(),
       options_,
       static_cast<size_t>(MultimodalConfig::get_instance()
-                              .embedding_delivery_max_inflight_deliveries()));
+                              .embedding_delivery_max_inflight_deliveries()),
+      encoder_cache_bytes_,
+      embedding_send_pool_capacity_bytes_,
+      encoder_device_budget_bytes_);
   if (delivery) {
-    encoder_executor_ = EncoderExecutor(
-        cache_bytes, /*single_rank=*/parallel_args_.world_size() == 1);
+    CHECK_EQ(cache_bytes, encoder_cache_bytes_);
   }
   embedding_delivery_ = std::move(delivery);
   return embedding_delivery_ != nullptr;
@@ -200,6 +277,14 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   }
 
   ModelInputParams gathered = input.input_params;
+  gathered.multimodal.encoder_host_cache = encoder_host_cache_.get();
+  gathered.multimodal.encoder_device = driver_ ? &device_.unwrap() : nullptr;
+  gathered.multimodal.encoder_driver_only =
+      options_.max_host_memory_utilization() > 0.0 &&
+      model_->cache_multimodal_embeddings();
+  gathered.multimodal.encoder_group = parallel_args_.tp_cp_group_;
+  gathered.multimodal.encoder_embedding_dim =
+      embedding_dim(context_.get_model_args()).value_or(0);
   ModelInputParams inputs;
   MMDict host_cold;
   std::vector<torch::Tensor> embeddings;

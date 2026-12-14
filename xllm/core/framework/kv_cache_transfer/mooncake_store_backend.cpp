@@ -24,11 +24,11 @@ limitations under the License.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <exception>
 #include <limits>
 #include <utility>
 
-#include "framework/kv_cache_transfer/mooncake_store_backend_internal.h"
+#include "core/framework/kv_cache_transfer/mooncake_store_backend_internal.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -99,61 +99,49 @@ bool MooncakeStoreBackend::init(
     return false;
   }
 
-  try {
-    client_ptr_ = mooncake::RealClient::create();
-    const int setup_result =
-        client_ptr_->setup_real(config.localhost_name,
-                                config.metadata_server,
-                                config.global_segment_size,
-                                /*local_buffer_size=*/0,
-                                config.protocol,
-                                config.rdma_devices,
-                                config.master_server_address,
-                                /*transfer_engine=*/nullptr,
-                                /*ipc_socket_path=*/"",
-                                /*enable_ssd_offload=*/false,
-                                /*ssd_offload_path=*/"",
-                                /*tenant_id=*/"default");
-    if (setup_result != 0) {
-      LOG(ERROR) << "Failed to initialize Mooncake RealClient: result="
-                 << setup_result;
+  client_ptr_ = mooncake::RealClient::create();
+  const int setup_result = client_ptr_->setup_real(
+      config.localhost_name,
+      config.metadata_server,
+      config.global_segment_size,
+      /*local_buffer_size=*/0,
+      config.protocol,
+      config.protocol == "rdma" ? config.rdma_devices : "",
+      config.master_server_address,
+      /*transfer_engine=*/nullptr,
+      /*ipc_socket_path=*/"",
+      /*enable_ssd_offload=*/false,
+      /*ssd_offload_path=*/"",
+      /*tenant_id=*/"default");
+  if (setup_result != 0) {
+    LOG(ERROR) << "Failed to initialize Mooncake RealClient: result="
+               << setup_result;
+    client_ptr_.reset();
+    return false;
+  }
+  // These buffers are registered host KV tensors. Keep the caller's block
+  // memory out of any classic RDMA work that survives a Store timeout.
+  if (config.protocol == "rdma" &&
+      !client_ptr_->enable_classic_rdma_host_buffer_staging()) {
+    LOG(ERROR) << "Mooncake Store cannot pre-register protected Host KV "
+                  "staging for classic RDMA: client="
+               << config.localhost_name << " devices=" << config.rdma_devices;
+    client_ptr_.reset();
+    return false;
+  }
+  rep_config_.replica_num = static_cast<size_t>(config.replica_num);
+  registered_ranges_.reserve(unique->size());
+  for (const StoreRegisteredRange& range : *unique) {
+    const int register_result =
+        client_ptr_->register_buffer(range.address, range.bytes);
+    if (register_result != 0) {
+      LOG(ERROR) << "Failed to register Mooncake Host tensor: result="
+                 << register_result;
+      unregister_ranges();
       client_ptr_.reset();
       return false;
     }
-    // These buffers are registered host KV tensors. Keep the caller's block
-    // memory out of any classic RDMA work that survives a Store timeout.
-    if (config.protocol == "rdma" &&
-        !client_ptr_->enable_classic_rdma_host_buffer_staging()) {
-      LOG(ERROR) << "Mooncake Store cannot pre-register protected Host KV "
-                    "staging for classic RDMA: client="
-                 << config.localhost_name << " devices=" << config.rdma_devices;
-      client_ptr_.reset();
-      return false;
-    }
-    replica_num_ = config.replica_num;
-    registered_ranges_.reserve(unique->size());
-    for (const StoreRegisteredRange& range : *unique) {
-      const int register_result =
-          client_ptr_->register_buffer(range.address, range.bytes);
-      if (register_result != 0) {
-        LOG(ERROR) << "Failed to register Mooncake Host tensor: result="
-                   << register_result;
-        unregister_ranges();
-        client_ptr_.reset();
-        return false;
-      }
-      registered_ranges_.emplace_back(range);
-    }
-  } catch (const std::exception& error) {
-    LOG(ERROR) << "Mooncake RealClient initialization failed: " << error.what();
-    unregister_ranges();
-    client_ptr_.reset();
-    return false;
-  } catch (...) {
-    LOG(ERROR) << "Mooncake RealClient initialization failed unexpectedly.";
-    unregister_ranges();
-    client_ptr_.reset();
-    return false;
+    registered_ranges_.emplace_back(range);
   }
   return true;
 }
@@ -179,25 +167,17 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
   static std::atomic<bool> put_seen{false};
   StoreCallDiagnostic diagnostic(
       "put", keys.size(), claim_first_store_call(put_seen));
-  try {
-    mooncake::ReplicateConfig rep_config;
-    rep_config.replica_num = static_cast<size_t>(replica_num_);
-    const std::vector<int> results = client_ptr_->batch_put_from_multi_buffers(
-        keys, all_buffers, all_sizes, rep_config);
-    if (results.size() > keys.size()) {
-      LOG(ERROR) << "Mooncake Put returned extra result items.";
-    }
-    const size_t result_count = std::min(keys.size(), results.size());
-    for (size_t result_index = 0; result_index < result_count; ++result_index) {
-      statuses[result_index] =
-          internal::put_succeeded(results[result_index]) ? 1 : 0;
-    }
-    diagnostic.mark_returned(std::count(statuses.begin(), statuses.end(), 1));
-  } catch (const std::exception& error) {
-    LOG(ERROR) << "Mooncake Put failed: " << error.what();
-  } catch (...) {
-    LOG(ERROR) << "Mooncake Put failed unexpectedly.";
+  const std::vector<int> results = client_ptr_->batch_put_from_multi_buffers(
+      keys, all_buffers, all_sizes, rep_config_);
+  if (results.size() > keys.size()) {
+    LOG(ERROR) << "Mooncake Put returned extra result items.";
   }
+  const size_t result_count = std::min(keys.size(), results.size());
+  for (size_t result_index = 0; result_index < result_count; ++result_index) {
+    statuses[result_index] =
+        internal::put_succeeded(results[result_index]) ? 1 : 0;
+  }
+  diagnostic.mark_returned(std::count(statuses.begin(), statuses.end(), 1));
   return statuses;
 }
 
@@ -283,19 +263,13 @@ std::vector<MooncakeReplicaTier> MooncakeStoreBackend::batch_query_tiers(
   if (client_ptr_ == nullptr || keys.empty()) {
     return tiers;
   }
-  try {
-    const std::vector<tl::expected<mooncake::QueryResult, mooncake::ErrorCode>>
-        results = client_ptr_->batch_query(keys);
-    const size_t result_count = std::min(keys.size(), results.size());
-    for (size_t index = 0; index < result_count; ++index) {
-      if (results[index].has_value()) {
-        tiers[index] = internal::replica_tier(results[index].value().replicas);
-      }
+  const std::vector<tl::expected<mooncake::QueryResult, mooncake::ErrorCode>>
+      results = client_ptr_->batch_query(keys);
+  const size_t result_count = std::min(keys.size(), results.size());
+  for (size_t index = 0; index < result_count; ++index) {
+    if (results[index].has_value()) {
+      tiers[index] = internal::replica_tier(results[index].value().replicas);
     }
-  } catch (const std::exception& error) {
-    LOG(WARNING) << "Mooncake BatchQuery failed: " << error.what();
-  } catch (...) {
-    LOG(WARNING) << "Mooncake BatchQuery failed unexpectedly.";
   }
   return tiers;
 }
@@ -398,6 +372,58 @@ bool put_succeeded(int result) {
 
 }  // namespace internal
 
+torch::Tensor MooncakeStoreBackend::get_blob(const std::string& key,
+                                             size_t limit) {
+  std::lock_guard<std::mutex> lock(blob_mutex_);
+  if (!client_ptr_ || failed_blob_.defined()) {
+    return {};
+  }
+  const int64_t bytes = client_ptr_->getSize(key);
+  if (bytes <= 0 || static_cast<uint64_t>(bytes) > limit) {
+    return {};
+  }
+  auto data = torch::empty({bytes}, torch::kUInt8);
+  if (!register_blob(data)) {
+    return {};
+  }
+  ScopeGuard unregister([&] { unregister_blob(data); });
+  return client_ptr_->get_into(key, data.data_ptr(), bytes) == bytes
+             ? data
+             : torch::Tensor{};
+}
+
+void MooncakeStoreBackend::put_blob(const std::string& key,
+                                    const torch::Tensor& bytes) {
+  std::lock_guard<std::mutex> lock(blob_mutex_);
+  if (!client_ptr_ || failed_blob_.defined() || !register_blob(bytes)) {
+    return;
+  }
+  ScopeGuard unregister([&] { unregister_blob(bytes); });
+  const int result =
+      client_ptr_->put_from(key, bytes.data_ptr(), bytes.nbytes(), rep_config_);
+  LOG_IF_EVERY_N(WARNING, !internal::put_succeeded(result), 100)
+      << "Mooncake encoder cache Put did not publish: " << result;
+}
+
+bool MooncakeStoreBackend::register_blob(const torch::Tensor& data) {
+  // Keep the buffer alive until registration is confirmed.
+  failed_blob_ = data;
+  if (client_ptr_->register_buffer(data.data_ptr(), data.nbytes()) == 0) {
+    failed_blob_.reset();
+    return true;
+  }
+  LOG(ERROR) << "Disabling Encoder Store I/O after registration failure";
+  return false;
+}
+
+void MooncakeStoreBackend::unregister_blob(const torch::Tensor& data) noexcept {
+  if (client_ptr_->unregister_buffer(data.data_ptr()) == 0) {
+    return;
+  }
+  LOG(ERROR) << "Disabling Encoder Store I/O after deregistration failure";
+  failed_blob_ = data;
+}
+
 void MooncakeStoreBackend::unregister_ranges() {
   if (client_ptr_ == nullptr) {
     return;
@@ -405,18 +431,11 @@ void MooncakeStoreBackend::unregister_ranges() {
   for (auto range_it = registered_ranges_.rbegin();
        range_it != registered_ranges_.rend();
        ++range_it) {
-    try {
-      const int unregister_result =
-          client_ptr_->unregister_buffer(range_it->address);
-      if (unregister_result != 0) {
-        LOG(WARNING) << "Failed to unregister Mooncake Host tensor: result="
-                     << unregister_result;
-      }
-    } catch (const std::exception& error) {
-      LOG(WARNING) << "Failed to unregister Mooncake Host tensor: "
-                   << error.what();
-    } catch (...) {
-      LOG(WARNING) << "Failed to unregister Mooncake Host tensor unexpectedly.";
+    const int unregister_result =
+        client_ptr_->unregister_buffer(range_it->address);
+    if (unregister_result != 0) {
+      LOG(WARNING) << "Failed to unregister Mooncake Host tensor: result="
+                   << unregister_result;
     }
   }
   registered_ranges_.clear();

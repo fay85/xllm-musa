@@ -413,11 +413,28 @@ void CollectiveCommunicator::create_process_groups(
     }
   }
 
+  const int32_t tp_cp_size = world_size / dp_size;
+  const auto create_tp_cp_group = [&] {
+    const int32_t group_index = global_rank / tp_cp_size;
+    tp_cp_group_ = create_process_group(
+        global_rank,
+        world_size,
+        tp_cp_size,
+        port + group_index + 1,
+        /*trans=*/false,
+        get_context_parallel_group_host(group_index * tp_cp_size, host),
+        "tp_cp_group",
+        device);
+    parallel_args_->tp_cp_group_ = tp_cp_group_.get();
+    port += dp_size;
+  };
 #if defined(USE_NPU)
-  if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "ATB") {
-    if (::xllm::KernelConfig::get_instance().enable_mega_moe()) {
-      const int32_t attn_tp_size = world_size / (dp_size * cp_size);
-      const int32_t moe_ep_port = port + 1 + (cp_size > 1 ? attn_tp_size : 0);
+  if (uses_atb_backend) {
+    const int32_t cp_ports = cp_size > 1 ? tp_cp_size / cp_size : 0;
+    const bool needs_moe_ep =
+        ::xllm::KernelConfig::get_instance().enable_mega_moe();
+    if (needs_moe_ep) {
+      const int32_t moe_ep_port = port + 1 + cp_ports;
       moe_ep_group_ = create_process_group(global_rank,
                                            world_size,
                                            ep_size,
@@ -454,6 +471,10 @@ void CollectiveCommunicator::create_process_groups(
                                        "cp_group",
                                        device);
       parallel_args_->cp_group_ = cp_group_.get();
+    }
+    if (needs_tp_cp_group_ && tp_cp_size > 1) {
+      port += cp_ports + (needs_moe_ep ? 1 : 0);
+      create_tp_cp_group();
     }
     return;
   }
@@ -716,19 +737,7 @@ void CollectiveCommunicator::create_process_groups(
     } else if (dp_size == 1) {
       parallel_args_->tp_cp_group_ = process_group_.get();
     } else {
-      const int32_t tp_cp_size = world_size / dp_size;
-      const int32_t group_index = global_rank / tp_cp_size;
-      tp_cp_group_ = create_process_group(
-          global_rank,
-          world_size,
-          tp_cp_size,
-          port + group_index + 1,
-          false,
-          get_context_parallel_group_host(group_index * tp_cp_size, host),
-          "tp_cp_group",
-          device);
-      parallel_args_->tp_cp_group_ = tp_cp_group_.get();
-      port += dp_size;
+      create_tp_cp_group();
     }
   }
 

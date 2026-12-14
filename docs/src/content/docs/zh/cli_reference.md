@@ -40,7 +40,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `backend` | `string` | `""` | 后端模型类型；`llm` 表示纯文本模型，`vlm` 表示多模态模型，`dit` 表示扩散模型。 |
 | `task` | `string` | `"generate"` | 模型任务类型，例如 `generate`、`embed`、`mm_embed`。 |
 | `limit_image_per_prompt` | `int32` | `8` | 每个 prompt 允许的最大图片数量，仅用于多模态模型。 |
-| `max_encoder_cache_size` | `int64` | `0` | 每个 worker 的 encoder cache 最大显存大小，单位 MB；`0` 表示禁用 encoder cache。 |
+| `max_encoder_cache_size` | `int64` | `-1` | 每个 worker 的 Encoder HBM Cache 上限，单位 MiB；独立 E 默认按 `max_memory_utilization` 和 send pool 预算自动计算，其他角色默认 256 MiB；`0` 表示禁用。 |
 | `reasoning_parser` | `string` | `""` | reasoning 交互解析器，例如 `auto`、`glm45`、`glm47`、`glm5`、`qwen3`、`qwen35`、`deepseek-r1`。 |
 | `tool_call_parser` | `string` | `""` | tool-call 交互解析器，例如 `auto`、`qwen25`、`qwen3`、`qwen35`、`qwen3_coder`、`kimi_k2`、`deepseekv3`、`deepseekv32`、`deepseekv4`、`glm45`、`glm47`、`glm5`。 |
 | `enable_qwen3_reranker` | `bool` | `false` | 是否启用 Qwen3 reranker。 |
@@ -96,6 +96,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
 | `max_host_memory_utilization` | `double` | `0.0` | Host cache 与 Store 的内存使用率上限，取值 [0, 1]。优先使用 cgroup 限额。仅在确认整个层级均无限额时使用宿主机内存。cgroup v1 通过 `memory.stat` 确认，v2 要求整个层级可见。大于 0 时启用 Host cache。 |
 | `store_memory_utilization` | `double` | `0.0` | 基础 Host cache 之外的预算中用于贡献给 Mooncake Store 的比例，取值 [0, 1)。大于 0 时启用 Store。 |
+| `encoder_host_cache_ratio` | `double` | `0.0` | E 与 P 合设时，扣除基础缓存和 Store 后的 Host 富余预算中分给 Encoder Cache 的比例，取值 [0, 1)。0 关闭 Encoder Host Cache。独立 E 忽略此参数。 |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store 协议，例如 `tcp`、`rdma`。 |
 | `store_rdma_devices` | `string` | `""` | xLLM Worker 内嵌 Store client 使用的 RDMA HCA 列表，多个设备以逗号分隔；空值表示由 Mooncake 自动发现。 |
 | `store_master_server_address` | `string` | `""` | Store master 地址。单机模式使用 `IP:Port`；etcd 高可用模式使用 `etcd://IP:Port;IP:Port;...`。 |

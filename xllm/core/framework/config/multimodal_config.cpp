@@ -79,9 +79,10 @@ DEFINE_int32(
     "visual attention chunking.");
 
 DEFINE_int64(max_encoder_cache_size,
-             xllm::kDefaultEncoderCacheMiB,
-             "Encoder HBM cache MiB per worker. 0 disables; -1 auto-sizes "
-             "single-rank E (up to 4096 MiB) and uses 256 MiB otherwise.");
+             -1,
+             "Encoder HBM cache MiB per worker. 0 disables; -1 uses the "
+             "E device budget after reserving the embedding send pool, and "
+             "defaults to 256 MiB for other roles.");
 
 DEFINE_int64(max_processor_cache_items,
              256,

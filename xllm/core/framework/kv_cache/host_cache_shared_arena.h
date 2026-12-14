@@ -43,6 +43,7 @@ class HostCacheSharedArena final {
   static size_t tensor_bytes(const std::vector<int64_t>& dims,
                              torch::ScalarType dtype);
   size_t payload_bytes() const noexcept { return payload_bytes_; }
+  void lock(bool acquire) const;
   torch::Tensor allocate(const std::vector<int64_t>& dims,
                          torch::ScalarType dtype);
 

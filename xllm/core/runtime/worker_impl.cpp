@@ -1017,7 +1017,7 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
   return {available_memory + torch_cache, total_memory};
 }
 
-int64_t WorkerImpl::cache_budget_bytes() {
+int64_t WorkerImpl::device_cache_budget_bytes() {
   auto [available, total] = estimate_kv_cache_capacity();
   GAUGE_SET(weight_size_in_kilobytes, (total - available) / 1024);
   GAUGE_SET(total_memory_size_in_kilobytes, total / 1024);
@@ -1037,6 +1037,11 @@ int64_t WorkerImpl::cache_budget_bytes() {
   if (options_.max_cache_size() > 0) {
     available = std::min(available, options_.max_cache_size());
   }
+  return available;
+}
+
+int64_t WorkerImpl::cache_budget_bytes() {
+  int64_t available = device_cache_budget_bytes();
   return available - (options_.task_type() != "mm_embed" &&
                               model_->cache_multimodal_embeddings()
                           ? options_.encoder_cache_bytes()
@@ -3497,12 +3502,23 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
     // Explicit-capacity callers can place independent arenas in one process.
     host_cache_instance_key += ":node=" + std::to_string(options_.node_rank());
   }
+  const bool encoder_host_cache_enabled =
+      options_.vlm_encoder_host_cache_enabled() &&
+      model_->cache_multimodal_embeddings();
+  CHECK(!encoder_host_cache_enabled || dp_local_size == 1 ||
+        parallel_args_.tp_cp_group_ != nullptr)
+      << "Encoder Host cache requires a TP x CP process group.";
   HierarchyKVCacheTransfer::Options transfer_options;
   transfer_options
       .kv_split_full_domain_size(static_cast<int32_t>(dp_local_size))
       .kv_split_size(parallel_args.kv_split_size_effective())
       .max_host_memory_utilization(options_.max_host_memory_utilization())
       .store_memory_utilization(options_.store_memory_utilization())
+      .encoder_host_cache_ratio(encoder_host_cache_enabled
+                                    ? options_.encoder_host_cache_ratio()
+                                    : 0.0)
+      .encoder_cache_bytes(
+          encoder_host_cache_enabled ? options_.encoder_cache_bytes() : 0)
       .host_block_counts(options_.host_block_counts())
       .instance_role(options_.instance_role())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
@@ -3513,6 +3529,7 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
       .store_metadata_server(options_.store_metadata_server())
       .store_local_hostname(options_.store_local_hostname())
       .store_namespace(options_.model_id())
+      .encoder_dtype(dtype_)
       .store_worker_id(worker_id)
       .host_cache_world_size(options_.world_size())
       .host_cache_local_rank(host_cache_local_rank)

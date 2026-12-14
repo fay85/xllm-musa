@@ -359,6 +359,7 @@ class WorkerImpl {
   KVCacheCapacity estimate_model_cache_capacity(
       const KVCacheEstimateOptions& estimate) const;
   virtual KVCacheCapacity profile_cache_capacity();
+  int64_t device_cache_budget_bytes();
   int64_t cache_budget_bytes();
   KVCacheShape make_cache_shape(const KVCacheCapacity& capacity) const;
   CacheBlockCounts allocated_hbm_blocks(const KVCacheShape& shape) const;

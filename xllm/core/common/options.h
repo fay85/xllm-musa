@@ -73,8 +73,8 @@ class Options {
   // Embedding send pool capacity in MiB.
   PROPERTY(int64_t, embedding_send_pool_size) = 4096;
 
-  // Encoder HBM cache MiB; 0 disables, -1 selects automatic sizing.
-  PROPERTY(int64_t, max_encoder_cache_size) = kDefaultEncoderCacheMiB;
+  // Encoder HBM cache MiB; 0 disables, -1 uses role-specific sizing.
+  PROPERTY(int64_t, max_encoder_cache_size) = -1;
 
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;
@@ -204,6 +204,7 @@ class Options {
 
   PROPERTY(double, max_host_memory_utilization) = 0.0;
   PROPERTY(double, store_memory_utilization) = 0.0;
+  PROPERTY(double, encoder_host_cache_ratio) = 0.0;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 

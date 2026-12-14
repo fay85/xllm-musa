@@ -675,8 +675,16 @@ struct BlockCopyInput {
 };
 
 class ImageEncodeStats;
+class EncoderHostCache;
+class ProcessGroup;
 
 struct MultiModalInput {
+  // Worker-local resources; never transported with the request.
+  mutable EncoderHostCache* encoder_host_cache = nullptr;
+  mutable ProcessGroup* encoder_group = nullptr;
+  mutable const torch::Device* encoder_device = nullptr;
+  mutable int64_t encoder_embedding_dim = 0;
+  bool encoder_driver_only = false;
   // multimodal
   mutable MMBatchData mm_data;
 

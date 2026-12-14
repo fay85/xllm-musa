@@ -40,7 +40,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `backend` | `string` | `""` | Backend model type: `llm` for text-only models, `vlm` for multimodal models, or `dit` for diffusion models. |
 | `task` | `string` | `"generate"` | Model task, for example `generate`, `embed`, or `mm_embed`. |
 | `limit_image_per_prompt` | `int32` | `8` | Maximum number of images per prompt. Only applies to multimodal models. |
-| `max_encoder_cache_size` | `int64` | `0` | Maximum GPU/NPU memory size in MB for the encoder cache per worker. `0` disables the encoder cache. |
+| `max_encoder_cache_size` | `int64` | `-1` | Encoder HBM cache cap per worker in MiB. Independent E defaults to a budget derived from `max_memory_utilization` after reserving the send pool. Other roles default to 256 MiB. `0` disables the encoder cache. |
 | `reasoning_parser` | `string` | `""` | Reasoning parser, for example `auto`, `glm45`, `glm47`, `glm5`, `qwen3`, `qwen35`, or `deepseek-r1`. |
 | `tool_call_parser` | `string` | `""` | Tool-call parser, for example `auto`, `qwen25`, `qwen3`, `qwen35`, `qwen3_coder`, `kimi_k2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `glm45`, `glm47`, or `glm5`. |
 | `enable_qwen3_reranker` | `bool` | `false` | Whether to enable the Qwen3 reranker. |
@@ -96,6 +96,7 @@ For deployments that relied on the previous 8 GiB default, set `--prefill_layerw
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `max_host_memory_utilization` | `double` | `0.0` | Memory utilization ceiling in [0, 1] for Host cache and Store. Uses finite cgroup limits. Host memory sizing requires an unlimited hierarchy, verified through `memory.stat` on cgroup v1 or full hierarchy visibility on cgroup v2. A positive value enables Host cache. |
 | `store_memory_utilization` | `double` | `0.0` | Fraction of the budget beyond base Host cache contributed to Mooncake Store, in [0, 1). A positive value enables Store. |
+| `encoder_host_cache_ratio` | `double` | `0.0` | Fraction of surplus Host memory after base caches and Store reserved for encoder embeddings in colocated VLM, in [0, 1). Zero disables the encoder Host cache. Independent E ignores this ratio. |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store protocol, for example `tcp` or `rdma`. |
 | `store_rdma_devices` | `string` | `""` | Comma-separated RDMA HCAs for the embedded xLLM Store client. Empty means Mooncake auto-discovery. |
 | `store_master_server_address` | `string` | `""` | Store master address. Use `IP:Port` in standalone mode or `etcd://IP:Port;IP:Port;...` in etcd-backed HA mode. |

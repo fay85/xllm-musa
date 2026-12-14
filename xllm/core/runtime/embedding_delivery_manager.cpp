@@ -23,7 +23,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -36,9 +35,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include <c10/core/DeviceGuard.h>
 
-#include "core/common/constants.h"
 #include "core/framework/embedding_transfer/mooncake_embedding_transfer.h"
-#include "core/platform/device.h"
 #endif
 
 namespace xllm {
@@ -129,7 +126,10 @@ std::pair<std::unique_ptr<EmbeddingDeliveryManager>, int64_t>
 EmbeddingDeliveryManager::create(
     [[maybe_unused]] const torch::Device& device,
     const runtime::Options& options,
-    [[maybe_unused]] size_t max_inflight_deliveries) {
+    [[maybe_unused]] size_t max_inflight_deliveries,
+    [[maybe_unused]] int64_t encoder_cache_bytes,
+    [[maybe_unused]] int64_t send_pool_capacity_bytes,
+    [[maybe_unused]] int64_t device_budget_bytes) {
   const double utilization = options.max_memory_utilization();
   if (!(utilization > 0.0 && utilization <= 1.0)) {
     LOG(ERROR) << "max_memory_utilization must be in (0, 1]";
@@ -149,42 +149,25 @@ EmbeddingDeliveryManager::create(
   if (!transfer) {
     return {};
   }
-  const int64_t send_bytes = options.embedding_send_pool_size() * kBytesPerMiB;
-
-  Device encoder_device(device);
-  Device::empty_cache(encoder_device.index());
-  const int64_t total_bytes = encoder_device.total_memory();
-  const int64_t free_bytes = encoder_device.free_memory();
-  // Keep runtime headroom and reserve the enabled encoder cache at its limit.
-  const int64_t headroom_bytes =
-      static_cast<int64_t>(std::ceil(total_bytes * (1.0 - utilization)));
-  const int64_t available_bytes =
-      std::max<int64_t>(0, free_bytes - headroom_bytes);
-  const int64_t send_reserve =
-      send_bytes == 0 ? available_bytes / 2 : send_bytes;
-  const int64_t encoder_cache_bytes =
-      options.encoder_cache_bytes(available_bytes - send_reserve);
   const int64_t budget_bytes =
-      std::max<int64_t>(0, available_bytes - encoder_cache_bytes);
-  const int64_t capacity_bytes = send_bytes == 0 ? budget_bytes : send_bytes;
-  if (capacity_bytes <= 0 || capacity_bytes > budget_bytes) {
+      std::max<int64_t>(0, device_budget_bytes - encoder_cache_bytes);
+  if (send_pool_capacity_bytes <= 0 ||
+      send_pool_capacity_bytes > budget_bytes) {
     LOG(ERROR) << "Embedding send pool will not fit on device "
-               << encoder_device.index()
-               << ": requested_bytes=" << capacity_bytes
+               << device.index()
+               << ": requested_bytes=" << send_pool_capacity_bytes
                << ", budget_bytes=" << budget_bytes
-               << ", free_bytes=" << free_bytes
-               << ", headroom_bytes=" << headroom_bytes
                << ", encoder_cache_bytes=" << encoder_cache_bytes;
     return {};
   }
 
-  LOG(INFO) << "Allocating embedding send pool on device "
-            << encoder_device.index() << ": capacity_bytes=" << capacity_bytes
+  LOG(INFO) << "Allocating embedding send pool on device " << device.index()
+            << ": capacity_bytes=" << send_pool_capacity_bytes
             << ", budget_bytes=" << budget_bytes
-            << ", automatic=" << (send_bytes == 0);
+            << ", encoder_cache_bytes=" << encoder_cache_bytes;
   auto pool = std::make_unique<EmbeddingSendPool>(
       MooncakeEmbeddingTransfer::build_slab_options(
-          transfer, capacity_bytes, device));
+          transfer, send_pool_capacity_bytes, device));
   return {std::make_unique<EmbeddingDeliveryManager>(
               max_inflight_deliveries, std::move(pool), std::move(transfer)),
           encoder_cache_bytes};

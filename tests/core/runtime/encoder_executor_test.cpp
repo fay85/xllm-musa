@@ -16,14 +16,18 @@ limitations under the License.
 #include "core/runtime/encoder_executor.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <vector>
 
 #include "core/common/metrics.h"
+#include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "processors/processor_cache.h"
 
 namespace xllm {
@@ -248,6 +252,197 @@ TEST_F(MMCacheLookupMetricsTest, DisabledEncoderCacheDoesNotCountLookups) {
                        /*encoder_samples=*/0);
 }
 
+TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
+  const std::string name = "encoder-host-test:" + std::to_string(getpid());
+  EncoderHostCache writer(name,
+                          "test-model",
+                          /*local_rank=*/0,
+                          /*local_world_size=*/2,
+                          /*bytes=*/256 * 1024);
+  EncoderHostCache reader(name,
+                          "test-model",
+                          /*local_rank=*/1,
+                          /*local_world_size=*/2,
+                          /*bytes=*/0);
+  auto item =
+      make_item(MMType::IMAGE, /*offset=*/0, torch::tensor({true}), /*key=*/31);
+  item.add("pixel_values", torch::ones({1, 2}));
+  const MMData request(MMType::IMAGE, MMItemVec{item});
+  EncoderExecutor executor(/*max_cache_bytes=*/0, /*single_rank=*/true);
+  const auto embedding = torch::full({1, 2}, 3.0);
+  auto first = schedule(request, /*computed=*/0, /*query_length=*/1);
+  first.multimodal.encoder_host_cache = &writer;
+  executor.prepare(first, [&](const ModelInputParams&) -> MMDict {
+    return {{"image|embedding", std::vector{embedding}}};
+  });
+  const auto& key = item.state().schedule_data().key;
+  reader.insert(key, MMType::IMAGE, torch::zeros_like(embedding));
+  EXPECT_FALSE(reader.lookup(key, MMType::VIDEO).defined());
+  auto wrong_dim = schedule(request, /*computed=*/0, /*query_length=*/1);
+  wrong_dim.multimodal.encoder_host_cache = &reader;
+  wrong_dim.multimodal.encoder_embedding_dim = 3;
+  bool reencoded = false;
+  executor.prepare(wrong_dim, [&](const ModelInputParams&) -> MMDict {
+    reencoded = true;
+    return {{"image|embedding", std::vector{torch::ones({1, 3})}}};
+  });
+  EXPECT_TRUE(reencoded);
+
+  auto second = schedule(request, /*computed=*/0, /*query_length=*/1);
+  second.multimodal.encoder_host_cache = &reader;
+  second.multimodal.encoder_embedding_dim = 2;
+  executor.prepare(second, [](const ModelInputParams& inputs) -> MMDict {
+    EXPECT_TRUE(inputs.multimodal.mm_data.data().empty());
+    return {};
+  });
+  EXPECT_TRUE(torch::equal(
+      second.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
+      embedding));
+
+  // These keys map to different slots. Wrapping the payload alone evicts key.
+  const auto large = torch::ones({1, 60000}, torch::kFloat16);
+  XXH3Key another = key;
+  another.data[0] = 32;
+  writer.insert(another, MMType::IMAGE, large);
+  another.data[0] = 33;
+  writer.insert(another, MMType::IMAGE, large);
+  EXPECT_FALSE(reader.lookup(key, MMType::IMAGE).defined());
+  EXPECT_TRUE(torch::equal(reader.lookup(another, MMType::IMAGE), large));
+
+  EncoderHostCache lru(name + "-lru",
+                       "test-model",
+                       /*local_rank=*/0,
+                       /*local_world_size=*/1,
+                       /*bytes=*/192 * 1024);
+  const auto small = torch::ones({1, 16}, torch::kFloat16);
+  XXH3Key first_key = key;
+  first_key.data[0] = 40;
+  XXH3Key second_key = key;
+  second_key.data[0] = 41;
+  XXH3Key third_key = key;
+  third_key.data[0] = 42;
+  lru.insert(first_key, MMType::IMAGE, small);
+  lru.insert(second_key, MMType::IMAGE, small);
+  EXPECT_TRUE(lru.lookup(first_key, MMType::IMAGE).defined());
+  lru.insert(third_key, MMType::IMAGE, small);
+  EXPECT_TRUE(lru.lookup(first_key, MMType::IMAGE).defined());
+  EXPECT_FALSE(lru.lookup(second_key, MMType::IMAGE).defined());
+  EXPECT_TRUE(lru.lookup(third_key, MMType::IMAGE).defined());
+  const auto oversized = torch::ones({1, 65536}, torch::kFloat16);
+  lru.insert(second_key, MMType::IMAGE, oversized);
+  EXPECT_TRUE(lru.lookup(first_key, MMType::IMAGE).defined());
+  EXPECT_TRUE(lru.lookup(third_key, MMType::IMAGE).defined());
+  for (int32_t i = 0; i < 64; ++i) {
+    first_key.data[0] = i;
+    lru.insert(first_key, MMType::IMAGE, small);
+    EXPECT_TRUE(lru.lookup(first_key, MMType::IMAGE).defined());
+  }
+}
+
+TEST(EncoderExecutorTest, VlmFollowerChecksSharedHitBeforeConsensus) {
+  class Follower final : public ProcessGroup {
+   public:
+    Follower() : ProcessGroup(/*rank=*/1, /*world_size=*/2, torch::kCPU) {}
+
+    void broadcast(torch::Tensor& hits, int32_t root_rank) override {
+      EXPECT_EQ(root_rank, 0);
+      on_broadcast();
+      hits.fill_(1);
+    }
+
+    void allreduce(torch::Tensor& hits, c10d::ReduceOp op) override {
+      EXPECT_EQ(op, c10d::ReduceOp::MIN);
+      EXPECT_EQ(hits.item<int32_t>(), 1);
+      if (peer_missed) {
+        hits.zero_();
+      }
+    }
+
+    std::function<void()> on_broadcast;
+    bool peer_missed = false;
+  } group;
+
+  const std::string name = "encoder-consensus-test:" + std::to_string(getpid());
+  EncoderHostCache writer(name,
+                          "test-model",
+                          /*local_rank=*/0,
+                          /*local_world_size=*/2,
+                          /*bytes=*/256 * 1024);
+  EncoderHostCache reader(name,
+                          "test-model",
+                          /*local_rank=*/1,
+                          /*local_world_size=*/2,
+                          /*bytes=*/0);
+  EncoderExecutor executor(/*max_cache_bytes=*/0, /*single_rank=*/false);
+  const auto pixels = torch::ones({1, 2});
+  const auto embedding = -pixels;
+  for (const bool peer_missed : {false, true}) {
+    auto item = make_item(MMType::IMAGE,
+                          /*offset=*/0,
+                          torch::tensor({true}),
+                          /*key=*/peer_missed ? 32 : 31);
+    item.add("pixel_values", pixels);
+    auto params = schedule(MMData(MMType::IMAGE, MMItemVec{item}),
+                           /*computed=*/0,
+                           /*query_length=*/1);
+    params.multimodal.encoder_host_cache = &reader;
+    params.multimodal.encoder_group = &group;
+    group.peer_missed = peer_missed;
+    group.on_broadcast = [&] {
+      writer.insert(item.state().schedule_data().key, MMType::IMAGE, embedding);
+    };
+    executor.prepare(params, [&](const ModelInputParams& inputs) -> MMDict {
+      const auto raw =
+          inputs.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+      EXPECT_EQ(raw.has_value(), peer_missed);
+      return raw ? MMDict{{"image|embedding", std::vector{*raw}}} : MMDict{};
+    });
+    EXPECT_TRUE(torch::equal(
+        params.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
+        peer_missed ? pixels : embedding));
+  }
+}
+
+TEST(EncoderExecutorTest, NonDriverEncoderUsesDriverHitMask) {
+  class Follower final : public ProcessGroup {
+   public:
+    Follower() : ProcessGroup(/*rank=*/1, /*world_size=*/2, torch::kCPU) {}
+
+    void broadcast(torch::Tensor& hits, int32_t root_rank) override {
+      EXPECT_EQ(root_rank, 0);
+      ASSERT_EQ(hits.numel(), 2);
+      hits[0] = 1;
+    }
+  } group;
+
+  auto hit =
+      make_item(MMType::IMAGE, /*offset=*/0, torch::tensor({true}), /*key=*/31);
+  auto miss =
+      make_item(MMType::IMAGE, /*offset=*/1, torch::tensor({true}), /*key=*/32);
+  hit.add("pixel_values", torch::zeros({1, 2}));
+  const auto pixels = torch::ones({1, 2});
+  miss.add("pixel_values", pixels);
+  auto params = schedule(MMData(MMType::IMAGE, MMItemVec{hit, miss}),
+                         /*computed=*/0,
+                         /*query_length=*/2);
+  params.multimodal.encoder_driver_only = true;
+  params.multimodal.encoder_group = &group;
+
+  EncoderExecutor executor(/*max_cache_bytes=*/0);
+  executor.encode(params, [&](const ModelInputParams& inputs) -> MMDict {
+    const auto cold =
+        inputs.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+    EXPECT_TRUE(cold && torch::equal(*cold, pixels));
+    return {{"image|embedding", std::vector{pixels}}};
+  });
+  const auto& items =
+      params.multimodal.mm_data.mm_data_vec().front().items<MMItemVec>();
+  const auto skipped = items[0].get<torch::Tensor>("image|embedding");
+  EXPECT_TRUE(skipped && !skipped->defined());
+  EXPECT_TRUE(torch::equal(
+      items[1].get<torch::Tensor>("image|embedding").value(), pixels));
+}
+
 TEST(EncoderExecutorTest, CacheHitStillCallsEncode) {
   const auto pixels = torch::tensor({{1.0f, 2.0f}});
   auto supplied =
@@ -288,7 +483,8 @@ TEST(EncoderExecutorTest, EncodesDuplicateColdItemsOnceAcrossModalities) {
   for (int32_t pos = 0; pos < 6; ++pos) {
     const auto& [type, raw_key] = media[pos % 3];
     // Same source hash across modalities must not alias different embeddings.
-    auto item = make_item(type, pos, torch::tensor({true}), /*key=*/1);
+    auto item =
+        make_item(type, /*offset=*/pos, torch::tensor({true}), /*key=*/1);
     item.add(raw_key, torch::full({1, 2}, pos % 3 + 1.0f));
     items.emplace_back(std::move(item));
   }

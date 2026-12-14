@@ -36,6 +36,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "core/framework/embedding_transfer/mooncake_embedding_transfer.h"
 #endif
+#include "core/framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_visitor.h"
@@ -579,6 +580,14 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       sync_policy == ForwardSyncPolicy::LEGACY
           ? MultiModalInput::ImageEncodeTiming::DEVICE_IF_READY
           : MultiModalInput::ImageEncodeTiming::HOST;
+  if (hierarchy_kv_cache_transfer_) {
+    input.input_params.multimodal.encoder_host_cache =
+        hierarchy_kv_cache_transfer_->encoder_host_cache();
+    input.input_params.multimodal.encoder_group = parallel_args_.tp_cp_group_;
+    input.input_params.multimodal.encoder_device = &device_.unwrap();
+    input.input_params.multimodal.encoder_embedding_dim =
+        embedding_dim(context_.get_model_args()).value_or(0);
+  }
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, input.input_params);
   const auto image_encode_stats =

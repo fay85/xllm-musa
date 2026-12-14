@@ -208,6 +208,19 @@ HostCacheSharedArena::~HostCacheSharedArena() {
   }
 }
 
+// Independent of flock, which keeps the mapping alive across workers.
+void HostCacheSharedArena::lock(bool acquire) const {
+  struct flock region{};
+  region.l_type = acquire ? F_WRLCK : F_UNLCK;
+  region.l_whence = SEEK_SET;
+  region.l_len = 1;
+  int result;
+  do {
+    result = fcntl(fd_, F_OFD_SETLKW, &region);
+  } while (result < 0 && errno == EINTR);
+  PCHECK(result == 0);
+}
+
 size_t HostCacheSharedArena::allocation_bytes(const std::vector<int64_t>& dims,
                                               torch::ScalarType dtype) {
   return allocation_bytes(tensor_bytes(dims, dtype), /*blocks=*/1);

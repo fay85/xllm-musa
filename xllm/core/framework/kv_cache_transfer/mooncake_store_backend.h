@@ -16,8 +16,16 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
+
+#pragma push_macro("BLOCK_SIZE")
+#include <Mooncake/mooncake-store/include/real_client.h>
+#pragma pop_macro("BLOCK_SIZE")
+
+#include <torch/torch.h>
+
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -58,13 +66,21 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
   std::vector<MooncakeReplicaTier> batch_query_tiers(
       const std::vector<std::string>& keys) override;
 
+  torch::Tensor get_blob(const std::string& key, size_t limit);
+  void put_blob(const std::string& key, const torch::Tensor& bytes);
+
  private:
+  bool register_blob(const torch::Tensor& data);
+  void unregister_blob(const torch::Tensor& data) noexcept;
   void unregister_ranges();
 
  private:
-  int32_t replica_num_ = 1;
+  mooncake::ReplicateConfig rep_config_;
+  // Retain a possibly still registered buffer until the client is destroyed.
+  torch::Tensor failed_blob_;
   std::shared_ptr<mooncake::RealClient> client_ptr_;
   std::vector<StoreRegisteredRange> registered_ranges_;
+  std::mutex blob_mutex_;
 };
 
 }  // namespace xllm

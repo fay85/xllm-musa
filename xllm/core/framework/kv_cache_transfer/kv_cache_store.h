@@ -87,6 +87,8 @@ struct KVCacheStoreInitConfig {
   size_t global_segment_size = 0;
 };
 
+class MooncakeStoreBackend;
+
 class KVCacheStore final {
  public:
   KVCacheStore() = default;
@@ -94,6 +96,7 @@ class KVCacheStore final {
 
   bool init(const KVCacheStoreInitConfig& config,
             HostCacheStoreIndex store_index);
+  MooncakeStoreBackend* mooncake_backend() const;
 
   uint32_t batch_put(
       const std::vector<BlockTransferInfo>& block_transfer_info) {

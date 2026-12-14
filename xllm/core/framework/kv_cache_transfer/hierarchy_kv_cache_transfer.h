@@ -44,6 +44,8 @@ limitations under the License.
 
 namespace xllm {
 
+class EncoderHostCache;
+
 class HierarchyKVCacheTransfer final {
  public:
   using CacheHandle = uint32_t;
@@ -81,6 +83,8 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(int32_t, kv_split_size) = 1;
     PROPERTY(double, max_host_memory_utilization) = 0.0;
     PROPERTY(double, store_memory_utilization) = 0.0;
+    PROPERTY(double, encoder_host_cache_ratio) = 0.0;
+    PROPERTY(int64_t, encoder_cache_bytes) = 0;
     PROPERTY(CacheBlockCounts, host_block_counts);
     PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
@@ -91,6 +95,7 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(std::string, store_metadata_server) = "";
     PROPERTY(std::string, store_local_hostname) = "";
     PROPERTY(std::string, store_namespace) = "";
+    PROPERTY(torch::ScalarType, encoder_dtype) = torch::kBFloat16;
     PROPERTY(uint32_t, store_worker_id) = 0;
     PROPERTY(int32_t, host_cache_world_size) = 0;
     PROPERTY(int32_t, host_cache_local_rank) = 0;
@@ -113,6 +118,9 @@ class HierarchyKVCacheTransfer final {
 
   CacheHandle register_cache(CacheRegistration registration);
   bool finalize_registration();
+  EncoderHostCache* encoder_host_cache() const {
+    return encoder_host_cache_.get();
+  }
   void shutdown();
   [[nodiscard]] bool registration_finalized() const {
     return registration_finalized_;
@@ -203,6 +211,7 @@ class HierarchyKVCacheTransfer final {
   std::unique_ptr<ThreadPool> load_threadpool_;
 
   std::shared_ptr<HostCacheSharedArena> host_cache_arena_;
+  std::unique_ptr<EncoderHostCache> encoder_host_cache_;
   std::vector<CacheDomain> cache_domains_;
   int32_t my_token_stripe_ = 0;
   std::vector<size_t> local_dp_offsets_;

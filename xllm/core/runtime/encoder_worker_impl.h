@@ -62,6 +62,10 @@ class EncoderWorkerImpl final : public WorkerImpl {
   EmbeddingDeliveryManager* embedding_delivery();
 
   EncoderExecutor encoder_executor_{/*max_cache_bytes=*/0};
+  int64_t encoder_cache_bytes_ = 0;
+  int64_t encoder_device_budget_bytes_ = 0;
+  int64_t embedding_send_pool_capacity_bytes_ = 0;
+  std::unique_ptr<EncoderHostCache> encoder_host_cache_;
   std::mutex embedding_delivery_mutex_;
   // Lives until worker destruction once published.
   std::unique_ptr<EmbeddingDeliveryManager> embedding_delivery_;

@@ -37,6 +37,11 @@ DEFINE_uint32(layers_wise_copy_batchs,
               "Layer wise H2D copy batches. Graph mode waits for every copy "
               "before replay and initializes this to 1.");
 
+DEFINE_double(encoder_host_cache_ratio,
+              0.0,
+              "Fraction of the local Host cache budget reserved for encoder "
+              "embeddings in VLM. Independent E uses the entire Host budget.");
+
 DEFINE_double(
     max_host_memory_utilization,
     0.0,
@@ -113,6 +118,7 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_host_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_memory_utilization);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(encoder_host_cache_ratio);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_store_memory_only);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_rdma_devices);
@@ -127,6 +133,7 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_host_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_memory_utilization);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(encoder_host_cache_ratio);
   XLLM_CONFIG_ASSIGN_FROM_JSON(decode_store_memory_only);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_rdma_devices);
@@ -148,6 +155,8 @@ void KVCacheStoreConfig::append_config_json(
       config_json, default_config, max_host_memory_utilization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, store_memory_utilization);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, encoder_host_cache_ratio);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, decode_store_memory_only);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -178,6 +187,8 @@ void KVCacheStoreConfig::initialize() {
   CHECK_LE(max_host_memory_utilization(), 1.0);
   CHECK_GE(store_memory_utilization(), 0.0);
   CHECK_LT(store_memory_utilization(), 1.0);
+  CHECK(encoder_host_cache_ratio() >= 0.0 && encoder_host_cache_ratio() < 1.0)
+      << "encoder_host_cache_ratio must be in [0, 1) to leave Host KV space.";
   CHECK(store_memory_utilization() == 0.0 ||
         max_host_memory_utilization() > 0.0)
       << "Store requires Host cache memory.";

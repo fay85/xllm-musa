@@ -109,6 +109,8 @@ cc_test(
     :request
     :multimodal
     :encoder_cache
+    :kv_cache_transfer
+    :parallel_state
     :platform
     :util
     glog::glog

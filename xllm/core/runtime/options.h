@@ -67,18 +67,16 @@ class Options {
   // Embedding send pool capacity in MiB; 0 uses the encoder memory budget.
   PROPERTY(int64_t, embedding_send_pool_size) = 4096;
 
-  // Encoder cache cap in MiB; -1 selects a role default, 0 disables.
-  PROPERTY(int64_t, max_encoder_cache_size) = kDefaultEncoderCacheMiB;
+  // Encoder cache cap in MiB; -1 uses a role default or E's device budget.
+  PROPERTY(int64_t, max_encoder_cache_size) = -1;
 
-  // Only single-rank E uses the HBM budget left after reserving its send pool.
+  // Returns the role's resolved encoder cache budget in bytes.
   int64_t encoder_cache_bytes(int64_t auto_budget_bytes = 0) const {
     int64_t mib = max_encoder_cache_size();
     if (mib == -1) {
-      mib = instance_role() == InstanceRole::ENCODER && world_size() == 1
-                ? std::clamp<int64_t>(auto_budget_bytes / kBytesPerMiB,
-                                      0,
-                                      kMaxAutoEncoderCacheMiB)
-                : kDefaultEncoderCacheMiB;
+      return instance_role() == InstanceRole::ENCODER
+                 ? std::max<int64_t>(0, auto_budget_bytes)
+                 : kDefaultEncoderCacheMiB * kBytesPerMiB;
     }
     return mib >= 0 && mib <= std::numeric_limits<int64_t>::max() / kBytesPerMiB
                ? mib * kBytesPerMiB
@@ -213,6 +211,7 @@ class Options {
 
   PROPERTY(double, max_host_memory_utilization) = 0.0;
   PROPERTY(double, store_memory_utilization) = 0.0;
+  PROPERTY(double, encoder_host_cache_ratio) = 0.0;
 
   // Explicit capacities for in-process callers with pre-sized Host pools.
   PROPERTY(CacheBlockCounts, host_block_counts);
@@ -222,6 +221,11 @@ class Options {
 
   bool host_cache_enabled() const {
     return max_host_memory_utilization() > 0.0 || !host_block_counts().empty();
+  }
+  bool vlm_encoder_host_cache_enabled() const {
+    return max_host_memory_utilization() > 0.0 &&
+           encoder_host_cache_ratio() > 0.0 && backend() == "vlm" &&
+           task_type() == "generate" && instance_role() != InstanceRole::DECODE;
   }
   bool cache_store_enabled() const {
     return store_memory_utilization() > 0.0 || enable_kvcache_store();

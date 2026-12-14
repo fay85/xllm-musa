@@ -22,10 +22,32 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
+namespace {
+
+bool collect_unembedded(MMBatchData& data,
+                        std::vector<MMDataItem*>& candidates) {
+  for (auto& entry : data.mm_data_vec()) {
+    if (!entry.hold<MMItemVec>()) {
+      candidates.clear();
+      return false;
+    }
+    candidates.reserve(candidates.size() + entry.size());
+    for (auto& item : entry.items<MMItemVec>()) {
+      if (!item.is_embedded()) {
+        candidates.emplace_back(&item);
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 EncoderExecutor::EncoderExecutor(int64_t max_cache_bytes, bool single_rank)
     : single_rank_(single_rank) {
@@ -60,13 +82,94 @@ void EncoderExecutor::prepare(const ModelInputParams& params,
 void EncoderExecutor::encode(const ModelInputParams& params,
                              const EncodeFunction& run_encoder) {
   auto& data = params.multimodal.mm_data;
-  EncoderCache* cache =
-      !params.meta.is_graph_warmup && !data.has("audio_in_video_mask")
-          ? cache_.get()
-          : nullptr;
+  const bool use_cache =
+      !params.meta.is_graph_warmup && !data.has("audio_in_video_mask");
+  EncoderCache* cache = use_cache ? cache_.get() : nullptr;
+  auto* host = use_cache ? params.multimodal.encoder_host_cache : nullptr;
+  auto* group = params.multimodal.encoder_group;
+  const bool driver_only = use_cache && params.multimodal.encoder_driver_only;
+  const bool leader = !group || group->rank() == 0;
+  std::vector<MMDataItem*> candidates;
+  if (host || driver_only) {
+    if (!collect_unembedded(data, candidates)) {
+      host = nullptr;
+    }
+  }
   if (cache != nullptr) {
     EncoderCacheLookupVisitor lookup(cache);
     CHECK(data.foreach (lookup));
+  }
+  if (!candidates.empty()) {
+    auto hits =
+        torch::zeros({static_cast<int64_t>(candidates.size())}, torch::kInt32);
+    int32_t* mask = hits.data_ptr<int32_t>();
+    const auto lookup_host = [&](MMDataItem& item) {
+      if (host && !item.is_embedded()) {
+        auto value =
+            host->lookup(item.state().schedule_data().key, item.type());
+        if (value.defined() && value.size(0) == item.state().mm_token_num() &&
+            (params.multimodal.encoder_embedding_dim <= 0 ||
+             value.size(1) == params.multimodal.encoder_embedding_dim)) {
+          item.add(get_embedding_key(item.type()), std::move(value));
+        }
+      }
+      return item.is_embedded();
+    };
+    if (leader) {
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        mask[i] = lookup_host(*candidates[i]);
+      }
+    }
+    if (group && group->world_size() > 1) {
+      // Only the leader reads Store and publishes hits to shared Host memory.
+      auto device_hits = hits.to(group->device());
+      group->broadcast(device_hits);
+      if (!leader) {
+        hits = device_hits.cpu();
+        mask = hits.data_ptr<int32_t>();
+        if (!driver_only) {
+          for (size_t i = 0; i < candidates.size(); ++i) {
+            mask[i] = mask[i] && lookup_host(*candidates[i]);
+          }
+          device_hits = hits.to(group->device());
+        }
+      }
+      if (!driver_only) {
+        // Another DP can evict a hit before a follower reads it. Re-encode on
+        // all ranks if any rank no longer has the embedding.
+        group->allreduce(device_hits, c10d::ReduceOp::MIN);
+        hits = device_hits.cpu();
+        mask = hits.data_ptr<int32_t>();
+      }
+    }
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      auto& item = *candidates[i];
+      const std::string key = get_embedding_key(item.type());
+      if (!mask[i]) {
+        item.mutable_data().erase(key);
+        continue;
+      }
+      if (!item.is_embedded()) {
+        // Non-driver E ranks only need to skip this item, not deliver it.
+        CHECK(driver_only && !leader);
+        item.add(key, torch::Tensor{});
+        continue;
+      }
+      auto embedding = item.get<torch::Tensor>(key).value();
+      // VLM gather and E driver delivery both expect device tensors. Copy CPU
+      // hits here so the HBM cache can retain them as well.
+      if (embedding.is_cpu() && params.multimodal.encoder_device) {
+        embedding = embedding.to(*params.multimodal.encoder_device);
+        if (cache) {
+          embedding =
+              cache
+                  ->insert_read_only(
+                      item.state().schedule_data().key, embedding, item.type())
+                  .value_or(embedding);
+        }
+        item.mutable_data().insert_or_assign(key, std::move(embedding));
+      }
+    }
   }
   // Only duplicate cold items need a rebuilt encoder batch.
   std::optional<MMBatchData> original;
@@ -76,7 +179,7 @@ void EncoderExecutor::encode(const ModelInputParams& params,
     }
   });
   std::vector<std::pair<MMDataItem*, size_t>> destinations;
-  if (cache != nullptr && single_rank_) {
+  if ((cache != nullptr || host != nullptr) && single_rank_) {
     std::unordered_map<EncoderCache::Key, size_t, EncoderCache::KeyHash> by_key;
     for (auto& entry : data.mm_data_vec()) {
       if (!entry.hold<MMItemVec>()) {
@@ -114,9 +217,21 @@ void EncoderExecutor::encode(const ModelInputParams& params,
   CHECK(inputs.finish(data));
 
   MMDict outputs = run_encoder(params);
+  candidates.clear();
+  if (host && leader) {
+    CHECK(collect_unembedded(data, candidates));
+  }
   EncoderOutputScatterVisitor scatter(outputs, cache);
   CHECK(data.foreach (scatter));
   CHECK(scatter.finish());
+  for (const auto* item : candidates) {
+    if (!item->has("audio|ctc_ids")) {
+      host->insert(
+          item->state().schedule_data().key,
+          item->type(),
+          item->get<torch::Tensor>(get_embedding_key(item->type())).value());
+    }
+  }
 
   if (original) {
     const auto& items = data.mm_data_vec().front().items<MMItemVec>();

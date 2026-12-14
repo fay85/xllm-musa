@@ -58,7 +58,10 @@ class EmbeddingDeliveryManager final {
                                  int64_t>
   create(const torch::Device& device,
          const runtime::Options& options,
-         size_t max_inflight_deliveries);
+         size_t max_inflight_deliveries,
+         int64_t encoder_cache_bytes,
+         int64_t send_pool_capacity_bytes,
+         int64_t device_budget_bytes);
 
   struct StageOutcome {
     // True once staging takes responsibility for the producer input lifetime.

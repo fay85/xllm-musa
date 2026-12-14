@@ -112,6 +112,7 @@ void apply_runtime_kv_cache_options(const Options& source,
       << "KV cache Store requires Host cache capacity.";
   destination.max_host_memory_utilization(source.max_host_memory_utilization())
       .store_memory_utilization(source.store_memory_utilization())
+      .encoder_host_cache_ratio(source.encoder_host_cache_ratio())
       .enable_kvcache_store(source.enable_kvcache_store())
       .store_protocol(source.store_protocol())
       .store_rdma_devices(source.store_rdma_devices())
@@ -407,7 +408,8 @@ Master::Master(const Options& options, EngineType type)
     // that do not share the
     // target cache.
     const bool supports_host_offload =
-        type == EngineType::LLM || type == EngineType::VLM ||
+        type == EngineType::ENCODER || type == EngineType::LLM ||
+        type == EngineType::VLM ||
         ((type == EngineType::SSM || type == EngineType::VLMSSM) &&
          SpeculativeConfig::supports_host_kv_cache(
              options_.speculative_algorithm()));
@@ -623,6 +625,7 @@ Master::Master(const Options& options, EngineType type)
 
   if (type == EngineType::ENCODER) {
     runtime::Options eng_options = build_vlm_runtime_options(options_, devices);
+    apply_runtime_kv_cache_options(options_, eng_options);
     engine_ = std::make_unique<EncoderEngine>(eng_options);
   } else if (type == EngineType::VLM) {
     runtime::Options eng_options = build_vlm_runtime_options(options_, devices);

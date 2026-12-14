@@ -28,6 +28,8 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/framework/embedding_transfer/encoder_host_cache.h"
+#include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "core/util/net.h"
 #include "framework/config/scheduler_config.h"
 #include "framework/kv_cache/cache_layout_builder.h"
@@ -323,6 +325,8 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         << "Canonical Host cache requires host_cache_instance_key.";
 
     is_cross_node_dp_ = dp_width > local_world;
+    CHECK(!is_cross_node_dp_ || options_.encoder_host_cache_ratio() == 0.0)
+        << "Encoder Host cache is not supported for cross-node DP.";
     if (!is_cross_node_dp_) {
       if (use_budget) {
         CHECK_EQ(local_world % dp_width, 0)
@@ -557,19 +561,48 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         return payload;
       };
       int64_t groups = 0;
+      size_t encoder_bytes = 0;
       const bool arena_owner = options_.host_cache_local_rank() == 0;
       if (!use_budget) {
         payload_bytes = bytes_for_groups(/*groups=*/1);
       } else if (arena_owner) {
         const size_t page_size = host_page_size();
-        const size_t base_bytes = bytes_for_groups(base_groups);
-        CHECK_LT(base_bytes, std::numeric_limits<size_t>::max() - page_size);
+        const double encoder_ratio = options_.encoder_host_cache_ratio();
+        const size_t base_kv_bytes = bytes_for_groups(base_groups + 1);
+        size_t base_encoder_bytes = 0;
+        size_t encoder_header = 0;
+        if (encoder_ratio > 0.0) {
+          CHECK_LT(encoder_ratio, 1.0)
+              << "Encoder Host cache must leave room for KV cache.";
+          CHECK_LE(static_cast<uint64_t>(options_.encoder_cache_bytes()),
+                   std::numeric_limits<size_t>::max() /
+                       static_cast<size_t>(local_dp_count));
+          base_encoder_bytes = HostCacheSharedArena::allocation_bytes(
+              static_cast<size_t>(options_.encoder_cache_bytes()) *
+                  static_cast<size_t>(local_dp_count),
+              /*blocks=*/1);
+          base_encoder_bytes =
+              std::max(base_encoder_bytes, EncoderHostCache::min_bytes());
+          encoder_header = page_size;
+        }
+        const size_t headers = page_size + encoder_header;
+        const size_t base_bytes = base_kv_bytes + base_encoder_bytes + headers;
+        CHECK_GE(base_bytes, base_kv_bytes);
+        CHECK_GE(base_bytes, base_encoder_bytes);
+        CHECK_GE(base_bytes, headers);
         const HostCacheBudget budget =
             plan_host_cache_budget(options_.max_host_memory_utilization(),
                                    options_.store_memory_utilization(),
-                                   base_bytes + page_size);
+                                   base_bytes);
+        const size_t host_payload = budget.payload_bytes - headers;
+        CHECK_GE(host_payload, base_kv_bytes + base_encoder_bytes);
+        const size_t host_extra =
+            host_payload - base_kv_bytes - base_encoder_bytes;
+        const size_t encoder_pages = static_cast<size_t>(
+            static_cast<long double>(host_extra / page_size) * encoder_ratio);
+        encoder_bytes = base_encoder_bytes + encoder_pages * page_size;
         groups = host_cache_groups_for_budget(
-            budget.payload_bytes - page_size, base_groups, bytes_for_groups);
+            host_payload - encoder_bytes, base_groups, bytes_for_groups);
         payload_bytes = bytes_for_groups(groups);
         store_bytes = budget.store_bytes;
       }
@@ -579,6 +612,15 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
           local_world,
           payload_bytes,
           std::move(layout_signature).str());
+      if (use_budget && options_.encoder_host_cache_ratio() > 0.0) {
+        encoder_host_cache_ = std::make_unique<EncoderHostCache>(
+            options_.host_cache_instance_key() + ":encoder",
+            options_.store_namespace() + ":" +
+                c10::toString(options_.encoder_dtype()),
+            options_.host_cache_local_rank(),
+            local_world,
+            encoder_bytes);
+      }
       if (use_budget) {
         if (!arena_owner) {
           groups =
@@ -689,6 +731,12 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     kv_cache_store_ = std::make_unique<KVCacheStore>();
     CHECK(kv_cache_store_->init(store_config, std::move(store_index)))
         << "Failed to initialize Mooncake Store.";
+    if (encoder_host_cache_ &&
+        options_.store_worker_id() % options_.kv_split_full_domain_size() ==
+            0) {
+      // Use the same endpoint for this rank's Store segment and Encoder I/O.
+      encoder_host_cache_->attach_store(kv_cache_store_->mooncake_backend());
+    }
     LOG(INFO) << "[KVCacheInit] component=worker tier=store event=capacity"
               << " worker_rank=" << options_.store_worker_id()
               << " endpoint=" << store_local_hostname << " contributed_gb="
@@ -699,6 +747,22 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
               << ", kv_split_full_domain_size="
               << options_.kv_split_full_domain_size()
               << ", kv_split_size=" << options_.kv_split_size();
+  }
+  if (options_.enable_kvcache_store() && encoder_host_cache_ &&
+      options_.store_worker_id() % options_.kv_split_full_domain_size() == 0 &&
+      kv_cache_store_ == nullptr) {
+    const std::string store_local_hostname =
+        make_store_local_hostname(options_.store_local_hostname(),
+                                  options_.store_worker_id(),
+                                  is_cross_node_dp_,
+                                  options_.master_node_addr());
+    CHECK(encoder_host_cache_->init_store(
+        {.localhost_name = store_local_hostname,
+         .protocol = options_.store_protocol(),
+         .rdma_devices = options_.store_rdma_devices(),
+         .metadata_server = options_.store_metadata_server(),
+         .master_server_address = options_.store_master_server_address(),
+         .global_segment_size = 0}));
   }
   registration_finalized_ = true;
   return true;
@@ -716,6 +780,7 @@ void HierarchyKVCacheTransfer::shutdown() {
     host_kv_transfer_->drain();
     host_kv_transfer_.reset();
   }
+  encoder_host_cache_.reset();
   kv_cache_store_.reset();
   for (CacheDomain& domain : cache_domains_) {
     domain.canonical_planes.clear();
