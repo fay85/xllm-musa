@@ -21,6 +21,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <musa_fp16.h>
 #include <musa_runtime.h>
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_fp8_quant_utils.cuh"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
@@ -6396,9 +6397,9 @@ __global__ void __launch_bounds__(288) w5r_engram_hash_small_kernel(
     const int32_t* __restrict__ lookback_ids,
     int64_t lookback_depth,
     int32_t is_tree_2l = 0) {
-  __shared__ int64_t s_mapped[96];
-  __shared__ int64_t s_roll0[96 * 3];
-  __shared__ int64_t s_roll1[96 * 3];
+  __shared__ int64_t s_mapped[kW5rEngramHashSmallMaxTokens];
+  __shared__ int64_t s_roll0[kW5rEngramHashSmallMaxTokens * 3];
+  __shared__ int64_t s_roll1[kW5rEngramHashSmallMaxTokens * 3];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   for (int64_t i = tid; i < n; i += 288) {
     const int64_t tok = static_cast<int64_t>(ids[i]);
@@ -6723,6 +6724,7 @@ std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
     int64_t start,
     const std::optional<torch::Tensor>& lookback_ids) {
   const int64_t n = ids.numel();
+  CHECK_LE(n, kW5rEngramHashSmallMaxTokens);
   torch::DeviceGuard guard(ids.device());
   torch::Tensor output = torch::empty({n, 2, 24}, ids.options().dtype(torch::kInt32));
   torch::Tensor active = torch::empty({n}, ids.options().dtype(torch::kBool));

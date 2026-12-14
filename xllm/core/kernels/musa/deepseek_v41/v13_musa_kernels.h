@@ -453,6 +453,8 @@ std::pair<torch::Tensor, torch::Tensor> v13_draft_init_mhc_hidden_pre(
     const torch::Tensor& hidden_2d);
 
 // Wave 5R-7 / 5Y-3: 1-kernel fused int32 decode engram hash (supports optional lookback_ids!)
+constexpr int64_t kW5rEngramHashSmallMaxTokens = 128;
+
 std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
     const torch::Tensor& ids,
     const torch::Tensor& positions,
