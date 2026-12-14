@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/util/env_var.h"
 #include "core/util/hash_util.h"
 #include "framework/multimodal/mm_batch_data.h"
 #include "framework/tokenizer/tokenizer.h"
@@ -519,8 +520,18 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
-  const int32_t max_context_len = model_args_->max_position_embeddings();
-  int32_t prompt_token_limit = max_context_len;
+  int32_t max_context_len = model_args_->max_position_embeddings();
+  if (util::is_deepseek_v41_model_type(model_args_->model_type())) {
+    const int64_t rope_cap =
+        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 163840);
+    if (rope_cap > 0) {
+      max_context_len = static_cast<int32_t>(
+          std::min<int64_t>(max_context_len, rope_cap));
+    }
+  }
+  const int32_t stopping_max_context_len =
+      std::max<int32_t>(1, max_context_len - options_->num_speculative_tokens());
+  int32_t prompt_token_limit = stopping_max_context_len;
   if (!options_->enable_chunked_prefill()) {
     prompt_token_limit =
         std::min(prompt_token_limit, options_->max_tokens_per_batch());
@@ -563,7 +574,8 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   }
 
   std::optional<StoppingChecker> stopping_checker =
-      build_stopping_checker(sp, max_tokens, max_context_len, callback);
+      build_stopping_checker(
+          sp, max_tokens, stopping_max_context_len, callback);
   if (!stopping_checker.has_value()) {
     return nullptr;
   }

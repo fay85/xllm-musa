@@ -53,14 +53,14 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
   CHECK_LE(keys.size(0), std::numeric_limits<int32_t>::max());
   CHECK(ratio == 1 || ratio == 2);
   torch::DeviceGuard guard(query.device());
-  torch::Tensor output = torch::empty({query.size(0), keys.size(0)},
-                                      query.options().dtype(torch::kFloat32));
-  if (output.numel() == 0) {
-    return output;
+  if (query.size(0) == 0 || keys.size(0) == 0) {
+    return torch::empty({query.size(0), keys.size(0)},
+                        query.options().dtype(torch::kFloat32));
   }
   if (committed == 0) {
-    output.fill_(-std::numeric_limits<float>::infinity());
-    return output;
+    return torch::full({query.size(0), keys.size(0)},
+                       -std::numeric_limits<float>::infinity(),
+                       query.options().dtype(torch::kFloat32));
   }
   const torch::Tensor visible =
       visible_prepared.defined()
@@ -76,19 +76,19 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
   static const int64_t w6f_mate_min_q =
       util::get_int_env("XLLM_DSV41_W6F_MATE_INDEXER_MIN_Q", 16);
   if (!mate_indexer_so.empty() && query.size(0) >= w6f_mate_min_q) {
-    const ffi::Function mqa_fn =
-        get_function_from_file(mate_indexer_so, "fp8_mqa_logits_out");
-    const torch::Tensor keys_valid = keys.narrow(0, 0, committed).contiguous();
-    auto [q_fp8, w_eff, k_fp8, kv_scale] =
-        deepseek_v41_indexer_quant_fp8(query, weights, keys_valid);
-    const torch::Tensor ks =
-        torch::zeros({query.size(0)}, query.options().dtype(torch::kInt32));
     const int64_t aligned_q = ((query.size(0) + 3) / 4) * 4;
     const int64_t logits_stride = ((committed + 128 + 7) / 8) * 8;
     torch::Tensor logits_storage =
         torch::empty({aligned_q, logits_stride},
                      query.options().dtype(torch::kFloat32));
     {
+      const ffi::Function mqa_fn =
+          get_function_from_file(mate_indexer_so, "fp8_mqa_logits_out");
+      const torch::Tensor keys_valid = keys.narrow(0, 0, committed).contiguous();
+      auto [q_fp8, w_eff, k_fp8, kv_scale] =
+          deepseek_v41_indexer_quant_fp8(query, weights, keys_valid);
+      const torch::Tensor ks =
+          torch::zeros({query.size(0)}, query.options().dtype(torch::kInt32));
       TvmffiStreamGuard stream_guard(query.device());
       mqa_fn(to_ffi_tensor(q_fp8),
              to_ffi_tensor(k_fp8),
@@ -99,6 +99,8 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
              to_ffi_tensor(logits_storage),
              true);
     }
+    torch::Tensor output = torch::empty({query.size(0), keys.size(0)},
+                                        query.options().dtype(torch::kFloat32));
     output.narrow(1, 0, committed)
         .copy_(logits_storage.narrow(0, 0, query.size(0)).narrow(1, 0, committed));
     if (committed < keys.size(0)) {
@@ -120,6 +122,8 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
         query, {keys}, weights, positions, committed, ratio, aot_directory,
         visible);
   }
+  torch::Tensor output = torch::empty({query.size(0), keys.size(0)},
+                                      query.options().dtype(torch::kFloat32));
   int32_t number_keys = static_cast<int32_t>(keys.size(0));
   int32_t committed_rows = static_cast<int32_t>(committed);
   void* keys_pointer = keys.data_ptr();

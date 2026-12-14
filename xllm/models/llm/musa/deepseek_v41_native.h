@@ -4232,7 +4232,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK_EQ(dim % 2, 0);
     CHECK_GT(args_.max_position_embeddings(), 0);
     const int64_t rope_cap =
-        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 131072);
+        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 163840);
     const int64_t max_pos =
         (rope_cap > 0)
             ? std::min<int64_t>(args_.max_position_embeddings(), rope_cap)

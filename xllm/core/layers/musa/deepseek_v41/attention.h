@@ -714,25 +714,41 @@ class DeepseekV41Attention final {
               local_positions, committed, config_.ratio, cand_t, /*num_reqs=*/1);
           pf_bf16_scores = scores.defined();
         }
+        const torch::Tensor visible =
+            torch::floor_divide(local_positions + 1, config_.ratio);
+        torch::Tensor local_topk;
         if (!scores.defined()) {
           const torch::Tensor keys =
               reuse_read ? shared.index_read->materialize()
                          : DeepseekV41TokenCache(shared.index)
                                .gather(shared.index_table, committed, committed);
-          scores = indexer_->score(
-              index_query, keys, head_weights, local_positions, committed, config_.ratio);
+          const bool emit_cand = (config_.layer == config_.candidate_source);
+          local_topk = score_candidates_select_tiled(
+              index_query,
+              keys,
+              head_weights,
+              local_positions,
+              visible,
+              torch::Tensor{},
+              committed,
+              emit_cand,
+              pool,
+              emit_cand ? &shared.candidates : nullptr,
+              pf_bf16_scores);
+          if (emit_cand) {
+            shared.candidates_layer = config_.layer;
+          }
+        } else {
+          if (config_.layer == config_.candidate_source) {
+            shared.candidates = indexer_->candidates(scores,
+                                                     visible,
+                                                     config_.candidate_blocks,
+                                                     config_.candidate_block_size);
+            shared.candidates_layer = config_.layer;
+          }
+          local_topk =
+              indexer_->select(scores, visible, config_.index_topk, pool, 0, pf_bf16_scores);
         }
-        const torch::Tensor visible =
-            torch::floor_divide(local_positions + 1, config_.ratio);
-        if (config_.layer == config_.candidate_source) {
-          shared.candidates = indexer_->candidates(scores,
-                                                   visible,
-                                                   config_.candidate_blocks,
-                                                   config_.candidate_block_size);
-          shared.candidates_layer = config_.layer;
-        }
-        torch::Tensor local_topk =
-            indexer_->select(scores, visible, config_.index_topk, pool, 0, pf_bf16_scores);
         const int64_t pad = config_.index_topk - local_topk.size(1);
         CHECK_GE(pad, 0);
         if (pad > 0) {
@@ -3722,6 +3738,85 @@ class DeepseekV41Attention final {
     CHECK_EQ(shared.topk.size(0), hidden.size(0));
   }
 
+  // Tile score -> candidates -> select along the query axis when
+  // num_q * committed exceeds 32M FP32 elements (128 MiB) so ultra-long
+  // prefills (64K..160K) never spike >2 GiB transient score+logits buffers or
+  // fragment MUSACachingAllocator. Untouched (0 overhead) for <=16K and decode.
+  torch::Tensor score_candidates_select_tiled(
+      const torch::Tensor& index_query,
+      const torch::Tensor& keys,
+      const torch::Tensor& head_weights,
+      const torch::Tensor& positions,
+      const torch::Tensor& visible,
+      const torch::Tensor& visible_i32,
+      int64_t committed,
+      bool emit_candidates,
+      const std::optional<torch::Tensor>& pool,
+      std::optional<torch::Tensor>* out_candidates,
+      bool bf16_scores_guaranteed = false) const {
+    const int64_t num_q = index_query.size(0);
+    constexpr int64_t kMaxScoreElems = 32LL * 1024 * 1024;  // 128 MiB FP32
+    if (num_q <= 64 || committed <= 0 || num_q * committed <= kMaxScoreElems) {
+      const torch::Tensor scores = indexer_->score(
+          index_query, keys, head_weights, positions, committed, config_.ratio,
+          visible_i32);
+      if (emit_candidates) {
+        CHECK(out_candidates != nullptr);
+        *out_candidates = indexer_->candidates(
+            scores, visible, config_.candidate_blocks,
+            config_.candidate_block_size);
+      }
+      return indexer_->select(
+          scores, visible, config_.index_topk, pool, 0, bf16_scores_guaranteed);
+    }
+    int64_t tile_q = std::max<int64_t>(64, kMaxScoreElems / committed);
+    tile_q = std::max<int64_t>(64, (tile_q / 4) * 4);
+    torch::Tensor topk_out;
+    torch::Tensor cand_out;
+    LOG_FIRST_N(INFO, 4) << "V41_INDEXER_SCORE_TILED_ACTIVE layer="
+                         << config_.layer << " num_q=" << num_q
+                         << " committed=" << committed
+                         << " tile_q=" << tile_q
+                         << " cand=" << (emit_candidates ? 1 : 0);
+    for (int64_t q0 = 0; q0 < num_q; q0 += tile_q) {
+      const int64_t qn = std::min<int64_t>(tile_q, num_q - q0);
+      const torch::Tensor iq_t = index_query.narrow(0, q0, qn).contiguous();
+      const torch::Tensor hw_t = head_weights.narrow(0, q0, qn).contiguous();
+      const torch::Tensor pos_t = positions.narrow(0, q0, qn).contiguous();
+      const torch::Tensor vis_t = visible.narrow(0, q0, qn).contiguous();
+      const torch::Tensor vis_i32_t =
+          visible_i32.defined() ? visible_i32.narrow(0, q0, qn).contiguous()
+                                : torch::Tensor{};
+      std::optional<torch::Tensor> pool_t;
+      if (pool.has_value()) {
+        pool_t = pool->narrow(0, q0, qn).contiguous();
+      }
+      const torch::Tensor scores_t = indexer_->score(
+          iq_t, keys, hw_t, pos_t, committed, config_.ratio, vis_i32_t);
+      if (emit_candidates) {
+        const torch::Tensor cands_t = indexer_->candidates(
+            scores_t, vis_t, config_.candidate_blocks,
+            config_.candidate_block_size);
+        if (!cand_out.defined()) {
+          cand_out = torch::empty({num_q, cands_t.size(1)}, cands_t.options());
+        }
+        cand_out.narrow(0, q0, qn).copy_(cands_t);
+      }
+      const torch::Tensor topk_t = indexer_->select(
+          scores_t, vis_t, config_.index_topk, pool_t, 0,
+          bf16_scores_guaranteed);
+      if (!topk_out.defined()) {
+        topk_out = torch::empty({num_q, topk_t.size(1)}, topk_t.options());
+      }
+      topk_out.narrow(0, q0, qn).copy_(topk_t);
+    }
+    if (emit_candidates) {
+      CHECK(out_candidates != nullptr);
+      *out_candidates = std::move(cand_out);
+    }
+    return topk_out;
+  }
+
   torch::Tensor attend_prepared(const torch::Tensor& hidden,
                                 const torch::Tensor& positions,
                                 const torch::Tensor& rope_table,
@@ -4024,6 +4119,7 @@ class DeepseekV41Attention final {
                                      << " cand=" << (pool.has_value() ? 1 : 0);
               }
             }
+            torch::Tensor l_topk;
             if (!scores.defined()) {
               const torch::Tensor keys =
                   reuse_read
@@ -4036,26 +4132,36 @@ class DeepseekV41Attention final {
                             .narrow(0, r0, lrows)
                             .contiguous()
                       : torch::Tensor{};
-              scores = indexer_->score(
+              const bool emit_cand =
+                  (!cand_all_fit_pf && config_.layer == config_.candidate_source);
+              l_topk = score_candidates_select_tiled(
                   index_query,
                   keys,
                   head_weights,
                   l_pos,
+                  l_vis,
+                  l_vis_i32,
                   committed,
-                  config_.ratio,
-                  l_vis_i32);
+                  emit_cand,
+                  pool,
+                  emit_cand ? &shared.candidates : nullptr);
+              if (emit_cand) {
+                shared.candidates_layer = config_.layer;
+                shared.candidates_tp_sharded = true;
+              }
+            } else {
+              if (!cand_all_fit_pf && config_.layer == config_.candidate_source) {
+                shared.candidates =
+                    indexer_->candidates(scores,
+                                         l_vis,
+                                         config_.candidate_blocks,
+                                         config_.candidate_block_size);
+                shared.candidates_layer = config_.layer;
+                shared.candidates_tp_sharded = true;
+              }
+              l_topk =
+                  indexer_->select(scores, l_vis, config_.index_topk, pool);
             }
-            if (!cand_all_fit_pf && config_.layer == config_.candidate_source) {
-              shared.candidates =
-                  indexer_->candidates(scores,
-                                       l_vis,
-                                       config_.candidate_blocks,
-                                       config_.candidate_block_size);
-              shared.candidates_layer = config_.layer;
-              shared.candidates_tp_sharded = true;
-            }
-            torch::Tensor l_topk =
-                indexer_->select(scores, l_vis, config_.index_topk, pool);
             const int64_t pad = config_.index_topk - l_topk.size(1);
             if (pad > 0) {
               l_topk = torch::cat(
@@ -4127,32 +4233,44 @@ class DeepseekV41Attention final {
                       ? shared.index_read->materialize()
                       : DeepseekV41TokenCache(shared.index)
                             .gather(shared.index_table, committed, committed);
-              scores = indexer_->score(
-                  index_query,
-                  keys,
-                  head_weights,
-                  positions,
-                  committed,
-                  config_.ratio,
+              const torch::Tensor vis_i32 =
                   use_indexer_plan
                       ? (static_decode
                              ? indexer_plan_visible_i32_dec(
                                    positions, committed, shared)
                              : indexer_plan_visible_i32(
                                    positions, committed, shared))
-                      : torch::Tensor{});
+                      : torch::Tensor{};
+              const bool emit_cand =
+                  (!cand_all_fit_fb && config_.layer == config_.candidate_source);
+              shared.topk = score_candidates_select_tiled(
+                  index_query,
+                  keys,
+                  head_weights,
+                  positions,
+                  visible,
+                  vis_i32,
+                  committed,
+                  emit_cand,
+                  pool,
+                  emit_cand ? &shared.candidates : nullptr);
+              if (emit_cand) {
+                shared.candidates_layer = config_.layer;
+                shared.candidates_tp_sharded = false;
+              }
+            } else {
+              if (!cand_all_fit_fb && config_.layer == config_.candidate_source) {
+                shared.candidates =
+                    indexer_->candidates(scores,
+                                         visible,
+                                         config_.candidate_blocks,
+                                         config_.candidate_block_size);
+                shared.candidates_layer = config_.layer;
+                shared.candidates_tp_sharded = false;
+              }
+              shared.topk =
+                  indexer_->select(scores, visible, config_.index_topk, pool);
             }
-            if (!cand_all_fit_fb && config_.layer == config_.candidate_source) {
-              shared.candidates =
-                  indexer_->candidates(scores,
-                                       visible,
-                                       config_.candidate_blocks,
-                                       config_.candidate_block_size);
-              shared.candidates_layer = config_.layer;
-              shared.candidates_tp_sharded = false;
-            }
-            shared.topk =
-                indexer_->select(scores, visible, config_.index_topk, pool);
           }
         }
         shared.topk_layer = config_.layer;

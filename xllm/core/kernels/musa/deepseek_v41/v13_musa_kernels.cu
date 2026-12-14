@@ -1050,7 +1050,9 @@ __global__ void __launch_bounds__(256) v13_out_rope_transpose_quant128_kernel(
   const int32_t group = head >> 3;
   const int32_t local_head = head & 7;
 
-  const int64_t position = static_cast<int64_t>(positions[token]);
+  int64_t position = static_cast<int64_t>(positions[token]);
+  if (position < 0) position = 0;
+  if (position >= table_rows) position = table_rows - 1;
   const float* values = table + position * kRotary;
   const torch::BFloat16* input_row = attention + row * kHidden;
 

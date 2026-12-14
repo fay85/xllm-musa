@@ -35,6 +35,7 @@ limitations under the License.
 #include "framework/request/request_state.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/tokenizer/tokenizer.h"
+#include "core/util/env_var.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
 #include "util/utils.h"
@@ -218,8 +219,9 @@ std::optional<StoppingChecker> LLMRequestFactory::build_stopping_checker(
     }
   }
 
-  return StoppingChecker(effective_max_tokens,
-                         max_context_len - options_->num_speculative_tokens(),
+  return StoppingChecker(
+      effective_max_tokens,
+      std::max<int32_t>(1, max_context_len - options_->num_speculative_tokens()),
                          model_args_->eos_token_id(),
                          sp.ignore_eos,
                          std::move(stop_tokens),
@@ -388,7 +390,15 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
 
-  const int32_t max_context_len = model_args_->max_position_embeddings();
+  int32_t max_context_len = model_args_->max_position_embeddings();
+  if (util::is_deepseek_v41_model_type(model_args_->model_type())) {
+    const int64_t rope_cap =
+        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 163840);
+    if (rope_cap > 0) {
+      max_context_len = static_cast<int32_t>(
+          std::min<int64_t>(max_context_len, rope_cap));
+    }
+  }
 
   std::optional<std::vector<int>> encoded = encode_and_validate_prompt(
       prompt, std::move(prompt_tokens), max_context_len, sp, callback);

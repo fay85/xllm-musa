@@ -3470,6 +3470,266 @@ static W5qMbScratch& get_w5q_mb_scratch(const torch::Device& dev, musaStream_t s
   return sc;
 }
 
+__device__ __forceinline__ float compute_candidate_block_max(
+    const float* __restrict__ score_row,
+    int32_t b,
+    int32_t block_size,
+    int32_t width,
+    int64_t latest_blk) {
+  if (static_cast<int64_t>(b) == latest_blk) {
+    return INFINITY;
+  }
+  const int32_t start = b * block_size;
+  const int32_t end = min(start + block_size, width);
+  bool any_valid = false;
+  float m = -INFINITY;
+  for (int32_t c = start; c < end; ++c) {
+    const float v = score_row[c];
+    if (!(isinf(v) && v < 0.0f)) {
+      if (!any_valid || v > m || isnan(v)) {
+        m = v;
+      }
+      any_valid = true;
+    }
+  }
+  return m;
+}
+
+template <typename VisibleT>
+__global__ void __launch_bounds__(kThreads) indexer_candidates_native_wide_kernel(
+    const float* __restrict__ scores,
+    const VisibleT* __restrict__ visible,
+    bool* __restrict__ output,
+    int32_t width,
+    int32_t topk_blocks,
+    int32_t block_size,
+    int32_t num_blocks,
+    int32_t pos_ratio = 0) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+
+  const float* score_row = scores + static_cast<int64_t>(row) * width;
+  bool* out_row = output + static_cast<int64_t>(row) * width;
+
+  const int64_t vis_in = static_cast<int64_t>(visible[row]);
+  const int64_t vis_raw = (pos_ratio > 0) ? ((vis_in + 1) / pos_ratio) : vis_in;
+  int64_t vis_clamped = vis_raw;
+  if (vis_clamped < 0) vis_clamped = 0;
+  if (vis_clamped > width) vis_clamped = width;
+  const int32_t valid_len = static_cast<int32_t>(vis_clamped);
+  const int32_t active_blocks =
+      valid_len > 0 ? (valid_len + block_size - 1) / block_size : 0;
+  const int64_t latest_blk =
+      vis_raw > 0 ? (vis_raw - 1) / block_size
+                  : -((block_size - (vis_raw - 1) - 1) / block_size);
+
+  const int32_t count = min(topk_blocks, num_blocks);
+  if (active_blocks <= count) {
+    const int32_t active_end = min(active_blocks * block_size, width);
+    for (int32_t b = tid; b < active_blocks; b += kThreads) {
+      const float m =
+          compute_candidate_block_max(score_row, b, block_size, width, latest_blk);
+      uint32_t desc, low16;
+      const bool keep = float_to_desc_key_allow_posinf(m, desc, low16);
+      const int32_t start = b * block_size;
+      const int32_t end = min(start + block_size, width);
+      uint8_t* dst = reinterpret_cast<uint8_t*>(out_row) + start;
+      if (block_size == 8 && start + 8 <= width &&
+          (reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+        *reinterpret_cast<uint64_t*>(dst) =
+            keep ? 0x0101010101010101ull : 0ull;
+      } else {
+        for (int32_t c = start; c < end; ++c) {
+          out_row[c] = keep;
+        }
+      }
+    }
+    for (int32_t col = active_end + tid; col < width; col += kThreads) {
+      out_row[col] = false;
+    }
+    return;
+  }
+
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t s_wsum[8];
+  __shared__ uint32_t s_wbase[8];
+  __shared__ uint32_t s_total;
+  __shared__ uint32_t s_prefix;
+  __shared__ uint32_t s_mask;
+  __shared__ uint32_t s_remaining;
+  __shared__ uint32_t s_mode;
+  __shared__ uint32_t s_low16_nonzero;
+  __shared__ uint32_t s_ties_left;
+  __shared__ uint32_t s_tie_wcnt[kWarps];
+
+  if (tid == 0) {
+    s_prefix = 0u;
+    s_mask = 0u;
+    s_remaining = static_cast<uint32_t>(count);
+    s_mode = 0u;
+    s_low16_nonzero = 0u;
+  }
+  __syncthreads();
+
+  for (int32_t pass = 0; pass < 4; ++pass) {
+    if (pass == 2 && s_low16_nonzero == 0u) {
+      break;
+    }
+    const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+    const uint32_t prefix = s_prefix;
+    const uint32_t mask = s_mask;
+    if (tid < 256) {
+      hist[tid] = 0u;
+    }
+    __syncthreads();
+
+    uint32_t local_low16_nz = 0u;
+    for (int32_t b = tid; b < active_blocks; b += kThreads) {
+      const float m =
+          compute_candidate_block_max(score_row, b, block_size, width, latest_blk);
+      uint32_t desc, low16;
+      if (!float_to_desc_key_allow_posinf(m, desc, low16)) {
+        continue;
+      }
+      if (pass == 0) {
+        local_low16_nz |= low16;
+      }
+      if ((desc & mask) != prefix) {
+        continue;
+      }
+      atomicAdd(&hist[(desc >> shift) & 0xFFu], 1u);
+    }
+    if (pass == 0 && local_low16_nz != 0u) {
+      atomicOr(&s_low16_nonzero, local_low16_nz);
+    }
+    __syncthreads();
+
+    uint32_t bin_c = 0u;
+    uint32_t scan = 0u;
+    if (tid < 256) {
+      bin_c = hist[tid];
+      scan = bin_c;
+#pragma unroll
+      for (int32_t off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(kFullWarp, scan, off);
+        if (lane >= off) scan += up;
+      }
+      if (lane == 31) s_wsum[warp] = scan;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      uint32_t ws = (lane < 8) ? s_wsum[lane] : 0u;
+      uint32_t wi = ws;
+#pragma unroll
+      for (int32_t off = 1; off < 8; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(kFullWarp, wi, off);
+        if (lane >= off) wi += up;
+      }
+      if (lane < 8) s_wbase[lane] = wi - ws;
+      if (lane == 7) s_total = wi;
+    }
+    __syncthreads();
+    if (pass == 0 && s_total <= static_cast<uint32_t>(count)) {
+      if (tid == 0) s_mode = 1u;
+    } else if (tid < 256) {
+      const uint32_t incl = scan + s_wbase[warp];
+      const uint32_t excl = incl - bin_c;
+      const uint32_t rem = s_remaining;
+      if (excl < rem && incl >= rem) {
+        s_prefix = prefix | (static_cast<uint32_t>(tid) << shift);
+        s_mask = mask | (0xFFu << shift);
+        const uint32_t new_rem = rem - excl;
+        s_remaining = new_rem;
+        if (bin_c == new_rem) {
+          s_mode = 2u;
+        }
+      }
+    }
+    __syncthreads();
+    if (s_mode != 0u) {
+      break;
+    }
+  }
+
+  const uint32_t mode = s_mode;
+  const uint32_t thresh = s_prefix;
+  const uint32_t mask = s_mask;
+  if (tid == 0) {
+    s_ties_left = (mode == 0u) ? s_remaining : 0u;
+  }
+  __syncthreads();
+
+  const uint32_t lane_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
+  for (int32_t base = 0; base < active_blocks; base += kThreads) {
+    const uint32_t rem_ties = (mode == 0u) ? s_ties_left : 0u;
+    const int32_t b = base + tid;
+    bool valid = false;
+    uint32_t desc = 0u;
+    uint32_t low16 = 0u;
+    if (b < active_blocks) {
+      const float m =
+          compute_candidate_block_max(score_row, b, block_size, width, latest_blk);
+      valid = float_to_desc_key_allow_posinf(m, desc, low16);
+    }
+
+    bool keep = false;
+    if (mode == 1u) {
+      keep = valid;
+    } else if (mode == 2u) {
+      keep = valid && ((desc & mask) <= thresh);
+    } else {
+      keep = valid && ((desc & mask) < thresh);
+      if (rem_ties > 0u) {
+        const bool is_tie = valid && ((desc & mask) == thresh);
+        const uint32_t ballot = __ballot_sync(kFullWarp, is_tie);
+        if (lane == 0) s_tie_wcnt[warp] = static_cast<uint32_t>(__popc(ballot));
+        __syncthreads();
+        uint32_t w_off = 0u;
+#pragma unroll
+        for (int32_t w = 0; w < kWarps; ++w) {
+          if (w < warp) w_off += s_tie_wcnt[w];
+        }
+        if (is_tie) {
+          const uint32_t my_rank =
+              w_off + static_cast<uint32_t>(__popc(ballot & lane_mask));
+          if (my_rank < rem_ties) {
+            keep = true;
+          }
+        }
+        if (tid == 0) {
+          uint32_t chunk_ties = 0u;
+#pragma unroll
+          for (int32_t w = 0; w < kWarps; ++w) chunk_ties += s_tie_wcnt[w];
+          s_ties_left = (chunk_ties >= rem_ties) ? 0u : (rem_ties - chunk_ties);
+        }
+        __syncthreads();
+      }
+    }
+
+    if (b < active_blocks) {
+      const int32_t start = b * block_size;
+      const int32_t end = min(start + block_size, width);
+      uint8_t* dst = reinterpret_cast<uint8_t*>(out_row) + start;
+      if (block_size == 8 && start + 8 <= width &&
+          (reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+        *reinterpret_cast<uint64_t*>(dst) =
+            keep ? 0x0101010101010101ull : 0ull;
+      } else {
+        for (int32_t c = start; c < end; ++c) {
+          out_row[c] = keep;
+        }
+      }
+    }
+  }
+
+  const int32_t active_end = min(active_blocks * block_size, width);
+  for (int32_t col = active_end + tid; col < width; col += kThreads) {
+    out_row[col] = false;
+  }
+}
+
 template <typename VisibleT>
 __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
     const float* __restrict__ scores,
@@ -4076,7 +4336,7 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
   CHECK_GT(topk_blocks, 0);
   CHECK_GT(block_size, 0);
   const int64_t num_blocks = (scores.size(1) + block_size - 1) / block_size;
-  CHECK_LE(num_blocks, kMaxCandidateBlocks);
+  CHECK_LE(num_blocks, std::numeric_limits<int32_t>::max());
   torch::DeviceGuard guard(scores.device());
   const torch::Tensor s_contig = scores.contiguous();
   const torch::Tensor v_contig = visible.contiguous();
@@ -4086,34 +4346,70 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
     return output;
   }
   const int32_t pr = static_cast<int32_t>(pos_ratio);
-  if (v_contig.scalar_type() == torch::kInt64) {
-    indexer_candidates_native_kernel<int64_t>
-        <<<static_cast<uint32_t>(s_contig.size(0)),
-           kThreads,
-           0,
-           current_musa_stream(s_contig.device())>>>(
-            s_contig.data_ptr<float>(),
-            v_contig.data_ptr<int64_t>(),
-            output.data_ptr<bool>(),
-            static_cast<int32_t>(s_contig.size(1)),
-            static_cast<int32_t>(topk_blocks),
-            static_cast<int32_t>(block_size),
-            static_cast<int32_t>(num_blocks),
-            pr);
+  if (num_blocks <= kMaxCandidateBlocks) {
+    if (v_contig.scalar_type() == torch::kInt64) {
+      indexer_candidates_native_kernel<int64_t>
+          <<<static_cast<uint32_t>(s_contig.size(0)),
+             kThreads,
+             0,
+             current_musa_stream(s_contig.device())>>>(
+              s_contig.data_ptr<float>(),
+              v_contig.data_ptr<int64_t>(),
+              output.data_ptr<bool>(),
+              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(topk_blocks),
+              static_cast<int32_t>(block_size),
+              static_cast<int32_t>(num_blocks),
+              pr);
+    } else {
+      indexer_candidates_native_kernel<int32_t>
+          <<<static_cast<uint32_t>(s_contig.size(0)),
+             kThreads,
+             0,
+             current_musa_stream(s_contig.device())>>>(
+              s_contig.data_ptr<float>(),
+              v_contig.data_ptr<int32_t>(),
+              output.data_ptr<bool>(),
+              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(topk_blocks),
+              static_cast<int32_t>(block_size),
+              static_cast<int32_t>(num_blocks),
+              pr);
+    }
   } else {
-    indexer_candidates_native_kernel<int32_t>
-        <<<static_cast<uint32_t>(s_contig.size(0)),
-           kThreads,
-           0,
-           current_musa_stream(s_contig.device())>>>(
-            s_contig.data_ptr<float>(),
-            v_contig.data_ptr<int32_t>(),
-            output.data_ptr<bool>(),
-            static_cast<int32_t>(s_contig.size(1)),
-            static_cast<int32_t>(topk_blocks),
-            static_cast<int32_t>(block_size),
-            static_cast<int32_t>(num_blocks),
-            pr);
+    LOG_FIRST_N(INFO, 2) << "V41_NATIVE_CANDIDATES_WIDE queries="
+                         << s_contig.size(0) << " width=" << s_contig.size(1)
+                         << " num_blocks=" << num_blocks
+                         << " topk_blocks=" << topk_blocks;
+    if (v_contig.scalar_type() == torch::kInt64) {
+      indexer_candidates_native_wide_kernel<int64_t>
+          <<<static_cast<uint32_t>(s_contig.size(0)),
+             kThreads,
+             0,
+             current_musa_stream(s_contig.device())>>>(
+              s_contig.data_ptr<float>(),
+              v_contig.data_ptr<int64_t>(),
+              output.data_ptr<bool>(),
+              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(topk_blocks),
+              static_cast<int32_t>(block_size),
+              static_cast<int32_t>(num_blocks),
+              pr);
+    } else {
+      indexer_candidates_native_wide_kernel<int32_t>
+          <<<static_cast<uint32_t>(s_contig.size(0)),
+             kThreads,
+             0,
+             current_musa_stream(s_contig.device())>>>(
+              s_contig.data_ptr<float>(),
+              v_contig.data_ptr<int32_t>(),
+              output.data_ptr<bool>(),
+              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(topk_blocks),
+              static_cast<int32_t>(block_size),
+              static_cast<int32_t>(num_blocks),
+              pr);
+    }
   }
   check_musa_kernel_launch("V4.1 native 2-pass fused candidate mask expand");
   return output;

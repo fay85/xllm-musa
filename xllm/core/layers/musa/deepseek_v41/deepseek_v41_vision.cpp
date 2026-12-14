@@ -924,20 +924,26 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
     const int64_t start_img = std::min<int64_t>(rank * chunk, n_imgs);
     const int64_t end_img = std::min<int64_t>(start_img + chunk, n_imgs);
     const int64_t local_imgs = end_img - start_img;
-    torch::Tensor local_patches;
-    if (local_imgs > 0) {
-      local_patches = patches
-                          .narrow(0, start_img * per_img, local_imgs * per_img)
-                          .contiguous()
-                          .to(options_);
-    }
     if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     torch::Tensor local_out = torch::zeros({chunk * per_img, hidden_dim}, options_);
     if (local_imgs > 0) {
-      std::vector<std::pair<int64_t, int64_t>> local_grids(
-          grids.begin() + start_img, grids.begin() + end_img);
-      torch::Tensor enc = vision_forward_batch(local_patches, local_grids);
-      local_out.narrow(0, 0, local_imgs * per_img).copy_(enc);
+      // Bound per-call ViT patches to prevent VRAM spikes on large uniform batches.
+      constexpr int64_t kMaxVitChunkPatches = 8192;
+      const int64_t step_imgs =
+          std::max<int64_t>(1, kMaxVitChunkPatches / std::max<int64_t>(1, per_img));
+      for (int64_t off = 0; off < local_imgs; off += step_imgs) {
+        const int64_t cnt = std::min<int64_t>(step_imgs, local_imgs - off);
+        torch::Tensor sub_patches =
+            patches
+                .narrow(0, (start_img + off) * per_img, cnt * per_img)
+                .contiguous()
+                .to(options_);
+        std::vector<std::pair<int64_t, int64_t>> sub_grids(
+            grids.begin() + start_img + off,
+            grids.begin() + start_img + off + cnt);
+        torch::Tensor enc = vision_forward_batch(sub_patches, sub_grids);
+        local_out.narrow(0, off * per_img, cnt * per_img).copy_(enc);
+      }
     }
     torch::Tensor gathered =
         tp_group_->allgather_base_sync(local_out.contiguous())
@@ -945,70 +951,111 @@ std::vector<torch::Tensor> DeepseekV41VisionImpl::encode(
     vit_out = gathered.narrow(0, 0, n_imgs * per_img).contiguous();
     LOG_FIRST_N(INFO, 2) << "V41_W5A_VIT_DP_ACTIVE imgs=" << n_imgs
                          << " chunk=" << chunk << " world=" << world;
-  } else {
+  } else if (grids.size() == 1) {
     patches = patches.to(options_);
     if (vlm_prof) { sync_if(); prof_h2d_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
     vit_out = vision_forward_batch(patches, grids);
   }
-  if (vlm_prof) { sync_if(); prof_vit_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
 
-  // 2. Spatial downsample (ratio x ratio) per image, then batch aligner MLP
-  //    across all images in one GEMM pair.
+  // 2 & 3. Bounded-memory spatial downsample, aligner MLP, and marker interleave.
   const int64_t ratio = args_.mm_downsample_ratio();
   const int64_t hidden = args_.mm_hidden_size();
-  std::vector<torch::Tensor> unfolded_list;
-  std::vector<std::pair<int64_t, int64_t>> out_hw;
-  unfolded_list.reserve(grids.size());
-  out_hw.reserve(grids.size());
-  int64_t patch_offset = 0;
-  for (const auto& [n_h, n_w] : grids) {
-    const int64_t n_patches = n_h * n_w;
-    const int64_t h = util::ceil_div(n_h, ratio);
-    const int64_t w = util::ceil_div(n_w, ratio);
-    torch::Tensor feat = vit_out.narrow(0, patch_offset, n_patches)
-                             .reshape({n_h, n_w, hidden})
-                             .permute({2, 0, 1});
-    const int64_t pad_w = w * ratio - n_w;
-    const int64_t pad_h = h * ratio - n_h;
-    if (pad_w > 0 || pad_h > 0) {
-      feat = torch::constant_pad_nd(feat, {0, pad_w, 0, pad_h}, 0);
-    }
-    // Identical channel-major spatial windows as unfold(kernel=ratio, stride=ratio).
-    feat = feat.reshape({hidden, h, ratio, w, ratio})
-               .permute({1, 3, 0, 2, 4})
-               .reshape({h * w, hidden * ratio * ratio});
-    unfolded_list.emplace_back(std::move(feat));
-    out_hw.emplace_back(h, w);
-    patch_offset += n_patches;
-  }
-
-  torch::Tensor all_unfolded = unfolded_list.size() == 1
-                                   ? unfolded_list[0]
-                                   : torch::cat(unfolded_list, /*dim=*/0);
-  torch::Tensor aligned_all = torch::nn::functional::linear(
-      torch::gelu(
-          torch::nn::functional::linear(all_unfolded,
-                                        weights_.at("aligner.w1.weight"),
-                                        weights_.at("aligner.w1.bias"))),
-      weights_.at("aligner.w2.weight"),
-      weights_.at("aligner.w2.bias"));
-
-  // 3. Vectorized row-pair interleave + start/newline/end markers per image.
   torch::Tensor special_tokens = torch::stack({weights_.at("image_start"),
                                                weights_.at("image_newline"),
                                                weights_.at("image_end")},
                                               /*dim=*/0);
   std::vector<torch::Tensor> embeddings;
   embeddings.reserve(grids.size());
-  int64_t feat_offset = 0;
-  for (const auto& [h, w] : out_hw) {
-    const int64_t count = h * w;
-    torch::Tensor combined =
-        torch::cat({aligned_all.narrow(0, feat_offset, count), special_tokens},
-                   /*dim=*/0);
-    torch::Tensor idx = get_interleave_indices(h, w);
-    embeddings.emplace_back(combined.index_select(/*dim=*/0, idx));
-    feat_offset += count;
+
+  auto align_and_interleave =
+      [&](const torch::Tensor& vit_chunk,
+          const std::vector<std::pair<int64_t, int64_t>>& sub_grids) {
+        constexpr size_t kMaxAlignerChunkImgs = 4;
+        int64_t patch_offset = 0;
+        for (size_t base = 0; base < sub_grids.size();
+             base += kMaxAlignerChunkImgs) {
+          const size_t end =
+              std::min(sub_grids.size(), base + kMaxAlignerChunkImgs);
+          std::vector<torch::Tensor> unfolded_list;
+          std::vector<std::pair<int64_t, int64_t>> out_hw;
+          unfolded_list.reserve(end - base);
+          out_hw.reserve(end - base);
+          for (size_t idx = base; idx < end; ++idx) {
+            const auto [n_h, n_w] = sub_grids[idx];
+            const int64_t n_patches = n_h * n_w;
+            const int64_t h = util::ceil_div(n_h, ratio);
+            const int64_t w = util::ceil_div(n_w, ratio);
+            torch::Tensor feat = vit_chunk.narrow(0, patch_offset, n_patches)
+                                     .reshape({n_h, n_w, hidden})
+                                     .permute({2, 0, 1});
+            const int64_t pad_w = w * ratio - n_w;
+            const int64_t pad_h = h * ratio - n_h;
+            if (pad_w > 0 || pad_h > 0) {
+              feat = torch::constant_pad_nd(feat, {0, pad_w, 0, pad_h}, 0);
+            }
+            // Identical channel-major spatial windows as unfold(kernel=ratio, stride=ratio).
+            feat = feat.reshape({hidden, h, ratio, w, ratio})
+                       .permute({1, 3, 0, 2, 4})
+                       .reshape({h * w, hidden * ratio * ratio});
+            unfolded_list.emplace_back(std::move(feat));
+            out_hw.emplace_back(h, w);
+            patch_offset += n_patches;
+          }
+
+          torch::Tensor all_unfolded = unfolded_list.size() == 1
+                                           ? unfolded_list[0]
+                                           : torch::cat(unfolded_list, /*dim=*/0);
+          torch::Tensor aligned_all = torch::nn::functional::linear(
+              torch::gelu(
+                  torch::nn::functional::linear(all_unfolded,
+                                                weights_.at("aligner.w1.weight"),
+                                                weights_.at("aligner.w1.bias"))),
+              weights_.at("aligner.w2.weight"),
+              weights_.at("aligner.w2.bias"));
+
+          int64_t feat_offset = 0;
+          for (const auto& [h, w] : out_hw) {
+            const int64_t count = h * w;
+            torch::Tensor combined =
+                torch::cat({aligned_all.narrow(0, feat_offset, count),
+                            special_tokens},
+                           /*dim=*/0);
+            torch::Tensor idx_t = get_interleave_indices(h, w);
+            embeddings.emplace_back(combined.index_select(/*dim=*/0, idx_t));
+            feat_offset += count;
+          }
+        }
+      };
+
+  if (vit_out.defined()) {
+    if (vlm_prof) { sync_if(); prof_vit_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
+    align_and_interleave(vit_out, grids);
+  } else {
+    // Mixed-grid multi-image batch (or non-DP multi-image): run per image in
+    // original order so every image hits the fused BF16 ViT + graph path and
+    // transient ViT + aligner VRAM stays bounded (<~170 MiB) even for 64 images.
+    const bool tp2_capable =
+        vit_tp2 && tp_group_ != nullptr && tp_group_->world_size() == 8 &&
+        (args_.mm_num_attention_heads() % 2) == 0 &&
+        (args_.mm_hidden_size() % 8) == 0 &&
+        options_.dtype() == torch::kBFloat16;
+    LOG_FIRST_N(INFO, 2) << "V41_VIT_MIXED_MICROBATCH_ACTIVE imgs="
+                         << grids.size() << " total_patches=" << total_patches;
+    int64_t p_off = 0;
+    for (size_t i = 0; i < grids.size(); ++i) {
+      const auto [n_h, n_w] = grids[i];
+      const int64_t np = n_h * n_w;
+      torch::Tensor one_patch =
+          patches.narrow(0, p_off, np).contiguous().to(options_);
+      std::vector<std::pair<int64_t, int64_t>> one_grid{grids[i]};
+      const bool use_tp2_one = tp2_capable && (np * hidden * 2) <= 4100000;
+      torch::Tensor one_vit =
+          use_tp2_one ? vision_forward_batch_tp2(one_patch, one_grid)
+                      : vision_forward_batch(one_patch, one_grid);
+      align_and_interleave(one_vit, one_grid);
+      p_off += np;
+    }
+    if (vlm_prof) { sync_if(); prof_vit_ms = prof_t.elapsed_milliseconds(); prof_t.reset(); }
   }
   if (vlm_prof) {
     sync_if();

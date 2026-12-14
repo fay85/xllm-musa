@@ -133,7 +133,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                                  : "head.weight";
     const int64_t rotary = args_.qk_rope_head_dim();
     const int64_t rope_cap =
-        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 131072);
+        util::get_int_env("XLLM_DSV41_ROPE_MAX_POS", 163840);
     const int64_t length =
         (rope_cap > 0)
             ? std::min<int64_t>(args_.max_position_embeddings(), rope_cap)

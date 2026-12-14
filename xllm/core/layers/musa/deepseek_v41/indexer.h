@@ -429,8 +429,7 @@ class DeepseekV41Indexer final {
     }
     static const bool enable_native_candidates =
         util::get_bool_env("XLLM_DSV41_NATIVE_CANDIDATES", true);
-    if (enable_native_candidates &&
-        (width + block_size - 1) / block_size <= 6144) {
+    if (enable_native_candidates) {
       LOG_FIRST_N(INFO, 2) << "V41_NATIVE_CANDIDATES queries=" << scores.size(0)
                            << " width=" << width
                            << " topk_blocks=" << topk_blocks
