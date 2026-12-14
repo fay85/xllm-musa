@@ -30,12 +30,19 @@ zero risk of silently skipping NPU tests:
 3. Inspects each CPU shard's JUnit XML: any file that had a skip, failure,
    error, or zero collected tests on CPU is automatically promoted to the NPU
    lane to re-run under the caller's full NPU environment.
-4. On the NPU lane, defaults to 1 worker using the caller's device environment
-   (100% safe on shared hosts). When ``ASCEND_RT_VISIBLE_DEVICES`` explicitly
-   lists multiple dies (e.g. ``0,1,2,3``) or ``XLLM_PYTHON_TEST_NPU_WORKERS``
-   is set > 1, single-die NPU files shard across those exclusive dies while
-   multi-device files run serially with all visible dies. Setting
-   ``XLLM_PYTHON_TEST_NPU_WORKERS=1`` caps the NPU lane back to serial.
+4. On the NPU lane:
+   - If ``ASCEND_RT_VISIBLE_DEVICES`` is explicitly set, strictly respects those
+     dies (sharding single-die NPU files across them when >= 2 dies are listed).
+   - If ``ASCEND_RT_VISIBLE_DEVICES`` is unset, probes ``npu-smi info`` to
+     automatically discover healthy (``Health == OK``), process-free, low-HBM
+     dies visible in the container—using all healthy idle cards automatically on
+     dedicated CI hosts while safely skipping occupied or alarm dies on shared
+     dev machines. Falls back to a single worker using the caller's untouched
+     environment if ``npu-smi`` is unavailable or no idle dies are found.
+   - Multi-device files always run serially after single-die shards with all
+     selected healthy dies visible.
+   - ``XLLM_PYTHON_TEST_NPU_WORKERS`` caps the number of NPU workers (setting it
+     to ``1`` forces serial single-worker NPU execution without probing).
 5. Set ``XLLM_PYTHON_TEST_SERIAL=1`` to delegate verbatim to legacy serial
    ``python -m pytest -q``.
 """
@@ -87,6 +94,9 @@ _HEAVY_CPU_WEIGHT_BONUS: dict[str, int] = {
 }
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_MAX_IDLE_HBM_RATIO = 0.20
+_MAX_IDLE_AICORE_PCT = 10
+_MEM_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
 
 @dataclasses.dataclass
@@ -103,6 +113,17 @@ class ShardOutcome:
     stdout: str
     stderr: str
     promoted_files: list[Path] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass(frozen=True)
+class _NpuChipStatus:
+    npu_id: int
+    chip_id: int
+    phy_id: int
+    health_ok: bool
+    aicore_pct: int
+    hbm_used_mb: int
+    hbm_total_mb: int
 
 
 def _is_ignored_test_path(path: Path, root: Path) -> bool:
@@ -274,15 +295,160 @@ def _parse_optional_positive_int(raw: str) -> int | None:
     return max(1, value)
 
 
-def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
-    """Return ``(npu_disabled, explicit_or_requested_dies)``.
+def _parse_npu_smi_mapping(mapping_output: str) -> dict[tuple[int, int], str]:
+    """Parse ``npu-smi info -m`` into ``{(npu_id, chip_id): logic_id_str}``."""
+    mapping: dict[tuple[int, int], str] = {}
+    for line in mapping_output.splitlines():
+        tokens = line.split()
+        if len(tokens) < 4:
+            continue
+        if tokens[0].isdigit() and tokens[1].isdigit() and tokens[2].isdigit():
+            mapping[(int(tokens[0]), int(tokens[1]))] = tokens[2]
+    return mapping
 
-    Multi-die sharding is enabled ONLY when ``ASCEND_RT_VISIBLE_DEVICES``
-    explicitly lists >= 2 dies or ``XLLM_PYTHON_TEST_NPU_WORKERS`` is explicitly
-    set > 1.  When both are set, ``XLLM_PYTHON_TEST_NPU_WORKERS`` caps the
-    number of dies used (``1`` forces serial NPU execution).  Otherwise returns
-    ``(False, [])`` so the NPU lane runs safely as a single worker using the
-    caller's existing device environment.
+
+def _parse_npu_smi_idle_dies(
+    info_output: str,
+    mapping_output: str = "",
+    mounted_davinci_ids: Sequence[int] | None = None,
+) -> list[str]:
+    """Parse ``npu-smi info`` output and return healthy, idle logical device IDs.
+
+    Handles both multi-chip A3 (``NPU`` + ``Chip Phy-ID``) and single-chip 910B
+    tables, as well as process rows whose process-name column is blank.
+    """
+    chips: list[_NpuChipStatus] = []
+    busy_chips: set[tuple[int, int]] = set()
+    busy_npus: set[int] = set()
+
+    in_process_section = False
+    pending_header: tuple[int, bool] | None = None
+
+    for raw_line in info_output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|"):
+            continue
+        if "Process id" in line:
+            in_process_section = True
+            pending_header = None
+            continue
+
+        parts = [cell.strip() for cell in line.strip("|").split("|")]
+        if not in_process_section:
+            if len(parts) < 3:
+                continue
+            col0 = parts[0].split()
+            if pending_header is None:
+                # Top row of a chip block: "| <npu_id> <name> | <health> | ... |"
+                if len(col0) >= 2 and col0[0].isdigit() and parts[1].isalpha():
+                    pending_header = (int(col0[0]), parts[1].upper() == "OK")
+                continue
+
+            npu_id, health_ok = pending_header
+            pending_header = None
+            # Second row of a chip block: "| <chip_id> [<phy_id>] | <bus> | <aicore> ... <used> / <total> |"
+            if not col0 or not col0[0].isdigit():
+                continue
+            chip_id = int(col0[0])
+            phy_id = int(col0[1]) if len(col0) >= 2 and col0[1].isdigit() else npu_id
+            col2_tokens = parts[2].split()
+            aicore = int(col2_tokens[0]) if col2_tokens and col2_tokens[0].isdigit() else 0
+            ratios = _MEM_RATIO_RE.findall(parts[2])
+            if ratios:
+                hbm_used_mb, hbm_total_mb = int(ratios[-1][0]), int(ratios[-1][1])
+            else:
+                hbm_used_mb, hbm_total_mb = 0, 0
+            chips.append(
+                _NpuChipStatus(
+                    npu_id=npu_id,
+                    chip_id=chip_id,
+                    phy_id=phy_id,
+                    health_ok=health_ok,
+                    aicore_pct=aicore,
+                    hbm_used_mb=hbm_used_mb,
+                    hbm_total_mb=hbm_total_mb,
+                )
+            )
+            continue
+
+        # Process table row: "| <npu> [<chip>] | <pid> | <name_or_blank> | <mem> |"
+        if len(parts) >= 4 and parts[1].isdigit():
+            col0 = parts[0].split()
+            if len(col0) >= 2 and col0[0].isdigit() and col0[1].isdigit():
+                busy_chips.add((int(col0[0]), int(col0[1])))
+            elif len(col0) == 1 and col0[0].isdigit():
+                busy_npus.add(int(col0[0]))
+
+    if not chips:
+        return []
+
+    chip_to_logic = _parse_npu_smi_mapping(mapping_output)
+    mounted_set = set(mounted_davinci_ids) if mounted_davinci_ids is not None else None
+    mounted_sorted = sorted(mounted_set) if mounted_set is not None else None
+    phy_to_mounted_logic = {phy: str(idx) for idx, phy in enumerate(mounted_sorted)} if mounted_sorted else {}
+
+    idle_dies: list[str] = []
+    seen: set[str] = set()
+    for chip in chips:
+        if not chip.health_ok:
+            continue
+        if chip.npu_id in busy_npus or (chip.npu_id, chip.chip_id) in busy_chips:
+            continue
+        if chip.aicore_pct >= _MAX_IDLE_AICORE_PCT:
+            continue
+        if chip.hbm_total_mb > 0 and (chip.hbm_used_mb / chip.hbm_total_mb) >= _MAX_IDLE_HBM_RATIO:
+            continue
+        if mounted_set is not None and chip.phy_id not in mounted_set:
+            continue
+        logic_id = chip_to_logic.get((chip.npu_id, chip.chip_id))
+        if logic_id is None:
+            logic_id = phy_to_mounted_logic.get(chip.phy_id, str(chip.phy_id))
+        if logic_id not in seen:
+            seen.add(logic_id)
+            idle_dies.append(logic_id)
+
+    idle_dies.sort(key=int)
+    return idle_dies
+
+
+def _mounted_davinci_ids() -> list[int] | None:
+    davinci = sorted(
+        int(p.name[len("davinci") :]) for p in Path("/dev").glob("davinci[0-9]*") if p.name[len("davinci") :].isdigit()
+    )
+    return davinci if davinci else None
+
+
+def _discover_idle_npu_dies() -> list[str]:
+    """Query ``npu-smi`` for healthy, process-free NPU logical IDs in this container."""
+    try:
+        info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if info.returncode != 0 or not info.stdout:
+        return []
+
+    mapping_stdout = ""
+    try:
+        mapping = subprocess.run(["npu-smi", "info", "-m"], capture_output=True, text=True, timeout=5)
+        if mapping.returncode == 0:
+            mapping_stdout = mapping.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return _parse_npu_smi_idle_dies(info.stdout, mapping_stdout, _mounted_davinci_ids())
+
+
+def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
+    """Return ``(npu_disabled, selected_dies)``.
+
+    - Explicit ``ASCEND_RT_VISIBLE_DEVICES`` is strictly honored.
+    - When ``ASCEND_RT_VISIBLE_DEVICES`` is unset (and
+      ``XLLM_PYTHON_TEST_NPU_WORKERS != 1``), automatically discovers all
+      healthy, idle dies via ``npu-smi`` so dedicated CI hosts use every card
+      without configuration while shared dev hosts automatically skip busy or
+      alarm cards.
+    - ``XLLM_PYTHON_TEST_NPU_WORKERS`` optionally caps the die count (``1``
+      forces serial single-worker NPU execution).
     """
     req = _parse_optional_positive_int(env.get("XLLM_PYTHON_TEST_NPU_WORKERS", ""))
     visible_raw = env.get("ASCEND_RT_VISIBLE_DEVICES")
@@ -295,22 +461,18 @@ def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
             return False, []
         if req is not None:
             dies = dies[:req]
-        if len(dies) >= 2:
-            return False, dies
+        return False, dies if len(dies) >= 2 else []
+
+    if req == 1:
         return False, []
 
-    if req is not None and req >= 2:
-        davinci = sorted(
-            (
-                p.name[len("davinci") :]
-                for p in Path("/dev").glob("davinci[0-9]*")
-                if p.name[len("davinci") :].isdigit()
-            ),
-            key=int,
-        )
-        if len(davinci) >= 2:
-            return False, davinci[:req]
-    return False, []
+    idle_dies = _discover_idle_npu_dies()
+    if not idle_dies:
+        return False, []
+
+    max_auto_dies = req if req is not None else max(8, (os.cpu_count() or 8) // 8)
+    selected = idle_dies[:max_auto_dies]
+    return False, selected
 
 
 def _build_cpu_env(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -400,7 +562,12 @@ def run_python_executor_tests(
         return subprocess.run(cmd, env=environ).returncode
 
     cpu_candidates, hard_npu = classify_python_test_files(all_files)
-    npu_disabled, multi_dies = _resolve_npu_dies(environ)
+    npu_disabled, selected_dies = _resolve_npu_dies(environ)
+    npu_env = (
+        dict(environ, ASCEND_RT_VISIBLE_DEVICES=",".join(selected_dies))
+        if (not npu_disabled and selected_dies and "ASCEND_RT_VISIBLE_DEVICES" not in environ)
+        else environ
+    )
     cpu_workers = _resolve_cpu_workers(environ, len(cpu_candidates))
     cpu_shards = partition_balanced_shards(cpu_candidates, cpu_workers)
 
@@ -411,7 +578,7 @@ def run_python_executor_tests(
         len(cpu_candidates),
         len(cpu_shards),
         len(hard_npu),
-        multi_dies or ["default"] if not npu_disabled else ["cpu-only"],
+        selected_dies or ["default"] if not npu_disabled else ["cpu-only"],
     )
 
     cpu_env = _build_cpu_env(environ)
@@ -426,14 +593,14 @@ def run_python_executor_tests(
             if not files_to_run:
                 return []
             outcomes: list[ShardOutcome] = []
-            if not npu_disabled and len(multi_dies) >= 2 and len(files_to_run) >= 2:
+            if not npu_disabled and len(selected_dies) >= 2 and len(files_to_run) >= 2:
                 single_die_files, multi_dev_files = split_multi_device_files(files_to_run)
                 if single_die_files:
-                    shards = partition_balanced_shards(single_die_files, len(multi_dies))
+                    shards = partition_balanced_shards(single_die_files, len(selected_dies))
                     with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as npu_ex:
                         futs = []
-                        for idx, (die, shard) in enumerate(zip(multi_dies, shards)):
-                            die_env = dict(environ, ASCEND_RT_VISIBLE_DEVICES=die)
+                        for idx, (die, shard) in enumerate(zip(selected_dies, shards)):
+                            die_env = dict(npu_env, ASCEND_RT_VISIBLE_DEVICES=die)
                             xml = tmp_dir / f"{prefix}_die{die}_{idx}.xml"
                             cache = tmp_dir / f"cache_{prefix}_die{die}_{idx}"
                             futs.append(
@@ -456,7 +623,7 @@ def run_python_executor_tests(
                         _run_pytest_shard(
                             f"{prefix}-multidev",
                             multi_dev_files,
-                            environ,
+                            npu_env,
                             xml,
                             cache,
                             extra_pytest_args,
@@ -466,7 +633,7 @@ def run_python_executor_tests(
 
             xml = tmp_dir / f"{prefix}_serial.xml"
             cache = tmp_dir / f"cache_{prefix}_serial"
-            outcomes.append(_run_pytest_shard(prefix, files_to_run, environ, xml, cache, extra_pytest_args))
+            outcomes.append(_run_pytest_shard(prefix, files_to_run, npu_env, xml, cache, extra_pytest_args))
             return outcomes
 
         # Run CPU shards and initial hard-NPU lane concurrently.
