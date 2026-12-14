@@ -44,7 +44,11 @@ from xllm.python.model_loader import (
     gqa_head_split,
     load_causal_lm_weights,
 )
-from xllm.python.model_loader.weight_streaming import LayerWeightBinding, LayerWeightStorage
+from xllm.python.model_loader.weight_streaming import (
+    LayerWeightBinding,
+    LayerWeightStorage,
+    StreamedWeightBindings,
+)
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase
 
@@ -538,12 +542,14 @@ class Qwen3_5ForCausalLM(PyModelBase):
                 self.model._weight_storage.append_layer(layer_id, binding.tensors())
                 binding.release_to_placeholders()
 
-    def bind_streamed_weights(self) -> None:
-        """Bind fixed Native views once after storage initialization."""
-        storage = self.model._weight_storage
-        if storage is None:
-            raise RuntimeError("streamed weights require initialized Native storage")
-        for layer_id, binding in self.model._weight_bindings.items():
-            binding.bind(storage.layer_weights(layer_id))
+    def prepare_streamed_weight_bindings(
+        self, layer_slot_views: dict[int, list[list[torch.Tensor]]]
+    ) -> StreamedWeightBindings:
+        """Prepare reusable per-(layer, slot) bindings from Native slot views."""
+        layer_bindings = [
+            [binding.prepare(views) for views in layer_slot_views[layer_id]]
+            for layer_id, binding in sorted(self.model._weight_bindings.items())
+        ]
         self.model._weight_bindings.clear()
         self.model._weight_storage = None
+        return StreamedWeightBindings(layer_bindings)

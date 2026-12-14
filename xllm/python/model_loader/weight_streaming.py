@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol, cast
 
 import torch
@@ -24,7 +25,39 @@ class LayerWeightStorage(Protocol):
     """Immutable layer-weight storage contract, independent of model architecture."""
 
     def append_layer(self, layer_id: int, weights: list[torch.Tensor]) -> None: ...
-    def layer_weights(self, layer_id: int) -> list[torch.Tensor]: ...
+
+
+WeightReferences = tuple[tuple[dict[str, torch.Tensor | None], str, torch.Tensor], ...]
+
+
+def apply_weight_references(references: WeightReferences) -> None:
+    for target, name, tensor in references:
+        target[name] = tensor
+
+
+class StreamedWeightBindings:
+    """Prebuilt per-(layer, slot) reference table applied at forward entry."""
+
+    def __init__(self, layer_bindings: Sequence[Sequence[WeightReferences]]) -> None:
+        self._layer_bindings: tuple[tuple[WeightReferences, ...], ...] = tuple(
+            tuple(per_slot) for per_slot in layer_bindings
+        )
+        self._bound_slots: list[int] = [-1] * len(self._layer_bindings)
+
+    def bind(self, layer_slots: Sequence[int]) -> None:
+        if len(layer_slots) != len(self._layer_bindings):
+            raise RuntimeError(
+                f"Streamed weight slot count mismatch: expected {len(self._layer_bindings)}, got {len(layer_slots)}"
+            )
+        bound = self._bound_slots
+        for index, (per_slot, slot) in enumerate(zip(self._layer_bindings, layer_slots)):
+            if bound[index] == slot:
+                continue
+            for target, name, tensor in per_slot[slot]:
+                target[name] = tensor
+            bound[index] = slot
+
+    __call__ = bind
 
 
 class LayerWeightBinding:
@@ -76,11 +109,18 @@ class LayerWeightBinding:
             buffer = cast(torch.Tensor, module._buffers[name])
             module._buffers[name] = torch.empty(buffer.shape, dtype=buffer.dtype, device="meta")
 
-    def bind(self, tensors: list[torch.Tensor]) -> None:
+    def prepare(self, tensors: list[torch.Tensor]) -> WeightReferences:
+        """Wrap Native views once so later binds only replace references."""
         parameter_count = len(self._parameters)
         if len(tensors) != parameter_count + len(self._buffers):
             raise RuntimeError("Native weight storage does not match layer weights")
-        for (module, name), tensor in zip(self._parameters, tensors[:parameter_count]):
-            module._parameters[name] = nn.Parameter(tensor, requires_grad=False)
-        for (module, name), tensor in zip(self._buffers, tensors[parameter_count:]):
-            module._buffers[name] = tensor
+        return tuple(
+            [
+                (module._parameters, name, nn.Parameter(tensor, requires_grad=False))
+                for (module, name), tensor in zip(self._parameters, tensors[:parameter_count])
+            ]
+            + [
+                (module._buffers, name, tensor)
+                for (module, name), tensor in zip(self._buffers, tensors[parameter_count:])
+            ]
+        )

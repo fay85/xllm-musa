@@ -64,26 +64,27 @@ TEST(WeightStreamRuntimeTest, PackedFormatsAndAddressesSurviveReuseAndAbort) {
     runtime.append_layer(layer, {weight, scale, quant_weight, encoded_scale});
   }
   runtime.seal_and_allocate_buffers();
-  std::vector<std::vector<torch::Tensor>> fixed_weights(6);
-  for (int32_t layer = 1; layer < 6; ++layer) {
-    fixed_weights[layer] = runtime.layer_weights(layer);
-  }
-  // Submit without a device-wide synchronization. Fixed groups must keep
-  // each layer's address stable and still wait for the slot's last consumer.
+  // Even with serial submission, three groups cycle the G0 slot A/B/A.
+  // A repeated mapping must reuse the original views without reallocating.
   std::vector<std::vector<torch::Tensor>> outputs;
-  outputs.reserve(10);
-  std::vector<void*> addresses;
-  addresses.reserve(5);
-  for (int32_t iteration = 0; iteration < 2; ++iteration) {
-    auto frame = runtime.begin();
+  outputs.reserve(15);
+  for (int32_t iteration = 0; iteration < 3; ++iteration) {
+    auto frame = runtime.submit();
     for (int32_t layer = 0; layer < 6; ++layer) {
       frame->wait_layer(layer);
-      const auto& weights = fixed_weights[layer];
       if (layer > 0) {
-        if (iteration == 0) {
-          addresses.push_back(weights[0].data_ptr());
+        const auto weights = frame->layer_weights(layer);
+        const size_t local =
+            static_cast<size_t>(layer - runtime.first_streamed_layer());
+        const size_t slot = frame->layer_slots()[local];
+        const auto slot_weights = runtime.layer_slot_weights(layer, slot);
+        EXPECT_EQ(weights[0].data_ptr(), slot_weights[0].data_ptr());
+        const auto initial_weights = runtime.layer_slot_weights(
+            layer, (local / 2) % runtime.slot_count());
+        if (iteration == 1) {
+          EXPECT_NE(weights[0].data_ptr(), initial_weights[0].data_ptr());
         } else {
-          EXPECT_EQ(weights[0].data_ptr(), addresses[layer - 1]);
+          EXPECT_EQ(weights[0].data_ptr(), initial_weights[0].data_ptr());
         }
         outputs.emplace_back(std::vector<torch::Tensor>{weights[0].clone(),
                                                         weights[1].clone(),
@@ -109,7 +110,7 @@ TEST(WeightStreamRuntimeTest, PackedFormatsAndAddressesSurviveReuseAndAbort) {
     EXPECT_EQ(outputs[i][3].scalar_type(), torch::kInt64);
     EXPECT_EQ(outputs[i][3].cpu()[0].item<int64_t>(), layer + 101);
   }
-  auto interrupted = runtime.begin();
+  auto interrupted = runtime.submit();
   torch::Tensor partial_output;
   EXPECT_THROW(
       [&] {
@@ -117,11 +118,11 @@ TEST(WeightStreamRuntimeTest, PackedFormatsAndAddressesSurviveReuseAndAbort) {
         interrupted->wait_layer(0);
         interrupted->record_layer(0);
         interrupted->wait_layer(1);
-        partial_output = fixed_weights[1][0].clone();
+        partial_output = interrupted->layer_weights(1).front().clone();
         throw std::runtime_error("model execution failed");
       }(),
       std::runtime_error);
-  auto resumed = runtime.begin();
+  auto resumed = runtime.submit();
   for (int32_t layer = 0; layer < 6; ++layer) {
     resumed->wait_layer(layer);
     resumed->record_layer(layer);
@@ -131,14 +132,14 @@ TEST(WeightStreamRuntimeTest, PackedFormatsAndAddressesSurviveReuseAndAbort) {
       torch::equal(partial_output.cpu(),
                    torch::ones({32, 17}, torch::dtype(torch::kBFloat16))));
   // Shutdown must also release a loader waiting for an unpublished boundary.
-  auto closing = runtime.begin();
+  auto closing = runtime.submit();
   closing->wait_layer(1);
-  auto closing_output = fixed_weights[1][0].clone();
+  auto closing_output = closing->layer_weights(1).front().clone();
   runtime.close();
   EXPECT_TRUE(
       torch::equal(closing_output.cpu(),
                    torch::ones({32, 17}, torch::dtype(torch::kBFloat16))));
-  EXPECT_THROW(runtime.begin(), std::invalid_argument);
+  EXPECT_THROW(runtime.submit(), std::invalid_argument);
 }
 TEST(WeightStreamRuntimeTest,
      ZeroResidentPrefixLoadsTheFirstLayerAndReusesSlots) {
@@ -155,18 +156,13 @@ TEST(WeightStreamRuntimeTest,
             {16}, layer + 1, torch::dtype(torch::kBFloat16).device(device))});
   }
   runtime.seal_and_allocate_buffers();
-  std::vector<torch::Tensor> weights;
-  weights.reserve(3);
-  for (int32_t layer = 0; layer < 3; ++layer) {
-    weights.emplace_back(runtime.layer_weights(layer).front());
-  }
   std::vector<torch::Tensor> outputs;
   outputs.reserve(6);
   for (int32_t iteration = 0; iteration < 2; ++iteration) {
-    auto forward = runtime.begin();
+    auto forward = runtime.submit();
     for (int32_t layer = 0; layer < 3; ++layer) {
       forward->wait_layer(layer);
-      outputs.emplace_back(weights[layer].clone());
+      outputs.emplace_back(forward->layer_weights(layer).front().clone());
       forward->record_layer(layer);
     }
     forward->finish(true);
@@ -183,52 +179,54 @@ TEST(WeightStreamRuntimeTest, LoadsOnlyTheCurrentForwardAndRecoversAfterAbort) {
   const torch::Device device(torch::kPrivateUse1, 0);
   c10::DeviceGuard guard(device);
   WeightStreamRuntime runtime(device,
-                              /*total_layers=*/4,
+                              /*total_layers=*/3,
                               /*resident_layers=*/0,
                               /*buffer_layers=*/1);
-  for (int32_t layer = 0; layer < 4; ++layer) {
+  for (int32_t layer = 0; layer < 3; ++layer) {
     runtime.append_layer(
         layer,
         {torch::full(
             {16}, layer + 1, torch::dtype(torch::kBFloat16).device(device))});
   }
   runtime.seal_and_allocate_buffers();
-  std::vector<torch::Tensor> weights;
-  weights.reserve(4);
-  for (int32_t layer = 0; layer < 4; ++layer) {
-    weights.emplace_back(runtime.layer_weights(layer).front());
-  }
-  auto first = runtime.begin();
-  for (int32_t layer = 0; layer < 4; ++layer) {
+  auto first = runtime.submit();
+  for (int32_t layer = 0; layer < 3; ++layer) {
     first->wait_layer(layer);
     first->record_layer(layer);
   }
   first->finish(true);
-  // Until the next begin(), both slots still contain this forward's final
+  // Until the next submit(), both slots still contain this forward's final
   // groups; finishing a forward must not enqueue next-forward H2D.
   ASSERT_EQ(aclrtSynchronizeDevice(), ACL_SUCCESS);
-  EXPECT_TRUE(torch::equal(
-      weights[0].cpu(), torch::full({16}, 3, torch::dtype(torch::kBFloat16))));
-  EXPECT_TRUE(torch::equal(
-      weights[1].cpu(), torch::full({16}, 4, torch::dtype(torch::kBFloat16))));
+  EXPECT_TRUE(
+      torch::equal(first->layer_weights(0).front().cpu(),
+                   torch::full({16}, 3, torch::dtype(torch::kBFloat16))));
+  EXPECT_TRUE(
+      torch::equal(first->layer_weights(1).front().cpu(),
+                   torch::full({16}, 2, torch::dtype(torch::kBFloat16))));
 
-  auto interrupted = runtime.begin();
+  auto interrupted = runtime.submit();
+  auto discarded = runtime.submit();
+  auto resumed = runtime.submit();
+  EXPECT_NE(interrupted->layer_slots(), discarded->layer_slots());
+  EXPECT_EQ(interrupted->layer_slots(), resumed->layer_slots());
+  // Drop a queued forward before it can touch a slot. The successor must
+  // still honor the dependencies of the interrupted forward.
+  discarded->finish(false);
   interrupted->wait_layer(0);
-  auto partial = weights[0].clone();
+  auto partial = interrupted->layer_weights(0).front().clone();
   interrupted->record_layer(0);
   interrupted->wait_layer(1);
-  // Slot A may already have been reused for group 2. Interrupt before the
-  // remaining consumers are recorded and check that the next begin() reloads
-  // the right weights without racing outstanding work from this forward.
+  // The first slot may already have been reused for group 2. The successor
+  // must wait for retirement instead of an event that will never be recorded.
   interrupted->cancel_pending_copies();
   EXPECT_THROW(interrupted->wait_layer(1), std::logic_error);
   interrupted->finish(false);
-  auto resumed = runtime.begin();
   std::vector<torch::Tensor> outputs;
-  outputs.reserve(4);
-  for (int32_t layer = 0; layer < 4; ++layer) {
+  outputs.reserve(3);
+  for (int32_t layer = 0; layer < 3; ++layer) {
     resumed->wait_layer(layer);
-    outputs.emplace_back(weights[layer].clone());
+    outputs.emplace_back(resumed->layer_weights(layer).front().clone());
     resumed->record_layer(layer);
   }
   resumed->finish(true);
@@ -242,6 +240,72 @@ TEST(WeightStreamRuntimeTest, LoadsOnlyTheCurrentForwardAndRecoversAfterAbort) {
   }
   runtime.close();
 }
+class WeightStreamPrefetchTest : public testing::TestWithParam<int32_t> {};
+
+TEST_P(WeightStreamPrefetchTest, LoadsG0BeforeThePreviousTailFinishes) {
+  const torch::Device device(torch::kPrivateUse1, 0);
+  c10::DeviceGuard guard(device);
+  const int32_t groups = GetParam();
+  constexpr int32_t kGroupLayers = 2;
+  const int32_t tail_layer = (groups - 1) * kGroupLayers;
+  const int32_t total_layers = tail_layer + 1;  // A one-layer tail group.
+  WeightStreamRuntime runtime(device,
+                              total_layers,
+                              /*resident_layers=*/0,
+                              /*buffer_layers=*/kGroupLayers);
+  for (int32_t layer = 0; layer < total_layers; ++layer) {
+    runtime.append_layer(
+        layer,
+        {torch::full(
+            {16}, layer + 1, torch::dtype(torch::kBFloat16).device(device))});
+  }
+  runtime.seal_and_allocate_buffers();
+  const auto check_weights = [](const WeightForwardContext& frame,
+                                int32_t layer) {
+    EXPECT_TRUE(torch::equal(
+        frame.layer_weights(layer).front().cpu(),
+        torch::full({16}, layer + 1, torch::dtype(torch::kBFloat16))));
+  };
+
+  auto current = runtime.submit();
+  auto next = runtime.submit();
+  ASSERT_EQ(current->layer_slots().front(), 0u);
+  ASSERT_EQ(next->layer_slots().front(), static_cast<size_t>(groups % 2));
+  ASSERT_NE(next->layer_weights(0).front().data_ptr(),
+            current->layer_weights(tail_layer).front().data_ptr());
+  if (groups > 1) {
+    EXPECT_EQ(
+        next->layer_weights(0).front().data_ptr(),
+        current->layer_weights(tail_layer - kGroupLayers).front().data_ptr());
+  }
+  for (int32_t layer = 0; layer < tail_layer; ++layer) {
+    current->wait_layer(layer);
+    current->record_layer(layer);
+  }
+  // The old tail has not recorded its consumer event. The next G0 must be
+  // available now on the other slot, without overwriting the old tail.
+  next->wait_layer(0);
+  check_weights(*next, /*layer=*/0);
+  current->wait_layer(tail_layer);
+  check_weights(*current, tail_layer);
+  current->record_layer(tail_layer);
+  current->finish(true);
+  for (int32_t layer = 0; layer < total_layers; ++layer) {
+    next->wait_layer(layer);
+    check_weights(*next, layer);
+    next->record_layer(layer);
+  }
+  next->finish(true);
+  auto third = runtime.submit();
+  EXPECT_EQ(third->layer_slots(), current->layer_slots());
+  third->finish(false);
+  runtime.close();
+}
+
+INSTANTIATE_TEST_SUITE_P(GroupCounts,
+                         WeightStreamPrefetchTest,
+                         testing::Values(1, 5, 6));
+
 TEST(WeightStreamRuntimeTest, CanClosePartiallyPackedInitialization) {
   const torch::Device device(torch::kPrivateUse1, 0);
   c10::DeviceGuard guard(device);
@@ -260,7 +324,7 @@ TEST(WeightStreamRuntimeTest, CanClosePartiallyPackedInitialization) {
   runtime.close();
   runtime.close();
   EXPECT_THROW(runtime.append_layer(4, {weight}), std::invalid_argument);
-  EXPECT_THROW(runtime.begin(), std::invalid_argument);
+  EXPECT_THROW(runtime.submit(), std::invalid_argument);
 }
 }  // namespace
 }  // namespace xllm

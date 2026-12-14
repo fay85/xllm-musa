@@ -55,6 +55,13 @@ bool supports_chunked_embedding_receive(
 
 namespace {
 
+bool is_prefill_request_in_flight(const SchedulerState& state,
+                                  const std::shared_ptr<Request>& request) {
+  const auto in_flight = state.in_flight_prefill_requests;
+  return std::find(in_flight.begin(), in_flight.end(), request) !=
+         in_flight.end();
+}
+
 std::vector<size_t> count_prefill_requests_per_dp(const SchedulerState& state) {
   const size_t dp_size = state.options.dp_size();
   std::vector<size_t> counts(dp_size, 0);
@@ -674,6 +681,13 @@ bool SchedulerPolicy::collect_terminal(
   }
   if (!request->finished() && !request->cancelled()) {
     return false;
+  }
+  if (is_prefill_request_in_flight(state, request)) {
+    // Drop the scheduling slot, not the resources. The dispatched batch
+    // owns the request and will retry terminal collection when it retires.
+    remove_dp_request(request, state);
+    request.reset();
+    return true;
   }
   if (state.release_failed_request) {
     state.release_failed_request(request);
@@ -2141,7 +2155,8 @@ void SchedulerPolicy::handle_unschedulable_head(
   if (state.has_active_dp_groups && !head_over_budget) {
     return;
   }
-  if (blocks_exhausted && state.pending_async_block_release()) {
+  if (blocks_exhausted && (!state.in_flight_prefill_requests.empty() ||
+                           state.pending_async_block_release())) {
     return;
   }
   // A skipped chunked prefill, e.g. one waiting for inputs, keeps its KV and
@@ -2150,6 +2165,9 @@ void SchedulerPolicy::handle_unschedulable_head(
       state.decode_queue.empty() &&
       (queue == &state.chunk_queue || state.chunk_queue.empty())) {
     std::shared_ptr<Request> request(queue->top());
+    if (is_prefill_request_in_flight(state, request)) {
+      return;
+    }
     queue->pop_top();
     if (blocks_exhausted && is_inflight_restore(request.get())) {
       // Blocks held elsewhere (e.g. PD reservations) will be released, so a

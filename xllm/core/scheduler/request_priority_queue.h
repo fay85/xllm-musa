@@ -80,6 +80,10 @@ class RequestPriorityQueue {
   virtual void push(std::shared_ptr<Request> req, bool if_back) = 0;
   virtual void pop_top() = 0;
   virtual void pop_back() = 0;
+  // Remove a known request from a queue with individually erasable entries.
+  virtual void erase(const std::shared_ptr<Request>& /*request*/) {
+    NOT_IMPLEMENTED();
+  }
   virtual std::shared_ptr<Request> top() const = 0;
   virtual std::shared_ptr<Request> back() const = 0;
   virtual bool empty() const = 0;
@@ -163,6 +167,13 @@ class SetQueue final : public RequestPriorityQueue {
   }
   void pop_top() override { queue_.erase(queue_.begin()); }
   void pop_back() override { queue_.erase(std::prev(queue_.end())); }
+  void erase(const std::shared_ptr<Request>& request) override {
+    // Retirement can change the priority key, so find the slot by identity.
+    auto it = std::find(queue_.begin(), queue_.end(), request);
+    if (it != queue_.end()) {
+      queue_.erase(it);
+    }
+  }
   std::shared_ptr<Request> top() const override { return *queue_.begin(); }
   std::shared_ptr<Request> back() const override { return *queue_.rbegin(); }
   bool empty() const override { return queue_.empty(); }
@@ -209,6 +220,9 @@ class DequeQueue final : public RequestPriorityQueue {
 
   void pop_top() override { queue_.pop_front(); }
   void pop_back() override { queue_.pop_back(); }
+  void erase(const std::shared_ptr<Request>& request) override {
+    std::erase(queue_, request);
+  }
   std::shared_ptr<Request> top() const override { return queue_.front(); }
   std::shared_ptr<Request> back() const override { return queue_.back(); }
   bool empty() const override { return queue_.empty(); }

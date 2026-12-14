@@ -25,6 +25,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -178,8 +179,13 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::vector<std::shared_ptr<Request>> on_prefill_requests_completed(
       std::vector<std::shared_ptr<Request>> requests) override;
   void prefill_send_first_generation_for_requests(
-      std::vector<std::shared_ptr<Request>>& candidate_requests);
+      std::vector<std::shared_ptr<Request>>& candidate_requests,
+      bool require_committed_generation = false);
   void wait_prefill_handoffs() override;
+  void process_overlap_batch_result(
+      std::span<const std::shared_ptr<Request>> dispatched_requests) override;
+  void prefill_send_first_generation(
+      std::vector<std::shared_ptr<Request>>& completed_requests);
   void release_failed_request(const std::shared_ptr<Request>& request) override;
 
   // Publishes the local request after Decode has reserved its KV blocks.
@@ -420,6 +426,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::unordered_map<std::string, size_t> pending_unlinks_;
 
   std::string server_name_;
+
+ private:
+  void retire_finished_prefill_requests(
+      std::vector<std::shared_ptr<Request>>& completed_batch_requests,
+      std::span<const std::shared_ptr<Request>> in_flight_requests = {});
 };
 
 }  // namespace xllm

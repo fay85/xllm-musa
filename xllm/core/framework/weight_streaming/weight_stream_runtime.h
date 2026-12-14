@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -41,8 +42,14 @@ class WeightStreamRuntime final {
   void append_layer(int32_t layer_id,
                     const std::vector<torch::Tensor>& weights);
   void seal_and_allocate_buffers();
-  std::vector<torch::Tensor> layer_weights(int32_t layer_id);
-  std::shared_ptr<WeightForwardContext> begin();
+  // Enumerate the fixed views for each physical slot at load time.
+  size_t slot_count() const;
+  int32_t first_streamed_layer() const;
+  std::vector<torch::Tensor> layer_slot_weights(int32_t layer_id,
+                                                size_t slot) const;
+  // Register the next weight plan without waiting for the previous forward.
+  // The caller must consume contexts in submission order on its compute queue.
+  std::shared_ptr<WeightForwardContext> submit();
   // The execution owner must stop Host model submission before closing.
   void close();
 
@@ -59,6 +66,9 @@ class WeightForwardContext final : public WeightStreamSynchronizer {
   ~WeightForwardContext() override;
   WeightForwardContext(const WeightForwardContext&) = delete;
   WeightForwardContext& operator=(const WeightForwardContext&) = delete;
+  // Resolved physical slot for each streamed layer in this forward.
+  const std::vector<size_t>& layer_slots() const;
+  std::vector<torch::Tensor> layer_weights(int32_t layer_id) const;
   void wait_layer(int32_t layer_id) override;
   void record_layer(int32_t layer_id) override;
   // Stop scheduling more groups for this forward. Already submitted device

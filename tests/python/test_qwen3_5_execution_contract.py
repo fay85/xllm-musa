@@ -598,7 +598,10 @@ def test_qwen_decoder_waits_for_layer_load_before_compute(
 
 
 def test_streaming_parameter_bindings_preserve_shape_and_storage_aliases() -> None:
-    from xllm.python.model_loader.weight_streaming import LayerWeightBinding
+    from xllm.python.model_loader.weight_streaming import (
+        LayerWeightBinding,
+        apply_weight_references,
+    )
 
     layer = nn.Module()
     layer.first = nn.Linear(4, 4, bias=False)
@@ -620,7 +623,7 @@ def test_streaming_parameter_bindings_preserve_shape_and_storage_aliases() -> No
     assert layer.first.weight.shape == (4, 4)
     assert layer.weight_scale.is_meta
     assert not layer.scratch.is_meta
-    binding.bind(original)
+    apply_weight_references(binding.prepare(original))
     assert layer.first.weight.data_ptr() == layer.second.weight.data_ptr()
     torch.testing.assert_close(layer.first.weight, original[0])
     assert layer.weight_scale is original[2]
@@ -696,25 +699,67 @@ def test_model_uses_generic_layer_progress_without_rolling_control(monkeypatch) 
     assert progress.calls == [("wait", 0), ("record", 0), ("wait", 1), ("record", 1), ("wait", 2)]
 
 
-def test_streaming_load_binds_fixed_views_once() -> None:
+def test_streaming_model_reuses_prepared_weight_bindings() -> None:
     from xllm.python.model_loader.weight_streaming import LayerWeightBinding
     from xllm.python.models import qwen3_5
 
-    layer = nn.Linear(4, 4, bias=False)
-    binding = LayerWeightBinding(layer)
-    weights = binding.tensors()
-    binding.release_to_placeholders()
-    storage = SimpleNamespace(layer_weights=MagicMock(return_value=weights))
+    layer1 = nn.Linear(4, 4, bias=False)
+    layer1.register_buffer("weight_scale", torch.ones(4))
+    layer2 = nn.Linear(4, 4, bias=False)
+    layer2.register_buffer("weight_scale", torch.ones(4))
+    resident = nn.Linear(4, 4, bias=False)
+    resident_weight = resident.weight
+    binding1 = LayerWeightBinding(layer1, ("weight_scale",))
+    binding2 = LayerWeightBinding(layer2, ("weight_scale",))
+    slot_views1 = [
+        binding1.tensors(),
+        [torch.full_like(tensor, 2) for tensor in binding1.tensors()],
+        [torch.full_like(tensor, 3) for tensor in binding1.tensors()],
+    ]
+    slot_views2 = [
+        binding2.tensors(),
+        [torch.full_like(tensor, 4) for tensor in binding2.tensors()],
+        [torch.full_like(tensor, 5) for tensor in binding2.tensors()],
+    ]
+    binding1.release_to_placeholders()
+    binding2.release_to_placeholders()
+    storage = MagicMock()
     model = qwen3_5.Qwen3_5ForCausalLM.__new__(qwen3_5.Qwen3_5ForCausalLM)
     nn.Module.__init__(model)
     model.model = nn.Module()
+    model.model.layers = nn.ModuleList([resident, layer1, layer2])
     model.model._weight_storage = storage
-    model.model._weight_bindings = {2: binding}
-    model.bind_streamed_weights()
-    storage.layer_weights.assert_called_once_with(2)
-    assert not layer.weight.is_meta
-    assert layer.weight.data_ptr() == weights[0].data_ptr()
-    torch.testing.assert_close(layer(torch.ones(1, 4)), torch.nn.functional.linear(torch.ones(1, 4), weights[0]))
+    model.model._weight_bindings = {1: binding1, 2: binding2}
+    binder = model.prepare_streamed_weight_bindings({1: slot_views1, 2: slot_views2})
+    assert model.model._weight_storage is None
+    assert not model.model._weight_bindings
+
+    binder([0, 1])
+    l1_slot0_param = layer1.weight
+    l2_slot1_param = layer2.weight
+    assert layer1.weight.data_ptr() == slot_views1[0][0].data_ptr()
+    assert layer1.weight_scale is slot_views1[0][1]
+    assert layer2.weight.data_ptr() == slot_views2[1][0].data_ptr()
+    assert layer2.weight_scale is slot_views2[1][1]
+
+    # Arbitrary per-layer slots across 3 slots; unchanged layer keeps its exact Parameter.
+    binder([2, 1])
+    l1_slot2_param = layer1.weight
+    assert not storage.mock_calls
+    assert resident.weight is resident_weight
+    assert layer1.weight.data_ptr() == slot_views1[2][0].data_ptr()
+    assert layer1.weight_scale is slot_views1[2][1]
+    assert layer2.weight is l2_slot1_param
+    inputs = torch.ones(1, 4)
+    torch.testing.assert_close(layer1(inputs), torch.nn.functional.linear(inputs, slot_views1[2][0]))
+
+    binder([0, 2])
+    assert layer1.weight is l1_slot0_param
+    assert layer1.weight_scale is slot_views1[0][1]
+    assert layer2.weight.data_ptr() == slot_views2[2][0].data_ptr()
+    binder([2, 1])
+    assert layer1.weight is l1_slot2_param
+    assert layer2.weight is l2_slot1_param
 
 
 @pytest.mark.parametrize(

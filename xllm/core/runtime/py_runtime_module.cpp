@@ -98,8 +98,7 @@ void register_xllm_runtime_module(py::module_& m) {
   m.attr("platform") = Platform::type_str();
   py::class_<WeightStreamRuntime, std::shared_ptr<WeightStreamRuntime>>(
       m, "WeightStreamRuntime")
-      .def("append_layer", &WeightStreamRuntime::append_layer)
-      .def("layer_weights", &WeightStreamRuntime::layer_weights);
+      .def("append_layer", &WeightStreamRuntime::append_layer);
   py::class_<WeightStreamSynchronizer,
              std::shared_ptr<WeightStreamSynchronizer>>(
       m, "WeightStreamSynchronizer")

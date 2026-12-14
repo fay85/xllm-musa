@@ -145,6 +145,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   }
   std::shared_ptr<WeightForwardContext> prepare_weight_forward(
       ModelInputParams& params);
+  void rebind_streamed_weights_for_forward(const WeightForwardContext& context);
 
   pybind11::object& python_model() { return py_model_; }
   const pybind11::object& config_dict() const { return config_dict_; }
@@ -157,6 +158,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
       const ParallelArgs& parallel_args,
       const SpeculativeRuntimeConfig& speculative_runtime_config) const;
   std::shared_ptr<WeightStreamRuntime> weight_stream_runtime_;
+  pybind11::object streamed_weight_bindings_;
+  std::vector<size_t> bound_streamed_layer_slots_;
   ModelArgs model_args_;
   torch::TensorOptions options_;
   torch::Device device_;

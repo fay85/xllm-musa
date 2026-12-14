@@ -16,6 +16,7 @@ limitations under the License.
 #include "worker_impl.h"
 
 #include <ATen/Parallel.h>
+#include <folly/Try.h>
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
 #include <gflags/gflags.h>
@@ -2445,6 +2446,22 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   prepare_work_before_execute(input, input_on_device);
   folly::Promise<std::optional<ForwardOutput>> promise;
   auto future = promise.getSemiFuture();
+  const bool schedule_overlap = enable_schedule_overlap();
+  PyCausalLM* weight_model = context_.weight_streaming_config()
+                                 ? dynamic_cast<PyCausalLM*>(model_.get())
+                                 : nullptr;
+  std::unique_lock<std::mutex> enqueue_lock(forward_enqueue_mutex_,
+                                            std::defer_lock);
+  folly::Try<void> transfer_submission;
+  if (weight_model != nullptr) {
+    // Concurrent callers must enqueue transfer plans and forwards in the same
+    // order. Only queue insertion is serialized, not copy or compute work.
+    enqueue_lock.lock();
+    transfer_submission = folly::makeTryWith([&] {
+      weight_model->prepare_weight_forward(input_on_device.input_params);
+    });
+  }
+
   // Queue and task time are Worker-local host intervals. A completed task
   // may still have outstanding device work when schedule overlap is enabled.
   using Clock = std::chrono::steady_clock;
@@ -2457,7 +2474,10 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   threadpool_.schedule([this,
                         queued,
                         input = std::move(input_on_device),
-                        promise = std::move(promise)]() mutable {
+                        promise = std::move(promise),
+                        schedule_overlap,
+                        transfer_submission =
+                            std::move(transfer_submission)]() mutable {
     const auto started = queued ? Clock::now() : Clock::time_point{};
     ScopeGuard record_worker_task([&] {
       if (queued) {
@@ -2473,7 +2493,19 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
             << std::chrono::duration_cast<Micros>(finished - started).count();
       }
     });
-    std::shared_ptr<WeightForwardContext> weight_forward;
+    auto weight_forward = input.input_params.weight_forward_context;
+    // Keep buffer retirement mandatory on both success and failure while
+    // preserving the step future's normal exception propagation.
+    auto retire_weight_forward = folly::makeGuard([&]() {
+      if (weight_forward) {
+        try {
+          weight_forward->finish(false);
+        } catch (const std::exception& error) {
+          LOG(FATAL) << "Cannot safely retire weight-buffer accesses: "
+                     << error.what();
+        }
+      }
+    });
     try {
       // The only set_hierarchy_layer_synchronizer site that can observe the
       // missing-handle throw from HierarchyKVCacheTransfer. Later
@@ -2490,25 +2522,9 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       return;
     }
 
-    // Keep buffer retirement mandatory on both success and failure while
-    // preserving the step future's normal exception propagation.
-    auto retire_weight_forward = folly::makeGuard([&]() {
-      if (weight_forward) {
-        try {
-          weight_forward->finish(false);
-        } catch (const std::exception& error) {
-          LOG(FATAL) << "Cannot safely retire weight-buffer accesses: "
-                     << error.what();
-        }
-      }
-    });
-    const bool schedule_overlap = enable_schedule_overlap();
     auto result = folly::makeTryWith([&] {
-      if (context_.weight_streaming_config()) {
-        if (auto* python = dynamic_cast<PyCausalLM*>(model_.get())) {
-          weight_forward = python->prepare_weight_forward(input.input_params);
-        }
-      }
+      // Deliver submission failures through the normal step error path.
+      transfer_submission.value();
       if (schedule_overlap && input.token_ids.numel() > 0 &&
           input.input_params.meta.batch_forward_type.has_decode()) {
         if (can_use_last_step_output_for_schedule_overlap(input)) {

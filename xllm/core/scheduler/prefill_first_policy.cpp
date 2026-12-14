@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 
+#include "core/common/instance_role_util.h"
 #include "core/framework/config/scheduler_config.h"
 #include "framework/request/priority_comparator.h"
 #include "scheduler/scheduler_policy.h"
@@ -33,17 +34,26 @@ void PrefillFirstPolicy::schedule(
     ScheduleBudget& budget,
     std::vector<std::shared_ptr<Request>>& finished) {
   // === Requeue phase ===
+  const bool pd_prefill_overlap = state.options.enable_schedule_overlap() &&
+                                  is_pd_prefill_role(state.options);
+  const auto should_requeue = [&](const std::shared_ptr<Request>& request) {
+    // Prefill continuations depend on the prompt cursor, not a sampled token
+    // from the previous batch. The final chunk remains in result collection.
+    return request != nullptr &&
+           (!pd_prefill_overlap || (batch_mode_.enable_chunked_prefill &&
+                                    request->is_chunked_prefill_stage()));
+  };
   if (batch_mode_.priority_strategy == "fcfs") {
     // ContinuousScheduler / PrefillOnlyScheduler with FCFS:
     // Respect last_step_prefill for insertion order.
-    if (state.last_step_prefill) {
+    if (state.last_step_prefill || pd_prefill_overlap) {
       // Forward iterate: push_back for decode maintains FCFS order.
       // Continuations go to chunk_queue front (reverse order preserved by
       // collecting then pushing).
       for (auto it = state.running_requests.cbegin();
            it != state.running_requests.cend();
            ++it) {
-        if (*it == nullptr) {
+        if (!should_requeue(*it)) {
           continue;
         }
         auto req = *it;
@@ -73,7 +83,7 @@ void PrefillFirstPolicy::schedule(
     for (auto it = state.running_requests.cbegin();
          it != state.running_requests.cend();
          ++it) {
-      if (*it == nullptr) {
+      if (!should_requeue(*it)) {
         continue;
       }
       auto req = *it;

@@ -28,6 +28,7 @@ limitations under the License.
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <queue>
@@ -37,6 +38,7 @@ limitations under the License.
 
 #include "common/global_flags.h"
 #include "common/macros.h"
+#include "core/common/instance_role_util.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -61,6 +63,8 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "runtime/xservice_client.h"
 #include "scheduler/continuous_scheduler.h"
+#include "scheduler/request_priority_queue.h"
+#include "scheduler/scheduler_policy.h"
 #include "util/env_var.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
@@ -594,6 +598,34 @@ DisaggPDScheduler::DisaggPDScheduler(Engine* engine,
 
 DisaggPDScheduler::~DisaggPDScheduler() {
   shutdown_async_prefill_dp();
+  if (options_.enable_schedule_overlap() && is_pd_prefill_role(options_)) {
+    if (std::any_of(last_batch_.begin(), last_batch_.end(), [](const Batch& b) {
+          return !b.empty();
+        })) {
+      collect_last_step_result();
+      running_requests_ = std::move(last_running_requests_);
+      last_batch_.clear();
+    }
+    while (!chunk_queue_->empty()) {
+      running_requests_.emplace_back(chunk_queue_->top());
+      chunk_queue_->pop_top();
+    }
+    // No more chunks are scheduled during shutdown. Release only after the
+    // worker has stopped writing the request's remote KV.
+    for (const auto& request : running_requests_) {
+      if (request != nullptr && !request->finished()) {
+        request->set_cancel();
+      }
+    }
+    retire_finished_prefill_requests(running_requests_);
+    // A final result can enqueue a handoff. Let it finish before its release
+    // pool and RPC dependencies are destroyed.
+    std::promise<void> drained;
+    auto done = drained.get_future();
+    prefill_threadpool_.schedule(
+        [drained = std::move(drained)]() mutable { drained.set_value(); });
+    done.get();
+  }
   // start_rpc_server() waits in Server::Join; stop it before joining its
   // thread.
   auto* rpc_server = ServerRegistry::get_instance().get_server(server_name_);
@@ -828,8 +860,11 @@ void DisaggPDScheduler::step(const absl::Duration& timeout) {
   // mode does not set that flag and a chunked prefill may complete at any step.
   // prefill_send_first_generation() internally checks
   // num_generated_tokens() == 1 so spurious calls are harmless.
+  // Async DP and overlapped Prefill submit handoffs from their completion path,
+  // never from the just-dispatched batch with placeholder tokens.
   if (options_.instance_role() != InstanceRole::DECODE &&
-      !use_async_prefill_dp()) {
+      !use_async_prefill_dp() &&
+      !(options_.enable_schedule_overlap() && is_pd_prefill_role(options_))) {
     prefill_send_first_generation();
   }
 }
@@ -860,6 +895,48 @@ bool DisaggPDScheduler::enqueue_input_ready_request(
   }
   enqueue_ready_request(std::move(request));
   return true;
+}
+
+void DisaggPDScheduler::process_overlap_batch_result(
+    std::span<const std::shared_ptr<Request>> dispatched_requests) {
+  if (!is_pd_prefill_role(options_)) {
+    ContinuousScheduler::process_overlap_batch_result(dispatched_requests);
+    return;
+  }
+
+  apply_cancel_requests();
+  for (const auto& request : last_running_requests_) {
+    if (request != nullptr) {
+      request->update_connection_status();
+    }
+  }
+  ContinuousScheduler::process_overlap_batch_result(dispatched_requests);
+  prefill_send_first_generation(last_running_requests_);
+  retire_finished_prefill_requests(last_running_requests_, dispatched_requests);
+}
+
+void DisaggPDScheduler::retire_finished_prefill_requests(
+    std::vector<std::shared_ptr<Request>>& completed_batch_requests,
+    std::span<const std::shared_ptr<Request>> in_flight_requests) {
+  auto state = make_state();
+  state.in_flight_prefill_requests = in_flight_requests;
+  std::vector<std::shared_ptr<Request>> finished;
+  for (auto it = completed_batch_requests.rbegin();
+       it != completed_batch_requests.rend();
+       ++it) {
+    if (*it == nullptr) {
+      continue;
+    }
+    policy_->collect_terminal(*it, state, finished);
+  }
+  if (finished.empty()) {
+    return;
+  }
+  for (const auto& request : finished) {
+    // An unselected continuation can still have a scheduling slot.
+    chunk_queue_->erase(request);
+  }
+  response_processor_->process_completed_requests(finished);
 }
 
 void DisaggPDScheduler::enqueue_ready_request(
@@ -1427,8 +1504,15 @@ void DisaggPDScheduler::prefill_send_first_generation() {
   prefill_send_first_generation_for_requests(running_requests_);
 }
 
+void DisaggPDScheduler::prefill_send_first_generation(
+    std::vector<std::shared_ptr<Request>>& completed_requests) {
+  prefill_send_first_generation_for_requests(
+      completed_requests, /*require_committed_generation=*/true);
+}
+
 void DisaggPDScheduler::prefill_send_first_generation_for_requests(
-    std::vector<std::shared_ptr<Request>>& candidate_requests) {
+    std::vector<std::shared_ptr<Request>>& candidate_requests,
+    bool require_committed_generation) {
   std::vector<PrefillHandoff> requests;
   std::vector<std::shared_ptr<Request>> non_stream_requests;
   requests.reserve(candidate_requests.size());
@@ -1439,8 +1523,13 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
         request->error_status().has_value()) {
       continue;
     }
-    // Check if the request is a recently completed prefill request
-    if (request->sequences()[0]->num_generated_tokens() == 1) {
+    // Async execution can expose a speculative placeholder before the output
+    // is committed. Overlap therefore gates on the committed token count.
+    const int32_t generated_tokens =
+        require_committed_generation
+            ? request->sequences()[0]->num_committed_generated_tokens()
+            : request->sequences()[0]->num_generated_tokens();
+    if (generated_tokens == 1) {
       // Prefill forward finished; release receive sessions before handoff.
       request->release_embedding_receive();
       dp_request_load_.remove(request);
@@ -1717,10 +1806,9 @@ void DisaggPDScheduler::release_failed_request(
     return;
   }
 
-  // This request has been removed from the scheduling queue. LLMEngine::step
-  // waits for every worker, whose step_internal waits for all PUSH futures
-  // (also in overlap mode). Thus prior chunks cannot still write remote KV,
-  // and this failed request cannot enter a later batch or FirstGeneration.
+  // The request is no longer schedulable. If it ran, the worker results
+  // have been collected, including the PUSH completion state across ranks.
+  // No subsequent chunk or FirstGeneration can use this reservation.
   // Capture values only: neither Request nor the scheduler's cached raw stub
   // is needed by retries. The pool drains these tasks during destruction.
   reservation_release_threadpool_.schedule(

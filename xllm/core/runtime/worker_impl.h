@@ -569,6 +569,9 @@ class WorkerImpl {
   torch::Tensor expert_load_data_;
 
   std::string model_weights_path_;
+
+ private:
+  std::mutex forward_enqueue_mutex_;
 };
 
 }  // namespace xllm

@@ -540,7 +540,7 @@ std::shared_ptr<WeightForwardContext> PyCausalLM::prepare_weight_forward(
   if (!weight_stream_runtime_) {
     return nullptr;
   }
-  auto context = weight_stream_runtime_->begin();
+  auto context = weight_stream_runtime_->submit();
   params.weight_forward_context = context;
   return context;
 }
@@ -549,6 +549,17 @@ bool PyCausalLM::cache_multimodal_embeddings() const {
   py::gil_scoped_acquire gil;
   return config_dict_["is_multimodal"].cast<bool>() &&
          py_model_.attr("cache_multimodal_embeddings").cast<bool>();
+}
+
+// The executor calls this under the GIL, on its serial forward path.
+void PyCausalLM::rebind_streamed_weights_for_forward(
+    const WeightForwardContext& context) {
+  const auto& layer_slots = context.layer_slots();
+  if (bound_streamed_layer_slots_ == layer_slots) {
+    return;
+  }
+  streamed_weight_bindings_(py::cast(layer_slots));
+  bound_streamed_layer_slots_ = layer_slots;
 }
 
 PyCausalLM::~PyCausalLM() {
@@ -580,6 +591,7 @@ PyCausalLM::~PyCausalLM() {
           << "PyCausalLM close_host_offload failed with a non-Python exception";
     }
   }
+  clear_python_object(streamed_weight_bindings_);
   clear_python_object(py_model_);
   clear_python_object(config_dict_);
 #if defined(USE_NPU)
@@ -749,8 +761,25 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
                                  static_cast<int32_t>(tp_rank_),
                                  static_cast<int32_t>(tp_size_));
   if (weight_stream_runtime_) {
-    weight_stream_runtime_->seal_and_allocate_buffers();
-    py_model_.attr("bind_streamed_weights")();
+    auto& runtime = *weight_stream_runtime_;
+    runtime.seal_and_allocate_buffers();
+    const size_t slots = runtime.slot_count();
+    const int32_t first_layer = runtime.first_streamed_layer();
+    // Python prepares reference-only per-(layer, slot) bindings; per-forward
+    // slot assignment stays Native in each WeightForwardContext.
+    py::dict layer_slot_views;
+    for (int32_t layer = first_layer; layer < model_args_.n_layers(); ++layer) {
+      py::list per_slot;
+      for (size_t slot = 0; slot < slots; ++slot) {
+        per_slot.append(py::cast(runtime.layer_slot_weights(layer, slot)));
+      }
+      layer_slot_views[py::int_(layer)] = std::move(per_slot);
+    }
+    streamed_weight_bindings_ =
+        py_model_.attr("prepare_streamed_weight_bindings")(layer_slot_views);
+    bound_streamed_layer_slots_.assign(
+        static_cast<size_t>(model_args_.n_layers() - first_layer), 0);
+    streamed_weight_bindings_(py::cast(bound_streamed_layer_slots_));
   }
   const std::string& reference_model_path =
       loader->reference_model_weights_path();

@@ -669,9 +669,6 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
                     weakref.ref(layer.self_attn.q_a_proj._w8a8.weight_scale),
                 ]
 
-        def layer_weights(self, layer_id: int) -> list[torch.Tensor]:
-            return self.layers[layer_id]
-
     state = StateDict()
     resident = Glm52ForCausalLM(_config(**layout, ep_rank=2))
     resident.load_weights([state], tp_rank=0, tp_size=2)
@@ -697,9 +694,17 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
         assert all(tensor.is_meta for tensor in layer.weight_binding().tensors())
         assert layer.self_attn._prolog_weight_dq.is_meta
         assert not layer.mlp.mega_moe_context.is_meta
-    streamed.bind_streamed_weights()
+    streamed_layer_ids = list(range(1, len(streamed.model.layers)))
+    initial_views = {layer_id: storage.layers[layer_id] for layer_id in streamed_layer_ids}
+    next_views = {layer_id: [tensor.clone() for tensor in views] for layer_id, views in initial_views.items()}
+    layer_slot_views = {layer_id: [initial_views[layer_id], next_views[layer_id]] for layer_id in streamed_layer_ids}
+    binder = streamed.prepare_streamed_weight_bindings(layer_slot_views)
+    initial_slots = [0] * len(streamed_layer_ids)
+    next_slots = [1] * len(streamed_layer_ids)
+    binder(initial_slots)
     assert len(format_calls) == 2 * format_count  # Binding must never repack.
     assert streamed.model._weight_storage is None
+    assert not streamed.model._weight_bindings
     for layer_id, (actual, expected) in enumerate(zip(streamed.model.layers, resident.model.layers)):
         for tensor, reference in zip(
             actual.weight_binding().tensors(), expected.weight_binding().tensors(), strict=True
@@ -709,6 +714,26 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
         assert actual.self_attn._prolog_scale_dq.data_ptr() == actual.self_attn.q_a_proj._w8a8.weight_scale.data_ptr()
         if layer_id > 0:
             assert actual.weight_binding().tensors()[0].data_ptr() == storage.layers[layer_id][0].data_ptr()
+
+    resident_weight = streamed.model.layers[0].input_layernorm.weight
+    first_attention = streamed.model.layers[1].self_attn
+    initial_parameter = first_attention._prolog_weight_dq
+    initial_scale = first_attention._prolog_scale_uq
+    binder(next_slots)
+    assert streamed.model.layers[0].input_layernorm.weight is resident_weight
+    assert len(format_calls) == 2 * format_count
+    for layer_id, views in next_views.items():
+        layer = streamed.model.layers[layer_id]
+        for actual, view in zip(layer.weight_binding().tensors(), views, strict=True):
+            assert actual.data_ptr() == view.data_ptr()
+        attention = layer.self_attn
+        assert attention._prolog_weight_dq is attention.q_a_proj._w8a8.weight
+        assert attention._prolog_scale_uq.data_ptr() == attention.q_b_proj._w8a8.weight_scale.data_ptr()
+
+    binder(initial_slots)
+    assert first_attention.q_a_proj._w8a8.weight is initial_parameter
+    assert first_attention._prolog_weight_dq is initial_parameter
+    assert first_attention._prolog_scale_uq is initial_scale
 
 
 def test_glm_weights_are_ready_before_norm_and_cache_waits_stay_in_attention() -> None:

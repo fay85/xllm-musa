@@ -30,6 +30,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -54,6 +55,7 @@ limitations under the License.
 #include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
 #include "distributed_runtime/engine.h"
 #include "framework/batch/batch_factory.h"
+#include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "framework/model/model_args.h"
 #include "framework/request/priority_comparator.h"
 #include "framework/request/request.h"
@@ -862,6 +864,9 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
   const size_t ingress_request_count = begin_schedule_round();
   Timer timer;
   auto state = make_state();
+  if (options_.enable_schedule_overlap() && is_pd_prefill_role(options_)) {
+    state.in_flight_prefill_requests = last_running_requests_;
+  }
   state.ingress_request_count = ingress_request_count;
 
   // Common phases (strategy-independent)
@@ -1239,9 +1244,7 @@ void ContinuousScheduler::step_with_schedule_overlap(
 
   // producer-consumer mode, make sure only one step is scheduled in advance
   if (!is_first_step_ && !last_batch_all_empty) {
-    engine_->update_last_step_result(last_batch_);
-    record_overlap_step_completion(last_batch_);
-    process_batch_output(true);
+    collect_last_step_result(running_requests_);
   }
   last_batch_observations_ = std::move(pending_batch_observations_);
   last_request_by_id_ = std::move(current_request_by_id_);
@@ -1249,6 +1252,20 @@ void ContinuousScheduler::step_with_schedule_overlap(
   last_running_sequences_ = running_sequences_;
   last_running_requests_ = running_requests_;
   is_first_step_ = false;
+}
+
+void ContinuousScheduler::collect_last_step_result(
+    std::span<const std::shared_ptr<Request>> dispatched_requests) {
+  engine_->update_last_step_result(last_batch_);
+  // Preserve the rotated observation/request map until both completion
+  // accounting and the deferred Prefill handoff have consumed this batch.
+  record_overlap_step_completion(last_batch_);
+  process_overlap_batch_result(dispatched_requests);
+}
+
+void ContinuousScheduler::process_overlap_batch_result(
+    std::span<const std::shared_ptr<Request>> /*dispatched_requests*/) {
+  process_batch_output(/*enable_schedule_overlap=*/true);
 }
 
 void ContinuousScheduler::generate() {
@@ -1371,6 +1388,12 @@ void ContinuousScheduler::process_batch_output(
     update_memory_metrics(to_be_processed_sequences);
   }
 
+  // Overlap keeps a failed PD Prefill request alive until its dispatched
+  // batch retires. This overload has no explicit mode flag, so identify the
+  // rotated overlap slot by identity rather than inferring from request state.
+  const bool deferred_prefill_retirement =
+      &to_be_processed_requests == &last_running_requests_ &&
+      is_pd_prefill_role(options_);
   // Match PR #2588: one result-batch time after scheduler metrics, before
   // output dispatch/detokenization. Reuse it for every Request in this batch.
   const RequestTiming::TimePoint output_time = RequestTiming::Clock::now();
@@ -1390,11 +1413,15 @@ void ContinuousScheduler::process_batch_output(
       dp_request_load_.remove(request);
     }
     if (request->cancelled() || request->error_status().has_value()) {
-      release_failed_request(request);
+      // PD Prefill overlap retires failures after updating in-flight
+      // membership.
+      if (!deferred_prefill_retirement) {
+        release_failed_request(request);
+      }
       continue;
     }
-    // ignore cancelled/finished requests when enable_schedule_overlap.
-    if (options_.enable_schedule_overlap()) {
+    // Preserve synchronous Prefill's response/terminal semantics.
+    if (options_.enable_schedule_overlap() && !is_pd_prefill_role(options_)) {
       if (request->state().stream) {
         if (!request->finished()) {
           stream_requests.emplace_back(request);
@@ -2065,9 +2092,14 @@ bool ContinuousScheduler::try_complete_pause() {
         !std::all_of(last_batch_.begin(),
                      last_batch_.end(),
                      [](const Batch& b) { return b.empty(); });
+    const bool async_prefill_continuations =
+        use_async_prefill_dp() &&
+        (!chunk_queue_->empty() || !decode_queue_->empty());
+    const bool overlap_prefill_continuations =
+        options_.enable_schedule_overlap() && is_pd_prefill_role(options_) &&
+        !chunk_queue_->empty();
     if (!running_requests_.empty() || last_batch_in_flight ||
-        (use_async_prefill_dp() &&
-         (!chunk_queue_->empty() || !decode_queue_->empty()))) {
+        async_prefill_continuations || overlap_prefill_continuations) {
       return false;  // still draining; keep stepping normally
     }
     {
@@ -2093,9 +2125,11 @@ bool ContinuousScheduler::try_complete_pause() {
           return one_batch.empty();
         });
     if (!last_batch_all_empty) {
-      engine_->update_last_step_result(last_batch_);
-      record_overlap_step_completion(last_batch_);
-      process_batch_output(true);
+      collect_last_step_result();
+      if (is_pd_prefill_role(options_)) {
+        // Keep only continuations, not requests retired or handed off above.
+        running_requests_ = std::move(last_running_requests_);
+      }
     }
     last_batch_.clear();
     last_batch_.resize(options_.dp_size());
@@ -2237,7 +2271,22 @@ void ContinuousScheduler::preempt_all_running_requests() {
 
     // Deallocate KV cache blocks (critical for RL weight updates)
     clear_mtp_bootstrap(request.get());
-    kv_cache_manager_->deallocate(request.get());
+    if (options_.enable_schedule_overlap() && is_pd_prefill_role(options_)) {
+      // The Decode reservation survives KEEP; re-prefill must PUSH again
+      // from offset zero after the local cache and transfer cursors reset.
+      for (const auto& sequence : request->sequences()) {
+        auto transfer = std::move(sequence->kv_state().transfer_kv_info());
+        kv_cache_manager_->deallocate(sequence.get());
+        if (transfer.has_value()) {
+          sequence->kv_state().set_transfer_kv_info(std::move(*transfer));
+          advance_transfer_cursor_to_shared_prefix(
+              sequence.get(),
+              static_cast<uint32_t>(instance_info_.kv_split_size));
+        }
+      }
+    } else {
+      kv_cache_manager_->deallocate(request.get());
+    }
 
     // Mark as preempted
     request->set_preempted(PreemptionReason::PAUSE);
@@ -2303,6 +2352,9 @@ void ContinuousScheduler::abort_all_running_requests() {
     }
 
     clear_mtp_bootstrap(request.get());
+    if (options_.enable_schedule_overlap() && is_pd_prefill_role(options_)) {
+      release_failed_request(request);
+    }
     kv_cache_manager_->deallocate(request.get());
     request->set_cancel();
     dp_request_load_.remove(request);

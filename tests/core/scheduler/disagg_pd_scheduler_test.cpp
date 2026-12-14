@@ -3428,11 +3428,14 @@ TEST_P(ChunkReservationTest,
       engine.block_manager_pool()->allocate(blocker->sequences()[0].get()));
   EXPECT_TRUE(prefill.prepare()[0].empty());
   prefill.wait_notifications();
-  EXPECT_EQ(service_.released, 1);
-  EXPECT_TRUE(decode_.reservations_empty());
-  if (GetParam()) {
+  if (!GetParam()) {
+    EXPECT_EQ(service_.released, 1);
+    EXPECT_TRUE(decode_.reservations_empty());
+  } else {
+    EXPECT_EQ(service_.released, 0);
+    EXPECT_FALSE(decode_.reservations_empty());
     engine.complete_forward = [&](std::vector<Batch>&) {
-      EXPECT_EQ(service_.released, 1);
+      EXPECT_EQ(service_.released, 0);
     };
     prefill.step(absl::ZeroDuration());
     EXPECT_TRUE(prefill.prepare()[0].empty());
@@ -3648,7 +3651,270 @@ void check_prefill_response_completes_before_decode_handoff(
   server.Stop(0);
   server.Join();
 }
+std::shared_ptr<Request> make_overlap_request(std::vector<int32_t> prompt,
+                                              const std::string& id,
+                                              int32_t max_tokens) {
+  RequestSamplingParam sampling;
+  SchedulerParam scheduling;
+  StoppingChecker stopping;
+  stopping.set_max_generated_tokens(max_tokens);
+  stopping.set_max_context_len(64);
+  stopping.set_ignore_eos(true);
+  RequestState state("prompt",
+                     std::move(prompt),
+                     std::move(sampling),
+                     std::move(scheduling),
+                     std::move(stopping),
+                     /*seq_capacity=*/32,
+                     /*n=*/1,
+                     /*best_of=*/1,
+                     /*logprobs=*/false,
+                     /*stream=*/false,
+                     /*echo=*/false,
+                     /*skip_special_tokens=*/false,
+                     /*enable_schedule_overlap=*/true,
+                     [](const RequestOutput& /*output*/) { return true; },
+                     {});
+  return std::make_shared<Request>(id, id, "", std::move(state), "", "");
+}
+
 }  // namespace
+
+TEST(DisaggPDSchedulerTest,
+     PrefillOverlapDispatchesBeforeCollectingAndHandoff) {
+  auto& scheduler_config = SchedulerConfig::get_instance();
+  auto& pd_config = DisaggPDConfig::get_instance();
+  const SchedulerConfig old_scheduler_config = scheduler_config;
+  const DisaggPDConfig old_pd_config = pd_config;
+  ScopeGuard restore([&] {
+    scheduler_config = old_scheduler_config;
+    pd_config = old_pd_config;
+  });
+  scheduler_config.enable_schedule_overlap(true).enable_chunked_prefill(true);
+  ScopedPrefillChunkSize chunk_size(/*chunk_size=*/4);
+  pd_config.enable_disagg_pd(true);
+
+  FirstGenerationOrderService service;
+  std::promise<void> ack;
+  auto ack_gate = ack.get_future().share();
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  brpc::Channel channel;
+  const std::string address =
+      "127.0.0.1:" + std::to_string(server.listen_address().port);
+  ASSERT_EQ(channel.Init(address.c_str(), nullptr), 0);
+  proto::DisaggPDService_Stub stub(&channel);
+  auto received = service.received();
+  std::atomic<int32_t> handoffs{0};
+  service.on_handoff_ = [&](const proto::DisaggGenerationsRequests& gens) {
+    ++handoffs;
+    ASSERT_EQ(gens.multi_gens_size(), 1);
+    EXPECT_EQ(gens.multi_gens(0).req_id(), "short");
+    ASSERT_EQ(gens.multi_gens(0).tokens_size(), 1);
+    EXPECT_EQ(gens.multi_gens(0).tokens(0).token_id(), 999);
+    ack_gate.wait();
+  };
+
+  FakeEngine engine(/*num_blocks=*/32, /*block_size=*/2);
+  set_metrics_model(engine);
+  auto options = make_options();
+  options.enable_schedule_overlap(true)
+      .enable_chunked_prefill(true)
+      .max_tokens_per_chunk_for_prefill(4);
+  std::vector<std::vector<std::string>> dispatched;
+  std::vector<std::string> events;
+  auto short_request = make_overlap_request({1, 2}, "short", 4);
+  auto chunked =
+      make_overlap_request({3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, "chunked", 1);
+  auto independent = make_overlap_request({13, 14}, "independent", 1);
+  std::vector<RawForwardOutput> replies;
+  size_t collected = 0;
+  engine.forward = [&](std::vector<Batch>& batches) {
+    Batch& batch = batches.front();
+    ForwardInput input = batch.prepare_forward_input(
+        /*num_decoding_tokens=*/1,
+        /*min_decoding_bach_size=*/0,
+        engine.model_args());
+    RawForwardOutput placeholder;
+    if (input.sampling_params.sample_idxes.defined()) {
+      placeholder.outputs.resize(input.sampling_params.sample_idxes.numel());
+    }
+    for (auto& sample : placeholder.outputs) {
+      sample.tokens.push_back(RawToken{.id = -1});
+    }
+    batch.process_sample_output(placeholder, /*replace_fake_token=*/false);
+    for (auto& sample : placeholder.outputs) {
+      sample.tokens.front().id = 999;
+    }
+    replies.emplace_back(std::move(placeholder));
+    auto& ids = dispatched.emplace_back();
+    for (const auto* sequence : batch.get_sequences()) {
+      ids.push_back(sequence->request_id());
+    }
+    events.push_back("dispatch");
+    return ForwardOutput{};
+  };
+  engine.complete_forward = [&](std::vector<Batch>& batches) {
+    events.push_back("collect");
+    batches.front().process_sample_output(replies.at(collected++),
+                                          /*replace_fake_token=*/true);
+  };
+
+  TestDisaggPDScheduler prefill(&engine, options);
+  ScopeGuard release_ack([&] { ack.set_value(); });
+  prefill.admit_prefill(short_request, &stub);
+  prefill.admit_prefill(chunked, &stub);
+  prefill.step(absl::ZeroDuration());
+  EXPECT_EQ(short_request->sequences()[0]->num_committed_generated_tokens(),
+            0u);
+  EXPECT_EQ(events, (std::vector<std::string>{"dispatch"}));
+  prefill.admit_prefill(independent, &stub);
+  prefill.step(absl::ZeroDuration());
+  ASSERT_GE(dispatched.size(), 2u);
+  EXPECT_EQ(dispatched[0], (std::vector<std::string>{"short", "chunked"}));
+  EXPECT_EQ(dispatched[1],
+            (std::vector<std::string>{"chunked", "independent"}));
+  EXPECT_EQ(events,
+            (std::vector<std::string>{"dispatch", "dispatch", "collect"}));
+  ASSERT_EQ(received.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_GT(short_request->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+            0u);
+  prefill.step(absl::ZeroDuration());
+  ASSERT_GE(dispatched.size(), 3u);
+  EXPECT_EQ(dispatched[2], (std::vector<std::string>{"chunked"}));
+  EXPECT_GT(short_request->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+            0u);
+  release_ack.dismiss();
+  ack.set_value();
+  ASSERT_NO_FATAL_FAILURE(prefill.wait_prefill_completion());
+  EXPECT_EQ(short_request->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+            0u);
+  prefill.step(
+      absl::ZeroDuration());  // Collect the final chunk on an empty turn.
+  ASSERT_NO_FATAL_FAILURE(prefill.wait_prefill_completion());
+  EXPECT_EQ(handoffs.load(), 1);
+  EXPECT_TRUE(chunked->finished());
+  EXPECT_TRUE(independent->finished());
+}
+
+TEST(DisaggPDSchedulerTest, PrefillOverlapDefersFailedReservationRelease) {
+  auto& scheduler_config = SchedulerConfig::get_instance();
+  const SchedulerConfig previous_config = scheduler_config;
+  ScopeGuard restore([&] { scheduler_config = previous_config; });
+  scheduler_config.enable_schedule_overlap(true).enable_chunked_prefill(true);
+  ScopedPrefillChunkSize chunk_size(/*chunk_size=*/4);
+
+  const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  auto decode_options = make_options();
+  decode_options.instance_role(InstanceRole::DECODE);
+  FakeEngine decode_engine(/*num_blocks=*/32, /*block_size=*/2);
+  auto remote = make_request(prompt);
+  TestDisaggPDScheduler decode(&decode_engine, decode_options);
+  ASSERT_EQ(decode.try_admit(remote), DecodeAdmissionResult::ADMITTED);
+  remote->state().pd_reservation_id = "reservation";
+  ASSERT_TRUE(decode.decode_schedule(remote, "prefill"));
+
+  ReservationService service(&decode);
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+
+  auto local = make_overlap_request(prompt, remote->request_id(), 4);
+  local->state().pd_reservation_id = remote->state().pd_reservation_id;
+  local->state().decode_rpc_address =
+      "127.0.0.1:" + std::to_string(server.listen_address().port);
+  std::vector<std::string> events;
+  size_t collected = 0;
+  FakeEngine engine(/*num_blocks=*/32, /*block_size=*/2);
+  set_metrics_model(engine);
+  engine.forward = [&](std::vector<Batch>& batches) {
+    Batch& batch = batches.front();
+    EXPECT_EQ(batch.get_sequences(),
+              (std::vector<Sequence*>{local->sequences()[0].get()}));
+    batch.prepare_forward_input(/*num_decoding_tokens=*/1,
+                                /*min_decoding_bach_size=*/0,
+                                engine.model_args());
+    batch.process_sample_output(RawForwardOutput{},
+                                /*replace_fake_token=*/false);
+    events.emplace_back("dispatch");
+    return ForwardOutput{};
+  };
+  engine.complete_forward = [&](std::vector<Batch>& batches) {
+    events.emplace_back("collect");
+    RawForwardOutput output;
+    output.failed_request_ids = {local->request_id()};
+    if (++collected == 2) {
+      output.unsafe_request_ids = {local->request_id()};
+    }
+    batches.front().process_sample_output(output, /*replace_fake_token=*/true);
+  };
+
+  auto options = make_options();
+  options.enable_schedule_overlap(true)
+      .enable_chunked_prefill(true)
+      .priority_strategy("priority")
+      .max_tokens_per_chunk_for_prefill(4);
+  TestDisaggPDScheduler prefill(&engine, options);
+  prefill.admit_prefill(local);
+  prefill.step(absl::ZeroDuration());
+  prefill.step(absl::ZeroDuration());
+  EXPECT_EQ(events,
+            (std::vector<std::string>{"dispatch", "dispatch", "collect"}));
+  EXPECT_TRUE(local->error_status().has_value());
+  EXPECT_FALSE(local->kv_push_unsafe());
+  prefill.wait_notifications();
+  EXPECT_EQ(service.calls, 0);
+  EXPECT_FALSE(decode.reservations_empty());
+  EXPECT_GT(local->sequences()[0]->kv_state().num_blocks(BlockType::KV), 0u);
+
+  prefill.step(absl::ZeroDuration());
+  prefill.step(absl::ZeroDuration());
+  EXPECT_EQ(
+      events,
+      (std::vector<std::string>{"dispatch", "dispatch", "collect", "collect"}));
+  prefill.wait_prefill_completion();
+  prefill.wait_notifications();
+  EXPECT_EQ(service.calls, 1);
+  EXPECT_EQ(service.unsafe_leased_calls, 1);
+  EXPECT_TRUE(decode.reservations_empty());
+  EXPECT_EQ(local->sequences()[0]->kv_state().num_blocks(BlockType::KV), 0u);
+}
+
+TEST(DisaggPDSchedulerTest, PrefillOverlapWaitsForInFlightKvCapacity) {
+  auto options = make_options();
+  options.enable_schedule_overlap(true).enable_chunked_prefill(false);
+  FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
+  TestDisaggPDScheduler prefill(&engine, options);
+  auto first = make_request({1, 2, 3, 4, 5, 6}, "first");
+  auto waiting = make_request({7, 8, 9, 10, 11, 12}, "waiting");
+  first->state().stopping_checker.set_max_generated_tokens(1);
+  waiting->state().stopping_checker.set_max_generated_tokens(1);
+  first->state().output_func = waiting->state().output_func =
+      [](const RequestOutput& /*output*/) { return true; };
+  std::vector<std::string> dispatched;
+  engine.forward = [&](std::vector<Batch>& batches) {
+    EXPECT_EQ(batches.front().size(), 1);
+    dispatched.push_back(batches.front()[0]->request_id());
+    return ForwardOutput{};
+  };
+  engine.complete_forward = [](std::vector<Batch>& batches) {
+    finish_prefill(batches.front()[0]);
+  };
+  prefill.admit_prefill(first);
+  prefill.step(absl::ZeroDuration());
+  ASSERT_EQ(dispatched, std::vector<std::string>{"first"});
+  prefill.admit_prefill(waiting);
+  prefill.step(absl::ZeroDuration());  // Can't fit until first is collected.
+  EXPECT_EQ(dispatched, std::vector<std::string>{"first"});
+  EXPECT_TRUE(first->finished());
+  EXPECT_FALSE(waiting->has_terminal_outcome());
+  prefill.step(absl::ZeroDuration());
+  EXPECT_EQ(dispatched, (std::vector<std::string>{"first", "waiting"}));
+  prefill.step(absl::ZeroDuration());
+  EXPECT_TRUE(waiting->finished());
+}
 
 TEST(DisaggPDSchedulerTest, PrefillResponseCompletesBeforeDecodeHandoff) {
   for (const bool enable_service_routing : {false, true}) {

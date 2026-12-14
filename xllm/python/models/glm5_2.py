@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -74,7 +74,13 @@ from xllm.python.model_executor.forward_context import (
     wait_for_layer_weights,
 )
 from xllm.python.model_executor.model_output import ModelOutput
-from xllm.python.model_loader.weight_streaming import LayerWeightBinding, LayerWeightStorage
+from xllm.python.model_loader.weight_streaming import (
+    LayerWeightBinding,
+    LayerWeightStorage,
+    StreamedWeightBindings,
+    WeightReferences,
+    apply_weight_references,
+)
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v32 import (
@@ -597,8 +603,11 @@ class Glm52MLAAttention(Attention):
 
     def refresh_weight_aliases(self) -> None:
         """Repoint prolog aliases after storage changes, without repacking."""
+        self.__dict__.update(self._prolog_weight_aliases())
+
+    def _prolog_weight_aliases(self) -> dict[str, torch.Tensor]:
         if not self._prolog_ready:
-            return
+            return {}
         query = cast(W8A8DynamicLinear, self.q_a_proj._w8a8)
         kv = cast(W8A8DynamicLinear, self.kv_a_proj_with_mqa._w8a8)
         query_b = cast(W8A8DynamicLinear, self.q_b_proj._w8a8)
@@ -606,7 +615,7 @@ class Glm52MLAAttention(Attention):
         # the packed W8A8 tensors, and assigning them normally would duplicate
         # the parameters in ``state_dict`` and shadow the canonical names of
         # the ``_w8a8`` submodules.
-        references = {
+        return {
             "_prolog_weight_dq": query.weight,
             "_prolog_weight_dkv": kv.weight,
             "_prolog_weight_uq": query_b.weight,
@@ -614,8 +623,6 @@ class Glm52MLAAttention(Attention):
             "_prolog_scale_dkv": kv.weight_scale.view(1, -1),
             "_prolog_scale_uq": query_b.weight_scale.view(1, -1),
         }
-        for name, value in references.items():
-            object.__setattr__(self, name, value)
 
     def _prolog_context(self, backend: AttentionBackend) -> MlaPreprocessContext | None:
         """Return the preprocess context when the fused path may run, else None.
@@ -1589,13 +1596,29 @@ class Glm52ForCausalLM(PyModelBase):
         if load_lm_head:
             loader.copy_shard("lm_head.weight", dim=0)
 
-    def bind_streamed_weights(self) -> None:
-        """Bind stable Native views once, then refresh derived aliases."""
-        if self.model is None or self.model._weight_storage is None:
-            raise RuntimeError("streamed weights require initialized Native storage")
-        storage = self.model._weight_storage
-        for layer_id, binding in self.model._weight_bindings.items():
-            binding.bind(storage.layer_weights(layer_id))
-            self.model.layers[layer_id].self_attn.refresh_weight_aliases()
+    def _prepare_streamed_layer_references(
+        self, layer_id: int, binding: LayerWeightBinding, tensors: list[torch.Tensor]
+    ) -> WeightReferences:
+        assert self.model is not None
+        references = binding.prepare(tensors)
+        # At load time only, install the views to create MLA aliases from the
+        # exact Parameter objects that will be used by this binding.
+        apply_weight_references(references)
+        attention = self.model.layers[layer_id].self_attn
+        return (
+            *references,
+            *((attention.__dict__, name, tensor) for name, tensor in attention._prolog_weight_aliases().items()),
+        )
+
+    def prepare_streamed_weight_bindings(
+        self, layer_slot_views: dict[int, list[list[torch.Tensor]]]
+    ) -> StreamedWeightBindings:
+        """Prepare reusable per-(layer, slot) bindings from Native slot views."""
+        assert self.model is not None
+        layer_bindings = [
+            [self._prepare_streamed_layer_references(layer_id, binding, views) for views in layer_slot_views[layer_id]]
+            for layer_id, binding in sorted(self.model._weight_bindings.items())
+        ]
         self.model._weight_bindings.clear()
         self.model._weight_storage = None
+        return StreamedWeightBindings(layer_bindings)

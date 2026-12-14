@@ -346,6 +346,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   }
   py::dict execution_kwargs;
   if (params.weight_forward_context) {
+    py_causal_lm_->rebind_streamed_weights_for_forward(
+        *params.weight_forward_context);
     execution_kwargs["weight_stream_synchronizer"] =
         py::cast(std::static_pointer_cast<WeightStreamSynchronizer>(
             params.weight_forward_context));

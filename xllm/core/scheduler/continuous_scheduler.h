@@ -29,6 +29,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -302,6 +303,13 @@ class ContinuousScheduler : public Scheduler {
   // Permanent capacity check, independent of current KV occupancy.
   bool exceeds_capacity(size_t num_tokens, size_t reserve_blocks = 0) const;
 
+  void collect_last_step_result(
+      std::span<const std::shared_ptr<Request>> dispatched_requests = {});
+  // Process the collected result before the old batch slot is replaced.
+  virtual void process_overlap_batch_result(
+      std::span<const std::shared_ptr<Request>> dispatched_requests);
+  SchedulerState make_state();
+  void apply_cancel_requests();
   void report_request_queue_metrics();
   virtual void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>&) {}
@@ -498,11 +506,6 @@ class ContinuousScheduler : public Scheduler {
   // chunk when chunked, degenerating to the full budget when not chunked),
   // clamped to [1, token_budget]. Shared by the idle-only and busy-round paths.
   int64_t fair_dp_group_token_cap(int64_t token_budget) const;
-
-  // Construct a SchedulerState snapshot for the policy.
-  SchedulerState make_state();
-
-  void apply_cancel_requests();
 
   void drain_decode_restore_waiting(
       std::vector<std::shared_ptr<Request>>& finished);

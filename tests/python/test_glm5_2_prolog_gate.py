@@ -163,7 +163,7 @@ def test_prepare_prolog_weights_keeps_parameter_names() -> None:
     assert attention._prolog_weight_dq is attention.q_a_proj._w8a8.weight
     assert attention._prolog_weight_dkv is attention.kv_a_proj_with_mqa._w8a8.weight
     assert attention._prolog_scale_uq.shape == (1, 6)
-    from xllm.python.model_loader.weight_streaming import LayerWeightBinding
+    from xllm.python.model_loader.weight_streaming import LayerWeightBinding, apply_weight_references
 
     buffer_names = tuple(name for name, _ in attention.named_buffers() if name.endswith("weight_scale"))
     binding = LayerWeightBinding(attention, buffer_names)
@@ -172,7 +172,7 @@ def test_prepare_prolog_weights_keeps_parameter_names() -> None:
     attention.refresh_weight_aliases()
     assert attention._prolog_weight_dq.is_meta
     assert attention._prolog_scale_uq.is_meta
-    binding.bind(fixed_views)
+    apply_weight_references(binding.prepare(fixed_views))
     attention.refresh_weight_aliases()
     assert attention._prolog_weight_dq is attention.q_a_proj._w8a8.weight
     assert attention._prolog_scale_uq.data_ptr() == attention.q_b_proj._w8a8.weight_scale.data_ptr()

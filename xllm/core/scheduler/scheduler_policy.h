@@ -24,6 +24,7 @@ limitations under the License.
 #include <limits>
 #include <list>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "framework/batch/batch.h"
@@ -94,6 +95,8 @@ struct SchedulerState {
   bool has_active_dp_groups = false;
   bool has_pending_async_block_release = false;
   bool admit_new_prefill = true;
+  // Dispatched PD Prefill requests can still use local KV and the reservation.
+  std::span<const std::shared_ptr<Request>> in_flight_prefill_requests = {};
 
   bool pending_async_block_release() const {
     return has_pending_async_block_release ||
@@ -202,11 +205,8 @@ class SchedulerPolicy {
       const std::vector<std::shared_ptr<Request>>& requests,
       const SchedulerState& state);
 
- protected:
-  // ===== Common phases (internal) =====
-  // A pure PD Decode instance cannot replay an evicted request locally.
-  bool fail_preempted_pd_decode(const std::shared_ptr<Request>& request,
-                                SchedulerState& state);
+  // Consume a terminal request slot; only reclaim resources and append to
+  // finished once the request has no in-flight batch keeping it alive.
 
   // Skip connection polling only when this request was polled in the same
   // collection pass. Terminal state is still checked again before retirement.
@@ -215,6 +215,13 @@ class SchedulerPolicy {
                         std::vector<std::shared_ptr<Request>>& finished,
                         bool connection_status_updated = false);
 
+ protected:
+  // ===== Common phases (internal) =====
+  // A pure PD Decode instance cannot replay an evicted request locally.
+  bool fail_preempted_pd_decode(const std::shared_ptr<Request>& request,
+                                SchedulerState& state);
+
+  // ===== Common phases (internal) =====
   // Called after policy requeue; reset batch state and append new FCFS decode
   // handoffs behind all existing waiters and requeued requests.
   void reset_batch_state(SchedulerState& state);
