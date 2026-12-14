@@ -241,3 +241,11 @@ cc_test(
   DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
   ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
+  
+cc_test(
+  NAME dp_moe_wire_mlu_test
+  RUN_SERIAL
+  SRCS dp_moe_wire_test.cpp
+  DEPS xllm::mlu_ops :mlu_kernels torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)

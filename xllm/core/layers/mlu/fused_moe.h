@@ -77,6 +77,12 @@ class FusedMoEImpl : public torch::nn::Module {
   bool has_shared_input_smooth() const {
     return experts_->has_shared_input_smooth();
   }
+  std::optional<torch::Tensor> shared_input_smooth() const {
+    if (!experts_->has_shared_input_smooth() || !experts_->input_smooth().defined()) {
+      return std::nullopt;
+    }
+    return experts_->input_smooth().select(0, 0);
+  }
   // Each row carries H signed bytes followed by the four bytes of its FP32
   // scale.
   torch::Tensor pack_quantized_input(const torch::Tensor& rows,
@@ -84,6 +90,10 @@ class FusedMoEImpl : public torch::nn::Module {
   torch::Tensor forward_packed_input(const torch::Tensor& packed,
                                      const RouteInfo& route,
                                      torch::ScalarType output_dtype);
+  torch::Tensor forward_quantized_experts(const torch::Tensor& hidden_int8,
+                                          const torch::Tensor& scales,
+                                          const RouteInfo& route,
+                                          torch::ScalarType output_dtype);
   // Run the local routed experts on globally ordered rows. Shared experts
   // consume the original floating-point input on the owning DP rank.
   torch::Tensor forward_quantized_rows(const torch::Tensor& rows,

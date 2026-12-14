@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/parallel_state/parallel_state.h"
+#include "kernels/mlu/bangc/include/dp_moe_wire.h"
 #include "layers/common/dp_utils.h"
 #include "util/tensor_helper.h"
 
@@ -160,10 +161,9 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
                                     ? hidden_size + sizeof(float)
                                     : hidden_size * hidden_rows.element_size();
   const int64_t hidden_words = (payload_bytes + 3) / 4;
-  torch::Tensor packed =
-      torch::empty({shard_rows, hidden_words + 2 * topk_},
-                   hidden_rows.options().dtype(torch::kFloat32));
+
   torch::Tensor shard_hidden;
+  FusedMoEImpl::RouteInfo local;
   if (valid_rows > 0) {
     shard_hidden = hidden_rows.narrow(/*dim=*/0, start, valid_rows);
     std::optional<torch::Tensor> shard_ids;
@@ -180,25 +180,48 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
       shard_ids = row_ids.narrow(/*dim=*/0, start, valid_rows);
     }
     torch::Tensor route_hidden = shard_hidden;
-    FusedMoEImpl::RouteInfo local = prep_route(route_hidden, shard_ids);
+    local = prep_route(route_hidden, shard_ids);
     CHECK(local.reduce_weight.scalar_type() == torch::kFloat32)
         << "DP shard routing expects FP32 route weights";
-    torch::Tensor valid_packed = packed.narrow(/*dim=*/0, 0, valid_rows);
-    auto payload = quantized
-                       ? moe_->pack_quantized_input(shard_hidden)
-                       : view_as_dtype(shard_hidden.contiguous(), torch::kInt8);
-    view_as_dtype(valid_packed, torch::kInt8)
-        .narrow(1, 0, payload_bytes)
-        .copy_(payload);
-    valid_packed.narrow(/*dim=*/1, hidden_words, topk_)
-        .copy_(local.reduce_weight);
-    valid_packed.narrow(/*dim=*/1, hidden_words + topk_, topk_)
-        .copy_(view_as_dtype(local.expert_id.to(torch::kInt32).contiguous(),
-                             torch::kFloat32));
   }
-  if (valid_rows < shard_rows) {
-    packed.narrow(/*dim=*/0, valid_rows, shard_rows - valid_rows).zero_();
+
+  const bool use_fused_wire = kernel::mlu::bangc::dp_moe_wire_supported(
+      hidden_rows, hidden_size, topk_, static_cast<int64_t>(row_tokens.size()));
+
+  torch::Tensor packed;
+  if (use_fused_wire) {
+    packed = kernel::mlu::bangc::pack_dp_moe_wire(
+        shard_hidden,
+        local.reduce_weight,
+        local.expert_id,
+        quantized ? moe_->shared_input_smooth() : std::nullopt,
+        shard_rows,
+        hidden_size,
+        topk_,
+        quantized,
+        hidden_rows.options());
+  } else {
+    packed = torch::empty({shard_rows, hidden_words + 2 * topk_},
+                          hidden_rows.options().dtype(torch::kFloat32));
+    if (valid_rows > 0) {
+      torch::Tensor valid_packed = packed.narrow(/*dim=*/0, 0, valid_rows);
+      auto payload =
+          quantized ? moe_->pack_quantized_input(shard_hidden)
+                    : view_as_dtype(shard_hidden.contiguous(), torch::kInt8);
+      view_as_dtype(valid_packed, torch::kInt8)
+          .narrow(1, 0, payload_bytes)
+          .copy_(payload);
+      valid_packed.narrow(/*dim=*/1, hidden_words, topk_)
+          .copy_(local.reduce_weight);
+      valid_packed.narrow(/*dim=*/1, hidden_words + topk_, topk_)
+          .copy_(view_as_dtype(local.expert_id.to(torch::kInt32).contiguous(),
+                               torch::kFloat32));
+    }
+    if (valid_rows < shard_rows) {
+      packed.narrow(/*dim=*/0, valid_rows, shard_rows - valid_rows).zero_();
+    }
   }
+
   // One EP gather carries every token and its route.
   // Transport the quantized record as bytes, including its scale and route.
   auto wire = quantized ? view_as_dtype(packed, torch::kInt8) : packed;
@@ -206,54 +229,92 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
       ep_group->allgather_base_sync(wire).flatten(0, 1), torch::kFloat32);
   const int64_t gathered_rows = gathered.size(0);
   const int64_t padded_dp_rows = tp_size * shard_rows;
-  if (total_rows < gathered_rows) {
-    // TP shards are contiguous within each DP rank, so its valid rows form
-    // one prefix even when some of its TP shards are entirely padding.
-    std::vector<torch::Tensor> prefixes;
-    prefixes.reserve(row_tokens.size());
-    int64_t offset = 0;
-    for (int32_t rows : row_tokens) {
-      prefixes.emplace_back(gathered.narrow(/*dim=*/0, offset, rows));
-      offset += padded_dp_rows;
-    }
-    gathered = torch::cat(prefixes, /*dim=*/0);
-  }
-  auto payload = view_as_dtype(gathered, torch::kInt8)
-                     .narrow(1, 0, payload_bytes)
-                     .contiguous();
-  FusedMoEImpl::RouteInfo route;
-  route.reduce_weight =
-      gathered.narrow(/*dim=*/1, hidden_words, topk_).contiguous();
-  route.expert_id = view_as_dtype(
-      gathered.narrow(/*dim=*/1, hidden_words + topk_, topk_).contiguous(),
-      torch::kInt32);
 
-  torch::Tensor routed_out =
-      quantized ? moe_->forward_packed_input(
-                      payload, route, hidden_rows.scalar_type())
-                : moe_->forward_experts(
-                      view_as_dtype(payload, hidden_rows.scalar_type()),
-                      /*enable_all2all_communication=*/false,
-                      route);
-  if (total_rows < gathered_rows) {
-    torch::Tensor padded_out =
-        torch::zeros({gathered_rows, hidden_size}, routed_out.options());
-    int64_t compact_offset = 0;
-    int64_t padded_offset = 0;
-    for (int32_t rows : row_tokens) {
-      padded_out.narrow(/*dim=*/0, padded_offset, rows)
-          .copy_(routed_out.narrow(/*dim=*/0, compact_offset, rows));
-      compact_offset += rows;
-      padded_offset += padded_dp_rows;
+  torch::Tensor routed_out;
+  if (use_fused_wire) {
+    auto [unpacked_hidden, scales, reduce_weight, expert_id] =
+        kernel::mlu::bangc::unpack_dp_moe_wire(gathered,
+                                               row_tokens,
+                                               padded_dp_rows,
+                                               hidden_size,
+                                               topk_,
+                                               quantized,
+                                               hidden_rows.scalar_type());
+    FusedMoEImpl::RouteInfo route{std::move(reduce_weight),
+                                  std::move(expert_id)};
+    routed_out =
+        quantized
+            ? moe_->forward_quantized_experts(
+                  unpacked_hidden, scales, route, hidden_rows.scalar_type())
+            : moe_->forward_experts(unpacked_hidden,
+                                    /*enable_all2all_communication=*/false,
+                                    route);
+  } else {
+    if (total_rows < gathered_rows) {
+      // TP shards are contiguous within each DP rank, so its valid rows form
+      // one prefix even when some of its TP shards are entirely padding.
+      std::vector<torch::Tensor> prefixes;
+      prefixes.reserve(row_tokens.size());
+      int64_t offset = 0;
+      for (int32_t rows : row_tokens) {
+        prefixes.emplace_back(gathered.narrow(/*dim=*/0, offset, rows));
+        offset += padded_dp_rows;
+      }
+      gathered = torch::cat(prefixes, /*dim=*/0);
     }
-    routed_out = std::move(padded_out);
+    auto payload = view_as_dtype(gathered, torch::kInt8)
+                       .narrow(1, 0, payload_bytes)
+                       .contiguous();
+    FusedMoEImpl::RouteInfo route;
+    route.reduce_weight =
+        gathered.narrow(/*dim=*/1, hidden_words, topk_).contiguous();
+    route.expert_id = view_as_dtype(
+        gathered.narrow(/*dim=*/1, hidden_words + topk_, topk_).contiguous(),
+        torch::kInt32);
+
+    routed_out = quantized
+                     ? moe_->forward_packed_input(
+                           payload, route, hidden_rows.scalar_type())
+                     : moe_->forward_experts(
+                           view_as_dtype(payload, hidden_rows.scalar_type()),
+                           /*enable_all2all_communication=*/false,
+                           route);
   }
+
+  std::optional<torch::Tensor> shared_out;
   if (valid_rows > 0) {
     // The shared expert runs once per token, on its owning shard, and enters
     // the reduction exactly once.
-    torch::Tensor shared_out = moe_->forward_shared(shard_hidden);
+    shared_out = moe_->forward_shared(shard_hidden);
+  }
+  if (total_rows < gathered_rows) {
+    if (use_fused_wire) {
+      routed_out = kernel::mlu::bangc::scatter_pad_and_add_shared(
+          routed_out,
+          shared_out,
+          row_tokens,
+          padded_dp_rows,
+          ep_group->rank() * shard_rows);
+    } else {
+      torch::Tensor padded_out =
+          torch::zeros({gathered_rows, hidden_size}, routed_out.options());
+      int64_t compact_offset = 0;
+      int64_t padded_offset = 0;
+      for (int32_t rows : row_tokens) {
+        padded_out.narrow(/*dim=*/0, padded_offset, rows)
+            .copy_(routed_out.narrow(/*dim=*/0, compact_offset, rows));
+        compact_offset += rows;
+        padded_offset += padded_dp_rows;
+      }
+      routed_out = std::move(padded_out);
+      if (shared_out.has_value()) {
+        routed_out.narrow(/*dim=*/0, ep_group->rank() * shard_rows, valid_rows)
+            .add_(*shared_out);
+      }
+    }
+  } else if (shared_out.has_value()) {
     routed_out.narrow(/*dim=*/0, ep_group->rank() * shard_rows, valid_rows)
-        .add_(shared_out);
+        .add_(*shared_out);
   }
   torch::Tensor shard_out =
       parallel_state::reduce_scatter(routed_out, ep_group);

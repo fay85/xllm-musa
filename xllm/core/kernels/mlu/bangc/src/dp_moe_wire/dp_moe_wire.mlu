@@ -1,0 +1,1539 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+#include <type_traits>
+
+#include "kernels/mlu/bangc/src/dp_moe_wire/launch.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+
+constexpr int32_t kCoresPerCluster = 4;
+constexpr int32_t kMaxClusters = 8;
+constexpr int32_t kVecAlign = 64;
+
+// Unified NRAM staging pool (480 KiB < 512 KiB mtp_592 NRAM budget).
+constexpr int32_t kNramPoolBytes = 491520;
+__nram__ uint8_t g_nram_pool[kNramPoolBytes];
+
+__mlu_func__ inline int32_t align_up(int32_t v, int32_t a) {
+  return ((v + a - 1) / a) * a;
+}
+
+__mlu_func__ inline int64_t min_i64(int64_t a, int64_t b) {
+  return a < b ? a : b;
+}
+
+__mlu_func__ inline int64_t max_i64(int64_t a, int64_t b) {
+  return a > b ? a : b;
+}
+
+__mlu_func__ inline int32_t min_i32(int32_t a, int32_t b) {
+  return a < b ? a : b;
+}
+
+template <typename T>
+__mlu_func__ void to_float(float* dst, const T* src, int32_t n);
+
+template <>
+__mlu_func__ void to_float(float* dst, const bfloat16_t* src, int32_t n) {
+  __bang_bfloat162float(dst, src, n);
+}
+
+template <>
+__mlu_func__ void to_float(float* dst, const half* src, int32_t n) {
+  __bang_half2float(dst, src, n);
+}
+
+
+template <typename T>
+__mlu_func__ inline void move_cvt_to_f32_async(float* dst,
+                                               const T* src,
+                                               int32_t elem_count);
+
+template <>
+__mlu_func__ inline void move_cvt_to_f32_async(float* dst,
+                                               const bfloat16_t* src,
+                                               int32_t elem_count) {
+  const int32_t nb = elem_count >> 5;
+  __asm__ volatile(
+      "move.tiling.async.nram.nram.b16 [%[dst]], [%[src]], "
+      "64, 1, 0, 1, 0, %[nb], 64, 1, 0, 1, 0, "
+      "64, 1, 0, 1, 0, %[nb], 128, 1, 0, 1, 0, "
+      ".cvt.f32.bf16();\n\t" ::[dst] "r"(dst),
+      [src] "r"(src),
+      [nb] "r"(nb)
+      : "memory");
+}
+
+template <>
+__mlu_func__ inline void move_cvt_to_f32_async(float* dst,
+                                               const half* src,
+                                               int32_t elem_count) {
+  const int32_t nb = elem_count >> 5;
+  __asm__ volatile(
+      "move.tiling.async.nram.nram.b16 [%[dst]], [%[src]], "
+      "64, 1, 0, 1, 0, %[nb], 64, 1, 0, 1, 0, "
+      "64, 1, 0, 1, 0, %[nb], 128, 1, 0, 1, 0, "
+      ".cvt.f32.f16();\n\t" ::[dst] "r"(dst),
+      [src] "r"(src),
+      [nb] "r"(nb)
+      : "memory");
+}
+
+template <typename T>
+__mlu_func__ void from_float(T* dst, const float* src, int32_t n);
+
+template <>
+__mlu_func__ void from_float(bfloat16_t* dst, const float* src, int32_t n) {
+  __bang_float2bfloat16_rn(dst, src, n);
+}
+
+template <>
+__mlu_func__ void from_float(half* dst, const float* src, int32_t n) {
+  __bang_float2half_rn(dst, src, n);
+}
+
+// Streams contiguous zero bytes to GDRAM in large 1D chunks using a pre-zeroed
+// NRAM buffer.
+__mlu_func__ void stream_zero_gdram(uint8_t* dst,
+                                    int64_t total_bytes,
+                                    uint8_t* zero_buf,
+                                    int32_t zero_buf_bytes) {
+  int64_t off = 0;
+  int32_t q_sel = 0;
+  while (off < total_bytes) {
+    const int64_t rem = total_bytes - off;
+    const int32_t chunk =
+        rem < zero_buf_bytes ? static_cast<int32_t>(rem) : zero_buf_bytes;
+    if ((q_sel & 1) == 0) {
+      __memcpy_io0_async(dst + off, zero_buf, chunk, NRAM2GDRAM);
+    } else {
+      __memcpy_io1_async(dst + off, zero_buf, chunk, NRAM2GDRAM);
+    }
+    off += chunk;
+    ++q_sel;
+  }
+}
+
+// ============================================================================
+// Kernel 1: pack_dp_moe_wire_kernel
+// ============================================================================
+
+// Match scaled_quantize: round the FP32 reciprocal before multiplying by the
+// row maximum. Dividing the maximum by 127 can change the BF16 down projection.
+constexpr float kInt8ScaleFactor = 1.0f / 127.0f;
+constexpr int32_t kPackFastMaxH = 8192;
+constexpr int32_t kPackFastMaxTopk = 128;
+// Quantized fast-path NRAM staging (uses <= 452 KiB of 464 KiB pool):
+//   H=5120 -> B=6 (raw=60KiB*2, fp32=120KiB, wire=32KiB*2, q=32KiB, smooth=32KiB, meta_super=32KiB)
+// Unquantized fast-path NRAM staging (uses <= 456 KiB of 464 KiB pool):
+//   H=5120 -> B=8 (raw=80KiB*2, wire=84KiB*2, meta_super=32KiB)
+constexpr int32_t kPackQRawSlotBytes = 51200;    // 40 KiB (4 * 5120 * 2 B)
+constexpr int32_t kPackQWireSlotBytes = 28672;   // 32 KiB (4 * 5172 B = 20.7 KiB; 2 * 9220 = 18.4 KiB)
+constexpr int32_t kPackQFp32SlotBytes = 102400;   // 80 KiB (4 * 5120 * 4 B)
+constexpr int32_t kPackQQSlotBytes = 26624;      // 24 KiB (4 * 5120 * 1 B = 20 KiB)
+constexpr int32_t kPackNqRawSlotBytes = 98304;   // 96 KiB (8 * 5120 * 2 B = 80 KiB)
+constexpr int32_t kPackNqWireSlotBytes = 98304;  // 96 KiB (8 * 10288 B = 82.3 KiB)
+constexpr int32_t kPackMetaRwBytes = 8192;      // 16 KiB super-batch for reduce_weight
+constexpr int32_t kPackMetaEidBytes = 16384;     // 32 KiB super-batch for expert_id
+constexpr int32_t kPackMaxBatch = 8;
+constexpr int32_t kPackTileH = 8192;
+constexpr int32_t kPackZeroBytes = 262144;       // 384 KiB zero burst
+
+static_assert(kPackFastMaxH * 2 <= kPackQRawSlotBytes);
+static_assert((kPackFastMaxH / 4 + 1 + 2 * kPackFastMaxTopk) * 4 <= kPackQWireSlotBytes);
+static_assert(kPackFastMaxH * 4 <= kPackQFp32SlotBytes);
+static_assert(kPackFastMaxH <= kPackQQSlotBytes);
+static_assert(kPackFastMaxH * 2 <= kPackNqRawSlotBytes);
+static_assert((kPackFastMaxH / 2 + 2 * kPackFastMaxTopk) * 4 <= kPackNqWireSlotBytes);
+static_assert(kPackMetaRwBytes >= kPackMaxBatch * kPackFastMaxTopk * 4);
+static_assert(kPackMetaEidBytes >= kPackMaxBatch * kPackFastMaxTopk * 8);
+static_assert(kPackZeroBytes % 256 == 0);
+
+__mlu_func__ inline void sync_io0_to_simd_mv() {
+  __asm__ volatile("sync.pio0.csimd.cmv;\n\t" ::: "memory");
+}
+__mlu_func__ inline void sync_io0_to_mv() {
+  __asm__ volatile("sync.pio0.cmv;\n\t" ::: "memory");
+}
+__mlu_func__ inline void sync_io1_to_mv() {
+  __asm__ volatile("sync.pio1.cmv;\n\t" ::: "memory");
+}
+__mlu_func__ inline void sync_simd_to_mv() {
+  __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory");
+}
+__mlu_func__ inline void sync_mv_to_simd() {
+  __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory");
+}
+__mlu_func__ inline void sync_mv_to_io0() {
+  __asm__ volatile("sync.pmv.cio0;\n\t" ::: "memory");
+}
+__mlu_func__ inline void sync_mv_to_io1() {
+  __asm__ volatile("sync.pmv.cio1;\n\t" ::: "memory");
+}
+
+__mlu_func__ void quantize_nram_vec(int8_t* dst,
+                                    float* vals,
+                                    int32_t aligned_n,
+                                    float max_val) {
+  float m = max_val;
+  if (m != 0.0f && m < 0x1p-100f) {
+    __bang_mul_scalar(vals, vals, 0x1p32f, aligned_n);
+    m *= 0x1p32f;
+  }
+  const float inv = (m == 0.0f) ? 0.0f : (127.0f / m);
+  __asm__ volatile(
+      "mult.scalar.nram.crn.s8.f32 [%[d]], [%[s]], %[v], %[n], .dstpos(0);" ::
+          [d] "r"(dst),
+      [s] "r"(vals),
+      [v] "r"(inv),
+      [n] "r"(aligned_n));
+}
+
+template <typename T>
+__mlu_func__ inline void load_smooth_tile(const T* hidden_row,
+                                          const float* input_smooth,
+                                          int32_t col,
+                                          int32_t cnt,
+                                          int32_t n,
+                                          T* raw_tile,
+                                          float* fp32_tile,
+                                          float* smooth_tile) {
+  __memcpy(raw_tile, hidden_row + col, cnt * sizeof(T), GDRAM2NRAM);
+  if (cnt < n) {
+    uint16_t* u16 = reinterpret_cast<uint16_t*>(raw_tile);
+    for (int32_t j = cnt; j < n; ++j) {
+      u16[j] = 0;
+    }
+    __sync();
+  }
+  to_float<T>(fp32_tile, raw_tile, n);
+  if (input_smooth != nullptr) {
+    __memcpy(smooth_tile, input_smooth + col, cnt * 4, GDRAM2NRAM);
+    if (cnt < n) {
+      for (int32_t j = cnt; j < n; ++j) {
+        smooth_tile[j] = 0.0f;
+      }
+      __sync();
+    }
+    __bang_mul(fp32_tile, fp32_tile, smooth_tile, n);
+  }
+}
+
+template <typename T, bool Quantized, bool ExpertId64>
+__mlu_global__ void pack_dp_moe_wire_kernel(PackDpWireParams p) {
+  const int32_t H = p.hidden_size;
+  const int32_t topk = p.topk;
+  const int32_t row_bytes = p.row_bytes;
+  const int32_t weight_off = p.hidden_words * 4;
+  const int32_t eid_off = (p.hidden_words + topk) * 4;
+  const int32_t eid_elem_bytes = ExpertId64 ? 8 : 4;
+  const auto* hidden_ptr = reinterpret_cast<const T*>(p.shard_hidden);
+  const auto* eid_ptr = reinterpret_cast<const uint8_t*>(p.expert_id);
+  auto* packed_ptr = reinterpret_cast<uint8_t*>(p.packed_out);
+
+  const int32_t v_per_core = (p.valid_rows + taskDim - 1) / taskDim;
+  const int32_t v_begin = min_i32(taskId * v_per_core, p.valid_rows);
+  const int32_t v_end = min_i32(v_begin + v_per_core, p.valid_rows);
+  const int32_t v_count = v_end - v_begin;
+
+  const int32_t x_bytes = H * static_cast<int32_t>(sizeof(T));
+  const bool fast_path = (H <= kPackFastMaxH && topk <= kPackFastMaxTopk);
+
+  if (fast_path && v_count > 0) {
+    const int32_t aligned_H = align_up(H, kVecAlign);
+    const bool h_aligned = (H == aligned_H);
+    const int32_t rw_bytes = topk * 4;
+    const int32_t eid_bytes = topk * eid_elem_bytes;
+
+    float* smooth_buf = nullptr;
+    float* fp32_0 = nullptr;
+    float* fp32_1 = nullptr;
+    T* raw_x0 = nullptr;
+    T* raw_x1 = nullptr;
+    uint8_t* wire0 = nullptr;
+    uint8_t* wire1 = nullptr;
+    int8_t* q_batch0 = nullptr;
+    int8_t* q_batch1 = nullptr;
+    float* rw_super = nullptr;
+    uint8_t* eid_super = nullptr;
+    float* row_max = nullptr;
+    float* s_vec = nullptr;
+    int32_t* eid_i32_tmp = nullptr;
+
+    int32_t max_batch = 1;
+    if constexpr (Quantized) {
+      // All buffers fully double-buffered (437.5 KiB <= 464 KiB):
+      //   [0       .. 32 KiB) : smooth_buf (32 KiB)
+      //   [32 KiB  .. 112 KiB): fp32_0     (80 KiB)
+      //   [112 KiB .. 192 KiB): fp32_1     (80 KiB)
+      //   [192 KiB .. 232 KiB): raw_x0     (40 KiB)
+      //   [232 KiB .. 272 KiB): raw_x1     (40 KiB)
+      //   [272 KiB .. 304 KiB): wire0      (32 KiB)
+      //   [304 KiB .. 336 KiB): wire1      (32 KiB)
+      //   [336 KiB .. 360 KiB): q_batch0   (24 KiB)
+      //   [360 KiB .. 384 KiB): q_batch1   (24 KiB)
+      //   [384 KiB .. 400 KiB): rw_super   (16 KiB)
+      //   [400 KiB .. 432 KiB): eid_super  (32 KiB)
+      //   [432 KiB .. 432.5 ) : row_max    (512 B)
+      //   [432.5   .. 433.5 ) : s_vec[2]   (1 KiB)
+      //   [433.5   .. 437.5 ) : eid_i32_tmp(4 KiB)
+      smooth_buf = reinterpret_cast<float*>(g_nram_pool);
+      fp32_0 = reinterpret_cast<float*>(g_nram_pool + 32768);
+      fp32_1 = reinterpret_cast<float*>(g_nram_pool + 135168);
+      raw_x0 = reinterpret_cast<T*>(g_nram_pool + 237568);
+      raw_x1 = reinterpret_cast<T*>(g_nram_pool + 288768);
+      wire0 = g_nram_pool + 339968;
+      wire1 = g_nram_pool + 368640;
+      q_batch0 = reinterpret_cast<int8_t*>(g_nram_pool + 397312);
+      q_batch1 = reinterpret_cast<int8_t*>(g_nram_pool + 423936);
+      rw_super = reinterpret_cast<float*>(g_nram_pool + 450560);
+      eid_super = g_nram_pool + 458752;
+      row_max = reinterpret_cast<float*>(g_nram_pool + 475136);
+      s_vec = reinterpret_cast<float*>(g_nram_pool + 475648);
+      eid_i32_tmp = reinterpret_cast<int32_t*>(g_nram_pool + 476672);
+      if (h_aligned) {
+        max_batch = min_i32(kPackMaxBatch,
+                            min_i32(kPackQRawSlotBytes / x_bytes,
+                                    kPackQWireSlotBytes / row_bytes));
+        max_batch = min_i32(max_batch,
+                            min_i32(kPackQFp32SlotBytes / (H * 4),
+                                    kPackQQSlotBytes / H));
+      }
+    } else {
+      raw_x0 = reinterpret_cast<T*>(g_nram_pool);
+      raw_x1 = reinterpret_cast<T*>(g_nram_pool + 98304);
+      wire0 = g_nram_pool + 196608;
+      wire1 = g_nram_pool + 294912;
+      rw_super = reinterpret_cast<float*>(g_nram_pool + 393216);
+      eid_super = g_nram_pool + 409600;
+      eid_i32_tmp = reinterpret_cast<int32_t*>(g_nram_pool + 442368);
+      if (h_aligned) {
+        max_batch = min_i32(kPackMaxBatch,
+                            min_i32(kPackNqRawSlotBytes / x_bytes,
+                                    kPackNqWireSlotBytes / row_bytes));
+      }
+    }
+
+    auto raw_x_at = [&](int32_t idx) -> T* { return idx ? raw_x1 : raw_x0; };
+    auto fp32_at = [&](int32_t idx) -> float* { return idx ? fp32_1 : fp32_0; };
+    auto wire_out_at = [&](int32_t idx) -> uint8_t* {
+      return idx ? wire1 : wire0;
+    };
+    auto q_batch_at = [&](int32_t idx) -> int8_t* {
+      return idx ? q_batch1 : q_batch0;
+    };
+
+    const int32_t meta_cap =
+        min_i32(kPackMetaRwBytes / rw_bytes, kPackMetaEidBytes / eid_bytes);
+    const int32_t super_rows_max =
+        max_batch * ((meta_cap >= max_batch) ? (meta_cap / max_batch) : 1);
+
+    if constexpr (Quantized) {
+      if (!h_aligned) {
+        const int32_t tail_elems = aligned_H - H;
+        for (int32_t s = 0; s < 2; ++s) {
+          uint16_t* raw_u16 = reinterpret_cast<uint16_t*>(raw_x_at(s));
+          for (int32_t j = 0; j < tail_elems; ++j) {
+            raw_u16[H + j] = 0;
+          }
+        }
+        if (p.input_smooth != nullptr) {
+          for (int32_t j = 0; j < tail_elems; ++j) {
+            smooth_buf[H + j] = 0.0f;
+          }
+        }
+        __sync();
+      }
+      if (p.input_smooth != nullptr) {
+        __memcpy_io0_async(smooth_buf, p.input_smooth, H * 4, GDRAM2NRAM);
+      }
+      // Zero-initialize all 128 lanes of row_max once (overlapped with prologue
+      // io0 loads) so vector __bang_mul_scalar never reads uninitialized lanes.
+      __bang_write_value(row_max, 128, 0.0f);
+    }
+
+    for (int32_t sb_off = 0; sb_off < v_count; sb_off += super_rows_max) {
+      const int32_t sb_rows = min_i32(super_rows_max, v_count - sb_off);
+      const int64_t sb_r0 = v_begin + sb_off;
+      const int32_t num_batches = (sb_rows + max_batch - 1) / max_batch;
+
+      __memcpy_io0_async(
+          rw_super, p.reduce_weight + sb_r0 * topk, sb_rows * rw_bytes, GDRAM2NRAM);
+      __memcpy_io0_async(
+          eid_super, eid_ptr + sb_r0 * eid_bytes, sb_rows * eid_bytes, GDRAM2NRAM);
+      const int32_t b0 = min_i32(max_batch, sb_rows);
+      __memcpy_io0_async(raw_x_at(0), hidden_ptr + sb_r0 * H, b0 * x_bytes, GDRAM2NRAM);
+
+      if constexpr (Quantized) {
+        if constexpr (ExpertId64) {
+          __sync_io();
+        } else {
+          sync_io0_to_simd_mv();
+        }
+        // Single-batch Decode fast path (zero MV-cvt overhead, direct quantize into w_base if b0==1).
+        if (num_batches == 1) {
+          const int32_t b = b0;
+          float* fp32_cur = fp32_at(0);
+          uint8_t* w_base = wire_out_at(0);
+          int8_t* q_cur = q_batch_at(0);
+          float* s_cur = s_vec;
+          const void* eid_src_i32 = eid_super;
+          if constexpr (ExpertId64) {
+            const auto* id64 = reinterpret_cast<const int64_t*>(eid_super);
+            const int32_t total_ids = b * topk;
+            for (int32_t t = 0; t < total_ids; ++t) {
+              eid_i32_tmp[t] = static_cast<int32_t>(id64[t]);
+            }
+            eid_src_i32 = eid_i32_tmp;
+          }
+          to_float<T>(fp32_cur, raw_x_at(0), b * aligned_H);
+          if (p.input_smooth != nullptr) {
+            for (int32_t j = 0; j < b; ++j) {
+              __bang_mul(fp32_cur + j * aligned_H,
+                         fp32_cur + j * aligned_H,
+                         smooth_buf,
+                         aligned_H);
+            }
+          }
+          for (int32_t j = 0; j < b; ++j) {
+            __asm__ volatile(
+                "absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(row_max + j * 16),
+                [s] "r"(fp32_cur + j * aligned_H),
+                [n] "r"(aligned_H)
+                : "memory");
+          }
+          __bang_mul_scalar(s_cur, row_max, kInt8ScaleFactor, 128);
+          __sync_compute();
+          if (b == 1) {
+            const float max_val = __load_nram(row_max);
+            quantize_nram_vec(
+                reinterpret_cast<int8_t*>(w_base), fp32_cur, aligned_H, max_val);
+            __sync();
+            __memcpy_async(w_base + H, s_cur, 4, NRAM2NRAM);
+            __memcpy_async(w_base + weight_off, rw_super, rw_bytes, NRAM2NRAM);
+            __memcpy_async(w_base + eid_off, eid_src_i32, rw_bytes, NRAM2NRAM);
+            __sync();
+            __memcpy_io1_async(
+                packed_ptr + sb_r0 * row_bytes, w_base, row_bytes, NRAM2GDRAM);
+          } else {
+            for (int32_t j = 0; j < b; ++j) {
+              const float max_val = __load_nram(row_max + j * 16);
+              quantize_nram_vec(
+                  q_cur + j * aligned_H, fp32_cur + j * aligned_H, aligned_H, max_val);
+            }
+            if constexpr (ExpertId64) {
+              __sync();
+            } else {
+              sync_simd_to_mv();
+            }
+            __memcpy_async(w_base, q_cur, H, NRAM2NRAM, row_bytes, H, b - 1);
+            __memcpy_async(w_base + H, s_cur, 4, NRAM2NRAM, row_bytes, 64, b - 1);
+            __memcpy_async(w_base + weight_off, rw_super, rw_bytes, NRAM2NRAM, row_bytes, rw_bytes, b - 1);
+            __memcpy_async(w_base + eid_off, eid_src_i32, rw_bytes, NRAM2NRAM, row_bytes, rw_bytes, b - 1);
+          }
+          if (b != 1) {
+            sync_mv_to_io1();
+            __memcpy_io1_async(
+                packed_ptr + sb_r0 * row_bytes, w_base, b * row_bytes, NRAM2GDRAM);
+          }
+        } else {
+          // Multi-batch Prefill 3-stage pipeline:
+          //   io0 loads raw_x[bi+1] -> MV converts raw_x[bi+1] -> fp32[bi+1]
+          //   in parallel with SIMD mul+absmax+quantize on fp32[bi] ->
+          //   MV packs q_batch[bi] -> wire[bi] -> io1 stores wire[bi].
+          // Prologue: convert batch 0 on SIMD (fastest start) while io0 prefetches batch 1!
+          {
+            const int32_t b1 = min_i32(max_batch, sb_rows - max_batch);
+            __memcpy_io0_async(
+                raw_x_at(1), hidden_ptr + (sb_r0 + max_batch) * H, b1 * x_bytes, GDRAM2NRAM);
+            to_float<T>(fp32_at(0), raw_x_at(0), b0 * aligned_H);
+          }
+
+          for (int32_t bi = 0; bi < num_batches; ++bi) {
+            const int32_t cur = bi & 1;
+            const int32_t nxt = cur ^ 1;
+            const int32_t off_in_sb = bi * max_batch;
+            const int32_t b = min_i32(max_batch, sb_rows - off_in_sb);
+
+            float* fp32_cur = fp32_at(cur);
+            uint8_t* w_base = wire_out_at(cur);
+            int8_t* q_cur = q_batch_at(cur);
+            float* s_cur = s_vec + cur * 128;
+            const float* rw_base = rw_super + off_in_sb * topk;
+            const uint8_t* eid_base = eid_super + off_in_sb * eid_bytes;
+
+            // Step 1: Kick off MV conversion of batch bi+1 (raw_x[nxt] -> fp32[nxt])
+            // so it runs in parallel with SIMD processing batch bi!
+            if (bi + 1 < num_batches) {
+              const int32_t nxt_off = (bi + 1) * max_batch;
+              const int32_t bn = min_i32(max_batch, sb_rows - nxt_off);
+              sync_io0_to_mv();
+              // bi-1's Step 5 already ran sync_simd_to_mv().
+              const int32_t bn_mv = (bn > 1) ? (bn - 1) : bn;
+              move_cvt_to_f32_async<T>(fp32_at(nxt), raw_x_at(nxt), bn_mv * aligned_H);
+            }
+
+            // Step 2: SIMD converts tail rows [b_mv..b-1] (for bi>=1) + mul+absmax+quantize.
+            if (bi >= 1 && b > 1) {
+              const int32_t b_mv = b - 1;
+              to_float<T>(fp32_cur + b_mv * aligned_H, raw_x_at(cur) + b_mv * aligned_H, 1 * aligned_H);
+            }
+            const void* eid_src_i32 = eid_base;
+            if constexpr (ExpertId64) {
+              if (bi >= 1) {
+                __sync_move();
+              }
+              const auto* id64 = reinterpret_cast<const int64_t*>(eid_base);
+              const int32_t total_ids = b * topk;
+              for (int32_t t = 0; t < total_ids; ++t) {
+                eid_i32_tmp[t] = static_cast<int32_t>(id64[t]);
+              }
+              eid_src_i32 = eid_i32_tmp;
+            }
+            if (p.input_smooth != nullptr) {
+              for (int32_t j = 0; j < b; ++j) {
+                __bang_mul(fp32_cur + j * aligned_H,
+                           fp32_cur + j * aligned_H,
+                           smooth_buf,
+                           aligned_H);
+              }
+            }
+            for (int32_t j = 0; j < b; ++j) {
+              __asm__ volatile(
+                  "absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(
+                      row_max + j * 16),
+                  [s] "r"(fp32_cur + j * aligned_H),
+                  [n] "r"(aligned_H)
+                  : "memory");
+            }
+            __bang_mul_scalar(s_cur, row_max, kInt8ScaleFactor, 128);
+            __sync_compute();
+            // Note: q_cur was last read by bi-2's MV wire_pack, which is before
+            // bi-1's move_cvt (already drained by bi-1's sync_mv_to_simd).
+            for (int32_t j = 0; j < b; ++j) {
+              const float max_val = __load_nram(row_max + j * 16);
+              quantize_nram_vec(q_cur + j * aligned_H,
+                                fp32_cur + j * aligned_H,
+                                aligned_H,
+                                max_val);
+            }
+
+            // Step 3: Gate next iteration's SIMD on Step 1's MV move_cvt ONLY
+            // (issued BEFORE Step 4's wire pack so wire pack overlaps with bi+1 SIMD!).
+            if (bi + 1 < num_batches) {
+              sync_mv_to_simd();
+            }
+
+            // Step 4: Prefetch batch bi+2 into raw_x[cur] on io0.
+            // For bi==0, raw_x[0] was read by prologue to_float (already drained by __sync_compute).
+            // For bi>=1, raw_x[cur] was read by bi-1's MV move_cvt (already drained by bi-1's sync_mv_to_simd).
+            if (bi + 2 < num_batches) {
+              const int32_t off2 = (bi + 2) * max_batch;
+              const int32_t b2 = min_i32(max_batch, sb_rows - off2);
+              const int64_t r2 = sb_r0 + off2;
+              __memcpy_io0_async(
+                  raw_x_at(cur), hidden_ptr + r2 * H, b2 * x_bytes, GDRAM2NRAM);
+            }
+
+            // Step 5: MV packs wire_out[cur] from q_cur, s_cur, rw_base, eid_src_i32.
+            // (For bi >= 2, bi-1's Step 6 already issued sync_io1_to_mv() BEFORE bi-1's store!)
+            if constexpr (ExpertId64) {
+              __sync();
+            } else {
+              sync_simd_to_mv();
+            }
+            __memcpy_async(w_base, q_cur, H, NRAM2NRAM, row_bytes, H, b - 1);
+            __memcpy_async(w_base + H, s_cur, 4, NRAM2NRAM, row_bytes, 64, b - 1);
+            __memcpy_async(w_base + weight_off,
+                           rw_base,
+                           rw_bytes,
+                           NRAM2NRAM,
+                           row_bytes,
+                           rw_bytes,
+                           b - 1);
+            __memcpy_async(w_base + eid_off,
+                           eid_src_i32,
+                           rw_bytes,
+                           NRAM2NRAM,
+                           row_bytes,
+                           rw_bytes,
+                           b - 1);
+
+            // Step 6: Before issuing bi's io1 store, drain bi-1's io1 store for MV so
+            // bi+1's MV can write wire_out[nxt] in parallel with bi's io1 store!
+            if constexpr (!ExpertId64) {
+              if (bi >= 1) {
+                sync_io1_to_mv();
+              }
+            }
+            sync_mv_to_io1();
+            const int64_t r_cur = sb_r0 + off_in_sb;
+            __memcpy_io1_async(
+                packed_ptr + r_cur * row_bytes, w_base, b * row_bytes, NRAM2GDRAM);
+          }
+        }
+      } else {
+        if constexpr (ExpertId64) {
+          __sync_io();
+        } else {
+          sync_io0_to_simd_mv();
+        }
+        for (int32_t bi = 0; bi < num_batches; ++bi) {
+          const int32_t cur = bi & 1;
+          const int32_t nxt = cur ^ 1;
+          const int32_t off_in_sb = bi * max_batch;
+          const int32_t b = min_i32(max_batch, sb_rows - off_in_sb);
+
+          if (bi + 1 < num_batches) {
+            if (bi >= 1) {
+              sync_mv_to_io0();
+            }
+            const int32_t nxt_off = (bi + 1) * max_batch;
+            const int32_t bn = min_i32(max_batch, sb_rows - nxt_off);
+            const int64_t r_next = sb_r0 + nxt_off;
+            __memcpy_io0_async(
+                raw_x_at(nxt), hidden_ptr + r_next * H, bn * x_bytes, GDRAM2NRAM);
+          }
+
+          const T* x_base = raw_x_at(cur);
+          uint8_t* w_base = wire_out_at(cur);
+          const float* rw_base = rw_super + off_in_sb * topk;
+          const uint8_t* eid_base = eid_super + off_in_sb * eid_bytes;
+
+          const void* eid_src_i32 = eid_base;
+          if constexpr (ExpertId64) {
+            if (bi >= 1) {
+              __sync_move();
+            }
+            const auto* id64 = reinterpret_cast<const int64_t*>(eid_base);
+            const int32_t total_ids = b * topk;
+            for (int32_t t = 0; t < total_ids; ++t) {
+              eid_i32_tmp[t] = static_cast<int32_t>(id64[t]);
+            }
+            eid_src_i32 = eid_i32_tmp;
+            __sync();
+          } else if (bi >= 2) {
+            sync_io1_to_mv();
+          }
+          __memcpy_async(
+              w_base, x_base, x_bytes, NRAM2NRAM, row_bytes, x_bytes, b - 1);
+          __memcpy_async(w_base + weight_off,
+                         rw_base,
+                         rw_bytes,
+                         NRAM2NRAM,
+                         row_bytes,
+                         rw_bytes,
+                         b - 1);
+          __memcpy_async(w_base + eid_off,
+                         eid_src_i32,
+                         rw_bytes,
+                         NRAM2NRAM,
+                         row_bytes,
+                         rw_bytes,
+                         b - 1);
+          sync_mv_to_io1();
+          const int64_t r_cur = sb_r0 + off_in_sb;
+          __memcpy_io1_async(
+              packed_ptr + r_cur * row_bytes, w_base, b * row_bytes, NRAM2GDRAM);
+          if (bi + 1 < num_batches) {
+            sync_io0_to_simd_mv();
+          }
+        }
+      }
+      if (sb_off + super_rows_max < v_count) {
+        __sync();
+      }
+    }
+    __sync();
+  } else if (v_count > 0) {
+    // General fallback for arbitrary H > 8192 or topk > 128.
+    auto* raw_tile = reinterpret_cast<T*>(g_nram_pool);
+    auto* fp32_tile = reinterpret_cast<float*>(g_nram_pool + 32768);
+    auto* smooth_tile = reinterpret_cast<float*>(g_nram_pool + 65536);
+    auto* q_tile = reinterpret_cast<int8_t*>(g_nram_pool + 98304);
+    auto* row_max = reinterpret_cast<float*>(g_nram_pool + 114688);
+    auto* meta_f32 = reinterpret_cast<float*>(g_nram_pool + 131072);
+    auto* meta_i32 = reinterpret_cast<int32_t*>(g_nram_pool + 163840);
+    auto* meta_i64 = reinterpret_cast<int64_t*>(g_nram_pool + 196608);
+
+    for (int32_t r = v_begin; r < v_end; ++r) {
+      const int64_t row_off = static_cast<int64_t>(r) * row_bytes;
+      if constexpr (Quantized) {
+        const T* hidden_row = hidden_ptr + static_cast<int64_t>(r) * H;
+        float max_val = 0.0f;
+        for (int32_t col = 0; col < H; col += kPackTileH) {
+          const int32_t cnt = min_i32(kPackTileH, H - col);
+          const int32_t n = align_up(cnt, kVecAlign);
+          load_smooth_tile<T>(hidden_row,
+                              p.input_smooth,
+                              col,
+                              cnt,
+                              n,
+                              raw_tile,
+                              fp32_tile,
+                              smooth_tile);
+          __asm__ volatile(
+              "absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(row_max),
+              [s] "r"(fp32_tile),
+              [n] "r"(n));
+          __sync_compute();
+          if (row_max[0] > max_val) {
+            max_val = row_max[0];
+          }
+        }
+        for (int32_t col = 0; col < H; col += kPackTileH) {
+          const int32_t cnt = min_i32(kPackTileH, H - col);
+          const int32_t n = align_up(cnt, kVecAlign);
+          load_smooth_tile<T>(hidden_row,
+                              p.input_smooth,
+                              col,
+                              cnt,
+                              n,
+                              raw_tile,
+                              fp32_tile,
+                              smooth_tile);
+          quantize_nram_vec(q_tile, fp32_tile, n, max_val);
+          __sync_compute();
+          __memcpy(packed_ptr + row_off + col, q_tile, cnt, NRAM2GDRAM);
+        }
+        meta_f32[0] = max_val * kInt8ScaleFactor;
+        __sync();
+        __memcpy(packed_ptr + row_off + H, meta_f32, 4, NRAM2GDRAM);
+      } else {
+        for (int32_t col = 0; col < H; col += kPackTileH) {
+          const int32_t cnt = min_i32(kPackTileH, H - col);
+          __memcpy(raw_tile,
+                   hidden_ptr + static_cast<int64_t>(r) * H + col,
+                   cnt * sizeof(T),
+                   GDRAM2NRAM);
+          __memcpy(packed_ptr + row_off + static_cast<int64_t>(col) * sizeof(T),
+                   raw_tile,
+                   cnt * sizeof(T),
+                   NRAM2GDRAM);
+        }
+      }
+
+      constexpr int32_t kMetaTile = 1024;
+      for (int32_t k = 0; k < topk; k += kMetaTile) {
+        const int32_t cnt = min_i32(kMetaTile, topk - k);
+        __memcpy(meta_f32,
+                 p.reduce_weight + static_cast<int64_t>(r) * topk + k,
+                 cnt * 4,
+                 GDRAM2NRAM);
+        __memcpy(packed_ptr + row_off + weight_off + k * 4,
+                 meta_f32,
+                 cnt * 4,
+                 NRAM2GDRAM);
+        if constexpr (ExpertId64) {
+          __memcpy(meta_i64,
+                   eid_ptr + (static_cast<int64_t>(r) * topk + k) * 8,
+                   cnt * 8,
+                   GDRAM2NRAM);
+          for (int32_t j = 0; j < cnt; ++j) {
+            meta_i32[j] = static_cast<int32_t>(meta_i64[j]);
+          }
+          __sync();
+        } else {
+          __memcpy(meta_i32,
+                   eid_ptr + (static_cast<int64_t>(r) * topk + k) * 4,
+                   cnt * 4,
+                   GDRAM2NRAM);
+        }
+        __memcpy(packed_ptr + row_off + eid_off + k * 4,
+                 meta_i32,
+                 cnt * 4,
+                 NRAM2GDRAM);
+      }
+    }
+    __sync();
+  }
+
+  // 2. Zero-fill tail padding rows [valid_rows, shard_rows).
+  const int64_t tail_bytes =
+      static_cast<int64_t>(p.shard_rows - p.valid_rows) * row_bytes;
+  if (tail_bytes > 0) {
+    const int64_t per_core = (tail_bytes + taskDim - 1) / taskDim;
+    const int64_t b_begin =
+        min_i64(static_cast<int64_t>(taskId) * per_core, tail_bytes);
+    const int64_t b_end = min_i64(b_begin + per_core, tail_bytes);
+    if (b_end > b_begin) {
+      const int64_t my_bytes = b_end - b_begin;
+      const int32_t init_bytes =
+          my_bytes < kPackZeroBytes
+              ? align_up(static_cast<int32_t>(my_bytes), 256)
+              : kPackZeroBytes;
+      uint8_t* zero_buf = g_nram_pool;
+      __bang_write_value(
+          reinterpret_cast<float*>(zero_buf), init_bytes / 4, 0.0f);
+      __asm__ volatile("sync.psimd.cio0.cio1;\n\t" ::: "memory");
+      const int64_t base_off = static_cast<int64_t>(p.valid_rows) * row_bytes;
+      stream_zero_gdram(packed_ptr + base_off + b_begin,
+                        my_bytes,
+                        zero_buf,
+                        kPackZeroBytes);
+      __sync_io();
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 2: unpack_dp_moe_wire_kernel
+// ============================================================================
+
+constexpr int32_t kUnpackSlotBytes = 98304;      // 96 KiB per Ping-Pong slot
+constexpr int32_t kUnpackMetaWBytes = 16384;     // 16 KiB super-batch weights (2 slots = 32 KiB)
+constexpr int32_t kUnpackMetaIdBytes = 16384;    // 16 KiB super-batch ids     (2 slots = 32 KiB)
+constexpr int32_t kUnpackMetaSBytes = 2048;      // 2 KiB super-batch scales   (2 slots = 4 KiB)
+constexpr int32_t kUnpackMaxBatch = 24;
+constexpr int32_t kUnpackMaxTopk = 128;
+static_assert(kUnpackMetaSBytes >= kUnpackMaxBatch * 4);
+static_assert(kUnpackMetaWBytes >= kUnpackMaxBatch * kUnpackMaxTopk * 4);
+static_assert(kUnpackMetaIdBytes >= kUnpackMaxBatch * kUnpackMaxTopk * 4);
+
+__mlu_global__ void unpack_dp_moe_wire_kernel(UnpackDpWireParams p) {
+  const int32_t total_rows = p.total_rows;
+  if (total_rows <= 0) {
+    return;
+  }
+
+  const int32_t per_core = (total_rows + taskDim - 1) / taskDim;
+  const int32_t c_begin = min_i32(taskId * per_core, total_rows);
+  const int32_t c_end = min_i32(c_begin + per_core, total_rows);
+  if (c_begin >= c_end) {
+    return;
+  }
+
+  const auto* gathered_ptr = reinterpret_cast<const uint8_t*>(p.gathered);
+  auto* hidden_ptr = reinterpret_cast<uint8_t*>(p.hidden_out);
+  const int32_t hidden_bytes = p.hidden_bytes;
+  const int32_t weight_off = p.hidden_words * 4;
+  const int32_t eid_off = (p.hidden_words + p.topk) * 4;
+  const int32_t row_bytes = p.row_bytes;
+  const int32_t topk = p.topk;
+  const bool quantized = (p.quantized != 0);
+
+  const bool fast_path =
+      (row_bytes <= kUnpackSlotBytes && topk <= kUnpackMaxTopk);
+
+  if (fast_path) {
+    // Disjoint NRAM layout inside g_nram_pool (452 KiB <= 480 KiB):
+    //   [0       .. 192 KiB): wire_slot[2]   (2 * 96 KiB)
+    //   [192 KiB .. 384 KiB): hidden_slot[2] (2 * 96 KiB)
+    //   [384 KiB .. 416 KiB): weights_sb[2]  (2 * 16 KiB coalesced metadata)
+    //   [416 KiB .. 448 KiB): ids_sb[2]      (2 * 16 KiB coalesced metadata)
+    //   [448 KiB .. 452 KiB): scales_sb[2]   (2 * 2 KiB coalesced metadata)
+    uint8_t* wire0 = g_nram_pool;
+    uint8_t* wire1 = g_nram_pool + 98304;
+    uint8_t* hid0 = g_nram_pool + 196608;
+    uint8_t* hid1 = g_nram_pool + 294912;
+    auto* w0 = reinterpret_cast<float*>(g_nram_pool + 393216);
+    auto* w1 = reinterpret_cast<float*>(g_nram_pool + 409600);
+    auto* id0 = reinterpret_cast<int32_t*>(g_nram_pool + 425984);
+    auto* id1 = reinterpret_cast<int32_t*>(g_nram_pool + 442368);
+    auto* s0 = reinterpret_cast<float*>(g_nram_pool + 458752);
+    auto* s1 = reinterpret_cast<float*>(g_nram_pool + 460800);
+    auto wire_slot_at = [&](int32_t idx) -> uint8_t* {
+      return idx ? wire1 : wire0;
+    };
+    auto hid_slot_at = [&](int32_t idx) -> uint8_t* {
+      return idx ? hid1 : hid0;
+    };
+    auto w_sb_at = [&](int32_t idx) -> float* { return idx ? w1 : w0; };
+    auto id_sb_at = [&](int32_t idx) -> int32_t* { return idx ? id1 : id0; };
+    auto s_sb_at = [&](int32_t idx) -> float* { return idx ? s1 : s0; };
+
+    const int32_t meta_row_bytes = topk * 4;
+    const int32_t max_batch =
+        min_i32(kUnpackMaxBatch, kUnpackSlotBytes / row_bytes);
+    // Coalesce scales/weights/ids across multiple batches (up to 512 rows
+    // for scales and 16 KiB / (topk*4) rows for weights/ids, e.g. 682 rows at topk=6).
+    const int32_t meta_cap =
+        min_i32(kUnpackMetaSBytes / 4, kUnpackMetaWBytes / meta_row_bytes);
+    const int32_t sb_rows_max =
+        max_batch * ((meta_cap >= max_batch) ? (meta_cap / max_batch) : 1);
+
+    int32_t sb_idx = 0;
+
+    for (int32_t d = 0; d < p.plan.num_ranks; ++d) {
+      const int32_t rank_c0 = p.plan.prefix_compact[d];
+      const int32_t rank_c1 = p.plan.prefix_compact[d + 1];
+      if (rank_c0 >= rank_c1) {
+        continue;
+      }
+      if (rank_c1 <= c_begin) {
+        continue;
+      }
+      if (rank_c0 >= c_end) {
+        break;
+      }
+
+      const int32_t seg_c0 = (rank_c0 > c_begin) ? rank_c0 : c_begin;
+      const int32_t seg_c1 = (rank_c1 < c_end) ? rank_c1 : c_end;
+      const int32_t seg_rows = seg_c1 - seg_c0;
+      const int64_t src_base_row =
+          static_cast<int64_t>(d) * p.plan.padded_dp_rows + (seg_c0 - rank_c0);
+
+      for (int32_t sb_off = 0; sb_off < seg_rows; sb_off += sb_rows_max) {
+        const int32_t sb_rows = min_i32(sb_rows_max, seg_rows - sb_off);
+        const int32_t sb_cur = sb_idx & 1;
+        float* w_sb = w_sb_at(sb_cur);
+        int32_t* id_sb = id_sb_at(sb_cur);
+        float* s_sb = s_sb_at(sb_cur);
+
+        // If reusing metadata ping-pong buffer from sb_idx - 2, ensure io1 finished.
+        if (sb_idx >= 2) {
+          sync_io1_to_mv();
+        }
+
+        const int32_t num_batches = (sb_rows + max_batch - 1) / max_batch;
+        // Prologue: load batch 0 into wire_slot[0] on io0.
+        {
+          if (sb_idx >= 1) {
+            sync_mv_to_io0();
+          }
+          const int32_t b0 = min_i32(max_batch, sb_rows);
+          __memcpy_io0_async(
+              wire_slot_at(0),
+              gathered_ptr + (src_base_row + sb_off) * row_bytes,
+              b0 * row_bytes,
+              GDRAM2NRAM);
+          sync_io0_to_mv();
+        }
+
+        for (int32_t bi = 0; bi < num_batches; ++bi) {
+          const int32_t cur = bi & 1;
+          const int32_t nxt = cur ^ 1;
+          const int32_t off_in_sb = bi * max_batch;
+          const int32_t b = min_i32(max_batch, sb_rows - off_in_sb);
+
+          // Prefetch batch bi+1 on io0 (guard wire[nxt] WAR against bi-1's MV).
+          if (bi + 1 < num_batches) {
+            if (bi >= 1) {
+              sync_mv_to_io0();
+            }
+            const int32_t nxt_off = (bi + 1) * max_batch;
+            const int32_t bn = min_i32(max_batch, sb_rows - nxt_off);
+            __memcpy_io0_async(
+                wire_slot_at(nxt),
+                gathered_ptr + (src_base_row + sb_off + nxt_off) * row_bytes,
+                bn * row_bytes,
+                GDRAM2NRAM);
+          }
+
+          // Guard hid_slot[cur] WAR: for bi >= 2, bi-1 already issued sync_io1_to_mv()
+          // BEFORE bi-1's io1 store (draining ONLY bi-2's store, not bi-1's!).
+          if (sb_idx >= 1 && bi < 2) {
+            sync_io1_to_mv();
+          }
+
+          const uint8_t* wsrc = wire_slot_at(cur);
+          uint8_t* hdst = hid_slot_at(cur);
+          float* w_dst = w_sb + off_in_sb * topk;
+          int32_t* id_dst = id_sb + off_in_sb * topk;
+          float* s_dst = s_sb + off_in_sb;
+
+          // Always use 2D mv.async.stride (even when b==1, segnum=0) so
+          // directional p-flags sync.pio0.cmv and sync.pmv.cio1 gate MV cleanly.
+          __memcpy_async(
+              hdst, wsrc, hidden_bytes, NRAM2NRAM, hidden_bytes, row_bytes, b - 1);
+          if (quantized) {
+            __memcpy_async(
+                s_dst, wsrc + hidden_bytes, 4, NRAM2NRAM, 4, row_bytes, b - 1);
+          }
+          __memcpy_async(w_dst,
+                         wsrc + weight_off,
+                         meta_row_bytes,
+                         NRAM2NRAM,
+                         meta_row_bytes,
+                         row_bytes,
+                         b - 1);
+          __memcpy_async(id_dst,
+                         wsrc + eid_off,
+                         meta_row_bytes,
+                         NRAM2NRAM,
+                         meta_row_bytes,
+                         row_bytes,
+                         b - 1);
+
+          // Before issuing bi's io1 store, drain bi-1's io1 store for MV so bi+1's MV
+          // can write hid_slot[nxt] in parallel with bi's io1 store!
+          if (bi >= 1) {
+            sync_io1_to_mv();
+          }
+          // Store hidden batch immediately on io1 (decoupled from io0!).
+          sync_mv_to_io1();
+          const int64_t dst_row0 = seg_c0 + sb_off + off_in_sb;
+          __memcpy_io1_async(hidden_ptr + dst_row0 * hidden_bytes,
+                             hdst,
+                             b * hidden_bytes,
+                             NRAM2GDRAM);
+
+          // Wait for bi+1 io0 load before next iteration's MV reads wire[nxt].
+          if (bi + 1 < num_batches) {
+            sync_io0_to_mv();
+          }
+        }
+
+        // Flush coalesced scales/weights/expert_ids for the entire super-batch in
+        // 3 large bursts instead of tiny per-batch writes!
+        // Note: last batch's sync_mv_to_io1() ALREADY drained all MV writes to s_sb/w_sb/id_sb!
+        const int64_t sb_dst0 = seg_c0 + sb_off;
+        if (quantized) {
+          __memcpy_io1_async(
+              p.scales_out + sb_dst0, s_sb, sb_rows * 4, NRAM2GDRAM);
+        }
+        __memcpy_io1_async(
+            p.weights_out + sb_dst0 * topk, w_sb, sb_rows * meta_row_bytes, NRAM2GDRAM);
+        __memcpy_io1_async(
+            p.expert_ids_out + sb_dst0 * topk, id_sb, sb_rows * meta_row_bytes, NRAM2GDRAM);
+
+        ++sb_idx;
+      }
+    }
+    __sync();
+  } else {
+    // General fallback for arbitrarily large row_bytes or topk > 128.
+    constexpr int32_t kChunkBytes = 65536;
+    uint8_t* chunk_buf = g_nram_pool;
+    for (int32_t d = 0; d < p.plan.num_ranks; ++d) {
+      const int32_t rank_c0 = p.plan.prefix_compact[d];
+      const int32_t rank_c1 = p.plan.prefix_compact[d + 1];
+      if (rank_c0 >= rank_c1) {
+        continue;
+      }
+      if (rank_c1 <= c_begin) {
+        continue;
+      }
+      if (rank_c0 >= c_end) {
+        break;
+      }
+
+      const int32_t seg_c0 = (rank_c0 > c_begin) ? rank_c0 : c_begin;
+      const int32_t seg_c1 = (rank_c1 < c_end) ? rank_c1 : c_end;
+      for (int32_t c = seg_c0; c < seg_c1; ++c) {
+        const int64_t src_row =
+            static_cast<int64_t>(d) * p.plan.padded_dp_rows + (c - rank_c0);
+        const int64_t src_off = src_row * row_bytes;
+        const int64_t dst_h_off = static_cast<int64_t>(c) * hidden_bytes;
+
+        for (int32_t off = 0; off < hidden_bytes; off += kChunkBytes) {
+          const int32_t sz = min_i32(kChunkBytes, hidden_bytes - off);
+          __memcpy(chunk_buf, gathered_ptr + src_off + off, sz, GDRAM2NRAM);
+          __memcpy(hidden_ptr + dst_h_off + off, chunk_buf, sz, NRAM2GDRAM);
+        }
+        if (quantized) {
+          __memcpy(chunk_buf, gathered_ptr + src_off + hidden_bytes, 4,
+                   GDRAM2NRAM);
+          __memcpy(p.scales_out + c, chunk_buf, 4, NRAM2GDRAM);
+        }
+        const int32_t meta_bytes = topk * 4;
+        for (int32_t off = 0; off < meta_bytes; off += kChunkBytes) {
+          const int32_t sz = min_i32(kChunkBytes, meta_bytes - off);
+          __memcpy(chunk_buf, gathered_ptr + src_off + weight_off + off, sz,
+                   GDRAM2NRAM);
+          __memcpy(reinterpret_cast<uint8_t*>(p.weights_out) +
+                       static_cast<int64_t>(c) * meta_bytes + off,
+                   chunk_buf, sz, NRAM2GDRAM);
+          __memcpy(chunk_buf, gathered_ptr + src_off + eid_off + off, sz,
+                   GDRAM2NRAM);
+          __memcpy(reinterpret_cast<uint8_t*>(p.expert_ids_out) +
+                       static_cast<int64_t>(c) * meta_bytes + off,
+                   chunk_buf, sz, NRAM2GDRAM);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 3: scatter_pad_and_add_shared_kernel
+// ============================================================================
+
+constexpr int32_t kScatterCopyBytes = 229376;  // 224 KiB Ping-Pong copy chunk (2 * 224 = 448 KiB)
+constexpr int32_t kScatterZeroBytes = 393216;  // 384 KiB zero burst
+constexpr int32_t kScatterAddElems = 24576;    // 48 KiB BF16/FP16 per add tile (480 KiB pool)
+static_assert(kScatterZeroBytes % 256 == 0);
+
+__mlu_func__ void stream_copy_gdram_pingpong(uint8_t* dst,
+                                             const uint8_t* src,
+                                             int64_t total_bytes,
+                                             uint8_t* buf0,
+                                             uint8_t* buf1) {
+  if (total_bytes <= 0) {
+    return;
+  }
+  auto slot_at = [&](int32_t idx) -> uint8_t* { return idx ? buf1 : buf0; };
+  const int64_t n_chunks =
+      (static_cast<uint64_t>(total_bytes) + kScatterCopyBytes - 1) /
+      static_cast<uint64_t>(kScatterCopyBytes);
+
+  const int32_t sz0 =
+      total_bytes < kScatterCopyBytes ? static_cast<int32_t>(total_bytes)
+                                      : kScatterCopyBytes;
+  __memcpy_io0_async(slot_at(0), src, sz0, GDRAM2NRAM);
+
+  for (int64_t ci = 0; ci < n_chunks; ++ci) {
+    const int32_t cur = static_cast<int32_t>(ci & 1);
+    const int32_t nxt = cur ^ 1;
+    const int64_t off = ci * kScatterCopyBytes;
+    const int64_t rem = total_bytes - off;
+    const int32_t sz =
+        rem < kScatterCopyBytes ? static_cast<int32_t>(rem) : kScatterCopyBytes;
+
+    // 1. Before issuing ci's io1 store (slot[cur]), gate future io0 (ci+1's load into
+    //    slot[nxt]) on ci-1's io1 store ONLY — does NOT wait for ci's store!
+    if (ci >= 1 && ci + 1 < n_chunks) {
+      __asm__ volatile("sync.pio1.cio0;\n\t" ::: "memory");
+    }
+    // 2. Gate ci's io1 store (slot[cur]) on ci's io0 load (slot[cur]).
+    __asm__ volatile("sync.pio0.cio1;\n\t" ::: "memory");
+    __memcpy_io1_async(dst + off, slot_at(cur), sz, NRAM2GDRAM);
+
+    // 3. Immediately prefetch ci+1 on io0 into slot[nxt] in FULL DUPLEX with ci's io1 store!
+    if (ci + 1 < n_chunks) {
+      const int64_t noff = (ci + 1) * kScatterCopyBytes;
+      const int64_t nrem = total_bytes - noff;
+      const int32_t nsz = nrem < kScatterCopyBytes ? static_cast<int32_t>(nrem)
+                                                   : kScatterCopyBytes;
+      __memcpy_io0_async(slot_at(nxt), src + noff, nsz, GDRAM2NRAM);
+    }
+  }
+  __sync_io();
+}
+
+template <typename T>
+__mlu_func__ void stream_add_gdram_pingpong(T* dst,
+                                            const T* src_a,
+                                            const T* src_b,
+                                            int64_t total_elems,
+                                            T* a0,
+                                            T* a1,
+                                            T* b0,
+                                            T* b1,
+                                            T* out0,
+                                            T* out1,
+                                            float* fa,
+                                            float* fb) {
+  if (total_elems <= 0) {
+    return;
+  }
+  auto a_slot_at = [&](int32_t idx) -> T* { return idx ? a1 : a0; };
+  auto b_slot_at = [&](int32_t idx) -> T* { return idx ? b1 : b0; };
+  auto o_slot_at = [&](int32_t idx) -> T* { return idx ? out1 : out0; };
+
+  const int64_t n_tiles =
+      (static_cast<uint64_t>(total_elems) + kScatterAddElems - 1) /
+      static_cast<uint64_t>(kScatterAddElems);
+  const int32_t cnt0 = total_elems < kScatterAddElems
+                           ? static_cast<int32_t>(total_elems)
+                           : kScatterAddElems;
+  __memcpy_io0_async(a_slot_at(0), src_a, cnt0 * sizeof(T), GDRAM2NRAM);
+  __memcpy_io0_async(b_slot_at(0), src_b, cnt0 * sizeof(T), GDRAM2NRAM);
+
+  for (int64_t ti = 0; ti < n_tiles; ++ti) {
+    const int32_t cur = static_cast<int32_t>(ti & 1);
+    const int32_t nxt = cur ^ 1;
+    const int64_t off = ti * kScatterAddElems;
+    const int64_t rem = total_elems - off;
+    const int32_t cnt =
+        rem < kScatterAddElems ? static_cast<int32_t>(rem) : kScatterAddElems;
+    const int32_t n = align_up(cnt, kVecAlign);
+
+    // Wait for ti's io0 load of a[cur], b[cur] before SIMD/MV reads them.
+    if (cnt < n) {
+      __sync_io();
+      uint16_t* ua = reinterpret_cast<uint16_t*>(a_slot_at(cur));
+      uint16_t* ub = reinterpret_cast<uint16_t*>(b_slot_at(cur));
+      for (int32_t j = cnt; j < n; ++j) {
+        ua[j] = 0;
+        ub[j] = 0;
+      }
+      __sync();
+    } else {
+      sync_io0_to_simd_mv();
+    }
+
+    // Guard WAR on a[nxt], b[nxt] (read by ti-1's SIMD/MV) BEFORE issuing ti's SIMD/MV,
+    // so ti+1's io0 prefetch overlaps 100% with ti's move_cvt + to_float + add + from_float!
+    if (ti + 1 < n_tiles) {
+      if (ti >= 1) {
+        __asm__ volatile("sync.psimd.pmv.cio0;\n\t" ::: "memory");
+      }
+      const int64_t noff = (ti + 1) * kScatterAddElems;
+      const int64_t nrem = total_elems - noff;
+      const int32_t ncnt =
+          nrem < kScatterAddElems ? static_cast<int32_t>(nrem) : kScatterAddElems;
+      __memcpy_io0_async(a_slot_at(nxt), src_a + noff, ncnt * sizeof(T), GDRAM2NRAM);
+      __memcpy_io0_async(b_slot_at(nxt), src_b + noff, ncnt * sizeof(T), GDRAM2NRAM);
+    }
+
+    const int32_t mv_n = (n >= 128) ? ((n >> 7) << 6) : 0;  // 64-elem aligned ~50%
+    if (mv_n > 0) {
+      if (ti >= 1) {
+        sync_simd_to_mv();
+      }
+      move_cvt_to_f32_async<T>(fb, b_slot_at(cur), mv_n);
+      to_float<T>(fa, a_slot_at(cur), n);
+      to_float<T>(fb + mv_n, b_slot_at(cur) + mv_n, n - mv_n);
+      sync_mv_to_simd();
+    } else {
+      to_float<T>(fa, a_slot_at(cur), n);
+      to_float<T>(fb, b_slot_at(cur), n);
+    }
+
+    __bang_add(fa, fa, fb, n);
+    // Before writing out[cur], drain ti-2's io1 store of out[cur] (gated BEFORE ti-1's store below!).
+    from_float<T>(o_slot_at(cur), fa, n);
+
+    // Before issuing ti's io1 store (out[cur]), gate future SIMD (ti+1 writing out[nxt])
+    // on ti-1's io1 store ONLY — does NOT stall ti+1 on ti's store!
+    if (ti >= 1 && ti + 1 < n_tiles) {
+      __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory");
+    }
+    __asm__ volatile("sync.psimd.cio1;\n\t" ::: "memory");
+    __memcpy_io1_async(dst + off, o_slot_at(cur), cnt * sizeof(T), NRAM2GDRAM);
+  }
+  __sync();
+}
+
+template <typename T>
+__mlu_global__ void scatter_pad_and_add_shared_kernel(ScatterPadAddParams p) {
+  const int64_t gathered_rows = p.gathered_rows;
+  if (gathered_rows <= 0) {
+    return;
+  }
+
+  const auto* routed_ptr = reinterpret_cast<const T*>(p.routed_out);
+  const auto* shared_ptr = reinterpret_cast<const T*>(p.shared_out);
+  auto* padded_ptr = reinterpret_cast<T*>(p.padded_out);
+  const int64_t H = p.hidden_size;
+  const int64_t row_bytes = H * static_cast<int64_t>(sizeof(T));
+  const int64_t padded_dp = p.plan.padded_dp_rows;
+  const int64_t total_rows = p.plan.prefix_compact[p.plan.num_ranks];
+  const int64_t sh_lo = p.shared_row_offset;
+  const int64_t sh_hi = p.shared_row_offset + p.valid_rows;
+
+  bool did_phase1 = false;
+  if (total_rows > 0) {
+    // NRAM layout for Phase 1 (<= 480 KiB):
+    //   Copy mode: copy_buf0 [0..224 KiB), copy_buf1 [224..448 KiB)
+    //   Add mode : a0/a1 [0..96 KiB), b0/b1 [96..192 KiB),
+    //              o0/o1 [192..288 KiB), fa [288..384 KiB), fb [384..480 KiB)
+    uint8_t* copy_buf0 = g_nram_pool;
+    uint8_t* copy_buf1 = g_nram_pool + kScatterCopyBytes;
+    T* a0 = reinterpret_cast<T*>(g_nram_pool);
+    T* a1 = reinterpret_cast<T*>(g_nram_pool + 49152);
+    T* b0 = reinterpret_cast<T*>(g_nram_pool + 98304);
+    T* b1 = reinterpret_cast<T*>(g_nram_pool + 147456);
+    T* o0 = reinterpret_cast<T*>(g_nram_pool + 196608);
+    T* o1 = reinterpret_cast<T*>(g_nram_pool + 245760);
+    float* fa = reinterpret_cast<float*>(g_nram_pool + 294912);
+    float* fb = reinterpret_cast<float*>(g_nram_pool + 393216);
+
+    // When shared_add covers a strict subset of a large batch (e.g. Prefill bal4k:
+    // 1 rank = 4K add rows, 7 ranks = 28K copy rows), distribute BOTH the shared_add
+    // rows AND the copy rows evenly across ALL cores so no cores straggle on heavy adds!
+    int32_t sh_rank = -1;
+    if (shared_ptr != nullptr && p.valid_rows > 0 && total_rows >= 512 &&
+        p.valid_rows < total_rows) {
+      const int64_t r_idx = sh_lo / padded_dp;
+      if (r_idx >= 0 && r_idx < p.plan.num_ranks &&
+          sh_lo == r_idx * padded_dp &&
+          p.valid_rows == p.plan.row_tokens[r_idx]) {
+        sh_rank = static_cast<int32_t>(r_idx);
+      }
+    }
+
+    if (sh_rank >= 0) {
+      // Phase 1a: All cores share local rank's shared_add rows evenly.
+      const int64_t add_rows = p.valid_rows;
+      const int64_t a_per = (add_rows + taskDim - 1) / taskDim;
+      const int64_t a_lo = min_i64(static_cast<int64_t>(taskId) * a_per, add_rows);
+      const int64_t a_hi = min_i64(a_lo + a_per, add_rows);
+      if (a_lo < a_hi) {
+        did_phase1 = true;
+        const int64_t src_r = p.plan.prefix_compact[sh_rank] + a_lo;
+        const int64_t dst_r = sh_lo + a_lo;
+        stream_add_gdram_pingpong<T>(padded_ptr + dst_r * H,
+                                     routed_ptr + src_r * H,
+                                     shared_ptr + a_lo * H,
+                                     (a_hi - a_lo) * H,
+                                     a0,
+                                     a1,
+                                     b0,
+                                     b1,
+                                     o0,
+                                     o1,
+                                     fa,
+                                     fb);
+      }
+      // Phase 1b: All cores share all non-local ranks' copy rows evenly.
+      const int64_t copy_total = total_rows - add_rows;
+      const int64_t cp_per = (copy_total + taskDim - 1) / taskDim;
+      const int64_t cp_begin =
+          min_i64(static_cast<int64_t>(taskId) * cp_per, copy_total);
+      const int64_t cp_end = min_i64(cp_begin + cp_per, copy_total);
+      if (cp_begin < cp_end) {
+        did_phase1 = true;
+        int64_t cp_acc = 0;
+        for (int32_t d = 0; d < p.plan.num_ranks; ++d) {
+          if (d == sh_rank) {
+            continue;
+          }
+          const int64_t rlen = p.plan.row_tokens[d];
+          if (rlen <= 0) {
+            continue;
+          }
+          const int64_t seg0 = cp_acc;
+          const int64_t seg1 = cp_acc + rlen;
+          cp_acc = seg1;
+          if (seg1 <= cp_begin) {
+            continue;
+          }
+          if (seg0 >= cp_end) {
+            break;
+          }
+          const int64_t lo = max_i64(seg0, cp_begin) - seg0;
+          const int64_t hi = min_i64(seg1, cp_end) - seg0;
+          const int64_t src_r = p.plan.prefix_compact[d] + lo;
+          const int64_t dst_r = static_cast<int64_t>(d) * padded_dp + lo;
+          stream_copy_gdram_pingpong(
+              reinterpret_cast<uint8_t*>(padded_ptr + dst_r * H),
+              reinterpret_cast<const uint8_t*>(routed_ptr + src_r * H),
+              (hi - lo) * row_bytes,
+              copy_buf0,
+              copy_buf1);
+        }
+      }
+    } else {
+      const int64_t v_per_core = (total_rows + taskDim - 1) / taskDim;
+      const int64_t c_begin =
+          min_i64(static_cast<int64_t>(taskId) * v_per_core, total_rows);
+      const int64_t c_end = min_i64(c_begin + v_per_core, total_rows);
+
+      if (c_begin < c_end) {
+        did_phase1 = true;
+        for (int32_t d = 0; d < p.plan.num_ranks; ++d) {
+          const int64_t rank_c0 = p.plan.prefix_compact[d];
+          const int64_t rank_c1 = p.plan.prefix_compact[d + 1];
+          if (rank_c0 >= rank_c1) {
+            continue;
+          }
+          if (rank_c1 <= c_begin) {
+            continue;
+          }
+          if (rank_c0 >= c_end) {
+            break;
+          }
+
+          const int64_t seg_c0 = max_i64(rank_c0, c_begin);
+          const int64_t seg_c1 = min_i64(rank_c1, c_end);
+          const int64_t dst0 = static_cast<int64_t>(d) * padded_dp + (seg_c0 - rank_c0);
+          const int64_t dst1 = dst0 + (seg_c1 - seg_c0);
+
+          if (shared_ptr != nullptr && p.valid_rows > 0 && dst0 < sh_hi &&
+              dst1 > sh_lo) {
+            const int64_t s0 = max_i64(dst0, sh_lo);
+            const int64_t s1 = min_i64(dst1, sh_hi);
+            if (dst0 < s0) {
+              const int64_t src_r = seg_c0;
+              stream_copy_gdram_pingpong(
+                  reinterpret_cast<uint8_t*>(padded_ptr + dst0 * H),
+                  reinterpret_cast<const uint8_t*>(routed_ptr + src_r * H),
+                  (s0 - dst0) * row_bytes,
+                  copy_buf0,
+                  copy_buf1);
+            }
+            if (s0 < s1) {
+              const int64_t src_r = seg_c0 + (s0 - dst0);
+              const int64_t sh_r = s0 - sh_lo;
+              stream_add_gdram_pingpong<T>(padded_ptr + s0 * H,
+                                           routed_ptr + src_r * H,
+                                           shared_ptr + sh_r * H,
+                                           (s1 - s0) * H,
+                                           a0,
+                                           a1,
+                                           b0,
+                                           b1,
+                                           o0,
+                                           o1,
+                                           fa,
+                                           fb);
+            }
+            if (s1 < dst1) {
+              const int64_t src_r = seg_c0 + (s1 - dst0);
+              stream_copy_gdram_pingpong(
+                  reinterpret_cast<uint8_t*>(padded_ptr + s1 * H),
+                  reinterpret_cast<const uint8_t*>(routed_ptr + src_r * H),
+                  (dst1 - s1) * row_bytes,
+                  copy_buf0,
+                  copy_buf1);
+            }
+          } else {
+            stream_copy_gdram_pingpong(
+                reinterpret_cast<uint8_t*>(padded_ptr + dst0 * H),
+                reinterpret_cast<const uint8_t*>(routed_ptr + seg_c0 * H),
+                (dst1 - dst0) * row_bytes,
+                copy_buf0,
+                copy_buf1);
+          }
+        }
+      }
+    }
+  }
+
+  // Phase 2: Distribute ALL padding rows evenly across all cores with dual io0/io1
+  // bursts; clamp NRAM zero-init length to actual bytes needed by this core!
+  const int64_t pad_total = gathered_rows - total_rows;
+  if (pad_total > 0) {
+    const int64_t p_per_core = (pad_total + taskDim - 1) / taskDim;
+    const int64_t p_begin =
+        min_i64(static_cast<int64_t>(taskId) * p_per_core, pad_total);
+    const int64_t p_end = min_i64(p_begin + p_per_core, pad_total);
+    if (p_begin < p_end) {
+      if (did_phase1) {
+        __sync();
+      }
+      const int64_t my_pad_bytes = (p_end - p_begin) * row_bytes;
+      const int32_t init_bytes =
+          my_pad_bytes < kScatterZeroBytes
+              ? align_up(static_cast<int32_t>(my_pad_bytes), 256)
+              : kScatterZeroBytes;
+      uint8_t* zero_buf = g_nram_pool;
+      __bang_write_value(
+          reinterpret_cast<float*>(zero_buf), init_bytes / 4, 0.0f);
+      __asm__ volatile("sync.psimd.cio0.cio1;\n\t" ::: "memory");
+
+      for (int32_t d = 0; d < p.plan.num_ranks; ++d) {
+        const int64_t pad_len = padded_dp - p.plan.row_tokens[d];
+        if (pad_len <= 0) {
+          continue;
+        }
+        const int64_t pad_c0 =
+            static_cast<int64_t>(d) * padded_dp - p.plan.prefix_compact[d];
+        const int64_t pad_c1 = pad_c0 + pad_len;
+        if (pad_c1 <= p_begin) {
+          continue;
+        }
+        if (pad_c0 >= p_end) {
+          break;
+        }
+
+        const int64_t seg_p0 = max_i64(pad_c0, p_begin);
+        const int64_t seg_p1 = min_i64(pad_c1, p_end);
+        const int64_t dst_row0 = static_cast<int64_t>(d) * padded_dp +
+                                 p.plan.row_tokens[d] + (seg_p0 - pad_c0);
+        stream_zero_gdram(
+            reinterpret_cast<uint8_t*>(padded_ptr + dst_row0 * H),
+            (seg_p1 - seg_p0) * row_bytes,
+            zero_buf,
+            kScatterZeroBytes);
+      }
+      __sync_io();
+    }
+  }
+}
+
+}  // namespace
+
+cnrtRet_t launch_pack_dp_moe_wire(DpWireDType dtype,
+                                  const PackDpWireParams& params,
+                                  cnrtQueue_t queue) {
+  if (params.shard_rows <= 0) {
+    return cnrtSuccess;
+  }
+  const int32_t clusters = ((params.shard_rows + 3) / 4) < 8 ? ((params.shard_rows + 3) / 4) : 8;
+  const cnrtDim3_t dim = {4, static_cast<uint32_t>(clusters), 1};
+  const bool q = (params.quantized != 0);
+  const bool i64 = (params.expert_id_is_int64 != 0);
+  if (dtype == DpWireDType::BFLOAT16) {
+    if (q) {
+      if (i64) {
+        pack_dp_moe_wire_kernel<bfloat16_t, true, true>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      } else {
+        pack_dp_moe_wire_kernel<bfloat16_t, true, false>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      }
+    } else {
+      if (i64) {
+        pack_dp_moe_wire_kernel<bfloat16_t, false, true>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      } else {
+        pack_dp_moe_wire_kernel<bfloat16_t, false, false>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      }
+    }
+  } else {
+    if (q) {
+      if (i64) {
+        pack_dp_moe_wire_kernel<half, true, true>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      } else {
+        pack_dp_moe_wire_kernel<half, true, false>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      }
+    } else {
+      if (i64) {
+        pack_dp_moe_wire_kernel<half, false, true>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      } else {
+        pack_dp_moe_wire_kernel<half, false, false>
+            <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+      }
+    }
+  }
+  return cnrtGetLastError();
+}
+
+cnrtRet_t launch_unpack_dp_moe_wire(const UnpackDpWireParams& params,
+                                    cnrtQueue_t queue) {
+  if (params.total_rows <= 0) {
+    return cnrtSuccess;
+  }
+  const int32_t clusters_raw = (params.total_rows + 63) / 64;
+  const int32_t clusters = clusters_raw < 1 ? 1 : (clusters_raw > 8 ? 8 : clusters_raw);
+  const cnrtDim3_t dim = {4, static_cast<uint32_t>(clusters), 1};
+  unpack_dp_moe_wire_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+  return cnrtGetLastError();
+}
+
+cnrtRet_t launch_scatter_pad_and_add_shared(DpWireDType dtype,
+                                            const ScatterPadAddParams& params,
+                                            cnrtQueue_t queue) {
+  if (params.gathered_rows <= 0) {
+    return cnrtSuccess;
+  }
+  const int64_t clusters_raw = (params.gathered_rows + 3) / 4;
+  const int32_t clusters =
+      clusters_raw < 1 ? 1 : (clusters_raw > 8 ? 8 : static_cast<int32_t>(clusters_raw));
+  const cnrtDim3_t dim = {4, static_cast<uint32_t>(clusters), 1};
+  if (dtype == DpWireDType::BFLOAT16) {
+    scatter_pad_and_add_shared_kernel<bfloat16_t>
+        <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+  } else {
+    scatter_pad_and_add_shared_kernel<half>
+        <<<dim, cnrtFuncTypeUnion1, queue>>>(params);
+  }
+  return cnrtGetLastError();
+}
+
+}  // namespace xllm::kernel::mlu::bangc

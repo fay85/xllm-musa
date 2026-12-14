@@ -301,6 +301,16 @@ torch::Tensor FusedMoEImpl::forward_packed_input(
                            scales);
 }
 
+torch::Tensor FusedMoEImpl::forward_quantized_experts(
+    const torch::Tensor& hidden_int8,
+    const torch::Tensor& scales,
+    const RouteInfo& route,
+    torch::ScalarType output_dtype) {
+  experts_->ensure_weights_verified();
+  CHECK(has_shared_input_smooth() && hidden_int8.scalar_type() == torch::kInt8);
+  return experts_->forward(hidden_int8, route, output_dtype, scales);
+}
+
 torch::Tensor FusedMoEImpl::forward_quantized_rows(const torch::Tensor& rows,
                                                    const RouteInfo& route) {
   auto* replicas = replicated_group();
