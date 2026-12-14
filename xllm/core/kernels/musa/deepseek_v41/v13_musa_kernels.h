@@ -1,5 +1,6 @@
 #pragma once
 #include <torch/torch.h>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -177,6 +178,41 @@ void v13_dspark_markov_local_pack_argmax(
     int64_t vocab_offset,
     bool fp32_logits,
     torch::Tensor& packed_out);
+
+// Shared W10E_TREE_2L batch-range gate matching dspark_worker_impl / dspark_native
+inline int32_t w10e_tree_2l_active_for_batch(int64_t num_reqs, int64_t per_req_q) {
+  static const bool w10e_en = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
+    return e != nullptr && e[0] == '1';
+  }();
+  static const bool w8o_en = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8O_TREE_2B");
+    return e != nullptr && e[0] == '1';
+  }();
+  static const int64_t min_b = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MIN_B");
+    return (e && e[0]) ? std::stoll(e) : int64_t{1};
+  }();
+  static const int64_t max_b = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_MAX_B");
+    return (e && e[0]) ? std::stoll(e) : int64_t{16};
+  }();
+  static const int64_t q10_max_b = []() {
+    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L_Q10_MAX_B");
+    return (e && e[0]) ? std::stoll(e) : int64_t{0};
+  }();
+  if (!w10e_en || !w8o_en || num_reqs <= 0) return 0;
+  if (per_req_q == 10) {
+    return (q10_max_b > 0 && num_reqs >= min_b && num_reqs <= max_b &&
+            num_reqs <= q10_max_b && (num_reqs * 10 <= 128))
+               ? 1
+               : 0;
+  }
+  if (per_req_q == 6 || per_req_q == 8) {
+    return (num_reqs >= min_b && num_reqs <= max_b) ? 1 : 0;
+  }
+  return 0;
+}
 
 // W8O_TREE_2B_KERNELS: Free-Markov Top-2 local pack + TP reduce, Indexer score fixup, R1 scatter starts
 void v13_w8o_dspark_markov_local_pack_top2(
@@ -467,7 +503,8 @@ std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
     int64_t pad_id,
     int64_t block_size,
     int64_t start,
-    const std::optional<torch::Tensor>& lookback_ids = std::nullopt);
+    const std::optional<torch::Tensor>& lookback_ids = std::nullopt,
+    int64_t batch_reqs = 1);
 
 // Wave 6R-3: 1-kernel batched Engram hash outputting ONLY this rank's local heads!
 std::pair<torch::Tensor, torch::Tensor> v13_w6r_engram_hash_batched_local_i32(

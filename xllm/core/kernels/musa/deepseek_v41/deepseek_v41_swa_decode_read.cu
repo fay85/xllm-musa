@@ -18,6 +18,7 @@ limitations under the License.
 #include <type_traits>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_swa_decode_read.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {
@@ -1523,7 +1524,7 @@ deepseek_v41_swa_verify_read_batched(
             padded_stride,
             comp_ratio,
             do_fuse_scatter ? 1 : 0,
-            ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());  // W8O_SWA_BATCHED_CALLS
+            w10e_tree_2l_active_for_batch(num_reqs, queries));  // W8O_SWA_BATCHED_CALLS
   };
   auto dispatch_table_pos = [&](auto has_comp_tag, auto extra_tag) {
     if (pages.scalar_type() == torch::kInt32) {
@@ -1664,7 +1665,7 @@ deepseek_v41_swa_verify_read_batched_paged(
                 rows_per_req,
                 padded_stride,
                 comp_ratio,
-                ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
+                w10e_tree_2l_active_for_batch(num_reqs, queries));
       } else {
         w6j_swa_verify_dedup_picks_kernel<ExtraT, TableT, PosT>
             <<<static_cast<uint32_t>(num_reqs), 256, 0, stream>>>(
@@ -1685,7 +1686,7 @@ deepseek_v41_swa_verify_read_batched_paged(
                 rows_per_req,
                 padded_stride,
                 comp_ratio,
-                ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());  // W8O_SWA_DEDUP_CALL
+                w10e_tree_2l_active_for_batch(num_reqs, queries));  // W8O_SWA_DEDUP_CALL
       }
       const int64_t raw_gx = (rows_per_req + 3) / 4;
       const int64_t swa_mps = static_cast<int64_t>(get_musa_mp_count(cache.device().index()));
@@ -1741,7 +1742,7 @@ deepseek_v41_swa_verify_read_batched_paged(
               padded_stride,
               comp_ratio,
               do_fuse_scatter ? 1 : 0,
-              ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());  // W8O_SWA_PAGED_CALL
+              w10e_tree_2l_active_for_batch(num_reqs, queries));  // W8O_SWA_PAGED_CALL
     }
   };
   auto disp_pos = [&](auto e_tag, auto t_tag, auto k_tag) {

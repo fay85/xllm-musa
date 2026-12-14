@@ -6724,7 +6724,8 @@ std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
     int64_t pad_id,
     int64_t block_size,
     int64_t start,
-    const std::optional<torch::Tensor>& lookback_ids) {
+    const std::optional<torch::Tensor>& lookback_ids,
+    int64_t batch_reqs) {
   const int64_t n = ids.numel();
   CHECK_LE(n, kW5rEngramHashSmallMaxTokens);
   torch::DeviceGuard guard(ids.device());
@@ -6757,7 +6758,7 @@ std::pair<torch::Tensor, torch::Tensor> v13_w5r_engram_hash_small_i32(
         active.data_ptr<bool>(),
         n, token_map.numel(), history.numel(), tbl_c.numel(),
         pad_id, block_size, start, lb_ptr, lb_depth,
-        ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
+        w10e_tree_2l_active_for_batch(batch_reqs, n));
   };
   const bool id32 = id_c.scalar_type() == torch::kInt32;
   const bool pos32 = pos_c.scalar_type() == torch::kInt32;
@@ -6836,7 +6837,7 @@ std::pair<torch::Tensor, torch::Tensor> v13_w6r_engram_hash_batched_local_i32(
             offsets.data_ptr<int64_t>(), output.data_ptr<int32_t>(),
             active.data_ptr<bool>(), per_req_q, map_size, hist_size, tbl_cols,
             pad_id, block_size, st8, h_start, l_heads, lb_ptr, lb_depth,
-            ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
+            w10e_tree_2l_active_for_batch(num_reqs, per_req_q));
   };
   const bool id32 = (id_c.scalar_type() == torch::kInt32);
   const bool pos32 = (pos_c.scalar_type() == torch::kInt32);
@@ -14230,7 +14231,7 @@ void v13_w9z_fused_pair_pool_pub_scatter(
         idx_cache.data_ptr<c10::BFloat16>(), it.data_ptr<int32_t>(), bs_i, it.size(1), crows_i,
         stbl.size(1), swa_block_size, per_req_q, gpr,
         static_cast<float>(comp_eps), static_cast<float>(idx_eps),
-        ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
+        w10e_tree_2l_active_for_batch(num_reqs, per_req_q));
   } else {
     const auto st64 = stbl.to(torch::kInt64).contiguous();
     const auto kt64 = kt.to(torch::kInt64).contiguous();
@@ -14245,7 +14246,7 @@ void v13_w9z_fused_pair_pool_pub_scatter(
         idx_cache.data_ptr<c10::BFloat16>(), it64.data_ptr<int64_t>(), bs_i, it64.size(1), crows_i,
         st64.size(1), swa_block_size, per_req_q, gpr,
         static_cast<float>(comp_eps), static_cast<float>(idx_eps),
-        ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
+        w10e_tree_2l_active_for_batch(num_reqs, per_req_q));
   }
   check_musa_kernel_launch("V4.1 W9Z fused pair_pool + park + pub_scatter");
 }
@@ -14349,10 +14350,7 @@ void v13_w8r_assemble_tree_step(
   const int64_t pos_axes = (positions_inout.dim() == 2) ? positions_inout.size(0) : 1;
   CHECK(positions_inout.is_contiguous());
   const auto stream = current_musa_stream(ds.device());
-  static const int32_t w10e_t2l_asm = []() {
-    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
-    return (e && e[0] == '1') ? 1 : 0;
-  }();
+  const int32_t w10e_t2l_asm = w10e_tree_2l_active_for_batch(B, Q);
   if (positions_inout.scalar_type() == torch::kInt64) {
     w8r_assemble_tree_step_kernel<int64_t><<<static_cast<uint32_t>(B), 32, 0, stream>>>(
         ds.data_ptr<int64_t>(), suf_ptr, mode_ptr, out_draft.data_ptr<int64_t>(),
@@ -14504,20 +14502,14 @@ void v13_w8o_tree_2b_fix_idx_scores(
   auto dispatch_pos = [&](auto* score_ptr, auto* tbl_ptr) {
     using ScoreT = std::remove_pointer_t<decltype(score_ptr)>;
     using TableT = std::remove_const_t<std::remove_pointer_t<decltype(tbl_ptr)>>;
+    const int64_t total_reqs = (per_req_q > 0) ? (pa.numel() / per_req_q) : int64_t{0};
+    const int32_t w10e_t2l_idx = w10e_tree_2l_active_for_batch(total_reqs, per_req_q);
     if (pa.scalar_type() == torch::kInt64) {
-      static const int32_t w10e_t2l_idx = []() {
-        const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
-        return (e && e[0] == '1') ? 1 : 0;
-      }();
       w8o_tree_2b_fix_idx_scores_kernel<ScoreT, TableT, int64_t><<<static_cast<uint32_t>(local_toks), 128, 0, stream>>>(
           lq.data_ptr<c10::BFloat16>(), ic.data_ptr<c10::BFloat16>(), tbl_ptr,
           lw.data_ptr<c10::BFloat16>(), pa.data_ptr<int64_t>(), score_ptr,
           tok0, per_req_q, ratio, committed, block_size, num_blocks, tbl_cols, table_req_base, tbl_rows, w10e_t2l_idx);
     } else {
-      static const int32_t w10e_t2l_idx = []() {
-        const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
-        return (e && e[0] == '1') ? 1 : 0;
-      }();
       w8o_tree_2b_fix_idx_scores_kernel<ScoreT, TableT, int32_t><<<static_cast<uint32_t>(local_toks), 128, 0, stream>>>(
           lq.data_ptr<c10::BFloat16>(), ic.data_ptr<c10::BFloat16>(), tbl_ptr,
           lw.data_ptr<c10::BFloat16>(), pa.data_ptr<int32_t>(), score_ptr,

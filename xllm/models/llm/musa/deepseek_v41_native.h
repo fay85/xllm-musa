@@ -441,7 +441,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
 
   // W8O_NATIVE_COMMIT_TREE_B
   void commit_tree_branch_b(const std::vector<std::string>& request_ids,
-                            const std::vector<int64_t>& branch_b_lens) {
+                            const std::vector<int64_t>& branch_b_lens) override {
     if (request_ids.size() != branch_b_lens.size()) return;
     std::unordered_map<const kernel::musa::DeepseekV41BatchSnapshotResult*,
                        std::tuple<std::shared_ptr<kernel::musa::DeepseekV41BatchSnapshotResult>,
@@ -458,12 +458,19 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       std::get<2>(entry).push_back(branch_b_lens[i]);
       std::get<3>(entry).push_back(pend->begin);
     }
+    int64_t committed_reqs = 0;
     for (auto& kv : batch_commits) {
+      committed_reqs += static_cast<int64_t>(std::get<1>(kv.second).size());
       kernel::musa::deepseek_v41_commit_tree_branch_b_fused(
           *std::get<0>(kv.second),
           std::get<1>(kv.second),
           std::get<2>(kv.second),
           std::get<3>(kv.second));
+    }
+    if (committed_reqs > 0) {
+      LOG_FIRST_N(INFO, 4) << "V41_W8O_COMMIT_TREE_BRANCH_B_ACTIVE reqs="
+                           << committed_reqs
+                           << " batches=" << batch_commits.size();
     }
   }
 
@@ -1328,7 +1335,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                     swa_table.narrow(0, row, 1),
                                     swa.size(1),
                                     context_lengths[row] - per_req_q,
-                                    row_lookback);
+                                    row_lookback,
+                                    std::nullopt,
+                                    std::nullopt,
+                                    {},
+                                    {},
+                                    requests);
           per_request_hashes.emplace_back(std::move(row_hashes));
           per_request_mask.emplace_back(std::move(row_mask));
         }

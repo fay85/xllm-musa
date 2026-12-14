@@ -139,7 +139,8 @@ class DeepseekV41EngramHash final {
       const std::optional<torch::Tensor>& output_out = std::nullopt,
       const std::optional<torch::Tensor>& active_out = std::nullopt,
       const torch::Tensor& slots_scratch = {},
-      const torch::Tensor& mapped_scratch = {}) {
+      const torch::Tensor& mapped_scratch = {},
+      int64_t batch_reqs = 1) {
     CHECK(history_.defined());
     check_indices(input_ids);
     check_indices(positions);
@@ -170,7 +171,7 @@ class DeepseekV41EngramHash final {
       return kernel::musa::v13_w5r_engram_hash_small_i32(
           input_ids, positions, swa_table, history_,
           token_map_, multipliers_, primes_, offsets_,
-          pad_id_, block_size, start_position, lookback_ids);
+          pad_id_, block_size, start_position, lookback_ids, batch_reqs);
     }
     static const bool fast_engram_hash_small =
         util::get_bool_env("XLLM_DSV41_FAST_ENGRAM_HASH_SMALL", false);

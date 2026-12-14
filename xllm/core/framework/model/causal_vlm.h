@@ -221,6 +221,14 @@ class CausalVLMImpl : public CausalVLM {
     }
   }
 
+  void commit_tree_branch_b(
+      const std::vector<std::string>& request_ids,
+      const std::vector<int64_t>& branch_b_lens) override {
+    if constexpr (detail::has_commit_tree_branch_b<Model>::value) {
+      model_->commit_tree_branch_b(request_ids, branch_b_lens);
+    }
+  }
+
   torch::Device device() const override { return options_.device(); }
 
   const torch::TensorOptions& options() const override { return options_; }

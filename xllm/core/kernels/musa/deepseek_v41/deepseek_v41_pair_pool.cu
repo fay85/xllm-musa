@@ -9,6 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {
@@ -477,7 +478,7 @@ deepseek_v41_pair_pool_verify_batched_norm_tree(
         block_size,
         per_req_q,
         groups_per_req,
-        ([](){ const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L"); return (e && e[0] == '1') ? 1 : 0; })());
+        w10e_tree_2l_active_for_batch(num_reqs, per_req_q));
     w6j_batched_park_tail_512_kernel<<<
         dim3(static_cast<uint32_t>(per_req_q), static_cast<uint32_t>(num_reqs), 1),
         128, 0, stream>>>(

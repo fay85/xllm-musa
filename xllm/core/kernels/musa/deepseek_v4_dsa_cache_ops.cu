@@ -37,6 +37,7 @@ limitations under the License.
 #include <unordered_map>
 
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/util/env_var.h"
@@ -346,10 +347,7 @@ torch::Tensor deepseek_v4_tree_2b_greedy_verify_tokens(
                     static_cast<int64_t>(embeddings_inout.element_size());
   }
   const auto stream = current_musa_stream(target_tokens.device());
-  static const int32_t w10e_t2l_ver = []() {
-    const char* e = std::getenv("XLLM_DSV41_W10E_TREE_2L");
-    return (e && e[0] == '1') ? 1 : 0;
-  }();
+  const int32_t w10e_t2l_ver = w10e_tree_2l_active_for_batch(draft_tokens.size(0), Q);
   if (pos_c.scalar_type() == torch::kInt64) {
     dsv4_tree_2b_greedy_verify_kernel<int64_t><<<static_cast<uint32_t>(draft_tokens.size(0)), 256, 0, stream>>>(
         draft_tokens.data_ptr<int64_t>(), target_tokens.data_ptr<int64_t>(),

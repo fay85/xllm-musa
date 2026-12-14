@@ -584,6 +584,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
               mode_dev = pm_v.to(orig.device(), /*non_blocking=*/true);
             }
             c10::StreamGuard sg = compute_stream_->set_stream_guard();
+            if (validate_input.metadata_ready_event != nullptr) {
+              speculative_worker::wait_metadata_ready_event(validate_input, *compute_stream_);
+            }
             torch::Tensor out_draft = torch::empty({bsz_s, target_k}, orig.options());
             if (!validate_input.positions.is_contiguous()) {
               validate_input.positions = validate_input.positions.contiguous();
@@ -806,6 +809,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
              draft_block.proposal.token_ids().size(1) == 10 ||
              draft_block.proposal.token_ids().size(1) == 12)) {
           c10::StreamGuard sg = compute_stream_->set_stream_guard();
+          if (validate_input.metadata_ready_event != nullptr) {
+            speculative_worker::wait_metadata_ready_event(validate_input, *compute_stream_);
+          }
           torch::Tensor orig = draft_block.proposal.token_ids();
           torch::Tensor out_draft = torch::empty({bsz_s, target_k}, orig.options());
           if (!validate_input.positions.is_contiguous()) {

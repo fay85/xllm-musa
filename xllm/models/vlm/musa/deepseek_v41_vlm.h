@@ -130,6 +130,12 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
     language_model_->precapture_graphs(kv_caches, num_speculative_tokens);
   }
 
+  void commit_tree_branch_b(
+      const std::vector<std::string>& request_ids,
+      const std::vector<int64_t>& branch_b_lens) override {
+    language_model_->commit_tree_branch_b(request_ids, branch_b_lens);
+  }
+
   void prepare_expert_weight(int32_t layer_id,
                              const std::vector<int32_t>& expert_ids) override {
     language_model_->prepare_expert_weight(layer_id, expert_ids);
