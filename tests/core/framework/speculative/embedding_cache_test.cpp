@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/speculative/mtp_async_replay_builder.h"
+#include "core/framework/speculative/mtp_decode_state_guard.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {
@@ -541,6 +542,47 @@ TEST(EmbeddingCacheTest, ReplayRejectsMissingContextOutsideGraphWarmup) {
   EXPECT_EQ(warmup.rows.out_positions, std::vector<int32_t>({0}));
   EXPECT_EQ(warmup.rows.out_new_cache_slots, std::vector<int32_t>({0}));
   EXPECT_EQ(warmup.selected_rows, std::vector<int32_t>({0}));
+
+  // A row the worker cleared itself is the one exception: it cannot abort, and
+  // it degrades to the placeholder row instead.
+  const std::vector<uint8_t> expected_missing = {1};
+  const auto cleared =
+      mtp_async::build_draft_replay_input_plan(ctx,
+                                               states,
+                                               torch::zeros(/*size=*/{2}),
+                                               /*block_size=*/4,
+                                               /*uniform_width=*/0,
+                                               /*is_graph_warmup=*/false,
+                                               /*pad_cache_slot=*/-1,
+                                               &expected_missing);
+  EXPECT_EQ(cleared.rows.out_positions, std::vector<int32_t>({0}));
+  EXPECT_EQ(cleared.rows.out_new_cache_slots, std::vector<int32_t>({-1}));
+  EXPECT_EQ(cleared.valid_rows, std::vector<int32_t>({0}));
+  EXPECT_EQ(cleared.selected_rows, std::vector<int32_t>({0}));
+}
+
+TEST(EmbeddingCacheTest, ExpectedMissingRowExcusesOnlyTheClearedRequest) {
+  ClearedTargetContexts cleared;
+  cleared.emplace(7, "req-failed");
+  // The same id for a different request is a real inconsistency, not an
+  // excuse: a recycled embedding id must not borrow the failure.
+  EXPECT_TRUE(is_expected_missing_row(7, "req-failed", cleared));
+  EXPECT_FALSE(is_expected_missing_row(7, "req-other", cleared));
+  EXPECT_FALSE(is_expected_missing_row(8, "req-failed", cleared));
+  // A producer that carries no request id falls back to the id alone.
+  cleared.emplace(9, std::string());
+  EXPECT_TRUE(is_expected_missing_row(9, "req-anything", cleared));
+
+  std::vector<EmbeddingCache::DecodeState> states(2);
+  states[1].valid = true;
+  const std::vector<std::string> request_ids = {"req-failed", "req-failed"};
+  const std::vector<int32_t> embedding_ids = {7, 9};
+  const std::vector<uint8_t> rows =
+      expected_missing_rows(states, request_ids, embedding_ids, cleared);
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], 1);
+  // A valid row never needs an excuse.
+  EXPECT_EQ(rows[1], 0);
 }
 
 }  // namespace xllm

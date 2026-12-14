@@ -129,5 +129,32 @@ TEST(StoppingCheckerTest, IgnoreEosStillStopsOnStopSequence) {
   EXPECT_EQ(matched, 1);
 }
 
+TEST(StoppingCheckerTest, EmptyStopSequenceDroppedAtConstruction) {
+  // Every producer (LLM/VLM/rec factories, PD decode-side rebuild) forwards
+  // whatever the tokenizer returned for a stop string, and "" encodes to no
+  // tokens. An empty sequence can never match and reading seq.back() on it is
+  // undefined behavior, so the constructor drops it. That makes this a
+  // deterministic regression: before the fix the sequence count is 2.
+  StoppingChecker checker(
+      /*max_generated_tokens=*/10,
+      /*max_context_len=*/0,
+      /*eos_token=*/2,
+      /*ignore_eos=*/false,
+      /*stop_tokens=*/std::unordered_set<int32_t>{2},
+      /*stop_sequences=*/std::vector<std::vector<int32_t>>{{}, {4, 5}});
+  ASSERT_EQ(checker.get_stop_sequences().size(), 1U);
+  const std::vector<int32_t> no_match = {1, 6, 7};
+  EXPECT_EQ(checker.check(no_match, /*num_prompt_tokens=*/1),
+            FinishReason::NONE);
+  // The non-empty sequence beside it still matches.
+  const std::vector<int32_t> match = {1, 4, 5};
+  EXPECT_EQ(checker.check(match, /*num_prompt_tokens=*/1), FinishReason::STOP);
+
+  // The setter enforces the same rule, so a later mutation cannot reintroduce
+  // an empty sequence.
+  checker.set_stop_sequences({{}, {}});
+  EXPECT_TRUE(checker.get_stop_sequences().empty());
+}
+
 }  // namespace
 }  // namespace xllm

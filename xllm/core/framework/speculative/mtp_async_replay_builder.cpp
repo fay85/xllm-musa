@@ -30,7 +30,8 @@ DraftReplayInputPlan build_draft_replay_input_plan(
     int32_t block_size,
     int32_t uniform_width,
     bool is_graph_warmup,
-    int32_t pad_cache_slot) {
+    int32_t pad_cache_slot,
+    const std::vector<uint8_t>* expected_missing) {
   CHECK_EQ(states.size(), static_cast<size_t>(ctx.num_requests));
   CHECK_GE(uniform_width, 0);
   DraftReplayInputPlan result;
@@ -53,7 +54,13 @@ DraftReplayInputPlan build_draft_replay_input_plan(
   for (int32_t seq_id = 0; seq_id < ctx.num_requests; ++seq_id) {
     const auto& state = states[seq_id];
     const int32_t span = static_cast<int32_t>(state.replay_token_ids.size());
-    CHECK(state.valid || is_graph_warmup)
+    // A row this worker cleared itself is expected to have no target context;
+    // it takes the placeholder path below (span == 0 -> one padded row).
+    const bool excused_missing =
+        expected_missing != nullptr &&
+        static_cast<size_t>(seq_id) < expected_missing->size() &&
+        (*expected_missing)[seq_id] != 0;
+    CHECK(state.valid || is_graph_warmup || excused_missing)
         << "MTP replay requires target context";
     if (state.valid) {
       CHECK_GT(span, 0);
@@ -118,14 +125,16 @@ DraftReplayInputPlan build_draft_replay_input_plan(
     int32_t block_size,
     int32_t uniform_width,
     bool graph_warmup,
-    int32_t pad_cache_slot) {
+    int32_t pad_cache_slot,
+    const std::vector<uint8_t>* expected_missing) {
   return build_draft_replay_input_plan(make_decode_batch_context(base_input),
                                        states,
                                        embedding_placeholder,
                                        block_size,
                                        uniform_width,
                                        graph_warmup,
-                                       pad_cache_slot);
+                                       pad_cache_slot,
+                                       expected_missing);
 }
 
 }  // namespace xllm::mtp_async

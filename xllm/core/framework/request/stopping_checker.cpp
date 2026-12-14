@@ -27,6 +27,16 @@ limitations under the License.
 
 namespace xllm {
 
+void StoppingChecker::drop_empty_sequences(
+    std::vector<std::vector<int32_t>>* sequences) {
+  sequences->erase(std::remove_if(sequences->begin(),
+                                  sequences->end(),
+                                  [](const std::vector<int32_t>& sequence) {
+                                    return sequence.empty();
+                                  }),
+                   sequences->end());
+}
+
 StoppingChecker::StoppingChecker(
     size_t max_generated_tokens,
     size_t max_context_len,
@@ -39,7 +49,9 @@ StoppingChecker::StoppingChecker(
       eos_token_(eos_token),
       ignore_eos_(ignore_eos),
       stop_tokens_(std::move(stop_tokens)),
-      stop_sequences_(std::move(stop_sequences)) {}
+      stop_sequences_(std::move(stop_sequences)) {
+  drop_empty_sequences(&stop_sequences_);
+}
 
 size_t StoppingChecker::get_max_stop_sequence_token_count() const {
   size_t max_token_count = 0;
@@ -89,6 +101,8 @@ FinishReason StoppingChecker::check(const Slice<int32_t>& token_ids,
   }
 
   // Match only committed tokens; overlap may append placeholder tokens.
+  // The constructor dropped zero-token sequences, so every `seq.back()` below
+  // is defined.
   for (const auto& seq : stop_sequences_) {
     if (seq.back() == last_token_id &&
         util::match_suffix(token_ids.slice(/*start=*/0, total_tokens), seq)) {

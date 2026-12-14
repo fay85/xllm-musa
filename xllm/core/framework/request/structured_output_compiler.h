@@ -15,10 +15,12 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "core/framework/config/service_config.h"
 #include "core/framework/constraint/snapshot.h"
@@ -112,6 +114,33 @@ class StructuredOutputCompiler final {
   std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
       bool reasoning_enabled,
       std::string& error);
+
+  // Verdict for one request's `stop` entries on the builtin route. Only a body
+  // conflict is about the entry's meaning; an unencodable entry and a body
+  // conflict need different user-facing advice, so they stay distinct.
+  enum class StopEntryVerdict : int8_t {
+    ACCEPT = 0,
+    UNENCODABLE = 1,
+    BODY_CONFLICT = 2
+  };
+
+  struct StopEntryClassification {
+    StopEntryVerdict verdict = StopEntryVerdict::ACCEPT;
+    // First entry that caused the verdict; empty when accepted.
+    std::string entry;
+  };
+
+  // Classifies a request's stop entries for a constrained response body. Only
+  // entries that can end the stream inside the body are a conflict: an entry
+  // that encodes purely to the model's own terminator tokens can only
+  // suffix-match at the grammar's legal completion (the machine masks
+  // terminators while the body is incomplete), so it is benign and must not
+  // reject an otherwise valid OpenAI-compatible request. Empty entries encode
+  // to nothing and are dropped by the stopping checker; an entry the tokenizer
+  // cannot encode is reported here rather than left to fail later without the
+  // response_format parameter.
+  StopEntryClassification classify_stop_entries(
+      const std::vector<std::string>& stop) const;
 
   const Tokenizer& tokenizer_;
   const ModelArgs& model_args_;

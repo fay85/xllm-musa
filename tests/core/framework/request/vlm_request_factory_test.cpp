@@ -34,6 +34,7 @@ limitations under the License.
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -130,10 +131,16 @@ class FakeTokenizer final : public Tokenizer {
       ids->push_back(static_cast<int32_t>(static_cast<unsigned char>(c)) %
                      vocab_size_);
     }
-    if (ids->empty()) {
+    if (ids->empty() && !empty_encodes_to_nothing_) {
       ids->push_back(1);
     }
     return true;
+  }
+
+  // Matches production tokenizers, which report success for "" with no tokens.
+  // The default keeps one token so empty-prompt paths stay unchanged.
+  void set_empty_encodes_to_nothing(bool value) {
+    empty_encodes_to_nothing_ = value;
   }
 
   size_t vocab_size() const override {
@@ -166,6 +173,7 @@ class FakeTokenizer final : public Tokenizer {
 
  private:
   int32_t vocab_size_ = 1000;
+  bool empty_encodes_to_nothing_ = false;
   mutable size_t vocab_size_calls_ = 0;
 };
 
@@ -559,6 +567,37 @@ TEST_F(VLMRequestFactoryTest, AttachesBuiltinJsonObjectConstraint) {
   EXPECT_NE(request->state().json_object_grammar, nullptr);
   EXPECT_NE(request->state().constraint_machine, nullptr);
   EXPECT_EQ(request->state().xgrammar_constraint, nullptr);
+}
+
+TEST_F(VLMRequestFactoryTest,
+       BuiltinJsonObjectIgnoresTerminatorAndEmptyEntries) {
+  // Same rule as the LLM path: an entry that encodes purely to the model's own
+  // terminator tokens cannot truncate the constrained body, and an empty entry
+  // encodes to no tokens, so both are admitted.
+  ServiceConfig::get_instance().structured_output_backend("builtin");
+  auto factory = make_factory();
+  // FakeTokenizer maps 'h' (0x68) to token 104 at vocab size 1000.
+  model_args_.stop_token_ids(std::unordered_set<int32_t>{104});
+  tokenizer_->set_empty_encodes_to_nothing(true);
+  RequestParams sp;
+  sp.max_tokens = 16;
+  sp.response_format = ResponseFormatType::JSON_OBJECT;
+  // A terminator-only entry plus the empty entry clients routinely send.
+  sp.stop = std::vector<std::string>{"h", ""};
+
+  CallbackCapture capture;
+  const std::shared_ptr<Request> request =
+      factory->create_request(/*prompt=*/"describe this",
+                              /*mm_data=*/MMData{},
+                              sp,
+                              /*call=*/std::nullopt,
+                              make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  // The VLM factory itself does not filter the empty entry: the stopping
+  // checker drops it on construction, so the request must carry one sequence.
+  ASSERT_EQ(request->state().stopping_checker.get_stop_sequences().size(), 1U);
+  EXPECT_EQ(request->state().stopping_checker.get_stop_sequences()[0][0], 104);
 }
 
 TEST_F(VLMRequestFactoryTest, RejectsJsonSchemaOnBuiltinBackend) {

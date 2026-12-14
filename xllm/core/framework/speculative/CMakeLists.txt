@@ -13,6 +13,7 @@ cc_library(
     draft_config.h
     draft_vocab_mapping.h
     embedding_cache.h
+    mtp_decode_state_guard.h
     rejection_sampler.h
     spec_verify.h
     speculative_token_stats.h
@@ -28,6 +29,7 @@ cc_library(
     draft_config.cpp
     draft_vocab_mapping.cpp
     embedding_cache.cpp
+    mtp_decode_state_guard.cpp
     rejection_sampler.cpp
     spec_verify.cpp
     speculative_token_stats.cpp

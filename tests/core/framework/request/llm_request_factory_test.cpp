@@ -21,6 +21,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common/options.h"
@@ -59,10 +60,17 @@ class FakeTokenizer final : public Tokenizer {
       ids->push_back(static_cast<int32_t>(static_cast<unsigned char>(c)) %
                      vocab_size_);
     }
-    if (ids->empty()) {
+    if (ids->empty() && !empty_encodes_to_nothing_) {
       ids->push_back(1);
     }
     return true;
+  }
+
+  // Lets a test observe the production behavior of an empty stop entry, whose
+  // tokenizer encodes "" to no tokens at all (the default here keeps one token
+  // so empty-prompt paths stay unchanged).
+  void set_empty_encodes_to_nothing(bool value) {
+    empty_encodes_to_nothing_ = value;
   }
 
   size_t vocab_size() const override {
@@ -95,6 +103,7 @@ class FakeTokenizer final : public Tokenizer {
 
  private:
   int32_t vocab_size_ = 1000;
+  bool empty_encodes_to_nothing_ = false;
 };
 
 // Chat template that renders to a fixed prompt, or reports failure when
@@ -1037,6 +1046,87 @@ TEST_F(LLMRequestFactoryTest,
       std::string::npos)
       << capture.status->message();
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest,
+       BuiltinJsonObjectIgnoresTerminatorAndEmptyStopEntries) {
+  // OpenAI-compatible clients routinely pass the model's own EOS in `stop`
+  // (and sometimes an empty entry). Those cannot end the stream inside the
+  // constrained body: the builtin machine masks the terminator set while the
+  // body is incomplete, and an empty entry encodes to no tokens. Rejecting
+  // them turned a valid request into a 400 with no safety benefit.
+  ServiceConfig::get_instance().structured_output_backend("builtin");
+  auto factory = make_factory();
+  // FakeTokenizer maps 'h' (0x68) to token 104 at vocab size 1000.
+  model_args_.stop_token_ids(std::unordered_set<int32_t>{104});
+  tokenizer_->set_empty_encodes_to_nothing(true);
+
+  RequestParams sp;
+  sp.max_tokens = 16;
+  sp.response_format = ResponseFormatType::JSON_OBJECT;
+  sp.stop = std::vector<std::string>{"h", ""};
+
+  CallbackCapture capture;
+  const std::shared_ptr<Request> request =
+      make_request(*factory, sp, capture, "x");
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  // The empty entry must not survive into the checker: "" encodes to no
+  // tokens, and an empty stop sequence would be undefined behavior on every
+  // generated token.
+  ASSERT_EQ(request->state().stopping_checker.get_stop_sequences().size(), 1U);
+  EXPECT_EQ(request->state().stopping_checker.get_stop_sequences()[0][0], 104);
+
+  // An entry the tokenizer cannot encode is reported here, with the
+  // response_format parameter, instead of surfacing later as a generic
+  // stop-sequence error.
+  RequestParams unencodable = sp;
+  unencodable.stop = std::vector<std::string>{"FAIL"};
+  CallbackCapture unencodable_capture;
+  EXPECT_EQ(make_request(*factory, unencodable, unencodable_capture, "x"),
+            nullptr);
+  ASSERT_TRUE(unencodable_capture.status.has_value());
+  EXPECT_EQ(unencodable_capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(unencodable_capture.status->param(), "response_format");
+  EXPECT_NE(unencodable_capture.status->message().find("Failed to encode stop"),
+            std::string::npos)
+      << unencodable_capture.status->message();
+
+  // A real text entry beside the benign ones still rejects the request.
+  RequestParams mixed = sp;
+  mixed.stop = std::vector<std::string>{"h", "y"};
+  CallbackCapture mixed_capture;
+  EXPECT_EQ(make_request(*factory, mixed, mixed_capture, "x"), nullptr);
+  ASSERT_TRUE(mixed_capture.status.has_value());
+  EXPECT_EQ(mixed_capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(mixed_capture.status->param(), "response_format");
+  EXPECT_NE(mixed_capture.status->message().find("\"y\""), std::string::npos)
+      << mixed_capture.status->message();
+
+  // include_stop_str_in_output only affects visible output on the builtin
+  // route; it does not compile a grammar, so it must not reject the request.
+  RequestParams visible_stop = sp;
+  visible_stop.include_stop_str_in_output = true;
+  CallbackCapture visible_stop_capture;
+  EXPECT_NE(make_request(*factory, visible_stop, visible_stop_capture, "x"),
+            nullptr);
+  EXPECT_FALSE(visible_stop_capture.called);
+
+  // The strict xgrammar route must make the same empty-entry decision: an
+  // empty string is dropped by the stopping checker, so it cannot truncate the
+  // constrained body and must not become a 400.
+  ServiceConfig::get_instance().structured_output_backend("xgrammar");
+  auto xgrammar_factory = make_factory();
+  tokenizer_->set_empty_encodes_to_nothing(true);
+  RequestParams empty_only = sp;
+  empty_only.stop = std::vector<std::string>{""};
+  CallbackCapture empty_only_capture;
+  const std::shared_ptr<Request> xgrammar_request =
+      make_request(*xgrammar_factory, empty_only, empty_only_capture, "x");
+  ASSERT_NE(xgrammar_request, nullptr);
+  EXPECT_FALSE(empty_only_capture.called);
+  EXPECT_TRUE(
+      xgrammar_request->state().stopping_checker.get_stop_sequences().empty());
 }
 
 }  // namespace xllm

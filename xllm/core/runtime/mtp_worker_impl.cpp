@@ -325,12 +325,19 @@ torch::Tensor to_cpu_int_tensor_for_read(const torch::Tensor& values) {
 void check_mtp_decode_states(
     const std::vector<EmbeddingCache::DecodeState>& states,
     const std::vector<std::string>& request_ids,
+    const std::vector<int32_t>& embedding_ids,
     const torch::Tensor& token_ids_host,
-    bool allow_overlap_fake_token) {
+    bool allow_overlap_fake_token,
+    ClearedTargetContexts* cleared_target_contexts) {
   CHECK(!request_ids.empty())
       << "MTP decode requires request ids for bootstrap state validation";
   CHECK_EQ(states.size(), request_ids.size())
       << "MTP decode request/state count mismatch";
+  // The states always come from EmbeddingCache::read_decode_states, which
+  // rejects an empty id list and returns one state per id, so a mismatch here
+  // means the caller paired two different batches.
+  CHECK_EQ(embedding_ids.size(), states.size())
+      << "MTP decode embedding/state count mismatch";
   CHECK_GE(token_ids_host.numel(), static_cast<int64_t>(states.size()))
       << "MTP decode token/state count mismatch";
 
@@ -339,8 +346,30 @@ void check_mtp_decode_states(
   for (int32_t i = 0; i < static_cast<int32_t>(states.size()); ++i) {
     const EmbeddingCache::DecodeState& state = states[i];
     const int32_t token_id = token_ids[i];
-    CHECK(state.valid) << "MTP decode missing target state, request_id="
-                       << request_ids[i];
+    const int32_t embedding_id = embedding_ids[i];
+    if (!state.valid) {
+      // A row this worker cleared because its sequence failed json_object
+      // validation can still be dispatched once more under schedule overlap:
+      // the next batch is built before the failure reaches the scheduler. Its
+      // target context is intentionally gone and draft preparation degrades the
+      // row to the placeholder, so a missing state is expected for it. Every
+      // other missing state is a real inconsistency and aborts the rank.
+      if (cleared_target_contexts != nullptr &&
+          is_expected_missing_row(
+              embedding_id, request_ids[i], *cleared_target_contexts)) {
+        LOG(WARNING) << "MTP decode skips row with cleared target context, "
+                     << "request_id=" << request_ids[i]
+                     << ", embedding_id=" << embedding_id;
+        continue;
+      }
+      LOG(FATAL) << "MTP decode missing target state, request_id="
+                 << request_ids[i] << ", embedding_id=" << embedding_id;
+    }
+    // The row recovered (a new target context was written): the excuse is no
+    // longer needed and the id may be reused by another request later.
+    if (cleared_target_contexts != nullptr) {
+      cleared_target_contexts->erase(embedding_id);
+    }
     CHECK_EQ(state.request_id, request_ids[i])
         << "MTP decode target state request mismatch";
     CHECK(state.embedding.defined())
@@ -1238,8 +1267,10 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     if (!input.input_params.meta.is_graph_warmup) {
       check_mtp_decode_states(last_states,
                               input.input_params.embedding.request_ids,
+                              input.input_params.embedding.embedding_ids,
                               input.token_ids_host,
-                              enable_schedule_overlap());
+                              enable_schedule_overlap(),
+                              &cleared_target_contexts_);
     }
     update_decode_step_input(input, last_states);
     metadata_template = input;
@@ -1316,8 +1347,10 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     update_decode_step_input(input, resolved_states);
     check_mtp_decode_states(resolved_states,
                             input.input_params.embedding.request_ids,
+                            input.input_params.embedding.embedding_ids,
                             input.token_ids_host,
-                            /*allow_overlap_fake_token=*/false);
+                            /*allow_overlap_fake_token=*/false,
+                            &cleared_target_contexts_);
     metadata_template = input;
     return input.input_params.attention.host.kv_seq_lens;
   };
@@ -1944,6 +1977,22 @@ void MTPWorkerImpl::flush_pending_target_context() {
           pending_target_context_.embedding_ids[failed_row]);
     }
     embedding_cache_->clear(failed_embedding_ids);
+    // Remember which rows we deliberately cleared: under schedule overlap the
+    // row may be dispatched once more before the failure reaches the
+    // scheduler, and decode-state validation must not abort on it. The excuse
+    // is keyed by the failed request as well so a recycled id cannot borrow it.
+    // It is bounded by the embedding cache id space, which is fixed at startup,
+    // and shrinks as soon as a valid state is observed again.
+    const bool has_request_ids = pending_target_context_.request_ids.size() ==
+                                 pending_target_context_.embedding_ids.size();
+    for (const size_t failed_row : pending_target_context_.failed_rows) {
+      std::string request_id =
+          has_request_ids ? pending_target_context_.request_ids[failed_row]
+                          : std::string();
+      cleared_target_contexts_.insert_or_assign(
+          pending_target_context_.embedding_ids[failed_row],
+          std::move(request_id));
+    }
 
     for (size_t sequence_index = 0;
          sequence_index < pending_target_context_.embedding_ids.size();
@@ -2732,6 +2781,13 @@ void MTPWorkerImpl::prepare_draft_replay_inputs(
       << "Draft context replay policy is not initialized.";
   const int32_t uniform_width =
       draft_context_replay_policy_->target_expansion_width;
+  // Rows whose target context this worker cleared are the only ones allowed to
+  // replay without a target state; every other missing state still aborts.
+  const std::vector<uint8_t> expected_missing =
+      expected_missing_rows(last_states,
+                            base_input.input_params.embedding.request_ids,
+                            base_input.input_params.embedding.embedding_ids,
+                            cleared_target_contexts_);
   mtp_async::DraftReplayInputPlan plan =
       mtp_async::build_draft_replay_input_plan(
           base_input,
@@ -2740,7 +2796,8 @@ void MTPWorkerImpl::prepare_draft_replay_inputs(
           options_.block_size() * parallel_args_.kv_split_size_effective(),
           uniform_width,
           extend_input.input_params.meta.is_graph_warmup,
-          Platform::is_mlu() ? -1 : 0);
+          Platform::is_mlu() ? -1 : 0,
+          expected_missing.empty() ? nullptr : &expected_missing);
   auto& input_params = extend_input.input_params;
   if (!draft_impl_->has_request_state_cache()) {
     clear_draft_state(input_params);

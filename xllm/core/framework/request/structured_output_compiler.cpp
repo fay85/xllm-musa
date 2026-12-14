@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <unordered_set>
 #include <utility>
 
@@ -243,6 +244,50 @@ void StructuredOutputCompiler::attach_xgrammar_constraint(
       << "an xgrammar constraint requires a build with USE_XGRAMMAR";
 }
 
+StructuredOutputCompiler::StopEntryClassification
+StructuredOutputCompiler::classify_stop_entries(
+    const std::vector<std::string>& stop) const {
+  // Terminators the machine can only emit at a legal completion: the model's
+  // configured stop token ids plus EOS. The builtin JSON machine masks this
+  // exact set while the constrained body is incomplete (create_from_tokenizer
+  // builds terminal_token_ids the same way), so an entry that encodes purely
+  // to terminators cannot truncate the body.
+  std::unordered_set<int32_t> terminators = model_args_.stop_token_ids();
+  const int32_t eos_token_id = model_args_.eos_token_id();
+  if (eos_token_id >= 0) {
+    terminators.insert(eos_token_id);
+  }
+  for (const auto& entry : stop) {
+    if (entry.empty()) {
+      // "" encodes to no tokens and is dropped by the stopping checker.
+      continue;
+    }
+    // Same encode call build_stopping_checker makes, so classification sees
+    // the token ids the checker would match.
+    std::vector<int32_t> ids;
+    if (!tokenizer_.encode(entry, &ids)) {
+      // The stopping checker rejects an unencodable entry later, without the
+      // response_format parameter. Report it here so the user learns which
+      // entry is at fault.
+      return {StopEntryVerdict::UNENCODABLE, entry};
+    }
+    if (ids.empty()) {
+      // A tokenizer that accepts the text but yields no tokens cannot produce
+      // a suffix that matches anything; the stopping checker drops the
+      // resulting empty sequence.
+      continue;
+    }
+    const bool pure_terminator =
+        std::all_of(ids.begin(), ids.end(), [&terminators](int32_t id) {
+          return terminators.count(id) > 0;
+        });
+    if (!pure_terminator) {
+      return {StopEntryVerdict::BODY_CONFLICT, entry};
+    }
+  }
+  return {StopEntryVerdict::ACCEPT, std::string()};
+}
+
 std::shared_ptr<const CompiledXGrammar>
 StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
                                                   StructuredOutputRoute route,
@@ -274,10 +319,53 @@ StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
     return nullptr;
   }
   if (sp.stop.has_value() && !sp.stop->empty()) {
-    error =
-        "Structured output constraints do not support custom stop strings; "
-        "remove stop or disable structured output";
-    return nullptr;
+    // Empty entries encode to no tokens and are dropped by the stopping
+    // checker on every route. They must not turn the strict non-builtin
+    // rejection into a 400 for a request whose only stop entries are empty.
+    std::vector<std::string> non_empty_stop;
+    non_empty_stop.reserve(sp.stop->size());
+    for (const std::string& entry : *sp.stop) {
+      if (!entry.empty()) {
+        non_empty_stop.push_back(entry);
+      }
+    }
+    if (!non_empty_stop.empty()) {
+      // Two independent reasons to reject, with different advice, so they stay
+      // separate exits: a non-builtin route refuses every stop entry regardless
+      // of its content, while the builtin route only refuses entries that could
+      // end the stream inside the constrained body.
+      if (route != StructuredOutputRoute::BUILTIN) {
+        // The masking argument that makes a terminator-only entry safe is
+        // specific to the builtin json_object machine, which refuses every
+        // terminator while the body is incomplete. Other routes keep the
+        // original strict rejection until their grammars are shown to hold the
+        // same invariant, so no entry is admitted here whatever it contains.
+        error =
+            "Structured output constraints do not support custom stop strings; "
+            "remove stop or disable structured output";
+        return nullptr;
+      }
+      // On the builtin route, entries that cannot end the stream inside the
+      // body are benign: clients routinely pass the model's own EOS in `stop`,
+      // and rejecting that turned a valid request into a 400 with no safety
+      // benefit.
+      const StopEntryClassification classification =
+          classify_stop_entries(non_empty_stop);
+      if (classification.verdict == StopEntryVerdict::UNENCODABLE) {
+        error = "Failed to encode stop sequence \"" + classification.entry +
+                "\"; remove that entry or disable structured output";
+        return nullptr;
+      }
+      if (classification.verdict == StopEntryVerdict::BODY_CONFLICT) {
+        error =
+            "Structured output constraints do not support stop strings that "
+            "can appear inside the constrained body; offending entry: \"" +
+            classification.entry +
+            "\". Empty entries and the model's own terminator tokens are "
+            "ignored";
+        return nullptr;
+      }
+    }
   }
   if (sp.stop_token_ids.has_value()) {
     std::unordered_set<int32_t> model_stops = model_args_.stop_token_ids();
@@ -301,16 +389,16 @@ StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
         "constraint relies on the model terminal tokens";
     return nullptr;
   }
+  if (route == StructuredOutputRoute::BUILTIN) {
+    // The builtin json_object machine owns the constraint from here; nothing is
+    // compiled for this route.
+    return nullptr;
+  }
   if (sp.include_stop_str_in_output) {
     error =
         "Structured output constraints do not support "
         "include_stop_str_in_output; a visible stop token could be emitted "
         "inside the constrained body";
-    return nullptr;
-  }
-  if (route == StructuredOutputRoute::BUILTIN) {
-    // The builtin json_object machine owns the constraint from here; nothing is
-    // compiled for this route.
     return nullptr;
   }
   if (sp.beam_width > 1 || sp.is_sample_request) {

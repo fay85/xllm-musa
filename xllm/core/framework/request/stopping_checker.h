@@ -28,6 +28,15 @@ class StoppingChecker {
  public:
   StoppingChecker() = default;
 
+  // Zero-token stop sequences are dropped here rather than by each caller.
+  // Every producer (the LLM/VLM/rec request factories and the PD decode-side
+  // rebuild from DisaggRequest) forwards whatever the tokenizer returned for a
+  // stop string, and "" encodes to no tokens at all. Keeping such a sequence
+  // would be both undefined behavior (`check` reads `seq.back()`) and a
+  // spurious stop on every token (util::match_suffix treats an empty suffix as
+  // a match, so only the `seq.back() == last_token_id` guard keeps it from
+  // firing). Dropping it cannot change matching: an empty suffix can never be
+  // a meaningful stop.
   StoppingChecker(size_t max_generated_tokens,
                   size_t max_context_len,
                   int32_t eos_token,
@@ -67,18 +76,25 @@ class StoppingChecker {
 
   inline std::unordered_set<int32_t>& get_stop_tokens() { return stop_tokens_; }
 
-  inline void set_stop_sequences(
-      const std::vector<std::vector<int32_t>>& sequences) {
+  inline void set_stop_sequences(std::vector<std::vector<int32_t>> sequences) {
+    drop_empty_sequences(&sequences);
     stop_sequences_ = std::move(sequences);
   }
 
-  inline std::vector<std::vector<int32_t>>& get_stop_sequences() {
+  // Read-only: `check` relies on every sequence being non-empty, and only the
+  // constructor/setter (which enforce that) may mutate the list.
+  inline const std::vector<std::vector<int32_t>>& get_stop_sequences() const {
     return stop_sequences_;
   }
 
   size_t get_max_stop_sequence_token_count() const;
 
  private:
+  // Enforces the zero-token exclusion documented on the constructor. Applies
+  // in place so every entry point (constructor and setter) shares one rule.
+  static void drop_empty_sequences(
+      std::vector<std::vector<int32_t>>* sequences);
+
   size_t max_generated_tokens_ = 5120;
 
   size_t max_context_len_ = 0;
