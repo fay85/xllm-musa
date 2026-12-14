@@ -208,6 +208,8 @@ void generate_chat_response(proto::ChatResponse& response,
   response.set_model(model);
 
   response.mutable_choices()->Reserve(req_output.outputs.size());
+  const bool split_contract =
+      req_output.response_contract == ResponseContract::SPLIT_REASONING_BODY;
   for (const auto& output : req_output.outputs) {
     auto* choice = response.add_choices();
     choice->set_index(output.index);
@@ -216,6 +218,18 @@ void generate_chat_response(proto::ChatResponse& response,
 
     // 1) handle reasoning output
     std::string cur_text = output.text;
+    if (split_contract) {
+      // Split contract: reasoning arrives on its own channel; the body is
+      // opaque and never runs through the reasoning or tool parsers.
+      if (!output.reasoning_text.empty()) {
+        message->set_reasoning_content(output.reasoning_text);
+      }
+      message->set_content(cur_text);
+      if (output.finish_reason.has_value()) {
+        choice->set_finish_reason(output.finish_reason.value());
+      }
+      continue;
+    }
     if (!reasoning_parser_format.empty()) {
       auto reasoning_parser = std::make_unique<ReasoningParser>(
           reasoning_parser_format, false, is_force_reasoning);
@@ -512,13 +526,31 @@ bool send_delta_to_client(
 
   std::string finish_reason = "";
   bool has_tool_call = false;
+  const bool split_contract =
+      output.response_contract == ResponseContract::SPLIT_REASONING_BODY;
   for (const auto& seq_output : output.outputs) {
     auto submission = call->token_submission();
     const auto& index = seq_output.index;
     std::string cur_text = seq_output.text;
 
     // 1) Handle reasoning text
-    if (!cur_text.empty() && stream_parser && stream_parser->is_reasoning()) {
+    if (split_contract) {
+      // Split contract: reasoning arrives on its own channel and the body
+      // text below never runs through the reasoning parser.
+      if (!seq_output.reasoning_text.empty()) {
+        ContentBlockInfo reasoning_block_info;
+        reasoning_block_info.normal_text = seq_output.reasoning_text;
+        if (!send_content_block_delta(call,
+                                      last_content_block_type,
+                                      "text",
+                                      "text_delta",
+                                      reasoning_block_info,
+                                      content_block_index)) {
+          return false;
+        }
+      }
+    } else if (!cur_text.empty() && stream_parser &&
+               stream_parser->is_reasoning()) {
       auto parser = stream_parser->get_reasoning_parser(index);
       auto result = parser->parse_stream_chunk(cur_text);
       if (result.normal_text.has_value()) {
@@ -542,7 +574,7 @@ bool send_delta_to_client(
 
     if (!cur_text.empty()) {
       // 2) Handle tool call: text or tool_use
-      if (stream_parser && stream_parser->is_tool_call()) {
+      if (!split_contract && stream_parser && stream_parser->is_tool_call()) {
         if (!process_tool_call_stream(call,
                                       last_content_block_type,
                                       content_block_index,

@@ -583,6 +583,15 @@ TEST(EmbeddingCacheTest, ExpectedMissingRowExcusesOnlyTheClearedRequest) {
   EXPECT_EQ(rows[0], 1);
   // A valid row never needs an excuse.
   EXPECT_EQ(rows[1], 0);
+
+  // A non-empty excuse table with no matching row must still produce the
+  // empty "nothing excused" result, not an all-zero mask that disables the
+  // replay builder's fast path.
+  ClearedTargetContexts unrelated;
+  unrelated.emplace(7, "req-other");
+  EXPECT_TRUE(
+      expected_missing_rows(states, request_ids, embedding_ids, unrelated)
+          .empty());
 }
 
 }  // namespace xllm

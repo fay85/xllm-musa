@@ -117,6 +117,13 @@ bool request_output_to_proto(const RequestOutput& output,
   generation->set_finished(output.finished);
   generation->set_finished_on_prefill_instance(
       output.finished_on_prefill_instance);
+  generation->set_disable_response_parsers(output.disable_response_parsers);
+  // LEGACY stays unset so the field remains absent on the wire for old
+  // readers; only split generations carry an explicit contract.
+  if (output.response_contract == ResponseContract::SPLIT_REASONING_BODY) {
+    generation->set_response_contract(
+        proto::RESPONSE_CONTRACT_SPLIT_REASONING_BODY);
+  }
   if (output.observation_context.has_value()) {
     proto::GenerationObservation* gen_obs =
         generation->mutable_generation_observation();
@@ -200,6 +207,11 @@ bool request_output_to_proto(const RequestOutput& output,
     proto::SequenceOutput* proto_output = generation->add_outputs();
     proto_output->set_index(static_cast<int32_t>(sequence_output.index));
     proto_output->set_text(sequence_output.text);
+    // Split generations carry the reasoning channel per sequence; legacy
+    // outputs must never write the field.
+    if (output.response_contract == ResponseContract::SPLIT_REASONING_BODY) {
+      proto_output->set_reasoning_text(sequence_output.reasoning_text);
+    }
     proto_output->set_finish_reason(sequence_output.finish_reason.value_or(""));
     proto_output->mutable_token_ids()->Reserve(
         static_cast<int>(sequence_output.token_ids.size()));

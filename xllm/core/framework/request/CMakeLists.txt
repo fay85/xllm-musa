@@ -52,6 +52,7 @@ cc_library(
     dit_request_output.h
     dit_request_params.h
     request_params.h
+    reasoning_splitter.h
     sample_slot.h
     sequence.h
     sequence_logprob_state.h
@@ -78,6 +79,7 @@ cc_library(
     request_output.cpp
     dit_request_output.cpp
     request_params.cpp
+    reasoning_splitter.cpp
     sample_slot.cpp
     dit_request_params.cpp
     dit_request_parser.cpp

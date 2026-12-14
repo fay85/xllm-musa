@@ -26,12 +26,12 @@ limitations under the License.
 #include "api_service/call.h"
 #include "common/macros.h"
 #include "common/metrics.h"
-#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/model_config.h"
 #include "framework/request/request_state.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/tokenizer/tokenizer.h"
+#include "parser/detector_registry.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
 #include "util/utils.h"
@@ -219,23 +219,51 @@ std::optional<bool> LLMRequestFactory::resolve_reasoning_enabled(
     std::optional<ChatTemplateGenerationMode> generation_mode,
     bool require_known_mode,
     std::string& error) const {
-  if (generation_mode.has_value()) {
-    if (generation_mode == ChatTemplateGenerationMode::UNKNOWN) {
-      if (require_known_mode) {
-        error =
-            "JSON object constraint requires a recognizable chat generation "
-            "mode";
-        return std::nullopt;
-      }
-      // A route that does not read the mode keeps the baseline behavior: an
-      // unrecognizable template compiles the plain response grammar instead of
-      // failing the request. Only the thinking wrapper is skipped.
-      return false;
+  const std::string& reasoning_parser =
+      ModelConfig::get_instance().reasoning_parser();
+  const bool has_mode = generation_mode.has_value();
+  bool reasoning_enabled = false;
+  const char* mode_name = "unset";
+  const auto explicit_true = [&sp](const char* key) {
+    const auto it = sp.chat_template_kwargs.find(key);
+    return it != sp.chat_template_kwargs.end() && it->is_boolean() &&
+           it->get<bool>();
+  };
+  if (has_mode && generation_mode != ChatTemplateGenerationMode::UNKNOWN) {
+    reasoning_enabled =
+        generation_mode == ChatTemplateGenerationMode::REASONING;
+    mode_name = reasoning_enabled ? "REASONING" : "CHAT";
+  } else {
+    if (has_mode && require_known_mode) {
+      error =
+          "JSON object constraint requires a recognizable chat generation "
+          "mode";
+      return std::nullopt;
     }
-    return generation_mode == ChatTemplateGenerationMode::REASONING;
+    // No rendered phase: the PD/service path forwards messages and some
+    // templates (Qwen3 with thinking enabled) do not append a thinking-end
+    // marker to the prompt, so the mode is UNKNOWN. Only an explicit request
+    // thinking switch may arm the thinking wrapper here: an unset switch keeps
+    // the baseline body-only grammar instead of inheriting the parser default
+    // (Qwen3 defaults to thinking), which would silently install the thinking
+    // grammar on a response-format-only request.
+    reasoning_enabled =
+        explicit_true("thinking") || explicit_true("enable_thinking");
+    mode_name = has_mode ? "UNKNOWN" : "unset";
   }
-  return thinking_mode::is_enabled(
-      sp.chat_template_kwargs, ModelConfig::get_instance().reasoning_parser());
+  const auto kwargs_value = [&sp](const char* key) -> std::string {
+    const auto it = sp.chat_template_kwargs.find(key);
+    if (it == sp.chat_template_kwargs.end()) {
+      return "unset";
+    }
+    return it->dump();
+  };
+  LOG(INFO) << "resolve_reasoning_enabled: generation_mode=" << mode_name
+            << ", thinking=" << kwargs_value("thinking")
+            << ", enable_thinking=" << kwargs_value("enable_thinking")
+            << ", reasoning_parser=" << reasoning_parser
+            << ", reasoning_enabled=" << reasoning_enabled;
+  return reasoning_enabled;
 }
 
 bool LLMRequestFactory::apply_json_object_grammar(
@@ -461,6 +489,36 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   req_state.speculative_metrics = sp.speculative_metrics;
   if (sp.adapter_id.has_value()) {
     req_state.adapter_id = sp.adapter_id.value();
+  }
+  // Split reasoning/body contract: the engine alone decides. It holds exactly
+  // when the request runs under a compiled XGrammar constraint (json_schema,
+  // regex or EBNF) and a reasoning phase is active, either because the template
+  // rendered the phase or because an explicit switch enabled it. The builtin
+  // json_object grammar never splits; every other request keeps the legacy
+  // single-text contract.
+  const bool xgrammar_constrained = req_state.xgrammar_constraint != nullptr;
+  if (xgrammar_constrained && reasoning_enabled) {
+    req_state.split_reasoning_body = true;
+    // Decode-side split reconstruction reads the request-level thinking phase
+    // from the json_reasoning_enabled wire field.
+    req_state.json_reasoning_enabled = reasoning_enabled;
+    // Same marker source the composed thinking grammar was built with.
+    const std::string* marker =
+        DetectorRegistry::get_instance().think_end_token(
+            ModelConfig::get_instance().reasoning_parser());
+    if (marker != nullptr) {
+      req_state.split_reasoning_end_marker = *marker;
+    }
+    // A null marker is unreachable for an admitted thinking request: the
+    // constraint installer fails admission without one. An empty marker
+    // keeps the sequence-level splitter body-only (fail-closed).
+  }
+  if (route != StructuredOutputRoute::NONE) {
+    LOG(INFO) << "split_reasoning_body: backend="
+              << ServiceConfig::get_instance().structured_output_backend()
+              << ", xgrammar_constraint=" << xgrammar_constrained
+              << ", reasoning_enabled=" << reasoning_enabled
+              << ", split=" << req_state.split_reasoning_body;
   }
 
   rate_limit_guard.dismiss();

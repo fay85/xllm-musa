@@ -254,6 +254,43 @@ class RequestState final {
   // request so the decode instance rebuilds the exact grammar (G9).
   GrammarSpec xgrammar_spec;
   bool json_reasoning_enabled = false;
+
+  // SPLIT_REASONING_BODY output contract, decided by the engine alone: a
+  // compiled XGrammar constraint (json_schema, regex or EBNF) plus an active
+  // reasoning phase, either rendered by the template or explicitly enabled.
+  // Every other request keeps the legacy single-text contract.
+  bool split_reasoning_body = false;
+  // Think-end marker of the composed grammar; non-empty exactly when
+  // split_reasoning_body is true and the grammar wraps a thinking phase.
+  std::string split_reasoning_end_marker;
+
+  // True when the response parsers must not touch the body. XGrammar owns the
+  // body whenever it is installed, and the split contract owns it by
+  // construction. The builtin json_object grammar owns it too, except when the
+  // request asked for a reasoning phase: the parser is then still needed to
+  // separate the thinking text from the constrained answer.
+  bool should_disable_response_parsers() const {
+    return xgrammar_constraint != nullptr || split_reasoning_body ||
+           (json_object_grammar != nullptr && !json_reasoning_enabled);
+  }
 };
+
+// A response may publish the SPLIT_REASONING_BODY contract only when the
+// instance that emits it can honor the promise: the constrained grammar must be
+// installed, the reasoning phase must be explicitly enabled, and the local
+// model configuration must provide the think-end marker the splitter needs.
+// Prefill admission compiles the thinking grammar only when a marker exists, so
+// the marker is guaranteed there; decode rebuilds the decision from its own
+// ModelConfig, which can drift from the prefill instance's configuration and
+// leave the marker null. Keeping the legacy single-text contract in that case
+// is the fail-closed choice: an empty marker makes the splitter body-only, so
+// the published contract would promise a reasoning channel that stays empty
+// while the end marker leaks into the body.
+inline bool split_reasoning_body_available(bool xgrammar_constrained,
+                                           bool json_reasoning_enabled,
+                                           const std::string* end_marker) {
+  return xgrammar_constrained && json_reasoning_enabled &&
+         end_marker != nullptr && !end_marker->empty();
+}
 
 }  // namespace xllm

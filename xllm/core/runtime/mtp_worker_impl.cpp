@@ -367,7 +367,8 @@ void check_mtp_decode_states(
     }
     // The row recovered (a new target context was written): the excuse is no
     // longer needed and the id may be reused by another request later.
-    if (cleared_target_contexts != nullptr) {
+    if (cleared_target_contexts != nullptr &&
+        !cleared_target_contexts->empty()) {
       cleared_target_contexts->erase(embedding_id);
     }
     CHECK_EQ(state.request_id, request_ids[i])

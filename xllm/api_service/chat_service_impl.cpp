@@ -238,6 +238,8 @@ bool send_delta_to_client_brpc(
     std::shared_ptr<StreamOutputParser> stream_parser = nullptr) {
   auto& response = call->response();
   output.token_submission_tracked = true;
+  const bool split_contract =
+      output.response_contract == ResponseContract::SPLIT_REASONING_BODY;
 
   if (stream_parser && output.outputs.size() > 0) {
     stream_parser->check_resize_for_index(output.outputs.size() - 1);
@@ -268,7 +270,20 @@ bool send_delta_to_client_brpc(
     }
 
     // Handle reasoning text
-    if (!cur_text.empty()) {
+    if (split_contract) {
+      // Split contract: reasoning arrives on its own channel and the body
+      // text below never runs through the reasoning parser.
+      if (!seq_output.reasoning_text.empty()) {
+        if (!send_reasoning_text_chunk(call,
+                                       index,
+                                       seq_output.reasoning_text,
+                                       request_id,
+                                       created_time,
+                                       model)) {
+          return false;
+        }
+      }
+    } else if (!cur_text.empty()) {
       if (stream_parser && stream_parser->is_reasoning()) {
         auto parser = stream_parser->get_reasoning_parser(index);
         auto result = parser->parse_stream_chunk(cur_text);
@@ -292,7 +307,15 @@ bool send_delta_to_client_brpc(
 
     if (!cur_text.empty()) {
       // Handle tool call text
-      if (stream_parser && stream_parser->is_tool_call()) {
+      if (split_contract) {
+        // The split body is opaque: no tool parser runs on it, and public
+        // logprobs are omitted because they cover reasoning and body tokens
+        // together without any channel alignment.
+        if (!send_normal_text_chunk(
+                call, index, cur_text, request_id, created_time, model)) {
+          return false;
+        }
+      } else if (stream_parser && stream_parser->is_tool_call()) {
         if (!process_tool_call_stream(call,
                                       stream_parser,
                                       index,
@@ -321,7 +344,8 @@ bool send_delta_to_client_brpc(
 
     // Token metadata is independent of decoded/parser-visible text. Emit it
     // even while byte fallback, stop suppression or a parser buffers text.
-    if (seq_output.logprobs.has_value() && !seq_output.logprobs->empty() &&
+    if (!split_contract && seq_output.logprobs.has_value() &&
+        !seq_output.logprobs->empty() &&
         (cur_text.empty() ||
          (stream_parser && stream_parser->is_tool_call()))) {
       if (!send_normal_text_chunk(call,
@@ -428,15 +452,33 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
   response.set_model(model);
 
   response.mutable_choices()->Reserve(req_output.outputs.size());
+  const bool split_contract =
+      req_output.response_contract == ResponseContract::SPLIT_REASONING_BODY;
   for (const auto& output : req_output.outputs) {
     auto* choice = response.add_choices();
     choice->set_index(output.index);
-    set_logprobs(choice, output.logprobs);
+    if (!split_contract) {
+      // Public logprobs cover reasoning and body tokens under the split
+      // contract; omit them instead of misaligning them with body-only text.
+      set_logprobs(choice, output.logprobs);
+    }
     auto* message = choice->mutable_message();
     message->set_role("assistant");
 
     // handle reasoning output
     std::string cur_text = output.text;
+    if (split_contract) {
+      // Split contract: reasoning arrives on its own channel; the body is
+      // opaque and never runs through the reasoning or tool parsers.
+      if (!output.reasoning_text.empty()) {
+        message->set_reasoning_content(output.reasoning_text);
+      }
+      message->set_content(cur_text);
+      if (output.finish_reason.has_value()) {
+        choice->set_finish_reason(output.finish_reason.value());
+      }
+      continue;
+    }
     if (!reasoning_parser_format.empty()) {
       auto reasoning_parser = std::make_unique<ReasoningParser>(
           reasoning_parser_format, false, is_force_reasoning);

@@ -107,6 +107,14 @@ message DisaggRequest {
   string grammar_source = 45;
   bool grammar_strict = 46;
 
+  // Split reasoning/body output contract as decided by the prefill engine.
+  // Decode no longer gates on it: it re-derives the same decision from the
+  // transferred grammar and json_reasoning_enabled, so the field is kept only
+  // for observability and for decode instances built before that change.
+  // Field 47 is main's observation_context, so this field takes the next free
+  // tag; release/v0.12.0 uses 47 there, which main has already assigned.
+  bool split_reasoning_body = 49;
+
   // Forward the originating request context to Decode when available.
   optional RequestObservationContext observation_context = 47;
 
@@ -209,6 +217,15 @@ message LogProb {
   repeated LogProbData top_logprobs = 2;
 }
 
+// Output contract of the generated text channels. LEGACY keeps a single
+// text channel; SPLIT_REASONING_BODY splits reasoning from answer/body at
+// the Engine-owned thinking end marker, so receivers must not search for
+// markers in text.
+enum ResponseContract {
+  RESPONSE_CONTRACT_LEGACY = 0;
+  RESPONSE_CONTRACT_SPLIT_REASONING_BODY = 1;
+}
+
 message SequenceOutput {
   // the index of the sequence in the request.
   int32 index = 1;
@@ -221,6 +238,9 @@ message SequenceOutput {
   string finish_reason = 4;
   // log probabilities of the generated tokens.
   repeated LogProb logprobs = 5;
+  // reasoning delta/full text under SPLIT_REASONING_BODY; must stay empty
+  // under LEGACY. Never written by legacy paths.
+  string reasoning_text = 6;
 }
 
 message PublicError {
@@ -273,6 +293,19 @@ message DisaggStreamGeneration {
   // only when that parser emits visible content. The duration never crosses
   // host clocks in PD.
   optional double first_content_candidate_ms = 11;
+
+  // True when XGrammar owns the response body; Service must emit it verbatim.
+  // Optional so a reader can tell "absent" (an Engine that predates this
+  // contract) from an explicit false: for a structured request the Service
+  // must fail closed when the field is absent instead of silently letting the
+  // parsers rewrite the constrained body.
+  // release/v0.12.0 uses tags 8/9 for this pair; main has assigned 8..11 to
+  // observation/metrics/usage/duration fields, so the pair moves to 12/13.
+  optional bool disable_response_parsers = 12;
+  // Output contract of the outputs above. Absent (LEGACY = 0) keeps the
+  // single text channel semantics; senders must not set it explicitly for
+  // legacy generations so old readers see no field at all.
+  ResponseContract response_contract = 13;
 }
 
 message DisaggStreamGenerations {

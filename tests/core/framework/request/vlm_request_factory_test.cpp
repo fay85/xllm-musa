@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_batch_data.h"
@@ -277,6 +278,21 @@ class FakeCall final : public Call {
 struct CallbackCapture {
   bool called = false;
   std::optional<Status> status;
+};
+
+template <typename T>
+class ScopedConfigValue final {
+ public:
+  ScopedConfigValue(T& field, T value) : field_(field), previous_(field) {
+    field_ = std::move(value);
+  }
+  ~ScopedConfigValue() { field_ = std::move(previous_); }
+  ScopedConfigValue(const ScopedConfigValue&) = delete;
+  ScopedConfigValue& operator=(const ScopedConfigValue&) = delete;
+
+ private:
+  T& field_;
+  T previous_;
 };
 
 OutputCallback make_capture_callback(CallbackCapture* capture) {
@@ -677,6 +693,33 @@ TEST_F(VLMRequestFactoryTest, XGrammarRejectsUnsupportedRequestModes) {
                                     make_capture_callback(&capture)),
             nullptr);
   EXPECT_FALSE(capture.called);
+}
+
+TEST_F(VLMRequestFactoryTest, XGrammarReasoningArmsSplitContract) {
+  ServiceConfig::get_instance().structured_output_backend("auto");
+  ScopedConfigValue<std::string> parser_guard(
+      ModelConfig::get_instance().reasoning_parser(), "qwen3");
+  auto factory = make_factory();
+  RequestParams sp;
+  sp.max_tokens = 16;
+  sp.response_format = ResponseFormatType::JSON_SCHEMA;
+  sp.response_format_schema = R"({"type":"object"})";
+
+  CallbackCapture capture;
+  const std::shared_ptr<Request> request = factory->create_request(
+      /*prompt=*/"describe this",
+      /*mm_data=*/MMData{},
+      sp,
+      /*call=*/std::nullopt,
+      make_capture_callback(&capture),
+      ChatTemplateGenerationMode::REASONING);
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_EQ(request->state().xgrammar_spec.type, GrammarSpec::Type::EBNF);
+  EXPECT_TRUE(request->state().split_reasoning_body);
+  EXPECT_TRUE(request->state().json_reasoning_enabled);
+  EXPECT_FALSE(request->state().split_reasoning_end_marker.empty());
 }
 #endif
 

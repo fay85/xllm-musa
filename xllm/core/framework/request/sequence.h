@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/prefix_cache/block_hasher.h"
+#include "core/framework/request/reasoning_splitter.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/request/sequence_step_history.h"
 #include "core/framework/sampling/json_object_grammar.h"
@@ -165,6 +166,11 @@ struct SequenceParams {
   std::shared_ptr<ConstraintStateMachine> constraint_machine;
   std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
   bool json_reasoning_enabled = false;
+  // SPLIT_REASONING_BODY output contract: route decoded text through the
+  // reasoning/body splitter. split_reasoning_end_marker is non-empty
+  // exactly when the composed grammar wraps a thinking phase.
+  bool split_reasoning_body = false;
+  std::string split_reasoning_end_marker;
   std::shared_ptr<RequestFailureState> request_failure_state;
   std::shared_ptr<RequestSpeculativeMetrics> speculative_metrics;
   std::shared_ptr<SpeculativeTokenStats> speculative_token_stats;
@@ -832,6 +838,11 @@ class Sequence final {
   std::shared_ptr<JsonObjectGrammarState> json_object_state_;
   std::shared_ptr<ConstraintStateMachine> constraint_machine_;
   std::unique_ptr<XGrammarState> xgrammar_state_;
+
+  // SPLIT_REASONING_BODY channel splitter; body-only passthrough unless the
+  // sequence params enable the split contract. Copied with the sequence so a
+  // beam/best_of fork keeps splitting its own stream from the fork point.
+  ReasoningSplitter reasoning_splitter_;
 
   // NOTE: MUST FIXME Later
   // record all tokens num in last turn when the request is

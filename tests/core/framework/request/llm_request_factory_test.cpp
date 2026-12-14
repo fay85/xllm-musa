@@ -962,6 +962,9 @@ TEST_F(LLMRequestFactoryTest, AutoFactoryMixesBuiltinXGrammarAndPlainRequests) {
               GrammarSpec::Type::JSON_SCHEMA);
     EXPECT_EQ(request->state().xgrammar_spec.source,
               schema.response_format_schema);
+    // No reasoning phase: the request keeps the plain JSON grammar and the
+    // legacy single-text contract even though XGrammar is installed.
+    EXPECT_FALSE(request->state().split_reasoning_body);
   }
   rate_limiter_.is_limited();
   CallbackCapture capture;
@@ -991,6 +994,10 @@ TEST_F(LLMRequestFactoryTest, XGrammarThinkingTransportsEffectiveEbnf) {
             std::string::npos);
   EXPECT_NE(request->state().xgrammar_spec.source,
             schema.response_format_schema);
+  // Engine-owned split contract: a compiled json_schema constraint plus an
+  // explicit reasoning phase splits reasoning text from the constrained body.
+  EXPECT_TRUE(request->state().split_reasoning_body);
+  EXPECT_TRUE(request->state().json_reasoning_enabled);
 }
 
 TEST_F(LLMRequestFactoryTest, XGrammarCompilesWhenGenerationModeIsUnknown) {

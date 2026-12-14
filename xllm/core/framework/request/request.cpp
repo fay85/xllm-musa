@@ -294,6 +294,9 @@ void Request::create_sequences_group() {
   sequence_params.constraint_machine = state_.constraint_machine;
   sequence_params.xgrammar_constraint = state_.xgrammar_constraint;
   sequence_params.json_reasoning_enabled = state_.json_reasoning_enabled;
+  sequence_params.split_reasoning_body = state_.split_reasoning_body;
+  sequence_params.split_reasoning_end_marker =
+      state_.split_reasoning_end_marker;
   sequence_params.request_failure_state = failure_state_;
   sequence_params.speculative_metrics = state_.speculative_metrics;
   sequence_params.speculative_token_stats = speculative_token_stats_;
@@ -1415,6 +1418,14 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   output.publish_usage = state_.publish_usage;
   output.finished = finished();
   output.cancelled = cancelled();
+  // Split mode keeps the parsers bypassed (the body is opaque) and marks the
+  // outputs with the split contract; the legacy value below is unchanged
+  // when split is off.
+  const bool split_active = state_.split_reasoning_body;
+  output.disable_response_parsers = state_.should_disable_response_parsers();
+  output.response_contract = split_active
+                                 ? ResponseContract::SPLIT_REASONING_BODY
+                                 : ResponseContract::LEGACY;
   const std::optional<Status> request_error = error_status();
   if (request_error.has_value()) {
     output.status = request_error.value();

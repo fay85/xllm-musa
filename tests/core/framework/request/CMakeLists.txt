@@ -60,6 +60,41 @@ cc_test(
 
 cc_test(
   NAME
+    request_state_predicate_test
+  CPU_ONLY
+  SRCS
+    request_state_predicate_test.cpp
+  DEPS
+    :request
+    proto::xllm_proto
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    reasoning_splitter_test
+  CPU_ONLY
+  SRCS
+    reasoning_splitter_test.cpp
+  DEPS
+    :request
+    $<$<BOOL:${USE_MLU}>:torch_mlu>
+    $<$<BOOL:${USE_NPU}>:torch_npu>
+    GTest::gtest_main
+)
+target_link_libraries(reasoning_splitter_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+target_link_options(reasoning_splitter_test
+                    PRIVATE
+                    $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
+
+cc_test(
+  NAME
     vlm_request_factory_test
   CPU_ONLY
   SRCS

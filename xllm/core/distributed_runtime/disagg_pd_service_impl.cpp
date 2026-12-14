@@ -25,6 +25,7 @@ limitations under the License.
 #include "common/types.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/multimodal/mm_batch_data.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "core/util/verbose_trace_logger.h"
 #include "distributed_runtime/llm_engine.h"
 #include "framework/request/request_output.h"
+#include "parser/detector_registry.h"
 #include "scheduler/disagg_pd_scheduler.h"
 #include "util/scope_guard.h"
 #include "util/utils.h"
@@ -310,6 +312,35 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
     note_constraint_rejection();
     return nullptr;
 #endif
+  }
+
+  // Split reasoning/body contract reconstruction: the engine owns the decision
+  // on both sides, so decode re-derives it from the rebuilt XGrammar
+  // constraint and the request-level thinking phase prefill forwarded. The
+  // builtin json_object grammar never splits, and the contract is published
+  // only when this instance can honor it locally.
+  const std::string* marker = DetectorRegistry::get_instance().think_end_token(
+      ModelConfig::get_instance().reasoning_parser());
+  if (split_reasoning_body_available(req_state.xgrammar_constraint != nullptr,
+                                     req.json_reasoning_enabled(),
+                                     marker)) {
+    req_state.split_reasoning_body = true;
+    // Same marker source the prefill factory composed the thinking grammar
+    // with; publication waits until it is present on this instance too.
+    req_state.split_reasoning_end_marker = *marker;
+  } else if (req_state.xgrammar_constraint != nullptr &&
+             req.json_reasoning_enabled()) {
+    // Prefill admitted the thinking phase only with a marker, so a null marker
+    // here means the two instances disagree on --reasoning_parser. Publishing
+    // SPLIT would promise a reasoning channel this instance cannot produce: an
+    // empty marker makes the splitter body-only, so the end marker would leak
+    // into the body while reasoning_content stayed empty. Fail closed to the
+    // legacy single-text contract instead and make the drift observable.
+    LOG(WARNING) << "Decode cannot honor the split reasoning/body contract: no "
+                    "thinking-end marker for reasoning_parser="
+                 << ModelConfig::get_instance().reasoning_parser()
+                 << ", request_id=" << req.req_id()
+                 << "; falling back to the legacy single-text contract";
   }
 
   req_state.pd_reservation_id = req.reservation_id();

@@ -91,7 +91,10 @@ class SequenceStopOutputTest : public ::testing::Test {
                   int32_t eos_token = -1,
                   bool skip_special_tokens = false,
                   bool logprobs = false,
-                  bool enable_schedule_overlap = false) {
+                  bool enable_schedule_overlap = false,
+                  bool split_reasoning_body = false,
+                  const std::string& split_reasoning_end_marker = "",
+                  size_t seq_capacity = 16) {
     stopping_checker_ = StoppingChecker(max_generated_tokens,
                                         /*max_context_len=*/0,
                                         eos_token,
@@ -100,7 +103,7 @@ class SequenceStopOutputTest : public ::testing::Test {
                                         stop_sequences);
 
     SequenceParams params;
-    params.seq_capacity = 16;
+    params.seq_capacity = seq_capacity;
     params.echo = false;
     params.skip_special_tokens = skip_special_tokens;
     params.include_stop_str_in_output = include_stop_str_in_output;
@@ -109,6 +112,8 @@ class SequenceStopOutputTest : public ::testing::Test {
     params.enable_schedule_overlap = enable_schedule_overlap;
     params.bos_token_id = 0;
     params.request_id = "stop_output_test";
+    params.split_reasoning_body = split_reasoning_body;
+    params.split_reasoning_end_marker = split_reasoning_end_marker;
     sampling_param_.logprobs = logprobs;
     params.sampling_param = &sampling_param_;
     params.stopping_checker = &stopping_checker_;
@@ -213,6 +218,75 @@ TEST_F(SequenceStopOutputTest, DecodeReleasesTextWithheldByPrefillStopWindow) {
   ASSERT_TRUE(terminal.has_value());
   EXPECT_EQ(terminal->text, "BC");
   EXPECT_EQ(terminal->token_ids, (std::vector<int32_t>{'C'}));
+}
+
+TEST_F(SequenceStopOutputTest, StreamingSplitRoutesReasoningAndBodyChannels) {
+  initialize(/*max_generated_tokens=*/32,
+             /*stop_tokens=*/{},
+             /*stop_sequences=*/{},
+             /*prompt_tokens=*/{'P'},
+             /*include_stop_str_in_output=*/false,
+             /*eos_token=*/-1,
+             /*skip_special_tokens=*/false,
+             /*logprobs=*/false,
+             /*enable_schedule_overlap=*/false,
+             /*split_reasoning_body=*/true,
+             /*split_reasoning_end_marker=*/"</think>",
+             /*seq_capacity=*/32);
+  for (const char byte : std::string("abc</think>\n\nbody")) {
+    append_token(static_cast<int32_t>(static_cast<uint8_t>(byte)));
+  }
+
+  auto output = sequence_->generate_streaming_output(tokenizer_);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->reasoning_text, "abc");
+  EXPECT_EQ(output->text, "body");
+}
+
+TEST_F(SequenceStopOutputTest, StreamingSplitThinkingOffKeepsReasoningEmpty) {
+  initialize(/*max_generated_tokens=*/32,
+             /*stop_tokens=*/{},
+             /*stop_sequences=*/{},
+             /*prompt_tokens=*/{'P'},
+             /*include_stop_str_in_output=*/false,
+             /*eos_token=*/-1,
+             /*skip_special_tokens=*/false,
+             /*logprobs=*/false,
+             /*enable_schedule_overlap=*/false,
+             /*split_reasoning_body=*/true,
+             /*split_reasoning_end_marker=*/"",
+             /*seq_capacity=*/32);
+  for (const char byte : std::string("abc</think>\n\nbody")) {
+    append_token(static_cast<int32_t>(static_cast<uint8_t>(byte)));
+  }
+
+  auto output = sequence_->generate_streaming_output(tokenizer_);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->reasoning_text, "");
+  EXPECT_EQ(output->text, "abc</think>\n\nbody");
+}
+
+TEST_F(SequenceStopOutputTest, LegacyStreamingKeepsReasoningTextEmpty) {
+  initialize(/*max_generated_tokens=*/32,
+             /*stop_tokens=*/{},
+             /*stop_sequences=*/{},
+             /*prompt_tokens=*/{'P'},
+             /*include_stop_str_in_output=*/false,
+             /*eos_token=*/-1,
+             /*skip_special_tokens=*/false,
+             /*logprobs=*/false,
+             /*enable_schedule_overlap=*/false,
+             /*split_reasoning_body=*/false,
+             /*split_reasoning_end_marker=*/"",
+             /*seq_capacity=*/32);
+  for (const char byte : std::string("abc</think>\n\nbody")) {
+    append_token(static_cast<int32_t>(static_cast<uint8_t>(byte)));
+  }
+
+  auto output = sequence_->generate_streaming_output(tokenizer_);
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->reasoning_text, "");
+  EXPECT_EQ(output->text, "abc</think>\n\nbody");
 }
 
 TEST_F(SequenceStopOutputTest, EmbeddingsDoNotRecordDetokenizationLatency) {

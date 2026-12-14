@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "framework/tokenizer/tokenizer.h"
+#include "parser/detector_registry.h"
 #include "util/hash_util.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
@@ -562,6 +563,19 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
       req_state,
       std::move(xgrammar_constraint),
       std::move(response_format_spec));
+  // Keep the VLM path on the same split contract as the text factory: only a
+  // compiled XGrammar constraint with a rendered reasoning phase arms split.
+  const bool xgrammar_constrained = req_state.xgrammar_constraint != nullptr;
+  if (xgrammar_constrained && reasoning_for_compile) {
+    req_state.split_reasoning_body = true;
+    req_state.json_reasoning_enabled = true;
+    const std::string* marker =
+        DetectorRegistry::get_instance().think_end_token(
+            ModelConfig::get_instance().reasoning_parser());
+    if (marker != nullptr) {
+      req_state.split_reasoning_end_marker = *marker;
+    }
+  }
   req_state.embedding_receive = std::move(embedding_receive);
 
   rate_limit_guard.dismiss();

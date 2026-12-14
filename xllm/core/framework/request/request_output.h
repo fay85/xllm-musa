@@ -48,13 +48,27 @@ struct LogProb : public LogProbData {
   std::optional<std::vector<LogProbData>> top_logprobs;
 };
 
+// Engine-internal output contract of the text channels. LEGACY keeps the
+// single text channel; SPLIT_REASONING_BODY exposes reasoning separately in
+// SequenceOutput::reasoning_text, with SequenceOutput::text holding the
+// answer/body only. Must stay in sync with proto ResponseContract.
+enum class ResponseContract : int8_t {
+  LEGACY = 0,
+  SPLIT_REASONING_BODY = 1,
+};
+
 struct SequenceOutput {
   // the index of the sequence in the request.
   size_t index;
 
   // the generated/delta text.
   // delta text is the text generated since the last response for streaming.
+  // Under SPLIT_REASONING_BODY this is the answer/body delta only; the
+  // Engine-owned reasoning end marker and its separator are never included.
   std::string text;
+
+  // reasoning delta/full text under SPLIT_REASONING_BODY; empty under LEGACY.
+  std::string reasoning_text;
 
   torch::Tensor embedding;
 
@@ -164,6 +178,17 @@ struct RequestOutput {
   std::optional<proto::RequestObservationContext> observation_context;
   // Terminal snapshot of the owning request's retained scheduler diagnostics.
   std::optional<proto::EngineRequestTrace> engine_trace;
+
+  // True when the response parsers must not touch the body. XGrammar owns the
+  // body whenever it is installed, and the split contract owns it by
+  // construction; the builtin json_object grammar owns it too unless the
+  // request asked for a reasoning phase.
+  bool disable_response_parsers = false;
+
+  // Output contract of the outputs' text channels. LEGACY (default) keeps
+  // today's single-text semantics; SPLIT_REASONING_BODY marks
+  // SequenceOutput::reasoning_text as the authoritative reasoning channel.
+  ResponseContract response_contract = ResponseContract::LEGACY;
 
   // Callback-scoped receipts are non-atomic: HTTP writes and accounting reads
   // must run synchronously on the same thread; the payload stays read-only.

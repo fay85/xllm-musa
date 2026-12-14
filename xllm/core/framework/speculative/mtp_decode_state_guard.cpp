@@ -47,12 +47,14 @@ std::vector<uint8_t> expected_missing_rows(
     // alone could hide a different request's real inconsistency.
     return rows;
   }
-  rows.assign(states.size(), static_cast<uint8_t>(0));
   for (size_t i = 0; i < states.size(); ++i) {
     if (states[i].valid) {
       continue;
     }
     if (is_expected_missing_row(embedding_ids[i], request_ids[i], cleared)) {
+      if (rows.empty()) {
+        rows.assign(states.size(), static_cast<uint8_t>(0));
+      }
       rows[i] = 1;
     }
   }

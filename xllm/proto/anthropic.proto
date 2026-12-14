@@ -132,8 +132,17 @@ message AnthropicToolChoice {
   optional string name = 2;
 }
 
+// Structured-output format requested through output_config.format. Only
+// "json_schema" is accepted; schema is forwarded to the Engine as
+// ChatRequest.response_format so the constrained body is emitted verbatim.
+message AnthropicOutputFormat {
+  string type = 1;
+  google.protobuf.Struct schema = 2;
+}
+
 message AnthropicOutputConfig {
   optional string effort = 1;
+  optional AnthropicOutputFormat format = 2;
 }
 
 message AnthropicThinkingConfig {
