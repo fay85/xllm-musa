@@ -153,6 +153,20 @@ class PagedFA3Kernel:
                     window,
                     kv_dtype=key_cache.dtype,
                 )
+            # Persistent graph_scheduler is built for causal full-context only.
+            # Non-causal / windowed layers (e.g. DFlash2) must not reuse it.
+            use_graph_scheduler = (
+                metadata.is_graph
+                and layer.causal
+                and window == (-1, -1)
+                and metadata.graph_scheduler is not None
+            )
+            if metadata.is_graph:
+                scheduler = metadata.graph_scheduler if use_graph_scheduler else None
+                num_splits = 0 if use_graph_scheduler else 1
+            else:
+                scheduler = metadata.schedulers[geometry]
+                num_splits = 0
             output = kernels.paged_prefill_attention(
                 q,
                 key_cache,
@@ -163,9 +177,9 @@ class PagedFA3Kernel:
                 metadata.max_query_len,
                 layer.scale,
                 layer.causal,
-                metadata.graph_scheduler if metadata.is_graph else metadata.schedulers[geometry],
+                scheduler,
                 window,
-                num_splits=0 if (not metadata.is_graph or metadata.graph_scheduler is not None) else 1,
+                num_splits=num_splits,
             )
         return output.reshape(-1, layer.num_heads * layer.head_dim)
 
