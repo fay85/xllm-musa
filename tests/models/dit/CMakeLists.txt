@@ -43,5 +43,5 @@ endif()
 cc_test(
   NAME qwen_image_21_npu_test
   SRCS qwen_image_21_npu_test.cpp
-  DEPS torch common_layers state_dict config parallel_state glog::glog GTest::gtest_main
+  DEPS torch common_layers state_dict config parallel_state xllm_ops glog::glog GTest::gtest_main
 )

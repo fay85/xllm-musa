@@ -29,6 +29,22 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+class ScopedLaserAttention final {
+ public:
+  explicit ScopedLaserAttention(bool enabled)
+      : previous_(DiTConfig::get_instance().dit_laser_attention_enabled()) {
+    DiTConfig::get_instance().dit_laser_attention_enabled(enabled);
+  }
+  ~ScopedLaserAttention() {
+    DiTConfig::get_instance().dit_laser_attention_enabled(previous_);
+  }
+  ScopedLaserAttention(const ScopedLaserAttention&) = delete;
+  ScopedLaserAttention& operator=(const ScopedLaserAttention&) = delete;
+
+ private:
+  bool previous_;
+};
+
 void expect_noise_close(const torch::Tensor& actual,
                         const torch::Tensor& expected) {
   auto a = actual.to(torch::kCPU, torch::kFloat64).flatten();
@@ -175,6 +191,7 @@ TEST(QwenImage21CacheNpu, RectangularAttentionPreservesPaddingAndTargetRows) {
 }
 
 TEST(QwenImage21CacheNpu, Bf16TransformerCacheMatchesChangingTimesteps) {
+  ScopedLaserAttention disabled_laser(/*enabled=*/false);
   torch::NoGradGuard guard;
   torch::manual_seed(21);
   const auto device = torch::Device(torch::kPrivateUse1, 0);
@@ -209,10 +226,43 @@ TEST(QwenImage21CacheNpu, Bf16TransformerCacheMatchesChangingTimesteps) {
       hidden.slice(1, 8).copy_(target);
       auto t = torch::tensor({timestep}).to(options);
       auto expected = model->forward(hidden, prompt, t, layout);
+      ScopedLaserAttention enabled_laser(/*enabled=*/true);
       auto actual = model->forward(target, prompt, t, layout, &cache);
       expect_noise_close(actual, expected);
       EXPECT_TRUE(torch::equal(saved_key, cache.layer(0).key.cpu()));
     }
+  }
+}
+
+TEST(QwenImage21CacheNpu, LaserDecodePreservesRectangularAttentionAndMasks) {
+  torch::NoGradGuard guard;
+  torch::manual_seed(21);
+  ScopedLaserAttention disabled_laser(/*enabled=*/false);
+  const auto device = torch::Device(torch::kPrivateUse1, 0);
+  constexpr int64_t kPrefix = 143;
+  constexpr int64_t kTarget = 256;
+  constexpr int64_t kTotal = kPrefix + kTarget;
+  auto q = torch::randn({1, 2, kTotal, 128}).to(device, torch::kBFloat16);
+  auto k = torch::randn_like(q);
+  auto v = torch::randn_like(q);
+  for (bool padding : {false, true}) {
+    auto allowed = torch::ones({1, 1, kTotal, kTotal}, torch::kBool).tril();
+    allowed.slice(2, kPrefix).fill_(true);
+    if (padding) {
+      allowed.select(3, 2).fill_(false);
+    }
+    allowed = allowed.to(device);
+    auto expected = qwen_image_21::transformer_attention(q, k, v, allowed);
+    auto decode_mask =
+        padding ? allowed.slice(2, kPrefix).clone() : torch::Tensor();
+    ScopedLaserAttention enabled_laser(/*enabled=*/true);
+    auto prefill = qwen_image_21::transformer_attention(q, k, v, allowed);
+    EXPECT_TRUE(torch::equal(prefill, expected));
+    auto actual = qwen_image_21::transformer_attention(
+        q.slice(2, kPrefix), k, v, decode_mask, kPrefix);
+    EXPECT_EQ(actual.sizes(), q.slice(2, kPrefix).sizes());
+    EXPECT_EQ(actual.scalar_type(), torch::kBFloat16);
+    expect_noise_close(actual, expected.slice(2, kPrefix));
   }
 }
 

@@ -64,7 +64,8 @@ DEFINE_bool(dit_debug_print,
 DEFINE_bool(dit_laser_attention_enabled,
             false,
             "whether to use the laser attention kernel (MindIE-SD, tuned for "
-            "Wan2.2) for WAN and MiniMax-H3 attention.");
+            "Wan2.2) for eligible WAN, MiniMax-H3 and Qwen Image attention, "
+            "including unmasked Qwen Image 2.1 prefix-cache decode.");
 
 DEFINE_string(dit_h3_task_type,
               "fl2va",
@@ -114,6 +115,11 @@ DEFINE_bool(dit_enable_text_encoder,
             "in-process Qwen3-VL or Qwen2.5-VL encoder for the model "
             "(set --text_encoder_tp_size explicitly). "
             "Off: require external prompt_embed.");
+
+DEFINE_bool(dit_enable_linear_nz,
+            false,
+            "Qwen-Image-2.1: pack NPU BF16 transformer linear weights into "
+            "FRACTAL_NZ after loading. Off: keep the original ND layout.");
 
 DEFINE_int64(
     dit_vae_image_size,
@@ -183,6 +189,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_tail_chunk_frames);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_vae_max_window_clips);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_linear_nz);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_sparsity);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_pool_size);
@@ -216,6 +223,7 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_tail_chunk_frames);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_vae_max_window_clips);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_text_encoder);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_linear_nz);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_sparsity);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sparse_attention_pool_size);
@@ -273,6 +281,8 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_h3_vae_max_window_clips);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_enable_text_encoder);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_enable_linear_nz);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_sparse_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

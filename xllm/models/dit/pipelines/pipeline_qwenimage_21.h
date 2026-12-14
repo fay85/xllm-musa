@@ -489,6 +489,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     CHECK_EQ(parallel.vae_size(), 1) << "QwenImage21 MLU requires vae_size=1";
 #endif
     sp_size_ = parallel.sp_size();
+#if defined(USE_NPU)
+    use_cmo_ = sp_size_ > 1 &&
+               DiTConfig::get_instance().dit_sp_communication_overlap();
+#endif
     qwen_image_21::validate_ulysses_head_partition(
         context.get_model_args("transformer").n_heads(), sp_size_);
     CHECK_EQ(parallel.dp_size(), 1);
@@ -548,8 +552,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
           transformer_config.causal_block);
     transformer_ = register_module(
         "transformer",
-        QwenImage21Transformer2DModel(
-            std::move(transformer_config), parallel.dit_tp_group_, options_));
+        QwenImage21Transformer2DModel(std::move(transformer_config),
+                                      parallel.dit_tp_group_,
+                                      options_,
+                                      use_cmo_));
     // Every VAE group processes the inputs independently, with width shards
     // selected by group-local rank. Weights use the configured VAE dtype.
     vae_ = register_module(
@@ -821,11 +827,11 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     if (sp_size_ > 1) {
       if (plan.positive()) {
         positive_sp = std::make_unique<qwen_image_21::UlyssesContext>(
-            positive_layout, sp_group_);
+            positive_layout, sp_group_, use_cmo_);
       }
       if (plan.negative()) {
         negative_sp = std::make_unique<qwen_image_21::UlyssesContext>(
-            negative_layout, sp_group_);
+            negative_layout, sp_group_, use_cmo_);
       }
     }
 #endif
@@ -1180,6 +1186,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       util::get_bool_env("XLLM_QWEN21_STAGE_TIMING", false);
   int32_t sp_size_ = 1;
   int32_t sp_rank_ = 0;
+  bool use_cmo_ = false;
   bool is_driver_ = true;
   ProcessGroup* sp_group_ = nullptr;  // Non-owning.
   int32_t cfg_size_ = 1;

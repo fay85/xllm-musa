@@ -18,8 +18,10 @@ limitations under the License.
 #include <torch/torch.h>
 #if defined(USE_NPU)
 #include <torch_npu/csrc/aten/CustomFunctions.h>
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
 
 #include "core/kernels/npu/npu_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #endif
 
 #if defined(USE_NPU) || defined(USE_MLU)
@@ -34,6 +36,7 @@ limitations under the License.
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -42,6 +45,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/config/dit_config.h"
 #include "core/framework/dit_cache/dit_cache_config.h"
 #include "core/framework/dit_model_loader.h"
 #include "core/framework/parallel_state/process_group.h"
@@ -418,7 +422,10 @@ inline void validate_ulysses_head_partition(int64_t num_heads,
 // target tail is padded/sharded. Coordinate tensors are never locally rebased.
 class SpSequenceLayout final {
  public:
-  SpSequenceLayout(const SequenceLayout& full, int32_t rank, int32_t size)
+  SpSequenceLayout(const SequenceLayout& full,
+                   int32_t rank,
+                   int32_t size,
+                   bool use_cmo = false)
       : rank_(rank),
         size_(size),
         target_tokens_(full.target_tokens),
@@ -430,46 +437,13 @@ class SpSequenceLayout final {
     CHECK_GT(target_tokens_, 0);
     shard_tokens_ = (target_tokens_ + size - 1) / size;
     padding_ = shard_tokens_ * size - target_tokens_;
-    local_decode_.target_tokens = shard_tokens_;
-    local_decode_.prompt_tokens = full.prompt_tokens;
-    local_decode_.target_mask =
-        torch::ones({shard_tokens_}, full.target_mask.options());
-    local_decode_.rope_cos =
-        shard(full.rope_cos.slice(0, prefix_tokens_), 0, 1.0);
-    local_decode_.rope_sin =
-        shard(full.rope_sin.slice(0, prefix_tokens_), 0, 0.0);
-    local_decode_.has_padding = full.has_padding || padding_ != 0;
-    local_decode_.attention_query_offset = prefix_tokens_;
-    prepare_interleaved_rope_cache(local_decode_);
-    local_prefill_ = local_decode_;
-    local_prefill_.prefix_tokens = prefix_tokens_;
-    local_prefill_.attention_query_offset = 0;
-    local_prefill_.target_mask =
-        torch::cat({full.target_mask.slice(0, 0, prefix_tokens_),
-                    local_decode_.target_mask});
-    local_prefill_.rope_cos = torch::cat(
-        {full.rope_cos.slice(0, 0, prefix_tokens_), local_decode_.rope_cos});
-    local_prefill_.rope_sin = torch::cat(
-        {full.rope_sin.slice(0, 0, prefix_tokens_), local_decode_.rope_sin});
-    prepare_interleaved_rope_cache(local_prefill_);
-    const int64_t total = prefix_tokens_ + target_tokens_;
-    if (padding_ == 0) {
-      prefill_mask_ = full.allowed_attention;
+
+    prepare_local_layouts(full);
+    prepare_attention_masks(full);
+    if (use_cmo) {
+      prepare_cmo_rope(full);
     } else {
-      prefill_mask_ = torch::zeros({1, 1, total + padding_, total + padding_},
-                                   full.allowed_attention.options());
-      prefill_mask_.slice(2, 0, total)
-          .slice(3, 0, total)
-          .copy_(full.allowed_attention);
-      // Dummy target queries attend valid real keys; dummy keys are ALWAYS
-      // masked. Avoid all-masked softmax rows and discard padded outputs later.
-      prefill_mask_.slice(2, total)
-          .slice(3, 0, total)
-          .copy_(full.allowed_attention.slice(
-              2, prefix_tokens_, prefix_tokens_ + 1));
-    }
-    if (full.has_padding || padding_ != 0) {
-      decode_mask_ = prefill_mask_.slice(2, prefix_tokens_).contiguous();
+      prepare_local_rope(full);
     }
   }
 
@@ -498,10 +472,20 @@ class SpSequenceLayout final {
         << "SP branch/layout changed";
   }
   const SequenceLayout& local(bool decode) const {
+    // Both paths use local metadata for modulation and output slicing.
+    // Only the non-CMO path populates the rotary fields in these layouts.
     return decode ? local_decode_ : local_prefill_;
   }
   const torch::Tensor& attention_mask(bool decode) const {
     return decode ? decode_mask_ : prefill_mask_;
+  }
+  const SequenceLayout& prefix_rope_layout() const {
+    CHECK(prefix_rope_layout_.rope_cos.defined());
+    return prefix_rope_layout_;
+  }
+  const SequenceLayout& target_rope_layout() const {
+    CHECK(target_rope_layout_.rope_cos.defined());
+    return target_rope_layout_;
   }
   int32_t rank() const { return rank_; }
   int32_t size() const { return size_; }
@@ -511,6 +495,87 @@ class SpSequenceLayout final {
   int64_t padding() const { return padding_; }
 
  private:
+  void prepare_local_layouts(const SequenceLayout& full) {
+    local_decode_.target_tokens = shard_tokens_;
+    local_decode_.prompt_tokens = full.prompt_tokens;
+    local_decode_.target_mask =
+        torch::ones({shard_tokens_}, full.target_mask.options());
+    local_decode_.has_padding = full.has_padding || padding_ != 0;
+    local_decode_.attention_query_offset = prefix_tokens_;
+    local_prefill_ = local_decode_;
+    local_prefill_.prefix_tokens = prefix_tokens_;
+    local_prefill_.attention_query_offset = 0;
+    local_prefill_.target_mask =
+        torch::cat({full.target_mask.slice(0, 0, prefix_tokens_),
+                    local_decode_.target_mask});
+  }
+
+  void prepare_attention_masks(const SequenceLayout& full) {
+    const int64_t total = prefix_tokens_ + target_tokens_;
+    if (padding_ == 0) {
+      prefill_mask_ = full.allowed_attention;
+    } else {
+      prefill_mask_ = torch::zeros({1, 1, total + padding_, total + padding_},
+                                   full.allowed_attention.options());
+      prefill_mask_.slice(2, 0, total)
+          .slice(3, 0, total)
+          .copy_(full.allowed_attention);
+      // Dummy target queries attend valid real keys; dummy keys are ALWAYS
+      // masked. Avoid all-masked softmax rows and discard padded outputs later.
+      prefill_mask_.slice(2, total)
+          .slice(3, 0, total)
+          .copy_(full.allowed_attention.slice(
+              2, prefix_tokens_, prefix_tokens_ + 1));
+    }
+    if (full.has_padding || padding_ != 0) {
+      decode_mask_ = prefill_mask_.slice(2, prefix_tokens_).contiguous();
+    }
+  }
+
+  // Standard attention applies RoPE before exchanging local target tokens.
+  void prepare_local_rope(const SequenceLayout& full) {
+    local_decode_.rope_cos =
+        shard(full.rope_cos.slice(0, prefix_tokens_), 0, 1.0);
+    local_decode_.rope_sin =
+        shard(full.rope_sin.slice(0, prefix_tokens_), 0, 0.0);
+    prepare_interleaved_rope_cache(local_decode_);
+    local_prefill_.rope_cos = torch::cat(
+        {full.rope_cos.slice(0, 0, prefix_tokens_), local_decode_.rope_cos});
+    local_prefill_.rope_sin = torch::cat(
+        {full.rope_sin.slice(0, 0, prefix_tokens_), local_decode_.rope_sin});
+    prepare_interleaved_rope_cache(local_prefill_);
+  }
+
+  // CMO applies RoPE to replicated prefix heads locally and global target
+  // tokens after all-to-all. Preserve the original rotary coordinates.
+  void prepare_cmo_rope(const SequenceLayout& full) {
+    auto slice_rope = [&full](int64_t begin, int64_t end) {
+      SequenceLayout result;
+      result.rope_cos = full.rope_cos.slice(0, begin, end);
+      result.rope_sin = full.rope_sin.slice(0, begin, end);
+      result.rope_cos_interleaved =
+          full.rope_cos_interleaved.slice(1, begin, end);
+      result.rope_sin_interleaved =
+          full.rope_sin_interleaved.slice(1, begin, end);
+      return result;
+    };
+    prefix_rope_layout_ = slice_rope(0, prefix_tokens_);
+    target_rope_layout_ =
+        slice_rope(prefix_tokens_, prefix_tokens_ + target_tokens_);
+    if (padding_ != 0) {
+      const std::vector<int64_t> padding_shape{padding_, full.rope_cos.size(1)};
+      target_rope_layout_.rope_cos =
+          torch::cat({target_rope_layout_.rope_cos,
+                      torch::ones(padding_shape, full.rope_cos.options())},
+                     0);
+      target_rope_layout_.rope_sin =
+          torch::cat({target_rope_layout_.rope_sin,
+                      torch::zeros(padding_shape, full.rope_sin.options())},
+                     0);
+      prepare_interleaved_rope_cache(target_rope_layout_);
+    }
+  }
+
   int32_t rank_;
   int32_t size_;
   int64_t target_tokens_;
@@ -520,6 +585,8 @@ class SpSequenceLayout final {
   torch::Tensor source_identity_;
   SequenceLayout local_prefill_;
   SequenceLayout local_decode_;
+  SequenceLayout prefix_rope_layout_;
+  SequenceLayout target_rope_layout_;
   torch::Tensor prefill_mask_;
   torch::Tensor decode_mask_;
 };
@@ -527,30 +594,119 @@ class SpSequenceLayout final {
 class UlyssesContext final {
  public:
 #if defined(USE_NPU) || defined(USE_MLU)
-  UlyssesContext(const SequenceLayout& full, ProcessGroup* group)
-      : layout_(full, group->rank(), group->world_size()), group_(group) {}
+  UlyssesContext(const SequenceLayout& full,
+                 ProcessGroup* group,
+                 bool use_cmo = false)
+      : layout_(full, group->rank(), group->world_size(), use_cmo),
+        group_(group) {}
 #else
   UlyssesContext(const SequenceLayout& full, int32_t rank, int32_t size)
       : layout_(full, rank, size) {}
 #endif
   const SpSequenceLayout& layout() const { return layout_; }
 
-  // BNSD local-sequence/full-head -> BNSD global-sequence/local-head.
-  torch::Tensor to_head_shard(const torch::Tensor& input) const {
-#if defined(USE_NPU) || defined(USE_MLU)
-    return parallel_state::all_to_all_4D(input.transpose(1, 2).contiguous(),
-                                         /*scatter_idx=*/2,
-                                         /*gather_idx=*/1,
-                                         /*async_ops=*/false,
-                                         group_)()
-        .transpose(1, 2);
+  // Exchange target Q/K/V together, keeping whole heads on each destination.
+  // Each result is contiguous BNSD with global sequence and local heads.
+  std::array<torch::Tensor, 3> qkv_to_head_shard(const torch::Tensor& q,
+                                                 const torch::Tensor& k,
+                                                 const torch::Tensor& v) const {
+#if defined(USE_NPU)
+    CHECK_EQ(q.dim(), 4);
+    CHECK(q.sizes() == k.sizes() && q.sizes() == v.sizes());
+    CHECK(q.device() == k.device() && q.device() == v.device());
+    CHECK(q.scalar_type() == k.scalar_type() &&
+          q.scalar_type() == v.scalar_type());
+    const int64_t group_size = layout_.size();
+    validate_ulysses_head_partition(q.size(1), group_size);
+    const int64_t local_heads = q.size(1) / group_size;
+    const std::vector<int64_t> split_shape{
+        q.size(0), group_size, local_heads, q.size(2), q.size(3)};
+    auto split_heads = [&](const torch::Tensor& tensor) {
+      return tensor.reshape(split_shape).permute({1, 0, 2, 3, 4});
+    };
+    // Pack directly as [destination, QKV, B, local_heads, local_tokens, D].
+    // The head split and permutation are views, including for strided V.
+    auto send = torch::stack({split_heads(q), split_heads(k), split_heads(v)},
+                             /*dim=*/1);
+    auto received = torch::empty_like(send);
+    group_->all_to_all_single(received,
+                              send,
+                              /*output_split_sizes=*/{},
+                              /*input_split_sizes=*/{},
+                              /*async_op=*/false);
+    // Source ranks own consecutive target shards. Merge them in rank order
+    // while unpacking Q/K/V directly into the attention's BNSD layout.
+    auto unpacked = received.permute({1, 2, 3, 0, 4, 5})
+                        .contiguous()
+                        .flatten(/*start_dim=*/3, /*end_dim=*/4);
+    return {unpacked[0], unpacked[1], unpacked[2]};
+#elif defined(USE_MLU)
+    auto to_head_shard = [&](const torch::Tensor& input) {
+      return parallel_state::all_to_all_4D(input.transpose(1, 2).contiguous(),
+                                           /*scatter_idx=*/2,
+                                           /*gather_idx=*/1,
+                                           /*async_ops=*/false,
+                                           group_)()
+          .transpose(1, 2);
+    };
+    return {to_head_shard(q), to_head_shard(k), to_head_shard(v)};
 #else
     LOG(FATAL) << "Ulysses communication requires an NPU or MLU build";
     return {};
 #endif
   }
+  // BSHD local-sequence/full-head -> BSHD global-sequence/local-head.
+  // The caller invokes the returned handler only when consuming the result.
+  std::function<torch::Tensor()> to_head_shard_async(
+      const torch::Tensor& input) const {
+#if defined(USE_NPU)
+    CHECK_EQ(input.dim(), 4);
+    CHECK_EQ(input.size(1), layout_.shard_tokens());
+    const int64_t group_size = layout_.size();
+    validate_ulysses_head_partition(input.size(2), group_size);
+    const int64_t local_heads = input.size(2) / group_size;
+    auto send = input
+                    .reshape({input.size(0),
+                              input.size(1),
+                              group_size,
+                              local_heads,
+                              input.size(3)})
+                    .transpose(0, 2)
+                    .contiguous();
+    auto received = torch::empty_like(send);
+    c10::intrusive_ptr<c10d::Work> work;
+    group_->all_to_all_single(received,
+                              send,
+                              /*output_split_sizes=*/{},
+                              /*input_split_sizes=*/{},
+                              /*async_op=*/true,
+                              &work);
+    const std::array<int64_t, 4> received_shape{
+        input.size(1) * group_size, input.size(0), local_heads, input.size(3)};
+    // Keep both buffers alive until the consumer has waited on HCCL.
+    return [buffers = std::array<torch::Tensor, 2>{std::move(send),
+                                                   std::move(received)},
+            work = std::move(work),
+            received_shape]() mutable {
+      work->wait();
+      return buffers[1].reshape(received_shape).transpose(0, 1).contiguous();
+    };
+#else
+    LOG(FATAL) << "Ulysses communication requires an NPU build";
+    return {};
+#endif
+  }
   torch::Tensor to_sequence_shard(const torch::Tensor& input) const {
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU)
+    // Keep the transpose as a view, including for sliced attention outputs.
+    // all_to_all_4D packs the sequence split into a contiguous send buffer.
+    return parallel_state::all_to_all_4D(input.transpose(1, 2),
+                                         /*scatter_idx=*/1,
+                                         /*gather_idx=*/2,
+                                         /*async_ops=*/false,
+                                         group_)()
+        .transpose(1, 2);
+#elif defined(USE_MLU)
     return parallel_state::all_to_all_4D(input.transpose(1, 2).contiguous(),
                                          /*scatter_idx=*/1,
                                          /*gather_idx=*/2,
@@ -989,13 +1145,19 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
         q.scalar_type() == torch::kFloat16);
   CHECK_EQ(q.size(-1), 128)
       << "The initial NPU path targets the QwenImage21 checkpoint";
+  CHECK_GE(query_offset, 0);
+  // Cached target queries attend every key when neither prompt nor SP padding
+  // is present. Prefill and padded decode retain their explicit masks below.
+  if (DiTConfig::get_instance().dit_laser_attention_enabled() &&
+      !allowed.defined()) {
+    return kernel::npu::laser_attention(q, k, v, scale, q.size(1));
+  }
   // Preserve the full-sequence target's offset within CANN's query tile.
   // Starting a rectangular decode at row zero can select different BF16
   // reduction rounding than prefill when the prefix is not tile-aligned.
   // Dummy query rows have no effect on any real row (attention is row-wise);
   // discard them immediately. This pads Q only, never K/V or model tokens.
   constexpr int64_t kQueryTileRows = 128;
-  CHECK_GE(query_offset, 0);
   const int64_t query_padding = query_offset % kQueryTileRows;
   auto query = q.contiguous();
   auto mask = allowed;
@@ -1133,9 +1295,8 @@ class AttentionImpl final : public torch::nn::Module {
         prefix_v =
             v.slice(2, 0, prefix).slice(1, head_begin, head_begin + head_count);
       }
-      auto target_q = sp->to_head_shard(q.slice(2, prefix));
-      auto target_k = sp->to_head_shard(k.slice(2, prefix));
-      auto target_v = sp->to_head_shard(v.slice(2, prefix));
+      auto [target_q, target_k, target_v] = sp->qkv_to_head_shard(
+          q.slice(2, prefix), k.slice(2, prefix), v.slice(2, prefix));
       auto joint_q = decode ? target_q : torch::cat({prefix_q, target_q}, 2);
       auto joint_k = torch::cat({prefix_k, target_k}, 2);
       auto joint_v = torch::cat({prefix_v, target_v}, 2);
@@ -1195,6 +1356,138 @@ class AttentionImpl final : public torch::nn::Module {
   torch::nn::Sequential output_{nullptr};
 };
 TORCH_MODULE(Attention);
+
+class AttentionCMOImpl final : public torch::nn::Module {
+ public:
+  AttentionCMOImpl(int64_t heads,
+                   int64_t head_dim,
+                   double eps,
+                   const torch::TensorOptions& options)
+      : heads_(heads), head_dim_(head_dim) {
+    const int64_t dim = heads * head_dim;
+    q_proj_ = register_module(
+        "to_q", layer::AddMatmul(dim, dim, /*with_bias=*/false, options));
+    k_proj_ = register_module(
+        "to_k", layer::AddMatmul(dim, dim, /*with_bias=*/false, options));
+    v_proj_ = register_module(
+        "to_v", layer::AddMatmul(dim, dim, /*with_bias=*/false, options));
+    norm_q_ = register_module(
+        "norm_q", RmsNorm(head_dim, eps, /*zero_centered=*/false, options));
+    norm_k_ = register_module(
+        "norm_k", RmsNorm(head_dim, eps, /*zero_centered=*/false, options));
+    output_ = register_module("to_out",
+                              torch::nn::Sequential(layer::AddMatmul(
+                                  dim, dim, /*with_bias=*/false, options)));
+  }
+
+  torch::Tensor forward(const torch::Tensor& input,
+                        const SequenceLayout& layout,
+                        PrefixLayerKV* cache = nullptr,
+                        bool decode = false,
+                        const UlyssesContext* sp = nullptr) {
+    CHECK(sp != nullptr) << "CMO attention requires sequence parallelism";
+    const auto& geometry = sp->layout();
+    const auto& target_layout = geometry.target_rope_layout();
+    validate_ulysses_head_partition(heads_, geometry.size());
+    const int64_t head_count = heads_ / geometry.size();
+    const int64_t head_begin = geometry.rank() * head_count;
+    const int64_t prefix = decode ? 0 : geometry.prefix_tokens();
+    CHECK_EQ(layout.prefix_tokens, prefix);
+    CHECK_EQ(input.size(1), prefix + geometry.shard_tokens());
+    if (decode) {
+      CHECK(cache != nullptr && cache->key.defined() && cache->value.defined());
+    } else if (cache != nullptr) {
+      CHECK(!cache->key.defined() && !cache->value.defined());
+    }
+
+    const std::vector<int64_t> shape{
+        input.size(0), input.size(1), heads_, head_dim_};
+    auto q = q_proj_->forward(input).reshape(shape);
+    auto q_handler = sp->to_head_shard_async(q.slice(1, prefix));
+    auto k = k_proj_->forward(input).reshape(shape);
+    auto k_handler = sp->to_head_shard_async(k.slice(1, prefix));
+    auto v = v_proj_->forward(input).reshape(shape);
+    auto v_handler = sp->to_head_shard_async(v.slice(1, prefix));
+
+    // Prefix tokens are replicated. Preserve the full-head cache so cached
+    // decode never normalizes or rotates prefix K a second time.
+    torch::Tensor prefix_q, prefix_k, prefix_v;
+    if (decode) {
+      prefix_k = cache->key.slice(1, head_begin, head_begin + head_count);
+      prefix_v = cache->value.slice(1, head_begin, head_begin + head_count);
+    } else {
+      const auto& prefix_layout = geometry.prefix_rope_layout();
+      auto normalized_q =
+          norm_q_->forward(q.slice(1, 0, prefix)).to(v.scalar_type());
+      auto normalized_k =
+          norm_k_->forward(k.slice(1, 0, prefix)).to(v.scalar_type());
+      prefix_q = apply_rotary(normalized_q, prefix_layout).transpose(1, 2);
+      prefix_k = apply_rotary(normalized_k, prefix_layout).transpose(1, 2);
+      prefix_v = v.slice(1, 0, prefix).transpose(1, 2);
+      if (cache != nullptr) {
+        cache->key = prefix_k.clone().contiguous();
+        cache->value = prefix_v.clone().contiguous();
+      }
+      prefix_q = prefix_q.slice(1, head_begin, head_begin + head_count);
+      prefix_k = prefix_k.slice(1, head_begin, head_begin + head_count);
+      prefix_v = prefix_v.slice(1, head_begin, head_begin + head_count);
+    }
+
+    // V was submitted before either wait. Its exchange can overlap target
+    // Q/K normalization, rotary embedding and prefix concatenation.
+    auto target_q = q_handler();
+    auto target_k = k_handler();
+    target_q = norm_q_->forward(target_q).to(v.scalar_type());
+    target_k = norm_k_->forward(target_k).to(v.scalar_type());
+    target_q = apply_rotary(target_q, target_layout).transpose(1, 2);
+    target_k = apply_rotary(target_k, target_layout).transpose(1, 2);
+    auto joint_q = decode ? target_q : torch::cat({prefix_q, target_q}, 2);
+    auto joint_k = torch::cat({prefix_k, target_k}, 2);
+    auto target_v = v_handler().transpose(1, 2);
+    auto joint_v = torch::cat({prefix_v, target_v}, 2);
+    auto head_output =
+        transformer_attention(joint_q,
+                              joint_k,
+                              joint_v,
+                              geometry.attention_mask(decode),
+                              decode ? geometry.prefix_tokens() : 0);
+    auto result = sp->to_sequence_shard(head_output.slice(2, prefix));
+    if (!decode) {
+      auto prefix_output =
+          sp->gather_prefix_heads(head_output.slice(2, 0, prefix));
+      result = torch::cat({prefix_output, result}, 2);
+    }
+    return output_->forward(result.transpose(1, 2).reshape(input.sizes()));
+  }
+
+  void load_state_dict(const StateDict& state_dict) {
+    q_proj_->load_state_dict(state_dict.get_dict_with_prefix("to_q."));
+    k_proj_->load_state_dict(state_dict.get_dict_with_prefix("to_k."));
+    v_proj_->load_state_dict(state_dict.get_dict_with_prefix("to_v."));
+    norm_q_->load_state_dict(state_dict.get_dict_with_prefix("norm_q."));
+    norm_k_->load_state_dict(state_dict.get_dict_with_prefix("norm_k."));
+    output_->at<layer::AddMatmulImpl>(0).load_state_dict(
+        state_dict.get_dict_with_prefix("to_out.0."));
+  }
+
+  void verify_loaded_weights(const std::string& prefix) const {
+    q_proj_->verify_loaded_weights(prefix + "to_q.");
+    k_proj_->verify_loaded_weights(prefix + "to_k.");
+    v_proj_->verify_loaded_weights(prefix + "to_v.");
+    norm_q_->verify_loaded_weights(prefix + "norm_q.");
+    norm_k_->verify_loaded_weights(prefix + "norm_k.");
+    output_->at<layer::AddMatmulImpl>(0).verify_loaded_weights(prefix +
+                                                               "to_out.0.");
+  }
+
+ private:
+  int64_t heads_;
+  int64_t head_dim_;
+  layer::AddMatmul q_proj_{nullptr}, k_proj_{nullptr}, v_proj_{nullptr};
+  RmsNorm norm_q_{nullptr}, norm_k_{nullptr};
+  torch::nn::Sequential output_{nullptr};
+};
+TORCH_MODULE(AttentionCMO);
 
 class SwiGluImpl final : public torch::nn::Module {
  public:
@@ -1321,8 +1614,9 @@ class TransformerBlockImpl final : public torch::nn::Module {
  public:
   TransformerBlockImpl(const QwenImage21TransformerConfig& config,
                        ProcessGroup* process_group,
-                       const torch::TensorOptions& options)
-      : dim_(config.num_heads * config.head_dim) {
+                       const torch::TensorOptions& options,
+                       bool use_cmo = false)
+      : dim_(config.num_heads * config.head_dim), use_cmo_(use_cmo) {
     norm1_ = register_module(
         "norm1",
         layer::AdaLayerNorm(
@@ -1331,12 +1625,18 @@ class TransformerBlockImpl final : public torch::nn::Module {
         "norm2",
         layer::AdaLayerNorm(
             dim_, config.eps, /*elementwise_affine=*/false, options));
-    attention_ = register_module("attn",
-                                 Attention(config.num_heads,
-                                           config.head_dim,
-                                           config.eps,
-                                           process_group,
-                                           options));
+    if (use_cmo_) {
+      attention_cmo_ = register_module(
+          "attn",
+          AttentionCMO(config.num_heads, config.head_dim, config.eps, options));
+    } else {
+      attention_ = register_module("attn",
+                                   Attention(config.num_heads,
+                                             config.head_dim,
+                                             config.eps,
+                                             process_group,
+                                             options));
+    }
     mlp_ = register_module(
         "img_mlp",
         SwiGlu(dim_, dim_ * config.mlp_ratio, process_group, options));
@@ -1352,7 +1652,10 @@ class TransformerBlockImpl final : public torch::nn::Module {
         norm1_, hidden, modulation.scale1, zero_shift);
     hidden =
         hidden + modulation.gate1_tanh *
-                     attention_->forward(normalized, layout, cache, decode, sp);
+                     (use_cmo_ ? attention_cmo_->forward(
+                                     normalized, layout, cache, decode, sp)
+                               : attention_->forward(
+                                     normalized, layout, cache, decode, sp));
     normalized = apply_adaptive_layer_norm(
         norm2_, hidden, modulation.scale2, zero_shift);
     hidden = hidden + modulation.gate2_tanh * mlp_->forward(normalized);
@@ -1361,19 +1664,29 @@ class TransformerBlockImpl final : public torch::nn::Module {
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    attention_->load_state_dict(state_dict.get_dict_with_prefix("attn."));
+    if (use_cmo_) {
+      attention_cmo_->load_state_dict(state_dict.get_dict_with_prefix("attn."));
+    } else {
+      attention_->load_state_dict(state_dict.get_dict_with_prefix("attn."));
+    }
     mlp_->load_state_dict(state_dict.get_dict_with_prefix("img_mlp."));
   }
 
   void verify_loaded_weights(const std::string& prefix) const {
-    attention_->verify_loaded_weights(prefix + "attn.");
+    if (use_cmo_) {
+      attention_cmo_->verify_loaded_weights(prefix + "attn.");
+    } else {
+      attention_->verify_loaded_weights(prefix + "attn.");
+    }
     mlp_->verify_loaded_weights(prefix + "img_mlp.");
   }
 
  private:
   int64_t dim_;
+  bool use_cmo_;
   layer::AdaLayerNorm norm1_{nullptr}, norm2_{nullptr};
   Attention attention_{nullptr};
+  AttentionCMO attention_cmo_{nullptr};
   SwiGlu mlp_{nullptr};
 };
 TORCH_MODULE(TransformerBlock);
@@ -1430,8 +1743,13 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       QwenImage21TransformerConfig config,
       ProcessGroup* process_group,
       const torch::TensorOptions& options =
-          torch::TensorOptions().dtype(torch::kFloat32))
-      : config_(std::move(config)) {
+          torch::TensorOptions().dtype(torch::kFloat32),
+      bool use_cmo = false)
+      : config_(std::move(config)), use_cmo_(use_cmo) {
+#if !defined(USE_NPU)
+    CHECK(!use_cmo_)
+        << "QwenImage21 communication overlap requires an NPU build";
+#endif
     CHECK(process_group != nullptr)
         << "QwenImage21 Transformer requires a TP process group";
     CHECK_EQ(process_group->world_size(), 1)
@@ -1463,8 +1781,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
             layer::AddMatmul(dim, 4 * dim, /*with_bias=*/false, options)));
     blocks_ = register_module("transformer_blocks", torch::nn::ModuleList());
     for (int64_t i = 0; i < config_.num_layers; ++i) {
-      blocks_->push_back(
-          qwen_image_21::TransformerBlock(config_, process_group, options));
+      blocks_->push_back(qwen_image_21::TransformerBlock(
+          config_, process_group, options, use_cmo_));
     }
     norm_ = register_module(
         "norm_out",
@@ -1516,6 +1834,8 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
     CHECK_EQ(timestep.numel(), 1);
     CHECK(hidden.device() == encoder_hidden.device());
     CHECK(hidden.device() == layout.source_indices.device());
+    CHECK(!use_cmo_ || sp != nullptr)
+        << "QwenImage21 communication overlap requires an SP context";
     if (sp != nullptr) {
       qwen_image_21::validate_ulysses_head_partition(config_.num_heads,
                                                      sp->layout().size());
@@ -1636,15 +1956,55 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
   }
 
   void load_model(std::unique_ptr<DiTFolderLoader> loader) {
+    torch::NoGradGuard guard;
     CHECK(loader != nullptr);
     for (const auto& state_dict : loader->get_state_dicts()) {
       load_state_dict(*state_dict);
     }
     verify_loaded_weights("");
+    if (DiTConfig::get_instance().dit_enable_linear_nz()) {
+      prepare_linear_weights();
+    } else {
+      LOG(INFO) << "QwenImage21 Transformer linear NZ packing is disabled";
+    }
   }
 
  private:
+  void prepare_linear_weights() {
+#if defined(USE_NPU)
+    // Fused QKV and gate/up weights must be complete before packing. Keep
+    // their logical [out, in] shape and the existing forward transpose rules.
+    int64_t converted_weights = 0;
+    for (const auto& module : modules(/*include_self=*/false)) {
+      if (module->as<layer::AddMatmulImpl>() == nullptr &&
+          module->as<layer::ColumnParallelLinearImpl>() == nullptr) {
+        continue;
+      }
+      auto parameters = module->named_parameters(/*recurse=*/false);
+      auto& weight = parameters["weight"];
+      if (weight.device().type() != torch::kPrivateUse1 ||
+          weight.scalar_type() != torch::kBFloat16) {
+        continue;
+      }
+      CHECK_EQ(weight.dim(), 2);
+      if (at_npu::native::get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ) {
+        continue;
+      }
+      // set_data updates both the registered parameter and the layer's
+      // tensor handle, releasing the original ND storage after conversion.
+      weight.set_data(
+          at_npu::native::npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ));
+      CHECK_EQ(at_npu::native::get_npu_format(weight), ACL_FORMAT_FRACTAL_NZ)
+          << "QwenImage21 linear weight conversion did not produce FRACTAL_NZ";
+      ++converted_weights;
+    }
+    LOG(INFO) << "QwenImage21 Transformer converted " << converted_weights
+              << " BF16 linear weights to FRACTAL_NZ";
+#endif
+  }
+
   QwenImage21TransformerConfig config_;
+  bool use_cmo_;
   layer::AddMatmul image_in_{nullptr}, output_{nullptr};
   qwen_image_21::TextProjection text_in_{nullptr};
   qwen_image_21::TimeProjection time_{nullptr};
