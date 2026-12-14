@@ -146,6 +146,16 @@ class _SmlaGraphState:
     metadata: dict[int, torch.Tensor]
 
 
+@dataclass(frozen=True)
+class Csa2CacheInput:
+    """Full input for the last KV source when its queries are compacted."""
+
+    x: torch.Tensor
+    positions: torch.Tensor
+    metadata: DsaMetadata
+    q_lens: tuple[int, ...]
+
+
 @dataclass
 class Csa2LayerContext:
     """Per-layer activations the model hands to the backend.
@@ -169,6 +179,7 @@ class Csa2LayerContext:
     # PCP model execution passes real local query rows. Cache producers gather
     # their own inputs; non-PCP and the standalone adapter keep global rows.
     pcp_local_queries: bool = False
+    cache_input: Csa2CacheInput | None = None
 
 
 @dataclass(frozen=True)
@@ -1777,8 +1788,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # in the SWA ring. The torch tail already reads this chunk directly
         # from kv, so commit its ring writes only after all queries finish.
         # Single-token decode retains write-before-read.
-        defer_swa_write = any(length > 1 for length in q_lens)
-        swa_slot = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
+        source = getattr(ctx, "cache_input", None)
+        cache_dsa = source.metadata if source is not None else dsa
+        source_q_lens = source.q_lens if source is not None else None
+        cache_q_lens = list(source_q_lens) if source_q_lens is not None else q_lens
+        defer_swa_write = any(length > 1 for length in cache_q_lens)
+        swa_slot = _get_layer_cache_tensor(cache_dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
         if not defer_swa_write and layer_cache.swa is not None and swa_slot is not None:
             _scatter_by_slot(layer_cache.swa, swa_slot, kv)
 
@@ -1789,18 +1804,22 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             raise RuntimeError("PCP cannot be combined with TP-based DSA CP or block attention")
         # 2) Compressor: only kv-source (Full) layers produce the shared main KV.
         if mode.is_full:
-            producer_ctx = ctx
-            if pcp_runtime is not None and ctx.pcp_local_queries:
-                if ctx.qr_scale is not None:
+            producer_ctx = replace(ctx, x=source.x, positions=source.positions) if source is not None else ctx
+            if pcp_runtime is not None and producer_ctx.pcp_local_queries:
+                if producer_ctx.qr_scale is not None:
                     raise ValueError("PCP compressor requires unquantized q-lora activations")
                 # Correctness-first C2 boundary: every source rank compresses
                 # the same globally ordered input and updates its own cache.
-                packed = pcp_runtime.plan.restore(torch.cat((ctx.x, ctx.qr), dim=-1))
-                global_x, global_qr = packed.split((ctx.x.size(-1), ctx.qr.size(-1)), dim=-1)
+                packed = pcp_runtime.plan.restore(torch.cat((producer_ctx.x, producer_ctx.qr), dim=-1))
+                global_x, global_qr = packed.split((producer_ctx.x.size(-1), producer_ctx.qr.size(-1)), dim=-1)
                 producer_ctx = replace(
-                    ctx, x=global_x, qr=global_qr, positions=dsa.input_positions, pcp_local_queries=False
+                    producer_ctx,
+                    x=global_x,
+                    qr=global_qr,
+                    positions=cache_dsa.input_positions,
+                    pcp_local_queries=False,
                 )
-            self._run_compressor(layer, producer_ctx, dsa, layer_cache, mapping, q_lens, ctx_lens, shared)
+            self._run_compressor(layer, producer_ctx, cache_dsa, layer_cache, mapping, cache_q_lens, ctx_lens, shared)
         query_dsa = dsa
         attention_dsa = dsa
         if pcp_runtime is not None:
@@ -1862,7 +1881,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             topk = None
         layer._csa2_used_topk = topk
         # 4) Sparse attention over [window rows ; top-k compressed rows].
-        output = self._csa2_attention(q, kv, layer, attention_dsa, q_lens, ctx_lens, topk, shared, cp_context)
+        attn_kwargs = {"source_q_lens": source_q_lens} if source_q_lens is not None else {}
+        output = self._csa2_attention(
+            q, kv, layer, attention_dsa, q_lens, ctx_lens, topk, shared, cp_context, **attn_kwargs
+        )
         if defer_swa_write and layer_cache.swa is not None and swa_slot is not None:
             # Captured blocks keep fixed row counts; eager chunks may wrap
             # the ring and must select the latest write for each slot.
@@ -3006,6 +3028,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         topk: torch.Tensor | None,
         shared: CSA2SharedRuntime,
         cp_context: DsaCpContext | PrefillCpPlan | None = None,
+        *,
+        source_q_lens: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """Gather ``[window rows ; top-k compressed rows]`` and run the sink softmax.
 
@@ -3062,7 +3086,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if token_rows and swa_bt is not None:
                 swa_bt = swa_bt[:: query_layout.query_width]
         swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else self.page_size
-        global_q_lens = list(cp_context.global_q_lens) if cp_context is not None else q_lens
+        global_q_lens = (
+            list(source_q_lens)
+            if source_q_lens is not None
+            else (list(cp_context.global_q_lens) if cp_context is not None else q_lens)
+        )
         global_ctx_lens = _ensure_seq_lens_tensor(dsa.seq_lens, q.device) if cp_context is not None else ctx_lens
 
         # Pure-torch tail only: the fused path reads the persistent caches
@@ -3123,7 +3151,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     token_offset += q_len
                     continue
             ring_pos = (global_prev_ctx - win) + torch.arange(win, device=q.device)
-            replayed_suffix = seq < len(dropped_rows) and dropped_rows[seq] > 0
+            replayed_suffix = source_q_lens is None and seq < len(dropped_rows) and dropped_rows[seq] > 0
             if swa_flat is not None and swa_bt is not None and not replayed_suffix:
                 ring_rows = self._gather_swa_positions(swa_flat, swa_bt, seq, ring_pos.clamp_min(replay_start), swa_bs)
             else:
@@ -3153,6 +3181,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     sinks,
                     shared_window=shared_window,
                     replay_start=replay_start,
+                    replayed_suffix=replayed_suffix,
                 )
                 token_offset += q_len
                 continue
@@ -3209,7 +3238,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 assert topk is not None
                 kv_cat = torch.cat((window_kv, compress_kv), dim=0)
                 compressed_idxs = topk[seq][:q_len]
-                if cp_context is not None:
+                if global_q_len != q_len:
                     compressed_idxs = torch.where(
                         compressed_idxs >= 0, compressed_idxs + global_q_len - q_len, compressed_idxs
                     )
@@ -3263,6 +3292,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         *,
         shared_window: bool = False,
         replay_start: int = 0,
+        replayed_suffix: bool | None = None,
     ) -> torch.Tensor:
         """Run the vLLM DSV4.1 SMLA kernel with the existing cache layout.
 
@@ -3298,6 +3328,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # per-forward length contract documented above.
         # Graph replay recomputes the captured device arithmetic from live
         # lengths; reading values with .item() here would break capture.
+        if replayed_suffix is None:
+            dropped_rows = getattr(context.metadata, "swa_bounded_replay_dropped_rows", ())
+            replayed_suffix = seq < len(dropped_rows) and dropped_rows[seq] > 0
         key = (
             seq,
             q_len,
@@ -3312,6 +3345,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             compressed_capacity,
             shared_window,
             replay_start,
+            replayed_suffix,
             ctx_lens,
             global_ctx_lens,
             None if torch.is_inference(ctx_lens) else ctx_lens._version,
@@ -3343,14 +3377,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 visible = torch.where(local_end > 0, window_kv.size(0) - first, 0).view(1, 1).expand(q_len, 1)
                 ori_mask_mode = 0
                 ori_win_left, ori_win_right = self.window_size, q_len - 1
-            dropped_rows = getattr(context.metadata, "swa_bounded_replay_dropped_rows", ())
-            if seq < len(dropped_rows) and dropped_rows[seq] > 0:
+            if replayed_suffix:
                 # The retained suffix has no preceding consumer-layer rows.
                 # Mask that missing prefix even when absolute positions are high.
-                retained = (
-                    local_end - previous - q_len + torch.arange(1, q_len + 1, device=q.device, dtype=torch.int32)
-                ).view(-1, 1)
-                visible = torch.minimum(visible, retained)
+                visible = torch.minimum(visible, (query_ends - previous).view(-1, 1))
             cmp_lens = torch.div(local_end, ratio, rounding_mode="floor") if ratio else None
             residual = local_end % ratio if ratio else None
             inputs = dict(

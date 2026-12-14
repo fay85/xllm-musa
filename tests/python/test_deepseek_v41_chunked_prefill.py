@@ -43,6 +43,7 @@ from tests.python.test_deepseek_v41_model import (
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa2_attention import (
     Csa2AttentionBackend,
+    Csa2CacheInput,
     Csa2LayerContext,
     CSA2SharedRuntime,
     _quantize_indexer_rows_int8,
@@ -890,6 +891,54 @@ def test_swa_prefix_replay_reads_only_rebuilt_rows_across_chunks() -> None:
             actual = backend.execute_csa2_layer(step_queries, values[start:end], layer)
         expected = _reference_swa(step_queries, values[replay_start:end], start - replay_start, window, layer.attn_sink)
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+
+
+@pytest.mark.parametrize("keep", [4, 8])
+@pytest.mark.parametrize("chunk", [9, 29])
+def test_last_kv_source_compacts_queries_before_ring_commit(keep: int, chunk: int) -> None:
+    lm = _make_forward_lm(torch.float32, seed=23)
+    cfg = lm.cfg
+    # Layer 4 is the final KV source in the synthetic model, with ratio 1.
+    layer = lm.model.layers[4].self_attn
+    assert layer.mode.is_full and layer.mode.compress_ratio == 1
+    prefix, end = 15, 15 + chunk
+    generator = torch.Generator().manual_seed(119)
+    x = torch.randn(end, cfg.hidden_size, generator=generator)
+    q = torch.randn(end, cfg.n_heads, cfg.head_dim, generator=generator)
+    qr = torch.randn(end, cfg.q_lora_rank, generator=generator)
+    kv = torch.randn(end, cfg.head_dim, generator=generator)
+    positions = torch.arange(end)
+    rope = lm.model.compress_rotary.cos_sin_cache
+    tables = [torch.tensor([[1, 2]], dtype=torch.int32), torch.tensor([[1]], dtype=torch.int32)]
+
+    def execute(compact: bool) -> tuple[torch.Tensor, LayerCache]:
+        backend = _make_csa2_backend(cfg)
+        caches = _allocate_v41_layer_caches(cfg, 1, torch.float32, reserve_token_sink=True, swa_blocks_per_seq=2)
+        backend.bind_kv_caches(caches)
+        for start, stop in ((0, prefix), (prefix, end)):
+            query_start = stop - keep if compact and start else start
+            source = None
+            if query_start != start:
+                source_dsa = backend._builder.build(
+                    tables, [stop], [stop - start], positions[start:stop], None, False, True
+                )
+                source = Csa2CacheInput(x[start:stop], positions[start:stop], source_dsa, (stop - start,))
+            query_positions = positions[query_start:stop]
+            dsa = backend._builder.build(tables, [stop], [stop - query_start], query_positions, None, not start, True)
+            layer._csa2_ctx = Csa2LayerContext(
+                x[query_start:stop], qr[query_start:stop], query_positions, rope, cache_input=source
+            )
+            metadata = SimpleNamespace(dsa_metadata=dsa, swa_bounded_replay_dropped_rows=(query_start - start,))
+            backend.prepare(metadata)
+            with torch.inference_mode(), forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [])):
+                result = backend.execute_csa2_layer(q[query_start:stop], kv[start:stop], layer)
+        return result[-keep:], caches[4]
+
+    expected, full_cache = execute(False)
+    actual, compact_cache = execute(True)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+    for name in ("swa", "key", "index", "indexer_scale"):
+        torch.testing.assert_close(getattr(compact_cache, name), getattr(full_cache, name), atol=0, rtol=0)
 
 
 def test_empty_dp_metadata_has_no_fabricated_csa2_history() -> None:

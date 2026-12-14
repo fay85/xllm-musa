@@ -59,6 +59,7 @@ import os
 import socket
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -87,6 +88,7 @@ from xllm.python.layers.sequence_parallel import sp_all_gather, sp_row_parallel_
 from xllm.python.layers.sequence_parallel_metadata import EpSpTokenLayout, SpMetadata, build_flashcomm1_layout
 from xllm.python.model_executor.forward_context import (
     capturing_acl_graph,
+    forward_context,
     get_execution_buffer,
     get_forward_context,
     get_forward_context_or_none,
@@ -138,8 +140,9 @@ from xllm.python.models.multimodal import (
     merge_multimodal_embeddings,
 )
 from xllm.python.models.swa_bounded_replay import (
-    SWA_BOUNDED_FIRST_CONSUMER,
-    run_swa_bounded_consumers,
+    SWA_BOUNDED_SOURCE_LAYER,
+    SwaReplayBatch,
+    run_swa_bounded_layers,
     should_run_swa_bounded_replay,
     validate_swa_bounded_replay,
 )
@@ -150,7 +153,7 @@ from xllm.python.npu_streams import shared_expert_stream
 if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
 
-    from xllm.python.attention.csa2_attention import Csa2LayerContext
+    from xllm.python.attention.csa2_attention import Csa2CacheInput, Csa2LayerContext
 
 # ---------------------------------------------------------------------------
 # CSA2 layer plan (Full / Reindex / Reuse / SWA)
@@ -1668,6 +1671,7 @@ class DeepseekV41Attention(Attention):
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         sp_metadata: SpMetadata | None = None,
+        cache_input: Csa2CacheInput | None = None,
     ) -> torch.Tensor:
         # The CSA2 layer context / RoPE helpers live in the attention backend
         # module (csa2_attention); the import is deferred so the model file
@@ -1705,7 +1709,10 @@ class DeepseekV41Attention(Attention):
         # quant; saves 40 dynamic_quant calls per prefill step, each over
         # [tokens, hidden]).
         kv_stream = None
-        if pcp_runtime is not None and num_tokens == 0:
+        if cache_input is not None:
+            q_a = self.q_a_proj(hidden)
+            kv = self.kv_a_layernorm(self.kv_proj(cache_input.x))
+        elif pcp_runtime is not None and num_tokens == 0:
             q_a = hidden.new_empty((0, self.cfg.q_lora_rank))
             kv = hidden.new_empty((0, self.head_dim))
         elif (
@@ -1750,7 +1757,8 @@ class DeepseekV41Attention(Attention):
             current_stream.wait_stream(kv_stream)
             kv.record_stream(current_stream)
         # RoPE's gathered rows are shared by Q and KV on the caller stream.
-        kv = apply_interleaved_rope(kv, positions, cos_sin_cache)
+        kv_positions = cache_input.positions if cache_input is not None else positions
+        kv = apply_interleaved_rope(kv, kv_positions, cos_sin_cache)
         if pcp_runtime is not None:
             # Query/head ownership stays local. SWA needs the complete current
             # chunk in source-request order before any ring slots are updated.
@@ -1762,6 +1770,7 @@ class DeepseekV41Attention(Attention):
             cos_sin_cache=cos_sin_cache,
             qr_scale=qr_scale,
             pcp_local_queries=pcp_runtime is not None,
+            cache_input=cache_input,
             attn_sink=(
                 self.attn_sink.narrow(0, self.cfg.tp_rank * query_heads, query_heads)
                 if head_parallel
@@ -3124,6 +3133,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         engram_hashes: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
         sp_metadata: SpMetadata | None = None,
+        swa_replay: SwaReplayBatch | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         wait_for_layer_load(self.layer_id)
         if pre_mix is None:
@@ -3135,7 +3145,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # the rows were staged by the pre-graph host pass and only the gate
         # mask is computed in-graph (engram.embed(None) reads the staged rows).
         if self.engram is not None and (engram_hashes is not None or engram_mask is not None):
-            pcp_runtime = get_current_prefill_cp_runtime()
+            pcp_runtime = None if swa_replay is not None else get_current_prefill_cp_runtime()
             local_engram = (
                 pcp_runtime is not None and self.engram.embed_tokens.tp_size == 1 and engram_hashes is not None
             )
@@ -3154,7 +3164,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hidden = sp_shard(hidden, sp_metadata)
             if pcp_runtime is not None and not local_engram:
                 hidden = pcp_runtime.plan.shard(hidden)
-        if hidden.size(0) == 0 and get_current_prefill_cp_runtime() is not None:
+        if hidden.size(0) == 0 and swa_replay is None and get_current_prefill_cp_runtime() is not None:
             # Empty owners still produce replicated caches with their peers,
             # but mHC, normalization and expert kernels have no local work.
             self.self_attn(hidden.new_empty((0, hidden.size(-1))), positions, cos_sin_cache)
@@ -3184,51 +3194,70 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.input_layernorm(x)
         if sp_metadata is not None:
             x = sp_all_gather(x, sp_metadata)
-            x = self.self_attn(x, positions, cos_sin_cache, sp_metadata=sp_metadata)
-        else:
-            x = self.self_attn(x, positions, cos_sin_cache)
-        hidden = self.hc.hc_post(x, residual, attn_post, attn_comb)
+        cache_input = None
+        if swa_replay is not None:
+            if x.size(0) != swa_replay.rows.numel():
+                from xllm.python.attention.csa2_attention import Csa2CacheInput
 
-        residual = hidden
-        if self.hc._hc_pre_mode == _HC_PRE_MODE_FUSED:
-            x, ffn_pre, ffn_post, ffn_comb = self.hc.hc_pre_fused(
-                hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base, attn_pre
-            )
-        else:
-            ffn_pre, ffn_post, ffn_comb = self.hc.hc_mixes(
-                hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base
-            )
-            x = self.hc.hc_pre(hidden, attn_pre)
-        post_norm = self.post_attention_layernorm
-        if sp_metadata is not None:
-            x = self.mlp(x, post_norm=post_norm, sp_metadata=sp_metadata)
-        elif isinstance(self.mlp, (DeepseekV41MoE, DeepseekV41W8A8MoE)):
-            runtime = get_current_prefill_cp_runtime()
-            global_moe_rows = (
-                runtime is not None
-                and isinstance(self.mlp, DeepseekV41W8A8MoE)
-                and (self.mlp.cfg.ep_size > 1 or self.mlp.moe_tp_size > self.self_attn.cfg.tp_size)
-                and not (self.mlp.cfg.expert_parallel_degree == 2 and _eplv2_prefill_step(self.mlp.cfg))
-            )
-            moe_ids = input_ids
-            if global_moe_rows:
-                # Restore this DP replica's rows before the existing MoE DP
-                # gather. Its padded DP-major layout then matches on every EP
-                # rank, including the replicated CP owners. MoE slices back
-                # to this DP replica before the model shards over CP again.
-                x = runtime.plan.restore(x)
-                # The W8A8 gate explicitly ignores IDs; avoid one additional
-                # CP collective per layer, including on empty owners.
-                moe_ids = None
-            x = self.mlp(x, moe_ids, post_norm=post_norm)
-            if global_moe_rows:
-                x = runtime.plan.shard(x)
-        else:
-            # Dense FFN keeps the eager RMSNorm and its single-argument MLP.
-            x = post_norm(x)
-            x = self.mlp(x)
-        hidden = self.hc.hc_post(x, residual, ffn_post, ffn_comb)
-        return hidden, ffn_pre
+                cache_input = Csa2CacheInput(
+                    x, positions, get_forward_context().metadata.dsa_metadata, swa_replay.source_q_lens
+                )
+                x = x.index_select(0, swa_replay.rows)
+            residual = swa_replay.select(residual, sp_metadata)
+            attn_pre = swa_replay.select(attn_pre, sp_metadata)
+            attn_post = swa_replay.select(attn_post, sp_metadata)
+            attn_comb = swa_replay.select(attn_comb, sp_metadata)
+            positions, input_ids = swa_replay.positions, swa_replay.input_ids
+            sp_metadata = swa_replay.sp_metadata
+        with forward_context(swa_replay.context) if swa_replay is not None else nullcontext():
+            if cache_input is not None:
+                x = self.self_attn(x, positions, cos_sin_cache, sp_metadata=sp_metadata, cache_input=cache_input)
+            elif sp_metadata is not None:
+                x = self.self_attn(x, positions, cos_sin_cache, sp_metadata=sp_metadata)
+            else:
+                x = self.self_attn(x, positions, cos_sin_cache)
+            hidden = self.hc.hc_post(x, residual, attn_post, attn_comb)
+
+            residual = hidden
+            if self.hc._hc_pre_mode == _HC_PRE_MODE_FUSED:
+                x, ffn_pre, ffn_post, ffn_comb = self.hc.hc_pre_fused(
+                    hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base, attn_pre
+                )
+            else:
+                ffn_pre, ffn_post, ffn_comb = self.hc.hc_mixes(
+                    hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base
+                )
+                x = self.hc.hc_pre(hidden, attn_pre)
+            post_norm = self.post_attention_layernorm
+            if sp_metadata is not None:
+                x = self.mlp(x, post_norm=post_norm, sp_metadata=sp_metadata)
+            elif isinstance(self.mlp, (DeepseekV41MoE, DeepseekV41W8A8MoE)):
+                runtime = get_current_prefill_cp_runtime()
+                global_moe_rows = (
+                    runtime is not None
+                    and isinstance(self.mlp, DeepseekV41W8A8MoE)
+                    and (self.mlp.cfg.ep_size > 1 or self.mlp.moe_tp_size > self.self_attn.cfg.tp_size)
+                    and not (self.mlp.cfg.expert_parallel_degree == 2 and _eplv2_prefill_step(self.mlp.cfg))
+                )
+                moe_ids = input_ids
+                if global_moe_rows:
+                    # Restore this DP replica's rows before the existing MoE DP
+                    # gather. Its padded DP-major layout then matches on every EP
+                    # rank, including the replicated CP owners. MoE slices back
+                    # to this DP replica before the model shards over CP again.
+                    x = runtime.plan.restore(x)
+                    # The W8A8 gate explicitly ignores IDs; avoid one additional
+                    # CP collective per layer, including on empty owners.
+                    moe_ids = None
+                x = self.mlp(x, moe_ids, post_norm=post_norm)
+                if global_moe_rows:
+                    x = runtime.plan.shard(x)
+            else:
+                # Dense FFN keeps the eager RMSNorm and its single-argument MLP.
+                x = post_norm(x)
+                x = self.mlp(x)
+            hidden = self.hc.hc_post(x, residual, ffn_post, ffn_comb)
+            return hidden, ffn_pre
 
 
 @dataclass
@@ -4052,6 +4081,8 @@ class DeepseekV41Model(nn.Module):
         # before the layer loop; each engram layer then pre-gathers its rows.
         engram_hashes: torch.Tensor | None = None
         engram_mask: torch.Tensor | None = None
+        global_engram_hashes: torch.Tensor | None = None
+        global_engram_mask: torch.Tensor | None = None
         if self.engram_hash is not None:
             if self.engram_offload_active and capturing_acl_graph():
                 # Offload contract: ACL-graph replay does not re-run Python, so
@@ -4065,6 +4096,7 @@ class DeepseekV41Model(nn.Module):
                 engram_mask = self._engram_capture_mask(input_ids)
             else:
                 engram_hashes, engram_mask = self._compute_engram_hashes(backend, metadata, input_ids, positions)
+                global_engram_hashes, global_engram_mask = engram_hashes, engram_mask
                 if (
                     engram_hashes is not None
                     and pcp_runtime is not None
@@ -4114,6 +4146,7 @@ class DeepseekV41Model(nn.Module):
         # skipped entirely off the speculative path.
         aux_capture = self.aux_hidden_capture
         aux_hidden_buffer = aux_capture.create_buffer(hidden.mean(dim=1)) if aux_capture.enabled else None
+        global_positions, global_input_ids = positions, input_ids
         if pcp_runtime is not None:
             plan = pcp_runtime.plan
             hidden = plan.shard(hidden)
@@ -4147,21 +4180,35 @@ class DeepseekV41Model(nn.Module):
                 and capturing_acl_graph()
             ):
                 self._engram_rows_ready[id(metadata)].wait(torch.npu.current_stream(input_ids.device))
-            if layer_id == SWA_BOUNDED_FIRST_CONSUMER and should_run_swa_bounded_replay(
+            if layer_id == SWA_BOUNDED_SOURCE_LAYER and should_run_swa_bounded_replay(
                 self.cfg.enable_swa_bounded_replay, context
             ):
                 source_finished = perf_counter() if trace_prefill else 0.0
                 if pcp_runtime is not None:
                     hidden = pcp_runtime.plan.restore(hidden)
                     pre_mix = pcp_runtime.plan.restore(pre_mix)
-                    positions = pcp_runtime.plan.restore(positions)
-                    input_ids = pcp_runtime.plan.restore(input_ids)
-                if sp_metadata is not None:
-                    hidden = sp_all_gather(hidden, sp_metadata)
-                    pre_mix = sp_all_gather(pre_mix, sp_metadata)
+                    positions = global_positions
+                    input_ids = global_input_ids
+                    if layer.engram is not None and global_engram_hashes is not None:
+                        engram_hashes = global_engram_hashes
+                        engram_mask = global_engram_mask
+                if aux_hidden_buffer is not None and aux_capture.should_capture(layer_id):
+                    captured = hidden.mean(dim=1)
+                    if sp_metadata is not None:
+                        captured = sp_all_gather(captured, sp_metadata)
+                    aux_capture.capture_layer(layer_id, captured, None, aux_hidden_buffer)
                 consumers_started = perf_counter() if trace_prefill else 0.0
-                result = run_swa_bounded_consumers(
-                    self, context, hidden, pre_mix, positions, input_ids, aux_hidden_buffer
+                result = run_swa_bounded_layers(
+                    self,
+                    context,
+                    hidden,
+                    pre_mix,
+                    positions,
+                    input_ids,
+                    aux_hidden_buffer,
+                    sp_metadata,
+                    engram_hashes,
+                    engram_mask,
                 )
                 elapsed = perf_counter() - started if trace_prefill else 0.0
                 if elapsed >= 0.5:
