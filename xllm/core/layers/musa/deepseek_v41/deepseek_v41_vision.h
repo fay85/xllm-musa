@@ -83,11 +83,15 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
   struct VitGraphEntry {
     torch::Tensor static_patches;
     torch::Tensor static_out;
+    torch::Tensor rope_cos;
+    torch::Tensor rope_sin;
     std::unique_ptr<MusaGraphHandle> graph;
   };
   torch::Tensor vision_forward_batch_impl(
       const torch::Tensor& patches,
-      const std::vector<std::pair<int64_t, int64_t>>& grids) const;
+      const std::vector<std::pair<int64_t, int64_t>>& grids,
+      const torch::Tensor& pinned_cos = {},
+      const torch::Tensor& pinned_sin = {}) const;
 
   struct Tp2LayerWeights {
     torch::Tensor wqkv_w;
@@ -99,7 +103,9 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
   void ensure_tp2_weights_locked() const;
   torch::Tensor vision_forward_batch_tp2_impl(
       const torch::Tensor& patches,
-      const std::vector<std::pair<int64_t, int64_t>>& grids) const;
+      const std::vector<std::pair<int64_t, int64_t>>& grids,
+      const torch::Tensor& pinned_cos = {},
+      const torch::Tensor& pinned_sin = {}) const;
   torch::Tensor vision_forward_batch_tp2(
       const torch::Tensor& patches,
       const std::vector<std::pair<int64_t, int64_t>>& grids) const;

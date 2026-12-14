@@ -187,6 +187,9 @@ std::pair<torch::Tensor, torch::Tensor> DeepseekV41VisionImpl::get_rope_cos_sin(
   {
     std::lock_guard<std::mutex> lock(cache_mutex_);
     if (rope_cache_.size() >= kMaxShapeCacheEntries) {
+      LOG_FIRST_N(INFO, 4) << "V41_ROPE_CACHE_CLEARED prev_size="
+                           << rope_cache_.size() << " next_grid=" << n_h
+                           << "x" << n_w;
       rope_cache_.clear();
     }
     rope_cache_.emplace(key, entry);
@@ -329,7 +332,9 @@ torch::Tensor DeepseekV41VisionImpl::compute_packed_sdpa(
 
 torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_impl(
     const torch::Tensor& patches,
-    const std::vector<std::pair<int64_t, int64_t>>& grids) const {
+    const std::vector<std::pair<int64_t, int64_t>>& grids,
+    const torch::Tensor& pinned_cos,
+    const torch::Tensor& pinned_sin) const {
   const int64_t heads = args_.mm_num_attention_heads();
   const int64_t head_dim = args_.mm_head_dim();
   const int64_t total_patches = patches.size(0);
@@ -351,14 +356,32 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_impl(
   lengths.reserve(grids.size());
   torch::Tensor cos_all;
   torch::Tensor sin_all;
+  const bool has_pinned_rope = pinned_cos.defined() && pinned_sin.defined();
   if (use_fused) {
     // All images share identical [S, 1, D/2] RoPE tables!
-    std::tie(cos_all, sin_all) =
-        get_rope_cos_sin(grids[0].first, grids[0].second);
+    if (has_pinned_rope) {
+      cos_all = pinned_cos;
+      sin_all = pinned_sin;
+    } else {
+      std::tie(cos_all, sin_all) =
+          get_rope_cos_sin(grids[0].first, grids[0].second);
+    }
   } else if (grids.size() == 1) {
     lengths.push_back(grids[0].first * grids[0].second);
-    std::tie(cos_all, sin_all) =
-        get_rope_cos_sin(grids[0].first, grids[0].second);
+    if (has_pinned_rope) {
+      cos_all = pinned_cos;
+      sin_all = pinned_sin;
+    } else {
+      std::tie(cos_all, sin_all) =
+          get_rope_cos_sin(grids[0].first, grids[0].second);
+    }
+  } else if (has_pinned_rope && all_equal) {
+    for (const auto& [n_h, n_w] : grids) {
+      lengths.push_back(n_h * n_w);
+    }
+    const int64_t n_imgs = static_cast<int64_t>(grids.size());
+    cos_all = pinned_cos.repeat({n_imgs, 1, 1});
+    sin_all = pinned_sin.repeat({n_imgs, 1, 1});
   } else {
     std::vector<torch::Tensor> cos_list;
     std::vector<torch::Tensor> sin_list;
@@ -482,8 +505,6 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
   if (vit_graph_cache_.size() >= 8) {
     return vision_forward_batch_impl(patches, grids);
   }
-  // Pre-populate RoPE cache outside capture!
-  (void)get_rope_cos_sin(grids[0].first, grids[0].second);
   const int32_t dev_idx = patches.get_device();
   std::unique_lock<std::shared_mutex> cap_lock(
       cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
@@ -492,17 +513,22 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
     vit_capture_stream_ = shared_dsv41_graph_capture_stream(dev_idx);
   }
   const auto& cap_stream = vit_capture_stream_.value();
-  // Wave 5B-0: clone static_patches BEFORE synchronizing orig_stream so cap_stream sees valid data!
+  // Pin RoPE (cos, sin) tensors on VitGraphEntry and clone static_patches BEFORE
+  // synchronizing orig_stream so cap_stream sees initialized buffers and rope_cache_.clear()
+  // can never free pointers baked into the captured MUSA graph!
   auto entry = std::make_unique<VitGraphEntry>();
+  std::tie(entry->rope_cos, entry->rope_sin) =
+      get_rope_cos_sin(grids[0].first, grids[0].second);
   entry->static_patches = patches.clone().contiguous();
   orig_stream.synchronize();
   cap_stream.synchronize();
   {
     c10::StreamGuard guard(cap_stream.unwrap());
     // 2 warmups
-    (void)vision_forward_batch_impl(entry->static_patches, grids);
-    torch::Tensor warmup_out =
-        vision_forward_batch_impl(entry->static_patches, grids);
+    (void)vision_forward_batch_impl(
+        entry->static_patches, grids, entry->rope_cos, entry->rope_sin);
+    torch::Tensor warmup_out = vision_forward_batch_impl(
+        entry->static_patches, grids, entry->rope_cos, entry->rope_sin);
     entry->static_out = torch::empty_like(warmup_out);
     warmup_out = torch::Tensor();
     cap_stream.synchronize();
@@ -513,8 +539,8 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch(
     entry->graph->capture_begin(vit_graph_pool_.value(),
                                 musaStreamCaptureModeThreadLocal);
     {
-      torch::Tensor cap_out =
-          vision_forward_batch_impl(entry->static_patches, grids);
+      torch::Tensor cap_out = vision_forward_batch_impl(
+          entry->static_patches, grids, entry->rope_cos, entry->rope_sin);
       entry->static_out.copy_(cap_out);
     }
     entry->graph->capture_end();
@@ -571,14 +597,24 @@ void DeepseekV41VisionImpl::ensure_tp2_weights_locked() const {
 
 torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2_impl(
     const torch::Tensor& patches,
-    const std::vector<std::pair<int64_t, int64_t>>& grids) const {
+    const std::vector<std::pair<int64_t, int64_t>>& grids,
+    const torch::Tensor& pinned_cos,
+    const torch::Tensor& pinned_sin) const {
   const int64_t heads = args_.mm_num_attention_heads();
   const int64_t half_h = heads / 2;
   const int64_t head_dim = args_.mm_hidden_size() / heads;
   const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
   const int64_t batch = static_cast<int64_t>(grids.size());
   const int64_t seq_len = grids[0].first * grids[0].second;
-  auto [cos_all, sin_all] = get_rope_cos_sin(grids[0].first, grids[0].second);
+  torch::Tensor cos_all;
+  torch::Tensor sin_all;
+  if (pinned_cos.defined() && pinned_sin.defined()) {
+    cos_all = pinned_cos;
+    sin_all = pinned_sin;
+  } else {
+    std::tie(cos_all, sin_all) =
+        get_rope_cos_sin(grids[0].first, grids[0].second);
+  }
 
   torch::Tensor x = torch::nn::functional::linear(
       patches,
@@ -645,7 +681,6 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
   if (vit_graph_cache_.size() >= 12) {
     return vision_forward_batch_tp2_impl(patches, grids);
   }
-  (void)get_rope_cos_sin(grids[0].first, grids[0].second);
   const int32_t dev_idx = patches.get_device();
   std::unique_lock<std::shared_mutex> cap_lock(
       cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
@@ -655,14 +690,17 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
   }
   const auto& cap_stream = vit_capture_stream_.value();
   auto entry = std::make_unique<VitGraphEntry>();
+  std::tie(entry->rope_cos, entry->rope_sin) =
+      get_rope_cos_sin(grids[0].first, grids[0].second);
   entry->static_patches = patches.clone().contiguous();
   orig_stream.synchronize();
   cap_stream.synchronize();
   {
     c10::StreamGuard guard(cap_stream.unwrap());
-    (void)vision_forward_batch_tp2_impl(entry->static_patches, grids);
-    torch::Tensor warmup_out =
-        vision_forward_batch_tp2_impl(entry->static_patches, grids);
+    (void)vision_forward_batch_tp2_impl(
+        entry->static_patches, grids, entry->rope_cos, entry->rope_sin);
+    torch::Tensor warmup_out = vision_forward_batch_tp2_impl(
+        entry->static_patches, grids, entry->rope_cos, entry->rope_sin);
     entry->static_out = torch::empty_like(warmup_out);
     warmup_out = torch::Tensor();
     cap_stream.synchronize();
@@ -673,8 +711,8 @@ torch::Tensor DeepseekV41VisionImpl::vision_forward_batch_tp2(
     entry->graph->capture_begin(vit_graph_pool_.value(),
                                 musaStreamCaptureModeThreadLocal);
     {
-      torch::Tensor cap_out =
-          vision_forward_batch_tp2_impl(entry->static_patches, grids);
+      torch::Tensor cap_out = vision_forward_batch_tp2_impl(
+          entry->static_patches, grids, entry->rope_cos, entry->rope_sin);
       entry->static_out.copy_(cap_out);
     }
     entry->graph->capture_end();
