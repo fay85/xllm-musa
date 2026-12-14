@@ -1120,45 +1120,6 @@ TEST_F(AclGraphExecutorTest, DpDecodeGraphReplayIgnoresRankLocalPaddingShape) {
   }
 }
 
-TEST_F(AclGraphExecutorTest, DpDecodeGraphRejectsInvalidRawTokenCounts) {
-  GraphConfigRestore config_restore;
-  ExecutionConfig::get_instance().graph_capture_sizes({4});
-  ExecutionConfig::get_instance().enable_graph_double_buffer(false);
-  ExecutionConfig::get_instance().enable_graph_mode_decode_no_padding(false);
-  options_.world_size(2)
-      .dp_size(2)
-      .enable_graph(true)
-      .max_seqs_per_batch(4)
-      .max_tokens_per_batch(16);
-  auto batch = CreateTestBatch();
-  ForwardInput input =
-      batch->prepare_forward_input(options_.num_speculative_tokens() + 1,
-                                   /*min_decoding_bach_size=*/0,
-                                   model_args_);
-  input = input.to(*device_, torch::kFloat32);
-  input.input_params.parallel.dp_global_token_nums = {4, 4};
-  input.input_params.parallel.dp_is_decode = {1, 1};
-  input.input_params.parallel.dp_ep_padding_data.attn_padding_idx(
-      torch::zeros({1}, torch::kInt32));
-  npu::AclGraphExecutorImpl executor(
-      model_.get(), model_args_, *device_, options_);
-
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  for (const std::vector<int32_t>& counts :
-       std::vector<std::vector<int32_t>>{{}, {3}, {0, 3, 1}}) {
-    input.input_params.parallel.raw_dp_global_token_nums = counts;
-    EXPECT_DEATH(
-        static_cast<void>(executor.run(
-            input.token_ids, input.positions, kv_caches_, input.input_params)),
-        "DP decode graph requires complete global raw token counts");
-  }
-  input.input_params.parallel.raw_dp_global_token_nums = {0, -1};
-  EXPECT_DEATH(
-      static_cast<void>(executor.run(
-          input.token_ids, input.positions, kv_caches_, input.input_params)),
-      "Global raw DP token counts must be nonnegative");
-}
-
 TEST_F(AclGraphExecutorTest, Qwen35DpDecodeGraphAdmission) {
   GraphConfigRestore config_restore;
   ExecutionConfig::get_instance().graph_capture_sizes({});

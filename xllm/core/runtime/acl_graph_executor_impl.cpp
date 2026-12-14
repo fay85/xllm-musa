@@ -144,14 +144,6 @@ bool uses_static_mtp_graph_task_variant(const ModelInputParams& params,
              static_cast<size_t>(batch_size);
 }
 
-uint64_t mix_graph_key(uint64_t hash, uint64_t value) {
-  value += 0x9e3779b97f4a7c15ull;
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
-  value ^= value >> 31;
-  return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2));
-}
-
 uint64_t adapter_aware_graph_key_impl(
     uint64_t base_key,
     const std::vector<uint64_t>& adapter_ids) {
@@ -233,18 +225,11 @@ uint64_t specialize_dp_ep_graph_key(uint64_t graph_key,
     // rank-local padding indices. Never substitute graph-padded counts here:
     // they no longer describe those raw views. All ranks must retain this
     // global metadata so capture/cache-hit decisions remain collective.
-    const auto& raw_token_counts = params.parallel.raw_dp_global_token_nums;
-    CHECK_EQ(raw_token_counts.size(), dp_token_counts.size())
-        << "DP decode graph requires complete global raw token counts";
-    const uint64_t graph_namespace = graph_key & ~kMlaGraphKeyPayloadMask;
-    graph_key &= kMlaGraphKeyPayloadMask;
-    graph_key = mix_graph_key(graph_key, 0x445045505f444543ull);
-    for (int32_t token_count : raw_token_counts) {
-      CHECK_GE(token_count, 0)
-          << "Global raw DP token counts must be nonnegative";
-      graph_key = mix_graph_key(graph_key, static_cast<uint64_t>(token_count));
-    }
-    return graph_namespace | (graph_key & kMlaGraphKeyPayloadMask);
+    return specialize_dp_ep_decode_graph_key(
+        graph_key,
+        kMlaGraphKeyPayloadMask,
+        dp_token_counts.size(),
+        params.parallel.raw_dp_global_token_nums);
   }
   if (!has_non_uniform_positive_dp_token_counts(dp_token_counts) ||
       !params.parallel.dp_ep_padding_data.attn_padding_idx().defined() ||

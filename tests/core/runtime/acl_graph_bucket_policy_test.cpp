@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "core/runtime/acl_graph_bucket_policy.h"
 
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <unordered_set>
 #include <vector>
@@ -216,6 +219,40 @@ TEST(AclGraphBucketPolicyUnitTest, ClampsTokenCaptureCapacityBeforeConversion) {
       npu::is_acl_graph_decode_token_capture_allowed(1, 0, 16, 16, 1, false));
   EXPECT_FALSE(
       npu::is_acl_graph_decode_token_capture_allowed(68, 4, 64, 16, 2, true));
+}
+
+TEST(AclGraphBucketPolicyUnitTest, DpDecodeGraphRejectsInvalidRawTokenCounts) {
+  class ScopedLogToStderr final {
+   public:
+    ScopedLogToStderr() : prev_(FLAGS_logtostderr) { FLAGS_logtostderr = true; }
+    ~ScopedLogToStderr() { FLAGS_logtostderr = prev_; }
+
+   private:
+    bool prev_;
+  } log_to_stderr;
+
+  constexpr uint64_t kPayloadMask = (1ull << 62) - 1;
+  constexpr uint64_t kBaseKey = 4;
+  constexpr size_t kDpSize = 2;
+
+  for (const std::vector<int32_t>& counts :
+       std::vector<std::vector<int32_t>>{{}, {3}, {0, 3, 1}}) {
+    EXPECT_DEATH(static_cast<void>(npu::specialize_dp_ep_decode_graph_key(
+                     kBaseKey, kPayloadMask, kDpSize, counts)),
+                 "DP decode graph requires complete global raw token counts");
+  }
+  EXPECT_DEATH(static_cast<void>(npu::specialize_dp_ep_decode_graph_key(
+                   kBaseKey, kPayloadMask, kDpSize, {0, -1})),
+               "Global raw DP token counts must be nonnegative");
+
+  constexpr uint64_t kNamespaceMask = 1ull << 62;
+  const uint64_t key_a = npu::specialize_dp_ep_decode_graph_key(
+      kNamespaceMask | kBaseKey, kPayloadMask, kDpSize, {1, 3});
+  const uint64_t key_b = npu::specialize_dp_ep_decode_graph_key(
+      kNamespaceMask | kBaseKey, kPayloadMask, kDpSize, {0, 4});
+  EXPECT_EQ(key_a & ~kPayloadMask, kNamespaceMask);
+  EXPECT_EQ(key_b & ~kPayloadMask, kNamespaceMask);
+  EXPECT_NE(key_a, key_b);
 }
 
 }  // namespace

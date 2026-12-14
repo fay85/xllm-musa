@@ -15,8 +15,12 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
+
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace xllm::npu {
 
@@ -142,6 +146,32 @@ inline bool is_acl_graph_decode_token_capture_allowed(
       dp_size,
       is_graph_warmup,
       num_decoding_tokens);
+}
+
+inline uint64_t mix_graph_key(uint64_t hash, uint64_t value) {
+  value += 0x9e3779b97f4a7c15ull;
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
+  value ^= value >> 31;
+  return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2));
+}
+
+inline uint64_t specialize_dp_ep_decode_graph_key(
+    uint64_t graph_key,
+    uint64_t payload_mask,
+    size_t dp_size,
+    const std::vector<int32_t>& raw_token_counts) {
+  CHECK_EQ(raw_token_counts.size(), dp_size)
+      << "DP decode graph requires complete global raw token counts";
+  const uint64_t graph_namespace = graph_key & ~payload_mask;
+  graph_key &= payload_mask;
+  graph_key = mix_graph_key(graph_key, 0x445045505f444543ull);
+  for (int32_t token_count : raw_token_counts) {
+    CHECK_GE(token_count, 0)
+        << "Global raw DP token counts must be nonnegative";
+    graph_key = mix_graph_key(graph_key, static_cast<uint64_t>(token_count));
+  }
+  return graph_namespace | (graph_key & payload_mask);
 }
 
 }  // namespace xllm::npu

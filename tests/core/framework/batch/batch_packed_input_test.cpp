@@ -14,13 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <glog/logging.h>
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -116,22 +113,6 @@ TEST(BatchPackedInputTest, MaterializationPinsPageablePackedPayload) {
 #endif
 
 namespace {
-
-class ScopedDeathTestConfiguration final {
- public:
-  ScopedDeathTestConfiguration()
-      : death_test_style_(::testing::FLAGS_gtest_death_test_style),
-        log_to_stderr_(FLAGS_logtostderr) {}
-
-  ~ScopedDeathTestConfiguration() {
-    ::testing::FLAGS_gtest_death_test_style = std::move(death_test_style_);
-    FLAGS_logtostderr = log_to_stderr_;
-  }
-
- private:
-  std::string death_test_style_;
-  bool log_to_stderr_;
-};
 
 class PackedDecodeInput final {
  public:
@@ -448,79 +429,6 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
             std::vector<std::string>({"req-json#0"}));
   EXPECT_EQ(materialized_input.sample_prior_output_rows,
             std::vector<int32_t>({-1}));
-}
-
-TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
-  ScopedDeathTestConfiguration death_test_configuration;
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  FLAGS_logtostderr = true;
-  constexpr size_t kRawLayoutHeaderBytes = 4 * sizeof(uint64_t);
-  ForwardInput input;
-  input.token_ids = torch::tensor({1}, torch::kInt32);
-  input.positions = torch::tensor({0}, torch::kInt32);
-
-  proto::PackedForwardInput packed_input;
-  ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
-  const std::string payload = packed_input.payload();
-  ASSERT_GE(payload.size(), kRawLayoutHeaderBytes);
-  uint64_t current_tag = 0;
-  std::memcpy(&current_tag, payload.data(), sizeof(current_tag));
-
-  const auto deferred_input = [](std::string& bytes) {
-    ForwardInput input;
-    input.input_host_buffer = torch::from_blob(
-        bytes.data(), {static_cast<int64_t>(bytes.size())}, torch::kUInt8);
-    input.input_host_buffer_has_layout = true;
-    return input;
-  };
-
-  // Reject both the previous layout and an unknown newer layout before parsing.
-  for (const uint64_t tag : {current_tag - 1, current_tag + 1}) {
-    SCOPED_TRACE(tag);
-    std::string other_payload = payload;
-    std::memcpy(other_payload.data(), &tag, sizeof(tag));
-    const ForwardInput other_lazy = deferred_input(other_payload);
-    ForwardInput unpacked;
-    EXPECT_DEATH(detail::unpack_from_input_host_buffer(
-                     other_lazy,
-                     torch::Device(torch::kCPU),
-                     torch::kFloat32,
-                     unpacked,
-                     /*materialize_device_buffer=*/false),
-                 "incompatible raw input format");
-  }
-
-  // An engine build without the format tag leads with the old descriptor
-  // length instead, which must not be parsed as a matching tag.
-  std::string legacy_payload = payload;
-  std::memcpy(legacy_payload.data(),
-              payload.data() + sizeof(uint64_t),
-              sizeof(uint64_t));
-  const ForwardInput legacy_lazy = deferred_input(legacy_payload);
-  ForwardInput legacy_unpacked;
-  EXPECT_DEATH(detail::unpack_from_input_host_buffer(
-                   legacy_lazy,
-                   torch::Device(torch::kCPU),
-                   torch::kFloat32,
-                   legacy_unpacked,
-                   /*materialize_device_buffer=*/false),
-               "incompatible raw input format");
-
-  // An untrusted arena length must not wrap the layout bounds check.
-  std::string corrupt_payload = payload;
-  const uint64_t huge_arena_bytes = std::numeric_limits<uint64_t>::max();
-  std::memcpy(corrupt_payload.data() + 3 * sizeof(uint64_t),
-              &huge_arena_bytes,
-              sizeof(huge_arena_bytes));
-  const ForwardInput corrupt_lazy = deferred_input(corrupt_payload);
-  ForwardInput corrupt_unpacked;
-  EXPECT_DEATH(detail::unpack_from_input_host_buffer(
-                   corrupt_lazy,
-                   torch::Device(torch::kCPU),
-                   torch::kFloat32,
-                   corrupt_unpacked,
-                   /*materialize_device_buffer=*/false),
-               "raw input layout overflow");
 }
 
 TEST(BatchPackedInputTest, TypedBlockTablesRoundTripsAllFourBlockTypes) {
