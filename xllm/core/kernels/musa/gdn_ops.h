@@ -57,6 +57,8 @@ struct MateGatedDeltaRulePrefillParams {
   // Packed token storage is a capacity; live device cu_seqlens may be shorter
   // and change between graph replays. Keep padding outside recurrent state.
   bool use_fixed_token_capacity = false;
+  // Qwen4 PD needs explicit ordering at the MATE prefill boundaries in eager.
+  bool synchronize_prefill = false;
 };
 
 struct MateGatedDeltaRuleDecodeParams {

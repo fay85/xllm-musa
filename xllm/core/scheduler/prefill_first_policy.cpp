@@ -163,10 +163,13 @@ void PrefillFirstPolicy::schedule(
               estimate_remaining_prefill_tokens(req, state, block_pool);
           const double wait_ms = std::max(
               0.0, absl::ToDoubleMilliseconds(now - req->created_time()));
-          const bool is_fast = rem <= max_chunk;
+          constexpr double kWaitLimitMs = 1500.0;
           const double score =
-              is_fast ? (static_cast<double>(rem) - 2.0 * wait_ms)
-                      : (static_cast<double>(max_chunk + rem) - 10.0 * wait_ms);
+              wait_ms >= kWaitLimitMs
+                  ? -std::numeric_limits<double>::infinity()
+                  : static_cast<double>(rem) - 2.0 * wait_ms +
+                        (rem > 2 * max_chunk ? static_cast<double>(max_chunk)
+                                             : 0.0);
           srpt_scores.emplace(req.get(),
                               std::floor(score / kPrefillScoreBucketWidth));
         }
@@ -331,9 +334,17 @@ void PrefillFirstPolicy::schedule(
     // Only preempt an in-progress cold chunk for a genuinely short single-step
     // request (<= min(max_chunk/2, 4096) tokens and at most half of rem_chunk),
     // preventing ~7K warm tails from starving 8K cold chunks.
+    constexpr double kWaitLimitMs = 1500.0;
     const size_t max_fast_preempt_tokens =
-        std::min<size_t>(max_chunk / 2, 4096);
-    const bool srpt_advantage = (rem_new * 2 <= rem_chunk);
+        std::min<size_t>(max_chunk * 2, 4096);
+    const bool srpt_advantage =
+        rem_new + 512 <= rem_chunk &&
+        absl::ToDoubleMilliseconds(
+            sched_now - state.chunk_queue.top()->created_time()) <
+            kWaitLimitMs &&
+        absl::ToDoubleMilliseconds(
+            sched_now - state.prefill_queue.top()->created_time()) <
+            kWaitLimitMs;
     if (rem_new > 0 && rem_new <= max_fast_preempt_tokens && srpt_advantage) {
       const size_t block_size = static_cast<size_t>(
           std::max<int32_t>(1, state.kv_cache_manager->block_size()));

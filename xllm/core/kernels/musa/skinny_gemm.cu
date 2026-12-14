@@ -314,6 +314,47 @@ __global__ void __launch_bounds__(kThreads)
   reinterpret_cast<uint4*>(out)[v] = pack_bf16x8(yf);
 }
 
+
+// 2b. Fused split + HC SiLU scale for packed [M, stride] down+inject GEMM output:
+// lowrank[r, 0..lowrank) = silu(down_inject[r, 0..lowrank) / hc_count)
+// injection[r, 0..hc_count) = down_inject[r, lowrank..lowrank+hc_count)
+__global__ void __launch_bounds__(kThreads)
+    qwen4_hc_split_silu_scale_kernel(
+        const __mt_bfloat16* __restrict__ down_inject,
+        __mt_bfloat16* __restrict__ lowrank_out,
+        __mt_bfloat16* __restrict__ injection_out,
+        int32_t rows,
+        int32_t in_stride,
+        int32_t lowrank,
+        int32_t hc_count,
+        float inv_hc) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t vecs = lowrank / kBf16PerVec;
+  const __mt_bfloat16* src_row =
+      down_inject + static_cast<int64_t>(row) * in_stride;
+  __mt_bfloat16* dst_lr = lowrank_out + static_cast<int64_t>(row) * lowrank;
+  for (int32_t v = tid; v < vecs; v += kThreads) {
+    const uint4 raw = reinterpret_cast<const uint4*>(src_row)[v];
+    float xf[8];
+    unpack_bf16x8(raw, xf);
+    float yf[8];
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const float scaled = xf[i] * inv_hc;
+      yf[i] = scaled * sigmoid_f32(scaled);
+    }
+    reinterpret_cast<uint4*>(dst_lr)[v] = pack_bf16x8(yf);
+  }
+  if (tid < hc_count) {
+    injection_out[static_cast<int64_t>(row) * hc_count + tid] =
+        src_row[lowrank + tid];
+  }
+}
+
 // 3. Fused HC gate mix:
 // out[r, h] = bf16(mean_{hc=0..HC-1}(fp32(normed[r, hc, h]) * sigmoid(fp32(gate[r, hc, h]))))
 __global__ void __launch_bounds__(kThreads)
@@ -576,6 +617,43 @@ torch::Tensor qwen4_hc_silu_scale(const torch::Tensor& hidden,
   return out;
 }
 
+
+std::pair<torch::Tensor, torch::Tensor> qwen4_hc_split_silu_scale(
+    const torch::Tensor& down_inject,
+    int64_t lowrank,
+    int64_t hc_count) {
+  auto flat = down_inject.reshape({-1, down_inject.size(-1)}).contiguous();
+  CHECK_EQ(flat.scalar_type(), torch::kBFloat16);
+  const int64_t rows = flat.size(0);
+  const int64_t in_stride = flat.size(1);
+  CHECK_GE(in_stride, lowrank + hc_count);
+  CHECK_EQ(lowrank % kBf16PerVec, 0);
+  CHECK_EQ(in_stride % kBf16PerVec, 0);
+  CHECK(is_16b_aligned(flat));
+
+  auto lowrank_out = torch::empty({rows, lowrank}, flat.options());
+  auto injection_out = torch::empty({rows, hc_count}, flat.options());
+  if (rows == 0) {
+    return {lowrank_out, injection_out};
+  }
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(flat));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  qwen4_hc_split_silu_scale_kernel<<<static_cast<int32_t>(rows),
+                                     kThreads,
+                                     0,
+                                     stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(flat.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(lowrank_out.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(injection_out.data_ptr<at::BFloat16>()),
+      static_cast<int32_t>(rows),
+      static_cast<int32_t>(in_stride),
+      static_cast<int32_t>(lowrank),
+      static_cast<int32_t>(hc_count),
+      1.0f / static_cast<float>(hc_count));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {lowrank_out, injection_out};
+}
+
 torch::Tensor qwen4_hc_gate_mix(const torch::Tensor& normed,
                                 const torch::Tensor& gate,
                                 int64_t hc_count) {
@@ -825,39 +903,38 @@ torch::Tensor qwen4_hc_up_gate_mix(const torch::Tensor& lowrank,
       reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>());
   const int32_t hc = static_cast<int32_t>(hc_count);
   const int32_t h = static_cast<int32_t>(hidden);
-  switch (rows) {
-    case 1:
-      qwen4_hc_up_gate_mix_k256_kernel<1>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 2:
-      qwen4_hc_up_gate_mix_k256_kernel<2>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 3:
-      qwen4_hc_up_gate_mix_k256_kernel<3>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 4:
-      qwen4_hc_up_gate_mix_k256_kernel<4>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 5:
-      qwen4_hc_up_gate_mix_k256_kernel<5>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 6:
-      qwen4_hc_up_gate_mix_k256_kernel<6>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 7:
-      qwen4_hc_up_gate_mix_k256_kernel<7>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
-    case 8:
-      qwen4_hc_up_gate_mix_k256_kernel<8>
-          <<<blocks, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, hc, h);
-      break;
+  const int64_t hyper = hc_count * hidden;
+  for (int64_t r0 = 0; r0 < rows; r0 += 8) {
+    const int64_t chunk = std::min<int64_t>(8, rows - r0);
+    const auto* lr_c = lr_ptr + r0 * 256;
+    const auto* n_c = n_ptr + r0 * hyper;
+    auto* o_c = o_ptr + r0 * hidden;
+    switch (chunk) {
+      case 1:
+        qwen4_hc_up_gate_mix_k256_kernel<1><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 2:
+        qwen4_hc_up_gate_mix_k256_kernel<2><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 3:
+        qwen4_hc_up_gate_mix_k256_kernel<3><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 4:
+        qwen4_hc_up_gate_mix_k256_kernel<4><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 5:
+        qwen4_hc_up_gate_mix_k256_kernel<5><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 6:
+        qwen4_hc_up_gate_mix_k256_kernel<6><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 7:
+        qwen4_hc_up_gate_mix_k256_kernel<7><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+      case 8:
+        qwen4_hc_up_gate_mix_k256_kernel<8><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
+        break;
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
@@ -883,115 +960,74 @@ __global__ void __launch_bounds__(skinny::kThreads)
         int32_t inject_cols,
         int32_t k,
         float inv_hc) {
-  constexpr int32_t kCols = 2;
-  constexpr int32_t kOutputs = kCols * kRows;
-  __shared__ float warp_partials[skinny::kWarps][kOutputs];
+  __shared__ float warp_partials[skinny::kWarps][kRows];
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid / skinny::kWarpThreads;
   const int32_t lane = tid % skinny::kWarpThreads;
-  const int32_t vectors = k / skinny::kBf16PerVector;
-
+  const int32_t col = static_cast<int32_t>(blockIdx.x);
   const int32_t total_cols = lowrank_cols + inject_cols;
-  const int32_t col_begin = static_cast<int32_t>(blockIdx.x) * kCols;
+  if (col >= total_cols) {
+    return;
+  }
 
-  uint4 weight_vec[skinny::kMaxVectorsPerThread][kCols];
-  uint4 input_vec[skinny::kMaxVectorsPerThread][kRows];
+  const int32_t vectors = k / skinny::kBf16PerVector;
+  const __mt_bfloat16* w_row =
+      col < lowrank_cols
+          ? (down_weight + static_cast<int64_t>(col) * k)
+          : (inject_weight + static_cast<int64_t>(col - lowrank_cols) * k);
+
+  float acc[kRows];
 #pragma unroll
-  for (int32_t i = 0; i < skinny::kMaxVectorsPerThread; ++i) {
-    const int32_t v = tid + i * skinny::kThreads;
-    const bool active = v < vectors;
+  for (int32_t r = 0; r < kRows; ++r) {
+    acc[r] = 0.0f;
+  }
+
+  for (int32_t v = tid; v < vectors; v += skinny::kThreads) {
     const int64_t offset = static_cast<int64_t>(v) * skinny::kBf16PerVector;
-#pragma unroll
-    for (int32_t c = 0; c < kCols; ++c) {
-      const int32_t col = col_begin + c;
-      if (active && col < total_cols) {
-        const __mt_bfloat16* w_row =
-            col < lowrank_cols
-                ? (down_weight + static_cast<int64_t>(col) * k)
-                : (inject_weight +
-                   static_cast<int64_t>(col - lowrank_cols) * k);
-        weight_vec[i][c] = *reinterpret_cast<const uint4*>(w_row + offset);
-      } else {
-        weight_vec[i][c] = make_uint4(0, 0, 0, 0);
-      }
-    }
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + offset));
+    float weight_f[skinny::kBf16PerVector];
+    skinny::unpack_bf16x8(wv, weight_f);
 #pragma unroll
     for (int32_t r = 0; r < kRows; ++r) {
-      input_vec[i][r] =
-          active ? *reinterpret_cast<const uint4*>(
-                       normed + static_cast<int64_t>(r) * k + offset)
-                 : make_uint4(0, 0, 0, 0);
-    }
-  }
-
-  float acc[kCols][kRows];
+      const uint4 iv = __ldg(reinterpret_cast<const uint4*>(
+          normed + static_cast<int64_t>(r) * k + offset));
+      float input_f[skinny::kBf16PerVector];
+      skinny::unpack_bf16x8(iv, input_f);
 #pragma unroll
-  for (int32_t c = 0; c < kCols; ++c) {
-#pragma unroll
-    for (int32_t r = 0; r < kRows; ++r) {
-      acc[c][r] = 0.0f;
-    }
-  }
-#pragma unroll
-  for (int32_t i = 0; i < skinny::kMaxVectorsPerThread; ++i) {
-#pragma unroll
-    for (int32_t c = 0; c < kCols; ++c) {
-      float weight_f[skinny::kBf16PerVector];
-      skinny::unpack_bf16x8(weight_vec[i][c], weight_f);
-#pragma unroll
-      for (int32_t r = 0; r < kRows; ++r) {
-        float input_f[skinny::kBf16PerVector];
-        skinny::unpack_bf16x8(input_vec[i][r], input_f);
-#pragma unroll
-        for (int32_t e = 0; e < skinny::kBf16PerVector; ++e) {
-          acc[c][r] += weight_f[e] * input_f[e];
-        }
+      for (int32_t e = 0; e < skinny::kBf16PerVector; ++e) {
+        acc[r] += weight_f[e] * input_f[e];
       }
     }
   }
 
 #pragma unroll
-  for (int32_t c = 0; c < kCols; ++c) {
+  for (int32_t r = 0; r < kRows; ++r) {
+    float val = acc[r];
 #pragma unroll
-    for (int32_t r = 0; r < kRows; ++r) {
-#pragma unroll
-      for (int32_t offset = skinny::kWarpThreads / 2; offset > 0;
-           offset >>= 1) {
-        acc[c][r] += __shfl_xor_sync(
-            0xffffffff, acc[c][r], offset, skinny::kWarpThreads);
-      }
+    for (int32_t offset = skinny::kWarpThreads / 2; offset > 0; offset >>= 1) {
+      val += __shfl_xor_sync(0xffffffff, val, offset, skinny::kWarpThreads);
     }
-  }
-  if (lane == 0) {
-#pragma unroll
-    for (int32_t c = 0; c < kCols; ++c) {
-#pragma unroll
-      for (int32_t r = 0; r < kRows; ++r) {
-        warp_partials[warp][c * kRows + r] = acc[c][r];
-      }
+    if (lane == 0) {
+      warp_partials[warp][r] = val;
     }
   }
   __syncthreads();
-  if (tid < kOutputs) {
-    const int32_t col = col_begin + tid / kRows;
-    const int32_t row = tid % kRows;
-    if (col < total_cols) {
-      float total = 0.0f;
+
+  if (tid < kRows) {
+    float sum = 0.0f;
 #pragma unroll
-      for (int32_t w = 0; w < skinny::kWarps; ++w) {
-        total += warp_partials[w][tid];
-      }
-      const __mt_bfloat16 bf16_val = __float2bfloat16_rn(total);
-      if (col < lowrank_cols) {
-        const float scaled = __bfloat162float(bf16_val) * inv_hc;
-        const float silu_val = scaled * sigmoid_f32(scaled);
-        lowrank_out[static_cast<int64_t>(row) * lowrank_cols + col] =
-            __float2bfloat16_rn(silu_val);
-      } else {
-        inject_out[static_cast<int64_t>(row) * inject_cols +
-                   (col - lowrank_cols)] = bf16_val;
-      }
+    for (int32_t w = 0; w < skinny::kWarps; ++w) {
+      sum += warp_partials[w][tid];
+    }
+    if (col < lowrank_cols) {
+      const float down_bf16 = __bfloat162float(__float2bfloat16_rn(sum));
+      const float silu_scaled = down_bf16 * sigmoid_f32(down_bf16) * inv_hc;
+      lowrank_out[static_cast<int64_t>(tid) * lowrank_cols + col] =
+          __float2bfloat16_rn(silu_scaled);
+    } else if (inject_out != nullptr) {
+      inject_out[static_cast<int64_t>(tid) * inject_cols +
+                 (col - lowrank_cols)] = __float2bfloat16_rn(sum);
     }
   }
 }
@@ -1049,7 +1085,7 @@ std::pair<torch::Tensor, torch::Tensor> qwen4_hc_down_silu_inject(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(normed));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int32_t total_cols = static_cast<int32_t>(lowrank_cols + inject_cols);
-  const int32_t blocks = (total_cols + 1) / 2;
+  const int32_t blocks = total_cols;
   const auto* n_ptr =
       reinterpret_cast<const __mt_bfloat16*>(normed.data_ptr<at::BFloat16>());
   const auto* d_ptr = reinterpret_cast<const __mt_bfloat16*>(
@@ -1068,39 +1104,45 @@ std::pair<torch::Tensor, torch::Tensor> qwen4_hc_down_silu_inject(
   const int32_t inj_c = static_cast<int32_t>(inject_cols);
   const int32_t k_i = static_cast<int32_t>(k);
 
-  switch (rows) {
-    case 1:
-      qwen4_hc_down_silu_inject_kernel<1><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 2:
-      qwen4_hc_down_silu_inject_kernel<2><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 3:
-      qwen4_hc_down_silu_inject_kernel<3><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 4:
-      qwen4_hc_down_silu_inject_kernel<4><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 5:
-      qwen4_hc_down_silu_inject_kernel<5><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 6:
-      qwen4_hc_down_silu_inject_kernel<6><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 7:
-      qwen4_hc_down_silu_inject_kernel<7><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
-    case 8:
-      qwen4_hc_down_silu_inject_kernel<8><<<blocks, skinny::kThreads, 0, stream>>>(
-          n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, lr_c, inj_c, k_i, inv_hc);
-      break;
+  for (int64_t r0 = 0; r0 < rows; r0 += 8) {
+    const int64_t chunk = std::min<int64_t>(8, rows - r0);
+    const auto* nc = n_ptr + r0 * k;
+    auto* loc = lo_ptr + r0 * lowrank_cols;
+    auto* ioc = has_inject ? (io_ptr + r0 * inject_cols) : nullptr;
+    switch (chunk) {
+      case 1:
+        qwen4_hc_down_silu_inject_kernel<1><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 2:
+        qwen4_hc_down_silu_inject_kernel<2><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 3:
+        qwen4_hc_down_silu_inject_kernel<3><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 4:
+        qwen4_hc_down_silu_inject_kernel<4><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 5:
+        qwen4_hc_down_silu_inject_kernel<5><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 6:
+        qwen4_hc_down_silu_inject_kernel<6><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 7:
+        qwen4_hc_down_silu_inject_kernel<7><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+      case 8:
+        qwen4_hc_down_silu_inject_kernel<8><<<blocks, skinny::kThreads, 0, stream>>>(
+            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
+        break;
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {lowrank_out, inject_out};

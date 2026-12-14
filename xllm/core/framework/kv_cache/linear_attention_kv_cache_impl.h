@@ -32,6 +32,9 @@ class LinearAttentionKVCacheImpl final : public KVCacheImpl {
 
   torch::Tensor get_conv_cache() const override;
   torch::Tensor get_ssm_cache() const override;
+  void allocate_ple_state(int64_t row_bytes);
+  torch::Tensor get_ple_state() const;
+  std::vector<KVCacheTensor> get_cache_tensors() const override;
 
   BlockTypeTensorMap get_block_type_tensors(BlockType type) const override;
   BlockTypeTensorMap get_block_type_tensors(
@@ -50,6 +53,7 @@ class LinearAttentionKVCacheImpl final : public KVCacheImpl {
  private:
   torch::Tensor conv_cache_;
   torch::Tensor ssm_cache_;
+  torch::Tensor ple_state_;
   std::vector<int64_t> conv_cache_shape_;
   std::vector<int64_t> ssm_cache_shape_;
 };

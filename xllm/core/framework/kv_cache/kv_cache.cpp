@@ -339,6 +339,17 @@ torch::Tensor KVCache::get_ssm_cache() const { return impl_->get_ssm_cache(); }
 
 torch::Tensor KVCache::get_swa_cache() const { return impl_->get_swa_cache(); }
 
+void KVCache::allocate_ple_state(int64_t row_bytes) {
+  auto* linear = dynamic_cast<LinearAttentionKVCacheImpl*>(impl_.get());
+  CHECK(linear != nullptr) << "PLE state requires a LINEAR cache layer.";
+  linear->allocate_ple_state(row_bytes);
+}
+
+torch::Tensor KVCache::get_ple_state() const {
+  auto* linear = dynamic_cast<const LinearAttentionKVCacheImpl*>(impl_.get());
+  return linear == nullptr ? torch::Tensor() : linear->get_ple_state();
+}
+
 BlockTypeTensorMap KVCache::get_block_type_tensors(BlockType type) const {
   return impl_->get_block_type_tensors(type);
 }

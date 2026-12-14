@@ -59,6 +59,32 @@ class Qwen4QSAImpl : public torch::nn::Module {
   void verify_loaded_weights(const std::string& prefix) const;
 
  private:
+  torch::Tensor attend_paged_graph(const torch::Tensor& query,
+                                   const torch::Tensor& index_query,
+                                   const torch::Tensor& index_cache,
+                                   const torch::Tensor& k_cache,
+                                   const torch::Tensor& v_cache,
+                                   const torch::Tensor& slots,
+                                   const AttentionMetadata& metadata);
+  torch::Tensor attend_piecewise_continuation(
+      const torch::Tensor& query,
+      const torch::Tensor& index_query,
+      const torch::Tensor& raw,
+      const torch::Tensor& index_cache,
+      const torch::Tensor& k_cache,
+      const torch::Tensor& v_cache,
+      const torch::Tensor& slots,
+      const AttentionMetadata& metadata);
+  torch::Tensor attend_paged_eager(const torch::Tensor& query,
+                                   const torch::Tensor& index_query,
+                                   const torch::Tensor& raw_index_key,
+                                   const torch::Tensor& key,
+                                   const torch::Tensor& value,
+                                   const torch::Tensor& index_cache,
+                                   const torch::Tensor& k_cache,
+                                   const torch::Tensor& v_cache,
+                                   const torch::Tensor& slots,
+                                   const AttentionMetadata& metadata);
   torch::Tensor attend_request(const torch::Tensor& query,
                                const torch::Tensor& key,
                                const torch::Tensor& value,
@@ -79,6 +105,7 @@ class Qwen4QSAImpl : public torch::nn::Module {
   int64_t q_size_ = 0;
   int64_t kv_size_ = 0;
   int64_t rotary_dim_ = 0;
+  bool use_mate_prefill_ = false;
   int64_t index_heads_ = 0;
   int64_t index_kv_heads_ = 0;
   int64_t index_head_dim_ = 0;

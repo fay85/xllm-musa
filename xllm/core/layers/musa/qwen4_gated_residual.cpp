@@ -115,7 +115,12 @@ torch::Tensor Qwen4GatedResidualImpl::normalize(
 
 Qwen4GatedResidualOut Qwen4GatedResidualImpl::mix(
     const torch::Tensor& streams) const {
-  auto normed = normalize(streams);
+  torch::Tensor normed;
+  if (prenormed_.defined()) {
+    normed = std::move(prenormed_);
+  } else {
+    normed = normalize(streams);
+  }
   const bool fused = can_use_fused_hc(normed, hidden_size_);
   Qwen4GatedResidualOut out;
   out.streams = streams;
@@ -126,6 +131,19 @@ Qwen4GatedResidualOut Qwen4GatedResidualImpl::mix(
     std::tie(lowrank, out.injection) =
         xllm::kernel::musa::qwen4_hc_down_silu_inject(
             normed, down_weight_, inj_w, hc_count_);
+  } else if (use_combine_ && down_inject_weight_.defined()) {
+    auto di = apply_weight(normed, down_inject_weight_);
+    if (fused && (lowrank_ % 8 == 0) && (di.size(-1) % 8 == 0)) {
+      std::tie(lowrank, out.injection) =
+          xllm::kernel::musa::qwen4_hc_split_silu_scale(
+              di, lowrank_, hc_count_);
+    } else {
+      auto down = di.narrow(-1, 0, lowrank_).contiguous();
+      lowrank = (fused && (down.numel() % 8 == 0))
+                    ? xllm::kernel::musa::qwen4_hc_silu_scale(down, hc_count_)
+                    : hc_silu_ref(down, hc_count_);
+      out.injection = di.narrow(-1, lowrank_, hc_count_).contiguous();
+    }
   } else {
     auto down = apply_weight(normed, down_weight_);
     lowrank = (fused && (down.numel() % 8 == 0))
@@ -176,6 +194,27 @@ torch::Tensor Qwen4GatedResidualImpl::combine(
   return mixed.to(dtype).reshape({-1, hc_count_ * hidden_size_});
 }
 
+torch::Tensor Qwen4GatedResidualImpl::combine_and_prenorm_next(
+    const torch::Tensor& streams,
+    const torch::Tensor& block_output,
+    const torch::Tensor& injection,
+    Qwen4GatedResidualImpl* next_hc) const {
+  if (next_hc != nullptr && can_use_fused_hc(streams, hidden_size_) &&
+      block_output.scalar_type() == torch::kBFloat16 &&
+      (!injection.defined() || injection.scalar_type() == torch::kBFloat16)) {
+    auto [mixed, normed] = xllm::kernel::musa::qwen4_hc_combine_and_norm(
+        streams,
+        block_output,
+        injection,
+        next_hc->norm_weight(),
+        next_hc->eps(),
+        hc_count_);
+    next_hc->set_prenormed(std::move(normed));
+    return mixed;
+  }
+  return combine(streams, block_output, injection);
+}
+
 Qwen4GatedResidualOut Qwen4GatedResidualImpl::combine_and_mix(
     const torch::Tensor& streams,
     const torch::Tensor& block_output,
@@ -194,6 +233,19 @@ Qwen4GatedResidualOut Qwen4GatedResidualImpl::combine_and_mix(
       std::tie(lowrank, out.injection) =
           xllm::kernel::musa::qwen4_hc_down_silu_inject(
               normed, down_weight_, inj_w, hc_count_);
+    } else if (use_combine_ && down_inject_weight_.defined()) {
+      auto di = apply_weight(normed, down_inject_weight_);
+      if ((lowrank_ % 8 == 0) && (di.size(-1) % 8 == 0)) {
+        std::tie(lowrank, out.injection) =
+            xllm::kernel::musa::qwen4_hc_split_silu_scale(
+                di, lowrank_, hc_count_);
+      } else {
+        auto down = di.narrow(-1, 0, lowrank_).contiguous();
+        lowrank = (down.numel() % 8 == 0)
+                      ? xllm::kernel::musa::qwen4_hc_silu_scale(down, hc_count_)
+                      : hc_silu_ref(down, hc_count_);
+        out.injection = di.narrow(-1, lowrank_, hc_count_).contiguous();
+      }
     } else {
       auto down = apply_weight(normed, down_weight_);
       lowrank = (down.numel() % 8 == 0)
@@ -258,6 +310,17 @@ void Qwen4GatedResidualImpl::load_state_dict(const StateDict& state_dict) {
                                  .to(inject_weight_.options()));
         inject_loaded_ = true;
       }
+    }
+  }
+  if (use_combine_ && down_loaded_ && inject_loaded_) {
+    const int64_t pad = (16 - ((lowrank_ + hc_count_) % 16)) % 16;
+    if (pad > 0) {
+      auto z = torch::zeros({pad, down_weight_.size(1)}, down_weight_.options());
+      down_inject_weight_ =
+          torch::cat({down_weight_, inject_weight_, z}, /*dim=*/0).contiguous();
+    } else {
+      down_inject_weight_ =
+          torch::cat({down_weight_, inject_weight_}, /*dim=*/0).contiguous();
     }
   }
 }

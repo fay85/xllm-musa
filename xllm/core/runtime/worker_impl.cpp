@@ -111,6 +111,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
 #endif
+#include "framework/kv_cache/cache_layout_builder.h"
 #include "util/tensor_helper.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
@@ -470,7 +471,24 @@ bool WorkerImpl::allocate_kv_cache_storage(
   const KVCacheCreateOptions layout_options =
       get_kv_cache_create_options(args, kv_cache_shape, is_spec_draft_);
   const bool enable_linear_attention = layout_options.enable_linear_attention();
-  const bool enable_lighting_indexer = args.index_n_heads() > 0;
+  const bool qwen4_paged_indexer = use_qwen4_paged_indexer(args);
+  if (qwen4_paged_indexer) {
+    CHECK_EQ(options_.cp_size(), 1) << "Qwen4 paged QSA requires CP1.";
+    CHECK_EQ(options_.kv_cache_dtype(), "auto");
+    if (options_.enable_disagg_pd()) {
+      // The INDEX tensor shares the KV block IDs and carries position columns.
+      // Only admit the unsharded PULL layout on both sides of the handoff.
+      CHECK_EQ(parallel_args_.world_size(), 1);
+      CHECK_EQ(parallel_args_.kv_split_size_effective(), 1);
+      CHECK(!options_.enable_pd_ooc());
+      CHECK(options_.instance_role() == InstanceRole::PREFILL ||
+            options_.instance_role() == InstanceRole::DECODE);
+      CHECK(kv_cache_shape.has_index_cache_shape());
+      CHECK(!kv_cache_shape.has_index_cache_scale_shape());
+    }
+  }
+  const bool enable_lighting_indexer =
+      args.index_n_heads() > 0 || qwen4_paged_indexer;
   // A model may be BOTH linear-attention (KDA layers) AND have a lighting
   // indexer (DSA layers) — e.g. glm5_next. create_kv_cache_impl dispatches
   // ONE impl per layer, each reading only its own shape, so coexistence is
@@ -575,7 +593,8 @@ bool WorkerImpl::allocate_kv_cache_storage(
       .tensor_allocator(std::move(tensor_allocator))
       .block_size(options_.block_size())
       .head_dim(args.head_dim())
-      .index_head_dim(std::max(args.index_head_dim(), 1))
+      .index_head_dim(qwen4_paged_indexer ? args.indexer_head_dim()
+                                          : std::max(args.index_head_dim(), 1))
       .window_size(std::max(args.window_size(), 1))
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
@@ -593,15 +612,35 @@ bool WorkerImpl::allocate_kv_cache_storage(
         !is_qwen4_moe_model_type(args.model_type()) ||
         (std::getenv("XLLM_MUSA_GDN_INT8_CKPT") != nullptr &&
          std::string(std::getenv("XLLM_MUSA_GDN_INT8_CKPT")) == "1");
-    const int64_t gdn_ckpt_slots = allow_int8_ckpt
-        ? resolve_musa_gdn_int8_ckpt_slots(
-              ::xllm::KVCacheConfig::get_instance().enable_prefix_cache(),
-              options_.instance_role(),
-              options_.is_draft_engine() || is_spec_draft_,
-              enable_linear_attention,
-              kv_cache_shape.has_kpool_tail_shape(),
-              ::xllm::KVCacheConfig::get_instance().max_linear_state_cache_slots())
-        : 0;
+    const int64_t gdn_ckpt_slots =
+        allow_int8_ckpt
+            ? resolve_musa_gdn_int8_ckpt_slots(
+                  ::xllm::KVCacheConfig::get_instance().enable_prefix_cache(),
+                  options_.instance_role(),
+                  options_.is_draft_engine() || is_spec_draft_,
+                  enable_linear_attention,
+                  kv_cache_shape.has_kpool_tail_shape(),
+                  ::xllm::KVCacheConfig::get_instance()
+                      .max_linear_state_cache_slots())
+            : 0;
+    if (is_qwen4_moe_model_type(args.model_type()) &&
+        options_.enable_disagg_pd() && !args.ple_layer_ids().empty()) {
+      CHECK_EQ(gdn_ckpt_slots, 0)
+          << "Qwen4 P/D PLE transfer requires uncompressed LINEAR state.";
+      if (options_.instance_role() != InstanceRole::PREFILL &&
+          options_.enable_graph()) {
+        CHECK(options_.instance_role() == InstanceRole::DECODE);
+        CHECK_EQ(parallel_args_.world_size(), 1);
+        CHECK_EQ(options_.cp_size(), 1);
+      }
+      const int64_t row_bytes =
+          xllm::layer::qwen4_ple_cache_row_bytes(args, dtype_);
+      for (const int32_t layer_id : args.ple_layer_ids()) {
+        CHECK_GT(layer_id, 0);
+        CHECK_LE(static_cast<size_t>(layer_id), kv_caches_.size());
+        kv_caches_[layer_id - 1].allocate_ple_state(row_bytes);
+      }
+    }
     if (gdn_ckpt_slots > 0) {
       xllm::kernel::musa::init_gdn_int8_checkpoint_pool(kv_caches_,
                                                         gdn_ckpt_slots);
@@ -957,6 +996,10 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
       if (decoded.kind == musa::DeepseekV4PrefixTransferKind::GDN_HOST_DEMOTE) {
         xllm::kernel::musa::demote_gdn_int8_checkpoint_to_host(
             kv_caches_, decoded.src_block_id, decoded.dst_block_id);
+        if (is_qwen4_moe_model_type(args.model_type())) {
+          xllm::layer::qwen4_ple_copy_prefix_checkpoint(decoded.src_block_id,
+                                                        decoded.dst_block_id);
+        }
       }
     }
     for (const BlockTransferInfo& transfer : params.block_copy.swap_blocks) {
@@ -967,7 +1010,8 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
         xllm::kernel::musa::store_gdn_int8_checkpoint(
             kv_caches_, decoded.src_block_id, decoded.dst_block_id);
         if (is_qwen4_moe_model_type(args.model_type())) {
-          xllm::layer::qwen4_ple_save_prefix_checkpoint(decoded.dst_block_id);
+          xllm::layer::qwen4_ple_save_prefix_checkpoint(decoded.src_block_id,
+                                                        decoded.dst_block_id);
         }
       }
     }
@@ -994,12 +1038,19 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
           xllm::kernel::musa::restore_gdn_int8_checkpoint(
               kv_caches_, write_id, read_id);
           if (is_qwen4_moe_model_type(args.model_type())) {
-            xllm::layer::qwen4_ple_restore_prefix_checkpoint(read_id);
+            xllm::layer::qwen4_ple_restore_prefix_checkpoint(read_id, write_id);
           }
           effective_read_ids[row] = write_id;
           const auto mbegin =
               params.linear_state_validity_mask.begin() + row * repeat;
           std::fill(mbegin, mbegin + repeat, 1);
+        } else if (is_qwen4_moe_model_type(args.model_type()) &&
+                   !options_.enable_disagg_pd() && read_id > 0 &&
+                   read_id != params.embedding.linear_state_ids[row] &&
+                   repeat > 0 &&
+                   params.linear_state_validity_mask[row * repeat] != 0) {
+          xllm::layer::qwen4_ple_copy_live_state(
+              read_id, params.embedding.linear_state_ids[row]);
         }
       }
       if (reads_distinct_state &&
@@ -1026,17 +1077,26 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   }
 #endif
 #if defined(USE_MUSA)
-  if (is_qwen4_moe_model_type(args.model_type()) && is_prefill &&
-      !params.is_spec_verify && !params.embedding.linear_state_read_ids.empty() &&
+  if (is_qwen4_moe_model_type(args.model_type()) &&
+      !options_.enable_disagg_pd() &&
+      !params.embedding.linear_state_read_ids.empty() &&
       params.embedding.linear_state_read_ids.size() ==
           params.embedding.linear_state_ids.size()) {
-    const int32_t read_id = params.embedding.linear_state_read_ids[0];
-    const int32_t write_id = params.embedding.linear_state_ids[0];
-    const bool has_valid_state =
-        !params.linear_state_validity_mask.empty() &&
-        params.linear_state_validity_mask[0] != 0;
-    if (has_valid_state && read_id > 0 && read_id != write_id) {
-      xllm::layer::qwen4_ple_restore_prefix_checkpoint(read_id);
+    const size_t n = params.embedding.linear_state_ids.size();
+    const size_t repeat = params.linear_state_validity_mask.empty()
+                              ? 0
+                              : params.linear_state_validity_mask.size() / n;
+    for (size_t row = 0; row < n; ++row) {
+      const int32_t read_id = params.embedding.linear_state_read_ids[row];
+      const int32_t write_id = params.embedding.linear_state_ids[row];
+      const bool has_valid_state =
+          repeat > 0 && params.linear_state_validity_mask[row * repeat] != 0;
+      if (has_valid_state && read_id > 0 && read_id != write_id) {
+        // The uncompressed LINEAR allocator retains the source live slot
+        // while the chunk, decode boundary, or prefix-cache entry references
+        // it.
+        xllm::layer::qwen4_ple_copy_live_state(read_id, write_id);
+      }
     }
   }
 #endif
@@ -2375,12 +2435,24 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
   if (options_.enable_speculative_decode() && !options_.is_draft_engine() &&
       is_qwen4_moe_model_type(args.model_type()) &&
       SpeculativeConfig::is_mtp_algorithm(speculative_algorithm)) {
-    CHECK_EQ(options_.max_seqs_per_batch(), 1)
-        << "Qwen4 MTP currently needs single-sequence PLE state";
-    CHECK_EQ(parallel_args_.world_size(), 1)
-        << "Qwen4 MTP is currently supported on one MUSA GPU";
-    CHECK(!options_.enable_disagg_pd())
-        << "Qwen4 MTP PLE state requires local prefill (disagg PD unsupported)";
+    // Qwen4 PLE maintains per-slot state for batched MTP on Decode
+    // (world_size=1); on PREFILL (CP2), MTP spec verify does not run, only
+    // prefill + draft KV init.
+    if (options_.instance_role() != InstanceRole::PREFILL) {
+      CHECK_EQ(parallel_args_.world_size(), 1)
+          << "Qwen4 MTP decode is currently supported on one MUSA GPU";
+    }
+    if (options_.enable_disagg_pd()) {
+      if (options_.instance_role() == InstanceRole::PREFILL) {
+        CHECK_EQ(parallel_args_.world_size(), options_.cp_size());
+        CHECK(!options_.enable_schedule_overlap());
+      } else {
+        CHECK_EQ(options_.cp_size(), 1);
+        CHECK_EQ(parallel_args_.world_size(), 1);
+      }
+      CHECK_GE(options_.num_speculative_tokens(), 1);
+      CHECK_LE(options_.num_speculative_tokens(), 4);
+    }
     args.layers_to_capture({static_cast<int32_t>(args.n_layers()) - 1});
   }
 #endif

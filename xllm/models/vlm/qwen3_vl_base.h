@@ -277,6 +277,15 @@ class Qwen3VLForConditionalGenerationBase : public torch::nn::Module {
     return false;
   }
 
+  std::function<void()> prepare_decode_graph_step(
+      const torch::Tensor& tokens,
+      const ModelInputParams& params) {
+    if constexpr (detail::has_prepare_decode_graph_step<LanguageModel>::value) {
+      return language_model_->prepare_decode_graph_step(tokens, params);
+    }
+    return {};
+  }
+
   layer::LmHead get_lm_head() { return language_model_->get_lm_head(); }
   void set_lm_head(layer::LmHead& head) { language_model_->set_lm_head(head); }
 

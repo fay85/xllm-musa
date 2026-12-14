@@ -76,6 +76,16 @@ class CausalVLMImpl : public CausalVLM {
     return CausalLM::supports_mla_graph_kv_bucketing();
   }
 
+  std::function<void()> prepare_decode_graph_step(
+      const torch::Tensor& tokens,
+      const ModelInputParams& params) override {
+    if constexpr (detail::has_prepare_decode_graph_step<Model>::value) {
+      return model_->prepare_decode_graph_step(tokens, params);
+    } else {
+      return CausalLM::prepare_decode_graph_step(tokens, params);
+    }
+  }
+
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& seleted_idxes) override {
     if constexpr (detail::has_pooler<Model>::value) {

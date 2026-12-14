@@ -44,44 +44,119 @@ class Qwen4PLEImpl : public torch::nn::Module {
                         const std::vector<int32_t>& cu_seqlens,
                         const torch::Tensor& positions,
                         bool is_spec_verify = false,
-                        int32_t restore_ckpt_id = -1,
-                        int32_t save_ckpt_id = -1);
-  void save_prefix_checkpoint(int32_t ckpt_id);
-  void restore_prefix_checkpoint(int32_t ckpt_id);
+                        const std::vector<int32_t>& slot_ids = {});
+  torch::Tensor forward_with_cache(const torch::Tensor& streams,
+                                   const torch::Tensor& input_ids,
+                                   const std::vector<int32_t>& cu_seqlens,
+                                   const torch::Tensor& positions,
+                                   const std::vector<int32_t>& write_ids,
+                                   const std::vector<int32_t>& read_ids,
+                                   const std::vector<int32_t>& kv_cu_seqlens,
+                                   const torch::Tensor& cache,
+                                   bool is_spec_verify);
 
-  void prepare_decode_graph_step(const torch::Tensor& cpu_tokens,
-                                 int64_t position);
-  torch::Tensor forward_decode_graph(const torch::Tensor& streams);
-  void commit_decode_graph_step(const torch::Tensor& cpu_tokens,
-                                int64_t position,
+  torch::Tensor warmup_prefill(const torch::Tensor& streams,
+                               const torch::Tensor& tokens,
+                               const std::vector<int32_t>& cu_seqlens,
+                               const torch::Tensor& positions,
+                               const std::vector<int32_t>& slot_ids);
+  void copy_live_state(int32_t src_slot_id, int32_t dst_slot_id);
+  void save_prefix_checkpoint(int32_t src_slot_id, int32_t dst_ckpt_id);
+  void copy_prefix_checkpoint(int32_t src_ckpt_id, int32_t dst_ckpt_id);
+  void restore_prefix_checkpoint(int32_t src_ckpt_id, int32_t dst_slot_id);
+
+  void prepare_decode_graph_step(const torch::Tensor& tokens,
+                                 const std::vector<int32_t>& slot_ids,
+                                 const std::vector<int64_t>& seq_positions,
+                                 int32_t tokens_per_seq,
+                                 int32_t padded_num_tokens);
+  torch::Tensor forward_decode_graph(const torch::Tensor& streams,
+                                     const torch::Tensor& cache);
+  void commit_decode_graph_step(const std::vector<int32_t>& slot_ids,
+                                const std::vector<int64_t>& seq_positions,
+                                int32_t tokens_per_seq,
                                 bool is_spec_verify);
+  void run_ple_lookup();
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix) const;
 
  private:
-  void advance_history(int64_t position);
+  struct SlotState {
+    torch::Tensor context_tokens;
+    torch::Tensor conv_history;
+    int64_t pending_position = 0;
+    torch::Tensor pending_tokens;
+    torch::Tensor pending_conv;
+  };
 
-  torch::Tensor compute_ngram_ids(const torch::Tensor& input_ids,
-                                  const std::vector<int32_t>& cu_seqlens,
-                                  const torch::Tensor& context) const;
+  struct GraphSlotBuffers {
+    torch::Tensor pd_cache;
+    torch::Tensor embedding;         // [padded_tokens, embed_dim_] on GPU
+    torch::Tensor embedding_pinned;  // [padded_tokens, embed_dim_] pinned CPU
+    torch::Tensor tokens_pinned;     // [padded_tokens] int64 pinned CPU
+    torch::Tensor history;           // [num_seqs, state_len_, hyper] on GPU
+    torch::Tensor conv_input;        // [padded_tokens, hyper] on GPU
+    int32_t tokens_per_seq = 1;
+    int32_t num_seqs = 1;
+  };
+
+  struct AsyncLookupState {
+    uint64_t key = 0;
+    std::vector<int32_t> slot_ids;
+    std::vector<int64_t> seq_positions;
+    int32_t tokens_per_seq = 1;
+    int32_t padded_num_tokens = 1;
+    int32_t tok_numel = 0;
+    bool tok_is_i32 = false;
+  };
+
+  torch::Tensor forward_impl(const torch::Tensor& streams,
+                             const torch::Tensor& input_ids,
+                             const std::vector<int32_t>& cu_seqlens,
+                             const torch::Tensor& positions,
+                             bool is_spec_verify,
+                             const std::vector<int32_t>& slot_ids,
+                             const std::vector<int32_t>& read_ids,
+                             const std::vector<int32_t>& kv_cu_seqlens,
+                             const torch::Tensor& cache);
+  void restore_cache(SlotState& state,
+                     const torch::Tensor& cache,
+                     int32_t read_id,
+                     int32_t slot,
+                     int64_t position,
+                     bool verify);
+  void save_cache(const SlotState& state,
+                  const torch::Tensor& cache,
+                  int32_t slot,
+                  int64_t position) const;
+  void advance_history(SlotState& st, int64_t position);
+  void remember_context(SlotState& st, const torch::Tensor& token_ids);
+  void remember_conv(SlotState& st, const torch::Tensor& conv_input);
+  void save_interior_checkpoints(const SlotState& st,
+                                 int32_t slot_id,
+                                 bool context_continues,
+                                 bool conv_continues,
+                                 const torch::Tensor& seq_ids,
+                                 const torch::Tensor& seq_conv);
+
+  torch::Tensor compute_ngram_ids_for_seq(const torch::Tensor& token_ids,
+                                          const torch::Tensor& context) const;
   torch::Tensor embed(const torch::Tensor& ngram_ids) const;
-  torch::Tensor apply_embedding(const torch::Tensor& streams,
-                                const torch::Tensor& embedded,
-                                const std::vector<int32_t>& cu_seqlens,
-                                const torch::Tensor& history,
-                                torch::Tensor* conv_input) const;
   torch::Tensor gate(const torch::Tensor& key,
                      const torch::Tensor& value,
                      const torch::Tensor& streams,
                      torch::Tensor* conv_input) const;
-  torch::Tensor short_conv(const torch::Tensor& conv_input,
-                           const torch::Tensor& gated,
-                           const torch::Tensor& streams,
-                           const std::vector<int32_t>& cu_seqlens,
-                           const torch::Tensor& history) const;
-  void remember_context(const torch::Tensor& token_ids);
-  void remember_conv(const torch::Tensor& conv_input);
+  torch::Tensor short_conv_seq(const torch::Tensor& conv_input,
+                               const torch::Tensor& gated,
+                               const torch::Tensor& streams,
+                               const torch::Tensor& history) const;
+  torch::Tensor short_conv_batched(const torch::Tensor& conv_input,
+                                   const torch::Tensor& gated,
+                                   const torch::Tensor& streams,
+                                   const torch::Tensor& history_3d,
+                                   int32_t num_seqs,
+                                   int32_t tokens_per_seq) const;
 
   int64_t hc_count_ = 0;
   int64_t hidden_size_ = 0;
@@ -118,31 +193,37 @@ class Qwen4PLEImpl : public torch::nn::Module {
   bool norm_query_loaded_ = false;
   bool norm_conv_loaded_ = false;
   bool conv_loaded_ = false;
+
+  // Per-slot active state (keyed by linear_state_id; fallback slot 0).
+  std::unordered_map<int32_t, SlotState> slot_states_;
+
   struct PrefixCheckpoint {
     torch::Tensor context_tokens;
     torch::Tensor conv_history;
   };
-  // Keyed by linear state logical checkpoint ID (for prefix cache reuse).
+  // Keyed by linear state logical checkpoint block ID.
   std::unordered_map<int32_t, PrefixCheckpoint> prefix_checkpoints_;
-  // One active sequence. A forward whose first position is 0 starts over.
-  torch::Tensor context_tokens_;
-  torch::Tensor conv_history_;
-  int64_t pending_position_ = 0;
-  torch::Tensor pending_tokens_;
-  torch::Tensor pending_conv_;
-  // Addresses are fixed across capture and replay. The staging history is
-  // read-only during capture warmup; the live history is committed on replay.
-  torch::Tensor graph_embedding_;
-  torch::Tensor graph_embedding_pinned_;
-  torch::Tensor graph_history_;
-  torch::Tensor graph_conv_input_;
+
+  // Per-(padded_num_tokens, tokens_per_seq) decode graph buffers.
+  std::unordered_map<uint64_t, GraphSlotBuffers> graph_buffers_;
+  uint64_t active_graph_key_ = 0;
+  AsyncLookupState async_lookup_state_;
 };
 TORCH_MODULE(Qwen4PLE);
 
-// Global hooks invoked by WorkerImpl / GDN checkpointing so PLE's n-gram
-// context and conv history stay synchronized with linear-state prefix caches.
-void qwen4_ple_save_prefix_checkpoint(int32_t ckpt_id);
-void qwen4_ple_restore_prefix_checkpoint(int32_t ckpt_id);
+void bind_qwen4_step_tokens(const torch::Tensor& tokens);
+const torch::Tensor& qwen4_step_tokens();
+void set_qwen4_graph_padded_num_tokens(int32_t padded_num_tokens,
+                                       bool capture_only,
+                                       const std::vector<int32_t>& read_ids);
+int32_t qwen4_graph_padded_num_tokens();
+int64_t qwen4_ple_cache_row_bytes(const ModelArgs& args,
+                                  torch::ScalarType dtype);
+void qwen4_ple_copy_live_state(int32_t src_slot_id, int32_t dst_slot_id);
+void qwen4_ple_save_prefix_checkpoint(int32_t src_slot_id, int32_t dst_ckpt_id);
+void qwen4_ple_copy_prefix_checkpoint(int32_t src_ckpt_id, int32_t dst_ckpt_id);
+void qwen4_ple_restore_prefix_checkpoint(int32_t src_ckpt_id,
+                                         int32_t dst_slot_id);
 
 }  // namespace layer
 }  // namespace xllm

@@ -51,6 +51,16 @@ class Qwen4GatedResidualImpl : public torch::nn::Module {
   Qwen4GatedResidualOut combine_and_mix(const torch::Tensor& streams,
                                         const torch::Tensor& block_output,
                                         const torch::Tensor& injection) const;
+  torch::Tensor combine_and_prenorm_next(
+      const torch::Tensor& streams,
+      const torch::Tensor& block_output,
+      const torch::Tensor& injection,
+      Qwen4GatedResidualImpl* next_hc) const;
+  void set_prenormed(torch::Tensor normed) const {
+    prenormed_ = std::move(normed);
+  }
+  const torch::Tensor& norm_weight() const { return norm_weight_; }
+  double eps() const { return eps_; }
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix) const;
@@ -67,10 +77,12 @@ class Qwen4GatedResidualImpl : public torch::nn::Module {
   torch::Tensor down_weight_;
   torch::Tensor up_weight_;
   torch::Tensor inject_weight_;
+  torch::Tensor down_inject_weight_;
   bool norm_loaded_ = false;
   bool down_loaded_ = false;
   bool up_loaded_ = false;
   bool inject_loaded_ = false;
+  mutable torch::Tensor prenormed_;
 };
 TORCH_MODULE(Qwen4GatedResidual);
 

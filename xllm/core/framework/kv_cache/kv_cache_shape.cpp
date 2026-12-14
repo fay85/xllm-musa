@@ -101,7 +101,8 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& kv_cache_cap,
   kpool_layout_ = model_args.index_kpool_compress()
                       ? kv_cache_cap.kpool_layout()
                       : KPoolCacheLayout::PACKED;
-  const bool enable_lighting_indexer = model_args.index_n_heads() > 0;
+  const bool enable_lighting_indexer =
+      model_args.index_n_heads() > 0 || use_qwen4_paged_indexer(model_args);
   const bool enable_linear_attention = has_linear_attention_layers(model_args);
   // A model may be BOTH linear-attention (KDA layers need conv/ssm caches)
   // AND have a lighting indexer (DSA layers need an index cache) — e.g.
@@ -498,7 +499,10 @@ void KVCacheShape::init_index_cache_shape(const KVCacheCapacity& kv_cache_cap,
   // the cache). Models using the lightning_indexer op (DS V3.2 / glm5.2) keep
   // only k, so index_kpool_compress (false by default) gates the packed
   // width without affecting them.
-  const int64_t head_dim = model_args.index_head_dim();
+  const int64_t head_dim =
+      use_qwen4_paged_indexer(model_args)
+          ? model_args.indexer_head_dim() + kQwen4IndexPositionColumns
+          : model_args.index_head_dim();
   const int64_t cache_head_dim =
       model_args.index_kpool_compress() ? head_dim * 2 + 1 : head_dim;
   index_cache_shape_ = std::vector<int64_t>{

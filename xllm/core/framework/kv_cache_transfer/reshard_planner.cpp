@@ -1557,6 +1557,9 @@ bool append_identical_span_regions(const WorkerCacheLayoutManifest& source,
       regions.emplace_back(std::move(region));
     }
   }
+  // Identical layouts can still describe interleaved heads and conv slots.
+  // Fold them before binding, just as on the general overlap path.
+  fold_contiguous_templates(&regions);
   plan->regions = std::move(regions);
   return true;
 }

@@ -129,8 +129,8 @@ bool use_fp8_moe_gemv_decode(int64_t num_tokens,
       util::get_bool_env("XLLM_MUSA_FP8_MOE_GEMV_DECODE", default_enabled);
   static const int64_t max_tokens = std::clamp(
       util::get_int_env("XLLM_MUSA_FP8_MOE_GEMV_DECODE_MAX_TOKENS",
-                        kMaxFusedMoeAotDecodeTokens),
-      int64_t{1}, int64_t{16});
+                        int64_t{16}),
+      int64_t{1}, int64_t{32});
   return enabled && is_decode && num_tokens >= 1 && num_tokens <= max_tokens &&
          topk >= 1 && topk <= 8 && (hidden_size % 128 == 0) &&
          (intermediate_size % 128 == 0);
@@ -175,9 +175,11 @@ bool use_fused_moe_aot(int64_t num_tokens,
   return false;
 }
 
-bool use_chunked_fused_moe_aot(int64_t num_tokens, bool is_decode) {
-  static const bool enabled =
-      util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", true);
+bool use_chunked_fused_moe_aot(int64_t num_tokens,
+                               bool is_decode,
+                               bool default_enabled = true) {
+  const bool enabled =
+      util::get_bool_env("XLLM_MUSA_FUSED_MOE_AOT", default_enabled);
   if (!enabled || !is_decode || num_tokens <= kMaxFusedMoeAotDecodeTokens) {
     return false;
   }
@@ -959,7 +961,7 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
                          input_params.is_spec_verify;
   const bool is_prefill = !is_decode;
   int64_t chunk_tokens = kMaxChunkTokens;
-  if (use_fp8_ && use_chunked_fused_moe_aot(num_tokens, is_decode)) {
+  if (use_fp8_ && use_chunked_fused_moe_aot(num_tokens, is_decode, !is_qwen4_moe_)) {
     chunk_tokens = kMaxFusedMoeAotDecodeTokens;
   } else if (is_prefill && use_contiguous_bf16_moe_) {
     chunk_tokens = kMaxCompactBf16PrefillTokens;
@@ -985,7 +987,14 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
   {
     shared = shared_experts_->forward(hidden_states);
     if (use_fused_shared_expert_gate(
-            shared, hidden_states, shared_expert_gate_->weight)) {
+            shared, hidden_states, shared_expert_gate_->weight) &&
+        routed.is_contiguous() && routed.sizes() == shared.sizes() &&
+        routed.scalar_type() == shared.scalar_type()) {
+      xllm::kernel::musa::fused_shared_expert_gate_inplace(
+          shared, hidden_states, shared_expert_gate_->weight, routed);
+      return shared;
+    } else if (use_fused_shared_expert_gate(
+                   shared, hidden_states, shared_expert_gate_->weight)) {
       xllm::kernel::musa::fused_shared_expert_gate_inplace(
           shared, hidden_states, shared_expert_gate_->weight);
     } else {

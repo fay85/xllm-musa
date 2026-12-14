@@ -29,6 +29,7 @@ limitations under the License.
 #include "block_manager_impl.h"
 #include "composite_block_manager.h"
 #include "concurrent_block_manager_impl.h"
+#include "framework/model/model_args.h"
 #include "linear_state_block_manager.h"
 #include "sliding_window_block_manager.h"
 #include "util/env_var.h"
@@ -572,6 +573,19 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   KVCacheState& host_state = sequence->host_kv_state();
   bool queued_offload = false;
   size_t completed_tokens = hbm_state.kv_cache_tokens_num();
+  // Do not publish Host KV pages past the matching LINEAR checkpoint.
+  // Such pages can later be mixed with a checkpoint computed by another
+  // request whose continuation used a different number of rows.
+  if (options_.enable_disagg_pd() && !options_.instance_is_decode() &&
+      is_qwen4_moe_model_type(options_.model_type())) {
+    const auto linear = host_manager->leaf_entries().find(BlockType::LINEAR);
+    if (linear != host_manager->leaf_entries().end()) {
+      completed_tokens =
+          std::min(completed_tokens,
+                   hbm_state.num_cached_blocks(BlockType::LINEAR) *
+                       linear->second.leaf->block_size());
+    }
+  }
   size_t cache_unit_size = 0;
   const auto c128_entry = host_manager->leaf_entries().find(BlockType::C128);
   if (c128_entry != host_manager->leaf_entries().end()) {
@@ -688,7 +702,7 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
               : nullptr;
       if ((hbm_linear != nullptr && hbm_linear->num_ckpt_slots() > 0) ||
           (hbm_linear_it != hbm_composite->leaf_entries().end() &&
-           hbm_block.id() >=
+           hbm_block.id() >
                static_cast<int32_t>(
                    hbm_linear_it->second.leaf->num_total_blocks()))) {
         VLOG(1) << "[HostCache][LinearOffloadSkip] seq=" << sequence->seq_id()
@@ -963,10 +977,10 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
       }
       // Shared Host sources can restore multiple private HBM destinations.
       // Reference counts do not indicate whether a destination is initialized.
-      host_block.set_hash_value(hbm_block.get_immutable_hash_value());
+      hbm_block.set_hash_value(host_block.get_immutable_hash_value());
       load_infos.emplace_back(host_block.id(),
                               hbm_block.id(),
-                              hbm_block.get_immutable_hash_value(),
+                              host_block.get_immutable_hash_value(),
                               TransferType::H2D,
                               type);
     }

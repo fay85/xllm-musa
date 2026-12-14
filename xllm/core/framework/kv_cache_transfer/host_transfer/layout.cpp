@@ -56,8 +56,8 @@ void validate_role_id(KVCacheTensorRole::Value role) {
   CHECK_GE(static_cast<int32_t>(role),
            static_cast<int32_t>(KVCacheTensorRole::KEY))
       << "host KV role is invalid.";
-  CHECK_LE(static_cast<int32_t>(role),
-           static_cast<int32_t>(KVCacheTensorRole::COMPRESS_INDEX_STATE))
+  CHECK(role <= KVCacheTensorRole::COMPRESS_INDEX_STATE ||
+        role == KVCacheTensorRole::PLE_STATE)
       << "host KV role is invalid.";
 }
 

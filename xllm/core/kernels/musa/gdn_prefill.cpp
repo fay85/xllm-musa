@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <glog/logging.h>
+#include <musa_runtime_api.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -34,6 +35,19 @@ namespace kernel {
 namespace musa {
 
 namespace {
+
+void synchronize_gdn_prefill(const torch::Device& device,
+                             const MateGatedDeltaRulePrefillParams& params,
+                             int stage = 0) {
+  if (!params.synchronize_prefill || !is_torch_device(device) ||
+      is_stream_capturing()) {
+    return;
+  }
+  // Single stream-level sync after GDN kernel run() (stage == 2).
+  if (stage == 2) {
+    sync_current_stream(device);
+  }
+}
 
 inline torch::Tensor l2norm_last(const torch::Tensor& x, double eps) {
   return x / (x.pow(2).sum(-1, /*keepdim=*/true) + eps).sqrt();
@@ -705,6 +719,7 @@ torch::Tensor kkt_solve_mate_ffi(
   const int32_t num_chunks = static_cast<int32_t>(
       batch_size * ((num_tokens + chunk_size - 1) / chunk_size));
 
+  TvmffiStreamGuard stream_guard(key.device());
   auto main = get_function(uri, "main");
   main(to_ffi_tensor(key_input),
        to_ffi_tensor(beta_contig),
@@ -757,6 +772,7 @@ torch::Tensor kkt_solve_mate_ffi_varlen(
     a = torch::empty({1, num_tokens, num_v_heads, chunk_size}, key.options());
   }
 
+  TvmffiStreamGuard stream_guard(key.device());
   auto main = get_function(uri, "main");
   main(to_ffi_tensor(key_input),
        to_ffi_tensor(beta_contig),
@@ -1242,74 +1258,73 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           .fill_(static_cast<int32_t>(num_tokens));
     }
 
-    torch::Tensor a;
     torch::Tensor h0;
     torch::Tensor output;
     torch::Tensor final_state;
+    // Initialize state on the Torch stream before handing it to TVM-FFI.
+    if (params.initial_state.has_value() && params.initial_state->defined()) {
+      CHECK(params.initial_state->device() == query.device())
+          << "Mate GDN initial_state must be on the input device";
+      h0 = params.initial_state->scalar_type() == torch::kFloat32 &&
+                   params.initial_state->is_contiguous()
+               ? *params.initial_state
+               : params.initial_state->to(torch::kFloat32).contiguous();
+    } else {
+      h0 = torch::zeros(
+          {num_seqs, num_v_heads, head_v_dim, head_k_dim},
+          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+    }
+    CHECK_EQ(h0.size(0), num_seqs);
+    CHECK_EQ(h0.size(1), num_v_heads);
+    CHECK_EQ(h0.size(2), head_v_dim);
+    CHECK_EQ(h0.size(3), head_k_dim);
+    if (params.output.has_value() && params.output->defined()) {
+      output = *params.output;
+      CHECK_EQ(output.dim(), 4);
+      CHECK_EQ(output.size(0), 1);
+      CHECK_EQ(output.size(1), num_tokens);
+      CHECK_EQ(output.size(2), num_v_heads);
+      CHECK_EQ(output.size(3), head_v_dim);
+      CHECK(output.is_contiguous() && output.device() == value.device() &&
+            output.scalar_type() == value.scalar_type())
+          << "Mate GDN output must match value dtype/device and be "
+             "contiguous";
+    } else {
+      output = torch::empty({1, num_tokens, num_v_heads, head_v_dim},
+                            value.options());
+    }
+    if (params.use_fixed_token_capacity) {
+      output.zero_();
+    }
+    if (params.final_state.has_value() && params.final_state->defined()) {
+      final_state = *params.final_state;
+      CHECK_EQ(final_state.dim(), 4);
+      CHECK_EQ(final_state.size(0), num_seqs);
+      CHECK_EQ(final_state.size(1), num_v_heads);
+      CHECK_EQ(final_state.size(2), head_v_dim);
+      CHECK_EQ(final_state.size(3), head_k_dim);
+      CHECK(final_state.is_contiguous() &&
+            final_state.scalar_type() == torch::kFloat32 &&
+            final_state.device() == query.device())
+          << "Mate GDN final_state must be contiguous FP32 on the input "
+             "device";
+    } else {
+      final_state = torch::empty(
+          {num_seqs, num_v_heads, head_v_dim, head_k_dim},
+          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+    }
+
+    synchronize_gdn_prefill(query.device(), params, 0);
+    const auto a = kkt_solve(key,
+                             beta,
+                             kGdnChunkSize,
+                             cu_seqlens,
+                             kkt_cu_seqlens,
+                             params.kkt_output,
+                             use_strided_abi);
     {
       TvmffiStreamGuard stream_guard(query.device());
-      a = kkt_solve(key,
-                    beta,
-                    kGdnChunkSize,
-                    cu_seqlens,
-                    kkt_cu_seqlens,
-                    params.kkt_output,
-                    use_strided_abi);
-      if (params.initial_state.has_value() && params.initial_state->defined()) {
-        CHECK(params.initial_state->device() == query.device())
-            << "Mate GDN initial_state must be on the input device";
-        h0 = params.initial_state->scalar_type() == torch::kFloat32 &&
-                     params.initial_state->is_contiguous()
-                 ? *params.initial_state
-                 : params.initial_state->to(torch::kFloat32).contiguous();
-      } else {
-        h0 = torch::zeros({num_seqs, num_v_heads, head_v_dim, head_k_dim},
-                          torch::TensorOptions()
-                              .dtype(torch::kFloat32)
-                              .device(query.device()));
-      }
-      CHECK_EQ(h0.size(0), num_seqs);
-      CHECK_EQ(h0.size(1), num_v_heads);
-      CHECK_EQ(h0.size(2), head_v_dim);
-      CHECK_EQ(h0.size(3), head_k_dim);
-      if (params.output.has_value() && params.output->defined()) {
-        output = *params.output;
-        CHECK_EQ(output.dim(), 4);
-        CHECK_EQ(output.size(0), 1);
-        CHECK_EQ(output.size(1), num_tokens);
-        CHECK_EQ(output.size(2), num_v_heads);
-        CHECK_EQ(output.size(3), head_v_dim);
-        CHECK(output.is_contiguous() && output.device() == value.device() &&
-              output.scalar_type() == value.scalar_type())
-            << "Mate GDN output must match value dtype/device and be "
-               "contiguous";
-      } else {
-        output = torch::empty({1, num_tokens, num_v_heads, head_v_dim},
-                              value.options());
-      }
-      if (params.use_fixed_token_capacity) {
-        output.zero_();
-      }
-      if (params.final_state.has_value() && params.final_state->defined()) {
-        final_state = *params.final_state;
-        CHECK_EQ(final_state.dim(), 4);
-        CHECK_EQ(final_state.size(0), num_seqs);
-        CHECK_EQ(final_state.size(1), num_v_heads);
-        CHECK_EQ(final_state.size(2), head_v_dim);
-        CHECK_EQ(final_state.size(3), head_k_dim);
-        CHECK(final_state.is_contiguous() &&
-              final_state.scalar_type() == torch::kFloat32 &&
-              final_state.device() == query.device())
-            << "Mate GDN final_state must be contiguous FP32 on the input "
-               "device";
-      } else {
-        final_state =
-            torch::empty({num_seqs, num_v_heads, head_v_dim, head_k_dim},
-                         torch::TensorOptions()
-                             .dtype(torch::kFloat32)
-                             .device(query.device()));
-      }
-
+      synchronize_gdn_prefill(query.device(), params, 1);
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
@@ -1323,6 +1338,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(final_state),
           /*state_indices=*/to_ffi_tensor(cu_seqlens),
           /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+      synchronize_gdn_prefill(query.device(), params, 2);
     }
 
     if (pad_size > 0) {
@@ -1384,17 +1400,47 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     torch::Tensor h0;
     torch::Tensor output;
     torch::Tensor final_state;
+    // Initialize scratch state before the Torch-to-FFI stream handoff.
+    CHECK(ensure_tilelang_loader())
+        << "TileLang MUSA FFI loader required for Mate KKT reuse path";
+    a = ensure_scratch_tensor(
+        scratch.a,
+        {batch_size, num_tokens, num_v_heads, kGdnChunkSize},
+        key.options());
+    torch::Tensor key_input =
+        use_strided_abi || key.is_contiguous() ? key : key.contiguous();
+    auto beta_contig = beta.is_contiguous() ? beta : beta.contiguous();
+    if (params.initial_state.has_value() && params.initial_state->defined()) {
+      const auto& init = *params.initial_state;
+      CHECK(init.device() == query.device())
+          << "Mate GDN initial_state must be on the input device";
+      if (init.scalar_type() == torch::kFloat32 && init.is_contiguous()) {
+        h0 = init;
+      } else {
+        h0 = as_fp32_contig(init, scratch.h0);
+      }
+    } else {
+      h0 = ensure_scratch_tensor(
+          scratch.h0,
+          {batch_size, num_v_heads, head_v_dim, head_k_dim},
+          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+      h0.zero_();
+    }
+    CHECK_EQ(h0.size(0), batch_size);
+    CHECK_EQ(h0.size(1), num_v_heads);
+    CHECK_EQ(h0.size(2), head_v_dim);
+    CHECK_EQ(h0.size(3), head_k_dim);
+    output =
+        ensure_scratch_tensor(scratch.output,
+                              {batch_size, num_tokens, num_v_heads, head_v_dim},
+                              value.options());
+    final_state = ensure_scratch_tensor(
+        scratch.final_state,
+        {batch_size, num_v_heads, head_v_dim, head_k_dim},
+        torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+
     {
       TvmffiStreamGuard stream_guard(query.device());
-      CHECK(ensure_tilelang_loader())
-          << "TileLang MUSA FFI loader required for Mate KKT reuse path";
-      a = ensure_scratch_tensor(
-          scratch.a,
-          {batch_size, num_tokens, num_v_heads, kGdnChunkSize},
-          key.options());
-      torch::Tensor key_input =
-          use_strided_abi || key.is_contiguous() ? key : key.contiguous();
-      auto beta_contig = beta.is_contiguous() ? beta : beta.contiguous();
       const int32_t num_chunks = static_cast<int32_t>(
           batch_size * ((num_tokens + kGdnChunkSize - 1) / kGdnChunkSize));
       const std::string kkt_uri = get_mate_kkt_solve_uri(num_q_heads,
@@ -1402,42 +1448,13 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                                                          key.scalar_type(),
                                                          /*is_varlen=*/false,
                                                          use_strided_abi);
+      synchronize_gdn_prefill(query.device(), params);
       auto main = get_function(kkt_uri, "main");
       main(to_ffi_tensor(key_input),
            to_ffi_tensor(beta_contig),
            to_ffi_tensor(a),
            num_chunks);
-      if (params.initial_state.has_value() && params.initial_state->defined()) {
-        const auto& init = *params.initial_state;
-        CHECK(init.device() == query.device())
-            << "Mate GDN initial_state must be on the input device";
-        if (init.scalar_type() == torch::kFloat32 && init.is_contiguous()) {
-          h0 = init;
-        } else {
-          h0 = as_fp32_contig(init, scratch.h0);
-        }
-      } else {
-        h0 = ensure_scratch_tensor(
-            scratch.h0,
-            {batch_size, num_v_heads, head_v_dim, head_k_dim},
-            torch::TensorOptions()
-                .dtype(torch::kFloat32)
-                .device(query.device()));
-        h0.zero_();
-      }
-      CHECK_EQ(h0.size(0), batch_size);
-      CHECK_EQ(h0.size(1), num_v_heads);
-      CHECK_EQ(h0.size(2), head_v_dim);
-      CHECK_EQ(h0.size(3), head_k_dim);
-      output = ensure_scratch_tensor(
-          scratch.output,
-          {batch_size, num_tokens, num_v_heads, head_v_dim},
-          value.options());
-      final_state = ensure_scratch_tensor(
-          scratch.final_state,
-          {batch_size, num_v_heads, head_v_dim, head_k_dim},
-          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
-
+      synchronize_gdn_prefill(query.device(), params);
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
@@ -1451,6 +1468,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(final_state),
           /*state_indices=*/to_ffi_tensor(cu_seqlens),
           /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+      synchronize_gdn_prefill(query.device(), params);
     }
 
     if (pad_size > 0) {
@@ -1561,35 +1579,35 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
   torch::Tensor h0;
   torch::Tensor output;
   torch::Tensor final_state;
+  a = torch::empty({1, num_tokens, num_v_heads, kGdnChunkSize},
+                   query.options());
+  if (params.initial_state.has_value() && params.initial_state->defined()) {
+    CHECK(params.initial_state->device() == query.device())
+        << "Mate GDN initial_state must be on the input device";
+    h0 = params.initial_state->to(torch::kFloat32).contiguous();
+    CHECK_EQ(h0.dim(), 4) << "mate GDN prefill initial_state must be 4D";
+    CHECK_EQ(h0.size(0), num_seqs)
+        << "mate GDN prefill initial_state batch mismatch";
+    CHECK_EQ(h0.size(1), num_v_heads)
+        << "mate GDN prefill initial_state head mismatch";
+    CHECK_EQ(h0.size(2), head_v_dim)
+        << "mate GDN prefill initial_state V dim mismatch";
+    CHECK_EQ(h0.size(3), head_k_dim)
+        << "mate GDN prefill initial_state K dim mismatch";
+  } else {
+    h0 = torch::zeros(
+        {num_seqs, num_v_heads, head_v_dim, head_k_dim},
+        torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+  }
+  output =
+      torch::empty({1, num_tokens, num_v_heads, head_v_dim}, value.options());
+  final_state = torch::empty(
+      {num_seqs, num_v_heads, head_v_dim, head_k_dim},
+      torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+
   {
     TvmffiStreamGuard stream_guard(query.device());
     auto run = get_function(uri, "run");
-    a = torch::empty({1, num_tokens, num_v_heads, kGdnChunkSize},
-                     query.options());
-    if (params.initial_state.has_value() && params.initial_state->defined()) {
-      CHECK(params.initial_state->device() == query.device())
-          << "Mate GDN initial_state must be on the input device";
-      h0 = params.initial_state->to(torch::kFloat32).contiguous();
-      CHECK_EQ(h0.dim(), 4) << "mate GDN prefill initial_state must be 4D";
-      CHECK_EQ(h0.size(0), num_seqs)
-          << "mate GDN prefill initial_state batch mismatch";
-      CHECK_EQ(h0.size(1), num_v_heads)
-          << "mate GDN prefill initial_state head mismatch";
-      CHECK_EQ(h0.size(2), head_v_dim)
-          << "mate GDN prefill initial_state V dim mismatch";
-      CHECK_EQ(h0.size(3), head_k_dim)
-          << "mate GDN prefill initial_state K dim mismatch";
-    } else {
-      h0 = torch::zeros(
-          {num_seqs, num_v_heads, head_v_dim, head_k_dim},
-          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
-    }
-    output =
-        torch::empty({1, num_tokens, num_v_heads, head_v_dim}, value.options());
-    final_state = torch::empty(
-        {num_seqs, num_v_heads, head_v_dim, head_k_dim},
-        torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
-
     run(to_ffi_tensor(query),
         to_ffi_tensor(key),
         to_ffi_tensor(value),

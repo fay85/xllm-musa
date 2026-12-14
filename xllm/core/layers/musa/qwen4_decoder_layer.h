@@ -44,6 +44,10 @@ class Qwen4DecoderLayerImpl : public Qwen3HybridDecoderLayerModule {
   Qwen4DecoderLayerImpl(const ModelContext& context, int32_t layer_id);
 
   Qwen4PLEImpl* ple() { return ple_ ? ple_.get() : nullptr; }
+  Qwen4GatedResidualImpl* attn_hc() { return attn_hc_ ? attn_hc_.get() : nullptr; }
+  void set_next_attn_hc(Qwen4GatedResidualImpl* next_hc) {
+    next_attn_hc_ = next_hc;
+  }
 
   void load_state_dict(const StateDict& state_dict) override;
   void verify_loaded_weights(const std::string& prefix) const override;
@@ -64,6 +68,7 @@ class Qwen4DecoderLayerImpl : public Qwen3HybridDecoderLayerModule {
   Qwen3_5GatedDeltaNet linear_attn_{nullptr};
   Qwen4QSA self_attn_{nullptr};
   Qwen3_5FusedMoE moe_{nullptr};
+  Qwen4GatedResidualImpl* next_attn_hc_ = nullptr;
 };
 TORCH_MODULE(Qwen4DecoderLayer);
 

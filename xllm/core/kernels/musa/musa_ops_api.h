@@ -66,9 +66,55 @@ void active(torch::Tensor& output,
 
 void mul_sigmoid_gate_inplace(torch::Tensor& out, const torch::Tensor& gate);
 
-void fused_shared_expert_gate_inplace(torch::Tensor& shared_output,
-                                      const torch::Tensor& hidden_states,
-                                      const torch::Tensor& gate_weight);
+void scatter_qwen4_index_rows(const torch::Tensor& keys,
+                              const torch::Tensor& slots,
+                              const torch::Tensor& cache,
+                              const torch::Tensor& positions = {});
+
+std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_expand_prefill_indices(
+    const torch::Tensor& groups,
+    const torch::Tensor& row_positions,
+    const torch::Tensor& block_table,
+    int64_t page_size,
+    int32_t group_size,
+    bool pack_for_mate = false);
+
+torch::Tensor qwen4_qsa_reduce_prefill_scores(
+    const torch::Tensor& head_scores,
+    const torch::Tensor& query_positions,
+    int32_t group_size);
+
+torch::Tensor qwen4_qsa_paged_index_score(const torch::Tensor& index_query,
+                                          const torch::Tensor& index_cache,
+                                          const torch::Tensor& block_table,
+                                          const torch::Tensor& query_positions,
+                                          int64_t width,
+                                          int64_t groups,
+                                          int64_t page_size,
+                                          int32_t group_size,
+                                          int64_t index_head_dim);
+
+std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_expand_decode_indices(
+    const torch::Tensor& selected_groups,
+    const torch::Tensor& query_positions,
+    const torch::Tensor& valid_rows,
+    const torch::Tensor& block_table,
+    int64_t width,
+    int64_t page_size,
+    int32_t group_size);
+
+torch::Tensor qwen4_qsa_sparse_attention(const torch::Tensor& query,
+                                         const torch::Tensor& key,
+                                         const torch::Tensor& value,
+                                         const torch::Tensor& indices,
+                                         const torch::Tensor& valid,
+                                         double scale);
+
+void fused_shared_expert_gate_inplace(
+    torch::Tensor& shared_output,
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& gate_weight,
+    const std::optional<torch::Tensor>& add_residual = std::nullopt);
 
 void batch_prefill(const std::string& uri,
                    ffi::Array<int64_t> plan_info,
@@ -926,6 +972,11 @@ torch::Tensor qwen4_hc_grouped_gemma_rms_norm(const torch::Tensor& streams,
 
 torch::Tensor qwen4_hc_silu_scale(const torch::Tensor& hidden,
                                   int64_t hc_count);
+
+std::pair<torch::Tensor, torch::Tensor> qwen4_hc_split_silu_scale(
+    const torch::Tensor& down_inject,
+    int64_t lowrank,
+    int64_t hc_count);
 
 torch::Tensor qwen4_hc_gate_mix(const torch::Tensor& normed,
                                 const torch::Tensor& gate,

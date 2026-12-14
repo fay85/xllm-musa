@@ -104,6 +104,14 @@ IndexCacheFootprint estimate_index_cache_footprint(
     int64_t dtype_size,
     int64_t block_size,
     KPoolCacheLayout kpool_layout) {
+  if (use_qwen4_paged_indexer(model_args)) {
+    CHECK(!enable_indexer_cache_quantization)
+        << "Qwen4 paged QSA requires a model-dtype index cache.";
+    const int64_t bytes =
+        (model_args.indexer_head_dim() + kQwen4IndexPositionColumns) *
+        dtype_size;
+    return {bytes, bytes * block_size};
+  }
   if (model_args.index_n_heads() <= 0) {
     return {};
   }
@@ -285,6 +293,8 @@ int64_t conv_layout_spec_tokens(const ModelArgs& model_args,
   if (options.instance_role == InstanceRole::PREFILL &&
       !options.is_draft_engine && options.num_speculative_tokens > 0 &&
       (is_qwen3_5_target_model_type(model_args.model_type()) ||
+       model_args.model_type() == "qwen4_moe" ||
+       model_args.model_type() == "qwen4_moe_text" ||
        model_args.model_type() == "glm5_next" ||
        model_args.model_type() == "glm5_next_text")) {
     return options.num_speculative_tokens;
@@ -901,23 +911,22 @@ void init_standard_counts(const ModelArgs& model_args,
       (std::getenv("XLLM_MUSA_GDN_INT8_CKPT") != nullptr &&
        std::string(std::getenv("XLLM_MUSA_GDN_INT8_CKPT")) == "1");
   const bool use_musa_int8_ckpt =
-      allow_qwen4_int8 &&
-      is_musa_gdn_int8_checkpoint_enabled(
-          options.enable_prefix_cache,
-          options.instance_role,
-          options.is_draft_engine,
-          kv_cache_cap->num_linear_attention_layers() > 0,
-          kv_cache_cap->kpool_tail_slot_size() > 0);
+      allow_qwen4_int8 && is_musa_gdn_int8_checkpoint_enabled(
+                              options.enable_prefix_cache,
+                              options.instance_role,
+                              options.is_draft_engine,
+                              kv_cache_cap->num_linear_attention_layers() > 0,
+                              kv_cache_cap->kpool_tail_slot_size() > 0);
   if (use_musa_int8_ckpt) {
     const int64_t active_slots =
         resolve_musa_gdn_active_slots(options.max_seqs_per_batch);
-    int64_t ckpt_slots = resolve_musa_gdn_int8_ckpt_slots(
-        options.enable_prefix_cache,
-        options.instance_role,
-        options.is_draft_engine,
-        true,
-        false,
-        options.max_linear_state_cache_slots);
+    int64_t ckpt_slots =
+        resolve_musa_gdn_int8_ckpt_slots(options.enable_prefix_cache,
+                                         options.instance_role,
+                                         options.is_draft_engine,
+                                         true,
+                                         false,
+                                         options.max_linear_state_cache_slots);
     const int64_t head_k_dim = model_args.linear_key_head_dim();
     const int64_t head_v_dim = model_args.linear_value_head_dim();
     const int64_t conv_bytes =
@@ -948,11 +957,11 @@ void init_standard_counts(const ModelArgs& model_args,
     kv_cache_cap->linear_cache_size_in_bytes(
         active_total_bytes + ckpt_slots * ckpt_slot_total_bytes);
   } else {
-    int64_t num_linear_state_blocks = calculate_linear_state_blocks(
-        kv_cache_cap->cache_size_in_bytes(),
-        total_state_bytes,
-        full_cache_block_size_in_bytes,
-        effective_max_linear_state_cache_slots);
+    int64_t num_linear_state_blocks =
+        calculate_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
+                                      total_state_bytes,
+                                      full_cache_block_size_in_bytes,
+                                      effective_max_linear_state_cache_slots);
 #if defined(USE_NPU)
     if (is_qwen3_5_target_model_type(model_args.model_type()) &&
         kv_cache_cap->num_linear_attention_layers() > 0) {
@@ -1018,13 +1027,12 @@ bool is_musa_gdn_int8_checkpoint_enabled(bool enable_prefix_cache,
 #endif
 }
 
-int64_t resolve_musa_gdn_int8_ckpt_slots(
-    bool enable_prefix_cache,
-    InstanceRole instance_role,
-    bool is_draft_engine,
-    bool has_linear_attention,
-    bool has_kpool_tail,
-    int64_t max_linear_state_cache_slots) {
+int64_t resolve_musa_gdn_int8_ckpt_slots(bool enable_prefix_cache,
+                                         InstanceRole instance_role,
+                                         bool is_draft_engine,
+                                         bool has_linear_attention,
+                                         bool has_kpool_tail,
+                                         int64_t max_linear_state_cache_slots) {
   if (!is_musa_gdn_int8_checkpoint_enabled(enable_prefix_cache,
                                            instance_role,
                                            is_draft_engine,

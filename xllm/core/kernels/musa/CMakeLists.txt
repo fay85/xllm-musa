@@ -38,6 +38,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   activation.cu
   custom_all_reduce_ops.cu
   rope.cu
+  qwen4_qsa_sparse_attention.cu
   dit_rope.cu
   dit_fp8.cu
   dit_fp8_gemm.cpp

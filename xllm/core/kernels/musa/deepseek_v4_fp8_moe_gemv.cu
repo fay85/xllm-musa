@@ -78,8 +78,6 @@ __global__ void fp8_moe_w13_gemv_swiglu_kernel(
     int64_t intermediate,
     int64_t scale_k_cols,
     float swiglu_limit) {
-  __shared__ float gate_partials[kBlockN * kBlockK];
-  __shared__ float up_partials[kBlockN * kBlockK];
   const int32_t thread_n = threadIdx.x / kBlockK;
   const int32_t thread_k = threadIdx.x % kBlockK;
   const int64_t token = blockIdx.z;
@@ -100,42 +98,84 @@ __global__ void fp8_moe_w13_gemv_swiglu_kernel(
         static_cast<int64_t>(expert) * (2 * intermediate / 128) * scale_k_cols;
     const int64_t gate_row = output_n;
     const int64_t up_row = intermediate + output_n;
+    const c10::Float8_e4m3fn* w_gate =
+        weight + expert_weight_offset + gate_row * hidden;
+    const c10::Float8_e4m3fn* w_up =
+        weight + expert_weight_offset + up_row * hidden;
+    const float* s_gate =
+        weight_scale + expert_scale_offset + (gate_row / 128) * scale_k_cols;
+    const float* s_up =
+        weight_scale + expert_scale_offset + (up_row / 128) * scale_k_cols;
     for (int64_t column = static_cast<int64_t>(thread_k) * 16; column < hidden;
          column += static_cast<int64_t>(kBlockK) * 16) {
-      const int64_t scale_k = column / 128;
-      const float gate_scale =
-          weight_scale[expert_scale_offset + (gate_row / 128) * scale_k_cols +
-                       scale_k];
-      const float up_scale =
-          weight_scale[expert_scale_offset + (up_row / 128) * scale_k_cols +
-                       scale_k];
-      gate += bf16_fp8_dot16(
-          input_row + column,
-          weight + expert_weight_offset + gate_row * hidden + column,
-          gate_scale);
-      up += bf16_fp8_dot16(
-          input_row + column,
-          weight + expert_weight_offset + up_row * hidden + column,
-          up_scale);
+      scalar_t input_values[16];
+      uint8_t gate_w[16];
+      uint8_t up_w[16];
+      *reinterpret_cast<InputLoadVector*>(input_values) =
+          *reinterpret_cast<const InputLoadVector*>(input_row + column);
+      *reinterpret_cast<Fp8LoadVector*>(gate_w) =
+          *reinterpret_cast<const Fp8LoadVector*>(w_gate + column);
+      *reinterpret_cast<Fp8LoadVector*>(up_w) =
+          *reinterpret_cast<const Fp8LoadVector*>(w_up + column);
+      float dg = 0.0f;
+      float du = 0.0f;
+#pragma unroll
+      for (int32_t chunk = 0; chunk < 4; ++chunk) {
+        Half4 wg_h4;
+        Half4 wu_h4;
+        asm("CVT.RTE.DENORM.BST4 %0.f16, %1.e4m3;"
+            : "=R"(wg_h4)
+            : "R"(reinterpret_cast<float*>(gate_w)[chunk]));
+        asm("CVT.RTE.DENORM.BST4 %0.f16, %1.e4m3;"
+            : "=R"(wu_h4)
+            : "R"(reinterpret_cast<float*>(up_w)[chunk]));
+#pragma unroll
+        for (int32_t item = 0; item < 4; ++item) {
+          const float x = musa_convert_to_float(input_values[chunk * 4 + item]);
+          dg += x * static_cast<float>(wg_h4[item]);
+          du += x * static_cast<float>(wu_h4[item]);
+        }
+      }
+      const int64_t scale_k = column >> 7;
+      gate += s_gate[scale_k] * dg;
+      up += s_up[scale_k] * du;
     }
   }
-  gate_partials[threadIdx.x] = gate;
-  up_partials[threadIdx.x] = up;
-  __syncthreads();
-  if (thread_k == 0 && valid) {
-    gate = 0.0f;
-    up = 0.0f;
+  if constexpr (kBlockK == 32) {
 #pragma unroll
-    for (int32_t k = 0; k < kBlockK; ++k) {
-      gate += gate_partials[thread_n * kBlockK + k];
-      up += up_partials[thread_n * kBlockK + k];
+    for (int32_t offset = 16; offset > 0; offset >>= 1) {
+      gate += __shfl_xor_sync(0xffffffffU, gate, offset, 32);
+      up += __shfl_xor_sync(0xffffffffU, up, offset, 32);
     }
-    if (swiglu_limit > 0.0f) {
-      gate = fminf(gate, swiglu_limit);
-      up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+    if (thread_k == 0 && valid) {
+      if (swiglu_limit > 0.0f) {
+        gate = fminf(gate, swiglu_limit);
+        up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+      }
+      activated[assignment * intermediate + output_n] =
+          static_cast<scalar_t>((gate / (1.0f + expf(-gate))) * up);
     }
-    activated[assignment * intermediate + output_n] =
-        static_cast<scalar_t>((gate / (1.0f + expf(-gate))) * up);
+  } else {
+    __shared__ float gate_partials[kBlockN * kBlockK];
+    __shared__ float up_partials[kBlockN * kBlockK];
+    gate_partials[threadIdx.x] = gate;
+    up_partials[threadIdx.x] = up;
+    __syncthreads();
+    if (thread_k == 0 && valid) {
+      gate = 0.0f;
+      up = 0.0f;
+#pragma unroll
+      for (int32_t k = 0; k < kBlockK; ++k) {
+        gate += gate_partials[thread_n * kBlockK + k];
+        up += up_partials[thread_n * kBlockK + k];
+      }
+      if (swiglu_limit > 0.0f) {
+        gate = fminf(gate, swiglu_limit);
+        up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit);
+      }
+      activated[assignment * intermediate + output_n] =
+          static_cast<scalar_t>((gate / (1.0f + expf(-gate))) * up);
+    }
   }
 }
 
@@ -637,7 +677,9 @@ void dispatch_fp8_moe_tiles(
   const std::string route_group = group_env == nullptr ? "1" : group_env;
   CHECK(route_group == "1" || route_group == "4");
   // Preserve the N6 B1 target/draft paths; grouping is opt-in and large-M only.
-  if (route_group == "4" && input.size(0) >= 14 && input.size(0) <= 128) {
+  const char* min_m_env = std::getenv("XLLM_DSV4_MOE_ROUTE_GROUP_MIN_M");
+  const int64_t rg_min_m = min_m_env != nullptr ? std::atoll(min_m_env) : 18;
+  if (route_group == "4" && input.size(0) >= rg_min_m && input.size(0) <= 128) {
     launch_fp8_moe_grouped_routes<Scalar, Weight>(
         input, local_ids, topk_weights, w13, w13_scale, w2, w2_scale, limit,
         activated, routed_output, output, stream);
@@ -645,8 +687,8 @@ void dispatch_fp8_moe_tiles(
   }
   const char* w13_env = std::getenv("XLLM_DSV4_MOE_W13_TILE_N");
   const char* w2_env = std::getenv("XLLM_DSV4_MOE_W2_TILE_N");
-  const std::string w13_tile = w13_env == nullptr ? "4" : w13_env;
-  const std::string w2_tile = w2_env == nullptr ? "32" : w2_env;
+  const std::string w13_tile = w13_env == nullptr ? "8" : w13_env;
+  const std::string w2_tile = w2_env == nullptr ? "64" : w2_env;
   CHECK(w13_tile == "4" || w13_tile == "8" || w13_tile == "16");
   CHECK(w2_tile == "32" || w2_tile == "64" || w2_tile == "128");
   auto launch = [&](auto w13_tag, auto w2_tag) {

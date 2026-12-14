@@ -69,6 +69,12 @@ class Qwen3GatedDeltaNetBaseImpl : public torch::nn::Module {
                         KVCache& kv_cache,
                         const ModelInputParams& input_params);
 
+  torch::Tensor forward(const NormalizedHiddenStates& hidden_states,
+                        const AttentionMetadata& attn_metadata,
+                        KVCache& kv_cache,
+                        const ModelInputParams& input_params,
+                        bool synchronize_mate_prefill);
+
   // Whether forward() consumes NormalizedHiddenStates::fp8_values.
   virtual bool supports_fp8_input() const = 0;
 

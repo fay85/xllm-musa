@@ -508,6 +508,42 @@ TEST(ReshardPlannerTest, HomogeneousTpUsesTheSamePlanner) {
   run_copy_case(/*source_tp=*/2, /*destination_tp=*/2, /*global_heads=*/6);
 }
 
+TEST(ReshardPlannerTest, IdenticalInterleavedHeadsBindOneRangePerBlock) {
+  const auto source = make_head_manifest(
+      /*tp_rank=*/0, /*tp_size=*/1, /*global_heads=*/2, /*buffer_id=*/3, "src");
+  const auto destination = make_head_manifest(
+      /*tp_rank=*/0, /*tp_size=*/1, /*global_heads=*/2, /*buffer_id=*/7, "dst");
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(
+      ReshardPlanner().build_outgoing_plan(source, destination, &plan).ok());
+  KVTransferMapping mapping;
+  mapping.group_id = 7;
+  mapping.local_ids = {1, 3};
+  mapping.remote_ids = {2, 0};
+  std::vector<ByteRegion> regions;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind_pull(plan,
+                             {mapping},
+                             CacheNamespace::MAIN,
+                             /*layer_id=*/0,
+                             &regions,
+                             /*compact_strided_repeats=*/true)
+                  .ok());
+  ASSERT_EQ(regions.size(), 2U);
+  constexpr uint64_t kBlockBytes = 2 * kTokenCount;
+  for (const auto& region : regions) {
+    EXPECT_EQ(region.local_buffer_id, 7U);
+    EXPECT_EQ(region.remote_buffer_id, 3U);
+    EXPECT_EQ(region.length, kBlockBytes);
+    EXPECT_EQ(byte_region_repeats(region), 1U);
+    EXPECT_EQ(region.local_offset + region.remote_offset, 3 * kBlockBytes);
+  }
+  EXPECT_EQ(std::min(regions[0].local_offset, regions[1].local_offset),
+            kBlockBytes);
+  EXPECT_EQ(std::max(regions[0].local_offset, regions[1].local_offset),
+            3 * kBlockBytes);
+}
+
 TEST(ReshardPlannerTest, NonIntegerTpThreeToTwo) {
   run_copy_case(/*source_tp=*/3, /*destination_tp=*/2, /*global_heads=*/6);
 }

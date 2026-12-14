@@ -448,6 +448,16 @@ void HierarchyKVCacheTransfer::create_host_cache(CacheDomain* domain) {
                                   host_options,
                                   block_type,
                                   static_cast<int64_t>(group_caches.size()));
+    if (block_type == BlockType::LINEAR) {
+      for (const KVCache* cache : group_caches) {
+        const torch::Tensor state = cache->get_ple_state();
+        if (state.defined()) {
+          domain->host_caches_by_type.at(block_type)
+              ->allocate_ple_state(state.size(1));
+          break;
+        }
+      }
+    }
   }
 }
 

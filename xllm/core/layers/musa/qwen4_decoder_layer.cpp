@@ -15,14 +15,15 @@ limitations under the License.
 
 #include "layers/musa/qwen4_decoder_layer.h"
 
-#include "core/layers/musa/pcp_context.h"
-
 #include <glog/logging.h>
 
 #include <algorithm>
-
 #include <vector>
 
+#include "core/framework/config/disagg_pd_config.h"
+#include "core/kernels/musa/attention_runner.h"
+#include "core/kernels/musa/global_capture_instance.h"
+#include "core/layers/musa/pcp_context.h"
 #include "layers/musa/normalized_hidden_states.h"
 
 namespace xllm {
@@ -79,22 +80,20 @@ Qwen4DecoderLayerImpl::Qwen4DecoderLayerImpl(const ModelContext& context,
     }
   }
 
-  attn_hc_ = register_module(
-      "attn_hyper_connection",
-      Qwen4GatedResidual(args.hc_count(),
-                         args.hidden_size(),
-                         args.hc_lowrank(),
-                         args.rms_norm_eps(),
-                         /*use_combine=*/true,
-                         options));
-  mlp_hc_ = register_module(
-      "mlp_hyper_connection",
-      Qwen4GatedResidual(args.hc_count(),
-                         args.hidden_size(),
-                         args.hc_lowrank(),
-                         args.rms_norm_eps(),
-                         /*use_combine=*/true,
-                         options));
+  attn_hc_ = register_module("attn_hyper_connection",
+                             Qwen4GatedResidual(args.hc_count(),
+                                                args.hidden_size(),
+                                                args.hc_lowrank(),
+                                                args.rms_norm_eps(),
+                                                /*use_combine=*/true,
+                                                options));
+  mlp_hc_ = register_module("mlp_hyper_connection",
+                            Qwen4GatedResidual(args.hc_count(),
+                                               args.hidden_size(),
+                                               args.hc_lowrank(),
+                                               args.rms_norm_eps(),
+                                               /*use_combine=*/true,
+                                               options));
   if (full_attention_) {
     CHECK_GT(args.indexer_n_heads(), 0)
         << "Qwen4 full_attention layers are Qwen Sparse Attention";
@@ -158,36 +157,120 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
   (void)mrope_cos_sin;
   const auto& cu = input_params.attention.host.q_cu_seq_lens;
   musa_pcp::Context* pcp = attn_metadata.pcp_context;
-  const bool pcp_rows =
-      pcp != nullptr && x.size(0) != pcp->row_offsets.back();
+  const bool pcp_rows = pcp != nullptr && x.size(0) != pcp->row_offsets.back();
   if (ple_) {
     if (attn_metadata.enable_cuda_graph &&
         (input_params.meta.batch_forward_type.is_decode() ||
          input_params.is_spec_verify)) {
-      x = ple_->forward_decode_graph(x);
+      x = ple_->forward_decode_graph(x, kv_cache.get_ple_state());
+    } else if (xllm::kernel::musa::has_padded_piecewise_rows()) {
+      const auto& slot_ids = input_params.embedding.linear_state_ids;
+      CHECK_EQ(slot_ids.size(), 1);
+      if (xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+              .is_capturing()) {
+        using xllm::kernel::musa::piecewise_runner_tensor;
+        auto output = torch::empty_like(x);
+        auto input = piecewise_runner_tensor(x);
+        auto out = piecewise_runner_tensor(output);
+        const auto tokens = qwen4_step_tokens();
+        const auto ple_cache = kv_cache.get_ple_state();
+        const auto read_indices =
+            input_params.embedding.linear_state_read_indices;
+        xllm::kernel::musa::prefill_with_optional_piecewise_capture(
+            [this, input, out, tokens, positions, ple_cache, read_indices](
+                const xllm::kernel::musa::AttentionReplayParams& replay) {
+              const auto* live_slots = musa_pcp::single_checkpoint_slots();
+              CHECK(live_slots != nullptr);
+              if (ple_cache.defined()) {
+                // PD needs the serialized PLE row even when the next chunk
+                // switches to eager execution. Never reuse capture-time IDs.
+                CHECK_EQ(live_slots->size(), 1);
+                CHECK_EQ(input.size(0), replay.actual_num_tokens);
+                CHECK(replay.attn_metadata != nullptr);
+                const auto& lengths = replay.attn_metadata->kv_seq_lens_vec;
+                CHECK_EQ(lengths.size(), 1);
+                CHECK(read_indices.defined());
+                CHECK_EQ(read_indices.numel(), 1);
+                out.copy_(
+                    ple_->forward_with_cache(input,
+                                             tokens,
+                                             {},
+                                             positions,
+                                             *live_slots,
+                                             {read_indices.item<int32_t>()},
+                                             {0, lengths.front()},
+                                             ple_cache,
+                                             /*is_spec_verify=*/false));
+                return std::make_tuple(out, std::nullopt);
+              }
+              out.copy_(ple_->forward(input,
+                                      tokens,
+                                      {},
+                                      positions,
+                                      /*is_spec_verify=*/false,
+                                      *live_slots));
+              return std::make_tuple(out, std::nullopt);
+            },
+            output);
+        x = std::move(output);
+      } else {
+        x = ple_->warmup_prefill(
+            x, qwen4_step_tokens(), cu, positions, slot_ids);
+      }
     } else if (pcp_rows) {
       auto full_x = musa_pcp::gather_rows(x, *pcp);
       auto full_positions = pcp_full_token_axis(positions, *pcp);
       const std::vector<int32_t> full_cu = {
           0, static_cast<int32_t>(full_x.size(0))};
-      auto full_out =
-          ple_->forward(full_x, qwen4_step_tokens(), full_cu, full_positions);
+      // The gathered rows are one sequence; keep its live linear-state slot so
+      // the interior checkpoint plan resolves for this rank.
+      const auto& all_slots = input_params.embedding.linear_state_ids;
+      const std::vector<int32_t> slot_ids =
+          all_slots.size() == 1 ? all_slots : std::vector<int32_t>{};
+      const torch::Tensor ple_cache = kv_cache.get_ple_state();
+      torch::Tensor full_out;
+      if (ple_cache.defined()) {
+        full_out = ple_->forward_with_cache(
+            full_x,
+            qwen4_step_tokens(),
+            full_cu,
+            full_positions,
+            slot_ids,
+            input_params.embedding.linear_state_read_ids,
+            input_params.attention.host.kv_seq_lens,
+            ple_cache,
+            /*is_spec_verify=*/false);
+      } else {
+        full_out = ple_->forward(full_x,
+                                 qwen4_step_tokens(),
+                                 full_cu,
+                                 full_positions,
+                                 /*is_spec_verify=*/false,
+                                 slot_ids);
+      }
       x = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
     } else {
       // Packed verify owns one PLE history. Take its live rows directly
       // instead of interpreting the builder's cumulative host lengths twice.
-      if (input_params.is_spec_verify) {
-        CHECK_EQ(input_params.meta.num_sequences, 1);
-        x = ple_->forward(x, qwen4_step_tokens(), {}, positions, true);
-      } else {
-        int32_t save_ckpt_id = -1;
-        if (input_params.meta.batch_forward_type.no_decode() &&
-            input_params.meta.num_sequences == 1 &&
-            !input_params.embedding.linear_state_ids.empty()) {
-          save_ckpt_id = input_params.embedding.linear_state_ids[0];
-        }
+      const auto& slot_ids = input_params.embedding.linear_state_ids;
+      const torch::Tensor ple_cache = kv_cache.get_ple_state();
+      if (ple_cache.defined()) {
+        x = ple_->forward_with_cache(
+            x,
+            qwen4_step_tokens(),
+            cu,
+            positions,
+            slot_ids,
+            input_params.embedding.linear_state_read_ids,
+            input_params.attention.host.kv_seq_lens,
+            ple_cache,
+            input_params.is_spec_verify);
+      } else if (input_params.is_spec_verify) {
         x = ple_->forward(
-            x, qwen4_step_tokens(), cu, positions, false, -1, save_ckpt_id);
+            x, qwen4_step_tokens(), {}, positions, true, slot_ids);
+      } else {
+        x = ple_->forward(
+            x, qwen4_step_tokens(), cu, positions, false, slot_ids);
       }
     }
   }
@@ -197,10 +280,35 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
     if (pcp_rows) {
       auto full_input = musa_pcp::gather_rows(attention.block_input, *pcp);
       auto full_positions = pcp_full_token_axis(positions, *pcp);
-      const std::vector<int32_t> full_cu = {
-          0, static_cast<int32_t>(full_input.size(0))};
+      const int32_t n = static_cast<int32_t>(full_input.size(0));
+      const std::vector<int32_t> full_cu = {0, n};
+      AttentionMetadata full_meta = attn_metadata;
+      full_meta.pcp_context = nullptr;
+      if (pcp->global_slot_mapping.defined() &&
+          pcp->global_slot_mapping.numel() == n) {
+        full_meta.slot_mapping = pcp->global_slot_mapping;
+      }
+      if (pcp->batch_size == 1 && !input_params.attention.host.kv_seq_lens.empty()) {
+        const int32_t total_kv = input_params.attention.host.kv_seq_lens[0];
+        const int32_t history = std::max(0, total_kv - n);
+        full_meta.is_prefill = history == 0;
+        full_meta.is_chunked_prefill = history > 0;
+        full_meta.max_query_len = n;
+        full_meta.max_seq_len = total_kv;
+        full_meta.total_kv_len = total_kv;
+        full_meta.q_seq_lens_vec = {n};
+        full_meta.kv_seq_lens_vec = {total_kv};
+        const auto idx_opt = torch::TensorOptions()
+                                 .dtype(torch::kInt32)
+                                 .device(full_input.device());
+        full_meta.q_cu_seq_lens = torch::tensor(std::vector<int32_t>{0, n}, idx_opt);
+        full_meta.kv_cu_seq_lens = torch::tensor(std::vector<int32_t>{0, total_kv}, idx_opt);
+        full_meta.q_seq_lens = torch::tensor(std::vector<int32_t>{n}, idx_opt);
+        full_meta.kv_seq_lens = torch::tensor(std::vector<int32_t>{total_kv}, idx_opt);
+        full_meta.fa3_metadata.fa3_scheduler_metadata = torch::Tensor();
+      }
       auto full_out = self_attn_->forward(
-          full_input, full_positions, full_cu, kv_cache, attn_metadata);
+          full_input, full_positions, full_cu, kv_cache, full_meta);
       attention_out = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
     } else {
       attention_out = self_attn_->forward(
@@ -218,10 +326,12 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
     AttentionMetadata meta = attn_metadata;
     meta.pcp_context = nullptr;
     NormalizedHiddenStates normed;
+    const bool synchronize_mate_prefill =
+        DisaggPDConfig::get_instance().enable_disagg_pd();
     if (pcp->cp_rank == 0) {
       normed.values = attention.block_input;
       attention_out = linear_attn_->forward(
-          normed, meta, kv_cache, input_params);
+          normed, meta, kv_cache, input_params, synchronize_mate_prefill);
     } else {
       const int32_t n = static_cast<int32_t>(full_input.size(0));
       int32_t history = 0;
@@ -247,27 +357,36 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
       meta.q_seq_lens = torch::tensor(std::vector<int32_t>{n}, idx_opt);
       meta.kv_seq_lens =
           torch::tensor(std::vector<int32_t>{history + n}, idx_opt);
-      meta.has_initial_states = torch::full(
-          {1},
-          history > 0,
-          torch::TensorOptions()
-              .dtype(torch::kBool)
-              .device(full_input.device()));
+      meta.has_initial_states = torch::full({1},
+                                            history > 0,
+                                            torch::TensorOptions()
+                                                .dtype(torch::kBool)
+                                                .device(full_input.device()));
       normed.values = full_input;
-      auto full_out =
-          linear_attn_->forward(normed, meta, kv_cache, input_params);
+      auto full_out = linear_attn_->forward(
+          normed, meta, kv_cache, input_params, synchronize_mate_prefill);
       attention_out = musa_pcp::shard_rows(full_out, *pcp, /*dim=*/0);
     }
   } else {
     NormalizedHiddenStates normed;
     normed.values = attention.block_input;
-    attention_out = linear_attn_->forward(
-        normed, attn_metadata, kv_cache, input_params);
+    const bool synchronize_mate_prefill =
+        DisaggPDConfig::get_instance().enable_disagg_pd();
+    attention_out = linear_attn_->forward(normed,
+                                          attn_metadata,
+                                          kv_cache,
+                                          input_params,
+                                          synchronize_mate_prefill);
   }
   auto mlp = mlp_hc_->combine_and_mix(
       attention.streams, attention_out, attention.injection);
   auto mlp_out = moe_->forward(mlp.block_input, input_params);
-  x = mlp_hc_->combine(mlp.streams, mlp_out, mlp.injection);
+  if (next_attn_hc_ != nullptr) {
+    x = mlp_hc_->combine_and_prenorm_next(
+        mlp.streams, mlp_out, mlp.injection, next_attn_hc_);
+  } else {
+    x = mlp_hc_->combine(mlp.streams, mlp_out, mlp.injection);
+  }
   return x;
 }
 

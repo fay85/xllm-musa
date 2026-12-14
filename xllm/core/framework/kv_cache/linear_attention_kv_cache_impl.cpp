@@ -105,6 +105,36 @@ torch::Tensor LinearAttentionKVCacheImpl::get_ssm_cache() const {
   return ssm_cache_;
 }
 
+void LinearAttentionKVCacheImpl::allocate_ple_state(int64_t row_bytes) {
+  CHECK_GT(row_bytes, 0);
+  CHECK(!ple_state_.defined());
+  if (conv_cache_.is_cpu()) {
+    create_host_tensor({conv_cache_.size(0), conv_cache_.size(1), row_bytes},
+                       torch::kUInt8,
+                       &ple_state_,
+                       nullptr);
+  } else {
+    ple_state_ = torch::zeros({conv_cache_.size(0), row_bytes},
+                              conv_cache_.options().dtype(torch::kUInt8));
+  }
+}
+
+torch::Tensor LinearAttentionKVCacheImpl::get_ple_state() const {
+  return ple_state_;
+}
+
+std::vector<KVCacheTensor> LinearAttentionKVCacheImpl::get_cache_tensors()
+    const {
+  auto tensors = KVCacheImpl::get_cache_tensors();
+  if (ple_state_.defined()) {
+    tensors.emplace_back(KVCacheTensor{KVCacheTensorRole::PLE_STATE,
+                                       ple_state_,
+                                       cache_group_id(BlockType::LINEAR),
+                                       true});
+  }
+  return tensors;
+}
+
 BlockTypeTensorMap LinearAttentionKVCacheImpl::get_block_type_tensors(
     BlockType type) const {
   BlockTypeTensorMap tensor_map;
@@ -116,6 +146,9 @@ BlockTypeTensorMap LinearAttentionKVCacheImpl::get_block_type_tensors(
   }
   if (ssm_cache_.defined() && ssm_cache_.numel() > 0) {
     tensor_map.emplace(KVCacheTensorRole::SSM, ssm_cache_);
+  }
+  if (ple_state_.defined()) {
+    tensor_map.emplace(KVCacheTensorRole::PLE_STATE, ple_state_);
   }
   return tensor_map;
 }

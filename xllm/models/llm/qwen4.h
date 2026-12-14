@@ -36,12 +36,15 @@ class Qwen4ModelImpl : public Qwen3NextModelImpl {
     const auto& args = context.get_model_args();
     const auto& options = context.get_tensor_options();
     const int32_t n_layers = static_cast<int32_t>(args.n_layers());
+    std::vector<layer::Qwen4DecoderLayerImpl*> q4_layers;
+    q4_layers.reserve(n_layers);
     for (int32_t layer_id = 0; layer_id < n_layers; ++layer_id) {
       auto layer =
           std::make_shared<layer::Qwen4DecoderLayerImpl>(context, layer_id);
       if (auto* ple = layer->ple()) {
         ple_layers_.push_back(ple);
       }
+      q4_layers.push_back(layer.get());
       add_decoder_layer(std::move(layer));
     }
     final_mixer_ = register_module(
@@ -52,6 +55,14 @@ class Qwen4ModelImpl : public Qwen3NextModelImpl {
                                   args.rms_norm_eps(),
                                   /*use_combine=*/false,
                                   options));
+    for (int32_t i = 0; i + 1 < n_layers; ++i) {
+      if (q4_layers[i + 1]->ple() == nullptr) {
+        q4_layers[i]->set_next_attn_hc(q4_layers[i + 1]->attn_hc());
+      }
+    }
+    if (!q4_layers.empty()) {
+      q4_layers.back()->set_next_attn_hc(final_mixer_.get());
+    }
   }
 
   std::function<void()> prepare_decode_graph_step(
@@ -60,22 +71,49 @@ class Qwen4ModelImpl : public Qwen3NextModelImpl {
     if (ple_layers_.empty()) {
       return {};
     }
-    CHECK_EQ(params.meta.num_sequences, 1);
+    const int32_t num_seqs = std::max<int32_t>(1, params.meta.num_sequences);
+    const int32_t tokens_per_seq =
+        (params.is_spec_verify && params.meta.q_max_seq_len > 0)
+            ? params.meta.q_max_seq_len
+            : std::max<int32_t>(
+                  1, static_cast<int32_t>(tokens.numel()) / num_seqs);
+    const int32_t hint_padded = layer::qwen4_graph_padded_num_tokens();
+    const int32_t padded_num_tokens =
+        hint_padded > 0 ? hint_padded : static_cast<int32_t>(tokens.numel());
     const auto& kv_lengths = params.attention.host.kv_seq_lens;
-    CHECK(!kv_lengths.empty());
-    const int64_t position = kv_lengths.back() - tokens.numel();
-    CHECK_GE(position, 0);
-    const bool is_spec_verify = params.is_spec_verify;
-    auto cpu_tokens = tokens.to(torch::kCPU);
-    for (auto* ple : ple_layers_) {
-      ple->prepare_decode_graph_step(cpu_tokens, position);
+    CHECK(!kv_lengths.empty())
+        << "Qwen4 PLE decode step needs host kv_seq_lens";
+    const bool kv_is_cumulative =
+        static_cast<int32_t>(kv_lengths.size()) == num_seqs + 1 &&
+        kv_lengths.front() == 0;
+    std::vector<int64_t> seq_positions(static_cast<size_t>(num_seqs), 0);
+    for (int32_t i = 0; i < num_seqs; ++i) {
+      int64_t kv_len = tokens_per_seq;
+      if (kv_is_cumulative) {
+        kv_len = static_cast<int64_t>(kv_lengths[i + 1] - kv_lengths[i]);
+      } else if (static_cast<size_t>(i) < kv_lengths.size()) {
+        kv_len = static_cast<int64_t>(kv_lengths[i]);
+      } else {
+        kv_len = static_cast<int64_t>(kv_lengths.back());
+      }
+      seq_positions[i] = std::max<int64_t>(0, kv_len - tokens_per_seq);
     }
-    return
-        [this, cpu_tokens = std::move(cpu_tokens), position, is_spec_verify] {
-          for (auto* ple : ple_layers_) {
-            ple->commit_decode_graph_step(cpu_tokens, position, is_spec_verify);
-          }
-        };
+    auto slot_ids = params.embedding.linear_state_ids;
+    const bool is_spec_verify = params.is_spec_verify;
+    for (auto* ple : ple_layers_) {
+      ple->prepare_decode_graph_step(
+          tokens, slot_ids, seq_positions, tokens_per_seq, padded_num_tokens);
+    }
+    return [this,
+            slot_ids = std::move(slot_ids),
+            seq_positions = std::move(seq_positions),
+            tokens_per_seq,
+            is_spec_verify] {
+      for (auto* ple : ple_layers_) {
+        ple->commit_decode_graph_step(
+            slot_ids, seq_positions, tokens_per_seq, is_spec_verify);
+      }
+    };
   }
 
   void load_state_dict(const StateDict& state_dict) override {
@@ -131,9 +169,19 @@ class Qwen4ForCausalLMImpl : public Qwen3NextForCausalLMImpl {
         tokens, params);
   }
 
+  torch::Tensor get_input_embeddings(torch::Tensor input_ids) {
+    return get_word_embedding()(input_ids);
+  }
+
   void load_model(std::unique_ptr<ModelLoader> loader) {
     Qwen3HybridForCausalLMImplBase::load_model(
         std::move(loader), "model.language_model.", "lm_head.");
+  }
+
+  void load_model(std::unique_ptr<ModelLoader> loader,
+                  const std::string& model_prefix) {
+    Qwen3HybridForCausalLMImplBase::load_model(
+        std::move(loader), model_prefix, "lm_head.");
   }
 };
 TORCH_MODULE(Qwen4ForCausalLM);
@@ -180,13 +228,6 @@ class Qwen4MtpModelImpl final : public Qwen4ModelImpl {
       hidden = torch::zeros({tokens.numel(), width}, embedding.options());
     }
     CHECK_EQ(hidden.size(-1), width);
-    embedding = std::get<0>(pre_fc_norm_embedding_->forward(embedding));
-    embedding = fc_embedding_(embedding);
-    hidden = std::get<0>(pre_fc_norm_hidden_->forward(hidden));
-    auto streams = fc_hidden_(
-        hidden.view({-1, model_args_.hc_count(), model_args_.hidden_size()}));
-    // The MTP embedding is an unweighted residual in every HC stream.
-    streams = (streams + embedding.unsqueeze(1)).flatten(1);
 
     // Eager inputs may carry only pre-staged FA3 fields. Build the real
     // attention metadata from the per-step sequence lengths and slots.
@@ -197,11 +238,51 @@ class Qwen4MtpModelImpl final : public Qwen4ModelImpl {
                                                      /*enable_mla=*/false,
                                                      /*attn_mask=*/std::nullopt,
                                                      device_);
+    const layer::AttentionMetadata* layer_metadata = &metadata;
+#if defined(USE_MUSA)
+    std::optional<layer::musa_pcp::Context> pcp_context;
+    if (parallel_args_.cp_size() > 1) {
+      layer::musa_pcp::build_context(metadata,
+                                     parallel_args_,
+                                     static_cast<int32_t>(tokens.size(0)),
+                                     &pcp_context);
+    }
+    if (pcp_context.has_value()) {
+      embedding =
+          layer::musa_pcp::shard_rows(embedding, *pcp_context, /*dim=*/0);
+      if (!params.pcp_input_is_sharded) {
+        hidden = layer::musa_pcp::shard_rows(hidden, *pcp_context, /*dim=*/0);
+      }
+      positions = layer::musa_pcp::shard_rows(
+          positions, *pcp_context, /*dim=*/positions.dim() - 1);
+      layer_metadata = &pcp_context->local_metadata;
+    }
+#endif
+    embedding = std::get<0>(pre_fc_norm_embedding_->forward(embedding));
+    embedding = fc_embedding_(embedding);
+    hidden = std::get<0>(pre_fc_norm_hidden_->forward(hidden));
+    auto streams = fc_hidden_(
+        hidden.view({-1, model_args_.hc_count(), model_args_.hidden_size()}));
+    // The MTP embedding is an unweighted residual in every HC stream.
+    streams = (streams + embedding.unsqueeze(1)).flatten(1);
+
     std::optional<torch::Tensor> residual;
     CHECK_EQ(kv_caches.size(), 1);
-    streams = layers_[0]->forward(
-        streams, residual, positions, metadata, kv_caches[0], params, {});
-    ModelOutput output(adapt_hyper_output(streams));
+    streams = layers_[0]->forward(streams,
+                                  residual,
+                                  positions,
+                                  *layer_metadata,
+                                  kv_caches[0],
+                                  params,
+                                  {});
+    auto adapted = adapt_hyper_output(streams);
+#if defined(USE_MUSA)
+    if (pcp_context.has_value()) {
+      adapted = layer::musa_pcp::gather_rows(adapted, *pcp_context);
+      streams = layer::musa_pcp::gather_rows(streams, *pcp_context);
+    }
+#endif
+    ModelOutput output(adapted);
     output.aux_hidden_states = streams;
     return output;
   }
@@ -277,38 +358,7 @@ const bool qwen4_mtp_adapter_registered = [] {
   LOAD_ARG_OR(name, "text_config." #name, default_value); \
   LOAD_ARG_OR(name, #name, args->name())
 
-REGISTER_MODEL_BACKEND(qwen4_moe, "llm");
-REGISTER_CAUSAL_MODEL(qwen4_moe, Qwen4ForCausalLM);
-REGISTER_MODEL_ARGS(qwen4_moe, [&] {
-  LOAD_QWEN3_5_TEXT_TYPE_AND_DTYPE("qwen4_moe");
-  LOAD_QWEN3_5_NEXT_COMPAT_ARGS(/*moe_intermediate_size=*/512,
-                                /*num_experts=*/256,
-                                /*num_experts_per_tok=*/8,
-                                /*shared_expert_intermediate_size=*/512);
-  LOAD_ARG_OR(mtp_rope_theta, "text_config.mtp.rope_theta", args->rope_theta());
-  LOAD_ARG_OR(mtp_rope_theta, "mtp.rope_theta", args->mtp_rope_theta());
-  LOAD_QWEN4_ARG(hc_count, 4);
-  LOAD_QWEN4_ARG(hc_lowrank, 256);
-  LOAD_QWEN4_ARG(indexer_budget, 2048);
-  LOAD_QWEN4_ARG(indexer_compress_ratio, 4);
-  LOAD_QWEN4_ARG(indexer_head_dim, 128);
-  LOAD_QWEN4_ARG(indexer_kv_heads, 1);
-  LOAD_QWEN4_ARG(indexer_n_heads, 4);
-  LOAD_QWEN4_ARG(heads_per_ngram, 8);
-  LOAD_QWEN4_ARG(ngram_size, 3);
-  LOAD_QWEN4_ARG(ngram_vocab_size_base, 10000000);
-  LOAD_QWEN4_ARG(make_ngram_vocab_size_divisible_by, 512);
-  LOAD_QWEN4_ARG(ple_conv_kernel_size, 4);
-  LOAD_QWEN4_ARG(ple_embed_dim, 2048);
-  LOAD_QWEN4_ARG(split_ngram_parts, 128);
-  LOAD_QWEN4_ARG(ngram_seed, 1234);
-  LOAD_QWEN4_ARG(output_gate_type, std::string("silu"));
-  LOAD_ARG_OR(ple_layer_ids,
-              "text_config.ple_layer_ids",
-              std::vector<int32_t>({2}));
-  LOAD_ARG_OR(ple_layer_ids, "ple_layer_ids", args->ple_layer_ids());
-  SET_ARG(attn_output_gate, true);
-});
+// qwen4_moe multimodal entry point is registered in models/vlm/qwen4.h.
 
 REGISTER_MODEL_BACKEND(qwen4_moe_text, "llm");
 REGISTER_CAUSAL_MODEL(qwen4_moe_text, Qwen4ForCausalLM);

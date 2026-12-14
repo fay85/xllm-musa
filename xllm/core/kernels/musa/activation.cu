@@ -222,6 +222,7 @@ __global__ void __launch_bounds__(kSharedGateWarpsPerBlock* kSharedGateWarpSize,
     fused_shared_expert_gate_kernel(scalar_t* __restrict__ shared_output,
                                     const scalar_t* __restrict__ hidden_states,
                                     const scalar_t* __restrict__ gate_weight,
+                                    const scalar_t* __restrict__ add_residual,
                                     int64_t num_tokens,
                                     int64_t hidden_size) {
   const int32_t warp = threadIdx.x / kSharedGateWarpSize;
@@ -260,10 +261,22 @@ __global__ void __launch_bounds__(kSharedGateWarpsPerBlock* kSharedGateWarpSize,
     SharedGateVector<scalar_t> output_vector;
     output_vector.packed =
         *reinterpret_cast<const int4*>(shared_output + offset);
+    if (add_residual != nullptr) {
+      SharedGateVector<scalar_t> res_vector;
+      res_vector.packed =
+          *reinterpret_cast<const int4*>(add_residual + offset);
 #pragma unroll
-    for (int32_t index = 0; index < kSharedGateValuesPerVector; ++index) {
-      output_vector.values[index] = static_cast<scalar_t>(
-          static_cast<float>(output_vector.values[index]) * gate);
+      for (int32_t index = 0; index < kSharedGateValuesPerVector; ++index) {
+        output_vector.values[index] = static_cast<scalar_t>(
+            static_cast<float>(res_vector.values[index]) +
+            static_cast<float>(output_vector.values[index]) * gate);
+      }
+    } else {
+#pragma unroll
+      for (int32_t index = 0; index < kSharedGateValuesPerVector; ++index) {
+        output_vector.values[index] = static_cast<scalar_t>(
+            static_cast<float>(output_vector.values[index]) * gate);
+      }
     }
     *reinterpret_cast<int4*>(shared_output + offset) = output_vector.packed;
   }
@@ -271,7 +284,8 @@ __global__ void __launch_bounds__(kSharedGateWarpsPerBlock* kSharedGateWarpSize,
 
 void launch_fused_shared_expert_gate_inplace(torch::Tensor& shared_output,
                                              const torch::Tensor& hidden_states,
-                                             const torch::Tensor& gate_weight) {
+                                             const torch::Tensor& gate_weight,
+                                             const std::optional<torch::Tensor>& add_residual) {
   const int64_t num_tokens = shared_output.size(0);
   if (num_tokens == 0) {
     return;
@@ -290,6 +304,9 @@ void launch_fused_shared_expert_gate_inplace(torch::Tensor& shared_output,
                stream>>>(shared_output.data_ptr<scalar_t>(),
                          hidden_states.data_ptr<scalar_t>(),
                          gate_weight.data_ptr<scalar_t>(),
+                         add_residual.has_value() && add_residual->defined()
+                             ? add_residual->data_ptr<scalar_t>()
+                             : nullptr,
                          num_tokens,
                          hidden_size);
       });
@@ -319,7 +336,8 @@ void mul_sigmoid_gate_inplace(torch::Tensor& out, const torch::Tensor& gate) {
 
 void fused_shared_expert_gate_inplace(torch::Tensor& shared_output,
                                       const torch::Tensor& hidden_states,
-                                      const torch::Tensor& gate_weight) {
+                                      const torch::Tensor& gate_weight,
+                                      const std::optional<torch::Tensor>& add_residual) {
   CHECK(shared_output.defined() && hidden_states.defined() &&
         gate_weight.defined())
       << "shared_output, hidden_states, and gate_weight must be defined";
@@ -349,8 +367,13 @@ void fused_shared_expert_gate_inplace(torch::Tensor& shared_output,
         is_16byte_aligned_host(hidden_states.data_ptr()) &&
         is_16byte_aligned_host(gate_weight.data_ptr()))
       << "shared expert gate tensors must be 16-byte aligned";
+  if (add_residual.has_value() && add_residual->defined()) {
+    CHECK_EQ(add_residual->sizes(), shared_output.sizes());
+    CHECK_EQ(add_residual->scalar_type(), shared_output.scalar_type());
+    CHECK(add_residual->is_contiguous());
+  }
   launch_fused_shared_expert_gate_inplace(
-      shared_output, hidden_states, gate_weight);
+      shared_output, hidden_states, gate_weight, add_residual);
 }
 
 namespace {

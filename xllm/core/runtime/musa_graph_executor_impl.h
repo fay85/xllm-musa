@@ -140,6 +140,7 @@ class MusaGraphPersistentParam final {
         .copy_(value, /*non_blocking=*/true);
   }
   const torch::Device& device() const { return device_; }
+  const ModelArgs& model_args() const { return args_; }
   torch::Tensor q_seq_lens(uint32_t actual_batch_size) const {
     if (actual_batch_size > 0) {
       return q_seq_lens_.slice(

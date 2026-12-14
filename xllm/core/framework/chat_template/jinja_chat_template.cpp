@@ -200,6 +200,14 @@ std::optional<std::string> JinjaChatTemplate::apply(
     input.add_generation_prompt = true;
     input.extra_context = chat_template_kwargs;
     minja::chat_template_options options;
+    // Disable polyfill_system_role when any message has array/multimodal content
+    // because minja polyfill_system_role casts message.at("content") to std::string.
+    for (const auto& msg : messages) {
+      if (msg.contains("content") && msg["content"].is_array()) {
+        options.polyfill_system_role = false;
+        break;
+      }
+    }
 
     return template_->apply(input, options);
   } catch (const std::exception& e) {

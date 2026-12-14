@@ -164,6 +164,36 @@ bool use_fa3_paged_prefill_kernel(int64_t gqa_ratio, int32_t batch_size) {
   return available && gqa_ratio == 6 && fa3_metadata_num_warps(batch_size) == 1;
 }
 
+// The scheduler and forward module must agree on both packing and tile size.
+// Never reuse the unpacked prefill metadata for decode or spec verification.
+constexpr const char* kUnpackedMetadata =
+    "fmha_get_metadata_8x1_bf16_ragged_q_padded_k_causal";
+constexpr const char* kUnpackedForward =
+    "fmha_fwd_c9aa9dfa7c90005345c24f5a94141087f38bf4cbbe8ad5ad80a7d9a7461e988d";
+constexpr int32_t kUnpackedTileM = 192;
+
+bool use_unpacked_gqa8_prefill(int64_t batch,
+                               int64_t heads,
+                               int64_t kv_heads,
+                               int64_t qk,
+                               int64_t vo,
+                               int64_t max_q,
+                               int64_t left,
+                               int64_t right,
+                               torch::ScalarType dtype) {
+  constexpr int64_t kMinQ = 64;
+  constexpr int64_t kMaxQ = 8192;
+  if (batch < 1 || batch > 4 || heads != 16 || kv_heads != 2 ||
+      qk != 256 || vo != 256 || max_q < kMinQ || max_q > kMaxQ || left != -1 ||
+      right != 0 || dtype != torch::kBFloat16) {
+    return false;
+  }
+  static const bool kAvailable = fa3_module_available(kUnpackedMetadata) &&
+                                 fa3_module_available(kUnpackedForward);
+  CHECK(kAvailable) << "Missing GQA8 prefill metadata or forward module";
+  return true;
+}
+
 bool use_fp8_paged_prefill_bf16_scratch(int64_t gqa_ratio,
                                         int32_t batch_size,
                                         torch::ScalarType kv_dtype) {
@@ -315,8 +345,8 @@ void combine_fa3_split_k(const ffi::Any& fwd_result,
   CHECK_EQ(result_values.size(), 2)
       << "FA3 forward must return [accumulators, num_splits]";
   auto accumulators = result_values[0].cast<ffi::Array<ffi::Tensor>>();
-  CHECK_EQ(accumulators.size(), 3)
-      << "FA3 forward must return output, LSE, and optional max-logit accumulators";
+  CHECK_EQ(accumulators.size(), 3) << "FA3 forward must return output, LSE, "
+                                      "and optional max-logit accumulators";
   const int64_t num_splits = result_values[1].cast<int64_t>();
   CHECK_GT(num_splits, 0) << "FA3 forward returned invalid split count";
   CHECK_LE(num_splits, 64)
@@ -784,13 +814,24 @@ torch::Tensor fa3_prefill_scheduler_metadata(
   const bool paged_prefill_kernel =
       use_fa3_paged_prefill_kernel(gqa_ratio, batch_size) ||
       (fp8_kv && gqa_ratio == 6 && fa3_metadata_num_warps(batch_size) == 1);
+  const bool unpacked = use_unpacked_gqa8_prefill(batch_size,
+                                                  num_heads_q,
+                                                  num_heads_kv,
+                                                  head_dim_qk,
+                                                  head_dim_vo,
+                                                  max_seqlen_q,
+                                                  window_size_left,
+                                                  window_size_right,
+                                                  kv_dtype);
   const std::string uri =
-      paged_prefill_kernel
+      unpacked ? std::string(kUnpackedMetadata)
+      : paged_prefill_kernel
           ? std::string(fp8_kv ? kFa3Fp8PagedPrefillMetadataUriGqa6
                                : kFa3PagedPrefillMetadataUriGqa6)
           : fa3_metadata_uri(gqa_ratio, batch_size, effective_kv_dtype);
-  const int32_t tile_m =
-      paged_prefill_kernel ? kFa3PagedPrefillTileM : kFa3TileM;
+  const int32_t tile_m = unpacked               ? kUnpackedTileM
+                         : paged_prefill_kernel ? kFa3PagedPrefillTileM
+                                                : kFa3TileM;
   const int32_t tile_n = fp8_kv ? kFa3Fp8TileN : kFa3TileN;
   get_function(uri, uri)(static_cast<int64_t>(batch_size),
                          static_cast<int64_t>(num_heads_q),
@@ -898,8 +939,22 @@ void fa3_prefill_paged(const torch::Tensor& query,
   }
   CHECK(query_kernel.is_contiguous())
       << "fa3_prefill_paged: converted query must be contiguous";
+  const bool unpacked = use_unpacked_gqa8_prefill(batch_size,
+                                                  query.size(-2),
+                                                  k_cache.size(-2),
+                                                  query.size(-1),
+                                                  v_cache.size(-1),
+                                                  max_seqlen_q,
+                                                  window_left,
+                                                  window_right,
+                                                  k_cache.scalar_type());
+  if (unpacked) {
+    LOG_FIRST_N(INFO, 1) << "[PD_FMHA_PREFILL] unpacked GQA8 tile_m="
+                         << kUnpackedTileM << " max_q=" << max_seqlen_q;
+  }
   const std::string uri =
-      effective_fp8_kv
+      unpacked ? std::string(kUnpackedForward)
+      : effective_fp8_kv
           ? (paged_prefill_kernel ? std::string(kFa3Fp8PagedPrefillFwdUriGqa6)
                                   : std::string(kFa3Fp8DecodeFwdUriGqa6))
           : (paged_prefill_kernel ? std::string(kFa3PagedPrefillFwdUriGqa6)

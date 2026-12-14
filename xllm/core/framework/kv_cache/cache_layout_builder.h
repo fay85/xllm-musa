@@ -17,11 +17,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/model/model_args.h"
 #include "platform/platform.h"
 #include "util/utils.h"
 
@@ -44,6 +47,33 @@ int64_t effective_block_token_capacity(const CacheTensorLayoutContext& context,
 bool describe_cache_tensor(const CacheTensorLayoutContext& context,
                            KVCacheTensor* cache_tensor,
                            std::string* error);
+
+// Three int32 M-RoPE coordinates are stored losslessly in six 16-bit lanes.
+inline constexpr int64_t kQwen4IndexPositionColumns = 6;
+
+// The Qwen4 experimental cache shares regular KV pages. Use the model's QSA
+// key dimension; the generic DSA fields describe a different indexer.
+inline bool use_qwen4_paged_indexer(const ModelArgs& args) {
+#if defined(USE_MUSA)
+  static const bool enabled = [] {
+    const char* env = std::getenv("XLLM_QWEN4_QSA_PAGED");
+    return env != nullptr && std::string_view(env) == "1";
+  }();
+  return enabled && is_qwen4_moe_model_type(args.model_type()) &&
+         args.model_type() != "qwen4_moe_mtp" &&
+         args.indexer_n_heads() > 0;
+#else
+  return false;
+#endif
+}
+
+// Capture sparse decode by KV length so replay can read variable lengths
+// within the bucket without scanning the model's entire context capacity.
+inline int64_t qwen4_paged_indexer_graph_tokens(int64_t tokens) {
+  constexpr int64_t kBucketSize = 8192;
+  return kBucketSize *
+         ((std::max(tokens, int64_t{1}) + kBucketSize - 1) / kBucketSize);
+}
 
 // Physical index pages owned by one logical cache block. The NPU keeps the
 // whole DSA indexer cache on every rank, so a logical block B maps to index

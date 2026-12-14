@@ -1069,6 +1069,19 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const ModelInputParams& input_params) {
+  return forward(hidden_states,
+                 attn_metadata,
+                 kv_cache,
+                 input_params,
+                 /*synchronize_mate_prefill=*/false);
+}
+
+torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
+    const NormalizedHiddenStates& hidden_states,
+    const AttentionMetadata& attn_metadata,
+    KVCache& kv_cache,
+    const ModelInputParams& input_params,
+    bool synchronize_mate_prefill) {
   // Early-return on dummy shards. Under dp>1, an empty shard is padded with a
   // fake token by worker_impl but its GDN state tensors (linear_state_ids,
   // has_initial_states etc.) may be empty/undefined. Entering
@@ -1480,6 +1493,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     // single-sequence uses device-resident cu_seqlens for piecewise graphs, and
     // multi-sequence builds host cu_seqlens from q_seq_lens_vec without D2H.
     xllm::kernel::musa::MateGatedDeltaRulePrefillParams mate_params;
+    mate_params.synchronize_prefill = synchronize_mate_prefill;
     mate_params.q = processed_q;
     mate_params.k = processed_k;
     mate_params.v = processed_v;
@@ -1777,9 +1791,12 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
          state_indices_saved,
          output_saved,
          ssm_cache,
-         scale](const xllm::kernel::musa::
-                    AttentionReplayParams& /*unused*/) mutable {
+         scale,
+         synchronize_mate_prefill](
+            const xllm::kernel::musa::
+                AttentionReplayParams& /*unused*/) mutable {
           xllm::kernel::musa::MateGatedDeltaRulePrefillParams mate_params;
+          mate_params.synchronize_prefill = synchronize_mate_prefill;
           mate_params.q = q_saved;
           mate_params.k = k_saved;
           mate_params.v = v_saved;

@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "embedding_block_manager.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
+#include "framework/model/model_args.h"
 #include "framework/xtensor/xtensor_block_manager_impl.h"
 #include "linear_state_block_manager.h"
 
@@ -57,7 +58,18 @@ void publish_blocks(Sequence* seq,
                     BlockManager& leaf,
                     BlockType type,
                     size_t begin,
-                    size_t end) {
+                    size_t end,
+                    size_t checkpoint_block_size = 0) {
+  // Qwen4 may use different GEMM shapes for a short final chunk and
+  // a full continuation at the same token positions. Publish its KV only
+  // through a complete recurrent checkpoint so a short prompt cannot win
+  // the KV key for part of a later request's full chunk.
+  if (checkpoint_block_size != 0 && type == BlockType::KV) {
+    const size_t checkpoint_tokens =
+        seq->kv_state().num_cached_blocks(BlockType::LINEAR) *
+        checkpoint_block_size;
+    end = std::min(end, checkpoint_tokens / leaf.block_size());
+  }
   if (end <= begin) {
     return;
   }
@@ -478,6 +490,12 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
     cacheable_tokens = (cacheable_tokens / cache_unit_size) * cache_unit_size;
   }
 
+  const size_t checkpoint_tokens =
+      combination_ == LeafCombination::FLAT_KV_LINEAR &&
+              options_.enable_disagg_pd() && !options_.instance_is_decode() &&
+              is_qwen4_moe_model_type(options_.model_type())
+          ? leaf_of(BlockType::LINEAR)->block_size()
+          : 0;
   for (auto& [type, entry] : leaves_) {
     if (type == BlockType::EMBEDDING || type == BlockType::LINEAR) {
       continue;
@@ -527,7 +545,7 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
       continue;
     }
 
-    publish_blocks(seq, leaf, type, cached, end);
+    publish_blocks(seq, leaf, type, cached, end, checkpoint_tokens);
   }
 }
 
@@ -1089,7 +1107,19 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
           std::min(available_tokens_num / block_size,
                    num_hash_blocks(hasher_type, tokens.size(), block_size));
       const size_t publish_begin = kv_state.num_cached_blocks(BlockType::KV);
-      publish_blocks(seq, kv_leaf, BlockType::KV, publish_begin, publish_end);
+      const size_t checkpoint_tokens =
+          combination_ == LeafCombination::FLAT_KV_LINEAR &&
+                  options_.enable_disagg_pd() &&
+                  !options_.instance_is_decode() &&
+                  is_qwen4_moe_model_type(options_.model_type())
+              ? leaf_of(BlockType::LINEAR)->block_size()
+              : 0;
+      publish_blocks(seq,
+                     kv_leaf,
+                     BlockType::KV,
+                     publish_begin,
+                     publish_end,
+                     checkpoint_tokens);
       break;
     }
     case LeafCombination::SWA_COMPRESSED:
