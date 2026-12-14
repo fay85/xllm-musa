@@ -214,7 +214,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
     // narrowed TP group and the strided CP group as separate torch subgroups
     // off the shared world rendezvous endpoint. GLM-5 Next also restores
     // DP-local CP rows before routed MoE, supporting the dp * cp * tp layout.
-    // Other Python CP models remain restricted to DP1.
+    // GLM MLA Prefill can send CP-local source rows directly through AllToAllV.
     if (is_python_impl) {
       // Only models whose Python forward actually shards the sequence (via
       // cp_shard_rows / cp_merge_rows) may enable CP. Other Python models keep
@@ -274,7 +274,18 @@ std::optional<std::string> validate_model_cp(const Options& options,
       }
       if (options.dp_size() != 1 && !is_glm5_next_family &&
           model_type != "deepseek_v41") {
-        return "Python CP requires dp_size == 1";
+        if (model_type != "glm_moe_dsa") {
+          return "Python CP requires dp_size == 1";
+        }
+        if (!is_pd_prefill_role(options) ||
+            options.ep_size() != global_world_size) {
+          return "Python GLM DP with PCP requires disaggregated PD with the "
+                 "PREFILL role and ep_size equal to world_size";
+        }
+        if (options.expert_parallel_degree().value_or(0) == 2 &&
+            options.enable_graph()) {
+          return "Python GLM DP with PCP and EPLv2 requires enable_graph=false";
+        }
       }
       const uint64_t parallel_width = static_cast<uint64_t>(options.dp_size()) *
                                       static_cast<uint64_t>(options.cp_size());

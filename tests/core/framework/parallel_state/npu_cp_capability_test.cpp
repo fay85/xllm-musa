@@ -204,6 +204,43 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsGraphEnabledAndDisabled) {
                                  /*global_world_size=*/16)
                    .has_value());
 
+  Options dp_prefill = options;
+  dp_prefill.dp_size(2).ep_size(16).enable_disagg_pd(true);
+  EXPECT_FALSE(validate_model_cp(dp_prefill,
+                                 EngineType::LLM,
+                                 "glm_moe_dsa",
+                                 /*global_world_size=*/16)
+                   .has_value());
+  dp_prefill.expert_parallel_degree(2);
+  EXPECT_EQ(
+      validate_model_cp(dp_prefill,
+                        EngineType::LLM,
+                        "glm_moe_dsa",
+                        /*global_world_size=*/16),
+      std::optional<std::string>(
+          "Python GLM DP with PCP and EPLv2 requires enable_graph=false"));
+  dp_prefill.enable_graph(false);
+  EXPECT_FALSE(validate_model_cp(dp_prefill,
+                                 EngineType::LLM,
+                                 "glm_moe_dsa",
+                                 /*global_world_size=*/16)
+                   .has_value());
+  dp_prefill.enable_disagg_pd(false);
+  EXPECT_TRUE(validate_model_cp(dp_prefill,
+                                EngineType::LLM,
+                                "glm_moe_dsa",
+                                /*global_world_size=*/16)
+                  .has_value());
+  dp_prefill.enable_disagg_pd(true);
+  dp_prefill.instance_role(InstanceRole::DEFAULT);
+  EXPECT_EQ(validate_model_cp(dp_prefill,
+                              EngineType::LLM,
+                              "glm_moe_dsa",
+                              /*global_world_size=*/16),
+            std::optional<std::string>(
+                "Python GLM DP with PCP requires disaggregated PD with the "
+                "PREFILL role and ep_size equal to world_size"));
+
   options.enable_graph(false);
   EXPECT_FALSE(validate_model_cp(options,
                                  EngineType::LLM,

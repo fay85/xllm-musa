@@ -226,6 +226,37 @@ def test_mixed_dp_step_selects_alltoall_even_on_decode_rank() -> None:
         moe._uses_source_sp()
 
 
+@pytest.mark.parametrize("peer_tokens", (3, 0), ids=("uneven-dp", "empty-peer"))
+def test_dp_pcp_prefill_dispatches_only_valid_cp_rows(peer_tokens: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatch = Mock(side_effect=lambda source, *args, **kwargs: torch.zeros_like(source))
+    monkeypatch.setattr(glm5_2_moe.kernels, "moe_gate_routing", _routing, raising=False)
+    monkeypatch.setattr(glm5_2_moe.kernels, "ep_moe_w8a8_alltoall", dispatch, raising=False)
+    raw_counts = (5, peer_tokens)
+    for dp_rank, rows in enumerate(raw_counts):
+        cfg = _config(tp=1, dp_size=2, dp_rank=dp_rank, world_size=4, ep_size=4, ep_rank=dp_rank * 2)
+        moe = Glm52MoE(cfg, 0, torch.bfloat16, torch.device("cpu"))
+        moe._run_shared_alltoall = Mock(side_effect=torch.zeros_like)
+        cp = _cp([0, 2, -1] if dp_rank == 0 else [0, -1], rows, 0) if rows else None
+        tokens = torch.arange(1, max(rows, 1) + 1, dtype=torch.bfloat16).unsqueeze(1).expand(-1, 8)
+        hidden = cp_shard_rows(tokens, cp) if cp is not None else tokens
+        ctx = _context(
+            torch.full((max(rows, 1),), bool(rows)),
+            cp,
+            is_dummy=rows == 0,
+            dp_is_decode=(0, int(peer_tokens == 0)),
+            raw_dp_execution_token_counts=raw_counts,
+            dp_execution_token_counts=(5, max(peer_tokens, 1)),
+        )
+        with forward_context(ctx):
+            torch.testing.assert_close(moe(hidden), torch.zeros_like(hidden))
+        source = dispatch.call_args.args[0]
+        mask = dispatch.call_args.kwargs["x_active_mask"]
+        assert source.shape == hidden.shape
+        expected_tokens = [1, 3] if dp_rank == 0 else ([1] if rows else [])
+        assert source[mask, 0].tolist() == expected_tokens
+    assert dispatch.call_count == 2
+
+
 @pytest.mark.parametrize("rank", (0, 1))
 def test_cp_mixed_dp_real_decode_rejected_before_collectives(rank: int, monkeypatch: pytest.MonkeyPatch) -> None:
     moe = Glm52MoE(

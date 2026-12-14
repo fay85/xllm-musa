@@ -208,14 +208,15 @@ class Glm52MoE(MoECore, DeepseekV3MoE):
             raise ValueError("GLM5.2 CP EP requires a prefill CP context; CP decode is unsupported")
         if mask.shape != (hidden.shape[0],) or mask.dtype != torch.bool or mask.device != hidden.device:
             raise ValueError("GLM5.2 EP source mask must match the CP-local execution rows")
-        if self.dp_size > 1:
-            # Pad every DP rank's dispatch to the widest peer so the
-            # fixed-capacity MC2 window stays shape-stable across DP.
+        if self.dp_size > 1 and self.cfg.cp_size == 1:
+            # Fixed-capacity MC2 needs the same dispatch shape across DP.
             counts = getattr(metadata, "dp_execution_token_counts", None)
             layout = TokenParallelLayout.from_dp(
                 hidden.shape[0], self.cfg.tp_size, self.cfg.tp_rank, self.dp_size, self.cfg.dp_rank, counts
             )
         else:
+            # PCP uses variable-length AllToAllV. The DP counts describe
+            # the unsharded batch, including a dummy on empty DP ranks.
             layout = TokenParallelLayout(hidden.shape[0], self.cfg.tp_size, self.cfg.tp_rank)
         backend, graph = self._select_routed_backend(layout, metadata, ctx)
         if backend == "alltoall" and graph:
