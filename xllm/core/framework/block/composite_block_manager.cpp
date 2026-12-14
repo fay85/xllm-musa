@@ -724,7 +724,10 @@ TrimOutcome trim_swa_kv(std::vector<ProbeResult> probes,
       return out;
     }
     restore_stride = chunk;
-    safe_hit_tokens -= safe_hit_tokens % restore_stride;
+    // A deeper hit can skip a continuation chunk whose state differs from
+    // replay (e.g. 16K -> 32K on the second request). Only reuse the cold
+    // first chunk until continuation checkpoints are replay-equivalent.
+    safe_hit_tokens = safe_hit_tokens >= restore_stride ? restore_stride : 0;
   }
 
   // SWA attention reads the last `swa_blocks_per_seq` base blocks; a middle

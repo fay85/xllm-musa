@@ -11,8 +11,9 @@ The launcher defaults are:
   stored as FP32 is not itself a guarantee. Otherwise use full FP32 selection.
 - `XLLM_DSV41_W9G_SELECT_NOSORT=0`: keep the selected columns in stable
   index order. The same set in a different order can change attention.
-- `XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK=1`: with bounded replay, restore only
-  complete prefill chunks. Preserve the replay tail and check SWA history.
+- `XLLM_DSV41_ALIGN_PREFIX_TO_CHUNK=1`: with bounded replay, restore at most
+  the first complete prefill chunk. Preserve the replay tail and check SWA
+  history. Even an aligned second hit can change a continuation at 32K.
   A partial hit can otherwise change the shape of quantized prefill.
   This can lower cache hit rate and throughput. Setting it to `0` permits
   finer hits **without** guaranteeing cold/warm agreement.
@@ -66,3 +67,24 @@ bash "$KIT/run_timeout.sh" --bundle "$BUNDLE" --url "$URL" \
 These checks address different failure modes. A clean C16 replay does not
 prove repeatability. Matching messages do not prove bitwise equality of
 all logits or establish the accuracy of unrelated prompts.
+
+## Check long prompts after the regular workload
+
+Keep the default `PREFILL_CHUNK=16384`. After the ordinary pairs and the
+interleaved check, run these boundary rows on the same instance. Request
+history matters: a fresh service can miss failures seen after cache reuse.
+The tool accepts explicit IDs from all workers and preserves their order.
+
+```bash
+python3 check_cold_warm_pairs.py --kit "$KIT" --bundle "$BUNDLE" \
+  --url "$URL" --out "$LOG_DIR/boundaries.jsonl" \
+  --row-ids row-001551 row-003219 row-001702 row-001324 \
+            row-001439 row-004304 row-001414 row-001196 \
+            row-003133 row-001144 row-004426 row-002444 \
+            row-004056 row-002936 row-001893 row-002935
+```
+
+For strict mode check both signatures and actual cache depths. A hit
+greater than 16384 with the default chunk size means that the strict
+policy was not effective. Keep the 4K variant out of acceptance: it has
+also failed repeatability with prefix caching disabled.

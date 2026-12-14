@@ -38,7 +38,9 @@ def main() -> int:
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--url", required=True, help="Full chat/completions endpoint")
     parser.add_argument("--out", type=Path, required=True, help="New JSONL result file")
-    parser.add_argument("--rows", type=int, default=8)
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--rows", type=int, default=8)
+    subset.add_argument("--row-ids", nargs="+", help="Replay these row IDs in the given order")
     parser.add_argument("--model", default="DeepSeek-V4.1-Flash-1017-W4AFP8-mt")
     args = parser.parse_args()
     if args.rows < 1:
@@ -48,10 +50,17 @@ def main() -> int:
     sys.path.insert(0, str(args.kit.resolve()))
     replay = importlib.import_module("replay_full")
     rows, payload, manifest = replay.load_workload(args.bundle, "real", args.model)
-    workers = {r["worker"] for r in manifest["workers"][:4]}
-    plan = [r for r in rows if r["worker"] in workers][:args.rows]
-    if len(plan) != args.rows:
-        parser.error("not enough rows in the first four workers")
+    if args.row_ids:
+        by_id = {r["row_id"]: r for r in rows}
+        try:
+            plan = [by_id[key] for key in args.row_ids]
+        except KeyError as exc:
+            parser.error(f"unknown row ID: {exc.args[0]}")
+    else:
+        workers = {r["worker"] for r in manifest["workers"][:4]}
+        plan = [r for r in rows if r["worker"] in workers][:args.rows]
+        if len(plan) != args.rows:
+            parser.error("not enough rows in the first four workers")
     failed = []
     with args.out.open("x", encoding="utf-8") as result:
         for row in plan:

@@ -2971,6 +2971,9 @@ TEST_F(V41PrefixCacheTest, BoundedReplayUsesCompletePrefillChunks) {
   check(1023, 0);
   check(1024, 512);
   check(1281, 512);
+  // Later chunks are replayed even when their SWA windows are complete.
+  check(1664, 512);
+  check(2176, 512);
   chunk = 513;
   check(1281, 0);
   chunk = saved_chunk;
