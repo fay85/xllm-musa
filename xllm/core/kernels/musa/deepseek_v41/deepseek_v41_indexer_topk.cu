@@ -399,6 +399,137 @@ struct W5qMbSelectState {
   uint32_t bar_cnt[6];  // monotonic L2 barrier counters for 1-launch cooperative select!
 };
 
+
+// Exact 16-bit low-mantissa FP32 refinement for multi-block select when low16_any != 0.
+// Refines ONLY elements matching (desc & 0xFFFF0000u) == thresh16 into selected[strict_total..count),
+// using 2-pass radix (bits 15..8, bits 7..0) + ascending-index ballot tie-break (matching indexer_select_native_kernel).
+__device__ __forceinline__ void w5q_refine_fp32_into_smem(
+    const float* __restrict__ scores,
+    const bool* __restrict__ cand,
+    int32_t valid_len,
+    uint32_t thresh16,
+    uint32_t rem1,
+    uint32_t strict_total,
+    int32_t count,
+    int32_t* __restrict__ selected) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp_id = tid >> 5;
+  const int32_t lane = tid & 31;
+  const uint32_t ucount = static_cast<uint32_t>(count);
+
+  __shared__ uint32_t s_hist[256];
+  __shared__ uint32_t s_prefix;
+  __shared__ uint32_t s_mask;
+  __shared__ uint32_t s_rem;
+  __shared__ uint32_t s_mode;
+  __shared__ uint32_t s_cur;
+  __shared__ uint32_t s_wc[kWarps];
+  __shared__ uint32_t s_wo[kWarps];
+
+  if (tid == 0) {
+    s_prefix = thresh16;
+    s_mask = 0xFFFF0000u;
+    s_rem = rem1;
+    s_mode = 0u;
+    s_cur = strict_total;
+  }
+  __syncthreads();
+
+  for (int32_t pass = 2; pass < 4; ++pass) {
+    const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+    const uint32_t prefix = s_prefix;
+    const uint32_t mask = s_mask;
+    if (tid < 256) s_hist[tid] = 0u;
+    __syncthreads();
+
+    for (int32_t col = tid; col < valid_len; col += kThreads) {
+      if (cand != nullptr && !cand[col]) continue;
+      uint32_t desc, low16;
+      if (!float_to_desc_key_finite(scores[col], desc, low16)) continue;
+      if ((desc & mask) == prefix) {
+        atomicAdd(&s_hist[(desc >> shift) & 0xFFu], 1u);
+      }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      uint32_t cum = 0u;
+      const uint32_t rem = s_rem;
+      for (int32_t b = 0; b < 256; ++b) {
+        const uint32_t c = s_hist[b];
+        if (cum + c >= rem) {
+          s_prefix = prefix | (static_cast<uint32_t>(b) << shift);
+          s_mask = mask | (0xFFu << shift);
+          s_rem = rem - cum;
+          if (c == s_rem) {
+            s_mode = 2u;
+          }
+          break;
+        }
+        cum += c;
+      }
+    }
+    __syncthreads();
+    if (s_mode == 2u) break;
+  }
+
+  const uint32_t fmode = s_mode;
+  const uint32_t fthresh = s_prefix;
+  const uint32_t fmask = s_mask;
+
+  for (int32_t base = 0; base < valid_len; base += kThreads) {
+    const int32_t col = base + tid;
+    bool pred = false;
+    if (col < valid_len && (cand == nullptr || cand[col])) {
+      uint32_t desc, low16;
+      if (float_to_desc_key_finite(scores[col], desc, low16) &&
+          (desc & 0xFFFF0000u) == thresh16) {
+        const uint32_t k = desc & fmask;
+        pred = (fmode == 2u) ? (k <= fthresh) : (k < fthresh);
+      }
+    }
+    warp_collect_unordered(pred, col, lane, &s_cur, selected, ucount);
+  }
+  __syncthreads();
+
+  if (fmode == 0u) {
+    for (int32_t base = 0; base < valid_len; base += kThreads) {
+      if (s_cur >= ucount) break;
+      const int32_t col = base + tid;
+      bool is_tie = false;
+      if (col < valid_len && (cand == nullptr || cand[col])) {
+        uint32_t desc, low16;
+        if (float_to_desc_key_finite(scores[col], desc, low16) &&
+            (desc & fmask) == fthresh) {
+          is_tie = true;
+        }
+      }
+      const uint32_t wmask = __ballot_sync(kFullWarp, is_tie);
+      if (lane == 0) s_wc[warp_id] = static_cast<uint32_t>(__popc(wmask));
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t acc = 0u;
+        for (int32_t w = 0; w < kWarps; ++w) {
+          s_wo[w] = acc;
+          acc += s_wc[w];
+        }
+        s_wc[0] = s_cur;
+        s_cur += acc;
+      }
+      __syncthreads();
+      if (is_tie) {
+        const uint32_t lane_mask = lane == 0 ? 0u : ((1u << lane) - 1u);
+        const uint32_t out_idx =
+            s_wc[0] + s_wo[warp_id] + static_cast<uint32_t>(__popc(wmask & lane_mask));
+        if (out_idx < ucount) {
+          selected[out_idx] = col;
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
 template <typename VisibleT>
 __global__ void __launch_bounds__(kThreads) w5q_mb_select_pass0_kernel(
     const float* __restrict__ scores,
@@ -554,7 +685,7 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_pass1_kernel(
   if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
   st += q;
   part_hist1 += q * (kMbBlocks * 256);
-  if (st->low16_any != 0u || st->mode0 != 0u) return;
+  if (st->mode0 != 0u) return;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -592,7 +723,7 @@ __global__ void __launch_bounds__(256) w5q_mb_select_red1_kernel(
   const int32_t q = static_cast<int32_t>(blockIdx.y);
   part_hist1 += q * (kMbBlocks * 256);
   st += q;
-  if (st->low16_any != 0u || st->mode0 != 0u) return;
+  if (st->mode0 != 0u) return;
   // W5X_PARALLEL_SCAN_RED1
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -663,7 +794,7 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_collect_kernel(
   if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
   st += q;
   selected_buf += q * kMaxTopK;
-  if (st->low16_any != 0u) return;
+  const uint32_t low16_any = st->low16_any;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -696,7 +827,7 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_collect_kernel(
   const uint32_t strict_total = st->strict_total;
   const uint32_t my_tie_start = st->tie_prefix[b];
   const uint32_t rem1 = st->rem1;
-  const bool need_ties = (my_tie_start < rem1);
+  const bool need_ties = (low16_any == 0u) && (my_tie_start < rem1);
 
   __shared__ uint32_t warp_counts[kWarps];
   __shared__ uint32_t warp_offsets[kWarps];
@@ -767,18 +898,22 @@ __global__ void __launch_bounds__(kThreads) w5q_mb_select_sort_kernel(
   const int32_t lane = tid & 31;
   __shared__ int32_t selected[kMaxTopK];
 
-  if (st->low16_any != 0u) {
-    // Rare FP32 non-BF16 fallback: keep exactness via inline sort of valid prefix? No, fallback is never triggered on BF16 indexer scores;
-    // still handle gracefully by setting invalid marker if ever hit.
-    return;
-  }
-  const int32_t n_sel = (st->mode1 == 1u)
+  const uint32_t mode1 = st->mode1;
+  const bool need_fp32_refine = (st->low16_any != 0u) && (mode1 == 0u);
+  const int32_t n_sel = (mode1 == 1u)
       ? min(static_cast<int32_t>(st->strict_total), count)
       : count;
+  const int32_t pre_loaded = need_fp32_refine
+      ? min(static_cast<int32_t>(st->strict_total), count)
+      : n_sel;
   for (int32_t i = tid; i < sort_len; i += kThreads) {
-    selected[i] = (i < n_sel) ? selected_buf[i] : INT32_MAX;
+    selected[i] = (i < pre_loaded) ? selected_buf[i] : INT32_MAX;
   }
   __syncthreads();
+  if (need_fp32_refine) {
+    w5q_refine_fp32_into_smem(
+        scores, cand, st->valid_len, st->thresh, st->rem1, st->strict_total, count, selected);
+  }
 
   for (int32_t base_i = 0; base_i < sort_len; base_i += kThreads) {
     const int32_t i = base_i + tid;
@@ -988,7 +1123,6 @@ __global__ void __launch_bounds__(kThreads) w5r_mb_select_single_kernel(
   __syncthreads();
 
   const uint32_t low16_any = *reinterpret_cast<const volatile uint32_t*>(&st->low16_any);
-  if (low16_any != 0u) return;
   const uint32_t mode0 = *reinterpret_cast<const volatile uint32_t*>(&st->mode0);
 
   // --- PASS 1 (only when mode0 == 0) ---
@@ -1105,7 +1239,7 @@ __global__ void __launch_bounds__(kThreads) w5r_mb_select_single_kernel(
     const uint32_t strict_total = *reinterpret_cast<const volatile uint32_t*>(&st->strict_total);
     const uint32_t my_tie_start = *reinterpret_cast<const volatile uint32_t*>(&st->tie_prefix[b]);
     const uint32_t rem1 = *reinterpret_cast<const volatile uint32_t*>(&st->rem1);
-    const bool need_ties = (my_tie_start < rem1);
+    const bool need_ties = (low16_any == 0u) && (my_tie_start < rem1);
     __shared__ uint32_t warp_counts[kWarps];
     __shared__ uint32_t warp_offsets[kWarps];
     __shared__ uint32_t s_tie_cur;
@@ -1163,13 +1297,23 @@ __global__ void __launch_bounds__(kThreads) w5r_mb_select_single_kernel(
   __threadfence();
 
   __shared__ int32_t selected[kMaxTopK];
+  const uint32_t strict_total_fin = *reinterpret_cast<const volatile uint32_t*>(&st->strict_total);
+  const bool need_fp32_refine = (low16_any != 0u) && (mode == 0u);
   const int32_t n_sel = (mode == 1u)
-      ? min(static_cast<int32_t>(*reinterpret_cast<const volatile uint32_t*>(&st->strict_total)), count)
+      ? min(static_cast<int32_t>(strict_total_fin), count)
       : count;
+  const int32_t pre_loaded = need_fp32_refine
+      ? min(static_cast<int32_t>(strict_total_fin), count)
+      : n_sel;
   for (int32_t i = tid; i < sort_len; i += kThreads) {
-    selected[i] = (i < n_sel) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : INT32_MAX;
+    selected[i] = (i < pre_loaded) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : INT32_MAX;
   }
   __syncthreads();
+  if (need_fp32_refine) {
+    const uint32_t rem1_fin = *reinterpret_cast<const volatile uint32_t*>(&st->rem1);
+    w5q_refine_fp32_into_smem(
+        scores, cand, valid_len, thresh, rem1_fin, strict_total_fin, count, selected);
+  }
   for (int32_t base_i = 0; base_i < sort_len; base_i += kThreads) {
     const int32_t i = base_i + tid;
     if (i < sort_len) {
@@ -1987,32 +2131,24 @@ __global__ void __launch_bounds__(1024) w9y_smem_sel_1024_u32_kernel(
     __syncthreads();
   }
 
+  // Deterministic single-pass strictly-ascending-index collection (zero atomicAdd, zero sort needed!).
   const uint32_t mode = s_mode, thresh16 = s_thresh16, rem1 = s_rem1;
   for (int32_t base = 0; base < valid_len; base += kT) {
+    const uint32_t cur_sel = s_sel_seen;
+    if (mode != 1u && cur_sel >= ucount) break;
+    const uint32_t cur_tie = s_tie_seen;
     const int32_t col = base + tid;
-    bool pred = false;
+    bool is_strict = false;
+    bool is_tie = false;
     if (col < valid_len) {
       const uint32_t k16 = s_key[col];
-      pred = (mode == 1u) ? (k16 != 0xFFFFu) : ((mode == 2u) ? (k16 != 0xFFFFu && k16 <= thresh16) : (k16 < thresh16));
+      is_strict = (mode == 1u)
+          ? (k16 != 0xFFFFu)
+          : ((mode == 2u) ? (k16 != 0xFFFFu && k16 <= thresh16) : (k16 < thresh16));
+      is_tie = (mode == 0u) && (cur_tie < rem1) && (k16 == thresh16);
     }
-    const uint32_t wm = __ballot_sync(kFullWarp, pred);
-    uint32_t wbase = 0u;
-    if (lane == 0 && wm != 0u) wbase = atomicAdd(&s_sel_seen, static_cast<uint32_t>(__popc(wm)));
-    wbase = __shfl_sync(kFullWarp, wbase, 0);
-    if (pred) {
-      const uint32_t out_pos = wbase + static_cast<uint32_t>(__popc(wm & lmask));
-      if (out_pos < ucount) out_row[out_pos] = col;
-    }
-  }
-  __syncthreads();
-
-  if (mode == 0u && rem1 > 0u) {
-    const uint32_t strict_total = s_sel_seen;
-    for (int32_t base = 0; base < valid_len; base += kT) {
-      const uint32_t cur_tie = s_tie_seen;
-      if (cur_tie >= rem1) break;
-      const int32_t col = base + tid;
-      const bool is_tie = (col < valid_len) && (static_cast<uint32_t>(s_key[col]) == thresh16);
+    bool take = is_strict;
+    if (mode == 0u && cur_tie < rem1) {
       const uint32_t wmt = __ballot_sync(kFullWarp, is_tie);
       if (lane == 0) s_wsum[wid] = static_cast<uint32_t>(__popc(wmt));
       __syncthreads();
@@ -2030,16 +2166,28 @@ __global__ void __launch_bounds__(1024) w9y_smem_sel_1024_u32_kernel(
       __syncthreads();
       if (is_tie) {
         const uint32_t tr = cur_tie + s_wbase[wid] + static_cast<uint32_t>(__popc(wmt & lmask));
-        if (tr < rem1) {
-          const uint32_t out_pos = strict_total + tr;
-          if (out_pos < ucount) out_row[out_pos] = col;
-        }
+        if (tr < rem1) take = true;
       }
       __syncthreads();
     }
-    if (tid == 0) {
-      const uint32_t added = (s_tie_seen < rem1) ? s_tie_seen : rem1;
-      s_sel_seen = strict_total + added;
+    const uint32_t wms = __ballot_sync(kFullWarp, take);
+    if (lane == 0) s_wsum[wid] = static_cast<uint32_t>(__popc(wms));
+    __syncthreads();
+    if (wid == 0) {
+      const uint32_t ws = s_wsum[lane];
+      uint32_t wi = ws;
+#pragma unroll
+      for (int32_t off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(kFullWarp, wi, off);
+        if (lane >= off) wi += up;
+      }
+      s_wbase[lane] = wi - ws;
+      if (lane == 31) s_sel_seen = cur_sel + wi;
+    }
+    __syncthreads();
+    if (take) {
+      const uint32_t out_pos = cur_sel + s_wbase[wid] + static_cast<uint32_t>(__popc(wms & lmask));
+      if (out_pos < ucount) out_row[out_pos] = col;
     }
     __syncthreads();
   }
@@ -2571,7 +2719,7 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_p1_r1_kernel(
   if (cand != nullptr) cand += static_cast<int64_t>(q) * width;
   st += q;
   part_hist1 += q * (kMbBlocks * 256);
-  if (st->low16_any != 0u || st->mode0 != 0u) return;
+  if (st->mode0 != 0u) return;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -2689,7 +2837,7 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_collect_sort_kernel(
   st += q;
   selected_buf += q * kMaxTopK;
   out_row += static_cast<int64_t>(q) * count;
-  if (st->low16_any != 0u) return;
+  const uint32_t low16_any = st->low16_any;
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
@@ -2725,7 +2873,7 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_collect_sort_kernel(
     const uint32_t strict_total = st->strict_total;
     const uint32_t my_tie_start = st->tie_prefix[b];
     const uint32_t rem1 = st->rem1;
-    const bool need_ties = (my_tie_start < rem1);
+    const bool need_ties = (low16_any == 0u) && (my_tie_start < rem1);
     if (tid == 0) s_tie_cur = my_tie_start;
     __syncthreads();
     for (int32_t base = c0; base < c1; base += kThreads) {
@@ -2778,19 +2926,33 @@ __global__ void __launch_bounds__(kThreads) w5z2_mb_select_collect_sort_kernel(
   if (!s_is_last) return;
   __threadfence();
 
+  const bool need_fp32_refine = (low16_any != 0u) && (mode == 0u);
   const int32_t n_sel = (mode == 1u)
       ? min(static_cast<int32_t>(st->strict_total), count)
       : count;
-  if (skip_sort) {
+  if (skip_sort && !need_fp32_refine) {
     for (int32_t i = tid; i < count; i += kThreads) {
       out_row[i] = (i < n_sel) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : -1;
     }
     return;
   }
+  const int32_t pre_loaded = need_fp32_refine
+      ? min(static_cast<int32_t>(st->strict_total), count)
+      : n_sel;
   for (int32_t i = tid; i < sort_len; i += kThreads) {
-    selected[i] = (i < n_sel) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : INT32_MAX;
+    selected[i] = (i < pre_loaded) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : INT32_MAX;
   }
   __syncthreads();
+  if (need_fp32_refine) {
+    w5q_refine_fp32_into_smem(
+        scores, cand, valid_len, thresh, st->rem1, st->strict_total, count, selected);
+    if (skip_sort) {
+      for (int32_t i = tid; i < count; i += kThreads) {
+        out_row[i] = (i < n_sel) ? selected[i] : -1;
+      }
+      return;
+    }
+  }
   for (int32_t base_i = 0; base_i < sort_len; base_i += kThreads) {
     const int32_t i = base_i + tid;
     if (i < sort_len) {
@@ -3008,7 +3170,6 @@ __global__ void __launch_bounds__(kThreads) w8_mb_select_single_multiq_kernel(
   __syncthreads();
 
   const uint32_t low16_any = *reinterpret_cast<const volatile uint32_t*>(&st->low16_any);
-  if (low16_any != 0u) return;
   const uint32_t mode0 = *reinterpret_cast<const volatile uint32_t*>(&st->mode0);
 
   if (mode0 == 0u) {
@@ -3123,7 +3284,7 @@ __global__ void __launch_bounds__(kThreads) w8_mb_select_single_multiq_kernel(
     const uint32_t strict_total = *reinterpret_cast<const volatile uint32_t*>(&st->strict_total);
     const uint32_t my_tie_start = *reinterpret_cast<const volatile uint32_t*>(&st->tie_prefix[b]);
     const uint32_t rem1 = *reinterpret_cast<const volatile uint32_t*>(&st->rem1);
-    const bool need_ties = (my_tie_start < rem1);
+    const bool need_ties = (low16_any == 0u) && (my_tie_start < rem1);
     __shared__ uint32_t warp_counts[kWarps];
     __shared__ uint32_t warp_offsets[kWarps];
     __shared__ uint32_t s_tie_cur;
@@ -3179,20 +3340,36 @@ __global__ void __launch_bounds__(kThreads) w8_mb_select_single_multiq_kernel(
   if (!s_is_last) return;
   __threadfence();
 
+  const uint32_t strict_total_fin = *reinterpret_cast<const volatile uint32_t*>(&st->strict_total);
+  const bool need_fp32_refine = (low16_any != 0u) && (mode == 0u);
   const int32_t n_sel = (mode == 1u)
-      ? min(static_cast<int32_t>(*reinterpret_cast<const volatile uint32_t*>(&st->strict_total)), count)
+      ? min(static_cast<int32_t>(strict_total_fin), count)
       : count;
-  if (nosort) {
+  if (nosort && !need_fp32_refine) {
     for (int32_t i = tid; i < count; i += kThreads) {
       out_row[i] = (i < n_sel) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : -1;
     }
     return;
   }
   __shared__ int32_t selected[kMaxTopK];
+  const int32_t pre_loaded = need_fp32_refine
+      ? min(static_cast<int32_t>(strict_total_fin), count)
+      : n_sel;
   for (int32_t i = tid; i < sort_len; i += kThreads) {
-    selected[i] = (i < n_sel) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : INT32_MAX;
+    selected[i] = (i < pre_loaded) ? *reinterpret_cast<const volatile int32_t*>(selected_buf + i) : INT32_MAX;
   }
   __syncthreads();
+  if (need_fp32_refine) {
+    const uint32_t rem1_fin = *reinterpret_cast<const volatile uint32_t*>(&st->rem1);
+    w5q_refine_fp32_into_smem(
+        scores, cand, valid_len, thresh, rem1_fin, strict_total_fin, count, selected);
+    if (nosort) {
+      for (int32_t i = tid; i < count; i += kThreads) {
+        out_row[i] = (i < n_sel) ? selected[i] : -1;
+      }
+      return;
+    }
+  }
   for (int32_t base_i = 0; base_i < sort_len; base_i += kThreads) {
     const int32_t i = base_i + tid;
     if (i < sort_len) {
@@ -3259,11 +3436,24 @@ struct W5qMbScratch {
   torch::Tensor sel_buf;
 };
 
-static W5qMbScratch& get_w5q_mb_scratch(const torch::Device& dev) {
+struct W5qMbScratchKey {
+  int32_t dev;
+  uintptr_t stream;
+  bool operator==(const W5qMbScratchKey& o) const {
+    return dev == o.dev && stream == o.stream;
+  }
+};
+struct W5qMbScratchKeyHash {
+  size_t operator()(const W5qMbScratchKey& k) const noexcept {
+    return std::hash<int32_t>{}(k.dev) ^ (std::hash<uintptr_t>{}(k.stream) << 1);
+  }
+};
+
+static W5qMbScratch& get_w5q_mb_scratch(const torch::Device& dev, musaStream_t stream) {
   static std::mutex mu;
-  static std::unordered_map<int32_t, W5qMbScratch> map;
+  static std::unordered_map<W5qMbScratchKey, W5qMbScratch, W5qMbScratchKeyHash> map;
   std::lock_guard<std::mutex> lk(mu);
-  auto& sc = map[dev.index()];
+  auto& sc = map[W5qMbScratchKey{static_cast<int32_t>(dev.index()), reinterpret_cast<uintptr_t>(stream)}];
   if (!sc.part_hist0.defined()) {
     auto u32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
     auto u8 = torch::TensorOptions().device(dev).dtype(torch::kUInt8);
@@ -3641,7 +3831,8 @@ torch::Tensor deepseek_v41_indexer_select_native(
     const char* e = std::getenv("XLLM_DSV41_W9G_SELECT_NOSORT");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
   }();
-  if (w9y_smem1024_sel && w9y_nosort_env && bf16_scores_guaranteed &&
+  (void)w9y_nosort_env;
+  if (w9y_smem1024_sel && bf16_scores_guaranteed &&
       num_q >= w9y_smem1024_min_q && num_q <= w9y_smem1024_max_q &&
       width > 0 && count > 0 && width <= w9y_smem1024_max_w && width <= 32768 && count <= kMaxTopK) {
     static std::once_flag w9y_smem_attr_once;
@@ -3739,8 +3930,8 @@ torch::Tensor deepseek_v41_indexer_select_native(
   }
   if (w5q_mb_select && num_q >= 1 && num_q <= w6d_mb_max_q &&
       num_q <= kMaxMbQ && width >= 4096 && count <= kMaxTopK) {
-    auto& sc = get_w5q_mb_scratch(s_contig.device());
     auto stream = current_musa_stream(s_contig.device());
+    auto& sc = get_w5q_mb_scratch(s_contig.device(), stream);
     uint32_t* ph0 = reinterpret_cast<uint32_t*>(sc.part_hist0.data_ptr<int32_t>());
     uint32_t* ph1 = reinterpret_cast<uint32_t*>(sc.part_hist1.data_ptr<int32_t>());
     uint32_t* pl16 = reinterpret_cast<uint32_t*>(sc.part_low16.data_ptr<int32_t>());
@@ -3789,7 +3980,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
         }
         return;
       }
-      if (w5r_single_sel && num_q == 1) {
+      if (bf16_scores_guaranteed && w5r_single_sel && num_q == 1) {
         w5r_mb_select_single_kernel<VT><<<kMbBlocks, kThreads, 0, stream>>>(
             s_contig.data_ptr<float>(), cand_ptr, vp, ph0, ph1, pl16, st_ptr,
             sel_ptr, output.data_ptr<int32_t>(), width, count, sort_len, pr);

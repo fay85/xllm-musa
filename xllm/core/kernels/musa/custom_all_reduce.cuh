@@ -3531,8 +3531,7 @@ __global__ void __launch_bounds__(128, 2)
     const int c = chunk * 128 + tid;
     float vf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int p = 0; p < ngpus; ++p) {
-      const int peer = (rank + p) & 7;
+    for (int peer = 0; peer < ngpus; ++peer) {
       const P* peer_ptr = reinterpret_cast<const P*>(
           reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
       const P pv = (FlushMode >= 3) ? ld_vec128_cv(peer_ptr + row_vec_base + c)
@@ -3718,8 +3717,7 @@ __global__ void __launch_bounds__(128, 2)
     const int c = chunk * 128 + tid;
     float vf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int p = 0; p < ngpus; ++p) {
-      const int peer = (rank + p) & 7;
+    for (int peer = 0; peer < ngpus; ++peer) {
       const P* peer_ptr = reinterpret_cast<const P*>(
           reinterpret_cast<const char*>(dp.ptrs[peer]) + byte_off);
       const P pv = (FlushMode >= 3) ? ld_vec128_cv(peer_ptr + row_vec_base + c)
@@ -4992,21 +4990,19 @@ w9h_push1s_uint4_mhc_kernel(
 
   for (int g = tid; g < total_vecs; g += stride) {
     P sv = raw_p[g];
-    float acc[8];
     if (add_p != nullptr) {
       const P av = add_p[g];
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        acc[k] = upcast_s(downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k])));
+        sv.data[k] = downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k]));
       }
-    } else {
-#pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
     }
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(self_base + static_cast<size_t>(peer) * static_cast<size_t>(total_vecs) + g);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv
+          : ld_vec128_cv(self_base + static_cast<size_t>(peer) * static_cast<size_t>(total_vecs) + g);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -5178,21 +5174,19 @@ w9g_fused_push2s_sb_mhc_kernel(
   for (int i = tid; i < my_cnt; i += stride) {
     const int g = my_start + i;
     P sv = raw_p[g];
-    float acc[8];
     if (add_p != nullptr) {
       const P av = add_p[g];
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        acc[k] = upcast_s(downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k])));
+        sv.data[k] = downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k]));
       }
-    } else {
-#pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
     }
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(self_s1 + static_cast<size_t>(peer) * chunk + i);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv
+          : ld_vec128_cv(self_s1 + static_cast<size_t>(peer) * chunk + i);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -5316,13 +5310,12 @@ w9h_push1s_uint4_w4a8_combine_mhc_kernel(
 
   for (int g = tid; g < total_vecs; g += stride) {
     const P sv = self_base[static_cast<size_t>(rank) * static_cast<size_t>(total_vecs) + g];
-    float acc[8];
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
-#pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(self_base + static_cast<size_t>(peer) * static_cast<size_t>(total_vecs) + g);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv
+          : ld_vec128_cv(self_base + static_cast<size_t>(peer) * static_cast<size_t>(total_vecs) + g);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -5523,13 +5516,12 @@ w9g_fused_push2s_sb_w4a8_combine_mhc_kernel(
   for (int i = tid; i < my_cnt; i += stride) {
     const int g = my_start + i;
     const P sv = self_s1[static_cast<size_t>(rank) * chunk + i];
-    float acc[8];
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
-#pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(self_s1 + static_cast<size_t>(peer) * chunk + i);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv
+          : ld_vec128_cv(self_s1 + static_cast<size_t>(peer) * chunk + i);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -5667,14 +5659,12 @@ w9o_push1s_bpr_1kernel_mhc_kernel(
     const int off = lt + j * BlockThreads;
     if (off < kVpb) {
       const int vc = vc_base + off;
-      float acc[8];
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv_reg[j].data[k]);
-#pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
-        const P pv = ld_vec128_cv(
-            self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
+      for (int peer = 0; peer < 8; ++peer) {
+        const P pv = (peer == rank)
+            ? sv_reg[j]
+            : ld_vec128_cv(self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
       }
@@ -5871,14 +5861,12 @@ w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel(
     const int off = lt + j * BlockThreads;
     if (off < kVpb) {
       const int vc = vc_base + off;
-      float acc[8];
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv_reg[j].data[k]);
-#pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
-        const P pv = ld_vec128_cv(
-            self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
+      for (int peer = 0; peer < 8; ++peer) {
+        const P pv = (peer == rank)
+            ? sv_reg[j]
+            : ld_vec128_cv(self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
       }
@@ -6044,14 +6032,12 @@ w9m_push1s_1pass_mhc_kernel(
 #pragma unroll
   for (int j = 0; j < 5; ++j) {
     const int vc = lt + j * 128;
-    float acc[8];
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv_reg[j].data[k]);
-#pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(
-          self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv_reg[j]
+          : ld_vec128_cv(self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -6219,14 +6205,12 @@ w9m_push1s_1pass_w4a8_combine_mhc_kernel(
 #pragma unroll
   for (int j = 0; j < 5; ++j) {
     const int vc = lt + j * 128;
-    float acc[8];
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv_reg[j].data[k]);
-#pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(
-          self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv_reg[j]
+          : ld_vec128_cv(self_base + (static_cast<size_t>(tok) * 8 + static_cast<size_t>(peer)) * kVecCols + vc);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -6376,22 +6360,20 @@ w9w_fused_push2s_1pass_256_2row_mhc_kernel(
       const int vc = rank * kSlice + lt;
       const int g = tok * kVecCols + vc;
       P sv = raw_p[g];
-      float acc[8];
       if (add_p != nullptr) {
         const P av = add_p[g];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-          acc[k] = upcast_s(downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k])));
+          sv.data[k] = downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k]));
         }
-      } else {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
       }
       const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
-        const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
+      for (int peer = 0; peer < 8; ++peer) {
+        const P pv = (peer == rank)
+            ? sv
+            : ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
       }
@@ -6596,13 +6578,9 @@ w9w_fused_push2s_1pass_256_2row_w4a8_combine_mhc_kernel(
     if (lt < kSlice) {
       const int vc = rank * kSlice + lt;
       const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
-      const P sv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(rank) * kSlice + lt);
-      float acc[8];
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
-#pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
+      for (int peer = 0; peer < 8; ++peer) {
         const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
@@ -6787,22 +6765,20 @@ w9q_fused_push2s_1pass_256_mhc_kernel(
     const int vc = rank * kSlice + lt;
     const int g = tok * kVecCols + vc;
     P sv = raw_p[g];
-    float acc[8];
     if (add_p != nullptr) {
       const P av = add_p[g];
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        acc[k] = upcast_s(downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k])));
+        sv.data[k] = downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k]));
       }
-    } else {
-#pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
     }
     const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
-      const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
+    for (int peer = 0; peer < 8; ++peer) {
+      const P pv = (peer == rank)
+          ? sv
+          : ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
     }
@@ -6989,22 +6965,20 @@ w9q_fused_push2s_1pass_2tok256_mhc_kernel(
       const int vc = rank * kSlice + sub_lt;
       const int g = tok * kVecCols + vc;
       P sv = raw_p[g];
-      float acc[8];
       if (add_p != nullptr) {
         const P av = add_p[g];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-          acc[k] = upcast_s(downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k])));
+          sv.data[k] = downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k]));
         }
-      } else {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
       }
       const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
-        const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + sub_lt);
+      for (int peer = 0; peer < 8; ++peer) {
+        const P pv = (peer == rank)
+            ? sv
+            : ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + sub_lt);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
       }
@@ -7205,13 +7179,9 @@ w9q_fused_push2s_1pass_256_w4a8_combine_mhc_kernel(
   if (lt < kSlice) {
     const int vc = rank * kSlice + lt;
     const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
-    const P sv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(rank) * kSlice + lt);
-    float acc[8];
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
-#pragma unroll
-    for (int p = 1; p < 8; ++p) {
-      const int peer = (rank + p) & 7;
+    for (int peer = 0; peer < 8; ++peer) {
       const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
 #pragma unroll
       for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
@@ -7418,13 +7388,9 @@ w9q_fused_push2s_1pass_2tok256_w4a8_combine_mhc_kernel(
     if (tok < M && sub_lt < kSlice) {
       const int vc = rank * kSlice + sub_lt;
       const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
-      const P sv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(rank) * kSlice + sub_lt);
-      float acc[8];
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
-#pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
+      for (int peer = 0; peer < 8; ++peer) {
         const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + sub_lt);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
@@ -7612,22 +7578,20 @@ w9l_fused_push2s_1pass_mhc_kernel(
     for (int tok = static_cast<int>(blockIdx.x); tok < M; tok += static_cast<int>(gridDim.x)) {
       const int g = tok * kVecCols + vc;
       P sv = raw_p[g];
-      float acc[8];
       if (add_p != nullptr) {
         const P av = add_p[g];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-          acc[k] = upcast_s(downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k])));
+          sv.data[k] = downcast_s<nv_bfloat16>(upcast_s(sv.data[k]) + upcast_s(av.data[k]));
         }
-      } else {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
       }
       const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
-        const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
+      for (int peer = 0; peer < 8; ++peer) {
+        const P pv = (peer == rank)
+            ? sv
+            : ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
       }
@@ -7823,13 +7787,9 @@ w9l_fused_push2s_1pass_w4a8_combine_mhc_kernel(
     const int vc = rank * kSlice + lt;
     for (int tok = static_cast<int>(blockIdx.x); tok < M; tok += static_cast<int>(gridDim.x)) {
       const size_t tok_s1 = static_cast<size_t>(tok) * 8 * kSlice;
-      const P sv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(rank) * kSlice + lt);
-      float acc[8];
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < 8; ++k) acc[k] = upcast_s(sv.data[k]);
-#pragma unroll
-      for (int p = 1; p < 8; ++p) {
-        const int peer = (rank + p) & 7;
+      for (int peer = 0; peer < 8; ++peer) {
         const P pv = ld_vec128_cv(self_s1 + tok_s1 + static_cast<size_t>(peer) * kSlice + lt);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[k] += upcast_s(pv.data[k]);
