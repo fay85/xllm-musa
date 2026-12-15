@@ -11,13 +11,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import shlex
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from scripts.build_support import utils
+from scripts.build_support import triton_npu_cache, utils
 
 
 class BuildDependenciesTest(unittest.TestCase):
@@ -103,9 +105,7 @@ class BuildDependenciesTest(unittest.TestCase):
                     self.assertEqual(
                         shlex.split(commands[1]),
                         [
-                            "MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-"
-                            + utils._MSGPACK_CXX_REPO_URL_DEFAULT
-                            + "}",
+                            "MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-" + utils._MSGPACK_CXX_REPO_URL_DEFAULT + "}",
                             "bash",
                             "dependencies.sh",
                             "-y",
@@ -121,9 +121,7 @@ class BuildDependenciesTest(unittest.TestCase):
             commands = utils._mooncake_dependency_manual_commands("/repo with spaces")
         self.assertEqual(
             shlex.split(commands[1])[0],
-            "MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-"
-            + utils._MSGPACK_CXX_REPO_URL_DEFAULT
-            + "}",
+            "MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-" + utils._MSGPACK_CXX_REPO_URL_DEFAULT + "}",
         )
 
     def test_manual_mooncake_commands_do_not_log_credentialed_url(self) -> None:
@@ -326,6 +324,132 @@ class BuildDependenciesTest(unittest.TestCase):
             ["git", "config", "--global", "--get-all", "safe.directory"],
             check=False,
         )
+
+    def test_triton_npu_cache_resolution_and_key_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            ci_root = root / "ci_cache"
+            xdg_root = root / "xdg"
+            explicit = root / "custom"
+
+            self.assertEqual(
+                triton_npu_cache.resolve_triton_npu_cache_dir({"XLLM_CACHE_ROOT": str(ci_root)}),
+                (ci_root / "triton_npu").resolve(),
+            )
+            self.assertEqual(
+                triton_npu_cache.resolve_triton_npu_cache_dir(
+                    {"XLLM_CACHE_ROOT": str(ci_root), "XDG_CACHE_HOME": str(xdg_root)}
+                ),
+                (xdg_root / "xllm" / "triton_npu").resolve(),
+            )
+            self.assertEqual(
+                triton_npu_cache.resolve_triton_npu_cache_dir({"XLLM_TRITON_NPU_CACHE_DIR": str(explicit)}),
+                explicit.resolve(),
+            )
+            for off in ("0", "off", "false", ""):
+                self.assertIsNone(triton_npu_cache.resolve_triton_npu_cache_dir({"XLLM_TRITON_NPU_CACHE_DIR": off}))
+
+            repo = root / "repo"
+            triton_dir = repo / "third_party/torch_npu_ops/triton_npu"
+            (triton_dir / "triton_src").mkdir(parents=True)
+            (triton_dir / "setup.py").write_text("# setup v1\n", encoding="utf-8")
+            (triton_dir / "test_fused_rmsnorm.py").write_text("# top-level test v1\n", encoding="utf-8")
+            (triton_dir / "triton_src/kernel.py").write_text("# kernel v1\n", encoding="utf-8")
+            ascend = root / "cann"
+            (ascend / "compiler").mkdir(parents=True)
+            (ascend / "compiler/version.info").write_text("Version=9.1.0\n", encoding="utf-8")
+
+            env = {"ASCEND_HOME_PATH": str(ascend), "XLLM_CACHE_ROOT": str(ci_root)}
+            k1 = triton_npu_cache.compute_triton_npu_cache_key(repo, env, ascend_platform="a3")
+            self.assertIsNotNone(k1)
+
+            # __pycache__ must not perturb the key.
+            (triton_dir / "__pycache__").mkdir()
+            (triton_dir / "__pycache__/junk.py").write_text("x=1\n", encoding="utf-8")
+            self.assertEqual(triton_npu_cache.compute_triton_npu_cache_key(repo, env, ascend_platform="a3"), k1)
+
+            # Top-level generator test, triton_src, platform, and CANN version all invalidate the key.
+            (triton_dir / "test_fused_rmsnorm.py").write_text("# top-level test v2\n", encoding="utf-8")
+            k2 = triton_npu_cache.compute_triton_npu_cache_key(repo, env, ascend_platform="a3")
+            self.assertNotEqual(k1, k2)
+            self.assertNotEqual(triton_npu_cache.compute_triton_npu_cache_key(repo, env, ascend_platform="a2"), k2)
+            (ascend / "compiler/version.info").write_text("Version=9.2.0\n", encoding="utf-8")
+            self.assertNotEqual(triton_npu_cache.compute_triton_npu_cache_key(repo, env, ascend_platform="a3"), k2)
+
+            # Skipped on non-NPU builds or explicit TRITON_BINARY_PATH override.
+            self.assertEqual(
+                triton_npu_cache.try_restore_triton_npu_cache(repo, root / "b", "cuda", env), (False, None)
+            )
+            self.assertEqual(
+                triton_npu_cache.try_restore_triton_npu_cache(
+                    repo, root / "b", "npu", {**env, "TRITON_BINARY_PATH": str(root / "ext")}
+                ),
+                (False, None),
+            )
+
+    def test_triton_npu_cache_roundtrip_validation_and_lru(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            repo = root / "repo"
+            triton_dir = repo / "third_party/torch_npu_ops/triton_npu"
+            (triton_dir / "triton_src").mkdir(parents=True)
+            (triton_dir / "setup.py").write_text("# setup\n", encoding="utf-8")
+            (triton_dir / "triton_src/k.py").write_text("# k\n", encoding="utf-8")
+
+            ci_root = root / "ci_cache"
+            env = {"XLLM_CACHE_ROOT": str(ci_root), "XLLM_TRITON_NPU_MAX_ENTRIES": "2"}
+            build1 = root / "build1"
+            bin1 = build1 / "third_party/torch_npu_ops/triton_npu/binary"
+            bin1.mkdir(parents=True)
+            (bin1 / "kern.npubin").write_bytes(b"NPU_BIN_BYTES")
+            (bin1 / "kern.json").write_text('{"name":"kern"}\n', encoding="utf-8")
+            (bin1 / ".cache_fingerprint").write_text("fp123\n", encoding="utf-8")
+
+            restored, key = triton_npu_cache.try_restore_triton_npu_cache(
+                repo, build1, "npu", env, ascend_platform="a3"
+            )
+            self.assertFalse(restored)
+            self.assertIsNotNone(key)
+            assert key is not None
+            self.assertTrue(triton_npu_cache.save_triton_npu_cache(build1, key, env))
+
+            # Clean build restores binaries + fingerprint and prunes stale files.
+            build2 = root / "build2"
+            bin2 = build2 / "third_party/torch_npu_ops/triton_npu/binary"
+            bin2.mkdir(parents=True)
+            (bin2 / "stale.npubin").write_bytes(b"OLD")
+            restored2, key2 = triton_npu_cache.try_restore_triton_npu_cache(
+                repo, build2, "npu", env, ascend_platform="a3"
+            )
+            self.assertTrue(restored2)
+            self.assertEqual(key2, key)
+            self.assertEqual((bin2 / "kern.npubin").read_bytes(), b"NPU_BIN_BYTES")
+            self.assertEqual((bin2 / ".cache_fingerprint").read_text(encoding="utf-8"), "fp123\n")
+            self.assertFalse((bin2 / "stale.npubin").exists())
+
+            # Corrupt cache entry is rejected and cleanly overwritten on next save.
+            entry_dir = ci_root / "triton_npu" / key
+            (entry_dir / "kern.npubin").write_bytes(b"X")
+            build3 = root / "build3"
+            restored3, _ = triton_npu_cache.try_restore_triton_npu_cache(repo, build3, "npu", env, ascend_platform="a3")
+            self.assertFalse(restored3)
+            self.assertTrue(triton_npu_cache.save_triton_npu_cache(build1, key, env))
+            self.assertTrue(
+                triton_npu_cache.try_restore_triton_npu_cache(repo, build3, "npu", env, ascend_platform="a3")[0]
+            )
+
+            # LRU pruning keeps at most XLLM_TRITON_NPU_MAX_ENTRIES=2 bundles.
+            for idx, fake_key in enumerate(("a" * 64, "b" * 64)):
+                self.assertTrue(triton_npu_cache.save_triton_npu_cache(build1, fake_key, env))
+                os.utime(ci_root / "triton_npu" / fake_key, (1000 + idx, 1000 + idx))
+            self.assertTrue(triton_npu_cache.save_triton_npu_cache(build1, "c" * 64, env))
+            remaining = [
+                p.name for p in (ci_root / "triton_npu").iterdir() if p.is_dir() and (p / "bundle_meta.json").is_file()
+            ]
+            self.assertLessEqual(len(remaining), 2)
+            self.assertIn("c" * 64, remaining)
+            meta = json.loads((ci_root / "triton_npu" / ("c" * 64) / "bundle_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["file_sizes"]["kern.npubin"], len(b"NPU_BIN_BYTES"))
 
 
 if __name__ == "__main__":

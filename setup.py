@@ -32,6 +32,10 @@ from scripts.build_support.env import (
 )
 from scripts.build_support.release_pack import collect_xllm_release_pack, strip_release_debug_symbols
 from scripts.build_support.testing import prepare_test_environment
+from scripts.build_support.triton_npu_cache import (
+    save_triton_npu_cache,
+    try_restore_triton_npu_cache,
+)
 from scripts.build_support.utils import (
     check_and_install_pre_commit,
     get_ascend_platform,
@@ -738,8 +742,11 @@ class ExtBuild(build_ext):
         build_targets = [ext.name, "mooncake_master", "mooncake_client", "stage_mooncake_etcd_runtime"]
         if self.device == "mlu":
             build_targets.append("xllm_mlu_ops")
+        _, triton_cache_key = try_restore_triton_npu_cache(self.base_dir, cmake_dir, self.device, env)
         build_args += ["--target", *build_targets]
         subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir, env=env)
+        if triton_cache_key is not None:
+            save_triton_npu_cache(cmake_dir, triton_cache_key, env)
 
         server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
         os.makedirs(server_output_dir, exist_ok=True)

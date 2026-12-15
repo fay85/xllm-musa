@@ -13,6 +13,8 @@
 
 """Select a healthy, pinned Go toolchain without modifying the development image."""
 
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import http.client
@@ -24,12 +26,76 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.request import urlopen
 
 from scripts.logger import logger
 
-_GO_DOWNLOAD_MIRRORS = ("https://go.dev/dl/", "https://golang.google.cn/dl/", "https://mirrors.aliyun.com/golang/")
+# Keep the two official Go release hosts first so ``_GO_DOWNLOAD_MIRRORS[:2]``
+# serves official SHA-256 metadata while avoiding dead-host timeouts on CN CI.
+_GO_DOWNLOAD_MIRRORS = (
+    "https://golang.google.cn/dl/",
+    "https://go.dev/dl/",
+    "https://mirrors.ustc.edu.cn/golang/",
+    "https://mirrors.aliyun.com/golang/",
+)
+_NETWORK_TIMEOUT_SEC = 15
+_DOWNLOAD_TOTAL_TIMEOUT_SEC = 90.0
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+
+def _resolve_toolchain_cache_dir(env: Mapping[str, str] | None = None) -> tuple[Path, bool]:
+    """Resolve the Go toolchain cache directory and whether local fallback is allowed."""
+    environ = os.environ if env is None else env
+    explicit = environ.get("XLLM_GO_TOOLCHAIN_CACHE_DIR", "").strip()
+    if explicit:
+        return Path(os.path.expanduser(explicit)).resolve(), False
+    xdg = environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return (Path(os.path.expanduser(xdg)) / "xllm" / "toolchains").resolve(), False
+    ci_cache = environ.get("XLLM_CACHE_ROOT", "").strip()
+    if ci_cache:
+        return (Path(os.path.expanduser(ci_cache)) / "toolchains").resolve(), True
+    return (Path.home() / ".cache" / "xllm" / "toolchains").resolve(), False
+
+
+def _gopath_toolchain_candidates(required_version: str, architecture: str) -> list[str]:
+    """Return existing Go module-cache toolchains matching ``required_version``."""
+    rel = (
+        Path("pkg")
+        / "mod"
+        / "golang.org"
+        / f"toolchain@v0.0.1-go{required_version}.linux-{architecture}"
+        / "bin"
+        / "go"
+    )
+    roots: list[Path] = []
+    gopath = os.environ.get("GOPATH", "").strip()
+    if gopath:
+        for entry in gopath.split(os.pathsep):
+            if entry.strip():
+                roots.append(Path(os.path.expanduser(entry.strip())))
+    roots.append(Path.home() / "go")
+
+    found: list[str] = []
+    for root in dict.fromkeys(roots):
+        candidate = root / rel
+        if candidate.is_file():
+            found.append(str(candidate))
+    return found
+
+
+def _resolve_go_build_cache_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Return a persistent GOCACHE directory under ``XLLM_CACHE_ROOT`` when unset."""
+    environ = os.environ if env is None else env
+    if environ.get("GOCACHE", "").strip() or environ.get("XDG_CACHE_HOME", "").strip():
+        return None
+    ci_cache = environ.get("XLLM_CACHE_ROOT", "").strip()
+    if not ci_cache:
+        return None
+    return (Path(os.path.expanduser(ci_cache)) / "go-build").resolve()
 
 
 def _probe_environment(go_root: str | None = None) -> dict[str, str]:
@@ -37,6 +103,13 @@ def _probe_environment(go_root: str | None = None) -> dict[str, str]:
     environment.pop("GOROOT", None)
     if go_root:
         environment["GOROOT"] = go_root
+    go_build_cache = _resolve_go_build_cache_dir(environment)
+    if go_build_cache is not None:
+        try:
+            go_build_cache.mkdir(parents=True, exist_ok=True)
+            environment["GOCACHE"] = str(go_build_cache)
+        except OSError:
+            pass
     return environment
 
 
@@ -81,6 +154,13 @@ def _export_toolchain(go_root: str) -> None:
     bin_dir = os.path.join(go_root, "bin")
     path_entries = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry and entry != bin_dir]
     os.environ.update(PATH=os.pathsep.join([bin_dir, *path_entries]), GOROOT=go_root, GOTOOLCHAIN="local")
+    go_build_cache = _resolve_go_build_cache_dir()
+    if go_build_cache is not None:
+        try:
+            go_build_cache.mkdir(parents=True, exist_ok=True)
+            os.environ["GOCACHE"] = str(go_build_cache)
+        except OSError:
+            pass
     logger.info(f"Use Mooncake Go toolchain: {go_root}")
 
 
@@ -88,7 +168,7 @@ def _get_archive_checksum(filename: str) -> str:
     # Official release metadata covers old pins as well as currently supported releases.
     for mirror in _GO_DOWNLOAD_MIRRORS[:2]:
         try:
-            with urlopen(f"{mirror}?mode=json&include=all", timeout=30) as response:
+            with urlopen(f"{mirror}?mode=json&include=all", timeout=_NETWORK_TIMEOUT_SEC) as response:
                 releases = json.load(response)
             for release in releases:
                 for archive in release["files"]:
@@ -104,8 +184,16 @@ def _download_archive(filename: str, destination: Path) -> None:
     for mirror in _GO_DOWNLOAD_MIRRORS:
         try:
             digest = hashlib.sha256()
-            with urlopen(f"{mirror}{filename}", timeout=30) as response, destination.open("wb") as archive:
-                while chunk := response.read(1024 * 1024):
+            deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SEC
+            with (
+                urlopen(f"{mirror}{filename}", timeout=_NETWORK_TIMEOUT_SEC) as response,
+                destination.open("wb") as archive,
+            ):
+                while chunk := response.read(_DOWNLOAD_CHUNK_BYTES):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"Go archive download exceeded {_DOWNLOAD_TOTAL_TIMEOUT_SEC:.0f}s total timeout"
+                        )
                     archive.write(chunk)
                     digest.update(chunk)
             if digest.hexdigest() != checksum:
@@ -134,18 +222,26 @@ def _extract_archive(archive: Path, destination: Path) -> None:
 
 
 def ensure_go_toolchain(required_version: str) -> None:
-    """Reuse a healthy image toolchain or install a clean, versioned user-cache copy."""
+    """Reuse a healthy image toolchain or install a clean, versioned cached copy."""
     if not re.fullmatch(r"\d+\.\d+\.\d+", required_version):
         raise ValueError(f"Invalid Mooncake Go version: {required_version}")
     architecture = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}.get(platform.machine())
     if platform.system() != "Linux" or architecture is None:
         raise RuntimeError(f"Unsupported Go platform: {platform.system()} {platform.machine()}")
 
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    cache_dir = cache_home / "xllm" / "toolchains"
-    install_dir = cache_dir / f"go{required_version}-linux-{architecture}"
+    cache_dir, fallback_allowed = _resolve_toolchain_cache_dir()
+    install_name = f"go{required_version}-linux-{architecture}"
+    install_dir = cache_dir / install_name
     candidates = dict.fromkeys(
-        filter(None, [shutil.which("go"), str(install_dir / "bin" / "go"), "/usr/local/go/bin/go"])
+        filter(
+            None,
+            [
+                shutil.which("go"),
+                str(install_dir / "bin" / "go"),
+                "/usr/local/go/bin/go",
+                *_gopath_toolchain_candidates(required_version, architecture),
+            ],
+        )
     )
     for go_binary in candidates:
         go_root = _probe_toolchain(go_binary, required_version)
@@ -153,9 +249,21 @@ def ensure_go_toolchain(required_version: str) -> None:
             _export_toolchain(go_root)
             return
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = (cache_dir / f".{install_dir.name}.lock").open("a")
+    except OSError as error:
+        if not fallback_allowed:
+            raise
+        fallback_dir = (Path.home() / ".cache" / "xllm" / "toolchains").resolve()
+        logger.warning(f"Go toolchain cache {cache_dir} is not writable ({error}); falling back to {fallback_dir}")
+        cache_dir = fallback_dir
+        install_dir = cache_dir / install_name
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = (cache_dir / f".{install_dir.name}.lock").open("a")
+
     # Serialize replacement so parallel setup.py invocations never merge Go trees.
-    with (cache_dir / f".{install_dir.name}.lock").open("a") as lock:
+    with lock_file as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         go_root = _probe_toolchain(str(install_dir / "bin" / "go"), required_version)
         if go_root:

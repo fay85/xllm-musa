@@ -283,6 +283,91 @@ class GoToolchainTest(unittest.TestCase):
         ):
             go.ensure_go_toolchain("1.26.10")
 
+    def test_ci_cache_root_gopath_candidate_and_download_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            ci_root = root / "ci_cache"
+            xdg_root = root / "xdg"
+            explicit_root = root / "explicit"
+
+            with self.subTest("cache_dir_priority"):
+                env_ci = {"XLLM_CACHE_ROOT": str(ci_root)}
+                self.assertEqual(go._resolve_toolchain_cache_dir(env_ci), ((ci_root / "toolchains").resolve(), True))
+                self.assertEqual(
+                    go._resolve_toolchain_cache_dir({**env_ci, "XDG_CACHE_HOME": str(xdg_root)}),
+                    ((xdg_root / "xllm" / "toolchains").resolve(), False),
+                )
+                self.assertEqual(
+                    go._resolve_toolchain_cache_dir(
+                        {**env_ci, "XDG_CACHE_HOME": str(xdg_root), "XLLM_GO_TOOLCHAIN_CACHE_DIR": str(explicit_root)}
+                    ),
+                    (explicit_root.resolve(), False),
+                )
+
+            with self.subTest("ci_cache_install_and_reuse"):
+                tarball = root / "go.tar.gz"
+                self._make_archive(tarball)
+                expected_dir = (ci_root / "toolchains" / "go1.26.10-linux-arm64").resolve()
+
+                def probe(binary: str, version: str) -> str | None:
+                    go_root = Path(binary).parent.parent
+                    if go_root.is_relative_to(ci_root.resolve()) and (go_root / "bin/go").is_file():
+                        return str(go_root)
+                    return None
+
+                def fake_download(filename: str, destination: Path) -> None:
+                    shutil.copyfile(tarball, destination)
+
+                clean_env = {"PATH": "/usr/bin", "XLLM_CACHE_ROOT": str(ci_root)}
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(go.platform, "machine", return_value="aarch64"),
+                    mock.patch.object(go.shutil, "which", return_value=None),
+                    mock.patch.object(go, "_probe_toolchain", side_effect=probe),
+                    mock.patch.object(go, "_download_archive", side_effect=fake_download) as fetch,
+                ):
+                    go.ensure_go_toolchain("1.26.10")
+                    self.assertEqual(Path(os.environ["GOROOT"]).resolve(), expected_dir)
+                    self.assertEqual(Path(os.environ["GOCACHE"]).resolve(), (ci_root / "go-build").resolve())
+                    go.ensure_go_toolchain("1.26.10")
+                    fetch.assert_called_once()
+
+            with self.subTest("gopath_module_toolchain_reused"):
+                gopath = root / "gopath"
+                mod_go = gopath / "pkg/mod/golang.org/toolchain@v0.0.1-go1.26.10.linux-arm64/bin/go"
+                mod_go.parent.mkdir(parents=True)
+                mod_go.write_bytes(b"go")
+                with (
+                    mock.patch.dict(os.environ, {"PATH": "/usr/bin", "GOPATH": str(gopath)}, clear=True),
+                    mock.patch.object(go.platform, "machine", return_value="aarch64"),
+                    mock.patch.object(go.shutil, "which", return_value=None),
+                    mock.patch.object(
+                        go,
+                        "_probe_toolchain",
+                        side_effect=lambda b, v: str(mod_go.parent.parent) if b == str(mod_go) else None,
+                    ),
+                    mock.patch.object(go, "_download_archive") as fetch,
+                ):
+                    go.ensure_go_toolchain("1.26.10")
+                    self.assertEqual(os.environ["GOROOT"], str(mod_go.parent.parent))
+                    fetch.assert_not_called()
+
+            with self.subTest("download_total_timeout_fails_over"):
+                content = b"fast mirror content"
+                slow_response = mock.MagicMock()
+                slow_response.__enter__.return_value = slow_response
+                slow_response.read.side_effect = [b"chunk1", b"chunk2", b""]
+                destination = root / "deadline.tar.gz"
+                clock = iter([0.0, 200.0, 200.0, 201.0, 201.0])
+                with (
+                    mock.patch.object(go, "_get_archive_checksum", return_value=hashlib.sha256(content).hexdigest()),
+                    mock.patch.object(go.time, "monotonic", side_effect=lambda: next(clock)),
+                    mock.patch.object(go, "urlopen", side_effect=[slow_response, io.BytesIO(content)]) as download,
+                ):
+                    go._download_archive("go1.26.10.linux-arm64.tar.gz", destination)
+                    self.assertEqual(destination.read_bytes(), content)
+                    self.assertEqual(download.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
