@@ -248,8 +248,8 @@ class JoyORollingWeights:
             sizes[parameter.dtype] = offset + parameter.numel()
         return layout, sizes
 
-    def begin_step(self, blocks: tuple[nn.Module, ...], *, preload_next_step: bool = False) -> None:
-        """Schedule the active stacks in order, including optional audio."""
+    def begin_step(self, blocks: tuple[nn.Module, ...], *, next_blocks: tuple[nn.Module, ...] = ()) -> None:
+        """Schedule each slot in execution order across the step boundary."""
         first: dict[int, nn.Module] = {}
         last: dict[int, nn.Module] = {}
         self._next_block.clear()
@@ -260,9 +260,15 @@ class JoyORollingWeights:
             if previous is not None:
                 self._next_block[previous] = block
             last[slot_id] = block
-        for slot_id, block in first.items():
-            if preload_next_step and last[slot_id] is not block:
-                self._next_block[last[slot_id]] = block
+        # Link each slot once, to its first user in the next step. Skipping
+        # cached blocks can change which block uses a slot first.
+        for block in next_blocks:
+            previous = last.pop(self._slot_by_block[block], None)
+            if previous is not None and previous is not block:
+                self._next_block[previous] = block
+            if not last:
+                break
+        for block in first.values():
             self._prefetch(block)
 
     def wait_for(self, block: nn.Module) -> None:

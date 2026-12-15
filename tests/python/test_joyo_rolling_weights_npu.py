@@ -41,7 +41,7 @@ def test_rolling_weights_survive_slot_reuse(monkeypatch: pytest.MonkeyPatch, lim
     rolling = JoyORollingWeights(blocks, torch.device("npu:0"), 2, lambda block: None)
     assert pin_attempts == (2 if limit_pinned else len(blocks))
     for step in range(2):
-        rolling.begin_step(blocks, preload_next_step=step == 0)
+        rolling.begin_step(blocks, next_blocks=blocks if step == 0 else ())
         observed = []
         for block in blocks:
             rolling.wait_for(block)
@@ -50,3 +50,29 @@ def test_rolling_weights_survive_slot_reuse(monkeypatch: pytest.MonkeyPatch, lim
             rolling.prefetch_next(block)
         for actual, expected in zip(observed, reference, strict=True):
             torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+def test_next_step_prefetch_skips_cached_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two text blocks, two noise blocks and an odd number of mix blocks.
+    blocks = tuple(torch.nn.Identity() for _ in range(9))
+    repeat = blocks[2:]
+    for slots in (2, 3):
+        loader = JoyORollingWeights.__new__(JoyORollingWeights)
+        loader._slot_by_block = {block: i % slots for i, block in enumerate(blocks)}
+        loader._next_block = {}
+        fetched = []
+        monkeypatch.setattr(loader, "_prefetch", fetched.append)
+
+        loader.begin_step(blocks, next_blocks=repeat)
+        for block in blocks:
+            loader.prefetch_next(block)
+        assert fetched[: len(blocks)] == list(blocks)
+        assert set(fetched[len(blocks) :]) == set(repeat[:slots])
+        for block in blocks[-slots:]:
+            assert loader._slot_by_block[loader._next_block[block]] == loader._slot_by_block[block]
+
+        fetched.clear()
+        loader.begin_step(repeat)
+        for block in repeat:
+            loader.prefetch_next(block)
+        assert fetched == list(repeat)

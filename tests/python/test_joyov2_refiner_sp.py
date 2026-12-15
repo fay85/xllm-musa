@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -244,3 +244,58 @@ def _check_sp_wrapper(rank: int, world: int, rendezvous: str) -> None:
 
 def test_sp_wrapper_gathers_full_outputs(tmp_path: Path, joyov2_module: ModuleType) -> None:
     mp.spawn(_check_sp_wrapper, args=(4, (tmp_path / "wrapper").as_uri()), nprocs=4, join=True)
+
+
+@pytest.mark.parametrize("has_audio", [True, False])
+@torch.no_grad()
+def test_rolling_refiner_cache_and_audio_residency(joyov2_module: ModuleType, has_audio: bool) -> None:
+    config = {
+        "hidden_size": 32,
+        "num_attention_heads": 8,
+        "num_kv_heads": 4,
+        "head_dim": 4,
+        "ffn_hidden_size": 64,
+        "text_dim": 16,
+        "latent_channels": 16,
+        "num_layers": 1,
+        "num_encoder_layers": 2,
+        "mrope_section": [2, 0, 0],
+    }
+    model = joyov2_module.JoyOV2Transformer3DModel(config, dtype=torch.float32)
+    for parameter in model.parameters():
+        parameter.uniform_(-0.2, 0.2)
+
+    def rope(length: int) -> tuple:
+        return joyov2_module.RopeMeta(torch.tensor([length]), torch.zeros(3, length, dtype=torch.long))
+
+    meta = joyov2_module.build_packed_attention_meta(
+        joyov2_module.PackedRopeMeta(rope(3), rope(5), rope(2) if has_audio else None, rope(10 if has_audio else 8)),
+        sp_size=1,
+        compute_freqs=model.compute_freqs_cis,
+    )
+    pixels, text, timestep = torch.randn(5, 16), torch.randn(3, 16), torch.ones(1)
+    audio = torch.randn(2, 16) if has_audio else None
+    expected = model(pixels, text.clone(), timestep, meta, audio)
+    repeat = (*model.noise_refiner, *model.transformer_blocks)
+    initial = (*model.context_text_refiner, *repeat)
+    device = SimpleNamespace(type="npu")
+    with (
+        patch.object(joyov2_module, "JoyORollingWeights") as factory,
+        patch.object(torch.nn.Module, "to", autospec=True) as move,
+    ):
+        model.prepare_rolling_load(device, None, 2)
+        move.assert_any_call(model.audio_refiner, device=device)
+        assert factory.call_args.args[0] == initial
+
+    loader = factory.return_value
+    actual = model(pixels, text, timestep, meta, audio, preload_next_step=True)
+    torch.testing.assert_close(actual, expected)
+    loader.begin_step.assert_called_once_with(initial, next_blocks=repeat)
+    assert tuple(call.args[0] for call in loader.wait_for.call_args_list) == initial
+    loader.reset_mock()
+    torch.testing.assert_close(model(pixels, text, timestep, meta, audio), expected)
+    loader.begin_step.assert_called_once_with(repeat, next_blocks=())
+    assert tuple(call.args[0] for call in loader.wait_for.call_args_list) == repeat
+
+    model(pixels, text.clone(), timestep, meta, audio)
+    loader.begin_step.assert_called_with(initial, next_blocks=())

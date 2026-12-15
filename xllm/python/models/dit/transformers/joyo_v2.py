@@ -21,7 +21,8 @@ AllGather, and every refiner or mix stack scatters its input once and gathers
 its final output once. Routed experts use ``dit_ep``; expert matrices and
 shared experts use ``dit_moe_tp`` within each CFG cohort. SP and EP must have
 identical ordered members for EP ReduceScatter to return SP shards. With
-rolling load, DiT blocks stream from pinned host storage into reusable slots.
+rolling load, Audio Refiner stays on device while Text, Noise and Mix blocks
+stream from pinned host storage into reusable slots.
 """
 
 from __future__ import annotations
@@ -1882,7 +1883,8 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self._dtype = dtype if dtype is not None else torch.bfloat16
         self._device = device
         self._rolling_weights: JoyORollingWeights | None = None
-        self._rolling_order: dict[bool, tuple[nn.Module, ...]] = {}
+        self._rolling_with_text: tuple[nn.Module, ...] = ()
+        self._rolling_without_text: tuple[nn.Module, ...] = ()
         self._request_attn_meta: PackedAttentionMeta | None = None
         self._cached_text_input: torch.Tensor | None = None
         self._cached_text_emb: torch.Tensor | None = None
@@ -2058,19 +2060,16 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 return
             raise RuntimeError("JoyOV2 rolling slots cannot change device or count after allocation")
 
-        text_video = (*self.context_text_refiner, *self.noise_refiner)
-        audio = tuple(self.audio_refiner)
-        mix = tuple(self.transformer_blocks)
-        all_blocks = (*text_video, *audio, *mix)
-        self._rolling_order = {False: (*text_video, *mix), True: all_blocks}
+        self._rolling_without_text = (*self.noise_refiner, *self.transformer_blocks)
+        self._rolling_with_text = (*self.context_text_refiner, *self._rolling_without_text)
 
         def refresh_weight_views(block: nn.Module) -> None:
             if isinstance(block, JoyOV2TransformerBlock) and block.use_moe:
                 block.ff.refresh_expert_weight_views()
 
-        self._rolling_weights = JoyORollingWeights(all_blocks, device, num_slots, refresh_weight_views)
-        # Block parameters already view the reusable slots. Move only the
-        # embeddings, timestep projections and output layers.
+        self._rolling_weights = JoyORollingWeights(self._rolling_with_text, device, num_slots, refresh_weight_views)
+        # Only the rolling stacks are bound to shared slots.
+        self.audio_refiner.to(device=device)
         for module in self.children():
             if not isinstance(module, nn.ModuleList):
                 module.to(device=device)
@@ -2163,16 +2162,18 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 audio_hidden_states,
                 audio_timestep,
             )
-        text_cached = (
-            self._request_attn_meta is attn_meta
-            and self._cached_text_input is text_embeddings
-            and self._cached_text_emb is not None
-        )
-        blocks = self._rolling_order[audio_hidden_states is not None]
-        if text_cached:
-            blocks = blocks[len(self.context_text_refiner) :]
         with rolling.lock:
-            rolling.begin_step(blocks, preload_next_step=preload_next_step)
+            text_cached = (
+                self._request_attn_meta is attn_meta
+                and self._cached_text_input is text_embeddings
+                and self._cached_text_emb is not None
+            )
+            # Even on a cache miss, this step produces the text output for all
+            # remaining steps. Start the next prefetch at Noise.
+            rolling.begin_step(
+                self._rolling_without_text if text_cached else self._rolling_with_text,
+                next_blocks=self._rolling_without_text if preload_next_step else (),
+            )
             return self._forward_impl(
                 hidden_states,
                 text_embeddings,
@@ -2323,6 +2324,9 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         rope = _build_rope_tables(freqs, embedded.dtype)
         if self._native_qkv_enabled:
             rope = (*rope, freqs.contiguous())
+        rolling = self._rolling_weights
+        if rolling is not None and layers is self.audio_refiner:
+            rolling = None
         return self._run_blocks(
             layers,
             embedded,
@@ -2330,7 +2334,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             rope,
             attn_meta,
             token_sample_ids=token_sample_ids,
-            rolling=self._rolling_weights,
+            rolling=rolling,
         )
 
     def _run_sp_stage(
