@@ -21,6 +21,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <limits>
 #include <optional>
 
 #include "kernels/ops_api.h"
@@ -46,11 +47,13 @@ torch::Tensor index_select_2d(const torch::Tensor& input,
 
 torch::Tensor normalize_recovered_probs(torch::Tensor recovered_probs) {
   const auto sums = recovered_probs.sum(/*dim=*/-1, /*keepdim=*/true);
-  // A zero or non-finite residual has no valid normalization; fall back to uniform.
+  // Fall back to uniform for non-positive or non-finite residual sums.
   const double uniform_prob =
       1.0 / static_cast<double>(recovered_probs.size(-1));
   recovered_probs.div_(sums.clamp_min(1e-6));
-  recovered_probs.masked_fill_(~(sums > 0), uniform_prob);
+  const auto valid =
+      sums.gt(0).logical_and(sums.lt(std::numeric_limits<double>::infinity()));
+  recovered_probs.masked_fill_(~valid, uniform_prob);
   return recovered_probs;
 }
 
