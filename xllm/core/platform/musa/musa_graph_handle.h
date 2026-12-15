@@ -26,6 +26,7 @@ using c10::musa::MUSAStream;
 #include <torch_musa/csrc/aten/musa/MUSAGraph.h>
 
 #include "core/platform/graph_pool_ref.h"
+#include "core/platform/musa/musa_watchdog_capture_guard.h"
 
 namespace xllm {
 
@@ -42,9 +43,14 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
   void capture_begin(c10::musa::MempoolId_t pool = {0, 0},
                      musaStreamCaptureMode mode = musaStreamCaptureModeGlobal,
                      bool owns_user_pool_ref = false) {
+    if (!capture_guard_active_) {
+      musa_capture_guard::enter_graph_capture();
+      capture_guard_active_ = true;
+    }
     try {
       at::musa::MUSAGraph::capture_begin(pool, mode);
     } catch (...) {
+      release_capture_guard_noexcept();
       clear_generator_states_noexcept();
       (void)musaGetLastError();
       throw;
@@ -56,6 +62,10 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
   }
 
   void capture_end() {
+    struct GuardReleaser {
+      MusaGraphHandle* self;
+      ~GuardReleaser() { self->release_capture_guard_noexcept(); }
+    } releaser{this};
     at::musa::MUSAGraph::capture_end();
     capture_started_ = false;
   }
@@ -97,8 +107,10 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
         clear_generator_states_noexcept();
         capture_started_ = false;
       }
+      release_capture_guard_noexcept();
       reset();
     } catch (...) {
+      release_capture_guard_noexcept();
       clear_generator_states_noexcept();
       capture_started_ = false;
       (void)musaGetLastError();
@@ -154,8 +166,16 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
     captured_generator_states_.clear();
   }
 
+  void release_capture_guard_noexcept() noexcept {
+    if (capture_guard_active_) {
+      capture_guard_active_ = false;
+      musa_capture_guard::exit_graph_capture();
+    }
+  }
+
   GraphPoolRef pool_ref_;
   bool capture_started_ = false;
+  bool capture_guard_active_ = false;
 };
 
 }  // namespace xllm

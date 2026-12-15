@@ -30,6 +30,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_batch_memcpy.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_csrc_guards.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_graph_handle.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_watchdog_capture_guard.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_host_memory.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_model_compute_stream.h>
@@ -56,6 +57,7 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:mlu/mlu_layer_synchronizer.cpp>
     $<$<BOOL:${USE_MUSA}>:musa/musa_batch_memcpy.cpp>
     $<$<BOOL:${USE_MUSA}>:musa/musa_host_memory.cpp>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_watchdog_capture_guard.cpp>
     $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.cpp>
     $<$<BOOL:${USE_CUDA}>:cuda_profiler.cpp>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:torch_profiler.cpp>
@@ -78,6 +80,7 @@ cc_library(
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_MUSA}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_ILU}>,$<BOOL:${USE_DCU}>>:numa>
     $<$<BOOL:${USE_MUSA}>:musa>
     $<$<BOOL:${USE_MUSA}>:musart>
+    $<$<BOOL:${USE_MUSA}>:${CMAKE_DL_LIBS}>
     $<$<BOOL:${USE_NPU}>:platform_npu>
     $<$<BOOL:${USE_DCU}>:hip::host>
 )
