@@ -29,6 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
+struct SamplingParameters;
+
 class CausalVLM : public CausalLM {
  public:
   ~CausalVLM() override = default;
@@ -40,6 +42,16 @@ class CausalVLM : public CausalLM {
                                       const torch::Tensor& selected_idxes,
                                       torch::Tensor& out_hidden) {
     return torch::Tensor();
+  }
+  virtual bool fast_topk_sample(const torch::Tensor& /*hidden_states*/,
+                                const torch::Tensor& /*selected_idxes*/,
+                                const SamplingParameters& /*sampling_params*/,
+                                int64_t /*max_top_k*/,
+                                torch::Tensor& /*out_hidden*/,
+                                torch::Tensor& /*out_next_tokens*/,
+                                torch::Tensor& /*out_sparse_ids*/,
+                                torch::Tensor& /*out_sparse_probs*/) {
+    return false;
   }
 };
 

@@ -707,6 +707,10 @@ struct ForwardOutput {
   // Sampling publishes processed logits, possibly with a promoted dtype.
   // Logits-only execution returns raw model logits instead.
   torch::Tensor logits;
+  // Sparse top-K target distribution [M, K] (int32 ids, fp32 probs) from
+  // TP-sharded fused non-greedy sampling for sparse speculative verification.
+  torch::Tensor sparse_target_ids;
+  torch::Tensor sparse_target_probs;
   std::optional<DraftProposal> draft_proposal;
   torch::Tensor draft_confidence_probs;
   torch::Tensor embedding;

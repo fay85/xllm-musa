@@ -119,6 +119,21 @@ void SamplingParameters::init(
   if (std::any_of(
           top_k.begin(), top_k.end(), [](int64_t t) { return t > 0; })) {
     this->top_k = torch::tensor(top_k, int64_tensor_options);
+    int64_t max_k = -1;
+    bool all_small = !top_k.empty();
+    for (int64_t t : top_k) {
+      if (t < 1 || t > 256) {
+        all_small = false;
+      }
+      if (t > max_k) {
+        max_k = t;
+      }
+    }
+    this->max_top_k = max_k;
+    this->all_valid_small_topk = all_small;
+  } else {
+    this->max_top_k = -1;
+    this->all_valid_small_topk = false;
   }
   if (std::any_of(
           top_p.begin(), top_p.end(), [](float t) { return t != 1.0; })) {
@@ -285,6 +300,22 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.num_return_sequences = num_return_sequences;
 
   params.use_beam_search = use_beam_search;
+  params.max_top_k = max_top_k;
+  params.all_valid_small_topk = all_valid_small_topk;
+  if (top_k.defined() && top_k.device().is_cpu() && top_k.numel() > 0 &&
+      top_k.scalar_type() == torch::kInt64) {
+    const torch::Tensor tk_c = top_k.contiguous();
+    const auto* ptr = tk_c.data_ptr<int64_t>();
+    const int64_t n = tk_c.numel();
+    int64_t max_k = -1;
+    bool all_small = true;
+    for (int64_t i = 0; i < n; ++i) {
+      if (ptr[i] < 1 || ptr[i] > 256) all_small = false;
+      if (ptr[i] > max_k) max_k = ptr[i];
+    }
+    params.max_top_k = max_k;
+    params.all_valid_small_topk = all_small;
+  }
   return params;
 }
 
@@ -400,6 +431,14 @@ void SamplingParameters::concat(const SamplingParameters& param) {
       std::max(this->max_top_logprobs, param.max_top_logprobs);
   this->num_return_sequences =
       std::max(this->num_return_sequences, param.num_return_sequences);
+  if (original_sample_rows == 0) {
+    this->max_top_k = param.max_top_k;
+    this->all_valid_small_topk = param.all_valid_small_topk;
+  } else if (param.sample_idxes.defined() && param.sample_idxes.numel() > 0) {
+    this->max_top_k = std::max(this->max_top_k, param.max_top_k);
+    this->all_valid_small_topk =
+        this->all_valid_small_topk && param.all_valid_small_topk;
+  }
   return;
 }
 

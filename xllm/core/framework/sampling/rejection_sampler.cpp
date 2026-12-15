@@ -226,10 +226,12 @@ RejectionSampler::RejectionSampler(const torch::Tensor& do_sample,
   do_sample_ = do_sample.unsqueeze(/*dim=*/-1);
 }
 
-SampleOutput RejectionSampler::forward(const DraftProposal& draft_proposal,
-                                       const torch::Tensor& target_logits,
-                                       const torch::Tensor& bonus_token_ids,
-                                       bool mask_out_rejected_tokens) const {
+SampleOutput RejectionSampler::forward(
+    const DraftProposal& draft_proposal,
+    const torch::Tensor& target_logits,
+    const torch::Tensor& bonus_token_ids,
+    bool mask_out_rejected_tokens,
+    const torch::Tensor& precomputed_target_probs) const {
   const int64_t expected_batch_size = do_sample_.size(0);
   const int64_t expected_vocab_size = target_logits.size(-1);
   const int64_t expected_n_spec = target_logits.size(1) - 1;
@@ -261,8 +263,14 @@ SampleOutput RejectionSampler::forward(const DraftProposal& draft_proposal,
 
   torch::Tensor target_probs;
   if (!all_greedy_sample_) {
-    target_probs = torch::softmax(
-        target_draft_logits, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    if (precomputed_target_probs.defined() &&
+        precomputed_target_probs.scalar_type() == torch::kFloat32 &&
+        precomputed_target_probs.sizes() == target_draft_logits.sizes()) {
+      target_probs = precomputed_target_probs;
+    } else {
+      target_probs = torch::softmax(
+          target_draft_logits, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    }
   }
 
   // The fused kernel needs dense draft_probs; greedy/sparse proposals skip it.

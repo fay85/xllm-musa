@@ -188,6 +188,9 @@ struct SamplingParameters {
 
   // for beam search
   bool use_beam_search = false;
+  // Host-cached top_k bounds for zero-sync fast fused sampling dispatch.
+  int64_t max_top_k = -1;
+  bool all_valid_small_topk = false;
 };
 
 struct SpeculativeTokenStats {

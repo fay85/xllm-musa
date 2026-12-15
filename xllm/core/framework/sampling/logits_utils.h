@@ -43,6 +43,7 @@ void apply_temperatures(torch::Tensor& logits,
 void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& temperatures,
                        const torch::Tensor& top_k,
-                       const torch::Tensor& top_p);
+                       const torch::Tensor& top_p,
+                       int64_t host_max_top_k = -1);
 
 }  // namespace xllm

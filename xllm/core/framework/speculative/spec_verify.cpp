@@ -50,11 +50,23 @@ SampleOutput run_rejection_sampling(const SamplerPolicy& policy,
                                          target_output.max_top_logprobs,
                                          enable_fused_kernel);
 
+  torch::Tensor precomp_probs;
+  if (target_output.sample_output.probs.defined() &&
+      target_output.sample_output.probs.scalar_type() == torch::kFloat32 &&
+      target_output.sample_output.probs.dim() == 2 &&
+      target_output.sample_output.probs.size(0) ==
+          target_logits.size(0) * target_logits.size(1) &&
+      target_output.sample_output.probs.size(1) == target_logits.size(2)) {
+    precomp_probs = target_output.sample_output.probs
+                        .view(target_logits.sizes())
+                        .slice(/*dim=*/1, /*start=*/0, /*end=*/target_logits.size(1) - 1);
+  }
   SampleOutput sample_output =
       rejection_sampler->forward(draft_proposal.coerce_to(bonus_token_ids),
                                  target_logits,
                                  bonus_token_ids,
-                                 /*mask_out_rejected_tokens=*/true);
+                                 /*mask_out_rejected_tokens=*/true,
+                                 precomp_probs);
 
   const torch::Tensor& embeddings = target_output.sample_output.embeddings;
   sample_output.embeddings = embeddings.view(
