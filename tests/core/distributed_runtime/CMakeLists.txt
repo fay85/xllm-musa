@@ -26,6 +26,7 @@ if(USE_NPU)
   cc_test(
     NAME
       worker_service_test
+    GROUPED
     SRCS
       worker_service_test.cpp
     DEPS
@@ -71,6 +72,7 @@ target_link_libraries(disagg_pd_service_impl_test PRIVATE Python::Python)
 
 cc_test(
   NAME vlm_engine_test
+  GROUPED
   CPU_ONLY
   SRCS vlm_engine_test.cpp
   DEPS :distributed_runtime :block :kv_cache :kv_cache_estimation :config

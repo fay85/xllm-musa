@@ -61,6 +61,7 @@ cc_test(
 cc_test(
   NAME
     linear_prefix_admission_policy_test
+  GROUPED
   CPU_ONLY
   SRCS
     linear_prefix_admission_policy_test.cpp

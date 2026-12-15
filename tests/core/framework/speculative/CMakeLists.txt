@@ -79,6 +79,7 @@ cc_test(
 cc_test(
   NAME
     embedding_cache_test
+  GROUPED
   CPU_ONLY
   SRCS
     embedding_cache_test.cpp
@@ -97,6 +98,7 @@ target_link_libraries(embedding_cache_test
 
 cc_test(
   NAME dflash_async_input_builder_test
+  GROUPED
   CPU_ONLY
   SRCS dflash_async_input_builder_test.cpp
        "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/dflash_async_input_builder.cpp"

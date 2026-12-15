@@ -24,6 +24,7 @@ add_subdirectory(weight_streaming)
 cc_test(
   NAME
     hf_model_loader_test
+  GROUPED
   CPU_ONLY
   SRCS
     hf_model_loader_test.cpp

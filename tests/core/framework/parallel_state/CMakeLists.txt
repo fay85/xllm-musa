@@ -97,6 +97,7 @@ if(USE_NPU)
   cc_test(
     NAME
       npu_cp_plan_test
+    GROUPED
     CPU_ONLY
     SRCS
       npu_cp_plan_test.cpp
@@ -111,6 +112,7 @@ if(USE_NPU)
   cc_test(
     NAME
       process_group_batch_test
+    GROUPED
     SRCS
       process_group_batch_test.cpp
     DEPS

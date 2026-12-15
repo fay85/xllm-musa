@@ -114,6 +114,7 @@ target_link_options(deepseek_v4_eplb_test PRIVATE
 cc_test(
   NAME
     npu_linear_w8a8_dynamic_test
+  GROUPED
   SRCS
     linear_w8a8_dynamic_tests.cpp
     tests_utils.cpp

@@ -19,6 +19,7 @@ endif()
 # ProcessGroup and ModelContext libraries used by VaeParallelMixin.
 cc_test(
   NAME qwen_image_21_structure_test
+  GROUPED
   CPU_ONLY
   SRCS qwen_image_21_structure_test.cpp
   DEPS torch common_layers state_dict parallel_state glog::glog proto::xllm_proto GTest::gtest_main
@@ -26,6 +27,7 @@ cc_test(
 
 cc_test(
   NAME qwen_image_21_vae_test
+  GROUPED
   CPU_ONLY
   SRCS qwen_image_21_vae_test.cpp
   # model_context.cpp also contains the ATB-owning constructor in NPU builds.
@@ -42,6 +44,7 @@ endif()
 
 cc_test(
   NAME qwen_image_21_npu_test
+  GROUPED
   SRCS qwen_image_21_npu_test.cpp
   DEPS torch common_layers state_dict config parallel_state xllm_ops glog::glog GTest::gtest_main
 )

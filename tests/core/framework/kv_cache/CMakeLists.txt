@@ -9,6 +9,7 @@ endif()
 cc_test(
   NAME
     cache_layout_builder_test
+  GROUPED
   CPU_ONLY
   SRCS
     ${cache_layout_builder_test_sources}
@@ -29,6 +30,7 @@ target_link_libraries(cache_layout_builder_test
 cc_test(
   NAME
     kv_cache_estimation_test
+  GROUPED
   CPU_ONLY
   SRCS
     kv_cache_estimation_test.cpp
@@ -87,6 +89,7 @@ set_tests_properties(
 cc_test(
   NAME
     linear_state_restore_test
+  GROUPED
   CPU_ONLY
   SRCS
     linear_state_restore_test.cpp

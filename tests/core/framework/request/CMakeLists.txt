@@ -137,6 +137,7 @@ cc_test(
 cc_test(
   NAME
     request_params_test
+  GROUPED
   CPU_ONLY
   SRCS
     request_params_test.cpp
@@ -148,6 +149,7 @@ cc_test(
 cc_test(
   NAME
     llm_request_factory_test
+  GROUPED
   CPU_ONLY
   SRCS
     llm_request_factory_test.cpp
@@ -195,6 +197,7 @@ cc_test(
 cc_test(
   NAME
     dit_request_params_test
+  GROUPED
   CPU_ONLY
   SRCS
     dit_request_params_test.cpp
@@ -333,6 +336,7 @@ cc_test(
 cc_test(
   NAME
     sequence_stop_output_test
+  GROUPED
   CPU_ONLY
   SRCS
     sequence_stop_output_test.cpp

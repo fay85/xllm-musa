@@ -26,6 +26,7 @@ add_dependencies(anthropic_service_test brpc-static)
 cc_test(
   NAME
     api_service_test
+  GROUPED
   CPU_ONLY
   SRCS
     chat_json_parser_test.cpp
@@ -52,6 +53,7 @@ cc_test(
 cc_test(
   NAME
     request_id_test
+  GROUPED
   CPU_ONLY
   SRCS
     request_id_test.cpp
@@ -64,6 +66,7 @@ cc_test(
 cc_test(
   NAME
     request_admission_test
+  GROUPED
   CPU_ONLY
   SRCS
     request_admission_test.cpp

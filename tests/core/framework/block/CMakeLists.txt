@@ -4,6 +4,7 @@ include(cc_test)
 cc_test(
   NAME
     mtp_prefix_cache_test
+  GROUPED
   CPU_ONLY
   SRCS
     mtp_prefix_cache_test.cpp
@@ -50,6 +51,7 @@ if(USE_NPU)
   cc_test(
     NAME
       block_test
+    GROUPED
     CPU_ONLY
     SRCS
       block_manager_test.cpp

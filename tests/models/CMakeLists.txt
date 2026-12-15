@@ -62,6 +62,7 @@ if(USE_NPU)
   cc_test(
     NAME
       py_causal_lm_test
+    GROUPED
     SRCS
       py_causal_lm_test.cpp
     DEPS

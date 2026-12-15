@@ -16,6 +16,7 @@ cc_library(
 cc_test(
   NAME
     common_test
+  GROUPED
   CPU_ONLY
   SRCS
     flash_comm1_context_test.cpp

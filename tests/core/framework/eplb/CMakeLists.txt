@@ -15,6 +15,7 @@ target_link_libraries(eplb_options_test PRIVATE $<$<BOOL:${USE_NPU}>:c_sec>)
 cc_test(
   NAME
     eplb_policy_test
+  GROUPED
   CPU_ONLY
   SRCS
     eplb_policy_test.cpp

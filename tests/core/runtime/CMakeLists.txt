@@ -67,6 +67,7 @@ target_link_libraries(prefill_layerwise_eligibility_test PRIVATE
 if(USE_NPU)
   cc_test(
     NAME py_runtime_module_test
+    GROUPED
     CPU_ONLY
     SRCS py_runtime_module_test.cpp
     DEPS :runtime :models :state_dict torch_python Python::Python GTest::gtest_main
@@ -97,6 +98,7 @@ cc_test(
 cc_test(
   NAME
     encoder_executor_test
+  GROUPED
   TIMEOUT 60
   CPU_ONLY
   SRCS
@@ -169,6 +171,7 @@ cc_test(
 if(USE_NPU OR USE_MUSA)
   cc_test(
     NAME llm_worker_output_test
+    GROUPED
     SRCS llm_worker_output_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
   )
@@ -185,6 +188,9 @@ endif()
 if(USE_NPU)
   cc_test(
     NAME dspark_decode_step_test
+    GROUPED
+    ISOLATE_CASES
+      "BlockDiffusionDecodeTest.CrossProcessGrammarRestoresCommittedHistory"
     SRCS dspark_decode_step_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
   )

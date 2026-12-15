@@ -18,6 +18,7 @@ include(cc_test)
 cc_test(
   NAME
     multimodal_processor_test
+  GROUPED
   CPU_ONLY
   SRCS
     multimodal_processor_test.cpp
@@ -74,6 +75,7 @@ cc_test(
 cc_test(
   NAME
     deepseek_v41_image_processor_test
+  GROUPED
   CPU_ONLY
   SRCS
     deepseek_v41_image_processor_test.cpp

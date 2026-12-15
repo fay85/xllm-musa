@@ -36,6 +36,7 @@ cc_test(
 cc_test(
   NAME
     kv_transfer_completion_test
+  GROUPED
   CPU_ONLY
   SRCS
     kv_transfer_completion_test.cpp
@@ -80,6 +81,7 @@ cc_test(
 cc_test(
   NAME
     reshard_planner_test
+  GROUPED
   CPU_ONLY
   SRCS
     reshard_planner_test.cpp
@@ -93,6 +95,9 @@ if(USE_NPU OR USE_MLU)
 cc_test(
   NAME
     mooncake_transfer_engine_test
+  GROUPED
+  ISOLATE_CASES
+    "MooncakeKVCacheTransferDefaultTest.NpuLinearIndexerScalePushAndPullRoundTrip"
   SRCS
     mooncake_transfer_engine_test.cpp
   DEPS
@@ -104,25 +109,13 @@ cc_test(
 target_link_libraries(mooncake_transfer_engine_test PRIVATE
   "$<LINK_GROUP:RESCAN,xllm_server>")
 
-# These cases initialize local Mooncake RPC endpoints from a shared port
-# range. Serialize only endpoint users; pure layout/service tests stay parallel.
+# Grouped execution naturally serializes all in-process Mooncake RPC endpoint
+# cases without repeating per-case NPU/process bootstrap; keep the lock across
+# the grouped batch and the fork/re-exec round-trip case.
 set_tests_properties(
-  MooncakeKVCacheTransferLayoutTest.PublishedTpWidthAndRankAlwaysAgree
-  MooncakeKVCacheTransferLayoutTest.LinearHeadPolicyKeepsWidthAndRankTogether
-  MooncakeKVCacheTransferDefaultTest.RegistersAliasedLayerBuffersOnceWithLogicalLayerMappings
-  MooncakeKVCacheTransferDefaultTest.RegistersCheckpointedSsmAsLogicalSequenceSlots
-  MooncakeKVCacheTransferDefaultTest.Dsv4FingerprintIncludesCompressedCacheGeometry
-  MooncakeKVCacheTransferDefaultTest.Dsv41FingerprintIncludesGroupedCacheGeometry
-  MooncakeKVCacheTransferDefaultTest.Dsv41GroupedPoolsCarryStateRingWithSwa
-  MooncakeKVCacheTransferDefaultTest.RegistersCompressedIndexAndKpoolTail
-  MooncakeKVCacheTransferDefaultTest.RegistersDsv4TypedPoolsWithPerPoolSpans
-  MooncakeKVCacheTransferDefaultTest.RegistersDraftTp8BesideMainCp4Tp2
-  MooncakeKVCacheTransferDefaultTest.Glm5NextTransfersMainAndDraftPagesAndRequestState
-  MooncakeKVCacheTransferDefaultTest.RegistersTp1SpecDraftBesideTp2MainCache
-  MooncakeKVCacheTransferDefaultTest.NpuLinearIndexerScalePushAndPullRoundTrip
+  mooncake_transfer_engine_test
   MooncakeKVCacheTransferDefaultTest.PushStopsAfterLayerFailure
-  MooncakeKVCacheTransferDefaultTest.Glm5NextRequestStateRoundTripsLogicalSlots
-  MooncakeKVCacheTransferDefaultTest.IndexScaleRegistersAndRoundTripsWithKvBlocks
+  MooncakeKVCacheTransferDefaultTest.NpuLinearIndexerScalePushAndPullRoundTrip
   PROPERTIES RESOURCE_LOCK mooncake_transfer_engine)
 endif()
 
@@ -174,6 +167,7 @@ endif()
 cc_test(
   NAME
     kv_cache_store_test
+  GROUPED
   CPU_ONLY
   SRCS
     kv_cache_store_test.cpp
@@ -224,6 +218,7 @@ if(USE_NPU OR USE_MLU OR USE_MUSA)
 cc_test(
   NAME
     basic_host_kv_transfer_test
+  GROUPED
   SRCS
     host_transfer/basic_transfer_test.cpp
   DEPS
@@ -245,6 +240,7 @@ cc_test(
 cc_test(
   NAME
     kv_split_host_transfer_test
+  GROUPED
   SRCS
     kv_split_host_transfer_test.cpp
   DEPS

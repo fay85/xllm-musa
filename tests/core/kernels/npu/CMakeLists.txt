@@ -50,6 +50,7 @@ cc_test(
 cc_test(
   NAME
     glm5_next_moe_test
+  GROUPED
   SRCS
     glm5_next_moe_test.cpp
   DEPS

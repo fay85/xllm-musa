@@ -3,6 +3,7 @@ include(cc_test)
 cc_test(
   NAME
     sampler_test
+  GROUPED
   SRCS
     rejection_sampler_test.cpp
     sampling_params_test.cpp
