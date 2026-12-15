@@ -126,6 +126,7 @@ TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
         MakeSequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
     ASSERT_TRUE(pool.allocate(&seq1));
     seq1.kv_state().set_kv_cache_tokens_num(seq1.num_prompt_tokens());
+    seq1.kv_state().set_kv_written_tokens_num(seq1.num_prompt_tokens());
     const int64_t insert_before =
         HISTOGRAM_prefix_cache_operation_latency_microseconds_insert.count();
     pool.cache(&seq1);
@@ -188,6 +189,7 @@ TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
         MakeSequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
     ASSERT_TRUE(pool.allocate(&seq1));
     seq1.kv_state().set_kv_cache_tokens_num(seq1.num_prompt_tokens());
+    seq1.kv_state().set_kv_written_tokens_num(seq1.num_prompt_tokens());
     pool.cache(&seq1);
 
     request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 10});
@@ -225,6 +227,7 @@ TEST(RequestCachedTokensTest, RestoredSequenceReportsAtMostPromptTokens) {
         0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14});
     ASSERT_TRUE(pool.allocate(&cached));
     cached.kv_state().set_kv_cache_tokens_num(cached.num_prompt_tokens());
+    cached.kv_state().set_kv_written_tokens_num(cached.num_prompt_tokens());
     pool.cache(&cached);
 
     // A preempted request re-matches its prompt and generated tokens.
@@ -236,7 +239,7 @@ TEST(RequestCachedTokensTest, RestoredSequenceReportsAtMostPromptTokens) {
     }
     seq->reset();
     ASSERT_TRUE(pool.allocate(seq, seq->num_tokens()));
-    ASSERT_EQ(seq->kv_state().shared_tokens_num(), 12u);
+    ASSERT_EQ(seq->kv_state().prefix_cached_tokens(), 12u);
 
     EXPECT_EQ(seq->num_prefix_cache_tokens(), 8u);
     request->record_num_prefix_cache_tokens();
@@ -283,6 +286,7 @@ TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
         MakeSequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
     ASSERT_TRUE(pool.allocate(&seq1));
     seq1.kv_state().set_kv_cache_tokens_num(seq1.num_prompt_tokens());
+    seq1.kv_state().set_kv_written_tokens_num(seq1.num_prompt_tokens());
     pool.cache(&seq1);
 
     request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 10});

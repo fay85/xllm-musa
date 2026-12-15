@@ -714,6 +714,7 @@ void LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
   }
   Timer timer;
   ForwardInput input = prepare_dp_group_input(dp_rank, batch);
+  batch.record_scheduled_token_ranges(input);
   if (batch.selected_for_batch_log()) {
     // Mirror the synchronous dispatch: sampled batches carry the producer id
     // into workers so their trace lines join the batch_formed record.
@@ -748,6 +749,9 @@ void LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
     batch.process_beam_search_output(output, /*enable_schedule_overlap=*/false);
   }
   batch.refresh_sequences_from_groups();
+  if (!layer_forward_interrupted_) {
+    batch.update_hbm_token_progress();
+  }
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
 }
 

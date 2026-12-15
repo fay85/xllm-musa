@@ -35,25 +35,23 @@ TEST(KVCacheStateTest, LinearBlocksKeepLogicalSlotsAsKvProgresses) {
 
 TEST(KVCacheStateTest, SparseNonLinearMountKeepsLogicalLength) {
   KVCacheState state;
-  state.mount_composite_shared(
+  state.replace_composite_blocks(
       BlockType::SWA,
-      {Block(), Block(), Block(/*id=*/4, /*allocator=*/nullptr)});
+      {Block(), Block(), Block(/*id=*/4, /*allocator=*/nullptr)},
+      /*cache_publish_cursor=*/3);
 
-  EXPECT_EQ(state.shared_blocks_num(BlockType::SWA), 3u);
   EXPECT_EQ(state.num_cached_blocks(BlockType::SWA), 3u);
 }
 
-TEST(KVCacheStateTest, SparseReplacementSeparatesSharedCountFromCacheCursor) {
+TEST(KVCacheStateTest, SparseReplacementClearsLinearCacheCursor) {
   KVCacheState state;
   state.replace_composite_blocks(
       BlockType::LINEAR,
       {Block(), Block(), Block(/*id=*/9, /*allocator=*/nullptr)},
-      /*num_shared_blocks=*/1,
       /*cache_publish_cursor=*/3);
 
-  EXPECT_EQ(state.shared_blocks_num(BlockType::LINEAR), 0u);
   EXPECT_EQ(state.num_cached_blocks(BlockType::LINEAR), 0u);
-  EXPECT_EQ(state.shared_tokens_num(), 0u);
+  EXPECT_EQ(state.prefix_cached_tokens(), 0u);
 }
 
 TEST(KVCacheStateTest, TransferCursorTracksAndResets) {

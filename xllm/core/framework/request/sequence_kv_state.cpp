@@ -29,18 +29,6 @@ const std::vector<Block>& empty_blocks() {
   return kEmpty;
 }
 
-void try_replace_unique_blocks(std::vector<Block>&& matched_shared_blocks,
-                               uint32_t* num_owned_shared_blocks,
-                               std::vector<Block>* owned_blocks) {
-  uint32_t num_matched_shared_blocks = matched_shared_blocks.size();
-  if (*num_owned_shared_blocks < num_matched_shared_blocks) {
-    CHECK_GE(owned_blocks->size(), num_matched_shared_blocks);
-    std::move(matched_shared_blocks.begin(),
-              matched_shared_blocks.begin() + num_matched_shared_blocks,
-              owned_blocks->begin());
-    *num_owned_shared_blocks = num_matched_shared_blocks;
-  }
-}
 }  // namespace
 
 size_t KVCacheState::kv_cache_tokens_num() const {
@@ -57,22 +45,15 @@ void KVCacheState::incr_kv_cache_tokens_num(size_t num) {
   slice_window_pos_ += num;
 }
 
-void KVCacheState::incr_kv_cache_tokens_num_up_to(size_t new_target) {
-  const size_t capacity = current_max_tokens_capacity();
-  // Drift check: the counter was already advanced past capacity by an earlier
-  // call. Failing here loudly names the producer instead of silently letting
-  // the drift propagate to batch_input_builder's CHECK.
-  CHECK_LE(kv_cache_tokens_num_, capacity)
-      << "kv_cache_tokens_num_ drifted past capacity: " << kv_cache_tokens_num_
-      << " > " << capacity;
-  CHECK_LE(new_target, capacity)
-      << "incr_kv_cache_tokens_num_up_to target above capacity: " << new_target
-      << " > " << capacity;
-  if (new_target > kv_cache_tokens_num_) {
-    const size_t delta = new_target - kv_cache_tokens_num_;
-    kv_cache_tokens_num_ = new_target;
-    slice_window_pos_ += delta;
-  }
+size_t KVCacheState::kv_written_tokens_num() const {
+  return kv_written_tokens_num_;
+}
+
+void KVCacheState::set_kv_written_tokens_num(size_t num) {
+  CHECK_GE(num, kv_written_tokens_num_)
+      << "kv_written_tokens_num_ must not decrease: " << num << " < "
+      << kv_written_tokens_num_;
+  kv_written_tokens_num_ = num;
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {
@@ -144,28 +125,15 @@ void KVCacheState::remember_block_size(BlockType type,
   }
 }
 
-void KVCacheState::incr_shared_blocks_num(BlockType type, size_t num) {
-  uint32_t& shared = num_owned_shared_blocks_[type];
-  CHECK(shared + num <= num_blocks(type));
-  shared += num;
-}
-
-void KVCacheState::set_shared_blocks_num(BlockType type, size_t num) {
-  CHECK_LE(num, num_blocks(type));
-  num_owned_shared_blocks_[type] = static_cast<uint32_t>(num);
-}
-
 void KVCacheState::erase_blocks(BlockType type) {
   composite_blocks_.erase(type);
   block_sizes_.erase(type);
-  num_owned_shared_blocks_.erase(type);
   num_cached_blocks_.erase(type);
 }
 
 std::vector<Block> KVCacheState::take_blocks(BlockType type) {
   auto it = composite_blocks_.find(type);
   if (it == composite_blocks_.end()) {
-    num_owned_shared_blocks_.erase(type);
     num_cached_blocks_.erase(type);
     block_sizes_.erase(type);
     return {};
@@ -173,138 +141,39 @@ std::vector<Block> KVCacheState::take_blocks(BlockType type) {
   std::vector<Block> blocks = std::move(it->second);
   composite_blocks_.erase(it);
   block_sizes_.erase(type);
-  num_owned_shared_blocks_.erase(type);
   num_cached_blocks_.erase(type);
   return blocks;
 }
 
-size_t KVCacheState::shared_blocks_num(BlockType type) const {
-  const auto it = num_owned_shared_blocks_.find(type);
-  return it == num_owned_shared_blocks_.end() ? 0 : it->second;
-}
-
-size_t KVCacheState::shared_tokens_num() const {
-  // Shared token count is a sequence-level value: shared_blocks * block_size
-  // is the same across cache-bearing block types by construction (composite
-  // trim keeps every leaf aligned to a common safe_hit). Read it off any type
-  // that carries shared blocks. Use the first VALID block in the vector for
-  // block_size -- vec[0] may be an invalid placeholder in the gap-tolerant
-  // SWA case (last_hit at position K, vec_len = K+1, positions [0..K-1] may
-  // include invalid placeholders), and reading .size() off an invalid Block
-  // returns 0.
-  for (const auto& [type, shared] : num_owned_shared_blocks_) {
-    if (shared == 0) {
-      continue;
-    }
-    if (const auto size_it = block_sizes_.find(type);
-        size_it != block_sizes_.end() && size_it->second > 0) {
-      return static_cast<size_t>(shared) * size_it->second;
-    }
-    const Slice<Block> bs = blocks(type);
-    for (const auto& b : bs) {
-      if (b.is_valid()) {
-        return static_cast<size_t>(shared) * b.size();
-      }
+size_t KVCacheState::prefix_cached_blocks(BlockType type) const {
+  if (type != BlockType::KV || prefix_cached_tokens_ == 0) {
+    return 0;
+  }
+  if (const auto size_it = block_sizes_.find(type);
+      size_it != block_sizes_.end() && size_it->second > 0) {
+    return prefix_cached_tokens_ / size_it->second;
+  }
+  const Slice<Block> bs = blocks(type);
+  for (const auto& b : bs) {
+    if (b.is_valid()) {
+      return prefix_cached_tokens_ / b.size();
     }
   }
   return 0;
 }
 
-void KVCacheState::add_shared_blocks(BlockType type,
-                                     std::vector<Block>&& shared_blocks,
-                                     size_t current_total_num_tokens) {
-  if (shared_blocks.empty()) {
-    return;
-  }
-  remember_block_size(type, shared_blocks);
-  const size_t matched_blocks = shared_blocks.size();
-  std::vector<Block>& bs = composite_blocks_[type];
-  uint32_t& shared = num_owned_shared_blocks_[type];
-  // The number of matched blocks may be fewer than the number of blocks held by
-  // the sequence itself. In this case, try to replace the blocks computed by
-  // the sequence with blocks from the prefix_cache and release the computed
-  // blocks to save kv_cache as much as possible.
-  if (shared_blocks.size() <= bs.size()) {
-    try_replace_unique_blocks(std::move(shared_blocks), &shared, &bs);
-    num_cached_blocks_[type] =
-        std::max(num_cached_blocks(type), matched_blocks);
-    return;
-  }
-
-  bs.clear();
-  shared = shared_blocks.size();
-  bs = std::move(shared_blocks);
-
-  // update the kv cache position
-  size_t num_shared_tokens = bs.size() * bs[0].size();
-  // It is possible that num_shared_tokens == current_total_num_tokens,
-  // indicating that the exact same prompt has been received again. In this
-  // case, it becomes necessary to adjust the kv cache position to the
-  // previous token, allowing the model proceed. While the shared blocks
-  // should be immutable ideally, but it remains safe to regenerate the kv
-  // cache in this context, given the utiliztion of the exact same token.
-  if (num_shared_tokens == current_total_num_tokens) {
-    size_t block_size = bs[0].size();
-    CHECK_GT(block_size, 0);
-    num_shared_tokens =
-        ((current_total_num_tokens - 1) / block_size) * block_size;
-    if (shared > 0) {
-      shared--;
-      bs.pop_back();
-    }
-  }
-  CHECK_LT(num_shared_tokens, current_total_num_tokens);
-  // `shared` may be one block shorter than the raw match after the
-  // exact-repeat pop above. Only the retained prefix is mounted on this
-  // sequence, so it is also the cache insertion cursor.
-  num_cached_blocks_[type] = shared;
-  // update the kv cache position
-  kv_cache_tokens_num_ = num_shared_tokens;
-}
-
-void KVCacheState::mount_composite_shared(BlockType type,
-                                          std::vector<Block>&& shared_blocks) {
-  if (shared_blocks.empty()) {
-    return;
-  }
-  remember_block_size(type, shared_blocks);
-  std::vector<Block>& bs = composite_blocks_[type];
-  CHECK(bs.empty()) << "mount_composite_shared: existing blocks under type "
-                    << static_cast<int32_t>(type);
-  const size_t count = shared_blocks.size();
-  bs = std::move(shared_blocks);
-  // LINEAR's vector is a fixed checkpoint slot, not a token-growing block
-  // table. The shared and cached block counts record how far a growing table
-  // has been inserted into the prefix cache, so they do not apply.
-  if (type == BlockType::LINEAR) {
-    num_owned_shared_blocks_.erase(type);
-    num_cached_blocks_.erase(type);
-    return;
-  }
-  num_owned_shared_blocks_[type] = static_cast<uint32_t>(count);
-  // The probe vector length is the actual matched logical reach for this
-  // state and BlockType. For SWA it may include invalid placeholders before
-  // the deepest hit; insert() uses this as a position cursor, not as a count
-  // of valid physical blocks.
-  num_cached_blocks_[type] = count;
-}
-
 void KVCacheState::replace_composite_blocks(BlockType type,
                                             std::vector<Block>&& blocks,
-                                            size_t num_shared_blocks,
                                             size_t cache_publish_cursor) {
-  CHECK_LE(num_shared_blocks, blocks.size());
   CHECK_LE(cache_publish_cursor, blocks.size());
   remember_block_size(type, blocks);
   composite_blocks_[type] = std::move(blocks);
   // LINEAR does not use the prefix-cache insertion cursors. Its vector length
-  // stays fixed as tokens grow, so neither count has a position to record.
+  // stays fixed as tokens grow, so no publish position applies.
   if (type == BlockType::LINEAR) {
-    num_owned_shared_blocks_.erase(type);
     num_cached_blocks_.erase(type);
     return;
   }
-  num_owned_shared_blocks_[type] = static_cast<uint32_t>(num_shared_blocks);
   num_cached_blocks_[type] = cache_publish_cursor;
 }
 
@@ -395,8 +264,9 @@ void KVCacheState::advance_group_transfer_block_idx(BlockType type,
 
 void KVCacheState::reset() {
   kv_cache_tokens_num_ = 0;
+  kv_written_tokens_num_ = 0;
+  prefix_cached_tokens_ = 0;
   prefix_cache_matched_ = false;
-  num_owned_shared_blocks_.clear();
   num_cached_blocks_.clear();
   pushed_local_block_count_ = 0;
   composite_blocks_.clear();

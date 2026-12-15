@@ -108,7 +108,7 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
     // TODO: Remote embedding receive (EPD) uses
     // kv_cache_tokens_num() - num_prefix_cache_tokens() on WAIT_EMBEDDING to
     // distinguish unstarted vs. started prefills, while SWA replay rewinds
-    // kv_cache_tokens_num() below shared_tokens_num().
+    // kv_cache_tokens_num() below prefix_cached_tokens().
     return "does not support remote embedding receive (EPD)";
   }
   if (KVCacheConfig::get_instance().enable_in_batch_prefix_cache() ||

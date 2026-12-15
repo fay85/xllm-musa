@@ -238,6 +238,8 @@ TEST(CompositeBlockManagerTest,
   producer.set_dp_rank(1);
   ASSERT_TRUE(pool.allocate(&producer));
   producer.kv_state().incr_kv_cache_tokens_num(8);
+  producer.kv_state().set_kv_written_tokens_num(
+      producer.kv_state().kv_cache_tokens_num());
   pool.deallocate(&producer);
   Sequence consumer = MakeTestSequence(1, std::vector<int32_t>(8, 7));
   const auto free_before = pool.num_free_blocks();
@@ -271,6 +273,8 @@ TEST(CompositeBlockManagerTest, SampleSelectorsRetainRequiredHiddenPositions) {
     Sequence cold = MakeTestSequence(/*index=*/0, prompt);
     ASSERT_TRUE(manager.allocate_sequence(&cold, prompt.size()));
     cold.kv_state().incr_kv_cache_tokens_num(prompt.size());
+    cold.kv_state().set_kv_written_tokens_num(
+        cold.kv_state().kv_cache_tokens_num());
     manager.deallocate_for_sequence(&cold);
     cold.reset();
 
@@ -286,7 +290,7 @@ TEST(CompositeBlockManagerTest, SampleSelectorsRetainRequiredHiddenPositions) {
         source_position / kCompressedBlockTokenSize * kCompressedBlockTokenSize;
     EXPECT_EQ(selected.kv_cache_tokens_num(), expected);
     EXPECT_LE(selected.kv_cache_tokens_num(), source_position);
-    EXPECT_EQ(selected.kv_state().shared_blocks_num(BlockType::KV),
+    EXPECT_EQ(selected.kv_state().prefix_cached_blocks(BlockType::KV),
               expected / kCompressedBlockTokenSize);
     manager.deallocate_for_sequence(&selected);
 
@@ -322,7 +326,9 @@ TEST(CompositeBlockManagerTest, HostBlockAllocationNeverPublishesProgress) {
   Sequence sequence = MakeTestSequence(0, std::vector<int32_t>(9, 7));
   ASSERT_TRUE(device.allocate_sequence(&sequence, 9));
   sequence.kv_state().set_kv_cache_tokens_num(8);
+  sequence.kv_state().set_kv_written_tokens_num(8);
   sequence.kv_state().set_kv_cache_tokens_num(8);
+  sequence.kv_state().set_kv_written_tokens_num(8);
   const int32_t device_id = sequence.kv_state().blocks(BlockType::KV)[0].id();
 
   sequence.host_kv_state().add_blocks(BlockType::KV,
@@ -650,6 +656,8 @@ TEST(CompositeBlockManagerTest, FailedGrowthKeepsCommittedBlocks) {
     swa_ids_before.push_back(block.id());
   }
   seq.kv_state().incr_kv_cache_tokens_num(1024);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
 
   // 1024 committed tokens and a 12-token window release every block before
   // the block that contains token 1012. C4/C128 have no window, so a failed
@@ -769,6 +777,8 @@ TEST(CompositeBlockManagerTest, SlidingWindowReleasesSkippedPhysicalBlocks) {
   const std::vector<Block> initial = SwaBlocks(seq);
   ASSERT_EQ(initial.size(), sliding_window_blocks_per_sequence);
   seq.kv_state().incr_kv_cache_tokens_num(window_tokens);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
 
   std::vector<int32_t> initial_ids;
   initial_ids.reserve(initial.size());
@@ -784,6 +794,8 @@ TEST(CompositeBlockManagerTest, SlidingWindowReleasesSkippedPhysicalBlocks) {
     EXPECT_EQ(boundary[i].id(), initial_ids[i]);
   }
   seq.kv_state().incr_kv_cache_tokens_num(2 * kBaseBlockSize);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
 
   EXPECT_TRUE(
       manager.allocate_sequence(&seq, window_tokens + 3 * kBaseBlockSize));
@@ -878,11 +890,13 @@ TEST(CompositeBlockManagerTest,
   ASSERT_TRUE(hbm_growth.has_value());
   sequence.kv_state().add_blocks(BlockType::SWA, std::move(*hbm_growth));
   sequence.kv_state().set_kv_cache_tokens_num(2 * kBaseBlockSize);
+  sequence.kv_state().set_kv_written_tokens_num(2 * kBaseBlockSize);
 
   hbm_growth = device.allocate_for_sequence(&sequence, 3 * kBaseBlockSize);
   ASSERT_TRUE(hbm_growth.has_value());
   sequence.kv_state().add_blocks(BlockType::SWA, std::move(*hbm_growth));
   sequence.kv_state().set_kv_cache_tokens_num(3 * kBaseBlockSize);
+  sequence.kv_state().set_kv_written_tokens_num(3 * kBaseBlockSize);
 
   // The 16-token prompt is already behind the cache cursor, so this growth is
   // decode and covers num_tokens plus the speculative width. The sequence
@@ -955,6 +969,8 @@ TEST(CompositeBlockManagerTest,
     Sequence cold = MakeTestSequence(0, cold_prompt);
     ASSERT_TRUE(manager.allocate_sequence(&cold, cold_prompt.size()));
     cold.kv_state().incr_kv_cache_tokens_num(cold_prompt.size());
+    cold.kv_state().set_kv_written_tokens_num(
+        cold.kv_state().kv_cache_tokens_num());
     manager.deallocate_for_sequence(&cold);
     cold.reset();
 
@@ -972,7 +988,7 @@ TEST(CompositeBlockManagerTest,
     manager.allocate_shared_for_sequence(&hot);
     EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
     EXPECT_EQ(hot.kv_state().kv_cache_tokens_num(), expected_hit_tokens);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV),
+    EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
               expected_hit_tokens / unit_tokens);
     manager.deallocate_for_sequence(&hot);
   }
@@ -994,6 +1010,8 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheMissCleanly) {
   Sequence seq_a = MakeTestSequence(0, prompt_a);
   ASSERT_TRUE(manager.allocate_sequence(&seq_a, num_tokens));
   seq_a.kv_state().incr_kv_cache_tokens_num(num_tokens);
+  seq_a.kv_state().set_kv_written_tokens_num(
+      seq_a.kv_state().kv_cache_tokens_num());
   manager.deallocate_for_sequence(&seq_a);
   seq_a.reset();
 
@@ -1004,8 +1022,8 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheMissCleanly) {
   }
   Sequence seq_b = MakeTestSequence(1, prompt_b);
   manager.allocate_shared_for_sequence(&seq_b);
-  EXPECT_EQ(seq_b.kv_state().shared_blocks_num(BlockType::SWA), 0u);
-  EXPECT_EQ(seq_b.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(seq_b.kv_state().num_cached_blocks(BlockType::SWA), 0u);
+  EXPECT_EQ(seq_b.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
   EXPECT_EQ(seq_b.kv_state().kv_cache_tokens_num(), 0u);
 
   manager.deallocate_for_sequence(&seq_b);
@@ -1028,13 +1046,15 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheEvictsAtC128Capacity) {
         MakeTestSequence(value, std::vector<int32_t>(num_tokens, value));
     ASSERT_TRUE(manager.allocate_sequence(&seq, num_tokens));
     seq.kv_state().incr_kv_cache_tokens_num(num_tokens);
+    seq.kv_state().set_kv_written_tokens_num(
+        seq.kv_state().kv_cache_tokens_num());
     manager.deallocate_for_sequence(&seq);
     seq.reset();
   }
 
   Sequence first = MakeTestSequence(99, std::vector<int32_t>(num_tokens, 11));
   manager.allocate_shared_for_sequence(&first);
-  EXPECT_EQ(first.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(first.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
   EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 0u);
   manager.deallocate_for_sequence(&first);
 }
@@ -1066,6 +1086,8 @@ TEST(CompositeBlockManagerTest, SlidingWindowSlidOutBlocksEnterPrefixCache) {
   Sequence seq_first = MakeTestSequence(0, prompt);
   ASSERT_TRUE(manager.allocate_sequence(&seq_first, num_tokens));
   seq_first.kv_state().incr_kv_cache_tokens_num(num_tokens);
+  seq_first.kv_state().set_kv_written_tokens_num(
+      seq_first.kv_state().kv_cache_tokens_num());
   // The SWA leaf should have released everything but the last window-sized
   // slab back to the pool (as invalid placeholders), and those blocks landed
   // in the prefix cache via the pre-grow hook before release.
@@ -1079,8 +1101,8 @@ TEST(CompositeBlockManagerTest, SlidingWindowSlidOutBlocksEnterPrefixCache) {
   EXPECT_EQ(seq_hit.kv_state().kv_cache_tokens_num(), 0u);
   manager.allocate_shared_for_sequence(&seq_hit);
   EXPECT_EQ(forecast, seq_hit.kv_state().kv_cache_tokens_num());
-  EXPECT_GT(seq_hit.kv_state().shared_blocks_num(BlockType::SWA), 0u);
-  EXPECT_GT(seq_hit.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_GT(seq_hit.kv_state().num_cached_blocks(BlockType::SWA), 0u);
+  EXPECT_GT(seq_hit.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
 
   manager.deallocate_for_sequence(&seq_hit);
 }
@@ -1110,6 +1132,8 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(swa_leaf->num_free_blocks(), 0u);
 
   seq.kv_state().incr_kv_cache_tokens_num(first_chunk_tokens);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
 
   // Three committed blocks and a two-block window release the leading block.
   // The freed slot covers the next block, so growth succeeds.
@@ -1141,6 +1165,8 @@ TEST(CompositeBlockManagerTest, SwaPrefixReplayMountsOnlyMainKv) {
   Sequence producer = MakeTestSequence(0, prompt);
   ASSERT_TRUE(manager.allocate(&producer, prompt.size()));
   producer.kv_state().incr_kv_cache_tokens_num(prompt.size());
+  producer.kv_state().set_kv_written_tokens_num(
+      producer.kv_state().kv_cache_tokens_num());
   manager.deallocate(&producer);
   producer.reset();
   EXPECT_EQ(block_test::leaf_of(manager, /*dp_rank=*/0, BlockType::SWA)
@@ -1151,10 +1177,10 @@ TEST(CompositeBlockManagerTest, SwaPrefixReplayMountsOnlyMainKv) {
   EXPECT_EQ(manager.prefix_hit_tokens(consumer, /*rank=*/0), kHitEnd);
   manager.allocate_shared(&consumer);
   EXPECT_EQ(consumer.kv_cache_tokens_num(), kReplayStart);
-  EXPECT_EQ(consumer.kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(consumer.kv_state().prefix_cached_tokens(), kHitEnd);
   EXPECT_EQ(consumer.num_prefix_cache_tokens(), kReplayStart);
-  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 4u);
-  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::SWA), 0u);
+  EXPECT_EQ(consumer.kv_state().prefix_cached_blocks(BlockType::KV), 4u);
+  EXPECT_EQ(consumer.kv_state().num_cached_blocks(BlockType::SWA), 0u);
 
   const size_t first_chunk_end = kReplayStart + 64;
   ASSERT_TRUE(manager.allocate(&consumer, first_chunk_end));
@@ -1167,19 +1193,21 @@ TEST(CompositeBlockManagerTest, SwaPrefixReplayMountsOnlyMainKv) {
   ASSERT_TRUE(manager.allocate(&consumer, prompt.size()));
   EXPECT_EQ(SwaBlocks(consumer).size(), 5u);
   consumer.kv_state().incr_kv_cache_tokens_num(prompt.size() - first_chunk_end);
+  consumer.kv_state().set_kv_written_tokens_num(
+      consumer.kv_state().kv_cache_tokens_num());
   EXPECT_EQ(consumer.kv_cache_tokens_num(), prompt.size());
   manager.deallocate(&consumer);
   EXPECT_EQ(consumer.num_prefix_cache_tokens(), 0u);
   consumer.reset();
-  EXPECT_EQ(consumer.kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(consumer.kv_state().prefix_cached_tokens(), 0u);
 
   // Prefix hits within one window skip replay and allocate fresh SWA blocks.
   Sequence short_seq =
       MakeTestSequence(2, std::vector<int32_t>(kWindow + 2, 7));
   EXPECT_EQ(manager.prefix_hit_tokens(short_seq, /*rank=*/0), 0u);
   manager.allocate_shared(&short_seq);
-  EXPECT_EQ(short_seq.kv_state().shared_tokens_num(), 0u);
-  EXPECT_EQ(short_seq.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(short_seq.kv_state().prefix_cached_tokens(), 0u);
+  EXPECT_EQ(short_seq.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
 }
 
 TEST(CompositeBlockManagerTest, SwaPrefixReplayOomRollsBackAtomically) {
@@ -1204,6 +1232,8 @@ TEST(CompositeBlockManagerTest, SwaPrefixReplayOomRollsBackAtomically) {
   Sequence producer = MakeTestSequence(0, prompt);
   ASSERT_TRUE(manager.allocate_sequence(&producer, prompt.size()));
   producer.kv_state().incr_kv_cache_tokens_num(prompt.size());
+  producer.kv_state().set_kv_written_tokens_num(
+      producer.kv_state().kv_cache_tokens_num());
   manager.deallocate_for_sequence(&producer);
   producer.reset();
 
@@ -1215,14 +1245,14 @@ TEST(CompositeBlockManagerTest, SwaPrefixReplayOomRollsBackAtomically) {
   Sequence consumer = MakeTestSequence(2, prompt);
   manager.allocate_shared_for_sequence(&consumer);
   EXPECT_EQ(consumer.kv_cache_tokens_num(), kReplayStart);
-  EXPECT_EQ(consumer.kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(consumer.kv_state().prefix_cached_tokens(), kHitEnd);
 
   // First replay chunk fails on SWA OOM; kv_state must retain neither invalid
   // SWA placeholders nor an empty BlockType::SWA entry.
   EXPECT_FALSE(manager.allocate_sequence(&consumer, kReplayStart + 64));
   EXPECT_EQ(consumer.kv_state().num_blocks(BlockType::SWA), 0u);
   EXPECT_FALSE(consumer.kv_state().blocks().contains(BlockType::SWA));
-  EXPECT_EQ(consumer.kv_state().shared_blocks_num(BlockType::KV), 4u);
+  EXPECT_EQ(consumer.kv_state().prefix_cached_blocks(BlockType::KV), 4u);
 
   // Once SWA blocks are freed, retrying the same sequence succeeds cleanly.
   manager.deallocate_for_sequence(&blocker);
@@ -1264,6 +1294,8 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCachePostGrowCursorAdvances) {
       << "post-grow hook has nothing to cache on the first allocate: kv=0";
   EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::KV), 0u);
   seq.kv_state().incr_kv_cache_tokens_num(chunk);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
 
   // Chunk 2 allocation triggers the post-grow hook, which now sees kv=chunk
   // worth of forwarded tokens and inserts them.
@@ -1301,6 +1333,8 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheSkipsPartialCacheUnitTail) {
       MakeTestSequence(0, std::vector<int32_t>(completed_tokens, 17));
   ASSERT_TRUE(manager.allocate_sequence(&seq, completed_tokens));
   seq.kv_state().incr_kv_cache_tokens_num(completed_tokens);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
   manager.cache_for_sequence(&seq);
 
   EXPECT_EQ(manager.leaf_entries()
@@ -1344,6 +1378,8 @@ TEST(CompositeBlockManagerTest, Dsv4PrefixCacheExactRepeatPopsOneC128) {
   Sequence seq_first = MakeTestSequence(0, prompt);
   ASSERT_TRUE(manager.allocate_sequence(&seq_first, num_tokens));
   seq_first.kv_state().incr_kv_cache_tokens_num(num_tokens);
+  seq_first.kv_state().set_kv_written_tokens_num(
+      seq_first.kv_state().kv_cache_tokens_num());
   manager.deallocate_for_sequence(&seq_first);
   seq_first.reset();
 
@@ -1376,6 +1412,8 @@ TEST(CompositeBlockManagerTest,
   Sequence source = MakeTestSequence(/*index=*/0, prompt_a);
   ASSERT_TRUE(manager.allocate_sequence(&source, prompt_tokens));
   source.kv_state().incr_kv_cache_tokens_num(prompt_tokens);
+  source.kv_state().set_kv_written_tokens_num(
+      source.kv_state().kv_cache_tokens_num());
   manager.deallocate_for_sequence(&source);
   source.reset();
 
@@ -1425,14 +1463,16 @@ TEST(CompositeBlockManagerTest, DecodeRoleSkipsSwaPrefixCache) {
     Sequence seq_seed = MakeTestSequence(0, prompt);
     ASSERT_TRUE(prefill_manager.allocate_sequence(&seq_seed, num_tokens));
     seq_seed.kv_state().incr_kv_cache_tokens_num(num_tokens);
+    seq_seed.kv_state().set_kv_written_tokens_num(
+        seq_seed.kv_state().kv_cache_tokens_num());
     prefill_manager.deallocate_for_sequence(&seq_seed);
     seq_seed.reset();
 
     // Under the PREFILL role, SWA/C4/C128 all hit.
     Sequence seq_p_hit = MakeTestSequence(1, prompt);
     prefill_manager.allocate_shared_for_sequence(&seq_p_hit);
-    EXPECT_GT(seq_p_hit.kv_state().shared_blocks_num(BlockType::SWA), 0u);
-    EXPECT_GT(seq_p_hit.kv_state().shared_blocks_num(BlockType::KV), 0u);
+    EXPECT_GT(seq_p_hit.kv_state().num_cached_blocks(BlockType::SWA), 0u);
+    EXPECT_GT(seq_p_hit.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
     prefill_manager.deallocate_for_sequence(&seq_p_hit);
   }
 
@@ -1449,10 +1489,10 @@ TEST(CompositeBlockManagerTest, DecodeRoleSkipsSwaPrefixCache) {
   Sequence seq_d = MakeTestSequence(2, prompt);
   decode_manager.allocate_shared_for_sequence(&seq_d);
   // SWA prefix cache is off on DECODE ⇒ never hits.
-  EXPECT_EQ(seq_d.kv_state().shared_blocks_num(BlockType::SWA), 0u);
+  EXPECT_EQ(seq_d.kv_state().num_cached_blocks(BlockType::SWA), 0u);
   // C4/C128 caches are fresh (per-manager) so also zero here, but the intent
   // is: the participate predicate keeps them enabled so future hits work.
-  EXPECT_EQ(seq_d.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(seq_d.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
   // No safe_hit_tokens change either (nothing mounted).
   EXPECT_EQ(seq_d.kv_state().kv_cache_tokens_num(), 0u);
 
@@ -1521,22 +1561,23 @@ TEST(CompositeBlockManagerTest, DecodeRecomputeDoesNotMountKvWithoutSwa) {
   seed.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
   ASSERT_TRUE(manager.allocate_sequence(&seed, num_tokens));
   seed.kv_state().set_kv_cache_tokens_num(num_tokens);
+  seed.kv_state().set_kv_written_tokens_num(num_tokens);
   manager.deallocate_for_sequence(&seed);
 
   Sequence local = MakeTestSequence(1, prompt);
   EXPECT_EQ(manager.prefix_hit_tokens(local), 0u);
   manager.allocate_shared_for_sequence(&local);
   EXPECT_EQ(local.kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(local.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(local.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
 
   Sequence receiver = MakeTestSequence(2, prompt);
   receiver.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
   EXPECT_EQ(manager.prefix_hit_tokens(receiver), num_tokens);
   manager.allocate_shared_for_sequence(&receiver);
-  EXPECT_EQ(receiver.kv_state().shared_blocks_num(BlockType::KV),
+  EXPECT_EQ(receiver.kv_state().prefix_cached_blocks(BlockType::KV),
             num_tokens / kBaseBlockSize);
   EXPECT_EQ(receiver.kv_cache_tokens_num(), num_tokens);
-  EXPECT_EQ(receiver.kv_state().shared_blocks_num(BlockType::SWA), 0u);
+  EXPECT_EQ(receiver.kv_state().num_cached_blocks(BlockType::SWA), 0u);
   manager.deallocate_for_sequence(&receiver);
 }
 
@@ -1634,6 +1675,7 @@ TEST(CompositeBlockManagerTest,
   ASSERT_TRUE(manager.allocate_sequence(&seq, prompt.size()));
   const int32_t received_id = seq.last_block_id(BlockType::LINEAR);
   seq.kv_state().set_kv_cache_tokens_num(prompt.size());
+  seq.kv_state().set_kv_written_tokens_num(prompt.size());
   seq.host_kv_state().set_kv_cache_tokens_num(prompt.size());
   seq.append_token(8);
   ASSERT_TRUE(manager.allocate_sequence(&seq, seq.num_tokens()));
@@ -1643,6 +1685,8 @@ TEST(CompositeBlockManagerTest,
   ASSERT_EQ(seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(seq.kv_state().blocks(BlockType::LINEAR).front().id(), received_id);
   seq.kv_state().incr_kv_cache_tokens_num(1);
+  seq.kv_state().set_kv_written_tokens_num(
+      seq.kv_state().kv_cache_tokens_num());
   manager.deallocate_for_sequence(&seq);
 
   SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
@@ -1674,6 +1718,7 @@ TEST(CompositeBlockManagerTest, DecodeRoleLinearDefaultStrideReusesSlot) {
   ASSERT_TRUE(manager.allocate_sequence(&seq, prompt.size()));
   const int32_t received_id = seq.last_block_id(BlockType::LINEAR);
   seq.kv_state().set_kv_cache_tokens_num(prompt.size());
+  seq.kv_state().set_kv_written_tokens_num(prompt.size());
   seq.append_token(8);
   ASSERT_TRUE(manager.allocate_sequence(&seq, seq.num_tokens()));
   // One generated token stays inside the KV block, so the received slot is
@@ -1758,6 +1803,7 @@ class LinearStateWindowTest : public ::testing::TestWithParam<bool> {
 
   void finish_input(Sequence& sequence, size_t cached_tokens) {
     sequence.kv_state().set_kv_cache_tokens_num(cached_tokens);
+    sequence.kv_state().set_kv_written_tokens_num(cached_tokens);
   }
 
  private:
@@ -1833,6 +1879,7 @@ TEST_P(LinearStateWindowTest, DecodeReceiverUsesHbmState) {
     sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(*allocated));
 
     sequence.kv_state().set_kv_cache_tokens_num(12);
+    sequence.kv_state().set_kv_written_tokens_num(12);
     allocated = manager->allocate_for_sequence(&sequence, 13);
     ASSERT_TRUE(allocated.has_value());
     EXPECT_TRUE(allocated->empty());
@@ -1857,6 +1904,7 @@ TEST_P(LinearStateWindowTest,
       /*instance_is_decode=*/true));
   Sequence sequence = make_sequence(0, {7, 7, 7});
   sequence.kv_state().set_kv_cache_tokens_num(3);
+  sequence.kv_state().set_kv_written_tokens_num(3);
   sequence.append_token(8);
   sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(2));
   const int32_t live_id =
@@ -1889,6 +1937,7 @@ TEST_P(LinearStateWindowTest,
       /*instance_is_decode=*/true));
   Sequence sequence = make_sequence(0, std::vector<int32_t>(12, 7));
   sequence.kv_state().set_kv_cache_tokens_num(12);
+  sequence.kv_state().set_kv_written_tokens_num(12);
   sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(1));
   sequence.append_token(8);
   sequence.set_accepted_length(1);
@@ -2091,9 +2140,11 @@ TEST_P(LinearStateWindowTest, NonOverlapDoesNotWriteInflightCheckpointFront) {
     current_write.clear();
     sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(window));
     sequence.kv_state().set_kv_cache_tokens_num(5);
+    sequence.kv_state().set_kv_written_tokens_num(5);
     sequence.append_token(8);
     sequence.set_accepted_length(1);
     sequence.kv_state().set_kv_cache_tokens_num(9);
+    sequence.kv_state().set_kv_written_tokens_num(9);
     ASSERT_FALSE(sequence.is_prefill_stage());
     ASSERT_TRUE(last_decode_step_crosses_checkpoint(sequence, 8));
     auto allocated =
@@ -2126,6 +2177,7 @@ TEST_P(LinearStateWindowTest, PreviousWriteBecomesReadSourceAfterRotation) {
   Block retained_write = window.back();
   sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(window));
   sequence.kv_state().set_kv_cache_tokens_num(5);
+  sequence.kv_state().set_kv_written_tokens_num(5);
   sequence.append_token(8);
   ASSERT_FALSE(sequence.is_prefill_stage());
   const int32_t previous_read_id =
@@ -2155,6 +2207,7 @@ TEST_P(LinearStateWindowTest, InflightSingleDecodeSlotRequiresPrivateWrite) {
   std::vector<Block> held = manager.allocate(1);
   ASSERT_EQ(held.size(), 1u);
   sequence.kv_state().set_kv_cache_tokens_num(5);
+  sequence.kv_state().set_kv_written_tokens_num(5);
   sequence.append_token(8);
 
   auto allocated =
@@ -2192,6 +2245,7 @@ TEST_P(LinearStateWindowTest, InflightFrontIsNotReusedAsWriteWithoutSpare) {
     std::vector<Block> held = manager.allocate(1);
     ASSERT_EQ(held.size(), 1u);
     sequence.kv_state().set_kv_cache_tokens_num(5);
+    sequence.kv_state().set_kv_written_tokens_num(5);
     sequence.append_token(8);
 
     auto allocated =
@@ -2227,9 +2281,11 @@ TEST_P(LinearStateWindowTest, InflightReadReusesExclusiveWriteAtCheckpoint) {
       std::vector<Block> held = manager.allocate(1);
       ASSERT_EQ(held.size(), 1u);
       sequence.kv_state().set_kv_cache_tokens_num(6);
+      sequence.kv_state().set_kv_written_tokens_num(6);
       sequence.append_token(8);
       sequence.set_accepted_length(checkpoint_hit ? 1 : 0);
       sequence.kv_state().set_kv_cache_tokens_num(checkpoint_hit ? 8 : 7);
+      sequence.kv_state().set_kv_written_tokens_num(checkpoint_hit ? 8 : 7);
       EXPECT_EQ(last_decode_step_crosses_checkpoint(sequence, 8),
                 checkpoint_hit);
       auto allocated =
@@ -2266,8 +2322,10 @@ TEST_P(LinearStateWindowTest,
     sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(1));
     const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
     sequence.kv_state().set_kv_cache_tokens_num(6);
+    sequence.kv_state().set_kv_written_tokens_num(6);
     sequence.append_token(8);
     sequence.kv_state().set_kv_cache_tokens_num(7);
+    sequence.kv_state().set_kv_written_tokens_num(7);
     ASSERT_EQ(sequence.kv_cache_tokens_num(), 7u);
     ASSERT_FALSE(last_decode_step_crosses_checkpoint(sequence, 8));
     ASSERT_EQ(manager.num_free_blocks(), 0u);
@@ -2301,9 +2359,11 @@ TEST_P(LinearStateWindowTest,
     std::vector<Block> held = manager.allocate(1);
     ASSERT_EQ(held.size(), 1u);
     sequence.kv_state().set_kv_cache_tokens_num(6);
+    sequence.kv_state().set_kv_written_tokens_num(6);
     sequence.append_token(8);
     sequence.set_accepted_length(1);
     sequence.kv_state().set_kv_cache_tokens_num(8);
+    sequence.kv_state().set_kv_written_tokens_num(8);
     ASSERT_TRUE(last_decode_step_crosses_checkpoint(sequence, 8));
     for (const bool spare_available : {false, true}) {
       SCOPED_TRACE(spare_available);
@@ -2425,6 +2485,7 @@ TEST_P(LinearStateWindowTest, IncompleteKvGrowthRollsBackLinearAllocation) {
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 3));
   finish_input(sequence, 3);
   sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+  sequence.kv_state().set_kv_written_tokens_num(sequence.num_prompt_tokens());
   sequence.append_token(8);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 4));
   const int32_t write_id = sequence.last_block_id(BlockType::LINEAR);
@@ -2564,6 +2625,7 @@ TEST_P(LinearStateWindowTest, NonOverlapDecodePredictsAndRetiresCheckpoint) {
 
     sequence.append_token(9);
     EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 4u);
+    sequence.kv_state().set_kv_written_tokens_num(4);
     ASSERT_TRUE(manager->allocate_sequence(&sequence, 5));
     ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
     EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), rolled_id);
@@ -2597,6 +2659,7 @@ TEST_P(LinearStateWindowTest, OverlapDecodePredictsAndResolvesCheckpoint) {
 
     sequence.set_accepted_length(checkpoint_hit ? 1 : 0);
     sequence.kv_state().set_kv_cache_tokens_num(checkpoint_hit ? 8 : 7);
+    sequence.kv_state().set_kv_written_tokens_num(checkpoint_hit ? 8 : 7);
     ASSERT_TRUE(manager->allocate_sequence(&sequence, 12));
     if (checkpoint_hit) {
       // Cache 8 is the KV boundary, so the historical slot is retired.
@@ -2810,6 +2873,7 @@ TEST_P(LinearStateWindowTest,
             first_id);
   Batch second_batch(&sequence);
   sequence.kv_state().set_kv_cache_tokens_num(8);
+  sequence.kv_state().set_kv_written_tokens_num(8);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), second_id);
   ASSERT_TRUE(manager->allocate_sequence(&sequence, 12));
@@ -2820,6 +2884,7 @@ TEST_P(LinearStateWindowTest,
   EXPECT_NE(second_id, third_id);
   Batch third_batch(&sequence);
   sequence.kv_state().set_kv_cache_tokens_num(12);
+  sequence.kv_state().set_kv_written_tokens_num(12);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), third_id);
   if (!GetParam()) {
@@ -2845,10 +2910,12 @@ TEST_P(LinearStateWindowTest, PoolReleasesCancelledSequenceBeforeResults) {
     std::vector<Batch> first_batch(1);
     first_batch.front().add(&sequence, 4);
     sequence.kv_state().set_kv_cache_tokens_num(4);
+    sequence.kv_state().set_kv_written_tokens_num(4);
     ASSERT_TRUE(pool.allocate(&sequence, 8));
     std::vector<Batch> second_batch(1);
     second_batch.front().add(&sequence, 4);
     sequence.kv_state().set_kv_cache_tokens_num(8);
+    sequence.kv_state().set_kv_written_tokens_num(8);
     sequence.set_cancel();
     if (discard) {
       sequence.reset();
@@ -2898,6 +2965,8 @@ void publish_v41_prompt(CompositeBlockManager& manager,
       /*index=*/0, tokens, /*sample_slots=*/nullptr, &mm_data);
   ASSERT_TRUE(manager.allocate_sequence(&cold, tokens.size()));
   cold.kv_state().incr_kv_cache_tokens_num(tokens.size());
+  cold.kv_state().set_kv_written_tokens_num(
+      cold.kv_state().kv_cache_tokens_num());
   manager.deallocate_for_sequence(&cold);
   cold.reset();
 }
@@ -2996,8 +3065,8 @@ TEST_F(V41PrefixCacheTest, V41SingleTokenGroupUsesItsOwnRestoreUnit) {
   manager.allocate_shared_for_sequence(&repeat);
   EXPECT_EQ(repeat_forecast, repeat.kv_cache_tokens_num());
   EXPECT_EQ(repeat.kv_cache_tokens_num(), prompt_tokens - unit);
-  EXPECT_EQ(repeat.kv_state().shared_blocks_num(type), 3u);
-  EXPECT_EQ(repeat.kv_state().shared_blocks_num(BlockType::SWA),
+  EXPECT_EQ(repeat.kv_state().num_cached_blocks(type), 3u);
+  EXPECT_EQ(repeat.kv_state().num_cached_blocks(BlockType::SWA),
             (prompt_tokens - unit) / kBaseBlockSize);
   manager.deallocate_for_sequence(&repeat);
 
@@ -3008,7 +3077,7 @@ TEST_F(V41PrefixCacheTest, V41SingleTokenGroupUsesItsOwnRestoreUnit) {
   manager.allocate_shared_for_sequence(&suffix);
   EXPECT_EQ(suffix_forecast, suffix.kv_cache_tokens_num());
   EXPECT_EQ(suffix.kv_cache_tokens_num(), prompt_tokens);
-  EXPECT_EQ(suffix.kv_state().shared_blocks_num(type), 4u);
+  EXPECT_EQ(suffix.kv_state().num_cached_blocks(type), 4u);
   manager.deallocate_for_sequence(&suffix);
 }
 
@@ -3027,7 +3096,7 @@ TEST_F(V41PrefixCacheTest, V41SampleSelectorsRetainRequiredHiddenPositions) {
     const size_t expected = source_position / 128 * 128;
     EXPECT_EQ(selected.kv_cache_tokens_num(), expected);
     EXPECT_LE(selected.kv_cache_tokens_num(), source_position);
-    EXPECT_EQ(selected.kv_state().shared_blocks_num(BlockType::KV),
+    EXPECT_EQ(selected.kv_state().prefix_cached_blocks(BlockType::KV),
               expected / 128);
     manager.deallocate_for_sequence(&selected);
 
@@ -3079,9 +3148,9 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheUsesCommonTokenBoundary) {
     manager.allocate_shared_for_sequence(&hot);
     EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
     EXPECT_EQ(hot.kv_state().kv_cache_tokens_num(), expected_hit);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV),
+    EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
               expected_hit / kBaseBlockSize);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::SWA),
+    EXPECT_EQ(hot.kv_state().num_cached_blocks(BlockType::SWA),
               expected_hit / kBaseBlockSize);
     manager.deallocate_for_sequence(&hot);
   }
@@ -3093,12 +3162,16 @@ TEST_F(V41PrefixCacheTest, V41PrefixCachePublishesOnlyCompletedUnits) {
   Sequence cold = MakeTestSequence(/*index=*/0, std::vector<int32_t>(769, 7));
   ASSERT_TRUE(manager.allocate_sequence(&cold, /*num_tokens=*/769));
   cold.kv_state().incr_kv_cache_tokens_num(/*size=*/127);
+  cold.kv_state().set_kv_written_tokens_num(
+      cold.kv_state().kv_cache_tokens_num());
   manager.cache_full_blocks_for_sequence(&cold);
   EXPECT_EQ(manager.leaf_entries()
                 .at(BlockType::KV)
                 .leaf->num_blocks_in_prefix_cache(),
             0u);
   cold.kv_state().incr_kv_cache_tokens_num(/*size=*/1);
+  cold.kv_state().set_kv_written_tokens_num(
+      cold.kv_state().kv_cache_tokens_num());
   manager.cache_full_blocks_for_sequence(&cold);
   EXPECT_EQ(manager.leaf_entries()
                 .at(BlockType::KV)
@@ -3136,6 +3209,7 @@ TEST_F(V41PrefixCacheTest, V41ChunkedPrefillSharesPrefixWithStandardSwitch) {
           EXPECT_EQ(cold.kv_state().num_cached_blocks(BlockType::KV),
                     published_tokens / 128);
           cold.kv_state().set_kv_cache_tokens_num(target);
+          cold.kv_state().set_kv_written_tokens_num(target);
           completed = target;
         }
         manager.deallocate_for_sequence(&cold);
@@ -3150,15 +3224,16 @@ TEST_F(V41PrefixCacheTest, V41ChunkedPrefillSharesPrefixWithStandardSwitch) {
         EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
         const size_t expected_hit = enabled ? 1024 : 0;
         ASSERT_EQ(hot.kv_cache_tokens_num(), expected_hit);
-        EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV),
+        EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
                   expected_hit / 128);
         for (size_t completed = expected_hit; completed < extended.size();) {
           const size_t target =
               std::min(completed + chunk_tokens, extended.size());
           ASSERT_TRUE(manager.allocate_sequence(&hot, target));
-          EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV),
+          EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
                     expected_hit / 128);
           hot.kv_state().set_kv_cache_tokens_num(target);
+          hot.kv_state().set_kv_written_tokens_num(target);
           completed = target;
         }
         manager.deallocate_for_sequence(&hot);
@@ -3178,10 +3253,14 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheUsesOneLogicalCompressedTable) {
   Sequence cold = MakeTestSequence(/*index=*/0, tokens);
   ASSERT_TRUE(manager.allocate_sequence(&cold, tokens.size()));
   cold.kv_state().incr_kv_cache_tokens_num(unit_tokens - 1);
+  cold.kv_state().set_kv_written_tokens_num(
+      cold.kv_state().kv_cache_tokens_num());
   manager.cache_full_blocks_for_sequence(&cold);
   EXPECT_EQ(manager.num_blocks_in_prefix_cache(), 0u);
 
   cold.kv_state().incr_kv_cache_tokens_num(/*size=*/1);
+  cold.kv_state().set_kv_written_tokens_num(
+      cold.kv_state().kv_cache_tokens_num());
   manager.cache_full_blocks_for_sequence(&cold);
   EXPECT_EQ(manager.leaf_entries()
                 .at(BlockType::KV)
@@ -3195,7 +3274,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheUsesOneLogicalCompressedTable) {
   manager.allocate_shared_for_sequence(&hot);
   EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
   EXPECT_EQ(hot.kv_cache_tokens_num(), unit_tokens);
-  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV), 1u);
+  EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV), 1u);
   EXPECT_EQ(hot.kv_state().num_blocks(BlockType::SWA),
             unit_tokens / kBaseBlockSize);
   EXPECT_TRUE(hot.kv_state().blocks(BlockType::SWA).back().is_valid());
@@ -3218,7 +3297,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheMissesIfAnyRequiredGroupIsGone) {
     EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
     EXPECT_EQ(hot.kv_state().kv_cache_tokens_num(), 0u);
     for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
-      EXPECT_EQ(hot.kv_state().shared_blocks_num(type), 0u);
+      EXPECT_EQ(hot.kv_state().num_cached_blocks(type), 0u);
     }
     manager.deallocate_for_sequence(&hot);
   }
@@ -3248,7 +3327,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCachePreservesSharedBlocksOnContinuation) {
   for (const BlockType type : {BlockType::KV}) {
     const Slice<Block> a = first.kv_state().blocks(type);
     const Slice<Block> b = second.kv_state().blocks(type);
-    const size_t shared = first.kv_state().shared_blocks_num(type);
+    const size_t shared = first.kv_state().num_cached_blocks(type);
     for (size_t i = 0; i < shared; ++i) {
       EXPECT_EQ(a[i].id(), b[i].id());
     }
@@ -3259,7 +3338,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCachePreservesSharedBlocksOnContinuation) {
   first.kv_state().incr_kv_cache_tokens_num(/*size=*/1);
   manager.allocate_shared_for_sequence(&first);
   EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 769u);
-  EXPECT_EQ(first.num_hbm_cached_tokens(), 768u);
+  EXPECT_EQ(first.kv_state().kv_written_tokens_num(), 768u);
   manager.deallocate_for_sequence(&first);
   manager.deallocate_for_sequence(&second);
 }
@@ -3307,7 +3386,7 @@ TEST_F(V41PrefixCacheTest, V41ShortPrefixRestoresAvailableSwaHistory) {
   for (const Block& block : swa) {
     EXPECT_TRUE(block.is_valid());
   }
-  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV),
+  EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
             prefix_tokens / kBaseBlockSize);
   ASSERT_TRUE(manager.allocate_sequence(&hot, prefix_tokens + 1));
   manager.deallocate_for_sequence(&hot);
@@ -3320,6 +3399,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheRejectsHoleInsideRequiredSwaTail) {
   Sequence producer = MakeTestSequence(/*index=*/0, tokens);
   ASSERT_TRUE(manager.allocate_sequence(&producer, tokens.size()));
   producer.kv_state().set_kv_cache_tokens_num(tokens.size());
+  producer.kv_state().set_kv_written_tokens_num(tokens.size());
   manager.cache_full_blocks_for_sequence(&producer);
   const Slice<Block> swa = producer.kv_state().blocks(BlockType::SWA);
   ASSERT_GE(swa.size(), 6u);
@@ -3343,8 +3423,8 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheRejectsHoleInsideRequiredSwaTail) {
   // The missing fourth SWA block prevents restoring the 512-token window.
   // The first three compressed units still have complete history.
   EXPECT_EQ(hot.kv_cache_tokens_num(), 384u);
-  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::SWA), 3u);
-  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV), 3u);
+  EXPECT_EQ(hot.kv_state().num_cached_blocks(BlockType::SWA), 3u);
+  EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV), 3u);
   manager.deallocate_for_sequence(&hot);
 }
 
@@ -3357,7 +3437,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheMissesForDifferentTokenPrefix) {
   manager.allocate_shared_for_sequence(&unrelated);
   EXPECT_EQ(unrelated.kv_state().kv_cache_tokens_num(), 0u);
   for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
-    EXPECT_EQ(unrelated.kv_state().shared_blocks_num(type), 0u);
+    EXPECT_EQ(unrelated.kv_state().num_cached_blocks(type), 0u);
   }
   manager.deallocate_for_sequence(&unrelated);
 }
@@ -3372,7 +3452,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixCacheRecomputesDivergentSuffix) {
   manager.allocate_shared_for_sequence(&branch);
   EXPECT_EQ(branch.kv_state().kv_cache_tokens_num(), 512u);
   ASSERT_TRUE(manager.allocate_sequence(&branch, tokens.size()));
-  EXPECT_EQ(branch.kv_state().shared_blocks_num(BlockType::KV), 4u);
+  EXPECT_EQ(branch.kv_state().prefix_cached_blocks(BlockType::KV), 4u);
   manager.deallocate_for_sequence(&branch);
 }
 
@@ -3395,6 +3475,7 @@ TEST_F(V41PrefixCacheTest, V41CancelledSharedAliasReleasesAllLeafUsage) {
       Sequence producer = MakeTestSequence(/*index=*/0, tokens);
       ASSERT_TRUE(pool.allocate(&producer, tokens.size()));
       producer.kv_state().set_kv_cache_tokens_num(tokens.size());
+      producer.kv_state().set_kv_written_tokens_num(tokens.size());
       pool.deallocate(&producer);
       EXPECT_EQ(leaf_usage(), initial_usage);
 
@@ -3408,7 +3489,7 @@ TEST_F(V41PrefixCacheTest, V41CancelledSharedAliasReleasesAllLeafUsage) {
       for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
         const Slice<Block> a = first.kv_state().blocks(type);
         const Slice<Block> b = second.kv_state().blocks(type);
-        const size_t shared = first.kv_state().shared_blocks_num(type);
+        const size_t shared = first.kv_state().num_cached_blocks(type);
         ASSERT_GT(shared, 0u);
         ASSERT_GE(b.size(), shared);
         EXPECT_EQ(a[shared - 1].id(), b[shared - 1].id());
@@ -3431,7 +3512,7 @@ TEST_F(V41PrefixCacheTest, V41CancelledSharedAliasReleasesAllLeafUsage) {
       size_t group = 0;
       for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
         const Slice<Block> blocks = survivor->kv_state().blocks(type);
-        const size_t shared = survivor->kv_state().shared_blocks_num(type);
+        const size_t shared = survivor->kv_state().num_cached_blocks(type);
         ASSERT_GT(shared, 0u);
         EXPECT_TRUE(blocks[shared - 1].is_valid());
         EXPECT_EQ(blocks[shared - 1].id(), shared_ids[group]);
@@ -3460,6 +3541,7 @@ TEST_F(V41PrefixCacheTest,
   Sequence cancelled = MakeTestSequence(/*index=*/0, tokens);
   ASSERT_TRUE(pool.allocate(&cancelled, /*num_tokens=*/384));
   cancelled.kv_state().set_kv_cache_tokens_num(257);
+  cancelled.kv_state().set_kv_written_tokens_num(257);
   cancelled.set_cancel();
   pool.deallocate(&cancelled);
   EXPECT_EQ(pool.num_used_blocks(), initial_usage);
@@ -3467,7 +3549,7 @@ TEST_F(V41PrefixCacheTest,
   Sequence revisit = MakeTestSequence(/*index=*/1, tokens);
   pool.allocate_shared(&revisit);
   EXPECT_EQ(revisit.kv_cache_tokens_num(), 256u);
-  EXPECT_EQ(revisit.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(revisit.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
   pool.deallocate(&revisit);
   pool.reset_prefix_cache();
   EXPECT_EQ(pool.num_used_blocks(), initial_usage);
@@ -3481,6 +3563,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixPoolsDoNotSharePublishedEntries) {
   producer.set_dp_rank(0);
   ASSERT_TRUE(pool.allocate(&producer, tokens.size()));
   producer.kv_state().set_kv_cache_tokens_num(tokens.size());
+  producer.kv_state().set_kv_written_tokens_num(tokens.size());
   pool.deallocate(&producer);
 
   Sequence other_pool = MakeTestSequence(/*index=*/1, tokens);
@@ -3499,6 +3582,7 @@ TEST_F(V41PrefixCacheTest, V41PrefixPoolsDoNotSharePublishedEntries) {
   second_producer.set_dp_rank(1);
   ASSERT_TRUE(pool.allocate(&second_producer, tokens.size()));
   second_producer.kv_state().set_kv_cache_tokens_num(tokens.size());
+  second_producer.kv_state().set_kv_written_tokens_num(tokens.size());
   pool.deallocate(&second_producer);
   for (const int32_t dp_rank : {0, 1}) {
     Sequence warmed = MakeTestSequence(/*index=*/4, tokens);
@@ -3557,8 +3641,8 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheHitsSameImageAndTextOnly) {
     manager.allocate_shared_for_sequence(&hot);
     EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
     EXPECT_EQ(hot.kv_cache_tokens_num(), 768u);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV), 6u);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::SWA), 6u);
+    EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV), 6u);
+    EXPECT_EQ(hot.kv_state().num_cached_blocks(BlockType::SWA), 6u);
     manager.deallocate_for_sequence(&hot);
   }
 }
@@ -3589,9 +3673,9 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixReplaySchedulesImageTailAcrossChunks) {
   EXPECT_EQ(manager.prefix_hit_tokens(hot), kHitEnd);
   manager.allocate_shared_for_sequence(&hot);
   EXPECT_EQ(hot.kv_cache_tokens_num(), kReplayStart);
-  EXPECT_EQ(hot.kv_state().shared_tokens_num(), kHitEnd);
-  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV), 6u);
-  EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::SWA), 0u);
+  EXPECT_EQ(hot.kv_state().prefix_cached_tokens(), kHitEnd);
+  EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV), 6u);
+  EXPECT_EQ(hot.kv_state().num_cached_blocks(BlockType::SWA), 0u);
 
   for (const int32_t chunk_size : {64, 65}) {
     const int32_t start = static_cast<int32_t>(hot.kv_cache_tokens_num());
@@ -3626,8 +3710,8 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixReplaySchedulesImageTailAcrossChunks) {
       /*index=*/2, tokens, /*sample_slots=*/nullptr, &changed);
   EXPECT_EQ(manager.prefix_hit_tokens(other), kImageStart);
   manager.allocate_shared_for_sequence(&other);
-  EXPECT_EQ(other.kv_state().shared_tokens_num(), kImageStart);
-  EXPECT_EQ(other.kv_state().shared_blocks_num(BlockType::KV), 4u);
+  EXPECT_EQ(other.kv_state().prefix_cached_tokens(), kImageStart);
+  EXPECT_EQ(other.kv_state().prefix_cached_blocks(BlockType::KV), 4u);
   manager.deallocate_for_sequence(&other);
 }
 
@@ -3659,7 +3743,7 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheUsesImageIdentityAtBlockBoundary) {
     manager.allocate_shared_for_sequence(&hot);
     EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
     EXPECT_EQ(hot.kv_cache_tokens_num(), test.expected_hit);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV),
+    EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
               test.expected_hit / 128);
     manager.deallocate_for_sequence(&hot);
   }
@@ -3684,7 +3768,8 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheStillHashesTextSuffix) {
     EXPECT_EQ(forecast, hot.kv_state().kv_cache_tokens_num());
     const size_t expected_blocks = text_offset / 128;
     EXPECT_EQ(hot.kv_cache_tokens_num(), expected_blocks * 128);
-    EXPECT_EQ(hot.kv_state().shared_blocks_num(BlockType::KV), expected_blocks);
+    EXPECT_EQ(hot.kv_state().prefix_cached_blocks(BlockType::KV),
+              expected_blocks);
     manager.deallocate_for_sequence(&hot);
   }
 }
@@ -3762,6 +3847,7 @@ TEST_F(V41SpecPrefixCacheTest, VerifyAllocationPublishesOnlyAcceptedUnits) {
     ASSERT_EQ(sequence.kv_cache_tokens_num(), 896u);
     ASSERT_TRUE(manager.allocate_sequence(&sequence, prompt.size()));
     sequence.kv_state().set_kv_cache_tokens_num(prompt.size());
+    sequence.kv_state().set_kv_written_tokens_num(prompt.size());
     sequence.append_token(11);  // Anchor at 1021 is not yet computed.
     std::vector<int32_t> shared_ids;
     for (const BlockType type : {BlockType::KV}) {
@@ -3774,6 +3860,8 @@ TEST_F(V41SpecPrefixCacheTest, VerifyAllocationPublishesOnlyAcceptedUnits) {
     for (size_t index = 0; index < accepted; ++index) {
       sequence.append_token(static_cast<int64_t>(20 + index));
     }
+    sequence.kv_state().set_kv_written_tokens_num(
+        sequence.kv_cache_tokens_num());
     // append_token advances the committed cursor, as the shared V4
     // acceptance path does; none of the rejected proposal IDs enter tokens().
     manager.cache_for_sequence(&sequence);
@@ -3809,11 +3897,13 @@ TEST_F(V41SpecPrefixCacheTest,
     Sequence source = MakeTestSequence(0, std::vector<int32_t>(1021, 7));
     ASSERT_TRUE(pool.allocate(&source, 1021));
     source.kv_state().set_kv_cache_tokens_num(1021);
+    source.kv_state().set_kv_written_tokens_num(1021);
     pool.deallocate(&source);
     Sequence cancelled = MakeTestSequence(1, std::vector<int32_t>(1021, 7));
     ASSERT_TRUE(pool.allocate(&cancelled, 1021));
     ASSERT_EQ(cancelled.kv_cache_tokens_num(), 896u);
     cancelled.kv_state().set_kv_cache_tokens_num(1021);
+    cancelled.kv_state().set_kv_written_tokens_num(1021);
     cancelled.append_token(11);
     ASSERT_TRUE(pool.allocate(&cancelled, 1027));
     cancelled.set_cancel();
@@ -3840,6 +3930,7 @@ TEST_F(V41SpecPrefixCacheTest, SharedSpecRequestsKeepIndependentEmbeddingRows) {
   Sequence source = MakeTestSequence(0, tokens);
   ASSERT_TRUE(pool.allocate(&source, 769));
   source.kv_state().set_kv_cache_tokens_num(769);
+  source.kv_state().set_kv_written_tokens_num(769);
   pool.deallocate(&source);
   Sequence first = MakeTestSequence(1, tokens);
   Sequence second = MakeTestSequence(2, tokens);

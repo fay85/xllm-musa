@@ -646,6 +646,7 @@ class LinearPrefixCheckpointTest : public ::testing::Test {
       return false;
     }
     sequence.kv_state().set_kv_cache_tokens_num(prompt_tokens);
+    sequence.kv_state().set_kv_written_tokens_num(prompt_tokens);
     pool.deallocate(&sequence);
     return true;
   }
@@ -676,6 +677,7 @@ TEST_F(LinearPrefixCheckpointTest, DoesNotPlanCheckpointDuringDecode) {
   }
   Sequence decode = make_sequence(6, make_hot_front_prompt(6));
   decode.kv_state().set_kv_cache_tokens_num(decode.num_prompt_tokens());
+  decode.kv_state().set_kv_written_tokens_num(decode.num_prompt_tokens());
   ASSERT_EQ(decode.stage(), SequenceStage::DECODE);
   EXPECT_EQ(policy_->plan_checkpoint(&decode), 0u);
   EXPECT_FALSE(decode.linear_prefix_checkpoint_tokens().has_value());
@@ -735,6 +737,7 @@ TEST_F(LinearPrefixCheckpointTest,
     for (const size_t target_tokens : {16u, 32u, 40u, 43u}) {
       ASSERT_TRUE(pool.allocate(&finished, target_tokens));
       finished.kv_state().set_kv_cache_tokens_num(target_tokens);
+      finished.kv_state().set_kv_written_tokens_num(target_tokens);
     }
     pool.deallocate(&finished);
   }
@@ -744,14 +747,15 @@ TEST_F(LinearPrefixCheckpointTest,
   for (const size_t target_tokens : {8u, 16u, 32u, 40u, 43u}) {
     ASSERT_TRUE(pool.allocate(&publishing, target_tokens));
     publishing.kv_state().set_kv_cache_tokens_num(target_tokens);
+    publishing.kv_state().set_kv_written_tokens_num(target_tokens);
   }
   pool.deallocate(&publishing);
 
   Sequence hit = make_sequence(7, make_prompt(7));
   pool.allocate_shared(&hit);
   EXPECT_EQ(hit.kv_cache_tokens_num(), 8u);
-  EXPECT_EQ(hit.kv_state().shared_blocks_num(BlockType::KV), 2u);
-  EXPECT_EQ(hit.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(hit.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
+  EXPECT_EQ(hit.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(hit.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(hit.kv_state().blocks(BlockType::LINEAR).front().is_valid());
   EXPECT_NE(hit.kv_cache_tokens_num(), 16u);
@@ -802,6 +806,7 @@ TEST_F(LinearPrefixCheckpointTest,
   for (size_t target_tokens : {8u, 12u}) {
     ASSERT_TRUE(pool.allocate(&publishing, target_tokens));
     publishing.kv_state().set_kv_cache_tokens_num(target_tokens);
+    publishing.kv_state().set_kv_written_tokens_num(target_tokens);
   }
   policy_->plan_checkpoint(&publishing);
   pool.deallocate(&publishing);
@@ -920,6 +925,7 @@ TEST_F(LinearPrefixCheckpointTest, RepeatedPlanningDoesNotAdmitOnePromptTwice) {
     EXPECT_EQ(policy_->plan_checkpoint(&observed), 0u);
     ASSERT_TRUE(pool.allocate(&observed, tokens.size()));
     observed.kv_state().set_kv_cache_tokens_num(tokens.size());
+    observed.kv_state().set_kv_written_tokens_num(tokens.size());
     pool.deallocate(&observed);
   }
   std::fill(tokens.begin() + 8, tokens.end(), 3);
@@ -1057,8 +1063,10 @@ TEST_F(LinearPrefixCheckpointTest,
   const size_t checkpoint = policy_->plan_checkpoint(&cold);
   ASSERT_TRUE(pool.allocate(&cold, checkpoint));
   cold.kv_state().set_kv_cache_tokens_num(checkpoint);
+  cold.kv_state().set_kv_written_tokens_num(checkpoint);
   ASSERT_TRUE(pool.allocate(&cold, cold.num_prompt_tokens()));
   cold.kv_state().set_kv_cache_tokens_num(cold.num_prompt_tokens());
+  cold.kv_state().set_kv_written_tokens_num(cold.num_prompt_tokens());
   pool.deallocate(&cold);
 
   Sequence local_hit = make_sequence(7, make_hot_front_prompt(7));
@@ -1136,6 +1144,7 @@ TEST_F(LinearPrefixCheckpointTest, RepeatedPlanningObservesPromptOnlyOnce) {
   EXPECT_EQ(policy_->plan_checkpoint(&observed), 0u);
   ASSERT_TRUE(pool.allocate(&observed, tokens.size()));
   observed.kv_state().set_kv_cache_tokens_num(tokens.size());
+  observed.kv_state().set_kv_written_tokens_num(tokens.size());
   policy_->plan_checkpoint(&observed);
   pool.cache(&observed);
   policy_->plan_checkpoint(&observed);
@@ -1157,6 +1166,7 @@ TEST_F(LinearPrefixCheckpointTest,
     EXPECT_EQ(policy_->plan_checkpoint(&observed), 0u);
     ASSERT_TRUE(pool.allocate(&observed, 4));
     observed.kv_state().set_kv_cache_tokens_num(4);
+    observed.kv_state().set_kv_written_tokens_num(4);
     policy_->plan_checkpoint(&observed);
     pool.cache(&observed);
     policy_->plan_checkpoint(&observed);
@@ -1236,6 +1246,7 @@ TEST_F(LinearPrefixCheckpointTest,
        GeneratedTokenUpdatesPreserveCheckpointDecision) {
   Sequence sequence = make_sequence(0, std::vector<int32_t>(12, 1));
   sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
+  sequence.kv_state().set_kv_written_tokens_num(sequence.num_prompt_tokens());
   sequence.append_token(2);
   sequence.set_linear_prefix_checkpoint_tokens(/*token_count=*/8);
   sequence.update_token(sequence.num_prompt_tokens(), Token(3));

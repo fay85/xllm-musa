@@ -93,8 +93,8 @@ size_t private_kv_tokens(const Sequence& sequence) {
 
 // Drops a prefix-cache match that is the only KV a pending sequence holds.
 void release_shared_prefix_match(Sequence* seq, SchedulerState& state) {
-  const bool has_shared_kv = seq->kv_state().shared_tokens_num() > 0 ||
-                             seq->host_kv_state().shared_tokens_num() > 0;
+  const bool has_shared_kv = seq->kv_state().prefix_cached_tokens() > 0 ||
+                             seq->host_kv_state().prefix_cached_tokens() > 0;
   if (has_shared_kv && private_kv_tokens(*seq) == 0) {
     state.kv_cache_manager->deallocate(seq);
   }
@@ -723,7 +723,7 @@ std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
     }
     size_t num_polled_waiters = 0;
     // Decode polls sockets even without an RPC signal. Prefill can cheaply
-    // check deques before rebuilding; HeapQueue has no iterator.
+    // check dequeues before rebuilding; HeapQueue has no iterator.
     if (poll_connections || queue.supports_sort()) {
       bool has_terminal_waiter = false;
       for (const auto& request : queue) {

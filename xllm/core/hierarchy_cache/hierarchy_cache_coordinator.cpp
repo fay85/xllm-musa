@@ -351,7 +351,7 @@ FlatKvPrefetchPlan build_flat_kv_prefetch_request(
   CHECK_EQ(unit_size % host_kv_block_size, 0u);
   const size_t kv_split = unit_size / host_kv_block_size;
   const size_t base_kv_blocks =
-      host_state.shared_tokens_num() / host_kv_block_size;
+      host_state.prefix_cached_tokens() / host_kv_block_size;
   if (base_kv_blocks >= kv_blocks.size()) {
     return {};
   }
@@ -408,10 +408,11 @@ void finalize_kv_and_commit(Sequence* sequence,
         host_state.erase_blocks(BlockType::KV);
       } else {
         host_state.replace_composite_blocks(
-            BlockType::KV, std::move(kv_blocks), keep_kv, keep_kv);
+            BlockType::KV, std::move(kv_blocks), keep_kv);
       }
     }
   }
+  host_state.set_prefix_cached_tokens(final_tokens);
   host_state.set_kv_cache_tokens_num(final_tokens);
   host_state.set_prefix_cache_matched();
 }
@@ -621,7 +622,6 @@ class ParallelAuxSession final
           sequence->host_kv_state().replace_composite_blocks(
               BlockType::LINEAR,
               std::move(retained),
-              /*num_shared_blocks=*/0,
               /*cache_publish_cursor=*/0);
           finish(kv_hit_tokens,
                  cand.tokens,
@@ -775,7 +775,7 @@ class ParallelAuxSession final
       if (missing_indices.empty()) {
         PrefixCacheAdapterIdScope adapter_scope(sequence->adapter_id());
         sequence->host_kv_state().replace_composite_blocks(
-            BlockType::SWA, std::move(target_swa), swa_end, swa_end);
+            BlockType::SWA, std::move(target_swa), swa_end);
         swa_leaf.trim_prefetch_blocks(sequence, tokens);
         finish(kv_hit_tokens,
                tokens,
@@ -786,7 +786,8 @@ class ParallelAuxSession final
       }
 
       const size_t cached_swa =
-          sequence->host_kv_state().num_cached_blocks(BlockType::SWA);
+          sequence->host_kv_state().prefix_cached_tokens() /
+          swa_plan.swa_block_size;
       for (size_t idx = 0; idx < existing_swa.size() && idx < target_swa.size();
            ++idx) {
         if (!target_swa[idx].is_valid() && existing_swa[idx].is_valid()) {
@@ -794,7 +795,7 @@ class ParallelAuxSession final
         }
       }
       sequence->host_kv_state().replace_composite_blocks(
-          BlockType::SWA, std::move(target_swa), cached_swa, cached_swa);
+          BlockType::SWA, std::move(target_swa), cached_swa);
       if (!swa_leaf.allocate_for_prefetch(sequence, tokens)) {
         swa_leaf.trim_prefetch_blocks(sequence, base_tokens);
         break;
@@ -1345,7 +1346,7 @@ void HierarchyCacheCoordinator::prefetch(std::shared_ptr<Request> request,
       PrefetchTask::compute_target_tokens(*host_manager, opts, *sequence);
   host_manager->allocate_shared_for_sequence(sequence,
                                              sequence->host_kv_state());
-  const size_t base_tokens = sequence->host_kv_state().kv_cache_tokens_num();
+  const size_t base_tokens = sequence->host_kv_state().prefix_cached_tokens();
   VLOG(1) << "[HostCache][PrefetchHit] request_id=" << request->request_id()
           << " dp_rank=" << dp_rank << " host_hit_tokens=" << base_tokens;
   if (base_tokens >= target_tokens) {

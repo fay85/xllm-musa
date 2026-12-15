@@ -36,15 +36,6 @@ namespace xllm {
 
 namespace {
 
-// Logical KV token length held or tracked on Host (before SWA replay rewind).
-// Under SWA prefix replay, host_state.shared_tokens_num() retains the full
-// matched Host KV hit while host_state.kv_cache_tokens_num() holds the
-// replay-adjusted execution cursor (aligned_hit - window).
-size_t host_kv_tokens_num(const KVCacheState& host_state) {
-  return std::max(host_state.kv_cache_tokens_num(),
-                  host_state.shared_tokens_num());
-}
-
 size_t device_kv_block_size(const CompositeBlockManager& device_manager) {
   const auto kv_it = device_manager.leaf_entries().find(BlockType::KV);
   CHECK(kv_it != device_manager.leaf_entries().end() &&
@@ -53,15 +44,30 @@ size_t device_kv_block_size(const CompositeBlockManager& device_manager) {
   return kv_it->second.leaf->block_size();
 }
 
+bool has_pending_host_load(const KVCacheState& host_state,
+                           const KVCacheState& hbm_state) {
+  return host_state.prefix_cached_tokens() > hbm_state.prefix_cached_tokens() &&
+         host_state.kv_cache_tokens_num() > hbm_state.kv_written_tokens_num();
+}
+
+size_t rewind_by_replay(size_t tokens, size_t replay_tokens) {
+  return tokens > replay_tokens ? tokens - replay_tokens : 0;
+}
+
 size_t pending_host_load_kv_tokens(const CompositeBlockManager& device_manager,
                                    const Sequence& sequence) {
-  const size_t replay_tokens = device_manager.swa_prefix_replay_tokens();
-  if (replay_tokens == 0 || sequence.host_kv_state().kv_cache_tokens_num() <=
-                                sequence.kv_state().kv_cache_tokens_num()) {
+  const KVCacheState& host_state = sequence.host_kv_state();
+  const KVCacheState& hbm_state = sequence.kv_state();
+  if (!has_pending_host_load(host_state, hbm_state)) {
     return 0;
   }
-  const size_t unit_size = device_kv_block_size(device_manager);
-  return (host_kv_tokens_num(sequence.host_kv_state()) / unit_size) * unit_size;
+  const size_t replay_tokens = device_manager.swa_prefix_replay_tokens();
+  const size_t host_tokens = host_state.kv_cache_tokens_num();
+  const size_t load_end =
+      replay_tokens > 0 ? (host_tokens / device_kv_block_size(device_manager)) *
+                              device_kv_block_size(device_manager)
+                        : host_tokens;
+  return load_end > hbm_state.kv_written_tokens_num() ? load_end : 0;
 }
 
 void apply_host_swa_prefix_replay_cursor_impl(
@@ -73,20 +79,21 @@ void apply_host_swa_prefix_replay_cursor_impl(
     return;
   }
   KVCacheState& host_state = sequence.host_kv_state();
-  const size_t shared_tokens = host_state.shared_tokens_num();
-  if (shared_tokens == 0) {
+  const size_t host_tokens = host_state.prefix_cached_tokens();
+  if (host_tokens == 0) {
     return;
   }
   const size_t unit_size = device_kv_block_size(device_manager);
-  const size_t aligned_host_tokens = (shared_tokens / unit_size) * unit_size;
-  if (aligned_host_tokens <= replay_tokens) {
-    // A Host KV hit within one SWA window saves zero compute after replay;
-    // drop the Host blocks while keeping prefix_cache_matched() set.
-    host_state.reset();
-    host_state.set_prefix_cache_matched();
-    return;
-  }
-  host_state.set_kv_cache_tokens_num(aligned_host_tokens - replay_tokens);
+  const size_t aligned_host_tokens = (host_tokens / unit_size) * unit_size;
+  // Align Host media length to HBM KV block size under SWA replay so that a
+  // single H2D load strictly brings hbm.kv_written_tokens_num_ >=
+  // host.kv_cache_tokens_num_ even under kv_split.
+  host_state.set_kv_cache_tokens_num(aligned_host_tokens);
+  const size_t replay_cursor =
+      rewind_by_replay(aligned_host_tokens, replay_tokens);
+  // Expose the replay-adjusted scheduling cursor separately until
+  // collect_load_pairs() transfers it to kv_state_.
+  sequence.set_pending_host_restore_tokens(replay_cursor);
 }
 
 void clear_host_blocks(KVCacheState& host_state) {
@@ -99,7 +106,6 @@ void clear_host_blocks(KVCacheState& host_state) {
         block = Block{};
       }
     }
-    host_state.set_shared_blocks_num(type, 0);
   }
 }
 
@@ -280,25 +286,34 @@ void enqueue_linear_offload_pair(
     const OffloadCheckpoint& checkpoint,
     size_t confirmed_tokens,
     size_t scheduled_tokens,
-    bool enable_schedule_overlap,
     HierarchyBlockManagerPool::OffloadBlockPairQueue& queue) {
   const KVCacheState& hbm_state = sequence.kv_state();
   const Slice<Block> linear_blocks = hbm_state.blocks(BlockType::LINEAR);
-  if (linear_blocks.empty() || confirmed_tokens != checkpoint.tokens) {
+  if (linear_blocks.empty()) {
     return;
   }
-  const bool use_front = checkpoint.is_decode
-                             ? enable_schedule_overlap
-                             : scheduled_tokens > checkpoint.tokens;
-  if (use_front && linear_blocks.size() != 2) {
+  if (!checkpoint.is_decode) {
+    if (confirmed_tokens != checkpoint.tokens) {
+      return;
+    }
+  } else if (confirmed_tokens < checkpoint.tokens ||
+             confirmed_tokens / checkpoint.size * checkpoint.size !=
+                 checkpoint.tokens) {
     return;
   }
-  const Block& src = use_front ? linear_blocks.front() : linear_blocks.back();
   const std::optional<size_t> row =
       checkpoint.is_decode
           ? last_decode_step_checkpoint_row(sequence, checkpoint.size)
           : std::optional<size_t>{0};
-  if (!src.is_valid() || !row.has_value()) {
+  if (!row.has_value()) {
+    return;
+  }
+  const bool use_front = scheduled_tokens > confirmed_tokens;
+  if (use_front && linear_blocks.size() != 2) {
+    return;
+  }
+  const Block& src = use_front ? linear_blocks.front() : linear_blocks.back();
+  if (!src.is_valid()) {
     return;
   }
   const size_t stride = linear_leaf.block_size();
@@ -313,30 +328,32 @@ void enqueue_linear_offload_pair(
   }
 }
 
-bool collect_linear_load_pair(Sequence& sequence,
+void collect_linear_load_pair(Sequence& sequence,
                               std::vector<LoadBlockPair>& load_pairs) {
   const KVCacheState& host_state = sequence.host_kv_state();
   const Slice<Block> host_blocks = host_state.blocks(BlockType::LINEAR);
   std::vector<Block>& hbm_blocks =
       *sequence.kv_state().mutable_blocks(BlockType::LINEAR);
-  if (host_blocks.empty() || !host_blocks.front().is_valid() ||
-      hbm_blocks.size() < 2 || !hbm_blocks.front().is_valid()) {
-    return false;
-  }
+  CHECK(!host_blocks.empty() && host_blocks.front().is_valid())
+      << "Host LINEAR checkpoint block missing on load: request_id="
+      << sequence.request_id();
+  CHECK(hbm_blocks.size() >= 2 && hbm_blocks.front().is_valid())
+      << "HBM LINEAR dual-slot allocation missing on load: request_id="
+      << sequence.request_id() << " hbm_linear_blocks=" << hbm_blocks.size();
   const size_t stride = host_blocks.front().size();
-  const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
-  if (stride == 0 || host_cached_tokens < stride ||
-      host_cached_tokens % stride != 0) {
-    return false;
-  }
+  const size_t host_cached_tokens = host_state.prefix_cached_tokens();
+  CHECK(stride > 0 && host_cached_tokens >= stride &&
+        host_cached_tokens % stride == 0)
+      << "Host LINEAR checkpoint misaligned on load: request_id="
+      << sequence.request_id() << " stride=" << stride
+      << " host_cached_tokens=" << host_cached_tokens;
   hbm_blocks.front().set_hash_value(
       host_blocks.front().get_immutable_hash_value());
   load_pairs.emplace_back(LoadBlockPair{
       {host_blocks.front()}, hbm_blocks.front(), BlockType::LINEAR});
-  return true;
 }
 
-bool collect_range_load_pairs(Sequence& sequence,
+void collect_range_load_pairs(Sequence& sequence,
                               const BlockManager& device_leaf,
                               const BlockManager& host_leaf,
                               size_t begin_tokens,
@@ -348,7 +365,7 @@ bool collect_range_load_pairs(Sequence& sequence,
   const size_t begin_host = begin_tokens / host_block_size;
   const size_t end_host = end_tokens / host_block_size;
   if (end_host <= begin_host) {
-    return true;
+    return;
   }
   const size_t begin_hbm = begin_host / ratio;
   const size_t end_hbm = (end_host + ratio - 1) / ratio;
@@ -367,9 +384,12 @@ bool collect_range_load_pairs(Sequence& sequence,
                        hbm_blocks[hbm_index].is_valid() &&
                        all_blocks_valid(host_blocks, stripe_begin, stripe_end);
     if (!valid) {
-      if (hbm_index >= required_begin) {
-        return false;
-      }
+      CHECK_LT(hbm_index, required_begin)
+          << "Invalid block encountered during H2D load: request_id="
+          << sequence.request_id() << " type=" << static_cast<int32_t>(type)
+          << " hbm_index=" << hbm_index << " hbm_blocks=" << hbm_blocks.size()
+          << " host_blocks=" << host_blocks.size() << " stripe=["
+          << stripe_begin << "," << stripe_end << ")";
       continue;
     }
     std::vector<Block> srcs(ratio);
@@ -384,7 +404,6 @@ bool collect_range_load_pairs(Sequence& sequence,
     load_pairs.emplace_back(
         LoadBlockPair{std::move(srcs), hbm_blocks[hbm_index], type});
   }
-  return true;
 }
 
 }  // namespace
@@ -527,7 +546,7 @@ void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
 void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const KVCacheState& hbm_state = sequence->kv_state();
   const size_t scheduled_tokens = hbm_state.kv_cache_tokens_num();
-  const size_t confirmed_tokens = sequence->num_hbm_cached_tokens();
+  const size_t confirmed_tokens = hbm_state.kv_written_tokens_num();
   const bool received_decode_prefix =
       sequence->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE;
   const size_t prompt_tokens = std::max(sequence->num_prompt_tokens(),
@@ -550,18 +569,17 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   BlockManager& host_kv_leaf = *kv->second.leaf;
   const size_t kv_block_size = device_kv_leaf.block_size();
   const size_t kv_ratio = leaf_block_ratio(device_kv_leaf, host_kv_leaf);
-  // Release of Host block handles leaves the prefix-cache cursor intact.
-  // Use the Host block size here because KV split can fold HBM blocks.
-  const size_t host_cached_tokens =
-      block_managers_[dp_rank]->swa_prefix_replay_tokens() > 0
-          ? std::max(host_state.kv_cache_tokens_num(),
-                     host_state.num_cached_blocks(BlockType::KV) *
-                         host_kv_leaf.block_size())
-          : host_state.kv_cache_tokens_num();
-  const size_t kv_begin = host_cached_tokens / kv_block_size;
+  // Offload is gated strictly by tokens already written to HBM media vs.
+  // tokens already handled on Host (initial Host hit or prior offload).
+  // Pure HBM prefix-cache hits without new written tokens do not offload.
+  const size_t host_handled_tokens = host_state.kv_cache_tokens_num();
+  if (confirmed_tokens <= hbm_state.prefix_cached_tokens() ||
+      confirmed_tokens <= host_handled_tokens) {
+    return;
+  }
+  const size_t kv_begin = host_handled_tokens / kv_block_size;
   const size_t kv_limit = confirmed_tokens / kv_block_size;
-  if (confirmed_tokens <= hbm_state.shared_tokens_num() ||
-      kv_limit <= kv_begin) {
+  if (kv_limit <= kv_begin) {
     return;
   }
 
@@ -570,9 +588,6 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const size_t kv_end = std::min(kv_limit, max_hbm_blocks);
   if (kv_end <= kv_begin) {
     return;
-  }
-  if (host_cached_tokens > host_state.kv_cache_tokens_num()) {
-    host_state.set_kv_cache_tokens_num(host_cached_tokens);
   }
   OffloadBlockPairQueue& queue = pending_offload_pairs_[dp_rank];
   if (!enqueue_range_offload_pairs(
@@ -584,13 +599,13 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
 
   const OffloadCheckpoint checkpoint =
       resolve_offload_checkpoint(*sequence,
-                                 host_cached_tokens,
+                                 host_handled_tokens,
                                  offloaded_tokens,
                                  confirmed_tokens,
                                  prompt_tokens,
                                  received_decode_prefix,
                                  kv_block_size);
-  if (checkpoint.tokens <= host_cached_tokens ||
+  if (checkpoint.tokens <= host_handled_tokens ||
       checkpoint.tokens > offloaded_tokens ||
       checkpoint.tokens % kv_block_size != 0) {
     return;
@@ -613,7 +628,6 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
                                 checkpoint,
                                 confirmed_tokens,
                                 scheduled_tokens,
-                                options_.enable_schedule_overlap(),
                                 queue);
   }
 }
@@ -633,6 +647,7 @@ bool HierarchyBlockManagerPool::try_allocate(Sequence* sequence) {
     host_state.mutable_blocks(type)->resize(blocks.size());
   }
   host_state.set_kv_cache_tokens_num(hbm_state.kv_cache_tokens_num());
+  sequence->clear_pending_host_restore_tokens();
   return true;
 }
 
@@ -686,61 +701,59 @@ void HierarchyBlockManagerPool::collect_load_pairs(Sequence* sequence) {
   CompositeBlockManager& device_manager = *block_managers_[dp_rank];
   KVCacheState& host_state = sequence->host_kv_state();
   KVCacheState& hbm_state = sequence->kv_state();
-  const size_t hbm_cursor = hbm_state.kv_cache_tokens_num();
-  const size_t host_cursor = host_state.kv_cache_tokens_num();
-  const size_t replay_tokens =
-      block_managers_[dp_rank]->swa_prefix_replay_tokens();
-  if (replay_tokens > 0 && host_cursor <= hbm_cursor) {
-    clear_host_blocks(host_state);
-    return;
-  }
-  const size_t hbm_kv_block_size =
-      device_manager.leaf_entries().at(BlockType::KV).leaf->block_size();
-  const size_t host_cached_tokens =
-      replay_tokens > 0 ? (host_kv_tokens_num(host_state) / hbm_kv_block_size) *
-                              hbm_kv_block_size
-                        : host_cursor;
-  const size_t hbm_cached_tokens =
-      replay_tokens > 0 ? std::max(hbm_cursor, hbm_state.shared_tokens_num())
-                        : hbm_cursor;
-  if (host_cached_tokens <= hbm_cached_tokens) {
-    // HBM already covers the Host hit; release any matched Host block handles
-    // immediately instead of retaining them until offload.
+  // After load evaluation, scheduling follows kv_state_.kv_cache_tokens_num().
+  sequence->set_pending_host_restore_tokens(0);
+
+  const size_t hbm_written = hbm_state.kv_written_tokens_num();
+  const size_t host_tokens = host_state.kv_cache_tokens_num();
+  // Enter load only when Host matched more prefix-cache tokens than HBM AND
+  // Host holds more media tokens than HBM already has written.
+  if (!has_pending_host_load(host_state, hbm_state)) {
     clear_host_blocks(host_state);
     return;
   }
 
+  // A sequence loads from Host at most once, right after allocate_shared and
+  // before any forward completes.
+  CHECK_EQ(hbm_written, hbm_state.prefix_cached_tokens())
+      << "Unexpected Host H2D load after HBM forward already wrote tokens: "
+      << "request_id=" << sequence->request_id()
+      << " hbm_written=" << hbm_written
+      << " hbm_prefix=" << hbm_state.prefix_cached_tokens();
+  const size_t replay_tokens =
+      block_managers_[dp_rank]->swa_prefix_replay_tokens();
+  const size_t host_load_end = host_tokens;
+
   std::vector<LoadBlockPair>& load_pairs = pending_load_pairs_[dp_rank];
   const size_t saved_size = load_pairs.size();
   for (const auto& [type, entry] : host_manager->leaf_entries()) {
-    const bool ok = type == BlockType::LINEAR
-                        ? collect_linear_load_pair(*sequence, load_pairs)
-                        : collect_range_load_pairs(
-                              *sequence,
-                              *device_manager.leaf_entries().at(type).leaf,
-                              *entry.leaf,
-                              hbm_cached_tokens,
-                              host_cached_tokens,
-                              load_pairs);
-    if (!ok) {
-      load_pairs.resize(saved_size);
-      return;
+    if (type == BlockType::LINEAR) {
+      collect_linear_load_pair(*sequence, load_pairs);
+    } else {
+      collect_range_load_pairs(*sequence,
+                               *device_manager.leaf_entries().at(type).leaf,
+                               *entry.leaf,
+                               hbm_written,
+                               host_load_end,
+                               load_pairs);
     }
   }
-  if (load_pairs.size() == saved_size) {
-    clear_host_blocks(host_state);
-    return;
-  }
+  CHECK_GT(load_pairs.size(), saved_size)
+      << "Expected non-empty H2D load pairs: request_id="
+      << sequence->request_id() << " hbm_written=" << hbm_written
+      << " host_load_end=" << host_load_end;
   if (host_manager->leaf_entries().contains(BlockType::LINEAR)) {
     device_manager.leaf_entries()
         .at(BlockType::LINEAR)
         .leaf->cache({hbm_state.blocks(BlockType::LINEAR).front()});
   }
   clear_host_blocks(host_state);
-  const size_t restored_hbm_cursor = host_cached_tokens > replay_tokens
-                                         ? host_cached_tokens - replay_tokens
-                                         : 0;
-  hbm_state.set_kv_cache_tokens_num(restored_hbm_cursor);
+  hbm_state.set_kv_written_tokens_num(host_load_end);
+  const size_t restored_hbm_cursor =
+      rewind_by_replay(host_load_end, replay_tokens);
+  hbm_state.set_kv_cache_tokens_num(
+      std::max(hbm_state.kv_cache_tokens_num(), restored_hbm_cursor));
+  device_manager.cache_full_blocks_for_sequence(sequence);
 }
 
 CompositeBlockManager* HierarchyBlockManagerPool::host_manager_for_dp(
@@ -786,7 +799,7 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
     composite->allocate_shared_for_sequence(sequence);
     VLOG(1) << "[HBMCache][PrefixHit] request_id=" << sequence->request_id()
             << " dp_rank=" << dp_rank
-            << " hbm_hit_tokens=" << hbm_state.shared_tokens_num();
+            << " hbm_hit_tokens=" << hbm_state.prefix_cached_tokens();
   }
 
   KVCacheState& host_state = sequence->host_kv_state();
@@ -826,7 +839,8 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
   const bool has_swa_prefix_replay =
       !block_managers_.empty() &&
       block_managers_[rank]->swa_prefix_replay_tokens() > 0;
-  if (hbm_state.kv_cache_tokens_num() > hbm_state.shared_tokens_num() ||
+  if (hbm_state.kv_written_tokens_num() > hbm_state.prefix_cached_tokens() ||
+      hbm_state.kv_cache_tokens_num() > hbm_state.prefix_cached_tokens() ||
       (has_swa_prefix_replay && hbm_state.num_blocks(BlockType::SWA) > 0)) {
     return false;
   }

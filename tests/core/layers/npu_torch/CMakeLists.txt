@@ -60,6 +60,7 @@ cc_test(
 cc_test(
   NAME
     npu_deepseek_v4_indexer_test
+  CPU_ONLY
   SRCS
     deepseek_v4_indexer_tests.cpp
   DEPS

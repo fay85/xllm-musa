@@ -334,7 +334,7 @@ TEST(SequenceGeneratedTokensTest, IgnoresOverlapFakeTokens) {
   EXPECT_EQ(sequence.generated_tokens_since_latency(), 0u);
   // Placeholders can move the scheduling cursor without certifying HBM writes.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 4u);
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 0u);
 }
 
 TEST(SequenceGeneratedTokensTest, CountsOverlapCommittedTokens) {

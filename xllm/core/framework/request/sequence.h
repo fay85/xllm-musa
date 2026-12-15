@@ -367,7 +367,7 @@ class Sequence final {
   Slice<int32_t> tokens() const { return {tokens_, num_tokens_}; }
   // Return the prefix whose KV is known to be present in HBM.
   Slice<int32_t> cached_tokens() const {
-    return {tokens_, num_hbm_cached_tokens()};
+    return {tokens_, kv_state_.kv_written_tokens_num()};
   }
 
   // get token ids in host kv cache
@@ -382,14 +382,21 @@ class Sequence final {
   // Logical input position for the next forward. Includes reused Host prefix
   // and work committed by the scheduler, not just completed device writes.
   size_t kv_cache_tokens_num() const {
-    return std::max(kv_state_.kv_cache_tokens_num(),
-                    host_kv_state_.kv_cache_tokens_num());
+    if (host_kv_state_.kv_cache_tokens_num() <=
+        kv_state_.kv_written_tokens_num()) {
+      return kv_state_.kv_cache_tokens_num();
+    }
+    const size_t host_cursor = pending_host_restore_tokens_.value_or(
+        host_kv_state_.kv_cache_tokens_num());
+    return std::max(kv_state_.kv_cache_tokens_num(), host_cursor);
   }
 
-  // Prefix whose KV writes have completed on HBM. This is deliberately
-  // separate from the scheduler cursor above.
-  size_t num_hbm_cached_tokens() const { return num_hbm_cached_tokens_; }
-  void set_num_hbm_cached_tokens(size_t num_tokens);
+  void set_pending_host_restore_tokens(size_t tokens) {
+    pending_host_restore_tokens_ = tokens;
+  }
+  void clear_pending_host_restore_tokens() {
+    pending_host_restore_tokens_.reset();
+  }
 
   size_t accepted_length() const { return accepted_length_; }
   void set_accepted_length(size_t length) { accepted_length_ = length; }
@@ -466,8 +473,6 @@ class Sequence final {
   bool is_graph_warmup() const { return sequence_params_.is_graph_warmup; }
   // get input embedding
   torch::Tensor get_input_embedding() const { return input_embedding_; }
-
-  void add_shared_host_blocks(BlockType type, std::vector<Block>&& blocks);
 
   std::vector<Block> get_inflight_blocks() const;
 
@@ -743,10 +748,13 @@ class Sequence final {
   size_t index_ = 0;
   uint64_t instance_id_ = 0;
 
-  size_t num_hbm_cached_tokens_ = 0;
   KVCacheState kv_state_;
 
   KVCacheState host_kv_state_;
+
+  // Replay-adjusted scheduling cursor for a pending Host H2D restore before
+  // collect_load_pairs() runs. Keeps host_kv_state_.kv_cache_tokens_num_ pure.
+  std::optional<size_t> pending_host_restore_tokens_;
 
   // Maximum accepted draft offset in the most recent sample. A regular decode
   // target occupies offset zero, so it records zero here.

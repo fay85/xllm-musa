@@ -29,17 +29,21 @@ namespace xllm {
 
 class KVCacheState {
  public:
-  // get the number of tokens in the kvcache
+  // Scheduling/handled token cursor:
+  //   - HBM (kv_state_): token position already scheduled on HBM.
+  //   - Host (host_kv_state_): token position already handled on Host (initial
+  //     Host prefix-cache hit in media, then offloaded token position).
   size_t kv_cache_tokens_num() const;
   void set_kv_cache_tokens_num(size_t num);
   void incr_kv_cache_tokens_num(size_t num);
-  // Advance kv_cache_tokens_num_ to `new_target` if it grows the counter. No-op
-  // when `new_target <= kv_cache_tokens_num_`. CHECK-fails when `new_target`
-  // exceeds current_max_tokens_capacity() -- callers must clamp before calling.
-  // CHECK-fails when the counter is already past capacity (drift detection).
-  // Used by the host-cache H2D restore path in HierarchyBlockManagerPool where
-  // the "up to" semantics naturally arise from mismatched host/device counters.
-  void incr_kv_cache_tokens_num_up_to(size_t new_target);
+  // HBM-only: number of tokens already written (or dispatched via H2D load)
+  // into HBM storage media (prefix-cache hits, H2D load dispatch, PD decode
+  // receive, and completed forward steps).
+  // Used as the sole HBM-side criterion for offload and H2D load gating.
+  size_t kv_written_tokens_num() const;
+  // Monotonically advance kv_written_tokens_num_ (CHECKs num >= current value;
+  // only reset() lowers it back to 0).
+  void set_kv_written_tokens_num(size_t num);
 
   const std::map<BlockType, std::vector<Block>>& blocks() const {
     return composite_blocks_;
@@ -74,25 +78,11 @@ class KVCacheState {
 
   // Append owned blocks and leave new_blocks empty for reuse by the caller.
   void add_blocks(BlockType type, std::vector<Block>&& new_blocks);
-  void add_shared_blocks(BlockType type,
-                         std::vector<Block>&& blocks,
-                         size_t current_total_num_tokens);
-  // Composite mount for DSV4 admission: install the (possibly gap-containing)
-  // shared block vector for `type` at logical positions [0, blocks.size()).
-  // The vector came directly from this state's/type's prefix-cache probe, so
-  // its logical length is also the actual per-type cache hit cursor. Does NOT
-  // touch kv_cache_tokens_num_; the composite advances that once after all
-  // leaves have mounted, so all leaves observe a consistent usable-token
-  // count while retaining their independent cache hit cursors.
-  void mount_composite_shared(BlockType type,
-                              std::vector<Block>&& shared_blocks);
-  // Replace the full block vector and its shared/cache publication metadata.
+  // Install or replace the full block vector for `type` and record its
+  // prefix-cache publication cursor (ignored for LINEAR).
   void replace_composite_blocks(BlockType type,
                                 std::vector<Block>&& blocks,
-                                size_t num_shared_blocks,
                                 size_t cache_publish_cursor);
-  void incr_shared_blocks_num(BlockType type, size_t num);
-  void set_shared_blocks_num(BlockType type, size_t num);
   // Drop all blocks held under `type` (releases their Block refs and removes
   // the map entry).
   void erase_blocks(BlockType type);
@@ -102,11 +92,13 @@ class KVCacheState {
   // again after combining probes from another cache tier.
   std::vector<Block> take_blocks(BlockType type);
 
-  // Number of shared (prefix-cache-hit) blocks held under `type`.
-  size_t shared_blocks_num(BlockType type) const;
-  // Number of shared tokens for this sequence. Sequence-level: the value is the
-  // same across block types, so it takes no BlockType.
-  size_t shared_tokens_num() const;
+  // Number of tokens matched from prefix cache on this tier (HBM or Host).
+  size_t prefix_cached_tokens() const { return prefix_cached_tokens_; }
+  void set_prefix_cached_tokens(size_t tokens) {
+    prefix_cached_tokens_ = tokens;
+  }
+  // Prefix-cached KV block count derived from prefix_cached_tokens_.
+  size_t prefix_cached_blocks(BlockType type) const;
 
   // Prefix-cache cursor in units of this BlockType's blocks. It starts at the
   // actual logical reach returned by this state/type's probe (not the common
@@ -167,8 +159,15 @@ class KVCacheState {
  private:
   void remember_block_size(BlockType type, const std::vector<Block>& blocks);
 
-  // number of tokens in kv cache
+  // HBM: scheduled token position; Host: handled token position (initial hit
+  // in media, then offloaded token position).
   size_t kv_cache_tokens_num_ = 0;
+
+  // HBM: number of tokens already written (or H2D-dispatched) into HBM media.
+  size_t kv_written_tokens_num_ = 0;
+
+  // Number of tokens matched from prefix cache on this tier (HBM or Host).
+  size_t prefix_cached_tokens_ = 0;
 
   bool prefix_cache_matched_ = false;
 
@@ -201,9 +200,6 @@ class KVCacheState {
   // Cache groups can have different block sizes, so each group advances its
   // transfer cursor independently.
   std::map<BlockType, size_t> next_group_transfer_block_idxes_;
-
-  // shared blocks number per block type.
-  std::map<BlockType, uint32_t> num_owned_shared_blocks_;
 
   // Pre-grow cache insert cursor per block type. See num_cached_blocks() above.
   std::map<BlockType, size_t> num_cached_blocks_;

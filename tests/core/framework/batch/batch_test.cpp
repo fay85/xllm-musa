@@ -178,7 +178,7 @@ void mount_linear_source_for_test(Sequence& sequence,
   blocks.reserve(1);
   blocks.emplace_back(std::move(source));
   sequence.kv_state().replace_composite_blocks(
-      BlockType::LINEAR, std::move(blocks), 0, 0);
+      BlockType::LINEAR, std::move(blocks), 0);
   std::vector<Block> output_blocks;
   output_blocks.reserve(1);
   output_blocks.emplace_back(std::move(output));
@@ -564,6 +564,7 @@ TEST(BatchInputBuilderTest, DSV4LaterChunkSkipsExpiredSWABlocks) {
   ASSERT_TRUE(prior.has_value());
   sequence.kv_state().add_blocks(BlockType::SWA, std::move(*prior));
   sequence.kv_state().set_kv_cache_tokens_num(48);
+  sequence.kv_state().set_kv_written_tokens_num(48);
   auto tail = swa_manager.allocate_for_sequence(&sequence, 64);
   ASSERT_TRUE(tail.has_value());
   sequence.kv_state().add_blocks(BlockType::SWA, std::move(*tail));
@@ -881,7 +882,7 @@ TEST_P(HostRestoreInputTest,
   Sequence source = make_basic_sequence(tokens);
   ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/4));
   source.kv_state().set_kv_cache_tokens_num(4);
-  source.set_num_hbm_cached_tokens(4);
+  source.kv_state().set_kv_written_tokens_num(4);
   pool.deallocate(&source);
   coordinator.flush_offload();
   pool.BlockManagerPool::reset_prefix_cache();
@@ -3513,13 +3514,13 @@ TEST(BatchTest, SchedulingAndSamplingDoNotMarkHbmWritesComplete) {
   batch.add(&sequence, 3);
   batch.prepare_forward_input(1, 0, ModelArgs());
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 0u);
 
   RawForwardOutput output;
   output.outputs.emplace_back(make_raw_sample_output(8, std::nullopt));
   batch.process_sample_output(output, /*replace_fake_token=*/false);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 0u);
 }
 
 TEST(BatchTest, DecodeHbmProgressUsesAcceptedPrefix) {
@@ -3528,8 +3529,11 @@ TEST(BatchTest, DecodeHbmProgressUsesAcceptedPrefix) {
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({1, 2, 3});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
-  sequence.kv_state().set_kv_cache_tokens_num(5);
-  sequence.set_num_hbm_cached_tokens(3);
+  sequence.kv_state().set_kv_cache_tokens_num(3);
+  sequence.kv_state().set_kv_written_tokens_num(3);
+  sequence.append_token(Token(4));
+  sequence.append_token(Token(5));
+  sequence.append_token(Token(6));
   sequence.set_accepted_length(1);
 
   Batch batch;
@@ -3545,7 +3549,115 @@ TEST(BatchTest, DecodeHbmProgressUsesAcceptedPrefix) {
   batch.record_scheduled_token_ranges(input);
   batch.update_hbm_token_progress();
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 5u);
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 5u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 5u);
+}
+
+TEST(BatchTest, OverlapMtpOffloadsOnlyCompletedDecodeBlocks) {
+  ScopedScheduleOverlap overlap(true);
+  RequestSamplingParam sampling;
+  StoppingChecker stopping;
+  stopping.set_max_generated_tokens(16);
+  BlockManagerPool::Options options;
+  options.num_blocks(8)
+      .host_num_blocks(16)
+      .kv_block_size(4)
+      .num_speculative_tokens(1)
+      .enable_schedule_overlap(true)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true);
+  HierarchyBlockManagerPool pool(options);
+  Sequence sequence =
+      make_overlap_sequence({1, 2, 3, 4, 5}, 24, &sampling, &stopping);
+  ASSERT_TRUE(pool.allocate(&sequence, 12));
+  sequence.kv_state().set_kv_cache_tokens_num(5);
+  sequence.kv_state().set_kv_written_tokens_num(5);
+  sequence.append_token(Token(-1));
+  sequence.update_last_step_token(Token(6), 0);
+  ASSERT_TRUE(pool.allocate(&sequence, 12));
+  ASSERT_EQ(pool.take_pending_offload_pairs(0).size(), 1u);
+
+  auto submit = [&](Batch& batch) {
+    batch.add(&sequence, 1);
+    ForwardInput input;
+    auto& rows = input.input_params.execution_batch;
+    rows.num_reqs = 1;
+    rows.is_prefilling = {0};
+    rows.num_computed_tokens = {
+        static_cast<int32_t>(sequence.kv_state().kv_cache_tokens_num())};
+    rows.num_scheduled_tokens = {1};
+    batch.record_scheduled_token_ranges(input);
+    sequence.append_token(Token(-1));
+  };
+  Batch first;
+  Batch second;
+  Batch third;
+  submit(first);
+  submit(second);
+  sequence.update_last_step_token(Token(7), 0);
+  sequence.update_last_step_token(Token(8), 1);
+  first.update_hbm_token_progress();
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 7u);
+  ASSERT_TRUE(pool.allocate(&sequence, 12));
+  EXPECT_FALSE(pool.has_pending_offload_pairs());
+
+  submit(third);
+  sequence.update_last_step_token(Token(9), 0);
+  second.update_hbm_token_progress();
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 8u);
+  ASSERT_TRUE(pool.allocate(&sequence, 12));
+  const auto pairs = pool.take_pending_offload_pairs(0);
+  sequence.update_last_step_token(Token(10), 0);
+  third.update_hbm_token_progress();
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 9u);
+  ASSERT_EQ(pairs.size(), 1u);
+  EXPECT_EQ(pairs.front().src.id(),
+            sequence.kv_state().blocks(BlockType::KV)[1].id());
+  pool.deallocate(&sequence);
+}
+
+TEST(BatchTest, OverlapFinishedDecodeDoesNotAdvanceSkippedSecondBatch) {
+  ScopedScheduleOverlap overlap(true);
+  RequestSamplingParam sampling;
+  StoppingChecker stopping;
+  stopping.set_max_generated_tokens(16);
+  BlockManager::Options options;
+  options.num_blocks(4).kv_block_size(16).enable_schedule_overlap(true);
+  BlockManagerImpl manager(options);
+  Sequence sequence =
+      make_overlap_sequence({1, 2, 3, 4, 5}, 24, &sampling, &stopping);
+  sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  sequence.kv_state().set_kv_cache_tokens_num(5);
+  sequence.kv_state().set_kv_written_tokens_num(5);
+  sequence.append_token(Token(-1));
+  sequence.update_last_step_token(Token(6), 0);
+
+  auto submit = [&](Batch& batch) {
+    batch.add(&sequence, 1);
+    ForwardInput input;
+    auto& rows = input.input_params.execution_batch;
+    rows.num_reqs = 1;
+    rows.is_prefilling = {0};
+    rows.num_computed_tokens = {
+        static_cast<int32_t>(sequence.kv_state().kv_cache_tokens_num())};
+    rows.num_scheduled_tokens = {1};
+    batch.record_scheduled_token_ranges(input);
+    sequence.append_token(Token(-1));
+  };
+  Batch first;
+  Batch second;
+  submit(first);
+  submit(second);
+
+  // First finishes with accepted_length == 0 (written 5 -> 6, valid == 7).
+  sequence.update_last_step_token(Token(7), 0);
+  first.update_hbm_token_progress();
+  ASSERT_EQ(sequence.kv_state().kv_written_tokens_num(), 6u);
+  ASSERT_EQ(sequence.num_valid_tokens(), 7u);
+
+  // In-flight second (range.begin == 6 == written) is skipped after EOS so no
+  // new token is committed; written_tokens must stay at 6 (< num_valid_tokens).
+  second.update_hbm_token_progress();
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 6u);
 }
 
 TEST(BatchTest, UpdateHbmTokenProgressSkipsResetSequence) {
@@ -3572,7 +3684,7 @@ TEST(BatchTest, UpdateHbmTokenProgressSkipsResetSequence) {
   sequence.reset();
   batch.update_hbm_token_progress();
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 0u);
 }
 
 TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {

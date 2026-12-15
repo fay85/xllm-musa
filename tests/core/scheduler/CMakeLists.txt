@@ -49,6 +49,20 @@ cc_test(
     disagg_pd_scheduler_test.cpp
     continuous_scheduler_test.cpp
     scheduler_policy_test.cpp
+  DEPS
+    :config
+    :embedding_receive_state
+    :scheduler
+    :xllm_server
+    :block
+    GTest::gtest_main
+    $<$<BOOL:${USE_NPU}>:nnopbase>
+)
+cc_test(
+  NAME
+    linear_prefix_admission_policy_test
+  CPU_ONLY
+  SRCS
     linear_prefix_admission_policy_test.cpp
   DEPS
     :config
@@ -109,7 +123,7 @@ set_tests_properties(
   DiTResponseMetricsTest.OutputBuildEndsBeforeCallback
   PROPERTIES TIMEOUT 60)
 
-foreach(test_target scheduler_test pd_decode_restore_test pd_inflight_lifetime_test dit_scheduler_test)
+foreach(test_target scheduler_test linear_prefix_admission_policy_test pd_decode_restore_test pd_inflight_lifetime_test dit_scheduler_test)
   target_link_libraries(${test_target}
                         PUBLIC
                         Python::Python

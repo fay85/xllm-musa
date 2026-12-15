@@ -580,16 +580,23 @@ void Batch::update_hbm_token_progress() {
     if (sequence.cancelled() || sequence.error_status().has_value()) {
       continue;
     }
-    const size_t cached_tokens = sequence.num_hbm_cached_tokens();
+    const size_t written_tokens = sequence.kv_state().kv_written_tokens_num();
     // Decode may verify extra MTP tokens beyond the submitted query row. The
     // accepted length, not the speculative width, defines the valid HBM prefix.
     const size_t completed_end =
         range.prefilling ? range.end
-                         : range.begin + 1 + sequence.accepted_length();
-    if (completed_end > cached_tokens &&
+                         : written_tokens + 1 + sequence.accepted_length();
+    // Every committed decode step appends a newly sampled token whose KV has
+    // not been written yet, so written progress stays strictly below
+    // num_valid_tokens(). This prevents finished or skipped overlap batches
+    // from advancing written_tokens past the last actually computed token.
+    if (!range.prefilling && completed_end >= sequence.num_valid_tokens()) {
+      continue;
+    }
+    if (completed_end > written_tokens &&
         completed_end <= sequence.kv_state().kv_cache_tokens_num() &&
-        (range.begin <= cached_tokens || range.restores_prefix)) {
-      sequence.set_num_hbm_cached_tokens(completed_end);
+        (range.begin <= written_tokens || range.restores_prefix)) {
+      sequence.kv_state().set_kv_written_tokens_num(completed_end);
     }
   }
   scheduled_token_ranges_.clear();

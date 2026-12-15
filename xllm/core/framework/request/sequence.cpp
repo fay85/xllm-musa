@@ -175,9 +175,9 @@ Sequence::Sequence(const Sequence& other) : Sequence(other, other.index_) {}
 Sequence::Sequence(const Sequence& other, size_t index)
     : index_(index),
       instance_id_(next_host_kv_sequence_id()),
-      num_hbm_cached_tokens_(other.num_hbm_cached_tokens_),
       kv_state_(other.kv_state_),
       host_kv_state_(other.host_kv_state_),
+      pending_host_restore_tokens_(other.pending_host_restore_tokens_),
       accepted_length_(other.accepted_length_),
       latest_generate_time_(other.latest_generate_time_),
       time_to_first_token_latency_seconds_(
@@ -407,12 +407,6 @@ void Sequence::prepare_mrope_text_suffix() {
                     mrope_position_delta_ + static_cast<int64_t>(num_tokens_),
                     torch::kInt32)
           .expand({3, -1}));
-}
-
-void Sequence::set_num_hbm_cached_tokens(size_t num_tokens) {
-  CHECK_LE(num_tokens, kv_state_.kv_cache_tokens_num());
-  CHECK_GE(num_tokens, num_hbm_cached_tokens_);
-  num_hbm_cached_tokens_ = num_tokens;
 }
 
 void Sequence::append_token(const Token& token) {
@@ -968,8 +962,8 @@ std::vector<Block> Sequence::get_inflight_blocks() const {
 }
 
 size_t Sequence::num_prefix_cache_tokens() const {
-  const size_t cached_tokens = std::max(kv_state_.shared_tokens_num(),
-                                        host_kv_state_.shared_tokens_num());
+  const size_t cached_tokens = std::max(kv_state_.prefix_cached_tokens(),
+                                        host_kv_state_.prefix_cached_tokens());
   // This is the scheduler's logical cursor, including the matched Host restore
   // before H2D completes, not merely the device's execution progress.
   // A preempted restore can also match generation, which is not prompt usage.
@@ -1059,16 +1053,11 @@ uint32_t Sequence::num_rescheduled(PreemptionReason reason) const {
 
 void Sequence::reset() {
   is_engram_history_restored_ = false;
-  num_hbm_cached_tokens_ = 0;
   kv_state_.reset();
   host_kv_state_.reset();
+  pending_host_restore_tokens_.reset();
   accepted_length_ = 0;
   volatile_num_prompt_tokens_ = num_tokens_;
-}
-
-void Sequence::add_shared_host_blocks(BlockType type,
-                                      std::vector<Block>&& blocks) {
-  host_kv_state_.add_shared_blocks(type, std::move(blocks), num_tokens_);
 }
 
 Slice<int32_t> Sequence::hash_tokens() const {

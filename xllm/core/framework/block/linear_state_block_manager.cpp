@@ -38,18 +38,19 @@ std::optional<size_t> last_decode_step_checkpoint_row(
     const Sequence& sequence,
     size_t checkpoint_stride) {
   CHECK_GT(checkpoint_stride, 0u);
-  // HBM cache only. Host cache is a separate tier and does not decide the
-  // decode checkpoint row.
-  const size_t cached_tokens = sequence.kv_state().kv_cache_tokens_num();
+  // HBM cache only. Use confirmed written tokens so overlap scheduling does
+  // not shift the completed decode step ahead by an unconfirmed token.
+  const size_t confirmed_tokens = sequence.kv_state().kv_written_tokens_num();
   const size_t accepted_length = sequence.accepted_length();
-  if (cached_tokens <= accepted_length + 1) {
+  if (confirmed_tokens <= accepted_length + 1) {
     return std::nullopt;
   }
-  const size_t begin = cached_tokens - accepted_length - 1;
-  if (begin / checkpoint_stride == cached_tokens / checkpoint_stride) {
+  const size_t begin = confirmed_tokens - accepted_length - 1;
+  if (begin / checkpoint_stride == confirmed_tokens / checkpoint_stride) {
     return std::nullopt;
   }
-  const size_t boundary = cached_tokens / checkpoint_stride * checkpoint_stride;
+  const size_t boundary =
+      confirmed_tokens / checkpoint_stride * checkpoint_stride;
   return boundary - begin - 1;
 }
 
@@ -84,7 +85,8 @@ bool LinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
 
   KVCacheState& host_state = seq->host_kv_state();
   const size_t target_blocks = num_tokens / block_size();
-  const size_t matched_blocks = host_state.kv_cache_tokens_num() / block_size();
+  const size_t matched_blocks =
+      host_state.prefix_cached_tokens() / block_size();
   if (target_blocks <= matched_blocks) {
     return false;
   }
@@ -114,10 +116,8 @@ bool LinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
   blocks.resize(target_blocks);
   blocks[target_blocks - 1] = std::move(tail);
 
-  host_state.replace_composite_blocks(BlockType::LINEAR,
-                                      std::move(blocks),
-                                      /*num_shared_blocks=*/0,
-                                      /*cache_publish_cursor=*/0);
+  host_state.replace_composite_blocks(
+      BlockType::LINEAR, std::move(blocks), /*cache_publish_cursor=*/0);
   return true;
 }
 
@@ -191,10 +191,8 @@ void LinearStateBlockManager::trim_prefetch_blocks(Sequence* seq,
 
   std::vector<Block> retained(1);
   retained[0] = std::move(source);
-  host_state.replace_composite_blocks(BlockType::LINEAR,
-                                      std::move(retained),
-                                      /*num_shared_blocks=*/0,
-                                      /*cache_publish_cursor=*/0);
+  host_state.replace_composite_blocks(
+      BlockType::LINEAR, std::move(retained), /*cache_publish_cursor=*/0);
 }
 
 std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
@@ -267,6 +265,14 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
   const bool can_write_in_place = blocks->back().ref_count() == 1;
   const size_t checkpoint_stride = block_size();
   const size_t cached_tokens = seq->kv_state().kv_cache_tokens_num();
+  const size_t written_tokens = seq->kv_state().kv_written_tokens_num();
+  // An unconfirmed step landing on a checkpoint boundary (for example, an
+  // aligned prompt tail under schedule overlap) has not yet been confirmed or
+  // offloaded; preserve its slot as the read source rather than overwriting it
+  // in place on the next decode step.
+  const bool unconfirmed_boundary_write =
+      cached_tokens > 0 && cached_tokens % checkpoint_stride == 0 &&
+      written_tokens < cached_tokens;
 
   if (blocks->size() == 2) {
     const Block& previous_read = blocks->front();
@@ -283,7 +289,7 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
 
   const size_t decode_width =
       static_cast<size_t>(options_.num_speculative_tokens()) + 1;
-  if (can_write_in_place &&
+  if (can_write_in_place && !unconfirmed_boundary_write &&
       decode_width < checkpoint_stride - cached_tokens % checkpoint_stride) {
     return std::vector<Block>{};
   }

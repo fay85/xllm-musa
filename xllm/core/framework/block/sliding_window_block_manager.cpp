@@ -75,9 +75,9 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
   // invalid SWA slots behind.
   size_t align_len = held;
   const bool swa_replay_pending =
-      kv_state.shared_tokens_num() > state_cached_tokens ||
+      kv_state.prefix_cached_tokens() > state_cached_tokens ||
       (options_.enable_swa_prefix_replay() &&
-       seq->host_kv_state().shared_tokens_num() > seq_cached_tokens);
+       seq->host_kv_state().prefix_cached_tokens() > seq_cached_tokens);
   if (swa_replay_pending && held == 0) {
     // Shared main KV (from HBM and/or Host restore) extends past the execution
     // cursor; allocate private SWA blocks from the sequence cursor onward while
@@ -128,7 +128,7 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
   const size_t block_size = this->block_size();
   const size_t target_blocks = num_tokens / block_size;
   KVCacheState& host_state = seq->host_kv_state();
-  const size_t cached_blocks = host_state.num_cached_blocks(BlockType::SWA);
+  const size_t cached_blocks = host_state.prefix_cached_tokens() / block_size;
   if (target_blocks <= cached_blocks) {
     return false;
   }
@@ -167,7 +167,7 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
     blocks[index] = std::move(allocated[i]);
   }
   host_state.replace_composite_blocks(
-      BlockType::SWA, std::move(blocks), cached_blocks, cached_blocks);
+      BlockType::SWA, std::move(blocks), cached_blocks);
   return true;
 }
 
@@ -212,7 +212,7 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence* seq,
   // checkpoint block through the block-identity overload.
   BlockManagerImpl::cache(published);
   host_state.replace_composite_blocks(
-      BlockType::SWA, std::move(retained), keep, keep);
+      BlockType::SWA, std::move(retained), keep);
 }
 
 void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
@@ -222,9 +222,7 @@ void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
   }
   // Under schedule overlap, keep the previous step's tail blocks intact until
   // its HBM writes are confirmed and available for offload.
-  const size_t window_cursor = options_.enable_schedule_overlap()
-                                   ? seq->num_hbm_cached_tokens()
-                                   : seq->kv_cache_tokens_num();
+  const size_t window_cursor = seq->kv_state().kv_written_tokens_num();
   const size_t release_blocks =
       num_out_of_window_blocks(kv_state, window_cursor);
   if (release_blocks == 0) {

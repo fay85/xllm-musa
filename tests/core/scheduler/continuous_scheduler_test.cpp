@@ -1644,7 +1644,7 @@ TEST(EnginePrefixCacheTest, DecodeLinearKeepsKvPrefixesAndReceiving) {
   EXPECT_TRUE(second_sequence->has_any_blocks());
   EXPECT_GT(second_sequence->kv_cache_tokens_num(), 0u);
   ASSERT_TRUE(pool->try_allocate(second_sequence));
-  EXPECT_GT(second_sequence->kv_state().shared_tokens_num(), 0u);
+  EXPECT_GT(second_sequence->kv_state().prefix_cached_tokens(), 0u);
   EXPECT_EQ(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
             first_sequence->kv_state().blocks(BlockType::KV).front().id());
   EXPECT_NE(second_sequence->last_block_id(BlockType::LINEAR), received_state);
@@ -1659,7 +1659,7 @@ TEST(EnginePrefixCacheTest, DecodeLinearKeepsKvPrefixesAndReceiving) {
   EXPECT_TRUE(first_sequence->has_any_blocks());
   EXPECT_GT(first_sequence->kv_cache_tokens_num(), 0u);
   ASSERT_TRUE(pool->allocate(first_sequence, 4));
-  EXPECT_GT(first_sequence->kv_state().shared_tokens_num(), 0u);
+  EXPECT_GT(first_sequence->kv_state().prefix_cached_tokens(), 0u);
   pool->deallocate(first_sequence);
   EXPECT_EQ(pool->num_free_blocks(),
             std::vector<size_t>{initial_free_blocks.front() - 2});
@@ -1746,13 +1746,14 @@ TEST(EnginePrefixCacheTest, FullAttentionDecodeStillReusesKvPrefixes) {
   auto first_request = generate_request_with_prompt_tokens(prompt, 4, 32);
   Sequence* first_sequence = first_request->sequences().front().get();
   ASSERT_TRUE(pool->try_allocate(first_sequence));
+  first_sequence->kv_state().set_kv_written_tokens_num(prompt.size());
   pool->cache(first_sequence);
   EXPECT_GT(pool->num_blocks_in_prefix_cache().front(), 0u);
 
   auto second_request = generate_request_with_prompt_tokens(prompt, 4, 32);
   Sequence* second_sequence = second_request->sequences().front().get();
   ASSERT_TRUE(pool->try_allocate(second_sequence));
-  EXPECT_GT(second_sequence->kv_state().shared_tokens_num(), 0u);
+  EXPECT_GT(second_sequence->kv_state().prefix_cached_tokens(), 0u);
   EXPECT_EQ(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
             first_sequence->kv_state().blocks(BlockType::KV).front().id());
   pool->deallocate(first_sequence);
@@ -2044,8 +2045,8 @@ TEST(ContinuousSchedulerTest, DecodeLinearEnablesInBatchPrefixReuse) {
   ASSERT_EQ(batches.front().size(), 2u);
   Sequence* first_sequence = first_request->sequences().front().get();
   Sequence* second_sequence = second_request->sequences().front().get();
-  EXPECT_EQ(first_sequence->kv_state().shared_tokens_num(), 0u);
-  EXPECT_GT(second_sequence->kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(first_sequence->kv_state().prefix_cached_tokens(), 0u);
+  EXPECT_GT(second_sequence->kv_state().prefix_cached_tokens(), 0u);
   EXPECT_EQ(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
             first_sequence->kv_state().blocks(BlockType::KV).front().id());
   EXPECT_EQ(engine.block_manager_pool()->num_blocks_in_prefix_cache(),
@@ -3083,6 +3084,8 @@ TEST(BlockManagerPoolTest, AllocateFailureRollsBackSharedPrefixBlocks) {
                                            cached_sequence->num_tokens()));
   cached_sequence->kv_state().set_kv_cache_tokens_num(
       cached_sequence->num_tokens());
+  cached_sequence->kv_state().set_kv_written_tokens_num(
+      cached_sequence->num_tokens());
   block_manager_pool->deallocate(cached_sequence);
 
   const size_t free_blocks_before_failure =
@@ -3095,7 +3098,7 @@ TEST(BlockManagerPoolTest, AllocateFailureRollsBackSharedPrefixBlocks) {
   EXPECT_FALSE(block_manager_pool->allocate(failed_sequence,
                                             failed_sequence->num_tokens()));
   EXPECT_EQ(failed_sequence->kv_state().num_blocks(BlockType::KV), 0);
-  EXPECT_EQ(failed_sequence->kv_state().shared_blocks_num(BlockType::KV), 0);
+  EXPECT_EQ(failed_sequence->kv_state().prefix_cached_blocks(BlockType::KV), 0);
   EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
             free_blocks_before_failure);
   EXPECT_EQ(util::min(block_manager_pool->num_used_blocks()),
@@ -3368,6 +3371,7 @@ TEST(ContinuousSchedulerTest,
   Sequence* seq0 = request->sequences()[0].get();
   ASSERT_TRUE(block_manager_pool->try_allocate(seq0));
   ASSERT_EQ(seq0->kv_state().kv_cache_tokens_num(), seq0->num_prompt_tokens());
+  seq0->kv_state().set_kv_written_tokens_num(seq0->num_prompt_tokens());
   Token first(42);
   seq0->append_token(first);
 
@@ -3380,7 +3384,7 @@ TEST(ContinuousSchedulerTest,
 
   for (size_t i = 1; i < kBestOf; ++i) {
     EXPECT_GT(
-        request->sequences()[i]->kv_state().shared_blocks_num(BlockType::KV),
+        request->sequences()[i]->kv_state().prefix_cached_blocks(BlockType::KV),
         0u)
         << "expanded seq " << i
         << " should reuse seq[0] prompt blocks via prefix cache";
@@ -4186,11 +4190,11 @@ TEST(ContinuousSchedulerTest,
     auto batch = scheduler->prepare();
     EXPECT_EQ(batch.size(), 1);
     EXPECT_EQ(batch[0].size(), 2);
-    EXPECT_EQ(first_request->sequences()[0]->kv_state().shared_blocks_num(
+    EXPECT_EQ(first_request->sequences()[0]->kv_state().prefix_cached_blocks(
                   BlockType::KV),
               0u);
     const size_t second_shared =
-        second_request->sequences()[0]->kv_state().shared_blocks_num(
+        second_request->sequences()[0]->kv_state().prefix_cached_blocks(
             BlockType::KV);
 
     scheduler.reset();
@@ -4260,10 +4264,10 @@ TEST(ContinuousSchedulerTest, InBatchCacheReusesPartialPrefixWithinSameBatch) {
     r.batch_count = batch.size();
     r.batch0_size = batch.empty() ? 0 : batch[0].size();
     r.first_shared =
-        first_request->sequences()[0]->kv_state().shared_blocks_num(
+        first_request->sequences()[0]->kv_state().prefix_cached_blocks(
             BlockType::KV);
     r.second_shared =
-        second_request->sequences()[0]->kv_state().shared_blocks_num(
+        second_request->sequences()[0]->kv_state().prefix_cached_blocks(
             BlockType::KV);
     r.prefix_cache_blocks =
         engine->block_manager_pool()->num_blocks_in_prefix_cache()[0];
@@ -4349,6 +4353,8 @@ TEST(ContinuousSchedulerTest,
   ASSERT_TRUE(block_manager_pool->allocate(cached_sequence,
                                            cached_sequence->num_tokens()));
   cached_sequence->kv_state().set_kv_cache_tokens_num(
+      cached_sequence->num_tokens());
+  cached_sequence->kv_state().set_kv_written_tokens_num(
       cached_sequence->num_tokens());
   block_manager_pool->deallocate(cached_sequence);
 

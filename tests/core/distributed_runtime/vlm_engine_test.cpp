@@ -465,13 +465,13 @@ TEST(VLMEngineTest, HbmTokenProgressUsesSubmittedEnd) {
   next_rows.is_prefilling = {1};
   next.record_scheduled_token_ranges(next_input);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 6u);
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 0u);
   carried_first.update_hbm_token_progress();
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 4u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 4u);
   next.update_hbm_token_progress();
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 6u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 6u);
   carried_first.update_hbm_token_progress();
-  EXPECT_EQ(sequence.num_hbm_cached_tokens(), 6u);
+  EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 6u);
 
   pool.deallocate(&sequence);
 }

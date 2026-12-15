@@ -733,6 +733,7 @@ TEST(DisaggPDSchedulerTest, ExpiredDecodeAdmissionReleasesPrefillSlot) {
 void finish_prefill(Sequence* sequence) {
   CHECK(sequence != nullptr);
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  sequence->kv_state().set_kv_written_tokens_num(sequence->num_prompt_tokens());
   sequence->append_token(Token(999));
 }
 
@@ -1318,7 +1319,8 @@ TEST(DisaggPDSchedulerTest, CachesPrefillBlocksBeforeRelease) {
   Sequence* matched_sequence = matched_request->sequences()[0].get();
   block_manager->allocate_shared(matched_sequence);
 
-  EXPECT_EQ(matched_sequence->kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(matched_sequence->kv_state().prefix_cached_blocks(BlockType::KV),
+            2u);
   block_manager->deallocate(matched_sequence);
   release_prefix_cache(block_manager);
 }
@@ -1339,7 +1341,8 @@ TEST(DisaggPDSchedulerTest, CacheSkipsExistingSharedBlocks) {
   std::shared_ptr<Request> extended_request = make_request({1, 2, 3, 4, 5, 6});
   Sequence* extended_sequence = extended_request->sequences()[0].get();
   block_manager->allocate_shared(extended_sequence);
-  ASSERT_EQ(extended_sequence->kv_state().shared_blocks_num(BlockType::KV), 2u);
+  ASSERT_EQ(extended_sequence->kv_state().prefix_cached_blocks(BlockType::KV),
+            2u);
   ASSERT_TRUE(block_manager->allocate(extended_sequence,
                                       extended_sequence->num_prompt_tokens()));
   finish_prefill(extended_sequence);
@@ -1420,11 +1423,13 @@ TEST(DisaggPDSchedulerTest, V41DecodePrefixHitWaitsForSwaHandoff) {
     auto seed = make_request(tokens, "seed");
     ASSERT_TRUE(pool->allocate(seed->sequences()[0].get(), tokens.size()));
     seed->sequences()[0]->kv_state().set_kv_cache_tokens_num(tokens.size());
+    seed->sequences()[0]->kv_state().set_kv_written_tokens_num(tokens.size());
     pool->deallocate(seed.get());
     block_test::leaf_of(*pool, /*dp_rank=*/0, evicted)->reset_prefix_cache();
     auto shorter = make_request(std::vector<int32_t>(513, 7), "shorter");
     ASSERT_TRUE(pool->allocate(shorter->sequences()[0].get(), 513));
     shorter->sequences()[0]->kv_state().set_kv_cache_tokens_num(513);
+    shorter->sequences()[0]->kv_state().set_kv_written_tokens_num(513);
     pool->deallocate(shorter.get());
 
     auto options = make_decode_options();
@@ -1436,10 +1441,10 @@ TEST(DisaggPDSchedulerTest, V41DecodePrefixHitWaitsForSwaHandoff) {
     // Use Decode admission, which reserves the full prompt but does not
     // certify that P has filled these destination blocks.
     ASSERT_TRUE(pool->try_allocate(sequence));
-    ASSERT_EQ(sequence->kv_state().shared_blocks_num(BlockType::KV), 4u);
-    ASSERT_EQ(sequence->kv_state().shared_blocks_num(BlockType::SWA), 0u);
+    ASSERT_EQ(sequence->kv_state().prefix_cached_blocks(BlockType::KV), 4u);
+    ASSERT_EQ(sequence->kv_state().num_cached_blocks(BlockType::SWA), 0u);
     ASSERT_EQ(sequence->kv_state().kv_cache_tokens_num(), tokens.size());
-    EXPECT_EQ(sequence->num_hbm_cached_tokens(), 512u);
+    EXPECT_EQ(sequence->kv_state().kv_written_tokens_num(), 512u);
     ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
     std::shared_ptr<Request> queued;
     // Even a real Device-prefix hit and allocated SWA cannot execute yet.
@@ -1537,7 +1542,7 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   sequence->kv_state().add_blocks(BlockType::SWA,
                                   std::move(logical_swa_blocks));
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
-  EXPECT_EQ(sequence->num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(sequence->kv_state().kv_written_tokens_num(), 0u);
 
   KVTransferMapping source_mapping;
   source_mapping.group_id = cache_group_id(BlockType::SWA);
@@ -1559,7 +1564,8 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
       /*src_dp_rank=*/0,
       /*prefill_text_withheld=*/false));
 
-  EXPECT_EQ(sequence->num_hbm_cached_tokens(), sequence->num_prompt_tokens());
+  EXPECT_EQ(sequence->kv_state().kv_written_tokens_num(),
+            sequence->num_prompt_tokens());
   ASSERT_EQ(engine.pulled_mappings.size(), 1U);
   EXPECT_EQ(engine.pulled_mappings[0].group_id, cache_group_id(BlockType::SWA));
   EXPECT_EQ(engine.pulled_mappings[0].local_ids, live_swa_ids);
@@ -1781,6 +1787,7 @@ TEST(DisaggPDSchedulerTest, ReportsPrefillAndDecodeCachedTokensSeparately) {
       Sequence* seq = seed->sequences().front().get();
       ASSERT_TRUE(pool->allocate(seq));
       seq->kv_state().set_kv_cache_tokens_num(seq->num_prompt_tokens());
+      seq->kv_state().set_kv_written_tokens_num(seq->num_prompt_tokens());
       pool->deallocate(seed.get());
     }
     auto request = make_request({1, 2, 3, 4, 5});
@@ -1796,7 +1803,7 @@ TEST(DisaggPDSchedulerTest, ReportsPrefillAndDecodeCachedTokensSeparately) {
     auto& kv = sequence->kv_state();
     if (decode_hit == 0) {
       // Simulate a later rematch before the metric is recorded.
-      kv.set_shared_blocks_num(BlockType::KV, 2);
+      kv.set_prefix_cached_tokens(4);
       ASSERT_EQ(sequence->num_prefix_cache_tokens(), 4u);
     }
     const double prompt_before =
@@ -1809,7 +1816,7 @@ TEST(DisaggPDSchedulerTest, ReportsPrefillAndDecodeCachedTokensSeparately) {
     EXPECT_EQ(COUNTER_VALUE(prefix_cache_hit_tokens_total),
               hit_before + decode_hit);
     if (decode_hit == 0) {
-      kv.set_shared_blocks_num(BlockType::KV, 0);
+      kv.set_prefix_cached_tokens(0);
     }
     const auto output = queued->generate_output(*engine.tokenizer());
     ASSERT_TRUE(output.usage.has_value());
@@ -3352,7 +3359,8 @@ TEST_F(ReservationTest, ReleasePreservesValidPrefixOnly) {
   request->sequences()[0]->set_dp_rank(dp_rank);
   ASSERT_EQ(decode_.try_admit(request), DecodeAdmissionResult::ADMITTED);
   ASSERT_EQ(
-      request->sequences()[0]->kv_state().shared_blocks_num(BlockType::KV), 2u);
+      request->sequences()[0]->kv_state().prefix_cached_blocks(BlockType::KV),
+      2u);
   ASSERT_TRUE(decode_.decode_schedule(request, "prefill"));
   EXPECT_TRUE(decode_.release_reservation("req", "reservation"));
   EXPECT_EQ(pool->num_blocks_in_prefix_cache(), cache_before);
@@ -3360,8 +3368,9 @@ TEST_F(ReservationTest, ReleasePreservesValidPrefixOnly) {
   auto probe = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "probe");
   probe->sequences()[0]->set_dp_rank(dp_rank);
   pool->allocate_shared(probe->sequences()[0].get());
-  EXPECT_EQ(probe->sequences()[0]->kv_state().shared_blocks_num(BlockType::KV),
-            2u);
+  EXPECT_EQ(
+      probe->sequences()[0]->kv_state().prefix_cached_blocks(BlockType::KV),
+      2u);
   probe->sequences()[0]->reset();
 }
 

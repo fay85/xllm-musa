@@ -53,7 +53,7 @@ size_t publishable_tokens(const Sequence& seq, const BlockManager& leaf) {
   const size_t lookahead = leaf.options().num_lookahead_tokens();
   const size_t ready_tokens =
       token_count > lookahead ? token_count - lookahead : 0;
-  return std::min(seq.kv_cache_tokens_num(), ready_tokens);
+  return std::min(seq.kv_state().kv_written_tokens_num(), ready_tokens);
 }
 
 // Publish a dependency-complete range and advance its cursor together. Callers
@@ -496,7 +496,7 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
     Slice<Block> existed;
     if (type != BlockType::LINEAR) {
       existed = existing_state.blocks(type).slice(
-          0, existing_state.shared_blocks_num(type));
+          0, existing_state.prefix_cached_blocks(type));
     }
     probes.push_back(ProbeResult{
         type,
@@ -755,16 +755,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   if (seq == nullptr) {
     return;
   }
-  KVCacheState& kv_state = seq->kv_state();
-  if (seq->kv_state().kv_cache_tokens_num() > 0) {
-    return;
-  }
-  allocate_shared_for_sequence(seq, kv_state);
-  // A device-local prefix hit is already backed by HBM. Keep the scheduler
-  // cursor and the completed-HBM cursor distinct while recording that fact.
-  if (&kv_state == &seq->kv_state()) {
-    seq->set_num_hbm_cached_tokens(kv_state.kv_cache_tokens_num());
-  }
+  allocate_shared_for_sequence(seq, seq->kv_state());
 }
 
 void CompositeBlockManager::allocate_shared_for_sequence(
@@ -782,7 +773,9 @@ void CompositeBlockManager::allocate_shared_for_sequence(
   PrefixCacheAdapterIdScope adapter_scope(seq->adapter_id());
   // Host and HBM have separate states. Preserve this tier's mounted prefix
   // and computed tokens across allocation retries and continuation requests.
-  if (kv_state.prefix_cache_matched() || kv_state.kv_cache_tokens_num() > 0) {
+  if (kv_state.prefix_cache_matched() || kv_state.prefix_cached_tokens() > 0 ||
+      kv_state.kv_written_tokens_num() > 0 ||
+      kv_state.kv_cache_tokens_num() > 0) {
     return;
   }
   std::vector<ProbeResult> probes = probe_prefix_cache(seq, leaves_, kv_state);
@@ -793,37 +786,32 @@ void CompositeBlockManager::allocate_shared_for_sequence(
 
   TrimOutcome trimmed = trim_prefix_probes(std::move(probes), *seq);
 
-  const bool dedup_existing_kv =
-      !has_leaf(BlockType::SWA) && !kv_state.blocks(BlockType::KV).empty();
-  if (dedup_existing_kv) {
-    for (ProbeResult& probe : trimmed.to_mount) {
-      if (probe.type == BlockType::LINEAR) {
-        kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
-      } else {
-        kv_state.add_shared_blocks(
-            probe.type, std::move(probe.blocks), seq->num_tokens());
-      }
+  for (ProbeResult& probe : trimmed.to_mount) {
+    if (probe.blocks.empty()) {
+      continue;
     }
+    CHECK(kv_state.blocks(probe.type).empty())
+        << "allocate_shared_for_sequence: existing blocks under type "
+        << static_cast<int32_t>(probe.type);
+    const size_t count = probe.blocks.size();
+    kv_state.replace_composite_blocks(
+        probe.type, std::move(probe.blocks), count);
+  }
+  kv_state.set_prefix_cached_tokens(trimmed.safe_hit_tokens);
+  kv_state.set_kv_written_tokens_num(trimmed.safe_hit_tokens);
+  const size_t prefix_replay_tokens = swa_prefix_replay_tokens();
+  if (prefix_replay_tokens > 0 && trimmed.safe_hit_tokens > 0 &&
+      seq->cache_allocation_mode() != CacheAllocationMode::DECODE_RECEIVE) {
+    // Host managers omit BlockType::SWA under SWA prefix replay, so only the
+    // device composite carries prefix_replay_tokens > 0;
+    // HierarchyBlockManagerPool computes the pending Host replay schedule
+    // cursor separately after probe/prefetch completes.
+    const size_t start = trimmed.safe_hit_tokens - prefix_replay_tokens;
+    kv_state.set_kv_cache_tokens_num(start);
+    VLOG(1) << "SWA prefix replay: start=" << start
+            << ", shared KV end=" << trimmed.safe_hit_tokens;
   } else {
-    for (ProbeResult& probe : trimmed.to_mount) {
-      kv_state.mount_composite_shared(probe.type, std::move(probe.blocks));
-    }
-    const size_t prefix_replay_tokens = swa_prefix_replay_tokens();
-    if (prefix_replay_tokens > 0 && trimmed.safe_hit_tokens > 0 &&
-        seq->cache_allocation_mode() != CacheAllocationMode::DECODE_RECEIVE) {
-      // Host managers omit BlockType::SWA under SWA prefix replay, so only the
-      // device composite carries prefix_replay_tokens > 0;
-      // HierarchyBlockManagerPool rewinds host_kv_state_ separately after
-      // probe/prefetch completes.
-      DCHECK_EQ(&kv_state, &seq->kv_state())
-          << "SWA prefix replay only applies to device HBM kv_state";
-      const size_t start = trimmed.safe_hit_tokens - prefix_replay_tokens;
-      kv_state.set_kv_cache_tokens_num(start);
-      VLOG(1) << "SWA prefix replay: start=" << start
-              << ", shared KV end=" << trimmed.safe_hit_tokens;
-    } else {
-      kv_state.set_kv_cache_tokens_num(trimmed.safe_hit_tokens);
-    }
+    kv_state.set_kv_cache_tokens_num(trimmed.safe_hit_tokens);
   }
   kv_state.set_prefix_cache_matched();
 }
@@ -851,7 +839,7 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
   const Slice<int32_t> tokens = seq->hash_tokens();
   const size_t completed_tokens = num_lookahead_tokens == 0
                                       ? num_tokens
-                                      : seq->kv_state().kv_cache_tokens_num();
+                                      : seq->kv_state().kv_written_tokens_num();
   const size_t available_tokens_num =
       std::min({num_tokens,
                 completed_tokens,

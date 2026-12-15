@@ -184,6 +184,7 @@ cc_test(
 cc_test(
   NAME
     dit_tensor_sources_test
+  CPU_ONLY
   SRCS
     dit_tensor_sources_test.cpp
   DEPS

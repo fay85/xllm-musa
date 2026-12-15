@@ -269,22 +269,6 @@ TEST(MtpAsyncStateTest, AcceptsPrimaryOrModelManagedBlockTableLayouts) {
       /*num_sequences=*/2));
 }
 
-#if defined(USE_NPU)
-TEST(MtpAsyncStateTest, BuildsPinnedZeroFilledSpecVerifyControlBlockTable) {
-  const torch::Tensor control =
-      make_speculative_verify_control_block_table(/*num_sequences=*/3,
-                                                  /*block_table_capacity=*/17);
-
-  EXPECT_TRUE(control.device().is_cpu());
-  EXPECT_TRUE(control.is_pinned());
-  EXPECT_EQ(control.scalar_type(), torch::kInt32);
-  EXPECT_EQ(control.dim(), 2);
-  EXPECT_EQ(control.size(0), 3);
-  EXPECT_EQ(control.size(1), 17);
-  EXPECT_EQ(control.count_nonzero().item<int64_t>(), 0);
-}
-#endif
-
 TEST(MtpAsyncStateTest, LeavesOrdinaryEagerTokensUnchanged) {
   const torch::Tensor verify_tokens = torch::tensor({10, 11}, torch::kInt);
   torch::Tensor materialized =

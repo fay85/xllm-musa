@@ -367,8 +367,8 @@ TEST(BatchTransportTest, PreviewAndSplitPreserveUnexecutedSequenceState) {
   const auto& preview = prepared.input();
   EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_EQ(second.kv_state().kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(first.num_hbm_cached_tokens(), 0u);
-  EXPECT_EQ(second.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(first.kv_state().kv_written_tokens_num(), 0u);
+  EXPECT_EQ(second.kv_state().kv_written_tokens_num(), 0u);
   EXPECT_FALSE(preview.input_params.meta.requires_host_restore);
   auto parts = batch.split_by_request();
   ASSERT_EQ(parts.size(), 2);
@@ -379,12 +379,12 @@ TEST(BatchTransportTest, PreviewAndSplitPreserveUnexecutedSequenceState) {
   const auto first_input = parts[0].prepare_forward_input(args, nullptr);
   EXPECT_FALSE(first_input.input_params.meta.requires_host_restore);
   EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 2u);
-  EXPECT_EQ(first.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(first.kv_state().kv_written_tokens_num(), 0u);
   EXPECT_EQ(second.kv_state().kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(second.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(second.kv_state().kv_written_tokens_num(), 0u);
   const auto second_input = parts[1].prepare_forward_input(args, nullptr);
   EXPECT_EQ(second.kv_state().kv_cache_tokens_num(), 4u);
-  EXPECT_EQ(second.num_hbm_cached_tokens(), 0u);
+  EXPECT_EQ(second.kv_state().kv_written_tokens_num(), 0u);
   EXPECT_EQ(first_input.host_token_ids().numel() +
                 second_input.host_token_ids().numel(),
             preview.host_token_ids().numel());
@@ -639,12 +639,12 @@ TEST(BatchTransportTest,
   auto candidate = batch.prepare_forward_input_candidate(args, &pool);
   for (const auto& sequence : sequences) {
     EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
-    EXPECT_EQ(sequence->num_hbm_cached_tokens(), 0u);
+    EXPECT_EQ(sequence->kv_state().kv_written_tokens_num(), 0u);
   }
   batch.commit_forward_input(std::move(candidate));
   for (const auto& sequence : sequences) {
     EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), kTokens);
-    EXPECT_EQ(sequence->num_hbm_cached_tokens(), 0u);
+    EXPECT_EQ(sequence->kv_state().kv_written_tokens_num(), 0u);
   }
 }
 

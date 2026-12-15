@@ -124,7 +124,8 @@ void BlockCapacityGuard::prefix_cache_for_candidate_sequences() {
       // A candidate may be re-evaluated across capacity-guard passes after it
       // already mounted its shared prefix. Re-running allocate_shared on a
       // sequence that holds cache-bearing blocks re-mounts and trips
-      // mount_composite_shared's CHECK (DSV4), so match only fresh sequences.
+      // allocate_shared_for_sequence's CHECK (DSV4), so match only fresh
+      // sequences.
       if (!sequence->kv_state().has_any_blocks()) {
         kv_cache_manager_->allocate_shared(sequence);
       }

@@ -249,6 +249,7 @@ TEST(SequenceMtpPrefixCacheTest, OverlapPlaceholdersNeverEnterHashChain) {
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(16, 7),
                                         /*overlap=*/true);
   sequence.kv_state().set_kv_cache_tokens_num(16);
+  sequence.kv_state().set_kv_written_tokens_num(16);
   sequence.append_token(Token(-1));
   EXPECT_TRUE(sequence
                   .block_hashes(/*block_size=*/16,
@@ -269,10 +270,12 @@ TEST(CompositeMtpPrefixCacheTest, PublishesCompletedKvWithConfirmedLookahead) {
   Sequence sequence = make_mtp_sequence(tokens);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, tokens.size()));
   sequence.kv_state().set_kv_cache_tokens_num(15);
+  sequence.kv_state().set_kv_written_tokens_num(15);
   manager.cache_full_blocks_for_sequence(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
 
   sequence.kv_state().set_kv_cache_tokens_num(16);
+  sequence.kv_state().set_kv_written_tokens_num(16);
   manager.cache_full_blocks_for_sequence(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 1u);
   Sequence repeated = make_mtp_sequence(tokens);
@@ -292,6 +295,7 @@ TEST(CompositeMtpPrefixCacheTest, InBatchBudgetDoesNotPublishUnwrittenKv) {
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
   EXPECT_EQ(manager.num_blocks_in_prefix_cache(), 0u);
   sequence.kv_state().set_kv_cache_tokens_num(16);
+  sequence.kv_state().set_kv_written_tokens_num(16);
   manager.cache_for_sequence(&sequence, tokens.size());
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 1u);
   manager.deallocate_for_sequence(&sequence);
@@ -308,6 +312,7 @@ TEST(CompositeMtpPrefixCacheTest, RealAppendPublishesEverySafeBlock) {
       Sequence sequence = make_mtp_sequence(tokens);
       ASSERT_TRUE(manager.allocate_sequence(&sequence, boundary));
       sequence.kv_state().set_kv_cache_tokens_num(boundary);
+      sequence.kv_state().set_kv_written_tokens_num(boundary);
       sequence.append_token(Token(8));
       ASSERT_EQ(sequence.kv_cache_tokens_num(), boundary);
       ASSERT_EQ(sequence.hash_tokens().size(), boundary + 1);
@@ -355,6 +360,7 @@ TEST(CompositeMtpPrefixCacheTest, InBatchBoundsKvBudgetAndCapacitySeparately) {
     const size_t capacity = constraint == 2 ? 16 : 32;
     ASSERT_TRUE(manager.allocate_sequence(&sequence, capacity));
     sequence.kv_state().set_kv_cache_tokens_num(constraint == 0 ? 15 : 32);
+    sequence.kv_state().set_kv_written_tokens_num(constraint == 0 ? 15 : 32);
     manager.cache_for_sequence(&sequence,
                                /*num_tokens=*/constraint == 1 ? 15 : 32);
     EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV),
@@ -370,6 +376,7 @@ TEST(CompositeMtpPrefixCacheTest, PublicationPathsShareAnIdempotentCursor) {
   Sequence sequence = make_mtp_sequence(tokens);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, tokens.size()));
   sequence.kv_state().set_kv_cache_tokens_num(33);
+  sequence.kv_state().set_kv_written_tokens_num(33);
 
   // A mid-step publication respects its limit even with more completed KV.
   manager.cache_for_sequence(&sequence, /*num_tokens=*/17);
@@ -397,6 +404,7 @@ TEST(CompositeMtpPrefixCacheTest, FinalFlushKeepsPublishCursorAtSafeBoundary) {
   Sequence sequence = make_mtp_sequence(tokens);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, tokens.size()));
   sequence.kv_state().set_kv_cache_tokens_num(32);
+  sequence.kv_state().set_kv_written_tokens_num(32);
   manager.cache_for_sequence(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 1u);
   manager.deallocate_for_sequence(&sequence);
@@ -409,6 +417,7 @@ TEST(CompositeMtpPrefixCacheTest, NeverPublishesOverlapPlaceholderIdentity) {
                                         /*overlap=*/true);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/18));
   sequence.kv_state().set_kv_cache_tokens_num(16);
+  sequence.kv_state().set_kv_written_tokens_num(16);
   sequence.append_token(Token(-1));
   manager.cache_for_sequence(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
@@ -436,6 +445,7 @@ TEST(CompositeMtpPrefixCacheTest, TextOverlapHashStopsBeforePlaceholder) {
   Sequence sequence = make_mtp_sequence(prompt, /*overlap=*/true);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/8));
   sequence.kv_state().set_kv_cache_tokens_num(prompt.size());
+  sequence.kv_state().set_kv_written_tokens_num(prompt.size());
   sequence.append_token(Token(-1));
   EXPECT_EQ(sequence.hash_tokens().size(), prompt.size());
   manager.cache_for_sequence(&sequence);
@@ -456,6 +466,7 @@ TEST(CompositeMtpPrefixCacheTest, TextOverlapHashStopsBeforePlaceholder) {
   ASSERT_EQ(sequence.hash_tokens().size(), 8u);
   ASSERT_EQ(sequence.num_tokens(), 9u);
   ASSERT_EQ(sequence.kv_cache_tokens_num(), 8u);
+  sequence.kv_state().set_kv_written_tokens_num(8);
   manager.cache_for_sequence(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 2u)
       << "hash=" << sequence.hash_tokens().size()
@@ -537,6 +548,7 @@ TEST(TypedMtpPrefixCacheTest, CompressedCheckpointRequiresNextToken) {
   Sequence sequence = make_mtp_sequence(tokens);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, tokens.size()));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+  sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
   manager.cache_full_blocks_for_sequence(&sequence);
   EXPECT_EQ(sequence.kv_state().num_cached_blocks(BlockType::KV), 0u);
   sequence.append_token(Token(8));
@@ -568,9 +580,10 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadWaitsForCompletedLookahead) {
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(unit_tokens, 7));
   sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+  sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
   ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
-  sequence.set_num_hbm_cached_tokens(unit_tokens);
+  sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
   pool.deallocate(&sequence);
   coordinator.flush_offload();
   EXPECT_TRUE(engine.offloads().empty());
@@ -586,9 +599,10 @@ TEST(TypedMtpPrefixCacheTest, DecodeOffloadUsesConfirmedMtpIdentity) {
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(unit_tokens, 7));
   sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+  sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
   ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
   sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
-  sequence.set_num_hbm_cached_tokens(unit_tokens);
+  sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
   sequence.append_token(Token(8));
   ASSERT_EQ(sequence.kv_cache_tokens_num(), unit_tokens);
   ASSERT_EQ(sequence.hash_tokens().size(), unit_tokens + 1);
@@ -633,9 +647,10 @@ TEST(TypedPrefixCacheTest, DecodeOffloadUsesContentIdentityWithoutDeviceStamp) {
     // the grouped device prefix cache locally.
     sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
     sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
+    sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
     ASSERT_TRUE(pool.allocate(&sequence, unit_tokens));
     sequence.kv_state().set_kv_cache_tokens_num(unit_tokens);
-    sequence.set_num_hbm_cached_tokens(unit_tokens);
+    sequence.kv_state().set_kv_written_tokens_num(unit_tokens);
     // An offload-only device block has no content stamp. Give it a known
     // unrelated value so copying it fails deterministically.
     sequence.kv_state()
@@ -673,7 +688,7 @@ TEST(HierarchyMtpPrefixCacheTest,
   Sequence sequence = make_mtp_sequence(std::vector<int32_t>(16, 7));
   ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/16));
   sequence.kv_state().set_kv_cache_tokens_num(16);
-  sequence.set_num_hbm_cached_tokens(16);
+  sequence.kv_state().set_kv_written_tokens_num(16);
   sequence.append_token(Token(8));
   ASSERT_EQ(sequence.kv_cache_tokens_num(), 16u);
   ASSERT_EQ(sequence.hash_tokens().size(), 17u);

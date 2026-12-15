@@ -339,7 +339,8 @@ TEST(LinearStatePrefixCacheTest, PrefetchPreservesMatchedCheckpointForRevert) {
   ASSERT_EQ(base.size(), 1u);
   const int32_t base_id = base.front().id();
   sequence.host_kv_state().replace_composite_blocks(
-      BlockType::LINEAR, std::move(base), 0, 0);
+      BlockType::LINEAR, std::move(base), 0);
+  sequence.host_kv_state().set_prefix_cached_tokens(3 * 128);
   sequence.host_kv_state().set_kv_cache_tokens_num(3 * 128);
 
   ASSERT_TRUE(cache.allocate_for_prefetch(&sequence, /*num_tokens=*/15 * 128));

@@ -480,7 +480,7 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
         group->set_group_id(cache_group_id(block_type));
         const size_t shared_num =
             block_type == BlockType::KV
-                ? sequence->kv_state().shared_blocks_num(BlockType::KV)
+                ? sequence->kv_state().prefix_cached_blocks(BlockType::KV)
                 : 0;
         CHECK_LE(shared_num, blocks.size());
         group->set_remote_shared_num(static_cast<uint32_t>(shared_num));

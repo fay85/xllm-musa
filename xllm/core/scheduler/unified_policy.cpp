@@ -34,7 +34,7 @@ namespace {
 // before private SWA execution blocks have been allocated.
 bool is_swa_prefix_replay_probe_only(const Sequence& sequence) {
   const KVCacheState& kv_state = sequence.kv_state();
-  return kv_state.shared_tokens_num() > kv_state.kv_cache_tokens_num() &&
+  return kv_state.prefix_cached_tokens() > kv_state.kv_cache_tokens_num() &&
          kv_state.num_blocks(BlockType::SWA) == 0;
 }
 

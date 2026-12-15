@@ -309,7 +309,7 @@ bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
 
   KVCacheState& host_state = seq->host_kv_state();
   const size_t target_blocks = num_tokens / block_size_;
-  const size_t cached_blocks = host_state.kv_cache_tokens_num() / block_size_;
+  const size_t cached_blocks = host_state.prefix_cached_tokens() / block_size_;
   // prefetch_from_storage already returns when the host hit covers the target.
   CHECK_LT(cached_blocks, target_blocks);
   // The existing vector is the matched prefix. Extend only past its length.
@@ -336,7 +336,7 @@ bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
 
   if (!blocks.empty()) {
     host_state.replace_composite_blocks(
-        block_type(), std::move(blocks), cached_blocks, cached_blocks);
+        block_type(), std::move(blocks), cached_blocks);
   }
   return allocated.size() == needed;
 }
@@ -369,8 +369,7 @@ void BlockManagerImpl::trim_prefetch_blocks(Sequence* seq,
         seq->mm_data(),
         seq->block_hashes(static_cast<uint32_t>(block_size_),
                           options_.num_lookahead_tokens()));
-  host_state.replace_composite_blocks(
-      block_type(), std::move(blocks), keep, keep);
+  host_state.replace_composite_blocks(block_type(), std::move(blocks), keep);
 }
 
 LeafBlockHashes compute_leaf_block_hashes(Sequence& seq,

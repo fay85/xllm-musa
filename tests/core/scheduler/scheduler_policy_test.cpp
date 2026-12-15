@@ -1430,6 +1430,7 @@ TEST(SchedulerPolicyTest, UnifiedPrefixHitIncludesScheduledSuffixCapacity) {
   Sequence* cached_sequence = cached_requests[0]->sequences()[0].get();
   ASSERT_TRUE(engine->block_manager_pool()->allocate(cached_sequence));
   cached_sequence->kv_state().set_kv_cache_tokens_num(kPrefixTokens);
+  cached_sequence->kv_state().set_kv_written_tokens_num(kPrefixTokens);
   engine->block_manager_pool()->cache(cached_sequence);
   engine->block_manager_pool()->deallocate(cached_sequence);
 
@@ -1798,6 +1799,7 @@ TEST(SchedulerPolicyTest, HotFrontStopsAtLogicalCheckpointWithKvSplit) {
     ASSERT_TRUE(
         engine.block_manager_pool()->allocate(seed_sequence, kBlockSize));
     seed_sequence->kv_state().set_kv_cache_tokens_num(kBlockSize);
+    seed_sequence->kv_state().set_kv_written_tokens_num(kBlockSize);
     ASSERT_TRUE(
         engine.block_manager_pool()->allocate(seed_sequence, 2 * kBlockSize));
     engine.block_manager_pool()->deallocate(seed_sequence);
@@ -1896,12 +1898,14 @@ TEST(SchedulerPolicyTest, HotFrontLinearPrefixStopsChunkAndHits) {
   std::vector<size_t> hot_chunks{
       batches.front().get_allowed_max_tokens().front()};
   sequence->kv_state().set_kv_cache_tokens_num(kSharedTokens);
+  sequence->kv_state().set_kv_written_tokens_num(kSharedTokens);
   for (size_t target_tokens : {8960u, 9000u}) {
     batches = scheduler.prepare();
     ASSERT_EQ(batches.size(), 1u);
     ASSERT_EQ(batches.front().size(), 1u);
     hot_chunks.emplace_back(batches.front().get_allowed_max_tokens().front());
     sequence->kv_state().set_kv_cache_tokens_num(target_tokens);
+    sequence->kv_state().set_kv_written_tokens_num(target_tokens);
   }
   EXPECT_EQ(hot_chunks, (std::vector<size_t>{8192, 768, 40}));
 
@@ -1947,6 +1951,7 @@ TEST(SchedulerPolicyTest, CachedPrefixPastCheckpointKeepsRemainingChunkBudget) {
       ASSERT_TRUE(
           engine.block_manager_pool()->allocate(sequence, target_tokens));
       sequence->kv_state().set_kv_cache_tokens_num(target_tokens);
+      sequence->kv_state().set_kv_written_tokens_num(target_tokens);
     }
     engine.block_manager_pool()->deallocate(sequence);
   }
@@ -2177,6 +2182,7 @@ TEST(SchedulerPolicyTest, DecodeQueuePlansColdBestOfCandidatesAsPrefill) {
           std::vector<Batch> prefill(1);
           prefill.front().add(first, 7);
           first->kv_state().set_kv_cache_tokens_num(7);
+          first->kv_state().set_kv_written_tokens_num(7);
           first->append_token(1);
           scheduler.add_request(request);
           auto batches = scheduler.prepare();
@@ -2750,10 +2756,14 @@ TEST(SchedulerPolicyTest,
   for (int32_t token_id = 0; token_id <= kPromptTokens; ++token_id) {
     sequence->append_token(token_id);
   }
-  sequence->kv_state().set_kv_cache_tokens_num(0);
+  sequence->kv_state().reset();
   ASSERT_TRUE(prefix_cache_pool.allocate(cached_sequence));
-  sequence->host_kv_state().mount_composite_shared(
-      BlockType::KV, cached_sequence->kv_state().take_blocks(BlockType::KV));
+  std::vector<Block> host_blocks =
+      cached_sequence->kv_state().take_blocks(BlockType::KV);
+  const size_t num_host_blocks = host_blocks.size();
+  sequence->host_kv_state().replace_composite_blocks(
+      BlockType::KV, std::move(host_blocks), num_host_blocks);
+  sequence->host_kv_state().set_prefix_cached_tokens(kHostRestoreTokens);
   sequence->host_kv_state().set_kv_cache_tokens_num(kHostRestoreTokens);
   sequence->host_kv_state().set_prefix_cache_matched();
   EXPECT_EQ(requests.front()->num_prefix_cache_tokens(), 0u);
@@ -4662,6 +4672,7 @@ void check_best_of_schedule(int32_t prompt_length,
     Sequence* source = request->sequences()[0].get();
     source->set_dp_rank(rank);
     ASSERT_TRUE(pool.try_allocate(source));
+    source->kv_state().set_kv_written_tokens_num(source->num_prompt_tokens());
     source->set_mrope_position_delta(-7);
     source->append_token(Token(42));
     EXPECT_EQ(source->finished(), finished_source);
@@ -4688,7 +4699,7 @@ void check_best_of_schedule(int32_t prompt_length,
       EXPECT_EQ(candidate->get_mrope_position_delta(), -7);
       EXPECT_EQ(candidate->dp_rank(), rank);
       EXPECT_EQ(candidate->kv_cache_tokens_num(), 8u);
-      EXPECT_EQ(candidate->kv_state().shared_blocks_num(BlockType::KV), 2u);
+      EXPECT_EQ(candidate->kv_state().prefix_cached_blocks(BlockType::KV), 2u);
       const auto blocks = candidate->kv_state().blocks(BlockType::KV);
       ASSERT_EQ(blocks.size(), 3u);
       const auto other =
@@ -4807,9 +4818,11 @@ TEST(SchedulerPolicyTest, SwaPrefixReplayRollsBackSharedKvOnFirstChunkSwaOom) {
   for (size_t target = kWindow; target < prompt.size(); target += kWindow) {
     ASSERT_TRUE(pool.allocate(prod_seq, target));
     prod_seq->kv_state().set_kv_cache_tokens_num(target);
+    prod_seq->kv_state().set_kv_written_tokens_num(target);
   }
   ASSERT_TRUE(pool.allocate(prod_seq, prompt.size()));
   prod_seq->kv_state().set_kv_cache_tokens_num(prompt.size());
+  prod_seq->kv_state().set_kv_written_tokens_num(prompt.size());
   pool.deallocate(prod_seq);
 
   // Occupy both usable SWA blocks with two active 1-block decode sequences that
@@ -4849,7 +4862,7 @@ TEST(SchedulerPolicyTest, SwaPrefixReplayRollsBackSharedKvOnFirstChunkSwaOom) {
   EXPECT_EQ(harness.running_sequences().size(), 2u);
   EXPECT_FALSE(cons_seq->has_any_blocks());
   EXPECT_EQ(cons_seq->kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(cons_seq->kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(cons_seq->kv_state().prefix_cached_tokens(), 0u);
   EXPECT_EQ(cons_seq->kv_state().num_blocks(BlockType::SWA), 0u);
 
   // Once a blocker finishes and frees an SWA block, consumer schedules cleanly.
@@ -4864,7 +4877,7 @@ TEST(SchedulerPolicyTest, SwaPrefixReplayRollsBackSharedKvOnFirstChunkSwaOom) {
   ASSERT_EQ(harness.running_sequences().size(), 2u);
   EXPECT_EQ(harness.running_sequences().back(), cons_seq);
   EXPECT_EQ(cons_seq->kv_cache_tokens_num(), kHitEnd - kWindow);
-  EXPECT_EQ(cons_seq->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(cons_seq->kv_state().prefix_cached_tokens(), kHitEnd);
   pool.deallocate(b1);
   pool.deallocate(cons_seq);
 }
@@ -4904,9 +4917,11 @@ TEST(SchedulerPolicyTest,
   for (size_t target = kWindow; target < prompt.size(); target += kWindow) {
     ASSERT_TRUE(pool.allocate(prod_seq, target));
     prod_seq->kv_state().set_kv_cache_tokens_num(target);
+    prod_seq->kv_state().set_kv_written_tokens_num(target);
   }
   ASSERT_TRUE(pool.allocate(prod_seq, prompt.size()));
   prod_seq->kv_state().set_kv_cache_tokens_num(prompt.size());
+  prod_seq->kv_state().set_kv_written_tokens_num(prompt.size());
   pool.deallocate(prod_seq);
 
   // seq0 holds both usable SWA blocks (blocks 3 and 4) in DECODE stage, while
@@ -4920,6 +4935,7 @@ TEST(SchedulerPolicyTest,
   }
   ASSERT_TRUE(pool.allocate(seq0, prompt.size()));
   seq0->kv_state().set_kv_cache_tokens_num(prompt.size());
+  seq0->kv_state().set_kv_written_tokens_num(prompt.size());
   seq0->append_token(Token(11));
   ASSERT_TRUE(req->expand_sequences(/*force=*/true));
   ASSERT_EQ(req->sequences().size(), 2u);
@@ -4939,7 +4955,7 @@ TEST(SchedulerPolicyTest,
   EXPECT_EQ(harness.running_sequences()[0], seq0);
   EXPECT_FALSE(seq1->has_any_blocks());
   EXPECT_EQ(seq1->kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(seq1->kv_state().prefix_cached_tokens(), 0u);
 
   // SWA OOM inside allocate_for_prefill(..., skip_shared=true) must also roll
   // back seq1 rather than leaving shared KV pinned on an unscheduled candidate.
@@ -4948,7 +4964,7 @@ TEST(SchedulerPolicyTest,
   EXPECT_EQ(harness.running_sequences()[0], seq0);
   EXPECT_FALSE(seq1->has_any_blocks());
   EXPECT_EQ(seq1->kv_cache_tokens_num(), 0u);
-  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), 0u);
+  EXPECT_EQ(seq1->kv_state().prefix_cached_tokens(), 0u);
   pool.deallocate(req.get());
 }
 
@@ -4979,9 +4995,11 @@ TEST(SchedulerPolicyTest,
     for (size_t target = kWindow; target < tokens.size(); target += kWindow) {
       ASSERT_TRUE(pool.allocate(prod, target));
       prod->kv_state().set_kv_cache_tokens_num(target);
+      prod->kv_state().set_kv_written_tokens_num(target);
     }
     ASSERT_TRUE(pool.allocate(prod, tokens.size()));
     prod->kv_state().set_kv_cache_tokens_num(tokens.size());
+    prod->kv_state().set_kv_written_tokens_num(tokens.size());
     pool.deallocate(prod);
   };
 
@@ -5045,7 +5063,7 @@ TEST(SchedulerPolicyTest,
     EXPECT_FALSE(waiter->preempted());
     Sequence* waiter_seq = waiter->sequences()[0].get();
     EXPECT_FALSE(waiter_seq->has_any_blocks());
-    EXPECT_EQ(waiter_seq->kv_state().shared_tokens_num(), 0u);
+    EXPECT_EQ(waiter_seq->kv_state().prefix_cached_tokens(), 0u);
     pool.deallocate(high.get());
   }
 
@@ -5109,10 +5127,10 @@ TEST(SchedulerPolicyTest,
     Sequence* cons_seq = consumer->sequences()[0].get();
     EXPECT_TRUE(cons_seq->has_any_blocks());
     EXPECT_GT(cons_seq->kv_state().num_blocks(BlockType::SWA), 0u);
-    EXPECT_EQ(cons_seq->kv_state().shared_tokens_num(), kHitEnd);
+    EXPECT_EQ(cons_seq->kv_state().prefix_cached_tokens(), kHitEnd);
     Sequence* waiter_seq = waiter->sequences()[0].get();
     EXPECT_FALSE(waiter_seq->has_any_blocks());
-    EXPECT_EQ(waiter_seq->kv_state().shared_tokens_num(), 0u);
+    EXPECT_EQ(waiter_seq->kv_state().prefix_cached_tokens(), 0u);
     pool.deallocate(b1.get());
     pool.deallocate(consumer.get());
   }
@@ -5162,9 +5180,11 @@ TEST(
   for (size_t target = kWindow; target < kPromptLen; target += kWindow) {
     ASSERT_TRUE(pool.allocate(seq0, target));
     seq0->kv_state().set_kv_cache_tokens_num(target);
+    seq0->kv_state().set_kv_written_tokens_num(target);
   }
   ASSERT_TRUE(pool.allocate(seq0, kPromptLen));
   seq0->kv_state().set_kv_cache_tokens_num(kPromptLen);
+  seq0->kv_state().set_kv_written_tokens_num(kPromptLen);
   seq0->set_mrope_position_delta(-5);
   seq0->append_token(Token(11));
 
@@ -5200,7 +5220,7 @@ TEST(
   ASSERT_EQ(harness.running_sequences().size(), 1u);
   EXPECT_EQ(harness.running_sequences()[0], seq0);
   EXPECT_EQ(seq1->kv_cache_tokens_num(), kHitEnd - kWindow);
-  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(seq1->kv_state().prefix_cached_tokens(), kHitEnd);
   EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::KV), 4u);
   EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
   const size_t free_kv_before_oom = pool.num_free_blocks()[0];
@@ -5225,7 +5245,7 @@ TEST(
     ASSERT_EQ(harness.running_sequences().size(), 1u);
     EXPECT_EQ(harness.running_sequences()[0], seq0);
     EXPECT_EQ(seq1->kv_cache_tokens_num(), kHitEnd - kWindow);
-    EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+    EXPECT_EQ(seq1->kv_state().prefix_cached_tokens(), kHitEnd);
     EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::KV), 4u);
     EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
   }
@@ -5238,7 +5258,7 @@ TEST(
   ASSERT_EQ(harness.running_sequences().size(), 1u);
   EXPECT_EQ(harness.running_sequences()[0], seq0);
   EXPECT_EQ(seq1->kv_cache_tokens_num(), kHitEnd - kWindow);
-  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(seq1->kv_state().prefix_cached_tokens(), kHitEnd);
   EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::KV), 4u);
   EXPECT_EQ(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
   EXPECT_EQ(pool.num_free_blocks()[0], free_kv_before_oom);
@@ -5254,7 +5274,7 @@ TEST(
   ASSERT_EQ(harness.running_sequences().size(), 1u);
   EXPECT_EQ(harness.running_sequences()[0], seq1);
   EXPECT_TRUE(seq1->has_any_blocks());
-  EXPECT_EQ(seq1->kv_state().shared_tokens_num(), kHitEnd);
+  EXPECT_EQ(seq1->kv_state().prefix_cached_tokens(), kHitEnd);
   EXPECT_GT(seq1->kv_state().num_blocks(BlockType::SWA), 0u);
   pool.deallocate(req.get());
 }

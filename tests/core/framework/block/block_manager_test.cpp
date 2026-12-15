@@ -654,6 +654,8 @@ TEST_F(BlockManagerPoolTest, DpSelectionCountsEvictablePrefixBlocks) {
   Sequence cached = make_sequence(1, /*prompt_tokens=*/{2, 3, 4});
   cached.set_dp_rank(1);
   ASSERT_TRUE(pool.try_allocate(&cached));
+  cached.kv_state().set_kv_written_tokens_num(
+      cached.kv_state().kv_cache_tokens_num());
   pool.deallocate(&cached);
 
   const std::vector<size_t> free_blocks = pool.num_free_blocks();
@@ -1000,13 +1002,14 @@ TEST_F(BlockManagerPoolTest, AllocateAfterPrefixCacheHitAllocatesSuffixBlocks) {
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(pool.allocate(&cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   pool.deallocate(&cached_seq);
 
   Sequence hit_seq =
       make_sequence(1, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
   ASSERT_TRUE(pool.allocate(&hit_seq, hit_seq.num_tokens()));
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 2);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 2);
   EXPECT_GE(hit_seq.kv_state().current_max_tokens_capacity(),
             hit_seq.num_tokens());
 }
@@ -1053,6 +1056,7 @@ TEST_F(BlockManagerPoolTest, LinearStateMatchesOnlyCheckpointHashes) {
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   const LinearStatePrefixHash checkpoint_hash =
       compute_linear_state_prefix_hash_for_test(
@@ -1066,7 +1070,7 @@ TEST_F(BlockManagerPoolTest, LinearStateMatchesOnlyCheckpointHashes) {
       make_sequence(1, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   const std::vector<size_t> used_blocks_before_miss = pool.num_used_blocks();
   ASSERT_TRUE(allocate_next_linear_chunk(pool, miss_seq));
-  EXPECT_EQ(miss_seq.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(miss_seq.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
   miss_seq.reset();
   EXPECT_EQ(pool.num_used_blocks(), used_blocks_before_miss);
 
@@ -1084,7 +1088,7 @@ TEST_F(BlockManagerPoolTest, LinearStateMatchesOnlyCheckpointHashes) {
       make_sequence(2,
                     /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
   ASSERT_TRUE(allocate_next_linear_chunk(pool, hit_seq));
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
   hit_seq.reset();
 }
 
@@ -1098,16 +1102,17 @@ TEST_F(BlockManagerPoolTest,
   Sequence cached_seq = make_sequence(0, std::vector<int32_t>(7, 7));
   ASSERT_TRUE(pool.allocate(&cached_seq, 4));
   cached_seq.kv_state().set_kv_cache_tokens_num(4);
+  cached_seq.kv_state().set_kv_written_tokens_num(4);
   ASSERT_TRUE(pool.allocate(&cached_seq, 7));
   cached_seq.kv_state().set_kv_cache_tokens_num(7);
+  cached_seq.kv_state().set_kv_written_tokens_num(7);
   pool.deallocate(&cached_seq);
 
   Sequence hit_seq = make_sequence(1, std::vector<int32_t>(7, 7));
   pool.allocate_shared(&hit_seq);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 1u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 1u);
   // LINEAR keeps one restore source. Its vector is not a growing prefix
-  // table, so the shared and cached block counters stay unset.
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  // table, so the cached block counter stays unset.
   EXPECT_EQ(hit_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(hit_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(hit_seq.kv_state().blocks(BlockType::LINEAR).front().is_valid());
@@ -1134,6 +1139,7 @@ TEST_F(BlockManagerPoolTest,
   Sequence cached_seq = make_sequence(0, prompt_tokens);
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   const LinearStatePrefixHash tail_hash =
       compute_linear_state_prefix_hash_for_test(cached_seq.tokens(),
@@ -1148,8 +1154,8 @@ TEST_F(BlockManagerPoolTest,
 
   Sequence hit_seq = make_sequence(1, prompt_tokens);
   pool.allocate_shared(&hit_seq);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 63u);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 63u);
+  EXPECT_EQ(hit_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(hit_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(hit_seq.kv_state().blocks(BlockType::LINEAR).front().is_valid());
   EXPECT_EQ(hit_seq.kv_state().kv_cache_tokens_num(), 8064u);
@@ -1177,13 +1183,14 @@ TEST_F(BlockManagerPoolTest,
   Sequence cached_seq = make_sequence(0, prompt_tokens);
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   cached_seq.reset();
 
   Sequence no_state_seq = make_sequence(1, prompt_tokens);
   pool.allocate_shared(&no_state_seq);
-  EXPECT_EQ(no_state_seq.kv_state().shared_blocks_num(BlockType::KV), 0u);
-  EXPECT_EQ(no_state_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(no_state_seq.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
+  EXPECT_EQ(no_state_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   no_state_seq.reset();
 
   // Publishing the actual 8192-token state enables reuse only through that
@@ -1199,8 +1206,8 @@ TEST_F(BlockManagerPoolTest,
 
   Sequence checkpoint_seq = make_sequence(2, prompt_tokens);
   pool.allocate_shared(&checkpoint_seq);
-  EXPECT_EQ(checkpoint_seq.kv_state().shared_blocks_num(BlockType::KV), 64u);
-  EXPECT_EQ(checkpoint_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(checkpoint_seq.kv_state().prefix_cached_blocks(BlockType::KV), 64u);
+  EXPECT_EQ(checkpoint_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(checkpoint_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(
       checkpoint_seq.kv_state().blocks(BlockType::LINEAR).front().is_valid());
@@ -1227,6 +1234,7 @@ TEST_F(BlockManagerPoolTest,
   for (const size_t target : {4096u, 8192u, 12288u}) {
     ASSERT_TRUE(pool.allocate(&cached_seq, target));
     cached_seq.kv_state().set_kv_cache_tokens_num(target);
+    cached_seq.kv_state().set_kv_written_tokens_num(target);
   }
   pool.deallocate(&cached_seq);
 
@@ -1234,8 +1242,9 @@ TEST_F(BlockManagerPoolTest,
   // Linear stride equals the KV block size, so that boundary is restorable.
   Sequence intermediate_seq = make_sequence(1, std::vector<int32_t>(4097, 7));
   pool.allocate_shared(&intermediate_seq);
-  EXPECT_EQ(intermediate_seq.kv_state().shared_blocks_num(BlockType::KV), 32u);
-  EXPECT_EQ(intermediate_seq.kv_state().shared_blocks_num(BlockType::LINEAR),
+  EXPECT_EQ(intermediate_seq.kv_state().prefix_cached_blocks(BlockType::KV),
+            32u);
+  EXPECT_EQ(intermediate_seq.kv_state().num_cached_blocks(BlockType::LINEAR),
             0u);
   EXPECT_EQ(intermediate_seq.kv_state().kv_cache_tokens_num(), 4096u);
   ASSERT_EQ(intermediate_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
@@ -1246,8 +1255,8 @@ TEST_F(BlockManagerPoolTest,
   // The 8192 boundary is published by the following grow and is reusable too.
   Sequence checkpoint_seq = make_sequence(2, std::vector<int32_t>(8193, 7));
   pool.allocate_shared(&checkpoint_seq);
-  EXPECT_EQ(checkpoint_seq.kv_state().shared_blocks_num(BlockType::KV), 64u);
-  EXPECT_EQ(checkpoint_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(checkpoint_seq.kv_state().prefix_cached_blocks(BlockType::KV), 64u);
+  EXPECT_EQ(checkpoint_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(checkpoint_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(
       checkpoint_seq.kv_state().blocks(BlockType::LINEAR).front().is_valid());
@@ -1277,14 +1286,16 @@ TEST_F(BlockManagerPoolTest,
   Sequence cached_seq = make_sequence(0, prompt_tokens);
   ASSERT_TRUE(pool.allocate(&cached_seq, 8064));
   cached_seq.kv_state().set_kv_cache_tokens_num(8064);
+  cached_seq.kv_state().set_kv_written_tokens_num(8064);
   ASSERT_TRUE(pool.allocate(&cached_seq, cached_seq.num_tokens()));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.deallocate(&cached_seq);
 
   Sequence hit_seq = make_sequence(1, prompt_tokens);
   pool.allocate_shared(&hit_seq);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 63u);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 63u);
+  EXPECT_EQ(hit_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(hit_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(hit_seq.kv_state().blocks(BlockType::LINEAR).front().is_valid());
   EXPECT_EQ(hit_seq.kv_state().kv_cache_tokens_num(), 8064u);
@@ -1300,6 +1311,7 @@ TEST_F(BlockManagerPoolTest,
   Sequence cached_seq = make_sequence(0, std::vector<int32_t>(8, 7));
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   cached_seq.reset();
 
@@ -1319,9 +1331,9 @@ TEST_F(BlockManagerPoolTest,
 
   Sequence hit_seq = make_sequence(2, prompt_tokens);
   pool.allocate_shared(&hit_seq);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
   EXPECT_EQ(hit_seq.kv_state().kv_cache_tokens_num(), 8u);
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::LINEAR), 0u);
+  EXPECT_EQ(hit_seq.kv_state().num_cached_blocks(BlockType::LINEAR), 0u);
   ASSERT_EQ(hit_seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_TRUE(hit_seq.kv_state().blocks(BlockType::LINEAR).front().is_valid());
   hit_seq.reset();
@@ -1350,6 +1362,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   const LinearStatePrefixHash tail_hash =
       compute_linear_state_prefix_hash_for_test(
@@ -1366,7 +1379,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
   Sequence exact_seq =
       make_sequence(1, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_next_linear_chunk(pool, exact_seq));
-  EXPECT_EQ(exact_seq.kv_state().shared_blocks_num(BlockType::KV), 0u);
+  EXPECT_EQ(exact_seq.kv_state().prefix_cached_blocks(BlockType::KV), 0u);
   exact_seq.reset();
 }
 
@@ -1391,6 +1404,7 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
       make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   const LinearStatePrefixHash tail_hash =
       compute_linear_state_prefix_hash_for_test(
@@ -1407,7 +1421,7 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
   Sequence hit_seq =
       make_sequence(1, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(allocate_next_linear_chunk(pool, hit_seq));
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
   ASSERT_EQ(hit_seq.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_TRUE(hit_seq.kv_state().blocks(BlockType::LINEAR)[0].is_valid());
   hit_seq.reset();
@@ -1423,6 +1437,7 @@ TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
   ASSERT_TRUE(pool.allocate(&sequence, 4));
   Batch batch(&sequence);
   sequence.kv_state().set_kv_cache_tokens_num(4);
+  sequence.kv_state().set_kv_written_tokens_num(4);
   const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
   const Block retained_old_read =
       sequence.kv_state().blocks(BlockType::LINEAR)[0];
@@ -1452,6 +1467,7 @@ TEST_F(BlockManagerPoolTest, PrefixMountSurvivesAllocationFailureAndRetry) {
   Sequence cached = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached));
   cached.kv_state().set_kv_cache_tokens_num(8);
+  cached.kv_state().set_kv_written_tokens_num(8);
   pool.cache(&cached);
   const int32_t source_id =
       insert_linear_state_checkpoint(leaf, cached.block_hashes(4)[1]);
@@ -1506,6 +1522,7 @@ TEST_F(BlockManagerPoolTest, PrefixUsesDeepestSparseLinearStateCheckpoint) {
     Sequence cached_seq = make_sequence(0, prompt_tokens);
     ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
     cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+    cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
     // Cache KV blocks through normal flow.
     pool.cache(&cached_seq);
     cached_seq.reset();
@@ -1533,7 +1550,7 @@ TEST_F(BlockManagerPoolTest, PrefixUsesDeepestSparseLinearStateCheckpoint) {
     ASSERT_TRUE(allocate_next_linear_chunk(pool, hit_seq));
     // Verify that KV cache correctly matches the deepest checkpoint.
     EXPECT_EQ(hit_seq.kv_state().kv_cache_tokens_num(), expected_tokens);
-    EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV),
+    EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV),
               expected_tokens / kCanonicalBlockSize);
     // Linear blocks structure is implementation detail; only verify allocation
     // succeeded.
@@ -1566,6 +1583,8 @@ TEST_F(BlockManagerPoolTest, LinearStateCheckpointCannotExceedKVMatch) {
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, short_cached_seq));
   short_cached_seq.kv_state().set_kv_cache_tokens_num(
       short_cached_seq.num_tokens());
+  short_cached_seq.kv_state().set_kv_written_tokens_num(
+      short_cached_seq.num_tokens());
   pool.cache(&short_cached_seq);
   short_cached_seq.reset();
 
@@ -1594,7 +1613,7 @@ TEST_F(BlockManagerPoolTest, LinearStateCheckpointCannotExceedKVMatch) {
   Sequence hit_seq =
       make_sequence(2, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 17});
   ASSERT_TRUE(allocate_next_linear_chunk(pool, hit_seq));
-  EXPECT_EQ(hit_seq.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(hit_seq.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
   hit_seq.reset();
 }
 
@@ -1619,6 +1638,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached_seq));
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
+  cached_seq.kv_state().set_kv_written_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   const LinearStatePrefixHash inner_hash =
       compute_linear_state_prefix_hash_for_test(
@@ -1642,7 +1662,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
                     /*prompt_tokens=*/{
                         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
   ASSERT_TRUE(allocate_next_linear_chunk(pool, exact_seq));
-  EXPECT_EQ(exact_seq.kv_state().shared_blocks_num(BlockType::KV), 2u);
+  EXPECT_EQ(exact_seq.kv_state().prefix_cached_blocks(BlockType::KV), 2u);
   exact_seq.reset();
 }
 

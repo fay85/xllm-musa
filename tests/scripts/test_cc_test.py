@@ -287,11 +287,9 @@ endforeach()
             "npu_attention_test",
             "deepseek_v4_eplb_load_utils_test",
             "deepseek_v4_eplb_test",
-        )
-        npu_targets = (
             "npu_deepseek_v4_indexer_test",
-            "npu_linear_w8a8_dynamic_test",
         )
+        npu_targets = ("npu_linear_w8a8_dynamic_test",)
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir)
             build = source / "build"
@@ -356,7 +354,12 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                         self.assertIn("cpu", properties.get("LABELS", []))
                         self.assertTrue(properties.get("RUN_SERIAL"))
                     elif test["name"].startswith(
-                        ("AttentionTest.", "DeepseekV4EplbTest.", "DeepseekV4EplbLoadUtilsTest.")
+                        (
+                            "AttentionTest.",
+                            "DeepseekV4EplbTest.",
+                            "DeepseekV4EplbLoadUtilsTest.",
+                            "DeepseekV4IndexerTest.",
+                        )
                     ):
                         self.assertIn("cpu", properties.get("LABELS", []))
                         self.assertFalse(properties.get("RUN_SERIAL", False))
@@ -447,7 +450,6 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "dflash2_grouped_conv_test",
         )
         device_targets = (
-            "mm_embedding_roundtrip_test",
             "basic_host_kv_transfer_test",
             "hierarchy_kv_cache_transfer_test",
             "sampler_filter_mask_test",
@@ -455,7 +457,6 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "kv_cache_test",
             "scheduler_test",
             "decode_input_builder_test",
-            "mtp_async_state_test",
             "mtp_async_input_builder_test",
             "eplb_executor_test",
             "npu_linear_state_lifecycle_test",
@@ -463,10 +464,8 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "mtp_host_offload_test",
             "acl_graph_executor_test",
             "worker_service_test",
-            "dit_tensor_sources_test",
             "py_causal_lm_test",
             "attention_metadata_builder_test",
-            "npu_deepseek_v4_indexer_test",
             "npu_linear_w8a8_dynamic_test",
             "npu_xllm_ops_test",
             "glm5_next_moe_test",
@@ -477,6 +476,11 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "embedding_receive_pool_test",
             "embedding_receive_coordinator_test",
             "embedding_delivery_manager_test",
+            "linear_prefix_admission_policy_test",
+            "mm_embedding_roundtrip_test",
+            "mtp_async_state_test",
+            "dit_tensor_sources_test",
+            "npu_deepseek_v4_indexer_test",
         )
         self.assertTrue(set(cpu_targets).isdisjoint(device_targets))
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/speculative/mtp_async_input_builder.h"
+#include "core/framework/speculative/mtp_async_state.h"
 #include "core/runtime/forward_params.h"
 #include "models/llm/mlu/mtp_topk_state.h"
 #include "models/llm/npu/mtp_topk_state.h"
@@ -900,6 +901,22 @@ TEST(DecodeInputBuilderTest, MakeDecodeBatchContextRejectsEmptyBlockTables) {
   EXPECT_DEATH(make_decode_batch_context(input),
                "host block_tables must be defined");
 }
+
+#if defined(USE_NPU)
+TEST(MtpAsyncStateTest, BuildsPinnedZeroFilledSpecVerifyControlBlockTable) {
+  const torch::Tensor control =
+      mtp_async::make_speculative_verify_control_block_table(
+          /*num_sequences=*/3, /*block_table_capacity=*/17);
+
+  EXPECT_TRUE(control.device().is_cpu());
+  EXPECT_TRUE(control.is_pinned());
+  EXPECT_EQ(control.scalar_type(), torch::kInt32);
+  EXPECT_EQ(control.dim(), 2);
+  EXPECT_EQ(control.size(0), 3);
+  EXPECT_EQ(control.size(1), 17);
+  EXPECT_EQ(control.count_nonzero().item<int64_t>(), 0);
+}
+#endif
 
 TEST(MtpTopkInputBuilderTest, SelectsSampledRowsForNextDraftStep) {
   const torch::Tensor topk_indices =
