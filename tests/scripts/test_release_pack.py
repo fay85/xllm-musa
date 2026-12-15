@@ -205,6 +205,59 @@ class ReleasePackTest(unittest.TestCase):
             self.assertNotIn("xllm_ops", version)
             self.assertNotIn("flash-linear-attention", version)
 
+    def test_musa_release_pack_contains_mate_cache_and_env_script(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            extdir = os.path.join(root, "ext")
+            cmake_dir = os.path.join(root, "cmake")
+            dist_dir = os.path.join(root, "dist")
+            workspace = os.path.join(root, "mate-workspace")
+            cache_dir = os.path.join(workspace, ".cache", "mate", "0.2.8", "mp31", "cached_ops")
+            wheel_name = "xllm_musa_torch2_9_0-0.12.0-cp310-cp310-linux_x86_64.whl"
+            wheel_path = os.path.join(dist_dir, wheel_name)
+            _write(wheel_path, "MUSA wheel")
+            _write_mooncake_inputs(root, extdir, cmake_dir, root)
+            _write(os.path.join(cache_dir, "fmha_fwd", "kernel.so"), "compiled kernel")
+            _write(os.path.join(cache_dir, "tmp", "in-progress.lock"), "")
+            _write(os.path.join(root, "mate-aot", "prebuilt", "prebuilt.so"), "MATE AOT kernel")
+            build_cache = os.path.join(
+                cmake_dir, "xllm", "core", "kernels", "musa", "aot", ".cache", "mate", "0.2.8", "mp31", "cached_ops"
+            )
+            _write(os.path.join(build_cache, "bf16", "kernel.so"), "BF16 compiled kernel")
+            _write(os.path.join(build_cache, "fp8", "kernel.so"), "FP8 compiled kernel")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"LD_LIBRARY_PATH": root, "MATE_WORKSPACE_BASE": workspace, "MATE_MUSA_ARCH_LIST": "3.1"},
+                ),
+                mock.patch.object(release_pack.importlib.metadata, "version", return_value="0.2.8.post2"),
+                mock.patch.object(
+                    release_pack.importlib.metadata,
+                    "distribution",
+                    return_value=mock.Mock(locate_file=lambda _: os.path.join(root, "mate-aot")),
+                ),
+                mock.patch.object(self.pack, "_write_pack_version_file", return_value="xllm_version.txt"),
+            ):
+                pack_dir = self.pack.collect_xllm_release_pack(root, extdir, cmake_dir, "musa", dist_dir, wheel_path)
+
+            relative_cache = ".cache/mate/0.2.8/mp31/cached_ops"
+            self.assertTrue(os.path.isfile(os.path.join(pack_dir, relative_cache, "fmha_fwd", "kernel.so")))
+            self.assertTrue(os.path.isfile(os.path.join(pack_dir, relative_cache, "prebuilt", "prebuilt.so")))
+            for dtype in ("bf16", "fp8"):
+                self.assertTrue(os.path.isfile(os.path.join(pack_dir, relative_cache, dtype, "kernel.so")))
+            self.assertFalse(os.path.exists(os.path.join(pack_dir, relative_cache, "tmp")))
+            with open(os.path.join(pack_dir, relative_cache, "xllm_cache.json"), encoding="utf-8") as manifest:
+                self.assertEqual(json.load(manifest)["toolchain"]["mate"], "0.2.8.post2")
+            env_script = os.path.join(pack_dir, "env.sh")
+            self.assertTrue(os.access(env_script, os.X_OK))
+            with open(env_script, encoding="utf-8") as script:
+                self.assertIn(
+                    'export MATE_WORKSPACE_BASE="${MATE_WORKSPACE_BASE:-$MUSA_XLLM_PACK_ROOT}"', script.read()
+                )
+            with tarfile.open(pack_dir + ".tar.gz") as archive:
+                names = set(archive.getnames())
+            self.assertIn(f"xllm_pack/{relative_cache}/fmha_fwd/kernel.so", names)
+            self.assertIn("xllm_pack/env.sh", names)
+
     def test_release_strip_removes_debug_sections_from_shipped_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as package_dir:
             sources = {

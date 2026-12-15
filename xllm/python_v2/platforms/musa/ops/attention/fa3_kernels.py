@@ -14,7 +14,34 @@
 
 """MUSA paged-cache writes with persistent graph input addresses."""
 
+import importlib.metadata
+import json
+import os
+from functools import cache
+from pathlib import Path
+
 import torch
+
+from scripts.logger import logger
+
+
+@cache
+def initialize_attention_cache() -> None:
+    """Use validated release-pack libraries through MATE's AOT loader."""
+    workspace = Path(os.environ.get("MATE_WORKSPACE_BASE", str(Path.home())))
+    if not any((workspace / ".cache" / "mate").glob("*/*/cached_ops/xllm_cache.json")):
+        return
+    from mate.jit import env as jit_env
+
+    manifest = jit_env.MATE_JIT_DIR / "xllm_cache.json"
+    if not manifest.is_file():
+        return
+    with manifest.open(encoding="utf-8") as source:
+        toolchain = json.load(source)["toolchain"]
+    if any(importlib.metadata.version(name) != version for name, version in toolchain.items()):
+        raise RuntimeError("MUSA attention pack cache does not match the installed MATE/PyTorch toolchain")
+    jit_env.MATE_AOT_DIR = jit_env.MATE_JIT_DIR
+    logger.info("Loading MUSA attention AOT cache: %s", jit_env.MATE_AOT_DIR)
 
 
 def prepare_paged_query(q: torch.Tensor, cache_dtype: torch.dtype) -> torch.Tensor:

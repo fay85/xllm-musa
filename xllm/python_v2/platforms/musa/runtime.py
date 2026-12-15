@@ -31,6 +31,9 @@ def initialize_runtime() -> None:
     global _INITIALIZED
     if _INITIALIZED:
         return
+    from .ops.attention.fa3_kernels import initialize_attention_cache
+
+    initialize_attention_cache()
     for registration in MUSA_REGISTRATIONS:
         register_pipeline("musa", registration)
     _INITIALIZED = True

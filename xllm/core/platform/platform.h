@@ -105,7 +105,7 @@ class Platform final {
   static constexpr bool supports_compact_host_kv_transfer() { return is_mlu(); }
 
   static constexpr GraphCaptureSizeUnit graph_capture_size_unit() {
-    if (is_mlu()) {
+    if (is_mlu() || is_musa()) {
       return GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK;
     }
     if (is_npu()) {

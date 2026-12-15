@@ -11,16 +11,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Assemble the xllm release directory consumed as xllm_pack/.
+"""Assemble a device release directory consumed as xllm_pack/.
 
-Both MLU and NPU packs contain the xllm wheel and its matching Mooncake
-runtime. The NPU pack also includes the CANN ``opp/vendors`` archive and
-the flash-linear-attention wheel.
+All device packs contain the xllm wheel and its matching Mooncake runtime. The
+NPU pack includes the CANN ``opp/vendors`` archive and flash-linear-attention
+wheel; the MUSA pack includes the versioned MATE JIT cache when available.
 """
 
 import datetime
 import glob
 import hashlib
+import importlib.metadata
 import json
 import os
 import platform
@@ -29,6 +30,8 @@ import shutil
 import stat
 import subprocess
 import tarfile
+
+from packaging.version import InvalidVersion, Version
 
 from scripts.build_support.utils import (
     _get_cann_version_info,
@@ -521,6 +524,64 @@ def _stage_vendors_archive(base_dir: str, output_dir: str, device: str) -> str:
     return archive_path
 
 
+def _write_musa_pack_env(pack_dir: str) -> None:
+    """Make the bundled MATE JIT cache the default workspace for this pack."""
+    path = os.path.join(pack_dir, "env.sh")
+    with open(path, "w", encoding="utf-8") as script:
+        script.write(
+            "#!/usr/bin/env bash\n"
+            'MUSA_XLLM_PACK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export MATE_WORKSPACE_BASE="${MATE_WORKSPACE_BASE:-$MUSA_XLLM_PACK_ROOT}"\n'
+        )
+    os.chmod(path, 0o755)
+
+
+def _stage_musa_mate_jit_cache(pack_dir: str, cmake_dir: str) -> str:
+    """Copy compiled MATE JIT artifacts into the workspace-relative cache path."""
+    try:
+        mate_version = Version(importlib.metadata.version("mate")).base_version
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion) as error:
+        raise RuntimeError("MATE must be importable to package the MUSA JIT cache") from error
+
+    arch_list = os.environ.get("MATE_MUSA_ARCH_LIST", "3.1").split()
+    if not arch_list or any(not re.fullmatch(r"\d+\.\d+", arch) for arch in arch_list):
+        raise RuntimeError(f"Invalid MATE_MUSA_ARCH_LIST for release pack: {arch_list}")
+    arch_key = "_".join(sorted({f"mp{major}{minor}" for major, minor in (arch.split(".") for arch in arch_list)}))
+    workspace = os.environ.get("MATE_WORKSPACE_BASE", os.path.expanduser("~"))
+    relative_cache = os.path.join(".cache", "mate", mate_version, arch_key, "cached_ops")
+    destination = os.path.join(pack_dir, relative_cache)
+    os.makedirs(destination, exist_ok=True)
+    mate_aot = importlib.metadata.distribution("mate").locate_file("mate/data/aot")
+    if os.path.isdir(mate_aot):
+        shutil.copytree(mate_aot, destination, dirs_exist_ok=True)
+    workspaces = (os.path.join(cmake_dir, "xllm", "core", "kernels", "musa", "aot"), workspace)
+    for cache_workspace in dict.fromkeys(os.path.realpath(path) for path in workspaces):
+        source = os.path.join(cache_workspace, relative_cache)
+        if not os.path.isdir(source):
+            continue
+        shutil.copytree(
+            source,
+            destination,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("tmp", "*.lock", "*.tmp"),
+        )
+        logger.info("Collected MATE JIT cache: %s", source)
+    with os.scandir(destination) as entries:
+        has_artifacts = next(entries, None) is not None
+    if not has_artifacts:
+        shutil.rmtree(destination)
+        logger.warning("MATE JIT cache contains no compiled artifacts")
+        return ""
+    toolchain = {
+        name: importlib.metadata.version(name)
+        for name in ("mate", "mate-mubin", "apache-tvm-ffi", "torch", "torch_musa")
+    }
+    with open(os.path.join(destination, "xllm_cache.json"), "w", encoding="utf-8") as manifest:
+        json.dump({"toolchain": toolchain}, manifest, sort_keys=True)
+    logger.info("Packed MATE JIT cache for MATE %s, MUSA %s: %s", mate_version, arch_key, destination)
+    return destination
+
+
 def collect_xllm_release_pack(
     base_dir: str,
     extdir: str,
@@ -529,8 +590,8 @@ def collect_xllm_release_pack(
     dist_dir: str,
     wheel_path: str,
 ) -> str:
-    """Assemble the NPU or MLU release pack from the completed wheel build."""
-    if device not in ("npu", "mlu"):
+    """Assemble a device release pack from the completed wheel build."""
+    if device not in ("npu", "mlu", "musa"):
         logger.info(f"Skip xllm release pack for device={device}.")
         return ""
 
@@ -544,6 +605,9 @@ def collect_xllm_release_pack(
         shutil.copy2(wheel_path, wheel_destination)
 
         flash_wheel = ""
+        if device == "musa":
+            _stage_musa_mate_jit_cache(pack_dir, cmake_dir)
+            _write_musa_pack_env(pack_dir)
         if device == "npu":
             ops_dir = os.path.join(base_dir, "third_party", "xllm_ops")
             flash_wheel = _select_newest_file(

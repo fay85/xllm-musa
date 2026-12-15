@@ -103,9 +103,12 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   const auto& execution_config = ExecutionConfig::get_instance();
   if (!execution_config.graph_capture_sizes().empty()) {
     std::vector<int32_t> capture_sizes =
-        runtime::get_decode_graph_capture_sizes(options_, tokens_per_sequence);
-    // Pass effective shapes through the existing model config, not a second
-    // Python implementation of query rounding / capacity normalization.
+        Platform::graph_capture_size_unit() ==
+                GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK
+            ? execution_config.graph_capture_sizes()
+            : runtime::get_decode_graph_capture_sizes(options_,
+                                                      tokens_per_sequence);
+    // Request buckets are converted to runner layouts by the backend.
     executor_config[/*key=*/"graph_capture_sizes"] = std::move(capture_sizes);
   }
   const auto executor_class = use_v2 ? "PythonV2Executor" : "ModelExecutor";

@@ -126,7 +126,8 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
   // more profile here, such as token_budget profile and decode length
   // prediction.
 
-#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU) || \
+    defined(USE_MUSA)
   const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
   const bool collect_only = execution_config.enable_static_kernel() &&
                             execution_config.enable_graph() &&
@@ -148,22 +149,10 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
       LOG(INFO) << "Skipping eager warmup for decode-only instance";
     } else {
       warmup_for_eager();
+#elif defined(USE_MUSA)
+    } else if (!execution_config.disable_graph_warmup()) {
+      warmup_for_graph();
 #endif
-    }
-  }
-#endif
-#if defined(USE_MUSA)
-  const auto& execution_config = ExecutionConfig::get_instance();
-  if (ModelConfig::is_python_v2_model_impl(
-          ModelConfig::get_instance().model_impl()) &&
-      execution_config.enable_graph() &&
-      (options_.instance_role() == InstanceRole::DEFAULT ||
-       options_.instance_role() == InstanceRole::DECODE)) {
-    if (execution_config.disable_graph_warmup()) {
-      LOG(INFO)
-          << "MUSA graph warmup disabled; decode will use eager execution";
-    } else {
-      warmup_decode_for_graph();
     }
   }
 #endif
@@ -918,6 +907,26 @@ void ProfileManager::warmup_prefill_for_graph() {
     }
     prefill_tokens = std::min(prefill_tokens, per_group_cap);
   }
+  const int32_t block_size = block_manager_pool_->block_size();
+  CHECK_GT(block_size, 0);
+  const auto available_blocks = block_manager_pool_->num_available_blocks();
+  if (prefill_tokens <= 0 || model_args.vocab_size() <= 2) {
+    LOG(INFO) << "Skipping prefill warmup because model metadata is incomplete";
+    return;
+  }
+  const size_t capacity =
+      available_blocks.empty()
+          ? 0
+          : *std::max_element(available_blocks.begin(), available_blocks.end());
+  prefill_tokens = static_cast<int32_t>(std::min<int64_t>(
+      prefill_tokens,
+      static_cast<int64_t>(std::min<size_t>(capacity, prefill_tokens)) *
+          block_size));
+  if (prefill_tokens == 0) {
+    LOG(INFO)
+        << "Skipping prefill warmup because no cache blocks are available";
+    return;
+  }
   double prefill_latency = run_request(prefill_tokens,
                                        /*prefix_length=*/0,
                                        /*batch_size=*/1,
@@ -951,6 +960,21 @@ void ProfileManager::warmup_decode_for_graph() {
                                   ::xllm::ExecutionConfig::get_instance()
                                       .acl_graph_decode_batch_size_limit())),
             static_cast<uint32_t>(std::max<int32_t>(1, options_.dp_size()))));
+  }
+  if (!ExecutionConfig::get_instance().enable_graph()) {
+    constexpr int32_t kMinDecodeSeqLen = 2;
+    const int64_t required_context =
+        static_cast<int64_t>(
+            decode_graph_warmup_plan_.warmup_config.num_speculative_tokens) +
+        kMinDecodeSeqLen;
+    if (max_context_len >= required_context && model_args.vocab_size() > 2 &&
+        measure_graph_decode_capacity(/*configured_max_seqs=*/1,
+                                      kMinDecodeSeqLen) > 0) {
+      const double latency = run_graph_decode_request({kMinDecodeSeqLen});
+      LOG(INFO) << "Eager decode warmup completed: latency=" << latency
+                << " ms";
+    }
+    return;
   }
   const auto& warmup_config = decode_graph_warmup_plan_.warmup_config;
   const auto& global_sizes = warmup_config.global_warmup_batch_sizes;

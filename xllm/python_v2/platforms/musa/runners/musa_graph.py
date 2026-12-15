@@ -45,6 +45,39 @@ class CapturedGraph(Protocol):
 Capture = Callable[[Callable[[], StageOutput]], tuple[CapturedGraph, StageOutput]]
 
 
+def decode_graph_capture_sizes(config: dict[str, object], query_width: int) -> tuple[int, ...]:
+    """Convert DP-local request buckets to this runner's token rows."""
+    dp_size = int(config.get("dp_size", 1))
+    if dp_size <= 0:
+        raise ValueError("dp_size must be positive")
+    request_capacity = int(config["max_seqs_per_batch"]) // dp_size
+    target_width = query_width
+    draft_steps = int(config.get("num_draft_steps", 1))
+    if bool(config.get("is_draft_engine", False)) and query_width == 1 and draft_steps > 1:
+        target_width = draft_steps + 1
+    max_requests = min(request_capacity, int(config.get("max_tokens_per_batch", 256)) // target_width)
+    configured = config.get("graph_capture_sizes", ())
+    if configured:
+        if not isinstance(configured, Sequence) or any(type(size) is not int or size <= 0 for size in configured):
+            raise ValueError("graph_capture_sizes must contain positive request counts")
+        requests = sorted({size for size in configured if size <= max_requests})
+        if not requests:
+            raise ValueError("graph_capture_sizes exceeds MUSA decode capacity")
+    else:
+        ranges = (
+            ((1, 8, 1), (10, 32, 2), (40, 64, 4), (72, 256, 8), (272, request_capacity, 16))
+            if target_width > 1
+            else ((1, 2, 1), (4, 12, 4), (16, 256, 8), (272, 496, 16), (512, request_capacity, 32))
+        )
+        requests = [
+            size for first, last, step in ranges for size in range(first, min(last + 1, request_capacity), step)
+        ]
+        if request_capacity > 0:
+            requests.append(request_capacity)
+        requests = [size for size in requests if size <= max_requests]
+    return tuple(size * query_width for size in requests)
+
+
 @dataclass
 class _GraphEntry:
     inputs: ModelInput

@@ -21,15 +21,18 @@ from typing import Protocol
 import torch
 import torch.nn as nn
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
 from xllm.python_v2.model_executor.runtime_input import RuntimeInput
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
-from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
+from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.registrations import DFLASH2_REGISTRATION, QWEN3_5_MTP_REGISTRATION
+from xllm.python_v2.platforms.musa.runners.musa_graph import decode_graph_capture_sizes
+from xllm.python_v2.utils.utils import merge_text_config
 
 
 def _optional(value: object) -> torch.Tensor | None:
@@ -210,6 +213,23 @@ class MusaExecutor:
         self._graph_enabled = bool(config.get("enable_graph", False))
         self._graph_warmup_pending = False
         self._cache_binding: tuple[object, ...] | None = None
+        self._kv_caches: tuple[LayerCache, ...] = ()
+        self._attention_warmed_up = False
+        text_config = merge_text_config(config)
+        self._warmup_tokens = int(config.get("max_tokens_per_batch", 256))
+        self._warmup_context = int(text_config.get("max_model_len", text_config.get("max_position_embeddings", 262144)))
+        dp_size = int(config.get("dp_size", 1))
+        if dp_size <= 0:
+            raise ValueError("dp_size must be positive")
+        self._warmup_requests = max(
+            1, min(self._warmup_tokens, (int(config["max_seqs_per_batch"]) + dp_size - 1) // dp_size)
+        )
+        if self._graph_enabled:
+            config["graph_capture_sizes"] = decode_graph_capture_sizes(config, query_width)
+        graph_capture_sizes = tuple(int(size) for size in config.get("graph_capture_sizes", ()))
+        self._warmup_batch_sizes = tuple(
+            sorted({size // query_width for size in graph_capture_sizes if size > 0 and size % query_width == 0})
+        )
         self.executor = ModelExecutor.from_model(model, config, platform="musa")
 
     def bind_kv_caches(self, kv_caches: Sequence[object]) -> None:
@@ -222,6 +242,9 @@ class MusaExecutor:
             for tensor in (cache.key, cache.value, cache.conv, cache.ssm)
         )
         self.executor.bind_kv_caches(caches)
+        self._kv_caches = caches
+        if binding != self._cache_binding:
+            self._attention_warmed_up = False
         if self._graph_enabled and binding != self._cache_binding:
             self.reset_graphs()
         self._cache_binding = binding
@@ -239,7 +262,69 @@ class MusaExecutor:
         self._graph_warmup_pending = False
 
     def warmup(self, inputs: ModelInput) -> None:
+        self._warmup_attention()
         self.executor.warmup(inputs)
+
+    def _warmup_attention(self) -> None:
+        if self._attention_warmed_up:
+            return
+        from xllm.python_v2.platforms.musa.models.qwen3 import Qwen3Attention
+        from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention
+        from xllm.python_v2.platforms.musa.models.qwen3_vl import Qwen3VLVisionAttention
+        from xllm.python_v2.platforms.musa.ops.attention.fa3_warmup import (
+            PACKGQA_WARMUP_TOKENS,
+            AttentionWarmupConfig,
+            warmup_attention,
+        )
+
+        matched_layers = 0
+        for model in self.executor.models.values():
+            for layer in model.modules():
+                if isinstance(layer, (Qwen3Attention, Qwen3_5Attention)):
+                    matched_layers += 1
+                    key = self._kv_caches[layer.layer_id].key
+                    if key is None:
+                        raise ValueError("Attention warmup requires bound KV caches")
+                    context = min(self._warmup_context, layer.cfg.max_position_embeddings)
+                    warmup_attention(
+                        AttentionWarmupConfig(
+                            num_heads=layer.num_heads,
+                            num_kv_heads=layer.num_kv_heads,
+                            head_dim=layer.head_dim,
+                            dtype=layer.q_norm.weight.dtype,
+                            device=key.device,
+                            causal=layer.causal,
+                            window=getattr(layer, "attention_window", None) or (-1, -1),
+                            page_size=key.shape[1],
+                            cache_dtype=key.dtype,
+                        ),
+                        max_query_len=self._warmup_tokens,
+                        max_seq_len=context,
+                        max_requests=self._warmup_requests,
+                        batch_sizes=self._warmup_batch_sizes,
+                    )
+                elif isinstance(layer, Qwen3VLVisionAttention):
+                    matched_layers += 1
+                    weight = layer.qkv.weight
+                    warmup_attention(
+                        AttentionWarmupConfig(
+                            num_heads=layer.num_heads,
+                            num_kv_heads=layer.num_heads,
+                            head_dim=layer.head_dim,
+                            dtype=weight.dtype,
+                            device=weight.device,
+                            causal=False,
+                        ),
+                        max_query_len=PACKGQA_WARMUP_TOKENS,
+                        max_seq_len=PACKGQA_WARMUP_TOKENS,
+                        max_requests=1,
+                    )
+        if not matched_layers:
+            logger.warning(
+                "No supported FA3 attention layers found in %s; model warmup will still run",
+                tuple(type(model).__name__ for model in self.executor.models.values()),
+            )
+        self._attention_warmed_up = True
 
     @torch.inference_mode()
     def execute(self, request: RuntimeInput) -> object:
@@ -293,6 +378,7 @@ class MusaExecutor:
             layer_load_context=load_context,
         )
         if request.is_graph_warmup:
+            self._warmup_attention()
             warmup_output = self.executor.warmup_one(model_input)
             self._graph_warmup_pending = self._graph_enabled
             return warmup_output

@@ -339,31 +339,28 @@ def test_graph_metadata_addresses_and_padding_across_steps() -> None:
 
 
 def test_configured_graph_capture_bucket_covers_smaller_batches() -> None:
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
     config = RunnerConfig(
         torch.device("cpu"),
         enable_graph=True,
         max_seqs_per_batch=4,
         graph_capture_sizes=(4,),
     )
-    builder = _MaskBuilder()
-    pipeline = SingleModelExecutionPipeline(
-        _Model(),
-        (builder,),
-        config,
-        NpuRunnerBackendFactory(_capture),
-    )
-    pipeline.warmup(_inputs(requests=4, width=1))
-    assert pipeline.runner.graph_runner is not None
-    assert pipeline.runner.graph_runner.captured_token_capacities == (4,)
+    for factory in (NpuRunnerBackendFactory(_capture), MusaRunnerBackendFactory(_capture)):
+        pipeline = SingleModelExecutionPipeline(_Model(), (_MaskBuilder(),), config, factory)
+        pipeline.warmup(_inputs(requests=4, width=1))
+        assert pipeline.runner.graph_runner is not None
+        assert pipeline.runner.graph_runner.captured_token_capacities == (4,)
 
-    with torch.no_grad():
-        for requests in (1, 2, 3, 4):
-            inputs = _inputs(requests=requests, width=1)
-            output = pipeline.execute(inputs)
-            assert output.shape == (requests,)
-            torch.testing.assert_close(output, inputs.input_ids + inputs.positions)
-            assert pipeline.runner.execution_mode == "graph"
-            assert pipeline.runner.last_graph_rows == 4
+        with torch.no_grad():
+            for requests in (1, 2, 3, 4, 5):
+                inputs = _inputs(requests=requests, width=1)
+                output = pipeline.execute(inputs)
+                assert output.shape == (requests,)
+                torch.testing.assert_close(output, inputs.input_ids + inputs.positions)
+                assert pipeline.runner.execution_mode == ("graph" if requests <= 4 else "eager")
+                assert pipeline.runner.last_graph_rows == (4 if requests <= 4 else None)
 
 
 def test_configured_graph_capture_buckets_use_token_rows() -> None:

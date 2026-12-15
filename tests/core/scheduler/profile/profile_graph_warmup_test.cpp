@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/block/block_manager_pool.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/request/incremental_decoder.h"
@@ -278,13 +279,18 @@ class RecordingProfileEngine final : public Engine {
   std::vector<int32_t> decode_batch_sizes_;
 };
 
-#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU) || \
+    defined(USE_MUSA)
 class LinearProfileGraphWarmupTest
     : public ::testing::TestWithParam<std::tuple<bool, int32_t>> {
  protected:
   void SetUp() override {
     original_scheduler_ = SchedulerConfig::get_instance();
     original_execution_ = ExecutionConfig::get_instance();
+#if defined(USE_MUSA)
+    original_model_config_ = ModelConfig::get_instance();
+    ModelConfig::get_instance().model_impl() = "python_v2";
+#endif
     SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() = 4;
     SchedulerConfig::get_instance().enable_chunked_prefill() = true;
     SchedulerConfig::get_instance().enable_dp_fair_token_budget() = false;
@@ -295,6 +301,9 @@ class LinearProfileGraphWarmupTest
   void TearDown() override {
     SchedulerConfig::get_instance() = original_scheduler_;
     ExecutionConfig::get_instance() = original_execution_;
+#if defined(USE_MUSA)
+    ModelConfig::get_instance() = original_model_config_;
+#endif
   }
 
   ProfileManager::Options options(InstanceRole role,
@@ -308,9 +317,17 @@ class LinearProfileGraphWarmupTest
     return options;
   }
 
+  std::vector<std::vector<int32_t>> expected_prefill_batches(
+      int32_t tokens) const {
+    return {{tokens}};
+  }
+
  private:
   SchedulerConfig original_scheduler_;
   ExecutionConfig original_execution_;
+#if defined(USE_MUSA)
+  ModelConfig original_model_config_;
+#endif
 };
 
 TEST_P(LinearProfileGraphWarmupTest, PrefillWarmupDoesNotSplitIntoChunks) {
@@ -318,8 +335,7 @@ TEST_P(LinearProfileGraphWarmupTest, PrefillWarmupDoesNotSplitIntoChunks) {
       true, InstanceRole::PREFILL, std::get<1>(GetParam()));
   ProfileManager profile_manager(&engine, options(InstanceRole::PREFILL));
 
-  EXPECT_EQ(engine.prefill_batches(),
-            (std::vector<std::vector<int32_t>>{{10}}));
+  EXPECT_EQ(engine.prefill_batches(), expected_prefill_batches(10));
   EXPECT_EQ(engine.decode_sequences(), 0);
   EXPECT_TRUE(engine.all_requests_marked());
   EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
@@ -332,8 +348,7 @@ TEST_P(LinearProfileGraphWarmupTest, PrefillRespectsSequenceLimit) {
   ProfileManager profile_manager(&engine,
                                  options(InstanceRole::PREFILL, 10, 2));
 
-  EXPECT_EQ(engine.prefill_batches(),
-            (std::vector<std::vector<int32_t>>{{10}}));
+  EXPECT_EQ(engine.prefill_batches(), expected_prefill_batches(10));
 }
 
 TEST_P(LinearProfileGraphWarmupTest, EagerWarmupRespectsBackendSupport) {
@@ -341,10 +356,8 @@ TEST_P(LinearProfileGraphWarmupTest, EagerWarmupRespectsBackendSupport) {
   RecordingProfileEngine engine(
       true, InstanceRole::PREFILL, std::get<1>(GetParam()));
   ProfileManager profile_manager(&engine, options(InstanceRole::PREFILL));
-#if defined(USE_NPU)
-  // NPU eager warmup accepts a prefill spanning multiple checkpoints.
-  EXPECT_EQ(engine.prefill_batches(),
-            (std::vector<std::vector<int32_t>>{{10}}));
+#if defined(USE_NPU) || defined(USE_MUSA)
+  EXPECT_EQ(engine.prefill_batches(), expected_prefill_batches(10));
 #else
   EXPECT_TRUE(engine.prefill_batches().empty());
 #endif
@@ -371,8 +384,7 @@ TEST_P(LinearProfileGraphWarmupTest, UnifiedWarmupSeedsDecodeSlots) {
       true, InstanceRole::DEFAULT, std::get<1>(GetParam()), true);
   ProfileManager profile_manager(&engine, options(InstanceRole::DEFAULT));
 
-  EXPECT_EQ(engine.prefill_batches(),
-            (std::vector<std::vector<int32_t>>{{10}}));
+  EXPECT_EQ(engine.prefill_batches(), expected_prefill_batches(10));
   EXPECT_GT(engine.decode_sequences(), 0);
   EXPECT_TRUE(engine.all_requests_marked());
   EXPECT_EQ(engine.block_manager_pool()->num_blocks_in_prefix_cache(),
@@ -392,6 +404,63 @@ TEST_P(LinearProfileGraphWarmupTest, DecodeOnlyWarmupAllocatesWorkingSlots) {
   EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
             (std::vector<size_t>{0}));
 }
+
+#if defined(USE_MUSA)
+TEST_P(LinearProfileGraphWarmupTest, EagerWarmupRespectsInstanceRole) {
+  ExecutionConfig::get_instance().enable_graph() = false;
+  for (bool disable_graph_warmup : {false, true}) {
+    ExecutionConfig::get_instance().disable_graph_warmup() =
+        disable_graph_warmup;
+    for (InstanceRole role : {InstanceRole::DEFAULT, InstanceRole::DECODE}) {
+      RecordingProfileEngine engine(true, role, std::get<1>(GetParam()));
+      ProfileManager profile_manager(&engine, options(role));
+
+      if (role == InstanceRole::DEFAULT && !disable_graph_warmup) {
+        EXPECT_EQ(engine.prefill_batches(), expected_prefill_batches(10));
+      } else {
+        EXPECT_TRUE(engine.prefill_batches().empty());
+      }
+      EXPECT_EQ(engine.decode_sequences(), disable_graph_warmup ? 0 : 1);
+      EXPECT_TRUE(engine.all_requests_marked());
+      EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
+                (std::vector<size_t>{0}));
+    }
+  }
+}
+
+TEST_P(LinearProfileGraphWarmupTest, EagerWarmupFitsAvailableCache) {
+  ExecutionConfig::get_instance().enable_graph() = false;
+  RecordingProfileEngine engine(
+      true, InstanceRole::PREFILL, std::get<1>(GetParam()));
+  const auto available_blocks =
+      engine.block_manager_pool()->num_available_blocks();
+  ASSERT_EQ(available_blocks.size(), 1u);
+  ASSERT_GT(available_blocks.front(), 1u);
+  const size_t held_tokens = (available_blocks.front() - 1) *
+                             engine.block_manager_pool()->block_size();
+  Sequence held =
+      make_sequence(/*index=*/0, std::vector<int32_t>(held_tokens, 1));
+  ASSERT_TRUE(engine.block_manager_pool()->allocate(&held));
+  const auto used_blocks = engine.block_manager_pool()->num_used_blocks();
+
+  ProfileManager profile_manager(&engine, options(InstanceRole::PREFILL));
+
+  EXPECT_EQ(engine.prefill_batches(), expected_prefill_batches(4));
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(), used_blocks);
+  engine.block_manager_pool()->deallocate(&held);
+}
+
+TEST_P(LinearProfileGraphWarmupTest, DisabledGraphWarmupSkipsAllRoles) {
+  ExecutionConfig::get_instance().disable_graph_warmup() = true;
+  for (InstanceRole role :
+       {InstanceRole::DEFAULT, InstanceRole::PREFILL, InstanceRole::DECODE}) {
+    RecordingProfileEngine engine(true, role, std::get<1>(GetParam()));
+    ProfileManager profile_manager(&engine, options(role));
+    EXPECT_TRUE(engine.prefill_batches().empty());
+    EXPECT_EQ(engine.decode_sequences(), 0);
+  }
+}
+#endif
 
 #if defined(USE_MLU)
 TEST_P(LinearProfileGraphWarmupTest, PleGraphWarmupRunsPrefillOnlyAcrossRoles) {
@@ -688,6 +757,11 @@ TEST(GraphWarmupTest, RunsEachConfiguredBatchOnlyWhenWarmupIsEnabled) {
   if (kCaptureSizeUnit == GraphCaptureSizeUnit::UNSUPPORTED) {
     GTEST_SKIP() << "This platform does not support configured capture sizes.";
   }
+  auto& model_config = ModelConfig::get_instance();
+  const ModelConfig saved_model = model_config;
+  if constexpr (Platform::is_musa()) {
+    model_config.model_impl() = "python_v2";
+  }
   auto& config = ExecutionConfig::get_instance();
   const ExecutionConfig saved = config;
   config.enable_graph(true).graph_capture_sizes({3, 4});
@@ -709,6 +783,7 @@ TEST(GraphWarmupTest, RunsEachConfiguredBatchOnlyWhenWarmupIsEnabled) {
     }
   }
   config = saved;
+  model_config = saved_model;
 }
 
 TEST(DecodeGraphWarmupPlanTest, ConvertsPerRankCaptureSizesToGlobalRequests) {
