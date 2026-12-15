@@ -62,6 +62,7 @@ target_link_libraries(dsa_metadata_builder_test
 cc_test(
   NAME
     attention_metadata_builder_test
+  GROUPED
   SRCS
     attention_metadata_builder_test.cpp
   DEPS

@@ -42,6 +42,7 @@ cc_test(
 cc_test(
   NAME
     sampler_filter_mask_test
+  GROUPED
   SRCS
     sampler_filter_mask_test.cpp
   DEPS

@@ -199,6 +199,7 @@ if(USE_NPU)
 
   cc_test(
     NAME dflash2_prelaunch_lifecycle_test
+    GROUPED
     RUN_SERIAL
     SRCS dflash2_prelaunch_lifecycle_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
@@ -213,6 +214,7 @@ if(USE_NPU)
   # Isolate process-wide execution counters and the NPU worker lifecycle.
   cc_test(
     NAME vlm_execution_metrics_test
+    GROUPED
     SRCS vlm_execution_metrics_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
   )
@@ -226,6 +228,7 @@ if(USE_NPU)
   cc_test(
     NAME
       npu_linear_state_lifecycle_test
+    GROUPED
     SRCS
       npu_linear_state_lifecycle_test.cpp
     DEPS
@@ -251,6 +254,7 @@ if(USE_NPU)
   cc_test(
     NAME
       acl_graph_executor_test
+    GROUPED
     SRCS
       acl_graph_executor_test.cpp
     DEPS
@@ -284,6 +288,7 @@ if(USE_NPU)
   cc_test(
     NAME
       acl_graph_task_update_test
+    GROUPED
     RUN_SERIAL
     SRCS
       acl_graph_task_update_test.cpp
@@ -329,6 +334,7 @@ if(USE_NPU OR USE_MLU)
   cc_test(
     NAME
       worker_hierarchy_kv_cache_transfer_test
+    GROUPED
     SRCS
       worker_hierarchy_kv_cache_transfer_test.cpp
     DEPS
@@ -450,6 +456,7 @@ if(USE_NPU OR USE_MLU)
   cc_test(
     NAME
       mtp_host_offload_test
+    GROUPED
     SRCS
       mtp_host_offload_test.cpp
     DEPS

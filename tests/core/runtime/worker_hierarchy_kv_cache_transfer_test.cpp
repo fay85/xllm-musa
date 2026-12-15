@@ -101,11 +101,20 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
                       const ModelArgs& model_args)
       : TestHierarchyWorker(
             options,
+#if defined(USE_NPU)
+            ModelContext(
+                parallel_args,
+                model_args,
+                QuantArgs(),
+                torch::TensorOptions().dtype(torch::kFloat32).device(device),
+                /*context=*/nullptr)) {
+#else
             ModelContext(
                 parallel_args,
                 model_args,
                 QuantArgs(),
                 torch::TensorOptions().dtype(torch::kFloat32).device(device))) {
+#endif
   }
 
   TestHierarchyWorker(const runtime::Options& options, ModelContext context)
@@ -419,11 +428,20 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   std::unique_ptr<Stream> stream = device_->current_stream();
   // Simulated ranks share one device context. Each restore still creates
   // fresh target and draft caches, Host arenas and Store clients.
+#if defined(USE_NPU)
+  const ModelContext model_context(
+      make_single_rank_parallel_args(),
+      model_args,
+      QuantArgs(),
+      torch::TensorOptions().dtype(torch::kFloat32).device(device_->unwrap()),
+      /*context=*/nullptr);
+#else
   const ModelContext model_context(
       make_single_rank_parallel_args(),
       model_args,
       QuantArgs(),
       torch::TensorOptions().dtype(torch::kFloat32).device(device_->unwrap()));
+#endif
   constexpr bool canonical = true;
   if (canonical) {
     cases.emplace_back(SplitCase{1, false, {1, 1, 1, 1, 1, 1, 1, 1}, 2});

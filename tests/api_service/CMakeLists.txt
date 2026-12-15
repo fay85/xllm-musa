@@ -90,6 +90,7 @@ cc_test(
 cc_test(
   NAME
     mm_embedding_roundtrip_test
+  GROUPED
   SRCS
     mm_embedding_roundtrip_test.cpp
   DEPS

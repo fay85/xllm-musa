@@ -31,6 +31,7 @@ cc_test(
 cc_test(
   NAME
     npu_xllm_ops_test
+  GROUPED
   SRCS
     npu_xllm_ops_test.cpp
   DEPS

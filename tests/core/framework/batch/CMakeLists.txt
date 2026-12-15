@@ -24,6 +24,7 @@ target_link_libraries(batch_inflight_blocks_test
 cc_test(
   NAME
     batch_test
+  GROUPED
   SRCS
     batch_test.cpp
     batch_transport_test.cpp
@@ -66,6 +67,7 @@ target_link_libraries(dit_batch_test
 cc_test(
   NAME
     batch_packed_input_test
+  GROUPED
   SRCS
     batch_packed_input_test.cpp
   DEPS

@@ -4,6 +4,7 @@ if(USE_NPU)
   cc_test(
     NAME
       mtp_async_input_builder_test
+    GROUPED
     SRCS
       mtp_async_input_builder_test.cpp
     DEPS
@@ -27,6 +28,7 @@ endif()
 cc_test(
   NAME
     decode_input_builder_test
+  GROUPED
   SRCS
     decode_input_builder_test.cpp
   DEPS
@@ -44,6 +46,7 @@ cc_test(
 cc_test(
   NAME
     mtp_async_state_test
+  GROUPED
   SRCS
     mtp_async_state_test.cpp
     "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/mtp_async_state.cpp"

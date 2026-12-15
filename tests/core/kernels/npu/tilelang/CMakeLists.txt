@@ -43,6 +43,7 @@ cc_test(
 cc_test(
   NAME
     spec_verify_attention_tiling_update_wrapper_test
+  GROUPED
   SRCS
     spec_verify_attention_tiling_update_wrapper_test.cpp
   DEPS

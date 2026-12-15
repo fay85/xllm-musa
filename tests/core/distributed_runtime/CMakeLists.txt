@@ -48,6 +48,7 @@ endif()
 
 cc_test(
   NAME llm_engine_host_transfer_test
+  GROUPED
   SRCS llm_engine_host_transfer_test.cpp comm_channel_failure_test.cpp
   DEPS :distributed_runtime :xllm_server :batch :block GTest::gtest_main
 )

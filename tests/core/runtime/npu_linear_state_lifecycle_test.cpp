@@ -198,11 +198,13 @@ class LifecycleWorker final : public LLMWorkerImpl {
     }
     model_args.layer_types(std::move(layer_types));
     model_args.n_layers(kNumLayers);
-    context_ =
-        ModelContext(parallel_args,
-                     model_args,
-                     QuantArgs(),
-                     torch::TensorOptions().dtype(dtype_).device(device));
+    // LifecycleWorker never invokes ATB ops; pass a null ATB context so
+    // grouped cases do not leak one atb::Context per test fixture.
+    context_ = ModelContext(parallel_args,
+                            model_args,
+                            QuantArgs(),
+                            torch::TensorOptions().dtype(dtype_).device(device),
+                            /*context=*/nullptr);
     auto stream_guard = compute_stream_->set_stream_guard();
     states_ = make_states(device, stride);
     kv_caches_.reserve(kNumLayers);

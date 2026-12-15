@@ -47,6 +47,7 @@ target_link_libraries(kv_cache_estimation_test
 cc_test(
   NAME
     kv_cache_test
+  GROUPED
   SRCS
     kv_cache_test.cpp
   DEPS

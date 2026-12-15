@@ -562,6 +562,131 @@ endforeach()
                 with self.subTest(target=target):
                     self.assertIn("npu_test_environment.cpp", (build / f"{target}.sources").read_text())
 
+    def test_grouped_isolates_death_and_explicit_cases_and_preserves_properties(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            build = source / "build"
+            test_source = source / "grouped_test.cpp"
+            test_source.write_text(
+                "#define TEST(s, c) void s##_##c()\n"
+                "#define TEST_F(s, c) void s##_##c()\n"
+                "#define TEST_P(s, c) void s##_##c()\n"
+                "#define EXPECT_DEATH(stmt, msg) ((void)0)\n"
+                "#define ASSERT_DEATH(stmt, msg) ((void)0)\n"
+                "#define ASSERT_EXIT(stmt, pred, msg) ((void)0)\n"
+                "TEST(Alpha, Normal) {}\n"
+                "TEST_F(Alpha,\n       ExplicitIso) {}\n"
+                'TEST(Alpha, InlineDeath) { EXPECT_DEATH(0, ""); }\n'
+                'TEST(Alpha, InlineExit) { ASSERT_EXIT(0, 0, ""); }\n'
+                'TEST_P(ParamSuite, ParamDeath) { ASSERT_DEATH(0, ""); }\n'
+                "TEST(AlphaDeathTest, SuiteDeath) {}\n"
+                'TEST(Alpha, DISABLED_DeathSkipped) { EXPECT_DEATH(0, ""); }\n'
+                "int main() { return 0; }\n"
+            )
+            (source / "CMakeLists.txt").write_text(
+                f"""cmake_minimum_required(VERSION 3.18)
+project(grouped_test_contract LANGUAGES CXX)
+enable_testing()
+include(GoogleTest)
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+include(cc_test)
+set(BUILD_TESTING ON)
+set(Python_EXECUTABLE "python3")
+add_custom_target(all_tests)
+cc_test(
+  NAME grouped_test
+  GROUPED
+  RUN_SERIAL
+  SRCS grouped_test.cpp
+  ISOLATE_CASES "Alpha.ExplicitIso"
+  ENVIRONMENT "EXAMPLE=value"
+)
+"""
+            )
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True, capture_output=True, text=True)
+            subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True, text=True)
+            result = subprocess.run(
+                ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            tests = {test["name"]: test for test in json.loads(result.stdout)["tests"]}
+            isolated = {
+                "Alpha.InlineDeath",
+                "Alpha.InlineExit",
+                "*/ParamSuite.ParamDeath/*",
+                "AlphaDeathTest.SuiteDeath",
+                "Alpha.ExplicitIso",
+            }
+            self.assertEqual(set(tests), isolated | {"grouped_test"})
+            grouped_cmd = tests["grouped_test"]["command"]
+            self.assertIn("grouped_gtest.py", grouped_cmd[1])
+            self.assertIn("--name", grouped_cmd)
+            exclude_idx = grouped_cmd.index("--exclude")
+            excluded = set(grouped_cmd[exclude_idx + 1].split(":"))
+            self.assertEqual(excluded, isolated)
+            for name, test in tests.items():
+                props = {item["name"]: item["value"] for item in test["properties"]}
+                self.assertEqual(props["LABELS"], ["target:grouped_test"])
+                self.assertEqual(props["ENVIRONMENT"], ["EXAMPLE=value"])
+                self.assertTrue(props["RUN_SERIAL"])
+                self.assertEqual(props["TIMEOUT"], 300)
+                if name == "grouped_test":
+                    self.assertEqual(props["SKIP_RETURN_CODE"], 77)
+                else:
+                    self.assertIn(f"--gtest_filter={name}", test["command"])
+
+            # SHARDS splits grouped execution while preserving ENVIRONMENT.
+            sharded_build = source / "sharded_build"
+            (source / "CMakeLists.txt").write_text(
+                f"""cmake_minimum_required(VERSION 3.18)
+project(sharded_grouped LANGUAGES CXX)
+enable_testing()
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+include(cc_test)
+set(BUILD_TESTING ON)
+set(Python_EXECUTABLE "python3")
+add_custom_target(all_tests)
+cc_test(NAME sharded_test GROUPED SHARDS 2 SRCS grouped_test.cpp ENVIRONMENT "EXAMPLE=value")
+"""
+            )
+            subprocess.run(
+                ["cmake", "-S", str(source), "-B", str(sharded_build)], check=True, capture_output=True, text=True
+            )
+            sharded_res = subprocess.run(
+                ["ctest", "--test-dir", str(sharded_build), "--show-only=json-v1"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            sharded = {test["name"]: test for test in json.loads(sharded_res.stdout)["tests"]}
+            self.assertIn("sharded_test_shard_0", sharded)
+            self.assertIn("sharded_test_shard_1", sharded)
+            for idx in (0, 1):
+                props = {item["name"]: item["value"] for item in sharded[f"sharded_test_shard_{idx}"]["properties"]}
+                self.assertIn("GTEST_TOTAL_SHARDS=2", props["ENVIRONMENT"])
+                self.assertIn(f"GTEST_SHARD_INDEX={idx}", props["ENVIRONMENT"])
+                self.assertIn("EXAMPLE=value", props["ENVIRONMENT"])
+
+            # Reject invalid option combinations.
+            bad_build = source / "bad_build"
+            (source / "CMakeLists.txt").write_text(
+                f"""cmake_minimum_required(VERSION 3.18)
+project(bad_grouped LANGUAGES CXX)
+enable_testing()
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+include(cc_test)
+set(BUILD_TESTING ON)
+add_custom_target(all_tests)
+cc_test(NAME bad_test SRCS grouped_test.cpp ISOLATE_CASES "Alpha.Normal")
+"""
+            )
+            bad = subprocess.run(["cmake", "-S", str(source), "-B", str(bad_build)], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("ISOLATE_CASES requires GROUPED", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -148,6 +148,7 @@ if(USE_NPU OR USE_MLU)
 cc_test(
   NAME
     compact_load_test
+  GROUPED
   SRCS
     host_transfer/compact_load_test.cpp
   DEPS
@@ -158,6 +159,7 @@ cc_test(
 cc_test(
   NAME
     compact_offload_test
+  GROUPED
   SRCS
     host_transfer/compact_offload_test.cpp
   DEPS
@@ -232,6 +234,7 @@ cc_test(
 cc_test(
   NAME
     hierarchy_kv_cache_transfer_test
+  GROUPED
   SRCS
     hierarchy_kv_cache_transfer_test.cpp
   DEPS

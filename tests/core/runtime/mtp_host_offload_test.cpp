@@ -198,11 +198,19 @@ class HierarchyTransferTestWorker : public LLMWorkerImpl {
                               const ModelArgs& model_args)
       : LLMWorkerImpl(parallel_args, device, options) {
     dtype_ = torch::kFloat32;
+#if defined(USE_NPU)
+    context_ = ModelContext(parallel_args,
+                            model_args,
+                            QuantArgs(),
+                            torch::TensorOptions().dtype(dtype_).device(device),
+                            /*context=*/nullptr);
+#else
     context_ =
         ModelContext(parallel_args,
                      model_args,
                      QuantArgs(),
                      torch::TensorOptions().dtype(dtype_).device(device));
+#endif
   }
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape) {
@@ -442,10 +450,18 @@ class ContextLoadingWorker final : public HierarchyTransferTestWorker {
       // Supply the fake draft's identity while retaining the real loading path.
       ModelArgs args = context.get_model_args();
       args.model_type(draft_model_type_);
+#if defined(USE_NPU)
+      context = ModelContext(context.get_parallel_args(),
+                             args,
+                             context.get_quant_args(),
+                             context.get_tensor_options(),
+                             /*context=*/nullptr);
+#else
       context = ModelContext(context.get_parallel_args(),
                              args,
                              context.get_quant_args(),
                              context.get_tensor_options());
+#endif
       context.set_model_impl(draft_model_impl_);
     }
     model_ = std::make_unique<ContextPolicyModel>(context.get_tensor_options());
