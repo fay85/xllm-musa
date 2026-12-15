@@ -910,22 +910,34 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                 gathered1, prev_buf, out_ids, eff_t1);
             // k=2..per_req_q-1: ultra-fast 1-kernel fused argmax + allgather_argmax!
             // cols: k=2,3,4 -> 2,3,4; k=5,6 -> 8,9
-            for (int64_t k = 2; k < per_req_q; ++k) {
-              const int64_t dst_col = (k < 5) ? k : (8 + (k - 5));
-              kernel::musa::v13_dspark_markov_local_pack_argmax(
-                  local_logits.select(1, k), prev_buf, markov_embed_,
-                  markov_head_shard_, markov_vocab_offset_, markov_fp32_logits_,
-                  packed_buf);
-              if (!xllm::musa_allgather_argmax_custom(
-                      tp_group_, packed_buf, prev_buf, out_ids, dst_col)) {
-                torch::Tensor gathered;
-                if (auto cag = xllm::musa_allgather_custom(tp_group_, packed_buf)) {
-                  gathered = cag->view({world, active_reqs, 4});
-                } else {
-                  gathered = tp_group_->allgather_base_sync(packed_buf).view({world, active_reqs, 4});
+            static const bool mk_persist_markov_e =
+                util::get_bool_env("XLLM_DSV41_MK_PERSISTENT_MARKOV", false);
+            if (!(mk_persist_markov_e && per_req_q > 2 &&
+                  xllm::musa_persistent_dspark_markov_ksteps_custom(
+                      tp_group_, local_logits, prev_buf, markov_embed_,
+                      markov_head_shard_, out_ids, markov_vocab_offset_,
+                      /*start_step=*/2, /*num_steps=*/per_req_q - 2,
+                      /*start_dst_col=*/2, /*col_mode=*/1, markov_fp32_logits_))) {
+              for (int64_t k = 2; k < per_req_q; ++k) {
+                const int64_t dst_col = (k < 5) ? k : (8 + (k - 5));
+                kernel::musa::v13_dspark_markov_local_pack_argmax(
+                    local_logits.select(1, k), prev_buf, markov_embed_,
+                    markov_head_shard_, markov_vocab_offset_, markov_fp32_logits_,
+                    packed_buf);
+                if (!xllm::musa_allgather_argmax_custom(
+                        tp_group_, packed_buf, prev_buf, out_ids, dst_col)) {
+                  torch::Tensor gathered;
+                  if (auto cag = xllm::musa_allgather_custom(tp_group_, packed_buf)) {
+                    gathered = cag->view({world, active_reqs, 4});
+                  } else {
+                    gathered = tp_group_->allgather_base_sync(packed_buf).view({world, active_reqs, 4});
+                  }
+                  kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, prev_buf, out_ids, dst_col);
                 }
-                kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, prev_buf, out_ids, dst_col);
               }
+            } else {
+              LOG_FIRST_N(INFO, 6) << "V41_MK_PERSISTENT_MARKOV_W10E_ACTIVE B=" << active_reqs
+                                   << " q=" << per_req_q;
             }
             LOG_FIRST_N(INFO, 6) << "V41_W10E_TREE_2L_ACTIVE B=" << active_reqs
                                  << " q=" << per_req_q << " t0=" << eff_t0 << " t1=" << eff_t1;
@@ -933,6 +945,18 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           }
           // Wave 10D: Pure-Linear 1-Pass (q=5/7/9) Fast Path: ZERO top2, ZERO prob_chain, ZERO b1, ONLY fused argmax!
           if (do_w10d_1pass_lin) {
+            static const bool mk_persist_markov =
+                util::get_bool_env("XLLM_DSV41_MK_PERSISTENT_MARKOV", false);
+            if (mk_persist_markov &&
+                xllm::musa_persistent_dspark_markov_ksteps_custom(
+                    tp_group_, local_logits, prev_buf, markov_embed_,
+                    markov_head_shard_, out_ids, markov_vocab_offset_,
+                    /*start_step=*/0, /*num_steps=*/per_req_q,
+                    /*start_dst_col=*/0, /*col_mode=*/0, markov_fp32_logits_)) {
+              LOG_FIRST_N(INFO, 6) << "V41_MK_PERSISTENT_MARKOV_W10D_ACTIVE B=" << active_reqs
+                                   << " q=" << per_req_q;
+              return out_ids;
+            }
             for (int64_t k = 0; k < per_req_q; ++k) {
               kernel::musa::v13_dspark_markov_local_pack_argmax(
                   local_logits.select(1, k), prev_buf, markov_embed_,

@@ -835,6 +835,23 @@ torch::Tensor fused_moe_ragged_combine(const torch::Tensor& down,
                                        int64_t alignment);
 
 torch::Tensor random_sample(const torch::Tensor& probs);
+torch::Tensor mk_fast_random_sample(const torch::Tensor& probs);
+
+bool mk_fused_temp_topk_topp_sample(
+    torch::Tensor& logits,
+    const torch::Tensor& temperatures,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p,
+    const torch::Tensor& do_sample,
+    torch::Tensor* next_tokens_out);
+
+std::tuple<torch::Tensor, torch::Tensor> mk_fused_rejection_sample_from_logits(
+    const torch::Tensor& target_logits,
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& bonus_token_ids,
+    bool mask_out_rejected_tokens);
+
+
 
 // Returns [B, 2] with rejected suffix positions masked to -1.
 torch::Tensor rejection_sample_target_only_k1(

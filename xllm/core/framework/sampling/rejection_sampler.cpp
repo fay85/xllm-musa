@@ -25,6 +25,10 @@ limitations under the License.
 
 #include "kernels/ops_api.h"
 #include "sampler.h"
+#include <cstdlib>
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 
 #if defined(USE_MUSA)
 namespace xllm::kernel::musa {
@@ -257,6 +261,30 @@ SampleOutput RejectionSampler::forward(const DraftProposal& draft_proposal,
   }
   const torch::Tensor& draft_token_ids = draft_proposal.token_ids();
 
+#if defined(USE_MUSA)
+  {
+    static const bool mk_fused_sampling = []() {
+      const char* e = std::getenv("XLLM_MUSA_MK_FUSED_SAMPLING");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (mk_fused_sampling && all_random_sample_ && !all_greedy_sample_ &&
+        !logprobs_ && !draft_proposal.draft_probs().has_value() &&
+        target_logits.device().type() == torch::kPrivateUse1 &&
+        target_logits.dim() == 3 &&
+        (target_logits.scalar_type() == torch::kBFloat16 ||
+         target_logits.scalar_type() == torch::kFloat32)) {
+      auto [mk_acc, mk_masked] =
+          xllm::kernel::musa::mk_fused_rejection_sample_from_logits(
+              target_logits,
+              draft_token_ids,
+              bonus_token_ids,
+              mask_out_rejected_tokens);
+      SampleOutput mk_out;
+      mk_out.next_tokens = mask_out_rejected_tokens ? mk_masked : mk_acc;
+      return mk_out;
+    }
+  }
+#endif
   // The bonus row is sampled by the target worker and does not participate in
   // random rejection sampling, so drop it before scoring draft positions.
   const torch::Tensor target_draft_logits = target_logits.slice(

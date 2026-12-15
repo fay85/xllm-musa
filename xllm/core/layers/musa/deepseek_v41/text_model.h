@@ -1671,7 +1671,19 @@ class DeepseekV41TextModel final {
   }
 
   torch::Tensor project_logits(const torch::Tensor& input) const {
-    const torch::Tensor local = torch::linear(input, head_);
+    static const int64_t w9o_tgt_pad16_max_m_lg =
+        util::get_int_env("XLLM_DSV41_W9O_TGT_LMHEAD_PAD16_MAX_M", 16);
+    torch::Tensor local;
+    if (w9o_tgt_pad16_max_m_lg > 0 && input.size(0) > 0 &&
+        input.size(0) <= w9o_tgt_pad16_max_m_lg && (input.size(0) % 16) != 0) {
+      const int64_t m_orig = input.size(0);
+      const int64_t m_pad = (m_orig + 15) & ~int64_t{15};
+      torch::Tensor in_pad = torch::zeros({m_pad, input.size(1)}, input.options());
+      in_pad.narrow(0, 0, m_orig).copy_(input);
+      local = torch::linear(in_pad, head_).narrow(0, 0, m_orig);
+    } else {
+      local = torch::linear(input, head_);
+    }
     return deepseek_v41_gather_bf16_bits(
         local, attention_group_, gather_bf16_bits_);
   }

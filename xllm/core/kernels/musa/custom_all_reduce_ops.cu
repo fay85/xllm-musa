@@ -532,6 +532,59 @@ void all_gather_argmax(int64_t handle,
 }
 
 
+void persistent_dspark_markov_ksteps(
+    int64_t handle,
+    torch::Tensor& local_logits,
+    torch::Tensor& prev_ids,
+    torch::Tensor& markov_embed,
+    torch::Tensor& markov_head_shard,
+    torch::Tensor& tokens_out,
+    int64_t vocab_offset,
+    int64_t start_step,
+    int64_t num_steps,
+    int64_t start_dst_col,
+    int64_t col_mode,
+    bool fp32_logits,
+    int64_t registered_buffer,
+    int64_t registered_buffer_size) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(local_logits.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  TORCH_CHECK(local_logits.dim() == 3);
+  const int B = static_cast<int>(local_logits.size(0));
+  const int64_t v_local = local_logits.size(2);
+  TORCH_CHECK(B > 0 && B <= 16);
+  TORCH_CHECK(markov_embed.scalar_type() == torch::kBFloat16 && markov_embed.is_contiguous());
+  TORCH_CHECK(markov_head_shard.scalar_type() == torch::kBFloat16 && markov_head_shard.is_contiguous());
+  TORCH_CHECK(markov_head_shard.size(0) == v_local && markov_head_shard.size(1) == 256);
+  TORCH_CHECK(local_logits.stride(2) == 1);
+  const bool logit_is_bf16 = (local_logits.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(logit_is_bf16 || local_logits.scalar_type() == torch::kFloat32);
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  TORCH_CHECK(buffer != nullptr && registered_buffer_size >= 8 * 1024 * 1024);
+  collective->persistent_dspark_markov_ksteps_1barrier(
+      stream,
+      local_logits.data_ptr(),
+      logit_is_bf16,
+      prev_ids.data_ptr<int64_t>(),
+      markov_embed.data_ptr(),
+      markov_head_shard.data_ptr(),
+      tokens_out.data_ptr<int64_t>(),
+      B,
+      v_local,
+      vocab_offset,
+      local_logits.stride(0),
+      local_logits.stride(1),
+      static_cast<int>(start_step),
+      static_cast<int>(num_steps),
+      static_cast<int>(tokens_out.size(1)),
+      static_cast<int>(start_dst_col),
+      static_cast<int>(col_mode),
+      fp32_logits,
+      buffer,
+      static_cast<size_t>(registered_buffer_size));
+}
+
 void w4a8_combine_ar_mhc(int64_t handle,
                          torch::Tensor& expert_output,
                          torch::Tensor& expert_ids,
@@ -690,6 +743,11 @@ TORCH_LIBRARY(_C_custom_ar, m) {
       "Tensor norm_w, float eps, Tensor! res1_out, Tensor! norm_out, "
       "int reg_buffer, int reg_buffer_sz_bytes) -> ()");
   m.def(
+      "persistent_dspark_markov_ksteps(int fa, Tensor local_logits, Tensor! prev_ids, "
+      "Tensor markov_embed, Tensor markov_head_shard, Tensor! tokens_out, "
+      "int vocab_offset, int start_step, int num_steps, int start_dst_col, "
+      "int col_mode, bool fp32_logits, int reg_buffer, int reg_buffer_sz_bytes) -> ()");
+  m.def(
       "all_gather_argmax(int fa, Tensor packed_in, Tensor! prev_out, "
       "Tensor! tokens_out, int step_col, int reg_buffer, "
       "int reg_buffer_sz_bytes) -> ()");
@@ -726,6 +784,7 @@ TORCH_LIBRARY_IMPL(_C_custom_ar, PrivateUse1, m) {
   m.impl("all_reduce_mhc_post_norm", all_reduce_mhc_post_norm);
   m.impl("reduce_scatter_add_mhc_post_norm", reduce_scatter_add_mhc_post_norm);
   m.impl("all_gather_argmax", all_gather_argmax);
+  m.impl("persistent_dspark_markov_ksteps", persistent_dspark_markov_ksteps);
   m.impl("pair_all_reduce_add", pair_all_reduce_add);
   m.impl("w4a8_combine_ar_mhc", w4a8_combine_ar_mhc);
   m.impl("w4a8_combine_rs_mhc", w4a8_combine_rs_mhc);

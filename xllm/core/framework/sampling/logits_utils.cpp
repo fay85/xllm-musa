@@ -14,6 +14,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "core/framework/sampling/logits_utils.h"
+#include <cstdlib>
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 
 #include <torch/torch.h>
 
@@ -115,6 +119,21 @@ void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& temperatures,
                        const torch::Tensor& top_k,
                        const torch::Tensor& top_p) {
+#if defined(USE_MUSA)
+  static const bool mk_fused_sampling = []() {
+    const char* e = std::getenv("XLLM_MUSA_MK_FUSED_SAMPLING");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  if (mk_fused_sampling && logits.device().type() == torch::kPrivateUse1 &&
+      logits.dim() == 2 && logits.is_contiguous() &&
+      (logits.scalar_type() == torch::kBFloat16 ||
+       logits.scalar_type() == torch::kFloat32)) {
+    if (xllm::kernel::musa::mk_fused_temp_topk_topp_sample(
+            logits, temperatures, top_k, top_p, torch::Tensor(), nullptr)) {
+      return;
+    }
+  }
+#endif
   if (temperatures.defined()) {
     apply_temperatures(logits, temperatures);
   }

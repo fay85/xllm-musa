@@ -1143,6 +1143,276 @@ __global__ void __launch_bounds__(32, 1)
   }
 }
 
+// MegaKernel #2 ("Weights That Stay" 2611.00506):
+// Single persistent grid launch executing num_steps consecutive DSpark Markov
+// head dot-product + strided base-logit add + local argmax + 1-barrier MTLink
+// IPC cross-GPU argmax steps!
+// Keeps markov_head_shard_ ([16160, 256] BF16 = 8.27 MiB) resident in L2 across
+// all steps, eliminates .contiguous() copies, torch::zeros/copy_/linear, and
+// ~55 intermediate kernel launches per decode step.
+template <int ngpus, int FlushMode, bool LogitIsBF16>
+__global__ void __launch_bounds__(256)
+    mk_persistent_dspark_markov_ksteps_1barrier(
+        RankData* _dp,
+        RankSignals sg,
+        Signal* self_sg,
+        const void* __restrict__ local_logits_base,  // [B, Q, v_local] (arbitrary strides!)
+        int64_t* __restrict__ prev_ids,              // [B] (updated in-place each step!)
+        const uint16_t* __restrict__ m_embed_u16,    // [V, 256] BF16
+        const uint16_t* __restrict__ m_head_u16,     // [v_local, 256] BF16
+        uint32_t* __restrict__ part_vals_u32,        // [16 * 64]
+        int32_t* __restrict__ part_idxs,             // [16 * 64]
+        int64_t* __restrict__ tokens_out,            // [B, n_spec]
+        int rank,
+        int B,
+        int64_t v_local,
+        int64_t vocab_offset,
+        int64_t row_stride,                          // stride(0) of local_logits
+        int64_t step_stride,                         // stride(1) of local_logits
+        int start_step,                              // first k index into local_logits
+        int num_steps,                               // number of Markov steps to run
+        int n_spec,                                  // tokens_out.size(1)
+        int start_dst_col,                           // destination col for step 0
+        int col_mode,                                // 0: start_dst_col+s; 1: W10E tail (k<5?k:8+k-5)
+        int fp32_logits,
+        size_t base_slot_bytes,
+        size_t slot_stride_bytes,
+        uint32_t base_slot_id) {
+  auto dp = *_dp;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int base = lane << 3;
+  const int64_t num_warps_total = static_cast<int64_t>(gridDim.x) * 8;
+  const int64_t global_warp = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+
+  __shared__ float s_emb[16][256];
+  __shared__ float s_val[16][8];
+  __shared__ int32_t s_idx[16][8];
+  __shared__ uint32_t s_gen;
+  __shared__ int s_is_leader;
+
+  auto bf16_to_f32 = [](uint16_t b) -> float {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+  };
+  auto f32_to_bf16_f32 = [](float v) -> float {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return __uint_as_float(0x7fc00000u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t r = (u + 0x7fffu + lsb) & 0xffff0000u;
+    return __uint_as_float(r);
+  };
+
+  for (int s = 0; s < num_steps; ++s) {
+    const int k_step = start_step + s;
+    const int dst_col = (col_mode == 1)
+                            ? ((k_step < 5) ? k_step : (8 + (k_step - 5)))
+                            : (start_dst_col + s);
+    // 1. Load prev_ids[0..B-1] embeddings [B, 256] into SMEM
+    for (int b = 0; b < B; ++b) {
+      const int64_t prev = *reinterpret_cast<const volatile int64_t*>(prev_ids + b);
+      const uint16_t* emb_row = m_embed_u16 + prev * 256;
+      s_emb[b][tid] = bf16_to_f32(__ldg(emb_row + tid));
+    }
+    __syncthreads();
+
+    // 2. Scan this block's stripe of v_local with m_head resident in L2!
+    float best_v[16];
+    int32_t best_i[16];
+#pragma unroll
+    for (int b = 0; b < 16; ++b) {
+      best_v[b] = -INFINITY;
+      best_i[b] = 0;
+    }
+
+    for (int64_t v = global_warp; v < v_local; v += num_warps_total) {
+      const uint4 hv = __ldg(reinterpret_cast<const uint4*>(m_head_u16 + v * 256) + lane);
+      const float h0 = __uint_as_float((hv.x & 0xffffu) << 16);
+      const float h1 = __uint_as_float(hv.x & 0xffff0000u);
+      const float h2 = __uint_as_float((hv.y & 0xffffu) << 16);
+      const float h3 = __uint_as_float(hv.y & 0xffff0000u);
+      const float h4 = __uint_as_float((hv.z & 0xffffu) << 16);
+      const float h5 = __uint_as_float(hv.z & 0xffff0000u);
+      const float h6 = __uint_as_float((hv.w & 0xffffu) << 16);
+      const float h7 = __uint_as_float(hv.w & 0xffff0000u);
+      const int32_t gidx = static_cast<int32_t>(vocab_offset + v);
+      for (int b = 0; b < B; ++b) {
+        const float* eb = &s_emb[b][base];
+        float dot = fmaf(eb[0], h0, fmaf(eb[1], h1, fmaf(eb[2], h2, fmaf(eb[3], h3,
+                    fmaf(eb[4], h4, fmaf(eb[5], h5, fmaf(eb[6], h6, eb[7] * h7)))))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          dot += __shfl_xor_sync(0xffffffffu, dot, off, 32);
+        }
+        if (lane == 0) {
+          const float bias_val = f32_to_bf16_f32(dot);
+          const int64_t loff = static_cast<int64_t>(b) * row_stride +
+                               static_cast<int64_t>(k_step) * step_stride + v;
+          const float base_l = LogitIsBF16
+              ? bf16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(local_logits_base) + loff))
+              : __ldg(reinterpret_cast<const float*>(local_logits_base) + loff);
+          const float total = fp32_logits ? (base_l + bias_val)
+                                          : f32_to_bf16_f32(base_l + bias_val);
+          if (total > best_v[b] || (total == best_v[b] && gidx < best_i[b])) {
+            best_v[b] = total;
+            best_i[b] = gidx;
+          }
+        }
+      }
+    }
+
+    if (lane == 0) {
+      for (int b = 0; b < B; ++b) {
+        s_val[b][warp] = best_v[b];
+        s_idx[b][warp] = best_i[b];
+      }
+    }
+    __syncthreads();
+
+    // 3. Per-block 8-warp reduce -> write block partial to device scratch
+    for (int b = warp; b < B; b += 8) {
+      float wv = (lane < 8) ? s_val[b][lane] : -INFINITY;
+      int32_t wi = (lane < 8) ? s_idx[b][lane] : 0;
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, wv, off, 32);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off, 32);
+        if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+      }
+      if (lane == 0) {
+        *reinterpret_cast<volatile uint32_t*>(part_vals_u32 + b * 64 + blockIdx.x) = __float_as_uint(wv);
+        *reinterpret_cast<volatile int32_t*>(part_idxs + b * 64 + blockIdx.x) = wi;
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence();
+      const uint32_t gen = ld_flag_volatile(&self_sg->_flag[126]) + 1u;
+      s_gen = gen;
+      const uint32_t p = gen & 1u;
+      const uint32_t arrived = atomicAdd(&self_sg->start[125][p], 1u) + 1u;
+      s_is_leader = (arrived == gridDim.x) ? 1 : 0;
+    }
+    __syncthreads();
+
+    const uint32_t gen = s_gen;
+    if (s_is_leader) {
+      if (tid == 0) {
+        self_sg->start[125][(gen & 1u) ^ 1u] = 0u;
+      }
+      __threadfence();
+      const uint32_t slot_id = (base_slot_id + static_cast<uint32_t>(s)) & 3u;
+      const size_t byte_off =
+          base_slot_bytes + static_cast<size_t>(slot_id) * slot_stride_bytes;
+      uint4* self_buf = reinterpret_cast<uint4*>(
+          reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[rank])) + byte_off);
+
+      // 4. Leader reduces gridDim.x partials per b and publishes to IPC slot
+      for (int b = warp; b < B; b += 8) {
+        float gv = -INFINITY;
+        int32_t gi = 0;
+        for (uint32_t i = lane; i < gridDim.x; i += 32u) {
+          const float v = __uint_as_float(
+              *reinterpret_cast<const volatile uint32_t*>(part_vals_u32 + b * 64 + i));
+          const int32_t idx =
+              *reinterpret_cast<const volatile int32_t*>(part_idxs + b * 64 + i);
+          if (v > gv || (v == gv && idx < gi)) { gv = v; gi = idx; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, gv, off, 32);
+          const int32_t oi = __shfl_xor_sync(0xffffffffu, gi, off, 32);
+          if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+        }
+        if (lane == 0) {
+          const uint4 pkt = make_uint4(
+              __float_as_uint(gv), static_cast<uint32_t>(gi), 0u, 0u);
+          if constexpr (FlushMode >= 3) {
+            st_vec128_wt(self_buf + b, pkt);
+          } else {
+            self_buf[b] = pkt;
+          }
+        }
+      }
+      __syncthreads();
+#if 1  // USE_MUSA
+      if constexpr (FlushMode == 3 || FlushMode == 5) {
+        __threadfence_system();
+      } else if constexpr (FlushMode == 1 || FlushMode == 2 || FlushMode == 4) {
+        if (tid == 0) flushInv_byp();
+      }
+#endif
+      __syncthreads();
+
+      // 5. Cross-GPU 1-barrier handshake on reserved slot 126
+      if (tid < ngpus) {
+        const int peer = (rank + tid) % ngpus;
+        auto peer_counter_ptr = (gen & 1u)
+            ? &sg.signals[peer]->start[126][rank]
+            : &sg.signals[peer]->end[126][rank];
+        auto self_counter_ptr = (gen & 1u)
+            ? &self_sg->start[126][peer]
+            : &self_sg->end[126][peer];
+        st_flag_volatile(peer_counter_ptr, gen);
+        while (ld_flag_volatile(self_counter_ptr) != gen);
+      }
+      __syncthreads();
+#if 1  // USE_MUSA
+      if constexpr (FlushMode == 2) {
+        if (tid == 0) flushInv_byp();
+        __syncthreads();
+      }
+#endif
+
+      // 6. Deterministic peer=0..ngpus-1 global argmax -> write prev_ids & tokens_out
+      const uint4* my_peer_buf = (lane < ngpus)
+          ? reinterpret_cast<const uint4*>(
+                reinterpret_cast<const char*>(dp.ptrs[lane]) + byte_off)
+          : nullptr;
+      for (int b = warp; b < B; b += 8) {
+        float bv = -INFINITY;
+        int32_t bi = 0;
+        if (lane < ngpus) {
+          uint4 pv;
+          if constexpr (FlushMode >= 3) {
+            pv = ld_vec128_cv(my_peer_buf + b);
+          } else {
+            pv = my_peer_buf[b];
+          }
+          bv = __uint_as_float(pv.x);
+          bi = static_cast<int32_t>(pv.y);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bv, off, 32);
+          const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off, 32);
+          if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+          const int64_t winner = static_cast<int64_t>(bi);
+          *reinterpret_cast<volatile int64_t*>(prev_ids + b) = winner;
+          tokens_out[static_cast<int64_t>(b) * n_spec + dst_col] = winner;
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        __threadfence();
+        st_flag_volatile(&self_sg->_flag[126], gen);
+        __threadfence();
+        st_flag_volatile(&self_sg->end[125][0], gen);
+      }
+    } else {
+      if (tid == 0) {
+        while (ld_flag_volatile(&self_sg->end[125][0]) != gen) {}
+      }
+      __syncthreads();
+      __threadfence();
+    }
+    __syncthreads();
+  }
+}
+
+
 
 // Wave 5Q-3a: 60-block th64 Fused w4a8_combine + shared_add + 1-barrier AR + mHC Post-Combine + Pre-Mix!
 template <int ngpus, int FlushMode = 2>
@@ -8295,6 +8565,8 @@ class CustomAllreduce {
   // a map from IPC handles to opened IPC pointers
   std::map<IPC_KEY, char*> ipc_handles_;
   float* mhc_psq_ = nullptr;
+  uint32_t* markov_part_vals_ = nullptr;
+  int32_t* markov_part_idxs_ = nullptr;
   int mp_count_ = defaultBlockLimit;
 
   /**
@@ -8328,6 +8600,8 @@ class CustomAllreduce {
     // W6K-1: 4096 u32s = [0..2047] 4 slots x 512 psq (supports up to 24*20=480 chunks!) + [2048..2431] done_cnt
     CUDACHECK(cudaMalloc(&mhc_psq_, 16384 * sizeof(float)));
     CUDACHECK(cudaMemset(mhc_psq_, 0, 16384 * sizeof(float)));
+    CUDACHECK(cudaMalloc(&markov_part_vals_, 16 * 64 * sizeof(uint32_t)));
+    CUDACHECK(cudaMalloc(&markov_part_idxs_, 16 * 64 * sizeof(int32_t)));
   }
 
   char* open_ipc_handle(const void* ipc_handle) {
@@ -9748,6 +10022,74 @@ class CustomAllreduce {
     else if (fm == 4) launch(std::integral_constant<int, 4>{});
     else if (fm == 5) launch(std::integral_constant<int, 3>{});
     else launch(std::integral_constant<int, 2>{});
+  }
+
+  // MegaKernel #2: Persistent Multi-Step DSpark Markov Head + 1-Barrier IPC Argmax
+  void persistent_dspark_markov_ksteps_1barrier(
+      cudaStream_t stream,
+      const void* local_logits_base,
+      bool logit_is_bf16,
+      int64_t* prev_ids,
+      const void* m_embed_u16,
+      const void* m_head_u16,
+      int64_t* tokens_out,
+      int B,
+      int64_t v_local,
+      int64_t vocab_offset,
+      int64_t row_stride,
+      int64_t step_stride,
+      int start_step,
+      int num_steps,
+      int n_spec,
+      int start_dst_col,
+      int col_mode,
+      bool fp32_logits,
+      void* registered_base,
+      size_t registered_bytes) {
+    auto reg_it = buffers_.find(registered_base);
+    if (reg_it == buffers_.end()) {
+      throw std::runtime_error("registered_base not found for persistent Markov MK");
+    }
+    RankData* ptrs = reg_it->second;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
+    const uint32_t base_slot_id = (fused_slot_seq_ + 1u) & 3u;
+    fused_slot_seq_ += static_cast<uint32_t>(num_steps);
+    const int blocks = std::max(1, std::min(mp_count_, 60));
+    const int fp32_flag = fp32_logits ? 1 : 0;
+    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
+      constexpr int kFM = decltype(fm_tag)::value;
+      auto launch_ngpus = [&](auto ng_tag) {
+        constexpr int kNG = decltype(ng_tag)::value;
+        if (logit_is_bf16) {
+          mk_persistent_dspark_markov_ksteps_1barrier<kNG, kFM, true>
+              <<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
+                  ptrs, sg_, self_sg_, local_logits_base, prev_ids,
+                  reinterpret_cast<const uint16_t*>(m_embed_u16),
+                  reinterpret_cast<const uint16_t*>(m_head_u16),
+                  markov_part_vals_, markov_part_idxs_, tokens_out,
+                  rank_, B, v_local, vocab_offset, row_stride, step_stride,
+                  start_step, num_steps, n_spec, start_dst_col, col_mode,
+                  fp32_flag, base_slot_bytes, slot_stride_bytes, base_slot_id);
+        } else {
+          mk_persistent_dspark_markov_ksteps_1barrier<kNG, kFM, false>
+              <<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
+                  ptrs, sg_, self_sg_, local_logits_base, prev_ids,
+                  reinterpret_cast<const uint16_t*>(m_embed_u16),
+                  reinterpret_cast<const uint16_t*>(m_head_u16),
+                  markov_part_vals_, markov_part_idxs_, tokens_out,
+                  rank_, B, v_local, vocab_offset, row_stride, step_stride,
+                  start_step, num_steps, n_spec, start_dst_col, col_mode,
+                  fp32_flag, base_slot_bytes, slot_stride_bytes, base_slot_id);
+        }
+      };
+      switch (world_size_) {
+        case 2: launch_ngpus(std::integral_constant<int, 2>{}); break;
+        case 4: launch_ngpus(std::integral_constant<int, 4>{}); break;
+        case 8: launch_ngpus(std::integral_constant<int, 8>{}); break;
+        default: throw std::runtime_error("unsupported world_size for persistent Markov MK");
+      }
+    });
   }
 
   // Wave 5G-2B: Host launcher for fused 1-barrier AllGather + TP Argmax Pack

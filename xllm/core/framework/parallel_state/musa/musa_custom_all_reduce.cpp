@@ -230,6 +230,36 @@ void op_pair_all_reduce_add(int64_t custom_ar_handle,
           registered_buffer_size);
 }
 
+void op_persistent_dspark_markov_ksteps(
+    int64_t custom_ar_handle,
+    const torch::Tensor& local_logits,
+    torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    torch::Tensor& tokens_out,
+    int64_t vocab_offset,
+    int64_t start_step,
+    int64_t num_steps,
+    int64_t start_dst_col,
+    int64_t col_mode,
+    bool fp32_logits,
+    int64_t registered_buffer,
+    int64_t registered_buffer_size) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::persistent_dspark_markov_ksteps", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      torch::Tensor&, torch::Tensor&, int64_t, int64_t, int64_t,
+                      int64_t, int64_t, bool, int64_t, int64_t)>();
+  torch::Tensor local_logits_ref = local_logits;
+  torch::Tensor markov_embed_ref = markov_embed;
+  torch::Tensor markov_head_shard_ref = markov_head_shard;
+  op.call(custom_ar_handle, local_logits_ref, prev_ids, markov_embed_ref,
+          markov_head_shard_ref, tokens_out, vocab_offset, start_step, num_steps,
+          start_dst_col, col_mode, fp32_logits, registered_buffer,
+          registered_buffer_size);
+}
+
 void op_all_gather_argmax(int64_t custom_ar_handle,
                           torch::Tensor& packed_in,
                           torch::Tensor& prev_out,
@@ -499,6 +529,29 @@ bool musa_allgather_argmax_custom(
   }
   return pg->custom_allreduce_ptr()->allgather_argmax(
       packed_in, prev_out, tokens_out, step_col);
+}
+
+bool musa_persistent_dspark_markov_ksteps_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& local_logits,
+    torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    torch::Tensor& tokens_out,
+    int64_t vocab_offset,
+    int64_t start_step,
+    int64_t num_steps,
+    int64_t start_dst_col,
+    int64_t col_mode,
+    bool fp32_logits) {
+  auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
+    return false;
+  }
+  return pg->custom_allreduce_ptr()->persistent_dspark_markov_ksteps(
+      local_logits, prev_ids, markov_embed, markov_head_shard, tokens_out,
+      vocab_offset, start_step, num_steps, start_dst_col, col_mode,
+      fp32_logits);
 }
 
 
@@ -1191,6 +1244,47 @@ bool MusaCustomAllReduce::allgather_argmax(
   }
   op_all_gather_argmax(custom_ar_handle_, packed_in, prev_out, tokens_out,
                        step_col, buffer_ptrs_[rank_], max_size_bytes_);
+  return true;
+}
+
+bool MusaCustomAllReduce::persistent_dspark_markov_ksteps(
+    const torch::Tensor& local_logits,
+    torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    torch::Tensor& tokens_out,
+    int64_t vocab_offset,
+    int64_t start_step,
+    int64_t num_steps,
+    int64_t start_dst_col,
+    int64_t col_mode,
+    bool fp32_logits) {
+  if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
+      max_size_bytes_ < 8 * 1024 * 1024 ||
+      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+    return false;
+  }
+  if (!local_logits.defined() || local_logits.device() != device_ ||
+      local_logits.dim() != 3 || local_logits.size(0) <= 0 ||
+      local_logits.size(0) > 16 || local_logits.stride(2) != 1 ||
+      (local_logits.scalar_type() != torch::kBFloat16 &&
+       local_logits.scalar_type() != torch::kFloat32) ||
+      !prev_ids.defined() || !prev_ids.is_contiguous() ||
+      prev_ids.scalar_type() != torch::kInt64 ||
+      !markov_embed.defined() || !markov_embed.is_contiguous() ||
+      markov_embed.scalar_type() != torch::kBFloat16 ||
+      !markov_head_shard.defined() || !markov_head_shard.is_contiguous() ||
+      markov_head_shard.scalar_type() != torch::kBFloat16 ||
+      markov_head_shard.size(1) != 256 ||
+      !tokens_out.defined() || !tokens_out.is_contiguous() ||
+      tokens_out.scalar_type() != torch::kInt64 || num_steps <= 0) {
+    return false;
+  }
+  op_persistent_dspark_markov_ksteps(
+      custom_ar_handle_, local_logits, prev_ids, markov_embed,
+      markov_head_shard, tokens_out, vocab_offset, start_step, num_steps,
+      start_dst_col, col_mode, fp32_logits, buffer_ptrs_[rank_],
+      max_size_bytes_);
   return true;
 }
 

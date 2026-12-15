@@ -15,6 +15,10 @@ limitations under the License.
 ==============================================================================*/
 
 #include "sampler.h"
+#include <cstdlib>
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -162,6 +166,35 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     return output;
   }
 
+#if defined(USE_MUSA)
+  {
+    static const bool mk_fused_sampling = []() {
+      const char* e = std::getenv("XLLM_MUSA_MK_FUSED_SAMPLING");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (mk_fused_sampling && !params.logprobs && !params.return_probs &&
+        sample_logits.device().type() == torch::kPrivateUse1 &&
+        sample_logits.dim() == 2 && sample_logits.is_contiguous() &&
+        (sample_logits.scalar_type() == torch::kBFloat16 ||
+         sample_logits.scalar_type() == torch::kFloat32) &&
+        params.do_sample.defined() && params.do_sample.dim() == 1 &&
+        sample_logits.size(0) == params.do_sample.size(0)) {
+      torch::Tensor mk_next;
+      if (xllm::kernel::musa::mk_fused_temp_topk_topp_sample(
+              sample_logits,
+              sample_temperatures,
+              sample_top_k,
+              sample_top_p,
+              params.do_sample,
+              &mk_next)) {
+        publish_logits(
+            logits, sample_logits, params.sample_idxes, use_sample_indices);
+        output.next_tokens = mk_next;
+        return output;
+      }
+    }
+  }
+#endif
   // apply temperatures, top-k and top-p
   apply_top_k_top_p(
       sample_logits, sample_temperatures, sample_top_k, sample_top_p);
@@ -258,6 +291,18 @@ torch::Tensor Sampler::greedy_sample(const torch::Tensor& probs) {
 }
 
 torch::Tensor Sampler::random_sample(const torch::Tensor& probs) {
+#if defined(USE_MUSA)
+  {
+    static const bool mk_fused_sampling = []() {
+      const char* e = std::getenv("XLLM_MUSA_MK_FUSED_SAMPLING");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (mk_fused_sampling && probs.device().type() == torch::kPrivateUse1 &&
+        (probs.dim() == 2 || probs.dim() == 3)) {
+      return xllm::kernel::musa::mk_fast_random_sample(probs);
+    }
+  }
+#endif
 #if defined(USE_MLU) || defined(USE_CUDA) || defined(USE_DCU)
   xllm::kernel::RandomSampleParams params;
   params.logits = probs;

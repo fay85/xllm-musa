@@ -856,7 +856,49 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           draft_block = execute_draft_query(
               input, std::move(query_input), false, &validate_input, w8w_chained_k_fb);
         } else {
-          draft_block = run_decode_draft(input, validate_input);
+          // Fix #0 (Non-Greedy Clean Linear Path):
+          // Prevents W8O_TREE_2B raw 8-column [a0..a4,b0,b1,flag] tensor from
+          // leaking into non-greedy RejectionSampler (which caused odd q=9,
+          // 2^B parity MUSA Graph explosion, and C=4 driver VRAM OOM!).
+          // For B <= W10D_1PASS_LINEAR_Q7_MAX_B, runs clean 1-pass linear k=7
+          // (q=8 EVEN, hitting pre-captured MUSA Graphs + MegaKernel #2!).
+          static const bool mk_nongreedy_lin = []() {
+            const char* e = std::getenv("XLLM_DSV41_MK_NONGREEDY_LINEAR");
+            return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+          }();
+          static const int32_t mk_w10d_q7_max_b = []() {
+            const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q7_MAX_B");
+            return (e && e[0]) ? std::atoi(e) : 0;
+          }();
+          if (mk_nongreedy_lin && !input.input_params.meta.is_graph_warmup &&
+              !input.sampling_params.all_greedy_sample &&
+              input.json_object_states.empty() && k_spec_s == 5 &&
+              bsz_s > 0 && mk_w10d_q7_max_b > 0 && bsz_s <= mk_w10d_q7_max_b &&
+              (bsz_s * 8 <= 128)) {
+            ForwardInput query_input;
+            prepare_query_inputs(input, query_input, 7);
+            query_input.input_params.use_dflash_proposal_attention = true;
+            draft_block = execute_draft_query(
+                input, std::move(query_input), false, &validate_input, 7);
+            if (draft_block.proposal.token_ids().defined() &&
+                draft_block.proposal.token_ids().size(1) > 7 &&
+                !draft_block.proposal.draft_probs().has_value()) {
+              draft_block.proposal = DraftProposal(
+                  draft_block.proposal.token_ids().narrow(1, 0, 7).contiguous());
+            }
+            last_step_tree_2b_active_ = false;
+            LOG_FIRST_N(INFO, 4) << "V41_MK_NONGREEDY_W10D_LINEAR_K7_ACTIVE B=" << bsz_s;
+          } else {
+            draft_block = run_decode_draft(input, validate_input);
+            if (mk_nongreedy_lin && !last_step_tree_2b_active_ &&
+                draft_block.proposal.token_ids().defined() &&
+                draft_block.proposal.token_ids().size(1) > k_spec_s &&
+                !draft_block.proposal.draft_probs().has_value()) {
+              draft_block.proposal = DraftProposal(
+                  draft_block.proposal.token_ids().narrow(1, 0, k_spec_s).contiguous());
+              LOG_FIRST_N(INFO, 4) << "V41_MK_NONGREEDY_SLICE_TREE_COLS_ACTIVE k=" << k_spec_s;
+            }
+          }
         }
       }
     }

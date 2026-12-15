@@ -92,6 +92,19 @@ class MusaCustomAllReduce {
       torch::Tensor& tokens_out,
       int64_t step_col);
 
+  bool persistent_dspark_markov_ksteps(
+      const torch::Tensor& local_logits,
+      torch::Tensor& prev_ids,
+      const torch::Tensor& markov_embed,
+      const torch::Tensor& markov_head_shard,
+      torch::Tensor& tokens_out,
+      int64_t vocab_offset,
+      int64_t start_step,
+      int64_t num_steps,
+      int64_t start_dst_col,
+      int64_t col_mode,
+      bool fp32_logits);
+
   std::optional<torch::Tensor> pair_allreduce_add(
       const torch::Tensor& input,
       const torch::Tensor& residual,
@@ -221,6 +234,20 @@ bool musa_allgather_argmax_custom(
     torch::Tensor& prev_out,
     torch::Tensor& tokens_out,
     int64_t step_col);
+
+bool musa_persistent_dspark_markov_ksteps_custom(
+    ProcessGroup* process_group,
+    const torch::Tensor& local_logits,
+    torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    torch::Tensor& tokens_out,
+    int64_t vocab_offset,
+    int64_t start_step,
+    int64_t num_steps,
+    int64_t start_dst_col,
+    int64_t col_mode,
+    bool fp32_logits);
 
 std::optional<std::pair<torch::Tensor, torch::Tensor>> musa_w4a8_combine_ar_mhc_custom(
     ProcessGroup* process_group,

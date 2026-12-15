@@ -3549,6 +3549,143 @@ __global__ void __launch_bounds__(256) w9z_decode_ragged_pack_vec8_kernel(
   }
 }
 
+// MegaKernel #3: Fused W9Z Decode Ragged Prep + Vec8 Quant-Pack (1 launch instead of 2 across all 38 MoE layers!)
+// Valid for num_routes = m * topk <= 512 (covers M <= 85, i.e., C=1..8) and local_experts <= 64.
+// 100% bit-exact with w9z_decode_ragged_prep_kernel + w9z_decode_ragged_pack_vec8_kernel.
+__global__ void __launch_bounds__(256) mk_w9z_decode_ragged_prep_pack_fused_kernel(
+    const c10::BFloat16* __restrict__ input,
+    const int64_t* __restrict__ ids,
+    int32_t* __restrict__ links,
+    int32_t* __restrict__ offsets,
+    int32_t* __restrict__ labels,
+    c10::Float8_e4m3fn* __restrict__ q,
+    int32_t num_routes,
+    int32_t first_expert,
+    int32_t local_experts,
+    int32_t total_labels,
+    int32_t hidden,
+    int32_t topk,
+    float inv_scale) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  __shared__ int8_t s_re[512];
+  __shared__ int16_t s_loc[512];
+  __shared__ int32_t s_cnt[64];
+  __shared__ int32_t s_off[65];
+  __shared__ int32_t s_w0_sum;
+  __shared__ int32_t s_slots[16];
+  __shared__ int32_t s_nactive;
+
+  if (tid < 64) s_cnt[tid] = 0;
+  for (int32_t r = tid; r < num_routes; r += 256) {
+    const int64_t e = __ldg(ids + r) - static_cast<int64_t>(first_expert);
+    s_re[r] = (e >= 0 && e < local_experts) ? static_cast<int8_t>(e) : static_cast<int8_t>(-1);
+    s_loc[r] = -1;
+  }
+  __syncthreads();
+
+  if (tid < local_experts) {
+    int32_t c = 0;
+    const int8_t target = static_cast<int8_t>(tid);
+    for (int32_t j = 0; j < num_routes; ++j) {
+      if (s_re[j] == target) {
+        s_loc[j] = static_cast<int16_t>(c++);
+      }
+    }
+    s_cnt[tid] = c;
+  }
+  __syncthreads();
+
+  // 2-warp parallel prefix sum over up to 64 local experts (16-row aligned)
+  if (tid < 64) {
+    const int32_t c = (tid < local_experts) ? s_cnt[tid] : 0;
+    const int32_t pad = (c > 0) ? ((c + 15) & ~15) : 0;
+    int32_t sc = pad;
+    const int32_t lane = tid & 31;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, sc, off);
+      if (lane >= off) sc += up;
+    }
+    if (tid == 31) s_w0_sum = sc;
+    __syncwarp();
+    s_off[tid] = sc - pad;
+    if (tid == 63) s_off[64] = sc;
+  }
+  __syncthreads();
+  if (tid >= 32 && tid < 64) {
+    s_off[tid] += s_w0_sum;
+  }
+  if (tid == 63) {
+    s_off[64] += s_w0_sum;
+  }
+  __syncthreads();
+
+  // Block 0 writes global metadata (offsets, links, labels)
+  if (tok == 0) {
+    if (tid <= local_experts) {
+      offsets[tid] = s_off[tid];
+    }
+    for (int32_t r = tid; r < num_routes; r += 256) {
+      const int8_t re = s_re[r];
+      links[r] = (re >= 0) ? (s_off[re] + static_cast<int32_t>(s_loc[r])) : -1;
+    }
+    const int32_t total_live = s_off[local_experts];
+    for (int32_t pos = tid; pos < total_labels; pos += 256) {
+      if (pos >= total_live) {
+        labels[pos] = -1;
+        continue;
+      }
+      int32_t lo = 0, hi = local_experts;
+      while (lo + 1 < hi) {
+        const int32_t mid = (lo + hi) >> 1;
+        if (s_off[mid] <= pos) lo = mid;
+        else hi = mid;
+      }
+      labels[pos] = (pos < s_off[lo] + s_cnt[lo]) ? lo : -1;
+    }
+  }
+
+  // Every block immediately packs & quantizes its own token directly from SMEM slots!
+  if (tid == 0) {
+    int32_t n = 0;
+    const int32_t base = tok * topk;
+    for (int32_t k = 0; k < topk; ++k) {
+      const int8_t re = s_re[base + k];
+      if (re >= 0) {
+        s_slots[n++] = s_off[re] + static_cast<int32_t>(s_loc[base + k]);
+      }
+    }
+    s_nactive = n;
+  }
+  __syncthreads();
+
+  const int32_t nact = s_nactive;
+  if (nact == 0) return;
+
+  const int32_t chunks = hidden >> 3;
+  const uint4* src = reinterpret_cast<const uint4*>(input + static_cast<int64_t>(tok) * hidden);
+  for (int32_t c = tid; c < chunks; c += 256) {
+    const uint4 raw = __ldg(src + c);
+    const c10::BFloat16* in_e = reinterpret_cast<const c10::BFloat16*>(&raw);
+    uint2 packed;
+    packed.x = w5s_cvt_f32x4_e4m3x4(
+        static_cast<float>(in_e[0]) * inv_scale,
+        static_cast<float>(in_e[1]) * inv_scale,
+        static_cast<float>(in_e[2]) * inv_scale,
+        static_cast<float>(in_e[3]) * inv_scale);
+    packed.y = w5s_cvt_f32x4_e4m3x4(
+        static_cast<float>(in_e[4]) * inv_scale,
+        static_cast<float>(in_e[5]) * inv_scale,
+        static_cast<float>(in_e[6]) * inv_scale,
+        static_cast<float>(in_e[7]) * inv_scale);
+    for (int32_t a = 0; a < nact; ++a) {
+      reinterpret_cast<uint2*>(q + static_cast<int64_t>(s_slots[a]) * hidden)[c] = packed;
+    }
+  }
+}
+
 static torch::Tensor w9z_cached_zero_ids(const torch::Device& dev, int64_t m, int64_t topk) {
   // Wave 10A: exact topk column stride -> zero .contiguous() alloc/copy kernel per layer!
   static std::mutex mu;
@@ -3595,22 +3732,45 @@ deepseek_v41_w4a8_forward_raw_ragged_decode(
   torch::Tensor labels = torch::empty({total}, i32);
   torch::Tensor q = torch::empty({total, width}, fp8);
 
-  w9z_decode_ragged_prep_kernel<<<1, 256, 0, stream>>>(
-      expert_ids.data_ptr<int64_t>(),
-      links.data_ptr<int32_t>(),
-      offsets.data_ptr<int32_t>(),
-      labels.data_ptr<int32_t>(),
-      static_cast<int32_t>(expert_ids.numel()),
-      static_cast<int32_t>(first_expert),
-      static_cast<int32_t>(e),
-      static_cast<int32_t>(total));
-  w9z_decode_ragged_pack_vec8_kernel<<<static_cast<uint32_t>(m), 256, 0, stream>>>(
-      input.data_ptr<c10::BFloat16>(),
-      links.data_ptr<int32_t>(),
-      q.data_ptr<c10::Float8_e4m3fn>(),
-      static_cast<int32_t>(width),
-      static_cast<int32_t>(topk),
-      static_cast<float>(1.0 / input_scale));
+  static const bool mk_fused_prep_pack = []() {
+    const char* env = std::getenv("XLLM_DSV41_MK_FUSED_RAGGED_PREP_PACK");
+    return env == nullptr || !(env[0] == '0' && env[1] == '\0');
+  }();
+  if (mk_fused_prep_pack && m > 0 && expert_ids.numel() <= 512 && topk <= 16) {
+    mk_w9z_decode_ragged_prep_pack_fused_kernel<<<static_cast<uint32_t>(m), 256, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        links.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int32_t>(expert_ids.numel()),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(total),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(topk),
+        static_cast<float>(1.0 / input_scale));
+    LOG_FIRST_N(INFO, 4) << "V41_MK_FUSED_RAGGED_PREP_PACK_ACTIVE M=" << m
+                         << " routes=" << expert_ids.numel();
+  } else {
+    w9z_decode_ragged_prep_kernel<<<1, 256, 0, stream>>>(
+        expert_ids.data_ptr<int64_t>(),
+        links.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        static_cast<int32_t>(expert_ids.numel()),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(total));
+    w9z_decode_ragged_pack_vec8_kernel<<<static_cast<uint32_t>(m), 256, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(topk),
+        static_cast<float>(1.0 / input_scale));
+  }
   check_musa_kernel_launch("V4.1 W9Z decode ragged prep + pack");
 
   torch::Tensor live_m_t = offsets.narrow(0, e, 1);
