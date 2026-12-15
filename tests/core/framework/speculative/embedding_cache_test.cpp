@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/speculative/mtp_async_replay_builder.h"
 #include "core/framework/speculative/mtp_decode_state_guard.h"
+#include "core/framework/speculative/suffix_decoding_cache.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {
@@ -302,6 +303,35 @@ TEST(EmbeddingCacheTest, WriteMtpBootstrapContextStoresExactDecodeState) {
   states = cache.read_decode_states({1}, {"req_bootstrap"});
   EXPECT_FALSE(states[0].valid);
   EXPECT_FALSE(states[0].embedding.defined());
+}
+
+TEST(SuffixDecodingCacheTest, PrefillOnlyRequestsStayBounded) {
+  SuffixDecodingCache cache(/*max_tree_depth=*/64,
+                            /*max_cached_requests=*/0,
+                            /*max_local_requests=*/2);
+  std::vector<int32_t> prompt(1300, 7);
+  for (int32_t i = 0; i < 32; ++i) {
+    prompt.back() = 1000 + i;
+    const std::string request_id = "prefill_only_" + std::to_string(i);
+    cache.start_request(request_id, prompt);
+    const int32_t next_token = 8;
+    cache.add_active_response(request_id,
+                              std::span<const int32_t>(&next_token, 1));
+  }
+
+  ASSERT_EQ(cache.local_request_count(), 2u);
+  const auto retained = cache.request_tail("prefill_only_31", {});
+  ASSERT_EQ(retained.size(), 64u);
+  EXPECT_EQ(retained.front(), 7);
+  EXPECT_EQ(retained[retained.size() - 2], 1000 + 31);
+  EXPECT_EQ(retained.back(), 8);
+
+  const int32_t seed_token = 99;
+  const auto rebuilt = cache.request_tail(
+      "prefill_only_0", std::span<const int32_t>(&seed_token, 1));
+  ASSERT_EQ(rebuilt.size(), 1u);
+  EXPECT_EQ(rebuilt.front(), seed_token);
+  EXPECT_EQ(cache.local_request_count(), 2u);
 }
 
 namespace {

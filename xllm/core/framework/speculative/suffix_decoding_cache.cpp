@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/framework/speculative/suffix_decoding_cache.h"
 
+#include <algorithm>
 #include <iterator>
 #include <stdexcept>
 #include <utility>
@@ -28,9 +29,12 @@ constexpr int32_t kMaxInt32SeqId = 0x7FFFFFFF;
 }  // namespace
 
 SuffixDecodingCache::SuffixDecodingCache(int32_t max_tree_depth,
-                                         int32_t max_cached_requests)
+                                         int32_t max_cached_requests,
+                                         int32_t max_local_requests)
     : max_tree_depth_(max_tree_depth),
       max_cached_requests_(max_cached_requests),
+      max_local_requests_(
+          static_cast<size_t>(std::max<int32_t>(1, max_local_requests))),
       global_tree_(max_tree_depth) {}
 
 SuffixTree* SuffixDecodingCache::start_request(
@@ -38,23 +42,34 @@ SuffixTree* SuffixDecodingCache::start_request(
     std::span<const int32_t> prompt_token_ids) {
   auto it = local_trees_.find(req_id);
   if (it != local_trees_.end()) {
-    it->second->extend(/*seq_id=*/0, prompt_token_ids);
-    return it->second.get();
+    it->second.tree->extend(/*seq_id=*/0, prompt_token_ids);
+    local_cache_order_.splice(
+        local_cache_order_.end(), local_cache_order_, it->second.order_it);
+    return it->second.tree.get();
   }
 
   auto tree = std::make_unique<SuffixTree>(max_tree_depth_);
   tree->extend(/*seq_id=*/0, prompt_token_ids);
-  auto [emplace_it, _] = local_trees_.emplace(req_id, std::move(tree));
+  local_cache_order_.push_back(req_id);
+  auto [emplace_it, _] = local_trees_.emplace(
+      req_id,
+      LocalTreeEntry{std::move(tree), std::prev(local_cache_order_.end())});
+  maybe_evict_local_requests();
 
   if (max_cached_requests_ != 0) {
     evict(req_id);
     generate_seq_id(req_id);
   }
-  return emplace_it->second.get();
+  return emplace_it->second.tree.get();
 }
 
 void SuffixDecodingCache::stop_request(const std::string& req_id) {
-  local_trees_.erase(req_id);
+  const auto it = local_trees_.find(req_id);
+  if (it == local_trees_.end()) {
+    return;
+  }
+  local_cache_order_.erase(it->second.order_it);
+  local_trees_.erase(it);
 }
 
 void SuffixDecodingCache::add_active_response(
@@ -64,7 +79,9 @@ void SuffixDecodingCache::add_active_response(
   if (tree_it == local_trees_.end()) {
     throw std::invalid_argument("Request '" + req_id + "' is not active");
   }
-  tree_it->second->extend(/*seq_id=*/0, token_ids);
+  tree_it->second.tree->extend(/*seq_id=*/0, token_ids);
+  local_cache_order_.splice(
+      local_cache_order_.end(), local_cache_order_, tree_it->second.order_it);
 
   auto cached_it = req_to_seq_id_.find(req_id);
   if (cached_it != req_to_seq_id_.end()) {
@@ -109,8 +126,18 @@ SuffixTree& SuffixDecodingCache::request_tree(
     const std::string& req_id,
     std::span<const int32_t> seed_tokens) {
   const auto it = local_trees_.find(req_id);
-  return *(it == local_trees_.end() ? start_request(req_id, seed_tokens)
-                                    : it->second.get());
+  if (it == local_trees_.end()) {
+    return *start_request(req_id, seed_tokens);
+  }
+  local_cache_order_.splice(
+      local_cache_order_.end(), local_cache_order_, it->second.order_it);
+  return *it->second.tree;
+}
+
+void SuffixDecodingCache::maybe_evict_local_requests() {
+  while (local_trees_.size() > max_local_requests_) {
+    stop_request(local_cache_order_.front());
+  }
 }
 
 void SuffixDecodingCache::generate_seq_id(const std::string& req_id) {

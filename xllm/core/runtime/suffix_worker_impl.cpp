@@ -147,8 +147,11 @@ SuffixWorkerImpl::SuffixWorkerImpl(const ParallelArgs& parallel_args,
                             options,
                             SuffixTargetOptions(options),
                             worker_type),
+      // Bound local histories because prefill-only requests may skip decode
+      // cleanup.
       suffix_cache_(options_.speculative_suffix_cache_max_depth(),
-                    options_.speculative_suffix_max_cached_requests()),
+                    options_.speculative_suffix_max_cached_requests(),
+                    std::max(1, options.max_seqs_per_batch()) * 2),
       vlm_target_(worker_type == WorkerType::VLM) {}
 
 ForwardInput SuffixWorkerImpl::update_input_by_last_step_output(

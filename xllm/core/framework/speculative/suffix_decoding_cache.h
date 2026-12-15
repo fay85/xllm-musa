@@ -19,6 +19,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -33,7 +34,8 @@ namespace xllm {
 class SuffixDecodingCache final {
  public:
   explicit SuffixDecodingCache(int32_t max_tree_depth,
-                               int32_t max_cached_requests);
+                               int32_t max_cached_requests,
+                               int32_t max_local_requests);
 
   SuffixTree* start_request(const std::string& req_id,
                             std::span<const int32_t> prompt_token_ids);
@@ -50,9 +52,16 @@ class SuffixDecodingCache final {
   std::span<const int32_t> request_tail(const std::string& req_id,
                                         std::span<const int32_t> seed_tokens);
 
+  size_t local_request_count() const { return local_trees_.size(); }
+
  private:
   SuffixTree& request_tree(const std::string& req_id,
                            std::span<const int32_t> seed_tokens);
+
+  struct LocalTreeEntry {
+    std::unique_ptr<SuffixTree> tree;
+    std::list<std::string>::iterator order_it;
+  };
 
   struct CacheEntry {
     int32_t seq_id = 0;
@@ -63,13 +72,18 @@ class SuffixDecodingCache final {
 
   void maybe_evict_requests();
 
+  void maybe_evict_local_requests();
+
   void evict(const std::string& req_id);
 
   int32_t max_tree_depth_;
   int32_t max_cached_requests_;
+  size_t max_local_requests_;
 
   SuffixTree global_tree_;
-  std::unordered_map<std::string, std::unique_ptr<SuffixTree>> local_trees_;
+  // Advisory local histories are LRU-bounded and rebuildable after eviction.
+  std::unordered_map<std::string, LocalTreeEntry> local_trees_;
+  std::list<std::string> local_cache_order_;
 
   std::unordered_map<std::string, CacheEntry> req_to_seq_id_;
   Int32Map<std::string> seq_to_req_id_;
