@@ -630,7 +630,7 @@ bool WorkerImpl::allocate_kv_cache_storage(
       if (options_.instance_role() != InstanceRole::PREFILL &&
           options_.enable_graph()) {
         CHECK(options_.instance_role() == InstanceRole::DECODE);
-        CHECK_EQ(parallel_args_.world_size(), 1);
+        CHECK_GE(parallel_args_.world_size(), 1);
         CHECK_EQ(options_.cp_size(), 1);
       }
       const int64_t row_bytes =
@@ -2439,8 +2439,8 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
     // (world_size=1); on PREFILL (CP2), MTP spec verify does not run, only
     // prefill + draft KV init.
     if (options_.instance_role() != InstanceRole::PREFILL) {
-      CHECK_EQ(parallel_args_.world_size(), 1)
-          << "Qwen4 MTP decode is currently supported on one MUSA GPU";
+      CHECK_EQ(options_.cp_size(), 1);
+      CHECK_EQ(parallel_args_.dp_size(), 1);
     }
     if (options_.enable_disagg_pd()) {
       if (options_.instance_role() == InstanceRole::PREFILL) {
@@ -2448,7 +2448,7 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
         CHECK(!options_.enable_schedule_overlap());
       } else {
         CHECK_EQ(options_.cp_size(), 1);
-        CHECK_EQ(parallel_args_.world_size(), 1);
+        CHECK_GE(parallel_args_.world_size(), 1);
       }
       CHECK_GE(options_.num_speculative_tokens(), 1);
       CHECK_LE(options_.num_speculative_tokens(), 4);

@@ -1,3 +1,5 @@
+#include <musa_bf16.h>
+#include <cstdlib>
 /* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,6 +48,7 @@ __global__ void qwen4_qsa_sparse_attention_kernel(
     int64_t num_heads,
     int64_t num_kv_heads,
     float scale,
+    int32_t split_width,
     float* __restrict__ split_out,
     float* __restrict__ split_stats) {
   // Different subwarps process different token streams for one query head.
@@ -77,8 +80,8 @@ __global__ void qwen4_qsa_sparse_attention_kernel(
   float running_max = -INFINITY;
   float running_sum = 0.0f;
 
-  const int64_t begin = kSplit ? blockIdx.z * kSparseSplitWidth : 0;
-  const int64_t end = kSplit ? min(begin + kSparseSplitWidth, width) : width;
+  const int64_t begin = kSplit ? static_cast<int64_t>(blockIdx.z) * split_width : 0;
+  const int64_t end = kSplit ? min(begin + split_width, width) : width;
   for (int64_t start = begin; start < end; start += kTokensPerWarp) {
     const int64_t j = start + group;
     const bool keep = j < end && valid_row[j];
@@ -213,8 +216,30 @@ void launch_qwen4_qsa_sparse_attention(const torch::Tensor& query,
                   static_cast<unsigned>(num_kv_heads));
   const dim3 block(static_cast<unsigned>(kWarpSize * repeat));
   const musaStream_t stream = current_musa_stream(query.device());
-  const int64_t splits = (width + kSparseSplitWidth - 1) / kSparseSplitWidth;
-  if (rows <= 32 && splits > 1 && splits <= kWarpSize) {
+  static const bool adapt_splitkv = [] {
+    const char* env = std::getenv("XLLM_QWEN4_QSA_ADAPT_SPLITKV");
+    return env == nullptr || env[0] != '0';
+  }();
+  int32_t split_width = kSparseSplitWidth;
+  int64_t max_split_rows = 32;
+  if (adapt_splitkv) {
+    max_split_rows = 512;
+    if (rows <= 3) {
+      split_width = std::max<int32_t>(64, static_cast<int32_t>((width + kWarpSize - 1) / kWarpSize));
+    } else if (rows <= 9) {
+      split_width = 128;
+    } else if (rows <= 16) {
+      split_width = std::max<int32_t>(64, static_cast<int32_t>((width + kWarpSize - 1) / kWarpSize));
+    } else if (rows <= 32) {
+      split_width = 128;
+    } else if (rows <= 64) {
+      split_width = 256;
+    } else {
+      split_width = 512;
+    }
+  }
+  const int64_t splits = (width + split_width - 1) / split_width;
+  if (rows <= max_split_rows && splits > 1 && splits <= kWarpSize) {
     auto partial_out = torch::empty({splits, rows, num_heads, kHeadDim},
                                     query.options().dtype(torch::kFloat32));
     auto partial_stats =
@@ -231,6 +256,7 @@ void launch_qwen4_qsa_sparse_attention(const torch::Tensor& query,
                                            num_heads,
                                            num_kv_heads,
                                            scale,
+                                           split_width,
                                            partial_out.data_ptr<float>(),
                                            partial_stats.data_ptr<float>());
     check_musa_kernel_launch("qwen4_qsa_sparse_attention_split");
@@ -253,6 +279,7 @@ void launch_qwen4_qsa_sparse_attention(const torch::Tensor& query,
                                      num_heads,
                                      num_kv_heads,
                                      scale,
+                                     static_cast<int32_t>(width),
                                      nullptr,
                                      nullptr);
   }
@@ -792,6 +819,167 @@ std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_expand_decode_indices(
       group_size);
   check_musa_kernel_launch("qwen4_qsa_expand_decode_indices");
   return {ids, valid};
+}
+
+
+namespace {
+
+__device__ __forceinline__ float qsa_bf16_to_f(__mt_bfloat16 x) {
+  return __bfloat162float(x);
+}
+__device__ __forceinline__ __mt_bfloat16 qsa_f_to_bf16(float x) {
+  return __float2bfloat16_rn(x);
+}
+
+// Fused QSA QK-GemmaRMSNorm + partial mRoPE (head_dim=256, rotary_dim=64) +
+// contiguous Q/K/V extraction directly from qkv_proj output [M, 2*q_size+2*kv_size].
+// Grid: (num_q_heads + 2*num_kv_heads, M), Block: 32 (1 warp per head).
+template <typename PosT>
+__global__ void qwen4_qsa_qknorm_mrope_vcopy_bf16_kernel(
+    const __mt_bfloat16* __restrict__ qkv,
+    const __mt_bfloat16* __restrict__ q_weight,
+    const __mt_bfloat16* __restrict__ k_weight,
+    const PosT* __restrict__ positions,
+    const __mt_bfloat16* __restrict__ cos_sin,
+    __mt_bfloat16* __restrict__ q_out,
+    __mt_bfloat16* __restrict__ k_out,
+    __mt_bfloat16* __restrict__ v_out,
+    int64_t qkv_stride,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t pos_axis_stride,
+    int64_t pos_tok_stride,
+    bool is_mrope,
+    bool interleaved,
+    int32_t t_sec,
+    int32_t h_sec,
+    int32_t w_sec,
+    float eps) {
+  const int64_t h = static_cast<int64_t>(blockIdx.x);
+  const int64_t t = static_cast<int64_t>(blockIdx.y);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  const int64_t q_size = num_q_heads * 256;
+  const int64_t kv_size = num_kv_heads * 256;
+
+  if (h >= num_q_heads + num_kv_heads) {
+    const int64_t vh = h - num_q_heads - num_kv_heads;
+    const __mt_bfloat16* src =
+        qkv + t * qkv_stride + 2 * q_size + kv_size + vh * 256;
+    __mt_bfloat16* dst = v_out + (t * num_kv_heads + vh) * 256;
+    reinterpret_cast<uint4*>(dst)[lane] =
+        reinterpret_cast<const uint4*>(src)[lane];
+    return;
+  }
+
+  const bool is_k = (h >= num_q_heads);
+  const int64_t local_h = is_k ? (h - num_q_heads) : h;
+  const __mt_bfloat16* src =
+      is_k ? (qkv + t * qkv_stride + 2 * q_size + local_h * 256)
+           : (qkv + t * qkv_stride + local_h * 256);
+  const __mt_bfloat16* w_ptr = is_k ? k_weight : q_weight;
+  __mt_bfloat16* dst = is_k ? (k_out + (t * num_kv_heads + local_h) * 256)
+                            : (q_out + (t * num_q_heads + local_h) * 256);
+
+  float x[8];
+  float sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v = qsa_bf16_to_f(src[lane + i * 32]);
+    x[i] = v;
+    sq += v * v;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off, 32);
+  }
+  const float inv = rsqrtf(sq * (1.0f / 256.0f) + eps);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float w = 1.0f + qsa_bf16_to_f(w_ptr[lane + i * 32]);
+    x[i] = x[i] * inv * w;
+  }
+
+  int64_t axis = 0;
+  if (is_mrope) {
+    if (interleaved) {
+      const int32_t phase = lane % 3;
+      if (phase == 1 && lane < h_sec * 3) {
+        axis = 1;
+      } else if (phase == 2 && lane < w_sec * 3) {
+        axis = 2;
+      }
+    } else if (lane >= t_sec + h_sec) {
+      axis = 2;
+    } else if (lane >= t_sec) {
+      axis = 1;
+    }
+  }
+  const int64_t pos = static_cast<int64_t>(
+      positions[axis * pos_axis_stride + t * pos_tok_stride]);
+  const float c = qsa_bf16_to_f(cos_sin[pos * 64 + lane]);
+  const float s = qsa_bf16_to_f(cos_sin[pos * 64 + 32 + lane]);
+  const float x0 = x[0];
+  const float x1 = x[1];
+  x[0] = x0 * c - x1 * s;
+  x[1] = x1 * c + x0 * s;
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    dst[lane + i * 32] = qsa_f_to_bf16(x[i]);
+  }
+}
+
+}  // namespace
+
+void qwen4_qsa_fused_qknorm_mrope_vcopy(
+    const torch::Tensor& qkv,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& positions,
+    const torch::Tensor& cos_sin_cache,
+    torch::Tensor& q_out,
+    torch::Tensor& k_out,
+    torch::Tensor& v_out,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    const std::vector<int64_t>& mrope_section,
+    bool interleaved,
+    double eps) {
+  const int64_t tokens = qkv.size(0);
+  if (tokens == 0) {
+    return;
+  }
+  const XLLMDeviceGuard device_guard(qkv.device());
+  const musaStream_t stream = current_musa_stream(qkv.device());
+  const bool is_mrope = !mrope_section.empty() && positions.dim() == 2;
+  const int64_t pos_axis_stride = is_mrope ? positions.stride(0) : 0;
+  const int64_t pos_tok_stride = is_mrope ? positions.stride(1) : positions.stride(0);
+  const int32_t t_sec = is_mrope ? static_cast<int32_t>(mrope_section[0]) : 0;
+  const int32_t h_sec = is_mrope ? static_cast<int32_t>(mrope_section[1]) : 0;
+  const int32_t w_sec = is_mrope ? static_cast<int32_t>(mrope_section[2]) : 0;
+  const dim3 grid(static_cast<unsigned>(num_q_heads + 2 * num_kv_heads),
+                  static_cast<unsigned>(tokens));
+  const auto* qkv_ptr = reinterpret_cast<const __mt_bfloat16*>(qkv.data_ptr<at::BFloat16>());
+  const auto* qw_ptr = reinterpret_cast<const __mt_bfloat16*>(q_weight.data_ptr<at::BFloat16>());
+  const auto* kw_ptr = reinterpret_cast<const __mt_bfloat16*>(k_weight.data_ptr<at::BFloat16>());
+  const auto* cs_ptr = reinterpret_cast<const __mt_bfloat16*>(cos_sin_cache.data_ptr<at::BFloat16>());
+  auto* qo_ptr = reinterpret_cast<__mt_bfloat16*>(q_out.data_ptr<at::BFloat16>());
+  auto* ko_ptr = reinterpret_cast<__mt_bfloat16*>(k_out.data_ptr<at::BFloat16>());
+  auto* vo_ptr = reinterpret_cast<__mt_bfloat16*>(v_out.data_ptr<at::BFloat16>());
+  if (positions.scalar_type() == torch::kInt32) {
+    qwen4_qsa_qknorm_mrope_vcopy_bf16_kernel<int32_t><<<grid, 32, 0, stream>>>(
+        qkv_ptr, qw_ptr, kw_ptr, positions.data_ptr<int32_t>(), cs_ptr,
+        qo_ptr, ko_ptr, vo_ptr, qkv.stride(0), num_q_heads, num_kv_heads,
+        pos_axis_stride, pos_tok_stride, is_mrope, interleaved,
+        t_sec, h_sec, w_sec, static_cast<float>(eps));
+  } else {
+    qwen4_qsa_qknorm_mrope_vcopy_bf16_kernel<int64_t><<<grid, 32, 0, stream>>>(
+        qkv_ptr, qw_ptr, kw_ptr, positions.data_ptr<int64_t>(), cs_ptr,
+        qo_ptr, ko_ptr, vo_ptr, qkv.stride(0), num_q_heads, num_kv_heads,
+        pos_axis_stride, pos_tok_stride, is_mrope, interleaved,
+        t_sec, h_sec, w_sec, static_cast<float>(eps));
+  }
+  check_musa_kernel_launch("qwen4_qsa_qknorm_mrope_vcopy_bf16");
 }
 
 }  // namespace xllm::kernel::musa

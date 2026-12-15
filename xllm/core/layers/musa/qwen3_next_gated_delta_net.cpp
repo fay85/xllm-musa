@@ -11,6 +11,8 @@ limitations under the License.
 ==============================================================================*/
 
 #include "layers/musa/qwen3_next_gated_delta_net.h"
+#include <mutex>
+#include <unordered_map>
 
 #include <glog/logging.h>
 
@@ -76,9 +78,60 @@ bool Qwen3NextGatedDeltaNetImpl::supports_fp8_input() const {
          ba_proj_->supports_block_fp8_quantized_input();
 }
 
+namespace {
+struct MergedQkvzBaEntry {
+  torch::Tensor weight;
+  int64_t qkvz_out_dim{0};
+};
+
+MergedQkvzBaEntry get_or_build_merged_qkvz_ba(
+    const Qwen3NextGatedDeltaNetImpl* self,
+    int64_t tp_size,
+    const ColumnParallelLinear& qkvz_proj,
+    const ColumnParallelLinear& ba_proj) {
+  static std::mutex mu;
+  static std::unordered_map<const Qwen3NextGatedDeltaNetImpl*, MergedQkvzBaEntry> cache;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(self);
+    if (it != cache.end()) {
+      return it->second;
+    }
+  }
+  MergedQkvzBaEntry entry;
+  const auto qkvz_w = qkvz_proj->weight();
+  const auto ba_w = ba_proj->weight();
+  const auto qkvz_b = qkvz_proj->bias();
+  const auto ba_b = ba_proj->bias();
+  if (tp_size == 1 && qkvz_w.defined() && ba_w.defined() &&
+      qkvz_w.scalar_type() == torch::kBFloat16 &&
+      ba_w.scalar_type() == torch::kBFloat16 &&
+      !qkvz_proj->supports_block_fp8_quantized_input() &&
+      !ba_proj->supports_block_fp8_quantized_input() &&
+      (!qkvz_b.has_value() || !qkvz_b->defined()) &&
+      (!ba_b.has_value() || !ba_b->defined())) {
+    entry.qkvz_out_dim = qkvz_w.size(0);
+    entry.weight = torch::cat({qkvz_w, ba_w}, /*dim=*/0).contiguous();
+    LOG_FIRST_N(INFO, 1) << "[GDN_MERGED_QKVZ_BA] enabled merged BF16 qkvz+ba GEMM out_dim="
+                         << entry.weight.size(0);
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  cache.emplace(self, entry);
+  return entry;
+}
+}  // namespace
+
 std::pair<torch::Tensor, torch::Tensor>
 Qwen3NextGatedDeltaNetImpl::project_decode_inputs(
     const NormalizedHiddenStates& hidden_states) {
+  auto entry = get_or_build_merged_qkvz_ba(this, tp_size_, qkvz_proj_, ba_proj_);
+  if (entry.weight.defined()) {
+    const auto out = torch::nn::functional::linear(hidden_states.values, entry.weight);
+    auto qkvz = out.slice(/*dim=*/-1, 0, entry.qkvz_out_dim);
+    auto ba = out.slice(/*dim=*/-1, entry.qkvz_out_dim, out.size(-1));
+    return {qkvz.view({qkvz.size(0), -1, qkvz.size(-1)}),
+            ba.view({ba.size(0), -1, ba.size(-1)})};
+  }
   auto qkvz = project_input(qkvz_proj_, hidden_states);
   auto ba = project_input(ba_proj_, hidden_states);
   return {qkvz.view({qkvz.size(0), -1, qkvz.size(-1)}),
@@ -88,11 +141,24 @@ Qwen3NextGatedDeltaNetImpl::project_decode_inputs(
 std::pair<torch::Tensor, torch::Tensor>
 Qwen3NextGatedDeltaNetImpl::project_flat_inputs(
     const NormalizedHiddenStates& hidden_states) {
+  auto entry = get_or_build_merged_qkvz_ba(this, tp_size_, qkvz_proj_, ba_proj_);
+  if (entry.weight.defined()) {
+    const auto out = torch::nn::functional::linear(hidden_states.values, entry.weight);
+    return {out.slice(/*dim=*/-1, 0, entry.qkvz_out_dim),
+            out.slice(/*dim=*/-1, entry.qkvz_out_dim, out.size(-1))};
+  }
   return {project_input(qkvz_proj_, hidden_states),
           project_input(ba_proj_, hidden_states)};
 }
 
 torch::Tensor Qwen3NextGatedDeltaNetImpl::fusable_ba_weight() const {
+  static const bool merge_qkvz_ba_spec = []() {
+    const char* env = std::getenv("XLLM_GDN_MERGE_QKVZ_BA_SPEC");
+    return env != nullptr && env[0] == '1';
+  }();
+  if (merge_qkvz_ba_spec) {
+    return torch::Tensor();
+  }
   const torch::Tensor weight = ba_proj_->weight();
   const std::optional<torch::Tensor> bias = ba_proj_->bias();
   if (tp_size_ != 1 || !weight.defined() ||

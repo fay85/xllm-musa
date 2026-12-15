@@ -141,11 +141,11 @@ __global__ void fp8_moe_w13_gemv_swiglu_kernel(
       up += s_up[scale_k] * du;
     }
   }
-  if constexpr (kBlockK == 32) {
+  if constexpr (kBlockK <= 32 && (kBlockK & (kBlockK - 1)) == 0) {
 #pragma unroll
-    for (int32_t offset = 16; offset > 0; offset >>= 1) {
-      gate += __shfl_xor_sync(0xffffffffU, gate, offset, 32);
-      up += __shfl_xor_sync(0xffffffffU, up, offset, 32);
+    for (int32_t offset = kBlockK / 2; offset > 0; offset >>= 1) {
+      gate += __shfl_xor_sync(0xffffffffU, gate, offset, kBlockK);
+      up += __shfl_xor_sync(0xffffffffU, up, offset, kBlockK);
     }
     if (thread_k == 0 && valid) {
       if (swiglu_limit > 0.0f) {
@@ -226,20 +226,35 @@ __global__ void fp8_moe_w2_gemv_kernel(
           scale);
     }
   }
-  partials[threadIdx.x] = value;
-  __syncthreads();
-  if (thread_k == 0 && token < num_tokens && route < topk &&
-      output_n < hidden) {
-    value = 0.0f;
+  if constexpr (kBlockK <= 32 && (kBlockK & (kBlockK - 1)) == 0) {
 #pragma unroll
-    for (int32_t k = 0; k < kBlockK; ++k) {
-      value += partials[thread_n * kBlockK + k];
+    for (int32_t offset = kBlockK / 2; offset > 0; offset >>= 1) {
+      value += __shfl_xor_sync(0xffffffffU, value, offset, kBlockK);
     }
-    if (valid) {
-      value *= musa_convert_to_float(topk_weights[assignment]);
+    if (thread_k == 0 && token < num_tokens && route < topk &&
+        output_n < hidden) {
+      if (valid) {
+        value *= musa_convert_to_float(topk_weights[assignment]);
+      }
+      routed_output[assignment * hidden + output_n] =
+          static_cast<scalar_t>(value);
     }
-    routed_output[assignment * hidden + output_n] =
-        static_cast<scalar_t>(value);
+  } else {
+    partials[threadIdx.x] = value;
+    __syncthreads();
+    if (thread_k == 0 && token < num_tokens && route < topk &&
+        output_n < hidden) {
+      value = 0.0f;
+#pragma unroll
+      for (int32_t k = 0; k < kBlockK; ++k) {
+        value += partials[thread_n * kBlockK + k];
+      }
+      if (valid) {
+        value *= musa_convert_to_float(topk_weights[assignment]);
+      }
+      routed_output[assignment * hidden + output_n] =
+          static_cast<scalar_t>(value);
+    }
   }
 }
 
@@ -596,7 +611,7 @@ void launch_fp8_moe_grouped_routes(
       routed_output.data_ptr<Scalar>(), output.data_ptr<Scalar>(), tokens, topk, hidden);
 }
 
-template <typename scalar_t, typename weight_t, int32_t kW13BlockN, int32_t kW2BlockN>
+template <typename scalar_t, typename weight_t, int32_t kW13BlockN, int32_t kW2BlockN, int32_t kW13BlockK = 32>
 void launch_fp8_moe_gemv(const torch::Tensor& input,
                          const torch::Tensor& local_ids,
                          const torch::Tensor& topk_weights,
@@ -609,7 +624,6 @@ void launch_fp8_moe_gemv(const torch::Tensor& input,
                          const torch::Tensor& routed_output,
                          const torch::Tensor& output,
                          musaStream_t stream) {
-  constexpr int32_t kW13BlockK = 32;
   constexpr int32_t kW2BlockK = 4;
   const int64_t tokens = input.size(0);
   const int64_t topk = local_ids.size(1);
@@ -652,17 +666,19 @@ void launch_fp8_moe_gemv(const torch::Tensor& input,
           hidden,
           intermediate,
           w2_scale.size(2));
-  constexpr int32_t kCombineThreads = 256;
-  const dim3 combine_grid(static_cast<unsigned int>(
-                              (hidden + kCombineThreads - 1) / kCombineThreads),
-                          static_cast<unsigned int>(tokens));
-  fp8_moe_route_combine_kernel<scalar_t>
-      <<<combine_grid, kCombineThreads, 0, stream>>>(
-          routed_output.data_ptr<scalar_t>(),
-          output.data_ptr<scalar_t>(),
-          tokens,
-          topk,
-          hidden);
+  if (output.defined()) {
+    constexpr int32_t kCombineThreads = 256;
+    const dim3 combine_grid(static_cast<unsigned int>(
+                                (hidden + kCombineThreads - 1) / kCombineThreads),
+                            static_cast<unsigned int>(tokens));
+    fp8_moe_route_combine_kernel<scalar_t>
+        <<<combine_grid, kCombineThreads, 0, stream>>>(
+            routed_output.data_ptr<scalar_t>(),
+            output.data_ptr<scalar_t>(),
+            tokens,
+            topk,
+            hidden);
+  }
 }
 
 template <typename Scalar, typename Weight>
@@ -683,6 +699,22 @@ void dispatch_fp8_moe_tiles(
     launch_fp8_moe_grouped_routes<Scalar, Weight>(
         input, local_ids, topk_weights, w13, w13_scale, w2, w2_scale, limit,
         activated, routed_output, output, stream);
+    return;
+  }
+  const char* fast_env = std::getenv("XLLM_DSV4_MOE_W13_FAST");
+  const bool use_fast_w13 = (fast_env == nullptr || fast_env[0] != '0');
+  if (use_fast_w13 && input.size(1) % 256 == 0) {
+    const char* n32_env = std::getenv("XLLM_DSV4_MOE_W13_N32");
+    const bool use_n32 = (n32_env != nullptr && n32_env[0] == '1');
+    if (use_n32 && input.size(0) > 1) {
+      launch_fp8_moe_gemv<Scalar, Weight, 32, 64, 8>(
+          input, local_ids, topk_weights, w13, w13_scale, w2, w2_scale, limit,
+          activated, routed_output, output, stream);
+    } else {
+      launch_fp8_moe_gemv<Scalar, Weight, 16, 64, 16>(
+          input, local_ids, topk_weights, w13, w13_scale, w2, w2_scale, limit,
+          activated, routed_output, output, stream);
+    }
     return;
   }
   const char* w13_env = std::getenv("XLLM_DSV4_MOE_W13_TILE_N");
@@ -780,11 +812,12 @@ torch::Tensor deepseek_v4_fp8_moe_gemv_decode(
         routed_output_workspace.scalar_type() == input.scalar_type() &&
         routed_output_workspace.device() == input.device() &&
         routed_output_workspace.is_contiguous());
-  CHECK(output_workspace.defined() &&
-        output_workspace.sizes() == input.sizes() &&
-        output_workspace.scalar_type() == input.scalar_type() &&
-        output_workspace.device() == input.device() &&
-        output_workspace.is_contiguous());
+  if (output_workspace.defined()) {
+    CHECK(output_workspace.sizes() == input.sizes() &&
+          output_workspace.scalar_type() == input.scalar_type() &&
+          output_workspace.device() == input.device() &&
+          output_workspace.is_contiguous());
+  }
   float limit = static_cast<float>(swiglu_limit);
   if (!std::isfinite(limit) || limit >= 1000000.0f) {
     limit = 0.0f;
@@ -842,6 +875,414 @@ torch::Tensor deepseek_v4_fp8_moe_gemv_decode(
   CHECK(status == musaSuccess) << "DeepSeek-V4 FP8 MoE GEMV launch failed: "
                                << musaGetErrorString(status);
   return output_workspace;
+}
+
+
+
+namespace {
+
+__device__ __forceinline__ void q4_unpack_bf16x8(const uint4& raw, float* out) {
+  const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    out[2 * i] = __uint_as_float(w[i] << 16);
+    out[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+  }
+}
+
+__device__ __forceinline__ float q4_sigmoid_f32(float x) {
+  return 1.0f / (1.0f + __expf(-x));
+}
+
+template <int32_t kRows>
+__global__ void __launch_bounds__(256)
+    qwen4_bf16_router_and_shared_gate_kernel(
+        const __mt_bfloat16* __restrict__ x,
+        const __mt_bfloat16* __restrict__ w_router,
+        const __mt_bfloat16* __restrict__ w_sgate,
+        __mt_bfloat16* __restrict__ router_out,
+        float* __restrict__ sgate_out,
+        int32_t num_experts,
+        int32_t hidden) {
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
+  const int32_t col = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+  if (col > num_experts) return;
+  float acc[kRows];
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) acc[r] = 0.0f;
+  const uint4* w_ptr = (col < num_experts)
+      ? reinterpret_cast<const uint4*>(w_router + static_cast<int64_t>(col) * hidden)
+      : reinterpret_cast<const uint4*>(w_sgate);
+  const int32_t vecs = hidden / 8;
+  for (int32_t v = lane; v < vecs; v += 32) {
+    float wf[8];
+    q4_unpack_bf16x8(__ldg(w_ptr + v), wf);
+#pragma unroll
+    for (int32_t r = 0; r < kRows; ++r) {
+      float xf[8];
+      q4_unpack_bf16x8(
+          __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(r) * hidden) + v),
+          xf);
+#pragma unroll
+      for (int32_t e = 0; e < 8; ++e) acc[r] += xf[e] * wf[e];
+    }
+  }
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) {
+    float val = acc[r];
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      val += __shfl_xor_sync(0xffffffffU, val, off, 32);
+    }
+    if (lane == 0) {
+      if (col < num_experts) {
+        router_out[static_cast<int64_t>(r) * num_experts + col] =
+            __float2bfloat16_rn(val);
+      } else {
+        sgate_out[r] = q4_sigmoid_f32(val);
+      }
+    }
+  }
+}
+
+template <int32_t kRows>
+__global__ void __launch_bounds__(256)
+    qwen4_bf16_shared_w13_swiglu_kernel(
+        const __mt_bfloat16* __restrict__ x,
+        const __mt_bfloat16* __restrict__ w13,
+        __mt_bfloat16* __restrict__ act,
+        int32_t inter,
+        int32_t hidden) {
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
+  const int32_t col = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+  if (col >= inter) return;
+  float gate[kRows], up[kRows];
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) { gate[r] = 0.0f; up[r] = 0.0f; }
+  const uint4* wg_ptr = reinterpret_cast<const uint4*>(w13 + static_cast<int64_t>(col) * hidden);
+  const uint4* wu_ptr = reinterpret_cast<const uint4*>(w13 + static_cast<int64_t>(inter + col) * hidden);
+  const int32_t vecs = hidden / 8;
+  for (int32_t v = lane; v < vecs; v += 32) {
+    float gf[8], uf[8];
+    q4_unpack_bf16x8(__ldg(wg_ptr + v), gf);
+    q4_unpack_bf16x8(__ldg(wu_ptr + v), uf);
+#pragma unroll
+    for (int32_t r = 0; r < kRows; ++r) {
+      float xf[8];
+      q4_unpack_bf16x8(
+          __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(r) * hidden) + v),
+          xf);
+#pragma unroll
+      for (int32_t e = 0; e < 8; ++e) {
+        gate[r] += xf[e] * gf[e];
+        up[r] += xf[e] * uf[e];
+      }
+    }
+  }
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) {
+    float g = gate[r], u = up[r];
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      g += __shfl_xor_sync(0xffffffffU, g, off, 32);
+      u += __shfl_xor_sync(0xffffffffU, u, off, 32);
+    }
+    if (lane == 0) {
+      const float gb = __bfloat162float(__float2bfloat16_rn(g));
+      const float ub = __bfloat162float(__float2bfloat16_rn(u));
+      act[static_cast<int64_t>(r) * inter + col] =
+          __float2bfloat16_rn((gb * q4_sigmoid_f32(gb)) * ub);
+    }
+  }
+}
+
+template <int32_t kRows>
+__global__ void __launch_bounds__(256)
+    qwen4_bf16_shared_w2_add_routed_kernel(
+        const __mt_bfloat16* __restrict__ act,
+        const __mt_bfloat16* __restrict__ w2,
+        const __mt_bfloat16* __restrict__ routed,
+        const float* __restrict__ sgate,
+        __mt_bfloat16* __restrict__ out,
+        int32_t hidden,
+        int32_t inter) {
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
+  const int32_t col = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+  if (col >= hidden) return;
+  float acc[kRows];
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) acc[r] = 0.0f;
+  const uint4* w_ptr = reinterpret_cast<const uint4*>(w2 + static_cast<int64_t>(col) * inter);
+  const int32_t vecs = inter / 8;
+  for (int32_t v = lane; v < vecs; v += 32) {
+    float wf[8];
+    q4_unpack_bf16x8(__ldg(w_ptr + v), wf);
+#pragma unroll
+    for (int32_t r = 0; r < kRows; ++r) {
+      float af[8];
+      q4_unpack_bf16x8(
+          __ldg(reinterpret_cast<const uint4*>(act + static_cast<int64_t>(r) * inter) + v),
+          af);
+#pragma unroll
+      for (int32_t e = 0; e < 8; ++e) acc[r] += af[e] * wf[e];
+    }
+  }
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) {
+    float val = acc[r];
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      val += __shfl_xor_sync(0xffffffffU, val, off, 32);
+    }
+    if (lane == 0) {
+      const float r_val = __bfloat162float(routed[static_cast<int64_t>(r) * hidden + col]);
+      const float s_val = __bfloat162float(__float2bfloat16_rn(val)) * sgate[r];
+      const float s_bf16 = __bfloat162float(__float2bfloat16_rn(s_val));
+      out[static_cast<int64_t>(r) * hidden + col] = __float2bfloat16_rn(r_val + s_bf16);
+    }
+  }
+}
+
+
+template <int32_t kRows>
+__global__ void __launch_bounds__(256)
+    qwen4_bf16_shared_w2_route_combine_kernel(
+        const __mt_bfloat16* __restrict__ act,
+        const __mt_bfloat16* __restrict__ w2,
+        const __mt_bfloat16* __restrict__ routed_per_route,
+        const float* __restrict__ sgate,
+        __mt_bfloat16* __restrict__ out,
+        int32_t hidden,
+        int32_t inter,
+        int32_t topk) {
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
+  const int32_t col = static_cast<int32_t>(blockIdx.x) * 8 + warp;
+  if (col >= hidden) return;
+  float acc[kRows];
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) acc[r] = 0.0f;
+  const uint4* w_ptr = reinterpret_cast<const uint4*>(w2 + static_cast<int64_t>(col) * inter);
+  const int32_t vecs = inter / 8;
+  for (int32_t v = lane; v < vecs; v += 32) {
+    float wf[8];
+    q4_unpack_bf16x8(__ldg(w_ptr + v), wf);
+#pragma unroll
+    for (int32_t r = 0; r < kRows; ++r) {
+      float af[8];
+      q4_unpack_bf16x8(
+          __ldg(reinterpret_cast<const uint4*>(act + static_cast<int64_t>(r) * inter) + v),
+          af);
+#pragma unroll
+      for (int32_t e = 0; e < 8; ++e) acc[r] += af[e] * wf[e];
+    }
+  }
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) {
+    float val = acc[r];
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      val += __shfl_xor_sync(0xffffffffU, val, off, 32);
+    }
+    if (lane == 0) {
+      float r_sum = 0.0f;
+      const __mt_bfloat16* r_base =
+          routed_per_route + static_cast<int64_t>(r * topk) * hidden + col;
+      for (int32_t k = 0; k < topk; ++k) {
+        r_sum += __bfloat162float(r_base[static_cast<int64_t>(k) * hidden]);
+      }
+      const float r_bf16 = __bfloat162float(__float2bfloat16_rn(r_sum));
+      const float s_val = __bfloat162float(__float2bfloat16_rn(val)) * sgate[r];
+      const float s_bf16 = __bfloat162float(__float2bfloat16_rn(s_val));
+      out[static_cast<int64_t>(r) * hidden + col] = __float2bfloat16_rn(r_bf16 + s_bf16);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    qwen4_bf16_swiglu_from_merged_kernel(
+        const __mt_bfloat16* __restrict__ merged,
+        __mt_bfloat16* __restrict__ act_out,
+        int32_t rows,
+        int32_t merged_stride,
+        int32_t gate_offset,
+        int32_t inter) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (idx >= rows * inter) return;
+  const int32_t r = idx / inter;
+  const int32_t c = idx % inter;
+  const __mt_bfloat16* row_ptr = merged + static_cast<int64_t>(r) * merged_stride + gate_offset;
+  const float g = __bfloat162float(row_ptr[c]);
+  const float u = __bfloat162float(row_ptr[inter + c]);
+  act_out[idx] = __float2bfloat16_rn((g * q4_sigmoid_f32(g)) * u);
+}
+
+__global__ void __launch_bounds__(256)
+    qwen4_bf16_combine_gated_shared_and_routed_kernel(
+        const __mt_bfloat16* __restrict__ shared_down,
+        const __mt_bfloat16* __restrict__ merged,
+        const __mt_bfloat16* __restrict__ routed_per_route,
+        __mt_bfloat16* __restrict__ out,
+        int32_t rows,
+        int32_t hidden,
+        int32_t merged_stride,
+        int32_t sgate_col,
+        int32_t topk) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (idx >= rows * hidden) return;
+  const int32_t r = idx / hidden;
+  const int32_t c = idx % hidden;
+  const float sg_logit = __bfloat162float(merged[static_cast<int64_t>(r) * merged_stride + sgate_col]);
+  const float sg = q4_sigmoid_f32(sg_logit);
+  float r_sum = 0.0f;
+  const __mt_bfloat16* r_base =
+      routed_per_route + static_cast<int64_t>(r * topk) * hidden + c;
+  for (int32_t k = 0; k < topk; ++k) {
+    r_sum += __bfloat162float(r_base[static_cast<int64_t>(k) * hidden]);
+  }
+  const float r_bf16 = __bfloat162float(__float2bfloat16_rn(r_sum));
+  const float s_val = __bfloat162float(shared_down[idx]) * sg;
+  const float s_bf16 = __bfloat162float(__float2bfloat16_rn(s_val));
+  out[idx] = __float2bfloat16_rn(r_bf16 + s_bf16);
+}
+
+#define DISPATCH_Q4_ROWS(M, CALL)   switch (M) {     case 1: CALL(1); break;     case 2: CALL(2); break;     case 3: CALL(3); break;     case 4: CALL(4); break;     case 5: CALL(5); break;     case 6: CALL(6); break;     case 7: CALL(7); break;     case 8: CALL(8); break;     default: CHECK(false) << "unsupported M=" << (M);   }
+
+}  // namespace
+
+std::pair<torch::Tensor, torch::Tensor> qwen4_moe_router_and_shared_gate_bf16(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& router_weight,
+    const torch::Tensor& shared_gate_weight) {
+  const int64_t rows = hidden_states.size(0);
+  const int64_t hidden = hidden_states.size(1);
+  const int64_t num_experts = router_weight.size(0);
+  auto router_out = torch::empty({rows, num_experts}, hidden_states.options());
+  auto sgate_out = torch::empty({rows}, hidden_states.options().dtype(torch::kFloat32));
+  const XLLMDeviceGuard device_guard(hidden_states.device());
+  const musaStream_t stream = current_musa_stream(hidden_states.device());
+  const auto* x_ptr = reinterpret_cast<const __mt_bfloat16*>(hidden_states.data_ptr<at::BFloat16>());
+  const auto* wr_ptr = reinterpret_cast<const __mt_bfloat16*>(router_weight.data_ptr<at::BFloat16>());
+  const auto* wsg_ptr = reinterpret_cast<const __mt_bfloat16*>(shared_gate_weight.data_ptr<at::BFloat16>());
+  auto* ro_ptr = reinterpret_cast<__mt_bfloat16*>(router_out.data_ptr<at::BFloat16>());
+  auto* sg_ptr = sgate_out.data_ptr<float>();
+  const int32_t blocks = static_cast<int32_t>((num_experts + 1 + 7) / 8);
+#define LAUNCH_RSG(R)   qwen4_bf16_router_and_shared_gate_kernel<R><<<blocks, 256, 0, stream>>>(       x_ptr, wr_ptr, wsg_ptr, ro_ptr, sg_ptr,       static_cast<int32_t>(num_experts), static_cast<int32_t>(hidden))
+  DISPATCH_Q4_ROWS(rows, LAUNCH_RSG);
+#undef LAUNCH_RSG
+  check_musa_kernel_launch("qwen4_bf16_router_and_shared_gate");
+  return {router_out, sgate_out};
+}
+
+torch::Tensor qwen4_moe_shared_mlp_add_routed_bf16(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& w13_shared,
+    const torch::Tensor& w2_shared,
+    const torch::Tensor& routed_output,
+    const torch::Tensor& sgate_sigmoid) {
+  const int64_t rows = hidden_states.size(0);
+  const int64_t hidden = hidden_states.size(1);
+  const int64_t inter = w2_shared.size(1);
+  auto act = torch::empty({rows, inter}, hidden_states.options());
+  auto out = torch::empty_like(routed_output);
+  const XLLMDeviceGuard device_guard(hidden_states.device());
+  const musaStream_t stream = current_musa_stream(hidden_states.device());
+  const auto* x_ptr = reinterpret_cast<const __mt_bfloat16*>(hidden_states.data_ptr<at::BFloat16>());
+  const auto* w13_ptr = reinterpret_cast<const __mt_bfloat16*>(w13_shared.data_ptr<at::BFloat16>());
+  const auto* w2_ptr = reinterpret_cast<const __mt_bfloat16*>(w2_shared.data_ptr<at::BFloat16>());
+  const auto* r_ptr = reinterpret_cast<const __mt_bfloat16*>(routed_output.data_ptr<at::BFloat16>());
+  auto* a_ptr = reinterpret_cast<__mt_bfloat16*>(act.data_ptr<at::BFloat16>());
+  auto* o_ptr = reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>());
+  const float* sg_ptr = sgate_sigmoid.data_ptr<float>();
+  const int32_t b1 = static_cast<int32_t>((inter + 7) / 8);
+  const int32_t b2 = static_cast<int32_t>((hidden + 7) / 8);
+#define LAUNCH_SMLP(R)   qwen4_bf16_shared_w13_swiglu_kernel<R><<<b1, 256, 0, stream>>>(       x_ptr, w13_ptr, a_ptr, static_cast<int32_t>(inter), static_cast<int32_t>(hidden));   qwen4_bf16_shared_w2_add_routed_kernel<R><<<b2, 256, 0, stream>>>(       a_ptr, w2_ptr, r_ptr, sg_ptr, o_ptr, static_cast<int32_t>(hidden), static_cast<int32_t>(inter))
+  DISPATCH_Q4_ROWS(rows, LAUNCH_SMLP);
+#undef LAUNCH_SMLP
+  check_musa_kernel_launch("qwen4_bf16_shared_mlp_add_routed");
+  return out;
+}
+
+
+torch::Tensor qwen4_moe_shared_mlp_route_combine_bf16(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& w13_shared,
+    const torch::Tensor& w2_shared,
+    const torch::Tensor& routed_per_route,
+    int64_t topk,
+    const torch::Tensor& sgate_sigmoid) {
+  const int64_t rows = hidden_states.size(0);
+  const int64_t hidden = hidden_states.size(1);
+  const int64_t inter = w2_shared.size(1);
+  auto act = torch::empty({rows, inter}, hidden_states.options());
+  auto out = torch::empty({rows, hidden}, hidden_states.options());
+  const XLLMDeviceGuard device_guard(hidden_states.device());
+  const musaStream_t stream = current_musa_stream(hidden_states.device());
+  const auto* x_ptr = reinterpret_cast<const __mt_bfloat16*>(hidden_states.data_ptr<at::BFloat16>());
+  const auto* w13_ptr = reinterpret_cast<const __mt_bfloat16*>(w13_shared.data_ptr<at::BFloat16>());
+  const auto* w2_ptr = reinterpret_cast<const __mt_bfloat16*>(w2_shared.data_ptr<at::BFloat16>());
+  const auto* r_ptr = reinterpret_cast<const __mt_bfloat16*>(routed_per_route.data_ptr<at::BFloat16>());
+  auto* a_ptr = reinterpret_cast<__mt_bfloat16*>(act.data_ptr<at::BFloat16>());
+  auto* o_ptr = reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>());
+  const float* sg_ptr = sgate_sigmoid.data_ptr<float>();
+  const int32_t b1 = static_cast<int32_t>((inter + 7) / 8);
+  const int32_t b2 = static_cast<int32_t>((hidden + 7) / 8);
+#define LAUNCH_SMLPRC(R)   qwen4_bf16_shared_w13_swiglu_kernel<R><<<b1, 256, 0, stream>>>(       x_ptr, w13_ptr, a_ptr, static_cast<int32_t>(inter), static_cast<int32_t>(hidden));   qwen4_bf16_shared_w2_route_combine_kernel<R><<<b2, 256, 0, stream>>>(       a_ptr, w2_ptr, r_ptr, sg_ptr, o_ptr, static_cast<int32_t>(hidden),       static_cast<int32_t>(inter), static_cast<int32_t>(topk))
+  DISPATCH_Q4_ROWS(rows, LAUNCH_SMLPRC);
+#undef LAUNCH_SMLPRC
+  check_musa_kernel_launch("qwen4_bf16_shared_mlp_route_combine");
+  return out;
+}
+
+torch::Tensor qwen4_moe_swiglu_from_merged_bf16(
+    const torch::Tensor& merged,
+    int64_t gate_offset,
+    int64_t inter) {
+  const int64_t rows = merged.size(0);
+  const int64_t stride = merged.size(1);
+  auto act = torch::empty({rows, inter}, merged.options());
+  const XLLMDeviceGuard device_guard(merged.device());
+  const musaStream_t stream = current_musa_stream(merged.device());
+  const int32_t total = static_cast<int32_t>(rows * inter);
+  qwen4_bf16_swiglu_from_merged_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(merged.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(act.data_ptr<at::BFloat16>()),
+      static_cast<int32_t>(rows),
+      static_cast<int32_t>(stride),
+      static_cast<int32_t>(gate_offset),
+      static_cast<int32_t>(inter));
+  check_musa_kernel_launch("qwen4_bf16_swiglu_from_merged");
+  return act;
+}
+
+torch::Tensor qwen4_moe_combine_gated_shared_and_routed_bf16(
+    const torch::Tensor& shared_down,
+    const torch::Tensor& merged,
+    const torch::Tensor& routed_per_route,
+    int64_t sgate_col,
+    int64_t topk) {
+  const int64_t rows = shared_down.size(0);
+  const int64_t hidden = shared_down.size(1);
+  const int64_t stride = merged.size(1);
+  auto out = torch::empty_like(shared_down);
+  const XLLMDeviceGuard device_guard(shared_down.device());
+  const musaStream_t stream = current_musa_stream(shared_down.device());
+  const int32_t total = static_cast<int32_t>(rows * hidden);
+  qwen4_bf16_combine_gated_shared_and_routed_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(shared_down.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(merged.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(routed_per_route.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>()),
+      static_cast<int32_t>(rows),
+      static_cast<int32_t>(hidden),
+      static_cast<int32_t>(stride),
+      static_cast<int32_t>(sgate_col),
+      static_cast<int32_t>(topk));
+  check_musa_kernel_launch("qwen4_bf16_combine_gated_shared_and_routed");
+  return out;
 }
 
 }  // namespace xllm::kernel::musa

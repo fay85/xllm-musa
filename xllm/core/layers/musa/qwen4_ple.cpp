@@ -282,6 +282,21 @@ torch::Tensor Qwen4PLEImpl::gate(const torch::Tensor& key,
                                  torch::Tensor* conv_input) const {
   const auto dtype = streams.scalar_type();
   const int64_t tokens = streams.size(0);
+  static const bool use_fused_ple = []() {
+    const char* e = std::getenv("XLLM_QWEN4_FUSED_PLE");
+    return e == nullptr || e[0] != '0';
+  }();
+  if (use_fused_ple && dtype == torch::kBFloat16 && streams.is_cuda() &&
+      key.scalar_type() == torch::kBFloat16 &&
+      value.scalar_type() == torch::kBFloat16 &&
+      norm_key_.scalar_type() == torch::kBFloat16 &&
+      norm_query_.scalar_type() == torch::kBFloat16 &&
+      norm_conv_.scalar_type() == torch::kBFloat16) {
+    auto [gated, conv_in] = xllm::kernel::musa::qwen4_ple_gate_and_conv_norm(
+        key, value, streams, norm_key_, norm_query_, norm_conv_, hc_count_, eps_);
+    *conv_input = std::move(conv_in);
+    return gated;
+  }
   auto key_streams =
       key.view({tokens, hc_count_, hidden_size_}).to(torch::kFloat32);
   auto query_streams =
@@ -352,6 +367,25 @@ torch::Tensor Qwen4PLEImpl::short_conv_batched(const torch::Tensor& conv_input,
                                                int32_t num_seqs,
                                                int32_t tokens_per_seq) const {
   const int64_t channels = conv_input.size(-1);
+  static const bool use_fused_ple_conv = []() {
+    const char* e = std::getenv("XLLM_QWEN4_FUSED_PLE");
+    return e == nullptr || e[0] != '0';
+  }();
+  if (use_fused_ple_conv && conv_input.scalar_type() == torch::kBFloat16 &&
+      conv_input.is_cuda() && gated.scalar_type() == torch::kBFloat16 &&
+      streams.scalar_type() == torch::kBFloat16 &&
+      conv_weight_.scalar_type() == torch::kBFloat16) {
+    return xllm::kernel::musa::qwen4_ple_short_conv_silu_add(
+        conv_input,
+        gated,
+        streams,
+        history_3d,
+        conv_weight_.view({channels, conv_kernel_}),
+        num_seqs,
+        tokens_per_seq,
+        conv_kernel_,
+        dilation_);
+  }
   auto weight = conv_weight_.view({channels, 1, conv_kernel_});
   auto rows =
       conv_input.view({num_seqs, tokens_per_seq, channels}).permute({0, 2, 1});

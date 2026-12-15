@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include "layers/musa/qwen3_5_fused_moe.h"
+#include "core/framework/parallel_state/parallel_state.h"
 
 #include <glog/logging.h>
 
@@ -22,6 +23,37 @@ limitations under the License.
 #include <tuple>
 
 #include "kernels/musa/musa_ops_api.h"
+
+namespace xllm::kernel::musa {
+std::pair<torch::Tensor, torch::Tensor> qwen4_moe_router_and_shared_gate_bf16(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& router_weight,
+    const torch::Tensor& shared_gate_weight);
+torch::Tensor qwen4_moe_shared_mlp_add_routed_bf16(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& w13_shared,
+    const torch::Tensor& w2_shared,
+    const torch::Tensor& routed_output,
+    const torch::Tensor& sgate_sigmoid);
+torch::Tensor qwen4_moe_shared_mlp_route_combine_bf16(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& w13_shared,
+    const torch::Tensor& w2_shared,
+    const torch::Tensor& routed_per_route,
+    int64_t topk,
+    const torch::Tensor& sgate_sigmoid);
+torch::Tensor qwen4_moe_swiglu_from_merged_bf16(
+    const torch::Tensor& merged,
+    int64_t gate_offset,
+    int64_t inter);
+torch::Tensor qwen4_moe_combine_gated_shared_and_routed_bf16(
+    const torch::Tensor& shared_down,
+    const torch::Tensor& merged,
+    const torch::Tensor& routed_per_route,
+    int64_t sgate_col,
+    int64_t topk);
+}  // namespace xllm::kernel::musa
+
 #include "util/env_var.h"
 
 namespace xllm {
@@ -129,7 +161,7 @@ bool use_fp8_moe_gemv_decode(int64_t num_tokens,
       util::get_bool_env("XLLM_MUSA_FP8_MOE_GEMV_DECODE", default_enabled);
   static const int64_t max_tokens = std::clamp(
       util::get_int_env("XLLM_MUSA_FP8_MOE_GEMV_DECODE_MAX_TOKENS",
-                        int64_t{16}),
+                        int64_t{24}),
       int64_t{1}, int64_t{32});
   return enabled && is_decode && num_tokens >= 1 && num_tokens <= max_tokens &&
          topk >= 1 && topk <= 8 && (hidden_size % 128 == 0) &&
@@ -298,15 +330,16 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(const ModelArgs& model_args,
       << "Qwen3.5 MUSA MoE requires a tensor-parallel process group.";
   world_size_ = tp_pg_->world_size();
   rank_ = tp_pg_->rank();
-  CHECK_EQ(world_size_, 1)
-      << "Qwen3.5 MUSA MoE currently supports TP1 only; got TP world size "
-      << world_size_;
+  CHECK_GE(world_size_, 1);
+  CHECK_EQ(intermediate_size_ % world_size_, 0)
+      << "Qwen3.5 MUSA MoE intermediate size must be divisible by TP world size.";
+  intermediate_size_ /= world_size_;
   CHECK_EQ(parallel_args.ep_size(), 1)
       << "Qwen3.5 MUSA MoE currently supports EP1 only.";
   CHECK_EQ(hidden_size_ % 128, 0)
       << "Qwen3.5 MUSA MoE hidden size must be divisible by 128.";
   CHECK_EQ(intermediate_size_ % 128, 0)
-      << "Qwen3.5 MUSA MoE intermediate size must be divisible by 128.";
+      << "Qwen3.5 MUSA MoE sharded intermediate size must be divisible by 128.";
 
   num_experts_per_rank_ = num_experts_;
   start_expert_id_ = 0;
@@ -939,6 +972,63 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
   return masked_output;
 }
 
+
+namespace {
+struct CachedSharedWeights {
+  torch::Tensor w_router;
+  torch::Tensor w_gate_up;
+  torch::Tensor w_down;
+  torch::Tensor w_merged;  // [num_experts + 1 + 2*inter, hidden]
+  bool checked = false;
+  bool ready = false;
+};
+
+static std::unordered_map<const void*, CachedSharedWeights> g_shared_cache;
+
+const CachedSharedWeights& get_cached_shared_weights(
+    const void* key,
+    const xllm::layer::ReplicatedLinear& gate,
+    const xllm::layer::DenseMLP& shared_experts,
+    const torch::Tensor& sgate_weight) {
+  auto& entry = g_shared_cache[key];
+  if (entry.checked) return entry;
+  entry.checked = true;
+  if (!gate || !shared_experts) return entry;
+  entry.w_router = gate->weight();
+  auto params = shared_experts->named_parameters(/*recurse=*/true);
+  if (params.contains("gate_up_proj.weight")) {
+    entry.w_gate_up = params["gate_up_proj.weight"];
+  }
+  if (params.contains("down_proj.weight")) {
+    entry.w_down = params["down_proj.weight"];
+  }
+  if (entry.w_router.defined() && entry.w_gate_up.defined() && entry.w_down.defined() &&
+      sgate_weight.defined() &&
+      entry.w_router.scalar_type() == torch::kBFloat16 &&
+      entry.w_gate_up.scalar_type() == torch::kBFloat16 &&
+      entry.w_down.scalar_type() == torch::kBFloat16 &&
+      sgate_weight.scalar_type() == torch::kBFloat16 &&
+      entry.w_router.is_contiguous() && entry.w_gate_up.is_contiguous() &&
+      entry.w_down.is_contiguous() && sgate_weight.is_contiguous() &&
+      entry.w_gate_up.dim() == 2 && entry.w_down.dim() == 2 &&
+      entry.w_gate_up.size(0) == 2 * entry.w_down.size(1) &&
+      sgate_weight.dim() == 2 && sgate_weight.size(0) == 1 &&
+      sgate_weight.size(1) == entry.w_router.size(1)) {
+    entry.w_merged = torch::cat({entry.w_router, sgate_weight, entry.w_gate_up}, /*dim=*/0).contiguous();
+    entry.ready = true;
+  }
+  return entry;
+}
+
+bool use_qwen4_fused_shared_decode() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_QWEN4_FUSED_SHARED_MOE");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+}  // namespace
+
 torch::Tensor Qwen3_5FusedMoEImpl::forward(
     const torch::Tensor& hidden_states,
     const ModelInputParams& input_params) {
@@ -959,6 +1049,82 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
   // the same fixed-batch AOT MoE kernels as ordinary decode.
   const bool is_decode = input_params.meta.batch_forward_type.is_decode() ||
                          input_params.is_spec_verify;
+  if (is_decode && world_size_ == 1 && use_fp8_ && is_qwen4_moe_ &&
+      num_tokens >= 1 && num_tokens <= 32 &&
+      hidden_states.scalar_type() == torch::kBFloat16 &&
+      (hidden_size_ % 128 == 0) && (intermediate_size_ % 128 == 0) &&
+      topk_ >= 1 && topk_ <= 8 &&
+      use_qwen4_fused_shared_decode() &&
+      use_fp8_moe_gemv_decode(num_tokens, is_decode, topk_, hidden_size_,
+                              intermediate_size_, is_qwen4_moe_)) {
+    const auto& sw = get_cached_shared_weights(
+        this, gate_, shared_experts_, shared_expert_gate_->weight);
+    if (sw.ready && (sw.w_down.size(1) % 8 == 0)) {
+      auto input_contig = hidden_states.contiguous();
+      if (num_tokens <= 8) {
+        // M <= 8: fused BF16 warp-GEMV router+sgate and shared_w2+route_combine
+        auto [router_logits, sgate_sig] =
+            xllm::kernel::musa::qwen4_moe_router_and_shared_gate_bf16(
+                input_contig, sw.w_router, shared_expert_gate_->weight);
+        torch::Tensor topk_weights;
+        torch::Tensor topk_ids;
+        if (use_moe_topk(num_tokens, router_logits, num_experts_, topk_)) {
+          std::tie(topk_weights, topk_ids) =
+              xllm::kernel::musa::moe_topk_softmax(router_logits, topk_);
+        } else {
+          auto router_probs = torch::softmax(router_logits.to(torch::kFloat32), -1);
+          auto topk_result = torch::topk(router_probs, topk_, -1, true, true);
+          topk_weights = std::get<0>(topk_result);
+          topk_ids = std::get<1>(topk_result).to(torch::kInt32);
+          topk_weights = topk_weights / topk_weights.sum(-1, true);
+        }
+        auto ids_contig = topk_ids.contiguous();
+        auto weights_contig = topk_weights.contiguous();
+        auto activated = torch::empty({num_tokens * topk_, intermediate_size_},
+                                      input_contig.options());
+        auto routed_out = torch::empty({num_tokens * topk_, hidden_size_},
+                                       input_contig.options());
+        xllm::kernel::musa::deepseek_v4_fp8_moe_gemv_decode(
+            input_contig, ids_contig, weights_contig,
+            w13_, w13_scale_inv_, w2_, w2_scale_inv_,
+            activated, routed_out, torch::Tensor(), /*swiglu_limit=*/0.0);
+        return xllm::kernel::musa::qwen4_moe_shared_mlp_route_combine_bf16(
+            input_contig, sw.w_gate_up, sw.w_down, routed_out, topk_, sgate_sig);
+      } else {
+        // 9 <= M <= 32: single merged muBLAS GEMM for [router | sgate | shared_w13]
+        auto merged = torch::nn::functional::linear(input_contig, sw.w_merged);
+        auto router_logits = merged.narrow(/*dim=*/1, 0, num_experts_).contiguous();
+        torch::Tensor topk_weights;
+        torch::Tensor topk_ids;
+        if (use_moe_topk(num_tokens, router_logits, num_experts_, topk_)) {
+          std::tie(topk_weights, topk_ids) =
+              xllm::kernel::musa::moe_topk_softmax(router_logits, topk_);
+        } else {
+          auto router_probs = torch::softmax(router_logits.to(torch::kFloat32), -1);
+          auto topk_result = torch::topk(router_probs, topk_, -1, true, true);
+          topk_weights = std::get<0>(topk_result);
+          topk_ids = std::get<1>(topk_result).to(torch::kInt32);
+          topk_weights = topk_weights / topk_weights.sum(-1, true);
+        }
+        auto ids_contig = topk_ids.contiguous();
+        auto weights_contig = topk_weights.contiguous();
+        auto activated = torch::empty({num_tokens * topk_, intermediate_size_},
+                                      input_contig.options());
+        auto routed_out = torch::empty({num_tokens * topk_, hidden_size_},
+                                       input_contig.options());
+        xllm::kernel::musa::deepseek_v4_fp8_moe_gemv_decode(
+            input_contig, ids_contig, weights_contig,
+            w13_, w13_scale_inv_, w2_, w2_scale_inv_,
+            activated, routed_out, torch::Tensor(), /*swiglu_limit=*/0.0);
+        const int64_t shared_inter = sw.w_down.size(1);
+        auto shared_act = xllm::kernel::musa::qwen4_moe_swiglu_from_merged_bf16(
+            merged, /*gate_offset=*/num_experts_ + 1, shared_inter);
+        auto shared_down = torch::nn::functional::linear(shared_act, sw.w_down);
+        return xllm::kernel::musa::qwen4_moe_combine_gated_shared_and_routed_bf16(
+            shared_down, merged, routed_out, /*sgate_col=*/num_experts_, topk_);
+      }
+    }
+  }
   const bool is_prefill = !is_decode;
   int64_t chunk_tokens = kMaxChunkTokens;
   if (use_fp8_ && use_chunked_fused_moe_aot(num_tokens, is_decode, !is_qwen4_moe_)) {
@@ -982,6 +1148,9 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
   auto routed = routed_chunks.size() == 1
                     ? routed_chunks.front()
                     : torch::cat(routed_chunks, /*dim=*/0);
+  if (world_size_ > 1) {
+    routed = parallel_state::reduce(routed, tp_pg_);
+  }
 
   torch::Tensor shared;
   {

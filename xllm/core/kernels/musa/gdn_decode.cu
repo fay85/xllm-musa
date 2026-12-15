@@ -1796,6 +1796,49 @@ __global__ void __launch_bounds__(256, 1)
   }
 }
 
+
+__global__ void __launch_bounds__(32)
+    gated_rms_norm_h128_bf16_vec4_kernel(
+        const __nv_bfloat16* __restrict__ x,
+        const __nv_bfloat16* __restrict__ w,
+        const __nv_bfloat16* __restrict__ z,
+        __nv_bfloat16* __restrict__ y,
+        int64_t x_stride_row,
+        int64_t z_stride_row,
+        int64_t y_stride_row,
+        int32_t rows,
+        float eps,
+        bool silu_gate) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= rows) return;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  const int32_t col = lane * 4;
+  __nv_bfloat16 xr[4], zr[4], wr[4], yr[4];
+  *reinterpret_cast<uint2*>(xr) = *reinterpret_cast<const uint2*>(x + static_cast<int64_t>(row) * x_stride_row + col);
+  *reinterpret_cast<uint2*>(zr) = *reinterpret_cast<const uint2*>(z + static_cast<int64_t>(row) * z_stride_row + col);
+  *reinterpret_cast<uint2*>(wr) = *reinterpret_cast<const uint2*>(w + col);
+  float xv[4];
+  float sum = 0.0f;
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    xv[i] = to_f32<__nv_bfloat16>(xr[i]);
+    sum += xv[i] * xv[i];
+  }
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, off, 32);
+  }
+  const float inv_rms = rsqrtf(sum * (1.0f / 128.0f) + eps);
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    const float zv = to_f32<__nv_bfloat16>(zr[i]);
+    const float z_sig = fast_sigmoid_f32(zv);
+    const float gated = silu_gate ? zv * z_sig : z_sig;
+    yr[i] = from_f32<__nv_bfloat16>(xv[i] * inv_rms * to_f32<__nv_bfloat16>(wr[i]) * gated);
+  }
+  *reinterpret_cast<uint2*>(y + static_cast<int64_t>(row) * y_stride_row + col) = *reinterpret_cast<uint2*>(yr);
+}
+
 inline int pick_block_threads(int N) {
   int bt = 32;
   while (bt < N && bt < 1024) {
@@ -1830,6 +1873,28 @@ void launch_gated_rms_norm(const torch::Tensor& x,
                            bool silu_gate,
                            cudaStream_t stream) {
   const int rows = static_cast<int>(x.size(0));
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    if (N == 128 && rows > 0 && rows <= 256 &&
+        (x.stride(0) % 4 == 0) && (z.stride(0) % 4 == 0) && (output.stride(0) % 4 == 0) &&
+        (reinterpret_cast<uintptr_t>(x.data_ptr()) % alignof(uint2) == 0) &&
+        (reinterpret_cast<uintptr_t>(z.data_ptr()) % alignof(uint2) == 0) &&
+        (reinterpret_cast<uintptr_t>(weight.data_ptr()) % alignof(uint2) == 0) &&
+        (reinterpret_cast<uintptr_t>(output.data_ptr()) % alignof(uint2) == 0)) {
+      gated_rms_norm_h128_bf16_vec4_kernel<<<rows, 32, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
+          reinterpret_cast<const __nv_bfloat16*>(z.data_ptr()),
+          reinterpret_cast<__nv_bfloat16*>(output.data_ptr()),
+          x.stride(0),
+          z.stride(0),
+          output.stride(0),
+          rows,
+          static_cast<float>(eps),
+          silu_gate);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
   if (N == 128 && rows > 128) {
     constexpr int32_t kRowsPerBlock = 8;
     constexpr int32_t kThreads = 256;

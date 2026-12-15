@@ -1009,6 +1009,29 @@ bool qwen4_hc_down_silu_inject_supported(const torch::Tensor& normed,
                                          const torch::Tensor& down_weight,
                                          const torch::Tensor& inject_weight);
 
+// Fused PLE gate (RMSNorm-dot-sigmoid-mul + GemmaNorm for conv_input)
+std::pair<torch::Tensor, torch::Tensor> qwen4_ple_gate_and_conv_norm(
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& streams,
+    const torch::Tensor& norm_key,
+    const torch::Tensor& norm_query,
+    const torch::Tensor& norm_conv,
+    int64_t hc_count,
+    double eps);
+
+// Fused PLE depthwise dilated conv1d + SiLU + gated + streams residual add
+torch::Tensor qwen4_ple_short_conv_silu_add(
+    const torch::Tensor& conv_input,
+    const torch::Tensor& gated,
+    const torch::Tensor& streams,
+    const torch::Tensor& history_3d,
+    const torch::Tensor& conv_weight,
+    int32_t num_seqs,
+    int32_t tokens_per_seq,
+    int32_t conv_kernel,
+    int32_t dilation);
+
 std::pair<torch::Tensor, torch::Tensor> qwen4_hc_down_silu_inject(
     const torch::Tensor& normed,
     const torch::Tensor& down_weight,

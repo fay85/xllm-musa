@@ -36,6 +36,24 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 
+
+namespace xllm::kernel::musa {
+void qwen4_qsa_fused_qknorm_mrope_vcopy(
+    const torch::Tensor& qkv,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& positions,
+    const torch::Tensor& cos_sin_cache,
+    torch::Tensor& q_out,
+    torch::Tensor& k_out,
+    torch::Tensor& v_out,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    const std::vector<int64_t>& mrope_section,
+    bool interleaved,
+    double eps);
+}  // namespace xllm::kernel::musa
+
 namespace xllm {
 namespace layer {
 namespace {
@@ -964,12 +982,17 @@ torch::Tensor Qwen4QSAImpl::attend_paged_eager(
     }
     const auto all_groups = torch::arange(complete_groups, integer_options);
     const auto group_ends = (all_groups + 1) * compress_ratio_ - 1;
+    static const bool bf16_indexer = [] {
+      const char* env = std::getenv("XLLM_QWEN4_QSA_BF16_INDEXER");
+      return env != nullptr && env[0] == '1';
+    }();
+    const auto compressed_raw =
+        current_compressed.defined()
+            ? current_compressed
+            : flat_index.index_select(
+                  0, physical_slots.index_select(0, group_ends));
     const auto compressed =
-        (current_compressed.defined()
-             ? current_compressed
-             : flat_index.index_select(
-                   0, physical_slots.index_select(0, group_ends)))
-            .to(torch::kFloat32);
+        bf16_indexer ? compressed_raw : compressed_raw.to(torch::kFloat32);
     const auto sequence_query = query.narrow(0, begin, length);
     const auto sequence_index_query = index_query.narrow(0, begin, length);
     const bool is_prefill =
@@ -994,12 +1017,14 @@ torch::Tensor Qwen4QSAImpl::attend_paged_eager(
       const auto query_pos = torch::arange(
           history + offset, history + offset + rows, integer_options);
       const auto tile_index = sequence_index_query.narrow(0, offset, rows);
-      auto scores =
-          reduce_prefill_scores(torch::matmul(tile_index.to(torch::kFloat32),
-                                              compressed.transpose(0, 1)),
-                                group_ends,
-                                query_pos,
-                                compress_ratio_);
+      auto raw_scores =
+          bf16_indexer
+              ? torch::matmul(tile_index, compressed.transpose(0, 1))
+                    .to(torch::kFloat32)
+              : torch::matmul(tile_index.to(torch::kFloat32),
+                              compressed.transpose(0, 1));
+      auto scores = reduce_prefill_scores(
+          raw_scores, group_ends, query_pos, compress_ratio_);
       const auto selected = std::get<1>(scores.topk(top_groups, /*dim=*/-1));
       torch::Tensor cache_ids;
       torch::Tensor mask;
@@ -1079,26 +1104,64 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
                                     const AttentionMetadata& attn_metadata) {
   const int64_t tokens = hidden.size(0);
   auto qkv = qkv_proj_->forward(hidden);
-  auto query = qkv.slice(-1, 0, q_size_).view({tokens, num_heads_, head_dim_});
   auto gate = qkv.slice(-1, q_size_, q_size_ * 2);
-  auto key = qkv.slice(-1, q_size_ * 2, q_size_ * 2 + kv_size_)
-                 .view({tokens, num_kv_heads_, head_dim_});
-  auto value = qkv.slice(-1, q_size_ * 2 + kv_size_)
-                   .view({tokens, num_kv_heads_, head_dim_});
-  query = std::get<0>(q_norm_->forward(query));
-  key = std::get<0>(k_norm_->forward(key));
-  auto flat_query = query.reshape({tokens, q_size_});
-  auto flat_key = key.reshape({tokens, kv_size_});
-  apply_rope(rotary_emb_,
-             positions,
-             flat_query,
-             flat_key,
-             head_dim_,
-             rotary_dim_,
-             mrope_section_,
-             mrope_interleaved_);
-  query = flat_query.view({tokens, num_heads_, head_dim_});
-  key = flat_key.view({tokens, num_kv_heads_, head_dim_});
+  static const bool use_fused_qknorm_rope = [] {
+    const char* env = std::getenv("XLLM_QWEN4_QSA_FUSED_QKNORM_ROPE");
+    return env != nullptr && env[0] == '1';
+  }();
+  torch::Tensor query;
+  torch::Tensor key;
+  torch::Tensor value;
+  const auto cos_sin_cache = rotary_emb_->get_cos_sin_cache();
+  if (use_fused_qknorm_rope && head_dim_ == 256 && rotary_dim_ == 64 &&
+      qkv.scalar_type() == torch::kBFloat16 && qkv.stride(-1) == 1 &&
+      q_norm_->weight().scalar_type() == torch::kBFloat16 &&
+      k_norm_->weight().scalar_type() == torch::kBFloat16 &&
+      cos_sin_cache.scalar_type() == torch::kBFloat16 &&
+      cos_sin_cache.is_contiguous() &&
+      (positions.scalar_type() == torch::kInt32 ||
+       positions.scalar_type() == torch::kInt64) &&
+      (mrope_section_.empty() ||
+       (positions.dim() == 2 && positions.size(0) == 3 &&
+        mrope_section_.size() == 3))) {
+    query = torch::empty({tokens, num_heads_, head_dim_}, qkv.options());
+    key = torch::empty({tokens, num_kv_heads_, head_dim_}, qkv.options());
+    value = torch::empty({tokens, num_kv_heads_, head_dim_}, qkv.options());
+    xllm::kernel::musa::qwen4_qsa_fused_qknorm_mrope_vcopy(
+        qkv,
+        q_norm_->weight(),
+        k_norm_->weight(),
+        positions,
+        cos_sin_cache,
+        query,
+        key,
+        value,
+        num_heads_,
+        num_kv_heads_,
+        mrope_section_,
+        mrope_interleaved_,
+        q_norm_->eps());
+  } else {
+    query = qkv.slice(-1, 0, q_size_).view({tokens, num_heads_, head_dim_});
+    key = qkv.slice(-1, q_size_ * 2, q_size_ * 2 + kv_size_)
+              .view({tokens, num_kv_heads_, head_dim_});
+    value = qkv.slice(-1, q_size_ * 2 + kv_size_)
+                .view({tokens, num_kv_heads_, head_dim_});
+    query = std::get<0>(q_norm_->forward(query));
+    key = std::get<0>(k_norm_->forward(key));
+    auto flat_query = query.reshape({tokens, q_size_});
+    auto flat_key = key.reshape({tokens, kv_size_});
+    apply_rope(rotary_emb_,
+               positions,
+               flat_query,
+               flat_key,
+               head_dim_,
+               rotary_dim_,
+               mrope_section_,
+               mrope_interleaved_);
+    query = flat_query.view({tokens, num_heads_, head_dim_});
+    key = flat_key.view({tokens, num_kv_heads_, head_dim_});
+  }
 
   const auto index_cache = kv_cache.get_index_cache();
   const bool paged_qsa = index_cache.defined() && !attn_metadata.is_dummy;
@@ -1125,8 +1188,49 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
   const bool fast_chunked_prefill =
       attn_metadata.is_chunked_prefill ||
       (fast_dense_prefill && attn_metadata.is_prefill);
-  if (!paged_qsa && (attn_metadata.is_spec_verify || decode ||
-                     dense_prefill_within_budget || fast_chunked_prefill)) {
+  static const bool paged_dense_fast = [] {
+    const char* env = std::getenv("XLLM_QWEN4_QSA_PAGED_DENSE_FAST");
+    return env == nullptr || env[0] != '0';
+  }();
+  const bool dense_within_budget_paged =
+      paged_qsa && paged_dense_fast &&
+      (attn_metadata.is_spec_verify || decode || dense_prefill_within_budget) &&
+      attn_metadata.max_seq_len > 0 &&
+      attn_metadata.max_seq_len <= token_budget_;
+  if (dense_within_budget_paged) {
+    // Keep index_cache updated with raw index keys in case a sequence later
+    // grows past token_budget_ (2048), while skipping indexer scoring/topk and
+    // using exact dense FlashAttention.
+    static const bool skip_index_write = [] {
+      const char* env = std::getenv("XLLM_QWEN4_QSA_SKIP_INDEXER_WRITE");
+      return env != nullptr && env[0] == '1';
+    }();
+    if (!skip_index_write) {
+      const auto slots = slots_for_qsa_keys(attn_metadata, tokens);
+      if (slots.defined()) {
+        const int64_t index_q_size = index_heads_ * index_head_dim_;
+        const auto w_full = index_qk_proj_->weight();
+        torch::Tensor raw;
+        if (w_full.defined() && w_full.dim() == 2 &&
+            w_full.size(0) == index_q_size + index_head_dim_ &&
+            w_full.scalar_type() == hidden.scalar_type()) {
+          auto w_k = w_full.narrow(0, index_q_size, index_head_dim_);
+          raw = torch::nn::functional::linear(hidden, w_k);
+        } else {
+          auto index_qk = index_qk_proj_->forward(hidden);
+          raw = index_qk.slice(-1, index_q_size).view({tokens, index_head_dim_});
+        }
+        xllm::kernel::musa::scatter_qwen4_index_rows(
+            raw,
+            slots.to(torch::kInt32).contiguous(),
+            index_cache,
+            positions.to(torch::kInt32).contiguous());
+      }
+    }
+  }
+  if ((!paged_qsa && (attn_metadata.is_spec_verify || decode ||
+                      dense_prefill_within_budget || fast_chunked_prefill)) ||
+      dense_within_budget_paged) {
     query = query.contiguous();
     key = key.contiguous();
     value = value.contiguous();

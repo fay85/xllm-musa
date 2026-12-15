@@ -799,22 +799,29 @@ __global__ void __launch_bounds__(256)
         const __mt_bfloat16* __restrict__ up_weight,  // [HC*H, 256]
         const __mt_bfloat16* __restrict__ normed,     // [M, HC*H]
         __mt_bfloat16* __restrict__ out,              // [M, H]
+        int32_t total_rows,
         int32_t hc_count,
         int32_t hidden_size) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x) / 32;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) % 32;
   const int32_t h = static_cast<int32_t>(blockIdx.x) * 8 + warp;
-  if (h >= hidden_size) {
+  const int32_t row_base = static_cast<int32_t>(blockIdx.y) * kRows;
+  if (h >= hidden_size || row_base >= total_rows) {
     return;
   }
 
-  // Load lowrank[0..kRows-1, lane*8 .. lane*8+7] once into registers.
   float lr[kRows][8];
 #pragma unroll
   for (int32_t r = 0; r < kRows; ++r) {
-    const uint4 raw = reinterpret_cast<const uint4*>(
-        lowrank + static_cast<int64_t>(r) * 256)[lane];
-    unpack_bf16x8(raw, lr[r]);
+    const int32_t gr = row_base + r;
+    if (gr < total_rows) {
+      const uint4 raw = reinterpret_cast<const uint4*>(
+          lowrank + static_cast<int64_t>(gr) * 256)[lane];
+      unpack_bf16x8(raw, lr[r]);
+    } else {
+#pragma unroll
+      for (int32_t e = 0; e < 8; ++e) lr[r][e] = 0.0f;
+    }
   }
 
   float mix_acc[kRows];
@@ -833,6 +840,7 @@ __global__ void __launch_bounds__(256)
 
 #pragma unroll
     for (int32_t r = 0; r < kRows; ++r) {
+      const int32_t gr = row_base + r;
       float dot = 0.0f;
 #pragma unroll
       for (int32_t e = 0; e < 8; ++e) {
@@ -842,10 +850,10 @@ __global__ void __launch_bounds__(256)
       for (int32_t offset = 16; offset > 0; offset >>= 1) {
         dot += __shfl_xor_sync(0xffffffff, dot, offset, 32);
       }
-      if (lane == 0) {
+      if (lane == 0 && gr < total_rows) {
         const float gate_bf16 = __bfloat162float(__float2bfloat16_rn(dot));
         const float n_val =
-            __bfloat162float(normed[static_cast<int64_t>(r) * hyper + col]);
+            __bfloat162float(normed[static_cast<int64_t>(gr) * hyper + col]);
         mix_acc[r] += n_val * sigmoid_f32(gate_bf16);
       }
     }
@@ -855,8 +863,11 @@ __global__ void __launch_bounds__(256)
     const float inv_hc = 1.0f / static_cast<float>(hc_count);
 #pragma unroll
     for (int32_t r = 0; r < kRows; ++r) {
-      out[static_cast<int64_t>(r) * hidden_size + h] =
-          __float2bfloat16_rn(mix_acc[r] * inv_hc);
+      const int32_t gr = row_base + r;
+      if (gr < total_rows) {
+        out[static_cast<int64_t>(gr) * hidden_size + h] =
+            __float2bfloat16_rn(mix_acc[r] * inv_hc);
+      }
     }
   }
 }
@@ -876,7 +887,8 @@ bool qwen4_hc_up_gate_mix_supported(const torch::Tensor& lowrank,
   const int64_t rows = lowrank.size(0);
   const int64_t k = lowrank.size(1);
   const int64_t hyper = up_weight.size(0);
-  return rows >= 1 && rows <= 8 && k == 256 && up_weight.size(1) == 256 &&
+  static const int64_t kMaxHcUpRows = []() { const char* e = std::getenv("XLLM_QWEN4_HC_FUSED_MAX_ROWS"); return e ? std::atoll(e) : int64_t{32}; }();
+  return rows >= 1 && rows <= kMaxHcUpRows && k == 256 && up_weight.size(1) == 256 &&
          normed.size(0) == rows && normed.size(1) == hyper &&
          hyper % hc_count == 0 && lowrank.is_contiguous() &&
          up_weight.is_contiguous() && normed.is_contiguous() &&
@@ -904,37 +916,22 @@ torch::Tensor qwen4_hc_up_gate_mix(const torch::Tensor& lowrank,
   const int32_t hc = static_cast<int32_t>(hc_count);
   const int32_t h = static_cast<int32_t>(hidden);
   const int64_t hyper = hc_count * hidden;
-  for (int64_t r0 = 0; r0 < rows; r0 += 8) {
-    const int64_t chunk = std::min<int64_t>(8, rows - r0);
-    const auto* lr_c = lr_ptr + r0 * 256;
-    const auto* n_c = n_ptr + r0 * hyper;
-    auto* o_c = o_ptr + r0 * hidden;
-    switch (chunk) {
-      case 1:
-        qwen4_hc_up_gate_mix_k256_kernel<1><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 2:
-        qwen4_hc_up_gate_mix_k256_kernel<2><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 3:
-        qwen4_hc_up_gate_mix_k256_kernel<3><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 4:
-        qwen4_hc_up_gate_mix_k256_kernel<4><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 5:
-        qwen4_hc_up_gate_mix_k256_kernel<5><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 6:
-        qwen4_hc_up_gate_mix_k256_kernel<6><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 7:
-        qwen4_hc_up_gate_mix_k256_kernel<7><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
-      case 8:
-        qwen4_hc_up_gate_mix_k256_kernel<8><<<blocks, 256, 0, stream>>>(lr_c, w_ptr, n_c, o_c, hc, h);
-        break;
+  const int32_t total_rows_i = static_cast<int32_t>(rows);
+  if (rows <= 8) {
+    const dim3 grid(blocks, 1, 1);
+    switch (rows) {
+      case 1: qwen4_hc_up_gate_mix_k256_kernel<1><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 2: qwen4_hc_up_gate_mix_k256_kernel<2><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 3: qwen4_hc_up_gate_mix_k256_kernel<3><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 4: qwen4_hc_up_gate_mix_k256_kernel<4><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 5: qwen4_hc_up_gate_mix_k256_kernel<5><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 6: qwen4_hc_up_gate_mix_k256_kernel<6><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 7: qwen4_hc_up_gate_mix_k256_kernel<7><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
+      case 8: qwen4_hc_up_gate_mix_k256_kernel<8><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h); break;
     }
+  } else {
+    const dim3 grid(blocks, static_cast<unsigned>((rows + 7) / 8), 1);
+    qwen4_hc_up_gate_mix_k256_kernel<8><<<grid, 256, 0, stream>>>(lr_ptr, w_ptr, n_ptr, o_ptr, total_rows_i, hc, h);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
@@ -956,6 +953,7 @@ __global__ void __launch_bounds__(skinny::kThreads)
         const __mt_bfloat16* __restrict__ inject_weight,  // [hc_count, K] or nullptr
         __mt_bfloat16* __restrict__ lowrank_out,          // [M, lowrank]
         __mt_bfloat16* __restrict__ inject_out,           // [M, hc_count] or nullptr
+        int32_t total_rows,
         int32_t lowrank_cols,
         int32_t inject_cols,
         int32_t k,
@@ -966,8 +964,9 @@ __global__ void __launch_bounds__(skinny::kThreads)
   const int32_t warp = tid / skinny::kWarpThreads;
   const int32_t lane = tid % skinny::kWarpThreads;
   const int32_t col = static_cast<int32_t>(blockIdx.x);
+  const int32_t row_base = static_cast<int32_t>(blockIdx.y) * kRows;
   const int32_t total_cols = lowrank_cols + inject_cols;
-  if (col >= total_cols) {
+  if (col >= total_cols || row_base >= total_rows) {
     return;
   }
 
@@ -990,13 +989,16 @@ __global__ void __launch_bounds__(skinny::kThreads)
     skinny::unpack_bf16x8(wv, weight_f);
 #pragma unroll
     for (int32_t r = 0; r < kRows; ++r) {
-      const uint4 iv = __ldg(reinterpret_cast<const uint4*>(
-          normed + static_cast<int64_t>(r) * k + offset));
-      float input_f[skinny::kBf16PerVector];
-      skinny::unpack_bf16x8(iv, input_f);
+      const int32_t gr = row_base + r;
+      if (gr < total_rows) {
+        const uint4 iv = __ldg(reinterpret_cast<const uint4*>(
+            normed + static_cast<int64_t>(gr) * k + offset));
+        float input_f[skinny::kBf16PerVector];
+        skinny::unpack_bf16x8(iv, input_f);
 #pragma unroll
-      for (int32_t e = 0; e < skinny::kBf16PerVector; ++e) {
-        acc[r] += weight_f[e] * input_f[e];
+        for (int32_t e = 0; e < skinny::kBf16PerVector; ++e) {
+          acc[r] += weight_f[e] * input_f[e];
+        }
       }
     }
   }
@@ -1015,19 +1017,22 @@ __global__ void __launch_bounds__(skinny::kThreads)
   __syncthreads();
 
   if (tid < kRows) {
-    float sum = 0.0f;
+    const int32_t gr = row_base + tid;
+    if (gr < total_rows) {
+      float sum = 0.0f;
 #pragma unroll
-    for (int32_t w = 0; w < skinny::kWarps; ++w) {
-      sum += warp_partials[w][tid];
-    }
-    if (col < lowrank_cols) {
-      const float down_bf16 = __bfloat162float(__float2bfloat16_rn(sum));
-      const float silu_scaled = down_bf16 * sigmoid_f32(down_bf16) * inv_hc;
-      lowrank_out[static_cast<int64_t>(tid) * lowrank_cols + col] =
-          __float2bfloat16_rn(silu_scaled);
-    } else if (inject_out != nullptr) {
-      inject_out[static_cast<int64_t>(tid) * inject_cols +
-                 (col - lowrank_cols)] = __float2bfloat16_rn(sum);
+      for (int32_t w = 0; w < skinny::kWarps; ++w) {
+        sum += warp_partials[w][tid];
+      }
+      if (col < lowrank_cols) {
+        const float down_bf16 = __bfloat162float(__float2bfloat16_rn(sum));
+        const float silu_scaled = down_bf16 * sigmoid_f32(down_bf16) * inv_hc;
+        lowrank_out[static_cast<int64_t>(gr) * lowrank_cols + col] =
+            __float2bfloat16_rn(silu_scaled);
+      } else if (inject_out != nullptr) {
+        inject_out[static_cast<int64_t>(gr) * inject_cols +
+                   (col - lowrank_cols)] = __float2bfloat16_rn(sum);
+      }
     }
   }
 }
@@ -1044,7 +1049,8 @@ bool qwen4_hc_down_silu_inject_supported(const torch::Tensor& normed,
   }
   const int64_t rows = normed.size(0);
   const int64_t k = normed.size(1);
-  if (rows < 1 || rows > skinny::kMaxRows || down_weight.size(1) != k ||
+  static const int64_t kMaxHcDownRows = []() { const char* e = std::getenv("XLLM_QWEN4_HC_FUSED_MAX_ROWS"); return e ? std::atoll(e) : int64_t{32}; }();
+  if (rows < 1 || rows > kMaxHcDownRows || down_weight.size(1) != k ||
       k % skinny::kBf16PerVector != 0 ||
       k / skinny::kBf16PerVector >
           skinny::kThreads * skinny::kMaxVectorsPerThread) {
@@ -1104,48 +1110,234 @@ std::pair<torch::Tensor, torch::Tensor> qwen4_hc_down_silu_inject(
   const int32_t inj_c = static_cast<int32_t>(inject_cols);
   const int32_t k_i = static_cast<int32_t>(k);
 
-  for (int64_t r0 = 0; r0 < rows; r0 += 8) {
-    const int64_t chunk = std::min<int64_t>(8, rows - r0);
-    const auto* nc = n_ptr + r0 * k;
-    auto* loc = lo_ptr + r0 * lowrank_cols;
-    auto* ioc = has_inject ? (io_ptr + r0 * inject_cols) : nullptr;
-    switch (chunk) {
-      case 1:
-        qwen4_hc_down_silu_inject_kernel<1><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 2:
-        qwen4_hc_down_silu_inject_kernel<2><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 3:
-        qwen4_hc_down_silu_inject_kernel<3><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 4:
-        qwen4_hc_down_silu_inject_kernel<4><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 5:
-        qwen4_hc_down_silu_inject_kernel<5><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 6:
-        qwen4_hc_down_silu_inject_kernel<6><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 7:
-        qwen4_hc_down_silu_inject_kernel<7><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
-      case 8:
-        qwen4_hc_down_silu_inject_kernel<8><<<blocks, skinny::kThreads, 0, stream>>>(
-            nc, d_ptr, i_ptr, loc, ioc, lr_c, inj_c, k_i, inv_hc);
-        break;
+  const int32_t total_rows_i = static_cast<int32_t>(rows);
+  if (rows <= 8) {
+    const dim3 grid(blocks, 1, 1);
+    switch (rows) {
+      case 1: qwen4_hc_down_silu_inject_kernel<1><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 2: qwen4_hc_down_silu_inject_kernel<2><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 3: qwen4_hc_down_silu_inject_kernel<3><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 4: qwen4_hc_down_silu_inject_kernel<4><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 5: qwen4_hc_down_silu_inject_kernel<5><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 6: qwen4_hc_down_silu_inject_kernel<6><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 7: qwen4_hc_down_silu_inject_kernel<7><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
+      case 8: qwen4_hc_down_silu_inject_kernel<8><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc); break;
     }
+  } else {
+    const dim3 grid(blocks, static_cast<unsigned>((rows + 7) / 8), 1);
+    qwen4_hc_down_silu_inject_kernel<8><<<grid, skinny::kThreads, 0, stream>>>(n_ptr, d_ptr, i_ptr, lo_ptr, io_ptr, total_rows_i, lr_c, inj_c, k_i, inv_hc);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {lowrank_out, inject_out};
+}
+
+
+__global__ void __launch_bounds__(256)
+    qwen4_ple_gate_and_conv_norm_kernel(
+        const __mt_bfloat16* __restrict__ key,
+        const __mt_bfloat16* __restrict__ value,
+        const __mt_bfloat16* __restrict__ streams,
+        const __mt_bfloat16* __restrict__ norm_key,
+        const __mt_bfloat16* __restrict__ norm_query,
+        const __mt_bfloat16* __restrict__ norm_conv,
+        __mt_bfloat16* __restrict__ gated_out,
+        __mt_bfloat16* __restrict__ conv_in_out,
+        int32_t hc_count,
+        int32_t hidden_size,
+        float eps) {
+  __shared__ float smem[8];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid / 32;
+  const int32_t lane = tid % 32;
+  const int32_t t = static_cast<int32_t>(blockIdx.x);
+  const int32_t hc = static_cast<int32_t>(blockIdx.y);
+  const int64_t base_hc = (static_cast<int64_t>(t) * hc_count + hc) * hidden_size;
+  const int64_t w_base = static_cast<int64_t>(hc) * hidden_size;
+  const int64_t v_base = static_cast<int64_t>(t) * hidden_size;
+
+  auto block_reduce_sum = [&](float v) -> float {
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      v += __shfl_xor_sync(0xffffffff, v, off, 32);
+    }
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    float tot = 0.0f;
+    if (tid == 0) {
+#pragma unroll
+      for (int32_t w = 0; w < 8; ++w) tot += smem[w];
+      smem[0] = tot;
+    }
+    __syncthreads();
+    return smem[0];
+  };
+
+  float k_sq = 0.0f;
+  float q_sq = 0.0f;
+  for (int32_t i = tid; i < hidden_size; i += 256) {
+    const float kv = __bfloat162float(key[base_hc + i]);
+    const float qv = __bfloat162float(streams[base_hc + i]);
+    k_sq += kv * kv;
+    q_sq += qv * qv;
+  }
+  const float inv_h = 1.0f / static_cast<float>(hidden_size);
+  const float k_rstd = rsqrtf(block_reduce_sum(k_sq) * inv_h + eps);
+  const float q_rstd = rsqrtf(block_reduce_sum(q_sq) * inv_h + eps);
+
+  float dot_sum = 0.0f;
+  for (int32_t i = tid; i < hidden_size; i += 256) {
+    const float kv = __bfloat162float(key[base_hc + i]) * k_rstd *
+                     (1.0f + __bfloat162float(norm_key[w_base + i]));
+    const float qv = __bfloat162float(streams[base_hc + i]) * q_rstd *
+                     (1.0f + __bfloat162float(norm_query[w_base + i]));
+    dot_sum += kv * qv;
+  }
+  const float dot = block_reduce_sum(dot_sum) * rsqrtf(static_cast<float>(hidden_size));
+  const float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+  const float mag = sqrtf(fabsf(dot) + eps);
+  const float gate_val = __bfloat162float(__float2bfloat16_rn(sigmoid_f32(sgn * mag)));
+
+  float g_sq = 0.0f;
+  for (int32_t i = tid; i < hidden_size; i += 256) {
+    const __mt_bfloat16 g_bf =
+        __float2bfloat16_rn(gate_val * __bfloat162float(value[v_base + i]));
+    gated_out[base_hc + i] = g_bf;
+    const float gf = __bfloat162float(g_bf);
+    g_sq += gf * gf;
+  }
+  const float g_rstd = rsqrtf(block_reduce_sum(g_sq) * inv_h + eps);
+
+  for (int32_t i = tid; i < hidden_size; i += 256) {
+    const float gf = __bfloat162float(gated_out[base_hc + i]);
+    const float cn = gf * g_rstd * (1.0f + __bfloat162float(norm_conv[w_base + i]));
+    conv_in_out[base_hc + i] = __float2bfloat16_rn(cn);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    qwen4_ple_short_conv_silu_add_kernel(
+        const __mt_bfloat16* __restrict__ conv_input,
+        const __mt_bfloat16* __restrict__ gated,
+        const __mt_bfloat16* __restrict__ streams,
+        const __mt_bfloat16* __restrict__ history_3d,
+        const __mt_bfloat16* __restrict__ conv_weight,
+        __mt_bfloat16* __restrict__ out,
+        int32_t num_seqs,
+        int32_t tokens_per_seq,
+        int32_t channels,
+        int32_t state_len,
+        int32_t conv_kernel,
+        int32_t dilation) {
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t total_rows = num_seqs * tokens_per_seq;
+  if (c >= channels || row >= total_rows) {
+    return;
+  }
+  const int32_t s = row / tokens_per_seq;
+  const int32_t t = row % tokens_per_seq;
+  const int32_t padded_pos = state_len + t;
+  const __mt_bfloat16* w_ptr = conv_weight + static_cast<int64_t>(c) * conv_kernel;
+
+  float acc = 0.0f;
+  for (int32_t k = 0; k < conv_kernel; ++k) {
+    const int32_t src_pos = padded_pos - (conv_kernel - 1 - k) * dilation;
+    float x_val = 0.0f;
+    if (src_pos < state_len) {
+      x_val = __bfloat162float(
+          history_3d[(static_cast<int64_t>(s) * state_len + src_pos) * channels + c]);
+    } else {
+      const int32_t cur_t = src_pos - state_len;
+      x_val = __bfloat162float(
+          conv_input[(static_cast<int64_t>(s) * tokens_per_seq + cur_t) * channels + c]);
+    }
+    acc += x_val * __bfloat162float(w_ptr[k]);
+  }
+  const float conv_bf = __bfloat162float(__float2bfloat16_rn(acc));
+  const __mt_bfloat16 act_bf = __float2bfloat16_rn(conv_bf * sigmoid_f32(conv_bf));
+  const int64_t idx = static_cast<int64_t>(row) * channels + c;
+  const __mt_bfloat16 sum_bf = __float2bfloat16_rn(
+      __bfloat162float(gated[idx]) + __bfloat162float(act_bf));
+  out[idx] = __float2bfloat16_rn(
+      __bfloat162float(sum_bf) + __bfloat162float(streams[idx]));
+}
+
+std::pair<torch::Tensor, torch::Tensor> qwen4_ple_gate_and_conv_norm(
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& streams,
+    const torch::Tensor& norm_key,
+    const torch::Tensor& norm_query,
+    const torch::Tensor& norm_conv,
+    int64_t hc_count,
+    double eps) {
+  const int64_t tokens = streams.size(0);
+  const int64_t hidden_size = value.size(-1);
+  auto key_c = key.contiguous();
+  auto val_c = value.contiguous();
+  auto str_c = streams.contiguous();
+  auto nk_c = norm_key.contiguous();
+  auto nq_c = norm_query.contiguous();
+  auto nc_c = norm_conv.contiguous();
+  auto gated = torch::empty_like(str_c);
+  auto conv_in = torch::empty_like(str_c);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(str_c));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(hc_count), 1);
+  qwen4_ple_gate_and_conv_norm_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(key_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(val_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(str_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(nk_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(nq_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(nc_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(gated.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(conv_in.data_ptr<at::BFloat16>()),
+      static_cast<int32_t>(hc_count),
+      static_cast<int32_t>(hidden_size),
+      static_cast<float>(eps));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {gated, conv_in};
+}
+
+torch::Tensor qwen4_ple_short_conv_silu_add(
+    const torch::Tensor& conv_input,
+    const torch::Tensor& gated,
+    const torch::Tensor& streams,
+    const torch::Tensor& history_3d,
+    const torch::Tensor& conv_weight,
+    int32_t num_seqs,
+    int32_t tokens_per_seq,
+    int32_t conv_kernel,
+    int32_t dilation) {
+  const int64_t channels = conv_input.size(-1);
+  const int32_t state_len = static_cast<int32_t>(history_3d.size(1));
+  auto ci_c = conv_input.contiguous();
+  auto g_c = gated.contiguous();
+  auto s_c = streams.contiguous();
+  auto h_c = history_3d.to(ci_c.scalar_type()).contiguous();
+  auto w_c = conv_weight.contiguous();
+  auto out = torch::empty_like(ci_c);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(ci_c));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid(static_cast<unsigned>((channels + 255) / 256),
+                  static_cast<unsigned>(num_seqs * tokens_per_seq),
+                  1);
+  qwen4_ple_short_conv_silu_add_kernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(ci_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(g_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(s_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(h_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const __mt_bfloat16*>(w_c.data_ptr<at::BFloat16>()),
+      reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>()),
+      num_seqs,
+      tokens_per_seq,
+      static_cast<int32_t>(channels),
+      state_len,
+      conv_kernel,
+      dilation);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 }  // namespace xllm::kernel::musa
