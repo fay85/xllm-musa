@@ -12,7 +12,8 @@ namespace xllm::layer {
 constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
                                                bool middle,
                                                bool long_context = false,
-                                               bool enable_41216 = false) {
+                                               bool enable_41216 = false,
+                                               bool enable_long_buckets = false) {
   if (length <= 0) {
     return 0;
   }
@@ -49,7 +50,23 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
   if (enable_41216 && length <= 34816) {
     return 34816;
   }
-  return enable_41216 && length <= 41216 ? 41216 : 0;
+  if (enable_41216 && length <= 41216) {
+    return 41216;
+  }
+  if (enable_41216 && enable_long_buckets) {
+    // Lazy 128-aligned long buckets (>41K) to avoid eager-decode fallback
+    // on long-tail contexts while keeping zero startup precapture cost.
+    if (length <= 65536) {
+      return 65536;
+    }
+    if (length <= 114688) {
+      return 114688;
+    }
+    if (length <= 163840) {
+      return 163840;
+    }
+  }
+  return 0;
 }
 
 }  // namespace xllm::layer

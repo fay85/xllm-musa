@@ -318,6 +318,7 @@ class SchedulerPolicy {
   // The decode the last decode pass could not give blocks to. Freed blocks go
   // to it before any restore starts.
   std::weak_ptr<Request> blocked_decode_;
+  int64_t long_decode_defer_streak_ = 0;
 
  private:
   // Owned between drain and reset_batch_state. collect_finished checks these
