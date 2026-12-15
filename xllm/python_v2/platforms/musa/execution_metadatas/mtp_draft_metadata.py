@@ -24,6 +24,32 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 
 
+def mtp_draft_selection(input_batch: InputBatch) -> tuple[torch.Tensor, int] | None:
+    """Selected repair/current rows and the configured draft width, when present."""
+    sampling = input_batch.sampling
+    if sampling is None:
+        return None
+    if isinstance(sampling, MtpDraftMetadata):
+        if sampling.selected_rows is None:
+            return None
+        return sampling.selected_rows, sampling.num_steps
+    parameters = getattr(sampling, "parameters", None)
+    steps = getattr(sampling, "num_draft_steps", None)
+    if parameters is None or not isinstance(steps, int):
+        return None
+    selected = getattr(parameters, "selected_token_idxes", None)
+    if not isinstance(selected, torch.Tensor):
+        return None
+    return selected, steps
+
+
+def mtp_step_kv_lengths(kv_seq_lens: torch.Tensor, selected_rows: torch.Tensor, step: int) -> torch.Tensor:
+    """KV lengths for one later draft step. Invalid rows stay at length 1."""
+    valid = selected_rows >= 0
+    base = kv_seq_lens.index_select(0, selected_rows.clamp_min(0))
+    return torch.where(valid, base + step, 1)
+
+
 @dataclass
 class MtpDraftMetadata:
     selected_rows: torch.Tensor | None

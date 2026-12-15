@@ -35,6 +35,7 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
     MtpDraftMetadata,
     MtpDraftMetadataBuilder,
+    mtp_step_kv_lengths,
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
@@ -68,12 +69,16 @@ class MtpDraftStage(nn.Module):
         tokens = self._greedy(hidden)
         proposals = [tokens]
         base_positions = positions.index_select(-1, selected)
-        base_lens = metadata.kv_seq_lens.index_select(0, selected)
         table = metadata.block_table.index_select(0, selected)
         page_size = next(iter(metadata.caches.values()))[0].shape[1]
         context = get_forward_context()
         for step in range(1, draft.num_steps):
-            lengths = torch.where(valid, base_lens + step, 1)
+            # Persistent lengths are the tensor the step's scheduler was built from.
+            # Eager draft steps still derive them here.
+            if metadata.draft_step_lengths:
+                lengths = metadata.draft_step_lengths[step - 1]
+            else:
+                lengths = mtp_step_kv_lengths(metadata.kv_seq_lens, draft.selected_rows, step)
             cache_positions = lengths - 1
             blocks = table.gather(1, (cache_positions // page_size).long()[:, None]).flatten()
             host_lengths = (
@@ -81,6 +86,9 @@ class MtpDraftStage(nn.Module):
                 if input_ids.device.type == "cpu"
                 else (draft.max_seq_len,) * tokens.numel()
             )
+            step_scheduler = None
+            if metadata.draft_step_schedulers:
+                step_scheduler = metadata.draft_step_schedulers[step - 1]
             later = replace(
                 metadata,
                 slot_mapping=torch.where(valid, blocks * page_size + cache_positions % page_size, -1).int(),
@@ -93,6 +101,7 @@ class MtpDraftStage(nn.Module):
                 max_seq_len=draft.max_seq_len,
                 is_prefill=False,
                 schedulers={},
+                graph_scheduler=step_scheduler,
             )
             with set_forward_context(
                 replace(context, execution_contexts={**context.execution_contexts, PagedAttentionMetadata: later})

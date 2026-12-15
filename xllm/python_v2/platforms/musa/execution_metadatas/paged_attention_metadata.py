@@ -21,6 +21,11 @@ import torch
 
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
+    MtpDraftMetadata,
+    mtp_draft_selection,
+    mtp_step_kv_lengths,
+)
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
@@ -39,6 +44,10 @@ class PagedAttentionMetadata:
     is_prefill: bool
     is_graph: bool = False
     schedulers: dict[tuple[object, ...], torch.Tensor] = field(default_factory=dict)
+    graph_scheduler: torch.Tensor | None = None
+    # Later MTP steps each keep the KV lengths and FA3 plan the captured kernel reads.
+    draft_step_lengths: tuple[torch.Tensor, ...] = ()
+    draft_step_schedulers: tuple[torch.Tensor, ...] = ()
 
     def reset_step(self) -> None:
         self.schedulers.clear()
@@ -48,13 +57,23 @@ class PagedAttentionMetadataBuilder:
     metadata_type = PagedAttentionMetadata
 
     def __init__(
-        self, layer_ids: Sequence[int], kv_heads: int, head_dim: int, max_model_len: int, *, query_width: int = 1
+        self,
+        layer_ids: Sequence[int],
+        kv_heads: int,
+        head_dim: int,
+        max_model_len: int,
+        *,
+        query_width: int = 1,
+        num_heads: int = 0,
     ) -> None:
         self._query_width = query_width
         self._layer_ids = tuple(layer_ids)
         self._geometry = (kv_heads, head_dim)
+        self._num_heads = num_heads
         self._max_model_len = max_model_len
         self._max_blocks = 0
+        self._page_size = 0
+        self._kv_dtype: torch.dtype | None = None
         self._caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     @classmethod
@@ -73,7 +92,14 @@ class PagedAttentionMetadataBuilder:
         maximum = int(config.get("max_model_len", config.get("max_position_embeddings", 262144)))
         if maximum <= 0:
             raise ValueError("max_model_len must be positive")
-        return cls(ids, max(1, heads // tp), dim, maximum, query_width=int(config.get("query_width", 1)))
+        return cls(
+            ids,
+            max(1, heads // tp),
+            dim,
+            maximum,
+            query_width=int(config.get("query_width", 1)),
+            num_heads=max(1, query_heads // tp) if query_heads > 0 else 0,
+        )
 
     def bind_kv_caches(self, caches: Sequence[object]) -> None:
         normalized = normalize_layer_caches(caches)
@@ -99,6 +125,8 @@ class PagedAttentionMetadataBuilder:
             bound[layer] = key, value
         self._caches = bound
         self._max_blocks = (self._max_model_len + shape[1] - 1) // shape[1]
+        self._page_size = shape[1]
+        self._kv_dtype = next(iter(bound.values()))[0].dtype
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
         if not isinstance(metadata, AttentionMetadataView):
@@ -167,6 +195,41 @@ class PagedAttentionMetadataBuilder:
             and (metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)),
         )
 
+    def _build_graph_scheduler(
+        self,
+        requests: int,
+        kv_seq_lens: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+    ) -> torch.Tensor | None:
+        if (
+            kv_seq_lens.device.type != "musa"
+            or self._num_heads <= 0
+            or self._page_size <= 0
+            or self._kv_dtype is None
+        ):
+            return None
+        from flash_attn_interface import get_scheduler_metadata
+
+        kv_heads, head_dim = self._geometry
+        width = self._query_width
+        # max_seqlen_k stays at the model length so the captured tensor keeps
+        # one shape. Live lengths are cache_seqlens, which are copied in place.
+        return get_scheduler_metadata(
+            batch_size=requests,
+            max_seqlen_q=width,
+            max_seqlen_k=max(self._max_model_len, width),
+            num_heads_q=self._num_heads,
+            num_heads_kv=kv_heads,
+            headdim=head_dim,
+            headdim_v=head_dim,
+            cache_seqlens=kv_seq_lens,
+            qkv_dtype=self._kv_dtype,
+            cu_seqlens_q=cu_seqlens if width > 1 else None,
+            page_size=self._page_size,
+            causal=True,
+            num_splits=0,
+        )
+
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
         current = self.build(input_batch, metadata)
         dummy = input_batch.is_dummy and input_batch.num_reqs == 0
@@ -179,18 +242,27 @@ class PagedAttentionMetadataBuilder:
         if rows % width:
             raise ValueError("Paged attention graph capacities must contain complete queries")
         requests = rows // width
+        kv_seq_lens = torch.full((requests,), width, dtype=torch.int32, device=device)
+        cu_seqlens = torch.arange(requests + 1, dtype=torch.int32, device=device) * width
+        graph_scheduler = self._build_graph_scheduler(requests, kv_seq_lens, cu_seqlens)
+        draft_step_lengths, draft_step_schedulers = self._allocate_draft_step_schedulers(
+            input_batch, graph_scheduler, requests, device, cu_seqlens
+        )
         return self.metadata_type(
             self._caches,
             torch.full((rows,), -1, dtype=torch.int32, device=device),
             torch.zeros(requests, self._max_blocks, dtype=torch.int32, device=device),
-            torch.full((requests,), width, dtype=torch.int32, device=device),
-            torch.arange(requests + 1, dtype=torch.int32, device=device) * width,
+            kv_seq_lens,
+            cu_seqlens,
             (width,) * requests,
             (width,) * requests,
             width,
             self._max_model_len,
             False,
             True,
+            graph_scheduler=graph_scheduler,
+            draft_step_lengths=draft_step_lengths,
+            draft_step_schedulers=draft_step_schedulers,
         )
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
@@ -216,3 +288,77 @@ class PagedAttentionMetadataBuilder:
         persistent_metadata.kv_seq_lens[:requests].copy_(
             torch.full_like(current.kv_seq_lens, self._query_width) if dummy else current.kv_seq_lens
         )
+        if persistent_metadata.graph_scheduler is not None:
+            capacity_reqs = persistent_metadata.kv_seq_lens.numel()
+            fresh = self._build_graph_scheduler(
+                capacity_reqs,
+                persistent_metadata.kv_seq_lens,
+                persistent_metadata.cu_seqlens,
+            )
+            if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
+                raise ValueError(
+                    "FA3 graph scheduler shape changed; max_seqlen_k stays at the model length"
+                )
+            persistent_metadata.graph_scheduler.copy_(fresh)
+        if persistent_metadata.draft_step_schedulers:
+            self._refresh_draft_step_schedulers(persistent_metadata, input_batch)
+
+    def _allocate_draft_step_schedulers(
+        self,
+        input_batch: InputBatch,
+        graph_scheduler: torch.Tensor | None,
+        requests: int,
+        device: torch.device,
+        cu_seqlens: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+        # Only the captured MTP draft graph carries repair/current pairs. Its later
+        # steps run inside that same graph, so each step needs a fixed B-row plan.
+        sampling = input_batch.sampling
+        if (
+            graph_scheduler is None
+            or self._query_width != 1
+            or not isinstance(sampling, MtpDraftMetadata)
+            or sampling.selected_rows is None
+            or sampling.num_steps <= 1
+        ):
+            return (), ()
+        if requests % 2:
+            raise ValueError("MTP draft graph requires complete repair/current pairs")
+        later = requests // 2
+        if sampling.selected_rows.numel() > later:
+            raise ValueError("MTP selected-row count exceeds graph capacity")
+        step_lengths: list[torch.Tensor] = []
+        schedulers: list[torch.Tensor] = []
+        for _ in range(sampling.num_steps - 1):
+            lengths = torch.full((later,), self._query_width, dtype=torch.int32, device=device)
+            scheduler = self._build_graph_scheduler(later, lengths, cu_seqlens)
+            if scheduler is None or (schedulers and scheduler.shape != schedulers[0].shape):
+                raise ValueError("MTP draft step scheduler must keep one captured shape")
+            step_lengths.append(lengths)
+            schedulers.append(scheduler)
+        return tuple(step_lengths), tuple(schedulers)
+
+    def _refresh_draft_step_schedulers(
+        self, persistent_metadata: PagedAttentionMetadata, input_batch: InputBatch
+    ) -> None:
+        selection = mtp_draft_selection(input_batch)
+        if selection is None:
+            raise ValueError("MTP graph replay requires draft row selection")
+        selected, steps = selection
+        schedulers = persistent_metadata.draft_step_schedulers
+        lengths = persistent_metadata.draft_step_lengths
+        if steps != len(schedulers) + 1 or len(lengths) != len(schedulers):
+            raise ValueError("MTP draft step count must match graph capture")
+        capacity = persistent_metadata.kv_seq_lens.numel() // 2
+        if persistent_metadata.kv_seq_lens.numel() != capacity * 2 or selected.numel() > capacity:
+            raise ValueError("MTP selected-row count exceeds graph capacity")
+        rows = selected.to(device=persistent_metadata.kv_seq_lens.device, dtype=torch.long)
+        full = rows.new_full((capacity,), -1)
+        full[:rows.numel()].copy_(rows)
+        for index, (held, destination) in enumerate(zip(lengths, schedulers, strict=True)):
+            fresh_lengths = mtp_step_kv_lengths(persistent_metadata.kv_seq_lens, full, index + 1)
+            held.copy_(fresh_lengths.to(dtype=held.dtype))
+            fresh = self._build_graph_scheduler(capacity, held, persistent_metadata.cu_seqlens)
+            if fresh is None or fresh.shape != destination.shape:
+                raise ValueError("MTP draft step scheduler shape changed")
+            destination.copy_(fresh)
