@@ -28,7 +28,8 @@ namespace {
 constexpr InstanceRole::RoleType kAllRoles[] = {InstanceRole::DEFAULT,
                                                 InstanceRole::PREFILL,
                                                 InstanceRole::DECODE,
-                                                InstanceRole::MIX};
+                                                InstanceRole::MIX,
+                                                InstanceRole::INVALID};
 
 // Mirrors the ContinuousScheduler::Options accessor shape, whose instance_role
 // is a std::optional, without pulling the scheduler target into this CPU-only
@@ -122,6 +123,35 @@ TEST(InstanceRoleUtilTest, OptionalRoleFollowsTheSameMatrix) {
   // An unset role (the scheduler options carry std::optional) is not prefill.
   EXPECT_FALSE(is_pd_prefill_role(OptionalRoleOptions(
       /*enable_disagg_pd=*/true, /*enable_pd_ooc=*/false, std::nullopt)));
+}
+
+TEST(InstanceRoleUtilTest, PdGraphPrecaptureOnlyAdmitsDecodeRole) {
+  for (const InstanceRole::RoleType role : kAllRoles) {
+    EXPECT_EQ(should_precapture_pd_decode_graphs(/*enable_disagg_pd=*/true,
+                                                 /*enable_pd_ooc=*/false,
+                                                 role,
+                                                 /*env_enabled=*/true),
+              role == InstanceRole::DECODE)
+        << InstanceRole(role).to_string();
+  }
+}
+
+TEST(InstanceRoleUtilTest, PdDecodeGraphPrecaptureRequiresOptIn) {
+  EXPECT_FALSE(should_precapture_pd_decode_graphs(/*enable_disagg_pd=*/true,
+                                                  /*enable_pd_ooc=*/false,
+                                                  InstanceRole::DECODE,
+                                                  /*env_enabled=*/false));
+}
+
+TEST(InstanceRoleUtilTest, PdDecodeGraphPrecaptureRequiresDisaggPdWithoutOoc) {
+  EXPECT_FALSE(should_precapture_pd_decode_graphs(/*enable_disagg_pd=*/false,
+                                                  /*enable_pd_ooc=*/false,
+                                                  InstanceRole::DECODE,
+                                                  /*env_enabled=*/true));
+  EXPECT_FALSE(should_precapture_pd_decode_graphs(/*enable_disagg_pd=*/true,
+                                                  /*enable_pd_ooc=*/true,
+                                                  InstanceRole::DECODE,
+                                                  /*env_enabled=*/true));
 }
 
 }  // namespace

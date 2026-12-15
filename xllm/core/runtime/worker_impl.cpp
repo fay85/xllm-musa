@@ -50,6 +50,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"
+#include "core/common/instance_role_util.h"
 #include "core/framework/config/beam_search_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
@@ -113,6 +114,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
 #endif
+#include "util/env_var.h"
 #include "util/tensor_helper.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
@@ -395,6 +397,19 @@ void apply_idle_block_dummy_input(ModelInputParams& input_params,
     }
   }
   input_params.attention.rebuild_device_buffer(device);
+}
+
+void maybe_precapture_pd_decode_graphs(CausalLM* model,
+                                       std::vector<KVCache>& kv_caches,
+                                       const runtime::Options& options) {
+  if (model != nullptr && should_precapture_pd_decode_graphs(
+                              options.enable_disagg_pd(),
+                              options.enable_pd_ooc(),
+                              options.instance_role(),
+                              util::get_bool_env("XLLM_PD_PRECAPTURE_GRAPHS",
+                                                 /*defaultValue=*/false))) {
+    model->precapture_graphs(kv_caches, options.num_speculative_tokens());
+  }
 }
 
 }  // namespace
@@ -700,6 +715,7 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
                                              linear_attention_policy_);
   kv_cache_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
   install_prefill_layerwise_push_completion();
+  maybe_precapture_pd_decode_graphs(model_.get(), kv_caches_, options_);
 
   status_ = Status::READY;
   return true;
@@ -741,6 +757,7 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   // the target owns the layerwise cache, so the draft call keeps the callback
   // installed here instead of replacing it.
   install_prefill_layerwise_push_completion();
+  maybe_precapture_pd_decode_graphs(model_.get(), kv_caches_, options_);
 
   status_ = Status::READY;
   return true;
