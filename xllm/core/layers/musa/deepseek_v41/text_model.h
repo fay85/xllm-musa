@@ -1676,6 +1676,107 @@ class DeepseekV41TextModel final {
         local, attention_group_, gather_bf16_bits_);
   }
 
+  // TP-sharded fused non-greedy sampling: local LM head GEMM -> fused local
+  // penalty + temp + exact top-K -> tiny [M, world*K] AllGather -> fused merge
+  // top-K + softmax + top-P + sample. Strictly unused by greedy paths.
+  bool project_fast_topk_sample(const torch::Tensor& input,
+                                const SamplingParameters& sampling_params,
+                                int64_t max_top_k,
+                                torch::Tensor& out_next_tokens,
+                                torch::Tensor& out_sparse_ids,
+                                torch::Tensor& out_sparse_probs) const {
+    if (max_top_k < 1 || max_top_k > 256 ||
+        input.scalar_type() != torch::kBFloat16 ||
+        head_.scalar_type() != torch::kBFloat16) {
+      return false;
+    }
+    const int64_t world =
+        (attention_group_ != nullptr && attention_group_->world_size() > 1)
+            ? attention_group_->world_size()
+            : int64_t{1};
+    const int64_t k_pad =
+        std::min<int64_t>(256, (max_top_k + 1) & ~int64_t{1});
+    if (world * k_pad > 2048) {
+      return false;
+    }
+    const int64_t M = input.size(0);
+    if (M == 0) {
+      const auto dev = input.device();
+      out_next_tokens = torch::empty({0}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
+      out_sparse_ids = torch::empty({0, k_pad}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+      out_sparse_probs = torch::empty({0, k_pad}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+      return true;
+    }
+
+    const DeepseekV41ProfileRange range("V41/fast_topk_sample_local");
+    static const bool w6l_wmma_tgt_head =
+        util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
+    static const int64_t w9o_tgt_pad16_max_m =
+        util::get_int_env("XLLM_DSV41_W9O_TGT_LMHEAD_PAD16_MAX_M", 16);
+    const bool use_w6l_wmma_tgt =
+        w6l_wmma_tgt_head && M <= 24 &&
+        (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0;
+    torch::Tensor local;
+    if (use_w6l_wmma_tgt) {
+      local = kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0);
+    } else if (w9o_tgt_pad16_max_m > 0 && M <= w9o_tgt_pad16_max_m &&
+               (M % 16) != 0) {
+      const int64_t m_pad = (M + 15) & ~int64_t{15};
+      torch::Tensor in_pad = torch::zeros({m_pad, input.size(1)}, input.options());
+      in_pad.narrow(0, 0, M).copy_(input);
+      local = torch::linear(in_pad, head_).narrow(0, 0, M).contiguous();
+    } else {
+      local = torch::linear(input, head_).contiguous();
+    }
+    if (!local.is_contiguous()) {
+      local = local.contiguous();
+    }
+
+    const int64_t vocab_offset =
+        (world > 1)
+            ? static_cast<int64_t>(attention_group_->rank()) * local.size(1)
+            : int64_t{0};
+    torch::Tensor packed = kernel::musa::v13_local_penalty_topk_bf16(
+        local,
+        vocab_offset,
+        k_pad,
+        sampling_params.unique_token_ids,
+        sampling_params.unique_token_counts,
+        sampling_params.unique_token_ids_lens,
+        sampling_params.frequency_penalties,
+        sampling_params.presence_penalties,
+        sampling_params.repetition_penalties,
+        sampling_params.temperatures);
+
+    torch::Tensor gathered;
+    if (world == 1) {
+      gathered = packed.view({1, M, k_pad, 2});
+    } else {
+      torch::Tensor packed_2d = packed.view({M, k_pad * 2});
+      if (auto cag = xllm::musa_allgather_custom(attention_group_, packed_2d)) {
+        gathered = cag->view({world, M, k_pad, 2});
+      } else {
+        gathered = attention_group_->allgather_base_sync(packed_2d)
+                       .view({world, M, k_pad, 2});
+      }
+    }
+
+    const torch::Tensor uniform_rand = torch::rand(
+        {M},
+        torch::TensorOptions().dtype(torch::kFloat32).device(input.device()));
+    std::tie(out_next_tokens, out_sparse_ids, out_sparse_probs) =
+        kernel::musa::v13_merge_topk_topp_sample(
+            gathered,
+            sampling_params.top_k,
+            sampling_params.top_p,
+            sampling_params.do_sample,
+            uniform_rand);
+    LOG_FIRST_N(INFO, 4) << "V41_FAST_TOPK_SAMPLING_ACTIVE rows=" << M
+                         << " max_k=" << max_top_k << " k_pad=" << k_pad
+                         << " world=" << world;
+    return true;
+  }
+
   torch::Tensor project_greedy_tokens(const torch::Tensor& input) const {
     const DeepseekV41ProfileRange range("V41/greedy_tokens_local");
     static const bool w6l_wmma_tgt_head =

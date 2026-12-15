@@ -2080,6 +2080,30 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     return model_->project_greedy_tokens(out_hidden);
   }
 
+  bool fast_topk_sample(const torch::Tensor& hidden,
+                        const torch::Tensor& selected,
+                        const SamplingParameters& sampling_params,
+                        int64_t max_top_k,
+                        torch::Tensor& out_hidden,
+                        torch::Tensor& out_next_tokens,
+                        torch::Tensor& out_sparse_ids,
+                        torch::Tensor& out_sparse_probs) {
+    CHECK(model_);
+    const int64_t offset = model_->output_row_offset();
+    const bool padded_tail = bounded_replay_ && native_dspark_ && offset > 0 &&
+                             hidden.size(0) == offset + model_->replay_window();
+    const torch::Tensor computed =
+        padded_tail ? hidden.narrow(0, offset, hidden.size(0) - offset)
+                    : hidden;
+    out_hidden = model_->select_hidden(computed, defined(selected));
+    return model_->project_fast_topk_sample(out_hidden,
+                                            sampling_params,
+                                            max_top_k,
+                                            out_next_tokens,
+                                            out_sparse_ids,
+                                            out_sparse_probs);
+  }
+
   torch::Device device() const override { return options_.device(); }
   const torch::TensorOptions& options() const override { return options_; }
 

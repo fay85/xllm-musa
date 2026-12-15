@@ -799,4 +799,47 @@ void v13_w8x_dspark_reduce_tp_min_margin(
 std::tuple<torch::Tensor, torch::Tensor> v13_w9g_bf16_to_fp8_b128(
     const torch::Tensor& x);
 
+// Fused non-greedy TP-sharded penalty + temperature + exact local top-K.
+// Mutates `local_logits` ([M, V_local] BF16) in-place with exact BF16-rounded
+// freq/pres/rep penalties and temperature scaling, then extracts exact local
+// top-k_out pairs {float_bits, global_id} into [M, k_out, 2] int32
+// (deterministic ascending global_id tie-break).
+torch::Tensor v13_local_penalty_topk_bf16(
+    torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& unique_token_ids,
+    const torch::Tensor& unique_token_counts,
+    const torch::Tensor& unique_token_ids_lens,
+    const torch::Tensor& frequency_penalties,
+    const torch::Tensor& presence_penalties,
+    const torch::Tensor& repetition_penalties,
+    const torch::Tensor& temperatures);
+
+// Fused TP-gathered top-K merge + FP32 softmax + top-P filter + sampling.
+// Input `gathered` is [world, M, k_in, 2] int32 ({float_bits, global_id}) with
+// world * k_in <= 2048. Returns {next_tokens [M] int64, sparse_ids [M, k_in]
+// int32, sparse_probs [M, k_in] fp32}.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_merge_topk_topp_sample(
+    const torch::Tensor& gathered,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& uniform_rand);
+
+// Fused sparse speculative rejection verify (exact for greedy draft_probs=None).
+// Inputs: draft_token_ids [B, n_spec] int64, sparse_ids [B, n_spec+1, K] int32,
+// sparse_probs [B, n_spec+1, K] fp32, bonus_token_ids [B, 1] int64,
+// do_sample [B] bool, u_acc [B, n_spec] fp32, u_rec [B, n_spec] fp32.
+// Returns accepted_tokens [B, n_spec+1] int64 (rejected tail filled with -1).
+torch::Tensor v13_sparse_rejection_verify(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& bonus_token_ids,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& u_acc,
+    const torch::Tensor& u_rec);
+
 }  // namespace xllm::kernel::musa

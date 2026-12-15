@@ -114,7 +114,8 @@ void apply_top_k_top_p_torch_impl(torch::Tensor& logits,
 void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& temperatures,
                        const torch::Tensor& top_k,
-                       const torch::Tensor& top_p) {
+                       const torch::Tensor& top_p,
+                       int64_t host_max_top_k) {
   if (temperatures.defined()) {
     apply_temperatures(logits, temperatures);
   }
@@ -147,6 +148,33 @@ void apply_top_k_top_p(torch::Tensor& logits,
     auto processed_top_k =
         torch::where(top_k <= 0, max_value_scalar, top_k).to(torch::kInt32);
     xllm::kernel::npu::top_k_top_p(logits, processed_top_k, top_p);
+    return;
+  }
+#endif
+#if defined(USE_MUSA)
+  // Fast partial top-K fallback on MUSA when host_max_top_k is small
+  // (e.g. logprobs=true or constrained sampling): avoids full-vocab sort.
+  if (top_k.defined() && host_max_top_k >= 1 && host_max_top_k <= 256 &&
+      host_max_top_k < logits.size(-1)) {
+    const float filter_value = -std::numeric_limits<float>::infinity();
+    auto [topk_vals, topk_idx] =
+        logits.topk(host_max_top_k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
+    auto rank_idx = torch::arange(host_max_top_k, topk_vals.device())
+                        .unsqueeze(0)
+                        .expand_as(topk_vals);
+    auto mask_k = rank_idx >= top_k.unsqueeze(1);
+    topk_vals.masked_fill_(mask_k, filter_value);
+    if (top_p.defined()) {
+      const torch::Tensor probs =
+          topk_vals.softmax(/*dim=*/-1, /*dtype=*/torch::kFloat32);
+      const torch::Tensor probs_sum = probs.cumsum(/*dim=*/-1);
+      const torch::Tensor mask_p = (probs_sum - probs) > top_p.unsqueeze(1);
+      topk_vals.masked_fill_(mask_p, filter_value);
+    }
+    logits.fill_(filter_value);
+    logits.scatter_(/*dim=*/-1,
+                    /*index=*/topk_idx,
+                    /*src=*/topk_vals.to(logits.scalar_type()));
     return;
   }
 #endif

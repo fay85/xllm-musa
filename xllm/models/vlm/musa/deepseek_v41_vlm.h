@@ -111,6 +111,24 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
     return language_model_->greedy_tokens(hidden_states, selected_idxes, out_hidden);
   }
 
+  bool fast_topk_sample(const torch::Tensor& hidden_states,
+                        const torch::Tensor& selected_idxes,
+                        const SamplingParameters& sampling_params,
+                        int64_t max_top_k,
+                        torch::Tensor& out_hidden,
+                        torch::Tensor& out_next_tokens,
+                        torch::Tensor& out_sparse_ids,
+                        torch::Tensor& out_sparse_probs) override {
+    return language_model_->fast_topk_sample(hidden_states,
+                                             selected_idxes,
+                                             sampling_params,
+                                             max_top_k,
+                                             out_hidden,
+                                             out_next_tokens,
+                                             out_sparse_ids,
+                                             out_sparse_probs);
+  }
+
   void load_model(std::unique_ptr<ModelLoader> loader) override {
     CHECK(loader != nullptr);
     if (!skip_vision_) {

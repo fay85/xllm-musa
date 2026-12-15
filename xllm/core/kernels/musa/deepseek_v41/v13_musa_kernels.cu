@@ -14676,6 +14676,717 @@ void v13_w8x_dspark_reduce_tp_min_margin(
   check_musa_kernel_launch("w8x_dspark_reduce_tp_min_margin");
 }
 
+// ============================================================================
+// Fused Non-Greedy TP-Sharded Penalty + Top-K / Merge Top-P / Sparse Verify
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ uint16_t ng_f32_to_bf16_bits(float f) {
+  uint32_t u = __float_as_uint(f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) {
+    return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  }
+  const uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7fffu + lsb;
+  return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ float ng_bf16_bits_to_f32(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ float ng_read_param_f32(const void* ptr,
+                                                   int64_t idx,
+                                                   bool is_bf16) {
+  if (is_bf16) {
+    return ng_bf16_bits_to_f32(static_cast<const uint16_t*>(ptr)[idx]);
+  }
+  return static_cast<const float*>(ptr)[idx];
+}
+
+__device__ __forceinline__ uint16_t ng_bf16_to_ordered_u16(uint16_t b) {
+  if ((b & 0x7fffu) > 0x7f80u) {
+    return 0u;  // NaN -> lowest
+  }
+  if (b == 0x8000u) {
+    b = 0x0000u;  // -0.0 -> +0.0
+  }
+  return (b & 0x8000u) ? static_cast<uint16_t>(~b)
+                       : static_cast<uint16_t>(b ^ 0x8000u);
+}
+
+__device__ __forceinline__ bool ng_cand_better(float va,
+                                               int32_t ia,
+                                               float vb,
+                                               int32_t ib) {
+  return (va > vb) || (va == vb && ia < ib);
+}
+
+__global__ void v13_local_penalty_topk_bf16_kernel(
+    uint16_t* __restrict__ local_logits,
+    int32_t* __restrict__ out_packed,
+    int64_t M,
+    int64_t V_local,
+    int64_t vocab_offset,
+    int32_t k_out,
+    const int64_t* __restrict__ unique_ids,
+    const int32_t* __restrict__ unique_counts,
+    const int32_t* __restrict__ unique_lens,
+    int64_t max_unique,
+    const void* __restrict__ freq_pen,
+    bool freq_bf16,
+    const void* __restrict__ pres_pen,
+    bool pres_bf16,
+    const void* __restrict__ rep_pen,
+    bool rep_bf16,
+    const void* __restrict__ temps,
+    bool temp_bf16) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x);
+  if (r >= M) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  uint16_t* row = local_logits + r * V_local;
+  int32_t* out_row = out_packed + r * static_cast<int64_t>(k_out) * 2;
+
+  __shared__ uint32_t s_hist[256];
+  __shared__ int32_t s_scan[256];
+  __shared__ int32_t s_saw_tok0;
+  __shared__ uint32_t s_hi_bin;
+  __shared__ uint32_t s_lo_bin;
+  __shared__ uint32_t s_gt_count;
+  __shared__ uint32_t s_need_ties;
+  __shared__ uint32_t s_gt_cursor;
+  __shared__ int32_t s_eq_written;
+
+  // Step 1: Apply exact local-shard penalties in-place on `row` (matching
+  // Sampler::apply_logits_processors order: freq+pres -> BF16 -> rep -> BF16).
+  const bool has_fp = (freq_pen != nullptr && pres_pen != nullptr &&
+                       unique_ids != nullptr && unique_counts != nullptr &&
+                       max_unique > 0);
+  const bool has_rep = (rep_pen != nullptr && unique_ids != nullptr &&
+                        max_unique > 0);
+  if (has_fp || has_rep) {
+    if (tid == 0) s_saw_tok0 = 0;
+    __syncthreads();
+    const float fp = has_fp ? ng_read_param_f32(freq_pen, r, freq_bf16) : 0.0f;
+    const float pp = has_fp ? ng_read_param_f32(pres_pen, r, pres_bf16) : 0.0f;
+    const float rp = has_rep ? ng_read_param_f32(rep_pen, r, rep_bf16) : 1.0f;
+    int64_t u_len = max_unique;
+    if (unique_lens != nullptr) {
+      int64_t l = static_cast<int64_t>(unique_lens[r]);
+      if (l < 0) l = 0;
+      if (l < u_len) u_len = l;
+    }
+    const int64_t* u_ids = unique_ids + r * max_unique;
+    const int32_t* u_cnts = has_fp ? (unique_counts + r * max_unique) : nullptr;
+    for (int64_t j = tid; j < u_len; j += 256) {
+      const int64_t tok = u_ids[j];
+      if (tok == 0) {
+        s_saw_tok0 = 1;
+      }
+      if (tok >= vocab_offset && tok < vocab_offset + V_local) {
+        const int64_t col = tok - vocab_offset;
+        float s = ng_bf16_bits_to_f32(row[col]);
+        if (has_fp) {
+          const int32_t c = u_cnts[j];
+          // Match logits_utils.cpp:31-32 exact two-step BF16 sub_ rounding.
+          const float c_fp = ng_bf16_bits_to_f32(
+              ng_f32_to_bf16_bits(static_cast<float>(c) * fp));
+          s = ng_bf16_bits_to_f32(ng_f32_to_bf16_bits(s - c_fp));
+          if (c > 0) {
+            s = ng_bf16_bits_to_f32(ng_f32_to_bf16_bits(s - pp));
+          }
+        }
+        if (has_rep) {
+          s = (s < 0.0f) ? (s * rp) : (s / rp);
+          s = ng_bf16_bits_to_f32(ng_f32_to_bf16_bits(s));
+        }
+        row[col] = ng_f32_to_bf16_bits(s);
+      }
+    }
+    __syncthreads();
+    // Exact parity with dense gather/scatter repetition penalty when
+    // unique_token_ids is zero-padded beyond u_len (applies rep once to tok 0).
+    if (tid == 0 && has_rep && u_len < max_unique && vocab_offset == 0 &&
+        V_local > 0 && s_saw_tok0 == 0) {
+      float s = ng_bf16_bits_to_f32(row[0]);
+      s = (s < 0.0f) ? (s * rp) : (s / rp);
+      row[0] = ng_f32_to_bf16_bits(s);
+    }
+    __syncthreads();
+  }
+
+  // Step 2: Apply temperature in-place (matching logits_utils::apply_temperatures)
+  // and build pass-1 radix histogram over top 8 bits of ordered BF16.
+  float temp = 1.0f;
+  if (temps != nullptr) {
+    float t = ng_read_param_f32(temps, r, temp_bf16);
+    temp = (t == 0.0f) ? 1.0f : t;
+  }
+  const bool apply_temp = (temps != nullptr && temp != 1.0f);
+
+  // Trivial small-shard fast path (V_local <= k_out).
+  if (V_local <= static_cast<int64_t>(k_out)) {
+    for (int32_t c = tid; c < k_out; c += 256) {
+      if (static_cast<int64_t>(c) < V_local) {
+        uint16_t b = row[c];
+        if (apply_temp) {
+          b = ng_f32_to_bf16_bits(ng_bf16_bits_to_f32(b) / temp);
+        }
+        out_row[c * 2] = __float_as_int(ng_bf16_bits_to_f32(b));
+        out_row[c * 2 + 1] = static_cast<int32_t>(vocab_offset + c);
+      } else {
+        out_row[c * 2] = __float_as_int(-INFINITY);
+        out_row[c * 2 + 1] = -1;
+      }
+    }
+    return;
+  }
+
+  s_hist[tid] = 0u;
+  __syncthreads();
+  for (int64_t c = tid; c < V_local; c += 256) {
+    uint16_t b = row[c];
+    if (apply_temp) {
+      b = ng_f32_to_bf16_bits(ng_bf16_bits_to_f32(b) / temp);
+      row[c] = b;
+    }
+    const uint16_t ord = ng_bf16_to_ordered_u16(b);
+    atomicAdd(&s_hist[ord >> 8], 1u);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    uint32_t acc = 0u;
+    uint32_t hb = 0u;
+    for (int b = 255; b >= 0; --b) {
+      const uint32_t cnt = s_hist[b];
+      if (acc + cnt >= static_cast<uint32_t>(k_out)) {
+        hb = static_cast<uint32_t>(b);
+        break;
+      }
+      acc += cnt;
+    }
+    s_hi_bin = hb;
+    s_gt_count = acc;
+  }
+  __syncthreads();
+
+  // Pass 2: low 8 bits histogram within s_hi_bin.
+  const uint32_t hi_bin = s_hi_bin;
+  s_hist[tid] = 0u;
+  __syncthreads();
+  for (int64_t c = tid; c < V_local; c += 256) {
+    const uint16_t ord = ng_bf16_to_ordered_u16(row[c]);
+    if (static_cast<uint32_t>(ord >> 8) == hi_bin) {
+      atomicAdd(&s_hist[ord & 0xffu], 1u);
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    uint32_t acc = s_gt_count;
+    uint32_t lb = 0u;
+    for (int b = 255; b >= 0; --b) {
+      const uint32_t cnt = s_hist[b];
+      if (acc + cnt >= static_cast<uint32_t>(k_out)) {
+        lb = static_cast<uint32_t>(b);
+        break;
+      }
+      acc += cnt;
+    }
+    s_lo_bin = lb;
+    s_gt_count = acc;
+    s_need_ties = static_cast<uint32_t>(k_out) - acc;
+    s_gt_cursor = 0u;
+    s_eq_written = 0;
+  }
+  __syncthreads();
+
+  const uint16_t thresh_ord = static_cast<uint16_t>((hi_bin << 8) | s_lo_bin);
+  const uint32_t gt_count = s_gt_count;
+  const int32_t need_ties = static_cast<int32_t>(s_need_ties);
+
+  // Pass 3a: Collect all strictly-greater elements (count == gt_count < k_out).
+  if (gt_count > 0u) {
+    for (int64_t c = tid; c < V_local; c += 256) {
+      const uint16_t b = row[c];
+      if (ng_bf16_to_ordered_u16(b) > thresh_ord) {
+        const uint32_t pos = atomicAdd(&s_gt_cursor, 1u);
+        if (pos < gt_count) {
+          out_row[pos * 2] = __float_as_int(ng_bf16_bits_to_f32(b));
+          out_row[pos * 2 + 1] = static_cast<int32_t>(vocab_offset + c);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Pass 3b: Collect first `need_ties` elements with ord == thresh_ord in
+  // strictly ascending global token ID order via deterministic SMEM scan.
+  for (int64_t base = 0; base < V_local; base += 256) {
+    if (s_eq_written >= need_ties) break;
+    const int64_t c = base + tid;
+    int32_t match = 0;
+    uint16_t b = 0u;
+    if (c < V_local) {
+      b = row[c];
+      if (ng_bf16_to_ordered_u16(b) == thresh_ord) {
+        match = 1;
+      }
+    }
+    s_scan[tid] = match;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+      int32_t v = (tid >= off) ? s_scan[tid - off] : 0;
+      __syncthreads();
+      s_scan[tid] += v;
+      __syncthreads();
+    }
+    const int32_t local_rank = s_scan[tid] - match;
+    const int32_t prev_written = s_eq_written;
+    if (match != 0 && (prev_written + local_rank) < need_ties) {
+      const int32_t pos =
+          static_cast<int32_t>(gt_count) + prev_written + local_rank;
+      out_row[pos * 2] = __float_as_int(ng_bf16_bits_to_f32(b));
+      out_row[pos * 2 + 1] = static_cast<int32_t>(vocab_offset + c);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      s_eq_written = prev_written + s_scan[255];
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void v13_merge_topk_topp_sample_kernel(
+    const int32_t* __restrict__ gathered,
+    int64_t world,
+    int64_t M,
+    int32_t k_in,
+    int32_t P,
+    const int64_t* __restrict__ top_k,
+    const void* __restrict__ top_p,
+    bool top_p_bf16,
+    const bool* __restrict__ do_sample,
+    const float* __restrict__ uniform_rand,
+    int64_t* __restrict__ out_next_tokens,
+    int32_t* __restrict__ out_sparse_ids,
+    float* __restrict__ out_sparse_probs) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x);
+  if (r >= M) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t N = static_cast<int32_t>(world) * k_in;
+
+  __shared__ float s_v[2048];
+  __shared__ int32_t s_i[2048];
+  __shared__ float s_p[256];
+
+  // Load world * k_in candidates for row r; pad up to power-of-2 P <= 2048.
+  for (int idx = tid; idx < P; idx += 256) {
+    if (idx < N) {
+      const int32_t w = idx / k_in;
+      const int32_t k = idx - w * k_in;
+      const int64_t off =
+          ((static_cast<int64_t>(w) * M + r) * static_cast<int64_t>(k_in) + k) *
+          2;
+      const float v = __int_as_float(gathered[off]);
+      const int32_t id = gathered[off + 1];
+      if (id >= 0 && !isnan(v)) {
+        s_v[idx] = v;
+        s_i[idx] = id;
+      } else {
+        s_v[idx] = -INFINITY;
+        s_i[idx] = 0x7fffffff;
+      }
+    } else {
+      s_v[idx] = -INFINITY;
+      s_i[idx] = 0x7fffffff;
+    }
+  }
+  __syncthreads();
+
+  // Exact deterministic descending bitonic sort on P elements: (val desc, id asc).
+  for (int k = 2; k <= P; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      for (int idx = tid; idx < P; idx += 256) {
+        const int ixj = idx ^ j;
+        if (ixj > idx) {
+          const bool want_desc = ((idx & k) == 0);
+          const float va = s_v[idx];
+          const float vb = s_v[ixj];
+          const int32_t ia = s_i[idx];
+          const int32_t ib = s_i[ixj];
+          const bool a_better = ng_cand_better(va, ia, vb, ib);
+          if (want_desc ? !a_better : a_better) {
+            s_v[idx] = vb;
+            s_i[idx] = ib;
+            s_v[ixj] = va;
+            s_i[ixj] = ia;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // Thread 0 performs exact sequential FP32 softmax + shifted top_p filter +
+  // renormalization + sampling over rk <= 256 entries (bit-exact left-to-right
+  // cumsum matching logits_utils.cpp:98-105).
+  if (tid == 0) {
+    int32_t rk = k_in;
+    if (top_k != nullptr) {
+      int64_t tk = top_k[r];
+      if (tk > 0 && tk < static_cast<int64_t>(rk)) {
+        rk = static_cast<int32_t>(tk);
+      }
+    }
+    if (rk > N) rk = N;
+    const bool sample_row = (do_sample == nullptr) ? true : do_sample[r];
+    const float max_v = s_v[0];
+    float z1 = 0.0f;
+    for (int32_t i = 0; i < rk; ++i) {
+      if (s_i[i] != 0x7fffffff && isfinite(s_v[i])) {
+        const float e = expf(s_v[i] - max_v);
+        s_p[i] = e;
+        z1 += e;
+      } else {
+        s_p[i] = 0.0f;
+      }
+    }
+    if (z1 > 0.0f) {
+      const float inv_z1 = 1.0f / z1;
+      for (int32_t i = 0; i < rk; ++i) {
+        s_p[i] *= inv_z1;
+      }
+    } else if (rk > 0) {
+      s_p[0] = 1.0f;
+    }
+
+    if (top_p != nullptr) {
+      const float tp = ng_read_param_f32(top_p, r, top_p_bf16);
+      if (tp < 1.0f) {
+        float csum = 0.0f;
+        float z2 = 0.0f;
+        for (int32_t i = 0; i < rk; ++i) {
+          const float p = s_p[i];
+          const float prev_sum = csum;
+          csum += p;
+          if (i > 0 && prev_sum > tp) {
+            s_p[i] = 0.0f;
+          } else {
+            z2 += p;
+          }
+        }
+        if (z2 > 0.0f) {
+          const float inv_z2 = 1.0f / z2;
+          for (int32_t i = 0; i < rk; ++i) {
+            s_p[i] *= inv_z2;
+          }
+        } else if (rk > 0) {
+          s_p[0] = 1.0f;
+        }
+      }
+    }
+
+    int32_t* dst_ids = out_sparse_ids + r * static_cast<int64_t>(k_in);
+    float* dst_probs = out_sparse_probs + r * static_cast<int64_t>(k_in);
+    for (int32_t i = 0; i < k_in; ++i) {
+      if (i < rk && s_i[i] != 0x7fffffff && s_p[i] > 0.0f) {
+        dst_ids[i] = s_i[i];
+        dst_probs[i] = s_p[i];
+      } else {
+        dst_ids[i] = -1;
+        dst_probs[i] = 0.0f;
+      }
+    }
+
+    if (!sample_row) {
+      out_next_tokens[r] =
+          static_cast<int64_t>(s_i[0] != 0x7fffffff ? s_i[0] : 0);
+    } else {
+      const float u = uniform_rand[r];
+      float csum = 0.0f;
+      int32_t picked = (s_i[0] != 0x7fffffff ? s_i[0] : 0);
+      for (int32_t i = 0; i < rk; ++i) {
+        const float p = s_p[i];
+        if (p > 0.0f && s_i[i] != 0x7fffffff) {
+          picked = s_i[i];
+          csum += p;
+          if (csum > u) {
+            break;
+          }
+        }
+      }
+      out_next_tokens[r] = static_cast<int64_t>(picked);
+    }
+  }
+}
+
+__global__ void v13_sparse_rejection_verify_kernel(
+    const int64_t* __restrict__ draft_ids,
+    const int32_t* __restrict__ sparse_ids,
+    const float* __restrict__ sparse_probs,
+    const int64_t* __restrict__ bonus_ids,
+    const bool* __restrict__ do_sample,
+    const float* __restrict__ u_acc,
+    const float* __restrict__ u_rec,
+    int64_t* __restrict__ out_tokens,
+    int64_t B,
+    int64_t n_spec,
+    int64_t num_val,
+    int64_t K) {
+  const int64_t b = static_cast<int64_t>(blockIdx.x);
+  if (b >= B || threadIdx.x != 0) return;
+  const bool sample_row = (do_sample == nullptr) ? true : do_sample[b];
+  const int64_t* d_row = draft_ids + b * n_spec;
+  int64_t* o_row = out_tokens + b * num_val;
+  const float* ua_row = u_acc + b * n_spec;
+  const float* ur_row = u_rec + b * n_spec;
+
+  for (int64_t s = 0; s < n_spec; ++s) {
+    const int64_t dt = d_row[s];
+    const int64_t base = (b * num_val + s) * K;
+    const int32_t* sids = sparse_ids + base;
+    const float* sprobs = sparse_probs + base;
+
+    if (!sample_row) {
+      const int32_t best = (K > 0 && sids[0] >= 0) ? sids[0] : 0;
+      if (dt == static_cast<int64_t>(best)) {
+        o_row[s] = dt;
+        continue;
+      }
+      o_row[s] = static_cast<int64_t>(best);
+      for (int64_t t = s + 1; t < num_val; ++t) {
+        o_row[t] = -1;
+      }
+      return;
+    }
+
+    int64_t match_j = -1;
+    float p_draft = 0.0f;
+    for (int64_t j = 0; j < K; ++j) {
+      const int32_t sid = sids[j];
+      if (sid < 0) continue;
+      if (static_cast<int64_t>(sid) == dt) {
+        match_j = j;
+        p_draft = sprobs[j];
+        break;
+      }
+    }
+
+    if (ua_row[s] < p_draft) {
+      o_row[s] = dt;
+      continue;
+    }
+
+    // Rejected: sample recovered token from normalized (p_target with p[dt]=0).
+    float rem_sum = 0.0f;
+    for (int64_t j = 0; j < K; ++j) {
+      if (j == match_j || sids[j] < 0) continue;
+      const float p = sprobs[j];
+      if (p > 0.0f) rem_sum += p;
+    }
+    int32_t recovered = (K > 0 && sids[0] >= 0) ? sids[0] : 0;
+    if (rem_sum > 0.0f) {
+      const float thresh = ur_row[s] * rem_sum;
+      float csum = 0.0f;
+      for (int64_t j = 0; j < K; ++j) {
+        if (j == match_j || sids[j] < 0) continue;
+        const float p = sprobs[j];
+        if (p > 0.0f) {
+          recovered = sids[j];
+          csum += p;
+          if (csum > thresh) {
+            break;
+          }
+        }
+      }
+    }
+    o_row[s] = static_cast<int64_t>(recovered);
+    for (int64_t t = s + 1; t < num_val; ++t) {
+      o_row[t] = -1;
+    }
+    return;
+  }
+
+  // All n_spec draft tokens accepted -> emit bonus token.
+  o_row[n_spec] = bonus_ids[b];
+}
+
+}  // namespace
+
+torch::Tensor v13_local_penalty_topk_bf16(
+    torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& unique_token_ids,
+    const torch::Tensor& unique_token_counts,
+    const torch::Tensor& unique_token_ids_lens,
+    const torch::Tensor& frequency_penalties,
+    const torch::Tensor& presence_penalties,
+    const torch::Tensor& repetition_penalties,
+    const torch::Tensor& temperatures) {
+  CHECK_EQ(local_logits.dim(), 2);
+  CHECK_EQ(local_logits.scalar_type(), torch::kBFloat16);
+  CHECK(local_logits.is_contiguous());
+  CHECK_GE(k_out, 1);
+  CHECK_LE(k_out, 256);
+  const int64_t M = local_logits.size(0);
+  const int64_t V_local = local_logits.size(1);
+  auto out_packed = torch::empty(
+      {M, k_out, 2},
+      torch::TensorOptions().dtype(torch::kInt32).device(local_logits.device()));
+  if (M == 0) {
+    return out_packed;
+  }
+
+  torch::Tensor uid = unique_token_ids.defined() ? unique_token_ids.contiguous() : torch::Tensor();
+  torch::Tensor ucnt = unique_token_counts.defined() ? unique_token_counts.contiguous() : torch::Tensor();
+  torch::Tensor ulen = unique_token_ids_lens.defined() ? unique_token_ids_lens.contiguous() : torch::Tensor();
+  torch::Tensor fpen = frequency_penalties.defined() ? frequency_penalties.contiguous() : torch::Tensor();
+  torch::Tensor ppen = presence_penalties.defined() ? presence_penalties.contiguous() : torch::Tensor();
+  torch::Tensor rpen = repetition_penalties.defined() ? repetition_penalties.contiguous() : torch::Tensor();
+  torch::Tensor tvec = temperatures.defined() ? temperatures.contiguous() : torch::Tensor();
+
+  const int64_t max_unique = (uid.defined() && uid.dim() == 2) ? uid.size(1) : 0;
+  if (fpen.defined()) CHECK(fpen.scalar_type() == torch::kBFloat16 || fpen.scalar_type() == torch::kFloat32);
+  if (ppen.defined()) CHECK(ppen.scalar_type() == torch::kBFloat16 || ppen.scalar_type() == torch::kFloat32);
+  if (rpen.defined()) CHECK(rpen.scalar_type() == torch::kBFloat16 || rpen.scalar_type() == torch::kFloat32);
+  if (tvec.defined()) CHECK(tvec.scalar_type() == torch::kBFloat16 || tvec.scalar_type() == torch::kFloat32);
+
+  const auto stream = current_musa_stream(local_logits.device());
+  v13_local_penalty_topk_bf16_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
+      reinterpret_cast<uint16_t*>(local_logits.data_ptr()),
+      out_packed.data_ptr<int32_t>(),
+      M,
+      V_local,
+      vocab_offset,
+      static_cast<int32_t>(k_out),
+      uid.defined() ? uid.data_ptr<int64_t>() : nullptr,
+      ucnt.defined() ? ucnt.data_ptr<int32_t>() : nullptr,
+      ulen.defined() ? ulen.data_ptr<int32_t>() : nullptr,
+      max_unique,
+      fpen.defined() ? fpen.data_ptr() : nullptr,
+      fpen.defined() && fpen.scalar_type() == torch::kBFloat16,
+      ppen.defined() ? ppen.data_ptr() : nullptr,
+      ppen.defined() && ppen.scalar_type() == torch::kBFloat16,
+      rpen.defined() ? rpen.data_ptr() : nullptr,
+      rpen.defined() && rpen.scalar_type() == torch::kBFloat16,
+      tvec.defined() ? tvec.data_ptr() : nullptr,
+      tvec.defined() && tvec.scalar_type() == torch::kBFloat16);
+  check_musa_kernel_launch("v13_local_penalty_topk_bf16");
+  return out_packed;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_merge_topk_topp_sample(
+    const torch::Tensor& gathered,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& uniform_rand) {
+  CHECK_EQ(gathered.dim(), 4);
+  CHECK_EQ(gathered.size(3), 2);
+  CHECK_EQ(gathered.scalar_type(), torch::kInt32);
+  const int64_t world = gathered.size(0);
+  const int64_t M = gathered.size(1);
+  const int64_t k_in = gathered.size(2);
+  CHECK_GE(k_in, 1);
+  CHECK_LE(k_in, 256);
+  CHECK_LE(world * k_in, 2048);
+
+  const auto dev = gathered.device();
+  auto next_tokens = torch::empty({M}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
+  auto sparse_ids = torch::empty({M, k_in}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+  auto sparse_probs = torch::empty({M, k_in}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+  if (M == 0) {
+    return {next_tokens, sparse_ids, sparse_probs};
+  }
+
+  const torch::Tensor g = gathered.contiguous();
+  const torch::Tensor tk = top_k.defined() ? top_k.contiguous() : torch::Tensor();
+  const torch::Tensor tp = top_p.defined() ? top_p.contiguous() : torch::Tensor();
+  const torch::Tensor ds = do_sample.defined() ? do_sample.contiguous() : torch::Tensor();
+  const torch::Tensor ur = uniform_rand.contiguous();
+  if (tp.defined()) CHECK(tp.scalar_type() == torch::kBFloat16 || tp.scalar_type() == torch::kFloat32);
+
+  int32_t P = 1;
+  while (P < static_cast<int32_t>(world * k_in)) P <<= 1;
+  CHECK_LE(P, 2048);
+
+  const auto stream = current_musa_stream(dev);
+  v13_merge_topk_topp_sample_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
+      g.data_ptr<int32_t>(),
+      world,
+      M,
+      static_cast<int32_t>(k_in),
+      P,
+      tk.defined() ? tk.data_ptr<int64_t>() : nullptr,
+      tp.defined() ? tp.data_ptr() : nullptr,
+      tp.defined() && tp.scalar_type() == torch::kBFloat16,
+      ds.defined() ? ds.data_ptr<bool>() : nullptr,
+      ur.data_ptr<float>(),
+      next_tokens.data_ptr<int64_t>(),
+      sparse_ids.data_ptr<int32_t>(),
+      sparse_probs.data_ptr<float>());
+  check_musa_kernel_launch("v13_merge_topk_topp_sample");
+  return {next_tokens, sparse_ids, sparse_probs};
+}
+
+torch::Tensor v13_sparse_rejection_verify(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& bonus_token_ids,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& u_acc,
+    const torch::Tensor& u_rec) {
+  CHECK_EQ(draft_token_ids.dim(), 2);
+  CHECK_EQ(sparse_ids.dim(), 3);
+  CHECK_EQ(sparse_probs.dim(), 3);
+  const int64_t B = draft_token_ids.size(0);
+  const int64_t n_spec = draft_token_ids.size(1);
+  const int64_t num_val = sparse_ids.size(1);
+  const int64_t K = sparse_ids.size(2);
+  CHECK_EQ(num_val, n_spec + 1);
+  CHECK_EQ(sparse_ids.size(0), B);
+  CHECK_EQ(sparse_probs.size(0), B);
+  CHECK_EQ(sparse_probs.size(1), num_val);
+  CHECK_EQ(sparse_probs.size(2), K);
+
+  const auto dev = sparse_ids.device();
+  auto out_tokens = torch::empty(
+      {B, num_val}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
+  if (B == 0) {
+    return out_tokens;
+  }
+
+  const torch::Tensor d = draft_token_ids.to(torch::kInt64).contiguous();
+  const torch::Tensor sids = sparse_ids.contiguous();
+  const torch::Tensor sprobs = sparse_probs.contiguous();
+  const torch::Tensor bonus = bonus_token_ids.to(torch::kInt64).view({B}).contiguous();
+  const torch::Tensor ds = do_sample.defined() ? do_sample.contiguous() : torch::Tensor();
+  const torch::Tensor ua = u_acc.contiguous();
+  const torch::Tensor ur = u_rec.contiguous();
+
+  const auto stream = current_musa_stream(dev);
+  v13_sparse_rejection_verify_kernel<<<static_cast<uint32_t>(B), 32, 0, stream>>>(
+      d.data_ptr<int64_t>(),
+      sids.data_ptr<int32_t>(),
+      sprobs.data_ptr<float>(),
+      bonus.data_ptr<int64_t>(),
+      ds.defined() ? ds.data_ptr<bool>() : nullptr,
+      ua.data_ptr<float>(),
+      ur.data_ptr<float>(),
+      out_tokens.data_ptr<int64_t>(),
+      B,
+      n_spec,
+      num_val,
+      K);
+  check_musa_kernel_launch("v13_sparse_rejection_verify");
+  return out_tokens;
+}
+
 }  // namespace xllm::kernel::musa
 
 

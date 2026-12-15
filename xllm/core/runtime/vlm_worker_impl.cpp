@@ -301,6 +301,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor selected_aux_hidden;
   torch::Tensor selected_hidden_for_target_cache;
   torch::Tensor fast_greedy_next_tokens;
+  torch::Tensor fast_topk_next_tokens;
+  torch::Tensor fast_sparse_target_ids;
+  torch::Tensor fast_sparse_target_probs;
   if (sampling_params.selected_token_idxes.defined()) {
     lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
         sampling_params.selected_token_idxes,
@@ -343,10 +346,49 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
             model_output.hidden_states, lm_head_selected_token_idxes,
             selected_hidden_from_lm_head);
       }
+    } else {
+      static const bool fast_topk_sampling_on = []() {
+        const char* e = std::getenv("XLLM_DSV41_FAST_TOPK_SAMPLING");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+      }();
+      const bool can_fast_topk_sampling =
+          fast_topk_sampling_on && !is_spec_draft_ &&
+          !input.skip_sampling_for_logits_only &&
+          !sampling_params.logprobs && !sampling_params.return_probs &&
+          !sampling_params.logprob_token_ids.defined() &&
+          !sampling_params.filter_bitmask.defined() &&
+          !sampling_params.filter_mask.defined() &&
+          sampling_params.sample_idxes.defined() &&
+          sampling_params.selected_token_idxes.numel() ==
+              sampling_params.sample_idxes.numel() &&
+          sampling_params.top_k.defined() &&
+          sampling_params.all_valid_small_topk &&
+          sampling_params.max_top_k >= 1 &&
+          sampling_params.max_top_k <= 256 &&
+          sampling_params.do_sample.defined();
+      if (can_fast_topk_sampling) {
+        if (auto* vlm_model = dynamic_cast<CausalVLM*>(model_.get())) {
+          if (!vlm_model->fast_topk_sample(model_output.hidden_states,
+                                           lm_head_selected_token_idxes,
+                                           sampling_params,
+                                           sampling_params.max_top_k,
+                                           selected_hidden_from_lm_head,
+                                           fast_topk_next_tokens,
+                                           fast_sparse_target_ids,
+                                           fast_sparse_target_probs)) {
+            fast_topk_next_tokens = torch::Tensor();
+            fast_sparse_target_ids = torch::Tensor();
+            fast_sparse_target_probs = torch::Tensor();
+          }
+        }
+      }
     }
     if (options_.enable_speculative_decode()) {
       if (fast_greedy_next_tokens.defined()) {
         logits = torch::empty({fast_greedy_next_tokens.size(0), 0},
+                              model_output.hidden_states.options());
+      } else if (fast_topk_next_tokens.defined()) {
+        logits = torch::empty({fast_topk_next_tokens.size(0), 0},
                               model_output.hidden_states.options());
       } else {
         logits = model_->logits(model_output.hidden_states,
@@ -386,6 +428,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     } else if (fast_greedy_next_tokens.defined()) {
       logits = torch::empty({fast_greedy_next_tokens.size(0), 0},
                             model_output.hidden_states.options());
+    } else if (fast_topk_next_tokens.defined()) {
+      logits = torch::empty({fast_topk_next_tokens.size(0), 0},
+                            model_output.hidden_states.options());
     } else {
       logits = model_->logits(model_output.hidden_states,
                               lm_head_selected_token_idxes);
@@ -411,6 +456,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     if (!input.skip_sampling_for_logits_only) {
       if (fast_greedy_next_tokens.defined()) {
         output.sample_output.next_tokens = std::move(fast_greedy_next_tokens);
+      } else if (fast_topk_next_tokens.defined()) {
+        output.sample_output.next_tokens = std::move(fast_topk_next_tokens);
+        output.sparse_target_ids = std::move(fast_sparse_target_ids);
+        output.sparse_target_probs = std::move(fast_sparse_target_probs);
       } else {
         output.sample_output = sampler_->forward(logits, sampling_params);
       }

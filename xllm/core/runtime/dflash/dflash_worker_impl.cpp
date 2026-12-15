@@ -54,6 +54,7 @@ limitations under the License.
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
 #endif
 #if defined(USE_MUSA)
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/util/env_var.h"
@@ -2374,6 +2375,37 @@ SampleOutput DFlashWorkerImpl::validate(
     }
     return fast_output;
   }
+  if (target_output.sparse_target_ids.defined() &&
+      target_output.sparse_target_probs.defined() &&
+      !draft_proposal.draft_probs().has_value() && !target_output.logprobs &&
+      per_seq_val_tokens.empty()) {
+    const int64_t sparse_k = target_output.sparse_target_ids.size(-1);
+    const int64_t n_spec = num_val_tokens - 1;
+    const torch::Tensor sparse_ids_3d =
+        target_output.sparse_target_ids.view({batch_size, num_val_tokens, sparse_k});
+    const torch::Tensor sparse_probs_3d =
+        target_output.sparse_target_probs.view({batch_size, num_val_tokens, sparse_k});
+    const auto fp32_opts = torch::TensorOptions()
+                               .dtype(torch::kFloat32)
+                               .device(sparse_probs_3d.device());
+    const torch::Tensor u_acc = torch::rand({batch_size, n_spec}, fp32_opts);
+    const torch::Tensor u_rec = torch::rand({batch_size, n_spec}, fp32_opts);
+    SampleOutput fast_output;
+    fast_output.next_tokens = kernel::musa::v13_sparse_rejection_verify(
+        draft_proposal.token_ids(),
+        sparse_ids_3d,
+        sparse_probs_3d,
+        bonus_token_ids,
+        sampling_params.do_sample,
+        u_acc,
+        u_rec);
+    const torch::Tensor& embeddings = target_output.sample_output.embeddings;
+    fast_output.embeddings =
+        embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
+    LOG_FIRST_N(INFO, 4) << "V41_SPARSE_REJECT_VERIFY_ACTIVE bsz=" << batch_size
+                         << " q=" << num_val_tokens << " k=" << sparse_k;
+    return fast_output;
+  }
 #endif
   torch::Tensor target_logits = target_output.logits.view(
       {batch_size, num_val_tokens, target_output.logits.size(/*dim=*/-1)});
@@ -2810,8 +2842,10 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
       (std::getenv("XLLM_DSV41_W8X_FAST_QUERY_PREP") != nullptr &&
        std::getenv("XLLM_DSV41_W8X_FAST_QUERY_PREP")[0] == '1');
   if (w8x_fast_qprep && sample_from_anchor() &&
-      input.sampling_params.all_greedy_sample &&
-      !input.sampling_params.return_probs) {
+      !input.sampling_params.return_probs &&
+      !input.sampling_params.filter_bitmask.defined() &&
+      !input.sampling_params.filter_mask.defined() &&
+      query_input.token_ids.numel() <= 384) {
     force_greedy_draft_sampling(query_input.sampling_params);
     query_input.device_tensors_ready = true;
   } else {
