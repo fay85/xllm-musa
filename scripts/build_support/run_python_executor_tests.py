@@ -32,17 +32,22 @@ zero risk of silently skipping NPU tests:
    lane to re-run under the caller's full NPU environment.
 4. On the NPU lane:
    - If ``ASCEND_RT_VISIBLE_DEVICES`` is explicitly set, strictly respects those
-     dies (sharding single-die NPU files across them when >= 2 dies are listed).
-   - If ``ASCEND_RT_VISIBLE_DEVICES`` is unset, probes ``npu-smi info`` to
-     automatically discover healthy (``Health == OK``), process-free, low-HBM
-     dies visible in the container—using all healthy idle cards automatically on
-     dedicated CI hosts while safely skipping occupied or alarm dies on shared
-     dev machines. Falls back to a single worker using the caller's untouched
-     environment if ``npu-smi`` is unavailable or no idle dies are found.
-   - Multi-device files always run serially after single-die shards with all
+     dies; otherwise probes ``npu-smi info`` to discover healthy
+     (``Health == OK``), process-free, low-HBM dies visible in the container—
+     using all healthy idle cards automatically on dedicated CI hosts while
+     safely skipping occupied or alarm dies on shared dev machines. Falls back
+     to a single worker using the caller's untouched environment if ``npu-smi``
+     is unavailable or no idle dies are found.
+   - When fewer than 4 dies are available (such as single-die CI containers),
+     single-die NPU shards may share a die up to the HBM-safe worker budget
+     (12 GB free HBM per worker, capped at 4 workers/die by default) with
+     isolated per-worker ``TRITON_CACHE_DIR`` directories so CPU-bound
+     Triton/BiShengIR JIT compilation overlaps across cores without OOMing.
+     Multi-device files always run serially after single-die shards with all
      selected healthy dies visible.
-   - ``XLLM_PYTHON_TEST_NPU_WORKERS`` caps the number of NPU workers (setting it
-     to ``1`` forces serial single-worker NPU execution without probing).
+   - ``XLLM_PYTHON_TEST_NPU_WORKERS`` caps total NPU workers (``1`` forces
+     serial single-worker NPU execution without probing);
+     ``XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE`` overrides per-die sharing.
 5. Set ``XLLM_PYTHON_TEST_SERIAL=1`` to delegate verbatim to legacy serial
    ``python -m pytest -q``.
 """
@@ -59,7 +64,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -79,23 +84,36 @@ _HARD_NPU_PY_RE = re.compile(
 )
 
 _MULTI_DEVICE_PY_RE = re.compile(
-    r"\bworld_size\b|\bWORLD_SIZE\b|mp\.spawn|init_process_group|ProcessGroup"
+    r"\bWORLD_SIZE\b|mp\.spawn|init_process_group|ProcessGroup"
     r"|device_count\(\)\s*[><=]+\s*[2-9]|npu:[1-9]|engram_pd|TwoRank|MultiDevice|multi_device"
 )
 
-# Heavier pure-CPU files given higher bin-packing weight so they start first in
-# dedicated early shards rather than forming a straggler tail.
-_HEAVY_CPU_WEIGHT_BONUS: dict[str, int] = {
+# Heavier CPU and NPU test files given higher bin-packing weight so they start
+# first in dedicated early shards rather than forming a straggler tail.
+_HEAVY_TEST_WEIGHT_BONUS: dict[str, int] = {
+    # Heavy pure-CPU suites
     "test_joyov2_refiner_sp.py": 500_000,
     "test_moe_global_dp_prepare.py": 300_000,
     "test_moe_all_to_all.py": 300_000,
     "test_collectives.py": 250_000,
     "test_glm52_indexer_cp.py": 200_000,
+    # Heavy NPU/Triton-JIT suites (proportional to cold compile + execution time)
+    "test_deepseek_v41_chunked_prefill.py": 2_000_000,
+    "test_deepseek_v41_prefix_accuracy.py": 900_000,
+    "test_deepseek_v41_compressor_triton.py": 900_000,
+    "test_deepseek_v41_engram.py": 750_000,
+    "test_dcp_packed_a2a.py": 750_000,
+    "test_glm5_next_kpool_fused_npu.py": 350_000,
+    "test_smla_window_pack.py": 350_000,
+    "test_chunk_gated_delta_rule_tilelang.py": 250_000,
 }
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MAX_IDLE_HBM_RATIO = 0.20
 _MAX_IDLE_AICORE_PCT = 10
+_HBM_BUDGET_PER_NPU_WORKER_MB = 12_000
+_DEFAULT_MAX_WORKERS_PER_DIE = 4
+_DEFAULT_MAX_SHARED_NPU_WORKERS = 4
 _MEM_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
 
@@ -124,6 +142,13 @@ class _NpuChipStatus:
     aicore_pct: int
     hbm_used_mb: int
     hbm_total_mb: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _NpuDieInfo:
+    logic_id: str
+    is_idle: bool
+    free_hbm_mb: int
 
 
 def _is_ignored_test_path(path: Path, root: Path) -> bool:
@@ -182,7 +207,7 @@ def partition_balanced_shards(files: Sequence[Path], num_shards: int) -> list[li
             size = path.stat().st_size
         except OSError:
             size = 4096
-        return size + _HEAVY_CPU_WEIGHT_BONUS.get(path.name, 0)
+        return size + _HEAVY_TEST_WEIGHT_BONUS.get(path.name, 0)
 
     weighted = sorted(files, key=lambda p: (-_weight(p), p.name))
     buckets: list[list[Path]] = [[] for _ in range(shard_count)]
@@ -307,12 +332,12 @@ def _parse_npu_smi_mapping(mapping_output: str) -> dict[tuple[int, int], str]:
     return mapping
 
 
-def _parse_npu_smi_idle_dies(
+def _parse_npu_smi_dies(
     info_output: str,
     mapping_output: str = "",
     mounted_davinci_ids: Sequence[int] | None = None,
-) -> list[str]:
-    """Parse ``npu-smi info`` output and return healthy, idle logical device IDs.
+) -> dict[str, _NpuDieInfo]:
+    """Parse ``npu-smi info`` output into per-die health, idleness, and free HBM.
 
     Handles both multi-chip A3 (``NPU`` + ``Chip Phy-ID``) and single-chip 910B
     tables, as well as process rows whose process-name column is blank.
@@ -380,35 +405,43 @@ def _parse_npu_smi_idle_dies(
                 busy_npus.add(int(col0[0]))
 
     if not chips:
-        return []
+        return {}
 
     chip_to_logic = _parse_npu_smi_mapping(mapping_output)
     mounted_set = set(mounted_davinci_ids) if mounted_davinci_ids is not None else None
+    if mounted_set is not None and len(chips) == len(mounted_set) and not any(c.phy_id in mounted_set for c in chips):
+        # Some container runtimes virtualize npu-smi Phy-IDs to 0..N-1 while keeping
+        # host /dev/davinci<N> device names; drop the Phy-ID filter when counts match.
+        mounted_set = None
     mounted_sorted = sorted(mounted_set) if mounted_set is not None else None
     phy_to_mounted_logic = {phy: str(idx) for idx, phy in enumerate(mounted_sorted)} if mounted_sorted else {}
 
-    idle_dies: list[str] = []
-    seen: set[str] = set()
+    dies: dict[str, _NpuDieInfo] = {}
     for chip in chips:
-        if not chip.health_ok:
-            continue
-        if chip.npu_id in busy_npus or (chip.npu_id, chip.chip_id) in busy_chips:
-            continue
-        if chip.aicore_pct >= _MAX_IDLE_AICORE_PCT:
-            continue
-        if chip.hbm_total_mb > 0 and (chip.hbm_used_mb / chip.hbm_total_mb) >= _MAX_IDLE_HBM_RATIO:
-            continue
         if mounted_set is not None and chip.phy_id not in mounted_set:
             continue
         logic_id = chip_to_logic.get((chip.npu_id, chip.chip_id))
-        if logic_id is None:
-            logic_id = phy_to_mounted_logic.get(chip.phy_id, str(chip.phy_id))
-        if logic_id not in seen:
-            seen.add(logic_id)
-            idle_dies.append(logic_id)
+        if logic_id is None or (mounted_sorted is not None and int(logic_id) >= len(mounted_sorted)):
+            logic_id = phy_to_mounted_logic.get(chip.phy_id, logic_id if logic_id is not None else str(chip.phy_id))
+        if logic_id in dies:
+            continue
+        is_busy = chip.npu_id in busy_npus or (chip.npu_id, chip.chip_id) in busy_chips
+        low_hbm_usage = chip.hbm_total_mb <= 0 or (chip.hbm_used_mb / chip.hbm_total_mb) < _MAX_IDLE_HBM_RATIO
+        is_idle = chip.health_ok and not is_busy and chip.aicore_pct < _MAX_IDLE_AICORE_PCT and low_hbm_usage
+        free_hbm_mb = max(0, chip.hbm_total_mb - chip.hbm_used_mb) if chip.health_ok and chip.hbm_total_mb > 0 else 0
+        dies[logic_id] = _NpuDieInfo(logic_id=logic_id, is_idle=is_idle, free_hbm_mb=free_hbm_mb)
 
-    idle_dies.sort(key=int)
-    return idle_dies
+    return dies
+
+
+def _parse_npu_smi_idle_dies(
+    info_output: str,
+    mapping_output: str = "",
+    mounted_davinci_ids: Sequence[int] | None = None,
+) -> list[str]:
+    """Parse ``npu-smi info`` output and return healthy, idle logical device IDs."""
+    dies = _parse_npu_smi_dies(info_output, mapping_output, mounted_davinci_ids)
+    return sorted((d.logic_id for d in dies.values() if d.is_idle), key=int)
 
 
 def _mounted_davinci_ids() -> list[int] | None:
@@ -418,14 +451,14 @@ def _mounted_davinci_ids() -> list[int] | None:
     return davinci if davinci else None
 
 
-def _discover_idle_npu_dies() -> list[str]:
-    """Query ``npu-smi`` for healthy, process-free NPU logical IDs in this container."""
+def _probe_npu_dies() -> dict[str, _NpuDieInfo]:
+    """Query ``npu-smi`` for NPU dies visible in this container."""
     try:
         info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return {}
     if info.returncode != 0 or not info.stdout:
-        return []
+        return {}
 
     mapping_stdout = ""
     try:
@@ -435,7 +468,13 @@ def _discover_idle_npu_dies() -> list[str]:
     except (OSError, subprocess.SubprocessError):
         pass
 
-    return _parse_npu_smi_idle_dies(info.stdout, mapping_stdout, _mounted_davinci_ids())
+    return _parse_npu_smi_dies(info.stdout, mapping_stdout, _mounted_davinci_ids())
+
+
+def _discover_idle_npu_dies() -> list[str]:
+    """Query ``npu-smi`` for healthy, process-free NPU logical IDs in this container."""
+    dies = _probe_npu_dies()
+    return sorted((d.logic_id for d in dies.values() if d.is_idle), key=int)
 
 
 def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
@@ -473,6 +512,70 @@ def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
     max_auto_dies = req if req is not None else max(8, (os.cpu_count() or 8) // 8)
     selected = idle_dies[:max_auto_dies]
     return False, selected
+
+
+def _resolve_npu_worker_slots(
+    env: Mapping[str, str],
+    selected_dies: Sequence[str],
+    file_count: int,
+    *,
+    probed_dies: Mapping[str, _NpuDieInfo] | None = None,
+    probe_fn: Callable[[], Mapping[str, _NpuDieInfo]] = _probe_npu_dies,
+) -> list[str]:
+    """Plan per-worker NPU die assignments for single-die NPU shards.
+
+    Returns a list of logical die IDs (length >= 2) to run concurrently, or an
+    empty list to fall back to a single serial NPU worker. Workers spread across
+    distinct dies first; when fewer than ``_DEFAULT_MAX_SHARED_NPU_WORKERS``
+    dies are available, a die is shared only when probed free HBM (or explicit
+    ``XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE``) provides enough headroom.
+    """
+    if file_count < 2:
+        return []
+
+    req = _parse_optional_positive_int(env.get("XLLM_PYTHON_TEST_NPU_WORKERS", ""))
+    if req == 1:
+        return []
+
+    candidate_dies = list(selected_dies)
+    if not candidate_dies:
+        visible_raw = env.get("ASCEND_RT_VISIBLE_DEVICES")
+        if visible_raw is None:
+            return []
+        candidate_dies = [d.strip() for d in visible_raw.split(",") if d.strip()]
+        if not candidate_dies:
+            return []
+
+    explicit_per_die = _parse_optional_positive_int(env.get("XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE", ""))
+    cpu_cap = max(1, (os.cpu_count() or 4) // 4)
+    if explicit_per_die is not None:
+        max_total = len(candidate_dies) * explicit_per_die
+        target_workers = min(req, max_total) if req is not None else max_total
+    else:
+        need_die_sharing = (req is not None and req > len(candidate_dies)) or (
+            req is None and len(candidate_dies) < min(_DEFAULT_MAX_SHARED_NPU_WORKERS, cpu_cap)
+        )
+        if need_die_sharing:
+            die_info = probe_fn() if probed_dies is None else probed_dies
+            free_values = [die_info[d].free_hbm_mb for d in candidate_dies if d in die_info]
+            if len(free_values) == len(candidate_dies) and free_values:
+                hbm_safe_per_die = max(1, min(free_values) // _HBM_BUDGET_PER_NPU_WORKER_MB)
+            else:
+                hbm_safe_per_die = 1
+        else:
+            hbm_safe_per_die = 1
+
+        if req is not None:
+            target_workers = min(req, len(candidate_dies) * hbm_safe_per_die)
+        else:
+            per_die = min(_DEFAULT_MAX_WORKERS_PER_DIE, hbm_safe_per_die)
+            auto_cap = max(len(candidate_dies), min(_DEFAULT_MAX_SHARED_NPU_WORKERS, cpu_cap))
+            target_workers = min(auto_cap, len(candidate_dies) * per_die)
+
+    target_workers = min(target_workers, file_count)
+    if target_workers < 2:
+        return []
+    return [candidate_dies[i % len(candidate_dies)] for i in range(target_workers)]
 
 
 def _build_cpu_env(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -571,6 +674,9 @@ def run_python_executor_tests(
     cpu_workers = _resolve_cpu_workers(environ, len(cpu_candidates))
     cpu_shards = partition_balanced_shards(cpu_candidates, cpu_workers)
 
+    visible_dies_for_log = selected_dies or [
+        d.strip() for d in environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",") if d.strip()
+    ]
     started_total = time.monotonic()
     logger.info(
         "python_executor_test discovered %d files: %d CPU candidates (%d workers), %d NPU files (dies=%s)",
@@ -578,13 +684,20 @@ def run_python_executor_tests(
         len(cpu_candidates),
         len(cpu_shards),
         len(hard_npu),
-        selected_dies or ["default"] if not npu_disabled else ["cpu-only"],
+        visible_dies_for_log or ["default"] if not npu_disabled else ["cpu-only"],
     )
 
     cpu_env = _build_cpu_env(environ)
     cpu_outcomes: list[ShardOutcome] = []
     npu_outcomes: list[ShardOutcome] = []
     promoted_files: list[Path] = []
+    probed_dies_cache: dict[str, _NpuDieInfo] | None = None
+
+    def _get_probed_dies() -> dict[str, _NpuDieInfo]:
+        nonlocal probed_dies_cache
+        if probed_dies_cache is None:
+            probed_dies_cache = _probe_npu_dies()
+        return probed_dies_cache
 
     with tempfile.TemporaryDirectory(prefix="xllm_py_ut_") as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -593,29 +706,44 @@ def run_python_executor_tests(
             if not files_to_run:
                 return []
             outcomes: list[ShardOutcome] = []
-            if not npu_disabled and len(selected_dies) >= 2 and len(files_to_run) >= 2:
-                single_die_files, multi_dev_files = split_multi_device_files(files_to_run)
-                if single_die_files:
-                    shards = partition_balanced_shards(single_die_files, len(selected_dies))
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as npu_ex:
-                        futs = []
-                        for idx, (die, shard) in enumerate(zip(selected_dies, shards)):
-                            die_env = dict(npu_env, ASCEND_RT_VISIBLE_DEVICES=die)
-                            xml = tmp_dir / f"{prefix}_die{die}_{idx}.xml"
-                            cache = tmp_dir / f"cache_{prefix}_die{die}_{idx}"
-                            futs.append(
-                                npu_ex.submit(
-                                    _run_pytest_shard,
-                                    f"{prefix}-die{die}",
-                                    shard,
-                                    die_env,
-                                    xml,
-                                    cache,
-                                    extra_pytest_args,
-                                )
+            single_die_files, multi_dev_files = split_multi_device_files(files_to_run)
+            worker_slots = (
+                _resolve_npu_worker_slots(environ, selected_dies, len(single_die_files), probe_fn=_get_probed_dies)
+                if not npu_disabled
+                else []
+            )
+            if len(worker_slots) >= 2:
+                shards = partition_balanced_shards(single_die_files, len(worker_slots))
+                logger.info(
+                    "python_executor_test running %s single-die lane across %d worker(s) on dies=%s "
+                    "(%d single-die, %d multi-device)",
+                    prefix,
+                    len(shards),
+                    worker_slots[: len(shards)],
+                    len(single_die_files),
+                    len(multi_dev_files),
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as npu_ex:
+                    futs = []
+                    for idx, (die, shard) in enumerate(zip(worker_slots, shards)):
+                        die_env = dict(npu_env, ASCEND_RT_VISIBLE_DEVICES=die)
+                        die_env.setdefault("TRITON_CACHE_DIR", str(tmp_dir / f"triton_{prefix}_{idx}"))
+                        die_env.setdefault("TOKENIZERS_PARALLELISM", "false")
+                        xml = tmp_dir / f"{prefix}_w{idx}_die{die}.xml"
+                        cache = tmp_dir / f"cache_{prefix}_w{idx}_die{die}"
+                        futs.append(
+                            npu_ex.submit(
+                                _run_pytest_shard,
+                                f"{prefix}-w{idx}-die{die}",
+                                shard,
+                                die_env,
+                                xml,
+                                cache,
+                                extra_pytest_args,
                             )
-                        for fut in futs:
-                            outcomes.append(fut.result())
+                        )
+                    for fut in futs:
+                        outcomes.append(fut.result())
                 if multi_dev_files:
                     xml = tmp_dir / f"{prefix}_multidev.xml"
                     cache = tmp_dir / f"cache_{prefix}_multidev"

@@ -137,9 +137,9 @@ class RunPythonExecutorTestsTest(unittest.TestCase):
             ignored.parent.mkdir()
             cpu_a.write_text("def test_ok(): assert True\n", encoding="utf-8")
             cpu_b.write_text("def test_ok(): assert True\n" + "# pad\n" * 200, encoding="utf-8")
-            npu_a.write_text("def test_npu(): assert True\n", encoding="utf-8")
+            npu_a.write_text("def test_npu(world_size=2): assert world_size == 2\n", encoding="utf-8")
             npu_b.write_text("import torch\nif torch.npu.is_available(): pass\n", encoding="utf-8")
-            npu_multi.write_text("def test_rank(world_size=2): pass\n", encoding="utf-8")
+            npu_multi.write_text("import torch.multiprocessing as mp\nmp.spawn\n", encoding="utf-8")
             ignored.write_text("def test_bad(): assert False\n", encoding="utf-8")
 
             discovered = py_runner.discover_python_test_files(root)
@@ -253,6 +253,89 @@ class RunPythonExecutorTestsTest(unittest.TestCase):
             with self.subTest("real_failure_propagates"):
                 (root / "test_real_failure.py").write_text("def test_broken():\n    assert 1 == 2\n", encoding="utf-8")
                 self.assertNotEqual(py_runner.run_python_executor_tests(root, env=env), 0)
+
+    def test_npu_worker_slots_hbm_budget_and_triton_cache_isolation(self) -> None:
+        die_64g = {"0": py_runner._NpuDieInfo("0", True, 62_000)}
+        die_32g = {"0": py_runner._NpuDieInfo("0", True, 30_000)}
+        die_low = {"0": py_runner._NpuDieInfo("0", True, 18_000)}
+        two_64g = {
+            "0": py_runner._NpuDieInfo("0", True, 62_000),
+            "1": py_runner._NpuDieInfo("1", True, 62_000),
+        }
+        with mock.patch.object(py_runner.os, "cpu_count", return_value=64):
+            # Single 64 GB die shares up to 4 workers; 32 GB shares 2; low/unknown falls back to serial.
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies=die_64g),
+                ["0", "0", "0", "0"],
+            )
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots({"ASCEND_RT_VISIBLE_DEVICES": "0"}, [], 10, probed_dies=die_64g),
+                ["0", "0", "0", "0"],
+            )
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies=die_32g),
+                ["0", "0"],
+            )
+            self.assertEqual(py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies=die_low), [])
+            self.assertEqual(py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies={}), [])
+            self.assertEqual(py_runner._resolve_npu_worker_slots({}, [], 10, probed_dies=die_64g), [])
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots(
+                    {"XLLM_PYTHON_TEST_NPU_WORKERS": "1"}, ["0"], 10, probed_dies=die_64g
+                ),
+                [],
+            )
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots(
+                    {"XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE": "1"}, ["0"], 10, probed_dies=die_64g
+                ),
+                [],
+            )
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots(
+                    {"ASCEND_RT_VISIBLE_DEVICES": "0", "XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE": "3"},
+                    [],
+                    10,
+                    probed_dies={},
+                ),
+                ["0", "0", "0"],
+            )
+            # Two dies spread round-robin up to 4 total workers; 4+ dies keep 1 worker per die.
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots({}, ["0", "1"], 10, probed_dies=two_64g),
+                ["0", "1", "0", "1"],
+            )
+            self.assertEqual(
+                py_runner._resolve_npu_worker_slots({}, ["0", "1", "2", "3", "4"], 10, probed_dies={}),
+                ["0", "1", "2", "3", "4"],
+            )
+
+        # Container-virtualized 1-chip npu-smi info (Phy-ID 0 while host mounted /dev/davinci4) still resolves die "0".
+        virt_info = "| 0     Ascend910 | OK    | 165.0 40 0 / 0 |\n| 0     0         | 00:00 | 0 0 / 0 3200 / 65536 |\n"
+        virt_dies = py_runner._parse_npu_smi_dies(virt_info, "", [4])
+        self.assertEqual(list(virt_dies.keys()), ["0"])
+        self.assertTrue(virt_dies["0"].is_idle)
+        self.assertEqual(virt_dies["0"].free_hbm_mb, 62336)
+
+        # Shared single-die workers receive isolated TRITON_CACHE_DIR paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in range(2):
+                (root / f"test_shared_{idx}_npu.py").write_text(
+                    "import os\nfrom pathlib import Path\n"
+                    f"def test_cache():\n    Path({str(root / f'cache_{idx}.txt')!r}).write_text(os.environ['TRITON_CACHE_DIR'])\n",
+                    encoding="utf-8",
+                )
+            env = dict(
+                os.environ,
+                ASCEND_RT_VISIBLE_DEVICES="0",
+                XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE="2",
+            )
+            env.pop("TRITON_CACHE_DIR", None)
+            self.assertEqual(py_runner.run_python_executor_tests(root, env=env), 0)
+            c0 = (root / "cache_0.txt").read_text(encoding="utf-8")
+            c1 = (root / "cache_1.txt").read_text(encoding="utf-8")
+            self.assertNotEqual(c0, c1)
 
 
 if __name__ == "__main__":
