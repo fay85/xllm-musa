@@ -475,18 +475,28 @@ class H3AttentionImpl final : public torch::nn::Module,
                                         /*async_ops=*/use_communication_overlap,
                                         process_group_);
       q = unpad_tensor(q_work(), kPackedSequenceTensorName, /*dim=*/1);
-      k = unpad_tensor(k_work(), kPackedSequenceTensorName, /*dim=*/1);
-      v = unpad_tensor(v_work(), kPackedSequenceTensorName, /*dim=*/1);
     }
 
+    // Consume each exchange only when needed so Q/K preparation overlaps V.
+    const bool use_rotary = cos.defined() && sin.defined();
     q = norm_q_->forward(q);
-    k = norm_k_->forward(k);
-    if (cos.defined() && sin.defined()) {
+    if (use_rotary) {
       q = h3_apply_rotary(q, cos, sin);
-      k = h3_apply_rotary(k, cos, sin);
     }
     q = q.permute({0, 2, 1, 3}).contiguous();
+
+    if (sp_size_ > 1) {
+      k = unpad_tensor(k_work(), kPackedSequenceTensorName, /*dim=*/1);
+    }
+    k = norm_k_->forward(k);
+    if (use_rotary) {
+      k = h3_apply_rotary(k, cos, sin);
+    }
     k = k.permute({0, 2, 1, 3}).contiguous();
+
+    if (sp_size_ > 1) {
+      v = unpad_tensor(v_work(), kPackedSequenceTensorName, /*dim=*/1);
+    }
     v = v.permute({0, 2, 1, 3}).contiguous();
     torch::Tensor out;
 #if defined(USE_NPU)

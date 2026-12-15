@@ -17,8 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 #include <torch/torch.h>
+#if defined(USE_NPU)
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+#endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -26,7 +30,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -50,6 +53,7 @@ limitations under the License.
 #include "core/framework/request/dit_input_sources.h"
 #if defined(USE_NPU)
 #include "core/layers/npu/loader/rolling_weight_buffer.h"
+#include "core/platform/stream.h"
 #endif
 #include "core/runtime/dit_forward_params.h"
 #include "models/dit/autoencoders/autoencoder_kl_minimax_h3_audio.h"
@@ -67,11 +71,6 @@ limitations under the License.
 #include "processors/multimodal_processor.h"
 
 namespace xllm {
-
-struct MiniMaxH3TimestepLayout {
-  torch::Tensor timesteps;
-  torch::Tensor indices;
-};
 
 class MiniMaxH3PipelineImpl final : public torch::nn::Module {
  public:
@@ -147,6 +146,12 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
           "audio_vae",
           AutoencoderKLMiniMaxH3Audio(context.get_model_context("audio_vae")));
     }
+#if defined(USE_NPU)
+    if (is_output_rank_ && options_.device().is_privateuseone()) {
+      torch::DeviceGuard guard(options_.device());
+      audio_stream_ = std::make_unique<Stream>();
+    }
+#endif
   }
 
 #if defined(USE_NPU)
@@ -345,8 +350,9 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     const int64_t num_inference_steps = generation_params.num_inference_steps;
     scheduler_.set_timesteps(num_inference_steps, options_.device());
     audio_scheduler_.set_timesteps(num_inference_steps, options_.device());
-    CHECK_EQ(scheduler_.timesteps().numel(),
-             audio_scheduler_.timesteps().numel());
+    scheduler_.set_begin_index(/*begin_index=*/0);
+    audio_scheduler_.set_begin_index(/*begin_index=*/0);
+    const TimestepLayout timestep_layout = build_timestep_layout(layout);
     std::function<void(int32_t)> before_layer_cb;
     std::function<void(int32_t)> after_layer_cb;
 #if defined(USE_NPU)
@@ -362,15 +368,17 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     for (int64_t step = 0; step < scheduler_.timesteps().numel(); ++step) {
       torch::Tensor video_timestep = scheduler_.timesteps()[step];
       torch::Tensor audio_timestep = audio_scheduler_.timesteps()[step];
-      MiniMaxH3TimestepLayout timestep_layout =
-          build_minimax_h3_timestep_layout(
-              layout, video_timestep, audio_timestep);
+      const torch::Tensor timesteps = timestep_layout.timesteps[step].narrow(
+          /*dim=*/0, /*start=*/0, timestep_layout.unique_counts[step]);
+      const torch::Tensor timestep_indices =
+          timestep_layout.inverse_by_row_type[step].index_select(
+              /*dim=*/0, timestep_layout.row_types);
       MiniMaxH3TransformerOutput prediction =
           transformer_->forward(video_rows,
                                 audio_rows,
                                 prepared_inputs,
-                                timestep_layout.timesteps,
-                                timestep_layout.indices,
+                                timesteps,
+                                timestep_indices,
                                 layout.position_ids,
                                 layout.token_tags,
                                 layout.video_indices,
@@ -417,6 +425,28 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     }
 
     // 6. Decode
+    torch::Tensor audio;
+#if defined(USE_NPU)
+    std::optional<Stream> main_stream;
+    StreamEventPtr latent_ready;
+    StreamEventPtr audio_ready;
+    if (audio_stream_ != nullptr) {
+      // The caller may run DiT on a non-default stream.
+      main_stream.emplace(
+          c10_npu::getCurrentNPUStream(audio_rows.device().index()));
+      latent_ready = main_stream->record_event();
+      CHECK(latent_ready != nullptr);
+      CHECK(audio_stream_->wait_event(latent_ready));
+      audio_rows.record_stream(audio_stream_->get_stream()->unwrap());
+
+      const auto audio_guard = audio_stream_->set_stream_guard();
+      audio = decode_audio(
+          audio_rows, layout.num_condition_audio_rows, audio_latents, duration);
+      audio_ready = audio_stream_->record_event();
+      CHECK(audio_ready != nullptr);
+    }
+#endif
+
     torch::Tensor video_latent;
     if (is_tp_driver_) {
       torch::Tensor generated_video_rows =
@@ -451,17 +481,6 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       return DiTForwardOutput();
     }
 
-    torch::Tensor generated_audio_rows =
-        layout.num_condition_audio_rows > 0
-            ? audio_rows.slice(1, layout.num_condition_audio_rows)
-            : audio_rows;
-    torch::Tensor audio_latent =
-        unpatchify_audio(generated_audio_rows, audio_latents);
-
-    // Denormalize audio latents.
-    audio_latent = audio_latent.to(torch::kFloat32) * audio_latent_std_ +
-                   audio_latent_mean_;
-
     // Convert decoded video to RGB pixels.
     video = torch::clamp(
                 video.to(torch::kFloat32) * pixel_std_ + pixel_mean_, 0.0, 1.0)
@@ -469,12 +488,17 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
                 .permute({0, 2, 1, 3, 4})
                 .to(torch::kUInt8)
                 .contiguous();
-    torch::Tensor audio = audio_vae_->decode(audio_latent.to(torch::kFloat32));
-    audio = audio.permute({1, 0, 2}).contiguous();
-    const int64_t requested_samples = static_cast<int64_t>(
-        std::llround(static_cast<double>(num_frames) / video_fps *
-                     audio_vae_->sampling_rate()));
-    audio = audio.slice(2, 0, requested_samples);
+
+#if defined(USE_NPU)
+    if (audio_ready != nullptr) {
+      CHECK(main_stream->wait_event(audio_ready));
+      audio.record_stream(main_stream->get_stream()->unwrap());
+    }
+#endif
+    if (!audio.defined()) {
+      audio = decode_audio(
+          audio_rows, layout.num_condition_audio_rows, audio_latents, duration);
+    }
 
     DiTForwardOutput output;
     output.tensors = torch::chunk(video, /*chunks=*/1, /*dim=*/0);
@@ -958,6 +982,13 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     int64_t num_condition_audio_rows = 0;
   };
 
+  struct TimestepLayout {
+    torch::Tensor row_types;
+    torch::Tensor timesteps;
+    torch::Tensor inverse_by_row_type;
+    std::vector<int64_t> unique_counts;
+  };
+
   enum class ReferenceKind { IMAGE, VIDEO, AUDIO };
 
   struct ReferenceBlock {
@@ -975,76 +1006,113 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     torch::Tensor audio_rows;
   };
 
-  MiniMaxH3TimestepLayout build_minimax_h3_timestep_layout(
-      const PackedLayout& layout,
-      const torch::Tensor& video_timestep,
-      const torch::Tensor& audio_timestep) const {
-    CHECK_EQ(video_timestep.numel(), 1);
-    CHECK_EQ(audio_timestep.numel(), 1);
-    CHECK_EQ(video_timestep.device(), audio_timestep.device());
-    CHECK_EQ(video_timestep.scalar_type(), audio_timestep.scalar_type());
+  TimestepLayout build_timestep_layout(const PackedLayout& layout) const {
+    constexpr int64_t kVideo = 0;
+    constexpr int64_t kAudio = 1;
+    constexpr int64_t kConditionVideo = 2;
+    constexpr int64_t kConditionAudio = 3;
+    constexpr int64_t kNumRowTypes = 4;
+
+    const int64_t video_rows = layout.video_indices.numel();
+    const int64_t audio_rows = layout.audio_indices.numel();
+    const int64_t text_rows = layout.text_indices.numel();
     CHECK_GE(layout.num_condition_video_rows, 0);
     CHECK_GE(layout.num_condition_audio_rows, 0);
-    CHECK_LE(layout.num_condition_video_rows, layout.video_indices.numel());
-    CHECK_LE(layout.num_condition_audio_rows, layout.audio_indices.numel());
+    CHECK_LE(layout.num_condition_video_rows, video_rows);
+    CHECK_LE(layout.num_condition_audio_rows, audio_rows);
 
-    const bool has_condition = layout.num_condition_video_rows > 0 ||
-                               layout.num_condition_audio_rows > 0;
-    if (!has_condition) {
+    const torch::Device device = options_.device();
+    const auto cpu_options = torch::TensorOptions().device(torch::kCPU);
+    const auto index_options = cpu_options.dtype(torch::kLong);
+    torch::Tensor row_types = torch::full(
+        {layout.sequence_length}, kVideo, index_options.device(device));
+    const bool has_condition_video = layout.num_condition_video_rows > 0;
+    const bool has_condition_audio = layout.num_condition_audio_rows > 0;
+    const bool has_condition = has_condition_video || has_condition_audio;
+    if (has_condition) {
+      CHECK_EQ(video_rows + audio_rows + text_rows, layout.sequence_length);
+      if (has_condition_video) {
+        row_types.index_put_(
+            {layout.video_indices.narrow(
+                /*dim=*/0, /*start=*/0, layout.num_condition_video_rows)},
+            kConditionVideo);
+      }
+      row_types.index_put_({layout.audio_indices.slice(
+                               /*dim=*/0, layout.num_condition_audio_rows)},
+                           kAudio);
+      if (has_condition_audio) {
+        row_types.index_put_(
+            {layout.audio_indices.narrow(
+                /*dim=*/0, /*start=*/0, layout.num_condition_audio_rows)},
+            kConditionAudio);
+      }
+    } else {
       CHECK_GE(layout.audio_start, 0);
       CHECK_GE(layout.video_start, layout.audio_start);
       CHECK_LE(layout.video_start, layout.sequence_length);
-      const double video_value = video_timestep.item<double>();
-      const double audio_value = audio_timestep.item<double>();
-      torch::TensorOptions index_options = torch::TensorOptions()
-                                               .dtype(torch::kLong)
-                                               .device(video_timestep.device());
-      if (video_value == audio_value) {
-        return {video_timestep.reshape({1}),
-                torch::zeros({layout.sequence_length}, index_options)};
+      row_types.slice(/*dim=*/0, layout.audio_start, layout.video_start)
+          .fill_(kAudio);
+    }
+
+    // Preserve the video/audio candidates in the unconditioned layout. The
+    // conditioned layout only includes timestep values present in packed rows.
+    const std::array<bool, kNumRowTypes> active_row_types = {
+        !has_condition ||
+            video_rows + text_rows > layout.num_condition_video_rows,
+        !has_condition || audio_rows > layout.num_condition_audio_rows,
+        has_condition_video,
+        has_condition_audio,
+    };
+
+    const torch::Tensor& video_timesteps = scheduler_.cpu_timesteps();
+    const torch::Tensor& audio_timesteps = audio_scheduler_.cpu_timesteps();
+    const int64_t num_steps = video_timesteps.numel();
+    CHECK_EQ(audio_timesteps.numel(), num_steps);
+    const float* video_values = video_timesteps.const_data_ptr<float>();
+    const float* audio_values = audio_timesteps.const_data_ptr<float>();
+    torch::Tensor timesteps = torch::zeros({num_steps, kNumRowTypes},
+                                           cpu_options.dtype(torch::kFloat32));
+    torch::Tensor inverse_by_row_type =
+        torch::zeros({num_steps, kNumRowTypes}, index_options);
+    float* unique_values = timesteps.data_ptr<float>();
+    int64_t* inverse_indices = inverse_by_row_type.data_ptr<int64_t>();
+    std::vector<int64_t> unique_counts;
+    unique_counts.reserve(num_steps);
+    std::vector<std::pair<float, int64_t>> sorted_timesteps;
+    sorted_timesteps.reserve(kNumRowTypes);
+    for (int64_t step = 0; step < num_steps; ++step) {
+      const float video_value = video_values[step];
+      const std::array<float, kNumRowTypes> row_timesteps = {
+          video_value,
+          audio_values[step],
+          static_cast<float>(
+              std::max(static_cast<double>(video_value), keyframe_noise_aug_)),
+          1.0f,
+      };
+      sorted_timesteps.clear();
+      for (int64_t row_type = 0; row_type < kNumRowTypes; ++row_type) {
+        if (active_row_types[row_type]) {
+          sorted_timesteps.emplace_back(row_timesteps[row_type], row_type);
+        }
       }
+      std::sort(sorted_timesteps.begin(), sorted_timesteps.end());
 
-      const bool video_first = video_value < audio_value;
-      torch::Tensor timesteps =
-          video_first ? torch::stack({video_timestep, audio_timestep})
-                      : torch::stack({audio_timestep, video_timestep});
-      const int64_t video_index = video_first ? 0 : 1;
-      const int64_t audio_index = video_first ? 1 : 0;
-      torch::Tensor indices =
-          torch::full({layout.sequence_length}, video_index, index_options);
-      indices.slice(0, layout.audio_start, layout.video_start)
-          .fill_(audio_index);
-      return {timesteps, indices};
+      const int64_t offset = step * kNumRowTypes;
+      int64_t unique_count = 0;
+      for (const auto& [timestep, row_type] : sorted_timesteps) {
+        if (unique_count == 0 ||
+            timestep != unique_values[offset + unique_count - 1]) {
+          unique_values[offset + unique_count] = timestep;
+          ++unique_count;
+        }
+        inverse_indices[offset + row_type] = unique_count - 1;
+      }
+      unique_counts.push_back(unique_count);
     }
-
-    const int64_t sequence_length = layout.video_indices.numel() +
-                                    layout.audio_indices.numel() +
-                                    layout.text_indices.numel();
-    CHECK_EQ(sequence_length, layout.sequence_length);
-    torch::Tensor row_timesteps =
-        torch::full({sequence_length},
-                    video_timestep.item<float>(),
-                    torch::TensorOptions()
-                        .dtype(torch::kFloat32)
-                        .device(video_timestep.device()));
-    if (layout.num_condition_video_rows > 0) {
-      row_timesteps.index_put_(
-          {layout.video_indices.slice(0, 0, layout.num_condition_video_rows)},
-          std::max(video_timestep.item<double>(), keyframe_noise_aug_));
-    }
-    row_timesteps.index_put_(
-        {layout.audio_indices.slice(0, layout.num_condition_audio_rows)},
-        audio_timestep.item<float>());
-    if (layout.num_condition_audio_rows > 0) {
-      row_timesteps.index_put_(
-          {layout.audio_indices.slice(0, 0, layout.num_condition_audio_rows)},
-          /*condition_audio_timestep=*/1.0);
-    }
-    std::tuple<torch::Tensor, torch::Tensor> unique =
-        torch::_unique(row_timesteps,
-                       /*sorted=*/true,
-                       /*return_inverse=*/true);
-    return {std::get<0>(unique), std::get<1>(unique).to(torch::kLong)};
+    return {std::move(row_types),
+            timesteps.to(device),
+            inverse_by_row_type.to(device),
+            std::move(unique_counts)};
   }
 
   void synchronize_tp_ranks() const {
@@ -1769,6 +1837,25 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         .contiguous();
   }
 
+  torch::Tensor decode_audio(const torch::Tensor& audio_rows,
+                             int64_t num_condition_audio_rows,
+                             int64_t audio_latents,
+                             double duration) {
+    const torch::Tensor generated_audio_rows =
+        num_condition_audio_rows > 0
+            ? audio_rows.slice(/*dim=*/1, num_condition_audio_rows)
+            : audio_rows;
+    torch::Tensor audio_latent =
+        unpatchify_audio(generated_audio_rows, audio_latents);
+    audio_latent = audio_latent.to(torch::kFloat32) * audio_latent_std_ +
+                   audio_latent_mean_;
+    torch::Tensor audio = audio_vae_->decode(audio_latent.to(torch::kFloat32));
+    audio = audio.permute({1, 0, 2}).contiguous();
+    const int64_t requested_samples = static_cast<int64_t>(
+        std::llround(duration * audio_vae_->sampling_rate()));
+    return audio.slice(/*dim=*/2, /*start=*/0, requested_samples);
+  }
+
   int64_t audio_channels_ = 2;
   int64_t video_tag_ = 0;
   int64_t text_tag_ = 1;
@@ -1830,6 +1917,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   MiniMaxH3Scheduler audio_scheduler_{/*shift=*/3.0};
 #if defined(USE_NPU)
   dit::DitRollingLoadManager rolling_transformer_;
+  std::unique_ptr<Stream> audio_stream_;
 #endif
 };
 TORCH_MODULE(MiniMaxH3Pipeline);

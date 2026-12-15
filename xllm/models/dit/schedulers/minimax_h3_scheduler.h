@@ -60,16 +60,16 @@ class MiniMaxH3Scheduler final {
   void set_timesteps(int64_t num_inference_steps, const torch::Device& device) {
     CHECK_GE(num_inference_steps, 2)
         << "MiniMax-H3 scheduler requires at least two sigma grid points";
-    torch::Tensor base =
-        torch::linspace(1.0,
-                        0.0,
-                        num_inference_steps,
-                        torch::TensorOptions().dtype(torch::kFloat32));
+    torch::Tensor base = torch::linspace(
+        1.0,
+        0.0,
+        num_inference_steps,
+        torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
     torch::Tensor sigmas = shift_ * base / (1.0 + (shift_ - 1.0) * base);
     sigmas = std::get<0>(torch::unique_consecutive(sigmas));
     sigmas_ = sigmas.to(device);
-    timesteps_ =
-        (1.0 - sigmas.slice(/*dim=*/0, 0, sigmas.size(0) - 1)).to(device);
+    cpu_timesteps_ = 1.0 - sigmas.slice(/*dim=*/0, 0, sigmas.size(0) - 1);
+    timesteps_ = cpu_timesteps_.to(device);
     step_index_ = -1;
     begin_index_ = -1;
   }
@@ -82,12 +82,13 @@ class MiniMaxH3Scheduler final {
     CHECK_EQ(cpu_sigmas[-1].item<float>(), 0.0f)
         << "MiniMax-H3 explicit sigmas must end at 0";
     sigmas_ = cpu_sigmas.to(device);
-    timesteps_ =
-        (1.0 - cpu_sigmas.slice(0, 0, cpu_sigmas.size(0) - 1)).to(device);
+    cpu_timesteps_ = 1.0 - cpu_sigmas.slice(0, 0, cpu_sigmas.size(0) - 1);
+    timesteps_ = cpu_timesteps_.to(device);
     step_index_ = -1;
     begin_index_ = -1;
   }
 
+  const torch::Tensor& cpu_timesteps() const { return cpu_timesteps_; }
   const torch::Tensor& timesteps() const { return timesteps_; }
   const torch::Tensor& sigmas() const { return sigmas_; }
 
@@ -148,6 +149,7 @@ class MiniMaxH3Scheduler final {
  private:
   double shift_{12.0};
   torch::Tensor sigmas_;
+  torch::Tensor cpu_timesteps_;
   torch::Tensor timesteps_;
   int64_t step_index_{-1};
   int64_t begin_index_{-1};

@@ -345,6 +345,7 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     torch::Tensor generated = image_rows.slice(1, reference_count);
     MiniMaxH3Scheduler scheduler;
     scheduler.set_sigmas(sigmas_, device_);
+    scheduler.set_begin_index(/*begin_index=*/0);
     if (output_rank_) {
       generated.copy_(pack(torch::randn({1, channels_, 1, height, width},
                                         generator,
