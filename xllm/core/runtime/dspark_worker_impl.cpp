@@ -918,9 +918,29 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
     query_input.input_params.embedding.local_suffix_draft_tokens = last_step_suf_rows_;
   }
 
-  return execute_draft_query(
+  // When XLLM_DSV41_W8O_TREE_2B=1, the fused greedy draft graph emits an
+  // extended tree packet ([a0..a4, b0, b1, flags, ...], cols > eff_k) even
+  // when run_decode_draft() is called for a linear-only path (e.g. non-greedy
+  // sampling, constrained JSON, return_probs, bsz > 16, or warmup). Strip
+  // tree-only trailing columns so linear verify keeps exact width eff_k (even
+  // q = eff_k + 1, avoiding fake flag tokens and 2^B odd-q parity graph blowup).
+  static const bool w8o_tree_2b_rdd = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8O_TREE_2B");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  const bool strip_tree_meta = w8o_tree_2b_rdd && (eff_k == def_k);
+  DraftBlock draft_block = execute_draft_query(
       input, std::move(query_input), false, &validate_input,
-      (eff_k != def_k) ? eff_k : -1);
+      strip_tree_meta ? eff_k : ((eff_k != def_k) ? eff_k : -1));
+  if (strip_tree_meta && draft_block.proposal.token_ids().defined() &&
+      draft_block.proposal.token_ids().dim() == 2 &&
+      draft_block.proposal.token_ids().size(1) > eff_k &&
+      !draft_block.proposal.draft_probs().has_value()) {
+    c10::StreamGuard sg = compute_stream_->set_stream_guard();
+    draft_block.proposal = DraftProposal(
+        draft_block.proposal.token_ids().narrow(1, 0, eff_k).contiguous());
+  }
+  return draft_block;
 }
 
 DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
