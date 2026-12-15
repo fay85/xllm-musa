@@ -15,6 +15,7 @@ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -137,6 +138,7 @@ class DeepseekV41DecodeGraph final {
       it = entries_.emplace(key, std::move(entry)).first;
     }
     Entry& entry = *it->second;
+    entry.last_used = ++use_counter_;
     update(entry.input, input);
     if (any_needs_capture) {
       capture(entry, capacity, forward, /*keep_existing=*/entry.graph != nullptr);
@@ -169,6 +171,7 @@ class DeepseekV41DecodeGraph final {
       it = entries_.emplace(key, std::move(entry)).first;
     }
     Entry& entry = *it->second;
+    entry.last_used = ++use_counter_;
     update(entry.input, input);
     if (!replay_graph) {
       return forward(entry.input, capacity);
@@ -204,6 +207,7 @@ class DeepseekV41DecodeGraph final {
       it = entries_.emplace(key, std::move(entry)).first;
     }
     Entry& entry = *it->second;
+    entry.last_used = ++use_counter_;
     update(entry.input, input);
     if (!replay_graph) {
       return forward(entry.input, capacity);
@@ -223,6 +227,7 @@ class DeepseekV41DecodeGraph final {
     torch::Tensor greedy_output;
     // Destroy graph before its referenced inputs/output.
     std::unique_ptr<MusaGraphHandle> graph;
+    uint64_t last_used = 0;
   };
   // {num_reqs, total_tokens, capacity, parity_key, swa_columns, with_greedy}
   using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
@@ -437,6 +442,9 @@ class DeepseekV41DecodeGraph final {
     const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
+    if (!keep_existing) {
+      evict_lru_before_capture(&entry);
+    }
     c10::musa::MUSACachingAllocator::emptyCache();
     {
       c10::StreamGuard guard(capture_stream.unwrap());
@@ -505,6 +513,7 @@ class DeepseekV41DecodeGraph final {
     const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
+    evict_lru_before_capture(&entry);
     c10::musa::MUSACachingAllocator::emptyCache();
     {
       c10::StreamGuard guard(capture_stream.unwrap());
@@ -562,7 +571,54 @@ class DeepseekV41DecodeGraph final {
   const bool enable_21504_bucket_;
   const bool enable_41216_bucket_;
   std::optional<c10::musa::MUSAStream> capture_stream_;
+  // Deterministic, zero-sync LRU eviction before capturing a new graph.
+  // Because TP/EP ranks execute identical Key lookup sequences, entry count and
+  // LRU order remain identical across all ranks without any collective sync,
+  // bounding MUSA driver graph-exec VRAM on mixed/non-greedy workloads.
+  void evict_lru_before_capture(const Entry* keep_entry) {
+    static const int64_t max_entries = []() {
+      const char* e = std::getenv("XLLM_DSV41_DECODE_GRAPH_MAX_ENTRIES");
+      return (e && e[0]) ? std::strtoll(e, nullptr, 10) : int64_t{56};
+    }();
+    if (max_entries <= 0) {
+      return;
+    }
+    auto count_captured = [&]() -> int64_t {
+      int64_t n = 0;
+      for (const auto& kv : entries_) {
+        if (kv.second && kv.second->graph != nullptr) {
+          ++n;
+        }
+      }
+      return n;
+    };
+    while (count_captured() >= max_entries) {
+      auto victim = entries_.end();
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (!it->second || it->second.get() == keep_entry ||
+            it->second->graph == nullptr) {
+          continue;
+        }
+        if (victim == entries_.end() ||
+            it->second->last_used < victim->second->last_used) {
+          victim = it;
+        }
+      }
+      if (victim == entries_.end()) {
+        break;
+      }
+      const Key vkey = victim->first;
+      victim->second->graph->reset();
+      entries_.erase(victim);
+      LOG(INFO) << "V41_DECODE_GRAPH_LRU_EVICT reqs=" << std::get<0>(vkey)
+                << " rows=" << std::get<1>(vkey)
+                << " cap=" << std::get<2>(vkey)
+                << " remaining=" << count_captured();
+    }
+  }
+
   std::optional<c10::musa::MempoolId_t> pool_;
+  uint64_t use_counter_ = 0;
   std::map<Key, std::unique_ptr<Entry>> entries_;
 };
 
