@@ -613,6 +613,10 @@ py::dict PyCausalLM::build_config_dict(
   d["device"] = c10::str(device_);
 #if defined(USE_MUSA)
   d["platform"] = Platform::type_str();
+  d["kv_page_size"] = KVCacheConfig::get_instance().block_size();
+  d["kv_cache_dtype"] = KVCacheConfig::get_instance().kv_cache_dtype();
+  d["max_seqs_per_batch"] =
+      SchedulerConfig::get_instance().max_seqs_per_batch();
   d["max_tokens_per_batch"] =
       SchedulerConfig::get_instance().max_tokens_per_batch();
 #endif

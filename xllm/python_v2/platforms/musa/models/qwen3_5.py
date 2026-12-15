@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -739,6 +740,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         if self.dtype != torch.bfloat16:
             raise NotImplementedError("MUSA Qwen3.5 requires BF16 model activations")
         self.cfg = Qwen3_5Config.from_dict(config)
+        self._warmup_config = config
         self.model = self.model_class(self.cfg, self.dtype, self.device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
@@ -786,6 +788,56 @@ class Qwen3_5ForCausalLM(PyModelBase):
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ) -> None:
+        config = self._warmup_config
+        cache_dtype = config.get("kv_cache_dtype", "auto")
+        if (
+            self.device.type == "musa"
+            and config.get("kv_page_size")
+            and config.get("max_tokens_per_batch")
+            and config.get("max_seqs_per_batch")
+            and not config.get("disable_graph_warmup")
+            and not config.get("is_draft_engine")
+            and cache_dtype in ("auto", "fp8_e4m3")
+            and "full_attention" in self.cfg.layer_types
+        ):
+            # MATE dry-run is process-wide. Join before any model execution.
+            width = int(
+                config.get("decode_tokens_per_req")
+                or config.get("query_width")
+                or int(config.get("num_speculative_tokens") or 0) + 1
+            )
+            if width <= 0:
+                raise ValueError("Decode query width must be positive")
+            max_requests = min(
+                (int(config["max_seqs_per_batch"]) + self.cfg.dp_size - 1) // self.cfg.dp_size,
+                int(config["max_tokens_per_batch"]) // width,
+            )
+            from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import initialize_attention_cache
+
+            initialize_attention_cache()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                jobs = [
+                    pool.submit(self._precompile_attention),
+                    pool.submit(self._precompile_tilelang, width),
+                ]
+                if self.cfg.weight_quant_method == "fp8":
+                    jobs.append(pool.submit(self._precompile_fp8_gemm))
+                if "linear_attention" in self.cfg.layer_types:
+                    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import precompile_gdn_recurrence
+
+                    jobs.append(pool.submit(precompile_gdn_recurrence, self.cfg, width, max_requests, self.device))
+                self._load_weights(state_dicts, tp_rank, tp_size)
+                for job in jobs:
+                    job.result()
+        else:
+            self._load_weights(state_dicts, tp_rank, tp_size)
+
+    def _load_weights(
+        self,
+        state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
+        tp_rank: int | None,
+        tp_size: int | None,
+    ) -> None:
         self.model.load_weights(state_dicts, tp_rank, tp_size)
         rank = self.cfg.tp_rank if tp_rank is None else tp_rank
         world = self.cfg.tp_size if tp_size is None else tp_size
@@ -802,3 +854,81 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
 
         self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+
+    def _precompile_fp8_gemm(self) -> None:
+        from mate.jit.gemm_ops import get_gemm_ops_module
+
+        with torch.musa.device(self.device):
+            get_gemm_ops_module()
+
+    def _precompile_tilelang(self, width: int) -> None:
+        with torch.musa.device(self.device):
+            self.precompile_tilelang(
+                self.cfg,
+                dtype=self.dtype,
+                cache_dtype=torch.float8_e4m3fn
+                if self._warmup_config.get("kv_cache_dtype") == "fp8_e4m3"
+                else self.dtype,
+                width=width,
+                max_tokens=int(self._warmup_config["max_tokens_per_batch"]),
+            )
+
+    @staticmethod
+    def precompile_tilelang(
+        cfg: Qwen3_5Config,
+        *,
+        dtype: torch.dtype,
+        cache_dtype: torch.dtype,
+        width: int,
+        max_tokens: int,
+    ) -> None:
+        from xllm.python_v2.platforms.musa.ops.tilelang import paged_cache
+
+        heads, kv_heads = cfg.head_split()
+        paged_cache.precompile_paged_cache(heads, kv_heads, cfg.head_dim, dtype, cache_dtype)
+        if cfg.head_dim == 256 and int(cfg.head_dim * cfg.partial_rotary_factor) == 64:
+            from xllm.python_v2.platforms.musa.ops.tilelang.gemma_qk_norm_rope import _fused_qk_norm_rope_kernel
+
+            _fused_qk_norm_rope_kernel(heads, kv_heads, cfg.attn_output_gate, (), cfg.rope_scaling_mrope_interleaved)
+            sections = cfg.rope_scaling_mrope_section
+            if len(sections) == 3 and sum(sections) == 32:
+                _fused_qk_norm_rope_kernel(
+                    heads, kv_heads, cfg.attn_output_gate, sections, cfg.rope_scaling_mrope_interleaved
+                )
+        if "linear_attention" in cfg.layer_types:
+            from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import precompile_gdn
+
+            precompile_gdn(cfg, width=width)
+        if cfg.weight_quant_method == "fp8":
+            from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import _quantize_kernel
+
+            for vector_width in (4, 8) if max_tokens >= 128 else (4,):
+                _quantize_kernel(cfg.hidden_size, vector_width=vector_width)
+                _quantize_kernel(heads * cfg.head_dim, vector_width=vector_width)
+                _quantize_kernel(cfg.intermediate_size // cfg.tp_size, True, vector_width)
+
+    def _precompile_attention(self) -> None:
+        from xllm.python_v2.platforms.musa.ops.attention.fa3_warmup import AttentionWarmupConfig, warmup_attention
+
+        config = self._warmup_config
+        heads, kv_heads = self.cfg.head_split()
+        tokens = int(config["max_tokens_per_batch"])
+        requests = int(config["max_seqs_per_batch"])
+        dp = self.cfg.dp_size
+        warmup_attention(
+            AttentionWarmupConfig(
+                num_heads=heads,
+                num_kv_heads=kv_heads,
+                head_dim=self.cfg.head_dim,
+                dtype=self.dtype,
+                device=self.device,
+                causal=self.cfg.jev_prompt_attention == "causal",
+                page_size=int(config["kv_page_size"]),
+                cache_dtype=torch.float8_e4m3fn if config.get("kv_cache_dtype") == "fp8_e4m3" else self.dtype,
+            ),
+            max_query_len=tokens,
+            max_seq_len=min(
+                int(config.get("max_model_len", self.cfg.max_position_embeddings)), self.cfg.max_position_embeddings
+            ),
+            max_requests=max(1, min(tokens, (requests + dp - 1) // dp)),
+        )

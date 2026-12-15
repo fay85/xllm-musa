@@ -102,6 +102,18 @@ class Qwen3_5MtpModel(Qwen3_5Model):
 class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model_class = Qwen3_5MtpModel
 
+    def precompile_draft_kernels(self) -> None:
+        head = self.lm_head
+        if head.tp_size == 1:
+            return
+        from xllm.python_v2.platforms.musa.ops.tilelang.distributed_argmax import (
+            pack_candidates_kernel,
+            select_candidate_kernel,
+        )
+
+        pack_candidates_kernel(str(head.weight.dtype).removeprefix("torch."), head.weight.shape[0])
+        select_candidate_kernel(head.tp_size, head.weight.shape[0])
+
     def __init__(
         self,
         config: Mapping[str, object],

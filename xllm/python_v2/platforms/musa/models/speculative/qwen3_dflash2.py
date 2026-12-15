@@ -243,6 +243,19 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model: DFlash2Qwen3Model
 
+    def precompile_draft_kernels(self) -> None:
+        from xllm.python_v2.platforms.musa.ops.tilelang.block_grouped_conv import precompile_block_conv
+        from xllm.python_v2.platforms.musa.ops.tilelang.selector import greedy_path_kernel
+
+        cfg = self.model.cfg
+        precompile_block_conv(
+            self.model.backbone.layers[0].attention_conv.base_kernel,
+            cfg.dflash2_conv_group_size,
+            cfg.dflash2_block_size,
+        )
+        if cfg.dflash2_selector_top_k <= 32 and cfg.dflash2_block_size > 1:
+            greedy_path_kernel(cfg.dflash2_block_size - 1, cfg.dflash2_selector_top_k)
+
     def __init__(
         self,
         config: Mapping[str, object],

@@ -42,6 +42,8 @@ from xllm.core.kernels.musa.aot_config import (
     PINNED_VERSIONS,
     PROFILE,
     SCHEMA_VERSION,
+    fmha_forward_cache_configs,
+    fmha_metadata_cache_configs,
     header_content,
 )
 
@@ -421,14 +423,29 @@ def _metadata_spec(recipe: dict[str, Any]) -> Any:
     return dataclasses.replace(original, sources=list(sources), generated_sources=sources)
 
 
-def _build_mate_operators(workspace: Path, jobs: int) -> tuple[dict[str, Path], dict[str, dict[str, Path]]]:
+def _attention_cache_specs(workspace: Path) -> list[Any]:
+    from mate.jit import env as jit_env
+    from mate.jit.attention.fmha.fmha_fwd import gen_fmha_fwd_spec
+    from mate.jit.attention.fmha.fmha_get_metadata import gen_fmha_metadata_spec
+
+    jit_env.MATE_GEN_SRC_DIR = workspace / "generated"
+    # Python attention dispatches by native MATE cache key, outside the C++ FFI bundle.
+    return [
+        *(gen_fmha_fwd_spec(config) for config in fmha_forward_cache_configs()),
+        *(gen_fmha_metadata_spec(config) for config in fmha_metadata_cache_configs()),
+    ]
+
+
+def _build_mate_operators(
+    workspace: Path, jobs: int, cache_specs: list[Any]
+) -> tuple[dict[str, Path], dict[str, dict[str, Path]]]:
     from mate.jit import build_jit_specs
     from mate.jit import env as jit_env
     from mate.jit.attention.fmha.fmha_combine import gen_fmha_fwd_combine_spec
     from mate.jit.attention.fmha.fmha_fwd import gen_fmha_fwd_spec
     from mate.jit.gemm_ops import gen_gemm_ops_spec
 
-    jit_env.MATE_GEN_SRC_DIR = workspace / "generated"
+    cache = jit_env.MATE_JIT_DIR
     jit_env.MATE_JIT_DIR = workspace / "compiled"
     generators = {
         "forward": gen_fmha_fwd_spec,
@@ -459,7 +476,11 @@ def _build_mate_operators(workspace: Path, jobs: int) -> tuple[dict[str, Path], 
                 extra_cuda_cflags=[*(original.extra_cuda_cflags or []), "-DTVM_FFI_DLL_EXPORT_INCLUDE_METADATA=1"],
             )
         )
-    build_jit_specs(specs, jobs=jobs, verbose=True, skip_prebuilt=False)
+    build_jit_specs([*specs, *cache_specs], jobs=jobs, verbose=True, skip_prebuilt=False)
+    for spec in cache_specs:
+        destination = cache / spec.name / spec.jit_library_path.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(spec.jit_library_path, destination)
 
     return {spec.name: spec.jit_library_path for spec in specs}, assets
 
@@ -492,11 +513,17 @@ def _build_bundle(output: Path, build: Path, header: Path, jobs: int, check_only
     # cache. The directory is not created by default, so the rename fails and
     # the operator .so never lands in the bundle.
     os.environ["TILELANG_TMP_DIR"] = str(cache_dir / "tmp")
+    workspace = build / bundle_id
+    cache_specs = _attention_cache_specs(workspace)
+    cache_libraries = [spec.jit_library_path for spec in cache_specs]
+    _INPUT_FILES.update(cache_libraries)
     if check_only:
         if not (output / ".build.lock").is_file():
             raise RuntimeError(f"MUSA operator bundle has not been built: {output}")
         with (output / ".build.lock").open("r") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
+            if not all(path.is_file() for path in cache_libraries):
+                raise RuntimeError("Incomplete MUSA attention cache")
             manifest = aot_bundle.validate_bundle(output, bundle_id)
             records = {record["name"]: record for record in manifest["operators"]}
             for recipe in OPERATOR_RECIPES:
@@ -513,7 +540,7 @@ def _build_bundle(output: Path, build: Path, header: Path, jobs: int, check_only
     with (output / ".build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         aot_bundle.check_unmanaged_operators(output)
-        if (output / "manifest.json").is_file():
+        if (output / "manifest.json").is_file() and all(path.is_file() for path in cache_libraries):
             try:
                 manifest = aot_bundle.validate_bundle(output, bundle_id)
             except (OSError, ValueError, KeyError, RuntimeError):
@@ -539,8 +566,7 @@ def _build_bundle(output: Path, build: Path, header: Path, jobs: int, check_only
                 )
                 logger.info("MUSA operator bundle verified: %s", bundle_id)
                 return
-        workspace = build / bundle_id
-        libraries, assets = _build_mate_operators(workspace, jobs)
+        libraries, assets = _build_mate_operators(workspace, jobs, cache_specs)
         records = []
         for recipe in OPERATOR_RECIPES:
             name = recipe["name"]

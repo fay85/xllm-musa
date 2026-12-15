@@ -22,6 +22,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from scripts.build_support import release_pack
@@ -205,6 +206,27 @@ class ReleasePackTest(unittest.TestCase):
             self.assertNotIn("xllm_ops", version)
             self.assertNotIn("flash-linear-attention", version)
 
+    def test_musa_export_creates_private_tmp_dirs(self) -> None:
+        from xllm.compiler.tilelang.targets.musa import build
+
+        seen = set()
+
+        def compile_kernel(tp_size, cache, tmp_dir):
+            tmp = Path(tmp_dir)
+            self.assertNotIn(tmp, seen)
+            seen.add(tmp)
+            library = tmp / "executable.so"
+            library.touch()
+            kernel = Path(cache) / "version" / "kernels" / str(tp_size)
+            kernel.mkdir(parents=True)
+            library.rename(kernel / library.name)
+
+        with tempfile.TemporaryDirectory() as output, mock.patch.object(build, "ProcessPoolExecutor") as pool:
+            pool.return_value.__enter__.return_value.map.side_effect = map
+            with mock.patch.object(build, "_compile_qwen_27b", compile_kernel):
+                build.build_kernels(Path(output))
+            self.assertEqual(len(list(Path(output).rglob("executable.so"))), 2)
+
     def test_musa_release_pack_contains_mate_cache_and_env_script(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             extdir = os.path.join(root, "ext")
@@ -216,7 +238,10 @@ class ReleasePackTest(unittest.TestCase):
             wheel_path = os.path.join(dist_dir, wheel_name)
             _write(wheel_path, "MUSA wheel")
             _write_mooncake_inputs(root, extdir, cmake_dir, root)
-            _write(os.path.join(cache_dir, "fmha_fwd", "kernel.so"), "compiled kernel")
+            kernel_path = os.path.join(cache_dir, "fmha_fwd", "kernel.so")
+            _write(kernel_path, "compiled kernel")
+            os.chmod(kernel_path, 0o600)
+            os.chmod(os.path.dirname(kernel_path), 0o700)
             _write(os.path.join(cache_dir, "tmp", "in-progress.lock"), "")
             _write(os.path.join(root, "mate-aot", "prebuilt", "prebuilt.so"), "MATE AOT kernel")
             build_cache = os.path.join(
@@ -224,6 +249,27 @@ class ReleasePackTest(unittest.TestCase):
             )
             _write(os.path.join(build_cache, "bf16", "kernel.so"), "BF16 compiled kernel")
             _write(os.path.join(build_cache, "fp8", "kernel.so"), "FP8 compiled kernel")
+            addon = "libtorch_c_dlpack_addon_torch29-musa.so"
+            builder = os.path.join(root, "build_dlpack.py")
+            _write(
+                builder,
+                "import pathlib, sys\n"
+                "assert '--build-with-musa' in sys.argv\n"
+                "dest = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])\n"
+                f"(dest / '{addon}').write_bytes(b'addon')\n"
+                f"(dest / '{addon}.lock').touch()\n",
+            )
+            _write(
+                os.path.join(root, "xllm", "compiler", "tilelang_launcher.py"),
+                "import pathlib, sys\n"
+                "assert sys.argv[1:5] == ['compile-kernels', '--target', 'musa', '--output-root']\n"
+                "cache = pathlib.Path(sys.argv[5])\n"
+                "for tp in ('2', '4'):\n"
+                "    kernel = cache / 'version' / 'kernels' / tp\n"
+                "    kernel.mkdir(parents=True)\n"
+                "    (kernel / 'executable.so').touch()\n"
+                "    (kernel / 'params.pkl').touch()\n",
+            )
             with (
                 mock.patch.dict(
                     os.environ,
@@ -233,7 +279,9 @@ class ReleasePackTest(unittest.TestCase):
                 mock.patch.object(
                     release_pack.importlib.metadata,
                     "distribution",
-                    return_value=mock.Mock(locate_file=lambda _: os.path.join(root, "mate-aot")),
+                    return_value=mock.Mock(
+                        locate_file=lambda path: os.path.join(root, "mate-aot") if path == "mate/data/aot" else builder
+                    ),
                 ),
                 mock.patch.object(self.pack, "_write_pack_version_file", return_value="xllm_version.txt"),
             ):
@@ -249,13 +297,46 @@ class ReleasePackTest(unittest.TestCase):
                 self.assertEqual(json.load(manifest)["toolchain"]["mate"], "0.2.8.post2")
             env_script = os.path.join(pack_dir, "env.sh")
             self.assertTrue(os.access(env_script, os.X_OK))
-            with open(env_script, encoding="utf-8") as script:
-                self.assertIn(
-                    'export MATE_WORKSPACE_BASE="${MATE_WORKSPACE_BASE:-$MUSA_XLLM_PACK_ROOT}"', script.read()
-                )
             with tarfile.open(pack_dir + ".tar.gz") as archive:
                 names = set(archive.getnames())
+                self.assertEqual(archive.getmember(f"xllm_pack/{relative_cache}/fmha_fwd").mode & 0o055, 0o055)
+                self.assertEqual(
+                    archive.getmember(f"xllm_pack/{relative_cache}/fmha_fwd/kernel.so").mode & 0o044, 0o044
+                )
             self.assertIn(f"xllm_pack/{relative_cache}/fmha_fwd/kernel.so", names)
+            self.assertIn(f"xllm_pack/.cache/tvm-ffi/{addon}", names)
+            self.assertNotIn(f"xllm_pack/.cache/tvm-ffi/{addon}.lock", names)
+            for override in ("", "/custom/cache"):
+                workspace, dlpack_cache = subprocess.check_output(
+                    [
+                        "bash",
+                        "-c",
+                        'source "$1" && printf "%s\\n" "$MATE_WORKSPACE_BASE" "$TVM_FFI_CACHE_DIR"',
+                        "bash",
+                        env_script,
+                    ],
+                    env={"MATE_WORKSPACE_BASE": override, "TVM_FFI_CACHE_DIR": override},
+                    text=True,
+                ).splitlines()
+                self.assertEqual(workspace, override or pack_dir)
+                self.assertEqual(dlpack_cache, override or os.path.join(pack_dir, ".cache", "tvm-ffi"))
+            for tp in (2, 4):
+                for artifact in ("executable.so", "params.pkl"):
+                    self.assertIn(f"xllm_pack/.cache/tilelang/version/kernels/{tp}/{artifact}", names)
+            for override in ("", "/custom/cache"):
+                cache, target = subprocess.check_output(
+                    [
+                        "bash",
+                        "-c",
+                        'source "$1" && echo "$TILELANG_CACHE_DIR $TILELANG_DEFAULT_TARGET"',
+                        "bash",
+                        env_script,
+                    ],
+                    env={"TILELANG_CACHE_DIR": override, "TILELANG_DEFAULT_TARGET": "musa" if override else ""},
+                    text=True,
+                ).split()
+                self.assertEqual(cache, override or os.path.join(pack_dir, ".cache", "tilelang"))
+                self.assertEqual(target if override else json.loads(target)["arch"], "musa" if override else "mp_31")
             self.assertIn("xllm_pack/env.sh", names)
 
     def test_release_strip_removes_debug_sections_from_shipped_binaries(self) -> None:

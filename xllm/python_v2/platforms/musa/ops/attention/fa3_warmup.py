@@ -32,6 +32,8 @@ from . import fa3_kernels as kernels
 # 257 crosses MATE's PackGQA cutoff (256).
 PACKGQA_WARMUP_TOKENS = 257
 _MAX_COMBINE_SPLITS = 256
+# 2 reaches combine, 4 enables CTA tiling, then probe each larger split bucket.
+_COMBINE_SPLITS = (2, 4, 17, 33, 65, 129)
 
 
 @dataclass(frozen=True)
@@ -122,17 +124,10 @@ def warmup_attention(
     maximum = min(max_query_len, max_seq_len)
     packed_lengths = _representative_lengths_for_config(config, max_query_len, max_seq_len, config.dtype)
     jobs: list[Callable[[], None]] = [partial(_warmup_packed, config, length) for length in packed_lengths]
-    combine_maximum = maximum
-    combine_lengths = set(packed_lengths) | {maximum}
-    if not config.page_size:
-        tile_n = 128 if config.dtype == torch.float8_e4m3fn else 64
-        combine_maximum = max(maximum, _MAX_COMBINE_SPLITS * tile_n)
+    combine_lengths = sorted(set(packed_lengths) | {maximum})
     warmup_batches = _requested_batch_sizes(max_requests, batch_sizes)
-    jobs.extend(
-        partial(_warmup_packed_combine, config, length, batch, combine_maximum)
-        for length in sorted(combine_lengths)
-        for batch in warmup_batches
-    )
+    split_counts = _combine_splits(config.dtype, maximum) if config.page_size else _COMBINE_SPLITS
+    combine_jobs = _combine_jobs(config, combine_lengths, warmup_batches, split_counts, paged=False)
     if config.page_size:
         paged_lengths = tuple(
             sorted(
@@ -144,14 +139,28 @@ def warmup_attention(
                 }
             )
         )
-        jobs.extend(
-            partial(_warmup_paged, config, length, max_seq_len, batch, decode=decode)
-            for decode in (False, True)
-            for length in ((1,) if decode else paged_lengths)
-            if not decode or (config.causal and config.window == (-1, -1))
-            for batch in warmup_batches
-        )
-    workers = min(8, max(1, len(os.sched_getaffinity(0)) // max(1, torch.musa.device_count())))
+        shapes = [(length, False) for length in paged_lengths]
+        if config.causal and config.window == (-1, -1):
+            shapes.insert(0, (1, True))
+        if 1 in warmup_batches:
+            jobs.extend(
+                partial(_warmup_paged, config, length, max_seq_len, 1, decode=decode, single_split=True)
+                for length, decode in shapes
+            )
+        splits = _combine_splits(config.cache_dtype or config.dtype, max_seq_len)
+        combine_jobs.extend(_combine_jobs(config, paged_lengths, warmup_batches, splits, paged=True))
+        if (1, True) in shapes:
+            combine_jobs.extend(_combine_jobs(config, (1,), warmup_batches, splits, paged=True, decode=True))
+        for batch in reversed(warmup_batches):
+            jobs.extend(
+                partial(_warmup_paged, config, length, max_seq_len, batch, decode=decode) for length, decode in shapes
+            )
+    jobs.extend(combine_jobs)
+    devices = max(1, torch.musa.device_count())
+    workers = min(len(jobs), 16, max(1, len(os.sched_getaffinity(0)) // devices))
+    # Interleave specs across ranks, retaining full coverage for private caches.
+    rank = config.device.index or 0
+    jobs = jobs[rank::devices] + [job for i, job in enumerate(jobs) if i % devices != rank]
     # MATE's dry-run flag is process-wide; restore it only after all workers join.
     # Its per-spec file locks let local ranks share compiled kernels.
     with dry_run_context(), ThreadPoolExecutor(max_workers=workers) as pool:
@@ -179,10 +188,43 @@ def _warmup_packed(config: AttentionWarmupConfig, length: int) -> None:
     kernels.packed_prefill_attention(q, k, k, cu, length, config.head_dim**-0.5, config.causal, config.window)
 
 
-def _warmup_packed_combine(config: AttentionWarmupConfig, length: int, batch: int, maximum: int) -> None:
-    q = torch.empty((batch * length, config.num_heads, config.head_dim), dtype=config.dtype, device=config.device)
-    cu = torch.empty(batch + 1, dtype=torch.int32, device=config.device)
-    _warmup_combine(q, cu, None, length, maximum)
+def _combine_splits(dtype: torch.dtype, max_seq_len: int) -> tuple[int, ...]:
+    tile_n = 128 if dtype == torch.float8_e4m3fn else 64
+    limit = min(_MAX_COMBINE_SPLITS, (max_seq_len + tile_n - 1) // tile_n)
+    return tuple(splits for splits in _COMBINE_SPLITS if splits <= limit)
+
+
+def _combine_jobs(
+    config: AttentionWarmupConfig,
+    lengths: Sequence[int],
+    batches: Sequence[int],
+    split_counts: Sequence[int],
+    *,
+    paged: bool,
+    decode: bool = False,
+) -> list[Callable[[], None]]:
+    from mate.jit.attention.fmha.fmha_combine import _get_fwd_combine_kernel_config
+    from mate.mate_runtime import get_physical_num_mps
+
+    dtype = config.cache_dtype if paged and config.cache_dtype is not None else config.dtype
+    tile_n = 128 if dtype == torch.float8_e4m3fn else 64
+    capacity = 2 * get_physical_num_mps(config.device)
+    jobs = {}
+    for batch in batches:
+        for length in lengths:
+            # MATE switches to 32-column tiles for small CTA counts. Keep one
+            # representative per tile and split bucket within each layout.
+            ctas = batch * ((length * config.num_heads + 15) // 16) * ((config.head_dim + 63) // 64)
+            for splits in split_counts:
+                tile_m, limit = _get_fwd_combine_kernel_config(tile_n, splits)
+                columns = tile_n
+                if tile_n == 64 and splits >= 4 and ctas <= capacity:
+                    tile_m, columns = (8 if 4 * ctas <= capacity else 16), 32
+                    limit = max(limit, 256 // tile_m)
+                key = (tile_m, columns, limit)
+                if key not in jobs:
+                    jobs[key] = partial(_warmup_combine, config, batch, length, splits, tile_n, paged, decode)
+    return list(jobs.values())
 
 
 def _warmup_paged(
@@ -192,6 +234,7 @@ def _warmup_paged(
     batch: int,
     *,
     decode: bool,
+    single_split: bool = False,
 ) -> None:
     from flash_attn_interface import flash_attn_with_kvcache, get_scheduler_metadata
     from mate.jit.attention.fmha.fmha_utils import _resolve_mask
@@ -218,6 +261,20 @@ def _warmup_paged(
             dtype=torch.int32,
             device=config.device,
         )
+        if single_split:
+            flash_attn_with_kvcache(
+                q,
+                kv,
+                kv,
+                cache_seqlens=used,
+                page_table=table,
+                cu_seqlens_q=cu,
+                max_seqlen_q=length,
+                causal=config.causal,
+                window_size=config.window,
+                num_splits=1,
+            )
+            continue
         scheduler = get_scheduler_metadata(
             batch_size=batch,
             max_seqlen_q=length,
@@ -234,19 +291,6 @@ def _warmup_paged(
             window_size=config.window,
             num_splits=0,
         )
-        if batch == 1:
-            flash_attn_with_kvcache(
-                q,
-                kv,
-                kv,
-                cache_seqlens=used,
-                page_table=table,
-                cu_seqlens_q=cu,
-                max_seqlen_q=length,
-                causal=config.causal,
-                window_size=config.window,
-                num_splits=1,
-            )
         flash_attn_with_kvcache(
             q,
             kv,
@@ -260,40 +304,27 @@ def _warmup_paged(
             num_splits=0,
             scheduler_metadata=scheduler,
         )
-        _warmup_combine(q, cu, scheduler, length, kv_length)
 
 
 def _warmup_combine(
-    q: torch.Tensor,
-    cu: torch.Tensor | None,
-    scheduler: torch.Tensor | None,
-    max_query_len: int,
-    max_seq_len: int,
+    config: AttentionWarmupConfig, batch: int, length: int, splits: int, tile_n: int, paged: bool, decode: bool
 ) -> None:
     from mate.jit.attention.fmha.fmha_combine import _fmha_fwd_combine
 
-    dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
-    out = torch.empty_like(q, dtype=dtype)
-    batch = q.shape[0] if cu is None else 1
-    rows = q.shape[1] if cu is None else q.shape[0]
-    lse = torch.empty((batch, q.shape[-2], rows), dtype=torch.float32, device=q.device)
-    # MATE forward uses tile_n 128 for FP8, 64 for FP16/BF16; combine buckets cap splits at 16/32/64/128/256.
-    tile_n = 128 if q.dtype == torch.float8_e4m3fn else 64
-    max_splits = min(_MAX_COMBINE_SPLITS, (max_seq_len + tile_n - 1) // tile_n)
-    # 2 reaches combine; 4 enables CTA tiling; the remaining values enter each larger split bucket.
-    for splits in (2, 4, 17, 33, 65, 129):
-        if splits > max_splits:
-            continue
-        accum = torch.empty((batch, q.shape[-2], splits, rows, q.shape[-1]), dtype=torch.float32, device=q.device)
-        lse_accum = torch.empty(accum.shape[:-1], dtype=torch.float32, device=q.device)
-        _fmha_fwd_combine(
-            out,
-            lse,
-            accum,
-            lse_accum,
-            tile_n,
-            cu_seqlens_q=cu,
-            max_seqlen_q=max_query_len,
-            num_split=splits,
-            metadata=scheduler,
-        )
+    dtype = config.cache_dtype if paged and config.cache_dtype is not None else config.dtype
+    if dtype == torch.float8_e4m3fn:
+        dtype = torch.bfloat16
+    device = config.device
+    cu = None if decode else torch.empty(batch + 1, dtype=torch.int32, device=device)
+    # Dry-run dispatch checks only the metadata capacity, not its contents.
+    metadata = torch.empty(batch * 4, dtype=torch.int32, device=device) if paged else None
+    rows = length if decode else batch * length
+    heads, dim = config.num_heads, config.head_dim
+    shape = (batch, rows, heads, dim) if decode else (rows, heads, dim)
+    out = torch.empty(shape, dtype=dtype, device=device)
+    lse = torch.empty((batch if decode else 1, heads, rows), dtype=torch.float32, device=device)
+    accum = torch.empty((*lse.shape[:2], splits, rows, dim), dtype=torch.float32, device=device)
+    lse_accum = torch.empty(accum.shape[:-1], dtype=torch.float32, device=device)
+    _fmha_fwd_combine(
+        out, lse, accum, lse_accum, tile_n, cu_seqlens_q=cu, max_seqlen_q=length, num_split=splits, metadata=metadata
+    )

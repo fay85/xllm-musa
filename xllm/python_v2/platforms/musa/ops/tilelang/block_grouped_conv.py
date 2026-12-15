@@ -119,6 +119,20 @@ def _block_grouped_conv_kernel(
     return _kernel
 
 
+def precompile_block_conv(
+    base: torch.Tensor, group_size: int, block_size: int, *, refine_rsqrt: bool | None = None
+) -> None:
+    _, taps, channels = base.shape
+    groups = channels // group_size
+    # BlockGroupedConv.prepare selects one side of [tokens, 2, taps, groups].
+    strides = ((channels, 1), (2 * taps * groups, groups, 1), tuple(base.stride()[1:]))
+    _block_grouped_conv_kernel(channels, taps, group_size, block_size, str(base.dtype).removeprefix("torch."), *strides)
+    if base.dtype == torch.bfloat16 and group_size % 8 == 0 and channels <= 8192:
+        if refine_rsqrt is None:
+            refine_rsqrt = _is_rsqrt_refinement_required(base.device)
+        _block_grouped_conv_norm_kernel(channels, taps, group_size, block_size, *strides, refine_rsqrt)
+
+
 def block_grouped_conv(
     hidden: torch.Tensor,
     delta: torch.Tensor,

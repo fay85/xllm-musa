@@ -15,7 +15,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--target",
         required=True,
-        choices=["ascend", "cuda"],
+        choices=["ascend", "cuda", "musa"],
         help="Compilation target backend.",
     )
     parser.add_argument(
@@ -88,6 +88,13 @@ def main(argv: list[str] | None = None) -> None:
             [m.kernel_name for m in manifests],
             force=args.force,
         )
+    elif args.target == "musa":
+        from ..targets.musa.build import build_kernels
+
+        if args.kernels or args.device or (args.jobs is not None and args.jobs < 1):
+            raise ValueError("MUSA exports the full MP31 cache and requires a positive job count")
+        build_kernels(output_root, jobs=args.jobs)
+        return
     elif args.target == "cuda":
         from ..targets.cuda.build import build_kernels
 

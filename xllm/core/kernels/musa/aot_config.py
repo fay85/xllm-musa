@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_aot"
@@ -171,6 +172,56 @@ def _forward_config(ratio: int, mode: str) -> dict[str, Any]:
     }
 
 
+def fmha_forward_cache_configs() -> Iterator[dict[str, Any]]:
+    """BF16 H128 GQA4 attention with a local window of (2047, 7)."""
+    for mode in ("dense", "decode"):
+        paged = mode == "decode"
+        base = _forward_config(4, mode)
+        # Short KV sequences fit inside the window. PackGQA switches off beyond 256 queries.
+        for tile_m in (16, 32, 64, 128, 192, 256):
+            consumers = max(1, tile_m // 64)
+            local_masks = (False, True) if paged and tile_m <= 32 else (tile_m > 32,)
+            for local in local_masks:
+                for packed in (True, False) if tile_m == 256 else (True,):
+                    for metadata in (True, False) if paged else (False,):
+                        yield {
+                            **base,
+                            "head_dim_qk": 128,
+                            "head_dim_vo": 128,
+                            "is_causal": False,
+                            "is_local": local,
+                            "is_packgqa": packed,
+                            "has_metadata": metadata,
+                            "tile_m": tile_m,
+                            "stages_k": 3,
+                            "stages_v": 3,
+                            "consumers_qk": consumers,
+                            "consumers_pv": consumers,
+                        }
+
+
+def _metadata_config(mask: str, packed: bool) -> dict[str, Any]:
+    return {
+        "has_cu_seqlens_q": True,
+        "has_cu_seqlens_k": False,
+        "has_seqused_q": False,
+        "has_seqused_k": True,
+        "has_cu_seqlens_k_new": False,
+        "has_leftpad_k": False,
+        "is_causal": mask == "causal",
+        "is_local": mask == "local",
+        "is_packgqa": packed,
+        "element": "mutlass::bfloat16_t",
+        "element_size": 2,
+        "sort": True,
+    }
+
+
+def fmha_metadata_cache_configs() -> Iterator[dict[str, Any]]:
+    for mask, packed in (("causal", True), ("full", True), ("local", True), ("local", False)):
+        yield {**_metadata_config(mask, packed), "head_ratio": 4, "num_warps": 1}
+
+
 def _operator_recipes() -> list[dict[str, Any]]:
     recipes = []
     for ratio in (3, 6, 8):
@@ -190,19 +241,8 @@ def _operator_recipes() -> list[dict[str, Any]]:
             "constant": "kFa3MetadataUri",
             "kind": "metadata",
             "config": {
-                "has_cu_seqlens_q": True,
-                "has_cu_seqlens_k": False,
-                "has_seqused_q": False,
-                "has_seqused_k": True,
-                "has_cu_seqlens_k_new": False,
-                "has_leftpad_k": False,
-                "is_causal": True,
-                "is_local": False,
-                "is_packgqa": True,
+                **_metadata_config("causal", packed=True),
                 "head_ratios": [3, 6, 8],
-                "element": "mutlass::bfloat16_t",
-                "element_size": 2,
-                "sort": True,
                 "num_warps": list(range(1, FA3_METADATA_MAX_WARPS + 1)),
             },
             "arity": 21,

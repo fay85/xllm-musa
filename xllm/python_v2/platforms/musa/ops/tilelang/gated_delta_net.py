@@ -16,7 +16,117 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any
+
 import torch
+
+if TYPE_CHECKING:
+    from xllm.python_v2.platforms.musa.ops.attention.gdn import GdnConfig
+
+
+def _gdn_head_geometry(cfg: GdnConfig) -> tuple[int, int, int, int]:
+    return (
+        cfg.linear_num_key_heads // cfg.tp_size,
+        cfg.linear_num_value_heads // cfg.tp_size,
+        cfg.linear_key_head_dim,
+        cfg.linear_value_head_dim,
+    )
+
+
+def precompile_gdn(cfg: GdnConfig, *, width: int) -> None:
+    from mate.gdn_kernels.tilelang.gdn_kkt_solve import tilelang_kkt_solve
+    from mate.gdn_kernels.tilelang.gdn_l2norm import tilelang_gdn_l2norm
+
+    from . import fused_gated_norm, gdn_packing, gdn_state
+
+    key_heads, value_heads, key_dim, value_dim = _gdn_head_geometry(cfg)
+    key_width, value_width = key_heads * key_dim, value_heads * value_dim
+    state_size = value_width * key_dim
+    fp8 = cfg.weight_quant_method == "fp8"
+    if key_dim == 128:
+        tilelang_kkt_solve(
+            value_heads,
+            key_heads,
+            key_dim,
+            64,
+            qkva_dtype=torch.bfloat16,
+            b_dtype=torch.float32,
+            seqlen_dtype=torch.int32,
+            accum_dtype="float32",
+            is_varlen=True,
+        )
+        tilelang_gdn_l2norm(qkva_dtype=torch.bfloat16, rows_per_block=16, lanes_per_row=4)
+    gdn_packing._pack_prefill_kernel(key_width, value_width, value_heads)
+    if key_dim == value_dim == 128:
+        gdn_packing._prefill_gate_kernel(value_heads)
+        gdn_packing._pack_normalized_prefill_kernel(key_width, value_width, value_heads)
+    if value_dim == 128:
+        norm = fused_gated_norm.fused_gated_norm_fp8_kernel if fp8 else fused_gated_norm.fused_gated_norm_kernel
+        norm(value_heads)
+    gdn_state._gather_state_kernel(state_size, "float32")
+    gdn_state._finalize_state_kernel(state_size, value_width, "float32")
+    gdn_state._copy_state_rows_kernel(state_size, "float32")
+    _prefill_kernel(value_heads, key_heads, key_dim, value_dim, torch.bfloat16, torch.float32, torch.float32)
+
+    history = cfg.linear_conv_kernel_dim - 1 + width - 1
+    gdn_state._copy_state_rows_kernel(history * (2 * key_width + value_width), "bfloat16")
+    if width <= 1:
+        return
+    if value_dim != 128:
+        gdn_state._publish_verify_checkpoints_kernel(state_size, width)
+    elif not fp8:
+        gdn_state._publish_verify_checkpoints_and_norm_kernel(state_size, value_heads, width)
+    else:
+        gdn_state._publish_verify_checkpoints_and_norm_fp8_kernel(state_size, value_heads, width)
+
+
+def precompile_gdn_recurrence(
+    cfg: GdnConfig, width: int, max_requests: int, device: torch.device | None = None
+) -> None:
+    from mate.gdn_kernels.tilelang import gdn_mtp
+
+    from . import gdn_state, gdn_verify_norm_fp8
+
+    geometry = _gdn_head_geometry(cfg)
+    key_heads, heads, key_dim, value_dim = geometry
+    verify = width > 1
+    variants = set()
+    fused_verify = False
+    for batch in range(1, max_requests + 1):
+        if cfg.weight_quant_method == "fp8" and gdn_verify_norm_fp8.can_fuse_gdn_verify_norm_fp8(
+            tp_size=cfg.tp_size, requests=batch, width=width, head_geometry=geometry
+        ):
+            fused_verify = True
+            continue
+        tile, _, rows = gdn_mtp._get_mtp_config(batch, width, heads, value_dim, verify, torch.float32)
+        disable_promotion = gdn_mtp._should_disable_index_type_promotion(
+            batch, width, heads, torch.float32, verify, verify
+        )
+        variants.add((tile, rows, disable_promotion))
+    with torch.musa.device(device) if device is not None else nullcontext():
+        if fused_verify:
+            gdn_verify_norm_fp8._verify_norm_fp8_kernel()
+            gdn_state._publish_verify_checkpoints_kernel(heads * key_dim * value_dim, width)
+        for tile, rows, disable_promotion in sorted(variants):
+            gdn_mtp._get_mtp_fp32_vk_smem_kernel(
+                cache_intermediate_states=verify,
+                seq_len=width,
+                qk_head=key_heads,
+                head=heads,
+                dim_k=key_dim,
+                dim_v=value_dim,
+                input_dtype="bfloat16",
+                output_dtype="bfloat16",
+                dt_bias_dtype="float32",
+                state_dtype="float32",
+                use_qk_l2norm=True,
+                disable_state_update=verify,
+                use_identity_state_indices=False,
+                tile_v=tile,
+                ilp_rows=rows,
+                disable_index_type_promotion=disable_promotion,
+            )
 
 
 def fused_gdn_prefill_post_conv(
@@ -58,26 +168,39 @@ def chunk_gated_delta_rule(
         gdn_l2norm_(k4)
     a = kkt_solve(k=k4, b=beta4, cu_seqlens=cu)
     output, final_state = torch.empty_like(v4), torch.empty_like(initial_state)
-    chunk_size, scale = 64, q.shape[-1] ** -0.5
     inputs = (q4, k4, v4, a, g4, beta4, initial_state, cu, output, final_state)
+    kernel = _prefill_kernel(v.shape[1], q.shape[1], q.shape[-1], v.shape[-1], q.dtype, g.dtype, initial_state.dtype)
+    kernel(*inputs, cu, cu)
+    return output.squeeze(0), final_state
+
+
+def _prefill_kernel(
+    value_heads: int,
+    key_heads: int,
+    key_dim: int,
+    value_dim: int,
+    dtype: torch.dtype,
+    gate_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+) -> Any:
     from mate.gdn_kernels.tilelang.gdn_prefill import tilelang_fused_chunk_gdn_prefill
 
     use_state_indices, use_initial_state_mask = False, False
     # cu placeholders have the post2 ABI's seqlen shape/dtype only in this mode.
-    kernel = tilelang_fused_chunk_gdn_prefill(
-        H=v.shape[1],
-        Hg=q.shape[1],
-        DK=q.shape[-1],
-        DV=v.shape[-1],
-        chunk_size=chunk_size,
-        scale=scale,
+    return tilelang_fused_chunk_gdn_prefill(
+        H=value_heads,
+        Hg=key_heads,
+        DK=key_dim,
+        DV=value_dim,
+        chunk_size=64,
+        scale=key_dim**-0.5,
         accum_dtype="float32",
-        qkva_dtype=q.dtype,
-        g_dtype=g.dtype,
+        qkva_dtype=dtype,
+        g_dtype=gate_dtype,
         b_dtype=torch.float32,
-        h0_dtype=initial_state.dtype,
-        ht_dtype=final_state.dtype,
-        o_dtype=output.dtype,
+        h0_dtype=state_dtype,
+        ht_dtype=state_dtype,
+        o_dtype=dtype,
         seqlen_dtype=torch.int32,
         use_initial_state=True,
         use_state_indices=use_state_indices,
@@ -87,8 +210,6 @@ def chunk_gated_delta_rule(
         is_log_space=True,
         contiguous_states=True,
     )
-    kernel(*inputs, cu, cu)
-    return output.squeeze(0), final_state
 
 
 def fused_recurrent_gated_delta_rule_packed_decode(

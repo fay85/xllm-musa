@@ -15,7 +15,7 @@
 
 All device packs contain the xllm wheel and its matching Mooncake runtime. The
 NPU pack includes the CANN ``opp/vendors`` archive and flash-linear-attention
-wheel; the MUSA pack includes the versioned MATE JIT cache when available.
+wheel. The MUSA pack includes MATE and TileLang kernel caches.
 """
 
 import datetime
@@ -29,7 +29,10 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
+import tempfile
+from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
@@ -524,15 +527,118 @@ def _stage_vendors_archive(base_dir: str, output_dir: str, device: str) -> str:
     return archive_path
 
 
+def _stage_musa_dlpack(pack_dir: str) -> None:
+    """Build the Torch DLPack bridge even when the build host has no visible GPU."""
+    builder = importlib.metadata.distribution("apache-tvm-ffi").locate_file(
+        "tvm_ffi/utils/_build_optional_torch_c_dlpack.py"
+    )
+    if not os.path.isfile(builder):
+        logger.warning("TVM-FFI DLPack builder unavailable, skipping optional MUSA extension")
+        return
+    with tempfile.TemporaryDirectory() as output:
+        subprocess.run([sys.executable, builder, "--build-with-musa", "--output-dir", output], check=True)
+        (library,) = glob.glob(os.path.join(output, "libtorch_c_dlpack_addon_torch*-musa.so"))
+        destination = os.path.join(pack_dir, ".cache", "tvm-ffi")
+        os.makedirs(destination, exist_ok=True)
+        shutil.copy2(library, destination)
+
+
+def _stage_musa_tilelang_cache(base_dir: str, pack_dir: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "xllm/compiler/tilelang_launcher.py",
+            "compile-kernels",
+            "--target",
+            "musa",
+            "--output-root",
+            os.path.abspath(os.path.join(pack_dir, ".cache", "tilelang")),
+        ],
+        cwd=base_dir,
+        check=True,
+    )
+
+
 def _write_musa_pack_env(pack_dir: str) -> None:
-    """Make the bundled MATE JIT cache the default workspace for this pack."""
+    """Use bundled MUSA caches unless explicitly overridden."""
+    from xllm.compiler.tilelang.targets.musa.build import MP31_TARGET
+
+    cache_dir = Path(pack_dir, ".cache")
+    has_dlpack = (cache_dir / "tvm-ffi").is_dir()
+    has_tilelang = (cache_dir / "tilelang").is_dir()
+    digest = hashlib.sha256()
+    for artifact in (cache_dir, *sorted(cache_dir.rglob("*"))):
+        if artifact.is_dir():
+            artifact.chmod(stat.S_IMODE(artifact.stat().st_mode) | 0o555)
+        elif artifact.is_file():
+            artifact.chmod(stat.S_IMODE(artifact.stat().st_mode) | 0o444)
+            digest.update(os.fsencode(artifact.relative_to(cache_dir)) + b"\0")
+            digest.update(_sha256_file(str(artifact)).encode("ascii"))
+
     path = os.path.join(pack_dir, "env.sh")
     with open(path, "w", encoding="utf-8") as script:
         script.write(
-            "#!/usr/bin/env bash\n"
-            'MUSA_XLLM_PACK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
-            'export MATE_WORKSPACE_BASE="${MATE_WORKSPACE_BASE:-$MUSA_XLLM_PACK_ROOT}"\n'
+            """#!/usr/bin/env bash
+_xllm_seed_musa_cache() (
+  umask 077
+  local packed_root="$1" cache_id="$2" cache_home destination staging
+  cache_home="${XDG_CACHE_HOME:-${HOME:?HOME or XDG_CACHE_HOME is required}/.cache}/xllm/musa"
+  destination="$cache_home/$cache_id"
+  mkdir -p -- "$cache_home" || return 1
+  [[ -O "$cache_home" && ! -L "$cache_home" ]] || return 1
+  if [[ ! -d "$destination" ]]; then
+    staging="$(mktemp -d -- "$cache_home/.stage.XXXXXXXX")" || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    cp -R -- "$packed_root/.cache" "$staging/" &&
+      chmod -R u+rwX -- "$staging/.cache" &&
+      mv -Tn -- "$staging" "$destination" || return 1
+  fi
+  [[ -O "$destination" && ! -L "$destination" && -w "$destination/.cache" ]] || return 1
+  printf '%s\\n' "$destination"
+)
+
+MUSA_XLLM_PACK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_xllm_musa_cache_root="$MUSA_XLLM_PACK_ROOT"
+"""
         )
+        defaults = ['-z "${MATE_WORKSPACE_BASE:-}"']
+        if has_dlpack:
+            defaults.append('-z "${TVM_FFI_CACHE_DIR:-}"')
+        if has_tilelang:
+            defaults.append('-z "${TILELANG_CACHE_DIR:-}"')
+        default_required = " || ".join(defaults)
+        cache_paths = [".cache"]
+        if (cache_dir / "mate").is_dir():
+            cache_paths.append(".cache/mate")
+        if has_dlpack:
+            cache_paths.append(".cache/tvm-ffi")
+        if has_tilelang:
+            cache_paths.append(".cache/tilelang")
+        read_only = " || ".join(f'! -w "$MUSA_XLLM_PACK_ROOT/{path}"' for path in cache_paths)
+        script.write(
+            f"if [[ {read_only} ]] && [[ {default_required} ]]; then\n"
+            f'  if ! _xllm_musa_cache_root="$(_xllm_seed_musa_cache "$MUSA_XLLM_PACK_ROOT" {digest.hexdigest()})"; then\n'
+            '    echo "Could not initialize the xLLM MUSA cache under XDG_CACHE_HOME or HOME" >&2\n'
+            "    unset _xllm_musa_cache_root\n"
+            "    unset -f _xllm_seed_musa_cache\n"
+            "    return 1\n"
+            "  fi\n"
+            "fi\n"
+            'export MATE_WORKSPACE_BASE="${MATE_WORKSPACE_BASE:-$_xllm_musa_cache_root}"\n'
+        )
+        if has_dlpack:
+            script.write('export TVM_FFI_CACHE_DIR="${TVM_FFI_CACHE_DIR:-$_xllm_musa_cache_root/.cache/tvm-ffi}"\n')
+        if has_tilelang:
+            script.write(
+                'if [[ -z "${TILELANG_CACHE_DIR:-}" ]]; then\n'
+                '  export TILELANG_CACHE_DIR="$_xllm_musa_cache_root/.cache/tilelang"\n'
+                '  if [[ -z "${TILELANG_DEFAULT_TARGET:-}" ]]; then\n'
+                f"    export TILELANG_DEFAULT_TARGET='{MP31_TARGET}'\n"
+                "  fi\n"
+                "fi\n"
+            )
+        script.write("unset _xllm_musa_cache_root\nunset -f _xllm_seed_musa_cache\n")
     os.chmod(path, 0o755)
 
 
@@ -607,6 +713,8 @@ def collect_xllm_release_pack(
         flash_wheel = ""
         if device == "musa":
             _stage_musa_mate_jit_cache(pack_dir, cmake_dir)
+            _stage_musa_dlpack(pack_dir)
+            _stage_musa_tilelang_cache(base_dir, pack_dir)
             _write_musa_pack_env(pack_dir)
         if device == "npu":
             ops_dir = os.path.join(base_dir, "third_party", "xllm_ops")

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -268,6 +269,28 @@ class MusaExecutor:
     def _warmup_attention(self) -> None:
         if self._attention_warmed_up:
             return
+        if self._is_draft:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                draft = pool.submit(self._precompile_draft_kernels)
+                self._warmup_fa3()
+                draft.result()
+        else:
+            self._warmup_fa3()
+        self._attention_warmed_up = True
+
+    def _precompile_draft_kernels(self) -> None:
+        if self.model.device.type != "musa":
+            return
+        from xllm.python_v2.platforms.musa.ops.tilelang.paged_cache import precompile_paged_cache
+
+        key = self._kv_caches[0].key
+        if key is None:
+            raise ValueError("Draft warmup requires bound KV caches")
+        with torch.musa.device(key.device):
+            precompile_paged_cache(*self.model.cfg.head_split(), self.model.cfg.head_dim, self.model.dtype, key.dtype)
+            self.model.precompile_draft_kernels()
+
+    def _warmup_fa3(self) -> None:
         from xllm.python_v2.platforms.musa.models.qwen3 import Qwen3Attention
         from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention
         from xllm.python_v2.platforms.musa.models.qwen3_vl import Qwen3VLVisionAttention
@@ -324,7 +347,6 @@ class MusaExecutor:
                 "No supported FA3 attention layers found in %s; model warmup will still run",
                 tuple(type(model).__name__ for model in self.executor.models.values()),
             )
-        self._attention_warmed_up = True
 
     @torch.inference_mode()
     def execute(self, request: RuntimeInput) -> object:

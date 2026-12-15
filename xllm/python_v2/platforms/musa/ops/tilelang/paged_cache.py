@@ -63,6 +63,16 @@ def _store_kernel(heads: int, head_dim: int, dtype: str, cache_dtype: str, slot_
     return _kernel
 
 
+def precompile_paged_cache(
+    heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype, cache_dtype: torch.dtype
+) -> None:
+    _store_kernel(
+        kv_heads, head_dim, str(dtype).removeprefix("torch."), str(cache_dtype).removeprefix("torch."), "int32"
+    )
+    if cache_dtype == torch.float8_e4m3fn:
+        _query_cast_kernel(heads, head_dim)
+
+
 def store_paged_cache(
     slot_mapping: torch.Tensor,
     keys: torch.Tensor,

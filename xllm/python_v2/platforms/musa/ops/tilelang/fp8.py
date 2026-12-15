@@ -67,7 +67,7 @@ def _quantize_kernel(hidden_size: int, is_swiglu: bool = False, vector_width: in
                         T.min(448.0, T.max(-448.0, values[i] / scale)), "float8_e4m3fn"
                     )
 
-    return tilelang.compile(_kernel, target="musa", pass_configs=_PASS_CONFIG)
+    return tilelang.compile(_kernel, pass_configs=_PASS_CONFIG)
 
 
 def quantize_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
