@@ -19,6 +19,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -819,8 +820,18 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
   }
 
   // Chunked prefill: compute min(remaining, max_chunk, budget).
-  const size_t max_tokens_per_chunk =
-      options_.max_tokens_per_chunk_for_prefill();
+  // When active decode sequences are waiting, cap per-sequence prefill chunk
+  // without shrinking total batch budget (preserving C=1 full 16K prefill and
+  // multi-request short-delta coalescing on greedy workloads).
+  static const int64_t decode_aware_chunk = []() {
+    const char* e = std::getenv("XLLM_VLM_PREFILL_CHUNK_WITH_DECODE");
+    return (e && e[0]) ? std::strtoll(e, nullptr, 10) : int64_t{0};
+  }();
+  size_t max_tokens_per_chunk = options_.max_tokens_per_chunk_for_prefill();
+  if (decode_aware_chunk > 0 && !state.decode_queue.empty()) {
+    max_tokens_per_chunk = std::min<size_t>(
+        max_tokens_per_chunk, static_cast<size_t>(decode_aware_chunk));
+  }
   size_t num_tokens = seq->num_tokens();
   size_t assume_max = std::min(max_tokens_per_chunk, remaining_budget);
   num_tokens = std::min(assume_max, num_tokens);
@@ -1189,14 +1200,65 @@ void SchedulerPolicy::schedule_decode_from_queue(
   std::vector<std::shared_ptr<Request>> deferred;
   // Put deferred requests back on every exit path (the loop below has early
   // returns); the priority queue re-heapifies on push, so order is preserved.
+  // Isolate >41216 long-context decode sequences from <=41216 short-context
+  // decode batches so a single long-tail prompt never forces short peers onto
+  // >41K indexer scans or long-capacity MUSA Graphs. Anti-starvation guarantees
+  // long sequences run at least once every (max_defer + 1) decode ticks.
+  static const int64_t long_isolate_thresh = []() {
+    const char* e = std::getenv("XLLM_VLM_DECODE_LONG_ISOLATE_THRESH");
+    return (e && e[0]) ? std::strtoll(e, nullptr, 10) : int64_t{41216};
+  }();
+  static const int64_t long_max_defer = []() {
+    const char* e = std::getenv("XLLM_VLM_DECODE_LONG_MAX_DEFER");
+    return (e && e[0]) ? std::max<int64_t>(0, std::strtoll(e, nullptr, 10))
+                       : int64_t{2};
+  }();
+  auto is_long_decode_req = [&](const std::shared_ptr<Request>& req) -> bool {
+    if (long_isolate_thresh <= 0 || !req) {
+      return false;
+    }
+    for (const auto& seq : req->sequences()) {
+      if (seq && !seq->finished() &&
+          static_cast<int64_t>(seq->num_tokens() +
+                               state.min_speculative_tokens_required) >
+              long_isolate_thresh) {
+        return true;
+      }
+    }
+    return false;
+  };
+  int8_t batch_polarity =
+      (long_isolate_thresh > 0 && long_decode_defer_streak_ >= long_max_defer)
+          ? int8_t{1}
+          : int8_t{0};
+  bool forced_long_pass = (batch_polarity > 0);
+  bool deferred_any_long = false;
+  bool admitted_any_long = false;
+  size_t initial_running_reqs = state.running_requests.size();
+
   struct DeferredRestore {
     RequestPriorityQueue* queue;
     std::vector<std::shared_ptr<Request>>* deferred;
+    int64_t* defer_streak;
+    bool* admitted_long;
+    bool* deferred_long;
     ~DeferredRestore() {
       for (auto& r : *deferred) queue->push(r);
+      if (*admitted_long) {
+        *defer_streak = 0;
+      } else if (*deferred_long) {
+        ++(*defer_streak);
+      } else {
+        *defer_streak = 0;
+      }
     }
-  } deferred_restore{queue, &deferred};
+  } deferred_restore{queue,
+                     &deferred,
+                     &long_decode_defer_streak_,
+                     &admitted_any_long,
+                     &deferred_any_long};
 
+  for (int pass = 0; pass < 2; ++pass) {
   while (!queue->empty() &&
          budget.remaining_token_budget >
              static_cast<size_t>(state.min_speculative_tokens_required) &&
@@ -1206,6 +1268,23 @@ void SchedulerPolicy::schedule_decode_from_queue(
     if (collect_terminal(request, state, finished)) {
       queue->pop_top();
       continue;
+    }
+
+    if (long_isolate_thresh > 0) {
+      const bool req_is_long = is_long_decode_req(request);
+      if (batch_polarity == 0) {
+        batch_polarity = req_is_long ? int8_t{1} : int8_t{-1};
+      } else if ((batch_polarity > 0) != req_is_long) {
+        queue->pop_top();
+        deferred.emplace_back(request);
+        if (req_is_long) {
+          deferred_any_long = true;
+          LOG_FIRST_N(INFO, 4)
+              << "V41_DECODE_LONG_ISOLATED thresh=" << long_isolate_thresh
+              << " defer_streak=" << long_decode_defer_streak_;
+        }
+        continue;
+      }
     }
 
     // Adapter-affinity gate: skip requests that would over-diversify the
@@ -1409,6 +1488,9 @@ void SchedulerPolicy::schedule_decode_from_queue(
       request->record_first_batched_time();
       request->mark_first_scheduled(state.scheduled_timestamp);
       state.running_requests.emplace_back(request);
+      if (long_isolate_thresh > 0 && batch_polarity > 0) {
+        admitted_any_long = true;
+      }
       mark_dp_running(request, state);
       if (gate.enabled) {
         const uint64_t admitted_aid =
@@ -1509,6 +1591,18 @@ void SchedulerPolicy::schedule_decode_from_queue(
                                    allocated_estimate_latency,
                                    /*budget_exhausted=*/false);
     break;
+  }
+  if (forced_long_pass && !admitted_any_long &&
+      state.running_requests.size() == initial_running_reqs &&
+      !deferred.empty()) {
+    for (auto& r : deferred) queue->push(r);
+    deferred.clear();
+    forced_long_pass = false;
+    batch_polarity = 0;
+    long_decode_defer_streak_ = 0;
+    continue;
+  }
+  break;
   }
 
   // gate.size() is the number of distinct adapters admitted in this batch.

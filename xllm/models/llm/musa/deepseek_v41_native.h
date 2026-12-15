@@ -137,6 +137,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     decode_41216_bucket_ =
         util::get_bool_env("XLLM_DSV41_DECODE_41216_BUCKET", false);
     CHECK(!decode_41216_bucket_ || full_decode_graph_);
+    decode_long_buckets_ =
+        decode_41216_bucket_ &&
+        util::get_bool_env("XLLM_DSV41_DECODE_LONG_BUCKETS", true);
     if (static_decode_) {
       CHECK(!native_dspark_ ||
             (selective_spec_commit_ &&
@@ -411,7 +414,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                            : std::function<void()>{},
           decode_3072_bucket_,
           decode_21504_bucket_,
-          decode_41216_bucket_);
+          decode_41216_bucket_,
+          decode_long_buckets_);
       CHECK(native_dspark_ || args_.layers_to_capture().empty());
       LOG(INFO) << "Native V4.1 fixed-capacity Decode/verify enabled, graph="
                 << full_decode_graph_ << ", B=1.." << (dp_size() > 1 ? 8 : 64)
@@ -419,6 +423,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 << (decode_3072_bucket_ ? "512/3072/4096" : "512/4096")
                 << (decode_21504_bucket_ ? "/21504" : "")
                 << (decode_41216_bucket_ ? "/33792/34816/41216" : "")
+                << (decode_long_buckets_ ? "/65536/114688/163840(lazy)" : "")
                 << "; Prefill stays eager";
     }
     if (!args_.layers_to_capture().empty()) {
@@ -4320,6 +4325,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   bool decode_3072_bucket_ = false;
   bool decode_21504_bucket_ = false;
   bool decode_41216_bucket_ = false;
+  bool decode_long_buckets_ = false;
   bool full_decode_graph_ = false;
   bool replicated_attention_ = false;
   bool owner_attention_ = false;

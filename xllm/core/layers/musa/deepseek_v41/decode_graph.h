@@ -69,19 +69,22 @@ class DeepseekV41DecodeGraph final {
       std::function<void()> communication_capture_boundary = {},
       bool enable_3072_bucket = false,
       bool enable_21504_bucket = false,
-      bool enable_41216_bucket = false)
+      bool enable_41216_bucket = false,
+      bool enable_long_buckets = false)
       : communication_capture_boundary_(
             std::move(communication_capture_boundary)),
         ratios_(std::move(ratios)),
         enable_3072_bucket_(enable_3072_bucket),
         enable_21504_bucket_(enable_21504_bucket),
-        enable_41216_bucket_(enable_41216_bucket) {}
+        enable_41216_bucket_(enable_41216_bucket),
+        enable_long_buckets_(enable_long_buckets) {}
 
   int64_t capacity_for(int64_t length) const {
     return deepseek_v41_decode_capacity(length,
                                         enable_3072_bucket_,
                                         enable_21504_bucket_,
-                                        enable_41216_bucket_);
+                                        enable_41216_bucket_,
+                                        enable_long_buckets_);
   }
 
   bool supports_length(int64_t length) const {
@@ -96,7 +99,8 @@ class DeepseekV41DecodeGraph final {
     return deepseek_v41_decode_capacity(input.context_length,
                                         enable_3072_bucket_,
                                         enable_21504_bucket_,
-                                        enable_41216_bucket_);
+                                        enable_41216_bucket_,
+                                        enable_long_buckets_);
   }
 
   bool has_captured(const DeepseekV41DecodeInputs& input) const {
@@ -563,6 +567,10 @@ class DeepseekV41DecodeGraph final {
     }
     LOG(INFO) << "V41_W5Q_DECODE_GRAPH_GREEDY_HEAD_CAPTURED capacity=" << capacity
               << " rows=" << entry.input.tokens.numel();
+    if (capacity > 41216) {
+      LOG_FIRST_N(INFO, 4) << "V41_DECODE_LONG_BUCKET_CAPTURED capacity="
+                           << capacity << " rows=" << entry.input.tokens.numel();
+    }
   }
 
   std::function<void()> communication_capture_boundary_;
@@ -570,6 +578,7 @@ class DeepseekV41DecodeGraph final {
   const bool enable_3072_bucket_;
   const bool enable_21504_bucket_;
   const bool enable_41216_bucket_;
+  const bool enable_long_buckets_;
   std::optional<c10::musa::MUSAStream> capture_stream_;
   // Deterministic, zero-sync LRU eviction before capturing a new graph.
   // Because TP/EP ranks execute identical Key lookup sequences, entry count and
