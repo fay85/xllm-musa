@@ -1076,6 +1076,8 @@ def test_all_gather_materializes_strided_activations(monkeypatch: pytest.MonkeyP
 @pytest.mark.parametrize("dim", [0, 1])
 def test_all_gather_keeps_contiguous_input_buffer(monkeypatch: pytest.MonkeyPatch, dim: int) -> None:
     value = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    if dim == 1:
+        value = value.unsqueeze(0)
     group = _FakeGroup(0, 2)
     monkeypatch.setattr(collectives, "_require_group", lambda tensor, name: group)
 
@@ -1091,7 +1093,10 @@ def test_all_gather_keeps_contiguous_input_buffer(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(dist, "all_gather", gather)
     monkeypatch.setattr(dist, "all_gather_into_tensor", gather_rows)
     result = collectives.all_gather(value, dim, 2, "cp")
-    torch.testing.assert_close(result, torch.cat((value, value + 100), dim=dim))
+    expected = torch.cat((value, value + 100), dim=dim)
+    torch.testing.assert_close(result, expected)
+    gathered = collectives.gather(value, dim, 2, "cp")
+    torch.testing.assert_close(gathered, expected)
 
 
 @pytest.mark.parametrize("global_rank", [0, 3, 4, 7])

@@ -1068,21 +1068,36 @@ def _(x: torch.Tensor, group_name: str = "tp") -> None:
     return None
 
 
+def _gather_contiguous(
+    x: torch.Tensor, dim: int, world_size: int, group: ProcessGroup
+) -> torch.Tensor:
+    """Gather rows directly, including batch-one sequences without a final cat."""
+    normalized_dim = dim if dim >= 0 else x.dim() + dim
+    if not 0 <= normalized_dim < x.dim():
+        raise IndexError(f"invalid gather dimension {dim} for rank-{x.dim()} tensor")
+    batch_one = normalized_dim == 1 and x.shape[0] == 1
+    if normalized_dim == 0 or batch_one:
+        rows = (x.squeeze(0) if batch_one else x).contiguous()
+        output = rows.new_empty((rows.shape[0] * world_size, *rows.shape[1:]))
+        dist.all_gather_into_tensor(output, rows, group=group)
+        return output.unsqueeze(0) if batch_one else output
+    x = x.contiguous()
+    chunks = [torch.empty_like(x) for _ in range(world_size)]
+    dist.all_gather(chunks, x, group=group)
+    return torch.cat(chunks, dim=dim)
+
+
 @torch.library.custom_op("xllm_ops::all_gather", mutates_args=())
 def all_gather(x: torch.Tensor, dim: int, world_size: int, group_name: str = "tp") -> torch.Tensor:
     group = _require_group(x, group_name)
     if group.size() != world_size:
         raise RuntimeError(f"{group_name} world-size mismatch: expected {world_size}, got {group.size()}")
+    # Keep the existing row fast path free of extra helper dispatch.
     if dim == 0:
         output = x.new_empty((x.shape[0] * world_size, *x.shape[1:]))
         dist.all_gather_into_tensor(output, x.contiguous(), group=group)
         return output
-    # Non-row gathers can receive strided inputs. HCCL requires contiguous
-    # buffers; contiguous() reuses storage when the input is already contiguous.
-    x = x.contiguous()
-    chunks = [torch.empty_like(x) for _ in range(world_size)]
-    dist.all_gather(chunks, x, group=group)
-    return torch.cat(chunks, dim=dim)
+    return _gather_contiguous(x, dim, world_size, group)
 
 
 @all_gather.register_fake
@@ -1253,9 +1268,7 @@ def gather(x: torch.Tensor, dim: int, world_size: int, group_name: str) -> torch
     group = _require_group(x, group_name)
     if group.size() != world_size:
         raise RuntimeError(f"{group_name} world-size mismatch: expected {world_size}, got {group.size()}")
-    chunks = [torch.empty_like(x) for _ in range(world_size)]
-    dist.all_gather(chunks, x.contiguous(), group=group)
-    return torch.cat(chunks, dim=dim)
+    return _gather_contiguous(x, dim, world_size, group)
 
 
 @gather.register_fake
