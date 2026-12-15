@@ -9,6 +9,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch_musa/csrc/core/MUSACachingAllocator.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -140,6 +141,7 @@ class DeepseekV41DraftGraph final {
     DeepseekV41DraftInputs input;
     torch::Tensor output;
     std::unique_ptr<MusaGraphHandle> graph;
+    uint64_t last_used = 0;
   };
   // {num_reqs, total_tokens, bucketed_table_cols}
   using Key = std::tuple<int64_t, int64_t, int64_t, int64_t>;
@@ -179,6 +181,7 @@ class DeepseekV41DraftGraph final {
       it = entries_.emplace(key, std::move(entry)).first;
     }
     Entry& entry = *it->second;
+    entry.last_used = ++use_counter_;
     CHECK_EQ(entry.input.tokens.device(), tokens.device());
     CHECK(tokens.scalar_type() == torch::kInt32 ||
           tokens.scalar_type() == torch::kInt64);
@@ -234,6 +237,9 @@ class DeepseekV41DraftGraph final {
     const auto& capture_stream = capture_stream_.value();
     original.synchronize();
     capture_stream.synchronize();
+    if (!keep_existing) {
+      evict_lru_before_capture(&entry);
+    }
     c10::musa::MUSACachingAllocator::emptyCache();
     {
       c10::StreamGuard guard(capture_stream.unwrap());
@@ -283,7 +289,50 @@ class DeepseekV41DraftGraph final {
 
   std::function<void()> communication_capture_boundary_;
   std::optional<c10::musa::MUSAStream> capture_stream_;
+  void evict_lru_before_capture(const Entry* keep_entry) {
+    static const int64_t max_entries = []() {
+      const char* e = std::getenv("XLLM_DSV41_DRAFT_GRAPH_MAX_ENTRIES");
+      return (e && e[0]) ? std::strtoll(e, nullptr, 10) : int64_t{48};
+    }();
+    if (max_entries <= 0) {
+      return;
+    }
+    auto count_captured = [&]() -> int64_t {
+      int64_t n = 0;
+      for (const auto& kv : entries_) {
+        if (kv.second && kv.second->graph != nullptr) {
+          ++n;
+        }
+      }
+      return n;
+    };
+    while (count_captured() >= max_entries) {
+      auto victim = entries_.end();
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (!it->second || it->second.get() == keep_entry ||
+            it->second->graph == nullptr) {
+          continue;
+        }
+        if (victim == entries_.end() ||
+            it->second->last_used < victim->second->last_used) {
+          victim = it;
+        }
+      }
+      if (victim == entries_.end()) {
+        break;
+      }
+      const Key vkey = victim->first;
+      victim->second->graph->reset();
+      entries_.erase(victim);
+      LOG(INFO) << "V41_DRAFT_GRAPH_LRU_EVICT reqs=" << std::get<0>(vkey)
+                << " rows=" << std::get<1>(vkey)
+                << " cols=" << std::get<2>(vkey)
+                << " remaining=" << count_captured();
+    }
+  }
+
   std::optional<c10::musa::MempoolId_t> pool_;
+  uint64_t use_counter_ = 0;
   std::map<Key, std::unique_ptr<Entry>> entries_;
 };
 
