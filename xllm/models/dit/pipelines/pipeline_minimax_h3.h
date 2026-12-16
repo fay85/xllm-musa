@@ -334,14 +334,13 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       }
     }
 
-    // 4. Prepare noise and Patchify
-    std::pair<torch::Tensor, torch::Tensor> noise = prepare_noise(
+    // 4. Prepare generated noise and pack video rows.
+    auto [video_noise, audio_rows] = prepare_noise(
         latent_frames, latent_height, latent_width, audio_latents, generator);
-    torch::Tensor video_rows = patchify_video(noise.first);
+    torch::Tensor video_rows = patchify_video(video_noise);
     if (condition_rows.defined()) {
       video_rows = torch::cat({condition_rows, video_rows}, 1);
     }
-    torch::Tensor audio_rows = patchify_audio(noise.second);
     if (audio_condition_rows.defined() && audio_condition_rows.size(1) > 0) {
       audio_rows = torch::cat({audio_condition_rows, audio_rows}, 1);
     }
@@ -1473,26 +1472,19 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       int64_t latent_width,
       int64_t audio_latents,
       torch::Generator& generator) const {
-    const int64_t video_values =
-        video_latent_channels_ * latent_frames * latent_height * latent_width;
-    const int64_t audio_values =
-        audio_channels_ * audio_latent_channels_ * audio_latents;
-    torch::Tensor noise = torch::randn(
-        {video_values + audio_values},
+    const torch::TensorOptions noise_options =
+        torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+    torch::Tensor video_noise = torch::randn(
+        {1, video_latent_channels_, latent_frames, latent_height, latent_width},
         generator,
-        torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
-    torch::Tensor video = noise.slice(0, 0, video_values)
-                              .view({1,
-                                     video_latent_channels_,
-                                     latent_frames,
-                                     latent_height,
-                                     latent_width})
-                              .to(options_.device());
-    torch::Tensor audio =
-        noise.slice(0, video_values)
-            .view({audio_channels_, audio_latent_channels_, audio_latents})
-            .to(options_.device());
-    return {video, audio};
+        noise_options);
+    torch::Tensor audio_rows =
+        torch::randn({audio_channels_ * audio_latents, audio_latent_channels_},
+                     generator,
+                     noise_options)
+            .unsqueeze(/*dim=*/0);
+    return {video_noise.to(options_.device()),
+            audio_rows.to(options_.device())};
   }
 
   ReferenceData prepare_reference_data(const DiTForwardInput& input,
@@ -1803,12 +1795,6 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
         .reshape({batch_size,
                   frames * height / patch_h_ * width / patch_w_,
                   channels * patch_h_ * patch_w_})
-        .contiguous();
-  }
-
-  torch::Tensor patchify_audio(const torch::Tensor& latent) const {
-    return latent.permute({0, 2, 1})
-        .reshape({1, -1, audio_latent_channels_})
         .contiguous();
   }
 
