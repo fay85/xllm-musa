@@ -203,7 +203,10 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
         "architecture": "mp31",
         "cxx11_abi": torch.compiled_with_cxx11_abi(),
         "build_sha256": _hash_inputs(
-            {name: Path(__file__).parent / name for name in ("build.py", "aot_config.py", "aot_bundle.py")}
+            {
+                name: Path(__file__).parent / name
+                for name in ("build.py", "aot_config.py", "aot_bundle.py", "fmha_fwd_fp8_contig_gqa6_gate_quant.mu")
+            }
         ),
         "fused_moe_source_sha256": _hash_input(Path(__file__).parent / "triton_kernel/fused_moe.py"),
         "profile": PROFILE,
@@ -450,7 +453,9 @@ def _build_mate_operators(
     from mate.jit import build_jit_specs
     from mate.jit import env as jit_env
     from mate.jit.attention.fmha.fmha_combine import gen_fmha_fwd_combine_spec
-    from mate.jit.attention.fmha.fmha_fwd import gen_fmha_fwd_spec
+    from mate.jit.attention.fmha.fmha_fwd import _get_fmha_fwd_extra_cuda_cflags, gen_fmha_fwd_spec
+    from mate.jit.attention.fmha.fmha_utils import fmha_extra_include_paths
+    from mate.jit.core import gen_jit_spec
     from mate.jit.gemm_ops import gen_gemm_ops_spec
 
     cache = jit_env.MATE_JIT_DIR
@@ -462,7 +467,9 @@ def _build_mate_operators(
     specs = []
     assets = {}
     mate_recipes = [
-        recipe for recipe in OPERATOR_RECIPES if recipe["kind"] in (*generators, "metadata", "bmm", "moe_gemm")
+        recipe
+        for recipe in OPERATOR_RECIPES
+        if recipe["kind"] in (*generators, "fp8_gate_quant_forward", "metadata", "bmm", "moe_gemm")
     ]
     for recipe in mate_recipes:
         config = {**recipe["config"], "func_name": recipe["name"]}
@@ -471,6 +478,13 @@ def _build_mate_operators(
             assets[recipe["name"]] = {"kernel.o": kernel}
         elif recipe["kind"] == "bmm":
             original = gen_gemm_ops_spec()
+        elif recipe["kind"] == "fp8_gate_quant_forward":
+            original = gen_jit_spec(
+                name=recipe["name"],
+                sources=[Path(__file__).parent / "fmha_fwd_fp8_contig_gqa6_gate_quant.mu"],
+                extra_cuda_cflags=_get_fmha_fwd_extra_cuda_cflags({"element": "mutlass::float_e4m3_t"}),
+                extra_include_paths=fmha_extra_include_paths(),
+            )
         elif recipe["kind"] == "metadata":
             original = _metadata_spec(recipe)
         else:

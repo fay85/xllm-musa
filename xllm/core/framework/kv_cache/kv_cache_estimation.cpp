@@ -154,6 +154,10 @@ int64_t scale_slot_size(const ModelArgs& model_args,
   if (options.kv_cache_dtype == "auto") {
     return 0;
   }
+  if (Platform::supports_unscaled_fp8_kv_cache() &&
+      options.kv_cache_dtype == "fp8_e4m3") {
+    return 0;
+  }
   if (model_args.enable_mla()) {
     // SFA C8 folds per-tile fp32 scales into the packed KV byte tensor
     // (kv_slot_size already counts them). Advertising an extra scale slot

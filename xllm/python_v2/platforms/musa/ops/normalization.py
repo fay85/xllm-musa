@@ -157,6 +157,34 @@ def rms_norm_gated_fp8(
     return quantized.view(rows, heads * 128), scales
 
 
+def fast_rms_norm_gated_fp8(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fast native MUSA gated RMSNorm + FP8 quant for GDN prefill/decode."""
+    rows, heads = x.shape[:2]
+    if (
+        x.device.type == "musa"
+        and x.ndim == 3
+        and x.shape[-1] == 128
+        and z.shape == x.shape
+        and x.dtype == torch.bfloat16
+        and z.dtype == x.dtype
+        and weight.dtype == x.dtype
+        and weight.shape == (128,)
+        and x.is_contiguous()
+        and z.stride(-1) == 1
+        and z.stride(0) % 4 == 0
+        and z.stride(1) % 4 == 0
+        and weight.is_contiguous()
+        and x.data_ptr() % 8 == 0
+        and z.data_ptr() % 8 == 0
+        and weight.data_ptr() % 8 == 0
+    ):
+        quantized, scales = torch.ops.xllm_ops.fused_gated_rms_norm_quant_fp8(x.view(rows * heads, 128), z, weight, eps)
+        return quantized.view(rows, heads * 128), scales.view(rows, heads)
+    return rms_norm_gated_fp8(x, z, weight, eps)
+
+
 class GemmaRMSNorm(nn.Module):
     """Checkpoint-compatible additive-gamma RMSNorm."""
 

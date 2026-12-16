@@ -224,6 +224,25 @@ torch::Tensor causal_conv1d(const torch::Tensor& x,
                             int64_t pad_slot_id,
                             int64_t run_mode);
 
+bool causal_conv1d_mtp_verify_with_projection_supported(
+    int64_t batch,
+    int64_t seq_len,
+    int64_t conv_width,
+    torch::ScalarType dtype,
+    const torch::Tensor& proj_input,
+    const torch::Tensor& proj_weight);
+
+void causal_conv1d_mtp_verify_with_projection(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    torch::Tensor conv_state,
+    const torch::Tensor& cache_indices,
+    const torch::Tensor& num_accepted_tokens,
+    torch::Tensor output,
+    const torch::Tensor& proj_input,
+    const torch::Tensor& proj_weight,
+    torch::Tensor proj_output);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gdn_prefill_conv_norm(
     const torch::Tensor& input,
     const torch::Tensor& weight,

@@ -86,11 +86,47 @@ def quantize_swiglu_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 256:
         raise ValueError("MUSA FP8 SwiGLU requires packed BF16 gate/up groups divisible by 128")
     x = x.contiguous()
+    if x.device.type == "musa" and x.data_ptr() % 16 == 0:
+        return torch.ops.xllm_ops.fused_swiglu_quant_fp8(x, 128)
     hidden = x.shape[1] // 2
     quantized = torch.empty((x.shape[0], hidden), dtype=torch.float8_e4m3fn, device=x.device)
     scales = torch.empty((x.shape[0], hidden // 128), dtype=torch.float32, device=x.device)
     _quantize_kernel(hidden, True, 8 if x.shape[0] >= 128 else 4)(x, quantized, scales)
     return quantized, scales
+
+
+def _can_use_fp8_skinny_gemm(
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    output: torch.Tensor,
+) -> bool:
+    rows, k = quantized.shape
+    cols = weight.shape[0]
+    k_blocks = k // 128
+    return (
+        quantized.device.type == "musa"
+        and quantized.dtype == torch.float8_e4m3fn
+        and weight.dtype == torch.float8_e4m3fn
+        and scales.dtype == torch.float32
+        and weight_scales.dtype == torch.float32
+        and output.dtype == torch.bfloat16
+        and 1 <= rows <= 8
+        and k % 512 == 0
+        and k_blocks <= 160
+        and cols >= 65536
+        and cols % 16 == 0
+        and scales.shape == (rows, k_blocks)
+        and weight_scales.shape == ((cols + 127) // 128, k_blocks)
+        and quantized.is_contiguous()
+        and weight.is_contiguous()
+        and scales.is_contiguous()
+        and weight_scales.is_contiguous()
+        and output.is_contiguous()
+        and quantized.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    )
 
 
 def fp8_linear_quantized(
@@ -101,11 +137,14 @@ def fp8_linear_quantized(
     *,
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Consume already quantized row groups using the existing MATE GEMM."""
+    """Consume already quantized row groups using Skinny FP8 or MATE GEMM."""
     from mate.deep_gemm import fp8_gemm_nt
 
     if output is None:
         output = torch.empty((quantized.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=quantized.device)
+    if _can_use_fp8_skinny_gemm(quantized, scales, weight, weight_scales, output):
+        torch.ops.xllm_ops.fp8_skinny_gemm(quantized, weight, scales, weight_scales, output)
+        return output
     fp8_gemm_nt((quantized, scales), (weight, weight_scales), output, backend="mudnn")
     return output
 

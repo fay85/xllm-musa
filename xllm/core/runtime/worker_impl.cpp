@@ -632,6 +632,15 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   // "auto" (default): cache dtype aligns with model dtype (no quantization)
   // "int8": enables INT8 quantization
   const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
+  const bool fp8_kv_cache = Platform::supports_unscaled_fp8_kv_cache() &&
+                            options_.kv_cache_dtype() == "fp8_e4m3";
+  const torch::ScalarType fp8_kv_dtype = torch::kFloat8_e4m3fn;
+  if (fp8_kv_cache) {
+    LOG(INFO) << "FP8 KV cache enabled for full-attention K/V, storage="
+              << options_.kv_cache_dtype()
+              << ". Query and newly written K/V are cast to FP8 at the FA3 "
+                 "boundary with descale 1.";
+  }
 
   bool enable_indexer_cache_quant =
       ::xllm::KVCacheConfig::get_instance().indexer_cache_dtype() == "int8";
@@ -696,6 +705,8 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .layer_cache_owned(std::move(layer_cache_owned))
       .indexer_cache_enabled_layers(std::move(indexer_cache_enabled_layers))
       .enable_kv_cache_quant(enable_kv_cache_quant)
+      .fp8_kv_cache(fp8_kv_cache)
+      .fp8_kv_dtype(fp8_kv_dtype)
       .enable_indexer_cache_quant(enable_indexer_cache_quant)
       .tensor_allocator(std::move(tensor_allocator))
       .block_size(options_.block_size())
@@ -1310,9 +1321,20 @@ ForwardInput WorkerImpl::update_input_by_last_step_output(
                                    last_step_output_.sample_output.next_tokens,
                                    /*synchronize_stream=*/true);
 #elif defined(USE_MUSA)
-  xllm::kernel::musa::replace_token(inputs.token_ids,
-                                    last_step_output_.sample_output.next_tokens,
-                                    /*synchronize_stream=*/false);
+  if (compute_stream_ != nullptr) {
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    CHECK(compute_stream_->wait_event(inputs.metadata_ready_event))
+        << "failed to wait input metadata ready event before replace_token";
+    xllm::kernel::musa::replace_token(
+        inputs.token_ids,
+        last_step_output_.sample_output.next_tokens,
+        /*synchronize_stream=*/false);
+  } else {
+    xllm::kernel::musa::replace_token(
+        inputs.token_ids,
+        last_step_output_.sample_output.next_tokens,
+        /*synchronize_stream=*/false);
+  }
 #elif defined(USE_MLU)
   kernel::mlu::bangc::replace_token(
       inputs.token_ids, last_step_output_.sample_output.next_tokens);
@@ -1889,10 +1911,11 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
   CHECK(prepare_stream.wait_event(input.metadata_ready_event))
       << "failed to wait input metadata ready event on worker prepare stream";
 
-#if defined(USE_NPU)
   const bool upload_packed_input =
+      Platform::supports_packed_input_preupload() &&
       !input.device_tensors_ready && input.input_host_buffer_has_layout &&
-      ::xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer();
+      ::xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer() &&
+      detail::supports_contiguous_forward_input_buffer(device_);
   if (upload_packed_input) {
     // Each unpack owns fresh pinned staging and device storage. Upload it once
     // before inspecting the decoded host fields; no previous compute consumer
@@ -1908,9 +1931,6 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
   }
   const ForwardInput& preparation_input =
       upload_packed_input ? processed_input : input;
-#else
-  const ForwardInput& preparation_input = input;
-#endif
   if (wait_for_compute && enable_schedule_overlap() &&
       !can_prepare_without_compute_stream_wait(preparation_input) &&
       compute_stream_) {
@@ -1921,13 +1941,9 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
   }
 
   auto prepare_device_on_stream = [&]() {
-#if defined(USE_NPU)
     if (!upload_packed_input) {
       processed_input = input.to(device_, dtype_);
     }
-#else
-    processed_input = input.to(device_, dtype_);
-#endif
     // Ordinary preparation has already decoded packed item identities. Bind
     // here to avoid a second host unpack and to keep any concatenation on the
     // prepare stream, covered by the input metadata ready event below.
@@ -3285,6 +3301,8 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
            kv_split > 1) ||
           SpeculativeConfig::draft_replicated_block_pages(
               options_.speculative_algorithm(), kv_split) > 1,
+      .supports_unscaled_fp8_kv_offload =
+          Platform::supports_unscaled_fp8_kv_cache(),
   });
   if (offload_error.has_value()) {
     LOG(ERROR) << *offload_error;

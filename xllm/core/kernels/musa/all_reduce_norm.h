@@ -45,5 +45,24 @@ tp_all_reduce_gemma_rms_norm(const torch::Tensor& rank_data,
                              int64_t rank,
                              int64_t world_size,
                              double eps,
-                             bool quantized);
+                             bool quantized,
+                             bool skip_end_barrier = false);
+
+void tp_all_reduce_gemma_rms_norm_quant_out(
+    const torch::Tensor& rank_data,
+    const torch::Tensor& partial_pointers,
+    const torch::Tensor& signal_pointers,
+    const torch::Tensor& input,
+    torch::Tensor& residual,
+    torch::Tensor& residual_out,
+    torch::Tensor& output_q,
+    torch::Tensor& output_s,
+    const std::optional<torch::Tensor>& normed_bf16_out,
+    const torch::Tensor& weight,
+    int64_t staging_pointer,
+    int64_t rank,
+    int64_t world_size,
+    double eps,
+    bool skip_end_barrier = false);
+
 }  // namespace xllm::kernel::musa

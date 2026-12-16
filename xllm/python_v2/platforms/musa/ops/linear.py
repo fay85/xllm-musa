@@ -20,6 +20,30 @@ import torch.nn as nn
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 
 
+def try_skinny_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    if (
+        x.device.type != "musa"
+        or weight.device != x.device
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or x.ndim != 2
+        or weight.ndim != 2
+        or not (1 <= x.shape[0] <= 128)
+        or not (1 <= weight.shape[0] <= 256)
+        or x.shape[1] != weight.shape[1]
+        or x.shape[1] % 8 != 0
+        or x.shape[1] > 6144
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.data_ptr() % 16 != 0
+        or weight.data_ptr() % 16 != 0
+    ):
+        return None
+    out = torch.empty((x.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    torch.ops.xllm_ops.skinny_bf16_gemm(x, weight, out)
+    return out
+
+
 def prepare_column_parallel_weight(weight: torch.Tensor) -> torch.Tensor:
     """Copy BF16 [out, in] weights to column-major for torch_musa F.linear.
 
@@ -67,7 +91,11 @@ class ColumnParallelLinear(nn.Module):
             self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch.nn.functional.linear(x, self.weight, self.bias)
+        out = None
+        if self.bias is None:
+            out = try_skinny_bf16_gemm(x, self.weight)
+        if out is None:
+            out = torch.nn.functional.linear(x, self.weight, self.bias)
         if self.gather_output and self.tp_size > 1:
             out = distributed.tp_all_gather(out, dim=-1, world_size=self.tp_size)
         return out

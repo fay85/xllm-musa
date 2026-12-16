@@ -19,7 +19,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_aot"
+PROFILE = (
+    "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_fp8_gate_quant_aot"
+)
 SCHEMA_VERSION = 6
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
@@ -76,6 +78,10 @@ FFI_SIGNATURES = {
             *[_OPTIONAL_TENSOR] * 2,
             _BOOL,
         ],
+    },
+    "fp8_gate_quant_forward": {
+        "type": "ffi.Function",
+        "args": [_NONE, *[_TENSOR] * 5, _INT, _FLOAT, *[_TENSOR] * 4],
     },
     "metadata": {
         "type": "ffi.Function",
@@ -313,6 +319,21 @@ def _operator_recipes() -> list[dict[str, Any]]:
             "function": "bmm",
             "kind": "bmm",
             "config": {},
+            "arity": 11,
+        }
+    )
+    recipes.append(
+        {
+            "name": "xllm_mate_fmha_fp8_contig_gqa6_gate_quant_v1",
+            "constant": "kFa3Fp8ContigGqa6GateQuantUri",
+            "function": "fmha_fwd_fp8_contig_gqa6_gate_quant",
+            "kind": "fp8_gate_quant_forward",
+            "config": {
+                "element": "mutlass::float_e4m3_t",
+                "head_dim": 256,
+                "head_ratio": 6,
+                "is_causal": True,
+            },
             "arity": 11,
         }
     )
