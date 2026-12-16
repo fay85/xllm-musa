@@ -267,6 +267,10 @@ __mlu_func__ void prepare_light(const Params& prm,
     qs.offset = prm.kv_prefix[qs.request];
   }
   qs.lo = qs.pos - (prm.window - 1) > 0 ? qs.pos - (prm.window - 1) : 0;
+  if (prm.swa_replay_floors != nullptr) {
+    const int32_t floor = prm.swa_replay_floors[qs.request];
+    qs.lo = qs.lo < floor ? floor : qs.lo;
+  }
   if (prm.draft) {
     qs.lo = qs.begin > prm.window ? qs.begin - prm.window : 0;
     qs.pos = qs.begin + prm.kv_prefix[qs.request + 1] - qs.offset - 1;

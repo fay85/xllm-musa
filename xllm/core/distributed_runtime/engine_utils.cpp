@@ -87,8 +87,8 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
     const runtime::Options& runtime_options,
     const ModelArgs& args,
     const CacheBlockCounts& hbm) {
-  if (!uses_python_dsv41_swa_compaction(args.model_type())) {
-    return "requires Python DeepSeek-V4.1 with SWA bounded replay on NPU";
+  if (!uses_dsv41_swa_compaction(args.model_type())) {
+    return "requires DeepSeek-V4.1 bounded replay on Python NPU or native MLU";
   }
   if (runtime_options.task_type() != "generate") {
     return "requires autoregressive generation";
@@ -315,7 +315,7 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
     block_options.enable_swa_prefix_replay(true);
     return;
   }
-  if (uses_python_dsv41_swa_compaction(args.model_type())) {
+  if (uses_dsv41_swa_compaction(args.model_type())) {
     block_options.enable_prefix_cache(false);
     LOG(WARNING) << "SWA prefix replay is unavailable: " << reason.value()
                  << "; disabling prefix cache because "

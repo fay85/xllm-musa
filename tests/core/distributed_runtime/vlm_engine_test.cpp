@@ -172,7 +172,7 @@ TEST(EngineUtilsTest, KeepsWindowAndLinearSchedulingFromCountTypes) {
   EXPECT_FALSE(block_options.has_block_pool(BlockType::EMBEDDING));
 }
 
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
 class ScopedSwaReplayConfigs final {
  public:
   ScopedSwaReplayConfigs()
@@ -202,8 +202,8 @@ class ScopedSwaReplayConfigs final {
 #endif
 
 TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
-#if !defined(USE_NPU)
-  GTEST_SKIP() << "SWA prefix replay requires NPU configuration";
+#if !defined(USE_NPU) && !defined(USE_MLU)
+  GTEST_SKIP() << "SWA prefix replay requires NPU or MLU configuration";
 #else
   ScopedSwaReplayConfigs cfg;
   auto check = [&](std::string_view name,
@@ -211,8 +211,12 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
                    bool expected_replay,
                    bool expected_prefix_cache) {
     SCOPED_TRACE(name);
-    cfg.model().model_impl("python").enable_swa_bounded_replay(true);
+    cfg.model()
+        .model_impl(Platform::is_mlu() ? "native" : "python")
+        .enable_swa_bounded_replay(true);
+#if defined(USE_NPU)
     cfg.kernel().enable_dsa_cp(false);
+#endif
     cfg.kv().enable_in_batch_prefix_cache(false);
     cfg.scheduler().use_zero_evict(false);
     ModelArgs args;
@@ -251,8 +255,10 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/true);
   check(
-      "native_model_impl",
-      [&](auto&, auto&, auto&) { cfg.model().model_impl("native"); },
+      "unsupported_model_impl",
+      [&](auto&, auto&, auto&) {
+        cfg.model().model_impl(Platform::is_mlu() ? "python" : "native");
+      },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/true);
   check(
@@ -260,11 +266,13 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       [](auto&, auto&, auto& a) { a.model_type("deepseek_v4"); },
       /*expected_replay=*/false,
       /*expected_prefix_cache=*/true);
+#if defined(USE_NPU)
   check(
       "dsa_cp_enabled",
       [&](auto&, auto&, auto&) { cfg.kernel().enable_dsa_cp(true); },
       /*expected_replay=*/true,
       /*expected_prefix_cache=*/true);
+#endif
   check(
       "prefill_cp_enabled",
       [](auto& b, auto& r, auto&) {
@@ -273,7 +281,7 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
       },
       /*expected_replay=*/true,
       /*expected_prefix_cache=*/true);
-  // Ineligible topologies with active Python V4.1 consumer compaction disable
+  // Ineligible topologies with active V4.1 consumer compaction disable
   // prefix caching instead of falling back to unsafe SWA sharing.
   check(
       "kv_split_cp_enabled",

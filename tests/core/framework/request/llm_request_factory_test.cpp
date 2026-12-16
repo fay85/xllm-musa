@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/xgrammar_machine.h"
+#include "core/platform/platform.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_output.h"
@@ -709,6 +710,51 @@ TEST_F(LLMRequestFactoryTest, RejectsPromptLongerThanContext) {
   EXPECT_EQ(capture.service_request_id, sp.service_request_id);
   EXPECT_EQ(capture.target_xservice_addr, sp.source_xservice_addr);
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest, SampleSlotsRespectSwaCompactionWindow) {
+  if (!Platform::is_mlu() && !Platform::is_npu()) {
+    GTEST_SKIP() << "SWA compaction requires native MLU or Python NPU";
+  }
+  auto& config = ModelConfig::get_instance();
+  ScopedConfigValue<bool> replay(config.enable_swa_bounded_replay(), true);
+  ScopedConfigValue<std::string> impl(config.model_impl(),
+                                      Platform::is_npu() ? "python" : "native");
+  model_args_.model_type("deepseek_v41").window_size(128);
+  auto factory = make_factory();
+  RequestParams sp;
+  sp.is_sample_request = true;
+  sp.sample_slots = {{.request_id = "sample", .token_position = 1}};
+  const std::string prompt(129, 'a');
+
+  CallbackCapture rejected;
+  EXPECT_EQ(make_request(*factory, sp, rejected, prompt), nullptr);
+  ASSERT_TRUE(rejected.status.has_value());
+  EXPECT_EQ(rejected.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_NE(rejected.status->message().find("SWA bounded replay"),
+            std::string::npos);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  CallbackCapture at_window;
+  EXPECT_NE(make_request(*factory, sp, at_window, prompt.substr(0, 128)),
+            nullptr);
+  EXPECT_FALSE(at_window.called);
+
+  // Slot 2 reads row 1, the first retained row of the 129-token prompt.
+  sp.sample_slots.front().token_position = 2;
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  CallbackCapture retained;
+  EXPECT_NE(make_request(*factory, sp, retained, prompt), nullptr);
+  EXPECT_FALSE(retained.called);
+
+  // The flag alone must not restrict an implementation without compaction.
+  sp.sample_slots.front().token_position = 1;
+  config.model_impl("python_v2");
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  CallbackCapture untrimmed;
+  EXPECT_NE(make_request(*factory, sp, untrimmed, prompt), nullptr);
+  EXPECT_FALSE(untrimmed.called);
 }
 
 TEST_F(LLMRequestFactoryTest, FailsWhenStopSequenceEncodingFails) {

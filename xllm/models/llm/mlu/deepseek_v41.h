@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "framework/config/model_config.h"
 #include "framework/config/scheduler_config.h"
 #include "framework/kv_cache/deepseek_v4_cache_policy.h"
 #include "framework/model/aux_hidden_capture.h"
@@ -49,6 +50,19 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
  public:
   explicit DeepseekV41ModelImpl(const ModelContext& context)
       : DeepseekV41ModelImpl(context, "layers") {
+    replay_enabled_ = ModelConfig::get_instance().enable_swa_bounded_replay();
+    if (replay_enabled_) {
+      const auto& sources = model_args_.kv_source_layer_ids();
+      CHECK(!sources.empty());
+      CHECK_EQ(sources.back(), model_args_.candidate_source_layer_id());
+      CHECK_GE(sources.back(), 0);
+      CHECK_LT(sources.back() + 1, model_args_.n_layers());
+      CHECK_GT(model_args_.window_size(), 0);
+      for (int32_t id : model_args_.engram_layer_ids()) {
+        CHECK_LE(id, sources.back())
+            << "Consumer replay requires Engram in the source stack";
+      }
+    }
     build_decoder_layers(context);
   }
 
@@ -66,6 +80,7 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
     const auto& parallel = context.get_parallel_args();
     cp_size_ = parallel.cp_size();
     cp_group_ = parallel.cp_group_;
+    dp_group_ = parallel.dp_local_process_group_;
     if (cp_size_ > 1) {
       CHECK_EQ(parallel.dp_size(), 1) << "V4.1 CP with DP is not supported";
       CHECK_EQ(parallel.kv_split_size_effective(), 1);
@@ -248,25 +263,10 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
         !input.use_dflash_proposal_attention && !input.is_spec_verify &&
         input.meta.num_speculative_tokens == 0 &&
         input.meta.batch_forward_type.no_decode()) {
-      cp_context = layer::mlu_v4_cp::build_cp_context(
-          cp_size_,
-          cp_group_->rank(),
-          cp_group_,
+      cp_context = prefill_cp_context(
           layer::mlu_v4_cp::query_lengths_from_cumulative(
               input.attention.host.q_seq_lens, positions.numel()),
           positions);
-    }
-    // V4 geometry inserts dummy rows for empty halves. Keep V4.1 on the
-    // replicated path for those batches so no dummy enters expert routing.
-    if (cp_context) {
-      const auto& geometry = cp_context->geometry;
-      for (const auto& rows : geometry.scatter_rows_by_rank) {
-        if (std::find(rows.begin(), rows.end(), geometry.total_tokens) !=
-            rows.end()) {
-          cp_context.reset();
-          break;
-        }
-      }
     }
     torch::Tensor local_tokens = tokens;
     if (cp_context) {
@@ -299,6 +299,13 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
           input,
           cp_context ? cp_context->global_positions : positions,
           input.meta.num_sequences);
+      if (replay_enabled_) {
+        layer::deepseek_v41::prepare_prefix_replay(
+            shared,
+            input,
+            model_args_.window_size(),
+            cp_context ? &*cp_context : nullptr);
+      }
       layer::deepseek_v41::prepare_workspace(
           shared, input, model_args_, positions.numel(), options_);
       if (cp_context) {
@@ -307,30 +314,88 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
         shared.num_valid_input_rows.fill_(positions.numel());
       }
     }
+    const int64_t original_rows = tokens.size(0);
+    const auto replay =
+        replay_enabled_ ? layer::deepseek_v41::plan_swa_replay(
+                              raw_input, model_args_.window_size(), dp_group_)
+                        : std::nullopt;
+    const size_t boundary =
+        static_cast<size_t>(model_args_.candidate_source_layer_id() + 1);
+    std::optional<ModelInputParams> consumer_input;
+    torch::Tensor replay_rows;
     std::optional<layer::PendingMHC> pending;
     for (size_t id = 0; id < layers_.size(); ++id) {
       if (!input.synchronize_layer(id)) {
         return ModelOutput();
       }
+      if (replay && id == boundary) {
+        CHECK(!pending.has_value());
+        consumer_input = input;
+        if (!replay->dp_counts.empty()) {
+          auto& parallel = consumer_input->parallel;
+          parallel.raw_dp_global_token_nums = replay->dp_counts;
+          parallel.dp_global_token_nums = replay->dp_counts;
+          std::replace(parallel.dp_global_token_nums.begin(),
+                       parallel.dp_global_token_nums.end(),
+                       0,
+                       dummy_token_count);
+        }
+        const auto& suffix = replay->suffix;
+        if (!suffix.rows.empty()) {
+          replay_rows =
+              torch::tensor(suffix.rows, tokens.options().dtype(torch::kInt64));
+          const auto global_positions =
+              cp_context ? cp_context->global_positions : positions;
+          positions = global_positions.index_select(0, replay_rows);
+          tokens = tokens.index_select(0, replay_rows);
+          auto target = prefill_cp_context(suffix.lengths, positions);
+          VLOG(1) << "DeepSeek-V4.1 SWA bounded replay: consumer_layer="
+                  << boundary << " input_rows=" << original_rows
+                  << " retained_rows=" << tokens.size(0)
+                  << " cp_size=" << cp_size_;
+
+          layer::deepseek_v41::SwaReplayRows selection(
+              suffix,
+              positions.device(),
+              cp_context ? &*cp_context : nullptr,
+              target ? &*target : nullptr);
+          hidden = selection.select(hidden);
+          pre = selection.select(pre);
+          layer::deepseek_v41::compact_consumer_metadata(
+              shared,
+              suffix,
+              selection,
+              replay_rows,
+              target ? &*target : nullptr);
+          cp_context = std::move(target);
+          if (cp_context) {
+            positions = cp_context->local_positions;
+          }
+        }
+      }
       torch::Tensor captured;
       const bool capture =
           aux_capture_.should_capture(static_cast<int32_t>(id));
-      hidden = layers_[id]->forward(hidden,
-                                    pre,
-                                    tokens,
-                                    positions,
-                                    model_args_.compress_ratios()[id] == 0
-                                        ? plain_rope_
-                                        : compressed_rope_,
-                                    caches,
-                                    input,
-                                    shared,
-                                    pending,
-                                    can_defer_post(id),
-                                    engram_step.layer(id),
-                                    cp_context ? &*cp_context : nullptr,
-                                    capture ? &captured : nullptr);
+      hidden = layers_[id]->forward(
+          hidden,
+          pre,
+          tokens,
+          positions,
+          model_args_.compress_ratios()[id] == 0 ? plain_rope_
+                                                 : compressed_rope_,
+          caches,
+          consumer_input ? *consumer_input : input,
+          shared,
+          pending,
+          can_defer_post(id) && !(replay && id + 1 == boundary),
+          engram_step.layer(id),
+          cp_context ? &*cp_context : nullptr,
+          capture ? &captured : nullptr);
       if (capture) {
+        if (replay) {
+          captured = restore_replay_output(
+              captured, cp_context, replay_rows, original_rows);
+        }
         aux_capture_.capture_layer(
             static_cast<int32_t>(id), captured, std::nullopt);
       }
@@ -343,6 +408,13 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
     auto [output, residual] = norm_(hidden, std::nullopt);
     // Capture still uses local query rows. Restore both outputs before the
     // worker selects global rows or passes target features to the draft.
+    if (replay) {
+      auto result = aux_capture_.finalize(
+          restore_replay_output(output, cp_context, replay_rows, original_rows),
+          residual);
+      result.draft_context_rows = replay_rows;
+      return result;
+    }
     ModelOutput result = aux_capture_.finalize(output, residual);
     if (cp_context) {
       result.hidden_states =
@@ -356,6 +428,41 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
   }
 
  private:
+  std::optional<layer::mlu_v4_cp::DeepseekV4CpContext> prefill_cp_context(
+      const std::vector<int32_t>& lengths,
+      const torch::Tensor& positions) const {
+    if (cp_size_ <= 1) {
+      return std::nullopt;
+    }
+    auto cp = layer::mlu_v4_cp::build_cp_context(
+        cp_size_, cp_group_->rank(), cp_group_, lengths, positions);
+    if (cp) {
+      for (const auto& rows : cp->geometry.scatter_rows_by_rank) {
+        if (std::find(rows.begin(), rows.end(), cp->geometry.total_tokens) !=
+            rows.end()) {
+          return std::nullopt;
+        }
+      }
+    }
+    return cp;
+  }
+
+  static torch::Tensor restore_replay_output(
+      torch::Tensor tensor,
+      const std::optional<layer::mlu_v4_cp::DeepseekV4CpContext>& cp,
+      const torch::Tensor& rows,
+      int64_t original_rows) {
+    if (cp) {
+      tensor = layer::mlu_v4_cp::gather_restore(tensor, *cp);
+    }
+    if (!rows.defined()) {
+      return tensor;
+    }
+    auto restored =
+        torch::zeros({original_rows, tensor.size(1)}, tensor.options());
+    return restored.index_copy_(0, rows, tensor);
+  }
+
   // Layer `id` may leave its post to the next layer's fused delayed-pre
   // boundary only when both layers run the fused MHC kernels and the next
   // layer neither injects Engram nor captures its entering residual.
@@ -438,8 +545,10 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
 
   std::unique_ptr<layer::DeepseekV41EngramInputs> engram_inputs_;
   DeepseekV41GraphState* graph_state_ = nullptr;  // Owned by the active graph.
+  bool replay_enabled_ = false;
   int32_t cp_size_ = 1;
   ProcessGroup* cp_group_ = nullptr;
+  ProcessGroup* dp_group_ = nullptr;
 
  protected:
   std::string layer_stack_;

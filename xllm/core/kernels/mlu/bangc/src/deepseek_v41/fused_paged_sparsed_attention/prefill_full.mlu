@@ -520,6 +520,10 @@ __mlu_func__ void prepare_light(const Params& prm,
   qs.begin = cached_begin;
   qs.offset = cached_offset;
   qs.lo = qs.pos - (kWindow - 1) > 0 ? qs.pos - (kWindow - 1) : 0;
+  if (prm.swa_replay_floors != nullptr) {
+    const int32_t floor = prm.swa_replay_floors[qs.request];
+    qs.lo = qs.lo < floor ? floor : qs.lo;
+  }
   qs.nc = 0;
   qs.tiles = 1;
 }
@@ -2898,7 +2902,8 @@ cnrtRet_t launch_prefill_attention(cnrtQueue_t queue, const Params& params) {
                : cnrtSuccess;
   }
   if (params.heads != kHeads || params.window != kWindow ||
-      params.request_ids == nullptr) {
+      params.request_ids == nullptr ||
+      (params.ratio == 0 && params.swa_replay_floors != nullptr)) {
     const cnrtRet_t status = launch_generic_attention(queue, params);
     if (status != cnrtSuccess || params.draft || params.nkv == 0 ||
         params.requests == 0) {

@@ -354,12 +354,15 @@ HostCacheBudget plan_host_cache_budget(double host_utilization,
   return {available - store_bytes, store_bytes};
 }
 
-bool uses_python_dsv41_swa_compaction(std::string_view model_type) {
+bool uses_dsv41_swa_compaction(std::string_view model_type) {
   const auto& model_config = ModelConfig::get_instance();
-  return Platform::is_npu() && model_config.enable_swa_bounded_replay() &&
+  const auto& impl = model_config.model_impl();
+  const bool python = ModelConfig::is_python_model_impl(impl);
+  return model_config.enable_swa_bounded_replay() &&
          util::is_deepseek_v41_family_model_type(model_type) &&
-         ModelConfig::is_python_model_impl(model_config.model_impl()) &&
-         !ModelConfig::is_python_v2_model_impl(model_config.model_impl());
+         ((Platform::is_mlu() && !python) ||
+          (Platform::is_npu() && python &&
+           !ModelConfig::is_python_v2_model_impl(impl)));
 }
 
 HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
@@ -403,8 +406,8 @@ HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
   if (instance_role == InstanceRole::DECODE) {
     plan.block_counts.erase(BlockType::LINEAR);
   }
-  if (uses_python_dsv41_swa_compaction(options.model_type())) {
-    // Python DeepSeek-V4.1 bounded replay skips consumer-layer SWA writes and
+  if (uses_dsv41_swa_compaction(options.model_type())) {
+    // DeepSeek-V4.1 bounded replay skips consumer-layer SWA writes and
     // rebuilds device SWA privately on prefix hits; avoid reserving dead SWA
     // capacity in the shared Host arena and Store index.
     plan.block_counts.erase(BlockType::SWA);

@@ -507,8 +507,8 @@ Master::Master(const Options& options, EngineType type)
   brpc::FLAGS_graceful_quit_on_sigterm = true;
   brpc::FLAGS_graceful_quit_on_sighup = true;
 
-#if defined(USE_NPU)
   EPLBConfig& eplb_config = EPLBConfig::get_instance();
+#if defined(USE_NPU)
   ParallelConfig& parallel_config = ParallelConfig::get_instance();
   if (options_.rank_tablefile().has_value()) {
     eplb_config.rank_tablefile(options_.rank_tablefile().value());

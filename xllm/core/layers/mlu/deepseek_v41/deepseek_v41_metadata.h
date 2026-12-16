@@ -21,6 +21,7 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "kernels/mlu/bangc/include/deepseek_v41.h"
+#include "layers/mlu/deepseek_v4/deepseek_v4_cp_context.h"
 
 namespace xllm::layer {
 struct CompressedKvBuffers {
@@ -47,6 +48,11 @@ struct Csa2Context {
   // stores an expanded absolute-page mapping for captured compression.
   torch::Tensor swa_block_table;
   torch::Tensor swa_columns;
+  torch::Tensor swa_replay_floors;
+  // Prefix replay reads shared main/index KV. Only the new suffix is
+  // compressed.
+  torch::Tensor compress_begins;
+  torch::Tensor compress_rows;
   // Stable device storage for the prefixes, chunk starts and input row count.
   // Each preparation uploads these views together from fresh pinned staging.
   torch::Tensor compression_metadata;
@@ -58,6 +64,49 @@ struct Csa2Context {
 };
 
 namespace deepseek_v41 {
+// Query row indices in the original packed batch, before CP sharding.
+struct SwaReplaySuffix {
+  std::vector<int64_t> rows;
+  std::vector<int32_t> lengths;
+  std::vector<int32_t> dropped;
+};
+
+struct SwaReplayPlan {
+  SwaReplaySuffix suffix;
+  std::vector<int32_t> dp_counts;
+};
+
+std::optional<SwaReplayPlan> plan_swa_replay(const ModelInputParams& input,
+                                             int32_t window,
+                                             ProcessGroup* dp_group);
+
+// Transfer only retained source rows, in the query order of the new CP plan.
+class SwaReplayRows final {
+ public:
+  SwaReplayRows(const SwaReplaySuffix& suffix,
+                const torch::Device& device,
+                const mlu_v4_cp::DeepseekV4CpContext* source,
+                const mlu_v4_cp::DeepseekV4CpContext* target);
+  torch::Tensor select(const torch::Tensor& tensor) const;
+
+ private:
+  ProcessGroup* group_ = nullptr;
+  std::vector<int32_t> counts_;
+  torch::Tensor local_indices_;
+  torch::Tensor restore_indices_;
+};
+
+void prepare_prefix_replay(Csa2Context& shared,
+                           const ModelInputParams& input,
+                           int32_t window,
+                           const mlu_v4_cp::DeepseekV4CpContext* cp);
+
+void compact_consumer_metadata(Csa2Context& shared,
+                               const SwaReplaySuffix& suffix,
+                               const SwaReplayRows& rows,
+                               const torch::Tensor& global_rows,
+                               const mlu_v4_cp::DeepseekV4CpContext* target);
+
 bool uses_decode_attention(const ModelInputParams& input);
 
 // False for the dummy rows of an idle DP shard: no request owns them, so they

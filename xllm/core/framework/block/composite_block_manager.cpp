@@ -25,6 +25,7 @@ limitations under the License.
 #include "block_manager_impl.h"
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/prefix_cache/block_hasher.h"
+#include "core/framework/request/sample_slot.h"
 #include "embedding_block_manager.h"
 #include "linear_state_block_manager.h"
 #include "sliding_window_block_manager.h"
@@ -39,9 +40,7 @@ size_t sequence_prefix_token_limit(const Sequence& sequence) {
   // Leave the final token to compute. Sampling also needs the hidden state
   // immediately before each requested position, which a KV hit cannot supply.
   for (const SampleSlot& slot : sequence.sample_slots()) {
-    const size_t source_position =
-        slot.token_position == 0 ? 0 : slot.token_position - 1;
-    limit = std::min(limit, source_position);
+    limit = std::min(limit, get_sample_source_position(slot));
   }
   return limit;
 }

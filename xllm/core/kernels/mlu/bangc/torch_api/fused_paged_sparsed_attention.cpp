@@ -104,6 +104,9 @@ torch::Tensor fused_paged_sparsed_attention(PagedAttentionStage stage,
   if (stage == PagedAttentionStage::PREFILL) {
     p.request_ids = int_vector(m.requests, p.nq, device);
     p.positions = int_vector(m.positions, p.nq, device);
+    if (m.swa_replay_floors.defined()) {
+      p.swa_replay_floors = int_vector(m.swa_replay_floors, p.requests, device);
+    }
   }
   check_table(m.swa_table, p.requests, device);
   CHECK_GT(m.swa_table.size(1), 0);

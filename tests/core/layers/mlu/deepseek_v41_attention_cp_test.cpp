@@ -65,8 +65,43 @@ struct PendingChunk {
   torch::Tensor expected;
 };
 
+void check_replay_dp_counts(ProcessGroup& group) {
+  ModelInputParams input;
+  const bool long_chunk = group.rank() == 0;
+  input.parallel.raw_dp_global_token_nums = {384, 31};
+  input.meta.num_sequences = 1;
+  input.meta.q_max_seq_len = long_chunk ? 384 : 31;
+  input.attention.host.q_seq_lens = {0, input.meta.q_max_seq_len};
+  input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  auto plan = deepseek_v41::plan_swa_replay(input, /*window=*/128, &group);
+  CHECK(plan);
+  CHECK(plan->dp_counts == (std::vector<int32_t>{128, 31}));
+
+  input.parallel.dp_is_decode = {0, 0};
+  for (const auto phase : {BatchForwardType::MIXED, BatchForwardType::DECODE}) {
+    if (!long_chunk) {
+      input.meta.batch_forward_type = phase;
+    }
+    CHECK(!deepseek_v41::plan_swa_replay(input, /*window=*/128, &group));
+  }
+
+  if (!long_chunk) {
+    input.meta.num_sequences = 0;
+    input.meta.q_max_seq_len = 0;
+    input.attention.host.q_seq_lens = {0};
+  }
+  // A padded dummy row must not turn an idle shard into an active decode shard.
+  input.parallel.dp_is_decode[1] = 1;
+  input.parallel.raw_dp_global_token_nums[1] = 0;
+  input.parallel.dp_global_token_nums = {384, 1};
+  plan = deepseek_v41::plan_swa_replay(input, /*window=*/128, &group);
+  CHECK(plan);
+  CHECK(plan->dp_counts == (std::vector<int32_t>{128, 0}));
+}
+
 void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
   torch::InferenceMode inference;
+  check_replay_dp_counts(group);
   const auto options =
       torch::TensorOptions().device(device).dtype(torch::kBFloat16);
   const auto ints = options.dtype(torch::kInt32);
@@ -104,6 +139,34 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
       torch::cat({torch::ones({1024, 64}, options.dtype(torch::kFloat32)),
                   torch::zeros({1024, 64}, options.dtype(torch::kFloat32))},
                  1);
+  // The retained rows change owners at the decoder boundary. Probe the
+  // production selection with global row ids instead of large hidden vectors.
+  {
+    const std::vector<int32_t> lengths{513, 31};
+    ModelInputParams input;
+    input.meta.num_sequences = 2;
+    input.attention.host.q_seq_lens = {0, 513, 544};
+    input.meta.q_max_seq_len = 513;
+    input.meta.batch_forward_type = BatchForwardType::PREFILL;
+    auto replay = deepseek_v41::plan_swa_replay(input, /*window=*/128, nullptr);
+    CHECK(replay);
+    const auto& suffix = replay->suffix;
+    const auto rows = torch::arange(544, ints);
+    const auto kept = torch::tensor(suffix.rows, ints.dtype(torch::kInt64));
+    auto source = mlu_v4_cp::build_cp_context(
+        kWorldSize, group.rank(), &group, lengths, rows);
+    auto target = mlu_v4_cp::build_cp_context(kWorldSize,
+                                              group.rank(),
+                                              &group,
+                                              suffix.lengths,
+                                              rows.index_select(0, kept));
+    CHECK(source && target);
+    deepseek_v41::SwaReplayRows selection(suffix, device, &*source, &*target);
+    auto local = selection.select(source->local_positions);
+    CHECK(torch::equal(local, target->local_positions));
+    CHECK(torch::equal(mlu_v4_cp::gather_restore(local, *target),
+                       kept.to(torch::kInt32)));
+  }
   for (int32_t ratio : {0, 1, 2}) {
     ModelArgs args;
     args.hidden_size(5120)

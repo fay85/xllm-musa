@@ -487,11 +487,13 @@ TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
       const ScopeGuard restore([&] {
         cfg.model_impl(prev_impl).enable_swa_bounded_replay(prev_replay);
       });
-      cfg.model_impl("python").enable_swa_bounded_replay(true);
+      const bool supported = Platform::is_npu() || Platform::is_mlu();
+      cfg.model_impl(Platform::is_mlu() ? "native" : "python")
+          .enable_swa_bounded_replay(true);
       const HostCachePlan replay_plan =
           build_host_cache_plan(caches, shape, create, InstanceRole::PREFILL);
       EXPECT_EQ(replay_plan.block_counts.contains(BlockType::SWA),
-                !(is_v41 && Platform::is_npu()));
+                !(is_v41 && supported));
       if (is_v41) {
         KVCacheCreateOptions draft_create = create;
         draft_create.model_type("deepseek_v41_dspark")
@@ -506,9 +508,8 @@ TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
                                   draft_create,
                                   InstanceRole::PREFILL,
                                   &replay_plan);
-        EXPECT_EQ(draft_plan.block_counts.contains(BlockType::SWA),
-                  !Platform::is_npu());
-        EXPECT_EQ(draft_plan.block_counts.empty(), Platform::is_npu());
+        EXPECT_EQ(draft_plan.block_counts.contains(BlockType::SWA), !supported);
+        EXPECT_EQ(draft_plan.block_counts.empty(), supported);
       }
     }
     int64_t allocated_bytes = 0;

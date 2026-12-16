@@ -123,6 +123,7 @@ struct PagedAttentionMetadata {
   torch::Tensor prefix;
   torch::Tensor begins;
   torch::Tensor valid_rows;
+  torch::Tensor swa_replay_floors;
 };
 
 // Returns raw BF16 PV rows; the output projection owns inverse RoPE.

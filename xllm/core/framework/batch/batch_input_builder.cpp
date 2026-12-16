@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/output_rows.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/request/sample_slot.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -64,13 +65,6 @@ namespace {
 // only large prefill workloads above this range benefit). Chosen conservatively
 // so decode always stays single-threaded while large prefill still fans out.
 constexpr size_t kMultithreadTokenThreshold = 65536;
-
-uint32_t get_sample_source_position(const SampleSlot& sample_slot) {
-  if (sample_slot.token_position == 0) {
-    return 0;
-  }
-  return static_cast<uint32_t>(sample_slot.token_position - 1);
-}
 
 std::vector<int32_t> build_q_cu_seq_lens_vec(
     const std::vector<int32_t>& q_seq_lens) {
@@ -1011,7 +1005,7 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     // Sample requests need one sampling entry per selector hit. The logits for
     // selector start position come from the preceding token's hidden state.
     while (sample_slot_idx < sample_slots.size()) {
-      const uint32_t sample_source_position =
+      const size_t sample_source_position =
           get_sample_source_position(sample_slots[sample_slot_idx]);
       if (sample_source_position < j) {
         ++sample_slot_idx;

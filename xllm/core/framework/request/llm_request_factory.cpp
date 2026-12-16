@@ -28,6 +28,8 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/kv_cache/host_cache_plan.h"
+#include "core/framework/request/sample_slot.h"
 #include "framework/request/request_state.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/tokenizer/tokenizer.h"
@@ -345,6 +347,25 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
   std::vector<int> local_prompt_tokens = std::move(encoded.value());
+
+  if (!sp.sample_slots.empty() &&
+      uses_dsv41_swa_compaction(model_args_->model_type())) {
+    const size_t window = static_cast<size_t>(model_args_->window_size());
+    const size_t prompt_len = local_prompt_tokens.size();
+    const size_t retained_begin = prompt_len > window ? prompt_len - window : 0;
+    if (std::any_of(sp.sample_slots.begin(),
+                    sp.sample_slots.end(),
+                    [retained_begin](const SampleSlot& slot) {
+                      return get_sample_source_position(slot) < retained_begin;
+                    })) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "SWA bounded replay requires all sampling source "
+                          "positions to be within the final prompt window",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return nullptr;
+    }
+  }
 
   if (model_args_->jev_prompt_attention() == "bidirectional") {
     if (sp.streaming || sp.completion_stream_requested || sp.max_tokens != 1 ||

@@ -59,7 +59,7 @@ HostCacheBudget plan_host_cache_budget(double host_utilization,
                                        double store_utilization,
                                        size_t base_bytes);
 
-bool uses_python_dsv41_swa_compaction(std::string_view model_type);
+bool uses_dsv41_swa_compaction(std::string_view model_type);
 
 HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
                                     const KVCacheShape& shape,

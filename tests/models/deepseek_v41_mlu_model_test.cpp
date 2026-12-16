@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/runtime/mlu_graph_executor_impl.h"
 #include "core/runtime/options.h"
+#include "core/util/scope_guard.h"
 #include "models/llm/mlu/deepseek_v41.h"
 #include "tests/core/layers/mlu/tests_utils.h"
 #include "tests/core/runtime/deepseek_v41_test_utils.h"
@@ -1235,6 +1236,103 @@ TEST_F(DeepseekV41MluModelTest, VerifyGroupsBlockTablesByActualRequestWidth) {
               input.host_block_tables.at(bt).data_ptr());
   }
   check_rows({0, 2, 3, 6}, {0, 2, 3});
+}
+
+TEST_F(DeepseekV41MluModelTest, ReplayPreservesFinalLogitsAndDraftSuffix) {
+  torch::InferenceMode inference;
+  const torch::DeviceGuard guard(options_.device());
+  auto& config = ModelConfig::get_instance();
+  const bool saved = config.enable_swa_bounded_replay();
+  ScopeGuard restore([&] { config.enable_swa_bounded_replay(saved); });
+  config.enable_swa_bounded_replay(true);
+  set_cache_role(/*ratio=*/1);
+  args_.n_layers(2)
+      .tie_word_embeddings(true)
+      .compress_ratios({1, 1})
+      .window_size(128)
+      .candidate_source_layer_id(0)
+      .candidate_block_size(8)
+      .candidate_topk_blocks(2048)
+      .max_position_embeddings(384);
+  auto weights = make_weights();
+  const auto first = weights;
+  for (const auto& [name, tensor] : first) {
+    if (name.starts_with("layers.0.")) {
+      weights.emplace("layers.1." + name.substr(9), tensor);
+    }
+  }
+  mlu::model::DeepseekV41ForCausalLM model(make_context());
+  model->load_model(make_loader(std::move(weights)));
+  std::vector<KVCache> caches;
+  caches.reserve(2);
+  for (int32_t layer = 0; layer < 2; ++layer) {
+    DeepSeekV4KVCacheTensors tensors;
+    tensors.swa_cache = torch::zeros({2, 128, 1, 512}, options_);
+    tensors.key_cache = torch::zeros({6, 128, 1, 512}, options_);
+    tensors.index_cache = torch::zeros({6, 128, 1, 128}, options_);
+    caches.emplace_back(std::move(tensors));
+  }
+
+  // A long prompt shares the batch with a single-row prompt.
+  ModelInputParams input;
+  input.meta.batch_forward_type = BatchForwardType::PREFILL;
+  input.meta.num_sequences = input.meta.actual_num_sequences = 2;
+  input.meta.q_max_seq_len = input.meta.kv_max_seq_len = 384;
+  input.attention.host.q_seq_lens =
+      input.attention.host.kv_seq_lens = {0, 384, 385};
+  input.host_block_tables.set(BlockType::SWA,
+                              torch::arange(2, torch::kInt32).view({2, 1}));
+  input.host_block_tables.set(BlockType::KV,
+                              torch::arange(6, torch::kInt32).view({2, 3}));
+  const auto longs = options_.dtype(torch::kInt64);
+  const auto positions =
+      torch::cat({torch::arange(384, longs), torch::zeros({1}, longs)});
+  const auto result =
+      model->forward(positions.remainder(4), positions, caches, input);
+  const auto expected_rows = torch::arange(256, 385, longs);
+  ASSERT_TRUE(result.draft_context_rows.defined());
+  EXPECT_TRUE(torch::equal(result.draft_context_rows, expected_rows));
+  const auto& hidden = result.hidden_states;
+  EXPECT_EQ(hidden.size(0), 385);
+  EXPECT_EQ(hidden.slice(0, 0, 256).count_nonzero().item<int64_t>(), 0);
+  // With constant embeddings, zero sublayer projections and tied weights,
+  // both final rows give the same positive logits through the real LM head.
+  const auto logits = model->logits(hidden, torch::tensor({383, 384}, longs));
+  EXPECT_TRUE(torch::equal(logits[0], logits[1]));
+  EXPECT_TRUE(logits.gt(0).all().item<bool>());
+
+  // A 256-token hit replays its private window across two chunks. Poison
+  // shared pages so even rewriting identical prompt projections is visible.
+  input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+  input.meta.num_sequences = input.meta.actual_num_sequences = 1;
+  input.host_block_tables.set(BlockType::SWA,
+                              torch::tensor({{-1, 0, 1}}, torch::kInt32));
+  input.host_block_tables.set(BlockType::KV,
+                              torch::tensor({{0, 1, 2}}, torch::kInt32));
+  auto keys = caches[0].get_k_cache();
+  auto index = caches[0].get_index_cache();
+  keys.fill_(3);
+  index.fill_(4);
+  for (const auto& cache : caches) {
+    cache.get_swa_cache().fill_(7);
+  }
+  for (int32_t start : {128, 192}) {
+    const int32_t end = start == 128 ? 192 : 257;
+    input.meta.q_max_seq_len = end - start;
+    input.meta.kv_max_seq_len = end;
+    input.attention.host.q_seq_lens = {0, end - start};
+    input.attention.host.kv_seq_lens = {0, end};
+    const auto chunk = torch::arange(start, end, longs);
+    const auto step = model->forward(chunk.remainder(4), chunk, caches, input);
+    EXPECT_TRUE(step.hidden_states.isfinite().all().item<bool>());
+    EXPECT_TRUE(keys.slice(0, 0, 2).eq(3).all().item<bool>());
+    EXPECT_TRUE(index.slice(0, 0, 2).eq(4).all().item<bool>());
+  }
+  EXPECT_FALSE(keys[2][0].eq(3).all().item<bool>());
+  EXPECT_FALSE(index[2][0].eq(4).all().item<bool>());
+  for (const auto& cache : caches) {
+    EXPECT_FALSE(cache.get_swa_cache()[0].eq(7).any().item<bool>());
+  }
 }
 
 TEST_F(DeepseekV41MluModelTest, CpuBlockTablesSupportEagerPrefillAndDecode) {

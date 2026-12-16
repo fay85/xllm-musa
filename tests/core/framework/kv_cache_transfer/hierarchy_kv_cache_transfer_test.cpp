@@ -1564,8 +1564,9 @@ TEST(HierarchyKVCacheTransferTest,
 }
 
 TEST(HierarchyKVCacheTransferTest, SkipsDraftSwaDomainUnderV41BoundedReplay) {
-  if (!Platform::is_npu() || Platform::device_count() < 1) {
-    GTEST_SKIP() << "Requires an NPU device.";
+  if ((!Platform::is_npu() && !Platform::is_mlu()) ||
+      Platform::device_count() < 1) {
+    GTEST_SKIP() << "Requires an NPU or MLU device.";
   }
 
   auto& model_cfg = ModelConfig::get_instance();
@@ -1574,7 +1575,8 @@ TEST(HierarchyKVCacheTransferTest, SkipsDraftSwaDomainUnderV41BoundedReplay) {
   const ScopeGuard restore([&] {
     model_cfg.model_impl(prev_impl).enable_swa_bounded_replay(prev_replay);
   });
-  model_cfg.model_impl("python").enable_swa_bounded_replay(true);
+  model_cfg.model_impl(Platform::is_mlu() ? "native" : "python")
+      .enable_swa_bounded_replay(true);
 
   Device device(/*device_index=*/0);
   device.set_device();
@@ -1610,9 +1612,7 @@ TEST(HierarchyKVCacheTransferTest, SkipsDraftSwaDomainUnderV41BoundedReplay) {
   allocate_kv_caches(target_caches, shape, target_options);
   allocate_kv_caches(draft_caches, shape, draft_options);
 
-  CacheTensorLayoutContext layout;
-  layout.block_token_capacity = 128;
-  apply_cache_shape_layout(shape, &layout);
+  const auto layout = make_single_rank_layout(args, shape, /*block_size=*/128);
 
   HierarchyKVCacheTransfer::Options transfer_options =
       make_canonical_options("v41-dspark-swa-replay");

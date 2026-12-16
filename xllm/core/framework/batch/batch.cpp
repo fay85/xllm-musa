@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/request/sample_slot.h"
 #include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -61,13 +62,6 @@ void Batch::set_batch_id() {
 }
 
 namespace {
-
-uint32_t get_sample_source_position(const SampleSlot& sample_slot) {
-  if (sample_slot.token_position == 0) {
-    return 0;
-  }
-  return static_cast<uint32_t>(sample_slot.token_position - 1);
-}
 
 Token make_token(const RawToken& raw_token) {
   Token token(raw_token.id);
@@ -672,7 +666,7 @@ void Batch::refresh_output_targets() {
     }
 
     for (const auto& sample_slot : sample_slots) {
-      const uint32_t sample_source_position =
+      const size_t sample_source_position =
           get_sample_source_position(sample_slot);
       if (sample_source_position < n_kv_cache_tokens ||
           sample_source_position >= seq_len) {

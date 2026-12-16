@@ -649,6 +649,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
           !is_spec_draft_) {
         // Target prefill passes all context rows to the draft KV writer.
         output.sample_output.embeddings = embeddings;
+        output.draft_context_rows = std::move(model_output.draft_context_rows);
         output.aux_hidden_restore_index =
             std::move(model_output.aux_hidden_restore_index);
       } else if (sampling_params.selected_token_idxes.defined()) {

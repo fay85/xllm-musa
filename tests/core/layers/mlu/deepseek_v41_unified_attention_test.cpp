@@ -146,6 +146,71 @@ TEST(DeepseekV41MetadataTest, EagerPreparesStridedKvTableForScoreSelection) {
       torch::equal(kv.cpu(), torch::tensor({{1, 2}, {5, 6}}, torch::kInt32)));
 }
 
+TEST(DeepseekV41MetadataTest, ReplayOnlyMasksEvictedConsumerHistory) {
+  namespace bangc = kernel::mlu::bangc;
+  const torch::Device device(torch::kPrivateUse1, 0);
+  const torch::DeviceGuard guard(device);
+  const auto bf = torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+  const auto ints = bf.dtype(torch::kInt32);
+  ModelInputParams input;
+  input.meta.num_sequences = 2;
+  input.attention.host.q_seq_lens = {0, 384, 385};
+  input.meta.q_max_seq_len = 384;
+  input.meta.batch_forward_type = BatchForwardType::MIXED;
+  EXPECT_FALSE(deepseek_v41::plan_swa_replay(input, /*window=*/128, nullptr));
+  input.meta.batch_forward_type = BatchForwardType::PREFILL;
+  auto replay = deepseek_v41::plan_swa_replay(input, /*window=*/128, nullptr);
+  ASSERT_TRUE(replay);
+  const auto& suffix = replay->suffix;
+  EXPECT_EQ(suffix.lengths, (std::vector<int32_t>{128, 1}));
+  EXPECT_EQ(suffix.dropped, (std::vector<int32_t>{256, 0}));
+  EXPECT_EQ(suffix.rows.front(), 256);
+  EXPECT_EQ(suffix.rows.back(), 384);
+
+  // Zero queries give equal scores. The first query may read only its
+  // current value. The second query sees history positions [129, 255].
+  // Large values on both sides of the boundary expose a one-row shift in BF16.
+  for (int32_t heads : {8, 64}) {
+    SCOPED_TRACE(heads);
+    bangc::PagedAttentionMetadata m;
+    m.prefix = torch::tensor({0, 1, 2}, ints);
+    m.begins = torch::tensor({256, 256}, ints);
+    m.positions = m.begins;
+    m.requests = torch::tensor({0, 1}, ints);
+    m.valid_rows = torch::tensor({2}, ints);
+    m.swa_replay_floors = torch::tensor({256, 0}, ints);
+    m.swa_columns = torch::tensor({1}, ints);
+    m.swa_table = torch::tensor({{0}, {1}}, ints);
+    m.compressed_table = torch::zeros({2, 4}, ints);
+    m.topk = torch::full({2, 512}, -1, ints);
+    auto ring = torch::ones({256, 512}, bf);
+    ring.slice(/*dim=*/0, /*start=*/128, /*end=*/130).fill_(128.0);
+    ring.slice(0, 0, 128).fill_(std::numeric_limits<float>::quiet_NaN());
+    auto output = bangc::fused_paged_sparsed_attention(
+        bangc::PagedAttentionStage::PREFILL,
+        torch::zeros({2, heads, 512}, bf),
+        torch::ones({2, 512}, bf),
+        ring,
+        torch::zeros({128, 512}, bf),
+        torch::zeros({heads}, bf.dtype(torch::kFloat32)),
+        m,
+        /*ratio=*/1);
+    EXPECT_NEAR(output[0][0][0].item<float>(), 0.5, 0.01);
+    EXPECT_NEAR(output[1][0][0].item<float>(), 255.0 / 129.0, 0.01);
+    ring.slice(0, 0, 128).fill_(std::numeric_limits<float>::quiet_NaN());
+    output = bangc::fused_paged_sparsed_attention(
+        bangc::PagedAttentionStage::PREFILL,
+        torch::zeros({2, heads, 512}, bf),
+        torch::ones({2, 512}, bf),
+        ring,
+        torch::Tensor(),
+        torch::zeros({heads}, bf.dtype(torch::kFloat32)),
+        m,
+        /*ratio=*/0);
+    EXPECT_NEAR(output[0][0][0].item<float>(), 0.5, 0.01);
+  }
+}
+
 TEST(DeepseekV41MetadataTest, CapturedDecodeTracksLiveSwaTableWidth) {
   namespace bangc = kernel::mlu::bangc;
   const torch::Device device(torch::kPrivateUse1, 0);

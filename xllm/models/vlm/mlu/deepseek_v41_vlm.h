@@ -97,6 +97,11 @@ class DeepseekV41ForConditionalGenerationImpl final : public torch::nn::Module {
                                       ModelInputParams& input) {
     language_model_->prepare_graph_forward_metadata(state, positions, input);
   }
+  void prepare_graph_forward_inputs(ModelGraphMetadataState* state,
+                                    const torch::Tensor& tokens,
+                                    const ModelInputParams& input) {
+    language_model_->prepare_graph_forward_inputs(state, tokens, input);
+  }
 
   void load_model(std::unique_ptr<ModelLoader> loader) {
     for (const auto& state : loader->get_state_dicts()) {

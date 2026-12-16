@@ -39,6 +39,8 @@ struct ModelOutput {
   torch::Tensor aux_hidden_states;
   // Maps packed token rows to padded CP gather rows in aux_hidden_states.
   torch::Tensor aux_hidden_restore_index;
+  // Optional rows of the returned embeddings with live draft context KV.
+  torch::Tensor draft_context_rows;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
 

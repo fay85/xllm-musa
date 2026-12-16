@@ -29,6 +29,10 @@ struct SampleSlot {
   size_t token_position = 0;
 };
 
+constexpr size_t get_sample_source_position(const SampleSlot& slot) {
+  return slot.token_position == 0 ? 0 : slot.token_position - 1;
+}
+
 bool build_sample_slots(const std::string& request_id,
                         const std::string& prompt,
                         const std::string& literal,

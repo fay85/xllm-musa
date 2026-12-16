@@ -297,11 +297,17 @@ torch::Tensor DeepseekV41AttentionImpl::forward(
       auto& cache = caches[source_];
       const bool pooled = ratio_ == 2;
       kernel::mlu::bangc::CompressKvMetadata metadata;
-      metadata.query_start_loc = shared.query_prefix;
-      metadata.chunk_begins = shared.chunk_begins;
+      // At ratio one the compressed prefix is the unshared query prefix.
+      metadata.query_start_loc = shared.compressed[0].prefix;
+      metadata.chunk_begins = shared.compress_begins.defined()
+                                  ? shared.compress_begins
+                                  : shared.chunk_begins;
       metadata.compressed_start_loc = out.prefix;
       CHECK_EQ(tables.size(), 2u);
       metadata.compressed_block_table = tables[1];
+      if (shared.compress_rows.defined()) {
+        row_map = shared.compress_rows;
+      }
       metadata.input_row_map = std::move(row_map);
       std::optional<kernel::mlu::bangc::CompressKvPoolingInputs> pooling;
       if (pooled) {
@@ -369,6 +375,7 @@ torch::Tensor DeepseekV41AttentionImpl::forward(
   metadata.positions = pos;
   metadata.prefix = shared.query_prefix;
   metadata.begins = shared.chunk_begins;
+  metadata.swa_replay_floors = shared.swa_replay_floors;
   metadata.valid_rows = shared.num_valid_input_rows;
   torch::Tensor compressed;
   if (ratio_ > 0) {

@@ -724,9 +724,17 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
                                                      restore_index,
                                                      embeddings.size(0));
     }
+    torch::Tensor context_hidden = embeddings;
+    const auto& rows = output.draft_context_rows;
+    if (rows.defined()) {
+      c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+      context_hidden = embeddings.index_select(0, rows);
+      context_positions = context_positions.index_select(0, rows);
+      context_cache_slots = context_cache_slots.index_select(0, rows);
+    }
     Timer draft_timer;
     KvPushFailureIds failures = write_context_kv(processed_target_input,
-                                                 embeddings,
+                                                 context_hidden,
                                                  context_positions,
                                                  context_cache_slots);
     output.failed_request_ids.insert(

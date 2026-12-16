@@ -16,7 +16,9 @@ limitations under the License.
 #include "layers/mlu/deepseek_v41/deepseek_v41_metadata.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
+#include <numeric>
 
 #include "kernels/mlu/bangc/include/deepseek_v41_constants.h"
 
@@ -33,6 +35,10 @@ void prepare_buffer(torch::Tensor& target,
   CHECK(target.sizes().vec() == shape);
   CHECK(target.options().device() == options.device());
   CHECK(target.scalar_type() == options.dtype().toScalarType());
+}
+
+int32_t pooled_rows(int32_t begin, int32_t end, int32_t ratio) {
+  return end / ratio - begin / ratio;
 }
 
 void prepare_compress_metadata(Csa2Context& shared,
@@ -85,9 +91,9 @@ void prepare_compress_metadata(Csa2Context& shared,
       }
     }
     for (int32_t ratio : {1, 2}) {
-      compressed[ratio - 1][seq + 1] = compressed[ratio - 1][seq] +
-                                       (begins[seq] + count) / ratio -
-                                       begins[seq] / ratio;
+      auto& values = compressed[ratio - 1];
+      values[seq + 1] =
+          values[seq] + pooled_rows(begins[seq], begins[seq] + count, ratio);
     }
   }
   const int64_t metadata_size =
@@ -237,7 +243,279 @@ void prepare_block_tables(Csa2Context& shared,
   }
 }
 
+SwaReplaySuffix build_replay_suffix(const ModelInputParams& input,
+                                    int32_t window) {
+  SwaReplaySuffix suffix;
+  const int32_t batch = input.meta.num_sequences;
+  suffix.lengths.reserve(batch);
+  suffix.dropped.reserve(batch);
+  for (int32_t seq = 0; seq < batch; ++seq) {
+    const int32_t length = input.get_q_seq_len(seq);
+    const int32_t keep = std::min(length, window);
+    suffix.lengths.emplace_back(keep);
+    suffix.dropped.emplace_back(length - keep);
+  }
+  suffix.rows.reserve(
+      std::accumulate(suffix.lengths.begin(), suffix.lengths.end(), 0));
+  for (int32_t seq = 0; seq < batch; ++seq) {
+    const int32_t end = input.attention.host.q_seq_lens[seq + 1];
+    for (int32_t row = end - suffix.lengths[seq]; row < end; ++row) {
+      suffix.rows.emplace_back(row);
+    }
+  }
+  return suffix;
+}
+
 }  // namespace
+
+std::optional<SwaReplayPlan> plan_swa_replay(const ModelInputParams& input,
+                                             int32_t window,
+                                             ProcessGroup* dp_group) {
+  if (input.enable_graph) {
+    return std::nullopt;
+  }
+  const bool prefill = input.meta.batch_forward_type.no_decode() &&
+                       !input.is_spec_verify &&
+                       !input.use_dflash_proposal_attention &&
+                       input.meta.num_speculative_tokens == 0;
+  const auto& parallel = input.parallel;
+  const auto& raw = parallel.raw_dp_global_token_nums.empty()
+                        ? parallel.dp_global_token_nums
+                        : parallel.raw_dp_global_token_nums;
+  const bool distributed = dp_group && dp_group->world_size() > 1;
+  if (distributed) {
+    CHECK_EQ(raw.size(), static_cast<size_t>(dp_group->world_size()));
+    // Only replicated metadata can rule out the collective for every rank.
+    if (*std::max_element(raw.begin(), raw.end()) <= window) {
+      return std::nullopt;
+    }
+    if (!parallel.dp_is_decode.empty()) {
+      CHECK_EQ(parallel.dp_is_decode.size(), raw.size());
+      for (size_t rank = 0; rank < raw.size(); ++rank) {
+        if (raw[rank] > 0 && parallel.dp_is_decode[rank]) {
+          return std::nullopt;
+        }
+      }
+    }
+  } else if (!prefill || input.meta.q_max_seq_len <= window) {
+    return std::nullopt;
+  }
+
+  // One vote also supplies MoE's retained row count. Idle shards vote zero;
+  // an active mixed, decode or verify shard vetoes compaction for everyone.
+  constexpr int32_t kSkipReplay = -1;
+  SwaReplayPlan plan;
+  int32_t retained = distributed ? raw.at(dp_group->rank()) : 0;
+  if (prefill && input.meta.q_max_seq_len > window && has_request_rows(input) &&
+      (!distributed || retained > 0)) {
+    plan.suffix = build_replay_suffix(input, window);
+    retained = static_cast<int32_t>(plan.suffix.rows.size());
+  } else if (!prefill && retained > 0) {
+    retained = kSkipReplay;
+  }
+  if (!distributed) {
+    if (plan.suffix.rows.empty()) {
+      return std::nullopt;
+    }
+    if (!raw.empty()) {
+      plan.dp_counts.emplace_back(retained);
+    }
+    return plan;
+  }
+
+  const auto local = torch::tensor(
+      {retained},
+      torch::TensorOptions().device(dp_group->device()).dtype(torch::kInt32));
+  const auto counts = dp_group->allgather_base_sync(local).cpu().contiguous();
+  const auto* data = counts.data_ptr<int32_t>();
+  plan.dp_counts.assign(data, data + raw.size());
+  if (plan.dp_counts == raw ||
+      std::find(plan.dp_counts.begin(), plan.dp_counts.end(), kSkipReplay) !=
+          plan.dp_counts.end()) {
+    return std::nullopt;
+  }
+  return plan;
+}
+
+SwaReplayRows::SwaReplayRows(const SwaReplaySuffix& suffix,
+                             const torch::Device& device,
+                             const mlu_v4_cp::DeepseekV4CpContext* source,
+                             const mlu_v4_cp::DeepseekV4CpContext* target) {
+  const auto options =
+      torch::TensorOptions().device(device).dtype(torch::kInt64);
+  if (!source) {
+    local_indices_ = torch::tensor(suffix.rows, options);
+    if (target) {
+      local_indices_ =
+          local_indices_.index_select(0, target->local_row_indices);
+    }
+    return;
+  }
+  group_ = source->cp_group;
+  const auto& geometry = source->geometry;
+  std::vector<int32_t> ends;
+  std::partial_sum(geometry.tokens_per_rank.begin(),
+                   geometry.tokens_per_rank.end(),
+                   std::back_inserter(ends));
+  counts_.resize(ends.size(), 0);
+  std::vector<int64_t> local, restore;
+  local.reserve(suffix.rows.size());
+  restore.reserve(suffix.rows.size());
+  std::vector<int32_t> owners;
+  owners.reserve(suffix.rows.size());
+  for (int64_t row : suffix.rows) {
+    const int64_t packed = geometry.restore_indices.at(row);
+    const int32_t owner = static_cast<int32_t>(
+        std::upper_bound(ends.begin(), ends.end(), packed) - ends.begin());
+    owners.emplace_back(owner);
+    restore.emplace_back(counts_.at(owner)++);
+    if (owner == source->cp_rank) {
+      local.emplace_back(packed - (owner ? ends[owner - 1] : 0));
+    }
+  }
+  std::partial_sum(counts_.begin(), counts_.end(), ends.begin());
+  for (size_t i = 0; i < restore.size(); ++i) {
+    restore[i] += owners[i] ? ends[owners[i] - 1] : 0;
+  }
+  local_indices_ = torch::tensor(local, options);
+  restore_indices_ = torch::tensor(restore, options);
+  if (target) {
+    restore_indices_ =
+        restore_indices_.index_select(0, target->local_row_indices);
+  }
+}
+
+torch::Tensor SwaReplayRows::select(const torch::Tensor& tensor) const {
+  auto retained = tensor.index_select(0, local_indices_);
+  if (!group_) {
+    return retained;
+  }
+  return parallel_state::gather(retained, group_, counts_)
+      .index_select(0, restore_indices_);
+}
+
+void prepare_prefix_replay(Csa2Context& shared,
+                           const ModelInputParams& input,
+                           int32_t window,
+                           const mlu_v4_cp::DeepseekV4CpContext* cp) {
+  if (uses_decode_attention(input) || !has_request_rows(input)) {
+    return;
+  }
+  const auto& table = input.host_block_tables.at(BlockType::SWA);
+  CHECK(table.device().is_cpu());
+  const auto pages = table.accessor<int32_t, 2>();
+  const auto& prefix = shared.host_query_prefix;
+  const auto& begins = shared.host_chunk_begins;
+  const int32_t batch = shared.num_sequences;
+  std::vector<int32_t> floors(batch, 0);
+  bool active = false;
+  for (int32_t seq = 0; seq < batch; ++seq) {
+    if (begins[seq] == 0 || prefix[seq] == prefix[seq + 1]) {
+      continue;
+    }
+    // Normal eviction never removes a block intersecting the previous
+    // window. During replay the first private block starts after that bound.
+    int32_t col = 0;
+    while (col < table.size(1) && pages[seq][col] < 0) {
+      ++col;
+    }
+    CHECK_LT(col, table.size(1));
+    const int32_t start = col * kDeepseekV41MluKVBlockSize;
+    if (start > std::max(begins[seq] - window, 0)) {
+      CHECK_LE(start, begins[seq]);
+      floors[seq] = start;
+      active = true;
+    }
+  }
+  if (!active) {
+    return;
+  }
+
+  // Attention still sees all rows. Remap the compressor's input once for
+  // all source layers, including chunks entirely inside the shared prefix.
+  std::vector<int32_t> starts(batch);
+  std::vector<int32_t> rows;
+  rows.reserve(prefix.back());
+  std::array<std::vector<int32_t>, 2> offsets;
+  for (auto& values : offsets) {
+    values.resize(batch + 1, 0);
+  }
+  for (int32_t seq = 0; seq < batch; ++seq) {
+    const int32_t end = begins[seq] + prefix[seq + 1] - prefix[seq];
+    starts[seq] =
+        floors[seq] ? std::min(end, floors[seq] + window) : begins[seq];
+    for (int32_t ratio : {1, 2}) {
+      auto& values = offsets[ratio - 1];
+      values[seq + 1] = values[seq] + pooled_rows(starts[seq], end, ratio);
+    }
+    for (int32_t row = prefix[seq + 1] - (end - starts[seq]);
+         row < prefix[seq + 1];
+         ++row) {
+      rows.emplace_back(
+          cp ? static_cast<int32_t>(cp->geometry.restore_indices.at(row))
+             : row);
+    }
+  }
+  const auto options = shared.query_prefix.options();
+  shared.swa_replay_floors = torch::tensor(floors, options);
+  shared.compress_begins = torch::tensor(starts, options);
+  shared.compress_rows = torch::tensor(rows, options);
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    shared.compressed[i].prefix = torch::tensor(offsets[i], options);
+  }
+}
+
+void compact_consumer_metadata(Csa2Context& shared,
+                               const SwaReplaySuffix& suffix,
+                               const SwaReplayRows& rows,
+                               const torch::Tensor& global_rows,
+                               const mlu_v4_cp::DeepseekV4CpContext* target) {
+  // Top-K values are absolute global KV positions on MLU. Only the query axis
+  // moves.
+  const int64_t source_rows = shared.packed_topk.size(0);
+  shared.packed_topk = rows.select(shared.packed_topk);
+  shared.packed_candidates = rows.select(shared.packed_candidates);
+  if (shared.packed_topk.size(0) > source_rows) {
+    // Ragged CP redistribution can increase one rank's local row count.
+    namespace bangc = kernel::mlu::bangc;
+    const int64_t bytes =
+        bangc::score_select_workspace(shared.packed_topk.size(0),
+                                      shared.num_sequences,
+                                      bangc::ScoreSelectMode::FILTER,
+                                      bangc::ScoreSelectPhase::PREFILL);
+    if (bytes > shared.select_workspace.numel()) {
+      shared.select_workspace =
+          torch::empty({bytes}, shared.select_workspace.options());
+    }
+  }
+  auto& prefix = shared.host_query_prefix;
+  std::vector<int32_t> floors(suffix.lengths.size(), 0);
+  std::vector<int32_t> requests;
+  requests.reserve(suffix.rows.size());
+  for (size_t seq = 0; seq < suffix.lengths.size(); ++seq) {
+    prefix[seq + 1] = prefix[seq] + suffix.lengths[seq];
+    shared.host_chunk_begins[seq] += suffix.dropped[seq];
+    if (suffix.dropped[seq] > 0) {
+      floors[seq] = shared.host_chunk_begins[seq];
+    }
+    requests.insert(
+        requests.end(), suffix.lengths[seq], static_cast<int32_t>(seq));
+  }
+  const auto ints = global_rows.options().dtype(torch::kInt32);
+  auto retained_floors = torch::tensor(floors, ints);
+  shared.swa_replay_floors =
+      shared.swa_replay_floors.defined()
+          ? torch::maximum(shared.swa_replay_floors, retained_floors)
+          : retained_floors;
+  shared.query_prefix = torch::tensor(prefix, ints);
+  shared.chunk_begins = torch::tensor(shared.host_chunk_begins, ints);
+  shared.query_requests = torch::tensor(requests, ints);
+  if (target) {
+    shared.query_requests =
+        shared.query_requests.index_select(0, target->local_row_indices);
+  }
+  shared.num_valid_input_rows.fill_(shared.query_requests.numel());
+}
 
 bool uses_decode_attention(const ModelInputParams& input) {
   return input.meta.batch_forward_type.is_decode() || input.is_spec_verify ||

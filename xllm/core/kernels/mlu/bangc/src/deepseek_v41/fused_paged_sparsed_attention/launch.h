@@ -28,6 +28,7 @@ struct Params {
   const int32_t* positions;
   const int32_t* kv_prefix;
   const int32_t* begins;
+  const int32_t* swa_replay_floors;
   const int32_t* num_valid_rows;
   void* output;
   const int32_t* logical_swa_columns;
