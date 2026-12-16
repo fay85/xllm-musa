@@ -208,13 +208,16 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             and x.data_ptr() % 16 == 0
         )
 
+    def can_reduce_in_graph(self, x: torch.Tensor) -> bool:
+        return (
+            _graph_input_registration.get() is not None
+            and self.can_fuse(x)
+            and not (self.world_size == 4 and x.numel() * x.element_size() > _MAX_TP4_GRAPH_REDUCE_BYTES)
+        )
+
     def _reduce_inplace(self, x: torch.Tensor) -> bool:
         registration = _graph_input_registration.get()
-        if (
-            registration is None
-            or not self.can_fuse(x)
-            or (self.world_size == 4 and x.numel() * x.element_size() > _MAX_TP4_GRAPH_REDUCE_BYTES)
-        ):
+        if registration is None or not self.can_reduce_in_graph(x):
             return False
         rank_data = registration.record(self, x)
         if not registration._capturing:
@@ -353,6 +356,15 @@ class _GraphInputRegistration:
 _graph_input_registration: ContextVar[_GraphInputRegistration | None] = ContextVar(
     "musa_graph_input_registration", default=None
 )
+
+
+def is_graph_registration_active() -> bool:
+    return _graph_input_registration.get() is not None
+
+
+def is_graph_capture_active() -> bool:
+    registration = _graph_input_registration.get()
+    return registration is not None and registration._capturing
 
 
 @contextmanager

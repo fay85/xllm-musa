@@ -35,6 +35,15 @@ PINNED_VERSIONS = {
     "torch_musa": "2.9.1",
     "triton": "3.2.0",
 }
+COMPATIBLE_PINNED_VERSIONS = (
+    PINNED_VERSIONS,
+    {
+        **PINNED_VERSIONS,
+        "torch": "2.9.0.post1",
+        "torch_musa": "2.9.0.post1",
+        "triton": "3.2.0+musa4.3.10",
+    },
+)
 
 _TENSOR = {"type": "DLTensor*"}
 _OPTIONAL_TENSOR = {"type": "Optional", "args": [_TENSOR]}

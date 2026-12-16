@@ -236,8 +236,9 @@ def _warmup_paged(
     decode: bool,
     single_split: bool = False,
 ) -> None:
-    from flash_attn_interface import flash_attn_with_kvcache, get_scheduler_metadata
     from mate.jit.attention.fmha.fmha_utils import _resolve_mask
+
+    flash_attn_with_kvcache = kernels.import_fa3_backend().flash_attn_with_kvcache
 
     dtype = config.cache_dtype or config.dtype
     kv = torch.empty((1, config.page_size, config.num_kv_heads, config.head_dim), dtype=dtype, device=config.device)
@@ -275,7 +276,7 @@ def _warmup_paged(
                 num_splits=1,
             )
             continue
-        scheduler = get_scheduler_metadata(
+        scheduler = kernels.get_fa3_scheduler_metadata(
             batch_size=batch,
             max_seqlen_q=length,
             max_seqlen_k=kv_length,
@@ -283,7 +284,7 @@ def _warmup_paged(
             num_heads_kv=config.num_kv_heads,
             headdim=config.head_dim,
             headdim_v=config.head_dim,
-            cache_seqlens=used,
+            kv_seq_lens=used,
             cu_seqlens_q=cu,
             qkv_dtype=dtype,
             page_size=config.page_size,

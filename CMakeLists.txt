@@ -715,10 +715,13 @@ if(USE_MUSA)
       ${_TORCH_MUSA_ROOT}/share/torch_musa_codegen
       ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include
       ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include/torch/csrc/api/include
-      ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include/torch/csrc/musa
       $ENV{PYTHON_INCLUDE_PATH}
       $ENV{PYTORCH_INSTALL_PATH}/include
       $ENV{PYTORCH_INSTALL_PATH}/include/torch/csrc/api/include
+  )
+  # Keep TorchMUSA private headers behind dependency include directories.
+  add_compile_options(
+    "SHELL:-idirafter ${_TORCH_MUSA_ROOT}/share/generated_cuda_compatible/include/torch/csrc/musa"
   )
 
   link_directories(
@@ -905,8 +908,16 @@ include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sentencepiece
 # Also add other commonly used third_party directories as system headers
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minja)
 if(USE_MUSA)
-  set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=mp_31")
-  set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=mp_31")
+  set(MUSA_OFFLOAD_ARCH "mp_31" CACHE STRING "MUSA offload architecture")
+  set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=${MUSA_OFFLOAD_ARCH}")
+  set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=${MUSA_OFFLOAD_ARCH}")
+endif()
+
+# When CURL is resolved via CURLConfig.cmake without vcpkg's FindCURL wrapper,
+# CURL::libcurl is defined while CURL_LIBRARIES remains empty.
+find_package(CURL CONFIG QUIET)
+if(TARGET CURL::libcurl AND NOT CURL_LIBRARIES)
+  set(CURL_LIBRARIES CURL::libcurl)
 endif()
 
 # add subdirectories

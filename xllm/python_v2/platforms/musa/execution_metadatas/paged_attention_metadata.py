@@ -26,8 +26,13 @@ from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import
     mtp_draft_selection,
     mtp_step_kv_lengths,
 )
+from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import get_fa3_scheduler_metadata
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
+
+
+def _is_graph_scheduler_device(device: torch.device) -> bool:
+    return device.type == "musa"
 
 
 @dataclass(slots=True)
@@ -202,19 +207,18 @@ class PagedAttentionMetadataBuilder:
         cu_seqlens: torch.Tensor,
     ) -> torch.Tensor | None:
         if (
-            kv_seq_lens.device.type != "musa"
+            not _is_graph_scheduler_device(kv_seq_lens.device)
             or self._num_heads <= 0
             or self._page_size <= 0
             or self._kv_dtype is None
         ):
             return None
-        from flash_attn_interface import get_scheduler_metadata
 
         kv_heads, head_dim = self._geometry
         width = self._query_width
         # max_seqlen_k stays at the model length so the captured tensor keeps
         # one shape. Live lengths are cache_seqlens, which are copied in place.
-        return get_scheduler_metadata(
+        return get_fa3_scheduler_metadata(
             batch_size=requests,
             max_seqlen_q=width,
             max_seqlen_k=max(self._max_model_len, width),
@@ -222,7 +226,7 @@ class PagedAttentionMetadataBuilder:
             num_heads_kv=kv_heads,
             headdim=head_dim,
             headdim_v=head_dim,
-            cache_seqlens=kv_seq_lens,
+            kv_seq_lens=kv_seq_lens,
             qkv_dtype=self._kv_dtype,
             cu_seqlens_q=cu_seqlens if width > 1 else None,
             page_size=self._page_size,
@@ -296,9 +300,7 @@ class PagedAttentionMetadataBuilder:
                 persistent_metadata.cu_seqlens,
             )
             if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
-                raise ValueError(
-                    "FA3 graph scheduler shape changed; max_seqlen_k stays at the model length"
-                )
+                raise ValueError("FA3 graph scheduler shape changed; max_seqlen_k stays at the model length")
             persistent_metadata.graph_scheduler.copy_(fresh)
         if persistent_metadata.draft_step_schedulers:
             self._refresh_draft_step_schedulers(persistent_metadata, input_batch)
@@ -354,7 +356,7 @@ class PagedAttentionMetadataBuilder:
             raise ValueError("MTP selected-row count exceeds graph capacity")
         rows = selected.to(device=persistent_metadata.kv_seq_lens.device, dtype=torch.long)
         full = rows.new_full((capacity,), -1)
-        full[:rows.numel()].copy_(rows)
+        full[: rows.numel()].copy_(rows)
         for index, (held, destination) in enumerate(zip(lengths, schedulers, strict=True)):
             fresh_lengths = mtp_step_kv_lengths(persistent_metadata.kv_seq_lens, full, index + 1)
             held.copy_(fresh_lengths.to(dtype=held.dtype))

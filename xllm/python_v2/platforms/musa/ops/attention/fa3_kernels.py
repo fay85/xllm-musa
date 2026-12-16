@@ -15,6 +15,7 @@
 """MUSA paged-cache writes with persistent graph input addresses."""
 
 import importlib.metadata
+import inspect
 import json
 import os
 from functools import cache
@@ -66,6 +67,59 @@ def reshape_paged_cache(
     store_paged_cache(slot_mapping, keys, values, key_cache, value_cache)
 
 
+def import_fa3_backend():
+    try:
+        import flash_attn_interface as fa3_backend
+    except ModuleNotFoundError as exc:
+        if exc.name != "flash_attn_interface":
+            raise
+        from mate import mha_interface as fa3_backend
+    return fa3_backend
+
+
+def get_fa3_scheduler_metadata(
+    *,
+    batch_size: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    headdim: int,
+    headdim_v: int,
+    kv_seq_lens: torch.Tensor,
+    qkv_dtype: torch.dtype,
+    page_size: int,
+    causal: bool,
+    num_splits: int,
+    cu_seqlens_q: torch.Tensor | None = None,
+    window_size: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    get_scheduler_metadata = import_fa3_backend().get_scheduler_metadata
+    params = inspect.signature(get_scheduler_metadata).parameters
+    kwargs: dict[str, object] = {
+        "batch_size": batch_size,
+        "max_seqlen_q": max_seqlen_q,
+        "max_seqlen_k": max_seqlen_k,
+        "num_heads_q": num_heads_q,
+        "num_heads_kv": num_heads_kv,
+        "headdim": headdim,
+        "headdim_v": headdim_v,
+        "qkv_dtype": qkv_dtype,
+        "page_size": page_size,
+        "causal": causal,
+        "num_splits": num_splits,
+    }
+    if "cache_seqlens" in params:
+        kwargs["cache_seqlens"] = kv_seq_lens
+    else:
+        kwargs["seqused_k"] = kv_seq_lens
+    if cu_seqlens_q is not None:
+        kwargs["cu_seqlens_q"] = cu_seqlens_q
+    if window_size is not None:
+        kwargs["window_size"] = window_size
+    return get_scheduler_metadata(**kwargs)
+
+
 def prepare_paged_decode_scheduler(
     q: torch.Tensor,
     kv_seq_lens: torch.Tensor,
@@ -75,9 +129,7 @@ def prepare_paged_decode_scheduler(
     *,
     kv_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    from flash_attn_interface import get_scheduler_metadata
-
-    return get_scheduler_metadata(
+    return get_fa3_scheduler_metadata(
         batch_size=q.shape[0],
         max_seqlen_q=1,
         max_seqlen_k=max_seq_len,
@@ -85,7 +137,7 @@ def prepare_paged_decode_scheduler(
         num_heads_kv=num_kv_heads,
         headdim=q.shape[2],
         headdim_v=q.shape[2],
-        cache_seqlens=kv_seq_lens,
+        kv_seq_lens=kv_seq_lens,
         qkv_dtype=q.dtype if kv_dtype is None else kv_dtype,
         page_size=page_size,
         causal=True,
@@ -102,7 +154,7 @@ def paged_decode_attention(
     scale: float,
     scheduler_metadata: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    from flash_attn_interface import flash_attn_with_kvcache
+    flash_attn_with_kvcache = import_fa3_backend().flash_attn_with_kvcache
 
     return flash_attn_with_kvcache(
         prepare_paged_query(q, key_cache.dtype).unsqueeze(1),
@@ -131,9 +183,7 @@ def prepare_paged_prefill_scheduler(
     num_splits: int = 0,
     kv_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    from flash_attn_interface import get_scheduler_metadata
-
-    return get_scheduler_metadata(
+    return get_fa3_scheduler_metadata(
         batch_size=kv_seq_lens.numel(),
         max_seqlen_q=max_query_len,
         max_seqlen_k=max_seq_len,
@@ -141,7 +191,7 @@ def prepare_paged_prefill_scheduler(
         num_heads_kv=num_kv_heads,
         headdim=q.shape[2],
         headdim_v=q.shape[2],
-        cache_seqlens=kv_seq_lens,
+        kv_seq_lens=kv_seq_lens,
         qkv_dtype=q.dtype if kv_dtype is None else kv_dtype,
         cu_seqlens_q=cu_seqlens_q,
         page_size=page_size,
@@ -166,7 +216,7 @@ def paged_prefill_attention(
     *,
     num_splits: int = 0,
 ) -> torch.Tensor:
-    from flash_attn_interface import flash_attn_with_kvcache
+    flash_attn_with_kvcache = import_fa3_backend().flash_attn_with_kvcache
 
     return flash_attn_with_kvcache(
         prepare_paged_query(q, key_cache.dtype),
@@ -194,7 +244,7 @@ def packed_prefill_attention(
     causal: bool,
     window_size: tuple[int, int] = (-1, -1),
 ) -> torch.Tensor:
-    from flash_attn_interface import flash_attn_varlen_func
+    flash_attn_varlen_func = import_fa3_backend().flash_attn_varlen_func
 
     return flash_attn_varlen_func(
         q,

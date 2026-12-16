@@ -139,6 +139,28 @@ def _trim_graph_output(
     return output[:token_count]
 
 
+_SHARED_STREAM_LOCK = Lock()
+_SHARED_DEVICE_STREAMS: dict[int, object] = {}
+
+
+def _shared_musa_graph_stream(device: torch.device) -> object:
+    """Share one MUSA graph stream per device across serial target/draft runners.
+
+    Serial target and MTP draft graphs share the per-device MusaAllReduceNorm
+    IPC signal buffer. Running them on separate streams with cross-stream
+    wait_stream chains can deadlock on multi-rank warmup/replay; sharing a
+    single per-device graph stream keeps all graph captures and replays
+    strictly FIFO without adding runtime synchronization overhead.
+    """
+    index = device.index if device.index is not None else torch.musa.current_device()
+    with _SHARED_STREAM_LOCK:
+        stream = _SHARED_DEVICE_STREAMS.get(index)
+        if stream is None:
+            stream = torch.musa.Stream(device=device)
+            _SHARED_DEVICE_STREAMS[index] = stream
+        return stream
+
+
 class MusaGraphRunner:
     def __init__(
         self,
@@ -265,7 +287,7 @@ class MusaGraphRunner:
                 yield
                 return
             if self._stream is None:
-                self._stream = torch.musa.Stream(device=self.config.device)
+                self._stream = _shared_musa_graph_stream(self.config.device)
                 self._pool = torch.musa.graph_pool_handle()
             caller = torch.musa.current_stream(self.config.device)
             with torch.musa.stream(self._stream):
@@ -393,7 +415,15 @@ class MusaGraphRunner:
         with (
             xllm_runtime.DeviceCaptureGuard(index),
             registration.capture(),
-            torch.musa.graph(graph, stream=self._stream, pool=self._pool),
+            # Use relaxed capture error mode so MUSA 4.3.10 ProcessGroupMCCL'''s
+            # background watchdog thread (polling WorkMCCL events via musaEventQuery)
+            # does not abort with "operation not permitted when stream is capturing".
+            torch.musa.graph(
+                graph,
+                stream=self._stream,
+                pool=self._pool,
+                capture_error_mode="relaxed",
+            ),
         ):
             output = forward()
         graph._tp_norm_resources = registration.bind()
@@ -418,6 +448,11 @@ class MusaGraphRunner:
             snapshots = self._snapshot_states(entry.contexts)
             entry.graph.replay()
             self._restore_states(snapshots)
+            if self.config.device.type == "musa" and self._stream is not None:
+                # Startup-only sync ensures each warmup bucket'''s capture,
+                # replay, and state restore finish before the next bucket
+                # begins capturing on the shared device stream.
+                self._stream.synchronize()
             self.last_graph_rows = rows
             return self._trim(entry.output, inputs)
 

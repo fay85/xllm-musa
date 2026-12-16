@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from xllm.core.kernels.musa.aot_config import (
+    COMPATIBLE_PINNED_VERSIONS,
     FFI_SIGNATURES,
     FUSED_MOE_RECIPES,
     OPERATOR_RECIPES,
-    PINNED_VERSIONS,
     PROFILE,
     SCHEMA_VERSION,
 )
@@ -135,7 +135,7 @@ def validate_bundle(root: Path, expected_id: str | None = None) -> dict[str, Any
     bundle_id = manifest["bundle_id"]
     inputs = manifest["inputs"]
     if (
-        inputs.get("versions") != PINNED_VERSIONS
+        inputs.get("versions") not in COMPATIBLE_PINNED_VERSIONS
         or inputs.get("architecture") != "mp31"
         or inputs.get("cxx11_abi") is not True
         or inputs.get("profile") != PROFILE

@@ -226,3 +226,278 @@ def test_attention_warmup_precedes_capture_and_reuses_bound_geometry(
         32,
     )
     assert draft._warmup_batch_sizes == (1, 4, 8)
+
+
+def test_fa3_backend_import_preserves_nested_module_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import sys
+
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels
+
+    orig_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "flash_attn_interface":
+            raise ModuleNotFoundError("No module named 'missing_dep'", name="missing_dep")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "flash_attn_interface", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    with pytest.raises(ModuleNotFoundError, match="missing_dep"):
+        fa3_kernels.import_fa3_backend()
+
+
+@pytest.mark.parametrize("decode", (True, False))
+def test_fa3_warmup_paged_falls_back_to_mate_mha_interface(monkeypatch: pytest.MonkeyPatch, decode: bool) -> None:
+    import sys
+    from types import ModuleType
+
+    import torch
+
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_warmup
+
+    scheduler_calls: list[dict[str, object]] = []
+    attn_calls: list[dict[str, object]] = []
+
+    def fake_get_scheduler_metadata(
+        *,
+        batch_size: int,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        num_heads_q: int,
+        num_heads_kv: int,
+        headdim: int,
+        headdim_v: int,
+        seqused_k: torch.Tensor,
+        qkv_dtype: torch.dtype,
+        page_size: int,
+        causal: bool,
+        num_splits: int,
+        cu_seqlens_q: torch.Tensor | None = None,
+        window_size: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        scheduler_calls.append(
+            {
+                "batch_size": batch_size,
+                "max_seqlen_q": max_seqlen_q,
+                "max_seqlen_k": max_seqlen_k,
+                "seqused_k": seqused_k,
+                "cu_seqlens_q": cu_seqlens_q,
+                "window_size": window_size,
+                "page_size": page_size,
+                "causal": causal,
+                "num_splits": num_splits,
+                "qkv_dtype": qkv_dtype,
+                "num_heads_q": num_heads_q,
+                "num_heads_kv": num_heads_kv,
+                "headdim": headdim,
+                "headdim_v": headdim_v,
+            }
+        )
+        return torch.zeros(4, dtype=torch.int32)
+
+    def fake_flash_attn_with_kvcache(*args: object, **kwargs: object) -> torch.Tensor:
+        attn_calls.append({"args": args, "kwargs": kwargs})
+        return args[0]
+
+    import mate
+    import mate.mha_interface  # noqa: F401 - ensure monkeypatch records real module before patching
+
+    fake_mha = ModuleType("mate.mha_interface")
+    fake_mha.get_scheduler_metadata = fake_get_scheduler_metadata
+    fake_mha.flash_attn_with_kvcache = fake_flash_attn_with_kvcache
+
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", None)
+    monkeypatch.setitem(sys.modules, "mate.mha_interface", fake_mha)
+    monkeypatch.setattr(mate, "mha_interface", fake_mha)
+
+    config = fa3_warmup.AttentionWarmupConfig(
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=64,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        causal=True,
+        page_size=16,
+    )
+    fa3_warmup._warmup_paged(config, 1 if decode else 4, 32, 1, decode=decode)
+    fa3_warmup._warmup_paged(config, 1 if decode else 4, 32, 1, decode=decode, single_split=True)
+
+    assert scheduler_calls
+    assert all(isinstance(call["seqused_k"], torch.Tensor) for call in scheduler_calls)
+    assert len(attn_calls) == 2 * len(scheduler_calls)
+
+
+def test_paged_graph_scheduler_allocation_and_replay_with_mate_mha_interface_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    import torch
+
+    from xllm.python_v2.model_executor.input_batch import InputBatch
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.execution_metadatas import paged_attention_metadata as paged_meta
+    from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import MtpDraftMetadata
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+
+    calls: list[dict[str, object]] = []
+
+    def fake_get_scheduler_metadata(
+        *,
+        batch_size: int,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        num_heads_q: int,
+        num_heads_kv: int,
+        headdim: int,
+        headdim_v: int,
+        seqused_k: torch.Tensor,
+        qkv_dtype: torch.dtype,
+        page_size: int,
+        causal: bool,
+        num_splits: int,
+        cu_seqlens_q: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        calls.append(
+            {
+                "batch_size": batch_size,
+                "max_seqlen_q": max_seqlen_q,
+                "max_seqlen_k": max_seqlen_k,
+                "seqused_k": seqused_k.clone(),
+                "cu_seqlens_q": cu_seqlens_q,
+                "qkv_dtype": qkv_dtype,
+                "page_size": page_size,
+                "causal": causal,
+                "num_splits": num_splits,
+                "num_heads_q": num_heads_q,
+                "num_heads_kv": num_heads_kv,
+                "headdim": headdim,
+                "headdim_v": headdim_v,
+            }
+        )
+        return seqused_k.detach().to(torch.int32).clone()
+
+    import mate
+    import mate.mha_interface  # noqa: F401 - ensure monkeypatch records real module before patching
+
+    fake_mha = ModuleType("mate.mha_interface")
+    fake_mha.get_scheduler_metadata = fake_get_scheduler_metadata
+
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", None)
+    monkeypatch.setitem(sys.modules, "mate.mha_interface", fake_mha)
+    monkeypatch.setattr(mate, "mha_interface", fake_mha)
+    monkeypatch.setattr(paged_meta, "_is_graph_scheduler_device", lambda device: True)
+
+    builder = paged_meta.PagedAttentionMetadataBuilder.from_config(
+        {
+            "n_layers": 1,
+            "layer_types": ("full_attention",),
+            "n_kv_heads": 2,
+            "n_heads": 4,
+            "head_dim": 64,
+            "tp_size": 1,
+            "query_width": 1,
+            "max_position_embeddings": 64,
+        }
+    )
+    assert builder is not None
+    key = torch.zeros((8, 16, 2, 64), dtype=torch.bfloat16)
+    builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
+
+    lengths = (4, 9)
+    batch = InputBatch(
+        input_ids=torch.zeros(2, dtype=torch.int64),
+        positions=torch.arange(2),
+        num_reqs=2,
+        num_tokens=2,
+        num_scheduled_tokens=(1, 1),
+        num_computed_tokens=(3, 8),
+        query_start_loc=(0, 1, 2),
+        is_prefilling=(False, False),
+        num_tokens_after_padding=2,
+        sampling=MtpDraftMetadata(torch.tensor([1]), 2),
+    )
+    view = AttentionMetadataView(
+        slot_mapping=torch.arange(2, dtype=torch.int32),
+        block_table=torch.zeros((2, 4), dtype=torch.int32),
+        kv_seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        linear_state_indices=None,
+        q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
+        kv_seq_lens_host_values=lengths,
+    )
+
+    persistent = builder.allocate_persistent(batch, view)
+    assert persistent.graph_scheduler is not None
+    assert len(persistent.draft_step_schedulers) == 1
+    assert len(calls) == 2
+
+    builder.update_persistent(persistent, batch, view)
+    assert persistent.graph_scheduler.tolist() == [4, 9]
+    assert persistent.draft_step_schedulers[0].tolist() == [10]
+    assert len(calls) == 4
+
+
+def test_paged_graph_scheduler_real_musa_mate_mha_interface_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    import torch
+
+    if not hasattr(torch, "musa") or not torch.musa.is_available():
+        pytest.skip("MUSA device unavailable")
+
+    from xllm.python_v2.model_executor.input_batch import InputBatch
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import (
+        PagedAttentionMetadataBuilder,
+    )
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", None)
+    device = torch.device("musa:0")
+    builder = PagedAttentionMetadataBuilder.from_config(
+        {
+            "n_layers": 1,
+            "layer_types": ("full_attention",),
+            "n_kv_heads": 2,
+            "n_heads": 8,
+            "head_dim": 128,
+            "tp_size": 1,
+            "query_width": 1,
+            "max_position_embeddings": 128,
+        }
+    )
+    assert builder is not None
+    key = torch.zeros((8, 64, 2, 128), dtype=torch.bfloat16, device=device)
+    builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
+
+    lengths = (4, 9)
+    batch = InputBatch(
+        input_ids=torch.zeros(2, dtype=torch.int64, device=device),
+        positions=torch.arange(2, device=device),
+        num_reqs=2,
+        num_tokens=2,
+        num_scheduled_tokens=(1, 1),
+        num_computed_tokens=(3, 8),
+        query_start_loc=(0, 1, 2),
+        is_prefilling=(False, False),
+        num_tokens_after_padding=2,
+    )
+    view = AttentionMetadataView(
+        slot_mapping=torch.arange(2, dtype=torch.int32, device=device),
+        block_table=torch.zeros((2, 2), dtype=torch.int32, device=device),
+        kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+        linear_state_indices=None,
+        q_cu_seq_lens=torch.arange(3, dtype=torch.int32, device=device),
+        kv_seq_lens_host_values=lengths,
+    )
+
+    persistent = builder.allocate_persistent(batch, view)
+    assert persistent.graph_scheduler is not None
+    assert persistent.graph_scheduler.device == device
+    assert persistent.graph_scheduler.dtype == torch.int32
+    assert persistent.graph_scheduler.numel() > 0
+
+    builder.update_persistent(persistent, batch, view)
