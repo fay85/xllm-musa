@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -529,6 +531,107 @@ class BuildDependenciesTest(unittest.TestCase):
 
             out_opt_out = _configure("b_off", {"XLLM_CACHE_ROOT": str(ci_cache), "XLLM_CARGO_TARGET_DIR": "0"})
             self.assertIn(f"CARGO_TARGET_DIR={(root / 'b_off' / 'a').as_posix()}", out_opt_out)
+
+    def test_submodule_policy_commands_and_cli(self) -> None:
+        musa_top = tuple(p for p in utils._COMMON_SUBMODULES if p != "third_party/Mooncake")
+        cases = (
+            (
+                "musa",
+                False,
+                [
+                    ["git", "submodule", "update", "--init", "--force", "--", *musa_top],
+                    ["git", "submodule", "update", "--init", "--recursive", "--force", "--", "third_party/Mooncake"],
+                ],
+            ),
+            (
+                "MUSA",
+                False,
+                [
+                    ["git", "submodule", "update", "--init", "--force", "--", *musa_top],
+                    ["git", "submodule", "update", "--init", "--recursive", "--force", "--", "third_party/Mooncake"],
+                ],
+            ),
+            (
+                "mlu",
+                True,
+                [["git", "submodule", "update", "--init", "--recursive", "--force", "--", *utils._COMMON_SUBMODULES]],
+            ),
+            ("npu", False, [["git", "submodule", "update", "--init", "--recursive", "--force"]]),
+        )
+        for device, expected_auto_update, expected_commands in cases:
+            with self.subTest(device=device):
+                policy = utils._get_submodule_policy(device)
+                self.assertEqual(policy.auto_update, expected_auto_update)
+                self.assertEqual(utils._get_submodule_update_commands(policy, force=True), expected_commands)
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(utils, "_run_command") as run,
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(utils._cli_main(["--sync-submodules", "--device", "MUSA", "--dry-run"]), 0)
+        run.assert_not_called()
+        printed = stdout.getvalue().splitlines()
+        self.assertEqual(len(printed), 2)
+        self.assertNotIn("--recursive", printed[0])
+        self.assertNotIn("third_party/Mooncake", printed[0])
+        self.assertIn("--recursive -- third_party/Mooncake", printed[1])
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            utils._cli_main(["--sync-submodules"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_scoped_submodule_checks_and_failure_hints(self) -> None:
+        musa_top = tuple(p for p in utils._COMMON_SUBMODULES if p != "third_party/Mooncake")
+        with mock.patch.object(
+            utils,
+            "_run_git_command",
+            side_effect=[(True, "-deadbeef third_party/brpc\n"), (True, " 1234abcd third_party/Mooncake\n")],
+        ) as run_git:
+            issues = utils._collect_policy_submodule_issues("/repo", utils._get_submodule_policy("musa"))
+        self.assertEqual(issues, {"third_party/brpc": "uninitialized (expected commit starts with deadbeef)"})
+        self.assertEqual(
+            run_git.call_args_list,
+            [
+                mock.call("/repo", ["submodule", "status", "--", *musa_top]),
+                mock.call("/repo", ["submodule", "status", "--recursive", "--", "third_party/Mooncake"]),
+            ],
+        )
+
+        with (
+            mock.patch.object(utils, "_run_git_command", return_value=(False, "")),
+            mock.patch.object(utils, "_print_manual_check_commands") as manual,
+            self.assertRaises(SystemExit),
+        ):
+            utils._collect_submodule_init_issues("/repo with spaces", musa_top, recursive=False)
+        commands = manual.call_args.args[0]
+        self.assertEqual(shlex.split(commands[0]), ["cd", "/repo with spaces"])
+        self.assertEqual(shlex.split(commands[1]), ["git", "submodule", "status", "--", *musa_top])
+        self.assertEqual(shlex.split(commands[2]), ["git", "submodule", "update", "--init", "--", *musa_top])
+
+        with (
+            mock.patch.object(utils, "_collect_policy_submodule_issues", return_value={"third_party/brpc": "missing"}),
+            mock.patch.object(utils, "sync_submodules") as sync,
+            mock.patch.object(utils.logger, "error") as log_error,
+            self.assertRaises(SystemExit),
+        ):
+            utils._prepare_submodules_or_exit("/repo", "MUSA")
+        sync.assert_not_called()
+        logged = "\n".join(
+            call.args[0] % call.args[1:] if len(call.args) > 1 else call.args[0] for call in log_error.call_args_list
+        )
+        self.assertIn("--sync-submodules --device musa [--force]", logged)
+
+        with (
+            mock.patch.object(
+                utils,
+                "_collect_policy_submodule_issues",
+                side_effect=[{"third_party/brpc": "missing"}, {}],
+            ),
+            mock.patch.object(utils, "sync_submodules") as sync_mlu,
+        ):
+            utils._prepare_submodules_or_exit("/repo", "mlu")
+        sync_mlu.assert_called_once_with("/repo", "mlu")
 
 
 if __name__ == "__main__":

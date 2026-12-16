@@ -1,3 +1,4 @@
+import argparse
 import base64
 import os
 import platform
@@ -5,6 +6,7 @@ import shlex
 import subprocess
 import sys
 import sysconfig
+from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.build_support.env import set_npu_envs
@@ -15,7 +17,22 @@ _MOONCAKE_DEPENDENCIES_COMMAND = "bash dependencies.sh -y"
 _MSGPACK_CXX_REPO_URL_DEFAULT = "https://gitcode.com/msgpack/msgpack-c.git"
 _GO_DEFAULT_PROXY = "https://proxy.golang.org,direct"
 _MOONCAKE_GO_PROXY = "https://goproxy.cn|https://goproxy.io|direct"
-_MLU_SUBMODULES = (
+
+
+@dataclass(frozen=True)
+class _SubmodulePolicy:
+    # Empty paths preserves the legacy full-repository submodule check.
+    paths: tuple[str, ...] = ()
+    # Whether `paths` are checked/updated recursively.
+    recursive: bool = True
+    # Submodules within `paths` that require recursive checkout when `recursive` is False.
+    recursive_paths: tuple[str, ...] = ()
+    # Whether `_prepare_submodules_or_exit` auto-runs `git submodule update` on issues.
+    auto_update: bool = False
+
+
+# Submodules built unconditionally across all backends (see third_party/CMakeLists.txt).
+_COMMON_SUBMODULES = (
     "third_party/brpc",
     "third_party/cpprestsdk",
     "third_party/etcd_cpp_apiv3",
@@ -26,6 +43,24 @@ _MLU_SUBMODULES = (
     "third_party/spdlog",
     "third_party/xxHash",
 )
+# Preserved alias for backward compatibility with existing callers/tests.
+_MLU_SUBMODULES = _COMMON_SUBMODULES
+_DEFAULT_SUBMODULE_POLICY = _SubmodulePolicy()
+_SUBMODULE_POLICIES: dict[str, _SubmodulePolicy] = {
+    "mlu": _SubmodulePolicy(
+        paths=_COMMON_SUBMODULES,
+        recursive=True,
+        auto_update=True,
+    ),
+    # MUSA only builds the common C++ third-party set; only Mooncake needs nested
+    # submodules (avoiding unused cpprestsdk/{vcpkg,websocketpp} and NPU/CUDA repos).
+    "musa": _SubmodulePolicy(
+        paths=_COMMON_SUBMODULES,
+        recursive=False,
+        recursive_paths=("third_party/Mooncake",),
+        auto_update=False,
+    ),
+}
 
 
 def _b64(s: str) -> str:
@@ -295,17 +330,55 @@ def _run_git_command(repo_root: str, args: list[str]) -> tuple[bool, str]:
     return True, output
 
 
-def _collect_submodule_init_issues(repo_root: str, paths: tuple[str, ...]) -> dict[str, str]:
+def _normalize_device(device: str) -> str:
+    return device.strip().lower()
+
+
+def _get_submodule_policy(device: str) -> _SubmodulePolicy:
+    return _SUBMODULE_POLICIES.get(_normalize_device(device), _DEFAULT_SUBMODULE_POLICY)
+
+
+def _split_policy_paths(policy: _SubmodulePolicy) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    recursive_set = set(policy.recursive_paths)
+    top_paths = tuple(path for path in policy.paths if path not in recursive_set)
+    return top_paths, policy.recursive_paths
+
+
+def _get_submodule_update_commands(policy: _SubmodulePolicy, *, force: bool = False) -> list[list[str]]:
+    force_args = ["--force"] if force else []
+    if policy.recursive:
+        path_args = ["--", *policy.paths] if policy.paths else []
+        return [["git", "submodule", "update", "--init", "--recursive", *force_args, *path_args]]
+
+    top_paths, recursive_paths = _split_policy_paths(policy)
+    if not top_paths and not recursive_paths:
+        return [["git", "submodule", "update", "--init", *force_args]]
+
+    commands: list[list[str]] = []
+    if top_paths:
+        commands.append(["git", "submodule", "update", "--init", *force_args, "--", *top_paths])
+    if recursive_paths:
+        commands.append(["git", "submodule", "update", "--init", "--recursive", *force_args, "--", *recursive_paths])
+    return commands
+
+
+def _collect_submodule_init_issues(
+    repo_root: str,
+    paths: tuple[str, ...],
+    *,
+    recursive: bool = True,
+) -> dict[str, str]:
     path_args = ["--", *paths] if paths else []
-    status = ["submodule", "status", "--recursive", *path_args]
+    recursive_args = ["--recursive"] if recursive else []
+    status = ["submodule", "status", *recursive_args, *path_args]
     ok, output = _run_git_command(repo_root, status)
     if not ok:
         logger.error("❌ Failed to inspect submodule status.")
         _print_manual_check_commands(
             [
-                f"cd {repo_root}",
-                "git submodule status --recursive",
-                "git submodule update --init --recursive",
+                f"cd {shlex.quote(repo_root)}",
+                shlex.join(["git", *status]),
+                shlex.join(["git", "submodule", "update", "--init", *recursive_args, *path_args]),
             ]
         )
         exit(1)
@@ -329,6 +402,22 @@ def _collect_submodule_init_issues(repo_root: str, paths: tuple[str, ...]) -> di
         elif state == "U":
             issues[path] = "merge conflict"
 
+    return issues
+
+
+def _collect_policy_submodule_issues(repo_root: str, policy: _SubmodulePolicy) -> dict[str, str]:
+    if policy.recursive:
+        return _collect_submodule_init_issues(repo_root, policy.paths, recursive=True)
+
+    top_paths, recursive_paths = _split_policy_paths(policy)
+    if not top_paths and not recursive_paths:
+        return _collect_submodule_init_issues(repo_root, (), recursive=False)
+
+    issues: dict[str, str] = {}
+    if top_paths:
+        issues.update(_collect_submodule_init_issues(repo_root, top_paths, recursive=False))
+    if recursive_paths:
+        issues.update(_collect_submodule_init_issues(repo_root, recursive_paths, recursive=True))
     return issues
 
 
@@ -501,26 +590,47 @@ def _run_dependencies_script_or_exit(script_path: str) -> None:
         exit(1)
 
 
+def sync_submodules(repo_root: str, device: str, *, force: bool = False, dry_run: bool = False) -> list[list[str]]:
+    normalized_device = _normalize_device(device)
+    policy = _get_submodule_policy(normalized_device)
+    commands = _get_submodule_update_commands(policy, force=force)
+    device_label = normalized_device.upper() or "DEFAULT"
+    for command in commands:
+        if dry_run:
+            print(shlex.join(command))
+            continue
+        logger.info("Syncing %s submodules: %s", device_label, shlex.join(command))
+        ok, _, error = _run_command(command, cwd=repo_root, passthrough_output=True)
+        if not ok:
+            logger.error("%s submodule update failed: %s", device_label, error)
+            exit(1)
+    return commands
+
+
 def _prepare_submodules_or_exit(repo_root: str, device: str) -> None:
-    paths = _MLU_SUBMODULES if device == "mlu" else ()
-    issues = _collect_submodule_init_issues(repo_root, paths)
+    normalized_device = _normalize_device(device)
+    policy = _get_submodule_policy(normalized_device)
+    issues = _collect_policy_submodule_issues(repo_root, policy)
     if not issues:
         return
 
-    update = ["git", "submodule", "update", "--init", "--recursive", "--", *paths]
-    if device == "mlu":
-        logger.info("Preparing MLU build dependencies: %s", shlex.join(update))
-        ok, _, error = _run_command(update, cwd=repo_root, passthrough_output=True)
-        if not ok:
-            logger.error("MLU submodule update failed: %s", error)
-            exit(1)
-        issues = _collect_submodule_init_issues(repo_root, paths)
+    if policy.auto_update:
+        sync_submodules(repo_root, normalized_device)
+        issues = _collect_policy_submodule_issues(repo_root, policy)
     if issues:
         logger.error("❌ Submodule commit check failed. Repositories not correctly initialized:")
         for path in sorted(issues):
-            logger.error(f"   - {path}: {issues[path]}")
+            logger.error("   - %s: %s", path, issues[path])
         logger.error("Please align submodules and try again:")
-        logger.error("   git submodule update --init --recursive [-f|--force]")
+        if policy.recursive:
+            logger.error("   git submodule update --init --recursive [-f|--force]")
+        else:
+            for command in _get_submodule_update_commands(policy):
+                logger.error("   %s", shlex.join(command))
+            logger.error(
+                "Or run: python3 -m scripts.build_support.utils --sync-submodules --device %s [--force]",
+                normalized_device,
+            )
         exit(1)
 
 
@@ -766,3 +876,27 @@ def pre_build(device: str, force_dependencies: bool = False) -> None:
             _ensure_openeuler_arm_linker_dependencies()
     _ensure_prebuild_dependencies_installed(script_path, force_install=force_dependencies)
     _ensure_xllm_ops_rebuild_state(device)
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="xLLM build support utilities.")
+    parser.add_argument(
+        "--sync-submodules",
+        action="store_true",
+        help="Initialize/update only the submodules required by --device.",
+    )
+    parser.add_argument("--device", help="Target backend device (e.g. musa, mlu, npu, cuda).")
+    parser.add_argument("--force", action="store_true", help="Pass --force to git submodule update.")
+    parser.add_argument("--dry-run", action="store_true", help="Print git submodule commands without running them.")
+    args = parser.parse_args(argv)
+    if args.sync_submodules:
+        if not args.device or not args.device.strip():
+            parser.error("--device is required with --sync-submodules")
+        sync_submodules(get_base_dir(), args.device, force=args.force, dry_run=args.dry_run)
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
