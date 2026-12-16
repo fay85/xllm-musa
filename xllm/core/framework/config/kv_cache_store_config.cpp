@@ -37,9 +37,12 @@ DEFINE_uint32(layers_wise_copy_batchs,
               "Layer wise H2D copy batches. Graph mode waits for every copy "
               "before replay and initializes this to 1.");
 
-DEFINE_double(max_host_memory_utilization,
-              0.0,
-              "Maximum container memory utilization for Host cache and Store.");
+DEFINE_double(
+    max_host_memory_utilization,
+    0.0,
+    "Maximum memory utilization for Host cache and Store. Uses finite "
+    "cgroup limits. Host memory sizing requires an unlimited hierarchy, "
+    "verified via memory.stat on cgroup v1 or full visibility on cgroup v2.");
 DEFINE_double(
     store_memory_utilization,
     0.0,

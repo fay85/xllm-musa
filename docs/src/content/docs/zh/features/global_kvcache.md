@@ -499,7 +499,9 @@ sequenceDiagram
 - 编译并安装 [xLLM](/zh/getting_started/quick_start/)。
 - 使用服务路由或 PD 分离时，安装 [xLLM Service](https://github.com/xLLM-AI/xllm-service)。
 - 编译或安装 Mooncake Store 的 `mooncake_master` 和 `mooncake_client`。
-- 为容器设置有限的内存上限并预留足够的 `/dev/shm`。设置 `--max_host_memory_utilization` 为正值启用 Host cache。启用 Mooncake Store 还需设置 `--store_memory_utilization` 为正值和 `--enable_prefix_cache=true`。Store 贡献容量向下取整到整 GiB，至少需要 1 GiB。
+- 为 Host cache 池预留足够的 `/dev/shm`。存在有限的 cgroup 上限时，各层按 `限额 × max_host_memory_utilization − 当前用量` 计算预算，取最小值。确认整个 cgroup 层级均无限额时，从 `/proc/meminfo` 读取宿主机数据，按 `MemTotal × max_host_memory_utilization − (MemTotal − MemAvailable)` 计算预算。负值按零处理。启动日志通过 `budget_source=cgroup` 或 `budget_source=host` 标明来源。设置 `--max_host_memory_utilization` 为正值启用 Host cache。启用 Mooncake Store 还需设置 `--store_memory_utilization` 为正值和 `--enable_prefix_cache=true`。Store 贡献容量向下取整到整 GiB，至少需要 1 GiB。
+- 如果可见层级均无限额，xLLM 在 cgroup v1 下会检查 `memory.stat` 中的 `hierarchical_memory_limit`，在 cgroup v2 下要求整个层级可见。若无法确认整个层级均无限额，启动会失败。此时请为容器设置有限的内存上限。
+- 同机部署多个实例时，为每个实例分配独立的 cgroup，并分别设置内存上限。使用 `budget_source=host` 时，同时启动的多个实例可能将同一份可用内存计入各自的预算。
 - 使用 DeepSeek-V4 压缩缓存时，Host 容量按 `SWA`、`C4`、`C128` 分别分配；使用线性注意力时，`KV` 和 `LINEAR` 也分别占用 Host block 池。Host 内存不能只按普通 KV block 数估算。
 
 构建 xLLM 和随仓库提供的 Mooncake 二进制时，默认启用 Mooncake etcd 高可用后端：

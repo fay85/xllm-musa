@@ -94,7 +94,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `prefetch_timeout` | `uint32` | `0` | 到期后停止下发新的 KV Cache Store 流式预取批次，并等待在途批次完成；`0` 表示流式 KV 不限时，但异步 `ProbeStorage` RPC 仍默认受 120000 ms 安全超时保护。 |
 | `prefetch_batch_size` | `uint32` | `2` | 从 KV Cache Store 预取并拷贝的 batch size。 |
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
-| `max_host_memory_utilization` | `double` | `0.0` | 容器总内存使用率上限，取值 [0, 1]。大于 0 时启用 Host cache。 |
+| `max_host_memory_utilization` | `double` | `0.0` | Host cache 与 Store 的内存使用率上限，取值 [0, 1]。优先使用 cgroup 限额。仅在确认整个层级均无限额时使用宿主机内存。cgroup v1 通过 `memory.stat` 确认，v2 要求整个层级可见。大于 0 时启用 Host cache。 |
 | `store_memory_utilization` | `double` | `0.0` | 基础 Host cache 之外的预算中用于贡献给 Mooncake Store 的比例，取值 [0, 1)。大于 0 时启用 Store。 |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store 协议，例如 `tcp`、`rdma`。 |
 | `store_rdma_devices` | `string` | `""` | xLLM Worker 内嵌 Store client 使用的 RDMA HCA 列表，多个设备以逗号分隔；空值表示由 Mooncake 自动发现。 |

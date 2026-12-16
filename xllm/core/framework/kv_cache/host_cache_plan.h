@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <string_view>
@@ -33,6 +34,12 @@ struct HostCachePlan {
   int64_t window_size = 0;
   int64_t window_block_size = 0;
 };
+
+namespace detail {
+size_t available_host_cache_bytes(double utilization,
+                                  const std::filesystem::path& proc,
+                                  const std::filesystem::path& cgroup_root);
+}  // namespace detail
 
 struct HostCacheBudget {
   size_t payload_bytes = 0;

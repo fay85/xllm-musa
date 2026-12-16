@@ -19,6 +19,10 @@ limitations under the License.
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,6 +30,7 @@ limitations under the License.
 #include "core/forked_rank_session.h"
 #include "core/framework/kv_cache/host_cache_plan.h"
 #include "core/framework/kv_cache/host_cache_plane_layout.h"
+#include "core/framework/kv_cache/kv_cache_utils.h"
 
 namespace xllm {
 namespace {
@@ -112,6 +117,90 @@ TEST(HostCachePlaneLayoutTest, PacksAllConvComponentsInEachStateRow) {
       EXPECT_EQ(copy.device_offset + index * copy.bytes, index);
     }
   }
+}
+
+class HostMemoryBudgetTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char path[] = "/tmp/xllm-host-budget-XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    root_ = path;
+    proc_ = root_ / "proc";
+    mount_ = root_ / "cgroup";
+    std::filesystem::create_directories(proc_ / "self");
+    std::filesystem::create_directories(mount_ / "parent/worker");
+    std::ofstream(proc_ / "self/cgroup") << "0::/parent/worker\n";
+    std::ofstream(proc_ / "self/mountinfo")
+        << "1 0 0:1 / " << mount_.string() << " rw - cgroup2 cgroup rw\n";
+    std::ofstream(mount_ / "cgroup.controllers") << "memory\n";
+    std::ofstream(mount_ / "parent/memory.max") << "max\n";
+    std::ofstream(mount_ / "parent/worker/memory.max") << "max\n";
+    std::ofstream(proc_ / "meminfo")
+        << "MemTotal: 1000 kB\nMemFree: 5 kB\nMemAvailable: 400 kB\n";
+  }
+
+  void TearDown() override {
+    if (!root_.empty()) {
+      std::filesystem::remove_all(root_);
+    }
+  }
+
+  std::filesystem::path root_;
+  std::filesystem::path proc_;
+  std::filesystem::path mount_;
+};
+
+TEST_F(HostMemoryBudgetTest, UsesHostHeadroomOnlyWithoutFiniteLimits) {
+  EXPECT_EQ(detail::available_host_cache_bytes(0.75, proc_, mount_),
+            150 * 1024U);
+  EXPECT_EQ(detail::available_host_cache_bytes(0.5, proc_, mount_), 0U);
+
+  std::ofstream(mount_ / "memory.max") << "100000\n";
+  std::ofstream(mount_ / "memory.current") << "60000\n";
+  std::ofstream(mount_ / "parent/memory.max") << "80000\n";
+  std::ofstream(mount_ / "parent/memory.current") << "55000\n";
+  EXPECT_EQ(detail::available_host_cache_bytes(0.75, proc_, mount_), 5000U);
+}
+
+TEST_F(HostMemoryBudgetTest, RejectsUnknownOrHiddenV2Limits) {
+  const auto limit = mount_ / "parent/memory.max";
+  std::filesystem::remove(limit);
+  EXPECT_DEATH(detail::available_host_cache_bytes(0.75, proc_, mount_),
+               "Cannot open memory counter.*parent/memory.max");
+  std::ofstream(limit) << "123oops\n";
+  EXPECT_DEATH(detail::available_host_cache_bytes(0.75, proc_, mount_),
+               "Invalid memory counter.*parent/memory.max.*123oops");
+
+  std::ofstream(proc_ / "self/cgroup") << "0::/\n";
+  std::ofstream(mount_ / "cgroup.type") << "domain\n";
+  std::ofstream(mount_ / "memory.max") << "max\n";
+  EXPECT_DEATH(detail::available_host_cache_bytes(0.75, proc_, mount_),
+               "no finite memory.max and its ancestors are hidden");
+}
+
+TEST_F(HostMemoryBudgetTest, ChecksV1HierarchyBeforeUsingHostMemory) {
+  std::ofstream(proc_ / "self/cgroup") << "0::/parent/worker\n1:memory:/\n";
+  const auto v1 = mount_ / "memory";
+  std::filesystem::create_directory(v1);
+  std::ofstream(proc_ / "self/mountinfo", std::ios::app)
+      << "2 0 0:2 / " << v1.string() << " rw - cgroup cgroup rw,memory\n";
+  const size_t page_size = static_cast<size_t>(host_page_size());
+  const size_t unlimited =
+      std::numeric_limits<long>::max() / page_size * page_size;
+  std::ofstream(v1 / "memory.limit_in_bytes") << unlimited << "\n";
+  std::ofstream(v1 / "memory.stat")
+      << "cache 0\nhierarchical_memory_limit " << unlimited << "\n";
+  std::ofstream(mount_ / "parent/memory.max") << "123\n";
+  EXPECT_EQ(detail::available_host_cache_bytes(0.75, proc_, mount_),
+            150 * 1024U);
+
+  // The namespace root can appear as "/" even with a limited ancestor.
+  std::ofstream(v1 / "memory.stat") << "hierarchical_memory_limit 65536\n";
+  EXPECT_DEATH(detail::available_host_cache_bytes(0.75, proc_, mount_),
+               "finite cgroup v1 ancestor limit");
+  std::ofstream(v1 / "memory.stat") << "cache 0\n";
+  EXPECT_DEATH(detail::available_host_cache_bytes(0.75, proc_, mount_),
+               "Missing hierarchical_memory_limit");
 }
 
 TEST(HostCachePlanTest, FitsWholeGroupsBeyondLocalDpCapacity) {

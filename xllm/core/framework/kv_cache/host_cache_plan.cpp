@@ -24,12 +24,15 @@ limitations under the License.
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include "framework/block/block_utils.h"
 #include "framework/config/model_config.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
+#include "framework/kv_cache/kv_cache_utils.h"
 #include "platform/platform.h"
 #include "util/utils.h"
 
@@ -43,23 +46,114 @@ int64_t common_span(int64_t a, int64_t b) {
   return factor * b;
 }
 
-std::optional<size_t> cgroup_counter(const std::filesystem::path& path) {
-  std::ifstream file(path);
-  std::string value;
-  if (!(file >> value) || value == "max") {
-    return std::nullopt;
-  }
+size_t parse_counter(const std::string& value,
+                     const std::filesystem::path& path) {
   size_t bytes = 0;
   const auto result =
       std::from_chars(value.data(), value.data() + value.size(), bytes);
-  CHECK(result.ec == std::errc{} && result.ptr == value.data() + value.size());
+  CHECK(result.ec == std::errc{} && result.ptr == value.data() + value.size())
+      << "Invalid memory counter in " << path << ": " << value;
   return bytes;
+}
+
+std::string read_counter(const std::filesystem::path& path) {
+  std::ifstream file(path);
+  std::string value;
+  PCHECK(file.is_open()) << "Cannot open memory counter " << path;
+  CHECK(std::getline(file, value)) << "Cannot read memory counter " << path;
+  return value;
+}
+
+struct MemoryUsage {
+  size_t total;
+  size_t used;
+};
+
+size_t headroom(MemoryUsage usage, double utilization) {
+  const size_t cap =
+      static_cast<size_t>(static_cast<long double>(usage.total) * utilization);
+  return cap > usage.used ? cap - usage.used : 0;
+}
+
+bool is_v1_unlimited(size_t bytes) {
+  // v1's unlimited sentinel is LONG_MAX rounded down to a whole page.
+  const size_t page_size = static_cast<size_t>(host_page_size());
+  return bytes >= std::numeric_limits<long>::max() / page_size * page_size;
+}
+
+void check_v1_host_memory_fallback(const std::filesystem::path& mount) {
+  // A namespace can show "/" in mountinfo even when an ancestor has a
+  // limit. memory.stat includes that limit but not the ancestor's usage.
+  const auto path = mount / "memory.stat";
+  std::ifstream file(path);
+  PCHECK(file.is_open()) << "Cannot open " << path;
+  constexpr std::string_view kPrefix = "hierarchical_memory_limit ";
+  std::string line;
+  while (std::getline(file, line)) {
+    if (!line.starts_with(kPrefix)) {
+      continue;
+    }
+    const size_t limit = parse_counter(line.substr(kPrefix.size()), path);
+    CHECK(is_v1_unlimited(limit))
+        << "Cannot size Host cache from host memory: hidden finite cgroup v1 "
+           "ancestor limit of "
+        << limit << " bytes. Configure a finite container memory limit.";
+    return;
+  }
+  LOG(FATAL) << "Missing hierarchical_memory_limit in " << path;
+}
+
+std::optional<MemoryUsage> read_cgroup_memory(
+    const std::filesystem::path& group,
+    bool unified) {
+  const auto limit = group / (unified ? "memory.max" : "memory.limit_in_bytes");
+  const std::string value = read_counter(limit);
+  if (unified && value == "max") {
+    return std::nullopt;
+  }
+  const size_t bytes = parse_counter(value, limit);
+  if (!unified && is_v1_unlimited(bytes)) {
+    return std::nullopt;
+  }
+  const auto used =
+      group / (unified ? "memory.current" : "memory.usage_in_bytes");
+  return MemoryUsage{bytes, parse_counter(read_counter(used), used)};
+}
+
+MemoryUsage read_host_memory(const std::filesystem::path& path) {
+  std::ifstream file(path);
+  CHECK(file.is_open()) << "Cannot open " << path;
+  std::optional<size_t> total;
+  std::optional<size_t> available;
+  std::string line;
+  while (std::getline(file, line)) {
+    std::istringstream fields(line);
+    std::string key, value, unit;
+    fields >> key;
+    if (key != "MemTotal:" && key != "MemAvailable:") {
+      continue;
+    }
+    CHECK((fields >> value >> unit) && unit == "kB")
+        << "Invalid " << key << " in " << path;
+    const size_t kib = parse_counter(value, path);
+    constexpr size_t kBytesPerKiB = 1024;
+    CHECK_LE(kib, std::numeric_limits<size_t>::max() / kBytesPerKiB) << path;
+    (key == "MemTotal:" ? total : available) = kib * kBytesPerKiB;
+    if (total && available) {
+      break;
+    }
+  }
+  CHECK(total && available && *total > 0 && *available <= *total)
+      << "Invalid or missing MemTotal/MemAvailable in " << path;
+  return {*total, *total - *available};
 }
 
 std::filesystem::path resolve_cgroup_path(
     const std::filesystem::path& mount,
-    const std::filesystem::path& membership) {
-  std::ifstream mounts("/proc/self/mountinfo");
+    const std::filesystem::path& membership,
+    const std::filesystem::path& mountinfo) {
+  std::ifstream mounts(mountinfo);
+  CHECK(mounts.is_open()) << "Cannot open " << mountinfo;
   std::string line;
   while (std::getline(mounts, line)) {
     std::istringstream fields(line);
@@ -71,64 +165,97 @@ std::filesystem::path resolve_cgroup_path(
     // A container can expose only its cgroup subtree at the mount point.
     const auto relative = membership.lexically_relative(root);
     if (!relative.empty() && *relative.begin() != "..") {
-      return (mount / relative).lexically_normal();
+      return relative == "." ? mount : (mount / relative).lexically_normal();
     }
     break;
   }
   // A cgroup namespace already reports membership relative to its root.
-  return (mount / membership.relative_path()).lexically_normal();
-}
-
-size_t available_host_cache_bytes(double utilization) {
-  const std::filesystem::path cgroup_root("/sys/fs/cgroup");
-  std::ifstream membership("/proc/self/cgroup");
-  std::string line;
-  while (std::getline(membership, line)) {
-    const bool unified = line.starts_with("0::");
-    const size_t first = line.find(':');
-    const size_t second = line.find(':', first + 1);
-    if (second == std::string::npos) {
-      continue;
-    }
-    if (!unified && line.substr(first + 1, second - first - 1) != "memory") {
-      continue;
-    }
-    const auto mount = unified ? cgroup_root : cgroup_root / "memory";
-    const char* limit = unified ? "memory.max" : "memory.limit_in_bytes";
-    const char* used = unified ? "memory.current" : "memory.usage_in_bytes";
-    const std::filesystem::path membership_path = line.substr(second + 1);
-    auto group = resolve_cgroup_path(mount, membership_path);
-    if (!std::filesystem::exists(group / used)) {
-      group = mount;
-    }
-    std::optional<size_t> available;
-    for (;;) {
-      const auto limit_bytes = cgroup_counter(group / limit);
-      if (limit_bytes.has_value() &&
-          *limit_bytes <
-              static_cast<size_t>(std::numeric_limits<int64_t>::max() / 2)) {
-        const auto used_bytes = cgroup_counter(group / used);
-        CHECK(used_bytes.has_value());
-        const size_t cap = static_cast<size_t>(
-            static_cast<long double>(*limit_bytes) * utilization);
-        const size_t remaining = cap > *used_bytes ? cap - *used_bytes : 0;
-        available =
-            available.has_value() ? std::min(*available, remaining) : remaining;
-      }
-      if (group == mount) {
-        break;
-      }
-      group = group.parent_path();
-    }
-    CHECK(available.has_value())
-        << "Host cache requires a finite container memory limit.";
-    return *available;
-  }
-  LOG(FATAL) << "Cannot locate the container memory cgroup.";
-  return 0;
+  return membership == "/"
+             ? mount
+             : (mount / membership.relative_path()).lexically_normal();
 }
 
 }  // namespace
+
+size_t detail::available_host_cache_bytes(
+    double utilization,
+    const std::filesystem::path& proc,
+    const std::filesystem::path& cgroup_root) {
+  const auto membership_file = proc / "self/cgroup";
+  std::ifstream membership(membership_file);
+  CHECK(membership.is_open()) << "Cannot open " << membership_file;
+  std::string line;
+  bool unified = true;
+  std::filesystem::path membership_path;
+  while (std::getline(membership, line)) {
+    if (line.starts_with("0::")) {
+      membership_path = line.substr(3);
+      continue;
+    }
+    const size_t first = line.find(':');
+    const size_t second = line.find(':', first + 1);
+    if (first == std::string::npos || second == std::string::npos) {
+      continue;
+    }
+    const std::string controllers =
+        "," + line.substr(first + 1, second - first - 1) + ",";
+    if (controllers.find(",memory,") != std::string::npos) {
+      // In a hybrid hierarchy the memory controller belongs to v1.
+      unified = false;
+      membership_path = line.substr(second + 1);
+      break;
+    }
+  }
+  CHECK(membership_path.is_absolute())
+      << "Cannot locate the memory cgroup in " << membership_file;
+  const auto mount = unified ? cgroup_root : cgroup_root / "memory";
+  auto group =
+      resolve_cgroup_path(mount, membership_path, proc / "self/mountinfo");
+  const auto relative = group.lexically_relative(mount);
+  CHECK(!relative.empty() && *relative.begin() != "..")
+      << "Memory cgroup " << group << " is outside " << mount;
+  std::optional<MemoryUsage> limiting;
+  for (;;) {
+    // Linux's actual v2 hierarchy root has no cgroup.type or memory.max.
+    // A namespace's apparent root can be a limited non-root cgroup.
+    if (unified && group == mount &&
+        !std::filesystem::exists(group / "memory.max") &&
+        !std::filesystem::exists(group / "cgroup.type") &&
+        std::filesystem::exists(group / "cgroup.controllers")) {
+      break;
+    }
+    const auto usage = read_cgroup_memory(group, unified);
+    if (usage && (!limiting || headroom(*usage, utilization) <
+                                   headroom(*limiting, utilization))) {
+      limiting = usage;
+    }
+    if (group == mount) {
+      // The actual v2 root exits above. Here a v2 mount hides its ancestors.
+      CHECK(!unified || limiting.has_value())
+          << "Cannot size Host cache from host memory: the visible cgroup v2 "
+             "subtree has no finite memory.max and its ancestors are hidden. "
+             "Configure a finite container memory limit for automatic sizing.";
+      break;
+    }
+    group = group.parent_path();
+  }
+  if (!unified && !limiting) {
+    check_v1_host_memory_fallback(mount);
+  }
+  const MemoryUsage usage =
+      limiting ? *limiting : read_host_memory(proc / "meminfo");
+  const size_t budget = headroom(usage, utilization);
+  LOG(INFO) << "[KVCacheInit] component=worker tier=host event=budget "
+               "budget_source="
+            << (limiting ? "cgroup" : "host") << " total_bytes=" << usage.total
+            << " used_bytes=" << usage.used << " utilization=" << utilization
+            << " budget_bytes=" << budget;
+  LOG_IF(WARNING, !limiting)
+      << "Concurrent instances using budget_source=host can count the same "
+         "available memory. Set a separate finite cgroup memory limit for "
+         "each instance sharing this host.";
+  return budget;
+}
 
 CacheBlockCounts host_cache_block_ratios(const HostCachePlan& target,
                                          int64_t kv_width,
@@ -213,9 +340,9 @@ HostCacheBudget plan_host_cache_budget(double host_utilization,
   CHECK_LE(host_utilization, 1.0);
   CHECK_GE(store_utilization, 0.0);
   CHECK_LT(store_utilization, 1.0);
-  const size_t available = available_host_cache_bytes(host_utilization);
-  CHECK_GE(available, base_bytes)
-      << "Insufficient container memory for base Host cache.";
+  const size_t available = detail::available_host_cache_bytes(
+      host_utilization, "/proc", "/sys/fs/cgroup");
+  CHECK_GE(available, base_bytes) << "Insufficient memory for base Host cache.";
   constexpr size_t kGiB = 1024ULL * 1024 * 1024;
   const size_t remaining = available - base_bytes;
   const size_t store_bytes =
