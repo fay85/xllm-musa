@@ -110,17 +110,10 @@ constexpr const char* kThinkingModeThinking = "thinking";
 constexpr const char* kThinkingModeChat = "chat";
 
 std::string to_json(const nlohmann::ordered_json& value) {
-  try {
-    return value.dump(/*indent=*/-1,
-                      /*indent_char=*/' ',
-                      /*ensure_ascii=*/false,
-                      nlohmann::json::error_handler_t::replace);
-  } catch (const std::exception&) {
-    return value.dump(/*indent=*/-1,
-                      /*indent_char=*/' ',
-                      /*ensure_ascii=*/true,
-                      nlohmann::json::error_handler_t::replace);
-  }
+  return value.dump(/*indent=*/-1,
+                    /*indent_char=*/' ',
+                    /*ensure_ascii=*/false,
+                    nlohmann::json::error_handler_t::replace);
 }
 
 bool get_thinking_enabled(const nlohmann::ordered_json& kwargs) {
@@ -149,9 +142,9 @@ std::vector<nlohmann::ordered_json> tool_calls_from_openai_format(
   for (const Message::ToolCall& tool_call : tool_calls) {
     nlohmann::ordered_json args_json = nlohmann::json::object();
     if (!tool_call.function.arguments.empty()) {
-      try {
-        args_json = nlohmann::json::parse(tool_call.function.arguments);
-      } catch (const std::exception&) {
+      args_json =
+          nlohmann::json::parse(tool_call.function.arguments, nullptr, false);
+      if (args_json.is_discarded()) {
         args_json = nlohmann::json::object();
       }
     }
@@ -183,9 +176,9 @@ std::string encode_arguments_to_dsml(const nlohmann::ordered_json& tool_call) {
   if (tool_call.contains("arguments")) {
     arguments = tool_call["arguments"];
     if (arguments.is_string()) {
-      try {
-        arguments = nlohmann::json::parse(arguments.get<std::string>());
-      } catch (const std::exception&) {
+      arguments =
+          nlohmann::json::parse(arguments.get<std::string>(), nullptr, false);
+      if (arguments.is_discarded()) {
         arguments = nlohmann::json::object();
       }
     }

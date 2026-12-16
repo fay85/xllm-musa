@@ -102,12 +102,11 @@ StreamingParseResult Glm45Detector::detect_and_parse(
 
             arg_value = trim_whitespace(arg_value);
 
-            try {
-              nlohmann::json parsed_value = nlohmann::json::parse(arg_value);
-              arguments[arg_key] = parsed_value;
-            } catch (const nlohmann::json::parse_error&) {
-              arguments[arg_key] = nlohmann::json(arg_value);
-            }
+            auto parsed_value =
+                nlohmann::json::parse(arg_value, nullptr, false);
+            arguments[arg_key] = parsed_value.is_discarded()
+                                     ? nlohmann::json(arg_value)
+                                     : std::move(parsed_value);
           }
         }
 

@@ -1887,14 +1887,7 @@ torch::Tensor RowParallelLinearImpl::forward_impl(
         mmrs_params.x2_scale =
             weight_scale.value().reshape({1, -1}).to(at::kFloat);
         mmrs_params.output_dtype = output_dtype_;
-        try {
-          output = xllm::kernel::matmul_reduce_scatter(mmrs_params);
-        } catch (const c10::Error& error) {
-          LOG_FIRST_N(WARNING, 8)
-              << "FC1 w8a8 MMRS call failed; fallback reduction will run: "
-              << error.what_without_backtrace();
-          output = torch::Tensor();
-        }
+        output = xllm::kernel::matmul_reduce_scatter(mmrs_params);
         if (output.defined() &&
             output.sizes() == torch::IntArrayRef(output_shape)) {
           retain_quantized_mmrs_launch_tensors(q_input,
@@ -1944,14 +1937,7 @@ torch::Tensor RowParallelLinearImpl::forward_impl(
         mmrs_params.bias = bias;
         mmrs_params.process_group = process_group_;
         mmrs_params.comm_mode = fc1_ctx->mmrs_comm_mode;
-        try {
-          output = xllm::kernel::matmul_reduce_scatter(mmrs_params);
-        } catch (const c10::Error& error) {
-          LOG_FIRST_N(WARNING, 8)
-              << "FC1 MMRS call failed; fallback reduction will run: "
-              << error.what_without_backtrace();
-          output = torch::Tensor();
-        }
+        output = xllm::kernel::matmul_reduce_scatter(mmrs_params);
         if (output.defined() &&
             output.sizes() == torch::IntArrayRef(output_shape)) {
           return output;

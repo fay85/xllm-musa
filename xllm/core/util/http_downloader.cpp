@@ -27,13 +27,17 @@ std::unordered_map<std::string, std::string> parse_headers_json(
   std::unordered_map<std::string, std::string> result;
   if (raw.empty()) return result;
 
-  try {
-    auto j = nlohmann::json::parse(raw);
-    for (auto& [k, v] : j.items()) {
-      result[k] = v.get<std::string>();
+  const auto headers = nlohmann::json::parse(raw, nullptr, false);
+  if (headers.is_discarded()) {
+    LOG(ERROR) << "Failed to parse mm_download_headers JSON";
+    return result;
+  }
+  for (const auto& [key, value] : headers.items()) {
+    if (!value.is_string()) {
+      LOG(ERROR) << "Expected a string for HTTP header " << key;
+      break;
     }
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Failed to parse mm_download_headers JSON: " << e.what();
+    result[key] = value.get<std::string>();
   }
   return result;
 }

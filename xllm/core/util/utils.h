@@ -20,8 +20,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -60,6 +63,25 @@ void pad_2d_vector(std::vector<std::vector<T>>& vec, T pad_value) {
 
 torch::ScalarType parse_dtype(const std::string& dtype_str,
                               const std::optional<torch::Device>& device);
+
+// Match std::stoi's decimal prefix semantics, including whitespace and signs.
+inline bool parse_int32_prefix(const std::string& text,
+                               int32_t& value,
+                               size_t* consumed = nullptr) {
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(text.c_str(), &end, 10);
+  if (end == text.c_str() || errno == ERANGE ||
+      parsed < std::numeric_limits<int32_t>::min() ||
+      parsed > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  value = static_cast<int32_t>(parsed);
+  if (consumed != nullptr) {
+    *consumed = static_cast<size_t>(end - text.c_str());
+  }
+  return true;
+}
 
 std::optional<std::vector<uint32_t>> parse_batch_sizes(
     const std::string& batch_sizes_str);

@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdlib>
 #include <mutex>
 
+#include "core/util/utils.h"
 #include "lora_metrics.h"
 
 #if defined(USE_NPU)
@@ -711,9 +712,7 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
     const auto dot = after_layers.find('.');
     if (dot == std::string::npos) return std::nullopt;
     int32_t layer_index;
-    try {
-      layer_index = std::stoi(after_layers.substr(0, dot));
-    } catch (...) {
+    if (!util::parse_int32_prefix(after_layers.substr(0, dot), layer_index)) {
       return std::nullopt;
     }
     // last-dot split: proj is the tail after the final '.'
@@ -925,9 +924,7 @@ std::optional<MoeKey> parse_moe_expert_key(const std::string& canon) {
   auto dot1 = p.find('.');
   if (dot1 == std::string::npos) return std::nullopt;
   int32_t layer;
-  try {
-    layer = std::stoi(p.substr(0, dot1));
-  } catch (...) {
+  if (!util::parse_int32_prefix(p.substr(0, dot1), layer)) {
     return std::nullopt;
   }
   const std::string rest = p.substr(dot1 + 1);  // "mlp.experts.{E}.{proj}"
@@ -942,9 +939,7 @@ std::optional<MoeKey> parse_moe_expert_key(const std::string& canon) {
   auto dot2 = rest2.find('.');
   if (dot2 == std::string::npos) return std::nullopt;
   int32_t expert;
-  try {
-    expert = std::stoi(rest2.substr(0, dot2));
-  } catch (...) {
+  if (!util::parse_int32_prefix(rest2.substr(0, dot2), expert)) {
     return std::nullopt;
   }
   const std::string proj = rest2.substr(dot2 + 1);

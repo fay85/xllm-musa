@@ -19,6 +19,8 @@ limitations under the License.
 #include <regex>
 #include <stdexcept>
 
+#include "core/util/utils.h"
+
 namespace xllm {
 namespace function_call {
 
@@ -107,35 +109,27 @@ std::string KimiK2Detector::extract_function_name(
   // tool_call_id format: functions.{func_name}:{index}
   // Example: functions.get_weather:0
 
-  try {
-    // Find the position of "functions."
-    size_t functions_pos = tool_call_id.find("functions.");
-    if (functions_pos == std::string::npos) {
-      LOG(WARNING)
-          << "Invalid tool_call_id format, missing 'functions.' prefix: "
-          << tool_call_id;
-      return "";
-    }
-
-    // Skip "functions." (10 characters)
-    size_t start_pos = functions_pos + 10;
-
-    // Find the position of the last colon
-    size_t colon_pos = tool_call_id.find_last_of(':');
-    if (colon_pos == std::string::npos || colon_pos <= start_pos) {
-      LOG(WARNING) << "Invalid tool_call_id format, missing ':' separator: "
-                   << tool_call_id;
-      return "";
-    }
-
-    // Extract function name between "functions." and ":"
-    return tool_call_id.substr(start_pos, colon_pos - start_pos);
-
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Error extracting function name from tool_call_id: "
-               << tool_call_id << ", error: " << e.what();
+  // Find the position of "functions."
+  size_t functions_pos = tool_call_id.find("functions.");
+  if (functions_pos == std::string::npos) {
+    LOG(WARNING) << "Invalid tool_call_id format, missing 'functions.' prefix: "
+                 << tool_call_id;
     return "";
   }
+
+  // Skip "functions." (10 characters)
+  size_t start_pos = functions_pos + 10;
+
+  // Find the position of the last colon
+  size_t colon_pos = tool_call_id.find_last_of(':');
+  if (colon_pos == std::string::npos || colon_pos <= start_pos) {
+    LOG(WARNING) << "Invalid tool_call_id format, missing ':' separator: "
+                 << tool_call_id;
+    return "";
+  }
+
+  // Extract function name between "functions." and ":"
+  return tool_call_id.substr(start_pos, colon_pos - start_pos);
 }
 
 int32_t KimiK2Detector::extract_function_index(
@@ -143,26 +137,23 @@ int32_t KimiK2Detector::extract_function_index(
   // tool_call_id format: functions.{func_name}:{index}
   // Example: functions.get_weather:0
 
-  try {
-    // Find the position of the last colon
-    size_t colon_pos = tool_call_id.find_last_of(':');
-    if (colon_pos == std::string::npos) {
-      LOG(WARNING) << "Invalid tool_call_id format, missing ':' separator: "
-                   << tool_call_id;
-      return 0;
-    }
-
-    // Extract index string after the colon
-    std::string index_str = tool_call_id.substr(colon_pos + 1);
-
-    // Convert to integer
-    return std::stoi(index_str);
-
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Error extracting function index from tool_call_id: "
-               << tool_call_id << ", error: " << e.what();
+  // Find the position of the last colon
+  size_t colon_pos = tool_call_id.find_last_of(':');
+  if (colon_pos == std::string::npos) {
+    LOG(WARNING) << "Invalid tool_call_id format, missing ':' separator: "
+                 << tool_call_id;
     return 0;
   }
+
+  // Extract index string after the colon
+  std::string index_str = tool_call_id.substr(colon_pos + 1);
+
+  int32_t index = 0;
+  if (!util::parse_int32_prefix(index_str, index)) {
+    LOG(ERROR) << "Invalid function index in tool_call_id: " << tool_call_id;
+    return 0;
+  }
+  return index;
 }
 
 StreamingParseResult KimiK2Detector::parse_streaming_increment(
@@ -252,12 +243,12 @@ StreamingParseResult KimiK2Detector::parse_streaming_increment(
         }
 
         if (is_complete_json(parsed_args)) {
-          try {
-            auto parsed_json = nlohmann::json::parse(parsed_args);
+          auto parsed_json = nlohmann::json::parse(parsed_args, nullptr, false);
+          if (!parsed_json.is_discarded()) {
             prev_tool_call_arr_[current_tool_id_]["arguments"] =
                 parsed_json.dump();
-          } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to parse JSON arguments: " << e.what();
+          } else {
+            LOG(ERROR) << "Failed to parse JSON arguments";
           }
 
           std::regex tool_call_end_pattern(

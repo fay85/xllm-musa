@@ -16,6 +16,8 @@ limitations under the License.
 #include "glm47_detector.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <utility>
@@ -261,61 +263,43 @@ std::string Glm47Detector::get_argument_type(
 
 nlohmann::json Glm47Detector::convert_to_number(
     const std::string& value) const {
-  try {
-    std::string trimmed = trim_whitespace(value);
-    if (trimmed.find('.') != std::string::npos ||
-        trimmed.find('e') != std::string::npos ||
-        trimmed.find('E') != std::string::npos) {
-      return nlohmann::json(std::stod(trimmed));
-    } else {
-      return nlohmann::json(std::stoll(trimmed));
+  const std::string trimmed = trim_whitespace(value);
+  char* end = nullptr;
+  errno = 0;
+  if (trimmed.find_first_of(".eE") != std::string::npos) {
+    const double number = std::strtod(trimmed.c_str(), &end);
+    if (end != trimmed.c_str() && errno != ERANGE) {
+      return number;
     }
-  } catch (const std::exception&) {
-    return nlohmann::json(value);
+  } else {
+    const int64_t number = std::strtoll(trimmed.c_str(), &end, 10);
+    if (end != trimmed.c_str() && errno != ERANGE) {
+      return number;
+    }
   }
+  return value;
 }
 
 std::pair<nlohmann::json, bool> Glm47Detector::parse_arguments(
     const std::string& json_value,
     const std::string& arg_type) const {
-  // Strategy 1: Direct JSON parsing
-  try {
-    nlohmann::json parsed_value = nlohmann::json::parse(json_value);
-
-    // Type coercion for number type
-    if (arg_type == "number" && parsed_value.is_string()) {
-      parsed_value = convert_to_number(parsed_value.get<std::string>());
+  auto parsed = nlohmann::json::parse(json_value, nullptr, false);
+  if (parsed.is_discarded()) {
+    // Decode escaped JSON before falling back to the original text.
+    auto decoded =
+        nlohmann::json::parse("\"" + json_value + "\"", nullptr, false);
+    if (decoded.is_string()) {
+      parsed = nlohmann::json::parse(
+          decoded.get_ref<const std::string&>(), nullptr, false);
     }
-
-    return {parsed_value, true};
-  } catch (const nlohmann::json::parse_error&) {
-    // Continue to next strategy
   }
-
-  // Strategy 2: Unescape and parse
-  try {
-    std::string wrapped = "{\"tmp\": \"" + json_value + "\"}";
-    nlohmann::json temp = nlohmann::json::parse(wrapped);
-    nlohmann::json parsed_value =
-        nlohmann::json::parse(temp["tmp"].get<std::string>());
-
-    if (arg_type == "number" && parsed_value.is_string()) {
-      parsed_value = convert_to_number(parsed_value.get<std::string>());
-    }
-
-    return {parsed_value, true};
-  } catch (const nlohmann::json::parse_error&) {
-    // Continue to next strategy
-  } catch (const std::exception&) {
-    // Continue to next strategy
+  if (parsed.is_discarded()) {
+    return {json_value, true};
   }
-
-  // Strategy 3: Treat as string
-  try {
-    return {nlohmann::json(json_value), true};
-  } catch (const std::exception&) {
-    return {nlohmann::json(json_value), false};
+  if (arg_type == "number" && parsed.is_string()) {
+    parsed = convert_to_number(parsed.get<std::string>());
   }
+  return {std::move(parsed), true};
 }
 
 std::unordered_map<std::string, nlohmann::json>
@@ -435,15 +419,7 @@ std::string Glm47Detector::format_value_complete(
     // Ensure proper JSON string formatting with quotes
     return nlohmann::json(value).dump();
   } else if (value_type == "number") {
-    try {
-      nlohmann::json num = convert_to_number(trim_whitespace(value));
-      return num.dump();
-    } catch (const std::exception&) {
-      // Fallback to string if not a valid number
-      LOG(WARNING) << "Failed to parse '" << value
-                   << "' as number, treating as string";
-      return nlohmann::json(value).dump();
-    }
+    return convert_to_number(trim_whitespace(value)).dump();
   } else {
     // For object/array types, return as-is (should already be valid JSON)
     return value;

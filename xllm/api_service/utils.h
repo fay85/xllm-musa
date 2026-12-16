@@ -172,10 +172,9 @@ inline nlohmann::json struct_to_json(
   auto status = google::protobuf::util::MessageToJsonString(
       pb_struct, &json_str, options);
   if (status.ok()) {
-    try {
-      return nlohmann::json::parse(json_str);
-    } catch (...) {
-      return nlohmann::json::object();
+    auto parsed = nlohmann::json::parse(json_str, nullptr, false);
+    if (!parsed.is_discarded()) {
+      return parsed;
     }
   }
   return nlohmann::json::object();

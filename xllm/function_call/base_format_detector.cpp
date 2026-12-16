@@ -95,15 +95,8 @@ std::vector<ToolCallItem> BaseFormatDetector::parse_base_json(
       parameters = nlohmann::json::object();
     }
 
-    std::string parameters_str;
-    try {
-      parameters_str = parameters.dump(
-          -1, ' ', false, nlohmann::json::error_handler_t::ignore);
-    } catch (const std::exception& e) {
-      LOG(ERROR) << "Failed to serialize arguments for tool: " << name
-                 << ", error: " << e.what();
-      parameters_str = "{}";
-    }
+    const std::string parameters_str = parameters.dump(
+        -1, ' ', false, nlohmann::json::error_handler_t::ignore);
 
     results.emplace_back(-1, name, parameters_str);
   }

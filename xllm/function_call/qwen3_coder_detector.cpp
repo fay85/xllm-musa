@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -32,34 +34,30 @@ bool try_parse_int64(const std::string& text, int64_t* out) {
   if (out == nullptr) {
     return false;
   }
-  try {
-    size_t idx = 0;
-    long long value = std::stoll(text, &idx);
-    if (idx != text.length()) {
-      return false;
-    }
-    *out = static_cast<int64_t>(value);
-    return true;
-  } catch (const std::exception&) {
+  char* end = nullptr;
+  errno = 0;
+  const int64_t value = std::strtoll(text.c_str(), &end, 10);
+  if (end == text.c_str() || end != text.c_str() + text.size() ||
+      errno == ERANGE) {
     return false;
   }
+  *out = value;
+  return true;
 }
 
 bool try_parse_double(const std::string& text, double* out) {
   if (out == nullptr) {
     return false;
   }
-  try {
-    size_t idx = 0;
-    double value = std::stod(text, &idx);
-    if (idx != text.length()) {
-      return false;
-    }
-    *out = value;
-    return true;
-  } catch (const std::exception&) {
+  char* end = nullptr;
+  errno = 0;
+  const double value = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || end != text.c_str() + text.size() ||
+      errno == ERANGE) {
     return false;
   }
+  *out = value;
+  return true;
 }
 
 }  // namespace
@@ -213,14 +211,14 @@ nlohmann::json Qwen3CoderDetector::convert_param_value(
 
   if (param_type == "object" || param_type == "array" || param_type == "arr" ||
       starts_with(param_type, "dict") || starts_with(param_type, "list")) {
-    try {
-      return nlohmann::json::parse(param_value);
-    } catch (const std::exception&) {
+    auto parsed = nlohmann::json::parse(param_value, nullptr, false);
+    if (parsed.is_discarded()) {
       LOG(WARNING) << "Parsed value '" << param_value << "' of parameter '"
                    << param_name << "' cannot be parsed by json.loads in tool '"
                    << func_name << "', degrading to string.";
       return param_value;
     }
+    return parsed;
   }
 
   // Best-effort fallback similar to ast.literal_eval behavior.
@@ -240,10 +238,9 @@ nlohmann::json Qwen3CoderDetector::convert_param_value(
     return float_value;
   }
 
-  try {
-    return nlohmann::json::parse(param_value);
-  } catch (const std::exception&) {
-    // Ignore and fallback to string.
+  auto parsed = nlohmann::json::parse(param_value, nullptr, false);
+  if (!parsed.is_discarded()) {
+    return parsed;
   }
 
   if (param_value.length() >= 2 && param_value.front() == '\'' &&
@@ -578,10 +575,9 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
           starts_with(tool_call_start_token_, current_slice) ||
           starts_with(tool_call_prefix_, current_slice);
       if (current_func_name_.has_value() && !is_potential_tag) {
-        is_potential_tag =
-            starts_with(function_end_token_, current_slice) ||
-            starts_with(parameter_prefix_, current_slice) ||
-            starts_with(parameter_end_token_, current_slice);
+        is_potential_tag = starts_with(function_end_token_, current_slice) ||
+                           starts_with(parameter_prefix_, current_slice) ||
+                           starts_with(parameter_end_token_, current_slice);
       }
       if (is_inside_tool_call_ && !is_potential_tag) {
         is_potential_tag = starts_with(tool_call_end_token_, current_slice);

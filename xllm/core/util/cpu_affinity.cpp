@@ -27,6 +27,8 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/util/utils.h"
+
 namespace xllm {
 
 namespace {
@@ -116,10 +118,8 @@ bool CpuAffinity::parse_cpu_affinity_string(const std::string& affinity_str,
       }
 
       int32_t start, end;
-      try {
-        start = std::stoi(start_str);
-        end = std::stoi(end_str);
-      } catch (...) {
+      if (!util::parse_int32_prefix(start_str, start) ||
+          !util::parse_int32_prefix(end_str, end)) {
         return false;
       }
 
@@ -132,9 +132,7 @@ bool CpuAffinity::parse_cpu_affinity_string(const std::string& affinity_str,
       }
     } else {
       int32_t id;
-      try {
-        id = std::stoi(token);
-      } catch (...) {
+      if (!util::parse_int32_prefix(token, id)) {
         return false;
       }
       if (id < 0) return false;

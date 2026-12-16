@@ -108,20 +108,18 @@ StreamingParseResult Qwen25Detector::detect_and_parse(
       continue;
     }
 
-    try {
-      std::string json_content(trimmed_content);
-      auto json_obj = nlohmann::json::parse(json_content);
-      auto parsed_calls = parse_base_json(json_obj, tools);
-
-      calls.insert(calls.end(),
-                   std::make_move_iterator(parsed_calls.begin()),
-                   std::make_move_iterator(parsed_calls.end()));
-    } catch (const std::exception& e) {
+    auto json_obj = nlohmann::json::parse(
+        trimmed_content.begin(), trimmed_content.end(), nullptr, false);
+    if (json_obj.is_discarded()) {
       LOG(ERROR) << "Failed to parse JSON part: "
-                 << std::string(trimmed_content)
-                 << ", JSON parse error: " << e.what();
+                 << std::string(trimmed_content);
       continue;
     }
+    auto parsed_calls = parse_base_json(json_obj, tools);
+
+    calls.insert(calls.end(),
+                 std::make_move_iterator(parsed_calls.begin()),
+                 std::make_move_iterator(parsed_calls.end()));
   }
 
   return StreamingParseResult(std::move(normal_text), std::move(calls));

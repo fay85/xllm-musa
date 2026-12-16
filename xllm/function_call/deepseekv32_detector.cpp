@@ -320,17 +320,14 @@ DeepSeekV32Detector::parse_parameters_from_xml(
   if (invoke_content_stripped.size() >= 2 &&
       invoke_content_stripped[0] == '{' &&
       invoke_content_stripped[invoke_content_stripped.size() - 1] == '}') {
-    try {
-      nlohmann::json parsed = nlohmann::json::parse(invoke_content_stripped);
-      if (parsed.is_object()) {
-        // Convert JSON object to map
-        for (auto& [key, value] : parsed.items()) {
-          parameters[key] = value;
-        }
-        return parameters;
+    nlohmann::json parsed =
+        nlohmann::json::parse(invoke_content_stripped, nullptr, false);
+    if (parsed.is_object()) {
+      // Convert JSON object to map
+      for (auto& [key, value] : parsed.items()) {
+        parameters[key] = value;
       }
-    } catch (const nlohmann::json::parse_error&) {
-      // If JSON parsing fails, fall through to XML parsing
+      return parameters;
     }
   }
 
@@ -356,9 +353,9 @@ DeepSeekV32Detector::parse_parameters_from_xml(
       } else {
         // For non-string types, trim whitespace before JSON parsing
         std::string trimmed_value = trim_whitespace(param_value);
-        try {
-          parameters[param_name] = nlohmann::json::parse(trimmed_value);
-        } catch (const nlohmann::json::parse_error&) {
+        parameters[param_name] =
+            nlohmann::json::parse(trimmed_value, nullptr, false);
+        if (parameters[param_name].is_discarded()) {
           parameters[param_name] = trimmed_value;
         }
       }
@@ -489,43 +486,39 @@ std::vector<ToolCallItem> DeepSeekV32Detector::parse_json_tool_calls(
           if (bracket_count == 0) {
             std::string array_str =
                 text.substr(array_start, array_end - array_start);
-            try {
-              nlohmann::json tool_calls_array =
-                  nlohmann::json::parse(array_str);
-              if (tool_calls_array.is_array()) {
-                for (size_t i = 0; i < tool_calls_array.size(); ++i) {
-                  const auto& tool_call = tool_calls_array[i];
-                  if (tool_call.contains("name") &&
-                      tool_call.contains("arguments")) {
-                    std::string func_name =
-                        tool_call["name"].get<std::string>();
-                    nlohmann::json func_args = nlohmann::json::object();
-                    if (tool_call["arguments"].is_string()) {
-                      try {
-                        func_args = nlohmann::json::parse(
-                            tool_call["arguments"].get<std::string>());
-                      } catch (const nlohmann::json::parse_error&) {
-                        func_args = nlohmann::json::object();
-                      }
-                    } else {
-                      func_args = tool_call["arguments"];
+            nlohmann::json tool_calls_array =
+                nlohmann::json::parse(array_str, nullptr, false);
+            if (tool_calls_array.is_array()) {
+              for (size_t i = 0; i < tool_calls_array.size(); ++i) {
+                const auto& tool_call = tool_calls_array[i];
+                if (tool_call.contains("name") &&
+                    tool_call.contains("arguments")) {
+                  std::string func_name = tool_call["name"].get<std::string>();
+                  nlohmann::json func_args = nlohmann::json::object();
+                  if (tool_call["arguments"].is_string()) {
+                    func_args = nlohmann::json::parse(
+                        tool_call["arguments"].get<std::string>(),
+                        nullptr,
+                        false);
+                    if (func_args.is_discarded()) {
+                      func_args = nlohmann::json::object();
                     }
-
-                    // Use parse_base_json to validate tool name
-                    nlohmann::json match_result;
-                    match_result["name"] = func_name;
-                    match_result["parameters"] = func_args;
-
-                    auto parsed_calls =
-                        this->parse_base_json(match_result, tools);
-                    calls.insert(calls.end(),
-                                 std::make_move_iterator(parsed_calls.begin()),
-                                 std::make_move_iterator(parsed_calls.end()));
+                  } else {
+                    func_args = tool_call["arguments"];
                   }
+
+                  // Use parse_base_json to validate tool name
+                  nlohmann::json match_result;
+                  match_result["name"] = func_name;
+                  match_result["parameters"] = func_args;
+
+                  auto parsed_calls =
+                      this->parse_base_json(match_result, tools);
+                  calls.insert(calls.end(),
+                               std::make_move_iterator(parsed_calls.begin()),
+                               std::make_move_iterator(parsed_calls.end()));
                 }
               }
-            } catch (const nlohmann::json::parse_error&) {
-              // Ignore parse errors
             }
           }
         }

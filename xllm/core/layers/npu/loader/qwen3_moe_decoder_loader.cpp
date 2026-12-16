@@ -103,7 +103,7 @@ void Qwen3MoeDecoderLoader::verify_loaded_weights(
 void Qwen3MoeDecoderLoader::merge_experts_weights() {
   auto& t = working_tensors();
 
-  try {
+  {
     torch::Tensor mlp_gateup_weight;
     if (quantize_type_.compare("w8a8_dynamic") == 0) {
       mlp_gateup_weight =
@@ -124,12 +124,9 @@ void Qwen3MoeDecoderLoader::merge_experts_weights() {
     }
     t[IN_MLP_GATEUP_WEIGHT_EXPERT] =
         cast_nz(mlp_gateup_weight, IN_MLP_GATEUP_WEIGHT_EXPERT);
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "[ERROR] Exception in gateup weight processing: " << e.what();
-    throw;
   }
 
-  try {
+  {
     torch::Tensor mlp_down_weight =
         merge_experts_weights(experts_weights_["down_proj.weight"],
                               /*transpose=*/false);
@@ -142,9 +139,6 @@ void Qwen3MoeDecoderLoader::merge_experts_weights() {
     }
     t[IN_MLP_DOWN_WEIGHT_EXPERT] =
         cast_nz(mlp_down_weight, IN_MLP_DOWN_WEIGHT_EXPERT);
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "[ERROR] Exception in down weight processing: " << e.what();
-    throw;
   }
 }
 

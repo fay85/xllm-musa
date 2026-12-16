@@ -163,13 +163,11 @@ StreamingParseResult DeepSeekV3Detector::detect_and_parse(
 
       // Parse JSON arguments
       nlohmann::json func_args;
-      try {
-        std::string json_content(json_trimmed);
-        func_args = nlohmann::json::parse(json_content);
-      } catch (const nlohmann::json::parse_error& e) {
+      func_args = nlohmann::json::parse(
+          json_trimmed.begin(), json_trimmed.end(), nullptr, false);
+      if (func_args.is_discarded()) {
         LOG(ERROR) << "Failed to parse JSON arguments: "
-                   << std::string(json_trimmed)
-                   << ", JSON parse error: " << e.what();
+                   << std::string(json_trimmed);
         continue;
       }
 
@@ -276,12 +274,11 @@ StreamingParseResult DeepSeekV3Detector::parse_streaming_increment(
         }
 
         if (is_complete_json(func_args_raw)) {
-          try {
-            nlohmann::json parsed_args = nlohmann::json::parse(func_args_raw);
+          nlohmann::json parsed_args =
+              nlohmann::json::parse(func_args_raw, nullptr, false);
+          if (!parsed_args.is_discarded()) {
             prev_tool_call_arr_[current_tool_id_]["arguments"] =
                 parsed_args.dump();
-          } catch (const nlohmann::json::parse_error&) {
-            // Ignore parse errors for partial JSON
           }
 
           std::regex tool_call_end_pattern(

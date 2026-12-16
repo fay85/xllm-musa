@@ -31,6 +31,7 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/framework/chat_template/deepseek_v4_thinking_mode.h"
+#include "core/util/utils.h"
 
 namespace xllm {
 namespace {
@@ -155,19 +156,11 @@ constexpr const char* kRoleDirectSearchResults = "direct_search_results";
 // ============================================================
 
 std::string to_json(const nlohmann::ordered_json& value) {
-  try {
-    return value.dump(
-        /*indent=*/-1,
-        /*indent_char=*/' ',
-        /*ensure_ascii=*/false,
-        nlohmann::json::error_handler_t::replace);
-  } catch (const std::exception&) {
-    return value.dump(
-        /*indent=*/-1,
-        /*indent_char=*/' ',
-        /*ensure_ascii=*/true,
-        nlohmann::json::error_handler_t::replace);
-  }
+  return value.dump(
+      /*indent=*/-1,
+      /*indent_char=*/' ',
+      /*ensure_ascii=*/false,
+      nlohmann::json::error_handler_t::replace);
 }
 
 // Lenient contract: never throws on malformed input; valid non-object JSON
@@ -181,17 +174,14 @@ nlohmann::ordered_json parse_json_object_or_empty(const std::string& text) {
   if (text.empty()) {
     return nlohmann::ordered_json::object();
   }
-  try {
-    nlohmann::ordered_json parsed = nlohmann::json::parse(text);
-    if (parsed.is_object()) {
-      return parsed;
-    }
-    return nlohmann::ordered_json::object();
-  } catch (const std::exception&) {
-    nlohmann::ordered_json fallback = nlohmann::ordered_json::object();
-    fallback["arguments"] = text;
-    return fallback;
+  auto parsed = nlohmann::json::parse(text, nullptr, false);
+  if (parsed.is_discarded()) {
+    return nlohmann::ordered_json{{"arguments", text}};
   }
+  if (parsed.is_object()) {
+    return parsed;
+  }
+  return nlohmann::ordered_json::object();
 }
 
 std::string get_reasoning_effort(const nlohmann::ordered_json& kwargs) {
@@ -233,13 +223,10 @@ std::string resolve_reasoning_effort(const std::string& reasoning_effort) {
   }
   if (!reasoning_effort.empty()) {
     size_t consumed = 0;
-    try {
-      int32_t budget = std::stoi(reasoning_effort, &consumed);
-      if (consumed == reasoning_effort.size() && budget >= 1 && budget <= 100) {
-        return std::to_string(budget);
-      }
-    } catch (const std::exception&) {
-      // Fall through to the default tier below.
+    int32_t budget = 0;
+    if (util::parse_int32_prefix(reasoning_effort, budget, &consumed) &&
+        consumed == reasoning_effort.size() && budget >= 1 && budget <= 100) {
+      return std::to_string(budget);
     }
     LOG_FIRST_N(WARNING, 1)
         << "Unrecognized reasoning effort \"" << reasoning_effort

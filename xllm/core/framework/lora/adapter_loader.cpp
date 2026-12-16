@@ -96,12 +96,9 @@ bool LoRAAdapterLoader::parse_config(
     LOG(ERROR) << "[LoRAAdapterLoader] cannot open " << path;
     return false;
   }
-  nlohmann::json j;
-  try {
-    f >> j;
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "[LoRAAdapterLoader] " << path
-               << ": parse error: " << e.what();
+  const auto j = nlohmann::json::parse(f, nullptr, false);
+  if (j.is_discarded()) {
+    LOG(ERROR) << "[LoRAAdapterLoader] " << path << ": parse error";
     return false;
   }
 

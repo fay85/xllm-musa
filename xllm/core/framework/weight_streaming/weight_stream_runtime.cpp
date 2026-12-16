@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/weight_streaming/weight_stream_backend.h"
+#include "core/util/scope_guard.h"
 #include "core/util/threadpool.h"
 
 namespace xllm {
@@ -430,16 +431,15 @@ std::shared_ptr<WeightForwardContext> WeightStreamRuntime::submit() {
       std::shared_ptr<WeightForwardContext>(new WeightForwardContext(context));
   VLOG(1) << "Weight streaming group_layers=" << context->group_layers_
           << ", first_slot=" << context->first_slot_;
-  try {
-    impl_->pending_.push_back(context);
-    impl_->load_pool_->schedule([context] { context->submit_copies(); });
-  } catch (...) {
+  ScopeGuard rollback([&] {
     if (!impl_->pending_.empty() && impl_->pending_.back() == context) {
       impl_->pending_.pop_back();
     }
     lock.unlock();  // The forward destructor may acquire the runtime lock.
-    throw;
-  }
+  });
+  impl_->pending_.push_back(context);
+  impl_->load_pool_->schedule([context] { context->submit_copies(); });
+  rollback.dismiss();
   context->queued_ = true;
   for (size_t slot = 0; slot < context->slot_releases_.size(); ++slot) {
     if (context->slot_releases_[slot]) {

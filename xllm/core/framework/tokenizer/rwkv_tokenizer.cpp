@@ -26,6 +26,8 @@ limitations under the License.
 #include <mutex>
 #include <string_view>
 
+#include "core/util/utils.h"
+
 namespace xllm {
 namespace {
 
@@ -342,9 +344,7 @@ std::shared_ptr<const RwkvTokenizer::VocabData> RwkvTokenizer::build_vocab_data(
     }
 
     int32_t token_id = 0;
-    try {
-      token_id = std::stoi(line.substr(0, first_space));
-    } catch (const std::exception&) {
+    if (!util::parse_int32_prefix(line.substr(0, first_space), token_id)) {
       ++skipped_lines;
       continue;
     }
@@ -352,9 +352,7 @@ std::shared_ptr<const RwkvTokenizer::VocabData> RwkvTokenizer::build_vocab_data(
     const std::string repr =
         line.substr(first_space + 1, last_space - first_space - 1);
     int32_t expected_len = 0;
-    try {
-      expected_len = std::stoi(line.substr(last_space + 1));
-    } catch (const std::exception&) {
+    if (!util::parse_int32_prefix(line.substr(last_space + 1), expected_len)) {
       ++skipped_lines;
       continue;
     }

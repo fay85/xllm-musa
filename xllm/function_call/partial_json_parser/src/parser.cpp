@@ -19,12 +19,8 @@
 namespace partial_json_parser {
 
 std::string format_json(const std::string& json_string) {
-  try {
-    auto json = nlohmann::json::parse(json_string);
-    return json.dump(1);
-  } catch (const std::exception& e) {
-    return json_string;
-  }
+  const auto json = nlohmann::json::parse(json_string, nullptr, false);
+  return json.is_discarded() ? json_string : json.dump(1);
 }
 
 std::string parse_malformed_string(const std::string& malformed,
