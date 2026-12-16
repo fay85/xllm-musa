@@ -43,6 +43,10 @@ zero risk of silently skipping NPU tests:
      (12 GB free HBM per worker, capped at 4 workers/die by default) with
      isolated per-worker ``TRITON_CACHE_DIR`` directories so CPU-bound
      Triton/BiShengIR JIT compilation overlaps across cores without OOMing.
+     When ``XLLM_CACHE_ROOT`` (or ``XLLM_PYTHON_TEST_TRITON_CACHE_DIR``) is
+     set and ``TRITON_CACHE_DIR`` is unset, per-slot caches persist across
+     runs under ``<cache_base>/<toolchain_sig>/slot_<idx>`` with LRU pruning
+     (disable with ``XLLM_PYTHON_TEST_TRITON_CACHE_DIR=0``).
      Multi-device files always run serially after single-die shards with all
      selected healthy dies visible.
    - ``XLLM_PYTHON_TEST_NPU_WORKERS`` caps total NPU workers (``1`` forces
@@ -57,8 +61,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
+import hashlib
+import importlib.metadata
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -578,6 +586,143 @@ def _resolve_npu_worker_slots(
     return [candidate_dies[i % len(candidate_dies)] for i in range(target_workers)]
 
 
+_TRITON_CACHE_SCHEMA_VERSION = 1
+_TRITON_CACHE_MARKER = ".xllm_triton_test_cache"
+_DEFAULT_TRITON_CACHE_MAX_ENTRIES = 2
+_DISABLE_VALUES = frozenset({"", "0", "false", "no", "none", "off"})
+
+
+def _dist_version(*names: str) -> str:
+    for name in names:
+        try:
+            ver = importlib.metadata.version(name)
+            if ver:
+                return ver
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        except Exception:
+            continue
+    return "unavailable"
+
+
+def _ascend_toolchain_sig(env: Mapping[str, str]) -> str:
+    ascend_home = (
+        env.get("ASCEND_HOME_PATH") or env.get("ASCEND_TOOLKIT_HOME") or env.get("NPU_HOME_PATH") or ""
+    ).strip()
+    parts = [f"home={ascend_home}"]
+    if ascend_home:
+        home_path = Path(ascend_home)
+        for rel in ("compiler/version.info", "version.info"):
+            vf = home_path / rel
+            if vf.is_file():
+                try:
+                    parts.append(f"{rel}={vf.read_text(encoding='utf-8', errors='replace').strip()}")
+                except OSError:
+                    pass
+                break
+        for rel in ("bin/bisheng", "compiler/ccec_compiler/bin/bisheng"):
+            bf = home_path / rel
+            if bf.is_file():
+                try:
+                    st = bf.stat()
+                    parts.append(f"bisheng={bf.resolve()}:{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    pass
+                break
+    return "|".join(parts)
+
+
+def _python_triton_toolchain_sig(env: Mapping[str, str]) -> str:
+    """Compute a short SHA-256 fingerprint for the Python/Triton/CANN toolchain."""
+    payload = (
+        f"schema={_TRITON_CACHE_SCHEMA_VERSION}\n"
+        f"arch={platform.machine()}\n"
+        f"python={platform.python_version()}\n"
+        f"torch={_dist_version('torch')}\n"
+        f"torch_npu={_dist_version('torch-npu', 'torch_npu')}\n"
+        f"triton={_dist_version('triton-ascend', 'triton')}\n"
+        f"ascend={_ascend_toolchain_sig(env)}\n"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_persistent_triton_cache_base(env: Mapping[str, str]) -> Path | None:
+    """Resolve persistent per-slot Triton cache base dir, or ``None`` if disabled/ephemeral."""
+    if env.get("TRITON_CACHE_DIR", "").strip():
+        return None
+    raw = env.get("XLLM_PYTHON_TEST_TRITON_CACHE_DIR")
+    if raw is not None:
+        val = raw.strip()
+        if val.lower() in _DISABLE_VALUES:
+            return None
+        return Path(os.path.expanduser(val)).resolve()
+    ci_cache = env.get("XLLM_CACHE_ROOT", "").strip()
+    if ci_cache:
+        return (Path(os.path.expanduser(ci_cache)) / "python_test_triton").resolve()
+    return None
+
+
+def _prune_old_triton_cache_roots(cache_base: Path, keep_name: str, max_entries: int) -> None:
+    try:
+        candidates: list[tuple[float, Path]] = []
+        for entry in cache_base.iterdir():
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name == keep_name:
+                continue
+            if not (entry / _TRITON_CACHE_MARKER).is_file():
+                continue
+            try:
+                candidates.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
+        excess = len(candidates) + 1 - max_entries
+        if excess <= 0:
+            return
+        candidates.sort(key=lambda item: item[0])
+        for _, victim in candidates[:excess]:
+            stale_tmp = cache_base / f".prune-{victim.name}-{os.getpid()}-{time.time_ns()}"
+            try:
+                os.rename(victim, stale_tmp)
+                shutil.rmtree(stale_tmp, ignore_errors=True)
+            except OSError:
+                shutil.rmtree(victim, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _prepare_persistent_triton_cache_root(env: Mapping[str, str]) -> Path | None:
+    """Create and return ``<cache_base>/<toolchain_sig>`` or fall back to ``None`` on error."""
+    cache_base = _resolve_persistent_triton_cache_base(env)
+    if cache_base is None:
+        return None
+    sig = _python_triton_toolchain_sig(env)
+    sig_dir = cache_base / sig
+    max_entries = _parse_optional_positive_int(env.get("XLLM_PYTHON_TEST_TRITON_MAX_ENTRIES", "")) or (
+        _DEFAULT_TRITON_CACHE_MAX_ENTRIES
+    )
+    try:
+        sig_dir.mkdir(parents=True, exist_ok=True)
+        marker = sig_dir / _TRITON_CACHE_MARKER
+        if not marker.exists():
+            marker.write_text(sig + "\n", encoding="utf-8")
+        os.utime(sig_dir, None)
+        _prune_old_triton_cache_roots(cache_base, sig, max_entries)
+        return sig_dir
+    except OSError as exc:
+        logger.warning("python_executor_test persistent Triton cache %s unavailable (%s); using temp dir", sig_dir, exc)
+        return None
+
+
+def _worker_triton_cache_dir(persistent_root: Path | None, tmp_dir: Path, prefix: str, slot_name: str) -> str:
+    if persistent_root is not None:
+        slot_dir = persistent_root / f"slot_{slot_name}"
+        try:
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            return str(slot_dir)
+        except OSError:
+            pass
+    return str(tmp_dir / f"triton_{prefix}_{slot_name}")
+
+
 def _build_cpu_env(base_env: Mapping[str, str]) -> dict[str, str]:
     env = dict(base_env)
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
@@ -699,6 +844,10 @@ def run_python_executor_tests(
             probed_dies_cache = _probe_npu_dies()
         return probed_dies_cache
 
+    persistent_triton_root = _prepare_persistent_triton_cache_root(environ) if not npu_disabled else None
+    if persistent_triton_root is not None:
+        logger.info("python_executor_test using persistent Triton cache: %s", persistent_triton_root)
+
     with tempfile.TemporaryDirectory(prefix="xllm_py_ut_") as tmp_str:
         tmp_dir = Path(tmp_str)
 
@@ -727,7 +876,10 @@ def run_python_executor_tests(
                     futs = []
                     for idx, (die, shard) in enumerate(zip(worker_slots, shards)):
                         die_env = dict(npu_env, ASCEND_RT_VISIBLE_DEVICES=die)
-                        die_env.setdefault("TRITON_CACHE_DIR", str(tmp_dir / f"triton_{prefix}_{idx}"))
+                        die_env.setdefault(
+                            "TRITON_CACHE_DIR",
+                            _worker_triton_cache_dir(persistent_triton_root, tmp_dir, prefix, str(idx)),
+                        )
                         die_env.setdefault("TOKENIZERS_PARALLELISM", "false")
                         xml = tmp_dir / f"{prefix}_w{idx}_die{die}.xml"
                         cache = tmp_dir / f"cache_{prefix}_w{idx}_die{die}"
@@ -745,13 +897,19 @@ def run_python_executor_tests(
                     for fut in futs:
                         outcomes.append(fut.result())
                 if multi_dev_files:
+                    multidev_env = dict(npu_env)
+                    if persistent_triton_root is not None:
+                        multidev_env.setdefault(
+                            "TRITON_CACHE_DIR",
+                            _worker_triton_cache_dir(persistent_triton_root, tmp_dir, prefix, "multidev"),
+                        )
                     xml = tmp_dir / f"{prefix}_multidev.xml"
                     cache = tmp_dir / f"cache_{prefix}_multidev"
                     outcomes.append(
                         _run_pytest_shard(
                             f"{prefix}-multidev",
                             multi_dev_files,
-                            npu_env,
+                            multidev_env,
                             xml,
                             cache,
                             extra_pytest_args,
@@ -759,9 +917,15 @@ def run_python_executor_tests(
                     )
                 return outcomes
 
+            serial_env = dict(npu_env)
+            if persistent_triton_root is not None:
+                serial_env.setdefault(
+                    "TRITON_CACHE_DIR",
+                    _worker_triton_cache_dir(persistent_triton_root, tmp_dir, prefix, "0"),
+                )
             xml = tmp_dir / f"{prefix}_serial.xml"
             cache = tmp_dir / f"cache_{prefix}_serial"
-            outcomes.append(_run_pytest_shard(prefix, files_to_run, npu_env, xml, cache, extra_pytest_args))
+            outcomes.append(_run_pytest_shard(prefix, files_to_run, serial_env, xml, cache, extra_pytest_args))
             return outcomes
 
         # Run CPU shards and initial hard-NPU lane concurrently.

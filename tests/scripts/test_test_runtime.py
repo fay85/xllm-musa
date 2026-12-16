@@ -337,6 +337,102 @@ class RunPythonExecutorTestsTest(unittest.TestCase):
             c1 = (root / "cache_1.txt").read_text(encoding="utf-8")
             self.assertNotEqual(c0, c1)
 
+    def test_persistent_triton_cache_per_slot_invalidation_and_lru(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci_root = root / "ci_cache"
+            explicit = root / "custom_triton"
+            cann = root / "cann"
+            (cann / "compiler").mkdir(parents=True)
+            (cann / "compiler/version.info").write_text("Version=9.1.0\n", encoding="utf-8")
+
+            # Resolution priority & disable flags.
+            self.assertIsNone(py_runner._resolve_persistent_triton_cache_base({}))
+            self.assertIsNone(
+                py_runner._resolve_persistent_triton_cache_base(
+                    {"XLLM_CACHE_ROOT": str(ci_root), "TRITON_CACHE_DIR": str(root / "user")}
+                )
+            )
+            self.assertEqual(
+                py_runner._resolve_persistent_triton_cache_base({"XLLM_CACHE_ROOT": str(ci_root)}),
+                (ci_root / "python_test_triton").resolve(),
+            )
+            self.assertEqual(
+                py_runner._resolve_persistent_triton_cache_base(
+                    {"XLLM_CACHE_ROOT": str(ci_root), "XLLM_PYTHON_TEST_TRITON_CACHE_DIR": str(explicit)}
+                ),
+                explicit.resolve(),
+            )
+            for off in ("0", "off", "false", ""):
+                self.assertIsNone(
+                    py_runner._resolve_persistent_triton_cache_base(
+                        {"XLLM_CACHE_ROOT": str(ci_root), "XLLM_PYTHON_TEST_TRITON_CACHE_DIR": off}
+                    )
+                )
+
+            # Toolchain signature invalidates on CANN version change.
+            sig1 = py_runner._python_triton_toolchain_sig({"ASCEND_HOME_PATH": str(cann)})
+            (cann / "compiler/version.info").write_text("Version=9.2.0\n", encoding="utf-8")
+            sig2 = py_runner._python_triton_toolchain_sig({"ASCEND_HOME_PATH": str(cann)})
+            self.assertNotEqual(sig1, sig2)
+
+            # LRU pruning removes oldest marked toolchain dirs while preserving unmarked dirs.
+            cache_base = (ci_root / "python_test_triton").resolve()
+            unmarked = cache_base / "unrelated_dir"
+            unmarked.mkdir(parents=True)
+            for idx, name in enumerate(("old_a", "old_b")):
+                d = cache_base / name
+                d.mkdir(parents=True)
+                (d / py_runner._TRITON_CACHE_MARKER).write_text(name + "\n", encoding="utf-8")
+                os.utime(d, (1000 + idx, 1000 + idx))
+            active = py_runner._prepare_persistent_triton_cache_root(
+                {
+                    "XLLM_CACHE_ROOT": str(ci_root),
+                    "ASCEND_HOME_PATH": str(cann),
+                    "XLLM_PYTHON_TEST_TRITON_MAX_ENTRIES": "2",
+                }
+            )
+            self.assertIsNotNone(active)
+            assert active is not None
+            self.assertTrue(unmarked.is_dir())
+            self.assertFalse((cache_base / "old_a").exists())
+            self.assertTrue((cache_base / "old_b").is_dir())
+            self.assertTrue(active.is_dir())
+
+            # Two consecutive runs reuse identical persistent per-slot dirs (slot_0 != slot_1).
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            for idx in range(2):
+                (tests_dir / f"test_slot_{idx}_npu.py").write_text(
+                    "import os\nfrom pathlib import Path\n"
+                    f"def test_slot():\n    Path({str(root / f'slot_{idx}.txt')!r}).write_text(os.environ['TRITON_CACHE_DIR'])\n",
+                    encoding="utf-8",
+                )
+            env = dict(
+                os.environ,
+                ASCEND_RT_VISIBLE_DEVICES="0",
+                XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE="2",
+                XLLM_CACHE_ROOT=str(ci_root),
+                ASCEND_HOME_PATH=str(cann),
+            )
+            env.pop("TRITON_CACHE_DIR", None)
+            env.pop("XLLM_PYTHON_TEST_TRITON_CACHE_DIR", None)
+            self.assertEqual(py_runner.run_python_executor_tests(tests_dir, env=env), 0)
+            run1 = (
+                (root / "slot_0.txt").read_text(encoding="utf-8"),
+                (root / "slot_1.txt").read_text(encoding="utf-8"),
+            )
+            self.assertNotEqual(run1[0], run1[1])
+            self.assertTrue(Path(run1[0]).is_relative_to(active))
+            self.assertTrue(Path(run1[1]).is_relative_to(active))
+
+            self.assertEqual(py_runner.run_python_executor_tests(tests_dir, env=env), 0)
+            run2 = (
+                (root / "slot_0.txt").read_text(encoding="utf-8"),
+                (root / "slot_1.txt").read_text(encoding="utf-8"),
+            )
+            self.assertEqual(run1, run2)
+
 
 if __name__ == "__main__":
     unittest.main()
