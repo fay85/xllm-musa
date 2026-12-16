@@ -120,6 +120,7 @@ struct ActivationParams {
   // Expert size for MoE activation. Used when bias is provided.
   // Bias tensor shape must be [expert_size, in_channel].
   int64_t expert_size = 0;
+  double swiglu_limit = 0.0;
 };
 
 // Reshape paged cache parameters

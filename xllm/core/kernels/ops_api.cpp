@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/kernels/ops_api.h"
 
+#include "util/tensor_helper.h"
+
 #if defined(USE_MLU)
 #include "core/kernels/mlu/mlu_ops_api.h"
 #elif defined(USE_NPU)
@@ -238,8 +240,15 @@ void active(ActivationParams& params) {
               params.act_mode,
               params.is_gated,
               params.start_expert_id,
-              params.expert_size);
-#elif defined(USE_NPU)
+              params.expert_size,
+              params.swiglu_limit);
+#else
+  if (has_effective_swiglu_limit(params.swiglu_limit) && params.is_gated &&
+      (params.act_mode == "silu" || params.act_mode == "swiglu")) {
+    params.output = swiglu_with_clamp(params.input, params.swiglu_limit);
+    return;
+  }
+#if defined(USE_NPU)
   params.output = npu::active(params.input, params.act_mode);
 #elif defined(USE_MUSA)
   if (params.is_gated) {
@@ -279,6 +288,7 @@ void active(ActivationParams& params) {
   ilu::act_and_mul(params.output, params.input, params.act_mode);
 #else
   NOT_IMPLEMENTED();
+#endif
 #endif
 }
 

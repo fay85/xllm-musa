@@ -15,15 +15,25 @@ limitations under the License.
 
 #include "layers/mlu/dense_mlp.h"
 
+#include <framework/core/MLUStream.h>
+#include <framework/core/device.h>
+#include <framework/core/stream_guard.h>
+#include <framework/graphs/MLUGraph.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+
+#include <algorithm>
+#include <cstdint>
 
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
+#include "kernels/mlu/bangc/include/clamp_swiglu.h"
+#include "kernels/mlu/mlu_ops_api.h"
+#include "layers/common/activation.h"
 #include "layers/common/linear.h"
 #include "layers/mlu/tests_utils.h"
 #include "platform/device.h"
@@ -304,6 +314,146 @@ TEST_F(DenseMLPTest, Fp8IgnoredDownProjLoadsAsUnquantized) {
   EXPECT_FALSE(params.contains("down_proj.input_scale"));
 }
 #endif
+
+TEST_F(DenseMLPTest, ClampSwiGluProductionPaths) {
+  torch::InferenceMode inference;
+  const torch::DeviceGuard guard(options_.device());
+  constexpr int64_t kWidth = 257;
+  auto input = torch::linspace(-20.0, 20.0, 3 * 2 * kWidth)
+                   .reshape({3, 2 * kWidth})
+                   .to(options_);
+  input[0].narrow(0, 0, 6).copy_(
+      torch::tensor({-10.0625, -10.0, -9.9375, 9.9375, 10.0, 10.0625})
+          .to(options_));
+  input[0].narrow(0, kWidth, 6).copy_(input[0].narrow(0, 0, 6));
+  ASSERT_TRUE(kernel::mlu::bangc::clamp_swiglu_supported(input, 10.0));
+  Activation activation("silu", /*is_gated=*/true, /*swiglu_limit=*/10.0);
+  torch::Tensor actual;
+  activation->forward(input, actual);
+  EXPECT_TRUE(
+      torch::equal(actual, kernel::mlu::bangc::clamp_swiglu(input, 10.0)));
+  torch_mlu::synchronize();
+  const auto reference = [](const torch::Tensor& values,
+                            torch::ScalarType compute_dtype) {
+    const auto halves = values.to(compute_dtype).chunk(2, -1);
+    return torch::silu(halves[0].clamp_max(10.0)) *
+           halves[1].clamp(-10.0, 10.0);
+  };
+
+  {
+    SCOPED_TRACE("noncontiguous input uses the FP32 fallback");
+    auto strided = torch::linspace(-20.0, 20.0, 48)
+                       .reshape({2, 3, 8})
+                       .to(options_)
+                       .transpose(0, 1);
+    auto cpu = strided.cpu();
+    const auto expected = reference(cpu, torch::kFloat32).to(torch::kBFloat16);
+    ASSERT_FALSE(kernel::mlu::bangc::clamp_swiglu_supported(strided, 10.0));
+    Activation fallback("swiglu", /*is_gated=*/true, /*swiglu_limit=*/10.0);
+    fallback->forward(strided, actual);
+    EXPECT_EQ(actual.device(), strided.device());
+    EXPECT_TRUE(torch::equal(actual.cpu(), expected));
+    EXPECT_TRUE(torch::equal(strided.cpu(), cpu));
+    fallback->forward(cpu, actual);
+    EXPECT_TRUE(torch::equal(actual, expected));
+  }
+
+  const auto stream = torch_mlu::getStreamFromPool(false, 0);
+  torch_mlu::mlu::MLUStreamGuard stream_guard(stream);
+  torch_mlu::MLUGraph graph;
+  graph.capture_begin();
+  activation->forward(input, actual);
+  auto consumed = actual + 1.0;
+  graph.capture_end();
+  for (int32_t step = 0; step < 3; ++step) {
+    SCOPED_TRACE(step);
+    if (step != 0) {
+      input.mul_(0.75);
+    }
+    const auto before = input.clone();
+    graph.replay();
+    stream.synchronize();
+    const auto input_cpu = input.cpu();
+    const auto baseline =
+        reference(input_cpu, torch::kFloat32).to(torch::kBFloat16);
+    const auto oracle = reference(input_cpu, torch::kFloat64);
+    const double baseline_error =
+        (baseline.to(torch::kFloat64) - oracle).abs().max().item<double>();
+    const double actual_error =
+        (actual.cpu().to(torch::kFloat64) - oracle).abs().max().item<double>();
+    EXPECT_LE(actual_error, std::max(baseline_error, 1e-4) * 10.0);
+    EXPECT_TRUE(torch::equal(consumed.cpu(), (actual + 1.0).cpu()));
+    EXPECT_EQ(actual.sizes(), torch::IntArrayRef({3, kWidth}));
+    EXPECT_EQ(actual.scalar_type(), torch::kBFloat16);
+    EXPECT_NE(actual.data_ptr(), input.data_ptr());
+    EXPECT_TRUE(torch::equal(before.cpu(), input_cpu));
+  }
+}
+
+TEST_F(DenseMLPTest, ClampSwiGluRejectsMoeBiasAndExpertParams) {
+  const torch::DeviceGuard guard(options_.device());
+  auto input = torch::linspace(-4.0, 4.0, 32).reshape({2, 16}).to(options_);
+  auto bias = torch::ones({2, 16}, options_);
+  auto cusum = torch::tensor(
+      {0, 1, 2},
+      torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));
+  torch::Tensor output;
+
+  EXPECT_DEATH(kernel::mlu::active(input,
+                                   output,
+                                   bias,
+                                   cusum,
+                                   "silu",
+                                   /*is_gated=*/true,
+                                   /*start_expert_id=*/0,
+                                   /*expert_size=*/2,
+                                   /*swiglu_limit=*/10.0),
+               "does not support MoE bias or expert selection");
+  EXPECT_DEATH(kernel::mlu::active(input,
+                                   output,
+                                   bias,
+                                   std::nullopt,
+                                   "silu",
+                                   /*is_gated=*/true,
+                                   /*start_expert_id=*/0,
+                                   /*expert_size=*/0,
+                                   /*swiglu_limit=*/10.0),
+               "does not support MoE bias or expert selection");
+  EXPECT_DEATH(kernel::mlu::active(input,
+                                   output,
+                                   std::nullopt,
+                                   cusum,
+                                   "swiglu",
+                                   /*is_gated=*/true,
+                                   /*start_expert_id=*/0,
+                                   /*expert_size=*/0,
+                                   /*swiglu_limit=*/10.0),
+               "does not support MoE bias or expert selection");
+  EXPECT_DEATH(kernel::mlu::active(input,
+                                   output,
+                                   std::nullopt,
+                                   std::nullopt,
+                                   "silu",
+                                   /*is_gated=*/true,
+                                   /*start_expert_id=*/1,
+                                   /*expert_size=*/0,
+                                   /*swiglu_limit=*/10.0),
+               "does not support MoE bias or expert selection");
+
+  // Clamped SwiGLU without MoE bias or expert params continues to work.
+  kernel::mlu::active(input,
+                      output,
+                      std::nullopt,
+                      std::nullopt,
+                      "silu",
+                      /*is_gated=*/true,
+                      /*start_expert_id=*/0,
+                      /*expert_size=*/0,
+                      /*swiglu_limit=*/10.0);
+  torch_mlu::synchronize();
+  EXPECT_TRUE(
+      torch::equal(output, kernel::mlu::bangc::clamp_swiglu(input, 10.0)));
+}
 
 TEST_F(DenseMLPTest, SmoothquantPrecisionVerificationTest) {
   constexpr int64_t kHidden = 128;

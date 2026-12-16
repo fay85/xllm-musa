@@ -16,6 +16,7 @@ list(FILTER MLU_SOURCE_FILES EXCLUDE REGEX "/bangc/")
 
 set(MLU_KERNEL_DEPS
   torch
+  :util
   :platform
   :triton_jit
   cnclep

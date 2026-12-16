@@ -21,6 +21,7 @@ limitations under the License.
 #include "core/kernels/mlu/mlu_ops_api.h"
 #include "core/kernels/ops_api.h"
 #include "kernels/mlu/bangc/include/shared_swiglu.h"
+#include "util/tensor_helper.h"
 
 namespace xllm {
 namespace layer {
@@ -46,7 +47,7 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
   is_smoothquant_ = quant_args.quant_method() == kQuantMethodSmoothquant;
 
   if (is_gated && (hidden_act == "silu" || hidden_act == "swiglu") &&
-      has_effective_swiglu_limit(swiglu_limit)) {
+      xllm::has_effective_swiglu_limit(swiglu_limit)) {
     clamp_limit_ = static_cast<float>(swiglu_limit);
   }
   if (is_smoothquant_ &&

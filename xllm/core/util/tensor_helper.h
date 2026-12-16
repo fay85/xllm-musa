@@ -20,6 +20,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -39,6 +40,13 @@ inline Slice<T> tensor_slice(const torch::Tensor& tensor) {
   CHECK(tensor.is_contiguous()) << "tensor_slice requires contiguous storage";
   return {tensor.const_data_ptr<T>(), static_cast<size_t>(tensor.numel())};
 }
+
+inline bool has_effective_swiglu_limit(double limit) {
+  return std::isfinite(limit) && limit > 0.0 && limit < 1000000.0;
+}
+
+torch::Tensor swiglu_with_clamp(const torch::Tensor& input,
+                                double swiglu_limit);
 
 template <typename T>
 constexpr torch::ScalarType get_scalar_type() {

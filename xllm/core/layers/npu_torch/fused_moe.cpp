@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include "fused_moe.h"
-#include "common/flash_comm1_context.h"
 
 #include <glog/logging.h>
 
@@ -22,7 +21,6 @@ limitations under the License.
 #include <array>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -31,6 +29,8 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "common/flash_comm1_context.h"
 
 #ifdef TORCH_HIGHER_THAN_PTA6
 #include <torch_npu/csrc/aten/CustomFunctions.h>
@@ -52,6 +52,7 @@ limitations under the License.
 #include "layers/common/dp_utils.h"
 #include "layers/npu_torch/deepseek_v4_eplb_load_utils.h"
 #include "platform/device.h"
+#include "util/tensor_helper.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -230,11 +231,6 @@ bool is_supported_dynamic_moe_quant_method(
          is_w4a8_dynamic_quant_method(quant_method);
 }
 
-bool has_effective_swiglu_limit(double swiglu_limit) {
-  return std::isfinite(swiglu_limit) && swiglu_limit > 0.0 &&
-         swiglu_limit < 1000000.0;
-}
-
 torch::ScalarType dynamic_quant_supported_dtype(
     torch::ScalarType preferred_dtype) {
   return (preferred_dtype == torch::kFloat16 ||
@@ -246,7 +242,7 @@ torch::ScalarType dynamic_quant_supported_dtype(
 void apply_ds_v4_dequant_swiglu_quant_v2_params(
     xllm::kernel::DequantSwigluQuantParams& params,
     double swiglu_limit) {
-  if (!has_effective_swiglu_limit(swiglu_limit)) {
+  if (!xllm::has_effective_swiglu_limit(swiglu_limit)) {
     return;
   }
   params.swiglu_mode = 1;
@@ -946,8 +942,7 @@ void FusedMoEImpl::resolve_quant_method_from_state_dict(
   delayed_allgather_supported_ =
       parallel_args_.dp_size() == 1 &&
       parallel_args_.ep_size() == parallel_args_.tp_size() &&
-      parallel_args_.ep_size() > 1 &&
-      parallel_args_.moe_ep_group_ != nullptr &&
+      parallel_args_.ep_size() > 1 && parallel_args_.moe_ep_group_ != nullptr &&
       tp_pg_->world_size() == 1 &&
       is_w8a8_dynamic_quant_method(resolved_moe_quant_method_);
   if (w4a8_dynamic_preprocessed_ &&
@@ -2123,11 +2118,10 @@ torch::Tensor FusedMoEImpl::forward_expert(
   // directly.  Otherwise fall back to the historical heuristic: prequantized
   // path derives from router_logits dtype, normal path from hidden_states.
   torch::ScalarType hidden_states_dtype =
-      output_dtype.has_value()
-          ? output_dtype.value()
-          : (prequantized_scale.has_value()
-                 ? router_logits.dtype().toScalarType()
-                 : hidden_states.dtype().toScalarType());
+      output_dtype.has_value() ? output_dtype.value()
+                               : (prequantized_scale.has_value()
+                                      ? router_logits.dtype().toScalarType()
+                                      : hidden_states.dtype().toScalarType());
   torch::Tensor hidden_states_2d =
       hidden_states.reshape({-1, hidden_states.size(-1)});
   torch::Tensor router_logits_2d =
@@ -2568,9 +2562,9 @@ torch::Tensor FusedMoEImpl::forward_delayed_allgather(
     // pattern in forward_with_selected_experts.  If a future change ever
     // reads router values before the short-circuit, it MUST switch this to
     // zeros or supply real logits.
-    auto router_placeholder = torch::empty(
-        {fc1_ctx.original_num_tokens, num_total_experts_},
-        gathered_topk_weights.options());
+    auto router_placeholder =
+        torch::empty({fc1_ctx.original_num_tokens, num_total_experts_},
+                     gathered_topk_weights.options());
     routed_output = forward_expert(gathered_hidden,
                                    router_placeholder,
                                    std::nullopt,
@@ -3265,7 +3259,6 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts(
       << "topk_ids token count mismatch, expected " << hidden_rows << ", got "
       << ids_2d.size(0);
 
-
   std::optional<torch::Tensor> shared_output = std::nullopt;
   if (n_shared_experts_ > 0) {
     shared_output = shared_experts_(input);
@@ -3300,11 +3293,11 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts(
     // rounding is fp32->routing_dtype, which happened at write time before
     // this change and happens at read time now — identical rounding, just
     // relocated.
-    preselected_experts_ =
-        std::make_pair(weights_2d.to(torch::kFloat32), ids_2d.to(torch::kInt32));
+    preselected_experts_ = std::make_pair(weights_2d.to(torch::kFloat32),
+                                          ids_2d.to(torch::kInt32));
     PreselectedExpertsGuard guard(preselected_experts_);
-    output =
-        forward_expert(input, router_logits, shared_output, input_params, false);
+    output = forward_expert(
+        input, router_logits, shared_output, input_params, false);
   }
 
   if (need_slice) {

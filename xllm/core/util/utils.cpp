@@ -28,6 +28,29 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
+
+torch::Tensor swiglu_with_clamp(const torch::Tensor& input,
+                                double swiglu_limit) {
+  CHECK(input.defined()) << "SwiGLU input is undefined.";
+  CHECK_GT(input.dim(), 0) << "SwiGLU input must have at least one dimension.";
+  const int64_t last_dim = input.size(-1);
+  CHECK_EQ(last_dim % 2, 0)
+      << "SwiGLU input last dimension must be even, got " << last_dim;
+  const int64_t half_dim = last_dim / 2;
+  // Align with DeepSeek-V4 official Expert.forward: cast to fp32 before
+  // clamp/silu/mul to avoid precision loss near the swiglu_limit boundary,
+  // then cast the result back to the input dtype.
+  const torch::ScalarType in_dtype = input.scalar_type();
+  auto gate = input.slice(/*dim=*/-1, /*start=*/0, /*end=*/half_dim)
+                  .to(torch::kFloat32);
+  auto up = input.slice(/*dim=*/-1, /*start=*/half_dim, /*end=*/last_dim)
+                .to(torch::kFloat32);
+  gate = torch::clamp_max(gate, swiglu_limit);
+  up = torch::clamp(up, -swiglu_limit, swiglu_limit);
+  auto out = torch::silu(gate) * up;
+  return out.to(in_dtype);
+}
+
 namespace util {
 
 // Find the range of decode sequence indices (q_seq_lens == 1) in q_seq_lens

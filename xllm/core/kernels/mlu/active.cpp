@@ -13,7 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mlu_ops_api.h"
+#include <glog/logging.h>
+
+#include "core/kernels/mlu/mlu_ops_api.h"
+#include "kernels/mlu/bangc/include/clamp_swiglu.h"
+#include "util/tensor_helper.h"
 
 namespace xllm::kernel::mlu {
 
@@ -24,7 +28,27 @@ void active(const torch::Tensor& input,
             const std::string& act_mode,
             bool is_gated,
             int64_t start_expert_id,
-            int64_t expert_size) {
+            int64_t expert_size,
+            double swiglu_limit) {
+  if (is_gated && (act_mode == "silu" || act_mode == "swiglu") &&
+      has_effective_swiglu_limit(swiglu_limit)) {
+    const bool has_bias = bias.has_value() && bias->defined();
+    const bool has_cusum =
+        cusum_token_count.has_value() && cusum_token_count->defined();
+    CHECK(!has_bias && !has_cusum && start_expert_id == 0 && expert_size == 0)
+        << "MLU clamped SwiGLU does not support MoE bias or expert selection "
+           "parameters (has_bias="
+        << has_bias << ", has_cusum_token_count=" << has_cusum
+        << ", start_expert_id=" << start_expert_id
+        << ", expert_size=" << expert_size << ").";
+    if (bangc::clamp_swiglu_supported(input, swiglu_limit)) {
+      output = bangc::clamp_swiglu(input, swiglu_limit);
+    } else {
+      output = swiglu_with_clamp(input, swiglu_limit);
+    }
+    return;
+  }
+
   std::string hidden_act = act_mode;
   std::string gelu_approximate = "none";
   if (act_mode == "gelu_pytorch_tanh") {

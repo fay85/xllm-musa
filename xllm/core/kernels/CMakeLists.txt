@@ -33,6 +33,7 @@ cc_library(
     ops_api.cpp
   DEPS
     torch
+    :util
     $<$<BOOL:${USE_NPU}>:triton_adapter>
     $<$<BOOL:${USE_NPU}>:npu_kernels>
     $<$<BOOL:${USE_NPU}>:xllm_ops>

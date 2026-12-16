@@ -13,7 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "kernels/mlu/bangc/include/causal_conv1d_update_decode.h"
+
+#include <framework/core/MLUStream.h>
 #include <framework/core/device.h>
+#include <framework/core/stream_guard.h>
+#include <framework/graphs/MLUGraph.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
@@ -88,6 +93,24 @@ TEST_F(CausalConv1dUpdateDecodeJitTest, PaddingSkipsStateWithoutApc) {
         torch::equal(actual.narrow(0, width, 2 * width),
                      torch::zeros_like(actual.narrow(0, width, 2 * width))));
   }
+
+  // Dense, short FP32 decode can skip the padding slot without storing output.
+  SCOPED_TRACE("dense FP32 padding");
+  const auto fp32 = ints.dtype(torch::kFloat32);
+  const auto input = torch::ones({2, 8, 2}, fp32);
+  auto state = torch::ones({2, 8, 1}, fp32);
+  state[1].fill_(3.0);
+  const auto weight = torch::ones({8, 2}, fp32);
+  const auto actual = causal_conv1d_update_decode(input,
+                                                  state,
+                                                  weight,
+                                                  /*bias_opt=*/std::nullopt,
+                                                  torch::tensor({0, 1}, ints),
+                                                  /*activation=*/false,
+                                                  /*pad_slot_id=*/1);
+  EXPECT_TRUE(torch::equal(actual[0], torch::full({8, 2}, 2.0, fp32)));
+  EXPECT_TRUE(torch::equal(actual[1], torch::zeros({8, 2}, fp32)));
+  EXPECT_TRUE(torch::equal(state[1], torch::full({8, 1}, 3.0, fp32)));
 }
 
 TEST_F(CausalConv1dUpdateDecodeJitTest, AcceptsUncompiledDim) {
@@ -262,6 +285,192 @@ TEST_F(CausalConv1dUpdateDecodeJitTest,
                                /*atol=*/0.0))
       << "spec varlen must preserve accepted state window layout while "
          "writing only the actual query tokens";
+
+  // APC reads the original slots and writes a distinct pair of destinations.
+  auto apc_state = original_state.repeat({2, 1, 1});
+  weight.select(1, 3).fill_(1);
+  const auto slots =
+      torch::tensor({{0, 2}, {1, 3}}, int_options.dtype(torch::kInt64));
+  const auto out =
+      causal_conv1d_update_decode(x,
+                                  apc_state,
+                                  weight,
+                                  std::nullopt,
+                                  slots,
+                                  /*activation=*/false,
+                                  /*pad_slot_id=*/-1,
+                                  query_start_loc.to(torch::kInt64),
+                                  kMaxQueryLen,
+                                  num_accepted_tokens.to(torch::kInt16),
+                                  torch::ones({kBatch}, int_options),
+                                  torch::zeros({kBatch}, int_options));
+  EXPECT_TRUE(torch::equal(out, x));
+  EXPECT_TRUE(
+      torch::equal(apc_state, torch::cat({original_state, expected_state})));
+}
+
+TEST_F(CausalConv1dUpdateDecodeJitTest, PackedShortQueryPreservesHistory) {
+  const torch::DeviceGuard guard(device());
+  const auto ints =
+      torch::TensorOptions().device(device()).dtype(torch::kInt32);
+  const auto opts = ints.dtype(torch::kBFloat16);
+  const auto x = torch::ones({64}, opts).as_strided({1, 64}, {0, 1});
+  const auto weight = torch::ones({64, 4}, opts);
+  const auto offsets = torch::tensor({0, 1, 1}, ints);
+  const auto original = torch::tensor({10, 20, 30}, opts).repeat({2, 64, 1});
+  auto state = original.clone();
+  const auto run = [&](const std::optional<torch::Tensor>& accepted) {
+    return causal_conv1d_update_decode(x,
+                                       state,
+                                       weight,
+                                       std::nullopt,
+                                       std::nullopt,
+                                       /*activation=*/false,
+                                       /*pad_slot_id=*/-1,
+                                       offsets,
+                                       /*max_query_len=*/2,
+                                       accepted);
+  };
+  EXPECT_TRUE(torch::equal(run(std::nullopt), torch::full_like(x, 61)));
+  EXPECT_TRUE(
+      torch::equal(state[0], torch::tensor({20, 1, 30}, opts).repeat({64, 1})));
+  EXPECT_TRUE(torch::equal(state[1], original[1]));
+
+  // The empty request needs no accepted count. The live request writes
+  // a speculative window of two history rows followed by the input.
+  state.copy_(original);
+  EXPECT_TRUE(
+      torch::equal(run(torch::ones({1}, ints)), torch::full_like(x, 61)));
+  EXPECT_TRUE(
+      torch::equal(state[0], torch::tensor({20, 30, 1}, opts).repeat({64, 1})));
+  EXPECT_TRUE(torch::equal(state[1], original[1]));
+}
+
+TEST_F(CausalConv1dUpdateDecodeJitTest, BangcVarlenGraphReplay) {
+  torch::InferenceMode inference;
+  const torch::DeviceGuard guard(device());
+  const auto stream = torch_mlu::getStreamFromPool(false, 0);
+  torch_mlu::mlu::MLUStreamGuard stream_guard(stream);
+  constexpr int32_t kDim = 257;
+  auto backing = bf16_randn({3, 7, kDim}, device());
+  const auto original = backing.cpu();
+  auto state = backing.transpose(1, 2);
+  auto input = bf16_randn({5, kDim}, device());
+  auto weight = bf16_randn({kDim, 4}, device());
+  const auto ints =
+      torch::TensorOptions().device(device()).dtype(torch::kInt32);
+  const auto indices = torch::tensor({1, 2, 0}, ints);
+  // The padding interval extends one row beyond the allocated input.
+  const auto query = torch::tensor({0, 1, 1, 6}, ints);
+  const auto accepted = torch::tensor({2, 1, 1}, ints);
+  const auto run = [&]() {
+    return causal_conv1d_update_decode(input,
+                                       state,
+                                       weight,
+                                       /*bias_opt=*/std::nullopt,
+                                       indices,
+                                       /*activation=*/true,
+                                       /*pad_slot_id=*/0,
+                                       query,
+                                       /*max_query_len=*/5,
+                                       accepted);
+  };
+  auto actual = run();
+  stream.synchronize();
+  torch_mlu::MLUGraph graph;
+  graph.capture_begin();
+  actual = run();
+  auto consumed = actual + 1.0;
+  graph.capture_end();
+  for (int32_t step = 0; step < 3; ++step) {
+    backing.copy_(original);
+    input.fill_(step + 1.0);
+    graph.replay();
+    stream.synchronize();
+    const auto rows = input.cpu();
+    const auto window =
+        torch::cat({original[1].narrow(0, 1, 3), rows.narrow(0, 0, 1)}, 0);
+    auto expected_state = original.clone();
+    expected_state[1].narrow(0, 0, 3).copy_(window.narrow(0, 1, 3));
+    auto expected = torch::zeros_like(rows).to(torch::kFloat32);
+    // Multiply and accumulate in FP32 across all decode dispatch paths.
+    const auto products =
+        window.to(torch::kFloat32) * weight.cpu().t().to(torch::kFloat32);
+    expected[0].copy_(torch::silu(products.sum(0)));
+    EXPECT_TRUE(tensors_allclose(actual, expected, 1e-2, 1e-3));
+    EXPECT_TRUE(torch::equal(backing.cpu(), expected_state));
+    EXPECT_TRUE(torch::equal(actual.narrow(0, 1, 4).cpu(),
+                             torch::zeros_like(rows.narrow(0, 1, 4))));
+    EXPECT_TRUE(torch::equal(consumed.cpu(), actual.cpu() + 1.0));
+  }
+}
+
+void check_chunked_decode(torch::Device device, int32_t max_tokens) {
+  SCOPED_TRACE(max_tokens);
+  constexpr int32_t kBatch = 131;
+  constexpr int32_t kDim = 12288;
+  const bool packed = max_tokens > 1;
+  const auto ints = torch::TensorOptions().device(device).dtype(torch::kInt32);
+  std::vector<int32_t> slots(kBatch), offsets(kBatch + 1), accepted(kBatch);
+  for (int32_t b = 0; b < kBatch; ++b) {
+    slots[b] = b == 127 || b == 128 ? 0 : kBatch - b;
+    offsets[b + 1] = offsets[b] + (packed ? b % (max_tokens + 1) : 1);
+    accepted[b] = packed ? 1 + b % max_tokens : 1;
+  }
+  // Two channel tiles, padding on both sides of the chunk boundary and
+  // unused state rows in the single-token prefetch path.
+  auto backing =
+      bf16_randn({kBatch + 1, packed ? max_tokens + 2 : 6, kDim}, device);
+  auto state = backing.transpose(1, 2);
+  auto x = bf16_randn({offsets.back(), kDim}, device);
+  auto weight = bf16_randn({kDim, 4}, device);
+  // Rounding the first product to BF16 before summing loses the unit residual.
+  backing[slots[1]][accepted[1] - 1][0].fill_(17);
+  backing[slots[1]][accepted[1]][0].fill_(1);
+  weight[0].copy_(torch::tensor({17, -288, 0, 0}, weight.options()));
+  auto expected_state = backing.cpu();
+  torch::Tensor actual;
+  ASSERT_TRUE(kernel::mlu::bangc_causal_conv1d_update_decode(
+      packed ? x : x.unsqueeze(2),
+      state,
+      weight,
+      torch::tensor(slots, ints),
+      packed ? torch::tensor(offsets, ints) : torch::Tensor(),
+      packed ? torch::tensor(accepted, ints) : torch::Tensor(),
+      std::nullopt,
+      /*activation=*/true,
+      max_tokens,
+      /*pad_slot=*/0,
+      std::nullopt,
+      std::nullopt,
+      actual));
+
+  const auto input = x.cpu();
+  const auto weights = weight.cpu().t().to(torch::kFloat32);
+  auto expected = torch::zeros(input.sizes(), torch::kFloat32);
+  for (int32_t b = 0; b < kBatch; ++b) {
+    const int32_t tokens = offsets[b + 1] - offsets[b];
+    if (slots[b] == 0 || tokens == 0) {
+      continue;
+    }
+    auto slot = expected_state[slots[b]];
+    const auto window = torch::cat({slot.narrow(0, accepted[b] - 1, 3),
+                                    input.narrow(0, offsets[b], tokens)});
+    slot.narrow(0, 0, tokens + 2).copy_(window.slice(0, 1));
+    for (int32_t t = 0; t < tokens; ++t) {
+      const auto products =
+          window.narrow(0, t, 4).to(torch::kFloat32) * weights;
+      expected[offsets[b] + t].copy_(torch::silu(products.sum(0)));
+    }
+  }
+  EXPECT_TRUE(tensors_allclose(actual.view_as(x), expected, 1e-2, 2e-3));
+  EXPECT_TRUE(torch::equal(backing.cpu(), expected_state));
+}
+
+TEST_F(CausalConv1dUpdateDecodeJitTest, BangcChunkedDecodePreservesSlots) {
+  const torch::DeviceGuard guard(device());
+  check_chunked_decode(device(), /*max_tokens=*/1);
+  check_chunked_decode(device(), /*max_tokens=*/5);
 }
 
 }  // namespace

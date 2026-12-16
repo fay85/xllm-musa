@@ -1,0 +1,1255 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+
+#include "causal_conv_numeric.h"
+#include "kernels/mlu/bangc/src/causal_conv1d_update_decode/launch.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+struct DecodeParams {
+  const bfloat16_t* x;
+  const bfloat16_t* weight;
+  bfloat16_t* state;
+  bfloat16_t* output;
+  const int32_t* indices;
+  const int32_t* query;
+  const int32_t* accepted;
+  int32_t batch;
+  int32_t dim;
+  int32_t seqlen;
+  DecodeStateLayout layout;
+  int32_t total_tokens;
+  int32_t pad_slot;
+  int32_t x_seq_stride;
+  int32_t x_dim_stride;
+  int32_t x_tok_stride;
+};
+
+__mlu_func__ bool valid_slot(const DecodeParams& p, int32_t slot) {
+  return slot >= 0 && slot < p.layout.slots && slot != p.pad_slot;
+}
+
+__mlu_func__ void load_fast_row(bfloat16_t* dst,
+                                const bfloat16_t* src,
+                                int32_t count,
+                                int32_t stride) {
+  if (stride == 1) {
+    __memcpy_async(dst, src, count * sizeof(bfloat16_t), GDRAM2NRAM);
+  } else {
+    __memcpy_async(dst,
+                   src,
+                   sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   sizeof(bfloat16_t),
+                   stride * sizeof(bfloat16_t),
+                   count - 1);
+  }
+}
+
+__mlu_func__ void store_fast_row(bfloat16_t* dst,
+                                 const bfloat16_t* src,
+                                 int32_t count,
+                                 int32_t stride) {
+  if (stride == 1) {
+    __memcpy_async(dst, src, count * sizeof(bfloat16_t), NRAM2GDRAM);
+  } else {
+    __memcpy_async(dst,
+                   src,
+                   sizeof(bfloat16_t),
+                   NRAM2GDRAM,
+                   stride * sizeof(bfloat16_t),
+                   sizeof(bfloat16_t),
+                   count - 1);
+  }
+}
+
+template <int32_t Channels,
+          int32_t MaxTokens = kMaxTokens,
+          bool FixedChannels = false>
+__mlu_global__ void causal_decode_kernel(DecodeParams p) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr bool kPrefetch =
+      FixedChannels && MaxTokens == 1 && (Channels == 3072 || Channels == 6144);
+  __nram__ bfloat16_t raw[(3 + MaxTokens) * Channels];
+  __nram__ bfloat16_t next_rows[kPrefetch ? (3 + MaxTokens) * Channels : 1];
+  int32_t prefetched_tile = -1;
+  bfloat16_t* prefetched_rows = nullptr;
+  __nram__ float values[(3 + MaxTokens) * Channels];
+  // Weight staging dies before values are converted; output staging uses
+  // the already-consumed first input row after each token's dot product.
+  bfloat16_t* packed_weights = reinterpret_cast<bfloat16_t*>(values);
+  bfloat16_t* transposed_weights = packed_weights + 4 * Channels;
+  __nram__ float weights[4 * Channels];
+  __nram__ float acc_storage[Channels];
+  __nram__ float product_storage[Channels];
+  float* acc = acc_storage;
+  float* product = product_storage;
+  __nram__ float denominator[Channels];
+  __nram__ int32_t indices[kBatchChunkSize];
+  __nram__ int32_t query[kBatchChunkSize + 1];
+  __nram__ int32_t accepted[kBatchChunkSize];
+  const int32_t channel_tiles = (p.dim + Channels - 1) / Channels;
+  const int32_t batch_lanes =
+      p.batch < taskDim / channel_tiles ? p.batch : taskDim / channel_tiles;
+  if (FixedChannels && taskId >= batch_lanes * channel_tiles) {
+    return;
+  }
+  const bool preload_weights = FixedChannels || channel_tiles == 1;
+  if (preload_weights) {
+    const int32_t channel =
+        FixedChannels ? (taskId % channel_tiles) * Channels : 0;
+    const int32_t count =
+        p.dim - channel < Channels ? p.dim - channel : Channels;
+    if (count != Channels) {
+      __bang_write_value(
+          packed_weights, 4 * Channels, static_cast<bfloat16_t>(0));
+      __sync_compute();
+    }
+    __memcpy_async(packed_weights,
+                   p.weight + static_cast<int64_t>(channel) * 4,
+                   count * 4 * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+    __sync_io();
+    __bang_transpose(transposed_weights,
+                     packed_weights,
+                     Channels,
+                     /*width=*/4);
+    __bang_bfloat162float(weights, transposed_weights, 4 * Channels);
+    __sync_compute();
+  }
+  const int32_t tile_stride =
+      FixedChannels ? batch_lanes * channel_tiles : taskDim;
+  for (int32_t batch_base = 0; batch_base < p.batch;
+       batch_base += kBatchChunkSize) {
+    const int32_t chunk_batch = p.batch - batch_base < kBatchChunkSize
+                                    ? p.batch - batch_base
+                                    : kBatchChunkSize;
+    if (batch_base > 0) {
+      __sync();
+    }
+    if (p.indices != nullptr) {
+      __memcpy_async(indices,
+                     p.indices + batch_base,
+                     chunk_batch * sizeof(int32_t),
+                     GDRAM2NRAM);
+    }
+    if (p.query) {
+      __memcpy_async(query,
+                     p.query + batch_base,
+                     (chunk_batch + 1) * sizeof(int32_t),
+                     GDRAM2NRAM);
+    }
+    if (p.accepted) {
+      __memcpy_async(accepted,
+                     p.accepted + batch_base,
+                     chunk_batch * sizeof(int32_t),
+                     GDRAM2NRAM);
+    }
+    if constexpr (kPrefetch || (MaxTokens == 1 && Channels == 64)) {
+      __sync_io();
+    } else {
+      __sync();
+    }
+    prefetched_tile = -1;
+    prefetched_rows = nullptr;
+    if (p.query != nullptr && p.total_tokens > 0) {
+      // Zero any leading unscheduled rows [0, query[0]) on chunk 0.
+      if (batch_base == 0 && query[0] > 0) {
+        const int32_t gap_end =
+            query[0] < p.total_tokens ? query[0] : p.total_tokens;
+        __bang_write_value(raw, Channels, static_cast<bfloat16_t>(0));
+        __sync_compute();
+        for (int32_t g = taskId; g < gap_end * channel_tiles;
+             g += tile_stride) {
+          const int32_t row = g / channel_tiles;
+          const int32_t ch = (g % channel_tiles) * Channels;
+          const int32_t cnt = p.dim - ch < Channels ? p.dim - ch : Channels;
+          store_fast_row(p.output + static_cast<int64_t>(row) * p.x_tok_stride +
+                             static_cast<int64_t>(ch) * p.x_dim_stride,
+                         raw,
+                         cnt,
+                         p.x_dim_stride);
+        }
+        __sync_io();
+      }
+      // Zero any trailing unscheduled rows [query[batch], total_tokens) on last
+      // chunk.
+      if (batch_base + chunk_batch == p.batch &&
+          query[chunk_batch] < p.total_tokens) {
+        const int32_t tail_begin =
+            query[chunk_batch] > 0 ? query[chunk_batch] : 0;
+        const int32_t tail_rows = p.total_tokens - tail_begin;
+        __bang_write_value(raw, Channels, static_cast<bfloat16_t>(0));
+        __sync_compute();
+        for (int32_t g = taskId; g < tail_rows * channel_tiles;
+             g += tile_stride) {
+          const int32_t row = tail_begin + g / channel_tiles;
+          const int32_t ch = (g % channel_tiles) * Channels;
+          const int32_t cnt = p.dim - ch < Channels ? p.dim - ch : Channels;
+          store_fast_row(p.output + static_cast<int64_t>(row) * p.x_tok_stride +
+                             static_cast<int64_t>(ch) * p.x_dim_stride,
+                         raw,
+                         cnt,
+                         p.x_dim_stride);
+        }
+        __sync_io();
+      }
+    }
+    const int32_t chunk_tiles = chunk_batch * channel_tiles;
+    for (int32_t tile = taskId; tile < chunk_tiles; tile += tile_stride) {
+      const bool already_loaded = kPrefetch && prefetched_tile == tile;
+      bfloat16_t* raw_rows = already_loaded ? prefetched_rows : raw;
+      bfloat16_t* raw_output = raw_rows;
+      const int32_t local_batch = tile / channel_tiles;
+      const int32_t batch = batch_base + local_batch;
+      const int32_t slot = p.indices != nullptr ? indices[local_batch] : batch;
+      bool skip = !valid_slot(p, slot);
+      int32_t begin = 0;
+      int32_t tokens = p.seqlen;
+      if (p.query) {
+        begin = query[local_batch];
+        int32_t end = query[local_batch + 1];
+        // Padded ranges can extend beyond the allocated input. Clamp before
+        // zeroing and never stage an invalid interval in the fixed-size tile.
+        skip = skip || begin < 0 || end > p.total_tokens;
+        begin = begin < 0 ? 0 : begin;
+        end = end > p.total_tokens ? p.total_tokens : end;
+        if (end <= begin) {
+          continue;
+        }
+        tokens = end - begin;
+        skip = skip || tokens > p.seqlen;
+      }
+      const int32_t accepted_count = p.accepted ? accepted[local_batch] : 1;
+      skip =
+          skip || accepted_count < 1 || accepted_count > p.layout.capacity - 2;
+      const int32_t channel = (tile % channel_tiles) * Channels;
+      const int32_t count =
+          p.dim - channel < Channels ? p.dim - channel : Channels;
+      const int64_t input_offset =
+          p.query ? static_cast<int64_t>(begin) * p.x_tok_stride
+                  : static_cast<int64_t>(batch) * p.x_seq_stride;
+      const int64_t channel_x_offset =
+          static_cast<int64_t>(channel) * p.x_dim_stride;
+      if (skip) {
+        __bang_write_value(raw_output, Channels, static_cast<bfloat16_t>(0));
+        __sync_compute();
+        for (int32_t token = 0; token < tokens; ++token) {
+          store_fast_row(p.output + input_offset + channel_x_offset +
+                             static_cast<int64_t>(token) * p.x_tok_stride,
+                         raw_output,
+                         count,
+                         p.x_dim_stride);
+        }
+        __sync_io();
+        continue;
+      }
+      if (count != Channels) {
+        __bang_write_value(
+            raw_rows, (3 + MaxTokens) * Channels, static_cast<bfloat16_t>(0));
+        if (!preload_weights) {
+          __bang_write_value(
+              packed_weights, 4 * Channels, static_cast<bfloat16_t>(0));
+        }
+        __sync_compute();
+      }
+      const int32_t prior = accepted_count - 1;
+      const int64_t slot_base = slot * p.layout.slot_stride;
+      if (!already_loaded) {
+        const auto* cache =
+            p.state + slot_base + static_cast<int64_t>(prior) * p.dim + channel;
+        if constexpr (kPrefetch) {
+          if (p.dim == Channels) {
+            __memcpy_async(
+                raw_rows, cache, 3 * Channels * sizeof(bfloat16_t), GDRAM2NRAM);
+          } else {
+            __memcpy_async(raw_rows,
+                           cache,
+                           Channels * sizeof(bfloat16_t),
+                           GDRAM2NRAM,
+                           Channels * sizeof(bfloat16_t),
+                           p.dim * sizeof(bfloat16_t),
+                           /*segments_after_first=*/2);
+          }
+        } else {
+          __memcpy_async(raw_rows,
+                         cache,
+                         count * sizeof(bfloat16_t),
+                         GDRAM2NRAM,
+                         Channels * sizeof(bfloat16_t),
+                         p.dim * sizeof(bfloat16_t),
+                         /*segments_after_first=*/2);
+        }
+        for (int32_t row = 0; row < tokens; ++row) {
+          load_fast_row(raw_rows + (3 + row) * Channels,
+                        p.x + input_offset + channel_x_offset +
+                            static_cast<int64_t>(row) * p.x_tok_stride,
+                        count,
+                        p.x_dim_stride);
+        }
+      }
+      if (!preload_weights) {
+        __memcpy_async(packed_weights,
+                       p.weight + static_cast<int64_t>(channel) * 4,
+                       count * 4 * sizeof(bfloat16_t),
+                       GDRAM2NRAM);
+      }
+      // All source rows are captured before any overlapping state destination
+      // write.
+      if constexpr (kPrefetch || (MaxTokens == 1 && Channels == 64)) {
+        __sync_io();
+      } else {
+        __sync();
+      }
+      if (!preload_weights) {
+        __bang_transpose(transposed_weights,
+                         packed_weights,
+                         Channels,
+                         /*width=*/4);
+        __bang_bfloat162float(weights, transposed_weights, 4 * Channels);
+        __sync_compute();
+      }
+      if constexpr (kPrefetch) {
+        const int32_t next_tile = tile + tile_stride;
+        prefetched_tile = -1;
+        if (next_tile < chunk_tiles) {
+          const int32_t next_local_batch = next_tile / channel_tiles;
+          const int32_t next_batch = batch_base + next_local_batch;
+          const int32_t next_slot =
+              p.indices != nullptr ? indices[next_local_batch] : next_batch;
+          if (valid_slot(p, next_slot)) {
+            // This specialization uses the same channels on each iteration.
+            // Legal requests write distinct slots; the alternate buffer stays
+            // live until the loop's final synchronization.
+            prefetched_rows = raw_rows == raw ? next_rows : raw;
+            const auto* next_cache =
+                p.state + next_slot * p.layout.slot_stride + channel;
+            if (p.dim == Channels) {
+              __memcpy_async(prefetched_rows,
+                             next_cache,
+                             3 * Channels * sizeof(bfloat16_t),
+                             GDRAM2NRAM);
+            } else {
+              __memcpy_async(prefetched_rows,
+                             next_cache,
+                             Channels * sizeof(bfloat16_t),
+                             GDRAM2NRAM,
+                             Channels * sizeof(bfloat16_t),
+                             p.dim * sizeof(bfloat16_t),
+                             /*segments_after_first=*/2);
+            }
+            load_fast_row(
+                prefetched_rows + 3 * Channels,
+                p.x + static_cast<int64_t>(next_batch) * p.x_seq_stride +
+                    channel_x_offset,
+                count,
+                p.x_dim_stride);
+            prefetched_tile = next_tile;
+          }
+        }
+      }
+      __bang_bfloat162float(values, raw_rows, (3 + tokens) * Channels);
+      auto* cache = p.state + slot_base + channel;
+      if constexpr (kPrefetch) {
+        if (p.dim == Channels) {
+          __memcpy_async(cache,
+                         raw_rows + Channels,
+                         3 * Channels * sizeof(bfloat16_t),
+                         NRAM2GDRAM);
+        } else {
+          __memcpy_async(cache,
+                         raw_rows + Channels,
+                         Channels * sizeof(bfloat16_t),
+                         NRAM2GDRAM,
+                         p.dim * sizeof(bfloat16_t),
+                         Channels * sizeof(bfloat16_t),
+                         /*segments_after_first=*/2);
+        }
+      } else if (p.query && !p.accepted && tokens < p.seqlen) {
+        // A short ordinary query shifts history by its actual length, but
+        // the input still begins at the fixed cover boundary (3 - seqlen).
+        const int32_t cover = 3 - p.seqlen;
+        for (int32_t row = 0; row < cover + tokens; ++row) {
+          const int32_t source = row < cover ? tokens + row : p.seqlen + row;
+          __memcpy_async(cache + row * p.dim,
+                         raw_rows + source * Channels,
+                         count * sizeof(bfloat16_t),
+                         NRAM2GDRAM);
+        }
+      } else {
+        const int32_t old_start = p.accepted ? 1 : tokens;
+        const int32_t rows = p.accepted ? 2 + tokens : 3;
+        __memcpy_async(cache,
+                       raw_rows + old_start * Channels,
+                       count * sizeof(bfloat16_t),
+                       NRAM2GDRAM,
+                       p.dim * sizeof(bfloat16_t),
+                       Channels * sizeof(bfloat16_t),
+                       rows - 1);
+      }
+      if constexpr (MaxTokens != 1 || (!FixedChannels && Channels != 64)) {
+        __sync_io();
+      }
+      // For MaxTokens > 1, state DMA already synced above, so
+      // raw_rows[0..tokens-1] are all free to stage every token's BF16 output
+      // and flush in a single DMA. For MaxTokens == 1, state DMA reads
+      // raw_rows[1..3], leaving raw_rows[0] free.
+      for (int32_t token = 0; token < tokens; ++token) {
+        __bang_mul(acc, weights, values + token * Channels, Channels);
+        for (int32_t width = 1; width < 4; ++width) {
+          __bang_fusion(FUSION_FMA,
+                        product,
+                        weights + width * Channels,
+                        values + (token + width) * Channels,
+                        acc,
+                        Channels,
+                        Channels);
+          float* swap = acc;
+          acc = product;
+          product = swap;
+        }
+        __bang_mul_scalar(denominator, acc, -1.4426950408889634f, Channels);
+        __bang_pow2(denominator, denominator, Channels);
+        __bang_add_scalar(denominator, denominator, 1.0f, Channels);
+        __bang_recip(denominator, denominator, Channels);
+        __bang_mul(acc, acc, denominator, Channels);
+        __bang_float2bfloat16_rn(raw_output + token * Channels, acc, Channels);
+      }
+      __sync_compute();
+      bfloat16_t* out_base = p.output + input_offset + channel_x_offset;
+      if (p.x_dim_stride == 1) {
+        if (tokens == 1) {
+          __memcpy_async(
+              out_base, raw_output, count * sizeof(bfloat16_t), NRAM2GDRAM);
+        } else if (count == Channels && p.x_tok_stride == Channels) {
+          __memcpy_async(out_base,
+                         raw_output,
+                         tokens * Channels * sizeof(bfloat16_t),
+                         NRAM2GDRAM);
+        } else {
+          __memcpy_async(
+              out_base,
+              raw_output,
+              count * sizeof(bfloat16_t),
+              NRAM2GDRAM,
+              static_cast<int32_t>(p.x_tok_stride * sizeof(bfloat16_t)),
+              static_cast<int32_t>(Channels * sizeof(bfloat16_t)),
+              static_cast<uint32_t>(tokens - 1));
+        }
+      } else {
+        for (int32_t token = 0; token < tokens; ++token) {
+          store_fast_row(
+              out_base + static_cast<int64_t>(token) * p.x_tok_stride,
+              raw_output + token * Channels,
+              count,
+              p.x_dim_stride);
+        }
+      }
+      if constexpr (kPrefetch || (MaxTokens == 1 && Channels == 64)) {
+        __sync_io();
+      } else {
+        __sync();
+      }
+    }
+  }
+}
+
+// ==================== Slimmed Generic Fallback Path ====================
+constexpr int32_t kChannels = 256;
+
+struct RequestOffsets {
+  int64_t source;
+  int64_t target;
+  int64_t begin;
+  int64_t tokens;
+  int64_t prior;
+};
+
+__mlu_func__ void load_metadata(const FullDecodeParams& p,
+                                int64_t request,
+                                int32_t* metadata) {
+  __sync();
+  if (p.query != nullptr) {
+    __memcpy_async(
+        metadata, p.query + request, 2 * sizeof(int32_t), GDRAM2NRAM);
+  }
+  if (p.accepted != nullptr) {
+    if (request < p.accepted_count) {
+      __memcpy_async(
+          metadata + 2, p.accepted + request, sizeof(int32_t), GDRAM2NRAM);
+    } else {
+      metadata[2] = 1;
+    }
+  }
+  if (p.last != nullptr) {
+    __memcpy_async(
+        metadata + 3, p.initial + request, sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(metadata + 4, p.last + request, sizeof(int32_t), GDRAM2NRAM);
+  } else {
+    __memcpy_async(metadata + 5,
+                   p.indices + request * p.indices_stride,
+                   sizeof(int32_t),
+                   GDRAM2NRAM);
+  }
+  __sync_io();
+}
+
+__mlu_func__ RequestOffsets load_request(const FullDecodeParams& p,
+                                         int64_t request,
+                                         int32_t* metadata) {
+  const int64_t initial = p.last != nullptr ? metadata[3] : 0;
+  const int64_t last = p.last != nullptr ? metadata[4] : 0;
+  if (initial < 0 || initial >= p.indices_columns || last < 0 ||
+      last >= p.indices_columns) {
+    return {-1, -1, -1, 0, 0};
+  }
+  const int64_t begin = p.query != nullptr ? metadata[0] : 0;
+  const int64_t tokens = p.query != nullptr
+                             ? static_cast<int64_t>(metadata[1]) - metadata[0]
+                             : p.seqlen;
+  const int64_t prior =
+      p.accepted != nullptr ? static_cast<int64_t>(metadata[2]) - 1 : 0;
+  if (begin < 0 || tokens < 0 || tokens > p.seqlen || begin > p.total_tokens ||
+      tokens > p.total_tokens - begin) {
+    return {-1, -1, begin, 0, prior};
+  }
+  if (p.last != nullptr) {
+    __memcpy_async(metadata + 5,
+                   p.indices + request * p.indices_stride + initial,
+                   sizeof(int32_t),
+                   GDRAM2NRAM);
+    __memcpy_async(metadata + 6,
+                   p.indices + request * p.indices_stride + last,
+                   sizeof(int32_t),
+                   GDRAM2NRAM);
+    __sync_io();
+  } else {
+    metadata[6] = metadata[5];
+  }
+  if (tokens > 0 && !(p.pad_slot >= 0 && metadata[5] == p.pad_slot)) {
+    const int64_t writable =
+        p.query ? p.state_len - p.seqlen + tokens : p.state_len;
+    if (metadata[5] < 0 || metadata[5] >= p.slots || metadata[6] < 0 ||
+        metadata[6] >= p.slots || prior < 0 ||
+        prior > p.state_capacity - (p.width - 1) ||
+        writable > p.state_capacity) {
+      return {metadata[5], metadata[6], begin, 0, prior};
+    }
+  }
+  return {metadata[5], metadata[6], begin, tokens, prior};
+}
+
+template <typename Value>
+__mlu_func__ void load_row(Value* dst,
+                           const Value* src,
+                           int32_t count,
+                           int64_t stride) {
+  if (stride == 0 && count > 1) {
+    __bang_write_value(dst, count, *src);
+    __sync_compute();
+  } else if (stride == 1 || count == 1) {
+    __memcpy_async(dst, src, count * sizeof(Value), GDRAM2NRAM);
+  } else if (stride <= std::numeric_limits<int32_t>::max() / sizeof(Value)) {
+    __memcpy_async(dst,
+                   src,
+                   sizeof(Value),
+                   GDRAM2NRAM,
+                   sizeof(Value),
+                   stride * sizeof(Value),
+                   count - 1);
+  } else {
+    for (int32_t channel = 0; channel < count; ++channel) {
+      __memcpy_async(
+          dst + channel, src + channel * stride, sizeof(Value), GDRAM2NRAM);
+    }
+  }
+}
+
+template <typename Value>
+__mlu_func__ void store_row(Value* dst,
+                            const Value* src,
+                            int32_t count,
+                            int64_t stride) {
+  if (stride == 1) {
+    __memcpy_async(dst, src, count * sizeof(Value), NRAM2GDRAM);
+  } else if (stride <= std::numeric_limits<uint32_t>::max() / sizeof(Value)) {
+    __memcpy_async(dst,
+                   src,
+                   sizeof(Value),
+                   NRAM2GDRAM,
+                   stride * sizeof(Value),
+                   sizeof(Value),
+                   count - 1);
+  } else {
+    for (int32_t channel = 0; channel < count; ++channel) {
+      __memcpy_async(
+          dst + channel * stride, src + channel, sizeof(Value), NRAM2GDRAM);
+    }
+  }
+}
+
+template <int32_t Channels, typename Value>
+__mlu_func__ void to_float(float* dst, const Value* src) {
+  if constexpr (std::is_same_v<Value, half>) {
+    __bang_half2float(dst, src, Channels);
+  } else if constexpr (std::is_same_v<Value, bfloat16_t>) {
+    __bang_bfloat162float(dst, src, Channels);
+  } else {
+    __memcpy(dst, src, Channels * sizeof(float), NRAM2NRAM);
+  }
+}
+
+template <int32_t Channels, typename Value>
+__mlu_func__ void from_float(Value* dst, const float* src) {
+  if constexpr (std::is_same_v<Value, half>) {
+    __bang_float2half_rn(dst, src, Channels);
+  } else if constexpr (std::is_same_v<Value, bfloat16_t>) {
+    __bang_float2bfloat16_rn(dst, src, Channels);
+  } else {
+    __memcpy(dst, src, Channels * sizeof(float), NRAM2NRAM);
+  }
+}
+
+template <typename Value>
+__mlu_func__ const Value* virtual_row(const FullDecodeParams& p,
+                                      const RequestOffsets& r,
+                                      int64_t request,
+                                      int64_t channel,
+                                      int64_t row) {
+  if (row < p.width - 1) {
+    return static_cast<const Value*>(p.state) + r.source * p.state_seq_stride +
+           channel * p.state_dim_stride + (r.prior + row) * p.state_tok_stride;
+  }
+  const int64_t input_base =
+      p.query != nullptr ? r.begin * p.x_tok_stride : request * p.x_seq_stride;
+  return static_cast<const Value*>(p.x) + input_base +
+         channel * p.x_dim_stride + (row - p.width + 1) * p.x_tok_stride;
+}
+
+__mlu_func__ int64_t output_base(const FullDecodeParams& p,
+                                 const RequestOffsets& r,
+                                 int64_t request) {
+  return p.query != nullptr ? r.begin * p.out_tok_stride
+                            : request * p.out_seq_stride;
+}
+
+__mlu_func__ int64_t state_source_row(const FullDecodeParams& p,
+                                      const RequestOffsets& r,
+                                      int64_t cover,
+                                      int64_t row) {
+  // Only the input boundary depends on the maximum packed length. Ordinary
+  // requests advance the history by the number of tokens actually consumed.
+  const int64_t old_start = p.accepted != nullptr ? 1 : r.tokens;
+  return row < cover ? old_start + row : row - cover + p.width - 1;
+}
+
+template <int32_t Channels, typename State>
+__mlu_func__ void update_request(const FullDecodeParams& p,
+                                 const RequestOffsets& r,
+                                 int64_t request,
+                                 int64_t channel,
+                                 int32_t count,
+                                 State* row_values,
+                                 State* staged_rows) {
+  constexpr int32_t kUpdateStagingRows = 4096 / (Channels * sizeof(State));
+  const int64_t end =
+      p.query != nullptr ? p.state_len - p.seqlen + r.tokens : p.state_len;
+  const int64_t cover = end - r.tokens;
+  const bool stage_update = end > 0 && end <= kUpdateStagingRows;
+  for (int64_t target_row = 0; target_row < end; ++target_row) {
+    const int64_t source_row = state_source_row(p, r, cover, target_row);
+    const bool history = source_row < p.width - 1;
+    const bool masked_input = !history && source_row - p.width + 1 >= r.tokens;
+    State* values =
+        stage_update ? staged_rows + target_row * Channels : row_values;
+    if (masked_input) {
+      __bang_write_value(values, Channels, static_cast<State>(0));
+      __sync_compute();
+    } else {
+      load_row(values,
+               virtual_row<State>(p, r, request, channel, source_row),
+               count,
+               history ? p.state_dim_stride : p.x_dim_stride);
+      if (!stage_update) {
+        __sync_io();
+      }
+    }
+    if (!stage_update) {
+      // Forward history sources are never below the destination on this
+      // contract.
+      store_row(static_cast<State*>(p.state) + r.target * p.state_seq_stride +
+                    channel * p.state_dim_stride +
+                    target_row * p.state_tok_stride,
+                values,
+                count,
+                p.state_dim_stride);
+      __sync_io();
+    }
+  }
+  if (stage_update) {
+    __sync_io();
+    for (int64_t target_row = 0; target_row < end; ++target_row) {
+      store_row(static_cast<State*>(p.state) + r.target * p.state_seq_stride +
+                    channel * p.state_dim_stride +
+                    target_row * p.state_tok_stride,
+                staged_rows + target_row * Channels,
+                count,
+                p.state_dim_stride);
+    }
+    __sync_io();
+  }
+}
+
+template <typename State, typename Weight, int32_t Channels = kChannels>
+__mlu_global__ void full_causal_decode_compute(FullDecodeParams p) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ int32_t metadata[7];
+  __nram__ State raw_value[Channels];
+  __nram__ State raw_output[Channels];
+  __nram__ Weight raw_weight[Channels];
+  constexpr int32_t kWeightCacheBytes = 8192;
+  constexpr int32_t kWeightCacheRows =
+      kWeightCacheBytes / (Channels * sizeof(Weight));
+  __nram__ Weight cached_weight[kWeightCacheRows * Channels];
+  __nram__ Weight weight_staging[kWeightCacheRows * Channels];
+  constexpr int32_t kInputCacheBytes = 4096;
+  constexpr int32_t kInputCacheRows =
+      kInputCacheBytes / (Channels * sizeof(State));
+  __nram__ State cached_input[kInputCacheRows * Channels];
+  __nram__ float value[Channels];
+  __nram__ float weight[Channels];
+  __nram__ float product[Channels];
+  __nram__ float acc[Channels];
+  __nram__ float denominator[Channels];
+
+  const int64_t tiles = p.dim / Channels + (p.dim % Channels != 0);
+  int64_t cached_channel = -1;
+  for (int64_t job = taskId; job < p.batch * tiles; job += taskDim) {
+    const int64_t request = job / tiles;
+    const int64_t channel = (job % tiles) * Channels;
+    const int32_t count = static_cast<int32_t>(
+        p.dim - channel < Channels ? p.dim - channel : Channels);
+    load_metadata(p, request, metadata);
+    const RequestOffsets r = load_request(p, request, metadata);
+    if (r.tokens == 0) {
+      continue;
+    }
+    State* output = static_cast<State*>(p.output) + output_base(p, r, request) +
+                    channel * p.out_dim_stride;
+    if (p.pad_slot >= 0 && r.source == p.pad_slot) {
+      if (p.query == nullptr) {
+        __bang_write_value(raw_output, Channels, static_cast<State>(0));
+        __sync_compute();
+        for (int64_t token = 0; token < r.tokens; ++token) {
+          store_row(output + token * p.out_tok_stride,
+                    raw_output,
+                    count,
+                    p.out_dim_stride);
+          __sync_io();
+        }
+      }
+      continue;
+    }
+    const bool contiguous_weight = p.width <= kWeightCacheRows &&
+                                   p.w_width_stride == 1 &&
+                                   p.w_dim_stride == p.width;
+    const bool cache_weight =
+        p.width <= kWeightCacheRows && (r.tokens > 1 || contiguous_weight);
+    if (cache_weight && cached_channel != channel) {
+      if (contiguous_weight) {
+        if (count != Channels) {
+          __bang_write_value(weight_staging,
+                             static_cast<uint32_t>(p.width * Channels),
+                             static_cast<Weight>(0));
+          __sync_compute();
+        }
+        __memcpy_async(
+            weight_staging,
+            static_cast<const Weight*>(p.weight) + channel * p.w_dim_stride,
+            static_cast<uint32_t>(count * p.width * sizeof(Weight)),
+            GDRAM2NRAM);
+        __sync_io();
+        __bang_transpose(cached_weight,
+                         weight_staging,
+                         Channels,
+                         static_cast<uint32_t>(p.width));
+        __sync_compute();
+      } else {
+        if (count != Channels) {
+          __bang_write_value(cached_weight,
+                             static_cast<uint32_t>(p.width * Channels),
+                             static_cast<Weight>(0));
+          __sync_compute();
+        }
+        for (int64_t column = 0; column < p.width; ++column) {
+          load_row(cached_weight + column * Channels,
+                   static_cast<const Weight*>(p.weight) +
+                       channel * p.w_dim_stride + column * p.w_width_stride,
+                   count,
+                   p.w_dim_stride);
+        }
+        __sync_io();
+      }
+      cached_channel = channel;
+    }
+    const bool cache_input = p.width - 1 <= kInputCacheRows - r.tokens;
+    if (cache_input) {
+      const int64_t rows = p.width - 1 + r.tokens;
+      if (count != Channels) {
+        __bang_write_value(cached_input,
+                           static_cast<uint32_t>(rows * Channels),
+                           static_cast<State>(0));
+        __sync_compute();
+      }
+      const bool batch_input_dma =
+          p.state_dim_stride == 1 && p.x_dim_stride == 1 &&
+          p.state_tok_stride <=
+              std::numeric_limits<int32_t>::max() / sizeof(State) &&
+          p.x_tok_stride <= std::numeric_limits<int32_t>::max() / sizeof(State);
+      if (batch_input_dma) {
+        __memcpy_async(cached_input,
+                       virtual_row<State>(p, r, request, channel, 0),
+                       static_cast<uint32_t>(count * sizeof(State)),
+                       GDRAM2NRAM,
+                       static_cast<uint32_t>(Channels * sizeof(State)),
+                       static_cast<int32_t>(p.state_tok_stride * sizeof(State)),
+                       static_cast<uint32_t>(p.width - 2));
+        __memcpy_async(cached_input + (p.width - 1) * Channels,
+                       virtual_row<State>(p, r, request, channel, p.width - 1),
+                       static_cast<uint32_t>(count * sizeof(State)),
+                       GDRAM2NRAM,
+                       static_cast<uint32_t>(Channels * sizeof(State)),
+                       static_cast<int32_t>(p.x_tok_stride * sizeof(State)),
+                       static_cast<uint32_t>(r.tokens - 1));
+      } else {
+        for (int64_t row = 0; row < rows; ++row) {
+          load_row(cached_input + row * Channels,
+                   virtual_row<State>(p, r, request, channel, row),
+                   count,
+                   row < p.width - 1 ? p.state_dim_stride : p.x_dim_stride);
+        }
+      }
+      __sync_io();
+    }
+    constexpr bool kCanStageOutput = Channels == 64;
+    __nram__ State
+        output_rows[kCanStageOutput ? kInputCacheRows * Channels : 1];
+    __nram__ State
+        output_transposed[kCanStageOutput ? kInputCacheRows * Channels : 1];
+    const bool stage_output =
+        kCanStageOutput && p.last == nullptr && p.query == nullptr &&
+        r.tokens > 1 && r.tokens <= kInputCacheRows && p.out_tok_stride == 1 &&
+        p.out_dim_stride == r.tokens;
+    for (int64_t token = 0; token < r.tokens; ++token) {
+      __bang_write_value(acc, Channels, 0.0f);
+      __sync_compute();
+      if (p.bias != nullptr) {
+        load_row(acc, p.bias + channel, count, /*stride=*/1);
+        __sync_io();
+      }
+      for (int64_t column = 0; column < p.width; ++column) {
+        if (!cache_input) {
+          __bang_write_value(raw_value, Channels, static_cast<State>(0));
+        }
+        if (!cache_weight) {
+          __bang_write_value(raw_weight, Channels, static_cast<Weight>(0));
+        }
+        if (!cache_input || !cache_weight) {
+          __sync_compute();
+        }
+        const int64_t row = token + column;
+        const int64_t stride =
+            row < p.width - 1 ? p.state_dim_stride : p.x_dim_stride;
+        if (!cache_input) {
+          load_row(raw_value,
+                   virtual_row<State>(p, r, request, channel, row),
+                   count,
+                   stride);
+        }
+        if (!cache_weight) {
+          load_row(raw_weight,
+                   static_cast<const Weight*>(p.weight) +
+                       channel * p.w_dim_stride + column * p.w_width_stride,
+                   count,
+                   p.w_dim_stride);
+        }
+        __sync_io();
+        to_float<Channels>(
+            value, cache_input ? cached_input + row * Channels : raw_value);
+        to_float<Channels>(
+            weight,
+            cache_weight ? cached_weight + column * Channels : raw_weight);
+        __bang_mul(product, value, weight, Channels);
+        __bang_add(acc, acc, product, Channels);
+        __sync_compute();
+      }
+      if (p.activation) {
+        __bang_mul_scalar(denominator, acc, -1.4426950408889634f, Channels);
+        __bang_pow2(denominator, denominator, Channels);
+        __bang_add_scalar(denominator, denominator, 1.0f, Channels);
+        __bang_div(acc, acc, denominator, Channels);
+      }
+      if (stage_output) {
+        from_float<Channels>(output_rows + token * Channels, acc);
+        continue;
+      }
+      from_float<Channels>(raw_output, acc);
+      __sync_compute();
+      store_row(output + token * p.out_tok_stride,
+                raw_output,
+                count,
+                p.out_dim_stride);
+      if (p.last != nullptr || p.dim > kChannels || !cache_input ||
+          token != r.tokens - 1) {
+        __sync_io();
+      }
+    }
+    if (stage_output) {
+      __bang_transpose(output_transposed,
+                       output_rows,
+                       static_cast<uint32_t>(r.tokens),
+                       Channels);
+      __sync_compute();
+      __memcpy_async(output,
+                     output_transposed,
+                     static_cast<uint32_t>(count * r.tokens * sizeof(State)),
+                     NRAM2GDRAM);
+      __sync_io();
+    }
+    if (p.last == nullptr && p.dim <= kChannels) {
+      // The tile owns its target channels. Valid requests cannot alias
+      // another request's live state region.
+      if (cache_input) {
+        const int64_t end = p.query != nullptr
+                                ? p.state_len - (p.seqlen - r.tokens)
+                                : p.state_len;
+        const int64_t cover = end - r.tokens;
+        for (int64_t target_row = 0; target_row < end; ++target_row) {
+          const int64_t source_row = state_source_row(p, r, cover, target_row);
+          store_row(static_cast<State*>(p.state) +
+                        r.target * p.state_seq_stride +
+                        channel * p.state_dim_stride +
+                        target_row * p.state_tok_stride,
+                    cached_input + source_row * Channels,
+                    count,
+                    p.state_dim_stride);
+        }
+        __sync_io();
+      } else {
+        update_request<Channels>(
+            p, r, request, channel, count, raw_value, cached_input);
+      }
+    }
+  }
+}
+
+template <typename State>
+__mlu_global__ void full_causal_decode_update(FullDecodeParams p) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ int32_t metadata[7];
+  __nram__ State row_values[kChannels];
+  constexpr int32_t kUpdateStagingBytes = 4096;
+  constexpr int32_t kUpdateStagingRows =
+      kUpdateStagingBytes / (kChannels * sizeof(State));
+  __nram__ State staged_rows[kUpdateStagingRows * kChannels];
+  const int64_t tiles = p.dim / kChannels + (p.dim % kChannels != 0);
+  for (int64_t job = taskId; job < p.batch * tiles; job += taskDim) {
+    const int64_t request = job / tiles;
+    const int64_t channel = (job % tiles) * kChannels;
+    const int32_t count = static_cast<int32_t>(
+        p.dim - channel < kChannels ? p.dim - channel : kChannels);
+    load_metadata(p, request, metadata);
+    const RequestOffsets r = load_request(p, request, metadata);
+    if (r.tokens == 0 || (p.pad_slot >= 0 && r.source == p.pad_slot)) {
+      continue;
+    }
+    update_request<kChannels>(
+        p, r, request, channel, count, row_values, staged_rows);
+  }
+}
+
+using NumericDtype = causal_conv_numeric::Dtype;
+
+// Keep convolution reads and cache writes ordered across channel tiles.
+enum class NumericPhase { compute, writeback, fused };
+
+template <NumericPhase phase>
+__mlu_global__ void decode_numeric_kernel(FullDecodeParams p,
+                                          NumericDtype state_type,
+                                          NumericDtype weight_type) {
+  namespace numeric = causal_conv_numeric;
+  constexpr int32_t channels_per_tile = 64;
+  const int32_t width = p.width;
+  __nram__ int32_t metadata[7];
+  constexpr int32_t rows_per_group = 4;
+  __nram__ float acc[channels_per_tile * rows_per_group];
+  __nram__ float scratch[channels_per_tile * rows_per_group];
+  if (__is_mpu()) {
+    return;
+  }
+  const int64_t tiles = (p.dim + channels_per_tile - 1) / channels_per_tile;
+  const int64_t history = width - 1;
+  for (int64_t tile = taskId; tile < p.batch * tiles; tile += taskDim) {
+    const int64_t req = tile / tiles;
+    load_metadata(p, req, metadata);
+    const RequestOffsets r = load_request(p, req, metadata);
+    if (r.tokens == 0 || (p.pad_slot >= 0 && r.source == p.pad_slot)) {
+      continue;
+    }
+    const int64_t channel = (tile % tiles) * channels_per_tile;
+    const int32_t count = p.dim - channel < channels_per_tile
+                              ? p.dim - channel
+                              : channels_per_tile;
+    const int64_t x_base =
+        p.query ? r.begin * p.x_tok_stride : req * p.x_seq_stride;
+    if constexpr (phase != NumericPhase::writeback) {
+      const int64_t out_base = output_base(p, r, req);
+      for (int64_t first = 0; first < r.tokens; first += rows_per_group) {
+        const int32_t rows = r.tokens - first < rows_per_group
+                                 ? r.tokens - first
+                                 : rows_per_group;
+        const int32_t elements = rows * count;
+        const int32_t rounded = (elements + 63) / 64 * 64;
+        for (int32_t i = elements; i < rounded; ++i) {
+          acc[i] = 0.0f;
+        }
+        for (int32_t row = 0; row < rows; ++row) {
+          const int64_t token = first + row;
+          for (int32_t lane = 0; lane < count; ++lane) {
+            float value = 0.0f;
+            const int64_t c = channel + lane;
+            if (p.bias) {
+              value = p.bias[c];
+            }
+            for (int64_t j = 0; j < width; ++j) {
+              const int64_t window = token + j;
+              const int64_t wi = c * p.w_dim_stride + j * p.w_width_stride;
+              if (window < history) {
+                value += numeric::product(
+                    p.weight,
+                    weight_type,
+                    wi,
+                    p.state,
+                    state_type,
+                    r.source * p.state_seq_stride + c * p.state_dim_stride +
+                        (r.prior + window) * p.state_tok_stride);
+              } else {
+                value +=
+                    numeric::product(p.weight,
+                                     weight_type,
+                                     wi,
+                                     p.x,
+                                     state_type,
+                                     x_base + c * p.x_dim_stride +
+                                         (window - history) * p.x_tok_stride);
+              }
+            }
+            acc[row * count + lane] = value;
+          }
+        }
+        if (p.activation) {
+          __sync_compute();
+          numeric::silu(acc, scratch, rounded);
+        }
+        for (int32_t row = 0; row < rows; ++row) {
+          for (int32_t lane = 0; lane < count; ++lane) {
+            numeric::write_float(p.output,
+                                 state_type,
+                                 out_base +
+                                     (channel + lane) * p.out_dim_stride +
+                                     (first + row) * p.out_tok_stride,
+                                 acc[row * count + lane]);
+          }
+        }
+      }
+    }
+    if constexpr (phase != NumericPhase::compute) {
+      const int64_t end =
+          p.query ? p.state_len - p.seqlen + r.tokens : p.state_len;
+      const int64_t cover = end - r.tokens;
+      for (int64_t row = 0; row < end; ++row) {
+        const int64_t selected = state_source_row(p, r, cover, row);
+        for (int32_t lane = 0; lane < count; ++lane) {
+          const int64_t c = channel + lane;
+          const int64_t dst = r.target * p.state_seq_stride +
+                              c * p.state_dim_stride + row * p.state_tok_stride;
+          if (selected < history) {
+            numeric::copy_value(p.state,
+                                state_type,
+                                dst,
+                                p.state,
+                                state_type,
+                                r.source * p.state_seq_stride +
+                                    c * p.state_dim_stride +
+                                    (r.prior + selected) * p.state_tok_stride);
+          } else if (selected - history < r.tokens) {
+            numeric::copy_value(p.state,
+                                state_type,
+                                dst,
+                                p.x,
+                                state_type,
+                                x_base + c * p.x_dim_stride +
+                                    (selected - history) * p.x_tok_stride);
+          } else {
+            numeric::write_float(p.state, state_type, dst, 0.0f);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename State, typename Weight>
+cnrtRet_t launch_typed(cnrtQueue_t queue, const FullDecodeParams& p) {
+  const cnrtDim3_t grid{32, 1, 1};
+  full_causal_decode_compute<State, Weight>
+      <<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  const cnrtRet_t status = cnrtGetLastError();
+  if (status != cnrtSuccess || (p.last == nullptr && p.dim <= kChannels)) {
+    return status;
+  }
+  full_causal_decode_update<State><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  return cnrtGetLastError();
+}
+
+template <typename State>
+cnrtRet_t launch_weight(cnrtQueue_t queue,
+                        const FullDecodeParams& p,
+                        DecodeDtype dtype) {
+  switch (dtype) {
+    case DecodeDtype::FP16:
+      return launch_typed<State, half>(queue, p);
+    case DecodeDtype::BF16:
+      return launch_typed<State, bfloat16_t>(queue, p);
+    case DecodeDtype::FP32:
+      return launch_typed<State, float>(queue, p);
+    default:
+      break;
+  }
+  return cnrtErrorArgsInvalid;
+}
+
+}  // namespace
+
+cnrtRet_t launch_causal_conv1d_update_decode(cnrtQueue_t queue,
+                                             const void* x,
+                                             const void* weight,
+                                             void* state,
+                                             void* output,
+                                             const int32_t* indices,
+                                             const int32_t* query,
+                                             const int32_t* accepted,
+                                             int32_t batch,
+                                             int32_t dim,
+                                             int32_t seqlen,
+                                             DecodeStateLayout layout,
+                                             int32_t total_tokens,
+                                             int32_t pad_slot,
+                                             int32_t x_seq_stride,
+                                             int32_t x_dim_stride,
+                                             int32_t x_tok_stride) {
+  DecodeParams p{static_cast<const bfloat16_t*>(x),
+                 static_cast<const bfloat16_t*>(weight),
+                 static_cast<bfloat16_t*>(state),
+                 static_cast<bfloat16_t*>(output),
+                 indices,
+                 query,
+                 accepted,
+                 batch,
+                 dim,
+                 seqlen,
+                 layout,
+                 total_tokens,
+                 pad_slot,
+                 x_seq_stride,
+                 x_dim_stride,
+                 x_tok_stride};
+  cnrtDim3_t grid{32, 1, 1};
+  if (indices == nullptr && !query && seqlen == 1 && batch <= 4 && dim >= 64 &&
+      dim <= 512) {
+    causal_decode_kernel<64, 1><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (!query && seqlen == 1 && batch == 1) {
+    causal_decode_kernel<256, 1><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (!query && seqlen == 1 && batch >= 24 && dim == 6144) {
+    causal_decode_kernel<6144, 1, true><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (!query && seqlen == 1 && batch >= 24 && dim == 3072) {
+    causal_decode_kernel<3072, 1, true><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (!query && seqlen == 1 && batch >= 16 &&
+             (dim == 12288 || dim == 24576)) {
+    causal_decode_kernel<6144, 1, true><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (!query && seqlen == 1) {
+    causal_decode_kernel<2048, 1><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (batch == 1) {
+    causal_decode_kernel<256><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (batch >= 24 && dim == 6144) {
+    causal_decode_kernel<6144><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (batch >= 24 && dim == 3072) {
+    causal_decode_kernel<3072, kMaxTokens, true>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else if (batch >= 16 && (dim == 12288 || dim == 24576)) {
+    causal_decode_kernel<6144, kMaxTokens, true>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  } else {
+    causal_decode_kernel<2048><<<grid, cnrtFuncTypeBlock, queue>>>(p);
+  }
+  return cnrtGetLastError();
+}
+
+cnrtRet_t launch_full_causal_conv1d_update_decode(cnrtQueue_t queue,
+                                                  const FullDecodeParams& p,
+                                                  DecodeDtype state_dtype,
+                                                  DecodeDtype weight_dtype) {
+  if (state_dtype >= DecodeDtype::I8 || weight_dtype >= DecodeDtype::I8) {
+    const cnrtDim3_t grid{32, 1, 1};
+    const auto state_type = static_cast<NumericDtype>(state_dtype);
+    const auto weight_type = static_cast<NumericDtype>(weight_dtype);
+    if (p.last == nullptr || p.batch == 1) {
+      decode_numeric_kernel<NumericPhase::fused>
+          <<<grid, cnrtFuncTypeBlock, queue>>>(p, state_type, weight_type);
+      return cnrtGetLastError();
+    }
+    decode_numeric_kernel<NumericPhase::compute>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(p, state_type, weight_type);
+    const auto status = cnrtGetLastError();
+    if (status != cnrtSuccess) {
+      return status;
+    }
+    decode_numeric_kernel<NumericPhase::writeback>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(p, state_type, weight_type);
+    return cnrtGetLastError();
+  }
+  switch (state_dtype) {
+    case DecodeDtype::FP16:
+      return launch_weight<half>(queue, p, weight_dtype);
+    case DecodeDtype::BF16:
+      return launch_weight<bfloat16_t>(queue, p, weight_dtype);
+    case DecodeDtype::FP32:
+      return launch_weight<float>(queue, p, weight_dtype);
+    default:
+      break;
+  }
+  return cnrtErrorArgsInvalid;
+}
+
+}  // namespace xllm::kernel::mlu::bangc

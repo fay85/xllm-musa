@@ -64,7 +64,8 @@ void active(const torch::Tensor& input,
             const std::string& act_mode,
             bool is_gated,
             int64_t start_expert_id,
-            int64_t expert_size);
+            int64_t expert_size,
+            double swiglu_limit = 0.0);
 
 void reshape_paged_cache(torch::Tensor& key,
                          const std::optional<torch::Tensor>& value,
