@@ -3152,3 +3152,101 @@ class TestExecuteRouting:
             )
         from_runtime.assert_not_called()
         torch.testing.assert_close(result, torch.full((1,), 3, dtype=torch.int32))
+
+
+class TestPrefillLayerwiseRebind:
+    """In-place dynamic layer_slots rebinding across ModelExecutor consumers."""
+
+    @staticmethod
+    def _make_executor(num_layers: int = 4) -> ModelExecutor:
+        with patch(
+            "xllm.python.model_executor.executor._create_attention_backend",
+            return_value=StubAttentionBackend(),
+        ):
+            return ModelExecutor(_FakeModel(num_layers=num_layers), {}, max_seqs_per_batch=4)
+
+    @staticmethod
+    def _make_physical_slots(num_slots: int) -> list[LayerCache]:
+        return [
+            LayerCache(
+                key=torch.full((4, 2, 2, 8), float(slot_id * 10 + 1)),
+                value=torch.full((4, 2, 2, 8), float(slot_id * 10 + 2)),
+                index=torch.full((4, 2, 1, 4), float(slot_id * 10 + 3)),
+                indexer_scale=torch.full((4, 2, 1, 1), float(slot_id * 10 + 4)),
+            )
+            for slot_id in range(num_slots)
+        ]
+
+    def test_rebind_layer_kv_caches_updates_all_consumers_in_place(self) -> None:
+        executor = self._make_executor(num_layers=4)
+        slots = self._make_physical_slots(3)
+        static_slots = [0, 1, 2, 1]
+        executor.bind_kv_caches([slots[s] for s in static_slots])
+
+        assert executor._layer_caches is not None
+        list_id = id(executor._layer_caches)
+        assert executor.eager_runner.layer_caches is executor._layer_caches
+        assert executor.attention_backend._kv_caches is executor._layer_caches
+
+        rotated_slots = [0, 2, 1, 2]
+        executor.rebind_layer_kv_caches(rotated_slots)
+        assert id(executor._layer_caches) == list_id
+        assert executor.eager_runner.layer_caches is executor._layer_caches
+        assert executor.attention_backend._kv_caches is executor._layer_caches
+
+        for layer_id, slot_id in enumerate(rotated_slots):
+            expected = slots[slot_id]
+            for consumer_caches in (
+                executor._layer_caches,
+                executor.eager_runner.layer_caches,
+                executor.attention_backend._kv_caches,
+            ):
+                bound = consumer_caches[layer_id]
+                assert bound.key is not None and bound.key.data_ptr() == expected.key.data_ptr()
+                assert bound.value is not None and bound.value.data_ptr() == expected.value.data_ptr()
+                assert bound.index is not None and bound.index.data_ptr() == expected.index.data_ptr()
+                assert (
+                    bound.indexer_scale is not None
+                    and bound.indexer_scale.data_ptr() == expected.indexer_scale.data_ptr()
+                )
+
+        executor.rebind_layer_kv_caches(static_slots)
+        assert id(executor._layer_caches) == list_id
+        for layer_id, slot_id in enumerate(static_slots):
+            assert executor.attention_backend._kv_caches[layer_id].key.data_ptr() == slots[slot_id].key.data_ptr()
+
+    def test_rebind_layer_kv_caches_preserves_fsfs_index_mask_across_rotation(self) -> None:
+        executor = self._make_executor(num_layers=4)
+        slots = self._make_physical_slots(3)
+        executor.bind_kv_caches(
+            [
+                slots[0],
+                LayerCache(key=slots[1].key, value=slots[1].value),
+                slots[2],
+                LayerCache(key=slots[1].key, value=slots[1].value),
+            ]
+        )
+        executor.bind_physical_kv_slots(slots)
+
+        executor.rebind_layer_kv_caches([0, 2, 1, 2])
+        assert executor._layer_caches[0].index.data_ptr() == slots[0].index.data_ptr()
+        assert executor._layer_caches[0].indexer_scale.data_ptr() == slots[0].indexer_scale.data_ptr()
+        assert executor._layer_caches[1].key.data_ptr() == slots[2].key.data_ptr()
+        assert executor._layer_caches[1].index is None and executor._layer_caches[1].indexer_scale is None
+        assert executor._layer_caches[2].key.data_ptr() == slots[1].key.data_ptr()
+        assert executor._layer_caches[2].index.data_ptr() == slots[1].index.data_ptr()
+        assert executor._layer_caches[2].indexer_scale.data_ptr() == slots[1].indexer_scale.data_ptr()
+        assert executor._layer_caches[3].key.data_ptr() == slots[2].key.data_ptr()
+        assert executor._layer_caches[3].index is None and executor._layer_caches[3].indexer_scale is None
+
+    def test_rebind_layer_kv_caches_validates_inputs(self) -> None:
+        executor = self._make_executor(num_layers=4)
+        with pytest.raises(RuntimeError, match="bound before rebinding"):
+            executor.rebind_layer_kv_caches([0, 1, 2, 1])
+
+        slots = self._make_physical_slots(3)
+        executor.bind_kv_caches([slots[0], slots[1], slots[2], slots[1]])
+        with pytest.raises(ValueError, match="does not match bound layers"):
+            executor.rebind_layer_kv_caches([0, 1])
+        with pytest.raises(IndexError, match="out of range"):
+            executor.rebind_layer_kv_caches([0, 1, 3, 1])

@@ -1095,7 +1095,8 @@ TEST_P(PrefillHostRestoreTest,
     if (!owner.synchronize_layer(layer)) {
       return false;
     }
-    for (const KVCacheTensor& plane : caches[layer].get_cache_tensors()) {
+    for (const KVCacheTensor& plane :
+         owner.active_layer_cache(layer).get_cache_tensors()) {
       EXPECT_TRUE(plane.tensor[0][0].eq(7 + layer).all().item<bool>());
       EXPECT_TRUE(plane.tensor[0][1].eq(17 + layer).all().item<bool>());
       EXPECT_TRUE(plane.tensor[1].equal(plane.tensor[0]));
@@ -1655,5 +1656,1120 @@ TEST(CacheLayoutBuilderTest, PreservesMlaPhysicalLayout) {
 }
 
 }  // namespace
+
+TEST(CacheLayoutBuilderTest,
+     PrefillLayerwiseForwardContextRotatesLayerSlotsAndRoundTrips) {
+  // L=4, B=2 has (L - 1) % B = 1 != 0, so consecutive batches rotate slots.
+  // Use an FSFS index mask to verify non-uniform index layers rotate safely
+  // onto every streaming slot.
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  for (int64_t dim : {4, 4, 1, 8}) {
+    dimensions.key_cache_shape.emplace_back(dim);
+    dimensions.value_cache_shape.emplace_back(dim);
+  }
+  for (int64_t dim : {4, 4, 1, 4}) {
+    dimensions.index_cache_shape.emplace_back(dim);
+  }
+  for (int64_t dim : {4, 4, 1, 1}) {
+    dimensions.index_cache_scale_shape.emplace_back(dim);
+  }
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers)
+      .enable_lighting_indexer(true)
+      .enable_indexer_cache_quant(true)
+      .indexer_cache_enabled_layers({true, false, true, false});
+
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache offload(shape,
+                                  options,
+                                  kBuffers,
+                                  /*host_memory_bytes=*/0,
+                                  caches);
+  ASSERT_EQ(offload.slot_caches().size(), 3U);
+  // Every streaming slot allocates index+scale because layer 2 can rotate onto
+  // both slot 1 and slot 2.
+  for (size_t slot = 0; slot < offload.slot_caches().size(); ++slot) {
+    EXPECT_TRUE(offload.slot_caches()[slot].get_index_cache().defined());
+    EXPECT_TRUE(
+        offload.slot_caches()[slot].get_indexer_cache_scale().has_value());
+  }
+
+  // Round 1 (cursor = 0): layer_slots = {0, 1, 2, 1}. Write blocks {1, 2}.
+  auto ctx1 = offload.submit(
+      /*read_blocks=*/{}, /*write_blocks=*/{1, 2}, /*compute_stream=*/nullptr);
+  ASSERT_NE(ctx1, nullptr);
+  EXPECT_EQ(ctx1->layer_slots(), (std::vector<int32_t>{0, 1, 2, 1}));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx1->synchronize_layer(layer));
+    KVCache lc = offload.layer_cache(*ctx1, layer);
+    EXPECT_EQ(lc.get_index_cache().defined(), layer % 2 == 0);
+    EXPECT_EQ(lc.get_k_cache().data_ptr(),
+              offload.slot_caches()[ctx1->layer_slots()[layer]]
+                  .get_k_cache()
+                  .data_ptr());
+    for (const KVCacheTensor& tensor : lc.get_cache_tensors()) {
+      tensor.tensor[1].fill_(static_cast<float>(layer + 10));
+      tensor.tensor[2].fill_(static_cast<float>(layer + 20));
+    }
+  }
+  ASSERT_TRUE(ctx1->finish());
+
+  // Rejected preparation must NOT advance the slot cursor.
+  EXPECT_EQ(offload.submit({99}, {}, /*compute_stream=*/nullptr), nullptr);
+  {
+    ModelInputParams params;
+    params.meta.batch_forward_type = BatchForwardType::PREFILL;
+    params.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
+    params.attention.host.kv_seq_lens = {4};
+    params.attention.host.q_seq_lens = {2};
+    PreparationProcessGroup reject_group(/*rank=*/1,
+                                         /*world_size=*/2,
+                                         /*peer_prepared=*/false);
+    EXPECT_FALSE(offload
+                     .submit(params,
+                             /*block_size=*/4,
+                             /*compute_stream=*/nullptr,
+                             /*expect_push=*/false,
+                             &reject_group)
+                     .has_value());
+  }
+
+  // Round 2 (cursor = 1): layer_slots = {0, 2, 1, 2}. Read {1, 2}, write {2}.
+  auto ctx2 = offload.submit(
+      /*read_blocks=*/{1, 2}, /*write_blocks=*/{2}, /*compute_stream=*/nullptr);
+  ASSERT_NE(ctx2, nullptr);
+  EXPECT_EQ(ctx2->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx2->synchronize_layer(layer));
+    KVCache lc = offload.layer_cache(*ctx2, layer);
+    EXPECT_EQ(lc.get_index_cache().defined(), layer % 2 == 0);
+    EXPECT_EQ(lc.get_k_cache().data_ptr(),
+              offload.slot_caches()[ctx2->layer_slots()[layer]]
+                  .get_k_cache()
+                  .data_ptr());
+    for (const KVCacheTensor& tensor : lc.get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[1].eq(layer + 10).all().item<bool>());
+      EXPECT_TRUE(tensor.tensor[2].eq(layer + 20).all().item<bool>());
+      tensor.tensor[2].slice(0, 2).fill_(static_cast<float>(layer + 30));
+    }
+  }
+  ASSERT_TRUE(ctx2->finish());
+
+  // Round 3 (cursor wraps to 0): layer_slots = {0, 1, 2, 1}. Verify roundtrip.
+  auto ctx3 = offload.submit(
+      /*read_blocks=*/{1, 2}, /*write_blocks=*/{}, /*compute_stream=*/nullptr);
+  ASSERT_NE(ctx3, nullptr);
+  EXPECT_EQ(ctx3->layer_slots(), (std::vector<int32_t>{0, 1, 2, 1}));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx3->synchronize_layer(layer));
+    KVCache lc = offload.layer_cache(*ctx3, layer);
+    for (const KVCacheTensor& tensor : lc.get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[1].eq(layer + 10).all().item<bool>());
+      EXPECT_TRUE(
+          tensor.tensor[2].slice(0, 0, 2).eq(layer + 20).all().item<bool>());
+      EXPECT_TRUE(
+          tensor.tensor[2].slice(0, 2).eq(layer + 30).all().item<bool>());
+    }
+  }
+  ASSERT_TRUE(ctx3->finish());
+}
+
+TEST(CacheLayoutBuilderTest,
+     PrefillLayerwiseForwardContextIsolatesPushCompletion) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {2, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers);
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache offload(shape,
+                                  options,
+                                  kBuffers,
+                                  /*host_memory_bytes=*/0,
+                                  caches);
+
+  // Batch 1 finishes cleanly with its own PUSH completion notifications.
+  const std::vector<int64_t> read_blocks{0};
+  const std::vector<int64_t> no_writes{};
+  auto ctx1 = offload.submit(read_blocks,
+                             no_writes,
+                             /*compute_stream=*/nullptr,
+                             /*expect_push=*/true);
+  ASSERT_NE(ctx1, nullptr);
+  for (int64_t layer = 0; layer <= kBuffers; ++layer) {
+    ASSERT_TRUE(ctx1->synchronize_layer(layer));
+  }
+  ctx1->notify_push_completion(1, true);
+  ASSERT_TRUE(ctx1->synchronize_layer(3));
+  ctx1->notify_push_completion(std::nullopt, true);
+  ASSERT_TRUE(ctx1->finish());
+
+  // Batch 2 awaits its own PUSH completion; stale notifications sent to ctx1
+  // must NOT unblock ctx2.
+  auto ctx2 = offload.submit(read_blocks,
+                             no_writes,
+                             /*compute_stream=*/nullptr,
+                             /*expect_push=*/true);
+  ASSERT_NE(ctx2, nullptr);
+  EXPECT_EQ(ctx2->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+  for (int64_t layer = 0; layer <= kBuffers; ++layer) {
+    ASSERT_TRUE(ctx2->synchronize_layer(layer));
+  }
+  auto wait_layer3 = std::async(std::launch::async,
+                                [&] { return ctx2->synchronize_layer(3); });
+  EXPECT_EQ(wait_layer3.wait_for(std::chrono::milliseconds(80)),
+            std::future_status::timeout);
+  // Stale notifications targeting ctx1 must not release ctx2.
+  ctx1->notify_push_completion(1, true);
+  ctx1->notify_push_completion(std::nullopt, true);
+  EXPECT_EQ(wait_layer3.wait_for(std::chrono::milliseconds(80)),
+            std::future_status::timeout);
+  // Notifying ctx2 releases layer 3 and then finish().
+  ctx2->notify_push_completion(1, true);
+  ASSERT_TRUE(wait_layer3.get());
+  auto wait_finish =
+      std::async(std::launch::async, [&] { return ctx2->finish(); });
+  EXPECT_EQ(wait_finish.wait_for(std::chrono::milliseconds(80)),
+            std::future_status::timeout);
+  ctx2->notify_push_completion(std::nullopt, true);
+  ASSERT_TRUE(wait_finish.get());
+}
+
+namespace {
+
+class InstrumentedCpuBatchMemcpy final : public BatchMemcpy {
+ public:
+  using Hook = std::function<void(int32_t call_index,
+                                  const std::vector<torch::Tensor>& src,
+                                  const std::vector<torch::Tensor>& dst)>;
+
+  struct State {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int32_t h2d_calls = 0;
+    int32_t d2h_calls = 0;
+    Hook on_h2d_before;
+    Hook on_d2h_before;
+
+    bool wait_h2d_count(int32_t target, int32_t timeout_ms = 5000) {
+      std::unique_lock<std::mutex> lock(mutex);
+      return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+        return h2d_calls >= target;
+      });
+    }
+
+    bool wait_d2h_count(int32_t target, int32_t timeout_ms = 5000) {
+      std::unique_lock<std::mutex> lock(mutex);
+      return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+        return d2h_calls >= target;
+      });
+    }
+
+    int32_t current_h2d() {
+      std::lock_guard<std::mutex> lock(mutex);
+      return h2d_calls;
+    }
+
+    int32_t current_d2h() {
+      std::lock_guard<std::mutex> lock(mutex);
+      return d2h_calls;
+    }
+  };
+
+  explicit InstrumentedCpuBatchMemcpy(std::shared_ptr<State> state)
+      : state_(std::move(state)) {}
+
+  void init(int32_t /*device_id*/) override {}
+
+  bool submit_h2d(const std::vector<torch::Tensor>& src_tensors,
+                  const std::vector<torch::Tensor>& dst_tensors,
+                  Stream* /*stream*/) override {
+    int32_t call_index = 0;
+    Hook before;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      call_index = state_->h2d_calls;
+      before = state_->on_h2d_before;
+    }
+    if (before) {
+      before(call_index, src_tensors, dst_tensors);
+    }
+    for (size_t i = 0; i < src_tensors.size(); ++i) {
+      dst_tensors[i].copy_(src_tensors[i]);
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      ++state_->h2d_calls;
+    }
+    state_->cv.notify_all();
+    return true;
+  }
+
+  bool copy_d2h(const std::vector<torch::Tensor>& src_tensors,
+                const std::vector<torch::Tensor>& dst_tensors,
+                Stream* /*stream*/) override {
+    int32_t call_index = 0;
+    Hook before;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      call_index = state_->d2h_calls;
+      before = state_->on_d2h_before;
+    }
+    if (before) {
+      before(call_index, src_tensors, dst_tensors);
+    }
+    for (size_t i = 0; i < src_tensors.size(); ++i) {
+      dst_tensors[i].copy_(src_tensors[i]);
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      ++state_->d2h_calls;
+    }
+    state_->cv.notify_all();
+    return true;
+  }
+
+ private:
+  std::shared_ptr<State> state_;
+};
+
+void run_cross_batch_early_h2d_overlap_case(int64_t layers, int32_t buffers) {
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {4, 2, 1, 4};
+  dimensions.value_cache_shape = {4, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(layers);
+  auto memcpy_state = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache offload(
+      shape,
+      options,
+      buffers,
+      /*host_memory_bytes=*/0,
+      caches,
+      /*host_group=*/nullptr,
+      /*kv_split_size=*/1,
+      /*kv_split_rank=*/0,
+      /*enable_host_restore=*/false,
+      std::make_unique<InstrumentedCpuBatchMemcpy>(memcpy_state));
+
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    for (const KVCacheTensor& tensor :
+         offload.host_caches()[layer].get_cache_tensors()) {
+      tensor.tensor[0].fill_(static_cast<float>(layer * 100 + 1));
+      tensor.tensor[1].fill_(static_cast<float>(layer * 100 + 2));
+    }
+  }
+  for (const KVCacheTensor& tensor :
+       offload.slot_caches()[0].get_cache_tensors()) {
+    tensor.tensor[0].fill_(1.0f);
+    tensor.tensor[1].fill_(2.0f);
+  }
+
+  // Batch N-1 reads block 0, writes block 2, with PUSH enabled.
+  auto ctx1 = offload.submit(/*read_blocks=*/std::vector<int64_t>{0},
+                             /*write_blocks=*/{2},
+                             /*compute_stream=*/nullptr,
+                             /*expect_push=*/true);
+  ASSERT_NE(ctx1, nullptr);
+
+  // Advance N-1 through layers 0, 1, 2.
+  ASSERT_TRUE(ctx1->synchronize_layer(0));
+  for (const KVCacheTensor& tensor :
+       offload.layer_cache(*ctx1, 0).get_cache_tensors()) {
+    EXPECT_TRUE(tensor.tensor[0].eq(1.0f).all().item<bool>());
+    tensor.tensor[2].fill_(500.0f);
+  }
+  ASSERT_TRUE(ctx1->synchronize_layer(1));
+  ctx1->notify_push_completion(0, true);
+  for (const KVCacheTensor& tensor :
+       offload.layer_cache(*ctx1, 1).get_cache_tensors()) {
+    EXPECT_TRUE(tensor.tensor[0].eq(101.0f).all().item<bool>());
+    tensor.tensor[2].fill_(501.0f);
+  }
+  ASSERT_TRUE(ctx1->synchronize_layer(2));
+  ctx1->notify_push_completion(1, true);
+  for (const KVCacheTensor& tensor :
+       offload.layer_cache(*ctx1, 2).get_cache_tensors()) {
+    EXPECT_TRUE(tensor.tensor[0].eq(201.0f).all().item<bool>());
+    tensor.tensor[2].fill_(502.0f);
+  }
+
+  // Submit batch N asynchronously WHILE N-1 is still in-flight!
+  auto ctx2 = offload.submit_async(/*read_blocks=*/std::vector<int64_t>{1},
+                                   /*write_blocks=*/{3},
+                                   /*expect_push=*/false,
+                                   /*batch_id=*/2);
+  ASSERT_NE(ctx2, nullptr);
+  if (layers == 4) {
+    EXPECT_EQ(ctx1->layer_slots(), (std::vector<int32_t>{0, 1, 2, 1}));
+    EXPECT_EQ(ctx2->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+  } else {
+    EXPECT_EQ(ctx1->layer_slots(), (std::vector<int32_t>{0, 1, 2, 1, 2}));
+    EXPECT_EQ(ctx2->layer_slots(), (std::vector<int32_t>{0, 1, 2, 1, 2}));
+  }
+
+  // Advance N-1 to layer 3 (triggers D2H of layer 2). N-1's layer 3 H2D must
+  // complete with zero head-of-line deadlock from queued N.
+  ASSERT_TRUE(ctx1->synchronize_layer(3));
+  for (const KVCacheTensor& tensor :
+       offload.layer_cache(*ctx1, 3).get_cache_tensors()) {
+    EXPECT_TRUE(tensor.tensor[0].eq(301.0f).all().item<bool>());
+    tensor.tensor[2].fill_(503.0f);
+  }
+
+  // Expected total H2D calls for N-1 alone: layers - 1 (layers 1..L-1).
+  const int32_t ctx1_total_h2d = static_cast<int32_t>(layers - 1);
+  if (layers == 4) {
+    // For L=4, B=2: ctx2 layer 1 uses slot 2, whose predecessor is (ctx1, 2).
+    // Layer 2 D2H is done, but layer 2 PUSH has NOT been notified yet.
+    ASSERT_TRUE(memcpy_state->wait_d2h_count(3));
+    EXPECT_FALSE(memcpy_state->wait_h2d_count(ctx1_total_h2d + 1, 80));
+    EXPECT_EQ(memcpy_state->current_h2d(), ctx1_total_h2d);
+
+    // Notifying layer 2 PUSH unblocks ctx2's layer 1 H2D BEFORE ctx1->finish()!
+    ctx1->notify_push_completion(2, true);
+    ASSERT_TRUE(memcpy_state->wait_h2d_count(ctx1_total_h2d + 1, 2000));
+  } else {
+    // For L=5, B=2: notify layer 2 PUSH so ctx1 layer 4 H2D completes, then
+    // advance ctx1 to layer 4 (triggers layer 3 D2H).
+    ctx1->notify_push_completion(2, true);
+    ASSERT_TRUE(ctx1->synchronize_layer(4));
+    for (const KVCacheTensor& tensor :
+         offload.layer_cache(*ctx1, 4).get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[0].eq(401.0f).all().item<bool>());
+      tensor.tensor[2].fill_(504.0f);
+    }
+    // ctx2 layer 1 uses slot 1, whose predecessor is (ctx1, 3).
+    // Layer 3 D2H finishes, but layer 3 PUSH has NOT been notified yet.
+    ASSERT_TRUE(memcpy_state->wait_d2h_count(4));
+    EXPECT_FALSE(memcpy_state->wait_h2d_count(ctx1_total_h2d + 1, 80));
+    EXPECT_EQ(memcpy_state->current_h2d(), ctx1_total_h2d);
+
+    // Notifying layer 3 PUSH unblocks ctx2's layer 1 H2D BEFORE ctx1->finish()!
+    ctx1->notify_push_completion(3, true);
+    ASSERT_TRUE(memcpy_state->wait_h2d_count(ctx1_total_h2d + 1, 2000));
+  }
+
+  // Finish N-1 now.
+  ctx1->notify_push_completion(layers - 1, true);
+  ctx1->notify_push_completion(std::nullopt, true);
+  ASSERT_TRUE(ctx1->finish());
+
+  // Activate and run N; verify exact data integrity on all layers.
+  ASSERT_TRUE(offload.activate(ctx2, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    ASSERT_TRUE(ctx2->synchronize_layer(layer));
+    for (const KVCacheTensor& tensor :
+         offload.layer_cache(*ctx2, layer).get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[1]
+                      .eq(static_cast<float>(layer * 100 + 2))
+                      .all()
+                      .item<bool>());
+      tensor.tensor[3].fill_(static_cast<float>(600 + layer));
+    }
+  }
+  ASSERT_TRUE(ctx2->finish());
+
+  // Verify HostPool contains exact writebacks from both N-1 and N.
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    for (const KVCacheTensor& tensor :
+         offload.host_caches()[layer].get_cache_tensors()) {
+      EXPECT_TRUE(tensor.tensor[2]
+                      .eq(static_cast<float>(500 + layer))
+                      .all()
+                      .item<bool>());
+      EXPECT_TRUE(tensor.tensor[3]
+                      .eq(static_cast<float>(600 + layer))
+                      .all()
+                      .item<bool>());
+    }
+  }
+}
+
+}  // namespace
+
+TEST(CacheLayoutBuilderTest,
+     PrefillCrossBatchEarlyH2DOverlapEvenAndOddRotation) {
+  run_cross_batch_early_h2d_overlap_case(/*layers=*/5, /*buffers=*/2);
+  run_cross_batch_early_h2d_overlap_case(/*layers=*/4, /*buffers=*/2);
+}
+
+TEST(CacheLayoutBuilderTest, PrefillChunkedPrefillRawOverlapSingleRank) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {2, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers);
+
+  auto memcpy_state = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  std::promise<void> layer2_d2h_entered;
+  std::promise<void> release_layer2_d2h;
+  std::shared_future<void> release_future =
+      release_layer2_d2h.get_future().share();
+  memcpy_state->on_d2h_before = [&](int32_t call_index,
+                                    const std::vector<torch::Tensor>& /*src*/,
+                                    const std::vector<torch::Tensor>& /*dst*/) {
+    if (call_index == 2) {
+      layer2_d2h_entered.set_value();
+      release_future.wait();
+    }
+  };
+
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache offload(
+      shape,
+      options,
+      kBuffers,
+      /*host_memory_bytes=*/0,
+      caches,
+      /*host_group=*/nullptr,
+      /*kv_split_size=*/1,
+      /*kv_split_rank=*/0,
+      /*enable_host_restore=*/false,
+      std::make_unique<InstrumentedCpuBatchMemcpy>(memcpy_state));
+
+  // Seed HostPool block 0 with stale sentinel 999.
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    offload.host_caches()[layer].get_k_cache()[0].fill_(999.0f);
+  }
+
+  // Batch N-1 writes block 0 (chunk 1 of chunked prefill).
+  auto ctx1 = offload.submit(/*read_blocks=*/std::vector<int64_t>{},
+                             /*write_blocks=*/{0},
+                             /*compute_stream=*/nullptr);
+  ASSERT_NE(ctx1, nullptr);
+  for (int64_t layer = 0; layer <= 2; ++layer) {
+    ASSERT_TRUE(ctx1->synchronize_layer(layer));
+    offload.layer_cache(*ctx1, layer)
+        .get_k_cache()[0]
+        .fill_(static_cast<float>(100 + layer));
+  }
+
+  // Submit chunk 2 (batch N) reading block 0 while N-1 is still in-flight!
+  auto ctx2 = offload.submit_async(/*read_blocks=*/std::vector<int64_t>{0},
+                                   /*write_blocks=*/{},
+                                   /*expect_push=*/false,
+                                   /*batch_id=*/2);
+  ASSERT_NE(ctx2, nullptr);
+
+  // Advance N-1 to layer 3 -> triggers layer 2 D2H which pauses at our hook.
+  ASSERT_TRUE(ctx1->synchronize_layer(3));
+  offload.layer_cache(*ctx1, 3).get_k_cache()[0].fill_(103.0f);
+  ASSERT_EQ(layer2_d2h_entered.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+
+  // While N-1 layer 2 D2H is paused, N's layer 1 H2D (reusing slot 2) MUST
+  // still be blocked (0 H2Ds executed so far).
+  EXPECT_FALSE(memcpy_state->wait_h2d_count(1, 80));
+  EXPECT_EQ(memcpy_state->current_h2d(), 0);
+
+  // Release layer 2 D2H and finish N-1.
+  release_layer2_d2h.set_value();
+  ASSERT_TRUE(ctx1->finish());
+
+  // Activate and run N; every layer must observe N-1's fresh writes, never 999.
+  ASSERT_TRUE(offload.activate(ctx2, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx2->synchronize_layer(layer));
+    EXPECT_TRUE(offload.layer_cache(*ctx2, layer)
+                    .get_k_cache()[0]
+                    .eq(static_cast<float>(100 + layer))
+                    .all()
+                    .item<bool>());
+  }
+  ASSERT_TRUE(ctx2->finish());
+}
+
+TEST(CacheLayoutBuilderTest,
+     PrefillChunkedPrefillRawOverlapTwoRankSharedHostPool) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {2, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers);
+
+  HostPoolProcessGroup::Exchange exchange(/*world_size=*/2);
+  HostPoolProcessGroup group0(0, exchange);
+  HostPoolProcessGroup group1(1, exchange);
+
+  auto state0 = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  auto state1 = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  std::promise<void> rank1_layer1_d2h_entered;
+  std::promise<void> release_rank1_layer1_d2h;
+  std::shared_future<void> release_future =
+      release_rank1_layer1_d2h.get_future().share();
+  // Rank 1 owns writes for odd layers (1, 3). Pause its very first D2H (layer
+  // 1).
+  state1->on_d2h_before = [&](int32_t call_index,
+                              const std::vector<torch::Tensor>& /*src*/,
+                              const std::vector<torch::Tensor>& /*dst*/) {
+    if (call_index == 0) {
+      rank1_layer1_d2h_entered.set_value();
+      release_future.wait();
+    }
+  };
+
+  std::array<std::vector<KVCache>, 2> caches;
+  auto r0_setup = std::async(std::launch::async, [&] {
+    return std::make_unique<PrefillLayerwiseKVCache>(
+        shape,
+        options,
+        kBuffers,
+        1024 * 1024,
+        caches[0],
+        &group0,
+        /*kv_split_size=*/1,
+        /*kv_split_rank=*/0,
+        /*enable_host_restore=*/false,
+        std::make_unique<InstrumentedCpuBatchMemcpy>(state0));
+  });
+  PrefillLayerwiseKVCache r1(
+      shape,
+      options,
+      kBuffers,
+      1024 * 1024,
+      caches[1],
+      &group1,
+      /*kv_split_size=*/1,
+      /*kv_split_rank=*/0,
+      /*enable_host_restore=*/false,
+      std::make_unique<InstrumentedCpuBatchMemcpy>(state1));
+  auto r0_ptr = r0_setup.get();
+  PrefillLayerwiseKVCache& r0 = *r0_ptr;
+
+  // Seed shared HostPool block 0 with stale sentinel 777.
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    r0.host_caches()[layer].get_k_cache()[0].fill_(777.0f);
+  }
+
+  // Batch N-1 writes block 0 on both ranks.
+  auto ctx1_r0_fut = std::async(std::launch::async, [&] {
+    return r0.submit(std::vector<int64_t>{},
+                     std::vector<int64_t>{0},
+                     /*compute_stream=*/nullptr);
+  });
+  auto ctx1_r1 = r1.submit(std::vector<int64_t>{},
+                           std::vector<int64_t>{0},
+                           /*compute_stream=*/nullptr);
+  auto ctx1_r0 = ctx1_r0_fut.get();
+  ASSERT_NE(ctx1_r0, nullptr);
+  ASSERT_NE(ctx1_r1, nullptr);
+
+  // Run all layers of N-1 on rank 0 and finish N-1 on rank 0 (rank 0 writes
+  // layers 0 and 2; layers 1 and 3 are owned by rank 1).
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx1_r0->synchronize_layer(layer));
+    r0.layer_cache(*ctx1_r0, layer)
+        .get_k_cache()[0]
+        .fill_(static_cast<float>(200 + layer));
+  }
+  ASSERT_TRUE(ctx1_r0->finish());
+
+  // On rank 1, run layers 0..2 so layer 1 D2H enters and pauses at our hook.
+  for (int64_t layer = 0; layer <= 2; ++layer) {
+    ASSERT_TRUE(ctx1_r1->synchronize_layer(layer));
+    r1.layer_cache(*ctx1_r1, layer)
+        .get_k_cache()[0]
+        .fill_(static_cast<float>(200 + layer));
+  }
+  ASSERT_EQ(
+      rank1_layer1_d2h_entered.get_future().wait_for(std::chrono::seconds(5)),
+      std::future_status::ready);
+
+  // Submit batch N (reads block 0) on both ranks WHILE rank 1 is STILL
+  // in-flight! Because CohortSlot releases at end of enter(), both ranks enter
+  // N cleanly.
+  auto ctx2_r0 = r0.submit_async(std::vector<int64_t>{0},
+                                 std::vector<int64_t>{},
+                                 /*expect_push=*/false,
+                                 /*batch_id=*/2);
+  auto ctx2_r1 = r1.submit_async(std::vector<int64_t>{0},
+                                 std::vector<int64_t>{},
+                                 /*expect_push=*/false,
+                                 /*batch_id=*/2);
+  ASSERT_NE(ctx2_r0, nullptr);
+  ASSERT_NE(ctx2_r1, nullptr);
+
+  // Rank 0's local slot fences are already satisfied, so ONLY HostPool's
+  // per-layer write watermark (wait_write_ready(1, 1)) prevents rank 0 from
+  // reading stale 777 on layer 1 while rank 1's layer 1 D2H is paused!
+  EXPECT_FALSE(state0->wait_h2d_count(1, 100));
+  EXPECT_EQ(state0->current_h2d(), 0);
+
+  // Release rank 1's layer 1 D2H and finish N-1 on rank 1.
+  release_rank1_layer1_d2h.set_value();
+  ASSERT_TRUE(ctx1_r1->synchronize_layer(3));
+  r1.layer_cache(*ctx1_r1, 3).get_k_cache()[0].fill_(203.0f);
+  ASSERT_TRUE(ctx1_r1->finish());
+
+  // Rank 0 must immediately unblock on layer 1 and both ranks must observe
+  // exact fresh writes from N-1 on every layer (never 777).
+  // Head prefetch loads the first B=2 layers (layers 1 and 2); layer 3 waits
+  // for ctx2's own layer 1 save.
+  ASSERT_TRUE(state0->wait_h2d_count(2, 5000));
+  ASSERT_TRUE(r0.activate(ctx2_r0, /*compute_stream=*/nullptr));
+  ASSERT_TRUE(r1.activate(ctx2_r1, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx2_r0->synchronize_layer(layer));
+    ASSERT_TRUE(ctx2_r1->synchronize_layer(layer));
+    EXPECT_TRUE(r0.layer_cache(*ctx2_r0, layer)
+                    .get_k_cache()[0]
+                    .eq(static_cast<float>(200 + layer))
+                    .all()
+                    .item<bool>());
+    EXPECT_TRUE(r1.layer_cache(*ctx2_r1, layer)
+                    .get_k_cache()[0]
+                    .eq(static_cast<float>(200 + layer))
+                    .all()
+                    .item<bool>());
+  }
+  ASSERT_TRUE(ctx2_r0->finish());
+  ASSERT_TRUE(ctx2_r1->finish());
+}
+
+TEST(CacheLayoutBuilderTest, PrefillResidentL0PendingWriteProtection) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {2, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers);
+
+  auto memcpy_state = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache offload(
+      shape,
+      options,
+      kBuffers,
+      /*host_memory_bytes=*/0,
+      caches,
+      /*host_group=*/nullptr,
+      /*kv_split_size=*/1,
+      /*kv_split_rank=*/0,
+      /*enable_host_restore=*/true,
+      std::make_unique<InstrumentedCpuBatchMemcpy>(memcpy_state));
+
+  // Put stale value 555 in HostPool layer 0 block 0 (never refreshed before N
+  // submits) and fresh value 42 into slot 0 block 0 during N-1's layer 0.
+  offload.host_caches()[0].get_k_cache()[0].fill_(555.0f);
+
+  auto ctx1 = offload.submit(/*read_blocks=*/std::vector<int64_t>{},
+                             /*write_blocks=*/{0},
+                             /*compute_stream=*/nullptr);
+  ASSERT_NE(ctx1, nullptr);
+  ASSERT_TRUE(ctx1->synchronize_layer(0));
+  offload.layer_cache(*ctx1, 0).get_k_cache()[0].fill_(42.0f);
+
+  // Submit N reading block 0 BEFORE N-1 finishes! Because
+  // pending_resident_writes_[0] is > 0, N must NOT plan an L0 HostPool reload
+  // that would overwrite slot 0 with stale 555.
+  auto ctx2 = offload.submit_async(/*read_blocks=*/std::vector<int64_t>{0},
+                                   /*write_blocks=*/{},
+                                   /*expect_push=*/false,
+                                   /*batch_id=*/2);
+  ASSERT_NE(ctx2, nullptr);
+
+  // Finish N-1 (sets resident_valid_[0] = true and writes fresh layers 1..3).
+  for (int64_t layer = 1; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx1->synchronize_layer(layer));
+    offload.layer_cache(*ctx1, layer)
+        .get_k_cache()[0]
+        .fill_(static_cast<float>(42 + layer));
+  }
+  ASSERT_TRUE(ctx1->finish());
+
+  // Activate N and run all layers. Layer 0 must still have 42 (not 555) and
+  // total H2D calls across N must be exactly kLayers - 1 (layers 1..3 only).
+  ASSERT_TRUE(offload.activate(ctx2, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx2->synchronize_layer(layer));
+    EXPECT_TRUE(offload.layer_cache(*ctx2, layer)
+                    .get_k_cache()[0]
+                    .eq(static_cast<float>(42 + layer))
+                    .all()
+                    .item<bool>());
+  }
+  ASSERT_TRUE(ctx2->finish());
+  EXPECT_EQ(memcpy_state->current_h2d(), static_cast<int32_t>(kLayers - 1));
+
+  // If a prior writer for an unvalidated L0 block is cancelled before running
+  // layer 0, the successor must still reload L0 from HostPool instead of
+  // reading stale Device data and marking resident_valid_ true.
+  offload.host_caches()[0].get_k_cache()[1].fill_(777.0f);
+  for (int64_t layer = 1; layer < kLayers; ++layer) {
+    offload.host_caches()[layer].get_k_cache()[1].fill_(
+        static_cast<float>(777 + layer));
+  }
+  offload.slot_caches()[0].get_k_cache()[1].fill_(111.0f);
+
+  auto ctx_cancel = offload.submit_async(/*read_blocks=*/std::vector<int64_t>{},
+                                         /*write_blocks=*/{1},
+                                         /*expect_push=*/false,
+                                         /*batch_id=*/3);
+  ASSERT_NE(ctx_cancel, nullptr);
+  auto ctx_after = offload.submit_async(/*read_blocks=*/std::vector<int64_t>{1},
+                                        /*write_blocks=*/{},
+                                        /*expect_push=*/false,
+                                        /*batch_id=*/4);
+  ASSERT_NE(ctx_after, nullptr);
+  ctx_cancel->cancel_preparation();
+
+  ASSERT_TRUE(offload.activate(ctx_after, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(ctx_after->synchronize_layer(layer));
+    EXPECT_TRUE(offload.layer_cache(*ctx_after, layer)
+                    .get_k_cache()[1]
+                    .eq(static_cast<float>(777 + layer))
+                    .all()
+                    .item<bool>());
+  }
+  ASSERT_TRUE(ctx_after->finish());
+}
+
+TEST(CacheLayoutBuilderTest, PrefillOverlappingRejectionAndAbortSafety) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {3, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers);
+
+  // Part A: Single-rank overlapping peer rejection rolls back cursor &
+  // preserves HostPool history.
+  {
+    auto state = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+    std::vector<KVCache> caches;
+    PrefillLayerwiseKVCache offload(
+        shape,
+        options,
+        kBuffers,
+        /*host_memory_bytes=*/0,
+        caches,
+        /*host_group=*/nullptr,
+        /*kv_split_size=*/1,
+        /*kv_split_rank=*/0,
+        /*enable_host_restore=*/false,
+        std::make_unique<InstrumentedCpuBatchMemcpy>(state));
+
+    auto ctx1 = offload.submit(std::vector<int64_t>{},
+                               std::vector<int64_t>{0},
+                               /*compute_stream=*/nullptr);
+    ASSERT_NE(ctx1, nullptr);
+    EXPECT_EQ(ctx1->layer_slots(), (std::vector<int32_t>{0, 1, 2, 1}));
+    for (int64_t layer = 0; layer <= 2; ++layer) {
+      ASSERT_TRUE(ctx1->synchronize_layer(layer));
+      offload.layer_cache(*ctx1, layer)
+          .get_k_cache()[0]
+          .fill_(static_cast<float>(300 + layer));
+    }
+
+    // Submit N while N-1 is in-flight, then finish N-1 and reject N via peer
+    // vote.
+    auto ctx2 = offload.submit_async(std::vector<int64_t>{0},
+                                     std::vector<int64_t>{1},
+                                     /*expect_push=*/false,
+                                     2);
+    ASSERT_NE(ctx2, nullptr);
+    EXPECT_EQ(ctx2->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+
+    ASSERT_TRUE(ctx1->synchronize_layer(3));
+    offload.layer_cache(*ctx1, 3).get_k_cache()[0].fill_(303.0f);
+    ASSERT_TRUE(ctx1->finish());
+
+    PreparationProcessGroup rejecting_group(
+        /*rank=*/1, /*world_size=*/2, false);
+    EXPECT_FALSE(
+        offload.activate(ctx2, /*compute_stream=*/nullptr, &rejecting_group));
+
+    // Next batch N+1 must inherit the rolled-back cursor {0, 2, 1, 2} and read
+    // N-1's exact writes.
+    auto ctx3 = offload.submit(std::vector<int64_t>{0},
+                               std::vector<int64_t>{},
+                               /*compute_stream=*/nullptr);
+    ASSERT_NE(ctx3, nullptr);
+    EXPECT_EQ(ctx3->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+    for (int64_t layer = 0; layer < kLayers; ++layer) {
+      ASSERT_TRUE(ctx3->synchronize_layer(layer));
+      EXPECT_TRUE(offload.layer_cache(*ctx3, layer)
+                      .get_k_cache()[0]
+                      .eq(static_cast<float>(300 + layer))
+                      .all()
+                      .item<bool>());
+    }
+    ASSERT_TRUE(ctx3->finish());
+
+    // Consecutive finished batches must release prior contexts instead of
+    // retaining an unbounded shared_ptr chain through saved_slot_fences_.
+    std::weak_ptr<PrefillLayerwiseForwardContext> early_ctx = ctx1;
+    ctx1.reset();
+    ctx2.reset();
+    ctx3.reset();
+    for (int i = 0; i < 16; ++i) {
+      auto next = offload.submit(std::vector<int64_t>{0},
+                                 std::vector<int64_t>{1},
+                                 /*compute_stream=*/nullptr);
+      ASSERT_NE(next, nullptr);
+      for (int64_t layer = 0; layer < kLayers; ++layer) {
+        ASSERT_TRUE(next->synchronize_layer(layer));
+      }
+      ASSERT_TRUE(next->finish());
+    }
+    EXPECT_TRUE(early_ctx.expired());
+  }
+
+  // Part B: 2-rank shared HostPool overlapping rejection (skip_accepted_batch
+  // while N-1 is still in-flight!) does not stall or corrupt N+1.
+  {
+    HostPoolProcessGroup::Exchange exchange(/*world_size=*/2);
+    HostPoolProcessGroup group0(0, exchange);
+    HostPoolProcessGroup group1(1, exchange);
+    auto state0 = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+    auto state1 = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+    std::array<std::vector<KVCache>, 2> caches;
+    auto r0_setup = std::async(std::launch::async, [&] {
+      return std::make_unique<PrefillLayerwiseKVCache>(
+          shape,
+          options,
+          kBuffers,
+          1024 * 1024,
+          caches[0],
+          &group0,
+          1,
+          0,
+          false,
+          std::make_unique<InstrumentedCpuBatchMemcpy>(state0));
+    });
+    PrefillLayerwiseKVCache r1(
+        shape,
+        options,
+        kBuffers,
+        1024 * 1024,
+        caches[1],
+        &group1,
+        1,
+        0,
+        false,
+        std::make_unique<InstrumentedCpuBatchMemcpy>(state1));
+    auto r0_ptr = r0_setup.get();
+    PrefillLayerwiseKVCache& r0 = *r0_ptr;
+
+    auto ctx1_r0_fut = std::async(std::launch::async, [&] {
+      return r0.submit(
+          std::vector<int64_t>{}, std::vector<int64_t>{0}, nullptr);
+    });
+    auto ctx1_r1 =
+        r1.submit(std::vector<int64_t>{}, std::vector<int64_t>{0}, nullptr);
+    auto ctx1_r0 = ctx1_r0_fut.get();
+    ASSERT_NE(ctx1_r0, nullptr);
+    ASSERT_NE(ctx1_r1, nullptr);
+
+    for (int64_t layer = 0; layer <= 2; ++layer) {
+      ASSERT_TRUE(ctx1_r0->synchronize_layer(layer));
+      ASSERT_TRUE(ctx1_r1->synchronize_layer(layer));
+      r0.layer_cache(*ctx1_r0, layer)
+          .get_k_cache()[0]
+          .fill_(static_cast<float>(400 + layer));
+      r1.layer_cache(*ctx1_r1, layer)
+          .get_k_cache()[0]
+          .fill_(static_cast<float>(400 + layer));
+    }
+
+    // Advance to layer 3 (still NOT finished!) so loader pops ctx1 and moves to
+    // ctx2, which enters HostPool (accepted_seq = 2) on both ranks.
+    ASSERT_TRUE(ctx1_r0->synchronize_layer(3));
+    ASSERT_TRUE(ctx1_r1->synchronize_layer(3));
+    r0.layer_cache(*ctx1_r0, 3).get_k_cache()[0].fill_(403.0f);
+    r1.layer_cache(*ctx1_r1, 3).get_k_cache()[0].fill_(403.0f);
+
+    auto ctx2_r0 = r0.submit_async(std::vector<int64_t>{0},
+                                   std::vector<int64_t>{1},
+                                   /*expect_push=*/false,
+                                   2);
+    auto ctx2_r1 = r1.submit_async(std::vector<int64_t>{0},
+                                   std::vector<int64_t>{1},
+                                   /*expect_push=*/false,
+                                   2);
+
+    // Reject ctx2 on both ranks via preparation_group WHILE ctx1 is STILL
+    // unfinished (skip_accepted_batch(2) runs before ctx1 finishes layer 3!).
+    PreparationProcessGroup reject0(/*rank=*/1, /*world_size=*/2, false);
+    PreparationProcessGroup reject1(/*rank=*/1, /*world_size=*/2, false);
+    auto act2_r0 = std::async(std::launch::async, [&] {
+      return r0.activate(ctx2_r0, nullptr, &reject0);
+    });
+    EXPECT_FALSE(r1.activate(ctx2_r1, nullptr, &reject1));
+    EXPECT_FALSE(act2_r0.get());
+
+    // Now finish ctx1 on both ranks.
+    auto fin1_r0 =
+        std::async(std::launch::async, [&] { return ctx1_r0->finish(); });
+    ASSERT_TRUE(ctx1_r1->finish());
+    ASSERT_TRUE(fin1_r0.get());
+
+    // Batch N+1 (accepted_seq = 3) must advance cleanly past skipped seq 2 and
+    // read exact ctx1 writes on every layer without stalling!
+    auto ctx3_r0_fut = std::async(std::launch::async, [&] {
+      return r0.submit(
+          std::vector<int64_t>{0}, std::vector<int64_t>{}, nullptr);
+    });
+    auto ctx3_r1 =
+        r1.submit(std::vector<int64_t>{0}, std::vector<int64_t>{}, nullptr);
+    auto ctx3_r0 = ctx3_r0_fut.get();
+    ASSERT_NE(ctx3_r0, nullptr);
+    ASSERT_NE(ctx3_r1, nullptr);
+    EXPECT_EQ(ctx3_r0->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+    EXPECT_EQ(ctx3_r1->layer_slots(), (std::vector<int32_t>{0, 2, 1, 2}));
+    for (int64_t layer = 0; layer < 2; ++layer) {
+      ASSERT_TRUE(ctx3_r0->synchronize_layer(layer));
+      ASSERT_TRUE(ctx3_r1->synchronize_layer(layer));
+      EXPECT_TRUE(r0.layer_cache(*ctx3_r0, layer)
+                      .get_k_cache()[0]
+                      .eq(static_cast<float>(400 + layer))
+                      .all()
+                      .item<bool>());
+      EXPECT_TRUE(r1.layer_cache(*ctx3_r1, layer)
+                      .get_k_cache()[0]
+                      .eq(static_cast<float>(400 + layer))
+                      .all()
+                      .item<bool>());
+    }
+
+    // While both loader threads are blocked on ctx3 layer 3 (waiting for layer
+    // 1 release), enqueue ctx4 and cancel it on rank 0 BEFORE loader_loop pops
+    // it. Shared HostPool must keep ctx4 queued so loader_loop enters the
+    // cohort barrier with valid=false rather than erasing and stranding rank 1.
+    auto ctx4_r0 = r0.submit_async(std::vector<int64_t>{0},
+                                   std::vector<int64_t>{1},
+                                   /*expect_push=*/false,
+                                   4);
+    auto ctx4_r1 = r1.submit_async(std::vector<int64_t>{0},
+                                   std::vector<int64_t>{1},
+                                   /*expect_push=*/false,
+                                   4);
+    std::atomic<bool> cancel4_entered{false};
+    auto cancel4_r0 = std::async(std::launch::async, [&] {
+      cancel4_entered.store(true, std::memory_order_release);
+      ctx4_r0->cancel_preparation();
+    });
+    while (!cancel4_entered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    EXPECT_EQ(cancel4_r0.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+
+    // Finish ctx3 so both loader threads advance to ctx4's cohort barrier.
+    for (int64_t layer = 2; layer < kLayers; ++layer) {
+      ASSERT_TRUE(ctx3_r0->synchronize_layer(layer));
+      ASSERT_TRUE(ctx3_r1->synchronize_layer(layer));
+      EXPECT_TRUE(r0.layer_cache(*ctx3_r0, layer)
+                      .get_k_cache()[0]
+                      .eq(static_cast<float>(400 + layer))
+                      .all()
+                      .item<bool>());
+      EXPECT_TRUE(r1.layer_cache(*ctx3_r1, layer)
+                      .get_k_cache()[0]
+                      .eq(static_cast<float>(400 + layer))
+                      .all()
+                      .item<bool>());
+    }
+    auto fin3_r0 =
+        std::async(std::launch::async, [&] { return ctx3_r0->finish(); });
+    ASSERT_TRUE(ctx3_r1->finish());
+    ASSERT_TRUE(fin3_r0.get());
+
+    EXPECT_FALSE(r1.activate(ctx4_r1, nullptr));
+    cancel4_r0.get();
+
+    // Cohort sequence remains aligned for the subsequent batch.
+    auto ctx5_r0_fut = std::async(std::launch::async, [&] {
+      return r0.submit(
+          std::vector<int64_t>{0}, std::vector<int64_t>{}, nullptr);
+    });
+    auto ctx5_r1 =
+        r1.submit(std::vector<int64_t>{0}, std::vector<int64_t>{}, nullptr);
+    auto ctx5_r0 = ctx5_r0_fut.get();
+    ASSERT_NE(ctx5_r0, nullptr);
+    ASSERT_NE(ctx5_r1, nullptr);
+    for (int64_t layer = 0; layer < kLayers; ++layer) {
+      ASSERT_TRUE(ctx5_r0->synchronize_layer(layer));
+      ASSERT_TRUE(ctx5_r1->synchronize_layer(layer));
+    }
+    auto fin5_r0 =
+        std::async(std::launch::async, [&] { return ctx5_r0->finish(); });
+    ASSERT_TRUE(ctx5_r1->finish());
+    ASSERT_TRUE(fin5_r0.get());
+  }
+
+  // Part C: N-1 aborting while N is queued wakes N cleanly instead of hanging.
+  {
+    auto state = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+    std::vector<KVCache> caches;
+    PrefillLayerwiseKVCache offload(
+        shape,
+        options,
+        kBuffers,
+        /*host_memory_bytes=*/0,
+        caches,
+        /*host_group=*/nullptr,
+        /*kv_split_size=*/1,
+        /*kv_split_rank=*/0,
+        /*enable_host_restore=*/false,
+        std::make_unique<InstrumentedCpuBatchMemcpy>(state));
+
+    auto ctx1 = offload.submit(/*read_blocks=*/std::vector<int64_t>{0},
+                               /*write_blocks=*/{1},
+                               /*compute_stream=*/nullptr,
+                               /*expect_push=*/true);
+    ASSERT_NE(ctx1, nullptr);
+    ASSERT_TRUE(ctx1->synchronize_layer(0));
+    ASSERT_TRUE(ctx1->synchronize_layer(1));
+
+    // Queue N while N-1 is blocked waiting for PUSH on layer 1 (so loader
+    // thread is still busy on N-1 layer 3).
+    auto ctx2 = offload.submit_async(std::vector<int64_t>{0},
+                                     std::vector<int64_t>{},
+                                     /*expect_push=*/false,
+                                     2);
+    ASSERT_NE(ctx2, nullptr);
+    auto act2_future = std::async(std::launch::async, [&] {
+      return offload.activate(ctx2, /*compute_stream=*/nullptr);
+    });
+    EXPECT_EQ(act2_future.wait_for(std::chrono::milliseconds(80)),
+              std::future_status::timeout);
+
+    // Aborting N-1 must wake loader thread and N's activate() cleanly!
+    ctx1->abort();
+    ASSERT_EQ(act2_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_FALSE(act2_future.get());
+  }
+}
 
 }  // namespace xllm

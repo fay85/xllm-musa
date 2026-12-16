@@ -426,7 +426,6 @@ class WorkerImpl {
   // Both the dedicated and the shared-transfer allocation paths must call it:
   // composite speculative workers allocate the DFlash2 target cache through
   // the shared-transfer overload.
-  void install_prefill_layerwise_push_completion();
 
   // Get the effective number of layers based on whether this is a spec draft
   // model
@@ -516,6 +515,11 @@ class WorkerImpl {
   // Declared before the PD transfer owner: its consumers must stop before the
   // cache owner and registered Device slots are released.
   std::shared_ptr<PrefillLayerwiseKVCache> prefill_layerwise_kv_cache_;
+  // Non-empty Prefill batches queued to threadpool_ without early submit_async;
+  // while non-zero, later batches also defer to step_internal() so
+  // loader_queue_ and threadpool_ stay strictly FIFO. Guarded by
+  // forward_enqueue_mutex_.
+  size_t pending_deferred_prefill_kv_ = 0;
 
   // causal LM model
   std::unique_ptr<CausalLM> model_;

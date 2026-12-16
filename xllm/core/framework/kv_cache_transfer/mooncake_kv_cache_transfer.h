@@ -100,6 +100,10 @@ class MooncakeKVCacheTransferDefault final
                               const KVCacheShape& kv_cache_shape,
                               torch::ScalarType dtype) override;
 
+  void register_prefill_layerwise_slots(
+      const std::vector<xllm::KVCache>& slot_caches,
+      const KVCacheShape& kv_cache_shape) override;
+
   bool pull_kv_blocks(const uint64_t src_cluster_id,
                       const std::string& src_addr,
                       const std::vector<KVTransferMapping>& mappings,
@@ -110,7 +114,9 @@ class MooncakeKVCacheTransferDefault final
       std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
       bool is_spec_draft,
       int32_t kv_split_rank,
-      int32_t kv_split_size) override;
+      int32_t kv_split_size,
+      const PushCompletionCallback& completion_callback = {},
+      const std::vector<int32_t>& layer_slots = {}) override;
 
  private:
   bool prepare_draft_transfer_infos(
@@ -158,10 +164,21 @@ class MooncakeKVCacheTransferDefault final
   void register_kv_cache_impl(const std::vector<xllm::KVCache>& kv_caches,
                               int64_t ssm_checkpoint_stride,
                               int64_t replicated_block_pages = 1);
+  bool remap_layer_slot_regions(int64_t layer_index,
+                                const std::vector<int32_t>& layer_slots,
+                                std::vector<ByteRegion>* regions) const;
 
   bool has_v_cache_ = true;
   BufLayout main_layout_;
   BufLayout spec_layout_;
+  // Static physical slot lookup for MAIN layout dynamic layer_slots remapping:
+  // - main_layer_static_slot_[layer_id] = slot id registered at startup
+  // - main_slot_role_buf_ids_[slot_id][role] = mooncake_buffer_id (-1 if unset)
+  // - main_buf_id_to_role_[buf_id] = role value (-1 if unset)
+  std::vector<int32_t> main_layer_static_slot_;
+  std::vector<std::vector<int64_t>> main_slot_role_buf_ids_;
+  std::vector<int32_t> main_buf_id_to_role_;
+  std::unordered_map<void*, int64_t> main_registered_ptr_to_buf_id_;
 };
 
 }  // namespace xllm

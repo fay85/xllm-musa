@@ -72,6 +72,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   pybind11::object py_model_output_type_;
   std::unique_ptr<PyMultimodalExecutor> multimodal_executor_;
   bool kv_bound_ = false;
+  bool prefill_slots_bound_ = false;
   int64_t kv_layer_count_ = 0;
   int64_t decode_host_kv_blocks_ = 0;
 };

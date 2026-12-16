@@ -206,7 +206,9 @@ class WaitingPushTransfer final : public KVCacheTransfer {
       std::shared_ptr<KVPushSynchronizerImpl>&,
       bool,
       int32_t,
-      int32_t) override {
+      int32_t,
+      const PushCompletionCallback&,
+      const std::vector<int32_t>&) override {
     return {};
   }
 
@@ -214,7 +216,9 @@ class WaitingPushTransfer final : public KVCacheTransfer {
       const std::vector<TransferKVInfo>& infos,
       const ParallelArgs&,
       std::shared_ptr<KVPushSynchronizerImpl> synchronizer,
-      bool) override {
+      bool,
+      PushCompletionCallback,
+      std::vector<int32_t>) override {
     folly::Promise<std::vector<KVTransferTaskResult>> completion;
     auto future = completion.getSemiFuture();
     auto released = release_.get_future();

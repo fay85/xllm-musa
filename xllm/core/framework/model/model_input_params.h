@@ -882,10 +882,12 @@ struct GraphInput {
   }
 };
 
+class PrefillLayerwiseForwardContext;
 class WeightForwardContext;
 
 struct ModelInputParams {
   std::shared_ptr<WeightForwardContext> weight_forward_context;
+  std::shared_ptr<PrefillLayerwiseForwardContext> prefill_layerwise_context;
   // Returns true when either the host or device typed block table map holds
   // an entry for `type`.
   bool has_block_table(BlockType type) const {
@@ -969,6 +971,7 @@ struct ModelInputParams {
   ModelInputParams to(const torch::Device& device) const {
     ModelInputParams params;
     params.weight_forward_context = weight_forward_context;
+    params.prefill_layerwise_context = prefill_layerwise_context;
     params.meta = meta;
     params.execution_batch = execution_batch;
     params.sampling = sampling;

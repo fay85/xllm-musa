@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/kv_cache/kv_shard_layout.h"
+#include "core/framework/kv_cache/prefill_layerwise_kv_cache.h"
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
@@ -139,6 +140,23 @@ void PyExecutorImpl::set_device_only_decode_inputs(bool enabled) {
   py_executor_.attr("set_device_only_decode_inputs")(enabled);
 }
 
+namespace {
+py::tuple make_py_layer_cache_tuple(const KVCache& kv) {
+  return py::make_tuple(optional_tensor(kv.get_k_cache()),
+                        optional_tensor(kv.get_v_cache()),
+                        optional_tensor(kv.get_index_cache()),
+                        optional_tensor(kv.get_conv_cache()),
+                        optional_tensor(kv.get_ssm_cache()),
+                        optional_tensor(kv.get_swa_cache()),
+                        optional_tensor(kv.get_compress_kv_state()),
+                        optional_tensor(kv.get_compress_score_state()),
+                        optional_tensor(kv.get_compress_index_kv_state()),
+                        optional_tensor(kv.get_compress_index_score_state()),
+                        optional_tensor(kv.get_indexer_cache_scale()),
+                        optional_tensor(kv.get_kpool_tail()));
+}
+}  // namespace
+
 void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
   int64_t num_layers = static_cast<int64_t>(kv_caches.size());
   if (!kv_bound_) {
@@ -154,19 +172,7 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
       // Keep this order synchronized with LayerCache/_LAYER_CACHE_SLOTS.
       // Generic caches use the first five entries; DeepSeek-V4 uses the
       // next six, and GLM5 uses the final KPOOL_TAIL entry.
-      kv_caches_py.append(
-          py::make_tuple(optional_tensor(key),
-                         optional_tensor(kv.get_v_cache()),
-                         optional_tensor(kv.get_index_cache()),
-                         optional_tensor(kv.get_conv_cache()),
-                         optional_tensor(kv.get_ssm_cache()),
-                         optional_tensor(kv.get_swa_cache()),
-                         optional_tensor(kv.get_compress_kv_state()),
-                         optional_tensor(kv.get_compress_score_state()),
-                         optional_tensor(kv.get_compress_index_kv_state()),
-                         optional_tensor(kv.get_compress_index_score_state()),
-                         optional_tensor(kv.get_indexer_cache_scale()),
-                         optional_tensor(kv.get_kpool_tail())));
+      kv_caches_py.append(make_py_layer_cache_tuple(kv));
     }
     if (decode_host_kv_blocks_ > 0) {
       py_executor_.attr("bind_kv_caches")(
@@ -354,6 +360,18 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     execution_kwargs["weight_stream_synchronizer"] =
         py::cast(std::static_pointer_cast<WeightStreamSynchronizer>(
             params.weight_forward_context));
+  }
+  if (params.prefill_layerwise_context) {
+    if (!prefill_slots_bound_) {
+      py::list slot_caches_py;
+      for (const auto& kv : params.prefill_layerwise_context->slot_caches()) {
+        slot_caches_py.append(make_py_layer_cache_tuple(kv));
+      }
+      py_executor_.attr("bind_physical_kv_slots")(slot_caches_py);
+      prefill_slots_bound_ = true;
+    }
+    py_executor_.attr("rebind_layer_kv_caches")(
+        params.prefill_layerwise_context->layer_slots());
   }
   const auto& sequence_ids = params.execution_batch.sequence_instance_ids;
   if (decode_host_kv_blocks_ > 0 && !sequence_ids.empty()) {

@@ -251,7 +251,9 @@ inline int64_t prefill_layerwise_buffer_index(int64_t layer, int32_t buffers) {
   return layer == 0 ? 0 : 1 + (layer - 1) % buffers;
 }
 
-// A physical slot needs index tensors when any layer mapped to it does.
+// Layer 0 stays resident on slot 0. Layers 1..L-1 rotate dynamically across
+// streaming slots 1..min(buffers, layers - 1), so if any streaming layer needs
+// index tensors, every streaming slot must allocate them.
 inline std::vector<char> prefill_layerwise_index_slots(
     int64_t layers,
     int32_t buffers,
@@ -267,11 +269,23 @@ inline std::vector<char> prefill_layerwise_index_slots(
   if (!has_index_cache) {
     return slots;
   }
-  for (int64_t layer = 0; layer < layers; ++layer) {
-    if (indexer_layer_mask.empty() ||
-        indexer_layer_mask[static_cast<size_t>(layer)]) {
-      slots[static_cast<size_t>(
-          prefill_layerwise_buffer_index(layer, buffers))] = 1;
+  const auto layer_has_index = [&indexer_layer_mask](int64_t layer) {
+    return indexer_layer_mask.empty() ||
+           indexer_layer_mask[static_cast<size_t>(layer)];
+  };
+  if (layer_has_index(0)) {
+    slots[0] = 1;
+  }
+  bool any_streaming_index = false;
+  for (int64_t layer = 1; layer < layers; ++layer) {
+    if (layer_has_index(layer)) {
+      any_streaming_index = true;
+      break;
+    }
+  }
+  if (any_streaming_index) {
+    for (int64_t slot = 1; slot < physical_buffers; ++slot) {
+      slots[static_cast<size_t>(slot)] = 1;
     }
   }
   return slots;

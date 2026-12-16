@@ -839,17 +839,6 @@ bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return true;
 }
 
-void WorkerImpl::install_prefill_layerwise_push_completion() {
-  if (prefill_layerwise_kv_cache_ == nullptr) {
-    return;
-  }
-  kv_cache_transfer_->set_push_completion_callback(
-      [cache = prefill_layerwise_kv_cache_](std::optional<int64_t> layer,
-                                            bool safe_to_reuse) {
-        cache->notify_push_completion(layer, safe_to_reuse);
-      });
-}
-
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
@@ -878,7 +867,10 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
                                              /*is_spec_draft=*/false,
                                              linear_attention_policy_);
   kv_cache_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
-  install_prefill_layerwise_push_completion();
+  if (prefill_layerwise_kv_cache_ != nullptr) {
+    kv_cache_transfer_->register_prefill_layerwise_slots(
+        prefill_layerwise_kv_cache_->slot_caches(), kv_cache_shape);
+  }
 
   status_ = Status::READY;
   return true;
@@ -914,11 +906,11 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
                                                /*is_spec_draft=*/false,
                                                linear_attention_policy_);
     kv_cache_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
+    if (prefill_layerwise_kv_cache_ != nullptr) {
+      kv_cache_transfer_->register_prefill_layerwise_slots(
+          prefill_layerwise_kv_cache_->slot_caches(), kv_cache_shape);
+    }
   }
-  // The shared transfer is used by both the target and the draft worker. Only
-  // the target owns the layerwise cache, so the draft call keeps the callback
-  // installed here instead of replacing it.
-  install_prefill_layerwise_push_completion();
 
   status_ = Status::READY;
   return true;
@@ -2452,14 +2444,38 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
                                  : nullptr;
   std::unique_lock<std::mutex> enqueue_lock(forward_enqueue_mutex_,
                                             std::defer_lock);
+  const bool has_prefill_kv =
+      prefill_layerwise_kv_cache_ != nullptr && !is_spec_draft_;
+  const bool empty_prefill_dp_shard =
+      parallel_args_.dp_size() > 1 &&
+      input_on_device.input_params.meta.num_sequences == 0;
+  const bool can_early_submit_prefill_kv =
+      has_prefill_kv && !empty_prefill_dp_shard &&
+      input_on_device.input_params.meta.batch_forward_type.no_decode() &&
+      !input_on_device.input_params.meta.requires_host_restore;
+  bool deferred_prefill_kv = false;
   folly::Try<void> transfer_submission;
-  if (weight_model != nullptr) {
+  if (weight_model != nullptr || has_prefill_kv) {
     // Concurrent callers must enqueue transfer plans and forwards in the same
     // order. Only queue insertion is serialized, not copy or compute work.
     enqueue_lock.lock();
-    transfer_submission = folly::makeTryWith([&] {
-      weight_model->prepare_weight_forward(input_on_device.input_params);
-    });
+    if (weight_model != nullptr) {
+      transfer_submission = folly::makeTryWith([&] {
+        weight_model->prepare_weight_forward(input_on_device.input_params);
+      });
+    }
+    if (has_prefill_kv && !empty_prefill_dp_shard) {
+      if (can_early_submit_prefill_kv && pending_deferred_prefill_kv_ == 0) {
+        input_on_device.input_params.prefill_layerwise_context =
+            prefill_layerwise_kv_cache_->submit_async(
+                input_on_device.input_params,
+                options_.block_size(),
+                /*expect_push=*/!input_on_device.transfer_kv_infos.empty());
+      } else {
+        ++pending_deferred_prefill_kv_;
+        deferred_prefill_kv = true;
+      }
+    }
   }
 
   // Queue and task time are Worker-local host intervals. A completed task
@@ -2476,6 +2492,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
                         input = std::move(input_on_device),
                         promise = std::move(promise),
                         schedule_overlap,
+                        deferred_prefill_kv,
                         transfer_submission =
                             std::move(transfer_submission)]() mutable {
     const auto started = queued ? Clock::now() : Clock::time_point{};
@@ -2494,6 +2511,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       }
     });
     auto weight_forward = input.input_params.weight_forward_context;
+    auto prefill_kv_context = input.input_params.prefill_layerwise_context;
     // Keep buffer retirement mandatory on both success and failure while
     // preserving the step future's normal exception propagation.
     auto retire_weight_forward = folly::makeGuard([&]() {
@@ -2504,6 +2522,18 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
           LOG(FATAL) << "Cannot safely retire weight-buffer accesses: "
                      << error.what();
         }
+      }
+    });
+    auto release_deferred_prefill_kv = folly::makeGuard([&]() {
+      if (deferred_prefill_kv) {
+        std::lock_guard<std::mutex> lock(forward_enqueue_mutex_);
+        CHECK_GT(pending_deferred_prefill_kv_, 0U);
+        --pending_deferred_prefill_kv_;
+      }
+    });
+    auto cancel_unconsumed_prefill_kv = folly::makeGuard([&]() {
+      if (prefill_kv_context != nullptr && !prefill_kv_context->is_consumed()) {
+        prefill_kv_context->cancel_preparation();
       }
     });
     try {

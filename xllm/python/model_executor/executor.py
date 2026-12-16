@@ -62,7 +62,7 @@ from xllm.python.platform import current_platform
 from xllm.python.registry import get_execution_metadata_builder_classes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
@@ -279,6 +279,9 @@ class ModelExecutor:
         # cache it so non-V4.1 models avoid an exception-based probe per step.
         self._restore_engram_history = self._resolve_engram_restore(self.model)
         self._layer_caches: list[LayerCache] | None = None
+        self._physical_kv_slots: list[LayerCache] = []
+        self._layer_has_index: list[bool] = []
+        self._layer_has_indexer_scale: list[bool] = []
         is_spec_draft = bool(config.get("is_draft_engine", False))
         self._is_spec_draft = is_spec_draft
         model_type = str(config.get("model_type", ""))
@@ -474,6 +477,85 @@ class ModelExecutor:
         if self.decode_graph_runner is not None:
             self.decode_graph_runner.bind_layer_caches(layer_caches)
         self._layer_caches = layer_caches
+        self._layer_has_index = [cache.index is not None for cache in layer_caches]
+        self._layer_has_indexer_scale = [cache.indexer_scale is not None for cache in layer_caches]
+        slot_index_by_key_ptr: dict[int, int] = {}
+        physical_slots: list[LayerCache] = []
+        for cache in layer_caches:
+            if cache.key is None:
+                continue
+            key_ptr = cache.key.data_ptr()
+            slot_idx = slot_index_by_key_ptr.get(key_ptr)
+            if slot_idx is None:
+                slot_index_by_key_ptr[key_ptr] = len(physical_slots)
+                physical_slots.append(cache)
+            else:
+                existing = physical_slots[slot_idx]
+                if (existing.index is None and cache.index is not None) or (
+                    existing.indexer_scale is None and cache.indexer_scale is not None
+                ):
+                    physical_slots[slot_idx] = LayerCache(
+                        key=existing.key,
+                        value=existing.value,
+                        index=existing.index if existing.index is not None else cache.index,
+                        conv=existing.conv,
+                        ssm=existing.ssm,
+                        swa=existing.swa,
+                        compress_kv_state=existing.compress_kv_state,
+                        compress_score_state=existing.compress_score_state,
+                        compress_index_kv_state=existing.compress_index_kv_state,
+                        compress_index_score_state=existing.compress_index_score_state,
+                        indexer_scale=(
+                            existing.indexer_scale if existing.indexer_scale is not None else cache.indexer_scale
+                        ),
+                        kpool_tail=existing.kpool_tail,
+                    )
+        self._physical_kv_slots = physical_slots
+
+    def bind_physical_kv_slots(self, slot_caches: Sequence[LayerCacheInput]) -> None:
+        """Register the unmasked physical KV slots backing dynamic layerwise rotation."""
+        self._physical_kv_slots = normalize_layer_caches(slot_caches)
+
+    def rebind_layer_kv_caches(self, layer_slots: Sequence[int]) -> None:
+        """Rebind logical layers to physical KV slots in place in O(L) with zero copy."""
+        if self._layer_caches is None:
+            raise RuntimeError("KV caches must be bound before rebinding layer KV slots")
+        if len(layer_slots) != len(self._layer_caches):
+            raise ValueError(
+                f"layer_slots length ({len(layer_slots)}) does not match bound layers ({len(self._layer_caches)})"
+            )
+        slot_count = len(self._physical_kv_slots)
+        rebound: list[LayerCache] = []
+        for layer_idx, slot_id in enumerate(layer_slots):
+            if slot_id < 0 or slot_id >= slot_count:
+                raise IndexError(f"Physical KV slot id {slot_id} out of range [0, {slot_count}) for layer {layer_idx}")
+            slot = self._physical_kv_slots[slot_id]
+            want_index = self._layer_has_index[layer_idx]
+            want_scale = self._layer_has_indexer_scale[layer_idx]
+            if (slot.index is not None) == want_index and (slot.indexer_scale is not None) == want_scale:
+                rebound.append(slot)
+            else:
+                if want_index and slot.index is None:
+                    raise RuntimeError(f"Physical KV slot {slot_id} has no index cache for layer {layer_idx}")
+                if want_scale and slot.indexer_scale is None:
+                    raise RuntimeError(f"Physical KV slot {slot_id} has no indexer scale cache for layer {layer_idx}")
+                rebound.append(
+                    LayerCache(
+                        key=slot.key,
+                        value=slot.value,
+                        index=slot.index if want_index else None,
+                        conv=slot.conv,
+                        ssm=slot.ssm,
+                        swa=slot.swa,
+                        compress_kv_state=slot.compress_kv_state,
+                        compress_score_state=slot.compress_score_state,
+                        compress_index_kv_state=slot.compress_index_kv_state,
+                        compress_index_score_state=slot.compress_index_score_state,
+                        indexer_scale=slot.indexer_scale if want_scale else None,
+                        kpool_tail=slot.kpool_tail,
+                    )
+                )
+        self._layer_caches[:] = rebound
 
     def write_context_kv(
         self,

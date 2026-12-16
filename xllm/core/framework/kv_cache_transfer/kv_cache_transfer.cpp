@@ -525,7 +525,9 @@ KVCacheTransfer::push_kv_blocks_async(
     const std::vector<TransferKVInfo>& transfer_kv_infos,
     const ParallelArgs& parallel_args,
     std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer,
-    bool is_spec_draft) {
+    bool is_spec_draft,
+    PushCompletionCallback completion_callback,
+    std::vector<int32_t> layer_slots) {
   folly::Promise<std::vector<KVTransferTaskResult>> promise;
   auto future = promise.getSemiFuture();
   const auto queued = std::chrono::steady_clock::now();
@@ -535,13 +537,17 @@ KVCacheTransfer::push_kv_blocks_async(
                         parallel_args,
                         layer_synchronizer,
                         is_spec_draft,
+                        completion_callback = std::move(completion_callback),
+                        layer_slots = std::move(layer_slots),
                         promise = std::move(promise)]() mutable {
     bool push_safe = false;
-    auto completion = folly::makeGuard([this, &push_safe, is_spec_draft]() {
-      if (!is_spec_draft) {
-        notify_push_completion(std::nullopt, push_safe);
-      }
-    });
+    auto completion = folly::makeGuard(
+        [this, &push_safe, is_spec_draft, &completion_callback]() {
+          if (!is_spec_draft) {
+            notify_push_completion(
+                std::nullopt, push_safe, completion_callback);
+          }
+        });
     auto reject = [&](const char* stage) {
       auto failures = failed_tasks_for_requests(transfer_kv_infos);
       if (!failures.empty()) {
@@ -604,7 +610,9 @@ KVCacheTransfer::push_kv_blocks_async(
                                      layer_synchronizer,
                                      is_spec_draft,
                                      parallel_args.kv_split_rank(),
-                                     parallel_args.kv_split_size_effective());
+                                     parallel_args.kv_split_size_effective(),
+                                     completion_callback,
+                                     layer_slots);
     }
     // Unsafe layer completions were already reported by the sender. Structured
     // request failures (e.g. rejected bindings) leave no live source consumers.

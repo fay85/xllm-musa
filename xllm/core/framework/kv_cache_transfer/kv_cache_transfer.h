@@ -222,6 +222,10 @@ class KVCacheTransfer {
     NOT_IMPLEMENTED();
   };
 
+  virtual void register_prefill_layerwise_slots(
+      const std::vector<xllm::KVCache>& /*slot_caches*/,
+      const KVCacheShape& /*kv_cache_shape*/) {}
+
   virtual void get_cache_info(uint64_t& cluster_id, std::string& addr) = 0;
 
   virtual bool link_clusters(const std::vector<uint64_t>& cluster_ids,
@@ -249,8 +253,10 @@ class KVCacheTransfer {
   // paths.
   // The boolean means source memory is safe to reuse. Request failure results
   // remain separate; rejected requests with no submitted DMA release the fence.
-  void set_push_completion_callback(
-      std::function<void(std::optional<int64_t>, bool)> callback) {
+  using PushCompletionCallback =
+      std::function<void(std::optional<int64_t>, bool)>;
+
+  void set_push_completion_callback(PushCompletionCallback callback) {
     push_completion_callback_ = std::move(callback);
   }
 
@@ -261,7 +267,9 @@ class KVCacheTransfer {
       const std::vector<TransferKVInfo>& transfer_kv_infos,
       const ParallelArgs& parallel_args,
       std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer,
-      bool is_spec_draft);
+      bool is_spec_draft,
+      PushCompletionCallback completion_callback = {},
+      std::vector<int32_t> layer_slots = {});
 #endif
 
   virtual void merge_kv_blocks(
@@ -276,16 +284,22 @@ class KVCacheTransfer {
       std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
       bool is_spec_draft,
       int32_t kv_split_rank,
-      int32_t kv_split_size) = 0;
+      int32_t kv_split_size,
+      const PushCompletionCallback& completion_callback = {},
+      const std::vector<int32_t>& layer_slots = {}) = 0;
 #endif
 
  protected:
-  void notify_push_completion(std::optional<int64_t> layer,
-                              bool safe_to_reuse) {
+  void notify_push_completion(
+      std::optional<int64_t> layer,
+      bool safe_to_reuse,
+      const PushCompletionCallback& per_push_callback = {}) {
     // The callback fences the target's rotating prefill slots. Draft caches
     // share this transfer object but are full caches, so their completion must
     // not release a target slot.
-    if (push_completion_callback_) {
+    if (per_push_callback) {
+      per_push_callback(layer, safe_to_reuse);
+    } else if (push_completion_callback_) {
       push_completion_callback_(layer, safe_to_reuse);
     }
   }
@@ -323,7 +337,7 @@ class KVCacheTransfer {
 
  private:
   // Outlives the pool so queued notifications cannot access a destroyed hook.
-  std::function<void(std::optional<int64_t>, bool)> push_completion_callback_;
+  PushCompletionCallback push_completion_callback_;
 
  protected:
   // working thread

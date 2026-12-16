@@ -18,10 +18,12 @@ limitations under the License.
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "framework/kv_cache/kv_cache.h"
@@ -33,6 +35,8 @@ namespace xllm {
 struct BlockTransferInfo;
 struct HostBackedKVRestore;
 struct ModelInputParams;
+class PrefillLayerwiseForwardContext;
+class PrefillLayerwiseKVCache;
 class ProcessGroup;
 class ThreadPool;
 
@@ -42,9 +46,15 @@ class PrefillLayerwiseHostPool final {
   ~PrefillLayerwiseHostPool();
 
  private:
+  friend class PrefillLayerwiseForwardContext;
   friend class PrefillLayerwiseKVCache;
   class Mapping;
+  struct CohortSlot;
   struct BatchState;
+  struct EnterResult {
+    bool accepted = false;
+    uint64_t accepted_seq = 0;
+  };
   struct RestoreDependencies {
     uint64_t read = 0;
     uint64_t write = 0;
@@ -59,11 +69,18 @@ class PrefillLayerwiseHostPool final {
   void initialize_batch_state();
   bool shared() const { return rank_count_ > 1; }
   bool is_writer(int64_t layer) const;
-  bool enter(uint64_t batch_id,
-             const std::vector<int64_t>& read_blocks,
-             const std::vector<int64_t>& write_blocks,
-             bool valid);
-  bool read_complete(int64_t layer);
+  EnterResult enter(uint64_t batch_id,
+                    const std::vector<int64_t>& read_blocks,
+                    const std::vector<int64_t>& write_blocks,
+                    bool valid);
+  bool wait_write_ready(uint64_t prev_accepted_seq,
+                        int64_t layer,
+                        const std::atomic<bool>* cancelled = nullptr);
+  bool mark_read_complete(uint64_t accepted_seq,
+                          int64_t layer,
+                          bool wait_all_readers);
+  void mark_write_complete(uint64_t accepted_seq, int64_t layer);
+  void skip_accepted_batch(uint64_t accepted_seq);
   void register_restore(uint64_t batch_id,
                         const std::vector<BlockTransferInfo>& transfers);
   void publish_restore_layer(uint64_t batch_id, int64_t layer);
@@ -73,13 +90,17 @@ class PrefillLayerwiseHostPool final {
       const std::vector<int64_t>& write_blocks,
       const std::vector<int64_t>& resident_blocks,
       const std::vector<int64_t>* buffer_blocks) const;
-  bool restore_ready(uint64_t batch_id, int64_t layer, bool wait) const;
+  bool restore_ready(uint64_t batch_id,
+                     int64_t layer,
+                     bool wait,
+                     const std::atomic<bool>* cancelled = nullptr) const;
   void wait_for_restore_completion(uint64_t batch_id) const;
-  void leave();
+  void notify_all();
   void fail();
 
   int32_t rank_count_ = 1;
   int32_t local_rank_ = 0;
+  uint64_t next_cohort_seq_ = 0;
   ProcessGroup* const process_group_;
   std::vector<KVCache> caches_;
   int64_t bytes_ = 0;
@@ -88,8 +109,130 @@ class PrefillLayerwiseHostPool final {
   std::shared_ptr<Mapping> mapping_;
   BatchState* batch_ = nullptr;
   std::unique_ptr<BatchState> local_batch_;
+  int64_t* cohort_blocks_ = nullptr;
+  uint64_t* read_done_seq_ = nullptr;
+  uint64_t* write_done_seq_ = nullptr;
+  uint64_t* read_skipped_seqs_ = nullptr;
+  uint64_t* write_skipped_seqs_ = nullptr;
   std::vector<uint64_t> local_restore_blocks_;
   uint64_t* restore_blocks_ = nullptr;
+};
+
+// Per-batch execution state and synchronization for Prefill layerwise KV
+// offload. Persistent physical device slots, host pool, streams, and copy
+// workers live on PrefillLayerwiseKVCache.
+class PrefillLayerwiseForwardContext final
+    : public LayerSynchronizer,
+      public std::enable_shared_from_this<PrefillLayerwiseForwardContext> {
+ public:
+  ~PrefillLayerwiseForwardContext() override;
+  PrefillLayerwiseForwardContext(const PrefillLayerwiseForwardContext&) =
+      delete;
+  PrefillLayerwiseForwardContext& operator=(
+      const PrefillLayerwiseForwardContext&) = delete;
+
+  // Resolved physical slot id for each logical layer in this batch:
+  // layer_slots()[0] == 0, layer_slots()[l] in [1, num_buffers] for l >= 1.
+  const std::vector<int32_t>& layer_slots() const { return layer_slots_; }
+  const std::vector<KVCache>& slot_caches() const;
+
+  void notify_push_completion(std::optional<int64_t> layer, bool safe_to_reuse);
+  bool synchronize_layer(int64_t layer_index) override;
+  bool record_stream(int64_t layer_index, Stream* stream) override;
+  bool finish();
+  void abort() override;
+  void cancel_preparation();
+  void mark_consumed() { consumed_.store(true, std::memory_order_release); }
+  bool is_consumed() const { return consumed_.load(std::memory_order_acquire); }
+  uint32_t size() const override;
+
+ private:
+  friend class PrefillLayerwiseKVCache;
+  struct InitialHostLoadPlan;
+  struct SlotFence {
+    std::shared_ptr<PrefillLayerwiseForwardContext> ctx;
+    int64_t layer = -1;
+  };
+
+  PrefillLayerwiseForwardContext(PrefillLayerwiseKVCache* owner,
+                                 int32_t start_cursor,
+                                 std::vector<int32_t> layer_slots,
+                                 bool async_mode);
+
+  bool plan_direct_load(const HostBackedKVRestore& direct,
+                        InitialHostLoadPlan& plan) const;
+  bool load_initial_layer(int64_t layer_index, const InitialHostLoadPlan& plan);
+  bool load_layer(int64_t layer_index);
+  bool save_layer(int64_t layer_index);
+  bool save_layer_to_host(int64_t layer_index, const StreamEventPtr& computed);
+  bool copy_layer(int64_t layer_index,
+                  bool load,
+                  const std::vector<int64_t>& blocks,
+                  const InitialHostLoadPlan* direct = nullptr);
+  bool push_layer_complete(int64_t layer_index);
+  bool is_push_layer_complete_locked(int64_t layer_index) const;
+  bool wait_push_completion(std::optional<int64_t> layer);
+  bool wait_layer_save(int64_t layer_index,
+                       const PrefillLayerwiseForwardContext* waiter = nullptr);
+  bool wait_layer_released(
+      int64_t layer_index,
+      const PrefillLayerwiseForwardContext* waiter = nullptr);
+  bool is_cancelled_or_aborted() const {
+    return cancel_or_abort_.load(std::memory_order_acquire);
+  }
+  uint64_t accepted_seq() const;
+  void set_accepted_seq(uint64_t seq);
+  void fulfill_enter(bool value);
+  void fulfill_load(int64_t layer_index, bool value);
+  void fulfill_remaining_loads(int64_t from_layer, bool value);
+  void mark_resident_layer_valid();
+  void release_restore_wait();
+  bool drain();
+
+  PrefillLayerwiseKVCache* const owner_;
+  const int32_t start_cursor_;
+  const bool async_mode_;
+  std::vector<int32_t> layer_slots_;
+  const Stream* compute_stream_ = nullptr;
+  uint64_t batch_id_ = 0;
+  bool local_valid_ = false;
+  bool committed_state_ = false;
+  std::shared_ptr<InitialHostLoadPlan> initial_plan_;
+  std::vector<SlotFence> saved_slot_fences_;
+  std::weak_ptr<PrefillLayerwiseForwardContext> saved_last_context_;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_prev_contexts_;
+  // Resident L0 validity is resolved after the prior L0 fence completes.
+  bool loader_started_ = false;
+  bool enter_fulfilled_ = false;
+  std::promise<bool> enter_promise_;
+  std::shared_future<bool> enter_ready_;
+  std::vector<std::promise<bool>> load_promises_;
+  std::vector<char> load_fulfilled_;
+  std::vector<std::shared_future<bool>> load_ready_;
+  std::vector<std::shared_future<bool>> save_ready_;
+  std::vector<char> save_done_;
+  std::vector<char> save_ok_;
+  std::vector<int64_t> read_blocks_;
+  std::vector<int64_t> write_blocks_;
+  int64_t current_layer_ = -1;
+  int64_t next_load_layer_ = 0;
+  uint64_t restore_batch_id_ = 0;
+  uint64_t read_restore_dependency_ = 0;
+  uint64_t write_restore_dependency_ = 0;
+  uint64_t accepted_seq_ = 0;
+  bool host_read_write_overlap_ = false;
+  bool active_ = false;
+  std::atomic<bool> retired_{false};
+  bool cancelled_ = false;
+  bool aborted_ = false;
+  std::atomic<bool> cancel_or_abort_{false};
+  std::atomic<bool> l0_fence_waited_{false};
+  std::atomic<bool> consumed_{false};
+  std::vector<char> push_completed_layers_;
+  bool expect_push_ = false;
+  bool push_finished_ = true;
+  bool push_failed_ = false;
 };
 
 class PrefillLayerwiseKVCache final : public LayerSynchronizer {
@@ -102,14 +245,58 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
                           ProcessGroup* host_group = nullptr,
                           int32_t kv_split_size = 1,
                           int32_t kv_split_rank = 0,
-                          bool enable_host_restore = false);
+                          bool enable_host_restore = false,
+                          std::unique_ptr<BatchMemcpy> batch_memcpy = nullptr);
   ~PrefillLayerwiseKVCache() override;
+
+  // Non-blocking early submission (enqueue metadata + slot fences + start
+  // background HostPool::enter and early H2D on the ordered loader thread).
+  // Always returns a non-null context; call activate() before model execution.
+  std::shared_ptr<PrefillLayerwiseForwardContext> submit_async(
+      const ModelInputParams& params,
+      int64_t block_size,
+      bool expect_push = false);
+  std::shared_ptr<PrefillLayerwiseForwardContext> submit_async(
+      std::vector<int64_t> read_blocks,
+      std::vector<int64_t> write_blocks,
+      bool expect_push = false,
+      uint64_t batch_id = 0);
+
+  // Attach compute stream, wait for HostPool::enter + L0 H2D readiness, and
+  // participate in preparation_group vote. Cancels preparation cleanly on
+  // false.
+  bool activate(const std::shared_ptr<PrefillLayerwiseForwardContext>& context,
+                const Stream* compute_stream,
+                ProcessGroup* preparation_group = nullptr);
 
   // Validate all block ids before changing cache state. Blocks use the same
   // logical ids as the scheduler's Device pool. Reads cover every block that
   // holds prefix tokens, including a partially written boundary block; blocks
   // written only by this batch are not loaded. `write_blocks` lists the blocks
   // whose current-batch rows are saved back to Host.
+  std::shared_ptr<PrefillLayerwiseForwardContext> submit(
+      std::vector<int64_t> read_blocks,
+      std::vector<int64_t> write_blocks,
+      const Stream* compute_stream,
+      bool expect_push = false);
+  std::shared_ptr<PrefillLayerwiseForwardContext> submit(
+      const ModelInputParams& params,
+      int64_t block_size,
+      const Stream* compute_stream,
+      bool expect_push = false);
+  // Every forward rank votes before model/PUSH execution. An empty DP shard
+  // participates in the vote without starting a local KV batch (returning an
+  // engaged optional holding nullptr). A peer rejection cancels scratch
+  // preparation, restores cursor state, and returns std::nullopt.
+  std::optional<std::shared_ptr<PrefillLayerwiseForwardContext>> submit(
+      const ModelInputParams& params,
+      int64_t block_size,
+      const Stream* compute_stream,
+      bool expect_push,
+      ProcessGroup* preparation_group,
+      bool empty_shard = false);
+
+  // Compatibility wrappers delegating to `active_context_`.
   bool begin(std::vector<int64_t> read_blocks,
              std::vector<int64_t> write_blocks,
              const Stream* compute_stream,
@@ -118,9 +305,6 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
              int64_t block_size,
              const Stream* compute_stream,
              bool expect_push = false);
-  // Every forward rank votes before model/PUSH execution. An empty DP shard
-  // participates in the vote without starting a local KV batch. A peer
-  // rejection cancels scratch preparation and retains usable Host data.
   bool begin(const ModelInputParams& params,
              int64_t block_size,
              const Stream* compute_stream,
@@ -141,37 +325,45 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
   uint32_t size() const override;
 
   const std::vector<KVCache>& host_caches() const { return host_pool_.caches_; }
+  const std::vector<KVCache>& slot_caches() const { return slots_; }
+  KVCache layer_cache(const PrefillLayerwiseForwardContext& context,
+                      int64_t layer_index) const;
+  KVCache active_layer_cache(int64_t layer_index) const;
   bool owns_host_pool_restore() const { return host_pool_.local_rank_ == 0; }
   int64_t device_bytes() const { return device_bytes_; }
   int64_t host_bytes() const { return host_pool_.bytes_; }
 
  private:
-  struct InitialHostLoadPlan;
+  friend class PrefillLayerwiseForwardContext;
 
-  bool prepare(std::vector<int64_t> read_blocks,
-               std::vector<int64_t> write_blocks,
-               const Stream* compute_stream,
-               bool expect_push,
-               const ModelInputParams* params,
-               bool metadata_valid);
+  std::shared_ptr<PrefillLayerwiseForwardContext> extract_and_enqueue(
+      const ModelInputParams& params,
+      int64_t block_size,
+      bool expect_push,
+      bool allow_sync_restore,
+      bool stream_valid = true);
+  std::shared_ptr<PrefillLayerwiseForwardContext> enqueue_async(
+      std::vector<int64_t> read_blocks,
+      std::vector<int64_t> write_blocks,
+      bool expect_push,
+      const ModelInputParams* params,
+      bool metadata_valid,
+      uint64_t explicit_batch_id = 0);
+  bool vote_preparation(uint64_t batch_id,
+                        bool local_prepared,
+                        ProcessGroup* preparation_group) const;
+  void loader_loop(torch::Device device);
+  void process_context_loads(
+      const std::shared_ptr<PrefillLayerwiseForwardContext>& context);
+  void resolve_resident_l0_plan(
+      const PrefillLayerwiseForwardContext& context,
+      PrefillLayerwiseForwardContext::InitialHostLoadPlan* plan);
+  void stop_loader_thread();
+  KVCache layer_cache_for_slot(int64_t layer_index, int32_t slot) const;
   void require_usable() const;
-  bool plan_direct_load(const HostBackedKVRestore& direct,
-                        InitialHostLoadPlan& plan) const;
-  bool load_initial_layer(int64_t layer_index, const InitialHostLoadPlan& plan);
-  bool load_layer(int64_t layer_index);
-  bool save_layer(int64_t layer_index);
-  bool save_layer_to_host(int64_t layer_index, const StreamEventPtr& computed);
-  bool copy_layer(int64_t layer_index,
-                  bool load,
-                  const std::vector<int64_t>& blocks,
-                  const InitialHostLoadPlan* direct = nullptr);
-  bool push_layer_complete(int64_t layer_index);
-  bool wait_push_completion(std::optional<int64_t> layer);
-  void cancel_preparation();
-  void leave_host_batch();
-  bool drain();
 
-  std::vector<KVCache>* device_caches_;
+  std::vector<KVCache> slots_;
+  std::vector<char> layer_has_index_;
   PrefillLayerwiseHostPool host_pool_;
   const int32_t kv_split_size_;
   int32_t num_buffers_;
@@ -181,27 +373,30 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
   std::unique_ptr<Stream> load_stream_;
   std::unique_ptr<Stream> save_stream_;
   std::unique_ptr<ThreadPool> copy_workers_;
-  const Stream* compute_stream_ = nullptr;
-  std::vector<std::shared_future<bool>> load_ready_;
-  std::vector<std::shared_future<bool>> save_ready_;
-  std::vector<int64_t> read_blocks_;
-  std::vector<int64_t> write_blocks_;
+
   std::mutex resident_mutex_;
   std::vector<char> resident_valid_;
-  int64_t current_layer_ = -1;
-  int64_t next_load_layer_ = 0;
-  uint64_t restore_batch_id_ = 0;
-  uint64_t read_restore_dependency_ = 0;
-  uint64_t write_restore_dependency_ = 0;
-  bool in_host_batch_ = false;
-  bool host_read_write_overlap_ = false;
-  bool active_ = false;
+
+  std::mutex state_mutex_;
+  int32_t next_slot_cursor_ = 0;
+  std::vector<PrefillLayerwiseForwardContext::SlotFence> slot_fences_;
+  std::weak_ptr<PrefillLayerwiseForwardContext> last_submitted_context_;
+  std::vector<std::weak_ptr<PrefillLayerwiseForwardContext>> in_flight_writers_;
+  std::vector<std::weak_ptr<PrefillLayerwiseForwardContext>>
+      in_flight_contexts_;
+
+  std::mutex sync_mutex_;
+  std::condition_variable sync_cv_;
+
+  std::mutex loader_mutex_;
+  std::condition_variable loader_cv_;
+  std::deque<std::shared_ptr<PrefillLayerwiseForwardContext>> loader_queue_;
+  bool loader_stop_ = false;
+  std::thread loader_thread_;
+
   std::atomic<bool> failed_{false};
-  std::mutex push_mutex_;
-  std::condition_variable push_cv_;
-  std::vector<char> push_completed_layers_;
-  bool expect_push_ = false;
-  bool push_finished_ = true;
+  mutable std::mutex active_context_mutex_;
+  std::shared_ptr<PrefillLayerwiseForwardContext> active_context_;
 };
 
 }  // namespace xllm

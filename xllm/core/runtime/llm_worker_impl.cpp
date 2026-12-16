@@ -365,6 +365,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   const ModelInputParams* forward_params = &input.input_params;
   std::optional<ModelInputParams> prefill_params;
   std::unique_ptr<Stream> prefill_stream;
+  std::shared_ptr<PrefillLayerwiseForwardContext> prefill_context;
   if (prefill_layerwise_kv_cache_ != nullptr) {
     const ParallelArgs& parallel_args = context_.get_parallel_args();
     const bool has_dp = parallel_args.dp_size() > 1;
@@ -381,26 +382,40 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       // The cache borrows the compute stream for the lifetime of this batch.
       prefill_stream = device_.current_stream();
     }
-    if (!prefill_layerwise_kv_cache_->begin(
-            input.input_params,
-            options_.block_size(),
-            prefill_stream.get(),
-            /*expect_push=*/!input.transfer_kv_infos.empty(),
-            preparation_group,
-            empty_shard)) {
-      LOG(ERROR) << "Failed to prepare prefill layerwise KV, batch_id="
-                 << input.input_params.meta.batch_id;
-      return make_failed_output(input.input_params.embedding.request_ids, {});
+    if (input.input_params.prefill_layerwise_context != nullptr &&
+        !empty_shard) {
+      prefill_context = input.input_params.prefill_layerwise_context;
+      prefill_context->mark_consumed();
+      if (!prefill_layerwise_kv_cache_->activate(
+              prefill_context, prefill_stream.get(), preparation_group)) {
+        LOG(ERROR) << "Failed to activate prefill layerwise KV, batch_id="
+                   << input.input_params.meta.batch_id;
+        return make_failed_output(input.input_params.embedding.request_ids, {});
+      }
+    } else {
+      auto submitted = prefill_layerwise_kv_cache_->submit(
+          input.input_params,
+          options_.block_size(),
+          prefill_stream.get(),
+          /*expect_push=*/!input.transfer_kv_infos.empty(),
+          preparation_group,
+          empty_shard);
+      if (!submitted.has_value()) {
+        LOG(ERROR) << "Failed to prepare prefill layerwise KV, batch_id="
+                   << input.input_params.meta.batch_id;
+        return make_failed_output(input.input_params.embedding.request_ids, {});
+      }
+      prefill_context = std::move(*submitted);
     }
-    if (prefill_params.has_value()) {
+    if (prefill_context != nullptr) {
       prefill_params->parallel.layers_per_event = 1;
-      prefill_params->parallel.layer_wise_load_synchronizer =
-          prefill_layerwise_kv_cache_;
+      prefill_params->parallel.layer_wise_load_synchronizer = prefill_context;
+      prefill_params->prefill_layerwise_context = prefill_context;
       forward_params = &*prefill_params;
     }
   }
   auto abort_prefill = folly::makeGuard([&]() {
-    if (!prefill_params.has_value()) {
+    if (prefill_context == nullptr) {
       return;
     }
 #if defined(USE_NPU) || defined(USE_MLU)
@@ -409,8 +424,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     }
 #endif
     // Preserve the original exception while cancelling readers waiting for
-    // missing compute events and draining the owner before stack unwinding.
-    prefill_layerwise_kv_cache_->abort();
+    // missing compute events and draining the context before stack unwinding.
+    prefill_context->abort();
   });
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
@@ -418,6 +433,15 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   // invalid prefill metadata must fail without leaving a sender waiting for
   // computation events from a forward that will never execute.
   if (layer_synchronizer != nullptr) {
+    KVCacheTransfer::PushCompletionCallback push_callback;
+    std::vector<int32_t> push_layer_slots;
+    if (prefill_context != nullptr && !is_spec_draft_) {
+      push_callback = [ctx = prefill_context](std::optional<int64_t> layer,
+                                              bool safe_to_reuse) {
+        ctx->notify_push_completion(layer, safe_to_reuse);
+      };
+      push_layer_slots = prefill_context->layer_slots();
+    }
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
     // Preserve the cancellation hook that releases senders waiting for a
     // layer event when the completion object drains after an exception.
@@ -425,7 +449,9 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                                  context_.get_parallel_args(),
                                                  layer_synchronizer,
-                                                 is_spec_draft_),
+                                                 is_spec_draft_,
+                                                 std::move(push_callback),
+                                                 std::move(push_layer_slots)),
         canonical_request_ids,
         [layer_synchronizer] { layer_synchronizer->abort(); });
 #else
@@ -433,7 +459,9 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                                  context_.get_parallel_args(),
                                                  layer_synchronizer,
-                                                 is_spec_draft_),
+                                                 is_spec_draft_,
+                                                 std::move(push_callback),
+                                                 std::move(push_layer_slots)),
         canonical_request_ids);
 #endif
   }
@@ -504,7 +532,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, *forward_params);
   const double forward_return_ms = forward_timer.elapsed_milliseconds();
-  if (prefill_params.has_value()) {
+  if (prefill_context != nullptr) {
 #if defined(USE_NPU) || defined(USE_MLU)
     if (!model_output.hidden_states.defined() &&
         !model_output.draft_token_ids.defined() &&
@@ -512,7 +540,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       layer_synchronizer->abort();
     }
 #endif
-    CHECK(prefill_layerwise_kv_cache_->finish())
+    CHECK(prefill_context->finish())
         << "Prefill layerwise KV execution/save/PUSH failed; shared cache "
            "buffers cannot be reused, batch_id="
         << input.input_params.meta.batch_id;

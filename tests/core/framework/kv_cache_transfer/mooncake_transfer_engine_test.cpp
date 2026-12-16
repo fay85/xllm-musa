@@ -228,6 +228,7 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
     std::string remote_addr;
     std::vector<BufferTransferMapping> mappings;
     MoveOpcode opcode;
+    std::vector<ByteRegion> regions;
   };
 
   struct PeerCall {
@@ -258,11 +259,11 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
   }
 
   bool move_memory_regions(const std::string& remote_addr,
-                           const std::vector<ByteRegion>& /*regions*/,
+                           const std::vector<ByteRegion>& regions,
                            MoveOpcode opcode,
                            bool* unsafe = nullptr,
                            MoveObservation* = nullptr) override {
-    move_calls.emplace_back(MoveCall{remote_addr, {}, opcode});
+    move_calls.emplace_back(MoveCall{remote_addr, {}, opcode, regions});
     if (unsafe != nullptr) {
       *unsafe = move_unsafe;
     }
@@ -3765,6 +3766,214 @@ TEST(MooncakeKVCacheTransferDefaultTest, PushStopsAfterLayerFailure) {
         }
         EXPECT_TRUE(core.set_cache_peer(remote, CachePeerMode::ABSENT).ok());
         // Match the isolated NPU round-trip test: ADXL owns process threads.
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+      }()),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+TEST(MooncakeKVCacheTransferDefaultTest,
+     PushRemapsDynamicLayerSlotsAndIsolatesCallbacks) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "NPU device is required for the layer synchronizer.";
+  }
+  ScopedIntraHostNpuTransferEnv env;
+  ASSERT_TRUE(env.ok());
+
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      ([&] {
+        Device device(/*device_id=*/0);
+        device.set_device();
+        MooncakeTransferEngineCore& core =
+            MooncakeTransferEngineCore::get_instance();
+        ASSERT_TRUE(core.initialize(/*listen_port=*/0, device.unwrap()));
+
+        constexpr int64_t kLayers = 4;
+        constexpr int32_t kPhysicalSlots = 3;
+        const std::vector<int32_t> kStaticSlots{0, 1, 2, 1};
+        const std::array<std::pair<KVCacheTensorRole::Value, const char*>, 3>
+            kRoles{{
+                {KVCacheTensorRole::KEY, "key"},
+                {KVCacheTensorRole::INDEX, "index"},
+                {KVCacheTensorRole::INDEX_SCALE, "index_scale"},
+            }};
+
+        // Build local (aliased slots 0,1,2,1) and remote (distinct buffers)
+        // manifests covering KEY + INDEX + INDEX_SCALE across 4 layers.
+        WorkerCacheLayoutManifest local =
+            make_peer_manifest("push-source", "push-source-incarnation", 1);
+        const CacheTensorManifest base_tensor = local.tensors.front();
+        local.tensors.clear();
+        WorkerCacheLayoutManifest remote = local;
+        remote.addr = core.addr();
+        remote.incarnation_id = "push-destination-incarnation";
+
+        for (int64_t layer_id = 0; layer_id < kLayers; ++layer_id) {
+          const int32_t static_slot =
+              kStaticSlots[static_cast<size_t>(layer_id)];
+          for (size_t r = 0; r < kRoles.size(); ++r) {
+            CacheTensorManifest lt = base_tensor;
+            lt.layer_id = layer_id;
+            lt.role = static_cast<int32_t>(kRoles[r].first);
+            lt.mooncake_buffer_id =
+                static_cast<int64_t>(static_slot) * 3 + static_cast<int64_t>(r);
+            lt.shard.spans[0].logical_tensor = kRoles[r].second;
+            local.tensors.emplace_back(lt);
+
+            CacheTensorManifest rt = lt;
+            rt.mooncake_buffer_id =
+                100 + layer_id * 3 + static_cast<int64_t>(r);
+            remote.tensors.emplace_back(std::move(rt));
+          }
+        }
+        ASSERT_TRUE(core.set_local_cache_layout(local).ok());
+        ASSERT_TRUE(core.set_cache_peer(remote, CachePeerMode::ACTIVE).ok());
+
+        auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+            /*listen_port=*/0, torch::Device(torch::kCPU));
+        RecordingMooncakeTransferEngine* observer = engine.get();
+        MooncakeKVCacheTransferDefault transfer(/*device_id=*/0,
+                                                /*listen_port=*/0,
+                                                torch::Device(torch::kCPU),
+                                                /*model_type=*/"test",
+                                                std::move(engine));
+
+        std::vector<IndexedKVCacheTensors> slot_tensors(kPhysicalSlots);
+        for (int32_t slot = 0; slot < kPhysicalSlots; ++slot) {
+          slot_tensors[slot].kv_cache_tensors.key_cache =
+              torch::zeros({2, 1, 1}, torch::kUInt8);
+          slot_tensors[slot].index_cache =
+              torch::zeros({2, 1, 1}, torch::kUInt8);
+          slot_tensors[slot].index_cache_scale =
+              torch::zeros({2, 1, 1}, torch::kUInt8);
+        }
+        std::vector<KVCache> caches;
+        caches.reserve(kLayers);
+        for (int64_t layer = 0; layer < kLayers; ++layer) {
+          caches.emplace_back(
+              slot_tensors[kStaticSlots[static_cast<size_t>(layer)]]);
+        }
+        transfer.register_kv_cache(caches, KVCacheShape(), torch::kUInt8);
+
+        KVCacheTransfer::KVCacheInfo info;
+        info.dst_addr = remote.addr;
+        info.request_ids = {"req-1"};
+        KVTransferMapping mapping;
+        mapping.group_id = cache_group_id(BlockType::KV);
+        mapping.local_ids = {0};
+        mapping.remote_ids = {1};
+        info.mappings.emplace_back(std::move(mapping));
+        std::unordered_map<std::string, KVCacheTransfer::KVCacheInfo> infos;
+        infos.emplace(remote.addr, std::move(info));
+
+        std::shared_ptr<KVPushSynchronizerImpl> synchronizer =
+            std::make_shared<KVPushSynchronizerImpl>(kLayers);
+        for (int64_t layer_id = 0; layer_id < kLayers; ++layer_id) {
+          ASSERT_TRUE(synchronizer->record_event(layer_id, /*device_index=*/0));
+        }
+
+        std::vector<std::pair<int64_t, bool>> global_events;
+        transfer.set_push_completion_callback(
+            [&](std::optional<int64_t> layer, bool safe) {
+              ASSERT_TRUE(layer.has_value());
+              global_events.emplace_back(*layer, safe);
+            });
+
+        const auto extract_local_ids =
+            [](const RecordingMooncakeTransferEngine::MoveCall& call) {
+              std::vector<uint64_t> ids;
+              for (const ByteRegion& r : call.regions) {
+                ids.push_back(r.local_buffer_id);
+              }
+              std::sort(ids.begin(), ids.end());
+              return ids;
+            };
+        const auto extract_remote_ids =
+            [](const RecordingMooncakeTransferEngine::MoveCall& call) {
+              std::vector<uint64_t> ids;
+              for (const ByteRegion& r : call.regions) {
+                ids.push_back(r.remote_buffer_id);
+              }
+              std::sort(ids.begin(), ids.end());
+              return ids;
+            };
+
+        // Push 1: static slots {0, 1, 2, 1} with per-push callback A.
+        std::vector<std::pair<int64_t, bool>> cb_a_events;
+        observer->move_calls.clear();
+        auto res1 = transfer.push_kv_blocks(
+            infos,
+            synchronizer,
+            /*is_spec_draft=*/false,
+            /*kv_split_rank=*/0,
+            /*kv_split_size=*/1,
+            [&](std::optional<int64_t> layer, bool safe) {
+              ASSERT_TRUE(layer.has_value());
+              cb_a_events.emplace_back(*layer, safe);
+            },
+            kStaticSlots);
+        EXPECT_TRUE(res1.empty());
+        EXPECT_TRUE(global_events.empty());
+        EXPECT_EQ(cb_a_events.size(), 4U);
+        ASSERT_EQ(observer->move_calls.size(), 4U);
+        EXPECT_EQ(extract_local_ids(observer->move_calls[0]),
+                  (std::vector<uint64_t>{0, 1, 2}));
+        EXPECT_EQ(extract_local_ids(observer->move_calls[1]),
+                  (std::vector<uint64_t>{3, 4, 5}));
+        EXPECT_EQ(extract_local_ids(observer->move_calls[2]),
+                  (std::vector<uint64_t>{6, 7, 8}));
+        EXPECT_EQ(extract_local_ids(observer->move_calls[3]),
+                  (std::vector<uint64_t>{3, 4, 5}));
+
+        // Push 2: rotated slots {0, 2, 1, 2} with per-push callback B.
+        std::vector<std::pair<int64_t, bool>> cb_b_events;
+        observer->move_calls.clear();
+        auto res2 = transfer.push_kv_blocks(
+            infos,
+            synchronizer,
+            /*is_spec_draft=*/false,
+            /*kv_split_rank=*/0,
+            /*kv_split_size=*/1,
+            [&](std::optional<int64_t> layer, bool safe) {
+              ASSERT_TRUE(layer.has_value());
+              cb_b_events.emplace_back(*layer, safe);
+            },
+            std::vector<int32_t>{0, 2, 1, 2});
+        EXPECT_TRUE(res2.empty());
+        EXPECT_TRUE(global_events.empty());
+        EXPECT_EQ(cb_a_events.size(), 4U);
+        EXPECT_EQ(cb_b_events.size(), 4U);
+        ASSERT_EQ(observer->move_calls.size(), 4U);
+        EXPECT_EQ(extract_local_ids(observer->move_calls[0]),
+                  (std::vector<uint64_t>{0, 1, 2}));
+        EXPECT_EQ(extract_local_ids(observer->move_calls[1]),
+                  (std::vector<uint64_t>{6, 7, 8}));
+        EXPECT_EQ(extract_local_ids(observer->move_calls[2]),
+                  (std::vector<uint64_t>{3, 4, 5}));
+        EXPECT_EQ(extract_local_ids(observer->move_calls[3]),
+                  (std::vector<uint64_t>{6, 7, 8}));
+        // Remote buffer ids remain unchanged for every layer.
+        for (int64_t layer = 0; layer < kLayers; ++layer) {
+          const uint64_t base = static_cast<uint64_t>(100 + layer * 3);
+          EXPECT_EQ(extract_remote_ids(observer->move_calls[layer]),
+                    (std::vector<uint64_t>{base, base + 1, base + 2}));
+        }
+
+        // Push 3: empty per-push callback falls back to global callback.
+        observer->move_calls.clear();
+        auto res3 = transfer.push_kv_blocks(infos,
+                                            synchronizer,
+                                            /*is_spec_draft=*/false,
+                                            /*kv_split_rank=*/0,
+                                            /*kv_split_size=*/1);
+        EXPECT_TRUE(res3.empty());
+        EXPECT_EQ(global_events.size(), 4U);
+        ASSERT_EQ(observer->move_calls.size(), 4U);
+        EXPECT_EQ(extract_local_ids(observer->move_calls[1]),
+                  (std::vector<uint64_t>{3, 4, 5}));
+
+        EXPECT_TRUE(core.set_cache_peer(remote, CachePeerMode::ABSENT).ok());
         _exit(::testing::Test::HasFailure() ? 1 : 0);
       }()),
       ::testing::ExitedWithCode(0),

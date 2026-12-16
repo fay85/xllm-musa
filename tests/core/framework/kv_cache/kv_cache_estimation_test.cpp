@@ -163,29 +163,39 @@ TEST(KVCacheEstimationTest, PrefillLayerwiseCapacityCountsPhysicalIndexSlots) {
             3 * (with_index.block_size() * with_index.slot_size() +
                  with_index.index_block_size()));
 #if defined(USE_MLU) || defined(USE_NPU)
-  // FSFS maps index data to the resident slot and only the second shared
-  // slot. The first shared slot holds layers 1 and 3, which reuse top-k.
+  // Dynamic layer_slots rotation lets any streaming layer (l >= 1) land on any
+  // shared slot, so FSFS allocates index on the resident slot and all shared
+  // slots (3 physical index slots), while FSSS only needs the resident slot.
   index_args.model_type("glm_moe_dsa").index_topk(8).index_topk_pattern("FSFS");
   const KVCacheCapacity shared_index =
       estimate_kv_cache_capacity(index_args, options);
   EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
                 index_args, shared_index, /*num_buffers=*/2),
             3 * shared_index.block_size() * shared_index.slot_size() +
-                2 * shared_index.index_block_size());
+                3 * shared_index.index_block_size());
+  ModelArgs resident_only_index_args = index_args;
+  resident_only_index_args.index_topk_pattern("FSSS");
+  const KVCacheCapacity resident_only_index =
+      estimate_kv_cache_capacity(resident_only_index_args, options);
+  EXPECT_EQ(
+      prefill_layerwise_device_block_size_in_bytes(
+          resident_only_index_args, resident_only_index, /*num_buffers=*/2),
+      3 * resident_only_index.block_size() * resident_only_index.slot_size() +
+          1 * resident_only_index.index_block_size());
   options.indexer_cache_dtype = "int8";
   const KVCacheCapacity quantized_index =
       estimate_kv_cache_capacity(index_args, options);
   EXPECT_TRUE(quantized_index.enable_indexer_cache_quant());
   EXPECT_EQ(quantized_index.scale_slot_size(), 0);
   // Quantized index block bytes already include the per-token scale. The
-  // FSFS layout needs this complete footprint in two physical index slots.
+  // FSFS layout needs this complete footprint in all three physical slots.
   EXPECT_EQ(quantized_index.index_block_size(),
             options.block_size * (index_args.index_head_dim() +
                                   static_cast<int64_t>(sizeof(float))));
   EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
                 index_args, quantized_index, /*num_buffers=*/2),
             3 * quantized_index.block_size() * quantized_index.slot_size() +
-                2 * quantized_index.index_block_size());
+                3 * quantized_index.index_block_size());
 #endif
 }
 

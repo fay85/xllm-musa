@@ -588,14 +588,13 @@ Master::Master(const Options& options, EngineType type)
           !EPLBConfig::get_instance().enable_eplb() &&
           !options_.host_cache_enabled() && !options_.cache_store_enabled() &&
           !options_.enable_forward_interruption() &&
-          kv_cache_config.prefill_layerwise_num_buffers() == 0 &&
           !(options_.enable_prefix_cache() &&
             kv_cache_config.enable_in_batch_prefix_cache());
       if (!supported) {
         options_.enable_schedule_overlap(false);
         LOG(WARNING)
             << "PD Prefill schedule overlap requires PUSH and no EPLB, "
-               "Host cache/Store, layerwise KV, in-batch prefix publication, "
+               "Host cache/Store, in-batch prefix publication, "
                "or forward interruption; using synchronous Prefill.";
       }
     }

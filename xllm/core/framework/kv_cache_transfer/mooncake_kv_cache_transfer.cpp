@@ -391,12 +391,31 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
   // id per allocation while preserving every logical layer's manifest entry.
   std::unordered_map<void*, std::pair<RegisteredBufferDesc, uint64_t>>
       physical_buffers;
+  std::unordered_map<void*, int32_t> slot_id_by_first_ptr;
+  std::vector<int32_t> layer_static_slot;
+  std::vector<std::vector<int64_t>> slot_role_buf_ids;
+  std::vector<int32_t> buf_id_to_role;
+  std::unordered_map<void*, int64_t> registered_ptr_to_buf_id;
+  if (!is_spec_draft) {
+    layer_static_slot.resize(static_cast<size_t>(num_layers), -1);
+  }
   for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
     const std::vector<KVCacheTensor> transfer_tensors =
         get_mooncake_tensors(kv_caches[static_cast<size_t>(layer_id)]);
     std::vector<RegisteredBufferDesc>& layer_buffers =
         layout.layers[static_cast<size_t>(layer_id)];
     layer_buffers.reserve(transfer_tensors.size());
+    int32_t physical_slot_id = -1;
+    if (!is_spec_draft && !transfer_tensors.empty()) {
+      void* first_ptr = transfer_tensors.front().tensor.data_ptr();
+      const auto [slot_it, slot_inserted] = slot_id_by_first_ptr.emplace(
+          first_ptr, static_cast<int32_t>(slot_role_buf_ids.size()));
+      physical_slot_id = slot_it->second;
+      if (slot_inserted) {
+        slot_role_buf_ids.emplace_back();
+      }
+      layer_static_slot[static_cast<size_t>(layer_id)] = physical_slot_id;
+    }
     for (const KVCacheTensor& cache_tensor : transfer_tensors) {
       const torch::Tensor& tensor = cache_tensor.tensor;
       CHECK(tensor.defined() && tensor.numel() > 0)
@@ -433,6 +452,24 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
         ++layout.total_buf_cnt;
       }
       const int64_t buffer_id = desc.buf_id;
+      if (!is_spec_draft) {
+        const int32_t role_val = static_cast<int32_t>(
+            static_cast<KVCacheTensorRole::Value>(cache_tensor.role));
+        CHECK_GE(role_val, 0);
+        if (physical_slot_id >= 0) {
+          auto& role_table =
+              slot_role_buf_ids[static_cast<size_t>(physical_slot_id)];
+          if (static_cast<size_t>(role_val) >= role_table.size()) {
+            role_table.resize(static_cast<size_t>(role_val) + 1, -1);
+          }
+          role_table[static_cast<size_t>(role_val)] = buffer_id;
+        }
+        if (buffer_id >= static_cast<int64_t>(buf_id_to_role.size())) {
+          buf_id_to_role.resize(static_cast<size_t>(buffer_id) + 1, -1);
+        }
+        buf_id_to_role[static_cast<size_t>(buffer_id)] = role_val;
+        registered_ptr_to_buf_id.emplace(tensor.data_ptr(), buffer_id);
+      }
       layer_buffers.emplace_back(std::move(desc));
       layout.group_ids.emplace(cache_tensor.group_id);
       if (pending_registration_context_.has_value()) {
@@ -488,6 +525,10 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
     num_layers_ = num_layers;
     has_v_cache_ = has_v_cache;
     main_layout_ = layout;
+    main_layer_static_slot_ = std::move(layer_static_slot);
+    main_slot_role_buf_ids_ = std::move(slot_role_buf_ids);
+    main_buf_id_to_role_ = std::move(buf_id_to_role);
+    main_registered_ptr_to_buf_id_ = std::move(registered_ptr_to_buf_id);
   } else {
     spec_layout_ = layout;
   }
@@ -551,6 +592,128 @@ void MooncakeKVCacheTransferDefault::register_kv_cache_spec(
   CHECK(main_layout_.registered)
       << "Main KV cache must be registered before spec draft KV cache.";
   register_kv_cache(kv_caches, kv_cache_shape, dtype);
+}
+
+void MooncakeKVCacheTransferDefault::register_prefill_layerwise_slots(
+    const std::vector<xllm::KVCache>& slot_caches,
+    const KVCacheShape& kv_cache_shape) {
+  CHECK(main_layout_.registered)
+      << "Main KV cache must be registered before prefill layerwise slots.";
+  CHECK(!spec_layout_.registered)
+      << "Prefill layerwise slots must be registered before spec draft cache.";
+  if (main_slot_role_buf_ids_.size() < slot_caches.size()) {
+    main_slot_role_buf_ids_.resize(slot_caches.size());
+  }
+  const int64_t ssm_checkpoint_stride =
+      kv_cache_shape.linear_ssm_checkpoint_stride();
+  const int64_t replicated_block_pages =
+      kv_cache_shape.replicated_block_pages();
+  const bool npu = Platform::is_npu() && device_.is_privateuseone();
+
+  std::vector<void*> addrs;
+  std::vector<size_t> lens;
+  std::vector<uint64_t> buf_bytes;
+  std::unordered_map<void*, torch::Tensor> host_caches;
+
+  for (size_t slot_id = 0; slot_id < slot_caches.size(); ++slot_id) {
+    auto& role_table = main_slot_role_buf_ids_[slot_id];
+    for (const KVCacheTensor& cache_tensor :
+         get_mooncake_tensors(slot_caches[slot_id])) {
+      const torch::Tensor& tensor = cache_tensor.tensor;
+      if (!tensor.defined() || tensor.numel() == 0) {
+        continue;
+      }
+      const int32_t role_val = static_cast<int32_t>(
+          static_cast<KVCacheTensorRole::Value>(cache_tensor.role));
+      CHECK_GE(role_val, 0);
+      if (static_cast<size_t>(role_val) >= role_table.size()) {
+        role_table.resize(static_cast<size_t>(role_val) + 1, -1);
+      }
+      const auto existing =
+          main_registered_ptr_to_buf_id_.find(tensor.data_ptr());
+      if (existing != main_registered_ptr_to_buf_id_.end()) {
+        role_table[static_cast<size_t>(role_val)] = existing->second;
+        continue;
+      }
+      const int64_t buffer_id =
+          main_layout_.offset + main_layout_.total_buf_cnt++;
+      if (npu && tensor.device().is_cpu()) {
+        host_caches.emplace(tensor.data_ptr(), tensor);
+      }
+      add_buf(tensor,
+              addrs,
+              lens,
+              buf_bytes,
+              physical_rows_per_resource(cache_tensor.role,
+                                         replicated_block_pages,
+                                         ssm_checkpoint_stride));
+      main_registered_ptr_to_buf_id_.emplace(tensor.data_ptr(), buffer_id);
+      role_table[static_cast<size_t>(role_val)] = buffer_id;
+      if (buffer_id >= static_cast<int64_t>(main_buf_id_to_role_.size())) {
+        main_buf_id_to_role_.resize(static_cast<size_t>(buffer_id) + 1, -1);
+      }
+      main_buf_id_to_role_[static_cast<size_t>(buffer_id)] = role_val;
+    }
+  }
+
+  if (!addrs.empty()) {
+    if (!mooncake_te_->register_memory(std::move(addrs),
+                                       std::move(lens),
+                                       buf_bytes,
+                                       std::move(host_caches))) {
+      LOG(FATAL) << "register_prefill_layerwise_slots failed";
+    }
+    LOG(INFO) << "register_prefill_layerwise_slots registered "
+              << buf_bytes.size() << " extra physical slot buffer(s).";
+  }
+}
+
+bool MooncakeKVCacheTransferDefault::remap_layer_slot_regions(
+    int64_t layer_index,
+    const std::vector<int32_t>& layer_slots,
+    std::vector<ByteRegion>* regions) const {
+  CHECK(regions != nullptr);
+  if (layer_slots.size() != static_cast<size_t>(main_layout_.num_layers) ||
+      layer_index < 0 || layer_index >= main_layout_.num_layers) {
+    LOG(ERROR) << "Invalid layer_slots size=" << layer_slots.size()
+               << ", expected=" << main_layout_.num_layers
+               << ", layer=" << layer_index;
+    return false;
+  }
+  const int32_t target_slot = layer_slots[static_cast<size_t>(layer_index)];
+  if (target_slot < 0 ||
+      static_cast<size_t>(target_slot) >= main_slot_role_buf_ids_.size()) {
+    LOG(ERROR) << "Target physical slot out of range: slot=" << target_slot
+               << ", slot_count=" << main_slot_role_buf_ids_.size()
+               << ", layer=" << layer_index;
+    return false;
+  }
+  if (static_cast<size_t>(layer_index) < main_layer_static_slot_.size() &&
+      target_slot ==
+          main_layer_static_slot_[static_cast<size_t>(layer_index)]) {
+    return true;
+  }
+  const auto& target_roles =
+      main_slot_role_buf_ids_[static_cast<size_t>(target_slot)];
+  for (ByteRegion& region : *regions) {
+    if (region.local_buffer_id >= main_buf_id_to_role_.size()) {
+      LOG(ERROR) << "Unknown local_buffer_id=" << region.local_buffer_id
+                 << " during layer slot remap, layer=" << layer_index;
+      return false;
+    }
+    const int32_t role =
+        main_buf_id_to_role_[static_cast<size_t>(region.local_buffer_id)];
+    if (role < 0 || static_cast<size_t>(role) >= target_roles.size() ||
+        target_roles[static_cast<size_t>(role)] < 0) {
+      LOG(ERROR) << "Target slot missing registered buffer for role=" << role
+                 << ", target_slot=" << target_slot
+                 << ", layer=" << layer_index;
+      return false;
+    }
+    region.local_buffer_id =
+        static_cast<uint64_t>(target_roles[static_cast<size_t>(role)]);
+  }
+  return true;
 }
 
 void MooncakeKVCacheTransferDefault::add_buf(const torch::Tensor& tensor,
@@ -834,7 +997,9 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
     bool is_spec_draft,
     int32_t kv_split_rank,
-    int32_t kv_split_size) {
+    int32_t kv_split_size,
+    const PushCompletionCallback& completion_callback,
+    const std::vector<int32_t>& layer_slots) {
   const BufLayout& layout = is_spec_draft ? spec_layout_ : main_layout_;
   CHECK(layout.registered) << "KV cache is not registered.";
   const int64_t num_layers = layout.num_layers;
@@ -870,7 +1035,7 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
         }
       }
       if (!is_spec_draft) {
-        notify_push_completion(layer_index, false);
+        notify_push_completion(layer_index, false, completion_callback);
       }
       continue;
     }
@@ -898,6 +1063,14 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
       if (regions.empty()) {
         continue;
       }
+      if (!is_spec_draft && !layer_slots.empty() &&
+          !remap_layer_slot_regions(layer_index, layer_slots, &regions)) {
+        LOG(ERROR) << "Remap KV byte regions failed, layer=" << layer_index
+                   << ", destination=" << kv_info.dst_addr;
+        observations.at(key).failure_stage = "slot_remap";
+        failed_keys.insert(key);
+        continue;
+      }
       bool unsafe = false;
       const bool success = mooncake_te_->move_memory_regions(
           kv_info.dst_addr,
@@ -917,7 +1090,7 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
       }
     }
     if (!is_spec_draft) {
-      notify_push_completion(layer_index, layer_safe);
+      notify_push_completion(layer_index, layer_safe, completion_callback);
     }
   }
   std::vector<KVTransferTaskResult> results;
