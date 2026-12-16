@@ -61,4 +61,14 @@ inline bool is_pd_prefill_only(const OptionsType& options) {
   return is_pd_prefill_role(options) && !options.enable_pd_ooc();
 }
 
+// Model graph precapture after KV transfer setup is opt-in and limited to
+// dedicated PD decode workers, independent of the executor's graph setting.
+inline bool should_precapture_pd_decode_graphs(bool enable_disagg_pd,
+                                               bool enable_pd_ooc,
+                                               InstanceRole instance_role,
+                                               bool env_enabled) {
+  return enable_disagg_pd && !enable_pd_ooc &&
+         instance_role == InstanceRole::DECODE && env_enabled;
+}
+
 }  // namespace xllm
