@@ -963,6 +963,9 @@ TEST_F(BangcGdnTest, MluGraphCaptureAndDynamicPaddingReplay) {
                                                  init,
                                                  GdnPhase::VERIFY,
                                                  /*fixed_query=*/kWidth);
+  // Exercise native int32 graph indices against the int64 eager reference.
+  cids = cids.to(torch::kInt32);
+  slots = slots.to(torch::kInt32);
   Sync();
   torch::Tensor eager_out_cpu = eager_out.cpu().clone();
   torch::Tensor eager_res_cpu = eager_res->cpu().clone();
@@ -1013,8 +1016,8 @@ TEST_F(BangcGdnTest, MluGraphCaptureAndDynamicPaddingReplay) {
     ssm_cache.zero_();
     conv_cache.select(0, 0).fill_(3.0f);
     ssm_cache.narrow(0, 0, kWidth).fill_(7.0f);
-    cids.copy_(torch::tensor({1, 0}, i64_mlu));
-    slots.copy_(torch::tensor({{2, 3}, {0, 0}}, i64_mlu));
+    cids.copy_(torch::tensor({1, 0}, i32_mlu));
+    slots.copy_(torch::tensor({{2, 3}, {0, 0}}, i32_mlu));
     graph.replay();
   }
   capture_stream.synchronize();

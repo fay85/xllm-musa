@@ -35,13 +35,18 @@ JoyaiSparseMoEBlockImpl::JoyaiSparseMoEBlockImpl(
     const std::shared_ptr<Stream>& routed_comm_stream,
     const std::shared_ptr<Stream>& shared_compute_stream,
     const std::string& module_prefix)
-    : DeepseekV32SparseMoEBlockImpl(model_args,
-                                    quant_args,
-                                    parallel_args,
-                                    options,
-                                    routed_comm_stream,
-                                    shared_compute_stream,
-                                    module_prefix),
+    : DeepseekV32SparseMoEBlockImpl(
+          parallel_args,
+          FusedMoE(model_args,
+                   FusedMoEArgs{.is_gated = true,
+                                .enable_result_reduction = false,
+                                .module_prefix = module_prefix,
+                                .enable_mega_moe = true},
+                   quant_args,
+                   parallel_args,
+                   options,
+                   routed_comm_stream,
+                   shared_compute_stream)),
       hidden_size_(model_args.hidden_size()),
       route_scale_(static_cast<double>(model_args.routed_scaling_factor())) {
   joyai_fused_router_eligible_ =
@@ -187,6 +192,11 @@ torch::Tensor JoyaiSparseMoEBlockImpl::forward_dp_local_shared(
   ProcessGroup* routed_group = routed_pg();
 
   torch::Tensor x_local = prep.ffn_in.slice(0, 0, local_token_num);
+  if (prep.skip_local.defined() && prep.skip_local.size(0) == local_token_num) {
+    if (auto mega_out = moe_->try_forward_dp_local(x_local, dp_tokens)) {
+      return *mega_out + prep.skip_local;
+    }
+  }
   torch::Tensor x_global = gather_in(prep, input_params);
   std::optional<FusedMoEImpl::RouteInfo> route = maybe_joyai_route(x_global);
   torch::Tensor routed_out = moe_->forward_experts(

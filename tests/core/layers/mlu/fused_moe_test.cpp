@@ -53,8 +53,9 @@ class GroupedGemmReferenceMoEImpl final : public FusedMoEImpl {
   using FusedMoEImpl::FusedMoEImpl;
 
   void load_state_dict(const StateDict& state_dict) override {
-    load_experts(state_dict.get_dict_with_prefix("experts."));
-    prepare_scale_layout();
+    experts_->load_state_dict(state_dict.get_dict_with_prefix("experts."),
+                              std::nullopt,
+                              /*pack=*/false);
   }
 };
 

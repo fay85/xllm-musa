@@ -1,0 +1,386 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+ * Licensed under the Apache License, Version 2.0. */
+#pragma once
+#include "common.h"
+#include "common_592.mluh"
+
+namespace xllm66 {
+namespace combine_detail {
+
+constexpr int32_t kNumIpus = 32;
+
+__mlu_func__ inline void p3_add_cvt_bf16(
+    bfloat16_t* dst, const float* src0, const float* src1, int32_t size) {
+  __asm__ __volatile__(
+      "add.nram.crn.bf16.f32 [%[dst]], [%[src0]], [%[src1]], %[size];\n\t"
+      :: [dst] "r"(dst), [src0] "r"(src0), [src1] "r"(src1), [size] "r"(size)
+      : "memory");
+}
+
+__mlu_func__ inline void p3_muladd_cvt_bf16(
+    bfloat16_t* dst, const float* src0, float rw, const float* src2, int32_t size) {
+  __asm__ __volatile__(
+      "muladd.nram.crn.bf16.f32 [%[dst]], [%[src0]], %[src1], [%[src2]], %[size], %[size];\n\t"
+      :: [dst] "r"(dst), [src0] "r"(src0), [src1] "r"(rw), [src2] "r"(src2), [size] "r"(size)
+      : "memory");
+}
+
+template <bool kHasSh>
+__mlu_func__ inline void combine_one_token_fp32(
+    bfloat16_t* dst,
+    const bfloat16_t* in_b,
+    int32_t ro,
+    int32_t nh,
+    int32_t sh_row,
+    const float* rws,
+    float* nr_acc,
+    float* nr_tmp,
+    const float* nr_zero,
+    int32_t cols) {
+  if constexpr (!kHasSh) {
+    if (nh == 1) {
+      const float rw0 = __load_nram(rws + 0);
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro) * cols, cols);
+      p3_muladd_cvt_bf16(dst, nr_tmp, rw0, nr_zero, cols);
+    } else if (nh == 2) {
+      const float rw0 = __load_nram(rws + 0);
+      const float rw1 = __load_nram(rws + 1);
+      __bang_bfloat162float(nr_acc, in_b + static_cast<int64_t>(ro) * cols, cols);
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro + 1) * cols, cols);
+      __bang_mul_scalar(nr_acc, nr_acc, rw0, cols);
+      p3_muladd_cvt_bf16(dst, nr_tmp, rw1, nr_acc, cols);
+    } else if (nh == 0) {
+      __bang_write_value(reinterpret_cast<uint16_t*>(dst), cols, static_cast<uint16_t>(0));
+    } else {
+      const float rw0 = __load_nram(rws + 0);
+      __bang_bfloat162float(nr_acc, in_b + static_cast<int64_t>(ro) * cols, cols);
+      __bang_mul_scalar(nr_acc, nr_acc, rw0, cols);
+      for (int32_t s = 1; s + 1 < nh; ++s) {
+        const float rws_s = __load_nram(rws + s);
+        __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro + s) * cols, cols);
+        __bang_fusion(FUSION_FMA, nr_acc, nr_tmp, rws_s, nr_acc, cols, cols);
+      }
+      const float rw_last = __load_nram(rws + nh - 1);
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro + nh - 1) * cols, cols);
+      p3_muladd_cvt_bf16(dst, nr_tmp, rw_last, nr_acc, cols);
+    }
+  } else {
+    if (nh == 1) {
+      const float rw0 = __load_nram(rws + 0);
+      __bang_bfloat162float(nr_acc, in_b + static_cast<int64_t>(sh_row) * cols, cols);
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro) * cols, cols);
+      p3_muladd_cvt_bf16(dst, nr_tmp, rw0, nr_acc, cols);
+    } else if (nh == 2) {
+      const float rw0 = __load_nram(rws + 0);
+      const float rw1 = __load_nram(rws + 1);
+      __bang_bfloat162float(nr_acc, in_b + static_cast<int64_t>(ro) * cols, cols);
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro + 1) * cols, cols);
+      __bang_mul_scalar(nr_acc, nr_acc, rw0, cols);
+      __bang_fusion(FUSION_FMA, nr_acc, nr_tmp, rw1, nr_acc, cols, cols);
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(sh_row) * cols, cols);
+      p3_add_cvt_bf16(dst, nr_acc, nr_tmp, cols);
+    } else if (nh == 0) {
+      __memcpy_async(dst, in_b + static_cast<int64_t>(sh_row) * cols, cols * 2, NRAM2NRAM);
+    } else {
+      const float rw0 = __load_nram(rws + 0);
+      __bang_bfloat162float(nr_acc, in_b + static_cast<int64_t>(ro) * cols, cols);
+      __bang_mul_scalar(nr_acc, nr_acc, rw0, cols);
+      for (int32_t s = 1; s < nh; ++s) {
+        const float rws_s = __load_nram(rws + s);
+        __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(ro + s) * cols, cols);
+        __bang_fusion(FUSION_FMA, nr_acc, nr_tmp, rws_s, nr_acc, cols, cols);
+      }
+      __bang_bfloat162float(nr_tmp, in_b + static_cast<int64_t>(sh_row) * cols, cols);
+      p3_add_cvt_bf16(dst, nr_acc, nr_tmp, cols);
+    }
+  }
+}
+
+__mlu_func__ inline void zero_fill_range(
+    bfloat16_t* __restrict__ moe_out,
+    int32_t out_beg,
+    int32_t out_end,
+    int32_t D,
+    int8_t* nr_arena) {
+  if (out_beg >= out_end) return;
+  constexpr int32_t kZeroRows = 16;
+  const int32_t row_bytes = D * 2;
+  uint16_t* zbuf = reinterpret_cast<uint16_t*>(nr_arena);
+  const int32_t total_rows = out_end - out_beg;
+  const int32_t init_rows = (total_rows < kZeroRows) ? total_rows : kZeroRows;
+  __bang_write_value(zbuf, init_rows * D, static_cast<uint16_t>(0));
+  sync_simd_to_io1();
+  for (int32_t r = out_beg; r < out_end; r += kZeroRows) {
+    const int32_t cnt = (r + kZeroRows <= out_end) ? kZeroRows : (out_end - r);
+    store_1d_io1(moe_out + static_cast<int64_t>(r) * D, zbuf, static_cast<uint32_t>(cnt * row_bytes));
+  }
+  __sync_io();
+}
+
+__mlu_func__ inline void map_out_row_nram(
+    int32_t out_row,
+    int32_t direct_unpacked,
+    const int32_t* nr_rank_n,
+    const int32_t* nr_rank_off,
+    int32_t ep_rank,
+    int32_t T_local,
+    int32_t T_pad,
+    bool has_sh_ptr,
+    bool& is_pad,
+    int32_t& compact_t,
+    bool& has_sh,
+    int32_t& sh_idx) {
+  if (direct_unpacked != 0) {
+    is_pad = false;
+    compact_t = out_row;
+    has_sh = (has_sh_ptr && out_row < T_local);
+    sh_idx = out_row;
+  } else {
+    const int32_t r = static_cast<int32_t>(static_cast<uint32_t>(out_row) / static_cast<uint32_t>(T_pad));
+    const int32_t lt = out_row - r * T_pad;
+    if (lt >= __load_nram(nr_rank_n + r)) {
+      is_pad = true;
+      compact_t = 0;
+      has_sh = false;
+      sh_idx = 0;
+    } else {
+      is_pad = false;
+      compact_t = __load_nram(nr_rank_off + r) + lt;
+      has_sh = (has_sh_ptr && r == ep_rank && lt < T_local);
+      sh_idx = lt;
+    }
+  }
+}
+
+// Shared Fast Path 1 (gathered_rows <= 16) + Fast Path 2 (gathered_rows <= 256).
+__mlu_func__ inline void run_combine_repad_small256(
+    bfloat16_t* __restrict__ moe_out,
+    const bfloat16_t* __restrict__ sh_out,
+    RowTokens8 row_tokens,
+    int32_t ep_size, int32_t ep_rank,
+    int32_t T_local, int32_t T_pad, int32_t T_global,
+    int32_t gathered_rows, int32_t D, int32_t K,
+    int32_t direct_unpacked,
+    MoeWsPtrs ws,
+    int8_t* nr_arena,
+    float* nr_zero,
+    int32_t* nr_nh,
+    int32_t* nr_yr,
+    float* nr_rw,
+    int32_t* nr_rank_n,
+    int32_t* nr_rank_off,
+    int32_t* nr_fp2_meta) {
+  const int32_t ipu_id = clusterId * 4 + coreId;
+  if (T_global <= 0) {
+    const int32_t r0 = static_cast<int32_t>((static_cast<uint64_t>(gathered_rows) * static_cast<uint64_t>(ipu_id)) >> 5);
+    const int32_t r1 = static_cast<int32_t>((static_cast<uint64_t>(gathered_rows) * static_cast<uint64_t>(ipu_id + 1)) >> 5);
+    zero_fill_range(moe_out, r0, r1, D, nr_arena);
+    return;
+  }
+  __bang_write_value(nr_zero, D, 0.0f);
+  const bool has_sh_ptr = (sh_out != nullptr && T_local > 0);
+  if (direct_unpacked == 0) {
+    nr_rank_n[0] = row_tokens.n[0]; nr_rank_n[1] = row_tokens.n[1];
+    nr_rank_n[2] = row_tokens.n[2]; nr_rank_n[3] = row_tokens.n[3];
+    nr_rank_n[4] = row_tokens.n[4]; nr_rank_n[5] = row_tokens.n[5];
+    nr_rank_n[6] = row_tokens.n[6]; nr_rank_n[7] = row_tokens.n[7];
+    int32_t ro = 0;
+    nr_rank_off[0] = 0;
+    for (int32_t r = 0; r < ep_size; ++r) {
+      ro += nr_rank_n[r];
+      nr_rank_off[r + 1] = ro;
+    }
+  }
+  // Fast Path 1: Decode D-Split across 32 IPUs (gathered_rows <= 16)
+  if (gathered_rows <= 16) {
+    int32_t ipus_per_row = 1;
+    while (ipus_per_row * 2 * gathered_rows <= kNumIpus &&
+           ((D / (ipus_per_row * 2)) % 64) == 0) {
+      ipus_per_row *= 2;
+    }
+    const int32_t active_ipus = gathered_rows * ipus_per_row;
+    if (ipu_id >= active_ipus) return;
+
+    const int32_t out_row = ipu_id / ipus_per_row;
+    const int32_t sub = ipu_id & (ipus_per_row - 1);
+    const int32_t cols = D / ipus_per_row;
+    const int32_t col0 = sub * cols;
+
+    bool is_pad = false, has_sh = false;
+    int32_t compact_t = 0, sh_idx = 0;
+    map_out_row_nram(out_row, direct_unpacked, nr_rank_n, nr_rank_off,
+                     ep_rank, T_local, T_pad, has_sh_ptr,
+                     is_pad, compact_t, has_sh, sh_idx);
+
+    bfloat16_t* in_b  = reinterpret_cast<bfloat16_t*>(nr_arena);
+    bfloat16_t* out_b = reinterpret_cast<bfloat16_t*>(nr_arena + 64 * 1024);
+    float* nr_acc     = reinterpret_cast<float*>(nr_arena + 72 * 1024);
+    float* nr_tmp     = reinterpret_cast<float*>(nr_arena + 84 * 1024);
+    bfloat16_t* dst_g = moe_out + static_cast<int64_t>(out_row) * D + col0;
+
+    if (is_pad) {
+      __bang_write_value(reinterpret_cast<uint16_t*>(out_b), cols, static_cast<uint16_t>(0));
+      sync_simd_to_io1();
+      store_1d_io1(dst_g, out_b, static_cast<uint32_t>(cols * 2));
+      __sync_io();
+      return;
+    }
+
+    __memcpy_async(nr_nh, ws.tok_nhit + compact_t, sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(nr_yr, ws.tok_yrow + static_cast<int64_t>(compact_t) * K, K * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(nr_rw, ws.tok_local_rw + static_cast<int64_t>(compact_t) * K, K * sizeof(float), GDRAM2NRAM);
+    __sync_io();
+    const int32_t nh = nr_nh[0];
+
+    if (nh == 0) {
+      if (has_sh) {
+        __memcpy(out_b, sh_out + static_cast<int64_t>(sh_idx) * D + col0, cols * 2, GDRAM2NRAM);
+        store_1d_io1(dst_g, out_b, static_cast<uint32_t>(cols * 2));
+        __sync_io();
+      } else {
+        __bang_write_value(reinterpret_cast<uint16_t*>(out_b), cols, static_cast<uint16_t>(0));
+        sync_simd_to_io1();
+        store_1d_io1(dst_g, out_b, static_cast<uint32_t>(cols * 2));
+        __sync_io();
+      }
+      return;
+    }
+
+    for (int32_t h = 0; h < nh; ++h) {
+      __memcpy_async(in_b + static_cast<int64_t>(h) * cols,
+                     ws.y_loc + static_cast<int64_t>(nr_yr[h]) * D + col0,
+                     cols * 2, GDRAM2NRAM);
+    }
+    if (has_sh) {
+      __memcpy_async(in_b + static_cast<int64_t>(nh) * cols,
+                     sh_out + static_cast<int64_t>(sh_idx) * D + col0,
+                     cols * 2, GDRAM2NRAM);
+    }
+    __sync_io();
+
+    if (has_sh) {
+      combine_one_token_fp32<true>(out_b, in_b, 0, nh, nh, nr_rw, nr_acc, nr_tmp, nr_zero, cols);
+    } else {
+      combine_one_token_fp32<false>(out_b, in_b, 0, nh, 0, nr_rw, nr_acc, nr_tmp, nr_zero, cols);
+    }
+    sync_simd_to_io1();
+    store_1d_io1(dst_g, out_b, static_cast<uint32_t>(cols * 2));
+    __sync_io();
+    return;
+  }
+
+  // Fast Path 2: Decode Small & Medium Batch (17 <= gathered_rows <= 256)
+  // All small arrays live in nr_fp2_meta (__nram__) — ZERO stack spills!
+  if (gathered_rows <= 256) {
+    const int32_t r0 = static_cast<int32_t>((static_cast<uint64_t>(gathered_rows) * static_cast<uint64_t>(ipu_id)) >> 5);
+    const int32_t r1 = static_cast<int32_t>((static_cast<uint64_t>(gathered_rows) * static_cast<uint64_t>(ipu_id + 1)) >> 5);
+    const int32_t nb = r1 - r0;  // <= 8!
+    if (nb <= 0) return;
+
+    int32_t* is_pad = nr_fp2_meta + 0;
+    int32_t* has_sh = nr_fp2_meta + 8;
+    int32_t* c_id   = nr_fp2_meta + 16;
+    int32_t* sh_id  = nr_fp2_meta + 24;
+    int32_t* ro_arr = nr_fp2_meta + 32;
+    int32_t* sh_arr = nr_fp2_meta + 40;
+    int32_t* row_nh = nr_fp2_meta + 48;
+
+    for (int32_t i = 0; i < nb; ++i) {
+      bool ip = false, hs = false;
+      int32_t ct = 0, si = 0;
+      map_out_row_nram(r0 + i, direct_unpacked, nr_rank_n, nr_rank_off,
+                       ep_rank, T_local, T_pad, has_sh_ptr,
+                       ip, ct, hs, si);
+      is_pad[i] = ip ? 1 : 0;
+      has_sh[i] = hs ? 1 : 0;
+      c_id[i] = ct;
+      sh_id[i] = si;
+    }
+
+    int32_t m_idx = 0;
+    while (m_idx < nb) {
+      if (is_pad[m_idx]) {
+        ++m_idx;
+        continue;
+      }
+      int32_t run = 1;
+      while (m_idx + run < nb && !is_pad[m_idx + run] &&
+             c_id[m_idx + run] == c_id[m_idx] + run) {
+        ++run;
+      }
+      const int32_t c0 = c_id[m_idx];
+      __memcpy_async(nr_nh + m_idx, ws.tok_nhit + c0, run * sizeof(int32_t), GDRAM2NRAM);
+      __memcpy_async(nr_yr + m_idx * K, ws.tok_yrow + static_cast<int64_t>(c0) * K,
+                     static_cast<size_t>(run) * K * sizeof(int32_t), GDRAM2NRAM);
+      __memcpy_async(nr_rw + m_idx * K, ws.tok_local_rw + static_cast<int64_t>(c0) * K,
+                     static_cast<size_t>(run) * K * sizeof(float), GDRAM2NRAM);
+      m_idx += run;
+    }
+    __sync_io();
+
+    constexpr int32_t kMaxFastInRows = 64;
+    bfloat16_t* in_b  = reinterpret_cast<bfloat16_t*>(nr_arena);
+    bfloat16_t* out_b = reinterpret_cast<bfloat16_t*>(nr_arena + 320 * 1024);
+    float* nr_acc     = reinterpret_cast<float*>(nr_arena + 368 * 1024);
+    float* nr_tmp     = reinterpret_cast<float*>(nr_arena + 380 * 1024);
+
+    int32_t cur = 0;
+    while (cur < nb) {
+      int32_t rpos = 0;
+      int32_t end = cur;
+      while (end < nb) {
+        const int32_t pad_e = is_pad[end];
+        const int32_t hs_e = has_sh[end];
+        const int32_t nh = pad_e ? 0 : nr_nh[end];
+        const int32_t need = nh + hs_e;
+        if (end > cur && rpos + need > kMaxFastInRows) break;
+        row_nh[end] = nh;
+        ro_arr[end] = rpos;
+        sh_arr[end] = -1;
+        if (!pad_e) {
+          for (int32_t h = 0; h < nh; ++h) {
+            __memcpy_async(in_b + static_cast<int64_t>(rpos) * D,
+                           ws.y_loc + static_cast<int64_t>(nr_yr[end * K + h]) * D,
+                           D * 2, GDRAM2NRAM);
+            ++rpos;
+          }
+          if (hs_e) {
+            sh_arr[end] = rpos;
+            __memcpy_async(in_b + static_cast<int64_t>(rpos) * D,
+                           sh_out + static_cast<int64_t>(sh_id[end]) * D,
+                           D * 2, GDRAM2NRAM);
+            ++rpos;
+          }
+        }
+        ++end;
+      }
+      if (rpos > 0) {
+        __sync_io();
+      }
+
+      const int32_t bcnt = end - cur;
+      for (int32_t i = cur; i < end; ++i) {
+        bfloat16_t* dst = out_b + static_cast<int64_t>(i - cur) * D;
+        if (is_pad[i]) {
+          __bang_write_value(reinterpret_cast<uint16_t*>(dst), D, static_cast<uint16_t>(0));
+        } else if (sh_arr[i] >= 0) {
+          combine_one_token_fp32<true>(dst, in_b, ro_arr[i], row_nh[i], sh_arr[i],
+                                       nr_rw + i * K, nr_acc, nr_tmp, nr_zero, D);
+        } else {
+          combine_one_token_fp32<false>(dst, in_b, ro_arr[i], row_nh[i], 0,
+                                        nr_rw + i * K, nr_acc, nr_tmp, nr_zero, D);
+        }
+      }
+      sync_simd_to_io1();
+      store_1d_io1(moe_out + static_cast<int64_t>(r0 + cur) * D,
+                   out_b, static_cast<uint32_t>(bcnt * D * 2));
+      __sync_io();
+      cur = end;
+    }
+    return;
+  }
+
+}
+
+}  // namespace combine_detail
+}  // namespace xllm66

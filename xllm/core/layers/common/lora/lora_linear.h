@@ -68,6 +68,8 @@ class LoRABaseColumnParallelLinearImpl : public torch::nn::Module {
   }
   bool is_weight_loaded() const { return base_->is_weight_loaded(); }
   torch::Tensor weight() const { return base_->weight(); }
+  torch::Tensor per_channel_scale() const { return base_->per_channel_scale(); }
+  std::optional<torch::Tensor> smooth() const { return base_->smooth(); }
   ProcessGroup* process_group() const { return base_->process_group(); }
 
   void pretty_print(std::ostream& stream) const override {
@@ -122,6 +124,8 @@ class LoRABaseRowParallelLinearImpl : public torch::nn::Module {
   }
   bool is_weight_loaded() const { return base_->is_weight_loaded(); }
   torch::Tensor weight() const { return base_->weight(); }
+  torch::Tensor per_channel_scale() const { return base_->per_channel_scale(); }
+  std::optional<torch::Tensor> smooth() const { return base_->smooth(); }
   ProcessGroup* process_group() const { return base_->process_group(); }
 
   void pretty_print(std::ostream& stream) const override {

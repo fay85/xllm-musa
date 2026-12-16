@@ -233,3 +233,11 @@ cc_test(
   DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
   ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
+
+cc_test(
+  NAME bangc_mega_moe_mlu_test
+  RUN_SERIAL
+  SRCS bangc_mega_moe_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)

@@ -729,6 +729,9 @@ TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyGraphReplayRespectsUpdatedPadding) {
   input_params.embedding.linear_state_indices = torch::tensor(
       {1, 2}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
 
+  metadata.linear_state_indices = input_params.embedding.linear_state_indices;
+  const torch::Tensor initial_ones =
+      torch::ones({4}, options_.dtype(torch::kBool));
   // Warmup eager run before capture.
   layer->forward(hidden, metadata, graph_kv, input_params);
   xllm_device.synchronize_default_stream();
@@ -744,19 +747,20 @@ TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyGraphReplayRespectsUpdatedPadding) {
     ssm_cache.zero_();
     ssm_cache.select(0, 0).fill_(7.0f);
     graph.capture_begin();
+    Qwen3_5GatedDeltaNetImpl::prepare_verify_metadata(metadata, initial_ones);
     graph_out = layer->forward(hidden, metadata, graph_kv, input_params);
     graph.capture_end();
   }
   capture_stream.synchronize();
 
-  // Replay with changed padding pattern: request 1 becomes padding (0)!
+  // Replay with the first request moved to slot 3 and the second padded.
   {
     torch_mlu::mlu::MLUStreamGuard stream_guard(capture_stream);
     conv_cache.zero_();
     ssm_cache.zero_();
     ssm_cache.select(0, 0).fill_(7.0f);
     input_params.embedding.linear_state_indices.copy_(torch::tensor(
-        {1, 0}, torch::TensorOptions().dtype(torch::kInt32).device(device_)));
+        {3, 0}, torch::TensorOptions().dtype(torch::kInt32).device(device_)));
     graph.replay();
   }
   capture_stream.synchronize();
@@ -764,7 +768,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyGraphReplayRespectsUpdatedPadding) {
   EXPECT_TRUE(torch::equal(ssm_cache.select(0, 0).cpu(), ssm0_before.cpu()));
   EXPECT_TRUE(
       torch::isfinite(graph_out.to(torch::kFloat32).cpu()).all().item<bool>());
-  EXPECT_GT(ssm_cache.select(0, kWidth).abs().sum().item<float>(), 0.0f);
+  EXPECT_GT(ssm_cache.select(0, 3 * kWidth).abs().sum().item<float>(), 0.0f);
+  EXPECT_EQ(ssm_cache.select(0, kWidth).abs().max().item<float>(), 0.0f);
   // Request 2 (slot 2) must remain zero on replay because it was switched to
   // padding 0!
   EXPECT_EQ(ssm_cache.select(0, 2 * kWidth).abs().max().item<float>(), 0.0f);

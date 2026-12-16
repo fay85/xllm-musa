@@ -1,0 +1,75 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "common.h"
+#include "common_592.mluh"
+
+namespace xllm66 {
+namespace w8a8_detail {
+
+constexpr int32_t kNumClusters     = 8;
+constexpr int32_t kMaxSramM        = 200;         // Pareto-optimal unit cap: 152 (D<=2048, exact n_subs=1!) / 200 (D=2560)
+constexpr int32_t kSramPoolBytes   = 1800 * 1024; // Dynamic Cluster SRAM pool (fits 200 rows at D=2560,I=640 with 230 KB headroom!)
+constexpr int32_t kMaxClusterUnits = 1024;
+constexpr int32_t kMaxLptUnits     = 256;
+constexpr int32_t kDecW13Nt        = 64;
+constexpr int32_t kW2MaxNt         = 256;
+constexpr int32_t kNramWorkBytes   = 460 * 1024;  // 460 KB work arena
+constexpr int32_t kNramHeaderBytes = 12 * 1024;   // 12 KB persistent NRAM header (zero stack spill + preload scales!)
+constexpr int32_t kNramArenaBytes  = kNramWorkBytes + kNramHeaderBytes;  // 472 KB out of 512 KB NRAM
+
+// Hardware on-chip buffers (unique names to avoid link collisions across translation units)
+__nram__ int8_t w8a8_nram[kNramArenaBytes];
+__wram__ int8_t w8a8_wram[16 * kBankStride];
+
+// Dynamic Cluster SRAM pool (~1960 KB + ~18 KB metadata = 1978 KB <= 2048 KB Cluster SRAM)
+__mlu_shared__ int8_t  w8a8_sram_pool[kSramPoolBytes];
+__mlu_shared__ float   w8a8_sram_x_s[2][kMaxSramM];
+__mlu_shared__ float   w8a8_sram_act_scale[kMaxSramM];
+__mlu_shared__ int32_t w8a8_sram_e_off[kMaxELoc + 16];
+__mlu_shared__ int32_t w8a8_sram_u_le[kMaxClusterUnits];
+__mlu_shared__ int32_t w8a8_sram_u_r0[kMaxClusterUnits];
+__mlu_shared__ int32_t w8a8_sram_u_m[kMaxClusterUnits];
+__mlu_shared__ int32_t w8a8_sram_tok_id[kMaxSramM];
+__mlu_shared__ int32_t w8a8_sram_meta[16];  // [0] = n_units
+
+
+
+#define XLLM66_W8A8_MACRO_MODE 0
+#include "mega_moe_w8a8_impl.mluh"
+#undef XLLM66_W8A8_MACRO_MODE
+
+}  // namespace w8a8_detail
+
+void launch_mega_moe_w8a8_routed(
+    const int8_t* w13,
+    const float* w13_scale,
+    const float* act_smooth,
+    const int8_t* w2,
+    const float* w2_scale,
+    int32_t E_loc, int32_t D, int32_t I, int32_t T_global,
+    MoeWsPtrs ws,
+    cnrtQueue_t stream) {
+  if (E_loc <= 0 || T_global <= 0 || D <= 0 || I <= 0) {
+    return;
+  }
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtFunctionType_t ktype = cnrtFuncTypeUnion8;
+  w8a8_detail::mega_moe_w8a8_routed_kernel<<<dim, ktype, stream>>>(
+      w13, w13_scale, act_smooth, w2, w2_scale,
+      E_loc, D, I, T_global, ws);
+}
+
+}  // namespace xllm66

@@ -1,0 +1,406 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+ * Licensed under the Apache License, Version 2.0. */
+#pragma once
+#include "common.h"
+#include "common_592.mluh"
+
+namespace xllm66 {
+
+constexpr int32_t kShNramBytes = 460 * 1024;
+constexpr int32_t kShWramBytes = 512 * 1024;
+constexpr int32_t kShSramBytes = 1968 * 1024;
+
+__mlu_func__ inline void sh_sync_io0_mv_to_simd() { __asm__ volatile("sync.pio0.pmv.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_io1_mv_to_simd() { __asm__ volatile("sync.pio1.pmv.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_mv_to_simd()     { __asm__ volatile("sync.pmv.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_simd_to_mv()     { __asm__ volatile("sync.psimd.cmv;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_io0_to_mv()      { __asm__ volatile("sync.pio0.cmv;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_io0_to_simd()    { __asm__ volatile("sync.pio0.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_io1_to_simd()    { __asm__ volatile("sync.pio1.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_simd_to_io0()    { __asm__ volatile("sync.psimd.cio0;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_simd_to_io()     { __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_io_to_simd()     { __asm__ volatile("sync.pio0.csimd;\n\tsync.pio1.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_simd_to_io_mv()  { __asm__ volatile("sync.psimd.cio.cmv;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_mv_to_io0()      { __asm__ volatile("sync.pmv.cio0;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_mv_to_io1()      { __asm__ volatile("sync.pmv.cio1;\n\t" ::: "memory"); }
+__mlu_func__ inline void sh_sync_io1_to_mv_simd() { __asm__ volatile("sync.pio1.cmv.csimd;\n\t" ::: "memory"); }
+
+__mlu_func__ inline void sh_ld1d_nram_io0(void* dst, const void* src, uint32_t bytes) {
+  __memcpy_async(dst, src, bytes, GDRAM2NRAM);
+}
+
+__mlu_func__ inline void sh_ld3d_wram_io0(void* dst, const void* src, int32_t s0,
+                                          int32_t d1, int32_t n1, int32_t d2, int32_t n2,
+                                          int32_t sr1, int32_t sr2) {
+  __asm__ volatile(
+      "ld.3d.async.wram.gdram.io0 [%[dst]], [%[src]], %[s0], %[d1], %[n1], %[d2], %[n2], %[sr1], %[n1], %[sr2], %[n2];\n\t"
+      ::[dst] "r"(dst), [src] "r"(src), [s0] "r"(s0), [d1] "r"(d1), [n1] "r"(n1),
+        [d2] "r"(d2), [n2] "r"(n2), [sr1] "r"(sr1), [sr2] "r"(sr2)
+      : "memory");
+}
+
+__mlu_func__ inline void sh_ld3d_wram_io1(void* dst, const void* src, int32_t s0,
+                                          int32_t d1, int32_t n1, int32_t d2, int32_t n2,
+                                          int32_t sr1, int32_t sr2) {
+  __asm__ volatile(
+      "ld.3d.async.wram.gdram.io1 [%[dst]], [%[src]], %[s0], %[d1], %[n1], %[d2], %[n2], %[sr1], %[n1], %[sr2], %[n2];\n\t"
+      ::[dst] "r"(dst), [src] "r"(src), [s0] "r"(s0), [d1] "r"(d1), [n1] "r"(n1),
+        [d2] "r"(d2), [n2] "r"(n2), [sr1] "r"(sr1), [sr2] "r"(sr2)
+      : "memory");
+}
+
+__mlu_func__ inline void sh_load_wram_io0(int8_t* wram_slot, const int8_t* W_src,
+                                          int32_t n_tile, int32_t row_bytes, int32_t full_row_bytes) {
+  const int32_t lt_groups = static_cast<uint32_t>(n_tile) >> 6;
+  if (row_bytes == full_row_bytes) {
+    sh_ld3d_wram_io0(wram_slot, W_src, 4 * row_bytes,
+                     kBankStride, 15, 4 * row_bytes, lt_groups - 1,
+                     4 * row_bytes, 64 * row_bytes);
+  } else {
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      sh_ld3d_wram_io0(wram_slot + grp * 4 * row_bytes,
+                       W_src + static_cast<int64_t>(grp * 64) * full_row_bytes,
+                       row_bytes, row_bytes, 3, kBankStride, 15,
+                       full_row_bytes, 4 * full_row_bytes);
+    }
+  }
+}
+
+__mlu_func__ inline void sh_load_wram_io1(int8_t* wram_slot, const int8_t* W_src,
+                                          int32_t n_tile, int32_t row_bytes, int32_t full_row_bytes) {
+  const int32_t lt_groups = static_cast<uint32_t>(n_tile) >> 6;
+  if (row_bytes == full_row_bytes) {
+    sh_ld3d_wram_io1(wram_slot, W_src, 4 * row_bytes,
+                     kBankStride, 15, 4 * row_bytes, lt_groups - 1,
+                     4 * row_bytes, 64 * row_bytes);
+  } else {
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      sh_ld3d_wram_io1(wram_slot + grp * 4 * row_bytes,
+                       W_src + static_cast<int64_t>(grp * 64) * full_row_bytes,
+                       row_bytes, row_bytes, 3, kBankStride, 15,
+                       full_row_bytes, 4 * full_row_bytes);
+    }
+  }
+}
+
+// Dual-IO (io0 banks 0..7 + io1 banks 8..15) direct WRAM load for nt=64!
+__mlu_func__ inline void sh_load_wram_64_dual_io(
+    int8_t* wram_slot, const int8_t* W_src, int32_t row_bytes, int32_t full_row_bytes) {
+  if (row_bytes == full_row_bytes) {
+    sh_ld3d_wram_io0(wram_slot, W_src, 4 * row_bytes, kBankStride, 7, 4 * row_bytes, 0, 4 * row_bytes, 32 * row_bytes);
+    sh_ld3d_wram_io1(wram_slot + 8 * kBankStride, W_src + static_cast<int64_t>(32) * full_row_bytes,
+                     4 * row_bytes, kBankStride, 7, 4 * row_bytes, 0, 4 * row_bytes, 32 * row_bytes);
+  } else {
+    sh_ld3d_wram_io0(wram_slot, W_src, row_bytes, row_bytes, 3, kBankStride, 7, full_row_bytes, 4 * full_row_bytes);
+    sh_ld3d_wram_io1(wram_slot + 8 * kBankStride, W_src + static_cast<int64_t>(32) * full_row_bytes,
+                     row_bytes, row_bytes, 3, kBankStride, 7, full_row_bytes, 4 * full_row_bytes);
+  }
+}
+
+// Dual-IO (io0 LT-group 0 [rows 0..63] + io1 LT-group 1 [rows 64..127]) direct WRAM load for nt=128!
+__mlu_func__ inline void sh_load_wram_128_dual_io(
+    int8_t* wram_slot, const int8_t* W_src, int32_t row_bytes, int32_t full_row_bytes) {
+  sh_load_wram_io0(wram_slot, W_src, 64, row_bytes, full_row_bytes);
+  sh_load_wram_io1(wram_slot + 4 * row_bytes, W_src + static_cast<int64_t>(64) * full_row_bytes,
+                   64, row_bytes, full_row_bytes);
+}
+
+__mlu_func__ inline void sh_load_wram_dual_io(
+    int8_t* wram_slot, const int8_t* W_src, int32_t n_tile, int32_t row_bytes, int32_t full_row_bytes) {
+  if (n_tile == 128) sh_load_wram_128_dual_io(wram_slot, W_src, row_bytes, full_row_bytes);
+  else if (n_tile == 64) sh_load_wram_64_dual_io(wram_slot, W_src, row_bytes, full_row_bytes);
+  else sh_load_wram_io0(wram_slot, W_src, n_tile, row_bytes, full_row_bytes);
+}
+
+__mlu_func__ inline void sh_store_io1(void* dst, const void* src, uint32_t size,
+                                      uint32_t dst_stride, uint32_t src_stride, uint32_t segnum) {
+  if (segnum == 0) {
+    __asm__ volatile(
+        "st.async.gdram.nram.io1 [%[dst]], [%[src]], %[size];\n\t"
+        ::[dst] "r"(dst), [src] "r"(src), [size] "r"(size)
+        : "memory");
+  } else {
+    __asm__ volatile(
+        "st.stride.async.gdram.nram.io1 [%[dst]], [%[src]], %[size], %[dststride], "
+        "%[srcstride], %[seg];\n\t"
+        ::[dst] "r"(dst), [src] "r"(src), [size] "r"(size),
+          [dststride] "r"(dst_stride), [srcstride] "r"(src_stride), [seg] "r"(segnum)
+        : "memory");
+  }
+}
+
+__mlu_func__ inline void sh_cvt_f32_bf16(bfloat16_t* dst, const float* src, int32_t elems) {
+  const int32_t nb = static_cast<uint32_t>(elems) >> 4;
+  __asm__ volatile(
+      "move.tiling.async.nram.nram.b32 [%[dst]], [%[src]], 64, 1, 0, 1, 0, "
+      "%[nb], 64, 1, 0, 1, 0, "
+      "64, 1, 0, 1, 0, %[nb], 32, 1, 0, 1, 0, .cvt.rn.bf16.f32();\n\t"
+      ::[dst] "r"(dst), [src] "r"(src), [nb] "r"(nb));
+}
+
+__mlu_func__ inline int32_t sh_pick_kblk(int32_t K, int32_t max_k) {
+  const int32_t cands[11] = {2560, 2048, 1280, 1024, 768, 640, 512, 384, 320, 256, 128};
+  for (int32_t i = 0; i < 11; ++i) {
+    if (cands[i] <= max_k && (K % cands[i] == 0)) return cands[i];
+  }
+  return 64;
+}
+
+// Expand [rows] FP32 vector -> [rows, cols] broadcast matrix in NRAM (cols multiple of 64)
+__mlu_func__ inline void expand_row_scales_fp32(float* dst, const float* row_sc, int32_t rows, int32_t cols) {
+  for (int32_t r = 0; r < rows; ++r) {
+    __bang_write_value(dst + r * cols, cols, row_sc[r]);
+  }
+}
+
+// Vectorized 3-op [rows] FP32 -> [rows, cols] broadcast (ZERO scalar loop!)
+// Requires: 1 <= rows <= 64, (cols & 63) == 0; dst & scratch >= align_up(rows, 32) * cols * 4 B;
+// row_sc readable for align_up(rows, 32) floats.
+__mlu_func__ inline void vec_expand_row_scales_fp32(
+    float* dst, float* scratch, const float* row_sc, int32_t rows, int32_t cols) {
+  const int32_t rpad = align_up(rows, 32);
+  const int32_t elems = cols * rpad;
+  __bang_write_value(scratch, elems, 0.0f);
+  __bang_cycle_add(scratch, scratch, row_sc, elems, rpad);
+  __bang_transpose(dst, scratch, cols, rpad);
+}
+
+// Vectorized 3-op row-wise sum: dots_out[r] = sum_{c=0}^{D-1} tmp_f32[r, c] (ZERO scalar __bang_sum drains!)
+// Requires: 1 <= rows <= 32, (D & 63) == 0, (D >> 6) <= 64.
+// red64 & red64_T each require 32 * 64 * 4 = 8192 B (128B aligned); dots_out requires >= 32 floats.
+__mlu_func__ inline void vec_dot_rows_fp32(
+    float* dots_out, const float* tmp_f32, float* red64, float* red64_T,
+    int32_t rows, int32_t D) {
+  const int32_t w = static_cast<uint32_t>(D) >> 6;
+  if (rows < 32) __bang_write_value(red64, 32 * 64, 0.0f);
+  __bang_sumpool(red64, tmp_f32, 64, rows, w, 1, w, 1, 1);
+  __bang_transpose(red64_T, red64, 32, 64);
+  __bang_sumpool(dots_out, red64_T, 32, 64, 1, 64, 1, 1, 1);
+}
+
+// 128-byte-slotted SRAM scalar array helper (prevents inter-IPU <64B SRAM write clobbering!)
+// Each IPU `lid` writes [r0..r1) floats to `sram_slots + lid * slot_floats` (slot_floats mult of 32).
+__mlu_func__ inline void sh_load_slotted_gdram4_f32_sync(
+    float* dst, const float* gdram_slots, int32_t rows, int32_t slot_floats) {
+  __memcpy(dst, gdram_slots, 4 * slot_floats * 4, GDRAM2NRAM);
+  for (int32_t i = 1; i < 4; ++i) {
+    const int32_t a = (rows * i) >> 2;
+    const int32_t b = (rows * (i + 1)) >> 2;
+    for (int32_t k = a; k < b; ++k) {
+      dst[k] = dst[i * slot_floats + (k - a)];
+    }
+  }
+}
+
+__mlu_func__ inline void sh_load_slotted_sram_f32_sync(
+    float* dst, const float* sram_slots, int32_t rows, int32_t slot_floats) {
+  __memcpy(dst, sram_slots, 4 * slot_floats * 4, SRAM2NRAM);
+  for (int32_t i = 1; i < 4; ++i) {
+    const int32_t a = (rows * i) >> 2;
+    const int32_t b = (rows * (i + 1)) >> 2;
+    for (int32_t k = a; k < b; ++k) {
+      dst[k] = dst[i * slot_floats + (k - a)];
+    }
+  }
+}
+
+// 8-cluster 128B-slotted GDRAM scalar array loader -> contiguous [rows] in NRAM
+__mlu_func__ inline void sh_load_slotted_gdram8_f32_sync(
+    float* dst, const float* gdram_slots, int32_t rows, int32_t c_slot_floats) {
+  __memcpy(dst, gdram_slots, 8 * c_slot_floats * 4, GDRAM2NRAM);
+  for (int32_t c = 1; c < 8; ++c) {
+    const int32_t a = (rows * c) >> 3;
+    const int32_t b = (rows * (c + 1)) >> 3;
+    for (int32_t k = a; k < b; ++k) {
+      dst[k] = dst[c * c_slot_floats + (k - a)];
+    }
+  }
+}
+
+// 4-IPU cooperative GDRAM->SRAM copy (contiguous bytes = rows * row_bytes, row_bytes mult of 128)
+__mlu_func__ inline void sh_coop_gdram_to_sram(
+    int8_t* sram_dst, const int8_t* gdram_src, int8_t* nr,
+    int32_t rows, int32_t row_bytes, int32_t lid) {
+  const int32_t r0 = (rows * lid) >> 2;
+  const int32_t r1 = (rows * (lid + 1)) >> 2;
+  const int32_t mr = r1 - r0;
+  if (mr <= 0) return;
+  int32_t ld_blk = 192 * 1024 / row_bytes;
+  if (ld_blk < 1) ld_blk = 1;
+  if (ld_blk > mr) ld_blk = mr;
+  const int32_t blk_b = align_up(ld_blk * row_bytes, 128);
+  int8_t* lb[2] = { nr, nr + blk_b };
+  const int32_t n0 = (ld_blk <= mr) ? ld_blk : mr;
+  sh_ld1d_nram_io0(lb[0], gdram_src + static_cast<int64_t>(r0) * row_bytes, n0 * row_bytes);
+  int32_t step = 0;
+  for (int32_t off = 0; off < mr; off += ld_blk) {
+    const int32_t cn = (off + ld_blk <= mr) ? ld_blk : (mr - off);
+    const int32_t cur = step & 1;
+    const int32_t nxt = cur ^ 1;
+    sh_sync_io0_to_mv();
+    if (off + ld_blk < mr) {
+      if (step >= 1) sh_sync_mv_to_io0();
+      const int32_t nn = (off + 2 * ld_blk <= mr) ? ld_blk : (mr - off - ld_blk);
+      sh_ld1d_nram_io0(lb[nxt], gdram_src + static_cast<int64_t>(r0 + off + ld_blk) * row_bytes, nn * row_bytes);
+    }
+    __memcpy_async(sram_dst + static_cast<int64_t>(r0 + off) * row_bytes, lb[cur], cn * row_bytes, NRAM2SRAM);
+    ++step;
+  }
+  __sync();
+}
+
+// Batched Shared Gate computation: sram_gval[lid * gval_slot_f + ..] = sigmoid(sram_x[r0..r1) @ sh_gate_w.T)
+__mlu_func__ inline void compute_shared_gate_from_sram_x(
+    int8_t* nr,
+    float* sram_gval,
+    int32_t gval_slot_f,
+    const bfloat16_t* sram_x,
+    const bfloat16_t* sh_gate_w,
+    int32_t rows,
+    int32_t D,
+    int32_t lid) {
+  const int32_t r0 = (rows * lid) >> 2;
+  const int32_t r1 = (rows * (lid + 1)) >> 2;
+  const int32_t mp = r1 - r0;
+  if (mp <= 0) return;
+
+  const int32_t d_f32_b = align_up(D * 4, 128);
+  const int32_t mp_pad  = align_up(mp, 64);
+  int32_t blk = 16;
+  while (blk > 1 && (d_f32_b + align_up(blk * D * 4, 128) + align_up(blk * D * 2, 128) +
+                     2 * align_up(mp_pad * 4, 128) + 20 * 1024 > 440 * 1024)) {
+    blk >>= 1;
+  }
+
+  const int32_t x_f32_b = align_up(blk * D * 4, 128);
+  const int32_t x_bf_b  = align_up(blk * D * 2, 128);
+  const int32_t dot_b   = align_up(mp_pad * 4, 128);
+
+  float* gw_f32  = reinterpret_cast<float*>(nr);
+  float* x_f32   = reinterpret_cast<float*>(nr + d_f32_b);
+  bfloat16_t* bf = reinterpret_cast<bfloat16_t*>(nr + d_f32_b + x_f32_b);
+  float* dots    = reinterpret_cast<float*>(nr + d_f32_b + x_f32_b + x_bf_b);
+  float* gvals   = reinterpret_cast<float*>(nr + d_f32_b + x_f32_b + x_bf_b + dot_b);
+  float* red64   = reinterpret_cast<float*>(nr + d_f32_b + x_f32_b + x_bf_b + 2 * dot_b);
+  float* red64_T = red64 + 32 * 64;
+  float* dot_tmp = red64_T + 32 * 64;
+
+  __memcpy(bf, sh_gate_w, D * 2, GDRAM2NRAM);
+  __bang_bfloat162float(gw_f32, bf, D);
+  __bang_write_value(dots, mp_pad, 0.0f);
+  const bool use_vec_dot = ((D & 63) == 0) && ((D >> 6) <= 64) && (blk <= 32);
+
+  for (int32_t off = 0; off < mp; off += blk) {
+    const int32_t cur = (off + blk <= mp) ? blk : (mp - off);
+    __memcpy(bf, sram_x + static_cast<int64_t>(r0 + off) * D, cur * D * 2, SRAM2NRAM);
+    __bang_bfloat162float(x_f32, bf, cur * D);
+    __bang_cycle_mul(x_f32, x_f32, gw_f32, cur * D, D);
+    if (use_vec_dot) {
+      if (off == 0 && cur == mp) {
+        vec_dot_rows_fp32(dots, x_f32, red64, red64_T, cur, D);
+      } else {
+        vec_dot_rows_fp32(dot_tmp, x_f32, red64, red64_T, cur, D);
+        __sync_compute();
+        for (int32_t k = 0; k < cur; ++k) dots[off + k] = dot_tmp[k];
+      }
+    } else {
+      __sync_compute();
+      for (int32_t k = 0; k < cur; ++k) {
+        dots[off + k] = __bang_sum(x_f32 + k * D, D);
+      }
+    }
+  }
+  __bang_active_sigmoid(gvals, dots, mp_pad);
+  __sync_compute();
+  __memcpy(sram_gval + lid * gval_slot_f, gvals, align_up(mp, 32) * 4, NRAM2SRAM);
+}
+
+// Vectorized 3-op row-wise max: max_out[r] = max_{c=0}^{N-1} abs_buf[r, c]
+// Requires: 1 <= rows <= 32, (N & 63) == 0, (N >> 6) <= 64.
+__mlu_func__ inline void vec_row_max_fp32(
+    float* max_out, const float* abs_buf, float* red64, float* red64_T,
+    int32_t rows, int32_t N) {
+  const int32_t w = static_cast<uint32_t>(N) >> 6;
+  if (rows < 32) __bang_write_value(red64, 32 * 64, 0.0f);
+  __bang_maxpool(red64, abs_buf, 64, rows, w, 1, w, 1, 1);
+  __bang_transpose(red64_T, red64, 32, 64);
+  __bang_maxpool(max_out, red64_T, 32, 64, 1, 64, 1, 1, 1);
+}
+
+// Batched FP32 [rows, N] -> INT8 [rows, N] + FP32 scale [rows] (N multiple of 64)
+// Uses ONLY 2 __sync_compute() barriers for the entire batch!
+__mlu_func__ inline void quantize_fp32_batch_to_int8(
+    int8_t* xq_out,
+    float* sc_out,
+    float* xs_f32,
+    float* abs_buf,
+    float* max_tmp,
+    const float* pos127_64,
+    const float* neg127_64,
+    int32_t rows,
+    int32_t N) {
+  const int32_t elems = rows * N;
+  __bang_abs(abs_buf, xs_f32, elems);
+  if (rows >= 4 && rows <= 32 && ((N & 63) == 0) && ((N >> 6) <= 64) && (elems >= 32 * 64 * 2)) {
+    // Reuse top of abs_buf? No: abs_buf is read by maxpool, so only use max_tmp if small?
+    // Wait: max_tmp is caller-sized (rows * 32 floats). Only use argmax unless dedicated red64 passed!
+    for (int32_t r = 0; r < rows; ++r) {
+      __bang_argmax(max_tmp + r * 32, abs_buf + r * N, N);
+    }
+  } else {
+    for (int32_t r = 0; r < rows; ++r) {
+      __bang_argmax(max_tmp + r * 32, abs_buf + r * N, N);
+    }
+  }
+  __sync_compute();
+  for (int32_t r = 0; r < rows; ++r) {
+    const float ma = max_tmp[r * 32];
+    sc_out[r] = (ma > 0.0f) ? (ma * (1.0f / 127.0f)) : 1.0f;
+    const float inv_sc = (ma > 0.0f) ? (127.0f / ma) : 1.0f;
+    __bang_mul_scalar(xs_f32 + r * N, xs_f32 + r * N, inv_sc, N);
+  }
+  __bang_cycle_minequal(xs_f32, xs_f32, pos127_64, elems, 64);
+  __bang_cycle_maxequal(xs_f32, xs_f32, neg127_64, elems, 64);
+  __bang_float2int8_rn(xq_out, xs_f32, elems, 0);
+  __sync_compute();
+}
+
+// Fast vectorized variant using caller-provided red64 & red64_T (8KB each) -> 3 HW ops instead of rows argmax!
+__mlu_func__ inline void quantize_fp32_batch_to_int8_vec(
+    int8_t* xq_out,
+    float* sc_out,
+    float* xs_f32,
+    float* abs_buf,
+    float* red64,
+    float* red64_T,
+    float* ma_vec,
+    const float* pos127_64,
+    const float* neg127_64,
+    int32_t rows,
+    int32_t N) {
+  const int32_t elems = rows * N;
+  __bang_abs(abs_buf, xs_f32, elems);
+  if (rows <= 32 && ((N & 63) == 0) && ((N >> 6) <= 64)) {
+    vec_row_max_fp32(ma_vec, abs_buf, red64, red64_T, rows, N);
+  } else {
+    for (int32_t r = 0; r < rows; ++r) {
+      __bang_argmax(red64 + r * 32, abs_buf + r * N, N);
+    }
+    __sync_compute();
+    for (int32_t r = 0; r < rows; ++r) ma_vec[r] = red64[r * 32];
+  }
+  __sync_compute();
+  for (int32_t r = 0; r < rows; ++r) {
+    const float ma = ma_vec[r];
+    sc_out[r] = (ma > 0.0f) ? (ma * (1.0f / 127.0f)) : 1.0f;
+    const float inv_sc = (ma > 0.0f) ? (127.0f / ma) : 1.0f;
+    __bang_mul_scalar(xs_f32 + r * N, xs_f32 + r * N, inv_sc, N);
+  }
+  __bang_cycle_minequal(xs_f32, xs_f32, pos127_64, elems, 64);
+  __bang_cycle_maxequal(xs_f32, xs_f32, neg127_64, elems, 64);
+  __bang_float2int8_rn(xq_out, xs_f32, elems, 0);
+  __sync_compute();
+}
+
+
+}  // namespace xllm66

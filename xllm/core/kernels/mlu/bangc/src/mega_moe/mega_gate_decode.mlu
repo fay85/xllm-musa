@@ -1,0 +1,371 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "common_592.mluh"
+
+namespace xllm66 {
+
+namespace {
+__nram__ int8_t g_nram[448 * 1024];
+__wram__ int8_t g_wram[512 * 1024];
+__mlu_shared__ int8_t g_sram[1984 * 1024];
+
+
+constexpr int kVarDecode = 1;
+
+__mlu_func__ inline void argmax_f32_gpr(
+    const float* ptr, int n, float& out_val, uint32_t& out_idx) {
+  __asm__ volatile(
+      "argmax.nram.f32 %0, %1, [%2], %3;\n\t"
+      : "=r"(out_val), "=r"(out_idx)
+      : "r"(ptr), "r"(n)
+      : "memory");
+}
+
+__mlu_func__ inline void argmax_val_f32_gpr(
+    const float* ptr, int n, float& out_val) {
+  __asm__ volatile(
+      "argmax.value.nram.f32 %0, [%1], %2;\n\t"
+      : "=r"(out_val)
+      : "r"(ptr), "r"(n)
+      : "memory");
+}
+
+
+template <int Variant, int QCfg, int SMCfg>
+__mlu_global__ void mega_gate_union8_kernel(
+    const bfloat16_t* x_local,
+    const bfloat16_t* gate_w,
+    const float* score_bias,
+    const float* input_smooth,
+    float* packed_out,
+    float* direct_rw,
+    int32_t* direct_eid,
+    float* ws_logits_split,
+    int T_local,
+    int T_pad,
+    int D,
+    int E,
+    int K,
+    int scoring_mode_rt,
+    int norm_topk,
+    float route_scale,
+    int quantized_rt,
+    int hidden_words,
+    int wire_cols) {
+  const uint32_t tid = static_cast<uint32_t>(taskId);
+  const uint32_t tdim = static_cast<uint32_t>(taskDim);
+
+
+  const int tail_rows = T_pad - T_local;
+  const uint32_t u_E = static_cast<uint32_t>(E);
+  const uint32_t u_D = static_cast<uint32_t>(D);
+  const uint32_t n_eblocks_u = u_E >> 6;
+  const int n_eblocks = static_cast<int>(n_eblocks_u);
+
+  // ---------------- Path A: Decode ----------------
+  if constexpr (Variant == kVarDecode) {
+    constexpr bool quantized = (QCfg != 0);
+    constexpr int scoring_mode = (SMCfg > 0) ? 1 : 0;
+    constexpr bool has_bias = (SMCfg == 2);
+    float* s_sm = reinterpret_cast<float*>(g_sram);
+    float* s_bias = reinterpret_cast<float*>(g_sram + 16 * 1024);
+
+    if (__is_mpu()) {
+      if constexpr (quantized) {
+        if (input_smooth != nullptr) {
+          __memcpy_async(s_sm, input_smooth, D * sizeof(float), GDRAM2SRAM);
+        }
+      }
+      if constexpr (has_bias) {
+        __memcpy_async(s_bias, score_bias, E * sizeof(float), GDRAM2SRAM);
+      }
+      __sync_io();
+      __sync_all();
+      return;
+    }
+
+    const uint32_t k_splits_u = tdim / n_eblocks_u;
+    const uint32_t k_chunk_u = u_D / k_splits_u;
+    const int k_splits = static_cast<int>(k_splits_u);
+    const int k_chunk = static_cast<int>(k_chunk_u);
+    const int eb = static_cast<int>(tid % n_eblocks_u);
+    const int ks = static_cast<int>(tid / n_eblocks_u);
+
+    bfloat16_t* n_x = reinterpret_cast<bfloat16_t*>(g_nram);
+    float* n_part = reinterpret_cast<float*>(g_nram + 48 * 1024);
+    bfloat16_t* n_xrow = reinterpret_cast<bfloat16_t*>(g_nram + 64 * 1024);
+    float* n_bias = reinterpret_cast<float*>(g_nram + 72 * 1024);
+    float* n_sm = reinterpret_cast<float*>(g_nram + 76 * 1024);
+    bfloat16_t* w_b = reinterpret_cast<bfloat16_t*>(g_wram);
+
+    __memcpy_async(n_x, x_local + ks * k_chunk,
+                   k_chunk * sizeof(bfloat16_t), GDRAM2NRAM,
+                   k_chunk * sizeof(bfloat16_t), D * sizeof(bfloat16_t), T_local - 1);
+    load_wram_map16_gdram_async(
+        w_b, gate_w + static_cast<int64_t>(eb * 64) * D + ks * k_chunk,
+        64, k_chunk * sizeof(bfloat16_t), D * sizeof(bfloat16_t));
+    __sync();
+
+    __bang_matmul(n_part, n_x, w_b, T_local, k_chunk, 64);
+    if (direct_rw == nullptr && static_cast<int>(tid) < T_local) {
+      __memcpy_async(n_xrow, x_local + static_cast<int64_t>(tid) * D,
+                     D * sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+    __sync_compute();
+
+    float* ws_dst = ws_logits_split + static_cast<int64_t>(ks * T_local) * E + eb * 64;
+    __memcpy(ws_dst, n_part, 64 * sizeof(float), NRAM2GDRAM,
+             E * sizeof(float), 64 * sizeof(float), T_local - 1);
+    __sync_io();
+
+    __sync_all();
+
+    if (static_cast<int>(tid) < T_local) {
+      const int t = static_cast<int>(tid);
+      float* n_parts = reinterpret_cast<float*>(g_nram);
+      bfloat16_t* n_bf = reinterpret_cast<bfloat16_t*>(g_nram + 16 * 1024);
+      float* n_scores = reinterpret_cast<float*>(g_nram + 20 * 1024);
+      float* n_sel = reinterpret_cast<float*>(g_nram + 24 * 1024);
+      float* n_work = reinterpret_cast<float*>(g_nram + 28 * 1024);
+      float* n_tmpmax = reinterpret_cast<float*>(g_nram + 32 * 1024);
+      float* n_wire = reinterpret_cast<float*>(g_nram + 36 * 1024);
+      float* n_xf32 = reinterpret_cast<float*>(g_nram + 96 * 1024);
+      float* n_qwork = reinterpret_cast<float*>(g_nram + 112 * 1024);
+      float* n_qabs = reinterpret_cast<float*>(g_nram + 128 * 1024);
+
+      if (k_splits > 1) {
+        __memcpy_async(n_parts, ws_logits_split + static_cast<int64_t>(t) * E,
+                       E * sizeof(float), GDRAM2NRAM,
+                       E * sizeof(float), static_cast<int64_t>(T_local) * E * sizeof(float), k_splits - 1);
+      } else {
+        __memcpy_async(n_parts, ws_logits_split + static_cast<int64_t>(t) * E,
+                       E * sizeof(float), GDRAM2NRAM);
+      }
+      if constexpr (has_bias) {
+        __memcpy_async(n_bias, s_bias, E * sizeof(float), SRAM2NRAM);
+      }
+      if constexpr (quantized) {
+        if (input_smooth != nullptr) {
+          __memcpy_async(n_sm, s_sm, D * sizeof(float), SRAM2NRAM);
+        }
+        __bang_bfloat162float(n_xf32, n_xrow, D);
+      } else if (direct_rw == nullptr) {
+        __memcpy_async(n_wire, n_xrow, D * sizeof(bfloat16_t), NRAM2NRAM);
+      }
+      __sync();
+
+      if constexpr (quantized) {
+        float* q_src = n_xf32;
+        if (input_smooth != nullptr) {
+          __bang_mul(n_qwork, n_xf32, n_sm, D);
+          q_src = n_qwork;
+        }
+        __bang_abs(n_qabs, q_src, D);
+        float max_abs = 0.0f;
+        argmax_val_f32_gpr(n_qabs, D, max_abs);
+        float scale = (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 1.0f;
+        float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+        __bang_mul_scalar(n_qwork, q_src, inv_scale, D);
+        __bang_float2int8_rn(reinterpret_cast<int8_t*>(n_wire), n_qwork, D, 0);
+        __store_nram(n_wire + (u_D >> 2), scale);
+      }
+
+      float* n_logits = n_parts;
+      if (k_splits == 4) {
+        __bang_add(n_logits, n_parts, n_parts + 2 * E, 2 * E);
+        __bang_add(n_logits, n_logits, n_logits + E, E);
+      } else if (k_splits == 8) {
+        __bang_add(n_logits, n_parts, n_parts + 4 * E, 4 * E);
+        __bang_add(n_logits, n_logits, n_logits + 2 * E, 2 * E);
+        __bang_add(n_logits, n_logits, n_logits + E, E);
+      } else {
+        for (int s = 1; s < k_splits; ++s) {
+          __bang_add(n_logits, n_logits, n_parts + s * E, E);
+        }
+      }
+
+      __bang_float2bfloat16_rn(n_bf, n_logits, E);
+      __bang_bfloat162float(n_logits, n_bf, E);
+
+      float* sel_ptr = n_scores;
+      if constexpr (scoring_mode == 1) {
+        __bang_mul_scalar(n_work, n_logits, -1.4426950408889634f, E);
+        __bang_pow2(n_work, n_work, E);
+        __bang_add_scalar(n_work, n_work, 1.0f, E);
+        __bang_recip(n_scores, n_work, E);
+        if constexpr (has_bias) {
+          __bang_add(n_sel, n_scores, n_bias, E);
+          sel_ptr = n_sel;
+        }
+      } else {
+        float max_v = 0.0f;
+        argmax_val_f32_gpr(n_logits, E, max_v);
+        __bang_sub_scalar(n_work, n_logits, max_v, E);
+        __bang_mul_scalar(n_work, n_work, 1.4426950408889634f, E);
+        __bang_pow2(n_scores, n_work, E);
+        __bang_sumpool(n_tmpmax, n_scores, 64, 1, n_eblocks, 1, n_eblocks, 1, 1);
+        __bang_sumpool(n_tmpmax + 64, n_tmpmax, 16, 1, 4, 1, 4, 1, 1);
+        __sync_compute();
+        float sum_e = 0.0f;
+        for (int i = 0; i < 16; ++i) sum_e += __load_nram(n_tmpmax + 64 + i);
+        __bang_mul_scalar(n_scores, n_scores, 1.0f / sum_e, E);
+      }
+
+      float* rw_out = n_wire + hidden_words;
+      int32_t* eid_out = reinterpret_cast<int32_t*>(n_wire) + hidden_words + K;
+      float sum_w = 0.0f;
+      for (int k = 0; k < K; ++k) {
+        float v = 0.0f;
+        uint32_t idx = 0;
+        argmax_f32_gpr(sel_ptr, E, v, idx);
+        if (__builtin_expect(idx >= static_cast<uint32_t>(E), 0)) {
+          idx = 0;
+          v = __load_nram(sel_ptr);
+        }
+        float w = has_bias ? __load_nram(n_scores + idx) : v;
+        sum_w += w;
+        __store_nram(rw_out + k, w);
+        __store_nram(eid_out + k, static_cast<int32_t>(idx));
+        if (k + 1 < K) {
+          __store_nram(sel_ptr + idx, -3.402823466e+38f);
+        }
+      }
+      __asm__ volatile("sync.psimd.csimd;\n\t" ::: "memory");
+      if (norm_topk) {
+        float mf = (sum_w > 0.0f) ? (route_scale / sum_w) : 0.0f;
+        __bang_mul_scalar(rw_out, rw_out, mf, K);
+      } else if (route_scale != 1.0f) {
+        __bang_mul_scalar(rw_out, rw_out, route_scale, K);
+      }
+      __sync_compute();
+      __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+      if (direct_rw != nullptr) {
+        __memcpy(direct_rw + t * K, rw_out, K * sizeof(float), NRAM2GDRAM);
+        __memcpy(direct_eid + t * K, eid_out, K * sizeof(int32_t), NRAM2GDRAM);
+        return;
+      }
+      __memcpy(packed_out + static_cast<int64_t>(t) * wire_cols,
+               n_wire, wire_cols * sizeof(float), NRAM2GDRAM);
+
+      if (tail_rows > 0 && T_local == static_cast<int>(tdim)) {
+        float* zrow = reinterpret_cast<float*>(g_nram + 152 * 1024);
+        int zlen = (wire_cols + 63) & ~63;
+        __bang_write_value(zrow, zlen, 0.0f);
+        __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+        for (int r = static_cast<int>(tid); r < tail_rows; r += static_cast<int>(tdim)) {
+          __memcpy_async(packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
+                         zrow, wire_cols * sizeof(float), NRAM2GDRAM);
+        }
+        __sync_io();
+      }
+    } else if (tail_rows > 0) {
+      int helper_id = static_cast<int>(tid) - T_local;
+      int n_helpers = static_cast<int>(tdim) - T_local;
+      float* zrow = reinterpret_cast<float*>(g_nram + 36 * 1024);
+      int zlen = (wire_cols + 63) & ~63;
+      __bang_write_value(zrow, zlen, 0.0f);
+      __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+      for (int r = helper_id; r < tail_rows; r += n_helpers) {
+        __memcpy_async(packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
+                       zrow, wire_cols * sizeof(float), NRAM2GDRAM);
+      }
+      __sync_io();
+    }
+    return;
+  }
+}
+
+
+}  // namespace
+
+bool try_launch_mega_gate_decode_fast(
+    const bfloat16_t* x_local,
+    const bfloat16_t* gate_w,
+    const float* score_bias,
+    const float* input_smooth,
+    float* packed_out,
+    float* direct_rw,
+    int32_t* direct_eid,
+    float* ws_logits_split,
+    int32_t T_local,
+    int32_t T_pad,
+    int32_t D,
+    int32_t E,
+    int32_t K,
+    int32_t m19_scoring_mode,  // 0=sigmoid, 1=softmax
+    int32_t norm_topk,
+    float route_scale,
+    int32_t quantized,
+    cnrtQueue_t queue) {
+  if (T_local <= 0 || T_local > 32 || ws_logits_split == nullptr) return false;
+  const uint32_t u_E = static_cast<uint32_t>(E);
+  const uint32_t u_D = static_cast<uint32_t>(D);
+  const uint32_t n_eblocks_u = u_E >> 6;
+  const uint32_t k_splits_u = (n_eblocks_u > 0 && (32u % n_eblocks_u == 0u)) ? (32u / n_eblocks_u) : 0u;
+  const uint32_t k_chunk_u = (k_splits_u > 0u) ? (u_D / k_splits_u) : 0u;
+  const bool use_path_a =
+      (k_splits_u > 0u) && (u_D % k_splits_u == 0u) &&
+      (D <= 4096) && (E <= 512) &&
+      (static_cast<int64_t>(k_splits_u) * T_local * E <= 65536) &&
+      (static_cast<int64_t>(T_local) * k_chunk_u * sizeof(bfloat16_t) <= 48 * 1024) &&
+      (static_cast<int64_t>(64) * k_chunk_u * sizeof(bfloat16_t) <= 256 * 1024);
+  if (!use_path_a) return false;
+
+  const int32_t payload_bytes = quantized ? (D + 4) : (D * 2);
+  const int32_t hidden_words = (payload_bytes + 3) >> 2;
+  const int32_t wire_cols = hidden_words + 2 * K;
+  // m60 convention: 1=sigmoid, 0=softmax (inverse of m19!)
+  const int32_t m60_scoring_mode = (m19_scoring_mode == 0) ? 1 : 0;
+  // Direct mode quantizes the original input in the expert kernel.
+  const int32_t q = quantized && direct_rw == nullptr ? 1 : 0;
+  const int sm = (m60_scoring_mode == 1) ? ((score_bias != nullptr) ? 2 : 1) : 0;
+  cnrtDim3_t dim = {32, 1, 1};
+
+  if (q == 0 && sm == 0) {
+    mega_gate_union8_kernel<kVarDecode, 0, 0><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
+        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
+        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  } else if (q == 0 && sm == 1) {
+    mega_gate_union8_kernel<kVarDecode, 0, 1><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
+        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
+        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  } else if (q == 0 && sm == 2) {
+    mega_gate_union8_kernel<kVarDecode, 0, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
+        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
+        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  } else if (q == 1 && sm == 0) {
+    mega_gate_union8_kernel<kVarDecode, 1, 0><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
+        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
+        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  } else if (q == 1 && sm == 1) {
+    mega_gate_union8_kernel<kVarDecode, 1, 1><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
+        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
+        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  } else {
+    mega_gate_union8_kernel<kVarDecode, 1, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(
+        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
+        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
+        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  }
+  return true;
+}
+
+}  // namespace xllm66

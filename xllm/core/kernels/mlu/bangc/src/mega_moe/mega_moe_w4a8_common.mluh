@@ -1,0 +1,219 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+ * Licensed under the Apache License, Version 2.0. */
+// Shared W4A8 scale & WRAM loading helpers (included inside w4a8_detail & p2_w4a8).
+
+__mlu_func__ inline void mul_rows_by_scale_unroll4(
+    float* dst, const float* scales, int32_t rows, int32_t cols) {
+  int32_t r = 0;
+  for (; r + 3 < rows; r += 4) {
+    const float s0 = scales[r + 0];
+    const float s1 = scales[r + 1];
+    const float s2 = scales[r + 2];
+    const float s3 = scales[r + 3];
+    __bang_mul_scalar(dst + (r + 0) * cols, dst + (r + 0) * cols, s0, cols);
+    __bang_mul_scalar(dst + (r + 1) * cols, dst + (r + 1) * cols, s1, cols);
+    __bang_mul_scalar(dst + (r + 2) * cols, dst + (r + 2) * cols, s2, cols);
+    __bang_mul_scalar(dst + (r + 3) * cols, dst + (r + 3) * cols, s3, cols);
+  }
+  for (; r < rows; ++r) {
+    __bang_mul_scalar(dst + r * cols, dst + r * cols, scales[r], cols);
+  }
+}
+
+__mlu_func__ inline void mul_pair_rows_by_scale_unroll4(
+    float* a, float* b, const float* scales, int32_t rows, int32_t cols) {
+  int32_t r = 0;
+  for (; r + 3 < rows; r += 4) {
+    const float s0 = scales[r + 0];
+    const float s1 = scales[r + 1];
+    const float s2 = scales[r + 2];
+    const float s3 = scales[r + 3];
+    __bang_mul_scalar(a + (r + 0) * cols, a + (r + 0) * cols, s0, cols);
+    __bang_mul_scalar(b + (r + 0) * cols, b + (r + 0) * cols, s0, cols);
+    __bang_mul_scalar(a + (r + 1) * cols, a + (r + 1) * cols, s1, cols);
+    __bang_mul_scalar(b + (r + 1) * cols, b + (r + 1) * cols, s1, cols);
+    __bang_mul_scalar(a + (r + 2) * cols, a + (r + 2) * cols, s2, cols);
+    __bang_mul_scalar(b + (r + 2) * cols, b + (r + 2) * cols, s2, cols);
+    __bang_mul_scalar(a + (r + 3) * cols, a + (r + 3) * cols, s3, cols);
+    __bang_mul_scalar(b + (r + 3) * cols, b + (r + 3) * cols, s3, cols);
+  }
+  for (; r < rows; ++r) {
+    const float s = scales[r];
+    __bang_mul_scalar(a + r * cols, a + r * cols, s, cols);
+    __bang_mul_scalar(b + r * cols, b + r * cols, s, cols);
+  }
+}
+
+// For G <= 8 (includes W2 G_I = 2, 5, 6 and qwen35 W13 G_D = 8), write 4 contiguous rows (256B/512B)
+// per WRAM bank; for G > 8 (G_D = 16, 20), keep NRAM source reads contiguous (4 calls instead of 16..20).
+__mlu_func__ inline void repack_64rows_nram_to_wram(
+    int8_t* wram_slot,
+    const int8_t* nram_64,
+    int32_t grp,
+    int32_t row_bytes,
+    int32_t full_row_bytes,
+    int32_t filter_stride,
+    int32_t G) {
+  const int32_t dst_grp = (grp << 2) * row_bytes;
+  if (G > 4) {
+    for (int32_t r = 0; r < 4; ++r) {
+      __memcpy_async(
+          wram_slot + dst_grp + r * row_bytes,
+          nram_64 + r * full_row_bytes,
+          row_bytes, NRAM2WRAM,
+          filter_stride, G - 1, kBankStride, 15,
+          row_bytes, G - 1, 4 * full_row_bytes, 15);
+    }
+  } else {
+    for (int32_t gi = 0; gi < G; ++gi) {
+      __memcpy_async(
+          wram_slot + gi * filter_stride + dst_grp,
+          nram_64 + gi * row_bytes,
+          row_bytes, NRAM2WRAM,
+          row_bytes, 3, kBankStride, 15,
+          full_row_bytes, 3, 4 * full_row_bytes, 15);
+    }
+  }
+}
+
+// Continuous ping-pong IO0->MV WRAM loader across consecutive tiles (ZERO inter-tile MV->IO0 bubble!)
+// `stg_flip` tracks which 64-row staging half is FREE to receive grp=0 immediately!
+__mlu_func__ inline void load_wram_groups_io0_pingpong(
+    int8_t* wram_slot,
+    const int8_t* W_src,
+    int8_t* nram_stg,
+    int32_t stg_bytes,
+    int32_t n_tile,
+    int32_t row_bytes,
+    int32_t full_row_bytes,
+    int32_t G,
+    int32_t& stg_flip,
+    bool prev_active,
+    bool& grp0_preloaded,
+    const int8_t* next_W_src) {
+  const int32_t lt_groups = static_cast<uint32_t>(n_tile) >> 6;
+  const int32_t filter_stride = (static_cast<uint32_t>(n_tile) >> 4) * row_bytes;
+  const int32_t chunk64_bytes = full_row_bytes << 6;
+  const int32_t total_bytes = n_tile * full_row_bytes;
+
+  if (lt_groups >= 2 && chunk64_bytes >= 65536 && stg_bytes >= (chunk64_bytes << 1)) {
+    int8_t* s0 = nram_stg;
+    int8_t* s1 = nram_stg + chunk64_bytes;
+    int32_t cur_slot = stg_flip;
+    if (!grp0_preloaded) {
+      if (prev_active) sync_mv_to_io0();
+      __memcpy_async(cur_slot ? s1 : s0, W_src, chunk64_bytes, GDRAM2NRAM);
+    }
+    bool next_preloaded = false;
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      int8_t* cur = cur_slot ? s1 : s0;
+      int8_t* nxt = cur_slot ? s0 : s1;
+      const bool has_next_io = (grp + 1 < lt_groups) || (next_W_src != nullptr);
+      if (has_next_io && (grp >= 1 || prev_active)) {
+        sync_mv_to_io0();
+      }
+      sync_io0_to_mv();
+      if (grp + 1 < lt_groups) {
+        __memcpy_async(nxt, W_src + static_cast<int64_t>(grp + 1) * chunk64_bytes,
+                       chunk64_bytes, GDRAM2NRAM);
+      } else if (next_W_src != nullptr) {
+        __memcpy_async(nxt, next_W_src, chunk64_bytes, GDRAM2NRAM);
+        next_preloaded = true;
+      }
+      repack_64rows_nram_to_wram(
+          wram_slot, cur, grp, row_bytes, full_row_bytes, filter_stride, G);
+      cur_slot ^= 1;
+    }
+    stg_flip = cur_slot;
+    grp0_preloaded = next_preloaded;
+  } else {
+    grp0_preloaded = false;
+    if (prev_active) sync_mv_to_io0();
+    if (stg_bytes >= total_bytes) {
+      __memcpy_async(nram_stg, W_src, total_bytes, GDRAM2NRAM);
+      sync_io0_to_mv();
+      for (int32_t grp = 0; grp < lt_groups; ++grp) {
+        repack_64rows_nram_to_wram(
+            wram_slot, nram_stg + grp * chunk64_bytes,
+            grp, row_bytes, full_row_bytes, filter_stride, G);
+      }
+    } else if (stg_bytes >= chunk64_bytes) {
+      for (int32_t grp = 0; grp < lt_groups; ++grp) {
+        if (grp > 0) sync_mv_to_io0();
+        __memcpy_async(nram_stg, W_src + static_cast<int64_t>(grp) * chunk64_bytes,
+                       chunk64_bytes, GDRAM2NRAM);
+        sync_io0_to_mv();
+        repack_64rows_nram_to_wram(
+            wram_slot, nram_stg, grp, row_bytes, full_row_bytes, filter_stride, G);
+      }
+    } else {
+      for (int32_t gi = 0; gi < G; ++gi) {
+        load_wram_16bank(
+            wram_slot + gi * filter_stride,
+            W_src + gi * row_bytes,
+            n_tile, row_bytes, full_row_bytes);
+      }
+    }
+    stg_flip = 0;
+  }
+}
+
+// Non-blocking pure-IO0 -> MV 16-bank WRAM loader (never stalls scalar/LTU/SIMD!)
+__mlu_func__ inline void load_wram_groups_io0_async(
+    int8_t* wram_slot,
+    const int8_t* W_src,
+    int8_t* nram_stg,
+    int32_t stg_bytes,
+    int32_t n_tile,
+    int32_t row_bytes,
+    int32_t full_row_bytes,
+    int32_t G) {
+  const int32_t lt_groups = static_cast<uint32_t>(n_tile) >> 6;
+  const int32_t filter_stride = (static_cast<uint32_t>(n_tile) >> 4) * row_bytes;
+  const int32_t chunk64_bytes = full_row_bytes << 6;
+  const int32_t total_bytes = n_tile * full_row_bytes;
+
+  if (lt_groups >= 2 && chunk64_bytes >= 65536 && stg_bytes >= (chunk64_bytes << 1)) {
+    int8_t* s0 = nram_stg;
+    int8_t* s1 = nram_stg + chunk64_bytes;
+    __memcpy_async(s0, W_src, chunk64_bytes, GDRAM2NRAM);
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      int8_t* cur = (grp & 1) ? s1 : s0;
+      int8_t* nxt = (grp & 1) ? s0 : s1;
+      if (grp + 1 < lt_groups && grp >= 1) sync_mv_to_io0();
+      sync_io0_to_mv();
+      if (grp + 1 < lt_groups) {
+        __memcpy_async(nxt, W_src + static_cast<int64_t>(grp + 1) * chunk64_bytes,
+                       chunk64_bytes, GDRAM2NRAM);
+      }
+      repack_64rows_nram_to_wram(
+          wram_slot, cur, grp, row_bytes, full_row_bytes, filter_stride, G);
+    }
+  } else if (stg_bytes >= total_bytes) {
+    __memcpy_async(nram_stg, W_src, total_bytes, GDRAM2NRAM);
+    sync_io0_to_mv();
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      repack_64rows_nram_to_wram(
+          wram_slot, nram_stg + grp * chunk64_bytes,
+          grp, row_bytes, full_row_bytes, filter_stride, G);
+    }
+  } else if (stg_bytes >= chunk64_bytes) {
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      if (grp > 0) sync_mv_to_io0();
+      __memcpy_async(nram_stg, W_src + static_cast<int64_t>(grp) * chunk64_bytes,
+                     chunk64_bytes, GDRAM2NRAM);
+      sync_io0_to_mv();
+      repack_64rows_nram_to_wram(
+          wram_slot, nram_stg, grp, row_bytes, full_row_bytes, filter_stride, G);
+    }
+  } else {
+    for (int32_t gi = 0; gi < G; ++gi) {
+      load_wram_16bank(
+          wram_slot + gi * filter_stride,
+          W_src + gi * row_bytes,
+          n_tile, row_bytes, full_row_bytes);
+    }
+  }
+}
+
+

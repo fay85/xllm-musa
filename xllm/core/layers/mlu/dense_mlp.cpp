@@ -17,9 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+
 #include "common/flash_comm1_context.h"
 #include "core/kernels/mlu/mlu_ops_api.h"
 #include "core/kernels/ops_api.h"
+#include "framework/lora/lora_context.h"
 #include "kernels/mlu/bangc/include/shared_swiglu.h"
 #include "util/tensor_helper.h"
 
@@ -115,6 +118,39 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
                                             options,
                                             /*proj_name=*/"down_proj",
                                             down_proj_extra_args));
+}
+
+std::optional<MluDenseMLPImpl::SharedWeights>
+MluDenseMLPImpl::shared_expert_weights(bool quantized) const {
+  if (!gate_up_proj_ || !down_proj_ || !gate_up_proj_->is_weight_loaded() ||
+      !down_proj_->is_weight_loaded() || clamp_limit_ ||
+      is_smoothquant_ != quantized ||
+      (process_group_ && process_group_->world_size() != 1)) {
+    return std::nullopt;
+  }
+  const auto* ctx = current_lora_context();
+  if (ctx && ctx->adapter_ids &&
+      std::any_of(ctx->adapter_ids->begin(),
+                  ctx->adapter_ids->end(),
+                  [](uint64_t id) { return id != 0; })) {
+    return std::nullopt;
+  }
+  SharedWeights weights{.gate_up = gate_up_proj_->weight(),
+                        .down = down_proj_->weight()};
+  const torch::ScalarType dtype = quantized ? torch::kInt8 : torch::kBFloat16;
+  for (const auto* weight : {&weights.gate_up, &weights.down}) {
+    if (!weight->defined() || weight->scalar_type() != dtype ||
+        !weight->is_contiguous()) {
+      return std::nullopt;
+    }
+  }
+  if (quantized) {
+    weights.gate_up_scale = gate_up_proj_->per_channel_scale();
+    weights.down_scale = down_proj_->per_channel_scale();
+    weights.input_smooth = gate_up_proj_->smooth();
+    weights.act_smooth = down_proj_->smooth();
+  }
+  return weights;
 }
 
 torch::Tensor MluDenseMLPImpl::forward(const torch::Tensor& hidden_states) {

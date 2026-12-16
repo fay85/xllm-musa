@@ -33,7 +33,8 @@ class AttentionImpl : public torch::nn::Module {
                 int64_t head_size,
                 float scale,
                 int64_t num_kv_heads,
-                int64_t sliding_window);
+                int64_t sliding_window,
+                bool use_half_softmax = false);
   AttentionImpl(int64_t num_heads,
                 int64_t head_size,
                 int64_t num_kv_heads,
@@ -85,6 +86,7 @@ class AttentionImpl : public torch::nn::Module {
   bool use_fused_mla_qkv_;
   bool enable_lighting_indexer_;
   bool enable_mla_;
+  bool use_half_softmax_ = false;
   int64_t sliding_window_;
 };
 TORCH_MODULE(Attention);

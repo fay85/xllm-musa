@@ -261,7 +261,11 @@ void set_shared_smooth(
 // including when the checkpoint happens to have identical input smooth rows.
 class ReferenceMoE final : public FusedMoEImpl {
  public:
-  using FusedMoEImpl::forward_routed_experts_base;
+  torch::Tensor forward_routed_experts_base(const torch::Tensor& rows,
+                                            const RouteInfo& route,
+                                            torch::ScalarType dtype) {
+    return experts_->forward(rows, route, dtype);
+  }
   using FusedMoEImpl::FusedMoEImpl;
 };
 

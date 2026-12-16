@@ -26,6 +26,7 @@ struct FusedMoEArgs {
   bool skip_gate_load = false;
   bool use_hash = false;
   std::string module_prefix;
+  bool enable_mega_moe = false;
 };
 
 }  // namespace layer

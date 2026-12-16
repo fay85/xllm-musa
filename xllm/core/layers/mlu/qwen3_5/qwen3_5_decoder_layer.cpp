@@ -95,7 +95,7 @@ Qwen3_5DecoderLayerImpl::Qwen3_5DecoderLayerImpl(const ModelContext& context,
         "mlp",
         Qwen3_5FusedMoE(
             model_args,
-            FusedMoEArgs{.is_gated = true},
+            FusedMoEArgs{.is_gated = true, .enable_mega_moe = true},
             quant_args,
             parallel_args_,
             options,

@@ -63,9 +63,10 @@ __mlu_func__ __attribute__((always_inline)) void mega_finalize_weights_f32(
                        hv_lo, hv_hi, norm_is_f32, a_is_f32, dt_is_f32);
 }
 
+template <typename IndexType>
 __mlu_func__ __attribute__((noinline)) void mega_ver_qk_fallback(
     bfloat16_t *conv_cache, const bfloat16_t *qkv,
-    const int64_t *cidx_cache, const int32_t *acc_cache, const int8_t *init_cache,
+    const IndexType *cidx_cache, const int32_t *acc_cache, const int8_t *init_cache,
     bfloat16_t *qk_buf, int B, int fixed_q, int Hk,
     int64_t C_bytes, int64_t qkv_stride, int64_t qkv_row_bytes, int64_t conv_stride0) {
   const int C = (int)(C_bytes / (int64_t)sizeof(bfloat16_t));
@@ -136,7 +137,7 @@ __mlu_func__ __attribute__((always_inline)) void mega_conv1d_silu_chunk_f32(
 // ============================================================================
 // KERNEL 1: 1-Kernel Mega-GDN Decode (h1: q4_dec_1x1, q38_dec_1x1)
 // ============================================================================
-template <int GATE_TYPE, bool IsT1 = false, bool SingleWave = false, bool WideD = false>
+template <int GATE_TYPE, bool IsT1 = false, bool SingleWave = false, bool WideD = false, typename IndexType>
 __mlu_global__ void gdn_mega_dec_h1_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -153,8 +154,8 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
     const bfloat16_t *__restrict__ w_b_packed,
     const bfloat16_t *__restrict__ w_a_packed,
     const bfloat16_t *__restrict__ w_o_packed,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
+    const IndexType *__restrict__ conv_indices,
+    const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
     const int8_t *__restrict__ initial,
     const bfloat16_t *__restrict__ conv_w,
@@ -200,8 +201,8 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
   __nram__ float neg_exp_a_cache[64];
   __nram__ float dt_bias_cache[64];
   __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ int64_t cidx_cache[kMegaCachedReqs];
-  __nram__ int64_t wslot_cache[kMegaCachedReqs];
+  __nram__ IndexType cidx_cache[kMegaCachedReqs];
+  __nram__ IndexType wslot_cache[kMegaCachedReqs];
   __nram__ int32_t acc_cache[kMegaCachedReqs];
   __nram__ int8_t init_cache[kMegaCachedReqs];
 
@@ -246,14 +247,14 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
   auto issue_p2_meta_io0 = [&]() {
     issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                             norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
     __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
     if (slots_stride0 == 1) {
-      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     } else {
-      __memcpy_io0_async(wslot_cache, slots, sizeof(int64_t), GDRAM2NRAM,
-                         sizeof(int64_t), slots_stride0 * sizeof(int64_t), B - 1);
+      __memcpy_io0_async(wslot_cache, slots, sizeof(IndexType), GDRAM2NRAM,
+                         sizeof(IndexType), slots_stride0 * sizeof(IndexType), B - 1);
     }
   };
 
@@ -652,7 +653,7 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
 // ============================================================================
 // KERNEL 2: 1-Kernel Mega-GDN Decode (gh: q4_dec_4x1/32x1, q38_dec_4x1/32x1)
 // ============================================================================
-template <int GATE_TYPE, int GroupHeads, bool WideD = false>
+template <int GATE_TYPE, int GroupHeads, bool WideD = false, typename IndexType>
 __mlu_global__ void gdn_mega_dec_gh_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -672,8 +673,8 @@ __mlu_global__ void gdn_mega_dec_gh_kernel(
     const bfloat16_t *__restrict__ w_qkvz_rm,
     const bfloat16_t *__restrict__ w_ba_rm,
     const bfloat16_t *__restrict__ w_o_rm,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
+    const IndexType *__restrict__ conv_indices,
+    const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
     const int8_t *__restrict__ initial,
     const bfloat16_t *__restrict__ conv_w,
@@ -722,8 +723,8 @@ __mlu_global__ void gdn_mega_dec_gh_kernel(
   __nram__ float neg_exp_a_cache[64];
   __nram__ float dt_bias_cache[64];
   __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ int64_t cidx_cache[kMegaCachedReqs];
-  __nram__ int64_t wslot_cache[kMegaCachedReqs];
+  __nram__ IndexType cidx_cache[kMegaCachedReqs];
+  __nram__ IndexType wslot_cache[kMegaCachedReqs];
   __nram__ int32_t acc_cache[kMegaCachedReqs];
   __nram__ int8_t init_cache[kMegaCachedReqs];
 
@@ -807,14 +808,14 @@ __mlu_global__ void gdn_mega_dec_gh_kernel(
   auto issue_p2_meta_io0 = [&]() {
     issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                             norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
     __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
     if (slots_stride0 == 1) {
-      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     } else {
-      __memcpy_io0_async(wslot_cache, slots, sizeof(int64_t), GDRAM2NRAM,
-                         sizeof(int64_t), slots_stride0 * sizeof(int64_t), B - 1);
+      __memcpy_io0_async(wslot_cache, slots, sizeof(IndexType), GDRAM2NRAM,
+                         sizeof(IndexType), slots_stride0 * sizeof(IndexType), B - 1);
     }
   };
 
@@ -1498,7 +1499,7 @@ __mlu_global__ void gdn_mega_dec_gh_kernel(
 // ============================================================================
 // KERNEL 3: 1-Kernel Mega-GDN Verify (h1: q4_ver_1x4, q38_ver_1x4, q38_ver_2x3_tp2)
 // ============================================================================
-template <int GATE_TYPE, bool WideD = false, int StepChunk = kMegaVerStepChunk>
+template <int GATE_TYPE, bool WideD = false, int StepChunk = kMegaVerStepChunk, typename IndexType>
 __mlu_global__ void gdn_mega_ver_h1_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -1515,8 +1516,8 @@ __mlu_global__ void gdn_mega_ver_h1_kernel(
     const bfloat16_t *__restrict__ w_b_packed,
     const bfloat16_t *__restrict__ w_a_packed,
     const bfloat16_t *__restrict__ w_o_packed,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
+    const IndexType *__restrict__ conv_indices,
+    const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
     const int8_t *__restrict__ initial,
     const bfloat16_t *__restrict__ conv_w,
@@ -1565,10 +1566,10 @@ __mlu_global__ void gdn_mega_ver_h1_kernel(
   __nram__ float neg_exp_a_cache[64];
   __nram__ float dt_bias_cache[64];
   __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ int64_t cidx_cache[kMegaCachedReqs];
+  __nram__ IndexType cidx_cache[kMegaCachedReqs];
   __nram__ int32_t acc_cache[kMegaCachedReqs];
   __nram__ int8_t init_cache[kMegaCachedReqs];
-  __nram__ int64_t slots_cache[kMegaVerSlotsElems];
+  __nram__ IndexType slots_cache[kMegaVerSlotsElems];
 
   const int C = (2 * Hk + Hv) * kDim;
   const int V_dim = Hv * kDim;
@@ -1651,10 +1652,10 @@ __mlu_global__ void gdn_mega_ver_h1_kernel(
   auto issue_p2_meta_io0 = [&]() {
     issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                             norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
     __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
-    __memcpy_io0_async(slots_cache, slots, (size_t)(B * slots_cols) * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(slots_cache, slots, (size_t)(B * slots_cols) * sizeof(IndexType), GDRAM2NRAM);
   };
 
   WaveMeta cur_m, nxt_m;
@@ -1979,7 +1980,7 @@ __mlu_global__ void gdn_mega_ver_h1_kernel(
           qk_cached_hk = cur_m.hk;
           qk_cached_req = cur_m.req;
         }
-        const int64_t *const srow = slots_cache + cur_m.req * slots_cols;
+        const IndexType *const srow = slots_cache + cur_m.req * slots_cols;
 
         if (__builtin_expect(chunk_has_state, 1)) {
           conv_plain_f32(base_proj, qk_f32, wram_src_tb, m_qk, kDim, v_w);
@@ -2225,13 +2226,13 @@ __mlu_global__ void gdn_mega_ver_h1_kernel(
 // COMPACT RUNTIME-TileW INLINE CONV1D+SILU+CONVCACHE FOR 1-KERNEL MEGA-VER2S
 // Single compact instantiation (zero 5x template I-cache bloat!). Reuses state_fp32 (385.5 KiB).
 // ============================================================================
-template <int StepChunk = kMegaVerStepChunk, typename LastIo0Fn>
+template <int StepChunk = kMegaVerStepChunk, typename LastIo0Fn, typename IndexType>
 __mlu_func__ __attribute__((always_inline)) void mega_conv1d_spec_inline(
     char *nram_scratch,
     bfloat16_t *__restrict__ qkv_conv,
     bfloat16_t *__restrict__ conv_cache,
     const bfloat16_t *__restrict__ qkv,
-    const int64_t *__restrict__ cidx_cache,
+    const IndexType *__restrict__ cidx_cache,
     const int32_t *__restrict__ acc_cache,
     const int8_t *__restrict__ init_cache,
     const bfloat16_t *__restrict__ conv_w,
@@ -2498,7 +2499,7 @@ __mlu_func__ __attribute__((always_inline)) void mega_conv1d_spec_inline(
 //             -> overlaps Phase-3 W_o[0..1] on io0!
 //   Phase 3: 4-slot WRAM o_proj_local!
 // ============================================================================
-template <int GATE_TYPE, int GroupHeads, bool WideD = false, int StepChunk = kMegaVerStepChunk>
+template <int GATE_TYPE, int GroupHeads, bool WideD = false, int StepChunk = kMegaVerStepChunk, typename IndexType>
 __mlu_global__ void gdn_mega_ver2s_gh_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -2519,8 +2520,8 @@ __mlu_global__ void gdn_mega_ver2s_gh_kernel(
     const bfloat16_t *__restrict__ w_qkvz_rm,
     const bfloat16_t *__restrict__ w_ba_rm,
     const bfloat16_t *__restrict__ w_o_rm,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
+    const IndexType *__restrict__ conv_indices,
+    const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
     const int8_t *__restrict__ initial,
     const bfloat16_t *__restrict__ conv_w,
@@ -2565,10 +2566,10 @@ __mlu_global__ void gdn_mega_ver2s_gh_kernel(
   __nram__ float neg_exp_a_cache[64];
   __nram__ float dt_bias_cache[64];
   __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ int64_t cidx_cache[kMegaCachedReqs];
+  __nram__ IndexType cidx_cache[kMegaCachedReqs];
   __nram__ int32_t acc_cache[kMegaCachedReqs];
   __nram__ int8_t init_cache[kMegaCachedReqs];
-  __nram__ int64_t slots_cache[kMegaVerSlotsElems];
+  __nram__ IndexType slots_cache[kMegaVerSlotsElems];
   __nram__ bfloat16_t ba_all_cache[2 * kV2AbAllElems];
   bfloat16_t *const a_all_cache = ba_all_cache;
   bfloat16_t *const b_all_cache = ba_all_cache + kV2AbAllElems;
@@ -2641,10 +2642,10 @@ __mlu_global__ void gdn_mega_ver2s_gh_kernel(
   auto issue_p2_meta_io0 = [&]() {
     issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                             norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
     __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
-    __memcpy_io0_async(slots_cache, slots, (size_t)(B * slots_cols) * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(slots_cache, slots, (size_t)(B * slots_cols) * sizeof(IndexType), GDRAM2NRAM);
   };
 
   auto issue_p2_job0_io0_and_finalize = [&]() {
@@ -3094,7 +3095,7 @@ __mlu_global__ void gdn_mega_ver2s_gh_kernel(
         const int n_out_elems = ch_len * kVWidth;
         const bfloat16_t *const ga_ptr = ga_raw[io_bank];
         const bfloat16_t *const gb_ptr = gb_raw[io_bank];
-        const int64_t *const srow = slots_cache + cur_m.req * slots_cols;
+        const IndexType *const srow = slots_cache + cur_m.req * slots_cols;
 
 #pragma clang loop unroll(disable)
         for (int g = 0; g < GroupHeads; ++g) {
@@ -3332,7 +3333,7 @@ __mlu_global__ void gdn_mega_ver2s_gh_kernel(
 }
 
 
-template <int GATE_TYPE, bool IsT1 = false, bool UseRawRm = false>
+template <int GATE_TYPE, bool IsT1 = false, bool UseRawRm = false, typename IndexType>
 __mlu_global__ void gdn_mega_dec_h1_wide_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -3352,8 +3353,8 @@ __mlu_global__ void gdn_mega_dec_h1_wide_kernel(
     const bfloat16_t *__restrict__ w_qkvz_rm,
     const bfloat16_t *__restrict__ w_ba_rm,
     const bfloat16_t *__restrict__ w_o_rm,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
+    const IndexType *__restrict__ conv_indices,
+    const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
     const int8_t *__restrict__ initial,
     const bfloat16_t *__restrict__ conv_w,
@@ -3401,8 +3402,8 @@ __mlu_global__ void gdn_mega_dec_h1_wide_kernel(
   __nram__ float neg_exp_a_cache[64];
   __nram__ float dt_bias_cache[64];
   __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ int64_t cidx_cache[kMegaCachedReqs];
-  __nram__ int64_t wslot_cache[kMegaCachedReqs];
+  __nram__ IndexType cidx_cache[kMegaCachedReqs];
+  __nram__ IndexType wslot_cache[kMegaCachedReqs];
   __nram__ int32_t acc_cache[kMegaCachedReqs];
   __nram__ int8_t init_cache[kMegaCachedReqs];
 
@@ -3447,14 +3448,14 @@ __mlu_global__ void gdn_mega_dec_h1_wide_kernel(
   auto issue_p2_meta_io0 = [&]() {
     issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                             norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
     __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
     if (slots_stride0 == 1) {
-      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     } else {
-      __memcpy_io0_async(wslot_cache, slots, sizeof(int64_t), GDRAM2NRAM,
-                         sizeof(int64_t), slots_stride0 * sizeof(int64_t), B - 1);
+      __memcpy_io0_async(wslot_cache, slots, sizeof(IndexType), GDRAM2NRAM,
+                         sizeof(IndexType), slots_stride0 * sizeof(IndexType), B - 1);
     }
   };
 
@@ -3858,7 +3859,7 @@ __mlu_global__ void gdn_mega_dec_h1_wide_kernel(
 }
 
 
-template <int GATE_TYPE, bool UseRawRm = false, int StepChunk = kMegaVerStepChunk>
+template <int GATE_TYPE, bool UseRawRm = false, int StepChunk = kMegaVerStepChunk, typename IndexType>
 __mlu_global__ void gdn_mega_ver_h1_wide_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -3878,8 +3879,8 @@ __mlu_global__ void gdn_mega_ver_h1_wide_kernel(
     const bfloat16_t *__restrict__ w_qkvz_rm,
     const bfloat16_t *__restrict__ w_ba_rm,
     const bfloat16_t *__restrict__ w_o_rm,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
+    const IndexType *__restrict__ conv_indices,
+    const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
     const int8_t *__restrict__ initial,
     const bfloat16_t *__restrict__ conv_w,
@@ -3929,10 +3930,10 @@ __mlu_global__ void gdn_mega_ver_h1_wide_kernel(
   __nram__ float neg_exp_a_cache[64];
   __nram__ float dt_bias_cache[64];
   __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ int64_t cidx_cache[kMegaCachedReqs];
+  __nram__ IndexType cidx_cache[kMegaCachedReqs];
   __nram__ int32_t acc_cache[kMegaCachedReqs];
   __nram__ int8_t init_cache[kMegaCachedReqs];
-  __nram__ int64_t slots_cache[kMegaVerSlotsElems];
+  __nram__ IndexType slots_cache[kMegaVerSlotsElems];
 
   const int C = (2 * Hk + Hv) * kDim;
   const int V_dim = Hv * kDim;
@@ -4008,10 +4009,10 @@ __mlu_global__ void gdn_mega_ver_h1_wide_kernel(
   auto issue_p2_meta_io0 = [&]() {
     issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                             norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
     __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
     __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
-    __memcpy_io0_async(slots_cache, slots, (size_t)(B * slots_cols) * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_io0_async(slots_cache, slots, (size_t)(B * slots_cols) * sizeof(IndexType), GDRAM2NRAM);
   };
 
   WaveMeta cur_m, nxt_m;
@@ -4284,7 +4285,7 @@ __mlu_global__ void gdn_mega_ver_h1_wide_kernel(
           qk_cached_hk = cur_m.hk;
           qk_cached_req = cur_m.req;
         }
-        const int64_t *const srow = slots_cache + cur_m.req * slots_cols;
+        const IndexType *const srow = slots_cache + cur_m.req * slots_cols;
 
         if (__builtin_expect(chunk_has_state, 1)) {
           conv_plain_f32(base_proj, qk_f32, wram_src_tb, m_qk, kDim, kDim);
@@ -4605,6 +4606,22 @@ static inline bool mega_check_mem_and_wide(
   return true;
 }
 
+// Keep slot IDs in their input dtype. Cache strides and address calculations
+// stay 64-bit even when the IDs are int32.
+template <typename Launch>
+void dispatch_mega_indices(bool indices_i32,
+                           const void* conv_indices,
+                           const void* slots,
+                           Launch launch) {
+  if (indices_i32) {
+    launch(static_cast<const int32_t*>(conv_indices),
+           static_cast<const int32_t*>(slots));
+  } else {
+    launch(static_cast<const int64_t*>(conv_indices),
+           static_cast<const int64_t*>(slots));
+  }
+}
+
 }  // namespace
 
 extern "C" bool try_launch_gdn_mega_dec_592(
@@ -4615,7 +4632,7 @@ extern "C" bool try_launch_gdn_mega_dec_592(
     const void *w_qkvz_packed, const void *w_b_packed, const void *w_a_packed,
     const void *w_o_packed,
     const void *w_qkvz_rm, const void *w_ba_rm, const void *w_o_rm,
-    const void *conv_indices, const void *slots,
+    const void *conv_indices, const void *slots, bool indices_i32,
     const void *accepted, const void *initial,
     const void *conv_w, const void *A_log, const void *dt_bias, const void *norm_w,
     int B, int D, int Hk, int Hv, int k_blk,
@@ -4686,19 +4703,21 @@ extern "C" bool try_launch_gdn_mega_dec_592(
       constexpr int kGate = decltype(gate_tag)::value;
       constexpr int kGh = decltype(gh_tag)::value;
       constexpr bool kWide = decltype(wide_tag)::value;
-      gdn_mega_dec_gh_kernel<kGate, kGh, kWide><<<dim, ft, queue>>>(
-          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
-          (bfloat16_t *)conv_cache, (float *)state_cache,
-          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-          use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
-          (const int64_t *)conv_indices, (const int64_t *)slots,
-          (const int32_t *)accepted, (const int8_t *)initial,
-          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-          B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-          conv_stride0, state_stride0, slots_stride0);
+      dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
+        gdn_mega_dec_gh_kernel<kGate, kGh, kWide><<<dim, ft, queue>>>(
+            (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
+            (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
+            (bfloat16_t *)conv_cache, (float *)state_cache,
+            (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
+            (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
+            (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
+            use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
+            conv_ids, slot_ids,
+            (const int32_t *)accepted, (const int8_t *)initial,
+            (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+            B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
+            conv_stride0, state_stride0, slots_stride0);
+      });
     };
     auto dispatch_gh_wide = [&](auto wide_tag) {
       if (output_gate_type == GDN_GATE_SILU) {
@@ -4722,36 +4741,40 @@ extern "C" bool try_launch_gdn_mega_dec_592(
     constexpr int kGate = decltype(gate_tag)::value;
     constexpr bool kT1 = decltype(t1_tag)::value;
     constexpr bool kSw = decltype(sw_tag)::value;
-    gdn_mega_dec_h1_kernel<kGate, kT1, kSw, false><<<dim, ft, queue>>>(
-        (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-        (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
-        (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-        (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-        (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-        B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
+      gdn_mega_dec_h1_kernel<kGate, kT1, kSw, false><<<dim, ft, queue>>>(
+          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
+          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
+          (bfloat16_t *)conv_cache, (float *)state_cache,
+          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
+          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
+          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
+          conv_ids, slot_ids,
+          (const int32_t *)accepted, (const int8_t *)initial,
+          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+          B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
+          conv_stride0, state_stride0, slots_stride0);
+    });
   };
   auto launch_h1_wide = [&](auto gate_tag, auto t1_tag, auto raw_tag) {
     constexpr int kGate = decltype(gate_tag)::value;
     constexpr bool kT1 = decltype(t1_tag)::value;
     constexpr bool kRaw = decltype(raw_tag)::value;
-    gdn_mega_dec_h1_wide_kernel<kGate, kT1, kRaw><<<dim, ft, queue>>>(
-        (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-        (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
-        (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-        (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-        (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-        use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-        B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
+      gdn_mega_dec_h1_wide_kernel<kGate, kT1, kRaw><<<dim, ft, queue>>>(
+          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
+          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
+          (bfloat16_t *)conv_cache, (float *)state_cache,
+          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
+          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
+          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
+          use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
+          conv_ids, slot_ids,
+          (const int32_t *)accepted, (const int8_t *)initial,
+          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+          B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
+          conv_stride0, state_stride0, slots_stride0);
+    });
   };
   if (!need_wide_d) {
     if (output_gate_type == GDN_GATE_SILU) {
@@ -4787,7 +4810,7 @@ extern "C" bool try_launch_gdn_mega_ver_592(
     const void *w_qkvz_packed, const void *w_b_packed, const void *w_a_packed,
     const void *w_o_packed,
     const void *w_qkvz_rm, const void *w_ba_rm, const void *w_o_rm,
-    const void *conv_indices, const void *slots,
+    const void *conv_indices, const void *slots, bool indices_i32,
     const void *accepted, const void *initial,
     const void *conv_w, const void *A_log, const void *dt_bias, const void *norm_w,
     int B, int fixed_q, int D, int Hk, int Hv, int k_blk,
@@ -4834,36 +4857,40 @@ extern "C" bool try_launch_gdn_mega_ver_592(
   auto launch_ver = [&](auto gate_tag, auto sc_tag) {
     constexpr int kGate = decltype(gate_tag)::value;
     constexpr int kSC = decltype(sc_tag)::value;
-    gdn_mega_ver_h1_kernel<kGate, false, kSC><<<dim, ft, queue>>>(
-        (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-        (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
-        (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-        (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-        (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-        B, fixed_q, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
+      gdn_mega_ver_h1_kernel<kGate, false, kSC><<<dim, ft, queue>>>(
+          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
+          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
+          (bfloat16_t *)conv_cache, (float *)state_cache,
+          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
+          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
+          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
+          conv_ids, slot_ids,
+          (const int32_t *)accepted, (const int8_t *)initial,
+          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+          B, fixed_q, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
+          conv_stride0, state_stride0, slots_stride0);
+    });
   };
   auto launch_ver_wide = [&](auto gate_tag, auto raw_tag, auto sc_tag) {
     constexpr int kGate = decltype(gate_tag)::value;
     constexpr bool kRaw = decltype(raw_tag)::value;
     constexpr int kSC = decltype(sc_tag)::value;
-    gdn_mega_ver_h1_wide_kernel<kGate, kRaw, kSC><<<dim, ft, queue>>>(
-        (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-        (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
-        (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-        (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-        (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-        use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-        B, fixed_q, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
+      gdn_mega_ver_h1_wide_kernel<kGate, kRaw, kSC><<<dim, ft, queue>>>(
+          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
+          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
+          (bfloat16_t *)conv_cache, (float *)state_cache,
+          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
+          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
+          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
+          use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
+          conv_ids, slot_ids,
+          (const int32_t *)accepted, (const int8_t *)initial,
+          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+          B, fixed_q, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
+          conv_stride0, state_stride0, slots_stride0);
+    });
   };
   auto dispatch_ver_sc = [&](auto sc_tag) {
     if (!need_wide_d) {
@@ -4891,7 +4918,7 @@ extern "C" bool try_launch_gdn_mega_ver2s_592(
     const void *w_qkvz_packed, const void *w_b_packed, const void *w_a_packed,
     const void *w_o_packed,
     const void *w_qkvz_rm, const void *w_ba_rm, const void *w_o_rm,
-    const void *conv_indices, const void *slots,
+    const void *conv_indices, const void *slots, bool indices_i32,
     const void *accepted, const void *initial,
     const void *conv_w, const void *A_log, const void *dt_bias, const void *norm_w,
     int B, int fixed_q, int D, int Hk, int Hv, int k_blk,
@@ -4947,20 +4974,22 @@ extern "C" bool try_launch_gdn_mega_ver2s_592(
     constexpr int kGh = decltype(gh_tag)::value;
     constexpr bool kWide = decltype(wide_tag)::value;
     constexpr int kSC = decltype(sc_tag)::value;
-    gdn_mega_ver2s_gh_kernel<kGate, kGh, kWide, kSC><<<dim, ft, queue>>>(
-        (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-        (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws,
-        (bfloat16_t *)y_ws, (bfloat16_t *)qkv_conv,
-        (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-        (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-        (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-        use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-        B, fixed_q, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
+      gdn_mega_ver2s_gh_kernel<kGate, kGh, kWide, kSC><<<dim, ft, queue>>>(
+          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
+          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws,
+          (bfloat16_t *)y_ws, (bfloat16_t *)qkv_conv,
+          (bfloat16_t *)conv_cache, (float *)state_cache,
+          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
+          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
+          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
+          use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
+          conv_ids, slot_ids,
+          (const int32_t *)accepted, (const int8_t *)initial,
+          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
+          B, fixed_q, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
+          conv_stride0, state_stride0, slots_stride0);
+    });
   };
   auto dispatch_v2s = [&](auto wide_tag, auto sc_tag) {
     if (output_gate_type == GDN_GATE_SILU) {

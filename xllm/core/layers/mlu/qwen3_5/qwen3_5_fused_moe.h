@@ -15,7 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include "layers/mlu/fused_moe.h"
+#include "core/layers/mlu/fused_moe.h"
 
 namespace xllm {
 namespace layer {
@@ -33,16 +33,7 @@ class Qwen3_5FusedMoEImpl final : public FusedMoEImpl {
                       const std::shared_ptr<Stream>& shared_compute_stream);
 
   void load_state_dict(const StateDict& state_dict) override;
-
- protected:
-  torch::Tensor weight_shared_output(const torch::Tensor& hidden_states,
-                                     const torch::Tensor& output) override;
-
- private:
-  void load_experts(const StateDict& state_dict);
-  torch::nn::Linear shared_expert_gate_{nullptr};
 };
-
 TORCH_MODULE(Qwen3_5FusedMoE);
 }  // namespace layer
 }  // namespace xllm

@@ -102,7 +102,7 @@ void FusedMoEImpl::select_experts_all2all(
       channel.buffer.dispatch_send_token_tensor.slice(0, 0, dispatch_bytes)
           .view({num_token_expand, channel.params.dispatch_token_size});
 
-  if (shared_input_smooth_) {
+  if (has_shared_input_smooth()) {
     // Expand complete (INT8 row, scale) records directly into the DeepEP
     // buffer.
     kernel::MoeExpandInputParams expand;
@@ -117,7 +117,7 @@ void FusedMoEImpl::select_experts_all2all(
     scaled_quantize_params.x = hidden_states_2d;
     // use dispatch_send_token_tensor buffer for input to reduce memory
     // footprint
-    scaled_quantize_params.smooth = input_smooth_;
+    scaled_quantize_params.smooth = experts_->input_smooth();
     scaled_quantize_params.output =
         dispatch_send_token_tensor.slice(1, 0, hidden_size_);
     scaled_quantize_params.token_count = selected_expert_info.token_count_slice;
@@ -201,7 +201,7 @@ FusedMoEImpl::CombineResult FusedMoEImpl::combine_step(
     shared_stream_->wait_stream(*current_stream);
     torch::StreamGuard stream_guard = shared_stream_->set_stream_guard();
     shared_expert_output = weight_shared_output(
-        hidden_states, shared_experts_->forward_down(shared_gate_up));
+        shared_, hidden_states, shared_.mlp->forward_down(shared_gate_up));
   }
 
   // join for parallelization
@@ -219,7 +219,6 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
     const std::optional<RouteInfo>& route_info,
     const std::optional<torch::Tensor>& input_ids,
     All2AllChannel& channel) {
-  torch::Tensor shared_expert_output;
   torch::IntArrayRef hidden_states_shape = hidden_states.sizes();
   torch::ScalarType hidden_states_dtype = hidden_states.dtype().toScalarType();
   torch::Tensor hidden_states_2d =
@@ -231,7 +230,6 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
                               input_ids);
 
   int64_t group_gemm_max_dim = channel.params.max_num_tokens_recv / topk_;
-  int64_t expert_size = w13_.size(0);
 
   SelectedExpertInfo selected_expert_info;
   select_experts_all2all(hidden_states_2d,
@@ -244,7 +242,7 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
   if (n_shared_experts_ > 0) {
     shared_stream_->wait_stream(*device_.current_stream());
     torch::StreamGuard stream_guard = shared_stream_->set_stream_guard();
-    shared_gate_up = shared_experts_->forward_gate_up(hidden_states);
+    shared_gate_up = shared_.mlp->forward_gate_up(hidden_states);
   }
 
   // Communication Step 1: Dispatch
@@ -265,7 +263,7 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
   }
 
   DeepEPMetaResult deep_ep_meta = channel.deep_ep->process_dispatch_result(
-      num_experts_per_rank_, expand_hidden_states, output_tail);
+      experts_->local_expert_count(), expand_hidden_states, output_tail);
 
   // Extract metadata for subsequent steps
   torch::Tensor gather_by_rank_index = deep_ep_meta.gather_rank_index;
@@ -273,11 +271,10 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
   torch::Tensor token_sum = deep_ep_meta.token_sum;
 
   torch::Tensor gemm2_out =
-      compute_routed_experts(std::move(expand_hidden_states),
-                             hidden_states_dtype,
-                             group_gemm_max_dim,
-                             expert_size,
-                             selected_expert_info);
+      experts_->forward_expanded(std::move(expand_hidden_states),
+                                 hidden_states_dtype,
+                                 group_gemm_max_dim,
+                                 selected_expert_info);
 
   // Communication Step 2: Combine
   int64_t num_token_expand = hidden_states_2d.size(0) * topk_;
@@ -288,38 +285,11 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
                                               hidden_states,
                                               num_token_expand,
                                               channel);
-  gemm2_out = combine_result.output;
-  shared_expert_output = combine_result.shared_expert_output;
-
-  // Step 7: combine the intermediate results and get the final hidden states
-  torch::Tensor final_hidden_states;
-  // ensure the lifespan of these parameters via brace
-  {
-    xllm::kernel::MoeCombineResultParams moe_combine_result_params;
-    moe_combine_result_params.input = gemm2_out;
-    moe_combine_result_params.reduce_weight =
-        selected_expert_info.reduce_weight;
-    moe_combine_result_params.gather_ids = selected_expert_info.combine_idx;
-    moe_combine_result_params.cusum_token_count =
-        selected_expert_info.cusum_token_count;
-    moe_combine_result_params.start_expert_id = start_expert_id_;
-    moe_combine_result_params.expert_size = expert_size;
-    moe_combine_result_params.bias = std::nullopt;
-    // if all2all communication is enabled and shared output is provided,
-    // we will fused the add up to combine result
-    if (n_shared_experts_ > 0) {
-      moe_combine_result_params.residual =
-          shared_expert_output.reshape({-1, shared_expert_output.size(-1)});
-    }
-
-    final_hidden_states =
-        xllm::kernel::moe_combine_result(moe_combine_result_params);
-  }
-
-  // reshape the final hidden states to the original shape
-  final_hidden_states = final_hidden_states.reshape(hidden_states_shape);
-
-  return final_hidden_states;
+  return experts_
+      ->combine(combine_result.output,
+                selected_expert_info,
+                combine_result.shared_expert_output)
+      .reshape(hidden_states_shape);
 }
 
 void fill_padding_route(FusedMoEImpl::RouteInfo& route, int64_t valid_rows) {
@@ -363,7 +333,7 @@ torch::Tensor FusedMoEImpl::forward_prefill_all2all(
   if (input_ids.has_value()) {
     CHECK_EQ(input_ids->numel(), local_tokens);
   }
-  ensure_weights_verified();
+  experts_->ensure_weights_verified();
   if (max_tokens_per_rank == 0) {
     return torch::empty_like(hidden_states);
   }

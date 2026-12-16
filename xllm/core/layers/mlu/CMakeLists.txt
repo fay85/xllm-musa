@@ -57,6 +57,9 @@ cc_library(
     deepseek_v32/deepseek_v32_cp_plan.h
     moe_gate.h
     fused_moe.h
+    mega_moe_executor.h
+    mega_moe_plan.h
+    routed_experts.h
     sparse_moe_block.h
     qwen3_5/qwen3_5_fused_moe.h
     qwen3_5/qwen3_5_attention.h
@@ -109,6 +112,9 @@ cc_library(
     joyai/joyai_sparse_moe_block.cpp
     moe_gate.cpp
     fused_moe.cpp
+    mega_moe_executor.cpp
+    mega_moe_plan.cpp
+    routed_experts.cpp
     sparse_moe_block.cpp
     fused_moe_base.cpp
     fused_moe_all2all.cpp

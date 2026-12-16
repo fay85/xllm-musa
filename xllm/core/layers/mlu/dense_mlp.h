@@ -64,6 +64,16 @@ class MluDenseMLPImpl final : public torch::nn::Module {
   // Get FP8 input scale from gate_up_proj for fused RMSNorm+FP8 quantization
   std::optional<torch::Tensor> get_fp8_input_scale() const;
 
+  struct SharedWeights {
+    torch::Tensor gate_up;
+    torch::Tensor down;
+    std::optional<torch::Tensor> gate_up_scale;
+    std::optional<torch::Tensor> down_scale;
+    std::optional<torch::Tensor> input_smooth;
+    std::optional<torch::Tensor> act_smooth;
+  };
+  std::optional<SharedWeights> shared_expert_weights(bool quantized) const;
+
  private:
   torch::Tensor forward_clamped_shared(torch::Tensor gate_up);
   void load_down_proj(const StateDict& state_dict);

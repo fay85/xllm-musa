@@ -323,6 +323,25 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::get_linear_state_indices(
       torch::TensorOptions().dtype(torch::kInt32).device(device));
 }
 
+void Qwen3_5GatedDeltaNetImpl::prepare_verify_metadata(
+    AttentionMetadata& metadata,
+    const torch::Tensor& initial_ones) {
+  // Host-only IDs must still be sanitized against each layer's cache capacity.
+  if (!metadata.linear_state_indices.defined()) {
+    return;
+  }
+  // Each GDN layer checks its physical checkpoint stride against this width.
+  const int64_t width = metadata.max_query_len;
+  metadata.derived_linear_state_indices = build_rebased_ssm_state_indices(
+      metadata.linear_state_indices, /*checkpoint_stride=*/width, width);
+  // Verify resumes from the accepted checkpoint. Padding is masked by slot ID.
+  const int64_t requests = metadata.linear_state_indices.size(0);
+  metadata.has_initial_states =
+      requests <= initial_ones.numel()
+          ? initial_ones.narrow(/*dim=*/0, /*start=*/0, requests)
+          : torch::ones({requests}, initial_ones.options());
+}
+
 int64_t Qwen3_5GatedDeltaNetImpl::get_checkpoint_stride(
     const KVCache& kv_cache) const {
   torch::Tensor conv_cache = kv_cache.get_conv_cache();
@@ -394,8 +413,13 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
                                    q_max_seq_len,
                                    attn_metadata.q_cu_seq_lens,
                                    accepted_tokens);
-    slots = build_rebased_ssm_state_indices(
-        logical_state_indices, checkpoint_stride, q_max_seq_len);
+    if (attn_metadata.derived_linear_state_indices.defined()) {
+      slots = attn_metadata.derived_linear_state_indices;
+      initial = attn_metadata.has_initial_states;
+    } else {
+      slots = build_rebased_ssm_state_indices(
+          logical_state_indices, checkpoint_stride, q_max_seq_len);
+    }
     starts = attn_metadata.q_cu_seq_lens;
     accepted = accepted_tokens;
     phase = bangc::GdnPhase::VERIFY;

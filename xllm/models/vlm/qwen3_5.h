@@ -86,6 +86,11 @@ class Qwen3_5ModelImpl final
     auto options = context.get_tensor_options();
     auto parallel_args = context.get_parallel_args();
     dp_size_ = parallel_args.dp_size();
+#if defined(USE_MLU)
+    constexpr int64_t kCachedVerifyRequests = 4096;
+    verify_initial_ones_ =
+        torch::ones({kCachedVerifyRequests}, options.dtype(torch::kBool));
+#endif
 
     if (!mrope_section_.empty()) {
       cos_sin_ = layer::rotary::get_qwen_mrope_cache(model_args, options);
@@ -149,6 +154,14 @@ class Qwen3_5ModelImpl final
     std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
         apply_mrope(positions);
 
+#if defined(USE_MLU)
+    // Capture the derivation once so graph replay uses the refreshed slot IDs.
+    if (attn_metadata.is_spec_verify && !attn_metadata.is_dummy) {
+      layer::Qwen3_5GatedDeltaNetImpl::prepare_verify_metadata(
+          attn_metadata, verify_initial_ones_);
+    }
+#endif
+
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
       auto& layer = layers_[i];
@@ -172,6 +185,9 @@ class Qwen3_5ModelImpl final
   }
 
  private:
+#if defined(USE_MLU)
+  torch::Tensor verify_initial_ones_;
+#endif
   int32_t dp_size_ = 1;
   layer::Qwen3NextRMSNorm rms_norm_{nullptr};
   layer::AttentionMetadata get_attention_metadata(

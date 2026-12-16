@@ -1,0 +1,189 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+#include <cnrt.h>
+#include <limits.h>
+#include <math.h>
+#include <mlu.h>
+#include <stdint.h>
+
+namespace xllm66 {
+
+constexpr int kWramMap16Stride = 32768;  // 512KB / 16 LTs on mtp_592
+constexpr int kWramPingPongOff = 16384;  // 16KB half-LT offset for WRAM double-buffering
+constexpr int kLtN = 64;                 // 16 LTs x 4 rows/LT
+
+// ============================================================================
+// Canonical MLU590 (mtp_592) Pipeline Sync Primitives
+// ============================================================================
+__mlu_func__ inline void sync_io0_to_simd()        { __asm__ volatile("sync.pio0.csimd;\n\t"     ::: "memory"); }
+__mlu_func__ inline void sync_io1_to_simd()        { __asm__ volatile("sync.pio1.csimd;\n\t"     ::: "memory"); }
+__mlu_func__ inline void sync_mv_to_simd()         { __asm__ volatile("sync.pmv.csimd;\n\t"      ::: "memory"); }
+__mlu_func__ inline void sync_io0_mv_to_simd()     { __asm__ volatile("sync.pio0.pmv.csimd;\n\t" ::: "memory"); }
+__mlu_func__ inline void sync_simd_to_io0()        { __asm__ volatile("sync.psimd.cio0;\n\t"     ::: "memory"); }
+__mlu_func__ inline void sync_simd_to_io1()        { __asm__ volatile("sync.psimd.cio1;\n\t"     ::: "memory"); }
+__mlu_func__ inline void sync_simd_to_io()         { __asm__ volatile("sync.psimd.cio;\n\t"      ::: "memory"); }
+__mlu_func__ inline void sync_simd_to_mv()         { __asm__ volatile("sync.psimd.cmv;\n\t"      ::: "memory"); }
+__mlu_func__ inline void sync_io0_to_mv()          { __asm__ volatile("sync.pio0.cmv;\n\t"       ::: "memory"); }
+__mlu_func__ inline void sync_io1_to_mv()          { __asm__ volatile("sync.pio1.cmv;\n\t"       ::: "memory"); }
+__mlu_func__ inline void sync_io_to_mv()           { __asm__ volatile("sync.pio.cmv;\n\t"        ::: "memory"); }
+__mlu_func__ inline void sync_mv_to_io0()          { __asm__ volatile("sync.pmv.cio0;\n\t"       ::: "memory"); }
+__mlu_func__ inline void sync_mv_to_io1()          { __asm__ volatile("sync.pmv.cio1;\n\t"       ::: "memory"); }
+__mlu_func__ inline void sync_mv_to_io()           { __asm__ volatile("sync.pmv.cio;\n\t"        ::: "memory"); }
+__mlu_func__ inline void sync_io0_to_io1()         { __asm__ volatile("sync.pio0.cio1;\n\t"      ::: "memory"); }
+__mlu_func__ inline void sync_io1_to_io0()         { __asm__ volatile("sync.pio1.cio0;\n\t"      ::: "memory"); }
+__mlu_func__ inline void sync_io0_to_mv_and_simd() { __asm__ volatile("sync.pio0.cmv.csimd;\n\t" ::: "memory"); }
+
+// ============================================================================
+// Canonical MLU590 (mtp_592) DMA, Gather, WRAM Load & MV Convert Primitives
+// ============================================================================
+__mlu_func__ inline void load_wram_map16_gdram_async(
+    void* wram_dst, const void* gdram_src, int n_rows, int k_bytes, int src_row_stride_bytes) {
+  int ds = (k_bytes + 63) & ~63;
+  int8_t* dst = reinterpret_cast<int8_t*>(wram_dst);
+  const int8_t* src = reinterpret_cast<const int8_t*>(gdram_src);
+  int blocks = n_rows / kLtN;
+  for (int b = 0; b < blocks; ++b) {
+    __memcpy_async(dst, src, k_bytes, GDRAM2WRAM,
+                   ds, 3, kWramMap16Stride, 15,
+                   src_row_stride_bytes, kLtN - 1, 0, 0);
+    dst += 4 * ds;
+    src += kLtN * src_row_stride_bytes;
+  }
+}
+
+__mlu_func__ inline void gather_nram_io0_u32(
+    void* dst, const void* src_gdram, const uint32_t* nram_byte_off,
+    uint32_t transfer_size, uint32_t count) {
+  __asm__ __volatile__(
+      "gather.vector.async.nram.gdram.nram.u32.io0 [%[dst]], [%[src]], [%[offset]], "
+      "%[transfer_size], %[transfer_num], %[stride];\n\t"
+      :: [dst] "r"(dst), [src] "r"(src_gdram), [offset] "r"(nram_byte_off),
+         [transfer_size] "r"(transfer_size), [transfer_num] "r"(count), [stride] "r"(transfer_size)
+      : "memory");
+}
+
+__mlu_func__ inline void gather_nram_io1_u32(
+    void* dst, const void* src_gdram, const uint32_t* nram_byte_off,
+    uint32_t transfer_size, uint32_t count) {
+  __asm__ __volatile__(
+      "gather.vector.async.nram.gdram.nram.u32.io1 [%[dst]], [%[src]], [%[offset]], "
+      "%[transfer_size], %[transfer_num], %[stride];\n\t"
+      :: [dst] "r"(dst), [src] "r"(src_gdram), [offset] "r"(nram_byte_off),
+         [transfer_size] "r"(transfer_size), [transfer_num] "r"(count), [stride] "r"(transfer_size)
+      : "memory");
+}
+
+__mlu_func__ inline void ld3d_wram_io0(
+    void* dst, const void* src, int32_t s0,
+    int32_t d1, int32_t n1, int32_t d2, int32_t n2,
+    int32_t sr1, int32_t sr2) {
+  __asm__ volatile(
+      "ld.3d.async.wram.gdram.io0 [%[dst]], [%[src]], %[s0], %[d1], %[n1], %[d2], %[n2], %[sr1], %[n1], %[sr2], %[n2];\n\t"
+      :: [dst] "r"(dst), [src] "r"(src), [s0] "r"(s0), [d1] "r"(d1), [n1] "r"(n1),
+         [d2] "r"(d2), [n2] "r"(n2), [sr1] "r"(sr1), [sr2] "r"(sr2)
+      : "memory");
+}
+
+__mlu_func__ inline void ld3d_wram_io1(
+    void* dst, const void* src, int32_t s0,
+    int32_t d1, int32_t n1, int32_t d2, int32_t n2,
+    int32_t sr1, int32_t sr2) {
+  __asm__ volatile(
+      "ld.3d.async.wram.gdram.io1 [%[dst]], [%[src]], %[s0], %[d1], %[n1], %[d2], %[n2], %[sr1], %[n1], %[sr2], %[n2];\n\t"
+      :: [dst] "r"(dst), [src] "r"(src), [s0] "r"(s0), [d1] "r"(d1), [n1] "r"(n1),
+         [d2] "r"(d2), [n2] "r"(n2), [sr1] "r"(sr1), [sr2] "r"(sr2)
+      : "memory");
+}
+
+__mlu_func__ inline void load_1d_io1(void* dst, const void* src, uint32_t bytes) {
+  __asm__ volatile(
+      "ld.async.nram.gdram.io1 [%[dst]], [%[src]], %[sz];\n\t"
+      :: [dst] "r"(dst), [src] "r"(src), [sz] "r"(bytes)
+      : "memory");
+}
+
+__mlu_func__ inline void store_1d_io1(void* dst, const void* src, uint32_t bytes) {
+  __asm__ volatile(
+      "st.async.gdram.nram.io1 [%[dst]], [%[src]], %[sz];\n\t"
+      :: [dst] "r"(dst), [src] "r"(src), [sz] "r"(bytes)
+      : "memory");
+}
+
+__mlu_func__ inline void store_2d_io1(
+    void* dst, const void* src, uint32_t row_bytes,
+    uint32_t dst_stride, uint32_t src_stride, int32_t rows) {
+  if (rows == 1) {
+    store_1d_io1(dst, src, row_bytes);
+  } else {
+    const uint32_t seg = static_cast<uint32_t>(rows - 1);
+    __asm__ volatile(
+        "st.stride.async.gdram.nram.io1 [%[dst]], [%[src]], %[size], %[dststride], "
+        "%[srcstride], %[seg];\n\t"
+        :: [dst] "r"(dst), [src] "r"(src), [size] "r"(row_bytes),
+           [dststride] "r"(dst_stride), [srcstride] "r"(src_stride), [seg] "r"(seg)
+        : "memory");
+  }
+}
+
+__mlu_func__ inline void move_cvt_f32_bf16(bfloat16_t* dst, const float* src, int32_t elems) {
+  const int32_t nb = static_cast<uint32_t>(elems) >> 4;
+  __asm__ volatile(
+      "move.tiling.async.nram.nram.b32 [%[dst]], [%[src]], 64, 1, 0, 1, 0, "
+      "%[nb], 64, 1, 0, 1, 0, "
+      "64, 1, 0, 1, 0, %[nb], 32, 1, 0, 1, 0, .cvt.rn.bf16.f32();\n\t"
+      :: [dst] "r"(dst), [src] "r"(src), [nb] "r"(nb)
+      : "memory");
+}
+
+__mlu_func__ inline void copy_2d_sram2nram(
+    void* dst, const void* src, int32_t row_bytes, int32_t src_stride, int32_t rows) {
+  if (rows == 1) {
+    __memcpy_async(dst, src, static_cast<uint32_t>(row_bytes), SRAM2NRAM);
+  } else {
+    __memcpy_async(dst, src, static_cast<uint32_t>(row_bytes), SRAM2NRAM,
+                   static_cast<uint32_t>(row_bytes),
+                   static_cast<uint32_t>(src_stride),
+                   static_cast<uint32_t>(rows - 1));
+  }
+}
+
+__mlu_func__ inline void copy_2d_sram2nram(
+    void* dst, const void* src, int32_t row_bytes,
+    int32_t dst_stride, int32_t src_stride, int32_t rows) {
+  if (rows == 1) {
+    __memcpy_async(dst, src, static_cast<uint32_t>(row_bytes), SRAM2NRAM);
+  } else {
+    __memcpy_async(dst, src, static_cast<uint32_t>(row_bytes), SRAM2NRAM,
+                   static_cast<uint32_t>(dst_stride),
+                   static_cast<uint32_t>(src_stride),
+                   static_cast<uint32_t>(rows - 1));
+  }
+}
+
+__mlu_func__ inline void copy_2d_nram2sram(
+    void* dst, const void* src, int32_t row_bytes, int32_t dst_stride, int32_t rows) {
+  if (rows == 1) {
+    __memcpy_async(dst, src, static_cast<uint32_t>(row_bytes), NRAM2SRAM);
+  } else {
+    __memcpy_async(dst, src, static_cast<uint32_t>(row_bytes), NRAM2SRAM,
+                   static_cast<uint32_t>(dst_stride),
+                   static_cast<uint32_t>(row_bytes),
+                   static_cast<uint32_t>(rows - 1));
+  }
+}
+
+}  // namespace xllm66

@@ -87,6 +87,8 @@ std::tuple<torch::Tensor, torch::Tensor> MoEGateImpl::forward(
 
   std::optional<torch::Tensor> e_score_correction_bias = std::nullopt;
   if (e_score_correction_bias_.defined()) {
+    CHECK(e_score_correction_bias_is_loaded_)
+        << "Missing e_score_correction_bias";
     e_score_correction_bias = e_score_correction_bias_;
   }
 
@@ -109,6 +111,10 @@ void MoEGateImpl::load_state_dict(const StateDict& state_dict) {
   if (e_score_correction_bias_.defined() &&
       !e_score_correction_bias_is_loaded_) {
     LOAD_WEIGHT(e_score_correction_bias);
+    if (e_score_correction_bias_is_loaded_) {
+      score_bias_f32_ =
+          e_score_correction_bias_.to(torch::kFloat32).contiguous();
+    }
   }
   if (moe_softplus_topk_) {
     moe_softplus_topk_->load_state_dict(state_dict);
@@ -118,9 +124,40 @@ void MoEGateImpl::load_state_dict(const StateDict& state_dict) {
   }
 }
 
+std::optional<MoEGateImpl::PackedRouting> MoEGateImpl::packed_routing() const {
+  if (moe_softplus_topk_ || num_expert_group_ > 1 || !gate_ ||
+      !gate_->is_weight_loaded() ||
+      (scoring_func_ != "sigmoid" &&
+       (scoring_func_ != "softmax" || e_score_correction_bias_is_loaded_))) {
+    return std::nullopt;
+  }
+  auto weight = gate_->weight();
+  if (!weight.defined() || weight.scalar_type() != torch::kBFloat16 ||
+      !weight.is_contiguous()) {
+    return std::nullopt;
+  }
+  std::optional<torch::Tensor> bias;
+  if (e_score_correction_bias_.defined()) {
+    if (!e_score_correction_bias_is_loaded_) {
+      return std::nullopt;
+    }
+    bias = score_bias_f32_;
+  }
+  return PackedRouting{std::move(weight),
+                       std::move(bias),
+                       scoring_func_ == "sigmoid",
+                       renormalize_ != 0,
+                       static_cast<float>(route_scale_)};
+}
+
 void MoEGateImpl::verify_loaded_weights() const {
   if (moe_softplus_topk_) {
     moe_softplus_topk_->verify_loaded_weights();
+    return;
+  }
+  if (e_score_correction_bias_.defined()) {
+    CHECK(e_score_correction_bias_is_loaded_)
+        << "Missing e_score_correction_bias";
   }
 }
 

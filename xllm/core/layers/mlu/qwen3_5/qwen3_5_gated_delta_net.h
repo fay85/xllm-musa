@@ -62,6 +62,9 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
                            const ParallelArgs& parallel_args,
                            const torch::TensorOptions& options);
 
+  static void prepare_verify_metadata(AttentionMetadata& metadata,
+                                      const torch::Tensor& initial_ones);
+
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights(const std::string& prefix) const;
 

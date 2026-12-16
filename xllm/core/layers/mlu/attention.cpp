@@ -15,16 +15,24 @@ limitations under the License.
 
 #include "core/layers/mlu/attention.h"
 
+#include <string>
+
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
 namespace layer {
+namespace {
+const std::string kHalf = "half";
+const std::string kFloat = "float";
+}  // namespace
+
 AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
                              float scale,
                              int64_t num_kv_heads,
-                             int64_t sliding_window)
+                             int64_t sliding_window,
+                             bool use_half_softmax)
     : num_heads_(num_heads),
       head_size_(head_size),
       scale_(scale),
@@ -33,6 +41,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(false),
       enable_lighting_indexer_(false),
       enable_mla_(false),
+      use_half_softmax_(use_half_softmax),
       sliding_window_(sliding_window) {
   if (sliding_window_ > -1) {
     sliding_window_ = sliding_window_ - 1;
@@ -250,7 +259,7 @@ void AttentionImpl::prefill_forward(
       !attn_metadata.non_causal_window_right.has_value(),
       sliding_window_,
       attn_metadata.non_causal_window_right.value_or(-1),
-      /*compute_dtype=*/"float",
+      /*compute_dtype=*/use_half_softmax_ ? kHalf : kFloat,
       return_lse);
 }
 
@@ -298,6 +307,8 @@ void AttentionImpl::decoder_forward(
     kv_cache_quant_bit_size = 8;  // INT8 quantization
   }
 
+  const std::string& compute_dtype =
+      use_half_softmax_ ? kHalf : attn_metadata.compute_dtype;
   xllm::kernel::mlu::batch_decode(query,
                                   decoder_k_cache,
                                   output,
@@ -311,7 +322,7 @@ void AttentionImpl::decoder_forward(
                                   /*out_quant_scale=*/std::nullopt,
                                   /*alibi_slope=*/std::nullopt,
                                   /*mask=*/std::nullopt,
-                                  attn_metadata.compute_dtype,
+                                  compute_dtype,
                                   attn_metadata.max_seq_len,
                                   sliding_window_,
                                   /*window_size_right=*/-1,

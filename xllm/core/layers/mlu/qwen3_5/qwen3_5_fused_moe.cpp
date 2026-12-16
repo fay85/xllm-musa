@@ -13,12 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "qwen3_5_fused_moe.h"
+#include "core/layers/mlu/qwen3_5/qwen3_5_fused_moe.h"
 
 #include <glog/logging.h>
 
 #include "framework/state_dict/utils.h"
-#include "layers/common/moe_weight_loader_helper.h"
 
 namespace xllm {
 namespace layer {
@@ -38,53 +37,7 @@ torch::Tensor get_tensor_with_weight_suffix(const StateDict& state_dict,
   return tensor;
 }
 
-bool load_fused_gate_up_fallback(const StateDict& state_dict,
-                                 int64_t rank,
-                                 int64_t world_size,
-                                 int64_t start_expert_id,
-                                 int64_t num_experts_per_rank,
-                                 torch::Tensor& w13) {
-  torch::Tensor fused_gate_up =
-      get_tensor_with_weight_suffix(state_dict, "gate_up_proj");
-  if (!fused_gate_up.defined()) {
-    return false;
-  }
-
-  torch::Tensor gate_up_slice = moe_weight::slice_experts(
-      moe_weight::shard_gate_up(fused_gate_up, rank, world_size),
-      start_expert_id,
-      num_experts_per_rank);
-  CHECK_EQ(w13.sizes(), gate_up_slice.sizes())
-      << "weight size mismatch for " << state_dict.prefix()
-      << "experts.gate_up_proj";
-  w13.copy_(gate_up_slice);
-  return true;
-}
-
-bool load_fused_down_fallback(const StateDict& state_dict,
-                              int64_t rank,
-                              int64_t world_size,
-                              int64_t start_expert_id,
-                              int64_t num_experts_per_rank,
-                              torch::Tensor& w2) {
-  torch::Tensor fused_down =
-      get_tensor_with_weight_suffix(state_dict, "down_proj");
-  if (!fused_down.defined()) {
-    return false;
-  }
-
-  torch::Tensor down_slice = moe_weight::slice_experts(
-      moe_weight::shard_last_dim(fused_down, rank, world_size, w2.size(-1)),
-      start_expert_id,
-      num_experts_per_rank);
-  CHECK_EQ(w2.sizes(), down_slice.sizes())
-      << "weight size mismatch for " << state_dict.prefix()
-      << "experts.down_proj";
-  w2.copy_(down_slice);
-  return true;
-}
 }  // namespace
-
 Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(
     const ModelArgs& model_args,
     const FusedMoEArgs& moe_args,
@@ -100,73 +53,13 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(
                    options,
                    routed_comm_stream,
                    shared_compute_stream) {
-  if (n_shared_experts_ > 0) {
-    shared_expert_gate_ = register_module(
+  if (has_shared()) {
+    shared_.gate = register_module(
         "shared_expert_gate",
-        torch::nn::Linear(
-            torch::nn::LinearOptions(hidden_size_, 1).bias(false)));
-    shared_expert_gate_->weight.set_data(
-        shared_expert_gate_->weight.to(options));
-  }
-}
-
-void Qwen3_5FusedMoEImpl::load_experts(const StateDict& state_dict) {
-  FusedMoEImpl::load_experts(state_dict);
-
-  if (use_a8_quant_) {
-    const bool gate_up_loaded =
-        w13_is_loaded_ && w13_scale_is_loaded_ && input_smooth_is_loaded_;
-    if (!gate_up_loaded && has_sq_weights(state_dict, "gate_up_proj")) {
-      CHECK(moe_weight::try_load_gate_up_sq(state_dict,
-                                            tp_pg_->rank(),
-                                            tp_pg_->world_size(),
-                                            start_expert_id_,
-                                            num_experts_per_rank_,
-                                            w13_,
-                                            w13_scale_,
-                                            input_smooth_,
-                                            w13_is_loaded_,
-                                            w13_scale_is_loaded_,
-                                            input_smooth_is_loaded_))
-          << "failed to load gate_up smoothquant weights for "
-          << state_dict.prefix();
-    }
-
-    const bool down_loaded =
-        w2_is_loaded_ && w2_scale_is_loaded_ && act_smooth_is_loaded_;
-    if (!down_loaded && has_sq_weights(state_dict, "down_proj")) {
-      CHECK(moe_weight::try_load_down_sq(state_dict,
-                                         tp_pg_->rank(),
-                                         tp_pg_->world_size(),
-                                         start_expert_id_,
-                                         num_experts_per_rank_,
-                                         w2_,
-                                         w2_scale_,
-                                         act_smooth_,
-                                         w2_is_loaded_,
-                                         w2_scale_is_loaded_,
-                                         act_smooth_is_loaded_))
-          << "failed to load down smoothquant weights for "
-          << state_dict.prefix();
-    }
-  } else {
-    if (!w13_is_loaded_) {
-      w13_is_loaded_ = load_fused_gate_up_fallback(state_dict,
-                                                   tp_pg_->rank(),
-                                                   tp_pg_->world_size(),
-                                                   start_expert_id_,
-                                                   num_experts_per_rank_,
-                                                   w13_);
-    }
-
-    if (!w2_is_loaded_) {
-      w2_is_loaded_ = load_fused_down_fallback(state_dict,
-                                               tp_pg_->rank(),
-                                               tp_pg_->world_size(),
-                                               start_expert_id_,
-                                               num_experts_per_rank_,
-                                               w2_);
-    }
+        torch::nn::Linear(torch::nn::LinearOptions(model_args.hidden_size(),
+                                                   /*out_features=*/1)
+                              .bias(false)));
+    shared_.gate->weight.set_data(shared_.gate->weight.to(options));
   }
 }
 
@@ -175,27 +68,27 @@ void Qwen3_5FusedMoEImpl::load_state_dict(const StateDict& state_dict) {
     return;
   }
 
-  if (n_shared_experts_ > 0) {
-    shared_experts_->load_state_dict(
+  if (has_shared()) {
+    shared_.mlp->load_state_dict(
         state_dict.get_dict_with_prefix("shared_expert."));
     auto weight = state_dict.get_tensor("shared_expert_gate.weight");
     if (weight.defined()) {
       weight = weight.reshape({weight.size(0), -1});
-      DCHECK_EQ(shared_expert_gate_->weight.sizes(), weight.sizes())
+      DCHECK_EQ(shared_.gate->weight.sizes(), weight.sizes())
           << "proj weight size mismatch for " << name();
-      shared_expert_gate_->weight.data().copy_(weight);
+      shared_.gate->weight.data().copy_(weight);
     }
   }
+
   gate_->load_state_dict(state_dict.get_dict_with_prefix("gate."));
-  load_experts(state_dict.get_dict_with_prefix("experts."));
-  prepare_expert_weights();
+  const auto dict = state_dict.get_dict_with_prefix("experts.");
+  experts_->load_state_dict(
+      dict,
+      RoutedExperts::FusedProjections{
+          .gate_up = get_tensor_with_weight_suffix(dict, "gate_up_proj"),
+          .down = get_tensor_with_weight_suffix(dict, "down_proj"),
+          .gate_up_quantized = has_sq_weights(dict, "gate_up_proj"),
+          .down_quantized = has_sq_weights(dict, "down_proj")});
 }
-
-torch::Tensor Qwen3_5FusedMoEImpl::weight_shared_output(
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& output) {
-  return torch::sigmoid(shared_expert_gate_->forward(hidden_states)) * output;
-}
-
 }  // namespace layer
 }  // namespace xllm

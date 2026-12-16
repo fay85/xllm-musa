@@ -53,6 +53,15 @@ class MoEGateImpl : public torch::nn::Module {
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
 
+  struct PackedRouting {
+    torch::Tensor weight;
+    std::optional<torch::Tensor> bias;
+    bool sigmoid;
+    bool normalize;
+    float scale;
+  };
+  std::optional<PackedRouting> packed_routing() const;
+
  private:
   int64_t num_experts_;
   int64_t topk_;
@@ -65,6 +74,7 @@ class MoEGateImpl : public torch::nn::Module {
 
   ReplicatedLinear gate_{nullptr};
   MOESoftPlusTopK moe_softplus_topk_{nullptr};
+  torch::Tensor score_bias_f32_;
   DEFINE_WEIGHT(e_score_correction_bias);
 };
 

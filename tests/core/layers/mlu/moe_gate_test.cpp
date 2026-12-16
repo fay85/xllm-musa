@@ -69,6 +69,25 @@ TEST(MoEGateWeightLoadingTest, RejectsMissingRoutingBias) {
   hash_gate->load_state_dict(
       StateDict({{"tid2eid", torch::zeros({8, 2}, torch::kInt32)}}));
   hash_gate->verify_loaded_weights();
+
+  ModelArgs args;
+  args.n_routed_experts() = 4;
+  args.num_experts_per_tok() = 2;
+  args.hidden_size() = 8;
+  args.n_group() = 1;
+  args.scoring_func() = "sigmoid";
+  args.topk_method() = "noaux_tc";
+  const auto bf16 = options.dtype(torch::kBFloat16);
+  MoEGateImpl gate(args, QuantArgs(), bf16);
+  gate.load_state_dict(StateDict({{"weight", torch::zeros({4, 8}, bf16)}}));
+  EXPECT_FALSE(gate.packed_routing().has_value());
+  EXPECT_DEATH(gate.verify_loaded_weights(), "Missing e_score_correction_bias");
+  const auto bias = torch::arange(4, bf16);
+  gate.load_state_dict(StateDict({{"e_score_correction_bias", bias}}));
+  gate.verify_loaded_weights();
+  const auto routing = gate.packed_routing();
+  ASSERT_TRUE(routing && routing->bias);
+  EXPECT_TRUE(torch::equal(*routing->bias, bias.to(torch::kFloat32)));
 }
 
 class MoEGateTest : public ::testing::Test {

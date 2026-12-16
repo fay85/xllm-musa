@@ -1134,26 +1134,29 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
   const size_t mm_ws_bytes =
       ctx.mm_ws.defined() ? static_cast<size_t>(kMatMulWsBytes) : 0ULL;
 
-  // Normalize metadata tensors (100% MLU Graph capture safe).
-  torch::Tensor conv_indices_i64 =
-      (conv_indices.scalar_type() == torch::kInt64 &&
-       conv_indices.is_contiguous())
-          ? conv_indices
-          : conv_indices.to(torch::kInt64).contiguous();
-
-  torch::Tensor slots_2d;
-  if (slots.dim() == 1 && slots.is_contiguous() &&
-      conv_indices.is_contiguous() &&
-      slots.scalar_type() == conv_indices.scalar_type() &&
-      slots.numel() == conv_indices.numel() &&
-      slots.data_ptr() == conv_indices.data_ptr()) {
-    slots_2d = conv_indices_i64.unsqueeze(/*dim=*/1);
-  } else {
-    slots_2d = (slots.dim() == 1) ? slots.unsqueeze(/*dim=*/1) : slots;
-    if (slots_2d.scalar_type() != torch::kInt64 || !slots_2d.is_contiguous()) {
-      slots_2d = slots_2d.to(torch::kInt64).contiguous();
-    }
+  // Mega reads either index width directly. Other GDN kernels require int64.
+  const bool indices_i32 = conv_indices.scalar_type() == torch::kInt32 &&
+                           slots.scalar_type() == torch::kInt32;
+  const torch::ScalarType index_type =
+      indices_i32 ? torch::kInt32 : torch::kInt64;
+  torch::Tensor conv_ids = conv_indices.to(index_type).contiguous();
+  const bool shared_ids = slots.dim() == 1 && slots.is_contiguous() &&
+                          conv_indices.is_contiguous() &&
+                          slots.scalar_type() == conv_indices.scalar_type() &&
+                          slots.numel() == conv_indices.numel() &&
+                          slots.data_ptr() == conv_indices.data_ptr();
+  torch::Tensor slots_2d =
+      shared_ids ? conv_ids : slots.to(index_type).contiguous();
+  if (slots_2d.dim() == 1) {
+    slots_2d = slots_2d.unsqueeze(/*dim=*/1);
   }
+  auto prepare_i64_indices = [&]() {
+    if (indices_i32) {
+      conv_ids = conv_ids.to(torch::kInt64);
+      slots_2d = shared_ids ? conv_ids.unsqueeze(/*dim=*/1)
+                            : slots_2d.to(torch::kInt64);
+    }
+  };
   CHECK_EQ(slots_2d.dim(), 2);
   CHECK_EQ(slots_2d.size(0), batch_size);
 
@@ -1349,8 +1352,9 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                         weights.in_proj_qkvz_w.const_data_ptr(),
                                         w_ba_rm_ptr,
                                         weights.o_proj_w.const_data_ptr(),
-                                        conv_indices_i64.const_data_ptr(),
+                                        conv_ids.const_data_ptr(),
                                         slots_2d.const_data_ptr(),
+                                        indices_i32,
                                         accepted_i32.const_data_ptr(),
                                         initial_i8.const_data_ptr(),
                                         weights.conv_w.const_data_ptr(),
@@ -1392,8 +1396,9 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
             weights.in_proj_qkvz_w.const_data_ptr(),
             w_ba_rm_ptr,
             weights.o_proj_w.const_data_ptr(),
-            conv_indices_i64.const_data_ptr(),
+            conv_ids.const_data_ptr(),
             slots_2d.const_data_ptr(),
+            indices_i32,
             accepted_i32.const_data_ptr(),
             initial_i8.const_data_ptr(),
             weights.conv_w.const_data_ptr(),
@@ -1435,8 +1440,9 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                         weights.in_proj_qkvz_w.const_data_ptr(),
                                         w_ba_rm_ptr,
                                         weights.o_proj_w.const_data_ptr(),
-                                        conv_indices_i64.const_data_ptr(),
+                                        conv_ids.const_data_ptr(),
                                         slots_2d.const_data_ptr(),
+                                        indices_i32,
                                         accepted_i32.const_data_ptr(),
                                         initial_i8.const_data_ptr(),
                                         weights.conv_w.const_data_ptr(),
@@ -1466,6 +1472,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
 
     // PATH 1B: 2-kernel (LN+InProj -> Fused Dec+OProj) or 3-kernel fallback
     if ((weights.can_small_t != 0) && num_tokens <= 32 && td_prod <= 81920LL) {
+      prepare_i64_indices();
       torch::Tensor out =
           torch::empty({num_tokens, weights.hidden_size}, bf16_opts);
       torch::Tensor res_out =
@@ -1502,38 +1509,37 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
 
       if ((iv == 0) && fq_resolved == 1 && batch_size <= 32 &&
           (batch_size * weights.value_heads >= 32)) {
-        if (try_launch_gdn_fused_dec_oproj_592(
-                out.data_ptr(),
-                w_o_packed_ptr,
-                weights.hidden_size,
-                y_ws,
-                conv_cache.data_ptr(),
-                ssm_cache.data_ptr(),
-                qkv_p,
-                z_p,
-                b_p,
-                a_p,
-                conv_indices_i64.const_data_ptr(),
-                slots_2d.const_data_ptr(),
-                accepted_i32.const_data_ptr(),
-                initial_i8.const_data_ptr(),
-                weights.conv_w.const_data_ptr(),
-                weights.a_log.const_data_ptr(),
-                weights.dt_bias.const_data_ptr(),
-                weights.norm_w.const_data_ptr(),
-                batch_size,
-                weights.key_heads,
-                weights.value_heads,
-                weights.gate_id,
-                weights.wflags,
-                qkv_s,
-                qkv_s,
-                /*b_stride=*/64,
-                /*a_stride=*/64,
-                conv_s0,
-                state_s0,
-                slots_s0,
-                queue)) {
+        if (try_launch_gdn_fused_dec_oproj_592(out.data_ptr(),
+                                               w_o_packed_ptr,
+                                               weights.hidden_size,
+                                               y_ws,
+                                               conv_cache.data_ptr(),
+                                               ssm_cache.data_ptr(),
+                                               qkv_p,
+                                               z_p,
+                                               b_p,
+                                               a_p,
+                                               conv_ids.const_data_ptr(),
+                                               slots_2d.const_data_ptr(),
+                                               accepted_i32.const_data_ptr(),
+                                               initial_i8.const_data_ptr(),
+                                               weights.conv_w.const_data_ptr(),
+                                               weights.a_log.const_data_ptr(),
+                                               weights.dt_bias.const_data_ptr(),
+                                               weights.norm_w.const_data_ptr(),
+                                               batch_size,
+                                               weights.key_heads,
+                                               weights.value_heads,
+                                               weights.gate_id,
+                                               weights.wflags,
+                                               qkv_s,
+                                               qkv_s,
+                                               /*b_stride=*/64,
+                                               /*a_stride=*/64,
+                                               conv_s0,
+                                               state_s0,
+                                               slots_s0,
+                                               queue)) {
           return {out, res_out};
         }
       }
@@ -1553,7 +1559,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                              b_p,
                                              a_p,
                                              tensor_ptr_or_null(starts_i32),
-                                             conv_indices_i64.const_data_ptr(),
+                                             conv_ids.const_data_ptr(),
                                              slots_2d.const_data_ptr(),
                                              accepted_i32.const_data_ptr(),
                                              initial_i8.const_data_ptr(),
@@ -1586,7 +1592,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                     b_p,
                                     a_p,
                                     tensor_ptr_or_null(starts_i32),
-                                    conv_indices_i64.const_data_ptr(),
+                                    conv_ids.const_data_ptr(),
                                     slots_2d.const_data_ptr(),
                                     accepted_i32.const_data_ptr(),
                                     initial_i8.const_data_ptr(),
@@ -1624,6 +1630,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
   // =========================================================================
   // PATH 2: Mid/Large Decode/Verify, ALL Prefill/Mixed, & ALL 1 -> 6 Calls
   // =========================================================================
+  prepare_i64_indices();
   const int32_t n_ba = 2 * weights.value_heads;
   const bool use_fused_ba =
       has_input_norm && (w_ba_packed_ptr != nullptr) && (num_tokens > 1) &&
@@ -1926,7 +1933,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
               z,
               b_in,
               a_in,
-              conv_indices_i64.const_data_ptr(),
+              conv_ids.const_data_ptr(),
               slots_2d.const_data_ptr(),
               accepted_i32.const_data_ptr(),
               initial_i8.const_data_ptr(),
@@ -1962,7 +1969,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
               z,
               b_in,
               a_in,
-              conv_indices_i64.const_data_ptr(),
+              conv_ids.const_data_ptr(),
               slots_2d.const_data_ptr(),
               accepted_i32.const_data_ptr(),
               initial_i8.const_data_ptr(),
@@ -1996,7 +2003,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                          z,
                                          b_in,
                                          a_in,
-                                         conv_indices_i64.const_data_ptr(),
+                                         conv_ids.const_data_ptr(),
                                          slots_2d.const_data_ptr(),
                                          accepted_i32.const_data_ptr(),
                                          initial_i8.const_data_ptr(),
@@ -2031,7 +2038,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                            b_in,
                                            a_in,
                                            tensor_ptr_or_null(starts_i32),
-                                           conv_indices_i64.const_data_ptr(),
+                                           conv_ids.const_data_ptr(),
                                            slots_2d.const_data_ptr(),
                                            accepted_i32.const_data_ptr(),
                                            initial_i8.const_data_ptr(),
@@ -2064,7 +2071,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                   b_in,
                                   a_in,
                                   tensor_ptr_or_null(starts_i32),
-                                  conv_indices_i64.const_data_ptr(),
+                                  conv_ids.const_data_ptr(),
                                   slots_2d.const_data_ptr(),
                                   accepted_i32.const_data_ptr(),
                                   initial_i8.const_data_ptr(),
@@ -2121,7 +2128,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
 
     const int32_t num_slots = static_cast<int32_t>(ssm_cache.size(0));
     const int32_t* starts_p = starts_i32.const_data_ptr<int32_t>();
-    const int64_t* cidx_p = conv_indices_i64.const_data_ptr<int64_t>();
+    const int64_t* cidx_p = conv_ids.const_data_ptr<int64_t>();
     const int64_t* slots_p = slots_2d.const_data_ptr<int64_t>();
     const int32_t* acc_p = accepted_i32.const_data_ptr<int32_t>();
     const bool* init_p = static_cast<const bool*>(initial_i8.const_data_ptr());

@@ -1,0 +1,1498 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "common.h"
+#include "common_592.mluh"
+
+namespace xllm66 {
+namespace w4a8_detail {
+
+constexpr int32_t kNumClusters      = 8;
+constexpr int32_t kMSub             = 64;
+constexpr int32_t kMSubShift        = 6;
+constexpr int32_t kMaxSramM         = 256;
+constexpr int32_t kMUnitCapMax      = 256;
+constexpr int32_t kMaxDecPerIpu     = 64;
+constexpr int32_t kWramSlotBytes    = 16 * 1024;    // 16 KB/bank, 2 slots = 32 KB/bank
+constexpr int32_t kNramHeaderBytes  = 40 * 1024;    // 40 KB persistent NRAM header for Cluster-Coop
+constexpr int32_t kPreNramWorkBytes = 460 * 1024;   // Prefill: 460 KB work + 40 KB header = 500 KB
+constexpr int32_t kPreNramBytes     = kPreNramWorkBytes + kNramHeaderBytes;
+constexpr int32_t kDecNramBytes     = 472 * 1024;   // Decode: 472 KB (40 KB CNCC margin, w2_pipe3 @ m=24!)
+constexpr int32_t kDecNramWorkBytes = kDecNramBytes - kNramHeaderBytes;  // 432 KB work for Q2 coop
+constexpr int32_t kSramPoolBytes    = 1952 * 1024;  // 1952 KB SRAM pool (+16 KB all_xs + meta < 2048 KB)
+constexpr int32_t kMaxAllXsTokens   = 4096;         // 16 KB SRAM cache for Decode compact_scale
+constexpr int32_t kMaxClusterUnits  = 256;
+constexpr int32_t kMaxTotalUnits    = 1024;
+constexpr int32_t kMaxLptUnits      = 512;
+constexpr int32_t kMaxW2Nt          = 256;
+
+__wram__ int8_t w4a8_wram[16 * kBankStride];
+
+__mlu_shared__ int8_t  w4a8_sram_pool[kSramPoolBytes];
+__mlu_shared__ float   w4a8_sram_all_xs[kMaxAllXsTokens];
+__mlu_shared__ int32_t w4a8_sram_u_le[kMaxClusterUnits];
+__mlu_shared__ int32_t w4a8_sram_u_r0[kMaxClusterUnits];
+__mlu_shared__ int32_t w4a8_sram_u_m[kMaxClusterUnits];
+__mlu_shared__ int32_t w4a8_sram_dec_le[4][kMaxDecPerIpu];
+__mlu_shared__ int32_t w4a8_sram_dec_r0[4][kMaxDecPerIpu];
+__mlu_shared__ int32_t w4a8_sram_dec_m[4][kMaxDecPerIpu];
+__mlu_shared__ int32_t w4a8_sram_dec_cnt[16];
+__mlu_shared__ int32_t w4a8_sram_e_off[kMaxELoc + 16];
+__mlu_shared__ int32_t w4a8_sram_tok_id[kMaxSramM];
+__mlu_shared__ float   w4a8_sram_x_s[2][kMaxSramM];
+__mlu_shared__ float   w4a8_sram_act_scale[kMaxSramM];
+__mlu_shared__ int32_t w4a8_sram_meta[16];
+
+
+
+
+
+
+
+__mlu_func__ inline void load_x_grouped_sram2nram(
+    int8_t* dst, const int8_t* src, int32_t m, int32_t K, int32_t g, int32_t G) {
+  if (m <= 1) {
+    __memcpy_async(dst, src, static_cast<uint32_t>(K), SRAM2NRAM);
+  } else {
+    __memcpy_async(dst, src, static_cast<uint32_t>(g), SRAM2NRAM,
+                   static_cast<uint32_t>(g), static_cast<uint32_t>(m - 1),
+                   static_cast<uint32_t>(m * g), static_cast<uint32_t>(G - 1),
+                   static_cast<uint32_t>(K), static_cast<uint32_t>(m - 1),
+                   static_cast<uint32_t>(g), static_cast<uint32_t>(G - 1));
+  }
+}
+
+// ============================================================================
+// High-Throughput 3D Hardware MV Repack (dim0 = G - 1 contiguous NRAM reads)
+// ============================================================================
+__mlu_func__ inline void repack_nram_to_wram_3d(
+    int8_t* wram_slot,
+    const int8_t* nram_src,
+    int32_t lt_groups,
+    int32_t row_bytes,
+    int32_t full_row_bytes,
+    int32_t filter_stride,
+    int32_t G) {
+  const int32_t chunk64_bytes = full_row_bytes << 6;
+  const int32_t bank_src_stride = full_row_bytes << 2;
+  for (int32_t grp = 0; grp < lt_groups; ++grp) {
+    const int8_t* const nram_64 = nram_src + grp * chunk64_bytes;
+    int8_t* const wram_grp = wram_slot + (grp << 2) * row_bytes;
+    if (G > 4) {
+      for (int32_t r = 0; r < 4; ++r) {
+        __memcpy_async(
+            wram_grp + r * row_bytes,
+            nram_64 + r * full_row_bytes,
+            static_cast<uint32_t>(row_bytes), NRAM2WRAM,
+            static_cast<uint32_t>(filter_stride), static_cast<uint32_t>(G - 1),
+            static_cast<uint32_t>(kBankStride), 15u,
+            static_cast<uint32_t>(row_bytes), static_cast<uint32_t>(G - 1),
+            static_cast<uint32_t>(bank_src_stride), 15u);
+      }
+    } else {
+      for (int32_t gi = 0; gi < G; ++gi) {
+        __memcpy_async(
+            wram_grp + gi * filter_stride,
+            nram_64 + gi * row_bytes,
+            static_cast<uint32_t>(row_bytes), NRAM2WRAM,
+            static_cast<uint32_t>(row_bytes), 3u,
+            static_cast<uint32_t>(kBankStride), 15u,
+            static_cast<uint32_t>(full_row_bytes), 3u,
+            static_cast<uint32_t>(bank_src_stride), 15u);
+      }
+    }
+  }
+}
+
+__mlu_func__ inline void load_wram_w4_async(
+    int8_t* wram_slot,
+    const int8_t* W_src,
+    int8_t* nram_stg,
+    int32_t stg_bytes,
+    int32_t n_tile,
+    int32_t row_bytes,
+    int32_t full_row_bytes,
+    int32_t G) {
+  const int32_t lt_groups = static_cast<uint32_t>(n_tile) >> 6;
+  const int32_t filter_stride = (static_cast<uint32_t>(n_tile) >> 4) * row_bytes;
+  const int32_t chunk64_bytes = full_row_bytes << 6;
+  const int32_t total_bytes = n_tile * full_row_bytes;
+
+  if (stg_bytes >= total_bytes) {
+    __memcpy_async(nram_stg, W_src, static_cast<uint32_t>(total_bytes), GDRAM2NRAM);
+    sync_io0_to_mv();
+    repack_nram_to_wram_3d(
+        wram_slot, nram_stg, lt_groups, row_bytes, full_row_bytes, filter_stride, G);
+  } else if (lt_groups >= 2 && stg_bytes >= (chunk64_bytes << 1)) {
+    int8_t* const s0 = nram_stg;
+    int8_t* const s1 = nram_stg + chunk64_bytes;
+    __memcpy_async(s0, W_src, static_cast<uint32_t>(chunk64_bytes), GDRAM2NRAM);
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      int8_t* const cur = (grp & 1) ? s1 : s0;
+      int8_t* const nxt = (grp & 1) ? s0 : s1;
+      if (grp >= 1 && grp + 1 < lt_groups) sync_mv_to_io0();
+      sync_io0_to_mv();
+      if (grp + 1 < lt_groups) {
+        __memcpy_async(nxt, W_src + static_cast<int64_t>(grp + 1) * chunk64_bytes,
+                       static_cast<uint32_t>(chunk64_bytes), GDRAM2NRAM);
+      }
+      repack_nram_to_wram_3d(
+          wram_slot + (grp << 2) * row_bytes, cur, 1, row_bytes, full_row_bytes, filter_stride, G);
+    }
+  } else if (stg_bytes >= chunk64_bytes) {
+    for (int32_t grp = 0; grp < lt_groups; ++grp) {
+      if (grp > 0) sync_mv_to_io0();
+      __memcpy_async(nram_stg, W_src + static_cast<int64_t>(grp) * chunk64_bytes,
+                     static_cast<uint32_t>(chunk64_bytes), GDRAM2NRAM);
+      sync_io0_to_mv();
+      repack_nram_to_wram_3d(
+          wram_slot + (grp << 2) * row_bytes, nram_stg, 1, row_bytes, full_row_bytes, filter_stride, G);
+    }
+  } else {
+    for (int32_t gi = 0; gi < G; ++gi) {
+      load_wram_16bank(
+          wram_slot + gi * filter_stride,
+          W_src + gi * row_bytes,
+          n_tile, row_bytes, full_row_bytes);
+    }
+  }
+}
+
+
+// ============================================================================
+// Zero-Init-Free Hardware INT8 x INT4 Group-Quant GEMM (2x Unrolled!)
+// ============================================================================
+__mlu_func__ inline void run_gqm_fast(
+    float* dst,
+    float* scratch,
+    const int8_t* input_grp,
+    const int8_t* wram_slot,
+    const float* scale_grp,
+    int32_t m,
+    int32_t g,
+    int32_t nt,
+    int32_t filter_stride,
+    int32_t scale_stride_f,
+    int32_t G) {
+  const int32_t in_stride = m * g;
+  if (G == 1) {
+    __asm__ volatile(
+        "conv.nram.rn.f32.s8.s4 [%[dst]], [%[src]], [%[w]], "
+        "%[ci], %[hi], 1, 1, 1, 1, 1, %[co], .mul.bias([%[sc]]);\n\t"
+        :: [dst]"r"(dst), [src]"r"(input_grp), [w]"r"(wram_slot),
+           [ci]"r"(g), [hi]"r"(m), [co]"r"(nt), [sc]"r"(scale_grp)
+        : "memory");
+    return;
+  }
+
+  float* const p0 = ((G & 1) != 0) ? dst : scratch;
+  float* const p1 = ((G & 1) != 0) ? scratch : dst;
+
+  const int8_t* in_p = input_grp;
+  const int8_t* w_p  = wram_slot;
+  const float*  sc_p = scale_grp;
+
+  __asm__ volatile(
+      "conv.nram.rn.f32.s8.s4 [%[dst]], [%[src]], [%[w]], "
+      "%[ci], %[hi], 1, 1, 1, 1, 1, %[co], .mul.bias([%[sc]]);\n\t"
+      :: [dst]"r"(p0), [src]"r"(in_p), [w]"r"(w_p),
+         [ci]"r"(g), [hi]"r"(m), [co]"r"(nt), [sc]"r"(sc_p)
+      : "memory");
+
+  in_p += in_stride;
+  w_p  += filter_stride;
+  sc_p += scale_stride_f;
+
+  int32_t gi = 1;
+  for (; gi + 1 < G; gi += 2) {
+    __asm__ volatile(
+        "conv.nram.nowarmup.rn.f32.s8.s4 [%[dst]], [%[src]], [%[w]], "
+        "%[ci], %[hi], 1, 1, 1, 1, 1, %[co], .mul.bias([%[sc]]), .add.partial.rn([%[part]]);\n\t"
+        :: [dst]"r"(p1), [src]"r"(in_p), [w]"r"(w_p),
+           [ci]"r"(g), [hi]"r"(m), [co]"r"(nt), [sc]"r"(sc_p), [part]"r"(p0)
+        : "memory");
+    in_p += in_stride;
+    w_p  += filter_stride;
+    sc_p += scale_stride_f;
+
+    __asm__ volatile(
+        "conv.nram.nowarmup.rn.f32.s8.s4 [%[dst]], [%[src]], [%[w]], "
+        "%[ci], %[hi], 1, 1, 1, 1, 1, %[co], .mul.bias([%[sc]]), .add.partial.rn([%[part]]);\n\t"
+        :: [dst]"r"(p0), [src]"r"(in_p), [w]"r"(w_p),
+           [ci]"r"(g), [hi]"r"(m), [co]"r"(nt), [sc]"r"(sc_p), [part]"r"(p1)
+        : "memory");
+    in_p += in_stride;
+    w_p  += filter_stride;
+    sc_p += scale_stride_f;
+  }
+  if (gi < G) {
+    __asm__ volatile(
+        "conv.nram.nowarmup.rn.f32.s8.s4 [%[dst]], [%[src]], [%[w]], "
+        "%[ci], %[hi], 1, 1, 1, 1, 1, %[co], .mul.bias([%[sc]]), .add.partial.rn([%[part]]);\n\t"
+        :: [dst]"r"(p1), [src]"r"(in_p), [w]"r"(w_p),
+           [ci]"r"(g), [hi]"r"(m), [co]"r"(nt), [sc]"r"(sc_p), [part]"r"(p0)
+        : "memory");
+  }
+}
+
+// Single-instruction hardware sigmoid on mtp_592 (active.sigmoid.nram.f32)
+__mlu_func__ inline void fast_sigmoid_fp32(float* dst, const float* src, int32_t n) {
+  __bang_active_sigmoid(dst, const_cast<float*>(src), n);
+}
+
+__mlu_func__ inline void row_scale_mul_f32(
+    float* acc, const float* row_sc, int32_t rows, int32_t nt) {
+  const uint32_t u_nt = static_cast<uint32_t>(nt);
+  float* p = acc;
+  int32_t m = 0;
+  for (; m + 3 < rows; m += 4) {
+    const float s0 = row_sc[m];
+    const float s1 = row_sc[m + 1];
+    const float s2 = row_sc[m + 2];
+    const float s3 = row_sc[m + 3];
+    __bang_mul_scalar(p,          p,          s0, u_nt);
+    __bang_mul_scalar(p + nt,     p + nt,     s1, u_nt);
+    __bang_mul_scalar(p + 2 * nt, p + 2 * nt, s2, u_nt);
+    __bang_mul_scalar(p + 3 * nt, p + 3 * nt, s3, u_nt);
+    p += 4 * nt;
+  }
+  for (; m < rows; ++m) {
+    __bang_mul_scalar(p, p, row_sc[m], u_nt);
+    p += nt;
+  }
+}
+
+__mlu_func__ inline void requant_scale_rows_f32(
+    float* n_rq_f32, float* n_my_sc, const float* n_maxbuf, int32_t rows, int32_t I) {
+  const uint32_t uI = static_cast<uint32_t>(I);
+  constexpr float kInv127 = 1.0f / 127.0f;
+  float* p = n_rq_f32;
+  int32_t r = 0;
+  for (; r + 3 < rows; r += 4) {
+    const float m0 = n_maxbuf[(r + 0) << 4];
+    const float m1 = n_maxbuf[(r + 1) << 4];
+    const float m2 = n_maxbuf[(r + 2) << 4];
+    const float m3 = n_maxbuf[(r + 3) << 4];
+    n_my_sc[r + 0] = (m0 > 0.0f) ? (m0 * kInv127) : 1.0f;
+    n_my_sc[r + 1] = (m1 > 0.0f) ? (m1 * kInv127) : 1.0f;
+    n_my_sc[r + 2] = (m2 > 0.0f) ? (m2 * kInv127) : 1.0f;
+    n_my_sc[r + 3] = (m3 > 0.0f) ? (m3 * kInv127) : 1.0f;
+    const float i0 = (m0 > 0.0f) ? (127.0f / m0) : 0.0f;
+    const float i1 = (m1 > 0.0f) ? (127.0f / m1) : 0.0f;
+    const float i2 = (m2 > 0.0f) ? (127.0f / m2) : 0.0f;
+    const float i3 = (m3 > 0.0f) ? (127.0f / m3) : 0.0f;
+    __bang_mul_scalar(p,         p,         i0, uI);
+    __bang_mul_scalar(p + I,     p + I,     i1, uI);
+    __bang_mul_scalar(p + 2 * I, p + 2 * I, i2, uI);
+    __bang_mul_scalar(p + 3 * I, p + 3 * I, i3, uI);
+    p += 4 * I;
+  }
+  for (; r < rows; ++r) {
+    const float ma = n_maxbuf[r << 4];
+    n_my_sc[r] = (ma > 0.0f) ? (ma * kInv127) : 1.0f;
+    const float inv = (ma > 0.0f) ? (127.0f / ma) : 0.0f;
+    __bang_mul_scalar(p, p, inv, uI);
+    p += I;
+  }
+}
+
+__mlu_func__ inline void mpu_gather_unit(
+    int8_t* dst_xq,
+    float* dst_xs,
+    int32_t r0,
+    int32_t m_unit,
+    int32_t D,
+    const int32_t* __restrict__ tok_id,
+    const int8_t* __restrict__ compact_x,
+    const float* __restrict__ compact_scale,
+    const int8_t* __restrict__ wire_bg,
+    const int8_t* __restrict__ wire_loc,
+    int32_t wire_stride_bytes) {
+  __memcpy(w4a8_sram_tok_id, tok_id + r0, m_unit * sizeof(int32_t), GDRAM2SRAM);
+  if (wire_stride_bytes > 0) {
+    for (int32_t m = 0; m < m_unit; ++m) {
+      const int32_t tag = w4a8_sram_tok_id[m];
+      const int8_t* src_row = (tag < 0)
+          ? (wire_loc + static_cast<int64_t>(-1 - tag) * wire_stride_bytes)
+          : (wire_bg  + static_cast<int64_t>(tag) * wire_stride_bytes);
+      __memcpy_async(dst_xq + m * D, src_row, static_cast<uint32_t>(D), GDRAM2SRAM);
+      __memcpy_async(dst_xs + m, src_row + D, sizeof(float), GDRAM2SRAM);
+    }
+  } else {
+    for (int32_t m = 0; m < m_unit; ++m) {
+      const int32_t tid = w4a8_sram_tok_id[m];
+      __memcpy_async(dst_xq + m * D,
+                     compact_x + static_cast<int64_t>(tid) * D,
+                     static_cast<uint32_t>(D), GDRAM2SRAM);
+      __memcpy_async(dst_xs + m,
+                     compact_scale + tid,
+                     sizeof(float), GDRAM2SRAM);
+    }
+  }
+  __sync();
+}
+
+
+#include "mega_moe_w4a8_common.mluh"
+
+struct W13Tile {
+  int32_t col_off;
+  int32_t sc_off;
+  int32_t nt;
+  int32_t dst_col;
+  int32_t kind;
+  int32_t wram_off;
+  int32_t sc_hdr_off;
+};
+
+// ============================================================================
+// Cluster-Cooperative Roof-Buster Engine (shared by Prefill & Fallback Decode)
+//   - ALL 3 MODELS NOW HAVE EXACTLY 2 FULL-WIDTH W2 TILES (nt=320 on qwen38, 256 on joyai/qwen35)!
+//   - Single-instruction hardware active.sigmoid.nram.f32!
+//   - Back-to-back Gate + Up + Rem LTU on s>=1 overlapping SRAM2NRAM(s+1) with ALL epilogues!
+//   - Always-on cross-unit W13[u+1][0] prefetch + Broadcast #18 64B-aligned NRAM2SRAM guard!
+// ============================================================================
+template <int32_t kNramWorkBytes>
+__mlu_func__ inline void run_cluster_coop_engine(
+    int8_t* w4a8_nram,
+    const int8_t* __restrict__ w13,
+    const float* __restrict__ w13_scale,
+    const float* __restrict__ act_smooth,
+    const int8_t* __restrict__ w2,
+    const float* __restrict__ w2_scale,
+    const int32_t* __restrict__ tok_id_all,
+    const int8_t* __restrict__ compact_x,
+    const float* __restrict__ compact_scale,
+    const int8_t* __restrict__ wire_bg,
+    const int8_t* __restrict__ wire_loc,
+    int32_t wire_stride_bytes,
+    bfloat16_t* __restrict__ y_loc,
+    int32_t E_loc,
+    int32_t D,
+    int32_t I,
+    int32_t g,
+    int32_t G_D,
+    int32_t G_I,
+    int32_t total_hits,
+    int32_t active_e,
+    int32_t max_me,
+    bool precomputed_units = false) {
+  const bool use_joyai_192   = (D <= 2048 && I == 768);
+  const bool use_qwen35_128  = (D <= 2560 && I == 512);
+  const bool use_qwen38_hyb  = (D <= 2560 && I == 640);
+  const bool all_in_wram     = (use_joyai_192 || use_qwen35_128 || use_qwen38_hyb);
+
+  const int32_t base_I = use_joyai_192 ? 768 : ((I >= 512) ? 512 : 0);
+  const int32_t rem_I  = I - base_I;
+  const int32_t max_w13_nt = use_joyai_192 ? 192 : (all_in_wram ? 128 : 64);
+
+  const uint32_t bytes_per_row =
+      static_cast<uint32_t>(2 * D + base_I * 4 + 2 * rem_I * 4 + I);
+  int32_t dyn_m_cap = static_cast<int32_t>(
+      static_cast<uint32_t>(kSramPoolBytes) / bytes_per_row);
+  dyn_m_cap &= ~3;
+  if (dyn_m_cap > kMaxSramM) dyn_m_cap = kMaxSramM;
+  if (dyn_m_cap < 32)        dyn_m_cap = 32;
+
+  int32_t s_off = 0;
+  int8_t* const sram_xq0 = w4a8_sram_pool + s_off;
+  s_off += dyn_m_cap * D;
+  int8_t* const sram_xq1 = w4a8_sram_pool + s_off;
+  s_off += dyn_m_cap * D;
+  float* const sram_act_f32 = reinterpret_cast<float*>(w4a8_sram_pool + s_off);
+  s_off += dyn_m_cap * base_I * static_cast<int32_t>(sizeof(float));
+  float* const sram_rem_g = reinterpret_cast<float*>(w4a8_sram_pool + s_off);
+  s_off += dyn_m_cap * rem_I * static_cast<int32_t>(sizeof(float));
+  float* const sram_rem_u = reinterpret_cast<float*>(w4a8_sram_pool + s_off);
+  s_off += dyn_m_cap * rem_I * static_cast<int32_t>(sizeof(float));
+  int8_t* const sram_act_q = w4a8_sram_pool + s_off;
+
+  // Step 1: Fast Modulo or O(N) 16-Bucket LPT Greedy Bin-Packing.
+  // When total units per cluster exceed kMaxClusterUnits, process in waves so no unit is ever dropped.
+  int32_t wave_skip = 0;
+  for (;;) {
+  if (!precomputed_units) {
+  if (__is_ipu() && coreId == 0) {
+    int32_t unit_cap = dyn_m_cap;
+    if (active_e < kNumClusters) {
+      int32_t target = (total_hits + kNumClusters - 1) >> 3;
+      if (target < 16) target = 16;
+      if (target < unit_cap) unit_cap = target;
+    }
+
+    int32_t my_n = 0;
+    int32_t has_more = 0;
+    if (wave_skip == 0 && max_me <= 16) {
+      int32_t work_idx = 0;
+      for (int32_t le = 0; le < E_loc; ++le) {
+        const int32_t r_start = w4a8_sram_e_off[le];
+        const int32_t cnt = w4a8_sram_e_off[le + 1] - r_start;
+        if (cnt <= 0) continue;
+        const int32_t w = work_idx++;
+        if ((w & 7) != clusterId) continue;
+        if (my_n < kMaxClusterUnits) {
+          w4a8_sram_u_le[my_n] = le;
+          w4a8_sram_u_r0[my_n] = r_start;
+          w4a8_sram_u_m[my_n]  = cnt;
+          ++my_n;
+        }
+      }
+    } else {
+      int32_t* const all_le = reinterpret_cast<int32_t*>(w4a8_nram);
+      int32_t* const all_r0 = all_le + kMaxLptUnits;
+      int32_t* const all_m  = all_r0 + kMaxLptUnits;
+      int32_t* const n_next = all_m  + kMaxLptUnits;
+      int32_t* const bhead  = n_next + kMaxLptUnits;
+      int32_t* const c_load = bhead  + 16;
+
+      int32_t n_tot = 0;
+      int32_t min_u = 1000000, max_u = 0;
+      bool overflow_lpt = (wave_skip > 0);
+      const uint32_t u_cap = static_cast<uint32_t>(unit_cap);
+      for (int32_t le = 0; le < E_loc && !overflow_lpt; ++le) {
+        const int32_t r_start = w4a8_sram_e_off[le];
+        const int32_t cnt = w4a8_sram_e_off[le + 1] - r_start;
+        if (cnt <= 0) continue;
+        const uint32_t u_cnt = static_cast<uint32_t>(cnt);
+        const uint32_t n_blks = (u_cnt <= u_cap) ? 1u : ((u_cnt + u_cap - 1u) / u_cap);
+        const uint32_t base_m = (n_blks == 1u) ? u_cnt : (u_cnt / n_blks);
+        const uint32_t rem_m = (n_blks == 1u) ? 0u : (u_cnt - base_m * n_blks);
+        int32_t cur_off = 0;
+        for (uint32_t blk = 0; blk < n_blks; ++blk) {
+          const int32_t mu = static_cast<int32_t>(base_m + (blk < rem_m ? 1u : 0u));
+          const int32_t b0 = cur_off;
+          cur_off += mu;
+          if (n_tot < kMaxLptUnits) {
+            all_le[n_tot] = le;
+            all_r0[n_tot] = r_start + b0;
+            all_m[n_tot]  = mu;
+            if (mu < min_u) min_u = mu;
+            if (mu > max_u) max_u = mu;
+            ++n_tot;
+          } else {
+            overflow_lpt = true;
+            break;
+          }
+        }
+        if (overflow_lpt) break;
+      }
+
+      if (!overflow_lpt && (max_u - min_u) <= 32 && (n_tot & 7) == 0) {
+        for (int32_t idx = clusterId; idx < n_tot; idx += kNumClusters) {
+          if (my_n < kMaxClusterUnits) {
+            w4a8_sram_u_le[my_n] = all_le[idx];
+            w4a8_sram_u_r0[my_n] = all_r0[idx];
+            w4a8_sram_u_m[my_n]  = all_m[idx];
+            ++my_n;
+          }
+        }
+      } else if (!overflow_lpt) {
+        for (int32_t b = 0; b < 16; ++b) bhead[b] = -1;
+        for (int32_t idx = 0; idx < n_tot; ++idx) {
+          int32_t b = static_cast<uint32_t>(all_m[idx]) >> 4;
+          if (b > 15) b = 15;
+          n_next[idx] = bhead[b];
+          bhead[b] = idx;
+        }
+        for (int32_t c = 0; c < kNumClusters; ++c) c_load[c] = 0;
+        for (int32_t b = 15; b >= 0; --b) {
+          for (int32_t idx = bhead[b]; idx >= 0; idx = n_next[idx]) {
+            int32_t best_c = 0;
+            int32_t min_l = c_load[0];
+            for (int32_t c = 1; c < kNumClusters; ++c) {
+              if (c_load[c] < min_l) {
+                min_l = c_load[c];
+                best_c = c;
+              }
+            }
+            const int32_t mu = all_m[idx];
+            c_load[best_c] += (48 + mu);
+            if (best_c == clusterId && my_n < kMaxClusterUnits) {
+              w4a8_sram_u_le[my_n] = all_le[idx];
+              w4a8_sram_u_r0[my_n] = all_r0[idx];
+              w4a8_sram_u_m[my_n]  = mu;
+              ++my_n;
+            }
+          }
+        }
+      } else {
+        int32_t work_idx = 0;
+        int32_t cl_idx = 0;
+        for (int32_t le = 0; le < E_loc; ++le) {
+          const int32_t r_start = w4a8_sram_e_off[le];
+          const int32_t cnt = w4a8_sram_e_off[le + 1] - r_start;
+          if (cnt <= 0) continue;
+          const uint32_t u_cnt = static_cast<uint32_t>(cnt);
+          const uint32_t n_blks = (u_cnt <= u_cap) ? 1u : ((u_cnt + u_cap - 1u) / u_cap);
+          const uint32_t base_m = (n_blks == 1u) ? u_cnt : (u_cnt / n_blks);
+          const uint32_t rem_m = (n_blks == 1u) ? 0u : (u_cnt - base_m * n_blks);
+          int32_t cur_off = 0;
+          for (uint32_t blk = 0; blk < n_blks; ++blk) {
+            const int32_t mu = static_cast<int32_t>(base_m + (blk < rem_m ? 1u : 0u));
+            const int32_t b0 = cur_off;
+            cur_off += mu;
+            const int32_t w = work_idx++;
+            if ((w & 7) != clusterId) continue;
+            if (cl_idx < wave_skip) {
+              ++cl_idx;
+              continue;
+            }
+            if (my_n < kMaxClusterUnits) {
+              w4a8_sram_u_le[my_n] = le;
+              w4a8_sram_u_r0[my_n] = r_start + b0;
+              w4a8_sram_u_m[my_n]  = mu;
+              ++my_n;
+              ++cl_idx;
+            } else {
+              has_more = 1;
+              break;
+            }
+          }
+          if (has_more) break;
+        }
+      }
+    }
+    w4a8_sram_meta[0] = my_n;
+    w4a8_sram_meta[1] = has_more;
+  }
+  __sync_cluster();
+  }
+
+  const int32_t n_units = w4a8_sram_meta[0];
+  const int32_t has_more_waves = precomputed_units ? 0 : w4a8_sram_meta[1];
+  if (n_units <= 0) return;
+
+  if (!precomputed_units) {
+    if (__is_mpu()) {
+      mpu_gather_unit(sram_xq0, w4a8_sram_x_s[0],
+                      w4a8_sram_u_r0[0], w4a8_sram_u_m[0], D,
+                      tok_id_all, compact_x, compact_scale,
+                      wire_bg, wire_loc, wire_stride_bytes);
+    }
+    __sync_cluster();
+  }
+
+  int8_t* const hdr = w4a8_nram + kNramWorkBytes;
+  W13Tile* const w13_tiles        = reinterpret_cast<W13Tile*>(hdr);
+  float*   const n_w2_sc_persist  = reinterpret_cast<float*>(hdr + 256);
+  float*   const n_w13_sc_hdr     = reinterpret_cast<float*>(hdr + 13568);
+  float*   const n_w13_sm_hdr     = reinterpret_cast<float*>(hdr + 39168);
+
+  const int32_t row_bytes = static_cast<uint32_t>(g) >> 1;
+  const int32_t D_half = static_cast<uint32_t>(D) >> 1;
+  const int32_t I_half = static_cast<uint32_t>(I) >> 1;
+  const int32_t two_I = I << 1;
+  const int32_t w13_sc_g_bytes = E_loc * two_I * static_cast<int32_t>(sizeof(float));
+  const int32_t w2_sc_g_bytes  = E_loc * D * static_cast<int32_t>(sizeof(float));
+  const int64_t w13_exp_bytes  = static_cast<int64_t>(two_I) * D_half;
+  const int64_t w2_exp_bytes   = static_cast<int64_t>(D) * I_half;
+
+  int32_t n_w13_tiles = 0;
+  int32_t w2_n0 = 0, w2_nlen = 0;
+  int8_t* const wram_w2_0 = w4a8_wram + 16 * 1024;  // [16..22.25 KB) — disjoint from W13 t0 [0..12 KB)!
+  int8_t* const wram_w2_1 = w4a8_wram + 24 * 1024;  // [24..30.25 KB)
+
+  if (__is_ipu()) {
+    const int32_t lid = coreId;
+    if (use_joyai_192) {
+      w13_tiles[n_w13_tiles++] = { lid * 192,     lid * 192, 192, lid * 192, 0,  0,        0 };
+      w13_tiles[n_w13_tiles++] = { I + lid * 192, lid * 192, 192, lid * 192, 1, 16 * 1024, G_D * 192 };
+    } else if (use_qwen35_128) {
+      w13_tiles[n_w13_tiles++] = { lid * 128,     lid * 128, 128, lid * 128, 0, 0,          0 };
+      w13_tiles[n_w13_tiles++] = { I + lid * 128, lid * 128, 128, lid * 128, 1, 8 * D_half, G_D * 128 };
+    } else if (use_qwen38_hyb) {
+      const int32_t pair_idx = lid >> 1;
+      const int32_t is_up = lid & 1;
+      w13_tiles[n_w13_tiles++] = { lid * 128,     lid * 128, 128, lid * 128, 0,  0,        0 };
+      w13_tiles[n_w13_tiles++] = { I + lid * 128, lid * 128, 128, lid * 128, 1, 10 * 1024, G_D * 128 };
+      w13_tiles[n_w13_tiles++] = {
+          (is_up ? I : 0) + 512 + pair_idx * 64,
+          512 + pair_idx * 64, 64, pair_idx * 64, is_up ? 3 : 2, 20 * 1024, G_D * 256
+      };
+    } else {
+      const int32_t slot_b = 4 * D_half;
+      int32_t si = 0;
+      int32_t sc_pos = 0;
+      if (base_I == 512) {
+        w13_tiles[n_w13_tiles++] = { lid * 128,          lid * 128,      64, lid * 128,      0, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+        w13_tiles[n_w13_tiles++] = { I + lid * 128,      lid * 128,      64, lid * 128,      1, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+        w13_tiles[n_w13_tiles++] = { lid * 128 + 64,     lid * 128 + 64, 64, lid * 128 + 64, 0, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+        w13_tiles[n_w13_tiles++] = { I + lid * 128 + 64, lid * 128 + 64, 64, lid * 128 + 64, 1, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+      }
+      if (rem_I == 256) {
+        const int32_t pair_idx = lid >> 1;
+        const int32_t is_up = lid & 1;
+        w13_tiles[n_w13_tiles++] = { (is_up ? I : 0) + base_I + pair_idx * 128,      base_I + pair_idx * 128,      64, pair_idx * 128,      is_up ? 3 : 2, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+        w13_tiles[n_w13_tiles++] = { (is_up ? I : 0) + base_I + pair_idx * 128 + 64, base_I + pair_idx * 128 + 64, 64, pair_idx * 128 + 64, is_up ? 3 : 2, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+      } else if (rem_I == 128) {
+        const int32_t pair_idx = lid >> 1;
+        const int32_t is_up = lid & 1;
+        w13_tiles[n_w13_tiles++] = { (is_up ? I : 0) + base_I + pair_idx * 64,       base_I + pair_idx * 64,       64, pair_idx * 64,       is_up ? 3 : 2, (si++ % 3) * slot_b, sc_pos }; sc_pos += G_D * 64;
+      }
+    }
+
+    const int32_t w2_g64 = static_cast<uint32_t>(D) >> 6;
+    const int32_t w2_base = static_cast<uint32_t>(w2_g64) >> 2;
+    const int32_t w2_rem = w2_g64 & 3;
+    w2_n0 = (lid * w2_base + (lid < w2_rem ? lid : w2_rem)) << 6;
+    w2_nlen = (w2_base + (lid < w2_rem ? 1 : 0)) << 6;
+  }
+
+  // Optimal W2 tile width: nt=320 on qwen38 (w2_nlen=640 -> EXACTLY 2 full tiles instead of 3!)
+  //                        nt=256 on joyai & qwen35 (w2_nlen=512 -> EXACTLY 2 full tiles!)
+  const bool use_w2_320 = (w2_nlen > 0 && (w2_nlen % 320) == 0 && (320 * I_half) <= 102400 && ((320 >> 4) * I_half) <= 6400);
+  const int32_t w2_max_nt = use_w2_320 ? 320 : kMaxW2Nt;
+  const bool preload_w2_sc = (G_I * w2_nlen <= 3328);
+  const int32_t w13_t0_bytes = (n_w13_tiles > 0) ? (w13_tiles[0].nt * D_half) : 0;
+  const bool enable_cross_unit_prefetch = all_in_wram && (n_w13_tiles > 0);
+  int32_t preloaded_w13_t0_stg_off = -1;
+
+  for (int32_t u = 0; u < n_units; ++u) {
+    const int32_t cur_buf = u & 1;
+    const int32_t nxt_buf = cur_buf ^ 1;
+    const int32_t le = w4a8_sram_u_le[u];
+    const int32_t r0 = w4a8_sram_u_r0[u];
+    const int32_t m_unit = w4a8_sram_u_m[u];
+
+    int8_t* const sram_xq_cur = cur_buf ? sram_xq1 : sram_xq0;
+    int8_t* const sram_xq_nxt = nxt_buf ? sram_xq1 : sram_xq0;
+
+    if (__is_mpu()) {
+      if (u + 1 < n_units) {
+        mpu_gather_unit(sram_xq_nxt, w4a8_sram_x_s[nxt_buf],
+                        w4a8_sram_u_r0[u + 1], w4a8_sram_u_m[u + 1], D,
+                        tok_id_all, compact_x, compact_scale,
+                        wire_bg, wire_loc, wire_stride_bytes);
+      }
+    }
+
+    // Phase A (IPUs): ALL-TILES-IN-WRAM SUB-INNER ENGINE!
+    if (__is_ipu() && n_w13_tiles > 0) {
+      const int32_t chunk64_bytes = D_half << 6;
+      const int32_t xs_bytes = align_up(m_unit * static_cast<int32_t>(sizeof(float)), 128);
+      const int32_t avail_a = kNramWorkBytes - xs_bytes - 256;
+
+      const int32_t want_stg_up = use_joyai_192
+          ? (chunk64_bytes << 1)
+          : ((use_qwen35_128 && m_unit <= 128) ? chunk64_bytes : (max_w13_nt * D_half));
+      const int32_t per_row_with_stg = D + (max_w13_nt << 3);
+      int32_t cap1 = static_cast<int32_t>(
+          static_cast<uint32_t>(avail_a - want_stg_up) / static_cast<uint32_t>(per_row_with_stg));
+      const int32_t rem_extra = use_qwen38_hyb ? chunk64_bytes : 0;
+      const int32_t per_row_with_up = D + max_w13_nt * 12;
+      int32_t cap2 = static_cast<int32_t>(
+          static_cast<uint32_t>(avail_a - rem_extra) / static_cast<uint32_t>(per_row_with_up));
+      int32_t m_sub_cap = (cap1 < cap2) ? cap1 : cap2;
+      if (m_sub_cap > 128) m_sub_cap = 128;
+      if (m_sub_cap < 32)  m_sub_cap = 32;
+
+      const int32_t n_subs = (m_unit <= m_sub_cap)
+          ? 1
+          : static_cast<int32_t>((static_cast<uint32_t>(m_unit + m_sub_cap - 1)) /
+                                 static_cast<uint32_t>(m_sub_cap));
+      const int32_t sub_base = (n_subs == 1)
+          ? m_unit
+          : static_cast<int32_t>(static_cast<uint32_t>(m_unit) / static_cast<uint32_t>(n_subs));
+      const int32_t sub_rem = m_unit - sub_base * n_subs;
+      const int32_t max_ms = sub_base + (sub_rem > 0 ? 1 : 0);
+
+      int32_t off = 0;
+      int8_t* const n_x_grp = w4a8_nram + off;
+      off += align_up(max_ms * D, 128);
+
+      float* const n_x_s = reinterpret_cast<float*>(w4a8_nram + off);
+      off += xs_bytes;
+      const int32_t x_end_off = off;
+
+      const int32_t tile_f32_bytes = align_up(max_ms * max_w13_nt * static_cast<int32_t>(sizeof(float)), 128);
+      float* const n_gate = reinterpret_cast<float*>(w4a8_nram + off); off += tile_f32_bytes;
+      float* const n_c0   = reinterpret_cast<float*>(w4a8_nram + off); off += tile_f32_bytes;
+
+      float*  const n_up      = reinterpret_cast<float*>(w4a8_nram + off);
+      int8_t* const n_w_stg   = w4a8_nram + off;
+      const int32_t stg_bytes = kNramWorkBytes - off;
+      int8_t* const n_rem_stg = w4a8_nram + off + tile_f32_bytes;
+      const int32_t rem_stg_bytes = kNramWorkBytes - (off + tile_f32_bytes);
+
+      const float*  const sram_xs_cur = w4a8_sram_x_s[cur_buf];
+      const int8_t* const w13_e = w13 + static_cast<int64_t>(le) * w13_exp_bytes;
+      const float*  const w13_s_e = w13_scale + static_cast<int64_t>(le) * two_I;
+      const float*  const act_sm_e = (act_smooth != nullptr) ? (act_smooth + static_cast<int64_t>(le) * I) : nullptr;
+
+      const int32_t m0 = sub_base + (0 < sub_rem ? 1 : 0);
+      const W13Tile t0 = w13_tiles[0];
+
+      if (preloaded_w13_t0_stg_off >= 0 && x_end_off > preloaded_w13_t0_stg_off) {
+        const int32_t lt_g0 = static_cast<uint32_t>(t0.nt) >> 6;
+        const int32_t f_str0 = (static_cast<uint32_t>(t0.nt) >> 4) * row_bytes;
+        sync_io0_to_mv();
+        repack_nram_to_wram_3d(w4a8_wram + t0.wram_off, w4a8_nram + preloaded_w13_t0_stg_off,
+                               lt_g0, row_bytes, D_half, f_str0, G_D);
+        preloaded_w13_t0_stg_off = -2;
+      }
+
+      __memcpy_async(n_x_s, sram_xs_cur, static_cast<uint32_t>(m_unit * sizeof(float)), SRAM2NRAM);
+      load_x_grouped_sram2nram(n_x_grp, sram_xq_cur, m0, D, g, G_D);
+
+      if (preloaded_w13_t0_stg_off == -1) {
+        load_wram_w4_async(w4a8_wram + t0.wram_off,
+                           w13_e + static_cast<int64_t>(t0.col_off) * D_half,
+                           reinterpret_cast<int8_t*>(n_gate), kNramWorkBytes - x_end_off,
+                           t0.nt, row_bytes, D_half, G_D);
+        int32_t sm_pos = 0;
+        for (int32_t t = 0; t < n_w13_tiles; ++t) {
+          const W13Tile tc = w13_tiles[t];
+          __memcpy_async(n_w13_sc_hdr + tc.sc_hdr_off, w13_s_e + tc.col_off,
+                         static_cast<uint32_t>(tc.nt * sizeof(float)), GDRAM2NRAM,
+                         static_cast<uint32_t>(tc.nt * sizeof(float)),
+                         static_cast<uint32_t>(w13_sc_g_bytes),
+                         static_cast<uint32_t>(G_D - 1));
+          if (act_sm_e != nullptr && (tc.kind == 1 || tc.kind == 3)) {
+            __memcpy_async(n_w13_sm_hdr + sm_pos, act_sm_e + tc.sc_off,
+                           static_cast<uint32_t>(tc.nt * sizeof(float)), GDRAM2NRAM);
+            sm_pos += tc.nt;
+          }
+        }
+      } else if (preloaded_w13_t0_stg_off >= 0) {
+        const int32_t lt_g0 = static_cast<uint32_t>(t0.nt) >> 6;
+        const int32_t f_str0 = (static_cast<uint32_t>(t0.nt) >> 4) * row_bytes;
+        sync_io0_to_mv();
+        repack_nram_to_wram_3d(w4a8_wram + t0.wram_off, w4a8_nram + preloaded_w13_t0_stg_off,
+                               lt_g0, row_bytes, D_half, f_str0, G_D);
+      }
+      preloaded_w13_t0_stg_off = -1;
+
+      if (all_in_wram) {
+        sync_io0_mv_to_simd();
+        sync_mv_to_io0();
+
+        if (act_sm_e != nullptr) {
+          int32_t sm_pos = 0;
+          for (int32_t t = 0; t < n_w13_tiles; ++t) {
+            const W13Tile tc = w13_tiles[t];
+            if (tc.kind == 1 || tc.kind == 3) {
+              __bang_cycle_mul(n_w13_sc_hdr + tc.sc_hdr_off,
+                               n_w13_sc_hdr + tc.sc_hdr_off,
+                               n_w13_sm_hdr + sm_pos,
+                               static_cast<uint32_t>(G_D * tc.nt),
+                               static_cast<uint32_t>(tc.nt));
+              sm_pos += tc.nt;
+            }
+          }
+        }
+
+        if (use_qwen38_hyb) {
+          const W13Tile tg = w13_tiles[0];
+          const W13Tile tu = w13_tiles[1];
+          const W13Tile tr = w13_tiles[2];
+          const int32_t fg = (128 >> 4) * row_bytes;
+          const int32_t fr = (64 >> 4) * row_bytes;
+          const uint32_t eg0 = static_cast<uint32_t>(m0 * 128);
+          const uint32_t er0 = static_cast<uint32_t>(m0 * 64);
+
+          run_gqm_fast(n_gate, n_c0, n_x_grp, w4a8_wram + tg.wram_off,
+                       n_w13_sc_hdr + tg.sc_hdr_off, m0, g, 128, fg, 128, G_D);
+          load_wram_w4_async(w4a8_wram + tu.wram_off,
+                             w13_e + static_cast<int64_t>(tu.col_off) * D_half,
+                             n_w_stg, stg_bytes, 128, row_bytes, D_half, G_D);
+          row_scale_mul_f32(n_gate, n_x_s, m0, 128);
+          fast_sigmoid_fp32(n_c0, n_gate, static_cast<int32_t>(eg0));
+          __bang_mul(n_gate, n_gate, n_c0, eg0);
+
+          sync_mv_to_simd();
+          sync_mv_to_io0();
+          run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tu.wram_off,
+                       n_w13_sc_hdr + tu.sc_hdr_off, m0, g, 128, fg, 128, G_D);
+          load_wram_w4_async(w4a8_wram + tr.wram_off,
+                             w13_e + static_cast<int64_t>(tr.col_off) * D_half,
+                             n_rem_stg, rem_stg_bytes, 64, row_bytes, D_half, G_D);
+          row_scale_mul_f32(n_up, n_x_s, m0, 128);
+          __bang_mul(n_gate, n_gate, n_up, eg0);
+          sync_simd_to_mv();
+          copy_2d_nram2sram(sram_act_f32 + tg.dst_col, n_gate,
+                            128 * static_cast<int32_t>(sizeof(float)),
+                            base_I * static_cast<int32_t>(sizeof(float)), m0);
+
+          sync_mv_to_simd();
+          run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tr.wram_off,
+                       n_w13_sc_hdr + tr.sc_hdr_off, m0, g, 64, fr, 64, G_D);
+          if (n_subs > 1) {
+            const int32_t m1 = sub_base + (1 < sub_rem ? 1 : 0);
+            sync_simd_to_mv();
+            load_x_grouped_sram2nram(n_x_grp, sram_xq_cur + m0 * D, m1, D, g, G_D);
+          }
+          row_scale_mul_f32(n_up, n_x_s, m0, 64);
+          if (tr.kind == 2) {
+            fast_sigmoid_fp32(n_c0, n_up, static_cast<int32_t>(er0));
+            __bang_mul(n_up, n_up, n_c0, er0);
+            sync_simd_to_mv();
+            copy_2d_nram2sram(sram_rem_g + tr.dst_col, n_up,
+                              64 * static_cast<int32_t>(sizeof(float)),
+                              rem_I * static_cast<int32_t>(sizeof(float)), m0);
+          } else {
+            sync_simd_to_mv();
+            copy_2d_nram2sram(sram_rem_u + tr.dst_col, n_up,
+                              64 * static_cast<int32_t>(sizeof(float)),
+                              rem_I * static_cast<int32_t>(sizeof(float)), m0);
+          }
+
+          // Remaining sub-blocks (s >= 1): BACK-TO-BACK Gate + Up + Rem on LTU,
+          // overlapping SRAM2NRAM(s+1) with ALL 3 epilogues!
+          float* const n_rem_buf = reinterpret_cast<float*>(n_rem_stg);  // >= 80 KB free!
+          for (int32_t s = 1; s < n_subs; ++s) {
+            const int32_t m_off = s * sub_base + (s < sub_rem ? s : sub_rem);
+            const int32_t ms = sub_base + (s < sub_rem ? 1 : 0);
+            const uint32_t egs = static_cast<uint32_t>(ms * 128);
+            const uint32_t ers = static_cast<uint32_t>(ms * 64);
+
+            sync_mv_to_simd();
+            run_gqm_fast(n_gate, n_c0, n_x_grp, w4a8_wram + tg.wram_off,
+                         n_w13_sc_hdr + tg.sc_hdr_off, ms, g, 128, fg, 128, G_D);
+            run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tu.wram_off,
+                         n_w13_sc_hdr + tu.sc_hdr_off, ms, g, 128, fg, 128, G_D);
+            run_gqm_fast(n_rem_buf, n_c0, n_x_grp, w4a8_wram + tr.wram_off,
+                         n_w13_sc_hdr + tr.sc_hdr_off, ms, g, 64, fr, 64, G_D);
+            if (s + 1 < n_subs) {
+              const int32_t nm_off = (s + 1) * sub_base + ((s + 1) < sub_rem ? (s + 1) : sub_rem);
+              const int32_t nms = sub_base + ((s + 1) < sub_rem ? 1 : 0);
+              sync_simd_to_mv();
+              load_x_grouped_sram2nram(n_x_grp, sram_xq_cur + nm_off * D, nms, D, g, G_D);
+            }
+            // Epilogue 1: Gate * Up -> SRAM
+            row_scale_mul_f32(n_gate, n_x_s + m_off, ms, 128);
+            fast_sigmoid_fp32(n_c0, n_gate, static_cast<int32_t>(egs));
+            __bang_mul(n_gate, n_gate, n_c0, egs);
+            row_scale_mul_f32(n_up, n_x_s + m_off, ms, 128);
+            __bang_mul(n_gate, n_gate, n_up, egs);
+            sync_simd_to_mv();
+            copy_2d_nram2sram(sram_act_f32 + m_off * base_I + tg.dst_col, n_gate,
+                              128 * static_cast<int32_t>(sizeof(float)),
+                              base_I * static_cast<int32_t>(sizeof(float)), ms);
+            // Epilogue 2: Rem -> SRAM
+            row_scale_mul_f32(n_rem_buf, n_x_s + m_off, ms, 64);
+            if (tr.kind == 2) {
+              fast_sigmoid_fp32(n_c0, n_rem_buf, static_cast<int32_t>(ers));
+              __bang_mul(n_rem_buf, n_rem_buf, n_c0, ers);
+              sync_simd_to_mv();
+              copy_2d_nram2sram(sram_rem_g + m_off * rem_I + tr.dst_col, n_rem_buf,
+                                64 * static_cast<int32_t>(sizeof(float)),
+                                rem_I * static_cast<int32_t>(sizeof(float)), ms);
+            } else {
+              sync_simd_to_mv();
+              copy_2d_nram2sram(sram_rem_u + m_off * rem_I + tr.dst_col, n_rem_buf,
+                                64 * static_cast<int32_t>(sizeof(float)),
+                                rem_I * static_cast<int32_t>(sizeof(float)), ms);
+            }
+          }
+        } else {
+          // 2-tile ALL-IN-WRAM (joyai nt=192 OR qwen35 nt=128, rem_I=0!)
+          const W13Tile tg = w13_tiles[0];
+          const W13Tile tu = w13_tiles[1];
+          const int32_t nt = tg.nt;
+          const int32_t f_str = (static_cast<uint32_t>(nt) >> 4) * row_bytes;
+          const uint32_t e0 = static_cast<uint32_t>(m0 * nt);
+
+          run_gqm_fast(n_gate, n_c0, n_x_grp, w4a8_wram + tg.wram_off,
+                       n_w13_sc_hdr + tg.sc_hdr_off, m0, g, nt, f_str, nt, G_D);
+          load_wram_w4_async(w4a8_wram + tu.wram_off,
+                             w13_e + static_cast<int64_t>(tu.col_off) * D_half,
+                             n_w_stg, stg_bytes, nt, row_bytes, D_half, G_D);
+          row_scale_mul_f32(n_gate, n_x_s, m0, nt);
+          fast_sigmoid_fp32(n_c0, n_gate, static_cast<int32_t>(e0));
+          __bang_mul(n_gate, n_gate, n_c0, e0);
+
+          sync_mv_to_simd();
+          run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tu.wram_off,
+                       n_w13_sc_hdr + tu.sc_hdr_off, m0, g, nt, f_str, nt, G_D);
+          if (n_subs > 1) {
+            const int32_t m1 = sub_base + (1 < sub_rem ? 1 : 0);
+            sync_simd_to_mv();
+            load_x_grouped_sram2nram(n_x_grp, sram_xq_cur + m0 * D, m1, D, g, G_D);
+          }
+          row_scale_mul_f32(n_up, n_x_s, m0, nt);
+          __bang_mul(n_gate, n_gate, n_up, e0);
+          sync_simd_to_mv();
+          copy_2d_nram2sram(sram_act_f32 + tg.dst_col, n_gate,
+                            nt * static_cast<int32_t>(sizeof(float)),
+                            base_I * static_cast<int32_t>(sizeof(float)), m0);
+
+          for (int32_t s = 1; s < n_subs; ++s) {
+            const int32_t m_off = s * sub_base + (s < sub_rem ? s : sub_rem);
+            const int32_t ms = sub_base + (s < sub_rem ? 1 : 0);
+            const uint32_t es = static_cast<uint32_t>(ms * nt);
+
+            sync_mv_to_simd();
+            run_gqm_fast(n_gate, n_c0, n_x_grp, w4a8_wram + tg.wram_off,
+                         n_w13_sc_hdr + tg.sc_hdr_off, ms, g, nt, f_str, nt, G_D);
+            run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tu.wram_off,
+                         n_w13_sc_hdr + tu.sc_hdr_off, ms, g, nt, f_str, nt, G_D);
+            if (s + 1 < n_subs) {
+              const int32_t nm_off = (s + 1) * sub_base + ((s + 1) < sub_rem ? (s + 1) : sub_rem);
+              const int32_t nms = sub_base + ((s + 1) < sub_rem ? 1 : 0);
+              sync_simd_to_mv();
+              load_x_grouped_sram2nram(n_x_grp, sram_xq_cur + nm_off * D, nms, D, g, G_D);
+            }
+            row_scale_mul_f32(n_gate, n_x_s + m_off, ms, nt);
+            fast_sigmoid_fp32(n_c0, n_gate, static_cast<int32_t>(es));
+            __bang_mul(n_gate, n_gate, n_c0, es);
+            row_scale_mul_f32(n_up, n_x_s + m_off, ms, nt);
+            __bang_mul(n_gate, n_gate, n_up, es);
+            sync_simd_to_mv();
+            copy_2d_nram2sram(sram_act_f32 + m_off * base_I + tg.dst_col, n_gate,
+                              nt * static_cast<int32_t>(sizeof(float)),
+                              base_I * static_cast<int32_t>(sizeof(float)), ms);
+          }
+        }
+        __sync_move();
+      } else {
+        // General Fallback Path
+        sync_io0_mv_to_simd();
+        if (act_sm_e != nullptr) {
+          int32_t sm_pos = 0;
+          for (int32_t t = 0; t < n_w13_tiles; ++t) {
+            const W13Tile tc = w13_tiles[t];
+            if (tc.kind == 1 || tc.kind == 3) {
+              __bang_cycle_mul(n_w13_sc_hdr + tc.sc_hdr_off, n_w13_sc_hdr + tc.sc_hdr_off,
+                               n_w13_sm_hdr + sm_pos,
+                               static_cast<uint32_t>(G_D * tc.nt), static_cast<uint32_t>(tc.nt));
+              sm_pos += tc.nt;
+            }
+          }
+        }
+        for (int32_t s = 0; s < n_subs; ++s) {
+          const int32_t m_off = s * sub_base + (s < sub_rem ? s : sub_rem);
+          const int32_t ms = sub_base + (s < sub_rem ? 1 : 0);
+          if (s > 0) {
+            load_x_grouped_sram2nram(n_x_grp, sram_xq_cur + m_off * D, ms, D, g, G_D);
+            __sync_move();
+          }
+          for (int32_t t = 0; t < n_w13_tiles; ++t) {
+            const W13Tile tc = w13_tiles[t];
+            const int32_t f_str = (static_cast<uint32_t>(tc.nt) >> 4) * row_bytes;
+            const uint32_t elems = static_cast<uint32_t>(ms * tc.nt);
+            if (s > 0 || t > 0) {
+              sync_mv_to_io0();
+              sync_simd_to_io0();
+              load_wram_w4_async(w4a8_wram + tc.wram_off, w13_e + static_cast<int64_t>(tc.col_off) * D_half,
+                                 n_w_stg, stg_bytes, tc.nt, row_bytes, D_half, G_D);
+              sync_mv_to_simd();
+            }
+            if (tc.kind == 0) {
+              run_gqm_fast(n_gate, n_c0, n_x_grp, w4a8_wram + tc.wram_off, n_w13_sc_hdr + tc.sc_hdr_off,
+                           ms, g, tc.nt, f_str, tc.nt, G_D);
+              row_scale_mul_f32(n_gate, n_x_s + m_off, ms, tc.nt);
+              fast_sigmoid_fp32(n_c0, n_gate, static_cast<int32_t>(elems));
+              __bang_mul(n_gate, n_gate, n_c0, elems);
+            } else if (tc.kind == 1) {
+              run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tc.wram_off, n_w13_sc_hdr + tc.sc_hdr_off,
+                           ms, g, tc.nt, f_str, tc.nt, G_D);
+              row_scale_mul_f32(n_up, n_x_s + m_off, ms, tc.nt);
+              __bang_mul(n_gate, n_gate, n_up, elems);
+              __sync_compute();
+              copy_2d_nram2sram(sram_act_f32 + m_off * base_I + tc.dst_col, n_gate,
+                                tc.nt * static_cast<int32_t>(sizeof(float)),
+                                base_I * static_cast<int32_t>(sizeof(float)), ms);
+              __sync_move();
+            } else if (tc.kind == 2) {
+              run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tc.wram_off, n_w13_sc_hdr + tc.sc_hdr_off,
+                           ms, g, tc.nt, f_str, tc.nt, G_D);
+              row_scale_mul_f32(n_up, n_x_s + m_off, ms, tc.nt);
+              fast_sigmoid_fp32(n_c0, n_up, static_cast<int32_t>(elems));
+              __bang_mul(n_up, n_up, n_c0, elems);
+              __sync_compute();
+              copy_2d_nram2sram(sram_rem_g + m_off * rem_I + tc.dst_col, n_up,
+                                tc.nt * static_cast<int32_t>(sizeof(float)),
+                                rem_I * static_cast<int32_t>(sizeof(float)), ms);
+              __sync_move();
+            } else {
+              run_gqm_fast(n_up, n_c0, n_x_grp, w4a8_wram + tc.wram_off, n_w13_sc_hdr + tc.sc_hdr_off,
+                           ms, g, tc.nt, f_str, tc.nt, G_D);
+              row_scale_mul_f32(n_up, n_x_s + m_off, ms, tc.nt);
+              __sync_compute();
+              copy_2d_nram2sram(sram_rem_u + m_off * rem_I + tc.dst_col, n_up,
+                                tc.nt * static_cast<int32_t>(sizeof(float)),
+                                rem_I * static_cast<int32_t>(sizeof(float)), ms);
+              __sync_move();
+            }
+          }
+        }
+        __sync();
+      }
+    }
+    __sync_cluster();
+
+    // Phase B (IPUs): DECOUPLED IO0-ONLY W2[0] (nt=320 on qwen38 / 256 on joyai & qwen35) + w2_scale
+    const int8_t* const w2_e = w2 + static_cast<int64_t>(le) * w2_exp_bytes;
+    const float*  const w2_s_e = w2_scale + static_cast<int64_t>(le) * D;
+    const int32_t w2_nt0 = (w2_nlen < w2_max_nt) ? w2_nlen : w2_max_nt;
+    const int32_t w2_tile0_bytes = align_up(w2_nt0 * I_half, 128);
+    const int32_t w2_preload_off = kNramWorkBytes - w2_tile0_bytes;
+    int8_t* const n_w2_preload_stg = w4a8_nram + w2_preload_off;
+    const int32_t w2_nt1 = (w2_nlen > w2_max_nt)
+        ? ((w2_nlen - w2_max_nt < w2_max_nt) ? (w2_nlen - w2_max_nt) : w2_max_nt) : 0;
+    const int32_t w2_tile1_bytes = align_up(w2_nt1 * I_half, 128);
+    bool w2_tile0_io0_launched = false;
+    bool w2_tile0_in_wram = false;
+    bool w2_tile1_io0_launched = false;
+
+    if (__is_ipu()) {
+      if (w2_nlen > 0 && w2_tile0_bytes <= 128 * 1024) {
+        sync_mv_to_io0();
+        sync_simd_to_io0();
+        __memcpy_async(n_w2_preload_stg,
+                       w2_e + static_cast<int64_t>(w2_n0) * I_half,
+                       static_cast<uint32_t>(w2_nt0 * I_half), GDRAM2NRAM);
+        if (preload_w2_sc) {
+          __memcpy_async(n_w2_sc_persist, w2_s_e + w2_n0,
+                         static_cast<uint32_t>(w2_nlen * sizeof(float)), GDRAM2NRAM,
+                         static_cast<uint32_t>(w2_nlen * sizeof(float)),
+                         static_cast<uint32_t>(w2_sc_g_bytes),
+                         static_cast<uint32_t>(G_I - 1));
+        }
+        w2_tile0_io0_launched = true;
+      }
+
+      const int32_t m_per = static_cast<int32_t>((static_cast<uint32_t>(m_unit) + 3u) >> 2);
+      const int32_t m_beg = coreId * m_per;
+      if (m_beg < m_unit) {
+        const int32_t m_end_raw = m_beg + m_per;
+        const int32_t m_end = (m_end_raw < m_unit) ? m_end_raw : m_unit;
+        const int32_t rq_arena = w2_tile0_io0_launched ? w2_preload_off : kNramWorkBytes;
+        const int32_t per_rq_row = 2 * I * static_cast<int32_t>(sizeof(float)) + 80;
+        int32_t rq_chunk = static_cast<int32_t>(
+            static_cast<uint32_t>(rq_arena - 1024) / static_cast<uint32_t>(per_rq_row));
+        if (rq_chunk < 4) rq_chunk = 4;
+
+        for (int32_t c_beg = m_beg; c_beg < m_end; c_beg += rq_chunk) {
+          const int32_t c_end_raw = c_beg + rq_chunk;
+          const int32_t c_end = (c_end_raw < m_end) ? c_end_raw : m_end;
+          const int32_t my_m = c_end - c_beg;
+          const uint32_t my_elems = static_cast<uint32_t>(my_m * I);
+          const uint32_t uI = static_cast<uint32_t>(I);
+
+          int32_t off = 0;
+          float* const n_rq_f32 = reinterpret_cast<float*>(w4a8_nram + off);
+          off += align_up(my_m * I * static_cast<int32_t>(sizeof(float)), 128);
+
+          const int32_t scratch_off = off;
+          float*  const n_rq_abs = reinterpret_cast<float*>(w4a8_nram + scratch_off);
+          int8_t* const n_rq_q   = w4a8_nram + scratch_off;
+          const int32_t abs_bytes = align_up(my_m * I * static_cast<int32_t>(sizeof(float)), 128);
+          const int32_t rem_each_bytes = (rem_I > 0)
+              ? align_up(my_m * rem_I * static_cast<int32_t>(sizeof(float)), 128) : 0;
+          const int32_t rem_tot_bytes = rem_each_bytes << 1;
+          off += (rem_tot_bytes > abs_bytes) ? rem_tot_bytes : abs_bytes;
+
+          float* const n_maxbuf = reinterpret_cast<float*>(w4a8_nram + off);
+          off += align_up(my_m * 16 * static_cast<int32_t>(sizeof(float)), 128);
+          float* const n_my_sc = reinterpret_cast<float*>(w4a8_nram + off);
+
+          if (rem_I == 0) {
+            __memcpy_async(n_rq_f32, sram_act_f32 + c_beg * I,
+                           my_elems * sizeof(float), SRAM2NRAM);
+            __sync_move();
+          } else {
+            float* const n_rem_g = reinterpret_cast<float*>(w4a8_nram + scratch_off);
+            float* const n_rem_u = reinterpret_cast<float*>(w4a8_nram + scratch_off + rem_each_bytes);
+            if (base_I > 0) {
+              copy_2d_sram2nram(n_rq_f32, sram_act_f32 + c_beg * base_I,
+                                base_I * static_cast<int32_t>(sizeof(float)),
+                                I * static_cast<int32_t>(sizeof(float)),
+                                base_I * static_cast<int32_t>(sizeof(float)),
+                                my_m);
+            }
+            __memcpy_async(n_rem_g, sram_rem_g + c_beg * rem_I,
+                           static_cast<uint32_t>(my_m * rem_I * sizeof(float)), SRAM2NRAM);
+            __memcpy_async(n_rem_u, sram_rem_u + c_beg * rem_I,
+                           static_cast<uint32_t>(my_m * rem_I * sizeof(float)), SRAM2NRAM);
+            __sync_move();
+
+            const uint32_t uRem = static_cast<uint32_t>(rem_I);
+            for (int32_t r = 0; r < my_m; ++r) {
+              __bang_mul(n_rq_f32 + r * I + base_I,
+                         n_rem_g + r * rem_I, n_rem_u + r * rem_I, uRem);
+            }
+          }
+
+          // Overlap W2[0] MV repack + non-blocking W2[1] IO0 pre-issue with SIMD ReQuant!
+          if (m_unit >= 48 && w2_tile0_io0_launched && !w2_tile0_in_wram) {
+            const int32_t lt_g0 = static_cast<uint32_t>(w2_nt0) >> 6;
+            const int32_t f_str0 = (static_cast<uint32_t>(w2_nt0) >> 4) * row_bytes;
+            sync_io0_to_mv();
+            repack_nram_to_wram_3d(wram_w2_0, n_w2_preload_stg, lt_g0, row_bytes, I_half, f_str0, G_I);
+            w2_tile0_in_wram = true;
+            if (w2_nt1 > 0 && w2_tile1_bytes <= w2_tile0_bytes && preload_w2_sc &&
+                (m_unit * I + m_unit * 4 + 16 * w2_max_nt * 12 + w2_tile0_bytes + 4096 <= kNramWorkBytes)) {
+              sync_mv_to_io0();
+              __memcpy_async(n_w2_preload_stg,
+                             w2_e + static_cast<int64_t>(w2_n0 + w2_max_nt) * I_half,
+                             static_cast<uint32_t>(w2_nt1 * I_half), GDRAM2NRAM);
+              w2_tile1_io0_launched = true;
+            }
+          }
+          __bang_abs(n_rq_abs, n_rq_f32, my_elems);
+          for (int32_t r = 0; r < my_m; ++r) {
+            __bang_argmax(n_maxbuf + (r << 4), n_rq_abs + r * I, uI);
+          }
+          __sync_compute();
+
+          requant_scale_rows_f32(n_rq_f32, n_my_sc, n_maxbuf, my_m, I);
+          __bang_mineq_scalar(n_rq_f32, n_rq_f32, 127.0f, my_elems);
+          __bang_maxeq_scalar(n_rq_f32, n_rq_f32, -127.0f, my_elems);
+          __bang_float2int8_rn(n_rq_q, n_rq_f32, my_elems, 0);
+          __sync_compute();
+
+          __memcpy_async(sram_act_q + c_beg * I, n_rq_q, my_elems, NRAM2SRAM);
+          if ((m_per & 15) == 0 && (c_beg & 15) == 0 && (my_m & 15) == 0) {
+            __memcpy_async(w4a8_sram_act_scale + c_beg, n_my_sc,
+                           static_cast<uint32_t>(my_m * sizeof(float)), NRAM2SRAM);
+          } else {
+            for (int32_t r = 0; r < my_m; ++r) {
+              w4a8_sram_act_scale[c_beg + r] = n_my_sc[r];
+            }
+          }
+          __sync_move();
+        }
+      }
+      if (w2_tile0_io0_launched && !w2_tile0_in_wram) {
+        const int32_t lt_g0 = static_cast<uint32_t>(w2_nt0) >> 6;
+        const int32_t f_str0 = (static_cast<uint32_t>(w2_nt0) >> 4) * row_bytes;
+        sync_io0_to_mv();
+        repack_nram_to_wram_3d(wram_w2_0, n_w2_preload_stg, lt_g0, row_bytes, I_half, f_str0, G_I);
+        w2_tile0_in_wram = true;
+      }
+    }
+    __sync_cluster();
+
+    // Phase C (IPUs): W2 (EXACTLY 2 FULL-WIDTH TILES ON ALL 3 MODELS!)
+    if (__is_ipu() && w2_nlen > 0) {
+      const int32_t w2_tile_bytes = align_up(w2_nt0 * I_half, 128);
+      const int32_t w13_chunk_need = enable_cross_unit_prefetch ? (D_half << 6) : 0;
+      const int32_t stg_min_need = (w2_tile_bytes > w13_chunk_need) ? w2_tile_bytes : w13_chunk_need;
+      const int32_t act_s_bytes = align_up(m_unit * static_cast<int32_t>(sizeof(float)), 128);
+      const int32_t w2_sc_work_bytes = preload_w2_sc ? 0
+          : align_up(G_I * w2_nlen * static_cast<int32_t>(sizeof(float)), 128);
+      const int32_t act_q_tot_bytes = align_up(m_unit * I, 128) + 512;
+      const int32_t avail_c = kNramWorkBytes - act_q_tot_bytes - act_s_bytes - w2_sc_work_bytes - stg_min_need - 512;
+      int32_t w2_sub_cap = (avail_c > 0)
+          ? static_cast<int32_t>(static_cast<uint32_t>(avail_c) / static_cast<uint32_t>(w2_max_nt * 12))
+          : 16;
+      if (w2_sub_cap < 16) w2_sub_cap = 16;
+
+      const int32_t w2_n_subs = (m_unit <= w2_sub_cap)
+          ? 1
+          : static_cast<int32_t>((static_cast<uint32_t>(m_unit + w2_sub_cap - 1)) /
+                                 static_cast<uint32_t>(w2_sub_cap));
+      const int32_t w2_sub_base = (w2_n_subs == 1)
+          ? m_unit
+          : static_cast<int32_t>(static_cast<uint32_t>(m_unit) / static_cast<uint32_t>(w2_n_subs));
+      const int32_t w2_sub_rem = m_unit - w2_sub_base * w2_n_subs;
+      const int32_t w2_max_ms = w2_sub_base + (w2_sub_rem > 0 ? 1 : 0);
+      const int32_t sub_act_stride = align_up(w2_max_ms * I, 128);
+
+      int32_t off = 0;
+      int8_t* const n_act_base = w4a8_nram + off;
+      off += w2_n_subs * sub_act_stride;
+
+      float* const n_act_s = reinterpret_cast<float*>(w4a8_nram + off);
+      off += act_s_bytes;
+
+      float* w2_sc_ptr = n_w2_sc_persist;
+      if (!preload_w2_sc) {
+        w2_sc_ptr = reinterpret_cast<float*>(w4a8_nram + off);
+        off += w2_sc_work_bytes;
+      }
+
+      const int32_t y_f32_bytes = align_up(w2_max_ms * w2_max_nt * static_cast<int32_t>(sizeof(float)), 128);
+      const int32_t y_bf_bytes  = align_up(w2_max_ms * w2_max_nt * static_cast<int32_t>(sizeof(bfloat16_t)), 128);
+      float* const n_y_acc = reinterpret_cast<float*>(w4a8_nram + off); off += y_f32_bytes;
+      float* const n_c0    = reinterpret_cast<float*>(w4a8_nram + off); off += y_f32_bytes;
+      bfloat16_t* const n_y_bf0 = reinterpret_cast<bfloat16_t*>(w4a8_nram + off); off += y_bf_bytes;
+      bfloat16_t* const n_y_bf1 = reinterpret_cast<bfloat16_t*>(w4a8_nram + off); off += y_bf_bytes;
+
+      const int32_t stg_off = off;
+      int8_t* const n_w_stg0 = w4a8_nram + stg_off;
+      const int32_t stg_bytes = kNramWorkBytes - stg_off;
+      const bool w2_dbl_stg = (stg_bytes >= (w2_tile_bytes << 1));
+      int8_t* const n_w_stg1 = w2_dbl_stg ? (w4a8_nram + w2_preload_off) : n_w_stg0;
+      const int32_t w2_stg_cap = w2_dbl_stg ? w2_tile_bytes : stg_bytes;
+
+      const int32_t n_tiles = (w2_nlen + w2_max_nt - 1) / w2_max_nt;
+
+      __memcpy_async(n_act_s, w4a8_sram_act_scale,
+                     static_cast<uint32_t>(m_unit * sizeof(float)), SRAM2NRAM);
+      for (int32_t s = 0; s < w2_n_subs; ++s) {
+        const int32_t m_off = s * w2_sub_base + (s < w2_sub_rem ? s : w2_sub_rem);
+        const int32_t ms = w2_sub_base + (s < w2_sub_rem ? 1 : 0);
+        load_x_grouped_sram2nram(n_act_base + s * sub_act_stride,
+                                 sram_act_q + m_off * I, ms, I, g, G_I);
+      }
+      if (!preload_w2_sc) {
+        __memcpy_async(w2_sc_ptr, w2_s_e + w2_n0,
+                       static_cast<uint32_t>(w2_nlen * sizeof(float)), GDRAM2NRAM,
+                       static_cast<uint32_t>(w2_nlen * sizeof(float)),
+                       static_cast<uint32_t>(w2_sc_g_bytes),
+                       static_cast<uint32_t>(G_I - 1));
+      }
+      if (!w2_tile0_in_wram) {
+        if (w2_tile0_io0_launched) {
+          const int32_t lt_g0 = static_cast<uint32_t>(w2_nt0) >> 6;
+          const int32_t f_str0 = (static_cast<uint32_t>(w2_nt0) >> 4) * row_bytes;
+          sync_io0_to_mv();
+          repack_nram_to_wram_3d(wram_w2_0, n_w2_preload_stg, lt_g0, row_bytes, I_half, f_str0, G_I);
+        } else {
+          load_wram_w4_async(wram_w2_0, w2_e + static_cast<int64_t>(w2_n0) * I_half,
+                             n_w_stg0, w2_stg_cap, w2_nt0, row_bytes, I_half, G_I);
+        }
+      }
+
+      int32_t step = 0;
+      for (int32_t ti = 0; ti < n_tiles; ++ti) {
+        const bool is_odd = (ti & 1) != 0;
+        const int32_t d_rel = ti * w2_max_nt;
+        const int32_t d_off = w2_n0 + d_rel;
+        const int32_t nt = (w2_nlen - d_rel < w2_max_nt) ? (w2_nlen - d_rel) : w2_max_nt;
+        const int32_t f_stride = (static_cast<uint32_t>(nt) >> 4) * row_bytes;
+        int8_t* const w_cur = is_odd ? wram_w2_1 : wram_w2_0;
+        int8_t* const w_nxt = is_odd ? wram_w2_0 : wram_w2_1;
+
+        if (ti == 0 && !w2_tile1_io0_launched) sync_io0_mv_to_simd();
+        else if (ti == 0 && !preload_w2_sc)    sync_io0_mv_to_simd();
+        else                                   sync_mv_to_simd();
+
+        if (ti + 1 < n_tiles) {
+          const int32_t d_nxt_rel = (ti + 1) * w2_max_nt;
+          const int32_t nt_nxt = (w2_nlen - d_nxt_rel < w2_max_nt)
+                                     ? (w2_nlen - d_nxt_rel) : w2_max_nt;
+          if (ti == 0 && w2_tile1_io0_launched) {
+            // W2[1] was pre-issued into n_w2_preload_stg during Phase B -> repack directly!
+            const int32_t lt_g1 = static_cast<uint32_t>(nt_nxt) >> 6;
+            const int32_t f_str1 = (static_cast<uint32_t>(nt_nxt) >> 4) * row_bytes;
+            sync_io0_to_mv();
+            repack_nram_to_wram_3d(w_nxt, n_w2_preload_stg, lt_g1, row_bytes, I_half, f_str1, G_I);
+          } else {
+            int8_t* const stg_nxt = ((ti + 1) & 1) ? n_w_stg0 : n_w_stg1;
+            if (ti >= 1) sync_simd_to_mv();
+            if ((!w2_dbl_stg && !(ti == 0 && w2_tile0_in_wram)) || ti >= 2) sync_mv_to_io0();
+            load_wram_w4_async(w_nxt, w2_e + static_cast<int64_t>(w2_n0 + d_nxt_rel) * I_half,
+                               stg_nxt, w2_stg_cap, nt_nxt, row_bytes, I_half, G_I);
+          }
+        } else if (enable_cross_unit_prefetch && (u + 1 < n_units) && (stg_bytes >= (D_half << 6))) {
+          const int32_t nxt_le = w4a8_sram_u_le[u + 1];
+          const int8_t* const nxt_w13_e = w13 + static_cast<int64_t>(nxt_le) * w13_exp_bytes;
+          const float*  const nxt_w13_s = w13_scale + static_cast<int64_t>(nxt_le) * two_I;
+          const float*  const nxt_sm_e  = (act_smooth != nullptr) ? (act_smooth + static_cast<int64_t>(nxt_le) * I) : nullptr;
+          const W13Tile t0 = w13_tiles[0];
+          sync_mv_to_io0();
+          // Direct WRAM repack during W2[last] (MV is 100% idle & t0.wram_off [0..12KB) is disjoint from W2 [16..31KB)!)
+          load_wram_w4_async(w4a8_wram + t0.wram_off,
+                             nxt_w13_e + static_cast<int64_t>(t0.col_off) * D_half,
+                             n_w_stg0, stg_bytes, t0.nt, row_bytes, D_half, G_D);
+          preloaded_w13_t0_stg_off = -2;
+          int32_t sm_pos = 0;
+          for (int32_t pt = 0; pt < n_w13_tiles; ++pt) {
+            const W13Tile tc = w13_tiles[pt];
+            __memcpy_async(n_w13_sc_hdr + tc.sc_hdr_off, nxt_w13_s + tc.col_off,
+                           static_cast<uint32_t>(tc.nt * sizeof(float)), GDRAM2NRAM,
+                           static_cast<uint32_t>(tc.nt * sizeof(float)),
+                           static_cast<uint32_t>(w13_sc_g_bytes),
+                           static_cast<uint32_t>(G_D - 1));
+            if (nxt_sm_e != nullptr && (tc.kind == 1 || tc.kind == 3)) {
+              __memcpy_async(n_w13_sm_hdr + sm_pos, nxt_sm_e + tc.sc_off,
+                             static_cast<uint32_t>(tc.nt * sizeof(float)), GDRAM2NRAM);
+              sm_pos += tc.nt;
+            }
+          }
+        }
+
+        for (int32_t s = 0; s < w2_n_subs; ++s) {
+          const int32_t m_off = s * w2_sub_base + (s < w2_sub_rem ? s : w2_sub_rem);
+          const int32_t ms = w2_sub_base + (s < w2_sub_rem ? 1 : 0);
+          bfloat16_t* const bf_cur = (step & 1) ? n_y_bf1 : n_y_bf0;
+
+          run_gqm_fast(n_y_acc, n_c0, n_act_base + s * sub_act_stride,
+                       w_cur, w2_sc_ptr + d_rel,
+                       ms, g, nt, f_stride, w2_nlen, G_I);
+          row_scale_mul_f32(n_y_acc, n_act_s + m_off, ms, nt);
+
+          if (step >= 2) sync_io1_to_simd();
+          __bang_float2bfloat16_rn(bf_cur, n_y_acc, static_cast<uint32_t>(ms * nt));
+          sync_simd_to_io1();
+          store_2d_io1(y_loc + static_cast<int64_t>(r0 + m_off) * D + d_off,
+                       bf_cur,
+                       static_cast<uint32_t>(nt * sizeof(bfloat16_t)),
+                       static_cast<uint32_t>(D * sizeof(bfloat16_t)),
+                       static_cast<uint32_t>(nt * sizeof(bfloat16_t)),
+                       ms);
+          ++step;
+        }
+      }
+
+      if (u + 1 < n_units) {
+        sync_io1_to_simd();
+        sync_io1_to_mv();
+        sync_io1_to_io0();
+        sync_simd_to_mv();
+        sync_simd_to_io0();
+      } else {
+        __sync();
+      }
+    }
+  }
+  if (!has_more_waves) break;
+  __sync_cluster();
+  wave_skip += kMaxClusterUnits;
+  }
+}
+
+// ============================================================================
+// KERNEL 1: Dedicated Prefill / Medium-Batch Kernel (T_global > 128) — ZERO Decode Bloat!
+// ============================================================================
+__mlu_global__ void mega_moe_w4a8_prefill_kernel(
+    const int8_t* __restrict__ w13,
+    const float* __restrict__ w13_scale,
+    const float* __restrict__ act_smooth,
+    const int8_t* __restrict__ w2,
+    const float* __restrict__ w2_scale,
+    const int32_t* __restrict__ e_off,
+    const int32_t* __restrict__ tok_id_all,
+    const int8_t* __restrict__ compact_x,
+    const float* __restrict__ compact_scale,
+    const int8_t* __restrict__ wire_bg,
+    const int8_t* __restrict__ wire_loc,
+    int32_t wire_stride_bytes,
+    bfloat16_t* __restrict__ y_loc,
+    int32_t E_loc,
+    int32_t D,
+    int32_t I,
+    int32_t g,
+    int32_t G_D,
+    int32_t G_I,
+    int32_t T_global) {
+  __nram__ int8_t w4a8_nram[kPreNramBytes];
+  if (__is_mpu()) {
+    __memcpy(w4a8_sram_e_off, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+  }
+  __sync_cluster();
+
+  int32_t total_hits = 0;
+  int32_t active_e = 0;
+  int32_t max_me = 0;
+  for (int32_t le = 0; le < E_loc; ++le) {
+    const int32_t c = w4a8_sram_e_off[le + 1] - w4a8_sram_e_off[le];
+    if (c > 0) {
+      total_hits += c;
+      ++active_e;
+      if (c > max_me) max_me = c;
+    }
+  }
+  if (total_hits <= 0) return;
+
+  run_cluster_coop_engine<kPreNramWorkBytes>(
+      w4a8_nram,
+      w13, w13_scale, act_smooth, w2, w2_scale,
+      tok_id_all, compact_x, compact_scale,
+      wire_bg, wire_loc, wire_stride_bytes, y_loc,
+      E_loc, D, I, g, G_D, G_I,
+      total_hits, active_e, max_me);
+}
+
+
+// ============================================================================
+// Dedicated 32-IPU Independent Decode Fast Path (Round 3 v4):
+// - Pure single-pass (n_subs == 1 guaranteed by host dec_1w_cap / dec_max_m)
+// - ZERO n_subs>1 dead branches, ZERO NRAM tile lookup tables, ZERO runtime div!
+// - Continuous ping-pong IO0->MV WRAM staging + cross-expert W13 prefetch!
+// - Zero 4-byte compact_scale HBM reads via w4a8_sram_all_xs!
+#define XLLM66_W4A8_MACRO_MODE 0
+#include "mega_moe_w4a8_dec_impl.mluh"
+#undef XLLM66_W4A8_MACRO_MODE
+
+}  // namespace w4a8_detail
+
+void launch_mega_moe_w4a8_routed(
+    const int8_t* w13,
+    const float* w13_scale,
+    const float* act_smooth,
+    const int8_t* w2,
+    const float* w2_scale,
+    int32_t E_loc, int32_t D, int32_t I, int32_t group_size, int32_t T_global,
+    MoeWsPtrs ws,
+    cnrtQueue_t stream) {
+  if (T_global <= 0 || E_loc <= 0 || D <= 0 || I <= 0 || group_size <= 0) {
+    return;
+  }
+  const int32_t G_D = D / group_size;
+  const int32_t G_I = I / group_size;
+  const int32_t D_half = D >> 1;
+  const int32_t I_half = I >> 1;
+
+  cnrtDim3_t dim = {32, 1, 1};
+  const int32_t dec_max_t = (E_loc * 2 > 384)
+      ? ((E_loc * 2 < w4a8_detail::kMaxAllXsTokens) ? (E_loc * 2) : w4a8_detail::kMaxAllXsTokens)
+      : 384;
+  if (T_global <= dec_max_t && ws.wire_stride_bytes == 0) {
+    // Match Queue-2 dyn_m_cap of run_cluster_coop_engine so SRAM pool NEVER overflows!
+    const bool use_joyai_192 = (D <= 2048 && I == 768);
+    const int32_t base_I = use_joyai_192 ? 768 : ((I >= 512) ? 512 : 0);
+    const int32_t rem_I  = I - base_I;
+    const uint32_t bytes_per_row =
+        static_cast<uint32_t>(2 * D + base_I * 4 + 2 * rem_I * 4 + I);
+    int32_t m_unit_cap_dec = static_cast<int32_t>(
+        static_cast<uint32_t>(w4a8_detail::kSramPoolBytes) / bytes_per_row);
+    m_unit_cap_dec &= ~3;
+    if (m_unit_cap_dec > w4a8_detail::kMaxSramM) m_unit_cap_dec = w4a8_detail::kMaxSramM;
+    if (m_unit_cap_dec < 32) m_unit_cap_dec = 32;
+
+    // Compute exact single-pass Decode NRAM m_cap (leaves >= max(64*D_half, m_cap*D) staging)
+    int32_t dec_w13_nt = 128;
+    if (256 * D_half <= 16 * w4a8_detail::kWramSlotBytes && (I & 255) == 0) dec_w13_nt = 256;
+    else if (192 * D_half <= 16 * w4a8_detail::kWramSlotBytes && I >= 192 &&
+             ((I % 192) == 0 || ((I % 192) & 63) == 0)) dec_w13_nt = 192;
+    int32_t dec_w2_nt = 256;
+    if ((D % 320) == 0 && 320 * I_half <= 122880 && 320 * I_half <= 16 * w4a8_detail::kWramSlotBytes) dec_w2_nt = 320;
+    else if (256 * I_half > 122880) dec_w2_nt = 128;
+    int32_t dec_nt_buf = dec_w13_nt > dec_w2_nt ? dec_w13_nt : dec_w2_nt;
+    if (dec_nt_buf < 256) dec_nt_buf = 256;
+    const int32_t dec_sc_slot = (G_D * dec_w13_nt > G_I * dec_w2_nt ? G_D * dec_w13_nt : G_I * dec_w2_nt) * 4 + 64;
+    const int32_t dec_fixed = (dec_sc_slot << 1) + I * 4 + 2048;
+    const int32_t dec_row_b = 2 * D + (I <= D ? 4 : 5) * I + dec_nt_buf * 12 + 128;
+    const int32_t dec_avail = w4a8_detail::kDecNramBytes - dec_fixed - (D_half << 6);
+    int32_t dec_sp_cap = dec_avail > 0 ? (dec_avail / dec_row_b) : 4;
+    if (dec_sp_cap < 4) dec_sp_cap = 4;
+    const int32_t dec_max_m = dec_sp_cap < 16 ? dec_sp_cap : 16;
+    const int32_t dec_1w_cap = dec_sp_cap < 24 ? dec_sp_cap : 24;
+
+    w4a8_detail::mega_moe_w4a8_decode_kernel<<<dim, cnrtFuncTypeUnion8, stream>>>(
+        w13, w13_scale, act_smooth, w2, w2_scale,
+        ws.e_off, ws.tok_id,
+        static_cast<const int8_t*>(ws.compact_x), ws.compact_scale,
+        ws.y_loc,
+        E_loc, D, I, group_size, G_D, G_I, T_global,
+        m_unit_cap_dec, dec_max_m, dec_1w_cap, /*even_2i_split=*/0);
+  } else {
+    w4a8_detail::mega_moe_w4a8_prefill_kernel<<<dim, cnrtFuncTypeUnion8, stream>>>(
+        w13, w13_scale, act_smooth, w2, w2_scale,
+        ws.e_off, ws.tok_id,
+        static_cast<const int8_t*>(ws.compact_x), ws.compact_scale,
+        static_cast<const int8_t*>(ws.wire_bg),
+        static_cast<const int8_t*>(ws.wire_loc),
+        ws.wire_stride_bytes,
+        ws.y_loc,
+        E_loc, D, I, group_size, G_D, G_I, T_global);
+  }
+}
+
+}  // namespace xllm66

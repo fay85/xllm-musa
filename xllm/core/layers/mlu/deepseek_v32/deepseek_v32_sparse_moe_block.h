@@ -122,6 +122,8 @@ class DeepseekV32SparseMoEBlockImpl : public torch::nn::Module {
   torch::Tensor slice_tp_tokens(torch::Tensor x) const;
 
  protected:
+  DeepseekV32SparseMoEBlockImpl(const ParallelArgs& parallel_args,
+                                FusedMoE moe);
   ProcessGroup* routed_pg() const;
 
   ParallelArgs parallel_args_;
