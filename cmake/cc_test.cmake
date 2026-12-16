@@ -13,6 +13,9 @@ include(CMakeParseArguments)
 # ARGS: Command line arguments to test case
 # ENVIRONMENT: Environment entries applied to each registered case
 # RUN_SERIAL: Prevent each case from overlapping other CTest cases
+# NPU_EXCLUSIVE: Prevent NPU cases from overlapping other NPU tests via CTest
+#                RESOURCE_GROUPS while allowing CPU_ONLY tests to run in parallel
+# COST: Optional CTest LPT scheduling weight (higher values start earlier)
 # GTEST_SUITE: Register a whole suite as one CTest entry, retaining GTest XML
 # GROUPED: Register non-death cases as one CTest entry via grouped_gtest.py,
 #          automatically isolating *DeathTest and EXPECT/ASSERT_{DEATH,DEBUG_DEATH,EXIT} cases
@@ -46,12 +49,24 @@ function(cc_test)
 
   cmake_parse_arguments(
     CC_TEST # prefix
-    "CPU_ONLY;RUN_SERIAL;GROUPED" # options
-    "NAME;GTEST_SUITE;TIMEOUT;SHARDS" # one value args
+    "CPU_ONLY;RUN_SERIAL;NPU_EXCLUSIVE;GROUPED" # options
+    "NAME;GTEST_SUITE;TIMEOUT;SHARDS;COST" # one value args
     "SRCS;COPTS;LINKOPTS;DEPS;INCLUDES;ARGS;DATA;ENVIRONMENT;ISOLATE_CASES" # multi value args
     ${ARGN}
   )
 
+  if(CC_TEST_RUN_SERIAL AND CC_TEST_NPU_EXCLUSIVE)
+    message(FATAL_ERROR
+      "cc_test(${CC_TEST_NAME}) cannot combine RUN_SERIAL and NPU_EXCLUSIVE")
+  endif()
+  if(CC_TEST_CPU_ONLY AND CC_TEST_NPU_EXCLUSIVE)
+    message(FATAL_ERROR
+      "cc_test(${CC_TEST_NAME}) cannot combine CPU_ONLY and NPU_EXCLUSIVE")
+  endif()
+  if(DEFINED CC_TEST_COST AND NOT "${CC_TEST_COST}" MATCHES "^-?[0-9]+(\\.[0-9]+)?$")
+    message(FATAL_ERROR
+      "cc_test(${CC_TEST_NAME}) COST must be a number, got '${CC_TEST_COST}'")
+  endif()
   if(CC_TEST_GROUPED AND CC_TEST_GTEST_SUITE)
     message(FATAL_ERROR
       "cc_test(${CC_TEST_NAME}) cannot combine GROUPED and GTEST_SUITE")
@@ -313,9 +328,47 @@ function(cc_test)
   set_property(TEST ${_cc_test_${CC_TEST_NAME}_tests}
     APPEND PROPERTY LABELS "target:${CC_TEST_NAME}")
 
-  if(CC_TEST_RUN_SERIAL)
+  if(_cc_test_${CC_TEST_NAME}_tests)
+    if(CC_TEST_RUN_SERIAL)
+      set_tests_properties(${_cc_test_${CC_TEST_NAME}_tests}
+        PROPERTIES RUN_SERIAL TRUE)
+    elseif(CC_TEST_NPU_EXCLUSIVE)
+      if(USE_NPU AND XLLM_ENABLE_NPU_RESOURCE_GROUPS)
+        if(DEFINED XLLM_NPU_CTEST_SLOTS AND NOT "${XLLM_NPU_CTEST_SLOTS}" STREQUAL "")
+          if(NOT "${XLLM_NPU_CTEST_SLOTS}" MATCHES "^[1-9][0-9]*$")
+            message(FATAL_ERROR
+              "XLLM_NPU_CTEST_SLOTS must be a positive integer, got '${XLLM_NPU_CTEST_SLOTS}'")
+          endif()
+          set(_cc_test_npu_slots "${XLLM_NPU_CTEST_SLOTS}")
+        else()
+          set(_cc_test_npu_slots 48)
+        endif()
+        set_tests_properties(${_cc_test_${CC_TEST_NAME}_tests}
+          PROPERTIES RESOURCE_GROUPS "npu_slot:${_cc_test_npu_slots}")
+      else()
+        set_tests_properties(${_cc_test_${CC_TEST_NAME}_tests}
+          PROPERTIES RUN_SERIAL TRUE)
+      endif()
+    elseif(USE_NPU AND XLLM_ENABLE_NPU_RESOURCE_GROUPS AND NOT CC_TEST_CPU_ONLY)
+      set_tests_properties(${_cc_test_${CC_TEST_NAME}_tests}
+        PROPERTIES RESOURCE_GROUPS "npu_slot:1")
+    endif()
+  endif()
+
+  if(NOT DEFINED CC_TEST_COST AND _cc_test_${CC_TEST_NAME}_tests)
+    if(CC_TEST_NPU_EXCLUSIVE)
+      set(CC_TEST_COST 300)
+    elseif(NOT CC_TEST_CPU_ONLY AND CC_TEST_GROUPED)
+      set(CC_TEST_COST 30)
+    elseif(NOT CC_TEST_CPU_ONLY)
+      set(CC_TEST_COST 15)
+    elseif(CC_TEST_GROUPED)
+      set(CC_TEST_COST 5)
+    endif()
+  endif()
+  if(DEFINED CC_TEST_COST AND _cc_test_${CC_TEST_NAME}_tests)
     set_tests_properties(${_cc_test_${CC_TEST_NAME}_tests}
-      PROPERTIES RUN_SERIAL TRUE)
+      PROPERTIES COST ${CC_TEST_COST})
   endif()
 
   # A hung case otherwise stalls the whole parallel batch until CTest's 1500s

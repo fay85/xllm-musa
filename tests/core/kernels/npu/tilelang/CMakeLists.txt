@@ -3,6 +3,7 @@ include(cc_test)
 cc_test(
   NAME
     apply_token_bitmask_wrapper_test
+  GROUPED
   SRCS
     apply_token_bitmask_wrapper_test.cpp
   DEPS
@@ -17,6 +18,7 @@ cc_test(
 cc_test(
   NAME
     rope_wrapper_test
+  GROUPED
   SRCS
     rope_wrapper_test.cpp
   DEPS
@@ -30,6 +32,7 @@ cc_test(
 cc_test(
   NAME
     spec_verify_token_update_wrapper_test
+  GROUPED
   SRCS
     spec_verify_token_update_wrapper_test.cpp
   DEPS

@@ -28,6 +28,7 @@ cc_test(
   NAME
     mm_input_metrics_test
   CPU_ONLY
+  GROUPED
   SRCS
     mm_input_metrics_test.cpp
   DEPS

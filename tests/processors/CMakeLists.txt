@@ -54,6 +54,7 @@ cc_test(
   NAME
     deepseek_v41_prompt_processor_test
   CPU_ONLY
+  GROUPED
   SRCS
     deepseek_v41_prompt_processor_test.cpp
   DEPS

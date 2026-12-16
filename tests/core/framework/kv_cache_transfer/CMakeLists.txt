@@ -116,7 +116,7 @@ set_tests_properties(
   mooncake_transfer_engine_test
   MooncakeKVCacheTransferDefaultTest.PushStopsAfterLayerFailure
   MooncakeKVCacheTransferDefaultTest.NpuLinearIndexerScalePushAndPullRoundTrip
-  PROPERTIES RESOURCE_LOCK mooncake_transfer_engine)
+  PROPERTIES RESOURCE_LOCK mooncake_transfer_engine COST 200)
 endif()
 
 # Host-only width admission, transfer filtering, and byte-region binding.
@@ -126,6 +126,7 @@ cc_test(
   NAME
     kv_split_width_mismatch_test
   CPU_ONLY
+  GROUPED
   SRCS
     kv_split_width_mismatch_test.cpp
   DEPS
@@ -241,6 +242,7 @@ cc_test(
   NAME
     kv_split_host_transfer_test
   GROUPED
+  COST 80
   SRCS
     kv_split_host_transfer_test.cpp
   DEPS

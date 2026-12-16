@@ -7,6 +7,7 @@ cc_test(
   NAME
     request_phase_output_test
   CPU_ONLY
+  GROUPED
   SRCS
     request_phase_output_test.cpp
     ${PROJECT_SOURCE_DIR}/xllm/core/scheduler/async_response_processor.cpp

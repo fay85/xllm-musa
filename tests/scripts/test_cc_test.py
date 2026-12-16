@@ -691,6 +691,97 @@ cc_test(NAME bad_test SRCS grouped_test.cpp ISOLATE_CASES "Alpha.Normal")
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("ISOLATE_CASES requires GROUPED", bad.stderr)
 
+    def test_npu_exclusive_resource_groups_and_cost(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            (source / "tests").mkdir()
+            (source / "tests/npu_test_environment.cpp").touch()
+            (source / "excl_test.cpp").write_text("TEST(ExclSuite, Basic) {}\n")
+            (source / "par_test.cpp").write_text("TEST(ParSuite, Basic) {}\n")
+            (source / "cpu_test.cpp").write_text("TEST(CpuSuite, Basic) {}\n")
+            cmake_body = f"""cmake_minimum_required(VERSION 3.18)
+project(resource_groups_test LANGUAGES CXX)
+enable_testing()
+include(GoogleTest)
+list(APPEND CMAKE_MODULE_PATH "{repo_root / "cmake"}")
+include(cc_test)
+set(BUILD_TESTING ON)
+set(USE_NPU ON)
+set(XLLM_TESTS_DIR "{source / "tests"}")
+add_custom_target(all_tests)
+foreach(dependency GTest::gtest_main glog::glog Python::Python)
+  add_library(${{dependency}} INTERFACE IMPORTED)
+endforeach()
+cc_test(NAME excl_test NPU_EXCLUSIVE SRCS excl_test.cpp DEPS GTest::gtest_main)
+cc_test(NAME par_test SRCS par_test.cpp COST 120 DEPS GTest::gtest_main)
+cc_test(NAME cpu_test CPU_ONLY SRCS cpu_test.cpp DEPS GTest::gtest_main)
+"""
+            (source / "CMakeLists.txt").write_text(cmake_body)
+
+            def _props_by_target(build_dir: Path, *extra_args: str) -> dict[str, dict[str, object]]:
+                subprocess.run(
+                    ["cmake", "-S", str(source), "-B", str(build_dir), *extra_args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                res = subprocess.run(
+                    ["ctest", "--test-dir", str(build_dir), "--show-only=json-v1"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                by_tgt: dict[str, dict[str, object]] = {}
+                for test in json.loads(res.stdout)["tests"]:
+                    props = {item["name"]: item["value"] for item in test["properties"]}
+                    by_tgt[next(lbl.split(":", 1)[1] for lbl in props["LABELS"] if lbl.startswith("target:"))] = props
+                return by_tgt
+
+            by_tgt_on = _props_by_target(
+                source / "build_on", "-DXLLM_ENABLE_NPU_RESOURCE_GROUPS=ON", "-DXLLM_NPU_CTEST_SLOTS=16"
+            )
+            self.assertFalse(by_tgt_on["excl_test"].get("RUN_SERIAL", False))
+            self.assertEqual(
+                by_tgt_on["excl_test"]["RESOURCE_GROUPS"], [{"requirements": [{"slots": 16, ".type": "npu_slot"}]}]
+            )
+            self.assertEqual(by_tgt_on["excl_test"]["COST"], 300)
+            self.assertEqual(
+                by_tgt_on["par_test"]["RESOURCE_GROUPS"], [{"requirements": [{"slots": 1, ".type": "npu_slot"}]}]
+            )
+            self.assertEqual(by_tgt_on["par_test"]["COST"], 120)
+            self.assertNotIn("RESOURCE_GROUPS", by_tgt_on["cpu_test"])
+
+            by_tgt_off = _props_by_target(source / "build_off", "-DXLLM_ENABLE_NPU_RESOURCE_GROUPS=OFF")
+            self.assertTrue(by_tgt_off["excl_test"].get("RUN_SERIAL"))
+            self.assertNotIn("RESOURCE_GROUPS", by_tgt_off["par_test"])
+
+            bad_cases = [
+                ("serial_excl", "RUN_SERIAL NPU_EXCLUSIVE", [], "cannot combine RUN_SERIAL and NPU_EXCLUSIVE"),
+                ("cpu_excl", "CPU_ONLY NPU_EXCLUSIVE", [], "cannot combine CPU_ONLY and NPU_EXCLUSIVE"),
+                ("bad_cost", "COST nope", [], "COST must be a number"),
+                (
+                    "zero_slots",
+                    "NPU_EXCLUSIVE",
+                    ["-DXLLM_ENABLE_NPU_RESOURCE_GROUPS=ON", "-DXLLM_NPU_CTEST_SLOTS=0"],
+                    "XLLM_NPU_CTEST_SLOTS must be a positive integer",
+                ),
+            ]
+            base_cmake = cmake_body.rsplit("cc_test(NAME excl_test", 1)[0]
+            for label, flags, extra_args, expected_err in bad_cases:
+                with self.subTest(bad_case=label):
+                    bad_src = source / f"bad_{label}"
+                    bad_src.mkdir()
+                    (bad_src / "excl_test.cpp").write_text("TEST(BadSuite, Basic) {}\n")
+                    (bad_src / "CMakeLists.txt").write_text(f"{base_cmake}cc_test(NAME b {flags} SRCS excl_test.cpp)\n")
+                    bad_res = subprocess.run(
+                        ["cmake", "-S", str(bad_src), "-B", str(bad_src / "b"), *extra_args],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(bad_res.returncode, 0)
+                    self.assertIn(expected_err, bad_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ cc_test(
   NAME
     state_machine_test
   CPU_ONLY
+  GROUPED
   SRCS
     state_machine_test.cpp
   DEPS
@@ -16,6 +17,7 @@ if(USE_XGRAMMAR)
     NAME
       xgrammar_machine_test
     CPU_ONLY
+    GROUPED
     SRCS
       xgrammar_machine_test.cpp
     DEPS
@@ -29,6 +31,7 @@ cc_test(
   NAME
     xgrammar_support_test
   CPU_ONLY
+  GROUPED
   SRCS
     xgrammar_support_test.cpp
   DEPS

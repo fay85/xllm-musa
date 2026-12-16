@@ -128,6 +128,42 @@ class TestRunnerIntegrationTest(unittest.TestCase):
                 command.build_cmake_targets(None, [], [], {"PATH": "/bin"}, build_dir, "unused")
             self.assertEqual(raised.exception.returncode, 8)
 
+    def test_run_ctest_passes_resource_spec_file_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmake_dir = Path(tmp)
+            spec_path = cmake_dir / "ctest_resource_spec.json"
+
+            def _capture_cmds() -> tuple[list[str], list[str], list[str]]:
+                process = mock.Mock()
+                process.stdout.readline.return_value = ""
+                process.wait.return_value = 0
+                cmd_obj = self.setup_module.TestUT(Distribution())
+                with (
+                    mock.patch.object(self.setup_module.TestUT, "SEQUENTIAL_TESTS", ["SeqSuite"]),
+                    mock.patch.object(self.setup_module.subprocess, "Popen", return_value=process) as popen,
+                ):
+                    cmd_obj.run_ctest(str(cmake_dir))
+                single = self.setup_module.ExtBuildSingleTest(Distribution())
+                single.test_name = "example_test"
+                with (
+                    mock.patch.object(self.setup_module, "get_cmake_dir", return_value=str(cmake_dir)),
+                    mock.patch.object(self.setup_module.subprocess, "check_call") as check_call,
+                ):
+                    single.build_cmake_targets(None, [], [], {"PATH": "/bin"}, str(cmake_dir), "unused")
+                return (
+                    list(popen.call_args_list[0].args[0]),
+                    list(popen.call_args_list[1].args[0]),
+                    list(check_call.call_args.args[0]),
+                )
+
+            for cmd in _capture_cmds():
+                self.assertNotIn("--resource-spec-file", cmd)
+
+            spec_path.write_text('{"version":{"major":1,"minor":0},"local":[]}\n', encoding="utf-8")
+            for cmd in _capture_cmds():
+                idx = cmd.index("--resource-spec-file")
+                self.assertEqual(cmd[idx + 1], str(spec_path))
+
 
 class RunPythonExecutorTestsTest(unittest.TestCase):
     def test_classification_sharding_and_die_resolution(self) -> None:

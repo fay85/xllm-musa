@@ -18,6 +18,7 @@ cc_test(
   NAME embedding_receive_pool_test
   TIMEOUT 60
   CPU_ONLY
+  GROUPED
   SRCS embedding_receive_pool_test.cpp
   DEPS :embedding_receive_pool :platform :util torch GTest::gtest_main
 )

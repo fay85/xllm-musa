@@ -15,6 +15,7 @@ cc_test(
   NAME
     config_json_test
   CPU_ONLY
+  GROUPED
   SRCS
     config_json_test.cpp
   DATA

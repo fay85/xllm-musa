@@ -68,6 +68,7 @@ cc_test(
   NAME
     draft_validation_test
   CPU_ONLY
+  GROUPED
   SRCS
     draft_validation_test.cpp
   DEPS

@@ -39,6 +39,7 @@ cc_test(
   NAME
     request_timing_test
   CPU_ONLY
+  GROUPED
   SRCS
     request_timing_test.cpp
   DEPS
@@ -74,6 +75,7 @@ cc_test(
   NAME
     reasoning_splitter_test
   CPU_ONLY
+  GROUPED
   SRCS
     reasoning_splitter_test.cpp
   DEPS
@@ -97,6 +99,7 @@ cc_test(
   NAME
     vlm_request_factory_test
   CPU_ONLY
+  GROUPED
   SRCS
     vlm_request_factory_test.cpp
   DEPS
@@ -301,6 +304,7 @@ cc_test(
   NAME
     sequence_generated_tokens_test
   CPU_ONLY
+  GROUPED
   SRCS
     sequence_generated_tokens_test.cpp
   DEPS
@@ -379,25 +383,6 @@ target_link_libraries(sequence_mrope_positions_test
 target_link_options(sequence_mrope_positions_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
-
-# Register extracted multiline cases even with source-scanning GTest discovery.
-if(TARGET vlm_request_factory_test)
-  foreach(case_filter IN ITEMS
-    TypedImageRequestTest.FactoryConsumesAuthoritativeTokensWithoutRendering
-    TypedImageRequestTest.RoutesTypedImageStreamingBatchAfterFactoryDestruction
-    TypedImageRequestTest.RoutesTypedImageCompletedBatchAfterFactoryDestruction
-    TypedImageRequestTest.FactoryRechecksCancellationAfterProcessing
-  )
-    if(NOT TEST "${case_filter}")
-      add_test(NAME "${case_filter}"
-        COMMAND "$<TARGET_FILE:vlm_request_factory_test>" "--gtest_filter=${case_filter}")
-      set_tests_properties("${case_filter}" PROPERTIES
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-        LABELS "cpu;target:vlm_request_factory_test"
-        SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
-    endif()
-  endforeach()
-endif()
 
 cc_test(
   NAME

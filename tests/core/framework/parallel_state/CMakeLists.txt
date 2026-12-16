@@ -15,6 +15,7 @@ cc_test(
   NAME
     context_parallel_topology_test
   CPU_ONLY
+  GROUPED
   SRCS
     context_parallel_topology_test.cpp
   DEPS
@@ -40,6 +41,7 @@ if(USE_NPU)
     NAME
       mapping_npu_test
     CPU_ONLY
+    GROUPED
     SRCS
       mapping_npu_test.cpp
     DEPS
@@ -79,6 +81,7 @@ if(USE_NPU)
     NAME
       npu_cp_capability_test
     CPU_ONLY
+    GROUPED
     SRCS
       npu_cp_capability_test.cpp
     DEPS

@@ -13,7 +13,7 @@ cc_test(
 cc_test(
   NAME
     paged_attention_graph_operation_test
-  RUN_SERIAL
+  COST 80
   SRCS
     paged_attention_graph_operation_test.cpp
   DEPS
@@ -32,6 +32,8 @@ cc_test(
   NAME
     npu_xllm_ops_test
   GROUPED
+  SHARDS 2
+  COST 150
   SRCS
     npu_xllm_ops_test.cpp
   DEPS
@@ -69,6 +71,7 @@ cc_test(
 cc_test(
   NAME
     qwen3_5_target_graph_test
+  COST 80
   SRCS
     qwen3_5_target_graph_test.cpp
   DEPS
@@ -108,6 +111,7 @@ endif()
 cc_test(
   NAME
     atb_sparse_flash_attention_test
+  GROUPED
   SRCS
     atb_sparse_flash_attention_test.cpp
   DEPS
@@ -135,6 +139,7 @@ endif()
 cc_test(
   NAME
     mtp_prepare_next_draft_test
+  GROUPED
   SRCS
     mtp_prepare_next_draft_test.cpp
   DEPS

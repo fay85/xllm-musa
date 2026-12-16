@@ -21,10 +21,15 @@ gtest_add_tests(TARGET npu_profiler_lifecycle_test
 # would otherwise wait out CTest's 1500s default.
 set_tests_properties(${_npu_profiler_lifecycle_tests}
   PROPERTIES TIMEOUT 300)
+if(USE_NPU AND XLLM_ENABLE_NPU_RESOURCE_GROUPS AND _npu_profiler_lifecycle_tests)
+  set_tests_properties(${_npu_profiler_lifecycle_tests}
+    PROPERTIES RESOURCE_GROUPS "npu_slot:1")
+endif()
 
 cc_test(
   NAME
     npu_profiler_test
+  COST 80
   SRCS
     profiler_test.cpp
   DEPS

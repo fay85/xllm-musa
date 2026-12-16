@@ -22,6 +22,7 @@ cc_test(
   NAME
     linear_state_prefix_cache_test
   CPU_ONLY
+  GROUPED
   SRCS
     linear_state_prefix_cache_test.cpp
   DEPS

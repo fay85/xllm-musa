@@ -132,6 +132,7 @@ if(USE_NPU)
   cc_test(
     NAME
       attention_mask_test
+    GROUPED
     SRCS
       attention_mask_test.cpp
       ${PROJECT_SOURCE_DIR}/xllm/core/layers/common/attention_mask.cpp

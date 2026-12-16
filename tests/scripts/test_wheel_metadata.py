@@ -197,6 +197,64 @@ class WheelMetadataTest(unittest.TestCase):
                 )
             save_on_fail.assert_called_once_with(str(cmake_dir), "k2", {"K": "V"})
 
+    def test_fast_egg_info_skips_manifest_template_for_wheel_only(self) -> None:
+        setup_module = _load_setup_module()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "setup.py").write_text("", encoding="utf-8")
+            (root / "MANIFEST.in").write_text(
+                "recursive-include scripts *.*\nrecursive-include third_party *\nglobal-exclude *.pyc\n",
+                encoding="utf-8",
+            )
+            (root / "scripts" / "kvcache_store").mkdir(parents=True)
+            (root / "scripts" / "logger.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "scripts" / "kvcache_store" / "start.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "scripts" / "ignored.pyc").write_bytes(b"pyc")
+            (root / "third_party" / "dep").mkdir(parents=True)
+            (root / "third_party" / "dep" / "huge.txt").write_text("huge\n", encoding="utf-8")
+
+            def _run_sources(commands: list[str], egg_dir: Path, stale_manifest: bool = False) -> set[str]:
+                egg_info_dir = egg_dir / "xllm.egg-info"
+                egg_info_dir.mkdir(parents=True, exist_ok=True)
+                if stale_manifest:
+                    (egg_info_dir / "SOURCES.txt").write_text("third_party/dep/huge.txt\n", encoding="utf-8")
+                dist = Distribution(
+                    {
+                        "name": "xllm",
+                        "version": "0.1.0",
+                        "packages": ["scripts", "scripts.kvcache_store"],
+                    }
+                )
+                dist.script_name = "setup.py"
+                dist.commands = list(commands)
+                cmd = setup_module.FastEggInfo(dist)
+                cmd.egg_base = str(egg_dir)
+                cmd.ensure_finalized()
+                old_cwd = os.getcwd()
+                os.chdir(root)
+                try:
+                    cmd.find_sources()
+                finally:
+                    os.chdir(old_cwd)
+                return set(cmd.filelist.files)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("XLLM_FAST_EGG_INFO", None)
+                wheel_files = _run_sources(["bdist_wheel"], root / "out_wheel", stale_manifest=True)
+                sdist_files = _run_sources(["sdist"], root / "out_sdist")
+                both_files = _run_sources(["sdist", "bdist_wheel"], root / "out_both")
+            with mock.patch.dict(os.environ, {"XLLM_FAST_EGG_INFO": "0"}):
+                optout_files = _run_sources(["bdist_wheel"], root / "out_optout")
+
+            self.assertIn("scripts/logger.py", wheel_files)
+            self.assertIn("scripts/kvcache_store/start.sh", wheel_files)
+            self.assertNotIn("scripts/ignored.pyc", wheel_files)
+            self.assertNotIn("third_party/dep/huge.txt", wheel_files)
+            for full_files in (sdist_files, both_files, optout_files):
+                self.assertIn("scripts/kvcache_store/start.sh", full_files)
+                self.assertIn("third_party/dep/huge.txt", full_files)
+
 
 if __name__ == "__main__":
     unittest.main()

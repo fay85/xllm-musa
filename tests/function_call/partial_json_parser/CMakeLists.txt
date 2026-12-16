@@ -4,6 +4,7 @@ cc_test(
   CPU_ONLY
   NAME
     partial_json_parser_test
+  GROUPED
   SRCS
     test_examples.cpp
   DEPS

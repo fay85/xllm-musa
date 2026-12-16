@@ -42,6 +42,7 @@ cc_test(
   NAME
     completion_json_parser_test
   CPU_ONLY
+  GROUPED
   SRCS
     completion_json_parser_test.cpp
   DEPS
@@ -79,6 +80,7 @@ cc_test(
   NAME
     mm_service_utils_test
   CPU_ONLY
+  GROUPED
   SRCS
     mm_service_utils_test.cpp
   DEPS
@@ -119,6 +121,7 @@ cc_test(
   NAME
     anthropic_stream_utils_test
   CPU_ONLY
+  GROUPED
   SRCS
     anthropic_stream_utils_test.cpp
     ../../xllm/api_service/anthropic_stream_utils.cpp
@@ -131,6 +134,7 @@ cc_test(
   NAME
     usage_json_test
   CPU_ONLY
+  GROUPED
   SRCS
     usage_json_test.cpp
   DEPS
@@ -191,6 +195,7 @@ cc_test(
 cc_test(
   NAME pending_text_flush_test
   CPU_ONLY
+  GROUPED
   SRCS pending_text_flush_test.cpp
   DEPS api_service GTest::gtest_main nlohmann_json::nlohmann_json
   ENVIRONMENT

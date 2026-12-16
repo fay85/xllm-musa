@@ -31,6 +31,7 @@ cc_test(
   NAME
     json_object_grammar_test
   CPU_ONLY
+  GROUPED
   SRCS
     json_object_grammar_test.cpp
   DEPS

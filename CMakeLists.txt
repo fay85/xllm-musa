@@ -875,6 +875,24 @@ include(CTest)
 include(GoogleTest)
 option(BUILD_TESTING "Build the testing tree." ON)
 set(XLLM_TESTS_DIR "${PROJECT_SOURCE_DIR}/tests")
+if(BUILD_TESTING AND USE_NPU)
+  option(XLLM_ENABLE_NPU_RESOURCE_GROUPS
+    "Use CTest RESOURCE_GROUPS to isolate exclusive NPU tests from other NPU tests while keeping CPU tests parallel."
+    ON)
+  set(XLLM_NPU_CTEST_SLOTS 48 CACHE STRING
+    "Maximum concurrent NPU CTest entries sharing the NPU resource group.")
+  set(_xllm_ctest_resource_spec_file "${CMAKE_BINARY_DIR}/ctest_resource_spec.json")
+  if(XLLM_ENABLE_NPU_RESOURCE_GROUPS)
+    if(NOT "${XLLM_NPU_CTEST_SLOTS}" MATCHES "^[1-9][0-9]*$")
+      message(FATAL_ERROR
+        "XLLM_NPU_CTEST_SLOTS must be a positive integer, got '${XLLM_NPU_CTEST_SLOTS}'")
+    endif()
+    file(WRITE "${_xllm_ctest_resource_spec_file}"
+      "{\"version\":{\"major\":1,\"minor\":0},\"local\":[{\"npu_slot\":[{\"id\":\"0\",\"slots\":${XLLM_NPU_CTEST_SLOTS}}]}]}\n")
+  else()
+    file(REMOVE "${_xllm_ctest_resource_spec_file}")
+  endif()
+endif()
 
 # include current path
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})

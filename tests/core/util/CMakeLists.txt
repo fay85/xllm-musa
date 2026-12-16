@@ -19,6 +19,9 @@ cc_test(
   NAME
     util_test
   CPU_ONLY
+  GROUPED
+  ISOLATE_CASES
+    "SharedMemoryManagerTest.ReclaimsStaleSegmentWithoutActiveOwner"
   SRCS
     binary_payload_test.cpp
     blocking_counter_test.cpp

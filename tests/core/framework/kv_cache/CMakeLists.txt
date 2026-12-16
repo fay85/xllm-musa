@@ -84,7 +84,7 @@ target_link_libraries(host_cache_shared_arena_test
 set_tests_properties(
   HostCacheSharedArenaTest.CanonicalRanksShareSlotContents
   HostCacheSharedArenaTest.LastProcessReleasesNameAfterCreatorExits
-  PROPERTIES RUN_SERIAL TRUE)
+  PROPERTIES RESOURCE_LOCK host_cache_shared_arena)
 
 cc_test(
   NAME

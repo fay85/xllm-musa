@@ -83,6 +83,7 @@ target_link_libraries(eplb_manager_test PRIVATE $<$<BOOL:${USE_NPU}>:c_sec>)
 cc_test(
   NAME
     eplb_executor_test
+  GROUPED
   SRCS
     eplb_executor_test.cpp
   DEPS

@@ -4,6 +4,7 @@ cc_test(
   NAME
     worker_prefetch_session_test
   CPU_ONLY
+  GROUPED
   SRCS
     worker_prefetch_session_test.cpp
   DEPS
@@ -64,6 +65,7 @@ target_link_libraries(llm_engine_host_transfer_test PRIVATE
 cc_test(
   NAME disagg_pd_service_impl_test
   CPU_ONLY
+  GROUPED
   SRCS disagg_pd_service_impl_test.cpp
   DEPS :distributed_runtime :scheduler :xllm_server :block :config
        etcd_registry_fixture GTest::gtest_main

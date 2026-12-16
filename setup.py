@@ -15,6 +15,7 @@ from typing import Any
 
 from setuptools import Command, Extension, find_namespace_packages, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.egg_info import egg_info, manifest_maker
 from setuptools.command.install import install
 
 try:
@@ -854,9 +855,17 @@ class ExtBuildSingleTest(ExtBuild):
         env = prepare_test_environment(env, cmake_dir)
         logger.info(f"Test Torch extensions cache: {env['TORCH_EXTENSIONS_DIR']}")
         logger.info(f"Running CTest cases for target: {self.test_name}")
+        resource_spec_args = _ctest_resource_spec_args(cmake_dir)
         try:
             subprocess.check_call(
-                ["ctest", "-L", f"^target:{re.escape(self.test_name)}$", "--no-tests=error", "--verbose"],
+                [
+                    "ctest",
+                    "-L",
+                    f"^target:{re.escape(self.test_name)}$",
+                    "--no-tests=error",
+                    "--verbose",
+                    *resource_spec_args,
+                ],
                 cwd=cmake_dir,
                 env=env,
             )
@@ -925,6 +934,91 @@ def _wheel_zip_compresslevel(level: int) -> Iterator[None]:
         yield
     finally:
         bdist_mod.WheelFile = orig_wheel_file
+
+
+def _ctest_resource_spec_args(cmake_dir: str) -> list[str]:
+    """Return CTest --resource-spec-file args when the generated NPU spec exists."""
+    resource_spec_path = os.path.join(cmake_dir, "ctest_resource_spec.json")
+    return ["--resource-spec-file", resource_spec_path] if os.path.isfile(resource_spec_path) else []
+
+
+class _WheelManifestMaker(manifest_maker):
+    """Manifest maker for wheel builds that preserves package data without full-tree scans."""
+
+    def read_manifest(self) -> None:
+        # Ignore any stale SOURCES.txt (e.g. left by an earlier sdist) so wheel
+        # builds do not re-stat non-package trees such as third_party/.
+        return
+
+    def _package_roots(self) -> tuple[str, ...]:
+        build_py = self.get_finalized_command("build_py")
+        roots: set[str] = set()
+        for pkg in self.distribution.packages or ():
+            pkg_dir = os.path.normpath(build_py.get_package_dir(pkg))
+            if pkg_dir and pkg_dir not in {".", os.curdir} and not pkg_dir.startswith(".."):
+                roots.add(pkg_dir.replace("\\", "/").rstrip("/"))
+        return tuple(sorted(roots))
+
+    @staticmethod
+    def _targets_package_root(target: str, roots: tuple[str, ...]) -> bool:
+        norm = os.path.normpath(target).replace("\\", "/").rstrip("/")
+        return any(norm == root or norm.startswith(f"{root}/") for root in roots)
+
+    def _filter_template_line(self, line: str, roots: tuple[str, ...]) -> str | None:
+        parts = line.split()
+        if not parts:
+            return None
+        action = parts[0]
+        if action in {"exclude", "recursive-exclude", "global-exclude", "prune"}:
+            return line
+        if not roots:
+            return None
+        if action in {"recursive-include", "graft"} and len(parts) >= 2:
+            return line if self._targets_package_root(parts[1], roots) else None
+        if action == "include" and len(parts) >= 2:
+            kept = [pat for pat in parts[1:] if self._targets_package_root(pat, roots)]
+            return f"include {' '.join(kept)}" if kept else None
+        return None
+
+    def read_template(self) -> None:
+        roots = self._package_roots()
+        orig_process = self.filelist.process_template_line
+
+        def _filtered_process(line: str) -> None:
+            filtered = self._filter_template_line(line, roots)
+            if filtered is not None:
+                orig_process(filtered)
+
+        self.filelist.process_template_line = _filtered_process
+        try:
+            super().read_template()
+        finally:
+            self.filelist.process_template_line = orig_process
+
+
+class FastEggInfo(egg_info):
+    """Skip non-package MANIFEST.in full-tree scans (e.g. third_party/) during wheel builds."""
+
+    def _should_use_fast_manifest(self) -> bool:
+        raw = os.environ.get("XLLM_FAST_EGG_INFO", "1").strip().lower()
+        if raw in {"0", "false", "no", "off"}:
+            return False
+        commands = getattr(self.distribution, "commands", None) or []
+        if "sdist" in commands:
+            return False
+        return bool(InstallWheel._building_wheel or "bdist_wheel" in commands)
+
+    def find_sources(self) -> None:
+        if not self._should_use_fast_manifest():
+            super().find_sources()
+            return
+        manifest_filename = os.path.join(self.egg_info, "SOURCES.txt")
+        mm = _WheelManifestMaker(self.distribution)
+        if hasattr(self, "ignore_egg_info_in_manifest"):
+            mm.ignore_egg_info_dir = self.ignore_egg_info_in_manifest
+        mm.manifest = manifest_filename
+        mm.run()
+        self.filelist = mm.filelist
 
 
 class BuildDistWheel(bdist_wheel):
@@ -1217,6 +1311,7 @@ class TestUT(Command):
 
         try:
             # Step 1: Run all tests EXCEPT sequential ones in parallel
+            resource_spec_args = _ctest_resource_spec_args(cmake_dir)
             if self.SEQUENTIAL_TESTS:
                 exclude_pattern = "|".join(self.SEQUENTIAL_TESTS)
                 logger.info("=" * 80)
@@ -1230,6 +1325,7 @@ class TestUT(Command):
                         test_parallel,
                         "--repeat",
                         "until-pass:5",
+                        *resource_spec_args,
                         "-E",
                         exclude_pattern,
                     ],
@@ -1240,7 +1336,15 @@ class TestUT(Command):
                 logger.info("Running all tests in parallel...")
                 logger.info("=" * 80)
                 run_subprocess_with_streaming(
-                    ["ctest", "--output-on-failure", "--parallel", test_parallel, "--repeat", "until-pass:5"],
+                    [
+                        "ctest",
+                        "--output-on-failure",
+                        "--parallel",
+                        test_parallel,
+                        "--repeat",
+                        "until-pass:5",
+                        *resource_spec_args,
+                    ],
                     "Parallel tests failed.",
                 )
 
@@ -1259,6 +1363,7 @@ class TestUT(Command):
                     "1",
                     "--repeat",
                     "until-pass:5",
+                    *resource_spec_args,
                     "-R",
                     test_name,
                 ]
@@ -1460,7 +1565,13 @@ if __name__ == "__main__":
             "Topic :: Scientific/Engineering :: Artificial Intelligence",
         ],
         ext_modules=[CMakeExtension("xllm", "xllm/")],
-        cmdclass={"build_ext": ExtBuild, "test": test_cmd, "install": InstallWheel, "bdist_wheel": BuildDistWheel},
+        cmdclass={
+            "build_ext": ExtBuild,
+            "egg_info": FastEggInfo,
+            "test": test_cmd,
+            "install": InstallWheel,
+            "bdist_wheel": BuildDistWheel,
+        },
         options=options,
         packages=find_namespace_packages(include=["scripts", "scripts.*"]),
         zip_safe=False,

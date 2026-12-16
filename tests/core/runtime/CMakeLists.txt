@@ -45,6 +45,7 @@ target_link_libraries(xservice_client_test PRIVATE
 cc_test(
   NAME prefill_layerwise_eligibility_test
   CPU_ONLY
+  GROUPED
   SRCS prefill_layerwise_eligibility_test.cpp
   DEPS :runtime GTest::gtest_main
 )
@@ -118,6 +119,7 @@ cc_test(
   NAME
     draft_model_config_test
   CPU_ONLY
+  GROUPED
   SRCS
     draft_model_config_test.cpp
     ${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/draft_config.cpp
@@ -158,6 +160,7 @@ cc_test(
   NAME
     acl_graph_bucket_policy_test
   CPU_ONLY
+  GROUPED
   SRCS
     acl_graph_bucket_policy_test.cpp
     ${PROJECT_SOURCE_DIR}/xllm/core/runtime/decode_graph_bucket.cpp
@@ -206,7 +209,7 @@ if(USE_NPU)
   cc_test(
     NAME dflash2_prelaunch_lifecycle_test
     GROUPED
-    RUN_SERIAL
+    COST 120
     SRCS dflash2_prelaunch_lifecycle_test.cpp
     DEPS :runtime :models :batch :block :platform GTest::gtest_main
   )
@@ -290,12 +293,12 @@ if(USE_NPU)
     "-Wl,--no-whole-archive")
 
   # Every case in this target initializes logical NPU 0 in global SetUp.
-  # Run each case alone so unrelated NPU tests do not compete for its context.
+  # Run exclusively against other NPU tests so they do not compete for its context.
   cc_test(
     NAME
       acl_graph_task_update_test
     GROUPED
-    RUN_SERIAL
+    NPU_EXCLUSIVE
     SRCS
       acl_graph_task_update_test.cpp
     DEPS
@@ -329,6 +332,7 @@ cc_test(
   NAME
     worker_json_object_overlap_test
   CPU_ONLY
+  GROUPED
   SRCS
     worker_json_object_overlap_test.cpp
   DEPS
@@ -341,6 +345,7 @@ if(USE_NPU OR USE_MLU)
     NAME
       worker_hierarchy_kv_cache_transfer_test
     GROUPED
+    COST 80
     SRCS
       worker_hierarchy_kv_cache_transfer_test.cpp
     DEPS

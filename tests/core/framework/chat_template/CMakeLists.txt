@@ -4,6 +4,7 @@ cc_test (
   CPU_ONLY
   NAME
     kimi_k3_cpp_template_test
+  GROUPED
   SRCS
     kimi_k3_cpp_template_test.cpp
   DEPS
@@ -30,6 +31,7 @@ cc_test(
   CPU_ONLY
   NAME
     jinja_chat_template_test
+  GROUPED
   SRCS
     jinja_chat_template_test.cpp
   DEPS
@@ -52,6 +54,7 @@ cc_test (
   CPU_ONLY
   NAME
     deepseek_v4_cpp_template_test
+  GROUPED
   SRCS
     deepseek_v4_cpp_template_test.cpp
   DEPS
