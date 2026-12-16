@@ -1,4 +1,4 @@
-"""SP stages gather once and preserve full packed model semantics."""
+"""SP stage boundaries and output heads preserve packed model semantics."""
 
 from __future__ import annotations
 
@@ -220,6 +220,22 @@ def test_full_modalities_preserve_sample_order(
     expected = torch.tensor(expected_ids).float().unsqueeze(1).expand(-1, 3)
     torch.testing.assert_close(packed, expected, rtol=0, atol=0)
 
+    from xllm.python.models.dit.transformers.joyo_sp_output_layout import JoyoSPOutputLayout
+
+    # Compare output ownership with independently labelled packed tokens,
+    # including empty modalities, multiple samples and padding-only spans.
+    for rank in range(4):
+        layout = JoyoSPOutputLayout.from_lengths(lengths, 4, rank)
+        actual_kinds = torch.full((layout.shard_rows,), -1, dtype=torch.int64)
+        for modality, start, rows in layout.projection_segments:
+            actual_kinds[start:start + rows] = modality
+        expected_kinds = torch.full_like(actual_kinds, -1)
+        start = rank * layout.shard_rows
+        valid = max(0, min(layout.shard_rows, packed.size(0) - start))
+        expected_kinds[:valid] = packed[start:start + valid, 0].to(torch.int64) // 100
+        expected_kinds[expected_kinds == 0] = -1
+        torch.testing.assert_close(actual_kinds, expected_kinds, rtol=0, atol=0)
+
 
 def _check_sp_wrapper(rank: int, world: int, rendezvous: str) -> None:
     from xllm.python.parallel import SequenceParallelMixin, sequence_parallel
@@ -299,3 +315,135 @@ def test_rolling_refiner_cache_and_audio_residency(joyov2_module: ModuleType, ha
 
     model(pixels, text.clone(), timestep, meta, audio)
     loader.begin_step.assert_called_with(initial, next_blocks=())
+
+
+def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: str) -> None:
+    from xllm.python.models.dit.transformers import joyo_v2
+    from xllm.python.parallel import sequence_parallel
+
+    torch.set_num_threads(1)
+    torch.manual_seed(31)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world,
+                            timeout=timedelta(seconds=120))
+    group = dist.group.WORLD
+    cfg_group = None
+    tp_group = None
+    if mode == "packed_cfg":
+        # Exercise local output heads with TP as well as duplicated refiners.
+        sp_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+        tp_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+        group = sp_groups[rank % 2]
+        tp_group = tp_groups[rank // 2]
+    if mode == "cfg_parallel":
+        sp_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+        cfg_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+        group = sp_groups[rank // 2]
+        cfg_group = cfg_groups[rank % 2]
+    for module in {joyo_v2.collectives, sequence_parallel.collectives}:
+        module._groups[("dit_sp", "cpu")] = group
+        if cfg_group is not None:
+            module._groups[("dit_cfg", "cpu")] = cfg_group
+        if tp_group is not None:
+            module._groups[("dit_ep", "cpu")] = group
+            module._groups[("dit_tp", "cpu")] = tp_group
+            module._groups[("dit_moe_tp", "cpu")] = tp_group
+            module._group_members[("dit_sp", "cpu")] = [rank % 2, rank % 2 + 2]
+            module._group_members[("dit_ep", "cpu")] = [rank % 2, rank % 2 + 2]
+            module._group_members[("dit_tp", "cpu")] = [rank // 2 * 2, rank // 2 * 2 + 1]
+            module._group_members[("dit_moe_tp", "cpu")] = [rank // 2 * 2, rank // 2 * 2 + 1]
+    config = {
+        "hidden_size": 32, "text_dim": 16, "latent_channels": 4,
+        "num_attention_heads": 8, "num_kv_heads": 4, "head_dim": 4,
+        "num_encoder_layers": 1, "num_layers": 1, "ffn_hidden_size": 64,
+        "moe_hidden_size": 16, "share_expert_dim": 16, "num_experts": 4,
+    }
+    class GatherBeforeProjection(joyo_v2.JoyOV2Transformer3DModel):
+        """Reference the original output head without a production toggle."""
+
+        def _project_sp_output(
+            self,
+            hidden: torch.Tensor,
+            layout: joyo_v2.JoyoSPOutputLayout,
+            lengths: list[tuple[int, ...]],
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            full = joyo_v2.collectives.gather(
+                hidden.contiguous(), 1, layout.world_size, self.sp_group,
+            )[:, :layout.total]
+            pixel, audio = self._unpack_modalities(full, lengths)
+            pixel = self.proj_out_linear(self.proj_out_norm(pixel))
+            if audio is not None:
+                audio = self.audio_proj_out_linear(self.audio_proj_out_norm(audio))
+            return pixel, audio
+
+    reference = GatherBeforeProjection(config, sp_group="dit_sp", device=torch.device("cpu"),
+                                       dtype=torch.float32)
+    optimized = joyo_v2.JoyOV2Transformer3DModel(config, sp_group="dit_sp", device=torch.device("cpu"),
+                                               dtype=torch.float32)
+    with torch.no_grad():
+        for parameter in reference.parameters():
+            parameter.uniform_(-0.2, 0.2)
+        optimized.load_state_dict(reference.state_dict())
+    text_lens = (5, 3) if mode == "packed_cfg" else ((5,) if rank < 2 or mode != "cfg_parallel" else (3,))
+    pixel_lens = (13,) * len(text_lens)
+    audio_lens = (3,) * len(text_lens)
+    text = torch.randn(sum(text_lens), 16)
+    # Packed CFG mirrors the latent, while both branches keep separate text.
+    pixel = torch.randn(13, 4).repeat(len(text_lens), 1)
+    audio = torch.randn(3, 4).repeat(len(text_lens), 1)
+
+    def meta(lengths: tuple[int, ...]) -> joyo_v2.RopeMeta:
+        return joyo_v2.RopeMeta(torch.tensor(lengths, dtype=torch.int32),
+                                torch.zeros(3, sum(lengths), dtype=torch.int32), lens=lengths)
+
+    mix_lens = tuple(t + p + a for t, p, a in zip(text_lens, pixel_lens, audio_lens))
+    rope_meta = joyo_v2.PackedRopeMeta(meta(text_lens), meta(pixel_lens), meta(audio_lens), meta(mix_lens))
+    attention = joyo_v2.build_packed_attention_meta(rope_meta, group.size(), optimized.compute_freqs_cis)
+    try:
+        with torch.inference_mode():
+            # The second step reuses request-local text/layout metadata and
+            # exercises independent DMD audio timesteps after a shared-timestep step.
+            for step in range(2):
+                timestep = torch.full((len(text_lens),), 0.2 + step * 0.1)
+                audio_timestep = timestep + 0.15 if step else None
+                expected = reference(
+                    pixel + step * 0.01, text, timestep, attention,
+                    audio + step * 0.02, audio_timestep=audio_timestep,
+                )
+                actual = optimized(
+                    pixel + step * 0.01, text, timestep, attention,
+                    audio + step * 0.02, audio_timestep=audio_timestep,
+                )
+                for result, wanted in zip(actual, expected, strict=True):
+                    assert result.shape == wanted.shape
+                    torch.testing.assert_close(result, wanted, rtol=2e-4, atol=1e-5)
+                if cfg_group is not None:
+                    expected_cfg = joyo_v2.collectives.all_gather(expected[0], 0, 2, "dit_cfg")
+                    actual_cfg = joyo_v2.collectives.all_gather(actual[0], 0, 2, "dit_cfg")
+                    torch.testing.assert_close(actual_cfg, expected_cfg, rtol=2e-4, atol=1e-5)
+            if mode == "no_cfg":
+                # A new video-only request invalidates the previous AV plan.
+                video_rope = joyo_v2.PackedRopeMeta(
+                    meta(text_lens), meta(pixel_lens), None,
+                    meta(tuple(t + p for t, p in zip(text_lens, pixel_lens))),
+                )
+                video_attention = joyo_v2.build_packed_attention_meta(
+                    video_rope, group.size(), optimized.compute_freqs_cis,
+                )
+                timestep = torch.full((1,), 0.4)
+                expected = reference(pixel, text, timestep, video_attention)
+                actual = optimized(pixel, text, timestep, video_attention)
+                assert actual[1] is None and expected[1] is None
+                torch.testing.assert_close(actual[0], expected[0], rtol=2e-4, atol=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["no_cfg", "packed_cfg", "cfg_parallel"])
+def test_local_sp_projection_matches_reference_model(
+    tmp_path: Path, joyov2_module: ModuleType, mode: str
+) -> None:
+    mp.start_processes(
+        _check_local_model_projection,
+        args=(4, (tmp_path / "local_layout_rendezvous").as_uri(), mode),
+        nprocs=4, join=True, start_method="fork",
+    )

@@ -17,8 +17,9 @@
 Port of ``xllm/models/dit/transformers/transformer_joyo_v2.h``. The 200B
 checkpoint cannot fit on a single device. Embeddings and dense FFNs retain
 the C++ ``dit_tp`` shards. Attention uses ``dit_sp`` for Ulysses or KV
-AllGather, and every refiner or mix stack scatters its input once and gathers
-its final output once. Routed experts use ``dit_ep``; expert matrices and
+AllGather. Refiners retain their full-output gathers. The final mix output
+stays SP-sharded through the token-wise output heads; only projected
+velocities are gathered. Routed experts use ``dit_ep``; expert matrices and
 shared experts use ``dit_moe_tp`` within each CFG cohort. SP and EP must have
 identical ordered members for EP ReduceScatter to return SP shards. With
 rolling load, Audio Refiner stays on device while Text, Noise and Mix blocks
@@ -46,6 +47,7 @@ from xllm.python.distributed import collectives
 from xllm.python.models.dit.dit_component_base import DiTComponentBase, prefixed, require_loaded
 from xllm.python.models.dit.transformers.common import RMSNorm
 from xllm.python.models.dit.transformers.joyo_rolling_weights import JoyORollingWeights
+from xllm.python.models.dit.transformers.joyo_sp_output_layout import JoyoSPOutputLayout
 from xllm.python.npu_streams import gate_stream
 from xllm.python.parallel import SequenceParallelMixin
 
@@ -1959,6 +1961,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self._request_attn_meta: PackedAttentionMeta | None = None
         self._cached_text_input: torch.Tensor | None = None
         self._cached_text_emb: torch.Tensor | None = None
+        self._sp_output_layout: JoyoSPOutputLayout | None = None
         self._cfg_pixel_meta: AttentionMeta | None = None
         self._cfg_audio_meta: AttentionMeta | None = None
         use_npu_ops = device is not None and device.type == "npu"
@@ -2287,6 +2290,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             self._request_attn_meta = attn_meta
             self._cached_text_input = text_embeddings
             self._cached_text_emb = None
+            self._sp_output_layout = None
             self._cfg_pixel_meta = _first_cfg_refiner_meta(attn_meta.pixel)
             self._cfg_audio_meta = _first_cfg_refiner_meta(attn_meta.audio) if attn_meta.audio is not None else None
 
@@ -2333,6 +2337,25 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             streams.append(audio_emb.squeeze(0))
         x = self._pack_modalities(streams, lengths)
         del streams, text_emb, pixel_emb, audio_emb
+        if attn_meta.mix.sp_size > 1:
+            # Refiners keep their original full-output gathers. Only the final
+            # mix output stays local until the token-wise prediction heads.
+            if self._sp_output_layout is None:
+                self._sp_output_layout = JoyoSPOutputLayout.from_lengths(
+                    lengths, attn_meta.mix.sp_size,
+                    collectives.named_group_rank(self.sp_group, hidden_states.device),
+                )
+            layout = self._sp_output_layout
+            if layout.total != attn_meta.mix.valid_length:
+                raise ValueError(
+                    f"stream length {layout.total} != real length "
+                    f"{attn_meta.mix.valid_length}"
+                )
+            x = self._run_sp_stage(
+                self.transformer_blocks, x, timestep_emb, attn_meta.mix,
+                gather_output=False,
+            )
+            return self._project_sp_output(x, layout, lengths)
         x = self._run_sp_stage(self.transformer_blocks, x, timestep_emb, attn_meta.mix)
         pixel_hidden, audio_hidden = self._unpack_modalities(x, lengths)
         pixel_vel = self.proj_out_linear(self.proj_out_norm(pixel_hidden))
@@ -2340,6 +2363,28 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         if audio_hidden is not None:
             audio_vel = self.audio_proj_out_linear(self.audio_proj_out_norm(audio_hidden))
         return pixel_vel, audio_vel
+
+    def _project_sp_output(
+        self,
+        hidden: torch.Tensor,
+        layout: JoyoSPOutputLayout,
+        lengths: list[tuple[int, ...]],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Project local video/audio rows before gathering latent-width velocities.
+
+        Token-wise heads are algebraically independent of SP ownership, but
+        BF16 GEMM tiling can differ from the gather-first output head.
+        """
+        velocity = hidden.new_zeros((layout.shard_rows, self.latent_channels))
+        for modality, start, rows in layout.projection_segments:
+            value = hidden[0, start:start + rows]
+            if modality == 1:
+                projected = self.proj_out_linear(self.proj_out_norm(value))
+            else:
+                projected = self.audio_proj_out_linear(self.audio_proj_out_norm(value))
+            velocity[start:start + rows].copy_(projected)
+        full = collectives.all_gather(velocity, 0, layout.world_size, self.sp_group)[:layout.total]
+        return self._unpack_modalities(full.unsqueeze(0), lengths)
 
     @staticmethod
     def _unpack_modalities(
@@ -2420,8 +2465,9 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         *,
         embedder: Callable[[torch.Tensor], torch.Tensor] | None = None,
         needs_sample_ids: bool = True,
+        gather_output: bool = True,
     ) -> torch.Tensor:
-        """Scatter once, run embedding and blocks locally, then gather once."""
+        """Scatter once and run locally, optionally retaining the SP output shard."""
         sequence_dim = x.dim() - 2
         if x.size(sequence_dim) != attn_meta.valid_length:
             raise ValueError(f"stream length {x.size(sequence_dim)} != real length {attn_meta.valid_length}")
@@ -2463,6 +2509,10 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             )
             return {"x": (output, 1)}
 
+        if not gather_output:
+            self._padding_lengths.clear()
+            local = {name: self._scatter(value, name, dim) for name, (value, dim) in inputs.items()}
+            return run(local)["x"][0]
         outputs = self.sequence_parallel_forward(inputs, run)
         return outputs["x"][0]
 
