@@ -46,6 +46,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   ~PyExecutorImpl() override;
 
   bool supports_device_only_decode_inputs() const override;
+  bool supports_unscaled_fp8_kv_cache() const override;
   void set_device_only_decode_inputs(bool enabled) override;
 
   ModelOutput run(const torch::Tensor& tokens,
@@ -67,6 +68,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   torch::Device device_;
   runtime::Options options_;
   bool enable_mla_ = false;
+  bool use_v2_ = false;
 
   pybind11::object py_executor_;
   pybind11::object py_model_output_type_;

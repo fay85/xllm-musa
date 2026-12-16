@@ -422,6 +422,8 @@ class WorkerImpl {
   bool allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
                                  bool use_huge_page_allocator = false);
 
+  std::optional<std::string> validate_unscaled_fp8_kv_cache() const;
+
   // Install the PUSH completion fence after the transfer backend is created.
   // Both the dedicated and the shared-transfer allocation paths must call it:
   // composite speculative workers allocate the DFlash2 target cache through

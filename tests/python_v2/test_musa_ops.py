@@ -494,3 +494,203 @@ def test_qwen3_5_sparse_dict_caches_path_a(monkeypatch: pytest.MonkeyPatch) -> N
     assert calls["o_proj_quant"] == 1
     assert k_cache[0, :seq_len].float().abs().sum().item() > 0
     assert v_cache[0, :seq_len].float().abs().sum().item() > 0
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen3_5_fp8_kv_unaligned_rotary_falls_back_to_normal_rope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify head_dim=256, rotary_dim=60 skips fused FP8 RoPE and uses normal RoPE + FP8 KV write/query cast."""
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention, Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    device = torch.device("musa:0")
+    dtype = torch.bfloat16
+    layer_id = 0
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 60 / 256,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["full_attention"],
+        }
+    )
+    rotary = PartialRotaryEmbedding(256, 60, 4096, 10000000.0, dtype, device)
+    attn = Qwen3_5Attention(cfg, layer_id, dtype, device, rotary)
+
+    seq_len = 8
+    qkv_out = torch.randn(seq_len, 2 * attn.q_size + 2 * attn.kv_size, dtype=dtype, device=device) * 0.1
+    monkeypatch.setattr(attn.qkv_proj, "forward", lambda _h: qkv_out)
+
+    calls = {"fused_fp8": 0, "rotary": 0, "reshape_cache": 0, "query_cast": 0, "paged_prefill": 0}
+    orig_fused_fp8 = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8
+    orig_rotary = attn.rotary.forward
+    orig_reshape = fa3_kernels.reshape_paged_cache
+    orig_query_cast = torch.ops.xllm_ops.query_cast_fp8_e4m3
+
+    def spy_fused_fp8(*args, **kwargs):
+        calls["fused_fp8"] += 1
+        return orig_fused_fp8(*args, **kwargs)
+
+    def spy_rotary(*args, **kwargs):
+        calls["rotary"] += 1
+        return orig_rotary(*args, **kwargs)
+
+    def spy_reshape(*args, **kwargs):
+        calls["reshape_cache"] += 1
+        return orig_reshape(*args, **kwargs)
+
+    def spy_query_cast(q):
+        calls["query_cast"] += 1
+        return orig_query_cast(q)
+
+    def spy_paged_prefill(*args, **kwargs):
+        calls["paged_prefill"] += 1
+        q_in = fa3_kernels.prepare_paged_query(args[0], args[1].dtype)
+        assert q_in.dtype == torch.float8_e4m3fn
+        return torch.zeros(q_in.shape, dtype=dtype, device=device)
+
+    monkeypatch.setattr(torch.ops.xllm_ops, "fused_qk_norm_partial_mrope_fp8", spy_fused_fp8)
+    monkeypatch.setattr(attn.rotary, "forward", spy_rotary)
+    monkeypatch.setattr(fa3_kernels, "reshape_paged_cache", spy_reshape)
+    monkeypatch.setattr(torch.ops.xllm_ops, "query_cast_fp8_e4m3", spy_query_cast)
+    monkeypatch.setattr(
+        fa3_kernels,
+        "prepare_paged_prefill_scheduler",
+        lambda *args, **kwargs: torch.empty(1, dtype=torch.int32, device=device),
+    )
+    monkeypatch.setattr(fa3_kernels, "paged_prefill_attention", spy_paged_prefill)
+
+    k_cache = torch.zeros(2, 64, 2, 256, dtype=torch.float8_e4m3fn, device=device)
+    v_cache = torch.zeros(2, 64, 2, 256, dtype=torch.float8_e4m3fn, device=device)
+    metadata = PagedAttentionMetadata(
+        caches={layer_id: (k_cache, v_cache)},
+        slot_mapping=torch.arange(seq_len, dtype=torch.int32, device=device),
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=device),
+        kv_seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=device),
+        cu_seqlens=torch.tensor([0, seq_len], dtype=torch.int32, device=device),
+        query_lengths=(seq_len,),
+        kv_lengths=(seq_len,),
+        max_query_len=seq_len,
+        max_seq_len=seq_len,
+        is_prefill=True,
+        is_graph=False,
+    )
+    hidden = torch.randn(seq_len, cfg.hidden_size, dtype=dtype, device=device)
+    positions = torch.arange(seq_len, dtype=torch.int64, device=device)
+
+    assert not attn._can_use_fp8_kv_path(qkv_out, positions, metadata, k_cache, v_cache, True)
+    with set_forward_context(ForwardContext(execution_contexts={PagedAttentionMetadata: metadata})):
+        out = attn(positions, hidden)
+
+    assert out.shape == (seq_len, cfg.hidden_size)
+    assert calls["fused_fp8"] == 0
+    assert calls["rotary"] == 2
+    assert calls["reshape_cache"] == 1
+    assert calls["paged_prefill"] == 1
+    assert calls["query_cast"] == 1
+    assert k_cache[0, :seq_len].float().abs().sum().item() > 0
+    assert v_cache[0, :seq_len].float().abs().sum().item() > 0
+
+
+def test_musa_executor_supports_unscaled_fp8_kv_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MusaExecutor checks actual loaded model capabilities for FP8 KV cache."""
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa import executor as musa_executor
+    from xllm.python_v2.platforms.musa.models.base import PyModelBase
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+
+    class _UnsupportedModel(PyModelBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Identity()
+            self.lm_head = None
+
+    def _make_executor(models: dict[str, object]) -> musa_executor.MusaExecutor:
+        backend = SimpleNamespace(models=models)
+        monkeypatch.setattr(musa_executor.ModelExecutor, "from_model", lambda *args, **kwargs: backend)
+        return musa_executor.MusaExecutor(
+            next(iter(models.values())),
+            {"device": "cpu", "max_tokens_per_batch": 64, "dp_size": 1},
+            8,
+        )
+
+    base_qwen_cfg = {
+        "device": "cpu",
+        "dtype": "bfloat16",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "layer_types": ["full_attention"],
+    }
+    qwen_model = Qwen3_5ForCausalLM(base_qwen_cfg)
+    assert _make_executor({"main": qwen_model}).supports_unscaled_fp8_kv_cache()
+
+    qwen_linear_only = Qwen3_5ForCausalLM({**base_qwen_cfg, "layer_types": ["linear_attention"]})
+    assert not _make_executor({"main": qwen_linear_only}).supports_unscaled_fp8_kv_cache()
+
+    mtp_model = Qwen3_5MtpForCausalLM(base_qwen_cfg)
+    assert _make_executor({"draft": mtp_model}).supports_unscaled_fp8_kv_cache()
+
+    dflash2_cfg = {
+        "device": "cpu",
+        "dtype": "bfloat16",
+        "model_type": "qwen3_dflash2",
+        "is_draft_engine": True,
+        "num_speculative_tokens": 3,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "use_sliding_window": True,
+        "sliding_window": 4,
+        "dflash2_block_size": 4,
+        "dflash2_conv_group_size": 2,
+        "dflash2_conv_kernel_size": 2,
+        "dflash2_selector_rank": 16,
+        "dflash2_selector_top_k": 4,
+        "dflash_config": {"target_layer_ids": [0], "mask_token_id": 1},
+    }
+    dflash2_model = DFlash2Qwen3ForCausalLM(dflash2_cfg)
+    monkeypatch.setattr(
+        musa_executor.ModelExecutor,
+        "from_model",
+        lambda *args, **kwargs: SimpleNamespace(models={"draft": dflash2_model}),
+    )
+    dflash2_exec = musa_executor.MusaExecutor(
+        dflash2_model,
+        {
+            "device": "cpu",
+            "model_type": "qwen3_dflash2",
+            "is_draft_engine": True,
+            "num_speculative_tokens": 3,
+            "max_tokens_per_batch": 64,
+            "dp_size": 1,
+        },
+        8,
+    )
+    assert dflash2_exec.supports_unscaled_fp8_kv_cache()
+
+    assert not _make_executor({"main": _UnsupportedModel()}).supports_unscaled_fp8_kv_cache()
+    assert not _make_executor({"main": qwen_model, "other": _UnsupportedModel()}).supports_unscaled_fp8_kv_cache()

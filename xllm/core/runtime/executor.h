@@ -42,6 +42,7 @@ class Executor final {
   virtual ~Executor() = default;
 
   bool supports_device_only_decode_inputs() const;
+  bool supports_unscaled_fp8_kv_cache() const;
   void set_device_only_decode_inputs(bool enabled);
 
   void set_dp_process_group(ProcessGroup* group);

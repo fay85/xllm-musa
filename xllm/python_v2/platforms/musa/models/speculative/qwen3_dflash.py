@@ -571,6 +571,9 @@ class DFlashQwen3ForCausalLM(PyModelBase):
     ) -> torch.Tensor:
         return self.model.run_backbone(input_ids, positions, input_embedding)
 
+    def supports_unscaled_fp8_kv_cache(self) -> bool:
+        return self.dtype == torch.bfloat16
+
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         head = self.get_lm_head()
         requires_host_kv_lengths = any(layer.self_attn.attention_window is None for layer in self.model.layers)

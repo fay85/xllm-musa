@@ -717,6 +717,42 @@ std::optional<std::string> validate_host_cache_options(
   return error.str();
 }
 
+std::optional<std::string> validate_unscaled_fp8_kv_cache_options(
+    const UnscaledFp8KVCacheValidationOptions& options) {
+  if (options.kv_cache_dtype != "fp8_e4m3") {
+    return std::nullopt;
+  }
+  if (!options.platform_supports_unscaled_fp8_kv_cache) {
+    return "kv_cache_dtype=\"fp8_e4m3\" is not supported on this platform; "
+           "set --kv_cache_dtype=auto.";
+  }
+  if (options.enable_mla) {
+    std::ostringstream error;
+    error << "kv_cache_dtype=\"fp8_e4m3\" is not supported for MLA model \""
+          << options.model_type << "\"; set --kv_cache_dtype=auto.";
+    return error.str();
+  }
+  if (options.model_dtype != torch::kBFloat16) {
+    std::ostringstream error;
+    error << "kv_cache_dtype=\"fp8_e4m3\" requires BF16 model activations "
+          << "(got " << options.model_dtype << ") for model \""
+          << options.model_type << "\"; set --kv_cache_dtype=auto.";
+    return error.str();
+  }
+  if (!options.is_python_v2_model_impl ||
+      !options.executor_supports_unscaled_fp8_kv_cache) {
+    std::ostringstream error;
+    error << "kv_cache_dtype=\"fp8_e4m3\" is not supported for model \""
+          << options.model_type << "\" with model_impl=\"" << options.model_impl
+          << "\"; unscaled FP8 KV cache requires MUSA python_v2 executors "
+             "and models with FP8 KV attention support (native executors "
+             "still require BF16 K/V). Use --model_impl=python_v2 on a "
+             "supported model or set --kv_cache_dtype=auto.";
+    return error.str();
+  }
+  return std::nullopt;
+}
+
 std::vector<int64_t> build_host_group_tensor_shape(
     const std::vector<int64_t>& base_shape,
     int64_t host_block_count,

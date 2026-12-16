@@ -377,9 +377,19 @@ class Qwen3_5Attention(nn.Module):
             and key_cache is not None
             and value_cache is not None
             and key_cache.dtype == torch.float8_e4m3fn
+            and value_cache.dtype == torch.float8_e4m3fn
+            and key_cache.is_contiguous()
+            and value_cache.is_contiguous()
             and self.head_dim in (128, 256)
             and 0 < self.rotary.rotary_dim <= self.head_dim
+            and self.rotary.rotary_dim % 2 == 0
+            and (self.rotary.rotary_dim // 2) % (self.head_dim // 32) == 0
+            and (
+                positions.ndim == 1
+                or (positions.ndim == 2 and positions.shape[0] == 3 and len(self.cfg.rope_scaling_mrope_section) == 3)
+            )
             and positions.is_contiguous()
+            and metadata.slot_mapping.is_contiguous()
             and metadata.slot_mapping.numel() >= qkv.shape[0]
         )
 
@@ -1096,6 +1106,9 @@ class Qwen3_5ForCausalLM(PyModelBase):
             projection.reduce_results = False
             if layer.mlp.down_proj.bias is None:
                 layer.mlp.down_proj.reduce_results = False
+
+    def supports_unscaled_fp8_kv_cache(self) -> bool:
+        return self.dtype == torch.bfloat16 and "full_attention" in self.cfg.layer_types
 
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         """Model operator constraints; MusaGraphRunner owns batch and capture policy."""

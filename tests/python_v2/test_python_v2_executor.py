@@ -197,6 +197,9 @@ def test_common_executor_preserves_opaque_data_and_delegates(monkeypatch: pytest
     assert adapter.write_context_kv(hidden, positions, slots, synchronizer)
     write_context_kv.assert_called_once_with(hidden, positions, slots, caches, synchronizer)
     assert adapter.supports_device_only_decode_inputs(16)
+    assert not adapter.supports_unscaled_fp8_kv_cache()
+    monkeypatch.setattr(platform_executor, "supports_unscaled_fp8_kv_cache", lambda: True, raising=False)
+    assert adapter.supports_unscaled_fp8_kv_cache()
     adapter.set_device_only_decode_inputs(True)
     assert platform_executor.device_only_enabled
     adapter.reset_graphs()

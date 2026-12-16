@@ -632,8 +632,14 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   // "auto" (default): cache dtype aligns with model dtype (no quantization)
   // "int8": enables INT8 quantization
   const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
-  const bool fp8_kv_cache = Platform::supports_unscaled_fp8_kv_cache() &&
-                            options_.kv_cache_dtype() == "fp8_e4m3";
+  const bool requested_fp8_kv_cache = options_.kv_cache_dtype() == "fp8_e4m3";
+  if (requested_fp8_kv_cache) {
+    if (const auto fp8_error = validate_unscaled_fp8_kv_cache();
+        fp8_error.has_value()) {
+      LOG(FATAL) << *fp8_error;
+    }
+  }
+  const bool fp8_kv_cache = requested_fp8_kv_cache;
   const torch::ScalarType fp8_kv_dtype = torch::kFloat8_e4m3fn;
   if (fp8_kv_cache) {
     LOG(INFO) << "FP8 KV cache enabled for full-attention K/V, storage="
@@ -839,6 +845,31 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
 #endif
 
   return true;
+}
+
+std::optional<std::string> WorkerImpl::validate_unscaled_fp8_kv_cache() const {
+  if (options_.kv_cache_dtype() != "fp8_e4m3") {
+    return std::nullopt;
+  }
+  const std::string& model_impl = context_.get_model_impl().empty()
+                                      ? ModelConfig::get_instance().model_impl()
+                                      : context_.get_model_impl();
+  const bool executor_supports =
+      model_executor_ != nullptr &&
+      model_executor_->supports_unscaled_fp8_kv_cache();
+  const auto& args = context_.get_model_args();
+  return validate_unscaled_fp8_kv_cache_options({
+      .platform_supports_unscaled_fp8_kv_cache =
+          Platform::supports_unscaled_fp8_kv_cache(),
+      .is_python_v2_model_impl =
+          ModelConfig::is_python_v2_model_impl(model_impl),
+      .executor_supports_unscaled_fp8_kv_cache = executor_supports,
+      .enable_mla = args.enable_mla(),
+      .model_dtype = dtype_,
+      .kv_cache_dtype = options_.kv_cache_dtype(),
+      .model_type = args.model_type(),
+      .model_impl = model_impl,
+  });
 }
 
 bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
@@ -3277,6 +3308,11 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
   if (shape.has_grouped_cache_layout()) {
     CHECK_EQ(kv_split, 1) << "DSV4 grouped cache does not support KV split.";
   }
+  const std::optional<std::string> fp8_error =
+      owner.validate_unscaled_fp8_kv_cache();
+  if (fp8_error.has_value()) {
+    LOG(FATAL) << *fp8_error;
+  }
   const auto offload_error = validate_host_cache_options({
       .enable_host_cache = options_.host_cache_enabled(),
       .supports_host_kv_offload = Platform::supports_host_kv_offload(),
@@ -3302,7 +3338,7 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
           SpeculativeConfig::draft_replicated_block_pages(
               options_.speculative_algorithm(), kv_split) > 1,
       .supports_unscaled_fp8_kv_offload =
-          Platform::supports_unscaled_fp8_kv_cache(),
+          Platform::supports_unscaled_fp8_kv_cache() && !fp8_error.has_value(),
   });
   if (offload_error.has_value()) {
     LOG(ERROR) << *offload_error;

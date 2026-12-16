@@ -79,12 +79,12 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
         py_causal_lm_->config_dict()["dp_rank"].cast<int32_t>());
   }
   py::module_::import("xllm_runtime");
-  const bool use_v2 = ModelConfig::is_python_v2_model_impl(
+  use_v2_ = ModelConfig::is_python_v2_model_impl(
       ModelConfig::get_instance().model_impl());
-  LOG(INFO) << "Python executor v2 routing: " << use_v2;
+  LOG(INFO) << "Python executor v2 routing: " << use_v2_;
   py::module_ executor_module =
-      py::module_::import(use_v2 ? "xllm.python_v2.python_v2_executor"
-                                 : "xllm.python.model_executor.executor");
+      py::module_::import(use_v2_ ? "xllm.python_v2.python_v2_executor"
+                                  : "xllm.python.model_executor.executor");
   py_model_output_type_ =
       py::module_::import("xllm.python.model_executor.model_output")
           .attr("ModelOutput");
@@ -111,7 +111,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
     // Request buckets are converted to runner layouts by the backend.
     executor_config[/*key=*/"graph_capture_sizes"] = std::move(capture_sizes);
   }
-  const auto executor_class = use_v2 ? "PythonV2Executor" : "ModelExecutor";
+  const auto executor_class = use_v2_ ? "PythonV2Executor" : "ModelExecutor";
   py_executor_ = executor_module.attr(executor_class)(
       py_causal_lm_->python_model(),
       executor_config,
@@ -132,6 +132,17 @@ bool PyExecutorImpl::supports_device_only_decode_inputs() const {
   return py_executor_
       .attr("supports_device_only_decode_inputs")(options_.block_size())
       .cast<bool>();
+}
+
+bool PyExecutorImpl::supports_unscaled_fp8_kv_cache() const {
+  if (!use_v2_) {
+    return false;
+  }
+  py::gil_scoped_acquire gil;
+  if (!py::hasattr(py_executor_, "supports_unscaled_fp8_kv_cache")) {
+    return false;
+  }
+  return py_executor_.attr("supports_unscaled_fp8_kv_cache")().cast<bool>();
 }
 
 void PyExecutorImpl::set_device_only_decode_inputs(bool enabled) {

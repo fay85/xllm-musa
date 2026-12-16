@@ -170,6 +170,17 @@ struct HostCacheValidationOptions {
   bool supports_unscaled_fp8_kv_offload = false;
 };
 
+struct UnscaledFp8KVCacheValidationOptions {
+  bool platform_supports_unscaled_fp8_kv_cache = false;
+  bool is_python_v2_model_impl = false;
+  bool executor_supports_unscaled_fp8_kv_cache = false;
+  bool enable_mla = false;
+  torch::ScalarType model_dtype = torch::kBFloat16;
+  std::string kv_cache_dtype = "auto";
+  std::string model_type;
+  std::string model_impl;
+};
+
 struct KVCacheTensor {
   KVCacheTensorRole role;
   torch::Tensor tensor;
@@ -301,6 +312,11 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
 // configuration, or std::nullopt when the configuration is valid.
 std::optional<std::string> validate_host_cache_options(
     const HostCacheValidationOptions& options);
+
+// Return an actionable error when --kv_cache_dtype=fp8_e4m3 is requested
+// for an unsupported platform, model, or executor, or std::nullopt if valid.
+std::optional<std::string> validate_unscaled_fp8_kv_cache_options(
+    const UnscaledFp8KVCacheValidationOptions& options);
 
 // Build [host_blocks, layer_count, ...per_block_dims] from a device shape.
 std::vector<int64_t> build_host_group_tensor_shape(
