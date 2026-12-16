@@ -1179,8 +1179,20 @@ class TestUT(Command):
                 logger.info("=" * 80)
                 # Use pattern matching to include all test cases under the test class
                 # e.g., ReduceScatterMultiDeviceTest matches ReduceScatterMultiDeviceTest.BasicTest, etc.
+                ctest_cmd = [
+                    "ctest",
+                    "--output-on-failure",
+                    "--parallel",
+                    "1",
+                    "--repeat",
+                    "until-pass:5",
+                    "-R",
+                    test_name,
+                ]
+                if test_name == "python_executor_test":
+                    ctest_cmd.insert(1, "-V")
                 run_subprocess_with_streaming(
-                    ["ctest", "--output-on-failure", "--parallel", "1", "--repeat", "until-pass:5", "-R", test_name],
+                    ctest_cmd,
                     f"Sequential test {test_name} failed.",
                     warn_if_no_tests=True,
                 )

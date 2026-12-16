@@ -215,13 +215,18 @@ def _build_engram_kernel_module(source: Path) -> Any:
     full_hasher.update(src_bytes)
     full_hasher.update(_ENGRAM_PYBIND_SHIM.encode())
     full_hasher.update(
-        f"|{compiler}|{torch.__version__}|{sys.version_info[:2]}|{int(torch._C._GLIBCXX_USE_CXX11_ABI)}".encode()
+        f"|{platform.machine()}|{compiler}|{torch.__version__}|{sys.version_info[:2]}"
+        f"|{int(torch._C._GLIBCXX_USE_CXX11_ABI)}".encode()
     )
     full_digest = full_hasher.hexdigest()[:16]
+    ci_cache = os.environ.get("XLLM_CACHE_ROOT", "").strip()
     ext_root = os.environ.get("TORCH_EXTENSIONS_DIR", "").strip()
-    cached_module_path = (
-        Path(ext_root) / "engram_kernel_disk_cache" / f"{module_name}_{full_digest}{suffix}" if ext_root else None
+    cache_dir = (
+        Path(os.path.expanduser(ci_cache)) / "python_test_ext" / "engram_kernel_disk_cache"
+        if ci_cache
+        else (Path(ext_root) / "engram_kernel_disk_cache" if ext_root else None)
     )
+    cached_module_path = cache_dir / f"{module_name}_{full_digest}{suffix}" if cache_dir is not None else None
     if cached_module_path is not None and cached_module_path.is_file():
         try:
             spec = importlib.util.spec_from_file_location(module_name, cached_module_path)
@@ -275,6 +280,7 @@ def _build_engram_kernel_module(source: Path) -> Any:
             shutil.copy2(module_path, tmp_dst)
             os.replace(tmp_dst, cached_module_path)
             module_path = cached_module_path
+            shutil.rmtree(build_dir, ignore_errors=True)
         except OSError:
             tmp_dst.unlink(missing_ok=True)
 

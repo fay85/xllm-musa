@@ -76,6 +76,8 @@ class TestRunnerIntegrationTest(unittest.TestCase):
             self.assertEqual(len({env["TORCH_EXTENSIONS_DIR"] for env in environments}), 1)
             self.assertTrue(Path(environments[0]["TORCH_EXTENSIONS_DIR"]).is_dir())
             self.assertIn("4", popen.call_args_list[0].args[0])
+            self.assertIn("-V", popen.call_args_list[1].args[0])
+            self.assertNotIn("-V", popen.call_args_list[2].args[0])
 
     def test_ctest_failure_preserves_failure_status_and_cache(self) -> None:
         command = self.setup_module.TestUT(Distribution())
@@ -263,18 +265,18 @@ class RunPythonExecutorTestsTest(unittest.TestCase):
             "1": py_runner._NpuDieInfo("1", True, 62_000),
         }
         with mock.patch.object(py_runner.os, "cpu_count", return_value=64):
-            # Single 64 GB die shares up to 4 workers; 32 GB shares 2; low/unknown falls back to serial.
+            # Single 64 GB die shares up to 6 workers; 32 GB shares 3; low/unknown falls back to serial.
             self.assertEqual(
                 py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies=die_64g),
-                ["0", "0", "0", "0"],
+                ["0"] * 6,
             )
             self.assertEqual(
                 py_runner._resolve_npu_worker_slots({"ASCEND_RT_VISIBLE_DEVICES": "0"}, [], 10, probed_dies=die_64g),
-                ["0", "0", "0", "0"],
+                ["0"] * 6,
             )
             self.assertEqual(
                 py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies=die_32g),
-                ["0", "0"],
+                ["0", "0", "0"],
             )
             self.assertEqual(py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies=die_low), [])
             self.assertEqual(py_runner._resolve_npu_worker_slots({}, ["0"], 10, probed_dies={}), [])
@@ -300,14 +302,14 @@ class RunPythonExecutorTestsTest(unittest.TestCase):
                 ),
                 ["0", "0", "0"],
             )
-            # Two dies spread round-robin up to 4 total workers; 4+ dies keep 1 worker per die.
+            # Two dies spread round-robin up to 6 total workers; 6+ dies keep 1 worker per die.
             self.assertEqual(
                 py_runner._resolve_npu_worker_slots({}, ["0", "1"], 10, probed_dies=two_64g),
-                ["0", "1", "0", "1"],
+                ["0", "1", "0", "1", "0", "1"],
             )
             self.assertEqual(
-                py_runner._resolve_npu_worker_slots({}, ["0", "1", "2", "3", "4"], 10, probed_dies={}),
-                ["0", "1", "2", "3", "4"],
+                py_runner._resolve_npu_worker_slots({}, ["0", "1", "2", "3", "4", "5", "6"], 10, probed_dies={}),
+                ["0", "1", "2", "3", "4", "5", "6"],
             )
 
         # Container-virtualized 1-chip npu-smi info (Phy-ID 0 while host mounted /dev/davinci4) still resolves die "0".
@@ -432,6 +434,84 @@ class RunPythonExecutorTestsTest(unittest.TestCase):
                 (root / "slot_1.txt").read_text(encoding="utf-8"),
             )
             self.assertEqual(run1, run2)
+
+    def test_item_sharding_non_npu_skips_and_resilient_probe(self) -> None:
+        # 1. Conservative non-NPU skip filter avoids promoting CUDA/env skips while keeping NPU/unknown skips promoted.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cuda_f, env_f, npu_f, unk_f = (
+                root / "test_cuda.py",
+                root / "test_env.py",
+                root / "test_npu_reason.py",
+                root / "test_unknown.py",
+            )
+            xml = root / "cpu.xml"
+            xml.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<testsuites><testsuite name="pytest" tests="4" failures="0" errors="0" skipped="4">'
+                '<testcase classname="" name="tests.python.test_cuda">'
+                '<skipped message="collection skipped">CUDA Triton tests require CUDA</skipped></testcase>'
+                '<testcase classname="tests.python.test_env" name="test_a">'
+                '<skipped message="set XLLM_CP_TEST_OP_LIBRARY to run" /></testcase>'
+                '<testcase classname="tests.python.test_npu_reason" name="test_b">'
+                '<skipped message="CUDA or NPU required" /></testcase>'
+                '<testcase classname="tests.python.test_unknown" name="test_c">'
+                '<skipped message="generic skip" /></testcase>'
+                "</testsuite></testsuites>",
+                encoding="utf-8",
+            )
+            _, _, _, _, skipped, promoted = py_runner._parse_junit_xml(xml, [cuda_f, env_f, npu_f, unk_f])
+            self.assertEqual(skipped, 4)
+            self.assertEqual(promoted, [npu_f, unk_f])
+
+        # 2. Retry probe recovers transiently busy die; single healthy busy die with ample HBM enables sharing;
+        # multi-die all-busy host or unhealthy/low-HBM die stays conservative.
+        busy_ok = {"0": py_runner._NpuDieInfo("0", False, 60_000, True)}
+        idle_ok = {"0": py_runner._NpuDieInfo("0", True, 60_000, True)}
+        busy_low = {"0": py_runner._NpuDieInfo("0", False, 15_000, True)}
+        busy_alarm = {"0": py_runner._NpuDieInfo("0", False, 60_000, False)}
+        multi_busy = {
+            "0": py_runner._NpuDieInfo("0", False, 60_000, True),
+            "1": py_runner._NpuDieInfo("1", False, 60_000, True),
+        }
+        attempts = iter([busy_ok, idle_ok])
+        self.assertEqual(
+            py_runner._probe_npu_dies_with_retry(lambda: next(attempts), retries=2, delay_sec=0.0),
+            idle_ok,
+        )
+        self.assertEqual(py_runner._resolve_npu_dies({}, probed_dies=busy_ok), (False, ["0"]))
+        self.assertEqual(py_runner._resolve_npu_dies({}, probed_dies=busy_low), (False, []))
+        self.assertEqual(py_runner._resolve_npu_dies({}, probed_dies=busy_alarm), (False, []))
+        self.assertEqual(py_runner._resolve_npu_dies({}, probed_dies=multi_busy), (False, []))
+
+        # 3. End-to-end item-level snake sharding executes every parametrized item exactly once across workers.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "ran"
+            out_dir.mkdir()
+            heavy = root / "test_deepseek_v41_chunked_prefill.py"
+            heavy.write_text(
+                "# torch.npu.is_available\n"
+                "import os, pytest\nfrom pathlib import Path\n"
+                "@pytest.mark.parametrize('idx', list(range(10)))\n"
+                "def test_case(idx):\n"
+                f"    p = Path({str(out_dir)!r}) / f'item_{{idx}}.txt'\n"
+                "    assert not p.exists(), f'duplicate {{idx}}'\n"
+                "    p.write_text(os.environ['TRITON_CACHE_DIR'], encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            for p_idx in range(2):
+                (root / f"test_peer_{p_idx}_npu.py").write_text("def test_peer(): assert True\n", encoding="utf-8")
+            env = dict(
+                os.environ,
+                ASCEND_RT_VISIBLE_DEVICES="0",
+                XLLM_PYTHON_TEST_NPU_WORKERS_PER_DIE="3",
+            )
+            env.pop("TRITON_CACHE_DIR", None)
+            self.assertEqual(py_runner.run_python_executor_tests(root, env=env), 0)
+            ran = {p.name: p.read_text(encoding="utf-8") for p in out_dir.glob("item_*.txt")}
+            self.assertEqual(len(ran), 10)
+            self.assertEqual(len(set(ran.values())), 3)
 
 
 if __name__ == "__main__":

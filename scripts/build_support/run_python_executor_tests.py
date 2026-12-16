@@ -38,11 +38,14 @@ zero risk of silently skipping NPU tests:
      safely skipping occupied or alarm dies on shared dev machines. Falls back
      to a single worker using the caller's untouched environment if ``npu-smi``
      is unavailable or no idle dies are found.
-   - When fewer than 4 dies are available (such as single-die CI containers),
+   - When fewer than 6 dies are available (such as single-die CI containers),
      single-die NPU shards may share a die up to the HBM-safe worker budget
-     (12 GB free HBM per worker, capped at 4 workers/die by default) with
+     (10 GB free HBM per worker, capped at 6 workers/die by default) with
      isolated per-worker ``TRITON_CACHE_DIR`` directories so CPU-bound
-     Triton/BiShengIR JIT compilation overlaps across cores without OOMing.
+     Triton/BiShengIR JIT compilation and model-forward tests overlap cleanly
+     without OOMing. Oversized fixture-free files are sharded at pytest item
+     granularity via an internal ``pytest_collection_modifyitems`` hook so no
+     single file bottlenecks the parallel wave.
      When ``XLLM_CACHE_ROOT`` (or ``XLLM_PYTHON_TEST_TRITON_CACHE_DIR``) is
      set and ``TRITON_CACHE_DIR`` is unset, per-slot caches persist across
      runs under ``<cache_base>/<toolchain_sig>/slot_<idx>`` with LRU pruning
@@ -63,6 +66,7 @@ import concurrent.futures
 import dataclasses
 import hashlib
 import importlib.metadata
+import json
 import os
 import platform
 import re
@@ -93,7 +97,7 @@ _HARD_NPU_PY_RE = re.compile(
 
 _MULTI_DEVICE_PY_RE = re.compile(
     r"\bWORLD_SIZE\b|mp\.spawn|init_process_group|ProcessGroup"
-    r"|device_count\(\)\s*[><=]+\s*[2-9]|npu:[1-9]|engram_pd|TwoRank|MultiDevice|multi_device"
+    r"|device_count\(\)\s*[><=]+\s*[2-9]|npu:[1-9]|TwoRank|MultiDevice|multi_device"
 )
 
 # Heavier CPU and NPU test files given higher bin-packing weight so they start
@@ -105,23 +109,52 @@ _HEAVY_TEST_WEIGHT_BONUS: dict[str, int] = {
     "test_moe_all_to_all.py": 300_000,
     "test_collectives.py": 250_000,
     "test_glm52_indexer_cp.py": 200_000,
-    # Heavy NPU/Triton-JIT suites (proportional to cold compile + execution time)
+    # Heavy NPU/Triton-JIT suites (proportional to compile + execution time)
     "test_deepseek_v41_chunked_prefill.py": 2_000_000,
     "test_deepseek_v41_prefix_accuracy.py": 900_000,
-    "test_deepseek_v41_compressor_triton.py": 900_000,
+    "test_deepseek_v41_compressor_triton.py": 1_000_000,
     "test_deepseek_v41_engram.py": 750_000,
-    "test_dcp_packed_a2a.py": 750_000,
+    "test_dcp_packed_a2a.py": 700_000,
+    "test_deepseek_v41_engram_pd.py": 450_000,
+    "test_chunk_gated_delta_rule_tilelang.py": 450_000,
     "test_glm5_next_kpool_fused_npu.py": 350_000,
     "test_smla_window_pack.py": 350_000,
-    "test_chunk_gated_delta_rule_tilelang.py": 250_000,
+    "test_deepseek_v41_model.py": 300_000,
 }
+
+# Monolithic fixture-free heavy files sharded at pytest item granularity across
+# workers so one huge file does not dominate wall time while sibling workers idle.
+_ITEM_SHARDS_ENV = "XLLM_PYTEST_ITEM_SHARDS"
+_ITEM_SHARD_PLUGIN = "scripts.build_support.run_python_executor_tests"
+_NPU_ITEM_SHARD_FILES = frozenset(
+    {
+        "test_deepseek_v41_chunked_prefill.py",
+        "test_deepseek_v41_prefix_accuracy.py",
+    }
+)
+_CPU_ITEM_SHARD_FILES = frozenset({"test_joyov2_refiner_sp.py"})
+_CPU_ITEM_SHARD_FACTOR = 4
+
+# Conservative allowlist of CPU-lane skip messages that are provably unrelated
+# to disabling NPU autoload (e.g. CUDA/FlashInfer-only or unset optional env vars).
+_NPU_SKIP_MENTION_RE = re.compile(r"\b(?:npu|ascend|cann|torch_npu|hccl|aclnn)\b", re.IGNORECASE)
+_KNOWN_NON_NPU_SKIP_RE = re.compile(
+    r"\brequire(?:s)?\s+(?:CUDA|MLU|MUSA)\b"
+    r"|\bCUDA\s+is\s+required\b"
+    r"|\bFlashInfer\s+(?:is\s+not\s+installed|tests\s+require\s+CUDA)\b"
+    r"|\bset\s+XLLM_[A-Z0-9_]+\b"
+    r"|\breal\s+checkpoint\s+not\s+configured\b",
+    re.IGNORECASE,
+)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MAX_IDLE_HBM_RATIO = 0.20
 _MAX_IDLE_AICORE_PCT = 10
-_HBM_BUDGET_PER_NPU_WORKER_MB = 12_000
-_DEFAULT_MAX_WORKERS_PER_DIE = 4
-_DEFAULT_MAX_SHARED_NPU_WORKERS = 4
+_HBM_BUDGET_PER_NPU_WORKER_MB = 10_000
+_DEFAULT_MAX_WORKERS_PER_DIE = 6
+_DEFAULT_MAX_SHARED_NPU_WORKERS = 6
+_NPU_PROBE_RETRY_COUNT = 3
+_NPU_PROBE_RETRY_DELAY_SEC = 1.0
 _MEM_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
 
@@ -157,6 +190,7 @@ class _NpuDieInfo:
     logic_id: str
     is_idle: bool
     free_hbm_mb: int
+    health_ok: bool = True
 
 
 def _is_ignored_test_path(path: Path, root: Path) -> bool:
@@ -227,7 +261,123 @@ def partition_balanced_shards(files: Sequence[Path], num_shards: int) -> list[li
     return [b for b in buckets if b]
 
 
-def _parse_junit_xml(xml_path: Path, shard_files: Sequence[Path]) -> tuple[int, int, int, int, int, list[Path]]:
+def pytest_collection_modifyitems(config: object, items: list[object]) -> None:
+    """Pytest plugin hook that keeps a deterministic modulo slice for split files."""
+    raw = os.environ.get(_ITEM_SHARDS_ENV, "").strip()
+    if not raw:
+        return
+    try:
+        spec = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(spec, dict) or not spec:
+        return
+
+    grouped: dict[str, list[object]] = {}
+    passthrough: list[object] = []
+    for item in items:
+        item_path = getattr(item, "path", None)
+        resolved = str(Path(str(item_path)).resolve()) if item_path is not None else ""
+        if resolved in spec:
+            grouped.setdefault(resolved, []).append(item)
+        else:
+            passthrough.append(item)
+
+    kept: list[object] = list(passthrough)
+    deselected: list[object] = []
+    for resolved, file_items in grouped.items():
+        pair = spec[resolved]
+        if not isinstance(pair, list) or len(pair) != 2:
+            kept.extend(file_items)
+            continue
+        shard_idx, num_shards = int(pair[0]), int(pair[1])
+        if num_shards <= 1:
+            kept.extend(file_items)
+            continue
+        ordered = sorted(file_items, key=lambda it: str(getattr(it, "nodeid", "")))
+        for idx, item in enumerate(ordered):
+            cycle, rem = divmod(idx, num_shards)
+            target_slot = rem if (cycle % 2 == 0) else (num_shards - 1 - rem)
+            if target_slot == shard_idx:
+                kept.append(item)
+            else:
+                deselected.append(item)
+
+    if deselected:
+        hook = getattr(config, "hook", None)
+        if hook is not None and hasattr(hook, "pytest_deselected"):
+            hook.pytest_deselected(items=deselected)
+    items[:] = kept
+
+
+def _plan_split_shards(
+    files: Sequence[Path],
+    num_shards: int,
+    splittable_names: frozenset[str],
+    *,
+    reserve_for_splits: bool = False,
+    max_split_factor: int | None = None,
+) -> list[tuple[list[Path], dict[str, tuple[int, int]]]]:
+    """Build per-worker ``(files, item_shards)`` plans with optional item-level splitting."""
+    if not files:
+        return []
+    if num_shards <= 1 or not splittable_names:
+        return [(shard, {}) for shard in partition_balanced_shards(files, num_shards)]
+
+    split_files = [p for p in files if p.name in splittable_names]
+    whole_files = [p for p in files if p.name not in splittable_names]
+    if not split_files:
+        return [(shard, {}) for shard in partition_balanced_shards(files, num_shards)]
+
+    if reserve_for_splits:
+        plans: list[tuple[list[Path], dict[str, tuple[int, int]]]] = []
+        remaining_slots = num_shards
+        for sf in split_files:
+            max_k = remaining_slots - (1 if whole_files else 0)
+            if max_split_factor is not None:
+                max_k = min(max_k, max_split_factor)
+            k = max(1, max_k)
+            if k <= 1:
+                whole_files.append(sf)
+                continue
+            resolved = str(sf.resolve())
+            for idx in range(k):
+                plans.append(([sf], {resolved: (idx, k)}))
+            remaining_slots -= k
+        if whole_files:
+            for shard in partition_balanced_shards(whole_files, max(1, remaining_slots)):
+                plans.append((shard, {}))
+        return plans
+
+    # Shared-worker mode (NPU lane): spread every split file across all workers
+    # alongside their LPT-balanced share of whole files.
+    buckets = partition_balanced_shards(whole_files, num_shards) if whole_files else []
+    while len(buckets) < num_shards:
+        buckets.append([])
+    item_specs: list[dict[str, tuple[int, int]]] = [{} for _ in range(num_shards)]
+    k = min(num_shards, max_split_factor) if max_split_factor is not None else num_shards
+    k = max(1, k)
+    for sf in split_files:
+        resolved = str(sf.resolve())
+        for idx in range(k):
+            buckets[idx].append(sf)
+            if k > 1:
+                item_specs[idx][resolved] = (idx, k)
+    return [(b, spec) for b, spec in zip(buckets, item_specs) if b]
+
+
+def _is_known_non_npu_skip(reason: str) -> bool:
+    if not reason or _NPU_SKIP_MENTION_RE.search(reason):
+        return False
+    return bool(_KNOWN_NON_NPU_SKIP_RE.search(reason))
+
+
+def _parse_junit_xml(
+    xml_path: Path,
+    shard_files: Sequence[Path],
+    *,
+    optional_stems: frozenset[str] = frozenset(),
+) -> tuple[int, int, int, int, int, list[Path]]:
     """Parse pytest JUnit XML and identify any files with skips/failures/errors.
 
     Returns ``(total_tests, clean_tests, failures, errors, skipped, promoted_files)``.
@@ -281,14 +431,20 @@ def _parse_junit_xml(xml_path: Path, shard_files: Sequence[Path]) -> tuple[int, 
         stem = _match_stem(case.get("classname", ""), case.get("name", ""))
         if stem is not None:
             seen_stems.add(stem)
-        has_issue = (
-            case.find("skipped") is not None or case.find("failure") is not None or case.find("error") is not None
-        )
-        if has_issue:
+        skip_el = case.find("skipped")
+        has_fail_or_err = case.find("failure") is not None or case.find("error") is not None
+        if has_fail_or_err:
             if stem is not None:
                 flagged_stems.add(stem)
             else:
                 unmatched_issue = True
+        elif skip_el is not None:
+            reason = f"{skip_el.get('message', '')} {skip_el.text or ''}"
+            if not _is_known_non_npu_skip(reason):
+                if stem is not None:
+                    flagged_stems.add(stem)
+                else:
+                    unmatched_issue = True
         elif stem is not None:
             passed_per_stem[stem] = passed_per_stem.get(stem, 0) + 1
 
@@ -298,7 +454,7 @@ def _parse_junit_xml(xml_path: Path, shard_files: Sequence[Path]) -> tuple[int, 
     # Also promote any file in the shard that produced zero testcases (e.g.,
     # module-level skip or collection error that omitted a testcase node).
     for stem in stem_to_file:
-        if stem not in seen_stems:
+        if stem not in seen_stems and stem not in optional_stems:
             flagged_stems.add(stem)
 
     clean_tests = sum(count for stem, count in passed_per_stem.items() if stem not in flagged_stems)
@@ -437,7 +593,12 @@ def _parse_npu_smi_dies(
         low_hbm_usage = chip.hbm_total_mb <= 0 or (chip.hbm_used_mb / chip.hbm_total_mb) < _MAX_IDLE_HBM_RATIO
         is_idle = chip.health_ok and not is_busy and chip.aicore_pct < _MAX_IDLE_AICORE_PCT and low_hbm_usage
         free_hbm_mb = max(0, chip.hbm_total_mb - chip.hbm_used_mb) if chip.health_ok and chip.hbm_total_mb > 0 else 0
-        dies[logic_id] = _NpuDieInfo(logic_id=logic_id, is_idle=is_idle, free_hbm_mb=free_hbm_mb)
+        dies[logic_id] = _NpuDieInfo(
+            logic_id=logic_id,
+            is_idle=is_idle,
+            free_hbm_mb=free_hbm_mb,
+            health_ok=chip.health_ok,
+        )
 
     return dies
 
@@ -462,7 +623,7 @@ def _mounted_davinci_ids() -> list[int] | None:
 def _probe_npu_dies() -> dict[str, _NpuDieInfo]:
     """Query ``npu-smi`` for NPU dies visible in this container."""
     try:
-        info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10)
+        info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return {}
     if info.returncode != 0 or not info.stdout:
@@ -479,13 +640,35 @@ def _probe_npu_dies() -> dict[str, _NpuDieInfo]:
     return _parse_npu_smi_dies(info.stdout, mapping_stdout, _mounted_davinci_ids())
 
 
+def _probe_npu_dies_with_retry(
+    probe_fn: Callable[[], dict[str, _NpuDieInfo]] = _probe_npu_dies,
+    *,
+    retries: int = _NPU_PROBE_RETRY_COUNT,
+    delay_sec: float = _NPU_PROBE_RETRY_DELAY_SEC,
+) -> dict[str, _NpuDieInfo]:
+    """Probe NPU dies with brief retries so recently-exited CTest processes finish tearing down."""
+    if probe_fn is _probe_npu_dies and shutil.which("npu-smi") is None:
+        return {}
+    dies = probe_fn()
+    for _ in range(retries):
+        if any(d.is_idle for d in dies.values()):
+            return dies
+        time.sleep(delay_sec)
+        dies = probe_fn()
+    return dies
+
+
 def _discover_idle_npu_dies() -> list[str]:
     """Query ``npu-smi`` for healthy, process-free NPU logical IDs in this container."""
     dies = _probe_npu_dies()
     return sorted((d.logic_id for d in dies.values() if d.is_idle), key=int)
 
 
-def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
+def _resolve_npu_dies(
+    env: Mapping[str, str],
+    *,
+    probed_dies: Mapping[str, _NpuDieInfo] | None = None,
+) -> tuple[bool, list[str]]:
     """Return ``(npu_disabled, selected_dies)``.
 
     - Explicit ``ASCEND_RT_VISIBLE_DEVICES`` is strictly honored.
@@ -513,7 +696,20 @@ def _resolve_npu_dies(env: Mapping[str, str]) -> tuple[bool, list[str]]:
     if req == 1:
         return False, []
 
-    idle_dies = _discover_idle_npu_dies()
+    if probed_dies is None:
+        idle_dies = _discover_idle_npu_dies()
+    else:
+        idle_dies = sorted((d.logic_id for d in probed_dies.values() if d.is_idle), key=int)
+        if not idle_dies and len(probed_dies) == 1:
+            only_die = next(iter(probed_dies.values()))
+            if only_die.health_ok and only_die.free_hbm_mb >= 2 * _HBM_BUDGET_PER_NPU_WORKER_MB:
+                logger.info(
+                    "python_executor_test single visible die %s reported transient/co-resident activity "
+                    "with %d MB free HBM; enabling HBM-budgeted sharing",
+                    only_die.logic_id,
+                    only_die.free_hbm_mb,
+                )
+                idle_dies = [only_die.logic_id]
     if not idle_dies:
         return False, []
 
@@ -743,13 +939,27 @@ def _run_pytest_shard(
     extra_pytest_args: Sequence[str],
     *,
     self_verify: bool = False,
+    item_shards: Mapping[str, tuple[int, int]] | None = None,
 ) -> ShardOutcome:
     started = time.monotonic()
+    shard_env = dict(env)
+    plugin_args: list[str] = []
+    optional_stems: frozenset[str] = frozenset()
+    if item_shards:
+        existing_py = shard_env.get("PYTHONPATH", "")
+        shard_env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else _REPO_ROOT
+        shard_env[_ITEM_SHARDS_ENV] = json.dumps({k: [v[0], v[1]] for k, v in item_shards.items()})
+        plugin_args = ["-p", _ITEM_SHARD_PLUGIN]
+        optional_stems = frozenset(Path(k).stem for k in item_shards)
+    else:
+        shard_env.pop(_ITEM_SHARDS_ENV, None)
+
     cmd = [
         sys.executable,
         "-m",
         "pytest",
         "-q",
+        *plugin_args,
         "-o",
         f"cache_dir={cache_dir}",
         "-o",
@@ -758,14 +968,20 @@ def _run_pytest_shard(
         *extra_pytest_args,
         *(str(f) for f in files),
     ]
-    completed = subprocess.run(cmd, env=dict(env), capture_output=True, text=True)
+    completed = subprocess.run(cmd, env=shard_env, capture_output=True, text=True)
     elapsed = time.monotonic() - started
-    tests, clean_tests, failures, errors, skipped, flagged = _parse_junit_xml(xml_path, files)
+    tests, clean_tests, failures, errors, skipped, flagged = _parse_junit_xml(
+        xml_path, files, optional_stems=optional_stems
+    )
 
     promoted: list[Path] = []
     if self_verify:
-        if completed.returncode != 0 or failures > 0 or errors > 0 or skipped > 0 or tests == 0:
-            promoted = flagged if flagged else list(files)
+        if flagged:
+            promoted = flagged
+        elif (completed.returncode != 0 and not (completed.returncode == 5 and failures == 0 and errors == 0)) or (
+            tests == 0 and not optional_stems
+        ):
+            promoted = list(files)
 
     return ShardOutcome(
         label=label,
@@ -810,14 +1026,24 @@ def run_python_executor_tests(
         return subprocess.run(cmd, env=environ).returncode
 
     cpu_candidates, hard_npu = classify_python_test_files(all_files)
-    npu_disabled, selected_dies = _resolve_npu_dies(environ)
+    probed_dies_cache: dict[str, _NpuDieInfo] | None = None
+    req_npu_workers = _parse_optional_positive_int(environ.get("XLLM_PYTHON_TEST_NPU_WORKERS", ""))
+    if "ASCEND_RT_VISIBLE_DEVICES" not in environ and req_npu_workers != 1:
+        probed_dies_cache = _probe_npu_dies_with_retry()
+    npu_disabled, selected_dies = _resolve_npu_dies(environ, probed_dies=probed_dies_cache)
     npu_env = (
         dict(environ, ASCEND_RT_VISIBLE_DEVICES=",".join(selected_dies))
         if (not npu_disabled and selected_dies and "ASCEND_RT_VISIBLE_DEVICES" not in environ)
         else environ
     )
     cpu_workers = _resolve_cpu_workers(environ, len(cpu_candidates))
-    cpu_shards = partition_balanced_shards(cpu_candidates, cpu_workers)
+    cpu_plans = _plan_split_shards(
+        cpu_candidates,
+        cpu_workers,
+        _CPU_ITEM_SHARD_FILES,
+        reserve_for_splits=True,
+        max_split_factor=_CPU_ITEM_SHARD_FACTOR,
+    )
 
     visible_dies_for_log = selected_dies or [
         d.strip() for d in environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",") if d.strip()
@@ -827,7 +1053,7 @@ def run_python_executor_tests(
         "python_executor_test discovered %d files: %d CPU candidates (%d workers), %d NPU files (dies=%s)",
         len(all_files),
         len(cpu_candidates),
-        len(cpu_shards),
+        len(cpu_plans),
         len(hard_npu),
         visible_dies_for_log or ["default"] if not npu_disabled else ["cpu-only"],
     )
@@ -836,7 +1062,6 @@ def run_python_executor_tests(
     cpu_outcomes: list[ShardOutcome] = []
     npu_outcomes: list[ShardOutcome] = []
     promoted_files: list[Path] = []
-    probed_dies_cache: dict[str, _NpuDieInfo] | None = None
 
     def _get_probed_dies() -> dict[str, _NpuDieInfo]:
         nonlocal probed_dies_cache
@@ -862,19 +1087,19 @@ def run_python_executor_tests(
                 else []
             )
             if len(worker_slots) >= 2:
-                shards = partition_balanced_shards(single_die_files, len(worker_slots))
+                npu_plans = _plan_split_shards(single_die_files, len(worker_slots), _NPU_ITEM_SHARD_FILES)
                 logger.info(
                     "python_executor_test running %s single-die lane across %d worker(s) on dies=%s "
                     "(%d single-die, %d multi-device)",
                     prefix,
-                    len(shards),
-                    worker_slots[: len(shards)],
+                    len(npu_plans),
+                    worker_slots[: len(npu_plans)],
                     len(single_die_files),
                     len(multi_dev_files),
                 )
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(shards)) as npu_ex:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(npu_plans)) as npu_ex:
                     futs = []
-                    for idx, (die, shard) in enumerate(zip(worker_slots, shards)):
+                    for idx, (die, (shard, item_spec)) in enumerate(zip(worker_slots, npu_plans)):
                         die_env = dict(npu_env, ASCEND_RT_VISIBLE_DEVICES=die)
                         die_env.setdefault(
                             "TRITON_CACHE_DIR",
@@ -892,6 +1117,7 @@ def run_python_executor_tests(
                                 xml,
                                 cache,
                                 extra_pytest_args,
+                                item_shards=item_spec or None,
                             )
                         )
                     for fut in futs:
@@ -917,6 +1143,14 @@ def run_python_executor_tests(
                     )
                 return outcomes
 
+            if len(single_die_files) >= 2 and not npu_disabled:
+                logger.warning(
+                    "python_executor_test running %s lane serially (files=%d, selected_dies=%s, probed=%s)",
+                    prefix,
+                    len(files_to_run),
+                    selected_dies,
+                    {k: (v.is_idle, v.free_hbm_mb) for k, v in (probed_dies_cache or {}).items()},
+                )
             serial_env = dict(npu_env)
             if persistent_triton_root is not None:
                 serial_env.setdefault(
@@ -929,7 +1163,7 @@ def run_python_executor_tests(
             return outcomes
 
         # Run CPU shards and initial hard-NPU lane concurrently.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(cpu_shards) + 1) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(cpu_plans) + 1) as executor:
             npu_future = executor.submit(_run_npu_batch_list, hard_npu, "npu") if hard_npu else None
             cpu_futures = [
                 executor.submit(
@@ -941,8 +1175,9 @@ def run_python_executor_tests(
                     tmp_dir / f"cache_cpu_{idx}",
                     extra_pytest_args,
                     self_verify=not npu_disabled,
+                    item_shards=item_spec or None,
                 )
-                for idx, shard in enumerate(cpu_shards)
+                for idx, (shard, item_spec) in enumerate(cpu_plans)
             ]
 
             for fut in concurrent.futures.as_completed(cpu_futures):
@@ -977,12 +1212,17 @@ def run_python_executor_tests(
     npu_skipped = sum(o.skipped for o in npu_outcomes)
     total_tests = cpu_verified_tests + npu_tests
 
+    cpu_max_wall = max((o.elapsed for o in cpu_outcomes), default=0.0)
+    npu_max_wall = max((o.elapsed for o in npu_outcomes), default=0.0)
     logger.info(
-        "python_executor_test finished in %.2fs (cpu_clean_tests=%d, npu_tests=%d, npu_skipped=%d, promoted=%d)",
+        "python_executor_test finished in %.2fs "
+        "(cpu_clean_tests=%d, cpu_max=%.1fs, npu_tests=%d, npu_skipped=%d, npu_max=%.1fs, promoted=%d)",
         total_wall,
         cpu_verified_tests,
+        cpu_max_wall,
         npu_tests,
         npu_skipped,
+        npu_max_wall,
         len(set(promoted_files)),
     )
 
