@@ -528,6 +528,44 @@ TEST(RejectionSamplerTest, RandomFallsBackToUniformOnDegenerateResidual) {
   EXPECT_TRUE(masked_output.select(1, 1).eq(-1).all().item<bool>());
 }
 
+namespace {
+void expect_uniform_fallback_on_infinite_sum(
+    const torch::Tensor& target_probs) {
+  const auto options = target_probs.options();
+  const auto draft_token_ids =
+      torch::tensor({{0}}, options.dtype(torch::kLong));
+  const auto draft_probs = torch::tensor({{{1.0F, 0.0F, 0.0F}}}, options);
+  const auto uniform_rand = torch::tensor({{0.5F}}, options);
+  const auto bonus_token_ids =
+      torch::tensor({{2}}, options.dtype(torch::kLong));
+  const DraftProposal draft_proposal(draft_token_ids, draft_probs);
+  auto [output, masked_output] =
+      RejectionSampler::random_sample(draft_proposal,
+                                      target_probs,
+                                      uniform_rand,
+                                      bonus_token_ids,
+                                      /*mask_out_rejected_tokens=*/true);
+
+  const int64_t recovered = output.select(1, 0).item<int64_t>();
+  EXPECT_GE(recovered, 0);
+  EXPECT_LT(recovered, 3);
+  EXPECT_EQ(masked_output.select(1, 0).item<int64_t>(), recovered);
+  EXPECT_EQ(masked_output.select(1, 1).item<int64_t>(), -1);
+}
+}  // namespace
+
+TEST(RejectionSamplerTest, RandomFallsBackToUniformOnInfiniteResidual) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  expect_uniform_fallback_on_infinite_sum(
+      torch::tensor({{{0.0F, kInf, 0.25F}}}, get_test_options()));
+}
+
+TEST(RejectionSamplerTest, RandomFallsBackToUniformOnResidualSumOverflow) {
+  constexpr float kMax = std::numeric_limits<float>::max();
+  expect_uniform_fallback_on_infinite_sum(
+      torch::tensor({{{0.0F, kMax, kMax}}}, get_test_options()));
+}
+
 TEST(RejectionSamplerTest, LogProbs) {
   const auto options = get_test_options(torch::kFloat32);
   const auto device = get_test_device();
