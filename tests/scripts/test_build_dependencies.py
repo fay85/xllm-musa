@@ -14,6 +14,8 @@
 import json
 import os
 import shlex
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -450,6 +452,83 @@ class BuildDependenciesTest(unittest.TestCase):
             self.assertIn("c" * 64, remaining)
             meta = json.loads((ci_root / "triton_npu" / ("c" * 64) / "bundle_meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["file_sizes"]["kern.npubin"], len(b"NPU_BIN_BYTES"))
+
+    def test_cargo_library_persistent_target_dir_and_opt_out(self) -> None:
+        cmake_bin = shutil.which("cmake")
+        if cmake_bin is None:
+            self.skipTest("cmake not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            src_dir.mkdir()
+            fake_cargo = root / "fake_cargo.sh"
+            fake_cargo.write_text(
+                "#!/bin/sh\n"
+                'target=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = "--target" ]; then shift; target="$1"; fi\n'
+                "  shift\n"
+                "done\n"
+                'out="$CARGO_TARGET_DIR/$target/release"\n'
+                'mkdir -p "$out"\n'
+                'name="$(basename "$CARGO_TARGET_DIR")"\n'
+                'printf "static-%s" "$name" > "$out/lib${name}.a"\n'
+                'printf "shared-%s" "$name" > "$out/lib${name}.so"\n',
+                encoding="utf-8",
+            )
+            fake_cargo.chmod(0o755)
+            for sub, fn_line in (
+                ("a", "include(cargo_library)\ncargo_library(NAME rust-demo)\n"),
+                ("b", "include(cargo_shared_library)\ncargo_shared_library(NAME rust-shared)\n"),
+            ):
+                d = src_dir / sub
+                d.mkdir()
+                (d / "Cargo.toml").write_text(f'[package]\nname = "{sub}"\nversion = "0.1.0"\n', encoding="utf-8")
+                (d / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+                (d / "CMakeLists.txt").write_text(fn_line, encoding="utf-8")
+            (src_dir / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(cargo_cache_probe NONE)\n"
+                "set(CMAKE_STATIC_LIBRARY_PREFIX lib)\n"
+                "set(CMAKE_STATIC_LIBRARY_SUFFIX .a)\n"
+                "set(CMAKE_SHARED_LIBRARY_PREFIX lib)\n"
+                "set(CMAKE_SHARED_LIBRARY_SUFFIX .so)\n"
+                f'list(APPEND CMAKE_MODULE_PATH "{(Path(__file__).resolve().parents[2] / "cmake").as_posix()}")\n'
+                f'set(CARGO_EXECUTABLE "{fake_cargo.as_posix()}")\n'
+                "add_subdirectory(a)\n"
+                "add_subdirectory(b)\n",
+                encoding="utf-8",
+            )
+            ci_cache = root / "ci_cache"
+
+            def _configure(build_name: str, extra_env: dict[str, str]) -> str:
+                bdir = root / build_name
+                env = {k: v for k, v in os.environ.items() if k not in ("XLLM_CACHE_ROOT", "XLLM_CARGO_TARGET_DIR")}
+                env.update(extra_env)
+                proc = subprocess.run(
+                    [cmake_bin, "-S", str(src_dir), "-B", str(bdir)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout + proc.stderr
+
+            out_cached = _configure("b_cached", {"XLLM_CACHE_ROOT": str(ci_cache)})
+            self.assertIn(f"CARGO_TARGET_DIR={(ci_cache / 'cargo_target' / 'rust_demo').as_posix()}", out_cached)
+            self.assertIn(f"CARGO_TARGET_DIR={(ci_cache / 'cargo_target' / 'rust_shared').as_posix()}", out_cached)
+            subprocess.run([cmake_bin, "--build", str(root / "b_cached")], check=True, capture_output=True)
+            self.assertTrue(list((root / "b_cached").rglob("librust_demo.a")))
+            self.assertTrue(list((root / "b_cached").rglob("librust_shared.so")))
+            self.assertTrue((ci_cache / "cargo_target" / "rust_demo" / ".xllm_cargo_copy.lock").exists())
+
+            out_rel = _configure("b_rel", {"XLLM_CACHE_ROOT": "rel_cache"})
+            self.assertIn(
+                f"CARGO_TARGET_DIR={(src_dir / 'rel_cache' / 'cargo_target' / 'rust_demo').as_posix()}", out_rel
+            )
+
+            out_opt_out = _configure("b_off", {"XLLM_CACHE_ROOT": str(ci_cache), "XLLM_CARGO_TARGET_DIR": "0"})
+            self.assertIn(f"CARGO_TARGET_DIR={(root / 'b_off' / 'a').as_posix()}", out_opt_out)
 
 
 if __name__ == "__main__":

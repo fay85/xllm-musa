@@ -718,6 +718,52 @@ class ReleasePackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(self.pack.collect_xllm_release_pack(root, root, root, "cuda", root, "x.whl"), "")
 
+    def test_release_pack_gzip_levels_and_parallel_error_cleanup(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.pack._resolve_gzip_level("XLLM_RELEASE_PACK_GZIP_LEVEL", 3), 3)
+        with mock.patch.dict(
+            os.environ, {"XLLM_RELEASE_PACK_GZIP_LEVEL": "1", "XLLM_RELEASE_PACK_OUTER_GZIP_LEVEL": "99"}
+        ):
+            self.assertEqual(self.pack._resolve_gzip_level("XLLM_RELEASE_PACK_GZIP_LEVEL", 3), 1)
+            self.assertEqual(self.pack._resolve_gzip_level("XLLM_RELEASE_PACK_OUTER_GZIP_LEVEL", 0), 9)
+        with mock.patch.dict(os.environ, {"XLLM_RELEASE_PACK_GZIP_LEVEL": "bad"}):
+            self.assertEqual(self.pack._resolve_gzip_level("XLLM_RELEASE_PACK_GZIP_LEVEL", 3), 3)
+        self.assertEqual(self.pack._STORED_OUTER_PACK_DEVICES, frozenset({"npu", "mlu"}))
+
+        # Stored-block gzip (compresslevel=0) produces a standard .tar.gz archive readable by tarfile and gzip.
+        with tempfile.TemporaryDirectory() as root:
+            payload = os.path.join(root, "payload.whl")
+            _write(payload, "PK\x03\x04fake-wheel-bytes" * 64)
+            archive_path = os.path.join(root, "xllm_pack.tar.gz")
+            with tarfile.open(archive_path, "w:gz", compresslevel=0) as archive:
+                archive.add(payload, arcname="xllm_pack/payload.whl")
+            with tarfile.open(archive_path, "r:gz") as reader:
+                self.assertEqual(reader.getnames(), ["xllm_pack/payload.whl"])
+                self.assertEqual(reader.extractfile("xllm_pack/payload.whl").read(), Path(payload).read_bytes())
+
+        # Parallel NPU archive staging cleans up partial outputs if either worker fails.
+        with tempfile.TemporaryDirectory() as root:
+            base_dir = os.path.join(root, "xllm")
+            fla = os.path.join(
+                base_dir,
+                "third_party",
+                "xllm_ops",
+                "third_party",
+                "flash-linear-attention-npu",
+                "dist",
+                "flash_linear_attention_npu_a3-1.0-py3-none-any.whl",
+            )
+            whl = os.path.join(root, "xllm.whl")
+            _write(fla, "fla")
+            _write(whl, "whl")
+            with (
+                mock.patch.object(self.pack, "_stage_vendors_archive", side_effect=RuntimeError("vendors boom")),
+                mock.patch.object(self.pack, "_build_mooncake_runtime_archive", return_value="ok"),
+                self.assertRaisesRegex(RuntimeError, "vendors boom"),
+            ):
+                self.pack.collect_xllm_release_pack(base_dir, root, root, "npu", root, whl)
+            self.assertFalse(os.path.exists(os.path.join(base_dir, "xllm_pack")))
+
 
 if __name__ == "__main__":
     unittest.main()

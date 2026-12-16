@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import glob
 import importlib.util
 import os
@@ -7,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +52,7 @@ from scripts.build_support.utils import (
     get_version,
     pre_build,
     read_readme,
+    resolve_compression_level,
 )
 from scripts.logger import logger
 
@@ -576,6 +580,9 @@ class ExtBuild(build_ext):
         # to modify the same archive file simultaneously, they compete for file locks,
         # which can cause deadlocks and hang the build process.
         archive_jobs: int = min(8, max(1, max_jobs_int // 4))
+        # Cap concurrent linker invocations so unifying xllm, export_module, and
+        # all_tests into one Ninja graph cannot OOM memory-constrained CI hosts.
+        link_jobs: int = _resolve_link_jobs(max_jobs_int)
 
         if self.device is None:
             raise ValueError("Please set --device to npu, mlu, cuda, dcu, ilu or musa.")
@@ -597,7 +604,8 @@ class ExtBuild(build_ext):
             "-DUSE_ETCD=ON",
             "-DSTORE_USE_ETCD=ON",
             f"-DXLLM_ATB_LAYERS_SOURCE_DIR={os.path.join(self.base_dir, 'third_party', 'xllm_atb_layers')}",
-            f"-DCMAKE_JOB_POOLS=archive={archive_jobs}",
+            f"-DCMAKE_JOB_POOLS=archive={archive_jobs};link={link_jobs}",
+            "-DCMAKE_JOB_POOL_LINK=link",
         ]
         if self.device != "maca":
             cmake_args += ["-DUSE_CCACHE=ON"]
@@ -736,17 +744,31 @@ class ExtBuild(build_ext):
         cmake_cmd = "cmake_maca" if self.device == "maca" else "cmake"
         subprocess.check_call([cmake_cmd, self.base_dir] + cmake_args, cwd=cmake_dir, env=env)
 
-        base_build_args = build_args
-        # Build every native executable shipped in the wheel so stale Mooncake
-        # binaries cannot be reused from a previous build directory.
+        # Build every native executable, pybind export module, and test suite in a single
+        # Ninja/CMake invocation so export_module and test targets overlap with xllm's link tail.
         build_targets = [ext.name, "mooncake_master", "mooncake_client", "stage_mooncake_etcd_runtime"]
         if self.device == "mlu":
             build_targets.append("xllm_mlu_ops")
+        if BUILD_EXPORT:
+            build_targets.append("export_module")
+        if BUILD_TEST_FILE:
+            build_targets.append("all_tests")
         _, triton_cache_key = try_restore_triton_npu_cache(self.base_dir, cmake_dir, self.device, env)
-        build_args += ["--target", *build_targets]
-        subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir, env=env)
-        if triton_cache_key is not None:
-            save_triton_npu_cache(cmake_dir, triton_cache_key, env)
+        unified_build_args = [*build_args, "--target", *build_targets]
+        build_failed = False
+        try:
+            subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + unified_build_args, cwd=cmake_dir, env=env)
+        except Exception:
+            build_failed = True
+            raise
+        finally:
+            if triton_cache_key is not None:
+                try:
+                    save_triton_npu_cache(cmake_dir, triton_cache_key, env)
+                except Exception:
+                    if not build_failed:
+                        raise
+                    logger.warning("Failed to persist Triton NPU cache after build error.", exc_info=True)
 
         server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
         os.makedirs(server_output_dir, exist_ok=True)
@@ -795,16 +817,6 @@ class ExtBuild(build_ext):
 
         _stage_auto_tuning_config(self.base_dir, extdir)
 
-        if BUILD_EXPORT:
-            # build export module
-            build_args = base_build_args + ["--target export_module"]
-            subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
-
-        if BUILD_TEST_FILE:
-            # build tests target
-            build_args = base_build_args + ["--target all_tests"]
-            subprocess.check_call([cmake_cmd, "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
-
 
 class ExtBuildSingleTest(ExtBuild):
     """Inherit ExtBuild, used to build and run a single test"""
@@ -835,10 +847,9 @@ class ExtBuildSingleTest(ExtBuild):
         cmake_dir = get_cmake_dir()
         subprocess.check_call(["cmake", self.base_dir] + cmake_args, cwd=cmake_dir, env=env)
 
-        base_build_args = build_args
         # Only build the specified test target
-        build_args += ["--target", self.test_name]
-        subprocess.check_call(["cmake", "--build", ".", "--verbose"] + build_args, cwd=cmake_dir)
+        single_build_args = [*build_args, "--target", self.test_name]
+        subprocess.check_call(["cmake", "--build", ".", "--verbose"] + single_build_args, cwd=cmake_dir, env=env)
 
         env = prepare_test_environment(env, cmake_dir)
         logger.info(f"Test Torch extensions cache: {env['TORCH_EXTENSIONS_DIR']}")
@@ -853,6 +864,67 @@ class ExtBuildSingleTest(ExtBuild):
         except subprocess.CalledProcessError as e:
             logger.exception(f"❌ Test {self.test_name} failed with exit code {e.returncode}")
             raise
+
+
+_DEFAULT_WHEEL_ZIP_COMPRESSLEVEL = 3
+
+
+def _resolve_link_jobs(max_jobs_int: int) -> int:
+    """Resolve Ninja link pool concurrency (overridable via XLLM_LINK_JOBS)."""
+    default = min(8, max(1, max_jobs_int // 4))
+    raw = os.environ.get("XLLM_LINK_JOBS", "").strip()
+    if not raw:
+        return default
+    try:
+        jobs = int(raw)
+    except ValueError:
+        logger.warning("Invalid XLLM_LINK_JOBS=%r; falling back to %d", raw, default)
+        return default
+    return max(1, jobs)
+
+
+def _resolve_wheel_zip_compresslevel(default: int = _DEFAULT_WHEEL_ZIP_COMPRESSLEVEL) -> int:
+    return resolve_compression_level("XLLM_WHEEL_ZIP_COMPRESSLEVEL", default)
+
+
+@contextlib.contextmanager
+def _wheel_zip_compresslevel(level: int) -> Iterator[None]:
+    """Temporarily apply a deflate compresslevel to bdist_wheel's WheelFile writer.
+
+    ``WheelFile.write`` constructs a ``ZipInfo`` (whose ``_compresslevel`` defaults
+    to ``None``) and delegates to ``ZipFile.writestr(zinfo, data)``, which ignores
+    ``self.compresslevel`` for ``ZipInfo`` arguments. Subclassing ``WheelFile`` and
+    propagating ``self.compresslevel`` in ``open(..., "w")`` covers every write path
+    without mutating the upstream class in place.
+    """
+    bdist_mod = sys.modules.get(bdist_wheel.__module__)
+    orig_wheel_file = getattr(bdist_mod, "WheelFile", None)
+    if orig_wheel_file is None:
+        yield
+        return
+
+    class _CompressedWheelFile(orig_wheel_file):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            if getattr(self, "mode", None) == "w" and getattr(self, "compression", None) == zipfile.ZIP_DEFLATED:
+                self.compresslevel = level
+
+        def open(self, name: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if (
+                mode == "w"
+                and isinstance(name, zipfile.ZipInfo)
+                and name.compress_type == zipfile.ZIP_DEFLATED
+                and getattr(name, "_compresslevel", None) is None
+                and self.compresslevel is not None
+            ):
+                name._compresslevel = self.compresslevel
+            return super().open(name, mode, *args, **kwargs)
+
+    bdist_mod.WheelFile = _CompressedWheelFile
+    try:
+        yield
+    finally:
+        bdist_mod.WheelFile = orig_wheel_file
 
 
 class BuildDistWheel(bdist_wheel):
@@ -945,7 +1017,8 @@ class BuildDistWheel(bdist_wheel):
         self.skip_build = True
         InstallWheel._building_wheel = True
         try:
-            super().run()
+            with _wheel_zip_compresslevel(_resolve_wheel_zip_compresslevel()):
+                super().run()
         finally:
             InstallWheel._building_wheel = False
 

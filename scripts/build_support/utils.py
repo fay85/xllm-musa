@@ -32,6 +32,19 @@ def _b64(s: str) -> str:
     return base64.b64decode(s).decode()
 
 
+def resolve_compression_level(env_name: str, default: int, *, minimum: int = 0, maximum: int = 9) -> int:
+    """Parse an optional bounded integer compression level from the environment."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        level = int(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; falling back to compresslevel=%d", env_name, raw, default)
+        return default
+    return max(minimum, min(maximum, level))
+
+
 # get cpu architecture
 def get_cpu_arch() -> str:
     arch = platform.machine()

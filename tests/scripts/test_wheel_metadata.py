@@ -17,6 +17,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import ModuleType
 from unittest import mock
@@ -104,6 +105,97 @@ class WheelMetadataTest(unittest.TestCase):
 
         distribution.commands = ["install", "bdist_wheel"]
         self.assertTrue(setup_module._release_pack_requested(distribution))
+
+    def test_wheel_zip_compresslevel_and_unified_cmake_targets(self) -> None:
+        setup_module = _load_setup_module()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(setup_module._resolve_wheel_zip_compresslevel(), 3)
+            self.assertEqual(setup_module._resolve_link_jobs(64), 8)
+            self.assertEqual(setup_module._resolve_link_jobs(16), 4)
+        with mock.patch.dict(os.environ, {"XLLM_WHEEL_ZIP_COMPRESSLEVEL": "4", "XLLM_LINK_JOBS": "12"}):
+            self.assertEqual(setup_module._resolve_wheel_zip_compresslevel(), 4)
+            self.assertEqual(setup_module._resolve_link_jobs(64), 12)
+        with mock.patch.dict(os.environ, {"XLLM_WHEEL_ZIP_COMPRESSLEVEL": "nope", "XLLM_LINK_JOBS": "bad"}):
+            self.assertEqual(setup_module._resolve_wheel_zip_compresslevel(), 3)
+            self.assertEqual(setup_module._resolve_link_jobs(16), 4)
+
+        import sys
+
+        bdist_mod = sys.modules[setup_module.bdist_wheel.__module__]
+        orig_wheel_file = bdist_mod.WheelFile
+        orig_init = orig_wheel_file.__init__
+        with tempfile.TemporaryDirectory() as td:
+            payload = os.path.join(td, "payload.bin")
+            Path(payload).write_bytes(b"ABCD1234" * 8192)
+            sizes: dict[int, int] = {}
+            for lvl in (0, 6):
+                whl_path = os.path.join(td, f"demo_{lvl}-0.1-py3-none-any.whl")
+                with (
+                    setup_module._wheel_zip_compresslevel(lvl),
+                    bdist_mod.WheelFile(whl_path, "w", zipfile.ZIP_DEFLATED) as wf,
+                ):
+                    self.assertEqual(wf.compresslevel, lvl)
+                    wf.write(payload, "demo/payload.bin")
+                with zipfile.ZipFile(whl_path, "r") as zf:
+                    sizes[lvl] = zf.getinfo("demo/payload.bin").compress_size
+            self.assertGreater(sizes[0], sizes[6] * 10)
+            self.assertIs(bdist_mod.WheelFile, orig_wheel_file)
+            self.assertIs(orig_wheel_file.__init__, orig_init)
+
+        # Unified build_cmake_targets invokes cmake --build once and still saves Triton cache on failure.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cmake_dir = root / "build" / "cmake"
+            extdir = root / "build" / "lib" / "xllm"
+            cmake_dir.mkdir(parents=True)
+            extdir.mkdir(parents=True)
+            (extdir / "xllm").write_bytes(b"bin")
+            (extdir / "libetcd_wrapper.so").write_bytes(b"so")
+            cmd = setup_module.ExtBuild(Distribution())
+            cmd.device = "npu"
+            cmd.base_dir = str(root)
+            ext = mock.Mock()
+            ext.name = "xllm"
+            calls: list[list[str]] = []
+
+            def fake_check_call(argv, **kwargs):
+                calls.append(list(argv))
+
+            with (
+                mock.patch.object(setup_module, "get_cmake_dir", return_value=str(cmake_dir)),
+                mock.patch.object(setup_module, "try_restore_triton_npu_cache", return_value=(False, "k1")),
+                mock.patch.object(setup_module, "save_triton_npu_cache") as save_cache,
+                mock.patch.object(setup_module, "_stage_triton_npu_runtime_binaries"),
+                mock.patch.object(setup_module, "_stage_mooncake_runtime_binaries"),
+                mock.patch.object(setup_module, "_stage_triton_jit_scripts"),
+                mock.patch.object(setup_module, "_stage_auto_tuning_config"),
+                mock.patch.object(setup_module, "BUILD_EXPORT", True),
+                mock.patch.object(setup_module, "BUILD_TEST_FILE", True),
+                mock.patch.object(setup_module.subprocess, "check_call", side_effect=fake_check_call),
+            ):
+                cmd.build_cmake_targets(
+                    ext, ["-DUSE_NPU=ON"], ["--config", "Release", "-j8"], {"K": "V"}, str(extdir), "xllm"
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertIn("export_module", calls[1])
+            self.assertIn("all_tests", calls[1])
+            save_cache.assert_called_once_with(str(cmake_dir), "k1", {"K": "V"})
+
+            with (
+                mock.patch.object(setup_module, "get_cmake_dir", return_value=str(cmake_dir)),
+                mock.patch.object(setup_module, "try_restore_triton_npu_cache", return_value=(False, "k2")),
+                mock.patch.object(setup_module, "save_triton_npu_cache") as save_on_fail,
+                mock.patch.object(
+                    setup_module.subprocess,
+                    "check_call",
+                    side_effect=[None, setup_module.subprocess.CalledProcessError(1, ["cmake"])],
+                ),
+                self.assertRaises(setup_module.subprocess.CalledProcessError),
+            ):
+                cmd.build_cmake_targets(
+                    ext, ["-DUSE_NPU=ON"], ["--config", "Release", "-j8"], {"K": "V"}, str(extdir), "xllm"
+                )
+            save_on_fail.assert_called_once_with(str(cmake_dir), "k2", {"K": "V"})
 
 
 if __name__ == "__main__":

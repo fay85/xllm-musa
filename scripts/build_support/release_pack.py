@@ -18,6 +18,7 @@ NPU pack includes the CANN ``opp/vendors`` archive and flash-linear-attention
 wheel. The MUSA pack includes MATE and TileLang kernel caches.
 """
 
+import concurrent.futures
 import datetime
 import glob
 import hashlib
@@ -40,11 +41,22 @@ from scripts.build_support.utils import (
     _get_cann_version_info,
     get_ascend_platform,
     get_cpu_arch,
+    resolve_compression_level,
 )
 from scripts.logger import logger
 
 # xxhash and zstd stay on the system linker path during the xllm build, so the
 # runtime archive has to carry the sonames the binaries were linked against.
+_DEFAULT_INNER_GZIP_LEVEL = 3
+_DEFAULT_OUTER_GZIP_LEVEL_STORED = 0
+_DEFAULT_OUTER_GZIP_LEVEL_COMPRESSED = 3
+# Only packs whose members are exclusively pre-compressed wheels / .tar.gz
+# archives skip outer deflation by default; devices shipping uncompressed
+# caches (e.g. MUSA) remain compressed unless explicitly overridden.
+_STORED_OUTER_PACK_DEVICES = frozenset({"npu", "mlu"})
+_resolve_gzip_level = resolve_compression_level
+
+
 _MOONCAKE_SYSTEM_SONAMES = ("libxxhash.so.0", "libzstd.so.1")
 # CANN 9.0.0 serves both of these from opp/vendors. custom_xllm_math is the
 # xllm_ops install; custom_transformer is the ops-transformer install.
@@ -296,10 +308,19 @@ def strip_release_debug_symbols(package_dir: str) -> None:
             f"Release binaries missing under {package_dir}: {missing or ['xllm_export']}. "
             "Refusing to pack debug copies."
         )
-    for binary in binaries:
+
+    def _strip_one(binary: str) -> tuple[str, int, int]:
         before = os.path.getsize(binary)
         subprocess.check_call(["strip", "--strip-debug", binary])
         after = os.path.getsize(binary)
+        return binary, before, after
+
+    if len(binaries) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(binaries))) as pool:
+            results = list(pool.map(_strip_one, binaries))
+    else:
+        results = [_strip_one(binary) for binary in binaries]
+    for binary, before, after in results:
         logger.info(f"Stripped debug symbols: {binary} ({before} -> {after} bytes)")
 
 
@@ -443,7 +464,8 @@ def _build_mooncake_runtime_archive(
 
     archive_path = os.path.join(output_dir, archive_name)
     _reset_archive(archive_path)
-    with tarfile.open(archive_path, "w:gz") as archive:
+    gzip_level = _resolve_gzip_level("XLLM_RELEASE_PACK_GZIP_LEVEL", _DEFAULT_INNER_GZIP_LEVEL)
+    with tarfile.open(archive_path, "w:gz", compresslevel=gzip_level) as archive:
         archive.add(staging_root, arcname=package_name)
     shutil.rmtree(staging_root)
     _write_sha256_sidecar(archive_path)
@@ -519,7 +541,8 @@ def _stage_vendors_archive(base_dir: str, output_dir: str, device: str) -> str:
 
     archive_path = os.path.join(output_dir, archive_name)
     _reset_archive(archive_path)
-    with tarfile.open(archive_path, "w:gz") as archive:
+    gzip_level = _resolve_gzip_level("XLLM_RELEASE_PACK_GZIP_LEVEL", _DEFAULT_INNER_GZIP_LEVEL)
+    with tarfile.open(archive_path, "w:gz", compresslevel=gzip_level) as archive:
         archive.add(staging_root, arcname="vendors")
     shutil.rmtree(staging_root)
     _write_sha256_sidecar(archive_path)
@@ -725,11 +748,27 @@ def collect_xllm_release_pack(
                 "flash-linear-attention-npu wheel",
             )
             shutil.copy2(flash_wheel, os.path.join(pack_dir, os.path.basename(flash_wheel)))
-            _stage_vendors_archive(base_dir, pack_dir, device)
-        _build_mooncake_runtime_archive(base_dir, extdir, cmake_dir, pack_dir, wheel_destination)
+            # Build CANN vendors and Mooncake runtime tarballs concurrently (zlib releases the GIL).
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                vendors_future = pool.submit(_stage_vendors_archive, base_dir, pack_dir, device)
+                mooncake_future = pool.submit(
+                    _build_mooncake_runtime_archive, base_dir, extdir, cmake_dir, pack_dir, wheel_destination
+                )
+                vendors_future.result()
+                mooncake_future.result()
+        else:
+            _build_mooncake_runtime_archive(base_dir, extdir, cmake_dir, pack_dir, wheel_destination)
         _write_pack_version_file(base_dir, pack_dir, device, wheel_destination, flash_wheel)
 
-        with tarfile.open(archive_path, "w:gz") as archive:
+        # NPU/MLU packs contain only already-compressed wheels and .tar.gz archives, so
+        # RFC 1952 stored-block gzip (compresslevel=0) avoids re-deflating ~360 MB for ~0% gain.
+        default_outer_level = (
+            _DEFAULT_OUTER_GZIP_LEVEL_STORED
+            if device in _STORED_OUTER_PACK_DEVICES
+            else _DEFAULT_OUTER_GZIP_LEVEL_COMPRESSED
+        )
+        outer_gzip_level = _resolve_gzip_level("XLLM_RELEASE_PACK_OUTER_GZIP_LEVEL", default_outer_level)
+        with tarfile.open(archive_path, "w:gz", compresslevel=outer_gzip_level) as archive:
             archive.add(pack_dir, arcname=os.path.basename(pack_dir))
         _write_sha256_sidecar(archive_path)
     except Exception:

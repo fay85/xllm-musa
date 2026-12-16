@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.26)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+if(DEFINED CMAKE_JOB_POOLS AND NOT "${CMAKE_JOB_POOLS}" STREQUAL "")
+  set_property(GLOBAL PROPERTY JOB_POOLS ${CMAKE_JOB_POOLS})
+endif()
 
 option(USE_XGRAMMAR "Enable XGrammar C++ structured output" OFF)
 if(USE_XGRAMMAR)
