@@ -41,3 +41,18 @@ cc_library(
     ${OpenCV_LIBS}
     ${FFMPEG_LIBRARIES}
 )
+
+if(USE_NPU)
+  target_sources(multimodal PRIVATE
+    dvpp_media_backend.cpp
+    dvpp_media_backend.h
+    dvpp/video_decoder.cpp
+    dvpp/video_decoder.h)
+  # Required by CANN acl/ops/acl_dvpp.h.
+  set_property(SOURCE dvpp/video_decoder.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS ENABLE_DVPP_INTERFACE)
+  target_link_libraries(multimodal PUBLIC
+    platform
+    "$ENV{NPU_HOME_PATH}/lib64/libacl_dvpp.so"
+    "$ENV{NPU_HOME_PATH}/lib64/libascendcl.so")
+endif()

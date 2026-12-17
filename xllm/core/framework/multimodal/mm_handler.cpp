@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mm_handler.h"
+#include "core/framework/multimodal/mm_handler.h"
 
 #include <butil/base64.h>
 #include <butil/strings/string_number_conversions.h>
@@ -203,7 +203,9 @@ MMErrCode ImageHandler::decode(MMInputItem& input) {
 }
 
 VideoHandler::VideoHandler(VideoFrameSelector select_frames)
-    : select_frames_(std::move(select_frames)) {}
+    : select_frames_(std::move(select_frames)), codec_(MediaCodec::create()) {}
+
+VideoHandler::~VideoHandler() = default;
 
 MMErrCode VideoHandler::load(const MMContent& content,
                              MMInputItem& input,
@@ -254,21 +256,8 @@ MMErrCode VideoHandler::decode(MMInputItem& input) {
     }
   }
 
-  FFmpegVideoDecoder decoder;
-  if (!select_frames_) {
-    return decoder.decode(input.raw_data, input.decode_video, input.video_meta)
-               ? MMErrCode::SUCCESS
-               : MMErrCode::DECODE_ERR;
-  }
-  constexpr uint64_t kBytesPerMib = 1024 * 1024;
-  const auto& config = MultimodalConfig::get_instance();
-  switch (
-      decoder.decode_sampled(input.raw_data,
-                             select_frames_,
-                             input.decode_video,
-                             input.video_meta,
-                             config.video_decode_max_mib() * kBytesPerMib,
-                             config.video_decode_total_mib() * kBytesPerMib)) {
+  switch (codec_->decode_video(
+      input.raw_data, select_frames_, input.decode_video, input.video_meta)) {
     case SampledVideoDecodeStatus::SUCCESS:
       return MMErrCode::SUCCESS;
     case SampledVideoDecodeStatus::VIDEO_LIMIT:
@@ -322,10 +311,11 @@ MMErrCode AudioHandler::decode(MMInputItem& input) {
 
 MMHandlerSet::MMHandlerSet(const VideoFrameSelector& select_frames) {
   handlers_["image"] = std::make_unique<ImageHandler>();
-  handlers_["video"] = std::make_unique<VideoHandler>(select_frames);
+  handlers_["video"] = std::make_shared<VideoHandler>(select_frames);
   handlers_["audio"] = std::make_unique<AudioHandler>();
   handlers_["image_url"] = std::make_unique<ImageHandler>();
-  handlers_["video_url"] = std::make_unique<VideoHandler>(select_frames);
+  // Both input representations share one bounded DVPP channel pool.
+  handlers_["video_url"] = handlers_["video"];
   handlers_["audio_url"] = std::make_unique<AudioHandler>();
   handlers_["image_embedding"] =
       std::make_unique<MMEmbeddingHandler>(MMType::IMAGE);

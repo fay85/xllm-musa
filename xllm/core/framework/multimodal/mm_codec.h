@@ -18,7 +18,9 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
 #include <opencv2/opencv.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -26,6 +28,9 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/multimodal/mm_type.h"
 #include "provider.pb.h"
+
+struct AVFormatContext;
+struct AVIOContext;
 
 namespace xllm {
 
@@ -66,6 +71,46 @@ enum class SampledVideoDecodeStatus {
   BUSY
 };
 
+// FFmpeg borrows the input bytes and stores this object's address in AVIO.
+class MemoryMediaInput final {
+ public:
+  explicit MemoryMediaInput(std::string_view data) : data_(data) {}
+  ~MemoryMediaInput();
+  MemoryMediaInput(const MemoryMediaInput&) = delete;
+  MemoryMediaInput& operator=(const MemoryMediaInput&) = delete;
+  bool open();
+  AVFormatContext* format() const { return format_; }
+
+ private:
+  static int32_t read(void* opaque, uint8_t* output, int32_t size);
+  static int64_t seek(void* opaque, int64_t offset, int32_t whence);
+  std::string_view data_;
+  int64_t position_ = 0;
+  AVFormatContext* format_ = nullptr;
+  AVIOContext* io_ = nullptr;
+};
+
+// Retained packets and sampled RGB frames share the process-wide host budget.
+class VideoByteReservation final {
+ public:
+  VideoByteReservation() = default;
+  ~VideoByteReservation();
+  VideoByteReservation(const VideoByteReservation&) = delete;
+  VideoByteReservation& operator=(const VideoByteReservation&) = delete;
+  bool acquire(uint64_t bytes, uint64_t limit, uint64_t total);
+
+ private:
+  uint64_t bytes_ = 0;
+};
+
+SampledVideoDecodeStatus allocate_sampled_frames(size_t count,
+                                                 int32_t height,
+                                                 int32_t width,
+                                                 bool planar,
+                                                 uint64_t max_video_bytes,
+                                                 uint64_t max_total_bytes,
+                                                 torch::Tensor& frames);
+
 class FFmpegVideoDecoder {
  public:
   FFmpegVideoDecoder() = default;
@@ -79,6 +124,29 @@ class FFmpegVideoDecoder {
       VideoMetadata& metadata,
       uint64_t max_video_bytes,
       uint64_t max_total_bytes);
+};
+
+// Shared by concurrent handlers. The last owner releases the device pool.
+class MediaCodec {
+ public:
+  static std::shared_ptr<MediaCodec> create();
+  virtual ~MediaCodec() = default;
+  SampledVideoDecodeStatus decode_video(std::string_view raw_data,
+                                        const VideoFrameSelector& select_frames,
+                                        torch::Tensor& tensor,
+                                        VideoMetadata& metadata);
+
+ protected:
+  // A disengaged result declines the input before device submission.
+  virtual std::optional<SampledVideoDecodeStatus> decode_video_with_device(
+      std::string_view,
+      const VideoFrameSelector&,
+      torch::Tensor&,
+      VideoMetadata&,
+      uint64_t,
+      uint64_t) {
+    return std::nullopt;
+  }
 };
 
 class FFmpegAudioDecoder {

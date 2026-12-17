@@ -28,6 +28,7 @@ limitations under the License.
 #include <algorithm>
 
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/deny_machine.h"
 #include "core/framework/constraint/output_rows.h"
@@ -1011,6 +1012,15 @@ int64_t WorkerImpl::cache_budget_bytes() {
   if (options_.max_memory_utilization() < 1.0) {
     available -=
         static_cast<int64_t>(total * (1.0 - options_.max_memory_utilization()));
+  }
+  if (options_.backend() == "vlm" &&
+      options_.instance_role() != InstanceRole::DECODE &&
+      MultimodalConfig::get_instance().media_backend_type() ==
+          MediaBackend::DEVICE) {
+    available -= MultimodalConfig::kMediaBudgetBytes;
+    CHECK_GT(available, 0) << "Insufficient memory for device media backend";
+    LOG(INFO) << "Reserved " << MultimodalConfig::kMediaBudgetBytes
+              << " bytes for media on device " << device_.index();
   }
   if (options_.max_cache_size() > 0) {
     available = std::min(available, options_.max_cache_size());

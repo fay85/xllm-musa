@@ -119,11 +119,13 @@ DEFINE_int32(audio_max_decode_duration_s,
 
 DEFINE_int32(video_decode_max_mib,
              1536,
-             "Maximum retained sampled RGB storage per video in MiB.");
+             "Per-video MiB limit for sampled RGB storage and, separately, "
+             "buffered device decoder packets.");
 
 DEFINE_int32(video_decode_total_mib,
              2560,
-             "Maximum retained sampled RGB storage per server process in MiB.");
+             "Process MiB limit shared by sampled RGB storage and buffered "
+             "device decoder packets.");
 
 DEFINE_bool(enable_mm_encoder_dp,
             false,
@@ -158,6 +160,11 @@ DEFINE_int32(embedding_control_port,
              "Port of the embedding control brpc server. Encoders receive "
              "Accept calls and Prefill instances receive Reports.");
 
+DEFINE_string(media_backend,
+              "cpu",
+              "Media operations: cpu or device. Unsupported operations and "
+              "media formats fall back to CPU before device submission.");
+
 namespace xllm {
 
 void MultimodalConfig::from_flags() {
@@ -179,6 +186,7 @@ void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_max_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(media_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_receive_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_send_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_control_port);
@@ -206,6 +214,7 @@ void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
   XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_max_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(media_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_receive_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_send_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_control_port);
@@ -217,6 +226,8 @@ void MultimodalConfig::from_json(const JsonReader& json) {
 void MultimodalConfig::append_config_json(
     nlohmann::ordered_json& config_json) const {
   const MultimodalConfig default_config;
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, media_backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, embedding_receive_pool_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -275,6 +286,8 @@ void MultimodalConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK(media_backend() == "cpu" || media_backend() == "device")
+      << "media_backend must be cpu or device";
   CHECK_GT(mm_download_timeout_ms(), 0);
   CHECK_GT(video_decode_max_mib(), 0);
   CHECK_GE(video_decode_total_mib(), video_decode_max_mib());
@@ -311,6 +324,10 @@ void MultimodalConfig::validate_embedding_pool_sizes(
 }
 
 void MultimodalConfig::validate() const {
+#ifndef USE_NPU
+  CHECK(media_backend() == "cpu")
+      << "media_backend=device requires a supported device backend";
+#endif
   if (max_processor_cache_items() < 0) {
     LOG(FATAL) << "max_processor_cache_items must be >= 0.";
   }

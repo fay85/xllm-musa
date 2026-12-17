@@ -15,6 +15,10 @@ limitations under the License.
 ==============================================================================*/
 #include "core/framework/multimodal/mm_codec.h"
 
+#ifdef USE_NPU
+#include "core/framework/multimodal/dvpp_media_backend.h"
+#endif
+
 #include <google/protobuf/map.h>
 
 #include <algorithm>
@@ -40,6 +44,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/util/scope_guard.h"
 
@@ -168,61 +173,6 @@ Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
 }
 
 namespace {
-
-struct MemCtx {
-  const uint8_t* mem_ptr;
-  int64_t size;
-  int64_t offset;
-};
-
-struct Reader {
-  // AVIO read callback
-  static int32_t read(void* opaque, uint8_t* buf, int32_t buf_size) {
-    auto* mc = static_cast<MemCtx*>(opaque);
-    if (mc->offset < 0) {
-      return AVERROR(EINVAL);
-    }
-    int64_t remain = mc->size - mc->offset;
-    int64_t n = std::min(remain, static_cast<int64_t>(buf_size));
-    if (n <= 0) {
-      return AVERROR_EOF;
-    }
-    std::memcpy(buf, mc->mem_ptr + mc->offset, static_cast<size_t>(n));
-    mc->offset += n;
-    return static_cast<int32_t>(n);
-  }
-
-  // AVIO seek callback
-  static int64_t seek(void* opaque, int64_t offset, int32_t whence) {
-    auto* mc = static_cast<MemCtx*>(opaque);
-
-    if (whence == AVSEEK_SIZE) {
-      return mc->size;
-    }
-
-    int64_t pos = 0;
-    switch (whence) {
-      case SEEK_SET:
-        pos = offset;
-        break;
-      case SEEK_CUR:
-        pos = mc->offset + offset;
-        break;
-      case SEEK_END:
-        pos = mc->size + offset;
-        break;
-      default:
-        return AVERROR(EINVAL);
-    }
-
-    if (pos < 0 || pos > mc->size) {
-      return AVERROR(EINVAL);
-    }
-
-    mc->offset = pos;
-    return pos;
-  }
-};
 
 // Downstream multimodal preprocess expects a 3-channel RGB image. For BGRA
 // input, blend alpha onto a white background instead of dropping alpha
@@ -371,16 +321,80 @@ std::atomic_flag parallel_video_decoder_in_use{};
 
 }  // namespace
 
+MemoryMediaInput::~MemoryMediaInput() {
+  avformat_close_input(&format_);
+  if (io_) {
+    av_freep(&io_->buffer);
+    avio_context_free(&io_);
+  }
+}
+
+bool MemoryMediaInput::open() {
+  if (data_.size() > static_cast<size_t>(INT64_MAX) || io_) {
+    return false;
+  }
+  constexpr int32_t kBufferSize = 1 << 16;
+  auto* buffer = static_cast<uint8_t*>(av_malloc(kBufferSize));
+  if (!buffer) {
+    return false;
+  }
+  io_ = avio_alloc_context(buffer, kBufferSize, 0, this, read, nullptr, seek);
+  if (!io_) {
+    av_free(buffer);
+    return false;
+  }
+  format_ = avformat_alloc_context();
+  if (!format_) {
+    return false;
+  }
+  io_->seekable = AVIO_SEEKABLE_NORMAL;
+  format_->pb = io_;
+  format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+  return avformat_open_input(&format_, nullptr, nullptr, nullptr) >= 0 &&
+         avformat_find_stream_info(format_, nullptr) >= 0;
+}
+
+int32_t MemoryMediaInput::read(void* opaque, uint8_t* output, int32_t size) {
+  auto& self = *static_cast<MemoryMediaInput*>(opaque);
+  if (size <= 0) {
+    return AVERROR(EINVAL);
+  }
+  const size_t count =
+      std::min(static_cast<size_t>(size), self.data_.size() - self.position_);
+  if (count == 0) {
+    return AVERROR_EOF;
+  }
+  std::memcpy(output, self.data_.data() + self.position_, count);
+  self.position_ += count;
+  return static_cast<int32_t>(count);
+}
+
+int64_t MemoryMediaInput::seek(void* opaque, int64_t offset, int32_t whence) {
+  auto& self = *static_cast<MemoryMediaInput*>(opaque);
+  whence &= ~AVSEEK_FORCE;
+  if (whence == AVSEEK_SIZE) {
+    return static_cast<int64_t>(self.data_.size());
+  }
+  int64_t base = 0;
+  if (whence == SEEK_CUR) {
+    base = self.position_;
+  } else if (whence == SEEK_END) {
+    base = static_cast<int64_t>(self.data_.size());
+  } else if (whence != SEEK_SET) {
+    return AVERROR(EINVAL);
+  }
+  if (offset < -base ||
+      offset > static_cast<int64_t>(self.data_.size()) - base) {
+    return AVERROR(EINVAL);
+  }
+  self.position_ = base + offset;
+  return self.position_;
+}
+
 class MemoryMediaReader {
  public:
-  MemoryMediaReader(const uint8_t* data, size_t size) {
-    mc_.mem_ptr = data;
-    if (size > static_cast<size_t>(INT64_MAX)) {
-      LOG(FATAL) << "MemCtx size too large";
-    }
-    mc_.size = static_cast<int64_t>(size);
-    mc_.offset = 0;
-  }
+  MemoryMediaReader(const uint8_t* data, size_t size)
+      : input_(std::string_view(reinterpret_cast<const char*>(data), size)) {}
 
   ~MemoryMediaReader() {
     if (frm_) {
@@ -395,49 +409,15 @@ class MemoryMediaReader {
     if (parallel_video_decode_) {
       parallel_video_decoder_in_use.clear(std::memory_order_relaxed);
     }
-    if (fmt_ctx_) {
-      avformat_close_input(&fmt_ctx_);
-    }
-    if (avio_ctx_) {
-      av_freep(&avio_ctx_->buffer);
-      avio_context_free(&avio_ctx_);
-    } else if (avio_buf_) {
-      av_freep(reinterpret_cast<void**>(&avio_buf_));
-    }
   }
 
   bool init(AVMediaType type,
             int32_t decoder_threads = 0,
             bool prefer_parallel_video = false) {
-    fmt_ctx_ = avformat_alloc_context();
-    if (!fmt_ctx_) {
+    if (!input_.open()) {
       return false;
     }
-    constexpr int32_t avio_buf_sz = 1 << 16;
-    avio_buf_ =
-        static_cast<uint8_t*>(av_malloc(static_cast<size_t>(avio_buf_sz)));
-    if (!avio_buf_) {
-      return false;
-    }
-
-    avio_ctx_ = avio_alloc_context(
-        avio_buf_, avio_buf_sz, 0, &mc_, &Reader::read, nullptr, &Reader::seek);
-    if (!avio_ctx_) {
-      return false;
-    }
-    avio_buf_ = nullptr;
-
-    avio_ctx_->seekable = AVIO_SEEKABLE_NORMAL;
-    fmt_ctx_->pb = avio_ctx_;
-    fmt_ctx_->flags |= AVFMT_FLAG_CUSTOM_IO;
-
-    if (avformat_open_input(&fmt_ctx_, nullptr, nullptr, nullptr) < 0) {
-      return false;
-    }
-
-    if (avformat_find_stream_info(fmt_ctx_, nullptr) < 0) {
-      return false;
-    }
+    fmt_ctx_ = input_.format();
 
     for (uint32_t i = 0; i < fmt_ctx_->nb_streams; ++i) {
       AVStream* stream = fmt_ctx_->streams[i];
@@ -533,13 +513,11 @@ class MemoryMediaReader {
   virtual bool handle_frame(AVFrame* f) = 0;
 
  protected:
+  MemoryMediaInput input_;
   AVFormatContext* fmt_ctx_ = nullptr;
-  uint8_t* avio_buf_ = nullptr;
-  AVIOContext* avio_ctx_ = nullptr;
   AVCodecContext* codec_ctx_ = nullptr;
   AVPacket* pkt_ = nullptr;
   AVFrame* frm_ = nullptr;
-  MemCtx mc_{nullptr, 0, 0};
   int32_t stream_index_ = -1;
   bool has_video_stream_ = false;
   bool parallel_video_decode_ = false;
@@ -547,34 +525,68 @@ class MemoryMediaReader {
 
 namespace {
 
-std::atomic<uint64_t> sampled_video_bytes{0};
-
-class SampledVideoReservation final {
- public:
-  ~SampledVideoReservation() {
-    sampled_video_bytes.fetch_sub(bytes_, std::memory_order_relaxed);
-  }
-
-  bool acquire(uint64_t bytes, uint64_t budget) {
-    if (bytes > budget) {
-      return false;
-    }
-    uint64_t used = sampled_video_bytes.load(std::memory_order_relaxed);
-    while (used <= budget - bytes) {
-      if (sampled_video_bytes.compare_exchange_weak(
-              used, used + bytes, std::memory_order_relaxed)) {
-        bytes_ = bytes;
-        return true;
-      }
-    }
-    return false;
-  }
-
- private:
-  uint64_t bytes_ = 0;
-};
+std::atomic<uint64_t> retained_video_bytes{0};
 
 }  // namespace
+
+VideoByteReservation::~VideoByteReservation() {
+  retained_video_bytes.fetch_sub(bytes_, std::memory_order_relaxed);
+}
+
+bool VideoByteReservation::acquire(uint64_t bytes,
+                                   uint64_t limit,
+                                   uint64_t total) {
+  if (bytes > limit || bytes_ > limit - bytes || bytes > total) {
+    return false;
+  }
+  uint64_t used = retained_video_bytes.load(std::memory_order_relaxed);
+  while (used <= total - bytes) {
+    if (retained_video_bytes.compare_exchange_weak(
+            used, used + bytes, std::memory_order_relaxed)) {
+      bytes_ += bytes;
+      return true;
+    }
+  }
+  return false;
+}
+
+SampledVideoDecodeStatus allocate_sampled_frames(size_t count,
+                                                 int32_t height,
+                                                 int32_t width,
+                                                 bool planar,
+                                                 uint64_t max_video_bytes,
+                                                 uint64_t max_total_bytes,
+                                                 torch::Tensor& frames) {
+  using Status = SampledVideoDecodeStatus;
+  if (height <= 0 || width <= 0 || count == 0) {
+    return Status::DECODE_ERROR;
+  }
+  const uint64_t frame_bytes = static_cast<uint64_t>(height) * width * 3;
+  if (count > std::min(max_video_bytes, max_total_bytes) / frame_bytes) {
+    return Status::VIDEO_LIMIT;
+  }
+  auto reservation = std::make_shared<VideoByteReservation>();
+  if (!reservation->acquire(
+          count * frame_bytes, max_video_bytes, max_total_bytes)) {
+    return Status::BUSY;
+  }
+  const int64_t n = static_cast<int64_t>(count);
+  const std::array<int64_t, 4> shape =
+      planar ? std::array<int64_t, 4>{n, 3, height, width}
+             : std::array<int64_t, 4>{n, height, width, 3};
+  auto owned = torch::empty(shape, torch::kUInt8);
+  auto* data = owned.data_ptr<uint8_t>();
+  frames = torch::from_blob(
+      data,
+      shape,
+      [owned = std::move(owned),
+       reservation = std::move(reservation)](void*) mutable {
+        owned.reset();
+        reservation.reset();
+      },
+      torch::kUInt8);
+  return Status::SUCCESS;
+}
 
 class MemoryVideoReader : public MemoryMediaReader {
  public:
@@ -831,36 +843,17 @@ class MemoryVideoReader : public MemoryMediaReader {
              selected_frames_.size(planar_selected_frames_ ? 3 : 2) ==
                  output_width;
     }
-    if (height <= 0 || width <= 0) {
+    const auto status = allocate_sampled_frames(selected_.size(),
+                                                output_height,
+                                                output_width,
+                                                planar_selected_frames_,
+                                                max_video_bytes_,
+                                                max_total_bytes_,
+                                                selected_frames_);
+    if (status != SampledVideoDecodeStatus::SUCCESS) {
+      sampled_failure_ = status;
       return false;
     }
-    const uint64_t frame_bytes = static_cast<uint64_t>(height) * width * 3;
-    if (selected_.size() > max_video_bytes_ / frame_bytes) {
-      sampled_failure_ = SampledVideoDecodeStatus::VIDEO_LIMIT;
-      return false;
-    }
-    auto reservation = std::make_shared<SampledVideoReservation>();
-    if (!reservation->acquire(selected_.size() * frame_bytes,
-                              max_total_bytes_)) {
-      sampled_failure_ = SampledVideoDecodeStatus::BUSY;
-      return false;
-    }
-    const int64_t count = static_cast<int64_t>(selected_.size());
-    const std::array<int64_t, 4> shape =
-        planar_selected_frames_
-            ? std::array<int64_t, 4>{count, 3, output_height, output_width}
-            : std::array<int64_t, 4>{count, output_height, output_width, 3};
-    auto owned = torch::empty(shape, torch::kUInt8);
-    auto* data = owned.data_ptr<uint8_t>();
-    selected_frames_ = torch::from_blob(
-        data,
-        shape,
-        [owned = std::move(owned),
-         reservation = std::move(reservation)](void*) mutable {
-          owned.reset();
-          reservation.reset();
-        },
-        torch::kUInt8);
     return true;
   }
 
@@ -1288,6 +1281,39 @@ SampledVideoDecodeStatus FFmpegVideoDecoder::decode_sampled(
     observed_frames = counter.decoded_count();
   }
   return read(observed_frames);
+}
+
+std::shared_ptr<MediaCodec> MediaCodec::create() {
+#ifdef USE_NPU
+  if (MultimodalConfig::get_instance().media_backend_type() ==
+      MediaBackend::DEVICE) {
+    return DvppMediaBackend::get_or_create();
+  }
+#endif
+  return std::make_shared<MediaCodec>();
+}
+
+SampledVideoDecodeStatus MediaCodec::decode_video(
+    std::string_view raw_data,
+    const VideoFrameSelector& select_frames,
+    torch::Tensor& tensor,
+    VideoMetadata& metadata) {
+  FFmpegVideoDecoder cpu;
+  if (!select_frames) {
+    return cpu.decode(raw_data, tensor, metadata)
+               ? SampledVideoDecodeStatus::SUCCESS
+               : SampledVideoDecodeStatus::DECODE_ERROR;
+  }
+  const auto& config = MultimodalConfig::get_instance();
+  constexpr uint64_t kMiB = 1024 * 1024;
+  const auto limit = config.video_decode_max_mib() * kMiB;
+  const auto total = config.video_decode_total_mib() * kMiB;
+  if (auto status = decode_video_with_device(
+          raw_data, select_frames, tensor, metadata, limit, total)) {
+    return *status;
+  }
+  return cpu.decode_sampled(
+      raw_data, select_frames, tensor, metadata, limit, total);
 }
 
 bool FFmpegAudioDecoder::decode(std::string_view raw_data,
@@ -1999,50 +2025,16 @@ class MemoryVideoAudioWriter final : public MemoryMediaWriter {
 
   // Demux the already-encoded video bytestream, create a matching output video
   // stream (parameter copy) in fmt_ctx_, and collect its packets rescaled to
-  // that stream. Reuses the in-memory read helpers (MemCtx/Reader).
+  // that stream.
   bool copy_video_packets(const std::string& video_data,
                           AVStream*& out_video_stream,
                           std::vector<AVPacket*>& packets) {
-    MemCtx input_mem{reinterpret_cast<const uint8_t*>(video_data.data()),
-                     static_cast<int64_t>(video_data.size()),
-                     0};
-    constexpr int32_t kAvioBufferSize = 1 << 16;
-    uint8_t* input_buffer =
-        static_cast<uint8_t*>(av_malloc(static_cast<size_t>(kAvioBufferSize)));
-    if (input_buffer == nullptr) {
-      return false;
-    }
-
-    AVIOContext* input_io = avio_alloc_context(input_buffer,
-                                               kAvioBufferSize,
-                                               0,
-                                               &input_mem,
-                                               &Reader::read,
-                                               nullptr,
-                                               &Reader::seek);
-    if (input_io == nullptr) {
-      av_free(input_buffer);
-      return false;
-    }
-    ScopeGuard input_io_guard([&input_io] {
-      av_freep(&input_io->buffer);
-      avio_context_free(&input_io);
-    });
-
-    AVFormatContext* input_format = avformat_alloc_context();
-    if (input_format == nullptr) {
-      return false;
-    }
-    ScopeGuard input_format_guard(
-        [&input_format] { avformat_close_input(&input_format); });
-
-    input_format->pb = input_io;
-    input_format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    if (avformat_open_input(&input_format, nullptr, nullptr, nullptr) < 0 ||
-        avformat_find_stream_info(input_format, nullptr) < 0) {
+    MemoryMediaInput input(video_data);
+    if (!input.open()) {
       LOG(ERROR) << "MemoryVideoAudioWriter: failed to open encoded video";
       return false;
     }
+    AVFormatContext* input_format = input.format();
 
     const int32_t input_video_index = av_find_best_stream(
         input_format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);

@@ -25,6 +25,8 @@ limitations under the License.
 
 namespace xllm {
 
+enum class MediaBackend { CPU, DEVICE };
+
 class JsonReader;
 
 class MultimodalConfig final {
@@ -67,6 +69,7 @@ class MultimodalConfig final {
          "audio_max_decode_duration_s",
          "video_decode_max_mib",
          "video_decode_total_mib",
+         "media_backend",
          "embedding_receive_pool_size",
          "embedding_send_pool_size",
          "embedding_control_port",
@@ -110,6 +113,13 @@ class MultimodalConfig final {
   PROPERTY(int32_t, audio_max_decode_duration_s) = 600;
   PROPERTY(int32_t, video_decode_max_mib) = 1536;
   PROPERTY(int32_t, video_decode_total_mib) = 2560;
+
+  PROPERTY(std::string, media_backend) = "cpu";
+  MediaBackend media_backend_type() const {
+    return media_backend() == "device" ? MediaBackend::DEVICE
+                                       : MediaBackend::CPU;
+  }
+  static constexpr int64_t kMediaBudgetBytes = 512LL * 1024 * 1024;
 
   PROPERTY(int64_t, embedding_send_pool_size) = 4096;
   PROPERTY(int64_t, embedding_delivery_max_inflight_deliveries) = 4096;

@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@ namespace xllm {
 struct MMInputItem;
 class BinaryPayload;
 class MMInput;
+class MediaCodec;
 
 class MMHandlerBase {
  public:
@@ -76,7 +78,7 @@ class ImageHandler : public MMHandlerBase {
 class VideoHandler : public MMHandlerBase {
  public:
   explicit VideoHandler(VideoFrameSelector select_frames = {});
-  ~VideoHandler() = default;
+  ~VideoHandler() override;
 
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
@@ -86,6 +88,7 @@ class VideoHandler : public MMHandlerBase {
  private:
   std::string dataurl_prefix_{"data:video"};
   VideoFrameSelector select_frames_;
+  std::shared_ptr<MediaCodec> codec_;
 };
 
 class AudioHandler : public MMHandlerBase {
@@ -113,7 +116,7 @@ class MMHandlerSet {
                     const BinaryPayload& payload);
 
  private:
-  std::unordered_map<std::string, std::unique_ptr<MMHandlerBase>> handlers_;
+  std::unordered_map<std::string, std::shared_ptr<MMHandlerBase>> handlers_;
 };
 
 }  // namespace xllm
