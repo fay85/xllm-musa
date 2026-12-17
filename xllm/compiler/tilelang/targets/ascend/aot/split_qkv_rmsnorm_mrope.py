@@ -87,6 +87,11 @@ class SplitQkvRmsnormMropeKernel(TilelangKernel):
             raise ValueError(f"split_qkv_rmsnorm_mrope only supports dtype={DEFAULT_DTYPE}, got {dtype}")
         _validate_head_spec(head_size=head_size, rope_dim=rope_dim)
         _validate_specialization_num_tokens(num_tokens)
+        if not tilelang.utils.target.check_npu_availability():
+            raise RuntimeError(
+                "split_qkv_rmsnorm_mrope AOT requires a visible NPU to prevent unsafe UB reuse. "
+                "Check that torch.npu.is_available() returns True in the build worker."
+            )
         tilelang.disable_cache()
         vec_core_num = detect_vec_core_num()
         tilelang_kernel = build_split_qkv_rmsnorm_mrope_kernel(
