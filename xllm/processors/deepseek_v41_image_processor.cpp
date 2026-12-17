@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/util/threadpool.h"
 #include "core/util/utils.h"
 #include "processors/deepseek_v41_prompt_processor.h"
 #include "processors/transforms.h"
@@ -254,24 +255,45 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
     const int64_t patch_elems = channels * p * p;
     const int64_t c_stride_dst = p * p;
     const int64_t src_hw = fit_h * fit_w;
+    const c10::BFloat16* __restrict__ lut_ptr = kNormLut.data();
     for (int64_t py = 0; py < n_vit_h; ++py) {
       const int64_t y0 = py * p;
+      const bool y_interior = (y0 >= top) && (y0 + p <= top + fit_h);
       for (int64_t px = 0; px < n_vit_w; ++px) {
         const int64_t x0 = px * p;
-        c10::BFloat16* patch_dst = dst + (py * n_vit_w + px) * patch_elems;
-        for (int64_t c = 0; c < channels; ++c) {
-          const uint8_t* src_c = src + c * src_hw;
-          c10::BFloat16* dst_c = patch_dst + c * c_stride_dst;
-          for (int64_t dy = 0; dy < p; ++dy) {
-            const int64_t sy = y0 + dy - top;
-            c10::BFloat16* dst_row = dst_c + dy * p;
-            if (sy < 0 || sy >= fit_h) {
-              for (int64_t dx = 0; dx < p; ++dx) dst_row[dx] = pad_val;
-            } else {
-              const uint8_t* src_row = src_c + sy * fit_w;
+        c10::BFloat16* __restrict__ patch_dst =
+            dst + (py * n_vit_w + px) * patch_elems;
+        if (y_interior && x0 >= left && x0 + p <= left + fit_w) {
+          const int64_t sy0 = y0 - top;
+          const int64_t sx0 = x0 - left;
+          for (int64_t c = 0; c < channels; ++c) {
+            const uint8_t* __restrict__ src_c =
+                src + c * src_hw + sy0 * fit_w + sx0;
+            c10::BFloat16* __restrict__ dst_c = patch_dst + c * c_stride_dst;
+            for (int64_t dy = 0; dy < p; ++dy) {
+              const uint8_t* __restrict__ src_row = src_c + dy * fit_w;
+              c10::BFloat16* __restrict__ dst_row = dst_c + dy * p;
               for (int64_t dx = 0; dx < p; ++dx) {
-                const int64_t sx = x0 + dx - left;
-                dst_row[dx] = (sx >= 0 && sx < fit_w) ? kNormLut[src_row[sx]] : pad_val;
+                dst_row[dx] = lut_ptr[src_row[dx]];
+              }
+            }
+          }
+        } else {
+          for (int64_t c = 0; c < channels; ++c) {
+            const uint8_t* __restrict__ src_c = src + c * src_hw;
+            c10::BFloat16* __restrict__ dst_c = patch_dst + c * c_stride_dst;
+            for (int64_t dy = 0; dy < p; ++dy) {
+              const int64_t sy = y0 + dy - top;
+              c10::BFloat16* __restrict__ dst_row = dst_c + dy * p;
+              if (sy < 0 || sy >= fit_h) {
+                for (int64_t dx = 0; dx < p; ++dx) dst_row[dx] = pad_val;
+              } else {
+                const uint8_t* __restrict__ src_row = src_c + sy * fit_w;
+                for (int64_t dx = 0; dx < p; ++dx) {
+                  const int64_t sx = x0 + dx - left;
+                  dst_row[dx] =
+                      (sx >= 0 && sx < fit_w) ? lut_ptr[src_row[sx]] : pad_val;
+                }
               }
             }
           }
@@ -329,15 +351,15 @@ bool DeepseekV41ImageProcessor::process(
     return true;
   }
   std::vector<torch::Tensor> pvs(n), grids(n);
-  std::vector<std::future<void>> futs;
-  futs.reserve(n - 1);
+  static ThreadPool kImageProcPool(16, /*cpu_binding=*/false, "V41ImageProc");
+  TaskGroup img_group(n - 1);
   for (size_t i = 1; i < n; ++i) {
-    futs.push_back(std::async(std::launch::async, [&, i]() {
+    kImageProcPool.schedule(img_group.wrap([&, i]() {
       process_image(images[i], pvs[i], grids[i]);
     }));
   }
   process_image(images[0], pvs[0], grids[0]);
-  for (auto& f : futs) f.get();
+  img_group.wait();
   output_items.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     output_items.emplace_back(

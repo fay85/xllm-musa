@@ -31,6 +31,10 @@ struct ModelOutput {
   std::optional<DraftProposal> draft_proposal;
   // Optional confidence-head probabilities for adaptive draft-prefix pruning.
   torch::Tensor draft_confidence_probs;
+  // Optional sparse top-K proposal distribution [B, n_spec, K] for lossless
+  // stochastic speculative draft verification (zero full-vocab AllGather).
+  torch::Tensor sparse_target_ids;
+  torch::Tensor sparse_target_probs;
   // [num_tokens, hidden_size]
   torch::Tensor hidden_states;
   // [num_tokens, hidden_size]
@@ -39,6 +43,9 @@ struct ModelOutput {
   torch::Tensor aux_hidden_states;
   // Wave 5Q-2: Precomputed greedy argmax token IDs captured inside decode_graph.
   torch::Tensor precomputed_greedy_tokens;
+  // Wave 2 D3: Precomputed local-shard LM-head logits [M, vocab_local] BF16
+  // captured inside decode_graph to eliminate double 129K lm_head GEMM on non-greedy.
+  torch::Tensor precomputed_local_logits;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
 

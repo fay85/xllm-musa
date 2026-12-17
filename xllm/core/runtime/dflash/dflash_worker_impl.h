@@ -31,6 +31,9 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "framework/sampling/draft_proposal.h"
 #include "runtime/draft_model_spec_worker_impl.h"
+#if defined(USE_MUSA)
+#include "core/layers/musa/deepseek_v41/sample_verify_graph.h"
+#endif
 #include "runtime/llm_worker_impl.h"
 #include "util/utils.h"
 
@@ -142,6 +145,10 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
     DraftProposal proposal;
     // DSpark ConfidenceHead output for adaptive pruning; empty otherwise.
     torch::Tensor confidence_probs;
+    // Optional sparse top-K draft proposal distribution [B, n_spec, K_d] for
+    // lossless stochastic speculative verification.
+    torch::Tensor sparse_draft_ids;
+    torch::Tensor sparse_draft_probs;
     std::vector<torch::Tensor> retained_tensors;
     // No-sync draft inputs must outlive validation's stream sync.
     std::vector<std::shared_ptr<ForwardInput>> retained_inputs;
@@ -270,7 +277,9 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                         const DraftProposal& draft_proposal,
                         const ForwardOutput& target_output,
                         int32_t effective_val_tokens,
-                        const std::vector<int32_t>& per_seq_val_tokens);
+                        const std::vector<int32_t>& per_seq_val_tokens,
+                        const torch::Tensor& sparse_draft_ids = torch::Tensor(),
+                        const torch::Tensor& sparse_draft_probs = torch::Tensor());
 
   // Adaptive-speculative helper: run controller on draft acceptance
   // probabilities (ConfidenceHead output if available, sampler-gathered probs
@@ -356,6 +365,20 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   torch::Tensor last_step_val_positions_;
   int64_t tree_b_stat_wins_ = 0;
   int64_t tree_b_stat_toks_ = 0;
+#if defined(USE_MUSA)
+  torch::Tensor prepare_w5_penalty_table_for_step(
+      const SamplingParameters& sp,
+      int64_t batch_size,
+      int64_t v_local,
+      int64_t vocab_offset,
+      const torch::Device& dev);
+  layer::DeepseekV41SampleVerifyGraph sample_verify_graph_;
+  bool last_step_deferred_emb_copy_ = false;
+  torch::Tensor penalty_table_;
+  torch::Tensor last_step_penalty_slots_dev_;
+  torch::Tensor w5_slot_pin_ring_[8];
+  uint32_t w5_slot_pin_seq_ = 0;
+#endif
 };
 
 }  // namespace xllm

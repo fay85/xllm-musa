@@ -428,7 +428,8 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     double limit,
     double down_input_scale,
     int64_t alignment,
-    const torch::Tensor& live_m) {
+    const torch::Tensor& live_m,
+    const torch::Tensor& out_buf) {
   CHECK_EQ(input.dim(), 2);
   CHECK_EQ(weight.dim(), 3);
   CHECK_EQ(labels.dim(), 1);
@@ -472,12 +473,31 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_GU_16_SM_MULT");
     return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
   }();
+  static const int64_t w10b_ragged16_max_padded = []() {
+    const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_16_MAX_PADDED");
+    return (p && p[0]) ? std::max<int64_t>(1360, std::stoll(p)) : int64_t{2048};
+  }();
   const int64_t sm_cnt =
-      (use_dyn && alignment == 16 && input.size(0) <= 1360)
+      (use_dyn && alignment == 16 && input.size(0) <= w10b_ragged16_max_padded)
           ? (base_sm * w10b_gu16_sm_mult)
           : base_sm;
-  auto out = torch::empty({input.size(0), weight.size(1) / 2},
-                          input.options().dtype(torch::kFloat8_e4m3fn));
+  if (sm_cnt > base_sm && input.size(0) > 1360) {
+    LOG_FIRST_N(INFO, 2) << "V41_W5P_W10B_GU16_SM_MULT_EXTENDED padded="
+                         << input.size(0) << " sm_cnt=" << sm_cnt;
+  }
+  torch::Tensor out;
+  if (out_buf.defined()) {
+    CHECK_EQ(out_buf.device(), input.device());
+    CHECK_EQ(out_buf.scalar_type(), torch::kFloat8_e4m3fn);
+    CHECK_EQ(out_buf.dim(), 2);
+    CHECK_EQ(out_buf.size(0), input.size(0));
+    CHECK_EQ(out_buf.size(1), weight.size(1) / 2);
+    CHECK(out_buf.is_contiguous());
+    out = out_buf;
+  } else {
+    out = torch::empty({input.size(0), weight.size(1) / 2},
+                       input.options().dtype(torch::kFloat8_e4m3fn));
+  }
   TvmffiStreamGuard stream(input.device());
   if (use_dyn) {
     const ffi::Function run =
@@ -515,7 +535,8 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& labels,
                                              const std::string& directory,
                                              int64_t alignment,
-                                             const torch::Tensor& live_m) {
+                                             const torch::Tensor& live_m,
+                                             const torch::Tensor& out_buf) {
   CHECK_EQ(input.dim(), 2);
   CHECK_EQ(weight.dim(), 3);
   CHECK_EQ(labels.dim(), 1);
@@ -559,12 +580,31 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
       const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_DN_16_SM_MULT");
       return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
     }();
+    static const int64_t w10b_ragged16_max_padded = []() {
+      const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_16_MAX_PADDED");
+      return (p && p[0]) ? std::max<int64_t>(1360, std::stoll(p)) : int64_t{2048};
+    }();
     const int64_t sm_cnt =
-        (use_dyn && alignment == 16 && input.size(0) <= 1360)
+        (use_dyn && alignment == 16 && input.size(0) <= w10b_ragged16_max_padded)
             ? (base_sm * w10b_dn16_sm_mult)
             : base_sm;
-    auto out = torch::empty({input.size(0), weight.size(1)},
-                            input.options().dtype(torch::kBFloat16));
+    if (sm_cnt > base_sm && input.size(0) > 1360) {
+      LOG_FIRST_N(INFO, 2) << "V41_W5P_W10B_DN16_SM_MULT_EXTENDED padded="
+                           << input.size(0) << " sm_cnt=" << sm_cnt;
+    }
+    torch::Tensor out;
+    if (out_buf.defined()) {
+      CHECK_EQ(out_buf.device(), input.device());
+      CHECK_EQ(out_buf.scalar_type(), torch::kBFloat16);
+      CHECK_EQ(out_buf.dim(), 2);
+      CHECK_EQ(out_buf.size(0), input.size(0));
+      CHECK_EQ(out_buf.size(1), weight.size(1));
+      CHECK(out_buf.is_contiguous());
+      out = out_buf;
+    } else {
+      out = torch::empty({input.size(0), weight.size(1)},
+                         input.options().dtype(torch::kBFloat16));
+    }
     TvmffiStreamGuard stream(input.device());
     if (use_dyn) {
       const ffi::Function run =

@@ -90,7 +90,8 @@ class MusaCustomAllReduce {
       torch::Tensor& packed_in,
       torch::Tensor& prev_out,
       torch::Tensor& tokens_out,
-      int64_t step_col);
+      int64_t step_col,
+      const torch::Tensor& skip_flag = torch::Tensor());
 
   std::optional<torch::Tensor> pair_allreduce_add(
       const torch::Tensor& input,
@@ -220,7 +221,8 @@ bool musa_allgather_argmax_custom(
     torch::Tensor& packed_in,
     torch::Tensor& prev_out,
     torch::Tensor& tokens_out,
-    int64_t step_col);
+    int64_t step_col,
+    const torch::Tensor& skip_flag = torch::Tensor());
 
 std::optional<std::pair<torch::Tensor, torch::Tensor>> musa_w4a8_combine_ar_mhc_custom(
     ProcessGroup* process_group,

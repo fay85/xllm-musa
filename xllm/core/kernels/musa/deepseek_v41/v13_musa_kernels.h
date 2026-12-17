@@ -372,8 +372,10 @@ torch::Tensor v13_w8o_linear_scatter_starts(
     int64_t per_req_q);
 
 // Wave 5I: 1-block-per-row local vocab shard argmax -> packed [M, 4] int32 (float_bits, global_idx, 0, 0)
-torch::Tensor v13_local_argmax_pack_bf16(const torch::Tensor& local_logits,
-                                         int64_t vocab_offset);
+torch::Tensor v13_local_argmax_pack_bf16(
+    const torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    const torch::Tensor& skip_flag = torch::Tensor());
 
 void v13_dspark_reduce_tp_argmax_packed(
     const torch::Tensor& gathered_packed,
@@ -828,7 +830,10 @@ v13_merge_topk_topp_sample(
     const torch::Tensor& do_sample,
     const torch::Tensor& uniform_rand);
 
-// Fused sparse speculative rejection verify (exact for greedy draft_probs=None).
+// Fused sparse speculative rejection verify.
+// Supports both greedy draft (draft_sparse_ids empty: p_acc = p_t(dt)) and
+// lossless stochastic draft (draft_sparse_ids/probs [B, n_spec, K_d]:
+// p_acc = min(1, p_t(dt)/q_d(dt)), residual = norm(max(0, p_t - q_d))).
 // Inputs: draft_token_ids [B, n_spec] int64, sparse_ids [B, n_spec+1, K] int32,
 // sparse_probs [B, n_spec+1, K] fp32, bonus_token_ids [B, 1] int64,
 // do_sample [B] bool, u_acc [B, n_spec] fp32, u_rec [B, n_spec] fp32.
@@ -840,6 +845,158 @@ torch::Tensor v13_sparse_rejection_verify(
     const torch::Tensor& bonus_token_ids,
     const torch::Tensor& do_sample,
     const torch::Tensor& u_acc,
-    const torch::Tensor& u_rec);
+    const torch::Tensor& u_rec,
+    const torch::Tensor& draft_sparse_ids = torch::Tensor(),
+    const torch::Tensor& draft_sparse_probs = torch::Tensor());
+
+// Lossless non-greedy sparse Tree-2B / Tree-2L rejection verification.
+// Uses exact coupled division-free 2-child sampling (u < p(a) -> A;
+// b != a && u < p(a) + p(b) -> B; else norm(p(x) * 1[x not in {a, b}])) and
+// emits exact bwin codes {0, 2, 3, 13, 14, 23} + embeddings_inout row copies
+// matching deepseek_v4_tree_2b_greedy_verify_tokens 1-to-1.
+// `is_tree_2l_override`: <0 uses w10e_tree_2l_active_for_batch(B, Q); 0/1 forces mode.
+torch::Tensor v13_sparse_tree_2b_rejection_verify(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& positions,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& u_acc,
+    const torch::Tensor& u_rec,
+    torch::Tensor& branch_b_win_out,
+    torch::Tensor& embeddings_inout,
+    int32_t is_tree_2l_override = -1);
+
+// Wave 4D: expose W10E Tree-2L batch/Q activation check for SampleVerifyGraph.
+int32_t v13_w10e_tree_2l_active_for_batch(int64_t B, int64_t Q);
+
+// Wave 4D: Zero-allocation static-output kernels for SampleVerifyGraph (Philox-4x32-10 TP8 RNG).
+void v13_local_topk_temp_bf16_out(
+    torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& temperatures,
+    torch::Tensor& packed_out);
+
+// Wave 5D: GPU-resident local-shard penalty table kernels.
+// `penalty_table` is [max_slots, V_local] int16 storing uint16 counts
+// (0=unseen, 1=prompt-only count=0, 2..65535=generated count=e-1).
+void v13_w5_penalty_table_init_slots(
+    torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids,
+    const torch::Tensor& init_mask,
+    const torch::Tensor& unique_token_ids,
+    const torch::Tensor& unique_token_counts,
+    const torch::Tensor& unique_token_ids_lens,
+    int64_t B,
+    int64_t vocab_offset);
+
+void v13_local_penalty_topk_table_bf16_out(
+    torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids_b,
+    const torch::Tensor& freq_pen_b,
+    const torch::Tensor& pres_pen_b,
+    const torch::Tensor& rep_pen_b,
+    const torch::Tensor& temperatures,
+    int64_t B,
+    int64_t Q,
+    torch::Tensor& packed_out);
+
+void v13_w5_penalty_table_update_accepted(
+    torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids_b,
+    const torch::Tensor& next_tokens_2d,
+    int64_t B,
+    int64_t Q,
+    int64_t vocab_offset);
+
+// Wave 5D: Pack GPU-resident seq-level SamplingParameters directly into static
+// SampleVerifyGraph device buffers in 1 single kernel (~3 us, zero D2H / H2D).
+void v13_w5_svg_pack_params(
+    const torch::Tensor& top_k_b,
+    const torch::Tensor& top_p_b,
+    const torch::Tensor& temps_b,
+    const torch::Tensor& do_sample_b,
+    const torch::Tensor& freq_b,
+    const torch::Tensor& pres_b,
+    const torch::Tensor& rep_b,
+    const torch::Tensor& slot_b,
+    int64_t B,
+    int64_t Q,
+    int64_t k_pad,
+    int64_t pen_max_slots,
+    uint32_t seed_lo,
+    uint32_t seed_hi,
+    uint32_t step_lo,
+    uint32_t step_hi,
+    int32_t is_tree_2l,
+    torch::Tensor& out_top_k,
+    torch::Tensor& out_top_p,
+    torch::Tensor& out_temps,
+    torch::Tensor& out_rng_meta,
+    torch::Tensor& out_ds_m,
+    torch::Tensor& out_ds_b,
+    torch::Tensor& out_freq_b,
+    torch::Tensor& out_pres_b,
+    torch::Tensor& out_rep_b,
+    torch::Tensor& out_slot_b);
+
+void v13_merge_topk_topp_sample_philox_out(
+    const torch::Tensor& gathered,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& rng_meta,
+    torch::Tensor& out_next_tokens,
+    torch::Tensor& out_sparse_ids,
+    torch::Tensor& out_sparse_probs);
+
+void v13_sparse_tree_2b_rejection_verify_philox_out(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& positions,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& rng_meta,
+    torch::Tensor& out_next_tokens,
+    torch::Tensor& out_branch_b_win);
+
+// Apply Tree-2B/Tree-2L embedding row copies when any branch B won (bwin >= 2).
+void v13_apply_tree_2b_emb_copy(
+    torch::Tensor& embeddings_inout,
+    const torch::Tensor& branch_b_win,
+    int32_t Q);
+
+// Unit-test helper: generate `count` Philox-4x32-10 uniforms in [0, 1).
+torch::Tensor v13_w4_philox_u01_batch(
+    const torch::Tensor& rng_meta,
+    int64_t count,
+    uint32_t stream_tag);
+
+// Wave 4D: Fused 1-launch graph input copy+pad+ring kernels (0 allocations).
+bool v13_w4_decode_graph_update_inputs(
+    torch::Tensor& dst_tokens,
+    const torch::Tensor& src_tokens,
+    torch::Tensor& dst_positions,
+    const torch::Tensor& src_positions,
+    torch::Tensor& dst_swa_table,
+    const torch::Tensor& src_swa_table,
+    torch::Tensor& dst_ratio1_table,
+    const torch::Tensor& src_ratio1_table,
+    torch::Tensor& dst_ratio2_table,
+    const torch::Tensor& src_ratio2_table);
+
+bool v13_w4_draft_graph_update_inputs(
+    torch::Tensor& dst_tokens,
+    const torch::Tensor& src_tokens,
+    torch::Tensor& dst_positions,
+    const torch::Tensor& src_positions,
+    torch::Tensor& dst_table,
+    const torch::Tensor& src_table,
+    torch::Tensor& dst_prev_ctx,
+    const std::vector<int64_t>& prev_contexts);
 
 }  // namespace xllm::kernel::musa

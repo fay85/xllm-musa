@@ -20,8 +20,12 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <vector>
+
+#include "core/util/threadpool.h"
 
 namespace xllm::transforms {
 
@@ -103,13 +107,14 @@ inline uint8_t clip8(int32_t acc) {
   return static_cast<uint8_t>(idx);
 }
 
-void pil_horizontal(const uint8_t* src,
-                    uint8_t* dst,
-                    int64_t rows,
-                    int64_t in_w,
-                    int64_t out_w,
-                    const PilCoeffs& cf) {
-  for (int64_t y = 0; y < rows; ++y) {
+void pil_horizontal_rows(const uint8_t* src,
+                         uint8_t* dst,
+                         int64_t y_begin,
+                         int64_t y_end,
+                         int64_t in_w,
+                         int64_t out_w,
+                         const PilCoeffs& cf) {
+  for (int64_t y = y_begin; y < y_end; ++y) {
     const uint8_t* row = src + y * in_w;
     uint8_t* drow = dst + y * out_w;
     for (int64_t xx = 0; xx < out_w; ++xx) {
@@ -125,25 +130,56 @@ void pil_horizontal(const uint8_t* src,
   }
 }
 
+void pil_vertical_rows(const uint8_t* src,
+                       uint8_t* dst,
+                       int64_t yy_begin,
+                       int64_t yy_end,
+                       int64_t width,
+                       int64_t in_stride,
+                       const PilCoeffs& cf) {
+  constexpr int64_t kTile = 64;
+  int32_t acc_tile[kTile];
+  const int32_t init_acc = 1 << (kPrecBits - 1);
+  for (int64_t yy = yy_begin; yy < yy_end; ++yy) {
+    const int32_t ymin = cf.bounds[yy * 2];
+    const int32_t ymax = cf.bounds[yy * 2 + 1];
+    const int32_t* k = &cf.k[yy * cf.ksize];
+    uint8_t* drow = dst + yy * width;
+    for (int64_t x0 = 0; x0 < width; x0 += kTile) {
+      const int64_t tile = std::min<int64_t>(kTile, width - x0);
+      for (int64_t t = 0; t < tile; ++t) {
+        acc_tile[t] = init_acc;
+      }
+      for (int32_t y = 0; y < ymax; ++y) {
+        const uint8_t* srow = src + (ymin + y) * in_stride + x0;
+        const int32_t ky = k[y];
+        for (int64_t t = 0; t < tile; ++t) {
+          acc_tile[t] += static_cast<int32_t>(srow[t]) * ky;
+        }
+      }
+      for (int64_t t = 0; t < tile; ++t) {
+        drow[x0 + t] = clip8(acc_tile[t]);
+      }
+    }
+  }
+}
+
+void pil_horizontal(const uint8_t* src,
+                    uint8_t* dst,
+                    int64_t rows,
+                    int64_t in_w,
+                    int64_t out_w,
+                    const PilCoeffs& cf) {
+  pil_horizontal_rows(src, dst, 0, rows, in_w, out_w, cf);
+}
+
 void pil_vertical(const uint8_t* src,
                   uint8_t* dst,
                   int64_t out_h,
                   int64_t width,
                   int64_t in_stride,
                   const PilCoeffs& cf) {
-  for (int64_t yy = 0; yy < out_h; ++yy) {
-    const int32_t ymin = cf.bounds[yy * 2];
-    const int32_t ymax = cf.bounds[yy * 2 + 1];
-    const int32_t* k = &cf.k[yy * cf.ksize];
-    uint8_t* drow = dst + yy * width;
-    for (int64_t x = 0; x < width; ++x) {
-      int32_t acc = 1 << (kPrecBits - 1);
-      for (int32_t y = 0; y < ymax; ++y) {
-        acc += static_cast<int32_t>(src[(ymin + y) * in_stride + x]) * k[y];
-      }
-      drow[x] = clip8(acc);
-    }
-  }
+  pil_vertical_rows(src, dst, 0, out_h, width, in_stride, cf);
 }
 
 }  // namespace
@@ -179,12 +215,115 @@ torch::Tensor resize_pil_bicubic(const torch::Tensor& image,
   uint8_t* dst = out.data_ptr<uint8_t>();
   const bool need_horizontal = out_w != in_w;
   const bool need_vertical = out_h != in_h;
-  if (need_horizontal) {
+  static const bool parallel_resize = []() {
+    const char* v = std::getenv("XLLM_VLM_PARALLEL_RESIZE");
+    return v == nullptr || std::string_view(v) != "0";
+  }();
+  const bool use_parallel =
+      parallel_resize && channels > 1 && (channels * in_h * in_w >= 65536);
+  if (use_parallel) {
+    static ::xllm::ThreadPool kResizePool(
+        24, /*cpu_binding=*/false, "PilResize");
+    if (need_horizontal && need_vertical) {
+      const PilCoeffs ch = precompute_pil_coeffs(static_cast<int32_t>(in_w),
+                                                 static_cast<int32_t>(out_w));
+      const PilCoeffs cv = precompute_pil_coeffs(static_cast<int32_t>(in_h),
+                                                 static_cast<int32_t>(out_h));
+      const size_t plane_temp = static_cast<size_t>(in_h) * out_w;
+      std::vector<uint8_t> temp(static_cast<size_t>(channels) * plane_temp);
+      const int64_t h_strips = in_h >= 256 ? 2 : 1;
+      const int64_t total_h_tasks = channels * h_strips;
+      {
+        ::xllm::TaskGroup h_group(static_cast<size_t>(total_h_tasks - 1));
+        int64_t task_idx = 0;
+        for (int64_t c = 0; c < channels; ++c) {
+          for (int64_t s = 0; s < h_strips; ++s) {
+            const int64_t y0 = (in_h * s) / h_strips;
+            const int64_t y1 = (in_h * (s + 1)) / h_strips;
+            if (task_idx == 0) {
+              ++task_idx;
+              continue;
+            }
+            ++task_idx;
+            kResizePool.schedule(h_group.wrap([&, c, y0, y1]() {
+              pil_horizontal_rows(src + c * in_h * in_w,
+                                  temp.data() + static_cast<size_t>(c) * plane_temp,
+                                  y0,
+                                  y1,
+                                  in_w,
+                                  out_w,
+                                  ch);
+            }));
+          }
+        }
+        pil_horizontal_rows(src, temp.data(), 0, in_h / h_strips, in_w, out_w, ch);
+        h_group.wait();
+      }
+      const int64_t v_strips = out_h >= 256 ? 2 : 1;
+      const int64_t total_v_tasks = channels * v_strips;
+      {
+        ::xllm::TaskGroup v_group(static_cast<size_t>(total_v_tasks - 1));
+        int64_t task_idx = 0;
+        for (int64_t c = 0; c < channels; ++c) {
+          for (int64_t s = 0; s < v_strips; ++s) {
+            const int64_t y0 = (out_h * s) / v_strips;
+            const int64_t y1 = (out_h * (s + 1)) / v_strips;
+            if (task_idx == 0) {
+              ++task_idx;
+              continue;
+            }
+            ++task_idx;
+            kResizePool.schedule(v_group.wrap([&, c, y0, y1]() {
+              pil_vertical_rows(temp.data() + static_cast<size_t>(c) * plane_temp,
+                                dst + c * out_h * out_w,
+                                y0,
+                                y1,
+                                out_w,
+                                out_w,
+                                cv);
+            }));
+          }
+        }
+        pil_vertical_rows(
+            temp.data(), dst, 0, out_h / v_strips, out_w, out_w, cv);
+        v_group.wait();
+      }
+    } else if (need_horizontal) {
+      const PilCoeffs ch = precompute_pil_coeffs(static_cast<int32_t>(in_w),
+                                                 static_cast<int32_t>(out_w));
+      ::xllm::TaskGroup h_group(static_cast<size_t>(channels - 1));
+      for (int64_t c = 1; c < channels; ++c) {
+        kResizePool.schedule(h_group.wrap([&, c]() {
+          pil_horizontal(src + c * in_h * in_w,
+                         dst + c * in_h * out_w,
+                         in_h,
+                         in_w,
+                         out_w,
+                         ch);
+        }));
+      }
+      pil_horizontal(src, dst, in_h, in_w, out_w, ch);
+      h_group.wait();
+    } else {
+      const PilCoeffs cv = precompute_pil_coeffs(static_cast<int32_t>(in_h),
+                                                 static_cast<int32_t>(out_h));
+      ::xllm::TaskGroup v_group(static_cast<size_t>(channels - 1));
+      for (int64_t c = 1; c < channels; ++c) {
+        kResizePool.schedule(v_group.wrap([&, c]() {
+          pil_vertical(src + c * in_h * in_w,
+                       dst + c * out_h * out_w,
+                       out_h,
+                       in_w,
+                       in_w,
+                       cv);
+        }));
+      }
+      pil_vertical(src, dst, out_h, in_w, in_w, cv);
+      v_group.wait();
+    }
+  } else if (need_horizontal) {
     const PilCoeffs ch = precompute_pil_coeffs(static_cast<int32_t>(in_w),
                                                static_cast<int32_t>(out_w));
-    // Reuse one channel-sized scratch buffer. Allocating all channels up front
-    // multiplies peak memory by `channels` for large source images, while the
-    // horizontal pass can be completed one channel at a time.
     std::vector<uint8_t> temp(static_cast<size_t>(in_h) * out_w);
     if (need_vertical) {
       const PilCoeffs cv = precompute_pil_coeffs(static_cast<int32_t>(in_h),
@@ -198,8 +337,7 @@ torch::Tensor resize_pil_bicubic(const torch::Tensor& image,
     } else {
       for (int64_t c = 0; c < channels; ++c) {
         pil_horizontal(
-            src + c * in_h * in_w, temp.data(), in_h, in_w, out_w, ch);
-        std::memcpy(dst + c * in_h * out_w, temp.data(), temp.size());
+            src + c * in_h * in_w, dst + c * in_h * out_w, in_h, in_w, out_w, ch);
       }
     }
   } else {

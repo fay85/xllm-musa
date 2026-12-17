@@ -622,16 +622,29 @@ class DeepseekV41Attention final {
           util::get_bool_env("XLLM_DSV41_W9X_FUSE_PF_QAKV_AG", false);
       torch::Tensor qr_c = qr_local.contiguous();
       torch::Tensor kv_c = kv_local.contiguous();
-      if (w9_pf_ipc && w9x_fuse_qakv_ag &&
+      if (w9x_fuse_qakv_ag &&
+          qr_c.size(0) == kv_c.size(0) &&
           qr_c.scalar_type() == torch::kBFloat16 &&
           kv_c.scalar_type() == torch::kBFloat16 &&
-          (qr_c.size(1) % 8) == 0 && (kv_c.size(1) % 8) == 0 &&
-          static_cast<int64_t>(qr_c.nbytes() + kv_c.nbytes()) <= 1572864) {
+          (qr_c.size(1) % 8) == 0 && (kv_c.size(1) % 8) == 0) {
         torch::Tensor qk_cat = torch::cat({qr_c, kv_c}, 1).contiguous();
-        if (auto cag = musa_allgather_custom(tp_group, qk_cat)) {
-          torch::Tensor all_qk = cag->reshape({total, qk_cat.size(1)});
+        if (w9_pf_ipc &&
+            static_cast<int64_t>(qr_c.nbytes() + kv_c.nbytes()) <= 1572864) {
+          if (auto cag = musa_allgather_custom(tp_group, qk_cat)) {
+            torch::Tensor all_qk = cag->reshape({total, qk_cat.size(1)});
+            std::tie(qr_full, full_kv) =
+                kernel::musa::v13_w9x_split_2cols_bf16(all_qk, qr_c.size(1));
+          }
+        }
+        if (!qr_full.defined()) {
+          torch::Tensor all_qk =
+              tp_group->allgather_base_sync(qk_cat)
+                  .reshape({total, qk_cat.size(1)});
           std::tie(qr_full, full_kv) =
               kernel::musa::v13_w9x_split_2cols_bf16(all_qk, qr_c.size(1));
+          LOG_FIRST_N(INFO, 2)
+              << "V41_W5P_FUSED_MCCL_QAKV_AG_ACTIVE layer=" << config_.layer
+              << " total=" << total << " cols=" << qk_cat.size(1);
         }
       }
       if (!qr_full.defined()) {
@@ -791,8 +804,27 @@ class DeepseekV41Attention final {
           }
         }
         if (!shared.topk.defined() || shared.topk.size(0) != total) {
-          shared.topk = tp_group->allgather_base_sync(lt_c)
-                            .reshape({total, config_.index_topk});
+          static const bool w5p_mccl_topk_u16 =
+              util::get_bool_env("XLLM_DSV41_W5P_MCCL_TOPK_U16_AG", true);
+          if (w5p_mccl_topk_u16 && w9x_pf_topk_u16 && committed <= 65534 &&
+              lt_c.scalar_type() == torch::kInt32 && (lt_c.numel() % 4) == 0) {
+            torch::Tensor u16 =
+                kernel::musa::v13_w9x_pack_i32_to_u16(lt_c).contiguous();
+            // MCCL does not map at::kShort (kInt16); transport raw bytes as
+            // kUInt8 (mcclUint8) and reinterpret back to kInt16 bit-identically.
+            torch::Tensor all_u16 =
+                tp_group->allgather_base_sync(u16.view(torch::kUInt8))
+                    .contiguous()
+                    .view(torch::kInt16)
+                    .reshape({total, config_.index_topk});
+            shared.topk = kernel::musa::v13_w9x_unpack_u16_to_i32(all_u16);
+            LOG_FIRST_N(INFO, 2)
+                << "V41_W5P_MCCL_TOPK_U16_AG_ACTIVE layer=" << config_.layer
+                << " total=" << total << " committed=" << committed;
+          } else {
+            shared.topk = tp_group->allgather_base_sync(lt_c)
+                              .reshape({total, config_.index_topk});
+          }
         }
         shared.topk_layer = config_.layer;
       } else {
@@ -1164,7 +1196,7 @@ class DeepseekV41Attention final {
           config_.mode == DeepseekV41AttentionMode::SWA &&
           num_reqs >= 2 && num_reqs <= 32 &&
           !config_.decode_h8_sparse_library_path.empty() &&
-          hidden.size(0) > 0 && hidden.size(0) <= kDeepseekV41PrefillTileRows &&
+          hidden.size(0) > 0 && hidden.size(0) <= kDeepseekV41PrefillMaxRows &&
           swa_table.size(1) * cache.swa.size(1) >= config_.window;
       std::vector<int64_t> w_floors;
       if (can_batch_late_swa) {
@@ -3875,11 +3907,20 @@ class DeepseekV41Attention final {
                                   config_.ratio))  // W8O_DYN_VIS_C1B
                             : std::nullopt;
           (void)w5v_lazy_dv;
+          static const bool w6p_zc_comp_cat = util::get_bool_env(
+              "XLLM_DSV41_W6P_ZERO_COPY_COMPRESSED_CAT", false);
+          int64_t zc_head_pad = 0;
+          if (w6p_zc_comp_cat && !static_decode &&
+              !dynamic_visible.has_value() && committed > 0) {
+            zc_head_pad = config_.window +
+                          std::max<int64_t>(current_kv.size(0), config_.window);
+          }
           shared.key_read.emplace(shared.key,
                                   shared.key_table,
                                   committed,
                                   committed,
-                                  dynamic_visible);
+                                  dynamic_visible,
+                                  zc_head_pad);
           shared.index_read.emplace(shared.index,
                                     shared.index_table,
                                     committed,
@@ -4406,6 +4447,28 @@ class DeepseekV41Attention final {
       }
       return attended;
     }
+    torch::Tensor comp_padded_buf;
+    int64_t comp_head_pad = 0;
+    if (shared.decode_capacity == 0 && compressed.has_value() &&
+        shared.key_read.has_value() && shared.key_read->head_pad() > 0) {
+      musaStreamCaptureStatus cap_st = musaStreamCaptureStatusNone;
+      const bool capturing =
+          (musaStreamIsCapturing(
+               c10::musa::getCurrentMUSAStream(cache.swa.get_device()).stream(),
+               &cap_st) == musaSuccess) &&
+          (cap_st != musaStreamCaptureStatusNone);
+      if (!capturing) {
+        torch::Tensor cand_buf = shared.key_read->padded_buffer();
+        const int64_t cand_pad = shared.key_read->head_pad();
+        if (cand_buf.defined() &&
+            cand_buf.size(0) == cand_pad + compressed->size(0) &&
+            cand_buf.narrow(0, cand_pad, compressed->size(0)).data_ptr() ==
+                compressed->data_ptr()) {
+          comp_padded_buf = std::move(cand_buf);
+          comp_head_pad = cand_pad;
+        }
+      }
+    }
     const torch::Tensor attention =
         DeepseekV41PagedAttention(cache.swa,
                                   config_.window,
@@ -4427,7 +4490,9 @@ class DeepseekV41Attention final {
                 positions,
                 shared.swa_replay_start,
                 /*static_verify=*/shared.decode_capacity > 0,
-                prefill_query_offset);
+                prefill_query_offset,
+                comp_padded_buf,
+                comp_head_pad);
     return attention;
   }
 

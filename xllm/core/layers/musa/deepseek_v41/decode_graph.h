@@ -29,6 +29,7 @@ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/layers/musa/deepseek_v41/attention.h"
 #include "core/layers/musa/deepseek_v41/decode_capacity.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/layers/musa/deepseek_v41/graph_ring_table.h"
 #include "core/layers/musa/deepseek_v41/state_checkpoint.h"
 #include "core/platform/cuda/device_capture_lock.h"
@@ -61,8 +62,9 @@ class DeepseekV41DecodeGraph final {
  public:
   using Forward =
       std::function<torch::Tensor(const DeepseekV41DecodeInputs&, int64_t)>;
-  using ForwardGreedy = std::function<std::pair<torch::Tensor, torch::Tensor>(
-      const DeepseekV41DecodeInputs&, int64_t)>;
+  using ForwardGreedy = std::function<
+      std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>(
+          const DeepseekV41DecodeInputs&, int64_t)>;
 
   explicit DeepseekV41DecodeGraph(
       std::vector<int64_t> ratios,
@@ -77,14 +79,19 @@ class DeepseekV41DecodeGraph final {
         enable_3072_bucket_(enable_3072_bucket),
         enable_21504_bucket_(enable_21504_bucket),
         enable_41216_bucket_(enable_41216_bucket),
-        enable_long_buckets_(enable_long_buckets) {}
+        enable_long_buckets_(enable_long_buckets),
+        skip_33k_micro_([]() {
+          const char* e = std::getenv("XLLM_DSV41_SKIP_33K_MICRO_BUCKETS");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }()) {}
 
   int64_t capacity_for(int64_t length) const {
     return deepseek_v41_decode_capacity(length,
                                         enable_3072_bucket_,
                                         enable_21504_bucket_,
                                         enable_41216_bucket_,
-                                        enable_long_buckets_);
+                                        enable_long_buckets_,
+                                        skip_33k_micro_);
   }
 
   bool supports_length(int64_t length) const {
@@ -100,7 +107,8 @@ class DeepseekV41DecodeGraph final {
                                         enable_3072_bucket_,
                                         enable_21504_bucket_,
                                         enable_41216_bucket_,
-                                        enable_long_buckets_);
+                                        enable_long_buckets_,
+                                        skip_33k_micro_);
   }
 
   bool has_captured(const DeepseekV41DecodeInputs& input) const {
@@ -188,10 +196,40 @@ class DeepseekV41DecodeGraph final {
     return entry.output;
   }
 
-  std::pair<torch::Tensor, torch::Tensor> run_with_greedy(
+  const torch::Tensor& skip_greedy_flag() const { return skip_greedy_flag_; }
+
+  void ensure_skip_greedy_flag(const torch::Device& dev) {
+    if (!skip_greedy_flag_.defined()) {
+      skip_greedy_flag_ = torch::zeros(
+          {1}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+      last_skip_greedy_ = 0;
+    }
+  }
+
+  void set_skip_greedy_flag(bool skip, bool sync = false) {
+    const int32_t val = skip ? 1 : 0;
+    if (!sync && last_skip_greedy_ == val) {
+      return;
+    }
+    auto& pin = skip_pin_ring_[(skip_pin_seq_++) & 7u];
+    if (!pin.defined()) {
+      pin = torch::empty(
+          {1},
+          torch::TensorOptions()
+              .dtype(torch::kInt32)
+              .device(torch::kCPU)
+              .pinned_memory(true));
+    }
+    pin.data_ptr<int32_t>()[0] = val;
+    skip_greedy_flag_.copy_(pin, /*non_blocking=*/!sync);
+    last_skip_greedy_ = val;
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> run_with_greedy(
       const DeepseekV41DecodeInputs& input,
       bool replay_graph,
-      const ForwardGreedy& forward) {
+      const ForwardGreedy& forward,
+      bool skip_greedy = false) {
     const int64_t num_reqs = effective_num_reqs(input);
     CHECK_GE(input.tokens.numel(), 1);
     CHECK_LE(input.tokens.numel(), 384);
@@ -212,16 +250,20 @@ class DeepseekV41DecodeGraph final {
     }
     Entry& entry = *it->second;
     entry.last_used = ++use_counter_;
+    ensure_skip_greedy_flag(input.tokens.device());
     update(entry.input, input);
     if (!replay_graph) {
+      set_skip_greedy_flag(skip_greedy, /*sync=*/false);
       return forward(entry.input, capacity);
     }
     if (!entry.graph) {
+      set_skip_greedy_flag(false, /*sync=*/true);
       capture_greedy(entry, capacity, forward);
     }
+    set_skip_greedy_flag(skip_greedy, /*sync=*/false);
     const DeepseekV41ProfileRange range("V41/full_decode_graph_replay");
     entry.graph->replay();
-    return {entry.output, entry.greedy_output};
+    return {entry.output, entry.greedy_output, entry.local_logits_output};
   }
 
  private:
@@ -229,6 +271,8 @@ class DeepseekV41DecodeGraph final {
     DeepseekV41DecodeInputs input;
     torch::Tensor output;
     torch::Tensor greedy_output;
+    // Lightweight view into shared_local_logits_ (zero per-entry VRAM bloat).
+    torch::Tensor local_logits_output;
     // Destroy graph before its referenced inputs/output.
     std::unique_ptr<MusaGraphHandle> graph;
     uint64_t last_used = 0;
@@ -371,11 +415,18 @@ class DeepseekV41DecodeGraph final {
                          current.compressor_score_state.value());
       }
     }
-    target.tokens.copy_(source.tokens);
-    target.positions.copy_(source.positions);
-    deepseek_v41_copy_graph_ring_table(target.swa_table, source.swa_table);
-    copy_table(target.ratio1_table, source.ratio1_table);
-    copy_table(target.ratio2_table, source.ratio2_table);
+    if (!kernel::musa::v13_w4_decode_graph_update_inputs(
+            target.tokens, source.tokens,
+            target.positions, source.positions,
+            target.swa_table, source.swa_table,
+            target.ratio1_table, source.ratio1_table,
+            target.ratio2_table, source.ratio2_table)) {
+      target.tokens.copy_(source.tokens);
+      target.positions.copy_(source.positions);
+      deepseek_v41_copy_graph_ring_table(target.swa_table, source.swa_table);
+      copy_table(target.ratio1_table, source.ratio1_table);
+      copy_table(target.ratio2_table, source.ratio2_table);
+    }
     target.context_length = source.context_length;
     target.context_lengths = source.context_lengths;
     CHECK_EQ(target.engram_rows.size(), source.engram_rows.size());
@@ -523,9 +574,11 @@ class DeepseekV41DecodeGraph final {
       c10::StreamGuard guard(capture_stream.unwrap());
       torch::Tensor warmup_output;
       torch::Tensor warmup_greedy;
+      torch::Tensor warmup_local_logits;
       for (int32_t iteration = 0; iteration < 2; ++iteration) {
         auto checkpoint = snapshot(entry.input);
-        std::tie(warmup_output, warmup_greedy) = forward(entry.input, capacity);
+        std::tie(warmup_output, warmup_greedy, warmup_local_logits) =
+            forward(entry.input, capacity);
         checkpoint->restore();
         capture_stream.synchronize();
       }
@@ -533,8 +586,28 @@ class DeepseekV41DecodeGraph final {
       torch::Tensor static_greedy = warmup_greedy.defined()
                                         ? torch::empty_like(warmup_greedy)
                                         : torch::Tensor();
+      torch::Tensor static_local_logits;
+      if (warmup_local_logits.defined() && warmup_local_logits.dim() == 2 &&
+          warmup_local_logits.size(0) > 0) {
+        const int64_t rows = warmup_local_logits.size(0);
+        const int64_t cols = warmup_local_logits.size(1);
+        if (!shared_local_logits_.defined()) {
+          // Single shared [max(128, rows), local_vocab] BF16 buffer (~4.1 MB)
+          // reused across all captured decode graph entries (0 per-entry bloat).
+          const int64_t cap_rows = std::max<int64_t>(128, rows);
+          shared_local_logits_ = torch::empty(
+              {cap_rows, cols}, warmup_local_logits.options());
+        }
+        if (shared_local_logits_.size(0) >= rows &&
+            shared_local_logits_.size(1) == cols &&
+            shared_local_logits_.scalar_type() ==
+                warmup_local_logits.scalar_type()) {
+          static_local_logits = shared_local_logits_.narrow(0, 0, rows);
+        }
+      }
       warmup_output = torch::Tensor();
       warmup_greedy = torch::Tensor();
+      warmup_local_logits = torch::Tensor();
       auto checkpoint = snapshot(entry.input);
       capture_stream.synchronize();
       if (communication_capture_boundary_) {
@@ -547,10 +620,14 @@ class DeepseekV41DecodeGraph final {
       captured_graph->capture_begin(pool_.value(),
                                     musaStreamCaptureModeThreadLocal);
       {
-        auto [captured_output, captured_greedy] = forward(entry.input, capacity);
+        auto [captured_output, captured_greedy, captured_local_logits] =
+            forward(entry.input, capacity);
         static_output.copy_(captured_output);
         if (static_greedy.defined() && captured_greedy.defined()) {
           static_greedy.copy_(captured_greedy);
+        }
+        if (static_local_logits.defined() && captured_local_logits.defined()) {
+          static_local_logits.copy_(captured_local_logits);
         }
       }
       captured_graph->capture_end();
@@ -562,6 +639,7 @@ class DeepseekV41DecodeGraph final {
       entry.graph = std::move(captured_graph);
       entry.output = std::move(static_output);
       entry.greedy_output = std::move(static_greedy);
+      entry.local_logits_output = std::move(static_local_logits);
       checkpoint->restore();
       capture_stream.synchronize();
     }
@@ -579,6 +657,12 @@ class DeepseekV41DecodeGraph final {
   const bool enable_21504_bucket_;
   const bool enable_41216_bucket_;
   const bool enable_long_buckets_;
+  const bool skip_33k_micro_;
+  torch::Tensor shared_local_logits_;
+  torch::Tensor skip_greedy_flag_;
+  torch::Tensor skip_pin_ring_[8];
+  uint32_t skip_pin_seq_ = 0;
+  int32_t last_skip_greedy_ = -1;
   std::optional<c10::musa::MUSAStream> capture_stream_;
   // Deterministic, zero-sync LRU eviction before capturing a new graph.
   // Because TP/EP ranks execute identical Key lookup sequences, entry count and

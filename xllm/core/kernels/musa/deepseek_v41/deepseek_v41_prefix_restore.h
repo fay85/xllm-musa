@@ -74,4 +74,13 @@ void deepseek_v41_commit_tree_branch_b_fused(
     const std::vector<int64_t>& branch_b_lens,
     const std::vector<int64_t>& begins);
 
+// Wave 2 D5: Zero-sync GPU device-lens overload reading branch_b_lens_dev[batch_pos[k]]
+// directly on compute_stream_ for --enable_schedule_overlap=true (async_output).
+void deepseek_v41_commit_tree_branch_b_fused_devlens(
+    const DeepseekV41BatchSnapshotResult& snap,
+    const std::vector<int64_t>& req_indices,
+    const std::vector<int64_t>& batch_positions,
+    const torch::Tensor& branch_b_lens_dev,
+    const std::vector<int64_t>& begins);
+
 }  // namespace xllm::kernel::musa

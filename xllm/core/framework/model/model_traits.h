@@ -359,5 +359,16 @@ struct has_commit_tree_branch_b<
         std::declval<const std::vector<std::string>&>(),
         std::declval<const std::vector<int64_t>&>()))>> : std::true_type {};
 
+template <typename T, typename = void>
+struct has_commit_tree_branch_b_async : std::false_type {};
+
+template <typename T>
+struct has_commit_tree_branch_b_async<
+    T,
+    std::void_t<decltype(std::declval<T>()->commit_tree_branch_b_async(
+        std::declval<const std::vector<std::string>&>(),
+        std::declval<const torch::Tensor&>(),
+        std::declval<std::vector<torch::Tensor>*>()))>> : std::true_type {};
+
 }  // namespace detail
 }  // namespace xllm

@@ -22,6 +22,7 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/torch.h>
 
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -257,6 +258,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
 #endif
   }
   auto finish_push = [&]() {
+    static const bool pd_xfer_prof = []() {
+      const char* e = std::getenv("XLLM_PD_TRANSFER_PROFILE");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    Timer wait_t;
     KvPushFailureIds failures =
         finalize_kv_push_failures(kv_transfers,
                                   input.transfer_kv_infos,
@@ -264,6 +270,14 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                   options_.instance_role(),
                                   context_.get_parallel_args(),
                                   device_);
+    if (pd_xfer_prof && options_.kv_cache_transfer_mode() == "PUSH" &&
+        !input.transfer_kv_infos.empty()) {
+      LOG(INFO) << "[PD_XFER_PROF] mode=PUSH_WAIT ns="
+                << (is_spec_draft_ ? "SPEC" : "MAIN")
+                << " rank=" << context_.get_parallel_args().rank()
+                << " tail_wait_ms=" << wait_t.elapsed_milliseconds()
+                << " transfers=" << input.transfer_kv_infos.size();
+    }
     push_finished = true;
     return failures;
   };
@@ -280,9 +294,24 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
 
   // TODO guojinrong, to adapt multi stream parallel later
+  // Wave 4D: device-side skip of greedy argmax head on non-greedy decode
+  // (0 extra DecodeGraph entries, 0 touch on greedy w5q_dual).
+  const bool need_skip_greedy_override =
+      !input.input_params.meta.skip_greedy_head && !is_spec_draft_ &&
+      input.input_params.meta.batch_forward_type.is_decode() &&
+      !input.sampling_params.all_greedy_sample &&
+      input.sampling_params.selected_token_idxes.defined() &&
+      !input.skip_sampling_for_logits_only;
+  std::optional<ModelInputParams> patched_input_params;
+  const ModelInputParams* eff_input_params = &input.input_params;
+  if (need_skip_greedy_override) {
+    patched_input_params.emplace(input.input_params);
+    patched_input_params->meta.skip_greedy_head = true;
+    eff_input_params = &(*patched_input_params);
+  }
   // call model executor forward to get hidden states
   auto model_output = model_executor_->forward(
-      input.token_ids, input.positions, kv_caches_, input.input_params);
+      input.token_ids, input.positions, kv_caches_, *eff_input_params);
   if (!model_output.hidden_states.defined()) {
     fail_aborted_push();
     KvPushFailureIds failures = finish_push();
@@ -304,6 +333,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor fast_topk_next_tokens;
   torch::Tensor fast_sparse_target_ids;
   torch::Tensor fast_sparse_target_probs;
+  torch::Tensor deferred_local_logits;
+  bool deferred_local_logits_is_static = true;
   if (sampling_params.selected_token_idxes.defined()) {
     lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
         sampling_params.selected_token_idxes,
@@ -368,19 +399,75 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
           sampling_params.do_sample.defined();
       if (can_fast_topk_sampling) {
         if (auto* vlm_model = dynamic_cast<CausalVLM*>(model_.get())) {
-          if (!vlm_model->fast_topk_sample(model_output.hidden_states,
-                                           lm_head_selected_token_idxes,
-                                           sampling_params,
-                                           sampling_params.max_top_k,
-                                           selected_hidden_from_lm_head,
-                                           fast_topk_next_tokens,
-                                           fast_sparse_target_ids,
-                                           fast_sparse_target_probs)) {
+          const torch::Tensor precomp_local =
+              (model_output.precomputed_local_logits.defined() &&
+               input.input_params.meta.batch_forward_type.is_decode() &&
+               has_aux_hidden_states &&
+               lm_head_selected_token_idxes.numel() ==
+                   model_output.precomputed_local_logits.size(0))
+                  ? model_output.precomputed_local_logits
+                  : torch::Tensor();
+          const bool w5_penalty_table_active =
+              sampling_params.penalty_slot_ids.defined();
+          if (input.defer_fast_topk_to_spec_verify &&
+              precomp_local.defined() && precomp_local.is_contiguous() &&
+              precomp_local.dim() == 2 &&
+              precomp_local.scalar_type() == torch::kBFloat16 &&
+              (w5_penalty_table_active ||
+               (!sampling_params.unique_token_ids.defined() &&
+                !sampling_params.frequency_penalties.defined() &&
+                !sampling_params.presence_penalties.defined() &&
+                !sampling_params.repetition_penalties.defined()))) {
+            deferred_local_logits = precomp_local;
+            deferred_local_logits_is_static = true;
+          } else if (input.defer_fast_topk_to_spec_verify &&
+                     w5_penalty_table_active) {
+            // Eager non-graph decode step where precomp_local was not
+            // produced: materialize this rank's local BF16 logits shard
+            // so DFlash validate applies the GPU-resident penalty table.
+            torch::Tensor full_logits = model_->logits(
+                model_output.hidden_states,
+                lm_head_selected_token_idxes,
+                selected_hidden_from_lm_head);
+            const auto* tp_group = context_.get_parallel_args().tp_group_;
+            const int64_t world =
+                (tp_group != nullptr && tp_group->world_size() > 1)
+                    ? tp_group->world_size()
+                    : int64_t{1};
+            const int64_t rank = (world > 1) ? tp_group->rank() : int64_t{0};
+            if (full_logits.defined() && full_logits.dim() == 2 &&
+                full_logits.size(1) % world == 0) {
+              const int64_t v_local = full_logits.size(1) / world;
+              torch::Tensor shard =
+                  (world > 1) ? full_logits.narrow(1, rank * v_local, v_local)
+                              : full_logits;
+              if (shard.scalar_type() != torch::kBFloat16) {
+                shard = shard.to(torch::kBFloat16);
+              }
+              deferred_local_logits = shard.contiguous();
+              deferred_local_logits_is_static = false;
+            }
+          } else if (!vlm_model->fast_topk_sample(model_output.hidden_states,
+                                                  lm_head_selected_token_idxes,
+                                                  sampling_params,
+                                                  sampling_params.max_top_k,
+                                                  selected_hidden_from_lm_head,
+                                                  fast_topk_next_tokens,
+                                                  fast_sparse_target_ids,
+                                                  fast_sparse_target_probs,
+                                                  precomp_local)) {
             fast_topk_next_tokens = torch::Tensor();
             fast_sparse_target_ids = torch::Tensor();
             fast_sparse_target_probs = torch::Tensor();
           }
         }
+      }
+      if (input.defer_fast_topk_to_spec_verify &&
+          sampling_params.penalty_slot_ids.defined()) {
+        CHECK(deferred_local_logits.defined())
+            << "V41_W5D_PENALTY_TABLE_DEFER_MISS: failed to materialize "
+               "deferred local logits for GPU penalty table batch "
+               "(can_fast_topk=" << can_fast_topk_sampling << ")";
       }
     }
     if (options_.enable_speculative_decode()) {
@@ -389,6 +476,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                               model_output.hidden_states.options());
       } else if (fast_topk_next_tokens.defined()) {
         logits = torch::empty({fast_topk_next_tokens.size(0), 0},
+                              model_output.hidden_states.options());
+      } else if (deferred_local_logits.defined()) {
+        logits = torch::empty({deferred_local_logits.size(0), 0},
                               model_output.hidden_states.options());
       } else {
         logits = model_->logits(model_output.hidden_states,
@@ -407,8 +497,13 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         return e == nullptr || !(e[0] == '0' && e[1] == '\0');
       }();
       if (has_aux_hidden_states && !is_target_prefill) {
-        if (w5r_zcopy_aux && fast_greedy_next_tokens.defined() &&
-            model_output.precomputed_greedy_tokens.defined() &&
+        const bool fast_decode_hit =
+            (fast_greedy_next_tokens.defined() &&
+             model_output.precomputed_greedy_tokens.defined()) ||
+            (fast_topk_next_tokens.defined() &&
+             model_output.precomputed_local_logits.defined()) ||
+            deferred_local_logits.defined();
+        if (w5r_zcopy_aux && fast_decode_hit &&
             input.input_params.meta.batch_forward_type.is_decode() &&
             lm_head_selected_token_idxes.numel() == model_output.aux_hidden_states.size(0)) {
           selected_aux_hidden = model_output.aux_hidden_states;
@@ -460,6 +555,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         output.sample_output.next_tokens = std::move(fast_topk_next_tokens);
         output.sparse_target_ids = std::move(fast_sparse_target_ids);
         output.sparse_target_probs = std::move(fast_sparse_target_probs);
+      } else if (deferred_local_logits.defined()) {
+        output.precomputed_local_logits = std::move(deferred_local_logits);
+        output.precomputed_local_logits_is_static =
+            deferred_local_logits_is_static;
       } else {
         output.sample_output = sampler_->forward(logits, sampling_params);
       }

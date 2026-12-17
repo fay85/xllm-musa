@@ -21,7 +21,10 @@ limitations under the License.
 #include <folly/futures/Future.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <functional>
 #include <map>
 #include <memory>
@@ -147,6 +150,38 @@ struct SequenceParams {
   std::shared_ptr<RequestFailureState> request_failure_state;
   std::shared_ptr<SpeculativeTokenStats> speculative_token_stats;
   std::shared_ptr<RequestTiming> request_timing;
+};
+
+// Wave 5D: Master-owned 256-slot allocator for GPU-resident per-sequence
+// penalty tables on TP workers. Uses monotonic uint64 sequence UIDs so
+// destroyed/reallocated Sequence objects can never alias stale slots, and
+// LRU eviction never touches any sequence in the active batch.
+class PenaltySlotAllocator final {
+ public:
+  static constexpr int32_t kMaxSlots = 256;
+
+  struct Allocation {
+    int32_t slot_id = -1;
+    bool needs_init = true;
+  };
+
+  static PenaltySlotAllocator& instance();
+  static uint64_t next_seq_uid();
+
+  Allocation acquire_or_reuse(uint64_t seq_uid,
+                              int32_t current_slot,
+                              bool table_synced,
+                              const uint64_t* protected_uids,
+                              size_t num_protected);
+
+  void release(int32_t slot_id, uint64_t seq_uid);
+
+ private:
+  PenaltySlotAllocator() = default;
+  std::mutex mu_;
+  std::array<uint64_t, kMaxSlots> owner_uid_{};
+  std::array<uint64_t, kMaxSlots> last_use_tick_{};
+  uint64_t tick_ = 0;
 };
 
 class Sequence final {
@@ -754,6 +789,22 @@ class Sequence final {
 
   bool check_need_unique_tokens() { return need_unique_tokens_; }
 
+  bool enable_schedule_overlap() const {
+    return sequence_params_.enable_schedule_overlap;
+  }
+
+  // Wave 5D: GPU-resident penalty table slot tracking (Master-owned).
+  uint64_t penalty_seq_uid() const { return penalty_slot_state_.seq_uid; }
+  int32_t penalty_slot_id() const { return penalty_slot_state_.slot_id; }
+  bool penalty_table_synced() const { return penalty_slot_state_.table_synced; }
+  void mark_penalty_slot_synced(int32_t slot_id) {
+    penalty_slot_state_.slot_id = slot_id;
+    penalty_slot_state_.table_synced = (slot_id >= 0);
+  }
+  void invalidate_penalty_table() {
+    penalty_slot_state_.table_synced = false;
+  }
+
   // True if this sequence received token updates after the previous
   // SequencesGroup::process_beam_search() round.
   bool updated_since_last_beam_search() const {
@@ -1081,6 +1132,53 @@ class Sequence final {
     LocalSuffixHolder& operator=(LocalSuffixHolder&&) noexcept = default;
   };
   mutable LocalSuffixHolder local_suffix_holder_;
+
+  // Wave 5D: RAII lease for Master-owned GPU penalty table slot.
+  struct PenaltySlotState {
+    uint64_t seq_uid = PenaltySlotAllocator::next_seq_uid();
+    int32_t slot_id = -1;
+    bool table_synced = false;
+    PenaltySlotState() = default;
+    ~PenaltySlotState() {
+      if (slot_id >= 0) {
+        PenaltySlotAllocator::instance().release(slot_id, seq_uid);
+      }
+    }
+    PenaltySlotState(const PenaltySlotState&)
+        : seq_uid(PenaltySlotAllocator::next_seq_uid()),
+          slot_id(-1),
+          table_synced(false) {}
+    PenaltySlotState& operator=(const PenaltySlotState&) {
+      if (slot_id >= 0) {
+        PenaltySlotAllocator::instance().release(slot_id, seq_uid);
+      }
+      seq_uid = PenaltySlotAllocator::next_seq_uid();
+      slot_id = -1;
+      table_synced = false;
+      return *this;
+    }
+    PenaltySlotState(PenaltySlotState&& other) noexcept
+        : seq_uid(other.seq_uid),
+          slot_id(other.slot_id),
+          table_synced(other.table_synced) {
+      other.slot_id = -1;
+      other.table_synced = false;
+    }
+    PenaltySlotState& operator=(PenaltySlotState&& other) noexcept {
+      if (this != &other) {
+        if (slot_id >= 0) {
+          PenaltySlotAllocator::instance().release(slot_id, seq_uid);
+        }
+        seq_uid = other.seq_uid;
+        slot_id = other.slot_id;
+        table_synced = other.table_synced;
+        other.slot_id = -1;
+        other.table_synced = false;
+      }
+      return *this;
+    }
+  };
+  PenaltySlotState penalty_slot_state_;
 };
 
 }  // namespace xllm

@@ -208,6 +208,8 @@ inline bool add_sampling_to_plan(const SamplingParameters& source,
          plan.add(source.unique_token_counts, &target.unique_token_counts) &&
          plan.add(source.unique_token_ids_lens,
                   &target.unique_token_ids_lens) &&
+         plan.add(source.penalty_slot_ids, &target.penalty_slot_ids) &&
+         plan.add(source.penalty_init_mask, &target.penalty_init_mask) &&
          plan.add(source.sample_idxes, &target.sample_idxes) &&
          plan.add(source.do_sample, &target.do_sample) &&
          plan.add(source.filter_mask, &target.filter_mask) &&
@@ -561,6 +563,7 @@ struct ForwardInput {
     inputs.transfer_kv_infos = transfer_kv_infos;
     inputs.step_decode = step_decode;
     inputs.skip_sampling_for_logits_only = skip_sampling_for_logits_only;
+    inputs.defer_fast_topk_to_spec_verify = defer_fast_topk_to_spec_verify;
     inputs.return_selected_hidden = return_selected_hidden;
     inputs.kv_slot_layout = kv_slot_layout;
     inputs.metadata_ready_event = metadata_ready_event;
@@ -641,6 +644,8 @@ struct ForwardInput {
   std::optional<StepDecodeMeta> step_decode;
   // If true, skip sampler forward and only keep logits.
   bool skip_sampling_for_logits_only = false;
+  // Wave 4D: defer non-greedy fast_topk_sample to fused SampleVerifyGraph.
+  bool defer_fast_topk_to_spec_verify = false;
   // If true, populate ForwardOutput.selected_hidden with hidden states matching
   // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
   // pre-lm_head hidden states of the draft tokens.
@@ -704,6 +709,12 @@ struct ForwardOutput {
   StreamEventPtr ready_event;
   bool requires_host_retirement = false;
   bool defer_block_speculative_metrics = false;
+  // Wave 4D: zero-copy precomputed local vocab logits for SampleVerifyGraph.
+  torch::Tensor precomputed_local_logits;
+  // Wave 5D: true ONLY when precomputed_local_logits backs a static
+  // TP-lockstep DecodeGraph buffer (safe to key SampleVerifyGraph on ptr).
+  // False for transient eager local-shard slices -> must skip graph capture.
+  bool precomputed_local_logits_is_static = true;
   // Sampling publishes processed logits, possibly with a promoted dtype.
   // Logits-only execution returns raw model logits instead.
   torch::Tensor logits;

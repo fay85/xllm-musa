@@ -72,6 +72,17 @@ DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
               << " skip_draft=" << local_suffix_skip_draft_
               << " max_factor=" << local_suffix_max_factor_;
   }
+  adaptive_greedy_q_.set_config(AdaptiveGreedyQConfig::from_env());
+  if (adaptive_greedy_q_.config().enabled) {
+    const auto& c = adaptive_greedy_q_.config();
+    LOG(INFO) << "V41_W7_ADAPTIVE_GREEDY_Q_ENABLED window=" << c.window
+              << " min_steps=" << c.min_steps
+              << " q10_b1_min_acc_x100=" << c.q10_b1_min_acc_x100
+              << " q10_b2_min_acc_x100=" << c.q10_b2_min_acc_x100
+              << " q8_b24_min_acc_x100=" << c.q8_b24_min_acc_x100
+              << " q10_max_b=" << c.q10_max_b
+              << " q8_max_b=" << c.q8_max_b;
+  }
 }
 
 DSparkWorkerImpl::~DSparkWorkerImpl() { retire_async_output(); }
@@ -133,10 +144,18 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
   ForwardInput validate_input;
   // W8R_DSPARK_CLEAR_TREE_FLAG
   last_step_tree_2b_active_ = false;
-  static const bool w8o_tree_2b_worker = []() {
+  static const bool w8o_tree_2b_env = []() {
     const char* e = std::getenv("XLLM_DSV41_W8O_TREE_2B");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
   }();
+  static const bool async_tree_commit_on = []() {
+    const char* e = std::getenv("XLLM_DSV41_ASYNC_TREE_COMMIT");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  // Wave 2 D5: finalize_validate_output_async() invokes GPU-side
+  // commit_tree_branch_b_async() when XLLM_DSV41_ASYNC_TREE_COMMIT=1.
+  const bool w8o_tree_2b_worker =
+      w8o_tree_2b_env && (!async_output_enabled_ || async_tree_commit_on);
   std::vector<int64_t> pending_rows;
   if (!w8o_tree_2b_worker && can_prelaunch_draft_for_this_step(input)) {
     pending_rows = build_batch_to_pending_row_mapping(input);
@@ -162,13 +181,79 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     const auto& seq_suf = input.input_params.embedding.local_suffix_draft_tokens;
     const int32_t bsz_s = input.input_params.meta.num_sequences;
     const int32_t k_spec_s = options_.num_speculative_tokens();
+    static const bool d4_ng_tree_2b_on = []() {
+      const char* e = std::getenv("XLLM_DSV41_NONGREEDY_TREE_2B");
+      return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static const bool d4_ng_w8m_suf_on = []() {
+      const char* e = std::getenv("XLLM_DSV41_NONGREEDY_W8M_SUFFIX");
+      return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static const bool d4_fast_topk_on = []() {
+      const char* e = std::getenv("XLLM_DSV41_FAST_TOPK_SAMPLING");
+      return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static const bool d4_stoch_draft_on = []() {
+      const char* e = std::getenv("XLLM_DSV41_STOCHASTIC_DRAFT");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    static const int32_t d4_ng_q8_max_b = []() {
+      const char* e = std::getenv("XLLM_DSV41_NONGREEDY_Q8_MAX_B");
+      return (e && e[0]) ? std::atoi(e) : 4;
+    }();
+    static const int32_t d4_ng_q10_max_b = []() {
+      const char* e = std::getenv("XLLM_DSV41_NONGREEDY_Q10_MAX_B");
+      return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    static const bool d4_41216_only_q6 = []() {
+      const char* e = std::getenv("XLLM_DSV41_W9Z_41216_ONLY_Q6");
+      return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    const bool d4_ng_eligible =
+        d4_fast_topk_on && !d4_stoch_draft_on &&
+        !input.sampling_params.all_greedy_sample &&
+        !input.sampling_params.return_probs &&
+        !input.sampling_params.logprobs &&
+        !input.sampling_params.logprob_token_ids.defined() &&
+        !input.sampling_params.filter_bitmask.defined() &&
+        !input.sampling_params.filter_mask.defined() &&
+        input.json_object_states.empty() &&
+        input.sampling_params.top_k.defined() &&
+        input.sampling_params.all_valid_small_topk &&
+        input.sampling_params.max_top_k >= 1 &&
+        input.sampling_params.max_top_k <= 256 &&
+        input.sampling_params.do_sample.defined();
+    const bool allow_ng_suffix = d4_ng_w8m_suf_on && d4_ng_eligible;
+    const int32_t kv_max_len_s = input.input_params.meta.kv_max_seq_len;
+    const bool d4_long_ctx_force_q6 = d4_41216_only_q6 && kv_max_len_s > 32768;
+    // D4xD5 boundary guard: under enable_schedule_overlap=true, scheduler
+    // pre-allocates 2*(k_spec_s+1) lookahead tokens; clamp k_cand > k_spec_s
+    // down to k_spec_s whenever any sequence is within 2*(k_cand+1) of a
+    // block_size boundary so prepare_context_kv never indexes an unallocated block.
+    auto async_overlap_safe_k = [&](int32_t k_cand) -> int32_t {
+      if (!async_output_enabled_ || k_cand <= k_spec_s) {
+        return k_cand;
+      }
+      const int32_t blk_sz = std::max<int32_t>(1, options_.block_size());
+      const auto& kv_lens = input.input_params.attention.host.kv_seq_lens;
+      if (static_cast<int32_t>(kv_lens.size()) < bsz_s) {
+        return k_spec_s;
+      }
+      for (int32_t i = 0; i < bsz_s; ++i) {
+        if ((kv_lens[i] % blk_sz) + 2 * (k_cand + 1) > blk_sz) {
+          return k_spec_s;
+        }
+      }
+      return k_cand;
+    };
     if (local_suffix_enabled_ &&
         !input.input_params.meta.is_graph_warmup &&
-        input.sampling_params.all_greedy_sample &&
+        (input.sampling_params.all_greedy_sample || allow_ng_suffix) &&
         !input.sampling_params.return_probs &&
         bsz_s > 0 && k_spec_s > 0) {
       int32_t k_stride = k_spec_s;
       const bool have_seq_suf =
+          !async_output_enabled_ &&
           !seq_suf.empty() &&
           (static_cast<int32_t>(seq_suf.size()) % bsz_s) == 0 &&
           (static_cast<int32_t>(seq_suf.size()) / bsz_s) >= k_spec_s &&
@@ -182,6 +267,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
       int32_t rows_full_hit = 0;
       int32_t rows_suf_ge8 = 0;
       int32_t rows_suf_ge7 = 0;
+      int32_t rows_suf_ge5 = 0;
       int32_t min_row_avail = k_stride;
       bool have_candidates = false;
       if (have_seq_suf) {
@@ -199,6 +285,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           if (take >= k_spec_s) ++rows_full_hit;
           if (take >= 8) ++rows_suf_ge8;
           if (take >= 7) ++rows_suf_ge7;
+          if (take >= 5) ++rows_suf_ge5;
           if (take < min_row_avail) min_row_avail = take;
         }
       } else if (local_suffix_cache_ != nullptr &&
@@ -263,6 +350,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
               last_step_suf_rows_[i] = take;
               ++rows_with_hit;
               if (take >= k_spec_s) ++rows_full_hit;
+              if (take >= 5) ++rows_suf_ge5;
             }
           }
         }
@@ -423,7 +511,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           return (e && e[0]) ? std::atoi(e) : 0;
         }();
         const bool use_w10e_q10 = can_w8r_tree && w10e_t2l_en &&
-            w10e_t2l_q10_max_b > 0 && bsz_s <= w10e_t2l_q10_max_b && (bsz_s * 10 <= 128);
+            w10e_t2l_q10_max_b > 0 && bsz_s >= w10e_t2l_min_b &&
+            bsz_s <= w10e_t2l_max_b && bsz_s <= w10e_t2l_q10_max_b &&
+            (bsz_s * 10 <= 128);
         const bool use_w9r_q10 = can_w8r_tree &&
             (use_w10e_q10 ||
              (w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w && (bsz_s * 10 <= 128)) ||
@@ -445,6 +535,23 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W10B_SUF_Q8_MIN_ROWS");
           return (e && e[0]) ? std::max(1, std::atoi(e)) : 3;
         }();
+        // Wave 6D-1: Opt-in lossless non-greedy suffix dynamic Q=8/Q=10 & Q=6 linear option.
+        static const bool ng_w10b_suf_dyn_q = []() {
+          const char* e = std::getenv("XLLM_DSV41_NG_W10B_SUF_DYNAMIC_Q");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        static const int32_t ng_suf_q10_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_NG_W10B_SUF_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 2;
+        }();
+        static const int32_t ng_suf_q8_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_NG_W10B_SUF_Q8_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 4;
+        }();
+        static const int32_t ng_suf_q6_lin_min_avail = []() {
+          const char* e = std::getenv("XLLM_DSV41_NG_W8M_SUF_Q6_LINEAR_MIN_AVAIL");
+          return (e && e[0]) ? std::max(0, std::atoi(e)) : 0;
+        }();
         const int32_t base_k = (can_w8r_tree && bsz_s >= w8r_q8_min_b && bsz_s <= w8r_q8_max_b)
                                    ? 7
                                    : k_spec_s;
@@ -461,14 +568,82 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             !do_w10b_suf_q10 && !will_skip_base && have_seq_suf && input.json_object_states.empty() &&
             w10b_suf_q8_max_b > 0 && bsz_s > w8r_q8_max_b && bsz_s <= w10b_suf_q8_max_b &&
             rows_suf_ge7 >= w10b_suf_q8_min_rows && k_stride >= 7 && (bsz_s * 8 <= 128);
-        const int32_t target_k = can_w8w_chained
-            ? w8w_chained_k_w
-            : (can_w8x_k3
-                   ? 3
-                   : ((use_w9r_q10 || do_w10b_suf_q10)
-                          ? 9
-                          : (do_w10b_suf_q8 ? 7 : base_k)));
-        if (local_suffix_skip_draft_ && !want_conf && rows_full_hit == bsz_s &&
+        int32_t target_k_raw = k_spec_s;
+        if (!input.sampling_params.all_greedy_sample) {
+          if (d4_ng_tree_2b_on && can_w8r_tree && !d4_long_ctx_force_q6) {
+            if (d4_ng_q10_max_b > 0 && bsz_s <= d4_ng_q10_max_b &&
+                bsz_s * 10 <= 128) {
+              target_k_raw = 9;
+            } else if (d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
+                       bsz_s * 8 <= 128) {
+              target_k_raw = 7;
+            } else if (ng_w10b_suf_dyn_q && kv_max_len_s + 10 <= 41216 &&
+                       have_seq_suf && !can_w8w_chained && !can_w8x_k3 &&
+                       input.json_object_states.empty()) {
+              // Wave 6D-1: Upgrade to Q=10 (B<=2, avail>=7) or Q=8 (B<=4, avail>=5)
+              // ONLY on suffix hit within pre-captured <=41K buckets, preserving
+              // both Tree-2L DSpark rescue leaves (w10c_draft_q=7, 100% lossless).
+              if (use_w10e_q10 && ng_suf_q10_max_b > 0 &&
+                  bsz_s <= ng_suf_q10_max_b && rows_suf_ge7 >= 1 &&
+                  k_stride >= 9 && (bsz_s * 10 <= 128)) {
+                target_k_raw = 9;
+                LOG_FIRST_N(INFO, 4) << "V41_W6D_NG_SUF_DYN_Q_ACTIVE B=" << bsz_s
+                                     << " target_k=9 ge5=" << rows_suf_ge5
+                                     << " ge7=" << rows_suf_ge7;
+              } else if (w10e_t2l_en && ng_suf_q8_max_b > 0 &&
+                         bsz_s >= w10e_t2l_min_b && bsz_s <= w10e_t2l_max_b &&
+                         bsz_s <= ng_suf_q8_max_b && rows_suf_ge5 >= 1 &&
+                         k_stride >= 7 && (bsz_s * 8 <= 128)) {
+                target_k_raw = 7;
+                LOG_FIRST_N(INFO, 4) << "V41_W6D_NG_SUF_DYN_Q_ACTIVE B=" << bsz_s
+                                     << " target_k=7 ge5=" << rows_suf_ge5
+                                     << " ge7=" << rows_suf_ge7;
+              }
+            }
+          }
+          target_k_raw = async_overlap_safe_k(target_k_raw);
+        } else {
+          if (adaptive_greedy_q_.config().enabled && can_w8r_tree &&
+              !can_w8w_chained && !can_w8x_k3 &&
+              input.json_object_states.empty()) {
+            const bool w7_allow_q10 =
+                use_w10e_q10 && !d4_long_ctx_force_q6 &&
+                (kv_max_len_s + 10 <= 41216) && (bsz_s * 10 <= 128);
+            const bool w7_allow_q8 =
+                w10e_t2l_en && bsz_s >= w10e_t2l_min_b &&
+                bsz_s <= w10e_t2l_max_b && !d4_long_ctx_force_q6 &&
+                (kv_max_len_s + 8 <= 41216) && (bsz_s * 8 <= 128);
+            const AdaptiveQDecision w7_dec = adaptive_greedy_q_.select_k(
+                bsz_s, k_spec_s, input.input_params.embedding.request_ids,
+                have_seq_suf, rows_suf_ge5, rows_suf_ge7, k_stride,
+                w7_allow_q10, w7_allow_q8);
+            target_k_raw = w7_dec.target_k;
+            const auto& w7_st = adaptive_greedy_q_.stats();
+            if ((driver_ || dp_driver_) && w7_st.steps > 0 &&
+                (w7_st.steps % 200) == 0) {
+              LOG(INFO) << "V41_W7_ADAPTIVE_GREEDY_Q_STATS steps=" << w7_st.steps
+                        << " q6=" << w7_st.q6 << " q8=" << w7_st.q8
+                        << " q10=" << w7_st.q10
+                        << " suf_q8=" << w7_st.suf_q8
+                        << " suf_q10=" << w7_st.suf_q10
+                        << " acc_q8=" << w7_st.acc_q8
+                        << " acc_q10=" << w7_st.acc_q10
+                        << " tracked=" << adaptive_greedy_q_.tracked_requests();
+            }
+          } else {
+            target_k_raw = can_w8w_chained
+                ? w8w_chained_k_w
+                : (can_w8x_k3
+                       ? 3
+                       : ((use_w9r_q10 || do_w10b_suf_q10)
+                              ? 9
+                              : (do_w10b_suf_q8 ? 7 : base_k)));
+          }
+          target_k_raw = async_overlap_safe_k(target_k_raw);
+        }
+        const int32_t target_k = target_k_raw;
+        if (local_suffix_skip_draft_ && input.sampling_params.all_greedy_sample &&
+            !want_conf && rows_full_hit == bsz_s &&
             (target_k <= k_spec_s || min_row_avail >= target_k)) {
           // W8S_SKIP_DRAFT_MATCH_TARGET_K: avoid uncaptured q=8 eager fallback on B<q8_min_b!
           static const bool w8s_skip_draft_upgrade_k = []() {
@@ -503,6 +678,12 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
               k_use = 7;
             }
           }
+          if (!input.sampling_params.all_greedy_sample) {
+            if (k_use > 9) k_use = 9;
+            if (k_use != 5 && k_use != 7 && k_use != 9) k_use = k_spec_s;
+            if (d4_long_ctx_force_q6) k_use = k_spec_s;
+          }
+          k_use = async_overlap_safe_k(k_use);
           prepare_validate_inputs(input, validate_input, k_use);
           {
             c10::StreamGuard sg = compute_stream_->set_stream_guard();
@@ -519,7 +700,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             return (e && e[0]) ? std::atoi(e) : 0;
           }();
           const int32_t w10c_draft_q =
-              use_w10e_q10
+              (use_w10e_q10 && target_k == 9)
                   ? 7
                   : ((target_k == 9 && w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w)
                          ? 9
@@ -573,8 +754,17 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
                 }
                 if (avail <= 0) {
                   mp[i] = 0;  // pure DSpark
-                } else if (!w8o_all_suf_hybrid && avail >= target_k && k_stride >= target_k) {
+                } else if (input.sampling_params.all_greedy_sample &&
+                           !w8o_all_suf_hybrid && avail >= target_k && k_stride >= target_k) {
                   mp[i] = 2;  // Linear high-conf suffix (target_k tokens)
+                } else if (!input.sampling_params.all_greedy_sample &&
+                           target_k == k_spec_s && ng_suf_q6_lin_min_avail > 0 &&
+                           avail >= ng_suf_q6_lin_min_avail &&
+                           avail >= target_k && k_stride >= target_k) {
+                  mp[i] = 2;  // Wave 6D-1: opt-in linear 5-token suffix on Q=6
+                  LOG_FIRST_N(INFO, 2) << "V41_W6D_NG_SUF_Q6_LINEAR_ACTIVE B=" << bsz_s
+                                       << " avail=" << avail
+                                       << " min_avail=" << ng_suf_q6_lin_min_avail;
                 } else {
                   mp[i] = w8o_hybrid_suf_tree ? 1 : 2;  // Hybrid Suffix + DSpark Branch-B rescue!
                 }
@@ -602,7 +792,13 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
                      !draft_block.proposal.draft_probs().has_value()) {
             // W9M_HYBRID_TREE_GATED: Pass-2 Gated K=9 (cols=9) or K=7 (cols=7) fired!
             torch::Tensor orig = draft_block.proposal.token_ids();
-            const int32_t new_k = static_cast<int32_t>(orig.size(1));
+            int32_t new_k = static_cast<int32_t>(orig.size(1));
+            const int32_t safe_new_k = async_overlap_safe_k(new_k);
+            if (safe_new_k < new_k) {
+              orig = orig.narrow(1, 0, safe_new_k).contiguous();
+              new_k = safe_new_k;
+              draft_block.proposal = DraftProposal(orig);
+            }
             validate_input = ForwardInput{};
             prepare_validate_inputs(input, validate_input, new_k);
             if (rows_with_hit > 0) {
@@ -714,9 +910,36 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
       const bool can_w8w_chained_fb =
           w8w_chained_k_fb_chk > 5 && w8w_chained_k_fb_chk <= 10 &&
           bsz_s >= w9q_chained_min_b_fb_chk && bsz_s <= w8w_chained_max_b_fb_chk;
+      static const bool ng_tree_2b_on = []() {
+        const char* e = std::getenv("XLLM_DSV41_NONGREEDY_TREE_2B");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+      }();
+      static const bool fast_topk_on_fb = []() {
+        const char* e = std::getenv("XLLM_DSV41_FAST_TOPK_SAMPLING");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+      }();
+      static const bool stoch_draft_on_fb = []() {
+        const char* e = std::getenv("XLLM_DSV41_STOCHASTIC_DRAFT");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+      }();
+      const bool allow_ng_tree_2b =
+          ng_tree_2b_on && fast_topk_on_fb && !stoch_draft_on_fb &&
+          !input.sampling_params.all_greedy_sample &&
+          !input.sampling_params.return_probs &&
+          !input.sampling_params.logprobs &&
+          !input.sampling_params.logprob_token_ids.defined() &&
+          !input.sampling_params.filter_bitmask.defined() &&
+          !input.sampling_params.filter_mask.defined() &&
+          input.json_object_states.empty() &&
+          input.sampling_params.top_k.defined() &&
+          input.sampling_params.all_valid_small_topk &&
+          input.sampling_params.max_top_k >= 1 &&
+          input.sampling_params.max_top_k <= 256 &&
+          input.sampling_params.do_sample.defined();
       if (w8o_tree_2b_worker && !can_w8w_chained_fb && w9_eff_k_fb == 5 &&
           !input.input_params.meta.is_graph_warmup &&
-          input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
+          (input.sampling_params.all_greedy_sample || allow_ng_tree_2b) &&
+          !input.sampling_params.return_probs &&
           input.json_object_states.empty() && k_spec_s == 5 && bsz_s > 0 && bsz_s <= 16) {
         static const bool w9r_tree3b_q10_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W9R_TREE3B_Q10");
@@ -775,30 +998,81 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           return (e && e[0]) ? std::atoi(e) : 0;
         }();
         const bool use_w10e_q10_fb =
-            w10e_t2l_en_fb && w10e_t2l_q10_max_b_fb > 0 && bsz_s <= w10e_t2l_q10_max_b_fb && (bsz_s * 10 <= 128);
+            w10e_t2l_en_fb && w10e_t2l_q10_max_b_fb > 0 &&
+            bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb &&
+            bsz_s <= w10e_t2l_q10_max_b_fb && (bsz_s * 10 <= 128);
         const bool use_q10_fb =
             use_w10e_q10_fb ||
             (w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb && (bsz_s * 10 <= 128)) ||
             (w10a_q10_max_b_fb > 0 && bsz_s <= w10a_q10_max_b_fb && (bsz_s * 10 <= 128)) ||
             (w9r_tree3b_q10_fb && bsz_s >= w9r_q10_min_b_fb && bsz_s <= w9r_q10_max_b_fb);
-        const int32_t target_k = use_q10_fb
-            ? 9
-            : ((bsz_s >= w8r_q8_min_b_fb && bsz_s <= w8r_q8_max_b_fb) ? 7 : k_spec_s);
+        // Wave 2 D4b: Allow lossless non-greedy dynamic Q=8 (K=7) for B<=ng_q8_max_b
+        // (and optional Q=10 for B<=ng_q10_max_b) when ctx <= 32768 and async-overlap safe.
+        int32_t target_k_fb_raw = k_spec_s;
+        if (allow_ng_tree_2b) {
+          if (!d4_long_ctx_force_q6) {
+            if (d4_ng_q10_max_b > 0 && bsz_s <= d4_ng_q10_max_b &&
+                bsz_s * 10 <= 128) {
+              target_k_fb_raw = 9;
+            } else if (d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
+                       bsz_s * 8 <= 128) {
+              target_k_fb_raw = 7;
+            }
+          }
+          target_k_fb_raw = async_overlap_safe_k(target_k_fb_raw);
+        } else if (adaptive_greedy_q_.config().enabled &&
+                   input.sampling_params.all_greedy_sample) {
+          const bool w7_allow_q10_fb =
+              use_w10e_q10_fb && !d4_long_ctx_force_q6 &&
+              (kv_max_len_s + 10 <= 41216) && (bsz_s * 10 <= 128);
+          const bool w7_allow_q8_fb =
+              w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb &&
+              bsz_s <= w10e_t2l_max_b_fb && !d4_long_ctx_force_q6 &&
+              (kv_max_len_s + 8 <= 41216) && (bsz_s * 8 <= 128);
+          const AdaptiveQDecision w7_dec = adaptive_greedy_q_.select_k(
+              bsz_s, k_spec_s, input.input_params.embedding.request_ids,
+              /*have_seq_suf=*/false, /*rows_suf_ge5=*/0, /*rows_suf_ge7=*/0,
+              k_spec_s, w7_allow_q10_fb, w7_allow_q8_fb);
+          target_k_fb_raw = async_overlap_safe_k(w7_dec.target_k);
+          const auto& w7_st = adaptive_greedy_q_.stats();
+          if ((driver_ || dp_driver_) && w7_st.steps > 0 &&
+              (w7_st.steps % 200) == 0) {
+            LOG(INFO) << "V41_W7_ADAPTIVE_GREEDY_Q_STATS steps=" << w7_st.steps
+                      << " q6=" << w7_st.q6 << " q8=" << w7_st.q8
+                      << " q10=" << w7_st.q10
+                      << " suf_q8=" << w7_st.suf_q8
+                      << " suf_q10=" << w7_st.suf_q10
+                      << " acc_q8=" << w7_st.acc_q8
+                      << " acc_q10=" << w7_st.acc_q10
+                      << " tracked=" << adaptive_greedy_q_.tracked_requests();
+          }
+        } else {
+          target_k_fb_raw = use_q10_fb
+              ? 9
+              : ((bsz_s >= w8r_q8_min_b_fb && bsz_s <= w8r_q8_max_b_fb) ? 7 : k_spec_s);
+          target_k_fb_raw = async_overlap_safe_k(target_k_fb_raw);
+        }
+        const int32_t target_k = target_k_fb_raw;
         static const int32_t w10c_1pass_hyb_max_b_fb = []() {
           const char* e = std::getenv("XLLM_DSV41_W10C_1PASS_HYB_Q8_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 0;
         }();
         const int32_t w10c_draft_q_fb =
-            use_w10e_q10_fb
-                ? 7
-                : ((target_k == 9 && w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb)
-                       ? 9
-                       : ((target_k == 7 &&
-                           ((w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb) ||
-                            (w10d_lin_q7_max_b_fb > 0 && bsz_s <= w10d_lin_q7_max_b_fb) ||
-                            (w10c_1pass_hyb_max_b_fb > 0 && bsz_s <= w10c_1pass_hyb_max_b_fb)))
-                              ? 7
-                              : -1));
+            (allow_ng_tree_2b && target_k == k_spec_s)
+                ? -1
+                : ((use_w10e_q10_fb && target_k == 9)
+                       ? 7
+                       : ((target_k == 9 &&
+                           (allow_ng_tree_2b ||
+                            (w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb)))
+                              ? 9
+                              : ((target_k == 7 &&
+                                  (allow_ng_tree_2b ||
+                                   (w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb) ||
+                                   (w10d_lin_q7_max_b_fb > 0 && bsz_s <= w10d_lin_q7_max_b_fb) ||
+                                   (w10c_1pass_hyb_max_b_fb > 0 && bsz_s <= w10c_1pass_hyb_max_b_fb)))
+                                     ? 7
+                                     : -1)));
         ForwardInput query_input;
         prepare_query_inputs(input, query_input, w10c_draft_q_fb);
         query_input.input_params.use_dflash_proposal_attention = true;
@@ -984,13 +1258,49 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
   // draft positions) while keeping every other setting.
   const SamplingParameters query_sampling_params =
       dflash_detail::make_draft_sampling_params(input.sampling_params);
+  static const bool stochastic_draft_on = []() {
+    const char* e = std::getenv("XLLM_DSV41_STOCHASTIC_DRAFT");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  static const bool fast_topk_sampling_on = []() {
+    const char* e = std::getenv("XLLM_DSV41_FAST_TOPK_SAMPLING");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+  }();
+  const bool can_stochastic_draft =
+      stochastic_draft_on && fast_topk_sampling_on &&
+      !want_confidence && !hot_token_id_.defined() &&
+      !input.input_params.meta.is_graph_warmup &&
+      !input.sampling_params.all_greedy_sample &&
+      !input.sampling_params.return_probs &&
+      !input.sampling_params.logprobs &&
+      !input.sampling_params.logprob_token_ids.defined() &&
+      !input.sampling_params.filter_bitmask.defined() &&
+      !input.sampling_params.filter_mask.defined() &&
+      input.json_object_states.empty() &&
+      input.sampling_params.top_k.defined() &&
+      input.sampling_params.all_valid_small_topk &&
+      input.sampling_params.max_top_k >= 1 &&
+      input.sampling_params.max_top_k <= 256 &&
+      input.sampling_params.do_sample.defined();
   ModelSamplingInput sampling;
-  sampling.parameters = query_sampling_params;
-  if (draft_sampling_mode_ == DraftSamplingMode::GREEDY) {
-    force_greedy_draft_sampling(sampling.parameters);
+  if (can_stochastic_draft) {
+    SamplingParameters draft_sp = query_sampling_params;
+    draft_sp.selected_token_idxes = torch::Tensor();
+    draft_sp.sample_idxes = torch::Tensor();
+    {
+      c10::StreamGuard sg = compute_stream_->set_stream_guard();
+      sampling.parameters =
+          draft_sp.to(draft_impl_->device(), torch::kBFloat16);
+    }
+    sampling.parameters.return_probs = false;
+  } else {
+    sampling.parameters = query_sampling_params;
+    if (draft_sampling_mode_ == DraftSamplingMode::GREEDY) {
+      force_greedy_draft_sampling(sampling.parameters);
+    }
+    sampling.parameters.return_probs = draft_probs_required(
+        draft_sampling_mode_, sampling.parameters.all_greedy_sample);
   }
-  sampling.parameters.return_probs = draft_probs_required(
-      draft_sampling_mode_, sampling.parameters.all_greedy_sample);
   sampling.return_confidence = want_confidence;
   processed_input.input_params.sampling = std::move(sampling);
 
@@ -1036,6 +1346,9 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
     draft_block.proposal = std::move(*draft_output->draft_proposal);
     draft_block.confidence_probs =
         std::move(draft_output->draft_confidence_probs);
+    draft_block.sparse_draft_ids = std::move(draft_output->sparse_target_ids);
+    draft_block.sparse_draft_probs =
+        std::move(draft_output->sparse_target_probs);
   } else {
     // Native fallback: the model returns logits, so sample the proposal here.
     CHECK(draft_output->logits.defined())
@@ -1290,7 +1603,10 @@ void DSparkWorkerImpl::update_local_suffix_prefill(const ForwardInput& input) {
 void DSparkWorkerImpl::on_decode_accepted_tokens(
     const ForwardInput& input,
     const torch::Tensor& accepted_tokens_cpu) {
-  if (!local_suffix_enabled_ || local_suffix_cache_ == nullptr ||
+  const bool run_local_suf =
+      local_suffix_enabled_ && local_suffix_cache_ != nullptr;
+  const bool run_w7_adap = adaptive_greedy_q_.config().enabled;
+  if ((!run_local_suf && !run_w7_adap) ||
       input.input_params.meta.is_graph_warmup ||
       !accepted_tokens_cpu.defined() || accepted_tokens_cpu.dim() != 2) {
     return;
@@ -1305,9 +1621,14 @@ void DSparkWorkerImpl::on_decode_accepted_tokens(
     return;
   }
   const int64_t* acc_ptr = acc_i64.const_data_ptr<int64_t>();
-  const size_t max_depth = static_cast<size_t>(local_suffix_cache_->max_tree_depth());
+  const size_t max_depth =
+      run_local_suf ? static_cast<size_t>(local_suffix_cache_->max_tree_depth()) : 0;
   std::vector<int32_t> row_toks;
   row_toks.reserve(static_cast<size_t>(width));
+  std::vector<int32_t> w7_acc_drafts;
+  if (run_w7_adap) {
+    w7_acc_drafts.resize(static_cast<size_t>(bsz), 0);
+  }
   const bool using_seq_suf = !input.input_params.embedding.local_suffix_draft_tokens.empty();
   for (int32_t i = 0; i < bsz; ++i) {
     const std::string& rid = req_ids[i];
@@ -1319,7 +1640,8 @@ void DSparkWorkerImpl::on_decode_accepted_tokens(
       row_toks.push_back(static_cast<int32_t>(t));
       ++n_valid;
     }
-    if (!using_seq_suf && !rid.empty() && local_suffix_cache_->has_active_request(rid) && !row_toks.empty()) {
+    if (run_local_suf && !using_seq_suf && !rid.empty() &&
+        local_suffix_cache_->has_active_request(rid) && !row_toks.empty()) {
       local_suffix_cache_->add_active_response(
           rid, std::span<const int32_t>(row_toks.data(), row_toks.size()));
       auto& rec = local_suffix_recent_[rid];
@@ -1329,16 +1651,24 @@ void DSparkWorkerImpl::on_decode_accepted_tokens(
       }
     }
     const int32_t acc_draft = std::max(0, n_valid - 1);
-    const int32_t k_spec = std::max(0, width - 1);
-    if (static_cast<int32_t>(last_step_suf_rows_.size()) == bsz && last_step_suf_rows_[i] > 0) {
-      suf_stat_suf_acc_ += acc_draft;
-      suf_stat_suf_prop_ += k_spec;
-    } else {
-      suf_stat_dsp_acc_ += acc_draft;
-      suf_stat_dsp_prop_ += k_spec;
+    if (run_w7_adap) {
+      w7_acc_drafts[static_cast<size_t>(i)] = acc_draft;
+    }
+    if (run_local_suf) {
+      const int32_t k_spec = std::max(0, width - 1);
+      if (static_cast<int32_t>(last_step_suf_rows_.size()) == bsz && last_step_suf_rows_[i] > 0) {
+        suf_stat_suf_acc_ += acc_draft;
+        suf_stat_suf_prop_ += k_spec;
+      } else {
+        suf_stat_dsp_acc_ += acc_draft;
+        suf_stat_dsp_prop_ += k_spec;
+      }
     }
   }
-  if ((driver_ || dp_driver_) && suf_stat_steps_ > 0 && (suf_stat_steps_ % 200) == 0) {
+  if (run_w7_adap) {
+    adaptive_greedy_q_.record_accepted(req_ids, w7_acc_drafts.data(), bsz);
+  }
+  if (run_local_suf && (driver_ || dp_driver_) && suf_stat_steps_ > 0 && (suf_stat_steps_ % 200) == 0) {
     const double suf_ar = suf_stat_suf_prop_ > 0 ? (100.0 * suf_stat_suf_acc_ / suf_stat_suf_prop_) : 0.0;
     const double dsp_ar = suf_stat_dsp_prop_ > 0 ? (100.0 * suf_stat_dsp_acc_ / suf_stat_dsp_prop_) : 0.0;
     LOG(INFO) << "V41_W8M_SUFFIX_STATS steps=" << suf_stat_steps_

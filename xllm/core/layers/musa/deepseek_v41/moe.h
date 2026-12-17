@@ -1162,7 +1162,45 @@ class DeepseekV41Moe final {
         util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
     static const int64_t w6p_ipc_ag_max =
         util::get_int_env("XLLM_DSV41_W6P_IPC_PREFILL_AG_MAX_BYTES", 2097152);
-    if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
+    static const bool w6p_fuse_moe_fp8_gate_ag =
+        util::get_bool_env("XLLM_DSV41_W6P_FUSE_MOE_FP8_GATE_AG", false);
+    if (w6p_fuse_moe_fp8_gate_ag && packed_fp8 && !w6p_ipc_ag &&
+        config_.prefill_gate_row_partition && ep_group_->world_size() == 8 &&
+        to_send.dim() == 2 && to_send.scalar_type() == torch::kUInt8 &&
+        (to_send.size(1) % 16) == 0) {
+      const int64_t lrows = local.size(0);
+      const int64_t total_g = lrows * ep_group_->world_size();
+      std::optional<torch::Tensor> local_ids;
+      if (input_ids.has_value() && input_ids->defined()) {
+        CHECK_EQ(input_ids->numel(), total_g);
+        local_ids =
+            input_ids->reshape({-1}).narrow(0, ep_group_->rank() * lrows, lrows);
+      }
+      torch::Tensor lw;
+      torch::Tensor li;
+      {
+        const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
+        std::tie(lw, li) = gate_->forward(local, local_ids);
+      }
+      CHECK_EQ(lw.scalar_type(), torch::kFloat32);
+      CHECK_EQ(li.scalar_type(), torch::kInt64);
+      const int64_t topk_gate = lw.size(1);
+      torch::Tensor packed_u8 = kernel::musa::deepseek_v41_prefill_pack_fp8_gate_u8(
+          to_send.contiguous(), lw.contiguous(), li.contiguous());
+      torch::Tensor all_packed;
+      {
+        const DeepseekV41ProfileRange agrange("V41/MoE/fused_fp8_gate_ag");
+        all_packed = ep_group_->allgather_base_sync(packed_u8)
+                         .contiguous()
+                         .reshape({total_g, packed_u8.size(1)});
+      }
+      std::tie(input, weights, indices) =
+          kernel::musa::deepseek_v41_prefill_unpack_fp8_gate_u8(
+              all_packed, to_send.size(1), topk_gate);
+      LOG_FIRST_N(INFO, 2)
+          << "V41_W6P_FUSE_MOE_FP8_GATE_AG_ACTIVE rows=" << total_g
+          << " stride_b=" << packed_u8.size(1) << " topk=" << topk_gate;
+    } else if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
         ep_group_->world_size() == 8 && to_send.dim() == 2 &&
         to_send.is_contiguous()) {
       // W6P-1: Use fast direct MTLink IPC AllGather whenever to_send <= 2MB/rank (covers ALL L0..39 real prefills!)

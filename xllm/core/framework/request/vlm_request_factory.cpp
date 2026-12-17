@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/util/threadpool.h"
 #include "core/util/env_var.h"
 #include "core/util/hash_util.h"
 #include "framework/multimodal/mm_batch_data.h"
@@ -182,6 +183,8 @@ Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
     size_t total_mm_items = 0;
 
     Timer transfer_timer;
+    std::vector<const MMContent*> flat_items;
+    std::vector<size_t> hashable_indices;
     for (const auto& message : messages) {
       const auto* mmc = std::get_if<MMContentVec>(&message.content);
       if (mmc == nullptr) {
@@ -191,22 +194,49 @@ Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
         if (item.type == "text") {
           continue;
         }
-        const size_t flat_idx = total_mm_items++;
+        const size_t flat_idx = flat_items.size();
+        flat_items.push_back(&item);
         if (is_cacheable_base64_image(item)) {
-          const XXH3Key url_key = hash_string(item.image_url.url);
-          std::optional<MMDataItem> cached = dataurl_cache_->lookup(url_key);
-          if (cached.has_value()) {
-            hits.emplace_back(std::move(cached));
-            continue;
-          }
-          hits.emplace_back(std::nullopt);
-          miss_slots.emplace_back(MissSlot{flat_idx, url_key});
-          miss_mmc.emplace_back(item);
-        } else {
-          hits.emplace_back(std::nullopt);
-          miss_slots.emplace_back(MissSlot{flat_idx, std::nullopt});
-          miss_mmc.emplace_back(item);
+          hashable_indices.push_back(flat_idx);
         }
+      }
+    }
+    total_mm_items = flat_items.size();
+    std::vector<std::optional<XXH3Key>> computed_keys(total_mm_items);
+    if (hashable_indices.size() >= 2) {
+      static ThreadPool kUrlHashPool(16, /*cpu_binding=*/false, "VlmUrlHash");
+      TaskGroup hash_group(hashable_indices.size() - 1);
+      for (size_t k = 1; k < hashable_indices.size(); ++k) {
+        const size_t idx = hashable_indices[k];
+        kUrlHashPool.schedule(hash_group.wrap([&, idx]() {
+          computed_keys[idx] = hash_string(flat_items[idx]->image_url.url);
+        }));
+      }
+      computed_keys[hashable_indices[0]] =
+          hash_string(flat_items[hashable_indices[0]]->image_url.url);
+      hash_group.wait();
+    } else {
+      for (size_t idx : hashable_indices) {
+        computed_keys[idx] = hash_string(flat_items[idx]->image_url.url);
+      }
+    }
+    hits.reserve(total_mm_items);
+    for (size_t flat_idx = 0; flat_idx < total_mm_items; ++flat_idx) {
+      const MMContent& item = *flat_items[flat_idx];
+      if (computed_keys[flat_idx].has_value()) {
+        const XXH3Key url_key = *computed_keys[flat_idx];
+        std::optional<MMDataItem> cached = dataurl_cache_->lookup(url_key);
+        if (cached.has_value()) {
+          hits.emplace_back(std::move(cached));
+          continue;
+        }
+        hits.emplace_back(std::nullopt);
+        miss_slots.emplace_back(MissSlot{flat_idx, url_key});
+        miss_mmc.emplace_back(item);
+      } else {
+        hits.emplace_back(std::nullopt);
+        miss_slots.emplace_back(MissSlot{flat_idx, std::nullopt});
+        miss_mmc.emplace_back(item);
       }
     }
 

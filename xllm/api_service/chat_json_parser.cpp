@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 #include <string_view>
 
@@ -94,8 +95,45 @@ const ChatJsonParser& ChatJsonParser::anthropic() {
   return k_anthropic_parser;
 }
 
+namespace {
+bool vlm_json_needs_preprocess(std::string_view s) {
+  if (s.find("\"tool_calls\"") != std::string_view::npos ||
+      s.find("\"tool_choice\"") != std::string_view::npos ||
+      s.find("<img>") != std::string_view::npos) {
+    return true;
+  }
+  constexpr std::string_view kContentKey = "\"content\"";
+  size_t pos = 0;
+  while ((pos = s.find(kContentKey, pos)) != std::string_view::npos) {
+    pos += kContentKey.size();
+    while (pos < s.size() &&
+           (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+      ++pos;
+    }
+    if (pos < s.size() && s[pos] == ':') {
+      ++pos;
+      while (pos < s.size() &&
+             (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+        ++pos;
+      }
+      if (pos >= s.size() || s[pos] != '[') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+}  // namespace
+
 std::pair<Status, std::string> VlmChatJsonParser::preprocess(
     std::string json_str) const {
+  static const bool fast_bypass = []() {
+    const char* v = std::getenv("XLLM_VLM_FAST_JSON_BYPASS");
+    return v == nullptr || std::string_view(v) != "0";
+  }();
+  if (fast_bypass && !vlm_json_needs_preprocess(json_str)) {
+    return {Status(), std::move(json_str)};
+  }
   try {
     auto json = nlohmann::json::parse(json_str);
     bool modified = false;

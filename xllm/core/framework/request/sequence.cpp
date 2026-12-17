@@ -116,6 +116,69 @@ std::vector<RecItemInfo> normalize_rec_item_infos(
 }
 }  // namespace
 
+PenaltySlotAllocator& PenaltySlotAllocator::instance() {
+  static PenaltySlotAllocator inst;
+  return inst;
+}
+
+uint64_t PenaltySlotAllocator::next_seq_uid() {
+  static std::atomic<uint64_t> counter{1};
+  return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+PenaltySlotAllocator::Allocation PenaltySlotAllocator::acquire_or_reuse(
+    uint64_t seq_uid,
+    int32_t current_slot,
+    bool table_synced,
+    const uint64_t* protected_uids,
+    size_t num_protected) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const uint64_t now = ++tick_;
+  if (current_slot >= 0 && current_slot < kMaxSlots &&
+      owner_uid_[static_cast<size_t>(current_slot)] == seq_uid) {
+    last_use_tick_[static_cast<size_t>(current_slot)] = now;
+    return Allocation{current_slot, !table_synced};
+  }
+  for (int32_t i = 0; i < kMaxSlots; ++i) {
+    if (owner_uid_[static_cast<size_t>(i)] == 0) {
+      owner_uid_[static_cast<size_t>(i)] = seq_uid;
+      last_use_tick_[static_cast<size_t>(i)] = now;
+      return Allocation{i, true};
+    }
+  }
+  auto is_protected = [&](uint64_t uid) {
+    for (size_t k = 0; k < num_protected; ++k) {
+      if (protected_uids[k] == uid) return true;
+    }
+    return false;
+  };
+  int32_t victim = -1;
+  uint64_t oldest_tick = UINT64_MAX;
+  for (int32_t i = 0; i < kMaxSlots; ++i) {
+    const uint64_t uid = owner_uid_[static_cast<size_t>(i)];
+    if (is_protected(uid)) continue;
+    if (last_use_tick_[static_cast<size_t>(i)] < oldest_tick) {
+      oldest_tick = last_use_tick_[static_cast<size_t>(i)];
+      victim = i;
+    }
+  }
+  if (victim >= 0) {
+    owner_uid_[static_cast<size_t>(victim)] = seq_uid;
+    last_use_tick_[static_cast<size_t>(victim)] = now;
+    return Allocation{victim, true};
+  }
+  return Allocation{-1, false};
+}
+
+void PenaltySlotAllocator::release(int32_t slot_id, uint64_t seq_uid) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (slot_id >= 0 && slot_id < kMaxSlots &&
+      owner_uid_[static_cast<size_t>(slot_id)] == seq_uid) {
+    owner_uid_[static_cast<size_t>(slot_id)] = 0;
+    last_use_tick_[static_cast<size_t>(slot_id)] = 0;
+  }
+}
+
 const std::string Sequence::ENCODER_SPARSE_EMBEDDING_NAME = "sparse_embedding";
 const std::string Sequence::DECODER_CONTEXT_EMBEDDING_NAME =
     "decoder_context_embedding";
@@ -709,6 +772,7 @@ void Sequence::update_token(size_t index, const Token& token) {
   if (need_unique_tokens_) {
     --token_to_count_map_[origin_token_id];
     ++token_to_count_map_[token_id];
+    invalidate_penalty_table();
   }
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {
@@ -1154,6 +1218,7 @@ void Sequence::clear_host_cache_match() {
 // release all cache blocks
 void Sequence::reset() {
   is_engram_history_restored_ = false;
+  invalidate_penalty_table();
   kv_state_.reset();
   host_kv_state_.reset();
   clear_host_cache_match();

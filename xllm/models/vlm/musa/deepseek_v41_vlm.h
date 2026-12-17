@@ -111,14 +111,16 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
     return language_model_->greedy_tokens(hidden_states, selected_idxes, out_hidden);
   }
 
-  bool fast_topk_sample(const torch::Tensor& hidden_states,
-                        const torch::Tensor& selected_idxes,
-                        const SamplingParameters& sampling_params,
-                        int64_t max_top_k,
-                        torch::Tensor& out_hidden,
-                        torch::Tensor& out_next_tokens,
-                        torch::Tensor& out_sparse_ids,
-                        torch::Tensor& out_sparse_probs) override {
+  bool fast_topk_sample(
+      const torch::Tensor& hidden_states,
+      const torch::Tensor& selected_idxes,
+      const SamplingParameters& sampling_params,
+      int64_t max_top_k,
+      torch::Tensor& out_hidden,
+      torch::Tensor& out_next_tokens,
+      torch::Tensor& out_sparse_ids,
+      torch::Tensor& out_sparse_probs,
+      const torch::Tensor& precomp_local_logits = torch::Tensor()) override {
     return language_model_->fast_topk_sample(hidden_states,
                                              selected_idxes,
                                              sampling_params,
@@ -126,7 +128,8 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
                                              out_hidden,
                                              out_next_tokens,
                                              out_sparse_ids,
-                                             out_sparse_probs);
+                                             out_sparse_probs,
+                                             precomp_local_logits);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader) override {
@@ -152,6 +155,14 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
       const std::vector<std::string>& request_ids,
       const std::vector<int64_t>& branch_b_lens) override {
     language_model_->commit_tree_branch_b(request_ids, branch_b_lens);
+  }
+
+  void commit_tree_branch_b_async(
+      const std::vector<std::string>& request_ids,
+      const torch::Tensor& branch_b_lens_dev,
+      std::vector<torch::Tensor>* retain_out) override {
+    language_model_->commit_tree_branch_b_async(
+        request_ids, branch_b_lens_dev, retain_out);
   }
 
   void prepare_expert_weight(int32_t layer_id,

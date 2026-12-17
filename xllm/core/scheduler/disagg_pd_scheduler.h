@@ -18,8 +18,11 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <brpc/channel.h>
 
+#include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -313,6 +316,33 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::mutex req_to_channel_map_mutex_;
   std::mutex instance_channel_map_mutex_;
 
+  struct AsyncPullAllocState {
+    std::unique_ptr<brpc::Controller> cntl;
+    std::unique_ptr<proto::DisaggRequests> reqs;
+    std::unique_ptr<proto::DisaggResponses> resps;
+    std::string selected_instance;
+    InstanceInfo remote_info;
+    proto::DisaggPDService_Stub* stub = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+
+    void wait() {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [this] { return done; });
+    }
+  };
+  static void on_async_pull_alloc_done(
+      std::shared_ptr<AsyncPullAllocState>* holder);
+  bool finalize_async_pull_alloc(const std::shared_ptr<Request>& request,
+                                 Status* fail_status = nullptr);
+  struct PendingPullAllocEntry {
+    std::shared_ptr<AsyncPullAllocState> state;
+    size_t req_index = 0;
+  };
+  std::mutex pending_pull_alloc_mutex_;
+  std::unordered_map<std::string, PendingPullAllocEntry> pending_pull_allocs_;
+
   // for prefill, dispatch request to Decode instance
   std::unique_ptr<std::thread> dispatch_thread_;
 
@@ -328,10 +358,14 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>& queues) override;
 
-  // use threadpool to handle prefill-completed request
-  ThreadPool prefill_threadpool_{/*num_threads=*/1,
-                                 /*cpu_binding=*/false,
-                                 /*pool_name=*/"DisaggPDScheduler.prefill"};
+  // use threadpool to handle prefill-completed request (XLLM_PD_PREFILL_HANDOFF_THREADS)
+  ThreadPool prefill_threadpool_{
+      /*num_threads=*/static_cast<size_t>(
+          std::getenv("XLLM_PD_PREFILL_HANDOFF_THREADS") != nullptr
+              ? std::max(1, std::atoi(std::getenv("XLLM_PD_PREFILL_HANDOFF_THREADS")))
+              : 1),
+      /*cpu_binding=*/false,
+      /*pool_name=*/"DisaggPDScheduler.prefill"};
 
   // Release retries must not delay FirstGeneration or local KV reclamation.
   ThreadPool reservation_release_threadpool_{

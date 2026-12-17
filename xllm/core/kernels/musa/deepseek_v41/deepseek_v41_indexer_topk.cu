@@ -91,13 +91,15 @@ __global__ void __launch_bounds__(kThreads) indexer_select_native_kernel(
     int32_t width,
     int32_t count,
     int32_t sort_len,
-    int32_t pos_ratio = 0) {
+    int32_t pos_ratio = 0,
+    int64_t score_row_stride = -1) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const float* score_row = scores + static_cast<int64_t>(row) * width;
+  const int64_t row_stride = score_row_stride > 0 ? score_row_stride : static_cast<int64_t>(width);
+  const float* score_row = scores + static_cast<int64_t>(row) * row_stride;
   const bool* cand_row =
       candidates != nullptr ? candidates + static_cast<int64_t>(row) * width
                             : nullptr;
@@ -3504,13 +3506,15 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_wide_kerne
     int32_t topk_blocks,
     int32_t block_size,
     int32_t num_blocks,
-    int32_t pos_ratio = 0) {
+    int32_t pos_ratio = 0,
+    int64_t score_row_stride = -1) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
   const int32_t warp = tid >> 5;
 
-  const float* score_row = scores + static_cast<int64_t>(row) * width;
+  const int64_t row_stride = score_row_stride > 0 ? score_row_stride : static_cast<int64_t>(width);
+  const float* score_row = scores + static_cast<int64_t>(row) * row_stride;
   bool* out_row = output + static_cast<int64_t>(row) * width;
 
   const int64_t vis_in = static_cast<int64_t>(visible[row]);
@@ -3739,12 +3743,14 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
     int32_t topk_blocks,
     int32_t block_size,
     int32_t num_blocks,
-    int32_t pos_ratio = 0) {
+    int32_t pos_ratio = 0,
+    int64_t score_row_stride = -1) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
 
-  const float* score_row = scores + static_cast<int64_t>(row) * width;
+  const int64_t row_stride = score_row_stride > 0 ? score_row_stride : static_cast<int64_t>(width);
+  const float* score_row = scores + static_cast<int64_t>(row) * row_stride;
   bool* out_row = output + static_cast<int64_t>(row) * width;
 
   const int64_t vis_in = static_cast<int64_t>(visible[row]);
@@ -4039,7 +4045,10 @@ torch::Tensor deepseek_v41_indexer_select_native(
   CHECK_GT(topk, 0);
   CHECK_LE(topk, kMaxTopK);
   torch::DeviceGuard guard(scores.device());
-  const torch::Tensor s_contig = scores.contiguous();
+  const bool row_strided_ok =
+      scores.stride(1) == 1 && scores.stride(0) >= scores.size(1);
+  const torch::Tensor s_view = row_strided_ok ? scores : scores.contiguous();
+  const int64_t score_row_stride = s_view.stride(0);
   const torch::Tensor v_contig = visible.contiguous();
   torch::Tensor c_contig;
   if (candidates.has_value()) {
@@ -4049,15 +4058,15 @@ torch::Tensor deepseek_v41_indexer_select_native(
     CHECK_EQ(candidates->sizes(), scores.sizes());
     c_contig = candidates->contiguous();
   }
-  const int32_t width = static_cast<int32_t>(s_contig.size(1));
-  const int32_t count = static_cast<int32_t>(std::min(topk, s_contig.size(1)));
+  const int32_t width = static_cast<int32_t>(s_view.size(1));
+  const int32_t count = static_cast<int32_t>(std::min(topk, s_view.size(1)));
   int32_t sort_len = 1;
   while (sort_len < count) {
     sort_len <<= 1;
   }
-  torch::Tensor output = torch::empty({s_contig.size(0), count},
-                                      s_contig.options().dtype(torch::kInt32));
-  if (s_contig.size(0) == 0) {
+  torch::Tensor output = torch::empty({s_view.size(0), count},
+                                      s_view.options().dtype(torch::kInt32));
+  if (s_view.size(0) == 0) {
     return output;
   }
   const bool* cand_ptr = c_contig.defined() ? c_contig.data_ptr<bool>() : nullptr;
@@ -4069,7 +4078,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
     const char* e = std::getenv("XLLM_DSV41_W6D_MB_SELECT_MAX_Q");
     return (e != nullptr && e[0] != '\0') ? std::stoll(e) : int64_t{kMaxMbQ};
   }();
-  const int64_t num_q = s_contig.size(0);
+  const int64_t num_q = s_view.size(0);
   // Wave 9Y: 1024-thread zero-contention dynamic-SMEM BIT0-exact BF16 nosort select (width <= 32768!)
   static const bool w9y_smem1024_sel = []() {
     const char* e = std::getenv("XLLM_DSV41_W9Y_SMEM1024_SELECT");
@@ -4104,6 +4113,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
           w9y_smem_sel_1024_u32_kernel<int32_t>,
           musaFuncAttributeMaxDynamicSharedMemorySize, 65536);
     });
+    const torch::Tensor s_contig = s_view.contiguous();
     auto stream = current_musa_stream(s_contig.device());
     const int32_t pr = static_cast<int32_t>(pos_ratio);
     const size_t smem_bytes = static_cast<size_t>((width + 3) & ~3) * sizeof(uint16_t);
@@ -4143,6 +4153,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
   if (w9p_fast_smem_sel && w9p_nosort_env && bf16_scores_guaranteed &&
       num_q >= w9p_smem_min_q && num_q <= w9p_smem_max_q &&
       width > 0 && count > 0 && width <= 16384 && count <= kMaxTopK) {
+    const torch::Tensor s_contig = s_view.contiguous();
     auto stream = current_musa_stream(s_contig.device());
     const int32_t pr = static_cast<int32_t>(pos_ratio);
     if (v_contig.scalar_type() == torch::kInt64) {
@@ -4172,6 +4183,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
   }();
   if (w8q_smem_sel && bf16_scores_guaranteed && num_q >= 1 && num_q <= w8t_sel_max_q &&
       width > 0 && count > 0 && width <= 16384 && count <= kMaxTopK) {
+    const torch::Tensor s_contig = s_view.contiguous();
     auto stream = current_musa_stream(s_contig.device());
     const int32_t pr = static_cast<int32_t>(pos_ratio);
     if (v_contig.scalar_type() == torch::kInt64) {
@@ -4190,6 +4202,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
   }
   if (w5q_mb_select && num_q >= 1 && num_q <= w6d_mb_max_q &&
       num_q <= kMaxMbQ && width >= 4096 && count <= kMaxTopK) {
+    const torch::Tensor s_contig = s_view.contiguous();
     auto stream = current_musa_stream(s_contig.device());
     auto& sc = get_w5q_mb_scratch(s_contig.device(), stream);
     uint32_t* ph0 = reinterpret_cast<uint32_t*>(sc.part_hist0.data_ptr<int32_t>());
@@ -4285,32 +4298,34 @@ torch::Tensor deepseek_v41_indexer_select_native(
   const int32_t pr = static_cast<int32_t>(pos_ratio);
   if (v_contig.scalar_type() == torch::kInt64) {
     indexer_select_native_kernel<int64_t>
-        <<<static_cast<uint32_t>(s_contig.size(0)),
+        <<<static_cast<uint32_t>(s_view.size(0)),
            kThreads,
            0,
-           current_musa_stream(s_contig.device())>>>(
-            s_contig.data_ptr<float>(),
+           current_musa_stream(s_view.device())>>>(
+            s_view.data_ptr<float>(),
             cand_ptr,
             v_contig.data_ptr<int64_t>(),
             output.data_ptr<int32_t>(),
             width,
             count,
             sort_len,
-            pr);
+            pr,
+            score_row_stride);
   } else {
     indexer_select_native_kernel<int32_t>
-        <<<static_cast<uint32_t>(s_contig.size(0)),
+        <<<static_cast<uint32_t>(s_view.size(0)),
            kThreads,
            0,
-           current_musa_stream(s_contig.device())>>>(
-            s_contig.data_ptr<float>(),
+           current_musa_stream(s_view.device())>>>(
+            s_view.data_ptr<float>(),
             cand_ptr,
             v_contig.data_ptr<int32_t>(),
             output.data_ptr<int32_t>(),
             width,
             count,
             sort_len,
-            pr);
+            pr,
+            score_row_stride);
   }
   check_musa_kernel_launch("V4.1 native 2-pass radix indexer select");
   return output;
@@ -4338,77 +4353,84 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
   const int64_t num_blocks = (scores.size(1) + block_size - 1) / block_size;
   CHECK_LE(num_blocks, std::numeric_limits<int32_t>::max());
   torch::DeviceGuard guard(scores.device());
-  const torch::Tensor s_contig = scores.contiguous();
+  const bool row_strided_ok =
+      scores.stride(1) == 1 && scores.stride(0) >= scores.size(1);
+  const torch::Tensor s_view = row_strided_ok ? scores : scores.contiguous();
+  const int64_t score_row_stride = s_view.stride(0);
   const torch::Tensor v_contig = visible.contiguous();
   torch::Tensor output =
-      torch::empty(s_contig.sizes(), s_contig.options().dtype(torch::kBool));
-  if (s_contig.size(0) == 0) {
+      torch::empty(s_view.sizes(), s_view.options().dtype(torch::kBool));
+  if (s_view.size(0) == 0) {
     return output;
   }
   const int32_t pr = static_cast<int32_t>(pos_ratio);
   if (num_blocks <= kMaxCandidateBlocks) {
     if (v_contig.scalar_type() == torch::kInt64) {
       indexer_candidates_native_kernel<int64_t>
-          <<<static_cast<uint32_t>(s_contig.size(0)),
+          <<<static_cast<uint32_t>(s_view.size(0)),
              kThreads,
              0,
-             current_musa_stream(s_contig.device())>>>(
-              s_contig.data_ptr<float>(),
+             current_musa_stream(s_view.device())>>>(
+              s_view.data_ptr<float>(),
               v_contig.data_ptr<int64_t>(),
               output.data_ptr<bool>(),
-              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(s_view.size(1)),
               static_cast<int32_t>(topk_blocks),
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
-              pr);
+              pr,
+              score_row_stride);
     } else {
       indexer_candidates_native_kernel<int32_t>
-          <<<static_cast<uint32_t>(s_contig.size(0)),
+          <<<static_cast<uint32_t>(s_view.size(0)),
              kThreads,
              0,
-             current_musa_stream(s_contig.device())>>>(
-              s_contig.data_ptr<float>(),
+             current_musa_stream(s_view.device())>>>(
+              s_view.data_ptr<float>(),
               v_contig.data_ptr<int32_t>(),
               output.data_ptr<bool>(),
-              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(s_view.size(1)),
               static_cast<int32_t>(topk_blocks),
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
-              pr);
+              pr,
+              score_row_stride);
     }
   } else {
     LOG_FIRST_N(INFO, 2) << "V41_NATIVE_CANDIDATES_WIDE queries="
-                         << s_contig.size(0) << " width=" << s_contig.size(1)
+                         << s_view.size(0) << " width=" << s_view.size(1)
                          << " num_blocks=" << num_blocks
                          << " topk_blocks=" << topk_blocks;
     if (v_contig.scalar_type() == torch::kInt64) {
       indexer_candidates_native_wide_kernel<int64_t>
-          <<<static_cast<uint32_t>(s_contig.size(0)),
+          <<<static_cast<uint32_t>(s_view.size(0)),
              kThreads,
              0,
-             current_musa_stream(s_contig.device())>>>(
-              s_contig.data_ptr<float>(),
+             current_musa_stream(s_view.device())>>>(
+              s_view.data_ptr<float>(),
               v_contig.data_ptr<int64_t>(),
               output.data_ptr<bool>(),
-              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(s_view.size(1)),
               static_cast<int32_t>(topk_blocks),
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
-              pr);
+              pr,
+              score_row_stride);
     } else {
       indexer_candidates_native_wide_kernel<int32_t>
-          <<<static_cast<uint32_t>(s_contig.size(0)),
+          <<<static_cast<uint32_t>(s_view.size(0)),
              kThreads,
              0,
-             current_musa_stream(s_contig.device())>>>(
-              s_contig.data_ptr<float>(),
+             current_musa_stream(s_view.device())>>>(
+              s_view.data_ptr<float>(),
               v_contig.data_ptr<int32_t>(),
               output.data_ptr<bool>(),
-              static_cast<int32_t>(s_contig.size(1)),
+              static_cast<int32_t>(s_view.size(1)),
               static_cast<int32_t>(topk_blocks),
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
-              pr);
+              pr,
+              score_row_stride);
     }
   }
   check_musa_kernel_launch("V4.1 native 2-pass fused candidate mask expand");

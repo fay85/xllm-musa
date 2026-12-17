@@ -459,24 +459,36 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
   const int64_t burst_blocks =
       std::max(util::ceil_div(burst_budget, block_size), publish_unit_blocks);
   int64_t handoff_reserve_blocks = 0;
+  int64_t extra_swa_blocks = 0;
 #if defined(USE_MUSA)
-  // A completed P request can retain its SWA pages until D's PULL completes.
-  if (options.enable_disagg_pd &&
+  const bool is_v41_family =
+      util::is_deepseek_v41_model_type(model_args.model_type()) ||
+      util::is_deepseek_v41_dspark_model_type(model_args.model_type());
+  const bool is_v41_pd_prefill =
+      options.enable_disagg_pd &&
       options.instance_role == InstanceRole::PREFILL &&
-      !options.is_draft_engine && options.dp_size == 1 &&
+      options.dp_size == 1 && is_v41_family;
+  // A completed P request can retain its SWA pages until D's PULL completes.
+  // Apply to both Target and Draft (~50 MiB on Draft) so Draft's SWA ring never
+  // lags Target's by 128 blocks.
+  if (is_v41_pd_prefill &&
       options.enable_chunked_prefill &&
       options.max_tokens_per_chunk_for_prefill >= 8192 &&
-      util::is_deepseek_v41_model_type(model_args.model_type()) &&
       util::get_bool_env("XLLM_DSV41_PD_PREFILL_SWA_HANDOFF_RESERVE", false)) {
     handoff_reserve_blocks = util::ceil_div(
         options.max_tokens_per_chunk_for_prefill, block_size);
     LOG(INFO) << "[DSV41_P_SWA_HANDOFF_RESERVE] blocks="
               << handoff_reserve_blocks
-              << ", chunk=" << options.max_tokens_per_chunk_for_prefill;
+              << ", chunk=" << options.max_tokens_per_chunk_for_prefill
+              << ", draft=" << options.is_draft_engine;
+  }
+  if (is_v41_pd_prefill) {
+    extra_swa_blocks = std::max<int64_t>(
+        0, util::get_int_env("XLLM_DSV41_PD_PREFILL_SWA_EXTRA_BLOCKS", 0));
   }
 #endif
   return swa_blocks_per_seq * max_seqs + burst_blocks + max_seqs + 2 +
-         handoff_reserve_blocks;
+         handoff_reserve_blocks + extra_swa_blocks;
 }
 
 Dsv4KVCacheEstimateCost estimate_dsv4_family_kv_cache_cost(
@@ -533,16 +545,12 @@ void init_dsv4_counts(const ModelArgs& model_args,
                       const KVCacheEstimateOptions& options,
                       KVCacheCapacity* kv_cache_cap) {
   CHECK(kv_cache_cap != nullptr);
-  const Dsv4KVCacheEstimateCost cache_cost =
+  Dsv4KVCacheEstimateCost cache_cost =
       estimate_dsv4_family_kv_cache_cost(model_args, options);
   kv_cache_cap->block_size(cache_cost.block_size)
       .swa_block_size(dsv4_swa_block_size());
-  CHECK_GE(kv_cache_cap->cache_size_in_bytes(), cache_cost.constant_swa_bytes)
-      << "no memory for the minimum DSV4 SWA cache, required="
-      << readable_size(cache_cost.constant_swa_bytes)
-      << ", available=" << readable_size(kv_cache_cap->cache_size_in_bytes());
-  int64_t token_mem =
-      kv_cache_cap->cache_size_in_bytes() - cache_cost.constant_swa_bytes;
+  bool has_draft_cost = false;
+  Dsv4KVCacheEstimateCost draft_cost;
   if (options.draft_model_args != nullptr) {
     CHECK(options.draft_options != nullptr)
         << "DSV4 draft options must be provided with draft model args";
@@ -550,9 +558,103 @@ void init_dsv4_counts(const ModelArgs& model_args,
         util::is_deepseek_v4_model_type(options.draft_model_args->model_type()))
         << "DSV4 speculative kv cache estimation only supports DeepSeek V4 "
            "draft";
-    const Dsv4KVCacheEstimateCost draft_cost =
-        estimate_dsv4_family_kv_cache_cost(*options.draft_model_args,
-                                           *options.draft_options);
+    draft_cost = estimate_dsv4_family_kv_cache_cost(*options.draft_model_args,
+                                                    *options.draft_options);
+    has_draft_cost = true;
+  }
+#if defined(USE_MUSA)
+  // Safety clamp for XLLM_DSV41_PD_PREFILL_SWA_EXTRA_BLOCKS across Target,
+  // combined Target+Draft, and Draft-only estimations: never starve the KV
+  // block pool below max(4096, 4 * max_tokens_per_batch / block_size) and
+  // never exceed cache_size_in_bytes on Draft-only estimation.
+  const bool is_v41_family_clamp =
+      util::is_deepseek_v41_model_type(model_args.model_type()) ||
+      util::is_deepseek_v41_dspark_model_type(model_args.model_type());
+  const bool clamp_v41_pd_prefill =
+      options.enable_disagg_pd &&
+      options.instance_role == InstanceRole::PREFILL &&
+      options.dp_size == 1 && is_v41_family_clamp;
+  const int64_t requested_extra_swa =
+      clamp_v41_pd_prefill
+          ? std::max<int64_t>(
+                0,
+                util::get_int_env("XLLM_DSV41_PD_PREFILL_SWA_EXTRA_BLOCKS", 0))
+          : 0;
+  if (requested_extra_swa > 0 && cache_cost.swa_bytes_per_block > 0 &&
+      cache_cost.swa_count > requested_extra_swa) {
+    const int64_t base_swa_count = cache_cost.swa_count - requested_extra_swa;
+    const int64_t base_swa_bytes =
+        base_swa_count * cache_cost.swa_bytes_per_block;
+    int64_t base_draft_swa_count = 0;
+    int64_t base_draft_swa_bytes = 0;
+    int64_t extra_draft_bpb = 0;
+    bool draft_has_extra = false;
+    if (has_draft_cost) {
+      const bool draft_is_v41_pd =
+          options.draft_options->enable_disagg_pd &&
+          options.draft_options->instance_role == InstanceRole::PREFILL &&
+          options.draft_options->dp_size == 1 &&
+          (util::is_deepseek_v41_model_type(
+               options.draft_model_args->model_type()) ||
+           util::is_deepseek_v41_dspark_model_type(
+               options.draft_model_args->model_type()));
+      if (draft_is_v41_pd && draft_cost.swa_bytes_per_block > 0 &&
+          draft_cost.swa_count > requested_extra_swa) {
+        draft_has_extra = true;
+        base_draft_swa_count = draft_cost.swa_count - requested_extra_swa;
+        base_draft_swa_bytes =
+            base_draft_swa_count * draft_cost.swa_bytes_per_block;
+        extra_draft_bpb = draft_cost.swa_bytes_per_block;
+      } else {
+        base_draft_swa_bytes = draft_cost.constant_swa_bytes;
+      }
+    }
+    const int64_t combined_unit_bytes =
+        cache_cost.token_unit_bytes +
+        (has_draft_cost ? draft_cost.token_unit_bytes : 0);
+    int64_t min_kv_blocks = 0;
+    int64_t min_kv_bytes = 0;
+    if (combined_unit_bytes > 0) {
+      const int64_t kv_block_sz = std::max<int64_t>(cache_cost.block_size, 1);
+      const int64_t batch_blocks = util::ceil_div(
+          std::max<int64_t>(options.max_tokens_per_batch, kv_block_sz),
+          kv_block_sz);
+      min_kv_blocks = std::max<int64_t>(4096, batch_blocks * 4);
+      min_kv_bytes = min_kv_blocks * combined_unit_bytes;
+    }
+    const int64_t per_extra_bytes =
+        cache_cost.swa_bytes_per_block + extra_draft_bpb;
+    const int64_t headroom_for_extra = kv_cache_cap->cache_size_in_bytes() -
+                                       base_swa_bytes - base_draft_swa_bytes -
+                                       min_kv_bytes;
+    const int64_t max_allowed_extra =
+        headroom_for_extra > 0 ? headroom_for_extra / per_extra_bytes : 0;
+    const int64_t applied_extra =
+        std::min<int64_t>(requested_extra_swa, max_allowed_extra);
+    cache_cost.swa_count = base_swa_count + applied_extra;
+    cache_cost.constant_swa_bytes =
+        cache_cost.swa_count * cache_cost.swa_bytes_per_block;
+    if (draft_has_extra) {
+      draft_cost.swa_count = base_draft_swa_count + applied_extra;
+      draft_cost.constant_swa_bytes =
+          draft_cost.swa_count * draft_cost.swa_bytes_per_block;
+    }
+    LOG(INFO) << "V41_PD_PREFILL_SWA_EXTRA_APPLIED requested="
+              << requested_extra_swa << " applied=" << applied_extra
+              << " swa_count=" << cache_cost.swa_count
+              << " draft_swa_count="
+              << (has_draft_cost ? draft_cost.swa_count : 0)
+              << " kv_blocks_floor=" << min_kv_blocks
+              << " is_draft=" << options.is_draft_engine;
+  }
+#endif
+  CHECK_GE(kv_cache_cap->cache_size_in_bytes(), cache_cost.constant_swa_bytes)
+      << "no memory for the minimum DSV4 SWA cache, required="
+      << readable_size(cache_cost.constant_swa_bytes)
+      << ", available=" << readable_size(kv_cache_cap->cache_size_in_bytes());
+  int64_t token_mem =
+      kv_cache_cap->cache_size_in_bytes() - cache_cost.constant_swa_bytes;
+  if (has_draft_cost) {
     const int64_t constant_bytes =
         cache_cost.constant_swa_bytes + draft_cost.constant_swa_bytes;
     CHECK_GE(kv_cache_cap->cache_size_in_bytes(), constant_bytes)

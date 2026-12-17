@@ -112,7 +112,9 @@ class DeepseekV41PagedAttention final {
       const torch::Tensor& query_positions,
       int64_t window_floor,
       bool static_verify = false,
-      int64_t prefill_query_offset = -1) {
+      int64_t prefill_query_offset = -1,
+      const torch::Tensor& compressed_padded_buf = torch::Tensor{},
+      int64_t compressed_head_pad = 0) {
     const DeepseekV41ProfileRange range("V41/Attention/SWA_sparse_and_commit");
     CHECK(query.defined() && current_kv.defined() && block_table.defined());
     CHECK_EQ(query.device(), cache_.device());
@@ -286,8 +288,28 @@ class DeepseekV41PagedAttention final {
             torch::where(valid, extra.to(torch::kInt64) + base_rows, -1);
         picks = torch::cat({picks, mapped}, -1);
       }
-      rows = skip_dummy_ring ? torch::cat({current_kv, compressed}, 0)
-                             : torch::cat({ring, current_kv, compressed}, 0);
+      if (!static_verify && compressed_padded_buf.defined() &&
+          compressed_head_pad >= base_rows &&
+          compressed_padded_buf.dim() == 2 &&
+          compressed_padded_buf.size(1) == cache_.size(2) &&
+          compressed_padded_buf.size(0) ==
+              compressed_head_pad + compressed.size(0)) {
+        rows = compressed_padded_buf.narrow(
+            0, compressed_head_pad - base_rows, base_rows + compressed.size(0));
+        if (skip_dummy_ring) {
+          rows.narrow(0, 0, current_kv.size(0)).copy_(current_kv);
+        } else {
+          rows.narrow(0, 0, ring.size(0)).copy_(ring);
+          rows.narrow(0, ring.size(0), current_kv.size(0)).copy_(current_kv);
+        }
+        LOG_FIRST_N(INFO, 4)
+            << "V41_W6P_ZERO_COPY_COMPRESSED_CAT_ACTIVE base_rows=" << base_rows
+            << " compressed=" << compressed.size(0)
+            << " head_pad=" << compressed_head_pad;
+      } else {
+        rows = skip_dummy_ring ? torch::cat({current_kv, compressed}, 0)
+                               : torch::cat({ring, current_kv, compressed}, 0);
+      }
     } else {
       rows = skip_dummy_ring ? current_kv.contiguous()
                              : torch::cat({ring, current_kv}, 0);

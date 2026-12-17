@@ -36,7 +36,9 @@ void SamplingParameters::init(
     const std::vector<std::vector<int64_t>>& unique_token_ids_vec,
     const std::vector<std::vector<int32_t>>& unique_token_counts_vec,
     const std::vector<int32_t>& unique_token_lens_vec,
-    const std::vector<torch::Tensor>& filter_mask_rows) {
+    const std::vector<torch::Tensor>& filter_mask_rows,
+    const std::vector<int32_t>& penalty_slot_ids_vec,
+    const std::vector<uint8_t>& penalty_init_mask_vec) {
   CHECK_EQ(req_sampling_params.size(), selected_token_idxes.size());
   CHECK_GE(req_sampling_params.size(), sample_idxes.size());
 
@@ -182,16 +184,38 @@ void SamplingParameters::init(
         json_object_mask_batch_build_latency_microseconds,
         static_cast<int64_t>(mask_batch_timer.elapsed_microseconds()));
   }
-  if (need_token_stats) {
+  const bool has_penalty_slots = !penalty_slot_ids_vec.empty();
+  if (has_penalty_slots) {
+    CHECK_EQ(req_sampling_params.size(), penalty_slot_ids_vec.size());
+    this->penalty_slot_ids =
+        torch::tensor(penalty_slot_ids_vec, int_tensor_options);
+    if (!penalty_init_mask_vec.empty()) {
+      CHECK_EQ(req_sampling_params.size(), penalty_init_mask_vec.size());
+      auto uint8_tensor_options = torch::TensorOptions()
+                                      .device(torch::kCPU)
+                                      .dtype(torch::kUInt8)
+                                      .pinned_memory(true);
+      this->penalty_init_mask =
+          torch::tensor(penalty_init_mask_vec, uint8_tensor_options);
+    }
+  }
+  if (need_token_stats &&
+      (!has_penalty_slots || !unique_token_ids_vec.empty())) {
     CHECK_EQ(req_sampling_params.size(), unique_token_ids_vec.size());
     CHECK_EQ(req_sampling_params.size(), unique_token_counts_vec.size());
     CHECK_EQ(req_sampling_params.size(), unique_token_lens_vec.size());
-    this->unique_token_ids =
-        create_2d_tensor(unique_token_ids_vec, torch::kInt64);
-    this->unique_token_counts =
-        create_2d_tensor(unique_token_counts_vec, torch::kInt);
-    this->unique_token_ids_lens =
-        torch::tensor(unique_token_lens_vec, int_tensor_options);
+    const bool any_unique_elems = std::any_of(
+        unique_token_ids_vec.begin(),
+        unique_token_ids_vec.end(),
+        [](const std::vector<int64_t>& v) { return !v.empty(); });
+    if (any_unique_elems || !has_penalty_slots) {
+      this->unique_token_ids =
+          create_2d_tensor(unique_token_ids_vec, torch::kInt64);
+      this->unique_token_counts =
+          create_2d_tensor(unique_token_counts_vec, torch::kInt);
+      this->unique_token_ids_lens =
+          torch::tensor(unique_token_lens_vec, int_tensor_options);
+    }
   }
 
   // construct do sample tensor
@@ -284,6 +308,8 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.unique_token_ids = safe_to(unique_token_ids, device, true);
   params.unique_token_counts = safe_to(unique_token_counts, device, true);
   params.unique_token_ids_lens = safe_to(unique_token_ids_lens, device, true);
+  params.penalty_slot_ids = safe_to(penalty_slot_ids, device, true);
+  params.penalty_init_mask = safe_to(penalty_init_mask, device, true);
 
   params.sample_idxes = sample_idxes.defined()
                             ? safe_to(sample_idxes, device).contiguous()
@@ -354,6 +380,10 @@ void SamplingParameters::concat(const SamplingParameters& param) {
       safe_concat(this->unique_token_counts, param.unique_token_counts, 0);
   this->unique_token_ids_lens =
       safe_concat(this->unique_token_ids_lens, param.unique_token_ids_lens, 0);
+  this->penalty_slot_ids =
+      safe_concat(this->penalty_slot_ids, param.penalty_slot_ids, 0);
+  this->penalty_init_mask =
+      safe_concat(this->penalty_init_mask, param.penalty_init_mask, 0);
   this->do_sample = safe_concat(this->do_sample, param.do_sample, 0);
   if (this->logprob_token_ids.defined() || param.logprob_token_ids.defined()) {
     const int64_t width = std::max(

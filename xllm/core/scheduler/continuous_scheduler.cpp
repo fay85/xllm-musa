@@ -263,19 +263,44 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
   instance_info_.kv_split_size =
       ::xllm::ParallelConfig::get_instance().kv_split_size_effective();
 
+  static const int32_t w8n_dyn_k_max = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8N_DYNAMIC_K_MAX");
+    return (e && e[0]) ? std::clamp(std::atoi(e), 0, 15) : 0;
+  }();
+  static const bool w8o_tree_2b = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8O_TREE_2B");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  static const int32_t w8w_chained_k = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_K");
+    return (e && e[0]) ? std::clamp(std::atoi(e), 0, 15) : 0;
+  }();
+  static const bool w8x_k9 = []() {
+    const char* g = std::getenv("XLLM_DSV41_W8X_GATED_K9_MAX_B");
+    const char* s = std::getenv("XLLM_DSV41_W8X_SUFFIX_UPGRADE_K9");
+    const char* k = std::getenv("XLLM_DSV41_W9K_SKIP_DRAFT_K9_MAX_B");
+    return (g && g[0] && std::atoi(g) > 0) ||
+           (s && s[0] == '1' && s[1] == '\0') ||
+           (k && k[0] && std::atoi(k) > 0);
+  }();
+  const int32_t eff_k = options_.num_speculative_tokens() > 0
+                            ? std::max({options_.num_speculative_tokens(),
+                                        w8n_dyn_k_max,
+                                        w8w_chained_k,
+                                        w8o_tree_2b ? 7 : 0,
+                                        w8x_k9 ? 9 : 0})
+                            : 0;
   if (options_.enable_schedule_overlap()) {
     // MTP overlap reserves N tokens for the unresolved Host update and N+1
     // for the next first draft, including the verifier bonus. Use this
     // conservative bound independently of model/backend execution admission.
-    if (options_.num_speculative_tokens() > 0 &&
+    if (eff_k > 0 &&
         SpeculativeConfig::is_mtp_algorithm(
             SpeculativeConfig::get_instance().speculative_algorithm())) {
-      CHECK_LE(options_.num_speculative_tokens(),
-               (std::numeric_limits<int32_t>::max() - 1) / 2);
-      min_speculative_tokens_required_ =
-          options_.num_speculative_tokens() * 2 + 1;
+      CHECK_LE(eff_k, (std::numeric_limits<int32_t>::max() - 1) / 2);
+      min_speculative_tokens_required_ = eff_k * 2 + 1;
     } else {
-      min_speculative_tokens_required_ = options_.num_speculative_tokens() * 2;
+      min_speculative_tokens_required_ = eff_k * 2;
     }
     // In overlap mode the worker may first correct the scheduler's fake
     // position by N tokens. DFlash2 prelaunch can then accept N+1 and issue
@@ -299,15 +324,10 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
          options_.instance_role() == InstanceRole::DECODE) &&
         !SpeculativeConfig::get_instance()
              .enable_adaptive_speculative_decode()) {
-      min_speculative_tokens_required_ += options_.num_speculative_tokens() + 1;
+      min_speculative_tokens_required_ += eff_k + 1;
     }
   } else {
-    static const int32_t w8n_dyn_k_max = []() {
-      const char* e = std::getenv("XLLM_DSV41_W8N_DYNAMIC_K_MAX");
-      return (e && e[0]) ? std::clamp(std::atoi(e), 0, 15) : 0;
-    }();
-    min_speculative_tokens_required_ =
-        std::max(options_.num_speculative_tokens(), w8n_dyn_k_max);
+    min_speculative_tokens_required_ = eff_k;
   }
 }
 

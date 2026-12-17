@@ -848,6 +848,47 @@ void DisaggPDScheduler::dispatch_requests() {
     const double allocation_prepare_seconds =
         decode_allocation_timer.elapsed_seconds();
 
+    // Wave 2 P5-4: In PULL mode Prefill computes into local KV blocks without
+    // needing dst_blocks during forward; fire AddNewRequests asynchronously so
+    // the RPC overlaps with Prefill GPU compute, then finalize before FirstGeneration.
+    static const bool async_pull_alloc = []() {
+      const char* v = std::getenv("XLLM_PD_ASYNC_PULL_ALLOC");
+      return v == nullptr || std::string_view(v) != "0";
+    }();
+    if (async_pull_alloc && options_.kv_cache_transfer_mode() == "PULL" &&
+        !requests.empty()) {
+      auto state = std::make_shared<AsyncPullAllocState>();
+      state->cntl = std::make_unique<brpc::Controller>();
+      state->reqs = std::make_unique<proto::DisaggRequests>(std::move(reqs));
+      state->resps = std::make_unique<proto::DisaggResponses>();
+      state->selected_instance = selected_instance;
+      state->remote_info = remote_info;
+      state->stub = stub;
+      {
+        std::lock_guard<std::mutex> lk(pending_pull_alloc_mutex_);
+        for (size_t i = 0; i < requests.size(); ++i) {
+          pending_pull_allocs_[requests[i]->request_id()] =
+              PendingPullAllocEntry{state, i};
+        }
+      }
+      stub->AddNewRequests(
+          state->cntl.get(),
+          state->reqs.get(),
+          state->resps.get(),
+          brpc::NewCallback(&DisaggPDScheduler::on_async_pull_alloc_done,
+                            new std::shared_ptr<AsyncPullAllocState>(state)));
+      LOG_FIRST_N(INFO, 4)
+          << "V41_P5_ASYNC_PULL_ALLOC_ACTIVE req_id="
+          << requests[0]->request_id() << " batch_size=" << requests.size();
+      for (auto& request : requests) {
+        if (discard_cancelled_dispatch_request(request)) {
+          continue;
+        }
+        request_queue_.write(request);
+      }
+      continue;
+    }
+
     // TODO: sync rpc here currently
     brpc::Controller cntl;
     Timer allocation_rpc_timer;
@@ -1005,6 +1046,7 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       // discards non-stream Prefill responses while waiting for Decode.
       if (request->finished()) {
         running_requests_[i] = nullptr;
+        finalize_async_pull_alloc(request, nullptr);
         release_failed_request(request);
         response_processor_->process_completed_request(request);
         cache_prefill_blocks(request.get());
@@ -1029,8 +1071,24 @@ void DisaggPDScheduler::prefill_send_first_generation() {
     return;
   }
 
+  // XLLM_PD_PREFILL_HANDOFF_THREADS: dispatch each completed request independently
+  // so multiple FirstGeneration RPCs + RDMA KV transfers overlap in parallel.
+  static const bool kPerReqHandoff = []() {
+    const char* v = std::getenv("XLLM_PD_PREFILL_HANDOFF_THREADS");
+    return v != nullptr && std::atoi(v) > 1;
+  }();
+  std::vector<std::vector<std::shared_ptr<Request>>> handoff_batches;
+  if (kPerReqHandoff && requests.size() > 1) {
+    handoff_batches.reserve(requests.size());
+    for (auto& req : requests) {
+      handoff_batches.push_back({std::move(req)});
+    }
+  } else {
+    handoff_batches.push_back(std::move(requests));
+  }
+  for (auto& batch_reqs : handoff_batches)
   prefill_threadpool_.schedule([this,
-                                requests = std::move(requests)]() mutable {
+                                requests = std::move(batch_reqs)]() mutable {
     // send request first token to remote instance
     // TODO: here we only support one sequence for now.
     auto fail_request = [this](const std::shared_ptr<Request>& request,
@@ -1059,6 +1117,16 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       kv_cache_manager_->deallocate(request.get());
     };
     for (auto& request : requests) {
+      Status async_alloc_status;
+      if (!finalize_async_pull_alloc(request, &async_alloc_status)) {
+        fail_handoff_request(
+            request,
+            async_alloc_status.ok()
+                ? Status(StatusCode::UNAVAILABLE,
+                         "Async PULL decode allocation failed")
+                : async_alloc_status);
+        continue;
+      }
       Timer first_generation_timer;
       // TODO: support batch request later
       proto::DisaggGenerationsRequests gens;
@@ -1237,8 +1305,206 @@ void DisaggPDScheduler::prefill_send_first_generation() {
   });
 }
 
+void DisaggPDScheduler::on_async_pull_alloc_done(
+    std::shared_ptr<AsyncPullAllocState>* holder) {
+  std::unique_ptr<std::shared_ptr<AsyncPullAllocState>> guard(holder);
+  auto& state = *guard;
+  {
+    std::lock_guard<std::mutex> lk(state->mu);
+    state->done = true;
+  }
+  state->cv.notify_all();
+}
+
+bool DisaggPDScheduler::finalize_async_pull_alloc(
+    const std::shared_ptr<Request>& request,
+    Status* fail_status) {
+  PendingPullAllocEntry entry;
+  {
+    std::lock_guard<std::mutex> lk(pending_pull_alloc_mutex_);
+    auto it = pending_pull_allocs_.find(request->request_id());
+    if (it == pending_pull_allocs_.end()) {
+      return true;
+    }
+    entry = std::move(it->second);
+    pending_pull_allocs_.erase(it);
+  }
+  auto& state = entry.state;
+  const size_t req_index = entry.req_index;
+  state->wait();
+
+  auto handle_rpc_fail = [&](const brpc::Controller& c) {
+    LOG(ERROR) << "Async PULL AddNewRequests failed for decode instance: "
+               << state->selected_instance << ", error: " << c.ErrorText();
+    const std::string peer =
+        c.remote_side().port == 0
+            ? state->remote_info.rpc_address
+            : butil::endpoint2str(c.remote_side()).c_str();
+    {
+      std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+      request->state().decode_rpc_address = peer;
+    }
+    if (fail_status != nullptr) {
+      *fail_status = rpc_failure_status(c);
+    }
+    return false;
+  };
+
+  if (state->cntl->Failed()) {
+    return handle_rpc_fail(*state->cntl);
+  }
+
+  if (state->resps->resps().size() != state->reqs->reqs().size() ||
+      req_index >= static_cast<size_t>(state->resps->resps().size())) {
+    if (fail_status != nullptr) {
+      *fail_status = Status(StatusCode::UNKNOWN,
+                            "Mismatched async AddNewRequests response size");
+    }
+    return false;
+  }
+
+  brpc::Controller* active_cntl = state->cntl.get();
+  const auto* active_resp =
+      &state->resps->resps(static_cast<int>(req_index));
+  brpc::Controller retry_cntl;
+  proto::DisaggRequests retry_req;
+  proto::DisaggResponses retry_resps;
+  bool retry_req_built = false;
+
+  // Retry transient Decode backpressure (e.g. momentary KV pressure) cleanly
+  // for this specific request only, without re-sending accepted batch siblings.
+  constexpr int kMaxTransientRetries = 60;
+  for (int attempt = 0; attempt < kMaxTransientRetries; ++attempt) {
+    const int32_t sc = active_resp->status_code();
+    if (sc == 200) {
+      break;
+    }
+    if (request->cancelled() ||
+        sc == kDecodeConstraintRejectedStatusCode ||
+        is_permanent_rejection(sc) ||
+        state->stub == nullptr) {
+      if (fail_status != nullptr) {
+        *fail_status = Status(
+            sc == kDecodeConstraintRejectedStatusCode || is_permanent_rejection(sc)
+                ? StatusCode::INVALID_ARGUMENT
+                : StatusCode::CANCELLED,
+            "Decode rejected async PULL allocation (status_code=" +
+                std::to_string(sc) + ")");
+      }
+      return false;
+    }
+    if (!retry_req_built) {
+      *retry_req.add_reqs() = state->reqs->reqs(static_cast<int>(req_index));
+      *retry_req.mutable_cluster_infos() = state->reqs->cluster_infos();
+      retry_req_built = true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    retry_cntl.Reset();
+    retry_resps.Clear();
+    state->stub->AddNewRequests(&retry_cntl, &retry_req, &retry_resps, nullptr);
+    if (retry_cntl.Failed()) {
+      return handle_rpc_fail(retry_cntl);
+    }
+    if (retry_resps.resps().size() != 1) {
+      if (fail_status != nullptr) {
+        *fail_status = Status(StatusCode::UNKNOWN,
+                              "Mismatched retry AddNewRequests response size");
+      }
+      return false;
+    }
+    active_cntl = &retry_cntl;
+    active_resp = &retry_resps.resps(0);
+  }
+
+  if (active_resp->status_code() != 200) {
+    if (fail_status != nullptr) {
+      *fail_status = Status(StatusCode::RESOURCE_EXHAUSTED,
+                            "Decode busy after async PULL allocation retries");
+    }
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(linked_instances_mutex_);
+    linked_instance_.emplace(state->selected_instance);
+  }
+  const auto& resp = *active_resp;
+  for (auto& sequence : request->sequences()) {
+    TransferKVInfo info;
+    info.request_id = request->request_id();
+    const KvSplitDispatchPlan resolved = resolve_kv_split_plan(
+        instance_info_.kv_split_size,
+        instance_info_.cp_index_write_mode,
+        state->remote_info,
+        &resp);
+    info.rank_local_mapping = resolved.rank_local_mapping;
+    info.mappings.reserve(resp.groups_size());
+    for (const proto::KVTransferGroup& proto_group : resp.groups()) {
+      KVTransferMapping mapping;
+      mapping.group_id = proto_group.group_id();
+      mapping.remote_ids.assign(proto_group.ids().begin(),
+                                proto_group.ids().end());
+      mapping.remote_shared_num = proto_group.remote_shared_num();
+      info.mappings.emplace_back(std::move(mapping));
+    }
+    info.dp_rank = resp.dp_rank();
+    info.remote_instance_info = state->remote_info;
+    if (resp.xtensor_layer_offsets_size() > 0) {
+      info.dst_xtensor_layer_offsets.reserve(resp.xtensor_layer_offsets_size());
+      for (const auto& layer_offsets : resp.xtensor_layer_offsets()) {
+        XTensorLayerOffsets layer;
+        layer.k_offsets.assign(layer_offsets.k_offsets().begin(),
+                               layer_offsets.k_offsets().end());
+        layer.v_offsets.assign(layer_offsets.v_offsets().begin(),
+                               layer_offsets.v_offsets().end());
+        info.dst_xtensor_layer_offsets.emplace_back(std::move(layer));
+      }
+    }
+    sequence->kv_state().set_transfer_kv_info(std::move(info));
+    advance_transfer_cursor_to_shared_prefix(
+        sequence.get(),
+        static_cast<uint32_t>(instance_info_.kv_split_size));
+  }
+  {
+    std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+    request->state().decode_rpc_address =
+        butil::endpoint2str(active_cntl->remote_side()).c_str();
+  }
+  return true;
+}
+
 void DisaggPDScheduler::release_failed_request(
     const std::shared_ptr<Request>& request) {
+  // Drain any in-flight async PULL allocation so decode_rpc_address is
+  // populated before releasing Decode's reservation.
+  {
+    PendingPullAllocEntry pending_entry;
+    {
+      std::lock_guard<std::mutex> lk(pending_pull_alloc_mutex_);
+      auto it = pending_pull_allocs_.find(request->request_id());
+      if (it != pending_pull_allocs_.end()) {
+        pending_entry = std::move(it->second);
+        pending_pull_allocs_.erase(it);
+      }
+    }
+    auto& pending_state = pending_entry.state;
+    const size_t pending_idx = pending_entry.req_index;
+    if (pending_state != nullptr) {
+      pending_state->wait();
+      if (pending_state->cntl->Failed() ||
+          (pending_idx < static_cast<size_t>(pending_state->resps->resps().size()) &&
+           pending_state->resps->resps(static_cast<int>(pending_idx)).status_code() == 200)) {
+        const std::string peer =
+            pending_state->cntl->remote_side().port == 0
+                ? pending_state->remote_info.rpc_address
+                : butil::endpoint2str(pending_state->cntl->remote_side()).c_str();
+        std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+        if (request->state().decode_rpc_address.empty()) {
+          request->state().decode_rpc_address = peer;
+        }
+      }
+    }
+  }
   // Two terminal paths (batch output and terminal collection) can call this
   // for the same request. Serialize the gate with the channel erase: the first
   // caller takes the address and sends the release; later callers see it empty.
@@ -1741,6 +2007,31 @@ bool DisaggPDScheduler::decode_recv_first_generation(
               mapping.remote_ids.begin() +
                   static_cast<std::ptrdiff_t>(mapping.remote_ids.size() -
                                               mapping.local_ids.size()));
+        }
+        // When Decode prefix cache is enabled in PULL mode, skip transferring
+        // leading shared BlockType::KV prefix blocks already resident on D
+        // (matching PUSH's advance_transfer_cursor_to_shared_prefix), avoiding
+        // both redundant RDMA reads and concurrent writes over live shared
+        // prefix blocks. SWA/EMBEDDING/LINEAR keep shared=0 untouched.
+        if (block_type.value() == BlockType::KV) {
+          const size_t shared =
+              sequence->kv_state().shared_blocks_num(BlockType::KV);
+          const size_t trim = std::min(
+              shared,
+              std::min(mapping.local_ids.size(), mapping.remote_ids.size()));
+          if (trim > 0) {
+            mapping.local_ids.erase(
+                mapping.local_ids.begin(),
+                mapping.local_ids.begin() + static_cast<std::ptrdiff_t>(trim));
+            mapping.remote_ids.erase(
+                mapping.remote_ids.begin(),
+                mapping.remote_ids.begin() + static_cast<std::ptrdiff_t>(trim));
+            LOG_FIRST_N(INFO, 4)
+                << "V41_PULL_SHARED_PREFIX_TRIM_ACTIVE req_id=" << req_id
+                << " group_id=" << mapping.group_id
+                << " trimmed_blocks=" << trim
+                << " remaining_blocks=" << mapping.local_ids.size();
+          }
         }
       }
       if (mapping.local_ids.size() != mapping.remote_ids.size()) {

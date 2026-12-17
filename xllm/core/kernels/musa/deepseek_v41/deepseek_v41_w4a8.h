@@ -144,7 +144,8 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& labels,
                                              const std::string& directory,
                                              int64_t alignment,
-                                             const torch::Tensor& live_m = torch::Tensor());
+                                             const torch::Tensor& live_m = torch::Tensor(),
+                                             const torch::Tensor& out_buf = torch::Tensor());
 
 // Wave 9S-1 + 9W: Fused ragged W4A8 gate_up + BF16-exact SwiGLU + HW FP8 quant (optional zero-sync live_m!).
 torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
@@ -156,7 +157,8 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     double limit,
     double down_input_scale,
     int64_t alignment,
-    const torch::Tensor& live_m = torch::Tensor());
+    const torch::Tensor& live_m = torch::Tensor(),
+    const torch::Tensor& out_buf = torch::Tensor());
 
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
                                            double input_scale);
@@ -169,6 +171,22 @@ torch::Tensor deepseek_v41_dp_pack_moe_inputs_fp8(
     const torch::Tensor& route_weights,
     const torch::Tensor& expert_ids,
     double static_scale);
+
+// Wave 6P-1: Pack pre-quantized FP8 input [rows, hidden] (uint8) + gate
+// weights [rows, topk] (f32) + expert ids [rows, topk] (i64, stored as i32)
+// into a single 16-byte-aligned uint8 buffer for 1 pure-MCCL AllGather.
+torch::Tensor deepseek_v41_prefill_pack_fp8_gate_u8(
+    const torch::Tensor& fp8_u8,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids);
+
+// Wave 6P-1: Unpack AllGathered [total_rows, row_stride] uint8 buffer back into
+// {input_u8 [total_rows, hidden], weights_f32 [total_rows, topk], ids_i64 [total_rows, topk]}.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_prefill_unpack_fp8_gate_u8(
+    const torch::Tensor& packed_all,
+    int64_t hidden,
+    int64_t topk);
 
 // Fused unpack + expert dispatch directly from FP8-packed AllGather buffer
 // using vectorized uint4 copies (eliminates unpack kernel + 7x redundant quant).

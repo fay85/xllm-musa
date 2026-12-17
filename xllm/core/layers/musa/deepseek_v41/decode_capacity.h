@@ -13,7 +13,8 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
                                                bool middle,
                                                bool long_context = false,
                                                bool enable_41216 = false,
-                                               bool enable_long_buckets = false) {
+                                               bool enable_long_buckets = false,
+                                               bool skip_33k_micro = false) {
   if (length <= 0) {
     return 0;
   }
@@ -44,11 +45,13 @@ constexpr int64_t deepseek_v41_decode_capacity(int64_t length,
     return 32768;
   }
   // 32k+1k+6 <= 33792 (264*128); 34816 (272*128); 41216 (322*128) covers 40k.
-  if (enable_41216 && length <= 33792) {
-    return 33792;
-  }
-  if (enable_41216 && length <= 34816) {
-    return 34816;
+  if (!skip_33k_micro) {
+    if (enable_41216 && length <= 33792) {
+      return 33792;
+    }
+    if (enable_41216 && length <= 34816) {
+      return 34816;
+    }
   }
   if (enable_41216 && length <= 41216) {
     return 41216;

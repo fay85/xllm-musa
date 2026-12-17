@@ -24,6 +24,7 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
+#include "runtime/adaptive_greedy_q.h"
 #include "runtime/dflash/dflash_worker_impl.h"
 #include "util/suffix_decoding_cache.h"
 
@@ -121,6 +122,10 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   int64_t suf_stat_suf_prop_ = 0;
   int64_t suf_stat_dsp_acc_ = 0;
   int64_t suf_stat_dsp_prop_ = 0;
+
+  // Wave 7: Strictly per-request adaptive greedy Q=6 -> Q=8/10 tracker
+  // (opt-in via XLLM_DSV41_W7_ADAPTIVE_GREEDY_Q=1, default off).
+  AdaptiveGreedyQTracker adaptive_greedy_q_;
 };
 
 }  // namespace xllm

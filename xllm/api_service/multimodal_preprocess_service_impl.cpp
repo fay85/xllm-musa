@@ -126,14 +126,20 @@ void MultimodalPreprocessServiceImpl::process_request(
   if (request->request_uid().empty() ||
       request->request_uid().size() > kMaxRequestUidLength ||
       request->model_revision() != registered->first.model().model_revision() ||
-      request->items_size() == 0 ||
-      (!request->has_prompt_text() && request->items_size() > image_limit)) {
+      request->items_size() == 0) {
     fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Invalid preprocess request");
     return;
   }
   const bool native_prompt = request->has_prompt_text();
+  const bool native_media_only =
+      !native_prompt && request->items(0).has_media();
+  const bool decode_typed_media = native_prompt || native_media_only;
+  if (!decode_typed_media && request->items_size() > image_limit) {
+    fail(proto::PREPROCESS_CODE_INVALID_ARGUMENT, "Invalid preprocess request");
+    return;
+  }
   MMContentVec media;
-  if (native_prompt) {
+  if (decode_typed_media) {
     media.resize(request->items_size(), MMContent("text", ""));
     std::vector<bool> seen(request->items_size(), false);
     int32_t image_count = 0;
@@ -157,7 +163,7 @@ void MultimodalPreprocessServiceImpl::process_request(
   }
 
   std::string payload;
-  if (!native_prompt) {
+  if (!decode_typed_media) {
     media.resize(request->items_size(), MMContent("image_url", ""));
     std::vector<bool> seen(request->items_size(), false);
     for (const auto& item : request->items()) {
@@ -171,7 +177,7 @@ void MultimodalPreprocessServiceImpl::process_request(
       seen[index] = true;
     }
   }
-  auto completed = [identity, finish, native_prompt](
+  auto completed = [identity, finish, native_prompt, native_media_only](
                        Status status,
                        MMData processed,
                        std::vector<int32_t> tokens) mutable {
@@ -195,11 +201,15 @@ void MultimodalPreprocessServiceImpl::process_request(
         auto* result = identity.add_items();
         result->set_mm_item_index(static_cast<uint32_t>(index));
         const auto& item = processed.items<MMItemVec>()[index];
-        if (!(native_prompt ? mmdata_item_to_proto(item,
-                                                   result->mutable_media_item(),
-                                                   /*include_tensors=*/false)
-                            : media_metadata_to_proto(
-                                  item, result->mutable_media_item()))) {
+        const bool serialized = native_prompt
+            ? mmdata_item_to_proto(
+                  item, result->mutable_media_item(), /*include_tensors=*/false)
+            : (media_metadata_to_proto(item, result->mutable_media_item()) ||
+               (native_media_only &&
+                mmdata_item_to_proto(item,
+                                     result->mutable_media_item(),
+                                     /*include_tensors=*/false)));
+        if (!serialized) {
           identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
           identity.clear_items();
           break;

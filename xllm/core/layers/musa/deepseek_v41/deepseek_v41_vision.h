@@ -29,6 +29,8 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include "core/framework/parallel_state/process_group.h"
+#include <musa_runtime.h>
+
 #include "core/framework/state_dict/state_dict.h"
 #include "core/platform/musa/musa_graph_handle.h"
 
@@ -69,6 +71,16 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
                                                            int64_t n_w) const;
 
   torch::Tensor get_interleave_indices(int64_t h, int64_t w) const;
+  torch::Tensor get_special_tokens() const;
+  torch::Tensor align_single_image(const torch::Tensor& vit_feat,
+                                   int64_t n_h,
+                                   int64_t n_w,
+                                   const torch::Tensor& special_tokens,
+                                   const torch::Tensor& interleave_idx) const;
+  torch::Tensor vision_align_single(const torch::Tensor& patches,
+                                    int64_t n_h,
+                                    int64_t n_w,
+                                    bool use_tp2) const;
 
   torch::Tensor vision_forward_batch(
       const torch::Tensor& patches,
@@ -82,10 +94,22 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
 
   struct VitGraphEntry {
     torch::Tensor static_patches;
+    torch::Tensor pinned_host_patches;
     torch::Tensor static_out;
     torch::Tensor rope_cos;
     torch::Tensor rope_sin;
+    torch::Tensor interleave_idx;
+    torch::Tensor special_tokens;
+    musaEvent_t h2d_done_event = nullptr;
+    bool h2d_event_recorded = false;
     std::unique_ptr<MusaGraphHandle> graph;
+
+    ~VitGraphEntry() {
+      if (h2d_done_event != nullptr) {
+        musaEventDestroy(h2d_done_event);
+        h2d_done_event = nullptr;
+      }
+    }
   };
   torch::Tensor vision_forward_batch_impl(
       const torch::Tensor& patches,
@@ -123,6 +147,7 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
   mutable std::unordered_map<uint64_t, std::pair<torch::Tensor, torch::Tensor>>
       rope_cache_;
   mutable std::unordered_map<uint64_t, torch::Tensor> interleave_cache_;
+  mutable torch::Tensor special_tokens_cache_;
   mutable std::mutex vit_graph_mutex_;
   mutable std::unordered_map<uint64_t, std::unique_ptr<VitGraphEntry>>
       vit_graph_cache_;

@@ -246,6 +246,23 @@ void op_all_gather_argmax(int64_t custom_ar_handle,
           registered_buffer, registered_buffer_size);
 }
 
+void op_all_gather_argmax_gated(int64_t custom_ar_handle,
+                                torch::Tensor& packed_in,
+                                torch::Tensor& prev_out,
+                                torch::Tensor& tokens_out,
+                                int64_t step_col,
+                                int64_t registered_buffer,
+                                int64_t registered_buffer_size,
+                                torch::Tensor& skip_flag) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_custom_ar::all_gather_argmax_gated", "")
+          .typed<void(int64_t, torch::Tensor&, torch::Tensor&, torch::Tensor&,
+                      int64_t, int64_t, int64_t, torch::Tensor&)>();
+  op.call(custom_ar_handle, packed_in, prev_out, tokens_out, step_col,
+          registered_buffer, registered_buffer_size, skip_flag);
+}
+
 
 void op_w4a8_combine_ar_mhc(int64_t custom_ar_handle,
                             torch::Tensor& expert_output,
@@ -492,13 +509,14 @@ bool musa_allgather_argmax_custom(
     torch::Tensor& packed_in,
     torch::Tensor& prev_out,
     torch::Tensor& tokens_out,
-    int64_t step_col) {
+    int64_t step_col,
+    const torch::Tensor& skip_flag) {
   auto* pg = dynamic_cast<ProcessGroupImpl*>(process_group);
   if (pg == nullptr || pg->custom_allreduce_ptr() == nullptr) {
     return false;
   }
   return pg->custom_allreduce_ptr()->allgather_argmax(
-      packed_in, prev_out, tokens_out, step_col);
+      packed_in, prev_out, tokens_out, step_col, skip_flag);
 }
 
 
@@ -1177,7 +1195,8 @@ bool MusaCustomAllReduce::allgather_argmax(
     torch::Tensor& packed_in,
     torch::Tensor& prev_out,
     torch::Tensor& tokens_out,
-    int64_t step_col) {
+    int64_t step_col,
+    const torch::Tensor& skip_flag) {
   if (!enabled_ || custom_ar_handle_ == 0 || !fully_connected_ ||
       max_size_bytes_ < 8 * 1024 * 1024 ||
       (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
@@ -1189,8 +1208,16 @@ bool MusaCustomAllReduce::allgather_argmax(
       !is_16_byte_aligned(packed_in)) {
     return false;
   }
-  op_all_gather_argmax(custom_ar_handle_, packed_in, prev_out, tokens_out,
-                       step_col, buffer_ptrs_[rank_], max_size_bytes_);
+  if (skip_flag.defined() && skip_flag.numel() > 0 &&
+      skip_flag.device() == device_ &&
+      skip_flag.scalar_type() == torch::kInt32) {
+    torch::Tensor sf = skip_flag.is_contiguous() ? skip_flag : skip_flag.contiguous();
+    op_all_gather_argmax_gated(custom_ar_handle_, packed_in, prev_out, tokens_out,
+                               step_col, buffer_ptrs_[rank_], max_size_bytes_, sf);
+  } else {
+    op_all_gather_argmax(custom_ar_handle_, packed_in, prev_out, tokens_out,
+                         step_col, buffer_ptrs_[rank_], max_size_bytes_);
+  }
   return true;
 }
 

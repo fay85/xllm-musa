@@ -43,14 +43,16 @@ class CausalVLM : public CausalLM {
                                       torch::Tensor& out_hidden) {
     return torch::Tensor();
   }
-  virtual bool fast_topk_sample(const torch::Tensor& /*hidden_states*/,
-                                const torch::Tensor& /*selected_idxes*/,
-                                const SamplingParameters& /*sampling_params*/,
-                                int64_t /*max_top_k*/,
-                                torch::Tensor& /*out_hidden*/,
-                                torch::Tensor& /*out_next_tokens*/,
-                                torch::Tensor& /*out_sparse_ids*/,
-                                torch::Tensor& /*out_sparse_probs*/) {
+  virtual bool fast_topk_sample(
+      const torch::Tensor& /*hidden_states*/,
+      const torch::Tensor& /*selected_idxes*/,
+      const SamplingParameters& /*sampling_params*/,
+      int64_t /*max_top_k*/,
+      torch::Tensor& /*out_hidden*/,
+      torch::Tensor& /*out_next_tokens*/,
+      torch::Tensor& /*out_sparse_ids*/,
+      torch::Tensor& /*out_sparse_probs*/,
+      const torch::Tensor& /*precomp_local_logits*/ = torch::Tensor()) {
     return false;
   }
 };
@@ -238,6 +240,16 @@ class CausalVLMImpl : public CausalVLM {
       const std::vector<int64_t>& branch_b_lens) override {
     if constexpr (detail::has_commit_tree_branch_b<Model>::value) {
       model_->commit_tree_branch_b(request_ids, branch_b_lens);
+    }
+  }
+
+  void commit_tree_branch_b_async(
+      const std::vector<std::string>& request_ids,
+      const torch::Tensor& branch_b_lens_dev,
+      std::vector<torch::Tensor>* retain_out) override {
+    if constexpr (detail::has_commit_tree_branch_b_async<Model>::value) {
+      model_->commit_tree_branch_b_async(
+          request_ids, branch_b_lens_dev, retain_out);
     }
   }
 

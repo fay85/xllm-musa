@@ -18,6 +18,8 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -704,6 +706,13 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
+  static const bool pd_xfer_prof = []() {
+    const char* e = std::getenv("XLLM_PD_TRANSFER_PROFILE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  const auto prof_t0 = pd_xfer_prof
+      ? std::chrono::steady_clock::now()
+      : std::chrono::steady_clock::time_point{};
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(
@@ -720,6 +729,15 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
   if (!success) {
     LOG(ERROR) << "Pull KV cache mappings failed.";
     return false;
+  }
+  if (pd_xfer_prof) {
+    const double wall_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - prof_t0).count();
+    LOG(INFO) << "[PD_XFER_PROF] mode=PULL dev=" << device_id_
+              << " remote=" << src_addr
+              << " groups=" << mappings.size()
+              << " buffers=" << buffer_mappings.size()
+              << " wall_ms=" << wall_ms;
   }
   VLOG(1) << "[Mooncake][PDTransfer] direction=pull, cluster_id="
           << src_cluster_id << ", remote=" << src_addr
@@ -780,9 +798,23 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
   // Failures whose batch retirement proved the destination buffers were no
   // longer written; only these may be reported as UNSAFE to the caller.
   std::unordered_set<std::string> unsafe_keys;
+  static const bool pd_xfer_prof = []() {
+    const char* e = std::getenv("XLLM_PD_TRANSFER_PROFILE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  const auto prof_t0 = pd_xfer_prof
+      ? std::chrono::steady_clock::now()
+      : std::chrono::steady_clock::time_point{};
+  double sync_wait_ms = 0.0;
+  double rdma_ms = 0.0;
+  size_t total_bytes = 0;
+  std::unordered_set<std::string> active_dest_keys;
   const CacheNamespace cache_namespace =
       is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
   for (int64_t layer_index = 0; layer_index < num_layers; ++layer_index) {
+    const auto sync_t0 = pd_xfer_prof
+        ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
     if (!layer_synchronizer->synchronize_layer(layer_index)) {
       LOG(ERROR) << "Synchronize KV cache layer failed, layer=" << layer_index;
       failed_keys.insert(keys.begin(), keys.end());
@@ -790,6 +822,10 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
         notify_push_completion(layer_index, false);
       }
       continue;
+    }
+    if (pd_xfer_prof) {
+      sync_wait_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - sync_t0).count();
     }
     bool layer_safe = true;
     for (const std::string& key : keys) {
@@ -814,12 +850,25 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
       if (regions.empty()) {
         continue;
       }
+      const auto rdma_t0 = pd_xfer_prof
+          ? std::chrono::steady_clock::now()
+          : std::chrono::steady_clock::time_point{};
+      if (pd_xfer_prof) {
+        active_dest_keys.insert(key);
+        for (const auto& r : regions) {
+          total_bytes += r.length;
+        }
+      }
       bool unsafe = false;
       const bool success = mooncake_te_->move_memory_regions(
           kv_info.dst_addr,
           regions,
           MooncakeTransferEngine::MoveOpcode::WRITE,
           &unsafe);
+      if (pd_xfer_prof) {
+        rdma_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - rdma_t0).count();
+      }
       if (!success) {
         LOG(ERROR) << "Push KV byte regions failed, layer=" << layer_index
                    << ", destination=" << kv_info.dst_addr
@@ -845,6 +894,21 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
                        unsafe_keys.find(key) == unsafe_keys.end()
                            ? KVTransferErrorCode::FAILED
                            : KVTransferErrorCode::UNSAFE});
+  }
+  if (pd_xfer_prof) {
+    const double wall_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - prof_t0).count();
+    LOG(INFO) << "[PD_XFER_PROF] mode=PUSH ns="
+              << (is_spec_draft ? "SPEC" : "MAIN")
+              << " dev=" << device_id_
+              << " dests=" << keys.size()
+              << " active_dests=" << active_dest_keys.size()
+              << " layers=" << num_layers
+              << " bytes=" << total_bytes
+              << " sync_wait_ms=" << sync_wait_ms
+              << " rdma_ms=" << rdma_ms
+              << " wall_ms=" << wall_ms
+              << " failed=" << results.size();
   }
   VLOG(10) << "[Mooncake][PDTransfer] direction=push, destinations="
            << keys.size() << ", layers=" << num_layers

@@ -271,6 +271,71 @@ BatchInputBuilder::BatchInputBuilder(
   }
   write_block_ids_.clear();
   state_.batch_forward_type = batch_forward_type;
+  static const bool w5_gpu_penalty_table_env = []() {
+    const char* e5 = std::getenv("XLLM_DSV41_W5_GPU_PENALTY_TABLE");
+    const char* e4 = std::getenv("XLLM_DSV41_W4_SAMPLE_VERIFY_GRAPH");
+    const char* eft = std::getenv("XLLM_DSV41_FAST_TOPK_SAMPLING");
+    const char* esd = std::getenv("XLLM_DSV41_STOCHASTIC_DRAFT");
+    const bool fast_topk_on = (eft == nullptr || std::strcmp(eft, "0") != 0);
+    const bool stochastic_draft_on =
+        (esd != nullptr &&
+         (std::strcmp(esd, "1") == 0 || std::strcmp(esd, "true") == 0 ||
+          std::strcmp(esd, "TRUE") == 0 || std::strcmp(esd, "yes") == 0));
+    return e5 != nullptr && e5[0] == '1' && e5[1] == '\0' &&
+           e4 != nullptr && e4[0] == '1' && e4[1] == '\0' &&
+           fast_topk_on && !stochastic_draft_on;
+  }();
+  need_unique_tokens_ = false;
+  has_any_greedy_seq_ = false;
+  bool all_eligible_for_penalty_table =
+      w5_gpu_penalty_table_env &&
+      !enable_xgrammar_output_ &&
+      state_.batch_forward_type.is_decode() &&
+      !is_graph_warmup_ &&
+      args_ != nullptr &&
+      util::is_deepseek_v41_model_type(args_->model_type()) &&
+      !sequences_.empty() &&
+      sequences_.size() <= 16;
+  bool any_random_sample_seq = false;
+  for (auto* seq : sequences_) {
+    if (seq == nullptr) {
+      all_eligible_for_penalty_table = false;
+      continue;
+    }
+    const auto* sp = seq->sampling_param();
+    if (seq->check_need_unique_tokens() ||
+        (sp != nullptr &&
+         (sp->frequency_penalty != 0.0f || sp->presence_penalty != 0.0f ||
+          sp->repetition_penalty != 1.0f))) {
+      need_unique_tokens_ = true;
+    }
+    if (sp == nullptr || (!sp->do_sample && sp->temperature == 0.0f)) {
+      has_any_greedy_seq_ = true;
+    } else {
+      any_random_sample_seq = true;
+    }
+    if (all_eligible_for_penalty_table) {
+      if (sp == nullptr ||
+          seq->enable_schedule_overlap() ||
+          seq->json_constraint_state().initialized() ||
+          sp->json_object ||
+          sp->logprobs || sp->top_logprobs > 0 ||
+          !sp->logprob_token_ids.empty() ||
+          sp->beam_width > 1 || sp->is_embeddings ||
+          sp->top_k < 1 || sp->top_k > 256) {
+        all_eligible_for_penalty_table = false;
+      }
+    }
+  }
+  use_gpu_penalty_table_ =
+      all_eligible_for_penalty_table && need_unique_tokens_ &&
+      any_random_sample_seq;
+  if (use_gpu_penalty_table_) {
+    protected_penalty_uids_.reserve(sequences_.size());
+    for (auto* seq : sequences_) {
+      protected_penalty_uids_.push_back(seq->penalty_seq_uid());
+    }
+  }
 }
 
 ForwardInput PreparedForwardInput::commit() && {
@@ -760,6 +825,12 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.unique_token_lens_vec.insert(state_.unique_token_lens_vec.end(),
                                         state.unique_token_lens_vec.begin(),
                                         state.unique_token_lens_vec.end());
+    state_.penalty_slot_ids.insert(state_.penalty_slot_ids.end(),
+                                   state.penalty_slot_ids.begin(),
+                                   state.penalty_slot_ids.end());
+    state_.penalty_init_mask.insert(state_.penalty_init_mask.end(),
+                                    state.penalty_init_mask.begin(),
+                                    state.penalty_init_mask.end());
     state_.max_seq_len = std::max(state_.max_seq_len, state.max_seq_len);
     state_.q_max_seq_len = std::max(state_.q_max_seq_len, state.q_max_seq_len);
     state_.num_scheduled_tokens.insert(state_.num_scheduled_tokens.end(),
@@ -1092,11 +1163,24 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
           const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_MIN_MATCH");
           return (e && e[0]) ? std::max(3, std::atoi(e)) : 3;
         }();
-        int32_t buf[16];
-        const int32_t k_clamped = std::min<int32_t>(16, w8m_k);
-        (void)sequence->speculate_local_suffix(k_clamped, w8m_min_m, buf);
-        state.local_suffix_draft_tokens.insert(
-            state.local_suffix_draft_tokens.end(), buf, buf + k_clamped);
+        static const bool ng_w8m_suf_on = []() {
+          const char* e = std::getenv("XLLM_DSV41_NONGREEDY_W8M_SUFFIX");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const auto* sp = sequence->sampling_param();
+        const bool seq_greedy =
+            (sp == nullptr) || (!sp->do_sample && sp->temperature == 0.0f);
+        if (ng_w8m_suf_on || has_any_greedy_seq_) {
+          int32_t buf[16];
+          const int32_t k_clamped = std::min<int32_t>(16, w8m_k);
+          if (seq_greedy || ng_w8m_suf_on) {
+            (void)sequence->speculate_local_suffix(k_clamped, w8m_min_m, buf);
+          } else {
+            for (int32_t i = 0; i < k_clamped; ++i) buf[i] = -1;
+          }
+          state.local_suffix_draft_tokens.insert(
+              state.local_suffix_draft_tokens.end(), buf, buf + k_clamped);
+        }
       }
     }
     torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
@@ -1174,22 +1258,66 @@ void BatchInputBuilder::handle_sampling_parameters(Sequence* sequence,
   state.sample_idxes.push_back(
       static_cast<int32_t>(state.selected_token_idxes.size() - 1));
 
-  // Process unique tokens
-  if (need_unique_tokens_) {
-    const auto& seq_token_counts = sequence->token_to_count_map();
+  // Process unique tokens (Wave 5D GPU penalty table fast path vs legacy)
+  if (use_gpu_penalty_table_) {
+    const auto* sp = sequence->sampling_param();
+    const bool seq_has_penalty =
+        sequence->check_need_unique_tokens() ||
+        (sp != nullptr &&
+         (sp->frequency_penalty != 0.0f || sp->presence_penalty != 0.0f ||
+          sp->repetition_penalty != 1.0f));
     auto& ids = state.unique_token_ids_vec.emplace_back();
     auto& counts = state.unique_token_counts_vec.emplace_back();
-
-    ids.reserve(seq_token_counts.size());
-    counts.reserve(seq_token_counts.size());
-
-    for (const auto& [token_id, count] : seq_token_counts) {
-      CHECK(count >= 0) << "token count should be greater than 0";
-      ids.push_back(token_id);
-      counts.push_back(count);
+    if (seq_has_penalty) {
+      const auto alloc = PenaltySlotAllocator::instance().acquire_or_reuse(
+          sequence->penalty_seq_uid(),
+          sequence->penalty_slot_id(),
+          sequence->penalty_table_synced(),
+          protected_penalty_uids_.data(),
+          protected_penalty_uids_.size());
+      state.penalty_slot_ids.push_back(alloc.slot_id);
+      state.penalty_init_mask.push_back(
+          alloc.needs_init ? uint8_t{1} : uint8_t{0});
+      if (alloc.needs_init) {
+        const auto& seq_token_counts = sequence->token_to_count_map();
+        ids.reserve(seq_token_counts.size());
+        counts.reserve(seq_token_counts.size());
+        for (const auto& [token_id, count] : seq_token_counts) {
+          CHECK(count >= 0) << "token count should be greater than 0";
+          ids.push_back(token_id);
+          counts.push_back(count);
+        }
+      }
+      apply_or_defer(state, [sequence, slot_id = alloc.slot_id]() {
+        sequence->mark_penalty_slot_synced(slot_id);
+      });
+    } else {
+      state.penalty_slot_ids.push_back(-1);
+      state.penalty_init_mask.push_back(uint8_t{0});
     }
-
     state.unique_token_lens_vec.push_back(static_cast<int32_t>(ids.size()));
+  } else {
+    if (sequence->penalty_table_synced()) {
+      apply_or_defer(state, [sequence]() {
+        sequence->invalidate_penalty_table();
+      });
+    }
+    if (need_unique_tokens_) {
+      const auto& seq_token_counts = sequence->token_to_count_map();
+      auto& ids = state.unique_token_ids_vec.emplace_back();
+      auto& counts = state.unique_token_counts_vec.emplace_back();
+
+      ids.reserve(seq_token_counts.size());
+      counts.reserve(seq_token_counts.size());
+
+      for (const auto& [token_id, count] : seq_token_counts) {
+        CHECK(count >= 0) << "token count should be greater than 0";
+        ids.push_back(token_id);
+        counts.push_back(count);
+      }
+
+      state.unique_token_lens_vec.push_back(static_cast<int32_t>(ids.size()));
+    }
   }
 }
 
@@ -1575,15 +1703,35 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   CHECK_EQ(state_.sampling_params.size(), state_.selected_token_idxes.size());
   // Setup sampling parameters
   if (!state_.selected_token_idxes.empty()) {
-    util::pad_2d_vector<int64_t>(state_.unique_token_ids_vec, /*pad_value=*/0);
-    util::pad_2d_vector(state_.unique_token_counts_vec, /*pad_value=*/0);
+    bool any_penalty_init = false;
+    if (use_gpu_penalty_table_) {
+      any_penalty_init = std::any_of(
+          state_.penalty_init_mask.begin(),
+          state_.penalty_init_mask.end(),
+          [](uint8_t m) { return m != 0; });
+    }
+    if (need_unique_tokens_ && (!use_gpu_penalty_table_ || any_penalty_init)) {
+      util::pad_2d_vector<int64_t>(state_.unique_token_ids_vec, /*pad_value=*/0);
+      util::pad_2d_vector(state_.unique_token_counts_vec, /*pad_value=*/0);
+    }
+    if (use_gpu_penalty_table_ && !any_penalty_init) {
+      state_.unique_token_ids_vec.clear();
+      state_.unique_token_counts_vec.clear();
+      state_.unique_token_lens_vec.clear();
+    }
 
-    forward_input.sampling_params.init(state_.sampling_params,
-                                       state_.selected_token_idxes,
-                                       state_.sample_idxes,
-                                       state_.unique_token_ids_vec,
-                                       state_.unique_token_counts_vec,
-                                       state_.unique_token_lens_vec);
+    forward_input.sampling_params.init(
+        state_.sampling_params,
+        state_.selected_token_idxes,
+        state_.sample_idxes,
+        state_.unique_token_ids_vec,
+        state_.unique_token_counts_vec,
+        state_.unique_token_lens_vec,
+        /*filter_mask_rows=*/{},
+        use_gpu_penalty_table_ ? state_.penalty_slot_ids
+                               : std::vector<int32_t>{},
+        use_gpu_penalty_table_ ? state_.penalty_init_mask
+                               : std::vector<uint8_t>{});
     if (!enable_json_object_output_ && !enable_xgrammar_output_) {
       return forward_input;
     }

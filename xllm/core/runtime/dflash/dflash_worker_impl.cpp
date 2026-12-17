@@ -44,7 +44,7 @@ limitations under the License.
 #include "framework/sampling/sampling_params.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/common/attention_metadata_builder.h"
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
 #include "framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
 #endif
@@ -54,9 +54,11 @@ limitations under the License.
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
 #endif
 #if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
+#include "core/platform/musa/musa_layer_synchronizer.h"
 #include "core/util/env_var.h"
 #endif
 #include "core/framework/constraint/draft_validation.h"
@@ -926,6 +928,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     const bool samples = input.sampling_params.selected_token_idxes.defined();
     const bool eligible =
         skip_ced &&
+        (options_.kv_cache_transfer_mode() != "PUSH" ||
+         input.transfer_kv_infos.empty()) &&
         util::is_deepseek_v41_model_type(
             impl_->context_.get_model_args().model_type()) &&
         ip.meta.num_sequences == 1 && has_next && !samples &&
@@ -1371,12 +1375,17 @@ void DFlashWorkerImpl::commit_pending_context() {
   CHECK(pending_context_->d2h_ready->synchronize())
       << "Failed to synchronize DFlash accepted tokens";
   c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
+  const int32_t pending_num_spec =
+      pending_context_->accepted_host.dim() >= 2 &&
+              pending_context_->accepted_host.size(1) > 1
+          ? static_cast<int32_t>(pending_context_->accepted_host.size(1)) - 1
+          : options_.num_speculative_tokens();
   embedding_cache_->write_target_context(
       pending_context_->identity.input_params.embedding.embedding_ids,
       pending_context_->identity.input_params.embedding.request_ids,
       pending_context_->accepted_host,
       pending_context_->embeddings,
-      options_.num_speculative_tokens());
+      pending_num_spec);
   consumed_context_tensors_.reserve(consumed_context_tensors_.size() + 3);
   consumed_context_tensors_.emplace_back(pending_context_->accepted_device);
   consumed_context_tensors_.emplace_back(pending_context_->embeddings);
@@ -1444,6 +1453,17 @@ void DFlashWorkerImpl::finalize_validate_output_async(
   CHECK(prepared_context_ready_ != nullptr);
   c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
   CHECK(compute_stream_->wait_event(prepared_context_ready_));
+  std::vector<torch::Tensor> tree_commit_retained;
+  if (output.tree_branch_b_wins.defined() &&
+      output.tree_branch_b_wins.numel() ==
+          input.input_params.meta.num_sequences &&
+      output.tree_branch_b_wins.scalar_type() == torch::kInt64) {
+    impl_->commit_tree_branch_b_async(
+        input.input_params.embedding.request_ids,
+        output.tree_branch_b_wins,
+        &tree_commit_retained);
+    tree_commit_retained.emplace_back(output.tree_branch_b_wins);
+  }
   PendingContext pending;
   pending.identity = input;
   pending.accepted_device = output.next_tokens;
@@ -1460,7 +1480,7 @@ void DFlashWorkerImpl::finalize_validate_output_async(
                                        pending.base_positions,
                                        prepared_context_block_table_,
                                        options_.block_size());
-#if defined(USE_MLU)
+#if defined(USE_MLU) || defined(USE_MUSA)
   ModelInputParams draft_input_params = input.input_params;
   draft_input_params.parallel.layer_synchronizer.reset();
   const ModelInputParams& context_input_params = draft_input_params;
@@ -1490,7 +1510,10 @@ void DFlashWorkerImpl::finalize_validate_output_async(
   auto retained = std::make_shared<ForwardInput>(input);
   retained->retained_device_tensors.reserve(
       retained->retained_device_tensors.size() + 6 +
-      consumed_context_tensors_.size());
+      consumed_context_tensors_.size() + tree_commit_retained.size());
+  for (auto& t : tree_commit_retained) {
+    retained->retained_device_tensors.emplace_back(std::move(t));
+  }
   retained->retained_device_tensors.emplace_back(
       std::move(prepared_context_block_table_.blocks));
   retained->retained_device_tensors.emplace_back(pending.accepted_device);
@@ -1983,8 +2006,11 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
     json_draft_tokens_ready = compute_stream_->record_event();
     CHECK(json_draft_tokens_ready != nullptr);
   }
+  const bool has_w5_penalty_slots =
+      input.sampling_params.penalty_slot_ids.defined();
   std::vector<int32_t> prefix_lengths =
-      (has_json_states || num_speculative_tokens != base_spec_tokens)
+      (has_json_states || has_w5_penalty_slots ||
+       num_speculative_tokens != base_spec_tokens)
           ? std::vector<int32_t>()
           : compute_adaptive_prefix_lengths(draft_block, input);
   std::vector<int32_t> per_seq_val_tokens;
@@ -2046,6 +2072,78 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   if (async_output) {
     prepare_validate_output_async(input);
   }
+#if defined(USE_MUSA)
+  {
+    const auto& sp = input.sampling_params;
+    const auto& vsp = validate_input.sampling_params;
+    const auto& dtoks = draft_block.proposal.token_ids();
+    const auto w_dev = device_.unwrap();
+    auto ok_sp_dev = [&](const torch::Tensor& t) -> bool {
+      return !t.defined() || t.is_cpu() || t.device() == w_dev;
+    };
+    const bool w5_pen_table =
+        sp.penalty_slot_ids.defined() && ok_sp_dev(sp.penalty_slot_ids) &&
+        sp.penalty_slot_ids.numel() >= batch_size &&
+        sp.penalty_slot_ids.scalar_type() == torch::kInt32 &&
+        ok_sp_dev(sp.frequency_penalties) &&
+        ok_sp_dev(sp.presence_penalties) &&
+        ok_sp_dev(sp.repetition_penalties) &&
+        ok_sp_dev(sp.penalty_init_mask);
+    const bool no_penalties =
+        !sp.unique_token_ids.defined() && !vsp.unique_token_ids.defined() &&
+        !sp.frequency_penalties.defined() && !sp.presence_penalties.defined() &&
+        !sp.repetition_penalties.defined();
+    const bool can_w4_svg =
+        layer::DeepseekV41SampleVerifyGraph::enabled() &&
+        !async_output && !did_prune && !has_json_states &&
+        !input.input_params.meta.is_graph_warmup &&
+        !sp.all_greedy_sample && !vsp.all_greedy_sample &&
+        (no_penalties || w5_pen_table) &&
+        !sp.logprobs && !sp.return_probs &&
+        !sp.logprob_token_ids.defined() &&
+        !sp.filter_bitmask.defined() && !sp.filter_mask.defined() &&
+        sp.top_k.defined() && sp.all_valid_small_topk &&
+        sp.max_top_k >= 1 && sp.max_top_k <= 256 &&
+        sp.do_sample.defined() &&
+        ok_sp_dev(sp.top_k) && ok_sp_dev(sp.do_sample) &&
+        ok_sp_dev(sp.top_p) && ok_sp_dev(sp.temperatures) &&
+        !draft_block.proposal.draft_probs().has_value() &&
+        !draft_block.sparse_draft_ids.defined() &&
+        batch_size >= 1 && batch_size <= 16 &&
+        (w5_pen_table ||
+         (max_val_tokens == 6 || max_val_tokens == 8 || max_val_tokens == 10)) &&
+        dtoks.defined() && dtoks.dim() == 2 &&
+        dtoks.size(0) == batch_size && dtoks.size(1) == max_val_tokens - 1 &&
+        vsp.selected_token_idxes.defined() && vsp.sample_idxes.defined() &&
+        vsp.selected_token_idxes.numel() == batch_size * max_val_tokens &&
+        vsp.sample_idxes.numel() == batch_size * max_val_tokens;
+    if (sp.penalty_slot_ids.defined() && !can_w4_svg) {
+      LOG(FATAL) << "V41_W5D_PENALTY_TABLE_GATE_MISMATCH: Master emitted "
+                 << "penalty_slot_ids but Worker declined "
+                 << "defer_fast_topk_to_spec_verify (async="
+                 << async_output << " prune=" << did_prune
+                 << " json=" << has_json_states
+                 << " warmup=" << input.input_params.meta.is_graph_warmup
+                 << " greedy=" << sp.all_greedy_sample
+                 << " return_probs=" << sp.return_probs
+                 << " draft_probs="
+                 << draft_block.proposal.draft_probs().has_value()
+                 << " sparse_draft="
+                 << draft_block.sparse_draft_ids.defined()
+                 << " bsz=" << batch_size << " q=" << max_val_tokens
+                 << " pen_ok=" << w5_pen_table
+                 << " all_small=" << sp.all_valid_small_topk
+                 << " max_k=" << sp.max_top_k
+                 << " svg_en=" << layer::DeepseekV41SampleVerifyGraph::enabled()
+                 << ")";
+    }
+    validate_input.defer_fast_topk_to_spec_verify = can_w4_svg;
+    if (!vsp.all_greedy_sample && vsp.selected_token_idxes.defined() &&
+        !validate_input.skip_sampling_for_logits_only) {
+      validate_input.input_params.meta.skip_greedy_head = true;
+    }
+  }
+#endif
   static const bool vlm_prof_val = (std::getenv("XLLM_VLM_STAGE_PROFILE") != nullptr && std::getenv("XLLM_VLM_STAGE_PROFILE")[0] == '1');
   Timer prof_val_t;
   if (vlm_prof_val) { compute_stream_->synchronize(); prof_val_t.reset(); }
@@ -2140,6 +2238,36 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   // serialize without a cross-stream wait; the sync below only makes the
   // accepted tokens host-visible for the D2H copy and context-cache write.
   maybe_broadcast_spec_tokens(val_output.next_tokens);
+#if defined(USE_MUSA)
+  if (last_step_penalty_slots_dev_.defined() && penalty_table_.defined() &&
+      val_output.next_tokens.defined() && !val_output.next_tokens.is_cpu() &&
+      val_output.next_tokens.dim() == 2 &&
+      val_output.next_tokens.size(0) == batch_size &&
+      val_output.next_tokens.scalar_type() == torch::kInt64) {
+    c10::StreamGuard sg = compute_stream_->set_stream_guard();
+    const int64_t world_pen =
+        (parallel_args_.tp_group_ != nullptr &&
+         parallel_args_.tp_group_->world_size() > 1)
+            ? parallel_args_.tp_group_->world_size()
+            : int64_t{1};
+    const int64_t v_off_pen =
+        (world_pen > 1)
+            ? static_cast<int64_t>(parallel_args_.tp_group_->rank()) *
+                  penalty_table_.size(1)
+            : int64_t{0};
+    torch::Tensor nt_c = val_output.next_tokens.is_contiguous()
+                             ? val_output.next_tokens
+                             : val_output.next_tokens.contiguous();
+    kernel::musa::v13_w5_penalty_table_update_accepted(
+        penalty_table_,
+        last_step_penalty_slots_dev_,
+        nt_c,
+        batch_size,
+        nt_c.size(1),
+        v_off_pen);
+  }
+  last_step_penalty_slots_dev_ = torch::Tensor();
+#endif
   if (async_output) {
     finalize_validate_output_async(input, val_output, target_output);
     target_output.retained_inputs.insert(target_output.retained_inputs.end(),
@@ -2214,6 +2342,12 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
     }
     if (any_bwin) {
       c10::StreamGuard sg = compute_stream_->set_stream_guard();
+#if defined(USE_MUSA)
+      if (last_step_deferred_emb_copy_) {
+        kernel::musa::v13_apply_tree_2b_emb_copy(
+            val_output.embeddings, val_output.tree_branch_b_wins, max_val_tokens);
+      }
+#endif
       impl_->commit_tree_branch_b(
           input.input_params.embedding.request_ids, host_bwin);
     }
@@ -2279,19 +2413,151 @@ SampleOutput DFlashWorkerImpl::validate(
   const int32_t effective_speculative_tokens = effective_val_tokens - 1;
   DraftProposal pruned =
       draft_block.proposal.slice_speculative(0, effective_speculative_tokens);
+  torch::Tensor sparse_dids = draft_block.sparse_draft_ids;
+  torch::Tensor sparse_dprobs = draft_block.sparse_draft_probs;
+  if (sparse_dids.defined() && sparse_dprobs.defined() &&
+      sparse_dids.dim() == 3 &&
+      sparse_dids.size(1) > effective_speculative_tokens) {
+    sparse_dids = sparse_dids.narrow(1, 0, effective_speculative_tokens);
+    sparse_dprobs = sparse_dprobs.narrow(1, 0, effective_speculative_tokens);
+  }
   return validate(sampling_params,
                   pruned,
                   target_output,
                   effective_val_tokens,
-                  per_seq_val_tokens);
+                  per_seq_val_tokens,
+                  sparse_dids,
+                  sparse_dprobs);
 }
+
+#if defined(USE_MUSA)
+torch::Tensor DFlashWorkerImpl::prepare_w5_penalty_table_for_step(
+    const SamplingParameters& sp,
+    int64_t batch_size,
+    int64_t v_local,
+    int64_t vocab_offset,
+    const torch::Device& dev) {
+  constexpr int64_t kMaxSlots = 256;
+  if (!penalty_table_.defined() || penalty_table_.size(1) != v_local ||
+      penalty_table_.device() != dev) {
+    penalty_table_ = torch::zeros(
+        {kMaxSlots, v_local},
+        torch::TensorOptions().dtype(torch::kInt16).device(dev));
+    LOG(INFO) << "V41_W5D_PENALTY_TABLE_ALLOCATED slots=" << kMaxSlots
+              << " v_local=" << v_local
+              << " bytes=" << (kMaxSlots * v_local * 2);
+  }
+  torch::Tensor slot_ids_dev_fast;
+  if (sp.penalty_slot_ids.defined() && !sp.penalty_slot_ids.is_cpu() &&
+      sp.penalty_slot_ids.device() == dev &&
+      sp.penalty_slot_ids.numel() >= batch_size) {
+    slot_ids_dev_fast =
+        sp.penalty_slot_ids.narrow(0, 0, batch_size).contiguous();
+  }
+  if (!sp.penalty_init_mask.defined() ||
+      sp.penalty_init_mask.numel() < batch_size ||
+      sp.penalty_init_mask.scalar_type() != torch::kUInt8) {
+    return slot_ids_dev_fast;
+  }
+  torch::Tensor slot_ids_dev;
+  torch::Tensor init_mask_dev;
+  if (sp.penalty_init_mask.is_cpu()) {
+    const torch::Tensor mask_c = sp.penalty_init_mask.contiguous();
+    const uint8_t* mptr = mask_c.const_data_ptr<uint8_t>();
+    bool any_init = false;
+    for (int64_t b = 0; b < batch_size; ++b) {
+      if (mptr[b] != 0u) {
+        any_init = true;
+        break;
+      }
+    }
+    if (!any_init) {
+      return slot_ids_dev_fast;
+    }
+    if (slot_ids_dev_fast.defined()) {
+      slot_ids_dev = slot_ids_dev_fast;
+      const int64_t mask_bytes = (batch_size + 15) & ~int64_t{15};
+      auto& pin = w5_slot_pin_ring_[(w5_slot_pin_seq_++) & 7u];
+      if (!pin.defined() || pin.numel() < mask_bytes) {
+        pin = torch::empty(
+            {std::max<int64_t>(256, mask_bytes)},
+            torch::TensorOptions()
+                .dtype(torch::kUInt8)
+                .device(torch::kCPU)
+                .pinned_memory(true));
+      }
+      std::memcpy(pin.data_ptr<uint8_t>(), mptr, static_cast<size_t>(batch_size));
+      torch::Tensor dev_blob = torch::empty(
+          {mask_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(dev));
+      dev_blob.copy_(pin.narrow(0, 0, mask_bytes), /*non_blocking=*/true);
+      init_mask_dev = dev_blob.narrow(0, 0, batch_size).view({batch_size});
+    } else {
+      const torch::Tensor slots_c = sp.penalty_slot_ids.contiguous();
+      const int64_t slots_bytes = ((batch_size * 4) + 15) & ~int64_t{15};
+      const int64_t mask_bytes = (batch_size + 15) & ~int64_t{15};
+      const int64_t total_bytes = slots_bytes + mask_bytes;
+      auto& pin = w5_slot_pin_ring_[(w5_slot_pin_seq_++) & 7u];
+      if (!pin.defined() || pin.numel() < total_bytes) {
+        pin = torch::empty(
+            {std::max<int64_t>(256, total_bytes)},
+            torch::TensorOptions()
+                .dtype(torch::kUInt8)
+                .device(torch::kCPU)
+                .pinned_memory(true));
+      }
+      uint8_t* pbase = pin.data_ptr<uint8_t>();
+      std::memcpy(pbase, slots_c.const_data_ptr<int32_t>(),
+                  static_cast<size_t>(batch_size) * sizeof(int32_t));
+      std::memcpy(pbase + slots_bytes, mptr, static_cast<size_t>(batch_size));
+      torch::Tensor dev_blob = torch::empty(
+          {total_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(dev));
+      dev_blob.copy_(pin.narrow(0, 0, total_bytes), /*non_blocking=*/true);
+      slot_ids_dev =
+          dev_blob.narrow(0, 0, batch_size * 4).view(torch::kInt32).view({batch_size});
+      init_mask_dev =
+          dev_blob.narrow(0, slots_bytes, batch_size).view({batch_size});
+    }
+  } else {
+    slot_ids_dev = slot_ids_dev_fast.defined()
+                       ? slot_ids_dev_fast
+                       : safe_to(sp.penalty_slot_ids.narrow(0, 0, batch_size).contiguous(),
+                                 dev, /*non_blocking=*/true);
+    init_mask_dev = safe_to(sp.penalty_init_mask.narrow(0, 0, batch_size).contiguous(),
+                            dev, /*non_blocking=*/true);
+  }
+  torch::Tensor u_ids_dev;
+  torch::Tensor u_cnts_dev;
+  torch::Tensor u_lens_dev;
+  if (sp.unique_token_ids.defined() && sp.unique_token_ids.numel() > 0) {
+    u_ids_dev = safe_to(sp.unique_token_ids.contiguous(), dev, /*non_blocking=*/true);
+    if (sp.unique_token_counts.defined()) {
+      u_cnts_dev = safe_to(sp.unique_token_counts.contiguous(), dev, /*non_blocking=*/true);
+    }
+    if (sp.unique_token_ids_lens.defined()) {
+      u_lens_dev = safe_to(sp.unique_token_ids_lens.contiguous(), dev, /*non_blocking=*/true);
+    }
+  }
+  kernel::musa::v13_w5_penalty_table_init_slots(
+      penalty_table_,
+      slot_ids_dev,
+      init_mask_dev,
+      u_ids_dev,
+      u_cnts_dev,
+      u_lens_dev,
+      batch_size,
+      vocab_offset);
+  return slot_ids_dev;
+}
+#endif
 
 SampleOutput DFlashWorkerImpl::validate(
     const SamplingParameters& sampling_params,
     const DraftProposal& draft_proposal,
     const ForwardOutput& target_output,
     int32_t effective_val_tokens,
-    const std::vector<int32_t>& per_seq_val_tokens) {
+    const std::vector<int32_t>& per_seq_val_tokens,
+    const torch::Tensor& sparse_draft_ids,
+    const torch::Tensor& sparse_draft_probs) {
   const int32_t num_val_tokens = effective_val_tokens;
   // Derive batch_size from the target logits rows rather than next_tokens so
   // the reshape stays valid regardless of how the target was sampled.
@@ -2301,6 +2567,182 @@ SampleOutput DFlashWorkerImpl::validate(
       << "DFlash validate target logits rows must be divisible by validation "
          "width";
   const int32_t batch_size = num_logits_rows / num_val_tokens;
+#if defined(USE_MUSA)
+  last_step_deferred_emb_copy_ = false;
+  last_step_penalty_slots_dev_ = torch::Tensor();
+  if (sampling_params.penalty_slot_ids.defined()) {
+    CHECK(target_output.precomputed_local_logits.defined() &&
+          per_seq_val_tokens.empty())
+        << "V41_W5D_PENALTY_TABLE_VALIDATE_MISS: penalty_slot_ids set "
+           "without deferred local logits or with pruned varlen batch";
+  }
+  if (target_output.precomputed_local_logits.defined() &&
+      per_seq_val_tokens.empty()) {
+    torch::Tensor local_logits = target_output.precomputed_local_logits;
+    const bool use_w5_pen_table =
+        sampling_params.penalty_slot_ids.defined() &&
+        (sampling_params.penalty_slot_ids.is_cpu() ||
+         sampling_params.penalty_slot_ids.device() == local_logits.device()) &&
+        sampling_params.penalty_slot_ids.numel() >= batch_size &&
+        sampling_params.penalty_slot_ids.scalar_type() == torch::kInt32;
+    const int64_t world_pen =
+        (parallel_args_.tp_group_ != nullptr &&
+         parallel_args_.tp_group_->world_size() > 1)
+            ? parallel_args_.tp_group_->world_size()
+            : int64_t{1};
+    const int64_t v_off_pen =
+        (world_pen > 1)
+            ? static_cast<int64_t>(parallel_args_.tp_group_->rank()) *
+                  local_logits.size(1)
+            : int64_t{0};
+    torch::Tensor w5_slots_dev;
+    if (use_w5_pen_table) {
+      w5_slots_dev = prepare_w5_penalty_table_for_step(
+          sampling_params,
+          batch_size,
+          local_logits.size(1),
+          v_off_pen,
+          local_logits.device());
+    }
+    if (target_output.precomputed_local_logits_is_static) {
+      if (auto svg_out = sample_verify_graph_.run(
+              local_logits,
+              draft_proposal.token_ids(),
+              last_step_val_positions_,
+              sampling_params,
+              batch_size,
+              num_val_tokens,
+              sampling_params.max_top_k,
+              parallel_args_.tp_group_,
+              use_w5_pen_table ? penalty_table_ : torch::Tensor())) {
+      if (use_w5_pen_table) {
+        last_step_penalty_slots_dev_ = svg_out->slot_ids_dev;
+      }
+      SampleOutput fast_output;
+      fast_output.next_tokens = std::move(svg_out->next_tokens);
+      fast_output.tree_branch_b_wins = std::move(svg_out->branch_b_wins);
+      const torch::Tensor& embeddings = target_output.sample_output.embeddings;
+      fast_output.embeddings =
+          embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
+      if (!fast_output.embeddings.is_contiguous()) {
+        fast_output.embeddings = fast_output.embeddings.contiguous();
+      }
+      last_step_deferred_emb_copy_ = true;
+        LOG_FIRST_N(INFO, 4) << "V41_W4_SAMPLE_VERIFY_GRAPH_ACTIVE bsz=" << batch_size
+                             << " q=" << num_val_tokens
+                             << " max_k=" << sampling_params.max_top_k
+                             << " pen_tbl=" << (use_w5_pen_table ? 1 : 0);
+        return fast_output;
+      }
+    }
+    // Safe eager fallback if logits are transient or SampleVerifyGraph declined (e.g. >64 shapes, non-6/8/10 Q, or AG fallback).
+    const int64_t M = static_cast<int64_t>(batch_size) * num_val_tokens;
+    const int64_t world = world_pen;
+    const int64_t k_pad =
+        std::min<int64_t>(256, (sampling_params.max_top_k + 1) & ~int64_t{1});
+    const auto dev = local_logits.device();
+    const int64_t vocab_offset = v_off_pen;
+    auto repeat_to_m = [&](const torch::Tensor& t) -> torch::Tensor {
+      if (!t.defined()) return torch::Tensor();
+      return t.to(dev).repeat_interleave(num_val_tokens, 0).contiguous();
+    };
+    torch::Tensor local_c = local_logits.is_contiguous() ? local_logits : local_logits.contiguous();
+    torch::Tensor packed;
+    if (use_w5_pen_table) {
+      if (!w5_slots_dev.defined()) {
+        w5_slots_dev = safe_to(
+            sampling_params.penalty_slot_ids.narrow(0, 0, batch_size).contiguous(),
+            torch::TensorOptions().dtype(torch::kInt32).device(dev),
+            /*non_blocking=*/true);
+      }
+      last_step_penalty_slots_dev_ = w5_slots_dev;
+      auto to_dev_f32_b = [&](const torch::Tensor& t) -> torch::Tensor {
+        if (!t.defined() || t.numel() < batch_size) return torch::Tensor();
+        return t.narrow(0, 0, batch_size)
+            .to(torch::TensorOptions().dtype(torch::kFloat32).device(dev),
+                /*non_blocking=*/true)
+            .contiguous();
+      };
+      packed = torch::empty(
+          {M, k_pad * 2},
+          torch::TensorOptions().dtype(torch::kInt32).device(dev));
+      kernel::musa::v13_local_penalty_topk_table_bf16_out(
+          local_c,
+          vocab_offset,
+          k_pad,
+          penalty_table_,
+          w5_slots_dev,
+          to_dev_f32_b(sampling_params.frequency_penalties),
+          to_dev_f32_b(sampling_params.presence_penalties),
+          to_dev_f32_b(sampling_params.repetition_penalties),
+          repeat_to_m(sampling_params.temperatures),
+          batch_size,
+          num_val_tokens,
+          packed);
+    } else {
+      packed = kernel::musa::v13_local_penalty_topk_bf16(
+          local_c, vocab_offset, k_pad,
+          torch::Tensor(), torch::Tensor(), torch::Tensor(),
+          torch::Tensor(), torch::Tensor(), torch::Tensor(),
+          repeat_to_m(sampling_params.temperatures));
+    }
+    torch::Tensor gathered;
+    if (world == 1) {
+      gathered = packed.view({1, M, k_pad, 2});
+    } else {
+      torch::Tensor packed_2d = packed.view({M, k_pad * 2});
+      if (auto cag = xllm::musa_allgather_custom(parallel_args_.tp_group_, packed_2d)) {
+        gathered = cag->view({world, M, k_pad, 2});
+      } else {
+        gathered = parallel_args_.tp_group_->allgather_base_sync(packed_2d)
+                       .view({world, M, k_pad, 2});
+      }
+    }
+    torch::Tensor dummy_next, sparse_ids, sparse_probs;
+    const torch::Tensor u_sample = torch::rand(
+        {M}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    std::tie(dummy_next, sparse_ids, sparse_probs) =
+        kernel::musa::v13_merge_topk_topp_sample(
+            gathered,
+            repeat_to_m(sampling_params.top_k),
+            repeat_to_m(sampling_params.top_p),
+            repeat_to_m(sampling_params.do_sample),
+            u_sample);
+    const int64_t u_cols = (2 * num_val_tokens + 3) & ~int64_t{3};
+    torch::Tensor u_all = torch::rand(
+        {batch_size, u_cols}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    torch::Tensor u_sync = u_all;
+    if (world > 1) {
+      if (auto cag = xllm::musa_allgather_custom(parallel_args_.tp_group_, u_all)) {
+        u_sync = cag->view({world, batch_size, u_cols}).select(0, 0).contiguous();
+      } else {
+        u_sync = parallel_args_.tp_group_->allgather_base_sync(u_all)
+                     .view({world, batch_size, u_cols}).select(0, 0).contiguous();
+      }
+    }
+    SampleOutput fast_output;
+    const torch::Tensor& embeddings = target_output.sample_output.embeddings;
+    fast_output.embeddings =
+        embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
+    if (!fast_output.embeddings.is_contiguous()) {
+      fast_output.embeddings = fast_output.embeddings.contiguous();
+    }
+    torch::Tensor bwin = torch::zeros(
+        {batch_size}, torch::TensorOptions().dtype(torch::kInt64).device(dev));
+    fast_output.next_tokens = kernel::musa::v13_sparse_tree_2b_rejection_verify(
+        draft_proposal.token_ids(),
+        sparse_ids.view({batch_size, num_val_tokens, k_pad}),
+        sparse_probs.view({batch_size, num_val_tokens, k_pad}),
+        last_step_val_positions_,
+        sampling_params.do_sample,
+        u_sync.narrow(1, 0, num_val_tokens).contiguous(),
+        u_sync.narrow(1, num_val_tokens, num_val_tokens).contiguous(),
+        bwin,
+        fast_output.embeddings);
+    fast_output.tree_branch_b_wins = std::move(bwin);
+    return fast_output;
+  }
+#endif
 
   using torch::indexing::None;
   using ISlice = torch::indexing::Slice;
@@ -2388,6 +2830,70 @@ SampleOutput DFlashWorkerImpl::validate(
     const auto fp32_opts = torch::TensorOptions()
                                .dtype(torch::kFloat32)
                                .device(sparse_probs_3d.device());
+    const bool has_sparse_draft =
+        sparse_draft_ids.defined() && sparse_draft_probs.defined() &&
+        sparse_draft_ids.dim() == 3 &&
+        sparse_draft_ids.size(0) == batch_size &&
+        sparse_draft_ids.size(1) == n_spec &&
+        sparse_draft_probs.sizes() == sparse_draft_ids.sizes();
+    if (last_step_tree_2b_active_ && !has_sparse_draft &&
+        (num_val_tokens == 6 || num_val_tokens == 8 || num_val_tokens == 10) &&
+        draft_proposal.token_ids().size(1) == n_spec &&
+        last_step_val_positions_.defined()) {
+      // TP8-synced uniform randoms (16B-aligned row width for custom IPC AG)
+      // so ALL ranks compute bit-identical next_tokens, tree_branch_b_wins, and
+      // embeddings_inout row copies before commit_tree_branch_b!
+      const int64_t u_cols = (2 * num_val_tokens + 3) & ~int64_t{3};
+      torch::Tensor u_all = torch::rand({batch_size, u_cols}, fp32_opts);
+      torch::Tensor u_sync = u_all;
+      if (parallel_args_.tp_group_ != nullptr &&
+          parallel_args_.tp_group_->world_size() > 1) {
+        const int64_t world = parallel_args_.tp_group_->world_size();
+        if (auto cag =
+                xllm::musa_allgather_custom(parallel_args_.tp_group_, u_all)) {
+          u_sync = cag->view({world, batch_size, u_cols})
+                       .select(0, 0)
+                       .contiguous();
+        } else {
+          u_sync = parallel_args_.tp_group_->allgather_base_sync(u_all)
+                       .view({world, batch_size, u_cols})
+                       .select(0, 0)
+                       .contiguous();
+        }
+      }
+      const torch::Tensor u_tree_acc =
+          u_sync.narrow(1, 0, num_val_tokens).contiguous();
+      const torch::Tensor u_tree_rec =
+          u_sync.narrow(1, num_val_tokens, num_val_tokens).contiguous();
+      SampleOutput fast_output;
+      const torch::Tensor& embeddings = target_output.sample_output.embeddings;
+      fast_output.embeddings =
+          embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
+      if (!fast_output.embeddings.is_contiguous()) {
+        fast_output.embeddings = fast_output.embeddings.contiguous();
+      }
+      torch::Tensor bwin = torch::zeros(
+          {batch_size},
+          torch::TensorOptions()
+              .dtype(torch::kInt64)
+              .device(sparse_ids_3d.device()));
+      fast_output.next_tokens =
+          kernel::musa::v13_sparse_tree_2b_rejection_verify(
+              draft_proposal.token_ids(),
+              sparse_ids_3d,
+              sparse_probs_3d,
+              last_step_val_positions_,
+              sampling_params.do_sample,
+              u_tree_acc,
+              u_tree_rec,
+              bwin,
+              fast_output.embeddings);
+      fast_output.tree_branch_b_wins = std::move(bwin);
+      LOG_FIRST_N(INFO, 4)
+          << "V41_NONGREEDY_TREE_VERIFY_ACTIVE bsz=" << batch_size
+          << " q=" << num_val_tokens << " k=" << sparse_k;
+      return fast_output;
+    }
     const torch::Tensor u_acc = torch::rand({batch_size, n_spec}, fp32_opts);
     const torch::Tensor u_rec = torch::rand({batch_size, n_spec}, fp32_opts);
     SampleOutput fast_output;
@@ -2398,22 +2904,61 @@ SampleOutput DFlashWorkerImpl::validate(
         bonus_token_ids,
         sampling_params.do_sample,
         u_acc,
-        u_rec);
+        u_rec,
+        has_sparse_draft ? sparse_draft_ids : torch::Tensor(),
+        has_sparse_draft ? sparse_draft_probs : torch::Tensor());
     const torch::Tensor& embeddings = target_output.sample_output.embeddings;
     fast_output.embeddings =
         embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
-    LOG_FIRST_N(INFO, 4) << "V41_SPARSE_REJECT_VERIFY_ACTIVE bsz=" << batch_size
-                         << " q=" << num_val_tokens << " k=" << sparse_k;
+    if (has_sparse_draft) {
+      LOG_FIRST_N(INFO, 4)
+          << "V41_STOCHASTIC_SPARSE_VERIFY_ACTIVE bsz=" << batch_size
+          << " q=" << num_val_tokens << " k_t=" << sparse_k
+          << " k_d=" << sparse_draft_ids.size(2);
+    } else {
+      LOG_FIRST_N(INFO, 4)
+          << "V41_SPARSE_REJECT_VERIFY_ACTIVE bsz=" << batch_size
+          << " q=" << num_val_tokens << " k=" << sparse_k;
+    }
     return fast_output;
   }
 #endif
   torch::Tensor target_logits = target_output.logits.view(
       {batch_size, num_val_tokens, target_output.logits.size(/*dim=*/-1)});
+  // Lossless fallback guard: if draft produced sparse stochastic probs but
+  // target fell back to dense logits, scatter draft_probs into dense [B, n_spec, V]
+  // so dense RejectionSampler preserves exact min(1, p_t / q_d) semantics.
+  std::optional<DraftProposal> dense_draft_proposal_storage;
+  const DraftProposal* eff_proposal = &draft_proposal;
+  if (!draft_proposal.draft_probs().has_value() &&
+      sparse_draft_ids.defined() && sparse_draft_probs.defined() &&
+      sparse_draft_ids.dim() == 3 &&
+      sparse_draft_ids.size(0) == batch_size &&
+      sparse_draft_ids.size(1) == num_val_tokens - 1) {
+    const int64_t vocab_size = target_logits.size(-1);
+    const int64_t n_spec = num_val_tokens - 1;
+    const auto dev = target_logits.device();
+    torch::Tensor dsids =
+        sparse_draft_ids.to(dev, torch::kInt64).contiguous();
+    torch::Tensor dsprobs =
+        sparse_draft_probs.to(dev, torch::kFloat32).contiguous();
+    torch::Tensor valid = (dsids >= 0) & (dsids < vocab_size);
+    torch::Tensor safe_ids = torch::where(valid, dsids, torch::zeros_like(dsids));
+    torch::Tensor safe_probs =
+        torch::where(valid, dsprobs, torch::zeros_like(dsprobs));
+    torch::Tensor dense_q = torch::zeros(
+        {batch_size, n_spec, vocab_size},
+        torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    dense_q.scatter_add_(/*dim=*/2, safe_ids, safe_probs);
+    dense_draft_proposal_storage.emplace(draft_proposal.token_ids(),
+                                         std::move(dense_q));
+    eff_proposal = &(*dense_draft_proposal_storage);
+  }
   return spec_verify::run_rejection_sampling(
       {.do_sample = sampling_params.do_sample,
        .all_random_sample = sampling_params.all_random_sample,
        .all_greedy_sample = sampling_params.all_greedy_sample},
-      draft_proposal,
+      *eff_proposal,
       target_logits,
       target_output,
       bonus_token_ids,
@@ -2656,6 +3201,16 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   c10::StreamGuard stream_guard = prep_s.set_stream_guard();
   ForwardInput prepared_input = input;
   prepared_input.metadata_ready_event.reset();
+#if defined(USE_MUSA)
+  if (prepared_input.sampling_params.penalty_slot_ids.defined()) {
+    // Wave 5D: Step-0 unique token history is consumed once by
+    // prepare_w5_penalty_table_for_step from `input`; avoid 10x GPU
+    // repeat_interleave inside SpeculativeWorkerImpl::prepare_validate_inputs.
+    prepared_input.sampling_params.unique_token_ids = torch::Tensor();
+    prepared_input.sampling_params.unique_token_counts = torch::Tensor();
+    prepared_input.sampling_params.unique_token_ids_lens = torch::Tensor();
+  }
+#endif
   const bool use_linear_spec_verify = target_is_hybrid_recurrent_;
   prepared_input.input_params.is_spec_verify = use_linear_spec_verify;
   SpeculativeWorkerImpl::prepare_validate_inputs(prepared_input,
@@ -2873,7 +3428,7 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
     const torch::Tensor& new_cache_slots_device) {
-  if constexpr (Platform::requires_auxiliary_kv_push_rejection()) {
+  if constexpr (Platform::requires_dflash_kv_push_rejection()) {
     CHECK(options_.kv_cache_transfer_mode() != "PUSH" ||
           input.transfer_kv_infos.empty())
         << "DFlash draft KV PUSH is not implemented for "
@@ -2903,7 +3458,7 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   CHECK(input.input_params.synchronize_draft_layer())
       << "Failed to wait for Draft Host KV load completion.";
 
-#if defined(USE_MLU)
+#if defined(USE_MLU) || defined(USE_MUSA)
   // The target's completed layer events must not be recorded by the draft.
   ModelInputParams draft_input_params = input.input_params;
   draft_input_params.parallel.layer_synchronizer.reset();
@@ -2912,12 +3467,14 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   const ModelInputParams& context_input_params = input.input_params;
 #endif
 
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
   // Draft context KV uses one completion event per draft layer, independently
   // of the target's KV push.
   KVTransferCompletion kv_transfers;
-  if (options_.kv_cache_transfer_mode() == "PUSH" &&
-      !input.transfer_kv_infos.empty()) {
+  const bool do_draft_push =
+      options_.kv_cache_transfer_mode() == "PUSH" &&
+      !input.transfer_kv_infos.empty();
+  if (do_draft_push) {
 #if defined(USE_NPU)
     std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer =
         std::make_shared<NPULayerSynchronizerImpl>(
@@ -2929,6 +3486,14 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
         std::make_shared<MLULayerSynchronizerImpl>(
             draft_impl_->context_.get_model_args().n_layers());
     draft_input_params.parallel.layer_synchronizer = layer_synchronizer;
+#elif defined(USE_MUSA)
+    std::shared_ptr<MUSALayerSynchronizer> layer_synchronizer =
+        std::make_shared<MUSALayerSynchronizer>(
+            draft_impl_->context_.get_model_args().n_layers());
+    draft_input_params.parallel.layer_synchronizer = layer_synchronizer;
+    LOG_FIRST_N(INFO, 4) << "V41_PD_LAYERWISE_PUSH_DRAFT_ACTIVE n_layers="
+                         << draft_impl_->context_.get_model_args().n_layers()
+                         << " transfers=" << input.transfer_kv_infos.size();
 #endif
     // Cancel hook: aborting the layer synchronizer unblocks a push thread
     // spinning in synchronize_layer, so it stops reading source KV blocks,
@@ -2974,16 +3539,29 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
     compute_stream_->synchronize();
   }
 
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
   // Wait for the draft KV push (if any) so the source draft cache is not
   // overwritten by the next step while the transfer is still reading it
   // (mirrors step_internal's wait_kv_push()). No-op when no push was issued.
-  return finalize_kv_push_failures(kv_transfers,
-                                   input.transfer_kv_infos,
-                                   options_.kv_cache_transfer_mode(),
-                                   options_.instance_role(),
-                                   draft_impl_->context_.get_parallel_args(),
-                                   device_);
+  static const bool pd_xfer_prof = []() {
+    const char* e = std::getenv("XLLM_PD_TRANSFER_PROFILE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+  }();
+  Timer draft_push_wait_t;
+  KvPushFailureIds failures = finalize_kv_push_failures(
+      kv_transfers,
+      input.transfer_kv_infos,
+      options_.kv_cache_transfer_mode(),
+      options_.instance_role(),
+      draft_impl_->context_.get_parallel_args(),
+      device_);
+  if (pd_xfer_prof && do_draft_push) {
+    LOG(INFO) << "[PD_XFER_PROF] mode=PUSH_WAIT ns=SPEC rank="
+              << parallel_args_.rank()
+              << " tail_wait_ms=" << draft_push_wait_t.elapsed_milliseconds()
+              << " transfers=" << input.transfer_kv_infos.size();
+  }
+  return failures;
 #else
   return {};
 #endif

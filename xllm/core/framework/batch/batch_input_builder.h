@@ -127,6 +127,9 @@ class BatchInputBuilder {
     std::vector<std::vector<int64_t>> unique_token_ids_vec;
     std::vector<std::vector<int32_t>> unique_token_counts_vec;
     std::vector<int32_t> unique_token_lens_vec;
+    // Wave 5D: GPU-resident penalty table slot ids + one-shot init mask
+    std::vector<int32_t> penalty_slot_ids;
+    std::vector<uint8_t> penalty_init_mask;
 
     // Sequence metadata
     BatchForwardType batch_forward_type;
@@ -231,7 +234,10 @@ class BatchInputBuilder {
   bool enable_json_object_output_ = true;
   bool use_mrope_ = false;
   uint32_t num_sequences_ = 0;
-  bool need_unique_tokens_ = true;
+  bool need_unique_tokens_ = false;
+  bool has_any_greedy_seq_ = false;
+  bool use_gpu_penalty_table_ = false;
+  std::vector<uint64_t> protected_penalty_uids_;
   bool build_eplb_decode_token_mask_ = false;
   bool is_graph_warmup_ = false;
   int32_t cp_size_ = 1;

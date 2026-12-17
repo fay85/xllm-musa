@@ -332,6 +332,58 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         (void)forward(tokens, positions, kv_caches, params);
       }
     }
+    // Wave 6D-2: Matching opt-in DraftGraph pre-capture for B=1,2 at clamped long table_cols {512, 896}.
+    static const bool w6_precap_long_b12 =
+        util::get_bool_env("XLLM_DSV41_W6_PRECAP_LONG_B12", false);
+    if (w6_precap_long_b12 && per_req_q == 5) {
+      static const bool fused_draft_markov_precap =
+          util::get_bool_env("XLLM_DSV41_DRAFT_FUSED_MARKOV_GRAPH", true);
+      static const bool local_greedy_draft_precap =
+          util::get_bool_env("XLLM_DSV41_DRAFT_GREEDY_LOCAL_HEAD", true);
+      for (int64_t cols : {int64_t{512}, int64_t{896}}) {
+        if (std::find(col_buckets.begin(), col_buckets.end(), cols) !=
+            col_buckets.end()) {
+          continue;
+        }
+        for (int64_t b : {int64_t{1}, int64_t{2}}) {
+          ModelInputParams params;
+          params.execution_batch.num_reqs = static_cast<int32_t>(b);
+          params.meta.num_sequences = static_cast<int32_t>(b);
+          params.meta.is_graph_warmup = true;
+          params.use_dflash_proposal_attention = true;
+          params.attention.host.q_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.kv_seq_lens.reserve(static_cast<size_t>(b) + 1);
+          params.attention.host.q_seq_lens.push_back(0);
+          params.attention.host.kv_seq_lens.push_back(0);
+          for (int64_t r = 1; r <= b; ++r) {
+            params.attention.host.q_seq_lens.push_back(
+                static_cast<int32_t>(r * per_req_q));
+            params.attention.host.kv_seq_lens.push_back(
+                static_cast<int32_t>(r * per_req_q));
+          }
+          params.multi_block_tables.emplace_back(
+              torch::zeros({b, cols}, torch::kInt32));
+          if (fused_draft_markov_precap && local_greedy_draft_precap &&
+              draft_custom_allreduce_ && markov_head_shard_.defined() &&
+              tp_group_ != nullptr) {
+            ModelSamplingInput dummy_sampling;
+            dummy_sampling.parameters.all_greedy_sample = true;
+            dummy_sampling.parameters.return_probs = false;
+            dummy_sampling.return_confidence = false;
+            params.sampling = std::move(dummy_sampling);
+          }
+          const torch::Tensor tokens =
+              torch::zeros({b * per_req_q}, options_.dtype(torch::kInt32));
+          const torch::Tensor positions =
+              torch::arange(0, per_req_q, options_.dtype(torch::kInt32))
+                  .repeat({b});
+          LOG(INFO) << "V41_W6D_PRECAP_LONG_B12 DraftGraph B=" << b
+                    << " q=" << per_req_q << " table_cols=" << cols
+                    << " fused_markov=" << (params.sampling.has_value() ? 1 : 0);
+          (void)forward(tokens, positions, kv_caches, params);
+        }
+      }
+    }
   }
 
   ModelOutput forward(const torch::Tensor& tokens,
@@ -2146,6 +2198,143 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       out.draft_proposal = DraftProposal(std::move(token_ids));
       return out;
     }
+    // Path B Lever 1: Lossless TP8-sharded Stochastic DSpark Markov Draft!
+    // Strictly non-greedy (!all_greedy_sample) with small top_k <= 256:
+    // reuses DraftGraph hidden states + local BF16 logits + Markov head +
+    // v13_local_penalty_topk_bf16 + tiny TP8 AllGather + v13_merge_topk_topp_sample
+    // to emit exact (draft_ids, sparse_draft_ids, sparse_draft_probs) with 0% touch
+    // on greedy paths and zero full-vocab AllGather.
+    static const bool stochastic_draft_on =
+        util::get_bool_env("XLLM_DSV41_STOCHASTIC_DRAFT", false);
+    if (stochastic_draft_on && !idle_dp_shard &&
+        markov_head_shard_.defined() && tp_group_ != nullptr &&
+        params.sampling.has_value() &&
+        !params.sampling->parameters.all_greedy_sample &&
+        !params.sampling->parameters.return_probs &&
+        !params.sampling->return_confidence &&
+        params.sampling->parameters.top_k.defined() &&
+        params.sampling->parameters.all_valid_small_topk &&
+        params.sampling->parameters.max_top_k >= 1 &&
+        params.sampling->parameters.max_top_k <= 256 &&
+        params.sampling->parameters.do_sample.defined() &&
+        requests > 0 && per_req_q > 0 &&
+        hidden.size(0) == requests * per_req_q &&
+        hidden.scalar_type() == torch::kBFloat16) {
+      const auto& sp = params.sampling->parameters;
+      const int64_t world = tp_group_->world_size();
+      const int64_t k_pad =
+          std::min<int64_t>(256, (sp.max_top_k + 1) & ~int64_t{1});
+      const bool shapes_ok =
+          world * k_pad <= 2048 &&
+          sp.top_k.size(0) == requests &&
+          sp.do_sample.size(0) == requests &&
+          (!sp.top_p.defined() || sp.top_p.size(0) == requests) &&
+          (!sp.temperatures.defined() || sp.temperatures.size(0) == requests) &&
+          (!sp.unique_token_ids.defined() || sp.unique_token_ids.size(0) == requests);
+      if (shapes_ok) {
+        const auto dev = hidden.device();
+        const torch::Tensor local_logits =
+            model_->logits_local(hidden).view({requests, per_req_q, -1});
+        torch::Tensor prev_buf = tokens.view({requests, per_req_q})
+                                     .select(1, 0)
+                                     .to(dev, torch::kInt64)
+                                     .contiguous();
+        // TP8-synced uniform randoms (16B-aligned row width for custom IPC AG)
+        // so every rank updates prev_buf = tok_k identically across steps k=0..q-1.
+        const int64_t u_cols = (per_req_q + 3) & ~int64_t{3};
+        const auto fp32_opts =
+            torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        torch::Tensor u_local = torch::rand({requests, u_cols}, fp32_opts);
+        torch::Tensor u_sync;
+        if (world > 1) {
+          if (auto cag = xllm::musa_allgather_custom(tp_group_, u_local)) {
+            u_sync = cag->view({world, requests, u_cols}).select(0, 0).contiguous();
+          } else {
+            u_sync = tp_group_->allgather_base_sync(u_local)
+                         .view({world, requests, u_cols})
+                         .select(0, 0)
+                         .contiguous();
+          }
+        } else {
+          u_sync = u_local;
+        }
+
+        torch::Tensor out_ids = torch::empty(
+            {requests, per_req_q},
+            torch::TensorOptions().dtype(torch::kInt64).device(dev));
+        torch::Tensor out_sids = torch::empty(
+            {requests, per_req_q, k_pad},
+            torch::TensorOptions().dtype(torch::kInt32).device(dev));
+        torch::Tensor out_sprobs =
+            torch::empty({requests, per_req_q, k_pad}, fp32_opts);
+
+        for (int64_t k = 0; k < per_req_q; ++k) {
+          const torch::Tensor emb = torch::embedding(markov_embed_, prev_buf);
+          const torch::Tensor bias =
+              torch::nn::functional::linear(emb, markov_head_shard_);
+          const torch::Tensor base_k = local_logits.select(1, k);
+          torch::Tensor step_logits =
+              markov_fp32_logits_
+                  ? (base_k.to(torch::kFloat32) + bias.to(torch::kFloat32))
+                        .to(torch::kBFloat16)
+                        .contiguous()
+                  : (base_k + bias).contiguous();
+
+          torch::Tensor packed = kernel::musa::v13_local_penalty_topk_bf16(
+              step_logits,
+              markov_vocab_offset_,
+              k_pad,
+              sp.unique_token_ids,
+              sp.unique_token_counts,
+              sp.unique_token_ids_lens,
+              sp.frequency_penalties,
+              sp.presence_penalties,
+              sp.repetition_penalties,
+              sp.temperatures);
+
+          torch::Tensor gathered;
+          if (world == 1) {
+            gathered = packed.view({1, requests, k_pad, 2});
+          } else {
+            torch::Tensor packed_2d = packed.view({requests, k_pad * 2});
+            if (auto cag = xllm::musa_allgather_custom(tp_group_, packed_2d)) {
+              gathered = cag->view({world, requests, k_pad, 2});
+            } else {
+              gathered = tp_group_->allgather_base_sync(packed_2d)
+                             .view({world, requests, k_pad, 2});
+            }
+          }
+
+          auto [tok_k, sids_k, sprobs_k] =
+              kernel::musa::v13_merge_topk_topp_sample(
+                  gathered,
+                  sp.top_k,
+                  sp.top_p,
+                  sp.do_sample,
+                  u_sync.select(1, k).contiguous());
+          out_ids.select(1, k).copy_(tok_k);
+          out_sids.select(1, k).copy_(sids_k);
+          out_sprobs.select(1, k).copy_(sprobs_k);
+          prev_buf = tok_k;
+        }
+
+        if (stream.has_value()) {
+          stream->record_output(out_ids);
+          stream->record_output(out_sids);
+          stream->record_output(out_sprobs);
+          stream->finish();
+        }
+        LOG_FIRST_N(INFO, 4)
+            << "V41_STOCHASTIC_DRAFT_ACTIVE B=" << requests
+            << " n_spec=" << per_req_q << " max_k=" << sp.max_top_k
+            << " k_pad=" << k_pad << " world=" << world;
+        ModelOutput out;
+        out.draft_proposal = DraftProposal(std::move(out_ids));
+        out.sparse_target_ids = std::move(out_sids);
+        out.sparse_target_probs = std::move(out_sprobs);
+        return out;
+      }
+    }
     if (stream.has_value()) {
       stream->record_output(hidden);
       stream->finish();
@@ -2157,15 +2346,29 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                                const torch::Tensor& positions,
                                const torch::Tensor& slots,
                                std::vector<KVCache>& caches,
-                               const ModelInputParams& /*params*/) override {
+                               const ModelInputParams& params) override {
     CHECK(model_);
     torch::DeviceGuard guard(device());
     std::optional<MusaModelComputeStream> stream;
     if (util::get_bool_env("XLLM_DSV41_MODEL_NONDEFAULT_STREAM", false)) {
       stream.emplace(device());
     }
-    torch::Tensor projected =
-        model_->write_context_kv(hidden, positions, slots, swa_caches(caches));
+    std::function<bool(int64_t)> on_layer_done;
+    if (params.parallel.layer_synchronizer != nullptr) {
+      auto sync = params.parallel.layer_synchronizer;
+      const int32_t dev_idx = device().index();
+      on_layer_done = [sync = std::move(sync), dev_idx](int64_t layer_idx) {
+        return sync->record_current(layer_idx, dev_idx);
+      };
+    }
+    torch::Tensor projected = model_->write_context_kv(
+        hidden, positions, slots, swa_caches(caches), on_layer_done);
+    if (!projected.defined()) {
+      if (stream.has_value()) {
+        stream->finish();
+      }
+      return ModelOutput();
+    }
     if (stream.has_value()) {
       stream->record_output(projected);
       stream->finish();

@@ -15,6 +15,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -138,7 +139,8 @@ class DeepseekV41TextModel final {
       const torch::Tensor& ratio2_table,
       int64_t context_length,
       const std::vector<std::optional<torch::Tensor>>& engram_rows,
-      const std::optional<torch::Tensor>& engram_mask) {
+      const std::optional<torch::Tensor>& engram_mask,
+      const std::function<bool(int64_t)>& on_layer_done = {}) {
     return forward_with_capture(input_ids,
                                 positions,
                                 caches,
@@ -148,7 +150,12 @@ class DeepseekV41TextModel final {
                                 context_length,
                                 engram_rows,
                                 engram_mask,
-                                nullptr);
+                                nullptr,
+                                /*decode_capacity=*/0,
+                                /*prepared_embedding=*/std::nullopt,
+                                /*cache_only=*/false,
+                                /*resolve_engram=*/{},
+                                on_layer_done);
   }
 
   // Keep TP embedding communication outside an owner/DeepEP decoder graph.
@@ -178,7 +185,8 @@ class DeepseekV41TextModel final {
       const std::optional<torch::Tensor>& prepared_embedding = std::nullopt,
       bool cache_only = false,
       const std::function<std::optional<torch::Tensor>(size_t, int64_t, bool)>&
-          resolve_engram = {}) {
+          resolve_engram = {},
+      const std::function<bool(int64_t)>& on_layer_done = {}) {
     CHECK(input_ids.defined() && positions.defined());
     CHECK_EQ(input_ids.device(), embedding_.device());
     CHECK_EQ(positions.device(), embedding_.device());
@@ -290,7 +298,12 @@ class DeepseekV41TextModel final {
                                  &aux_tail,
                                  /*decode_capacity=*/0,
                                  tail_emb,
-                                 /*cache_only=*/false);
+                                 /*cache_only=*/false,
+                                 /*resolve_engram=*/{},
+                                 on_layer_done);
+        if (!tail_out.defined()) {
+          return torch::Tensor();
+        }
         CHECK_EQ(tail_out.size(0), rem);
         const int64_t keep_head = replay_window_ - rem;
         auxiliary->merge_tail_window(aux_head, rem, keep_head, aux_tail, rem);
@@ -358,7 +371,12 @@ class DeepseekV41TextModel final {
                                  auxiliary,
                                  /*decode_capacity=*/0,
                                  tail_emb,
-                                 /*cache_only=*/false);
+                                 /*cache_only=*/false,
+                                 /*resolve_engram=*/{},
+                                 on_layer_done);
+        if (!tail_out.defined()) {
+          return torch::Tensor();
+        }
         CHECK_EQ(tail_out.size(0), replay_window_);
         last_output_row_offset_ = total_n - replay_window_;
         return tail_out;
@@ -423,7 +441,13 @@ class DeepseekV41TextModel final {
           tail_mask,
           nullptr,
           /*decode_capacity=*/0,
-          tail_emb);
+          tail_emb,
+          /*cache_only=*/false,
+          /*resolve_engram=*/{},
+          on_layer_done);
+      if (!tail_out.defined()) {
+        return torch::Tensor();
+      }
       CHECK_EQ(last_output_row_offset_, 0);
       last_output_row_offset_ = head_offset;
       return torch::cat({head_out, tail_out}, 0);
@@ -452,6 +476,9 @@ class DeepseekV41TextModel final {
           rows = replay_window_;
         }
         layers_[index]->forward_empty_experts(rows, embedding_.options());
+        if (on_layer_done && !on_layer_done(static_cast<int64_t>(index))) {
+          return torch::Tensor();
+        }
       }
       return torch::zeros({rows, norm_.numel()}, embedding_.options());
     }
@@ -607,6 +634,8 @@ class DeepseekV41TextModel final {
               valid_total_n);
         }
         if (cache_only && active_dp == nullptr) {
+          CHECK(!on_layer_done)
+              << "cache_only intermediate prefill cannot execute with active layerwise KV PUSH";
           const DeepseekV41ProfileRange cache_only_range(
               "V41/CED/cache_only_intermediate");
           if (diagnostic_progress) {
@@ -763,6 +792,14 @@ class DeepseekV41TextModel final {
               active_ids);
         }
       }
+      static const bool push_after_attn =
+          util::get_bool_env("XLLM_DSV41_PUSH_AFTER_ATTN", true);
+      std::function<bool()> layer_kv_ready;
+      if (on_layer_done && push_after_attn) {
+        layer_kv_ready = [&on_layer_done, index]() {
+          return on_layer_done(static_cast<int64_t>(index));
+        };
+      }
       if (partition_early && index < static_cast<size_t>(late_layer_start_)) {
         CHECK(auxiliary == nullptr ||
               !auxiliary->should_capture(static_cast<int32_t>(index)));
@@ -780,15 +817,21 @@ class DeepseekV41TextModel final {
             work_ids,
             active_engram,
             work_engram_mask,
-            valid_total_n);
+            valid_total_n,
+            layer_kv_ready);
       } else if (partition_late) {
         if (auxiliary != nullptr &&
             auxiliary->should_capture(static_cast<int32_t>(index))) {
           torch::Tensor laux = hidden.mean(1).contiguous();
+          static const bool w6p_ipc_ag =
+              util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
           torch::Tensor gaux;
-          if (auto cag = musa_allgather_custom(attention_group_, laux)) {
-            gaux = cag->flatten(0, 1);
-          } else {
+          if (w6p_ipc_ag) {
+            if (auto cag = musa_allgather_custom(attention_group_, laux)) {
+              gaux = cag->flatten(0, 1);
+            }
+          }
+          if (!gaux.defined()) {
             gaux = attention_group_->allgather_base_sync(laux).flatten(0, 1);
           }
           auxiliary->capture_layer(
@@ -808,7 +851,8 @@ class DeepseekV41TextModel final {
             active_ids,
             active_engram,
             active_engram_mask,
-            replay_window_);
+            replay_window_,
+            layer_kv_ready);
       } else {
         if (auxiliary != nullptr &&
             auxiliary->should_capture(static_cast<int32_t>(index))) {
@@ -822,7 +866,8 @@ class DeepseekV41TextModel final {
         torch::Tensor next_norm_buf;
         DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
         static const bool w9x_pf_late_fused =
-            util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+            util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false) ||
+            util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
         const bool do_carry_norm =
             (decode_capacity > 0) ||
             (w9x_pf_late_fused && !partition_late && hidden.size(0) > 0 && hidden.size(0) <= 128);
@@ -855,13 +900,21 @@ class DeepseekV41TextModel final {
             next_norm_ptr != nullptr ? &next_norm_buf : nullptr,
             carried_attn_meta.defined() ? &carried_attn_meta : nullptr,
             next_hc_ptr,
-            next_hc_ptr != nullptr ? &next_meta_buf : nullptr);
+            next_hc_ptr != nullptr ? &next_meta_buf : nullptr,
+            layer_kv_ready);
         if (next_norm_buf.defined()) {
           carried_attn_norm = std::move(next_norm_buf);
         } else {
           carried_attn_norm.reset();
         }
         carried_attn_meta = std::move(next_meta_buf);
+      }
+      if (!hidden.defined()) {
+        return torch::Tensor();
+      }
+      if (on_layer_done && !push_after_attn &&
+          !on_layer_done(static_cast<int64_t>(index))) {
+        return torch::Tensor();
       }
       if (do_pf_prof_now) {
         auto st = c10::musa::getCurrentMUSAStream(hidden.get_device());
@@ -895,7 +948,8 @@ class DeepseekV41TextModel final {
       }
     }
     static const bool w9x_pf_late_fused_ret =
-        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false) ||
+        util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
     if ((decode_capacity > 0 || (w9x_pf_late_fused_ret && !partition_late)) &&
         carried_attn_norm.has_value() && carried_attn_norm->defined()) {
       return carried_attn_norm.value();
@@ -905,8 +959,12 @@ class DeepseekV41TextModel final {
     torch::Tensor normed = deepseek_v41_rms_norm(merged, norm_, norm_epsilon_);
     if (partition_late) {
       torch::Tensor nc = normed.contiguous();
-      if (auto cag = musa_allgather_custom(attention_group_, nc)) {
-        return cag->reshape({replay_window_, norm_.numel()});
+      static const bool w6p_ipc_ag =
+          util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
+      if (w6p_ipc_ag) {
+        if (auto cag = musa_allgather_custom(attention_group_, nc)) {
+          return cag->reshape({replay_window_, norm_.numel()});
+        }
       }
       return attention_group_->allgather_base_sync(nc)
           .reshape({replay_window_, norm_.numel()});
@@ -944,7 +1002,8 @@ class DeepseekV41TextModel final {
           resolve_engram,
       std::vector<int64_t>& out_t_src_starts,
       std::vector<int64_t>& out_t_dst_starts,
-      std::vector<int64_t>& out_t_lens) {
+      std::vector<int64_t>& out_t_lens,
+      const std::function<bool(int64_t)>& on_layer_done = {}) {
     CHECK(can_packed_prefill());
     CHECK_EQ(caches.size(), layers_.size());
     CHECK_EQ(engram_rows.size(), layers_.size());
@@ -1026,6 +1085,14 @@ class DeepseekV41TextModel final {
       if (!active_engram.has_value() && resolve_engram) {
         active_engram = resolve_engram(index, pad_tail, /*is_early_part=*/true);
       }
+      static const bool push_after_attn =
+          util::get_bool_env("XLLM_DSV41_PUSH_AFTER_ATTN", true);
+      std::function<bool()> layer_kv_ready;
+      if (on_layer_done && push_after_attn) {
+        layer_kv_ready = [&on_layer_done, index]() {
+          return on_layer_done(static_cast<int64_t>(index));
+        };
+      }
       std::tie(hidden, pre_mix) = layers_[index]->forward_packed_prefill_early(
           hidden,
           pre_mix,
@@ -1042,7 +1109,15 @@ class DeepseekV41TextModel final {
           work_ids,
           active_engram,
           work_engram_mask,
-          valid_total_n);
+          valid_total_n,
+          layer_kv_ready);
+      if (!hidden.defined()) {
+        return torch::Tensor();
+      }
+      if (on_layer_done && !push_after_attn &&
+          !on_layer_done(static_cast<int64_t>(index))) {
+        return torch::Tensor();
+      }
     }
 
     pp_mark(pp_e1);
@@ -1226,10 +1301,15 @@ class DeepseekV41TextModel final {
           auxiliary->should_capture(static_cast<int32_t>(index))) {
         if (part_late) {
           torch::Tensor mean_loc = hidden.mean(1).contiguous();
+          static const bool w6p_ipc_ag =
+              util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
           torch::Tensor mean_full;
-          if (auto cag = musa_allgather_custom(attention_group_, mean_loc)) {
-            mean_full = cag->reshape({total_tail_n, mean_loc.size(1)});
-          } else {
+          if (w6p_ipc_ag) {
+            if (auto cag = musa_allgather_custom(attention_group_, mean_loc)) {
+              mean_full = cag->reshape({total_tail_n, mean_loc.size(1)});
+            }
+          }
+          if (!mean_full.defined()) {
             mean_full = attention_group_->allgather_base_sync(mean_loc)
                             .reshape({total_tail_n, mean_loc.size(1)});
           }
@@ -1239,6 +1319,14 @@ class DeepseekV41TextModel final {
           auxiliary->capture_layer(
               static_cast<int32_t>(index), hidden.mean(1), std::nullopt);
         }
+      }
+      static const bool push_after_attn =
+          util::get_bool_env("XLLM_DSV41_PUSH_AFTER_ATTN", true);
+      std::function<bool()> layer_kv_ready;
+      if (on_layer_done && push_after_attn) {
+        layer_kv_ready = [&on_layer_done, index]() {
+          return on_layer_done(static_cast<int64_t>(index));
+        };
       }
       std::tie(hidden, pre_mix) = layers_[index]->forward_packed_prefill_late(
           hidden,
@@ -1256,7 +1344,15 @@ class DeepseekV41TextModel final {
           tail_ids,
           std::nullopt,
           tail_engram_mask,
-          part_late);
+          part_late,
+          layer_kv_ready);
+      if (!hidden.defined()) {
+        return torch::Tensor();
+      }
+      if (on_layer_done && !push_after_attn &&
+          !on_layer_done(static_cast<int64_t>(index))) {
+        return torch::Tensor();
+      }
     }
 
     const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
@@ -1264,9 +1360,14 @@ class DeepseekV41TextModel final {
     torch::Tensor out_norm_loc = deepseek_v41_rms_norm(merged, norm_, norm_epsilon_).contiguous();
     torch::Tensor out_norm;
     if (part_late) {
-      if (auto cag = musa_allgather_custom(attention_group_, out_norm_loc)) {
-        out_norm = cag->reshape({total_tail_n, out_norm_loc.size(1)});
-      } else {
+      static const bool w6p_ipc_ag =
+          util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
+      if (w6p_ipc_ag) {
+        if (auto cag = musa_allgather_custom(attention_group_, out_norm_loc)) {
+          out_norm = cag->reshape({total_tail_n, out_norm_loc.size(1)});
+        }
+      }
+      if (!out_norm.defined()) {
         out_norm = attention_group_->allgather_base_sync(out_norm_loc)
                        .reshape({total_tail_n, out_norm_loc.size(1)});
       }
@@ -1307,7 +1408,8 @@ class DeepseekV41TextModel final {
       int64_t per_req_q = 1,
       AuxHiddenCapture* auxiliary = nullptr,
       int64_t decode_capacity = 0,
-      const std::optional<torch::Tensor>& prepared_embedding = std::nullopt) {
+      const std::optional<torch::Tensor>& prepared_embedding = std::nullopt,
+      const std::function<bool(int64_t)>& on_layer_done = {}) {
     CHECK(input_ids.defined() && positions.defined());
     CHECK_EQ(input_ids.device(), embedding_.device());
     CHECK_EQ(positions.device(), embedding_.device());
@@ -1440,6 +1542,9 @@ class DeepseekV41TextModel final {
           dp8_carried_norm.reset();
         }
         dp8_carried_meta = std::move(next_meta_buf);
+        if (on_layer_done && !on_layer_done(static_cast<int64_t>(index))) {
+          return torch::Tensor();
+        }
       }
       torch::Tensor local_out;
       if (dp8_carried_norm.has_value() && dp8_carried_norm->defined()) {
@@ -1616,6 +1721,9 @@ class DeepseekV41TextModel final {
         batch_carried_norm.reset();
       }
       batch_carried_meta = std::move(next_meta_buf);
+      if (on_layer_done && !on_layer_done(static_cast<int64_t>(index))) {
+        return torch::Tensor();
+      }
       if (diagnostic_progress) {
         LOG(INFO) << "V41_DIAGNOSTIC layer enqueued index=" << index
                   << " q=" << input_ids.numel() << " kv=" << context_lengths[0];
@@ -1679,12 +1787,14 @@ class DeepseekV41TextModel final {
   // TP-sharded fused non-greedy sampling: local LM head GEMM -> fused local
   // penalty + temp + exact top-K -> tiny [M, world*K] AllGather -> fused merge
   // top-K + softmax + top-P + sample. Strictly unused by greedy paths.
-  bool project_fast_topk_sample(const torch::Tensor& input,
-                                const SamplingParameters& sampling_params,
-                                int64_t max_top_k,
-                                torch::Tensor& out_next_tokens,
-                                torch::Tensor& out_sparse_ids,
-                                torch::Tensor& out_sparse_probs) const {
+  bool project_fast_topk_sample(
+      const torch::Tensor& input,
+      const SamplingParameters& sampling_params,
+      int64_t max_top_k,
+      torch::Tensor& out_next_tokens,
+      torch::Tensor& out_sparse_ids,
+      torch::Tensor& out_sparse_probs,
+      const torch::Tensor& precomp_local_logits = torch::Tensor()) const {
     if (max_top_k < 1 || max_top_k > 256 ||
         input.scalar_type() != torch::kBFloat16 ||
         head_.scalar_type() != torch::kBFloat16) {
@@ -1709,27 +1819,20 @@ class DeepseekV41TextModel final {
     }
 
     const DeepseekV41ProfileRange range("V41/fast_topk_sample_local");
-    static const bool w6l_wmma_tgt_head =
-        util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
-    static const int64_t w9o_tgt_pad16_max_m =
-        util::get_int_env("XLLM_DSV41_W9O_TGT_LMHEAD_PAD16_MAX_M", 16);
-    const bool use_w6l_wmma_tgt =
-        w6l_wmma_tgt_head && M <= 24 &&
-        (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0;
     torch::Tensor local;
-    if (use_w6l_wmma_tgt) {
-      local = kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0);
-    } else if (w9o_tgt_pad16_max_m > 0 && M <= w9o_tgt_pad16_max_m &&
-               (M % 16) != 0) {
-      const int64_t m_pad = (M + 15) & ~int64_t{15};
-      torch::Tensor in_pad = torch::zeros({m_pad, input.size(1)}, input.options());
-      in_pad.narrow(0, 0, M).copy_(input);
-      local = torch::linear(in_pad, head_).narrow(0, 0, M).contiguous();
+    if (precomp_local_logits.defined() && precomp_local_logits.dim() == 2 &&
+        precomp_local_logits.size(0) == M &&
+        precomp_local_logits.size(1) == head_.size(0) &&
+        precomp_local_logits.scalar_type() == torch::kBFloat16) {
+      local = precomp_local_logits.is_contiguous()
+                  ? precomp_local_logits
+                  : precomp_local_logits.contiguous();
+      LOG_FIRST_N(INFO, 4) << "V41_D3_PRECOMP_LOCAL_LOGITS_HIT rows=" << M;
     } else {
-      local = torch::linear(input, head_).contiguous();
-    }
-    if (!local.is_contiguous()) {
-      local = local.contiguous();
+      local = project_local_logits(input);
+      if (!local.is_contiguous()) {
+        local = local.contiguous();
+      }
     }
 
     const int64_t vocab_offset =
@@ -1777,8 +1880,8 @@ class DeepseekV41TextModel final {
     return true;
   }
 
-  torch::Tensor project_greedy_tokens(const torch::Tensor& input) const {
-    const DeepseekV41ProfileRange range("V41/greedy_tokens_local");
+  torch::Tensor project_local_logits(const torch::Tensor& input) const {
+    const DeepseekV41ProfileRange range("V41/local_logits_head");
     static const bool w6l_wmma_tgt_head =
         util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
     static const int64_t w9o_tgt_pad16_max_m =
@@ -1788,23 +1891,28 @@ class DeepseekV41TextModel final {
         input.scalar_type() == torch::kBFloat16 &&
         head_.scalar_type() == torch::kBFloat16 &&
         (head_.size(0) % 16) == 0 && (head_.size(1) % 32) == 0;
-    torch::Tensor local;
     if (use_w6l_wmma_tgt) {
-      local = kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0);
-    } else if (w9o_tgt_pad16_max_m > 0 && input.size(0) > 0 &&
-               input.size(0) <= w9o_tgt_pad16_max_m &&
-               (input.size(0) % 16) != 0) {
+      return kernel::musa::v13_w5u_wmma_bf16_gemm(input, head_, 0);
+    }
+    if (w9o_tgt_pad16_max_m > 0 && input.size(0) > 0 &&
+        input.size(0) <= w9o_tgt_pad16_max_m &&
+        (input.size(0) % 16) != 0) {
       const int64_t m_orig = input.size(0);
       const int64_t m_pad = (m_orig + 15) & ~int64_t{15};
       torch::Tensor in_pad = torch::zeros({m_pad, input.size(1)}, input.options());
       in_pad.narrow(0, 0, m_orig).copy_(input);
-      local = torch::linear(in_pad, head_).narrow(0, 0, m_orig);
-    } else {
-      local = torch::linear(input, head_);
+      return torch::linear(in_pad, head_).narrow(0, 0, m_orig);
     }
+    return torch::linear(input, head_);
+  }
+
+  torch::Tensor greedy_tokens_from_local_logits(
+      const torch::Tensor& local,
+      const torch::Tensor& skip_flag = torch::Tensor()) const {
+    const DeepseekV41ProfileRange range("V41/greedy_tokens_local");
     const int64_t M = local.size(0);
     if (M == 0) {
-      return torch::empty({0}, input.options().dtype(torch::kInt64));
+      return torch::empty({0}, local.options().dtype(torch::kInt64));
     }
     if (attention_group_ == nullptr || attention_group_->world_size() <= 1) {
       return local.argmax(-1).to(torch::kInt64);
@@ -1812,12 +1920,12 @@ class DeepseekV41TextModel final {
     const int64_t vocab_offset =
         static_cast<int64_t>(attention_group_->rank()) * local.size(1);
     torch::Tensor packed =
-        kernel::musa::v13_local_argmax_pack_bf16(local, vocab_offset);
+        kernel::musa::v13_local_argmax_pack_bf16(local, vocab_offset, skip_flag);
     torch::Tensor tokens_2d = torch::empty(
-        {M, 1}, input.options().dtype(torch::kInt64));
+        {M, 1}, local.options().dtype(torch::kInt64));
     torch::Tensor empty_prev = tokens_2d.view({-1}).narrow(0, 0, 0);
     if (M <= 1024 && xllm::musa_allgather_argmax_custom(
-                         attention_group_, packed, empty_prev, tokens_2d, 0)) {
+                         attention_group_, packed, empty_prev, tokens_2d, 0, skip_flag)) {
       LOG_FIRST_N(INFO, 2) << "V41_W5I_TARGET_GREEDY_LOCAL_HEAD_ACTIVE rows=" << M
                            << " backend=1barrier_ag_argmax";
       return tokens_2d.view({M});
@@ -1829,11 +1937,15 @@ class DeepseekV41TextModel final {
     } else {
       gathered = attention_group_->allgather_base_sync(packed).view({world, M, 4});
     }
-    torch::Tensor dummy_prev = torch::empty({M}, input.options().dtype(torch::kInt64));
+    torch::Tensor dummy_prev = torch::empty({M}, local.options().dtype(torch::kInt64));
     kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, dummy_prev, tokens_2d, 0);
     LOG_FIRST_N(INFO, 2) << "V41_W5I_TARGET_GREEDY_LOCAL_HEAD_ACTIVE rows=" << M
                          << " backend=ag_fallback";
     return tokens_2d.view({M});
+  }
+
+  torch::Tensor project_greedy_tokens(const torch::Tensor& input) const {
+    return greedy_tokens_from_local_logits(project_local_logits(input));
   }
 
  private:

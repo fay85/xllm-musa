@@ -99,6 +99,15 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
              to_ffi_tensor(logits_storage),
              true);
     }
+    static const bool w5p_zero_copy_logits =
+        util::get_bool_env("XLLM_DSV41_W5P_INDEXER_ZERO_COPY", true);
+    if (w5p_zero_copy_logits && committed == keys.size(0)) {
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_MATE_FP8_INDEXER_ZERO_COPY q="
+                           << query.size(0) << " committed=" << committed
+                           << " stride=" << logits_stride
+                           << " so=" << mate_indexer_so;
+      return logits_storage.narrow(0, 0, query.size(0)).narrow(1, 0, committed);
+    }
     torch::Tensor output = torch::empty({query.size(0), keys.size(0)},
                                         query.options().dtype(torch::kFloat32));
     output.narrow(1, 0, committed)

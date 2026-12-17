@@ -21,6 +21,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <vector>
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/layers/musa/deepseek_v41/graph_ring_table.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
 #include "core/platform/cuda/device_capture_lock.h"
@@ -53,9 +54,13 @@ class DeepseekV41DraftGraph final {
     if (raw_cols <= 32) return 32;
     if (raw_cols <= 168) return 168;
     if (raw_cols <= 264) return 264;
-    if (raw_cols <= 272) return 272;
     if (raw_cols <= 322) return 322;
-    return ((raw_cols + 63) / 64) * 64;
+    // Wave 6D-2: Clamp >41K table_cols to match DecodeGraph long buckets
+    // (65536->512, 114688->896, 163840->1280) instead of 64-col steps.
+    if (raw_cols <= 512) return 512;
+    if (raw_cols <= 896) return 896;
+    if (raw_cols <= 1280) return 1280;
+    return ((raw_cols + 127) / 128) * 128;
   }
 
   bool has_captured(const torch::Tensor& tokens,
@@ -193,32 +198,38 @@ class DeepseekV41DraftGraph final {
       CHECK_EQ(entry.input.caches[index].sizes(), caches[index].sizes());
       CHECK_EQ(entry.input.caches[index].strides(), caches[index].strides());
     }
-    entry.input.tokens.copy_(tokens);
-    entry.input.positions.copy_(positions);
-    deepseek_v41_copy_graph_ring_table(entry.input.table, table);
-    if (num_reqs == 1) {
-      entry.input.previous_context.fill_(previous_contexts[0]);
-    } else if (num_reqs <= 64) {
-      // W6A: 8-slot pinned ring buffer for async H2D (eliminates per-step blocking sync at B=2/4!)
-      struct PrevCtxPinRing {
-        torch::Tensor slots[8];
-        uint32_t seq = 0;
-      };
-      thread_local PrevCtxPinRing ring;
-      auto& pin = ring.slots[(ring.seq++) & 7u];
-      if (!pin.defined()) {
-        pin = torch::empty({64},
-                           torch::TensorOptions()
-                               .dtype(torch::kInt64)
-                               .device(torch::kCPU)
-                               .pinned_memory(true));
+    if (!kernel::musa::v13_w4_draft_graph_update_inputs(
+            entry.input.tokens, tokens,
+            entry.input.positions, positions,
+            entry.input.table, table,
+            entry.input.previous_context, previous_contexts)) {
+      entry.input.tokens.copy_(tokens);
+      entry.input.positions.copy_(positions);
+      deepseek_v41_copy_graph_ring_table(entry.input.table, table);
+      if (num_reqs == 1) {
+        entry.input.previous_context.fill_(previous_contexts[0]);
+      } else if (num_reqs <= 64) {
+        // W6A: 8-slot pinned ring buffer for async H2D (eliminates per-step blocking sync at B=2/4!)
+        struct PrevCtxPinRing {
+          torch::Tensor slots[8];
+          uint32_t seq = 0;
+        };
+        thread_local PrevCtxPinRing ring;
+        auto& pin = ring.slots[(ring.seq++) & 7u];
+        if (!pin.defined()) {
+          pin = torch::empty({64},
+                             torch::TensorOptions()
+                                 .dtype(torch::kInt64)
+                                 .device(torch::kCPU)
+                                 .pinned_memory(true));
+        }
+        std::memcpy(pin.data_ptr<int64_t>(), previous_contexts.data(),
+                    static_cast<size_t>(num_reqs) * sizeof(int64_t));
+        entry.input.previous_context.copy_(pin.narrow(0, 0, num_reqs), /*non_blocking=*/true);
+      } else {
+        entry.input.previous_context.copy_(
+            torch::tensor(previous_contexts, torch::kInt64), /*non_blocking=*/false);
       }
-      std::memcpy(pin.data_ptr<int64_t>(), previous_contexts.data(),
-                  static_cast<size_t>(num_reqs) * sizeof(int64_t));
-      entry.input.previous_context.copy_(pin.narrow(0, 0, num_reqs), /*non_blocking=*/true);
-    } else {
-      entry.input.previous_context.copy_(
-          torch::tensor(previous_contexts, torch::kInt64), /*non_blocking=*/false);
     }
     return entry;
   }
@@ -292,7 +303,7 @@ class DeepseekV41DraftGraph final {
   void evict_lru_before_capture(const Entry* keep_entry) {
     static const int64_t max_entries = []() {
       const char* e = std::getenv("XLLM_DSV41_DRAFT_GRAPH_MAX_ENTRIES");
-      return (e && e[0]) ? std::strtoll(e, nullptr, 10) : int64_t{48};
+      return (e && e[0]) ? std::strtoll(e, nullptr, 10) : int64_t{128};
     }();
     if (max_entries <= 0) {
       return;

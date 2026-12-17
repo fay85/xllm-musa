@@ -1093,7 +1093,9 @@ __global__ void __launch_bounds__(32, 1)
         int step_col,
         size_t base_slot_bytes,
         size_t slot_stride_bytes,
-        uint32_t slot_id) {
+        uint32_t slot_id,
+        const int32_t* __restrict__ skip_flag = nullptr) {
+  if (skip_flag != nullptr && *skip_flag != 0) return;
   auto dp = *_dp;
   const size_t byte_off =
       base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
@@ -8058,7 +8060,9 @@ w9f_push_ag_argmax_1barrier_kernel(
     int step_col,
     size_t base_slot_bytes,
     size_t slot_stride_bytes,
-    uint32_t slot_id) {
+    uint32_t slot_id,
+    const int32_t* __restrict__ skip_flag = nullptr) {
+  if (skip_flag != nullptr && *skip_flag != 0) return;
   const size_t byte_off =
       base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
   const int lane = static_cast<int>(threadIdx.x);
@@ -9760,7 +9764,8 @@ class CustomAllreduce {
       int n_spec,
       int step_col,
       void* registered_base,
-      size_t registered_bytes) {
+      size_t registered_bytes,
+      const int32_t* skip_flag = nullptr) {
     auto reg_it = buffers_.find(registered_base);
     if (reg_it == buffers_.end()) {
       throw std::runtime_error("registered_base not found for fused AG+argmax");
@@ -9778,7 +9783,7 @@ class CustomAllreduce {
       w9f_push_ag_argmax_1barrier_kernel<<<1, 32, 0, stream>>>(
           ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
           prev_out, tokens_out, rank_, B, n_spec, step_col,
-          base_slot_bytes, slot_stride_bytes, slot_id);
+          base_slot_bytes, slot_stride_bytes, slot_id, skip_flag);
       return;
     }
     const int blocks = std::min(B, kMaxBlocks);
@@ -9789,19 +9794,19 @@ class CustomAllreduce {
           cross_device_ag_argmax_1barrier<2, kFM><<<blocks, 32, 0, stream>>>(
               ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
               prev_out, tokens_out, rank_, B, n_spec, step_col,
-              base_slot_bytes, slot_stride_bytes, slot_id);
+              base_slot_bytes, slot_stride_bytes, slot_id, skip_flag);
           break;
         case 4:
           cross_device_ag_argmax_1barrier<4, kFM><<<blocks, 32, 0, stream>>>(
               ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
               prev_out, tokens_out, rank_, B, n_spec, step_col,
-              base_slot_bytes, slot_stride_bytes, slot_id);
+              base_slot_bytes, slot_stride_bytes, slot_id, skip_flag);
           break;
         case 8:
           cross_device_ag_argmax_1barrier<8, kFM><<<blocks, 32, 0, stream>>>(
               ptrs, sg_, self_sg_, reinterpret_cast<const uint4*>(packed_in),
               prev_out, tokens_out, rank_, B, n_spec, step_col,
-              base_slot_bytes, slot_stride_bytes, slot_id);
+              base_slot_bytes, slot_stride_bytes, slot_id, skip_flag);
           break;
         default:
           throw std::runtime_error("unsupported world_size for fused AG+argmax");

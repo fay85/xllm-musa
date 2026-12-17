@@ -101,7 +101,9 @@ struct SamplingParameters {
             const std::vector<std::vector<int64_t>>& unique_token_ids_vec,
             const std::vector<std::vector<int32_t>>& unique_token_counts_vec,
             const std::vector<int32_t>& unique_token_lens_vec,
-            const std::vector<torch::Tensor>& filter_mask_rows = {});
+            const std::vector<torch::Tensor>& filter_mask_rows = {},
+            const std::vector<int32_t>& penalty_slot_ids_vec = {},
+            const std::vector<uint8_t>& penalty_init_mask_vec = {});
 
   SamplingParameters to(const torch::Device& device,
                         torch::ScalarType dtype) const;
@@ -150,6 +152,11 @@ struct SamplingParameters {
   // the number of unique tokens in each sequence.
   // [num_tokens] IntTensor
   torch::Tensor unique_token_ids_lens;
+
+  // Wave 5D: Master-assigned GPU penalty table slots [num_seqs] Int32
+  // (-1 = unpenalized) and one-shot init mask [num_seqs] UInt8.
+  torch::Tensor penalty_slot_ids;
+  torch::Tensor penalty_init_mask;
 
   // the last index of the selected tokens for sampling.
   // [num_seqs] IntTensor

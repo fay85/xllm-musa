@@ -469,6 +469,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     output.draft_proposal = std::move(model_output.draft_proposal);
     output.draft_confidence_probs =
         std::move(model_output.draft_confidence_probs);
+    output.sparse_target_ids = std::move(model_output.sparse_target_ids);
+    output.sparse_target_probs = std::move(model_output.sparse_target_probs);
   } else {
     torch::Tensor logits;
     torch::Tensor lm_head_selected_token_idxes;

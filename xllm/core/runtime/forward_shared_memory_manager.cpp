@@ -371,6 +371,8 @@ size_t get_sampling_params_size(const SamplingParameters& params) {
   total += get_tensor_size(params.unique_token_ids);
   total += get_tensor_size(params.unique_token_counts);
   total += get_tensor_size(params.unique_token_ids_lens);
+  total += get_tensor_size(params.penalty_slot_ids);
+  total += get_tensor_size(params.penalty_init_mask);
   total += get_tensor_size(params.sample_idxes);
   total += get_tensor_size(params.do_sample);
   total += get_tensor_size(params.acc_logprob);
@@ -2848,6 +2850,8 @@ inline void deserialize_forward_input_payload(
     read_tensor(context, sampling_params.unique_token_ids, stream);
     read_tensor(context, sampling_params.unique_token_counts, stream);
     read_tensor(context, sampling_params.unique_token_ids_lens, stream);
+    read_tensor(context, sampling_params.penalty_slot_ids, stream);
+    read_tensor(context, sampling_params.penalty_init_mask, stream, /*force_host_materialize=*/true);
     read_tensor(context, sampling_params.sample_idxes, stream);
     read_tensor(context, sampling_params.do_sample, stream);
     read_data(context, sampling_params.all_random_sample);
@@ -3351,6 +3355,8 @@ inline void serialize_forward_input_sections(
     write_tensor(context, sampling_params.unique_token_ids);
     write_tensor(context, sampling_params.unique_token_counts);
     write_tensor(context, sampling_params.unique_token_ids_lens);
+    write_tensor(context, sampling_params.penalty_slot_ids);
+    write_tensor(context, sampling_params.penalty_init_mask);
     write_tensor(context, sampling_params.sample_idxes);
     write_tensor(context, sampling_params.do_sample);
     write_data(context.descriptor, sampling_params.all_random_sample);

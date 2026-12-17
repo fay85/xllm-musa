@@ -764,7 +764,41 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
       return false;
     }
   } else {
+    // Fast single-pass BGR->RGB + HWC->CHW split for 8-bit 3-channel images
+    // (eliminates intermediate rgb_image allocation and cv::cvtColor pass).
+    if (image.channels() == 3 && image.depth() == CV_8U &&
+        image.isContinuous()) {
+      const int64_t h = image.rows;
+      const int64_t w = image.cols;
+      t = torch::empty({3, h, w}, torch::TensorOptions().dtype(torch::kUInt8));
+      uint8_t* dst = t.data_ptr<uint8_t>();
+      const int64_t hw = h * w;
+      // OpenCV decoded 3-ch image is BGR: ch0(B)->dst+2*hw, ch1(G)->dst+hw, ch2(R)->dst.
+      cv::Mat bgr_planes[3] = {
+          cv::Mat(image.rows, image.cols, CV_8UC1, dst + 2 * hw),
+          cv::Mat(image.rows, image.cols, CV_8UC1, dst + hw),
+          cv::Mat(image.rows, image.cols, CV_8UC1, dst),
+      };
+      cv::split(image, bgr_planes);
+      return true;
+    }
     convert_decoded_image_to_rgb(image, rgb_image);
+  }
+
+  if (rgb_image.channels() == 3 && rgb_image.depth() == CV_8U &&
+      rgb_image.isContinuous()) {
+    const int64_t h = rgb_image.rows;
+    const int64_t w = rgb_image.cols;
+    t = torch::empty({3, h, w}, torch::TensorOptions().dtype(torch::kUInt8));
+    uint8_t* dst = t.data_ptr<uint8_t>();
+    const int64_t hw = h * w;
+    cv::Mat planes[3] = {
+        cv::Mat(rgb_image.rows, rgb_image.cols, CV_8UC1, dst),
+        cv::Mat(rgb_image.rows, rgb_image.cols, CV_8UC1, dst + hw),
+        cv::Mat(rgb_image.rows, rgb_image.cols, CV_8UC1, dst + 2 * hw),
+    };
+    cv::split(rgb_image, planes);
+    return true;
   }
 
   torch::Tensor tensor =

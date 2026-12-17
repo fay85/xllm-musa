@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <folly/futures/Future.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <string>
@@ -325,10 +327,15 @@ class KVCacheTransfer {
   std::function<void(std::optional<int64_t>, bool)> push_completion_callback_;
 
  protected:
-  // working thread
-  ThreadPool threadpool_{/*num_threads=*/1,
-                         /*cpu_binding=*/false,
-                         /*pool_name=*/"KVCacheTransfer.async"};
+  // working thread (configurable via XLLM_KV_TRANSFER_THREADS)
+  ThreadPool threadpool_{
+      /*num_threads=*/static_cast<size_t>(
+          (std::getenv("XLLM_KV_TRANSFER_THREADS") != nullptr &&
+           std::getenv("XLLM_KV_TRANSFER_THREADS")[0] != '\0')
+              ? std::max(1, std::atoi(std::getenv("XLLM_KV_TRANSFER_THREADS")))
+              : 1),
+      /*cpu_binding=*/false,
+      /*pool_name=*/"KVCacheTransfer.async"};
 };
 
 class KVCacheTransferFactory {

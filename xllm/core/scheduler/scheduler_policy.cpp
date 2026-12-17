@@ -848,8 +848,39 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
                                            state.kv_cache_manager->block_size(),
                                            remaining_in_seq);
 
-  return maybe_cap_linear_state_prefill_chunk(
+  num_tokens = maybe_cap_linear_state_prefill_chunk(
       kv_cache_tokens_num, num_tokens, state, seq);
+  // Wave 4P SKIP_INTERMEDIATE_CED safety guard: never leave a final chunk
+  // shorter than 256 tokens (> 2 * window_size=128) when skipping late-layer
+  // SWA writes on intermediate chunks, so the final chunk always replays its
+  // full 128-token SWA window without reading unwritten prior-chunk SWA slots.
+  const bool skip_intermediate_ced = []() {
+    const char* e = std::getenv("XLLM_DSV41_SKIP_INTERMEDIATE_CED");
+    if (e == nullptr) return false;
+    return e[0] == '1' || e[0] == 't' || e[0] == 'T';
+  }();
+  if (skip_intermediate_ced && num_tokens < remaining_in_seq) {
+    constexpr size_t kMinFinalTailTokens = 256;
+    const size_t rem_after = remaining_in_seq - num_tokens;
+    if (rem_after < kMinFinalTailTokens &&
+        remaining_in_seq > kMinFinalTailTokens) {
+      const size_t block_size =
+          (state.kv_cache_manager != nullptr &&
+           state.kv_cache_manager->block_size() > 0)
+              ? static_cast<size_t>(state.kv_cache_manager->block_size())
+              : size_t{1};
+      const size_t raw_trimmed = remaining_in_seq - kMinFinalTailTokens;
+      const size_t aligned_end =
+          ((kv_cache_tokens_num + raw_trimmed) / block_size) * block_size;
+      if (aligned_end > kv_cache_tokens_num) {
+        const size_t trimmed = aligned_end - kv_cache_tokens_num;
+        if (trimmed > 0 && trimmed < num_tokens) {
+          num_tokens = trimmed;
+        }
+      }
+    }
+  }
+  return num_tokens;
 }
 
 bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
@@ -870,7 +901,37 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
     // was computed. Recap so the chunk still ends on a linear checkpoint.
     token_budget = maybe_cap_linear_state_prefill_chunk(
         cached_tokens, token_budget, state, seq);
-    target_tokens = std::min(cached_tokens + token_budget, seq->num_tokens());
+    const bool skip_intermediate_ced = []() {
+      const char* e = std::getenv("XLLM_DSV41_SKIP_INTERMEDIATE_CED");
+      if (e == nullptr) return false;
+      return e[0] == '1' || e[0] == 't' || e[0] == 'T';
+    }();
+    const size_t total_tokens = seq->num_tokens();
+    if (skip_intermediate_ced && total_tokens > cached_tokens) {
+      const size_t remaining_in_seq = total_tokens - cached_tokens;
+      if (token_budget < remaining_in_seq) {
+        constexpr size_t kMinFinalTailTokens = 256;
+        const size_t rem_after = remaining_in_seq - token_budget;
+        if (rem_after < kMinFinalTailTokens &&
+            remaining_in_seq > kMinFinalTailTokens) {
+          const size_t block_size =
+              (state.kv_cache_manager != nullptr &&
+               state.kv_cache_manager->block_size() > 0)
+                  ? static_cast<size_t>(state.kv_cache_manager->block_size())
+                  : size_t{1};
+          const size_t raw_trimmed = remaining_in_seq - kMinFinalTailTokens;
+          const size_t aligned_end =
+              ((cached_tokens + raw_trimmed) / block_size) * block_size;
+          if (aligned_end > cached_tokens) {
+            const size_t trimmed = aligned_end - cached_tokens;
+            if (trimmed > 0 && trimmed < token_budget) {
+              token_budget = trimmed;
+            }
+          }
+        }
+      }
+    }
+    target_tokens = std::min(cached_tokens + token_budget, total_tokens);
     CHECK_GT(target_tokens, cached_tokens);
     *actual_tokens = target_tokens - cached_tokens;
   }
@@ -1227,11 +1288,18 @@ void SchedulerPolicy::schedule_decode_from_queue(
     }
     return false;
   };
-  int8_t batch_polarity =
-      (long_isolate_thresh > 0 && long_decode_defer_streak_ >= long_max_defer)
-          ? int8_t{1}
-          : int8_t{0};
-  bool forced_long_pass = (batch_polarity > 0);
+  int8_t batch_polarity = 0;
+  bool forced_long_pass = false;
+  bool forced_short_pass = false;
+  if (long_isolate_thresh > 0) {
+    if (long_decode_defer_streak_ >= long_max_defer) {
+      batch_polarity = int8_t{1};
+      forced_long_pass = true;
+    } else {
+      batch_polarity = int8_t{-1};
+      forced_short_pass = true;
+    }
+  }
   bool deferred_any_long = false;
   bool admitted_any_long = false;
   size_t initial_running_reqs = state.running_requests.size();
@@ -1598,8 +1666,18 @@ void SchedulerPolicy::schedule_decode_from_queue(
     for (auto& r : deferred) queue->push(r);
     deferred.clear();
     forced_long_pass = false;
-    batch_polarity = 0;
+    batch_polarity = int8_t{-1};
     long_decode_defer_streak_ = 0;
+    continue;
+  }
+  if (forced_short_pass &&
+      state.running_requests.size() == initial_running_reqs &&
+      !deferred.empty()) {
+    for (auto& r : deferred) queue->push(r);
+    deferred.clear();
+    forced_short_pass = false;
+    batch_polarity = int8_t{1};
+    deferred_any_long = false;
     continue;
   }
   break;

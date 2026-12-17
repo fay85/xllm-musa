@@ -703,6 +703,122 @@ __global__ void commit_tree_branch_b_fused_byval_kernel(
     }
   }
 }
+
+__global__ void commit_tree_branch_b_fused_devlens_kernel(
+    const DeepseekV41BatchCacheDesc* __restrict__ descs,
+    const int64_t* __restrict__ slots_in,
+    W5wSmallI64 req_indices_val,
+    W5wSmallI64 batch_pos_val,
+    const int64_t* __restrict__ branch_b_lens_dev,
+    W5wSmallI64 begins_val,
+    int64_t num_tensors,
+    int64_t per_req_q) {
+  const int64_t kt = static_cast<int64_t>(blockIdx.x);
+  const int64_t k = kt / num_tensors;
+  const int64_t t = kt - k * num_tensors;
+  const int64_t copy_idx = static_cast<int64_t>(blockIdx.y);  // 0 or 1
+  const int64_t r = req_indices_val.v[k];
+  const int64_t L = branch_b_lens_dev[batch_pos_val.v[k]];
+  const int64_t p = begins_val.v[k];
+  if (L < 2 || (per_req_q != 6 && per_req_q != 8 && per_req_q != 10)) return;
+  const bool is_d1 = (L >= 10);
+  const int64_t b_slot = per_req_q - 2;
+  const int64_t last_g = (per_req_q >> 1) - 1;
+  const int64_t eff_L = (L >= 20) ? (L - 20) : (is_d1 ? (L - 10) : L);
+
+  const DeepseekV41BatchCacheDesc d = descs[t];
+  int64_t src_row = -1;
+  int64_t dst_row = -1;
+  if (!is_d1) {
+    if (!d.recurrent && d.ratio == 1) {
+      if (copy_idx == 0) {
+        src_row = b_slot;
+        dst_row = 1;
+      } else if (copy_idx == 1 && eff_L >= 3) {
+        src_row = b_slot + 1;
+        dst_row = 2;
+      }
+    } else if (!d.recurrent && d.ratio == 2) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          src_row = last_g;
+          dst_row = 0;
+        } else if (eff_L >= 3) {
+          src_row = last_g;
+          dst_row = 1;
+        }
+      }
+    } else if (d.recurrent) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          if (eff_L >= 3) {
+            src_row = last_g;
+            dst_row = 1;
+          }
+        } else {
+          src_row = last_g;
+          dst_row = 0;
+        }
+      }
+    }
+  } else {
+    if (!d.recurrent && d.ratio == 1) {
+      if (copy_idx == 0 && eff_L >= 3) {
+        src_row = (L == 23) ? (b_slot + 1) : b_slot;
+        dst_row = 2;
+      } else if (copy_idx == 1 && eff_L >= 4) {
+        src_row = b_slot + 1;
+        dst_row = 3;
+      }
+    } else if (!d.recurrent && d.ratio == 2) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          if (eff_L >= 4) {
+            src_row = last_g;
+            dst_row = 1;
+          }
+        } else if (eff_L >= 3) {
+          src_row = last_g;
+          dst_row = 1;
+        }
+      }
+    } else if (d.recurrent) {
+      if (copy_idx == 0) {
+        if ((p & 1) == 0) {
+          if (eff_L >= 3) {
+            src_row = last_g;
+            dst_row = 1;
+          }
+        } else if (eff_L >= 4) {
+          src_row = last_g;
+          dst_row = 1;
+        }
+      }
+    }
+  }
+  if (src_row < 0 || dst_row < 0) return;
+
+  const int64_t base_meta = (r * num_tensors + t) * per_req_q;
+  const int64_t s_slot = slots_in[base_meta + src_row];
+  const int64_t d_slot = slots_in[base_meta + dst_row];
+  if (s_slot < 0 || d_slot < 0 || s_slot >= d.target_rows ||
+      d_slot >= d.target_rows || s_slot == d_slot) {
+    return;
+  }
+  const uint8_t* src = d.cache_ptr + s_slot * d.row_bytes;
+  uint8_t* dst = d.cache_ptr + d_slot * d.row_bytes;
+  if ((d.row_bytes & 15) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+    const int64_t vecs = d.row_bytes >> 4;
+    for (int64_t v = threadIdx.x; v < vecs; v += blockDim.x) {
+      reinterpret_cast<uint4*>(dst)[v] = reinterpret_cast<const uint4*>(src)[v];
+    }
+  } else {
+    for (int64_t b = threadIdx.x; b < d.row_bytes; b += blockDim.x) {
+      dst[b] = src[b];
+    }
+  }
+}
 }  // namespace
 
 void deepseek_v41_commit_tree_branch_b_fused(
@@ -733,6 +849,47 @@ void deepseek_v41_commit_tree_branch_b_fused(
       snap.num_tensors,
       snap.per_req_q);
   check_musa_kernel_launch("V4.1 W8O commit tree branch B fused");
+}
+
+void deepseek_v41_commit_tree_branch_b_fused_devlens(
+    const DeepseekV41BatchSnapshotResult& snap,
+    const std::vector<int64_t>& req_indices,
+    const std::vector<int64_t>& batch_positions,
+    const torch::Tensor& branch_b_lens_dev,
+    const std::vector<int64_t>& begins) {
+  const int64_t K = static_cast<int64_t>(req_indices.size());
+  if (K == 0 || snap.num_tensors == 0 ||
+      (snap.per_req_q != 6 && snap.per_req_q != 8 && snap.per_req_q != 10) ||
+      !branch_b_lens_dev.defined() || branch_b_lens_dev.is_cpu()) {
+    return;
+  }
+  CHECK_EQ(K, static_cast<int64_t>(batch_positions.size()));
+  CHECK_EQ(K, static_cast<int64_t>(begins.size()));
+  CHECK_LE(K, 32);
+  CHECK_EQ(branch_b_lens_dev.scalar_type(), torch::kInt64);
+  torch::Tensor lens_c = branch_b_lens_dev.is_contiguous()
+                             ? branch_b_lens_dev
+                             : branch_b_lens_dev.contiguous();
+  torch::DeviceGuard guard(snap.descs_gpu.device());
+  W5wSmallI64 req_val{}, pos_val{}, beg_val{};
+  for (int64_t i = 0; i < K; ++i) {
+    req_val.v[i] = req_indices[static_cast<size_t>(i)];
+    pos_val.v[i] = batch_positions[static_cast<size_t>(i)];
+    beg_val.v[i] = begins[static_cast<size_t>(i)];
+  }
+  const auto stream = current_musa_stream(snap.descs_gpu.device());
+  const dim3 grid(static_cast<uint32_t>(K * snap.num_tensors), 2u, 1u);
+  commit_tree_branch_b_fused_devlens_kernel<<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const DeepseekV41BatchCacheDesc*>(
+          snap.descs_gpu.data_ptr<uint8_t>()),
+      snap.slots_gpu.data_ptr<int64_t>(),
+      req_val,
+      pos_val,
+      lens_c.data_ptr<int64_t>(),
+      beg_val,
+      snap.num_tensors,
+      snap.per_req_q);
+  check_musa_kernel_launch("V4.1 D5 commit tree branch B fused devlens");
 }
 
 }  // namespace xllm::kernel::musa

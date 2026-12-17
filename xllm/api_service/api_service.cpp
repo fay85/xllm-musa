@@ -501,21 +501,25 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
                                 brpc::Controller* ctrl,
                                 const proto::HttpRequest* request,
                                 proto::HttpResponse* response,
-                                const ChatJsonParser& chat_json_parser) {
+                                const ChatJsonParser& chat_json_parser,
+                                std::string* pre_copied_body = nullptr) {
   auto arena = GetArenaWithCheck<ChatCall>(response);
   auto req_pb =
       google::protobuf::Arena::CreateMessage<typename ChatCall::ReqType>(arena);
   auto resp_pb =
       google::protobuf::Arena::CreateMessage<typename ChatCall::ResType>(arena);
 
-  auto [body_status, content_len] = api_service::http_json_body_length(*ctrl);
-  if (!body_status.ok()) {
-    api_service::write_http_error(ctrl, body_status);
-    return;
-  }
-
   std::string attachment;
-  ctrl->request_attachment().copy_to(&attachment, content_len, 0);
+  if (pre_copied_body != nullptr) {
+    attachment = std::move(*pre_copied_body);
+  } else {
+    auto [body_status, content_len] = api_service::http_json_body_length(*ctrl);
+    if (!body_status.ok()) {
+      api_service::write_http_error(ctrl, body_status);
+      return;
+    }
+    ctrl->request_attachment().copy_to(&attachment, content_len, 0);
+  }
 
   auto [preprocess_status, processed_json] =
       chat_json_parser.preprocess(std::move(attachment));
@@ -569,16 +573,23 @@ void APIService::register_chat_completions_handler() {
       }
       std::string body;
       ctrl->request_attachment().copy_to(&body, content_length, 0);
-      const auto json = nlohmann::json::parse(body, nullptr, false);
-      if (json.is_object() && (json.contains("multimodal_prompt") ||
-                               json.contains("multimodalPrompt"))) {
+      bool has_typed_multimodal_prompt = false;
+      if (body.find("multimodal_prompt") != std::string::npos ||
+          body.find("multimodalPrompt") != std::string::npos) {
+        const auto json = nlohmann::json::parse(body, nullptr, false);
+        has_typed_multimodal_prompt =
+            json.is_object() && (json.contains("multimodal_prompt") ||
+                                 json.contains("multimodalPrompt"));
+      }
+      if (has_typed_multimodal_prompt) {
         chat_completions_http_impl<ChatCall, MMChatServiceImpl>(
             mm_chat_service_impl_,
             guard,
             ctrl,
             request,
             response,
-            ChatJsonParser::get(ServingMode::LLM));
+            ChatJsonParser::get(ServingMode::LLM),
+            &body);
         return;
       }
       chat_completions_http_impl<MMChatCall, MMChatServiceImpl>(
@@ -587,7 +598,8 @@ void APIService::register_chat_completions_handler() {
           ctrl,
           request,
           response,
-          ChatJsonParser::get(ServingMode::VLM));
+          ChatJsonParser::get(ServingMode::VLM),
+          &body);
     };
   } else if (chat_service_impl_) {
     chat_completions_handler_ = [this](ClosureGuard& guard,

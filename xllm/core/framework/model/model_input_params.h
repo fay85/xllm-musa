@@ -809,6 +809,8 @@ struct BatchInputMeta {
   int32_t spec_verify_width = 1;
   // Local MTP scheduling metadata; Python owns the cross-step top-k state.
   int32_t mtp_draft_step = 0;
+  // Wave 4D: device-side skip gate for greedy argmax head on non-greedy decode.
+  bool skip_greedy_head = false;
 };
 
 // Stable, model-execution view of the logical batch. Unlike

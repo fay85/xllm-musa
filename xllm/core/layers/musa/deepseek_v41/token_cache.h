@@ -166,12 +166,14 @@ class DeepseekV41TokenCacheReadView final {
       torch::Tensor table,
       int64_t committed,
       int64_t capacity,
-      std::optional<torch::Tensor> visible = std::nullopt)
+      std::optional<torch::Tensor> visible = std::nullopt,
+      int64_t head_pad = 0)
       : cache_(std::move(cache)),
         table_(std::move(table)),
         committed_(committed),
         capacity_(capacity),
-        visible_(std::move(visible)) {
+        visible_(std::move(visible)),
+        head_pad_(head_pad > 0 ? head_pad : 0) {
     CHECK_GE(committed_, 0);
     CHECK_GE(capacity_, committed_);
   }
@@ -180,13 +182,32 @@ class DeepseekV41TokenCacheReadView final {
     if (!values_.has_value()) {
       const DeepseekV41ProfileRange range(
           "V41/Attention/compressed_cache_materialize");
-      values_ = visible_.has_value()
-                    ? DeepseekV41TokenCache(cache_).gather_visible(
-                          table_, visible_.value(), capacity_)
-                    : DeepseekV41TokenCache(cache_).gather(
-                          table_, committed_, capacity_);
+      torch::Tensor gathered =
+          visible_.has_value()
+              ? DeepseekV41TokenCache(cache_).gather_visible(
+                    table_, visible_.value(), capacity_)
+              : DeepseekV41TokenCache(cache_).gather(
+                    table_, committed_, capacity_);
+      if (head_pad_ > 0 && !visible_.has_value() && committed_ == capacity_ &&
+          gathered.dim() == 2 && gathered.scalar_type() == torch::kBFloat16) {
+        torch::Tensor buf = torch::empty(
+            {head_pad_ + capacity_, gathered.size(1)}, gathered.options());
+        if (capacity_ > 0) {
+          buf.narrow(0, head_pad_, capacity_).copy_(gathered);
+        }
+        padded_values_ = std::move(buf);
+        values_ = padded_values_->narrow(0, head_pad_, capacity_);
+      } else {
+        values_ = std::move(gathered);
+      }
     }
     return *values_;
+  }
+
+  int64_t head_pad() const { return padded_values_.has_value() ? head_pad_ : 0; }
+
+  torch::Tensor padded_buffer() const {
+    return padded_values_.has_value() ? *padded_values_ : torch::Tensor{};
   }
 
  private:
@@ -195,6 +216,8 @@ class DeepseekV41TokenCacheReadView final {
   int64_t committed_;
   int64_t capacity_;
   std::optional<torch::Tensor> visible_;
+  int64_t head_pad_ = 0;
+  std::optional<torch::Tensor> padded_values_;
   std::optional<torch::Tensor> values_;
 };
 

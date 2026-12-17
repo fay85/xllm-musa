@@ -8,6 +8,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -139,10 +140,12 @@ class DeepseekV41DraftModel final {
     }
   }
 
-  torch::Tensor write_context_kv(const torch::Tensor& captured,
-                                 const torch::Tensor& positions,
-                                 const torch::Tensor& slots,
-                                 const std::vector<torch::Tensor>& swa_caches) {
+  torch::Tensor write_context_kv(
+      const torch::Tensor& captured,
+      const torch::Tensor& positions,
+      const torch::Tensor& slots,
+      const std::vector<torch::Tensor>& swa_caches,
+      const std::function<bool(int64_t)>& on_layer_done = {}) {
     CHECK_EQ(captured.dim(), 2);
     // W6T3_ALLOW_LOCAL_CAPTURED: accept either full 3*H (15360) or pre-sliced TP8 local k_loc (1920)
     const bool pre_sliced_local =
@@ -160,7 +163,8 @@ class DeepseekV41DraftModel final {
     auto run_eager = [&](const torch::Tensor& cap_in,
                          const torch::Tensor& pos_in,
                          const torch::Tensor& sl_in,
-                         const std::vector<torch::Tensor>& caches_in) {
+                         const std::vector<torch::Tensor>& caches_in,
+                         bool invoke_layer_done) {
       torch::Tensor proj_raw;
       const int64_t w7a_wctx_max =
           util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 64;
@@ -208,10 +212,21 @@ class DeepseekV41DraftModel final {
             epsilon_,
             kv3_original_fp8_activation_);
         LOG_FIRST_N(INFO, 2) << "V41_W6S_FAST_WCTX_3L_ACTIVE rows=" << projected.size(0);
+        if (invoke_layer_done && on_layer_done) {
+          for (size_t index = 0; index < layers_.size(); ++index) {
+            if (!on_layer_done(static_cast<int64_t>(index))) {
+              return torch::Tensor();
+            }
+          }
+        }
       } else {
         for (size_t index = 0; index < layers_.size(); ++index) {
           layers_[index]->write_draft_context(
               projected, pos_in, rope_, caches_in[index], sl_in);
+          if (invoke_layer_done && on_layer_done &&
+              !on_layer_done(static_cast<int64_t>(index))) {
+            return torch::Tensor();
+          }
         }
       }
       return projected;
@@ -234,7 +249,8 @@ class DeepseekV41DraftModel final {
                            : (rows <= 12 ? 12
                                          : (rows <= 24 ? std::min<int64_t>(24, wctx_graph_max_rows)
                                                        : (rows <= 48 ? std::min<int64_t>(48, wctx_graph_max_rows)
-                                                                     : wctx_graph_max_rows))))
+                                                                     : (rows <= 96 ? std::min<int64_t>(96, wctx_graph_max_rows)
+                                                                                   : wctx_graph_max_rows)))))
               : rows;
       const WctxKey key{bucket_rows,
                         static_cast<int>(captured.scalar_type()),
@@ -287,7 +303,8 @@ class DeepseekV41DraftModel final {
           c10::StreamGuard sg(cap_s.unwrap());
           // Warmup writes real current-step KV into exact current slots (pad slots=-1 are skipped!)
           torch::Tensor warmup_out = run_eager(
-              entry->captured, entry->positions, entry->slots, entry->caches);
+              entry->captured, entry->positions, entry->slots, entry->caches,
+              /*invoke_layer_done=*/false);
           torch::Tensor static_out = torch::empty_like(warmup_out);
           warmup_out = torch::Tensor();
           cap_s.synchronize();
@@ -298,7 +315,8 @@ class DeepseekV41DraftModel final {
           g->capture_begin(wctx_pool_.value(), musaStreamCaptureModeThreadLocal);
           {
             torch::Tensor out = run_eager(
-                entry->captured, entry->positions, entry->slots, entry->caches);
+                entry->captured, entry->positions, entry->slots, entry->caches,
+                /*invoke_layer_done=*/false);
             static_out.copy_(out);
           }
           g->capture_end();
@@ -311,6 +329,13 @@ class DeepseekV41DraftModel final {
         entry->graph->replay();
         torch::Tensor ret = entry->output.narrow(0, 0, rows);
         wctx_graphs_.emplace(key, std::move(entry));
+        if (on_layer_done) {
+          for (size_t index = 0; index < layers_.size(); ++index) {
+            if (!on_layer_done(static_cast<int64_t>(index))) {
+              return torch::Tensor();
+            }
+          }
+        }
         return ret;
       } else if (cache_match) {
         auto& entry = *it->second;
@@ -339,10 +364,18 @@ class DeepseekV41DraftModel final {
           entry.slots.narrow(0, 0, rows).copy_(slots);
         }
         entry.graph->replay();
+        if (on_layer_done) {
+          for (size_t index = 0; index < layers_.size(); ++index) {
+            if (!on_layer_done(static_cast<int64_t>(index))) {
+              return torch::Tensor();
+            }
+          }
+        }
         return entry.output.narrow(0, 0, rows);
       }
     }
-    return run_eager(captured, positions, slots, swa_caches);
+    return run_eager(
+        captured, positions, slots, swa_caches, /*invoke_layer_done=*/true);
   }
 
   torch::Tensor forward_batched(

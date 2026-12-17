@@ -104,6 +104,11 @@ class CausalLM : public torch::nn::Module {
       const std::vector<std::string>& /*request_ids*/,
       const std::vector<int64_t>& /*branch_b_lens*/) {}
 
+  virtual void commit_tree_branch_b_async(
+      const std::vector<std::string>& /*request_ids*/,
+      const torch::Tensor& /*branch_b_lens_dev*/,
+      std::vector<torch::Tensor>* /*retain_out*/) {}
+
   virtual bool is_hybrid_linear_attention() { return false; }
 
   virtual bool supports_mla_graph_kv_bucketing() const { return false; }
@@ -607,6 +612,16 @@ class CausalLMImpl : public CausalLM {
       const std::vector<int64_t>& branch_b_lens) override {
     if constexpr (detail::has_commit_tree_branch_b<Model>::value) {
       model_->commit_tree_branch_b(request_ids, branch_b_lens);
+    }
+  }
+
+  void commit_tree_branch_b_async(
+      const std::vector<std::string>& request_ids,
+      const torch::Tensor& branch_b_lens_dev,
+      std::vector<torch::Tensor>* retain_out) override {
+    if constexpr (detail::has_commit_tree_branch_b_async<Model>::value) {
+      model_->commit_tree_branch_b_async(
+          request_ids, branch_b_lens_dev, retain_out);
     }
   }
 

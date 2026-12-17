@@ -15,6 +15,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +32,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_decoder_graph_inputs.h"
 #include "core/layers/musa/deepseek_v41/attention.h"
 #include "core/layers/musa/deepseek_v41/engram_injection.h"
+#include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
 #include "core/layers/musa/deepseek_v41/hyper_connection.h"
 #include "core/layers/musa/deepseek_v41/moe.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
@@ -224,14 +227,19 @@ class DeepseekV41Decoder final {
       torch::Tensor* next_attn_norm_out = nullptr,
       const CarriedMhcMeta* precomputed_attn_meta = nullptr,
       const DeepseekV41HyperConnection* next_attn_hc = nullptr,
-      CarriedMhcMeta* next_attn_meta_out = nullptr) {
+      CarriedMhcMeta* next_attn_meta_out = nullptr,
+      const std::function<bool()>& on_kv_ready = {}) {
     torch::Tensor residual = inject_engram(
         hidden, engram_embedding, engram_mask, shared.decode_capacity == 0);
     torch::Tensor normalized, attn_pre, attn_post, attn_comb;
     static const bool prefill_fast_mhc =
         util::get_bool_env("XLLM_DSV41_PREFILL_MHC_FAST_FUSE", false);
+    static const bool w9x_pf_late_fused_entry =
+        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false) ||
+        util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
     const bool use_fast_mhc =
-        (shared.decode_capacity > 0 || prefill_fast_mhc) &&
+        (shared.decode_capacity > 0 || prefill_fast_mhc ||
+         (w9x_pf_late_fused_entry && residual.size(0) <= 128)) &&
         attention_hc_.can_fused_decode_mhc(residual.size(0));
     static const bool mhc_meta_overlap =
         util::get_bool_env("XLLM_DSV41_DECODE_MHC_META_OVERLAP", true);
@@ -250,7 +258,7 @@ class DeepseekV41Decoder final {
         LOG_FIRST_N(INFO, 2) << "V41_W5F_ZERO_ENTRY_MHC_ACTIVE rows=" << residual.size(0);
       } else if (mhc_meta_overlap &&
                  (shared.decode_capacity > 0 ||
-                  (util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false) && residual.size(0) <= 128))) {
+                  (w9x_pf_late_fused_entry && residual.size(0) <= 128))) {
         residual = residual.contiguous();
         auto& ov = DeepseekV41MhcMetaOverlap::for_device(residual.device());
         if (ov.can_fork()) {
@@ -352,9 +360,10 @@ class DeepseekV41Decoder final {
       const int64_t eff_ar_mhc_max_s = w7f_ar_mhc_max_m_s > 0
           ? w7f_ar_mhc_max_m_s
           : (util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 128 : 24);
+      // Wave 4P Tier 1: keep W9K IPC fused AR strictly gated on W9K env only,
+      // decoupled from W9X cross-layer norm carry + mHC meta overlap.
       static const bool w9k_pf_fused_ar_mhc =
-          util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false) ||
-          util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+          util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false);
       const bool try_fuse_attn =
           fused_ar_mhc_attn && fuse_mid_attn && !fuse_meta_norm_attn &&
           use_fast_mhc && (shared.decode_capacity > 0 || (w9k_pf_fused_ar_mhc && prefer_tp8_pf)) &&
@@ -376,6 +385,9 @@ class DeepseekV41Decoder final {
         attn_post = std::move(std::get<1>(attn_meta_future));
         attn_comb = std::move(std::get<2>(attn_meta_future));
         attn_meta_in_flight = false;
+      }
+      if (on_kv_ready && !on_kv_ready()) {
+        return {torch::Tensor(), torch::Tensor()};
       }
       if (try_fuse_attn) {
         auto fused_mid = musa_allreduce_mhc_post_norm_custom(
@@ -400,6 +412,14 @@ class DeepseekV41Decoder final {
       attn_post = std::move(std::get<1>(attn_meta_future));
       attn_comb = std::move(std::get<2>(attn_meta_future));
     }
+    if (!prefer_tp8_pf && config_.prefill_query_partition &&
+        attention_group_ == nullptr &&
+        normalized.size(0) > 6 && shared.decode_capacity == 0 &&
+        normalized.size(0) % prefill_query_group_->world_size() == 0) {
+      if (on_kv_ready && !on_kv_ready()) {
+        return {torch::Tensor(), torch::Tensor()};
+      }
+    }
     return forward_tail(
         attn_output, residual, attn_pre, attn_post, attn_comb, input_ids,
         shared.decode_capacity > 0, next_input_norm, next_attn_norm_out,
@@ -420,7 +440,8 @@ class DeepseekV41Decoder final {
       const torch::Tensor& input_ids,
       const std::optional<torch::Tensor>& engram_embedding,
       const std::optional<torch::Tensor>& engram_mask,
-      int64_t valid_total = -1) {
+      int64_t valid_total = -1,
+      const std::function<bool()>& on_kv_ready = {}) {
     CHECK(config_.prefill_query_partition && prefill_query_group_ != nullptr);
     CHECK_EQ(shared.decode_capacity, 0);
     ProcessGroup& group = *prefill_query_group_;
@@ -511,6 +532,9 @@ class DeepseekV41Decoder final {
                                                        &group);
     }
     pfm(pfe2);
+    if (on_kv_ready && !on_kv_ready()) {
+      return {torch::Tensor(), torch::Tensor()};
+    }
     // W9E_PF_FUSED_MHC: fuse attn_combine + ffn_meta + post_attn_norm in partitioned prefill!
     static const bool w9_pf_fused_mhc =
         util::get_bool_env("XLLM_DSV41_W9_PF_FUSED_MHC", false);
@@ -599,7 +623,8 @@ class DeepseekV41Decoder final {
       const torch::Tensor& input_ids,
       const std::optional<torch::Tensor>& engram_embedding,
       const std::optional<torch::Tensor>& engram_mask,
-      int64_t valid_total) {
+      int64_t valid_total,
+      const std::function<bool()>& on_kv_ready = {}) {
     CHECK(config_.prefill_query_partition && prefill_query_group_ != nullptr);
     ProcessGroup& group = *prefill_query_group_;
     const int64_t rows = hidden.size(0);
@@ -638,6 +663,9 @@ class DeepseekV41Decoder final {
                                                             group.world_size(),
                                                             &group,
                                                             valid_total);
+    if (on_kv_ready && !on_kv_ready()) {
+      return {torch::Tensor(), torch::Tensor()};
+    }
     residual =
         attention_hc_.combine(attn_output, residual, attn_post, attn_comb);
     auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
@@ -678,7 +706,8 @@ class DeepseekV41Decoder final {
       const torch::Tensor& input_ids,
       const std::optional<torch::Tensor>& engram_embedding,
       const std::optional<torch::Tensor>& engram_mask,
-      bool partitioned = false) {
+      bool partitioned = false,
+      const std::function<bool()>& on_kv_ready = {}) {
     torch::Tensor residual = hidden;
     if (engram_embedding.has_value()) {
       residual = inject_engram(hidden, engram_embedding, engram_mask, true);
@@ -690,10 +719,15 @@ class DeepseekV41Decoder final {
       auto [attn_input, attn_pre, attn_post, attn_comb] =
           attention_hc_.prepare(residual, carried_pre);
       torch::Tensor norm_local = norm(attn_input, weights_.input_norm).contiguous();
+      static const bool w6p_ipc_ag =
+          util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
       torch::Tensor norm_full;
-      if (auto cag = musa_allgather_custom(&group, norm_local)) {
-        norm_full = cag->reshape({group.world_size() * rows, norm_local.size(1)});
-      } else {
+      if (w6p_ipc_ag) {
+        if (auto cag = musa_allgather_custom(&group, norm_local)) {
+          norm_full = cag->reshape({group.world_size() * rows, norm_local.size(1)});
+        }
+      }
+      if (!norm_full.defined()) {
         norm_full = group.allgather_base_sync(norm_local)
                         .reshape({group.world_size() * rows, norm_local.size(1)});
       }
@@ -710,6 +744,9 @@ class DeepseekV41Decoder final {
           kv_lens,
           shared,
           /*reduce_scatter_out=*/true);
+      if (on_kv_ready && !on_kv_ready()) {
+        return {torch::Tensor(), torch::Tensor()};
+      }
       residual = attention_hc_.combine(attn_local, residual, attn_post, attn_comb);
       auto [ffn_input, ffn_pre, ffn_post, ffn_comb] =
           ffn_hc_.prepare(residual, attn_pre);
@@ -746,6 +783,9 @@ class DeepseekV41Decoder final {
         t_lens,
         kv_lens,
         shared);
+    if (on_kv_ready && !on_kv_ready()) {
+      return {torch::Tensor(), torch::Tensor()};
+    }
     return forward_tail(attn_output,
                         residual,
                         attn_pre,
@@ -1660,6 +1700,82 @@ class DeepseekV41Decoder final {
       torch::Tensor* next_attn_norm_out = nullptr,
       const DeepseekV41HyperConnection* next_attn_hc = nullptr,
       CarriedMhcMeta* next_attn_meta_out = nullptr) {
+    // Wave 4P Tier 2: Static rows==128 Prefill Late-19L FFN-tail + cross-layer
+    // mHC/norm MUSA Graph (context_length-independent, reuses zero-sync W9W
+    // ragged W4A8 + musa_allreduce_tp_custom; clean eager fallback otherwise).
+    static const bool w4_late19_graph_enabled = []() {
+      if (!util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false)) {
+        return false;
+      }
+      const char* dyn_gu = std::getenv("XLLM_WAVE9W_RAGGED_GU_16_DYNM_SO");
+      const char* dyn_dn = std::getenv("XLLM_WAVE9W_RAGGED_DN_16_DYNM_SO");
+      const bool has_dyn16 =
+          dyn_gu != nullptr && dyn_gu[0] != '\0' &&
+          dyn_dn != nullptr && dyn_dn[0] != '\0';
+      return has_dyn16 &&
+             util::get_bool_env("XLLM_MUSA_ENABLE_TP_CUSTOM_AR", true) &&
+             util::get_bool_env("XLLM_MUSA_CUSTOM_AR_IN_GRAPH", false) &&
+             util::get_bool_env("XLLM_DSV41_W9W_ZERO_SYNC_RAGGED", false) &&
+             util::get_bool_env("XLLM_DSV41_W9W_LATE_RAGGED_128", false) &&
+             util::get_bool_env("XLLM_DSV41_W6K_NONPART_BF16_PREFILL", false) &&
+             util::get_int_env("XLLM_DSV41_RAGGED_MIN_ROWS", 1024) <= 128 &&
+             util::get_bool_env("XLLM_DSV41_W9P_FUSED_GU_SWIGLU", false);
+    }();
+    if (w4_late19_graph_enabled && !is_decode_step &&
+        config_.attention.layer >= 21 &&
+        attn_output.size(0) == 128 && residual.size(0) == 128 &&
+        attn_output.scalar_type() == torch::kBFloat16 &&
+        residual.scalar_type() == torch::kBFloat16 &&
+        !config_.moe.dense &&
+        config_.moe.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT &&
+        input_ids.has_value() && input_ids->numel() == 128 &&
+        !kernel::musa::is_stream_capturing()) {
+      const bool want_next_norm = next_attn_norm_out != nullptr;
+      const bool want_next_meta = next_attn_meta_out != nullptr;
+      const bool can_replay =
+          prefill_late128_graph_ == nullptr ||
+          (prefill_late128_graph_->captured_next_norm == next_input_norm &&
+           prefill_late128_graph_->captured_next_hc == next_attn_hc &&
+           prefill_late128_graph_->captured_want_next_norm == want_next_norm &&
+           prefill_late128_graph_->captured_want_next_meta == want_next_meta &&
+           prefill_late128_graph_->inputs[5].scalar_type() ==
+               input_ids->scalar_type());
+      if (can_replay) {
+        const DeepseekV41ProfileRange range(
+            "V41/Decoder/W4_Late19_tail_graph_replay");
+        // Keep Attention TP all-reduce (pure MCCL on Prefill) strictly OUTSIDE
+        // MUSA Graph capture so only zero-sync post-AR mHC + MoE + custom AR
+        // execute inside PrefillLate128TailGraph.
+        const torch::Tensor reduced_attn = reduce_attention_output(attn_output);
+        const std::array<torch::Tensor, 6> inputs = {reduced_attn,
+                                                     residual,
+                                                     attn_pre,
+                                                     attn_post,
+                                                     attn_comb,
+                                                     input_ids.value()};
+        torch::DeviceGuard guard(reduced_attn.device());
+        if (prefill_late128_graph_ == nullptr) {
+          capture_prefill_late128_tail(
+              inputs, next_input_norm, want_next_norm,
+              next_attn_hc, want_next_meta);
+        }
+        auto& g = *prefill_late128_graph_;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          g.inputs[i].copy_(inputs[i]);
+        }
+        g.graph->replay();
+        if (next_attn_norm_out != nullptr && g.out_next_norm.defined()) {
+          // Clone only on the final layer (next_attn_hc == nullptr) for caller
+          // lifetime safety; intermediate layers consume immediately.
+          *next_attn_norm_out =
+              (next_attn_hc == nullptr) ? g.out_next_norm.clone() : g.out_next_norm;
+        }
+        if (next_attn_meta_out != nullptr && g.out_next_meta.defined()) {
+          *next_attn_meta_out = g.out_next_meta;
+        }
+        return {g.out_residual, g.out_pre_mix};
+      }
+    }
     if (!config_.decode_ffn_tail_graph || attn_output.size(0) != 1) {
       return finish_eager(
           attn_output, residual, attn_pre, attn_post, attn_comb, input_ids,
@@ -1782,6 +1898,105 @@ class DeepseekV41Decoder final {
                             "Attention cache/index/compressor remain eager";
   }
 
+  void capture_prefill_late128_tail(
+      const std::array<torch::Tensor, 6>& inputs,
+      const torch::Tensor* next_input_norm,
+      bool want_next_norm,
+      const DeepseekV41HyperConnection* next_attn_hc,
+      bool want_next_meta) {
+    const DeepseekV41ProfileRange range(
+        "V41/Decoder/W4_Late19_tail_graph_capture");
+    const int32_t device_index = inputs[0].get_device();
+    std::unique_lock<std::shared_mutex> capture_lock(
+        cuda::DeviceCaptureLock::get_instance().get_write_lock(device_index));
+    auto entry = std::make_unique<PrefillLate128TailGraph>();
+    entry->captured_next_norm = next_input_norm;
+    entry->captured_next_hc = next_attn_hc;
+    entry->captured_want_next_norm = want_next_norm;
+    entry->captured_want_next_meta = want_next_meta;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      CHECK_EQ(inputs[i].device(), inputs[0].device());
+      entry->inputs[i] = inputs[i].contiguous().clone();
+    }
+    const c10::musa::MUSAStream original =
+        c10::musa::getCurrentMUSAStream(device_index);
+    const c10::musa::MUSAStream capture_stream =
+        shared_dsv41_graph_capture_stream(device_index);
+    original.synchronize();
+    capture_stream.synchronize();
+    {
+      c10::StreamGuard stream_guard(capture_stream.unwrap());
+      for (int64_t repeat = 0; repeat < 2; ++repeat) {
+        torch::Tensor warm_norm;
+        CarriedMhcMeta warm_meta;
+        (void)finish_eager(
+            entry->inputs[0], entry->inputs[1], entry->inputs[2],
+            entry->inputs[3], entry->inputs[4], entry->inputs[5],
+            /*is_decode_step=*/false,
+            next_input_norm, want_next_norm ? &warm_norm : nullptr,
+            next_attn_hc, want_next_meta ? &warm_meta : nullptr,
+            /*attn_already_reduced=*/true);
+      }
+      capture_stream.synchronize();
+      const auto pool = shared_dsv41_graph_pool_handle(device_index);
+      entry->graph = std::make_unique<MusaGraphHandle>();
+      entry->graph->capture_begin(pool, musaStreamCaptureModeThreadLocal);
+      std::tie(entry->out_residual, entry->out_pre_mix) = finish_eager(
+          entry->inputs[0], entry->inputs[1], entry->inputs[2],
+          entry->inputs[3], entry->inputs[4], entry->inputs[5],
+          /*is_decode_step=*/false,
+          next_input_norm, want_next_norm ? &entry->out_next_norm : nullptr,
+          next_attn_hc, want_next_meta ? &entry->out_next_meta : nullptr,
+          /*attn_already_reduced=*/true);
+      entry->graph->capture_end();
+      capture_stream.synchronize();
+    }
+    finalize_musa_custom_allreduce_graphs();
+    LOG_FIRST_N(INFO, 2) << "V41_W4_LATE19_TAIL_GRAPH_CAPTURED layer="
+                         << config_.attention.layer << " rows=128"
+                         << " next_norm=" << entry->out_next_norm.defined()
+                         << " next_meta=" << entry->out_next_meta.defined();
+    prefill_late128_graph_ = std::move(entry);
+  }
+
+  torch::Tensor reduce_attention_output(torch::Tensor attn_output) const {
+    if (attention_group_ == nullptr || attention_group_->world_size() <= 1) {
+      return attn_output;
+    }
+    const DeepseekV41ProfileRange reduction_range(
+        "V41/Attention/TP_allreduce",
+        /*layer=*/-1,
+        /*tokens=*/attn_output.size(0),
+        /*context=*/-1,
+        /*payload_bytes=*/static_cast<int64_t>(attn_output.nbytes()),
+        /*group_size=*/attention_group_->world_size());
+    static const int64_t w8_attn_custom_ar_max_rows =
+        util::get_int_env("XLLM_DSV41_W8_ATTN_CUSTOM_AR_MAX_ROWS", 384);
+    const int64_t custom_rows =
+        config_.verify_custom_allreduce ? w8_attn_custom_ar_max_rows : 16;
+    if ((config_.decode_tp_custom_allreduce && attn_output.size(0) > 0 &&
+         attn_output.size(0) <= custom_rows) ||
+        (config_.prefill_custom_allreduce && attn_output.size(0) > 6 &&
+         attn_output.size(0) <= 512)) {
+      // Selection follows the existing all-rank TP policy. The native
+      // custom collective returns separate storage; consume that result.
+      // Prefill has a separate all-rank opt-in. The generic TP implementation
+      // slices payloads above its IPC capacity without changing rank order.
+      std::optional<torch::Tensor> reduced =
+          musa_allreduce_tp_custom(attention_group_, attn_output);
+      CHECK(reduced.has_value())
+          << "Selected native V4.1 decode TP custom reduction is unsupported";
+      attn_output = std::move(reduced.value());
+      LOG_FIRST_N(INFO, 1)
+          << "Native V4.1 decode Attention TP backend=custom, group_size="
+          << attention_group_->world_size()
+          << ", bytes=" << attn_output.nbytes();
+    } else {
+      attention_group_->allreduce(attn_output);
+    }
+    return attn_output;
+  }
+
   std::tuple<torch::Tensor, torch::Tensor> finish_eager(
       torch::Tensor attn_output,
       torch::Tensor residual,
@@ -1793,38 +2008,10 @@ class DeepseekV41Decoder final {
       const torch::Tensor* next_input_norm = nullptr,
       torch::Tensor* next_attn_norm_out = nullptr,
       const DeepseekV41HyperConnection* next_attn_hc = nullptr,
-      CarriedMhcMeta* next_attn_meta_out = nullptr) {
-    if (attention_group_ != nullptr && attention_group_->world_size() > 1) {
-      const DeepseekV41ProfileRange reduction_range(
-          "V41/Attention/TP_allreduce",
-          /*layer=*/-1,
-          /*tokens=*/attn_output.size(0),
-          /*context=*/-1,
-          /*payload_bytes=*/static_cast<int64_t>(attn_output.nbytes()),
-          /*group_size=*/attention_group_->world_size());
-      static const int64_t w8_attn_custom_ar_max_rows =
-          util::get_int_env("XLLM_DSV41_W8_ATTN_CUSTOM_AR_MAX_ROWS", 384);
-      const int64_t custom_rows = config_.verify_custom_allreduce ? w8_attn_custom_ar_max_rows : 16;
-      if ((config_.decode_tp_custom_allreduce && attn_output.size(0) > 0 &&
-           attn_output.size(0) <= custom_rows) ||
-          (config_.prefill_custom_allreduce && attn_output.size(0) > 6 &&
-           attn_output.size(0) <= 512)) {
-        // Selection follows the existing all-rank TP policy. The native
-        // custom collective returns separate storage; consume that result.
-        // Prefill has a separate all-rank opt-in. The generic TP implementation
-        // slices payloads above its IPC capacity without changing rank order.
-        std::optional<torch::Tensor> reduced =
-            musa_allreduce_tp_custom(attention_group_, attn_output);
-        CHECK(reduced.has_value())
-            << "Selected native V4.1 decode TP custom reduction is unsupported";
-        attn_output = std::move(reduced.value());
-        LOG_FIRST_N(INFO, 1)
-            << "Native V4.1 decode Attention TP backend=custom, group_size="
-            << attention_group_->world_size()
-            << ", bytes=" << attn_output.nbytes();
-      } else {
-        attention_group_->allreduce(attn_output);
-      }
+      CarriedMhcMeta* next_attn_meta_out = nullptr,
+      bool attn_already_reduced = false) {
+    if (!attn_already_reduced) {
+      attn_output = reduce_attention_output(std::move(attn_output));
     }
     torch::Tensor ffn_norm, ffn_pre, ffn_post, ffn_comb;
     static const bool prefill_fast_mhc =
@@ -1833,11 +2020,20 @@ class DeepseekV41Decoder final {
         util::get_bool_env("XLLM_DSV41_MHC_FUSE_MID_NORM", true);
     static const bool cross_layer =
         util::get_bool_env("XLLM_DSV41_DECODE_MHC_CROSS_LAYER", true);
+    static const bool w9x_pf_late_fused_tail =
+        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false) ||
+        util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
     const bool use_fast_mhc =
-        (is_decode_step || prefill_fast_mhc) &&
+        (is_decode_step || prefill_fast_mhc ||
+         (w9x_pf_late_fused_tail && residual.size(0) <= 128)) &&
         ffn_hc_.can_fused_decode_mhc(residual.size(0));
     static const bool fuse_meta_norm =
         util::get_bool_env("XLLM_DSV41_DECODE_MHC_FUSED_META_NORM", true);
+    static const bool w4_late19_fused_meta =
+        util::get_bool_env("XLLM_DSV41_W4_LATE19_FUSED_META", false);
+    const bool eff_fuse_meta_norm =
+        fuse_meta_norm ||
+        (!is_decode_step && w4_late19_fused_meta && residual.size(0) == 128);
     static const bool meta_fp32 =
         util::get_bool_env("XLLM_DSV41_MHC_META_FUSED_FP32", false);
     static const bool mhc_meta_overlap_ffn =
@@ -1859,7 +2055,7 @@ class DeepseekV41Decoder final {
         util::get_bool_env("XLLM_DSV41_W8_B16_MHC_OVERLAP", false);
     const bool defer_meta_for_overlap =
         w8_b16_mhc_overlap && mhc_meta_overlap_ffn && is_decode_step && !ar_mhc_fused_row;
-    if (use_fast_mhc && fuse_mid && fuse_meta_norm && !defer_meta_for_overlap) {
+    if (use_fast_mhc && fuse_mid && eff_fuse_meta_norm && !defer_meta_for_overlap) {
       std::tie(residual, ffn_norm, ffn_pre, ffn_post, ffn_comb) =
           kernel::musa::v13_mhc_post_norm_and_meta(
               attn_output, residual, attn_post, attn_comb, attn_pre,
@@ -1903,7 +2099,7 @@ class DeepseekV41Decoder final {
       ffn_norm = norm(ffn_input, weights_.post_attention_norm);
     }
     DeepseekV41FusedMhcTail ffn_mhc_tail;
-    if (use_fast_mhc && !fuse_meta_norm && !ffn_meta_in_flight && ar_mhc_fused_row) {
+    if (use_fast_mhc && !eff_fuse_meta_norm && !ffn_meta_in_flight && ar_mhc_fused_row) {
       ffn_mhc_tail.residual = &residual;
       ffn_mhc_tail.h_post = &ffn_post;
       ffn_mhc_tail.h_comb = &ffn_comb;
@@ -1929,7 +2125,7 @@ class DeepseekV41Decoder final {
     }
     if (use_fast_mhc && cross_layer && next_input_norm != nullptr &&
         next_attn_norm_out != nullptr) {
-      if (fuse_meta_norm && next_attn_hc != nullptr && next_attn_meta_out != nullptr) {
+      if (eff_fuse_meta_norm && next_attn_hc != nullptr && next_attn_meta_out != nullptr) {
         auto [next_res, next_norm, np, npo, nc] =
             kernel::musa::v13_mhc_post_norm_and_meta(
                 ffn_output, residual, ffn_post, ffn_comb, ffn_pre,
@@ -1971,8 +2167,7 @@ class DeepseekV41Decoder final {
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ffn_meta_future;
     DeepseekV41MhcMetaOverlap* ffn_meta_ov = nullptr;
     static const bool w9k_pf_meta_ov =
-        util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false) ||
-        util::get_bool_env("XLLM_DSV41_W9X_PF_LATE_FUSED_128", false);
+        util::get_bool_env("XLLM_DSV41_W9K_PF_LATE_FUSED_AR_MHC", false);
     if (mhc_meta_ov_mid && (is_decode_step || w9k_pf_meta_ov)) {
       auto& ov = DeepseekV41MhcMetaOverlap::for_device(residual.device());
       if (ov.can_fork()) {
@@ -2046,10 +2241,23 @@ class DeepseekV41Decoder final {
   std::unique_ptr<DeepseekV41EngramInjection> engram_;
   ProcessGroup* attention_group_;
   ProcessGroup* prefill_query_group_ = nullptr;
+  struct PrefillLate128TailGraph {
+    std::array<torch::Tensor, 6> inputs;
+    torch::Tensor out_residual;
+    torch::Tensor out_pre_mix;
+    torch::Tensor out_next_norm;
+    CarriedMhcMeta out_next_meta;
+    const torch::Tensor* captured_next_norm = nullptr;
+    const DeepseekV41HyperConnection* captured_next_hc = nullptr;
+    bool captured_want_next_norm = false;
+    bool captured_want_next_meta = false;
+    std::unique_ptr<MusaGraphHandle> graph;
+  };
   std::array<torch::Tensor, 6> tail_inputs_;
   std::tuple<torch::Tensor, torch::Tensor> tail_outputs_;
   // Graph lifetime ends before its persistent inputs/output and model weights.
   std::unique_ptr<MusaGraphHandle> tail_graph_;
+  std::unique_ptr<PrefillLate128TailGraph> prefill_late128_graph_;
 };
 
 }  // namespace xllm::layer

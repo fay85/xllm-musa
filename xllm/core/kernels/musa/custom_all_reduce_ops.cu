@@ -531,6 +531,40 @@ void all_gather_argmax(int64_t handle,
       static_cast<size_t>(registered_buffer_size));
 }
 
+void all_gather_argmax_gated(int64_t handle,
+                             torch::Tensor& packed_in,
+                             torch::Tensor& prev_out,
+                             torch::Tensor& tokens_out,
+                             int64_t step_col,
+                             int64_t registered_buffer,
+                             int64_t registered_buffer_size,
+                             torch::Tensor& skip_flag) {
+  auto* collective = reinterpret_cast<vllm::CustomAllreduce*>(handle);
+  const c10::cuda::CUDAGuard guard(packed_in.device());
+  const cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+  const int B = static_cast<int>(packed_in.size(0));
+  const int n_spec = static_cast<int>(tokens_out.size(1));
+  TORCH_CHECK(B > 0 && B <= 1024 && packed_in.size(1) == 4);
+  void* buffer = reinterpret_cast<void*>(registered_buffer);
+  TORCH_CHECK(buffer != nullptr && registered_buffer_size >= 8 * 1024 * 1024);
+  int64_t* prev_ptr = prev_out.numel() > 0 ? prev_out.data_ptr<int64_t>() : nullptr;
+  const int32_t* skip_ptr =
+      (skip_flag.defined() && skip_flag.numel() > 0)
+          ? skip_flag.data_ptr<int32_t>()
+          : nullptr;
+  collective->allgather_argmax_1barrier(
+      stream,
+      packed_in.data_ptr(),
+      prev_ptr,
+      tokens_out.data_ptr<int64_t>(),
+      B,
+      n_spec,
+      static_cast<int>(step_col),
+      buffer,
+      static_cast<size_t>(registered_buffer_size),
+      skip_ptr);
+}
+
 
 void w4a8_combine_ar_mhc(int64_t handle,
                          torch::Tensor& expert_output,
@@ -694,6 +728,10 @@ TORCH_LIBRARY(_C_custom_ar, m) {
       "Tensor! tokens_out, int step_col, int reg_buffer, "
       "int reg_buffer_sz_bytes) -> ()");
   m.def(
+      "all_gather_argmax_gated(int fa, Tensor packed_in, Tensor! prev_out, "
+      "Tensor! tokens_out, int step_col, int reg_buffer, "
+      "int reg_buffer_sz_bytes, Tensor skip_flag) -> ()");
+  m.def(
       "w4a8_combine_ar_mhc(int fa, Tensor expert_output, Tensor expert_ids, "
       "Tensor route_rows, Tensor route_weights, int first_expert, Tensor opt_addend, "
       "Tensor residual, Tensor h_post, Tensor h_comb, Tensor h_pre, Tensor norm_w, "
@@ -726,6 +764,7 @@ TORCH_LIBRARY_IMPL(_C_custom_ar, PrivateUse1, m) {
   m.impl("all_reduce_mhc_post_norm", all_reduce_mhc_post_norm);
   m.impl("reduce_scatter_add_mhc_post_norm", reduce_scatter_add_mhc_post_norm);
   m.impl("all_gather_argmax", all_gather_argmax);
+  m.impl("all_gather_argmax_gated", all_gather_argmax_gated);
   m.impl("pair_all_reduce_add", pair_all_reduce_add);
   m.impl("w4a8_combine_ar_mhc", w4a8_combine_ar_mhc);
   m.impl("w4a8_combine_rs_mhc", w4a8_combine_rs_mhc);
