@@ -90,6 +90,15 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
         if state_dicts is not None:
             self.load_weights(state_dicts)
 
+    def _precompile_tilelang(self, width: int) -> None:
+        super()._precompile_tilelang(width)
+        from xllm.python_v2.platforms.musa.ops.tilelang.vision_qkv_rope import vision_qkv_rotary_kernel
+
+        cfg = self.vision_cfg
+        dtype = str(self.dtype).removeprefix("torch.")
+        with torch.musa.device(self.device):
+            vision_qkv_rotary_kernel(cfg.num_heads, cfg.hidden_size // cfg.num_heads, dtype, dtype)
+
     def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         pixels = pixel_values.to(dtype=self.dtype, device=self.device)
         grid = grid_thw.to(dtype=torch.int32, device=self.device)

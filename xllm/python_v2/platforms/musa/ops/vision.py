@@ -28,3 +28,28 @@ def vision_rotary_mul(value: torch.Tensor, cos_full: torch.Tensor, sin_full: tor
     first, second = value_fp32.chunk(2, dim=-1)
     rotated = torch.cat((-second, first), dim=-1)
     return (value_fp32 * cos + rotated * sin).to(value.dtype)
+
+
+def vision_qkv_rotary(
+    qkv: torch.Tensor, cos_full: torch.Tensor, sin_full: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens, _, heads, dim = qkv.shape
+    if (
+        qkv.device.type != "musa"
+        or not tokens
+        or dim % 2
+        or not qkv.is_contiguous()
+        or cos_full.dtype != sin_full.dtype
+    ):
+        q, k, v = qkv.unbind(dim=1)
+        return vision_rotary_mul(q, cos_full, sin_full), vision_rotary_mul(k, cos_full, sin_full), v.contiguous()
+
+    from xllm.python_v2.platforms.musa.ops.tilelang.vision_qkv_rope import vision_qkv_rotary_kernel
+
+    cos = cos_full.reshape(tokens, dim).contiguous()
+    sin = sin_full.reshape(tokens, dim).contiguous()
+    output = qkv.new_empty((3, tokens, heads, dim))
+    vision_qkv_rotary_kernel(heads, dim, str(qkv.dtype).removeprefix("torch."), str(cos.dtype).removeprefix("torch."))(
+        qkv, cos, sin, output
+    )
+    return output.unbind(dim=0)

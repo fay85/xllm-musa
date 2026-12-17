@@ -93,6 +93,11 @@ def _compile_qwen_27b(tp_size: int, cache: str, tmp_dir: str) -> None:
         precompile_block_conv(base, group_size=16, block_size=dflash2_block_size, refine_rsqrt=True)
         greedy_path_kernel(dflash2_block_size - 1, 16)
 
+        from xllm.python_v2.platforms.musa.ops.tilelang.vision_qkv_rope import vision_qkv_rotary_kernel
+
+        # The 27B vision tower is replicated across TP ranks.
+        vision_qkv_rotary_kernel(16, 72, "bfloat16", "bfloat16")
+
 
 def build_kernels(output_root: Path, jobs: int | None = None) -> None:
     tp_sizes = (2, 4)

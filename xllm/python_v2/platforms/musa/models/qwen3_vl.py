@@ -213,17 +213,6 @@ class Qwen3VLVisionRotaryEmbedding(nn.Module):
         return cos, sin
 
 
-def _apply_vision_rotary(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos_full: torch.Tensor,
-    sin_full: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    q_embed = kernels.vision_rotary_mul(q, cos_full, sin_full)
-    k_embed = kernels.vision_rotary_mul(k, cos_full, sin_full)
-    return q_embed, k_embed
-
-
 class Qwen3VLVisionPatchMerger(nn.Module):
     """Patch merger: norm → reshape → linear_fc1 → GELU → linear_fc2.
 
@@ -286,14 +275,11 @@ class Qwen3VLVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv = self.qkv(x).reshape(x.shape[0], 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=1)
-        q, k = _apply_vision_rotary(q, k, rotary_cos_full, rotary_sin_full)
         if cu_seqlens is None:
             raise ValueError("MUSA vision attention requires cumulative frame lengths")
+        q, k, v = kernels.vision_qkv_rotary(qkv, rotary_cos_full, rotary_sin_full)
         lengths = [end - start for start, end in zip((0, *actual_seq[:-1]), actual_seq)]
-        output = kernels.packed_prefill_attention(
-            q.contiguous(), k.contiguous(), v.contiguous(), cu_seqlens, max(lengths), self.scaling, False
-        )
+        output = kernels.packed_prefill_attention(q, k, v, cu_seqlens, max(lengths), self.scaling, False)
         return self.proj(output.reshape(x.shape[0], -1))
 
 
@@ -471,8 +457,13 @@ class Qwen3VLVisionTransformer(nn.Module):
 
     def _compute_rot_pos_emb(self, grid_thw_list: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         pos_ids = []
+        grid_ids = {}
         for t, h, w in grid_thw_list:
-            ids = self._rot_pos_ids(h, w, self.spatial_merge_size, self.device)
+            geometry = (h, w)
+            ids = grid_ids.get(geometry)
+            if ids is None:
+                ids = self._rot_pos_ids(h, w, self.spatial_merge_size, self.device)
+                grid_ids[geometry] = ids
             if t > 1:
                 ids = ids.repeat(t, 1)
             pos_ids.append(ids)
@@ -487,7 +478,13 @@ class Qwen3VLVisionTransformer(nn.Module):
         hidden_dim = self.pos_embed.embedding_dim
 
         outputs = []
+        grid_embeds = {}
         for t, h, w in grid_thw_list:
+            geometry = (h, w)
+            cached = grid_embeds.get(geometry)
+            if cached is not None:
+                outputs.append(cached.expand(t, -1, -1).reshape(-1, hidden_dim))
+                continue
             h_idxs = torch.linspace(0, num_grid - 1, h, dtype=torch.float32, device=self.device)
             w_idxs = torch.linspace(0, num_grid - 1, w, dtype=torch.float32, device=self.device)
 
@@ -520,18 +517,22 @@ class Qwen3VLVisionTransformer(nn.Module):
 
             combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
             combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
+            grid_embeds[geometry] = combined
             repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
             outputs.append(repeated)
 
         return torch.cat(outputs, dim=0)
 
     @staticmethod
-    def _compute_cu_seqlens(grid_thw: torch.Tensor, device: torch.device) -> torch.Tensor:
-        """Cumulative sequence lengths for per-frame varlen attention."""
-        cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
-            dim=0, dtype=torch.int32
-        )
-        return torch.cat([torch.zeros(1, dtype=torch.int32, device=device), cu_seqlens])
+    def _compute_host_frame_lengths(
+        grid_thw_list: list[list[int]], device: torch.device
+    ) -> tuple[torch.Tensor, list[int]]:
+        cumulative = [0]
+        for frames, height, width in grid_thw_list:
+            for _ in range(frames):
+                cumulative.append(cumulative[-1] + height * width)
+        staging = torch.tensor(cumulative, dtype=torch.int32, pin_memory=device.type == "musa")
+        return staging.to(device=device, non_blocking=True), cumulative[1:]
 
     # -- forward -----------------------------------------------------------
 
@@ -573,13 +574,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, head_dim)
         rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, head_dim)
 
-        # Cumulative per-frame sequence lengths for varlen attention. The CPU
-        # python list is materialized ONCE here (a single d2h sync) and reused
-        # by all 27 layers — mirrors vllm-ascend's sequence_lengths pre-compute
-        # hook (its seq_lens_cpu_cache), which exists precisely to avoid a
-        # per-layer .cpu().tolist() sync point.
-        cu_seqlens = self._compute_cu_seqlens(grid_thw.to(device=self.device), self.device)
-        actual_seq: list[int] = cu_seqlens[1:].cpu().tolist()
+        cu_seqlens, actual_seq = self._compute_host_frame_lengths(grid_thw_list, self.device)
 
         # Transformer blocks with deepstack feature collection
         deepstack_features: list[torch.Tensor] = []
