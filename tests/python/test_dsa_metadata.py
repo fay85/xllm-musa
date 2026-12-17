@@ -731,3 +731,81 @@ def test_async_upload_retains_staging_until_copy_finishes(monkeypatch: pytest.Mo
     assert submission_order == ["copy", "record", "copy", "record", "copy", "record"]
     assert destination.copies[2][0] is destination.copies[0][0]
     torch.testing.assert_close(destination.copies[2][0], second)
+
+
+def test_builder_skip_unused_graph_fields_and_incremental_bt_fill() -> None:
+    """F1: skipping c4/c128 positions, graph token slots, and kv_cu_seq_lens preserves dst aliases and -1 padding."""
+    caches_info, group_infos = build_cache_specs_v41(
+        compress_ratios=[0, 0, 2, 2],
+        kv_source_layer_ids=[2],
+        index_source_layer_ids=[2],
+        swa_block_size=128,
+        n_layers=4,
+    )
+    builder = DsaMetadataBuilder(
+        caches_info,
+        group_infos,
+        read_table_layout=READ_TABLE_LAYOUT_RING,
+        async_graph_refresh=True,
+        enable_c4_c128_positions=False,
+        skip_graph_token_slots=True,
+        skip_graph_kv_cu_seq_lens=True,
+    )
+    # Manager 0 = SWA, Manager 1 = TOKEN ratio=2
+    raw_swa = torch.tensor([[1], [2], [3], [4]], dtype=torch.int32)
+    raw_tok_wide = torch.tensor([[10, 11, 12], [20, 21, 22], [30, 31, 32], [40, 41, 42]], dtype=torch.int32)
+    positions = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+    persistent = builder.build(
+        multi_block_tables=[raw_swa, raw_tok_wide],
+        kv_seq_lens=[11, 21, 31, 41],
+        q_seq_lens=[1, 1, 1, 1],
+        positions=positions,
+        dsa_cos_sin=None,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        enable_graph=True,
+        graph_block_table_capacity_cols=6,
+    )
+    assert persistent.c4_pad_positions.numel() == 0
+    assert persistent.c128_pad_positions.numel() == 0
+    orig_tok_slots = persistent.slot_mappings[2][0].clone()
+    orig_kv_cu = persistent.kv_cu_seq_lens.clone()
+
+    # Step 1: refresh with same width (3 cols) -> token slots & kv_cu untouched, aliases preserved
+    refreshed1 = builder.build(
+        multi_block_tables=[raw_swa, raw_tok_wide + 1],
+        kv_seq_lens=[12, 22, 32, 42],
+        q_seq_lens=[1, 1, 1, 1],
+        positions=positions + 1,
+        dsa_cos_sin=None,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        enable_graph=True,
+        graph_block_table_capacity_cols=6,
+        dst=persistent,
+    )
+    assert refreshed1.c4_pad_positions is persistent.c4_pad_positions
+    assert refreshed1.c128_pad_positions is persistent.c128_pad_positions
+    assert refreshed1.kv_cu_seq_lens is persistent.kv_cu_seq_lens
+    assert torch.equal(persistent.kv_cu_seq_lens, orig_kv_cu)
+    assert refreshed1.slot_mappings[2][0] is persistent.slot_mappings[2][0]
+    assert torch.equal(persistent.slot_mappings[2][0], orig_tok_slots)
+    assert torch.equal(persistent.block_tables[2][0][:, :3], raw_tok_wide + 1)
+    assert torch.all(persistent.block_tables[2][0][:, 3:] == -1)
+
+    # Step 2: shrink copy_cols from 3 -> 1 and verify cols [1:] are all refilled to -1
+    raw_tok_narrow = torch.tensor([[50], [60], [70], [80]], dtype=torch.int32)
+    builder.build(
+        multi_block_tables=[raw_swa, raw_tok_narrow],
+        kv_seq_lens=[13, 23, 33, 43],
+        q_seq_lens=[1, 1, 1, 1],
+        positions=positions + 2,
+        dsa_cos_sin=None,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        enable_graph=True,
+        graph_block_table_capacity_cols=6,
+        dst=persistent,
+    )
+    assert torch.equal(persistent.block_tables[2][0][:, :1], raw_tok_narrow)
+    assert torch.all(persistent.block_tables[2][0][:, 1:] == -1)

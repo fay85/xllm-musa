@@ -51,7 +51,18 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
       const ForwardInput& input) const override;
 
  private:
+  struct HybridPendingMapping {
+    std::vector<int64_t> rows;
+    std::vector<int64_t> new_anchor_tokens;
+    std::vector<int64_t> new_base_positions;
+  };
+
   bool can_prelaunch_draft_for_init(bool supports_device_inputs) const;
+  std::optional<HybridPendingMapping> build_hybrid_pending_mapping(
+      const ForwardInput& input) const;
+  ForwardOutput run_decode_draft_from_hybrid_pending(
+      const ForwardInput& input,
+      const HybridPendingMapping& mapping);
   ForwardOutput run_decode_draft_from_pending(
       const ForwardInput& input,
       const std::vector<int64_t>& rows) override;

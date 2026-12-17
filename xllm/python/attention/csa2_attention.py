@@ -141,6 +141,7 @@ class _SmlaGraphState:
     read_cols: int
     cu_seqlens_q: torch.Tensor
     expanded_ori_bt: torch.Tensor
+    ori_bt_cols: torch.Tensor
     seqused_cmp: dict[int, torch.Tensor]
     cmp_residual: dict[int, torch.Tensor]
     metadata: dict[int, torch.Tensor]
@@ -215,6 +216,10 @@ class CSA2SharedRuntime:
     compress_ratio: int = 0
     topk_idxs: torch.Tensor | None = None
     topk_layer: int = -1
+    # Pre-formatted 0-based INT32 ``[rows, 1, width]`` sparse indices for
+    # the fused decode-graph ``smla_va`` path, avoiding per-layer +/-offset
+    # rebasing and padding across all 38 compressed layers.
+    smla_cmp_indices: torch.Tensor | None = None
     # Eager bool-mask pool (``[q_len, capacity]`` per sequence), published by
     # the candidate-source layer on the pure-torch path; the prefill path
     # still uses it.
@@ -459,10 +464,25 @@ def _forward_rope_rows(
     """Share graph-forward gathers; each replay still reads updated positions."""
     context = get_forward_context_or_none()
     graph_forward = context is not None and (context.acl_graph is not None or context.execution_state is not None)
-    # Eager CP creates temporary position views per layer. Retaining their rows
-    # would grow prefill memory without sharing the gathers across layers.
-    rows_cache = context.layer_shared_cache.setdefault(_ForwardRopeRows, {}) if graph_forward else None
-    key = (id(positions), id(cos_sin_cache), dtype)
+    # Share gathered rotary rows across all layers of one forward pass. For eager
+    # prefill, only cache immutable NPU inference tensors (keyed by storage
+    # pointer/shape/stride) with a small per-forward cap to keep peak HBM bounded.
+    eager_cacheable = (
+        context is not None
+        and not graph_forward
+        and positions.device.type in ("npu", "privateuseone")
+        and (torch.is_inference(positions) or torch.is_inference_mode_enabled())
+    )
+    rows_cache = (
+        context.layer_shared_cache.setdefault(_ForwardRopeRows, {})
+        if (graph_forward or eager_cacheable)
+        else None
+    )
+    key = (
+        (id(positions), id(cos_sin_cache), dtype)
+        if graph_forward
+        else (positions.data_ptr(), positions.shape, positions.stride(), id(cos_sin_cache), dtype)
+    )
     if rows_cache is not None and key in rows_cache:
         rows = rows_cache[key]
         return rows.cos, rows.sin
@@ -473,8 +493,8 @@ def _forward_rope_rows(
         sin = expanded[1].index_select(0, pos)
     else:
         cos, sin = _expand_rope_rows(cos_sin_cache.index_select(0, pos), dtype)
-    if rows_cache is not None:
-        # Holding the inputs prevents identity reuse for temporary CP/SWA views.
+    if rows_cache is not None and (graph_forward or len(rows_cache) < 8):
+        # Holding the inputs prevents address/identity reuse for temporary views.
         rows_cache[key] = _ForwardRopeRows(positions, cos_sin_cache, cos, sin)
     return cos, sin
 
@@ -742,6 +762,53 @@ def _round_cmp_width(topk: int) -> int:
     return min((topk + _SMLA_CMP_TOPK_BLOCK - 1) // _SMLA_CMP_TOPK_BLOCK * _SMLA_CMP_TOPK_BLOCK, _SMLA_CMP_TOPK_MAX)
 
 
+_PREFILL_CU_SEQLENS_PINNED_POOL: dict[tuple[torch.device, int], list[tuple[torch.Tensor, Any]]] = {}
+
+
+def _upload_int32_vector_async(device: torch.device, values: tuple[int, ...]) -> torch.Tensor:
+    """Upload a small host int32 vector to NPU without triggering a stream sync.
+
+    Uses a per-shape pinned CPU staging pool with NPU completion events (mirroring
+    DsaMetadataBuilder._copy_to_destination) so eager prefill does not stall
+    waiting for queued device kernels to drain.
+    """
+    source = torch.tensor(values, dtype=torch.int32, device="cpu")
+    if device.type != "npu":
+        return source.to(device)
+    key = (device, len(values))
+    uploads = _PREFILL_CU_SEQLENS_PINNED_POOL.setdefault(key, [])
+    for staged, completed in uploads:
+        if completed.query():
+            break
+    else:
+        staged = torch.empty((len(values),), dtype=torch.int32, device="cpu", pin_memory=True)
+        completed = torch.npu.Event()
+        uploads.append((staged, completed))
+    staged.copy_(source)
+    dst = torch.empty((len(values),), dtype=torch.int32, device=device)
+    dst.copy_(staged, non_blocking=True)
+    completed.record(torch.npu.current_stream(device))
+    return dst
+
+
+def _get_prefill_cu_seqlens_q(device: torch.device, q_lens: Sequence[int]) -> torch.Tensor:
+    """Build or reuse the packed-query cumulative offsets for one eager forward."""
+    offsets = [0]
+    for length in q_lens:
+        offsets.append(offsets[-1] + int(length))
+    offsets_key = tuple(offsets)
+    context = get_forward_context_or_none()
+    if context is not None:
+        cache_key = ("_csa2_qli_prefill_cu_seqlens_q", device, offsets_key)
+        cached = context.layer_shared_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        cu_seqlens_q = _upload_int32_vector_async(device, offsets_key)
+        context.layer_shared_cache[cache_key] = cu_seqlens_q
+        return cu_seqlens_q
+    return _upload_int32_vector_async(device, offsets_key)
+
+
 def _ensure_seq_lens_tensor(
     ctx_lens: torch.Tensor | Sequence[int],
     device: torch.device,
@@ -875,23 +942,17 @@ def _rebase_qli_picks(
     valid = (picks >= 0) & (picks < visible)
     if fp32_sort:
         sentinel_f = _QLI_V3_REBASE_FP32_SENTINEL
-        key = torch.where(
-            valid,
-            picks.to(torch.float32),
-            torch.full(picks.shape, sentinel_f, dtype=torch.float32, device=picks.device),
-        )
+        key = torch.where(valid, picks.to(torch.float32), sentinel_f)
         key = key.sort(dim=-1).values
-        picks = torch.where(
-            key < sentinel_f,
-            key.to(torch.int32),
-            torch.full_like(picks, -1),
-        )
+        picks = torch.where(key < sentinel_f, key.to(torch.int32), -1)
     else:
         sentinel = torch.iinfo(torch.int32).max
-        sortable = torch.where(valid, picks, torch.full_like(picks, sentinel))
+        sortable = torch.where(valid, picks, sentinel)
         sortable = sortable.sort(dim=-1).values
-        picks = torch.where(sortable >= sentinel, torch.full_like(sortable, -1), sortable)
-    return torch.where(picks >= 0, picks + offset, torch.full_like(picks, -1)).to(torch.int32)
+        picks = torch.where(sortable >= sentinel, -1, sortable)
+    if offset == 0:
+        return picks.to(torch.int32)
+    return torch.where(picks >= 0, picks + offset, -1).to(torch.int32)
 
 
 def _window_visible_idxs(
@@ -965,7 +1026,11 @@ def _token_cache_slots(
         return torch.full_like(rows, -1)
     block_size = cache.size(1)
     cols = torch.div(rows, block_size, rounding_mode="floor") % block_table.size(1)
-    blocks = block_table[seqs, cols].to(torch.int64).clamp_min(0)
+    if block_table.is_contiguous() and seqs.ndim == 1 and cols.ndim == 1:
+        flat_idx = seqs.to(torch.int64) * block_table.size(1) + cols.to(torch.int64)
+        blocks = block_table.reshape(-1).index_select(0, flat_idx).to(torch.int64).clamp_min(0)
+    else:
+        blocks = block_table[seqs, cols].to(torch.int64).clamp_min(0)
     slots = blocks * block_size + rows % block_size
     if mask is not None:
         slots = torch.where(mask, slots, -1)
@@ -1314,6 +1379,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             self.group_infos,
             read_table_layout=READ_TABLE_LAYOUT_RING,
             async_graph_refresh=self.supports_draft_to_target_overlap,
+            enable_c4_c128_positions=False,
+            skip_graph_token_slots=True,
+            skip_graph_kv_cu_seq_lens=True,
         )
 
         if block_query_width and (
@@ -1485,18 +1553,24 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if dsa is None:
             return
         key = (int(dsa.seq_lens.numel()), int(getattr(dsa, "graph_token_capacity", 0) or 0))
-        state = self._smla_state.get(key)
-        if state is not None:
-            self._refresh_smla_state(dsa, state)
+        if not getattr(dsa, "smla_refresh_in_target_graph", False):
+            state = self._smla_state.get(key)
+            if state is not None:
+                self._refresh_smla_state(dsa, state)
         if not getattr(dsa, "qli_refresh_in_target_graph", False):
             for state in self._qli_replay_states(dsa):
                 self._refresh_qli_state(dsa, state)
 
     def prepare_graph_forward(self, metadata: Any) -> None:
-        """Capture QLI operand refresh at the beginning of the target graph."""
+        """Capture QLI and SMLA operand refresh at the beginning of the target graph."""
         dsa = getattr(metadata, "dsa_metadata", None)
         if dsa is None or not dsa.is_acl_graph:
             return
+        key = (int(dsa.seq_lens.numel()), int(getattr(dsa, "graph_token_capacity", 0) or 0))
+        smla_state = self._smla_state.get(key)
+        if smla_state is not None:
+            self._refresh_smla_state(dsa, smla_state)
+            dsa.smla_refresh_in_target_graph = True
         for state in self._qli_replay_states(dsa):
             self._refresh_qli_state(dsa, state)
         dsa.qli_refresh_in_target_graph = True
@@ -1779,7 +1853,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             width = query_layout.query_width if query_layout is not None else 1
             q_lens = _block_query_lens(int(dsa.seq_lens_q.numel()), width)
         else:
-            q_lens = [int(value) for value in dsa.seq_lens_q.tolist()]
+            host_q_lens = getattr(dsa, "query_lengths_host", ())
+            if host_q_lens and len(host_q_lens) == int(dsa.seq_lens_q.numel()):
+                q_lens = [int(value) for value in host_q_lens]
+            else:
+                q_lens = [int(value) for value in dsa.seq_lens_q.tolist()]
         ctx_lens = _ensure_seq_lens_tensor(dsa.seq_lens, ctx.x.device)
         if token_rows:
             ctx_lens = ctx_lens[:: query_layout.query_width]
@@ -1829,7 +1907,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             cached = context.layer_shared_cache.get(metadata_key)
             if cached is None or cached[0] is not dsa or cached[1] is not pcp_runtime:
                 attention_dsa = plan.query_metadata(dsa)
-                query_dsa = replace(attention_dsa, seq_lens=pcp_runtime.local_context_lengths)
+                query_dsa = replace(attention_dsa, seq_lens=pcp_runtime.local_context_lengths, context_lengths_host=())
                 cached = (dsa, pcp_runtime, attention_dsa, query_dsa)
                 context.layer_shared_cache[metadata_key] = cached
             _, _, attention_dsa, query_dsa = cached
@@ -2245,6 +2323,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         index_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
         key_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.cmp_cache_idx)
         # The indexer consumes the PRE-RoPE latent before the cache write.
+        index_slots: torch.Tensor | None = None
         if latent is not None and layer.indexer is not None and layer.indexer.owns_k:
             index_k = layer.indexer_key(latent)
             index_k = apply_interleaved_rope(index_k, all_starts, ctx.cos_sin_cache)
@@ -2270,13 +2349,21 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if latent is not None:
             rotated = apply_interleaved_rope(latent, all_starts, ctx.cos_sin_cache)
             if layer_cache.key is not None:
-                key_slots = _token_cache_slots(
-                    key_block_table,
-                    layer_cache.key,
-                    all_slot_rows,
-                    all_slot_seqs,
-                    all_slot_mask,
-                )
+                if (
+                    index_slots is not None
+                    and key_block_table is index_block_table
+                    and layer_cache.index is not None
+                    and layer_cache.key.size(1) == layer_cache.index.size(1)
+                ):
+                    key_slots = index_slots
+                else:
+                    key_slots = _token_cache_slots(
+                        key_block_table,
+                        layer_cache.key,
+                        all_slot_rows,
+                        all_slot_seqs,
+                        all_slot_mask,
+                    )
                 _scatter_by_slot(layer_cache.key, key_slots, rotated)
         # Publish the shared caches for this group's Reindex/Reuse layers. The
         # index scale plane travels with the INT8 index plane.
@@ -2328,6 +2415,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             topk = torch.empty((len(q_lens), 0, 0), dtype=torch.int32, device=ctx.x.device)
             shared.topk_idxs = topk
             shared.topk_layer = layer_id
+            shared.smla_cmp_indices = None
             if layer_id == self.candidate_source_layer_id:
                 shared.candidates = [None] * len(q_lens)
                 shared.candidates_layer = layer_id
@@ -2461,6 +2549,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 topk[seq, : rows.size(0), : rows.size(1)] = rows
         shared.topk_idxs = topk
         shared.topk_layer = layer_id
+        shared.smla_cmp_indices = None
         if candidates_per_seq is not None:
             shared.candidates = candidates_per_seq
             shared.candidates_layer = layer_id
@@ -2607,8 +2696,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # derive the token-level bound from the actual sequence lengths. The
             # host sync is free in eager (this branch is never taken under
             # capture, where graph_token_capacity > 0).
-            seq_lens = dsa.seq_lens
-            token_capacity = int(seq_lens.max().item()) if seq_lens is not None and seq_lens.numel() > 0 else 0
+            host_lens = getattr(dsa, "context_lengths_host", ())
+            if host_lens:
+                token_capacity = max(int(value) for value in host_lens)
+            else:
+                seq_lens = dsa.seq_lens
+                token_capacity = int(seq_lens.max().item()) if seq_lens is not None and seq_lens.numel() > 0 else 0
         key = (
             int(dsa.seq_lens.numel()),
             token_capacity,
@@ -2772,16 +2865,40 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             max_seqlen_k=max(state.capacity // ratio, 1),
             metadata=state.metadata[ratio],
         )
-        # Per-sequence 0-based compressed rows -> the window-row offset of the
-        # eager indexer (``offset = window_size + q_len`` with q_len == 1).
-        # The op is the only place that can return a row at or past the
-        # sequence's committed count (a padded / out-of-range lane), so filter
-        # by PA_BBND's own ``seqused_k`` (the exact count the op addressed)
-        # and sort ascending before rebasing (``_rebase_qli_picks``).
-        offset = self.window_size + 1
+        # Filter out-of-range picks by PA_BBND's own ``seqused_k`` and sort
+        # ascending (``_rebase_qli_picks``). On the fused decode-graph SMLA
+        # path, keep picks 0-based and publish the padded ``[rows, 1, width]``
+        # tensor directly on ``shared.smla_cmp_indices`` so neither the
+        # indexer (+window+1) nor the 38 compressed SMLA layers (-window-1)
+        # run redundant rebasing kernels.
         picks = sparse_indices[:, 0, :]
         visible = state.seqused_k[ratio].unsqueeze(-1)
-        rows_out = _rebase_qli_picks(picks, visible, offset, fp32_sort=True)
+        shared_window = shared.query_layout is not None and shared.query_layout.shared_window
+        smla_fastpath = (
+            q_idx.device.type == "npu"
+            and getattr(dsa, "is_acl_graph", False)
+            and not shared_window
+            and self.head_dim == 512
+            and self.dtype == torch.bfloat16
+            and self.window_size == 128
+            and topk_width <= _SMLA_CMP_TOPK_MAX
+        )
+        if smla_fastpath:
+            rows_out = _rebase_qli_picks(picks, visible, 0, fp32_sort=True)
+            width = _round_cmp_width(min(self.index_topk, max(state.capacity // ratio, 1)))
+            if rows_out.size(-1) <= width:
+                padded = (
+                    torch.nn.functional.pad(rows_out, (0, width - rows_out.size(-1)), value=-1)
+                    if rows_out.size(-1) < width
+                    else rows_out
+                )
+                shared.smla_cmp_indices = padded.reshape(state.rows, 1, width).contiguous()
+            else:
+                shared.smla_cmp_indices = None
+        else:
+            offset = self.window_size + 1
+            rows_out = _rebase_qli_picks(picks, visible, offset, fp32_sort=True)
+            shared.smla_cmp_indices = None
         topk = rows_out.unsqueeze(1)
         shared.topk_idxs = topk
         shared.topk_layer = layer.layer_id
@@ -2836,6 +2953,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if capacity <= 0 or total_q == 0 or k_width == 0:
             shared.topk_idxs = topk
             shared.topk_layer = layer.layer_id
+            shared.smla_cmp_indices = None
             return topk
 
         key = shared.index_cache
@@ -2851,10 +2969,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         )
         # TND packed-query offsets: host arithmetic over the chunk geometry, so
         # no capture-time allocation constraint applies (eager path).
-        offsets = [0]
-        for length in q_lens:
-            offsets.append(offsets[-1] + int(length))
-        cu_seqlens_q = torch.tensor(offsets, dtype=torch.int32, device=device)
+        cu_seqlens_q = _get_prefill_cu_seqlens_q(device, q_lens)
         # PA_BBND per-sequence addressed length: the committed compressed rows
         # floor(ctx_len / ratio), i.e. the eager indexer's visibility bound at
         # the sequence's last query (``(p + 1) // ratio`` for ``p = ctx_len - 1``).
@@ -2907,6 +3022,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             token_offset += q_len
         shared.topk_idxs = topk
         shared.topk_layer = layer.layer_id
+        shared.smla_cmp_indices = None
         return topk
 
     def _call_fused_qli_indexer(
@@ -3102,6 +3218,29 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         global_token_offset = 0
         context = get_forward_context_or_none()
         dropped_rows = getattr(context.metadata, "swa_bounded_replay_dropped_rows", ()) if context else ()
+        if (
+            use_smla
+            and shared_window
+            and ratio == 0
+            and cp_context is None
+            and source_q_lens is None
+            and q.size(1) <= 64
+            and len(q_lens) > 0
+            and q_lens[0] > 0
+            and all(int(length) == q_lens[0] for length in q_lens)
+            and not any(replay_ends)
+            and not any(dropped_rows)
+        ):
+            return self._csa2_attention_smla_shared_window_batched(
+                q,
+                kv,
+                ctx_lens,
+                swa_bt,
+                swa_flat,
+                swa_bs,
+                int(q_lens[0]),
+                sinks,
+            )
         for seq, q_len in enumerate(q_lens):
             global_q_len = global_q_lens[seq]
             global_prev_ctx = global_ctx_lens[seq] - global_q_len
@@ -3275,6 +3414,166 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 del picked_kv
             token_offset += q_len
         return out
+
+    def _csa2_attention_smla_shared_window_batched(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        ctx_lens: torch.Tensor,
+        swa_bt: torch.Tensor | None,
+        swa_flat: torch.Tensor | None,
+        swa_bs: int,
+        q_len: int,
+        sinks: torch.Tensor,
+    ) -> torch.Tensor:
+        """Batched SMLA attention for block-parallel shared-window draft proposals.
+
+        Replaces the per-sequence ``batch_size=1`` loop (O(B) metadata/index/SMLA
+        launches per draft layer) with a single batched ``smla_va_metadata`` cached
+        across all draft layers and one batched ``smla_va`` per layer.
+        """
+        num_seqs = int(ctx_lens.numel())
+        win = self.window_size
+        head_dim = q.size(-1)
+        win_cap = win + q_len
+        ori_topk = ((win_cap + 127) // 128) * 128
+        padding = (-win_cap) % win
+        blocks_per_seq = (win_cap + padding) // win
+
+        context = get_forward_context()
+        state = context.layer_shared_cache.get(_SMLA_FORWARD_KEY)
+        if state is None:
+            state = {}
+            context.layer_shared_cache[_SMLA_FORWARD_KEY] = state
+
+        has_swa = swa_flat is not None and swa_bt is not None
+        key = (
+            "shared_window_batched",
+            num_seqs,
+            q_len,
+            q.size(1),
+            head_dim,
+            q.device,
+            win,
+            swa_bs if has_swa else 0,
+            swa_bt if has_swa else None,
+            None if (not has_swa or torch.is_inference(swa_bt)) else swa_bt._version,
+            ctx_lens,
+            None if torch.is_inference(ctx_lens) else ctx_lens._version,
+        )
+        cached = state.get(key)
+        if cached is None:
+            local_end = ctx_lens.to(torch.int32)
+            previous = local_end - q_len
+            ring_pos = (previous.unsqueeze(1) - win) + torch.arange(
+                win, device=q.device, dtype=torch.int32
+            ).unsqueeze(0)
+            ring_valid = (ring_pos >= 0).unsqueeze(-1)
+            kv_valid = (local_end > 0).view(num_seqs, 1, 1)
+
+            flat_slots = None
+            if has_swa:
+                clamped_pos = ring_pos.clamp_min(0)
+                cols = torch.div(clamped_pos, swa_bs, rounding_mode="floor") % swa_bt.size(1)
+                blocks = swa_bt.gather(1, cols.to(torch.int64)).to(torch.int64).clamp_min(0)
+                flat_slots = (blocks * swa_bs + (clamped_pos % swa_bs).to(torch.int64)).reshape(-1)
+
+            starts = torch.arange(num_seqs + 1, device=q.device, dtype=torch.int32) * q_len
+            ori_lens = (win + local_end - previous).clamp(min=0, max=win_cap).to(torch.int32)
+            first = (win - previous).clamp(min=0, max=win).unsqueeze(1)
+            cols_idx = first + torch.arange(ori_topk, device=q.device, dtype=torch.int32).unsqueeze(0)
+            valid_idx = (cols_idx < win_cap) & (local_end.unsqueeze(1) > 0)
+            ori_indices = (
+                torch.where(valid_idx, cols_idx, -1)
+                .to(torch.int32)
+                .unsqueeze(1)
+                .expand(num_seqs, q_len, ori_topk)
+                .reshape(num_seqs * q_len, 1, ori_topk)
+                .contiguous()
+            )
+            visible = (
+                torch.where(local_end > 0, win_cap - first.squeeze(1), 0)
+                .to(torch.int32)
+                .unsqueeze(1)
+                .expand(num_seqs, q_len)
+                .reshape(num_seqs * q_len, 1)
+                .contiguous()
+            )
+            ori_table = torch.arange(
+                num_seqs * blocks_per_seq, device=q.device, dtype=torch.int32
+            ).view(num_seqs, blocks_per_seq)
+            metadata = torch.ops.xllm_ops.smla_va_metadata(
+                q.size(1),
+                1,
+                head_dim,
+                cu_seqlens_q=starts,
+                seqused_ori_kv=ori_lens,
+                seqused_cmp_kv=None,
+                cmp_residual_kv=None,
+                ori_topk_length=visible,
+                batch_size=num_seqs,
+                max_seqlen_q=q_len,
+                max_seqlen_ori_kv=win_cap,
+                max_seqlen_cmp_kv=0,
+                ori_topk=ori_topk,
+                cmp_topk=0,
+                cmp_ratio=0,
+                ori_mask_mode=0,
+                cmp_mask_mode=_SMLA_NO_MASK_MODE,
+                ori_win_left=win,
+                ori_win_right=q_len - 1,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                has_ori_kv=True,
+                has_cmp_kv=False,
+            )
+            cached = {
+                "flat_slots": flat_slots,
+                "ring_valid": ring_valid,
+                "kv_valid": kv_valid,
+                "ori_table": ori_table,
+                "smla_inputs": {
+                    "cu_seqlens_q": starts,
+                    "seqused_ori_kv": ori_lens,
+                    "seqused_cmp_kv": None,
+                    "cmp_residual_kv": None,
+                    "ori_topk_length": visible,
+                    "ori_sparse_indices": ori_indices,
+                    "metadata": metadata,
+                },
+            }
+            state[key] = cached
+
+        flat_slots = cached["flat_slots"]
+        if flat_slots is not None:
+            ring_rows = swa_flat.index_select(0, flat_slots).view(num_seqs, win, head_dim)
+            ring_rows = torch.where(cached["ring_valid"], ring_rows, 0)
+        else:
+            ring_rows = kv.new_zeros((num_seqs, win, head_dim))
+        kv_all = torch.where(cached["kv_valid"], kv.view(num_seqs, q_len, head_dim), 0)
+        window_kv = torch.cat((ring_rows, kv_all), dim=1)
+        ori_kv = torch.nn.functional.pad(window_kv, (0, 0, 0, padding)).reshape(
+            num_seqs * blocks_per_seq, win, 1, head_dim
+        )
+        output, _ = torch.ops.xllm_ops.smla_va(
+            q,
+            ori_kv=ori_kv,
+            cmp_kv=None,
+            cmp_sparse_indices=None,
+            ori_block_table=cached["ori_table"],
+            cmp_block_table=None,
+            **cached["smla_inputs"],
+            sinks=sinks,
+            softmax_scale=self.scale,
+            cmp_ratio=0,
+            ori_mask_mode=0,
+            cmp_mask_mode=_SMLA_NO_MASK_MODE,
+            ori_win_left=win,
+            ori_win_right=q_len - 1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+        )
+        return output
 
     def _smla_attention(
         self,
@@ -3495,18 +3794,27 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 raise RuntimeError(
                     f"DeepSeek-V4.1 SMLA layer {layer.layer_id} ratio {ratio} is missing its compressed inputs"
                 )
-            # The indexer bakes the window-row offset in; PA_BBND rows are 0-based.
-            # The dispatch guarantees one query row per sequence, so the indexer's
-            # chunk offset is exactly one window.
-            query_rows = q.size(0) // max(rows, 1)
-            picks = torch.where(topk >= 0, topk - self.window_size - query_rows, -1).to(torch.int32)
             width = _round_cmp_width(min(self.index_topk, max(state.capacity // ratio, 1)))
-            if picks.size(-1) > width:
-                raise RuntimeError(
-                    f"DeepSeek-V4.1 SMLA layer {layer.layer_id} indexer K {picks.size(-1)} > metadata width {width}"
-                )
-            picks = torch.nn.functional.pad(picks, (0, width - picks.size(-1)), value=-1)
-            cmp_indices = picks.reshape(rows, 1, width).contiguous()  # [rows, 1, width] int32, -1 pads
+            cached_cmp = shared.smla_cmp_indices
+            if (
+                cached_cmp is not None
+                and cached_cmp.shape == (rows, 1, width)
+                and cached_cmp.dtype == torch.int32
+                and cached_cmp.device == q.device
+            ):
+                cmp_indices = cached_cmp
+            else:
+                # The indexer bakes the window-row offset in; PA_BBND rows are 0-based.
+                # The dispatch guarantees one query row per sequence, so the indexer's
+                # chunk offset is exactly one window.
+                query_rows = q.size(0) // max(rows, 1)
+                picks = torch.where(topk >= 0, topk - self.window_size - query_rows, -1).to(torch.int32)
+                if picks.size(-1) > width:
+                    raise RuntimeError(
+                        f"DeepSeek-V4.1 SMLA layer {layer.layer_id} indexer K {picks.size(-1)} > metadata width {width}"
+                    )
+                picks = torch.nn.functional.pad(picks, (0, width - picks.size(-1)), value=-1)
+                cmp_indices = picks.reshape(rows, 1, width).contiguous()  # [rows, 1, width] int32, -1 pads
             cmp_kv, cmp_block_table = shared.key_cache, shared.key_block_table  # already PA_BBND 4-D
             seqused_cmp = state.seqused_cmp[ratio]
             cmp_residual = state.cmp_residual[ratio] if ratio > 1 else None
@@ -3579,6 +3887,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             read_cols=read_cols,
             cu_seqlens_q=torch.arange(rows + 1, **ratio_dtypes),
             expanded_ori_bt=torch.zeros((rows, cols), **ratio_dtypes),
+            ori_bt_cols=torch.arange(cols, dtype=torch.int64, device=device) % read_cols,
             seqused_cmp={r: torch.zeros(rows, **ratio_dtypes) for r in _SMLA_SUPPORTED_RATIOS if r > 0},
             cmp_residual={r: torch.zeros(rows, **ratio_dtypes) for r in _SMLA_SUPPORTED_RATIOS if r > 0},
             metadata={r: torch.zeros(_DSA_METADATA_BUFFER_ELEMENTS, **ratio_dtypes) for r in _SMLA_SUPPORTED_RATIOS},
@@ -3600,13 +3909,18 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
         metadata_op = torch.ops.xllm_ops.smla_va_metadata
         # Absolute ori addressing: re-apply the ring modulo to every addressable column.
-        cols = torch.arange(int(state.expanded_ori_bt.size(1)), device=table.device) % state.read_cols
-        state.expanded_ori_bt.copy_(table[:, cols].clamp_min(0))
+        if state.read_cols == 1:
+            state.expanded_ori_bt.copy_(table[:, :1].clamp_min(0).expand_as(state.expanded_ori_bt))
+        else:
+            state.expanded_ori_bt.copy_(table.index_select(1, state.ori_bt_cols).clamp_min(0))
         for ratio in state.metadata:
             has_cmp = ratio > 0
             if has_cmp:
-                state.seqused_cmp[ratio].copy_(torch.div(dsa.seq_lens, ratio, rounding_mode="floor"))
-                state.cmp_residual[ratio].copy_(torch.remainder(dsa.seq_lens, ratio))
+                if ratio == 1:
+                    state.seqused_cmp[ratio].copy_(dsa.seq_lens)
+                else:
+                    state.seqused_cmp[ratio].copy_(torch.div(dsa.seq_lens, ratio, rounding_mode="floor"))
+                    state.cmp_residual[ratio].copy_(torch.remainder(dsa.seq_lens, ratio))
             cmp_capacity = max(state.capacity // ratio, 1) if has_cmp else 0  # mirrors _run_indexer's floor
             state.metadata[ratio].copy_(
                 metadata_op(
@@ -3665,6 +3979,25 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
         if ctx_lens.numel() == 0:
             return 0
+        if ctx_lens.device.type == "cpu":
+            return max(int(ctx_lens.max().item()) // ratio, 0)
+        try:
+            cp_runtime = get_current_dsa_cp_runtime()
+        except RuntimeError:
+            cp_runtime = None
+        if cp_runtime is not None and ctx_lens is cp_runtime.local_context_lengths:
+            host_local = cp_runtime.local_context_lengths_host
+            if host_local and len(host_local) == int(ctx_lens.numel()):
+                return max(max(host_local) // ratio, 0)
+        if (
+            dsa is not None
+            and get_current_prefill_cp_runtime() is None
+            and cp_runtime is None
+            and ctx_lens is getattr(dsa, "seq_lens", None)
+        ):
+            host_ctx_lens = getattr(dsa, "context_lengths_host", ())
+            if host_ctx_lens and len(host_ctx_lens) == int(ctx_lens.numel()):
+                return max(max(int(v) for v in host_ctx_lens) // ratio, 0)
         return max(int(torch.div(ctx_lens.max(), ratio, rounding_mode="floor").item()), 0)
 
     def _gather_cache_rows(

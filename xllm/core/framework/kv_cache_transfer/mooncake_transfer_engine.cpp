@@ -936,10 +936,14 @@ MooncakeTransferEngine::create_rpc_channel(uint64_t cluster_id) {
 bool MooncakeTransferEngine::fetch_cache_layout(
     uint64_t cluster_id,
     const std::string& remote_addr,
-    WorkerCacheLayoutManifest* manifest) {
+    WorkerCacheLayoutManifest* manifest,
+    std::string* error) {
   proto::MooncakeTransferEngineService_Stub* stub =
       create_rpc_channel(cluster_id);
   if (stub == nullptr) {
+    if (error) {
+      *error = "Failed to create cache layout RPC channel for " + remote_addr;
+    }
     LOG(ERROR) << "Failed to create cache layout RPC channel, cluster_id="
                << cluster_id;
     return false;
@@ -949,20 +953,32 @@ bool MooncakeTransferEngine::fetch_cache_layout(
   brpc::Controller controller;
   stub->GetCacheLayoutManifest(&controller, &request, &response, nullptr);
   if (controller.Failed()) {
+    if (error) {
+      *error = "GetCacheLayoutManifest failed: " + controller.ErrorText();
+    }
     LOG(ERROR) << "GetCacheLayoutManifest failed: " << controller.ErrorText();
     return false;
   }
   const Status status = cache_layout_from_proto(response, manifest);
   if (!status.ok()) {
+    if (error) {
+      *error = "Invalid remote cache layout from " + remote_addr + ": " +
+               std::string(status.message());
+    }
     LOG(ERROR) << "Invalid remote cache layout from " << remote_addr << ": "
                << status.message();
     return false;
   }
   if (manifest->addr != remote_addr || manifest->cluster_id != cluster_id) {
-    LOG(ERROR) << "Remote cache layout endpoint mismatch, expected="
-               << cluster_id << "/" << remote_addr
-               << ", manifest=" << manifest->cluster_id << "/"
-               << manifest->addr;
+    const std::string reason =
+        "Remote cache layout endpoint mismatch, expected=" +
+        std::to_string(cluster_id) + "/" + remote_addr +
+        ", manifest=" + std::to_string(manifest->cluster_id) + "/" +
+        manifest->addr;
+    if (error) {
+      *error = reason;
+    }
+    LOG(ERROR) << reason;
     return false;
   }
   return true;
@@ -1054,8 +1070,12 @@ bool MooncakeTransferEngine::close_session(const uint64_t cluster_id,
 
 bool MooncakeTransferEngine::link_sessions(
     const std::vector<uint64_t>& cluster_ids,
-    const std::vector<std::string>& remote_addrs) {
+    const std::vector<std::string>& remote_addrs,
+    std::string* error) {
   if (cluster_ids.size() != remote_addrs.size() || cluster_ids.empty()) {
+    if (error) {
+      *error = "MoonCake link session endpoint sizes are invalid.";
+    }
     LOG(ERROR) << "MoonCake link session endpoint sizes are invalid.";
     return false;
   }
@@ -1063,6 +1083,9 @@ bool MooncakeTransferEngine::link_sessions(
   const std::optional<WorkerCacheLayoutManifest> local_manifest =
       core_.local_cache_layout();
   if (!local_manifest.has_value()) {
+    if (error) {
+      *error = "Local cache layout must be registered before linking.";
+    }
     LOG(ERROR) << "Local cache layout must be registered before linking.";
     return false;
   }
@@ -1072,7 +1095,7 @@ bool MooncakeTransferEngine::link_sessions(
   for (size_t index = 0; index < cluster_ids.size(); ++index) {
     WorkerCacheLayoutManifest remote_manifest;
     if (!fetch_cache_layout(
-            cluster_ids[index], remote_addrs[index], &remote_manifest)) {
+            cluster_ids[index], remote_addrs[index], &remote_manifest, error)) {
       return false;
     }
     remote_manifests.emplace_back(std::move(remote_manifest));
@@ -1083,6 +1106,10 @@ bool MooncakeTransferEngine::link_sessions(
   const Status selection = planner.select_sources(
       remote_manifests, *local_manifest, &selected_indices);
   if (!selection.ok()) {
+    if (error) {
+      *error = "Remote cache layouts cannot cover local destination: " +
+               std::string(selection.message());
+    }
     LOG(ERROR) << "Remote cache layouts cannot cover local destination: "
                << selection.message();
     return false;
@@ -1107,6 +1134,9 @@ bool MooncakeTransferEngine::link_sessions(
   }
 
   if (!linked) {
+    if (error) {
+      *error = "Failed to establish cache peer";
+    }
     // A failed RPC response may still have published state on the source.
     for (size_t index = 0; index < remote_manifests.size(); ++index) {
       if (!set_remote_peer(cluster_ids[index],

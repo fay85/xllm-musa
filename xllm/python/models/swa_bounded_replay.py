@@ -30,6 +30,13 @@ import torch
 
 from scripts.logger import logger
 from xllm.python import distributed
+
+def _upload_int64_vector_async(device: torch.device, values: list[int]) -> torch.Tensor:
+    """Upload a 1D int64 index vector via pinned memory without a host sync."""
+    if device.type == "cpu":
+        return torch.tensor(values, dtype=torch.int64)
+    host = torch.tensor(values, dtype=torch.int64, pin_memory=True)
+    return host.to(device=device, non_blocking=True)
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata, build_flashcomm1_layout
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context, record_layer_event
@@ -126,7 +133,7 @@ def _prepare_replay_batch(
     # Preserve the framework's dummy row on an empty DP replica.
     if not indices:
         indices = [0]
-    rows = torch.tensor(indices, dtype=torch.int64, device=positions.device)
+    rows = _upload_int64_vector_async(positions.device, indices)
     compact_dsa = dsa
     if rows.numel() != original_rows:
         positions = positions.index_select(0, rows)
@@ -152,19 +159,26 @@ def _prepare_replay_batch(
         compact_dsa = replace(dsa, **compact_fields)
     counts = (rows.numel(),)
     if len(metadata.dp_execution_token_counts) > 1:
-        # Each replica can own several requests. Exchange the resulting row
-        # counts instead of assuming every replica retains exactly 128 rows.
-        # The .cpu() below synchronizes the collective so subsequent MoE
-        # gathers can use the actual per-replica counts on the host.
-        local_count = torch.tensor([rows.numel()], dtype=torch.int64, device=positions.device)
-        counts = tuple(
-            int(n)
-            for n in distributed.dp_all_gather(
-                local_count, [1] * len(metadata.dp_execution_token_counts), model.cfg.dp_rank
-            )
-            .cpu()
-            .tolist()
+        # Exchange retained row counts on host via TCPStore to avoid a mid-step
+        # NPU stream flush (~27ms) before layer 20 compaction.
+        host_all_gather = getattr(distributed, "dp_all_gather_host_ints", None)
+        gathered_counts = (
+            host_all_gather((rows.numel(),), positions.device, len(metadata.dp_execution_token_counts))
+            if host_all_gather is not None
+            else None
         )
+        if gathered_counts is not None:
+            counts = tuple(int(row[0]) for row in gathered_counts)
+        else:
+            local_count = torch.tensor([rows.numel()], dtype=torch.int64, device=positions.device)
+            counts = tuple(
+                int(n)
+                for n in distributed.dp_all_gather(
+                    local_count, [1] * len(metadata.dp_execution_token_counts), model.cfg.dp_rank
+                )
+                .cpu()
+                .tolist()
+            )
     view = _MetadataView(
         metadata,
         dsa_metadata=compact_dsa,

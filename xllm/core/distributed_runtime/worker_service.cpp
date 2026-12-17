@@ -744,8 +744,13 @@ void WorkerService::LinkCluster(::google::protobuf::RpcController* controller,
     std::vector<std::string> addrs(req->addrs().begin(), req->addrs().end());
     std::vector<uint16_t> ports(req->ports().begin(), req->ports().end());
 
-    bool status = worker_->link_cluster(cluster_ids, addrs, ports);
-    resp->set_ok(status);
+    std::string error;
+    const bool ok = worker_->link_cluster(cluster_ids, addrs, ports, &error);
+    resp->set_ok(ok);
+    if (!ok) {
+      resp->set_status_msg(error.empty() ? "Worker rejected LinkCluster"
+                                         : error);
+    }
   });
   return;
 }

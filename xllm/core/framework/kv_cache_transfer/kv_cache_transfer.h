@@ -230,7 +230,8 @@ class KVCacheTransfer {
 
   virtual bool link_clusters(const std::vector<uint64_t>& cluster_ids,
                              const std::vector<std::string>& remote_addrs,
-                             const std::vector<uint16_t>& ports) = 0;
+                             const std::vector<uint16_t>& ports,
+                             std::string* error = nullptr) = 0;
 
   virtual bool unlink_cluster(const uint64_t& cluster_id,
                               const std::string& remote_addr,

@@ -46,7 +46,8 @@ class MooncakeKVCacheTransferBase : public KVCacheTransfer {
 
   bool link_clusters(const std::vector<uint64_t>& cluster_ids,
                      const std::vector<std::string>& remote_addrs,
-                     const std::vector<uint16_t>& ports) override;
+                     const std::vector<uint16_t>& ports,
+                     std::string* error = nullptr) override;
 
   bool unlink_cluster(const uint64_t& cluster_id,
                       const std::string& remote_addr,

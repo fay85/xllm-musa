@@ -276,7 +276,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
 
   bool fetch_cache_layout(uint64_t cluster_id,
                           const std::string& remote_addr,
-                          WorkerCacheLayoutManifest* manifest) override {
+                          WorkerCacheLayoutManifest* manifest,
+                          std::string*) override {
     const auto it = remote_layouts.find(remote_addr);
     if (it == remote_layouts.end() || it->second.cluster_id != cluster_id) {
       return false;

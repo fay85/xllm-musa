@@ -976,8 +976,9 @@ void WorkerImpl::get_cache_info(uint64_t& cluster_id,
 
 bool WorkerImpl::link_cluster(const std::vector<uint64_t>& cluster_ids,
                               const std::vector<std::string>& addrs,
-                              const std::vector<uint16_t>& ports) {
-  return worker_rendezvous_->link_cluster(cluster_ids, addrs, ports);
+                              const std::vector<uint16_t>& ports,
+                              std::string* error) {
+  return worker_rendezvous_->link_cluster(cluster_ids, addrs, ports, error);
 }
 
 bool WorkerImpl::unlink_cluster(const std::vector<uint64_t>& cluster_ids,

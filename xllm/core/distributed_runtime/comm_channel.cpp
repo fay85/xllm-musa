@@ -242,8 +242,14 @@ bool CommChannel::link_cluster(const std::vector<uint64_t>& cluster_ids,
   brpc::Controller cntl;
   stub_->LinkCluster(&cntl, &cluster_info, &s, nullptr);
 
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "LinkCluster failed: " << cntl.ErrorText();
+  if (cntl.Failed()) {
+    LOG(ERROR) << "LinkCluster RPC failed: " << cntl.ErrorText();
+    return false;
+  }
+  if (!s.ok()) {
+    LOG(ERROR) << "LinkCluster rejected: "
+               << (s.status_msg().empty() ? "Worker returned ok=false"
+                                          : s.status_msg());
     return false;
   }
   return true;

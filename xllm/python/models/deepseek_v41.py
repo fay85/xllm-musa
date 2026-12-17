@@ -58,7 +58,8 @@ import json
 import os
 import socket
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
@@ -1600,7 +1601,6 @@ class DeepseekV41Attention(Attention):
                 tp,
                 dtype=dtype,
                 device=device,
-                use_checkpoint_layout=True,
             )
         else:
             # TP-sharded like the ascend branch: each rank owns the head
@@ -1649,18 +1649,27 @@ class DeepseekV41Attention(Attention):
                     module.process_weights_after_loading()
             if hasattr(self.o_a_proj, "process_weights_after_loading"):
                 self.o_a_proj.process_weights_after_loading()
+            if (
+                hasattr(self.o_b_proj, "process_weights_after_loading")
+                and self.o_b_proj.weight.device.type in ("npu", "privateuseone")
+            ):
+                self.o_b_proj.process_weights_after_loading()
             if self.indexer is not None:
                 self.indexer.process_weights_after_loading()
             if self.o_a_proj.weight.device.type in ("npu", "privateuseone"):
                 self._prepare_o_a_bmm_weight()
 
     def _prepare_o_a_bmm_weight(self) -> None:
-        """Pack each output group as [input, rank] for the fused transpose BMM."""
+        """Pack each output group as [input, rank] FRACTAL_NZ for the fused transpose BMM."""
         if self._o_a_bmm_weight_prepared:
             return
         weight = self.o_a_proj.weight
         # Replace the checkpoint layout instead of retaining a second weight copy.
-        weight.data = weight.view(self.n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
+        packed = weight.view(self.n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
+        if packed.device.type in ("npu", "privateuseone") and hasattr(kernels, "format_cast_nz"):
+            weight.data = kernels.format_cast_nz(packed)
+        else:
+            weight.data = packed
         self._o_a_bmm_weight_prepared = True
 
     # -- forward ---------------------------------------------------------------
@@ -2116,6 +2125,22 @@ def _swiglu_with_clamp(x: torch.Tensor, limit: float) -> torch.Tensor:
     return kernels.silu_and_mul(x)
 
 
+_EAGER_SHARED_ACT_GROUP_INDEX_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+_EAGER_SHARED_ACT_GROUP_INDEX_CACHE_LIMIT = 256
+
+
+def _get_eager_shared_act_group_index(device: torch.device, rows: int) -> torch.Tensor:
+    key = (device, rows)
+    cached = _EAGER_SHARED_ACT_GROUP_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_EAGER_SHARED_ACT_GROUP_INDEX_CACHE) >= _EAGER_SHARED_ACT_GROUP_INDEX_CACHE_LIMIT:
+        _EAGER_SHARED_ACT_GROUP_INDEX_CACHE.pop(next(iter(_EAGER_SHARED_ACT_GROUP_INDEX_CACHE)))
+    tensor = torch.tensor([rows], dtype=torch.int64, device=device)
+    _EAGER_SHARED_ACT_GROUP_INDEX_CACHE[key] = tensor
+    return tensor
+
+
 class DeepseekV41SharedMLP(DeepseekV3MLP):
     """V4.1 shared expert: W8A8 fused MLP whose operator tail can carry the clamp.
 
@@ -2159,8 +2184,9 @@ class DeepseekV41SharedMLP(DeepseekV3MLP):
             # capture and replays read the resident storage). Eager without an
             # execution state builds it inline.
             rows = gate_up.shape[0]
-            if get_forward_context_or_none() is None:
-                group_index = torch.tensor([rows], dtype=torch.int64, device=gate_up.device)
+            ctx = get_forward_context_or_none()
+            if ctx is None or ctx.execution_state is None:
+                group_index = _get_eager_shared_act_group_index(gate_up.device, rows)
             else:
                 group_index = get_execution_buffer(
                     ("SHARED_ACT_GROUP_INDEX", gate_up.device, rows),
@@ -3374,6 +3400,9 @@ class DeepseekV41Model(nn.Module):
         self._engram_staging_executor: ThreadPoolExecutor | None = None
         self._engram_staging_stream: Any = None
         self._engram_hashes_host: torch.Tensor | None = None
+        self._engram_eager_hashes_host: torch.Tensor | None = None
+        self._engram_eager_consumed_events: dict[int, Any] = {}
+        self._engram_eager_h2d_events: dict[int, Any] = {}
         self._engram_hash_graphs: dict[int, _EngramHashGraph] = {}
         self._engram_hash_capture_stream: Any = None
         self._engram_rows_ready: dict[int, Any] = {}
@@ -3765,6 +3794,9 @@ class DeepseekV41Model(nn.Module):
         self._engram_staging_stream = None
         self._engram_hash_capture_stream = None
         self._engram_hashes_host = None
+        self._engram_eager_hashes_host = None
+        getattr(self, "_engram_eager_consumed_events", {}).clear()
+        getattr(self, "_engram_eager_h2d_events", {}).clear()
         failures: list[str] = []
         for layer_id, layer in enumerate(self.layers):
             engram = getattr(layer, "engram", None)
@@ -4083,6 +4115,9 @@ class DeepseekV41Model(nn.Module):
         engram_mask: torch.Tensor | None = None
         global_engram_hashes: torch.Tensor | None = None
         global_engram_mask: torch.Tensor | None = None
+        eager_engram_waiters: dict[int, tuple[threading.Event, dict[int, Any]]] = {}
+        eager_engram_error: list[BaseException | None] = [None]
+        eager_engram_future: Future[None] | None = None
         if self.engram_hash is not None:
             if self.engram_offload_active and capturing_acl_graph():
                 # Offload contract: ACL-graph replay does not re-run Python, so
@@ -4126,13 +4161,92 @@ class DeepseekV41Model(nn.Module):
                     # guard => silent corruption instead of the loud capacity error, and eager
                     # per-call allocation instead of reuse).
                     graph_visible = in_acl_graph()
-                    for layer in self.layers:
-                        engram = getattr(layer, "engram", None)
-                        if engram is not None:
-                            engram.prepare_embeddings(
-                                engram_hashes[:, engram.layer_hash_index].to(torch.int64),
-                                graph_visible=graph_visible,
-                            )
+                    if self.engram_offload_active and not graph_visible and engram_hashes.device.type == "npu":
+                        engram_entries = [
+                            (lid, layer.engram)
+                            for lid, layer in enumerate(self.layers)
+                            if getattr(layer, "engram", None) is not None
+                        ]
+                        if engram_entries:
+                            device = engram_hashes.device
+                            num_engram_tokens = engram_hashes.shape[0]
+                            if self._engram_staging_executor is None:
+                                self._engram_staging_executor = ThreadPoolExecutor(
+                                    max_workers=1, thread_name_prefix="engram-staging"
+                                )
+                                self._engram_staging_stream = torch.npu.Stream(device=device)
+                            if (
+                                self._engram_eager_hashes_host is None
+                                or self._engram_eager_hashes_host.shape[0] < num_engram_tokens
+                                or self._engram_eager_hashes_host.shape[1:] != engram_hashes.shape[1:]
+                                or self._engram_eager_hashes_host.dtype != engram_hashes.dtype
+                            ):
+                                self._engram_staging_stream.synchronize()
+                                cap = max(num_engram_tokens, 4096)
+                                self._engram_eager_hashes_host = torch.empty(
+                                    (cap, *engram_hashes.shape[1:]),
+                                    dtype=engram_hashes.dtype,
+                                    device="cpu",
+                                    pin_memory=True,
+                                )
+                            for _, engram in engram_entries:
+                                engram.embed_tokens._ensure_host_buffers(num_engram_tokens, graph_visible=False)
+                            caller_stream = torch.npu.current_stream(device)
+                            hashes_ready = caller_stream.record_event()
+                            host_hashes_slice = self._engram_eager_hashes_host[:num_engram_tokens]
+                            prev_consumed_map = {
+                                lid: self._engram_eager_consumed_events.get(lid) for lid, _ in engram_entries
+                            }
+                            prev_h2d_map = {
+                                lid: self._engram_eager_h2d_events.get(lid) for lid, _ in engram_entries
+                            }
+                            ready_npu_events: dict[int, Any] = {}
+                            for lid, _ in engram_entries:
+                                eager_engram_waiters[lid] = (threading.Event(), ready_npu_events)
+
+                            def _run_eager_engram_staging() -> None:
+                                try:
+                                    with (
+                                        torch.inference_mode(),
+                                        torch.npu.device(device),
+                                        torch.npu.stream(self._engram_staging_stream),
+                                    ):
+                                        hashes_ready.wait(self._engram_staging_stream)
+                                        host_hashes_slice.copy_(engram_hashes, non_blocking=True)
+                                        copied = self._engram_staging_stream.record_event()
+                                        copied.synchronize()
+                                        for lid, engram in engram_entries:
+                                            prev_h2d = prev_h2d_map.get(lid)
+                                            if prev_h2d is not None:
+                                                prev_h2d.synchronize()
+                                            prev_consumed = prev_consumed_map.get(lid)
+                                            if prev_consumed is not None:
+                                                self._engram_staging_stream.wait_event(prev_consumed)
+                                            engram.begin_stage_offload(
+                                                host_hashes_slice[:, engram.layer_hash_index].to(torch.int64),
+                                                graph_visible=False,
+                                            )
+                                            engram.finish_stage_offload(graph_visible=False)
+                                            h2d_done = self._engram_staging_stream.record_event()
+                                            ready_npu_events[lid] = h2d_done
+                                            self._engram_eager_h2d_events[lid] = h2d_done
+                                            eager_engram_waiters[lid][0].set()
+                                except BaseException as exc:  # noqa: BLE001
+                                    eager_engram_error[0] = exc
+                                    raise
+                                finally:
+                                    for lock_ev, _ in eager_engram_waiters.values():
+                                        lock_ev.set()
+
+                            eager_engram_future = self._engram_staging_executor.submit(_run_eager_engram_staging)
+                    else:
+                        for layer in self.layers:
+                            engram = getattr(layer, "engram", None)
+                            if engram is not None:
+                                engram.prepare_embeddings(
+                                    engram_hashes[:, engram.layer_hash_index].to(torch.int64),
+                                    graph_visible=graph_visible,
+                                )
 
         # Expand to hc_mult identical copies; the first pre_mix is one-hot on
         # copy 0 (model.py:1258-1260).
@@ -4171,79 +4285,107 @@ class DeepseekV41Model(nn.Module):
                 )
                 self._flashcomm1_logged = True
         layers_started = perf_counter() if trace_prefill else 0.0
-        for layer_id, layer in enumerate(self.layers):
-            if (
-                draft_to_target_overlap
-                and self.engram_offload_active
-                and layer.engram is not None
-                and layer_id == self.cfg.engram_layer_ids[0]
-                and capturing_acl_graph()
-            ):
-                self._engram_rows_ready[id(metadata)].wait(torch.npu.current_stream(input_ids.device))
-            if layer_id == SWA_BOUNDED_SOURCE_LAYER and should_run_swa_bounded_replay(
-                self.cfg.enable_swa_bounded_replay, context
-            ):
-                source_finished = perf_counter() if trace_prefill else 0.0
-                if pcp_runtime is not None:
-                    hidden = pcp_runtime.plan.restore(hidden)
-                    pre_mix = pcp_runtime.plan.restore(pre_mix)
-                    positions = global_positions
-                    input_ids = global_input_ids
-                    if layer.engram is not None and global_engram_hashes is not None:
-                        engram_hashes = global_engram_hashes
-                        engram_mask = global_engram_mask
+        try:
+            for layer_id, layer in enumerate(self.layers):
+                if (
+                    draft_to_target_overlap
+                    and self.engram_offload_active
+                    and layer.engram is not None
+                    and layer_id == self.cfg.engram_layer_ids[0]
+                    and capturing_acl_graph()
+                ):
+                    self._engram_rows_ready[id(metadata)].wait(torch.npu.current_stream(input_ids.device))
+                if layer_id == SWA_BOUNDED_SOURCE_LAYER and should_run_swa_bounded_replay(
+                    self.cfg.enable_swa_bounded_replay, context
+                ):
+                    source_finished = perf_counter() if trace_prefill else 0.0
+                    if pcp_runtime is not None:
+                        hidden = pcp_runtime.plan.restore(hidden)
+                        pre_mix = pcp_runtime.plan.restore(pre_mix)
+                        positions = global_positions
+                        input_ids = global_input_ids
+                        if layer.engram is not None and global_engram_hashes is not None:
+                            engram_hashes = global_engram_hashes
+                            engram_mask = global_engram_mask
+                    if aux_hidden_buffer is not None and aux_capture.should_capture(layer_id):
+                        captured = hidden.mean(dim=1)
+                        if sp_metadata is not None:
+                            captured = sp_all_gather(captured, sp_metadata)
+                        aux_capture.capture_layer(layer_id, captured, None, aux_hidden_buffer)
+                    waiter = eager_engram_waiters.get(layer_id)
+                    if waiter is not None:
+                        ready_lock, ready_npu_map = waiter
+                        ready_lock.wait()
+                        if eager_engram_error[0] is not None:
+                            raise eager_engram_error[0]
+                        npu_ev = ready_npu_map.get(layer_id)
+                        if npu_ev is not None:
+                            torch.npu.current_stream(input_ids.device).wait_event(npu_ev)
+                    consumers_started = perf_counter() if trace_prefill else 0.0
+                    result = run_swa_bounded_layers(
+                        self,
+                        context,
+                        hidden,
+                        pre_mix,
+                        positions,
+                        input_ids,
+                        aux_hidden_buffer,
+                        sp_metadata,
+                        engram_hashes,
+                        engram_mask,
+                    )
+                    elapsed = perf_counter() - started if trace_prefill else 0.0
+                    if elapsed >= 0.5:
+                        logger.info(
+                            "PCP model phase timing dp=%d cp=%d rows=%s prep_ms=%.1f "
+                            "source_ms=%.1f restore_submit_ms=%.1f consumers_ms=%.1f wall_ms=%.1f",
+                            self.cfg.dp_rank,
+                            self.cfg.cp_rank,
+                            metadata.dp_execution_token_counts,
+                            (layers_started - started) * 1000,
+                            (source_finished - layers_started) * 1000,
+                            (consumers_started - source_finished) * 1000,
+                            (started + elapsed - consumers_started) * 1000,
+                            elapsed * 1000,
+                        )
+                    return result
                 if aux_hidden_buffer is not None and aux_capture.should_capture(layer_id):
                     captured = hidden.mean(dim=1)
+                    if pcp_runtime is not None:
+                        captured = pcp_runtime.plan.restore(captured)
                     if sp_metadata is not None:
                         captured = sp_all_gather(captured, sp_metadata)
                     aux_capture.capture_layer(layer_id, captured, None, aux_hidden_buffer)
-                consumers_started = perf_counter() if trace_prefill else 0.0
-                result = run_swa_bounded_layers(
-                    self,
-                    context,
+                waiter = eager_engram_waiters.get(layer_id)
+                if waiter is not None:
+                    ready_lock, ready_npu_map = waiter
+                    ready_lock.wait()
+                    if eager_engram_error[0] is not None:
+                        raise eager_engram_error[0]
+                    npu_ev = ready_npu_map.get(layer_id)
+                    if npu_ev is not None:
+                        torch.npu.current_stream(input_ids.device).wait_event(npu_ev)
+                layer_cos_sin_cache = self._layer_rope_cache(self.csa2_plan.mode(layer_id))
+                hidden, pre_mix = layer(
                     hidden,
-                    pre_mix,
                     positions,
+                    layer_cos_sin_cache,
                     input_ids,
-                    aux_hidden_buffer,
-                    sp_metadata,
+                    pre_mix,
                     engram_hashes,
                     engram_mask,
+                    sp_metadata=sp_metadata,
                 )
-                elapsed = perf_counter() - started if trace_prefill else 0.0
-                if elapsed >= 0.5:
-                    logger.info(
-                        "PCP model phase timing dp=%d cp=%d rows=%s prep_ms=%.1f "
-                        "source_ms=%.1f restore_submit_ms=%.1f consumers_ms=%.1f wall_ms=%.1f",
-                        self.cfg.dp_rank,
-                        self.cfg.cp_rank,
-                        metadata.dp_execution_token_counts,
-                        (layers_started - started) * 1000,
-                        (source_finished - layers_started) * 1000,
-                        (consumers_started - source_finished) * 1000,
-                        (started + elapsed - consumers_started) * 1000,
-                        elapsed * 1000,
-                    )
-                return result
-            if aux_hidden_buffer is not None and aux_capture.should_capture(layer_id):
-                captured = hidden.mean(dim=1)
-                if pcp_runtime is not None:
-                    captured = pcp_runtime.plan.restore(captured)
-                if sp_metadata is not None:
-                    captured = sp_all_gather(captured, sp_metadata)
-                aux_capture.capture_layer(layer_id, captured, None, aux_hidden_buffer)
-            layer_cos_sin_cache = self._layer_rope_cache(self.csa2_plan.mode(layer_id))
-            hidden, pre_mix = layer(
-                hidden,
-                positions,
-                layer_cos_sin_cache,
-                input_ids,
-                pre_mix,
-                engram_hashes,
-                engram_mask,
-                sp_metadata=sp_metadata,
-            )
-            record_layer_event(layer_id)
+                if waiter is not None:
+                    self._engram_eager_consumed_events[layer_id] = torch.npu.current_stream(
+                        input_ids.device
+                    ).record_event()
+                record_layer_event(layer_id)
+        finally:
+            if eager_engram_future is not None:
+                wait_futures((eager_engram_future,))
+        if eager_engram_error[0] is not None:
+            raise eager_engram_error[0]
         # Final merge: the learned weighted sum with the LAST block's ffn_pre.
         merged = self.layers[-1].hc.hc_pre(hidden, pre_mix)
         result = self.norm(merged)
@@ -5579,6 +5721,8 @@ class DeepseekV41ForCausalLM(PyModelBase):
             "lm_head.weight",
             loader.shard(loader.load_tensor(lm_head_key), dim=0),
         )
+        if self.lm_head.weight.device.type in ("npu", "privateuseone") and hasattr(kernels, "format_cast_nz"):
+            self.lm_head.weight.data = kernels.format_cast_nz(self.lm_head.weight.data)
 
 
 # ---------------------------------------------------------------------------

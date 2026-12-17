@@ -68,8 +68,9 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                     const std::vector<std::string>& addrs,
-                    const std::vector<uint16_t>& ports) override {
-    return impl_->link_cluster(cluster_ids, addrs, ports);
+                    const std::vector<uint16_t>& ports,
+                    std::string* error = nullptr) override {
+    return impl_->link_cluster(cluster_ids, addrs, ports, error);
   };
 
   bool unlink_cluster(const std::vector<uint64_t>& cluster_ids,

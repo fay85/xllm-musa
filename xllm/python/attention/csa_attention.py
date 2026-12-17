@@ -603,18 +603,12 @@ class DsaAttentionBackend(AttentionBackend):
             "qli_metadata",
         )
         for field_name in tensor_fields:
+            p_val = getattr(persistent, field_name, None)
+            r_val = getattr(refreshed, field_name, None)
             if field_name in inplace:
-                cls._assert_graph_tensor_alias(
-                    getattr(persistent, field_name, None),
-                    getattr(refreshed, field_name, None),
-                    field_name,
-                )
-            else:
-                cls._copy_graph_tensor(
-                    getattr(persistent, field_name, None),
-                    getattr(refreshed, field_name, None),
-                    field_name,
-                )
+                cls._assert_graph_tensor_alias(p_val, r_val, field_name)
+            elif p_val is not r_val:
+                cls._copy_graph_tensor(p_val, r_val, field_name)
         for field_name, pad_value in (("ori_sparse_indices", -1), ("ori_topk_length", 0)):
             cls._copy_graph_tensor(
                 getattr(persistent, field_name, None),
@@ -626,44 +620,37 @@ class DsaAttentionBackend(AttentionBackend):
         persistent.sparse_metadata_ori_win_left = getattr(refreshed, "sparse_metadata_ori_win_left", -1)
         persistent.context_lengths_host = getattr(refreshed, "context_lengths_host", ())
 
-        if len(persistent.block_tables) != len(refreshed.block_tables):
-            raise RuntimeError("ACL graph DSA block-table layer count changed")
-        if len(persistent.slot_mappings) != len(refreshed.slot_mappings):
-            raise RuntimeError("ACL graph DSA slot-mapping layer count changed")
-        # ``dsa_metadata`` aliases one manager tensor across every layer (and
-        # cache) that shares its group, so a single (source, target) storage
-        # pair recurs once per layer. Copy each unique pair once: the remaining
-        # aliases already point at the identical storage, so their repeated
-        # ``copy_`` re-wrote the same bytes. Dedup is keyed on the
-        # (source, target) ``data_ptr`` pair and preserves first-seen order, so
-        # a target shared by several *distinct* sources is still written by
-        # every distinct source in order (last write wins, exactly as before).
-        seen_pairs: set[tuple[int, int]] = set()
-        total_entries = 0
-        skipped_entries = 0
-        for layer_id, (persistent_layer, refreshed_layer) in enumerate(
-            zip(persistent.block_tables, refreshed.block_tables, strict=True)
-        ):
-            total_entries += len(persistent_layer)
-            skipped_entries += cls._copy_graph_tensor_list(
-                persistent_layer,
-                refreshed_layer,
-                f"block_tables[{layer_id}]",
-                pad_value=-1,
-                seen=seen_pairs,
-            )
-        for layer_id, (persistent_layer, refreshed_layer) in enumerate(
-            zip(persistent.slot_mappings, refreshed.slot_mappings, strict=True)
-        ):
-            total_entries += len(persistent_layer)
-            skipped_entries += cls._copy_graph_tensor_list(
-                persistent_layer,
-                refreshed_layer,
-                f"slot_mappings[{layer_id}]",
-                pad_value=-1,
-                seen=seen_pairs,
-            )
-        _log_dsa_alias_dedup_once(total_entries, skipped_entries)
+        if persistent.block_tables is not refreshed.block_tables or persistent.slot_mappings is not refreshed.slot_mappings:
+            if len(persistent.block_tables) != len(refreshed.block_tables):
+                raise RuntimeError("ACL graph DSA block-table layer count changed")
+            if len(persistent.slot_mappings) != len(refreshed.slot_mappings):
+                raise RuntimeError("ACL graph DSA slot-mapping layer count changed")
+            seen_pairs: set[tuple[int, int]] = set()
+            total_entries = 0
+            skipped_entries = 0
+            for layer_id, (persistent_layer, refreshed_layer) in enumerate(
+                zip(persistent.block_tables, refreshed.block_tables, strict=True)
+            ):
+                total_entries += len(persistent_layer)
+                skipped_entries += cls._copy_graph_tensor_list(
+                    persistent_layer,
+                    refreshed_layer,
+                    f"block_tables[{layer_id}]",
+                    pad_value=-1,
+                    seen=seen_pairs,
+                )
+            for layer_id, (persistent_layer, refreshed_layer) in enumerate(
+                zip(persistent.slot_mappings, refreshed.slot_mappings, strict=True)
+            ):
+                total_entries += len(persistent_layer)
+                skipped_entries += cls._copy_graph_tensor_list(
+                    persistent_layer,
+                    refreshed_layer,
+                    f"slot_mappings[{layer_id}]",
+                    pad_value=-1,
+                    seen=seen_pairs,
+                )
+            _log_dsa_alias_dedup_once(total_entries, skipped_entries)
 
         if persistent.input_rope_by_ratio.keys() != refreshed.input_rope_by_ratio.keys():
             raise RuntimeError("ACL graph DSA RoPE ratio set changed")

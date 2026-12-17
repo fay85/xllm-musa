@@ -638,10 +638,20 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
                 "model.lm_head.weight",
                 loader.shard(loader.load_tensor(head_source), dim=0),
             )
+            if self.model.lm_head is not None and self.model.lm_head.weight.device.type in ("npu", "privateuseone"):
+                from xllm.python import kernels
+                if hasattr(kernels, "format_cast_nz"):
+                    self.model.lm_head.weight.data = kernels.format_cast_nz(self.model.lm_head.weight.data)
         # Low-rank markov head and the (bias-less) confidence head stay
         # replicated: the serial per-position draft sampling must not collect.
         loader.copy_replicated("model.markov_head.markov_w1.weight")
         loader.copy_replicated("model.markov_head.markov_w2.weight")
+        if self.model.markov_head.markov_w2.weight.device.type in ("npu", "privateuseone"):
+            from xllm.python import kernels
+            if hasattr(kernels, "format_cast_nz"):
+                self.model.markov_head.markov_w2.weight.data = kernels.format_cast_nz(
+                    self.model.markov_head.markov_w2.weight.data
+                )
         if self.model.confidence_head is not None:
             loader.copy_replicated("model.confidence_head.proj.weight")
             if loader.has("model.confidence_head.proj.bias"):

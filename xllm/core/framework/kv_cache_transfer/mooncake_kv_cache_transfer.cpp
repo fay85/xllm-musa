@@ -307,12 +307,16 @@ void MooncakeKVCacheTransferBase::get_cache_info(uint64_t& cluster_id,
 bool MooncakeKVCacheTransferBase::link_clusters(
     const std::vector<uint64_t>& cluster_ids,
     const std::vector<std::string>& remote_addrs,
-    const std::vector<uint16_t>& ports) {
+    const std::vector<uint16_t>& ports,
+    std::string* error) {
   if (cluster_ids.size() != ports.size()) {
+    if (error) {
+      *error = "MoonCake link endpoint and port counts differ.";
+    }
     LOG(ERROR) << "MoonCake link endpoint and port counts differ.";
     return false;
   }
-  return mooncake_te_->link_sessions(cluster_ids, remote_addrs);
+  return mooncake_te_->link_sessions(cluster_ids, remote_addrs, error);
 }
 
 bool MooncakeKVCacheTransferBase::unlink_cluster(const uint64_t& cluster_id,

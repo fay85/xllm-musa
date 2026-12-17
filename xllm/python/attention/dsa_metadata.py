@@ -31,6 +31,7 @@ backend builds it here from the same inputs.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import weakref
 from typing import Any, Sequence
 
 import torch
@@ -176,6 +177,7 @@ class DsaMetadata:
     # Absolute host context lengths per sequence row from the scheduler.
     context_lengths_host: tuple[int, ...] = ()
     qli_refresh_in_target_graph: bool = False
+    smla_refresh_in_target_graph: bool = False
 
     is_acl_graph: bool = False
 
@@ -387,6 +389,9 @@ class DsaMetadataBuilder:
         read_table_layout: str = READ_TABLE_LAYOUT_RIGHT_ALIGNED,
         *,
         async_graph_refresh: bool = False,
+        enable_c4_c128_positions: bool = True,
+        skip_graph_token_slots: bool = False,
+        skip_graph_kv_cu_seq_lens: bool = False,
     ) -> None:
         if read_table_layout not in (READ_TABLE_LAYOUT_RIGHT_ALIGNED, READ_TABLE_LAYOUT_RING):
             raise ValueError(
@@ -401,11 +406,79 @@ class DsaMetadataBuilder:
         # the DeepSeek-V4.1 backend whose readers need every column addressed.
         self.read_table_layout = read_table_layout
         self.async_graph_refresh = async_graph_refresh
+        self.enable_c4_c128_positions = enable_c4_c128_positions
+        self.skip_graph_token_slots = skip_graph_token_slots
+        self.skip_graph_kv_cu_seq_lens = skip_graph_kv_cu_seq_lens
         self._pinned_uploads: dict[tuple[torch.device, torch.dtype, torch.Size], list[tuple[torch.Tensor, Any]]] = {}
+        self._batch_upload_slots: list[tuple[Any, dict[tuple[torch.device, torch.dtype, torch.Size], list[torch.Tensor]], dict[tuple[torch.device, torch.dtype, torch.Size], int]]] = []
+        self._active_upload_slot: tuple[Any, dict[tuple[torch.device, torch.dtype, torch.Size], list[torch.Tensor]], dict[tuple[torch.device, torch.dtype, torch.Size], int]] | None = None
+        self._group_dst_cache: dict[tuple[int, int], tuple[list[torch.Tensor | None], list[torch.Tensor | None]]] = {}
+        self._bt_filled_dims: dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], int, int]] = {}
+
+    def _acquire_upload_slot(self) -> tuple[Any, dict[tuple[torch.device, torch.dtype, torch.Size], list[torch.Tensor]], dict[tuple[torch.device, torch.dtype, torch.Size], int]]:
+        for event, buffers, used in self._batch_upload_slots:
+            if event.query():
+                used.clear()
+                return (event, buffers, used)
+        slot = (torch.npu.Event(), {}, {})
+        self._batch_upload_slots.append(slot)
+        return slot
 
     def _copy_to_destination(self, dst: torch.Tensor, source: torch.Tensor, *, non_blocking: bool = True) -> None:
-        if not (self.async_graph_refresh and non_blocking and source.device.type == "cpu" and dst.device.type == "npu"):
+        if not (non_blocking and source.device.type == "cpu" and dst.device.type == "npu"):
             dst.copy_(source, non_blocking=non_blocking)
+            return
+        slot = self._active_upload_slot
+        if slot is not None:
+            _, buffers, used = slot
+            if source.ndim == 1:
+                n = source.shape[0]
+                if n == 0:
+                    return
+                cap = 64 if n <= 64 else (1 << (n - 1).bit_length())
+                key = (dst.device, source.dtype, torch.Size((cap,)))
+                buf_list = buffers.setdefault(key, [])
+                idx = used.get(key, 0)
+                if idx < len(buf_list):
+                    staged = buf_list[idx]
+                else:
+                    staged = torch.empty((cap,), dtype=source.dtype, device="cpu", pin_memory=True)
+                    buf_list.append(staged)
+                used[key] = idx + 1
+                view = staged[:n]
+                view.copy_(source)
+                dst.copy_(view, non_blocking=True)
+                return
+            key = (dst.device, source.dtype, source.shape)
+            buf_list = buffers.setdefault(key, [])
+            idx = used.get(key, 0)
+            if idx < len(buf_list):
+                staged = buf_list[idx]
+            else:
+                staged = torch.empty(source.shape, dtype=source.dtype, device="cpu", pin_memory=True)
+                buf_list.append(staged)
+            used[key] = idx + 1
+            staged.copy_(source)
+            dst.copy_(staged, non_blocking=True)
+            return
+        if source.ndim == 1:
+            n = source.shape[0]
+            if n == 0:
+                return
+            cap = 64 if n <= 64 else (1 << (n - 1).bit_length())
+            key = (dst.device, source.dtype, torch.Size((cap,)))
+            uploads = self._pinned_uploads.setdefault(key, [])
+            for staged, completed in uploads:
+                if completed.query():
+                    break
+            else:
+                staged = torch.empty((cap,), dtype=source.dtype, device="cpu", pin_memory=True)
+                completed = torch.npu.Event()
+                uploads.append((staged, completed))
+            view = staged[:n]
+            view.copy_(source)
+            dst.copy_(view, non_blocking=True)
+            completed.record(torch.npu.current_stream(dst.device))
             return
         # Reuse a staging allocation only after its preceding H2D completes.
         # Shape alone is insufficient: several fields with the same shape can
@@ -458,6 +531,57 @@ class DsaMetadataBuilder:
         assertion. ``None`` allocates fresh storage for eager execution and
         graph capture.
         """
+        use_batch_slot = (
+            dst is not None
+            and self.async_graph_refresh
+            and getattr(dst.seq_lens, "device", None) is not None
+            and dst.seq_lens.device.type == "npu"
+            and self._active_upload_slot is None
+        )
+        upload_slot = self._acquire_upload_slot() if use_batch_slot else None
+        if upload_slot is not None:
+            self._active_upload_slot = upload_slot
+        try:
+            return self._build_impl(
+                multi_block_tables=multi_block_tables,
+                kv_seq_lens=kv_seq_lens,
+                q_seq_lens=q_seq_lens,
+                positions=positions,
+                dsa_cos_sin=dsa_cos_sin,
+                is_prefill=is_prefill,
+                is_chunked_prefill=is_chunked_prefill,
+                new_cache_slots=new_cache_slots,
+                enable_graph=enable_graph,
+                graph_block_table_capacity_cols=graph_block_table_capacity_cols,
+                max_query_len=max_query_len,
+                max_seq_len=max_seq_len,
+                group_limit=group_limit,
+                swa_device_ctx_lens=swa_device_ctx_lens,
+                dst=dst,
+            )
+        finally:
+            if upload_slot is not None:
+                self._active_upload_slot = None
+                upload_slot[0].record(torch.npu.current_stream(dst.seq_lens.device))
+
+    def _build_impl(
+        self,
+        multi_block_tables: Sequence[torch.Tensor],
+        kv_seq_lens: Sequence[int],
+        q_seq_lens: Sequence[int] | None,
+        positions: torch.Tensor,
+        dsa_cos_sin: torch.Tensor | None,
+        is_prefill: bool,
+        is_chunked_prefill: bool,
+        new_cache_slots: Sequence[int] | None = None,
+        enable_graph: bool = False,
+        graph_block_table_capacity_cols: int = 0,
+        max_query_len: int = 0,
+        max_seq_len: int = 0,
+        group_limit: int | None = None,
+        swa_device_ctx_lens: torch.Tensor | None = None,
+        dst: DsaMetadata | None = None,
+    ) -> DsaMetadata:
         batch_size = len(kv_seq_lens)
         if q_seq_lens is None or len(q_seq_lens) != batch_size:
             if is_prefill or is_chunked_prefill:
@@ -481,7 +605,11 @@ class DsaMetadataBuilder:
             dsa.cos_table = cos_sin_chunks[0].contiguous()
             dsa.sin_table = cos_sin_chunks[1].contiguous()
         if positions is not None and positions.numel() > 0:
-            self._build_positions(dsa, kv_seq_lens, q_lens, enable_graph, dst=dst)
+            if self.enable_c4_c128_positions:
+                self._build_positions(dsa, kv_seq_lens, q_lens, enable_graph, dst=dst)
+            elif dst is not None:
+                dsa.c4_pad_positions = dst.c4_pad_positions
+                dsa.c128_pad_positions = dst.c128_pad_positions
         if dst is not None and self._start_pos_dst_ok(dst, dsa):
             # ``out=`` writes the captured buffer and leaves the value identical
             # to the allocating ``(a - b).to(int32)`` on int32 operands.
@@ -528,19 +656,75 @@ class DsaMetadataBuilder:
         max_seq_len: int,
         dst: DsaMetadata | None = None,
     ) -> DsaMetadata:
-        device = torch.device("cpu")
-        kv = torch.tensor(kv_seq_lens, dtype=torch.int32, device=device)
-        q = torch.tensor(q_lens, dtype=torch.int32, device=device)
-        zeros_prefix = torch.zeros(1, dtype=torch.int32, device=device)
-        actual_seq_lengths_query = torch.cat([zeros_prefix, q.cumsum(0).to(torch.int32)])
-        kv_cu = torch.cat([zeros_prefix, kv.cumsum(0).to(torch.int32)])
-        max_kv = kv.max().to(torch.int32) if kv.numel() else torch.zeros(1, dtype=torch.int32, device=device)
-        max_q = q.max().to(torch.int32) if q.numel() else torch.zeros(1, dtype=torch.int32, device=device)
-        max_query_len = max(int(max_query_len), max((int(value) for value in q_lens), default=0))
-        max_seq_len = max(
-            int(max_seq_len),
-            max((int(value) for value in kv_seq_lens), default=0),
-        )
+        kv_vals = [int(v) for v in kv_seq_lens]
+        q_tuple = tuple(int(v) for v in q_lens)
+        max_kv_val = max(kv_vals, default=0)
+        max_q_val = max(q_tuple, default=0)
+        max_query_len = max(int(max_query_len), max_q_val)
+        max_seq_len = max(int(max_seq_len), max_kv_val)
+        kv = torch.tensor(kv_vals, dtype=torch.int32)
+        if (
+            dst is not None
+            and self.async_graph_refresh
+            and dst.query_lengths_host == q_tuple
+            and dst.seq_lens.shape == kv.shape
+            and dst.seq_lens.dtype == torch.int32
+            and dst.actual_seq_lengths_kv.data_ptr() == dst.seq_lens.data_ptr()
+            and (
+                self.skip_graph_kv_cu_seq_lens
+                or (
+                    dst.kv_cu_seq_lens.shape == (len(kv_vals) + 1,)
+                    and dst.max_seqlen_kv.shape == (torch.Size(()) if kv_vals else torch.Size((1,)))
+                )
+            )
+        ):
+            self._copy_to_destination(dst.seq_lens, kv)
+            if not self.skip_graph_kv_cu_seq_lens:
+                kv_cu_vals = [0]
+                acc = 0
+                for v in kv_vals:
+                    acc += v
+                    kv_cu_vals.append(acc)
+                kv_cu = torch.tensor(kv_cu_vals, dtype=torch.int32)
+                max_kv = torch.tensor(max_kv_val, dtype=torch.int32) if kv_vals else torch.zeros(1, dtype=torch.int32)
+                self._copy_to_destination(dst.kv_cu_seq_lens, kv_cu)
+                self._copy_to_destination(dst.max_seqlen_kv, max_kv)
+            dst.max_query_len = max_query_len
+            dst.max_seq_len = max_seq_len
+            dst.layer_id = -1
+            return DsaMetadata(
+                layer_id=-1,
+                seq_lens=dst.seq_lens,
+                seq_lens_q=dst.seq_lens_q,
+                actual_seq_lengths_kv=dst.seq_lens,
+                actual_seq_lengths_query=dst.actual_seq_lengths_query,
+                kv_cu_seq_lens=dst.kv_cu_seq_lens,
+                max_seqlen_kv=dst.max_seqlen_kv,
+                max_seqlen_q=dst.max_seqlen_q,
+                max_query_len=max_query_len,
+                max_seq_len=max_seq_len,
+                input_positions=torch.empty(0),
+                c4_pad_positions=torch.empty(0, dtype=torch.int64),
+                c128_pad_positions=torch.empty(0, dtype=torch.int64),
+                start_pos=torch.empty(0),
+                query_lengths_host=q_tuple,
+                context_lengths_host=tuple(kv_vals),
+            )
+        kv_cu_vals = [0]
+        acc = 0
+        for v in kv_vals:
+            acc += v
+            kv_cu_vals.append(acc)
+        kv_cu = torch.tensor(kv_cu_vals, dtype=torch.int32)
+        max_kv = torch.tensor(max_kv_val, dtype=torch.int32) if kv_vals else torch.zeros(1, dtype=torch.int32)
+        q_cu_vals = [0]
+        acc = 0
+        for v in q_tuple:
+            acc += v
+            q_cu_vals.append(acc)
+        q = torch.tensor(q_tuple, dtype=torch.int32)
+        actual_seq_lengths_query = torch.tensor(q_cu_vals, dtype=torch.int32)
+        max_q = torch.tensor(max_q_val, dtype=torch.int32) if q_tuple else torch.zeros(1, dtype=torch.int32)
         if dst is not None and self._seq_lengths_dst_ok(
             dst,
             kv,
@@ -659,33 +843,31 @@ class DsaMetadataBuilder:
         c128_positions: list[int] = []
         for seq, kv_len in enumerate(kv_seq_lens):
             q_len = min(q_lens[seq], kv_len)
+            if q_len <= 0:
+                continue
             start_pos = kv_len - q_len
-            for i in range(q_len):
-                pos = start_pos + i
-                next_pos = pos + 1
-                if next_pos % 4 == 0:
-                    c4_positions.append(next_pos - 4)
-                if next_pos % 128 == 0:
-                    c128_positions.append(next_pos - 128)
+            # next_pos in [start_pos + 1, kv_len]; next_pos % r == 0 -> value = next_pos - r
+            first_c4 = ((start_pos + 4) // 4) * 4
+            if first_c4 <= kv_len:
+                c4_positions.extend(range(first_c4 - 4, kv_len - 3, 4))
+            first_c128 = ((start_pos + 128) // 128) * 128
+            if first_c128 <= kv_len:
+                c128_positions.extend(range(first_c128 - 128, kv_len - 127, 128))
+
+        pos_dtype = dsa.input_positions.dtype
 
         def _pad(positions: list[int], ratio: int) -> torch.Tensor:
-            if enable_graph:
-                # Graph mode pads to total_tokens so the tensor address is stable
-                # across bucket sizes. C++ vector::resize() zero-fills the tail.
-                out = torch.zeros(total_tokens, dtype=dsa.input_positions.dtype)
-                for idx, p in enumerate(positions):
-                    out[idx] = p
-                return out
-            # Non-graph: resize to min(total_tokens, total_tokens//ratio + batch_size)
-            # with 0 padding, matching C++ dsa_metadata_builder.cpp:717
-            # (c4_target = min(num_tokens, num_tokens/4 + batch_size)).
-            batch_size = len(kv_seq_lens)
-            target = min(total_tokens, total_tokens // ratio + batch_size)
-            out = torch.zeros(target, dtype=dsa.input_positions.dtype)
-            for idx, p in enumerate(positions):
-                if idx >= target:
-                    break
-                out[idx] = p
+            target = (
+                total_tokens
+                if enable_graph
+                else min(total_tokens, total_tokens // ratio + len(kv_seq_lens))
+            )
+            vals = positions[:target]
+            if len(vals) == target:
+                return torch.tensor(vals, dtype=pos_dtype)
+            out = torch.zeros(target, dtype=pos_dtype)
+            if vals:
+                out[: len(vals)] = torch.tensor(vals, dtype=pos_dtype)
             return out
 
         dsa.c4_pad_positions = self._write_positions(dst, "c4_pad_positions", _pad(c4_positions, 4))
@@ -768,14 +950,23 @@ class DsaMetadataBuilder:
         dst_bt: list[torch.Tensor | None] = [None] * manager_num
         dst_slots: list[torch.Tensor | None] = [None] * manager_num
         if dst is not None:
-            for m in range(manager_num):
-                dst_bt[m], dst_slots[m] = self._find_group_dst(dst, m)
+            cache_key = (id(dst), manager_num)
+            cached_dst = self._group_dst_cache.get(cache_key)
+            if cached_dst is not None:
+                dst_bt, dst_slots = cached_dst
+            else:
+                for m in range(manager_num):
+                    dst_bt[m], dst_slots[m] = self._find_group_dst(dst, m)
+                if len(self._group_dst_cache) < 64:
+                    self._group_dst_cache[cache_key] = (dst_bt, dst_slots)
 
         proc_bt: list[torch.Tensor] = [torch.empty(0)] * manager_num
         proc_slots: list[torch.Tensor] = [torch.empty(0)] * manager_num
+        all_bt_inplace = dst is not None and len(getattr(dst, "block_tables", ())) == len(self.caches_info)
+        all_slots_inplace = dst is not None and len(getattr(dst, "slot_mappings", ())) == len(self.caches_info)
         for m in range(manager_num):
             gi = groups[m]
-            proc_bt[m], proc_slots[m] = self._process_group(
+            bt_m, slots_m = self._process_group(
                 active[gi.cache_type],
                 gi,
                 ctx_lens,
@@ -789,6 +980,17 @@ class DsaMetadataBuilder:
                 dst_bt=dst_bt[m],
                 dst_slots=dst_slots[m],
             )
+            proc_bt[m] = bt_m
+            proc_slots[m] = slots_m
+            if bt_m is not dst_bt[m]:
+                all_bt_inplace = False
+            if slots_m is not dst_slots[m]:
+                all_slots_inplace = False
+
+        if all_bt_inplace and all_slots_inplace and dst is not None:
+            dsa.block_tables = dst.block_tables
+            dsa.slot_mappings = dst.slot_mappings
+            return
 
         n_layers = len(self.caches_info)
         dsa.block_tables = [[] for _ in range(n_layers)]
@@ -921,62 +1123,95 @@ class DsaMetadataBuilder:
         dst_bt: torch.Tensor | None = None,
         dst_slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        committed_rows = 0
-        for seq in range(batch_size):
-            ctx_len = int(ctx_lens[seq])
-            q_len = max(0, min(int(q_lens[seq]), ctx_len))
-            prev_ctx_len = ctx_len - q_len
-            committed_rows += ctx_len // ratio - prev_ctx_len // ratio
-
-        out_slot_rows = max(graph_slot_capacity, committed_rows) if graph_slot_capacity > 0 else committed_rows
-        use_dst_slots = self._slot_dst_ok(dst_slots, raw_bt, out_slot_rows)
-        slots_list = [-1] * out_slot_rows
-        semantic_cols = int(raw_bt.size(1))
-        # Host planning reuses each block ID for many tokens. Read the table
-        # once instead of issuing a Tensor select/item pair for every slot.
-        block_ids = raw_bt.tolist() if committed_rows else []
-
-        def slot_for_compressed_index(seq: int, compressed_idx: int) -> int:
-            if seq >= len(block_ids) or semantic_cols <= 0:
-                return -1
-            block_idx = compressed_idx // physical_dim
-            if block_idx >= semantic_cols:
-                return -1
-            block_id = int(block_ids[seq][block_idx])
-            if block_id < 0:
-                return -1
-            block_offset = compressed_idx % physical_dim
-            return block_id * physical_dim + block_offset
-
-        write_idx = 0
-        for seq in range(batch_size):
-            ctx_len = int(ctx_lens[seq])
-            q_len = max(0, min(int(q_lens[seq]), ctx_len))
-            prev_ctx_len = ctx_len - q_len
-            prev_committed = prev_ctx_len // ratio
-            committed = ctx_len // ratio
-            new_committed = committed - prev_committed
-            for i in range(new_committed):
-                slots_list[write_idx] = slot_for_compressed_index(seq, prev_committed + i)
-                write_idx += 1
-        if use_dst_slots:
+        if (
+            self.skip_graph_token_slots
+            and graph_slot_capacity > 0
+            and dst_slots is not None
+            and self._slot_dst_ok(dst_slots, raw_bt, graph_slot_capacity)
+        ):
+            # CSA2 graph replay computes TOKEN-group scatter slots on-device
+            # from the persistent block table, so host slot planning and H2D
+            # upload are unused.
             out_slots = dst_slots
-            self._copy_to_destination(out_slots, torch.tensor(slots_list, dtype=torch.int32))
         else:
-            out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
+            committed_rows = 0
+            for seq in range(batch_size):
+                ctx_len = int(ctx_lens[seq])
+                q_len = max(0, min(int(q_lens[seq]), ctx_len))
+                prev_ctx_len = ctx_len - q_len
+                committed_rows += ctx_len // ratio - prev_ctx_len // ratio
+
+            out_slot_rows = max(graph_slot_capacity, committed_rows) if graph_slot_capacity > 0 else committed_rows
+            use_dst_slots = self._slot_dst_ok(dst_slots, raw_bt, out_slot_rows)
+            slots_list = [-1] * out_slot_rows
+            semantic_cols = int(raw_bt.size(1))
+            # Host planning reuses each block ID for many tokens. Read the table
+            # once instead of issuing a Tensor select/item pair for every slot.
+            block_ids = (
+                (raw_bt if raw_bt.device.type == "cpu" else raw_bt.cpu()).numpy()
+                if committed_rows
+                else None
+            )
+            num_bt_rows = int(block_ids.shape[0]) if block_ids is not None else 0
+
+            def slot_for_compressed_index(seq: int, compressed_idx: int) -> int:
+                if seq >= num_bt_rows or semantic_cols <= 0:
+                    return -1
+                block_idx = compressed_idx // physical_dim
+                if block_idx >= semantic_cols:
+                    return -1
+                block_id = int(block_ids[seq, block_idx])
+                if block_id < 0:
+                    return -1
+                block_offset = compressed_idx % physical_dim
+                return block_id * physical_dim + block_offset
+
+            write_idx = 0
+            for seq in range(batch_size):
+                ctx_len = int(ctx_lens[seq])
+                q_len = max(0, min(int(q_lens[seq]), ctx_len))
+                prev_ctx_len = ctx_len - q_len
+                prev_committed = prev_ctx_len // ratio
+                committed = ctx_len // ratio
+                new_committed = committed - prev_committed
+                for i in range(new_committed):
+                    slots_list[write_idx] = slot_for_compressed_index(seq, prev_committed + i)
+                    write_idx += 1
+            slots_cpu = torch.tensor(slots_list, dtype=torch.int32)
+            if use_dst_slots:
+                out_slots = dst_slots
+                self._copy_to_destination(out_slots, slots_cpu)
+            elif raw_bt.device.type == "npu":
+                out_slots = torch.empty(slots_cpu.shape, dtype=torch.int32, device=raw_bt.device)
+                self._copy_to_destination(out_slots, slots_cpu)
+            else:
+                out_slots = slots_cpu.to(raw_bt.device)
 
         out_bt = raw_bt
         if graph_slot_capacity > 0 and graph_block_table_capacity_cols > 0:
             cap = max(graph_block_table_capacity_cols, int(raw_bt.size(1)))
             if self._block_table_dst_ok(dst_bt, raw_bt, batch_size, cap):
                 out_bt = dst_bt
-                out_bt.fill_(-1)
                 rows = min(batch_size, int(raw_bt.size(0)))
                 copy_cols = min(int(raw_bt.size(1)), cap)
                 if rows > 0 and copy_cols > 0:
                     self._copy_to_destination(
                         out_bt[:rows, :copy_cols], raw_bt[:rows, :copy_cols], non_blocking=self.async_graph_refresh
                     )
+                bt_key = (id(out_bt), out_bt.data_ptr())
+                prev_entry = self._bt_filled_dims.get(bt_key)
+                if prev_entry is None or prev_entry[0]() is not out_bt:
+                    if copy_cols < cap and rows > 0:
+                        out_bt[:rows, copy_cols:].fill_(-1)
+                    if rows < out_bt.size(0):
+                        out_bt[rows:].fill_(-1)
+                else:
+                    _, prev_rows, prev_cols = prev_entry
+                    if copy_cols < prev_cols and rows > 0:
+                        out_bt[:rows, copy_cols:prev_cols].fill_(-1)
+                    if rows < prev_rows:
+                        out_bt[rows:prev_rows].fill_(-1)
+                self._bt_filled_dims[bt_key] = (weakref.ref(out_bt), rows, copy_cols)
             else:
                 out_bt = self._pad_block_table(raw_bt, batch_size, cap, -1)
         return out_bt, out_slots
@@ -1030,26 +1265,39 @@ class DsaMetadataBuilder:
                 slots_list[:query_total_tokens] = [int(slot) for slot in new_cache_slots]
                 write_idx = query_total_tokens
             else:
-                block_ids = raw_bt.tolist() if query_total_tokens else []
+                block_ids = (
+                    (raw_bt if raw_bt.device.type == "cpu" else raw_bt.cpu()).numpy()
+                    if query_total_tokens
+                    else None
+                )
+                num_bt_rows = int(block_ids.shape[0]) if block_ids is not None else 0
                 for seq in range(batch_size):
                     ctx_len = int(ctx_lens[seq])
                     q_len = max(0, min(int(q_lens[seq]), ctx_len))
-                    if seq >= raw_bt.size(0):
+                    if seq >= num_bt_rows or semantic_cols <= 0:
                         write_idx += q_len
                         continue
-                    q_start = ctx_len - q_len
-                    for i in range(q_len):
-                        pos = q_start + i
-                        if semantic_cols > 0:
-                            block_id = int(block_ids[seq][(pos // block_size) % semantic_cols])
-                            if block_id >= 0:
-                                slots_list[write_idx] = block_id * block_size + pos % block_size
-                        write_idx += 1
+                    pos = ctx_len - q_len
+                    rem = q_len
+                    while rem > 0:
+                        blk_off = pos % block_size
+                        step = min(rem, block_size - blk_off)
+                        block_id = int(block_ids[seq, (pos // block_size) % semantic_cols])
+                        if block_id >= 0:
+                            base = block_id * block_size + blk_off
+                            slots_list[write_idx : write_idx + step] = range(base, base + step)
+                        write_idx += step
+                        pos += step
+                        rem -= step
+            slots_cpu = torch.tensor(slots_list, dtype=torch.int32)
             if use_dst_slots:
                 out_slots = dst_slots
-                self._copy_to_destination(out_slots, torch.tensor(slots_list, dtype=torch.int32))
+                self._copy_to_destination(out_slots, slots_cpu)
+            elif raw_bt.device.type == "npu":
+                out_slots = torch.empty(slots_cpu.shape, dtype=torch.int32, device=raw_bt.device)
+                self._copy_to_destination(out_slots, slots_cpu)
             else:
-                out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
+                out_slots = slots_cpu.to(raw_bt.device)
 
         # Rebuild the read-side block table with the SWA ring semantics.
         #
@@ -1090,7 +1338,19 @@ class DsaMetadataBuilder:
         if graph_slot_capacity > 0 and graph_block_table_capacity_cols > 0:
             storage_cols = max(graph_block_table_capacity_cols, int(raw_bt.size(1)))
             max_dst_len = max(max_dst_len, storage_cols)
-        if self._block_table_dst_ok(dst_bt, raw_bt, batch_size, max_dst_len):
+        rows = min(batch_size, int(raw_bt.size(0)))
+        ring_reuses_dst = (
+            self.read_table_layout == READ_TABLE_LAYOUT_RING
+            and self._block_table_dst_ok(dst_bt, raw_bt, batch_size, max_dst_len)
+        )
+        if ring_reuses_dst:
+            new_bt = dst_bt
+            if rows < new_bt.size(0) or max_dst_len == 0 or semantic_cols == 0:
+                if rows == 0 or max_dst_len == 0 or semantic_cols == 0:
+                    new_bt.fill_(-1)
+                else:
+                    new_bt[rows:].fill_(-1)
+        elif self._block_table_dst_ok(dst_bt, raw_bt, batch_size, max_dst_len):
             new_bt = dst_bt
             new_bt.fill_(-1)
         else:
@@ -1100,14 +1360,22 @@ class DsaMetadataBuilder:
                 dtype=torch.int32,
                 device=raw_bt.device,
             )
-        rows = min(batch_size, int(raw_bt.size(0)))
         if self.read_table_layout == READ_TABLE_LAYOUT_RING:
             if rows > 0 and max_dst_len > 0 and semantic_cols > 0:
-                # Vectorized equivalent of a NAIVE per-column ring fill: filling
-                # `max_dst_len` columns (up to the graph storage width) with one
-                # device op each on every forward would cost ~151x-2141x more.
-                cols = torch.arange(max_dst_len, device=raw_bt.device) % semantic_cols
-                self._copy_to_destination(new_bt[:rows], raw_bt[:rows, cols], non_blocking=self.async_graph_refresh)
+                if semantic_cols == 1:
+                    src_ring = raw_bt[:rows, :1].expand(rows, max_dst_len)
+                else:
+                    cols_cache = getattr(self, "_ring_cols_cache", None)
+                    if cols_cache is None:
+                        cols_cache = {}
+                        self._ring_cols_cache = cols_cache
+                    ckey = (raw_bt.device, max_dst_len, semantic_cols)
+                    cols = cols_cache.get(ckey)
+                    if cols is None:
+                        cols = torch.arange(max_dst_len, dtype=torch.int64, device=raw_bt.device) % semantic_cols
+                        cols_cache[ckey] = cols
+                    src_ring = raw_bt[:rows].index_select(1, cols)
+                self._copy_to_destination(new_bt[:rows], src_ring, non_blocking=self.async_graph_refresh)
         else:
             for s in range(batch_size):
                 if s >= raw_bt.size(0):

@@ -31,7 +31,9 @@ logic:
 from __future__ import annotations
 
 import os
+import threading
 from bisect import bisect_left
+from contextlib import contextmanager
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -1740,7 +1742,8 @@ class DecodeAclGraphRunner(BaseRunner):
             )
 
         if first_capture or not self.supports_draft_to_target_overlap:
-            fill_graph_inputs()
+            with self._batched_metadata_staging(self.device):
+                fill_graph_inputs()
 
         prepare_context = ForwardContext(
             self.attention_backend,
@@ -1771,7 +1774,8 @@ class DecodeAclGraphRunner(BaseRunner):
                 # the draft is still running. The closure retains its sources
                 # until all copies have been submitted.
                 if self.supports_draft_to_target_overlap:
-                    fill_graph_inputs()
+                    with self._batched_metadata_staging(self.device):
+                        fill_graph_inputs()
                 self.attention_backend.prepare(entry.static_metadata, graph_mode=True)
                 refresh_dsa = getattr(
                     self.attention_backend,
@@ -2693,25 +2697,32 @@ class DecodeAclGraphRunner(BaseRunner):
                 static_metadata.linear_state_indices[batch_size:].zero_()
         if static_metadata.engram_lookback_token_ids is not None:
             history = static_metadata.engram_lookback_token_ids
-            history.fill_(-1)
             source_history = getattr(metadata, "engram_lookback_token_ids", None)
             if source_history is not None:
                 if source_history.ndim != 2 or source_history.shape[1] != history.shape[1]:
                     raise ValueError("Engram lookback depth does not match the captured graph buffer")
                 if source_history.shape[0] > history.shape[0]:
                     raise ValueError("Engram lookback batch exceeds the captured graph batch")
-                history[: source_history.shape[0]].copy_(source_history)
+                n_hist = source_history.shape[0]
+                history[:n_hist].copy_(source_history)
+                if n_hist < history.shape[0]:
+                    history[n_hist:].fill_(-1)
+            else:
+                history.fill_(-1)
             history_positions = static_metadata.engram_lookback_positions
-            history_positions.fill_(-1)
             source_positions = getattr(metadata, "engram_lookback_positions", None)
             if source_positions is not None:
                 if source_history is None or source_positions.shape != (source_history.shape[0],):
                     raise ValueError("Engram lookback positions must contain one position per history row")
-                history_positions[: source_positions.numel()].copy_(source_positions)
+                n_pos = source_positions.numel()
+                history_positions[:n_pos].copy_(source_positions)
+                if n_pos < history_positions.numel():
+                    history_positions[n_pos:].fill_(-1)
+            else:
+                history_positions.fill_(-1)
         src_accepted = getattr(metadata, "num_accepted_tokens", None)
         static_accepted = static_metadata.num_accepted_tokens
         if static_accepted is not None:
-            static_accepted.fill_(1)
             if not static_metadata.is_dummy and src_accepted is None:
                 raise RuntimeError("accepted-token metadata is missing during ACL graph replay")
             if not static_metadata.is_dummy:
@@ -2722,7 +2733,12 @@ class DecodeAclGraphRunner(BaseRunner):
                     if self.supports_draft_to_target_overlap
                     else src_accepted.to(torch.int32)
                 )
-                static_accepted[: src_accepted.numel()].copy_(src_accepted)
+                n_acc = src_accepted.numel()
+                static_accepted[:n_acc].copy_(src_accepted)
+                if n_acc < static_accepted.numel():
+                    static_accepted[n_acc:].fill_(1)
+            else:
+                static_accepted.fill_(1)
         if static_metadata.has_initial_state is not None:
             src_his = getattr(metadata, "has_initial_state", None)
             if src_his is None:
@@ -2794,18 +2810,95 @@ class DecodeAclGraphRunner(BaseRunner):
             num_speculative_tokens=None if verify_width is None else verify_width - 1,
         )
 
-    @staticmethod
+    _PINNED_STAGE_POOL: dict[tuple[torch.device, torch.dtype, torch.Size], list[tuple[torch.Tensor, Any]]] = {}
+    # Keep batched staging pools thread-local so Draft (main thread) and
+    # Target async prep (background thread) never share an in-flight pinned
+    # CPU buffer slot while their events have not yet been recorded.
+    _BATCH_STAGE_LOCAL = threading.local()
+    _HOST_SWA_COLS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+
+    @classmethod
+    @contextmanager
+    def _batched_metadata_staging(cls, device: torch.device):
+        """Share one NPU completion event across all staged tensors in one step."""
+        if device.type != "npu" or getattr(cls._BATCH_STAGE_LOCAL, "slot", None) is not None:
+            yield
+            return
+        slots_by_dev = getattr(cls._BATCH_STAGE_LOCAL, "slots", None)
+        if slots_by_dev is None:
+            slots_by_dev = {}
+            cls._BATCH_STAGE_LOCAL.slots = slots_by_dev
+        slots = slots_by_dev.setdefault(device, [])
+        for slot in slots:
+            if slot[0].query():
+                slot[2].clear()
+                break
+        else:
+            slot = (torch.npu.Event(), {}, {})
+            slots.append(slot)
+        cls._BATCH_STAGE_LOCAL.slot = (device, slot)
+        try:
+            yield
+        finally:
+            cls._BATCH_STAGE_LOCAL.slot = None
+            slot[0].record(torch.npu.current_stream(device))
+
+    @classmethod
     def _stage_metadata_tensor(
+        cls,
         source: torch.Tensor,
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Stage metadata on the caller's stream without blocking H2D copies."""
+        """Stage metadata on the caller's stream using reusable pinned host buffers."""
         if device.type == "cpu":
             return source.to(device=device, dtype=dtype).contiguous()
-        if source.device.type == "cpu":
-            source = source.to(dtype=dtype).contiguous().pin_memory(device=device.type)
-        return source.to(device=device, dtype=dtype, non_blocking=True).contiguous()
+        if source.device.type != "cpu":
+            return source.to(device=device, dtype=dtype, non_blocking=True).contiguous()
+        if device.type != "npu" or not isinstance(source, torch.Tensor):
+            return source.to(dtype=dtype).contiguous().pin_memory(device=device.type).to(
+                device=device, dtype=dtype, non_blocking=True
+            ).contiguous()
+        cpu_src = source.to(dtype=dtype).contiguous()
+        if cpu_src.numel() == 0:
+            return torch.empty(cpu_src.shape, dtype=dtype, device=device)
+        if cpu_src.ndim == 1:
+            n = cpu_src.shape[0]
+            cap = 64 if n <= 64 else (1 << (n - 1).bit_length())
+            pool_shape = torch.Size((cap,))
+        else:
+            pool_shape = cpu_src.shape
+        key = (device, dtype, pool_shape)
+        active = getattr(cls._BATCH_STAGE_LOCAL, "slot", None)
+        if active is not None and active[0] == device:
+            _, buffers, used = active[1]
+            buf_list = buffers.setdefault(key, [])
+            idx = used.get(key, 0)
+            if idx < len(buf_list):
+                staged = buf_list[idx]
+            else:
+                staged = torch.empty(pool_shape, dtype=dtype, device="cpu", pin_memory=True)
+                buf_list.append(staged)
+            used[key] = idx + 1
+            view = staged[: cpu_src.shape[0]] if cpu_src.ndim == 1 else staged
+            view.copy_(cpu_src)
+            dst = torch.empty(cpu_src.shape, dtype=dtype, device=device)
+            dst.copy_(view, non_blocking=True)
+            return dst
+        uploads = cls._PINNED_STAGE_POOL.setdefault(key, [])
+        for staged, completed in uploads:
+            if completed.query():
+                break
+        else:
+            staged = torch.empty(pool_shape, dtype=dtype, device="cpu", pin_memory=True)
+            completed = torch.npu.Event()
+            uploads.append((staged, completed))
+        view = staged[: cpu_src.shape[0]] if cpu_src.ndim == 1 else staged
+        view.copy_(cpu_src)
+        dst = torch.empty(cpu_src.shape, dtype=dtype, device=device)
+        dst.copy_(view, non_blocking=True)
+        completed.record(torch.npu.current_stream(device))
+        return dst
 
     def _stage_block_table(self, block_table: torch.Tensor, device: torch.device) -> torch.Tensor:
         """Stage host paging data without waiting for the preceding draft."""
@@ -2886,7 +2979,11 @@ class DecodeAclGraphRunner(BaseRunner):
                 # ring layout instead of reading the just-uploaded NPU table.
                 host_target = torch.zeros(target.shape, dtype=target.dtype)
                 if is_swa and source.shape[1] > 0:
-                    host_cols = torch.arange(target.shape[1]) % source.shape[1]
+                    cols_key = (target.shape[1], source.shape[1])
+                    host_cols = self._HOST_SWA_COLS_CACHE.get(cols_key)
+                    if host_cols is None:
+                        host_cols = torch.arange(target.shape[1]) % source.shape[1]
+                        self._HOST_SWA_COLS_CACHE[cols_key] = host_cols
                     host_target[:batch_size].copy_(source[:batch_size, host_cols])
                 else:
                     host_target[:batch_size, : source.shape[1]].copy_(source[:batch_size])
@@ -2925,7 +3022,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 dtype=torch.int64,
                 device=entry.static_positions.device,
             )
-        graph_positions = positions.to(device=entry.static_positions.device, dtype=torch.int64)
+        graph_positions = self._stage_metadata_tensor(positions, entry.static_positions.device, torch.int64)
         copy_count = min(int(graph_positions.numel()), padded_batch_size)
         static_metadata.dsa_positions[:copy_count].copy_(graph_positions[:copy_count])
         if padded_batch_size > copy_count:
@@ -2940,8 +3037,8 @@ class DecodeAclGraphRunner(BaseRunner):
         mask = entry.static_metadata.mega_moe_token_mask
         if mask is None:
             return
-        mask.zero_()
         if self.dp_size == 1:
+            mask.zero_()
             mask[:batch_size].fill_(1)
             return
 
@@ -2951,6 +3048,29 @@ class DecodeAclGraphRunner(BaseRunner):
             self.dp_size,
             padded_batch_size,
         )
+        if mask.device.type == "npu":
+            pool = getattr(self, "_mega_moe_mask_uploads", None)
+            if pool is None:
+                pool = {}
+                self._mega_moe_mask_uploads = pool
+            key = (mask.device, mask.dtype, mask.numel())
+            uploads = pool.setdefault(key, [])
+            for staged, completed in uploads:
+                if completed.query():
+                    break
+            else:
+                staged = torch.empty((mask.numel(),), dtype=mask.dtype, device="cpu", pin_memory=True)
+                completed = torch.npu.Event()
+                uploads.append((staged, completed))
+            staged.zero_()
+            for start, count in rank_slices:
+                if count > 0:
+                    staged[start : start + count] = 1
+            mask.copy_(staged, non_blocking=True)
+            completed.record(torch.npu.current_stream(mask.device))
+            return
+
+        mask.zero_()
         for start, count in rank_slices:
             mask[start : start + count].fill_(1)
 

@@ -272,7 +272,8 @@ class MooncakeTransferEngine {
                                    MoveObservation* observation = nullptr);
 
   bool link_sessions(const std::vector<uint64_t>& cluster_ids,
-                     const std::vector<std::string>& remote_addrs);
+                     const std::vector<std::string>& remote_addrs,
+                     std::string* error = nullptr);
 
   Status set_local_cache_layout(const WorkerCacheLayoutManifest& manifest);
 
@@ -319,7 +320,8 @@ class MooncakeTransferEngine {
  protected:
   virtual bool fetch_cache_layout(uint64_t cluster_id,
                                   const std::string& remote_addr,
-                                  WorkerCacheLayoutManifest* manifest);
+                                  WorkerCacheLayoutManifest* manifest,
+                                  std::string* error = nullptr);
   virtual bool set_remote_peer(uint64_t cluster_id,
                                const std::string& remote_addr,
                                const WorkerCacheLayoutManifest& manifest,

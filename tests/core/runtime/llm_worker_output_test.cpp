@@ -186,7 +186,8 @@ class WaitingPushTransfer final : public KVCacheTransfer {
   void get_cache_info(uint64_t&, std::string&) override {}
   bool link_clusters(const std::vector<uint64_t>&,
                      const std::vector<std::string>&,
-                     const std::vector<uint16_t>&) override {
+                     const std::vector<uint16_t>&,
+                     std::string*) override {
     return false;
   }
   bool unlink_cluster(const uint64_t&,

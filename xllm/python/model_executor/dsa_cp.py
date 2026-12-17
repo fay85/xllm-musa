@@ -20,7 +20,32 @@ from typing import Sequence
 import torch
 
 from xllm.python import distributed
+from typing import Any
+
 from xllm.python.model_executor.forward_context import get_forward_context
+
+_DSA_CP_INT64_PINNED_POOL: dict[tuple[torch.device, int], list[tuple[torch.Tensor, Any]]] = {}
+
+
+def _upload_int64_vector_async(device: torch.device, values: list[int]) -> torch.Tensor:
+    """Upload a small host int64 index vector to NPU without blocking the stream."""
+    source = torch.tensor(values, dtype=torch.int64, device="cpu")
+    if device.type != "npu":
+        return source.to(device)
+    key = (device, len(values))
+    uploads = _DSA_CP_INT64_PINNED_POOL.setdefault(key, [])
+    for staged, completed in uploads:
+        if completed.query():
+            break
+    else:
+        staged = torch.empty((len(values),), dtype=torch.int64, device="cpu", pin_memory=True)
+        completed = torch.npu.Event()
+        uploads.append((staged, completed))
+    staged.copy_(source)
+    dst = torch.empty((len(values),), dtype=torch.int64, device=device)
+    dst.copy_(staged, non_blocking=True)
+    completed.record(torch.npu.current_stream(device))
+    return dst
 
 
 @dataclass(frozen=True)
@@ -51,6 +76,19 @@ class DsaCpContext:
         active = global_lengths.new_tensor(self.local_q_lens) > 0
         return torch.where(active, lengths, 0)
 
+    def local_context_lengths_host(self, global_lengths_host: Sequence[int]) -> tuple[int, ...]:
+        if len(global_lengths_host) != len(self.global_q_lens):
+            return ()
+        if all(length == 1 for length in self.global_q_lens):
+            return tuple(
+                int(length) if self.start <= row < self.end else 0
+                for row, length in enumerate(global_lengths_host)
+            )
+        return tuple(
+            max(int(length) - int(suffix), 0) if int(local_q) > 0 else 0
+            for length, suffix, local_q in zip(global_lengths_host, self.query_suffix, self.local_q_lens)
+        )
+
     def restore_tp_heads(self, local_output: torch.Tensor) -> torch.Tensor:
         """Exchange local tokens/all heads for global tokens/local heads."""
         tokens, heads, width = local_output.shape
@@ -75,6 +113,7 @@ class DsaCpRuntime:
 
     plan: DsaCpContext
     local_context_lengths: torch.Tensor
+    local_context_lengths_host: tuple[int, ...] = ()
 
 
 def get_current_dsa_cp_runtime() -> DsaCpRuntime | None:
@@ -93,10 +132,23 @@ def get_dsa_cp_runtime(num_tokens: int, world_size: int, rank: int) -> DsaCpRunt
         dsa = context.metadata.dsa_metadata
         # Decode ACL graphs have one query per persistent request row. Only
         # inspect the static extent; .tolist() would synchronize in capture.
-        q_lens = [1] * dsa.seq_lens_q.numel() if getattr(dsa, "is_acl_graph", False) else dsa.seq_lens_q.tolist()
+        if getattr(dsa, "is_acl_graph", False):
+            q_lens = [1] * dsa.seq_lens_q.numel()
+        else:
+            host_q_lens = getattr(dsa, "query_lengths_host", ())
+            if host_q_lens and len(host_q_lens) == int(dsa.seq_lens_q.numel()) and sum(host_q_lens) <= num_tokens:
+                q_lens = list(host_q_lens)
+            else:
+                q_lens = dsa.seq_lens_q.tolist()
         plan = build_dsa_cp_context(num_tokens, q_lens, world_size, rank)
         global_lengths = torch.as_tensor(dsa.seq_lens, device=context.device)
-        runtime = DsaCpRuntime(plan, plan.local_context_lengths(global_lengths))
+        host_global = getattr(dsa, "context_lengths_host", ())
+        host_local = (
+            plan.local_context_lengths_host(host_global)
+            if host_global and not getattr(dsa, "is_acl_graph", False)
+            else ()
+        )
+        runtime = DsaCpRuntime(plan, plan.local_context_lengths(global_lengths), host_local)
         # Graph entries reuse execution_contexts between warmup and capture.
         # Cache in this ForwardContext so length arithmetic is captured anew
         # and reads the persistent device lengths on every graph replay.

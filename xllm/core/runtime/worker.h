@@ -89,7 +89,8 @@ class Worker {
 
   bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                     const std::vector<std::string>& addrs,
-                    const std::vector<uint16_t>& ports);
+                    const std::vector<uint16_t>& ports,
+                    std::string* error = nullptr);
 
   bool unlink_cluster(const std::vector<uint64_t>& cluster_ids,
                       const std::vector<std::string>& addrs,

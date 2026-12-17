@@ -65,6 +65,7 @@ _symm_eligible = {}
 _symm_buffers = {}
 _world_initialized = False
 _dp_host_steps: dict[tuple[int, ...], int] = {}
+_host_int_gather_steps: dict[tuple[str, tuple[int, ...]], int] = {}
 # Resolved MoE EP communicator names, keyed by device string. The group
 # topology is fixed at rendezvous and ``get_hccl_comm_name`` lazily builds the
 # communicator, so a per-layer/per-step probe must resolve at most once.
@@ -642,6 +643,52 @@ def dp_all_true(value: bool, device: torch.device | str, world_size: int) -> boo
             store.delete_key(key)
         store.delete_key(readers_key)
     return all(decision == b"1" for decision in decisions)
+
+
+def _group_all_gather_host_ints(
+    group_name: str,
+    values: Sequence[int],
+    device: torch.device | str,
+    world_size: int,
+) -> list[tuple[int, ...]] | None:
+    """Gather a small tuple of host ints across a group via TCPStore (zero NPU sync)."""
+    ranks = _group_ranks.get((group_name, str(torch.device(device))))
+    store = _stores.get(_world_endpoint)
+    if ranks is None or len(ranks) != world_size or _world_rank not in ranks or store is None:
+        return None
+    step_key = (group_name, ranks)
+    step = _host_int_gather_steps.get(step_key, 0)
+    _host_int_gather_steps[step_key] = step + 1
+    rank_csv = ",".join(map(str, ranks))
+    prefix = f"xllm/python_collectives/host_ints/{group_name}/{rank_csv}/{step}"
+    keys = [f"{prefix}/{rank}" for rank in ranks]
+    payload = ",".join(str(int(v)) for v in values).encode("ascii")
+    store.set(f"{prefix}/{_world_rank}", payload)
+    gathered = store.multi_get(keys)
+    readers_key = f"{prefix}/readers"
+    if store.add(readers_key, 1) == world_size:
+        for key in keys:
+            store.delete_key(key)
+        store.delete_key(readers_key)
+    return [tuple(int(part) for part in raw.decode("ascii").split(",")) if raw else () for raw in gathered]
+
+
+def dp_all_gather_host_ints(
+    values: Sequence[int],
+    device: torch.device | str,
+    world_size: int,
+) -> list[tuple[int, ...]] | None:
+    """Gather small host integer tuples across DP peers via TCPStore (zero NPU sync)."""
+    return _group_all_gather_host_ints("dp", values, device, world_size)
+
+
+def tp_all_gather_host_ints(
+    values: Sequence[int],
+    device: torch.device | str,
+    world_size: int,
+) -> list[tuple[int, ...]] | None:
+    """Gather small host integer tuples across TP peers via TCPStore (zero NPU sync)."""
+    return _group_all_gather_host_ints("tp", values, device, world_size)
 
 
 def moe_tp_all_reduce(x: torch.Tensor) -> None:
@@ -1450,6 +1497,8 @@ __all__ = [
     "all_gather_variable",
     "dp_all_gather",
     "dp_all_true",
+    "dp_all_gather_host_ints",
+    "tp_all_gather_host_ints",
     "gather_dp_execution_tokens",
     "named_group",
     "named_group_device",

@@ -1933,3 +1933,31 @@ def test_dsa_replay_inplace_refresh_requires_explicit_opt_in(
     assert len(destinations) == 1
     assert (destinations[0] is persistent) is async_graph_inputs
     assert bool(aliases) is async_graph_inputs
+
+
+def test_rebase_qli_picks_zero_offset_matches_shifted() -> None:
+    """F2-b: offset=0 skips +offset rebase while staying bit-identical to (shifted - offset)."""
+    from xllm.python.attention.csa2_attention import _rebase_qli_picks
+
+    picks = torch.tensor([[7, -1, 2, 15, 0], [3, 9, 1, -1, 4]], dtype=torch.int32)
+    visible = torch.tensor([[10], [5]], dtype=torch.int32)
+    zero = _rebase_qli_picks(picks, visible, 0, fp32_sort=True)
+    shifted = _rebase_qli_picks(picks, visible, 129, fp32_sort=True)
+    unshifted = torch.where(shifted >= 0, shifted - 129, -1).to(torch.int32)
+    assert torch.equal(zero, unshifted)
+    assert zero.tolist() == [[0, 2, 7, -1, -1], [1, 3, 4, -1, -1]]
+
+
+def test_token_cache_slots_flat_index_select_matches_2d() -> None:
+    """F2-a: flat index_select path matches 2D advanced indexing for contiguous and strided tables."""
+    from xllm.python.attention.csa2_attention import _token_cache_slots
+
+    bt = torch.tensor([[10, 20, 30], [40, 50, 60]], dtype=torch.int32)
+    cache = torch.empty((100, 16, 4), dtype=torch.float32)
+    rows = torch.tensor([0, 17, 35, -1], dtype=torch.int64)
+    seqs = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+    mask = torch.tensor([True, True, True, False], dtype=torch.bool)
+    slots_contig = _token_cache_slots(bt, cache, rows, seqs, mask)
+    slots_strided = _token_cache_slots(bt.t().t().transpose(0, 1).transpose(0, 1), cache, rows, seqs, mask)
+    assert torch.equal(slots_contig, slots_strided)
+    assert slots_contig.tolist() == [160, 801, 483, -1]

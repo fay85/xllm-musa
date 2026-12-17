@@ -241,7 +241,21 @@ bool NpuProfiler::stop() {
     trace_path = std::filesystem::path(
                      profiler_interface.attr("prof_path").cast<std::string>()) /
                  "ASCEND_PROFILER_OUTPUT" / "trace_view.json";
+    // Mark stopped before releasing so torch_npu.profiler.profile.__del__ does
+    // not invoke self.stop() during GC of a subsequent online capture.
+    impl_->profiler.attr("stopped") = py::bool_(true);
+    impl_->profiler = py::none();
   } catch (const std::exception& error) {
+    if (Py_IsInitialized()) {
+      py::gil_scoped_acquire gil;
+      if (impl_->profiler && !impl_->profiler.is_none()) {
+        try {
+          impl_->profiler.attr("stopped") = py::bool_(true);
+        } catch (...) {
+        }
+        impl_->profiler = py::none();
+      }
+    }
     impl_->failed = true;
     impl_->workers_stopped.notify_all();
     LOG(ERROR) << "NpuProfiler::stop failed: " << error.what()

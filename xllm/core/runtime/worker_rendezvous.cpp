@@ -29,18 +29,25 @@ WorkerRendezvous::WorkerRendezvous(
 
 bool WorkerRendezvous::link_cluster(const std::vector<uint64_t>& cluster_ids,
                                     const std::vector<std::string>& addrs,
-                                    const std::vector<uint16_t>& ports) {
+                                    const std::vector<uint16_t>& ports,
+                                    std::string* error) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
   if (!kv_cache_transfer_) {
+    if (error) {
+      *error = "KVCacheTransfer not initialized";
+    }
     LOG(ERROR) << "KVCacheTransfer not initialized";
     return false;
   }
   if (!validate_cluster_endpoints(cluster_ids, addrs, ports)) {
+    if (error) {
+      *error = "Cluster endpoint size mismatch";
+    }
     return false;
   }
 
-  return kv_cache_transfer_->link_clusters(cluster_ids, addrs, ports);
+  return kv_cache_transfer_->link_clusters(cluster_ids, addrs, ports, error);
 #endif
   return true;
 }

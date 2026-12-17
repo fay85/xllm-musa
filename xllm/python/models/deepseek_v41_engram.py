@@ -502,10 +502,32 @@ class EngramHashState(nn.Module):
             # the host. Device boolean indexing would synchronize the draft
             # even after an asynchronous upload of these fixed history rows.
             slots, tokens = last_ring_writes(history[:, 0], history[:, 1])
-            history = torch.stack((slots, tokens), dim=1).to(torch.int64)
-            history = history.pin_memory(device=self._cache.device.type)
+            cpu_hist = torch.stack((slots, tokens), dim=1).to(torch.int64).contiguous()
+            rows = cpu_hist.shape[0]
+            if rows == 0:
+                history = torch.empty((0, 2), dtype=torch.int64, device=self._cache.device)
+            else:
+                cap = 64 if rows <= 64 else (1 << (rows - 1).bit_length())
+                pool = getattr(self, "_history_pinned_pool", None)
+                if pool is None:
+                    pool = {}
+                    self._history_pinned_pool = pool
+                uploads = pool.setdefault(cap, [])
+                for staged, completed in uploads:
+                    if completed.query():
+                        break
+                else:
+                    staged = torch.empty((cap, 2), dtype=torch.int64, device="cpu", pin_memory=True)
+                    completed = torch.npu.Event()
+                    uploads.append((staged, completed))
+                view = staged[:rows]
+                view.copy_(cpu_hist)
+                history = torch.empty((rows, 2), dtype=torch.int64, device=self._cache.device)
+                history.copy_(view, non_blocking=True)
+                completed.record(torch.npu.current_stream(self._cache.device))
             deduplicate = False
-        history = history.to(device=self._cache.device, dtype=torch.int64, non_blocking=non_blocking)
+        else:
+            history = history.to(device=self._cache.device, dtype=torch.int64, non_blocking=non_blocking)
         slots, tokens = history.unbind(dim=1)
         comp = self.token_map[tokens.clamp(0, self.token_map.numel() - 1)]
         comp = torch.where(
