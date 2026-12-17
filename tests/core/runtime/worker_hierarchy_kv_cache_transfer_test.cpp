@@ -152,7 +152,22 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
         });
   }
 
+  void set_step_hook(
+      std::function<std::optional<ForwardOutput>(const ForwardInput&)> hook) {
+    step_hook_ = std::move(hook);
+  }
+
+  std::optional<ForwardOutput> step(const ForwardInput& input) override {
+    if (step_hook_) {
+      return step_hook_(input);
+    }
+    return LLMWorkerImpl::step(input);
+  }
+
   bool owns_npu_parallel_input_prepare() const override { return false; }
+
+ private:
+  std::function<std::optional<ForwardOutput>(const ForwardInput&)> step_hook_;
 };
 
 class WorkerHierarchyKVCacheTransferTest : public ::testing::Test {
@@ -230,14 +245,16 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
 
   BlockTransferInfo load(/*src_block_id=*/0, /*dst_block_id=*/1);
   load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(worker.transfer_kv_blocks(/*batch_id=*/2, {load}), 1U);
   ModelInputParams params;
   params.meta.batch_id = 2;
-  params.meta.requires_host_restore = true;
-  worker.get_hierarchy_kv_cache_transfer()->set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = {load};
+  auto load_task = worker.submit_host_kv_load_async(params);
+  EXPECT_TRUE(load_task.active());
+  EXPECT_FALSE(params.has_host_restore());
   ASSERT_TRUE(params.synchronize_layer(/*layer_idx=*/0));
   EXPECT_TRUE(torch::equal(key_cache[1],
                            torch::full_like(key_cache[1], kCompletedValue)));
+  load_task.drain(*device_);
 }
 
 TEST_F(WorkerHierarchyKVCacheTransferTest,
@@ -252,11 +269,89 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
                              model_args);
   ModelInputParams params;
   params.meta.batch_id = 91;
-  worker.set_hierarchy_layer_synchronizer(params);
+  EXPECT_FALSE(worker.submit_host_kv_load_async(params).active());
   EXPECT_EQ(params.parallel.layer_wise_load_synchronizer, nullptr);
-  params.meta.requires_host_restore = true;
-  EXPECT_DEATH(worker.set_hierarchy_layer_synchronizer(params),
+  BlockTransferInfo load(/*src_block_id=*/0, /*dst_block_id=*/1);
+  load.transfer_type = TransferType::H2D;
+  params.block_copy.host_restore_blocks = {load};
+  EXPECT_DEATH((void)worker.submit_host_kv_load_async(params),
                "Missing Host restore manager");
+}
+
+TEST_F(WorkerHierarchyKVCacheTransferTest,
+       StepAsyncLaunchesInlineHostRestoreAndDrainsOnFailure) {
+  constexpr int32_t kSourceValue = 41;
+  const ModelArgs model_args = make_model_args();
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
+  options.enable_schedule_overlap(false);
+  TestHierarchyWorker worker(
+      parallel_args, device_->unwrap(), options, model_args);
+  worker.initialize_hierarchy_cache(make_cache_shape(model_args),
+                                    make_create_options(device_->unwrap()));
+  torch::Tensor key_cache = worker.key_cache();
+  ASSERT_GE(key_cache.size(0), 2);
+  key_cache.zero_();
+  key_cache[0].fill_(kSourceValue);
+  ASSERT_EQ(device_->synchronize_default_stream(), 0);
+
+  BlockTransferInfo offload(/*src_block_id=*/0, /*dst_block_id=*/0);
+  offload.transfer_type = TransferType::D2H;
+  ASSERT_EQ(worker.transfer_kv_blocks(/*batch_id=*/1, {offload}), 1U);
+
+  // 1) Normal step_async() launches H2D before threadpool_ runs step(), clears
+  // host_restore_blocks, and installs the synchronizer directly on params.
+  bool step_saw_synchronizer = false;
+  worker.set_step_hook(
+      [&](const ForwardInput& input) -> std::optional<ForwardOutput> {
+        EXPECT_FALSE(input.input_params.has_host_restore());
+        EXPECT_NE(input.input_params.parallel.layer_wise_load_synchronizer,
+                  nullptr);
+        EXPECT_EQ(input.input_params.parallel.layer_wise_load_batch_id, 10U);
+        step_saw_synchronizer = input.input_params.synchronize_all_layers();
+        EXPECT_EQ(device_->synchronize_default_stream(), 0);
+        return ForwardOutput{};
+      });
+  std::promise<void> block_started;
+  std::promise<void> release_block;
+  auto blocked_ready = block_started.get_future();
+  worker.queue_blocked_step(std::move(block_started),
+                            release_block.get_future());
+  blocked_ready.get();
+
+  BlockTransferInfo load1(/*src_block_id=*/0, /*dst_block_id=*/1);
+  load1.transfer_type = TransferType::H2D;
+  ForwardInput input1;
+  input1.input_params.meta.batch_id = 10;
+  input1.input_params.block_copy.host_restore_blocks = {load1};
+  auto fut1 = worker.step_async(input1);
+  release_block.set_value();
+  auto out1 = std::move(fut1).get();
+  ASSERT_TRUE(out1.has_value());
+  EXPECT_TRUE(step_saw_synchronizer);
+  EXPECT_TRUE(
+      torch::equal(key_cache[1], torch::full_like(key_cache[1], kSourceValue)));
+
+  // 2) Exception in step() before synchronizing must drain the in-flight H2D
+  // before resolving the future so Master cannot free Host source blocks early.
+  worker.set_step_hook(
+      [](const ForwardInput& input) -> std::optional<ForwardOutput> {
+        EXPECT_FALSE(input.input_params.has_host_restore());
+        EXPECT_NE(input.input_params.parallel.layer_wise_load_synchronizer,
+                  nullptr);
+        throw std::runtime_error("injected step failure");
+      });
+  key_cache[1].zero_();
+  ASSERT_EQ(device_->synchronize_default_stream(), 0);
+  BlockTransferInfo load2(/*src_block_id=*/0, /*dst_block_id=*/1);
+  load2.transfer_type = TransferType::H2D;
+  ForwardInput input2;
+  input2.input_params.meta.batch_id = 11;
+  input2.input_params.block_copy.host_restore_blocks = {load2};
+  auto res2 = worker.step_async(input2).getTry();
+  EXPECT_TRUE(res2.hasException());
+  EXPECT_TRUE(
+      torch::equal(key_cache[1], torch::full_like(key_cache[1], kSourceValue)));
 }
 
 TEST_F(WorkerHierarchyKVCacheTransferTest,
@@ -561,11 +656,11 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
       for (int32_t rank = 0; rank < kWorldSize; ++rank) {
         SCOPED_TRACE(rank);
         const RankCache& cache = ranks[rank];
-        ASSERT_EQ(cache.transfer->transfer_kv_blocks(2, {info}), 1U);
         ModelInputParams params;
         params.meta.batch_id = 2;
-        params.meta.requires_host_restore = true;
-        cache.transfer->set_layer_synchronizer(params);
+        params.block_copy.host_restore_blocks = {info};
+        auto load_task = cache.transfer->submit_kv_load_async(params);
+        EXPECT_TRUE(load_task.active());
         ASSERT_TRUE(params.synchronize_layer(/*layer_id=*/0));
         const auto expect_kv = [](const KVCache& kv_cache, int32_t expected) {
           const torch::Tensor key = kv_cache.get_k_cache()[1];

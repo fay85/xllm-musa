@@ -518,8 +518,8 @@ PreparedForwardInput Batch::prepare_forward_input_candidate(
                             /*commit_sequence_state=*/false,
                             speculative_algorithm);
   auto prepared = builder.build_prepared_forward_input();
-  prepared.input().input_params.meta.requires_host_restore =
-      requires_host_restore_;
+  prepared.input().input_params.block_copy.host_restore_blocks =
+      host_restore_blocks_;
   if (has_partial_finished_beam_group()) {
     prepared.input().sampling_params.acc_logprob = torch::Tensor();
   }
@@ -561,7 +561,7 @@ void Batch::record_scheduled_token_ranges(const ForwardInput& input) {
     const size_t end =
         begin + static_cast<size_t>(rows.num_scheduled_tokens[i]);
     const bool restores_prefix =
-        prefilling && params.meta.requires_host_restore &&
+        prefilling && params.has_host_restore() &&
         sequence->host_kv_state().kv_cache_tokens_num() == begin;
     scheduled_token_ranges_.emplace_back(
         ScheduledTokenRange{sequence, begin, end, restores_prefix, prefilling});
@@ -599,7 +599,7 @@ void Batch::update_hbm_token_progress() {
 std::vector<Batch> Batch::split_by_request() const {
   // Block-copy operations may depend on sources belonging to another request.
   // Such a batch must remain atomic rather than replay its copies per split.
-  if (requires_host_restore_ || !swap_block_transfer_infos_.empty()) {
+  if (!host_restore_blocks_.empty() || !swap_block_transfer_infos_.empty()) {
     return {*this};
   }
   std::vector<Batch> parts;
@@ -628,8 +628,8 @@ std::vector<Batch> Batch::split_by_request() const {
 }
 
 void Batch::stamp_host_restore(ForwardInput& forward_input) {
-  forward_input.input_params.meta.requires_host_restore =
-      std::exchange(requires_host_restore_, false);
+  forward_input.input_params.block_copy.host_restore_blocks =
+      std::exchange(host_restore_blocks_, {});
 }
 
 void Batch::refresh_output_targets() {

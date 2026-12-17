@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -52,6 +53,31 @@ struct HostKVLoadHandle {
   std::function<void(int64_t)> target_layer_ready{};
   // A rejected Prefill registration still delivers a handle to the rank vote.
   bool rejected = false;
+};
+
+// Tracks an asynchronous Host restore submitted by WorkerImpl::step_async() so
+// abnormal/early-exit paths can drain in-flight reads before returning to
+// Master (where Batch::inflight_blocks_ pins the Host source blocks).
+class HostKVLoadTask {
+ public:
+  HostKVLoadTask() = default;
+  HostKVLoadTask(std::shared_future<void> done_future,
+                 std::shared_ptr<LayerSynchronizer> synchronizer,
+                 bool rejected)
+      : done_future_(std::move(done_future)),
+        synchronizer_(std::move(synchronizer)),
+        rejected_(rejected) {}
+
+  [[nodiscard]] bool active() const {
+    return done_future_.valid() || synchronizer_ != nullptr;
+  }
+
+  void drain(const Device& device);
+
+ private:
+  std::shared_future<void> done_future_;
+  std::shared_ptr<LayerSynchronizer> synchronizer_;
+  bool rejected_ = false;
 };
 
 enum class HostKVTransferMode : uint8_t {

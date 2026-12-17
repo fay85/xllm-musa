@@ -369,7 +369,7 @@ TEST(BatchTransportTest, PreviewAndSplitPreserveUnexecutedSequenceState) {
   EXPECT_EQ(second.kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_EQ(first.kv_state().kv_written_tokens_num(), 0u);
   EXPECT_EQ(second.kv_state().kv_written_tokens_num(), 0u);
-  EXPECT_FALSE(preview.input_params.meta.requires_host_restore);
+  EXPECT_FALSE(preview.input_params.has_host_restore());
   auto parts = batch.split_by_request();
   ASSERT_EQ(parts.size(), 2);
   ASSERT_EQ(parts[0].size(), 1);
@@ -377,7 +377,7 @@ TEST(BatchTransportTest, PreviewAndSplitPreserveUnexecutedSequenceState) {
   EXPECT_EQ(parts[0].get_allowed_max_tokens()[0], 2);
   EXPECT_EQ(parts[1].get_allowed_max_tokens()[0], 4);
   const auto first_input = parts[0].prepare_forward_input(args, nullptr);
-  EXPECT_FALSE(first_input.input_params.meta.requires_host_restore);
+  EXPECT_FALSE(first_input.input_params.has_host_restore());
   EXPECT_EQ(first.kv_state().kv_cache_tokens_num(), 2u);
   EXPECT_EQ(first.kv_state().kv_written_tokens_num(), 0u);
   EXPECT_EQ(second.kv_state().kv_cache_tokens_num(), 0u);
@@ -411,19 +411,24 @@ TEST(BatchTransportTest, HostRestoreBatchRemainsAtomicAfterPreview) {
   Batch batch;
   batch.add(&first, 2);
   batch.add(&second, 2);
-  batch.require_host_restore();
+  BlockTransferInfo restore(/*src_block_id=*/3, /*dst_block_id=*/1);
+  restore.block_type = BlockType::KV;
+  restore.transfer_type = TransferType::H2D;
+  batch.set_host_restore_blocks({restore});
   ModelArgs args;
   Batch preview_batch = batch;
   auto prepared = preview_batch.prepare_forward_input_candidate(args, nullptr);
   const auto& preview = prepared.input();
-  EXPECT_TRUE(preview.input_params.meta.requires_host_restore);
+  EXPECT_TRUE(preview.input_params.has_host_restore());
+  EXPECT_EQ(preview.input_params.block_copy.host_restore_blocks.size(), 1u);
   auto parts = batch.split_by_request();
   ASSERT_EQ(parts.size(), 1);
   ASSERT_EQ(parts.front().size(), 2u);
   EXPECT_EQ(parts.front().get_sequences(),
             (std::vector<Sequence*>{&first, &second}));
   const auto input = parts[0].prepare_forward_input(args, nullptr);
-  EXPECT_TRUE(input.input_params.meta.requires_host_restore);
+  EXPECT_TRUE(input.input_params.has_host_restore());
+  EXPECT_EQ(input.input_params.block_copy.host_restore_blocks.size(), 1u);
 }
 
 TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
@@ -503,7 +508,10 @@ TEST(BatchTransportTest,
   sequence.set_mrope_positions(torch::arange(8, torch::kInt32).expand({3, -1}));
   Batch batch;
   batch.add(&sequence, 6);
-  batch.require_host_restore();
+  BlockTransferInfo restore(/*src_block_id=*/2, /*dst_block_id=*/1);
+  restore.block_type = BlockType::KV;
+  restore.transfer_type = TransferType::H2D;
+  batch.set_host_restore_blocks({restore});
   ModelArgs args;
   args.rope_scaling_rope_type("mrope");
   auto candidate = batch.prepare_forward_input_candidate(args, nullptr);
@@ -530,7 +538,8 @@ TEST(BatchTransportTest,
   EXPECT_EQ(input.token_ids.data_ptr(), token_storage);
   EXPECT_EQ(ForwardSharedMemoryManager::input_size(input), size);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 6);
-  EXPECT_TRUE(input.input_params.meta.requires_host_restore);
+  EXPECT_TRUE(input.input_params.has_host_restore());
+  EXPECT_EQ(input.input_params.block_copy.host_restore_blocks.size(), 1u);
   const auto& after = sequence.mm_data().items<MMItemVec>().front().state();
   EXPECT_EQ(after.seq_index(), 0);
   EXPECT_EQ(after.schedule_data().start_pos, 0);
@@ -546,7 +555,7 @@ TEST(BatchTransportTest,
       torch::ones({4, 3})));
   Batch preview_batch = batch;
   auto prepared = preview_batch.prepare_forward_input_candidate(args, nullptr);
-  EXPECT_FALSE(prepared.input().input_params.meta.requires_host_restore);
+  EXPECT_FALSE(prepared.input().input_params.has_host_restore());
 }
 
 TEST(BatchTransportTest, DecodeCandidateDefersHistoryTransferAndMropeUpdates) {

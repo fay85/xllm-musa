@@ -293,6 +293,28 @@ bool HostKVTransfer::validate_load(const HostKVRequest& request,
          valid_handle(request, handle);
 }
 
+void HostKVLoadTask::drain(const Device& device) {
+  if (done_future_.valid()) {
+    done_future_.wait();
+  }
+  if (!rejected_ && synchronizer_ != nullptr && !device.unwrap().is_cpu()) {
+    device.set_device();
+    for (uint32_t event_index = 0; event_index < synchronizer_->size();
+         ++event_index) {
+      if (!synchronizer_->synchronize_layer(
+              static_cast<int64_t>(event_index))) {
+        break;
+      }
+    }
+    auto stream = device.current_stream();
+    if (stream != nullptr) {
+      (void)stream->synchronize();
+    }
+  }
+  done_future_ = {};
+  synchronizer_.reset();
+}
+
 bool HostKVTransfer::load(const HostKVRequest& request,
                           const HostKVLoadHandle& handle) {
   if (!validate_load(request, handle)) {

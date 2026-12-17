@@ -406,10 +406,9 @@ class FakePrefetchEngine final : public Engine {
     }
   }
 
-  void transfer_kv_blocks(
-      uint32_t dp_rank,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& infos) override {
+  void record_batch_load(uint32_t dp_rank,
+                         uint64_t batch_id,
+                         const std::vector<BlockTransferInfo>& infos) {
     CapturedTransfer capture;
     capture.dp_rank = dp_rank;
     capture.batch_id = batch_id;
@@ -632,6 +631,7 @@ class TestHierarchyPool final : public HierarchyBlockManagerPool {
  public:
   TestHierarchyPool(BlockManagerPool::Options options, Engine* engine)
       : HierarchyBlockManagerPool(std::move(options)),
+        engine_(engine),
         coordinator_(
             engine != nullptr
                 ? std::make_unique<HierarchyCacheCoordinator>(engine, this)
@@ -639,7 +639,23 @@ class TestHierarchyPool final : public HierarchyBlockManagerPool {
 
   void transfer_blocks(std::vector<Batch>& batches) {
     CHECK(coordinator_ != nullptr);
+    std::vector<size_t> before_inflight(batches.size(), 0);
+    for (size_t dp = 0; dp < batches.size(); ++dp) {
+      before_inflight[dp] = batches[dp].inflight_blocks().size();
+    }
     coordinator_->dispatch_before_step(batches);
+    if (auto* recording_engine = dynamic_cast<FakePrefetchEngine*>(engine_);
+        recording_engine != nullptr) {
+      for (size_t dp = 0; dp < batches.size(); ++dp) {
+        if (batches[dp].inflight_blocks().size() > before_inflight[dp] &&
+            !batches[dp].host_restore_blocks().empty()) {
+          recording_engine->record_batch_load(
+              static_cast<uint32_t>(dp),
+              batches[dp].batch_id(),
+              batches[dp].host_restore_blocks());
+        }
+      }
+    }
   }
 
   void transfer_blocks() {
@@ -661,6 +677,7 @@ class TestHierarchyPool final : public HierarchyBlockManagerPool {
   }
 
  private:
+  Engine* engine_ = nullptr;
   std::unique_ptr<HierarchyCacheCoordinator> coordinator_;
 };
 

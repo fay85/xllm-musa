@@ -1419,10 +1419,8 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
       args.model_type() == "qwen4_exp" ||
       (is_glm5_next_target_model(args) && is_prefill && !params.is_spec_verify);
 #endif
-  if (is_prefill && params.meta.requires_host_restore) {
-    CHECK(hierarchy_kv_cache_transfer_ != nullptr)
-        << "Missing Host restore manager at batch_id=" << params.meta.batch_id;
-    hierarchy_kv_cache_transfer_->set_layer_synchronizer(params);
+  if (is_prefill && params.has_host_restore()) {
+    (void)submit_host_kv_load_async(params);
   }
   if (is_prefill && params.parallel.layer_wise_load_synchronizer != nullptr) {
     CHECK(params.synchronize_all_layers())
@@ -2510,18 +2508,16 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
                                  : nullptr;
   std::unique_lock<std::mutex> enqueue_lock(forward_enqueue_mutex_,
                                             std::defer_lock);
+  const bool has_host_restore = input_on_device.input_params.has_host_restore();
   const bool has_prefill_kv =
       prefill_layerwise_kv_cache_ != nullptr && !is_spec_draft_;
   const bool empty_prefill_dp_shard =
       parallel_args_.dp_size() > 1 &&
       input_on_device.input_params.meta.num_sequences == 0;
-  const bool can_early_submit_prefill_kv =
-      has_prefill_kv && !empty_prefill_dp_shard &&
-      input_on_device.input_params.meta.batch_forward_type.no_decode() &&
-      !input_on_device.input_params.meta.requires_host_restore;
   bool deferred_prefill_kv = false;
   folly::Try<void> transfer_submission;
-  if (weight_model != nullptr || has_prefill_kv) {
+  HostKVLoadTask host_kv_load_task;
+  if (weight_model != nullptr || has_host_restore || has_prefill_kv) {
     // Concurrent callers must enqueue transfer plans and forwards in the same
     // order. Only queue insertion is serialized, not copy or compute work.
     enqueue_lock.lock();
@@ -2530,7 +2526,19 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
         weight_model->prepare_weight_forward(input_on_device.input_params);
       });
     }
+    if (has_host_restore) {
+      host_kv_load_task =
+          submit_host_kv_load_async(input_on_device.input_params);
+    }
     if (has_prefill_kv && !empty_prefill_dp_shard) {
+      const bool needs_sync_host_restore =
+          has_host_restore &&
+          input_on_device.input_params.parallel.host_backed_restore ==
+              nullptr &&
+          !input_on_device.input_params.parallel.host_restore_rejected;
+      const bool can_early_submit_prefill_kv =
+          input_on_device.input_params.meta.batch_forward_type.no_decode() &&
+          !needs_sync_host_restore;
       if (can_early_submit_prefill_kv && pending_deferred_prefill_kv_ == 0) {
         input_on_device.input_params.prefill_layerwise_context =
             prefill_layerwise_kv_cache_->submit_async(
@@ -2559,6 +2567,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
                         promise = std::move(promise),
                         schedule_overlap,
                         deferred_prefill_kv,
+                        host_kv_load_task = std::move(host_kv_load_task),
                         transfer_submission =
                             std::move(transfer_submission)]() mutable {
     const auto started = queued ? Clock::now() : Clock::time_point{};
@@ -2602,21 +2611,12 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
         prefill_kv_context->cancel_preparation();
       }
     });
-    try {
-      // The only set_hierarchy_layer_synchronizer site that can observe the
-      // missing-handle throw from HierarchyKVCacheTransfer. Later
-      // target/draft re-entries (SpeculativeWorkerImpl::step,
-      // DFlash2WorkerImpl::execute_draft_query) receive this same input
-      // after the handle was consumed and requires_host_restore cleared,
-      // so they cannot re-arm the failure.
-      set_hierarchy_layer_synchronizer(input.input_params);
-    } catch (const std::exception& e) {
-      // A missing Host restore handle fails this batch through the future
-      // instead of terminating the worker thread.
-      LOG(ERROR) << "Host restore setup failed: " << e.what();
-      promise.setException(folly::exception_wrapper(std::current_exception()));
-      return;
-    }
+    bool host_kv_load_completed_normally = false;
+    auto drain_host_kv_load = folly::makeGuard([&]() {
+      if (!host_kv_load_completed_normally && host_kv_load_task.active()) {
+        host_kv_load_task.drain(device_);
+      }
+    });
 
     auto result = folly::makeTryWith([&] {
       // Deliver submission failures through the normal step error path.
@@ -2638,9 +2638,17 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       }
       if (output.has_value()) {
         output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+        if (output->failed_request_ids.empty()) {
+          host_kv_load_completed_normally = true;
+        }
       }
       return output;
     });
+    if (!host_kv_load_completed_normally && host_kv_load_task.active()) {
+      // Drain before resolving the step promise so Master cannot release
+      // Batch::inflight_blocks_ while Host restore reads are still in flight.
+      host_kv_load_task.drain(device_);
+    }
     if (!schedule_overlap) {
       promise.setTry(std::move(result));
     } else {
@@ -3598,15 +3606,15 @@ void WorkerImpl::clear_hierarchy_kv_cache_transfer() {
   hierarchy_kv_cache_store_key_component_.clear();
 }
 
-void WorkerImpl::set_hierarchy_layer_synchronizer(
+HostKVLoadTask WorkerImpl::submit_host_kv_load_async(
     ModelInputParams& input_params) {
-  CHECK(!input_params.meta.requires_host_restore ||
-        hierarchy_kv_cache_transfer_ != nullptr)
+  if (!input_params.has_host_restore()) {
+    return {};
+  }
+  CHECK(hierarchy_kv_cache_transfer_ != nullptr)
       << "Missing Host restore manager at batch_id="
       << input_params.meta.batch_id;
-  if (hierarchy_kv_cache_transfer_ != nullptr) {
-    hierarchy_kv_cache_transfer_->set_layer_synchronizer(input_params);
-  }
+  return hierarchy_kv_cache_transfer_->submit_kv_load_async(input_params);
 }
 
 std::vector<uint8_t> WorkerImpl::prefetch_kv_blocks(

@@ -74,8 +74,13 @@ class Batch {
 
   uint64_t batch_id() const { return batch_id_; }
 
-  void require_host_restore() { requires_host_restore_ = true; }
-  bool requires_host_restore() const { return requires_host_restore_; }
+  void set_host_restore_blocks(std::vector<BlockTransferInfo> blocks) {
+    host_restore_blocks_ = std::move(blocks);
+  }
+  const std::vector<BlockTransferInfo>& host_restore_blocks() const {
+    return host_restore_blocks_;
+  }
+  bool requires_host_restore() const { return !host_restore_blocks_.empty(); }
 
   void add_inflight_blocks(std::vector<Block> blocks) {
     if (blocks.empty()) {
@@ -227,7 +232,7 @@ class Batch {
 
   bool selected_for_batch_log_ = false;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
-  bool requires_host_restore_ = false;
+  std::vector<BlockTransferInfo> host_restore_blocks_;
 };
 
 }  // namespace xllm

@@ -1462,9 +1462,7 @@ void HierarchyCacheCoordinator::dispatch_load_for_dp(size_t dp_rank,
   }
   batch.add_inflight_blocks(std::move(source_host_blocks));
   batch.set_batch_id();
-  batch.require_host_restore();
-  engine_->transfer_kv_blocks(
-      static_cast<uint32_t>(dp_rank), batch.batch_id(), transfers);
+  batch.set_host_restore_blocks(std::move(transfers));
 }
 
 void HierarchyCacheCoordinator::flush_offload_for_dp(size_t dp_rank) {

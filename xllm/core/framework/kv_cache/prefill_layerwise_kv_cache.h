@@ -355,6 +355,9 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
   void loader_loop(torch::Device device);
   void process_context_loads(
       const std::shared_ptr<PrefillLayerwiseForwardContext>& context);
+  void resolve_restore_dependencies(
+      PrefillLayerwiseForwardContext& context,
+      PrefillLayerwiseForwardContext::InitialHostLoadPlan* plan) const;
   void resolve_resident_l0_plan(
       const PrefillLayerwiseForwardContext& context,
       PrefillLayerwiseForwardContext::InitialHostLoadPlan* plan);

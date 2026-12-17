@@ -100,12 +100,7 @@ class CacheTransferEngine final : public Engine {
         std::move(stop_requested),
         std::move(done));
   }
-  void transfer_kv_blocks(
-      uint32_t /*dp_rank*/,
-      uint64_t /*batch_id*/,
-      const std::vector<BlockTransferInfo>& blocks) override {
-    loads_ = blocks;
-  }
+
   HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
       const std::vector<BlockTransferInfo>& blocks) override {
@@ -509,7 +504,7 @@ TEST(HierarchyMtpPrefixCacheTest, RestoresEveryBlockProvenByStoreHash) {
   std::vector<Batch> batches(1);
   batches.front().add(sequence);
   coordinator.dispatch_before_step(batches);
-  EXPECT_EQ(engine.loads().size(), 2u);
+  EXPECT_EQ(batches.front().host_restore_blocks().size(), 2u);
   EXPECT_EQ(sequence->kv_state().num_cached_blocks(BlockType::KV), 2u);
   pool.deallocate(sequence);
   coordinator.flush_offload();

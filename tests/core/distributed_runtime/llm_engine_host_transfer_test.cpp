@@ -161,23 +161,12 @@ class RecordingWorker final : public WorkerClient {
     return folly::makeSemiFuture(static_cast<uint32_t>(infos.size()));
   }
 
-  void transfer_kv_blocks(
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& infos) override {
-    ++load_count_;
-    load_batch_id_ = batch_id;
-    load_infos_ = infos;
-  }
-
   uint32_t offload_count_ = 0;
   uint32_t probe_count_ = 0;
   uint32_t probe_timeout_ms_ = 0;
   std::vector<BlockTransferInfo> probe_blocks_;
   std::optional<std::vector<uint8_t>> probe_reply_;
-  uint32_t load_count_ = 0;
-  uint64_t load_batch_id_ = 0;
   std::vector<BlockTransferInfo> offload_infos_;
-  std::vector<BlockTransferInfo> load_infos_;
   std::shared_ptr<const StoragePrefetchRequest> prefetch_request_;
   std::shared_ptr<PrefetchResult> prefetch_result_;
   size_t prefetch_index_ = 0;
@@ -188,81 +177,7 @@ class ClientEngine final : public LLMEngine {
   ClientEngine(runtime::Options options,
                std::vector<std::shared_ptr<WorkerClient>> clients)
       : LLMEngine(std::move(options), std::move(clients)) {}
-
-  void register_host_restore_for_test(
-      uint32_t dp_rank,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& blocks) {
-    register_host_restore(
-        worker_clients_, dp_rank, dp_size_, dp_local_size_, batch_id, blocks);
-  }
 };
-
-class RestoreAckWorker final : public WorkerClient {
- public:
-  explicit RestoreAckWorker(std::future<void> ack = {})
-      : ack_(std::move(ack)) {}
-
-  void transfer_kv_blocks(
-      uint64_t /*unused*/,
-      const std::vector<BlockTransferInfo>& /*unused*/) override {
-    entered.set_value();
-    if (ack_.valid()) {
-      ack_.get();
-    }
-  }
-
-  std::promise<void> entered;
-
- private:
-  std::future<void> ack_;
-};
-
-TEST(EngineHostRestoreTest, SubmitsInParallelAndWaitsForEveryAck) {
-  using namespace std::chrono_literals;
-  std::promise<void> slow_ack;
-  auto slow_worker = std::make_shared<RestoreAckWorker>(slow_ack.get_future());
-  auto fast_worker = std::make_shared<RestoreAckWorker>();
-  runtime::Options options;
-  options.world_size(2).dp_size(1).cp_size(1).max_host_memory_utilization(0.8);
-  ClientEngine engine(std::move(options), {slow_worker, fast_worker});
-  BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
-  info.transfer_type = TransferType::H2D;
-  auto registration = std::async(std::launch::async, [&] {
-    engine.transfer_kv_blocks(/*dp_rank=*/0, /*batch_id=*/123, {info});
-  });
-  auto release_ack = folly::makeGuard([&] { slow_ack.set_value(); });
-
-  ASSERT_EQ(slow_worker->entered.get_future().wait_for(5s),
-            std::future_status::ready);
-  ASSERT_EQ(fast_worker->entered.get_future().wait_for(5s),
-            std::future_status::ready);
-  EXPECT_EQ(registration.wait_for(20ms), std::future_status::timeout);
-
-  slow_ack.set_value();
-  release_ack.dismiss();
-  EXPECT_EQ(registration.wait_for(5s), std::future_status::ready);
-  EXPECT_NO_THROW(registration.get());
-}
-
-TEST(EngineHostRestoreTest, RegistrationWaitHasItsOwnDeadline) {
-  using namespace std::chrono_literals;
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(
-      {
-        ExecutionConfig::get_instance().forward_execution_timeout_ms(5000);
-        auto worker = std::make_shared<RestoreAckWorker>(std::async(
-            std::launch::async, [] { std::this_thread::sleep_for(2s); }));
-        runtime::Options options;
-        options.world_size(1).dp_size(1).cp_size(1).max_host_memory_utilization(
-            0.8);
-        ClientEngine engine(std::move(options), {worker});
-        BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
-        info.transfer_type = TransferType::H2D;
-        engine.transfer_kv_blocks(/*dp_rank=*/0, /*batch_id=*/123, {info});
-      },
-      "H2D registration wait failed for batch_id=123");
-}
 
 struct TransferTopology {
   uint32_t workers_;
@@ -303,18 +218,11 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
   for (auto& future : futures.replies) {
     EXPECT_EQ(std::move(future).get(), 1U);
   }
-  info.transfer_type = TransferType::H2D;
-  engine.transfer_kv_blocks(topology.rank_, /*batch_id=*/123, {info});
-  engine.transfer_kv_blocks(
-      topology.rank_, /*batch_id=*/124, std::vector<BlockTransferInfo>{});
   std::vector<uint32_t> offloaded;
-  std::vector<uint32_t> loaded;
   offloaded.reserve(topology.workers_);
-  loaded.reserve(topology.workers_);
   for (uint32_t i = 0; i < topology.workers_; ++i) {
     const auto& worker = *workers[i];
     EXPECT_LE(worker.offload_count_, 1U);
-    EXPECT_LE(worker.load_count_, 1U);
     if (worker.offload_count_ != 0) {
       offloaded.emplace_back(i);
       ASSERT_EQ(worker.offload_infos_.size(), 1U);
@@ -322,22 +230,8 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
       EXPECT_EQ(worker.offload_infos_[0].dst_block_id, 7);
       EXPECT_EQ(worker.offload_infos_[0].transfer_type, TransferType::D2H);
     }
-    if (worker.load_count_ == 0) {
-      continue;
-    }
-    loaded.emplace_back(i);
-    EXPECT_EQ(worker.load_batch_id_, 123U);
-    ASSERT_EQ(worker.load_infos_.size(), 1U);
-    EXPECT_EQ(worker.load_infos_[0].src_block_id, 3);
-    EXPECT_EQ(worker.load_infos_[0].dst_block_id, 7);
-    EXPECT_EQ(worker.load_infos_[0].block_type, BlockType::KV);
-    EXPECT_EQ(worker.load_infos_[0].transfer_type, TransferType::H2D);
-    EXPECT_TRUE(std::equal(std::begin(info.hash_key),
-                           std::end(info.hash_key),
-                           std::begin(worker.load_infos_[0].hash_key)));
   }
   EXPECT_EQ(offloaded, topology.expected_);
-  EXPECT_EQ(loaded, topology.expected_);
 
   info.transfer_type = TransferType::H2G;
   const std::vector<uint32_t> store_workers = {topology.expected_.front()};
@@ -929,77 +823,7 @@ TEST(EngineHostTransferRoutingTest,
   }
 }
 
-TEST(EngineHostRestoreTest,
-     RegisterHostRestorePartialStripeRoutesOnlyNonEmptyWorkers) {
-  std::vector<std::shared_ptr<WorkerClient>> clients;
-  std::vector<std::shared_ptr<RecordingWorker>> workers;
-  for (int i = 0; i < 4; ++i) {
-    auto worker = std::make_shared<RecordingWorker>();
-    clients.emplace_back(worker);
-    workers.emplace_back(std::move(worker));
-  }
-  runtime::Options options;
-  options.world_size(4).dp_size(1).cp_size(1).max_host_memory_utilization(0.8);
-  ClientEngine engine(std::move(options), clients);
-  BlockTransferInfo kv_s0(/*src_block_id=*/1, /*dst_block_id=*/10);
-  kv_s0.transfer_type = TransferType::H2D;
-  kv_s0.block_type = BlockType::KV;
-  kv_s0.token_stripe = 0;
-
-  BlockTransferInfo kv_s2(/*src_block_id=*/3, /*dst_block_id=*/12);
-  kv_s2.transfer_type = TransferType::H2D;
-  kv_s2.block_type = BlockType::KV;
-  kv_s2.token_stripe = 2;
-
-  // Case (a): partial stripes without shared transfers -> all 4 DP workers
-  // receive batch_id registration so every rank creates a consistent
-  // HostKVLoadHandle and filters locally by static ownership.
-  std::vector<BlockTransferInfo> partial_kv = {kv_s0, kv_s2};
-  engine.register_host_restore_for_test(
-      /*dp_rank=*/0, /*batch_id=*/701, partial_kv);
-  for (size_t r = 0; r < 4; ++r) {
-    EXPECT_EQ(workers[r]->load_count_, 1U);
-    EXPECT_EQ(workers[r]->load_batch_id_, 701U);
-    ASSERT_EQ(workers[r]->load_infos_.size(), 2U);
-    EXPECT_EQ(workers[r]->load_infos_[0].dst_block_id, 10);
-    EXPECT_EQ(workers[r]->load_infos_[1].dst_block_id, 12);
-  }
-
-  // Case (b): partial stripes + shared LINEAR -> all 4 workers receive full
-  // batch.
-  BlockTransferInfo linear(/*src_block_id=*/9, /*dst_block_id=*/99);
-  linear.transfer_type = TransferType::H2D;
-  linear.block_type = BlockType::LINEAR;
-  std::vector<BlockTransferInfo> with_shared = partial_kv;
-  with_shared.emplace_back(linear);
-  engine.register_host_restore_for_test(
-      /*dp_rank=*/0, /*batch_id=*/702, with_shared);
-  for (size_t r = 0; r < 4; ++r) {
-    EXPECT_EQ(workers[r]->load_count_, 2U);
-    ASSERT_EQ(workers[r]->load_infos_.size(), 3U);
-    EXPECT_EQ(workers[r]->load_infos_[2].block_type, BlockType::LINEAR);
-  }
-}
-
-TEST(EngineHostRestoreTest, RegisterHostRestoreEmptyBatchReturnsImmediately) {
-  std::vector<std::shared_ptr<WorkerClient>> clients;
-  std::vector<std::shared_ptr<RecordingWorker>> workers;
-  for (int i = 0; i < 4; ++i) {
-    auto worker = std::make_shared<RecordingWorker>();
-    clients.emplace_back(worker);
-    workers.emplace_back(std::move(worker));
-  }
-  runtime::Options options;
-  options.world_size(4).dp_size(1).cp_size(1).max_host_memory_utilization(0.8);
-  ClientEngine engine(std::move(options), clients);
-  engine.register_host_restore_for_test(
-      /*dp_rank=*/0, /*batch_id=*/703, std::vector<BlockTransferInfo>{});
-  for (const auto& worker : workers) {
-    EXPECT_EQ(worker->load_count_, 0U);
-  }
-}
-
-TEST(EngineHostTransferTest, CrossNodeBroadcastsD2HAndH2DAndH2GToOwners) {
+TEST(EngineHostTransferTest, CrossNodeBroadcastsD2HAndH2GToOwners) {
   std::vector<std::shared_ptr<WorkerClient>> clients;
   std::vector<std::shared_ptr<RecordingWorker>> workers;
   for (int i = 0; i < 8; ++i) {
@@ -1056,19 +880,6 @@ TEST(EngineHostTransferTest, CrossNodeBroadcastsD2HAndH2DAndH2GToOwners) {
   }
   for (size_t r : {1U, 2U, 3U, 5U, 6U, 7U}) {
     EXPECT_EQ(workers[r]->offload_count_, 0U);
-  }
-
-  // H2D broadcasts all 4 stripes to every rank in the DP.
-  runtime::Options options;
-  options.world_size(8).dp_size(1).cp_size(8).max_host_memory_utilization(0.8);
-  ClientEngine engine(std::move(options), clients);
-  for (BlockTransferInfo& info : batch) {
-    info.transfer_type = TransferType::H2D;
-  }
-  engine.register_host_restore_for_test(/*dp_rank=*/0, /*batch_id=*/901, batch);
-  for (const auto& w : workers) {
-    EXPECT_EQ(w->load_count_, 1U);
-    EXPECT_EQ(w->load_infos_.size(), 4U);
   }
 }
 

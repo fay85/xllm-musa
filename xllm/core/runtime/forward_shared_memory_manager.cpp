@@ -979,6 +979,18 @@ inline void write_swap_blocks(RawInputSerializeContext& context,
   }
 }
 
+inline void write_host_restore_blocks(
+    RawInputSerializeContext& context,
+    const std::vector<BlockTransferInfo>& blocks) {
+  write_data(context.descriptor, static_cast<uint64_t>(blocks.size()));
+  for (const auto& b : blocks) {
+    write_data(context.descriptor, b.src_block_id);
+    write_data(context.descriptor, b.dst_block_id);
+    write_data(context.descriptor, static_cast<uint8_t>(b.block_type));
+    write_data(context.descriptor, b.token_stripe);
+  }
+}
+
 inline void write_vector_tensor(char*& buffer,
                                 const std::vector<torch::Tensor>& tensor_vec) {
   int32_t tensor_num = tensor_vec.size();
@@ -1831,6 +1843,31 @@ inline void read_swap_blocks(ReadContext& context,
   }
 }
 
+inline void read_host_restore_blocks(ReadContext& context,
+                                     std::vector<BlockTransferInfo>& blocks) {
+  uint64_t size = 0;
+  read_data(context, size);
+  blocks.clear();
+  blocks.reserve(size);
+
+  for (uint64_t i = 0; i < size; ++i) {
+    int32_t src_block_id = -1;
+    int32_t dst_block_id = -1;
+    uint8_t block_type = 0;
+    int32_t token_stripe = -1;
+    read_data(context, src_block_id);
+    read_data(context, dst_block_id);
+    read_data(context, block_type);
+    read_data(context, token_stripe);
+    BlockTransferInfo info(src_block_id, dst_block_id);
+    std::memset(info.hash_key, 0, sizeof(info.hash_key));
+    info.block_type = static_cast<BlockType>(block_type);
+    info.transfer_type = TransferType::H2D;
+    info.token_stripe = token_stripe;
+    blocks.emplace_back(std::move(info));
+  }
+}
+
 inline void read_vector_tensor(const char*& buffer,
                                std::vector<torch::Tensor>& tensor_vec) {
   int32_t tensor_num;
@@ -2435,7 +2472,6 @@ inline void deserialize_forward_input_payload(
   read_data(context, input_params.meta.q_max_seq_len);
   read_data(context, input_params.meta.batch_id);
   read_data(context, input_params.meta.batch_log_producer_id);
-  read_data(context, input_params.meta.requires_host_restore);
   read_data(context, input_params.meta.is_graph_warmup);
   read_data(context, input_params.execution_batch.num_reqs);
   read_data(context, input_params.execution_batch.num_tokens);
@@ -2505,6 +2541,8 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
   read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
   read_swap_blocks(context, input_params.block_copy.swap_blocks);
+  read_host_restore_blocks(context,
+                           input_params.block_copy.host_restore_blocks);
   read_tensor(context, input_params.block_copy.src_block_indices, stream);
   read_tensor(context, input_params.block_copy.dst_block_indices, stream);
   read_tensor(context, input_params.block_copy.cum_sum, stream);
@@ -3067,7 +3105,6 @@ inline void serialize_forward_input_sections(
   write_data(context.descriptor, input_params.meta.q_max_seq_len);
   write_data(context.descriptor, input_params.meta.batch_id);
   write_data(context.descriptor, input_params.meta.batch_log_producer_id);
-  write_data(context.descriptor, input_params.meta.requires_host_restore);
   write_data(context.descriptor, input_params.meta.is_graph_warmup);
   write_data(context.descriptor, input_params.execution_batch.num_reqs);
   write_data(context.descriptor, input_params.execution_batch.num_tokens);
@@ -3157,6 +3194,8 @@ inline void serialize_forward_input_sections(
                input_params.embedding.mtp_bootstrap_row_idxes);
   write_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
   write_swap_blocks(context, input_params.block_copy.swap_blocks);
+  write_host_restore_blocks(context,
+                            input_params.block_copy.host_restore_blocks);
   write_tensor(context, input_params.block_copy.src_block_indices);
   write_tensor(context, input_params.block_copy.dst_block_indices);
   write_tensor(context, input_params.block_copy.cum_sum);

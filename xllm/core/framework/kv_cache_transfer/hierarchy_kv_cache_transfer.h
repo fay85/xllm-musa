@@ -130,8 +130,10 @@ class HierarchyKVCacheTransfer final {
   bool owns_canonical_store() const;
   StoreProbeKeyGroups store_key_prefixes() const;
   CacheBlockCounts host_block_counts() const;
-  std::optional<HostKVLoadHandle> take_load_handle(uint64_t batch_id);
-  void set_layer_synchronizer(ModelInputParams& params);
+  // Launches async H2D / progressive H2H Host restore directly from
+  // params.block_copy.host_restore_blocks, installs the resulting layer
+  // synchronizer onto params.parallel, and consumes host_restore_blocks.
+  HostKVLoadTask submit_kv_load_async(ModelInputParams& params);
   [[nodiscard]] bool supports_block_type(BlockType block_type) const;
   [[nodiscard]] bool supports_block_type(CacheRole role,
                                          BlockType block_type) const;
@@ -213,7 +215,6 @@ class HierarchyKVCacheTransfer final {
   std::unique_ptr<KVCacheStore> kv_cache_store_;
 
   mutable std::mutex mutex_;
-  std::unordered_map<uint64_t, HostKVLoadHandle> load_handles_;
 };
 
 }  // namespace xllm

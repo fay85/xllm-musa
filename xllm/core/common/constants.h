@@ -22,9 +22,6 @@ namespace xllm {
 inline constexpr char kInferContentLength[] = "Infer-Content-Length";
 inline constexpr char kContentLength[] = "Content-Length";
 
-// Bounds H2D handle registration before forward dispatch.
-inline constexpr int32_t kHostRestoreRegistrationTimeoutMs = 1000;
-
 inline constexpr int64_t kBytesPerMiB = 1024 * 1024;
 inline constexpr int64_t kDefaultEncoderCacheMiB = 256;
 inline constexpr int64_t kMaxAutoEncoderCacheMiB = 4096;

@@ -101,11 +101,6 @@ class SpeculativeEngineBase final : public Engine {
       const uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& blocks) override;
 
-  void transfer_kv_blocks(
-      const uint32_t dp_rank,
-      const uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& blocks) override;
-
   void prefetch_from_storage(
       const uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,

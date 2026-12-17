@@ -43,38 +43,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class SlowHostRestoreService final : public proto::DistributeWorker {
- public:
-  void TransferBlocks(google::protobuf::RpcController* /*unused*/,
-                      const proto::BlockTransferInfos* request,
-                      proto::TransferStatus* response,
-                      google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    bthread_usleep(2000000);
-    response->set_success_cnt(request->transfer_infos_size());
-  }
-};
-
-TEST(CommChannelFailureTest, HostRestoreRegistrationRpcHonorsDeadline) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(
-      {
-        SlowHostRestoreService service;
-        brpc::Server server;
-        ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE),
-                  0);
-        ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
-        CommChannel channel;
-        ASSERT_TRUE(channel.init_brpc(
-            butil::endpoint2str(server.listen_address()).c_str()));
-        BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
-        info.transfer_type = TransferType::H2D;
-        ExecutionConfig::get_instance().forward_execution_timeout_ms(5000);
-        channel.transfer_kv_blocks(/*batch_id=*/123, {info});
-      },
-      "H2D transfer registration RPC failed for batch_id=123.*timeout=1000ms");
-}
-
 TEST(CommChannelFailureTest,
      RpcFailureResolvesWithFailureInsteadOfEmptyOutput) {
   auto* closure = new ExecuteModelClosure();

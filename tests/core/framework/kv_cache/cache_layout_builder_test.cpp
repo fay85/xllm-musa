@@ -2772,4 +2772,115 @@ TEST(CacheLayoutBuilderTest, PrefillOverlappingRejectionAndAbortSafety) {
   }
 }
 
+TEST(CacheLayoutBuilderTest,
+     PrefillHostRestoreSharedPoolDefersDependencyLookupUntilEnter) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  const torch::Device cpu(torch::kCPU);
+  const KVCacheShape shape(KVCacheShapeDimensions{
+      .key_cache_shape = {2, 2, 1, 4}, .value_cache_shape = {2, 2, 1, 4}});
+  KVCacheCreateOptions options;
+  options.device(cpu).dtype(torch::kFloat32).num_layers(kLayers).block_size(2);
+  HostPoolProcessGroup::Exchange exchange(/*world_size=*/2);
+  HostPoolProcessGroup group0(0, exchange), group1(1, exchange);
+  auto state0 = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  auto state1 = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  std::array<std::vector<KVCache>, 2> caches;
+  auto make_rank = [&](int32_t rank, HostPoolProcessGroup* g, auto& s) {
+    return std::make_unique<PrefillLayerwiseKVCache>(
+        shape,
+        options,
+        kBuffers,
+        1024 * 1024,
+        caches[rank],
+        g,
+        1,
+        0,
+        true,
+        std::make_unique<InstrumentedCpuBatchMemcpy>(s));
+  };
+  auto r0_fut = std::async(std::launch::async,
+                           [&] { return make_rank(0, &group0, state0); });
+  auto r1 = make_rank(1, &group1, state1);
+  auto r0 = r0_fut.get();
+
+  HostKVGroupLayout group{0};
+  constexpr size_t kBlockBytes = 2 * 1 * 4 * sizeof(float);
+  for (auto role : {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
+    torch::Tensor host = torch::zeros({2, kLayers, 2, 1, 4}, torch::kFloat32);
+    for (int64_t l = 0; l < kLayers; ++l) {
+      host[0][l].fill_(static_cast<float>(100 + l));
+    }
+    group.host_roles.emplace(role, std::move(host));
+    group.role_block_regions[role] = {{0, 0, kBlockBytes, true, 1, 0}};
+  }
+  for (int64_t l = 0; l < kLayers; ++l) {
+    r0->host_caches()[l].get_k_cache()[0].fill_(999.0f);
+    r0->host_caches()[l].get_v_cache()[0].fill_(999.0f);
+    group.layers.emplace_back(HostKVLayerLayout{
+        l, l, r0->host_caches()[l].get_block_type_tensors(BlockType::KV)});
+  }
+  const auto layout = std::make_shared<HostKVLayout>(
+      kLayers, std::vector<HostKVGroupLayout>{std::move(group)}, cpu);
+
+  constexpr uint64_t kBatchId = 1;
+  ModelInputParams params;
+  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  params.meta.batch_id = kBatchId;
+  params.parallel.layer_wise_load_batch_id = kBatchId;
+  params.parallel.host_backed_restore = std::make_shared<HostBackedKVRestore>(
+      HostBackedKVRestore{layout, {{0, 0, 0}}});
+  params.parallel.layer_wise_load_synchronizer =
+      std::make_shared<PrefillRestoreSynchronizer>();
+  params.parallel.layers_per_event = 1;
+  params.attention.host.block_tables = torch::tensor({{0, 1}}, torch::kInt32);
+  params.attention.host.kv_seq_lens = {4};
+  params.attention.host.q_seq_lens = {2};
+  BlockTransferInfo transfer(0, 0);
+  transfer.transfer_type = TransferType::H2D;
+
+  // Non-owner rank 1 submits BEFORE owner rank 0 registers the H2H restore.
+  r1->register_host_restore(kBatchId, {transfer});
+  auto ctx1 = r1->submit_async(params, 2, false);
+  r0->register_host_restore(kBatchId, {transfer});
+  auto ctx0 = r0->submit_async(params, 2, false);
+  ASSERT_NE(ctx0, nullptr);
+  ASSERT_NE(ctx1, nullptr);
+  auto act0 = std::async(std::launch::async,
+                         [&] { return r0->activate(ctx0, nullptr); });
+  ASSERT_TRUE(r1->activate(ctx1, nullptr));
+  ASSERT_TRUE(act0.get());
+
+  auto expect_layer = [&](int64_t l, float v) {
+    EXPECT_TRUE(
+        r0->layer_cache(*ctx0, l).get_k_cache()[0].eq(v).all().item<bool>());
+    EXPECT_TRUE(
+        r1->layer_cache(*ctx1, l).get_k_cache()[0].eq(v).all().item<bool>());
+  };
+  for (int64_t l = 0; l < 1 + kBuffers; ++l) {
+    ASSERT_TRUE(ctx0->synchronize_layer(l));
+    ASSERT_TRUE(ctx1->synchronize_layer(l));
+    expect_layer(l, static_cast<float>(100 + l));
+  }
+
+  // Layer 3 reads shared HostPool: rank 1 waits for rank 0 H2H publication.
+  auto r1_l3 = std::async(std::launch::async,
+                          [&] { return ctx1->synchronize_layer(3); });
+  EXPECT_EQ(r1_l3.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  for (int64_t l = 0; l < kLayers; ++l) {
+    r0->host_caches()[l].get_k_cache()[0].fill_(static_cast<float>(100 + l));
+    r0->host_caches()[l].get_v_cache()[0].fill_(static_cast<float>(100 + l));
+    r0->publish_host_restore_layer(kBatchId, l);
+  }
+  ASSERT_EQ(r1_l3.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  ASSERT_TRUE(r1_l3.get());
+  ASSERT_TRUE(ctx0->synchronize_layer(3));
+  expect_layer(3, 103.0f);
+
+  auto fin0 = std::async(std::launch::async, [&] { return ctx0->finish(); });
+  ASSERT_TRUE(ctx1->finish());
+  ASSERT_TRUE(fin0.get());
+}
+
 }  // namespace xllm

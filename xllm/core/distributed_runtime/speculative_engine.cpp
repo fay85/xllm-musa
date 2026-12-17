@@ -218,14 +218,6 @@ HostTransferDispatch SpeculativeEngineBase<TargetEngine>::transfer_kv_blocks(
 }
 
 template <typename TargetEngine>
-void SpeculativeEngineBase<TargetEngine>::transfer_kv_blocks(
-    const uint32_t dp_rank,
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& blocks) {
-  engine_->transfer_kv_blocks(dp_rank, batch_id, blocks);
-}
-
-template <typename TargetEngine>
 void SpeculativeEngineBase<TargetEngine>::prefetch_from_storage(
     const uint32_t dp_rank,
     std::shared_ptr<const StoragePrefetchRequest> request,

@@ -4534,5 +4534,139 @@ TEST(VlmPDMetadataTest, ProductionFirstGenerationSendsNegativeDelta) {
             17u);
 }
 
+TEST(DisaggPDSchedulerTest,
+     PrefillOverlapHostCachePinsInflightAndGatesOffload) {
+  class HierarchyOverlapEngine final : public FakeEngine {
+   public:
+    HierarchyOverlapEngine() : FakeEngine(16, 2) {}
+    HostTransferDispatch transfer_kv_blocks(
+        uint32_t,
+        const std::vector<BlockTransferInfo>& blocks) override {
+      for (const auto& b : blocks) {
+        d2h += static_cast<size_t>(b.transfer_type == TransferType::D2H);
+        h2g += static_cast<size_t>(b.transfer_type == TransferType::H2G);
+      }
+      HostTransferDispatch d;
+      d.target_count = 1;
+      d.replies.emplace_back(
+          folly::makeSemiFuture(static_cast<uint32_t>(blocks.size())));
+      return d;
+    }
+    size_t d2h = 0, h2g = 0;
+  };
+
+  BlockManagerPool::Options cache_opts;
+  cache_opts.num_blocks(16)
+      .host_num_blocks(16)
+      .kv_block_size(2)
+      .dp_size(1)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .enable_disagg_pd(true)
+      .enable_kvcache_store(true);
+  HierarchyOverlapEngine engine;
+  set_metrics_model(engine);
+  auto pool = std::make_unique<HierarchyBlockManagerPool>(cache_opts);
+  HierarchyBlockManagerPool* raw_pool = pool.get();
+  engine.replace_block_manager(std::move(pool));
+  auto host_evictable = [&]() {
+    return raw_pool->host_manager_for_dp(0)
+        ->leaf_entries()
+        .at(BlockType::KV)
+        .leaf->num_evictable_blocks();
+  };
+  auto opts = make_options();
+  opts.enable_schedule_overlap(true)
+      .enable_chunked_prefill(true)
+      .max_tokens_per_chunk_for_prefill(4);
+  TestDisaggPDScheduler prefill(&engine, opts);
+  HierarchyCacheCoordinator coordinator(&engine, raw_pool, &prefill);
+  prefill.set_hierarchy_cache_coordinator(&coordinator);
+
+  {
+    auto seed = make_request({1, 2, 3}, "seed");
+    Sequence* seq = seed->sequences()[0].get();
+    ASSERT_TRUE(raw_pool->allocate(seq, 3));
+    seq->kv_state().set_kv_cache_tokens_num(2);
+    seq->kv_state().set_kv_written_tokens_num(2);
+    raw_pool->deallocate(seq);
+    coordinator.flush_offload();
+    ASSERT_EQ(engine.d2h, 1u);
+    ASSERT_EQ(engine.h2g, 1u);
+    ASSERT_EQ(host_evictable(), 1u);
+    raw_pool->BlockManagerPool::reset_prefix_cache();
+    engine.d2h = engine.h2g = 0;
+  }
+
+  std::vector<size_t> restores, evictable;
+  std::vector<RawForwardOutput> replies;
+  size_t collected = 0;
+  bool fail_next = false;
+  engine.forward = [&](std::vector<Batch>& batches) {
+    Batch& b = batches.front();
+    ForwardInput fi = b.prepare_forward_input(1, 0, engine.model_args());
+    b.record_scheduled_token_ranges(fi);
+    restores.push_back(fi.input_params.block_copy.host_restore_blocks.size());
+    evictable.push_back(host_evictable());
+    RawForwardOutput out;
+    if (fi.sampling_params.sample_idxes.defined()) {
+      out.outputs.resize(fi.sampling_params.sample_idxes.numel());
+    }
+    for (auto& s : out.outputs) s.tokens.push_back(RawToken{.id = -1});
+    b.process_sample_output(out, false);
+    for (auto& s : out.outputs) s.tokens.front().id = 99;
+    replies.emplace_back(std::move(out));
+    return ForwardOutput{};
+  };
+  engine.complete_forward = [&](std::vector<Batch>& batches) {
+    Batch& b = batches.front();
+    RawForwardOutput out = std::move(replies.at(collected++));
+    if (fail_next) {
+      out.failed_request_ids = {b[0]->request_id()};
+      fail_next = false;
+    }
+    b.process_sample_output(out, true);
+    b.update_hbm_token_progress();
+  };
+
+  // Part 1: Overlapped 2-chunk Prefill with Host restore + failed PUSH.
+  auto fail_req =
+      make_overlap_request({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, "fail-req", 1);
+  prefill.admit_prefill(fail_req);
+  prefill.step(absl::ZeroDuration());  // Dispatch Chunk 1 ([1..6], H2D [1,2]).
+  EXPECT_EQ(restores, (std::vector<size_t>{1u}));
+  EXPECT_EQ(evictable, (std::vector<size_t>{0u}));
+  EXPECT_EQ(host_evictable(), 0u);
+  EXPECT_EQ(engine.d2h, 0u);
+
+  prefill.step(absl::ZeroDuration());  // Dispatch Chunk 2, collect Chunk 1.
+  EXPECT_EQ(restores, (std::vector<size_t>{1u, 0u}));
+  EXPECT_EQ(evictable, (std::vector<size_t>{0u, 0u}));
+  EXPECT_EQ(host_evictable(), 1u);
+  EXPECT_EQ(fail_req->sequences()[0]->kv_state().kv_written_tokens_num(), 6u);
+  EXPECT_EQ(engine.d2h, 0u);
+
+  fail_next = true;
+  prefill.step(absl::ZeroDuration());  // Collect failed Chunk 2 & retire.
+  prefill.step(absl::ZeroDuration());  // Idle flush_offload().
+  EXPECT_TRUE(fail_req->error_status().has_value());
+  EXPECT_EQ(engine.d2h, 0u);
+  EXPECT_EQ(engine.h2g, 0u);
+
+  // Part 2: Successful overlapped Prefill offloads newly written block {7, 8}.
+  raw_pool->BlockManagerPool::reset_prefix_cache();
+  auto ok_req = make_overlap_request({1, 2, 7, 8}, "ok-req", 1);
+  prefill.admit_prefill(ok_req);
+  prefill.step(absl::ZeroDuration());
+  EXPECT_EQ(restores.back(), 1u);
+  EXPECT_EQ(host_evictable(), 0u);
+  prefill.step(absl::ZeroDuration());
+  prefill.step(absl::ZeroDuration());
+  EXPECT_TRUE(ok_req->finished());
+  EXPECT_EQ(host_evictable(), 2u);
+  EXPECT_EQ(engine.d2h, 1u);
+  EXPECT_EQ(engine.h2g, 1u);
+}
+
 }  // namespace
 }  // namespace xllm

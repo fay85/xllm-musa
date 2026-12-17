@@ -194,7 +194,6 @@ void LLMEngine::init_worker_topology() {
   dp_batch_embedding_ids_.resize(dp_size_);
   dp_batch_request_ids_.resize(dp_size_);
   dp_batch_generations_.resize(dp_size_, 0);
-  init_host_restore_threadpool(options_, dp_local_size_);
 }
 
 runtime::DecodeGraphWarmupConfig LLMEngine::decode_graph_warmup_config() const {
@@ -449,14 +448,6 @@ HostTransferDispatch LLMEngine::transfer_kv_blocks(
                                 dp_local_size_,
                                 host_cache_topology_,
                                 blocks);
-}
-
-void LLMEngine::transfer_kv_blocks(
-    const uint32_t dp_rank,
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& blocks) {
-  register_host_restore(
-      worker_clients_, dp_rank, dp_size_, dp_local_size_, batch_id, blocks);
 }
 
 void LLMEngine::prefetch_from_storage(

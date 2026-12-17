@@ -142,11 +142,10 @@ TEST_P(CompressedKVHostTransferTest, LogicalRequestRestoresAllPhysicalGroups) {
   BlockTransferInfo load(0, 1);
   load.block_type = BlockType::KV;
   load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(17, {load}), 1U);
   ModelInputParams input_params;
   input_params.meta.batch_id = 17;
-  input_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(input_params);
+  input_params.block_copy.host_restore_blocks = {load};
+  (void)transfer.submit_kv_load_async(input_params);
   ASSERT_TRUE(input_params.synchronize_all_layers());
   for (KVCache& cache : caches) {
     for (const KVCacheTensor& tensor : cache.get_cache_tensors()) {
@@ -220,11 +219,10 @@ TEST(HierarchyKVCacheTransferTest,
   ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/18, {offload}), 1U);
   BlockTransferInfo load(/*src_id=*/0, /*dst_id=*/1);
   load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/18, {load}), 1U);
   ModelInputParams params;
   params.meta.batch_id = 18;
-  params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = {load};
+  (void)transfer.submit_kv_load_async(params);
   ASSERT_TRUE(params.synchronize_all_layers());
   for (const KVCache& cache : caches) {
     for (const auto& [role, tensor] :
@@ -345,11 +343,10 @@ TEST_P(DecodeDsaHierarchyTransferTest, RoundTripsMixedPlacementKv) {
                                hash.data(),
                                TransferType::H2D,
                                BlockType::KV);
-  ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/2, {load}), 1U);
   ModelInputParams params;
   params.meta.batch_id = 2;
-  params.meta.requires_host_restore = true;
-  transfer->set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = {load};
+  (void)transfer->submit_kv_load_async(params);
   ASSERT_TRUE(params.synchronize_all_layers());
   const BlockTypeTensorMap restored_tensors =
       transfer_tensors(restored->front(), BlockType::KV);
@@ -477,11 +474,10 @@ TEST_P(V41HierarchyTransferTest, TokenSourceLayersRoundTripAllRoles) {
                            hash.data(),
                            TransferType::H2D,
                            type);
-    ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/81, {load}), 1u);
     ModelInputParams params;
     params.meta.batch_id = 81;
-    params.meta.requires_host_restore = true;
-    transfer->set_layer_synchronizer(params);
+    params.block_copy.host_restore_blocks = {load};
+    (void)transfer->submit_kv_load_async(params);
     for (int32_t layer = 0; layer < 6; ++layer) {
       ASSERT_TRUE(params.synchronize_layer(layer));
     }
@@ -643,11 +639,10 @@ TEST_P(V41HierarchyTransferTest,
         ASSERT_EQ(transfer->prefetch_kv_blocks(slice, nullptr),
                   std::vector<uint8_t>(block_types.size(), 1));
       }
-      ASSERT_EQ(transfer->transfer_kv_blocks(92, loads), block_types.size());
       ModelInputParams params;
       params.meta.batch_id = 92;
-      params.meta.requires_host_restore = true;
-      transfer->set_layer_synchronizer(params);
+      params.block_copy.host_restore_blocks = loads;
+      (void)transfer->submit_kv_load_async(params);
       for (int32_t layer = 0; layer < 6; ++layer) {
         ASSERT_TRUE(params.synchronize_layer(layer));
       }
@@ -731,24 +726,6 @@ TEST(HierarchyKVCacheTransferTest,
       create_options,
       make_single_rank_layout(model_args, cache_shape, kBlockSize));
 
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  // A missing handle fails the batch by throwing (the former process abort
-  // was degraded so one lost registration cannot restart the whole group);
-  // assert the throw and its message instead of a death.
-  auto expect_missing_handle_failure = [&transfer](ModelInputParams& params) {
-    try {
-      transfer.set_layer_synchronizer(params);
-      FAIL() << "expected the missing-handle batch failure";
-    } catch (const std::runtime_error& error) {
-      EXPECT_NE(std::string(error.what()).find("Host restore handle missing"),
-                std::string::npos);
-    }
-  };
-  ModelInputParams missing;
-  missing.meta.batch_id = kBatchId;
-  missing.meta.requires_host_restore = true;
-  expect_missing_handle_failure(missing);
-
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
   offload_info.transfer_type = TransferType::D2H;
@@ -757,47 +734,34 @@ TEST(HierarchyKVCacheTransferTest,
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
   load_info.block_type = BlockType::KV;
   load_info.transfer_type = TransferType::H2D;
-  EXPECT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 1U);
-
-  missing.meta.batch_id = kBatchId + 1;
-  expect_missing_handle_failure(missing);
+  // Control-plane transfer_kv_blocks rejects H2D; H2D runs via
+  // submit_kv_load_async() from ForwardInput.
+  EXPECT_EQ(transfer.transfer_kv_blocks(kBatchId, {load_info}), 0U);
 
   ModelInputParams input_params;
   input_params.meta.batch_id = kBatchId;
-  input_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(input_params);
+  input_params.block_copy.host_restore_blocks = {load_info};
+  auto load_task = transfer.submit_kv_load_async(input_params);
+  EXPECT_TRUE(load_task.active());
   ASSERT_NE(input_params.parallel.layer_wise_load_synchronizer, nullptr);
-  EXPECT_FALSE(input_params.meta.requires_host_restore);
+  EXPECT_FALSE(input_params.has_host_restore());
   EXPECT_EQ(input_params.parallel.layer_wise_load_batch_id, kBatchId);
   const auto synchronizer = input_params.parallel.layer_wise_load_synchronizer;
-  transfer.set_layer_synchronizer(input_params);
+  // Re-entering submit_kv_load_async() after consumption is a clean no-op.
+  EXPECT_FALSE(transfer.submit_kv_load_async(input_params).active());
   EXPECT_EQ(input_params.parallel.layer_wise_load_synchronizer, synchronizer);
-  EXPECT_FALSE(input_params.meta.requires_host_restore);
-  // A stale flag that carries a synchronizer installed for ANOTHER batch
-  // must not silently reuse it: the layer events belong to that batch, not
-  // this one. The batch-id stamp fails the batch instead.
-  ModelInputParams foreign = input_params;
-  foreign.meta.batch_id = kBatchId + 5;
-  foreign.meta.requires_host_restore = true;
-  try {
-    transfer.set_layer_synchronizer(foreign);
-    FAIL() << "expected the foreign-synchronizer batch failure";
-  } catch (const std::runtime_error& error) {
-    EXPECT_NE(std::string(error.what()).find("belongs to another batch"),
-              std::string::npos);
-  }
-  missing.meta.batch_id = kBatchId;
-  expect_missing_handle_failure(missing);
+
   ModelInputParams next;
   next.meta.batch_id = kBatchId + 1;
-  transfer.set_layer_synchronizer(next);
+  EXPECT_FALSE(transfer.submit_kv_load_async(next).active());
   EXPECT_EQ(next.parallel.layer_wise_load_synchronizer, nullptr);
-  EXPECT_FALSE(next.meta.requires_host_restore);
+
   EXPECT_EQ(input_params.parallel.layer_wise_load_synchronizer->size(), 2U);
   EXPECT_EQ(input_params.parallel.layers_per_event, 2U);
   for (uint32_t layer_index = 0; layer_index < kLayerCount; ++layer_index) {
     ASSERT_TRUE(input_params.synchronize_layer(layer_index));
   }
+  load_task.drain(device);
 
   for (KVCache& cache : caches) {
     EXPECT_TRUE(torch::equal(cache.get_k_cache()[kSourceBlockId],
@@ -884,13 +848,14 @@ void verify_committed_linear_round_trip(const char* model_type) {
   BlockTransferInfo load(/*src_block_id=*/0, kDestinationSlot);
   load.block_type = BlockType::LINEAR;
   load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/9, {load}), 1U);
   ModelInputParams input_params;
   input_params.meta.batch_id = 9;
-  input_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(input_params);
+  input_params.block_copy.host_restore_blocks = {load};
+  auto load_task = transfer.submit_kv_load_async(input_params);
+  EXPECT_TRUE(load_task.active());
+  EXPECT_FALSE(input_params.has_host_restore());
   ASSERT_TRUE(input_params.synchronize_all_layers());
-  EXPECT_FALSE(transfer.take_load_handle(/*batch_id=*/9).has_value());
+  load_task.drain(device);
 
   constexpr int64_t kConvHistoryAxis = 0;
   const torch::Tensor destination_conv = conv[kDestinationSlot];
@@ -1111,13 +1076,14 @@ TEST(HierarchyKVCacheTransferTest, IndependentWindowUsesSeparateHostSlots) {
   BlockTransferInfo load(4, 2);
   load.block_type = BlockType::SWA;
   load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(fixture.transfer->transfer_kv_blocks(42, {load}), 1u);
   ModelInputParams params;
   params.meta.batch_id = 42;
-  params.meta.requires_host_restore = true;
-  fixture.transfer->set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = {load};
+  HostKVLoadTask load_task = fixture.transfer->submit_kv_load_async(params);
+  ASSERT_TRUE(load_task.active());
   ASSERT_TRUE(params.synchronize_draft_layer());
   ASSERT_EQ(device.synchronize_default_stream(), 0);
+  load_task.drain(device);
   for (const auto& [role, tensor] : tensors) {
     EXPECT_TRUE(torch::equal(tensor[1], tensor[2]));
   }
@@ -1206,13 +1172,11 @@ TEST(HierarchyKVCacheTransferTest, MixedH2HAndH2DRoundTripForSharedBlockType) {
     info.transfer_type = TransferType::H2D;
     loads.emplace_back(std::move(info));
   }
-  ASSERT_EQ(fixture.transfer->transfer_kv_blocks(/*batch_id=*/42, loads),
-            loads.size());
-
   ModelInputParams params;
   params.meta.batch_id = 42;
-  params.meta.requires_host_restore = true;
-  fixture.transfer->set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = loads;
+  auto load_task = fixture.transfer->submit_kv_load_async(params);
+  EXPECT_TRUE(load_task.active());
 
   ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_EQ(params.parallel.layer_wise_load_synchronizer->size(), 2U);
@@ -1220,7 +1184,7 @@ TEST(HierarchyKVCacheTransferTest, MixedH2HAndH2DRoundTripForSharedBlockType) {
             static_cast<uint32_t>(kTargetLayers));
   ASSERT_TRUE(params.parallel.draft_load_event_index.has_value());
   EXPECT_EQ(*params.parallel.draft_load_event_index, 1U);
-  EXPECT_FALSE(params.meta.requires_host_restore);
+  EXPECT_FALSE(params.has_host_restore());
 
   for (uint32_t layer = 0; layer < static_cast<uint32_t>(kTargetLayers);
        ++layer) {
@@ -1327,13 +1291,11 @@ TEST(HierarchyKVCacheTransferTest,
 
   ASSERT_EQ(fixture.transfer->transfer_kv_blocks(/*batch_id=*/51, offloads),
             offloads.size());
-  ASSERT_EQ(fixture.transfer->transfer_kv_blocks(/*batch_id=*/52, loads),
-            loads.size());
 
   ModelInputParams params;
   params.meta.batch_id = 52;
-  params.meta.requires_host_restore = true;
-  fixture.transfer->set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = loads;
+  (void)fixture.transfer->submit_kv_load_async(params);
 
   ASSERT_NE(params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_EQ(params.parallel.layer_wise_load_synchronizer->size(), 2U);
@@ -1530,12 +1492,10 @@ TEST(HierarchyKVCacheTransferTest,
     swa_load.transfer_type = TransferType::H2D;
     mixed_load.emplace_back(std::move(swa_load));
   }
-  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/62, mixed_load),
-            mixed_load.size());
   ModelInputParams mixed_params;
   mixed_params.meta.batch_id = 62;
-  mixed_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(mixed_params);
+  mixed_params.block_copy.host_restore_blocks = mixed_load;
+  (void)transfer.submit_kv_load_async(mixed_params);
   ASSERT_NE(mixed_params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_EQ(mixed_params.parallel.layer_wise_load_synchronizer->size(), 2U);
   ASSERT_TRUE(mixed_params.parallel.draft_load_event_index.has_value());
@@ -1566,11 +1526,10 @@ TEST(HierarchyKVCacheTransferTest,
   BlockTransferInfo h2h_only_load(/*src_block_id=*/3, /*dst_block_id=*/3);
   h2h_only_load.block_type = BlockType::KV;
   h2h_only_load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/63, {h2h_only_load}), 1U);
   ModelInputParams h2h_params;
   h2h_params.meta.batch_id = 63;
-  h2h_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(h2h_params);
+  h2h_params.block_copy.host_restore_blocks = {h2h_only_load};
+  (void)transfer.submit_kv_load_async(h2h_params);
   ASSERT_NE(h2h_params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_EQ(h2h_params.parallel.layer_wise_load_synchronizer->size(), 1U);
   EXPECT_FALSE(h2h_params.parallel.draft_load_event_index.has_value());
@@ -1580,11 +1539,10 @@ TEST(HierarchyKVCacheTransferTest,
   BlockTransferInfo h2d_only_load(/*src_block_id=*/4, /*dst_block_id=*/3);
   h2d_only_load.block_type = BlockType::SWA;
   h2d_only_load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/64, {h2d_only_load}), 1U);
   ModelInputParams h2d_params;
   h2d_params.meta.batch_id = 64;
-  h2d_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(h2d_params);
+  h2d_params.block_copy.host_restore_blocks = {h2d_only_load};
+  (void)transfer.submit_kv_load_async(h2d_params);
   ASSERT_NE(h2d_params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_EQ(h2d_params.parallel.layer_wise_load_synchronizer->size(), 2U);
   ASSERT_TRUE(h2d_params.parallel.draft_load_event_index.has_value());
@@ -1739,12 +1697,10 @@ TEST(HierarchyKVCacheTransferTest, SkipsDraftSwaDomainUnderV41BoundedReplay) {
   BlockTransferInfo load(/*src_block_id=*/2, /*dst_block_id=*/1);
   load.block_type = BlockType::KV;
   load.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/92, {load}), 1U);
-
   ModelInputParams params;
   params.meta.batch_id = 92;
-  params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(params);
+  params.block_copy.host_restore_blocks = {load};
+  (void)transfer.submit_kv_load_async(params);
   EXPECT_FALSE(params.parallel.draft_load_event_index.has_value());
   ASSERT_TRUE(params.synchronize_all_layers());
   ASSERT_TRUE(params.synchronize_draft_layer());

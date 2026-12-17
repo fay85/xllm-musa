@@ -113,7 +113,6 @@ VLMEngine::VLMEngine(const runtime::Options& options,
       dp_worker_ranks_.emplace_back(topology.dp_group_ranks());
     }
   }
-  init_host_restore_threadpool(options_, dp_local_size_);
 
   process_group_test();
 
@@ -823,14 +822,6 @@ HostTransferDispatch VLMEngine::transfer_kv_blocks(
                                 dp_local_size_,
                                 host_cache_topology_,
                                 blocks);
-}
-
-void VLMEngine::transfer_kv_blocks(
-    const uint32_t dp_rank,
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& blocks) {
-  register_host_restore(
-      worker_clients_, dp_rank, dp_size_, dp_local_size_, batch_id, blocks);
 }
 
 void VLMEngine::prefetch_from_storage(

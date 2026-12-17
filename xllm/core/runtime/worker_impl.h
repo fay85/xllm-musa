@@ -284,7 +284,7 @@ class WorkerImpl {
 
   void clear_hierarchy_kv_cache_transfer();
 
-  void set_hierarchy_layer_synchronizer(ModelInputParams& input_params);
+  HostKVLoadTask submit_host_kv_load_async(ModelInputParams& input_params);
 
   // stats may be null; when set, Store Get volume and tiers are accumulated.
   virtual std::vector<uint8_t> prefetch_kv_blocks(

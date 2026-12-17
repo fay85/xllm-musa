@@ -186,12 +186,13 @@ void run_kv_round_trip(HierarchyKVCacheTransfer& transfer, uint64_t batch_id) {
   BlockTransferInfo load_info(/*src_block_id=*/0, /*dst_block_id=*/1);
   load_info.block_type = BlockType::KV;
   load_info.transfer_type = TransferType::H2D;
-  ASSERT_EQ(transfer.transfer_kv_blocks(batch_id, {load_info}), 1U);
 
   ModelInputParams input_params;
   input_params.meta.batch_id = batch_id;
-  input_params.meta.requires_host_restore = true;
-  transfer.set_layer_synchronizer(input_params);
+  input_params.block_copy.host_restore_blocks = {load_info};
+  auto load_task = transfer.submit_kv_load_async(input_params);
+  EXPECT_TRUE(load_task.active());
+  EXPECT_FALSE(input_params.has_host_restore());
   ASSERT_TRUE(input_params.synchronize_all_layers());
 }
 

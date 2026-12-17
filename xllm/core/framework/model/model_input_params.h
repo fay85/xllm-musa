@@ -521,7 +521,6 @@ struct BatchInputMeta {
   // Zero for unsampled input. Otherwise pair with batch_id to identify the
   // dispatch even when a Worker persists across a Master restart.
   uint64_t batch_log_producer_id = 0;
-  bool requires_host_restore = false;
   bool is_graph_warmup = false;
   // Rows per logical sequence of a NON-expanded spec-verify batch (1 = not a
   // packed verify). The validate builder that expands each sequence into
@@ -656,6 +655,8 @@ struct ModelEmbeddingInput {
 struct BlockCopyInput {
   // swap
   std::vector<BlockTransferInfo> swap_blocks;
+  // Host prefix cache H2D restore transfers carried inline with the batch.
+  std::vector<BlockTransferInfo> host_restore_blocks;
 
   // block copy kernel
   torch::Tensor src_block_indices;
@@ -665,6 +666,7 @@ struct BlockCopyInput {
   BlockCopyInput to(const torch::Device& device) const {
     BlockCopyInput out;
     out.swap_blocks = swap_blocks;
+    out.host_restore_blocks = host_restore_blocks;
     out.src_block_indices = safe_to(src_block_indices, device, true);
     out.dst_block_indices = safe_to(dst_block_indices, device, true);
     out.cum_sum = safe_to(cum_sum, device, true);
@@ -737,10 +739,9 @@ struct ParallelInput {
 #endif
   uint32_t layers_per_event = std::numeric_limits<uint32_t>::max();
   std::shared_ptr<LayerSynchronizer> layer_wise_load_synchronizer = nullptr;
-  // The batch that installed layer_wise_load_synchronizer. The stale-flag
-  // path in HierarchyKVCacheTransfer::set_layer_synchronizer verifies it
-  // before reusing an installed synchronizer, so a synchronizer from a
-  // different batch is never silently trusted.
+  // The batch that installed layer_wise_load_synchronizer and
+  // host_backed_restore. Verified by PrefillLayerwiseKVCache before binding
+  // progressive Host restore state to a batch.
   uint64_t layer_wise_load_batch_id = std::numeric_limits<uint64_t>::max();
   std::optional<uint32_t> draft_load_event_index;
   std::shared_ptr<const HostBackedKVRestore> host_backed_restore;
@@ -1139,6 +1140,10 @@ struct ModelInputParams {
     return attention.host.q_seq_lens[seq_idx + 1] -
            attention.host.q_seq_lens[seq_idx];
 #endif
+  }
+
+  bool has_host_restore() const {
+    return !block_copy.host_restore_blocks.empty();
   }
 
   bool synchronize_layer(int64_t layer_idx) const {

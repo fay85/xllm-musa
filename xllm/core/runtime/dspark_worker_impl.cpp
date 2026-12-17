@@ -220,7 +220,8 @@ bool DSparkWorkerImpl::can_prepare_without_compute_stream_wait(
       input.input_params.meta.is_graph_warmup ||
       !input.input_params.meta.batch_forward_type.is_decode() ||
       input.input_params.meta.num_sequences <= 0 ||
-      input.input_params.meta.requires_host_restore ||
+      input.input_params.has_host_restore() ||
+      input.input_params.parallel.layer_wise_load_synchronizer != nullptr ||
       !input.transfer_kv_infos.empty() ||
       input.input_params.embedding.embedding_ids.empty() ||
       input.input_params.embedding.request_ids.size() !=

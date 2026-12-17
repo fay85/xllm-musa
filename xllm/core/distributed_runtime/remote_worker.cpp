@@ -236,12 +236,6 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
   return future;
 }
 
-void RemoteWorker::transfer_kv_blocks(
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& block_transfer_info) {
-  channel_->transfer_kv_blocks(batch_id, block_transfer_info);
-}
-
 void RemoteWorker::prefetch_from_storage(
     const std::shared_ptr<const StoragePrefetchRequest>& request,
     std::shared_ptr<PrefetchResult> result,

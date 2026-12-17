@@ -89,10 +89,6 @@ class CommChannel {
       const std::vector<BlockTransferInfo>& block_transfer_info,
       folly::Promise<uint32_t>& promise);
 
-  virtual void transfer_kv_blocks(
-      const uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& block_transfer_info);
-
   virtual void prefetch_from_storage(const StoragePrefetchRequest& request,
                                      std::shared_ptr<PrefetchResult> result,
                                      size_t worker_index);

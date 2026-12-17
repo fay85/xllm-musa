@@ -161,13 +161,12 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
   }
   sampling.gumbel_noise = gumbel_noise;
   processed_input.input_params.sampling = std::move(sampling);
-  // The draft input derives from the target input that step_async's guarded
-  // set_hierarchy_layer_synchronizer already processed, so
-  // requires_host_restore is cleared (or the promise failed before this
-  // query was built): the missing-handle throw cannot fire here. The call
-  // still installs the draft's own host-restore synchronizer when one was
-  // registered for the draft transfer.
-  draft_impl_->set_hierarchy_layer_synchronizer(processed_input.input_params);
+  // The draft input derives from the target input whose host_restore_blocks
+  // were already consumed in step_async(), carrying the unified target+draft
+  // synchronizer. Keep the fallback for direct callers.
+  if (processed_input.input_params.has_host_restore()) {
+    (void)draft_impl_->submit_host_kv_load_async(processed_input.input_params);
+  }
   if (options_.enable_probabilistic_draft() &&
       input.sampling_params.sampling_mode != SamplingMode::GREEDY &&
       sampling_process_group_ != nullptr &&

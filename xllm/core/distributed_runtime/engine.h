@@ -169,13 +169,6 @@ class Engine {
     return {};
   };
 
-  virtual void transfer_kv_blocks(
-      const uint32_t dp_rank,
-      const uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& blocks) {
-    NOT_IMPLEMENTED();
-  };
-
   virtual void prefetch_from_storage(
       const uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,
@@ -264,17 +257,6 @@ class Engine {
 
  protected:
   StoreProbeKeyGroups store_key_prefixes_;
-  void init_host_restore_threadpool(const runtime::Options& options,
-                                    uint32_t dp_group_size);
-
-  void register_host_restore(
-      const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-      uint32_t dp_rank,
-      uint32_t dp_size,
-      uint32_t dp_width,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& blocks);
-
   void configure_prefix_cache(runtime::Options& options) const {
     if (!options.is_draft_engine()) {
       KVCacheConfig::get_instance().enable_prefix_cache(
@@ -293,8 +275,5 @@ class Engine {
 
   // tokenizer
   std::unique_ptr<Tokenizer> tokenizer_;
-
- private:
-  std::unique_ptr<ThreadPool> host_restore_threadpool_;
 };
 }  // namespace xllm

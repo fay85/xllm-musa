@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -193,8 +194,10 @@ HierarchyKVCacheTransfer::HierarchyKVCacheTransfer(const Options& options,
     : options_(options), device_(device) {
   device_.set_device();
   device_.init_device_context();
+  // Execute Host restore loads on one FIFO lane so overlapped batches cannot
+  // overtake an earlier active batch's H2D or H2H work.
   load_threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/2,
+      /*num_threads=*/1,
       /*init_func=*/[this]() mutable { device_.set_device(); },
       /*cpu_binding=*/false,
       /*pool_name=*/"HierarchyKVCacheTransfer.load");
@@ -719,8 +722,6 @@ void HierarchyKVCacheTransfer::shutdown() {
     domain.host_layout.reset();
   }
   host_cache_arena_.reset();
-  std::lock_guard<std::mutex> lock(mutex_);
-  load_handles_.clear();
 }
 
 std::vector<HostKVGroupLayout> HierarchyKVCacheTransfer::plan_host_kv_groups(
@@ -1211,95 +1212,11 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
       return offload(block_transfer_info);
     case TransferType::H2G:
       return put_to_store(block_transfer_info);
-    case TransferType::H2D: {
-      if (host_kv_transfer_ == nullptr) {
-        LOG(ERROR) << "Host KV load requested without Host cache.";
-        return 0;
-      }
-      HostKVRequest request =
-          make_request(block_transfer_info, TransferType::H2D);
-      HostKVLoadHandle handle =
-          host_kv_transfer_->prepare_load(!request.draft_mappings.empty());
-      CHECK(handle.synchronizer != nullptr)
-          << "Failed to create Host KV load synchronizer.";
-      const auto host_backed = std::find_if(
-          cache_domains_.begin(), cache_domains_.end(), [](const auto& domain) {
-            return domain.restore_callbacks.has_value();
-          });
-      const bool progressive = host_backed != cache_domains_.end() &&
-                               !request.target_mappings.empty();
-      // Registration is finalized and shutdown drains tasks before releasing
-      // the domains that hold the callbacks.
-      const RestoreCallbacks* callbacks =
-          progressive ? &*host_backed->restore_callbacks : nullptr;
-      // Preserve the registration acknowledgement. All Prefill ranks must
-      // reach the preparation vote even if only one rank rejects the mapping.
-      handle.rejected =
-          progressive && !host_kv_transfer_->validate_load(request, handle);
-      if (progressive && !handle.rejected) {
-        handle.host_backed_restore =
-            std::make_shared<HostBackedKVRestore>(HostBackedKVRestore{
-                host_backed->host_layout, request.target_mappings});
-        if (host_backed->restore_owner) {
-          handle.target_layer_ready = [callbacks, batch_id](int64_t layer) {
-            callbacks->layer_ready(batch_id, layer);
-          };
-        }
-      }
-      auto load =
-          [this, batch_id, request = std::move(request), handle, callbacks]() {
-            const auto started = std::chrono::steady_clock::now();
-            const bool loaded = load_from_host(request, handle);
-            VLOG(1) << "Host KV restore batch_id=" << batch_id
-                    << ", device=" << device_.index()
-                    << ", target_mappings=" << request.target_mappings.size()
-                    << ", draft_mappings=" << request.draft_mappings.size()
-                    << ", load_ms="
-                    << std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - started)
-                           .count()
-                    << ", success=" << loaded;
-            if (!loaded && callbacks != nullptr) {
-              // Validation succeeded before registration. Execution may already
-              // have modified the shared Host pool or submitted draft copies.
-              callbacks->fail_restore();
-              LOG(FATAL) << "Failed to restore layerwise Prefill Host KV.";
-            }
-          };
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto existing = load_handles_.find(batch_id);
-        if (existing != load_handles_.end()) {
-          LOG(ERROR) << "Host KV load handle collision at batch_id=" << batch_id
-                     << "; replacing the unconsumed handle.";
-          existing->second.synchronizer->abort();
-        }
-        load_handles_[batch_id] = handle;
-        if (handle.rejected) {
-          handle.synchronizer->abort();
-          if (host_backed->restore_owner) {
-            // A peer may have accepted the same registration and entered
-            // cleanup. Retire this rejected restore after earlier H2H tasks.
-            callbacks->register_restore(batch_id, /*transfers=*/{});
-            load_threadpool_->schedule_with_tid(
-                [callbacks, batch_id] {
-                  callbacks->complete_rejected_restore(batch_id);
-                },
-                /*tid=*/0);
-          }
-          return static_cast<uint32_t>(block_transfer_info.size());
-        }
-        if (progressive) {
-          callbacks->register_restore(batch_id, block_transfer_info);
-        }
-        if (progressive && host_backed->restore_owner) {
-          load_threadpool_->schedule_with_tid(std::move(load), 0);
-        } else {
-          load_threadpool_->schedule(std::move(load));
-        }
-      }
-      return static_cast<uint32_t>(block_transfer_info.size());
-    }
+    case TransferType::H2D:
+      LOG(ERROR) << "Host KV H2D restore must be launched via "
+                    "submit_kv_load_async() from ForwardInput, batch_id="
+                 << batch_id;
+      return 0;
     default:
       LOG(ERROR) << "Unsupported transfer type: "
                  << static_cast<uint32_t>(
@@ -1556,83 +1473,131 @@ bool HierarchyKVCacheTransfer::load_from_host(const HostKVRequest& request,
   return host_kv_transfer_->load(request, handle);
 }
 
-void HierarchyKVCacheTransfer::set_layer_synchronizer(
+HostKVLoadTask HierarchyKVCacheTransfer::submit_kv_load_async(
     ModelInputParams& params) {
-  std::optional<HostKVLoadHandle> handle =
-      take_load_handle(params.meta.batch_id);
-  if (params.meta.requires_host_restore && !handle.has_value()) {
-    if (params.parallel.layer_wise_load_synchronizer != nullptr) {
-      if (params.parallel.layer_wise_load_batch_id == params.meta.batch_id) {
-        // A derived target/draft input re-entered with a stale
-        // requires_host_restore flag: the first consumer already took the
-        // handle and installed the synchronizer, and this copy retained it,
-        // so no second take is needed.
-        LOG(WARNING) << "Stale Host restore flag at batch_id="
-                     << params.meta.batch_id
-                     << "; retaining installed synchronizer";
-        params.meta.requires_host_restore = false;
-        return;
-      }
-      // The installed synchronizer belongs to a different batch: reusing it
-      // would synchronize this batch's layers against another batch's
-      // events. Fail this batch instead of silently trusting foreign state.
-      LOG(ERROR) << "Installed Host restore synchronizer at batch_id="
-                 << params.meta.batch_id << " belongs to batch_id="
-                 << params.parallel.layer_wise_load_batch_id
-                 << "; failing the batch";
-      throw std::runtime_error(
-          "Host restore synchronizer belongs to another batch at batch_id=" +
-          std::to_string(params.meta.batch_id));
-    }
-    // The restore bookkeeping lost this batch handle before any synchronizer
-    // was installed (e.g. a lost per-rank registration). Aborting here
-    // amplifies one degraded batch into a full-group restart (worker loss ->
-    // master exit); fail this batch instead.
-    LOG(ERROR) << "Missing Host restore handle at batch_id="
-               << params.meta.batch_id << "; failing the batch";
-    throw std::runtime_error("Host restore handle missing at batch_id=" +
-                             std::to_string(params.meta.batch_id));
+  if (params.block_copy.host_restore_blocks.empty()) {
+    return {};
   }
-  if (!handle.has_value()) {
-    return;
-  }
-  CHECK(handle->synchronizer != nullptr)
-      << "Missing Host restore synchronizer at batch_id="
-      << params.meta.batch_id;
-  CHECK_GT(handle->layers_per_event, 0U)
-      << "Invalid Host restore granularity at batch_id="
-      << params.meta.batch_id;
-  CHECK_GT(handle->synchronizer->size(), 0U)
-      << "Empty Host restore synchronizer at batch_id=" << params.meta.batch_id;
-  if (handle->draft_event_index.has_value()) {
-    CHECK_LT(*handle->draft_event_index, handle->synchronizer->size())
-        << "Invalid Host draft restore event at batch_id="
-        << params.meta.batch_id;
-  }
-  params.parallel.layer_wise_load_synchronizer = handle->synchronizer;
-  params.parallel.layer_wise_load_batch_id = params.meta.batch_id;
-  params.parallel.layers_per_event = handle->layers_per_event;
-  params.parallel.draft_load_event_index = handle->draft_event_index;
-  params.parallel.host_backed_restore = std::move(handle->host_backed_restore);
-  params.parallel.host_restore_rejected = handle->rejected;
-  // Derived target/draft inputs retain the synchronizer, not a second request
-  // to consume the same batch's handle.
-  params.meta.requires_host_restore = false;
-}
-
-std::optional<HostKVLoadHandle> HierarchyKVCacheTransfer::take_load_handle(
-    uint64_t batch_id) {
+  const std::vector<BlockTransferInfo> transfers =
+      std::exchange(params.block_copy.host_restore_blocks, {});
   CHECK(registration_finalized_)
       << "Hierarchy KV cache registration is not finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = load_handles_.find(batch_id);
-  if (it == load_handles_.end()) {
-    return std::nullopt;
+  CHECK(host_kv_transfer_ != nullptr)
+      << "Host KV load requested without Host cache at batch_id="
+      << params.meta.batch_id;
+  device_.set_device();
+
+  const uint64_t batch_id = params.meta.batch_id;
+  HostKVRequest request = make_request(transfers, TransferType::H2D);
+  HostKVLoadHandle handle =
+      host_kv_transfer_->prepare_load(!request.draft_mappings.empty());
+  CHECK(handle.synchronizer != nullptr)
+      << "Failed to create Host KV load synchronizer at batch_id=" << batch_id;
+  CHECK_GT(handle.layers_per_event, 0U)
+      << "Invalid Host restore granularity at batch_id=" << batch_id;
+  CHECK_GT(handle.synchronizer->size(), 0U)
+      << "Empty Host restore synchronizer at batch_id=" << batch_id;
+  if (handle.draft_event_index.has_value()) {
+    CHECK_LT(*handle.draft_event_index, handle.synchronizer->size())
+        << "Invalid Host draft restore event at batch_id=" << batch_id;
   }
-  HostKVLoadHandle handle = std::move(it->second);
-  load_handles_.erase(it);
-  return handle;
+
+  const auto host_backed = std::find_if(
+      cache_domains_.begin(), cache_domains_.end(), [](const auto& domain) {
+        return domain.restore_callbacks.has_value();
+      });
+  const bool progressive =
+      host_backed != cache_domains_.end() && !request.target_mappings.empty();
+  // Registration is finalized and shutdown drains tasks before releasing the
+  // domains that hold the callbacks.
+  const RestoreCallbacks* callbacks =
+      progressive ? &*host_backed->restore_callbacks : nullptr;
+  // All Prefill ranks must reach the preparation vote even if only one rank
+  // rejects the mapping.
+  handle.rejected =
+      progressive && !host_kv_transfer_->validate_load(request, handle);
+  if (progressive && !handle.rejected) {
+    handle.host_backed_restore = std::make_shared<HostBackedKVRestore>(
+        HostBackedKVRestore{host_backed->host_layout, request.target_mappings});
+    if (host_backed->restore_owner) {
+      handle.target_layer_ready = [callbacks, batch_id](int64_t layer) {
+        callbacks->layer_ready(batch_id, layer);
+      };
+    }
+  }
+
+  params.parallel.layer_wise_load_synchronizer = handle.synchronizer;
+  params.parallel.layer_wise_load_batch_id = batch_id;
+  params.parallel.layers_per_event = handle.layers_per_event;
+  params.parallel.draft_load_event_index = handle.draft_event_index;
+  params.parallel.host_backed_restore = handle.host_backed_restore;
+  params.parallel.host_restore_rejected = handle.rejected;
+
+  auto done_promise = std::make_shared<std::promise<void>>();
+  std::shared_future<void> done_future = done_promise->get_future().share();
+  struct SignalDone {
+    std::shared_ptr<std::promise<void>> promise;
+    ~SignalDone() {
+      if (promise != nullptr) {
+        promise->set_value();
+      }
+    }
+  };
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (handle.rejected) {
+      handle.synchronizer->abort();
+      if (host_backed->restore_owner) {
+        // A peer may have accepted the same registration and entered cleanup.
+        // Retire this rejected restore after earlier H2H tasks.
+        callbacks->register_restore(batch_id, /*transfers=*/{});
+        load_threadpool_->schedule_with_tid(
+            [callbacks, batch_id, done = std::move(done_promise)]() mutable {
+              SignalDone signal{std::move(done)};
+              callbacks->complete_rejected_restore(batch_id);
+            },
+            /*tid=*/0);
+      } else {
+        done_promise->set_value();
+      }
+      return HostKVLoadTask(
+          std::move(done_future), handle.synchronizer, /*rejected=*/true);
+    }
+
+    auto load = [this,
+                 batch_id,
+                 request = std::move(request),
+                 handle,
+                 callbacks,
+                 done = std::move(done_promise)]() mutable {
+      SignalDone signal{std::move(done)};
+      const auto started = std::chrono::steady_clock::now();
+      const bool loaded = load_from_host(request, handle);
+      VLOG(1) << "Host KV restore batch_id=" << batch_id
+              << ", device=" << device_.index()
+              << ", target_mappings=" << request.target_mappings.size()
+              << ", draft_mappings=" << request.draft_mappings.size()
+              << ", load_ms="
+              << std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - started)
+                     .count()
+              << ", success=" << loaded;
+      if (!loaded && callbacks != nullptr) {
+        // Validation succeeded before registration. Execution may already have
+        // modified the shared Host pool or submitted draft copies.
+        callbacks->fail_restore();
+        LOG(FATAL) << "Failed to restore layerwise Prefill Host KV.";
+      }
+    };
+    if (progressive) {
+      callbacks->register_restore(batch_id, transfers);
+    }
+    load_threadpool_->schedule_with_tid(std::move(load), /*tid=*/0);
+  }
+  return HostKVLoadTask(
+      std::move(done_future), handle.synchronizer, /*rejected=*/false);
 }
 
 }  // namespace xllm

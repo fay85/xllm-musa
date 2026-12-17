@@ -922,15 +922,6 @@ class ImmediateHostEngine final : public Engine {
         folly::makeSemiFuture(static_cast<uint32_t>(blocks.size())));
     return {1, std::move(results)};
   }
-  void transfer_kv_blocks(
-      uint32_t dp_rank,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& blocks) override {
-    EXPECT_EQ(dp_rank, 0U);
-    EXPECT_EQ(blocks.size(), 1U);
-    load_batch_id_ = batch_id;
-  }
-  uint64_t load_batch_id_ = 0;
 };
 
 class HostRestoreInputTest : public ::testing::TestWithParam<bool> {};
@@ -962,7 +953,21 @@ TEST_P(HostRestoreInputTest,
   std::vector<Batch> batches(1);
   batches.front().add(&restored);
   coordinator.dispatch_before_step(batches);
-  EXPECT_NE(engine.load_batch_id_, 0U);
+  const uint64_t expected_batch_id = batches.front().batch_id();
+  EXPECT_NE(expected_batch_id, 0U);
+  ASSERT_EQ(batches.front().host_restore_blocks().size(), 1U);
+  const BlockTransferInfo expected_restore =
+      batches.front().host_restore_blocks().front();
+  auto expect_restore_matches = [&](const ModelInputParams& params) {
+    ASSERT_EQ(params.block_copy.host_restore_blocks.size(), 1U);
+    const BlockTransferInfo& actual =
+        params.block_copy.host_restore_blocks.front();
+    EXPECT_EQ(actual.src_block_id, expected_restore.src_block_id);
+    EXPECT_EQ(actual.dst_block_id, expected_restore.dst_block_id);
+    EXPECT_EQ(actual.block_type, expected_restore.block_type);
+    EXPECT_EQ(actual.transfer_type, TransferType::H2D);
+    EXPECT_EQ(actual.token_stripe, expected_restore.token_stripe);
+  };
   auto build_input = [&]() {
     if (GetParam()) {
       return batches.front().prepare_forward_input(ModelArgs(),
@@ -972,13 +977,14 @@ TEST_P(HostRestoreInputTest,
         /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, ModelArgs());
   };
   ForwardInput input = build_input();
-  EXPECT_EQ(input.input_params.meta.batch_id, engine.load_batch_id_);
-  EXPECT_TRUE(input.input_params.meta.requires_host_restore);
+  EXPECT_EQ(input.input_params.meta.batch_id, expected_batch_id);
+  EXPECT_TRUE(input.input_params.has_host_restore());
+  expect_restore_matches(input.input_params);
   ForwardInput copied = input;
-  EXPECT_TRUE(copied.input_params.meta.requires_host_restore);
+  expect_restore_matches(copied.input_params);
   ForwardInput converted =
       input.to(torch::Device(torch::kCPU), torch::kFloat32);
-  EXPECT_TRUE(converted.input_params.meta.requires_host_restore);
+  expect_restore_matches(converted.input_params);
 
   proto::PackedForwardInput packed;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
@@ -992,8 +998,8 @@ TEST_P(HostRestoreInputTest,
       torch::kFloat32,
       unpacked,
       /*materialize_device_buffer=*/false));
-  EXPECT_EQ(unpacked.input_params.meta.batch_id, engine.load_batch_id_);
-  EXPECT_TRUE(unpacked.input_params.meta.requires_host_restore);
+  EXPECT_EQ(unpacked.input_params.meta.batch_id, expected_batch_id);
+  expect_restore_matches(unpacked.input_params);
 
   const std::string name = ForwardSharedMemoryManager::create_unique_name(
       "host_restore_input", /*dp_group=*/0, ForwardType::RAW_INPUT, /*rank=*/0);
@@ -1006,18 +1012,18 @@ TEST_P(HostRestoreInputTest,
   ASSERT_TRUE(writer.input_write(input));
   ForwardInput round_trip;
   ASSERT_TRUE(reader.input_read(round_trip, torch::Device(torch::kCPU)));
-  EXPECT_EQ(round_trip.input_params.meta.batch_id, engine.load_batch_id_);
-  EXPECT_TRUE(round_trip.input_params.meta.requires_host_restore);
+  EXPECT_EQ(round_trip.input_params.meta.batch_id, expected_batch_id);
+  expect_restore_matches(round_trip.input_params);
 
   restored.append_token(Token(/*id=*/6));
   batches.clear();
   batches.emplace_back();
   batches.front().add(&restored);
   ForwardInput next = build_input();
-  EXPECT_FALSE(next.input_params.meta.requires_host_restore);
+  EXPECT_FALSE(next.input_params.has_host_restore());
   ASSERT_TRUE(writer.input_write(next));
   ASSERT_TRUE(reader.input_read(round_trip, torch::Device(torch::kCPU)));
-  EXPECT_FALSE(round_trip.input_params.meta.requires_host_restore);
+  EXPECT_FALSE(round_trip.input_params.has_host_restore());
   pool.deallocate(&restored);
 }
 

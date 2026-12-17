@@ -1155,19 +1155,19 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
   load_info.block_type = BlockType::KV;
   load_info.transfer_type = TransferType::H2D;
-  EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, {load_info}), 1U);
 
   ModelInputParams target_input_params;
   target_input_params.meta.batch_id = kBatchId;
-  target_input_params.meta.requires_host_restore = true;
-  worker.set_hierarchy_layer_synchronizer(target_input_params);
-  EXPECT_FALSE(target_input_params.meta.requires_host_restore);
+  target_input_params.block_copy.host_restore_blocks = {load_info};
+  auto load_task = worker.submit_host_kv_load_async(target_input_params);
+  EXPECT_TRUE(load_task.active());
+  EXPECT_FALSE(target_input_params.has_host_restore());
   ASSERT_NE(target_input_params.parallel.layer_wise_load_synchronizer, nullptr);
-  EXPECT_FALSE(unified_transfer->take_load_handle(kBatchId).has_value());
 
   ModelInputParams draft_input_params = target_input_params;
-  draft_ptr->set_hierarchy_layer_synchronizer(draft_input_params);
-  EXPECT_FALSE(draft_input_params.meta.requires_host_restore);
+  EXPECT_FALSE(
+      draft_ptr->submit_host_kv_load_async(draft_input_params).active());
+  EXPECT_FALSE(draft_input_params.has_host_restore());
   ASSERT_NE(draft_input_params.parallel.layer_wise_load_synchronizer, nullptr);
   EXPECT_EQ(target_input_params.parallel.layer_wise_load_synchronizer.get(),
             draft_input_params.parallel.layer_wise_load_synchronizer.get());
@@ -1253,19 +1253,20 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
 
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, offload_info),
             block_types.size());
-  EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, load_info), block_types.size());
 
   ModelInputParams target_input_params;
   target_input_params.meta.batch_id = kBatchId;
-  target_input_params.meta.requires_host_restore = true;
-  worker.set_hierarchy_layer_synchronizer(target_input_params);
-  EXPECT_FALSE(target_input_params.meta.requires_host_restore);
+  target_input_params.block_copy.host_restore_blocks = load_info;
+  auto load_task = worker.submit_host_kv_load_async(target_input_params);
+  EXPECT_TRUE(load_task.active());
+  EXPECT_FALSE(target_input_params.has_host_restore());
   for (uint32_t layer_index = 0; layer_index < 3; ++layer_index) {
     ASSERT_TRUE(target_input_params.synchronize_layer(layer_index));
   }
   ModelInputParams draft_input_params = target_input_params;
-  draft_ptr->set_hierarchy_layer_synchronizer(draft_input_params);
-  EXPECT_FALSE(draft_input_params.meta.requires_host_restore);
+  EXPECT_FALSE(
+      draft_ptr->submit_host_kv_load_async(draft_input_params).active());
+  EXPECT_FALSE(draft_input_params.has_host_restore());
   ASSERT_TRUE(draft_input_params.synchronize_draft_layer());
 
   for (BlockType block_type : block_types) {

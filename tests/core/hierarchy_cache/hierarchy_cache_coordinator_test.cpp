@@ -110,14 +110,6 @@ class CoordinatorTestEngine final : public Engine {
   }
   bool init() override { return true; }
 
-  void transfer_kv_blocks(
-      uint32_t dp_rank,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& blocks) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    loads_.push_back(LoadCapture{dp_rank, batch_id, blocks});
-  }
-
   HostTransferDispatch transfer_kv_blocks(
       uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& blocks) override {
@@ -341,8 +333,8 @@ TEST(HierarchyCacheCoordinatorTest,
     const size_t hbm_inflight = batches.front().inflight_blocks().size();
     coordinator.dispatch_before_step(batches);
 
-    ASSERT_EQ(engine.loads().size(), 1u);
-    EXPECT_EQ(engine.loads().front().blocks.size(), 2u);
+    EXPECT_TRUE(engine.loads().empty());
+    EXPECT_EQ(batches.front().host_restore_blocks().size(), 2u);
     EXPECT_NE(batches.front().batch_id(), 0u);
     EXPECT_EQ(batches.front().inflight_blocks().size(), hbm_inflight + 2u);
     EXPECT_TRUE(batches.front().requires_host_restore());
@@ -448,16 +440,19 @@ TEST(HierarchyCacheCoordinatorTest, DispatchBeforeStepForDpIsolatesRanks) {
   batch0.add(&restore0);
   const size_t hbm_inflight0 = batch0.inflight_blocks().size();
   coordinator.dispatch_before_step_for_dp(0, batch0);
-  ASSERT_EQ(engine.loads().size(), 1u);
-  EXPECT_EQ(engine.loads()[0].dp_rank, 0u);
+  EXPECT_TRUE(engine.loads().empty());
+  ASSERT_EQ(batch0.host_restore_blocks().size(), 1u);
+  EXPECT_NE(batch0.batch_id(), 0u);
   EXPECT_EQ(batch0.inflight_blocks().size(), hbm_inflight0 + 1u);
 
   Batch batch1;
   batch1.add(&restore1);
   const size_t hbm_inflight1 = batch1.inflight_blocks().size();
   coordinator.dispatch_before_step_for_dp(1, batch1);
-  ASSERT_EQ(engine.loads().size(), 2u);
-  EXPECT_EQ(engine.loads()[1].dp_rank, 1u);
+  EXPECT_TRUE(engine.loads().empty());
+  ASSERT_EQ(batch1.host_restore_blocks().size(), 1u);
+  EXPECT_NE(batch1.batch_id(), 0u);
+  EXPECT_NE(batch1.batch_id(), batch0.batch_id());
   EXPECT_EQ(batch1.inflight_blocks().size(), hbm_inflight1 + 1u);
 
   pool.deallocate(&restore0);

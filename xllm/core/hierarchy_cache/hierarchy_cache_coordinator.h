@@ -62,9 +62,9 @@ class HierarchyCacheCoordinator final {
   // Direct async G2H prefetch entry point (invokes done on completion).
   void prefetch(std::shared_ptr<Request> request, PrefetchDoneCallback done);
 
-  // Dispatches pending H2D loads (binding source Host blocks onto each Batch's
-  // inflight_blocks_) and pending D2H -> H2G offloads across all DPs before
-  // Engine::step().
+  // Attaches pending H2D restore transfers and pins source Host blocks onto
+  // each Batch (for Worker-side launch in step_async()), and flushes pending
+  // D2H -> H2G offloads across all DPs before Engine::step().
   void dispatch_before_step(std::vector<Batch>& batches);
 
   // Per-DP variant for async prefill DP execution before moving batch into its

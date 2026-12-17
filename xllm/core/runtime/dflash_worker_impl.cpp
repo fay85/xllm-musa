@@ -1095,7 +1095,8 @@ bool DFlashWorkerImpl::can_prepare_device_draft_inputs(
       !input.input_params.meta.batch_forward_type.is_decode() ||
       input.input_params.meta.num_sequences <= 0 ||
       (!draft_swa_cache_enabled_ && input.input_params.has_swa_block_table()) ||
-      input.input_params.meta.requires_host_restore ||
+      input.input_params.has_host_restore() ||
+      input.input_params.parallel.layer_wise_load_synchronizer != nullptr ||
       !input.input_params.block_copy.swap_blocks.empty() ||
       (input.input_params.block_copy.src_block_indices.defined() &&
        input.input_params.block_copy.src_block_indices.numel() > 0) ||

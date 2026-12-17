@@ -392,27 +392,6 @@ void CommChannel::transfer_kv_blocks(
       &done->cntl, &pb_block_transfer_info, &done->response, done);
 }
 
-void CommChannel::transfer_kv_blocks(
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& block_transfer_info) {
-  proto::BlockTransferInfos pb_block_transfer_info;
-  CHECK(block_transfer_info_to_proto(
-      batch_id, block_transfer_info, &pb_block_transfer_info))
-      << "Failed to serialize H2D transfer for batch_id=" << batch_id;
-  brpc::Controller cntl;
-  cntl.set_timeout_ms(kHostRestoreRegistrationTimeoutMs);
-  // A retry could register a second handle for the same batch.
-  cntl.set_max_retry(0);
-  proto::TransferStatus response;
-  stub_->TransferBlocks(&cntl, &pb_block_transfer_info, &response, nullptr);
-  CHECK(!cntl.Failed()) << "H2D transfer registration RPC failed for batch_id="
-                        << batch_id << ", remote=" << cntl.remote_side() << ": "
-                        << cntl.ErrorText();
-  CHECK_EQ(response.success_cnt(), block_transfer_info.size())
-      << "H2D transfer registration was not acknowledged for batch_id="
-      << batch_id;
-}
-
 bool CommChannel::sleep(MasterStatus master_status) {
   proto::SleepRequest req;
   proto::Status s;

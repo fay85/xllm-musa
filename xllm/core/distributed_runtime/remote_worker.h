@@ -101,10 +101,6 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
-  void transfer_kv_blocks(
-      const uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& block_transfer_info) override;
-
   void prefetch_from_storage(
       const std::shared_ptr<const StoragePrefetchRequest>& request,
       std::shared_ptr<PrefetchResult> result,

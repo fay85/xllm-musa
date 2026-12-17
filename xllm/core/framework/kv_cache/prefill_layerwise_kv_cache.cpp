@@ -1078,6 +1078,19 @@ PrefillLayerwiseKVCache::~PrefillLayerwiseKVCache() {
   copy_workers_.reset();
 }
 
+void PrefillLayerwiseKVCache::resolve_restore_dependencies(
+    PrefillLayerwiseForwardContext& context,
+    PrefillLayerwiseForwardContext::InitialHostLoadPlan* plan) const {
+  const auto dependencies = host_pool_.restore_dependencies(
+      context.read_blocks_,
+      context.write_blocks_,
+      /*resident_blocks=*/{},
+      plan->layout == nullptr ? nullptr : &plan->buffer_pool_blocks);
+  context.read_restore_dependency_ = dependencies.read;
+  context.write_restore_dependency_ = dependencies.write;
+  plan->buffer_pool_dependency = dependencies.buffer;
+}
+
 void PrefillLayerwiseKVCache::resolve_resident_l0_plan(
     const PrefillLayerwiseForwardContext& context,
     PrefillLayerwiseForwardContext::InitialHostLoadPlan* plan) {
@@ -1168,6 +1181,11 @@ void PrefillLayerwiseKVCache::process_context_loads(
       context->set_accepted_seq(enter_result.accepted_seq);
       enter_ok = enter_result.accepted && enter_ok;
     }
+  }
+  if (enter_ok) {
+    // Query restore dependencies after host_pool_.enter() so rank 0 has
+    // already registered this batch's H2H restore in the shared pool.
+    resolve_restore_dependencies(*context, context->initial_plan_.get());
   }
   context->fulfill_enter(enter_ok);
   if (!enter_ok) {
@@ -1595,14 +1613,6 @@ PrefillLayerwiseKVCache::enqueue_async(std::vector<int64_t> read_blocks,
                             plan->direct_blocks.end(),
                             std::back_inserter(plan->buffer_pool_blocks));
       }
-      const auto dependencies = host_pool_.restore_dependencies(
-          context->read_blocks_,
-          context->write_blocks_,
-          /*resident_blocks=*/{},
-          plan->layout == nullptr ? nullptr : &plan->buffer_pool_blocks);
-      context->read_restore_dependency_ = dependencies.read;
-      context->write_restore_dependency_ = dependencies.write;
-      plan->buffer_pool_dependency = dependencies.buffer;
     }
     context->initial_plan_ = std::move(plan);
     in_flight_contexts_.erase(
@@ -1692,6 +1702,7 @@ bool PrefillLayerwiseKVCache::activate(
     }
     if (valid) {
       auto& plan = *context->initial_plan_;
+      resolve_restore_dependencies(*context, &plan);
       const uint64_t accepted_seq = context->accepted_seq();
       const bool use_background_direct =
           !context->read_blocks_.empty() && plan.layout != nullptr;
@@ -1815,7 +1826,8 @@ PrefillLayerwiseKVCache::submit(const ModelInputParams& params,
   if (empty_shard) {
     const bool prepared =
         params.meta.batch_forward_type.no_decode() && !expect_push &&
-        !params.meta.requires_host_restore &&
+        !params.has_host_restore() &&
+        params.parallel.host_backed_restore == nullptr &&
         !params.parallel.host_restore_rejected &&
         params.parallel.layer_wise_load_synchronizer == nullptr &&
         params.block_copy.swap_blocks.empty();
