@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch 8-rank single-node DeepSeek-V4.1-Flash VLM (Wave 10, Auto 28-Core/56-MP & 30-Core/60-MP)
+# Launch 8-rank DeepSeek-V4.1-Flash VLM (Wave 10, Auto 28-Core/56-MP & 30-Core/60-MP)
 # on MUSA 4.3.8 / 4.3.10 / 5.3.0 host drivers & Py3.10 / Py3.12 runtime containers.
 # Auto-detects GPU multiProcessorCount (override via GPU_MP_COUNT=56|60).
 #
@@ -11,6 +11,10 @@
 #   MODEL=/path/to/DeepSeek-V4.1-Flash-1017-W4AFP8-mt \
 #   XLLM_BIN_DIR=/path/to/xllm_bin \
 #   bash start_vlm_wave10_28c_musa4310.sh <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>
+# Single-node by default. For 1P1D, set WAVE10_PD_ROLE=PREFILL or DECODE,
+# PD_ETCD_ADDR and PD_ETCD_NAMESPACE. Each node uses PORT through PORT+7.
+# WAVE10_DRY_RUN=1 prints the resolved profile and all eight commands without launching.
+# It skips hardware probes, using GPU_MP_COUNT (default 60) and the sysfs NUMA fallback.
 set -euo pipefail
 
 OUT="${1:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
@@ -18,7 +22,149 @@ HOST_IP="${2:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 PORT="${3:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 MASTER_PORT="${4:?Usage: $0 <LOG_DIR> <HOST_IP> <PORT> <MASTER_PORT>}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WAVE10_PD_ROLE="${WAVE10_PD_ROLE:-}"
+WAVE10_DRY_RUN="${WAVE10_DRY_RUN:-0}"
+
+fail() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+# Check decimal input before arithmetic, then reserve each port by name.
+reserve_pd_ports() {
+  local -n base="$1"
+  local count="$2" max_base="${3:-65527}" port
+  if [[ ! "${base}" =~ ^0*[0-9]{1,5}$ ]] ||
+    (( 10#${base} < 1024 || 10#${base} > max_base )); then
+    fail "$1 must be an integer in 1024..${max_base} (got '${base}')"
+  fi
+  base=$((10#${base}))
+  for ((port = base; port < base + count; ++port)); do
+    if [[ -n "${pd_ports[port]:-}" ]]; then
+      fail "port overlap at ${port} between $1 and ${pd_ports[port]}"
+    fi
+    pd_ports[port]="$1"
+  done
+}
+
+validate_ipv4_literal() {
+  local octet
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for octet in "${BASH_REMATCH[@]:1}"; do
+    [[ "${octet}" != 0?* ]] || return 1
+    (( 10#${octet} <= 255 )) || return 1
+  done
+}
+
+validate_ipv6_literal() {
+  local raw="$1" left right part
+  local -a lparts=() rparts=()
+  local has_dc=0 groups=0
+  [[ -n "${raw}" && "${raw}" != *":::"* ]] || return 1
+  if [[ "${raw}" == *"::"* ]]; then
+    left="${raw%%::*}"
+    right="${raw#*::}"
+    [[ "${right}" != *"::"* ]] || return 1
+    has_dc=1
+    if [[ -n "${left}" ]]; then
+      [[ "${left}" != :* && "${left}" != *: ]] || return 1
+      IFS=':' read -r -a lparts <<< "${left}"
+    fi
+    if [[ -n "${right}" ]]; then
+      [[ "${right}" != :* && "${right}" != *: ]] || return 1
+      IFS=':' read -r -a rparts <<< "${right}"
+    fi
+  else
+    [[ "${raw}" != :* && "${raw}" != *: ]] || return 1
+    IFS=':' read -r -a lparts <<< "${raw}"
+  fi
+  local -a all_parts=("${lparts[@]}" "${rparts[@]}")
+  local n="${#all_parts[@]}" idx
+  for (( idx = 0; idx < n; idx++ )); do
+    part="${all_parts[idx]}"
+    if (( idx == n - 1 )) && [[ "${part}" == *.* ]]; then
+      (( ! has_dc || ${#rparts[@]} > 0 )) || return 1
+      validate_ipv4_literal "${part}" || return 1
+      groups=$((groups + 2))
+    else
+      [[ "${part}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+      groups=$((groups + 1))
+    fi
+  done
+  if (( has_dc )); then
+    (( groups <= 7 ))
+  else
+    (( groups == 8 ))
+  fi
+}
+
+validate_etcd_addr() {
+  # Append a delimiter so a trailing comma produces an empty endpoint too.
+  local LC_ALL=C remaining="$1," endpoint host_part
+  local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+  local hostname_re="^${label}(\.${label})*$"
+  local ipv6='\[[[:xdigit:]:.]+\]'
+  local endpoint_re="^(https?://)?([[:alnum:].-]+|${ipv6}):(0*[0-9]{1,5})$"
+  while [[ -n "${remaining}" ]]; do
+    endpoint="${remaining%%,*}"
+    remaining="${remaining#*,}"
+    if [[ ! "${endpoint}" =~ ${endpoint_re} ]] ||
+      (( 10#${BASH_REMATCH[3]} < 1 || 10#${BASH_REMATCH[3]} > 65535 )); then
+      fail "Invalid PD_ETCD_ADDR endpoint '${endpoint}' (expected host:port with port in 1..65535)"
+    fi
+    host_part="${BASH_REMATCH[2]}"
+    if [[ "${host_part}" == \[*\] ]]; then
+      if ! validate_ipv6_literal "${host_part:1:${#host_part}-2}"; then
+        fail "Invalid PD_ETCD_ADDR IPv6 host '${host_part}' in '${endpoint}'"
+      fi
+    elif [[ "${host_part}" =~ ^[0-9.]+$ ]]; then
+      validate_ipv4_literal "${host_part}" ||
+        fail "Invalid PD_ETCD_ADDR IPv4 host '${host_part}' in '${endpoint}'"
+    elif [[ ! "${host_part}" =~ ${hostname_re} ]]; then
+      fail "Invalid PD_ETCD_ADDR hostname '${host_part}' in '${endpoint}'"
+    fi
+  done
+}
+
+case "${WAVE10_PD_ROLE}" in
+  "") runtime_profile=single ;;
+  PREFILL)
+    runtime_profile=prefill
+    PD_RPC_PORT="${PD_RPC_PORT:-19777}"
+    PD_TRANSFER_BASE="${PD_TRANSFER_BASE:-26100}"
+    PD_MC_PORT_BASE="${PD_MC_PORT_BASE:-27100}"
+    ;;
+  DECODE)
+    runtime_profile=decode
+    PD_RPC_PORT="${PD_RPC_PORT:-19778}"
+    PD_TRANSFER_BASE="${PD_TRANSFER_BASE:-26200}"
+    PD_MC_PORT_BASE="${PD_MC_PORT_BASE:-27200}"
+    ;;
+  *) fail "Invalid WAVE10_PD_ROLE='${WAVE10_PD_ROLE}' (expected PREFILL or DECODE)" ;;
+esac
+
+if [[ -n "${WAVE10_PD_ROLE}" ]]; then
+  [[ "${MC_TCP_PROTO:-}" != 1 ]] || fail "MC_TCP_PROTO=1 is unsupported for RDMA PULL"
+  [[ -n "${PD_ETCD_ADDR:-}" ]] || fail "PD_ETCD_ADDR is required"
+  validate_etcd_addr "${PD_ETCD_ADDR}"
+  if [[ "${PD_ETCD_NAMESPACE:-}" == *[[:space:]]* || "${PD_ETCD_NAMESPACE:-}" != *[!/]* ]]; then
+    fail "PD_ETCD_NAMESPACE is required and must contain no whitespace and more than just '/'"
+  fi
+  pd_ports=()
+  reserve_pd_ports PORT 8
+  # Fixed 8-rank DP1/CP1/EP8 TCPStores use offsets through MoE EP at +27.
+  reserve_pd_ports MASTER_PORT 28 65508
+  reserve_pd_ports PD_RPC_PORT 1
+  reserve_pd_ports PD_TRANSFER_BASE 8
+  reserve_pd_ports PD_MC_PORT_BASE 8
+fi
+
+if [[ "${WAVE10_DRY_RUN}" == 1 ]]; then
+  SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+  [[ "${BASH_SOURCE[0]}" == */* ]] || SCRIPT_DIR=.
+else
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 if [[ -n "${XLLM_DSV41_OPS_DIR:-}" ]]; then
   OPS_BASE="${XLLM_DSV41_OPS_DIR}"
 elif [[ -d /opt/xllm/ops/dsv41 ]]; then
@@ -29,20 +175,23 @@ else
   OPS_BASE="/opt/xllm/ops/dsv41"
 fi
 PREBUILT_BASE="${SCRIPT_DIR}/custom_kernels/prebuilt"
-CUSTOM_KERNELS_DIR="${CUSTOM_KERNELS_DIR:-$(if [[ -d "${OPS_BASE}/custom_kernels" ]]; then echo "${OPS_BASE}/custom_kernels"; else echo "${SCRIPT_DIR}/custom_kernels/prebuilt_56mp_musa4310"; fi)}"
-resolve_asset_dir() {
-  local override="$1" primary_root="$2" local_sub="$3"
-  if [[ -n "${override}" ]]; then
-    echo "${override}"
-  elif [[ -d "${primary_root}/${local_sub}" ]]; then
-    echo "${primary_root}/${local_sub}"
-  elif [[ -d "${OPS_BASE}/${local_sub}" ]]; then
-    echo "${OPS_BASE}/${local_sub}"
-  elif [[ -d "${PREBUILT_BASE}/${local_sub}" ]]; then
-    echo "${PREBUILT_BASE}/${local_sub}"
-  else
-    echo "${primary_root}/${local_sub}"
+if [[ -z "${CUSTOM_KERNELS_DIR:-}" ]]; then
+  CUSTOM_KERNELS_DIR="${OPS_BASE}/custom_kernels"
+  if [[ ! -d "${CUSTOM_KERNELS_DIR}" ]]; then
+    CUSTOM_KERNELS_DIR="${SCRIPT_DIR}/custom_kernels/prebuilt_56mp_musa4310"
   fi
+fi
+resolve_asset_dir() {
+  local -n dir="$1"
+  local root
+  [[ -z "${dir:-}" ]] || return 0
+  for root in "$2" "${OPS_BASE}" "${PREBUILT_BASE}"; do
+    if [[ -d "${root}/$3" ]]; then
+      dir="${root}/$3"
+      return 0
+    fi
+  done
+  dir="$2/$3"
 }
 
 MODEL="${MODEL:?Set MODEL=/path/to/DeepSeek-V4.1-Flash-1017-W4AFP8-mt}"
@@ -56,33 +205,24 @@ MAX_ENCODER_CACHE_SIZE="${MAX_ENCODER_CACHE_SIZE:-512}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-16384}"
 W6C_CACHE_BF16_MAX_MB="${W6C_CACHE_BF16_MAX_MB:-0}"
 PREFILL_LOW_MEM_EMPTY_CACHE_MB="${PREFILL_LOW_MEM_EMPTY_CACHE_MB:-4608}"
-DENSE_PREQUANT_DIR="$(resolve_asset_dir "${DENSE_PREQUANT_DIR:-}" "${PREBUILT_BASE}" "dense_prequant_fused")"
-W4A8_W9P_DIR="$(resolve_asset_dir "${W4A8_W9P_DIR:-}" "${CUSTOM_KERNELS_DIR}" "w4a8_wave9p")"
-W4A8_W8_DIR="$(resolve_asset_dir "${W4A8_W8_DIR:-}" "${CUSTOM_KERNELS_DIR}" "w4a8_wave8")"
-IDX_SQMMA_DIR="$(resolve_asset_dir "${IDX_SQMMA_DIR:-}" "${CUSTOM_KERNELS_DIR}" "idx_sqmma_wave8k")"
-
-mkdir -p "${OUT}"
+resolve_asset_dir DENSE_PREQUANT_DIR "${PREBUILT_BASE}" dense_prequant_fused
+resolve_asset_dir W4A8_W9P_DIR "${CUSTOM_KERNELS_DIR}" w4a8_wave9p
+resolve_asset_dir W4A8_W8_DIR "${CUSTOM_KERNELS_DIR}" w4a8_wave8
+resolve_asset_dir IDX_SQMMA_DIR "${CUSTOM_KERNELS_DIR}" idx_sqmma_wave8k
 
 # 1. Base runtime & MUSA / MCCL environment
-if [[ -f /opt/xllm/runtime_env.sh ]]; then
-  source /opt/xllm/runtime_env.sh single
-fi
-export LD_LIBRARY_PATH="${XLLM_BIN_DIR}:${LD_LIBRARY_PATH:-}"
-export PYTHONPATH=""
-_PY_PLATLIB="${XLLM_PYTHON_PLATLIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')}"
-
-# 1b. Auto-detect GPU multiProcessorCount (56 = 28-core, 60 = 30-core); override via GPU_MP_COUNT
-if [[ -z "${GPU_MP_COUNT:-}" ]]; then
-  _PROBED_MP="$(LD_PRELOAD="" MTHREADS_VISIBLE_DEVICES="${GPU_MP_PROBE_DEV:-0}" python3 -c \
-    'import torch, torch_musa; print(torch.musa.get_device_properties(0).multi_processor_count)' \
-    2>/dev/null | tail -n 1 | tr -dc '0-9' || true)"
-  if [[ -n "${_PROBED_MP}" && "${_PROBED_MP}" -gt 0 ]]; then
-    GPU_MP_COUNT="${_PROBED_MP}"
-  else
-    GPU_MP_COUNT=60
-    echo "[WARN] GPU_MP_COUNT probe failed; defaulting to GPU_MP_COUNT=60 (30c-60mp)" >&2
+if [[ "${WAVE10_DRY_RUN}" == 1 ]]; then
+  # Offline previews use the same fallback as a failed GPU probe.
+  GPU_MP_COUNT="${GPU_MP_COUNT:-60}"
+else
+  mkdir -p "${OUT}"
+  if [[ -f /opt/xllm/runtime_env.sh ]]; then
+    source /opt/xllm/runtime_env.sh "${runtime_profile}"
   fi
+  export LD_LIBRARY_PATH="${XLLM_BIN_DIR}:${LD_LIBRARY_PATH:-}"
+  source "${SCRIPT_DIR}/wave10_musa_env.sh"
 fi
+
 if (( GPU_MP_COUNT < 60 )); then
   _MP_PROFILE="28c-56mp"
   _MP_AR_BLOCKS=56
@@ -110,7 +250,7 @@ else
     _MP_DN16_SO="${W4A8_W9P_DIR}/w9p_dn_vec_16x256_sB4A2_g1.so"
   fi
 fi
-echo "[INFO] GPU_MP_COUNT=${GPU_MP_COUNT} -> profile=${_MP_PROFILE} (AR_BLOCKS=${_MP_AR_BLOCKS}, 1PASS_M=${_MP_1PASS_M}, 2ROW_M=${_MP_2ROW_M}, GATE_SK=${_MP_GATE_SK}, TOPK3_SK=${_MP_TOPK3_SK}, SQMMA_M=${_MP_SQMMA_M}, DN16_SO=$(basename "${_MP_DN16_SO}"))"
+echo "[INFO] GPU_MP_COUNT=${GPU_MP_COUNT} -> profile=${_MP_PROFILE} (AR_BLOCKS=${_MP_AR_BLOCKS}, 1PASS_M=${_MP_1PASS_M}, 2ROW_M=${_MP_2ROW_M}, GATE_SK=${_MP_GATE_SK}, TOPK3_SK=${_MP_TOPK3_SK}, SQMMA_M=${_MP_SQMMA_M}, DN16_SO=${_MP_DN16_SO##*/})"
 
 for req_so in \
   "${W4A8_W9P_DIR}/w9p_gu_swiglu_16x128_s5.so" \
@@ -137,8 +277,6 @@ for req_so in \
   fi
 done
 
-MUSA_BACKEND_INIT_SO="${MUSA_BACKEND_INIT_SO:-/opt/xllm/lib/libmusa_backend_init.so}"
-export LD_PRELOAD="${XLLM_MUSA_PYTHON_LIB:-${_PY_PLATLIB}/torch_musa/lib/libmusa_python.so}:${MUSA_BACKEND_INIT_SO}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export MTHREADS_DRIVER_CAPABILITIES=all
 export MUSA_DEVICE_ORDER=PCI_BUS_ID
@@ -150,9 +288,7 @@ export TORCH_MCCL_ASYNC_ERROR_HANDLING=0
 export TORCH_MCCL_ENABLE_MONITORING=0
 export TORCH_MUSA_ARCH_LIST=31
 export XLLM_FAST_TOKENIZER_PARALLEL_ENCODE=1
-export XLLM_MUSA_PYTHON_LIB="${XLLM_MUSA_PYTHON_LIB:-${_PY_PLATLIB}/torch_musa/lib/libmusa_python.so}"
 export XLLM_PROCESS_GROUP_ASYNC_TIMEOUT_SECONDS=120
-export XLLM_TILELANG_LIB="${XLLM_TILELANG_LIB:-${_PY_PLATLIB}/tilelang/lib/libtilelang.so}"
 
 # 2. MUSA collectives (hardened flush_mode=3 system fence; Prefill -> pure MCCL) & FA3
 export XLLM_MUSA_CUSTOM_AG_FUSED_1BARRIER=1
@@ -177,16 +313,8 @@ export XLLM_USE_FA3_DECODE=1
 
 # 3. Model & compiled MP31 fused kernel ops (unified under /opt/xllm/ops/dsv41)
 export XLLM_DSV41_DENSE_PREQUANT_DIR="${DENSE_PREQUANT_DIR}"
-if [[ -z "${XLLM_DSV41_ENGRAM_HASH_STATE:-}" && ! -f "${MODEL}/engram_hash_state.native" ]]; then
-  if [[ -f "${OPS_BASE}/engram_hash_state.native" ]]; then
-    export XLLM_DSV41_ENGRAM_HASH_STATE="${OPS_BASE}/engram_hash_state.native"
-  elif declare -F xllm_ensure_engram_state >/dev/null 2>&1; then
-    xllm_ensure_engram_state "${MODEL}"
-  else
-    _engram_cache="/tmp/xllm_engram_state_$(sha256sum "${MODEL}/config.json" | awk '{print substr($1,1,16)}').native"
-    python3 "${SCRIPT_DIR}/../prepare_native_engram_state.py" --model-view "${MODEL}" --output "${_engram_cache}" --if-missing
-    export XLLM_DSV41_ENGRAM_HASH_STATE="${_engram_cache}"
-  fi
+if [[ "${WAVE10_DRY_RUN}" != 1 && -z "${XLLM_DSV41_ENGRAM_HASH_STATE:-}" && ! -f "${MODEL}/engram_hash_state.native" ]]; then
+  wave10_prepare_engram_state
 fi
 export XLLM_DSV41_INDEXER_AOT_DIR="${XLLM_DSV41_INDEXER_AOT_DIR:-${OPS_BASE}/indexer_aot}"
 export XLLM_DSV41_MATE_MHC_DIR="${XLLM_DSV41_MATE_MHC_DIR:-${OPS_BASE}/mhc}"
@@ -738,32 +866,151 @@ export XLLM_DSV41_INDEXER_PLAN_DECODE="${XLLM_DSV41_INDEXER_PLAN_DECODE:-1}"
 export XLLM_W5_SWA_COLD_ADMIT="${XLLM_W5_SWA_COLD_ADMIT:-1}"
 ENABLE_NUMA_PIN="${ENABLE_NUMA_PIN:-1}"
 
+# 8. Keep the single-node profile above, overriding only the switches that differ for PD.
+enable_pd=false
+prefix_cache=true
+max_tokens_per_batch=65536
+max_seqs_per_batch=16
+prefill_chunk="${PREFILL_CHUNK}"
+pd_flags=()
+if [[ -n "${WAVE10_PD_ROLE}" ]]; then
+  enable_pd=true
+  export XLLM_DSV41_SINGLE_NODE_HYBRID=0
+  export XLLM_DSV41_SINGLE_NODE_PREFILL_ONLY=0
+  export XLLM_DSV41_SKIP_INTERMEDIATE_CED=0
+  export MC_GID_INDEX="${MC_GID_INDEX:-3}"
+  pd_flags=(
+    --enable_pd_ooc=false
+    --kv_cache_transfer_mode=PULL
+    --enable_mix_batch=false
+    --etcd_addr="${PD_ETCD_ADDR}"
+    --etcd_namespace="${PD_ETCD_NAMESPACE}"
+    --disagg_pd_port="${PD_RPC_PORT}"
+  )
+  max_seqs_per_batch="${PD_MAX_SEQS_PER_BATCH:-16}"
+  if [[ "${WAVE10_PD_ROLE}" == PREFILL ]]; then
+    export XLLM_DSV41_FULL_DECODE_GRAPH=0
+    export XLLM_DSV41_FULL_DRAFT_GRAPH=0
+    export XLLM_DSV41_DECODE_3072_BUCKET=0
+    export XLLM_DSV41_DECODE_21504_BUCKET=0
+    export XLLM_DSV41_DECODE_41216_BUCKET=0
+    prefix_cache="${PD_ENABLE_PREFIX_CACHE:-true}"
+    max_tokens_per_batch="${PD_MAX_TOKENS_PER_BATCH:-65536}"
+  else
+    export XLLM_DSV41_BOUNDED_PREFILL_REPLAY=0
+    export XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY=0
+    export XLLM_DSV41_PREFILL_QUERY_PARTITION=0
+    export XLLM_DSV41_PREFILL_RESIDUAL_PARTITION=0
+    export XLLM_DSV41_PREFILL_SHARED_ROW_PARTITION=0
+    export XLLM_DSV41_PREFILL_CONTEXT_KV_PARTITION=0
+    export XLLM_DSV41_PREFILL_GATE_ROW_PARTITION=0
+    export XLLM_DSV41_PREFILL_COMPRESSOR_PROJECTION_PARTITION=0
+    export XLLM_DSV41_PREFILL_COMPACT_EXPERTS=0
+    export XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT=0
+    export XLLM_DSV41_WIDE_PREFILL_COMMIT=0
+    export XLLM_DSV41_W7B_PACKED_PREFILL=0
+    prefix_cache="${PD_ENABLE_PREFIX_CACHE:-false}"
+    max_tokens_per_batch="${PD_MAX_TOKENS_PER_BATCH:-16384}"
+    prefill_chunk="${PD_PREFILL_CHUNK:-512}"
+  fi
+fi
+
+if [[ "${WAVE10_DRY_RUN}" == 1 ]]; then
+  printf 'WAVE10_PD_ROLE=%s runtime_profile=%s\n' "${WAVE10_PD_ROLE:-DEFAULT}" "${runtime_profile}"
+  for name in XLLM_DSV41_SINGLE_NODE_HYBRID XLLM_DSV41_SKIP_INTERMEDIATE_CED \
+    XLLM_DSV41_BOUNDED_PREFILL_REPLAY XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY \
+    XLLM_DSV41_FULL_{DECODE,DRAFT}_GRAPH XLLM_DSV41_DECODE_{3072,21504,41216}_BUCKET \
+    XLLM_DSV41_PREFILL_{QUERY,RESIDUAL,SHARED_ROW,CONTEXT_KV,GATE_ROW,COMPRESSOR_PROJECTION}_PARTITION \
+    XLLM_DSV41_PREFILL_COMPACT_EXPERTS XLLM_DSV41_PREFILL_WIDE_SWA_COMMIT \
+    XLLM_DSV41_WIDE_PREFILL_COMMIT XLLM_DSV41_W7B_PACKED_PREFILL; do
+    printf '%s=%q\n' "${name}" "${!name}"
+  done
+  if [[ "${enable_pd}" == true ]]; then
+    printf 'MC_GID_INDEX=%q\nXLLM_DSV41_SINGLE_NODE_PREFILL_ONLY=%q\n' \
+      "${MC_GID_INDEX}" "${XLLM_DSV41_SINGLE_NODE_PREFILL_ONLY}"
+  fi
+fi
+
 resolve_rank_cpulist() {
   local rank="$1"
+  local -n cpus="$2"
+  cpus=""
   if [[ "${ENABLE_NUMA_PIN}" != "1" ]] || ! command -v taskset >/dev/null 2>&1; then
     return 0
   fi
-  local cpus=""
-  if command -v mthreads-gmi >/dev/null 2>&1; then
-    cpus="$(mthreads-gmi topo -m 2>/dev/null | awk -v g="GPU${rank}" '$1==g {for(i=NF;i>=1;i--) if($i ~ /^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$/) {print $i; exit}}')"
+  if [[ "${WAVE10_DRY_RUN}" != 1 ]] && command -v mthreads-gmi >/dev/null 2>&1; then
+    cpus="$(mthreads-gmi topo -m 2>/dev/null | awk -v g="GPU${rank}" '$1==g {for(i=NF;i>=1;i--) if($i ~ /^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$/) {print $i; exit}}')" || cpus=""
   fi
   if [[ -z "${cpus}" ]]; then
     local node=$(( rank < 4 ? 0 : 1 ))
     if [[ -r "/sys/devices/system/node/node${node}/cpulist" ]]; then
-      cpus="$(cat "/sys/devices/system/node/node${node}/cpulist")"
+      read -r cpus < "/sys/devices/system/node/node${node}/cpulist"
     fi
   fi
-  echo "${cpus}"
 }
 
-# 8. Launch 8 ranks (dp=1, tp=8, ep=8, DSpark=5, Prefix Cache ON, chunk=16384)
+# Use the same environment assignments and argv for the preview and the real launch.
+launch_rank() {
+  local rank="$1" log="${OUT}/rank$1.log"
+  shift
+  local -a rank_env=("MTHREADS_VISIBLE_DEVICES=${rank}")
+  if [[ "${enable_pd}" == true ]]; then
+    rank_env+=("MC_MIN_RPC_PORT=$((PD_MC_PORT_BASE + rank))" "MC_MAX_RPC_PORT=$((PD_MC_PORT_BASE + rank))")
+  fi
+  if [[ "${WAVE10_DRY_RUN}" == 1 ]]; then
+    printf '%q ' "${rank_env[@]}" "$@"
+    printf '> %q 2>&1 < /dev/null &\n' "${log}"
+  else
+    local -x "${rank_env[@]}"
+    # Defer cancellation until the new rank is included in cleanup.
+    local cancelled=0
+    trap 'cancelled=1' INT TERM HUP
+    "$@" > "${log}" 2>&1 < /dev/null &
+    rank_pids[rank]=$!
+    trap 'cleanup_ranks; exit 130' INT TERM HUP
+    if (( cancelled )); then
+      cleanup_ranks
+      exit 130
+    fi
+  fi
+}
+
+cleanup_ranks() {
+  trap '' INT TERM HUP
+  (( ${#rank_pids[@]} )) || return 0
+  local attempt pid
+  kill -TERM "${rank_pids[@]}" 2>/dev/null || true
+  for ((attempt = 0; attempt < 10; ++attempt)); do
+    # Bash kill succeeds if at least one of the given PIDs is alive.
+    kill -0 "${rank_pids[@]}" 2>/dev/null || break
+    sleep 0.2 || break
+  done
+  for pid in "${rank_pids[@]}"; do
+    if kill -0 "${pid}" 2>/dev/null; then
+      kill -KILL "${pid}" 2>/dev/null || true
+    fi
+  done
+  wait "${rank_pids[@]}" 2>/dev/null || true
+}
+
+# 9. Launch 8 ranks (dp=1, tp=8, ep=8, DSpark=5)
+rank_pids=()
+if [[ "${WAVE10_DRY_RUN}" != 1 ]]; then
+  trap 'cleanup_ranks; exit 130' INT TERM HUP
+fi
 for rank in 0 1 2 3 4 5 6 7; do
   RANK_PREFIX=()
-  RANK_CPUS="$(resolve_rank_cpulist "${rank}")"
+  resolve_rank_cpulist "${rank}" RANK_CPUS
   if [[ -n "${RANK_CPUS}" ]]; then
     RANK_PREFIX=(taskset -c "${RANK_CPUS}")
   fi
-  MTHREADS_VISIBLE_DEVICES="${rank}" nohup setsid "${RANK_PREFIX[@]}" "${XLLM_BIN}" \
+  rank_port="${PORT}"
+  rank_flags=()
+  if [[ "${enable_pd}" == true ]]; then
+    rank_port=$((PORT + rank))
+    rank_flags=("${pd_flags[@]}" --transfer_listen_port="$((PD_TRANSFER_BASE + rank))")
+  fi
+  launch_rank "${rank}" nohup setsid "${RANK_PREFIX[@]}" "${XLLM_BIN}" \
     --enable_native_service_adapter=true \
     --backend=vlm \
     --task=generate \
@@ -777,14 +1024,14 @@ for rank in 0 1 2 3 4 5 6 7; do
     --max_memory_utilization="${MAX_MEM_UTIL}" \
     --max_encoder_cache_size="${MAX_ENCODER_CACHE_SIZE}" \
     --kv_cache_dtype=auto \
-    --enable_prefix_cache=true \
+    --enable_prefix_cache="${prefix_cache}" \
     --enable_in_batch_prefix_cache=false \
-    --max_tokens_per_batch=65536 \
-    --max_seqs_per_batch=16 \
+    --max_tokens_per_batch="${max_tokens_per_batch}" \
+    --max_seqs_per_batch="${max_seqs_per_batch}" \
     --max_concurrent_requests=32 \
     --num_request_handling_threads=8 \
     --num_response_handling_threads=8 \
-    --max_tokens_per_chunk_for_prefill="${PREFILL_CHUNK}" \
+    --max_tokens_per_chunk_for_prefill="${prefill_chunk}" \
     --enable_chunked_prefill=true \
     --prefill_scheduling_memory_usage_threshold=0.95 \
     --host_blocks_factor=0 \
@@ -792,36 +1039,51 @@ for rank in 0 1 2 3 4 5 6 7; do
     --enable_schedule_overlap=false \
     --num_speculative_tokens=5 \
     --enable_graph=false \
-    --enable_disagg_pd=false \
+    --enable_disagg_pd="${enable_pd}" \
     --kv_split_size=1 \
     --enable_online_profile=false \
-    --enable_service_routing=false \
+    --enable_service_routing="${enable_pd}" \
+    "${rank_flags[@]}" \
     --speculative_algorithm=DSpark \
-    --instance_role=DEFAULT \
+    --instance_role="${WAVE10_PD_ROLE:-DEFAULT}" \
     --model="${MODEL}" \
     --model_id="${MODEL_ID}" \
     --host="${HOST_IP}" \
-    --port="${PORT}" \
+    --port="${rank_port}" \
     --master_node_addr="${HOST_IP}:${MASTER_PORT}" \
     --node_rank="${rank}" \
     --max_encoder_cache_size=512 \
-    --draft_model="${MODEL}" \
-    > "${OUT}/rank${rank}.log" 2>&1 < /dev/null &
+    --draft_model="${MODEL}"
 done
 
-for i in $(seq 1 160); do
+if [[ "${WAVE10_DRY_RUN}" == 1 ]]; then
+  exit 0
+fi
+
+for ((i = 1; i <= 160; ++i)); do
   sleep 3
-  if ! pgrep -f "${XLLM_BIN}" >/dev/null; then
-    echo "XLLM_VLM_WAVE9P4_DIED at $((i*3))s"
-    tail -n 40 "${OUT}/rank0.log"
-    exit 1
+  for rank in "${!rank_pids[@]}"; do
+    pid="${rank_pids[rank]}"
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "XLLM_VLM_WAVE9P4_DIED at $((i*3))s rank=${rank} pid=${pid}"
+      cleanup_ranks
+      tail -n 40 "${OUT}/rank${rank}.log"
+      exit 1
+    fi
+  done
+
+  # Only rank 0 serves the API. PD must also be discoverable through etcd.
+  grep -Fq 'Brpc Server started on port' "${OUT}/rank0.log" || continue
+  if [[ "${enable_pd}" == true ]] && ! grep -Fq -e 'Success register instance to etcd' \
+    -e 'Successfully registered instance' "${OUT}/rank0.log"; then
+    continue
   fi
-  if curl -sf "http://${HOST_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
-    echo "XLLM_VLM_WAVE9P4_READY at $((i*3))s"
-    exit 0
-  fi
+  echo "XLLM_VLM_WAVE9P4_READY at $((i*3))s"
+  trap - INT TERM HUP
+  exit 0
 done
 
 echo "XLLM_VLM_WAVE9P4_START_TIMEOUT"
+cleanup_ranks
 tail -n 40 "${OUT}/rank0.log"
 exit 1
