@@ -1014,7 +1014,7 @@ class AutoencoderKLFlux2Impl final : public torch::nn::Module,
     bn_->to(dtype);
   }
 
-  torch::Tensor encode(const torch::Tensor& images, int64_t seed) {
+  torch::Tensor encode(const torch::Tensor& images, int64_t /*seed*/) {
     auto x = vae_parallel_split(images);
     auto enc = encoder_->forward(x);
     if (args_.use_quant_conv()) {
@@ -1022,7 +1022,7 @@ class AutoencoderKLFlux2Impl final : public torch::nn::Module,
     }
     enc = vae_parallel_merge(enc);
     auto posterior = DiagonalGaussianDistribution(enc);
-    return posterior.sample(seed);
+    return posterior.mode();
   }
 
   torch::Tensor decode(const torch::Tensor& latents) {

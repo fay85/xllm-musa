@@ -17,6 +17,8 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -27,6 +29,7 @@ limitations under the License.
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
+#include "core/util/json_reader.h"
 #include "models/dit/autoencoders/autoencoder_kl_flux2.h"
 #include "models/dit/pipelines/pipeline_flux2_base.h"
 #include "models/dit/processors/flux2_image_processor.h"
@@ -50,7 +53,6 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     vae_scale_factor_ = 1 << (model_args.block_out_channels().size() - 1);
 
     tokenizer_max_length_ = 512;
-    is_distilled_ = true;
 
     flux2_image_processor_ = Flux2ImageProcessor(
         context.get_model_context("vae"), vae_scale_factor_ * 2);
@@ -123,11 +125,13 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
         input.tensor_sources.get("prompt_embed");
     std::optional<torch::Tensor> negative_prompt_embeds =
         input.tensor_sources.get("negative_prompt_embed");
-    std::vector<torch::Tensor> image_sources =
-        input.media_sources.get({"image"});
-    std::optional<torch::Tensor> images =
-        image_sources.empty() ? std::nullopt
-                              : std::make_optional(image_sources[0]);
+    std::vector<torch::Tensor> images;
+    images.reserve(input.media_sources.size());
+    for (const MediaNamedTensor& source : input.media_sources.entries()) {
+      if (source.modality == "image") {
+        images.push_back(source.tensor);
+      }
+    }
 
     // Encode prompts in-process when the Qwen3 text encoder is loaded and no
     // pre-computed embeddings are provided.
@@ -136,12 +140,19 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
       prompt_embeds =
           encode_prompts(input.prompts, generation_params.max_sequence_length);
     }
-    if (!negative_prompt_embeds.has_value() &&
-        !input.negative_prompts.empty() && !text_encoder_.is_empty()) {
-      CHECK_EQ(input.negative_prompts.size(), input.prompts.size())
-          << "Flux2Klein negative prompt batch must match prompt batch";
+    const bool do_cfg =
+        generation_params.true_cfg_scale > 1.0f && !is_distilled_;
+    if (do_cfg && !negative_prompt_embeds.has_value() &&
+        !text_encoder_.is_empty()) {
+      // An omitted negative prompt uses an empty string for each sample.
+      const std::vector<std::string> negative_prompts =
+          input.negative_prompts.empty()
+              ? std::vector<std::string>(input.batch_size)
+              : input.negative_prompts;
+      CHECK_EQ(negative_prompts.size(), input.batch_size)
+          << "Flux2Klein negative prompt batch must match the request batch";
       negative_prompt_embeds = encode_prompts(
-          input.negative_prompts, generation_params.max_sequence_length);
+          negative_prompts, generation_params.max_sequence_length);
     }
 
     auto output = forward_impl(
@@ -165,7 +176,11 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
   }
 
   void load_model(std::unique_ptr<DiTModelLoader> loader) {
-    std::string model_path = loader->model_root_path();
+    // Base checkpoints omit is_distilled in the Diffusers model index.
+    JsonReader model_index;
+    is_distilled_ =
+        model_index.parse(loader->model_root_path() + "/model_index.json") &&
+        model_index.value_or<bool>("is_distilled", /*default_value=*/false);
     auto transformer_loader = loader->take_component_loader("transformer");
     auto vae_loader = loader->take_component_loader("vae");
     std::unique_ptr<DiTFolderLoader> text_encoder_loader;
@@ -369,10 +384,12 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
 
   std::pair<torch::Tensor, torch::Tensor> prepare_image_latents(
       const std::vector<torch::Tensor>& images,
-      int64_t batch_size,
+      int64_t num_images_per_prompt,
       int64_t seed) {
-    std::vector<torch::Tensor> image_latents;
-    image_latents.reserve(images.size());
+    std::vector<torch::Tensor> packed_latents;
+    std::vector<torch::Tensor> first_sample_latents;
+    packed_latents.reserve(images.size());
+    first_sample_latents.reserve(images.size());
     for (const torch::Tensor& image : images) {
       torch::Tensor image_latent =
           vae_->encode(image.to(options_.dtype()), seed);
@@ -385,28 +402,13 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
           torch::sqrt(vae_->get_bn_running_var().view({1, -1, 1, 1}) +
                       vae_->get_batch_norm_eps());
       image_latent = (patched_latent - latents_bn_mean) / latents_bn_std;
-      image_latents.emplace_back(image_latent);
+      packed_latents.push_back(pack_latents(image_latent));
+      first_sample_latents.push_back(
+          image_latent.narrow(/*dim=*/0, /*start=*/0, /*length=*/1));
     }
-    torch::Tensor concatenated_latents = pack_latents_for_images(image_latents);
-    torch::Tensor image_latent_ids = _prepare_image_ids(image_latents);
-
-    concatenated_latents = concatenated_latents.unsqueeze(0);
-    torch::Tensor repeated_latents =
-        concatenated_latents.repeat({batch_size, 1, 1});
-    torch::Tensor repeated_ids = image_latent_ids.repeat({batch_size, 1, 1});
-    return {repeated_latents, repeated_ids};
-  }
-
-  torch::Tensor pack_latents_for_images(
-      const std::vector<torch::Tensor>& image_latents) {
-    std::vector<torch::Tensor> packed_latents;
-    packed_latents.reserve(image_latents.size());
-    for (const torch::Tensor& latent : image_latents) {
-      torch::Tensor packed = pack_latents(latent);
-      packed = packed.squeeze(0);
-      packed_latents.emplace_back(packed);
-    }
-    return torch::cat(packed_latents, 0);
+    return {torch::cat(packed_latents, /*dim=*/1)
+                .repeat_interleave(num_images_per_prompt, /*dim=*/0),
+            _prepare_image_ids(first_sample_latents)};
   }
 
   torch::Tensor unpack_latents_with_ids(const torch::Tensor& latents,
@@ -452,7 +454,7 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
       std::optional<torch::Tensor> latents = std::nullopt,
       std::optional<torch::Tensor> prompt_embeds = std::nullopt,
       std::optional<torch::Tensor> negative_prompt_embeds = std::nullopt,
-      std::optional<torch::Tensor> images = std::nullopt,
+      const std::vector<torch::Tensor>& images = {},
       int64_t max_sequence_length = 512) {
     torch::NoGradGuard no_grad;
 
@@ -508,30 +510,25 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     }
 
     std::vector<torch::Tensor> condition_images_list;
-    if (images.has_value()) {
-      auto input_images = images.value();
-      if (input_images.dim() == 3) {
-        input_images = input_images.unsqueeze(0);
-      }
+    condition_images_list.reserve(images.size());
+    for (const torch::Tensor& image : images) {
+      torch::Tensor img = image.dim() == 3 ? image.unsqueeze(/*dim=*/0) : image;
+      flux2_image_processor_->check_image_input(img);
+      int64_t image_width = img.size(-1);
+      int64_t image_height = img.size(-2);
 
-      for (int64_t i = 0; i < input_images.size(0); ++i) {
-        auto img = input_images[i];
-        flux2_image_processor_->check_image_input(img);
-        int64_t image_width = img.size(-1);
-        int64_t image_height = img.size(-2);
-
-        if (image_width * image_height > 1024 * 1024) {
-          img = flux2_image_processor_->resize_to_target_area(img, 1024 * 1024);
-          image_width = img.size(-1);
-          image_height = img.size(-2);
-        }
-        int64_t multiple_of = vae_scale_factor_ * 2;
-        image_width = (image_width / multiple_of) * multiple_of;
-        image_height = (image_height / multiple_of) * multiple_of;
-        img =
-            flux2_image_processor_->preprocess(img, image_height, image_width);
-        condition_images_list.push_back(img);
+      if (image_width * image_height > 1024 * 1024) {
+        img = flux2_image_processor_->resize_to_target_area(img, 1024 * 1024);
+        image_width = img.size(-1);
+        image_height = img.size(-2);
       }
+      int64_t multiple_of = vae_scale_factor_ * 2;
+      image_width = (image_width / multiple_of) * multiple_of;
+      image_height = (image_height / multiple_of) * multiple_of;
+      img = flux2_image_processor_->resize_and_crop(
+          img, image_width, image_height);
+      condition_images_list.push_back(
+          flux2_image_processor_->preprocess(img, image_height, image_width));
     }
 
     int64_t num_channels_latents = transformer_->in_channels() / 4;
@@ -550,7 +547,7 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     if (!condition_images_list.empty()) {
       std::tie(image_latents, image_latent_ids) =
           prepare_image_latents(condition_images_list,
-                                total_batch_size,
+                                num_images_per_prompt,
                                 seed.has_value() ? seed.value() : 42);
     }
 
@@ -572,13 +569,26 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     auto [timesteps, num_inference_steps_actual] = flux2_retrieve_timesteps(
         scheduler_, num_inference_steps, options_.device(), new_sigmas, mu);
 
-    auto [rot_emb1, rot_emb2] =
-        pos_embed_->forward_cache(text_ids,
-                                  latent_image_ids,
-                                  height / (vae_scale_factor_ * 2),
-                                  width / (vae_scale_factor_ * 2));
-
-    torch::Tensor image_rotary_emb = torch::stack({rot_emb1, rot_emb2}, 0);
+    // The reference token layout is fixed within a request and shared by its
+    // batch.
+    torch::Tensor image_ids =
+        latent_image_ids.narrow(/*dim=*/0, /*start=*/0, /*length=*/1);
+    if (image_latents.defined()) {
+      image_ids =
+          torch::cat({image_ids, image_latent_ids.to(device_)}, /*dim=*/1);
+    }
+    const auto make_rotary_emb = [&](const torch::Tensor& ids) {
+      const torch::Tensor first_ids =
+          ids.narrow(/*dim=*/0, /*start=*/0, /*length=*/1);
+      auto [cos, sin] =
+          pos_embed_->forward(torch::cat({first_ids, image_ids}, /*dim=*/1));
+      return torch::stack({cos, sin}, /*dim=*/0);
+    };
+    const torch::Tensor image_rotary_emb = make_rotary_emb(text_ids);
+    torch::Tensor negative_rotary_emb = image_rotary_emb;
+    if (do_cfg && neg_text_ids.size(1) != text_ids.size(1)) {
+      negative_rotary_emb = make_rotary_emb(neg_text_ids);
+    }
 
     int64_t latent_height = 2 * (height / (vae_scale_factor_ * 2));
     int64_t latent_width = 2 * (width / (vae_scale_factor_ * 2));
@@ -598,18 +608,9 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
 
       // Build model input: noise latents [+ optional image condition tokens].
       torch::Tensor latent_model_input = prepared_latents.to(options_.dtype());
-      torch::Tensor latent_image_ids_input = latent_image_ids;
       if (image_latents.defined()) {
         latent_model_input = torch::cat({prepared_latents, image_latents}, 1)
                                  .to(options_.dtype());
-        latent_image_ids_input =
-            torch::cat({latent_image_ids, image_latent_ids}, 1);
-        auto [rot_emb1_img, rot_emb2_img] =
-            pos_embed_->forward_cache(text_ids,
-                                      latent_image_ids_input,
-                                      height / (vae_scale_factor_ * 2),
-                                      width / (vae_scale_factor_ * 2));
-        image_rotary_emb = torch::stack({rot_emb1_img, rot_emb2_img}, 0);
       }
 
       torch::Tensor noise_pred;
@@ -618,15 +619,18 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
         // negative (rank 1) forward passes, then allgathers results.
         // When cfg_size == 1, both passes run sequentially on the same rank.
         auto [pos_noise, neg_noise] = exec_with_cfg([&](bool is_positive) {
-          auto& embeds =
+          const torch::Tensor& embeds =
               is_positive ? encoded_prompt_embeds : neg_prompt_embeds;
+          const torch::Tensor& rotary_emb =
+              is_positive ? image_rotary_emb : negative_rotary_emb;
           torch::Tensor pred =
               transformer_->forward(latent_model_input,
                                     embeds,
                                     timestep,
                                     /*guidance=*/torch::Tensor(),
-                                    image_rotary_emb,
-                                    /*step_idx=*/i + 1);
+                                    rotary_emb,
+                                    /*step_idx=*/i + 1,
+                                    /*use_cfg_cache=*/!is_positive);
           // Truncate to noise-latent tokens (exclude image condition tokens).
           if (image_latents.defined()) {
             pred = pred.narrow(1, 0, prepared_latents.size(1));
@@ -700,7 +704,7 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
   int32_t vae_scale_factor_;
   int64_t num_layers_;
   int64_t num_single_layers_;
-  bool is_distilled_;
+  bool is_distilled_ = false;
   Flux2PosEmbed pos_embed_{nullptr};
 
   Flux2KleinTextEncoder text_encoder_{nullptr};

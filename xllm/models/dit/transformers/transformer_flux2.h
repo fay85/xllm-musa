@@ -1440,7 +1440,8 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
                         const torch::Tensor& timestep,
                         const torch::Tensor& guidance,
                         const torch::Tensor& image_rotary_emb,
-                        int64_t step_idx = 0) {
+                        int64_t step_idx = 0,
+                        bool use_cfg_cache = false) {
     torch::Tensor hidden_states = x_embedder_->forward(hidden_states_input);
     torch::Tensor encoder_hidden_states =
         context_embedder_->forward(encoder_hidden_states_input);
@@ -1498,7 +1499,7 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
                     block_outputs.at("encoder_hidden_states").first);
               },
               /*block_id_offset=*/0,
-              /*use_cfg=*/false);
+              use_cfg_cache);
 
           // Merge into single stream: [txt_seq, img_seq]
           hidden_states = torch::cat({encoder_hidden_states, hidden_states}, 1);
@@ -1524,14 +1525,14 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
                 return block_outputs.at("hidden_states").first;
               },
               /*block_id_offset=*/num_double,
-              /*use_cfg=*/false);
+              use_cfg_cache);
 
           int64_t start = encoder_hidden_states.size(1);
           int64_t length = hidden_states.size(1) - start;
           hidden_states =
               hidden_states.narrow(1, start, std::max(length, int64_t(0)));
         },
-        /*use_cfg=*/false);
+        use_cfg_cache);
 
     auto output_hidden_final = norm_out_->forward(hidden_states, temb);
 
@@ -1631,14 +1632,16 @@ class Flux2DiTModelImpl : public torch::nn::Module {
                         const torch::Tensor& timestep,
                         const torch::Tensor& guidance,
                         const torch::Tensor& image_rotary_emb,
-                        int64_t step_idx = 0) {
+                        int64_t step_idx = 0,
+                        bool use_cfg_cache = false) {
     torch::Tensor output =
         flux2_transformer_2d_model_->forward(hidden_states_input,
                                              encoder_hidden_states_input,
                                              timestep,
                                              guidance,
                                              image_rotary_emb,
-                                             step_idx);
+                                             step_idx,
+                                             use_cfg_cache);
     return output;
   }
   int64_t in_channels() { return flux2_transformer_2d_model_->in_channels(); }
