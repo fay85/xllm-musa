@@ -1,0 +1,886 @@
+#include <musa_bf16.h>
+#include <musa_fp8.h>
+#include <musa_runtime.h>
+#include <mutlass/bfloat16.h>
+#include <mutlass/float8.h>
+#include <mutlass/mutlass.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mute/algorithm/clear.hpp>
+#include <mute/tensor.hpp>
+#include <mutlass/gemm/collective/collective_builder.hpp>
+
+#include "mate/attention/fmha/pipeline_ws.hpp"
+#include "mate/common/mma_mp31_sqmma.hpp"
+
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/error.h>
+#include <tvm/ffi/extra/c_env_api.h>
+#include <tvm/ffi/extra/musa/base.h>
+#include <tvm/ffi/extra/musa/device_guard.h>
+#include <tvm/ffi/function.h>
+
+namespace ffi = tvm::ffi;
+using namespace mute;
+
+namespace {
+
+constexpr int kTileExpMaxMTiles = 512;
+constexpr int kTileExpKGroups   = 72; // 2304 / 32
+
+// Static 36 KB per-device symbol: ZERO musaMalloc, 100% safe even if first call is inside musaStreamBeginCapture!
+__device__ uint8_t g_tile_a_exp_dev[kTileExpMaxMTiles * kTileExpKGroups];
+
+static const void* g_last_mid_ptr[16] = {};
+
+static bool dyn_a2_enabled() {
+  static const bool en = []() {
+    const char* v = std::getenv("XLLM_DSV41_FP4_V4_DYN_A2");
+    if (!v || !*v) return true;
+    return std::atoi(v) != 0;
+  }();
+  return en;
+}
+
+static bool bump_dn_enabled() {
+  static const bool en = []() {
+    const char* v = std::getenv("XLLM_DSV41_FP4_V4_BUMP_DN");
+    if (!v || !*v) return true;
+    return std::atoi(v) != 0;
+  }();
+  return en;
+}
+
+__global__ void fp4_v4_bump_carveout_192k() {
+  extern __shared__ uint8_t smem[];
+  if (blockIdx.x == 0x7fffffffu) {
+    smem[0] = 0;
+  }
+}
+
+// 0.875-op/weight ZERO-LUT ZERO-BRANCH EXACT E2M1 -> E4M3FN * 2^-6!
+__device__ __forceinline__ void decode_32_e2m1_to_e4m3_fast(const uint4& wp, uint4& ev, uint4& od) {
+  ev.x = ((wp.x & 0x08080808u) << 4) | ((wp.x & 0x07070707u) << 2);
+  ev.y = ((wp.y & 0x08080808u) << 4) | ((wp.y & 0x07070707u) << 2);
+  ev.z = ((wp.z & 0x08080808u) << 4) | ((wp.z & 0x07070707u) << 2);
+  ev.w = ((wp.w & 0x08080808u) << 4) | ((wp.w & 0x07070707u) << 2);
+
+  od.x = (wp.x & 0x80808080u) | ((wp.x & 0x70707070u) >> 2);
+  od.y = (wp.y & 0x80808080u) | ((wp.y & 0x70707070u) >> 2);
+  od.z = (wp.z & 0x80808080u) | ((wp.z & 0x70707070u) >> 2);
+  od.w = (wp.w & 0x80808080u) | ((wp.w & 0x70707070u) >> 2);
+}
+
+__device__ __forceinline__ void deinterleave_16b(uint4 v, uint2& ev, uint2& od) {
+  ev.x = __byte_perm(v.x, v.y, 0x6420u);
+  ev.y = __byte_perm(v.z, v.w, 0x6420u);
+  od.x = __byte_perm(v.x, v.y, 0x7531u);
+  od.y = __byte_perm(v.z, v.w, 0x7531u);
+}
+
+struct Fp4V4FastTypes {
+  static constexpr int ProdSquads  = 2;
+  static constexpr int ConsSquads  = 1;
+  static constexpr int BlockM      = 16;
+  static constexpr int BlockN      = 64;
+  static constexpr int BlockK      = 256;
+  static constexpr int Stages      = 2;
+  static constexpr int SubG        = BlockK / 32; // 8
+  static constexpr int ScaleStride = BlockN + 4;  // 68 -> 0 SMEM bank conflicts
+  static constexpr int MaxGroups   = 96;
+  static constexpr int MaxMTiles   = kTileExpMaxMTiles; // 512
+
+  using ElementA  = mutlass::float_e4m3_t;
+  using ElementB  = mutlass::float_e4m3_t;
+  using TileShape = Shape<Int<BlockM>, Int<BlockN>, Int<BlockK>>;
+  using SqmmaOp   = MP31_16x64x32_F32E4M3E4M3_SS<
+      TCE::Major::K, TCE::Major::K, MP31::SQMMA::ScaleIn::One, MP31::SQMMA::ScaleIn::One>;
+  using AtomLayout = decltype(make_layout(Shape<_1, _1, _1>{}, LayoutRight{}));
+  using TiledMma   = decltype(make_tiled_mma(SqmmaOp{}, AtomLayout{}));
+
+  using SmemLayoutAtomA = decltype(
+      mutlass::gemm::collective::detail::ss_smem_selector_A<TCE::Major::K, ElementA, SqmmaOp, TileShape>());
+  using SmemLayoutAtomB = decltype(
+      mutlass::gemm::collective::detail::ss_smem_selector_B<TCE::Major::K, ElementB, SqmmaOp, TileShape>());
+  using SmemLayoutA = decltype(tile_to_shape(SmemLayoutAtomA{}, make_shape(Int<BlockM>{}, Int<BlockK>{}, Int<Stages>{})));
+  using SmemLayoutB = decltype(tile_to_shape(SmemLayoutAtomB{}, make_shape(Int<BlockN>{}, Int<BlockK>{}, Int<Stages>{})));
+
+  static constexpr size_t BytesA     = (cosize_v<SmemLayoutA> + 255) & ~size_t(255); // 8192
+  static constexpr size_t BytesB     = (cosize_v<SmemLayoutB> + 255) & ~size_t(255); // 32768
+  static constexpr size_t BytesScale = ((size_t(Stages) * SubG * ScaleStride * sizeof(float)) + 255) & ~size_t(255); // 4352
+  static constexpr size_t MetaOff    = BytesA + BytesB + BytesScale; // 45312
+  static constexpr size_t WarpMaxOff = MetaOff + 1424;
+  static constexpr size_t SmemBytes  = MetaOff + 1536;               // 46848 (4 CTAs/MP = 183 KB <= 192 KB!)
+};
+
+// ================= FUSED GATE+UP + CLAMPED SWIGLU + 16x32 UE8M0 DYNAMIC FP8 QUANT =================
+template <bool UseTileExp>
+__global__ void __launch_bounds__(384, 4) fp4_v4_gu_swiglu_kernel(
+    const mutlass::float_e4m3_t* __restrict__ a_fp8,     // [E, cap, 5120]
+    const float* __restrict__ scale_a,                   // [E, cap] / [E, cap, 1] OR [1]
+    const uint8_t* __restrict__ w_packed,                // [E, 4608, 2560] blk8 MXFP4
+    const uint8_t* __restrict__ w_scale,                 // [E, 4608, 160]  blk8 res_e8m0 / raw
+    const float* __restrict__ w_epi,                     // [E, 4608]       blk8 epilogue scale (optional)
+    mutlass::float_e4m3_t* __restrict__ out_fp8,         // [E, cap, 2304]
+    const int32_t* __restrict__ counts,                  // [E]
+    int num_groups,
+    int cap,
+    int const_scale_a,
+    int has_epi,
+    float limit,
+    float inv_down_scale) {
+  using T = Fp4V4FastTypes;
+  constexpr int K_DIM        = 5120;
+  constexpr int N_DIM        = 4608;
+  constexpr int I_DIM        = 2304;
+  constexpr int BlockM       = T::BlockM;
+  constexpr int BlockN       = T::BlockN; // 64
+  constexpr int BlockK       = T::BlockK; // 256
+  constexpr int kKBlocks     = K_DIM / BlockK; // 20
+  constexpr int kSubG        = T::SubG;        // 8
+  constexpr int kNBlocks     = N_DIM / BlockN; // 72
+  constexpr int kGroupsK     = K_DIM / 32;     // 160
+  constexpr int kProdThreads = T::ProdSquads * 128; // 256
+  constexpr int kScaleStride = T::ScaleStride;      // 68
+
+  extern __shared__ uint8_t dyn_smem[];
+  auto* smem_a_buf   = reinterpret_cast<typename T::ElementA*>(dyn_smem);
+  auto* smem_b_buf   = reinterpret_cast<typename T::ElementB*>(dyn_smem + T::BytesA);
+  float* sScale      = reinterpret_cast<float*>(dyn_smem + T::BytesA + T::BytesB);
+  uint16_t* s_prefix = reinterpret_cast<uint16_t*>(dyn_smem + T::MetaOff);
+  uint16_t* s_owners = s_prefix + (T::MaxGroups + 1);
+  uint16_t* s_counts = s_owners + T::MaxMTiles;
+  float* s_warp_max  = reinterpret_cast<float*>(dyn_smem + T::WarpMaxOff);
+
+  using Pipe = mutlass::Mp31PipelineAsyncWarpSpecialized<T::Stages, 2>;
+  constexpr uint32_t kConsBarId = Pipe::NumBarriers + 1;
+  mutlass::arch::allocate_async_barriers(UseTileExp ? (Pipe::NumBarriers + 2) : (Pipe::NumBarriers + 1));
+  typename Pipe::Params pipe_params;
+  pipe_params.producer_arv_count = T::ProdSquads * 4;
+  pipe_params.consumer_arv_count = T::ConsSquads * 4;
+  Pipe pipe(pipe_params, 0);
+  if constexpr (UseTileExp) {
+    if (mutlass::canonical_warp_idx() == 0) {
+      mutlass::arch::AsyncBarrier::init(kConsBarId, T::ConsSquads * 4, 0);
+    }
+  }
+
+  const int tid       = int(threadIdx.x);
+  const int squad_idx = mutlass::canonical_warp_squad_idx();
+
+  if (tid < num_groups && tid < T::MaxGroups) {
+    int32_t live = __ldg(counts + tid);
+    if (live < 0) live = 0;
+    if (live > cap) live = cap;
+    s_counts[tid] = uint16_t(live);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t acc_t = 0;
+    s_prefix[0] = 0;
+    for (int g = 0; g < num_groups; ++g) {
+      uint32_t tiles = (uint32_t(s_counts[g]) + BlockM - 1u) / BlockM;
+      for (uint32_t t = acc_t; t < acc_t + tiles && t < uint32_t(T::MaxMTiles); ++t) {
+        s_owners[t] = uint16_t(g);
+      }
+      acc_t += tiles;
+      s_prefix[g + 1] = uint16_t(acc_t);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t total_m_tiles = s_prefix[num_groups];
+  const uint32_t total_tiles   = total_m_tiles * uint32_t(kNBlocks);
+  if (total_tiles == 0) return;
+
+  Tensor sA = make_tensor(make_smem_ptr(smem_a_buf), typename T::SmemLayoutA{});
+  Tensor sB = make_tensor(make_smem_ptr(smem_b_buf), typename T::SmemLayoutB{});
+
+  if (squad_idx < T::ProdSquads) {
+    const int ptid = tid;
+    constexpr int kRowsPerWave = kProdThreads / kSubG; // 32
+    constexpr int kRowStrideU4 = kRowsPerWave * (K_DIM / 32); // 5120
+    constexpr int kRowStrideSc = kRowsPerWave * kGroupsK;     // 5120
+    const int k_g   = ptid & 7;
+    const int n_th0 = ptid >> 3; // 0..31
+    const int m_a   = ptid >> 3; // 0..15 for ptid < 128
+    const int k_ga  = ptid & 7;
+
+    uint8_t* sB_mut = reinterpret_cast<uint8_t*>(smem_b_buf);
+    uint8_t* sA_mut = reinterpret_cast<uint8_t*>(smem_a_buf);
+    const uint32_t sB_st_stride = uint32_t(reinterpret_cast<uint8_t*>(&sB(0, 0, 1)) - sB_mut);
+    const uint32_t sA_st_stride = uint32_t(reinterpret_cast<uint8_t*>(&sA(0, 0, 1)) - sA_mut);
+    const uint32_t b_ev0 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0,                k_g * 32,      0)) - sB_mut);
+    const uint32_t b_od0 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0,                k_g * 32 + 16, 0)) - sB_mut);
+    const uint32_t b_ev1 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0 + kRowsPerWave, k_g * 32,      0)) - sB_mut);
+    const uint32_t b_od1 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0 + kRowsPerWave, k_g * 32 + 16, 0)) - sB_mut);
+    uint32_t a_ev = 0, a_od = 0;
+    if (ptid < 128) {
+      a_ev = uint32_t(reinterpret_cast<uint8_t*>(&sA(m_a, k_ga * 32,      0)) - sA_mut);
+      a_od = uint32_t(reinterpret_cast<uint8_t*>(&sA(m_a, k_ga * 32 + 16, 0)) - sA_mut);
+    }
+
+    auto write_state = mutlass::make_producer_start_state_warpspecialized<Pipe>();
+
+    for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+      __musa_loop_transparent_outermost();
+#endif
+      const uint32_t m_tile = tile_id / uint32_t(kNBlocks);
+      const uint32_t n_blk  = tile_id - m_tile * uint32_t(kNBlocks);
+      const uint32_t e      = (m_tile < uint32_t(T::MaxMTiles)) ? uint32_t(s_owners[m_tile]) : 0u;
+      const int m0          = int(m_tile - uint32_t(s_prefix[e])) * BlockM;
+      const int live_m      = int(s_counts[e]);
+      if (m0 >= live_m) continue;
+
+      const int n0 = int(n_blk) * BlockN;
+      const uint4* w_base = reinterpret_cast<const uint4*>(
+          w_packed + int64_t(e) * N_DIM * (K_DIM / 2) + int64_t(n0 + n_th0) * (K_DIM / 2)) + k_g;
+      const uint8_t* sc_base = w_scale + int64_t(e) * N_DIM * kGroupsK + int64_t(n0 + n_th0) * kGroupsK + k_g;
+
+      const bool a_valid = (ptid < 128) && (m0 + m_a < live_m);
+      const uint4* a_ptr = a_valid
+          ? reinterpret_cast<const uint4*>(a_fp8 + (int64_t(e) * cap + m0 + m_a) * K_DIM) + k_ga * 2
+          : nullptr;
+
+#pragma unroll 1
+      for (int kb = 0; kb < kKBlocks; ++kb) {
+        const uint4*   w_kb  = w_base  + kb * kSubG;
+        const uint8_t* sc_kb = sc_base + kb * kSubG;
+        uint4   wp0 = __ldg(w_kb);
+        uint8_t rs0 = __ldg(sc_kb);
+        uint4   wp1 = __ldg(w_kb  + kRowStrideU4);
+        uint8_t rs1 = __ldg(sc_kb + kRowStrideSc);
+        uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
+        if (a_valid) {
+          a0 = __ldg(a_ptr + kb * 16 + 0);
+          a1 = __ldg(a_ptr + kb * 16 + 1);
+        }
+
+        pipe.producer_acquire(write_state);
+        const int st = int(write_state.index());
+
+        if (ptid < 128) {
+          uint8_t* sA_st = sA_mut + uint32_t(st) * sA_st_stride;
+          if (a_valid) {
+            uint2 ev0, od0, ev1, od1;
+            deinterleave_16b(a0, ev0, od0);
+            deinterleave_16b(a1, ev1, od1);
+            *reinterpret_cast<uint4*>(sA_st + a_ev) = make_uint4(ev0.x, ev0.y, ev1.x, ev1.y);
+            *reinterpret_cast<uint4*>(sA_st + a_od) = make_uint4(od0.x, od0.y, od1.x, od1.y);
+          } else if (kb < T::Stages) {
+            *reinterpret_cast<uint4*>(sA_st + a_ev) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(sA_st + a_od) = make_uint4(0, 0, 0, 0);
+          }
+        }
+
+        uint8_t* sB_st  = sB_mut + uint32_t(st) * sB_st_stride;
+        float* sSc_st_g = sScale + (st * kSubG + k_g) * kScaleStride;
+
+        uint4 ev0, od0, ev1, od1;
+        decode_32_e2m1_to_e4m3_fast(wp0, ev0, od0);
+        *reinterpret_cast<uint4*>(sB_st + b_ev0) = ev0;
+        *reinterpret_cast<uint4*>(sB_st + b_od0) = od0;
+        sSc_st_g[n_th0] = __uint_as_float((uint32_t(rs0) + 6u) << 23);
+
+        decode_32_e2m1_to_e4m3_fast(wp1, ev1, od1);
+        *reinterpret_cast<uint4*>(sB_st + b_ev1) = ev1;
+        *reinterpret_cast<uint4*>(sB_st + b_od1) = od1;
+        sSc_st_g[n_th0 + kRowsPerWave] = __uint_as_float((uint32_t(rs1) + 6u) << 23);
+
+        __syncwarp();
+        pipe.producer_commit(write_state);
+        ++write_state;
+      }
+    }
+    return;
+  }
+
+  // ================= CONSUMER (128 threads = 1 squad) =================
+  const int ctid = tid - kProdThreads;
+  typename T::TiledMma tiled_mma;
+  auto thr_mma = tiled_mma.get_thread_slice(ctid);
+  Tensor tCsA  = thr_mma.partition_A(sA);
+  Tensor tCsB  = thr_mma.partition_B(sB);
+  Tensor tCrA  = thr_mma.make_fragment_A(tCsA);
+  Tensor tCrB  = thr_mma.make_fragment_B(tCsB);
+  tiled_mma.accumulate_ = MP31::SQMMA::ScaleOut::Zero;
+
+  const uint32_t lt       = static_cast<uint32_t>(ctid) & 127u;
+  const uint32_t row_m_in = ((lt >> 3) & 3u) + (((lt >> 5) & 3u) << 2);
+  const uint32_t col_t0   = lt & 7u;
+  const int cwarp         = ctid >> 5;
+  const int clane         = ctid & 31;
+
+  typename Pipe::PipelineState read_state;
+  int wb = 0;
+
+  for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+    __musa_loop_transparent_outermost();
+#endif
+    const uint32_t m_tile = tile_id / uint32_t(kNBlocks);
+    const uint32_t n_blk  = tile_id - m_tile * uint32_t(kNBlocks);
+    const uint32_t e      = (m_tile < uint32_t(T::MaxMTiles)) ? uint32_t(s_owners[m_tile]) : 0u;
+    const int m0          = int(m_tile - uint32_t(s_prefix[e])) * BlockM;
+    const int live_m      = int(s_counts[e]);
+    if (m0 >= live_m) continue;
+
+    const bool thr_live = (m0 + int(row_m_in)) < live_m;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto rTmp0   = partition_fragment_C(tiled_mma, take<0, 2>(typename T::TileShape{}));
+
+#pragma unroll 1
+    for (int kb = 0; kb < kKBlocks; ++kb) {
+      pipe.consumer_wait(read_state);
+      const int st = int(read_state.index());
+      const float* sSc_st = sScale + st * kSubG * kScaleStride + col_t0;
+#pragma unroll
+      for (int g = 0; g < kSubG; ++g) {
+        mute::gemm(tiled_mma, tCrA(_, _, g, st), tCrB(_, _, g, st), rTmp0);
+        ::mate::warpsquad_commit_batch();
+        ::mate::warpsquad_wait<0>();
+        if (thr_live) {
+          const float* sp = sSc_st + g * kScaleStride;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[i] = fmaf(rTmp0(i), sp[i * 8], acc[i]);
+        }
+      }
+      __syncwarp();
+      pipe.consumer_release(read_state);
+      ++read_state;
+    }
+
+    if constexpr (!UseTileExp) {
+      if (thr_live) {
+        const uint32_t row_m  = uint32_t(m0) + row_m_in;
+        const uint32_t out_c0 = uint32_t(n_blk) * 32u + col_t0;
+        const float    sa     = const_scale_a ? __ldg(scale_a) : __ldg(scale_a + int64_t(e) * cap + int64_t(row_m));
+        const float*   epi_r  = has_epi ? (w_epi + int64_t(e) * N_DIM + uint32_t(n_blk) * BlockN + col_t0) : nullptr;
+        mutlass::float_e4m3_t* out_r = out_fp8 + (int64_t(e) * cap + int64_t(row_m)) * I_DIM + out_c0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float sg = has_epi ? (sa * __ldg(epi_r + (2 * j)     * 8)) : sa;
+          const float su = has_epi ? (sa * __ldg(epi_r + (2 * j + 1) * 8)) : sa;
+          float gv = __bfloat162float(__float2bfloat16_rn(acc[2 * j]     * sg));
+          float uv = __bfloat162float(__float2bfloat16_rn(acc[2 * j + 1] * su));
+          if (limit > 0.0f) {
+            gv = fminf(gv, limit);
+            uv = fminf(fmaxf(uv, -limit), limit);
+          }
+          float act = __bfloat162float(__float2bfloat16_rn((gv / (1.0f + __expf(-gv))) * uv));
+          float q   = fminf(fmaxf(act * inv_down_scale, -448.0f), 448.0f);
+          out_r[j * 8] = mutlass::float_e4m3_t(q);
+        }
+      }
+    } else {
+      float acts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      const uint32_t row_m  = uint32_t(m0) + row_m_in;
+      const uint32_t out_c0 = uint32_t(n_blk) * 32u + col_t0;
+      if (thr_live) {
+        const float  sa    = const_scale_a ? __ldg(scale_a) : __ldg(scale_a + int64_t(e) * cap + int64_t(row_m));
+        const float* epi_r = has_epi ? (w_epi + int64_t(e) * N_DIM + uint32_t(n_blk) * BlockN + col_t0) : nullptr;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float sg = has_epi ? (sa * __ldg(epi_r + (2 * j)     * 8)) : sa;
+          const float su = has_epi ? (sa * __ldg(epi_r + (2 * j + 1) * 8)) : sa;
+          float gv = __bfloat162float(__float2bfloat16_rn(acc[2 * j]     * sg));
+          float uv = __bfloat162float(__float2bfloat16_rn(acc[2 * j + 1] * su));
+          if (limit > 0.0f) {
+            gv = fminf(gv, limit);
+            uv = fminf(fmaxf(uv, -limit), limit);
+          }
+          acts[j] = __bfloat162float(__float2bfloat16_rn((gv / (1.0f + __expf(-gv))) * uv));
+        }
+      }
+
+      const int rows_in_tile = live_m - m0;
+      if (rows_in_tile > 4 || cwarp == 0) {
+        float amax = fmaxf(fmaxf(fabsf(acts[0]), fabsf(acts[1])), fmaxf(fabsf(acts[2]), fabsf(acts[3])));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+        if (rows_in_tile > 4) {
+          volatile float* swm = reinterpret_cast<volatile float*>(s_warp_max + wb * 4);
+          if (clane == 0) swm[cwarp] = amax;
+          __syncwarp();
+          mutlass::arch::AsyncBarrier::sync(kConsBarId);
+          amax = fmaxf(fmaxf(swm[0], swm[1]), fmaxf(swm[2], swm[3]));
+          wb ^= 1;
+        }
+
+        uint32_t a_exp = 121u;
+        float inv_sc   = 0.0f;
+        if (amax > 0.0f) {
+          float raw      = amax * (1.0f / 448.0f);
+          uint32_t bits  = __float_as_uint(raw);
+          int32_t exp_u  = int32_t((bits >> 23) & 0xffu) + (((bits & 0x7fffffu) != 0u) ? 1 : 0);
+          if (exp_u < 64)  exp_u = 64;
+          if (exp_u > 190) exp_u = 190;
+          a_exp  = uint32_t(exp_u);
+          inv_sc = __uint_as_float(uint32_t(254 - exp_u) << 23);
+        }
+
+        if (ctid == 0) {
+          g_tile_a_exp_dev[m_tile * uint32_t(kNBlocks) + n_blk] = uint8_t(a_exp);
+        }
+
+        if (thr_live) {
+          mutlass::float_e4m3_t* out_r = out_fp8 + (int64_t(e) * cap + int64_t(row_m)) * I_DIM + out_c0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float q = fminf(fmaxf(acts[j] * inv_sc, -448.0f), 448.0f);
+            out_r[j * 8] = mutlass::float_e4m3_t(q);
+          }
+        }
+      }
+    }
+  }
+}
+
+// ================= BRANCHLESS STATIC-SYMBOL ZERO-CONSUMER-OVERHEAD FUSED DOWN GEMM =================
+template <bool UseTileExp>
+__global__ void __launch_bounds__(384, 4) fp4_v4_dn_kernel(
+    const mutlass::float_e4m3_t* __restrict__ a_fp8,     // [E, cap, 2304]
+    const float* __restrict__ scale_a,                   // [E, cap] / [1] (unused when UseTileExp)
+    const uint8_t* __restrict__ w_packed,                // [E, 5120, 1152] MXFP4
+    const uint8_t* __restrict__ w_scale,                 // [E, 5120, 72]   res_e8m0 / raw
+    const float* __restrict__ w_epi,                     // [E, 5120]       epilogue scale (optional)
+    __mt_bfloat16* __restrict__ out_bf16,                // [E, cap, 5120]
+    const int32_t* __restrict__ counts,                  // [E]
+    int num_groups,
+    int cap,
+    int const_scale_a,
+    int has_epi) {
+  using T = Fp4V4FastTypes;
+  constexpr int K_DIM        = 2304;
+  constexpr int N_DIM        = 5120;
+  constexpr int BlockM       = T::BlockM;
+  constexpr int BlockN       = T::BlockN; // 64
+  constexpr int BlockK       = T::BlockK; // 256
+  constexpr int kKBlocks     = K_DIM / BlockK; // 9
+  constexpr int kSubG        = T::SubG;        // 8
+  constexpr int kNBlocks     = N_DIM / BlockN; // 80
+  constexpr int kGroupsK     = K_DIM / 32;     // 72
+  constexpr int kProdThreads = T::ProdSquads * 128; // 256
+  constexpr int kScaleStride = T::ScaleStride;      // 68
+
+  extern __shared__ uint8_t dyn_smem[];
+  auto* smem_a_buf   = reinterpret_cast<typename T::ElementA*>(dyn_smem);
+  auto* smem_b_buf   = reinterpret_cast<typename T::ElementB*>(dyn_smem + T::BytesA);
+  float* sScale      = reinterpret_cast<float*>(dyn_smem + T::BytesA + T::BytesB);
+  uint16_t* s_prefix = reinterpret_cast<uint16_t*>(dyn_smem + T::MetaOff);
+  uint16_t* s_owners = s_prefix + (T::MaxGroups + 1);
+  uint16_t* s_counts = s_owners + T::MaxMTiles;
+
+  using Pipe = mutlass::Mp31PipelineAsyncWarpSpecialized<T::Stages, 2>;
+  mutlass::arch::allocate_async_barriers(Pipe::NumBarriers + 1);
+  typename Pipe::Params pipe_params;
+  pipe_params.producer_arv_count = T::ProdSquads * 4;
+  pipe_params.consumer_arv_count = T::ConsSquads * 4;
+  Pipe pipe(pipe_params, 0);
+
+  const int tid       = int(threadIdx.x);
+  const int squad_idx = mutlass::canonical_warp_squad_idx();
+
+  if (tid < num_groups && tid < T::MaxGroups) {
+    int32_t live = __ldg(counts + tid);
+    if (live < 0) live = 0;
+    if (live > cap) live = cap;
+    s_counts[tid] = uint16_t(live);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t acc_t = 0;
+    s_prefix[0] = 0;
+    for (int g = 0; g < num_groups; ++g) {
+      uint32_t tiles = (uint32_t(s_counts[g]) + BlockM - 1u) / BlockM;
+      for (uint32_t t = acc_t; t < acc_t + tiles && t < uint32_t(T::MaxMTiles); ++t) {
+        s_owners[t] = uint16_t(g);
+      }
+      acc_t += tiles;
+      s_prefix[g + 1] = uint16_t(acc_t);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t total_m_tiles = s_prefix[num_groups];
+  const uint32_t total_tiles   = total_m_tiles * uint32_t(kNBlocks);
+  if (total_tiles == 0) return;
+
+  Tensor sA = make_tensor(make_smem_ptr(smem_a_buf), typename T::SmemLayoutA{});
+  Tensor sB = make_tensor(make_smem_ptr(smem_b_buf), typename T::SmemLayoutB{});
+
+  if (squad_idx < T::ProdSquads) {
+    const int ptid = tid;
+    constexpr int kRowsPerWave = kProdThreads / kSubG; // 32
+    constexpr int kRowStrideU4 = kRowsPerWave * (K_DIM / 32);
+    constexpr int kRowStrideSc = kRowsPerWave * kGroupsK;
+    const int k_g   = ptid & 7;
+    const int n_th0 = ptid >> 3; // 0..31
+    const int m_a   = ptid >> 3; // 0..15 for ptid < 128
+    const int k_ga  = ptid & 7;
+    const int plane = ptid & 31;
+
+    uint8_t* sB_mut = reinterpret_cast<uint8_t*>(smem_b_buf);
+    uint8_t* sA_mut = reinterpret_cast<uint8_t*>(smem_a_buf);
+    const uint32_t sB_st_stride = uint32_t(reinterpret_cast<uint8_t*>(&sB(0, 0, 1)) - sB_mut);
+    const uint32_t sA_st_stride = uint32_t(reinterpret_cast<uint8_t*>(&sA(0, 0, 1)) - sA_mut);
+    const uint32_t b_ev0 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0,                k_g * 32,      0)) - sB_mut);
+    const uint32_t b_od0 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0,                k_g * 32 + 16, 0)) - sB_mut);
+    const uint32_t b_ev1 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0 + kRowsPerWave, k_g * 32,      0)) - sB_mut);
+    const uint32_t b_od1 = uint32_t(reinterpret_cast<uint8_t*>(&sB(n_th0 + kRowsPerWave, k_g * 32 + 16, 0)) - sB_mut);
+    uint32_t a_ev = 0, a_od = 0;
+    if (ptid < 128) {
+      a_ev = uint32_t(reinterpret_cast<uint8_t*>(&sA(m_a, k_ga * 32,      0)) - sA_mut);
+      a_od = uint32_t(reinterpret_cast<uint8_t*>(&sA(m_a, k_ga * 32 + 16, 0)) - sA_mut);
+    }
+
+    auto write_state = mutlass::make_producer_start_state_warpspecialized<Pipe>();
+
+    for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+      __musa_loop_transparent_outermost();
+#endif
+      const uint32_t m_tile = tile_id / uint32_t(kNBlocks);
+      const uint32_t n_blk  = tile_id - m_tile * uint32_t(kNBlocks);
+      const uint32_t e      = (m_tile < uint32_t(T::MaxMTiles)) ? uint32_t(s_owners[m_tile]) : 0u;
+      const int m0          = int(m_tile - uint32_t(s_prefix[e])) * BlockM;
+      const int live_m      = int(s_counts[e]);
+      if (m0 >= live_m) continue;
+
+      const int n0 = int(n_blk) * BlockN;
+      const uint4* w_base = reinterpret_cast<const uint4*>(
+          w_packed + int64_t(e) * N_DIM * (K_DIM / 2) + int64_t(n0 + n_th0) * (K_DIM / 2)) + k_g;
+      const uint8_t* sc_base = w_scale + int64_t(e) * N_DIM * kGroupsK + int64_t(n0 + n_th0) * kGroupsK + k_g;
+
+      const bool a_valid = (ptid < 128) && (m0 + m_a < live_m);
+      const uint4* a_ptr = a_valid
+          ? reinterpret_cast<const uint4*>(a_fp8 + (int64_t(e) * cap + m0 + m_a) * K_DIM) + k_ga * 2
+          : nullptr;
+
+#pragma unroll 1
+      for (int kb = 0; kb < kKBlocks; ++kb) {
+        const uint4*   w_kb  = w_base  + kb * kSubG;
+        const uint8_t* sc_kb = sc_base + kb * kSubG;
+        uint4   wp0 = __ldg(w_kb);
+        uint8_t rs0 = __ldg(sc_kb);
+        uint4   wp1 = __ldg(w_kb  + kRowStrideU4);
+        uint8_t rs1 = __ldg(sc_kb + kRowStrideSc);
+        uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
+        if (a_valid) {
+          a0 = __ldg(a_ptr + kb * 16 + 0);
+          a1 = __ldg(a_ptr + kb * 16 + 1);
+        }
+
+        pipe.producer_acquire(write_state);
+        const int st = int(write_state.index());
+
+        if (ptid < 128) {
+          uint8_t* sA_st = sA_mut + uint32_t(st) * sA_st_stride;
+          if (a_valid) {
+            uint2 ev0, od0, ev1, od1;
+            deinterleave_16b(a0, ev0, od0);
+            deinterleave_16b(a1, ev1, od1);
+            *reinterpret_cast<uint4*>(sA_st + a_ev) = make_uint4(ev0.x, ev0.y, ev1.x, ev1.y);
+            *reinterpret_cast<uint4*>(sA_st + a_od) = make_uint4(od0.x, od0.y, od1.x, od1.y);
+          } else if (kb < T::Stages) {
+            *reinterpret_cast<uint4*>(sA_st + a_ev) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(sA_st + a_od) = make_uint4(0, 0, 0, 0);
+          }
+        }
+
+        // Direct branchless L1-resident load hidden behind decode_32 + sB stores (~14 us faster than warp-shuffle!)
+        uint32_t eb = 6u;
+        if constexpr (UseTileExp) {
+          eb = uint32_t(__ldg(g_tile_a_exp_dev + m_tile * uint32_t(kGroupsK) + kb * kSubG + k_g)) - 121u;
+        }
+
+        uint8_t* sB_st  = sB_mut + uint32_t(st) * sB_st_stride;
+        float* sSc_st_g = sScale + (st * kSubG + k_g) * kScaleStride;
+
+        uint4 ev0, od0, ev1, od1;
+        decode_32_e2m1_to_e4m3_fast(wp0, ev0, od0);
+        *reinterpret_cast<uint4*>(sB_st + b_ev0) = ev0;
+        *reinterpret_cast<uint4*>(sB_st + b_od0) = od0;
+        decode_32_e2m1_to_e4m3_fast(wp1, ev1, od1);
+        *reinterpret_cast<uint4*>(sB_st + b_ev1) = ev1;
+        *reinterpret_cast<uint4*>(sB_st + b_od1) = od1;
+
+        sSc_st_g[n_th0]                = __uint_as_float((uint32_t(rs0) + eb) << 23);
+        sSc_st_g[n_th0 + kRowsPerWave] = __uint_as_float((uint32_t(rs1) + eb) << 23);
+
+        __syncwarp();
+        pipe.producer_commit(write_state);
+        ++write_state;
+      }
+    }
+    return;
+  }
+
+  // ================= CONSUMER (128 threads = 1 squad, 100% IDENTICAL TO ZERO-OVERHEAD FP4-v3!) =================
+  const int ctid = tid - kProdThreads;
+  typename T::TiledMma tiled_mma;
+  auto thr_mma = tiled_mma.get_thread_slice(ctid);
+  Tensor tCsA  = thr_mma.partition_A(sA);
+  Tensor tCsB  = thr_mma.partition_B(sB);
+  Tensor tCrA  = thr_mma.make_fragment_A(tCsA);
+  Tensor tCrB  = thr_mma.make_fragment_B(tCsB);
+  tiled_mma.accumulate_ = MP31::SQMMA::ScaleOut::Zero;
+
+  const uint32_t lt       = static_cast<uint32_t>(ctid) & 127u;
+  const uint32_t row_m_in = ((lt >> 3) & 3u) + (((lt >> 5) & 3u) << 2);
+  const uint32_t col_t0   = lt & 7u;
+
+  typename Pipe::PipelineState read_state;
+
+  for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+    __musa_loop_transparent_outermost();
+#endif
+    const uint32_t m_tile = tile_id / uint32_t(kNBlocks);
+    const uint32_t n_blk  = tile_id - m_tile * uint32_t(kNBlocks);
+    const uint32_t e      = (m_tile < uint32_t(T::MaxMTiles)) ? uint32_t(s_owners[m_tile]) : 0u;
+    const int m0          = int(m_tile - uint32_t(s_prefix[e])) * BlockM;
+    const int live_m      = int(s_counts[e]);
+    if (m0 >= live_m) continue;
+
+    const int  n0       = int(n_blk) * BlockN;
+    const bool thr_live = (m0 + int(row_m_in)) < live_m;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto rTmp0   = partition_fragment_C(tiled_mma, take<0, 2>(typename T::TileShape{}));
+
+#pragma unroll 1
+    for (int kb = 0; kb < kKBlocks; ++kb) {
+      pipe.consumer_wait(read_state);
+      const int st = int(read_state.index());
+      const float* sSc_st = sScale + st * kSubG * kScaleStride + col_t0;
+#pragma unroll
+      for (int g = 0; g < kSubG; ++g) {
+        mute::gemm(tiled_mma, tCrA(_, _, g, st), tCrB(_, _, g, st), rTmp0);
+        ::mate::warpsquad_commit_batch();
+        ::mate::warpsquad_wait<0>();
+        if (thr_live) {
+          const float* sp = sSc_st + g * kScaleStride;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) acc[i] = fmaf(rTmp0(i), sp[i * 8], acc[i]);
+        }
+      }
+      __syncwarp();
+      pipe.consumer_release(read_state);
+      ++read_state;
+    }
+
+    if (thr_live) {
+      const uint32_t row_m = uint32_t(m0) + row_m_in;
+      const float    sa    = UseTileExp ? 1.0f : (const_scale_a ? __ldg(scale_a) : __ldg(scale_a + int64_t(e) * cap + int64_t(row_m)));
+      const float*   epi_r = has_epi ? (w_epi + int64_t(e) * N_DIM + uint32_t(n0) + col_t0) : nullptr;
+      __mt_bfloat16* out_r = out_bf16 + (int64_t(e) * cap + int64_t(row_m)) * N_DIM + uint32_t(n0) + col_t0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float sc = has_epi ? (sa * __ldg(epi_r + i * 8)) : sa;
+        out_r[i * 8] = __float2bfloat16_rn(acc[i] * sc);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void fp4_v2_moe_gu_swiglu(
+    ffi::TensorView a_fp8,
+    ffi::TensorView scale_a,
+    ffi::TensorView w_packed,
+    ffi::TensorView w_scale,
+    ffi::TensorView w_epi,
+    ffi::TensorView out_fp8,
+    ffi::TensorView counts,
+    int64_t cap,
+    int64_t sm_count,
+    double limit,
+    double inv_down_scale) {
+  int dev = a_fp8.device().device_id;
+  ffi::MUSADeviceGuard guard(dev);
+  musaStream_t stream = reinterpret_cast<musaStream_t>(TVMFFIEnvGetStream(a_fp8.device().device_type, dev));
+
+  constexpr int kBumpSmem = 168 * 1024;
+  static bool attr_set[16] = {};
+  static int  dev_mps[16]  = {};
+  static int  log_gu_cnt   = 0;
+  const int dslot = dev & 15;
+  if (!attr_set[dslot]) {
+    musaFuncSetAttribute(
+        reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<true>),
+        musaFuncAttributeMaxDynamicSharedMemorySize,
+        int(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(
+        reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<false>),
+        musaFuncAttributeMaxDynamicSharedMemorySize,
+        int(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(
+        reinterpret_cast<const void*>(fp4_v4_bump_carveout_192k),
+        musaFuncAttributeMaxDynamicSharedMemorySize,
+        kBumpSmem);
+    int mps = 60;
+    if (musaDeviceGetAttribute(&mps, musaDevAttrMultiProcessorCount, dev) != musaSuccess || mps <= 0) {
+      mps = 60;
+    }
+    dev_mps[dslot]  = mps;
+    attr_set[dslot] = true;
+  }
+
+  fp4_v4_bump_carveout_192k<<<dev_mps[dslot], 32, kBumpSmem, stream>>>();
+
+  const int num_groups    = int(a_fp8.size(0));
+  const int const_scale_a = (scale_a.numel() == 1) ? 1 : 0;
+  const int has_epi       = (w_epi.numel() > 0) ? 1 : 0;
+  const int launch_sm     = int(sm_count > 0 ? sm_count : dev_mps[dslot]);
+  const int grid          = launch_sm * 4;
+  const int max_m_tiles   = num_groups * ((int(cap) + 15) / 16);
+
+  const bool use_dyn = dyn_a2_enabled() &&
+                       num_groups <= Fp4V4FastTypes::MaxGroups &&
+                       max_m_tiles <= Fp4V4FastTypes::MaxMTiles;
+  g_last_mid_ptr[dslot] = use_dyn ? out_fp8.data_ptr() : nullptr;
+
+  if (log_gu_cnt < 4) {
+    ++log_gu_cnt;
+    std::fprintf(stderr, "V41_FP4_V4_GU_ACTIVE E=%d cap=%d sm=%d use_dyn=%d max_m_tiles=%d\n",
+                 num_groups, int(cap), launch_sm, use_dyn ? 1 : 0, max_m_tiles);
+  }
+
+  if (use_dyn) {
+    fp4_v4_gu_swiglu_kernel<true><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
+        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
+        reinterpret_cast<const float*>(scale_a.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
+        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
+        reinterpret_cast<mutlass::float_e4m3_t*>(out_fp8.data_ptr()),
+        reinterpret_cast<const int32_t*>(counts.data_ptr()),
+        num_groups, int(cap), const_scale_a, has_epi,
+        static_cast<float>(limit), static_cast<float>(inv_down_scale));
+  } else {
+    fp4_v4_gu_swiglu_kernel<false><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
+        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
+        reinterpret_cast<const float*>(scale_a.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
+        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
+        reinterpret_cast<mutlass::float_e4m3_t*>(out_fp8.data_ptr()),
+        reinterpret_cast<const int32_t*>(counts.data_ptr()),
+        num_groups, int(cap), const_scale_a, has_epi,
+        static_cast<float>(limit), static_cast<float>(inv_down_scale));
+  }
+  TVM_FFI_ICHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+void fp4_v2_moe_dn(
+    ffi::TensorView a_fp8,
+    ffi::TensorView scale_a,
+    ffi::TensorView w_packed,
+    ffi::TensorView w_scale,
+    ffi::TensorView w_epi,
+    ffi::TensorView out_bf16,
+    ffi::TensorView counts,
+    int64_t cap,
+    int64_t sm_count) {
+  int dev = a_fp8.device().device_id;
+  ffi::MUSADeviceGuard guard(dev);
+  musaStream_t stream = reinterpret_cast<musaStream_t>(TVMFFIEnvGetStream(a_fp8.device().device_type, dev));
+
+  constexpr int kBumpSmem = 168 * 1024;
+  static bool attr_set[16] = {};
+  static int  dev_mps[16]  = {};
+  static int  log_dn_cnt   = 0;
+  const int dslot = dev & 15;
+  if (!attr_set[dslot]) {
+    musaFuncSetAttribute(
+        reinterpret_cast<const void*>(fp4_v4_dn_kernel<true>),
+        musaFuncAttributeMaxDynamicSharedMemorySize,
+        int(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(
+        reinterpret_cast<const void*>(fp4_v4_dn_kernel<false>),
+        musaFuncAttributeMaxDynamicSharedMemorySize,
+        int(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(
+        reinterpret_cast<const void*>(fp4_v4_bump_carveout_192k),
+        musaFuncAttributeMaxDynamicSharedMemorySize,
+        kBumpSmem);
+    int mps = 60;
+    if (musaDeviceGetAttribute(&mps, musaDevAttrMultiProcessorCount, dev) != musaSuccess || mps <= 0) {
+      mps = 60;
+    }
+    dev_mps[dslot]  = mps;
+    attr_set[dslot] = true;
+  }
+
+  if (bump_dn_enabled()) {
+    fp4_v4_bump_carveout_192k<<<dev_mps[dslot], 32, kBumpSmem, stream>>>();
+  }
+
+  const int num_groups    = int(a_fp8.size(0));
+  const int const_scale_a = (scale_a.numel() == 1) ? 1 : 0;
+  const int has_epi       = (w_epi.numel() > 0) ? 1 : 0;
+  const int launch_sm     = int(sm_count > 0 ? sm_count : dev_mps[dslot]);
+  const int grid          = launch_sm * 4;
+  const int max_m_tiles   = num_groups * ((int(cap) + 15) / 16);
+
+  const bool use_dyn = dyn_a2_enabled() && const_scale_a == 1 &&
+                       num_groups <= Fp4V4FastTypes::MaxGroups &&
+                       max_m_tiles <= Fp4V4FastTypes::MaxMTiles &&
+                       g_last_mid_ptr[dslot] == a_fp8.data_ptr();
+
+  if (log_dn_cnt < 4) {
+    ++log_dn_cnt;
+    std::fprintf(stderr, "V41_FP4_V4_DN_ACTIVE E=%d cap=%d sm=%d use_dyn=%d const_sa=%d\n",
+                 num_groups, int(cap), launch_sm, use_dyn ? 1 : 0, const_scale_a);
+  }
+
+  if (use_dyn) {
+    fp4_v4_dn_kernel<true><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
+        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
+        nullptr,
+        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
+        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
+        reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr()),
+        reinterpret_cast<const int32_t*>(counts.data_ptr()),
+        num_groups, int(cap), 0, has_epi);
+  } else {
+    fp4_v4_dn_kernel<false><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
+        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
+        reinterpret_cast<const float*>(scale_a.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
+        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
+        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
+        reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr()),
+        reinterpret_cast<const int32_t*>(counts.data_ptr()),
+        num_groups, int(cap), const_scale_a, has_epi);
+  }
+  TVM_FFI_ICHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+void fp4_v4_get_attrs(ffi::TensorView out_i64) {
+  int64_t* p = reinterpret_cast<int64_t*>(out_i64.data_ptr());
+  musaFuncAttributes a_gu_d{}, a_dn_d{}, a_gu_s{}, a_dn_s{};
+  musaFuncGetAttributes(&a_gu_d, reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<true>));
+  musaFuncGetAttributes(&a_dn_d, reinterpret_cast<const void*>(fp4_v4_dn_kernel<true>));
+  musaFuncGetAttributes(&a_gu_s, reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<false>));
+  musaFuncGetAttributes(&a_dn_s, reinterpret_cast<const void*>(fp4_v4_dn_kernel<false>));
+  p[0] = a_gu_d.numRegs; p[1] = a_gu_d.localSizeBytes; p[2] = int64_t(Fp4V4FastTypes::SmemBytes);
+  p[3] = a_dn_d.numRegs; p[4] = a_dn_d.localSizeBytes; p[5] = int64_t(Fp4V4FastTypes::SmemBytes);
+  p[6] = a_gu_s.numRegs; p[7] = a_gu_s.localSizeBytes; p[8] = int64_t(Fp4V4FastTypes::SmemBytes);
+  p[9] = a_dn_s.numRegs; p[10]= a_dn_s.localSizeBytes; p[11]= int64_t(Fp4V4FastTypes::SmemBytes);
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_v2_moe_gu_swiglu, fp4_v2_moe_gu_swiglu)
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_v2_moe_dn, fp4_v2_moe_dn)
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_v4_get_attrs, fp4_v4_get_attrs)

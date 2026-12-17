@@ -12,6 +12,7 @@ Builds every operator group into a self-contained output directory matching the
     - mhc/libdeepseek_v41_mhc_m{32,64}.so
     - libdeepseek_v41_w4a8_{static,group128}.so
     - prefill_ragged_s4fp8/provider/m{128,256}-hint{0,1}/{launcher.so,kernel.mubin}
+    - fp4_mubin_provider/provider/{ragged,masked}-m256-hint{0,1}/{launcher.so,kernel.mubin}
 
   Triton 3.2.0 AOT (.mubin + manifest.json):
     - indexer_aot/{indexer_score,indexer_score_batched_q6,select_{128..32768}_{0,1}}.mubin
@@ -39,7 +40,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("build_v41_assets_from_source")
 
 GEN_DIR = Path(__file__).resolve().parent
-MATE_STEPS = ("sparse", "indexer_mate", "mhc", "w4a8", "prefill_ragged")
+MATE_STEPS = ("sparse", "indexer_mate", "mhc", "w4a8", "prefill_ragged", "fp4_mubin")
 TRITON_STEPS = ("indexer_aot", "engram_hash_aot", "engram_gather_aot", "dense_prequant_fused")
 
 
@@ -116,6 +117,16 @@ def _build_step_cmds(
             str(GEN_DIR / "build_prefill_ragged_s4fp8.py"),
             "--output",
             str(out_dir / "prefill_ragged_s4fp8"),
+        ]
+        if args.mate_mubin_dir is not None:
+            cmd += ["--mate-mubin-dir", str(args.mate_mubin_dir)]
+        return [cmd]
+    if step == "fp4_mubin":
+        cmd = [
+            py,
+            str(GEN_DIR / "build_fp4_mubin_provider.py"),
+            "--output",
+            str(out_dir / "fp4_mubin_provider"),
         ]
         if args.mate_mubin_dir is not None:
             cmd += ["--mate-mubin-dir", str(args.mate_mubin_dir)]

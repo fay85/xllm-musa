@@ -6,20 +6,26 @@ Run inside the runtime container (same PyTorch / MATE / MUSA ABI as execution):
       xllm-runtime:dsv41-vlm-2.9.1.post2-musa5.3.0-py310-v41baked \
       python3 tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/build_custom_kernels.py
 
-All 12 shared libraries are compiled in parallel on CPU (no GPU required):
-  - w4a8_wave9p/ (8 .so): 5 fused GateUp+SwiGLU+FP8 + 3 live_m-guarded Down GEMMs
+All shared libraries are compiled in parallel on CPU (no GPU required):
+  - w4a8_wave9p/ (9 .so): fused GateUp+SwiGLU+FP8 + live_m-guarded Down GEMMs
   - w4a8_wave8/  (2 .so): O(1) tile-lookup masked W4A8 fallback kernels
   - idx_sqmma_wave8k/ (2 .so): MP31 SQMMA BF16 paged MQA indexer kernels (N1/N2)
+  - fp4_v4/ (1 .so): FP4-v4 2P+1C warp-specialized masked GU+SwiGLU & DN kernels
+  - megamhc/ (1 .so): pure-C ABI fused MegaMHC prefill/decode kernel
+  - idx_bf16_mutlass/ (1 .so): MP31 MUTLASS BF16 prefill indexer scorer
 """
 
 import argparse
 import concurrent.futures
 import hashlib
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import time
+
+os.environ.setdefault("MATE_MUSA_ARCH_LIST", "3.1")
 
 import mate
 from mate.jit import env as jit_env
@@ -46,8 +52,10 @@ def discover_include_dirs() -> list[pathlib.Path]:
     return seen
 
 
-def collect_jobs(src_root: pathlib.Path, out_root: pathlib.Path) -> list[tuple[str, pathlib.Path, pathlib.Path, pathlib.Path]]:
-    jobs: list[tuple[str, pathlib.Path, pathlib.Path, pathlib.Path]] = []
+def collect_jobs(
+    src_root: pathlib.Path, out_root: pathlib.Path
+) -> list[tuple[str, pathlib.Path, pathlib.Path, pathlib.Path, str]]:
+    jobs: list[tuple[str, pathlib.Path, pathlib.Path, pathlib.Path, str]] = []
 
     w9p_variants = [
         "gu_swiglu_16x128_s5",
@@ -67,6 +75,7 @@ def collect_jobs(src_root: pathlib.Path, out_root: pathlib.Path) -> list[tuple[s
             vdir / "kernel.mu",
             vdir,
             out_root / "w4a8_wave9p" / f"w9p_{v}.so",
+            "default",
         ))
 
     for v in ["16x128_s5_lookup", "16x256_s3_lookup"]:
@@ -76,6 +85,7 @@ def collect_jobs(src_root: pathlib.Path, out_root: pathlib.Path) -> list[tuple[s
             vdir / "kernel.mu",
             vdir,
             out_root / "w4a8_wave8" / f"w4a8_{v}.so",
+            "default",
         ))
 
     idx_dir = src_root / "idx_sqmma_wave8k"
@@ -85,6 +95,37 @@ def collect_jobs(src_root: pathlib.Path, out_root: pathlib.Path) -> list[tuple[s
             idx_dir / f"{name}.mu",
             idx_dir,
             out_root / "idx_sqmma_wave8k" / f"{name}.so",
+            "default",
+        ))
+
+    fp4_v4_dir = src_root / "fp4_v4"
+    if (fp4_v4_dir / "fp4_v4_fast.mu").is_file():
+        jobs.append((
+            "fp4_v4/fp4_v4_fast.so",
+            fp4_v4_dir / "fp4_v4_fast.mu",
+            fp4_v4_dir,
+            out_root / "fp4_v4" / "fp4_v4_fast.so",
+            "fp4_v4",
+        ))
+
+    megamhc_dir = src_root / "megamhc"
+    if (megamhc_dir / "megamhc.mu").is_file():
+        jobs.append((
+            "megamhc/libmegamhc.so",
+            megamhc_dir / "megamhc.mu",
+            megamhc_dir,
+            out_root / "megamhc" / "libmegamhc.so",
+            "megamhc",
+        ))
+
+    idx_bf16_dir = src_root / "idx_bf16_mutlass"
+    if (idx_bf16_dir / "indexer_wrapped.mu").is_file():
+        jobs.append((
+            "idx_bf16_mutlass/bf16_indexer_mutlass.so",
+            idx_bf16_dir / "indexer_wrapped.mu",
+            idx_bf16_dir,
+            out_root / "idx_bf16_mutlass" / "bf16_indexer_mutlass.so",
+            "default",
         ))
 
     return jobs
@@ -100,11 +141,53 @@ def compile_one(
     cxx: str,
     ldflags: list[str],
     work_dir: pathlib.Path,
+    mode: str = "default",
 ) -> tuple[str, pathlib.Path, float, str]:
     t0 = time.time()
     so_path.parent.mkdir(parents=True, exist_ok=True)
+    musa_lib = pathlib.Path(os.environ.get("MUSA_HOME", "/usr/local/musa")) / "lib"
+
+    if mode == "megamhc":
+        cmd = [
+            mcc,
+            "-O3",
+            "-std=c++17",
+            "--offload-arch=mp_31",
+            "-shared",
+            "-fPIC",
+            "-ffp-contract=off",
+            "-fno-strict-aliasing",
+            f"-I{local_inc}",
+            str(mu_path),
+            f"-L{musa_lib}",
+            f"-Wl,-rpath,{musa_lib}",
+            "-lmusart",
+            "-o",
+            str(so_path),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"Build failed for {label}:\n{r.stdout}\n{r.stderr}")
+        sha = hashlib.sha256(so_path.read_bytes()).hexdigest()
+        return label, so_path, time.time() - t0, sha
+
     obj_path = work_dir / (label.replace("/", "_").replace(".so", ".o"))
-    cflags = build_cuda_cflags(["-Od3", "-O3", "-std=c++17"], [local_inc] + base_inc)
+    if mode == "fp4_v4":
+        extra_flags = [
+            "-Od3",
+            "-O2",
+            "-DNDEBUG",
+            "-fno-strict-aliasing",
+            "-mllvm",
+            "-mtgpu-load-cluster-mutation=1",
+            "-mllvm",
+            "--num-dwords-of-load-in-mutation=64",
+            "-std=c++17",
+            "-Wno-deprecated-declarations",
+        ]
+    else:
+        extra_flags = ["-Od3", "-O3", "-std=c++17"]
+    cflags = build_cuda_cflags(extra_flags, [local_inc] + base_inc)
 
     r_c = subprocess.run(
         [mcc, *cflags, "-c", str(mu_path), "-o", str(obj_path)],
@@ -114,8 +197,11 @@ def compile_one(
     if r_c.returncode != 0:
         raise RuntimeError(f"Compile failed for {label}:\n{r_c.stdout}\n{r_c.stderr}")
 
+    link_flags = list(ldflags)
+    if mode == "fp4_v4":
+        link_flags = [f"-Wl,-rpath,{musa_lib}"] + link_flags
     r_l = subprocess.run(
-        [cxx, str(obj_path), *ldflags, "-o", str(so_path)],
+        [cxx, str(obj_path), *link_flags, "-o", str(so_path)],
         capture_output=True,
         text=True,
     )
@@ -145,6 +231,12 @@ def main() -> int:
     mcc = get_mcc()
     cxx = get_cxx()
     ldflags = build_ldflags([])
+    # Ensure CPU-only containers without host libmusa.so resolve against SDK stubs
+    musa_home = pathlib.Path(os.environ.get("MUSA_HOME", "/usr/local/musa"))
+    sys_libmusa = pathlib.Path("/usr/lib/x86_64-linux-gnu/libmusa.so")
+    stub_dir = musa_home / "lib/stubs"
+    if stub_dir.is_dir() and (not sys_libmusa.exists() or sys_libmusa.stat().st_size == 0):
+        ldflags = [f"-L{stub_dir}"] + ldflags
 
     t_all = time.time()
     print(f"Building {len(jobs)} MP31 custom kernels with mcc={mcc}, jobs={args.jobs} ...", flush=True)
@@ -153,9 +245,9 @@ def main() -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
             futs = {
                 ex.submit(
-                    compile_one, label, mu_p, inc_p, so_p, base_inc, mcc, cxx, ldflags, work_dir
+                    compile_one, label, mu_p, inc_p, so_p, base_inc, mcc, cxx, ldflags, work_dir, mode
                 ): label
-                for label, mu_p, inc_p, so_p in jobs
+                for label, mu_p, inc_p, so_p, mode in jobs
             }
             for fut in concurrent.futures.as_completed(futs):
                 label, so_p, dt, sha = fut.result()
