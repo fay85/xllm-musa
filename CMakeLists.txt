@@ -303,6 +303,10 @@ if(USE_MUSA)
     set(_XLLM_MUSAMAPPING_PATH "/usr/local/musa/tools/musamapping")
   endif()
   set(_XLLM_MCC_WRAPPER "${_XLLM_MUSAMAPPING_PATH}/mcc_wrapper")
+  # Use the SDK CUDA compatibility modules before enabling the device language.
+  if(EXISTS "${_XLLM_MUSAMAPPING_PATH}/cmake/Modules/CMakeDetermineCUDACompiler.cmake")
+    list(PREPEND CMAKE_MODULE_PATH "${_XLLM_MUSAMAPPING_PATH}/cmake/Modules")
+  endif()
   set(_XLLM_MUSIFY_COPTS
     "-fplugin=${_XLLM_MUSAMAPPING_PATH}/libMusaMapping.so"
     "-x" "musa"

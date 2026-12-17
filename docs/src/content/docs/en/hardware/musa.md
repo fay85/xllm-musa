@@ -7,6 +7,25 @@ sidebar:
 
 Use the MUSA device backend when running xLLM on Mthreads MUSA hardware; select the visible card(s) with `MUSA_VISIBLE_DEVICES`.
 
+## Building the Python wheel
+
+In a MUSA development image, run:
+
+```bash
+python setup.py bdist_wheel --device musa
+```
+
+Use a fresh build directory when switching SDK or CMake versions. xLLM loads the
+CUDA compatibility modules from the SDK's `tools/musamapping/cmake/Modules`
+directory before enabling the device compiler. Set `MUSAMAPPING_PATH` if the
+SDK uses a different location.
+
+If oneAPI MKL is installed outside the default search paths, set `MKLROOT` to
+its installation directory before building (for example,
+`/opt/intel/oneapi/mkl`). Use the image's matching vcpkg dependencies. If building
+Folly from source, use headers compatible with that Folly version: some releases
+enable io_uring when they see `liburing.h`, even when `WITH_liburing` is off.
+
 ## Image and Container Startup
 
 Pull the Mthreads xLLM image:

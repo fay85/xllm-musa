@@ -13,13 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
-
 #include <cassert>
 #include <cstdint>
 
 #include "core/kernels/musa/musa_ops_api.h"
+#include "torch_musa/csrc/core/MUSAException.h"
+#include "torch_musa/csrc/core/MUSAGuard.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {
@@ -99,7 +98,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_align_block_size(
       assignments < num_experts + 1
           ? assignments * block_size
           : assignments + (num_experts + 1) * (block_size - 1);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(topk_ids));
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(topk_ids));
   auto sorted_ids = torch::empty({capacity}, topk_ids.options());
   auto expert_ids = torch::empty({(capacity + block_size - 1) / block_size},
                                  topk_ids.options());
@@ -114,7 +113,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_align_block_size(
       static_cast<int32_t>(num_experts),
       static_cast<int32_t>(block_size),
       static_cast<int32_t>(capacity));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_MUSA_KERNEL_LAUNCH_CHECK();
   return {sorted_ids, expert_ids, padded_count};
 }
 

@@ -13,10 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// c10/cuda headers are remapped by mcc_wrapper on MUSA builds; keep the
-// shared CUDA exception macros while launching with an explicit musaStream_t.
-#include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <musa.h>
 
 #include <cstddef>
@@ -25,6 +21,8 @@ limitations under the License.
 
 #include "core/kernels/cuda/device_utils.cuh"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "torch_musa/csrc/core/MUSAException.h"
+#include "torch_musa/csrc/core/MUSAGuard.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {
@@ -143,7 +141,7 @@ torch::Tensor moe_sum_reduce(const torch::Tensor& assignments) {
   CHECK_EQ(assignments.size(1), 8);
   const int64_t hidden_size = assignments.size(2);
   CHECK_GT(hidden_size, 0);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(assignments));
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(assignments));
   auto output =
       torch::empty({assignments.size(0), hidden_size}, assignments.options());
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
@@ -174,7 +172,7 @@ torch::Tensor moe_sum_reduce(const torch::Tensor& assignments) {
             assignments.size(0) * 8,
             hidden_size);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_MUSA_KERNEL_LAUNCH_CHECK();
   return output;
 }
 
@@ -216,7 +214,7 @@ torch::Tensor moe_combine_result_indexed(const torch::Tensor& gemm2_sorted,
     return output;
   }
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(gemm2_sorted));
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(gemm2_sorted));
   torch::Tensor reduce_weight_fp32 =
       reduce_weight.to(gemm2_sorted.device(), torch::kFloat32).contiguous();
   const musaStream_t stream =
@@ -276,7 +274,7 @@ torch::Tensor moe_combine_result_indexed(const torch::Tensor& gemm2_sorted,
             hidden_size);
   }
 
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_MUSA_KERNEL_LAUNCH_CHECK();
   return output;
 }
 
