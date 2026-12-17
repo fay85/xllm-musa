@@ -391,6 +391,9 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
 }
 
 ContinuousScheduler::~ContinuousScheduler() {
+  if (xservice_client_ != nullptr) {
+    xservice_client_->clear_scheduler(this);
+  }
   shutdown_async_prefill_dp();
   // No producer remains after LLMMaster joins its preprocessing pool.
   for (auto& group : rerank_groups_) {

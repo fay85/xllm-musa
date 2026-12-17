@@ -40,6 +40,14 @@ message DisaggRequests {
   ClusterInfos cluster_infos = 3;
   // Correlation shared by the entire AddNewRequests RPC.
   optional RpcObservationContext rpc_context = 4;
+  // Process incarnation of the sending Prefill instance; empty from older
+  // senders. Decode uses it to reclaim only reservations from a departed
+  // incarnation when the same instance name restarts.
+  string prefill_incarnation_id = 5;
+  // Monotonic etcd create_revision of the sending Prefill registration (> 0
+  // when etcd-backed, 0 from older senders). Used to order incarnations
+  // across out-of-order RPC and watch events.
+  int64 prefill_registration_revision = 6;
 }
 
 message StopSequence {
@@ -396,6 +404,11 @@ message InstanceClusterInfo {
   int32 dp_size = 6;
   // Prefill-side effective KV-split width for link_cluster on decode.
   int32 kv_split_size = 7;
+  // Optional process incarnation of the peer instance.
+  string incarnation_id = 8;
+  // Optional monotonic etcd create_revision of the peer instance (> 0 when
+  // etcd-backed).
+  int64 registration_revision = 9;
 }
 
 message ReleaseReservationRequest {

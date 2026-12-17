@@ -405,6 +405,16 @@ void DisaggPDServiceImpl::release_reservation(
 void DisaggPDServiceImpl::decode_recv_new_requests(
     const proto::DisaggRequests* request,
     proto::DisaggResponses* response) {
+  // Verify Prefill incarnation/revision before trying KV admission so a
+  // restarted Prefill reclaims stale reservations even when the departed
+  // process filled Decode's KV pool, and stale incarnations fail before
+  // allocating blocks.
+  const bool prefill_allowed =
+      request->reqs_size() == 0 ||
+      scheduler_->prepare_prefill_reservation(
+          request->prefill_name(),
+          request->prefill_incarnation_id(),
+          request->prefill_registration_revision());
   for (auto& req : request->reqs()) {
     const auto started = RequestTiming::Clock::now();
     auto resp = response->add_resps();
@@ -429,6 +439,17 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
               << " peer=" << request->prefill_name();
     });
     resp->set_req_id(req.req_id());
+    if (!prefill_allowed) {
+      internal_failure = "reservation_rejected";
+      LOG(WARNING) << "Rejecting Decode reservation before admission for "
+                      "stale or unverified Prefill incarnation, request_id="
+                   << req.req_id() << ", prefill=" << request->prefill_name()
+                   << ", incarnation_id=" << request->prefill_incarnation_id()
+                   << ", revision="
+                   << request->prefill_registration_revision();
+      resp->set_status_code(500);
+      continue;
+    }
     bool constraint_rejected = false;
     auto new_request = generate_request(req, &constraint_rejected);
     if (new_request == nullptr) {
@@ -456,18 +477,10 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
         resp->set_status_code(404);
       }
     } else {
-      // push the request to scheduler request buffer
-      bool success =
-          scheduler_->decode_schedule(new_request, request->prefill_name());
-      if (!success) {
-        internal_failure = "reservation_rejected";
-        LOG(ERROR) << "Failed to schedule new decode instance request: "
-                   << req.req_id();
-        // request and blocks are released in scheduler
-        resp->set_status_code(500);
-        continue;
-      }
-
+      // Build the immutable response block snapshot while this RPC thread is
+      // still the sole owner of `new_request`. Once `decode_schedule()`
+      // publishes it to `received_request_map_`, a concurrent watch/release
+      // callback may take and `reset()` it on another thread.
       auto dp_rank = sequence->dp_rank();
       resp->set_dp_rank(dp_rank);
 
@@ -509,6 +522,23 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
         proto::KVTransferGroup* group = resp->add_groups();
         group->set_group_id(cache_group_id(BlockType::LINEAR));
         group->add_ids(static_cast<uint64_t>(linear_state_id));
+      }
+
+      // Publish the reservation only after the response payload is complete.
+      bool success = scheduler_->decode_schedule(
+          new_request,
+          request->prefill_name(),
+          request->prefill_incarnation_id(),
+          request->prefill_registration_revision());
+      if (!success) {
+        internal_failure = "reservation_rejected";
+        LOG(ERROR) << "Failed to schedule new decode instance request: "
+                   << req.req_id();
+        // request and blocks are released in scheduler
+        resp->clear_dp_rank();
+        resp->clear_groups();
+        resp->set_status_code(500);
+        continue;
       }
       resp->set_status_code(200);
     }
@@ -627,7 +657,9 @@ void DisaggPDServiceImpl::link_instance(
                                            addrs,
                                            ports,
                                            dp_size,
-                                           kv_split_size);
+                                           kv_split_size,
+                                           request->incarnation_id(),
+                                           request->registration_revision());
 
   if (!success) {
     LOG(ERROR) << "Failed to link instance: " << request->instance_name();
@@ -656,7 +688,9 @@ void DisaggPDServiceImpl::unlink_instance(
                                              addrs,
                                              ports,
                                              dp_size,
-                                             kv_split_size);
+                                             kv_split_size,
+                                             request->incarnation_id(),
+                                             request->registration_revision());
 
   if (!success) {
     LOG(ERROR) << "Failed to unlink instance: " << request->instance_name();

@@ -338,13 +338,30 @@ class TestDisaggPDScheduler final
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     return received_request_map_.empty() &&
            instance_to_received_requests_map_.empty() &&
-           request_to_instance_map_.empty();
+           request_to_instance_map_.empty() &&
+           waiting_reservation_meta_.empty();
+  }
+
+  bool retired_incarnations_empty() {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    return retired_prefill_incarnations_.empty();
   }
 
   void report_queues() { report_request_queue_metrics(); }
 
-  void release_expired_kv_leases_for_test() {
-    release_expired_kv_unsafe_leases();
+  void release_expired_waiting_reservations_for_test(
+      absl::Time now = absl::Now()) {
+    release_expired_waiting_reservations(now);
+  }
+
+  void release_expired_kv_leases_for_test(absl::Time now = absl::Now()) {
+    release_expired_kv_unsafe_leases(now);
+  }
+
+  void set_prefill_registration_resolver_for_test(
+      PrefillRegistrationResolver resolver) {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    prefill_registration_resolver_ = std::move(resolver);
   }
 
   void enqueue_dispatch(std::shared_ptr<Request> request) {
@@ -2867,6 +2884,442 @@ TEST_F(ReservationTest, PullUnlinkDropsWaitingReservationWithoutLease) {
   // to the pool immediately.
   request.reset();
   EXPECT_EQ(embedding->num_used_blocks(), 0u);
+}
+
+TEST_F(ReservationTest,
+       PrefillDownReclaimsWaitingReservationsInPushAndPullModes) {
+  // PUSH mode: peer down moves waiting reservations into kv_unsafe_leases_
+  // without touching other peers or already handed-off requests, then frees
+  // blocks once the unsafe lease expires.
+  {
+    auto options = make_mtp_decode_options(/*dp_size=*/2);
+    options.kv_cache_transfer_mode("PUSH");
+    TestDisaggPDScheduler decode(&engine_, options);
+
+    auto waiting_a = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "wait-a");
+    waiting_a->state().pd_reservation_id = "resv-a";
+    ASSERT_EQ(decode.try_admit(waiting_a), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(decode.decode_schedule(waiting_a, "prefill-a", "inc-a1"));
+
+    auto handed_off_a = make_request({1, 2, 3, 4}, "handoff-a");
+    handed_off_a->state().pd_reservation_id = "resv-handoff";
+    ASSERT_EQ(decode.try_admit(handed_off_a), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(decode.decode_schedule(handed_off_a, "prefill-a", "inc-a1"));
+    ASSERT_TRUE(decode.decode_recv_first_generation(
+        "handoff-a",
+        42,
+        false,
+        0.0f,
+        0.1,
+        0.0,
+        {},
+        {},
+        "PUSH",
+        {},
+        {},
+        {},
+        1,
+        0,
+        /*prefill_text_withheld=*/false,
+        torch::tensor({1.0f})));
+
+    auto waiting_b = make_request({9, 10, 11, 12}, "wait-b");
+    waiting_b->state().pd_reservation_id = "resv-b";
+    ASSERT_EQ(decode.try_admit(waiting_b), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(decode.decode_schedule(waiting_b, "prefill-b", "inc-b1"));
+
+    const int32_t previous_lease_seconds =
+        DisaggPDConfig::get_instance().kv_unsafe_lease_seconds();
+    DisaggPDConfig::get_instance().kv_unsafe_lease_seconds(1);
+    ScopeGuard restore_lease([previous_lease_seconds] {
+      DisaggPDConfig::get_instance().kv_unsafe_lease_seconds(
+          previous_lease_seconds);
+    });
+
+    decode.on_prefill_instance_down("prefill-a", "inc-a1");
+    // waiting_a is leased (blocks held temporarily), while waiting_b and
+    // handed_off_a remain intact.
+    EXPECT_FALSE(decode.release_reservation("wait-a", "resv-a"));
+    EXPECT_GE(waiting_a->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+              0);
+    EXPECT_GE(handed_off_a->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+              0);
+    EXPECT_GE(waiting_b->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+              0);
+
+    // Late AddNewRequests from the retired incarnation is rejected immediately.
+    auto stale_late = make_request({1, 2, 3, 4}, "late-a");
+    stale_late->state().pd_reservation_id = "resv-late";
+    ASSERT_EQ(decode.try_admit(stale_late), DecodeAdmissionResult::ADMITTED);
+    EXPECT_FALSE(decode.decode_schedule(stale_late, "prefill-a", "inc-a1"));
+    EXPECT_EQ(stale_late->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+              -1);
+
+    decode.release_expired_kv_leases_for_test(absl::Now() + absl::Seconds(2));
+    EXPECT_EQ(waiting_a->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+              -1);
+    EXPECT_EQ(waiting_a->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+              0u);
+
+    // Clean up remaining live requests.
+    EXPECT_TRUE(decode.release_reservation("wait-b", "resv-b"));
+    std::shared_ptr<Request> queued;
+    ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
+    queued->reset();
+    EXPECT_TRUE(decode.reservations_empty());
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+  }
+
+  // PULL mode: explicit incarnation down frees blocks immediately outside the
+  // lock and retires the old incarnation, whereas a delayed unidentified down
+  // event (empty incarnation_id) must NOT wipe out an active restarted peer's
+  // existing reservation or block its subsequent admissions.
+  {
+    auto options = make_mtp_decode_options(/*dp_size=*/2);
+    options.kv_cache_transfer_mode("PULL");
+    TestDisaggPDScheduler decode(&engine_, options);
+
+    auto waiting_pull = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "wait-pull");
+    waiting_pull->state().pd_reservation_id = "resv-pull";
+    ASSERT_EQ(decode.try_admit(waiting_pull), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(decode.decode_schedule(
+        waiting_pull, "prefill-pull", "inc-pull-1", /*revision=*/10));
+    EXPECT_GT(waiting_pull->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+              0u);
+
+    decode.on_prefill_instance_down("prefill-pull", "inc-pull-1",
+                                    /*revision=*/11);
+    EXPECT_TRUE(decode.reservations_empty());
+    EXPECT_EQ(waiting_pull->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+              0u);
+    EXPECT_EQ(waiting_pull->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+              -1);
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+
+    // Retired incarnation is rejected; a fresh incarnation from the restarted
+    // peer is accepted.
+    auto stale = make_request({1, 2, 3, 4}, "stale-pull");
+    stale->state().pd_reservation_id = "resv-stale";
+    ASSERT_EQ(decode.try_admit(stale), DecodeAdmissionResult::ADMITTED);
+    EXPECT_FALSE(decode.decode_schedule(
+        stale, "prefill-pull", "inc-pull-1", /*revision=*/10));
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+
+    auto fresh = make_request({1, 2, 3, 4}, "fresh-pull");
+    fresh->state().pd_reservation_id = "resv-fresh";
+    ASSERT_EQ(decode.try_admit(fresh), DecodeAdmissionResult::ADMITTED);
+    EXPECT_TRUE(decode.decode_schedule(
+        fresh, "prefill-pull", "inc-pull-2", /*revision=*/20));
+
+    // A delayed unidentified down event after the peer restarted to inc-pull-2
+    // (both without a resolver and when the resolver confirms inc-pull-2 owns
+    // the registration) must preserve inc-pull-2's existing waiting
+    // reservation so it can still complete FirstGeneration and admit new work.
+    decode.on_prefill_instance_down("prefill-pull", /*incarnation_id=*/"");
+    EXPECT_FALSE(decode.reservations_empty());
+    EXPECT_GE(fresh->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+
+    bool resolver_called = false;
+    decode.set_prefill_registration_resolver_for_test(
+        [&](const std::string& name) -> PrefillLookupResult {
+          resolver_called = (name == "prefill-pull");
+          return {PrefillLookupStatus::kFound, {"inc-pull-2", 20}};
+        });
+    decode.on_prefill_instance_down("prefill-pull", /*incarnation_id=*/"");
+    EXPECT_TRUE(resolver_called);
+    EXPECT_FALSE(decode.reservations_empty());
+    EXPECT_TRUE(decode.decode_recv_first_generation(
+        "fresh-pull",
+        /*token_id=*/11,
+        /*has_logprob=*/false,
+        /*logprob=*/0.0f,
+        /*time_to_first_token_latency_seconds=*/0.01,
+        /*upstream_elapsed_seconds=*/0.01,
+        /*top_tokens=*/{},
+        /*top_logprobs=*/{},
+        /*kv_cache_transfer_mode=*/"PUSH",
+        /*src_cluster_ids=*/{},
+        /*src_addrs=*/{},
+        /*source_mappings=*/{},
+        /*src_dp_size=*/1,
+        /*src_dp_rank=*/0,
+        /*prefill_text_withheld=*/false,
+        torch::tensor({1.0f})));
+    std::shared_ptr<Request> handed_off;
+    ASSERT_TRUE(decode.pop_decode_request_for_test(&handed_off));
+    EXPECT_EQ(handed_off->request_id(), "fresh-pull");
+    handed_off->reset();
+
+    // Subsequent requests from inc-pull-2 are still admitted; when etcd
+    // confirms the registration is genuinely absent (kNotFound), an
+    // unidentified down event reclaims waiting reservations.
+    auto after_unidentified_down =
+        make_request({1, 2, 3, 4}, "fresh-after-down");
+    after_unidentified_down->state().pd_reservation_id = "resv-fresh-2";
+    ASSERT_EQ(decode.try_admit(after_unidentified_down),
+              DecodeAdmissionResult::ADMITTED);
+    EXPECT_TRUE(decode.decode_schedule(after_unidentified_down,
+                                       "prefill-pull",
+                                       "inc-pull-2",
+                                       /*revision=*/20));
+    decode.set_prefill_registration_resolver_for_test(
+        [](const std::string&) -> PrefillLookupResult {
+          return {PrefillLookupStatus::kNotFound, {}};
+        });
+    decode.on_prefill_instance_down("prefill-pull", /*incarnation_id=*/"");
+    EXPECT_TRUE(decode.reservations_empty());
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+  }
+}
+
+TEST_F(ReservationTest,
+       PrefillRestartNewIncarnationReclaimsStaleReservations) {
+  auto options = make_mtp_decode_options(/*dp_size=*/2);
+  options.kv_cache_transfer_mode("PULL");
+  TestDisaggPDScheduler decode(&engine_, options);
+
+  // 1) Initial seed_only snapshot initializes an unseen peer without retiring
+  // anything, and must never supersede a live incarnation already observed.
+  decode.on_prefill_instance_up(
+      "prefill-seeded", "inc-seed", /*registration_revision=*/5,
+      /*seed_only=*/true);
+  auto live_first = make_request({1, 2, 3, 4}, "req-live-first");
+  live_first->state().pd_reservation_id = "resv-live-first";
+  ASSERT_EQ(decode.try_admit(live_first), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(decode.decode_schedule(
+      live_first, "prefill-race", "inc-live-2", /*revision=*/20));
+  // Stale startup snapshot arrives after live inc-live-2 is already active.
+  decode.on_prefill_instance_up("prefill-race",
+                                "inc-stale-1",
+                                /*registration_revision=*/10,
+                                /*seed_only=*/true);
+  EXPECT_GE(live_first->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+
+  // 2) Out-of-order unseen old process A arriving AFTER new process B (via
+  // PUT or AddNewRequests, both with an older revision and with revision=0
+  // verified against etcd) must NOT reclaim B's reservation or retire B.
+  decode.on_prefill_instance_up("prefill-race",
+                                "inc-unseen-old-rev",
+                                /*registration_revision=*/10);
+  auto stale_rpc_rev = make_request({5, 6, 7, 8}, "req-stale-old-rev");
+  stale_rpc_rev->state().pd_reservation_id = "resv-stale-old-rev";
+  ASSERT_EQ(decode.try_admit(stale_rpc_rev), DecodeAdmissionResult::ADMITTED);
+  EXPECT_FALSE(decode.decode_schedule(
+      stale_rpc_rev, "prefill-race", "inc-unseen-old-rev-2", /*revision=*/12));
+  EXPECT_EQ(stale_rpc_rev->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+            -1);
+  // B's reservation is still intact and B is not retired.
+  EXPECT_GE(live_first->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+
+  // Without revision on the stale peer, Decode verifies authoritative
+  // ownership in etcd and rejects old A while preserving B.
+  decode.set_prefill_registration_resolver_for_test(
+      [](const std::string& name) -> PrefillLookupResult {
+        if (name == "prefill-race") {
+          return {PrefillLookupStatus::kFound, {"inc-live-2", 20}};
+        }
+        return {PrefillLookupStatus::kUnavailable, {}};
+      });
+  decode.on_prefill_instance_up("prefill-race",
+                                "inc-unseen-old-norev",
+                                /*registration_revision=*/0);
+  auto stale_rpc_norev = make_request({5, 6, 7, 8}, "req-stale-norev");
+  stale_rpc_norev->state().pd_reservation_id = "resv-stale-norev";
+  ASSERT_EQ(decode.try_admit(stale_rpc_norev), DecodeAdmissionResult::ADMITTED);
+  EXPECT_FALSE(decode.decode_schedule(
+      stale_rpc_norev, "prefill-race", "inc-unseen-old-norev-2",
+      /*revision=*/0));
+  EXPECT_GE(live_first->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+  auto live_second = make_request({5, 6, 7, 8}, "req-live-second");
+  live_second->state().pd_reservation_id = "resv-live-second";
+  ASSERT_EQ(decode.try_admit(live_second), DecodeAdmissionResult::ADMITTED);
+  EXPECT_TRUE(decode.decode_schedule(
+      live_second, "prefill-race", "inc-live-2", /*revision=*/20));
+  EXPECT_TRUE(decode.release_reservation("req-live-first", "resv-live-first"));
+  EXPECT_TRUE(
+      decode.release_reservation("req-live-second", "resv-live-second"));
+  decode.set_prefill_registration_resolver_for_test(nullptr);
+
+  // 3) Verified same-name restart with strictly higher etcd revision reclaims
+  // old-incarnation waiting reservations and retires the old incarnation.
+  auto old_req = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "req-old");
+  old_req->state().pd_reservation_id = "resv-old";
+  ASSERT_EQ(decode.try_admit(old_req), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(
+      decode.decode_schedule(old_req, "prefill-a", "inc-1", /*revision=*/10));
+
+  // Duplicate up / link for the same incarnation must not reclaim anything.
+  decode.on_prefill_instance_up("prefill-a", "inc-1", /*revision=*/10);
+  ASSERT_TRUE(decode.link_instance(
+      "prefill-a", {}, {}, {}, 1, 1, "inc-1", /*revision=*/10));
+  EXPECT_FALSE(decode.reservations_empty());
+  EXPECT_GE(old_req->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+
+  // Higher-revision restart reclaims inc-1 and retires it.
+  ASSERT_TRUE(decode.link_instance(
+      "prefill-a", {}, {}, {}, 1, 1, "inc-2", /*revision=*/20));
+  EXPECT_TRUE(decode.reservations_empty());
+  EXPECT_EQ(old_req->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
+  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+            (std::vector<size_t>{0, 0}));
+
+  // Stale up notification for retired incarnation is ignored.
+  decode.on_prefill_instance_up("prefill-a", "inc-1", /*revision=*/10);
+  auto new_req = make_request({1, 2, 3, 4}, "req-new");
+  new_req->state().pd_reservation_id = "resv-new";
+  ASSERT_EQ(decode.try_admit(new_req), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(
+      decode.decode_schedule(new_req, "prefill-a", "inc-2", /*revision=*/20));
+
+  // Fast restart observed directly on AddNewRequests (higher revision before
+  // etcd watch or LinkInstance) also reclaims prior incarnation's waiting
+  // reservations.
+  auto faster_req = make_request({5, 6, 7, 8}, "req-faster");
+  faster_req->state().pd_reservation_id = "resv-faster";
+  ASSERT_EQ(decode.try_admit(faster_req), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(decode.decode_schedule(
+      faster_req, "prefill-a", "inc-3", /*revision=*/30));
+  EXPECT_EQ(new_req->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
+  EXPECT_GE(faster_req->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+
+  // 4) Watch disconnect resync reconciles peers missing from the new snapshot
+  // without touching peers registered after `snapshot_revision`.
+  auto newer_peer_req = make_request({1, 2, 3, 4}, "req-newer-peer");
+  newer_peer_req->state().pd_reservation_id = "resv-newer-peer";
+  ASSERT_EQ(decode.try_admit(newer_peer_req), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(decode.decode_schedule(
+      newer_peer_req, "prefill-newer", "inc-n1", /*revision=*/50));
+  decode.reconcile_prefill_instances(/*live_peers=*/{},
+                                     /*snapshot_revision=*/40);
+  // prefill-a (rev 30 <= 40) is reclaimed; prefill-newer (rev 50 > 40) survives.
+  EXPECT_EQ(faster_req->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+            -1);
+  EXPECT_GE(newer_peer_req->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+            0);
+
+  EXPECT_TRUE(
+      decode.release_reservation("req-newer-peer", "resv-newer-peer"));
+  EXPECT_TRUE(decode.reservations_empty());
+  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+            (std::vector<size_t>{0, 0}));
+}
+
+TEST_F(ReservationTest, WaitingReservationTtlExpiresAndPreventsLateHandoff) {
+  const int32_t previous_ttl =
+      DisaggPDConfig::get_instance().pd_reservation_ttl_seconds();
+  const int32_t previous_lease =
+      DisaggPDConfig::get_instance().kv_unsafe_lease_seconds();
+  ScopeGuard restore_config([previous_ttl, previous_lease] {
+    DisaggPDConfig::get_instance().pd_reservation_ttl_seconds(previous_ttl);
+    DisaggPDConfig::get_instance().kv_unsafe_lease_seconds(previous_lease);
+  });
+
+  // PULL mode: TTL=10s keeps fresh reservations alive, then frees immediately
+  // once expired and blocks late FirstGeneration. TTL=0 disables expiration.
+  {
+    DisaggPDConfig::get_instance().pd_reservation_ttl_seconds(10);
+    auto options = make_mtp_decode_options(/*dp_size=*/2);
+    options.kv_cache_transfer_mode("PULL");
+    TestDisaggPDScheduler decode(&engine_, options);
+
+    const absl::Time reserved_at = absl::Now();
+    auto req = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "req");
+    req->state().pd_reservation_id = "ttl-pull";
+    ASSERT_EQ(decode.try_admit(req), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(decode.decode_schedule(req, "prefill", "inc-1", /*rev=*/10));
+
+    // Sweep at +9.5s sets the 1s throttle gate to +10.5s.
+    decode.release_expired_waiting_reservations_for_test(
+        reserved_at + absl::Milliseconds(9500));
+    EXPECT_FALSE(decode.reservations_empty());
+    EXPECT_GE(req->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+
+    // A call within the 1s throttle window returns immediately on the lock-free
+    // fast path without scanning waiting_reservation_meta_.
+    decode.release_expired_waiting_reservations_for_test(
+        reserved_at + absl::Milliseconds(10200));
+    EXPECT_FALSE(decode.reservations_empty());
+
+    decode.release_expired_waiting_reservations_for_test(reserved_at +
+                                                         absl::Seconds(11));
+    EXPECT_TRUE(decode.reservations_empty());
+    EXPECT_EQ(req->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+    EXPECT_FALSE(recv_first_generation(&decode, torch::tensor({1.0f})));
+
+    // TTL=0 disables expiration in PULL mode.
+    DisaggPDConfig::get_instance().pd_reservation_ttl_seconds(0);
+    auto persistent = make_request({1, 2, 3, 4}, "keep");
+    persistent->state().pd_reservation_id = "ttl-disabled";
+    ASSERT_EQ(decode.try_admit(persistent), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(
+        decode.decode_schedule(persistent, "prefill", "inc-1", /*rev=*/10));
+    decode.release_expired_waiting_reservations_for_test(reserved_at +
+                                                         absl::Hours(24));
+    EXPECT_FALSE(decode.reservations_empty());
+    EXPECT_TRUE(decode.release_reservation("keep", "ttl-disabled"));
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+  }
+
+  // PUSH mode: proactive wall-clock TTL must NOT reclaim waiting reservations
+  // of a live Prefill, because the sender could still issue RDMA writes into
+  // reused physical blocks.
+  {
+    DisaggPDConfig::get_instance().pd_reservation_ttl_seconds(10);
+    DisaggPDConfig::get_instance().kv_unsafe_lease_seconds(1);
+    auto options = make_mtp_decode_options(/*dp_size=*/2);
+    options.kv_cache_transfer_mode("PUSH");
+    TestDisaggPDScheduler decode(&engine_, options);
+
+    const absl::Time reserved_at = absl::Now();
+    auto req = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "req");
+    req->state().pd_reservation_id = "ttl-push";
+    ASSERT_EQ(decode.try_admit(req), DecodeAdmissionResult::ADMITTED);
+    ASSERT_TRUE(decode.decode_schedule(req, "prefill", "inc-1", /*rev=*/10));
+
+    decode.release_expired_waiting_reservations_for_test(reserved_at +
+                                                         absl::Hours(1));
+    decode.release_expired_kv_leases_for_test(reserved_at + absl::Hours(2));
+    // Reservation and physical blocks remain intact for the live PUSH sender.
+    EXPECT_FALSE(decode.reservations_empty());
+    EXPECT_GE(req->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
+    EXPECT_TRUE(recv_first_generation(&decode, torch::tensor({1.0f})));
+    std::shared_ptr<Request> queued;
+    ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
+    queued->reset();
+    EXPECT_TRUE(decode.reservations_empty());
+    EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0, 0}));
+  }
+}
+
+TEST_F(ReservationTest, PrefillDestructionReleasesQueuedReservations) {
+  auto remote = reserve();
+  ASSERT_FALSE(decode_.reservations_empty());
+  {
+    FakeEngine prefill_engine(/*num_blocks=*/16, /*block_size=*/2);
+    auto options = make_options();
+    options.enable_schedule_overlap(false);
+    TestDisaggPDScheduler prefill(&prefill_engine, options);
+    auto local = accepted();
+    prefill.admit_prefill(local);
+    // Unlinking a Decode peer on a PREFILL instance must not pollute Decode's
+    // retired Prefill incarnation map.
+    ASSERT_TRUE(prefill.unlink_instance("decode-1", {}, {}, {}, 1, 1, "dec-1"));
+    EXPECT_TRUE(prefill.retired_incarnations_empty());
+    // Destroy Prefill scheduler before step() runs the queued request.
+  }
+  EXPECT_EQ(service_.released.load(), 1);
+  EXPECT_TRUE(decode_.reservations_empty());
+  EXPECT_EQ(remote->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
+  EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
+            (std::vector<size_t>{0, 0}));
 }
 
 TEST_F(ReservationTest, ReleaseBeforeLateAllocationPreventsReservation) {

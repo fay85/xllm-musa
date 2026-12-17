@@ -59,6 +59,10 @@ class XServiceClient {
   // owners are destroyed. Keep output RPC channels alive while callbacks drain.
   void stop_background_workers();
   void set_scheduler(SchedulerBase* scheduler);
+  void clear_scheduler(SchedulerBase* expected);
+  // Watch Prefill/Mix peer registrations in etcd so Decode can reclaim waiting
+  // KV reservations when a Prefill process crashes or restarts.
+  void watch_prefill_instances();
   void set_engine(Engine* engine);
   // Immutable discovery profile for one-shot engines. Real node selection and
   // in-flight admission stay in xllm-service. Must be set before init().
@@ -66,6 +70,11 @@ class XServiceClient {
   bool initialize_done() { return initialize_done_.load() && !exited_.load(); }
 
   std::string get_instance_name();
+  std::string get_incarnation_id() const;
+  int64_t get_registration_revision() const;
+  // Looks up a Prefill/Mix peer's authoritative registration in etcd.
+  PrefillLookupResult lookup_prefill_registration(
+      const std::string& instance_name);
   void register_instance(const InstanceInfo& instance_info);
   // Deletes this process's instance key. Remote machines treat its absence as
   // the signal that the whole instance must stop together.
@@ -89,15 +98,41 @@ class XServiceClient {
   // lifecycle_mutex_ must be held; output channels remain alive for callbacks.
   void stop_background_workers_locked();
   bool register_instance_with_retry(const std::string& key,
-                                    const std::string& value);
+                                    const std::string& value,
+                                    int64_t* registration_revision = nullptr);
   bool reconcile_registration();
   void reconcile_registration_loop();
   void kv_event_loop();
+  bool sync_and_watch_prefill_instances(bool is_resync);
+  void schedule_prefill_watch_resync(uint64_t expected_generation = 0);
+  void prefill_watch_resync_loop();
 
   void handle_master_service_watch(const etcd::Response& response,
                                    const uint64_t& prefix_len);
   void handle_xservices_watch(const etcd::Response& response,
                               const uint64_t& prefix_len);
+  void handle_prefill_instances_watch(const std::string& key_prefix,
+                                      uint64_t watch_generation,
+                                      const etcd::Response& response,
+                                      const uint64_t& prefix_len);
+  void handle_prefill_instance_event(const std::string& key_prefix,
+                                     bool is_put,
+                                     const std::string& raw_key,
+                                     const std::string& payload,
+                                     const std::string& prev_raw_key,
+                                     const std::string& prev_payload,
+                                     uint64_t prefix_len,
+                                     int64_t event_revision = 0);
+  void notify_prefill_instance_up(const std::string& instance_name,
+                                  const std::string& incarnation_id,
+                                  int64_t registration_revision = 0,
+                                  bool seed_only = false);
+  void notify_prefill_instance_down(const std::string& instance_name,
+                                    const std::string& incarnation_id,
+                                    int64_t revision = 0);
+  void notify_reconcile_prefill_instances(
+      const std::unordered_map<std::string, PrefillRegistration>& live_peers,
+      int64_t snapshot_revision);
 
   // connect to specific xllm_service
   bool connect_to_xservice(const std::string& xservice_addr,
@@ -137,6 +172,7 @@ class XServiceClient {
   // Stable for one initialized owner. Reinitialization gets a fresh identity
   // so Service cannot confuse the replacement with the retired owner.
   std::string incarnation_id_;
+  int64_t registration_revision_ = 0;
   std::string registration_key_;
 
   std::string master_xservice_addr_;
@@ -150,9 +186,21 @@ class XServiceClient {
   std::unique_ptr<std::thread> heartbeat_thread_;
   std::unique_ptr<std::thread> reconcile_thread_;
   std::unique_ptr<std::thread> kv_event_thread_;
+  std::unique_ptr<std::thread> prefill_watch_resync_thread_;
+
+  struct WatchResyncState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stopped = false;
+    bool resync_requested = false;
+    uint64_t generation = 0;
+  };
+  std::shared_ptr<WatchResyncState> watch_resync_state_;
 
   std::shared_mutex mutex_;
   mutable std::mutex registration_mutex_;
+  mutable std::mutex scheduler_mutex_;
+  mutable std::mutex etcd_client_mutex_;
   std::mutex kv_event_wait_mutex_;
   std::condition_variable kv_event_wait_cv_;
   // Only the previous push is remembered. A failed push replaces this
@@ -162,7 +210,7 @@ class XServiceClient {
   std::string kv_failed_commit_error_;
   uint64_t kv_last_pushed_version_ = 0;
   brpc::ChannelOptions chan_options_;
-  std::unique_ptr<EtcdClient> etcd_client_;
+  std::shared_ptr<EtcdClient> etcd_client_;
   BlockManagerPool* block_manager_pool_ = nullptr;  // not own
   uint32_t one_shot_device_count_ = 0;
   uint32_t one_shot_tp_size_ = 0;

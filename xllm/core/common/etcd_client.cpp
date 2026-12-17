@@ -97,7 +97,9 @@ void EtcdClient::monitor_registration_ownership() {
 
 void EtcdClient::add_watch(const std::string& key_prefix,
                            Callback callback,
-                           bool recursive) {
+                           bool recursive,
+                           int64_t from_revision,
+                           WatchDisconnectCallback on_disconnect) {
   std::lock_guard<std::mutex> lock(watchers_mutex_);
 
   if (watchers_.find(key_prefix) != watchers_.end()) {
@@ -105,13 +107,21 @@ void EtcdClient::add_watch(const std::string& key_prefix,
   }
 
   uint64_t prefix_len = etcd_namespace_prefix_.size();
-  auto watcher = std::make_unique<etcd::Watcher>(
-      client_,
-      namespaced_key(key_prefix),
-      [callback, prefix_len](const etcd::Response& response) {
-        callback(response, prefix_len);
-      },
-      recursive);
+  auto watch_cb = [callback, prefix_len](const etcd::Response& response) {
+    callback(response, prefix_len);
+  };
+  std::unique_ptr<etcd::Watcher> watcher;
+  if (from_revision > 0 || on_disconnect != nullptr) {
+    watcher = std::make_unique<etcd::Watcher>(client_,
+                                              namespaced_key(key_prefix),
+                                              from_revision,
+                                              std::move(watch_cb),
+                                              std::move(on_disconnect),
+                                              recursive);
+  } else {
+    watcher = std::make_unique<etcd::Watcher>(
+        client_, namespaced_key(key_prefix), std::move(watch_cb), recursive);
+  }
 
   watchers_[key_prefix] = {std::move(watcher), callback};
 }
@@ -252,6 +262,55 @@ bool EtcdClient::get_all_xservices(const std::string& key_prefix,
   return true;
 }
 
+bool EtcdClient::get_prefix_snapshot(const std::string& key_prefix,
+                                     EtcdPrefixSnapshot* snapshot) {
+  auto response = client_.ls(namespaced_key(key_prefix));
+  if (!response.is_ok()) {
+    LOG(ERROR) << "etcd ls " << key_prefix
+               << " failed: " << response.error_message();
+    return false;
+  }
+  if (snapshot == nullptr) {
+    return true;
+  }
+  snapshot->revision = response.index();
+  snapshot->entries.clear();
+  snapshot->entries.reserve(response.keys().size());
+  const size_t ns_len = etcd_namespace_prefix_.size();
+  for (int i = 0; i < static_cast<int>(response.keys().size()); ++i) {
+    const std::string& raw_key = response.key(i);
+    const etcd::Value& val = response.value(i);
+    EtcdEntry entry;
+    entry.key = raw_key.size() >= ns_len ? raw_key.substr(ns_len) : raw_key;
+    entry.value = val.as_string();
+    entry.create_revision = val.created_index();
+    entry.mod_revision = val.modified_index();
+    snapshot->entries.emplace_back(std::move(entry));
+  }
+  return true;
+}
+
+EtcdLookupStatus EtcdClient::get_entry(const std::string& key,
+                                       EtcdEntry* entry) {
+  const auto response = client_.get(namespaced_key(key));
+  if (!response.is_ok()) {
+    if (response.error_code() == etcdv3::ERROR_KEY_NOT_FOUND) {
+      return EtcdLookupStatus::kNotFound;
+    }
+    LOG(ERROR) << "etcd get " << key << " failed: " << response.error_message();
+    return EtcdLookupStatus::kError;
+  }
+  if (entry != nullptr) {
+    const size_t ns_len = etcd_namespace_prefix_.size();
+    const std::string& raw_key = response.value().key();
+    entry->key = raw_key.size() >= ns_len ? raw_key.substr(ns_len) : raw_key;
+    entry->value = response.value().as_string();
+    entry->create_revision = response.value().created_index();
+    entry->mod_revision = response.value().modified_index();
+  }
+  return EtcdLookupStatus::kFound;
+}
+
 std::shared_ptr<etcd::KeepAlive> EtcdClient::make_keep_alive(
     const std::string& key,
     int32_t ttl,
@@ -279,7 +338,8 @@ std::shared_ptr<etcd::KeepAlive> EtcdClient::make_keep_alive(
 
 bool EtcdClient::register_instance(const std::string& key,
                                    const std::string& value,
-                                   const int ttl) {
+                                   const int ttl,
+                                   int64_t* registration_revision) {
   const auto registration_started = RegistrationLeaseDeadline::Clock::now();
   auto failed = std::make_shared<std::atomic<bool>>(false);
   auto keep_alive = make_keep_alive(key, ttl, /*lease_id=*/0, failed);
@@ -297,6 +357,9 @@ bool EtcdClient::register_instance(const std::string& key,
                << " failed: " << response.error_message();
     keep_alive->Cancel();
     return false;
+  }
+  if (registration_revision != nullptr) {
+    *registration_revision = response.index();
   }
 
   std::shared_ptr<etcd::KeepAlive> old_keep_alive;

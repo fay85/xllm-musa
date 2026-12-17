@@ -210,6 +210,11 @@ std::string reservation_key(const std::string& req_id,
   return absl::StrCat(req_id, absl::string_view("\0", 1), reservation_id);
 }
 
+std::string prefill_incarnation_key(const std::string& instance_name,
+                                    const std::string& incarnation_id) {
+  return absl::StrCat(instance_name.size(), ":", instance_name, incarnation_id);
+}
+
 constexpr absl::Duration kCancellationTombstoneTtl = absl::Minutes(5);
 constexpr absl::Duration kCancellationPruneInterval = absl::Minutes(1);
 constexpr size_t kMaxPrefillCancelTombstones = 32768;
@@ -597,6 +602,28 @@ DisaggPDScheduler::DisaggPDScheduler(Engine* engine,
 }
 
 DisaggPDScheduler::~DisaggPDScheduler() {
+  if (xservice_client_ != nullptr) {
+    xservice_client_->clear_scheduler(this);
+  }
+  // start_rpc_server() waits in Server::Join; stop it and the dispatch thread
+  // first so no new reservations are admitted while draining queues.
+  auto* rpc_server = ServerRegistry::get_instance().get_server(server_name_);
+  if (rpc_server != nullptr) {
+    rpc_server->stop();
+  }
+
+  if (dispatch_thread_ && dispatch_thread_->joinable()) {
+    prefill_request_queue_.enqueue(nullptr);
+  }
+
+  if (rpc_server_thread_ && rpc_server_thread_->joinable()) {
+    rpc_server_thread_->join();
+  }
+
+  if (dispatch_thread_ && dispatch_thread_->joinable()) {
+    dispatch_thread_->join();
+  }
+
   shutdown_async_prefill_dp();
   if (options_.enable_schedule_overlap() && is_pd_prefill_role(options_)) {
     if (std::any_of(last_batch_.begin(), last_batch_.end(), [](const Batch& b) {
@@ -626,27 +653,45 @@ DisaggPDScheduler::~DisaggPDScheduler() {
         [drained = std::move(drained)]() mutable { drained.set_value(); });
     done.get();
   }
-  // start_rpc_server() waits in Server::Join; stop it before joining its
-  // thread.
-  auto* rpc_server = ServerRegistry::get_instance().get_server(server_name_);
-  if (rpc_server != nullptr) {
-    rpc_server->stop();
-  }
-
-  if (dispatch_thread_ && dispatch_thread_->joinable()) {
-    prefill_request_queue_.enqueue(nullptr);
-  }
-
-  if (rpc_server_thread_ && rpc_server_thread_->joinable()) {
-    rpc_server_thread_->join();
-  }
-
-  if (dispatch_thread_ && dispatch_thread_->joinable()) {
-    dispatch_thread_->join();
-  }
-  wait_prefill_handoffs();
 
   clear_embedding_admission();
+  if (options_.instance_role() != InstanceRole::DECODE) {
+    auto release_reserved_prefill =
+        [this](const std::shared_ptr<Request>& request) {
+          if (request == nullptr ||
+              request->state().decode_rpc_address.empty()) {
+            return;
+          }
+          release_failed_request(request);
+          kv_cache_manager_->deallocate(request.get());
+        };
+    std::shared_ptr<Request> queued;
+    while (request_queue_.read(queued)) {
+      release_reserved_prefill(queued);
+    }
+    while (prefill_queue_ != nullptr && !prefill_queue_->empty()) {
+      auto request = prefill_queue_->top();
+      prefill_queue_->pop_top();
+      release_reserved_prefill(request);
+    }
+    while (chunk_queue_ != nullptr && !chunk_queue_->empty()) {
+      auto request = chunk_queue_->top();
+      chunk_queue_->pop_top();
+      release_reserved_prefill(request);
+    }
+    for (const auto& request : unified_queue_) {
+      release_reserved_prefill(request);
+    }
+    unified_queue_.clear();
+    for (const auto& request : running_requests_) {
+      release_reserved_prefill(request);
+    }
+    for (const auto& request : last_running_requests_) {
+      release_reserved_prefill(request);
+    }
+  }
+
+  wait_prefill_handoffs();
 
   // Keep the registry-owned server alive until its borrowed thread pointer
   // ends.
@@ -669,6 +714,14 @@ void DisaggPDScheduler::initialize_rpc_server(const std::string& server_name) {
     return;
   }
   xservice_client_->set_scheduler(this);
+  if (options_.instance_role() == InstanceRole::DECODE ||
+      options_.instance_role() == InstanceRole::MIX) {
+    prefill_registration_resolver_ =
+        [client = xservice_client_](const std::string& instance_name) {
+          return client->lookup_prefill_registration(instance_name);
+        };
+    xservice_client_->watch_prefill_instances();
+  }
 }
 
 void DisaggPDScheduler::register_instance_info(const std::string& server_name,
@@ -853,7 +906,9 @@ void DisaggPDScheduler::start_rpc_server() {
 }
 
 void DisaggPDScheduler::step(const absl::Duration& timeout) {
-  release_expired_kv_unsafe_leases();
+  const absl::Time now = absl::Now();
+  release_expired_waiting_reservations(now);
+  release_expired_kv_unsafe_leases(now);
   ContinuousScheduler::step(timeout);
   // Send first generation token to decode instance.
   // Always check (not gated on last_step_prefill_) because chunked prefill
@@ -1264,8 +1319,18 @@ void DisaggPDScheduler::dispatch_requests() {
     const auto allocation_prepare_started = RequestTiming::Clock::now();
     xllm::proto::DisaggRequests reqs;
     xllm::proto::DisaggResponses resps;
-    // prefill name (ID)
+    // prefill name (ID) and incarnation_id
     reqs.set_prefill_name(xservice_client_->get_instance_name());
+    const std::string prefill_incarnation_id =
+        xservice_client_->get_incarnation_id();
+    if (!prefill_incarnation_id.empty()) {
+      reqs.set_prefill_incarnation_id(prefill_incarnation_id);
+    }
+    const int64_t prefill_registration_revision =
+        xservice_client_->get_registration_revision();
+    if (prefill_registration_revision > 0) {
+      reqs.set_prefill_registration_revision(prefill_registration_revision);
+    }
     // Covers this one AddNewRequests RPC as a whole; see
     // RpcObservationContext in observability.proto.
     reqs.mutable_rpc_context()->set_schema_version(1);
@@ -1868,6 +1933,7 @@ std::shared_ptr<Request> DisaggPDScheduler::take_waiting_request(
     }
     request_to_instance_map_.erase(inst_it);
   }
+  waiting_reservation_meta_.erase(req_id);
   return request;
 }
 
@@ -1891,13 +1957,360 @@ void DisaggPDScheduler::prune_cancelled_reservations(absl::Time now) {
       ++it;
     }
   }
+  for (auto it = retired_prefill_incarnations_.begin();
+       it != retired_prefill_incarnations_.end();) {
+    if (it->second <= now) {
+      it = retired_prefill_incarnations_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   next_cancellation_prune_ = now + kCancellationPruneInterval;
 }
 
 bool DisaggPDScheduler::is_cancelled_reservation(const Request& request) {
   prune_cancelled_reservations(absl::Now());
+  return is_cancelled_reservation_locked(request);
+}
+
+bool DisaggPDScheduler::is_cancelled_reservation_locked(
+    const Request& request) const {
   return cancelled_reservations_.contains(
       reservation_key(request.request_id(), request.state().pd_reservation_id));
+}
+
+bool DisaggPDScheduler::is_retired_prefill_incarnation_locked(
+    const std::string& instance_name,
+    const std::string& incarnation_id,
+    absl::Time now) const {
+  if (instance_name.empty() || incarnation_id.empty()) {
+    return false;
+  }
+  const auto it = retired_prefill_incarnations_.find(
+      prefill_incarnation_key(instance_name, incarnation_id));
+  return it != retired_prefill_incarnations_.end() && it->second > now;
+}
+
+bool DisaggPDScheduler::has_identified_waiting_reservations_locked(
+    const std::string& instance_name) const {
+  const auto inst_it = instance_to_received_requests_map_.find(instance_name);
+  if (inst_it == instance_to_received_requests_map_.end()) {
+    return false;
+  }
+  for (const std::string& req_id : inst_it->second) {
+    const auto meta_it = waiting_reservation_meta_.find(req_id);
+    if (meta_it != waiting_reservation_meta_.end() &&
+        !meta_it->second.prefill_incarnation_id.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DisaggPDScheduler::reclaim_waiting_reservation_locked(
+    const std::string& req_id,
+    absl::Time now,
+    bool tombstone_reservation,
+    bool unsafe,
+    std::vector<std::shared_ptr<Request>>* to_reset,
+    std::vector<std::shared_ptr<Request>>* to_release_admission) {
+  std::shared_ptr<Request> request = take_waiting_request(req_id);
+  decode_cancellation_entries_.erase(req_id);
+  if (request == nullptr) {
+    return false;
+  }
+  if (tombstone_reservation && !request->state().pd_reservation_id.empty()) {
+    cancelled_reservations_[reservation_key(
+        req_id, request->state().pd_reservation_id)] =
+        now + kCancellationTombstoneTtl;
+  }
+  if (to_release_admission != nullptr) {
+    to_release_admission->emplace_back(request);
+  }
+  const bool leased =
+      lease_waiting_reservation_if_unsafe_locked(req_id, request, now, unsafe);
+  if (!leased && to_reset != nullptr) {
+    to_reset->emplace_back(std::move(request));
+  }
+  return true;
+}
+
+void DisaggPDScheduler::finish_reclaimed_reservations(
+    const std::vector<std::shared_ptr<Request>>& to_reset,
+    const std::vector<std::shared_ptr<Request>>& to_release_admission) {
+  for (const auto& request : to_reset) {
+    if (request != nullptr) {
+      request->reset();
+      request->end_inflight();
+    }
+  }
+  if (decode_admission_ != nullptr && !to_release_admission.empty()) {
+    decode_admission_->release(to_release_admission);
+  }
+}
+
+bool DisaggPDScheduler::observe_prefill_instance_up_internal(
+    const std::string& instance_name,
+    const std::string& incarnation_id,
+    int64_t registration_revision,
+    bool seed_only) {
+  if (instance_name.empty() || incarnation_id.empty()) {
+    return true;
+  }
+
+  std::vector<std::shared_ptr<Request>> to_reset;
+  std::vector<std::shared_ptr<Request>> to_release_admission;
+  size_t reclaimed = 0;
+  std::string retired_incarnation;
+  std::string active_after = incarnation_id;
+  bool needs_lookup = false;
+  bool accepted = false;
+  PrefillRegistration observed_active;
+  PrefillRegistrationResolver resolver;
+
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    if (is_retired_prefill_incarnation_locked(
+            instance_name, incarnation_id, now)) {
+      return false;
+    }
+    auto active_it = active_prefill_incarnations_.find(instance_name);
+    if (active_it == active_prefill_incarnations_.end()) {
+      active_prefill_incarnations_.emplace(
+          instance_name,
+          PrefillRegistration{incarnation_id, registration_revision});
+      if (!seed_only) {
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/incarnation_id,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/false,
+            &to_reset,
+            &to_release_admission);
+      }
+      accepted = true;
+    } else if (active_it->second.incarnation_id == incarnation_id) {
+      if (registration_revision > active_it->second.revision) {
+        active_it->second.revision = registration_revision;
+      }
+      accepted = true;
+    } else if (seed_only && !(registration_revision > 0 &&
+                              active_it->second.revision > 0 &&
+                              registration_revision >
+                                  active_it->second.revision)) {
+      // An initial snapshot without a strictly higher etcd revision must never
+      // supersede an incarnation already observed through live traffic.
+      accepted = false;
+    } else if (registration_revision > 0 && active_it->second.revision > 0) {
+      if (registration_revision < active_it->second.revision) {
+        // Provably stale registration from an older process.
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            instance_name, incarnation_id)] = now + kCancellationTombstoneTtl;
+        accepted = false;
+      } else if (registration_revision > active_it->second.revision) {
+        retired_incarnation = active_it->second.incarnation_id;
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            instance_name, retired_incarnation)] =
+            now + kCancellationTombstoneTtl;
+        active_it->second =
+            PrefillRegistration{incarnation_id, registration_revision};
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/incarnation_id,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+        accepted = true;
+      } else {
+        needs_lookup = true;
+        observed_active = active_it->second;
+        resolver = prefill_registration_resolver_;
+      }
+    } else {
+      // Random UUIDs without total etcd revision order cannot determine which
+      // process is newer; verify authoritative ownership before superseding.
+      needs_lookup = true;
+      observed_active = active_it->second;
+      resolver = prefill_registration_resolver_;
+    }
+  }
+
+  if (needs_lookup) {
+    if (!resolver) {
+      LOG(WARNING) << "Rejecting unverified conflicting Prefill incarnation "
+                      "without revision order, prefill="
+                   << instance_name
+                   << ", active_incarnation=" << observed_active.incarnation_id
+                   << ", incoming_incarnation=" << incarnation_id;
+      return false;
+    }
+    const PrefillLookupResult lookup = resolver(instance_name);
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    if (is_retired_prefill_incarnation_locked(
+            instance_name, incarnation_id, now)) {
+      return false;
+    }
+    auto active_it = active_prefill_incarnations_.find(instance_name);
+    if (lookup.status == PrefillLookupStatus::kFound &&
+        !lookup.registration.incarnation_id.empty()) {
+      const PrefillRegistration& auth = lookup.registration;
+      if (active_it != active_prefill_incarnations_.end() &&
+          active_it->second.revision > 0 && auth.revision > 0 &&
+          auth.revision < active_it->second.revision) {
+        // A newer registration already won concurrently while lookup ran.
+        accepted = active_it->second.incarnation_id == incarnation_id;
+      } else {
+        if (active_it == active_prefill_incarnations_.end()) {
+          active_prefill_incarnations_.emplace(instance_name, auth);
+          reclaimed = reclaim_prefill_reservations_locked(
+              instance_name,
+              /*matching_incarnation_id=*/std::nullopt,
+              /*exclude_incarnation_id=*/auth.incarnation_id,
+              now,
+              /*tombstone_reservations=*/true,
+              /*reclaim_empty_incarnation=*/false,
+              &to_reset,
+              &to_release_admission);
+        } else if (active_it->second.incarnation_id != auth.incarnation_id) {
+          retired_incarnation = active_it->second.incarnation_id;
+          retired_prefill_incarnations_[prefill_incarnation_key(
+              instance_name, retired_incarnation)] =
+              now + kCancellationTombstoneTtl;
+          active_it->second = auth;
+          reclaimed = reclaim_prefill_reservations_locked(
+              instance_name,
+              /*matching_incarnation_id=*/std::nullopt,
+              /*exclude_incarnation_id=*/auth.incarnation_id,
+              now,
+              /*tombstone_reservations=*/true,
+              /*reclaim_empty_incarnation=*/true,
+              &to_reset,
+              &to_release_admission);
+        } else if (auth.revision > active_it->second.revision) {
+          active_it->second.revision = auth.revision;
+        }
+        active_after = auth.incarnation_id;
+        if (incarnation_id == auth.incarnation_id) {
+          accepted = true;
+        } else {
+          retired_prefill_incarnations_[prefill_incarnation_key(
+              instance_name, incarnation_id)] = now + kCancellationTombstoneTtl;
+          accepted = false;
+        }
+      }
+    } else if (lookup.status == PrefillLookupStatus::kNotFound) {
+      const bool active_unchanged =
+          active_it == active_prefill_incarnations_.end() ||
+          active_it->second == observed_active;
+      if (active_it != active_prefill_incarnations_.end() &&
+          active_it->second == observed_active) {
+        retired_incarnation = active_it->second.incarnation_id;
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            instance_name, retired_incarnation)] =
+            now + kCancellationTombstoneTtl;
+        active_prefill_incarnations_.erase(active_it);
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/std::nullopt,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+      }
+      if (active_unchanged) {
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            instance_name, incarnation_id)] = now + kCancellationTombstoneTtl;
+        accepted = false;
+      } else {
+        accepted = active_it->second.incarnation_id == incarnation_id;
+      }
+    } else {
+      LOG(WARNING) << "Etcd lookup unavailable while verifying conflicting "
+                      "Prefill incarnation; keeping active incarnation, "
+                      "prefill="
+                   << instance_name
+                   << ", active_incarnation=" << observed_active.incarnation_id
+                   << ", incoming_incarnation=" << incarnation_id;
+      accepted = false;
+    }
+  }
+
+  finish_reclaimed_reservations(to_reset, to_release_admission);
+  if (reclaimed > 0) {
+    LOG(WARNING) << "Reclaimed " << reclaimed
+                 << " stale waiting Decode KV reservation(s) after Prefill "
+                    "instance restarted, prefill="
+                 << instance_name
+                 << ", previous_incarnation=" << retired_incarnation
+                 << ", new_incarnation=" << active_after;
+  }
+  return accepted;
+}
+
+size_t DisaggPDScheduler::reclaim_prefill_reservations_locked(
+    const std::string& instance_name,
+    const std::optional<std::string>& matching_incarnation_id,
+    const std::optional<std::string>& exclude_incarnation_id,
+    absl::Time now,
+    bool tombstone_reservations,
+    bool reclaim_empty_incarnation,
+    std::vector<std::shared_ptr<Request>>* to_reset,
+    std::vector<std::shared_ptr<Request>>* to_release_admission) {
+  const auto inst_it = instance_to_received_requests_map_.find(instance_name);
+  if (inst_it == instance_to_received_requests_map_.end()) {
+    return 0;
+  }
+  std::vector<std::string> matching_req_ids;
+  matching_req_ids.reserve(inst_it->second.size());
+  for (const std::string& req_id : inst_it->second) {
+    const auto meta_it = waiting_reservation_meta_.find(req_id);
+    const std::string& req_inc = meta_it != waiting_reservation_meta_.end()
+                                     ? meta_it->second.prefill_incarnation_id
+                                     : std::string();
+    if (req_inc.empty() && !reclaim_empty_incarnation) {
+      continue;
+    }
+    if (exclude_incarnation_id.has_value() &&
+        !exclude_incarnation_id->empty() &&
+        req_inc == *exclude_incarnation_id) {
+      continue;
+    }
+    if (matching_incarnation_id.has_value()) {
+      if (matching_incarnation_id->empty()) {
+        if (!req_inc.empty()) {
+          continue;
+        }
+      } else if (!req_inc.empty() && req_inc != *matching_incarnation_id) {
+        continue;
+      }
+    }
+    matching_req_ids.push_back(req_id);
+  }
+
+  size_t reclaimed = 0;
+  const bool unsafe = options_.kv_cache_transfer_mode() == "PUSH";
+  for (const std::string& req_id : matching_req_ids) {
+    if (reclaim_waiting_reservation_locked(req_id,
+                                           now,
+                                           tombstone_reservations,
+                                           unsafe,
+                                           to_reset,
+                                           to_release_admission)) {
+      ++reclaimed;
+    }
+  }
+  return reclaimed;
 }
 
 bool DisaggPDScheduler::release_reservation(const std::string& req_id,
@@ -1936,10 +2349,17 @@ bool DisaggPDScheduler::release_reservation(const std::string& req_id,
     leased = lease_waiting_reservation_if_unsafe_locked(
         req_id, request, now, unsafe);
   }
-  // Deallocation stays outside the lock, as in the clean path.
-  if (request != nullptr && !leased) {
-    request->reset();
-    request->end_inflight();
+  // Deallocation stays outside the lock, as in the clean path. Even when a
+  // PUSH request is leased for physical-block safety, it will never enter
+  // decode, so release its future decode growth reserve immediately.
+  if (request != nullptr) {
+    if (!leased) {
+      request->reset();
+      request->end_inflight();
+    }
+    if (decode_admission_ != nullptr) {
+      decode_admission_->release(request.get());
+    }
   }
   if (unsafe_leased != nullptr) {
     *unsafe_leased = leased;
@@ -1971,14 +2391,67 @@ bool DisaggPDScheduler::lease_waiting_reservation_if_unsafe_locked(
   return true;
 }
 
-void DisaggPDScheduler::release_expired_kv_unsafe_leases() {
+void DisaggPDScheduler::release_expired_waiting_reservations(absl::Time now) {
+  // Proactive wall-clock TTL reclamation is only safe in PULL mode. In PUSH
+  // mode, a live Prefill (queued, waiting on embeddings, or running chunked
+  // prefill) has no pre-write reservation check and could still RDMA-write
+  // into reused target blocks after TTL expiration.
+  if (options_.kv_cache_transfer_mode() == "PUSH") {
+    return;
+  }
+  const int32_t ttl_seconds =
+      ::xllm::DisaggPDConfig::get_instance().pd_reservation_ttl_seconds();
+  if (ttl_seconds <= 0 ||
+      reservation_waiting_requests_.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  const absl::Duration ttl = absl::Seconds(ttl_seconds);
+  const int64_t now_ns = absl::ToUnixNanos(now);
+  if (now_ns <
+      next_waiting_reservation_sweep_ns_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  const absl::Duration sweep_interval = std::min(ttl, absl::Seconds(1));
+  next_waiting_reservation_sweep_ns_.store(
+      absl::ToUnixNanos(now + sweep_interval), std::memory_order_relaxed);
+  std::vector<std::shared_ptr<Request>> to_reset;
+  std::vector<std::shared_ptr<Request>> to_release_admission;
+  size_t expired_count = 0;
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    prune_cancelled_reservations(now);
+    std::vector<std::string> expired_ids;
+    for (const auto& [req_id, meta] : waiting_reservation_meta_) {
+      if (now - meta.reserved_at >= ttl) {
+        expired_ids.push_back(req_id);
+      }
+    }
+    for (const std::string& req_id : expired_ids) {
+      if (reclaim_waiting_reservation_locked(req_id,
+                                             now,
+                                             /*tombstone_reservation=*/true,
+                                             /*unsafe=*/false,
+                                             &to_reset,
+                                             &to_release_admission)) {
+        ++expired_count;
+      }
+    }
+  }
+  finish_reclaimed_reservations(to_reset, to_release_admission);
+  if (expired_count > 0) {
+    LOG(WARNING) << "Expired " << expired_count
+                 << " waiting Decode KV reservation(s) after ttl_seconds="
+                 << ttl_seconds;
+  }
+}
+
+void DisaggPDScheduler::release_expired_kv_unsafe_leases(absl::Time now) {
   if (kv_unsafe_lease_holders_.load(std::memory_order_relaxed) == 0) {
     return;
   }
   std::vector<std::shared_ptr<Request>> expired;
   {
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-    const absl::Time now = absl::Now();
     for (auto it = kv_unsafe_leases_.begin(); it != kv_unsafe_leases_.end();) {
       if (it->deadline <= now) {
         expired.emplace_back(std::move(it->request));
@@ -1995,8 +2468,8 @@ void DisaggPDScheduler::release_expired_kv_unsafe_leases() {
   for (const auto& request : expired) {
     LOG(INFO) << "KV unsafe-transfer lease expired, returning blocks, "
               << "request_id=" << request->request_id();
-    request->reset();
   }
+  finish_reclaimed_reservations(expired, expired);
 }
 
 bool DisaggPDScheduler::add_request(std::shared_ptr<Request>& request) {
@@ -2124,18 +2597,30 @@ proto::CancelRequestResponse::Result DisaggPDScheduler::cancel_request(
   return Response::ACCEPTED;
 }
 
+bool DisaggPDScheduler::prepare_prefill_reservation(
+    const std::string& prefill_instance_name,
+    const std::string& prefill_incarnation_id,
+    int64_t prefill_registration_revision) {
+  if (prefill_instance_name.empty() || prefill_incarnation_id.empty()) {
+    return true;
+  }
+  return observe_prefill_instance_up_internal(prefill_instance_name,
+                                              prefill_incarnation_id,
+                                              prefill_registration_revision,
+                                              /*seed_only=*/false);
+}
+
 // request is received from prefill
 bool DisaggPDScheduler::decode_schedule(
     std::shared_ptr<Request>& request,
-    const std::string& prefill_instance_name) {
+    const std::string& prefill_instance_name,
+    const std::string& prefill_incarnation_id,
+    int64_t prefill_registration_revision) {
   CHECK(request != nullptr);
   CHECK(!request->sequences().empty());
 
-  {
-    std::unique_lock<std::mutex> lock(received_request_map_mutex_);
-    if (is_cancelled_reservation(*request)) {
-      lock.unlock();
-      request->reset();
+  auto try_insert_locked = [&](absl::Time now) -> bool {
+    if (is_cancelled_reservation_locked(*request)) {
       return false;
     }
     const auto cancellation_it =
@@ -2144,8 +2629,6 @@ bool DisaggPDScheduler::decode_schedule(
         !cancellation_it->second.request.expired()) {
       LOG(ERROR) << "Decode receive duplicate request_id from prefill: "
                  << request->request_id();
-      lock.unlock();
-      request->reset();
       return false;
     }
     request->begin_inflight();
@@ -2155,8 +2638,75 @@ bool DisaggPDScheduler::decode_schedule(
     instance_to_received_requests_map_[prefill_instance_name].insert(
         request->request_id());
     request_to_instance_map_[request->request_id()] = prefill_instance_name;
+    waiting_reservation_meta_[request->request_id()] = {prefill_incarnation_id,
+                                                        now};
     reservation_waiting_requests_.store(received_request_map_.size(),
                                         std::memory_order_relaxed);
+    return true;
+  };
+
+  bool needs_observe = false;
+  bool accepted = false;
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    if (prefill_instance_name.empty() || prefill_incarnation_id.empty()) {
+      accepted = try_insert_locked(now);
+    } else if (is_retired_prefill_incarnation_locked(
+                   prefill_instance_name, prefill_incarnation_id, now)) {
+      LOG(WARNING) << "Rejecting Decode reservation from retired Prefill "
+                      "incarnation, request_id="
+                   << request->request_id()
+                   << ", prefill=" << prefill_instance_name
+                   << ", incarnation_id=" << prefill_incarnation_id;
+      accepted = false;
+    } else {
+      auto active_it = active_prefill_incarnations_.find(prefill_instance_name);
+      if (active_it != active_prefill_incarnations_.end() &&
+          active_it->second.incarnation_id == prefill_incarnation_id) {
+        if (prefill_registration_revision > active_it->second.revision) {
+          active_it->second.revision = prefill_registration_revision;
+        }
+        accepted = try_insert_locked(now);
+      } else {
+        needs_observe = true;
+      }
+    }
+  }
+
+  if (needs_observe) {
+    if (observe_prefill_instance_up_internal(prefill_instance_name,
+                                             prefill_incarnation_id,
+                                             prefill_registration_revision,
+                                             /*seed_only=*/false)) {
+      std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+      const absl::Time now = absl::Now();
+      prune_cancelled_reservations(now);
+      const auto active_it =
+          active_prefill_incarnations_.find(prefill_instance_name);
+      if (!is_retired_prefill_incarnation_locked(
+              prefill_instance_name, prefill_incarnation_id, now) &&
+          active_it != active_prefill_incarnations_.end() &&
+          active_it->second.incarnation_id == prefill_incarnation_id) {
+        accepted = try_insert_locked(now);
+      }
+    } else {
+      LOG(WARNING) << "Rejecting Decode reservation from stale or unverified "
+                      "Prefill incarnation, request_id="
+                   << request->request_id()
+                   << ", prefill=" << prefill_instance_name
+                   << ", incarnation_id=" << prefill_incarnation_id
+                   << ", revision=" << prefill_registration_revision;
+    }
+  }
+
+  if (!accepted) {
+    request->reset();
+    if (decode_admission_ != nullptr) {
+      decode_admission_->release(request.get());
+    }
+    return false;
   }
 
   return true;
@@ -2262,6 +2812,9 @@ bool DisaggPDScheduler::decode_recv_first_generation(
       }
     } else {
       request->reset();
+    }
+    if (decode_admission_ != nullptr) {
+      decode_admission_->release(request.get());
     }
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     decode_cancellation_entries_.erase(req_id);
@@ -2637,12 +3190,21 @@ void DisaggPDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
   tbt = std::move(recent_tbt_);
 }
 
-bool DisaggPDScheduler::link_instance(const std::string& instance_name,
-                                      const std::vector<uint64_t>& cluster_ids,
-                                      const std::vector<std::string>& addrs,
-                                      const std::vector<uint16_t>& ports,
-                                      const int32_t dp_size,
-                                      const int32_t src_kv_split_size) {
+bool DisaggPDScheduler::link_instance(
+    const std::string& instance_name,
+    const std::vector<uint64_t>& cluster_ids,
+    const std::vector<std::string>& addrs,
+    const std::vector<uint16_t>& ports,
+    const int32_t dp_size,
+    const int32_t src_kv_split_size,
+    const std::string& prefill_incarnation_id,
+    int64_t prefill_registration_revision) {
+  if (!prefill_incarnation_id.empty() &&
+      (options_.instance_role() == InstanceRole::DECODE ||
+       options_.instance_role() == InstanceRole::MIX)) {
+    on_prefill_instance_up(
+        instance_name, prefill_incarnation_id, prefill_registration_revision);
+  }
   std::lock_guard<std::mutex> lock(linked_instances_mutex_);
   uint64_t observed_epoch;
   {
@@ -2689,7 +3251,9 @@ bool DisaggPDScheduler::unlink_instance(
     const std::vector<std::string>& addrs,
     const std::vector<uint16_t>& ports,
     const int32_t dp_size,
-    const int32_t src_kv_split_size) {
+    const int32_t src_kv_split_size,
+    const std::string& prefill_incarnation_id,
+    int64_t prefill_registration_revision) {
   // Publish down before any cleanup or unlink_cluster waits for workers; a
   // slow worker must not block rejection of unscheduled reservations.
   {
@@ -2698,37 +3262,10 @@ bool DisaggPDScheduler::unlink_instance(
     unlinked_instances_.emplace(instance_name);
     ++pending_unlinks_[instance_name];
   }
-  // Clear received requests from this instance
-  {
-    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-    auto it = instance_to_received_requests_map_.find(instance_name);
-    if (it != instance_to_received_requests_map_.end()) {
-      // This reverse index excludes preparing and handed-off requests.
-      const absl::Time now = absl::Now();
-      for (const auto& req_id : it->second) {
-        auto request_it = received_request_map_.find(req_id);
-        if (request_it != received_request_map_.end()) {
-          auto request = std::move(request_it->second);
-          received_request_map_.erase(request_it);
-          // The Prefill instance is gone, so no release can tell us whether
-          // its PUSH transfers retired; lease every waiting reservation of
-          // that instance instead of reusing blocks a dying writer may still
-          // reach. PULL waiting reservations have no writer yet (Decode pulls
-          // only after FirstGeneration consumes them), so the mode gate keeps
-          // them out of the lease.
-          (void)lease_waiting_reservation_if_unsafe_locked(
-              req_id,
-              request,
-              now,
-              /*unsafe=*/options_.kv_cache_transfer_mode() == "PUSH");
-        }
-        request_to_instance_map_.erase(req_id);
-        decode_cancellation_entries_.erase(req_id);
-      }
-      instance_to_received_requests_map_.erase(it);
-    }
-    reservation_waiting_requests_.store(received_request_map_.size(),
-                                        std::memory_order_relaxed);
+  if (options_.instance_role() == InstanceRole::DECODE ||
+      options_.instance_role() == InstanceRole::MIX) {
+    on_prefill_instance_down(
+        instance_name, prefill_incarnation_id, prefill_registration_revision);
   }
 
   std::lock_guard<std::mutex> lock(linked_instances_mutex_);
@@ -2758,6 +3295,330 @@ bool DisaggPDScheduler::unlink_instance(
             << instance_name;
   linked_instance_.erase(instance_name);
   return true;
+}
+
+void DisaggPDScheduler::on_prefill_instance_up(
+    const std::string& instance_name,
+    const std::string& incarnation_id,
+    int64_t registration_revision,
+    bool seed_only) {
+  observe_prefill_instance_up_internal(
+      instance_name, incarnation_id, registration_revision, seed_only);
+}
+
+void DisaggPDScheduler::on_prefill_instance_down(
+    const std::string& instance_name,
+    const std::string& incarnation_id,
+    int64_t revision) {
+  if (instance_name.empty()) {
+    return;
+  }
+  std::vector<std::shared_ptr<Request>> to_reset;
+  std::vector<std::shared_ptr<Request>> to_release_admission;
+  size_t reclaimed = 0;
+  bool needs_lookup = false;
+  std::optional<PrefillRegistration> observed_active;
+  PrefillRegistrationResolver resolver;
+
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    auto active_it = active_prefill_incarnations_.find(instance_name);
+    if (!incarnation_id.empty()) {
+      const bool matches_active =
+          active_it != active_prefill_incarnations_.end() &&
+          active_it->second.incarnation_id == incarnation_id;
+      retired_prefill_incarnations_[prefill_incarnation_key(
+          instance_name, incarnation_id)] = now + kCancellationTombstoneTtl;
+      if (matches_active) {
+        active_prefill_incarnations_.erase(active_it);
+      }
+      reclaimed = reclaim_prefill_reservations_locked(
+          instance_name,
+          /*matching_incarnation_id=*/incarnation_id,
+          /*exclude_incarnation_id=*/std::nullopt,
+          now,
+          /*tombstone_reservations=*/true,
+          /*reclaim_empty_incarnation=*/matches_active ||
+              active_it == active_prefill_incarnations_.end(),
+          &to_reset,
+          &to_release_admission);
+    } else if (active_it != active_prefill_incarnations_.end() &&
+               revision > 0 && active_it->second.revision > 0 &&
+               revision < active_it->second.revision) {
+      // Unidentified DELETE predates the active registration; ignore it.
+      return;
+    } else if ((active_it != active_prefill_incarnations_.end() &&
+                !active_it->second.incarnation_id.empty()) ||
+               has_identified_waiting_reservations_locked(instance_name)) {
+      if (prefill_registration_resolver_) {
+        needs_lookup = true;
+        if (active_it != active_prefill_incarnations_.end()) {
+          observed_active = active_it->second;
+        }
+        resolver = prefill_registration_resolver_;
+      } else if (active_it != active_prefill_incarnations_.end() &&
+                 revision > 0 && active_it->second.revision > 0 &&
+                 revision > active_it->second.revision) {
+        // Etcd DELETE revision is strictly newer than the active registration.
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            instance_name, active_it->second.incarnation_id)] =
+            now + kCancellationTombstoneTtl;
+        active_prefill_incarnations_.erase(active_it);
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/std::nullopt,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+      } else {
+        // Cannot verify that an active identified incarnation is down; reclaim
+        // only legacy empty-incarnation reservations so a restarted peer's
+        // live reservations remain intact.
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::string(),
+            /*exclude_incarnation_id=*/std::nullopt,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+      }
+    } else {
+      // Pure legacy peer (no identified active incarnation or reservations).
+      reclaimed = reclaim_prefill_reservations_locked(
+          instance_name,
+          /*matching_incarnation_id=*/std::nullopt,
+          /*exclude_incarnation_id=*/std::nullopt,
+          now,
+          /*tombstone_reservations=*/true,
+          /*reclaim_empty_incarnation=*/true,
+          &to_reset,
+          &to_release_admission);
+    }
+  }
+
+  if (needs_lookup) {
+    const PrefillLookupResult lookup = resolver(instance_name);
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    auto active_it = active_prefill_incarnations_.find(instance_name);
+    if (lookup.status == PrefillLookupStatus::kFound &&
+        !lookup.registration.incarnation_id.empty()) {
+      const PrefillRegistration& auth = lookup.registration;
+      if (active_it != active_prefill_incarnations_.end() &&
+          active_it->second.revision > 0 && auth.revision > 0 &&
+          auth.revision < active_it->second.revision) {
+        // Active already moved to a newer registration while lookup ran.
+      } else {
+        if (active_it == active_prefill_incarnations_.end()) {
+          active_prefill_incarnations_.emplace(instance_name, auth);
+        } else if (active_it->second.incarnation_id != auth.incarnation_id) {
+          retired_prefill_incarnations_[prefill_incarnation_key(
+              instance_name, active_it->second.incarnation_id)] =
+              now + kCancellationTombstoneTtl;
+          active_it->second = auth;
+        } else if (auth.revision > active_it->second.revision) {
+          active_it->second.revision = auth.revision;
+        }
+        // Keep the authoritative owner's reservations intact; reclaim only
+        // stale reservations from older/empty incarnations.
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/auth.incarnation_id,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+      }
+    } else if (lookup.status == PrefillLookupStatus::kNotFound) {
+      const bool active_unchanged =
+          (active_it == active_prefill_incarnations_.end()) ||
+          (observed_active.has_value() &&
+           active_it->second == *observed_active);
+      if (active_unchanged) {
+        if (active_it != active_prefill_incarnations_.end()) {
+          retired_prefill_incarnations_[prefill_incarnation_key(
+              instance_name, active_it->second.incarnation_id)] =
+              now + kCancellationTombstoneTtl;
+          active_prefill_incarnations_.erase(active_it);
+        }
+        reclaimed = reclaim_prefill_reservations_locked(
+            instance_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/std::nullopt,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+      }
+    } else {
+      // Etcd unavailable: do not evict live identified reservations.
+      reclaimed = reclaim_prefill_reservations_locked(
+          instance_name,
+          /*matching_incarnation_id=*/std::string(),
+          /*exclude_incarnation_id=*/std::nullopt,
+          now,
+          /*tombstone_reservations=*/true,
+          /*reclaim_empty_incarnation=*/true,
+          &to_reset,
+          &to_release_admission);
+    }
+  }
+
+  finish_reclaimed_reservations(to_reset, to_release_admission);
+  if (reclaimed > 0) {
+    LOG(WARNING) << "Reclaimed " << reclaimed
+                 << " waiting Decode KV reservation(s) from down Prefill "
+                    "instance="
+                 << instance_name << ", incarnation_id=" << incarnation_id;
+  }
+}
+
+void DisaggPDScheduler::reconcile_prefill_instances(
+    const std::unordered_map<std::string, PrefillRegistration>& live_peers,
+    int64_t snapshot_revision) {
+  std::vector<std::shared_ptr<Request>> to_reset;
+  std::vector<std::shared_ptr<Request>> to_release_admission;
+  std::vector<std::pair<std::string, PrefillRegistration>> needs_verify;
+  PrefillRegistrationResolver resolver;
+  size_t total_reclaimed = 0;
+
+  {
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    const absl::Time now = absl::Now();
+    prune_cancelled_reservations(now);
+    resolver = prefill_registration_resolver_;
+
+    for (const auto& [peer_name, live_reg] : live_peers) {
+      if (peer_name.empty() || live_reg.incarnation_id.empty()) {
+        continue;
+      }
+      auto active_it = active_prefill_incarnations_.find(peer_name);
+      if (active_it == active_prefill_incarnations_.end()) {
+        active_prefill_incarnations_.emplace(peer_name, live_reg);
+        total_reclaimed += reclaim_prefill_reservations_locked(
+            peer_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/live_reg.incarnation_id,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/false,
+            &to_reset,
+            &to_release_admission);
+      } else if (active_it->second.incarnation_id == live_reg.incarnation_id) {
+        if (live_reg.revision > active_it->second.revision) {
+          active_it->second.revision = live_reg.revision;
+        }
+      } else if (live_reg.revision > 0 &&
+                 (active_it->second.revision == 0 ||
+                  live_reg.revision > active_it->second.revision)) {
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            peer_name, active_it->second.incarnation_id)] =
+            now + kCancellationTombstoneTtl;
+        active_it->second = live_reg;
+        total_reclaimed += reclaim_prefill_reservations_locked(
+            peer_name,
+            /*matching_incarnation_id=*/std::nullopt,
+            /*exclude_incarnation_id=*/live_reg.incarnation_id,
+            now,
+            /*tombstone_reservations=*/true,
+            /*reclaim_empty_incarnation=*/true,
+            &to_reset,
+            &to_release_admission);
+      }
+    }
+
+    std::unordered_set<std::string> candidate_missing;
+    for (const auto& [peer_name, _] : active_prefill_incarnations_) {
+      if (!live_peers.contains(peer_name)) {
+        candidate_missing.insert(peer_name);
+      }
+    }
+    for (const auto& [peer_name, _] : instance_to_received_requests_map_) {
+      if (!live_peers.contains(peer_name)) {
+        candidate_missing.insert(peer_name);
+      }
+    }
+
+    for (const std::string& peer_name : candidate_missing) {
+      auto active_it = active_prefill_incarnations_.find(peer_name);
+      if (active_it != active_prefill_incarnations_.end()) {
+        if (snapshot_revision > 0 && active_it->second.revision > 0 &&
+            active_it->second.revision > snapshot_revision) {
+          continue;
+        }
+        if (active_it->second.revision == 0 && resolver) {
+          needs_verify.emplace_back(peer_name, active_it->second);
+          continue;
+        }
+        retired_prefill_incarnations_[prefill_incarnation_key(
+            peer_name, active_it->second.incarnation_id)] =
+            now + kCancellationTombstoneTtl;
+        active_prefill_incarnations_.erase(active_it);
+      }
+      total_reclaimed += reclaim_prefill_reservations_locked(
+          peer_name,
+          /*matching_incarnation_id=*/std::nullopt,
+          /*exclude_incarnation_id=*/std::nullopt,
+          now,
+          /*tombstone_reservations=*/true,
+          /*reclaim_empty_incarnation=*/true,
+          &to_reset,
+          &to_release_admission);
+    }
+  }
+
+  finish_reclaimed_reservations(to_reset, to_release_admission);
+
+  if (!needs_verify.empty() && resolver) {
+    for (const auto& [peer_name, observed] : needs_verify) {
+      const PrefillLookupResult lookup = resolver(peer_name);
+      if (lookup.status != PrefillLookupStatus::kNotFound) {
+        continue;
+      }
+      std::vector<std::shared_ptr<Request>> verified_reset;
+      std::vector<std::shared_ptr<Request>> verified_release;
+      {
+        std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+        const absl::Time now = absl::Now();
+        auto active_it = active_prefill_incarnations_.find(peer_name);
+        if (active_it != active_prefill_incarnations_.end() &&
+            active_it->second == observed) {
+          retired_prefill_incarnations_[prefill_incarnation_key(
+              peer_name, active_it->second.incarnation_id)] =
+              now + kCancellationTombstoneTtl;
+          active_prefill_incarnations_.erase(active_it);
+          total_reclaimed += reclaim_prefill_reservations_locked(
+              peer_name,
+              /*matching_incarnation_id=*/std::nullopt,
+              /*exclude_incarnation_id=*/std::nullopt,
+              now,
+              /*tombstone_reservations=*/true,
+              /*reclaim_empty_incarnation=*/true,
+              &verified_reset,
+              &verified_release);
+        }
+      }
+      finish_reclaimed_reservations(verified_reset, verified_release);
+    }
+  }
+
+  if (total_reclaimed > 0) {
+    LOG(WARNING) << "Reclaimed " << total_reclaimed
+                 << " stale waiting Decode KV reservation(s) during etcd watch "
+                    "resync at snapshot_revision="
+                 << snapshot_revision;
+  }
 }
 
 }  // namespace xllm

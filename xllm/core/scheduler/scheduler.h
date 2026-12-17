@@ -19,13 +19,36 @@ limitations under the License.
 #include <absl/time/time.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "framework/request/request.h"
 
 namespace xllm {
+
+struct PrefillRegistration {
+  std::string incarnation_id;
+  int64_t revision = 0;
+
+  bool operator==(const PrefillRegistration&) const = default;
+};
+
+enum class PrefillLookupStatus : int8_t {
+  kFound,
+  kNotFound,
+  kUnavailable,
+};
+
+struct PrefillLookupResult {
+  PrefillLookupStatus status = PrefillLookupStatus::kUnavailable;
+  PrefillRegistration registration;
+};
+
+using PrefillRegistrationResolver =
+    std::function<PrefillLookupResult(const std::string& /*instance_name*/)>;
 
 class SchedulerBase {
  public:
@@ -49,6 +72,25 @@ class SchedulerBase {
     ttft.clear();
     tbt.clear();
   }
+
+  // Etcd membership notifications for Prefill/Mix peers observed by Decode.
+  // `registration_revision` carries the monotonic etcd create_revision when
+  // available (> 0). When `seed_only` is true, the notification originates from
+  // an initial prefix snapshot and must not supersede an incarnation already
+  // observed through live watch events or RPCs.
+  virtual void on_prefill_instance_up(const std::string& /*instance_name*/,
+                                      const std::string& /*incarnation_id*/,
+                                      int64_t /*registration_revision*/ = 0,
+                                      bool /*seed_only*/ = false) {}
+  virtual void on_prefill_instance_down(const std::string& /*instance_name*/,
+                                        const std::string& /*incarnation_id*/,
+                                        int64_t /*revision*/ = 0) {}
+  // Reconciles Decode's view of Prefill/Mix peers against a fresh etcd
+  // snapshot (covering both PREFILL and MIX prefixes) after watch resync.
+  virtual void reconcile_prefill_instances(
+      const std::unordered_map<std::string, PrefillRegistration>&
+      /*live_peers*/,
+      int64_t /*snapshot_revision*/) {}
 };
 
 class Scheduler : public SchedulerBase {

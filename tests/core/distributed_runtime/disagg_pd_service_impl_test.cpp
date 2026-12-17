@@ -933,4 +933,165 @@ TEST_F(DisaggPDServiceImplTest,
          "rejection, not a retryable error";
 }
 
+TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
+  // Use a small KV pool (5 blocks -> 4 usable blocks after padding block 0) so
+  // we also exercise full-KV restart recovery when the departed incarnation
+  // fills 100% of Decode's blocks before the watch notification arrives.
+  FakeEngine engine(/*num_blocks=*/5, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .kv_cache_transfer_mode("PULL")
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+
+  class ReclaimOnScheduleScheduler final : public DisaggPDScheduler {
+   public:
+    ReclaimOnScheduleScheduler(Engine* engine, const Options& options)
+        : DisaggPDScheduler(engine, options, /*start_services=*/false) {}
+
+    bool reclaim_immediately = false;
+
+    bool decode_schedule(std::shared_ptr<Request>& request,
+                         const std::string& prefill_instance_name,
+                         const std::string& prefill_incarnation_id = {},
+                         int64_t prefill_registration_revision = 0) override {
+      const bool scheduled = DisaggPDScheduler::decode_schedule(
+          request,
+          prefill_instance_name,
+          prefill_incarnation_id,
+          prefill_registration_revision);
+      if (scheduled && reclaim_immediately) {
+        // Simulate an etcd DELETE callback reclaiming and resetting the
+        // request immediately after decode_schedule() publishes it.
+        on_prefill_instance_down(prefill_instance_name,
+                                 prefill_incarnation_id,
+                                 prefill_registration_revision + 1);
+      }
+      return scheduled;
+    }
+  };
+
+  ReclaimOnScheduleScheduler scheduler(&engine, options);
+  DisaggPDServiceImpl impl(&scheduler, &engine);
+
+  auto make_add_req = [](const std::string& req_id,
+                         const std::string& reservation_id,
+                         const std::string& prefill_name,
+                         const std::string& incarnation_id,
+                         int64_t revision,
+                         size_t num_tokens = 2) {
+    proto::DisaggRequests requests;
+    requests.set_prefill_name(prefill_name);
+    requests.set_prefill_incarnation_id(incarnation_id);
+    requests.set_prefill_registration_revision(revision);
+    proto::DisaggRequest* item = requests.add_reqs();
+    item->set_req_id(req_id);
+    item->set_reservation_id(reservation_id);
+    item->set_prompt("prompt");
+    for (size_t i = 0; i < num_tokens; ++i) {
+      item->add_prompt_tokens(static_cast<int32_t>(i + 1));
+    }
+    item->set_n(1);
+    item->set_best_of(1);
+    item->set_max_tokens(16);
+    item->set_max_context_len(64);
+    item->set_seq_capacity(64);
+    return requests;
+  };
+
+  // Fill all usable KV blocks (4 blocks of size 2 = 8 tokens; leave room for
+  // single-token reserve on idle rank -> 6 tokens uses 3 blocks + 1 reserve
+  // block, so a second request from inc-1 gets 404).
+  proto::DisaggRequests fill_req = make_add_req(
+      "req-fill", "resv-fill", "prefill-1", "inc-1", /*revision=*/10,
+      /*num_tokens=*/6);
+  proto::DisaggResponses fill_resp;
+  impl.decode_recv_new_requests(&fill_req, &fill_resp);
+  ASSERT_EQ(fill_resp.resps_size(), 1);
+  EXPECT_EQ(fill_resp.resps(0).status_code(), 200);
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 3u);
+
+  // Another request from the same inc-1 hits KV capacity (404 RETRY_LATER).
+  proto::DisaggRequests over_req = make_add_req(
+      "req-over", "resv-over", "prefill-1", "inc-1", /*revision=*/10,
+      /*num_tokens=*/4);
+  proto::DisaggResponses over_resp;
+  impl.decode_recv_new_requests(&over_req, &over_resp);
+  ASSERT_EQ(over_resp.resps_size(), 1);
+  EXPECT_EQ(over_resp.resps(0).status_code(), 404);
+
+  // Full-KV restart: inc-2 (higher revision=20) arrives directly on
+  // AddNewRequests before any watch/LinkInstance notification. Decode must
+  // reclaim inc-1's full KV BEFORE try_admit and return 200 immediately.
+  proto::DisaggRequests restart_req = make_add_req(
+      "req-restart", "resv-restart", "prefill-1", "inc-2", /*revision=*/20,
+      /*num_tokens=*/6);
+  proto::DisaggResponses restart_resp;
+  impl.decode_recv_new_requests(&restart_req, &restart_resp);
+  ASSERT_EQ(restart_resp.resps_size(), 1);
+  EXPECT_EQ(restart_resp.resps(0).status_code(), 200);
+  ASSERT_FALSE(restart_resp.resps(0).groups().empty());
+  EXPECT_EQ(restart_resp.resps(0).groups(0).ids_size(), 3);
+
+  // LinkInstance with a higher revision=30 reclaims inc-2's waiting KV.
+  proto::InstanceClusterInfo link_req;
+  link_req.set_instance_name("prefill-1");
+  link_req.set_dp_size(1);
+  link_req.set_kv_split_size(1);
+  link_req.set_incarnation_id("inc-3");
+  link_req.set_registration_revision(30);
+  proto::Status link_resp;
+  impl.link_instance(&link_req, &link_resp);
+  EXPECT_TRUE(link_resp.ok());
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+
+  // Late AddNewRequests carrying stale inc-1 is rejected BEFORE try_admit with
+  // 500 and leaks zero blocks.
+  proto::DisaggRequests stale_req = make_add_req(
+      "req-stale", "resv-stale", "prefill-1", "inc-1", /*revision=*/10);
+  proto::DisaggResponses stale_resp;
+  impl.decode_recv_new_requests(&stale_req, &stale_resp);
+  ASSERT_EQ(stale_resp.resps_size(), 1);
+  EXPECT_EQ(stale_resp.resps(0).status_code(), 500);
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+
+  // Response block snapshot must be built BEFORE decode_schedule() publishes:
+  // even if an etcd down callback immediately resets the request inside
+  // decode_schedule(), AddNewRequests returns 200 with intact block IDs and
+  // zero data race on kv_state().blocks().
+  scheduler.reclaim_immediately = true;
+  proto::DisaggRequests race_req = make_add_req(
+      "req-race", "resv-race", "prefill-1", "inc-3", /*revision=*/30,
+      /*num_tokens=*/4);
+  proto::DisaggResponses race_resp;
+  impl.decode_recv_new_requests(&race_req, &race_resp);
+  scheduler.reclaim_immediately = false;
+  ASSERT_EQ(race_resp.resps_size(), 1);
+  EXPECT_EQ(race_resp.resps(0).status_code(), 200);
+  ASSERT_FALSE(race_resp.resps(0).groups().empty());
+  EXPECT_EQ(race_resp.resps(0).groups(0).ids_size(), 2);
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+
+  // Fresh AddNewRequests carrying inc-4 (rev=40) succeeds, and UnlinkInstance
+  // carrying inc-4 releases its waiting KV.
+  proto::DisaggRequests fresh_req = make_add_req(
+      "req-4", "resv-4", "prefill-1", "inc-4", /*revision=*/40);
+  proto::DisaggResponses fresh_resp;
+  impl.decode_recv_new_requests(&fresh_req, &fresh_resp);
+  ASSERT_EQ(fresh_resp.resps_size(), 1);
+  EXPECT_EQ(fresh_resp.resps(0).status_code(), 200);
+  EXPECT_GT(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+
+  link_req.set_incarnation_id("inc-4");
+  link_req.set_registration_revision(40);
+  proto::Status unlink_resp;
+  impl.unlink_instance(&link_req, &unlink_resp);
+  EXPECT_TRUE(unlink_resp.ok());
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+}
+
 }  // namespace xllm

@@ -119,6 +119,25 @@ class XServiceClientTestPeer final {
       std::string* addr) {
     return client.with_master_stub(fn, addr);
   }
+
+  static void dispatch_prefill_watch_event(XServiceClient& client,
+                                           const std::string& key_prefix,
+                                           bool is_put,
+                                           const std::string& raw_key,
+                                           const std::string& payload,
+                                           const std::string& prev_raw_key,
+                                           const std::string& prev_payload,
+                                           uint64_t prefix_len,
+                                           int64_t event_revision = 0) {
+    client.handle_prefill_instance_event(key_prefix,
+                                         is_put,
+                                         raw_key,
+                                         payload,
+                                         prev_raw_key,
+                                         prev_payload,
+                                         prefix_len,
+                                         event_revision);
+  }
 };
 
 namespace {
@@ -278,6 +297,240 @@ TEST(XServiceClientLifecycleDeathTest, CancelsInitializationWaitingForMaster) {
       },
       ::testing::ExitedWithCode(0),
       ".*");
+}
+
+class RecordingPeerScheduler final : public SchedulerBase {
+ public:
+  struct UpEvent {
+    std::string instance_name;
+    std::string incarnation_id;
+    int64_t revision = 0;
+    bool seed_only = false;
+    bool operator==(const UpEvent&) const = default;
+  };
+  struct DownEvent {
+    std::string instance_name;
+    std::string incarnation_id;
+    int64_t revision = 0;
+    bool operator==(const DownEvent&) const = default;
+  };
+  struct ReconcileEvent {
+    std::unordered_map<std::string, PrefillRegistration> live_peers;
+    int64_t snapshot_revision = 0;
+  };
+
+  void step(const absl::Duration& /*timeout*/) override {}
+  void generate() override {}
+  void on_prefill_instance_up(const std::string& instance_name,
+                              const std::string& incarnation_id,
+                              int64_t registration_revision,
+                              bool seed_only) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    up_events_.push_back(
+        {instance_name, incarnation_id, registration_revision, seed_only});
+  }
+  void on_prefill_instance_down(const std::string& instance_name,
+                                const std::string& incarnation_id,
+                                int64_t revision) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    down_events_.push_back({instance_name, incarnation_id, revision});
+  }
+  void reconcile_prefill_instances(
+      const std::unordered_map<std::string, PrefillRegistration>& live_peers,
+      int64_t snapshot_revision) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reconcile_events_.push_back({live_peers, snapshot_revision});
+  }
+
+  std::vector<UpEvent> up_events() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return up_events_;
+  }
+  std::vector<DownEvent> down_events() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return down_events_;
+  }
+  std::vector<ReconcileEvent> reconcile_events() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reconcile_events_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<UpEvent> up_events_;
+  std::vector<DownEvent> down_events_;
+  std::vector<ReconcileEvent> reconcile_events_;
+};
+
+TEST(XServiceClientPrefillWatchTest,
+     SeedsActivePeersAndDispatchesWatchEvents) {
+  FakeRegistry registry;
+  etcd::SyncClient writer(registry.address());
+  const std::string prefill_json =
+      nlohmann::json{{"name", "127.0.0.1:8001"}, {"incarnation_id", "inc-p1"}}
+          .dump();
+  const std::string mix_json =
+      nlohmann::json{{"name", "127.0.0.1:8002"}, {"incarnation_id", "inc-m1"}}
+          .dump();
+  const auto p_put = writer.put(
+      std::string(etcd_schema::kPrefillInstancePrefix) + "127.0.0.1:8001",
+      prefill_json);
+  ASSERT_TRUE(p_put.is_ok());
+  const int64_t p1_rev = p_put.index();
+  const auto m_put = writer.put(
+      std::string(etcd_schema::kMixInstancePrefix) + "127.0.0.1:8002",
+      mix_json);
+  ASSERT_TRUE(m_put.is_ok());
+  const int64_t m1_rev = m_put.index();
+
+  auto client = XServiceClientTestPeer::make_client();
+  ASSERT_TRUE(client->init(registry.address(), "127.0.0.1:9000"));
+  EXPECT_FALSE(client->get_incarnation_id().empty());
+
+  // Authoritative etcd lookup returns exact incarnation and create_revision.
+  const PrefillLookupResult found_p1 =
+      client->lookup_prefill_registration("127.0.0.1:8001");
+  EXPECT_EQ(found_p1.status, PrefillLookupStatus::kFound);
+  EXPECT_EQ(found_p1.registration, (PrefillRegistration{"inc-p1", p1_rev}));
+  const PrefillLookupResult missing =
+      client->lookup_prefill_registration("127.0.0.1:8099");
+  EXPECT_EQ(missing.status, PrefillLookupStatus::kNotFound);
+
+  RecordingPeerScheduler scheduler;
+  client->set_scheduler(&scheduler);
+  const int64_t rev_before_watch = registry.current_revision();
+  client->watch_prefill_instances();
+
+  const auto seeded = scheduler.up_events();
+  ASSERT_EQ(seeded.size(), 2u);
+  auto has_seeded = [&](const RecordingPeerScheduler::UpEvent& expected) {
+    return std::find(seeded.begin(), seeded.end(), expected) != seeded.end();
+  };
+  EXPECT_TRUE(has_seeded(
+      {"127.0.0.1:8001", "inc-p1", p1_rev, /*seed_only=*/true}));
+  EXPECT_TRUE(has_seeded(
+      {"127.0.0.1:8002", "inc-m1", m1_rev, /*seed_only=*/true}));
+
+  // Verify watches start at snapshot_revision + 1 to eliminate snapshot/watch
+  // gaps.
+  auto wait_for_watches = [&](size_t min_prefill_watches) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+      size_t count = 0;
+      for (const auto& w : registry.recorded_watches()) {
+        if (w.key == etcd_schema::kPrefillInstancePrefix ||
+            w.key == etcd_schema::kMixInstancePrefix) {
+          ++count;
+        }
+      }
+      if (count >= min_prefill_watches) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  };
+  ASSERT_TRUE(wait_for_watches(2));
+  for (const auto& w : registry.recorded_watches()) {
+    if (w.key == etcd_schema::kPrefillInstancePrefix ||
+        w.key == etcd_schema::kMixInstancePrefix) {
+      EXPECT_EQ(w.start_revision, rev_before_watch + 1);
+    }
+  }
+
+  // Delete peer 8001 and drop active watch streams; XServiceClient must
+  // resync via reconcile_prefill_instances and re-watch from the new revision.
+  ASSERT_TRUE(
+      writer
+          .rm(std::string(etcd_schema::kPrefillInstancePrefix) +
+              "127.0.0.1:8001")
+          .is_ok());
+  const int64_t rev_after_delete = registry.current_revision();
+  registry.drop_active_watches();
+  const auto resync_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (scheduler.reconcile_events().empty() &&
+         std::chrono::steady_clock::now() < resync_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const auto reconciles = scheduler.reconcile_events();
+  ASSERT_FALSE(reconciles.empty());
+  EXPECT_GE(reconciles.back().snapshot_revision, rev_after_delete);
+  EXPECT_FALSE(reconciles.back().live_peers.contains("127.0.0.1:8001"));
+  ASSERT_TRUE(reconciles.back().live_peers.contains("127.0.0.1:8002"));
+  EXPECT_EQ(reconciles.back().live_peers.at("127.0.0.1:8002"),
+            (PrefillRegistration{"inc-m1", m1_rev}));
+  ASSERT_TRUE(wait_for_watches(4));
+  bool saw_resynced_watch = false;
+  for (const auto& w : registry.recorded_watches()) {
+    if (w.key == etcd_schema::kPrefillInstancePrefix &&
+        w.start_revision == rev_after_delete + 1) {
+      saw_resynced_watch = true;
+    }
+  }
+  EXPECT_TRUE(saw_resynced_watch);
+
+  // Simulated namespaced PUT and DELETE events with revisions.
+  const std::string ns_prefix = "cluster-a/";
+  XServiceClientTestPeer::dispatch_prefill_watch_event(
+      *client,
+      etcd_schema::kPrefillInstancePrefix,
+      /*is_put=*/true,
+      ns_prefix + etcd_schema::kPrefillInstancePrefix + "127.0.0.1:8003",
+      nlohmann::json{{"name", "127.0.0.1:8003"}, {"incarnation_id", "inc-p3"}}
+          .dump(),
+      /*prev_raw_key=*/"",
+      /*prev_payload=*/"",
+      ns_prefix.size(),
+      /*event_revision=*/100);
+  XServiceClientTestPeer::dispatch_prefill_watch_event(
+      *client,
+      etcd_schema::kPrefillInstancePrefix,
+      /*is_put=*/false,
+      ns_prefix + etcd_schema::kPrefillInstancePrefix + "127.0.0.1:8001",
+      /*payload=*/"",
+      /*prev_raw_key=*/"",
+      /*prev_payload=*/"",
+      ns_prefix.size(),
+      /*event_revision=*/101);
+  XServiceClientTestPeer::dispatch_prefill_watch_event(
+      *client,
+      etcd_schema::kMixInstancePrefix,
+      /*is_put=*/false,
+      /*raw_key=*/"",
+      /*payload=*/"",
+      ns_prefix + etcd_schema::kMixInstancePrefix + "127.0.0.1:8002",
+      mix_json,
+      ns_prefix.size(),
+      /*event_revision=*/102);
+
+  const auto ups = scheduler.up_events();
+  ASSERT_EQ(ups.size(), 3u);
+  EXPECT_EQ(ups[2], (RecordingPeerScheduler::UpEvent{
+                        "127.0.0.1:8003", "inc-p3", 100, /*seed_only=*/false}));
+  const auto downs = scheduler.down_events();
+  ASSERT_EQ(downs.size(), 2u);
+  EXPECT_EQ(downs[0],
+            (RecordingPeerScheduler::DownEvent{"127.0.0.1:8001", "", 101}));
+  EXPECT_EQ(downs[1], (RecordingPeerScheduler::DownEvent{
+                          "127.0.0.1:8002", "inc-m1", 102}));
+
+  // clear_scheduler detaches notifications cleanly.
+  client->clear_scheduler(&scheduler);
+  XServiceClientTestPeer::dispatch_prefill_watch_event(
+      *client,
+      etcd_schema::kPrefillInstancePrefix,
+      /*is_put=*/false,
+      std::string(etcd_schema::kPrefillInstancePrefix) + "127.0.0.1:8003",
+      "",
+      "",
+      "",
+      0,
+      103);
+  EXPECT_EQ(scheduler.down_events().size(), 2u);
+
+  client->shutdown();
 }
 
 }  // namespace

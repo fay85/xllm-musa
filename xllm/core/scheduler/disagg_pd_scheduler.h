@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <brpc/channel.h>
 
@@ -102,9 +103,21 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // prefill-2: for prefill send first token to decode
   virtual void prefill_send_first_generation();
 
+  // Verifies Prefill incarnation/revision before Decode KV admission. Reclaims
+  // stale waiting reservations from a superseded incarnation up front so a
+  // restarted peer can be admitted even when the old incarnation filled KV.
+  // Returns false when the incoming incarnation is retired, stale, or an
+  // unverified conflict with an active incarnation.
+  virtual bool prepare_prefill_reservation(
+      const std::string& prefill_instance_name,
+      const std::string& prefill_incarnation_id = {},
+      int64_t prefill_registration_revision = 0);
+
   // decode-1: for decode recveive new request from prefill
   virtual bool decode_schedule(std::shared_ptr<Request>& request,
-                               const std::string& prefill_instance_name);
+                               const std::string& prefill_instance_name,
+                               const std::string& prefill_incarnation_id = {},
+                               int64_t prefill_registration_revision = 0);
   // decode-2: for decode receive first token from prefill
   virtual bool decode_recv_first_generation(
       const std::string& req_id,
@@ -162,14 +175,31 @@ class DisaggPDScheduler : public ContinuousScheduler {
                      const std::vector<std::string>& addrs,
                      const std::vector<uint16_t>& ports,
                      const int32_t dp_size,
-                     const int32_t src_kv_split_size);
+                     const int32_t src_kv_split_size,
+                     const std::string& prefill_incarnation_id = {},
+                     int64_t prefill_registration_revision = 0);
 
   bool unlink_instance(const std::string& instance_name,
                        const std::vector<uint64_t>& cluster_ids,
                        const std::vector<std::string>& addrs,
                        const std::vector<uint16_t>& ports,
                        const int32_t dp_size,
-                       const int32_t src_kv_split_size);
+                       const int32_t src_kv_split_size,
+                       const std::string& prefill_incarnation_id = {},
+                       int64_t prefill_registration_revision = 0);
+
+  void on_prefill_instance_up(const std::string& instance_name,
+                              const std::string& incarnation_id,
+                              int64_t registration_revision = 0,
+                              bool seed_only = false) override;
+
+  void on_prefill_instance_down(const std::string& instance_name,
+                                const std::string& incarnation_id,
+                                int64_t revision = 0) override;
+
+  void reconcile_prefill_instances(
+      const std::unordered_map<std::string, PrefillRegistration>& live_peers,
+      int64_t snapshot_revision) override;
 
  protected:
   DisaggPDScheduler(Engine* engine,
@@ -241,12 +271,48 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // Caller holds received_request_map_mutex_.
   void prune_cancelled_reservations(absl::Time now);
 
+  // Returns waiting reservations whose TTL has elapsed without receiving
+  // FirstGeneration or ReleaseReservation.
+  void release_expired_waiting_reservations(absl::Time now = absl::Now());
   // Returns blocks held past their unsafe-transfer lease. Runs every scheduler
   // step so an expired lease is returned without waiting for new traffic.
-  void release_expired_kv_unsafe_leases();
+  void release_expired_kv_unsafe_leases(absl::Time now = absl::Now());
   // Caller holds received_request_map_mutex_; check and insertion must be
   // atomic with respect to release_reservation.
   bool is_cancelled_reservation(const Request& request);
+  bool is_cancelled_reservation_locked(const Request& request) const;
+  bool is_retired_prefill_incarnation_locked(
+      const std::string& instance_name,
+      const std::string& incarnation_id,
+      absl::Time now) const;
+  bool has_identified_waiting_reservations_locked(
+      const std::string& instance_name) const;
+  // Reclaims a single waiting reservation under received_request_map_mutex_.
+  bool reclaim_waiting_reservation_locked(
+      const std::string& req_id,
+      absl::Time now,
+      bool tombstone_reservation,
+      bool unsafe,
+      std::vector<std::shared_ptr<Request>>* to_reset,
+      std::vector<std::shared_ptr<Request>>* to_release_admission);
+  // Resets non-leased reclaimed requests and batch-releases DecodeAdmission
+  // reserve outside received_request_map_mutex_.
+  void finish_reclaimed_reservations(
+      const std::vector<std::shared_ptr<Request>>& to_reset,
+      const std::vector<std::shared_ptr<Request>>& to_release_admission);
+  bool observe_prefill_instance_up_internal(const std::string& instance_name,
+                                            const std::string& incarnation_id,
+                                            int64_t registration_revision,
+                                            bool seed_only);
+  size_t reclaim_prefill_reservations_locked(
+      const std::string& instance_name,
+      const std::optional<std::string>& matching_incarnation_id,
+      const std::optional<std::string>& exclude_incarnation_id,
+      absl::Time now,
+      bool tombstone_reservations,
+      bool reclaim_empty_incarnation,
+      std::vector<std::shared_ptr<Request>>* to_reset,
+      std::vector<std::shared_ptr<Request>>* to_release_admission);
 
   void do_permanent_rejection(const std::shared_ptr<Request>& request);
 
@@ -400,6 +466,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::vector<KvUnsafeLease> kv_unsafe_leases_;
   std::atomic<size_t> kv_unsafe_lease_holders_{0};
   std::atomic<size_t> reservation_waiting_requests_{0};
+  std::atomic<int64_t> next_waiting_reservation_sweep_ns_{0};
   // prefill_instance_name -> set of request_ids.
   // Used for bulk cleanup when a prefill instance is unlinked.
   std::unordered_map<std::string, std::unordered_set<std::string>>
@@ -408,6 +475,16 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // Used to efficiently remove a request from
   // instance_to_received_requests_map_ when the request is processed.
   std::unordered_map<std::string, std::string> request_to_instance_map_;
+  struct WaitingReservationMeta {
+    std::string prefill_incarnation_id;
+    absl::Time reserved_at;
+  };
+  std::unordered_map<std::string, WaitingReservationMeta>
+      waiting_reservation_meta_;
+  std::unordered_map<std::string, PrefillRegistration>
+      active_prefill_incarnations_;
+  std::unordered_map<std::string, absl::Time> retired_prefill_incarnations_;
+  PrefillRegistrationResolver prefill_registration_resolver_;
   std::mutex received_request_map_mutex_;
 
   // Lock for multi-threaded read-write latency metrics

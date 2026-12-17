@@ -31,6 +31,25 @@ limitations under the License.
 namespace xllm {
 
 using Callback = std::function<void(const etcd::Response&, const uint64_t&)>;
+using WatchDisconnectCallback = std::function<void(bool /*cancelled*/)>;
+
+struct EtcdEntry {
+  std::string key;
+  std::string value;
+  int64_t create_revision = 0;
+  int64_t mod_revision = 0;
+};
+
+struct EtcdPrefixSnapshot {
+  int64_t revision = 0;
+  std::vector<EtcdEntry> entries;
+};
+
+enum class EtcdLookupStatus : int8_t {
+  kFound,
+  kNotFound,
+  kError,
+};
 
 class EtcdClient {
  public:
@@ -44,7 +63,9 @@ class EtcdClient {
 
   void add_watch(const std::string& key_prefix,
                  Callback callback,
-                 bool recursive = true);
+                 bool recursive = true,
+                 int64_t from_revision = -1,
+                 WatchDisconnectCallback on_disconnect = nullptr);
 
   void remove_watch(const std::string& key_prefix);
 
@@ -52,7 +73,8 @@ class EtcdClient {
 
   bool register_instance(const std::string& key,
                          const std::string& value,
-                         const int ttl);
+                         const int ttl,
+                         int64_t* registration_revision = nullptr);
   // Removes the registration before the lease expires. A worker failure uses
   // this so remote watchdogs observe the missing key immediately.
   bool withdraw_registration(const std::string& key);
@@ -62,6 +84,11 @@ class EtcdClient {
 
   bool get_all_xservices(const std::string& key_prefix,
                          std::vector<std::string>* values);
+
+  bool get_prefix_snapshot(const std::string& key_prefix,
+                           EtcdPrefixSnapshot* snapshot);
+
+  EtcdLookupStatus get_entry(const std::string& key, EtcdEntry* entry);
 
  private:
   std::string namespaced_key(const std::string& logical_key) const;

@@ -21,6 +21,8 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -95,6 +97,11 @@ class DecodeAdmission final {
   // usage is over the threshold, or the rank cannot keep the decode reserve.
   // Serialized so concurrent RPCs cannot spend the same headroom.
   DecodeAdmissionResult admit(const std::shared_ptr<Request>& request);
+  // Releases reserve accounting for pending admission(s) whose blocks were
+  // returned or parked before reaching the scheduler (e.g. rejected, released,
+  // or reclaimed waiting reservations).
+  void release(const Request* request);
+  void release(std::span<const std::shared_ptr<Request>> requests);
 
   // ===== Scheduler thread =====
   void pause();
@@ -115,6 +122,10 @@ class DecodeAdmission final {
 
   // Drops pending admissions that ended or that `load` now owns.
   void prune_pending_locked(const DecodeRankLoad& load);
+  // Drops expired pending admissions and subtracts their reserve accounting.
+  void prune_expired_pending_locked();
+  // Releases a single entry by pointer under `mutex_`.
+  void release_one_locked(const Request* request);
 
   BlockManagerPool* block_manager_pool_;
   const Options options_;
@@ -124,7 +135,7 @@ class DecodeAdmission final {
   absl::Time paused_at_;
   std::vector<size_t> reserved_blocks_;
   std::vector<size_t> num_requests_;
-  std::vector<PendingAdmission> pending_;
+  std::unordered_map<const Request*, PendingAdmission> pending_;
 };
 
 }  // namespace xllm

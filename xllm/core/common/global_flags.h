@@ -198,6 +198,8 @@ DECLARE_bool(enable_disagg_pd);
 
 DECLARE_int32(disagg_pd_port);
 DECLARE_int32(pd_decode_admission_timeout_ms);
+DECLARE_int32(pd_reservation_ttl_seconds);
+DECLARE_int32(kv_unsafe_lease_seconds);
 
 DECLARE_string(instance_role);
 

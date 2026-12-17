@@ -49,6 +49,7 @@ class DisaggPDConfig final {
         {"enable_disagg_pd",
          "disagg_pd_port",
          "pd_decode_admission_timeout_ms",
+         "pd_reservation_ttl_seconds",
          "instance_role",
          "kv_cache_transfer_mode",
          "kv_unsafe_lease_seconds",
@@ -61,6 +62,13 @@ class DisaggPDConfig final {
   PROPERTY(int32_t, disagg_pd_port) = 7777;
 
   PROPERTY(int32_t, pd_decode_admission_timeout_ms) = 30000;
+
+  // Maximum time Decode holds a waiting KV reservation without receiving
+  // FirstGeneration before reclaiming it in PULL mode. Ignored in PUSH mode
+  // because a live Prefill may still issue RDMA writes to reused target
+  // blocks; PUSH relies on Prefill liveness/incarnation fencing and explicit
+  // ReleaseReservation. Zero disables TTL expiration.
+  PROPERTY(int32_t, pd_reservation_ttl_seconds) = 300;
 
   PROPERTY(std::string, instance_role) = "DEFAULT";
 

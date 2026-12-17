@@ -345,6 +345,31 @@ bool check_instance_name(const std::string& name) {
   return true;
 }
 
+void parse_prefill_registration_json(const std::string& json_text,
+                                     std::string* instance_name,
+                                     std::string* incarnation_id) {
+  if (json_text.empty()) {
+    return;
+  }
+  const nlohmann::json parsed =
+      nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return;
+  }
+  if (instance_name != nullptr && instance_name->empty()) {
+    const auto name_it = parsed.find("name");
+    if (name_it != parsed.end() && name_it->is_string()) {
+      *instance_name = name_it->get<std::string>();
+    }
+  }
+  if (incarnation_id != nullptr && incarnation_id->empty()) {
+    const auto inc_it = parsed.find("incarnation_id");
+    if (inc_it != parsed.end() && inc_it->is_string()) {
+      *incarnation_id = inc_it->get<std::string>();
+    }
+  }
+}
+
 bool add_provider_descriptor_to_registration(
     const proto::ProviderDescriptor& descriptor,
     nlohmann::json* registration,
@@ -447,11 +472,14 @@ bool XServiceClient::init(const std::string& etcd_addr,
     return false;
   }
   exited_.store(false, std::memory_order_release);
-  if (has_etcd_auth_user) {
-    etcd_client_ = std::make_unique<EtcdClient>(
-        etcd_addr, etcd_username, etcd_password, etcd_namespace);
-  } else {
-    etcd_client_ = std::make_unique<EtcdClient>(etcd_addr, etcd_namespace);
+  {
+    std::lock_guard<std::mutex> etcd_lock(etcd_client_mutex_);
+    if (has_etcd_auth_user) {
+      etcd_client_ = std::make_shared<EtcdClient>(
+          etcd_addr, etcd_username, etcd_password, etcd_namespace);
+    } else {
+      etcd_client_ = std::make_shared<EtcdClient>(etcd_addr, etcd_namespace);
+    }
   }
 
   // connect master xllm_service
@@ -520,7 +548,200 @@ bool XServiceClient::init(const std::string& etcd_addr,
 }
 
 void XServiceClient::set_scheduler(SchedulerBase* scheduler) {
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
   scheduler_ = scheduler;
+}
+
+void XServiceClient::clear_scheduler(SchedulerBase* expected) {
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (scheduler_ == expected) {
+    scheduler_ = nullptr;
+  }
+}
+
+void XServiceClient::watch_prefill_instances() {
+  {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (exited_.load() || !initialize_done_.load() || etcd_client_ == nullptr) {
+      return;
+    }
+    if (watch_resync_state_ == nullptr) {
+      watch_resync_state_ = std::make_shared<WatchResyncState>();
+    } else {
+      std::lock_guard<std::mutex> state_lock(watch_resync_state_->mutex);
+      watch_resync_state_->stopped = false;
+    }
+    if (prefill_watch_resync_thread_ == nullptr) {
+      prefill_watch_resync_thread_ = std::make_unique<std::thread>(
+          &XServiceClient::prefill_watch_resync_loop, this);
+    }
+  }
+  if (!sync_and_watch_prefill_instances(/*is_resync=*/false)) {
+    schedule_prefill_watch_resync();
+  }
+}
+
+bool XServiceClient::sync_and_watch_prefill_instances(bool is_resync) {
+  std::shared_ptr<EtcdClient> etcd;
+  std::shared_ptr<WatchResyncState> resync_state;
+  {
+    std::lock_guard<std::mutex> etcd_lock(etcd_client_mutex_);
+    etcd = etcd_client_;
+  }
+  if (etcd == nullptr || exited_.load() || !initialize_done_.load()) {
+    return false;
+  }
+  uint64_t watch_generation = 0;
+  {
+    resync_state = watch_resync_state_;
+    if (resync_state != nullptr) {
+      std::lock_guard<std::mutex> state_lock(resync_state->mutex);
+      if (resync_state->stopped) {
+        return false;
+      }
+      watch_generation = ++resync_state->generation;
+    }
+  }
+
+  constexpr const char* kPrefixes[2] = {etcd_schema::kPrefillInstancePrefix,
+                                        etcd_schema::kMixInstancePrefix};
+  EtcdPrefixSnapshot snapshots[2];
+  for (size_t i = 0; i < 2; ++i) {
+    if (exited_.load() ||
+        !etcd->get_prefix_snapshot(kPrefixes[i], &snapshots[i])) {
+      return false;
+    }
+  }
+
+  std::unordered_map<std::string, PrefillRegistration> live_peers;
+  int64_t min_snapshot_revision = 0;
+  for (size_t i = 0; i < 2; ++i) {
+    const std::string prefix(kPrefixes[i]);
+    if (snapshots[i].revision > 0 &&
+        (min_snapshot_revision == 0 ||
+         snapshots[i].revision < min_snapshot_revision)) {
+      min_snapshot_revision = snapshots[i].revision;
+    }
+    for (const EtcdEntry& entry : snapshots[i].entries) {
+      std::string peer_name;
+      if (entry.key.rfind(prefix, 0) == 0) {
+        peer_name = entry.key.substr(prefix.size());
+      }
+      std::string peer_incarnation;
+      parse_prefill_registration_json(
+          entry.value, &peer_name, &peer_incarnation);
+      if (peer_name.empty()) {
+        continue;
+      }
+      const int64_t reg_revision = entry.create_revision > 0
+                                       ? entry.create_revision
+                                       : entry.mod_revision;
+      auto it = live_peers.find(peer_name);
+      if (it == live_peers.end() || reg_revision >= it->second.revision) {
+        live_peers[peer_name] =
+            PrefillRegistration{std::move(peer_incarnation), reg_revision};
+      }
+    }
+  }
+
+  if (exited_.load()) {
+    return false;
+  }
+
+  if (is_resync) {
+    notify_reconcile_prefill_instances(live_peers, min_snapshot_revision);
+  } else {
+    for (const auto& [peer_name, reg] : live_peers) {
+      notify_prefill_instance_up(
+          peer_name, reg.incarnation_id, reg.revision, /*seed_only=*/true);
+    }
+  }
+
+  if (exited_.load()) {
+    return false;
+  }
+
+  for (size_t i = 0; i < 2; ++i) {
+    const std::string key_prefix(kPrefixes[i]);
+    const int64_t from_revision =
+        snapshots[i].revision > 0 ? snapshots[i].revision + 1 : -1;
+    WatchDisconnectCallback on_disconnect;
+    if (resync_state != nullptr) {
+      on_disconnect = [resync_state, watch_generation](bool cancelled) {
+        if (cancelled) {
+          return;
+        }
+        std::lock_guard<std::mutex> state_lock(resync_state->mutex);
+        if (resync_state->stopped ||
+            resync_state->generation != watch_generation) {
+          return;
+        }
+        resync_state->resync_requested = true;
+        resync_state->cv.notify_one();
+      };
+    }
+    etcd->add_watch(
+        key_prefix,
+        [this, key_prefix, watch_generation](const etcd::Response& response,
+                                             uint64_t prefix_len) {
+          handle_prefill_instances_watch(
+              key_prefix, watch_generation, response, prefix_len);
+        },
+        /*recursive=*/true,
+        from_revision,
+        std::move(on_disconnect));
+  }
+  return true;
+}
+
+void XServiceClient::schedule_prefill_watch_resync(
+    uint64_t expected_generation) {
+  auto resync_state = watch_resync_state_;
+  if (resync_state == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> state_lock(resync_state->mutex);
+  if (resync_state->stopped) {
+    return;
+  }
+  if (expected_generation != 0 &&
+      resync_state->generation != expected_generation) {
+    return;
+  }
+  resync_state->resync_requested = true;
+  resync_state->cv.notify_one();
+}
+
+void XServiceClient::prefill_watch_resync_loop() {
+  auto resync_state = watch_resync_state_;
+  if (resync_state == nullptr) {
+    return;
+  }
+  while (!exited_.load()) {
+    {
+      std::unique_lock<std::mutex> state_lock(resync_state->mutex);
+      resync_state->cv.wait(state_lock, [&] {
+        return resync_state->stopped || resync_state->resync_requested ||
+               exited_.load();
+      });
+      if (resync_state->stopped || exited_.load()) {
+        break;
+      }
+      resync_state->resync_requested = false;
+    }
+    LOG(WARNING) << "Resyncing etcd Prefill/Mix watch after stream interruption";
+    if (!sync_and_watch_prefill_instances(/*is_resync=*/true) &&
+        !exited_.load()) {
+      std::unique_lock<std::mutex> state_lock(resync_state->mutex);
+      resync_state->cv.wait_for(
+          state_lock, std::chrono::milliseconds(500), [&] {
+            return resync_state->stopped || exited_.load();
+          });
+      if (!resync_state->stopped && !exited_.load()) {
+        resync_state->resync_requested = true;
+      }
+    }
+  }
 }
 
 void XServiceClient::set_engine(Engine* engine) { engine_ = engine; }
@@ -567,6 +788,18 @@ void XServiceClient::stop_background_workers_locked() {
     exited_.store(true, std::memory_order_release);
   }
   kv_event_wait_cv_.notify_all();
+  if (watch_resync_state_ != nullptr) {
+    std::lock_guard<std::mutex> state_lock(watch_resync_state_->mutex);
+    watch_resync_state_->stopped = true;
+    watch_resync_state_->cv.notify_all();
+  }
+  if (etcd_client_ != nullptr) {
+    etcd_client_->stop_watch();
+  }
+  if (prefill_watch_resync_thread_ &&
+      prefill_watch_resync_thread_->joinable()) {
+    prefill_watch_resync_thread_->join();
+  }
   if (etcd_client_ != nullptr) {
     etcd_client_->stop_watch();
   }
@@ -588,6 +821,7 @@ void XServiceClient::stop_background_workers_locked() {
   heartbeat_thread_.reset();
   reconcile_thread_.reset();
   kv_event_thread_.reset();
+  prefill_watch_resync_thread_.reset();
 }
 
 void XServiceClient::shutdown() {
@@ -607,6 +841,7 @@ void XServiceClient::shutdown() {
     engine_state_builder_.reset();
     provider_descriptor_.reset();
     incarnation_id_.clear();
+    registration_revision_ = 0;
   }
   {
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -614,11 +849,18 @@ void XServiceClient::shutdown() {
     xservice_stubs_.clear();
     xservice_channels_.clear();
   }
-  etcd_client_.reset();
+  {
+    std::lock_guard<std::mutex> etcd_lock(etcd_client_mutex_);
+    etcd_client_.reset();
+  }
+  watch_resync_state_.reset();
   block_manager_pool_ = nullptr;
   one_shot_device_count_ = 0;
   one_shot_tp_size_ = 0;
-  scheduler_ = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(scheduler_mutex_);
+    scheduler_ = nullptr;
+  }
   engine_ = nullptr;
   kv_failed_commit_version_.reset();
   kv_failed_commit_error_.clear();
@@ -629,11 +871,73 @@ void XServiceClient::shutdown() {
 
 std::string XServiceClient::get_instance_name() { return instance_name_; }
 
-bool XServiceClient::register_instance_with_retry(const std::string& key,
-                                                  const std::string& value) {
+std::string XServiceClient::get_incarnation_id() const {
+  std::lock_guard<std::mutex> lock(registration_mutex_);
+  return incarnation_id_;
+}
+
+int64_t XServiceClient::get_registration_revision() const {
+  std::lock_guard<std::mutex> lock(registration_mutex_);
+  return registration_revision_;
+}
+
+PrefillLookupResult XServiceClient::lookup_prefill_registration(
+    const std::string& instance_name) {
+  PrefillLookupResult result;
+  if (instance_name.empty() || exited_.load() || !initialize_done_.load()) {
+    return result;
+  }
+  std::shared_ptr<EtcdClient> etcd;
+  {
+    std::lock_guard<std::mutex> etcd_lock(etcd_client_mutex_);
+    etcd = etcd_client_;
+  }
+  if (etcd == nullptr) {
+    return result;
+  }
+  bool saw_error = false;
+  bool found = false;
+  PrefillRegistration best;
+  for (const char* prefix : {etcd_schema::kPrefillInstancePrefix,
+                             etcd_schema::kMixInstancePrefix}) {
+    EtcdEntry entry;
+    const EtcdLookupStatus status =
+        etcd->get_entry(std::string(prefix) + instance_name, &entry);
+    if (status == EtcdLookupStatus::kFound) {
+      std::string parsed_name = instance_name;
+      std::string incarnation_id;
+      parse_prefill_registration_json(
+          entry.value, &parsed_name, &incarnation_id);
+      const int64_t revision = entry.create_revision > 0
+                                   ? entry.create_revision
+                                   : entry.mod_revision;
+      if (!found || revision >= best.revision) {
+        best = PrefillRegistration{std::move(incarnation_id), revision};
+        found = true;
+      }
+    } else if (status == EtcdLookupStatus::kError) {
+      saw_error = true;
+    }
+  }
+  if (found) {
+    result.status = PrefillLookupStatus::kFound;
+    result.registration = std::move(best);
+  } else if (!saw_error) {
+    result.status = PrefillLookupStatus::kNotFound;
+  }
+  return result;
+}
+
+bool XServiceClient::register_instance_with_retry(
+    const std::string& key,
+    const std::string& value,
+    int64_t* registration_revision) {
   for (int32_t retry_cnt = 0; retry_cnt <= 30 && !exited_.load(); ++retry_cnt) {
     if (etcd_client_->register_instance(
-            key, value, ::xllm::DistributedConfig::get_instance().etcd_ttl())) {
+            key,
+            value,
+            ::xllm::DistributedConfig::get_instance().etcd_ttl(),
+            registration_revision)) {
       return !exited_.load();
     }
     if (retry_cnt == 30) {
@@ -796,7 +1100,8 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
   // The lifecycle lock serializes membership changes. Request readers can
   // still use the last published snapshot while etcd is unavailable.
   const std::string value = registration.dump();
-  if (!register_instance_with_retry(key, value)) {
+  int64_t registered_revision = 0;
+  if (!register_instance_with_retry(key, value, &registered_revision)) {
     if (exited_.load()) {
       LOG(INFO) << "Instance registration cancelled during shutdown, key="
                 << key;
@@ -810,6 +1115,7 @@ void XServiceClient::register_instance(const InstanceInfo& instance_info) {
     std::lock_guard<std::mutex> lock(registration_mutex_);
     instance_name_ = registered_info.name;
     registration_key_ = key;
+    registration_revision_ = registered_revision;
     engine_state_builder_ = std::move(engine_state_builder);
     provider_descriptor_ = std::move(provider_descriptor);
     register_done_.store(true, std::memory_order_release);
@@ -833,6 +1139,7 @@ void XServiceClient::withdraw_instance_registration() {
   {
     std::lock_guard<std::mutex> lock(registration_mutex_);
     registration_key = registration_key_;
+    registration_revision_ = 0;
     register_done_.store(false, std::memory_order_release);
   }
   if (registration_key.empty() || etcd_client_ == nullptr) {
@@ -1109,8 +1416,16 @@ void XServiceClient::heartbeat() {
     if (!register_done_.load()) continue;
 
     const bool one_shot = one_shot_device_count_ > 0;
-    if (!one_shot && scheduler_ == nullptr) {
-      continue;
+    uint32_t waiting_requests_num = 0;
+    std::vector<int64_t> ttft;
+    std::vector<int64_t> tbt;
+    if (!one_shot) {
+      std::lock_guard<std::mutex> scheduler_lock(scheduler_mutex_);
+      if (scheduler_ == nullptr) {
+        continue;
+      }
+      waiting_requests_num = scheduler_->get_waiting_requests_num();
+      scheduler_->get_latency_metrics(ttft, tbt);
     }
 
     brpc::Controller cntl;
@@ -1129,7 +1444,7 @@ void XServiceClient::heartbeat() {
             block_manager_pool_->get_gpu_cache_usage_perc());
       }
       req.mutable_load_metrics()->set_waiting_requests_num(
-          scheduler_->get_waiting_requests_num());
+          waiting_requests_num);
     }
 
     std::shared_ptr<EngineStateBuilder> engine_state_builder;
@@ -1191,9 +1506,6 @@ void XServiceClient::heartbeat() {
     }
 
     if (!one_shot) {
-      std::vector<int64_t> ttft;
-      std::vector<int64_t> tbt;
-      scheduler_->get_latency_metrics(ttft, tbt);
       if (!ttft.empty()) {
         auto max_ttft = std::max_element(ttft.begin(), ttft.end());
         req.mutable_latency_metrics()->set_recent_max_ttft(*max_ttft);
@@ -1650,6 +1962,155 @@ void XServiceClient::handle_xservices_watch(const etcd::Response& response,
     } else if (event.event_type() == etcd::Event::EventType::DELETE_) {
       disconnect_xservice(service_addr);
     }
+  }
+}
+
+void XServiceClient::handle_prefill_instances_watch(
+    const std::string& key_prefix,
+    uint64_t watch_generation,
+    const etcd::Response& response,
+    const uint64_t& prefix_len) {
+  if (exited_.load()) {
+    return;
+  }
+  if (!response.is_ok() || response.compact_revision() > 0) {
+    LOG(WARNING) << "Etcd Prefill/Mix watch error or compaction on prefix="
+                 << key_prefix << ", error_code=" << response.error_code()
+                 << ", error_message=" << response.error_message()
+                 << ", compact_revision=" << response.compact_revision();
+    schedule_prefill_watch_resync(watch_generation);
+    return;
+  }
+  if (response.events().empty()) {
+    return;
+  }
+
+  for (const auto& event : response.events()) {
+    if (event.event_type() == etcd::Event::EventType::PUT) {
+      int64_t event_revision = 0;
+      if (event.has_kv()) {
+        event_revision = event.kv().created_index() > 0
+                             ? event.kv().created_index()
+                             : event.kv().modified_index();
+      }
+      if (event_revision <= 0) {
+        event_revision = response.index();
+      }
+      handle_prefill_instance_event(
+          key_prefix,
+          /*is_put=*/true,
+          event.has_kv() ? event.kv().key() : std::string(),
+          event.has_kv() ? event.kv().as_string() : std::string(),
+          /*prev_raw_key=*/"",
+          /*prev_payload=*/"",
+          prefix_len,
+          event_revision);
+    } else if (event.event_type() == etcd::Event::EventType::DELETE_) {
+      int64_t event_revision = 0;
+      if (event.has_kv() && event.kv().modified_index() > 0) {
+        event_revision = event.kv().modified_index();
+      } else if (response.index() > 0) {
+        event_revision = response.index();
+      } else if (event.has_prev_kv()) {
+        event_revision = event.prev_kv().modified_index();
+      }
+      handle_prefill_instance_event(
+          key_prefix,
+          /*is_put=*/false,
+          event.has_kv() ? event.kv().key() : std::string(),
+          event.has_kv() ? event.kv().as_string() : std::string(),
+          event.has_prev_kv() ? event.prev_kv().key() : std::string(),
+          event.has_prev_kv() ? event.prev_kv().as_string() : std::string(),
+          prefix_len,
+          event_revision);
+    }
+  }
+}
+
+void XServiceClient::handle_prefill_instance_event(
+    const std::string& key_prefix,
+    bool is_put,
+    const std::string& raw_key,
+    const std::string& payload,
+    const std::string& prev_raw_key,
+    const std::string& prev_payload,
+    uint64_t prefix_len,
+    int64_t event_revision) {
+  if (exited_.load()) {
+    return;
+  }
+  std::string logical_key;
+  std::string effective_payload;
+  if (is_put) {
+    if (raw_key.size() >= prefix_len) {
+      logical_key = raw_key.substr(prefix_len);
+    }
+    effective_payload = payload;
+  } else {
+    if (!prev_raw_key.empty() && prev_raw_key.size() >= prefix_len) {
+      logical_key = prev_raw_key.substr(prefix_len);
+    } else if (!raw_key.empty() && raw_key.size() >= prefix_len) {
+      logical_key = raw_key.substr(prefix_len);
+    }
+    effective_payload = !prev_payload.empty() ? prev_payload : payload;
+  }
+
+  std::string instance_name;
+  if (!logical_key.empty() && logical_key.rfind(key_prefix, 0) == 0) {
+    instance_name = logical_key.substr(key_prefix.size());
+  }
+  std::string incarnation_id;
+  parse_prefill_registration_json(
+      effective_payload, &instance_name, &incarnation_id);
+  if (instance_name.empty()) {
+    return;
+  }
+
+  if (is_put) {
+    notify_prefill_instance_up(instance_name, incarnation_id, event_revision);
+  } else {
+    notify_prefill_instance_down(instance_name, incarnation_id, event_revision);
+  }
+}
+
+void XServiceClient::notify_prefill_instance_up(
+    const std::string& instance_name,
+    const std::string& incarnation_id,
+    int64_t registration_revision,
+    bool seed_only) {
+  if (instance_name.empty() || exited_.load()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (scheduler_ != nullptr) {
+    scheduler_->on_prefill_instance_up(
+        instance_name, incarnation_id, registration_revision, seed_only);
+  }
+}
+
+void XServiceClient::notify_prefill_instance_down(
+    const std::string& instance_name,
+    const std::string& incarnation_id,
+    int64_t revision) {
+  if (instance_name.empty() || exited_.load()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (scheduler_ != nullptr) {
+    scheduler_->on_prefill_instance_down(
+        instance_name, incarnation_id, revision);
+  }
+}
+
+void XServiceClient::notify_reconcile_prefill_instances(
+    const std::unordered_map<std::string, PrefillRegistration>& live_peers,
+    int64_t snapshot_revision) {
+  if (exited_.load()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(scheduler_mutex_);
+  if (scheduler_ != nullptr) {
+    scheduler_->reconcile_prefill_instances(live_peers, snapshot_revision);
   }
 }
 

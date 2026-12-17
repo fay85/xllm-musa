@@ -83,11 +83,34 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   }
 
   ~FakeRegistry() override {
+    drop_active_watches();
     // Bound the shutdown: a leftover client stream must not hang the process
     // at exit.
     server_->Shutdown(std::chrono::system_clock::now() +
                       std::chrono::seconds(1));
     server_->Wait();
+  }
+
+  struct RecordedWatch {
+    std::string key;
+    int64_t start_revision = 0;
+  };
+
+  std::vector<RecordedWatch> recorded_watches() const {
+    std::lock_guard<std::mutex> lock(watch_mutex_);
+    return recorded_watches_;
+  }
+
+  void drop_active_watches() {
+    std::lock_guard<std::mutex> lock(watch_mutex_);
+    for (grpc::ServerContext* ctx : active_watch_contexts_) {
+      ctx->TryCancel();
+    }
+  }
+
+  int64_t current_revision() const {
+    std::lock_guard<std::mutex> lock(values_mutex_);
+    return revision_;
   }
 
   std::string address() const { return "http://" + endpoint_; }
@@ -99,7 +122,6 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   grpc::Status Range(grpc::ServerContext* /*unused*/,
                      const etcdserverpb::RangeRequest* request,
                      etcdserverpb::RangeResponse* response) override {
-    response->mutable_header()->set_revision(1);
     if (!request->range_end().empty()) {
       return scan_range(request, response);
     }
@@ -109,6 +131,10 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
         return grpc::Status(grpc::StatusCode::NOT_FOUND,
                             "The test master is unavailable.");
       }
+      {
+        std::lock_guard<std::mutex> lock(values_mutex_);
+        response->mutable_header()->set_revision(revision_);
+      }
       auto* value = response->add_kvs();
       value->set_key(master_key_);
       value->set_value(endpoint_);
@@ -116,6 +142,7 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       return grpc::Status::OK;
     }
     std::lock_guard<std::mutex> lock(values_mutex_);
+    response->mutable_header()->set_revision(revision_);
     const auto it = values_.find(request->key());
     if (it != values_.end()) {
       *response->add_kvs() = it->second;
@@ -131,11 +158,17 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       unsupported("write to the synthetic master entry");
     }
     std::lock_guard<std::mutex> lock(values_mutex_);
-    auto& value = values_[request->key()];
+    const int64_t rev = ++revision_;
+    auto [it, inserted] = values_.try_emplace(request->key());
+    auto& value = it->second;
     value.set_key(request->key());
     value.set_value(request->value());
     value.set_lease(request->lease());
-    response->mutable_header()->set_revision(1);
+    if (inserted) {
+      value.set_create_revision(rev);
+    }
+    value.set_mod_revision(rev);
+    response->mutable_header()->set_revision(rev);
     return grpc::Status::OK;
   }
 
@@ -144,8 +177,18 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       const etcdserverpb::DeleteRangeRequest* request,
       etcdserverpb::DeleteRangeResponse* response) override {
     std::lock_guard<std::mutex> lock(values_mutex_);
-    response->set_deleted(values_.erase(request->key()));
-    response->mutable_header()->set_revision(1);
+    const auto it = values_.find(request->key());
+    size_t deleted = 0;
+    if (it != values_.end()) {
+      if (request->prev_kv()) {
+        *response->add_prev_kvs() = it->second;
+      }
+      values_.erase(it);
+      deleted = 1;
+      ++revision_;
+    }
+    response->set_deleted(deleted);
+    response->mutable_header()->set_revision(revision_);
     return grpc::Status::OK;
   }
 
@@ -171,9 +214,11 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
           (compare.key() == master_key_ && master_visible());
       if (exists) {
         response->set_succeeded(false);
+        response->mutable_header()->set_revision(revision_);
         return grpc::Status::OK;
       }
     }
+    const int64_t rev = ++revision_;
     for (const auto& operation : request->success()) {
       if (!operation.has_request_put()) {
         unsupported("transaction operation other than put");
@@ -186,10 +231,12 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       value.set_key(put.key());
       value.set_value(put.value());
       value.set_lease(put.lease());
+      value.set_create_revision(rev);
+      value.set_mod_revision(rev);
       response->add_responses()->mutable_response_put();
     }
     response->set_succeeded(true);
-    response->mutable_header()->set_revision(1);
+    response->mutable_header()->set_revision(rev);
     return grpc::Status::OK;
   }
 
@@ -256,19 +303,46 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   // Only the watch creation acknowledgement is sent; no events are delivered,
   // so event-driven callbacks are not modelled.
   grpc::Status Watch(
-      grpc::ServerContext* /*unused*/,
+      grpc::ServerContext* context,
       grpc::ServerReaderWriter<etcdserverpb::WatchResponse,
                                etcdserverpb::WatchRequest>* stream) override {
+    {
+      std::lock_guard<std::mutex> lock(watch_mutex_);
+      active_watch_contexts_.push_back(context);
+    }
+    struct UnregisterContext {
+      FakeRegistry* self;
+      grpc::ServerContext* ctx;
+      ~UnregisterContext() {
+        std::lock_guard<std::mutex> lock(self->watch_mutex_);
+        self->active_watch_contexts_.erase(
+            std::remove(self->active_watch_contexts_.begin(),
+                        self->active_watch_contexts_.end(),
+                        ctx),
+            self->active_watch_contexts_.end());
+      }
+    } unregister{this, context};
+
     etcdserverpb::WatchRequest request;
     while (stream->Read(&request)) {
+      if (request.has_create_request()) {
+        std::lock_guard<std::mutex> lock(watch_mutex_);
+        recorded_watches_.push_back(
+            {request.create_request().key(),
+             request.create_request().start_revision()});
+      }
       etcdserverpb::WatchResponse response;
+      {
+        std::lock_guard<std::mutex> lock(values_mutex_);
+        response.mutable_header()->set_revision(revision_);
+      }
       response.set_created(true);
       response.set_watch_id(1);
       if (!stream->Write(response)) {
         break;
       }
     }
-    return grpc::Status::OK;
+    return context->IsCancelled() ? grpc::Status::CANCELLED : grpc::Status::OK;
   }
 
  private:
@@ -281,6 +355,7 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   grpc::Status scan_range(const etcdserverpb::RangeRequest* request,
                           etcdserverpb::RangeResponse* response) {
     std::lock_guard<std::mutex> lock(values_mutex_);
+    response->mutable_header()->set_revision(revision_);
     const bool serve_master =
         master_visible() && in_range(master_key_, request);
     std::vector<std::string> keys;
@@ -339,7 +414,11 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   std::string master_key_;
   std::unique_ptr<grpc::Server> server_;
   mutable std::mutex values_mutex_;
+  int64_t revision_ = 1;
   std::unordered_map<std::string, mvccpb::KeyValue> values_;
+  mutable std::mutex watch_mutex_;
+  std::vector<RecordedWatch> recorded_watches_;
+  std::vector<grpc::ServerContext*> active_watch_contexts_;
   std::atomic<int32_t> attempts_{0};
   std::promise<void> first_attempt_;
   tests::ScopedEnvironmentVariable no_grpc_proxy_guard_{"no_grpc_proxy"};

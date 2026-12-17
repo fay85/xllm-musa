@@ -552,6 +552,62 @@ TEST_F(PDDecodeSchedulerTest, AdmittedRequestKeepsReserveUntilScheduled) {
   probe->sequences()[0]->reset();
 }
 
+TEST_F(PDDecodeSchedulerTest,
+       ReclaimedOrExpiredPendingAdmissionRestoresReserveWithoutPublish) {
+  RestoreConfigGuard<int32_t> reserve_guard(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 8);
+  init_scheduler(/*block_size=*/2, /*speculative_tokens=*/0);
+
+  // 1) Explicit DecodeAdmission::release() when a waiting reservation is
+  // released restores headroom immediately without waiting for publish(), even
+  // while the caller still holds a shared_ptr<Request>.
+  auto reserved = reserve("reserved", /*rank=*/1, {11, 12});
+  auto probe = make_request({21, 22}, "probe");
+  probe->sequences()[0]->set_dp_rank(1);
+  EXPECT_EQ(scheduler_->try_admit(probe), DecodeAdmissionResult::RETRY_LATER);
+
+  ASSERT_TRUE(scheduler_->release_reservation(
+      reserved->request_id(), reserved->state().pd_reservation_id));
+  EXPECT_EQ(scheduler_->try_admit(probe), DecodeAdmissionResult::ADMITTED);
+  probe->sequences()[0]->reset();
+  probe.reset();
+  reserved.reset();
+
+  // 2) An admitted request dropped before publish() is reclaimed on the next
+  // tight-headroom admit().
+  auto orphan = make_request({31, 32}, "orphan");
+  orphan->sequences()[0]->set_dp_rank(1);
+  ASSERT_EQ(scheduler_->try_admit(orphan), DecodeAdmissionResult::ADMITTED);
+  auto probe2 = make_request({41, 42}, "probe-2");
+  probe2->sequences()[0]->set_dp_rank(1);
+  EXPECT_EQ(scheduler_->try_admit(probe2), DecodeAdmissionResult::RETRY_LATER);
+
+  orphan->sequences()[0]->reset();
+  orphan.reset();
+  EXPECT_EQ(scheduler_->try_admit(probe2), DecodeAdmissionResult::ADMITTED);
+  probe2->sequences()[0]->reset();
+  probe2.reset();
+
+  // 3) Batch reclamation via on_prefill_instance_down() releases reserve in one
+  // batch without waiting for publish().
+  auto batch_req = make_request({51, 52}, "batch-req");
+  batch_req->state().pd_reservation_id = "batch-resv";
+  batch_req->sequences()[0]->set_dp_rank(1);
+  ASSERT_EQ(scheduler_->try_admit(batch_req), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(
+      scheduler_->decode_schedule(batch_req, "prefill-batch", "inc-b", 10));
+  auto probe3 = make_request({61, 62}, "probe-3");
+  probe3->sequences()[0]->set_dp_rank(1);
+  EXPECT_EQ(scheduler_->try_admit(probe3), DecodeAdmissionResult::RETRY_LATER);
+  scheduler_->on_prefill_instance_down("prefill-batch", "inc-b", 11);
+  // Note: PDDecodeSchedulerTest uses PUSH mode by default, so physical blocks
+  // are leased while DecodeAdmission reserve is released immediately; once the
+  // lease expires the probe fits immediately without publish().
+  EXPECT_EQ(scheduler_->try_admit(probe3), DecodeAdmissionResult::ADMITTED);
+  probe3->sequences()[0]->reset();
+  batch_req->sequences()[0]->reset();
+}
+
 TEST_F(PDDecodeSchedulerTest, IdleRankKeepsRoomForNextMtpStep) {
   RestoreConfigGuard<int32_t> reserve_guard(
       SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 8);

@@ -35,6 +35,13 @@ DEFINE_int32(pd_decode_admission_timeout_ms,
              "Total time in milliseconds for Prefill to wait for Decode KV "
              "admission, including queueing and retries. Must be positive.");
 
+DEFINE_int32(pd_reservation_ttl_seconds,
+             300,
+             "Maximum time in seconds a Decode instance holds a waiting KV "
+             "reservation without receiving FirstGeneration before reclaiming "
+             "it in PULL mode; ignored in PUSH mode because a live sender may "
+             "still write reused blocks. 0 disables TTL expiration.");
+
 DEFINE_string(
     instance_role,
     "DEFAULT",
@@ -63,6 +70,7 @@ void DisaggPDConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_disagg_pd);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(disagg_pd_port);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(pd_decode_admission_timeout_ms);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(pd_reservation_ttl_seconds);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(instance_role);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(kv_cache_transfer_mode);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(kv_unsafe_lease_seconds);
@@ -74,6 +82,7 @@ void DisaggPDConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_disagg_pd);
   XLLM_CONFIG_ASSIGN_FROM_JSON(disagg_pd_port);
   XLLM_CONFIG_ASSIGN_FROM_JSON(pd_decode_admission_timeout_ms);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(pd_reservation_ttl_seconds);
   // instance role is different for prefill and decode instances, so we don't
   // need to assign it from json XLLM_CONFIG_ASSIGN_FROM_JSON(instance_role);
   XLLM_CONFIG_ASSIGN_FROM_JSON(kv_cache_transfer_mode);
@@ -90,6 +99,8 @@ void DisaggPDConfig::append_config_json(
       config_json, default_config, disagg_pd_port);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, pd_decode_admission_timeout_ms);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, pd_reservation_ttl_seconds);
   // we don't need to append it to config json for prefill and decode instances
   //  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
   //      config_json, default_config, instance_role);
@@ -113,6 +124,8 @@ void DisaggPDConfig::initialize() {
   }
   CHECK_GT(pd_decode_admission_timeout_ms(), 0)
       << "pd_decode_admission_timeout_ms must be positive";
+  CHECK_GE(pd_reservation_ttl_seconds(), 0)
+      << "pd_reservation_ttl_seconds must be non-negative";
   // A non-positive lease would return unsafely written blocks to the pool
   // immediately, silently disabling the protection.
   CHECK_GT(kv_unsafe_lease_seconds(), 0)
