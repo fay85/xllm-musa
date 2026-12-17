@@ -150,6 +150,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     if (is_output_rank_ && options_.device().is_privateuseone()) {
       torch::DeviceGuard guard(options_.device());
       audio_stream_ = std::make_unique<Stream>();
+      d2h_stream_ = std::make_unique<Stream>();
     }
 #endif
   }
@@ -480,15 +481,30 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
       return DiTForwardOutput();
     }
 
-    // Convert decoded video to RGB pixels.
-    video = torch::clamp(
-                video.to(torch::kFloat32) * pixel_std_ + pixel_mean_, 0.0, 1.0)
-                .mul_(255.0)
-                .permute({0, 2, 1, 3, 4})
-                .to(torch::kUInt8)
-                .contiguous();
+    video = postprocess_video_to_uint8(std::move(video));
 
 #if defined(USE_NPU)
+    torch::Tensor cpu_video;
+    if (d2h_stream_ != nullptr) {
+      Stream video_compute_stream(
+          c10_npu::getCurrentNPUStream(video.device().index()));
+      StreamEventPtr video_ready = video_compute_stream.record_event();
+      CHECK(video_ready != nullptr);
+      CHECK(d2h_stream_->wait_event(video_ready));
+      video.record_stream(d2h_stream_->get_stream()->unwrap());
+      cpu_video = torch::empty(video.sizes(),
+                               torch::TensorOptions()
+                                   .dtype(torch::kUInt8)
+                                   .device(torch::kCPU)
+                                   .pinned_memory(true));
+      CHECK_EQ(aclrtMemcpyAsync(cpu_video.data_ptr(),
+                                static_cast<size_t>(video.nbytes()),
+                                video.data_ptr(),
+                                static_cast<size_t>(video.nbytes()),
+                                ACL_MEMCPY_DEVICE_TO_HOST,
+                                d2h_stream_->get_stream()->stream()),
+               ACL_SUCCESS);
+    }
     if (audio_ready != nullptr) {
       CHECK(main_stream->wait_event(audio_ready));
       audio.record_stream(main_stream->get_stream()->unwrap());
@@ -500,7 +516,17 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     }
 
     DiTForwardOutput output;
+#if defined(USE_NPU)
+    if (d2h_stream_ != nullptr) {
+      CHECK_EQ(d2h_stream_->synchronize(), 0);
+      video.reset();
+      output.tensors = torch::chunk(cpu_video, /*chunks=*/1, /*dim=*/0);
+    } else {
+      output.tensors = torch::chunk(video, /*chunks=*/1, /*dim=*/0);
+    }
+#else
     output.tensors = torch::chunk(video, /*chunks=*/1, /*dim=*/0);
+#endif
     output.audio_tensors = torch::chunk(audio, /*chunks=*/1, /*dim=*/0);
     synchronize_tp_ranks();
     return output;
@@ -550,7 +576,7 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     }
 #endif
     if (is_video_vae_worker_) {
-      vae_->to(options_.device(), torch::kFloat32);
+      vae_->apply_reference_precision(options_.device());
     }
     if (is_tp_driver_) {
       audio_vae_->to(options_.device(), torch::kFloat32);
@@ -1901,9 +1927,27 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   AutoencoderKLMiniMaxH3Audio audio_vae_{nullptr};
   MiniMaxH3Scheduler scheduler_;
   MiniMaxH3Scheduler audio_scheduler_{/*shift=*/3.0};
+  torch::Tensor postprocess_video_to_uint8(torch::Tensor video) const {
+    // Permute [B, C, T, H, W] -> [B, T, C, H, W] in decoded dtype (BF16)
+    // before FP32 scaling to halve transpose memory traffic, then fuse
+    // affine scaling into one addcmul pass.
+    video = video.permute({0, 2, 1, 3, 4}).contiguous();
+    const torch::Tensor pixel_std_255 =
+        pixel_std_.view({1, 1, 3, 1, 1}) * 255.0f;
+    const torch::Tensor pixel_mean_255 =
+        pixel_mean_.view({1, 1, 3, 1, 1}) * 255.0f;
+    return torch::clamp(
+               torch::addcmul(
+                   pixel_mean_255, video.to(torch::kFloat32), pixel_std_255),
+               0.0,
+               255.0)
+        .to(torch::kUInt8);
+  }
+
 #if defined(USE_NPU)
   dit::DitRollingLoadManager rolling_transformer_;
   std::unique_ptr<Stream> audio_stream_;
+  std::unique_ptr<Stream> d2h_stream_;
 #endif
 };
 TORCH_MODULE(MiniMaxH3Pipeline);

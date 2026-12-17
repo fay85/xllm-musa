@@ -514,8 +514,14 @@ inline torch::Tensor apply_rotary(const torch::Tensor& hidden_states,
   const int64_t rotary_dim = cos.size(-1);
   torch::Tensor rotary =
       hidden_states.slice(/*dim=*/-1, /*start=*/0, rotary_dim);
-  const torch::Tensor rotary_cos = cos.to(hidden_states.scalar_type());
-  const torch::Tensor rotary_sin = sin.to(hidden_states.scalar_type());
+  const torch::Tensor rotary_cos =
+      cos.scalar_type() == hidden_states.scalar_type()
+          ? cos
+          : cos.to(hidden_states.scalar_type());
+  const torch::Tensor rotary_sin =
+      sin.scalar_type() == hidden_states.scalar_type()
+          ? sin
+          : sin.to(hidden_states.scalar_type());
 #if defined(USE_NPU)
   rotary = at_npu::native::custom_ops::npu_rotary_mul(
       rotary, rotary_cos, rotary_sin, /*rotary_mode=*/"half");
@@ -556,19 +562,27 @@ class AttentionImpl final : public torch::nn::Module {
                         const torch::Tensor& sin) {
     const int64_t batch_size = hidden_states.size(0);
     const int64_t sequence_length = hidden_states.size(1);
-    std::vector<torch::Tensor> qkv =
-        to_qkv_->forward(hidden_states).chunk(/*chunks=*/3, /*dim=*/-1);
+    torch::Tensor qkv_proj = to_qkv_->forward(hidden_states);
+    std::vector<torch::Tensor> qkv = qkv_proj.chunk(/*chunks=*/3, /*dim=*/-1);
     torch::Tensor query =
-        qkv[0].view({batch_size, sequence_length, heads_, head_dim_});
+        qkv[0]
+            .view({batch_size, sequence_length, heads_, head_dim_})
+            .contiguous();
     torch::Tensor key =
-        qkv[1].view({batch_size, sequence_length, heads_, head_dim_});
+        qkv[1]
+            .view({batch_size, sequence_length, heads_, head_dim_})
+            .contiguous();
     torch::Tensor value =
-        qkv[2].view({batch_size, sequence_length, heads_, head_dim_});
+        qkv[2]
+            .view({batch_size, sequence_length, heads_, head_dim_})
+            .contiguous();
+    qkv.clear();
+    qkv_proj.reset();
 #if defined(USE_NPU)
     query = kernel::npu::rms_norm(
-        query.contiguous(), qk_norm_weight_, norm_eps_, /*mode=*/"rmsnorm");
+        query, qk_norm_weight_, norm_eps_, /*mode=*/"rmsnorm");
     key = kernel::npu::rms_norm(
-        key.contiguous(), qk_norm_weight_, norm_eps_, /*mode=*/"rmsnorm");
+        key, qk_norm_weight_, norm_eps_, /*mode=*/"rmsnorm");
 #else
     query =
         minimax_h3::H3RMSNormImpl::rms_norm(query, torch::Tensor(), norm_eps_);
@@ -580,7 +594,7 @@ class AttentionImpl final : public torch::nn::Module {
     const auto results = at_npu::native::custom_ops::npu_fusion_attention(
         query,
         key,
-        value.contiguous(),
+        value,
         heads_,
         /*input_layout=*/"BSND",
         /*pse=*/torch::nullopt,
@@ -767,6 +781,10 @@ class TransformerBlockImpl final : public torch::nn::Module {
     scale2_ = register_parameter("scale2", torch::zeros({hidden_size}));
   }
 
+  torch::ScalarType weight_scalar_type() const {
+    return norm1_weight_.scalar_type();
+  }
+
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const torch::Tensor& cos,
                         const torch::Tensor& sin) {
@@ -901,13 +919,18 @@ class ViTDecoder3dImpl final : public torch::nn::Module {
         register_tokens_.expand({batch_size, -1, -1});
     torch::Tensor class_token = torch::zeros_like(hidden_states.slice(1, 0, 1));
     hidden_states =
-        torch::cat({hidden_states, register_tokens, class_token}, 1);
+        torch::cat({hidden_states, register_tokens, class_token}, /*dim=*/1);
+    const torch::ScalarType block_dtype =
+        blocks_[0]->as<TransformerBlock>()->weight_scalar_type();
+    if (hidden_states.scalar_type() != block_dtype) {
+      hidden_states = hidden_states.to(block_dtype);
+    }
 
     const std::array<int64_t, 5> rotary_shape = {
         batch_size, latent_channels_, num_frames, height, width};
     if (!rotary_cos_.defined() || rotary_shape_ != rotary_shape ||
         rotary_cos_.device() != latent.device() ||
-        rotary_dtype_ != latent.scalar_type()) {
+        rotary_dtype_ != block_dtype) {
       torch::NoGradGuard no_grad;
       torch::TensorOptions position_options =
           torch::TensorOptions().dtype(torch::kFloat32).device(latent.device());
@@ -938,17 +961,23 @@ class ViTDecoder3dImpl final : public torch::nn::Module {
       torch::Tensor suffix = torch::zeros(
           {batch_size, register_tokens_count_ + 1, 3}, position_options);
       position_ids = torch::cat({position_ids, suffix}, 1);
-      std::tie(rotary_cos_, rotary_sin_) = rope_->forward(position_ids);
+      auto [cos_fp32, sin_fp32] = rope_->forward(position_ids);
+      rotary_cos_ = cos_fp32.to(block_dtype).contiguous();
+      rotary_sin_ = sin_fp32.to(block_dtype).contiguous();
       rotary_shape_ = rotary_shape;
-      rotary_dtype_ = latent.scalar_type();
+      rotary_dtype_ = block_dtype;
     }
     for (size_t layer = 0; layer < blocks_->size(); ++layer) {
       hidden_states = blocks_[layer]->as<TransformerBlock>()->forward(
           hidden_states, rotary_cos_, rotary_sin_);
     }
+    hidden_states = hidden_states.slice(/*dim=*/1, /*start=*/0, num_patches);
+    const torch::ScalarType out_dtype = norm_out_->weight.scalar_type();
+    if (hidden_states.scalar_type() != out_dtype) {
+      hidden_states = hidden_states.to(out_dtype);
+    }
     hidden_states = norm_out_->forward(hidden_states);
     hidden_states = proj_out_->forward(hidden_states);
-    hidden_states = hidden_states.slice(1, 0, num_patches);
     hidden_states = hidden_states.view({batch_size,
                                         num_frames,
                                         height,
@@ -1018,6 +1047,21 @@ class ViTDecoder3dImpl final : public torch::nn::Module {
         << "weight is not loaded for " << prefix + "proj_out.weight";
     CHECK(is_proj_out_bias_loaded_)
         << "bias is not loaded for " << prefix + "proj_out.bias";
+  }
+
+  // Keep input projection, register tokens, and 3D RoPE frequency synthesis in
+  // FP32 while executing ViTDecoder3d blocks and output projection in BF16.
+  void apply_reference_precision(const torch::Device& device) {
+    rope_->to(device, torch::kFloat32);
+    proj_in_->to(device, torch::kFloat32);
+    if (register_tokens_.defined()) {
+      register_tokens_.set_data(register_tokens_.to(device, torch::kFloat32));
+    }
+    blocks_->to(device, torch::kBFloat16);
+    norm_out_->to(device, torch::kBFloat16);
+    proj_out_->to(device, torch::kBFloat16);
+    rotary_cos_ = torch::Tensor();
+    rotary_sin_ = torch::Tensor();
   }
 
  private:
@@ -1226,6 +1270,13 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
     decoder_->verify_loaded_weights(prefix + "decoder.");
   }
 
+  void apply_reference_precision(const torch::Device& device) {
+    encoder_->to(device, torch::kFloat32);
+    quant_conv_->to(device, torch::kFloat32);
+    post_quant_conv_->to(device, torch::kFloat32);
+    decoder_->apply_reference_precision(device);
+  }
+
   const std::vector<double>& latents_mean() const { return latents_mean_; }
   const std::vector<double>& latents_std() const { return latents_std_; }
   int64_t latent_channels() const { return latent_channels_; }
@@ -1236,7 +1287,7 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
 
  private:
   static constexpr int64_t kEncodeTileBatchSize = 2;
-  static constexpr int64_t kDecodeTileBatchSize = 2;
+  static constexpr int64_t kDecodeTileBatchSize = 6;
 
   void prepare_normalization_tensors(const torch::Device& device) {
     if (pixel_mean_tensor_.defined() && pixel_mean_tensor_.device() == device) {
