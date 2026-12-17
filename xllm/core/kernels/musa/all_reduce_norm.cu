@@ -783,6 +783,16 @@ void tp_all_reduce_gemma_rms_norm_quant_out(
   CHECK(input.scalar_type() == torch::kBFloat16);
   CHECK(input.size(1) > 0 && input.size(1) <= 8192 && input.size(1) % 128 == 0);
   CHECK(input.size(0) > 0 && input.size(0) <= INT32_MAX / input.size(1));
+  CHECK_EQ(residual.device(), input.device());
+  CHECK_EQ(residual_out.device(), input.device());
+  CHECK_EQ(output_q.device(), input.device());
+  CHECK_EQ(output_s.device(), input.device());
+  CHECK_EQ(weight.device(), input.device());
+  CHECK(residual.scalar_type() == torch::kBFloat16);
+  CHECK(residual_out.scalar_type() == torch::kBFloat16);
+  CHECK(output_q.scalar_type() == torch::kFloat8_e4m3fn);
+  CHECK(output_s.scalar_type() == torch::kFloat32);
+  CHECK(weight.scalar_type() == torch::kBFloat16);
   CHECK(residual.sizes() == input.sizes() && residual.is_contiguous());
   CHECK(residual_out.sizes() == input.sizes() && residual_out.is_contiguous());
   CHECK(output_q.sizes() == input.sizes() && output_q.is_contiguous());
@@ -795,6 +805,8 @@ void tp_all_reduce_gemma_rms_norm_quant_out(
   CHECK_EQ(reinterpret_cast<uintptr_t>(residual.data_ptr()) % 16, 0);
   CHECK_EQ(reinterpret_cast<uintptr_t>(residual_out.data_ptr()) % 16, 0);
   CHECK_EQ(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16, 0);
+  CHECK_EQ(
+      reinterpret_cast<uintptr_t>(output_q.data_ptr()) % alignof(Fp8Packet), 0);
 
   RankData data{};
   const RankData* registered_data = nullptr;
@@ -846,6 +858,8 @@ void tp_all_reduce_gemma_rms_norm_quant_out(
   }
   __mt_bfloat16* normed_bf16_ptr = nullptr;
   if (normed_bf16_out.has_value() && normed_bf16_out->defined()) {
+    CHECK_EQ(normed_bf16_out->device(), input.device());
+    CHECK(normed_bf16_out->scalar_type() == torch::kBFloat16);
     CHECK(normed_bf16_out->sizes() == input.sizes() &&
           normed_bf16_out->is_contiguous());
     CHECK_EQ(reinterpret_cast<uintptr_t>(normed_bf16_out->data_ptr()) % 16, 0);

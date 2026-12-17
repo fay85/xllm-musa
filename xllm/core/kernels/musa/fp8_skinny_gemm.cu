@@ -17,6 +17,8 @@ limitations under the License.
 #include <c10/cuda/CUDAGuard.h>
 #include <musa_bf16.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 
 #include "core/kernels/musa/musa_ops_api.h"
@@ -204,14 +206,25 @@ bool is_16b_aligned(const torch::Tensor& tensor) {
   return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignof(uint4) == 0;
 }
 
-bool is_mp31_device() {
-  static const bool mp31 = [] {
-    int32_t device = 0;
-    C10_CUDA_CHECK(cudaGetDevice(&device));
-    cudaDeviceProp prop;
-    C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-    return prop.major == 3 && prop.minor == 1;
-  }();
+bool is_mp31_device(c10::DeviceIndex device_index) {
+  if (device_index < 0) {
+    return false;
+  }
+  constexpr int32_t kMaxCachedDevices = 64;
+  // 0 = uncached, 1 = false, 2 = true.
+  static std::array<std::atomic<uint8_t>, kMaxCachedDevices> cache{};
+  if (device_index < kMaxCachedDevices) {
+    const uint8_t cached = cache[device_index].load(std::memory_order_acquire);
+    if (cached != 0) {
+      return cached == 2;
+    }
+  }
+  cudaDeviceProp prop;
+  C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
+  const bool mp31 = (prop.major == 3 && prop.minor == 1);
+  if (device_index < kMaxCachedDevices) {
+    cache[device_index].store(mp31 ? 2 : 1, std::memory_order_release);
+  }
   return mp31;
 }
 
@@ -222,6 +235,15 @@ bool fp8_skinny_gemm_supported(const torch::Tensor& a,
                                const torch::Tensor& a_scale,
                                const torch::Tensor& b_scale,
                                const torch::Tensor& out) {
+  if (!a.defined() || !b.defined() || !a_scale.defined() ||
+      !b_scale.defined() || !out.defined() || !a.device().is_privateuseone() ||
+      !b.device().is_privateuseone() || !a_scale.device().is_privateuseone() ||
+      !b_scale.device().is_privateuseone() ||
+      !out.device().is_privateuseone() || a.device() != b.device() ||
+      a.device() != a_scale.device() || a.device() != b_scale.device() ||
+      a.device() != out.device()) {
+    return false;
+  }
   if (a.dim() != 2 || b.dim() != 2 || a_scale.dim() != 2 ||
       b_scale.dim() != 2 || out.dim() != 2) {
     return false;
@@ -246,7 +268,7 @@ bool fp8_skinny_gemm_supported(const torch::Tensor& a,
          out.size(1) == cols && a.is_contiguous() && b.is_contiguous() &&
          a_scale.is_contiguous() && b_scale.is_contiguous() &&
          out.is_contiguous() && is_16b_aligned(a) && is_16b_aligned(b) &&
-         cols >= kMinCols && is_mp31_device();
+         cols >= kMinCols && is_mp31_device(a.device().index());
 }
 
 void fp8_skinny_gemm(const torch::Tensor& a,

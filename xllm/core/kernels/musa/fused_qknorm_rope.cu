@@ -1314,9 +1314,35 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
     std::optional<torch::Tensor> k_cache,
     std::optional<torch::Tensor> v_cache,
     std::optional<torch::Tensor> slot_mapping) {
+  CHECK(qkv.defined() && positions.defined() && q_weight.defined() &&
+        k_weight.defined() && cos_sin_cache.defined());
+  CHECK(qkv.device().is_privateuseone());
+  CHECK_EQ(positions.device(), qkv.device());
+  CHECK_EQ(q_weight.device(), qkv.device());
+  CHECK_EQ(k_weight.device(), qkv.device());
+  CHECK_EQ(cos_sin_cache.device(), qkv.device());
   CHECK(qkv.dim() == 2);
   CHECK(qkv.is_contiguous());
   CHECK(qkv.scalar_type() == torch::kBFloat16);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(qkv.data_ptr()) % 16, 0);
+  CHECK_EQ(q_weight.dim(), 1);
+  CHECK_EQ(k_weight.dim(), 1);
+  CHECK_EQ(q_weight.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(k_weight.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(q_weight.size(0), head_dim);
+  CHECK_EQ(k_weight.size(0), head_dim);
+  if (q_weight.is_contiguous()) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(q_weight.data_ptr()) % 16, 0);
+  }
+  if (k_weight.is_contiguous()) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(k_weight.data_ptr()) % 16, 0);
+  }
+  CHECK_EQ(cos_sin_cache.dim(), 2);
+  CHECK_EQ(cos_sin_cache.size(1), rotary_dim);
+  if (cos_sin_cache.scalar_type() == torch::kBFloat16 &&
+      cos_sin_cache.is_contiguous()) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr()) % 16, 0);
+  }
   const bool is_1d_positions = (positions.dim() == 1);
   if (is_1d_positions) {
     CHECK_EQ(positions.size(0), qkv.size(0));
@@ -1346,21 +1372,22 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
   const int64_t total_heads_per_token = qkv.size(1) / head_dim;
   CHECK(total_heads_per_token >= k_head_offset + 2 * num_heads_k);
 
-  const auto fp8_opts = qkv.options().dtype(torch::kFloat8_e4m3fn);
-  torch::Tensor q_fp8 =
-      torch::empty({num_tokens, num_heads_q * head_dim}, fp8_opts);
-  torch::Tensor kv_fp8 =
-      torch::empty({num_tokens, 2 * num_heads_k * head_dim}, fp8_opts);
-  if (num_tokens == 0) {
-    return std::make_tuple(q_fp8, kv_fp8);
-  }
+  const bool has_k_cache = k_cache.has_value() && k_cache->defined();
+  const bool has_v_cache = v_cache.has_value() && v_cache->defined();
+  const bool has_slot_mapping =
+      slot_mapping.has_value() && slot_mapping->defined();
+  CHECK((has_k_cache == has_v_cache) && (has_k_cache == has_slot_mapping))
+      << "fused_qk_norm_partial_mrope_fp8 requires k_cache, v_cache, and "
+         "slot_mapping to either all be provided or all be omitted";
 
   uint8_t* k_cache_ptr = nullptr;
   uint8_t* v_cache_ptr = nullptr;
   bool scatter_i64 = false;
   const void* slots_ptr = nullptr;
-  if (k_cache.has_value() && v_cache.has_value() && slot_mapping.has_value() &&
-      k_cache->defined() && v_cache->defined() && slot_mapping->defined()) {
+  if (has_k_cache) {
+    CHECK_EQ(k_cache->device(), qkv.device());
+    CHECK_EQ(v_cache->device(), qkv.device());
+    CHECK_EQ(slot_mapping->device(), qkv.device());
     CHECK(k_cache->scalar_type() == torch::kFloat8_e4m3fn);
     CHECK(v_cache->scalar_type() == torch::kFloat8_e4m3fn);
     CHECK(k_cache->is_contiguous() && v_cache->is_contiguous());
@@ -1368,6 +1395,8 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
     CHECK(k_cache->sizes() == v_cache->sizes());
     CHECK(k_cache->size(2) == num_heads_k);
     CHECK(k_cache->size(3) == head_dim);
+    CHECK_EQ(reinterpret_cast<uintptr_t>(k_cache->data_ptr()) % 16, 0);
+    CHECK_EQ(reinterpret_cast<uintptr_t>(v_cache->data_ptr()) % 16, 0);
     CHECK(slot_mapping->dim() == 1);
     CHECK(slot_mapping->is_contiguous());
     CHECK(slot_mapping->size(0) >= num_tokens);
@@ -1388,6 +1417,15 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
     }
   }
 
+  const auto fp8_opts = qkv.options().dtype(torch::kFloat8_e4m3fn);
+  torch::Tensor q_fp8 =
+      torch::empty({num_tokens, num_heads_q * head_dim}, fp8_opts);
+  torch::Tensor kv_fp8 =
+      torch::empty({num_tokens, 2 * num_heads_k * head_dim}, fp8_opts);
+  if (num_tokens == 0) {
+    return std::make_tuple(q_fp8, kv_fp8);
+  }
+
   const torch::Tensor cos_sin_contig =
       cos_sin_cache.scalar_type() == torch::kBFloat16 &&
               cos_sin_cache.is_contiguous()
@@ -1397,6 +1435,9 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
       q_weight.is_contiguous() ? q_weight : q_weight.contiguous();
   const torch::Tensor k_w_contig =
       k_weight.is_contiguous() ? k_weight : k_weight.contiguous();
+  CHECK_EQ(reinterpret_cast<uintptr_t>(cos_sin_contig.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(q_w_contig.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(k_w_contig.data_ptr()) % 16, 0);
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(qkv));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();

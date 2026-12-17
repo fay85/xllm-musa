@@ -775,14 +775,14 @@ __global__ void __launch_bounds__(MaxGroupsPerBlock* kThreadsPerGroup)
                         int32_t hidden_dim_num_groups,
                         int32_t groups_per_block,
                         int64_t row_stride) {
-  const int64_t row_idx = static_cast<int64_t>(blockIdx.y);
+  const int64_t row_idx = static_cast<int64_t>(blockIdx.x);
   if (row_idx >= row_count) {
     return;
   }
 
   const int32_t thread_idx = static_cast<int32_t>(threadIdx.x);
   const int32_t group_idx =
-      static_cast<int32_t>(blockIdx.x) * groups_per_block +
+      static_cast<int32_t>(blockIdx.y) * groups_per_block +
       thread_idx / kThreadsPerGroup;
   const int32_t lane = thread_idx % kThreadsPerGroup;
   if (group_idx >= hidden_dim_num_groups) {
@@ -1154,8 +1154,9 @@ std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const dim3 grid(static_cast<unsigned int>(group_tiles),
-                  static_cast<unsigned int>(num_rows));
+  CHECK_LE(group_tiles, 65535);
+  const dim3 grid(static_cast<unsigned int>(num_rows),
+                  static_cast<unsigned int>(group_tiles));
   const unsigned int threads =
       static_cast<unsigned int>(groups_per_block * kThreadsPerGroup);
   if (use_eager_tile) {

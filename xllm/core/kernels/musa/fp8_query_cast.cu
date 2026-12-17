@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <numeric>
 #include <tuple>
 
 #include "core/kernels/musa/musa_kernel_utils.h"
@@ -178,15 +179,21 @@ __global__ void gather_fp8_paged_kv_contiguous_kernel(
     int64_t page_size,
     int64_t token_elems,
     int64_t page_elems,
+    int64_t align_blocks,
+    int64_t max_padded_blocks,
     bool vec16_aligned) {
   const int32_t total_kv = seqused_k[0];
   const int64_t active_blocks =
       total_kv > 0
           ? (static_cast<int64_t>(total_kv) + page_size - 1) / page_size
           : 0;
-  // MP31 FP8 TME FMHA uses TileN=128 (2 blocks of page_size=64). Zero any
-  // trailing odd 64-token pad block so 0 * NaN cannot occur in P @ V.
-  const int64_t padded_blocks = ((active_blocks + 1) / 2) * 2;
+  // MP31 FP8 TME FMHA uses TileN=128, so pad active blocks up to a multiple
+  // of align_blocks (= lcm(page_size, 128) / page_size) and zero trailing pad
+  // slots so 0 * NaN cannot occur in P @ V.
+  const int64_t rounded_blocks =
+      ((active_blocks + align_blocks - 1) / align_blocks) * align_blocks;
+  const int64_t padded_blocks =
+      rounded_blocks < max_padded_blocks ? rounded_blocks : max_padded_blocks;
   for (int64_t logical_block = static_cast<int64_t>(blockIdx.x);
        logical_block < padded_blocks;
        logical_block += static_cast<int64_t>(gridDim.x)) {
@@ -445,11 +452,18 @@ dequant_fp8_paged_kv_to_bf16(const torch::Tensor& k_cache,
   CHECK(k_cache.defined() && v_cache.defined() && page_table.defined() &&
         seqused_k.defined());
   CHECK(k_cache.device().is_privateuseone());
+  CHECK_EQ(v_cache.device(), k_cache.device());
+  CHECK_EQ(page_table.device(), k_cache.device());
+  CHECK_EQ(seqused_k.device(), k_cache.device());
   CHECK_EQ(k_cache.dim(), 4);
+  CHECK_GT(k_cache.size(1), 0);
   CHECK_EQ(k_cache.sizes(), v_cache.sizes());
   CHECK_EQ(k_cache.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK_EQ(page_table.dim(), 2);
+  CHECK_EQ(page_table.scalar_type(), torch::kInt32);
+  CHECK_EQ(seqused_k.scalar_type(), torch::kInt32);
+  CHECK_GE(seqused_k.numel(), 1);
   CHECK_EQ(page_table.size(0), 1)
       << "dequant_fp8_paged_kv_to_bf16 supports single-sequence prefill";
   CHECK(k_cache.is_contiguous() && v_cache.is_contiguous() &&
@@ -514,11 +528,18 @@ std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
   CHECK(k_cache.defined() && v_cache.defined() && page_table.defined() &&
         seqused_k.defined());
   CHECK(k_cache.device().is_privateuseone());
+  CHECK_EQ(v_cache.device(), k_cache.device());
+  CHECK_EQ(page_table.device(), k_cache.device());
+  CHECK_EQ(seqused_k.device(), k_cache.device());
   CHECK_EQ(k_cache.dim(), 4);
+  CHECK_GT(k_cache.size(1), 0);
   CHECK_EQ(k_cache.sizes(), v_cache.sizes());
   CHECK_EQ(k_cache.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK_EQ(v_cache.scalar_type(), torch::kFloat8_e4m3fn);
   CHECK_EQ(page_table.dim(), 2);
+  CHECK_EQ(page_table.scalar_type(), torch::kInt32);
+  CHECK_EQ(seqused_k.scalar_type(), torch::kInt32);
+  CHECK_GE(seqused_k.numel(), 1);
   CHECK_EQ(page_table.size(0), 1)
       << "gather_fp8_paged_kv_contiguous supports single-sequence prefill";
   CHECK(k_cache.is_contiguous() && v_cache.is_contiguous() &&
@@ -532,10 +553,13 @@ std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
   const int64_t page_table_cols = page_table.size(1);
   const int64_t scratch_blocks = std::max<int64_t>(
       1, std::min<int64_t>(page_table_cols, total_pool_blocks));
-  // Round up to an even number of 64-token pages so the contiguous scratch
-  // length is always a multiple of 128 tokens for MP31 FP8 TME FMHA.
-  const int64_t scratch_blocks_even = ((scratch_blocks + 1) / 2) * 2;
-  const int64_t total_tokens = scratch_blocks_even * page_size;
+  // Round up to a multiple of lcm(page_size, 128) / page_size so the
+  // contiguous scratch length is always a multiple of 128 tokens for MP31
+  // FP8 TME FMHA.
+  const int64_t align_blocks = 128 / std::gcd(page_size, int64_t{128});
+  const int64_t scratch_blocks_aligned =
+      ((scratch_blocks + align_blocks - 1) / align_blocks) * align_blocks;
+  const int64_t total_tokens = scratch_blocks_aligned * page_size;
 
   const auto fp8_opts = k_cache.options().dtype(torch::kFloat8_e4m3fn);
   torch::Tensor k_contig =
@@ -552,9 +576,9 @@ std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
       (reinterpret_cast<uintptr_t>(k_contig.data_ptr()) % 16 == 0) &&
       (reinterpret_cast<uintptr_t>(v_contig.data_ptr()) % 16 == 0);
 
-  CHECK_GT(scratch_blocks_even, 0);
+  CHECK_GT(scratch_blocks_aligned, 0);
   CHECK_LE(page_table_cols, total_pool_blocks);
-  const int64_t grid_blocks = std::min<int64_t>(scratch_blocks_even, 65535);
+  const int64_t grid_blocks = std::min<int64_t>(scratch_blocks_aligned, 65535);
   CHECK_LE(grid_blocks, 65535);
   const dim3 grid(static_cast<uint32_t>(grid_blocks));
   gather_fp8_paged_kv_contiguous_kernel<<<grid,
@@ -572,6 +596,8 @@ std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
       page_size,
       token_elems,
       page_elems,
+      align_blocks,
+      scratch_blocks_aligned,
       vec16_aligned);
   check_musa_kernel_launch("gather_fp8_paged_kv_contiguous");
   return {std::move(k_contig), std::move(v_contig)};

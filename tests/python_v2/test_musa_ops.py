@@ -694,3 +694,333 @@ def test_musa_executor_supports_unscaled_fp8_kv_cache(monkeypatch: pytest.Monkey
 
     assert not _make_executor({"main": _UnsupportedModel()}).supports_unscaled_fp8_kv_cache()
     assert not _make_executor({"main": qwen_model, "other": _UnsupportedModel()}).supports_unscaled_fp8_kv_cache()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fused_swiglu_quant_fp8_large_rows() -> None:
+    """Verify fused_swiglu_quant_fp8 launches and matches ref when num_rows > 65535."""
+    dev = torch.device("musa", 0)
+    torch.manual_seed(11)
+    num_rows = 65536
+    gu = torch.randn(num_rows, 256, dtype=torch.bfloat16, device=dev) * 0.5
+    oq, os_ = torch.ops.xllm_ops.fused_swiglu_quant_fp8(gu, 128)
+    assert oq.shape == (num_rows, 128) and oq.dtype == torch.float8_e4m3fn
+    assert os_.shape == (num_rows, 1) and os_.dtype == torch.float32
+    assert torch.isfinite(os_).all()
+    for row in (0, 65535):
+        deq = oq[row].float() * os_[row].float()
+        g_part, u_part = gu[row].chunk(2, dim=-1)
+        ref = torch.nn.functional.silu(g_part.float()) * u_part.float()
+        assert torch.nn.functional.cosine_similarity(deq, ref, dim=0).item() > 0.995
+
+
+def _assert_check_aborts(body: str) -> None:
+    import subprocess
+    import sys
+
+    script = "import torch, torch_musa, xllm_export\n" + body
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert proc.returncode != 0, f"Expected CHECK abort, exited 0. stderr={proc.stderr}"
+    assert "Check failed:" in proc.stderr, f"Expected glog Check failed message, got: {proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_gather_fp8_paged_kv_contiguous_page_sizes_and_validation() -> None:
+    """Verify 128-token TileN alignment for non-64 page sizes and input validation."""
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention, Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.fp8_linear import MusaFP8RowParallelLinear
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(12)
+    kv_heads, hd = 2, 256
+    for page_size, seqused in ((16, 37), (32, 70)):
+        num_blocks = 8
+        k_cache = (torch.randn(num_blocks, page_size, kv_heads, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        v_cache = (torch.randn(num_blocks, page_size, kv_heads, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        active_blocks = (seqused + page_size - 1) // page_size
+        page_table = torch.tensor([[5, 2, 7, 1][:active_blocks]], dtype=torch.int32, device=dev)
+        seqused_k = torch.tensor([seqused], dtype=torch.int32, device=dev)
+        k_contig, v_contig = torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k_cache, v_cache, page_table, seqused_k)
+        assert k_contig.shape[1] % 128 == 0 and k_contig.shape[1] >= seqused
+        assert v_contig.shape == k_contig.shape
+        blocks_flat_k = torch.cat([k_cache[b] for b in page_table[0].tolist()], dim=0)[:seqused]
+        blocks_flat_v = torch.cat([v_cache[b] for b in page_table[0].tolist()], dim=0)[:seqused]
+        torch.testing.assert_close(k_contig[0, :seqused].float(), blocks_flat_k.float(), rtol=0, atol=0)
+        torch.testing.assert_close(v_contig[0, :seqused].float(), blocks_flat_v.float(), rtol=0, atol=0)
+        assert (k_contig[0, seqused:].view(torch.uint8) == 0).all()
+        assert (v_contig[0, seqused:].view(torch.uint8) == 0).all()
+
+    # Invalid dtype / device / empty seqused_k must fail CHECK
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "k64 = torch.zeros(4, 64, 2, 256, dtype=torch.float8_e4m3fn, device=dev)\n"
+        "v64 = torch.zeros_like(k64)\n"
+        "pt_ok = torch.zeros(1, 2, dtype=torch.int32, device=dev)\n"
+        "sq_ok = torch.tensor([10], dtype=torch.int32, device=dev)\n"
+    )
+    _assert_check_aborts(
+        setup + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok.to(torch.int64), sq_ok)\n"
+    )
+    _assert_check_aborts(
+        setup + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok, sq_ok.to(torch.int64))\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok, torch.empty(0, dtype=torch.int32, device=dev))\n"
+    )
+    _assert_check_aborts(setup + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok.cpu(), sq_ok)\n")
+
+    # _can_use_contiguous_fp8_prefill guard checks page_size 128-alignment and metadata dtypes
+    k64 = torch.zeros(4, 64, kv_heads, hd, dtype=torch.float8_e4m3fn, device=dev)
+    v64 = torch.zeros_like(k64)
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["full_attention"],
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+        }
+    )
+    rotary = PartialRotaryEmbedding(256, 64, 4096, 10000000.0, torch.bfloat16, dev)
+    attn = Qwen3_5Attention(cfg, 0, torch.bfloat16, dev, rotary)
+    attn.o_proj = MusaFP8RowParallelLinear(
+        attn.o_proj,
+        (
+            torch.zeros(cfg.hidden_size, attn.q_size, dtype=torch.float8_e4m3fn, device=dev),
+            torch.ones(cfg.hidden_size // 128, attn.q_size // 128, dtype=torch.float32, device=dev),
+        ),
+    )
+    gate = torch.empty(8, attn.q_size, dtype=torch.bfloat16, device=dev)
+    meta_ok = PagedAttentionMetadata(
+        caches={0: (k64, v64)},
+        slot_mapping=torch.arange(8, dtype=torch.int32, device=dev),
+        block_table=torch.zeros(1, 2, dtype=torch.int32, device=dev),
+        kv_seq_lens=torch.tensor([8], dtype=torch.int32, device=dev),
+        cu_seqlens=torch.tensor([0, 8], dtype=torch.int32, device=dev),
+        query_lengths=(8,),
+        kv_lengths=(8,),
+        max_query_len=8,
+        max_seq_len=8,
+        is_prefill=True,
+        is_graph=False,
+    )
+    assert attn._can_use_contiguous_fp8_prefill(meta_ok, k64, gate)
+    k48 = torch.zeros(4, 48, kv_heads, hd, dtype=torch.float8_e4m3fn, device=dev)
+    assert not attn._can_use_contiguous_fp8_prefill(meta_ok, k48, gate)
+    meta_bad_bt = PagedAttentionMetadata(
+        caches={0: (k64, v64)},
+        slot_mapping=meta_ok.slot_mapping,
+        block_table=meta_ok.block_table.to(torch.int64),
+        kv_seq_lens=meta_ok.kv_seq_lens,
+        cu_seqlens=meta_ok.cu_seqlens,
+        query_lengths=(8,),
+        kv_lengths=(8,),
+        max_query_len=8,
+        max_seq_len=8,
+        is_prefill=True,
+        is_graph=False,
+    )
+    assert not attn._can_use_contiguous_fp8_prefill(meta_bad_bt, k64, gate)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fused_qk_norm_partial_mrope_fp8_validation_and_guards() -> None:
+    """Verify fused_qk_norm_partial_mrope_fp8 rejects partial cache args, bad dtypes, and unaligned slices."""
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention, Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "t, nq, nkv, hd, rdim, eps = 4, 12, 2, 256, 64, 1e-6\n"
+        "cols = (2 * nq + 2 * nkv) * hd\n"
+        "qkv = torch.randn(t, cols, dtype=torch.bfloat16, device=dev)\n"
+        "qw = torch.randn(hd, dtype=torch.bfloat16, device=dev)\n"
+        "kw = torch.randn(hd, dtype=torch.bfloat16, device=dev)\n"
+        "cos_sin = torch.randn(32, rdim, dtype=torch.bfloat16, device=dev)\n"
+        "pos = torch.arange(t, dtype=torch.int64, device=dev)\n"
+        "kc = torch.zeros(2, 64, nkv, hd, dtype=torch.float8_e4m3fn, device=dev)\n"
+        "vc = torch.zeros_like(kc)\n"
+        "slots = torch.arange(t, dtype=torch.int32, device=dev)\n"
+    )
+    # Partial optional cache arguments (both non-empty and empty) must fail CHECK
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv, nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos, 2 * nq, [], False, kc, vc, None)\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv[:0], nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos[:0], 2 * nq, [], False, kc, None, slots)\n"
+    )
+    # Wrong weight dtype / cos_sin shape / unaligned qkv slice must fail CHECK
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv, nq, nkv, hd, rdim, eps, qw.float(), kw, cos_sin, pos, 2 * nq, [], False, None, None, None)\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv, nq, nkv, hd, rdim, eps, qw, kw, cos_sin[:, : rdim // 2], pos, 2 * nq, [], False, None, None, None)\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "flat = torch.randn(t * cols + 16, dtype=torch.bfloat16, device=dev); qkv_u = flat[1 : 1 + t * cols].view(t, cols); torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv_u, nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos, 2 * nq, [], False, None, None, None)\n"
+    )
+
+    # _can_use_fp8_kv_path checks 16B alignment and cos_sin_cache shape
+    dev = torch.device("musa", 0)
+    t, nq, nkv, hd, rdim = 4, 12, 2, 256, 64
+    cols = (2 * nq + 2 * nkv) * hd
+    qkv = torch.randn(t, cols, dtype=torch.bfloat16, device=dev)
+    pos = torch.arange(t, dtype=torch.int64, device=dev)
+    kc = torch.zeros(2, 64, nkv, hd, dtype=torch.float8_e4m3fn, device=dev)
+    vc = torch.zeros_like(kc)
+    slots = torch.arange(t, dtype=torch.int32, device=dev)
+    flat_qkv = torch.randn(t * cols + 16, dtype=torch.bfloat16, device=dev)
+    qkv_unaligned = flat_qkv[1 : 1 + t * cols].view(t, cols)
+    assert qkv_unaligned.is_contiguous() and qkv_unaligned.data_ptr() % 16 != 0
+
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 1,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["full_attention"],
+        }
+    )
+    rotary = PartialRotaryEmbedding(hd, rdim, 32, 10000000.0, torch.bfloat16, dev)
+    attn = Qwen3_5Attention(cfg, 0, torch.bfloat16, dev, rotary)
+    meta = PagedAttentionMetadata(
+        caches={0: (kc, vc)},
+        slot_mapping=slots,
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=dev),
+        kv_seq_lens=torch.tensor([t], dtype=torch.int32, device=dev),
+        cu_seqlens=torch.tensor([0, t], dtype=torch.int32, device=dev),
+        query_lengths=(t,),
+        kv_lengths=(t,),
+        max_query_len=t,
+        max_seq_len=t,
+        is_prefill=True,
+        is_graph=False,
+    )
+    assert attn._can_use_fp8_kv_path(qkv, pos, meta, kc, vc, True)
+    assert not attn._can_use_fp8_kv_path(qkv_unaligned, pos, meta, kc, vc, True)
+    flat_kc = torch.zeros(kc.numel() + 16, dtype=torch.uint8, device=dev)
+    kc_unaligned = flat_kc[1 : 1 + kc.numel()].view(torch.float8_e4m3fn).view_as(kc)
+    assert not attn._can_use_fp8_kv_path(qkv, pos, meta, kc_unaligned, vc, True)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fp8_skinny_gemm_device_validation() -> None:
+    """Verify fp8_skinny_gemm rejects CPU/cross-device tensors and checks target device props."""
+    dev0 = torch.device("musa", 0)
+    a = (torch.randn(2, 5120, dtype=torch.bfloat16, device=dev0) * 0.1).to(torch.float8_e4m3fn)
+    b = (torch.randn(65536, 5120, dtype=torch.bfloat16, device=dev0) * 0.1).to(torch.float8_e4m3fn)
+    a_s = torch.ones(2, 40, dtype=torch.float32, device=dev0)
+    b_s = torch.ones(512, 40, dtype=torch.float32, device=dev0)
+    out = torch.empty(2, 65536, dtype=torch.bfloat16, device=dev0)
+
+    with pytest.raises(NotImplementedError):
+        torch.ops.xllm_ops.fp8_skinny_gemm(a.cpu(), b.cpu(), a_s.cpu(), b_s.cpu(), out.cpu())
+
+    setup = (
+        "dev0 = torch.device('musa', 0)\n"
+        "a = torch.zeros(2, 5120, dtype=torch.float8_e4m3fn, device=dev0)\n"
+        "b = torch.zeros(65536, 5120, dtype=torch.float8_e4m3fn, device=dev0)\n"
+        "a_s = torch.ones(2, 40, dtype=torch.float32, device=dev0)\n"
+        "b_s = torch.ones(512, 40, dtype=torch.float32, device=dev0)\n"
+        "out = torch.empty(2, 65536, dtype=torch.bfloat16, device=dev0)\n"
+    )
+    _assert_check_aborts(setup + "torch.ops.xllm_ops.fp8_skinny_gemm(a, b.cpu(), a_s, b_s, out)\n")
+
+    if torch.musa.device_count() >= 2:
+        dev1 = torch.device("musa", 1)
+        _assert_check_aborts(
+            setup + "dev1 = torch.device('musa', 1); torch.ops.xllm_ops.fp8_skinny_gemm(a, b.to(dev1), a_s, b_s, out)\n"
+        )
+        out1 = torch.empty_like(out, device=dev1)
+        torch.ops.xllm_ops.fp8_skinny_gemm(a.to(dev1), b.to(dev1), a_s.to(dev1), b_s.to(dev1), out1)
+        assert torch.isfinite(out1).all()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_reshape_paged_cache_scalar_fallback_fp8_saturation() -> None:
+    """Verify MUSA scalar reshape_paged_cache fallback saturates >=464/Inf to +-448 and preserves NaN."""
+    dev = torch.device("musa", 0)
+    # n = 1 * 6 = 6 (not divisible by 4) forces scalar reshape_paged_cache_kernel fallback
+    k_cache = torch.zeros((2, 4, 1, 6), dtype=torch.float8_e4m3fn, device=dev)
+    v_cache = torch.zeros((2, 4, 1, 6), dtype=torch.float8_e4m3fn, device=dev)
+    keys = torch.tensor(
+        [
+            [[1000.0, -1000.0, 464.0, -464.0, float("inf"), float("-inf")]],
+            [[float("nan"), 1.5, 0.0, -0.5, 448.0, -448.0]],
+        ],
+        dtype=torch.bfloat16,
+        device=dev,
+    )
+    values = keys.clone()
+    slots = torch.tensor([1, 5], dtype=torch.int32, device=dev)
+    torch.ops.xllm_ops.reshape_paged_cache(slots, keys, values, k_cache, v_cache)
+
+    row0 = k_cache[0, 1, 0].cpu().float()
+    row1 = k_cache[1, 1, 0].cpu().float()
+    assert row0.tolist() == [448.0, -448.0, 448.0, -448.0, 448.0, -448.0]
+    assert torch.isnan(row1[0]).item()
+    assert row1[1:].tolist() == [1.5, 0.0, -0.5, 448.0, -448.0]
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_tp_all_reduce_norm_quant_validation() -> None:
+    """Verify tp_all_reduce_gemma_rms_norm_quant_out validates tensor dtypes and 8B output_q alignment."""
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "rows, hidden = 2, 128\n"
+        "inp = torch.zeros(rows, hidden, dtype=torch.bfloat16, device=dev)\n"
+        "res = torch.zeros_like(inp)\n"
+        "res_out = torch.zeros_like(inp)\n"
+        "oq = torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=dev)\n"
+        "os_ = torch.zeros(rows, hidden // 128, dtype=torch.float32, device=dev)\n"
+        "w = torch.zeros(hidden, dtype=torch.bfloat16, device=dev)\n"
+        "ptrs = torch.zeros(2, dtype=torch.int64, device='cpu')\n"
+    )
+    # Wrong output_q dtype
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, inp.clone(), os_, None, w, 0, 0, 2, 1e-6, False)\n"
+    )
+    # Wrong output_s dtype
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, oq, inp[:, :1].clone(), None, w, 0, 0, 2, 1e-6, False)\n"
+    )
+    # Unaligned output_q (< 8B)
+    _assert_check_aborts(
+        setup
+        + "flat = torch.zeros(rows * hidden + 16, dtype=torch.uint8, device=dev); oq_u = flat[1 : 1 + rows * hidden].view(torch.float8_e4m3fn).view(rows, hidden); assert oq_u.data_ptr() % 8 != 0; torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, oq_u, os_, None, w, 0, 0, 2, 1e-6, False)\n"
+    )

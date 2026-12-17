@@ -34,6 +34,14 @@ template <typename SourceT, typename CacheT>
 __device__ __forceinline__ CacheT convert_paged_cache_elem(SourceT v) {
   if constexpr (std::is_same_v<SourceT, CacheT>) {
     return v;
+#if defined(USE_MUSA)
+  } else if constexpr (std::is_same_v<CacheT, c10::Float8_e4m3fn>) {
+    float f = static_cast<float>(v);
+    if (!isnan(f)) {
+      f = fminf(448.0f, fmaxf(-448.0f, f));
+    }
+    return static_cast<CacheT>(f);
+#endif
   } else {
     return static_cast<CacheT>(static_cast<float>(v));
   }

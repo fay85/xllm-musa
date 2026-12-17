@@ -371,15 +371,32 @@ class Qwen3_5Attention(nn.Module):
         value_cache: torch.Tensor | None,
         can_musa_fused: bool,
     ) -> bool:
+        cos_sin = self.rotary.cos_sin_cache
         return (
             can_musa_fused
             and metadata is not None
             and key_cache is not None
             and value_cache is not None
+            and key_cache.device == qkv.device
+            and value_cache.device == qkv.device
+            and metadata.slot_mapping.device == qkv.device
+            and positions.device == qkv.device
             and key_cache.dtype == torch.float8_e4m3fn
             and value_cache.dtype == torch.float8_e4m3fn
             and key_cache.is_contiguous()
             and value_cache.is_contiguous()
+            and qkv.data_ptr() % 16 == 0
+            and key_cache.data_ptr() % 16 == 0
+            and value_cache.data_ptr() % 16 == 0
+            and self.q_norm.weight.dtype == torch.bfloat16
+            and self.k_norm.weight.dtype == torch.bfloat16
+            and self.q_norm.weight.shape == (self.head_dim,)
+            and self.k_norm.weight.shape == (self.head_dim,)
+            and (not self.q_norm.weight.is_contiguous() or self.q_norm.weight.data_ptr() % 16 == 0)
+            and (not self.k_norm.weight.is_contiguous() or self.k_norm.weight.data_ptr() % 16 == 0)
+            and cos_sin.ndim == 2
+            and cos_sin.shape[1] == self.rotary.rotary_dim
+            and (cos_sin.dtype != torch.bfloat16 or not cos_sin.is_contiguous() or cos_sin.data_ptr() % 16 == 0)
             and self.head_dim in (128, 256)
             and 0 < self.rotary.rotary_dim <= self.head_dim
             and self.rotary.rotary_dim % 2 == 0
@@ -403,9 +420,19 @@ class Qwen3_5Attention(nn.Module):
             metadata.is_prefill
             and not metadata.is_graph
             and type(metadata) is PagedAttentionMetadata
+            and key_cache.ndim == 4
+            and key_cache.shape[1] > 0
+            and (128 % key_cache.shape[1] == 0 or key_cache.shape[1] % 128 == 0)
             and metadata.block_table is not None
+            and metadata.block_table.ndim == 2
+            and metadata.block_table.dtype == torch.int32
+            and metadata.block_table.device == key_cache.device
             and metadata.block_table.shape[0] == 1
             and metadata.block_table.shape[1] <= key_cache.shape[0]
+            and metadata.kv_seq_lens is not None
+            and metadata.kv_seq_lens.dtype == torch.int32
+            and metadata.kv_seq_lens.device == key_cache.device
+            and metadata.kv_seq_lens.numel() >= 1
             and gate is not None
             and isinstance(self.o_proj, MusaFP8RowParallelLinear)
             and can_use_fa3_fp8_gate_quant(self.num_heads, self.num_kv_heads, self.head_dim, causal=self.causal)

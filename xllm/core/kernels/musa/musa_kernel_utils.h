@@ -1,10 +1,10 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    https://github.com/jd-opensource/xllm/blob/main/LICENSE
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,12 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/BFloat16.h>
+#include <glog/logging.h>
+#include <musa_runtime.h>
 
 #include <type_traits>
-
-#include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {
 
@@ -28,11 +29,10 @@ using XLLMDeviceGuard = c10::DeviceGuard;
 using XLLMOptionalDeviceGuard = c10::OptionalDeviceGuard;
 
 inline musaStream_t current_musa_stream(const c10::Device& device) {
-  // This target is compiled through MusaMapping. ATen producers and the
-  // worker2 reference select their current execution stream through the CUDA
-  // compatibility API; using c10::musa here can select a different native
-  // stream and race those producers/consumers.
-  return c10::musa::getCurrentMUSAStream(device.index()).stream();
+  // This target is compiled through MusaMapping. ATen producers select their
+  // current execution stream through the CUDA compatibility API; use the same
+  // API here so kernels share the exact stream with upstream/downstream ops.
+  return at::cuda::getCurrentCUDAStream(device.index()).stream();
 }
 
 inline void check_musa_kernel_launch(const char* operation) {
