@@ -31,6 +31,7 @@
 #include "common/metrics.h"
 #include "core/framework/block/hierarchy_block_manager_pool.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -691,6 +692,46 @@ TEST(ContinuousSchedulerRerankTest, PacksMultipleWholeGroupsWithinBatchLimits) {
     engine.step(batches);
     scheduler.prepare();
     scheduler.wait_for_responses();
+  }
+}
+
+TEST(ContinuousSchedulerRerankTest, KeepsEachQwen3GroupOnOneDataParallelRank) {
+  ScopedConfigValue<bool> reranker(
+      ModelConfig::get_instance().enable_qwen3_reranker(), true);
+  FakeEngine engine(/*num_blocks=*/32,
+                    /*block_size=*/4,
+                    /*enable_prefix_cache=*/false,
+                    /*enable_linear_attention=*/false,
+                    InstanceRole::DEFAULT,
+                    std::nullopt,
+                    /*dp_size=*/2);
+  auto options = create_scheduler_options(16, 4, 0, 4, /*dp_size=*/2);
+  options.enable_schedule_overlap(false);
+  TestContinuousScheduler scheduler(&engine, options);
+  std::vector<std::vector<std::shared_ptr<Request>>> groups(2);
+  for (auto& group : groups) {
+    group.reserve(2);
+    for (int32_t i = 0; i < 2; ++i) {
+      auto request = generate_request_with_prompt_tokens(
+          {1, 2, 3, 4}, /*max_tokens=*/1, /*max_context_len=*/64);
+      request->state().output_func = [](const RequestOutput&) { return true; };
+      group.emplace_back(std::move(request));
+    }
+    const Status admission = scheduler.add_rerank_group(group);
+    ASSERT_TRUE(admission.ok()) << admission.message();
+  }
+
+  auto batches = scheduler.prepare();
+  ASSERT_EQ(batches.size(), 2u);
+  EXPECT_EQ(batches[0].size(), 2u);
+  EXPECT_EQ(batches[1].size(), 2u);
+  for (const auto& group : groups) {
+    EXPECT_EQ(group[0]->sequences().front()->dp_rank(),
+              group[1]->sequences().front()->dp_rank());
+  }
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+  for (const auto& request : scheduler.running_requests()) {
+    engine.block_manager_pool()->deallocate(request.get());
   }
 }
 

@@ -425,8 +425,8 @@ void validate_rerank_config(const ModelConfig& model_config,
     return;
   }
 
-  CHECK_EQ(parallel_config.dp_size(), 1)
-      << "Qwen3 rerank requires --dp_size=1.";
+  CHECK_GT(parallel_config.dp_size(), 0)
+      << "Qwen3 rerank requires a positive --dp_size.";
   CHECK_EQ(parallel_config.cp_size(), 1)
       << "Qwen3 rerank requires --cp_size=1.";
   if (disagg_pd_config.enable_disagg_pd()) {

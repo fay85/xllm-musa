@@ -1051,8 +1051,7 @@ collect_native_provider_descriptor_config(
   }
 
   if (aggregated && model_config.enable_qwen3_reranker() &&
-      parallel.dp_size() == 1 && parallel.cp_size() == 1 &&
-      !scheduler.enable_schedule_overlap() &&
+      parallel.cp_size() == 1 && !scheduler.enable_schedule_overlap() &&
       SpeculativeConfig::get_instance().num_speculative_tokens() == 0 &&
       !has_linear_attention_layers(model_args)) {
     api_features->emplace_back("rerank_v2_ordered_prompt_v1");

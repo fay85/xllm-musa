@@ -575,13 +575,18 @@ Status ContinuousScheduler::add_rerank_group(
   // Eager, one-token scoring is the supported atomic contract.
   // Reject incompatible modes before publication or allocation, never split.
   if (requests.empty() || options_.enable_disagg_pd() ||
-      options_.dp_size() != 1 || options_.cp_size() != 1 ||
+      options_.dp_size() <= 0 || options_.cp_size() != 1 ||
       options_.num_speculative_tokens() != 0 ||
       options_.enable_schedule_overlap() ||
       has_linear_attention_layers(engine_->model_args())) {
     return {StatusCode::INVALID_ARGUMENT,
             "Atomic rerank requires a standalone, non-overlap, dense scoring "
-            "engine with DP=CP=1 and no speculative decoding"};
+            "engine with CP=1 and no speculative decoding"};
+  }
+  if (options_.dp_size() > 1 &&
+      !ModelConfig::get_instance().enable_qwen3_reranker()) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Multi-rank rerank requires --enable_qwen3_reranker=true"};
   }
   size_t tokens = 0;
   size_t blocks = 0;
@@ -711,7 +716,8 @@ void ContinuousScheduler::schedule_rerank_group(ScheduleBudget& budget) {
     last_step_prefill_ = true;
     LOG(INFO) << "rerank_group_scheduled group_id="
               << group.front()->request_id() << " step_id=" << rerank_step_id_
-              << " items=" << group.size() << " compute_tokens=" << tokens;
+              << " items=" << group.size() << " compute_tokens=" << tokens
+              << " dp_rank=" << dp_rank;
     rerank_waiting_members_ -= group.size();
     rerank_groups_.pop_front();
   }

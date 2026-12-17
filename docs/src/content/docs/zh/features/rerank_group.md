@@ -25,9 +25,11 @@ item 做 chunked-prefill 切片。所有 KV 分配成功后才能提交任何成
 
 ## 当前支持范围
 
-当前支持 ContinuousScheduler 的非 PD、关闭 schedule overlap、DP=CP=1、
-无推测解码、无 linear-attention 模型。Qwen3 reranker 启动时要求 DP=CP=1，
-并将 PD 分离、schedule overlap 和推测解码配置归一化为关闭状态。
+当前支持 ContinuousScheduler 的非 PD、关闭 schedule overlap、CP=1、
+无推测解码、无 linear-attention 模型。Qwen3 reranker 支持多个 DP rank，
+启动时会关闭 PD 分离、schedule overlap 和推测解码。其他模型的整组调度仍要求 DP=1。
+两卡使用 DP2、TP1 时设置 `--dp_size=2 --cp_size=1`。调度器为每组选择
+可用 KV 块最多的 rank，同一步中的不同组可以分配到不同 rank。
 Qwen3 reranker 还支持 Native
 AGGREGATED 的 service-routing 注册和完整 HTTP 评分响应。成员必须为单
 sequence、非流式、无 beam-search、最多生成一个 token。不兼容模式
@@ -52,13 +54,13 @@ xllm --model=/path/to/Qwen3-Reranker-4B --backend=llm --model_impl=native \
 日志 `rerank_group_member` 含 `group_id`、`step_id`、`item_index` 和
 `compute_tokens`，表示该 item 在 KV 分配和 prefix cache 匹配后仍需计算的
 token 数；同组的所有 item 必须具有相同 step_id。
-`rerank_group_scheduled` 汇总提交成员数和 `compute_tokens`，后者是各成员
+`rerank_group_scheduled` 记录整组的 `dp_rank`、成员数和 `compute_tokens`，后者是各成员
 待计算 token 数之和，不是完整 prompt token 总量。step_id 是调度器本地
 调度轮次编号，空轮次也递增，不是跨实例全局执行编号。
 `rerank_group` 队列指标按等待中的成员数统计。
 
 已有 `scheduler_test` 中的 `ContinuousSchedulerRerankTest` 覆盖整组完整
-prompt 批处理及普通请求 chunk 预算、超预算拒绝、部分 KV 分配失败回滚。
+prompt 批处理、DP2 组内同卡与组间分配、普通请求 chunk 预算、超预算拒绝和部分 KV 分配失败回滚。
 
 
 2026-11-26 联动验证：已支持非PD Native AGGREGATED的service-routing注册与

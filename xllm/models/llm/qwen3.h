@@ -197,29 +197,25 @@ class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
   virtual layer::AttentionMetadata get_attention_metadata(
       const ModelInputParams& params,
       const torch::Tensor& h) {
+    // Idle DP ranks can lack both cache slots and sequence lengths.
+    const torch::Device device = h.device();
 #if defined(USE_NPU)
     if (params.graph.attn_mask.defined()) {
       return layer::AttentionMetadataBuilder::build(
-          params, model_args_.enable_mla(), params.graph.attn_mask);
+          params, model_args_.enable_mla(), params.graph.attn_mask, device);
     }
     max_seq_len_ = std::max(params.meta.kv_max_seq_len, max_seq_len_);
     const bool use_append_mask =
         params.is_spec_verify || params.meta.batch_forward_type.is_mixed() ||
         params.meta.batch_forward_type.is_chunked_prefill();
-    if (!use_append_mask) {
-      return layer::AttentionMetadataBuilder::build(
-          params,
-          model_args_.enable_mla(),
-          dense_attn_mask_.get_attn_mask(
-              max_seq_len_, h.dtype().toScalarType(), h.device()));
-    }
     const int32_t num_sequences = params.meta.num_sequences;
-    if (num_sequences <= 0) {
+    if (!use_append_mask || num_sequences <= 0) {
       return layer::AttentionMetadataBuilder::build(
           params,
           model_args_.enable_mla(),
           dense_attn_mask_.get_attn_mask(
-              max_seq_len_, h.dtype().toScalarType(), h.device()));
+              max_seq_len_, h.dtype().toScalarType(), device),
+          device);
     }
 
     std::vector<torch::Tensor> req_mask_vec;
@@ -229,13 +225,13 @@ class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
       const int32_t q_len = params.attention.host.q_seq_lens[j];
       const int32_t kv_len = params.attention.host.kv_seq_lens[j];
       req_mask_vec.emplace_back(gen_append_attn_mask(
-          q_len, kv_len, max_kv_seq, h.dtype().toScalarType(), h.device()));
+          q_len, kv_len, max_kv_seq, h.dtype().toScalarType(), device));
     }
     return layer::AttentionMetadataBuilder::build(
-        params, model_args_.enable_mla(), torch::cat(req_mask_vec, 0));
+        params, model_args_.enable_mla(), torch::cat(req_mask_vec, 0), device);
 #else
-    return layer::AttentionMetadataBuilder::build(params,
-                                                  model_args_.enable_mla());
+    return layer::AttentionMetadataBuilder::build(
+        params, model_args_.enable_mla(), /*attn_mask=*/{}, device);
 #endif
   }
 

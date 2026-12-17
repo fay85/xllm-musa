@@ -30,7 +30,7 @@ target_link_libraries(request_phase_output_test PRIVATE
   "$<LINK_GROUP:RESCAN,$<TARGET_FILE:runtime>,$<TARGET_FILE:batch>,$<TARGET_FILE:request>>")
 
 # BatchFactory fixes dp_size on first use, and AsyncDp memory-metric checks
-# assume a clean counter baseline; keep DP=2 AsyncDp cases isolated and shard
+# assume a clean counter baseline; keep DP=2 cases isolated and shard
 # the ~345 remaining DP=1 cases across 4 grouped processes.
 cc_test(
   NAME
@@ -38,6 +38,7 @@ cc_test(
   GROUPED
   SHARDS 4
   ISOLATE_CASES
+    ContinuousSchedulerRerankTest.KeepsEachQwen3GroupOnOneDataParallelRank
     ContinuousSchedulerTest.AsyncDpReusesFastGroupAndDefersCancellation
     ContinuousSchedulerTest.AsyncDpRankFailureFailsGroupAndOtherRankContinues
     ContinuousSchedulerTest.AsyncDpPlacesFullPromptInGroupWithEnoughBudget
