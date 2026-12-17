@@ -44,6 +44,10 @@ bool Executor::supports_device_only_decode_inputs() const {
   return impl_->supports_device_only_decode_inputs();
 }
 
+bool Executor::supports_unscaled_fp8_kv_cache() const {
+  return impl_->supports_unscaled_fp8_kv_cache();
+}
+
 void Executor::set_device_only_decode_inputs(bool enabled) {
   impl_->set_device_only_decode_inputs(enabled);
 }

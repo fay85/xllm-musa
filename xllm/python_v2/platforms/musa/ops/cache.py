@@ -32,10 +32,33 @@ def reshape_paged_cache(
 
         store(slot_mapping, keys, values, key_cache, value_cache)
         return
+    if key_cache.dtype != value_cache.dtype:
+        raise ValueError("key_cache and value_cache dtypes must match")
+    if key_cache.dtype == torch.float8_e4m3fn:
+        if keys.dtype != torch.float8_e4m3fn:
+            keys = torch.where(
+                torch.isnan(keys),
+                keys.to(torch.float8_e4m3fn),
+                keys.clamp(-448.0, 448.0).to(torch.float8_e4m3fn),
+            )
+        if values.dtype != torch.float8_e4m3fn:
+            values = torch.where(
+                torch.isnan(values),
+                values.to(torch.float8_e4m3fn),
+                values.clamp(-448.0, 448.0).to(torch.float8_e4m3fn),
+            )
+    elif keys.dtype != key_cache.dtype or values.dtype != value_cache.dtype:
+        raise ValueError("KV tensors and cache dtypes must match outside FP8 conversion")
     valid = slot_mapping >= 0
     slots = slot_mapping[valid].to(torch.long)
-    key_cache.view(-1, *key_cache.shape[2:]).index_copy_(0, slots, keys[valid])
-    value_cache.view(-1, *value_cache.shape[2:]).index_copy_(0, slots, values[valid])
+    if key_cache.dtype == torch.float8_e4m3fn:
+        key_cache.view(torch.uint8).view(-1, *key_cache.shape[2:]).index_copy_(0, slots, keys.view(torch.uint8)[valid])
+        value_cache.view(torch.uint8).view(-1, *value_cache.shape[2:]).index_copy_(
+            0, slots, values.view(torch.uint8)[valid]
+        )
+    else:
+        key_cache.view(-1, *key_cache.shape[2:]).index_copy_(0, slots, keys[valid])
+        value_cache.view(-1, *value_cache.shape[2:]).index_copy_(0, slots, values[valid])
 
 
 @dataclass(frozen=True, slots=True)

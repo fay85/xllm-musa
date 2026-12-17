@@ -56,7 +56,7 @@ def _fused_qk_norm_rope_kernel(
                 token = row // heads
                 head = row % heads
                 is_q = head < num_q_heads
-                base = head * (512 if gated else 256) if is_q else k_offset + (head - num_q_heads) * 256
+                base = head * 256 if is_q else k_offset + (head - num_q_heads) * 256
                 values = T.alloc_local((8,), "float32")
                 sum_sq = T.alloc_local((1,), "float32")
                 sum_sq[0] = 0.0
@@ -111,7 +111,7 @@ def fused_qk_norm_rope(
 ) -> None:
     """Normalize and rotate Q/K in place in a D256/R64 packed projection.
 
-    Gated rows store [Q0, gate0, Q1, gate1, ..., K heads, V heads];
+    Gated rows store [Q0, Q1, ..., gate0, gate1, ..., K heads, V heads];
     ungated rows store [Q heads, K heads, V heads]. The layout is preserved,
     and gate/V values are untouched.
     """

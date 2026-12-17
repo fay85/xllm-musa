@@ -37,7 +37,7 @@ namespace {
 
 constexpr int32_t kMaxRanks = 8;
 constexpr int32_t kMaxBlocks = 120;
-constexpr int32_t kTp2NormBlocks = 56;
+constexpr int32_t kTp2NormBlocks = 120;
 constexpr int32_t kTp4NormBlocks = 40;
 static_assert(kTp2NormBlocks <= kMaxBlocks && kTp4NormBlocks <= kMaxBlocks);
 constexpr int32_t kPack = 8;
@@ -66,6 +66,7 @@ struct alignas(8) Fp8Packet final {
 struct Fp8Output final {
   __mt_fp8_e4m3* values;
   float* scales;
+  __mt_bfloat16* normed_bf16;
 };
 
 struct alignas(32) FloatPacket final {
@@ -201,7 +202,10 @@ __global__ void __launch_bounds__(256) gather_kernel(RankPartials partials,
   barrier<Ranks, false>(signals, self, rank);
 }
 
-template <int32_t Ranks, bool Sharded, typename Output>
+template <int32_t Ranks,
+          bool Sharded,
+          typename Output,
+          bool SkipEndBarrier = false>
 __global__ void __launch_bounds__(1024, 1)
     all_reduce_norm_kernel(RankData data,
                            const RankData* registered_data,
@@ -274,6 +278,9 @@ __global__ void __launch_bounds__(1024, 1)
                              (__bfloat162float(gamma.values[element]) + 1.0f));
       }
       if constexpr (std::is_same_v<Output, Fp8Output>) {
+        if (normalized.normed_bf16 != nullptr) {
+          reinterpret_cast<Packet*>(normalized.normed_bf16)[index] = output;
+        }
         // Keep the existing BF16 normalization rounding before quantization.
         float maximum = 1e-10f;
 #pragma unroll
@@ -303,7 +310,127 @@ __global__ void __launch_bounds__(1024, 1)
     }
     __syncthreads_lm();
   }
-  if constexpr (!Sharded) {
+  if constexpr (!Sharded && !SkipEndBarrier) {
+    barrier<Ranks, false>(signals, self, rank);
+  }
+}
+
+template <int32_t Ranks, bool SkipEndBarrier>
+__global__ void __launch_bounds__(320)
+    all_reduce_norm_2pack_kernel(RankData data,
+                                 const RankData* registered_data,
+                                 RankSignals signals,
+                                 Signal* self,
+                                 const __mt_bfloat16* residual,
+                                 __mt_bfloat16* residual_out,
+                                 Fp8Output normalized,
+                                 const __mt_bfloat16* weight,
+                                 int32_t rank,
+                                 int32_t rows,
+                                 float eps) {
+  constexpr int32_t kHidden5120 = 5120;
+  constexpr int32_t kPackedHidden = kHidden5120 / kPack;
+  constexpr int32_t kHalfPacked = kPackedHidden / 2;
+  constexpr int32_t kScaleGroups = kHidden5120 / 128;
+  if (registered_data != nullptr) {
+    data = *registered_data;
+  }
+  __shared__ float warp_sums[32];
+  const int32_t tid = threadIdx.x;
+  barrier<Ranks, true>(signals, self, rank);
+
+  for (int32_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    float values0[kPack] = {};
+    float values1[kPack] = {};
+    const int32_t idx0 = row * kPackedHidden + tid;
+    const int32_t idx1 = idx0 + kHalfPacked;
+#pragma unroll
+    for (int32_t peer = 0; peer < Ranks; ++peer) {
+      const Packet in0 =
+          reinterpret_cast<const Packet*>(data.pointers[peer])[idx0];
+      const Packet in1 =
+          reinterpret_cast<const Packet*>(data.pointers[peer])[idx1];
+#pragma unroll
+      for (int32_t element = 0; element < kPack; ++element) {
+        values0[element] += __bfloat162float(in0.values[element]);
+        values1[element] += __bfloat162float(in1.values[element]);
+      }
+    }
+    const Packet skip0 = reinterpret_cast<const Packet*>(residual)[idx0];
+    const Packet skip1 = reinterpret_cast<const Packet*>(residual)[idx1];
+    Packet result0;
+    Packet result1;
+    float square_sum = 0.0f;
+#pragma unroll
+    for (int32_t element = 0; element < kPack; ++element) {
+      values0[element] = __bfloat162float(__float2bfloat16(values0[element]));
+      values0[element] += __bfloat162float(skip0.values[element]);
+      result0.values[element] = __float2bfloat16(values0[element]);
+      square_sum += values0[element] * values0[element];
+
+      values1[element] = __bfloat162float(__float2bfloat16(values1[element]));
+      values1[element] += __bfloat162float(skip1.values[element]);
+      result1.values[element] = __float2bfloat16(values1[element]);
+      square_sum += values1[element] * values1[element];
+    }
+    square_sum = block_sum(square_sum, warp_sums);
+    const float inv_rms =
+        fast_rsqrt(square_sum * (1.0f / static_cast<float>(kHidden5120)) + eps);
+    reinterpret_cast<Packet*>(residual_out)[idx0] = result0;
+    reinterpret_cast<Packet*>(residual_out)[idx1] = result1;
+
+    const Packet gamma0 = reinterpret_cast<const Packet*>(weight)[tid];
+    const Packet gamma1 =
+        reinterpret_cast<const Packet*>(weight)[tid + kHalfPacked];
+    Packet output0;
+    Packet output1;
+#pragma unroll
+    for (int32_t element = 0; element < kPack; ++element) {
+      output0.values[element] =
+          __float2bfloat16(values0[element] * inv_rms *
+                           (__bfloat162float(gamma0.values[element]) + 1.0f));
+      output1.values[element] =
+          __float2bfloat16(values1[element] * inv_rms *
+                           (__bfloat162float(gamma1.values[element]) + 1.0f));
+    }
+    if (normalized.normed_bf16 != nullptr) {
+      reinterpret_cast<Packet*>(normalized.normed_bf16)[idx0] = output0;
+      reinterpret_cast<Packet*>(normalized.normed_bf16)[idx1] = output1;
+    }
+
+    float max0 = 1e-10f;
+    float max1 = 1e-10f;
+#pragma unroll
+    for (int32_t element = 0; element < kPack; ++element) {
+      values0[element] = __bfloat162float(output0.values[element]);
+      max0 = fmaxf(max0, fabsf(values0[element]));
+      values1[element] = __bfloat162float(output1.values[element]);
+      max1 = fmaxf(max1, fabsf(values1[element]));
+    }
+    max0 = fp8_group_amax(max0);
+    max1 = fp8_group_amax(max1);
+    const float scale0 = max0 / kFp8E4M3Max;
+    const float scale1 = max1 / kFp8E4M3Max;
+    if ((tid & 15) == 0) {
+      normalized.scales[row * kScaleGroups + tid / 16] = scale0;
+      normalized.scales[row * kScaleGroups + (tid + kHalfPacked) / 16] = scale1;
+    }
+    const float inv_scale0 = __fdividef(1.0f, scale0);
+    const float inv_scale1 = __fdividef(1.0f, scale1);
+    Fp8Packet q_out0;
+    Fp8Packet q_out1;
+#pragma unroll
+    for (int32_t element = 0; element < kPack; ++element) {
+      q_out0.values[element] = static_cast<__mt_fp8_e4m3>(fminf(
+          kFp8E4M3Max, fmaxf(-kFp8E4M3Max, values0[element] * inv_scale0)));
+      q_out1.values[element] = static_cast<__mt_fp8_e4m3>(fminf(
+          kFp8E4M3Max, fmaxf(-kFp8E4M3Max, values1[element] * inv_scale1)));
+    }
+    reinterpret_cast<Fp8Packet*>(normalized.values)[idx0] = q_out0;
+    reinterpret_cast<Fp8Packet*>(normalized.values)[idx1] = q_out1;
+    __syncthreads_lm();
+  }
+  if constexpr (!SkipEndBarrier) {
     barrier<Ranks, false>(signals, self, rank);
   }
 }
@@ -433,7 +560,8 @@ void launch_tp_norm(const torch::Tensor& rank_data,
                     int64_t staging_pointer,
                     int64_t rank,
                     int64_t world_size,
-                    double eps) {
+                    double eps,
+                    bool skip_end_barrier) {
   RankData data{};
   const RankData* registered_data = nullptr;
   CHECK_EQ(rank_data.numel(), kMaxRanks);
@@ -495,12 +623,13 @@ void launch_tp_norm(const torch::Tensor& rank_data,
   Output destination;
   if constexpr (Quantized) {
     destination = {static_cast<__mt_fp8_e4m3*>(output.data_ptr()),
-                   scales->data_ptr<float>()};
+                   scales->data_ptr<float>(),
+                   nullptr};
   } else {
     destination = static_cast<__mt_bfloat16*>(output.data_ptr());
   }
-#define XLLM_LAUNCH_AR_NORM(ranks, sharded)                       \
-  all_reduce_norm_kernel<ranks, sharded, Output>                  \
+#define XLLM_LAUNCH_AR_NORM(ranks, sharded, skip_end)             \
+  all_reduce_norm_kernel<ranks, sharded, Output, skip_end>        \
       <<<blocks, threads, 0, stream>>>(                           \
           data,                                                   \
           registered_data,                                        \
@@ -516,7 +645,11 @@ void launch_tp_norm(const torch::Tensor& rank_data,
           hidden,                                                 \
           static_cast<float>(eps))
   if (world_size == 2) {
-    XLLM_LAUNCH_AR_NORM(2, false);
+    if (skip_end_barrier) {
+      XLLM_LAUNCH_AR_NORM(2, false, true);
+    } else {
+      XLLM_LAUNCH_AR_NORM(2, false, false);
+    }
   } else if (rows > 1024) {
     const int32_t shard_blocks = std::min<int32_t>(
         kMaxBlocks, (((rows + 3) / 4) * (hidden / kPack) + 255) / 256);
@@ -529,14 +662,16 @@ void launch_tp_norm(const torch::Tensor& rank_data,
                                            static_cast<int32_t>(rank),
                                            rows,
                                            hidden / kPack);
-    XLLM_LAUNCH_AR_NORM(4, true);
+    XLLM_LAUNCH_AR_NORM(4, true, false);
     // The next call's start barrier cannot publish on a rank until this
     // stream has finished all gather CTAs. Every peer must reach that barrier
     // before overwriting any partials. Gather reads only partials, so staging
     // the next input before the barrier is safe; no separate end kernel is
     // needed. This also holds when the next call changes its row count.
+  } else if (skip_end_barrier) {
+    XLLM_LAUNCH_AR_NORM(4, false, true);
   } else {
-    XLLM_LAUNCH_AR_NORM(4, false);
+    XLLM_LAUNCH_AR_NORM(4, false, false);
   }
 #undef XLLM_LAUNCH_AR_NORM
   CHECK_EQ(musaGetLastError(), musaSuccess);
@@ -555,7 +690,8 @@ tp_all_reduce_gemma_rms_norm(const torch::Tensor& rank_data,
                              int64_t rank,
                              int64_t world_size,
                              double eps,
-                             bool quantized) {
+                             bool quantized,
+                             bool skip_end_barrier) {
   CHECK(world_size == 2 || world_size == 4);
   CHECK(rank >= 0 && rank < world_size);
   CHECK(input.device().type() == torch::kPrivateUse1);
@@ -603,7 +739,8 @@ tp_all_reduce_gemma_rms_norm(const torch::Tensor& rank_data,
                          staging_pointer,
                          rank,
                          world_size,
-                         eps);
+                         eps,
+                         skip_end_barrier);
   } else {
     launch_tp_norm<false>(rank_data,
                           partial_pointers,
@@ -617,9 +754,204 @@ tp_all_reduce_gemma_rms_norm(const torch::Tensor& rank_data,
                           staging_pointer,
                           rank,
                           world_size,
-                          eps);
+                          eps,
+                          skip_end_barrier);
   }
   return {output, residual_out, scales};
+}
+
+void tp_all_reduce_gemma_rms_norm_quant_out(
+    const torch::Tensor& rank_data,
+    const torch::Tensor& partial_pointers,
+    const torch::Tensor& signal_pointers,
+    const torch::Tensor& input,
+    torch::Tensor& residual,
+    torch::Tensor& residual_out,
+    torch::Tensor& output_q,
+    torch::Tensor& output_s,
+    const std::optional<torch::Tensor>& normed_bf16_out,
+    const torch::Tensor& weight,
+    int64_t staging_pointer,
+    int64_t rank,
+    int64_t world_size,
+    double eps,
+    bool skip_end_barrier) {
+  CHECK(world_size == 2 || world_size == 4);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(input.device().type() == torch::kPrivateUse1);
+  CHECK(input.dim() == 2 && input.is_contiguous());
+  CHECK(input.scalar_type() == torch::kBFloat16);
+  CHECK(input.size(1) > 0 && input.size(1) <= 8192 && input.size(1) % 128 == 0);
+  CHECK(input.size(0) > 0 && input.size(0) <= INT32_MAX / input.size(1));
+  CHECK_EQ(residual.device(), input.device());
+  CHECK_EQ(residual_out.device(), input.device());
+  CHECK_EQ(output_q.device(), input.device());
+  CHECK_EQ(output_s.device(), input.device());
+  CHECK_EQ(weight.device(), input.device());
+  CHECK(residual.scalar_type() == torch::kBFloat16);
+  CHECK(residual_out.scalar_type() == torch::kBFloat16);
+  CHECK(output_q.scalar_type() == torch::kFloat8_e4m3fn);
+  CHECK(output_s.scalar_type() == torch::kFloat32);
+  CHECK(weight.scalar_type() == torch::kBFloat16);
+  CHECK(residual.sizes() == input.sizes() && residual.is_contiguous());
+  CHECK(residual_out.sizes() == input.sizes() && residual_out.is_contiguous());
+  CHECK(output_q.sizes() == input.sizes() && output_q.is_contiguous());
+  CHECK(output_s.sizes() ==
+            torch::IntArrayRef({input.size(0), input.size(1) / 128}) &&
+        output_s.is_contiguous());
+  CHECK(weight.dim() == 1 && weight.size(0) == input.size(1) &&
+        weight.is_contiguous());
+  CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(residual.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(residual_out.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16, 0);
+  CHECK_EQ(
+      reinterpret_cast<uintptr_t>(output_q.data_ptr()) % alignof(Fp8Packet), 0);
+
+  RankData data{};
+  const RankData* registered_data = nullptr;
+  if (staging_pointer == 0) {
+    registered_data = static_cast<const RankData*>(rank_data.data_ptr());
+  } else {
+    const int64_t* input_pointers =
+        static_cast<const int64_t*>(rank_data.data_ptr());
+    for (int32_t peer = 0; peer < world_size; ++peer) {
+      data.pointers[peer] =
+          reinterpret_cast<const __mt_bfloat16*>(input_pointers[peer]);
+    }
+  }
+  RankPartials partials{};
+  const int64_t* shard_pointers =
+      static_cast<const int64_t*>(partial_pointers.data_ptr());
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    partials.pointers[peer] =
+        reinterpret_cast<__mt_bfloat16*>(shard_pointers[peer]);
+  }
+  RankSignals signals{};
+  const int64_t* pointers =
+      static_cast<const int64_t*>(signal_pointers.data_ptr());
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    signals.pointers[peer] = reinterpret_cast<Signal*>(pointers[peer]);
+  }
+  const c10::cuda::CUDAGuard guard(input.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const size_t bytes = static_cast<size_t>(input.size(0) * input.size(1)) * 2;
+  if (staging_pointer != 0 &&
+      input.data_ptr() != reinterpret_cast<void*>(staging_pointer)) {
+    CHECK_EQ(musaMemcpyAsync(reinterpret_cast<void*>(staging_pointer),
+                             input.data_ptr(),
+                             bytes,
+                             musaMemcpyDeviceToDevice,
+                             stream),
+             musaSuccess);
+  }
+  const int32_t rows = static_cast<int32_t>(input.size(0));
+  const int32_t hidden = static_cast<int32_t>(input.size(1));
+  const int32_t threads = ((hidden / kPack + 31) / 32) * 32;
+  const int32_t blocks =
+      world_size == 4 && rows > 1024
+          ? rows
+          : std::min<int32_t>(world_size == 2 ? kTp2NormBlocks : kTp4NormBlocks,
+                              rows);
+  if (blocks == 0) {
+    return;
+  }
+  __mt_bfloat16* normed_bf16_ptr = nullptr;
+  if (normed_bf16_out.has_value() && normed_bf16_out->defined()) {
+    CHECK_EQ(normed_bf16_out->device(), input.device());
+    CHECK(normed_bf16_out->scalar_type() == torch::kBFloat16);
+    CHECK(normed_bf16_out->sizes() == input.sizes() &&
+          normed_bf16_out->is_contiguous());
+    CHECK_EQ(reinterpret_cast<uintptr_t>(normed_bf16_out->data_ptr()) % 16, 0);
+    normed_bf16_ptr = static_cast<__mt_bfloat16*>(normed_bf16_out->data_ptr());
+  }
+  Fp8Output destination{static_cast<__mt_fp8_e4m3*>(output_q.data_ptr()),
+                        output_s.data_ptr<float>(),
+                        normed_bf16_ptr};
+#define XLLM_LAUNCH_AR_NORM_OUT(ranks, sharded, skip_end)         \
+  all_reduce_norm_kernel<ranks, sharded, Fp8Output, skip_end>     \
+      <<<blocks, threads, 0, stream>>>(                           \
+          data,                                                   \
+          registered_data,                                        \
+          partials,                                               \
+          signals,                                                \
+          signals.pointers[rank],                                 \
+          static_cast<const __mt_bfloat16*>(residual.data_ptr()), \
+          static_cast<__mt_bfloat16*>(residual_out.data_ptr()),   \
+          destination,                                            \
+          static_cast<const __mt_bfloat16*>(weight.data_ptr()),   \
+          static_cast<int32_t>(rank),                             \
+          rows,                                                   \
+          hidden,                                                 \
+          static_cast<float>(eps))
+  if (world_size == 2) {
+    if (hidden == 5120) {
+      if (skip_end_barrier) {
+        all_reduce_norm_2pack_kernel<2, true><<<blocks, 320, 0, stream>>>(
+            data,
+            registered_data,
+            signals,
+            signals.pointers[rank],
+            static_cast<const __mt_bfloat16*>(residual.data_ptr()),
+            static_cast<__mt_bfloat16*>(residual_out.data_ptr()),
+            destination,
+            static_cast<const __mt_bfloat16*>(weight.data_ptr()),
+            static_cast<int32_t>(rank),
+            rows,
+            static_cast<float>(eps));
+      } else {
+        all_reduce_norm_2pack_kernel<2, false><<<blocks, 320, 0, stream>>>(
+            data,
+            registered_data,
+            signals,
+            signals.pointers[rank],
+            static_cast<const __mt_bfloat16*>(residual.data_ptr()),
+            static_cast<__mt_bfloat16*>(residual_out.data_ptr()),
+            destination,
+            static_cast<const __mt_bfloat16*>(weight.data_ptr()),
+            static_cast<int32_t>(rank),
+            rows,
+            static_cast<float>(eps));
+      }
+    } else if (skip_end_barrier) {
+      all_reduce_norm_kernel<2, false, Fp8Output, true>
+          <<<blocks, threads, 0, stream>>>(
+              data,
+              registered_data,
+              partials,
+              signals,
+              signals.pointers[rank],
+              static_cast<const __mt_bfloat16*>(residual.data_ptr()),
+              static_cast<__mt_bfloat16*>(residual_out.data_ptr()),
+              destination,
+              static_cast<const __mt_bfloat16*>(weight.data_ptr()),
+              static_cast<int32_t>(rank),
+              rows,
+              hidden,
+              static_cast<float>(eps));
+    } else {
+      XLLM_LAUNCH_AR_NORM_OUT(2, false, false);
+    }
+  } else if (rows > 1024) {
+    const int32_t shard_blocks = std::min<int32_t>(
+        kMaxBlocks, (((rows + 3) / 4) * (hidden / kPack) + 255) / 256);
+    reduce_scatter_kernel<4>
+        <<<shard_blocks, 256, 0, stream>>>(data,
+                                           registered_data,
+                                           partials,
+                                           signals,
+                                           signals.pointers[rank],
+                                           static_cast<int32_t>(rank),
+                                           rows,
+                                           hidden / kPack);
+    XLLM_LAUNCH_AR_NORM_OUT(4, true, false);
+  } else if (skip_end_barrier) {
+    XLLM_LAUNCH_AR_NORM_OUT(4, false, true);
+  } else {
+    XLLM_LAUNCH_AR_NORM_OUT(4, false, false);
+  }
+#undef XLLM_LAUNCH_AR_NORM_OUT
+  CHECK_EQ(musaGetLastError(), musaSuccess);
 }
 
 }  // namespace xllm::kernel::musa

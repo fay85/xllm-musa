@@ -1,0 +1,1026 @@
+# Copyright 2026 The xLLM Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import ast
+import math
+import os
+import socket
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+try:
+    import xllm_export  # noqa: F401
+except ModuleNotFoundError:
+    pass
+
+
+def _has_musa() -> bool:
+    return hasattr(torch, "musa") and torch.musa.is_available()
+
+
+def test_python_v2_musa_has_no_legacy_xllm_python_imports() -> None:
+    musa_root = Path(__file__).resolve().parents[2] / "xllm" / "python_v2" / "platforms" / "musa"
+    offenders: list[str] = []
+    for py_file in sorted(musa_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "xllm.python" or alias.name.startswith("xllm.python."):
+                        offenders.append(f"{py_file}:{node.lineno}:{alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "xllm.python" or node.module.startswith("xllm.python."):
+                    offenders.append(f"{py_file}:{node.lineno}:{node.module}")
+    assert offenders == [], f"Found legacy xllm.python imports: {offenders}"
+
+
+def test_grouped_q_gate_reorder_equivalence() -> None:
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import _reorder_q_gate_rows
+
+    torch.manual_seed(0)
+    num_heads, head_dim, hidden = 12, 256, 512
+    x = torch.randn(8, hidden, dtype=torch.bfloat16)
+    w_hf = torch.randn(2 * num_heads * head_dim, hidden, dtype=torch.bfloat16)
+    qkv_hf = torch.nn.functional.linear(x, w_hf)
+    q_ref, g_ref = qkv_hf.view(-1, num_heads, 2 * head_dim).chunk(2, dim=-1)
+
+    w_grouped = _reorder_q_gate_rows(w_hf, num_heads, head_dim)
+    qkv_grouped = torch.nn.functional.linear(x, w_grouped)
+    q_got, g_got = qkv_grouped.split(num_heads * head_dim, dim=-1)
+    torch.testing.assert_close(q_got.view_as(q_ref), q_ref, rtol=0, atol=0)
+    torch.testing.assert_close(g_got.view_as(g_ref), g_ref, rtol=0, atol=0)
+
+    # Also verify FP8 block scale row reorder matches dequantized weights
+    s_hf = torch.rand(2 * num_heads * (head_dim // 128), hidden // 128, dtype=torch.float32) + 0.1
+    s_grouped = _reorder_q_gate_rows(s_hf, num_heads, head_dim // 128)
+    s_exp_ref = s_hf.view(num_heads, 2, head_dim // 128, -1).transpose(0, 1).reshape_as(s_hf)
+    torch.testing.assert_close(s_grouped, s_exp_ref, rtol=0, atol=0)
+
+
+def test_cpu_reshape_paged_cache_fp8_saturation_and_nan() -> None:
+    from xllm.python_v2.platforms.musa.ops.cache import reshape_paged_cache
+
+    k_cache = torch.zeros((2, 4, 2, 4), dtype=torch.float8_e4m3fn)
+    v_cache = torch.zeros((2, 4, 2, 4), dtype=torch.float8_e4m3fn)
+    keys = torch.tensor([[[1000.0, -1000.0, float("nan"), 1.5], [-448.0, 448.0, 0.0, -0.5]]], dtype=torch.bfloat16)
+    values = keys.clone()
+    slot_mapping = torch.tensor([1], dtype=torch.int32)
+    reshape_paged_cache(slot_mapping, keys, values, k_cache, v_cache)
+    written_k = k_cache[0, 1]
+    assert written_k[0, 0].float().item() == 448.0
+    assert written_k[0, 1].float().item() == -448.0
+    assert torch.isnan(written_k[0, 2]).item()
+    assert not torch.isnan(written_k[0, 0]).item()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_query_cast_and_gather_fp8_paged_kv_contiguous() -> None:
+    dev = torch.device("musa", 0)
+    torch.manual_seed(1)
+    q = torch.randn(4, 12, 256, dtype=torch.bfloat16, device=dev) * 2.0
+    q[0, 0, 0] = 900.0
+    q[0, 0, 1] = -900.0
+    q[0, 0, 2] = float("nan")
+    q_fp8 = torch.ops.xllm_ops.query_cast_fp8_e4m3(q)
+    assert q_fp8.dtype == torch.float8_e4m3fn
+    assert q_fp8[0, 0, 0].float().item() == 448.0
+    assert q_fp8[0, 0, 1].float().item() == -448.0
+    assert torch.isnan(q_fp8[0, 0, 2]).item()
+
+    # gather_fp8_paged_kv_contiguous bounds and values
+    page_size, kv_heads, hd = 64, 2, 256
+    k_cache = (torch.randn(6, page_size, kv_heads, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    v_cache = (torch.randn(6, page_size, kv_heads, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    page_table = torch.tensor([[3, 1, 5]], dtype=torch.int32, device=dev)
+    seqused_k = torch.tensor([140], dtype=torch.int32, device=dev)
+    k_contig, v_contig = torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k_cache, v_cache, page_table, seqused_k)
+    assert k_contig.shape[1] == 4 * page_size  # rounded up to even blocks = 4
+    expected_k = torch.cat([k_cache[3], k_cache[1], k_cache[5][: 140 - 128]], dim=0)
+    expected_v = torch.cat([v_cache[3], v_cache[1], v_cache[5][: 140 - 128]], dim=0)
+    torch.testing.assert_close(k_contig[0, :140].float(), expected_k.float(), rtol=0, atol=0)
+    torch.testing.assert_close(v_contig[0, :140].float(), expected_v.float(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fused_qk_norm_rope_and_fp8_mrope() -> None:
+    dev = torch.device("musa", 0)
+    torch.manual_seed(2)
+    t, nq, nkv, hd, rdim, eps = 6, 12, 2, 256, 64, 1e-6
+    qkv = torch.randn(t, (2 * nq + 2 * nkv) * hd, dtype=torch.bfloat16, device=dev)
+    qw = torch.randn(hd, dtype=torch.bfloat16, device=dev) * 0.1
+    kw = torch.randn(hd, dtype=torch.bfloat16, device=dev) * 0.1
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rdim, 2, dtype=torch.float32, device=dev) / rdim))
+    pos_grid = torch.arange(64, dtype=torch.float32, device=dev)[:, None] * inv_freq[None, :]
+    cos_sin = torch.cat([pos_grid.cos(), pos_grid.sin()], dim=-1).to(torch.bfloat16).contiguous()
+
+    # 1D with cache write (GemmaRMSNorm offset=1 because k_head_offset = 2 * nq)
+    pos1d = torch.tensor([0, 3, 5, 7, 11, 13], dtype=torch.int64, device=dev)
+    slots = torch.tensor([2, 5, 10, 64, 65, 70], dtype=torch.int32, device=dev)
+    kc_bf16 = torch.zeros(2, 64, nkv, hd, dtype=torch.bfloat16, device=dev)
+    vc_bf16 = torch.zeros(2, 64, nkv, hd, dtype=torch.bfloat16, device=dev)
+    qkv_bf16 = qkv.clone()
+    torch.ops.xllm_ops.fused_qk_norm_rope_with_cache(
+        qkv_bf16, nq, nkv, hd, eps, qw, kw, cos_sin, False, pos1d, 2 * nq, kc_bf16, vc_bf16, slots
+    )
+    # Gate and V slices unchanged
+    torch.testing.assert_close(qkv_bf16[:, nq * hd : 2 * nq * hd], qkv[:, nq * hd : 2 * nq * hd], rtol=0, atol=0)
+    torch.testing.assert_close(qkv_bf16[:, (2 * nq + nkv) * hd :], qkv[:, (2 * nq + nkv) * hd :], rtol=0, atol=0)
+    # K/V written to paged cache
+    k_slice = qkv_bf16[:, 2 * nq * hd : (2 * nq + nkv) * hd].view(t, nkv, hd)
+    v_slice = qkv_bf16[:, (2 * nq + nkv) * hd :].view(t, nkv, hd)
+    for idx, slot in enumerate(slots.tolist()):
+        blk, off = divmod(slot, 64)
+        torch.testing.assert_close(kc_bf16[blk, off], k_slice[idx], rtol=0, atol=0)
+        torch.testing.assert_close(vc_bf16[blk, off], v_slice[idx], rtol=0, atol=0)
+
+    # Reference 1D GemmaRMSNorm + Neox RoPE
+    def ref_norm_rope(vec, w, pos_ids):
+        f = vec.float()
+        rstd = torch.rsqrt(f.square().mean(-1, keepdim=True) + eps)
+        normed = (f * rstd * (1.0 + w.float())).to(torch.bfloat16).float()
+        rot = normed[..., :rdim]
+        half = rdim // 2
+        c = cos_sin[pos_ids, :half].float().unsqueeze(1)
+        s = cos_sin[pos_ids, half:].float().unsqueeze(1)
+        x1, x2 = rot[..., :half], rot[..., half:]
+        out = normed.clone()
+        out[..., :half] = x1 * c - x2 * s
+        out[..., half:rdim] = x2 * c + x1 * s
+        return out.to(torch.bfloat16)
+
+    q_ref = ref_norm_rope(qkv[:, : nq * hd].view(t, nq, hd), qw, pos1d)
+    k_ref = ref_norm_rope(qkv[:, 2 * nq * hd : (2 * nq + nkv) * hd].view(t, nkv, hd), kw, pos1d)
+    torch.testing.assert_close(qkv_bf16[:, : nq * hd].view(t, nq, hd), q_ref, rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(k_slice, k_ref, rtol=1e-2, atol=2e-2)
+
+    # 2D mRoPE FP8 with cache write
+    pos2d = torch.randint(0, 32, (3, t), dtype=torch.int64, device=dev)
+    kc_fp8 = torch.zeros(2, 64, nkv, hd, dtype=torch.float8_e4m3fn, device=dev)
+    vc_fp8 = torch.zeros(2, 64, nkv, hd, dtype=torch.float8_e4m3fn, device=dev)
+    q_bf16_2d, k_bf16_2d = torch.ops.xllm_ops.fused_qk_norm_partial_mrope(
+        qkv, nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos2d, 2 * nq, [11, 11, 10], True
+    )
+    q_fp8_2d, _ = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(
+        qkv, nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos2d, 2 * nq, [11, 11, 10], True, kc_fp8, vc_fp8, slots
+    )
+    torch.testing.assert_close(
+        q_fp8_2d.float(), q_bf16_2d.clamp(-448, 448).to(torch.float8_e4m3fn).float(), rtol=0, atol=0
+    )
+    for idx, slot in enumerate(slots.tolist()):
+        blk, off = divmod(slot, 64)
+        torch.testing.assert_close(
+            kc_fp8[blk, off].float(),
+            k_bf16_2d[idx].view(nkv, hd).clamp(-448, 448).to(torch.float8_e4m3fn).float(),
+            rtol=0,
+            atol=0,
+        )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fp8_quant_kernels_and_fa3_gate_quant() -> None:
+    from xllm.python_v2.platforms.musa.ops.attention.fa3_fp8_gate_quant import fa3_fp8_contig_gqa6_gate_quant
+    from xllm.python_v2.platforms.musa.ops.normalization import fast_rms_norm_gated_fp8
+    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import quantize_swiglu_fp8
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(3)
+
+    # 1. fused_mul_sigmoid_gate_quant_fp8
+    x = torch.randn(4, 3072, dtype=torch.bfloat16, device=dev)
+    g = torch.randn(4, 3072, dtype=torch.bfloat16, device=dev)
+    oq, os_ = torch.ops.xllm_ops.fused_mul_sigmoid_gate_quant_fp8(x, g)
+    ref_y = (x * torch.sigmoid(g.float()).to(torch.bfloat16)).float().view(4, 24, 128)
+    # Match rounding in kernel: float(bf16(float(x) * sigmoid(float(g))))
+    ref_bf16 = (x.float() * torch.sigmoid(g.float())).to(torch.bfloat16).float().view(4, 24, 128)
+    ref_s = (ref_bf16.abs().amax(dim=-1) / 448.0).clamp(min=1e-10)
+    ref_q = (ref_bf16 / ref_s.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(4, 3072)
+    torch.testing.assert_close(oq.float(), ref_q.float(), rtol=0, atol=0)
+    torch.testing.assert_close(os_, ref_s, rtol=1e-5, atol=1e-6)
+
+    # 2. quantize_swiglu_fp8 -> fused_swiglu_quant_fp8
+    gu = torch.randn(4, 2 * 4352, dtype=torch.bfloat16, device=dev)
+    sq, ss = quantize_swiglu_fp8(gu)
+    assert sq.shape == (4, 4352) and sq.dtype == torch.float8_e4m3fn
+    assert ss.shape == (4, 4352 // 128) and ss.dtype == torch.float32
+    deq = (sq.float().view(4, -1, 128) * ss.unsqueeze(-1)).view(4, 4352)
+    g_part, u_part = gu.chunk(2, dim=-1)
+    sw_ref = torch.nn.functional.silu(g_part.float()) * u_part.float()
+    assert torch.nn.functional.cosine_similarity(deq.flatten(), sw_ref.flatten(), dim=0).item() > 0.995
+
+    # 3. rms_norm_gated_fp8 -> fused_gated_rms_norm_quant_fp8
+    out_3d = torch.randn(4, 12, 128, dtype=torch.bfloat16, device=dev)
+    z_3d = torch.randn(4, 12, 128, dtype=torch.bfloat16, device=dev)
+    w = torch.randn(128, dtype=torch.bfloat16, device=dev)
+    rq, rs = fast_rms_norm_gated_fp8(out_3d, z_3d, w, 1e-6)
+    assert rq.shape == (4, 12 * 128) and rq.dtype == torch.float8_e4m3fn
+    assert rs.shape == (4, 12) and rs.dtype == torch.float32
+
+    # 4. fa3_fp8_contig_gqa6_gate_quant vs unfused flash_attn_varlen_func + mul_sigmoid_gate_quant
+    from mate.mha_interface import flash_attn_varlen_func
+
+    sq_len, nq, nkv, hd = 256, 12, 2, 256
+    q = (torch.randn(sq_len, nq, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    k = (torch.randn(1, sq_len, nkv, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    v = (torch.randn(1, sq_len, nkv, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(torch.float8_e4m3fn)
+    qkv_buf = torch.randn(sq_len, 2 * nq * hd + 2 * nkv * hd, dtype=torch.bfloat16, device=dev)
+    gate = qkv_buf[:, nq * hd : 2 * nq * hd]
+    cu = torch.tensor([0, sq_len], dtype=torch.int32, device=dev)
+    seq_k = torch.tensor([sq_len], dtype=torch.int32, device=dev)
+    scale = hd**-0.5
+
+    fq, fs = fa3_fp8_contig_gqa6_gate_quant(q, k, v, cu, seq_k, sq_len, scale, gate)
+    unfused = flash_attn_varlen_func(q, k[0], v[0], cu, cu, sq_len, sq_len, softmax_scale=scale, causal=True).reshape(
+        sq_len, nq * hd
+    )
+    uq, us = torch.ops.xllm_ops.fused_mul_sigmoid_gate_quant_fp8(unfused, gate)
+    deq_f = (fq.float().view(sq_len, -1, 128) * fs.unsqueeze(-1)).flatten()
+    deq_u = (uq.float().view(sq_len, -1, 128) * us.unsqueeze(-1)).flatten()
+    assert torch.nn.functional.cosine_similarity(deq_f, deq_u, dim=0).item() > 0.999
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_skinny_gemms_and_conv_verify_proj() -> None:
+    dev = torch.device("musa", 0)
+    torch.manual_seed(4)
+
+    # BF16 skinny GEMM
+    x = torch.randn(4, 5120, dtype=torch.bfloat16, device=dev) * 0.1
+    w = torch.randn(48, 5120, dtype=torch.bfloat16, device=dev) * 0.1
+    out = torch.empty(4, 48, dtype=torch.bfloat16, device=dev)
+    torch.ops.xllm_ops.skinny_bf16_gemm(x, w, out)
+    torch.testing.assert_close(out, torch.nn.functional.linear(x, w), rtol=1e-2, atol=2e-2)
+
+    # FP8 skinny GEMM (N >= 65536)
+    a = (torch.randn(2, 5120, dtype=torch.bfloat16, device=dev) * 0.1).to(torch.float8_e4m3fn)
+    b = (torch.randn(65536, 5120, dtype=torch.bfloat16, device=dev) * 0.1).to(torch.float8_e4m3fn)
+    a_s = torch.ones(2, 40, dtype=torch.float32, device=dev)
+    b_s = torch.ones(512, 40, dtype=torch.float32, device=dev)
+    out_fp8 = torch.empty(2, 65536, dtype=torch.bfloat16, device=dev)
+    torch.ops.xllm_ops.fp8_skinny_gemm(a, b, a_s, b_s, out_fp8)
+    from mate.deep_gemm import fp8_gemm_nt
+
+    ref_fp8 = torch.empty_like(out_fp8)
+    fp8_gemm_nt((a, a_s), (b, b_s), ref_fp8, backend="mudnn")
+    assert (
+        torch.nn.functional.cosine_similarity(out_fp8.float().flatten(), ref_fp8.float().flatten(), dim=0).item()
+        > 0.9999
+    )
+
+    # causal_conv1d_mtp_verify_with_projection
+    bs, conv_dim, w_len = 2, 5120, 4
+    inp = torch.randn(bs, w_len, conv_dim, dtype=torch.bfloat16, device=dev) * 0.2
+    cw = torch.randn(conv_dim, 4, dtype=torch.bfloat16, device=dev) * 0.2
+    st_ref = torch.randn(8, w_len + 2, conv_dim, dtype=torch.bfloat16, device=dev) * 0.2
+    st_fused = st_ref.clone()
+    idx64 = torch.tensor([1, 3], dtype=torch.int64, device=dev)
+    acc64 = torch.tensor([3, 4], dtype=torch.int64, device=dev)
+    out_ref = torch.ops.xllm_ops.causal_conv1d_spec_verify(
+        inp.transpose(1, 2), cw, st_ref.transpose(1, 2), idx64, acc64
+    ).transpose(1, 2)
+    h = torch.randn(bs * w_len, 5120, dtype=torch.bfloat16, device=dev) * 0.1
+    out_c = torch.empty_like(inp)
+    out_ba = torch.empty(bs * w_len, 48, dtype=torch.bfloat16, device=dev)
+    torch.ops.xllm_ops.causal_conv1d_mtp_verify_with_projection(
+        inp.transpose(1, 2),
+        cw,
+        st_fused.transpose(1, 2),
+        idx64.to(torch.int32),
+        acc64,
+        out_c.transpose(1, 2),
+        h,
+        w,
+        out_ba,
+    )
+    torch.testing.assert_close(out_c, out_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(st_fused, st_ref, rtol=0, atol=0)
+    torch.testing.assert_close(out_ba, torch.nn.functional.linear(h, w), rtol=1e-2, atol=2e-2)
+
+
+def _tp2_worker(rank: int, world_size: int, port: int) -> None:
+    import torch_musa  # noqa: F401
+    import xllm_export  # noqa: F401
+
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+    from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import (
+        get_tp_all_reduce_norm,
+        prepare_tp_norm_inputs,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.musa.set_device(rank)
+    device = torch.device("musa", rank)
+    dist.init_process_group(backend="mccl", rank=rank, world_size=world_size)
+    distributed.register_group("tp", dist.group.WORLD, device=device)
+    try:
+        comm = get_tp_all_reduce_norm(device, hidden=5120, tp_size=world_size, max_rows=32)
+        assert comm is not None
+        assert len(comm._staging_slots) == 2
+
+        torch.manual_seed(100 + rank)
+        rows = 4
+        x0 = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        x1 = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        res = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        w = torch.randn(5120, dtype=torch.bfloat16, device=device) * 0.1
+
+        # Eager ping-pong across intermediate skip_end_barrier=True and closeout skip_end_barrier=False
+        buf0 = comm.projection_output(rows)
+        assert buf0 is not None
+        buf0.copy_(x0)
+        oq0, os0, r1, h0 = comm.forward_quantized(buf0, res, w, 1e-6, keep_hidden=True, skip_end_barrier=True)
+        assert oq0.shape == (rows, 5120) and oq0.dtype == torch.float8_e4m3fn
+        assert os0.shape == (rows, 40) and os0.dtype == torch.float32
+        assert h0 is not None and h0.shape == (rows, 5120)
+
+        buf1 = comm.projection_output(rows)
+        assert buf1 is not None and buf1.data_ptr() != buf0.data_ptr()
+        buf1.copy_(x1)
+        out1, r2 = comm.forward(buf1, r1, w, 1e-6, skip_end_barrier=False)
+        assert out1.shape == (rows, 5120) and r2.shape == (rows, 5120)
+
+        # Reference check via dist.all_reduce
+        sum0 = x0.clone()
+        dist.all_reduce(sum0, group=dist.group.WORLD)
+        res_ref = (sum0.float() + res.float()).to(torch.bfloat16)
+        torch.testing.assert_close(r1, res_ref, rtol=1e-2, atol=2e-2)
+
+        # MUSA Graph capture & replay using prepare_tp_norm_inputs
+        stream = torch.musa.Stream(device=device)
+        gx0 = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        gx1 = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        gres = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+
+        def run_step():
+            q, s, r_mid, hb = comm.forward_quantized(gx0, gres, w, 1e-6, keep_hidden=True, skip_end_barrier=True)
+            bf, r_end = comm.forward(gx1, r_mid, w, 1e-6, skip_end_barrier=False)
+            return q, s, hb, bf, r_end
+
+        stream.wait_stream(torch.musa.current_stream(device))
+        with torch.musa.stream(stream):
+            with prepare_tp_norm_inputs() as registration:
+                run_step()
+            graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(graph, stream=stream):
+                gq, gs, ghb, gbf, grend = run_step()
+            registration.bind()
+            gx0.mul_(1.5)
+            gx1.mul_(0.5)
+            graph.replay()
+        stream.synchronize()
+        eq, es, _, eb, er = run_step()
+        torch.testing.assert_close(gbf, eb, rtol=0, atol=0)
+        torch.testing.assert_close(grend, er, rtol=0, atol=0)
+        torch.testing.assert_close(gq.float(), eq.float(), rtol=0, atol=0)
+        torch.testing.assert_close(gs, es, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+def test_tp2_dual_pingpong_and_musa_graph_replay() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    mp.spawn(_tp2_worker, args=(2, port), nprocs=2, join=True)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen3_5_sparse_dict_caches_path_a(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Qwen3_5Attention resolves sparse dict caches when layer_id >= len(caches)."""
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models import qwen3_5 as q35_mod
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import (
+        Qwen3_5Attention,
+        Qwen3_5Config,
+    )
+    from xllm.python_v2.platforms.musa.ops.fp8_linear import MusaFP8RowParallelLinear
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    device = torch.device("musa:0")
+    dtype = torch.bfloat16
+    layer_id = 19
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 20,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["linear_attention" if i < 19 else "full_attention" for i in range(20)],
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+        }
+    )
+    rotary = PartialRotaryEmbedding(256, 64, 4096, 10000000.0, dtype, device)
+    attn = Qwen3_5Attention(cfg, layer_id, dtype, device, rotary)
+    attn.o_proj = MusaFP8RowParallelLinear(
+        attn.o_proj,
+        (
+            torch.zeros(cfg.hidden_size, attn.q_size, dtype=torch.float8_e4m3fn, device=device),
+            torch.ones(cfg.hidden_size // 128, attn.q_size // 128, dtype=torch.float32, device=device),
+        ),
+    )
+
+    seq_len = 16
+    qkv_out = torch.randn(seq_len, 2 * attn.q_size + 2 * attn.kv_size, dtype=dtype, device=device) * 0.1
+    monkeypatch.setattr(attn.qkv_proj, "forward", lambda _h: qkv_out)
+
+    calls = {"fa3_gate_quant": 0, "o_proj_quant": 0}
+    orig_fa3 = q35_mod.fa3_fp8_contig_gqa6_gate_quant
+
+    def spy_fa3(*args, **kwargs):
+        calls["fa3_gate_quant"] += 1
+        return orig_fa3(*args, **kwargs)
+
+    monkeypatch.setattr(q35_mod, "fa3_fp8_contig_gqa6_gate_quant", spy_fa3)
+    monkeypatch.setattr(
+        attn.o_proj,
+        "forward_quantized",
+        lambda q, s, output=None: (
+            calls.__setitem__("o_proj_quant", calls["o_proj_quant"] + 1)
+            or torch.zeros(q.shape[0], cfg.hidden_size, dtype=dtype, device=device)
+        ),
+    )
+
+    k_cache = torch.zeros(4, 64, 2, 256, dtype=torch.float8_e4m3fn, device=device)
+    v_cache = torch.zeros(4, 64, 2, 256, dtype=torch.float8_e4m3fn, device=device)
+    metadata = PagedAttentionMetadata(
+        caches={layer_id: (k_cache, v_cache)},
+        slot_mapping=torch.arange(seq_len, dtype=torch.int32, device=device),
+        block_table=torch.zeros(1, 2, dtype=torch.int32, device=device),
+        kv_seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=device),
+        cu_seqlens=torch.tensor([0, seq_len], dtype=torch.int32, device=device),
+        query_lengths=(seq_len,),
+        kv_lengths=(seq_len,),
+        max_query_len=seq_len,
+        max_seq_len=seq_len,
+        is_prefill=True,
+        is_graph=False,
+    )
+    hidden = torch.randn(seq_len, cfg.hidden_size, dtype=dtype, device=device)
+    positions = torch.arange(seq_len, dtype=torch.int64, device=device)
+
+    with set_forward_context(ForwardContext(execution_contexts={PagedAttentionMetadata: metadata})):
+        out = attn(positions, hidden)
+
+    assert out.shape == (seq_len, cfg.hidden_size)
+    assert calls["fa3_gate_quant"] == 1
+    assert calls["o_proj_quant"] == 1
+    assert k_cache[0, :seq_len].float().abs().sum().item() > 0
+    assert v_cache[0, :seq_len].float().abs().sum().item() > 0
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen3_5_fp8_kv_unaligned_rotary_falls_back_to_normal_rope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify head_dim=256, rotary_dim=60 skips fused FP8 RoPE and uses normal RoPE + FP8 KV write/query cast."""
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention, Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    device = torch.device("musa:0")
+    dtype = torch.bfloat16
+    layer_id = 0
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 60 / 256,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["full_attention"],
+        }
+    )
+    rotary = PartialRotaryEmbedding(256, 60, 4096, 10000000.0, dtype, device)
+    attn = Qwen3_5Attention(cfg, layer_id, dtype, device, rotary)
+
+    seq_len = 8
+    qkv_out = torch.randn(seq_len, 2 * attn.q_size + 2 * attn.kv_size, dtype=dtype, device=device) * 0.1
+    monkeypatch.setattr(attn.qkv_proj, "forward", lambda _h: qkv_out)
+
+    calls = {"fused_fp8": 0, "rotary": 0, "reshape_cache": 0, "query_cast": 0, "paged_prefill": 0}
+    orig_fused_fp8 = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8
+    orig_rotary = attn.rotary.forward
+    orig_reshape = fa3_kernels.reshape_paged_cache
+    orig_query_cast = torch.ops.xllm_ops.query_cast_fp8_e4m3
+
+    def spy_fused_fp8(*args, **kwargs):
+        calls["fused_fp8"] += 1
+        return orig_fused_fp8(*args, **kwargs)
+
+    def spy_rotary(*args, **kwargs):
+        calls["rotary"] += 1
+        return orig_rotary(*args, **kwargs)
+
+    def spy_reshape(*args, **kwargs):
+        calls["reshape_cache"] += 1
+        return orig_reshape(*args, **kwargs)
+
+    def spy_query_cast(q):
+        calls["query_cast"] += 1
+        return orig_query_cast(q)
+
+    def spy_paged_prefill(*args, **kwargs):
+        calls["paged_prefill"] += 1
+        q_in = fa3_kernels.prepare_paged_query(args[0], args[1].dtype)
+        assert q_in.dtype == torch.float8_e4m3fn
+        return torch.zeros(q_in.shape, dtype=dtype, device=device)
+
+    monkeypatch.setattr(torch.ops.xllm_ops, "fused_qk_norm_partial_mrope_fp8", spy_fused_fp8)
+    monkeypatch.setattr(attn.rotary, "forward", spy_rotary)
+    monkeypatch.setattr(fa3_kernels, "reshape_paged_cache", spy_reshape)
+    monkeypatch.setattr(torch.ops.xllm_ops, "query_cast_fp8_e4m3", spy_query_cast)
+    monkeypatch.setattr(
+        fa3_kernels,
+        "prepare_paged_prefill_scheduler",
+        lambda *args, **kwargs: torch.empty(1, dtype=torch.int32, device=device),
+    )
+    monkeypatch.setattr(fa3_kernels, "paged_prefill_attention", spy_paged_prefill)
+
+    k_cache = torch.zeros(2, 64, 2, 256, dtype=torch.float8_e4m3fn, device=device)
+    v_cache = torch.zeros(2, 64, 2, 256, dtype=torch.float8_e4m3fn, device=device)
+    metadata = PagedAttentionMetadata(
+        caches={layer_id: (k_cache, v_cache)},
+        slot_mapping=torch.arange(seq_len, dtype=torch.int32, device=device),
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=device),
+        kv_seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=device),
+        cu_seqlens=torch.tensor([0, seq_len], dtype=torch.int32, device=device),
+        query_lengths=(seq_len,),
+        kv_lengths=(seq_len,),
+        max_query_len=seq_len,
+        max_seq_len=seq_len,
+        is_prefill=True,
+        is_graph=False,
+    )
+    hidden = torch.randn(seq_len, cfg.hidden_size, dtype=dtype, device=device)
+    positions = torch.arange(seq_len, dtype=torch.int64, device=device)
+
+    assert not attn._can_use_fp8_kv_path(qkv_out, positions, metadata, k_cache, v_cache, True)
+    with set_forward_context(ForwardContext(execution_contexts={PagedAttentionMetadata: metadata})):
+        out = attn(positions, hidden)
+
+    assert out.shape == (seq_len, cfg.hidden_size)
+    assert calls["fused_fp8"] == 0
+    assert calls["rotary"] == 2
+    assert calls["reshape_cache"] == 1
+    assert calls["paged_prefill"] == 1
+    assert calls["query_cast"] == 1
+    assert k_cache[0, :seq_len].float().abs().sum().item() > 0
+    assert v_cache[0, :seq_len].float().abs().sum().item() > 0
+
+
+def test_musa_executor_supports_unscaled_fp8_kv_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MusaExecutor checks actual loaded model capabilities for FP8 KV cache."""
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa import executor as musa_executor
+    from xllm.python_v2.platforms.musa.models.base import PyModelBase
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+
+    class _UnsupportedModel(PyModelBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Identity()
+            self.lm_head = None
+
+    def _make_executor(models: dict[str, object]) -> musa_executor.MusaExecutor:
+        backend = SimpleNamespace(models=models)
+        monkeypatch.setattr(musa_executor.ModelExecutor, "from_model", lambda *args, **kwargs: backend)
+        return musa_executor.MusaExecutor(
+            next(iter(models.values())),
+            {"device": "cpu", "max_tokens_per_batch": 64, "dp_size": 1},
+            8,
+        )
+
+    base_qwen_cfg = {
+        "device": "cpu",
+        "dtype": "bfloat16",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "layer_types": ["full_attention"],
+    }
+    qwen_model = Qwen3_5ForCausalLM(base_qwen_cfg)
+    assert _make_executor({"main": qwen_model}).supports_unscaled_fp8_kv_cache()
+
+    qwen_linear_only = Qwen3_5ForCausalLM({**base_qwen_cfg, "layer_types": ["linear_attention"]})
+    assert not _make_executor({"main": qwen_linear_only}).supports_unscaled_fp8_kv_cache()
+
+    mtp_model = Qwen3_5MtpForCausalLM(base_qwen_cfg)
+    assert _make_executor({"draft": mtp_model}).supports_unscaled_fp8_kv_cache()
+
+    dflash2_cfg = {
+        "device": "cpu",
+        "dtype": "bfloat16",
+        "model_type": "qwen3_dflash2",
+        "is_draft_engine": True,
+        "num_speculative_tokens": 3,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "use_sliding_window": True,
+        "sliding_window": 4,
+        "dflash2_block_size": 4,
+        "dflash2_conv_group_size": 2,
+        "dflash2_conv_kernel_size": 2,
+        "dflash2_selector_rank": 16,
+        "dflash2_selector_top_k": 4,
+        "dflash_config": {"target_layer_ids": [0], "mask_token_id": 1},
+    }
+    dflash2_model = DFlash2Qwen3ForCausalLM(dflash2_cfg)
+    monkeypatch.setattr(
+        musa_executor.ModelExecutor,
+        "from_model",
+        lambda *args, **kwargs: SimpleNamespace(models={"draft": dflash2_model}),
+    )
+    dflash2_exec = musa_executor.MusaExecutor(
+        dflash2_model,
+        {
+            "device": "cpu",
+            "model_type": "qwen3_dflash2",
+            "is_draft_engine": True,
+            "num_speculative_tokens": 3,
+            "max_tokens_per_batch": 64,
+            "dp_size": 1,
+        },
+        8,
+    )
+    assert dflash2_exec.supports_unscaled_fp8_kv_cache()
+
+    assert not _make_executor({"main": _UnsupportedModel()}).supports_unscaled_fp8_kv_cache()
+    assert not _make_executor({"main": qwen_model, "other": _UnsupportedModel()}).supports_unscaled_fp8_kv_cache()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fused_swiglu_quant_fp8_large_rows() -> None:
+    """Verify fused_swiglu_quant_fp8 launches and matches ref when num_rows > 65535."""
+    dev = torch.device("musa", 0)
+    torch.manual_seed(11)
+    num_rows = 65536
+    gu = torch.randn(num_rows, 256, dtype=torch.bfloat16, device=dev) * 0.5
+    oq, os_ = torch.ops.xllm_ops.fused_swiglu_quant_fp8(gu, 128)
+    assert oq.shape == (num_rows, 128) and oq.dtype == torch.float8_e4m3fn
+    assert os_.shape == (num_rows, 1) and os_.dtype == torch.float32
+    assert torch.isfinite(os_).all()
+    for row in (0, 65535):
+        deq = oq[row].float() * os_[row].float()
+        g_part, u_part = gu[row].chunk(2, dim=-1)
+        ref = torch.nn.functional.silu(g_part.float()) * u_part.float()
+        assert torch.nn.functional.cosine_similarity(deq, ref, dim=0).item() > 0.995
+
+
+def _assert_check_aborts(body: str) -> None:
+    import subprocess
+    import sys
+
+    script = "import torch, torch_musa, xllm_export\n" + body
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert proc.returncode != 0, f"Expected CHECK abort, exited 0. stderr={proc.stderr}"
+    assert "Check failed:" in proc.stderr, f"Expected glog Check failed message, got: {proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_gather_fp8_paged_kv_contiguous_page_sizes_and_validation() -> None:
+    """Verify 128-token TileN alignment for non-64 page sizes and input validation."""
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention, Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.fp8_linear import MusaFP8RowParallelLinear
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(12)
+    kv_heads, hd = 2, 256
+    for page_size, seqused in ((16, 37), (32, 70)):
+        num_blocks = 8
+        k_cache = (torch.randn(num_blocks, page_size, kv_heads, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        v_cache = (torch.randn(num_blocks, page_size, kv_heads, hd, dtype=torch.bfloat16, device=dev) * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        active_blocks = (seqused + page_size - 1) // page_size
+        page_table = torch.tensor([[5, 2, 7, 1][:active_blocks]], dtype=torch.int32, device=dev)
+        seqused_k = torch.tensor([seqused], dtype=torch.int32, device=dev)
+        k_contig, v_contig = torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k_cache, v_cache, page_table, seqused_k)
+        assert k_contig.shape[1] % 128 == 0 and k_contig.shape[1] >= seqused
+        assert v_contig.shape == k_contig.shape
+        blocks_flat_k = torch.cat([k_cache[b] for b in page_table[0].tolist()], dim=0)[:seqused]
+        blocks_flat_v = torch.cat([v_cache[b] for b in page_table[0].tolist()], dim=0)[:seqused]
+        torch.testing.assert_close(k_contig[0, :seqused].float(), blocks_flat_k.float(), rtol=0, atol=0)
+        torch.testing.assert_close(v_contig[0, :seqused].float(), blocks_flat_v.float(), rtol=0, atol=0)
+        assert (k_contig[0, seqused:].view(torch.uint8) == 0).all()
+        assert (v_contig[0, seqused:].view(torch.uint8) == 0).all()
+
+    # Invalid dtype / device / empty seqused_k must fail CHECK
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "k64 = torch.zeros(4, 64, 2, 256, dtype=torch.float8_e4m3fn, device=dev)\n"
+        "v64 = torch.zeros_like(k64)\n"
+        "pt_ok = torch.zeros(1, 2, dtype=torch.int32, device=dev)\n"
+        "sq_ok = torch.tensor([10], dtype=torch.int32, device=dev)\n"
+    )
+    _assert_check_aborts(
+        setup + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok.to(torch.int64), sq_ok)\n"
+    )
+    _assert_check_aborts(
+        setup + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok, sq_ok.to(torch.int64))\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok, torch.empty(0, dtype=torch.int32, device=dev))\n"
+    )
+    _assert_check_aborts(setup + "torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(k64, v64, pt_ok.cpu(), sq_ok)\n")
+
+    # _can_use_contiguous_fp8_prefill guard checks page_size 128-alignment and metadata dtypes
+    k64 = torch.zeros(4, 64, kv_heads, hd, dtype=torch.float8_e4m3fn, device=dev)
+    v64 = torch.zeros_like(k64)
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["full_attention"],
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+        }
+    )
+    rotary = PartialRotaryEmbedding(256, 64, 4096, 10000000.0, torch.bfloat16, dev)
+    attn = Qwen3_5Attention(cfg, 0, torch.bfloat16, dev, rotary)
+    attn.o_proj = MusaFP8RowParallelLinear(
+        attn.o_proj,
+        (
+            torch.zeros(cfg.hidden_size, attn.q_size, dtype=torch.float8_e4m3fn, device=dev),
+            torch.ones(cfg.hidden_size // 128, attn.q_size // 128, dtype=torch.float32, device=dev),
+        ),
+    )
+    gate = torch.empty(8, attn.q_size, dtype=torch.bfloat16, device=dev)
+    meta_ok = PagedAttentionMetadata(
+        caches={0: (k64, v64)},
+        slot_mapping=torch.arange(8, dtype=torch.int32, device=dev),
+        block_table=torch.zeros(1, 2, dtype=torch.int32, device=dev),
+        kv_seq_lens=torch.tensor([8], dtype=torch.int32, device=dev),
+        cu_seqlens=torch.tensor([0, 8], dtype=torch.int32, device=dev),
+        query_lengths=(8,),
+        kv_lengths=(8,),
+        max_query_len=8,
+        max_seq_len=8,
+        is_prefill=True,
+        is_graph=False,
+    )
+    assert attn._can_use_contiguous_fp8_prefill(meta_ok, k64, gate)
+    k48 = torch.zeros(4, 48, kv_heads, hd, dtype=torch.float8_e4m3fn, device=dev)
+    assert not attn._can_use_contiguous_fp8_prefill(meta_ok, k48, gate)
+    meta_bad_bt = PagedAttentionMetadata(
+        caches={0: (k64, v64)},
+        slot_mapping=meta_ok.slot_mapping,
+        block_table=meta_ok.block_table.to(torch.int64),
+        kv_seq_lens=meta_ok.kv_seq_lens,
+        cu_seqlens=meta_ok.cu_seqlens,
+        query_lengths=(8,),
+        kv_lengths=(8,),
+        max_query_len=8,
+        max_seq_len=8,
+        is_prefill=True,
+        is_graph=False,
+    )
+    assert not attn._can_use_contiguous_fp8_prefill(meta_bad_bt, k64, gate)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fused_qk_norm_partial_mrope_fp8_validation_and_guards() -> None:
+    """Verify fused_qk_norm_partial_mrope_fp8 rejects partial cache args, bad dtypes, and unaligned slices."""
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Attention, Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "t, nq, nkv, hd, rdim, eps = 4, 12, 2, 256, 64, 1e-6\n"
+        "cols = (2 * nq + 2 * nkv) * hd\n"
+        "qkv = torch.randn(t, cols, dtype=torch.bfloat16, device=dev)\n"
+        "qw = torch.randn(hd, dtype=torch.bfloat16, device=dev)\n"
+        "kw = torch.randn(hd, dtype=torch.bfloat16, device=dev)\n"
+        "cos_sin = torch.randn(32, rdim, dtype=torch.bfloat16, device=dev)\n"
+        "pos = torch.arange(t, dtype=torch.int64, device=dev)\n"
+        "kc = torch.zeros(2, 64, nkv, hd, dtype=torch.float8_e4m3fn, device=dev)\n"
+        "vc = torch.zeros_like(kc)\n"
+        "slots = torch.arange(t, dtype=torch.int32, device=dev)\n"
+    )
+    # Partial optional cache arguments (both non-empty and empty) must fail CHECK
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv, nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos, 2 * nq, [], False, kc, vc, None)\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv[:0], nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos[:0], 2 * nq, [], False, kc, None, slots)\n"
+    )
+    # Wrong weight dtype / cos_sin shape / unaligned qkv slice must fail CHECK
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv, nq, nkv, hd, rdim, eps, qw.float(), kw, cos_sin, pos, 2 * nq, [], False, None, None, None)\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv, nq, nkv, hd, rdim, eps, qw, kw, cos_sin[:, : rdim // 2], pos, 2 * nq, [], False, None, None, None)\n"
+    )
+    _assert_check_aborts(
+        setup
+        + "flat = torch.randn(t * cols + 16, dtype=torch.bfloat16, device=dev); qkv_u = flat[1 : 1 + t * cols].view(t, cols); torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(qkv_u, nq, nkv, hd, rdim, eps, qw, kw, cos_sin, pos, 2 * nq, [], False, None, None, None)\n"
+    )
+
+    # _can_use_fp8_kv_path checks 16B alignment and cos_sin_cache shape
+    dev = torch.device("musa", 0)
+    t, nq, nkv, hd, rdim = 4, 12, 2, 256, 64
+    cols = (2 * nq + 2 * nkv) * hd
+    qkv = torch.randn(t, cols, dtype=torch.bfloat16, device=dev)
+    pos = torch.arange(t, dtype=torch.int64, device=dev)
+    kc = torch.zeros(2, 64, nkv, hd, dtype=torch.float8_e4m3fn, device=dev)
+    vc = torch.zeros_like(kc)
+    slots = torch.arange(t, dtype=torch.int32, device=dev)
+    flat_qkv = torch.randn(t * cols + 16, dtype=torch.bfloat16, device=dev)
+    qkv_unaligned = flat_qkv[1 : 1 + t * cols].view(t, cols)
+    assert qkv_unaligned.is_contiguous() and qkv_unaligned.data_ptr() % 16 != 0
+
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 1,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "vocab_size": 1024,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "tp_size": 1,
+            "tp_rank": 0,
+            "dp_size": 1,
+            "dp_rank": 0,
+            "layer_types": ["full_attention"],
+        }
+    )
+    rotary = PartialRotaryEmbedding(hd, rdim, 32, 10000000.0, torch.bfloat16, dev)
+    attn = Qwen3_5Attention(cfg, 0, torch.bfloat16, dev, rotary)
+    meta = PagedAttentionMetadata(
+        caches={0: (kc, vc)},
+        slot_mapping=slots,
+        block_table=torch.zeros(1, 1, dtype=torch.int32, device=dev),
+        kv_seq_lens=torch.tensor([t], dtype=torch.int32, device=dev),
+        cu_seqlens=torch.tensor([0, t], dtype=torch.int32, device=dev),
+        query_lengths=(t,),
+        kv_lengths=(t,),
+        max_query_len=t,
+        max_seq_len=t,
+        is_prefill=True,
+        is_graph=False,
+    )
+    assert attn._can_use_fp8_kv_path(qkv, pos, meta, kc, vc, True)
+    assert not attn._can_use_fp8_kv_path(qkv_unaligned, pos, meta, kc, vc, True)
+    flat_kc = torch.zeros(kc.numel() + 16, dtype=torch.uint8, device=dev)
+    kc_unaligned = flat_kc[1 : 1 + kc.numel()].view(torch.float8_e4m3fn).view_as(kc)
+    assert not attn._can_use_fp8_kv_path(qkv, pos, meta, kc_unaligned, vc, True)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fp8_skinny_gemm_device_validation() -> None:
+    """Verify fp8_skinny_gemm rejects CPU/cross-device tensors and checks target device props."""
+    dev0 = torch.device("musa", 0)
+    a = (torch.randn(2, 5120, dtype=torch.bfloat16, device=dev0) * 0.1).to(torch.float8_e4m3fn)
+    b = (torch.randn(65536, 5120, dtype=torch.bfloat16, device=dev0) * 0.1).to(torch.float8_e4m3fn)
+    a_s = torch.ones(2, 40, dtype=torch.float32, device=dev0)
+    b_s = torch.ones(512, 40, dtype=torch.float32, device=dev0)
+    out = torch.empty(2, 65536, dtype=torch.bfloat16, device=dev0)
+
+    with pytest.raises(NotImplementedError):
+        torch.ops.xllm_ops.fp8_skinny_gemm(a.cpu(), b.cpu(), a_s.cpu(), b_s.cpu(), out.cpu())
+
+    setup = (
+        "dev0 = torch.device('musa', 0)\n"
+        "a = torch.zeros(2, 5120, dtype=torch.float8_e4m3fn, device=dev0)\n"
+        "b = torch.zeros(65536, 5120, dtype=torch.float8_e4m3fn, device=dev0)\n"
+        "a_s = torch.ones(2, 40, dtype=torch.float32, device=dev0)\n"
+        "b_s = torch.ones(512, 40, dtype=torch.float32, device=dev0)\n"
+        "out = torch.empty(2, 65536, dtype=torch.bfloat16, device=dev0)\n"
+    )
+    _assert_check_aborts(setup + "torch.ops.xllm_ops.fp8_skinny_gemm(a, b.cpu(), a_s, b_s, out)\n")
+
+    if torch.musa.device_count() >= 2:
+        dev1 = torch.device("musa", 1)
+        _assert_check_aborts(
+            setup + "dev1 = torch.device('musa', 1); torch.ops.xllm_ops.fp8_skinny_gemm(a, b.to(dev1), a_s, b_s, out)\n"
+        )
+        out1 = torch.empty_like(out, device=dev1)
+        torch.ops.xllm_ops.fp8_skinny_gemm(a.to(dev1), b.to(dev1), a_s.to(dev1), b_s.to(dev1), out1)
+        assert torch.isfinite(out1).all()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_reshape_paged_cache_scalar_fallback_fp8_saturation() -> None:
+    """Verify MUSA scalar reshape_paged_cache fallback saturates >=464/Inf to +-448 and preserves NaN."""
+    dev = torch.device("musa", 0)
+    # n = 1 * 6 = 6 (not divisible by 4) forces scalar reshape_paged_cache_kernel fallback
+    k_cache = torch.zeros((2, 4, 1, 6), dtype=torch.float8_e4m3fn, device=dev)
+    v_cache = torch.zeros((2, 4, 1, 6), dtype=torch.float8_e4m3fn, device=dev)
+    keys = torch.tensor(
+        [
+            [[1000.0, -1000.0, 464.0, -464.0, float("inf"), float("-inf")]],
+            [[float("nan"), 1.5, 0.0, -0.5, 448.0, -448.0]],
+        ],
+        dtype=torch.bfloat16,
+        device=dev,
+    )
+    values = keys.clone()
+    slots = torch.tensor([1, 5], dtype=torch.int32, device=dev)
+    torch.ops.xllm_ops.reshape_paged_cache(slots, keys, values, k_cache, v_cache)
+
+    row0 = k_cache[0, 1, 0].cpu().float()
+    row1 = k_cache[1, 1, 0].cpu().float()
+    assert row0.tolist() == [448.0, -448.0, 448.0, -448.0, 448.0, -448.0]
+    assert torch.isnan(row1[0]).item()
+    assert row1[1:].tolist() == [1.5, 0.0, -0.5, 448.0, -448.0]
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_tp_all_reduce_norm_quant_validation() -> None:
+    """Verify tp_all_reduce_gemma_rms_norm_quant_out validates tensor dtypes and 8B output_q alignment."""
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "rows, hidden = 2, 128\n"
+        "inp = torch.zeros(rows, hidden, dtype=torch.bfloat16, device=dev)\n"
+        "res = torch.zeros_like(inp)\n"
+        "res_out = torch.zeros_like(inp)\n"
+        "oq = torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=dev)\n"
+        "os_ = torch.zeros(rows, hidden // 128, dtype=torch.float32, device=dev)\n"
+        "w = torch.zeros(hidden, dtype=torch.bfloat16, device=dev)\n"
+        "ptrs = torch.zeros(2, dtype=torch.int64, device='cpu')\n"
+    )
+    # Wrong output_q dtype
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, inp.clone(), os_, None, w, 0, 0, 2, 1e-6, False)\n"
+    )
+    # Wrong output_s dtype
+    _assert_check_aborts(
+        setup
+        + "torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, oq, inp[:, :1].clone(), None, w, 0, 0, 2, 1e-6, False)\n"
+    )
+    # Unaligned output_q (< 8B)
+    _assert_check_aborts(
+        setup
+        + "flat = torch.zeros(rows * hidden + 16, dtype=torch.uint8, device=dev); oq_u = flat[1 : 1 + rows * hidden].view(torch.float8_e4m3fn).view(rows, hidden); assert oq_u.data_ptr() % 8 != 0; torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, oq_u, os_, None, w, 0, 0, 2, 1e-6, False)\n"
+    )

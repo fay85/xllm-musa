@@ -104,6 +104,16 @@ class Platform final {
 
   static constexpr bool supports_compact_host_kv_transfer() { return is_mlu(); }
 
+  // Unscaled FP8 E4M3 KV cache stores raw 8-bit K/V elements with no
+  // separate scale tensors (scaling is unity at the attention boundary).
+  static constexpr bool supports_unscaled_fp8_kv_cache() { return is_musa(); }
+
+  // Pre-upload packed host input buffers on the prepare stream before
+  // waiting on the compute stream.
+  static constexpr bool supports_packed_input_preupload() {
+    return is_npu() || is_musa();
+  }
+
   static constexpr GraphCaptureSizeUnit graph_capture_size_unit() {
     if (is_mlu() || is_musa()) {
       return GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK;

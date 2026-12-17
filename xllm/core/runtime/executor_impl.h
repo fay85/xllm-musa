@@ -52,6 +52,8 @@ class ExecutorImpl {
 
   virtual bool supports_device_only_decode_inputs() const { return false; }
 
+  virtual bool supports_unscaled_fp8_kv_cache() const { return false; }
+
   virtual void set_device_only_decode_inputs(bool enabled) {
     CHECK(!enabled) << "Device-only decode inputs are not supported";
   }

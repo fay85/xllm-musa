@@ -48,6 +48,7 @@ class GdnSpecVerifyMetadata(GdnMetadata):
     checkpoint_read_indices: torch.Tensor  # int32 physical rows for MATE recurrence.
     conv_state_indices: torch.Tensor  # int64 slot IDs for native Conv.
     conv_num_accepted_tokens: torch.Tensor  # int64 counts for native Conv.
+    conv_state_indices_i32: torch.Tensor | None = None
 
 
 def _spec_verify_metadata(
@@ -72,6 +73,7 @@ def _spec_verify_metadata(
         checkpoint_read_indices=checkpoint_read,
         conv_state_indices=torch.where(active, write, -1).to(torch.int64),
         conv_num_accepted_tokens=accepted.to(torch.int64),
+        conv_state_indices_i32=torch.where(active, write, -1).to(torch.int32),
     )
 
 
@@ -268,10 +270,13 @@ class GdnMetadataBuilder:
             destination.zero_()
             destination[: source.numel()].copy_(source)
         if isinstance(persistent_metadata, GdnSpecVerifyMetadata):
-            for destination, source, padding in (
+            pairs = [
                 (persistent_metadata.checkpoint_read_indices, current.checkpoint_read_indices, -1),
                 (persistent_metadata.conv_state_indices, current.conv_state_indices, -1),
                 (persistent_metadata.conv_num_accepted_tokens, current.conv_num_accepted_tokens, 1),
-            ):
+            ]
+            if persistent_metadata.conv_state_indices_i32 is not None and current.conv_state_indices_i32 is not None:
+                pairs.append((persistent_metadata.conv_state_indices_i32, current.conv_state_indices_i32, -1))
+            for destination, source, padding in pairs:
                 destination.fill_(padding)
                 destination[: source.numel()].copy_(source)

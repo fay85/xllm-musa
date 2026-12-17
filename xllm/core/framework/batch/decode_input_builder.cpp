@@ -674,16 +674,39 @@ void build_decode_input(ForwardInput& input,
       /*update_block_tables=*/!options.per_request);
 }
 
+namespace {
+
+torch::Tensor host_to_device_async(const torch::Tensor& host_tensor,
+                                   const torch::TensorOptions& device_options) {
+  // A dtype-converting H2D copy stages the converted values in pageable
+  // memory, which makes the copy wait for the stream to drain.
+  if (host_tensor.defined() && host_tensor.device().is_cpu() &&
+      device_options.has_dtype() &&
+      host_tensor.scalar_type() != device_options.dtype().toScalarType()) {
+    torch::Tensor staged = torch::empty(host_tensor.sizes(),
+                                        torch::TensorOptions()
+                                            .dtype(device_options.dtype())
+                                            .device(torch::kCPU)
+                                            .pinned_memory(true));
+    staged.copy_(host_tensor);
+    return staged.to(device_options, /*non_blocking=*/true);
+  }
+  return host_tensor.to(device_options, /*non_blocking=*/true);
+}
+
+}  // namespace
+
 void set_token_position_tensors(ForwardInput& input,
                                 const std::vector<int32_t>& token_ids,
                                 const std::vector<int32_t>& positions) {
+  input.input_host_buffer_has_layout = false;
   input.device_tensors_ready = false;
   input.token_ids_host = make_pinned_cpu_tensor(token_ids);
   input.positions_host = make_pinned_cpu_tensor(positions);
   input.token_ids =
-      input.token_ids_host.to(input.token_ids.options(), /*non_blocking=*/true);
+      host_to_device_async(input.token_ids_host, input.token_ids.options());
   input.positions =
-      input.positions_host.to(input.positions.options(), /*non_blocking=*/true);
+      host_to_device_async(input.positions_host, input.positions.options());
   input.device_tensors_ready = true;
 }
 

@@ -22,11 +22,19 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from xllm.python_v2.model_executor.forward_context import record_layer_event, wait_for_layer_load
+from xllm.python_v2.model_executor.forward_context import get_execution_context, record_layer_event, wait_for_layer_load
 from xllm.python_v2.model_executor.model_input import ModelInput
+from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
+    PlannedPagedAttentionMetadata,
+)
 from xllm.python_v2.platforms.musa.models.base import PyModelBase, lookup_state_tensor
 from xllm.python_v2.platforms.musa.ops.activation import silu_and_mul
 from xllm.python_v2.platforms.musa.ops.attention.fa3 import PagedFA3Kernel
+from xllm.python_v2.platforms.musa.ops.attention.fa3_fp8_gate_quant import (
+    can_use_fa3_fp8_gate_quant,
+    fa3_fp8_contig_gqa6_gate_quant,
+)
 from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import MusaAllReduceNorm, get_tp_all_reduce_norm
@@ -61,6 +69,14 @@ def _resolve_language_model_root(state_dicts: Sequence[Mapping[str, torch.Tensor
         ),
         None,
     )
+
+
+def _reorder_q_gate_rows(tensor: torch.Tensor, num_heads: int, block_rows: int) -> torch.Tensor:
+    """Reorder HuggingFace interleaved [q0, g0, q1, g1, ...] to grouped [Q | G]."""
+    expected = 2 * num_heads * block_rows
+    if tensor.shape[0] != expected:
+        raise ValueError(f"Expected {expected} rows for grouped Q/gate reorder, got {tensor.shape[0]}")
+    return tensor.view(num_heads, 2, block_rows, *tensor.shape[1:]).transpose(0, 1).reshape(expected, *tensor.shape[1:])
 
 
 def _load_fp8_shard(
@@ -271,20 +287,22 @@ class Qwen3_5MLP(nn.Module):
             reserve_fp8_weight_storage(self.gate_up_proj)
             reserve_fp8_weight_storage(self.down_proj)
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, *, output: torch.Tensor | None = None) -> torch.Tensor:
         gate_up = self.gate_up_proj(hidden)
-        return self._forward_down(gate_up)
+        return self._forward_down(gate_up, output=output)
 
-    def forward_quantized(self, quantized: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    def forward_quantized(
+        self, quantized: torch.Tensor, scales: torch.Tensor, *, output: torch.Tensor | None = None
+    ) -> torch.Tensor:
         gate_up = self.gate_up_proj.forward_quantized(quantized, scales)
-        return self._forward_down(gate_up)
+        return self._forward_down(gate_up, output=output)
 
-    def _forward_down(self, gate_up: torch.Tensor) -> torch.Tensor:
+    def _forward_down(self, gate_up: torch.Tensor, *, output: torch.Tensor | None = None) -> torch.Tensor:
         if isinstance(self.down_proj, MusaFP8RowParallelLinear):
             from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import quantize_swiglu_fp8
 
-            return self.down_proj.forward_quantized(*quantize_swiglu_fp8(gate_up))
-        return self.down_proj(silu_and_mul(gate_up))
+            return self.down_proj.forward_quantized(*quantize_swiglu_fp8(gate_up), output=output)
+        return self.down_proj(silu_and_mul(gate_up), output=output)
 
 
 class Qwen3_5Attention(nn.Module):
@@ -322,28 +340,222 @@ class Qwen3_5Attention(nn.Module):
         )
         self.attn = PagedFA3Kernel()
 
-    def forward(
+    def _split_grouped_qkv(
+        self, qkv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        if self.cfg.attn_output_gate:
+            q, gate, k, v = qkv.split((self.q_size, self.q_size, self.kv_size, self.kv_size), dim=-1)
+        else:
+            q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
+            gate = None
+        return q.view(-1, self.num_heads, self.head_dim), gate, k.view(-1, self.num_kv_heads, self.head_dim), v
+
+    def _resolve_layer_kv_cache(
+        self, metadata: PagedAttentionMetadata | PlannedPagedAttentionMetadata | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if metadata is None:
+            return None, None
+        if isinstance(metadata.caches, Mapping):
+            cache_pair = metadata.caches.get(self.layer_id)
+            return cache_pair if cache_pair is not None else (None, None)
+        if self.layer_id < len(metadata.caches):
+            return metadata.caches[self.layer_id]
+        return None, None
+
+    def _can_use_fp8_kv_path(
         self,
+        qkv: torch.Tensor,
         positions: torch.Tensor,
-        hidden: torch.Tensor,
-        *,
-        quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
-        output: torch.Tensor | None = None,
+        metadata: PagedAttentionMetadata | PlannedPagedAttentionMetadata | None,
+        key_cache: torch.Tensor | None,
+        value_cache: torch.Tensor | None,
+        can_musa_fused: bool,
+    ) -> bool:
+        cos_sin = self.rotary.cos_sin_cache
+        return (
+            can_musa_fused
+            and metadata is not None
+            and key_cache is not None
+            and value_cache is not None
+            and key_cache.device == qkv.device
+            and value_cache.device == qkv.device
+            and metadata.slot_mapping.device == qkv.device
+            and positions.device == qkv.device
+            and key_cache.dtype == torch.float8_e4m3fn
+            and value_cache.dtype == torch.float8_e4m3fn
+            and key_cache.is_contiguous()
+            and value_cache.is_contiguous()
+            and qkv.data_ptr() % 16 == 0
+            and key_cache.data_ptr() % 16 == 0
+            and value_cache.data_ptr() % 16 == 0
+            and self.q_norm.weight.dtype == torch.bfloat16
+            and self.k_norm.weight.dtype == torch.bfloat16
+            and self.q_norm.weight.shape == (self.head_dim,)
+            and self.k_norm.weight.shape == (self.head_dim,)
+            and (not self.q_norm.weight.is_contiguous() or self.q_norm.weight.data_ptr() % 16 == 0)
+            and (not self.k_norm.weight.is_contiguous() or self.k_norm.weight.data_ptr() % 16 == 0)
+            and cos_sin.ndim == 2
+            and cos_sin.shape[1] == self.rotary.rotary_dim
+            and (cos_sin.dtype != torch.bfloat16 or not cos_sin.is_contiguous() or cos_sin.data_ptr() % 16 == 0)
+            and self.head_dim in (128, 256)
+            and 0 < self.rotary.rotary_dim <= self.head_dim
+            and self.rotary.rotary_dim % 2 == 0
+            and (self.rotary.rotary_dim // 2) % (self.head_dim // 32) == 0
+            and (
+                positions.ndim == 1
+                or (positions.ndim == 2 and positions.shape[0] == 3 and len(self.cfg.rope_scaling_mrope_section) == 3)
+            )
+            and positions.is_contiguous()
+            and metadata.slot_mapping.is_contiguous()
+            and metadata.slot_mapping.numel() >= qkv.shape[0]
+        )
+
+    def _can_use_contiguous_fp8_prefill(
+        self,
+        metadata: PagedAttentionMetadata | PlannedPagedAttentionMetadata,
+        key_cache: torch.Tensor,
+        gate: torch.Tensor | None,
+    ) -> bool:
+        return (
+            metadata.is_prefill
+            and not metadata.is_graph
+            and type(metadata) is PagedAttentionMetadata
+            and key_cache.ndim == 4
+            and key_cache.shape[1] > 0
+            and (128 % key_cache.shape[1] == 0 or key_cache.shape[1] % 128 == 0)
+            and metadata.block_table is not None
+            and metadata.block_table.ndim == 2
+            and metadata.block_table.dtype == torch.int32
+            and metadata.block_table.device == key_cache.device
+            and metadata.block_table.shape[0] == 1
+            and metadata.block_table.shape[1] <= key_cache.shape[0]
+            and metadata.kv_seq_lens is not None
+            and metadata.kv_seq_lens.dtype == torch.int32
+            and metadata.kv_seq_lens.device == key_cache.device
+            and metadata.kv_seq_lens.numel() >= 1
+            and gate is not None
+            and isinstance(self.o_proj, MusaFP8RowParallelLinear)
+            and can_use_fa3_fp8_gate_quant(self.num_heads, self.num_kv_heads, self.head_dim, causal=self.causal)
+        )
+
+    def _run_fp8_kv_qk_rope(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: PagedAttentionMetadata | PlannedPagedAttentionMetadata,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        k_head_offset: int,
     ) -> torch.Tensor:
         cfg = self.cfg
-        if quantized_input is None:
-            qkv = self.qkv_proj(hidden)
-        else:
-            if not isinstance(self.qkv_proj, MusaFP8ColumnParallelLinear):
-                raise ValueError("Quantized attention input requires an FP8 QKV projection")
-            qkv = self.qkv_proj.forward_quantized(*quantized_input)
-        fused = (
-            hidden.device.type == "musa"
+        mrope_section = list(cfg.rope_scaling_mrope_section) if positions.ndim == 2 else []
+        q_fp8, _ = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(
+            qkv,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.rotary.rotary_dim,
+            cfg.rms_norm_eps,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.rotary.cos_sin_cache,
+            positions,
+            k_head_offset,
+            mrope_section,
+            cfg.rope_scaling_mrope_interleaved,
+            key_cache,
+            value_cache,
+            metadata.slot_mapping,
+        )
+        return q_fp8.view(-1, self.num_heads, self.head_dim)
+
+    def _prepare_bf16_qkv(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: PagedAttentionMetadata | PlannedPagedAttentionMetadata | None,
+        key_cache: torch.Tensor | None,
+        value_cache: torch.Tensor | None,
+        k_head_offset: int,
+        can_musa_fused: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, bool]:
+        cfg = self.cfg
+        # Path B1: 1D positions BF16 native fused QK-norm + RoPE + paged cache write.
+        if (
+            can_musa_fused
+            and positions.ndim == 1
+            and positions.is_contiguous()
+            and self.head_dim in (64, 128, 256)
+            and self.rotary.cos_sin_cache.shape[1] == self.rotary.rotary_dim
+            and metadata is not None
+            and key_cache is not None
+            and value_cache is not None
+            and key_cache.dtype == qkv.dtype
+            and value_cache.dtype == qkv.dtype
+            and key_cache.is_contiguous()
+            and value_cache.is_contiguous()
+            and key_cache.data_ptr() % 16 == 0
+            and value_cache.data_ptr() % 16 == 0
+            and metadata.slot_mapping.dtype == torch.int32
+            and metadata.slot_mapping.is_contiguous()
+            and metadata.slot_mapping.numel() >= qkv.shape[0]
+        ):
+            torch.ops.xllm_ops.fused_qk_norm_rope_with_cache(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                cfg.rms_norm_eps,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary.cos_sin_cache,
+                False,
+                positions,
+                k_head_offset,
+                key_cache,
+                value_cache,
+                metadata.slot_mapping,
+            )
+            q, gate, k, v = self._split_grouped_qkv(qkv)
+            return q, gate, k, v, True
+
+        # Path B2: 2D mRoPE positions BF16 native fused QK-norm + partial mRoPE.
+        if (
+            can_musa_fused
+            and positions.ndim == 2
+            and self.head_dim in (64, 128, 256)
+            and 0 < self.rotary.rotary_dim <= self.head_dim
+            and (self.rotary.rotary_dim // 2) % (self.head_dim // 32) == 0
+            and len(cfg.rope_scaling_mrope_section) == 3
+        ):
+            q_out, k_out = torch.ops.xllm_ops.fused_qk_norm_partial_mrope(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary.rotary_dim,
+                cfg.rms_norm_eps,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary.cos_sin_cache,
+                positions,
+                k_head_offset,
+                list(cfg.rope_scaling_mrope_section),
+                cfg.rope_scaling_mrope_interleaved,
+            )
+            q = q_out.view(-1, self.num_heads, self.head_dim)
+            gate = qkv[:, self.q_size : 2 * self.q_size] if cfg.attn_output_gate else None
+            k = k_out.view(-1, self.num_kv_heads, self.head_dim)
+            v_start = (2 * self.q_size if cfg.attn_output_gate else self.q_size) + self.kv_size
+            return q, gate, k, qkv[:, v_start:], False
+
+        fused_tl = (
+            qkv.device.type == "musa"
             and self.head_dim == 256
             and self.rotary.rotary_dim == 64
             and qkv.dtype == torch.bfloat16
         )
-        if fused:
+        if fused_tl:
             from xllm.python_v2.platforms.musa.ops.tilelang.gemma_qk_norm_rope import fused_qk_norm_rope
 
             fused_qk_norm_rope(
@@ -359,19 +571,85 @@ class Qwen3_5Attention(nn.Module):
                 cfg.rope_scaling_mrope_section,
                 cfg.rope_scaling_mrope_interleaved,
             )
-        if cfg.attn_output_gate:
-            q_gate, k, v = qkv.split((2 * self.q_size, self.kv_size, self.kv_size), dim=-1)
-            q, gate = q_gate.view(-1, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
-        else:
-            q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-            q, gate = q.view(-1, self.num_heads, self.head_dim), None
-        k = k.view(-1, self.num_kv_heads, self.head_dim)
-        if not fused:
+        q, gate, k, v = self._split_grouped_qkv(qkv)
+        if not fused_tl:
             q, k = self.rotary(positions, self.q_norm(q)), self.rotary(positions, self.k_norm(k))
-        attn_output = self.attn.execute(q, k, v, self)
+        return q, gate, k, v, False
+
+    def _project_output(
+        self, attn_output: torch.Tensor, gate: torch.Tensor | None, output: torch.Tensor | None
+    ) -> torch.Tensor:
         if gate is not None:
-            attn_output = (attn_output.view_as(gate) * torch.sigmoid(gate)).reshape(-1, self.q_size)
+            if (
+                isinstance(self.o_proj, MusaFP8RowParallelLinear)
+                and attn_output.device.type == "musa"
+                and attn_output.dtype == torch.bfloat16
+                and attn_output.is_contiguous()
+                and gate.stride(-1) == 1
+                and attn_output.stride(0) % 4 == 0
+                and gate.stride(0) % 4 == 0
+                and attn_output.shape[-1] % 128 == 0
+                and attn_output.data_ptr() % 8 == 0
+                and gate.data_ptr() % 8 == 0
+            ):
+                out_q, out_s = torch.ops.xllm_ops.fused_mul_sigmoid_gate_quant_fp8(attn_output, gate)
+                return self.o_proj.forward_quantized(out_q, out_s, output=output)
+            gated = attn_output.view(-1, self.num_heads, self.head_dim) * torch.sigmoid(
+                gate.view(-1, self.num_heads, self.head_dim)
+            )
+            attn_output = gated.reshape(-1, self.q_size)
         return self.o_proj(attn_output, output=output)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden: torch.Tensor,
+        *,
+        quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if quantized_input is None:
+            qkv = self.qkv_proj(hidden)
+        else:
+            if not isinstance(self.qkv_proj, MusaFP8ColumnParallelLinear):
+                raise ValueError("Quantized attention input requires an FP8 QKV projection")
+            qkv = self.qkv_proj.forward_quantized(*quantized_input)
+
+        k_head_offset = (2 * self.num_heads) if self.cfg.attn_output_gate else self.num_heads
+        metadata = get_execution_context(PagedAttentionMetadata) or get_execution_context(PlannedPagedAttentionMetadata)
+        key_cache, value_cache = self._resolve_layer_kv_cache(metadata)
+        can_musa_fused = (
+            hidden.device.type == "musa" and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and qkv.shape[0] > 0
+        )
+
+        if self._can_use_fp8_kv_path(qkv, positions, metadata, key_cache, value_cache, can_musa_fused):
+            assert metadata is not None and key_cache is not None and value_cache is not None
+            gate = qkv[:, self.q_size : 2 * self.q_size] if self.cfg.attn_output_gate else None
+            q = self._run_fp8_kv_qk_rope(qkv, positions, metadata, key_cache, value_cache, k_head_offset)
+            if self._can_use_contiguous_fp8_prefill(metadata, key_cache, gate):
+                assert gate is not None
+                k_contig, v_contig = torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(
+                    key_cache, value_cache, metadata.block_table, metadata.kv_seq_lens
+                )
+                out_q, out_s = fa3_fp8_contig_gqa6_gate_quant(
+                    q,
+                    k_contig,
+                    v_contig,
+                    metadata.cu_seqlens,
+                    metadata.kv_seq_lens,
+                    metadata.max_query_len,
+                    self.scale,
+                    gate,
+                )
+                return self.o_proj.forward_quantized(out_q, out_s, output=output)
+            k, v, kv_cache_written = None, None, True
+        else:
+            q, gate, k, v, kv_cache_written = self._prepare_bf16_qkv(
+                qkv, positions, metadata, key_cache, value_cache, k_head_offset, can_musa_fused
+            )
+
+        attn_output = self.attn.execute(q, k, v, self, kv_cache_written=kv_cache_written)
+        return self._project_output(attn_output, gate, output)
 
 
 class Qwen3_5DecoderLayer(nn.Module):
@@ -395,8 +673,14 @@ class Qwen3_5DecoderLayer(nn.Module):
         self._tp_norm: MusaAllReduceNorm | None = None
 
     def forward(
-        self, hidden: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor,
+        *,
+        input_is_unreduced: bool = False,
+        defer_mlp_reduce: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         wait_for_layer_load(self.layer_id)
         projection = self.self_attn.qkv_proj if self.layer_type == "full_attention" else self.linear_attn.in_proj
         fused_input = (
@@ -408,7 +692,30 @@ class Qwen3_5DecoderLayer(nn.Module):
             and hidden.shape[-1] % 128 == 0
         )
         quantized_input = None
-        if fused_input:
+        if input_is_unreduced:
+            if self._tp_norm is None or residual is None:
+                raise RuntimeError("Deferred TP all-reduce requires active tp_norm and residual")
+            norm_in = self.input_layernorm
+            if fused_input and self._tp_norm.can_fuse(hidden):
+                quantized, scales, residual, normalized_hidden = self._tp_norm.forward_quantized(
+                    hidden,
+                    residual,
+                    norm_in.weight,
+                    norm_in.eps,
+                    keep_hidden=self.layer_type == "linear_attention",
+                    skip_end_barrier=True,
+                )
+                if normalized_hidden is not None:
+                    hidden = normalized_hidden
+                quantized_input = quantized, scales
+            elif self._tp_norm.can_fuse(hidden):
+                hidden, residual = self._tp_norm.forward(
+                    hidden, residual, norm_in.weight, norm_in.eps, skip_end_barrier=True
+                )
+            else:
+                distributed.tp_all_reduce(hidden)
+                hidden, residual = norm_in(hidden, residual)
+        elif fused_input:
             quantized, scales, normalized_hidden, residual = self.input_layernorm.forward_quantized(
                 hidden, residual, keep_hidden=self.layer_type == "linear_attention"
             )
@@ -419,12 +726,21 @@ class Qwen3_5DecoderLayer(nn.Module):
             residual, hidden = hidden, self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
+
         output = None if self._tp_norm is None else self._tp_norm.projection_output(hidden.shape[0])
         hidden = (
             self.self_attn(positions, hidden, quantized_input=quantized_input, output=output)
             if self.layer_type == "full_attention"
             else self.linear_attn(hidden, quantized_input=quantized_input, projection_output=output)
         )
+
+        can_defer_mlp = (
+            defer_mlp_reduce
+            and self._tp_norm is not None
+            and not self.mlp.down_proj.reduce_results
+            and 0 < hidden.shape[0] <= self._tp_norm.max_rows
+        )
+        mlp_quantized = False
         if self._tp_norm is not None:
             norm = self.post_attention_layernorm
             if (
@@ -432,14 +748,28 @@ class Qwen3_5DecoderLayer(nn.Module):
                 and hidden.shape[-1] % 128 == 0
                 and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
             ):
-                quantized, scales, residual = self._tp_norm.forward_quantized(hidden, residual, norm.weight, norm.eps)
-                return self.mlp.forward_quantized(quantized, scales), residual
-            if self._tp_norm.can_fuse(hidden):
-                hidden, residual = self._tp_norm.forward(hidden, residual, norm.weight, norm.eps)
-                return self.mlp(hidden), residual
-            distributed.tp_all_reduce(hidden)
-        hidden, residual = self.post_attention_layernorm(hidden, residual)
-        return self.mlp(hidden), residual
+                quantized, scales, residual, _ = self._tp_norm.forward_quantized(
+                    hidden, residual, norm.weight, norm.eps, skip_end_barrier=can_defer_mlp
+                )
+                mlp_quantized = True
+            elif self._tp_norm.can_fuse(hidden):
+                hidden, residual = self._tp_norm.forward(
+                    hidden, residual, norm.weight, norm.eps, skip_end_barrier=can_defer_mlp
+                )
+            else:
+                distributed.tp_all_reduce(hidden)
+                hidden, residual = norm(hidden, residual)
+        else:
+            hidden, residual = self.post_attention_layernorm(hidden, residual)
+
+        mlp_output = self._tp_norm.projection_output(hidden.shape[0]) if can_defer_mlp else None
+        if mlp_quantized:
+            out = self.mlp.forward_quantized(quantized, scales, output=mlp_output)
+        else:
+            out = self.mlp(hidden, output=mlp_output)
+        if not can_defer_mlp and self._tp_norm is not None and not self.mlp.down_proj.reduce_results:
+            distributed.tp_all_reduce(out)
+        return out, residual, can_defer_mlp
 
 
 class Qwen3_5Model(nn.Module):
@@ -478,8 +808,16 @@ class Qwen3_5Model(nn.Module):
         residual = None
         captures = {layer: slot for slot, layer in enumerate(self.cfg.layers_to_capture)}
         auxiliary = hidden.new_empty(hidden.shape[0], hidden.shape[1] * len(captures)) if captures else None
+        is_unreduced = False
+        defer_mlp = not captures
         for layer_id, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions)
+            hidden, residual, is_unreduced = layer(
+                hidden,
+                residual,
+                positions,
+                input_is_unreduced=is_unreduced,
+                defer_mlp_reduce=defer_mlp,
+            )
             record_layer_event(layer_id)
             if auxiliary is not None and layer_id in captures:
                 torch.add(
@@ -487,7 +825,15 @@ class Qwen3_5Model(nn.Module):
                     residual,
                     out=auxiliary[:, captures[layer_id] * hidden.shape[1] : (captures[layer_id] + 1) * hidden.shape[1]],
                 )
-        hidden, _ = self.norm(hidden, residual)
+        if is_unreduced:
+            tp_norm = self.layers[-1]._tp_norm if self.layers else None
+            if tp_norm is not None and tp_norm.can_fuse(hidden):
+                hidden, _ = tp_norm.forward(hidden, residual, self.norm.weight, self.norm.eps, skip_end_barrier=False)
+            else:
+                distributed.tp_all_reduce(hidden)
+                hidden, _ = self.norm(hidden, residual)
+        else:
+            hidden, _ = self.norm(hidden, residual)
         return hidden if auxiliary is None else (hidden, auxiliary)
 
     @torch.no_grad()
@@ -602,10 +948,16 @@ class Qwen3_5Model(nn.Module):
         q_multiplier = 2 if self.cfg.attn_output_gate else 1
         hidden = self.cfg.hidden_size
         if self.cfg.weight_quant_method == "fp8":
+            q_weight, q_scale = fp8(prefix + "q_proj.weight", (q_multiplier * q_rows, hidden), 0)
+            if self.cfg.attn_output_gate:
+                if self.cfg.head_dim % 128:
+                    raise ValueError("Grouped FP8 Q/gate reorder requires head_dim divisible by 128")
+                q_weight = _reorder_q_gate_rows(q_weight, module.num_heads, self.cfg.head_dim)
+                q_scale = _reorder_q_gate_rows(q_scale, module.num_heads, self.cfg.head_dim // 128)
             module.qkv_proj = MusaFP8ColumnParallelLinear(
                 module.qkv_proj,
                 [
-                    fp8(prefix + "q_proj.weight", (q_multiplier * q_rows, hidden), 0),
+                    (q_weight, q_scale),
                     fp8(prefix + "k_proj.weight", (kv_rows, hidden), 0, kv_rank, kv_world),
                     fp8(prefix + "v_proj.weight", (kv_rows, hidden), 0, kv_rank, kv_world),
                 ],
@@ -613,6 +965,8 @@ class Qwen3_5Model(nn.Module):
             module.o_proj = MusaFP8RowParallelLinear(module.o_proj, fp8(prefix + "o_proj.weight", (hidden, q_rows), 1))
         else:
             query = shard(tensor(prefix + "q_proj.weight", (q_multiplier * q_rows, hidden)), 0)
+            if self.cfg.attn_output_gate:
+                query = _reorder_q_gate_rows(query, module.num_heads, self.cfg.head_dim)
             key = shard(tensor(prefix + "k_proj.weight", (kv_rows, hidden)), 0, kv_rank, kv_world)
             value = shard(tensor(prefix + "v_proj.weight", (kv_rows, hidden)), 0, kv_rank, kv_world)
             copy(module.qkv_proj.weight, torch.cat((query, key, value)), prefix + "qkv_proj.weight")
@@ -624,6 +978,8 @@ class Qwen3_5Model(nn.Module):
             module.qkv_proj.weight.data = prepare_column_parallel_weight(module.qkv_proj.weight.data)
         if module.qkv_proj.bias is not None:
             q_bias = shard(tensor(prefix + "q_proj.bias", (q_multiplier * q_rows,)), 0)
+            if self.cfg.attn_output_gate:
+                q_bias = _reorder_q_gate_rows(q_bias, module.num_heads, self.cfg.head_dim)
             k_bias = shard(tensor(prefix + "k_proj.bias", (kv_rows,)), 0, kv_rank, kv_world)
             v_bias = shard(tensor(prefix + "v_proj.bias", (kv_rows,)), 0, kv_rank, kv_world)
             copy(module.qkv_proj.bias, torch.cat((q_bias, k_bias, v_bias)), prefix + "qkv_proj.bias")
@@ -775,6 +1131,11 @@ class Qwen3_5ForCausalLM(PyModelBase):
             layer._tp_norm = communicator
             projection = layer.self_attn.o_proj if layer.layer_type == "full_attention" else layer.linear_attn.out_proj
             projection.reduce_results = False
+            if layer.mlp.down_proj.bias is None:
+                layer.mlp.down_proj.reduce_results = False
+
+    def supports_unscaled_fp8_kv_cache(self) -> bool:
+        return self.dtype == torch.bfloat16 and "full_attention" in self.cfg.layer_types
 
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         """Model operator constraints; MusaGraphRunner owns batch and capture policy."""

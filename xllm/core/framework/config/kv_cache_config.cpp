@@ -44,7 +44,9 @@ DEFINE_string(
     "auto",
     "KV cache data type for quantization. \"auto\" (default): KV "
     "cache dtype aligns with model dtype (no quantization). "
-    "\"int8\": Enables INT8 quantization. Only supported on MLU backend.");
+    "\"int8\": Enables INT8 quantization. Only supported on MLU backend. "
+    "\"fp8_e4m3\": Stores full-attention K/V as FP8 E4M3 and runs MUSA FA3 "
+    "on those tensors. Query and new K/V are cast at the kernel boundary.");
 
 DEFINE_string(indexer_cache_dtype,
               "auto",
@@ -203,14 +205,11 @@ void KVCacheConfig::validate() const {
   CHECK(prefill_layerwise_host_memory_gb_ == 0.0 ||
         prefill_layerwise_host_memory_bytes() > 0)
       << "A positive Prefill Host budget must be at least one byte.";
-  // MUSA only implements the model-dtype KV cache today: kv_cache_dtype
-  // feeds the size estimator but not the allocation, so a non-auto value
-  // would under-count the block budget while tensors stay in the model
-  // dtype. Reject it at startup until the fp8/int8 storage path is ported.
-  if (Platform::is_musa() && kv_cache_dtype_ != "auto") {
+  if (Platform::supports_unscaled_fp8_kv_cache() && kv_cache_dtype_ != "auto" &&
+      kv_cache_dtype_ != "fp8_e4m3") {
     LOG(FATAL) << "kv_cache_dtype=\"" << kv_cache_dtype_
-               << "\" is not supported on MUSA yet; the KV cache is always "
-               << "allocated in the model dtype. Set --kv_cache_dtype=auto.";
+               << "\" is not supported on this platform; supported values "
+               << "are \"auto\" and \"fp8_e4m3\".";
   }
   if (indexer_cache_dtype_ != "auto" && indexer_cache_dtype_ != "int8") {
     LOG(FATAL) << "Invalid indexer_cache_dtype=\"" << indexer_cache_dtype_

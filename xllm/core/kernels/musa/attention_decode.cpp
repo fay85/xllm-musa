@@ -519,4 +519,72 @@ void fa3_prefill_paged(const torch::Tensor& query,
                       output_lse);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> fa3_fp8_contig_gqa6_gate_quant(
+    const torch::Tensor& q,
+    const torch::Tensor& k_contig,
+    const torch::Tensor& v_contig,
+    const torch::Tensor& cu_seqlens_q,
+    const torch::Tensor& seqused_k,
+    int64_t max_seqlen_q,
+    double scale,
+    const torch::Tensor& gate) {
+  CHECK_EQ(q.device().type(), torch::kPrivateUse1)
+      << "fa3_fp8_contig_gqa6_gate_quant: q must be on MUSA device";
+  CHECK_EQ(q.scalar_type(), torch::kFloat8_e4m3fn)
+      << "fa3_fp8_contig_gqa6_gate_quant: q must be float8_e4m3fn";
+  CHECK_EQ(k_contig.scalar_type(), torch::kFloat8_e4m3fn)
+      << "fa3_fp8_contig_gqa6_gate_quant: k_contig must be float8_e4m3fn";
+  CHECK_EQ(v_contig.scalar_type(), torch::kFloat8_e4m3fn)
+      << "fa3_fp8_contig_gqa6_gate_quant: v_contig must be float8_e4m3fn";
+  CHECK_EQ(gate.scalar_type(), torch::kBFloat16)
+      << "fa3_fp8_contig_gqa6_gate_quant: gate must be bfloat16";
+  CHECK(q.dim() == 3 && k_contig.dim() == 4 && v_contig.dim() == 4 &&
+        gate.dim() == 2)
+      << "fa3_fp8_contig_gqa6_gate_quant: invalid tensor ranks";
+  const int64_t total_q = q.size(0);
+  const int64_t num_heads = q.size(1);
+  const int64_t head_dim = q.size(2);
+  const int64_t num_kv_heads = k_contig.size(2);
+  CHECK_EQ(head_dim, 256)
+      << "fa3_fp8_contig_gqa6_gate_quant: requires head_dim == 256";
+  CHECK(num_kv_heads > 0 && num_heads == 6 * num_kv_heads)
+      << "fa3_fp8_contig_gqa6_gate_quant: requires GQA ratio == 6";
+  CHECK(q.stride(-1) == 1 && k_contig.stride(-1) == 1 &&
+        v_contig.stride(-1) == 1 && gate.stride(-1) == 1)
+      << "fa3_fp8_contig_gqa6_gate_quant: tensors must be contiguous in last "
+         "dim";
+  CHECK(gate.size(0) == total_q && gate.size(1) == num_heads * head_dim)
+      << "fa3_fp8_contig_gqa6_gate_quant: gate shape mismatch";
+
+  auto out_opts = q.options().dtype(torch::kFloat8_e4m3fn);
+  auto out_q = torch::empty({total_q, num_heads * head_dim}, out_opts);
+  auto out_s = torch::empty({total_q, num_heads * (head_dim / 128)},
+                            q.options().dtype(torch::kFloat32));
+  if (total_q == 0) {
+    return std::make_tuple(std::move(out_q), std::move(out_s));
+  }
+
+  CHECK_GT(max_seqlen_q, 0)
+      << "fa3_fp8_contig_gqa6_gate_quant: max_seqlen_q must be positive";
+  auto cu_q_i32 = cu_seqlens_q.to(torch::kInt32).contiguous();
+  auto seq_k_i32 = seqused_k.to(torch::kInt32).contiguous();
+  auto lse =
+      torch::empty({num_heads, total_q}, q.options().dtype(torch::kFloat32));
+
+  TvmffiStreamGuard stream_guard(q.device());
+  get_function(aot::kFa3Fp8ContigGqa6GateQuantUri,
+               "fmha_fwd_fp8_contig_gqa6_gate_quant")(to_ffi_tensor(q),
+                                                      to_ffi_tensor(k_contig),
+                                                      to_ffi_tensor(v_contig),
+                                                      to_ffi_tensor(cu_q_i32),
+                                                      to_ffi_tensor(seq_k_i32),
+                                                      max_seqlen_q,
+                                                      scale,
+                                                      to_ffi_tensor(gate),
+                                                      to_ffi_tensor(out_q),
+                                                      to_ffi_tensor(out_s),
+                                                      to_ffi_tensor(lse));
+  return std::make_tuple(std::move(out_q), std::move(out_s));
+}
+
 }  // namespace xllm::kernel::musa

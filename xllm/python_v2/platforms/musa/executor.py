@@ -254,6 +254,16 @@ class MusaExecutor:
         del kv_page_size
         return False
 
+    def supports_unscaled_fp8_kv_cache(self) -> bool:
+        models = tuple(self.executor.models.values())
+        if not models:
+            return False
+        return all(
+            callable(getattr(model, "supports_unscaled_fp8_kv_cache", None))
+            and bool(model.supports_unscaled_fp8_kv_cache())
+            for model in models
+        )
+
     def set_device_only_decode_inputs(self, enabled: bool) -> None:
         if enabled:
             raise NotImplementedError("python_v2 MUSA base requires ready host batch metadata")

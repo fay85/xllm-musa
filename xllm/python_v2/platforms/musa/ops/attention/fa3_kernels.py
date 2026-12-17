@@ -47,9 +47,9 @@ def initialize_attention_cache() -> None:
 
 def prepare_paged_query(q: torch.Tensor, cache_dtype: torch.dtype) -> torch.Tensor:
     if cache_dtype == torch.float8_e4m3fn:
-        from xllm.python_v2.platforms.musa.ops.tilelang.paged_cache import cast_fp8_query
-
-        return cast_fp8_query(q)
+        if q.dtype == torch.float8_e4m3fn:
+            return q
+        return torch.ops.xllm_ops.query_cast_fp8_e4m3(q)
     if q.dtype != cache_dtype:
         raise ValueError("MUSA paged attention query/cache dtypes must agree outside FP8 E4M3")
     return q
@@ -62,9 +62,7 @@ def reshape_paged_cache(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
 ) -> None:
-    from xllm.python_v2.platforms.musa.ops.tilelang.paged_cache import store_paged_cache
-
-    store_paged_cache(slot_mapping, keys, values, key_cache, value_cache)
+    torch.ops.xllm_ops.reshape_paged_cache(slot_mapping, keys, values, key_cache, value_cache)
 
 
 def import_fa3_backend():

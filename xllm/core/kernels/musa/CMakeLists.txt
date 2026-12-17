@@ -43,7 +43,7 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
     --depfile "${_MUSA_OPS_DEPFILE}"
   BYPRODUCTS "${_MUSA_OPS_HEADER}"
   DEPFILE "${_MUSA_OPS_DEPFILE}"
-  DEPENDS build.py aot_config.py aot_bundle.py triton_kernel/fused_moe.py
+  DEPENDS build.py aot_config.py aot_bundle.py fmha_fwd_fp8_contig_gqa6_gate_quant.mu triton_kernel/fused_moe.py
     "${_MUSA_OPS_ENV}"
   COMMENT "Build and verify the versioned MUSA attention, GDN and MoE bundle"
   VERBATIM)
@@ -98,6 +98,8 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_library.h
   musa_tvmffi_stream.h
   gdn_ops.h
+  skinny_gemm.cuh
+  musa_kernel_utils.h
   all_reduce_norm.h
   mrope.h
   llm_decode_metadata_update.h
@@ -110,6 +112,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
 
 set(_TORCH_MUSA_KERNEL_SRCS
   attention_decode.cpp
+  fp8_query_cast.cu
   gdn_decode.cu
   gdn_gate_projection.cu
   gdn_prefill.cpp
@@ -124,7 +127,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   mrope.cu
   gdn_state_commit.cu
   ../cuda/block_copy.cu
-  ../cuda/reshape_paged_cache.cu
+  reshape_paged_cache.cu
   musa_ops_library.cpp
   ../cuda/moe/moe_fused_topk.cu
   replace_token.cu
@@ -144,6 +147,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   llm_decode_metadata_update.cu
   random_sample.cu
   rejection_sample.cu
+  skinny_gemm.cu
+  fp8_skinny_gemm.cu
 )
 
 # Enable fast-math for fp8_act_quant.cu only, without changing

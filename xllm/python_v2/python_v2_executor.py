@@ -135,6 +135,10 @@ class PythonV2Executor:
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         return self.executor.supports_device_only_decode_inputs(kv_page_size)
 
+    def supports_unscaled_fp8_kv_cache(self) -> bool:
+        supports = getattr(self.executor, "supports_unscaled_fp8_kv_cache", None)
+        return bool(supports()) if callable(supports) else False
+
     def set_device_only_decode_inputs(self, enabled: bool) -> None:
         self.executor.set_device_only_decode_inputs(enabled)
 

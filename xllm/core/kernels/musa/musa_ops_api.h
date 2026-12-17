@@ -185,6 +185,72 @@ void fused_qk_norm_rope(torch::Tensor& qkv,
                         const torch::Tensor& position_ids,
                         int64_t k_head_offset = 0);
 
+void fused_qk_norm_rope_with_cache(torch::Tensor& qkv,
+                                   int64_t num_heads_q,
+                                   int64_t num_heads_kv,
+                                   int64_t head_dim,
+                                   double eps,
+                                   const torch::Tensor& q_weight,
+                                   const torch::Tensor& k_weight,
+                                   const torch::Tensor& cos_sin_cache,
+                                   bool interleaved,
+                                   const torch::Tensor& position_ids,
+                                   int64_t k_head_offset,
+                                   torch::Tensor& k_cache,
+                                   torch::Tensor& v_cache,
+                                   const torch::Tensor& slot_mapping);
+
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved);
+
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved,
+    std::optional<torch::Tensor> k_cache = std::nullopt,
+    std::optional<torch::Tensor> v_cache = std::nullopt,
+    std::optional<torch::Tensor> slot_mapping = std::nullopt);
+
+torch::Tensor query_cast_fp8_e4m3(const torch::Tensor& query);
+
+std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const torch::Tensor& page_table,
+    const torch::Tensor& seqused_k);
+
+std::tuple<torch::Tensor, torch::Tensor> fa3_fp8_contig_gqa6_gate_quant(
+    const torch::Tensor& q,
+    const torch::Tensor& k_contig,
+    const torch::Tensor& v_contig,
+    const torch::Tensor& cu_seqlens_q,
+    const torch::Tensor& seqused_k,
+    int64_t max_seqlen_q,
+    double scale,
+    const torch::Tensor& gate);
+
 torch::Tensor matmul(torch::Tensor a,
                      torch::Tensor b,
                      std::optional<torch::Tensor> bias,
@@ -221,6 +287,43 @@ torch::Tensor gemm_fp8_nt_groupwise(
 std::tuple<torch::Tensor, torch::Tensor> per_token_group_quant_fp8(
     const torch::Tensor& input,
     int64_t group_size);
+
+std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
+    const torch::Tensor& input,
+    int64_t group_size);
+
+std::tuple<torch::Tensor, torch::Tensor> fused_gated_rms_norm_quant_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& gate,
+    const torch::Tensor& weight,
+    double eps);
+
+bool mul_sigmoid_gate_quant_supported(const torch::Tensor& input,
+                                      const torch::Tensor& gate);
+
+std::tuple<torch::Tensor, torch::Tensor> fused_mul_sigmoid_gate_quant_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& gate);
+
+bool skinny_bf16_gemm_supported(const torch::Tensor& input,
+                                const torch::Tensor& weight,
+                                const torch::Tensor& output);
+
+void skinny_bf16_gemm(const torch::Tensor& input,
+                      const torch::Tensor& weight,
+                      torch::Tensor& output);
+
+bool fp8_skinny_gemm_supported(const torch::Tensor& a,
+                               const torch::Tensor& b,
+                               const torch::Tensor& a_scale,
+                               const torch::Tensor& b_scale,
+                               const torch::Tensor& out);
+
+void fp8_skinny_gemm(const torch::Tensor& a,
+                     const torch::Tensor& b,
+                     const torch::Tensor& a_scale,
+                     const torch::Tensor& b_scale,
+                     torch::Tensor& out);
 
 // Returns {fp8_rows, scales, src_to_dst, expert_counts}.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

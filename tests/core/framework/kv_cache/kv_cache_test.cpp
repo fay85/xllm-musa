@@ -1849,4 +1849,91 @@ TEST(KVCacheTest, ModelsWithoutPleDeclareNoRequestState) {
   EXPECT_TRUE(model_request_state_specs(args, torch::kBFloat16, 3).empty());
 }
 
+TEST(UnscaledFp8KVCacheConfigTest, AcceptsSupportedPythonV2MusaExecutor) {
+  UnscaledFp8KVCacheValidationOptions options;
+  options.platform_supports_unscaled_fp8_kv_cache = true;
+  options.is_python_v2_model_impl = true;
+  options.executor_supports_unscaled_fp8_kv_cache = true;
+  options.enable_mla = false;
+  options.model_dtype = torch::kBFloat16;
+  options.kv_cache_dtype = "fp8_e4m3";
+  options.model_type = "qwen3_5_text";
+  options.model_impl = "python_v2";
+
+  EXPECT_FALSE(validate_unscaled_fp8_kv_cache_options(options).has_value());
+}
+
+TEST(UnscaledFp8KVCacheConfigTest, RejectsNativeExecutor) {
+  UnscaledFp8KVCacheValidationOptions options;
+  options.platform_supports_unscaled_fp8_kv_cache = true;
+  options.is_python_v2_model_impl = false;
+  options.executor_supports_unscaled_fp8_kv_cache = false;
+  options.model_dtype = torch::kBFloat16;
+  options.kv_cache_dtype = "fp8_e4m3";
+  options.model_type = "qwen3_5_text";
+  options.model_impl = "native";
+
+  const std::optional<std::string> error =
+      validate_unscaled_fp8_kv_cache_options(options);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("model_impl=\"native\""), std::string::npos);
+  EXPECT_NE(error->find("--kv_cache_dtype=auto"), std::string::npos);
+}
+
+TEST(UnscaledFp8KVCacheConfigTest, RejectsUnsupportedPythonV2ModelExecutor) {
+  UnscaledFp8KVCacheValidationOptions options;
+  options.platform_supports_unscaled_fp8_kv_cache = true;
+  options.is_python_v2_model_impl = true;
+  options.executor_supports_unscaled_fp8_kv_cache = false;
+  options.model_dtype = torch::kBFloat16;
+  options.kv_cache_dtype = "fp8_e4m3";
+  options.model_type = "unsupported_model";
+  options.model_impl = "python_v2";
+
+  const std::optional<std::string> error =
+      validate_unscaled_fp8_kv_cache_options(options);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("unsupported_model"), std::string::npos);
+}
+
+TEST(UnscaledFp8KVCacheConfigTest, RejectsUnsupportedPlatformMlaAndDtype) {
+  UnscaledFp8KVCacheValidationOptions base;
+  base.platform_supports_unscaled_fp8_kv_cache = true;
+  base.is_python_v2_model_impl = true;
+  base.executor_supports_unscaled_fp8_kv_cache = true;
+  base.model_dtype = torch::kBFloat16;
+  base.kv_cache_dtype = "fp8_e4m3";
+  base.model_type = "qwen3_5_text";
+  base.model_impl = "python_v2";
+
+  {
+    auto unsupported_platform = base;
+    unsupported_platform.platform_supports_unscaled_fp8_kv_cache = false;
+    EXPECT_TRUE(validate_unscaled_fp8_kv_cache_options(unsupported_platform)
+                    .has_value());
+  }
+  {
+    auto mla = base;
+    mla.enable_mla = true;
+    const auto error = validate_unscaled_fp8_kv_cache_options(mla);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("MLA"), std::string::npos);
+  }
+  {
+    auto fp16 = base;
+    fp16.model_dtype = torch::kFloat16;
+    const auto error = validate_unscaled_fp8_kv_cache_options(fp16);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("BF16"), std::string::npos);
+  }
+}
+
+TEST(UnscaledFp8KVCacheConfigTest, SkipsValidationForNonFp8KVCacheDtype) {
+  UnscaledFp8KVCacheValidationOptions options;
+  options.kv_cache_dtype = "auto";
+  EXPECT_FALSE(validate_unscaled_fp8_kv_cache_options(options).has_value());
+  options.kv_cache_dtype = "int8";
+  EXPECT_FALSE(validate_unscaled_fp8_kv_cache_options(options).has_value());
+}
+
 }  // namespace xllm

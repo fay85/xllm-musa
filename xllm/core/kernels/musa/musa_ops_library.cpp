@@ -87,7 +87,8 @@ torch::Tensor fused_qk_norm_rope(torch::Tensor& qkv,
                                  const torch::Tensor& k_weight,
                                  const torch::Tensor& cos_sin_cache,
                                  bool interleaved,
-                                 const torch::Tensor& position_ids) {
+                                 const torch::Tensor& position_ids,
+                                 int64_t k_head_offset) {
   kernel::musa::fused_qk_norm_rope(qkv,
                                    num_heads_q,
                                    num_heads_k,
@@ -98,8 +99,115 @@ torch::Tensor fused_qk_norm_rope(torch::Tensor& qkv,
                                    k_weight,
                                    cos_sin_cache,
                                    interleaved,
-                                   position_ids);
+                                   position_ids,
+                                   k_head_offset);
   return qkv;
+}
+
+torch::Tensor fused_qk_norm_rope_with_cache_op(
+    torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_kv,
+    int64_t head_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    bool interleaved,
+    const torch::Tensor& position_ids,
+    int64_t k_head_offset,
+    torch::Tensor& k_cache,
+    torch::Tensor& v_cache,
+    const torch::Tensor& slot_mapping) {
+  kernel::musa::fused_qk_norm_rope_with_cache(qkv,
+                                              num_heads_q,
+                                              num_heads_kv,
+                                              head_dim,
+                                              eps,
+                                              q_weight,
+                                              k_weight,
+                                              cos_sin_cache,
+                                              interleaved,
+                                              position_ids,
+                                              k_head_offset,
+                                              k_cache,
+                                              v_cache,
+                                              slot_mapping);
+  return qkv;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_op(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved) {
+  return kernel::musa::fused_qk_norm_partial_mrope(qkv,
+                                                   num_heads_q,
+                                                   num_heads_k,
+                                                   head_dim,
+                                                   rotary_dim,
+                                                   eps,
+                                                   q_weight,
+                                                   k_weight,
+                                                   cos_sin_cache,
+                                                   positions,
+                                                   k_head_offset,
+                                                   mrope_section,
+                                                   mrope_interleaved);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8_op(
+    const torch::Tensor& qkv,
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions,
+    int64_t k_head_offset,
+    const std::vector<int64_t>& mrope_section,
+    bool mrope_interleaved,
+    std::optional<torch::Tensor> k_cache,
+    std::optional<torch::Tensor> v_cache,
+    std::optional<torch::Tensor> slot_mapping) {
+  return kernel::musa::fused_qk_norm_partial_mrope_fp8(qkv,
+                                                       num_heads_q,
+                                                       num_heads_k,
+                                                       head_dim,
+                                                       rotary_dim,
+                                                       eps,
+                                                       q_weight,
+                                                       k_weight,
+                                                       cos_sin_cache,
+                                                       positions,
+                                                       k_head_offset,
+                                                       mrope_section,
+                                                       mrope_interleaved,
+                                                       std::move(k_cache),
+                                                       std::move(v_cache),
+                                                       std::move(slot_mapping));
+}
+
+std::tuple<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous_op(
+    const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache,
+    const torch::Tensor& page_table,
+    const torch::Tensor& seqused_k) {
+  auto [k_contig, v_contig] = kernel::musa::gather_fp8_paged_kv_contiguous(
+      k_cache, v_cache, page_table, seqused_k);
+  return std::make_tuple(std::move(k_contig), std::move(v_contig));
 }
 
 torch::Tensor reshape_paged_cache_op(const torch::Tensor& slot_mapping,
@@ -204,7 +312,15 @@ TORCH_LIBRARY(xllm_ops, m) {
       "tp_all_reduce_gemma_rms_norm(Tensor rank_data, Tensor partial_pointers, "
       "Tensor signal_pointers, Tensor input, Tensor residual, Tensor weight, "
       "int staging_pointer, int rank, int world_size, float eps, "
-      "bool quantized=False) -> (Tensor, Tensor, Tensor?)");
+      "bool quantized=False, bool skip_end_barrier=False) -> "
+      "(Tensor, Tensor, Tensor?)");
+  m.def(
+      "tp_all_reduce_gemma_rms_norm_quant_out(Tensor rank_data, "
+      "Tensor partial_pointers, Tensor signal_pointers, Tensor input, "
+      "Tensor(a!) residual, Tensor(b!) residual_out, Tensor(c!) output_q, "
+      "Tensor(d!) output_s, Tensor(e!)? normed_bf16_out, Tensor weight, "
+      "int staging_pointer, int rank, int world_size, float eps, "
+      "bool skip_end_barrier=False) -> ()");
   m.def(
       "causal_conv1d_spec_verify(Tensor input, Tensor weight, Tensor(a!) "
       "state, Tensor state_indices, Tensor num_accepted_tokens) -> Tensor");
@@ -244,8 +360,56 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def(
       "fused_qk_norm_rope(Tensor(a!) qkv, int num_heads_q, int num_heads_k, "
       "int num_heads_v, int head_dim, float eps, Tensor q_weight, Tensor "
-      "k_weight, Tensor cos_sin_cache, bool interleaved, Tensor position_ids) "
-      "-> Tensor");
+      "k_weight, Tensor cos_sin_cache, bool interleaved, Tensor position_ids, "
+      "int k_head_offset=0) -> Tensor");
+  m.def(
+      "fused_qk_norm_rope_with_cache(Tensor(a!) qkv, int num_heads_q, "
+      "int num_heads_kv, int head_dim, float eps, Tensor q_weight, Tensor "
+      "k_weight, Tensor cos_sin_cache, bool interleaved, Tensor position_ids, "
+      "int k_head_offset, Tensor(b!) k_cache, Tensor(c!) v_cache, "
+      "Tensor slot_mapping) -> Tensor(a)");
+  m.def(
+      "fused_qk_norm_partial_mrope(Tensor qkv, int num_heads_q, "
+      "int num_heads_k, int head_dim, int rotary_dim, float eps, "
+      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
+      "Tensor positions, int k_head_offset, int[] mrope_section, "
+      "bool mrope_interleaved) -> (Tensor, Tensor)");
+  m.def(
+      "fused_qk_norm_partial_mrope_fp8(Tensor qkv, int num_heads_q, "
+      "int num_heads_k, int head_dim, int rotary_dim, float eps, "
+      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
+      "Tensor positions, int k_head_offset, int[] mrope_section, "
+      "bool mrope_interleaved, Tensor(a!)? k_cache=None, "
+      "Tensor(b!)? v_cache=None, Tensor? slot_mapping=None) -> "
+      "(Tensor, Tensor)");
+  m.def("query_cast_fp8_e4m3(Tensor query) -> Tensor");
+  m.def(
+      "gather_fp8_paged_kv_contiguous(Tensor k_cache, Tensor v_cache, "
+      "Tensor page_table, Tensor seqused_k) -> (Tensor, Tensor)");
+  m.def(
+      "fa3_fp8_contig_gqa6_gate_quant(Tensor q, Tensor k_contig, "
+      "Tensor v_contig, Tensor cu_seqlens_q, Tensor seqused_k, "
+      "int max_seqlen_q, float scale, Tensor gate) -> (Tensor, Tensor)");
+  m.def(
+      "fused_mul_sigmoid_gate_quant_fp8(Tensor input, Tensor gate) -> "
+      "(Tensor, Tensor)");
+  m.def(
+      "fused_gated_rms_norm_quant_fp8(Tensor input, Tensor gate, "
+      "Tensor weight, float eps) -> (Tensor, Tensor)");
+  m.def(
+      "fused_swiglu_quant_fp8(Tensor input, int group_size=128) -> "
+      "(Tensor, Tensor)");
+  m.def(
+      "skinny_bf16_gemm(Tensor input, Tensor weight, Tensor(a!) output) -> ()");
+  m.def(
+      "fp8_skinny_gemm(Tensor a, Tensor b, Tensor a_scale, Tensor b_scale, "
+      "Tensor(a!) out) -> ()");
+  m.def(
+      "causal_conv1d_mtp_verify_with_projection(Tensor x, Tensor weight, "
+      "Tensor(a!) conv_state, Tensor cache_indices, Tensor "
+      "num_accepted_tokens, "
+      "Tensor(b!) output, Tensor proj_input, Tensor proj_weight, "
+      "Tensor(c!) proj_output) -> ()");
   m.def(
       "reshape_paged_cache(Tensor slot_mapping, Tensor keys, Tensor values, "
       "Tensor(a!) key_cache, Tensor(b!) value_cache) -> Tensor");
@@ -274,7 +438,32 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("fused_add_rms_norm", TORCH_FN(xllm::fused_add_rms_norm));
   m.impl("silu_and_mul", TORCH_FN(xllm::silu_and_mul));
   m.impl("moe_fused_topk", TORCH_FN(xllm::moe_fused_topk));
+  m.impl("tp_all_reduce_gemma_rms_norm_quant_out",
+         TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm_quant_out));
   m.impl("fused_qk_norm_rope", TORCH_FN(xllm::fused_qk_norm_rope));
+  m.impl("fused_qk_norm_rope_with_cache",
+         TORCH_FN(xllm::fused_qk_norm_rope_with_cache_op));
+  m.impl("fused_qk_norm_partial_mrope",
+         TORCH_FN(xllm::fused_qk_norm_partial_mrope_op));
+  m.impl("fused_qk_norm_partial_mrope_fp8",
+         TORCH_FN(xllm::fused_qk_norm_partial_mrope_fp8_op));
+  m.impl("query_cast_fp8_e4m3",
+         TORCH_FN(xllm::kernel::musa::query_cast_fp8_e4m3));
+  m.impl("gather_fp8_paged_kv_contiguous",
+         TORCH_FN(xllm::gather_fp8_paged_kv_contiguous_op));
+  m.impl("fa3_fp8_contig_gqa6_gate_quant",
+         TORCH_FN(xllm::kernel::musa::fa3_fp8_contig_gqa6_gate_quant));
+  m.impl("fused_mul_sigmoid_gate_quant_fp8",
+         TORCH_FN(xllm::kernel::musa::fused_mul_sigmoid_gate_quant_fp8));
+  m.impl("fused_gated_rms_norm_quant_fp8",
+         TORCH_FN(xllm::kernel::musa::fused_gated_rms_norm_quant_fp8));
+  m.impl("fused_swiglu_quant_fp8",
+         TORCH_FN(xllm::kernel::musa::fused_swiglu_quant_fp8));
+  m.impl("skinny_bf16_gemm", TORCH_FN(xllm::kernel::musa::skinny_bf16_gemm));
+  m.impl("fp8_skinny_gemm", TORCH_FN(xllm::kernel::musa::fp8_skinny_gemm));
+  m.impl(
+      "causal_conv1d_mtp_verify_with_projection",
+      TORCH_FN(xllm::kernel::musa::causal_conv1d_mtp_verify_with_projection));
   m.impl("reshape_paged_cache", TORCH_FN(xllm::reshape_paged_cache_op));
 }
 

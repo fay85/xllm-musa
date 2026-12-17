@@ -38,25 +38,40 @@ class AttentionParameters(Protocol):
 
 
 class PagedFA3Kernel:
-    def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: AttentionParameters) -> torch.Tensor:
+    def execute(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        layer: AttentionParameters,
+        *,
+        kv_cache_written: bool = False,
+    ) -> torch.Tensor:
         metadata = get_execution_context(PagedAttentionMetadata)
         if metadata is None:
             raise RuntimeError("Paged attention metadata is unavailable")
-        return self._execute(q, k, v, layer, metadata)
+        return self._execute(q, k, v, layer, metadata, kv_cache_written=kv_cache_written)
 
     def _execute(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
         layer: AttentionParameters,
         metadata: PagedAttentionMetadata,
         window: tuple[int, int] = (-1, -1),
+        *,
+        kv_cache_written: bool = False,
     ) -> torch.Tensor:
         key_cache, value_cache = metadata.caches[layer.layer_id]
         q = q.view(-1, layer.num_heads, layer.head_dim)
-        k, v = (part.view(-1, layer.num_kv_heads, layer.head_dim) for part in (k, v))
-        reshape_paged_cache(metadata.slot_mapping, k, v, key_cache, value_cache)
+        if k is not None and v is not None:
+            k = k.view(-1, layer.num_kv_heads, layer.head_dim)
+            v = v.view(-1, layer.num_kv_heads, layer.head_dim)
+        if not kv_cache_written:
+            if k is None or v is None:
+                raise ValueError("k and v must be provided when kv_cache_written is False")
+            reshape_paged_cache(metadata.slot_mapping, k, v, key_cache, value_cache)
         if q.device.type == "cpu":
             return self._execute_cpu(q, k, v, key_cache, value_cache, layer, metadata, window)
         geometry = (layer.num_heads, layer.num_kv_heads, layer.head_dim, key_cache.dtype, layer.causal, window)
@@ -78,7 +93,14 @@ class PagedFA3Kernel:
             output = kernels.paged_decode_attention(
                 q, key_cache, value_cache, metadata.kv_seq_lens, metadata.block_table, layer.scale, scheduler
             )
-        elif not metadata.is_graph and metadata.kv_lengths == metadata.query_lengths and key_cache.dtype == q.dtype:
+        elif (
+            k is not None
+            and v is not None
+            and not metadata.is_graph
+            and metadata.kv_lengths == metadata.query_lengths
+            and key_cache.dtype == q.dtype
+            and k.dtype == q.dtype
+        ):
             output = kernels.packed_prefill_attention(
                 q, k, v, metadata.cu_seqlens, metadata.max_query_len, layer.scale, layer.causal, window
             )
@@ -101,10 +123,7 @@ class PagedFA3Kernel:
             # Persistent graph_scheduler is built for causal full-context only.
             # Non-causal / windowed layers (e.g. DFlash2) must not reuse it.
             use_graph_scheduler = (
-                metadata.is_graph
-                and layer.causal
-                and window == (-1, -1)
-                and metadata.graph_scheduler is not None
+                metadata.is_graph and layer.causal and window == (-1, -1) and metadata.graph_scheduler is not None
             )
             if metadata.is_graph:
                 scheduler = metadata.graph_scheduler if use_graph_scheduler else None
@@ -173,10 +192,18 @@ class PagedFA3Kernel:
 
 
 class PlannedPagedFA3Kernel(PagedFA3Kernel):
-    def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: AttentionParameters) -> torch.Tensor:
+    def execute(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        layer: AttentionParameters,
+        *,
+        kv_cache_written: bool = False,
+    ) -> torch.Tensor:
         wait_for_layer_load(layer.layer_id)
         metadata = get_execution_context(PlannedPagedAttentionMetadata)
         if metadata is None:
             raise RuntimeError("DFlash paged attention metadata is unavailable")
         window = getattr(layer, "attention_window", None) or (-1, -1)
-        return self._execute(q, k, v, layer, metadata, window)
+        return self._execute(q, k, v, layer, metadata, window, kv_cache_written=kv_cache_written)

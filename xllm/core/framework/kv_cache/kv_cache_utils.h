@@ -92,6 +92,9 @@ struct KVCacheCreateOptions {
   // whether that layer owns indexer cache tensors.
   PROPERTY(std::vector<bool>, indexer_cache_enabled_layers);
   PROPERTY(bool, enable_kv_cache_quant) = false;
+  // Mate FMHA FP8 KV. Key/value tensors only; conv/SSM stay on dtype.
+  PROPERTY(bool, fp8_kv_cache) = false;
+  PROPERTY(torch::ScalarType, fp8_kv_dtype) = torch::kFloat8_e4m3fn;
   PROPERTY(std::shared_ptr<KVCacheTensorAllocator>, tensor_allocator);
 
   // Convenience: true when this options set drives the SFA C8 packed KV cache
@@ -164,6 +167,18 @@ struct HostCacheValidationOptions {
   // the FRACTAL_NZ offload rejection in validate_host_cache_options().
   bool is_npu_platform = false;
   bool needs_transfer_folding = false;
+  bool supports_unscaled_fp8_kv_offload = false;
+};
+
+struct UnscaledFp8KVCacheValidationOptions {
+  bool platform_supports_unscaled_fp8_kv_cache = false;
+  bool is_python_v2_model_impl = false;
+  bool executor_supports_unscaled_fp8_kv_cache = false;
+  bool enable_mla = false;
+  torch::ScalarType model_dtype = torch::kBFloat16;
+  std::string kv_cache_dtype = "auto";
+  std::string model_type;
+  std::string model_impl;
 };
 
 struct KVCacheTensor {
@@ -311,6 +326,11 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
 // configuration, or std::nullopt when the configuration is valid.
 std::optional<std::string> validate_host_cache_options(
     const HostCacheValidationOptions& options);
+
+// Return an actionable error when --kv_cache_dtype=fp8_e4m3 is requested
+// for an unsupported platform, model, or executor, or std::nullopt if valid.
+std::optional<std::string> validate_unscaled_fp8_kv_cache_options(
+    const UnscaledFp8KVCacheValidationOptions& options);
 
 // Build [host_blocks, layer_count, ...per_block_dims] from a device shape.
 std::vector<int64_t> build_host_group_tensor_shape(

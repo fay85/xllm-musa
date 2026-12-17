@@ -164,7 +164,14 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             # IPC allocations must bind the model device on embedded worker threads.
             with torch.musa.device(self.device):
                 self._signals = self._shared_buffer(torch.ops.xllm_ops.tp_norm_signal_size())
-                self._staging = self._shared_buffer(max_rows * hidden * 2)
+                # Dual ping-pong staging buffers make skip_end_barrier=True race-free in eager
+                # mode: while peers may not have crossed the previous barrier yet, the next
+                # projection writes into the alternate slot before waiting at its start barrier.
+                self._staging_slots = [
+                    self._shared_buffer(max_rows * hidden * 2),
+                    self._shared_buffer(max_rows * hidden * 2),
+                ]
+                self._staging_slot = 0
                 # TP4 stores the complete FP32 reduction at the existing BF16 rounding boundary.
                 shard_rows = (max_rows + self.world_size - 1) // self.world_size
                 self._partials = (
@@ -172,9 +179,10 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
                     if self.world_size == 4
                     else torch.zeros(_MAX_TP_RANKS, dtype=torch.int64)
                 )
-                self._input_buffer = torch.ops.xllm_ops.tp_norm_staging_view(
-                    self._staging, self.rank, max_rows, hidden, self.device
-                )
+                self._input_buffers = [
+                    torch.ops.xllm_ops.tp_norm_staging_view(slot, self.rank, max_rows, hidden, self.device)
+                    for slot in self._staging_slots
+                ]
         except Exception:
             self._rollback_buffers()
             raise
@@ -186,16 +194,20 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             max_rows,
         )
 
+    @property
+    def _staging(self) -> torch.Tensor:
+        return self._staging_slots[self._staging_slot]
+
     def projection_output(self, rows: int) -> torch.Tensor | None:
-        """Borrow the shared input until this stream's next fused reduction.
+        """Borrow the active ping-pong staging slot until the next fused reduction.
 
         Captured GEMMs keep their graph-pool outputs and registered addresses.
-        The reduction's peer-read barriers protect reuse on the same stream.
+        The reduction's start barriers across ping-pong slots protect reuse.
         """
         registration = _graph_input_registration.get()
-        if not 0 < rows <= self.max_rows or (registration is not None and registration._capturing):
+        if not 0 < rows <= self.max_rows or (registration is not None and registration.capturing):
             return None
-        return self._input_buffer[:rows]
+        return self._input_buffers[self._staging_slot][:rows]
 
     def can_fuse(self, x: torch.Tensor) -> bool:
         return (
@@ -220,7 +232,7 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         if registration is None or not self.can_reduce_in_graph(x):
             return False
         rank_data = registration.record(self, x)
-        if not registration._capturing:
+        if not registration.capturing:
             return False
         output = torch.ops.xllm_ops.tp_all_reduce(
             rank_data,
@@ -235,52 +247,91 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             x.copy_(output)
         return True
 
-    def forward(
-        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        output, residual_out, _ = self._forward(x, residual, weight, eps, quantized=False)
-        return output, residual_out
-
-    def forward_quantized(
-        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Preserve BF16 norm rounding, then emit FP8 groups without a BF16 buffer."""
-        if self.hidden % 128:
-            raise ValueError("MUSA fused FP8 normalization requires hidden divisible by 128")
-        output, residual_out, scales = self._forward(x, residual, weight, eps, quantized=True)
-        assert scales is not None
-        return output, scales, residual_out
-
-    def _forward(
-        self,
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        weight: torch.Tensor,
-        eps: float,
-        *,
-        quantized: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    def _validate_inputs(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor) -> None:
         if not self.can_fuse(x) or residual.shape != x.shape or not residual.is_contiguous():
             raise ValueError("MUSA fused TP normalization received unsupported inputs")
         if residual.dtype != x.dtype or residual.device != x.device or weight.shape != (self.hidden,):
             raise ValueError("MUSA fused TP normalization requires matching residual and weight")
         if weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous():
             raise ValueError("MUSA fused TP normalization requires a contiguous BF16 weight on the same device")
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        skip_end_barrier: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._validate_inputs(x, residual, weight)
         registration = _graph_input_registration.get()
-        rank_data = self._staging if registration is None else registration.record(self, x)
-        return torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm(
+        slot = self._staging_slot
+        rank_data = self._staging_slots[slot] if registration is None else registration.record(self, x)
+        staging_ptr = int(self._staging_slots[slot][self.rank]) if rank_data.device.type == "cpu" else 0
+        output, residual_out, _ = torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm(
             rank_data,
             self._partials,
             self._signals,
             x,
             residual,
             weight,
-            int(self._staging[self.rank]) if rank_data.device.type == "cpu" else 0,
+            staging_ptr,
             self.rank,
             self.world_size,
             eps,
-            quantized,
+            False,
+            skip_end_barrier,
         )
+        # Graph capture replays a fixed slot pointer table; toggle only in eager mode.
+        if registration is None or not registration.capturing:
+            self._staging_slot = slot ^ 1
+        return output, residual_out
+
+    def forward_quantized(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        keep_hidden: bool = False,
+        skip_end_barrier: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Preserve BF16 norm rounding, then emit FP8 groups and optional normed BF16."""
+        if self.hidden % 128:
+            raise ValueError("MUSA fused FP8 normalization requires hidden divisible by 128")
+        self._validate_inputs(x, residual, weight)
+        registration = _graph_input_registration.get()
+        slot = self._staging_slot
+        rank_data = self._staging_slots[slot] if registration is None else registration.record(self, x)
+        staging_ptr = int(self._staging_slots[slot][self.rank]) if rank_data.device.type == "cpu" else 0
+        rows = x.shape[0]
+        output_q = torch.empty((rows, self.hidden), dtype=torch.float8_e4m3fn, device=x.device)
+        output_s = torch.empty((rows, self.hidden // 128), dtype=torch.float32, device=x.device)
+        residual_out = torch.empty_like(x)
+        normed_bf16 = torch.empty_like(x) if keep_hidden else None
+        torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(
+            rank_data,
+            self._partials,
+            self._signals,
+            x,
+            residual,
+            residual_out,
+            output_q,
+            output_s,
+            normed_bf16,
+            weight,
+            staging_ptr,
+            self.rank,
+            self.world_size,
+            eps,
+            skip_end_barrier,
+        )
+        # Graph capture replays a fixed slot pointer table; toggle only in eager mode.
+        if registration is None or not registration.capturing:
+            self._staging_slot = slot ^ 1
+        return output_q, output_s, residual_out, normed_bf16
 
 
 class _GraphInputRegistration:
@@ -296,6 +347,10 @@ class _GraphInputRegistration:
         self._rank_data: dict[MusaAllReduceNorm, torch.Tensor] = {}
         self._inputs: dict[MusaAllReduceNorm, list[torch.Tensor]] = {}
         self._capturing = False
+
+    @property
+    def capturing(self) -> bool:
+        return self._capturing
 
     def record(self, communicator: MusaAllReduceNorm, x: torch.Tensor) -> torch.Tensor:
         if not self._capturing:

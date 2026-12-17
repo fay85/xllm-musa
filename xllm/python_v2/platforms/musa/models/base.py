@@ -108,6 +108,10 @@ class PyModelBase(nn.Module):
         """
         return False
 
+    def supports_unscaled_fp8_kv_cache(self) -> bool:
+        """Declare whether this model supports unscaled FP8 E4M3 K/V caches."""
+        return False
+
     def adapt_weights_for_reference_model(
         self,
         reference_model_path: str,
