@@ -102,9 +102,10 @@ class MtpDraftMetadataBuilder:
         lengths = metadata.kv_seq_lens_host_values
         if not lengths or len(lengths) != input_batch.num_tokens or self._page_size <= 0:
             raise ValueError("Recursive MTP requires bound caches and per-row host KV lengths")
-        maximum = max(lengths) + steps - 1
-        if maximum > min(self._max_model_len, metadata.block_table.shape[1] * self._page_size):
+        max_cover = min(self._max_model_len, metadata.block_table.shape[1] * self._page_size)
+        if max_cover <= 0 or max(lengths) > self._max_model_len:
             raise ValueError("Recursive MTP block table must cover every draft step")
+        maximum = min(max(lengths) + steps - 1, max_cover)
         return MtpDraftMetadata(selected.to(device=input_batch.input_ids.device, dtype=torch.long), steps, maximum)
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> MtpDraftMetadata:

@@ -50,6 +50,7 @@ class LinearStatePrefixCache final : public PrefixCache {
   // blocks[existed_shared_blocks_num - 1] (which may itself be a placeholder
   // with an undefined stamped hash). Placeholders advance the chain cursor but
   // are not stamped or emplaced.
+  using PrefixCache::insert;
   size_t insert(const Slice<int32_t>& token_ids,
                 std::vector<Block>& blocks,
                 size_t existed_shared_blocks_num = 0,

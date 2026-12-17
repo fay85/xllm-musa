@@ -82,7 +82,12 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
                         const SamplingParameters& verify_sampling_params,
                         const std::vector<ForwardOutput>& draft_outputs,
                         ForwardOutput& target_output,
-                        const std::vector<uint8_t>& invalid_draft);
+                        const std::vector<uint8_t>& invalid_draft,
+                        bool* used_sharded_argmax = nullptr);
+
+  bool can_use_musa_tp2_sharded_greedy_verify(
+      const SamplingParameters& sampling_params,
+      const SamplingParameters& verify_sampling_params) const;
 
   // Hook for algorithm-specific draft output post-processing during decode.
 
@@ -254,6 +259,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // before control returns to the scheduler.  The following scheduler turn
   // consumes this output and only submits draft steps 1..N-1.
   PendingDraftContext pending_draft_context_;
+  // Prefill draft input saved after the target token is published.
+  std::optional<ForwardInput> pending_prefill_draft_input_;
 
   // Classified once when the corresponding models are loaded. Decode-path
   // decisions only read these closed policies.

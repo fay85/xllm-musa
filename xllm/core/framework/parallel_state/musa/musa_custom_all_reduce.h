@@ -52,6 +52,11 @@ class MusaCustomAllReduce final {
   // fixed at group initialization; unsupported tensors retain the MCCL path.
   std::optional<torch::Tensor> allreduce_tp(const torch::Tensor& input);
 
+  bool tp2_ipc_argmax_reduce(const torch::Tensor& local_values,
+                             const torch::Tensor& local_indices,
+                             torch::Tensor& global_indices,
+                             int64_t id_offset);
+
  private:
   bool should_use(const torch::Tensor& input) const;
   // Both ranks must slice identically; each slice fits the IPC buffer.
@@ -78,6 +83,10 @@ class MusaCustomAllReduce final {
   int64_t custom_ar_handle_ = 0;
   std::vector<int64_t> meta_ptrs_;
   std::vector<int64_t> buffer_ptrs_;
+  std::vector<int64_t> bcast_signal_ptrs_;
+  std::vector<int64_t> bcast_buf_ptrs_;
+  torch::Tensor bcast_signal_ptrs_cpu_;
+  torch::Tensor bcast_buf_ptrs_cpu_;
   torch::Tensor rank_data_;
 };
 
@@ -89,6 +98,12 @@ std::optional<torch::Tensor> musa_allreduce_custom(
     const std::optional<torch::Tensor>& output = std::nullopt);
 
 // Only tp_group participates; world/CP callers retain their existing policy.
+bool musa_tp2_ipc_argmax_reduce(ProcessGroup* process_group,
+                                const torch::Tensor& local_values,
+                                const torch::Tensor& local_indices,
+                                torch::Tensor& global_indices,
+                                int64_t id_offset);
+
 std::optional<torch::Tensor> musa_allreduce_tp_custom(
     ProcessGroup* process_group,
     const torch::Tensor& input);

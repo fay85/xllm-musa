@@ -307,6 +307,7 @@ bool VLMEngine::initialize_kv_cache() {
 }
 
 ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
+  mtp_prefill_draft_pending_ = false;
   if (worker_clients_.empty()) {
     // empty worker, return
     return {};
@@ -459,6 +460,8 @@ void VLMEngine::execute_batch(
     forward_inputs.emplace_back(batch[dp_rank].commit_forward_input(
         std::move(prepared_inputs[dp_rank])));
   }
+  mtp_prefill_draft_pending_ =
+      mark_mtp_prefill_target_only(options_, forward_inputs);
 
   // Last guard before any rank can observe an input. A mismatch with the
   // preview is an invariant failure, not a reason to switch transports.
@@ -539,6 +542,36 @@ void VLMEngine::execute_batch(
       dp_batch.update_hbm_token_progress();
     }
   }
+}
+
+void VLMEngine::finish_mtp_prefill_draft() {
+  if (worker_clients_.empty()) {
+    return;
+  }
+  ForwardInput trigger;
+  trigger.mtp_prefill_phase = 2;
+  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
+  futures.reserve(worker_clients_num_);
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->step_remote_async(trigger));
+  }
+  auto results = folly::collectAll(futures).get();
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
+      LOG(ERROR) << "MTP prefill draft continuation failed on worker "
+                 << worker_rank;
+      throw ForwardInterruptedException();
+    }
+  }
+}
+
+bool VLMEngine::take_mtp_prefill_draft_pending() {
+  const bool pending = mtp_prefill_draft_pending_;
+  mtp_prefill_draft_pending_ = false;
+  return pending;
 }
 
 void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {

@@ -204,8 +204,19 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
         "cxx11_abi": torch.compiled_with_cxx11_abi(),
         "build_sha256": _hash_inputs(
             {
-                name: Path(__file__).parent / name
-                for name in ("build.py", "aot_config.py", "aot_bundle.py", "fmha_fwd_fp8_contig_gqa6_gate_quant.mu")
+                **{
+                    name: Path(__file__).parent / name
+                    for name in (
+                        "build.py",
+                        "aot_config.py",
+                        "aot_bundle.py",
+                        "fmha_fwd_fp8_contig_gqa6_gate_quant.mu",
+                    )
+                },
+                "build_mate_gdn_prefill_ckpt.py": Path(__file__).parent / "aot_builders/build_mate_gdn_prefill_ckpt.py",
+                "build_mate_gdn_mtp_ckpt.py": Path(__file__).parent / "aot_builders/build_mate_gdn_mtp_ckpt.py",
+                "build_mate_gemma_rmsnorm_fp8.py": Path(__file__).parent
+                / "aot_builders/build_mate_gemma_rmsnorm_fp8.py",
             }
         ),
         "fused_moe_source_sha256": _hash_input(Path(__file__).parent / "triton_kernel/fused_moe.py"),
@@ -323,27 +334,92 @@ def _moe_gemm_spec(recipe: dict[str, Any]) -> tuple[Any, Path]:
 
 
 def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]:
+    import tilelang
     import torch
+    from mate.gdn_kernels.tilelang import gdn_mtp
     from mate.gdn_kernels.tilelang.gdn_kkt_solve import tilelang_kkt_solve
     from mate.gdn_kernels.tilelang.gdn_prefill import tilelang_fused_chunk_gdn_prefill
 
+    kind = recipe["kind"]
+    cfg = recipe["config"]
     options = {
-        **recipe["config"],
+        **cfg,
         "qkva_dtype": torch.bfloat16,
         "b_dtype": torch.float32,
         "seqlen_dtype": torch.int32,
         "accum_dtype": "float32",
     }
     # CMake supplies its host C++ compiler through CXX, including for export.
-    if recipe["kind"] == "gdn_prefill":
+    if kind == "gdn_prefill":
+        prefill_opts = dict(options)
+        prefill_opts.setdefault("use_initial_state_mask", False)
         kernel = tilelang_fused_chunk_gdn_prefill(
-            **options,
+            **prefill_opts,
             g_dtype=torch.float32,
             h0_dtype=torch.float32,
             ht_dtype=torch.float32,
             o_dtype=torch.bfloat16,
             use_state_indices=False,
-            use_initial_state_mask=False,
+        )
+    elif kind == "gdn_prefill_ckpt":
+        from xllm.core.kernels.musa.aot_builders.build_mate_gdn_prefill_ckpt import (
+            COMPILE_FLAGS as CKPT_COMPILE_FLAGS,
+        )
+        from xllm.core.kernels.musa.aot_builders.build_mate_gdn_prefill_ckpt import (
+            PASS_CONFIGS as CKPT_PASS_CONFIGS,
+        )
+        from xllm.core.kernels.musa.aot_builders.build_mate_gdn_prefill_ckpt import (
+            build_gdn_prefill_2phase_ckpt_prim_func,
+        )
+
+        prim = build_gdn_prefill_2phase_ckpt_prim_func(
+            H=cfg["H"],
+            Hg=cfg["Hg"],
+            DK=cfg["DK"],
+            DV=cfg["DV"],
+            chunk_size=cfg["chunk_size"],
+            scale=cfg["scale"],
+            use_initial_state=cfg["use_initial_state"],
+            store_final_state=cfg["store_final_state"],
+            is_varlen=cfg["is_varlen"],
+            is_log_space=cfg["is_log_space"],
+            contiguous_states=False,
+            dense_state_blocks=False,
+            use_state_indices=False,
+            use_initial_state_mask=cfg["use_initial_state_mask"],
+        )
+        kernel = tilelang.compile(
+            prim,
+            execution_backend="tvm_ffi",
+            target="musa",
+            pass_configs=CKPT_PASS_CONFIGS,
+            compile_flags=CKPT_COMPILE_FLAGS,
+        )
+    elif kind == "gdn_mtp_ckpt":
+        tile_v, _, ilp_rows = gdn_mtp._get_mtp_config(
+            batch_size=cfg["rep_batch"],
+            seq_len=cfg["seq_len"],
+            num_v_heads=cfg["H"],
+            v_dim=128,
+            cache_intermediate_states=True,
+            state_dtype="float32",
+        )
+        from xllm.core.kernels.musa.aot_builders.build_mate_gdn_mtp_ckpt import build_gdn_mtp_ckpt_kernel
+
+        kernel = build_gdn_mtp_ckpt_kernel(
+            seq_len=cfg["seq_len"],
+            qk_head=cfg["Hg"],
+            head=cfg["H"],
+            tile_v=tile_v,
+            ilp_rows=ilp_rows,
+        )
+    elif kind == "gemma_rmsnorm_fp8":
+        from xllm.core.kernels.musa.aot_builders.build_mate_gemma_rmsnorm_fp8 import build_gemma_rmsnorm_fp8_kernel
+
+        kernel = build_gemma_rmsnorm_fp8_kernel(
+            hidden_size=cfg["hidden_size"],
+            has_residual=cfg["has_residual"],
+            write_normed=cfg["write_normed"],
         )
     else:
         kernel = tilelang_kkt_solve(**options)
@@ -353,6 +429,8 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
             args.append({"type": "DLTensor*"})
         elif str(param.dtype) == "int32":
             args.append({"type": "int"})
+        elif str(param.dtype) in ("float32", "float64"):
+            args.append({"type": "float"})
         else:
             raise RuntimeError(f"Unsupported TileLang parameter in {recipe['name']}: {param}")
     schema = {"type": "ffi.Function", "args": [{"type": "None"}, *args]}

@@ -171,6 +171,7 @@ class Block final {
   void release();
 
   friend class BlockManagerImpl;
+  friend class LinearStateBlockManager;
 
   // block id
   int32_t id_ = -1;

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.forward_context import (
     ForwardContext,
     get_execution_context,
@@ -46,13 +47,23 @@ from xllm.python_v2.platforms.musa.ops.attention.fa3_fp8_gate_quant import (
 from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import MusaAllReduceNorm, get_tp_all_reduce_norm
-from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import PcpContext, build_pcp_context
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import (
+    PcpContext,
+    build_pcp_context,
+    drain_pending_deferred_sync,
+    get_pcp_sharded_input_embedding,
+)
 from xllm.python_v2.platforms.musa.ops.embedding import HiddenParallelEmbedding
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
     MusaFP8ColumnParallelLinear,
     MusaFP8RowParallelLinear,
     MusaMixedGDNProjection,
     reserve_fp8_weight_storage,
+)
+from xllm.python_v2.platforms.musa.ops.fp8_lm_head import (
+    MusaFP8TargetLMHead,
+    get_musa_mtp_lm_head_config,
+    musa_skip_lm_head_gather,
 )
 from xllm.python_v2.platforms.musa.ops.linear import (
     ColumnParallelLinear,
@@ -812,6 +823,23 @@ class Qwen3_5DecoderLayer(nn.Module):
             else:
                 distributed.tp_all_reduce(hidden)
                 hidden, residual = norm(hidden, residual)
+        elif (
+            hidden.ndim == 2
+            and hidden.shape[0] > 0
+            and 0 < hidden.shape[1] <= 8192
+            and hidden.shape[1] % 128 == 0
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and (
+                residual is None
+                or (residual.shape == hidden.shape and residual.dtype == hidden.dtype and residual.is_contiguous())
+            )
+            and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
+        ):
+            quantized, scales, _, residual = self.post_attention_layernorm.forward_quantized(
+                hidden, residual, keep_hidden=False
+            )
+            mlp_quantized = True
         else:
             hidden, residual = self.post_attention_layernorm(hidden, residual)
 
@@ -847,6 +875,12 @@ class Qwen3_5Model(nn.Module):
             Qwen3_5DecoderLayer(cfg, i, dtype, device, self.rotary) for i in range(cfg.n_layers)
         )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self._last_pcp_selected_hidden: torch.Tensor | None = None
+
+    def pop_last_pcp_selected_hidden(self) -> torch.Tensor | None:
+        selected = self._last_pcp_selected_hidden
+        self._last_pcp_selected_hidden = None
+        return selected
 
     def _run_layers(
         self,
@@ -884,20 +918,56 @@ class Qwen3_5Model(nn.Module):
             hidden, _ = self.norm(hidden, residual)
         return hidden, auxiliary
 
+    def _get_musa_pcp_step_config(self) -> tuple[bool, bool, bool, bool, list[int]]:
+        op = getattr(torch.ops.xllm_ops, "musa_pcp_step_config", None)
+        if op is None:
+            return False, False, False, False, []
+        skip_gather, is_sharded, defer_sync, is_final, selected_idxes = op()
+        return (
+            bool(skip_gather),
+            bool(is_sharded),
+            bool(defer_sync),
+            bool(is_final),
+            [int(x) for x in selected_idxes],
+        )
+
     def forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embedding: torch.Tensor | None = None,
+        *,
+        pcp_ctx: PcpContext | None = None,
+        skip_pcp_gather: bool | None = None,
+        pcp_input_is_sharded: bool | None = None,
+        defer_pcp_state_sync: bool | None = None,
+        selected_token_idxes: Sequence[int] | None = None,
+        pre_sharded_input: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if positions.ndim != 1 and (
             positions.ndim != 2 or positions.shape[0] != 3 or not self.cfg.rope_scaling_mrope_section
         ):
             raise ValueError("Qwen3.5 mRoPE positions require [3, tokens] and three configured sections")
-        global_rows = input_ids.shape[0] if input_embedding is None else input_embedding.shape[0]
-        if positions.shape[-1] != global_rows or (input_embedding is not None and input_embedding.ndim != 2):
-            raise ValueError("Qwen3.5 positions and embeddings must share token rows")
-        pcp_ctx = None
-        if self.cfg.cp_size > 1:
+        self._last_pcp_selected_hidden = None
+        if self.cfg.cp_size > 1 and pcp_ctx is None:
+            drain_pending_deferred_sync()
+            (
+                cfg_skip_gather,
+                cfg_is_sharded,
+                cfg_defer_sync,
+                is_final_prefill_chunk,
+                cfg_selected_idxes,
+            ) = self._get_musa_pcp_step_config()
+            if skip_pcp_gather is None:
+                skip_pcp_gather = cfg_skip_gather
+            if pcp_input_is_sharded is None:
+                pcp_input_is_sharded = cfg_is_sharded
+            if defer_pcp_state_sync is None:
+                defer_pcp_state_sync = cfg_defer_sync
+            if selected_token_idxes is None:
+                selected_token_idxes = cfg_selected_idxes
             pcp_ctx = build_pcp_context(
-                num_rows=global_rows,
+                num_rows=positions.shape[-1],
                 cp_size=self.cfg.cp_size,
                 cp_rank=self.cfg.cp_rank,
                 instance_role=self.cfg.instance_role,
@@ -905,10 +975,25 @@ class Qwen3_5Model(nn.Module):
                 max_tokens_per_chunk_for_prefill=self.cfg.max_tokens_per_chunk_for_prefill,
                 paged_metadata=get_execution_context(PagedAttentionMetadata),
                 gdn_metadata=get_execution_context(GdnMetadata),
+                is_final_prefill_chunk=is_final_prefill_chunk,
             )
+        global_rows = positions.shape[-1]
+        if not pre_sharded_input and not pcp_input_is_sharded:
+            expected_rows = input_ids.shape[0] if input_embedding is None else input_embedding.shape[0]
+            if global_rows != expected_rows:
+                raise ValueError("Qwen3.5 positions and embeddings must share token rows")
+        if input_embedding is not None and input_embedding.ndim != 2:
+            raise ValueError("Qwen3.5 embeddings must be rank-2")
         if pcp_ctx is not None:
-            if input_embedding is None:
+            if input_embedding is None and pcp_input_is_sharded:
+                input_embedding = get_pcp_sharded_input_embedding()
+            if pre_sharded_input:
+                assert input_embedding is not None
+                hidden = input_embedding
+            elif input_embedding is None:
                 hidden = self.embed_tokens(pcp_ctx.shard_rows(input_ids, dim=0))
+            elif pcp_input_is_sharded:
+                hidden = input_embedding
             else:
                 hidden = pcp_ctx.shard_rows(input_embedding, dim=0)
             local_positions = pcp_ctx.shard_rows(positions, dim=-1)
@@ -927,9 +1012,16 @@ class Qwen3_5Model(nn.Module):
                 )
             ):
                 hidden, auxiliary = self._run_layers(hidden, local_positions)
-            hidden = pcp_ctx.finish(hidden)
-            if auxiliary is not None:
-                auxiliary = pcp_ctx.gather_rows(auxiliary)
+            if skip_pcp_gather and not pcp_ctx.is_batch:
+                if selected_token_idxes:
+                    self._last_pcp_selected_hidden = pcp_ctx.gather_selected_rows(hidden, selected_token_idxes)
+                hidden = pcp_ctx.finish_state_only(hidden, defer_sync=bool(defer_pcp_state_sync))
+                if auxiliary is not None:
+                    auxiliary = pcp_ctx.gather_rows(auxiliary)
+            else:
+                hidden = pcp_ctx.finish(hidden)
+                if auxiliary is not None:
+                    auxiliary = pcp_ctx.gather_rows(auxiliary)
             return hidden if auxiliary is None else (hidden, auxiliary)
 
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
@@ -1206,6 +1298,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
             dtype=self.dtype,
             device=self.device,
         )
+        self._fp8_target_lm_head: MusaFP8TargetLMHead | None = None
         if state_dicts is not None:
             self.load_weights(state_dicts)
 
@@ -1213,6 +1306,22 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, input_embedding)
+
+    def select_hidden_rows(self, hidden: torch.Tensor, selected_idxes: torch.Tensor) -> torch.Tensor:
+        cached = self.model.pop_last_pcp_selected_hidden()
+        if cached is not None and cached.shape[0] == selected_idxes.numel():
+            return cached
+        idxes = selected_idxes.to(dtype=torch.long, device=hidden.device)
+        return hidden.index_select(0, idxes)
+
+    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
+        if selected_idxes is not None and selected_idxes.numel() > 0:
+            hidden = self.select_hidden_rows(hidden, selected_idxes)
+        if self._fp8_target_lm_head is not None:
+            return self._fp8_target_lm_head(hidden, skip_gather=musa_skip_lm_head_gather())
+        if self.lm_head is None:
+            raise RuntimeError("LM head must be loaded or shared before computing logits")
+        return self.lm_head(hidden)
 
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if self.cfg.attention_bias:
@@ -1316,7 +1425,24 @@ class Qwen3_5ForCausalLM(PyModelBase):
         rows = self.cfg.vocab_size // world
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
 
-        self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+        _, _, enable_target_fp8 = get_musa_mtp_lm_head_config()
+        if (
+            enable_target_fp8
+            and not self._warmup_config.get("is_draft_engine")
+            and self.device.type == "musa"
+            and self.lm_head.weight.shape[0] % 128 == 0
+            and self.lm_head.weight.shape[1] % 128 == 0
+        ):
+            self._fp8_target_lm_head = MusaFP8TargetLMHead(self.lm_head.weight.data, tp_size=world)
+            logger.info(
+                "[MUSA_TARGET_FP8_LM_HEAD] rank=%d local_rows=%d hidden=%d topk=%d",
+                rank,
+                self.lm_head.weight.shape[0],
+                self.lm_head.weight.shape[1],
+                self._fp8_target_lm_head.rescore_top_k,
+            )
+        else:
+            self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
 
     def _precompile_fp8_gemm(self) -> None:
         from mate.jit.gemm_ops import get_gemm_ops_module

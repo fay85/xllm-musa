@@ -183,6 +183,10 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
                     torch.ops.xllm_ops.tp_norm_staging_view(slot, self.rank, max_rows, hidden, self.device)
                     for slot in self._staging_slots
                 ]
+                self._argmax_signals = (
+                    self._shared_buffer(torch.ops.xllm_ops.tp_norm_signal_size()) if self.world_size == 2 else None
+                )
+                self._argmax_bufs = self._shared_buffer(4096) if self.world_size == 2 else None
         except Exception:
             self._rollback_buffers()
             raise
@@ -332,6 +336,33 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         if registration is None or not registration.capturing:
             self._staging_slot = slot ^ 1
         return output_q, output_s, residual_out, normed_bf16
+
+    def ipc_argmax_reduce(
+        self, local_values: torch.Tensor, local_indices: torch.Tensor, id_offset: int
+    ) -> torch.Tensor | None:
+        if (
+            self.world_size != 2
+            or self._argmax_bufs is None
+            or self._argmax_signals is None
+            or local_values.ndim != 1
+            or local_indices.ndim != 1
+            or local_values.shape != local_indices.shape
+            or local_values.numel() == 0
+            or local_values.numel() > 256
+        ):
+            return None
+        global_indices = torch.empty((local_values.numel(),), dtype=torch.int64, device=local_values.device)
+        torch.ops.xllm_ops.tp_ipc_argmax_reduce(
+            self._argmax_bufs,
+            self._argmax_signals,
+            local_values,
+            local_indices,
+            global_indices,
+            int(id_offset),
+            self.rank,
+            self.world_size,
+        )
+        return global_indices
 
 
 class _GraphInputRegistration:

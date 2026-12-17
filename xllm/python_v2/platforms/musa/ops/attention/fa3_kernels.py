@@ -65,6 +65,7 @@ def reshape_paged_cache(
     torch.ops.xllm_ops.reshape_paged_cache(slot_mapping, keys, values, key_cache, value_cache)
 
 
+@cache
 def import_fa3_backend():
     try:
         import flash_attn_interface as fa3_backend
@@ -73,6 +74,11 @@ def import_fa3_backend():
             raise
         from mate import mha_interface as fa3_backend
     return fa3_backend
+
+
+@cache
+def _scheduler_metadata_param_names(fn: object) -> frozenset[str]:
+    return frozenset(inspect.signature(fn).parameters)
 
 
 def get_fa3_scheduler_metadata(
@@ -93,7 +99,7 @@ def get_fa3_scheduler_metadata(
     window_size: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     get_scheduler_metadata = import_fa3_backend().get_scheduler_metadata
-    params = inspect.signature(get_scheduler_metadata).parameters
+    params = _scheduler_metadata_param_names(get_scheduler_metadata)
     kwargs: dict[str, object] = {
         "batch_size": batch_size,
         "max_seqlen_q": max_seqlen_q,

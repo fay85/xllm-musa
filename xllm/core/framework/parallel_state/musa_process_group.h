@@ -91,6 +91,15 @@ class ProcessGroupImpl : public ProcessGroup {
     return std::nullopt;
   }
 
+  bool tp2_ipc_argmax_reduce(const torch::Tensor& local_values,
+                             const torch::Tensor& local_indices,
+                             torch::Tensor& global_indices,
+                             int64_t id_offset) {
+    return custom_all_reduce_ != nullptr &&
+           custom_all_reduce_->tp2_ipc_argmax_reduce(
+               local_values, local_indices, global_indices, id_offset);
+  }
+
   std::optional<torch::Tensor> allreduce_tp_custom(const torch::Tensor& input) {
     if (custom_all_reduce_) {
       return custom_all_reduce_->allreduce_tp(input);

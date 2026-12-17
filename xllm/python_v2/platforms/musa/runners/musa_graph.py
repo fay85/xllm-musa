@@ -314,10 +314,15 @@ class MusaGraphRunner:
                 source.record_stream(self._stream)
             count = source.shape[axis]
             destination.narrow(axis, 0, count).copy_(source)
-            destination.narrow(axis, count, destination.shape[axis] - count).zero_()
+            tail = destination.shape[axis] - count
+            if tail > 0:
+                destination.narrow(axis, count, tail).zero_()
         padding = entry.inputs.input_batch.is_padding
-        padding.fill_(True)
-        padding[: inputs.input_batch.num_tokens].fill_(False)
+        if inputs.input_batch.num_tokens == padding.numel():
+            padding.zero_()
+        else:
+            padding.fill_(True)
+            padding[: inputs.input_batch.num_tokens].fill_(False)
         batch = replace(
             inputs.input_batch,
             input_ids=entry.inputs.input_ids,

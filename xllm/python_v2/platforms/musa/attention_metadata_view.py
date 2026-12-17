@@ -64,6 +64,7 @@ class AttentionMetadataView:
     slot_mapping_host_values: tuple[int, ...] | None = None
     block_table_host_values: tuple[tuple[int, ...], ...] | None = None
     linear_state_write_ids_host_values: tuple[int, ...] | None = None
+    linear_state_validity_host_values: tuple[bool, ...] | None = None
 
     def validate_for_batch(self, input_batch: InputBatch) -> None:
         device = input_batch.input_ids.device

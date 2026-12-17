@@ -75,6 +75,13 @@ def quantize_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128:
         raise ValueError("MUSA FP8 activations require a BF16 matrix with K divisible by 128")
     x = x.contiguous()
+    if (
+        x.shape[0] > 0
+        and x.device.type == "musa"
+        and x.data_ptr() % 16 == 0
+        and getattr(torch.ops.xllm_ops, "per_token_group_quant_fp8", None) is not None
+    ):
+        return torch.ops.xllm_ops.per_token_group_quant_fp8(x, 128)
     quantized = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     scales = torch.empty((x.shape[0], x.shape[1] // 128), dtype=torch.float32, device=x.device)
     _quantize_kernel(x.shape[1], vector_width=8 if x.shape[0] >= 128 else 4)(x, quantized, scales)
@@ -129,6 +136,40 @@ def _can_use_fp8_skinny_gemm(
     )
 
 
+def _can_use_fp8_block_gemm_nt(
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    output: torch.Tensor,
+) -> bool:
+    return (
+        quantized.device.type == "musa"
+        and weight.device == quantized.device
+        and scales.device == quantized.device
+        and weight_scales.device == quantized.device
+        and output.device == quantized.device
+        and quantized.ndim == 2
+        and weight.ndim == 2
+        and scales.ndim == 2
+        and weight_scales.ndim == 2
+        and output.ndim == 2
+        and quantized.dtype == torch.float8_e4m3fn
+        and weight.dtype == torch.float8_e4m3fn
+        and scales.dtype == torch.float32
+        and weight_scales.dtype == torch.float32
+        and output.dtype in (torch.bfloat16, torch.float16)
+        and quantized.shape[0] > 0
+        and quantized.shape[1] > 0
+        and quantized.is_contiguous()
+        and scales.is_contiguous()
+        and weight.is_contiguous()
+        and weight_scales.is_contiguous()
+        and output.is_contiguous()
+        and getattr(torch.ops.xllm_ops, "fp8_block_gemm_nt", None) is not None
+    )
+
+
 def fp8_linear_quantized(
     quantized: torch.Tensor,
     scales: torch.Tensor,
@@ -144,6 +185,9 @@ def fp8_linear_quantized(
         output = torch.empty((quantized.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=quantized.device)
     if _can_use_fp8_skinny_gemm(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_skinny_gemm(quantized, weight, scales, weight_scales, output)
+        return output
+    if _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
+        torch.ops.xllm_ops.fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output)
         return output
     fp8_gemm_nt((quantized, scales), (weight, weight_scales), output, backend="mudnn")
     return output

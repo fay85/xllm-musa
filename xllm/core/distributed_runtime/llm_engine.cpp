@@ -757,6 +757,7 @@ void LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
 }
 
 ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
+  mtp_prefill_draft_pending_ = false;
   if (worker_clients_.empty()) {
     // empty worker, return
     return {};
@@ -789,6 +790,8 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
   DCHECK(dp_size_ == forward_inputs.size())
       << "The processed forward inputs size " << forward_inputs.size()
       << " is not equal to dp size " << dp_size_ << ".";
+  mtp_prefill_draft_pending_ =
+      mark_mtp_prefill_target_only(options_, forward_inputs);
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(worker_clients_num_);
@@ -885,6 +888,36 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
 
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
   return {};
+}
+
+void LLMEngine::finish_mtp_prefill_draft() {
+  if (worker_clients_.empty()) {
+    return;
+  }
+  ForwardInput trigger;
+  trigger.mtp_prefill_phase = 2;
+  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
+  futures.reserve(worker_clients_num_);
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->step_remote_async(trigger));
+  }
+  auto results = folly::collectAll(futures).get();
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
+      LOG(ERROR) << "MTP prefill draft continuation failed on worker "
+                 << worker_rank;
+      throw ForwardInterruptedException();
+    }
+  }
+}
+
+bool LLMEngine::take_mtp_prefill_draft_pending() {
+  const bool pending = mtp_prefill_draft_pending_;
+  mtp_prefill_draft_pending_ = false;
+  return pending;
 }
 
 void LLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {

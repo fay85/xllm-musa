@@ -31,6 +31,7 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import scoped_pcp_sharded_input_embedding
 from xllm.python_v2.platforms.musa.registrations import DFLASH2_REGISTRATION, QWEN3_5_MTP_REGISTRATION
 from xllm.python_v2.platforms.musa.runners.musa_graph import decode_graph_capture_sizes
 from xllm.python_v2.utils.utils import merge_text_config
@@ -86,6 +87,11 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         kv_seq_lens_host_values=kv_seq_lens_host,
         slot_mapping_host_values=slot_mapping_host,
         linear_state_write_ids_host_values=_host_values(getattr(metadata, "linear_state_write_ids_host_values", None)),
+        linear_state_validity_host_values=(
+            None
+            if (raw_val := getattr(metadata, "linear_state_validity_host_values", None)) is None
+            else tuple(bool(v) for v in raw_val)
+        ),
     )
 
 
@@ -407,6 +413,12 @@ class MusaExecutor:
             else:
                 load_context.synchronize_event(request.draft_load_event_index)
             load_context = None
+        sharded_pcp_embedding = None
+        if input_embedding is not None and input_embedding.shape[0] != request.input_ids.numel():
+            pcp_cfg_op = getattr(torch.ops.xllm_ops, "musa_pcp_step_config", None)
+            if pcp_cfg_op is not None and bool(pcp_cfg_op()[1]):
+                sharded_pcp_embedding = input_embedding
+                input_embedding = None
         model_input = ModelInput(
             input_ids=request.input_ids,
             positions=request.positions,
@@ -425,6 +437,9 @@ class MusaExecutor:
         if self._graph_warmup_pending:
             self.executor.validate_graph_capture()
             self._graph_warmup_pending = False
+        if sharded_pcp_embedding is not None:
+            with scoped_pcp_sharded_input_embedding(sharded_pcp_embedding):
+                return self.executor.execute_model(model_input)
         return self.executor.execute_model(model_input)
 
 

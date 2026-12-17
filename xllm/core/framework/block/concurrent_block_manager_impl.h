@@ -60,6 +60,10 @@ class ConcurrentBlockManagerImpl : public BlockManager {
              const MMData& mm_data = MMData(),
              const Slice<XXH3Key>& block_hashes = {}) override;
   void cache(const std::vector<Block>& blocks) override;
+  void publish_linear_checkpoint(
+      Sequence* seq,
+      KVCacheState& kv_state,
+      std::vector<BlockTransferInfo>* swap_transfers) override;
 
   // Sequence-level growth forwards under the lock (touches the inner leaf's
   // free list / pool).
@@ -70,12 +74,14 @@ class ConcurrentBlockManagerImpl : public BlockManager {
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
   void reset_prefix_cache() override;
+  void flush_pending_linear_checkpoints() override;
 
   size_t num_blocks_in_prefix_cache() const override;
   size_t num_free_blocks() const override;
   size_t num_available_blocks() const override;
   size_t num_used_blocks() const override;
   size_t block_size() const override { return inner_->block_size(); }
+  BlockManagerImpl* inner() const { return inner_.get(); }
   size_t num_total_blocks() const override;
   double kv_cache_utilization() const override;
 

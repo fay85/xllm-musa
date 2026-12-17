@@ -110,6 +110,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
 
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
+  cp_group_ = parallel_args.cp_group_;
   cp_size_ = parallel_args.cp_size();
   cp_rank_ = parallel_args.cp_rank();
   layerwise_split_size_ = parallel_args.layerwise_split_size();
@@ -820,6 +821,24 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
 torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
                                  const torch::Tensor& seleted_idxes,
                                  torch::Tensor& out_hidden) {
+#if defined(USE_MUSA)
+  if (seleted_idxes.defined()) {
+    std::optional<torch::Tensor> pcp_selected;
+    {
+      torch::NoGradGuard no_grad;
+      py::gil_scoped_acquire gil;
+      if (py::hasattr(py_model_, "select_hidden_rows")) {
+        pcp_selected =
+            py_model_.attr("select_hidden_rows")(hidden_states, seleted_idxes)
+                .cast<torch::Tensor>();
+      }
+    }
+    if (pcp_selected.has_value()) {
+      out_hidden = *pcp_selected;
+      return logits(out_hidden, /*seleted_idxes=*/torch::Tensor());
+    }
+  }
+#endif
   // Expose the selected hidden rows for the speculative-decode (MTP) draft
   // input, and project via lm_head on those already-selected rows so Python's
   // compute_logits does not do the same index_select a second time.

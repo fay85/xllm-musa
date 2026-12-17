@@ -142,6 +142,13 @@ std::unique_ptr<BlockManager> wrap_for_offload(
   return l;
 }
 
+LinearStateBlockManager* unwrap_linear_state_leaf(BlockManager* manager) {
+  if (auto* concurrent = dynamic_cast<ConcurrentBlockManagerImpl*>(manager)) {
+    return dynamic_cast<LinearStateBlockManager*>(concurrent->inner());
+  }
+  return dynamic_cast<LinearStateBlockManager*>(manager);
+}
+
 std::optional<std::vector<Block>> allocate_offload_dsts(Sequence& sequence,
                                                         BlockManager& host_leaf,
                                                         size_t begin_block,
@@ -487,7 +494,16 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
       if (type == BlockType::SWA) {
         leaf_impl = std::make_unique<SlidingWindowBlockManager>(host_options);
       } else if (type == BlockType::LINEAR) {
-        leaf_impl = std::make_unique<LinearStateBlockManager>(host_options);
+        LinearStateBlockManager* hbm_linear =
+            unwrap_linear_state_leaf(device_leaf_it->second.leaf.get());
+        auto host_linear =
+            std::make_unique<LinearStateBlockManager>(host_options);
+        if (!host_options.instance_is_decode() && hbm_linear != nullptr &&
+            hbm_linear->num_ckpt_slots() > 0) {
+          host_linear->set_checkpoint_backing_manager(
+              hbm_linear, device_leaf_it->second.leaf.get());
+        }
+        leaf_impl = std::move(host_linear);
       } else {
         leaf_impl = std::make_unique<BlockManagerImpl>(host_options);
       }
@@ -726,9 +742,20 @@ void HierarchyBlockManagerPool::collect_load_pairs(Sequence* sequence) {
 
   std::vector<LoadBlockPair>& load_pairs = pending_load_pairs_[dp_rank];
   const size_t saved_size = load_pairs.size();
+  bool loaded_linear_from_host = false;
   for (const auto& [type, entry] : host_manager->leaf_entries()) {
     if (type == BlockType::LINEAR) {
+      const auto hbm_it = device_manager.leaf_entries().find(type);
+      const LinearStateBlockManager* hbm_linear =
+          hbm_it != device_manager.leaf_entries().end()
+              ? unwrap_linear_state_leaf(hbm_it->second.leaf.get())
+              : nullptr;
+      if (!options_.instance_is_decode() && hbm_linear != nullptr &&
+          hbm_linear->num_ckpt_slots() > 0) {
+        continue;
+      }
       collect_linear_load_pair(*sequence, load_pairs);
+      loaded_linear_from_host = true;
     } else {
       collect_range_load_pairs(*sequence,
                                *device_manager.leaf_entries().at(type).leaf,
@@ -738,11 +765,11 @@ void HierarchyBlockManagerPool::collect_load_pairs(Sequence* sequence) {
                                load_pairs);
     }
   }
-  CHECK_GT(load_pairs.size(), saved_size)
-      << "Expected non-empty H2D load pairs: request_id="
-      << sequence->request_id() << " hbm_written=" << hbm_written
-      << " host_load_end=" << host_load_end;
-  if (host_manager->leaf_entries().contains(BlockType::LINEAR)) {
+  if (load_pairs.size() == saved_size) {
+    clear_host_blocks(host_state);
+    return;
+  }
+  if (loaded_linear_from_host) {
     device_manager.leaf_entries()
         .at(BlockType::LINEAR)
         .leaf->cache({hbm_state.blocks(BlockType::LINEAR).front()});

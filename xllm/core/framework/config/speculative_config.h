@@ -259,6 +259,14 @@ class SpeculativeConfig final {
   PROPERTY(double, acceptance_length) = -1.0;
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
+
+#if defined(USE_MUSA)
+  PROPERTY(bool, enable_mtp_draft_fp8_lm_head) = false;
+
+  PROPERTY(std::string, mtp_draft_vocab_path);
+
+  PROPERTY(bool, enable_mtp_target_fp8_lm_head) = false;
+#endif
 };
 
 }  // namespace xllm

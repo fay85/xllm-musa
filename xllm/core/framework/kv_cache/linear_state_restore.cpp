@@ -18,10 +18,17 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <utility>
 
 #include "core/common/constants.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/gdn_ops.h"
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 
 namespace xllm {
 
@@ -228,6 +235,7 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
       }
       continue;
     }
+#if !defined(USE_MUSA)
     if (!reads_distinct_state) {
       const int32_t accepted_row =
           accepted_rows.empty() ? 0 : accepted_rows[row];
@@ -239,8 +247,143 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
                               conv_history_len);
       }
     }
+#endif
     std::fill(mask_begin, mask_end, 1);
   }
+#if defined(USE_MUSA)
+  if (!reads_distinct_state) {
+    struct CopyRow {
+      int32_t write_id;
+      int32_t source_id;
+      int32_t accepted_row;
+    };
+    std::vector<CopyRow> copy_rows;
+    copy_rows.reserve(write_ids.size());
+    for (size_t row = 0; row < write_ids.size(); ++row) {
+      if (write_ids[row] == kPaddingLinearStateId ||
+          source_ids[row] == write_ids[row]) {
+        continue;
+      }
+      const int32_t accepted_row =
+          accepted_rows.empty() ? 0 : accepted_rows[row];
+      copy_rows.push_back({write_ids[row], source_ids[row], accepted_row});
+    }
+    if (!copy_rows.empty()) {
+      struct ByteCopyGroup {
+        torch::Tensor anchor;
+        std::vector<const void*> src_ptrs;
+        std::vector<void*> dst_ptrs;
+      };
+      // Group contiguous device spans across all linear layers by
+      // (device_index, copy_bytes) so every conv/SSM restore launches once.
+      std::map<std::pair<int, size_t>, ByteCopyGroup> conv_groups;
+      std::map<std::pair<int, size_t>, ByteCopyGroup> ssm_groups;
+      for (const KVCache& kv_cache : kv_caches) {
+        if (kv_cache.get_kpool_tail().defined()) {
+          for (const CopyRow& r : copy_rows) {
+            copy_kpool_tail(kv_cache, r.write_id, r.source_id);
+          }
+        }
+        const torch::Tensor conv = kv_cache.get_conv_cache();
+        const torch::Tensor ssm = kv_cache.get_ssm_cache();
+        if (!conv.defined()) {
+          continue;
+        }
+        CHECK(ssm.defined())
+            << "linear-attention layers must provide both conv and ssm caches";
+        const int64_t stride = ssm.size(0) / conv.size(0);
+        CHECK_GT(stride, 0);
+
+        constexpr int64_t kSlotHistoryAxis = KVCacheShape::kConvHistoryAxis - 1;
+        const int64_t history_len =
+            conv_history_len > 0 ? conv_history_len
+                                 : conv.size(KVCacheShape::kConvHistoryAxis);
+        if (!conv.is_cpu() && conv.is_contiguous() && conv.dim() >= 2 &&
+            KVCacheShape::kConvHistoryAxis == 1) {
+          const size_t conv_slot_bytes =
+              static_cast<size_t>(conv.stride(0)) * conv.element_size();
+          const size_t conv_row_bytes =
+              static_cast<size_t>(conv.stride(1)) * conv.element_size();
+          const size_t conv_copy_bytes =
+              static_cast<size_t>(history_len) * conv_row_bytes;
+          auto& group = conv_groups[{conv.device().index(), conv_copy_bytes}];
+          if (!group.anchor.defined()) {
+            group.anchor = conv;
+          }
+          const auto* base_ro = static_cast<const uint8_t*>(conv.data_ptr());
+          auto* base_rw = static_cast<uint8_t*>(conv.data_ptr());
+          for (const CopyRow& r : copy_rows) {
+            CHECK_GE(r.accepted_row, 0);
+            CHECK_LE(r.accepted_row + history_len, conv.size(1))
+                << "accepted linear-state row exceeds the conv history";
+            group.src_ptrs.push_back(
+                base_ro + static_cast<size_t>(r.source_id) * conv_slot_bytes +
+                static_cast<size_t>(r.accepted_row) * conv_row_bytes);
+            group.dst_ptrs.push_back(
+                base_rw + static_cast<size_t>(r.write_id) * conv_slot_bytes +
+                static_cast<size_t>(r.accepted_row) * conv_row_bytes);
+          }
+        } else {
+          for (const CopyRow& r : copy_rows) {
+            const torch::Tensor write_conv_state = conv.select(0, r.write_id);
+            const torch::Tensor read_conv_state = conv.select(0, r.source_id);
+            CHECK_GE(r.accepted_row, 0);
+            CHECK_LE(r.accepted_row + history_len,
+                     write_conv_state.size(kSlotHistoryAxis))
+                << "accepted linear-state row exceeds the conv history";
+            write_conv_state
+                .narrow(kSlotHistoryAxis, r.accepted_row, history_len)
+                .copy_(read_conv_state.narrow(
+                    kSlotHistoryAxis, r.accepted_row, history_len));
+          }
+        }
+
+        if (!ssm.is_cpu() && ssm.is_contiguous() && ssm.dim() >= 1) {
+          const size_t ssm_row_bytes =
+              static_cast<size_t>(ssm.stride(0)) * ssm.element_size();
+          auto& group = ssm_groups[{ssm.device().index(), ssm_row_bytes}];
+          if (!group.anchor.defined()) {
+            group.anchor = ssm;
+          }
+          const auto* base_ro = static_cast<const uint8_t*>(ssm.data_ptr());
+          auto* base_rw = static_cast<uint8_t*>(ssm.data_ptr());
+          for (const CopyRow& r : copy_rows) {
+            CHECK_GE(r.accepted_row, 0);
+            CHECK_LT(r.accepted_row, stride)
+                << "accepted linear-state row exceeds the SSM checkpoint "
+                   "stride";
+            const size_t src_idx =
+                static_cast<size_t>(r.source_id) * static_cast<size_t>(stride) +
+                static_cast<size_t>(r.accepted_row);
+            const size_t dst_idx =
+                static_cast<size_t>(r.write_id) * static_cast<size_t>(stride) +
+                static_cast<size_t>(r.accepted_row);
+            group.src_ptrs.push_back(base_ro + src_idx * ssm_row_bytes);
+            group.dst_ptrs.push_back(base_rw + dst_idx * ssm_row_bytes);
+          }
+        } else {
+          for (const CopyRow& r : copy_rows) {
+            CHECK_GE(r.accepted_row, 0);
+            CHECK_LT(r.accepted_row, stride)
+                << "accepted linear-state row exceeds the SSM checkpoint "
+                   "stride";
+            ssm[static_cast<int64_t>(r.write_id) * stride + r.accepted_row]
+                .copy_(ssm[static_cast<int64_t>(r.source_id) * stride +
+                           r.accepted_row]);
+          }
+        }
+      }
+      for (const auto& [key, group] : conv_groups) {
+        xllm::kernel::musa::batch_copy_linear_state_slots(
+            group.anchor, group.src_ptrs, group.dst_ptrs, key.second);
+      }
+      for (const auto& [key, group] : ssm_groups) {
+        xllm::kernel::musa::batch_copy_linear_state_slots(
+            group.anchor, group.src_ptrs, group.dst_ptrs, key.second);
+      }
+    }
+  }
+#endif
 }
 
 }  // namespace xllm

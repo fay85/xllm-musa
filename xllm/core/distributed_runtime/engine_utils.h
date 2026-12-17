@@ -37,6 +37,8 @@ class DistManager;
 struct HostTransferDispatch;
 class WorkerClient;
 
+class ForwardInput;
+
 namespace runtime {
 class Options;
 struct DecodeGraphWarmupConfig;
@@ -182,5 +184,10 @@ folly::SemiFuture<std::vector<uint8_t>> dispatch_storage_probe(
 // Logical block-manager width for kv-split caches; tensor allocation keeps
 // its physical width. Shared by text and multimodal engine setup.
 int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size);
+
+// Marks single-batch MTP prefill inputs with phase=1 so the engine publishes
+// the first target token before running draft prefill.
+bool mark_mtp_prefill_target_only(const runtime::Options& options,
+                                  std::vector<ForwardInput>& inputs);
 
 }  // namespace xllm

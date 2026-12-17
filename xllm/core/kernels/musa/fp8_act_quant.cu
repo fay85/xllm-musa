@@ -20,16 +20,54 @@ limitations under the License.
 #include <musa_fp8.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <tuple>
 
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
 
 namespace {
+
+struct QuantScratchPair {
+  torch::Tensor q;
+  torch::Tensor s;
+};
+
+inline std::tuple<torch::Tensor, torch::Tensor> get_quant_scratch_views(
+    int32_t slot_id,
+    int64_t q_rows,
+    int64_t q_cols,
+    int64_t s_rows,
+    int64_t s_cols,
+    const torch::TensorOptions& ref_options) {
+  static thread_local std::array<std::array<QuantScratchPair, 5>, 8> slots;
+  const c10::DeviceIndex dev_idx = ref_options.device().index();
+  CHECK(dev_idx >= 0 && dev_idx < 8);
+  QuantScratchPair& pair = slots[static_cast<size_t>(dev_idx)][slot_id];
+  const int64_t need_q = q_rows * q_cols;
+  const int64_t need_s = s_rows * s_cols;
+  if (!pair.q.defined() || pair.q.numel() < need_q) {
+    pair.q = torch::empty({need_q}, ref_options.dtype(torch::kFloat8_e4m3fn));
+  }
+  if (!pair.s.defined() || pair.s.numel() < need_s) {
+    pair.s = torch::empty({need_s}, ref_options.dtype(torch::kFloat32));
+  }
+  return {torch::from_blob(
+              pair.q.data_ptr(),
+              {q_rows, q_cols},
+              [](void* /*unused*/) {},
+              ref_options.dtype(torch::kFloat8_e4m3fn)),
+          torch::from_blob(
+              pair.s.data_ptr(),
+              {s_rows, s_cols},
+              [](void* /*unused*/) {},
+              ref_options.dtype(torch::kFloat32))};
+}
 
 // DeepSeek block-FP8 activation quantization, specialized for the Qwen3.5
 // serving path: bf16 input, e4m3 output, group size 128 along K, row-major
@@ -775,14 +813,14 @@ __global__ void __launch_bounds__(MaxGroupsPerBlock* kThreadsPerGroup)
                         int32_t hidden_dim_num_groups,
                         int32_t groups_per_block,
                         int64_t row_stride) {
-  const int64_t row_idx = static_cast<int64_t>(blockIdx.x);
+  const int64_t row_idx = static_cast<int64_t>(blockIdx.y);
   if (row_idx >= row_count) {
     return;
   }
 
   const int32_t thread_idx = static_cast<int32_t>(threadIdx.x);
   const int32_t group_idx =
-      static_cast<int32_t>(blockIdx.y) * groups_per_block +
+      static_cast<int32_t>(blockIdx.x) * groups_per_block +
       thread_idx / kThreadsPerGroup;
   const int32_t lane = thread_idx % kThreadsPerGroup;
   if (group_idx >= hidden_dim_num_groups) {
@@ -911,9 +949,8 @@ __global__ void __launch_bounds__(kGatedNormRowsPerBlock* kHardwareWarpThreads)
     local_absmax = fmaxf(local_absmax, fabsf(values[i]));
   }
   local_absmax = group_reduce_max<kHardwareWarpThreads>(local_absmax, lane);
-  const float clamped_absmax = fmaxf(local_absmax, kEps);
-  const float scale_inv = clamped_absmax / kFp8E4M3Max;
-  const float scale = kFp8E4M3Max / clamped_absmax;
+  const float scale_inv = fmaxf(local_absmax / kFp8E4M3Max, kEps);
+  const float scale = 1.0f / scale_inv;
   const float4 scaled = make_float4(values[0] * scale,
                                     values[1] * scale,
                                     values[2] * scale,
@@ -1000,9 +1037,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock* kHardwareWarpThreads)
       local_absmax = fmaxf(local_absmax, fabsf(values[i]));
     }
     local_absmax = group_reduce_max<kHardwareWarpThreads>(local_absmax, lane);
-    const float clamped_absmax = fmaxf(local_absmax, kEps);
-    const float scale_inv = clamped_absmax / kFp8E4M3Max;
-    const float scale = kFp8E4M3Max / clamped_absmax;
+    const float scale_inv = fmaxf(local_absmax / kFp8E4M3Max, kEps);
+    const float scale = 1.0f / scale_inv;
     const float4 scaled = make_float4(values[0] * scale,
                                       values[1] * scale,
                                       values[2] * scale,
@@ -1143,20 +1179,30 @@ std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
   const int32_t group_tiles =
       (hidden_dim_num_groups + groups_per_tile - 1) / groups_per_tile;
 
-  torch::Tensor output_q =
-      torch::empty({num_rows, intermediate_size},
-                   input.options().dtype(torch::kFloat8_e4m3fn));
-  torch::Tensor output_s = torch::empty({num_rows, hidden_dim_num_groups},
-                                        input.options().dtype(torch::kFloat32));
+  torch::Tensor output_q;
+  torch::Tensor output_s;
+  if (num_rows > 0 && num_rows <= 256 && !is_stream_capturing()) {
+    std::tie(output_q, output_s) =
+        get_quant_scratch_views(/*slot_id=*/0,
+                                num_rows,
+                                intermediate_size,
+                                num_rows,
+                                hidden_dim_num_groups,
+                                input.options());
+  } else {
+    output_q = torch::empty({num_rows, intermediate_size},
+                            input.options().dtype(torch::kFloat8_e4m3fn));
+    output_s = torch::empty({num_rows, hidden_dim_num_groups},
+                            input.options().dtype(torch::kFloat32));
+  }
   if (num_rows == 0) {
     return std::make_tuple(output_q, output_s);
   }
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  CHECK_LE(group_tiles, 65535);
-  const dim3 grid(static_cast<unsigned int>(num_rows),
-                  static_cast<unsigned int>(group_tiles));
+  const dim3 grid(static_cast<unsigned int>(group_tiles),
+                  static_cast<unsigned int>(num_rows));
   const unsigned int threads =
       static_cast<unsigned int>(groups_per_block * kThreadsPerGroup);
   if (use_eager_tile) {
@@ -1220,10 +1266,16 @@ std::tuple<torch::Tensor, torch::Tensor> fused_gated_rms_norm_quant_fp8(
       << "Gated RMSNorm quant requires 8-byte-aligned rows.";
 
   const int64_t rows = input.size(0);
-  torch::Tensor output_q = torch::empty(
-      {rows, kGatedNormDim}, input.options().dtype(torch::kFloat8_e4m3fn));
-  torch::Tensor output_s =
-      torch::empty({rows, 1}, input.options().dtype(torch::kFloat32));
+  torch::Tensor output_q;
+  torch::Tensor output_s;
+  if (rows > 0 && rows <= 256 * 32 && !is_stream_capturing()) {
+    std::tie(output_q, output_s) = get_quant_scratch_views(
+        /*slot_id=*/1, rows, kGatedNormDim, rows, 1, input.options());
+  } else {
+    output_q = torch::empty({rows, kGatedNormDim},
+                            input.options().dtype(torch::kFloat8_e4m3fn));
+    output_s = torch::empty({rows, 1}, input.options().dtype(torch::kFloat32));
+  }
   if (rows == 0) {
     return std::make_tuple(output_q, output_s);
   }
@@ -1301,10 +1353,17 @@ std::tuple<torch::Tensor, torch::Tensor> fused_mul_sigmoid_gate_quant_fp8(
   const int64_t rows = input.size(0);
   const int64_t columns = input.size(1);
   const int32_t groups_per_row = static_cast<int32_t>(columns / kGroupSize);
-  torch::Tensor output_q = torch::empty(
-      {rows, columns}, input.options().dtype(torch::kFloat8_e4m3fn));
-  torch::Tensor output_s = torch::empty({rows, groups_per_row},
-                                        input.options().dtype(torch::kFloat32));
+  torch::Tensor output_q;
+  torch::Tensor output_s;
+  if (rows > 0 && rows <= 256 && !is_stream_capturing()) {
+    std::tie(output_q, output_s) = get_quant_scratch_views(
+        /*slot_id=*/2, rows, columns, rows, groups_per_row, input.options());
+  } else {
+    output_q = torch::empty({rows, columns},
+                            input.options().dtype(torch::kFloat8_e4m3fn));
+    output_s = torch::empty({rows, groups_per_row},
+                            input.options().dtype(torch::kFloat32));
+  }
   const int64_t total_groups = rows * groups_per_row;
   if (total_groups == 0) {
     return std::make_tuple(output_q, output_s);

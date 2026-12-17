@@ -187,6 +187,12 @@ size_t maybe_cap_linear_state_prefill_chunk(size_t current_tokens,
       state.options.instance_role().value() == InstanceRole::DECODE) {
     return candidate_tokens;
   }
+#if defined(USE_MUSA)
+  // Single-pass GDN checkpointing exports interior and end-of-step
+  // checkpoints inside a full prefill forward without splitting chunks at
+  // checkpoint or tail-block boundaries.
+  return candidate_tokens;
+#endif
 
   const int32_t checkpoint_stride =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();

@@ -205,11 +205,26 @@ def tp_all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Te
     return all_gather(value, dim=dim, world_size=world_size)
 
 
+def _can_use_row_argmax(logits: torch.Tensor) -> bool:
+    return (
+        _is_musa_device(logits.device)
+        and logits.dtype == torch.bfloat16
+        and logits.ndim == 2
+        and logits.is_contiguous()
+        and logits.data_ptr() % 16 == 0
+        and logits.shape[0] > 0
+        and logits.shape[1] >= 16384
+        and logits.shape[1] % 8 == 0
+    )
+
+
 def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
     """Exchange local score bits and IDs instead of the full vocabulary."""
     if logits.ndim != 2 or logits.shape[1] == 0 or world_size < 1:
         raise ValueError("TP argmax requires a nonempty local vocabulary matrix")
     if world_size == 1:
+        if _can_use_row_argmax(logits) and hasattr(torch.ops.xllm_ops, "row_argmax_with_values"):
+            return torch.ops.xllm_ops.row_argmax_with_values(logits)[1]
         return logits.argmax(-1)
     if logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("TP argmax requires floating-point logits")
@@ -218,6 +233,18 @@ def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
     if _is_musa_device(logits.device):
         group = _group("tp", logits.device)
         communicator, reducer = _ipc_tp_reducer(logits.device, group)
+        if (
+            communicator is not None
+            and world_size == 2
+            and logits.shape[0] <= 256
+            and _can_use_row_argmax(logits)
+            and callable(getattr(communicator, "ipc_argmax_reduce", None))
+            and hasattr(torch.ops.xllm_ops, "row_argmax_with_values")
+        ):
+            local_values, local_indices = torch.ops.xllm_ops.row_argmax_with_values(logits)
+            reduced = communicator.ipc_argmax_reduce(local_values, local_indices, logits.shape[1])
+            if reduced is not None:
+                return reduced
         if communicator is not None and reducer is not None:
             capturing = _is_graph_capturing(logits.device)
             warmup = _is_graph_warmup()

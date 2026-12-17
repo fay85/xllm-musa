@@ -14,8 +14,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -36,6 +37,37 @@ _DEFAULT_ATTENTION_COST_PER_PAIR = 8.5e-6
 _OTHER_RANK_KV_COST_PER_ROW = 0.04
 _MAX_COALESCED_TENSORS = 128
 _LOCAL_TOKEN_BUCKET_STRIDE = 512
+
+_PENDING_DEFERRED_WORKS: list[tuple[dist.Work | None, list[torch.Tensor], Callable[[], None] | None]] = []
+_PCP_SHARDED_INPUT_EMBEDDING: torch.Tensor | None = None
+
+
+@contextlib.contextmanager
+def scoped_pcp_sharded_input_embedding(tensor: torch.Tensor | None) -> Iterator[None]:
+    global _PCP_SHARDED_INPUT_EMBEDDING
+    previous = _PCP_SHARDED_INPUT_EMBEDDING
+    _PCP_SHARDED_INPUT_EMBEDDING = tensor
+    try:
+        yield
+    finally:
+        _PCP_SHARDED_INPUT_EMBEDDING = previous
+
+
+def get_pcp_sharded_input_embedding() -> torch.Tensor | None:
+    return _PCP_SHARDED_INPUT_EMBEDDING
+
+
+def drain_pending_deferred_sync() -> None:
+    if not _PENDING_DEFERRED_WORKS:
+        return
+    works = list(_PENDING_DEFERRED_WORKS)
+    _PENDING_DEFERRED_WORKS.clear()
+    for work, keep_alive, post_wait in works:
+        if work is not None:
+            work.wait()
+        if post_wait is not None:
+            post_wait()
+        keep_alive.clear()
 
 
 def _rank_cost(
@@ -238,6 +270,8 @@ class PcpContext:
     rank0_slot_mapping: torch.Tensor | None = None
     rank1_slot_mapping: torch.Tensor | None = None
     conv_prefix_row_indices: torch.Tensor | None = None
+    rank0_query_lengths: tuple[int, ...] = ()
+    rank1_query_lengths: tuple[int, ...] = ()
     _deferred_kv: list[_DeferredKv] = field(default_factory=list)
     _deferred_states: list[_DeferredState] = field(default_factory=list)
     _pending_receives: deque[tuple[dist.Work | None, torch.Tensor]] = field(default_factory=deque)
@@ -481,7 +515,7 @@ class PcpContext:
         if self.cp_rank != root_rank:
             item.cache.index_copy_(0, idx_long, rows)
 
-    def complete_deferred_transfers(self) -> None:
+    def complete_deferred_transfers(self, *, defer_sync: bool = False) -> None:
         if not self._deferred_kv and not self._deferred_states:
             return
         root_rank = self.cp_size - 1
@@ -499,29 +533,63 @@ class PcpContext:
 
         if kv_coalesced:
             assert packed_kv is not None
-            if kv_work is not None:
-                kv_work.wait()
-            if not is_root:
-                root_slots = self.slots_of(root_rank)
-                for idx, item in enumerate(self._deferred_kv):
+            deferred_kv = list(self._deferred_kv)
+            root_slots = self.slots_of(root_rank) if not is_root else None
+
+            def _unpack_kv() -> None:
+                if is_root:
+                    return
+                assert root_slots is not None
+                for idx, item in enumerate(deferred_kv):
                     slice_rows = packed_kv[idx].view(item.rows.dtype).view(item.rows.shape)
                     kv_write = slice_rows.view(torch.float8_e4m3fn) if item.is_fp8_wire else slice_rows
                     _write_kv_rows(kv_write, root_slots, item.k_cache, item.v_cache, item.num_kv_heads, item.head_dim)
-        else:
-            root_slots = self.slots_of(root_rank) if not is_root and self._deferred_kv else None
+
+            if defer_sync:
+                _PENDING_DEFERRED_WORKS.append((kv_work, [packed_kv], _unpack_kv))
+            else:
+                if kv_work is not None:
+                    kv_work.wait()
+                _unpack_kv()
+        elif self._deferred_kv:
+            root_slots = self.slots_of(root_rank) if not is_root else None
             for item in self._deferred_kv:
                 rows = item.rows.contiguous()
-                distributed.cp_broadcast(rows, root_rank, device=rows.device, async_op=False)
-                if not is_root:
+                work = distributed.cp_broadcast(rows, root_rank, device=rows.device, async_op=defer_sync)
+
+                def _unpack_single(
+                    r: torch.Tensor = rows,
+                    it: _DeferredKv = item,
+                ) -> None:
+                    if is_root:
+                        return
                     assert root_slots is not None
-                    kv_write = rows.view(torch.float8_e4m3fn) if item.is_fp8_wire else rows
-                    _write_kv_rows(kv_write, root_slots, item.k_cache, item.v_cache, item.num_kv_heads, item.head_dim)
+                    kv_write = r.view(torch.float8_e4m3fn) if it.is_fp8_wire else r
+                    _write_kv_rows(kv_write, root_slots, it.k_cache, it.v_cache, it.num_kv_heads, it.head_dim)
+
+                if defer_sync:
+                    _PENDING_DEFERRED_WORKS.append((work, [rows], _unpack_single))
+                else:
+                    if work is not None:
+                        work.wait()
+                    _unpack_single()
 
         for views, packed, work in launched_states:
-            if work is not None:
-                work.wait()
-            if not is_root and not torch.ops.xllm_ops.multi_tensor_unpack_bytes(packed, views):
-                raise RuntimeError("multi_tensor_unpack_bytes failed for coalesced GDN state")
+            views_copy = list(views)
+
+            def _unpack_state(
+                p: torch.Tensor = packed,
+                v: list[torch.Tensor] = views_copy,
+            ) -> None:
+                if not is_root and not torch.ops.xllm_ops.multi_tensor_unpack_bytes(p, v):
+                    raise RuntimeError("multi_tensor_unpack_bytes failed for coalesced GDN state")
+
+            if defer_sync:
+                _PENDING_DEFERRED_WORKS.append((work, [packed, *views_copy], _unpack_state))
+            else:
+                if work is not None:
+                    work.wait()
+                _unpack_state()
 
         for item in uncoalesced_states:
             self._broadcast_uncoalesced_state(item, root_rank)
@@ -550,6 +618,66 @@ class PcpContext:
             return packed
         assert self.unpermute_indices is not None
         return packed.index_select(0, self.unpermute_indices)
+
+    def gather_selected_rows(self, local_hidden_states: torch.Tensor, selected_idxes: Sequence[int]) -> torch.Tensor:
+        if self.is_batch:
+            raise RuntimeError("gather_selected_rows only supports single-sequence PCP contexts")
+        if not selected_idxes:
+            return local_hidden_states.new_empty((0, *local_hidden_states.shape[1:]))
+        split = self.row_offsets[1]
+        total = self.row_offsets[2]
+        owners: list[int] = []
+        local_idxes: list[int] = []
+        for raw_idx in selected_idxes:
+            g_idx = int(raw_idx)
+            if g_idx < 0 or g_idx >= total:
+                raise IndexError(f"PCP selected index {g_idx} out of range [0, {total})")
+            owner = 0 if g_idx < split else 1
+            owners.append(owner)
+            local_idxes.append(g_idx - self.row_offsets[owner])
+        if len(set(owners)) == 1:
+            owner = owners[0]
+            if self.cp_rank == owner:
+                idx_t = torch.tensor(local_idxes, dtype=torch.long, device=local_hidden_states.device)
+                selected = local_hidden_states.index_select(0, idx_t).contiguous()
+            else:
+                selected = torch.empty(
+                    (len(local_idxes), *local_hidden_states.shape[1:]),
+                    dtype=local_hidden_states.dtype,
+                    device=local_hidden_states.device,
+                )
+            distributed.cp_broadcast(selected, owner, device=selected.device, async_op=False)
+            return selected
+        out = torch.empty(
+            (len(local_idxes), *local_hidden_states.shape[1:]),
+            dtype=local_hidden_states.dtype,
+            device=local_hidden_states.device,
+        )
+        for rank in range(self.cp_size):
+            pos = [i for i, r in enumerate(owners) if r == rank]
+            if not pos:
+                continue
+            sub_local = [local_idxes[i] for i in pos]
+            if self.cp_rank == rank:
+                idx_t = torch.tensor(sub_local, dtype=torch.long, device=local_hidden_states.device)
+                buf = local_hidden_states.index_select(0, idx_t).contiguous()
+            else:
+                buf = torch.empty(
+                    (len(sub_local), *local_hidden_states.shape[1:]),
+                    dtype=local_hidden_states.dtype,
+                    device=local_hidden_states.device,
+                )
+            distributed.cp_broadcast(buf, rank, device=buf.device, async_op=False)
+            out.index_copy_(0, torch.tensor(pos, dtype=torch.long, device=out.device), buf)
+        return out
+
+    def finish_state_only(self, local_hidden_states: torch.Tensor, *, defer_sync: bool = False) -> torch.Tensor:
+        if self._pending_receives:
+            raise RuntimeError("Context-parallel prefill exited with unconsumed pending receives")
+        self.complete_deferred_transfers(defer_sync=defer_sync)
+        self.join_pending_sends()
+        self._in_flight_sends.clear()
+        return local_hidden_states
 
     def finish(self, local_hidden_states: torch.Tensor) -> torch.Tensor:
         if self._pending_receives:
@@ -610,7 +738,7 @@ def _build_single_sequence_context(
         is_prefill=True,
         is_graph=False,
     )
-    local_gdn = _build_local_gdn_metadata(gdn_metadata, local_cu_seqlens, cp_rank=cp_rank)
+    local_gdn = _build_local_gdn_metadata(gdn_metadata, local_cu_seqlens, cp_rank=cp_rank, local_query_lengths=(q_len,))
     return PcpContext(
         cp_rank=cp_rank,
         cp_size=cp_size,
@@ -624,6 +752,8 @@ def _build_single_sequence_context(
         global_slot_mapping=paged_metadata.slot_mapping,
         local_paged_metadata=local_paged,
         local_gdn_metadata=local_gdn,
+        rank0_query_lengths=(first_rows,),
+        rank1_query_lengths=(num_rows - first_rows,),
     )
 
 
@@ -706,7 +836,9 @@ def _build_multibatch_context(
         is_prefill=True,
         is_graph=False,
     )
-    local_gdn = _build_local_gdn_metadata(gdn_metadata, local_cu_seqlens, cp_rank=cp_rank)
+    local_gdn = _build_local_gdn_metadata(
+        gdn_metadata, local_cu_seqlens, cp_rank=cp_rank, local_query_lengths=local_query_lengths
+    )
     return PcpContext(
         cp_rank=cp_rank,
         cp_size=cp_size,
@@ -726,11 +858,17 @@ def _build_multibatch_context(
         rank0_slot_mapping=rank0_slot_mapping,
         rank1_slot_mapping=rank1_slot_mapping,
         conv_prefix_row_indices=conv_prefix_row_indices,
+        rank0_query_lengths=front_lens,
+        rank1_query_lengths=back_lens,
     )
 
 
 def _build_local_gdn_metadata(
-    gdn_metadata: GdnMetadata | None, local_cu_seqlens: torch.Tensor, *, cp_rank: int
+    gdn_metadata: GdnMetadata | None,
+    local_cu_seqlens: torch.Tensor,
+    *,
+    cp_rank: int,
+    local_query_lengths: tuple[int, ...] | None = None,
 ) -> GdnMetadata | None:
     if gdn_metadata is None:
         return None
@@ -739,6 +877,17 @@ def _build_local_gdn_metadata(
         if cp_rank == 0
         else torch.ones_like(gdn_metadata.has_initial_state, dtype=torch.bool)
     )
+    cu_seqlens_host = None
+    if local_query_lengths is not None:
+        acc = [0]
+        for q_len in local_query_lengths:
+            acc.append(acc[-1] + q_len)
+        cu_seqlens_host = tuple(acc)
+    validity_host = None
+    if gdn_metadata.validity_host_values is not None:
+        validity_host = (
+            gdn_metadata.validity_host_values if cp_rank == 0 else (True,) * len(gdn_metadata.validity_host_values)
+        )
     return GdnMetadata(
         state_caches=gdn_metadata.state_caches,
         read_state_indices=gdn_metadata.read_state_indices,
@@ -747,6 +896,8 @@ def _build_local_gdn_metadata(
         cu_seqlens=local_cu_seqlens,
         is_prefill=True,
         write_state_ids_host_values=gdn_metadata.write_state_ids_host_values,
+        cu_seqlens_host=cu_seqlens_host,
+        validity_host_values=validity_host,
     )
 
 
@@ -760,6 +911,7 @@ def build_pcp_context(
     max_tokens_per_chunk_for_prefill: int,
     paged_metadata: PagedAttentionMetadata | None,
     gdn_metadata: GdnMetadata | None,
+    is_final_prefill_chunk: bool = False,
 ) -> PcpContext | None:
     """Build a 2-rank prefill CP context when the batch satisfies PCP admission rules."""
     if cp_size != _SUPPORTED_CP_SIZE or num_rows <= 0:
@@ -778,7 +930,7 @@ def build_pcp_context(
         return None
     is_pd_prefill = instance_role.upper() == "PREFILL"
     if len(paged_metadata.query_lengths) == 1:
-        return _build_single_sequence_context(
+        ctx = _build_single_sequence_context(
             num_rows=num_rows,
             cp_rank=cp_rank,
             cp_size=cp_size,
@@ -788,13 +940,17 @@ def build_pcp_context(
             paged_metadata=paged_metadata,
             gdn_metadata=gdn_metadata,
         )
-    return _build_multibatch_context(
-        num_rows=num_rows,
-        cp_rank=cp_rank,
-        cp_size=cp_size,
-        is_pd_prefill=is_pd_prefill,
-        enable_prefix_cache=enable_prefix_cache,
-        max_tokens_per_chunk_for_prefill=max_tokens_per_chunk_for_prefill,
-        paged_metadata=paged_metadata,
-        gdn_metadata=gdn_metadata,
-    )
+    else:
+        ctx = _build_multibatch_context(
+            num_rows=num_rows,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            is_pd_prefill=is_pd_prefill,
+            enable_prefix_cache=enable_prefix_cache,
+            max_tokens_per_chunk_for_prefill=max_tokens_per_chunk_for_prefill,
+            paged_metadata=paged_metadata,
+            gdn_metadata=gdn_metadata,
+        )
+    if ctx is not None and is_pd_prefill and is_final_prefill_chunk:
+        ctx.replicate_live_gdn_state = False
+    return ctx

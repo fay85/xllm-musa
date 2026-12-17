@@ -50,7 +50,9 @@ limitations under the License.
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/host_cache_plan.h"
 #include "framework/kv_cache/host_cache_plane_layout.h"
+#include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "runtime/forward_params.h"
 #include "runtime/worker_client.h"
 
 namespace xllm {
@@ -298,6 +300,28 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
                    << static_cast<int32_t>(type);
     }
   }
+
+#if defined(USE_MUSA)
+  if (pools.contains(BlockType::LINEAR)) {
+    const int64_t max_linear_slots =
+        runtime_options.max_linear_state_cache_slots() > 0
+            ? runtime_options.max_linear_state_cache_slots()
+            : ::xllm::KVCacheConfig::get_instance()
+                  .max_linear_state_cache_slots();
+    const int64_t gdn_ckpt_slots =
+        resolve_musa_gdn_int8_ckpt_slots(block_options.enable_prefix_cache(),
+                                         runtime_options.instance_role(),
+                                         runtime_options.is_draft_engine(),
+                                         /*has_linear_attention=*/true,
+                                         /*has_kpool_tail=*/false,
+                                         max_linear_slots);
+    block_options.num_linear_ckpt_slots(static_cast<uint32_t>(gdn_ckpt_slots));
+    LOG(INFO) << "kv cache capacity (linear): linear_blocks="
+              << pools.at(BlockType::LINEAR)
+              << ", linear_ckpt_slots: " << gdn_ckpt_slots
+              << ", kv_cache_dtype: " << runtime_options.kv_cache_dtype();
+  }
+#endif
 
   const auto kv = hbm.find(BlockType::KV);
   block_options.dp_size(runtime_options.dp_size())
@@ -907,6 +931,37 @@ int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size) {
   CHECK_LE(block_size, std::numeric_limits<int32_t>::max() / kv_split_size)
       << "Effective KV block size exceeds int32_t range";
   return block_size * kv_split_size;
+}
+
+namespace {
+bool mtp_prefill_early_token_enabled() {
+#if defined(USE_MUSA)
+  return true;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
+bool mark_mtp_prefill_target_only(const runtime::Options& options,
+                                  std::vector<ForwardInput>& inputs) {
+  if (!mtp_prefill_early_token_enabled() ||
+      options.num_speculative_tokens() <= 0 ||
+      (options.speculative_algorithm() != "mtp" &&
+       options.speculative_algorithm() != "MTP") ||
+      options.instance_role() != InstanceRole::PREFILL ||
+      options.enable_schedule_overlap() || inputs.size() != 1) {
+    return false;
+  }
+  ForwardInput& input = inputs.front();
+  if (input.input_params.meta.is_graph_warmup ||
+      !input.sampling_params.selected_token_idxes.defined()) {
+    return false;
+  }
+  input.mtp_prefill_phase = 1;
+  LOG_FIRST_N(INFO, 1)
+      << "MTP prefill sends the first token before draft prefill";
+  return true;
 }
 
 }  // namespace xllm

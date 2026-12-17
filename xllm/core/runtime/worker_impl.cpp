@@ -87,6 +87,8 @@ limitations under the License.
 #include "platform/torch_profiler.h"
 #endif
 #if defined(USE_MUSA)
+#include "core/framework/block/musa/gdn_prefix_transfer.h"
+#include "core/kernels/musa/gdn_int8_checkpoint.h"
 #include "kernels/musa/musa_ops_api.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
 #include "kernels/cuda/cuda_ops_api.h"
@@ -777,6 +779,29 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
+#if defined(USE_MUSA)
+    if (enable_linear_attention &&
+        (kv_cache_shape.has_conv_cache_shape() &&
+         kv_cache_shape.has_ssm_cache_shape()) &&
+        !create_options.device().is_cpu()) {
+      const int64_t max_linear_slots =
+          options_.max_linear_state_cache_slots() > 0
+              ? options_.max_linear_state_cache_slots()
+              : ::xllm::KVCacheConfig::get_instance()
+                    .max_linear_state_cache_slots();
+      const int64_t gdn_ckpt_slots = resolve_musa_gdn_int8_ckpt_slots(
+          ::xllm::KVCacheConfig::get_instance().enable_prefix_cache(),
+          options_.instance_role(),
+          options_.is_draft_engine() || is_spec_draft_,
+          enable_linear_attention,
+          kv_cache_shape.has_kpool_tail_shape(),
+          max_linear_slots);
+      if (gdn_ckpt_slots > 0) {
+        xllm::kernel::musa::init_gdn_int8_checkpoint_pool(kv_caches_,
+                                                          gdn_ckpt_slots);
+      }
+    }
+#endif
     const auto state_specs = model_request_state_specs(
         args, dtype_, options_.num_speculative_tokens());
     if (!state_specs.empty()) {
@@ -1416,7 +1441,81 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   if (is_prefill && params.parallel.layer_wise_load_synchronizer != nullptr) {
     CHECK(params.synchronize_all_layers())
         << "failed to wait for Host cache load before LINEAR state restore";
+#if defined(USE_MUSA)
+    // On MUSA, synchronize_all_layers() installs GPU stream wait events on
+    // compute_stream_ (non-blocking on host). Clear the handle so
+    // Executor::forward() does not re-install duplicate wait_event calls.
+    params.parallel.layer_wise_load_synchronizer = nullptr;
+#endif
   }
+#if defined(USE_MUSA)
+  const int64_t gdn_ckpt_slots =
+      xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches_);
+  if (gdn_ckpt_slots > 0) {
+    for (const BlockTransferInfo& transfer : params.block_copy.swap_blocks) {
+      const musa::GdnPrefixTransfer decoded =
+          musa::decode_gdn_prefix_transfer(transfer);
+      if (decoded.kind == musa::GdnPrefixTransferKind::GDN_HOST_DEMOTE) {
+        xllm::kernel::musa::demote_gdn_int8_checkpoint_to_host(
+            kv_caches_, decoded.src_block_id, decoded.dst_block_id);
+      }
+    }
+    for (const BlockTransferInfo& transfer : params.block_copy.swap_blocks) {
+      const musa::GdnPrefixTransfer decoded =
+          musa::decode_gdn_prefix_transfer(transfer);
+      if (decoded.kind == musa::GdnPrefixTransferKind::BLOCK_COPY &&
+          decoded.block_type == BlockType::LINEAR) {
+        xllm::kernel::musa::store_gdn_int8_checkpoint(
+            kv_caches_, decoded.src_block_id, decoded.dst_block_id);
+      }
+    }
+    if (!params.embedding.linear_state_read_ids.empty() &&
+        params.embedding.linear_state_read_ids.size() ==
+            params.embedding.linear_state_ids.size() &&
+        !params.linear_state_validity_mask.empty()) {
+      int64_t active_slots = 0;
+      for (const KVCache& kv : kv_caches_) {
+        const torch::Tensor conv = kv.get_conv_cache();
+        if (conv.defined() && conv.numel() > 0) {
+          active_slots = conv.size(0);
+          break;
+        }
+      }
+      std::vector<int32_t> effective_read_ids =
+          params.embedding.linear_state_read_ids;
+      const size_t repeat = params.linear_state_validity_mask.size() /
+                            params.embedding.linear_state_ids.size();
+      for (size_t row = 0; row < effective_read_ids.size(); ++row) {
+        const int32_t read_id = effective_read_ids[row];
+        if (active_slots > 0 && read_id >= active_slots) {
+          const int32_t write_id = params.embedding.linear_state_ids[row];
+          xllm::kernel::musa::restore_gdn_int8_checkpoint(
+              kv_caches_, write_id, read_id);
+          effective_read_ids[row] = write_id;
+          const auto mbegin =
+              params.linear_state_validity_mask.begin() + row * repeat;
+          std::fill(mbegin, mbegin + repeat, 1);
+        }
+      }
+      if (effective_read_ids != params.embedding.linear_state_read_ids) {
+        params.embedding.linear_state_read_ids = effective_read_ids;
+        if (params.embedding.linear_state_read_indices.defined()) {
+          params.embedding.linear_state_read_indices =
+              torch::tensor(effective_read_ids, torch::kInt32)
+                  .to(params.embedding.linear_state_read_indices.options());
+        }
+        LOG_FIRST_N(INFO, 4)
+            << "MUSA GDN Int8 direct-read indices normalized to active slots";
+      }
+      restore_linear_state_slots(kv_caches_,
+                                 params.embedding.linear_state_ids,
+                                 effective_read_ids,
+                                 params.linear_state_validity_mask,
+                                 reads_distinct_state);
+      return;
+    }
+  }
+#endif
   const std::vector<int32_t>& write_ids = params.embedding.linear_state_ids;
   const std::vector<int32_t>& read_ids = params.embedding.linear_state_read_ids;
   const int32_t kernel_dim = context_.get_model_args().linear_conv_kernel_dim();
@@ -2352,8 +2451,27 @@ std::shared_ptr<const JsonObjectGrammar> WorkerImpl::ensure_json_object_grammar(
 }
 
 void WorkerImpl::apply_kv_block_swaps(const ModelInputParams& input_params) {
+#if defined(USE_MUSA)
+  std::vector<BlockTransferInfo> regular_swaps;
+  regular_swaps.reserve(input_params.block_copy.swap_blocks.size());
+  for (const auto& block : input_params.block_copy.swap_blocks) {
+    if (musa::decode_gdn_prefix_transfer(block).kind ==
+        musa::GdnPrefixTransferKind::NONE) {
+      regular_swaps.push_back(block);
+    }
+  }
+  if (regular_swaps.empty()) {
+    return;
+  }
+  const bool has_private_musa_transfers =
+      regular_swaps.size() != input_params.block_copy.swap_blocks.size();
+#endif
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  if (::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel() &&
+  if (
+#if defined(USE_MUSA)
+      !has_private_musa_transfers &&
+#endif
+      ::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel() &&
       can_use_cuda_block_copy_kernel(input_params)) {
     execute_cuda_block_copy_kernel(input_params);
     return;
@@ -2384,7 +2502,11 @@ void WorkerImpl::apply_kv_block_swaps(const ModelInputParams& input_params) {
   src_indices.reserve(input_params.block_copy.swap_blocks.size());
   dst_indices.reserve(input_params.block_copy.swap_blocks.size());
 
+#if defined(USE_MUSA)
+  for (const auto& block : regular_swaps) {
+#else
   for (const auto& block : input_params.block_copy.swap_blocks) {
+#endif
     src_indices.push_back(block.src_block_id);
     dst_indices.push_back(block.dst_block_id);
   }

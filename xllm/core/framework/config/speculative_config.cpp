@@ -69,6 +69,22 @@ DEFINE_bool(enable_mtp_draft_body_tp1,
             "Whether to run the MTP draft body with tensor-parallel size 1 "
             "while keeping the draft LMHead on the target TP group.");
 
+#if defined(USE_MUSA)
+DEFINE_bool(enable_mtp_draft_fp8_lm_head,
+            false,
+            "MUSA only. Let the MTP draft propose tokens with a 128x128 "
+            "block-FP8 copy of the target LMHead.");
+
+DEFINE_string(mtp_draft_vocab_path,
+              "",
+              "MUSA only. File listing one token id per line for draft vocab.");
+
+DEFINE_bool(enable_mtp_target_fp8_lm_head,
+            false,
+            "MUSA only. Run the MTP target LMHead on a 128x128 block-FP8 copy "
+            "and rescore top logits.");
+#endif
+
 namespace xllm {
 namespace {
 
@@ -192,7 +208,14 @@ const OptionCategory& SpeculativeConfig::option_category() {
        "enable_probabilistic_draft",
        "acceptance_rate_per_pos",
        "acceptance_length",
-       "enable_mtp_draft_body_tp1"}};
+       "enable_mtp_draft_body_tp1"
+#if defined(USE_MUSA)
+       ,
+       "enable_mtp_draft_fp8_lm_head",
+       "mtp_draft_vocab_path",
+       "enable_mtp_target_fp8_lm_head"
+#endif
+      }};
   return kOptionCategory;
 }
 
@@ -213,6 +236,11 @@ void SpeculativeConfig::from_flags() {
   }
   XLLM_CONFIG_ASSIGN_FROM_FLAG(acceptance_length);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_draft_body_tp1);
+#if defined(USE_MUSA)
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_draft_fp8_lm_head);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mtp_draft_vocab_path);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mtp_target_fp8_lm_head);
+#endif
 }
 
 void SpeculativeConfig::from_json(const JsonReader& json) {
@@ -230,6 +258,11 @@ void SpeculativeConfig::from_json(const JsonReader& json) {
   }
   XLLM_CONFIG_ASSIGN_FROM_JSON(acceptance_length);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_draft_body_tp1);
+#if defined(USE_MUSA)
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_draft_fp8_lm_head);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mtp_draft_vocab_path);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mtp_target_fp8_lm_head);
+#endif
 }
 
 void SpeculativeConfig::append_config_json(
@@ -253,6 +286,14 @@ void SpeculativeConfig::append_config_json(
       config_json, default_config, acceptance_length);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_mtp_draft_body_tp1);
+#if defined(USE_MUSA)
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mtp_draft_fp8_lm_head);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mtp_draft_vocab_path);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mtp_target_fp8_lm_head);
+#endif
 }
 
 SpeculativeConfig& SpeculativeConfig::get_instance() {

@@ -59,7 +59,15 @@ def validate_export(library: Path, name: str, kind: str, tir_schema: dict[str, A
     """Check the compiled TVM-FFI signature without executing the operator."""
     import tvm_ffi
 
-    is_tilelang = kind in ("gdn_prefill", "gdn_kkt_fixed", "gdn_kkt_varlen")
+    is_tilelang = kind in (
+        "gdn_prefill",
+        "gdn_prefill_ckpt",
+        "gdn_kkt_fixed",
+        "gdn_kkt_varlen",
+        "gdn_decode",
+        "gdn_mtp_ckpt",
+        "gemma_rmsnorm_fp8",
+    )
     if is_tilelang:
         if tir_schema is None:
             raise RuntimeError(f"MUSA operator is missing verified TIR signature: {name}")
@@ -161,7 +169,15 @@ def validate_bundle(root: Path, expected_id: str | None = None) -> dict[str, Any
             or record["type_schema"] != FFI_SIGNATURES[recipe["kind"]]
         ):
             raise RuntimeError(f"MUSA operator contract mismatch: {name}")
-        if recipe["kind"] in ("gdn_prefill", "gdn_kkt_fixed", "gdn_kkt_varlen"):
+        if recipe["kind"] in (
+            "gdn_prefill",
+            "gdn_prefill_ckpt",
+            "gdn_kkt_fixed",
+            "gdn_kkt_varlen",
+            "gdn_decode",
+            "gdn_mtp_ckpt",
+            "gemma_rmsnorm_fp8",
+        ):
             if record.get("tir_schema") != FFI_SIGNATURES[recipe["kind"]]:
                 raise RuntimeError(f"MUSA operator verified TIR signature mismatch: {name}")
         library = root / name / f"{name}.so"

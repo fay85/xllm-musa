@@ -851,6 +851,16 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
   publish_blocks(seq, kv_leaf, publish_begin, publish_end);
 }
 
+void CompositeBlockManager::publish_linear_checkpoint(
+    Sequence* seq,
+    std::vector<BlockTransferInfo>* swap_transfers) {
+  const auto it = leaves_.find(BlockType::LINEAR);
+  if (it != leaves_.end() && it->second.leaf != nullptr && seq != nullptr) {
+    it->second.leaf->publish_linear_checkpoint(
+        seq, seq->kv_state(), swap_transfers);
+  }
+}
+
 void CompositeBlockManager::cache_blocks(BlockType type,
                                          const std::vector<Block>& blocks) {
   BlockManager* leaf = leaf_of(type);
@@ -888,6 +898,12 @@ size_t CompositeBlockManager::num_available_blocks() const {
 void CompositeBlockManager::reset_prefix_cache() {
   for (auto& [type, entry] : leaves_) {
     entry.leaf->reset_prefix_cache();
+  }
+}
+
+void CompositeBlockManager::flush_pending_linear_checkpoints() {
+  for (auto& [type, entry] : leaves_) {
+    entry.leaf->flush_pending_linear_checkpoints();
   }
 }
 

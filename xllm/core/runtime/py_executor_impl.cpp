@@ -46,8 +46,143 @@ limitations under the License.
 #include "core/runtime/py_input_batch.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
+#if defined(USE_MUSA)
+#include "core/framework/block/musa/gdn_prefix_transfer.h"
+#include "core/framework/parallel_state/process_group.h"
+#include "core/kernels/musa/gdn_int8_checkpoint.h"
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 
 namespace py = pybind11;
+
+#if defined(USE_MUSA)
+namespace xllm::musa_singlepass_detail {
+
+void parse_gdn_singlepass_checkpoints(
+    const ModelInputParams& params,
+    std::vector<::xllm::kernel::musa::GdnSinglepassInteriorTarget>* interior,
+    std::vector<std::pair<int32_t, int32_t>>* end_of_step) {
+  for (const auto& transfer : params.block_copy.swap_blocks) {
+    const auto decoded = ::xllm::musa::decode_gdn_prefix_transfer(transfer);
+    if (decoded.kind !=
+        ::xllm::musa::GdnPrefixTransferKind::GDN_SINGLEPASS_CHECKPOINT) {
+      continue;
+    }
+    if (decoded.gdn_ckpt_is_end_of_step) {
+      if (end_of_step != nullptr) {
+        end_of_step->emplace_back(decoded.src_block_id, decoded.dst_block_id);
+      }
+    } else if (interior != nullptr) {
+      interior->push_back(::xllm::kernel::musa::GdnSinglepassInteriorTarget{
+          decoded.src_block_id,
+          decoded.dst_block_id,
+          decoded.gdn_ckpt_offset_tokens});
+    }
+  }
+}
+
+void finalize_gdn_singlepass_checkpoints(
+    const std::vector<KVCache>& kv_caches,
+    ProcessGroup* cp_group,
+    const torch::Device& device,
+    const ::xllm::kernel::musa::ScopedGdnSinglepassCheckpointPlan*
+        interior_plan,
+    const std::vector<std::pair<int32_t, int32_t>>& end_of_step) {
+  if (::xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches) <= 0) {
+    return;
+  }
+  if (interior_plan != nullptr && !interior_plan->targets().empty() &&
+      cp_group != nullptr && cp_group->world_size() == 2) {
+    const auto& targets = interior_plan->targets();
+    const int64_t m = static_cast<int64_t>(targets.size());
+    const int32_t my_rank = cp_group->rank();
+    std::vector<int32_t> w0_vec(static_cast<size_t>(m), 0);
+    std::vector<int32_t> w1_vec(static_cast<size_t>(m), 0);
+    bool have_cpu_ownership = true;
+    for (int64_t i = 0; i < m; ++i) {
+      const int32_t ckpt_id = targets[static_cast<size_t>(i)].ckpt_logical_id;
+      const int32_t local_w =
+          interior_plan->was_written_locally(ckpt_id) ? 1 : 0;
+      if (!interior_plan->try_get_cp2_ownership(
+              ckpt_id,
+              &w0_vec[static_cast<size_t>(i)],
+              &w1_vec[static_cast<size_t>(i)]) ||
+          (my_rank == 0 ? w0_vec[static_cast<size_t>(i)]
+                        : w1_vec[static_cast<size_t>(i)]) != local_w) {
+        have_cpu_ownership = false;
+        break;
+      }
+    }
+    if (!have_cpu_ownership) {
+      std::vector<int32_t> wrote_host(static_cast<size_t>(m), 0);
+      for (int64_t i = 0; i < m; ++i) {
+        wrote_host[static_cast<size_t>(i)] =
+            interior_plan->was_written_locally(
+                targets[static_cast<size_t>(i)].ckpt_logical_id)
+                ? 1
+                : 0;
+      }
+      torch::Tensor local_flags =
+          torch::tensor(wrote_host, torch::TensorOptions().dtype(torch::kInt32))
+              .to(device);
+      torch::Tensor gathered = cp_group->allgather_base_sync(local_flags)
+                                   .to(torch::kCPU)
+                                   .contiguous();
+      const int32_t* gptr = gathered.data_ptr<int32_t>();
+      for (int64_t i = 0; i < m; ++i) {
+        w0_vec[static_cast<size_t>(i)] = gptr[i];
+        w1_vec[static_cast<size_t>(i)] = gptr[m + i];
+      }
+    }
+    for (int64_t i = 0; i < m; ++i) {
+      const int32_t w0 = w0_vec[static_cast<size_t>(i)];
+      const int32_t w1 = w1_vec[static_cast<size_t>(i)];
+      if (w0 == w1) {
+        continue;
+      }
+      const int32_t owner_rank = (w0 != 0) ? 0 : 1;
+      const int32_t ckpt_id = targets[static_cast<size_t>(i)].ckpt_logical_id;
+      torch::Tensor packet =
+          (my_rank == owner_rank)
+              ? ::xllm::kernel::musa::pack_gdn_int8_checkpoint_slot(kv_caches,
+                                                                    ckpt_id)
+              : ::xllm::kernel::musa::allocate_gdn_int8_checkpoint_packet(
+                    kv_caches);
+      cp_group->broadcast(packet, owner_rank);
+      if (my_rank != owner_rank) {
+        ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+            kv_caches, ckpt_id, packet);
+      }
+    }
+  }
+  for (const auto& [live_slot_id, ckpt_id] : end_of_step) {
+    if (cp_group != nullptr && cp_group->world_size() == 2) {
+      const int32_t owner_rank = cp_group->world_size() - 1;
+      const int32_t my_rank = cp_group->rank();
+      if (my_rank == owner_rank) {
+        ::xllm::kernel::musa::store_gdn_int8_checkpoint(
+            kv_caches, live_slot_id, ckpt_id);
+      }
+      torch::Tensor packet =
+          (my_rank == owner_rank)
+              ? ::xllm::kernel::musa::pack_gdn_int8_checkpoint_slot(kv_caches,
+                                                                    ckpt_id)
+              : ::xllm::kernel::musa::allocate_gdn_int8_checkpoint_packet(
+                    kv_caches);
+      cp_group->broadcast(packet, owner_rank);
+      if (my_rank != owner_rank) {
+        ::xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+            kv_caches, ckpt_id, packet);
+      }
+    } else {
+      ::xllm::kernel::musa::store_gdn_int8_checkpoint(
+          kv_caches, live_slot_id, ckpt_id);
+    }
+  }
+}
+
+}  // namespace xllm::musa_singlepass_detail
+#endif
 
 namespace xllm {
 
@@ -370,6 +505,31 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   if (decode_host_kv_blocks_ > 0 && !sequence_ids.empty()) {
     execution_kwargs["dsa_offload_sequence_ids"] = py::cast(sequence_ids);
   }
+#if defined(USE_MUSA)
+  std::vector<::xllm::kernel::musa::GdnSinglepassInteriorTarget> interior_ckpts;
+  std::vector<std::pair<int32_t, int32_t>> end_of_step_ckpts;
+  std::optional<::xllm::kernel::musa::ScopedGdnSinglepassCheckpointPlan>
+      ckpt_scope;
+  const bool is_prefill_ckpt_step =
+      (params.meta.batch_forward_type.is_prefill() ||
+       (params.meta.batch_forward_type.is_chunked_prefill() &&
+        !params.is_spec_verify)) &&
+      ::xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches) > 0;
+  if (is_prefill_ckpt_step) {
+    ::xllm::musa_singlepass_detail::parse_gdn_singlepass_checkpoints(
+        params, &interior_ckpts, &end_of_step_ckpts);
+    if (!interior_ckpts.empty()) {
+      ckpt_scope.emplace(interior_ckpts);
+    }
+  }
+  ::xllm::kernel::musa::MusaPcpStepConfig pcp_cfg;
+  pcp_cfg.skip_pcp_gather = params.skip_pcp_gather;
+  pcp_cfg.pcp_input_is_sharded = params.pcp_input_is_sharded;
+  pcp_cfg.defer_pcp_state_sync = params.defer_pcp_state_sync;
+  pcp_cfg.is_final_prefill_chunk = params.is_final_prefill_chunk;
+  pcp_cfg.selected_token_idxes = params.pcp_selected_token_idxes_host;
+  ::xllm::kernel::musa::ScopedMusaPcpStepConfig pcp_scope(std::move(pcp_cfg));
+#endif
   py::object py_output = py_executor_.attr("execute")(
       execution_tokens,
       positions_arg,
@@ -393,6 +553,17 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     local_weight_forward->finish(true);
   }
   retire_weight_forward.dismiss();
+#if defined(USE_MUSA)
+  if (ckpt_scope.has_value() || !end_of_step_ckpts.empty()) {
+    py::gil_scoped_release release_gil;
+    ::xllm::musa_singlepass_detail::finalize_gdn_singlepass_checkpoints(
+        kv_caches,
+        py_causal_lm_->cp_group(),
+        device_,
+        ckpt_scope.has_value() ? &*ckpt_scope : nullptr,
+        end_of_step_ckpts);
+  }
+#endif
   if (py::isinstance(py_output, py_model_output_type_)) {
     ModelOutput output;
     auto tensor = [&](const char* name) {

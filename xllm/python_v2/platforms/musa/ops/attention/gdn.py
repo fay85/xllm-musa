@@ -183,16 +183,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             read, write = metadata.read_state_indices, metadata.write_state_indices
             conv = cache.conv_state[:, : self.conv_kernel_size - 1, :]
-            slots = torch.where(write > 0, write, -1)
-            ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
+            slots = metadata.get_prefill_slots() if metadata.is_prefill else torch.where(write > 0, write, -1)
+            if cache.checkpoint_stride == 1:
+                ssm_read, ssm_write = read, write
+            else:
+                ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
             if metadata.is_prefill:
                 if use_pcp_prefill and pcp_ctx.receives_prefix_state:
                     conv_prefix = pcp_ctx.take_prefix_rows()
                     scatter_gdn_conv_prefix(cache.conv_state, write, conv_prefix)
-                    valid = write > 0
+                    valid = metadata.get_pcp_recv_valid()
                 else:
-                    valid = metadata.has_initial_state & (read > 0)
-                    copy_gdn_state_rows(cache.conv_state, read, write, valid)
+                    valid = metadata.get_prefill_valid()
+                    if read.data_ptr() != write.data_ptr() and (
+                        metadata.validity_host_values is None or any(metadata.validity_host_values)
+                    ):
+                        copy_gdn_state_rows(cache.conv_state, read, write, valid)
                 normalized = self.key_head_dim == self.value_head_dim == 128 and mixed_qkv.shape[0] > 1
                 fused_conv = (
                     normalized
@@ -202,11 +208,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and mixed_qkv.stride(0) % 4 == 0
                     and mixed_qkv.storage_offset() % 4 == 0
                 )
+                pre_conv_rows = mixed_qkv
                 if fused_conv:
                     q, k, v = gdn_prefill_conv_norm(
                         mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens, self.num_k_heads
                     )
-                    g, beta = prepare_gdn_prefill_gates(a, b, self.dt_bias, self.A_log)
+                    if (
+                        a.device.type == "musa"
+                        and (self.num_k_heads, self.num_v_heads) in ((16, 48), (8, 24), (16, 32))
+                        and getattr(torch.ops.xllm_ops, "fused_gdn_gating", None) is not None
+                    ):
+                        g, beta = torch.ops.xllm_ops.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+                        if g.dtype != torch.float32:
+                            g = g.to(torch.float32)
+                        if beta.dtype != torch.float32:
+                            beta = beta.to(torch.float32)
+                    else:
+                        g, beta = prepare_gdn_prefill_gates(a, b, self.dt_bias, self.A_log)
                 else:
                     mixed_qkv = causal_conv1d_prefill(
                         mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens
@@ -222,16 +240,105 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         self.value_head_dim,
                         normalize_qk=normalized,
                     )
+                host_ids = metadata.write_state_ids_host_values
+                use_singlepass = (
+                    host_ids is not None and torch.ops.xllm_ops.musa_has_active_gdn_singlepass_checkpoints()
+                )
+                use_native_prefill = (
+                    not use_singlepass
+                    and q.device.type == "musa"
+                    and q.dtype == torch.bfloat16
+                    and k.dtype == torch.bfloat16
+                    and v.dtype == torch.bfloat16
+                    and g.dtype == torch.float32
+                    and beta.dtype == torch.float32
+                    and self.key_head_dim == 128
+                    and self.value_head_dim == 128
+                    and (self.num_k_heads, self.num_v_heads) in ((16, 48), (8, 24), (16, 32))
+                )
+                direct_final_view = None
+                if (
+                    (use_singlepass or use_native_prefill)
+                    and host_ids is not None
+                    and len(host_ids) == 1
+                    and host_ids[0] > 0
+                    and cache.ssm_state.is_contiguous()
+                ):
+                    slot_idx = host_ids[0] * cache.checkpoint_stride
+                    direct_final_view = cache.ssm_state[slot_idx : slot_idx + 1]
                 if use_pcp_prefill and pcp_ctx.receives_prefix_state:
                     initial = pcp_ctx.take_prefix_rows().to(torch.float32)
+                elif (
+                    direct_final_view is not None
+                    and metadata.validity_host_values is not None
+                    and len(metadata.validity_host_values) == 1
+                ):
+                    if not metadata.validity_host_values[0]:
+                        initial = None
+                    elif ssm_read.data_ptr() == ssm_write.data_ptr():
+                        initial = direct_final_view
+                    else:
+                        initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
                 else:
                     initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
-                output, final = chunk_gated_delta_rule(
-                    q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
-                )
+                if use_singlepass or use_native_prefill:
+                    conv_state_len = self.conv_kernel_size - 1
+                    if use_pcp_prefill:
+                        local_lens = (
+                            pcp_ctx.rank0_query_lengths if pcp_ctx.cp_rank == 0 else pcp_ctx.rank1_query_lengths
+                        )
+                        cu_seqlens_host = [0]
+                        for width in local_lens:
+                            cu_seqlens_host.append(cu_seqlens_host[-1] + width)
+                    elif metadata.cu_seqlens_host is not None:
+                        cu_seqlens_host = list(metadata.cu_seqlens_host)
+                    else:
+                        cu_seqlens_host = [int(x) for x in metadata.cu_seqlens.tolist()]
+                    if use_singlepass:
+                        live_slots = list(host_ids)
+                        if use_pcp_prefill:
+                            torch.ops.xllm_ops.musa_gdn_record_cp2_ownership(
+                                live_slots,
+                                list(pcp_ctx.rank0_query_lengths),
+                                list(pcp_ctx.rank1_query_lengths),
+                                conv_state_len,
+                            )
+                            global_offsets = (
+                                [0] * len(live_slots) if pcp_ctx.cp_rank == 0 else list(pcp_ctx.rank0_query_lengths)
+                            )
+                        else:
+                            global_offsets = [0] * len(live_slots)
+                    else:
+                        live_slots = []
+                        global_offsets = [0] * (len(cu_seqlens_host) - 1)
+                    output, final = torch.ops.xllm_ops.musa_gdn_prefill_singlepass(
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        initial,
+                        valid,
+                        metadata.cu_seqlens,
+                        cu_seqlens_host,
+                        pre_conv_rows,
+                        cache.ssm_state,
+                        live_slots,
+                        global_offsets,
+                        conv_state_len,
+                        normalized,
+                        direct_final_view,
+                    )
+                    if final.dtype != torch.float32:
+                        final = final.to(torch.float32)
+                else:
+                    output, final = chunk_gated_delta_rule(
+                        q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
+                    )
                 if use_pcp_prefill and not pcp_ctx.receives_prefix_state:
                     pcp_ctx.send_prefix_rows(final.to(cache.ssm_state.dtype))
-                output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
+                if direct_final_view is None:
+                    output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
                 if use_pcp_prefill:
                     host_ids = metadata.write_state_ids_host_values
                     single_slot_id = (
@@ -332,6 +439,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 metadata.conv_state_indices,
                 metadata.conv_num_accepted_tokens,
             )
+        if (
+            mixed_qkv.device.type == "musa"
+            and mixed_qkv.dtype == torch.bfloat16
+            and self.key_head_dim == 128
+            and self.value_head_dim == 128
+            and torch.ops.xllm_ops.musa_gdn_mtp_ckpt_available(self.num_k_heads, self.num_v_heads, width)
+        ):
+            output = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
+                mixed_qkv,
+                a.reshape(requests, width, self.num_v_heads),
+                b.reshape(requests, width, self.num_v_heads),
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                metadata.checkpoint_read_indices,
+                metadata.checkpoint_write_indices,
+                self.key_head_dim**-0.5,
+            )
+            output = output.reshape(-1, self.num_v_heads, self.value_head_dim)
+            if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
+                quantized, scales = fast_rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
+                return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
+            output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
+            return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)
         if isinstance(self.out_proj, MusaFP8RowParallelLinear) and can_fuse_gdn_verify_norm_fp8(
             tp_size=self.cfg.tp_size,
             requests=requests,

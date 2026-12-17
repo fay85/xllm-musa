@@ -1054,6 +1054,13 @@ struct ModelInputParams {
       }
     }
     params.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
+#if defined(USE_MUSA)
+    params.skip_pcp_gather = skip_pcp_gather;
+    params.pcp_input_is_sharded = pcp_input_is_sharded;
+    params.defer_pcp_state_sync = defer_pcp_state_sync;
+    params.is_final_prefill_chunk = is_final_prefill_chunk;
+    params.pcp_selected_token_idxes_host = pcp_selected_token_idxes_host;
+#endif
     if (!params.embedding.linear_state_indices.defined() &&
         !params.embedding.linear_state_ids.empty()) {
       params.embedding.linear_state_indices =
@@ -1254,6 +1261,13 @@ struct ModelInputParams {
   // expert LoRA (fused grouped-gemm delta) and the slow-path per-token
   // masking. Undefined when adapter_ids is empty (pure-base batch).
   torch::Tensor adapter_ids_per_token;
+#if defined(USE_MUSA)
+  bool skip_pcp_gather = false;
+  bool pcp_input_is_sharded = false;
+  bool defer_pcp_state_sync = false;
+  bool is_final_prefill_chunk = false;
+  std::vector<int64_t> pcp_selected_token_idxes_host;
+#endif
 };
 
 // Speculative verification and DFlash proposal rows are expanded or replaced

@@ -60,6 +60,10 @@ class VLMEngine : public Engine {
 
   ForwardOutput step(std::vector<Batch>& batch) override;
 
+  bool take_mtp_prefill_draft_pending() override;
+
+  void finish_mtp_prefill_draft() override;
+
   const runtime::Options& options() const { return options_; }
 
   runtime::DecodeGraphWarmupConfig decode_graph_warmup_config() const override;
@@ -157,6 +161,7 @@ class VLMEngine : public Engine {
   std::vector<std::vector<int32_t>> dp_worker_ranks_;
 
   bool layer_forward_interrupted_ = false;
+  bool mtp_prefill_draft_pending_ = false;
 
   std::shared_ptr<DistManager> dist_manager_ = nullptr;
 

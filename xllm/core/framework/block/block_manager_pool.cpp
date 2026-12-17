@@ -124,6 +124,13 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
 
 std::vector<std::vector<BlockTransferInfo>>*
 BlockManagerPool::get_swap_block_transfer_infos() {
+#if defined(USE_MUSA)
+  for (const auto& manager : block_managers_) {
+    if (manager != nullptr) {
+      manager->flush_pending_linear_checkpoints();
+    }
+  }
+#endif
   return &swap_block_transfer_infos_;
 }
 
@@ -175,6 +182,10 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
     }
     return false;
   }
+#if defined(USE_MUSA)
+  composite->publish_linear_checkpoint(sequence,
+                                       &swap_block_transfer_infos_[dp_rank]);
+#endif
   return true;
 }
 
@@ -199,6 +210,10 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
     sequence->reset();
     return false;
   }
+#if defined(USE_MUSA)
+  composite->publish_linear_checkpoint(sequence,
+                                       &swap_block_transfer_infos_[dp_rank]);
+#endif
   // Prefix sharing may have advanced the input cursor. Only account for the
   // rest of the prompt admitted for the Decode receive.
   const size_t already_counted = sequence->kv_state().kv_cache_tokens_num();

@@ -423,3 +423,145 @@ def _cp2_qwen3_5_worker(rank: int, world_size: int, port: int) -> None:
 @pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
 def test_qwen3_5_model_cp2_equivalence_musa() -> None:
     mp.spawn(_cp2_qwen3_5_worker, args=(2, _free_port()), nprocs=2, join=True)
+
+
+def test_pcp_final_chunk_disables_gdn_live_replication() -> None:
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as pcp_comm
+    from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import build_pcp_context
+
+    orig_has_cp = pcp_comm.has_cp_group
+    pcp_comm.has_cp_group = lambda _dev: True
+    try:
+        paged = PagedAttentionMetadata(
+            caches={},
+            slot_mapping=torch.arange(512, dtype=torch.int32),
+            block_table=torch.zeros((1, 8), dtype=torch.int32),
+            kv_seq_lens=torch.tensor((512,), dtype=torch.int32),
+            cu_seqlens=torch.tensor((0, 512), dtype=torch.int32),
+            query_lengths=(512,),
+            kv_lengths=(512,),
+            max_query_len=512,
+            max_seq_len=512,
+            is_prefill=True,
+            is_graph=False,
+        )
+        ctx_mid = build_pcp_context(
+            num_rows=512,
+            cp_size=2,
+            cp_rank=0,
+            instance_role="PREFILL",
+            enable_prefix_cache=True,
+            max_tokens_per_chunk_for_prefill=512,
+            paged_metadata=paged,
+            gdn_metadata=None,
+            is_final_prefill_chunk=False,
+        )
+        assert ctx_mid is not None and ctx_mid.replicate_live_gdn_state is True
+        ctx_final = build_pcp_context(
+            num_rows=512,
+            cp_size=2,
+            cp_rank=0,
+            instance_role="PREFILL",
+            enable_prefix_cache=True,
+            max_tokens_per_chunk_for_prefill=512,
+            paged_metadata=paged,
+            gdn_metadata=None,
+            is_final_prefill_chunk=True,
+        )
+        assert ctx_final is not None and ctx_final.replicate_live_gdn_state is False
+    finally:
+        pcp_comm.has_cp_group = orig_has_cp
+
+
+def test_pcp_gather_selected_and_deferred_sync_mocked() -> None:
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as pcp_comm
+    from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import (
+        PcpContext,
+        drain_pending_deferred_sync,
+    )
+
+    orig_broadcast = pcp_comm.cp_broadcast
+
+    class _FakeWork:
+        def __init__(self) -> None:
+            self.waited = False
+
+        def wait(self) -> None:
+            self.waited = True
+
+    def _fake_broadcast(tensor: torch.Tensor, src: int, *, device: torch.device, async_op: bool = False):
+        if src == 1:
+            tensor.fill_(float(7 + src))
+        else:
+            tensor.fill_(3.0)
+        return _FakeWork() if async_op else None
+
+    pcp_comm.cp_broadcast = _fake_broadcast
+    try:
+        paged = PagedAttentionMetadata(
+            caches={},
+            slot_mapping=torch.arange(6, dtype=torch.int32),
+            block_table=None,
+            kv_seq_lens=torch.tensor((6,), dtype=torch.int32),
+            cu_seqlens=torch.tensor((0, 6), dtype=torch.int32),
+            query_lengths=(6,),
+            kv_lengths=(6,),
+            max_query_len=6,
+            max_seq_len=6,
+            is_prefill=True,
+            is_graph=False,
+        )
+        ctx = PcpContext(
+            cp_rank=0,
+            cp_size=2,
+            batch_size=1,
+            is_batch=False,
+            row_offsets=(0, 3, 6),
+            rank0_seq_ends=(),
+            max_rows=3,
+            replicate_final_state=True,
+            replicate_live_gdn_state=True,
+            global_slot_mapping=torch.arange(6, dtype=torch.int32),
+            local_paged_metadata=paged,
+            local_gdn_metadata=None,
+        )
+        local_h = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        sel = ctx.gather_selected_rows(local_h, [1, 5])
+        assert tuple(sel.shape) == (2, 2)
+        assert torch.all(sel[0] == 3.0)
+        assert torch.all(sel[1] == 8.0)
+
+        from xllm.python_v2.platforms.musa.ops.distributed import pcp_context as pcp_mod
+
+        orig_reshape = pcp_mod.reshape_paged_cache
+        writes: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def _fake_reshape(slots, keys, values, k_cache, v_cache):
+            writes.append((slots.clone(), keys.clone()))
+            for i, s in enumerate(slots.tolist()):
+                blk, off = divmod(s, k_cache.shape[1])
+                k_cache[blk, off].copy_(keys[i])
+                v_cache[blk, off].copy_(values[i])
+
+        pcp_mod.reshape_paged_cache = _fake_reshape
+        try:
+            k_cache = torch.zeros((2, 4, 1, 2), dtype=torch.float32)
+            v_cache = torch.zeros((2, 4, 1, 2), dtype=torch.float32)
+            kv_rows = torch.ones((3, 4), dtype=torch.float32)
+            ctx._deferred_kv.append(pcp_mod._DeferredKv(kv_rows, k_cache, v_cache, 1, 2, False))
+            state_cache = torch.zeros((3, 2), dtype=torch.float32)
+            ctx.defer_final_state(state_cache, torch.tensor([1], dtype=torch.int32))
+            out = ctx.finish_state_only(local_h, defer_sync=True)
+            assert out is local_h
+            assert len(writes) == 0
+            drain_pending_deferred_sync()
+            assert len(writes) == 1
+            assert torch.all(k_cache[0, 3] == 8.0)
+            assert torch.all(v_cache[1, 1] == 8.0)
+            assert torch.all(state_cache[1] == 8.0)
+        finally:
+            pcp_mod.reshape_paged_cache = orig_reshape
+    finally:
+        pcp_comm.cp_broadcast = orig_broadcast
