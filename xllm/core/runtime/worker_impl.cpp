@@ -1050,7 +1050,9 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
                    repeat > 0 &&
                    params.linear_state_validity_mask[row * repeat] != 0) {
           xllm::layer::qwen4_ple_copy_live_state(
-              read_id, params.embedding.linear_state_ids[row]);
+              read_id,
+              params.embedding.linear_state_ids[row],
+              /*preserve_pending=*/!is_prefill || params.is_spec_verify);
         }
       }
       if (reads_distinct_state &&
@@ -1095,7 +1097,10 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
         // The uncompressed LINEAR allocator retains the source live slot
         // while the chunk, decode boundary, or prefix-cache entry references
         // it.
-        xllm::layer::qwen4_ple_copy_live_state(read_id, write_id);
+        xllm::layer::qwen4_ple_copy_live_state(
+            read_id,
+            write_id,
+            /*preserve_pending=*/!is_prefill || params.is_spec_verify);
       }
     }
   }

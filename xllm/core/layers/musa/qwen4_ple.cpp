@@ -600,16 +600,18 @@ void ple_async_lookup_trampoline(void* user_data) {
 
 }  // namespace
 
-void Qwen4PLEImpl::copy_live_state(int32_t src_slot_id, int32_t dst_slot_id) {
+void Qwen4PLEImpl::copy_live_state(int32_t src_slot_id,
+                                   int32_t dst_slot_id,
+                                   bool preserve_pending) {
+  if (src_slot_id == dst_slot_id) {
+    return;
+  }
   drain_pending_async_ple(this);
   auto& dst = slot_states_[dst_slot_id];
   const auto src = slot_states_.find(src_slot_id);
-  dst.pending_tokens = torch::Tensor();
-  dst.pending_conv = torch::Tensor();
+  dst = SlotState{};
   if (src == slot_states_.end() || !src->second.context_tokens.defined() ||
       !src->second.conv_history.defined()) {
-    dst.context_tokens = torch::Tensor();
-    dst.conv_history = torch::Tensor();
     LOG(WARNING) << "Qwen4 PLE live state missing: src_slot_id=" << src_slot_id
                  << " dst_slot_id=" << dst_slot_id;
     return;
@@ -618,6 +620,13 @@ void Qwen4PLEImpl::copy_live_state(int32_t src_slot_id, int32_t dst_slot_id) {
   // stay valid when either slot advances.
   dst.context_tokens = src->second.context_tokens;
   dst.conv_history = src->second.conv_history;
+  // Decode rolls the LINEAR slot before the next position commits the
+  // previous verify window. Leave acceptance to the normal history advance.
+  if (preserve_pending) {
+    dst.pending_position = src->second.pending_position;
+    dst.pending_tokens = src->second.pending_tokens;
+    dst.pending_conv = src->second.pending_conv;
+  }
 }
 
 void Qwen4PLEImpl::save_prefix_checkpoint(int32_t src_slot_id,
@@ -731,10 +740,12 @@ void Qwen4PLEImpl::save_interior_checkpoints(const SlotState& st,
   }
 }
 
-void qwen4_ple_copy_live_state(int32_t src_slot_id, int32_t dst_slot_id) {
+void qwen4_ple_copy_live_state(int32_t src_slot_id,
+                               int32_t dst_slot_id,
+                               bool preserve_pending) {
   std::lock_guard<std::mutex> lock(ple_registry_mutex());
   for (auto* ple : ple_registry()) {
-    ple->copy_live_state(src_slot_id, dst_slot_id);
+    ple->copy_live_state(src_slot_id, dst_slot_id, preserve_pending);
   }
 }
 

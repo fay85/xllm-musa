@@ -60,7 +60,9 @@ class Qwen4PLEImpl : public torch::nn::Module {
                                const std::vector<int32_t>& cu_seqlens,
                                const torch::Tensor& positions,
                                const std::vector<int32_t>& slot_ids);
-  void copy_live_state(int32_t src_slot_id, int32_t dst_slot_id);
+  void copy_live_state(int32_t src_slot_id,
+                       int32_t dst_slot_id,
+                       bool preserve_pending);
   void save_prefix_checkpoint(int32_t src_slot_id, int32_t dst_ckpt_id);
   void copy_prefix_checkpoint(int32_t src_ckpt_id, int32_t dst_ckpt_id);
   void restore_prefix_checkpoint(int32_t src_ckpt_id, int32_t dst_slot_id);
@@ -219,7 +221,9 @@ void set_qwen4_graph_padded_num_tokens(int32_t padded_num_tokens,
 int32_t qwen4_graph_padded_num_tokens();
 int64_t qwen4_ple_cache_row_bytes(const ModelArgs& args,
                                   torch::ScalarType dtype);
-void qwen4_ple_copy_live_state(int32_t src_slot_id, int32_t dst_slot_id);
+void qwen4_ple_copy_live_state(int32_t src_slot_id,
+                               int32_t dst_slot_id,
+                               bool preserve_pending);
 void qwen4_ple_save_prefix_checkpoint(int32_t src_slot_id, int32_t dst_ckpt_id);
 void qwen4_ple_copy_prefix_checkpoint(int32_t src_ckpt_id, int32_t dst_ckpt_id);
 void qwen4_ple_restore_prefix_checkpoint(int32_t src_ckpt_id,

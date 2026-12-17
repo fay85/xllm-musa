@@ -1026,7 +1026,9 @@ __global__ void __launch_bounds__(skinny::kThreads)
       }
       if (col < lowrank_cols) {
         const float down_bf16 = __bfloat162float(__float2bfloat16_rn(sum));
-        const float silu_scaled = down_bf16 * sigmoid_f32(down_bf16) * inv_hc;
+        // Match the unfused HC path: the sigmoid also sees the scaled input.
+        const float scaled = down_bf16 * inv_hc;
+        const float silu_scaled = scaled * sigmoid_f32(scaled);
         lowrank_out[static_cast<int64_t>(gr) * lowrank_cols + col] =
             __float2bfloat16_rn(silu_scaled);
       } else if (inject_out != nullptr) {

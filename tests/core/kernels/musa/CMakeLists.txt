@@ -80,3 +80,10 @@ cc_test(
   DEPS :cuda_kernels tvm_ffi musa_python torch_python Python::Python torch
        GTest::gtest_main glog::glog
 )
+
+cc_test(
+  NAME qwen4_hc_silu_test
+  SRCS qwen4_hc_silu_test.cpp
+  DEPS :cuda_kernels tvm_ffi musa_python torch_python Python::Python torch
+       GTest::gtest_main glog::glog
+)

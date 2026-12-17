@@ -150,6 +150,11 @@ if(USE_MUSA)
       GTest::gtest_main
   )
   cc_test(
+    NAME musa_qwen4_ple_roll_test
+    SRCS musa_qwen4_ple_roll_test.cpp
+    DEPS :musa_layers :kernels glog::glog torch GTest::gtest_main
+  )
+  cc_test(
     NAME
       musa_qwen3_gdn_reshape_test
     SRCS
