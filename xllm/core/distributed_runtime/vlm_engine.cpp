@@ -46,6 +46,7 @@ limitations under the License.
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request.h"
+#include "core/platform/platform.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "distributed_runtime/embedding_receive_coordinator.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
@@ -788,8 +789,8 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
                               dp_size_,
                               dp_local_size_,
                               worker_clients_.size());
-  std::vector<bool> results;
-  results.reserve(dst_workers.size());
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(dst_workers.size());
   // CP workers also own a shard of the cache and must participate in P/D
   // transfer. Use the complete DP group stride, not the TP-only subrange.
   for (const uint32_t dst_worker_rank : dst_workers) {
@@ -799,15 +800,16 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
     const size_t src_worker_rank =
         static_cast<size_t>(src_dp_rank) * src_tp_size +
         dst_worker_rank % src_tp_size;
-    results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
+    futures.emplace_back(worker_clients_[dst_worker_rank]->pull_kv_blocks_async(
         src_cluster_ids[src_worker_rank],
         src_addrs[src_worker_rank],
         mappings,
         rpc_attempt_id));
   }
 
-  for (bool result : results) {
-    if (!result) {
+  auto pull_results = folly::collectAll(futures).get();
+  for (const auto& r : pull_results) {
+    if (!r.hasValue() || !r.value()) {
       return false;
     }
   }
@@ -862,6 +864,34 @@ folly::SemiFuture<std::vector<uint8_t>> VLMEngine::probe_from_storage(
 void VLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
                                std::vector<std::string>& addrs,
                                std::vector<uint16_t>& ports) {
+  // Prefill context parallelism leaves the complete KV cache (and the final
+  // recurrent state) on the last CP rank of each DP replica; publish one worker
+  // per DP x (last CP rank x TP) so peers PULL from a full-KV owner.
+  const bool kv_complete_on_last_cp_rank =
+      Platform::publishes_last_cp_rank_kv_cache() && cp_size_ > 1 &&
+      ::xllm::ParallelConfig::get_instance().kv_split_size_effective() == 1;
+  if (kv_complete_on_last_cp_rank) {
+    const uint32_t dp_local_tp_size = dp_local_size_ / cp_size_;
+    const size_t published_workers = worker_clients_num_ / cp_size_;
+    cluster_ids.reserve(published_workers);
+    addrs.reserve(published_workers);
+    ports.reserve(published_workers);
+    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+      const uint32_t base_worker =
+          dp_rank * dp_local_size_ + (cp_size_ - 1) * dp_local_tp_size;
+      for (uint32_t tp_rank = 0; tp_rank < dp_local_tp_size; ++tp_rank) {
+        const size_t worker_rank = base_worker + tp_rank;
+        uint64_t cluster_id = 0;
+        std::string addr;
+        uint16_t port = 0;
+        worker_clients_[worker_rank]->get_cache_info(cluster_id, addr, port);
+        cluster_ids.emplace_back(cluster_id);
+        addrs.emplace_back(std::move(addr));
+        ports.emplace_back(port);
+      }
+    }
+    return;
+  }
   cluster_ids.reserve(worker_clients_num_);
   addrs.reserve(worker_clients_num_);
   ports.reserve(worker_clients_num_);

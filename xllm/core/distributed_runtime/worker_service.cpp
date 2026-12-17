@@ -30,6 +30,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -45,11 +46,13 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/embedding_transfer/embedding_transfer_codec.h"
 #include "core/framework/speculative/speculative_token_stats.h"
+#include "core/platform/platform.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
+#include "platform/device_capture_lock.h"
 #include "runtime/forward_params.h"
 #include "runtime/params_utils.h"
 #include "util/env_var.h"
@@ -603,7 +606,7 @@ void WorkerService::PullKVCache(::google::protobuf::RpcController* controller,
                                 const proto::PullKVCacheRequest* req,
                                 proto::Status* resp,
                                 ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
+  copy_threadpool_->schedule([this, controller, req, resp, done]() mutable {
     brpc::ClosureGuard done_guard(done);
     std::vector<KVTransferMapping> mappings;
     mappings.reserve(req->mappings_size());
@@ -1058,25 +1061,33 @@ void WorkerService::GetLastStepResult(
             }
           };
 
-          if (use_default_stream) {
-            copy_output_to_host();
-          } else {
-            c10::StreamGuard stream_guard = stream_->set_stream_guard();
-            CHECK(stream_->wait_event(forward_outputs.value().ready_event))
-                << "wait forward output ready event failed.";
-            copy_output_to_host();
-          }
-          const int sync_status = use_default_stream
-                                      ? device_.synchronize_default_stream()
-                                      : stream_->synchronize();
-          CHECK_EQ(sync_status, 0)
-              << "Failed to synchronize the last step result stream";
+          {
+            std::optional<std::shared_lock<std::shared_mutex>> capture_lock;
+            if (Platform::uses_shared_device_capture_lock()) {
+              capture_lock.emplace(
+                  ::xllm::DeviceCaptureLock::get_instance().get_read_lock(
+                      device_.index()));
+            }
+            if (use_default_stream) {
+              copy_output_to_host();
+            } else {
+              c10::StreamGuard stream_guard = stream_->set_stream_guard();
+              CHECK(stream_->wait_event(forward_outputs.value().ready_event))
+                  << "wait forward output ready event failed.";
+              copy_output_to_host();
+            }
+            const int sync_status = use_default_stream
+                                        ? device_.synchronize_default_stream()
+                                        : stream_->synchronize();
+            CHECK_EQ(sync_status, 0)
+                << "Failed to synchronize the last step result stream";
 #if defined(USE_NPU)
-          if (!use_default_stream) {
-            DeviceMonitor::get_instance().update_active_activation_memory(
-                device_.index());
-          }
+            if (!use_default_stream) {
+              DeviceMonitor::get_instance().update_active_activation_memory(
+                  device_.index());
+            }
 #endif
+          }
           speculative_token_stats = record_speculative_metrics_from_output(
               forward_output, next_tokens);
 

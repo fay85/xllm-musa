@@ -12,6 +12,7 @@ cc_library(
     stream_event.h
     model_stream_registry.h
     device.h
+    device_capture_lock.h
     platform.h
     device_name_utils.h
     vmm_api.h

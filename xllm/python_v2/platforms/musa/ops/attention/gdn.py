@@ -88,6 +88,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
         projection_output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import PcpContext
         from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
             chunk_gated_delta_rule,
             fused_gdn_prefill_post_conv,
@@ -98,12 +99,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             copy_gdn_state_rows,
             finalize_gdn_prefill_state,
             prepare_gdn_prefill_state,
+            scatter_gdn_conv_prefix,
         )
 
         metadata = get_execution_context(GdnMetadata)
         if metadata is None:
             raise RuntimeError("Qwen3.5 GDN metadata is unavailable")
         cache = metadata.state_caches[self.layer_id]
+        pcp_ctx = get_execution_context(PcpContext)
+        use_pcp_prefill = (
+            pcp_ctx is not None and metadata.is_prefill and not isinstance(metadata, GdnSpecVerifyMetadata)
+        )
         fuse_verify_conv_proj = False
         if isinstance(self.in_proj, MusaMixedGDNProjection):
             verify_query_width = metadata.query_width if isinstance(metadata, GdnSpecVerifyMetadata) else 1
@@ -138,6 +144,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 )
                 mixed_qkv, z = qkv_z.split((self.conv_dim, self.value_dim), dim=-1)
                 a = b = None
+            elif use_pcp_prefill:
+                qkv_z = (
+                    self.in_proj.qkv_z(hidden)
+                    if quantized_input is None
+                    else self.in_proj.qkv_z.forward_quantized(*quantized_input)
+                )
+                mixed_qkv, z = qkv_z.split((self.conv_dim, self.value_dim), dim=-1)
+                self._exchange_pcp_prefix(pcp_ctx, mixed_qkv, cache.ssm_state)
+                b, a = self.in_proj.ba(hidden).split(self.num_v_heads, dim=-1)
             else:
                 if quantized_input is None:
                     projected = self.in_proj(hidden, verify_query_width=verify_query_width)
@@ -151,6 +166,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if quantized_input is not None:
                 raise ValueError("Quantized GDN input requires mixed FP8/BF16 projections")
             mixed_qkv, z, b, a = self.in_proj(hidden).split(self._projection_sizes, dim=-1)
+            if use_pcp_prefill:
+                self._exchange_pcp_prefix(pcp_ctx, mixed_qkv, cache.ssm_state)
         z = z.view(-1, self.num_v_heads, self.value_head_dim)
         if isinstance(metadata, GdnSpecVerifyMetadata):
             return self._spec_verify(
@@ -165,13 +182,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         else:
             read, write = metadata.read_state_indices, metadata.write_state_indices
-            valid = metadata.has_initial_state & (read > 0)
-            copy_gdn_state_rows(cache.conv_state, read, write, valid)
             conv = cache.conv_state[:, : self.conv_kernel_size - 1, :]
             slots = torch.where(write > 0, write, -1)
             ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
             if metadata.is_prefill:
-                initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
+                if use_pcp_prefill and pcp_ctx.receives_prefix_state:
+                    conv_prefix = pcp_ctx.take_prefix_rows()
+                    scatter_gdn_conv_prefix(cache.conv_state, write, conv_prefix)
+                    valid = write > 0
+                else:
+                    valid = metadata.has_initial_state & (read > 0)
+                    copy_gdn_state_rows(cache.conv_state, read, write, valid)
                 normalized = self.key_head_dim == self.value_head_dim == 128 and mixed_qkv.shape[0] > 1
                 fused_conv = (
                     normalized
@@ -201,11 +222,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         self.value_head_dim,
                         normalize_qk=normalized,
                     )
+                if use_pcp_prefill and pcp_ctx.receives_prefix_state:
+                    initial = pcp_ctx.take_prefix_rows().to(torch.float32)
+                else:
+                    initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
                 output, final = chunk_gated_delta_rule(
                     q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
                 )
+                if use_pcp_prefill and not pcp_ctx.receives_prefix_state:
+                    pcp_ctx.send_prefix_rows(final.to(cache.ssm_state.dtype))
                 output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
+                if use_pcp_prefill:
+                    host_ids = metadata.write_state_ids_host_values
+                    single_slot_id = (
+                        host_ids[0] if host_ids is not None and len(host_ids) == 1 and host_ids[0] > 0 else -1
+                    )
+                    pcp_ctx.defer_final_state(cache.conv_state, write, single_slot_id=single_slot_id)
+                    pcp_ctx.defer_final_state(
+                        cache.ssm_state,
+                        ssm_write,
+                        single_slot_id=single_slot_id * cache.checkpoint_stride if single_slot_id >= 0 else -1,
+                    )
             else:
+                valid = metadata.has_initial_state & (read > 0)
+                copy_gdn_state_rows(cache.conv_state, read, write, valid)
                 copy_gdn_state_rows(cache.ssm_state, ssm_read, ssm_write, valid)
                 mixed_qkv = causal_conv1d_decode(mixed_qkv, self.conv1d_weight, conv, slots, metadata.cu_seqlens)
                 output = fused_recurrent_gated_delta_rule_packed_decode(
@@ -224,6 +264,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
         output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
         return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)
+
+    def _exchange_pcp_prefix(self, pcp_ctx: object, mixed_qkv: torch.Tensor, ssm_state: torch.Tensor) -> None:
+        if pcp_ctx.receives_prefix_state:
+            pcp_ctx.expect_conv_prefix(self.conv_kernel_size - 1, self.conv_dim, mixed_qkv.dtype, mixed_qkv.device)
+            pcp_ctx.expect_prefix_cache_row(ssm_state)
+        else:
+            conv_prefix = pcp_ctx.extract_conv_prefix(mixed_qkv, self.conv_kernel_size - 1, self.conv_dim)
+            pcp_ctx.send_prefix_rows(conv_prefix)
 
     def _spec_verify(
         self,

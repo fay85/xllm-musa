@@ -114,6 +114,16 @@ class Platform final {
     return is_npu() || is_musa();
   }
 
+  // Disaggregated PD PULL reads peer shards via per-peer reshard plans.
+  static constexpr bool supports_hetero_pd_pull() { return is_musa(); }
+
+  // Context parallelism leaves the full KV cache on the last CP rank, which
+  // serves transfer as a TP-only endpoint.
+  static constexpr bool publishes_last_cp_rank_kv_cache() { return is_musa(); }
+
+  // Graph capture uses the platform-neutral DeviceCaptureLock read-write lock.
+  static constexpr bool uses_shared_device_capture_lock() { return is_musa(); }
+
   static constexpr GraphCaptureSizeUnit graph_capture_size_unit() {
     if (is_mlu() || is_musa()) {
       return GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK;

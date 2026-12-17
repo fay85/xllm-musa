@@ -36,6 +36,8 @@ limitations under the License.
 #include "core/layers/common/attention_metadata_builder.h"
 #include "layers/common/attention_metadata.h"
 #endif
+#include "core/platform/platform.h"
+#include "platform/device_capture_lock.h"
 #include "platform/stream.h"
 #if defined(USE_MUSA)
 #include <musa_runtime.h>
@@ -45,8 +47,6 @@ limitations under the License.
 #endif
 #if defined(USE_NPU)
 #include "platform/npu/device_capture_lock.h"
-#elif defined(USE_CUDA) || defined(USE_MUSA)
-#include "platform/cuda/device_capture_lock.h"
 #endif
 #include "core/util/net.h"
 #include "core/util/tensor_helper.h"
@@ -2322,7 +2322,7 @@ inline void initialize_device_buffer_session(ReadContext& context,
 #elif defined(USE_CUDA) || defined(USE_MUSA)
     if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
       auto& replay_lock =
-          ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+          ::xllm::DeviceCaptureLock::get_instance().get_read_lock(
               device.index());
       session.capture_lock_guard.emplace(replay_lock);
     }
@@ -2698,11 +2698,19 @@ void packed_proto_to_forward_input_impl(
     ForwardInput& forward_input,
     const torch::Device& device,
     Stream* stream) {
-  (void)device;
   (void)stream;
   const std::string& payload = packed_forward_input.payload();
   if (payload.empty()) {
     return;
+  }
+
+  std::optional<std::shared_lock<std::shared_mutex>> capture_lock_guard;
+  if (Platform::uses_shared_device_capture_lock() &&
+      ::xllm::ExecutionConfig::get_instance().enable_graph() &&
+      device.index() >= 0) {
+    auto& replay_lock =
+        ::xllm::DeviceCaptureLock::get_instance().get_read_lock(device.index());
+    capture_lock_guard.emplace(replay_lock);
   }
 
   forward_input.input_host_buffer =

@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -40,6 +40,7 @@ class GdnMetadata:
     has_initial_state: torch.Tensor
     cu_seqlens: torch.Tensor
     is_prefill: bool
+    write_state_ids_host_values: tuple[int, ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,8 +194,15 @@ class GdnMetadataBuilder:
             cu = torch.tensor(boundaries, dtype=torch.int32, device=device)
         if cu.shape != (rows + 1,):
             raise ValueError(f"GDN cumulative query boundaries require shape {(rows + 1,)}, got {tuple(cu.shape)}")
+        write_ids_host = None if dummy_query else metadata.linear_state_write_ids_host_values
         return GdnMetadata(
-            self._caches, read, write, initial.to(device=device, dtype=torch.bool), cu.contiguous(), prefill
+            self._caches,
+            read,
+            write,
+            initial.to(device=device, dtype=torch.bool),
+            cu.contiguous(),
+            prefill,
+            write_state_ids_host_values=write_ids_host,
         )
 
     def _build_spec_verify(self, batch: InputBatch, metadata: AttentionMetadataView) -> GdnSpecVerifyMetadata:

@@ -22,6 +22,7 @@ limitations under the License.
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <unordered_set>
 
@@ -34,9 +35,11 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/push_route.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
+#include "platform/device_capture_lock.h"
 #include "platform/platform.h"
 #include "util/log_field.h"
 #include "util/net.h"
+#include "util/timer.h"
 #include "util/utils.h"
 #include "util/uuid.h"
 
@@ -242,6 +245,14 @@ void MooncakeKVCacheTransferBase::configure_cache_layout(
   context.coordinates.cp_size = parallel_args.cp_size();
   context.coordinates.kv_split_rank = parallel_args.kv_split_rank();
   context.coordinates.kv_split_size = parallel_args.kv_split_size_effective();
+  // Context parallelism leaves the full KV cache and recurrent state on the
+  // last CP rank, which alone serves transfer as a CP1 worker.
+  if (Platform::publishes_last_cp_rank_kv_cache() &&
+      context.coordinates.cp_size > 1 &&
+      context.coordinates.kv_split_size == 1) {
+    context.coordinates.cp_rank = 0;
+    context.coordinates.cp_size = 1;
+  }
 
   context.tensor_layout = make_cache_tensor_layout_context(
       parallel_args, model_args, block_token_capacity, linear_policy);
@@ -770,6 +781,103 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
                    success);
     }
   });
+  if (Platform::supports_hetero_pd_pull()) {
+    std::optional<std::shared_lock<std::shared_mutex>> capture_lock;
+    if (Platform::uses_shared_device_capture_lock()) {
+      capture_lock.emplace(
+          ::xllm::DeviceCaptureLock::get_instance().get_read_lock(device_id_));
+    }
+    CHECK(main_layout_.registered) << "Main KV cache is not registered.";
+    Timer bind_timer;
+    std::vector<ByteRegion> all_regions;
+    for (CacheNamespace cache_namespace :
+         {CacheNamespace::MAIN, CacheNamespace::SPEC_DRAFT}) {
+      const BufLayout& layout =
+          cache_namespace == CacheNamespace::MAIN ? main_layout_ : spec_layout_;
+      if (!layout.registered || layout.num_layers <= 0) {
+        continue;
+      }
+      std::vector<ByteRegion> ns_regions;
+      const Status bind_status = mooncake_te_->bind_incoming_regions(
+          src_addr, mappings, cache_namespace, /*layer_id=*/-1, &ns_regions);
+      if (!bind_status.ok()) {
+        observation.failure_stage = "bind";
+        LOG(ERROR) << "Bind incoming KV byte regions failed, remote="
+                   << src_addr
+                   << ", namespace=" << static_cast<int>(cache_namespace)
+                   << ": " << bind_status.message();
+        return false;
+      }
+      all_regions.insert(all_regions.end(),
+                         std::make_move_iterator(ns_regions.begin()),
+                         std::make_move_iterator(ns_regions.end()));
+    }
+    const double bind_ms = bind_timer.elapsed_seconds() * 1000.0;
+    if (all_regions.empty()) {
+      observation.failure_stage = nullptr;
+      success = true;
+      return true;
+    }
+    uint64_t logical_regions = 0;
+    uint64_t total_bytes = 0;
+    for (const ByteRegion& region : all_regions) {
+      logical_regions += byte_region_repeats(region);
+      total_bytes += byte_region_payload_bytes(region);
+    }
+    const bool staged =
+        logical_regions >= 4096 &&
+        total_bytes / std::max<uint64_t>(logical_regions, 1) < 16384;
+    if (staged) {
+      bool unsafe = false;
+      double staged_read_ms = 0.0;
+      double staged_scatter_ms = 0.0;
+      if (!mooncake_te_->move_memory_regions_staged(src_addr,
+                                                    all_regions,
+                                                    &unsafe,
+                                                    &observation,
+                                                    &staged_read_ms,
+                                                    &staged_scatter_ms)) {
+        LOG(ERROR) << "Staged pull KV byte regions failed, remote=" << src_addr
+                   << ", regions=" << logical_regions << ", unsafe=" << unsafe;
+        return false;
+      }
+      LOG_FIRST_N(INFO, 8)
+          << "[Mooncake][PDTransfer] staged pull, logical_regions="
+          << logical_regions << ", bound_regions=" << all_regions.size()
+          << ", bytes=" << total_bytes << ", bind_ms=" << bind_ms
+          << ", read_ms=" << staged_read_ms
+          << ", scatter_ms=" << staged_scatter_ms;
+    } else {
+      constexpr size_t kMaxRegionsPerBatch = 4096;
+      for (size_t begin = 0; begin < all_regions.size();
+           begin += kMaxRegionsPerBatch) {
+        const size_t end =
+            std::min(begin + kMaxRegionsPerBatch, all_regions.size());
+        std::vector<ByteRegion> batch(all_regions.begin() + begin,
+                                      all_regions.begin() + end);
+        bool unsafe = false;
+        if (!mooncake_te_->move_memory_regions(
+                src_addr,
+                batch,
+                MooncakeTransferEngine::MoveOpcode::READ,
+                &unsafe,
+                &observation)) {
+          LOG(ERROR) << "Pull KV byte regions failed, remote=" << src_addr
+                     << ", regions=[" << begin << "," << end << ")/"
+                     << all_regions.size() << ", unsafe=" << unsafe;
+          return false;
+        }
+      }
+    }
+    success = true;
+    VLOG(1) << "[Mooncake][PDTransfer] direction=pull, cluster_id="
+            << src_cluster_id << ", remote=" << src_addr
+            << ", mapping_groups=" << mappings.size()
+            << ", regions=" << all_regions.size() << ", staged=" << staged
+            << ", success=true";
+    return true;
+  }
+
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(

@@ -413,24 +413,25 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
   int32_t dst_world_size = options_.nnodes();
   int32_t dst_tp_size = dst_world_size / dp_size_;
 
-  std::vector<bool> results;
-  results.reserve(dst_tp_size);
-  // Pull the KV cache for all workers in the current DP rank.
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(dst_tp_size);
+  // Pull the KV cache concurrently for all workers in the current DP rank.
   for (size_t tp_rank = 0; tp_rank < dst_tp_size; ++tp_rank) {
     int32_t dst_worker_rank = dst_dp_rank * dst_tp_size + tp_rank;
     // Determine the ranks of the remote workers connected to the current
     // worker.
     int32_t src_dp_worker_rank = dst_worker_rank % src_tp_size;
     int32_t src_worker_rank = src_dp_rank * src_tp_size + src_dp_worker_rank;
-    results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
+    futures.emplace_back(worker_clients_[dst_worker_rank]->pull_kv_blocks_async(
         src_cluster_ids[src_worker_rank],
         src_addrs[src_worker_rank],
         mappings,
         rpc_attempt_id));
   }
 
-  for (bool result : results) {
-    if (!result) {
+  auto pull_results = folly::collectAll(futures).get();
+  for (const auto& r : pull_results) {
+    if (!r.hasValue() || !r.value()) {
       return false;
     }
   }

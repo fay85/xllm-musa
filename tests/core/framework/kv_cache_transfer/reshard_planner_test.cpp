@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/kv_cache_transfer/staged_read_plan.h"
 
 namespace xllm {
 
@@ -1821,6 +1822,87 @@ TEST(RequestRegionBinderTest, RejectsOutOfRangeNonContiguousResourceIds) {
       plan, {mapping}, CacheNamespace::MAIN, 0, &regions);
   EXPECT_FALSE(status.ok());
   EXPECT_TRUE(regions.empty());
+}
+
+TEST(RequestRegionBinderTest, CompactsStridedRepeatsConsistently) {
+  const WorkerCacheLayoutManifest source =
+      make_head_manifest(0, 2, 4, 3, "source");
+  const WorkerCacheLayoutManifest destination =
+      make_head_manifest(0, 1, 4, 17, "destination");
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(
+      ReshardPlanner().build_outgoing_plan(source, destination, &plan).ok());
+  KVTransferMapping mapping;
+  mapping.group_id = 7;
+  mapping.local_ids = {0, 2};
+  mapping.remote_ids = {1, 3};
+
+  std::vector<ByteRegion> expanded;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind(plan,
+                        {mapping},
+                        CacheNamespace::MAIN,
+                        0,
+                        &expanded,
+                        /*compact_strided_repeats=*/false)
+                  .ok());
+  std::vector<ByteRegion> compacted;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind(plan,
+                        {mapping},
+                        CacheNamespace::MAIN,
+                        0,
+                        &compacted,
+                        /*compact_strided_repeats=*/true)
+                  .ok());
+  ASSERT_FALSE(expanded.empty());
+  ASSERT_LT(compacted.size(), expanded.size());
+
+  std::vector<ByteRegion> flattened;
+  for (const ByteRegion& region : compacted) {
+    const uint64_t repeats = region.repeat_count == 0 ? 1 : region.repeat_count;
+    for (uint64_t r = 0; r < repeats; ++r) {
+      ByteRegion piece = region;
+      piece.local_offset += r * region.local_stride;
+      piece.remote_offset += r * region.remote_stride;
+      piece.repeat_count = 1;
+      piece.local_stride = 0;
+      piece.remote_stride = 0;
+      flattened.emplace_back(piece);
+    }
+  }
+  ASSERT_EQ(flattened.size(), expanded.size());
+  for (size_t i = 0; i < expanded.size(); ++i) {
+    EXPECT_EQ(flattened[i].local_buffer_id, expanded[i].local_buffer_id);
+    EXPECT_EQ(flattened[i].remote_buffer_id, expanded[i].remote_buffer_id);
+    EXPECT_EQ(flattened[i].local_offset, expanded[i].local_offset);
+    EXPECT_EQ(flattened[i].remote_offset, expanded[i].remote_offset);
+    EXPECT_EQ(flattened[i].length, expanded[i].length);
+  }
+}
+
+TEST(StagedReadPlanTest, MergesAdjacentDenseAndStridedRunsWithinBounds) {
+  StagedReadRun dense{7, 100, 32, 32, 0, 1};
+  EXPECT_TRUE(try_extend_staged_read_run(dense, 7, 132, 32, 2, 256));
+  EXPECT_EQ(dense.length, 64u);
+  EXPECT_EQ(dense.payload_bytes, 64u);
+  EXPECT_EQ(dense.end, 2u);
+
+  EXPECT_TRUE(try_extend_staged_read_run(dense, 7, 180, 32, 3, 256));
+  EXPECT_EQ(dense.length, 112u);
+  EXPECT_EQ(dense.payload_bytes, 96u);
+  EXPECT_EQ(dense.end, 3u);
+
+  EXPECT_FALSE(try_extend_staged_read_run(dense, 8, 212, 32, 4, 256));
+  EXPECT_FALSE(try_extend_staged_read_run(dense, 7, 200, 32, 4, 256));
+  EXPECT_FALSE(try_extend_staged_read_run(dense, 7, 250, 32, 4, 512));
+  EXPECT_FALSE(try_extend_staged_read_run(dense, 7, 212, 64, 4, 128));
+
+  StagedReadRun strided{1, 1000, 48, 32, 0, 1};
+  EXPECT_TRUE(try_extend_staged_read_run(strided, 1, 1064, 48, 32, 16, 2, 512));
+  EXPECT_EQ(strided.length, 112u);
+  EXPECT_EQ(strided.payload_bytes, 64u);
+  EXPECT_EQ(strided.end, 2u);
 }
 
 }  // namespace

@@ -129,6 +129,9 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "linear_state_write_indices",
           &PyAttentionMetadataView::linear_state_write_indices)
+      .def_property_readonly(
+          "linear_state_write_ids_host_values",
+          &PyAttentionMetadataView::linear_state_write_ids_host_values)
       .def_property_readonly("kpool_query_lens",
                              &PyAttentionMetadataView::kpool_query_lens)
       .def_property_readonly("num_accepted_tokens",
@@ -282,6 +285,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   }
   engram_history_ = params.embedding.engram_history;
   linear_state_indices_ = params.embedding.linear_state_indices;
+  linear_state_write_ids_host_values_ = params.embedding.linear_state_ids;
   num_accepted_tokens_ = params.num_accepted_tokens;
   if (!params.embedding.engram_lookback_token_ids.empty()) {
     CHECK_GT(params.execution_batch.num_reqs, 0);
@@ -485,6 +489,11 @@ py::object PyAttentionMetadataView::linear_state_read_indices() const {
 
 py::object PyAttentionMetadataView::linear_state_write_indices() const {
   return optional_tensor(linear_state_indices_);
+}
+
+const std::vector<int32_t>&
+PyAttentionMetadataView::linear_state_write_ids_host_values() const {
+  return linear_state_write_ids_host_values_;
 }
 
 const std::vector<int32_t>& PyAttentionMetadataView::kpool_query_lens() const {

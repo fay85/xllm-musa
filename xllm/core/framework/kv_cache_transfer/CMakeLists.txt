@@ -45,6 +45,7 @@ cc_library(
   DEPS
     :cache_layout
     :common
+    :platform
     glog::glog
 )
 
@@ -94,6 +95,7 @@ cc_library(
     prefetch_result.h
     prefetch_tail_probe.h
     hierarchy_kv_cache_transfer.h
+    staged_read_plan.h
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_transfer_engine.h>
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_kv_cache_transfer.h>
   SRCS

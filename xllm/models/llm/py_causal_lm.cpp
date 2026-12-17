@@ -622,6 +622,10 @@ py::dict PyCausalLM::build_config_dict(
 #endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
+  d["enable_prefix_cache"] =
+      KVCacheConfig::get_instance().enable_prefix_cache();
+  d["max_tokens_per_chunk_for_prefill"] =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
   d["enable_eplb"] = EPLBConfig::get_instance().enable_eplb();
   d["use_ctc"] = MultimodalConfig::get_instance().use_ctc();
   d["enable_mm_encoder_dp"] =

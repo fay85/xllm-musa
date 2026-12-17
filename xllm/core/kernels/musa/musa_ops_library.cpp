@@ -220,6 +220,16 @@ torch::Tensor reshape_paged_cache_op(const torch::Tensor& slot_mapping,
   return key_cache;
 }
 
+bool multi_tensor_pack_bytes_op(const std::vector<torch::Tensor>& srcs,
+                                torch::Tensor packed_dst) {
+  return kernel::musa::multi_tensor_pack_bytes(srcs, packed_dst);
+}
+
+bool multi_tensor_unpack_bytes_op(const torch::Tensor& packed_src,
+                                  const std::vector<torch::Tensor>& dsts) {
+  return kernel::musa::multi_tensor_unpack_bytes(packed_src, dsts);
+}
+
 torch::Tensor causal_conv1d_decode_op(torch::Tensor x,
                                       torch::Tensor conv_state,
                                       torch::Tensor weight,
@@ -413,6 +423,11 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def(
       "reshape_paged_cache(Tensor slot_mapping, Tensor keys, Tensor values, "
       "Tensor(a!) key_cache, Tensor(b!) value_cache) -> Tensor");
+  m.def(
+      "multi_tensor_pack_bytes(Tensor[] srcs, Tensor(a!) packed_dst) -> bool");
+  m.def(
+      "multi_tensor_unpack_bytes(Tensor packed_src, Tensor(a!)[] dsts) -> "
+      "bool");
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
@@ -465,6 +480,9 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
       "causal_conv1d_mtp_verify_with_projection",
       TORCH_FN(xllm::kernel::musa::causal_conv1d_mtp_verify_with_projection));
   m.impl("reshape_paged_cache", TORCH_FN(xllm::reshape_paged_cache_op));
+  m.impl("multi_tensor_pack_bytes", TORCH_FN(xllm::multi_tensor_pack_bytes_op));
+  m.impl("multi_tensor_unpack_bytes",
+         TORCH_FN(xllm::multi_tensor_unpack_bytes_op));
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {

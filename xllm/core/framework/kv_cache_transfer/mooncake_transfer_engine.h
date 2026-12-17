@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -243,7 +244,7 @@ class MooncakeTransferEngine {
 
   MooncakeTransferEngine(const uint16_t listen_port,
                          const torch::Device& device);
-  virtual ~MooncakeTransferEngine() = default;
+  virtual ~MooncakeTransferEngine();
 
   std::string initialize();
 
@@ -271,6 +272,13 @@ class MooncakeTransferEngine {
                                    bool* unsafe = nullptr,
                                    MoveObservation* observation = nullptr);
 
+  bool move_memory_regions_staged(const std::string& remote_addr,
+                                  const std::vector<ByteRegion>& regions,
+                                  bool* unsafe = nullptr,
+                                  MoveObservation* observation = nullptr,
+                                  double* read_ms = nullptr,
+                                  double* scatter_ms = nullptr);
+
   bool link_sessions(const std::vector<uint64_t>& cluster_ids,
                      const std::vector<std::string>& remote_addrs);
 
@@ -291,6 +299,11 @@ class MooncakeTransferEngine {
       CacheNamespace cache_namespace,
       int64_t layer_id,
       std::vector<ByteRegion>* regions) const;
+  Status bind_incoming_regions(const std::string& remote_addr,
+                               const std::vector<KVTransferMapping>& mappings,
+                               CacheNamespace cache_namespace,
+                               int64_t layer_id,
+                               std::vector<ByteRegion>* regions);
 
   virtual bool pull_memory_blocks(const std::string& remote_addr,
                                   const std::vector<uint64_t>& src_blocks,
@@ -332,6 +345,8 @@ class MooncakeTransferEngine {
   struct LocalCachePeer {
     WorkerCacheLayoutManifest local_manifest;
     WorkerCacheLayoutManifest remote_manifest;
+    CachePeerMode mode = CachePeerMode::ABSENT;
+    std::shared_ptr<const ReshardPlanTemplate> incoming_plan;
   };
 
   uint16_t listen_port_;
@@ -341,6 +356,11 @@ class MooncakeTransferEngine {
   std::mutex session_mutex_;
   std::unordered_map<std::string, int32_t> session_ref_counts_;
   std::unordered_map<std::string, LocalCachePeer> cache_peers_;
+  std::mutex staging_mutex_;
+  torch::Tensor staging_;
+  uint64_t staging_buf_id_ = 0;
+  std::unique_ptr<Stream> scatter_stream_;
+  torch::Tensor scatter_rows_pinned_cpu_;
 };
 
 class MooncakeTransferEngineService

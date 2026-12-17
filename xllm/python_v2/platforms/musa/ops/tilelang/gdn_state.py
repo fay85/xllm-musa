@@ -80,6 +80,45 @@ def copy_gdn_state_rows(state: torch.Tensor, read: torch.Tensor, write: torch.Te
 
 
 @tilelang.jit(pass_configs=_PASS_CONFIG)
+def _scatter_conv_prefix_kernel(history: int, total_history: int, conv_dim: int, dtype: str) -> object:
+    rows, slots = T.dynamic("rows"), T.dynamic("slots")
+    prefix_size = history * conv_dim
+
+    @T.prim_func
+    def _kernel(
+        prefix: T.Tensor((rows, prefix_size), dtype),
+        state: T.Tensor((slots, total_history, conv_dim), dtype),
+        indices: T.Tensor((rows,), "int32"),
+    ) -> None:
+        with T.Kernel(T.ceildiv(prefix_size, 512), rows, threads=256) as (block, row):
+            slot = indices[row]
+            if slot > 0:
+                for offset in T.Parallel(512):
+                    column = block * 512 + offset
+                    if column < prefix_size:
+                        step = column // conv_dim
+                        channel = column % conv_dim
+                        state[slot, step, channel] = prefix[row, column]
+
+    return _kernel
+
+
+def scatter_gdn_conv_prefix(conv_state: torch.Tensor, write: torch.Tensor, conv_prefix: torch.Tensor) -> None:
+    """Scatter received [batch, history, conv_dim] conv prefix into conv_state[:, :history, :]."""
+    rows = write.numel()
+    history, conv_dim = conv_prefix.shape[-2:]
+    prefix_rows = conv_prefix.reshape(rows, history * conv_dim).contiguous()
+    if conv_state.device.type != "musa":
+        mask = write > 0
+        if mask.any():
+            conv_state[write[mask].to(torch.long), :history, :] = prefix_rows.view(rows, history, conv_dim)[mask]
+        return
+    _scatter_conv_prefix_kernel(history, conv_state.shape[1], conv_dim, str(conv_state.dtype).removeprefix("torch."))(
+        prefix_rows, conv_state, write
+    )
+
+
+@tilelang.jit(pass_configs=_PASS_CONFIG)
 def _gather_state_kernel(state_size: int, dtype: str) -> object:
     sequences = T.dynamic("sequences")
     slots = T.dynamic("slots")

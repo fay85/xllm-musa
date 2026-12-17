@@ -22,15 +22,20 @@ limitations under the License.
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
 #include "absl/strings/str_join.h"
 #include "common/metrics.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
+#include "framework/kv_cache_transfer/staged_read_plan.h"
+#include "platform/platform.h"
 #include "util/net.h"
+#include "util/timer.h"
 
 namespace xllm {
 
@@ -102,35 +107,54 @@ Status build_kv_transfer_requests(
 
     const auto& local_buffer = *local_buffers[region.local_buffer_id];
     const auto& remote_buffer = *remote_buffers[region.remote_buffer_id];
-    if (region.local_offset > local_buffer.length ||
-        region.length > local_buffer.length - region.local_offset ||
-        region.remote_offset > remote_buffer.length ||
-        region.length > remote_buffer.length - region.remote_offset) {
-      return Status(
-          StatusCode::INVALID_ARGUMENT,
-          "MoonCake byte region is outside registered KV memory, local_buf=" +
-              std::to_string(region.local_buffer_id) +
-              ", local_offset=" + std::to_string(region.local_offset) +
-              ", remote_buf=" + std::to_string(region.remote_buffer_id) +
-              ", remote_offset=" + std::to_string(region.remote_offset) +
-              ", length=" + std::to_string(region.length));
-    }
-    if (region.length > std::numeric_limits<uint64_t>::max() - bytes) {
-      return Status(StatusCode::INVALID_ARGUMENT,
-                    "MoonCake transfer byte count overflow");
-    }
-    bytes += region.length;
-    batches.add_region(local_buffer.name, remote_buffer.name);
+    const uint64_t repeats = byte_region_repeats(region);
+    for (uint64_t piece = 0; piece < repeats; ++piece) {
+      if ((piece > 0 &&
+           (piece > std::numeric_limits<uint64_t>::max() /
+                        std::max<uint64_t>(region.local_stride, 1) ||
+            piece > std::numeric_limits<uint64_t>::max() /
+                        std::max<uint64_t>(region.remote_stride, 1))) ||
+          piece * region.local_stride >
+              std::numeric_limits<uint64_t>::max() - region.local_offset ||
+          piece * region.remote_stride >
+              std::numeric_limits<uint64_t>::max() - region.remote_offset) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "MoonCake strided byte region offset overflow");
+      }
+      const uint64_t local_off =
+          region.local_offset + piece * region.local_stride;
+      const uint64_t remote_off =
+          region.remote_offset + piece * region.remote_stride;
+      if (local_off > local_buffer.length ||
+          region.length > local_buffer.length - local_off ||
+          remote_off > remote_buffer.length ||
+          region.length > remote_buffer.length - remote_off) {
+        return Status(
+            StatusCode::INVALID_ARGUMENT,
+            "MoonCake byte region is outside registered KV memory, local_buf=" +
+                std::to_string(region.local_buffer_id) +
+                ", local_offset=" + std::to_string(local_off) +
+                ", remote_buf=" + std::to_string(region.remote_buffer_id) +
+                ", remote_offset=" + std::to_string(remote_off) +
+                ", length=" + std::to_string(region.length));
+      }
+      if (region.length > std::numeric_limits<uint64_t>::max() - bytes) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "MoonCake transfer byte count overflow");
+      }
+      bytes += region.length;
+      batches.add_region(local_buffer.name, remote_buffer.name);
 
-    TransferRequest entry;
-    entry.opcode = opcode;
-    entry.length = region.length;
-    entry.source = reinterpret_cast<void*>(
-        reinterpret_cast<char*>(local_buffer.addr) + region.local_offset);
-    entry.target_id = remote_handle;
-    entry.target_offset = remote_buffer.addr + region.remote_offset;
-    entry.advise_retry_cnt = 0;
-    entries.emplace_back(std::move(entry));
+      TransferRequest entry;
+      entry.opcode = opcode;
+      entry.length = region.length;
+      entry.source = reinterpret_cast<void*>(
+          reinterpret_cast<char*>(local_buffer.addr) + local_off);
+      entry.target_id = remote_handle;
+      entry.target_offset = remote_buffer.addr + remote_off;
+      entry.advise_retry_cnt = 0;
+      entries.emplace_back(std::move(entry));
+    }
   }
 
   *requests = std::move(entries);
@@ -414,6 +438,9 @@ bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
   }
 
   brpc::ServerOptions options;
+  if (Platform::supports_hetero_pd_pull()) {
+    options.num_threads = 8;
+  }
   if (server_.Start(listen_port_, &options) != 0) {
     LOG(ERROR) << "Fail to start Brpc rpc server on port " << listen_port_;
     return false;
@@ -1090,6 +1117,25 @@ bool MooncakeTransferEngine::link_sessions(
 
   const std::unordered_set<size_t> selected_set(selected_indices.begin(),
                                                 selected_indices.end());
+  std::vector<std::shared_ptr<const ReshardPlanTemplate>> incoming_plans(
+      remote_manifests.size());
+  if (Platform::supports_hetero_pd_pull()) {
+    for (size_t index : selected_indices) {
+      ReshardPlanTemplate incoming_plan;
+      const Status plan_status =
+          planner.build_outgoing_plan(remote_manifests[index],
+                                      *local_manifest,
+                                      &incoming_plan,
+                                      /*include_replicas=*/true);
+      if (!plan_status.ok()) {
+        LOG(ERROR) << "Failed to build incoming cache transfer plan from "
+                   << remote_addrs[index] << ": " << plan_status.message();
+        return false;
+      }
+      incoming_plans[index] =
+          std::make_shared<ReshardPlanTemplate>(std::move(incoming_plan));
+    }
+  }
   bool linked = true;
   for (size_t index = 0; index < remote_manifests.size(); ++index) {
     const bool active = selected_set.find(index) != selected_set.end();
@@ -1128,6 +1174,12 @@ bool MooncakeTransferEngine::link_sessions(
     LocalCachePeer cache_peer;
     cache_peer.local_manifest = *local_manifest;
     cache_peer.remote_manifest = remote_manifests[index];
+    if (Platform::supports_hetero_pd_pull()) {
+      cache_peer.mode = selected_set.find(index) != selected_set.end()
+                            ? CachePeerMode::ACTIVE
+                            : CachePeerMode::PLAN_ONLY;
+      cache_peer.incoming_plan = std::move(incoming_plans[index]);
+    }
     cache_peers_[remote_addrs[index]] = std::move(cache_peer);
   }
   return true;
@@ -1167,6 +1219,64 @@ Status MooncakeTransferEngine::bind_outgoing_regions_explicit(
     std::vector<ByteRegion>* regions) const {
   return core_.bind_outgoing_regions_explicit(
       remote_addr, mappings, cache_namespace, layer_id, regions);
+}
+
+Status MooncakeTransferEngine::bind_incoming_regions(
+    const std::string& remote_addr,
+    const std::vector<KVTransferMapping>& mappings,
+    CacheNamespace cache_namespace,
+    int64_t layer_id,
+    std::vector<ByteRegion>* regions) {
+  if (regions == nullptr) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "incoming KV region output must not be null");
+  }
+  std::shared_ptr<const ReshardPlanTemplate> plan;
+  {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    const auto peer = cache_peers_.find(remote_addr);
+    if (peer == cache_peers_.end()) {
+      return Status(StatusCode::UNAVAILABLE,
+                    "incoming KV peer is not currently linked");
+    }
+    if (peer->second.mode == CachePeerMode::PLAN_ONLY) {
+      regions->clear();
+      return Status();
+    }
+    if (peer->second.mode != CachePeerMode::ACTIVE ||
+        !peer->second.incoming_plan) {
+      return Status(StatusCode::UNAVAILABLE,
+                    "active incoming KV peer has no transfer plan");
+    }
+    plan = peer->second.incoming_plan;
+  }
+  std::vector<KVTransferMapping> source_mappings;
+  source_mappings.reserve(mappings.size());
+  for (const KVTransferMapping& mapping : mappings) {
+    KVTransferMapping source_mapping;
+    source_mapping.group_id = mapping.group_id;
+    source_mapping.local_ids = mapping.remote_ids;
+    source_mapping.remote_ids = mapping.local_ids;
+    source_mappings.emplace_back(std::move(source_mapping));
+  }
+  std::vector<ByteRegion> source_regions;
+  const Status status =
+      RequestRegionBinder().bind(*plan,
+                                 source_mappings,
+                                 cache_namespace,
+                                 layer_id,
+                                 &source_regions,
+                                 /*compact_strided_repeats=*/true);
+  if (!status.ok()) {
+    return status;
+  }
+  for (ByteRegion& region : source_regions) {
+    std::swap(region.local_buffer_id, region.remote_buffer_id);
+    std::swap(region.local_offset, region.remote_offset);
+    std::swap(region.local_stride, region.remote_stride);
+  }
+  *regions = std::move(source_regions);
+  return Status();
 }
 
 // Merge the source and destination block ids into a single block when both are
@@ -1311,6 +1421,377 @@ bool MooncakeTransferEngine::move_memory_groups(
 
   return move_memory_regions(
       remote_addr, regions, move_opcode, nullptr, observation);
+}
+
+MooncakeTransferEngine::~MooncakeTransferEngine() {
+  std::lock_guard<std::mutex> lock(staging_mutex_);
+  if (staging_.defined()) {
+    if (TransferEngine* engine = core_.engine()) {
+      engine->unregisterLocalMemory(staging_.data_ptr());
+    }
+    staging_.reset();
+  }
+}
+
+bool MooncakeTransferEngine::move_memory_regions_staged(
+    const std::string& remote_addr,
+    const std::vector<ByteRegion>& regions,
+    bool* unsafe,
+    MoveObservation* observation,
+    double* read_ms,
+    double* scatter_ms) {
+  if (read_ms != nullptr) {
+    *read_ms = 0.0;
+  }
+  if (scatter_ms != nullptr) {
+    *scatter_ms = 0.0;
+  }
+  if (unsafe != nullptr) {
+    *unsafe = false;
+  }
+  if (regions.empty()) {
+    return true;
+  }
+
+  constexpr uint64_t kStagingBytes = 128ULL << 20;
+
+  std::lock_guard<std::mutex> lock(staging_mutex_);
+  TransferEngine* engine = core_.engine();
+  if (engine == nullptr) {
+    LOG(ERROR) << "Cannot transfer memory without a Mooncake engine.";
+    return false;
+  }
+  device_.set_device();
+  const torch::Device torch_device = device_.unwrap();
+  if (!staging_.defined()) {
+    torch::Tensor staging = torch::empty(
+        {static_cast<int64_t>(kStagingBytes)},
+        torch::TensorOptions().dtype(torch::kUInt8).device(torch_device));
+    const int32_t ret = engine->registerLocalMemory(
+        staging.data_ptr(), kStagingBytes, kWildcardLocation, true, true);
+    if (ret != 0) {
+      LOG(ERROR) << "registerLocalMemory for PULL staging failed, ret=" << ret;
+      return false;
+    }
+    auto desc = engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    bool found = false;
+    for (size_t i = 0; desc && i < desc->buffers.size(); ++i) {
+      if (desc->buffers[i].addr ==
+          reinterpret_cast<uint64_t>(staging.data_ptr())) {
+        staging_buf_id_ = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      engine->unregisterLocalMemory(staging.data_ptr());
+      LOG(ERROR) << "PULL staging buffer not found in local segment";
+      return false;
+    }
+    staging_ = std::move(staging);
+    LOG(INFO) << "PULL staging buffer registered, bytes=" << kStagingBytes
+              << ", buf_id=" << staging_buf_id_;
+  }
+
+  auto local_desc = engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+  if (!local_desc) {
+    LOG(ERROR) << "local_segment_desc is null";
+    return false;
+  }
+
+  auto append_fitting_pull_regions = [](auto& self,
+                                        std::vector<ByteRegion>* output,
+                                        const ByteRegion& region,
+                                        uint64_t staging_bytes) -> void {
+    const uint64_t repeats = byte_region_repeats(region);
+    if (region.length == 0 || repeats == 0) {
+      return;
+    }
+    const uint64_t span = byte_region_remote_span(region);
+    if (span <= staging_bytes) {
+      output->emplace_back(region);
+      return;
+    }
+    if (repeats <= 1) {
+      for (uint64_t off = 0; off < region.length; off += staging_bytes) {
+        ByteRegion piece = region;
+        piece.local_offset += off;
+        piece.remote_offset += off;
+        piece.length = std::min(staging_bytes, region.length - off);
+        output->emplace_back(piece);
+      }
+      return;
+    }
+    ByteRegion left = region;
+    ByteRegion right = region;
+    left.repeat_count = repeats / 2;
+    right.repeat_count = repeats - left.repeat_count;
+    right.local_offset += left.repeat_count * region.local_stride;
+    right.remote_offset += left.repeat_count * region.remote_stride;
+    self(self, output, left, staging_bytes);
+    self(self, output, right, staging_bytes);
+  };
+
+  std::vector<ByteRegion> fitting;
+  fitting.reserve(regions.size());
+  for (const ByteRegion& region : regions) {
+    append_fitting_pull_regions(
+        append_fitting_pull_regions, &fitting, region, kStagingBytes);
+  }
+  if (fitting.empty()) {
+    return true;
+  }
+
+  std::vector<size_t> order(fitting.size());
+  std::iota(order.begin(), order.end(), static_cast<size_t>(0));
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    const ByteRegion& x = fitting[a];
+    const ByteRegion& y = fitting[b];
+    return x.remote_buffer_id != y.remote_buffer_id
+               ? x.remote_buffer_id < y.remote_buffer_id
+               : x.remote_offset < y.remote_offset;
+  });
+
+  std::vector<StagedReadRun> runs;
+  runs.reserve(order.size());
+  for (size_t i = 0; i < order.size(); ++i) {
+    const ByteRegion& cur = fitting[order[i]];
+    const bool extended = !runs.empty() && try_extend_staged_read_run(
+                                               runs.back(),
+                                               cur.remote_buffer_id,
+                                               cur.remote_offset,
+                                               byte_region_remote_span(cur),
+                                               byte_region_payload_bytes(cur),
+                                               cur.length,
+                                               i + 1,
+                                               kStagingBytes);
+    if (!extended) {
+      runs.emplace_back(StagedReadRun{cur.remote_buffer_id,
+                                      cur.remote_offset,
+                                      byte_region_remote_span(cur),
+                                      byte_region_payload_bytes(cur),
+                                      i,
+                                      i + 1});
+    }
+  }
+
+  const auto uint8_options =
+      torch::TensorOptions().dtype(torch::kUInt8).device(torch_device);
+  const auto index_options = torch::TensorOptions().dtype(torch::kLong);
+  double total_read_ms = 0.0;
+  double total_scatter_ms = 0.0;
+  size_t next = 0;
+  while (next < runs.size()) {
+    std::vector<ByteRegion> reads;
+    std::vector<uint64_t> run_stage_offset;
+    const size_t chunk_begin = next;
+    uint64_t used = 0;
+    while (next < runs.size() && used + runs[next].length <= kStagingBytes) {
+      ByteRegion read;
+      read.local_buffer_id = staging_buf_id_;
+      read.local_offset = used;
+      read.remote_buffer_id = runs[next].remote_buffer_id;
+      read.remote_offset = runs[next].remote_offset;
+      read.length = runs[next].length;
+      reads.emplace_back(read);
+      run_stage_offset.emplace_back(used);
+      used += runs[next].length;
+      ++next;
+    }
+    if (next == chunk_begin) {
+      LOG(ERROR) << "PULL run of " << runs[next].length
+                 << " bytes exceeds staging capacity " << kStagingBytes;
+      return false;
+    }
+
+    Timer read_timer;
+    if (!move_memory_regions(
+            remote_addr, reads, MoveOpcode::READ, unsafe, observation)) {
+      return false;
+    }
+    total_read_ms += read_timer.elapsed_seconds() * 1000.0;
+
+    Timer scatter_timer;
+    struct StridedScatter {
+      uint64_t local_buffer_id = 0;
+      int64_t length = 0;
+      int64_t stage_row = 0;
+      int64_t local_row = 0;
+      int64_t count = 0;
+      int64_t remote_stride_rows = 0;
+      int64_t local_stride_rows = 0;
+    };
+    std::map<std::pair<uint64_t, uint64_t>,
+             std::pair<std::vector<int64_t>, std::vector<int64_t>>>
+        groups;
+    std::vector<StridedScatter> strided_scatters;
+    for (size_t r = chunk_begin; r < next; ++r) {
+      const StagedReadRun& run = runs[r];
+      const uint64_t stage_base = run_stage_offset[r - chunk_begin];
+      for (size_t k = run.begin; k < run.end; ++k) {
+        const ByteRegion& region = fitting[order[k]];
+        const uint64_t repeats = byte_region_repeats(region);
+        const int64_t length = static_cast<int64_t>(region.length);
+        if (repeats > 1 && length > 0 &&
+            region.local_stride % region.length == 0 &&
+            region.remote_stride % region.length == 0 &&
+            region.local_offset % region.length == 0 &&
+            (stage_base + region.remote_offset - run.remote_offset) %
+                    region.length ==
+                0) {
+          strided_scatters.push_back(StridedScatter{
+              region.local_buffer_id,
+              length,
+              static_cast<int64_t>(
+                  (stage_base + region.remote_offset - run.remote_offset) /
+                  region.length),
+              static_cast<int64_t>(region.local_offset / region.length),
+              static_cast<int64_t>(repeats),
+              static_cast<int64_t>(region.remote_stride / region.length),
+              static_cast<int64_t>(region.local_stride / region.length)});
+          continue;
+        }
+        auto& group = groups[{region.local_buffer_id, region.length}];
+        for (uint64_t piece = 0; piece < repeats; ++piece) {
+          group.first.emplace_back(static_cast<int64_t>(
+              stage_base + region.remote_offset + piece * region.remote_stride -
+              run.remote_offset));
+          group.second.emplace_back(static_cast<int64_t>(
+              region.local_offset + piece * region.local_stride));
+        }
+      }
+    }
+
+    std::vector<int64_t> all_rows;
+    std::vector<std::tuple<uint64_t, int64_t, size_t, size_t>> aligned_groups;
+    std::vector<const std::pair<std::vector<int64_t>, std::vector<int64_t>>*>
+        unaligned_offsets;
+    std::vector<std::pair<uint64_t, int64_t>> unaligned_keys;
+    for (auto& [key, offsets] : groups) {
+      const uint64_t local_buffer_id = key.first;
+      const int64_t length = static_cast<int64_t>(key.second);
+      if (local_buffer_id >= local_desc->buffers.size()) {
+        LOG(ERROR) << "PULL staging scatter local buffer id out of range";
+        return false;
+      }
+      const auto& buffer = local_desc->buffers[local_buffer_id];
+      bool aligned = static_cast<int64_t>(buffer.length) % length == 0 &&
+                     static_cast<int64_t>(kStagingBytes) % length == 0;
+      for (size_t i = 0; aligned && i < offsets.first.size(); ++i) {
+        aligned =
+            offsets.first[i] % length == 0 && offsets.second[i] % length == 0;
+      }
+      if (!aligned) {
+        unaligned_offsets.emplace_back(&offsets);
+        unaligned_keys.emplace_back(local_buffer_id, length);
+        continue;
+      }
+      const size_t base = all_rows.size();
+      const size_t n = offsets.first.size();
+      all_rows.resize(base + 2 * n);
+      for (size_t i = 0; i < n; ++i) {
+        all_rows[base + i] = offsets.first[i] / length;
+        all_rows[base + n + i] = offsets.second[i] / length;
+      }
+      aligned_groups.emplace_back(local_buffer_id, length, base, n);
+    }
+
+    std::map<std::pair<uint64_t, int64_t>, std::vector<const StridedScatter*>>
+        strided_by_key;
+    for (const StridedScatter& scatter : strided_scatters) {
+      if (scatter.local_buffer_id >= local_desc->buffers.size() ||
+          scatter.count <= 0 || scatter.length <= 0 ||
+          scatter.remote_stride_rows < 1 || scatter.local_stride_rows < 1) {
+        LOG(ERROR) << "PULL strided scatter is out of range";
+        return false;
+      }
+      strided_by_key[{scatter.local_buffer_id, scatter.length}].push_back(
+          &scatter);
+    }
+    for (auto& [key, scatters] : strided_by_key) {
+      const auto& buffer = local_desc->buffers[key.first];
+      if (static_cast<int64_t>(buffer.length) % key.second != 0 ||
+          static_cast<int64_t>(kStagingBytes) % key.second != 0) {
+        LOG(ERROR) << "PULL strided scatter buffer alignment mismatch";
+        return false;
+      }
+      size_t n = 0;
+      for (const StridedScatter* scatter : scatters) {
+        n += static_cast<size_t>(scatter->count);
+      }
+      const size_t base = all_rows.size();
+      all_rows.resize(base + 2 * n);
+      size_t cursor = 0;
+      for (const StridedScatter* scatter : scatters) {
+        for (int64_t piece = 0; piece < scatter->count; ++piece) {
+          all_rows[base + cursor] =
+              scatter->stage_row + piece * scatter->remote_stride_rows;
+          all_rows[base + n + cursor] =
+              scatter->local_row + piece * scatter->local_stride_rows;
+          ++cursor;
+        }
+      }
+      aligned_groups.emplace_back(key.first, key.second, base, n);
+    }
+
+    if (!scatter_stream_) {
+      scatter_stream_ = device_.get_stream_from_pool();
+    }
+    {
+      auto scatter_guard = scatter_stream_->set_stream_guard();
+      torch::Tensor device_rows;
+      if (!all_rows.empty()) {
+        const int64_t total_rows = static_cast<int64_t>(all_rows.size());
+        if (!scatter_rows_pinned_cpu_.defined() ||
+            scatter_rows_pinned_cpu_.numel() < total_rows) {
+          scatter_rows_pinned_cpu_ =
+              torch::empty({total_rows}, index_options.pinned_memory(true));
+        }
+        std::memcpy(scatter_rows_pinned_cpu_.data_ptr<int64_t>(),
+                    all_rows.data(),
+                    all_rows.size() * sizeof(int64_t));
+        device_rows = scatter_rows_pinned_cpu_.narrow(0, 0, total_rows)
+                          .to(torch_device, /*non_blocking=*/true);
+      }
+      for (const auto& [local_buffer_id, length, base, n] : aligned_groups) {
+        const auto& buffer = local_desc->buffers[local_buffer_id];
+        torch::Tensor dst = torch::from_blob(
+            reinterpret_cast<void*>(buffer.addr),
+            {static_cast<int64_t>(buffer.length) / length, length},
+            uint8_options);
+        torch::Tensor src_index = device_rows.narrow(
+            0, static_cast<int64_t>(base), static_cast<int64_t>(n));
+        torch::Tensor dst_index = device_rows.narrow(
+            0, static_cast<int64_t>(base + n), static_cast<int64_t>(n));
+        dst.index_copy_(0,
+                        dst_index,
+                        staging_.view({-1, length}).index_select(0, src_index));
+      }
+      for (size_t g = 0; g < unaligned_offsets.size(); ++g) {
+        const auto& buffer = local_desc->buffers[unaligned_keys[g].first];
+        const int64_t length = unaligned_keys[g].second;
+        torch::Tensor dst_flat =
+            torch::from_blob(reinterpret_cast<void*>(buffer.addr),
+                             {static_cast<int64_t>(buffer.length)},
+                             uint8_options);
+        const auto& offsets = *unaligned_offsets[g];
+        for (size_t i = 0; i < offsets.first.size(); ++i) {
+          dst_flat.narrow(0, offsets.second[i], length)
+              .copy_(staging_.narrow(0, offsets.first[i], length));
+        }
+      }
+      scatter_stream_->synchronize();
+    }
+    total_scatter_ms += scatter_timer.elapsed_seconds() * 1000.0;
+  }
+
+  if (read_ms != nullptr) {
+    *read_ms = total_read_ms;
+  }
+  if (scatter_ms != nullptr) {
+    *scatter_ms = total_scatter_ms;
+  }
+  return true;
 }
 
 bool MooncakeTransferEngine::move_memory_regions(

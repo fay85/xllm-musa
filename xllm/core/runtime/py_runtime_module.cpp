@@ -41,8 +41,8 @@ limitations under the License.
 
 #include <shared_mutex>
 
-#include "core/platform/cuda/device_capture_lock.h"
 #include "core/platform/musa/musa_layer_synchronizer.h"
+#include "platform/device_capture_lock.h"
 #endif
 
 #if defined(USE_NPU)
@@ -66,7 +66,7 @@ class DeviceCaptureGuard final {
 #if defined(USE_NPU)
       : lock_(npu::DeviceCaptureLock::get_instance().get_lock(device_index),
 #else
-      : lock_(cuda::DeviceCaptureLock::get_instance().get_write_lock(
+      : lock_(::xllm::DeviceCaptureLock::get_instance().get_write_lock(
                   device_index),
 #endif
               std::defer_lock) {

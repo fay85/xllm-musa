@@ -102,6 +102,7 @@ class PyAttentionMetadataView final {
   pybind11::object linear_state_indices() const;
   pybind11::object linear_state_read_indices() const;
   pybind11::object linear_state_write_indices() const;
+  const std::vector<int32_t>& linear_state_write_ids_host_values() const;
   const std::vector<int32_t>& kpool_query_lens() const;
   pybind11::object num_accepted_tokens() const;
   pybind11::object has_initial_state() const;
@@ -148,6 +149,7 @@ class PyAttentionMetadataView final {
   torch::Tensor kv_seq_lens_host_;
   torch::Tensor q_seq_lens_host_;
   std::vector<int32_t> new_cache_slots_host_values_;
+  std::vector<int32_t> linear_state_write_ids_host_values_;
 #if defined(USE_NPU)
   std::vector<int64_t> linear_state_validity_host_values_;
 #endif
