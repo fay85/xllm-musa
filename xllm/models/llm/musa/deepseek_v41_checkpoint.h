@@ -17,6 +17,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -170,6 +171,170 @@ class DeepseekV41Checkpoint final {
       scales.select(0, index).copy_(scale.view(torch::kUInt8));
     }
     return {weights, scales};
+  }
+
+  // Lossless MXFP4 UE8M0 scale factorization for MP31 MATE FP4FP8 & M32 tail:
+  // Given raw UE8M0 scale bytes [N, G] (real scale = 2^(e - 127)):
+  //   epilogue[n]     = 2^(row_max_e[n] - 127) / 64 = 2^(row_max_e[n] - 133) (FP32)
+  //   residual[n, g]  = e[n, g] - row_max_e[n] + 133 (UE8M0 uint8 in [119..133])
+  // Exact reconstruction: 2^(e - 127) == epilogue[n] * 2^(residual[n, g] - 127).
+  static std::pair<torch::Tensor, torch::Tensor> factor_fp4_scales_2d(
+      const torch::Tensor& raw_scale) {
+    CHECK(raw_scale.defined() && raw_scale.device().is_cpu());
+    CHECK_EQ(raw_scale.dim(), 2);
+    CHECK_EQ(raw_scale.element_size(), 1);
+    const torch::Tensor u8 = raw_scale.contiguous().view(torch::kUInt8);
+    const int64_t rows = u8.size(0);
+    const int64_t groups = u8.size(1);
+    const uint8_t* src = u8.data_ptr<uint8_t>();
+
+    torch::Tensor residual = torch::empty(
+        {rows, groups}, torch::TensorOptions().dtype(torch::kUInt8));
+    torch::Tensor epilogue =
+        torch::empty({rows}, torch::TensorOptions().dtype(torch::kFloat32));
+    uint8_t* res_ptr = residual.data_ptr<uint8_t>();
+    float* epi_ptr = epilogue.data_ptr<float>();
+
+    for (int64_t r = 0; r < rows; ++r) {
+      const uint8_t* row_src = src + r * groups;
+      uint8_t* row_res = res_ptr + r * groups;
+      uint8_t row_max = 0;
+      uint8_t row_min = 255;
+      for (int64_t g = 0; g < groups; ++g) {
+        const uint8_t v = row_src[g];
+        CHECK(v != 0 && v != 255)
+            << "Invalid UE8M0 FP4 scale byte " << static_cast<int>(v)
+            << " at row=" << r << " group=" << g;
+        if (v > row_max) row_max = v;
+        if (v < row_min) row_min = v;
+      }
+      const int32_t span =
+          static_cast<int32_t>(row_max) - static_cast<int32_t>(row_min);
+      CHECK_LE(span, 14)
+          << "FP4 row scale exponent span exceeds lossless [-8,+6] window: "
+          << span << " (min=" << static_cast<int>(row_min)
+          << ", max=" << static_cast<int>(row_max) << ")";
+      epi_ptr[r] = std::ldexp(1.0f, static_cast<int>(row_max) - 133);
+      const int32_t offset = 133 - static_cast<int32_t>(row_max);
+      for (int64_t g = 0; g < groups; ++g) {
+        const int32_t res_v = static_cast<int32_t>(row_src[g]) + offset;
+        CHECK(res_v >= 119 && res_v <= 133)
+            << "Factored FP4 residual out of [119..133]: " << res_v;
+        row_res[g] = static_cast<uint8_t>(res_v);
+      }
+    }
+    return {residual, epilogue};
+  }
+
+  // Load official MXFP4 E2M1 experts with load-time scale factorization into
+  // {packed_int8 [count, combined_rows, K/2], residual_u8 [count, combined_rows, K/32],
+  //  epilogue_f32 [count, combined_rows]}.
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fp4_experts(
+      const std::string& prefix,
+      const std::vector<std::string>& projections,
+      int64_t first,
+      int64_t count) const {
+    CHECK_GE(first, 0);
+    CHECK_GT(count, 0);
+    CHECK(!projections.empty());
+    CHECK_LE(projections.size(), 2u);
+    const std::string initial =
+        prefix + "." + std::to_string(first) + "." + projections.front();
+    const torch::Tensor first_weight = tensor(initial + ".weight");
+    const torch::Tensor first_scale = tensor(initial + ".scale");
+    CHECK_EQ(first_weight.dim(), 2);
+    CHECK_EQ(first_scale.dim(), 2);
+    CHECK_EQ(first_weight.element_size(), 1);
+    CHECK_EQ(first_scale.element_size(), 1);
+    CHECK_EQ(first_scale.size(0), first_weight.size(0));
+    CHECK_EQ(first_scale.size(1) * 16, first_weight.size(1));
+    const int64_t rows = first_weight.size(0);
+    const int64_t combined_rows =
+        rows * static_cast<int64_t>(projections.size());
+    torch::Tensor weights =
+        torch::empty({count, combined_rows, first_weight.size(1)},
+                     options_.dtype(torch::kInt8));
+    torch::Tensor residuals =
+        torch::empty({count, combined_rows, first_scale.size(1)},
+                     options_.dtype(torch::kUInt8));
+    torch::Tensor epilogues =
+        torch::empty({count, combined_rows}, options_.dtype(torch::kFloat32));
+    for (int64_t index = 0; index < count; ++index) {
+      for (size_t projection = 0; projection < projections.size(); ++projection) {
+        const std::string key = prefix + "." + std::to_string(first + index) +
+                                "." + projections[projection];
+        const torch::Tensor weight = tensor(key + ".weight");
+        const torch::Tensor scale = tensor(key + ".scale");
+        CHECK_EQ(weight.sizes(), first_weight.sizes());
+        CHECK_EQ(scale.sizes(), first_scale.sizes());
+        CHECK_EQ(weight.element_size(), 1);
+        CHECK_EQ(scale.element_size(), 1);
+        auto [res_cpu, epi_cpu] = factor_fp4_scales_2d(scale);
+        const int64_t start = static_cast<int64_t>(projection) * rows;
+        weights.select(0, index)
+            .narrow(0, start, rows)
+            .copy_(weight.contiguous().view(torch::kInt8));
+        residuals.select(0, index).narrow(0, start, rows).copy_(res_cpu);
+        epilogues.select(0, index).narrow(0, start, rows).copy_(epi_cpu);
+      }
+    }
+    return {weights, residuals, epilogues};
+  }
+
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fp4_experts_strided(
+      const std::string& prefix,
+      const std::vector<std::string>& projections,
+      int64_t rank,
+      int64_t world,
+      int64_t count) const {
+    CHECK_GE(rank, 0);
+    CHECK_GT(world, 0);
+    CHECK_LT(rank, world);
+    CHECK_GT(count, 0);
+    CHECK(!projections.empty());
+    CHECK_LE(projections.size(), 2u);
+    const std::string initial =
+        prefix + "." + std::to_string(rank) + "." + projections.front();
+    const torch::Tensor first_weight = tensor(initial + ".weight");
+    const torch::Tensor first_scale = tensor(initial + ".scale");
+    CHECK_EQ(first_weight.dim(), 2);
+    CHECK_EQ(first_scale.dim(), 2);
+    CHECK_EQ(first_weight.element_size(), 1);
+    CHECK_EQ(first_scale.element_size(), 1);
+    CHECK_EQ(first_scale.size(0), first_weight.size(0));
+    CHECK_EQ(first_scale.size(1) * 16, first_weight.size(1));
+    const int64_t rows = first_weight.size(0);
+    const int64_t combined_rows =
+        rows * static_cast<int64_t>(projections.size());
+    torch::Tensor weights =
+        torch::empty({count, combined_rows, first_weight.size(1)},
+                     options_.dtype(torch::kInt8));
+    torch::Tensor residuals =
+        torch::empty({count, combined_rows, first_scale.size(1)},
+                     options_.dtype(torch::kUInt8));
+    torch::Tensor epilogues =
+        torch::empty({count, combined_rows}, options_.dtype(torch::kFloat32));
+    for (int64_t index = 0; index < count; ++index) {
+      const int64_t orig_expert = index * world + rank;
+      for (size_t projection = 0; projection < projections.size(); ++projection) {
+        const std::string key = prefix + "." + std::to_string(orig_expert) +
+                                "." + projections[projection];
+        const torch::Tensor weight = tensor(key + ".weight");
+        const torch::Tensor scale = tensor(key + ".scale");
+        CHECK_EQ(weight.sizes(), first_weight.sizes());
+        CHECK_EQ(scale.sizes(), first_scale.sizes());
+        CHECK_EQ(weight.element_size(), 1);
+        CHECK_EQ(scale.element_size(), 1);
+        auto [res_cpu, epi_cpu] = factor_fp4_scales_2d(scale);
+        const int64_t start = static_cast<int64_t>(projection) * rows;
+        weights.select(0, index)
+            .narrow(0, start, rows)
+            .copy_(weight.contiguous().view(torch::kInt8));
+        residuals.select(0, index).narrow(0, start, rows).copy_(res_cpu);
+        epilogues.select(0, index).narrow(0, start, rows).copy_(epi_cpu);
+      }
+    }
+    return {weights, residuals, epilogues};
   }
 
   // The official mt checkpoint is signed INT4/group128, with ordinary F32

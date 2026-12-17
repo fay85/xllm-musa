@@ -29,7 +29,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
+#include <cmath>
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_decoder_graph_inputs.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_megamhc.h"
 #include "core/layers/musa/deepseek_v41/attention.h"
 #include "core/layers/musa/deepseek_v41/engram_injection.h"
 #include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
@@ -632,7 +634,33 @@ class DeepseekV41Decoder final {
     bool pf_ffn_meta_in_flight = false;
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> pf_ffn_meta_fut;
     DeepseekV41MhcMetaOverlap* pf_ffn_meta_ov = nullptr;
-    if (use_pf_mhc_v2) {
+    const bool can_megamhc_pf =
+        kernel::musa::deepseek_v41_megamhc_enabled() &&
+        residual.size(0) >= 1 && residual.size(0) <= 65535 &&
+        residual.size(1) == 4 && residual.size(2) == 5120 &&
+        ffn_hc_.sinkhorn_iters() == 20 &&
+        std::abs(ffn_hc_.sinkhorn_eps() - 1e-6) < 1e-9;
+    if (can_megamhc_pf && !fp8_scale.has_value()) {
+      std::tie(residual, ffn_local, ffn_pre, ffn_post, ffn_comb) =
+          kernel::musa::deepseek_v41_megamhc_forward(
+              attn_output, residual, attn_post, attn_comb, attn_pre,
+              weights_.post_attention_norm, config_.attention.epsilon,
+              ffn_hc_.fn_fp32(), ffn_hc_.scale(), ffn_hc_.base(),
+              ffn_hc_.norm_eps(), ffn_hc_.sinkhorn_iters(),
+              ffn_hc_.sinkhorn_eps());
+    } else if (can_megamhc_pf && fp8_scale.has_value()) {
+      torch::Tensor ffn_norm_bf16;
+      std::tie(residual, ffn_norm_bf16, ffn_pre, ffn_post, ffn_comb) =
+          kernel::musa::deepseek_v41_megamhc_forward(
+              attn_output, residual, attn_post, attn_comb, attn_pre,
+              weights_.post_attention_norm, config_.attention.epsilon,
+              ffn_hc_.fn_fp32(), ffn_hc_.scale(), ffn_hc_.base(),
+              ffn_hc_.norm_eps(), ffn_hc_.sinkhorn_iters(),
+              ffn_hc_.sinkhorn_eps());
+      ffn_local = std::move(ffn_norm_bf16);
+      ffn_local_fp8 = kernel::musa::deepseek_v41_pack_gather_fp8(
+          ffn_local.contiguous(), *fp8_scale);
+    } else if (use_pf_mhc_v2) {
       torch::Tensor fp8_t;
       std::tie(residual, ffn_local, fp8_t) = kernel::musa::v13_mk_mhc_post_pre_norm_fp8(
           attn_output, residual, attn_post, attn_comb, attn_pre,
@@ -1914,7 +1942,7 @@ class DeepseekV41Decoder final {
     const DeepseekV41ProfileRange range("V41/Decoder/FFN_tail_graph_replay");
     CHECK(input_ids.has_value() && input_ids->numel() == 1);
     CHECK(config_.moe.dense ||
-          config_.moe.expert_format == DeepseekV41ExpertFormat::W4AFP8_MT);
+          is_fast_w4_expert_format(config_.moe.expert_format));
     CHECK(!kernel::musa::is_stream_capturing())
         << "Nested FFN-tail graph unsupported";
     const std::array<torch::Tensor, 6> inputs = {attn_output,
@@ -2184,7 +2212,19 @@ class DeepseekV41Decoder final {
         util::get_bool_env("XLLM_DSV41_W8_B16_MHC_OVERLAP", false);
     const bool defer_meta_for_overlap =
         w8_b16_mhc_overlap && mhc_meta_overlap_ffn && is_decode_step && !ar_mhc_fused_row;
-    if (use_fast_mhc && fuse_mid && eff_fuse_meta_norm && !defer_meta_for_overlap) {
+    if (!is_decode_step && kernel::musa::deepseek_v41_megamhc_enabled() &&
+        residual.size(0) >= 1 && residual.size(0) <= 65535 &&
+        residual.size(1) == 4 && residual.size(2) == 5120 &&
+        ffn_hc_.sinkhorn_iters() == 20 &&
+        std::abs(ffn_hc_.sinkhorn_eps() - 1e-6) < 1e-9) {
+      std::tie(residual, ffn_norm, ffn_pre, ffn_post, ffn_comb) =
+          kernel::musa::deepseek_v41_megamhc_forward(
+              attn_output, residual, attn_post, attn_comb, attn_pre,
+              weights_.post_attention_norm, config_.attention.epsilon,
+              ffn_hc_.fn_fp32(), ffn_hc_.scale(), ffn_hc_.base(),
+              ffn_hc_.norm_eps(), ffn_hc_.sinkhorn_iters(),
+              ffn_hc_.sinkhorn_eps());
+    } else if (use_fast_mhc && fuse_mid && eff_fuse_meta_norm && !defer_meta_for_overlap) {
       std::tie(residual, ffn_norm, ffn_pre, ffn_post, ffn_comb) =
           kernel::musa::v13_mhc_post_norm_and_meta(
               attn_output, residual, attn_post, attn_comb, attn_pre,

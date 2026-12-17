@@ -210,6 +210,12 @@ class DeepseekV41AttentionProjection final {
       init_w9g_mudnn_fp8_weights();
       init_w9v_i8_weights();
       fp8_scales_orig_.clear();
+      if (DeepseekV41Dense::hybrid_mate_dense_prefill_enabled()) {
+        weights_[0] = q_a_.weight();
+        weights_[2] = q_b_.weight();
+        weights_[3] = kv_.weight();
+        weights_[6] = o_b_.weight();
+      }
       tp8_decode_ready_ = true;
     }
   }
@@ -399,6 +405,12 @@ class DeepseekV41AttentionProjection final {
     init_w9g_mudnn_fp8_weights();
     init_w9v_i8_weights();
     fp8_scales_orig_.clear();
+    if (DeepseekV41Dense::hybrid_mate_dense_prefill_enabled()) {
+      weights_[0] = q_a_.weight();
+      weights_[2] = q_b_.weight();
+      weights_[3] = kv_.weight();
+      weights_[6] = o_b_.weight();
+    }
     tp8_decode_ready_ = true;
   }
 

@@ -258,17 +258,40 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                args_.hc_sinkhorn_iters());
       CHECK_EQ(constants.at("NUM_SLICES").get<int64_t>(), 160);
     }
+    if (const char* fp4_dir = std::getenv("XLLM_DSV41_FP4_MATE_DIR");
+        fp4_dir != nullptr && fp4_dir[0] != '\0') {
+      CHECK(std::filesystem::is_regular_file(
+          std::filesystem::path(fp4_dir) / "provider-progress.json"))
+          << "XLLM_DSV41_FP4_MATE_DIR missing provider-progress.json: "
+          << fp4_dir;
+      fp4_mate_dir_ = fp4_dir;
+    }
+    if (const char* fp4_m32 = std::getenv("XLLM_DSV41_FP4_M32_SO");
+        fp4_m32 != nullptr && fp4_m32[0] != '\0') {
+      CHECK(std::filesystem::is_regular_file(fp4_m32))
+          << "XLLM_DSV41_FP4_M32_SO does not exist: " << fp4_m32;
+      fp4_m32_so_path_ = fp4_m32;
+    }
     const char* expert_format = std::getenv("XLLM_DSV41_EXPERT_FORMAT");
+    const bool is_auto =
+        (expert_format == nullptr || expert_format[0] == '\0' ||
+         std::string_view(expert_format) == "auto");
+    expert_format_explicit_ = !is_auto;
+    const std::string& qm = context.get_quant_args().quant_method();
     const std::string default_format =
-        (std::getenv("XLLM_DSV41_MATE_W4A8_SO") != nullptr ||
-         context.get_quant_args().quant_method() == "w4afp8")
+        (qm == "w4afp8")
             ? "w4afp8_mt"
-            : "original_fp4";
+            : ((!fp4_mate_dir_.empty() || !fp4_m32_so_path_.empty())
+                   ? "native_fp4"
+                   : (std::getenv("XLLM_DSV41_MATE_W4A8_SO") != nullptr
+                          ? "w4afp8_mt"
+                          : "original_fp4"));
     const std::string_view format =
-        (expert_format == nullptr || expert_format[0] == '\0')
-            ? std::string_view(default_format)
-            : std::string_view(expert_format);
-    CHECK(format == "original_fp4" || format == "w4afp8_mt");
+        is_auto ? std::string_view(default_format)
+                : std::string_view(expert_format);
+    CHECK(format == "original_fp4" || format == "w4afp8_mt" ||
+          format == "native_fp4")
+        << "Unsupported XLLM_DSV41_EXPERT_FORMAT: " << format;
     if (format == "w4afp8_mt") {
       expert_format_ = layer::DeepseekV41ExpertFormat::W4AFP8_MT;
       const char* gemm = std::getenv("XLLM_DSV41_MATE_W4A8_SO");
@@ -282,6 +305,13 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                "W4A8 fallback GEMM (set XLLM_DSV41_MATE_W4A8_SO for MATE "
                "S4FP8 TensorCore speed).";
       }
+    } else if (format == "native_fp4") {
+      expert_format_ = layer::DeepseekV41ExpertFormat::NATIVE_FP4_MATE;
+      CHECK(!fp4_mate_dir_.empty() || !fp4_m32_so_path_.empty())
+          << "native_fp4 requires XLLM_DSV41_FP4_MATE_DIR and/or "
+             "XLLM_DSV41_FP4_M32_SO";
+      LOG(INFO) << "Native V4.1 selected NATIVE_FP4_MATE (mate_dir="
+                << fp4_mate_dir_ << ", m32_so=" << fp4_m32_so_path_ << ")";
     } else {
       const char* bmm = std::getenv("XLLM_DSV41_MATE_BMM_SO");
       CHECK(bmm != nullptr && std::filesystem::is_regular_file(bmm))
@@ -354,9 +384,21 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         tp_size());
     const bool has_int4_experts =
         checkpoint.has("layers.0.ffn.experts.0.w1.weight_scale_inv");
+    const bool has_fp4_scales =
+        checkpoint.has("layers.0.ffn.experts.0.w1.scale");
+    if (!expert_format_explicit_ && !has_int4_experts && has_fp4_scales &&
+        (!fp4_mate_dir_.empty() || !fp4_m32_so_path_.empty())) {
+      expert_format_ = layer::DeepseekV41ExpertFormat::NATIVE_FP4_MATE;
+    } else if (!expert_format_explicit_ && has_int4_experts) {
+      expert_format_ = layer::DeepseekV41ExpertFormat::W4AFP8_MT;
+    }
     CHECK_EQ(has_int4_experts,
              expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT)
         << "Checkpoint expert encoding does not match XLLM_DSV41_EXPERT_FORMAT";
+    if (expert_format_ == layer::DeepseekV41ExpertFormat::NATIVE_FP4_MATE) {
+      CHECK(has_fp4_scales)
+          << "NATIVE_FP4_MATE requires official UE8M0 .scale tensors";
+    }
     std::vector<layer::DeepseekV41DecoderConfig> configs;
     std::vector<layer::DeepseekV41DecoderWeights> weights;
     configs.reserve(args_.n_layers());
@@ -438,7 +480,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           args_, options_, /*max_tokens_per_batch=*/aux_max_tokens);
     }
     LOG(INFO) << "Native V4.1 weights ready, expert_format="
-              << (has_int4_experts ? "w4afp8_mt" : "original_fp4")
+              << (expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT ? "w4afp8_mt" : (expert_format_ == layer::DeepseekV41ExpertFormat::NATIVE_FP4_MATE ? "native_fp4_mate" : "original_fp4"))
               << ", layers=" << args_.n_layers() << ", dp=" << dp_size()
               << ", tp=" << tp_size() << ", ep=" << ep_size()
               << ", engram_layers=" << args_.engram_layer_ids().size();
@@ -3590,7 +3632,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         << "Shared token partition requires P TP8/EP8 with full shared weights";
     CHECK(!util::get_bool_env("XLLM_DSV41_PREFILL_RESIDUAL_PARTITION", false) ||
           (is_prefill_role_mode() && tp_size() == 8 && ep_size() == 8 &&
-           expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT &&
+           layer::is_fast_w4_expert_format(expert_format_) &&
            util::get_bool_env("XLLM_DSV41_PREFILL_QUERY_PARTITION", false) &&
            util::get_bool_env("XLLM_MUSA_NATIVE_COLLECTIVES_TP_ONLY", false) &&
            !util::get_bool_env("XLLM_DSV41_SHARED_EXPERT_TP", false) &&
@@ -3732,7 +3774,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     CHECK_EQ(ep_size(), 8);
     CHECK(!shared_expert_tp_reduce_ && !batched_decode_);
     CHECK(!dense_prequant_path_.empty());
-    CHECK(expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT);
+    CHECK(layer::is_fast_w4_expert_format(expert_format_));
     CHECK_EQ(args_.n_layers(), 40);
     const char* endpoint = std::getenv("XLLM_DSV41_DEEPEP_INIT_METHOD");
     CHECK(endpoint != nullptr && endpoint[0] != '\0');
@@ -3883,7 +3925,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       CHECK(tp_size() == 8 || (dp_size() == 8 && tp_size() == 1));
       CHECK_EQ(ep_size(), 8);
       CHECK_EQ(args_.n_heads(), 64);
-      CHECK(expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT);
+      CHECK(layer::is_fast_w4_expert_format(expert_format_));
       CHECK(!sparse_path_.empty());
       LOG(INFO) << "V4.1 replicated Attention TP1 on all 8 ranks; "
                    "Engram/embedding/head remain TP8, experts EP8. "
@@ -4022,9 +4064,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     moe.prefill_custom_allreduce = config.prefill_custom_allreduce;
     moe.expert_format = expert_format_;
     moe.w4a8_so_path = w4a8_path_;
+    moe.fp4_mate_dir = fp4_mate_dir_;
+    moe.fp4_m32_so_path = fp4_m32_so_path_;
     moe.dense_prequant_directory = dense_prequant_path_;
     moe.deep_ep_ll = deep_ep_ll_;
     moe.w4a8_static_activation =
+        (expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT) &&
         util::get_bool_env("XLLM_DSV41_W4A8_STATIC_ACTIVATION", false);
     moe.w4a8_valid_prefix_swiglu =
         util::get_bool_env("XLLM_DSV41_W4A8_VALID_PREFIX_SWIGLU", false);
@@ -4056,6 +4101,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     moe.prefill_compact_experts =
         !moe.dense &&
         util::get_bool_env("XLLM_DSV41_PREFILL_COMPACT_EXPERTS", false);
+    if (expert_format_ == layer::DeepseekV41ExpertFormat::W4AFP8_MT) {
     if (const char* p = std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR");
         p != nullptr && p[0] != '\0') {
       CHECK(moe.w4a8_static_activation)
@@ -4065,6 +4111,7 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                                              "provider-progress.json"))
           << "Missing provider-progress.json under " << p;
       moe.prefill_ragged_provider = p;
+    }
     }
     static const int64_t moe_tp_size =
         util::get_int_env("XLLM_DSV41_MOE_TP_SIZE", 1);
@@ -4360,6 +4407,51 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           std::tie(moe.expert[1], moe.scale[1]) = checkpoint.int4_experts(
               ffn + "experts", {"w2"}, load_first, load_count);
         }
+      } else if (config.moe.expert_format ==
+                 layer::DeepseekV41ExpertFormat::NATIVE_FP4_MATE) {
+        const int64_t own_count = args_.n_routed_experts() / ep_size();
+        static const bool enable_strided_experts =
+            util::get_bool_env("XLLM_DSV41_STRIDED_EXPERTS", true);
+        const bool use_strided = enable_strided_experts &&
+                                 !config.moe.buddy_prefill &&
+                                 ep_size() == 8 && ep_group_ != nullptr;
+        if (use_strided) {
+          const int64_t ep_rank = ep_group_->rank();
+          const int64_t ep_world = ep_size();
+          const int64_t total_experts = args_.n_routed_experts();
+          std::vector<int64_t> perm_vec(total_experts);
+          for (int64_t new_i = 0; new_i < total_experts; ++new_i) {
+            const int64_t r = new_i / own_count;
+            const int64_t k = new_i % own_count;
+            perm_vec[new_i] = k * ep_world + r;
+          }
+          const torch::Tensor perm_gpu =
+              torch::tensor(perm_vec, torch::kInt64).to(moe.gate.device());
+          moe.gate = moe.gate.index_select(0, perm_gpu).contiguous();
+          moe.bias = moe.bias.index_select(0, perm_gpu).contiguous();
+          if (moe.vision_bias.has_value()) {
+            moe.vision_bias =
+                moe.vision_bias->index_select(0, perm_gpu).contiguous();
+          }
+          std::tie(moe.expert[0], moe.scale[0], moe.epilogue[0]) =
+              checkpoint.fp4_experts_strided(ffn + "experts", {"w1", "w3"},
+                                             ep_rank, ep_world, own_count);
+          std::tie(moe.expert[1], moe.scale[1], moe.epilogue[1]) =
+              checkpoint.fp4_experts_strided(ffn + "experts", {"w2"},
+                                             ep_rank, ep_world, own_count);
+          LOG_FIRST_N(INFO, 2) << "V41_NATIVE_FP4_STRIDED_LOADED rank="
+                               << ep_rank << " own_count=" << own_count;
+        } else {
+          std::tie(moe.expert[0], moe.scale[0], moe.epilogue[0]) =
+              checkpoint.fp4_experts(ffn + "experts", {"w1", "w3"},
+                                     config.moe.first_expert, own_count);
+          std::tie(moe.expert[1], moe.scale[1], moe.epilogue[1]) =
+              checkpoint.fp4_experts(ffn + "experts", {"w2"},
+                                     config.moe.first_expert, own_count);
+          LOG_FIRST_N(INFO, 2) << "V41_NATIVE_FP4_CONTIG_LOADED first="
+                               << config.moe.first_expert
+                               << " own_count=" << own_count;
+        }
       } else {
         constexpr std::array<const char*, 3> kExpertProjection = {
             "w1", "w3", "w2"};
@@ -4550,6 +4642,9 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   bool batched_decode_ = false;
   std::string bmm_path_;
   std::string w4a8_path_;
+  std::string fp4_mate_dir_;
+  std::string fp4_m32_so_path_;
+  bool expert_format_explicit_ = false;
   std::string dense_prequant_path_;
   std::string mhc_path_;
   std::string mhc_dot_sinkhorn_path_;

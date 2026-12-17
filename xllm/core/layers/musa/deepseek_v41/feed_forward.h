@@ -123,13 +123,12 @@ class DeepseekV41Dense final {
     } else {
       CHECK(prequant_directory_.empty());
     }
-    static const bool enable_mate = util::get_bool_env("XLLM_DSV41_MATE_MUBIN_ENABLE", true);
+    const bool enable_mate = mate_mubin_enabled();
     static const std::string decode_prequant_dir = []() {
       const char* p = std::getenv("XLLM_DSV41_DECODE_PREQUANT_DIR");
       return (p != nullptr && p[0] != '\0') ? std::string(p) : std::string();
     }();
-    static const bool decode_bf16_dense =
-        util::get_bool_env("XLLM_DSV41_DECODE_BF16_DENSE", false);
+    const bool decode_bf16_dense = decode_bf16_dense_enabled();
     if (enable_mate && fp8_scale_.defined() && !prequant_directory_.empty() &&
         kernel::musa::deepseek_v41_dense_mate_available(prequant_directory_)) {
       // Hybrid Wave 2A: optionally preserve 32-block FP8 (or BF16) weights for
@@ -156,9 +155,16 @@ class DeepseekV41Dense final {
         weight_ = std::move(requantized->first);
         fp8_scale_ = std::move(requantized->second);
         mate_active_ = true;
+        if (hybrid_mate_dense_prefill_enabled()) {
+          LOG_FIRST_N(INFO, 2)
+              << "V41_HYBRID_MATE_DENSE_FP8_ACTIVE keep_bf16="
+              << decode_bf16_dense
+              << " min_rows=" << decode_dense_max_rows();
+        }
       }
     }
-    if (!mate_active_ && fp8_scale_.defined() && eager_bf16_dense_enabled() &&
+    if (!mate_active_ && fp8_scale_.defined() &&
+        (eager_bf16_dense_enabled() || hybrid_mate_dense_prefill_enabled()) &&
         (reinterpret_cast<uintptr_t>(weight_.data_ptr()) & 15) == 0) {
       c10::DeviceGuard guard(weight_.device());
       weight_ =
@@ -174,6 +180,41 @@ class DeepseekV41Dense final {
     }
   }
 
+  static bool hybrid_mate_dense_prefill_enabled() {
+    static const bool enabled =
+        util::get_bool_env("XLLM_DSV41_HYBRID_MATE_DENSE_PREFILL", false);
+    return enabled;
+  }
+
+  static bool mate_mubin_enabled() {
+    static const bool enabled =
+        hybrid_mate_dense_prefill_enabled() ||
+        util::get_bool_env("XLLM_DSV41_MATE_MUBIN_ENABLE", true);
+    return enabled;
+  }
+
+  static bool decode_bf16_dense_enabled() {
+    static const bool enabled =
+        util::get_bool_env("XLLM_DSV41_DECODE_BF16_DENSE", false) ||
+        util::get_bool_env("XLLM_DSV41_HYBRID_MATE_DENSE_KEEP_BF16", false);
+    return enabled;
+  }
+
+  static int64_t decode_dense_max_rows() {
+    static const int64_t v = []() -> int64_t {
+      if (const char* p = std::getenv("XLLM_DSV41_HYBRID_MATE_DENSE_MIN_ROWS");
+          p != nullptr && p[0] != '\0') {
+        return std::stoll(p);
+      }
+      if (const char* p = std::getenv("XLLM_DSV41_DECODE_DENSE_MAX_ROWS");
+          p != nullptr && p[0] != '\0') {
+        return std::stoll(p);
+      }
+      return int64_t{48};
+    }();
+    return v;
+  }
+
   static bool eager_bf16_dense_enabled() {
     static const bool enabled = []() {
       if (!util::get_bool_env("XLLM_DSV41_EAGER_BF16_DENSE_DROP_FP8", false)) {
@@ -183,7 +224,7 @@ class DeepseekV41Dense final {
       if (w5w != nullptr && w5w[0] == '0') {
         return false;
       }
-      if (util::get_bool_env("XLLM_DSV41_MATE_MUBIN_ENABLE", true)) {
+      if (mate_mubin_enabled()) {
         return false;
       }
       const int64_t sh_ov =
@@ -365,13 +406,10 @@ class DeepseekV41Dense final {
     // quantization), tiled at the carrier's 512-row limit. An asset tree
     // without a root manifest.json (the legacy static-shape exports) keeps
     // the m-dir tiling below.
-    static const int64_t decode_dense_max_rows = []() {
-      const char* p = std::getenv("XLLM_DSV41_DECODE_DENSE_MAX_ROWS");
-      return (p != nullptr && p[0] != '\0') ? std::stoll(p) : int64_t{48};
-    }();
+    const int64_t max_bf16_rows = decode_dense_max_rows();
     static const bool decode_bf16_skip_qdq =
         util::get_bool_env("XLLM_DSV41_DECODE_BF16_SKIP_QDQ", false);
-    if (rows <= decode_dense_max_rows && decode_bf16_.defined()) {
+    if (rows <= max_bf16_rows && decode_bf16_.defined()) {
       torch::Tensor act = flat;
       if (!decode_bf16_skip_qdq) {
         act = std::get<0>(kernel::musa::deepseek_v41_block32_qdq(flat));
@@ -522,7 +560,8 @@ class DeepseekV41SharedMlp final {
                                                      false,
                                                      fp8_scales[2],
                                                      prequant_directory);
-      if (DeepseekV41Dense::eager_bf16_dense_enabled()) {
+      if (DeepseekV41Dense::eager_bf16_dense_enabled() ||
+          DeepseekV41Dense::hybrid_mate_dense_prefill_enabled()) {
         gate_ = fp8_gate_->weight();
         up_ = fp8_up_->weight();
         down_ = fp8_down_->weight();
@@ -609,8 +648,13 @@ class DeepseekV41SharedMlp final {
     if (fp8_gate_ != nullptr) {
       static const bool shared_fused_swiglu =
           util::get_bool_env("XLLM_DSV41_SHARED_FUSED_SWIGLU", true);
+      const int64_t shared_mate_min =
+          (DeepseekV41Dense::hybrid_mate_dense_prefill_enabled() &&
+           DeepseekV41Dense::decode_bf16_dense_enabled())
+              ? DeepseekV41Dense::decode_dense_max_rows()
+              : int64_t{48};
       if (shared_fused_swiglu && fp8_gate_->mate_active() &&
-          fp8_up_->mate_active() && input.size(0) > 48) {
+          fp8_up_->mate_active() && input.size(0) > shared_mate_min) {
         const torch::Tensor flat = input.contiguous();
         const std::pair<torch::Tensor, torch::Tensor> quantized =
             kernel::musa::deepseek_v41_dense_mate_quantize(

@@ -12,6 +12,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <limits>
 
 #include <cstdlib>
+#include <mutex>
 #include <musa_runtime.h>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
@@ -69,6 +70,71 @@ torch::Tensor deepseek_v41_indexer_score(const torch::Tensor& query,
                 .clamp(0, committed)
                 .to(torch::kInt32)
                 .contiguous();
+  static const std::string bf16_indexer_so = []() {
+    const char* p = std::getenv("XLLM_DSV41_PREFILL_BF16_INDEXER_SO");
+    return (p != nullptr && p[0] != 0) ? std::string(p) : std::string();
+  }();
+  static const int64_t bf16_idx_min_q =
+      util::get_int_env("XLLM_DSV41_PREFILL_BF16_INDEXER_MIN_Q", 16);
+  static const int64_t bf16_idx_min_kv =
+      util::get_int_env("XLLM_DSV41_PREFILL_BF16_INDEXER_MIN_KV", 128);
+  if (!bf16_indexer_so.empty() && query.size(0) >= bf16_idx_min_q &&
+      query.size(0) <= 65535 && committed >= bf16_idx_min_kv) {
+    const int64_t q_len = query.size(0);
+    const int64_t aligned_q = ((q_len + 1) / 2) * 2;
+    const int64_t logits_stride = ((committed + 63) / 64) * 64;
+    torch::Tensor logits_storage = torch::empty(
+        {aligned_q, logits_stride}, query.options().dtype(torch::kFloat32));
+    {
+      static const ffi::Function bf16_mqa_fn =
+          get_function_from_file(bf16_indexer_so, "bf16_indexer_logits_out");
+      const torch::Tensor keys_valid = keys.narrow(0, 0, committed).contiguous();
+      const torch::Tensor w_f32 = weights.to(torch::kFloat32).contiguous();
+      const torch::Tensor ks =
+          torch::zeros({q_len}, query.options().dtype(torch::kInt32));
+      // Cache per-device all-ones kv_scale buffer (read-only) to avoid per-layer fill.
+      torch::Tensor kv_scale;
+      {
+        static std::mutex ones_mu;
+        static torch::Tensor ones_cache[16];
+        const int dev_idx = query.device().index();
+        std::lock_guard<std::mutex> lk(ones_mu);
+        if (!ones_cache[dev_idx].defined() ||
+            ones_cache[dev_idx].numel() < committed) {
+          const int64_t cap = std::max<int64_t>(committed, 32768);
+          ones_cache[dev_idx] = torch::ones(
+              {cap}, query.options().dtype(torch::kFloat32));
+        }
+        kv_scale = ones_cache[dev_idx].narrow(0, 0, committed);
+      }
+      TvmffiStreamGuard stream_guard(query.device());
+      bf16_mqa_fn(to_ffi_tensor(query),
+                  to_ffi_tensor(keys_valid),
+                  to_ffi_tensor(w_f32),
+                  to_ffi_tensor(ks),
+                  to_ffi_tensor(visible),
+                  to_ffi_tensor(kv_scale),
+                  to_ffi_tensor(logits_storage),
+                  true,
+                  int64_t{0});
+    }
+    LOG_FIRST_N(INFO, 4)
+        << "V41_PREFILL_BF16_INDEXER_MUTLASS_ACTIVE q=" << q_len
+        << " kv=" << committed << " stride=" << logits_stride;
+    if (aligned_q == q_len && logits_stride == keys.size(0) &&
+        committed == keys.size(0)) {
+      return logits_storage;
+    }
+    torch::Tensor output = torch::empty(
+        {q_len, keys.size(0)}, query.options().dtype(torch::kFloat32));
+    output.narrow(1, 0, committed)
+        .copy_(logits_storage.narrow(0, 0, q_len).narrow(1, 0, committed));
+    if (committed < keys.size(0)) {
+      output.narrow(1, committed, keys.size(0) - committed)
+          .fill_(-std::numeric_limits<float>::infinity());
+    }
+    return output;
+  }
   static const std::string mate_indexer_so = []() {
     const char* p = std::getenv("XLLM_DSV41_PREFILL_MATE_FP8_INDEXER_SO");
     return (p != nullptr && p[0] != 0) ? std::string(p) : std::string();

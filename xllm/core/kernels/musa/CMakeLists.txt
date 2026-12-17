@@ -212,6 +212,9 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/deepseek_v41_swa_decode_read.cu
   deepseek_v41/deepseek_v41_decoder_graph_inputs.cu
   deepseek_v41/deepseek_v41_fp4.cu
+  deepseek_v41/deepseek_v41_fp4_mate.cu
+  deepseek_v41/deepseek_v41_fp4_mate_gemm.cpp
+  deepseek_v41/deepseek_v41_megamhc.cpp
   deepseek_v41/deepseek_v41_partition_gemm.cpp
   deepseek_v41/deepseek_v41_w4a8.cu
   deepseek_v41/deepseek_v41_w4a8_gemm.cpp

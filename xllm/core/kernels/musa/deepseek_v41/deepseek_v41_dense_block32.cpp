@@ -27,7 +27,10 @@ SPDX-License-Identifier: Apache-2.0
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_aot_kernel.h"
+#include <tvm/ffi/extra/stl.h>
+
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "torch_musa/csrc/core/MUSAGuard.h"
 
 namespace xllm::kernel::musa {
@@ -55,6 +58,78 @@ constexpr std::array<const char*, 3> kMateGemmKernels = {
     "e4m3e4m3bf16bf16ssgemm_gm1_nt_tce_256_256x128B128_"
     "epilogue_group_block_128_persis_stage4_stable",
 };
+
+// Direct launcher for shipped MATE 0.2.7 gm1_nt FP8 block128 mubins under
+// FLASHINFER_OPS_PATH / MATE_MUBIN_DIR (avoids legacy xllm_mate_moe_contiguous
+// alias absent from runtime-dsv41-vlm-py312-4.3.10).
+torch::Tensor launch_mate_gm1_fp8(const torch::Tensor& input,
+                                  const torch::Tensor& input_scale,
+                                  const torch::Tensor& weights_3d,
+                                  const torch::Tensor& weight_scale_3d,
+                                  const torch::Tensor& tokens) {
+  static const bool mate_gm1_direct = []() {
+    const char* h = std::getenv("XLLM_DSV41_HYBRID_MATE_DENSE_PREFILL");
+    if (h != nullptr && h[0] == '1' && h[1] == '\0') return true;
+    const char* d = std::getenv("XLLM_DSV41_MATE_GM1_DIRECT");
+    if (d != nullptr && d[0] == '1' && d[1] == '\0') return true;
+    return false;
+  }();
+  if (!mate_gm1_direct) {
+    return contiguous_moe_gemm_fp8(
+        input, input_scale, weights_3d, weight_scale_3d, tokens, torch::kBFloat16);
+  }
+  const int64_t rows = input.size(0);
+  const int64_t n = weights_3d.size(1);
+  if (rows == 0 || n == 0) {
+    return torch::empty({rows, n}, input.options().dtype(torch::kBFloat16));
+  }
+  const int64_t tiles256 = ((rows + 255) / 256) * ((n + 255) / 256);
+  const int idx = (tiles256 >= 36) ? 0 : 1;
+  const char* name = kMateGemmKernels[idx];
+
+  static std::mutex fn_mu;
+  static std::array<std::optional<ffi::Function>, 3> fn_cache;
+  static std::array<std::string, 3> obj_cache;
+  const ffi::Function* fn_ptr = nullptr;
+  const std::string* obj_ptr = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(fn_mu);
+    if (!fn_cache[idx].has_value()) {
+      const char* ops = std::getenv("FLASHINFER_OPS_PATH");
+      const char* mubin = std::getenv("MATE_MUBIN_DIR");
+      CHECK(ops != nullptr && *ops != '\0' && mubin != nullptr &&
+            *mubin != '\0')
+          << "FLASHINFER_OPS_PATH and MATE_MUBIN_DIR must be set for MATE FP8 dense";
+      const std::string func_name = std::string("run_") + name;
+      const std::string so_path =
+          std::string(ops) + "/" + func_name + "/" + func_name + ".so";
+      obj_cache[idx] = std::string(mubin) + "/gemm/" + kMateGemmArtifactId +
+                       "/mubin/" + name + ".o";
+      fn_cache[idx] = get_function_from_file(so_path, func_name);
+    }
+    fn_ptr = &(*fn_cache[idx]);
+    obj_ptr = &obj_cache[idx];
+  }
+
+  torch::Tensor output =
+      torch::empty({rows, n}, input.options().dtype(torch::kBFloat16));
+  TvmffiStreamGuard stream_guard(input.device());
+  (*fn_ptr)(*obj_ptr,
+            to_ffi_tensor_view(input),
+            to_ffi_tensor_view(weights_3d),
+            to_ffi_tensor_view(output),
+            to_ffi_optional_tensor(std::optional<torch::Tensor>(input_scale)),
+            to_ffi_optional_tensor(
+                std::optional<torch::Tensor>(weight_scale_3d)),
+            /*scale_b1=*/to_ffi_optional_tensor(std::nullopt),
+            to_ffi_optional_tensor(std::optional<torch::Tensor>(tokens)),
+            /*signal=*/to_ffi_optional_tensor(std::nullopt),
+            /*output_scale=*/to_ffi_optional_tensor(std::nullopt),
+            /*num_target_mp=*/std::optional<int64_t>());
+  LOG_FIRST_N(INFO, 2) << "V41_HYBRID_MATE_GM1_DIRECT_ACTIVE rows=" << rows
+                       << " N=" << n << " kernel=" << name;
+  return output;
+}
 
 }  // namespace
 
@@ -321,12 +396,11 @@ torch::Tensor deepseek_v41_dense_mate_block32_quantized(
     }
     tokens = it->second;
   }
-  return contiguous_moe_gemm_fp8(quantized,
-                                 input_scale,
-                                 weight.unsqueeze(0),
-                                 weight_scale.unsqueeze(0),
-                                 tokens,
-                                 torch::kBFloat16);
+  return launch_mate_gm1_fp8(quantized,
+                             input_scale,
+                             weight.unsqueeze(0),
+                             weight_scale.unsqueeze(0),
+                             tokens);
 }
 
 torch::Tensor deepseek_v41_dense_mate_prequant_fp8(
@@ -362,12 +436,11 @@ torch::Tensor deepseek_v41_dense_mate_prequant_fp8(
     }
     tokens = it->second;
   }
-  return contiguous_moe_gemm_fp8(quantized,
-                                 input_scale,
-                                 weight.unsqueeze(0),
-                                 weight_scale.unsqueeze(0),
-                                 tokens,
-                                 torch::kBFloat16);
+  return launch_mate_gm1_fp8(quantized,
+                             input_scale,
+                             weight.unsqueeze(0),
+                             weight_scale.unsqueeze(0),
+                             tokens);
 }
 
 torch::Tensor deepseek_v41_dense_mate_grouped_prequant_fp8(
@@ -408,12 +481,11 @@ torch::Tensor deepseek_v41_dense_mate_grouped_prequant_fp8(
     }
     tokens = it->second;
   }
-  return contiguous_moe_gemm_fp8(quantized,
-                                 input_scale,
-                                 weight,
-                                 weight_scale,
-                                 tokens,
-                                 torch::kBFloat16)
+  return launch_mate_gm1_fp8(quantized,
+                             input_scale,
+                             weight,
+                             weight_scale,
+                             tokens)
       .view({groups, rows, weight.size(1)});
 }
 
@@ -483,12 +555,11 @@ torch::Tensor deepseek_v41_dense_mate_grouped_fp8(
     }
     tokens = it->second;
   }
-  return contiguous_moe_gemm_fp8(quantized,
-                                 input_scale,
-                                 weight,
-                                 weight_scale,
-                                 tokens,
-                                 torch::kBFloat16)
+  return launch_mate_gm1_fp8(quantized,
+                             input_scale,
+                             weight,
+                             weight_scale,
+                             tokens)
       .view({groups, rows, weight.size(1)});
 }
 
