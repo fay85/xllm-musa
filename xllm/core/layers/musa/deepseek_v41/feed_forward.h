@@ -206,6 +206,44 @@ class DeepseekV41Dense final {
     return enabled;
   }
 
+  void enable_rowwise_fp8_scaled_mm() {
+    if (rowwise_fp8_active_ || mate_active_ || fp8_scale_.defined() ||
+        !weight_.defined() || weight_.scalar_type() != torch::kBFloat16) {
+      return;
+    }
+    if ((weight_.size(0) % 16) != 0 || (weight_.size(1) % 16) != 0) {
+      return;
+    }
+    c10::DeviceGuard guard(weight_.device());
+    n_rows_ = weight_.size(0);
+    k_cols_ = weight_.size(1);
+    torch::Tensor wf = weight_.to(torch::kFloat32);
+    torch::Tensor sc =
+        (std::get<0>(wf.abs().max(/*dim=*/1, /*keepdim=*/true)) / 448.0f)
+            .clamp_min(1.0e-12f);
+    torch::Tensor q =
+        (wf / sc).clamp(-448.0f, 448.0f).to(torch::kFloat8_e4m3fn).contiguous();
+    w_fp8_t_ = q.t();
+    w_col_scale_ = sc.t().contiguous();
+    weight_ = torch::Tensor{};
+    rowwise_fp8_active_ = true;
+    LOG_FIRST_N(INFO, 4) << "V41_MK_DENSE_ROWWISE_FP8_READY N=" << n_rows_
+                         << " K=" << k_cols_;
+  }
+
+  bool rowwise_fp8_active() const { return rowwise_fp8_active_; }
+
+  torch::Tensor forward_rowwise_fp8_prequant(const torch::Tensor& xf,
+                                             const torch::Tensor& xs,
+                                             int64_t valid_rows) const {
+    CHECK(rowwise_fp8_active_);
+    torch::DeviceGuard guard(xf.device());
+    torch::Tensor out = at::_scaled_mm(
+        xf, w_fp8_t_, xs, w_col_scale_,
+        std::nullopt, std::nullopt, torch::kBFloat16);
+    return (valid_rows < out.size(0)) ? out.narrow(0, 0, valid_rows) : out;
+  }
+
   void reset_bf16_weight(torch::Tensor weight) {
     CHECK(!fp8_scale_.defined());
     CHECK(weight.defined() && weight.is_contiguous());
@@ -226,9 +264,26 @@ class DeepseekV41Dense final {
 
   torch::Tensor forward(const torch::Tensor& input) const {
     CHECK(input.defined());
-    CHECK_EQ(input.device(), weight_.device());
     CHECK_EQ(input.scalar_type(), torch::kBFloat16);
     CHECK_GE(input.dim(), 2);
+    if (rowwise_fp8_active_) {
+      CHECK_EQ(input.device(), w_fp8_t_.device());
+      CHECK_EQ(input.size(-1), k_cols_);
+      torch::DeviceGuard guard(input.device());
+      std::vector<int64_t> shape = input.sizes().vec();
+      shape.back() = n_rows_;
+      if (input.numel() == 0) {
+        return torch::empty(shape, input.options());
+      }
+      const torch::Tensor flat = input.reshape({-1, k_cols_});
+      const int64_t rows = flat.size(0);
+      auto [xf, xs] = kernel::musa::v13_mk_bf16_to_rowwise_fp8_pad16(flat);
+      torch::Tensor out = at::_scaled_mm(
+          xf, w_fp8_t_, xs, w_col_scale_,
+          std::nullopt, std::nullopt, torch::kBFloat16);
+      return out.narrow(0, 0, rows).reshape(shape);
+    }
+    CHECK_EQ(input.device(), weight_.device());
     CHECK_EQ(input.size(-1), weight_.size(1));
     torch::DeviceGuard guard(input.device());
     if (fp8_scale_.defined()) {
@@ -403,6 +458,11 @@ class DeepseekV41Dense final {
   torch::Tensor decode_weight_;
   torch::Tensor decode_scale_;
   torch::Tensor decode_bf16_;
+  bool rowwise_fp8_active_ = false;
+  int64_t n_rows_ = 0;
+  int64_t k_cols_ = 0;
+  torch::Tensor w_fp8_t_;
+  torch::Tensor w_col_scale_;
 };
 
 // Shared/dense expert with BF16 or explicit FP8 projections. Both paths use
@@ -479,11 +539,68 @@ class DeepseekV41SharedMlp final {
   const torch::Tensor& up_weight() const { return up_; }
   const torch::Tensor& down_weight() const { return down_; }
 
+  void enable_rowwise_fp8_scaled_mm() {
+    if (rowwise_fp8_active_ ||
+        !gate_.defined() || !up_.defined() || !down_.defined() ||
+        gate_.scalar_type() != torch::kBFloat16 ||
+        up_.scalar_type() != torch::kBFloat16 ||
+        down_.scalar_type() != torch::kBFloat16) {
+      return;
+    }
+    if ((gate_.size(0) % 16) != 0 || (gate_.size(1) % 16) != 0) {
+      return;
+    }
+    c10::DeviceGuard guard(gate_.device());
+    k_cols_ = gate_.size(1);
+    inter_dim_ = gate_.size(0);
+    auto quant_col_fp8 = [](const torch::Tensor& w_bf16) {
+      torch::Tensor wf = w_bf16.to(torch::kFloat32);
+      torch::Tensor sc =
+          (std::get<0>(wf.abs().max(/*dim=*/1, /*keepdim=*/true)) / 448.0f)
+              .clamp_min(1.0e-12f);
+      torch::Tensor q =
+          (wf / sc).clamp(-448.0f, 448.0f).to(torch::kFloat8_e4m3fn).contiguous();
+      return std::make_pair(q.t(), sc.t().contiguous());
+    };
+    torch::Tensor gu = torch::cat({gate_, up_}, 0).contiguous();
+    std::tie(gu_fp8_t_, gu_col_scale_) = quant_col_fp8(gu);
+    std::tie(dn_fp8_t_, dn_col_scale_) = quant_col_fp8(down_);
+    gate_ = torch::Tensor{};
+    up_ = torch::Tensor{};
+    down_ = torch::Tensor{};
+    packed_gate_up_ = torch::Tensor{};
+    fp8_gate_.reset();
+    fp8_up_.reset();
+    fp8_down_.reset();
+    rowwise_fp8_active_ = true;
+    LOG_FIRST_N(INFO, 2) << "V41_MK_SHARED_ROWWISE_FP8_READY K=" << k_cols_
+                         << " inter=" << inter_dim_;
+  }
+
   torch::Tensor forward(const torch::Tensor& input) const {
     CHECK(input.defined());
-    CHECK_EQ(input.device(), gate_.device());
     CHECK_EQ(input.scalar_type(), torch::kBFloat16);
     CHECK_EQ(input.dim(), 2);
+    if (rowwise_fp8_active_) {
+      CHECK_EQ(input.device(), gu_fp8_t_.device());
+      CHECK_EQ(input.size(1), k_cols_);
+      torch::DeviceGuard guard(input.device());
+      if (input.size(0) == 0) {
+        return torch::empty_like(input);
+      }
+      const int64_t rows = input.size(0);
+      auto [xf, xs] = kernel::musa::v13_mk_bf16_to_rowwise_fp8_pad16(input);
+      torch::Tensor gu = at::_scaled_mm(
+          xf, gu_fp8_t_, xs, gu_col_scale_,
+          std::nullopt, std::nullopt, torch::kBFloat16);
+      auto [af, as] = kernel::musa::v13_mk_swiglu_rowwise_fp8_pad16(
+          gu, rows, limit_);
+      torch::Tensor out = at::_scaled_mm(
+          af, dn_fp8_t_, as, dn_col_scale_,
+          std::nullopt, std::nullopt, torch::kBFloat16);
+      return out.narrow(0, 0, rows);
+    }
+    CHECK_EQ(input.device(), gate_.device());
     CHECK_EQ(input.size(1), gate_.size(1));
     torch::DeviceGuard guard(input.device());
     if (input.size(0) == 0) {
@@ -571,6 +688,13 @@ class DeepseekV41SharedMlp final {
   double limit_;
   bool original_fp8_activation_;
   bool verify_skinny_projection_;
+  bool rowwise_fp8_active_ = false;
+  int64_t k_cols_ = 0;
+  int64_t inter_dim_ = 0;
+  torch::Tensor gu_fp8_t_;
+  torch::Tensor gu_col_scale_;
+  torch::Tensor dn_fp8_t_;
+  torch::Tensor dn_col_scale_;
 };
 
 // Small-M original-FP4 routed expert. No Python forward is called here.
@@ -972,8 +1096,10 @@ class DeepseekV41Gate final {
         util::get_bool_env("XLLM_DSV41_DECODE_FUSED_GATE_VBIAS", true);
     if (fused_mate_gate_vbias && weight_bf16_.defined() &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) > 0 && input.size(0) <= 128 &&
-        use_bf16_fp32_projection_ && !use_simt_projection_) {
+        input.size(0) > 0 && !use_simt_projection_ &&
+        ((use_bf16_fp32_projection_ && input.size(0) <= 128) ||
+         (prefill_bf16_fp32_projection_ && input.size(0) > 128 &&
+          input.size(0) <= 8192))) {
       torch::Tensor logits;
       {
         kernel::musa::TvmffiStreamGuard stream_guard(input.device());

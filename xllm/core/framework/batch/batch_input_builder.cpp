@@ -22,11 +22,16 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "core/util/suffix_tree.h"
 
 #include "common/global_flags.h"
 #include "common/metrics.h"
@@ -1161,7 +1166,7 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
         }();
         static const int32_t w8m_min_m = []() {
           const char* e = std::getenv("XLLM_DSV41_W8M_SUFFIX_MIN_MATCH");
-          return (e && e[0]) ? std::max(3, std::atoi(e)) : 3;
+          return (e && e[0]) ? std::max(2, std::atoi(e)) : 3;
         }();
         static const bool ng_w8m_suf_on = []() {
           const char* e = std::getenv("XLLM_DSV41_NONGREEDY_W8M_SUFFIX");
@@ -1173,10 +1178,143 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
         if (ng_w8m_suf_on || has_any_greedy_seq_) {
           int32_t buf[16];
           const int32_t k_clamped = std::min<int32_t>(16, w8m_k);
+          int32_t local_hit = 0;
           if (seq_greedy || ng_w8m_suf_on) {
-            (void)sequence->speculate_local_suffix(k_clamped, w8m_min_m, buf);
+            local_hit =
+                sequence->speculate_local_suffix(k_clamped, w8m_min_m, buf);
           } else {
             for (int32_t i = 0; i < k_clamped; ++i) buf[i] = -1;
+          }
+          // Wave 11.2: General-purpose ArcticInference response-only bounded LRU SuffixTree
+          // fallback on master (zero prompt leakage, 100% TP=8 lockstep safe via SHM, 100% lossless).
+          static const bool mk_resp_suf_en = []() {
+            const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+          }();
+          if (mk_resp_suf_en) {
+            static const int32_t mk_resp_max_seqs = []() {
+              const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX_MAX_SEQS");
+              return (e && e[0]) ? std::max(16, std::atoi(e)) : 512;
+            }();
+            static const int32_t mk_resp_min_match = []() {
+              const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX_MIN_MATCH");
+              return (e && e[0]) ? std::max(2, std::atoi(e)) : 3;
+            }();
+            static const float mk_resp_min_prob = []() {
+              const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX_MIN_PROB");
+              return (e && e[0]) ? std::strtof(e, nullptr) : 0.20f;
+            }();
+            static const float mk_resp_max_factor = []() {
+              const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX_MAX_FACTOR");
+              return (e && e[0]) ? std::strtof(e, nullptr) : 3.0f;
+            }();
+            static const bool mk_resp_use_bos = []() {
+              const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX_BOS");
+              return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+            }();
+            static const bool mk_resp_bos2 = []() {
+              const char* e = std::getenv("XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX_BOS2");
+              return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+            }();
+            constexpr int32_t kRespBosSentinel = 0x7FFFFFFE;
+            struct GlobalRespSuffixState {
+              std::mutex mu;
+              SuffixTree tree{64};
+              int32_t next_id = 1;
+              struct ReqEntry {
+                int32_t seq_id = 0;
+                size_t ingested_gen = 0;
+              };
+              std::unordered_map<std::string, ReqEntry> reqs;
+              std::deque<std::string> fifo;
+              int64_t queries = 0;
+              int64_t hits = 0;
+            };
+            static GlobalRespSuffixState g_resp_suf;
+            const size_t p_len = sequence->num_prompt_tokens();
+            const size_t n_valid = sequence->num_valid_tokens();
+            if (n_valid > p_len) {
+              const size_t gen_len = n_valid - p_len;
+              const std::string& rid = sequence->request_id();
+              std::lock_guard<std::mutex> lk(g_resp_suf.mu);
+              auto it = g_resp_suf.reqs.find(rid);
+              if (it == g_resp_suf.reqs.end()) {
+                while (static_cast<int32_t>(g_resp_suf.fifo.size()) >= mk_resp_max_seqs) {
+                  const std::string& old_rid = g_resp_suf.fifo.front();
+                  auto oit = g_resp_suf.reqs.find(old_rid);
+                  if (oit != g_resp_suf.reqs.end()) {
+                    g_resp_suf.tree.remove(oit->second.seq_id);
+                    g_resp_suf.reqs.erase(oit);
+                  }
+                  g_resp_suf.fifo.pop_front();
+                }
+                const int32_t sid = g_resp_suf.next_id++;
+                auto [ins_it, _] = g_resp_suf.reqs.emplace(rid, GlobalRespSuffixState::ReqEntry{sid, 0});
+                g_resp_suf.fifo.push_back(rid);
+                it = ins_it;
+                if (mk_resp_use_bos) {
+                  g_resp_suf.tree.append(sid, kRespBosSentinel);
+                }
+              }
+              auto& ent = it->second;
+              if (gen_len > ent.ingested_gen) {
+                std::vector<int32_t> delta;
+                delta.reserve(gen_len - ent.ingested_gen);
+                for (size_t gi = ent.ingested_gen; gi < gen_len; ++gi) {
+                  const int32_t tk = token_ids[p_len + gi];
+                  if (tk >= 0) delta.push_back(tk);
+                }
+                if (!delta.empty()) {
+                  g_resp_suf.tree.extend(ent.seq_id, std::span<const int32_t>(delta.data(), delta.size()));
+                }
+                ent.ingested_gen = gen_len;
+              }
+              if (local_hit <= 0) {
+                ++g_resp_suf.queries;
+                const size_t ctx_take = std::min<size_t>(gen_len, 63);
+                int32_t ctx_buf[64];
+                size_t ctx_n = 0;
+                if (mk_resp_use_bos && gen_len <= 63) {
+                  ctx_buf[ctx_n++] = kRespBosSentinel;
+                }
+                for (size_t gi = gen_len - ctx_take; gi < gen_len; ++gi) {
+                  const int32_t tk = token_ids[p_len + gi];
+                  if (tk >= 0) ctx_buf[ctx_n++] = tk;
+                }
+                const bool is_bos2_start =
+                    mk_resp_use_bos && mk_resp_bos2 && gen_len == 1 && ctx_n == 2;
+                const int32_t eff_min_match =
+                    is_bos2_start ? 2 : mk_resp_min_match;
+                const float eff_min_prob =
+                    is_bos2_start ? std::max(mk_resp_min_prob, 0.35f) : mk_resp_min_prob;
+                if (static_cast<int32_t>(ctx_n) >= eff_min_match) {
+                  Draft d = g_resp_suf.tree.speculate(
+                      std::span<const int32_t>(ctx_buf, ctx_n),
+                      k_clamped,
+                      mk_resp_max_factor,
+                      /*max_spec_offset=*/0.0f,
+                      eff_min_prob,
+                      /*use_tree_spec=*/false);
+                  if (d.match_len >= eff_min_match && !d.token_ids.empty()) {
+                    int32_t out_n = 0;
+                    for (size_t j = 0; j < d.token_ids.size() && out_n < k_clamped; ++j) {
+                      const int32_t dt = d.token_ids[j];
+                      if (dt >= 0 && dt != kRespBosSentinel) {
+                        buf[out_n++] = dt;
+                      } else {
+                        break;
+                      }
+                    }
+                    if (out_n > 0) {
+                      ++g_resp_suf.hits;
+                      LOG_FIRST_N(INFO, 4) << "V41_MK_GLOBAL_RESP_SUFFIX_HIT match_len="
+                                           << d.match_len << " out_n=" << out_n
+                                           << " score=" << d.score;
+                    }
+                  }
+                }
+              }
+            }
           }
           state.local_suffix_draft_tokens.insert(
               state.local_suffix_draft_tokens.end(), buf, buf + k_clamped);

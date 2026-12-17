@@ -53,6 +53,9 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
   // Returns one `[2 + h * (w + 1), projection_dim]` tensor per image.
   std::vector<torch::Tensor> encode(const torch::Tensor& pixels,
                                     const torch::Tensor& image_grid) const;
+  std::vector<torch::Tensor> encode_images(
+      const std::vector<torch::Tensor>& pixel_list,
+      const torch::Tensor& image_grid) const;
 
   // Single-image convenience entry point matching the reference signature.
   torch::Tensor forward(const torch::Tensor& patches,
@@ -135,6 +138,17 @@ class DeepseekV41VisionImpl final : public torch::nn::Module {
       const std::vector<std::pair<int64_t, int64_t>>& grids) const;
   mutable bool tp2_weights_ready_ = false;
   mutable std::vector<Tp2LayerWeights> tp2_layers_;
+  struct VitFp8LayerWeights {
+    torch::Tensor wqkv_fp8_t;
+    torch::Tensor wqkv_sc;
+    torch::Tensor w1_fp8_t;
+    torch::Tensor w1_sc;
+    torch::Tensor w2_fp8_t;
+    torch::Tensor w2_sc;
+  };
+  void ensure_vit_fp8_weights_locked() const;
+  mutable bool vit_fp8_ready_ = false;
+  mutable std::vector<VitFp8LayerWeights> vit_fp8_layers_;
 
   ModelArgs args_;
   torch::TensorOptions options_;

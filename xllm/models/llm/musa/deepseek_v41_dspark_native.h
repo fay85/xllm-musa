@@ -331,6 +331,37 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                   << " fused_markov=" << (params.sampling.has_value() ? 1 : 0);
         (void)forward(tokens, positions, kv_caches, params);
       }
+      // Wave 3.5: Precapture non-greedy wide Markov tree DraftGraph variants (B=1,2->var3 Q=16; B=3,4->var4 Q=12)
+      static const bool mk_ng_wide_precap =
+          util::get_bool_env("XLLM_DSV41_MK_NG_WIDE_TREE", false);
+      if (mk_ng_wide_precap && draft_custom_allreduce_ && markov_head_shard_.defined() && tp_group_ != nullptr) {
+        for (int64_t b = 1; b <= 4; ++b) {
+          const int32_t wvar = (b <= 2) ? 3 : 4;
+          const int64_t qk = 5;
+          ModelInputParams params;
+          params.execution_batch.num_reqs = static_cast<int32_t>(b);
+          params.meta.num_sequences = static_cast<int32_t>(b);
+          params.meta.is_graph_warmup = true;
+          params.use_dflash_proposal_attention = true;
+          params.attention.host.q_seq_lens.push_back(0);
+          params.attention.host.kv_seq_lens.push_back(0);
+          for (int64_t r = 1; r <= b; ++r) {
+            params.attention.host.q_seq_lens.push_back(static_cast<int32_t>(r * qk));
+            params.attention.host.kv_seq_lens.push_back(static_cast<int32_t>(r * qk));
+          }
+          params.multi_block_tables.emplace_back(torch::zeros({b, cols}, torch::kInt32));
+          ModelSamplingInput dummy_sampling;
+          dummy_sampling.parameters.all_greedy_sample = true;
+          dummy_sampling.parameters.return_probs = false;
+          dummy_sampling.return_confidence = false;
+          params.sampling = std::move(dummy_sampling);
+          const torch::Tensor tokens = torch::zeros({b * qk}, options_.dtype(torch::kInt32));
+          const torch::Tensor positions = torch::arange(0, qk, options_.dtype(torch::kInt32)).repeat({b});
+          kernel::musa::v13_mk_dspark_wide_variant_tls() = wvar;
+          (void)forward(tokens, positions, kv_caches, params);
+          kernel::musa::v13_mk_dspark_wide_variant_tls() = 0;
+        }
+      }
     }
     // Wave 6D-2: Matching opt-in DraftGraph pre-capture for B=1,2 at clamped long table_cols {512, 896}.
     static const bool w6_precap_long_b12 =
@@ -769,10 +800,129 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             active_reqs <= w9_gated_max_b && (active_reqs * 10 <= 128);
         const int64_t w9_p2_extra =
             (active_reqs <= w8x_gated_k9_max_b) ? int64_t{4} : int64_t{2};
+        const int32_t mk_wide_var = kernel::musa::v13_mk_dspark_wide_variant_tls();
+        const bool do_mk_wide =
+            (mk_wide_var == 3 || mk_wide_var == 4) && per_req_q == 5 &&
+            active_reqs >= 1 && active_reqs <= 4;
         auto fused_fn = [&](const layer::DeepseekV41DraftInputs& graph_in) {
+          if (do_mk_wide) {
+            torch::Tensor h = model_->forward_batched(
+                graph_in.tokens, graph_in.positions, graph_in.caches,
+                graph_in.table, active_prev_contexts, graph_in.previous_context);
+            const bool is_q16 = (mk_wide_var == 3);
+            const int64_t out_cols = is_q16 ? int64_t{15} : int64_t{11};
+            torch::Tensor prev_root = graph_in.tokens.view({active_reqs, per_req_q})
+                                          .select(1, 0).clone();
+            torch::Tensor out_ids = torch::empty(
+                {active_reqs, out_cols},
+                torch::TensorOptions().dtype(torch::kInt64).device(h.device()));
+            torch::Tensor packed4 = torch::empty(
+                {active_reqs, 8},
+                torch::TensorOptions().dtype(torch::kInt32).device(h.device()));
+            torch::Tensor packed1 = torch::empty(
+                {active_reqs, 4},
+                torch::TensorOptions().dtype(torch::kInt32).device(h.device()));
+            torch::Tensor top4_d0 = torch::empty(
+                {active_reqs, 4},
+                torch::TensorOptions().dtype(torch::kInt64).device(h.device()));
+            torch::Tensor top4_d1 = torch::empty(
+                {active_reqs, 4},
+                torch::TensorOptions().dtype(torch::kInt64).device(h.device()));
+            const torch::Tensor local_logits =
+                model_->logits_local(h).view({active_reqs, per_req_q, -1});
+            auto run_top4 = [&](int64_t k_idx, const torch::Tensor& pv, torch::Tensor& dst4) {
+              kernel::musa::v13_mk_dspark_markov_local_pack_top4(
+                  local_logits.select(1, k_idx), pv, markov_embed_,
+                  markov_head_shard_, markov_vocab_offset_, markov_fp32_logits_,
+                  packed4);
+              torch::Tensor g;
+              if (auto cag = xllm::musa_allgather_custom(tp_group_, packed4)) {
+                g = cag->view({world, active_reqs, 8});
+              } else {
+                g = tp_group_->allgather_base_sync(packed4).view({world, active_reqs, 8});
+              }
+              kernel::musa::v13_mk_dspark_reduce_tp_top4_packed(g, dst4);
+            };
+            auto run_arg1 = [&](int64_t k_idx, torch::Tensor& pv, int64_t dst_col) {
+              kernel::musa::v13_dspark_markov_local_pack_argmax(
+                  local_logits.select(1, k_idx), pv, markov_embed_,
+                  markov_head_shard_, markov_vocab_offset_, markov_fp32_logits_,
+                  packed1);
+              if (!xllm::musa_allgather_argmax_custom(
+                      tp_group_, packed1, pv, out_ids, dst_col)) {
+                torch::Tensor g;
+                if (auto cag = xllm::musa_allgather_custom(tp_group_, packed1)) {
+                  g = cag->view({world, active_reqs, 4});
+                } else {
+                  g = tp_group_->allgather_base_sync(packed1).view({world, active_reqs, 4});
+                }
+                kernel::musa::v13_dspark_reduce_tp_argmax_packed(g, pv, out_ids, dst_col);
+              }
+            };
+            // k=0: top4 from root -> a0(0), b0(5), c0(7), [d0(9)]
+            run_top4(0, prev_root, top4_d0);
+            torch::Tensor p_a0 = top4_d0.select(1, 0).contiguous();
+            torch::Tensor p_b0 = top4_d0.select(1, 1).contiguous();
+            torch::Tensor p_c0 = top4_d0.select(1, 2).contiguous();
+            out_ids.select(1, 0).copy_(p_a0);
+            out_ids.select(1, 5).copy_(p_b0);
+            out_ids.select(1, 7).copy_(p_c0);
+            torch::Tensor p_d0;
+            if (is_q16) {
+              p_d0 = top4_d0.select(1, 3).contiguous();
+              out_ids.select(1, 9).copy_(p_d0);
+            }
+            // k=1 from a0: top4 -> a1(1), a1b(9 or 11), [a1c(13)]
+            run_top4(1, p_a0, top4_d1);
+            torch::Tensor p_main = top4_d1.select(1, 0).contiguous();
+            torch::Tensor p_a1b = top4_d1.select(1, 1).contiguous();
+            out_ids.select(1, 1).copy_(p_main);
+            const int64_t a1b_col = is_q16 ? 11 : 9;
+            out_ids.select(1, a1b_col).copy_(p_a1b);
+            torch::Tensor p_a1c;
+            if (is_q16) {
+              p_a1c = top4_d1.select(1, 2).contiguous();
+              out_ids.select(1, 13).copy_(p_a1c);
+            }
+            // Main chain k=2,3,4 -> a2(2), a3(3), a4(4)
+            run_arg1(2, p_main, 2);
+            run_arg1(3, p_main, 3);
+            run_arg1(4, p_main, 4);
+            // Depth-0 continuations (k=1): b1(6), c1(8), [d1(10)]
+            run_arg1(1, p_b0, 6);
+            run_arg1(1, p_c0, 8);
+            if (is_q16) {
+              run_arg1(1, p_d0, 10);
+            }
+            // Depth-1 continuations (k=2): a1b1(10 or 12), [a1c1(14)]
+            run_arg1(2, p_a1b, a1b_col + 1);
+            if (is_q16) {
+              run_arg1(2, p_a1c, 14);
+            }
+            LOG_FIRST_N(INFO, 4) << "V41_MK_NG_WIDE_DRAFT_ACTIVE B=" << active_reqs
+                                 << " out_cols=" << out_cols << " var=" << mk_wide_var;
+            return out_ids;
+          }
+          static const bool mk_deep_prof_dr =
+              util::get_bool_env("XLLM_V41_MK_DEEP_PROF", false);
+          static int mk_dr_prof_cnt = 0;
+          const auto dr_cur_s = c10::musa::getCurrentMUSAStream(graph_in.tokens.get_device());
+          musaStreamCaptureStatus dr_cap_st = musaStreamCaptureStatusNone;
+          const bool do_dr_prof = mk_deep_prof_dr &&
+              (tp_group_ == nullptr || tp_group_->rank() == 0) &&
+              mk_dr_prof_cnt < 20 &&
+              (musaStreamIsCapturing(dr_cur_s.stream(), &dr_cap_st) == musaSuccess &&
+               dr_cap_st == musaStreamCaptureStatusNone);
+          auto dr_now_us = []() -> double {
+            return std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+          };
+          double dr_t0 = 0.0, dr_t1 = 0.0, dr_t2 = 0.0;
+          if (do_dr_prof) { dr_cur_s.synchronize(); dr_t0 = dr_now_us(); }
           torch::Tensor h = model_->forward_batched(
               graph_in.tokens, graph_in.positions, graph_in.caches,
               graph_in.table, active_prev_contexts, graph_in.previous_context);
+          if (do_dr_prof) { dr_cur_s.synchronize(); dr_t1 = dr_now_us(); }
           // W8R_DSPARK_TREE_2B_8COL_GRAPH: emit [active_reqs, 8] = [a0..a4, b0, b1, low_conf]
           static const bool w8o_tree_2b =
               util::get_bool_env("XLLM_DSV41_W8O_TREE_2B", false);
@@ -839,8 +989,11 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           const bool do_w10a_hybrid_q10 = do_tree_2b && !do_w9m_hybrid &&
               w10a_hyb_q10_max_b > 0 && active_reqs <= w10a_hyb_q10_max_b &&
               (active_reqs * 10 <= 128);
-          const bool do_tree_3b = do_tree_2b && !do_w10a_hybrid_q10 && !do_w9m_hybrid && w9r_tree3b_en &&
-              active_reqs >= w9r_q10_min_b && active_reqs <= w9r_q10_max_b;
+          const bool force_ng_t3b_q10 = (mk_wide_var == 6 && per_req_q == 5 && active_reqs <= 4);
+          const bool force_ng_w10e_q10 = (mk_wide_var == 7 && per_req_q == 7 && active_reqs <= 4);
+          const bool do_tree_3b = (force_ng_t3b_q10 && w8o_tree_2b && !do_chained) ||
+              (do_tree_2b && !do_w10a_hybrid_q10 && !do_w9m_hybrid && w9r_tree3b_en &&
+               active_reqs >= w9r_q10_min_b && active_reqs <= w9r_q10_max_b);
           static const int64_t w10d_lin_q7_max_b = []() {
             const char* e = std::getenv("XLLM_DSV41_W10D_1PASS_LINEAR_Q7_MAX_B");
             return (e && e[0]) ? std::stoll(e) : int64_t{0};
@@ -880,13 +1033,19 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             const char* e = std::getenv("XLLM_DSV41_W10E_T1_Q6_MARGIN");
             return (e && e[0]) ? std::strtof(e, nullptr) : 1.5f;
           }();
+          static const bool mk_ng_t2l_draft =
+              util::get_bool_env("XLLM_DSV41_MK_NG_TREE2L", true);
           const bool do_w10e_tree_2l =
-              w10e_tree_2l_en && w8o_tree_2b && !do_chained &&
-              (per_req_q == 5 || per_req_q == 7) &&
-              active_reqs >= w10e_tree_2l_min_b &&
-              active_reqs <= w10e_tree_2l_max_b;
+              !force_ng_t3b_q10 && (force_ng_w10e_q10 || (w10e_tree_2l_en && w8o_tree_2b && !do_chained &&
+              ((per_req_q == 5 &&
+                active_reqs >= (mk_ng_t2l_draft ? int64_t{1} : w10e_tree_2l_min_b) &&
+                active_reqs <= w10e_tree_2l_max_b) ||
+               (per_req_q == 7 &&
+                active_reqs >= w10e_tree_2l_min_b &&
+                active_reqs <= w10e_tree_2l_max_b))));
+          const bool force_ng_w10c = (mk_wide_var == 5 && per_req_q == 7 && active_reqs <= 4);
           const bool do_w10d_1pass_lin =
-              !do_w10e_tree_2l && !do_chained &&
+              !force_ng_t3b_q10 && !force_ng_w10e_q10 && !force_ng_w10c && !do_w10e_tree_2l && !do_chained &&
               ((per_req_q == 7 && w10d_lin_q7_max_b > 0 && active_reqs <= w10d_lin_q7_max_b && (active_reqs * 8 <= 128)) ||
                (per_req_q == 9 && w10d_lin_q9_max_b > 0 && active_reqs <= w10d_lin_q9_max_b && (active_reqs * 10 <= 128)) ||
                (per_req_q == 5 && w10d_lin_q5_min_b > 0 && active_reqs >= w10d_lin_q5_min_b));
@@ -899,9 +1058,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             return (e && e[0]) ? std::strtof(e, nullptr) : 1.0f;
           }();
           const bool do_w10c_1pass_hyb_q8 =
-              !do_w10d_1pass_lin && w8o_tree_2b && !do_chained && per_req_q == 7 &&
-              w10c_1pass_hyb_max_b > 0 && active_reqs <= w10c_1pass_hyb_max_b &&
-              (active_reqs * 8 <= 128);
+              (force_ng_w10c && w8o_tree_2b && !do_chained && (active_reqs * 8 <= 128)) ||
+              (!do_w10d_1pass_lin && w8o_tree_2b && !do_chained && per_req_q == 7 &&
+               w10c_1pass_hyb_max_b > 0 && active_reqs <= w10c_1pass_hyb_max_b &&
+               (active_reqs * 8 <= 128));
           const bool do_w9y_hybrid_q8 = !do_w10d_1pass_lin && do_tree_2b && !do_w10a_hybrid_q10 && !do_tree_3b && !do_w9m_hybrid &&
               w9y_hyb_q8_max_b > 0 && active_reqs <= w9y_hyb_q8_max_b &&
               active_reqs <= w9s_q8_max_b_g && (active_reqs * 8 <= 128);
@@ -929,6 +1089,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
               torch::TensorOptions().dtype(torch::kInt32).device(h.device()));
           const torch::Tensor local_logits =
               model_->logits_local(h).view({active_reqs, per_req_q, -1});
+          if (do_dr_prof) { dr_cur_s.synchronize(); dr_t2 = dr_now_us(); }
           // Wave 10E: 1-Pass Exact-Conditioned 2-Leaf Dynamic Tree (k=0,1 top2 -> b0@col5, b1_d1@col6; k=2..q-1 fused argmax!)
           if (do_w10e_tree_2l) {
             const float eff_t0 = (per_req_q == 5) ? w10e_t0_q6_margin : w10e_t0_margin;
@@ -979,6 +1140,17 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                 kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, prev_buf, out_ids, dst_col);
               }
             }
+            if (do_dr_prof) {
+              dr_cur_s.synchronize();
+              const double dr_t3 = dr_now_us();
+              ++mk_dr_prof_cnt;
+              LOG(INFO) << "V41_MK_PROF_DRAFT mode=tree2l B=" << active_reqs
+                        << " q=" << per_req_q
+                        << " layers3_us=" << (dr_t1 - dr_t0)
+                        << " head_us=" << (dr_t2 - dr_t1)
+                        << " markov_us=" << (dr_t3 - dr_t2)
+                        << " sum_us=" << (dr_t3 - dr_t0);
+            }
             LOG_FIRST_N(INFO, 6) << "V41_W10E_TREE_2L_ACTIVE B=" << active_reqs
                                  << " q=" << per_req_q << " t0=" << eff_t0 << " t1=" << eff_t1;
             return out_ids;
@@ -1000,6 +1172,17 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                 }
                 kernel::musa::v13_dspark_reduce_tp_argmax_packed(gathered, prev_buf, out_ids, k);
               }
+            }
+            if (do_dr_prof) {
+              dr_cur_s.synchronize();
+              const double dr_t3 = dr_now_us();
+              ++mk_dr_prof_cnt;
+              LOG(INFO) << "V41_MK_PROF_DRAFT mode=lin1p B=" << active_reqs
+                        << " q=" << per_req_q
+                        << " layers3_us=" << (dr_t1 - dr_t0)
+                        << " head_us=" << (dr_t2 - dr_t1)
+                        << " markov_us=" << (dr_t3 - dr_t2)
+                        << " sum_us=" << (dr_t3 - dr_t0);
             }
             LOG_FIRST_N(INFO, 6) << "V41_W10D_1PASS_LINEAR_ACTIVE B=" << active_reqs
                                  << " q=" << per_req_q;
@@ -1684,9 +1867,16 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
                       << " sum=" << (us_body + us_head + us_mkv);
           }
         }
+        const int64_t dg_var = do_mk_wide
+            ? static_cast<int64_t>(mk_wide_var)
+            : (((mk_wide_var == 5 || mk_wide_var == 7) && per_req_q == 7 && active_reqs <= 4)
+                   ? static_cast<int64_t>(mk_wide_var)
+                   : ((mk_wide_var == 6 && per_req_q == 5 && active_reqs <= 4)
+                          ? int64_t{6}
+                          : int64_t{1}));
         torch::Tensor raw_ids = draft_graph_->run(
             active_tokens, active_positions, swa_caches(caches), active_table,
-            active_prev_contexts, /*replay_graph=*/true, fused_fn, /*variant=*/1);
+            active_prev_contexts, /*replay_graph=*/true, fused_fn, /*variant=*/dg_var);
         torch::Tensor token_ids;
         if (do_w8x_gated_k9 || do_w9m_hybrid) {
           // W8X_GATED_K9_HOST_GATE: replay pre-captured Pass-2 DraftGraph (variant=2) only on high-conf streaks!

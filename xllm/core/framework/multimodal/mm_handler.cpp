@@ -106,7 +106,82 @@ MMErrCode MMHandlerBase::load_from_dataurl(const std::string& url,
   butil::StringPiece data(sub, pos + 1);
 
   if (type == "base64") {
-    if (!butil::Base64Decode(data, &raw_data)) {
+    // Wave 8.7: Fast 256-entry LUT 4-char Base64 decoder (falls back to butil on non-standard input).
+    static const int8_t kB64Lut[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    const size_t slen = data.size();
+    bool fast_ok = (slen >= 4 && (slen & 3u) == 0u);
+    if (fast_ok) {
+      const auto* s = reinterpret_cast<const uint8_t*>(data.data());
+      size_t pad = 0;
+      if (s[slen - 1] == '=') ++pad;
+      if (s[slen - 2] == '=') ++pad;
+      const size_t out_len = (slen >> 2) * 3 - pad;
+      raw_data.resize(out_len);
+      auto* dst = reinterpret_cast<uint8_t*>(raw_data.data());
+      const size_t full_groups = (slen >> 2) - (pad > 0 ? 1 : 0);
+      size_t si = 0, di = 0;
+      int8_t err_mask = 0;
+      for (size_t g = 0; g < full_groups; ++g) {
+        const int8_t a = kB64Lut[s[si]];
+        const int8_t b = kB64Lut[s[si + 1]];
+        const int8_t c = kB64Lut[s[si + 2]];
+        const int8_t d = kB64Lut[s[si + 3]];
+        err_mask |= (a | b | c | d);
+        const uint32_t v = (static_cast<uint32_t>(a) << 18) |
+                           (static_cast<uint32_t>(b) << 12) |
+                           (static_cast<uint32_t>(c) << 6) |
+                           static_cast<uint32_t>(d);
+        dst[di] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        dst[di + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        dst[di + 2] = static_cast<uint8_t>(v & 0xFFu);
+        si += 4;
+        di += 3;
+      }
+      if (err_mask < 0) {
+        fast_ok = false;
+      } else if (pad == 1) {
+        const int8_t a = kB64Lut[s[si]];
+        const int8_t b = kB64Lut[s[si + 1]];
+        const int8_t c = kB64Lut[s[si + 2]];
+        if ((a | b | c) < 0) {
+          fast_ok = false;
+        } else {
+          const uint32_t v = (static_cast<uint32_t>(a) << 18) |
+                             (static_cast<uint32_t>(b) << 12) |
+                             (static_cast<uint32_t>(c) << 6);
+          dst[di] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+          dst[di + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        }
+      } else if (pad == 2) {
+        const int8_t a = kB64Lut[s[si]];
+        const int8_t b = kB64Lut[s[si + 1]];
+        if ((a | b) < 0) {
+          fast_ok = false;
+        } else {
+          const uint32_t v = (static_cast<uint32_t>(a) << 18) |
+                             (static_cast<uint32_t>(b) << 12);
+          dst[di] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        }
+      }
+    }
+    if (!fast_ok && !butil::Base64Decode(data, &raw_data)) {
       return MMErrCode::LOAD_DATA_ERR;
     }
     return MMErrCode::SUCCESS;

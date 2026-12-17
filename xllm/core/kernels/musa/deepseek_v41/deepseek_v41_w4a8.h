@@ -116,6 +116,7 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
 // Wave 9P: Pre-allocate static constant FP32 scale buffer outside MUSA graph capture.
 void deepseek_v41_w4a8_prewarm_const_scale(const torch::Device& device,
                                            double scale_val);
+void deepseek_v41_w4a8_prewarm_zero_ids(const torch::Device& device);
 
 // Wave 9P: Fused W4A8 masked gate_up GEMM + BF16-exact SwiGLU + HW FP8 quant.
 // Requires blk8-interleaved gate_up weights and static down_input_scale > 0.

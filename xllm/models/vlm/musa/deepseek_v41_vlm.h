@@ -49,16 +49,20 @@ class DeepseekV41NativeCausalVLM final : public CausalVLM {
 
   MMDict encode(const ModelInputParams& parameters) override {
     const auto& data = parameters.multimodal.mm_data;
-    const auto pixels = data.get<torch::Tensor>("pixel_values");
+    std::vector<torch::Tensor> pix_vec;
+    data.get("pixel_values", pix_vec);
     const auto grid = data.get<torch::Tensor>("image_grid_thw");
-    CHECK_EQ(pixels.has_value(), grid.has_value())
+    CHECK_EQ(!pix_vec.empty(), grid.has_value())
         << "Image pixels and grid must be supplied together";
-    if (!pixels.has_value()) {
+    if (pix_vec.empty()) {
       return {};
     }
     CHECK(!skip_vision_ && vision_)
         << "Vision encode called on PD Decode-only instance";
-    return {{"image|embedding", vision_->encode(*pixels, *grid)}};
+    if (pix_vec.size() > 1) {
+      return {{"image|embedding", vision_->encode_images(pix_vec, *grid)}};
+    }
+    return {{"image|embedding", vision_->encode(pix_vec[0], *grid)}};
   }
 
   torch::Tensor get_input_embeddings(

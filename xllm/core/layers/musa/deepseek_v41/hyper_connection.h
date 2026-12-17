@@ -96,7 +96,9 @@ class DeepseekV41HyperConnection final {
     static const int64_t w5v_wmma_mhc_splits =
         util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_SPLITS", 64);
     static const int64_t w5v_wmma_mhc_max =
-        util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32);
+        std::max<int64_t>(
+            util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 96),
+            util::get_bool_env("XLLM_DSV41_MK_PF_FAST_MHC_V2", true) ? 512 : 96);
     if (w5v_wmma_mhc && fn_bf16_pad32_.defined() &&
         packed.scalar_type() == torch::kBFloat16 &&
         packed.size(0) >= 1 && packed.size(0) <= w5v_wmma_mhc_max &&
@@ -157,8 +159,10 @@ class DeepseekV41HyperConnection final {
               packed.flatten(1), fn_, scale_, base_, dot_sinkhorn_directory_);
       return {std::move(next_pre), std::move(post), std::move(comb)};
     }
-    if (mate_prenorm_directory_.empty() && fn_bf16_.defined() &&
-        packed.scalar_type() == torch::kBFloat16) {
+    static const bool mk_bf16_mhc_m64 =
+        util::get_bool_env("XLLM_DSV41_MHC_PREFILL_BF16_GEMM", true);
+    if ((mate_prenorm_directory_.empty() || (mk_bf16_mhc_m64 && packed.size(0) >= 64)) &&
+        fn_bf16_.defined() && packed.scalar_type() == torch::kBFloat16) {
       const torch::Tensor flat = packed.flatten(1);
       const torch::Tensor raw_bf16 = torch::linear(flat, fn_bf16_);
       return kernel::musa::v13_mhc_bf16_rms_meta(
@@ -198,7 +202,7 @@ class DeepseekV41HyperConnection final {
     static const bool w5v_wmma_mhc =
         util::get_bool_env("XLLM_DSV41_W5V_WMMA_MHC_META", false);
     static const int64_t w5v_wmma_mhc_max =
-        util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32);
+        util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 96);
     const bool has_inrepo_meta =
         (w5v_wmma_mhc && fn_bf16_pad32_.defined() && rows <= w5v_wmma_mhc_max) ||
         fn_bf16_.defined();
@@ -247,7 +251,8 @@ class DeepseekV41HyperConnection final {
       static const int64_t w5v_wmma_mhc_splits =
           util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_SPLITS", 64);
       static const int64_t w5v_wmma_mhc_max =
-          util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32);
+          std::max<int64_t>(util::get_int_env("XLLM_DSV41_W5V_WMMA_MHC_MAX_ROWS", 32),
+                            util::get_bool_env("XLLM_DSV41_MK_LATE_PREFILL_GRAPH", true) ? 128 : 32);
       if (mate_prenorm_directory_.empty() && w5v_wmma_mhc &&
           fn_bf16_pad32_.defined() && packed.scalar_type() == torch::kBFloat16 &&
           rows >= 1 && rows <= w5v_wmma_mhc_max &&

@@ -764,22 +764,55 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
       return false;
     }
   } else {
-    // Fast single-pass BGR->RGB + HWC->CHW split for 8-bit 3-channel images
-    // (eliminates intermediate rgb_image allocation and cv::cvtColor pass).
-    if (image.channels() == 3 && image.depth() == CV_8U &&
-        image.isContinuous()) {
-      const int64_t h = image.rows;
-      const int64_t w = image.cols;
-      t = torch::empty({3, h, w}, torch::TensorOptions().dtype(torch::kUInt8));
-      uint8_t* dst = t.data_ptr<uint8_t>();
-      const int64_t hw = h * w;
-      // OpenCV decoded 3-ch image is BGR: ch0(B)->dst+2*hw, ch1(G)->dst+hw, ch2(R)->dst.
-      cv::Mat bgr_planes[3] = {
-          cv::Mat(image.rows, image.cols, CV_8UC1, dst + 2 * hw),
-          cv::Mat(image.rows, image.cols, CV_8UC1, dst + hw),
-          cv::Mat(image.rows, image.cols, CV_8UC1, dst),
-      };
-      cv::split(image, bgr_planes);
+    static const bool mk_fast_img_dec = []() {
+      const char* e = std::getenv("XLLM_DSV41_MK_FAST_IMG_DECODE");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (mk_fast_img_dec && image.depth() == CV_8U &&
+        (image.channels() == 3 || image.channels() == 4)) {
+      const int64_t H = image.rows;
+      const int64_t W = image.cols;
+      const int ch = image.channels();
+      t = torch::empty({3, H, W}, torch::TensorOptions().dtype(torch::kUInt8));
+      uint8_t* __restrict__ dst_r = t.data_ptr<uint8_t>();
+      uint8_t* __restrict__ dst_g = dst_r + H * W;
+      uint8_t* __restrict__ dst_b = dst_g + H * W;
+      for (int64_t y = 0; y < H; ++y) {
+        const uint8_t* __restrict__ src = image.ptr<uint8_t>(static_cast<int>(y));
+        uint8_t* __restrict__ dr = dst_r + y * W;
+        uint8_t* __restrict__ dg = dst_g + y * W;
+        uint8_t* __restrict__ db = dst_b + y * W;
+        int64_t x = 0;
+        if (ch == 3) {
+          for (; x + 4 <= W; x += 4) {
+            const uint8_t* p = src + x * 3;
+            db[x]     = p[0];  dg[x]     = p[1];  dr[x]     = p[2];
+            db[x + 1] = p[3];  dg[x + 1] = p[4];  dr[x + 1] = p[5];
+            db[x + 2] = p[6];  dg[x + 2] = p[7];  dr[x + 2] = p[8];
+            db[x + 3] = p[9];  dg[x + 3] = p[10]; dr[x + 3] = p[11];
+          }
+          for (; x < W; ++x) {
+            const uint8_t* p = src + x * 3;
+            db[x] = p[0];
+            dg[x] = p[1];
+            dr[x] = p[2];
+          }
+        } else {
+          for (; x + 4 <= W; x += 4) {
+            const uint8_t* p = src + x * 4;
+            db[x]     = p[0];  dg[x]     = p[1];  dr[x]     = p[2];
+            db[x + 1] = p[4];  dg[x + 1] = p[5];  dr[x + 1] = p[6];
+            db[x + 2] = p[8];  dg[x + 2] = p[9];  dr[x + 2] = p[10];
+            db[x + 3] = p[12]; dg[x + 3] = p[13]; dr[x + 3] = p[14];
+          }
+          for (; x < W; ++x) {
+            const uint8_t* p = src + x * 4;
+            db[x] = p[0];
+            dg[x] = p[1];
+            dr[x] = p[2];
+          }
+        }
+      }
       return true;
     }
     convert_decoded_image_to_rgb(image, rgb_image);

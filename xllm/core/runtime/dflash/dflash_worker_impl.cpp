@@ -960,6 +960,21 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   const torch::Tensor& embeddings = output.sample_output.embeddings;
   bool is_compact_multi_seq_tail = false;
   int64_t compact_rw = 0;
+  static const bool mk_pf_async_wkv = []() {
+    const char* e = std::getenv("XLLM_DSV41_MK_PREFILL_ASYNC_WKV");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  bool do_async_pf_wkv =
+      mk_pf_async_wkv && !vlm_prof && !enable_schedule_overlap() &&
+      !options_.enable_disagg_pd() && !cache_only &&
+      input.transfer_kv_infos.empty() &&
+      !input.sampling_params.is_embeddings &&
+      embeddings.defined() &&
+      input.sampling_params.selected_token_idxes.defined() &&
+      output.sample_output.mm_embeddings.empty();
+  torch::Tensor deferred_wkv_emb;
+  torch::Tensor deferred_wkv_pos;
+  torch::Tensor deferred_wkv_slots;
   if (!cache_only && embeddings.defined()) {
     const int64_t emb_rows = embeddings.size(0);
     const int64_t total_pos =
@@ -1167,24 +1182,30 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       }
 #endif
     }
-    timer.reset();
-    KvPushFailureIds failures =
-        write_context_kv(processed_target_input,
-                         wkv_emb,
-                         wkv_pos,
-                         wkv_slots);
-    output.failed_request_ids.insert(
-        output.failed_request_ids.end(),
-        std::make_move_iterator(failures.failed_request_ids.begin()),
-        std::make_move_iterator(failures.failed_request_ids.end()));
-    output.unsafe_request_ids.insert(
-        output.unsafe_request_ids.end(),
-        std::make_move_iterator(failures.unsafe_request_ids.begin()),
-        std::make_move_iterator(failures.unsafe_request_ids.end()));
-    if (vlm_prof) compute_stream_->synchronize();
-    prof_wkv_ms = vlm_prof ? timer.elapsed_milliseconds() : 0.0;
-    COUNTER_ADD(speculative_execution_latency_seconds_draft,
-                timer.elapsed_seconds());
+    if (do_async_pf_wkv) {
+      deferred_wkv_emb = std::move(wkv_emb);
+      deferred_wkv_pos = std::move(wkv_pos);
+      deferred_wkv_slots = std::move(wkv_slots);
+    } else {
+      timer.reset();
+      KvPushFailureIds failures =
+          write_context_kv(processed_target_input,
+                           wkv_emb,
+                           wkv_pos,
+                           wkv_slots);
+      output.failed_request_ids.insert(
+          output.failed_request_ids.end(),
+          std::make_move_iterator(failures.failed_request_ids.begin()),
+          std::make_move_iterator(failures.failed_request_ids.end()));
+      output.unsafe_request_ids.insert(
+          output.unsafe_request_ids.end(),
+          std::make_move_iterator(failures.unsafe_request_ids.begin()),
+          std::make_move_iterator(failures.unsafe_request_ids.end()));
+      if (vlm_prof) compute_stream_->synchronize();
+      prof_wkv_ms = vlm_prof ? timer.elapsed_milliseconds() : 0.0;
+      COUNTER_ADD(speculative_execution_latency_seconds_draft,
+                  timer.elapsed_seconds());
+    }
   }
   if (vlm_prof) {
     LOG_FIRST_N(INFO, 60) << "VLM_PROF_PREFILL toks=" << input.token_ids.numel()
@@ -1264,40 +1285,84 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         output.sample_output.next_tokens,
         embeddings,
         emb_selected);
-    // PD handoff: the decode instance requires get_mtp_bootstrap_embedding()
-    // defined before it accepts the request (disagg_pd_scheduler). Compress the
-    // full prefill hidden to one row per sequence, as
-    // write_prefill_target_context stores it.
-    torch::Tensor bootstrap_embeddings = embeddings;
-    if (bootstrap_embeddings.size(0) !=
-        static_cast<int64_t>(
-            input.input_params.embedding.embedding_ids.size())) {
-      torch::Tensor bootstrap_idxes =
-          emb_selected.to(
-              torch::dtype(torch::kLong).device(bootstrap_embeddings.device()));
-      bootstrap_embeddings =
-          bootstrap_embeddings.index_select(/*dim=*/0, bootstrap_idxes);
+    if (!options_.enable_disagg_pd() && !input.sampling_params.is_embeddings) {
+      // Non-PD serving does not consume mtp_bootstrap_embeddings; skip dead
+      // index_select + GPU->CPU float32 copy + 100-400KB SHM serialization!
+      clear_all_output_embeddings(output);
+    } else {
+      // PD handoff: the decode instance requires get_mtp_bootstrap_embedding()
+      // defined before it accepts the request (disagg_pd_scheduler). Compress the
+      // full prefill hidden to one row per sequence, as
+      // write_prefill_target_context stores it.
+      torch::Tensor bootstrap_embeddings = embeddings;
+      if (bootstrap_embeddings.size(0) !=
+          static_cast<int64_t>(
+              input.input_params.embedding.embedding_ids.size())) {
+        torch::Tensor bootstrap_idxes =
+            emb_selected.to(
+                torch::dtype(torch::kLong).device(bootstrap_embeddings.device()));
+        bootstrap_embeddings =
+            bootstrap_embeddings.index_select(/*dim=*/0, bootstrap_idxes);
+      }
+      output.sample_output.embeddings = bootstrap_embeddings.detach();
+      clear_selected_embeddings(output);
     }
-    output.sample_output.embeddings = bootstrap_embeddings.detach();
-    clear_selected_embeddings(output);
   } else {
     clear_all_output_embeddings(output);
   }
 
-#if defined(USE_MUSA)
-  // write_context_kv synchronizes before the bootstrap/tail operations above.
-  // Those later operations are also part of the prefill completion contract:
-  // the next prepare stream and the RPC host-copy must not see partial tails.
-  if (enable_schedule_overlap()) {
-    output.ready_event = compute_stream_->record_event_or_sync();
-  } else {
-    CHECK_EQ(compute_stream_->synchronize(), 0)
-        << "failed to finalize DSpark prefill outputs";
+  if (do_async_pf_wkv && deferred_wkv_emb.defined()) {
+    // Target Prefill + write_prefill_target_context already synced compute_stream_.
+    // Move tiny sample_output tensors to CPU now so Master/SHM never touches GPU,
+    // release prior step's retained tensors, then enqueue write_context_kv
+    // asynchronously on compute_stream_ (FIFO-ordered before next step!).
+    auto move_to_cpu = [](torch::Tensor& t) {
+      if (t.defined() && !t.device().is_cpu()) {
+        t = t.to(torch::kCPU);
+      }
+    };
+    move_to_cpu(output.sample_output.next_tokens);
+    move_to_cpu(output.sample_output.probs);
+    move_to_cpu(output.sample_output.logprobs);
+    move_to_cpu(output.sample_output.top_logprobs);
+    move_to_cpu(output.sample_output.top_tokens);
+    output.logits = torch::Tensor();
+    consumed_context_tensors_.clear();
     output.retained_inputs.clear();
-  }
+    KvPushFailureIds failures =
+        write_context_kv(processed_target_input,
+                         deferred_wkv_emb,
+                         deferred_wkv_pos,
+                         deferred_wkv_slots);
+    output.failed_request_ids.insert(
+        output.failed_request_ids.end(),
+        std::make_move_iterator(failures.failed_request_ids.begin()),
+        std::make_move_iterator(failures.failed_request_ids.end()));
+    output.unsafe_request_ids.insert(
+        output.unsafe_request_ids.end(),
+        std::make_move_iterator(failures.unsafe_request_ids.begin()),
+        std::make_move_iterator(failures.unsafe_request_ids.end()));
+    consumed_context_tensors_.reserve(4);
+    consumed_context_tensors_.emplace_back(std::move(deferred_wkv_emb));
+    consumed_context_tensors_.emplace_back(std::move(deferred_wkv_pos));
+    consumed_context_tensors_.emplace_back(std::move(deferred_wkv_slots));
+    LOG_FIRST_N(INFO, 4) << "V41_MK_PREFILL_ASYNC_WKV_ACTIVE rows="
+                         << consumed_context_tensors_[0].size(0);
+  } else {
+#if defined(USE_MUSA)
+    // write_context_kv synchronizes before the bootstrap/tail operations above.
+    // Those later operations are also part of the prefill completion contract:
+    // the next prepare stream and the RPC host-copy must not see partial tails.
+    if (enable_schedule_overlap()) {
+      output.ready_event = compute_stream_->record_event_or_sync();
+    } else {
+      CHECK_EQ(compute_stream_->synchronize(), 0)
+          << "failed to finalize DSpark prefill outputs";
+      output.retained_inputs.clear();
+    }
 #endif
-
-  consumed_context_tensors_.clear();
+    consumed_context_tensors_.clear();
+  }
   if (!enable_schedule_overlap() && !driver_ && !dp_driver_) {
     if (output.failed_request_ids.empty()) {
       return std::nullopt;
@@ -2337,7 +2402,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
         any_bwin = true;
         ++tree_b_stat_wins_;
         // W10E_TREE2L_STAT
-        tree_b_stat_toks_ += (v >= 20) ? (v - 22) : ((v >= 10) ? (v - 12) : (v - 1));
+        const int64_t vl = (v >= 256) ? (v & 0xFF) : v;
+        tree_b_stat_toks_ += (vl >= 20) ? (vl - 22) : ((vl >= 10) ? (vl - 12) : (vl - 1));
       }
     }
     if (any_bwin) {
@@ -2793,7 +2859,7 @@ SampleOutput DFlashWorkerImpl::validate(
         embeddings.view({batch_size, num_val_tokens, embeddings.size(-1)});
     // W9R_DFLASH_TREE3B_Q10_VERIFY
     if (last_step_tree_2b_active_ &&
-        (num_val_tokens == 6 || num_val_tokens == 8 || num_val_tokens == 10) &&
+        (num_val_tokens == 6 || num_val_tokens == 8 || num_val_tokens == 10 || num_val_tokens == 12 || num_val_tokens == 16) &&
         draft_proposal.token_ids().size(1) == (num_val_tokens - 1) &&
         last_step_val_positions_.defined()) {
       torch::Tensor bwin = torch::empty({batch_size}, target_next_tokens_2d.options());
@@ -2837,34 +2903,13 @@ SampleOutput DFlashWorkerImpl::validate(
         sparse_draft_ids.size(1) == n_spec &&
         sparse_draft_probs.sizes() == sparse_draft_ids.sizes();
     if (last_step_tree_2b_active_ && !has_sparse_draft &&
-        (num_val_tokens == 6 || num_val_tokens == 8 || num_val_tokens == 10) &&
+        (num_val_tokens == 6 || num_val_tokens == 8 || num_val_tokens == 10 || num_val_tokens == 12 || num_val_tokens == 16) &&
         draft_proposal.token_ids().size(1) == n_spec &&
         last_step_val_positions_.defined()) {
-      // TP8-synced uniform randoms (16B-aligned row width for custom IPC AG)
-      // so ALL ranks compute bit-identical next_tokens, tree_branch_b_wins, and
-      // embeddings_inout row copies before commit_tree_branch_b!
-      const int64_t u_cols = (2 * num_val_tokens + 3) & ~int64_t{3};
-      torch::Tensor u_all = torch::rand({batch_size, u_cols}, fp32_opts);
-      torch::Tensor u_sync = u_all;
-      if (parallel_args_.tp_group_ != nullptr &&
-          parallel_args_.tp_group_->world_size() > 1) {
-        const int64_t world = parallel_args_.tp_group_->world_size();
-        if (auto cag =
-                xllm::musa_allgather_custom(parallel_args_.tp_group_, u_all)) {
-          u_sync = cag->view({world, batch_size, u_cols})
-                       .select(0, 0)
-                       .contiguous();
-        } else {
-          u_sync = parallel_args_.tp_group_->allgather_base_sync(u_all)
-                       .view({world, batch_size, u_cols})
-                       .select(0, 0)
-                       .contiguous();
-        }
-      }
-      const torch::Tensor u_tree_acc =
-          u_sync.narrow(1, 0, num_val_tokens).contiguous();
-      const torch::Tensor u_tree_rec =
-          u_sync.narrow(1, num_val_tokens, num_val_tokens).contiguous();
+      static const bool mk_fast_verify_rng = []() {
+        const char* e = std::getenv("XLLM_DSV41_MK_FAST_VERIFY_RNG");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+      }();
       SampleOutput fast_output;
       const torch::Tensor& embeddings = target_output.sample_output.embeddings;
       fast_output.embeddings =
@@ -2877,17 +2922,61 @@ SampleOutput DFlashWorkerImpl::validate(
           torch::TensorOptions()
               .dtype(torch::kInt64)
               .device(sparse_ids_3d.device()));
-      fast_output.next_tokens =
-          kernel::musa::v13_sparse_tree_2b_rejection_verify(
-              draft_proposal.token_ids(),
-              sparse_ids_3d,
-              sparse_probs_3d,
-              last_step_val_positions_,
-              sampling_params.do_sample,
-              u_tree_acc,
-              u_tree_rec,
-              bwin,
-              fast_output.embeddings);
+      if (mk_fast_verify_rng) {
+        // Wave 6: Lockstep TP8 splitmix64 seed (zero torch::rand, zero IPC AG, bit-identical across all 8 ranks!)
+        static uint64_t mk_ver_rng_seq = 0x9e3779b97f4a7c15ULL;
+        const uint64_t step_seed = ++mk_ver_rng_seq;
+        fast_output.next_tokens =
+            kernel::musa::v13_sparse_tree_2b_rejection_verify(
+                draft_proposal.token_ids(),
+                sparse_ids_3d,
+                sparse_probs_3d,
+                last_step_val_positions_,
+                sampling_params.do_sample,
+                torch::Tensor(),
+                torch::Tensor(),
+                bwin,
+                fast_output.embeddings,
+                -1,
+                step_seed);
+        LOG_FIRST_N(INFO, 2)
+            << "V41_MK_FAST_VERIFY_RNG_ACTIVE bsz=" << batch_size
+            << " q=" << num_val_tokens;
+      } else {
+        const int64_t u_cols = (2 * num_val_tokens + 3) & ~int64_t{3};
+        torch::Tensor u_all = torch::rand({batch_size, u_cols}, fp32_opts);
+        torch::Tensor u_sync = u_all;
+        if (parallel_args_.tp_group_ != nullptr &&
+            parallel_args_.tp_group_->world_size() > 1) {
+          const int64_t world = parallel_args_.tp_group_->world_size();
+          if (auto cag =
+                  xllm::musa_allgather_custom(parallel_args_.tp_group_, u_all)) {
+            u_sync = cag->view({world, batch_size, u_cols})
+                         .select(0, 0)
+                         .contiguous();
+          } else {
+            u_sync = parallel_args_.tp_group_->allgather_base_sync(u_all)
+                         .view({world, batch_size, u_cols})
+                         .select(0, 0)
+                         .contiguous();
+          }
+        }
+        const torch::Tensor u_tree_acc =
+            u_sync.narrow(1, 0, num_val_tokens).contiguous();
+        const torch::Tensor u_tree_rec =
+            u_sync.narrow(1, num_val_tokens, num_val_tokens).contiguous();
+        fast_output.next_tokens =
+            kernel::musa::v13_sparse_tree_2b_rejection_verify(
+                draft_proposal.token_ids(),
+                sparse_ids_3d,
+                sparse_probs_3d,
+                last_step_val_positions_,
+                sampling_params.do_sample,
+                u_tree_acc,
+                u_tree_rec,
+                bwin,
+                fast_output.embeddings);
+      }
       fast_output.tree_branch_b_wins = std::move(bwin);
       LOG_FIRST_N(INFO, 4)
           << "V41_NONGREEDY_TREE_VERIFY_ACTIVE bsz=" << batch_size

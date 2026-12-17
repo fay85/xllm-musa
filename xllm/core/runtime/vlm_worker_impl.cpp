@@ -448,7 +448,12 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
               deferred_local_logits_is_static = false;
             }
           } else if (!vlm_model->fast_topk_sample(model_output.hidden_states,
-                                                  lm_head_selected_token_idxes,
+                                                  (input.input_params.meta.batch_forward_type.is_decode() &&
+                                                   model_output.precomputed_greedy_tokens.defined() &&
+                                                   lm_head_selected_token_idxes.numel() ==
+                                                       model_output.hidden_states.size(0))
+                                                      ? torch::Tensor()
+                                                      : lm_head_selected_token_idxes,
                                                   sampling_params,
                                                   sampling_params.max_top_k,
                                                   selected_hidden_from_lm_head,
@@ -501,7 +506,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
             (fast_greedy_next_tokens.defined() &&
              model_output.precomputed_greedy_tokens.defined()) ||
             (fast_topk_next_tokens.defined() &&
-             model_output.precomputed_local_logits.defined()) ||
+             (model_output.precomputed_local_logits.defined() ||
+              model_output.precomputed_greedy_tokens.defined())) ||
             deferred_local_logits.defined();
         if (w5r_zcopy_aux && fast_decode_hit &&
             input.input_params.meta.batch_forward_type.is_decode() &&

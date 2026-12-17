@@ -189,6 +189,14 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
       const char* e = std::getenv("XLLM_DSV41_NONGREEDY_W8M_SUFFIX");
       return e == nullptr || std::strcmp(e, "0") != 0;
     }();
+    static const bool mk_ng_suffix_on = []() {
+      const char* e = std::getenv("XLLM_DSV41_MK_NG_SUFFIX");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    static const bool mk_ng_t2l_on = []() {
+      const char* e = std::getenv("XLLM_DSV41_MK_NG_TREE2L");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
     static const bool d4_fast_topk_on = []() {
       const char* e = std::getenv("XLLM_DSV41_FAST_TOPK_SAMPLING");
       return e == nullptr || std::strcmp(e, "0") != 0;
@@ -223,7 +231,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
         input.sampling_params.max_top_k >= 1 &&
         input.sampling_params.max_top_k <= 256 &&
         input.sampling_params.do_sample.defined();
-    const bool allow_ng_suffix = d4_ng_w8m_suf_on && d4_ng_eligible;
+    const bool allow_ng_tree_2b_top = d4_ng_tree_2b_on && d4_ng_eligible;
+    const bool allow_ng_suffix =
+        (d4_ng_w8m_suf_on || (mk_ng_suffix_on && d4_ng_tree_2b_on)) && d4_ng_eligible;
     const int32_t kv_max_len_s = input.input_params.meta.kv_max_seq_len;
     const bool d4_long_ctx_force_q6 = d4_41216_only_q6 && kv_max_len_s > 32768;
     // D4xD5 boundary guard: under enable_schedule_overlap=true, scheduler
@@ -568,14 +578,66 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             !do_w10b_suf_q10 && !will_skip_base && have_seq_suf && input.json_object_states.empty() &&
             w10b_suf_q8_max_b > 0 && bsz_s > w8r_q8_max_b && bsz_s <= w10b_suf_q8_max_b &&
             rows_suf_ge7 >= w10b_suf_q8_min_rows && k_stride >= 7 && (bsz_s * 8 <= 128);
+        static const bool mk_ng_wide_on = []() {
+          const char* e = std::getenv("XLLM_DSV41_MK_NG_WIDE_TREE");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        auto mk_can_fit_k = [&](int32_t cand_k) -> bool {
+          const int32_t bs = std::max<int32_t>(1, options_.block_size());
+          const auto& kv_lens = input.input_params.attention.host.kv_seq_lens;
+          if (static_cast<int32_t>(kv_lens.size()) < bsz_s) return false;
+          for (int32_t i = 0; i < bsz_s; ++i) {
+            const int32_t kvl = (kv_lens.size() == static_cast<size_t>(bsz_s + 1))
+                ? (kv_lens[i + 1] - kv_lens[i])
+                : kv_lens[i];
+            if (kvl <= 0) return false;
+            if (((kvl - 1) % bs) + cand_k >= bs) return false;
+          }
+          return true;
+        };
+        const int32_t wide_cand_k = (bsz_s <= 2) ? 15 : 11;
+        const bool ng_wide_top =
+            allow_ng_tree_2b_top && mk_ng_wide_on && can_w8r_tree && !d4_long_ctx_force_q6 &&
+            bsz_s >= 1 && bsz_s <= 4 && mk_can_fit_k(wide_cand_k);
+        static const bool mk_ng_w10c_q8_on = []() {
+          const char* e = std::getenv("XLLM_DSV41_MK_NG_W10C_Q8");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        static const int32_t mk_ng_t3b_q10_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_MK_NG_TREE3B_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        static const int32_t mk_ng_w10e_q10_max_b = []() {
+          const char* e = std::getenv("XLLM_DSV41_MK_NG_W10E_Q10_MAX_B");
+          return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        const bool ng_t3b_q10 =
+            allow_ng_tree_2b_top && !ng_wide_top && mk_ng_t3b_q10_max_b > 0 &&
+            can_w8r_tree && !d4_long_ctx_force_q6 &&
+            bsz_s >= 1 && bsz_s <= mk_ng_t3b_q10_max_b && (bsz_s * 10 <= 128);
+        const bool ng_w10e_q10 =
+            allow_ng_tree_2b_top && !ng_wide_top && !ng_t3b_q10 &&
+            mk_ng_w10e_q10_max_b > 0 && can_w8r_tree && !d4_long_ctx_force_q6 &&
+            bsz_s >= 1 && bsz_s <= mk_ng_w10e_q10_max_b && (bsz_s * 10 <= 128);
+        const bool ng_w10c_top =
+            allow_ng_tree_2b_top && !ng_wide_top && !ng_t3b_q10 && !ng_w10e_q10 &&
+            mk_ng_w10c_q8_on && can_w8r_tree && !d4_long_ctx_force_q6 &&
+            bsz_s >= 1 && bsz_s <= 4;
+        const bool ng_t2l_q8 =
+            allow_ng_tree_2b_top && !ng_wide_top && !ng_t3b_q10 && !ng_w10e_q10 &&
+            (mk_ng_t2l_on || ng_w10c_top) && d4_ng_q8_max_b > 0 &&
+            bsz_s <= d4_ng_q8_max_b && can_w8r_tree && !d4_long_ctx_force_q6 &&
+            bsz_s >= 1 && bsz_s <= 4;
         int32_t target_k_raw = k_spec_s;
         if (!input.sampling_params.all_greedy_sample) {
           if (d4_ng_tree_2b_on && can_w8r_tree && !d4_long_ctx_force_q6) {
-            if (d4_ng_q10_max_b > 0 && bsz_s <= d4_ng_q10_max_b &&
-                bsz_s * 10 <= 128) {
+            if (ng_wide_top) {
+              target_k_raw = wide_cand_k;
+            } else if ((d4_ng_q10_max_b > 0 && bsz_s <= d4_ng_q10_max_b &&
+                        bsz_s * 10 <= 128) || ng_t3b_q10 || ng_w10e_q10) {
               target_k_raw = 9;
-            } else if (d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
-                       bsz_s * 8 <= 128) {
+            } else if ((d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
+                        bsz_s * 8 <= 128) || ng_w10c_top) {
               target_k_raw = 7;
             } else if (ng_w10b_suf_dyn_q && kv_max_len_s + 10 <= 41216 &&
                        have_seq_suf && !can_w8w_chained && !can_w8x_k3 &&
@@ -659,7 +721,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             return (e && e[0]) ? std::atoi(e) : 0;
           }();
           const int32_t eff_skip_k9_b = std::max(w8x_gated_k9_max_b_w, w9k_skip_k9_max_b);
-          int32_t k_use = target_k;
+          int32_t k_use = (ng_wide_top && min_row_avail < target_k) ? ((min_row_avail >= 9 && bsz_s <= 2 && k_stride >= 9) ? 9 : 7) : target_k;
           if (w8x_suf_upgrade_k9 && have_seq_suf && input.json_object_states.empty() &&
               !can_w8x_k3 && eff_skip_k9_b > 0 && bsz_s <= eff_skip_k9_b &&
               min_row_avail >= 9 && k_stride >= 9) {
@@ -679,8 +741,11 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             }
           }
           if (!input.sampling_params.all_greedy_sample) {
-            if (k_use > 9) k_use = 9;
-            if (k_use != 5 && k_use != 7 && k_use != 9) k_use = k_spec_s;
+            if (!ng_wide_top && k_use > 9) k_use = 9;
+            if (k_use != 5 && k_use != 7 && k_use != 9 &&
+                !(ng_wide_top && (k_use == 11 || k_use == 15))) {
+              k_use = k_spec_s;
+            }
             if (d4_long_ctx_force_q6) k_use = k_spec_s;
           }
           k_use = async_overlap_safe_k(k_use);
@@ -689,7 +754,8 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             c10::StreamGuard sg = compute_stream_->set_stream_guard();
             draft_block.proposal = DraftProposal(upload_suf_pinned(k_use));
           }
-          last_step_tree_2b_active_ = false;
+          last_step_tree_2b_active_ =
+              allow_ng_tree_2b_top && (k_use == 5 || k_use == 7 || k_use == 9 || k_use == 11 || k_use == 15);
           handled_by_local_suffix = true;
           ++suf_stat_skip_draft_;
           if (k_use > k_spec_s) ++suf_stat_dyn_k_steps_;
@@ -700,7 +766,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             return (e && e[0]) ? std::atoi(e) : 0;
           }();
           const int32_t w10c_draft_q =
-              (use_w10e_q10 && target_k == 9)
+              ((use_w10e_q10 && target_k == 9) || ng_w10c_top || ng_w10e_q10)
                   ? 7
                   : ((target_k == 9 && w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w)
                          ? 9
@@ -718,12 +784,18 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             query_input.input_params.embedding.local_suffix_draft_tokens.assign(
                 last_step_suf_rows_.begin(), last_step_suf_rows_.begin() + bsz_s);
           }
+          kernel::musa::v13_mk_dspark_wide_variant_tls() =
+              ng_wide_top ? ((bsz_s <= 2) ? 3 : 4)
+                          : (ng_t3b_q10 ? 6 : (ng_w10e_q10 ? 7 : (ng_w10c_top ? 5 : 0)));
           draft_block = execute_draft_query(
               input, std::move(query_input), false, &validate_input, target_k);
+          kernel::musa::v13_mk_dspark_wide_variant_tls() = 0;
           if (draft_block.proposal.token_ids().defined() &&
               (draft_block.proposal.token_ids().size(1) == 8 ||
                draft_block.proposal.token_ids().size(1) == 10 ||
-               draft_block.proposal.token_ids().size(1) == 12) &&
+               draft_block.proposal.token_ids().size(1) == 11 ||
+               draft_block.proposal.token_ids().size(1) == 12 ||
+               draft_block.proposal.token_ids().size(1) == 15) &&
               !draft_block.proposal.draft_probs().has_value()) {
             torch::Tensor orig = draft_block.proposal.token_ids();
             torch::Tensor suf_dev;
@@ -781,9 +853,14 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             if (!validate_input.positions.is_contiguous()) {
               validate_input.positions = validate_input.positions.contiguous();
             }
+            const bool always_tree_use = (ng_wide_top || ng_t2l_q8 || ng_t3b_q10 || ng_w10e_q10)
+                ? true
+                : ((w10e_t2l_en && bsz_s >= w10e_t2l_min_b && bsz_s <= w10e_t2l_max_b)
+                       ? w10e_always_t2l
+                       : w8r_always_tree_q6);
             kernel::musa::v13_w8r_assemble_tree_step(
                 orig, suf_dev, mode_dev, out_draft, validate_input.positions,
-                target_k, (w10e_t2l_en && bsz_s >= w10e_t2l_min_b && bsz_s <= w10e_t2l_max_b) ? w10e_always_t2l : w8r_always_tree_q6);
+                target_k, always_tree_use);
             draft_block.proposal = DraftProposal(std::move(out_draft));
             last_step_tree_2b_active_ = true;
             if (target_k > k_spec_s) ++suf_stat_dyn_k_steps_;
@@ -1006,16 +1083,50 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             (w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb && (bsz_s * 10 <= 128)) ||
             (w10a_q10_max_b_fb > 0 && bsz_s <= w10a_q10_max_b_fb && (bsz_s * 10 <= 128)) ||
             (w9r_tree3b_q10_fb && bsz_s >= w9r_q10_min_b_fb && bsz_s <= w9r_q10_max_b_fb);
+        static const bool mk_ng_wide_fb_on = []() {
+          const char* e = std::getenv("XLLM_DSV41_MK_NG_WIDE_TREE");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        auto mk_can_fit_k_fb = [&](int32_t cand_k) -> bool {
+          const int32_t bs = std::max<int32_t>(1, options_.block_size());
+          const auto& kv_lens = input.input_params.attention.host.kv_seq_lens;
+          if (static_cast<int32_t>(kv_lens.size()) < bsz_s) return false;
+          for (int32_t i = 0; i < bsz_s; ++i) {
+            const int32_t kvl = (kv_lens.size() == static_cast<size_t>(bsz_s + 1))
+                ? (kv_lens[i + 1] - kv_lens[i])
+                : kv_lens[i];
+            if (kvl <= 0) return false;
+            if (((kvl - 1) % bs) + cand_k >= bs) return false;
+          }
+          return true;
+        };
+        const int32_t wide_cand_k_fb = (bsz_s <= 2) ? 15 : 11;
+        const bool ng_wide_fb =
+            allow_ng_tree_2b && mk_ng_wide_fb_on && !d4_long_ctx_force_q6 &&
+            bsz_s >= 1 && bsz_s <= 4 && mk_can_fit_k_fb(wide_cand_k_fb);
+        static const bool mk_ng_w10c_q8_fb_on = []() {
+          const char* e = std::getenv("XLLM_DSV41_MK_NG_W10C_Q8");
+          return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const bool ng_w10c_fb =
+            allow_ng_tree_2b && !ng_wide_fb && mk_ng_w10c_q8_fb_on &&
+            !d4_long_ctx_force_q6 && bsz_s >= 1 && bsz_s <= 4;
+        const bool ng_t2l_q8_fb =
+            allow_ng_tree_2b && !ng_wide_fb && (mk_ng_t2l_on || ng_w10c_fb) &&
+            d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
+            !d4_long_ctx_force_q6 && bsz_s >= 1 && bsz_s <= 4;
         // Wave 2 D4b: Allow lossless non-greedy dynamic Q=8 (K=7) for B<=ng_q8_max_b
         // (and optional Q=10 for B<=ng_q10_max_b) when ctx <= 32768 and async-overlap safe.
         int32_t target_k_fb_raw = k_spec_s;
         if (allow_ng_tree_2b) {
           if (!d4_long_ctx_force_q6) {
-            if (d4_ng_q10_max_b > 0 && bsz_s <= d4_ng_q10_max_b &&
-                bsz_s * 10 <= 128) {
+            if (ng_wide_fb) {
+              target_k_fb_raw = wide_cand_k_fb;
+            } else if (d4_ng_q10_max_b > 0 && bsz_s <= d4_ng_q10_max_b &&
+                       bsz_s * 10 <= 128) {
               target_k_fb_raw = 9;
-            } else if (d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
-                       bsz_s * 8 <= 128) {
+            } else if ((d4_ng_q8_max_b > 0 && bsz_s <= d4_ng_q8_max_b &&
+                        bsz_s * 8 <= 128) || ng_w10c_fb) {
               target_k_fb_raw = 7;
             }
           }
@@ -1058,7 +1169,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           return (e && e[0]) ? std::atoi(e) : 0;
         }();
         const int32_t w10c_draft_q_fb =
-            (allow_ng_tree_2b && target_k == k_spec_s)
+            (allow_ng_tree_2b && target_k == k_spec_s && !ng_w10c_fb)
                 ? -1
                 : ((use_w10e_q10_fb && target_k == 9)
                        ? 7
@@ -1076,12 +1187,17 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
         ForwardInput query_input;
         prepare_query_inputs(input, query_input, w10c_draft_q_fb);
         query_input.input_params.use_dflash_proposal_attention = true;
+        kernel::musa::v13_mk_dspark_wide_variant_tls() =
+            ng_wide_fb ? ((bsz_s <= 2) ? 3 : 4) : (ng_w10c_fb ? 5 : 0);
         draft_block = execute_draft_query(
             input, std::move(query_input), false, &validate_input, target_k);
+        kernel::musa::v13_mk_dspark_wide_variant_tls() = 0;
         if (draft_block.proposal.token_ids().defined() &&
             (draft_block.proposal.token_ids().size(1) == 8 ||
              draft_block.proposal.token_ids().size(1) == 10 ||
-             draft_block.proposal.token_ids().size(1) == 12)) {
+             draft_block.proposal.token_ids().size(1) == 11 ||
+             draft_block.proposal.token_ids().size(1) == 12 ||
+             draft_block.proposal.token_ids().size(1) == 15)) {
           c10::StreamGuard sg = compute_stream_->set_stream_guard();
           if (validate_input.metadata_ready_event != nullptr) {
             speculative_worker::wait_metadata_ready_event(validate_input, *compute_stream_);
@@ -1091,10 +1207,14 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           if (!validate_input.positions.is_contiguous()) {
             validate_input.positions = validate_input.positions.contiguous();
           }
+          const bool always_tree_fb = ng_t2l_q8_fb
+              ? true
+              : ((w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb)
+                     ? w10e_always_t2l_fb
+                     : w8r_always_tree_q6_fb);
           kernel::musa::v13_w8r_assemble_tree_step(
               orig, torch::Tensor{}, torch::Tensor{}, out_draft,
-              validate_input.positions, target_k,
-              (w10e_t2l_en_fb && bsz_s >= w10e_t2l_min_b_fb && bsz_s <= w10e_t2l_max_b_fb) ? w10e_always_t2l_fb : w8r_always_tree_q6_fb);
+              validate_input.positions, target_k, always_tree_fb);
           draft_block.proposal = DraftProposal(std::move(out_draft));
           last_step_tree_2b_active_ = true;
         } else if (draft_block.proposal.token_ids().defined() &&
@@ -1686,7 +1806,6 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
   commit_pending_context();
   update_local_suffix_prefill(input);
   std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
-  consumed_context_tensors_.clear();
 #if defined(USE_MUSA)
   // Proactively reclaim unused MUSACachingAllocator segments after heavy
   // pure-MCCL prefills when driver-free VRAM drops below threshold, preventing
@@ -1702,6 +1821,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
       size_t free_b = 0, total_b = 0;
       if (musaMemGetInfo(&free_b, &total_b) == musaSuccess &&
           free_b < static_cast<size_t>(low_mem_mb) * 1024ULL * 1024ULL) {
+        if (!consumed_context_tensors_.empty()) {
+          compute_stream_->synchronize();
+          consumed_context_tensors_.clear();
+        }
         c10::musa::MUSACachingAllocator::emptyCache();
         size_t free_after = 0;
         musaMemGetInfo(&free_after, &total_b);

@@ -91,11 +91,26 @@ torch::Tensor v13_paged_ring_read(const torch::Tensor& cache,
                                   const torch::Tensor& table,
                                   int64_t previous,
                                   int64_t window);
+void v13_paged_ring_read_into(const torch::Tensor& cache,
+                              const torch::Tensor& table,
+                              int64_t previous,
+                              int64_t window,
+                              torch::Tensor output);
 
 // Wave 5A: Fused ViT BF16 kernels (RMSNorm fp32-weight, QKV+2D-RoPE+BSHD->BHSD, SwiGLU).
 torch::Tensor v13_vit_rmsnorm(const torch::Tensor& x,
                               const torch::Tensor& weight_fp32,
                               double eps = 1e-6);
+
+torch::Tensor v13_vit_add_bias_rmsnorm_inplace(torch::Tensor& x,
+                                               const torch::Tensor& bias_bf16,
+                                               const torch::Tensor& weight_fp32,
+                                               double eps = 1e-6);
+
+torch::Tensor v13_mk_vit_add_rmsnorm_inplace(torch::Tensor& x,
+                                             const torch::Tensor& add_bf16,
+                                             const torch::Tensor& weight_fp32,
+                                             double eps = 1e-6);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 v13_vit_qkv_rope_split(const torch::Tensor& qkv,
@@ -208,13 +223,36 @@ inline int32_t w10e_tree_2l_active_for_batch(int64_t num_reqs, int64_t per_req_q
                ? 1
                : 0;
   }
+  static const bool mk_ng_t2l = []() {
+    const char* e = std::getenv("XLLM_DSV41_MK_NG_TREE2L");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
   if (per_req_q == 6 || per_req_q == 8) {
-    return (num_reqs >= min_b && num_reqs <= max_b) ? 1 : 0;
+    const int64_t eff_min_b = mk_ng_t2l ? int64_t{1} : min_b;
+    return (num_reqs >= eff_min_b && num_reqs <= max_b) ? 1 : 0;
   }
   return 0;
 }
 
 // W8O_TREE_2B_KERNELS: Free-Markov Top-2 local pack + TP reduce, Indexer score fixup, R1 scatter starts
+void v13_mk_dspark_markov_local_pack_top4(
+    const torch::Tensor& local_base_logits,
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits,
+    torch::Tensor& packed_out);
+
+void v13_mk_dspark_reduce_tp_top4_packed(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& top4_out);
+
+inline int32_t& v13_mk_dspark_wide_variant_tls() {
+  static thread_local int32_t v = 0;
+  return v;
+}
+
 void v13_w8o_dspark_markov_local_pack_top2(
     const torch::Tensor& local_base_logits,
     const torch::Tensor& prev_ids,
@@ -754,6 +792,8 @@ torch::Tensor v13_w6m_indexer_score_paged_cand_bf16(
 
 // Wave 6M-5: Fast coalesced [B, H, S, D] -> [B*S, H*D] ViT transpose!
 torch::Tensor v13_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);
+torch::Tensor v13_vit_bhsd_to_shd_pad(const torch::Tensor& x_bhsd, int64_t padded_rows);
+torch::Tensor v13_mk_u8_to_bf16_norm_lut(const torch::Tensor& u8_gpu);
 
 // Wave 6S-3: Fused 3-layer Draft context KV RMSNorm + RoPE(tail64) + QDQ(block32) + SWA scatter!
 // Replaces 9 separate kernels (3x norm + 3x rope_qdq + 3x scatter) with 1 single launch!
@@ -828,7 +868,20 @@ v13_merge_topk_topp_sample(
     const torch::Tensor& top_k,
     const torch::Tensor& top_p,
     const torch::Tensor& do_sample,
-    const torch::Tensor& uniform_rand);
+    const torch::Tensor& uniform_rand,
+    uint64_t rng_seed = 0);
+
+// Wave 4B: Vectorized pack/unpack of [L, H] uint8 FP8 + [L, K] f32 weights + [L, K] i64 ids
+// into a single [L, H + K*8] uint8 buffer for 1-collective pure-MCCL Early MoE AllGather.
+torch::Tensor v13_mk_pack_fp8_gate_u8(
+    const torch::Tensor& fp8_in,
+    const torch::Tensor& weights_f32,
+    const torch::Tensor& indices_i64);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_mk_unpack_fp8_gate_u8(
+    const torch::Tensor& packed_all,
+    int64_t hidden_cols,
+    int64_t topk);
 
 // Fused sparse speculative rejection verify.
 // Supports both greedy draft (draft_sparse_ids empty: p_acc = p_t(dt)) and
@@ -865,7 +918,76 @@ torch::Tensor v13_sparse_tree_2b_rejection_verify(
     const torch::Tensor& u_rec,
     torch::Tensor& branch_b_win_out,
     torch::Tensor& embeddings_inout,
-    int32_t is_tree_2l_override = -1);
+    int32_t is_tree_2l_override = -1,
+    uint64_t rng_seed = 0);
+
+// =============================================================================
+// Wave 2 MegaKernels: Rowwise FP8 + Fused ViT/SwiGLU + Graph-safe Late128 SWA
+// =============================================================================
+std::pair<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
+    const torch::Tensor& x_bf16);
+
+std::pair<torch::Tensor, torch::Tensor> v13_mk_vit_rmsnorm_rowwise_fp8_pad16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& weight_bf16,
+    double eps);
+
+std::pair<torch::Tensor, torch::Tensor> v13_mk_vit_add_bias_rmsnorm_rowwise_fp8_pad16(
+    torch::Tensor& x_inout,
+    const std::optional<torch::Tensor>& y_bf16,
+    const std::optional<torch::Tensor>& bias_bf16,
+    const torch::Tensor& norm_w_bf16,
+    double eps);
+
+std::pair<torch::Tensor, torch::Tensor> v13_mk_swiglu_rowwise_fp8_pad16(
+    const torch::Tensor& gate_up_bf16,
+    int64_t valid_rows,
+    double limit = 0.0);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_mk_vit_qkv_bias_rope_split(const torch::Tensor& qkv_padded,
+                               const torch::Tensor& bias_bf16,
+                               const torch::Tensor& cos_all,
+                               const torch::Tensor& sin_all,
+                               int64_t batch,
+                               int64_t seq_len,
+                               int64_t heads,
+                               int64_t head_dim);
+
+void v13_mk_swa_commit_by_positions(torch::Tensor& cache_swa,
+                                    const torch::Tensor& swa_table,
+                                    const torch::Tensor& positions,
+                                    const torch::Tensor& current_kv);
+
+torch::Tensor v13_mk_late128_concat_picks(const torch::Tensor& comp_picks,
+                                          int64_t base_rows,
+                                          int64_t comp_limit);
+
+std::pair<torch::Tensor, torch::Tensor>
+v13_mk_out_rope_transpose_rowwise_fp8_pad16(const torch::Tensor& attention,
+                                            const torch::Tensor& positions,
+                                            const torch::Tensor& table);
+
+std::pair<torch::Tensor, torch::Tensor>
+v13_mk_grouped_ptrs_transpose_rowwise_fp8_pad16(
+    const std::vector<torch::Tensor>& group_outs,
+    int64_t valid_rows);
+
+torch::Tensor v13_mk_out_rope_transpose_bf16_pad16(
+    const torch::Tensor& attention,
+    const torch::Tensor& positions,
+    const torch::Tensor& table);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_mk_mhc_post_pre_norm_fp8(
+    const torch::Tensor& value,
+    const torch::Tensor& residual,
+    const torch::Tensor& attn_post,
+    const torch::Tensor& attn_comb,
+    const torch::Tensor& attn_pre,
+    const torch::Tensor& norm_weight,
+    double eps,
+    double fp8_scale);
 
 // Wave 4D: expose W10E Tree-2L batch/Q activation check for SampleVerifyGraph.
 int32_t v13_w10e_tree_2l_active_for_batch(int64_t B, int64_t Q);
@@ -1000,3 +1122,4 @@ bool v13_w4_draft_graph_update_inputs(
     const std::vector<int64_t>& prev_contexts);
 
 }  // namespace xllm::kernel::musa
+

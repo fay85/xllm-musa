@@ -3810,26 +3810,54 @@ __global__ void __launch_bounds__(kThreads) indexer_candidates_native_kernel(
   __shared__ uint32_t s_mode;
   __shared__ uint32_t s_low16_nonzero;
 
-  // Step 1: compute per-block amax over [0, active_blocks).
-  for (int32_t b = tid; b < active_blocks; b += kThreads) {
-    const int32_t start = b * block_size;
-    const int32_t end = min(start + block_size, width);
-    bool any_valid = false;
-    float m = -INFINITY;
-    for (int32_t c = start; c < end; ++c) {
-      const float v = score_row[c];
-      if (!(isinf(v) && v < 0.0f)) {
-        if (!any_valid || v > m || isnan(v)) {
-          m = v;
+  // Wave 8.5: Coalesced warp-per-block Step 1 amax (fixes 16-64x uncoalesced stride loads!).
+  if (block_size >= 16) {
+    const int32_t warp_id_c = tid >> 5;
+    const int32_t n_warps_c = kThreads >> 5;
+    for (int32_t b = warp_id_c; b < active_blocks; b += n_warps_c) {
+      const int32_t start = b * block_size;
+      const int32_t end = min(start + block_size, width);
+      bool any_valid = false;
+      float m = -INFINITY;
+      for (int32_t c = start + lane; c < end; c += 32) {
+        const float v = __ldg(score_row + c);
+        if (!(isinf(v) && v < 0.0f)) {
+          if (!any_valid || v > m || isnan(v)) m = v;
+          any_valid = true;
         }
-        any_valid = true;
+      }
+#pragma unroll
+      for (int32_t off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(kFullWarp, m, off);
+        const uint32_t oa = __shfl_down_sync(kFullWarp, any_valid ? 1u : 0u, off);
+        if (oa) {
+          if (!any_valid || ov > m || isnan(ov)) m = ov;
+          any_valid = true;
+        }
+      }
+      if (lane == 0) {
+        if (static_cast<int64_t>(b) == latest_blk) m = INFINITY;
+        blk_max[b] = m;
+        blk_keep[b] = 0u;
       }
     }
-    if (static_cast<int64_t>(b) == latest_blk) {
-      m = INFINITY;
+  } else {
+    for (int32_t b = tid; b < active_blocks; b += kThreads) {
+      const int32_t start = b * block_size;
+      const int32_t end = min(start + block_size, width);
+      bool any_valid = false;
+      float m = -INFINITY;
+      for (int32_t c = start; c < end; ++c) {
+        const float v = score_row[c];
+        if (!(isinf(v) && v < 0.0f)) {
+          if (!any_valid || v > m || isnan(v)) m = v;
+          any_valid = true;
+        }
+      }
+      if (static_cast<int64_t>(b) == latest_blk) m = INFINITY;
+      blk_max[b] = m;
+      blk_keep[b] = 0u;
     }
-    blk_max[b] = m;
-    blk_keep[b] = 0u;
   }
   __syncthreads();
 
@@ -4090,7 +4118,7 @@ torch::Tensor deepseek_v41_indexer_select_native(
   }();
   static const int64_t w9y_smem1024_max_q = []() {
     const char* e = std::getenv("XLLM_DSV41_W9Y_SMEM1024_MAX_Q");
-    return (e && e[0]) ? std::stoll(e) : int64_t{64};
+    return (e && e[0]) ? std::stoll(e) : int64_t{512};
   }();
   static const int64_t w9y_smem1024_max_w = []() {
     const char* e = std::getenv("XLLM_DSV41_W9Y_SMEM1024_MAX_W");
@@ -4101,7 +4129,14 @@ torch::Tensor deepseek_v41_indexer_select_native(
     return e != nullptr && e[0] == '1' && e[1] == '\0';
   }();
   (void)w9y_nosort_env;
-  if (w9y_smem1024_sel && bf16_scores_guaranteed &&
+  static const int64_t w8_single_prio_max_q = []() {
+    const char* e = std::getenv("XLLM_DSV41_W8_SINGLE_SELECT_MAX_Q");
+    return (e != nullptr && e[0] != '\0') ? std::stoll(e) : int64_t{0};
+  }();
+  const bool prefer_w8_single =
+      w5q_mb_select && w8_single_prio_max_q > 0 && num_q >= 1 &&
+      num_q <= w8_single_prio_max_q && num_q <= kMaxMbQ && width >= 4096;
+  if (!prefer_w8_single && w9y_smem1024_sel && bf16_scores_guaranteed &&
       num_q >= w9y_smem1024_min_q && num_q <= w9y_smem1024_max_q &&
       width > 0 && count > 0 && width <= w9y_smem1024_max_w && width <= 32768 && count <= kMaxTopK) {
     static std::once_flag w9y_smem_attr_once;

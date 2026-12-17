@@ -18,6 +18,7 @@ limitations under the License.
 #include <absl/strings/match.h>
 #include <glog/logging.h>
 
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -214,8 +215,17 @@ bool EncoderInputGatherVisitor::visit(MMDataItem& item) {
 }
 
 bool EncoderInputGatherVisitor::finish(MMBatchData& mm_data) {
+  static const bool mk_zero_copy_pixels = []() {
+    const char* e = std::getenv("XLLM_DSV41_MK_ZERO_COPY_MM_PIXELS");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
   MMDict dict;
-  for (const auto& pair : datas_) {
+  for (auto& pair : datas_) {
+    if (mk_zero_copy_pixels && pair.first == "pixel_values" &&
+        pair.second.size() > 1) {
+      dict[pair.first] = std::move(pair.second);
+      continue;
+    }
     torch::Tensor tar;
     if (safe_concat(pair.second, tar)) {
       dict[pair.first] = tar;

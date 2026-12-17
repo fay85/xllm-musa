@@ -145,7 +145,7 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v11: removes the redundant destination origin; derive each step's origin
 // from remote_shared_num and local_block_start instead.
 // v12: DiT forward inputs store a length-prefixed list of LoRA adapter IDs.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000CULL;
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000DULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -166,6 +166,7 @@ struct RawInputLayoutHeader final {
   uint64_t descriptor_bytes = 0;
   uint64_t tensor_arena_offset = 0;
   uint64_t tensor_arena_bytes = 0;
+  uint64_t device_tensor_arena_bytes = 0;
 };
 
 struct RawInputSectionCursor final {
@@ -176,6 +177,7 @@ struct RawInputSectionCursor final {
 struct RawInputSerializeContext final {
   RawInputSectionCursor descriptor;
   RawInputSectionCursor tensor_arena;
+  uint64_t device_tensor_arena_bytes = 0;
 };
 
 inline size_t get_string_size(const std::string& str) {
@@ -2593,10 +2595,32 @@ inline void initialize_device_buffer_session(ReadContext& context,
       existing_host_buffer.data_ptr() == payload_base &&
       existing_host_buffer.is_pinned();
   if (!can_reuse_payload) {
-    auto host_buffer = allocate_pinned_host_tensor(
-        {static_cast<int64_t>(payload_size)}, torch::kUInt8, true);
-    std::memcpy(host_buffer.data_ptr(), payload_base, payload_size);
-    forward_input.input_host_buffer = std::move(host_buffer);
+    static const bool mk_persist_pin = []() {
+      const char* e = std::getenv("XLLM_MK_SHM_PERSISTENT_PINNED");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (mk_persist_pin && payload_size <= (32ULL << 20)) {
+      static thread_local torch::Tensor s_pin_ring[4];
+      static thread_local uint32_t s_pin_idx = 0;
+      const uint32_t slot = s_pin_idx++ & 3u;
+      auto& backing = s_pin_ring[slot];
+      if (!backing.defined() ||
+          static_cast<uint64_t>(backing.numel()) < payload_size) {
+        uint64_t cap = 262144ULL;
+        while (cap < payload_size) cap <<= 1;
+        backing = allocate_pinned_host_tensor(
+            {static_cast<int64_t>(cap)}, torch::kUInt8, true);
+      }
+      torch::Tensor host_view =
+          backing.narrow(0, 0, static_cast<int64_t>(payload_size));
+      std::memcpy(host_view.data_ptr(), payload_base, payload_size);
+      forward_input.input_host_buffer = std::move(host_view);
+    } else {
+      auto host_buffer = allocate_pinned_host_tensor(
+          {static_cast<int64_t>(payload_size)}, torch::kUInt8, true);
+      std::memcpy(host_buffer.data_ptr(), payload_base, payload_size);
+      forward_input.input_host_buffer = std::move(host_buffer);
+    }
   }
   const torch::Tensor& host_input_buffer = forward_input.input_host_buffer;
   context.host_buffer_pinned = host_input_buffer.is_pinned();
@@ -2668,7 +2692,8 @@ inline void deserialize_forward_input_payload(
     Stream* stream,
     bool materialize_device_buffer = true,
     bool stabilize_dit_host_tensors = false,
-    bool non_blocking_device_upload = false) {
+    bool non_blocking_device_upload = false,
+    bool allow_zero_copy_host_mm = false) {
   const char* payload_base = buffer;
   // Bound the payload before the first field: read_data() does not check.
   CHECK_GE(buffer_size, sizeof(RawInputLayoutHeader))
@@ -2681,6 +2706,7 @@ inline void deserialize_forward_input_payload(
   read_data(buffer, layout.descriptor_bytes);
   read_data(buffer, layout.tensor_arena_offset);
   read_data(buffer, layout.tensor_arena_bytes);
+  read_data(buffer, layout.device_tensor_arena_bytes);
   // Bound each term by subtraction: untrusted header fields must not wrap these
   // checks before the pointer arithmetic below consumes them.
   CHECK_LE(layout.descriptor_bytes, buffer_size - sizeof(RawInputLayoutHeader))
@@ -2692,8 +2718,21 @@ inline void deserialize_forward_input_payload(
       << "raw input tensor arena offset overflow";
   CHECK_LE(layout.tensor_arena_bytes, buffer_size - layout.tensor_arena_offset)
       << "raw input layout overflow";
+  CHECK_LE(layout.device_tensor_arena_bytes, layout.tensor_arena_bytes)
+      << "raw input device tensor arena overflow";
   CHECK_EQ(layout.tensor_arena_offset % kRawInputTensorArenaAlignment, 0)
       << "raw input tensor arena offset is not aligned";
+
+  static const bool mk_host_mmdata = []() {
+    const char* e = std::getenv("XLLM_MK_SHM_HOST_MMDATA");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
+  const bool split_host_mm =
+      allow_zero_copy_host_mm && mk_host_mmdata && !non_blocking_device_upload &&
+      layout.device_tensor_arena_bytes < layout.tensor_arena_bytes;
+  const uint64_t device_payload_size = split_host_mm
+      ? (layout.tensor_arena_offset + layout.device_tensor_arena_bytes)
+      : buffer_size;
 
   DeviceBufferSession device_session;
   const char* descriptor_base = buffer;
@@ -2706,7 +2745,7 @@ inline void deserialize_forward_input_payload(
                                    forward_input,
                                    device,
                                    payload_base,
-                                   buffer_size,
+                                   device_payload_size,
                                    layout.tensor_arena_offset,
                                    stream,
                                    materialize_device_buffer,
@@ -2826,7 +2865,6 @@ inline void deserialize_forward_input_payload(
   read_tensor(context, input_params.block_copy.src_block_indices, stream);
   read_tensor(context, input_params.block_copy.dst_block_indices, stream);
   read_tensor(context, input_params.block_copy.cum_sum, stream);
-  read_mm_batch_data(context, input_params.multimodal.mm_data);
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_cache_tokens_nums,
                          input_params.attention.host.kv_cache_tokens_nums,
@@ -2917,6 +2955,15 @@ inline void deserialize_forward_input_payload(
     read_dit_forward_input(
         context, dit_forward_input, stabilize_dit_host_tensors);
   }
+
+  if (split_host_mm) {
+    // Zero-copy host-only MMData directly from SHM (avoids 8x GPU DMA of pixel_values!).
+    context.device_session = nullptr;
+    context.tensor_cursor =
+        payload_base + layout.tensor_arena_offset + layout.device_tensor_arena_bytes;
+    context.host_buffer_pinned = false;
+  }
+  read_mm_batch_data(context, input_params.multimodal.mm_data);
 
   finalize_device_buffer_session(device_session, stream);
   forward_input.input_host_buffer_has_layout = true;
@@ -3329,7 +3376,6 @@ inline void serialize_forward_input_sections(
   write_tensor(context, input_params.block_copy.src_block_indices);
   write_tensor(context, input_params.block_copy.dst_block_indices);
   write_tensor(context, input_params.block_copy.cum_sum);
-  write_mm_batch_data(context, input_params.multimodal.mm_data);
   write_host_vector_or_tensor(
       context,
       input_params.attention.host.kv_cache_tokens_nums,
@@ -3402,6 +3448,8 @@ inline void serialize_forward_input_sections(
   if (has_dit_forward_input) {
     write_dit_forward_input(context, *input_params.dit_forward_input);
   }
+  context.device_tensor_arena_bytes = context.tensor_arena.size;
+  write_mm_batch_data(context, input_params.multimodal.mm_data);
 }
 
 inline RawInputLayoutHeader calculate_forward_input_layout(
@@ -3414,7 +3462,8 @@ inline RawInputLayoutHeader calculate_forward_input_layout(
   return RawInputLayoutHeader{kRawInputFormatTag,
                               context.descriptor.size,
                               tensor_arena_offset,
-                              context.tensor_arena.size};
+                              context.tensor_arena.size,
+                              context.device_tensor_arena_bytes};
 }
 
 inline void serialize_forward_input(const ForwardInput& input,
@@ -3425,15 +3474,18 @@ inline void serialize_forward_input(const ForwardInput& input,
   write_data(buffer, layout.descriptor_bytes);
   write_data(buffer, layout.tensor_arena_offset);
   write_data(buffer, layout.tensor_arena_bytes);
+  write_data(buffer, layout.device_tensor_arena_bytes);
 
   RawInputSerializeContext context{
-      {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}};
+      {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}, 0};
   serialize_forward_input_sections(input, context);
 
   CHECK_EQ(context.descriptor.size, layout.descriptor_bytes)
       << "forward input descriptor size mismatch";
   CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes)
       << "forward input tensor arena size mismatch";
+  CHECK_EQ(context.device_tensor_arena_bytes, layout.device_tensor_arena_bytes)
+      << "forward input device tensor arena size mismatch";
 
   const uint64_t padding_bytes =
       layout.tensor_arena_offset -
@@ -3845,7 +3897,9 @@ bool ForwardSharedMemoryManager::input_read(
                                     device,
                                     stream_.get(),
                                     materialize_device_buffer,
-                                    /*stabilize_dit_host_tensors=*/true);
+                                    /*stabilize_dit_host_tensors=*/true,
+                                    /*non_blocking_device_upload=*/false,
+                                    /*allow_zero_copy_host_mm=*/true);
 
   return true;
 }

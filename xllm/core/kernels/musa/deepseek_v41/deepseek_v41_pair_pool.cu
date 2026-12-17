@@ -273,10 +273,16 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
   const int64_t q_base = req * per_req_q;
   const int64_t start = positions[q_base];
   // Wave 10A: Unified 2-branch tree across Q in {6, 8, 10} (b_slot = Q-2)!
-  const int64_t b_slot = per_req_q - 2;  // 4 for q=6, 6 for q=8, 8 for q=10
-  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
-  const int64_t branch_depth = (pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1);
-  const bool is_branch_grp = (branch_depth >= 0 && group == (groups_per_req - 1));
+  const int64_t b_slot_orig = per_req_q - 2;
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10 || per_req_q == 12 || per_req_q == 16)
+                            ? positions[q_base + b_slot_orig]
+                            : int64_t{-1};
+  const bool is_wide_cu = ((per_req_q == 12 || per_req_q == 16) && pos_b == start + 2);
+  const int64_t b_slot = is_wide_cu ? (group * 2) : b_slot_orig;
+  const int64_t branch_depth = is_wide_cu
+      ? ((group >= 3) ? ((per_req_q == 12) ? ((group >= 5) ? 1 : 0) : ((group >= 6) ? 1 : 0)) : -1)
+      : ((pos_b == start + 1) ? 0 : ((pos_b == start + 2) ? 1 : -1));
+  const bool is_branch_grp = is_wide_cu ? (group >= 3) : (branch_depth >= 0 && group == (groups_per_req - 1));
   const int64_t out_row = req * groups_per_req + group;
 
   int64_t rope_pos = (start / 2 + group) * 2;
@@ -297,7 +303,7 @@ __global__ void __launch_bounds__(128) w6j_batched_pair_pool_norm_512_kernel(
     } else {
       rope_pos = start + 1;
       scat_pos = start + b_slot - 1;
-      v0_ptr = fused_kv_gate + (q_base + (is_tree_2l ? int64_t{1} : b_slot)) * (2 * kDim);
+      v0_ptr = fused_kv_gate + (q_base + ((!is_wide_cu && is_tree_2l) ? int64_t{1} : b_slot)) * (2 * kDim);
       s0_ptr = v0_ptr + kDim;
       v1_ptr = fused_kv_gate + (q_base + b_slot + 1) * (2 * kDim);
       s1_ptr = v1_ptr + kDim;
@@ -399,10 +405,17 @@ __global__ void __launch_bounds__(128) w6j_batched_park_tail_512_kernel(
   const int64_t start = positions[q_base];
   // Wave 10A: Unified 2-branch park_tail across Q in {6, 8, 10}
   const int64_t b_slot = per_req_q - 2;
-  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10) ? positions[q_base + b_slot] : int64_t{-1};
-  const bool is_tree_2b = (pos_b == start + 1 || pos_b == start + 2);
+  const int64_t pos_b = (per_req_q == 6 || per_req_q == 8 || per_req_q == 10 || per_req_q == 12 || per_req_q == 16)
+                            ? positions[q_base + b_slot]
+                            : int64_t{-1};
+  const bool is_wide_pk = ((per_req_q == 12 || per_req_q == 16) && pos_b == start + 2);
+  const bool is_tree_2b = !is_wide_pk && (pos_b == start + 1 || pos_b == start + 2);
   int64_t park_pos = start + row;
-  if (is_tree_2b && row >= b_slot) {
+  if (is_wide_pk && row >= 6) {
+    const int64_t logical_pos = positions[q_base + row];
+    if ((logical_pos & 1) != 0) return;
+    park_pos = (start + (start & 1)) + (row & ~int64_t{1});
+  } else if (is_tree_2b && row >= b_slot) {
     const int64_t logical_pos = positions[q_base + row];
     if ((logical_pos & 1) != 0) return;
     park_pos = (start + (start & 1)) + b_slot;

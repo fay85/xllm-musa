@@ -46,6 +46,12 @@ class DeepseekV41PromptProcessor final : public PromptProcessor {
   // stripped from the tail with a WARNING, so the silent correction stays
   // observable.
   bool process(std::string& prompt, const MMData& mm_data) override;
+  int process_and_tokenize(std::string& prompt,
+                           const MMData& mm_data,
+                           const Tokenizer* tokenizer,
+                           std::vector<int32_t>& token_ids) override;
+  void prewarm_prompt_segments(const std::string& prompt,
+                               const Tokenizer* tokenizer) const override;
   // Prepends `COMPRESS_PAD_TO - 1 - start_idx % COMPRESS_PAD_TO` IMAGE_PAD
   // sentinels before every image block so its first token lands at
   // `COMPRESS_PAD_TO - 1 (mod COMPRESS_PAD_TO)` -- the last slot of the

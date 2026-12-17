@@ -39,6 +39,7 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
 
   bool bind_prompt_tokens(const std::vector<int32_t>& token_ids,
                           MMData& mm_data) const override;
+  void prewarm_prompt_segments(const std::string& prompt) const override;
 
  private:
   bool process_misses(const std::vector<MMInputItem>& miss_inputs,

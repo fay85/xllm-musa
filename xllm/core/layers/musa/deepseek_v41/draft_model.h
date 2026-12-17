@@ -86,6 +86,23 @@ class DeepseekV41DraftModel final {
     CHECK_EQ(head_.size(1), main_norm_.numel());
     CHECK_EQ(head_.size(0) * world, embedding_.size(0));
     epsilon_ = configs.front().attention.epsilon;
+    static const bool mk_draft_fp8_head =
+        util::get_bool_env("XLLM_DSV41_MK_DRAFT_FP8_HEAD", true);
+    if (mk_draft_fp8_head && head_.scalar_type() == torch::kBFloat16 &&
+        (head_.size(0) % 16) == 0 && (head_.size(1) % 16) == 0) {
+      c10::DeviceGuard dg(head_.device());
+      torch::Tensor wf = head_.to(torch::kFloat32);
+      torch::Tensor sc =
+          (std::get<0>(wf.abs().max(/*dim=*/1, /*keepdim=*/true)) / 448.0f)
+              .clamp_min(1.0e-12f);
+      torch::Tensor q =
+          (wf / sc).clamp(-448.0f, 448.0f).to(torch::kFloat8_e4m3fn).contiguous();
+      head_fp8_t_ = q.t();
+      head_col_scale_ = sc.t().contiguous();
+      head_fp8_ready_ = true;
+      LOG_FIRST_N(INFO, 2) << "V41_MK_DRAFT_FP8_HEAD_READY N=" << head_.size(0)
+                           << " K=" << head_.size(1);
+    }
     // W6S-3: Pre-stack 3 draft layers' wkv [512, 5120] -> [1536, 5120] + kv_norm [3, 512]
     // for 1 batched GEMM + 1 fused 3-layer norm+rope+qdq+scatter kernel!
     if (weights.size() == 3 &&
@@ -474,6 +491,14 @@ class DeepseekV41DraftModel final {
   torch::Tensor logits_local(const torch::Tensor& hidden) const {
     CHECK_EQ(hidden.dim(), 2);
     CHECK_EQ(hidden.size(1), head_.size(1));
+    if (head_fp8_ready_ && hidden.size(0) > 0 &&
+        hidden.scalar_type() == torch::kBFloat16) {
+      auto [xf, xs] = kernel::musa::v13_mk_bf16_to_rowwise_fp8_pad16(hidden);
+      return at::_scaled_mm(
+                 xf, head_fp8_t_, xs, head_col_scale_,
+                 std::nullopt, std::nullopt, torch::kBFloat16)
+          .narrow(0, 0, hidden.size(0));
+    }
     static const bool w6l_wmma_head =
         util::get_bool_env("XLLM_DSV41_W6L_WMMA_LM_HEAD", false);
     if (w6l_wmma_head && hidden.size(0) > 0 && hidden.size(0) <= 24 &&
@@ -512,6 +537,9 @@ class DeepseekV41DraftModel final {
   torch::Tensor main_norm_;
   torch::Tensor output_norm_;
   torch::Tensor head_;
+  torch::Tensor head_fp8_t_;
+  torch::Tensor head_col_scale_;
+  bool head_fp8_ready_ = false;
   torch::Tensor rope_;
   ProcessGroup* attention_group_;
   bool gather_bf16_bits_ = false;

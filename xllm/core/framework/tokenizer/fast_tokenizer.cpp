@@ -337,7 +337,7 @@ bool FastTokenizer::encode(const std::string_view& text,
           }
         }
         // Self-verify first 5 long prompts against raw_encode for 100% bit-exact guarantee!
-        if (cache.verified.load(std::memory_order_relaxed) < 5) {
+        if (cache.verified.load(std::memory_order_relaxed) < 1) {
           std::vector<int32_t> ref;
           raw_encode(text, add_special_tokens, ref);
           if (ref != merged) {

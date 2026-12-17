@@ -458,12 +458,17 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     const char* p = std::getenv("XLLM_WAVE9W_RAGGED_GU_32_DYNM_SO");
     return p ? std::string(p) : std::string{};
   }();
+  static const int64_t mk_gu16_small_max_bound = []() {
+    const char* p = std::getenv("XLLM_DSV41_MK_GU16_SMALL_MAX_BOUND");
+    return (p && p[0]) ? std::stoll(p) : int64_t{7680};
+  }();
   const bool use_dyn = live_m.defined();
+  const bool use_gu16_small =
+      use_dyn && alignment == 16 && input.size(0) <= mk_gu16_small_max_bound &&
+      !so_gu16_small_dyn.empty();
   const std::string& chosen = use_dyn
       ? ((alignment == 16)
-             ? ((input.size(0) <= 864 && !so_gu16_small_dyn.empty())
-                    ? so_gu16_small_dyn
-                    : so_gu16_dyn)
+             ? (use_gu16_small ? so_gu16_small_dyn : so_gu16_dyn)
              : so_gu32_dyn)
       : ((alignment == 16) ? so_gu16 : so_gu32);
   CHECK(!chosen.empty()) << "Missing ragged GU SO for alignment=" << alignment << " dyn=" << use_dyn;
@@ -477,11 +482,15 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
     const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_16_MAX_PADDED");
     return (p && p[0]) ? std::max<int64_t>(1360, std::stoll(p)) : int64_t{2048};
   }();
+  static const int64_t w10b_gu32_sm_mult = []() {
+    const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_GU_32_SM_MULT");
+    return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{2};
+  }();
   const int64_t sm_cnt =
-      (use_dyn && alignment == 16 && input.size(0) <= w10b_ragged16_max_padded)
+      (use_gu16_small || (use_dyn && alignment == 16 && input.size(0) <= w10b_ragged16_max_padded))
           ? (base_sm * w10b_gu16_sm_mult)
-          : base_sm;
-  if (sm_cnt > base_sm && input.size(0) > 1360) {
+          : ((use_dyn && alignment == 32) ? (base_sm * w10b_gu32_sm_mult) : base_sm);
+  if (sm_cnt > base_sm && alignment == 16 && input.size(0) > 1360) {
     LOG_FIRST_N(INFO, 2) << "V41_W5P_W10B_GU16_SM_MULT_EXTENDED padded="
                          << input.size(0) << " sm_cnt=" << sm_cnt;
   }
@@ -584,11 +593,15 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
       const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_16_MAX_PADDED");
       return (p && p[0]) ? std::max<int64_t>(1360, std::stoll(p)) : int64_t{2048};
     }();
+    static const int64_t w10b_dn32_sm_mult = []() {
+      const char* p = std::getenv("XLLM_DSV41_W10B_RAGGED_DN_32_SM_MULT");
+      return (p && p[0]) ? std::max<int64_t>(1, std::stoll(p)) : int64_t{1};
+    }();
     const int64_t sm_cnt =
         (use_dyn && alignment == 16 && input.size(0) <= w10b_ragged16_max_padded)
             ? (base_sm * w10b_dn16_sm_mult)
-            : base_sm;
-    if (sm_cnt > base_sm && input.size(0) > 1360) {
+            : ((use_dyn && alignment == 32) ? (base_sm * w10b_dn32_sm_mult) : base_sm);
+    if (sm_cnt > base_sm && alignment == 16 && input.size(0) > 1360) {
       LOG_FIRST_N(INFO, 2) << "V41_W5P_W10B_DN16_SM_MULT_EXTENDED padded="
                            << input.size(0) << " sm_cnt=" << sm_cnt;
     }

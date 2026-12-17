@@ -46,6 +46,11 @@ bool CacheableMultimodalProcessor::bind_prompt_tokens(
   return inner_->bind_prompt_tokens(token_ids, mm_data);
 }
 
+void CacheableMultimodalProcessor::prewarm_prompt_segments(
+    const std::string& prompt) const {
+  inner_->prewarm_prompt_segments(prompt);
+}
+
 bool CacheableMultimodalProcessor::process_multimodal(const MMInput& inputs,
                                                       MMData& data) const {
   ProcessorCacheLookupVisitor cache_lookup_visitor(*cache_, inputs.size());

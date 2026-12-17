@@ -60,6 +60,8 @@ class MultimodalProcessorBase {
     return !mm_data.valid();
   }
 
+  virtual void prewarm_prompt_segments(const std::string& /*prompt*/) const {}
+
  protected:
   MultimodalProcessorBase(
       std::shared_ptr<Tokenizer> tokenizer,
@@ -138,11 +140,20 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
   bool process_prompt(std::string& prompt,
                       MMData& mm_data,
                       std::vector<int32_t>& token_ids) override {
-    if (!prompt_processor_->process(prompt, mm_data)) {
+    const int fast_rc = prompt_processor_->process_and_tokenize(
+        prompt, mm_data, tokenizer(), token_ids);
+    if (fast_rc < 0) {
       return false;
     }
-    if (!tokenize(prompt, token_ids)) {
-      return false;
+    if (fast_rc > 0) {
+      pad_to_max_length(token_ids);
+    } else {
+      if (!prompt_processor_->process(prompt, mm_data)) {
+        return false;
+      }
+      if (!tokenize(prompt, token_ids)) {
+        return false;
+      }
     }
     if (!prompt_processor_->adjust_token_layout(token_ids, mm_data)) {
       return false;
@@ -159,6 +170,10 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
       return prompt_processor_->validate_text_tokens(token_ids);
     }
     return prompt_processor_->find_mm_spans(token_ids, mm_data);
+  }
+
+  void prewarm_prompt_segments(const std::string& prompt) const override {
+    prompt_processor_->prewarm_prompt_segments(prompt, tokenizer());
   }
 
   bool process_multimodal(const MMInput& inputs, MMData& data) const override {

@@ -62,6 +62,7 @@ class DeepseekV41W4A8Experts final {
       interleave_gate_up_blk8_inplace(gate_up_, gate_up_scale_);
       kernel::musa::deepseek_v41_w4a8_prewarm_const_scale(
           gate_up_.device(), down_input_scale_);
+      kernel::musa::deepseek_v41_w4a8_prewarm_zero_ids(gate_up_.device());
       blk8_interleaved_ = true;
       LOG_FIRST_N(INFO, 2) << "V41_W9P_BLK8_INTERLEAVE_READY G=" << gate_up_.size(0)
                            << " N=" << gate_up_.size(1)
@@ -138,6 +139,37 @@ class DeepseekV41W4A8Experts final {
           down, mapped_ids, d_rr, route_weights.contiguous(),
           /*first_expert=*/0, output_bf16);
     }
+    static const bool mk_late128_w9z_rag =
+        util::get_bool_env("XLLM_DSV41_MK_LATE128_W9Z_RAGGED", true);
+    static const bool mk_draft_w9z_rag_fwd =
+        util::get_bool_env("XLLM_DSV41_MK_DRAFT_W9Z_RAGGED", true);
+    static const bool w9z_dec_rag_fwd =
+        util::get_bool_env("XLLM_DSV41_W9Z_DECODE_RAGGED_W4A8", false);
+    const bool is_late128_w9z =
+        mk_late128_w9z_rag && gate_up_.size(0) == 48 && input.size(0) == 128;
+    const bool is_draft_w9z =
+        mk_draft_w9z_rag_fwd && gate_up_.size(0) == 16 &&
+        input.size(0) >= 1 && input.size(0) <= 128;
+    if (w9z_dec_rag_fwd && blk8_interleaved_ &&
+        (is_late128_w9z || is_draft_w9z) &&
+        gate_up_input_scale_ > 0.0 && down_input_scale_ > 0.0 &&
+        input.scalar_type() == torch::kBFloat16) {
+      auto ids_c = ids.contiguous();
+      auto [down_raw, d_rr, mapped_ids, first_e] =
+          kernel::musa::deepseek_v41_w4a8_forward_raw_ragged_decode(
+              input.contiguous(), ids_c,
+              gate_up_, gate_up_scale_, down_, down_scale_,
+              first_expert_, gate_up_input_scale_, down_input_scale_, limit_);
+      if (is_draft_w9z) {
+        LOG_FIRST_N(INFO, 4) << "V41_MK_DRAFT_G16_W9Z_RAGGED_ACTIVE rows=" << input.size(0)
+                             << " bf16=" << output_bf16;
+      } else {
+        LOG_FIRST_N(INFO, 2) << "V41_MK_LATE128_W9Z_RAGGED_ACTIVE rows=" << input.size(0)
+                             << " bf16=" << output_bf16;
+      }
+      return kernel::musa::deepseek_v41_w4a8_combine(
+          down_raw, mapped_ids, d_rr, route_weights.contiguous(), first_e, output_bf16);
+    }
     auto dispatched =
         kernel::musa::deepseek_v41_w4a8_dispatch(input.contiguous(),
                                                  ids.contiguous(),
@@ -181,11 +213,16 @@ class DeepseekV41W4A8Experts final {
         util::get_int_env("XLLM_DSV41_W9Z_DECODE_RAGGED_MIN_M", 1);
     static const int64_t w9z_dec_rag_max_m =
         util::get_int_env("XLLM_DSV41_W9Z_DECODE_RAGGED_MAX_M", 96);
+    static const bool mk_draft_w9z_rag =
+        util::get_bool_env("XLLM_DSV41_MK_DRAFT_W9Z_RAGGED", true);
+    const bool w9z_g_ok =
+        (gate_up_.size(0) == 48) || (mk_draft_w9z_rag && gate_up_.size(0) == 16);
     if (w9z_dec_rag && blk8_interleaved_ &&
-        gate_up_.size(0) == 48 &&
+        w9z_g_ok &&
         gate_up_input_scale_ > 0.0 && down_input_scale_ > 0.0 &&
         input.scalar_type() == torch::kBFloat16 &&
-        input.size(0) >= w9z_dec_rag_min_m && input.size(0) <= w9z_dec_rag_max_m) {
+        ((input.size(0) >= w9z_dec_rag_min_m && input.size(0) <= w9z_dec_rag_max_m) ||
+         (input.size(0) == 128 && util::get_bool_env("XLLM_DSV41_MK_LATE_PREFILL_GRAPH", true)))) {
       return kernel::musa::deepseek_v41_w4a8_forward_raw_ragged_decode(
           input.contiguous(), ids_c,
           gate_up_, gate_up_scale_, down_, down_scale_,

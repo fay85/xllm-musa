@@ -9050,7 +9050,13 @@ class CustomAllreduce {
             base_slot_bytes, slot_stride_bytes, slot_id);
         return;
       }
-      if (w9w_1pass_2row_max_m > mp_count_ && M > mp_count_ && M <= std::min(2 * mp_count_, w9w_1pass_2row_max_m) &&
+      static const bool mk_ar_1pass_3row = []() {
+        const char* e = std::getenv("XLLM_DSV41_MK_AR_1PASS_3ROW");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+      }();
+      const int w9w_eff_max_m = mk_ar_1pass_3row ? std::max(w9w_1pass_2row_max_m, 128) : w9w_1pass_2row_max_m;
+      const int w9w_row_cap = mk_ar_1pass_3row ? (3 * mp_count_) : (2 * mp_count_);
+      if (w9w_eff_max_m > mp_count_ && M > mp_count_ && M <= std::min(w9w_row_cap, w9w_eff_max_m) &&
           row_1pass_need <= (slot_stride_bytes >> 1)) {
         const int g2r = w9w_1pass_2row_grid60 ? std::min(mp_count_, M) : std::min(mp_count_, (M + 1) / 2);
         w9w_fused_push2s_1pass_256_2row_mhc_kernel<<<static_cast<uint32_t>(g2r), 256, 0, stream>>>(
@@ -9979,7 +9985,13 @@ class CustomAllreduce {
             base_slot_bytes, slot_stride_bytes, slot_id);
         return;
       }
-      if (w9w_w4_1pass_2row_max_m > mp_count_ && M > mp_count_ && M <= std::min(2 * mp_count_, w9w_w4_1pass_2row_max_m) &&
+      static const bool mk_w4_ar_1pass_3row = []() {
+        const char* e = std::getenv("XLLM_DSV41_MK_AR_1PASS_3ROW");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+      }();
+      const int w9w_w4_eff_max_m = mk_w4_ar_1pass_3row ? std::max(w9w_w4_1pass_2row_max_m, 128) : w9w_w4_1pass_2row_max_m;
+      const int w9w_w4_row_cap = mk_w4_ar_1pass_3row ? (3 * mp_count_) : (2 * mp_count_);
+      if (w9w_w4_eff_max_m > mp_count_ && M > mp_count_ && M <= std::min(w9w_w4_row_cap, w9w_w4_eff_max_m) &&
           row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
         const int g2r = w9w_w4_1pass_2row_grid60 ? std::min(mp_count_, M) : std::min(mp_count_, (M + 1) / 2);
         w9w_fused_push2s_1pass_256_2row_w4a8_combine_mhc_kernel<<<static_cast<uint32_t>(g2r), 256, 0, stream>>>(

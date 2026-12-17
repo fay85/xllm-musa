@@ -20,11 +20,14 @@ limitations under the License.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <future>
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/util/blocking_counter.h"
 #include "core/util/threadpool.h"
 #include "core/util/utils.h"
 #include "processors/deepseek_v41_prompt_processor.h"
@@ -236,6 +239,61 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
   const int64_t top = (best_height - fit_h) / 2;
   const int64_t left = (best_width - fit_w) / 2;
   if (resized.device().is_cpu() && resized.scalar_type() == torch::kUInt8) {
+    static const bool mk_u8_pixels = []() {
+      const char* e = std::getenv("XLLM_DSV41_MK_UINT8_PIXELS");
+      return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (mk_u8_pixels) {
+      const torch::Tensor r_c = resized.contiguous();
+      const uint8_t* src = r_c.data_ptr<uint8_t>();
+      pixel_values = torch::empty(
+          {n_vit_h * n_vit_w, channels, p, p},
+          torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+      uint8_t* dst = pixel_values.data_ptr<uint8_t>();
+      constexpr uint8_t kPadU8 = 127;
+      const int64_t patch_elems = channels * p * p;
+      const int64_t c_stride_dst = p * p;
+      const int64_t src_hw = fit_h * fit_w;
+      for (int64_t py = 0; py < n_vit_h; ++py) {
+        const int64_t y0 = py * p;
+        const bool interior_y = (y0 >= top) && (y0 + p <= top + fit_h);
+        for (int64_t px = 0; px < n_vit_w; ++px) {
+          const int64_t x0 = px * p;
+          uint8_t* patch_dst = dst + (py * n_vit_w + px) * patch_elems;
+          if (interior_y && (x0 >= left) && (x0 + p <= left + fit_w)) {
+            const int64_t base_off = (y0 - top) * fit_w + (x0 - left);
+            for (int64_t c = 0; c < channels; ++c) {
+              const uint8_t* src_c = src + c * src_hw + base_off;
+              uint8_t* dst_c = patch_dst + c * c_stride_dst;
+              for (int64_t dy = 0; dy < p; ++dy) {
+                std::memcpy(dst_c + dy * p, src_c + dy * fit_w, static_cast<size_t>(p));
+              }
+            }
+          } else {
+            for (int64_t c = 0; c < channels; ++c) {
+              const uint8_t* src_c = src + c * src_hw;
+              uint8_t* dst_c = patch_dst + c * c_stride_dst;
+              for (int64_t dy = 0; dy < p; ++dy) {
+                const int64_t sy = y0 + dy - top;
+                uint8_t* dst_row = dst_c + dy * p;
+                if (sy < 0 || sy >= fit_h) {
+                  std::memset(dst_row, kPadU8, static_cast<size_t>(p));
+                } else {
+                  const uint8_t* src_row = src_c + sy * fit_w;
+                  for (int64_t dx = 0; dx < p; ++dx) {
+                    const int64_t sx = x0 + dx - left;
+                    dst_row[dx] = (sx >= 0 && sx < fit_w) ? src_row[sx] : kPadU8;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      grid = torch::tensor({n_vit_h, n_vit_w}, torch::dtype(torch::kInt64))
+                 .reshape({1, 2});
+      return;
+    }
     static const std::array<c10::BFloat16, 256> kNormLut = []() {
       std::array<c10::BFloat16, 256> lut{};
       auto t = torch::arange(256, torch::kFloat32);
@@ -255,44 +313,39 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
     const int64_t patch_elems = channels * p * p;
     const int64_t c_stride_dst = p * p;
     const int64_t src_hw = fit_h * fit_w;
-    const c10::BFloat16* __restrict__ lut_ptr = kNormLut.data();
     for (int64_t py = 0; py < n_vit_h; ++py) {
       const int64_t y0 = py * p;
-      const bool y_interior = (y0 >= top) && (y0 + p <= top + fit_h);
+      const bool interior_y = (y0 >= top) && (y0 + p <= top + fit_h);
       for (int64_t px = 0; px < n_vit_w; ++px) {
         const int64_t x0 = px * p;
-        c10::BFloat16* __restrict__ patch_dst =
-            dst + (py * n_vit_w + px) * patch_elems;
-        if (y_interior && x0 >= left && x0 + p <= left + fit_w) {
-          const int64_t sy0 = y0 - top;
-          const int64_t sx0 = x0 - left;
+        c10::BFloat16* patch_dst = dst + (py * n_vit_w + px) * patch_elems;
+        if (interior_y && (x0 >= left) && (x0 + p <= left + fit_w)) {
+          const int64_t base_off = (y0 - top) * fit_w + (x0 - left);
           for (int64_t c = 0; c < channels; ++c) {
-            const uint8_t* __restrict__ src_c =
-                src + c * src_hw + sy0 * fit_w + sx0;
-            c10::BFloat16* __restrict__ dst_c = patch_dst + c * c_stride_dst;
+            const uint8_t* src_c = src + c * src_hw + base_off;
+            c10::BFloat16* dst_c = patch_dst + c * c_stride_dst;
             for (int64_t dy = 0; dy < p; ++dy) {
-              const uint8_t* __restrict__ src_row = src_c + dy * fit_w;
-              c10::BFloat16* __restrict__ dst_row = dst_c + dy * p;
+              const uint8_t* src_row = src_c + dy * fit_w;
+              c10::BFloat16* dst_row = dst_c + dy * p;
               for (int64_t dx = 0; dx < p; ++dx) {
-                dst_row[dx] = lut_ptr[src_row[dx]];
+                dst_row[dx] = kNormLut[src_row[dx]];
               }
             }
           }
         } else {
           for (int64_t c = 0; c < channels; ++c) {
-            const uint8_t* __restrict__ src_c = src + c * src_hw;
-            c10::BFloat16* __restrict__ dst_c = patch_dst + c * c_stride_dst;
+            const uint8_t* src_c = src + c * src_hw;
+            c10::BFloat16* dst_c = patch_dst + c * c_stride_dst;
             for (int64_t dy = 0; dy < p; ++dy) {
               const int64_t sy = y0 + dy - top;
-              c10::BFloat16* __restrict__ dst_row = dst_c + dy * p;
+              c10::BFloat16* dst_row = dst_c + dy * p;
               if (sy < 0 || sy >= fit_h) {
                 for (int64_t dx = 0; dx < p; ++dx) dst_row[dx] = pad_val;
               } else {
-                const uint8_t* __restrict__ src_row = src_c + sy * fit_w;
+                const uint8_t* src_row = src_c + sy * fit_w;
                 for (int64_t dx = 0; dx < p; ++dx) {
                   const int64_t sx = x0 + dx - left;
-                  dst_row[dx] =
-                      (sx >= 0 && sx < fit_w) ? lut_ptr[src_row[sx]] : pad_val;
+                  dst_row[dx] = (sx >= 0 && sx < fit_w) ? kNormLut[src_row[sx]] : pad_val;
                 }
               }
             }
@@ -351,15 +404,17 @@ bool DeepseekV41ImageProcessor::process(
     return true;
   }
   std::vector<torch::Tensor> pvs(n), grids(n);
-  static ThreadPool kImageProcPool(16, /*cpu_binding=*/false, "V41ImageProc");
-  TaskGroup img_group(n - 1);
+  static ThreadPool* img_proc_pool = new ThreadPool(
+      /*num_threads=*/16, /*cpu_binding=*/false, /*name=*/"DSV41ImgProc");
+  BlockingCounter img_cnt(static_cast<int32_t>(n - 1));
   for (size_t i = 1; i < n; ++i) {
-    kImageProcPool.schedule(img_group.wrap([&, i]() {
+    img_proc_pool->schedule([&, i]() {
       process_image(images[i], pvs[i], grids[i]);
-    }));
+      img_cnt.decrement_count();
+    });
   }
   process_image(images[0], pvs[0], grids[0]);
-  img_group.wait();
+  img_cnt.wait();
   output_items.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     output_items.emplace_back(

@@ -8,25 +8,39 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 ==============================================================================*/
 #pragma once
 
+#include <chrono>
+#include <c10/core/StreamGuard.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 #include <torch/utils.h>
+#include <torch_musa/csrc/core/MUSACachingAllocator.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "core/framework/model/aux_hidden_capture.h"
+#include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/parallel_state.h"
+#include "core/layers/musa/deepseek_v41/decode_capacity.h"
 #include "core/layers/musa/deepseek_v41/decoder.h"
 #include "core/layers/musa/deepseek_v41/gather_bits.h"
+#include "core/layers/musa/deepseek_v41/graph_pool_shared.h"
+#include "core/layers/musa/deepseek_v41/graph_ring_table.h"
 #include "core/layers/musa/deepseek_v41/prefill_tail.h"
 #include "core/layers/musa/deepseek_v41/profile_range.h"
+#include "core/layers/musa/deepseek_v41/state_checkpoint.h"
+#include "core/platform/cuda/device_capture_lock.h"
+#include "core/platform/musa/musa_graph_handle.h"
 
 namespace xllm::layer {
 
@@ -229,10 +243,13 @@ class DeepseekV41TextModel final {
           util::get_bool_env("XLLM_DSV41_FAST_NON_MULT8_SPLIT", false);
       // P2-pad: bypass 2-pass split completely when pad_non_mult8 is active and
       // total_n fits inside kDeepseekV41PrefillMaxRows with mult-8 padding.
+      static const bool mk_pad_mult16_chk =
+          util::get_bool_env("XLLM_DSV41_MK_PAD_MULT16_PREFILL", true);
+      const int64_t pad_align_chk = mk_pad_mult16_chk ? (2 * world) : world;
       const bool use_p2_pad =
           pad_non_mult8 && prefill_residual_partition_ &&
           replicated_attention_ && total_n > replay_window_ &&
-          ((total_n + world - 1) / world) * world <= kDeepseekV41PrefillMaxRows;
+          ((total_n + pad_align_chk - 1) / pad_align_chk) * pad_align_chk <= kDeepseekV41PrefillMaxRows;
       if (use_p2_pad) {
         // Fall through to single-pass partitioned prefill with tail padding below!
       } else if (fast_non_mult8 && total_n - rem >= kDeepseekV41PrefillTileRows &&
@@ -494,13 +511,20 @@ class DeepseekV41TextModel final {
     static const int64_t w6g_part_min_rows =
         util::get_int_env("XLLM_DSV41_W6F_PART_EARLY_MIN_ROWS", 0);
     std::optional<torch::Tensor> work_prepared_emb = prepared_embedding;
+    static const bool mk_pad_mult16_early =
+        util::get_bool_env("XLLM_DSV41_MK_PAD_MULT16_PREFILL", true);
+    const int64_t pad_align_early =
+        (attention_group_ != nullptr)
+            ? (mk_pad_mult16_early ? (2 * attention_group_->world_size())
+                                   : attention_group_->world_size())
+            : 1;
     if (pad_non_mult8_early && prefill_residual_partition_ &&
         replicated_attention_ && decode_capacity == 0 &&
         attention_group_ != nullptr &&
         valid_total_n > std::max(replay_window_, w6g_part_min_rows) &&
-        valid_total_n % attention_group_->world_size() != 0) {
-      const int64_t w = attention_group_->world_size();
-      const int64_t padded_n = ((valid_total_n + w - 1) / w) * w;
+        valid_total_n % pad_align_early != 0) {
+      const int64_t padded_n =
+          ((valid_total_n + pad_align_early - 1) / pad_align_early) * pad_align_early;
       const int64_t pad = padded_n - valid_total_n;
       if (padded_n <= kDeepseekV41PrefillMaxRows) {
         pad_tail = pad;
@@ -726,6 +750,28 @@ class DeepseekV41TextModel final {
           partition_late = true;
           LOG_FIRST_N(INFO, 4) << "V41_W6P_PARTITION_LATE_ACTIVE replay_window="
                                << replay_window_ << " late_local=" << late_local;
+        }
+        // Wave 2.4: LatePrefillGraph(M=128) 鈥?capture L21..L39 + W5G/W6G/W9Z + aux + final norm!
+        static const bool mk_late_pf_graph_en =
+            util::get_bool_env("XLLM_DSV41_MK_LATE_PREFILL_GRAPH", true) &&
+            !util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
+        if (mk_late_pf_graph_en && !partition_late && !cache_only &&
+            decode_capacity == 0 && active_dp == nullptr && !owner_attention_ &&
+            replay_window_ == 128 && hidden.size(0) == 128 &&
+            attention_group_ != nullptr && attention_group_->world_size() == 8 &&
+            !diagnostic_progress) {
+          const int64_t lg_cap = deepseek_v41_decode_capacity(
+              context_length,
+              /*enable_3072_bucket=*/false,
+              /*enable_21504_bucket=*/true,
+              /*enable_41216_bucket=*/true,
+              /*enable_long_buckets=*/false);
+          if (lg_cap > 0) {
+            return run_late_prefill_graph_128(
+                hidden, pre_mix, active_positions, active_ids,
+                caches, swa_table, ratio1_table, context_length, lg_cap,
+                shared, auxiliary);
+          }
         }
       }
       std::optional<torch::Tensor> active_engram =
@@ -1819,8 +1865,26 @@ class DeepseekV41TextModel final {
     }
 
     const DeepseekV41ProfileRange range("V41/fast_topk_sample_local");
+    static const bool mk_deep_prof =
+        util::get_bool_env("XLLM_V41_MK_DEEP_PROF", false);
+    static int mk_topk_prof_cnt = 0;
+    const bool do_prof = mk_deep_prof &&
+        (attention_group_ == nullptr || attention_group_->rank() == 0) &&
+        mk_topk_prof_cnt < 40;
+    auto prof_us = []() -> double {
+      return std::chrono::duration<double, std::micro>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto prof_sync = [&]() {
+      c10::musa::getCurrentMUSAStream(input.device().index()).synchronize();
+    };
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0, t4 = 0.0;
+    if (do_prof) { prof_sync(); t0 = prof_us(); }
+
     torch::Tensor local;
-    if (precomp_local_logits.defined() && precomp_local_logits.dim() == 2 &&
+    bool reused_logits = false;
+    if (precomp_local_logits.defined() &&
+        precomp_local_logits.dim() == 2 &&
         precomp_local_logits.size(0) == M &&
         precomp_local_logits.size(1) == head_.size(0) &&
         precomp_local_logits.scalar_type() == torch::kBFloat16) {
@@ -1828,12 +1892,18 @@ class DeepseekV41TextModel final {
                   ? precomp_local_logits
                   : precomp_local_logits.contiguous();
       LOG_FIRST_N(INFO, 4) << "V41_D3_PRECOMP_LOCAL_LOGITS_HIT rows=" << M;
+      if (local.size(1) > 16384) {
+        // Fallback non-SMEM kernel mutates in-place; clone only if V_local > 16384.
+        local = local.clone();
+      }
+      reused_logits = true;
     } else {
       local = project_local_logits(input);
       if (!local.is_contiguous()) {
         local = local.contiguous();
       }
     }
+    if (do_prof) { prof_sync(); t1 = prof_us(); }
 
     const int64_t vocab_offset =
         (world > 1)
@@ -1850,6 +1920,7 @@ class DeepseekV41TextModel final {
         sampling_params.presence_penalties,
         sampling_params.repetition_penalties,
         sampling_params.temperatures);
+    if (do_prof) { prof_sync(); t2 = prof_us(); }
 
     torch::Tensor gathered;
     if (world == 1) {
@@ -1863,20 +1934,48 @@ class DeepseekV41TextModel final {
                        .view({world, M, k_pad, 2});
       }
     }
+    if (do_prof) { prof_sync(); t3 = prof_us(); }
 
-    const torch::Tensor uniform_rand = torch::rand(
-        {M},
-        torch::TensorOptions().dtype(torch::kFloat32).device(input.device()));
-    std::tie(out_next_tokens, out_sparse_ids, out_sparse_probs) =
-        kernel::musa::v13_merge_topk_topp_sample(
-            gathered,
-            sampling_params.top_k,
-            sampling_params.top_p,
-            sampling_params.do_sample,
-            uniform_rand);
+    static const bool mk_fast_rng =
+        util::get_bool_env("XLLM_DSV41_MK_FAST_RNG", true);
+    static uint64_t mk_rng_seq = 0x517cc1b727220a95ULL;
+    if (mk_fast_rng) {
+      const uint64_t step_seed = ++mk_rng_seq;
+      std::tie(out_next_tokens, out_sparse_ids, out_sparse_probs) =
+          kernel::musa::v13_merge_topk_topp_sample(
+              gathered,
+              sampling_params.top_k,
+              sampling_params.top_p,
+              sampling_params.do_sample,
+              torch::Tensor(),
+              step_seed);
+    } else {
+      const torch::Tensor uniform_rand = torch::rand(
+          {M},
+          torch::TensorOptions().dtype(torch::kFloat32).device(input.device()));
+      std::tie(out_next_tokens, out_sparse_ids, out_sparse_probs) =
+          kernel::musa::v13_merge_topk_topp_sample(
+              gathered,
+              sampling_params.top_k,
+              sampling_params.top_p,
+              sampling_params.do_sample,
+              uniform_rand);
+    }
+    if (do_prof) {
+      prof_sync();
+      t4 = prof_us();
+      ++mk_topk_prof_cnt;
+      LOG(INFO) << "V41_MK_PROF_TOPK_SAMPLE rows=" << M << " k_pad=" << k_pad
+                << " reused=" << reused_logits
+                << " lm_us=" << (t1 - t0)
+                << " ltopk_us=" << (t2 - t1)
+                << " ag_us=" << (t3 - t2)
+                << " merge_us=" << (t4 - t3)
+                << " sum_us=" << (t4 - t0);
+    }
     LOG_FIRST_N(INFO, 4) << "V41_FAST_TOPK_SAMPLING_ACTIVE rows=" << M
                          << " max_k=" << max_top_k << " k_pad=" << k_pad
-                         << " world=" << world;
+                         << " world=" << world << " reused=" << reused_logits;
     return true;
   }
 
@@ -1942,6 +2041,14 @@ class DeepseekV41TextModel final {
     LOG_FIRST_N(INFO, 2) << "V41_W5I_TARGET_GREEDY_LOCAL_HEAD_ACTIVE rows=" << M
                          << " backend=ag_fallback";
     return tokens_2d.view({M});
+  }
+
+  std::pair<torch::Tensor, torch::Tensor> project_greedy_tokens_with_logits(
+      const torch::Tensor& input,
+      const torch::Tensor& skip_flag = torch::Tensor()) const {
+    torch::Tensor local = project_local_logits(input);
+    torch::Tensor tokens = greedy_tokens_from_local_logits(local, skip_flag);
+    return {std::move(tokens), std::move(local)};
   }
 
   torch::Tensor project_greedy_tokens(const torch::Tensor& input) const {
@@ -2041,6 +2148,341 @@ class DeepseekV41TextModel final {
   std::vector<std::unique_ptr<DeepseekV41Decoder>> layers_;
   std::vector<bool> compressed_layers_;
   std::vector<int64_t> source_ratios_;
+  struct LatePrefillGraphEntry {
+    torch::Tensor hidden;
+    torch::Tensor pre_mix;
+    torch::Tensor positions;
+    torch::Tensor ids;
+    torch::Tensor swa_table;
+    torch::Tensor ratio1_table;
+    std::optional<torch::Tensor> candidates;
+    torch::Tensor topk;
+    torch::Tensor out_norm;
+    std::vector<int32_t> aux_layer_ids;
+    std::vector<torch::Tensor> out_aux;
+    std::unique_ptr<MusaGraphHandle> graph;
+  };
+  using LateGraphKey = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>;
+
+  torch::Tensor run_late_prefill_graph_128(
+      const torch::Tensor& hidden_in,
+      const torch::Tensor& pre_mix_in,
+      const torch::Tensor& positions_in,
+      const torch::Tensor& ids_in,
+      const std::vector<DeepseekV41AttentionCache>& caches,
+      const torch::Tensor& swa_table_in,
+      const torch::Tensor& ratio1_table_in,
+      int64_t context_length,
+      int64_t capacity,
+      const DeepseekV41AttentionRuntime& src_shared,
+      AuxHiddenCapture* auxiliary) {
+    const int64_t has_aux = (auxiliary != nullptr) ? 1 : 0;
+    const int64_t cand_rows =
+        (src_shared.candidates.has_value() && src_shared.candidates->defined())
+            ? src_shared.candidates->size(0)
+            : 0;
+    const int64_t cand_cols =
+        (src_shared.candidates.has_value() && src_shared.candidates->defined())
+            ? src_shared.candidates->size(1)
+            : 0;
+    const int64_t topk_rows = src_shared.topk.defined() ? src_shared.topk.size(0) : 0;
+    const int64_t topk_cols = src_shared.topk.defined() ? src_shared.topk.size(1) : 0;
+    const int64_t committed_cap =
+        (src_shared.ratio > 0) ? (capacity / src_shared.ratio) : capacity;
+    const LateGraphKey key{capacity, has_aux, cand_rows, topk_rows, topk_cols};
+    std::lock_guard<std::mutex> glock(late_graph_mutex_);
+    auto it = late_graphs_.find(key);
+    if (it == late_graphs_.end()) {
+      auto e = std::make_unique<LatePrefillGraphEntry>();
+      e->hidden = torch::empty_like(hidden_in).contiguous();
+      e->pre_mix = torch::empty_like(pre_mix_in).contiguous();
+      e->positions = torch::empty_like(positions_in).contiguous();
+      e->ids = torch::empty_like(ids_in).contiguous();
+      const int64_t swa_blk = caches[late_layer_start_].swa.size(1);
+      const int64_t swa_cols = (std::max<int64_t>(capacity, 512) + swa_blk - 1) / swa_blk;
+      e->swa_table = torch::full({1, swa_cols}, -1, swa_table_in.options());
+      if (ratio1_table_in.defined()) {
+        int64_t r1_blk = 128;
+        if (src_shared.key.defined() && src_shared.key.dim() == 3) {
+          r1_blk = src_shared.key.size(1);
+        }
+        const int64_t r1_cols = (capacity + r1_blk - 1) / r1_blk;
+        e->ratio1_table = torch::full({1, r1_cols}, -1, ratio1_table_in.options());
+      }
+      if (cand_rows > 0 && cand_cols > 0) {
+        e->candidates = torch::zeros(
+            {cand_rows, committed_cap}, src_shared.candidates->options());
+      }
+      if (topk_cols > 0) {
+        e->topk = torch::empty_like(src_shared.topk).contiguous();
+      }
+      if (auxiliary != nullptr) {
+        for (size_t idx = static_cast<size_t>(late_layer_start_); idx < layers_.size(); ++idx) {
+          if (auxiliary->should_capture(static_cast<int32_t>(idx))) {
+            e->aux_layer_ids.push_back(static_cast<int32_t>(idx));
+            e->out_aux.push_back(
+                torch::empty({128, hidden_in.size(2)}, hidden_in.options()));
+          }
+        }
+      }
+      e->out_norm = torch::empty({128, norm_.numel()}, hidden_in.options());
+      it = late_graphs_.emplace(key, std::move(e)).first;
+    }
+    LatePrefillGraphEntry& entry = *it->second;
+    // Update static inputs (zero-sync GPU copies)
+    entry.hidden.copy_(hidden_in);
+    entry.pre_mix.copy_(pre_mix_in);
+    entry.positions.copy_(positions_in);
+    entry.ids.copy_(ids_in);
+    deepseek_v41_copy_graph_ring_table(entry.swa_table, swa_table_in);
+    if (entry.ratio1_table.defined()) {
+      const int64_t cnt = std::min(entry.ratio1_table.size(1), ratio1_table_in.size(1));
+      entry.ratio1_table.fill_(-1);
+      entry.ratio1_table.narrow(1, 0, cnt).copy_(ratio1_table_in.narrow(1, 0, cnt));
+    }
+    if (entry.candidates.has_value() && cand_cols > 0) {
+      entry.candidates->zero_();
+      const int64_t copy_c = std::min(entry.candidates->size(1), cand_cols);
+      entry.candidates->narrow(1, 0, copy_c)
+          .copy_(src_shared.candidates->narrow(1, 0, copy_c));
+    }
+    if (entry.topk.defined()) {
+      entry.topk.copy_(src_shared.topk);
+    }
+
+    auto run_body = [&]() -> torch::Tensor {
+      torch::Tensor h = entry.hidden;
+      torch::Tensor pm = entry.pre_mix;
+      DeepseekV41AttentionRuntime sh;
+      sh.late_graph_capacity = capacity;
+      sh.swa_replay_start = context_length - 128;
+      sh.source_layer = src_shared.source_layer;
+      sh.ratio = src_shared.ratio;
+      sh.key = src_shared.key;
+      sh.key_table = entry.ratio1_table;
+      sh.index = src_shared.index;
+      sh.index_table = entry.ratio1_table;
+      sh.source_kv_layer = src_shared.source_kv_layer;
+      sh.topk_layer = src_shared.topk_layer;
+      if (entry.topk.defined()) {
+        sh.topk = entry.topk;
+      }
+      sh.candidates_layer = src_shared.candidates_layer;
+      sh.candidates_tp_sharded = src_shared.candidates_tp_sharded;
+      if (entry.candidates.has_value()) {
+        sh.candidates = entry.candidates;
+      }
+      std::optional<torch::Tensor> carried_norm;
+      DeepseekV41Decoder::CarriedMhcMeta carried_meta;
+      size_t aux_cursor = 0;
+      static const bool mk_deep_prof_late =
+          util::get_bool_env("XLLM_V41_MK_DEEP_PROF", false);
+      musaStreamCaptureStatus late_cap_st = musaStreamCaptureStatusNone;
+      const auto late_cur_s = c10::musa::getCurrentMUSAStream(entry.hidden.get_device());
+      const bool late_do_prof = mk_deep_prof_late &&
+          (attention_group_ == nullptr || attention_group_->rank() == 0) &&
+          (musaStreamIsCapturing(late_cur_s.stream(), &late_cap_st) == musaSuccess &&
+           late_cap_st == musaStreamCaptureStatusNone);
+      static int late_prof_runs = 0;
+      const bool late_prof_this = late_do_prof && (late_prof_runs < 2);
+      if (late_prof_this) ++late_prof_runs;
+      for (size_t idx = static_cast<size_t>(late_layer_start_); idx < layers_.size(); ++idx) {
+        double late_t0 = 0.0;
+        if (late_prof_this && (idx == 21 || idx == 22 || idx == 24 || idx == 39)) {
+          late_cur_s.synchronize();
+          late_t0 = std::chrono::duration<double, std::micro>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        if (aux_cursor < entry.aux_layer_ids.size() &&
+            entry.aux_layer_ids[aux_cursor] == static_cast<int32_t>(idx)) {
+          entry.out_aux[aux_cursor].copy_(h.mean(1));
+          aux_cursor++;
+        }
+        const torch::Tensor* next_norm_ptr = nullptr;
+        const DeepseekV41HyperConnection* next_hc_ptr = nullptr;
+        torch::Tensor next_norm_buf;
+        DeepseekV41Decoder::CarriedMhcMeta next_meta_buf;
+        if (idx + 1 < layers_.size()) {
+          if (!layers_[idx + 1]->has_engram()) {
+            next_norm_ptr = &layers_[idx + 1]->input_norm_weight();
+            next_hc_ptr = &layers_[idx + 1]->attention_hc();
+          }
+        } else {
+          next_norm_ptr = &norm_;
+        }
+        static const bool mk_late_l39_last1 =
+            util::get_bool_env("XLLM_DSV41_MK_LATE_L39_LAST1", true);
+        const bool is_last_layer = (idx + 1 == layers_.size());
+        std::tie(h, pm) = layers_[idx]->forward(
+            h, pm, entry.positions,
+            compressed_layers_[idx] ? compressed_rope_ : plain_rope_,
+            caches[idx], entry.swa_table, entry.ratio1_table, entry.ratio1_table,
+            context_length, sh, entry.ids, std::nullopt, std::nullopt,
+            carried_norm,
+            next_norm_ptr, next_norm_ptr ? &next_norm_buf : nullptr,
+            carried_meta.defined() ? &carried_meta : nullptr,
+            next_hc_ptr, next_hc_ptr ? &next_meta_buf : nullptr,
+            /*on_kv_ready=*/{},
+            /*last_row_only=*/is_last_layer && mk_late_l39_last1);
+        if (next_norm_buf.defined()) {
+          carried_norm = std::move(next_norm_buf);
+        } else {
+          carried_norm.reset();
+        }
+        carried_meta = std::move(next_meta_buf);
+        if (late_prof_this && (idx == 21 || idx == 22 || idx == 24 || idx == 39)) {
+          late_cur_s.synchronize();
+          const double late_t1 = std::chrono::duration<double, std::micro>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          LOG(INFO) << "V41_MK_PROF_LATE128 layer=" << idx
+                    << " cap=" << capacity << " layer_us=" << (late_t1 - late_t0);
+        }
+      }
+      if (carried_norm.has_value() && carried_norm->defined()) {
+        return carried_norm.value();
+      }
+      const torch::Tensor merged = kernel::musa::deepseek_v4_hc_pre_combine(
+          h.contiguous(), pm.contiguous());
+      return deepseek_v41_rms_norm(merged, norm_, norm_epsilon_);
+    };
+
+    if (!entry.graph) {
+      const int32_t dev_idx = entry.hidden.get_device();
+      std::unique_lock<std::shared_mutex> cap_lock(
+          cuda::DeviceCaptureLock::get_instance().get_write_lock(dev_idx));
+      const auto orig_stream = c10::musa::getCurrentMUSAStream(dev_idx);
+      if (!late_capture_stream_.has_value()) {
+        late_capture_stream_ = shared_dsv41_graph_capture_stream(dev_idx);
+      }
+      const auto& cap_stream = late_capture_stream_.value();
+      orig_stream.synchronize();
+      cap_stream.synchronize();
+      c10::musa::MUSACachingAllocator::emptyCache();
+      auto make_swa_ckpt = [&]() {
+        auto ckpt = std::make_unique<DeepseekV41StateCheckpoint>(32 * 1024 * 1024);
+        const int64_t pos0 = context_length - 128;
+        for (size_t idx = static_cast<size_t>(late_layer_start_); idx < layers_.size(); ++idx) {
+          ckpt->add_paged(caches[idx].swa, entry.swa_table, pos0, 128, /*ring=*/true);
+        }
+        return ckpt;
+      };
+      {
+        c10::StreamGuard guard(cap_stream.unwrap());
+        for (int w = 0; w < 2; ++w) {
+          auto ckpt = make_swa_ckpt();
+          (void)run_body();
+          ckpt->restore();
+          cap_stream.synchronize();
+        }
+        auto ckpt = make_swa_ckpt();
+        cap_stream.synchronize();
+        if (!late_graph_pool_.has_value()) {
+          late_graph_pool_ = shared_dsv41_graph_pool_handle(dev_idx);
+        }
+        auto g = std::make_unique<MusaGraphHandle>();
+        g->capture_begin(late_graph_pool_.value(), musaStreamCaptureModeThreadLocal);
+        {
+          torch::Tensor cap_out = run_body();
+          if (cap_out.size(0) == 1 && entry.out_norm.size(0) > 1) {
+            entry.out_norm.narrow(0, entry.out_norm.size(0) - 1, 1).copy_(cap_out);
+          } else {
+            entry.out_norm.copy_(cap_out);
+          }
+        }
+        g->capture_end();
+        cap_stream.synchronize();
+        finalize_musa_custom_allreduce_graphs();
+        entry.graph = std::move(g);
+        ckpt->restore();
+        cap_stream.synchronize();
+      }
+      LOG(INFO) << "V41_MK_LATE_PREFILL_GRAPH_CAPTURED cap=" << capacity
+                << " has_aux=" << has_aux << " cand_cols=" << cand_cols
+                << " topk_rows=" << topk_rows << " topk_cols=" << topk_cols;
+    }
+    entry.graph->replay();
+    if (auxiliary != nullptr) {
+      for (size_t i = 0; i < entry.aux_layer_ids.size(); ++i) {
+        auxiliary->capture_layer(
+            entry.aux_layer_ids[i], entry.out_aux[i].clone(), std::nullopt);
+      }
+    }
+    return entry.out_norm.clone();
+  }
+
+ public:
+  void precapture_late_prefill_128(
+      const std::vector<DeepseekV41AttentionCache>& caches,
+      int64_t capacity,
+      AuxHiddenCapture* auxiliary) {
+    static const bool mk_late_pf_graph_en =
+        util::get_bool_env("XLLM_DSV41_MK_LATE_PREFILL_GRAPH", true) &&
+        !util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
+    if (!mk_late_pf_graph_en || attention_group_ == nullptr ||
+        attention_group_->world_size() != 8 || owner_attention_ ||
+        replay_window_ != 128 || late_layer_start_ <= 0 ||
+        static_cast<size_t>(late_layer_start_) >= layers_.size() ||
+        caches.size() < layers_.size()) {
+      return;
+    }
+    const int64_t src_layer = late_layer_start_ - 1;
+    if (!caches[src_layer].key.defined() || !caches[src_layer].index.defined()) {
+      return;
+    }
+    const auto dev = norm_.device();
+    const auto bf16_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+    const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    const auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+    const auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(dev);
+    const int64_t hidden_dim = norm_.numel();
+    const int64_t ctx_len = std::max<int64_t>(capacity, 128);
+    torch::Tensor hidden_in = torch::zeros({128, 4, hidden_dim}, bf16_opts);
+    torch::Tensor pre_mix_in = torch::full({128, 4}, 0.25f, f32_opts);
+    torch::Tensor positions_in = torch::arange(ctx_len - 128, ctx_len, i64_opts);
+    torch::Tensor ids_in = torch::zeros({128}, i64_opts);
+    const int64_t swa_blk = caches[late_layer_start_].swa.size(1);
+    const int64_t swa_cols = std::max<int64_t>(1, (std::max<int64_t>(capacity, 512) + swa_blk - 1) / swa_blk);
+    torch::Tensor swa_table = torch::zeros({1, swa_cols}, i32_opts);
+    const int64_t r1_blk = caches[src_layer].key.dim() == 3 ? caches[src_layer].key.size(1) : 128;
+    const int64_t r1_cols = std::max<int64_t>(1, (capacity + r1_blk - 1) / r1_blk);
+    torch::Tensor ratio1_table = torch::zeros({1, r1_cols}, i32_opts);
+    DeepseekV41AttentionRuntime src_shared;
+    src_shared.source_layer = src_layer;
+    src_shared.source_kv_layer = src_layer;
+    src_shared.ratio = 1;
+    src_shared.key = caches[src_layer].key;
+    src_shared.key_table = ratio1_table;
+    src_shared.index = caches[src_layer].index;
+    src_shared.index_table = ratio1_table;
+    const bool tp8_idx_prec =
+        util::get_bool_env("XLLM_DSV41_W6C_PREFILL_TP8_INDEXER", true);
+    const int64_t prec_topk_rows = tp8_idx_prec ? int64_t{16} : int64_t{128};
+    src_shared.topk_layer = src_layer;
+    src_shared.topk = torch::zeros({prec_topk_rows, 512}, i32_opts);
+    if (capacity > 16384) {
+      src_shared.candidates_layer = src_layer;
+      src_shared.candidates_tp_sharded = tp8_idx_prec;
+      src_shared.candidates = torch::ones(
+          {prec_topk_rows, capacity},
+          torch::TensorOptions().dtype(torch::kBool).device(dev));
+    }
+    auto ckpt = std::make_unique<DeepseekV41StateCheckpoint>(32 * 1024 * 1024);
+    const int64_t pos0 = ctx_len - 128;
+    for (size_t idx = static_cast<size_t>(late_layer_start_); idx < layers_.size(); ++idx) {
+      ckpt->add_paged(caches[idx].swa, swa_table, pos0, 128, /*ring=*/true);
+    }
+    (void)run_late_prefill_graph_128(
+        hidden_in, pre_mix_in, positions_in, ids_in,
+        caches, swa_table, ratio1_table, ctx_len, capacity, src_shared, auxiliary);
+    ckpt->restore();
+    c10::musa::getCurrentMUSAStream(dev.index()).synchronize();
+  }
+
+ private:
+  mutable std::mutex late_graph_mutex_;
+  std::map<LateGraphKey, std::unique_ptr<LatePrefillGraphEntry>> late_graphs_;
+  std::optional<c10::musa::MUSAStream> late_capture_stream_;
+  std::optional<at::musa::MempoolId_t> late_graph_pool_;
   ProcessGroup* attention_group_;
 };
 

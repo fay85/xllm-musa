@@ -602,12 +602,13 @@ __global__ void commit_tree_branch_b_fused_byval_kernel(
   // W9R_COMMIT_BRANCH_TREE3B:
   // L in {2, 3}: Depth-0 Branch B win (q=10 -> b_slot=6, last_g=3);
   // L in {13, 14}: Depth-1 Branch C/B win (q=10 -> b_slot=8, last_g=4, eff_L = L - 10 in {3, 4})
-  if (L < 2 || (per_req_q != 6 && per_req_q != 8 && per_req_q != 10)) return;
-  // W10E_COMMIT_L23: L==23 is Tree-2L Leaf-1 win (b_slot+1 -> slot 2, odd ratio2 last_g -> 1, even rec last_g -> 1)
-  const bool is_d1 = (L >= 10);
-  const int64_t b_slot = per_req_q - 2;
-  const int64_t last_g = (per_req_q >> 1) - 1;
-  const int64_t eff_L = (L >= 20) ? (L - 20) : (is_d1 ? (L - 10) : L);
+  if (L < 2 || (per_req_q != 6 && per_req_q != 8 && per_req_q != 10 && per_req_q != 12 && per_req_q != 16)) return;
+  // W10E_COMMIT_L23 + Wave 3.5 Wide Tree (L >= 256 encodes (win_grp << 8) | low!)
+  const int64_t L_low = (L >= 256) ? (L & 0xFF) : L;
+  const bool is_d1 = (L_low >= 10);
+  const int64_t last_g = (L >= 256) ? (L >> 8) : ((per_req_q >> 1) - 1);
+  const int64_t b_slot = (L >= 256) ? (last_g * 2) : (per_req_q - 2);
+  const int64_t eff_L = (L_low >= 20) ? (L_low - 20) : (is_d1 ? (L_low - 10) : L_low);
 
   const DeepseekV41BatchCacheDesc d = descs[t];
   int64_t src_row = -1;
@@ -827,7 +828,7 @@ void deepseek_v41_commit_tree_branch_b_fused(
     const std::vector<int64_t>& branch_b_lens,
     const std::vector<int64_t>& begins) {
   const int64_t K = static_cast<int64_t>(req_indices.size());
-  if (K == 0 || snap.num_tensors == 0 || (snap.per_req_q != 6 && snap.per_req_q != 8 && snap.per_req_q != 10)) return;  // W9R_COMMIT_HOST_Q6_Q8_Q10
+  if (K == 0 || snap.num_tensors == 0 || (snap.per_req_q != 6 && snap.per_req_q != 8 && snap.per_req_q != 10 && snap.per_req_q != 12 && snap.per_req_q != 16)) return;  // W9R_COMMIT_HOST_Q6_Q8_Q10
   CHECK_EQ(K, static_cast<int64_t>(branch_b_lens.size()));
   CHECK_EQ(K, static_cast<int64_t>(begins.size()));
   CHECK_LE(K, 32);

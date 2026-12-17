@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,7 @@ limitations under the License.
 #include "core/util/threadpool.h"
 #include "core/util/env_var.h"
 #include "core/util/hash_util.h"
+#include "core/util/threadpool.h"
 #include "framework/multimodal/mm_batch_data.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "util/scope_guard.h"
@@ -260,13 +262,24 @@ Status VLMRequestFactory::process_media(const std::vector<Message>& messages,
         LOG(ERROR) << error_message;
         return {StatusCode::INVALID_ARGUMENT, error_message};
       }
+      const double prof_trans_ms = transfer_timer.elapsed_milliseconds();
       if (!mm_inputs.empty()) {
         Timer processor_timer;
         MMData miss_data;
         const bool ok = processor_->process_multimodal(mm_inputs, miss_data);
+        const double prof_imgproc_ms = processor_timer.elapsed_milliseconds();
+        static const int vlm_prof_m = []() {
+          const char* e = std::getenv("XLLM_VLM_STAGE_PROFILE");
+          return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+        }();
+        if (vlm_prof_m > 0) {
+          LOG_FIRST_N(INFO, 40) << "VLM_PROF_MEDIA_SPLIT misses=" << miss_slots.size()
+                                << " trans_ms=" << prof_trans_ms
+                                << " imgproc_ms=" << prof_imgproc_ms;
+        }
         HISTOGRAM_OBSERVE(
             mm_processor_latency_milliseconds,
-            static_cast<int64_t>(processor_timer.elapsed_milliseconds()));
+            static_cast<int64_t>(prof_imgproc_ms));
         MULTI_COUNTER_ADD(
             mm_input_stage_failures_total, "processor", ok ? 0 : 1);
         if (!ok) {
@@ -754,40 +767,81 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
   }();
   Timer prof_t0;
   MMData mm_data;
-  Status media_status = process_media(messages, std::move(payload), mm_data);
-  const double prof_media_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
-  if (vlm_prof > 0) prof_t0.reset();
-  if (!media_status.ok()) {
-    callback({std::move(media_status),
-              sp.service_request_id,
-              sp.source_xservice_addr});
-    return nullptr;
-  }
-
+  static const bool mk_overlap_front = []() {
+    const char* e = std::getenv("XLLM_DSV41_MK_OVERLAP_FRONT");
+    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+  }();
   std::optional<std::string> prompt;
-  if (use_prompt_as_is) {
-    // The request hands in a final prompt that is already assembled with
-    // the chat template; reuse it as-is to avoid double assembly.
-    VLOG(1) << "Offline request: use the prompt as-is, skip chat template "
-               "application.";
-    prompt = join_message_texts(messages);
-    if (!prompt.has_value()) {
-      // Loud failure for direct callers; the request entry validates the
-      // shape earlier, so this only fires on a missed contract violation.
-      throw_prompt_as_is_error(messages);
+  double prof_media_ms = 0.0;
+  double prof_tmpl_ms = 0.0;
+  if (mk_overlap_front && has_mm_content && !use_prompt_as_is) {
+    // Wave 10.3: Run chat_template + exact segment-cache prewarm IN PARALLEL with
+    // process_media on a persistent ThreadPool (zero OS pthread_create overhead!).
+    static ThreadPool front_media_pool(/*num_threads=*/8,
+                                       /*cpu_binding=*/false,
+                                       /*name=*/"VLMFrontMedia");
+    auto media_prom = std::make_shared<std::promise<Status>>();
+    std::future<Status> media_fut = media_prom->get_future();
+    auto payload_ptr = std::make_shared<BinaryPayload>(std::move(payload));
+    front_media_pool.schedule(
+        [this, &messages, payload_ptr, &mm_data, media_prom]() {
+          media_prom->set_value(
+              process_media(messages, std::move(*payload_ptr), mm_data));
+        });
+    struct MediaFutGuard {
+      std::future<Status>& fut;
+      ~MediaFutGuard() {
+        if (fut.valid()) fut.wait();
+      }
+    } media_fut_guard{media_fut};
+    {
+      AUTO_COUNTER(chat_template_latency_seconds);
+      nlohmann::json chat_template_kwargs = sp.chat_template_kwargs;
+      if (model_args_->audio_token_id() != 0) {
+        chat_template_kwargs["use_ctc"] =
+            MultimodalConfig::get_instance().use_ctc();
+      }
+      prompt = chat_template_->apply(messages, sp.tools, chat_template_kwargs);
+    }
+    if (prompt.has_value() && processor_ != nullptr) {
+      processor_->prewarm_prompt_segments(*prompt);
+    }
+    prof_tmpl_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
+    Status media_status = media_fut.get();
+    prof_media_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
+    if (!media_status.ok()) {
+      callback({std::move(media_status),
+                sp.service_request_id,
+                sp.source_xservice_addr});
+      return nullptr;
     }
   } else {
-    AUTO_COUNTER(chat_template_latency_seconds);
-    // Server-side template context for audio models (audio_token_id set):
-    // the CTC region follows --use_ctc, so the rendered prompt and the
-    // embedding injection cannot disagree. A request kwarg of the same name
-    // is overridden on purpose.
-    nlohmann::json chat_template_kwargs = sp.chat_template_kwargs;
-    if (model_args_->audio_token_id() != 0) {
-      chat_template_kwargs["use_ctc"] =
-          MultimodalConfig::get_instance().use_ctc();
+    Status media_status = process_media(messages, std::move(payload), mm_data);
+    prof_media_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
+    if (vlm_prof > 0) prof_t0.reset();
+    if (!media_status.ok()) {
+      callback({std::move(media_status),
+                sp.service_request_id,
+                sp.source_xservice_addr});
+      return nullptr;
     }
-    prompt = chat_template_->apply(messages, sp.tools, chat_template_kwargs);
+    if (use_prompt_as_is) {
+      VLOG(1) << "Offline request: use the prompt as-is, skip chat template "
+                 "application.";
+      prompt = join_message_texts(messages);
+      if (!prompt.has_value()) {
+        throw_prompt_as_is_error(messages);
+      }
+    } else {
+      AUTO_COUNTER(chat_template_latency_seconds);
+      nlohmann::json chat_template_kwargs = sp.chat_template_kwargs;
+      if (model_args_->audio_token_id() != 0) {
+        chat_template_kwargs["use_ctc"] =
+            MultimodalConfig::get_instance().use_ctc();
+      }
+      prompt = chat_template_->apply(messages, sp.tools, chat_template_kwargs);
+    }
+    prof_tmpl_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
   }
   if (!prompt.has_value()) {
     std::string error_message = "Failed to construct prompt from messages";
@@ -799,7 +853,6 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
     return nullptr;
   }
 
-  const double prof_tmpl_ms = (vlm_prof > 0) ? prof_t0.elapsed_milliseconds() : 0.0;
   if (vlm_prof >= 2) {
     LOG(INFO) << "VLM_PROF_CHAT_FRONT media_ms=" << prof_media_ms
               << " tmpl_ms=" << prof_tmpl_ms

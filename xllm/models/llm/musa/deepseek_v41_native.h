@@ -794,6 +794,36 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           (void)forward(tokens, positions, kv_caches, params);
         }
       }
+      // Wave 3.5: Precapture Wide Tree DecodeGraph buckets: B=1,2 -> q=16; B=3,4 -> q=12!
+      static const bool mk_ng_wide_tgt_precap =
+          util::get_bool_env("XLLM_DSV41_MK_NG_WIDE_TREE", false);
+      if (per_req_q == 6 && mk_ng_wide_tgt_precap) {
+        const std::pair<int64_t, int64_t> wide_pairs[] = {{1, 16}, {2, 16}, {3, 12}, {4, 12}};
+        for (const auto& [b, qw] : wide_pairs) {
+          if (b > 1 && !batched_decode_) continue;
+          ModelInputParams params;
+          params.execution_batch.num_reqs = static_cast<int32_t>(b);
+          params.execution_batch.is_prefilling.assign(static_cast<size_t>(b), 0);
+          params.meta.num_sequences = static_cast<int32_t>(b);
+          params.meta.is_graph_warmup = true;
+          params.is_spec_verify = true;
+          params.attention.host.q_seq_lens.push_back(0);
+          params.attention.host.kv_seq_lens.push_back(0);
+          for (int64_t r = 1; r <= b; ++r) {
+            params.attention.host.q_seq_lens.push_back(static_cast<int32_t>(r * qw));
+            params.attention.host.kv_seq_lens.push_back(static_cast<int32_t>(r * cap));
+          }
+          params.multi_block_tables.reserve(static_cast<size_t>(min_tables));
+          for (int64_t t = 0; t < min_tables; ++t) {
+            params.multi_block_tables.emplace_back(torch::zeros({b, table_cols}, torch::kInt32));
+          }
+          const torch::Tensor tokens = torch::zeros({b * qw}, options_.dtype(torch::kInt32));
+          const torch::Tensor positions = torch::arange(cap - qw, cap, options_.dtype(torch::kInt32)).repeat({b});
+          LOG(INFO) << "Pre-capturing DP1 DecodeGraph MK_WIDE bucket B=" << b
+                    << " q=" << qw << " cap=" << cap;
+          (void)forward(tokens, positions, kv_caches, params);
+        }
+      }
       // W8X_PRECAPTURE_Q4_BUCKETS: pre-capture q=4 (K=3) buckets for adaptive high-B!
       static const std::vector<int64_t> q4_buckets = []() {
         std::vector<int64_t> out;
@@ -888,6 +918,35 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         }
       }
     }
+    // Wave 7.7: Precapture LatePrefillGraph(M=128) for all caps -> ZERO runtime cold capture stalls!
+    static const bool mk_precap_late128 =
+        util::get_bool_env("XLLM_DSV41_MK_PRECAPTURE_LATE128", true) &&
+        !util::get_bool_env("XLLM_DSV41_W4_LATE19_GRAPH", false);
+    const auto& pd_cfg = DisaggPDConfig::get_instance();
+    const bool is_disagg_decode_role =
+        pd_cfg.enable_disagg_pd() && !pd_cfg.enable_pd_ooc() &&
+        pd_cfg.instance_role() == "DECODE";
+    if (mk_precap_late128 && !is_disagg_decode_role && model_ && !kv_caches.empty()) {
+      std::vector<layer::DeepseekV41AttentionCache> pf_caches;
+      pf_caches.reserve(kv_caches.size());
+      for (const KVCache& cache : kv_caches) {
+        pf_caches.emplace_back(layer::DeepseekV41AttentionCache{
+            layer::deepseek_v41_cache_view(cache.get_swa_cache()),
+            layer::deepseek_v41_cache_view(cache.get_k_cache()),
+            layer::deepseek_v41_cache_view(cache.get_index_cache()),
+            defined(cache.get_compress_kv_state()),
+            defined(cache.get_compress_score_state())});
+      }
+      std::vector<int64_t> late_caps = caps;
+      if (std::find(late_caps.begin(), late_caps.end(), int64_t{16384}) == late_caps.end()) {
+        late_caps.push_back(16384);
+      }
+      for (int64_t lcap : late_caps) {
+        if (lcap < 512 || lcap > 32768) continue;
+        LOG(INFO) << "Pre-capturing LatePrefillGraph(M=128) cap=" << lcap;
+        model_->precapture_late_prefill_128(pf_caches, lcap, auxiliary_.get());
+      }
+    }
   }
 
   torch::Tensor get_input_embeddings(const torch::Tensor& tokens) {
@@ -908,6 +967,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& params) override {
     CHECK(model_);
+    last_decode_local_logits_ = torch::Tensor();
+    last_decode_hidden_ptr_ = nullptr;
     const int64_t requests = params.execution_batch.num_reqs;
     const bool idle_dp_shard = dp_size() > 1 && requests == 0;
     const bool batched = requests > 1;
@@ -2140,6 +2201,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       output.precomputed_local_logits = dp_padded
           ? precomp_local_logits.narrow(0, 0, orig_tokens_numel)
           : std::move(precomp_local_logits);
+      if (!owner_attention_) {
+        last_decode_local_logits_ = output.precomputed_local_logits;
+        last_decode_hidden_ptr_ = output.hidden_states.data_ptr();
+      }
     }
     if (model_stream.has_value()) {
       model_stream->record_output(hidden);
@@ -2226,14 +2291,30 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
     const torch::Tensor computed =
         padded_tail ? hidden.narrow(0, offset, hidden.size(0) - offset)
                     : hidden;
-    out_hidden = model_->select_hidden(computed, defined(selected));
+    const auto sel_opt = defined(selected);
+    out_hidden = model_->select_hidden(computed, sel_opt);
+    torch::Tensor precomp_local;
+    static const bool mk_reuse_graph_logits =
+        util::get_bool_env("XLLM_DSV41_MK_REUSE_GRAPH_LOGITS", true);
+    if (mk_reuse_graph_logits && last_decode_local_logits_.defined() &&
+        computed.data_ptr() == last_decode_hidden_ptr_) {
+      if (!sel_opt.has_value() || sel_opt->numel() == 0) {
+        precomp_local = last_decode_local_logits_;
+      } else if (sel_opt->numel() == last_decode_local_logits_.size(0) &&
+                 out_hidden.data_ptr() == computed.data_ptr()) {
+        precomp_local = last_decode_local_logits_;
+      } else {
+        precomp_local =
+            last_decode_local_logits_.index_select(0, sel_opt->to(torch::kInt64));
+      }
+    }
     return model_->project_fast_topk_sample(out_hidden,
                                             sampling_params,
                                             max_top_k,
                                             out_next_tokens,
                                             out_sparse_ids,
                                             out_sparse_probs,
-                                            precomp_local_logits);
+                                            precomp_local_logits.defined() ? precomp_local_logits : precomp_local);
   }
 
   torch::Device device() const override { return options_.device(); }
@@ -4508,6 +4589,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
   std::shared_ptr<layer::DeepseekV41DeepEpLlRuntime> deep_ep_ll_;
   // Graphs retain weight/cache pointers; destroy before model and Engram
   // assets.
+  torch::Tensor last_decode_local_logits_;
+  const void* last_decode_hidden_ptr_ = nullptr;
   std::unique_ptr<layer::DeepseekV41DecodeGraph> decode_graph_;
 };
 

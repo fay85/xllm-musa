@@ -114,7 +114,13 @@ class DeepseekV41PagedAttention final {
       bool static_verify = false,
       int64_t prefill_query_offset = -1,
       const torch::Tensor& compressed_padded_buf = torch::Tensor{},
-      int64_t compressed_head_pad = 0) {
+      int64_t compressed_head_pad = 0,
+      bool late_graph_128 = false,
+      torch::Tensor* late128_kv_buf = nullptr,
+      torch::Tensor* late128_picks_buf = nullptr,
+      int64_t* late128_picks_layer = nullptr,
+      int64_t cur_topk_layer = -1,
+      const torch::Tensor* prepacked_swa_rows = nullptr) {
     const DeepseekV41ProfileRange range("V41/Attention/SWA_sparse_and_commit");
     CHECK(query.defined() && current_kv.defined() && block_table.defined());
     CHECK_EQ(query.device(), cache_.device());
@@ -151,6 +157,86 @@ class DeepseekV41PagedAttention final {
     torch::DeviceGuard guard(cache_.device());
     if (query.size(0) == 0) {
       return torch::empty_like(query);
+    }
+    const int64_t previous_chk = context_length - current_kv.size(0);
+    if (!static_verify && !partitioned && window_ == 128 &&
+        query.size(0) == 128 && current_kv.size(0) == 128 &&
+        (late_graph_128 || previous_chk == window_floor)) {
+      // Late 19L (L21..L39, M=128): window_floor == previous -> ZERO historical SWA rows needed!
+      static std::mutex picks128_mu;
+      static std::unordered_map<int32_t, torch::Tensor> picks128_cache;
+      torch::Tensor static_picks_128;
+      {
+        const int32_t dev_i = cache_.device().index();
+        std::lock_guard<std::mutex> lk(picks128_mu);
+        auto it = picks128_cache.find(dev_i);
+        if (it == picks128_cache.end()) {
+          std::vector<int32_t> host_p(128 * 128, -1);
+          for (int r = 0; r < 128; ++r) {
+            for (int c = 0; c <= r; ++c) {
+              host_p[r * 128 + c] = c;
+            }
+          }
+          torch::Tensor t = torch::from_blob(
+              host_p.data(), {128, 128}, torch::TensorOptions().dtype(torch::kInt32))
+              .clone().to(cache_.device()).contiguous();
+          it = picks128_cache.emplace(dev_i, std::move(t)).first;
+        }
+        static_picks_128 = it->second;
+      }
+      torch::Tensor result;
+      if (!compressed_kv.has_value()) {
+        result = attention_.forward_prepared(
+            query, current_kv.contiguous(), static_picks_128, sink);
+      } else {
+        const torch::Tensor& compressed = compressed_kv.value();
+        const torch::Tensor& extra = compressed_picks.value();
+        torch::Tensor rows;
+        if (late128_kv_buf != nullptr) {
+          const int64_t want_rows = 128 + compressed.size(0);
+          if (!late128_kv_buf->defined() || late128_kv_buf->size(0) != want_rows ||
+              late128_kv_buf->size(1) != compressed.size(1)) {
+            *late128_kv_buf = torch::empty(
+                {want_rows, compressed.size(1)}, compressed.options());
+            late128_kv_buf->narrow(0, 128, compressed.size(0)).copy_(compressed);
+          }
+          late128_kv_buf->narrow(0, 0, 128).copy_(current_kv.contiguous());
+          rows = *late128_kv_buf;
+        } else {
+          rows = torch::cat({current_kv.contiguous(), compressed}, 0);
+        }
+        torch::Tensor picks;
+        if (late128_picks_buf != nullptr && late128_picks_layer != nullptr &&
+            cur_topk_layer >= 0 && *late128_picks_layer == cur_topk_layer &&
+            late128_picks_buf->defined() &&
+            late128_picks_buf->size(1) == 128 + extra.size(1)) {
+          picks = *late128_picks_buf;
+        } else {
+          picks = kernel::musa::v13_mk_late128_concat_picks(
+              extra, /*base_rows=*/128, compressed.size(0));
+          if (late128_picks_buf != nullptr && late128_picks_layer != nullptr &&
+              cur_topk_layer >= 0) {
+            *late128_picks_buf = picks;
+            *late128_picks_layer = cur_topk_layer;
+          }
+        }
+        result = attention_.forward_prepared(query, rows, picks, sink);
+      }
+      if (late_graph_128) {
+        kernel::musa::v13_mk_swa_commit_by_positions(
+            cache_, block_table, query_positions, current_kv);
+      } else if (wide_prefill_commit_) {
+        kernel::musa::deepseek_v41_scatter_wide_prefill_cache_native(
+            cache_, block_table.contiguous(), previous_chk, current_kv.contiguous());
+      } else {
+        commit(
+            physical_slots(block_table, query_positions, /*padding_read=*/false),
+            current_kv);
+      }
+      LOG_FIRST_N(INFO, 2) << "V41_MK_LATE128_NO_RING_ACTIVE graph="
+                           << late_graph_128
+                           << " has_comp=" << compressed_kv.has_value();
+      return result;
     }
     if (fused_verify_read_ && static_verify) {
       CHECK_EQ(window_floor, 0);
@@ -201,8 +287,13 @@ class DeepseekV41PagedAttention final {
     const bool skip_dummy_ring =
         skip_dummy_ring_env && !static_verify && previous == 0 &&
         window_floor == 0 && current_kv.size(0) >= window_;
+    const bool use_prepacked_swa =
+        !skip_dummy_ring && !static_verify && !compressed_kv.has_value() &&
+        prepacked_swa_rows != nullptr && prepacked_swa_rows->defined() &&
+        prepacked_swa_rows->size(0) == window_ + current_kv.size(0) &&
+        prepacked_swa_rows->size(1) == cache_.size(2);
     torch::Tensor ring;
-    if (!skip_dummy_ring) {
+    if (!skip_dummy_ring && !use_prepacked_swa) {
       if (!static_verify && previous == 0) {
         ring = torch::zeros({window_, cache_.size(2)}, current_kv.options());
       } else {
@@ -228,7 +319,9 @@ class DeepseekV41PagedAttention final {
       }
     }
     const int64_t base_rows =
-        skip_dummy_ring ? current_kv.size(0) : (ring.size(0) + current_kv.size(0));
+        skip_dummy_ring ? current_kv.size(0)
+                        : (use_prepacked_swa ? prepacked_swa_rows->size(0)
+                                             : (ring.size(0) + current_kv.size(0)));
     const torch::Tensor positions =
         (static_verify || partitioned)
             ? query_positions
@@ -311,8 +404,10 @@ class DeepseekV41PagedAttention final {
                                : torch::cat({ring, current_kv, compressed}, 0);
       }
     } else {
-      rows = skip_dummy_ring ? current_kv.contiguous()
-                             : torch::cat({ring, current_kv}, 0);
+      rows = use_prepacked_swa
+                 ? prepacked_swa_rows->contiguous()
+                 : (skip_dummy_ring ? current_kv.contiguous()
+                                    : torch::cat({ring, current_kv}, 0));
     }
     // Always read before committing this chunk, including M=1. The oldest
     // ring candidate overwritten by a decode token is outside its window.

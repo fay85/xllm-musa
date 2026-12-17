@@ -82,6 +82,9 @@ __global__ void swa_draft_read_kernel(const c10::BFloat16* cache,
 // W10E_SWA_TREE2L_HELPERS: branch_depth = -1 (linear), 0 (d0), 1 (d1), 2 (3B), 3 (Tree-2L: b_slot=b0@d0, b_slot+1=b1_d1@d1!)
 __device__ __forceinline__ int64_t w8t_detect_tree_depth(
     int64_t queries, int64_t pos0, int64_t pos_b, int32_t is_tree_2l = 0) {
+  if ((queries == 12 || queries == 16) && pos_b == pos0 + 2) {
+    return (queries == 12) ? 4 : 5;
+  }
   if (queries != 6 && queries != 8 && queries != 10) return -1;
   if (pos_b == pos0 + 1) return (is_tree_2l != 0) ? 3 : 0;
   if (pos_b == pos0 + 2) return 1;
@@ -112,6 +115,12 @@ __device__ __forceinline__ int64_t w8o_tree_swa_row_index(
       if (col == anchor_col + 1) return window + 1; // current[1] (a0!)
       return window + b_slot + 1;                   // current[b_slot+1] (b1_d1!)
     }
+  } else if (branch_depth == 4 || branch_depth == 5) {
+    if (q < 6) {
+      return (position + q - window + 1 + col >= 0) ? (q + col + 1) : -1;
+    }
+    b_slot = q & ~int64_t{1};
+    bd = (branch_depth == 4) ? ((q >= 10) ? 1 : 0) : ((q >= 12) ? 1 : 0);
   } else if (branch_depth == 2) {
     if (q < 6) {
       return (position + q - window + 1 + col >= 0) ? (q + col + 1) : -1;
@@ -149,7 +158,11 @@ __device__ __forceinline__ int64_t w8o_tree_remap_comp_key(
     }
     return sel;
   }
-  if (branch_depth == 2) {
+  if (branch_depth == 4 || branch_depth == 5) {
+    if (q < 6 || comp_ratio <= 0) return sel;
+    b_slot = q & ~int64_t{1};
+    bd = (branch_depth == 4) ? ((q >= 10) ? 1 : 0) : ((q >= 12) ? 1 : 0);
+  } else if (branch_depth == 2) {
     if (q < 6 || comp_ratio <= 0) return sel;
     b_slot = (q < 8) ? 6 : 8;
     bd = (q < 8) ? 0 : 1;
