@@ -593,46 +593,21 @@ __global__ void __launch_bounds__(256) fp4_masked_prep_det_zero_sa_kernel(
   }
 }
 
-// Fused per-token BF16->FP8 quant + multi-expert masked scatter (1 CTA per token).
-// Early-exits when a token hits 0 local experts (~45% of tokens on EP8 topk=6!),
-// reads BF16 HBM once into registers, quantizes once, and scatters directly to [E, cap, H]
-// with zero q_tok/sa_tok intermediate buffer or HBM round-trip. 100% bit-exact & graph-safe.
-__global__ void __launch_bounds__(256) fp4_fused_quant_scatter_kernel(
+// Both dispatch paths use the same reduction and FP8 conversion for live rows.
+// n is uniform across the CTA, including the early return before the reduction.
+__device__ __forceinline__ void fp4_quant_scatter_token(
     const c10::BFloat16* __restrict__ input,
-    const int64_t* __restrict__ expert_ids,
-    const int32_t* __restrict__ route_rows,
     c10::Float8_e4m3fn* __restrict__ output,
     float* __restrict__ out_scales,
     int32_t hidden,
-    int32_t topk,
-    int32_t first_expert,
-    int32_t local_experts,
-    int32_t capacity) {
+    const int64_t* s_dst,
+    int32_t n) {
+  if (n == 0) {
+    return;
+  }
   const int32_t token = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  __shared__ int64_t s_dst[32];
-  __shared__ int32_t s_n;
   __shared__ float s_red[8];
-
-  if (tid == 0) {
-    int32_t n = 0;
-    for (int32_t k = 0; k < topk; ++k) {
-      const int32_t route = token * topk + k;
-      const int32_t row = route_rows[route];
-      if (row >= 0) {
-        const int64_t local_e =
-            expert_ids[route] - static_cast<int64_t>(first_expert);
-        if (local_e >= 0 && local_e < local_experts) {
-          s_dst[n++] = local_e * static_cast<int64_t>(capacity) + row;
-        }
-      }
-    }
-    s_n = n;
-  }
-  __syncthreads();
-  const int32_t n = s_n;
-  if (n == 0) return;
-
   const int32_t vec8 = hidden >> 3;
   const uint4* src_v = reinterpret_cast<const uint4*>(
       input + static_cast<int64_t>(token) * hidden);
@@ -728,6 +703,131 @@ __global__ void __launch_bounds__(256) fp4_fused_quant_scatter_kernel(
       reinterpret_cast<uint2*>(output + s_dst[j] * hidden)[c] = ov;
     }
   }
+}
+
+// Two-launch path with destinations from the deterministic prep kernel.
+__global__ void __launch_bounds__(256)
+    fp4_fused_quant_scatter_kernel(const c10::BFloat16* __restrict__ input,
+                                   const int64_t* __restrict__ expert_ids,
+                                   const int32_t* __restrict__ route_rows,
+                                   c10::Float8_e4m3fn* __restrict__ output,
+                                   float* __restrict__ out_scales,
+                                   int32_t hidden,
+                                   int32_t topk,
+                                   int32_t first_expert,
+                                   int32_t local_experts,
+                                   int32_t capacity) {
+  const int32_t token = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  __shared__ int64_t s_dst[32];
+  __shared__ int32_t s_n;
+
+  if (tid == 0) {
+    int32_t n = 0;
+    for (int32_t k = 0; k < topk; ++k) {
+      const int32_t route = token * topk + k;
+      const int32_t row = route_rows[route];
+      if (row >= 0) {
+        const int64_t local_e =
+            expert_ids[route] - static_cast<int64_t>(first_expert);
+        if (local_e >= 0 && local_e < local_experts) {
+          s_dst[n++] = local_e * static_cast<int64_t>(capacity) + row;
+        }
+      }
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  fp4_quant_scatter_token(input, output, out_scales, hidden, s_dst, s_n);
+}
+
+// One CTA per token. Bit-exact with the two-launch path including dead scales.
+__global__ void __launch_bounds__(256)
+    fp4_fused_1pass_prep_quant_scatter_kernel(
+        const c10::BFloat16* __restrict__ input,
+        const int64_t* __restrict__ expert_ids,
+        int32_t* __restrict__ counts,
+        int32_t* __restrict__ route_rows,
+        c10::Float8_e4m3fn* __restrict__ output,
+        float* __restrict__ out_scales,
+        int32_t hidden,
+        int32_t topk,
+        int32_t num_routes,
+        int32_t first_expert,
+        int32_t local_experts,
+        int32_t capacity) {
+  __shared__ int8_t s_re[1024];
+  __shared__ int32_t s_my_row[32];
+  __shared__ int64_t s_dst[32];
+  __shared__ int32_t s_n;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t token = static_cast<int32_t>(blockIdx.x);
+  for (int32_t r = tid; r < num_routes; r += 256) {
+    const int64_t e = expert_ids[r] - static_cast<int64_t>(first_expert);
+    s_re[r] = (e >= 0 && e < local_experts) ? static_cast<int8_t>(e) : -1;
+  }
+  __syncthreads();
+
+  // Count all earlier matches, including any in this token, in route order.
+  const int32_t r_base = token * topk;
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  for (int32_t k = warp; k < topk; k += 8) {
+    const int32_t route = r_base + k;
+    const int8_t target_e = s_re[route];
+    int32_t row = -1;
+    if (target_e >= 0) {
+      row = 0;
+      for (int32_t j = lane; j < route; j += 32) {
+        row += s_re[j] == target_e;
+      }
+#pragma unroll
+      for (int32_t offset = 16; offset > 0; offset >>= 1) {
+        row += __shfl_xor_sync(0xffffffffu, row, offset);
+      }
+    }
+    if (lane == 0) {
+      s_my_row[k] = row;
+      route_rows[route] = row;
+    }
+  }
+
+  // Four lanes per expert. CTA 0 publishes counts and zeros dead scales.
+  if (token == 0) {
+    const int32_t e = tid >> 2;
+    const int32_t lane4 = tid & 3;
+    int32_t count = 0;
+    for (int32_t j = lane4; j < num_routes; j += 4) {
+      count += s_re[j] == e;
+    }
+    count += __shfl_xor_sync(0xffffffffu, count, 2);
+    count += __shfl_xor_sync(0xffffffffu, count, 1);
+    if (e < local_experts) {
+      if (lane4 == 0) {
+        counts[e] = count;
+      }
+      const int64_t sa_base = static_cast<int64_t>(e) * capacity;
+      for (int32_t row = count + lane4; row < capacity; row += 4) {
+        out_scales[sa_base + row] = 0.0f;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int32_t row = lane < topk ? s_my_row[lane] : -1;
+    const bool live = row >= 0 && row < capacity;
+    const uint32_t mask = __ballot_sync(0xffffffffu, live);
+    if (live) {
+      const int32_t slot = __popc(mask & ((1u << lane) - 1u));
+      s_dst[slot] = static_cast<int64_t>(s_re[r_base + lane]) * capacity + row;
+    }
+    if (lane == 0) {
+      s_n = __popc(mask);
+    }
+  }
+  __syncthreads();
+  fp4_quant_scatter_token(input, output, out_scales, hidden, s_dst, s_n);
 }
 
 // Coalesced uint4 scatter of pre-quantized FP8 tokens + per-token scales using precomputed route_rows.
@@ -1558,6 +1658,31 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
         input.device(), stream, 3, {local_experts, cap, 1},
         torch::kFloat32, false);
     torch::Tensor counts = torch::empty({local_experts}, i32);
+    static const bool use_fused_1pass = util::get_bool_env(
+        "XLLM_DSV41_FP4_FUSED_1PASS_DISPATCH", /*defaultValue=*/true);
+    if (use_fused_1pass) {
+      fp4_fused_1pass_prep_quant_scatter_kernel<<<static_cast<uint32_t>(rows),
+                                                  256,
+                                                  0,
+                                                  stream>>>(
+          input.data_ptr<c10::BFloat16>(),
+          expert_ids.data_ptr<int64_t>(),
+          counts.data_ptr<int32_t>(),
+          route_rows.data_ptr<int32_t>(),
+          output.data_ptr<c10::Float8_e4m3fn>(),
+          out_scales.data_ptr<float>(),
+          static_cast<int32_t>(hidden),
+          static_cast<int32_t>(topk),
+          static_cast<int32_t>(num_routes),
+          static_cast<int32_t>(first_expert),
+          static_cast<int32_t>(local_experts),
+          static_cast<int32_t>(cap));
+      check_musa_kernel_launch("V4.1 FP4 one-pass prep + quant + scatter");
+      LOG_FIRST_N(INFO, 4) << "V41_FP4_FUSED_DISPATCH_ACTIVE rows=" << rows
+                           << " E=" << local_experts << " cap=" << cap
+                           << " one_pass=1";
+      return {output, out_scales, counts, route_rows};
+    }
     fp4_masked_prep_det_zero_sa_kernel<<<1, 256, 0, stream>>>(
         expert_ids.data_ptr<int64_t>(),
         counts.data_ptr<int32_t>(),
