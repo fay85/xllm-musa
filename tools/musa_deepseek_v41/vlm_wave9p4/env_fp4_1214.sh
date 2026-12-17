@@ -6,6 +6,11 @@
 #   V41_ASSETS_DIR=/path/to/v41_assets \
 #   source tools/musa_deepseek_v41/vlm_wave9p4/env_fp4_1214.sh
 #
+# Opt-in 16K/1K text throughput booster (greedy temp=0 workloads; export before sourcing):
+#   export XLLM_DSV41_W7_ADAPTIVE_GREEDY_Q=1 XLLM_DSV41_W8R_PRECAPTURE_Q6_MIN_B=1
+#   export W10E_TREE_2L_Q10_MAX_B=2 MAX_MEM_UTIL=0.78
+#   source tools/musa_deepseek_v41/vlm_wave9p4/env_fp4_1214.sh
+#
 # Compatible with both MUSA 4.3.10 and MUSA 5.3.0 runtimes provided all `.so`
 # artifacts under ${CUSTOM_KERNELS_DIR} and ${V41_ASSETS_DIR} were built inside
 # the matching runtime container via:
@@ -53,7 +58,7 @@ _fp4_resolve_dir() {
 }
 
 # === Native MXFP4 Format & Kernel Providers ===
-export XLLM_DSV41_EXPERT_FORMAT="${XLLM_DSV41_EXPERT_FORMAT:-native_fp4}"
+export XLLM_DSV41_EXPERT_FORMAT=native_fp4
 export XLLM_DSV41_FP4_MATE_DIR="$(_fp4_resolve_dir "${XLLM_DSV41_FP4_MATE_DIR:-}" "fp4_mubin_provider")"
 export XLLM_DSV41_FP4_M32_MAX_CAP="${XLLM_DSV41_FP4_M32_MAX_CAP:-0}"
 
@@ -87,10 +92,13 @@ export XLLM_DSV41_MATE_GM1_DIRECT="${XLLM_DSV41_MATE_GM1_DIRECT:-1}"
 export XLLM_DSV41_MK_PF_FP8_DENSE=0
 export XLLM_DSV41_MK_LATE128_FP8_DENSE=0
 export XLLM_DSV41_MK_GLOBAL_RESP_SUFFIX=0
+export XLLM_DSV41_MK_NG_WIDE_TREE=0
 export XLLM_DSV41_MK_LATE_PREFILL_GRAPH=0
 export XLLM_DSV41_MK_PRECAPTURE_LATE128=0
 export XLLM_DSV41_MK_LATE128_MCCL_AR=1
 export XLLM_DSV41_W4_LATE19_GRAPH=0
+# Disable FP8 draft head by default on 1214 (recovers ~1% acceptance rate)
+export XLLM_DSV41_MK_DRAFT_FP8_HEAD="${XLLM_DSV41_MK_DRAFT_FP8_HEAD:-0}"
 
 # === All 8 Prefill Stability Invariants & Generic Zero-Delay Scheduling ===
 export XLLM_MUSA_CUSTOM_AR_FLUSH_MODE=3
@@ -111,8 +119,21 @@ export XLLM_DSV41_W5Q_MULTIBLOCK_SELECT=1
 export XLLM_DSV41_W9G_SELECT_NOSORT=0
 export XLLM_VLM_DECODE_PRIO_T0_WAIT_MS=0
 export XLLM_VLM_DECODE_PRIO_T1_WAIT_MS=0
+export XLLM_VLM_DECODE_PRIO_T2_WAIT_MS=0
+export XLLM_VLM_DECODE_PRIO_T3_WAIT_MS=0
+export XLLM_VLM_PREFILL_COALESCE_MAX_WAIT_MS=0
+export XLLM_VLM_PREFILL_COALESCE_HIGH_MAX_WAIT_MS=0
+export XLLM_VLM_PREFILL_CHUNK_WITH_DECODE="${XLLM_VLM_PREFILL_CHUNK_WITH_DECODE:-0}"
 
-# === DeepSeek-V4.1-Flash-1214 Tuned DSpark Tree-2L Speculative Schedule ===
+# === DeepSeek-V4.1-Flash-1214 Tuned Decode & DSpark Tree-2L Speculative Schedule ===
+export XLLM_DSV41_W9Z_AR_1PASS_M96_128T=1
+export XLLM_DSV41_W4_SAMPLE_VERIFY_GRAPH=1
+export XLLM_DSV41_W5_GPU_PENALTY_TABLE=1
+# Default 0 for VLM plain-vs-logprobs parity; set =1 (+ W8R_PRECAPTURE_Q6_MIN_B=1,
+# W10E_TREE_2L_Q10_MAX_B=2, MAX_MEM_UTIL=0.78) for optimal 16K/1K text throughput.
+export XLLM_DSV41_W7_ADAPTIVE_GREEDY_Q="${XLLM_DSV41_W7_ADAPTIVE_GREEDY_Q:-0}"
+export MAX_MEM_UTIL="${MAX_MEM_UTIL:-0.78}"
+
 export W10D_Q7_MAX_B="${W10D_Q7_MAX_B:-0}"
 export W10E_TREE_2L="${W10E_TREE_2L:-1}"
 export W10E_TREE_2L_MIN_B="${W10E_TREE_2L_MIN_B:-1}"
