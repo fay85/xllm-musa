@@ -118,6 +118,12 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
   std::optional<torch::Tensor> get_input_scale() const;
 
  private:
+  ColumnParallelLinearImpl(const ModelContext& context,
+                           ProcessGroup* lm_head_group);
+
+  // Nonzero only for LM heads whose final vocabulary shard needs padding.
+  int64_t unpadded_vocab_size_ = 0;
+
   // parameter members, must be registered
   // we allocate the transpose since linear performs XA^T.
   // A^T: [out_features_per_partition, in_features]

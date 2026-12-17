@@ -29,6 +29,7 @@ limitations under the License.
 #include "framework/state_dict/state_dict.h"
 #include "layers/common/dense_mlp.h"
 #include "layers/common/linear.h"
+#include "layers/common/lm_head.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "tests_utils.h"
@@ -146,6 +147,61 @@ class NpuLinearW8A8DynamicTest : public NpuLinearW8A8TestBase {
     return output;
   }
 };
+
+TEST(TorchLmHeadTest, GathersUnevenVocabularyWithoutExposingPadding) {
+  // Run both projections on CPU. Only the transport between ranks is stubbed.
+  class LastRank final : public ProcessGroup {
+   public:
+    explicit LastRank(const torch::Tensor& first)
+        : ProcessGroup(/*rank=*/1, /*world_size=*/2, first.device()),
+          first_(first) {}
+
+    torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
+      return torch::stack({first_, input});
+    }
+
+   private:
+    torch::Tensor first_;
+  };
+
+  const auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+  const auto input = torch::tensor({{1.f, 2.f}, {3.f, 4.f}}, options);
+  constexpr int64_t kShardRows = 75835;
+  for (const int64_t vocab_size : {151669, 151670}) {
+    SCOPED_TRACE(vocab_size);
+    ModelArgs args;
+    args.hidden_size(2).vocab_size(vocab_size);
+    const auto weight =
+        -torch::arange(1, 2 * vocab_size + 1, options).view({vocab_size, 2});
+    const StateDict state({{"weight", weight}}, "embed_tokens.");
+    ProcessGroup first(/*rank=*/0, /*world_size=*/2, options.device());
+    ParallelArgs parallel(/*rank=*/0, /*world_size=*/2, &first);
+    parallel.tp_group_ = &first;
+    LmHead head0(ModelContext(parallel, args, QuantArgs{}, options, nullptr));
+    head0->load_state_dict(state);
+    ASSERT_TRUE(head0->is_weight_loaded());
+    const auto local = head0->forward(input, /*gather=*/false);
+    ASSERT_EQ(local.size(-1), kShardRows);
+
+    LastRank last(local);
+    ProcessGroup single(/*rank=*/0, /*world_size=*/1, options.device());
+    ParallelArgs other(/*rank=*/1, /*world_size=*/2, &last);
+    other.tp_group_ = &single;
+    other.lm_head_group_ = &last;
+    LmHead head1(ModelContext(other, args, QuantArgs{}, options, nullptr));
+    head1->load_state_dict(state);
+    ASSERT_TRUE(head1->is_weight_loaded());
+    ASSERT_EQ(head1->weight().size(0), kShardRows);
+    if (vocab_size == 151669) {
+      EXPECT_EQ(head1->weight()[kShardRows - 1].count_nonzero().item<int64_t>(),
+                0);
+    }
+    const auto logits = head1->forward(input);
+    EXPECT_TRUE(logits.is_contiguous());
+    EXPECT_TRUE(torch::equal(logits, torch::matmul(input, weight.t())));
+  }
+}
 
 TEST_F(NpuLinearW8A8DynamicTest, ColumnParallelLinearLoadAndForward) {
   const int64_t batch_size = 3;

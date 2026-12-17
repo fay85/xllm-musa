@@ -119,6 +119,7 @@ cc_test(
     linear_w8a8_dynamic_tests.cpp
     tests_utils.cpp
   DEPS
+    :model_context
     :npu_torch_layers
     :common_layers
     :parallel_state

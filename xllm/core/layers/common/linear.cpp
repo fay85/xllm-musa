@@ -29,6 +29,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "kernels/ops_api.h"
+#include "util/utils.h"
 
 namespace xllm {
 namespace layer {
@@ -556,15 +557,28 @@ torch::Tensor scaled_w8a8_linear(
 
 ColumnParallelLinearImpl::ColumnParallelLinearImpl(const ModelContext& context)
     : ColumnParallelLinearImpl(
+          context,
+          context.get_parallel_args().lm_head_group_ != nullptr
+              ? context.get_parallel_args().lm_head_group_
+              : context.get_parallel_args().tp_group_) {}
+
+ColumnParallelLinearImpl::ColumnParallelLinearImpl(const ModelContext& context,
+                                                   ProcessGroup* lm_head_group)
+    : ColumnParallelLinearImpl(
           context.get_model_args().hidden_size(),
-          context.get_model_args().vocab_size(),
+          util::align_up(context.get_model_args().vocab_size(),
+                         lm_head_group->world_size()),
           /*bias=*/false,
           /*gather_output=*/true,
           QuantArgs{},  // do not use quantization for lm_head
-          context.get_parallel_args().lm_head_group_ != nullptr
-              ? context.get_parallel_args().lm_head_group_
-              : context.get_parallel_args().tp_group_,
-          context.get_tensor_options()) {}
+          lm_head_group,
+          context.get_tensor_options()) {
+  const int64_t vocab_size = context.get_model_args().vocab_size();
+  CHECK_GT(vocab_size, 0);
+  if (vocab_size % weight_world_size_ != 0) {
+    unpadded_vocab_size_ = vocab_size;
+  }
+}
 
 // Linear layer with column parallelism.
 ColumnParallelLinearImpl::ColumnParallelLinearImpl(
@@ -761,6 +775,10 @@ torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input,
 
   if (world_size_ > 1 && gather_output_ && gather) {
     output = xllm::parallel_state::gather(output, process_group_);
+    if (unpadded_vocab_size_ > 0) {
+      output = output.narrow(/*dim=*/-1, /*start=*/0, unpadded_vocab_size_)
+                   .contiguous();
+    }
   }
   return output;
 }
@@ -818,6 +836,31 @@ std::optional<torch::Tensor> ColumnParallelLinearImpl::bias() const {
 // load the weight from the checkpoint
 void ColumnParallelLinearImpl::load_state_dict(const StateDict& state_dict) {
   if (state_dict.size() == 0) {
+    return;
+  }
+  if (unpadded_vocab_size_ > 0) {
+    const auto full = state_dict.get_tensor("weight");
+    if (!full.defined()) {
+      return;
+    }
+    CHECK_EQ(full.dim(), 2);
+    CHECK_EQ(full.size(0), unpadded_vocab_size_)
+        << state_dict.prefix() << "weight";
+    CHECK_EQ(full.size(1), weight_.size(1)) << state_dict.prefix() << "weight";
+
+    // Copy only this rank's real rows. The checkpoint may also back the input
+    // embedding, so keep it intact and zero only the local padding.
+    const int64_t rows = weight_.size(0);
+    const int64_t start = weight_rank_ * rows;
+    const int64_t valid =
+        std::clamp<int64_t>(unpadded_vocab_size_ - start, 0, rows);
+    if (valid > 0) {
+      weight_.narrow(0, 0, valid).copy_(full.narrow(0, start, valid));
+    }
+    if (valid < rows) {
+      weight_.narrow(0, valid, rows - valid).zero_();
+    }
+    weight_is_loaded_ = true;
     return;
   }
   const int64_t rank = weight_world_size_ == 1 ? 0 : weight_rank_;
