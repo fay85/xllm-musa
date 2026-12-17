@@ -422,7 +422,7 @@ def test_non_kpool_verify_graph_key_matches_empty_dp(num_sequences: int, dp_size
 def test_dspark_empty_dp_keeps_native_proposal_rows_and_graph_plan() -> None:
     runner = DecodeAclGraphRunner(
         nn.Identity(),
-        SimpleNamespace(page_size=128, is_mla=False, draft_query_width=3),
+        SimpleNamespace(page_size=128, is_mla=False, block_query_width=3),
         torch.device("cpu"),
         max_batch=4,
         max_model_len=512,

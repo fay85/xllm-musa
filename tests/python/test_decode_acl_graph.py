@@ -247,6 +247,7 @@ def test_expanded_draft_proposal_has_shared_plan_with_empty_dp(query_width: int)
         metadata = _metadata(None if num_reqs else torch.zeros(1, dtype=torch.int32))
         metadata.is_chunked_prefill = True
         metadata.use_dflash_proposal_attention = True
+        metadata.block_query_width = query_width
         metadata.is_dummy = batch.is_dummy
         metadata.num_accepted_tokens = None
         metadata.block_table = torch.zeros((row_count, query_width), dtype=torch.int32)
@@ -3135,6 +3136,7 @@ def test_xfia_draft_proposal_graph_accepts_request_scoped_metadata(num_sequences
     metadata.linear_state_indices = None
     metadata.is_chunked_prefill = True
     metadata.use_dflash_proposal_attention = True
+    metadata.block_query_width = query_width
     metadata.slot_mapping = torch.arange(num_tokens, dtype=torch.int32)
     metadata.block_table = torch.arange(num_sequences * 2, dtype=torch.int32).reshape(num_sequences, 2)
     metadata.kv_seq_lens = torch.full((num_sequences,), 129, dtype=torch.int32)
@@ -3148,6 +3150,7 @@ def test_xfia_draft_proposal_graph_accepts_request_scoped_metadata(num_sequences
     assert lengths.tolist() == [129] * num_tokens
     assert host_lengths is None
     metadata.use_dflash_proposal_attention = False
+    metadata.block_query_width = 0
     assert not runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
 
 

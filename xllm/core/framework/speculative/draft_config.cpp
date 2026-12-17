@@ -254,6 +254,9 @@ void configure_block_diffusion_draft(ModelArgs& args,
     CHECK_LE(args.dflash2_conv_kernel_size(), num_speculative_tokens + 1)
         << "DFlash2 draft queries must cover the convolution kernel.";
     draft_model_type = std::string(kDFlash2DraftModelType);
+    if (args.layer_types().empty()) {
+      args.use_sliding_window(true);
+    }
     args.dummy_token_count(num_speculative_tokens + 1);
   }
   if (is_deepseek_v4_dspark) {

@@ -32,7 +32,8 @@ namespace xllm {
 class KVCache final {
  public:
   KVCache();
-  explicit KVCache(const KVCacheTensors& tensors);
+  explicit KVCache(const KVCacheTensors& tensors,
+                   BlockType kv_block_type = BlockType::KV);
   explicit KVCache(const IndexedKVCacheTensors& tensors);
   explicit KVCache(const LinearAttentionKVCacheTensors& tensors);
   explicit KVCache(const QuantizedKVCacheTensors& tensors);

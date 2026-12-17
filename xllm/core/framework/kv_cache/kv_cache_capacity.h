@@ -107,6 +107,7 @@ class KVCacheCapacity final {
   PROPERTY(int64_t, n_layers) = 0;
   PROPERTY(int64_t, num_linear_state_blocks) = 0;
   PROPERTY(int64_t, num_full_attention_layers) = 0;
+  PROPERTY(int64_t, num_swa_layers) = 0;
   PROPERTY(int64_t, num_linear_attention_layers) = 0;
 
   // Model-declared window pool capacity, independent of incremental KV.

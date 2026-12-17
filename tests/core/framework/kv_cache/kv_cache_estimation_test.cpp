@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -79,6 +80,98 @@ KVCacheEstimateOptions make_estimate_options() {
   options.n_local_kv_heads = 2;
   options.max_seqs_per_batch = 8;
   return options;
+}
+
+class DraftSwaPipelineTest : public ::testing::Test {
+ protected:
+  ModelArgs draft_args_{};
+  KVCacheEstimateOptions options_;
+
+  void SetUp() override {
+    draft_args_.n_layers(5).sliding_window(2048).layer_types(
+        std::vector<std::string>(5, "sliding_attention"));
+    options_.block_size = 128;
+    options_.num_speculative_tokens = 7;
+    options_.max_seqs_per_batch = 2;
+    options_.max_tokens_per_batch = 8192;
+  }
+
+  int64_t resolve(int64_t replicated_pages = 1,
+                  int64_t linear_blocks = 0) const {
+    KVCacheCapacity target;
+    target.num_linear_state_blocks(linear_blocks)
+        .linear_cache_size_in_bytes(linear_blocks * options_.block_size);
+    KVCacheCapacity draft;
+    draft.num_full_attention_layers(draft_args_.n_layers())
+        .replicated_block_pages(replicated_pages);
+    init_glm5_next_counts(draft_args_, options_, target, draft);
+    return target.swa_count();
+  }
+};
+
+TEST_F(DraftSwaPipelineTest, LayerTypesDetermineWindowDemand) {
+  draft_args_.layer_types().back() = "full_attention";
+  EXPECT_EQ(resolve(), 102);
+  draft_args_.layer_types(std::vector<std::string>(5, "full_attention"));
+  EXPECT_FALSE(resolve());
+  draft_args_.layer_types().clear();
+  EXPECT_FALSE(resolve());
+  draft_args_.use_sliding_window(true);
+  EXPECT_EQ(resolve(), 102);
+}
+
+TEST_F(DraftSwaPipelineTest, PrefixCachePreservesWindowCapacity) {
+  options_.enable_prefix_cache = true;
+  EXPECT_EQ(resolve(), 102);
+  options_.layerwise_split_size = 2;
+  options_.dp_size = 2;
+  EXPECT_EQ(resolve(), 102);
+  EXPECT_EQ(resolve(2), 54);
+}
+
+TEST_F(DraftSwaPipelineTest, WindowCapacityIsIndependentOfDeployment) {
+  EXPECT_EQ(resolve(), 102);
+  options_.enable_disagg_pd = true;
+  options_.instance_role = InstanceRole::PREFILL;
+  EXPECT_EQ(resolve(), 102);
+  options_.instance_role = InstanceRole::DECODE;
+  options_.max_tokens_per_batch = 512;
+  EXPECT_EQ(resolve(), 42);
+  draft_args_.sliding_window(1024);
+  EXPECT_EQ(resolve(), 26);
+}
+
+TEST_F(DraftSwaPipelineTest, WindowReserveIsBoundedByLocalLinearCapacity) {
+  options_.max_seqs_per_batch = 320;
+  options_.max_tokens_per_batch = 1920;
+  options_.dp_size = 8;
+  constexpr int64_t kReplicatedPages = 1;
+  constexpr int64_t kLinearBlocks = 16;
+  EXPECT_EQ(resolve(kReplicatedPages, kLinearBlocks), 16 * 18 + 15 + 2);
+  EXPECT_EQ(resolve(), 320 * 18 + 15 + 2);
+}
+
+TEST_F(DraftSwaPipelineTest, WindowLayersAreNotChargedAsFullHistory) {
+  for (const int64_t full_layers : {0, 1, 5}) {
+    KVCacheCapacity target;
+    target.block_size(options_.block_size)
+        .slot_size(16)
+        .num_full_attention_layers(2);
+    KVCacheCapacity draft;
+    draft.n_layers(5).num_full_attention_layers(5).slot_size(8);
+    draft_args_.layer_types().assign(draft.n_layers(), "sliding_attention");
+    std::fill_n(
+        draft_args_.layer_types().begin(), full_layers, "full_attention");
+    init_glm5_next_counts(draft_args_, options_, target, draft);
+    constexpr bool kDraftBodyUsesTp1 = false;
+    constexpr bool kDraftManagesOwnKvShape = true;
+    const auto cost = estimate_speculative_full_attention_block_cost(
+        target, draft, kDraftBodyUsesTp1, kDraftManagesOwnKvShape);
+    EXPECT_EQ(cost.target_full_attention_block_size_in_bytes, 2 * 128 * 16);
+    EXPECT_EQ(cost.draft_full_attention_block_size_in_bytes,
+              full_layers * 128 * 8);
+    EXPECT_EQ(cost.draft_swa_block_size_in_bytes, (5 - full_layers) * 128 * 8);
+  }
 }
 
 }  // namespace

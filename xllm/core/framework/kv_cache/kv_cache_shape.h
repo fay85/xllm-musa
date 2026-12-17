@@ -88,6 +88,9 @@ class KVCacheShape final {
 
   explicit KVCacheShape(KVCacheShapeDimensions dimensions);
 
+  BlockType kv_block_type() const { return kv_block_type_; }
+  int64_t swa_count() const { return swa_count_; }
+
  private:
   enum class ShapeKind : int8_t {
     NORMAL = 0,
@@ -121,6 +124,8 @@ class KVCacheShape final {
   KPoolCacheLayout kpool_layout_ = KPoolCacheLayout::PACKED;
   int64_t replicated_block_pages_ = 1;
   bool uses_decode_dsa_host_kv_ = false;
+  BlockType kv_block_type_ = BlockType::KV;
+  int64_t swa_count_ = 0;
   std::optional<std::vector<int64_t>> kpool_tail_shape_;
   ShapeKind shape_kind_ = ShapeKind::NORMAL;
   std::optional<std::vector<int64_t>> key_cache_shape_;

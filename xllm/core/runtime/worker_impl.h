@@ -373,7 +373,10 @@ class WorkerImpl {
 
  protected:
   virtual const WorkerImpl& cache_layout_worker() const { return *this; }
-  virtual CacheBlockCounts allocated_embedding_blocks() const { return {}; }
+  virtual CacheBlockCounts allocated_auxiliary_blocks(
+      const KVCacheShape& /*shape*/) const {
+    return {};
+  }
 
   std::mutex cache_initialization_mutex_;
   std::optional<KVCacheCapacity> profiled_cache_capacity_;

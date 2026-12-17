@@ -32,6 +32,7 @@ KVCacheCreateOptions get_kv_cache_create_options(const ModelArgs& model_args,
                                                  const KVCacheShape& shape,
                                                  bool is_spec_draft) {
   KVCacheCreateOptions options;
+  options.kv_block_type(shape.kv_block_type());
   const bool kpool_draft = shape.has_kpool_tail_shape() && is_spec_draft;
   options.enable_linear_attention(has_linear_attention_layers(model_args) &&
                                   !kpool_draft);
@@ -67,7 +68,8 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& kv_cache_cap,
                            const ModelArgs& model_args,
                            int64_t world_size,
                            int64_t linear_head_tp_size)
-    : uses_decode_dsa_host_kv_(kv_cache_cap.decode_dsa_host_block_limit() > 0) {
+    : uses_decode_dsa_host_kv_(kv_cache_cap.decode_dsa_host_block_limit() > 0),
+      swa_count_(kv_cache_cap.swa_count()) {
   CHECK_GT(world_size, 0) << "world_size must be positive.";
   CHECK_GT(kv_cache_cap.block_size(), 0) << "block_size must be positive.";
   replicated_block_pages_ =
@@ -83,6 +85,10 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& kv_cache_cap,
   if (util::is_deepseek_v4_model_type(model_args.model_type())) {
     init_dsv4_pool_shape(kv_cache_cap);
     return;
+  }
+  if (swa_count_ > 0 && !kv_cache_cap.has_kv_cache()) {
+    CHECK_EQ(kv_cache_cap.n_blocks() / replicated_block_pages_, swa_count_);
+    kv_block_type_ = BlockType::SWA;
   }
 
   kpool_layout_ = model_args.index_kpool_compress()
@@ -286,6 +292,7 @@ KVCacheShape::KVCacheShape(KVCacheShapeDimensions dimensions)
   if (dimensions.grouped_cache_layout) {
     CHECK_EQ(dimensions.key_cache_shape.size(), 2)
         << "Grouped cache requires [swa_count, kv_count].";
+    swa_count_ = dimensions.key_cache_shape.front();
     shape_kind_ = ShapeKind::GROUPED_POOL;
   }
   if (!dimensions.key_cache_shape.empty()) {

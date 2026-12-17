@@ -70,7 +70,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 
  protected:
   KVCacheCapacity profile_cache_capacity() override;
-  CacheBlockCounts allocated_embedding_blocks() const override;
+  CacheBlockCounts allocated_auxiliary_blocks(
+      const KVCacheShape& shape) const override;
 
   DraftModelSpecWorkerImpl(
       const ParallelArgs& parallel_args,
@@ -151,6 +152,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   DraftVocabMapping draft_vocab_;
   std::shared_ptr<EmbeddingCache> embedding_cache_;
   std::optional<KVCacheCapacity> profiled_draft_capacity_;
+  bool draft_swa_cache_enabled_ = false;
 };
 
 }  // namespace xllm

@@ -156,6 +156,117 @@ class BlockManagerPoolTest : public ::testing::Test {
   StoppingChecker stopping_checker_;
 };
 
+BlockManagerPool::Options make_separate_swa_pool_options() {
+  BlockManagerPool::Options options;
+  options.num_blocks(64)
+      .kv_block_size(4)
+      .enable_prefix_cache(false)
+      .sliding_window_size(16)
+      .swa_block_size(4)
+      .swa_blocks_per_seq(6)
+      .block_pools({{BlockType::KV, 64}, {BlockType::SWA, 14}});
+  return options;
+}
+
+TEST_F(BlockManagerPoolTest, DraftSwaPoolSlidesAndReturnsAllBlocks) {
+  const BlockManagerPool::Options options = make_separate_swa_pool_options();
+  block_test::TestBlockManagerPool pool(options);
+  BlockManager* kv_leaf = pool.leaf_of(0, BlockType::KV);
+  BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
+  ASSERT_NE(kv_leaf, nullptr);
+  ASSERT_NE(swa_leaf, nullptr);
+  EXPECT_EQ(kv_leaf->options().num_blocks(), 64u);
+  EXPECT_EQ(swa_leaf->options().num_blocks(), 14u);
+  EXPECT_FALSE(swa_leaf->options().enable_prefix_cache());
+  EXPECT_EQ(pool.num_total_blocks().front(), kv_leaf->num_total_blocks());
+  EXPECT_EQ(pool.num_free_blocks().front(), kv_leaf->num_free_blocks());
+  const size_t initial_kv_free = kv_leaf->num_free_blocks();
+  const size_t initial_swa_free = swa_leaf->num_free_blocks();
+  const size_t block_size = static_cast<size_t>(options.kv_block_size());
+  Sequence sequence = make_sequence(0, std::vector<int32_t>(256, 7));
+  ASSERT_TRUE(pool.allocate(&sequence, 16));
+  for (size_t cursor = 16; cursor <= 128; ++cursor) {
+    sequence.kv_state().set_kv_cache_tokens_num(cursor);
+    sequence.kv_state().set_kv_written_tokens_num(cursor);
+    const size_t reserved_tokens = cursor + 5;
+    ASSERT_TRUE(pool.allocate(&sequence, reserved_tokens));
+    const std::vector<Block>& swa_blocks =
+        sequence.kv_state().blocks(BlockType::SWA);
+    const size_t live_blocks = static_cast<size_t>(std::count_if(
+        swa_blocks.begin(), swa_blocks.end(), [](const Block& block) {
+          return block.is_valid();
+        }));
+    EXPECT_LE(live_blocks, options.swa_blocks_per_seq());
+    EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV),
+              (reserved_tokens + block_size - 1) / block_size);
+    EXPECT_EQ(swa_blocks.size(), sequence.kv_state().num_blocks(BlockType::KV));
+  }
+  EXPECT_FALSE(sequence.kv_state().blocks(BlockType::SWA).front().is_valid());
+  pool.deallocate(&sequence);
+  EXPECT_EQ(kv_leaf->num_free_blocks(), initial_kv_free);
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_swa_free);
+}
+
+TEST_F(BlockManagerPoolTest, DraftSwaPoolExhaustionRollsBackFlatKvAndCanRetry) {
+  BlockManagerPool::Options options = make_separate_swa_pool_options();
+  options.block_pools()[BlockType::SWA] = 3;
+  block_test::TestBlockManagerPool pool(options);
+  BlockManager* kv_leaf = pool.leaf_of(0, BlockType::KV);
+  BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
+  ASSERT_NE(kv_leaf, nullptr);
+  ASSERT_NE(swa_leaf, nullptr);
+  const size_t initial_kv_free = kv_leaf->num_free_blocks();
+  const size_t initial_swa_free = swa_leaf->num_free_blocks();
+  Sequence holder = make_sequence(0, std::vector<int32_t>(8, 1));
+  Sequence blocked = make_sequence(1, std::vector<int32_t>(8, 2));
+  ASSERT_TRUE(pool.allocate(&holder, 8));
+  ASSERT_EQ(swa_leaf->num_free_blocks(), 0u);
+  const size_t kv_free_before_failure = kv_leaf->num_free_blocks();
+  ASSERT_GT(kv_free_before_failure, 0u);
+  EXPECT_FALSE(pool.allocate(&blocked, 8));
+  EXPECT_EQ(blocked.kv_state().num_blocks(BlockType::KV), 0u);
+  EXPECT_EQ(blocked.kv_state().num_blocks(BlockType::SWA), 0u);
+  EXPECT_EQ(kv_leaf->num_free_blocks(), kv_free_before_failure);
+  EXPECT_EQ(swa_leaf->num_free_blocks(), 0u);
+  EXPECT_EQ(holder.kv_state().num_blocks(BlockType::SWA), 2u);
+  pool.deallocate(&holder);
+  ASSERT_TRUE(pool.allocate(&blocked, 8));
+  pool.deallocate(&blocked);
+  EXPECT_EQ(kv_leaf->num_free_blocks(), initial_kv_free);
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_swa_free);
+}
+
+TEST_F(BlockManagerPoolTest, DraftSwaPoolCoexistsWithLinearAndEmbedding) {
+  BlockManagerPool::Options options = make_separate_swa_pool_options();
+  options.num_speculative_tokens(1);
+  options.block_pools()[BlockType::LINEAR] = 8;
+  options.block_pools()[BlockType::EMBEDDING] = 8;
+  block_test::TestBlockManagerPool pool(options);
+  std::vector<BlockManager*> leaves;
+  leaves.reserve(4);
+  std::vector<size_t> initial_free;
+  initial_free.reserve(4);
+  for (const BlockType type : {BlockType::KV,
+                               BlockType::SWA,
+                               BlockType::LINEAR,
+                               BlockType::EMBEDDING}) {
+    BlockManager* leaf = pool.leaf_of(0, type);
+    ASSERT_NE(leaf, nullptr);
+    leaves.emplace_back(leaf);
+    initial_free.emplace_back(leaf->num_free_blocks());
+  }
+  Sequence sequence = make_sequence(0, std::vector<int32_t>(8, 1));
+  ASSERT_TRUE(pool.allocate(&sequence, 8));
+  EXPECT_GT(sequence.kv_state().num_blocks(BlockType::KV), 0u);
+  EXPECT_GT(sequence.kv_state().num_blocks(BlockType::SWA), 0u);
+  EXPECT_GT(sequence.kv_state().num_blocks(BlockType::LINEAR), 0u);
+  EXPECT_GT(sequence.kv_state().num_blocks(BlockType::EMBEDDING), 0u);
+  pool.deallocate(&sequence);
+  for (size_t leaf_index = 0; leaf_index < leaves.size(); ++leaf_index) {
+    EXPECT_EQ(leaves[leaf_index]->num_free_blocks(), initial_free[leaf_index]);
+  }
+}
+
 BlockManagerPool::Options make_linear_state_pool_options(
     int32_t linear_state_num_slots) {
   BlockManagerPool::Options options;

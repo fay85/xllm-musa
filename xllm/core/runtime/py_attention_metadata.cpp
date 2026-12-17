@@ -186,6 +186,10 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "use_dflash_proposal_attention",
           &PyAttentionMetadataView::use_dflash_proposal_attention)
+      .def_property_readonly("block_query_width",
+                             &PyAttentionMetadataView::block_query_width)
+      .def_property_readonly("uses_windowed_kv_cache",
+                             &PyAttentionMetadataView::uses_windowed_kv_cache)
       .def_property_readonly(/*name=*/"num_speculative_tokens",
                              &PyAttentionMetadataView::num_speculative_tokens)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
@@ -261,6 +265,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     : PyAttentionMetadataView(std::move(metadata)) {
   CHECK_GT(dummy_token_count, 0);
   keep_cp_aux_in_gather_order_ = params.keep_cp_aux_in_gather_order;
+  uses_windowed_kv_cache_ = params.uses_windowed_kv_cache;
   new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
 #if defined(USE_NPU)
   // Host twin of has_initial_states, populated only when the materialized
@@ -650,6 +655,16 @@ bool PyAttentionMetadataView::keep_cp_aux_in_gather_order() const {
 
 bool PyAttentionMetadataView::use_dflash_proposal_attention() const {
   return metadata_->use_dflash_proposal_attention;
+}
+
+int64_t PyAttentionMetadataView::block_query_width() const {
+  return metadata_->use_dflash_proposal_attention || uses_windowed_kv_cache_
+             ? metadata_->max_query_len
+             : 0;
+}
+
+bool PyAttentionMetadataView::uses_windowed_kv_cache() const {
+  return uses_windowed_kv_cache_;
 }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }

@@ -380,6 +380,7 @@ def test_expanded_draft_dp_admission_preserves_empty_and_busy_shards(
     metadata = _metadata(None if num_reqs else torch.zeros(1, dtype=torch.int32))
     metadata.is_chunked_prefill = True
     metadata.use_dflash_proposal_attention = True
+    metadata.block_query_width = width
     metadata.is_dummy = batch.is_dummy
     metadata.num_accepted_tokens = None
     metadata.block_table = torch.zeros((rows, width), dtype=torch.int32)

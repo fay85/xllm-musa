@@ -1,5 +1,24 @@
 include(cc_test)
 
+cc_test(
+  NAME
+    draft_sliding_window_cache_test
+  CPU_ONLY
+  SRCS
+    draft_sliding_window_cache_test.cpp
+  DEPS
+    :kv_cache
+    :runtime
+    GTest::gtest_main
+)
+target_link_libraries(draft_sliding_window_cache_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+
 set(cache_layout_builder_test_sources cache_layout_builder_test.cpp)
 if(USE_NPU OR USE_MLU)
   list(APPEND cache_layout_builder_test_sources

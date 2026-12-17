@@ -260,14 +260,24 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
 
   if (has_swa) {
     // The scheduler uses the model's token spans for request admission.
-    const bool npu_v4 =
-        Platform::is_npu() &&
-        !util::is_deepseek_v41_family_model_type(args.model_type());
-    const int64_t swa_block_size_i64 = dsv4_swa_block_size();
-    const int64_t window = std::max(args.window_size(), 1);
-    const int64_t max_model_len = args.max_seq_len();
-    const int64_t window_i64 =
-        max_model_len > 0 ? std::min(window, max_model_len) : window;
+    int64_t window_i64 = block_options.sliding_window_size();
+    int64_t swa_block_size_i64 = block_options.kv_block_size();
+    if (is_glm5_next_target_model(args)) {
+      CHECK(has_kv);
+      CHECK_GT(window_i64, 0);
+      CHECK_GT(swa_block_size_i64, 0);
+    } else {
+      const bool npu_v4 =
+          Platform::is_npu() &&
+          !util::is_deepseek_v41_family_model_type(args.model_type());
+      block_options.kv_block_size(
+          static_cast<int32_t>(dsv4_kv_block_size(npu_v4)));
+      swa_block_size_i64 = dsv4_swa_block_size();
+      window_i64 = std::max(args.window_size(), 1);
+      if (args.max_seq_len() > 0) {
+        window_i64 = std::min<int64_t>(window_i64, args.max_seq_len());
+      }
+    }
     CHECK_LE(window_i64, std::numeric_limits<uint32_t>::max());
     CHECK_GE(runtime_options.max_tokens_per_batch(), 0);
     const int64_t blocks_per_seq_i64 =
@@ -276,9 +286,7 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
     if (!has_kv) {
       block_options.enable_prefix_cache(false);
     }
-    block_options
-        .kv_block_size(static_cast<int32_t>(dsv4_kv_block_size(npu_v4)))
-        .swa_block_size(static_cast<int32_t>(swa_block_size_i64))
+    block_options.swa_block_size(static_cast<int32_t>(swa_block_size_i64))
         .sliding_window_size(static_cast<uint32_t>(window_i64))
         .swa_blocks_per_seq(static_cast<uint32_t>(blocks_per_seq_i64));
   }

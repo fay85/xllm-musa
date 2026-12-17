@@ -440,12 +440,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
                        (local_dp_count * stripe_factor));
           count *= local_dp_count * stripe_factor;
         } else {
-          // A window-only draft uses the target KV slot IDs when there is
-          // no SWA leaf in the target.
           const BlockType pool =
               domain.role == CacheRole::DRAFT && type == BlockType::SWA &&
-                      target_plan != nullptr &&
-                      !target_plan->block_counts.contains(BlockType::SWA)
+                      !explicit_counts.contains(BlockType::SWA)
                   ? BlockType::KV
                   : type;
           const auto capacity = explicit_counts.find(pool);
@@ -467,14 +464,14 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       };
       std::vector<Allocation> allocations;
       if (use_budget) {
-        CHECK(target_plan != nullptr);
-        CHECK(target_plan->block_counts.contains(BlockType::KV));
-        const int64_t kv_width = target_plan->block_size;
+        const HostCachePlan plan = scheduler_host_plan();
+        CHECK(plan.block_counts.contains(BlockType::KV));
+        const int64_t kv_width = plan.block_size;
         ratios = host_cache_block_ratios(
-            *target_plan,
+            plan,
             kv_width,
             SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill());
-        base_groups = host_cache_base_groups(target_plan->block_counts, ratios);
+        base_groups = host_cache_base_groups(plan.block_counts, ratios);
       }
       size_t payload_bytes = 0;
       std::ostringstream layout_signature;
@@ -1458,14 +1455,36 @@ StoreProbeKeyGroups HierarchyKVCacheTransfer::store_key_prefixes() const {
                          : StoreProbeKeyGroups{};
 }
 
-CacheBlockCounts HierarchyKVCacheTransfer::host_block_counts() const {
-  CHECK(registration_finalized_);
+HostCachePlan HierarchyKVCacheTransfer::scheduler_host_plan() const {
+  HostCachePlan plan;
   for (const CacheDomain& domain : cache_domains_) {
     if (domain.role == CacheRole::TARGET) {
-      return domain.host_plan.block_counts;
+      plan = domain.host_plan;
+      break;
     }
   }
-  return {};
+  if (plan.block_counts.contains(BlockType::SWA)) {
+    return plan;
+  }
+  for (const CacheDomain& domain : cache_domains_) {
+    const auto& pool = domain.host_plan;
+    const auto swa = pool.block_counts.find(BlockType::SWA);
+    if (swa == pool.block_counts.end() ||
+        domain.kv_cache_shape.kv_block_type() != BlockType::SWA) {
+      continue;
+    }
+    CHECK_GT(pool.window_size, 0);
+    plan.block_counts.emplace(*swa);
+    plan.window_size = pool.window_size;
+    plan.window_block_size = pool.window_block_size;
+    break;
+  }
+  return plan;
+}
+
+CacheBlockCounts HierarchyKVCacheTransfer::host_block_counts() const {
+  CHECK(registration_finalized_);
+  return scheduler_host_plan().block_counts;
 }
 
 bool HierarchyKVCacheTransfer::supports_block_type(BlockType block_type) const {

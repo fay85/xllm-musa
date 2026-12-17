@@ -248,9 +248,13 @@ def test_swa_eager_and_graph_keep_one_anchor_for_the_whole_proposal(
             is_mixed=False,
             is_spec_verify=False,
             use_dflash_proposal_attention=True,
+            block_query_width=3,
             kv_split_size=1,
             dsa_graph_token_capacity=8,
         )
+        if graph_mode:
+            metadata.block_query_paging = (table, metadata.kv_seq_lens[2::3])
+            metadata.block_query_host_lengths = [6, 11]
         backend = NpuPagedAttentionBackend(
             1,
             1,
@@ -260,8 +264,8 @@ def test_swa_eager_and_graph_keep_one_anchor_for_the_whole_proposal(
             False,
             torch.device("cpu"),
             torch.float32,
-            draft_query_width=3,
-            draft_graph_window_size=4,
+            block_query_width=3,
+            block_query_window_size=4,
         )
         backend.bind_kv_caches([cache])
         layer = SimpleNamespace(layer_id=0, causal=causal, attention_window=4)

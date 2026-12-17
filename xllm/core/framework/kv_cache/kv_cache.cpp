@@ -210,7 +210,8 @@ void allocate_sleepable_kv_caches(std::vector<KVCache>& kv_caches,
     k_tensor = at_npu::native::npu_format_cast(k_tensor, ACL_FORMAT_ND);
     v_tensor = at_npu::native::npu_format_cast(v_tensor, ACL_FORMAT_ND);
 #endif
-    kv_caches.emplace_back(KVCacheTensors{k_tensor, v_tensor});
+    kv_caches.emplace_back(KVCacheTensors{k_tensor, v_tensor},
+                           create_options.kv_block_type());
   }
 
   LOG(INFO) << "Allocated sleepable KV cache: num_layers=" << num_layers
@@ -236,8 +237,8 @@ KVCache create_layerwise_scratch_cache(
 
 KVCache::KVCache() : impl_(std::make_unique<KVCacheImpl>()) {}
 
-KVCache::KVCache(const KVCacheTensors& tensors)
-    : impl_(std::make_unique<KVCacheImpl>(tensors)) {}
+KVCache::KVCache(const KVCacheTensors& tensors, BlockType kv_block_type)
+    : impl_(std::make_unique<KVCacheImpl>(tensors, kv_block_type)) {}
 
 KVCache::KVCache(const IndexedKVCacheTensors& tensors)
     : impl_(std::make_unique<IndexedKVCacheImpl>(tensors)) {}

@@ -984,7 +984,6 @@ struct ModelInputParams {
           host_block_tables.to(device, /*non_blocking=*/true);
     }
     const bool share_kv_device_table =
-        !params.host_block_tables.contains(BlockType::SWA) &&
         params.device_block_tables.contains(BlockType::KV) &&
         attention.device.block_tables.defined() &&
         host_block_tables.contains(BlockType::KV) &&
@@ -1021,6 +1020,7 @@ struct ModelInputParams {
         safe_to(linear_state_validity_mask_tensor, device, true);
     params.is_spec_verify = is_spec_verify;
     params.use_dflash_proposal_attention = use_dflash_proposal_attention;
+    params.uses_windowed_kv_cache = uses_windowed_kv_cache;
     params.num_accepted_tokens = safe_to(num_accepted_tokens, device, true);
     params.num_accepted_tokens_host = num_accepted_tokens_host;
     if constexpr (Platform::is_musa()) {
@@ -1228,6 +1228,7 @@ struct ModelInputParams {
   // keeps the ordinary attention path even when the forward is a draft
   // proposal. Distinct from the target spec-verify flag.
   bool use_dflash_proposal_attention = false;
+  bool uses_windowed_kv_cache = false;
   // Propagated to AttentionMetadata for caller-managed cacheless prefill.
   bool prefill_without_cache = false;
   torch::Tensor num_accepted_tokens;

@@ -20,6 +20,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -397,6 +398,23 @@ TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
   EXPECT_EQ(responses.resps(0).status_code(), 413);
   EXPECT_EQ(responses.resps(1).status_code(), 200);
   EXPECT_EQ(responses.resps(2).status_code(), 404);
+
+  const auto& accepted = responses.resps(1);
+  ASSERT_EQ(accepted.groups_size(), 2);
+  const auto* kv = &accepted.groups(0);
+  const auto* swa = &accepted.groups(1);
+  if (kv->group_id() == cache_group_id(BlockType::SWA)) {
+    std::swap(kv, swa);
+  }
+  ASSERT_EQ(kv->group_id(), cache_group_id(BlockType::KV));
+  ASSERT_EQ(swa->group_id(), cache_group_id(BlockType::SWA));
+  ASSERT_EQ(kv->ids_size(), 6);
+  ASSERT_EQ(swa->ids_size(), 6);
+  constexpr uint64_t kInvalidPage = std::numeric_limits<uint64_t>::max();
+  for (int32_t index = 0; index < kv->ids_size(); ++index) {
+    EXPECT_NE(kv->ids(index), kInvalidPage);
+    EXPECT_EQ(swa->ids(index) == kInvalidPage, index < 5);
+  }
 
   proto::ReleaseReservationRequest release;
   release.set_req_id("at-capacity");

@@ -66,6 +66,10 @@ namespace {
 // so decode always stays single-threaded while large prefill still fans out.
 constexpr size_t kMultithreadTokenThreshold = 65536;
 
+bool use_flat_kv_table(const ModelArgs* args, bool has_swa) {
+  return !has_swa || (args != nullptr && is_glm5_next_target_model(*args));
+}
+
 std::vector<int32_t> build_q_cu_seq_lens_vec(
     const std::vector<int32_t>& q_seq_lens) {
   std::vector<int32_t> q_cu_seq_lens;
@@ -1192,7 +1196,7 @@ void BatchInputBuilder::setup_kv_cache_info(Sequence* sequence,
     }
   }
 
-  if (!has_swa) {
+  if (use_flat_kv_table(args_, has_swa)) {
     const auto blocks = sequence->kv_state().blocks(BlockType::KV);
     const auto slot_ids = sequence->kv_state().cache_slots(
         BlockType::KV, n_kv_cache_tokens, seq_len);
@@ -1413,7 +1417,7 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       util::pad_2d_vector(rows, pad_val);
       torch::Tensor kv_table = create_2d_tensor(rows);
       input_params.host_block_tables.set(BlockType::KV, kv_table);
-      if (!has_swa) {
+      if (use_flat_kv_table(args_, has_swa)) {
         input_params.attention.device.block_tables = kv_table;
         input_params.attention.host.block_tables = kv_table;
       }

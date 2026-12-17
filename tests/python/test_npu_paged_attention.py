@@ -31,6 +31,7 @@ from xllm.python.attention.dsa_kv_offload_state import DsaKvOffloadState  # noqa
 from xllm.python.attention.npu_paged_attention import (  # noqa: E402
     NpuPagedAttentionBackend,
     _pad_dense_mla_queries,
+    _paged_slots,
 )
 from xllm.python.kernels_npu import sparse_attention  # noqa: E402
 from xllm.python.model_executor.forward_context import (  # noqa: E402
@@ -38,6 +39,105 @@ from xllm.python.model_executor.forward_context import (  # noqa: E402
     ForwardContext,
     forward_context,
 )
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner  # noqa: E402
+
+
+def test_paged_slots_use_absolute_positions_and_skip_invalid_rows() -> None:
+    table = torch.tensor([[-1, 5, 7], [-1, 3, 6]], dtype=torch.int32)
+    positions = torch.tensor([[-1, 0, 128, 129, 383, 384], [0, 128, 129, 256, 257, 384]])
+
+    slots = _paged_slots(table, positions, 128)
+
+    assert slots.tolist() == [[-1, -1, 640, 641, 1023, -1], [-1, 384, 385, 768, 769, -1]]
+
+
+def test_windowed_kv_uses_caller_provided_paging_and_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    width, preceding, page_size, pool_pages = 8, 2047, 128, 102
+    backend = NpuPagedAttentionBackend(
+        num_heads=4,
+        num_kv_heads=1,
+        head_dim=128,
+        scale=128**-0.5,
+        sliding_window=2048,
+        is_mla=False,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        block_query_width=width,
+    )
+    runner = object.__new__(DecodeAclGraphRunner)
+    runner._is_spec_draft = True
+    runner.attention_backend = backend
+    keys = torch.zeros(pool_pages, page_size, 1, 128)
+    values = torch.arange(pool_pages * page_size, dtype=torch.float32).view(pool_pages, page_size, 1, 1)
+    values = values.expand_as(keys).contiguous()
+    backend.bind_kv_caches([LayerCache(key=keys, value=values)])
+    module = sys.modules["xllm.python.attention.npu_paged_attention"]
+    context = SimpleNamespace(cp_context=None, layer_shared_cache={})
+    monkeypatch.setattr(module, "get_forward_context", lambda: context)
+    write_slots: list[torch.Tensor] = []
+    capacities: list[int] = []
+
+    def write_cache(slots: torch.Tensor, *args: object) -> None:
+        write_slots.append(slots.clone())
+
+    def forbid_host_or_xfia(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Explicit window attention must not read Host data or use XFIA")
+
+    def attention(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: object
+    ) -> tuple[torch.Tensor, None]:
+        capacities.append(key.shape[1])
+        weights = (~kwargs["atten_mask"]).squeeze(1).double()
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+        output = torch.einsum("bqk,bkhd->bqhd", weights, value.double().repeat_interleave(4, dim=2))
+        return output.to(value.dtype), None
+
+    monkeypatch.setattr(module.kernels, "reshape_paged_cache", write_cache, raising=False)
+    monkeypatch.setattr(torch.ops.npu, "npu_fused_infer_attention_score", attention, raising=False)
+    monkeypatch.setattr(backend, "_prepare_xfia_decode", forbid_host_or_xfia)
+    monkeypatch.setattr(backend, "_xfia_decode", forbid_host_or_xfia)
+    swa_table = torch.tensor([[-1, *range(1, 19)]], dtype=torch.int32)
+    ordinary_table = torch.full_like(swa_table, pool_pages)
+    layer = SimpleNamespace(layer_id=0, causal=False, attention_window=(preceding, width - 1))
+    query = torch.zeros(width, 4, 128)
+    key = torch.zeros(width, 1, 128)
+    outputs: list[torch.Tensor] = []
+    for graph_mode, length, host_lengths in ((False, 2303, []), (True, 2305, [3]), (False, 2305, [3])):
+        context.layer_shared_cache.clear()
+        backend._actual_seq_kv = host_lengths
+        metadata = SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=True,
+            is_mixed=False,
+            is_spec_verify=False,
+            is_dummy=False,
+            use_dflash_proposal_attention=False,
+            block_query_width=width,
+            uses_windowed_kv_cache=True,
+            block_table=swa_table,
+            multi_block_tables=(ordinary_table,),
+            kv_seq_lens=torch.tensor([length], dtype=torch.int32),
+            kv_seq_lens_host_values=[length],
+            dp_global_kv_max_seq_lens=[],
+            slot_mapping=torch.arange(length - width, length, dtype=torch.int32),
+            kv_split_size=1,
+            dsa_graph_token_capacity=1,
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "cpu", forbid_host_or_xfia)
+            patch.setattr(torch.Tensor, "tolist", forbid_host_or_xfia)
+            patch.setattr(torch.Tensor, "item", forbid_host_or_xfia)
+            if graph_mode:
+                metadata = runner._normalize_metadata(metadata)
+            backend.prepare(metadata, graph_mode=graph_mode)
+            outputs.append(backend.execute(query, key, key, layer))
+        starts = length - width + torch.arange(width) - preceding
+        expected = ((starts + length - 1) / 2)[:, None].expand(width, 4 * 128)
+        torch.testing.assert_close(outputs[-1], expected)
+        torch.testing.assert_close(write_slots[-1], torch.arange(length - width, length, dtype=torch.int32))
+        assert write_slots[-1].max() < pool_pages * page_size
+    assert capacities == [preceding + width] * 3
+    torch.testing.assert_close(outputs[1], outputs[2])
 
 
 def test_speculative_ssm_indices_keep_all_bootstrap_checkpoints() -> None:
@@ -397,11 +497,62 @@ def test_xfia_single_token_decode_uses_actual_window(
     torch.testing.assert_close(backend._block_table_i32, table)
 
 
-@pytest.mark.parametrize("sliding_window", [0, 2048])
-@pytest.mark.parametrize("proposal_width", [8, 15])
+def test_windowed_verify_keeps_per_query_kv_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = NpuPagedAttentionBackend(
+        1,
+        1,
+        128,
+        0.125,
+        2048,
+        False,
+        torch.device("cpu"),
+        torch.float32,
+        use_xfia_decode=True,
+        xfia_query_width=2,
+    )
+    cache = torch.empty(32, 128, 1, 128)
+    backend.bind_kv_caches([LayerCache(key=cache, value=cache)])
+    table = torch.arange(19, dtype=torch.int32).expand(2, -1).contiguous()
+    slots = torch.tensor([2047, 2048], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_spec_verify=True,
+        block_query_width=0,
+        uses_windowed_kv_cache=False,
+        block_table=table,
+        kv_seq_lens=torch.tensor([2048, 2049], dtype=torch.int32),
+        slot_mapping=slots,
+    )
+
+    def write_cache(write_slots: torch.Tensor, *args: object) -> None:
+        assert write_slots is slots
+
+    def decode(query: torch.Tensor, *args: object) -> torch.Tensor:
+        assert backend._xfia_kv_starts.tolist() == [0, 1]
+        assert backend._xfia_kv_lengths.tolist() == [2048, 2049]
+        torch.testing.assert_close(backend._block_table_i32, table)
+        return query.flatten(1)
+
+    monkeypatch.setattr(
+        sys.modules[NpuPagedAttentionBackend.__module__].kernels, "reshape_paged_cache", write_cache, raising=False
+    )
+    monkeypatch.setattr(backend, "_xfia_decode", decode)
+    layer = SimpleNamespace(layer_id=0, causal=True, attention_window=None)
+    query = torch.randn(2, 1, 128)
+    with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [LayerCache(cache, cache)])):
+        backend.prepare(metadata)
+        torch.testing.assert_close(backend.execute(query, query, query, layer), query.flatten(1))
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "proposal_width", "windowed_kv"),
+    [(0, 8, False), (0, 15, False), (2048, 8, False), (2048, 15, False), (2048, 8, True)],
+)
 @pytest.mark.parametrize("expanded_graph", [False, True])
 def test_xfia_dflash2_chunked_query_keeps_band_window(
-    monkeypatch: pytest.MonkeyPatch, sliding_window: int, proposal_width: int, expanded_graph: bool
+    monkeypatch: pytest.MonkeyPatch, sliding_window: int, proposal_width: int, windowed_kv: bool, expanded_graph: bool
 ) -> None:
     backend = NpuPagedAttentionBackend(
         num_heads=4,
@@ -414,18 +565,25 @@ def test_xfia_dflash2_chunked_query_keeps_band_window(
         dtype=torch.bfloat16,
         use_xfia_decode=True,
         xfia_query_width=proposal_width,
-        draft_query_width=proposal_width,
+        block_query_width=proposal_width,
     )
+    if windowed_kv:
+        backend.set_device_only_decode_inputs(True, proposal_width)
     cache = torch.empty(40, 128, 1, 128, dtype=torch.bfloat16)
     backend.bind_kv_caches([LayerCache(key=cache, value=cache)])
     table = torch.arange(40, dtype=torch.int32).reshape(2, 20)
+    if windowed_kv:
+        table[1, 0] = -1
     metadata = SimpleNamespace(
         is_prefill=False,
+        is_dummy=False,
+        uses_windowed_kv_cache=windowed_kv,
         is_chunked_prefill=True,
         is_spec_verify=expanded_graph,
         is_mixed=False,
         kv_split_size=1,
         use_dflash_proposal_attention=True,
+        block_query_width=proposal_width,
         block_table=table,
         kv_seq_lens=torch.tensor([2055, 2305], dtype=torch.int32),
         slot_mapping=torch.arange(2 * proposal_width),
@@ -456,10 +614,10 @@ def test_xfia_dflash2_chunked_query_keeps_band_window(
     with forward_context(context):
         backend.prepare(metadata, graph_mode=expanded_graph)
         torch.testing.assert_close(backend.execute(query, key, key, layer), query.flatten(1))
-        if sliding_window:
+        if sliding_window and not windowed_kv:
             metadata.is_spec_verify = True
-            metadata.use_dflash_proposal_attention = False
-            with pytest.raises(ValueError, match="chunked proposal batch"):
+            metadata.block_query_width = 0
+            with pytest.raises(ValueError, match="chunked query batch"):
                 backend.execute(query, key, key, layer)
     assert backend._xfia_query_ends.tolist() == list(range(1, 2 * proposal_width + 1))
     assert backend._xfia_kv_lengths.tolist() == [2055] * proposal_width + [2305] * proposal_width
@@ -730,12 +888,16 @@ def test_captured_draft_windows_move_with_each_query(
         is_mixed=False,
         is_spec_verify=False,
         use_dflash_proposal_attention=True,
+        block_query_width=3,
         kv_split_size=1,
         dsa_graph_token_capacity=8,
     )
-    backend = NpuPagedAttentionBackend(1, 1, 1, 1.0, 4, False, torch.device("cpu"), torch.float32, draft_query_width=3)
+    backend = NpuPagedAttentionBackend(1, 1, 1, 1.0, 4, False, torch.device("cpu"), torch.float32, block_query_width=3)
     metadata.dsa_graph_token_capacity = capacity or backend.graph_token_capacity_ceiling
-    if not graph_mode:
+    if graph_mode:
+        metadata.block_query_paging = (table, metadata.kv_seq_lens[2::3])
+        metadata.block_query_host_lengths = [6, 11]
+    else:
         metadata.block_table = table
         metadata.kv_seq_lens = torch.tensor([6, 11], dtype=torch.int32)
         metadata.kv_seq_lens_host_values = [6, 11]
@@ -743,7 +905,7 @@ def test_captured_draft_windows_move_with_each_query(
         metadata.q_cu_seq_lens_host_values = [0, 3, 6]
         metadata.is_chunked_prefill = True
     # CPU reference operators need no NPU workspace.
-    backend._draft_graph_workspaces[6] = torch.empty(0)
+    backend._block_query_graph_workspaces[6] = torch.empty(0)
     backend.bind_kv_caches([cache])
     layer = SimpleNamespace(layer_id=0, causal=causal, attention_window=(3, 0 if causal else 2))
     context = ForwardContext(backend, torch.device("cpu"), metadata, [cache])
@@ -768,13 +930,13 @@ def test_captured_draft_windows_move_with_each_query(
         else:
             metadata.is_chunked_prefill = False
             backend.prepare(metadata)
-            with pytest.raises(ValueError, match="chunked proposal batch"):
+            with pytest.raises(ValueError, match="chunked query batch"):
                 backend.execute(query, key, value, layer)
 
 
 def test_device_only_mode_keeps_graph_capacity_consistent() -> None:
     backend = NpuPagedAttentionBackend(
-        2, 1, 128, 0.125, 8, False, torch.device("cpu"), torch.float32, draft_query_width=4
+        2, 1, 128, 0.125, 8, False, torch.device("cpu"), torch.float32, block_query_width=4
     )
     assert backend.graph_token_capacity_ceiling == 11
     backend.set_device_only_decode_inputs(True, 4)
@@ -1434,7 +1596,7 @@ def test_draft_proposal_rejects_sharded_execution_layout(monkeypatch: pytest.Mon
         torch.bfloat16,
         use_xfia_decode=True,
         xfia_query_width=2,
-        draft_query_width=2,
+        block_query_width=2,
     )
     cache = torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)
     backend.bind_kv_caches([LayerCache(key=cache, value=cache)])
@@ -1445,6 +1607,7 @@ def test_draft_proposal_rejects_sharded_execution_layout(monkeypatch: pytest.Mon
         is_mixed=False,
         kv_split_size=1,
         use_dflash_proposal_attention=True,
+        block_query_width=2,
         block_table=torch.tensor([[0]], dtype=torch.int32),
         kv_seq_lens=torch.tensor([2], dtype=torch.int32),
         slot_mapping=torch.arange(2),

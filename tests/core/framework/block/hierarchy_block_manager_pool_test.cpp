@@ -782,6 +782,110 @@ TEST(HierarchyBlockManagerPoolTest, ReportsOnlyRecoverableStoreLayouts) {
   EXPECT_TRUE(ckpt.grouped_keys.swa.empty());
 }
 
+BlockManagerPool::Options make_window_checkpoint_options() {
+  auto options = make_flat_kv_options();
+  options.swa_block_size(128)
+      .sliding_window_size(2048)
+      .swa_blocks_per_seq(16)
+      .enable_kvcache_store(true)
+      .host_num_blocks_by_type(
+          {{BlockType::KV, 128}, {BlockType::SWA, 24}, {BlockType::LINEAR, 8}});
+  options.block_pools() = {
+      {BlockType::KV, 64}, {BlockType::SWA, 40}, {BlockType::LINEAR, 8}};
+  return options;
+}
+
+TEST(HierarchyBlockManagerPoolTest, HostRestoresWindowAndLinearCheckpoint) {
+  FakePrefetchEngine engine(1);
+  TestHierarchyPool pool(make_window_checkpoint_options(), &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  const std::vector<int32_t> tokens(4097, 83);
+  Sequence source = make_test_sequence(0, tokens);
+  ASSERT_TRUE(pool.allocate(&source, 4096));
+  source.kv_state().set_kv_cache_tokens_num(4096);
+  source.kv_state().set_kv_written_tokens_num(4096);
+  pool.deallocate(&source);
+  pool.transfer_blocks();
+  EXPECT_EQ(transfer_count(engine, BlockType::SWA), 16u);
+  EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 1u);
+  pool.BlockManagerPool::reset_prefix_cache();
+  auto request = make_test_request(tokens);
+  Sequence& restored = *request->sequences().front();
+  bool completed = false;
+  auto cleanup = folly::makeGuard([&]() {
+    engine.drain_workers();
+    pool.deallocate(&restored);
+  });
+  pool.prefetch_from_storage(
+      request, [&](std::shared_ptr<Request>) { completed = true; });
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(engine.request_count(), 0u);
+  EXPECT_EQ(restored.kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(restored.host_kv_state().kv_cache_tokens_num(), 4096u);
+  ASSERT_TRUE(pool.allocate(&restored, tokens.size()));
+  dispatch_loads(pool, restored);
+  ASSERT_EQ(engine.loads_.size(), 1u);
+  BlockCounts loads;
+  for (const auto& info : engine.loads_.front().infos) {
+    ++loads[info.block_type];
+  }
+  EXPECT_EQ(
+      loads,
+      (BlockCounts{
+          {BlockType::KV, 32}, {BlockType::SWA, 16}, {BlockType::LINEAR, 1}}));
+}
+
+TEST(HierarchyBlockManagerPoolTest, StoreRequiresCompleteWindowAtCheckpoint) {
+  for (const bool complete_window : {true, false}) {
+    SCOPED_TRACE(complete_window);
+    FakePrefetchEngine engine(1);
+    TestHierarchyPool pool(make_window_checkpoint_options(), &engine);
+    auto shutdown =
+        folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+    const size_t base_blocks = complete_window ? 0 : 28;
+    if (base_blocks > 0) {
+      const std::vector<int32_t> prefix(base_blocks * 128 + 1, 87);
+      Sequence source = make_test_sequence(0, prefix);
+      ASSERT_TRUE(pool.allocate(&source, base_blocks * 128));
+      source.kv_state().set_kv_cache_tokens_num(base_blocks * 128);
+      source.kv_state().set_kv_written_tokens_num(base_blocks * 128);
+      pool.deallocate(&source);
+      pool.transfer_blocks();
+      pool.BlockManagerPool::reset_prefix_cache();
+    }
+    auto request = make_test_request(std::vector<int32_t>(4225, 87));
+    Sequence& sequence = *request->sequences().front();
+    bool completed = false;
+    auto cleanup = folly::makeGuard([&]() {
+      engine.drain_workers();
+      pool.deallocate(&sequence);
+    });
+    pool.prefetch_from_storage(
+        request, [&](std::shared_ptr<Request>) { completed = true; });
+    ASSERT_GE(engine.request().blocks.size(), 32u - base_blocks);
+    engine.finish_worker(0, 32u - base_blocks);
+    ASSERT_FALSE(completed);
+    const auto& blocks = engine.request().blocks;
+    const size_t first_page = std::max<size_t>(16, base_blocks);
+    ASSERT_EQ(blocks.size(), 1 + 32 - first_page);
+    EXPECT_EQ(blocks.front().block_type, BlockType::LINEAR);
+    for (size_t index = 1; index < blocks.size(); ++index) {
+      EXPECT_EQ(blocks[index].block_type, BlockType::SWA);
+      EXPECT_EQ(XXH3Key(blocks[index].hash_key),
+                sequence.block_hashes(128)[first_page + index - 1]);
+    }
+    engine.finish_worker(0,
+                         complete_window ? blocks.size() : blocks.size() - 1);
+    ASSERT_TRUE(completed);
+    const auto& host = sequence.host_kv_state();
+    EXPECT_EQ(host.kv_cache_tokens_num(),
+              complete_window ? 4096u : base_blocks * 128);
+    EXPECT_EQ(count_valid_blocks(host.blocks(BlockType::SWA)), 16u);
+    EXPECT_EQ(host.num_blocks(BlockType::LINEAR), 1u);
+  }
+}
+
 TEST(HierarchyBlockManagerPoolTest, V41TokenGroupsOffloadAndRestoreCommonUnit) {
   for (const uint32_t block_size : {128u, 256u}) {
     SCOPED_TRACE(block_size);

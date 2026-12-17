@@ -436,6 +436,32 @@ TEST(EngineUtilsTest, SwaPrefixReplayEligibilityAndHostCacheGuard) {
 #endif
 }
 
+TEST(EngineUtilsTest, KeepsIndependentWindowAndTargetKvGeometry) {
+  ModelArgs args;
+  args.model_type("glm5_next");
+  runtime::Options runtime_options;
+  runtime_options.dp_size(1).num_speculative_tokens(7);
+  BlockManagerPool::Options block_options;
+  block_options.kv_block_size(128)
+      .sliding_window_size(2048)
+      .enable_prefix_cache(false);
+  configure_device_block_manager(block_options,
+                                 runtime_options,
+                                 args,
+                                 {{BlockType::KV, 1024},
+                                  {BlockType::SWA, 42},
+                                  {BlockType::LINEAR, 8},
+                                  {BlockType::EMBEDDING, 1024}});
+  EXPECT_EQ(block_options.kv_block_size(), 128U);
+  EXPECT_EQ(block_options.num_blocks(), 1024U);
+  EXPECT_EQ(block_options.block_pools().at(BlockType::EMBEDDING), 1024U);
+  EXPECT_EQ(block_options.swa_block_size(), 128U);
+  EXPECT_EQ(block_options.sliding_window_size(), 2048U);
+  EXPECT_EQ(block_options.swa_blocks_per_seq(), 16U);
+  EXPECT_EQ(block_options.block_pools().at(BlockType::SWA), 42U);
+  EXPECT_EQ(block_options.block_pools().at(BlockType::LINEAR), 8U);
+}
+
 class RejectPrematurePrefetchWorker final : public WorkerClient {
  public:
   void prefetch_from_storage(

@@ -873,7 +873,8 @@ StoreProbeManifest HierarchyBlockManagerPool::store_probe_manifest(
         SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
             options_.kv_block_size()));
     report.grouped_keys.linear = keys.linear;
-  } else if (host->has_leaf(BlockType::SWA)) {
+  }
+  if (host->has_leaf(BlockType::SWA)) {
     if (keys.swa.empty()) {
       return {};
     }
@@ -881,7 +882,7 @@ StoreProbeManifest HierarchyBlockManagerPool::store_probe_manifest(
     report.swa_window_blocks =
         static_cast<uint32_t>(options_.swa_blocks_per_seq());
     report.grouped_keys.swa = keys.swa;
-  } else {
+  } else if (report.grouped_keys.linear.empty()) {
     report.required_key_prefixes = keys.kv;
     return report;
   }

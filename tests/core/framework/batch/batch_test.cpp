@@ -275,7 +275,8 @@ class ScopedTransferParallelConfig final {
 TransferKVInfo build_transfer_input(const TransferKVInfo& full_info,
                                     Sequence* sequence,
                                     uint32_t num_tokens,
-                                    int32_t kv_split_size = 1) {
+                                    int32_t kv_split_size = 1,
+                                    const ModelArgs* args = nullptr) {
   ScopedTransferParallelConfig parallel_config(kv_split_size);
   CHECK_GT(sequence->kv_state().current_max_tokens_capacity(), 0u);
   sequence->kv_state().transfer_kv_info() = full_info;
@@ -289,12 +290,18 @@ TransferKVInfo build_transfer_input(const TransferKVInfo& full_info,
                             mm_data,
                             /*swap_block_transfer_infos=*/nullptr,
                             /*batch_id=*/0,
-                            /*args=*/nullptr,
+                            args,
                             BatchForwardType::PREFILL,
                             /*cp_size=*/kv_split_size);
   const ForwardInput input = builder.build_forward_input(
       /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
   CHECK_EQ(input.transfer_kv_infos.size(), 1u);
+  if (args != nullptr && is_glm5_next_target_model(*args)) {
+    const auto& params = input.input_params;
+    EXPECT_TRUE(params.has_swa_block_table());
+    EXPECT_TRUE(params.attention.host.block_tables.is_same(
+        params.host_block_tables.at(BlockType::KV)));
+  }
   return input.transfer_kv_infos.front();
 }
 
@@ -520,6 +527,66 @@ TEST(BatchInputBuilderTest, DSV4FirstChunkSlicesFullRemoteAllocation) {
   expect_mapping(info, BlockType::SWA, ids, {100, 101});
   EXPECT_EQ(sequence.kv_state().next_group_transfer_block_idx(BlockType::SWA),
             2u);
+}
+
+TEST(BatchInputBuilderTest, TransfersOnlyWindowPagesAndAllTargetPages) {
+  ModelArgs args;
+  args.model_type("glm5_next");
+  BlockManagerPool::Options options;
+  options.num_blocks(64)
+      .kv_block_size(128)
+      .swa_block_size(128)
+      .sliding_window_size(2048)
+      .swa_blocks_per_seq(get_swa_blocks_per_seq(2048, 128))
+      .enable_prefix_cache(false)
+      .block_pools({{BlockType::KV, 64}, {BlockType::SWA, 42}});
+  BlockManagerPool prefill(options);
+  options.instance_is_decode(true);
+  BlockManagerPool decode(options);
+  for (const uint32_t length : {4096u, 4097u}) {
+    const std::vector<int32_t> tokens(length, 1);
+    Sequence source = make_basic_sequence(tokens, 0, nullptr, "req_0");
+    Sequence receiver = make_basic_sequence(tokens);
+    receiver.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+    ASSERT_TRUE(decode.try_allocate(&receiver));
+    ASSERT_TRUE(prefill.allocate(&source, length));
+    TransferKVInfo full_info = make_info({});
+    full_info.mappings.emplace_back(make_mapping(BlockType::SWA, {}));
+    for (KVTransferMapping& mapping : full_info.mappings) {
+      const BlockType type = mapping.group_id == cache_group_id(BlockType::KV)
+                                 ? BlockType::KV
+                                 : BlockType::SWA;
+      for (const Block& block : receiver.kv_state().blocks(type)) {
+        mapping.remote_ids.push_back(
+            block.is_valid() ? static_cast<uint64_t>(block.id()) : UINT64_MAX);
+      }
+    }
+    const auto first = build_transfer_input(full_info, &source, 3072, 1, &args);
+    const auto second =
+        build_transfer_input(full_info, &source, length - 3072, 1, &args);
+    for (const BlockType type : {BlockType::KV, BlockType::SWA}) {
+      const size_t start = type == BlockType::KV ? 0 : 16;
+      const auto local = source.kv_state().blocks(type);
+      const auto& remote = find_mapping(full_info, type).remote_ids;
+      ASSERT_EQ(remote.size(), (length + 127) / 128);
+      ASSERT_EQ(local.size(), remote.size());
+      const auto check_chunk = [&](const TransferKVInfo& info,
+                                   size_t begin,
+                                   size_t end) {
+        std::vector<uint64_t> ids;
+        for (size_t index = begin; index < end; ++index) {
+          ASSERT_NE(remote[index], UINT64_MAX);
+          ids.push_back(static_cast<uint64_t>(local[index].id()));
+        }
+        expect_mapping(
+            info, type, ids, {remote.begin() + begin, remote.begin() + end});
+      };
+      check_chunk(first, start, 24);
+      check_chunk(second, 24, remote.size());
+    }
+    prefill.deallocate(&source);
+    decode.deallocate(&receiver);
+  }
 }
 
 TEST(BatchInputBuilderTest, DSV4KvSplitMapsOneSourceBlockToTwoDecodeBlocks) {

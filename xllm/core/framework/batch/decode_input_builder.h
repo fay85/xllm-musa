@@ -65,6 +65,7 @@ struct DecodeBatchContext {
   int32_t num_requests = 0;
   int32_t block_table_stride = 0;
   bool model_managed_multiblock = false;
+  bool logical_swa = false;
 };
 
 // Check allocated lookahead pages before issuing speculative writes. Block 0
@@ -91,7 +92,8 @@ struct DecodeTokenInput {
 };
 
 // Builds a reusable row context from ForwardInput host-side fields.
-DecodeBatchContext make_decode_batch_context(const ForwardInput& input);
+DecodeBatchContext make_decode_batch_context(const ForwardInput& input,
+                                             bool logical_swa = false);
 
 // Appends one logical decode row into output buffers.
 void append_decode_token(const DecodeBatchContext& ctx,
@@ -121,9 +123,9 @@ int32_t calc_ring_slot_id(int32_t position,
                           const Slice<int32_t>& block_table_slice,
                           int32_t block_size);
 
-// Manager 0 in a grouped-cache input is the DSV4 SWA manager.
 std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
-                                                     int32_t block_size);
+                                                     int32_t block_size,
+                                                     bool logical_swa = false);
 
 // Computes sequence kv length with platform-specific seq-lens layout handling.
 int32_t calc_kv_len(const Slice<int32_t>& kv_seq_lens_slice,

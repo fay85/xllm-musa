@@ -89,6 +89,13 @@ std::vector<RequestStateSpec> model_request_state_specs(
     torch::ScalarType dtype,
     int64_t speculative_tokens);
 
+int64_t count_swa_layers(const ModelArgs& args);
+
+void init_glm5_next_counts(const ModelArgs& args,
+                           const KVCacheEstimateOptions& options,
+                           KVCacheCapacity& target,
+                           KVCacheCapacity& draft);
+
 std::vector<bool> resolve_indexer_cache_enabled_layers(
     const ModelArgs& model_args,
     int64_t num_cache_layers);
@@ -157,6 +164,7 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
 struct SpeculativeFullAttentionBlockCost {
   int64_t target_full_attention_block_size_in_bytes = 0;
   int64_t draft_full_attention_block_size_in_bytes = 0;
+  int64_t draft_swa_block_size_in_bytes = 0;
 };
 
 // Shared draft-slot sizing for ordinary and layerwise speculative allocation.

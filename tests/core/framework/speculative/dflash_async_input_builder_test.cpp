@@ -526,6 +526,68 @@ TEST(DFlashAsyncInputBuilderTest, SingleTableKeepsLinearAddressing) {
   EXPECT_EQ(context.slots[0].item<int32_t>(), 44);
 }
 
+TEST(DFlashAsyncInputBuilderTest,
+     LogicalSwaContextAndNextDraftKeepAbsolutePageColumns) {
+  constexpr int64_t kBlockSize = 128;
+  constexpr int64_t kPoolPages = 102;
+  constexpr int64_t kQueryWidth = 8;
+  torch::Tensor ordinary =
+      torch::arange(1000, 1206, torch::kInt32).view({2, 103});
+  torch::Tensor swa = torch::full({2, 103}, -1, torch::kInt32);
+  swa[0][101] = 3;
+  swa[0][102] = 5;
+  swa[1][101] = 17;
+  swa[1][102] = 19;
+  const bool use_logical_swa = true;
+  TypedBlockTables tables;
+  tables.set(BlockType::SWA, swa);
+  DraftCacheBlockTable table = prepare_draft_cache_block_table(
+      ordinary, tables, 2, torch::Device(torch::kCPU), use_logical_swa);
+  EXPECT_FALSE(table.is_circular);
+  EXPECT_TRUE(table.is_logical_swa);
+  EXPECT_TRUE(torch::equal(table.blocks, swa));
+  torch::Tensor accepted =
+      torch::tensor({{42, 43, -1, -1}, {52, 53, -1, -1}}, torch::kLong);
+  torch::Tensor bases = torch::tensor({13054, 13054}, torch::kLong);
+  ContextKvInputs context =
+      prepare_context_kv(accepted, bases, table, kBlockSize);
+  EXPECT_TRUE(torch::equal(
+      context.slots,
+      torch::tensor({510, 511, -1, -1, 2302, 2303, -1, -1}, torch::kInt32)));
+  NextDraftInputs next =
+      prepare_next_draft(accepted, bases, table, 999, kBlockSize, kQueryWidth);
+  EXPECT_TRUE(
+      torch::equal(next.query_slots,
+                   torch::cat({torch::arange(640, 648, torch::kInt32),
+                               torch::arange(2432, 2440, torch::kInt32)})));
+  EXPECT_LT(next.query_slots.max().item<int32_t>(), kPoolPages * kBlockSize);
+  EXPECT_LT(context.slots.max().item<int32_t>(), kPoolPages * kBlockSize);
+  EXPECT_EQ(ordinary[0][101].item<int32_t>(), 1101);
+  EXPECT_EQ(ordinary[1][101].item<int32_t>(), 1204);
+}
+
+TEST(DFlashAsyncInputBuilderTest,
+     LogicalSwaInvalidPagesAndMissingTablesDoNotFallback) {
+  torch::Tensor ordinary = torch::full({3, 2}, 1000, torch::kInt32);
+  torch::Tensor swa =
+      torch::tensor({{17, 19}, {-1, 19}, {17, 19}}, torch::kInt32);
+  const bool use_logical_swa = true;
+  TypedBlockTables tables;
+  tables.set(BlockType::SWA, swa);
+  DraftCacheBlockTable table = prepare_draft_cache_block_table(
+      ordinary, tables, 3, torch::Device(torch::kCPU), use_logical_swa);
+  ContextKvInputs context =
+      prepare_context_kv(torch::tensor({{42}, {52}, {62}}, torch::kLong),
+                         torch::tensor({-1, 0, 256}, torch::kLong),
+                         table,
+                         128);
+  EXPECT_TRUE(torch::equal(context.slots, torch::full({3}, -1, torch::kInt32)));
+  EXPECT_DEATH(
+      prepare_draft_cache_block_table(
+          ordinary, {}, 3, torch::Device(torch::kCPU), use_logical_swa),
+      "SWA table is missing");
+}
+
 // Regression guard for the schedule-overlap MRoPE crash: DSpark/DFlash2 async
 // decode must normalize MRoPE [3, B] axis coordinates to one logical position
 // per sequence before calling this builder (see

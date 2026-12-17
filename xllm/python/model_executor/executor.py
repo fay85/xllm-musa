@@ -229,12 +229,12 @@ def _create_attention_backend(
             # Confirm the device here so a stale config cannot enable XFIA off A3.
             use_xfia_decode = xllm_runtime.is_ascend_a3()
         # Block-query models finalize device-only mode after loading, before KV binding.
-        draft_graph_options = {}
+        block_query_options = {}
         if block_query_graph_metadata:
             window = first_attention.attention_window
-            draft_graph_options = {
-                "draft_query_width": tokens_per_sequence,
-                "draft_graph_window_size": window if isinstance(window, int) else None,
+            block_query_options = {
+                "block_query_width": tokens_per_sequence,
+                "block_query_window_size": window if isinstance(window, int) else None,
             }
         return NpuPagedAttentionBackend(
             num_heads=first_attention.num_heads,
@@ -249,7 +249,7 @@ def _create_attention_backend(
             xfia_query_width=tokens_per_sequence,
             use_xfia_decode=use_xfia_decode,
             prefill_kv_owner_group=distributed.named_group("prefill_kv_owner", device) if is_mla else None,
-            **draft_graph_options,
+            **block_query_options,
         )
     if current_platform.is_cuda():
         from xllm.python.attention.flashinfer import FlashInferBackend

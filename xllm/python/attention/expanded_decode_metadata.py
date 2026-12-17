@@ -57,11 +57,9 @@ def resolve_expanded_decode_metadata(
 ) -> ExpandedDecodeMetadata | None:
     expanded = getattr(metadata, "expanded_decode_metadata", None)
     if expanded is None or not bool(getattr(expanded, "enabled", True)):
-        if not (
-            getattr(metadata, "use_dflash_proposal_attention", False) and getattr(metadata, "is_chunked_prefill", False)
-        ):
+        if not (getattr(metadata, "block_query_width", 0) and getattr(metadata, "is_chunked_prefill", False)):
             return None
-        expanded = _expand_draft_proposal(metadata)
+        expanded = _expand_block_queries(metadata)
 
     required = {
         "kv_seq_lens": expanded.kv_seq_lens,
@@ -94,25 +92,25 @@ def resolve_expanded_decode_metadata(
     return resolved
 
 
-def _expand_draft_proposal(metadata: AttentionMetadata) -> ExpandedDecodeMetadata:
-    """Give every proposal query the full, shared block's KV visibility."""
+def _expand_block_queries(metadata: AttentionMetadata) -> ExpandedDecodeMetadata:
+    """Give each query row its block's shared KV visibility."""
     block_table = metadata.block_table
     kv_seq_lens = metadata.kv_seq_lens
     slot_mapping = metadata.slot_mapping
     if block_table is None or kv_seq_lens is None or slot_mapping is None:
-        raise RuntimeError("draft proposal requires block tables, KV lengths and slots")
+        raise RuntimeError("Block queries require block tables, KV lengths and slots")
     if block_table.dim() != 2 or kv_seq_lens.dim() != 1 or slot_mapping.dim() != 1:
-        raise RuntimeError("draft proposal has invalid block, KV or slot dimensions")
+        raise RuntimeError("Block queries have invalid block, KV or slot dimensions")
     num_sequences = block_table.shape[0]
     if num_sequences == 0 or kv_seq_lens.numel() != num_sequences:
-        raise RuntimeError("draft proposal requires one KV length per sequence")
+        raise RuntimeError("Block queries require one KV length per sequence")
     num_tokens = slot_mapping.numel()
     if num_tokens == 0 or num_tokens % num_sequences:
-        raise RuntimeError("draft proposal requires complete, uniform query blocks")
+        raise RuntimeError("Block queries require complete, uniform query blocks")
     query_width = num_tokens // num_sequences
     host_values = getattr(metadata, "kv_seq_lens_host_values", None)
     if host_values is not None and len(host_values) != num_sequences:
-        raise RuntimeError("draft proposal requires one host KV length per sequence")
+        raise RuntimeError("Block queries require one host KV length per sequence")
     return ExpandedDecodeMetadata(
         kv_seq_lens=kv_seq_lens.repeat_interleave(query_width),
         block_table=block_table.repeat_interleave(query_width, dim=0),

@@ -170,10 +170,20 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   KVCacheCapacity draft_capacity;
   // A replicated draft pool owns `replicated_block_pages` physical rows per
   // logical block on every rank, so the block manager's logical block ids still
-  // index it directly and the draft's slots stay logical token slots.
-  draft_capacity
-      .n_blocks(target_kv_cache_shape.key_cache_shape()[0] *
-                replicated_block_pages)
+  // index it directly and the draft's slots stay logical token slots. An
+  // all-sliding draft has no full-length KV tensor to reserve.
+  const int64_t swa_layers = target_kv_cache_shape.swa_count() > 0
+                                 ? count_swa_layers(draft_model_args)
+                                 : 0;
+  const int64_t swa_count =
+      swa_layers > 0 ? target_kv_cache_shape.swa_count() : 0;
+  const bool has_kv =
+      swa_layers == 0 || swa_layers < draft_model_args.n_layers();
+  const int64_t draft_blocks =
+      has_kv ? target_kv_cache_shape.key_cache_shape()[0] : swa_count;
+  draft_capacity.n_blocks(draft_blocks * replicated_block_pages)
+      .has_kv_cache(has_kv)
+      .swa_count(swa_count)
       .block_size(block_size)
       .replicated_block_pages(replicated_block_pages)
       .enable_mla_kv_cache_quant(draft_mla_packed_c8);
@@ -318,6 +328,11 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
   draft_options.min_swa_blocks = target.swa_count();
   KVCacheCapacity draft =
       ::xllm::estimate_kv_cache_capacity(draft_args, draft_options);
+  const bool grouped_layout = target.swa_count() > 0 || draft.swa_count() > 0;
+  if (is_glm5_next_target_model(target_args)) {
+    draft.replicated_block_pages(draft_replicated_block_pages());
+    init_glm5_next_counts(draft_args, target_options, target, draft);
+  }
   if (target_options.prefill_layerwise_num_buffers > 0) {
     const PrefillLayerwiseSpecPlan plan = prefill_layerwise_blocks_with_draft(
         target_args,
@@ -330,7 +345,7 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
             options_.speculative_algorithm()));
     CHECK_GT(plan.n_blocks, 0);
     target.n_blocks(plan.n_blocks).cache_size_in_bytes(plan.budget_bytes);
-  } else if (target.swa_count() > 0 || draft.swa_count() > 0) {
+  } else if (grouped_layout) {
     // The grouped estimator above includes both domains' SWA reserves.
   } else if (target.kpool_tail_slot_size() > 0 &&
              draft.kpool_tail_slot_size() > 0) {
@@ -345,14 +360,23 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
             options_.enable_mtp_draft_body_tp1(),
             SpeculativeConfig::draft_manages_own_kv_shape(
                 options_.speculative_algorithm()));
-    const int64_t remaining = budget - target.linear_cache_size_in_bytes() -
+    const int64_t available = budget - target.linear_cache_size_in_bytes() -
                               target.decode_dsa_selection_bytes();
     const int64_t draft_bytes = draft_replicated_block_pages() *
                                 costs.draft_full_attention_block_size_in_bytes;
     const int64_t block_bytes =
         costs.target_full_attention_block_size_in_bytes + draft_bytes;
-    CHECK_GT(remaining, 0);
+    CHECK_GT(available, 0);
     CHECK_GT(block_bytes, 0);
+    const int64_t swa_bytes =
+        draft_replicated_block_pages() * costs.draft_swa_block_size_in_bytes;
+    if (target.swa_count() > 0) {
+      CHECK_GT(swa_bytes, 0);
+      CHECK_LE(target.swa_count(), available / swa_bytes)
+          << "Insufficient SWA budget: available_bytes=" << available
+          << ", swa_page_bytes=" << swa_bytes;
+    }
+    const int64_t remaining = available - target.swa_count() * swa_bytes;
     const int64_t blocks = target_options.layerwise_split_size > 1
                                ? estimate_layerwise_split_block_count(
                                      target_args,
@@ -361,7 +385,7 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
                                      remaining,
                                      draft_bytes)
                                : remaining / block_bytes;
-    CHECK_GT(blocks, 0);
+    CHECK_GT(blocks, 0) << "No memory for KV after reserving SWA pages";
     const int64_t host_limit = target.decode_dsa_host_block_limit();
     target.n_blocks(host_limit > 0 ? std::min(blocks, host_limit) : blocks);
   }
@@ -369,12 +393,24 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
   return target;
 }
 
-CacheBlockCounts DraftModelSpecWorkerImpl::allocated_embedding_blocks() const {
-  if (embedding_cache_ == nullptr) {
-    return {};
+CacheBlockCounts DraftModelSpecWorkerImpl::allocated_auxiliary_blocks(
+    const KVCacheShape& shape) const {
+  CacheBlockCounts counts;
+  if (embedding_cache_ != nullptr) {
+    counts.emplace(BlockType::EMBEDDING,
+                   static_cast<int64_t>(embedding_cache_->capacity()));
   }
-  return {{BlockType::EMBEDDING,
-           static_cast<int64_t>(embedding_cache_->capacity())}};
+  // Report physical draft window capacity alongside the target's pools.
+  if (shape.has_grouped_cache_layout() || shape.swa_count() == 0) {
+    return counts;
+  }
+  const CacheBlockCounts draft_blocks =
+      draft_impl_->allocated_hbm_blocks(draft_kv_cache_shape(shape));
+  const auto swa = draft_blocks.find(BlockType::SWA);
+  if (swa != draft_blocks.end()) {
+    counts.emplace(*swa);
+  }
+  return counts;
 }
 
 std::tuple<int64_t, int64_t>
@@ -495,11 +531,25 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
   const bool draft_allocated = allocate_pool_if_loaded(
       *draft_impl_,
       [&] { return draft_kv_cache_shape(kv_cache_shape); },
-      allocate);
+      [&](WorkerImpl& worker, const KVCacheShape& shape) {
+        CHECK(shape.has_grouped_cache_layout() || shape.swa_count() == 0 ||
+              shape.kv_block_type() == BlockType::SWA)
+            << "This worker cannot execute mixed full and sliding attention "
+               "with a single block table";
+        if (!allocate(worker, shape)) {
+          return false;
+        }
+        draft_swa_cache_enabled_ = shape.kv_block_type() == BlockType::SWA;
+        return true;
+      });
 
   init_embedding_cache(kv_cache_shape.key_cache_shape()[0]);
   const bool allocated = target_allocated && draft_allocated;
   if (allocated) {
+    CHECK_EQ(draft_swa_cache_enabled_,
+             !kv_cache_shape.has_grouped_cache_layout() &&
+                 kv_cache_shape.swa_count() > 0)
+        << "Draft KV layout does not match the profiled SWA pool";
     finalize_hierarchy_kv_cache_transfers();
   }
   return allocated;

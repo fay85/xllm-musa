@@ -31,7 +31,8 @@ class KVCacheShape;
 class KVCacheImpl {
  public:
   KVCacheImpl() = default;
-  explicit KVCacheImpl(const KVCacheTensors& tensors);
+  explicit KVCacheImpl(const KVCacheTensors& tensors,
+                       BlockType kv_block_type = BlockType::KV);
   KVCacheImpl(const KVCacheShape& kv_cache_shape,
               const KVCacheCreateOptions& create_options);
   KVCacheImpl(const KVCacheShape& kv_cache_shape,
@@ -82,6 +83,7 @@ class KVCacheImpl {
                           std::vector<int64_t>* shape);
 
   std::vector<HostPageAlignedRegion> host_page_aligned_regions_;
+  BlockType kv_block_type_ = BlockType::KV;
   torch::Tensor key_cache_;
   torch::Tensor value_cache_;
   std::vector<int64_t> key_cache_shape_;

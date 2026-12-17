@@ -201,6 +201,8 @@ class _StaticAttentionMetadata:
     is_mixed: bool = False
     is_spec_verify: bool = False
     use_dflash_proposal_attention: bool = False
+    block_query_width: int = 0
+    uses_windowed_kv_cache: bool = False
     is_dummy: bool = False
     dsa_offload_graph_layout: tuple[int, int] | None = None
     local_slot_mapping: torch.Tensor | None = None
@@ -218,6 +220,20 @@ class _StaticAttentionMetadata:
     dsa_graph_block_table_cols: int = 0
     # Serving length bound for CSA2 paged kernel metadata.
     dsa_graph_token_capacity: int = 0
+
+    @property
+    def block_query_paging(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not self.block_query_width or self.block_table is None or self.kv_seq_lens is None:
+            return None
+        width = self.block_query_width
+        return self.block_table[::width], self.kv_seq_lens[width - 1 :: width]
+
+    @property
+    def block_query_host_lengths(self) -> list[int] | None:
+        if not self.block_query_width or self.kv_seq_lens_host_values is None:
+            return None
+        width = self.block_query_width
+        return self.kv_seq_lens_host_values[width - 1 :: width]
 
 
 class _DecodeGraphEntry:
@@ -281,6 +297,7 @@ _GraphKey = tuple[
     tuple[int, ...] | None,
     tuple[int, ...],
     bool,
+    bool,
     tuple[torch.dtype, torch.device, tuple[int, ...]] | None,
     object | None,
 ]
@@ -301,6 +318,7 @@ class _DraftDerivedMetadataView:
         "expanded_decode_metadata",
         "dp_global_kv_max_seq_lens",
         "new_cache_slots_host_values",
+        "block_query_width",
     )
 
     def __init__(
@@ -311,6 +329,7 @@ class _DraftDerivedMetadataView:
         query_width: int,
     ) -> None:
         self._base = source
+        self.block_query_width = query_width
         self.block_table = block_table
         self.kv_seq_lens = kv_lengths
         self.kv_seq_lens_host_values = [1] * block_table.shape[0] if source.is_dummy else source.kv_seq_lens_host_values
@@ -339,6 +358,9 @@ class _DraftDerivedMetadataView:
         self.dp_global_kv_max_seq_lens = [
             int(length) + query_width - 1 if length else 0 for length in source.dp_global_kv_max_seq_lens
         ]
+
+    block_query_paging = _StaticAttentionMetadata.block_query_paging
+    block_query_host_lengths = _StaticAttentionMetadata.block_query_host_lengths
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._base, name)
@@ -666,14 +688,18 @@ class DecodeAclGraphRunner(BaseRunner):
         """
         if isinstance(metadata, (_DraftDerivedMetadataView, _DsaDerivedMetadataView)):
             return metadata
-        width = int(getattr(self.attention_backend, "draft_query_width", 0))
+        width = int(getattr(self.attention_backend, "block_query_width", 0))
         if width and self._is_spec_draft and not metadata.is_prefill:
             dummy = bool(metadata.is_dummy)
             if (
                 not getattr(self.attention_backend, "graph_capturable", True)
                 or metadata.kv_split_size != 1
                 or metadata.is_mixed
-                or not (metadata.use_dflash_proposal_attention or dummy)
+                or not (
+                    metadata.use_dflash_proposal_attention
+                    or getattr(metadata, "uses_windowed_kv_cache", False)
+                    or dummy
+                )
             ):
                 return metadata
             table = metadata.block_table
@@ -767,7 +793,7 @@ class DecodeAclGraphRunner(BaseRunner):
         metadata: AttentionMetadata,
         input_embedding: torch.Tensor | None = None,
     ) -> bool:
-        if self._is_spec_draft and getattr(self.attention_backend, "draft_query_width", 0):
+        if self._is_spec_draft and getattr(self.attention_backend, "block_query_width", 0):
             if not isinstance(metadata, _DraftDerivedMetadataView):
                 return False
         if not getattr(self.attention_backend, "graph_capturable", True):
@@ -1672,6 +1698,7 @@ class DecodeAclGraphRunner(BaseRunner):
             kpool_query_lens,
             verify_width=verify_width,
             use_dflash_proposal_attention=bool(getattr(metadata, "use_dflash_proposal_attention", False)),
+            uses_windowed_kv_cache=bool(getattr(metadata, "uses_windowed_kv_cache", False)),
             mtp_topk_indices=mtp_topk_indices,
             slot_variant=slot_variant,
             adapter_signature=adapter_signature,
@@ -2106,6 +2133,7 @@ class DecodeAclGraphRunner(BaseRunner):
         mtp_topk_indices: torch.Tensor | None = None,
         slot_variant: int = 0,
         adapter_signature: object | None = None,
+        uses_windowed_kv_cache: bool = False,
     ) -> _GraphKey:
         """Key the captured attention mode and execution shape."""
         topk_schema = (
@@ -2123,6 +2151,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 None,
                 kpool_query_lens,
                 use_dflash_proposal_attention,
+                uses_windowed_kv_cache,
                 topk_schema,
                 slot_variant,
                 adapter_signature,
@@ -2136,6 +2165,7 @@ class DecodeAclGraphRunner(BaseRunner):
             tuple(input_embedding.shape[1:]),
             kpool_query_lens,
             use_dflash_proposal_attention,
+            uses_windowed_kv_cache,
             topk_schema,
             slot_variant,
             adapter_signature,
@@ -2534,6 +2564,8 @@ class DecodeAclGraphRunner(BaseRunner):
         static_metadata.is_dummy = bool(getattr(metadata, "is_dummy", False))
         if host_kv_live_rows is not None:
             static_metadata.dsa_offload_graph_layout = (host_kv_live_rows, verify_width)
+        static_metadata.block_query_width = int(getattr(metadata, "block_query_width", 0))
+        static_metadata.uses_windowed_kv_cache = bool(getattr(metadata, "uses_windowed_kv_cache", False))
         if kpool_query_lens is None:
             kpool_query_lens = self._graph_kpool_query_lens(
                 metadata,

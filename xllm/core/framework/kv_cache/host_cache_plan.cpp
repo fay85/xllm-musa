@@ -373,7 +373,8 @@ HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
   HostCachePlan plan;
   plan.block_size = options.block_size();
   plan.window_size = options.window_size();
-  plan.window_block_size = options.block_size();
+  plan.window_block_size =
+      options.block_size() * shape.replicated_block_pages();
   for (const KVCache& cache : caches) {
     for (const BlockType type :
          {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {

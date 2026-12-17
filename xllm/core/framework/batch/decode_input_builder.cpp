@@ -92,8 +92,6 @@ torch::Tensor create_flat_2d_tensor(const std::vector<int32_t>& values,
 }
 
 void fill_typed_block_table_slices(DecodeBatchContext& ctx) {
-  ctx.model_managed_multiblock =
-      ctx.typed_block_tables_owner.count(BlockType::SWA) > 0;
   ctx.typed_block_tables.clear();
   for (const auto& [block_type, manager_table] : ctx.typed_block_tables_owner) {
     CHECK(manager_table.defined())
@@ -275,10 +273,11 @@ int32_t calc_ring_slot_id(int32_t position,
 }
 
 std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
-                                                     int32_t block_size) {
-  DecodeBatchContext ctx = make_decode_batch_context(input);
+                                                     int32_t block_size,
+                                                     bool logical_swa) {
+  DecodeBatchContext ctx = make_decode_batch_context(input, logical_swa);
   CHECK(ctx.model_managed_multiblock)
-      << "grouped prefill SWA slots require SWA typed_block_tables";
+      << "Prefill requires an explicit SWA table selection";
   const auto swa_it = ctx.typed_block_tables.find(BlockType::SWA);
   CHECK(swa_it != ctx.typed_block_tables.end())
       << "grouped prefill SWA slots require BlockType::SWA";
@@ -295,6 +294,11 @@ std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
     const int32_t query_start = kv_len - q_len;
     const Slice<int32_t>& swa_block_table =
         swa_it->second[static_cast<size_t>(seq_id)];
+    if (logical_swa) {
+      CHECK_GT(block_size, 0);
+      CHECK_LE(static_cast<size_t>(kv_len), swa_block_table.size() * block_size)
+          << "Logical SWA table does not cover the prefill positions";
+    }
     for (int32_t query_idx = 0; query_idx < q_len; ++query_idx) {
       slots.emplace_back(lookup_ring_slot_id(
           query_start + query_idx, swa_block_table, block_size));
@@ -353,7 +357,8 @@ void update_kv_seq_lens_and_max(std::vector<int32_t>& kv_seq_lens_vec,
   append_seq_len_by_layout(kv_seq_lens_vec, kv_len);
 }
 
-DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
+DecodeBatchContext make_decode_batch_context(const ForwardInput& input,
+                                             bool logical_swa) {
   DecodeBatchContext ctx;
   ctx.num_requests = input.input_params.meta.num_sequences;
   CHECK_GE(ctx.num_requests, 0) << "invalid num_sequences";
@@ -374,8 +379,18 @@ DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
       << ctx.positions.size() << ", num_sequences=" << ctx.num_requests;
 
   ctx.kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
+  CHECK(!logical_swa ||
+        input.input_params.host_block_tables.contains(BlockType::SWA))
+      << "Logical SWA requires its own page table";
   if (input.input_params.host_block_tables.contains(BlockType::SWA)) {
+    ctx.logical_swa = logical_swa;
+    ctx.model_managed_multiblock =
+        logical_swa ||
+        !input.input_params.attention.host.block_tables.defined();
     for (const BlockType block_type : {BlockType::SWA, BlockType::KV}) {
+      if (logical_swa && block_type == BlockType::KV) {
+        continue;
+      }
       const torch::Tensor* block_table =
           input.input_params.host_block_tables.find(block_type);
       if (block_table == nullptr) {
@@ -391,7 +406,9 @@ DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
                                            cpu_block_table.contiguous());
     }
     fill_typed_block_table_slices(ctx);
-    return ctx;
+    if (ctx.model_managed_multiblock) {
+      return ctx;
+    }
   }
 
   const torch::Tensor kv_host_table =
@@ -449,20 +466,14 @@ void append_decode_token(const DecodeBatchContext& ctx,
     CHECK(swa_it != ctx.typed_block_tables.end())
         << "model-managed multiblock input requires BlockType::SWA";
     CHECK_LT(static_cast<size_t>(row.req_id), swa_it->second.size());
+    const auto& table = swa_it->second[static_cast<size_t>(row.req_id)];
     buf.out_new_cache_slots.emplace_back(
-        calc_ring_slot_id(cache_position,
-                          swa_it->second[static_cast<size_t>(row.req_id)],
-                          block_size));
+        ctx.logical_swa ? calc_slot_id(cache_position, table, block_size)
+                        : calc_ring_slot_id(cache_position, table, block_size));
     if (row.append_block_table) {
-      for (const auto& [block_type, slices] : ctx.typed_block_tables) {
-        CHECK_LT(static_cast<size_t>(row.req_id), slices.size());
-        const Slice<int32_t>& block_table_slice = slices[row.req_id];
-        buf.out_typed_block_tables[block_type].emplace_back(
-            block_table_slice.begin(), block_table_slice.end());
-      }
       if (row_kv_seq_len.has_value()) {
         append_paged_kv_row(
-            swa_it->second[row.req_id], *row_kv_seq_len, block_size, buf, true);
+            table, *row_kv_seq_len, block_size, buf, !ctx.logical_swa);
       }
     }
   } else {
@@ -486,6 +497,15 @@ void append_decode_token(const DecodeBatchContext& ctx,
         append_paged_kv_row(
             block_table_slice, *row_kv_seq_len, block_size, buf);
       }
+    }
+  }
+
+  if (row.append_block_table) {
+    for (const auto& [block_type, slices] : ctx.typed_block_tables) {
+      CHECK_LT(static_cast<size_t>(row.req_id), slices.size());
+      const Slice<int32_t>& block_table_slice = slices[row.req_id];
+      buf.out_typed_block_tables[block_type].emplace_back(
+          block_table_slice.begin(), block_table_slice.end());
     }
   }
 
@@ -551,7 +571,10 @@ void update_decode_attention_metadata(ModelInputParams& input_params,
         input_params.host_block_tables.set(block_type,
                                            create_2d_tensor(manager_tables));
       }
-      input_params.attention.host.block_tables = torch::Tensor();
+      input_params.attention.host.block_tables =
+          buf.out_block_tables.empty()
+              ? torch::Tensor()
+              : input_params.host_block_tables.get_or_empty(BlockType::KV);
       input_params.attention.device.paged_kv_indptr =
           make_pinned_cpu_tensor(buf.out_paged_kv_indptr);
       input_params.attention.device.paged_kv_indices =

@@ -153,7 +153,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v19: unifies block_tables, multi_block_tables, linear_state_ids, and
 // embedding_ids into TypedBlockTables.
 // v20: sampled batch producer and PD reservation IDs.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000014ULL;
+// v21: explicit default KV attention selection.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000015ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -2608,13 +2609,17 @@ inline void deserialize_forward_input_payload(
   }
   const bool has_swa_table =
       input_params.host_block_tables.contains(BlockType::SWA);
+  bool use_kv_attention_table = false;
+  read_data(context, use_kv_attention_table);
   if (has_swa_table) {
     if (auto* kv_host =
             input_params.host_block_tables.find_mutable(BlockType::KV);
         kv_host != nullptr && kv_host->defined()) {
       *kv_host = kv_host->clone();
     }
-  } else if (input_params.host_block_tables.contains(BlockType::KV)) {
+  }
+  if (use_kv_attention_table &&
+      input_params.host_block_tables.contains(BlockType::KV)) {
     input_params.attention.host.block_tables =
         input_params.host_block_tables.at(BlockType::KV);
     if (input_params.device_block_tables.contains(BlockType::KV)) {
@@ -3215,6 +3220,16 @@ inline void serialize_forward_input_sections(
     write_data(context.descriptor, static_cast<int8_t>(entry.block_type));
     write_tensor(context, entry.table);
   }
+  // SWA can be auxiliary to a model whose default attention still uses KV.
+  // Carry that selection without serializing the same table a second time.
+  const bool use_kv_attention_table =
+      !export_tables.contains(BlockType::SWA) ||
+      detail::shares_kv_device_block_table(input_params) ||
+      (export_tables.contains(BlockType::KV) &&
+       input_params.attention.host.block_tables.defined() &&
+       input_params.attention.host.block_tables.is_same(
+           export_tables.at(BlockType::KV)));
+  write_data(context.descriptor, use_kv_attention_table);
 
   const bool has_dit_forward_input = input_params.dit_forward_input.has_value();
   write_data(context.descriptor, has_dit_forward_input);

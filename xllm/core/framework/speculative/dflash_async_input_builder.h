@@ -26,13 +26,15 @@ namespace xllm::dflash_async {
 struct DraftCacheBlockTable {
   torch::Tensor blocks;
   bool is_circular = false;
+  bool is_logical_swa = false;
 };
 
 DraftCacheBlockTable prepare_draft_cache_block_table(
     const torch::Tensor& block_table,
     const TypedBlockTables& typed_block_tables,
     int64_t num_sequences,
-    const torch::Device& device);
+    const torch::Device& device,
+    bool use_logical_swa = false);
 
 struct ContextKvInputs {
   torch::Tensor positions;

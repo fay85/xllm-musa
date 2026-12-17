@@ -1537,7 +1537,9 @@ TEST(DisaggPDSchedulerTest, V41DecodePrefixHitWaitsForSwaHandoff) {
   }
 }
 
-TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
+class GroupedSwaPullTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(GroupedSwaPullTest, AlignsActiveSwaSuffix) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   TestDisaggPDScheduler scheduler(&engine, make_decode_options());
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
@@ -1564,6 +1566,10 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   KVTransferMapping source_mapping;
   source_mapping.group_id = cache_group_id(BlockType::SWA);
   source_mapping.remote_ids = {101, 102};
+  if (GetParam()) {
+    source_mapping.remote_ids.insert(source_mapping.remote_ids.begin(),
+                                     {99, 100});
+  }
   ASSERT_TRUE(scheduler.decode_recv_first_generation(
       "req",
       /*token_id=*/42,
@@ -1594,6 +1600,8 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   engine.block_manager_pool()->deallocate(queued.get());
   queued->sequences()[0]->kv_state().erase_blocks(BlockType::SWA);
 }
+
+INSTANTIATE_TEST_SUITE_P(SourceWindow, GroupedSwaPullTest, ::testing::Bool());
 
 TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
   ScopedPrefillChunkSize chunk_size(/*chunk_size=*/32);

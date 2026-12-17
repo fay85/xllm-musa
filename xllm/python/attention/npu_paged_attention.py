@@ -113,11 +113,6 @@ def _pad_dense_mla_queries(
     return padded
 
 
-def _use_dflash_proposal_attention(metadata: object) -> bool:
-    """Whether this batch selects the DFlash proposal attention path."""
-    return bool(getattr(metadata, "use_dflash_proposal_attention", False))
-
-
 # Ascend FIA sparse_mode values (see CANN aclnnFusedInferAttentionScore docs).
 # 0: no compressed mask; used for single-query decode where no causal mask is
 #    needed.
@@ -140,10 +135,46 @@ _HAS_FIA_V2 = hasattr(torch.ops.npu, "npu_fused_infer_attention_score_v2") and h
 
 
 @dataclass(frozen=True, slots=True)
-class _DraftGraphAttentionMetadata:
+class _WindowAttentionPlan:
     slot_indices: torch.Tensor
-    valid: torch.Tensor
-    visible: torch.Tensor
+    invalid: torch.Tensor
+    atten_mask: torch.Tensor
+
+
+def _paged_slots(
+    table: torch.Tensor,
+    positions: torch.Tensor,
+    page_size: int,
+) -> torch.Tensor:
+    """Map absolute positions through logical pages, skipping invalid entries."""
+    if table.dim() != 2 or positions.dim() != 2 or table.shape[0] != positions.shape[0]:
+        raise ValueError("Paged KV positions and tables must be row-aligned")
+    if table.shape[1] == 0 or page_size <= 0:
+        raise ValueError("Paged KV requires pages and a positive page size")
+    columns = torch.div(positions, page_size, rounding_mode="floor")
+    valid = (positions >= 0) & (columns < table.shape[1])
+    pages = table.gather(1, columns.masked_fill(~valid, 0)).to(torch.int64)
+    slots = pages * page_size + positions.remainder(page_size)
+    return torch.where(valid & (pages >= 0), slots, -1)
+
+
+def _band_visibility(
+    positions: torch.Tensor,
+    kv_lengths: torch.Tensor,
+    query_width: int,
+    window: tuple[int, int],
+) -> torch.Tensor:
+    """Apply preceding and following extents to every query row."""
+    preceding, following = window
+    query_positions = (
+        kv_lengths[:, None, None] - query_width + torch.arange(query_width, device=positions.device)[None, :, None]
+    )
+    key_positions = positions[:, None, :]
+    return (
+        (positions >= 0)[:, None, :]
+        & (key_positions >= query_positions - preceding)
+        & (key_positions <= query_positions + following)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,8 +328,8 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         use_xfia_decode: bool = False,
         xfia_query_width: int = 1,
         *,
-        draft_query_width: int = 0,
-        draft_graph_window_size: int | None = None,
+        block_query_width: int = 0,
+        block_query_window_size: int | None = None,
         graph_capturable: bool = True,
         offload_topk_width: int = 0,
         max_offload_query_rows: int = 0,
@@ -322,14 +353,14 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self.sliding_window = sliding_window
         self.dtype = dtype
         self.device = device
-        self.draft_query_width = draft_query_width
-        self._draft_has_full_attention = draft_graph_window_size is None
+        self.block_query_width = block_query_width
+        self._uses_full_kv = block_query_window_size is None
         self.graph_capturable = graph_capturable
-        draft_window_history = draft_graph_window_size
-        if draft_window_history is None and sliding_window > 0:
-            draft_window_history = sliding_window - 1
-        self._draft_graph_token_capacity_ceiling = (
-            draft_window_history + draft_query_width if draft_query_width and draft_window_history is not None else 0
+        window_history = block_query_window_size
+        if window_history is None and sliding_window > 0:
+            window_history = sliding_window - 1
+        self._graph_window_capacity = (
+            window_history + block_query_width if block_query_width and window_history is not None else 0
         )
         self._use_xfia_decode = use_xfia_decode
         self._device_only_decode_inputs = False
@@ -354,7 +385,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self._prefix_bidir_enabled = False
         self._prepared_in_graph_mode = False
         self._graph_workspace: torch.Tensor | None = None
-        self._draft_graph_workspaces: dict[int, torch.Tensor] = {}
+        self._block_query_graph_workspaces: dict[int, torch.Tensor] = {}
         self._graph_outputs: dict[int, torch.Tensor] = {}
         self._graph_lses: dict[int, torch.Tensor] = {}
         self._current_graph_output: torch.Tensor | None = None
@@ -475,7 +506,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
 
     @property
     def graph_token_capacity_ceiling(self) -> int:
-        return 0 if self._use_xfia_decode else self._draft_graph_token_capacity_ceiling
+        return 0 if self._use_xfia_decode else self._graph_window_capacity
 
     @property
     def supports_anchor_context_window(self) -> bool:
@@ -542,6 +573,9 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             "sequence or a leading zero plus one value per sequence"
         )
 
+    def _use_windowed_xfia(self, block_width: int) -> bool:
+        return self._device_only_decode_inputs and block_width == self._xfia_query_width and self.sliding_window > 0
+
     def prepare(
         self,
         metadata: AttentionMetadata,
@@ -554,16 +588,25 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             self._validate_prefix_bidir(metadata)
         self._metadata = metadata
         self._prepared_in_graph_mode = graph_mode
-        if self._device_only_decode_inputs and _use_dflash_proposal_attention(metadata):
+        block_width = getattr(metadata, "block_query_width", 0)
+        if getattr(metadata, "uses_windowed_kv_cache", False):
+            if metadata.is_prefill or metadata.is_mixed:
+                raise ValueError("Windowed KV requires a uniform query batch")
+            if metadata.block_table is None or metadata.kv_seq_lens is None:
+                raise ValueError("Windowed KV requires device paging and KV lengths")
+            if self._use_windowed_xfia(block_width):
+                self._prepare_xfia_decode(metadata, graph_mode=graph_mode)
+            return
+        if self._device_only_decode_inputs and block_width:
             if metadata.is_prefill:
-                raise ValueError("Device-only draft proposals cannot use prefill metadata")
+                raise ValueError("Device-only block queries cannot use prefill metadata")
             self._prepare_xfia_decode(metadata, graph_mode=graph_mode)
             return
         if self._use_xfia_decode and (
             not (metadata.is_prefill or metadata.is_chunked_prefill)
             or (
                 metadata.is_chunked_prefill
-                and _use_dflash_proposal_attention(metadata)
+                and block_width
                 and metadata.block_table is not None
                 and metadata.slot_mapping.numel() == metadata.block_table.shape[0] * self._xfia_query_width
             )
@@ -591,7 +634,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                 if metadata.q_cu_seq_lens.device.type == "cpu":
                     self._actual_seq_lens = metadata.q_cu_seq_lens[1:].tolist()
                 else:
-                    # A device-to-host copy is illegal while the draft ACL
+                    # A device-to-host copy is illegal while the ACL
                     # graph is being captured.  The eager fallback uses
                     # num_tokens as a single packed sequence, which is the
                     # only safe value when no host sequence metadata exists.
@@ -632,23 +675,19 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                 else:
                     kv_list = [1] * real_batch
 
-            if graph_mode and self.draft_query_width and _use_dflash_proposal_attention(metadata):
-                width = self.draft_query_width
+            if graph_mode and self.block_query_width and block_width:
                 query_rows = metadata.slot_mapping.numel()
-                if real_batch == query_rows:
-                    # Graph metadata is row-aligned; paged FIA reads one table
-                    # and length per complete proposal block.
-                    if self._draft_has_full_attention:
-                        table = self._block_table_i32[::width]
-                        # Each graph entry owns this compact table, including
-                        # O2's separate contexts. Replay updates its contents.
+                paging = getattr(metadata, "block_query_paging", None)
+                if paging is not None:
+                    table, _ = paging
+                    if self._uses_full_kv:
                         self._block_table_i32 = get_execution_buffer(
-                            ("DRAFT_FIA_BLOCK_TABLE", tuple(table.shape)),
-                            lambda: torch.empty(table.shape, dtype=table.dtype, device=table.device),
+                            ("FIA_REQUEST_BLOCK_TABLE", tuple(table.shape)),
+                            lambda: torch.empty(table.shape, dtype=torch.int32, device=table.device),
                         )
                         self._block_table_i32.copy_(table, non_blocking=True)
-                    kv_list = kv_list[width - 1 :: width]
-                self._actual_seq_q = list(range(width, query_rows + 1, width))
+                    kv_list = getattr(metadata, "block_query_host_lengths", None) or kv_list
+                self._actual_seq_q = list(range(block_width, query_rows + 1, block_width))
             else:
                 self._actual_seq_q = list(range(1, real_batch + 1))
             self._actual_seq_kv = kv_list
@@ -661,13 +700,13 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             graph_mode
             and self._block_table_i32 is not None
             and not self._is_mla
-            and (not self.draft_query_width or self._draft_has_full_attention)
+            and (not self.block_query_width or self._uses_full_kv)
         ):
             graph_batch_size = (
-                metadata.slot_mapping.numel() if self.draft_query_width else self._block_table_i32.shape[0]
+                metadata.slot_mapping.numel() if self.block_query_width else self._block_table_i32.shape[0]
             )
-            if self.draft_query_width:
-                self._graph_workspace = self._draft_graph_workspaces.get(graph_batch_size)
+            if self.block_query_width:
+                self._graph_workspace = self._block_query_graph_workspaces.get(graph_batch_size)
             if self._graph_workspace is None:
                 block_size = self.page_size
                 dummy_q = torch.empty(
@@ -716,8 +755,8 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                         scale=self.scale,
                         softmax_lse_flag=False,
                     )
-                if self.draft_query_width:
-                    self._draft_graph_workspaces[graph_batch_size] = self._graph_workspace
+                if self.block_query_width:
+                    self._block_query_graph_workspaces[graph_batch_size] = self._graph_workspace
             if graph_batch_size not in self._graph_outputs:
                 self._graph_outputs[graph_batch_size] = torch.empty(
                     graph_batch_size,
@@ -970,39 +1009,46 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         q_3d = q.view(num_tokens, self.num_heads, self.head_dim).contiguous()
 
         attention_window = layer.attention_window
-        draft_graph = (
-            self.draft_query_width
-            and self._prepared_in_graph_mode
-            and not self._use_xfia_decode
-            and _use_dflash_proposal_attention(metadata)
+        block_width = getattr(metadata, "block_query_width", 0)
+        windowed_kv = getattr(metadata, "uses_windowed_kv_cache", False)
+        block_graph = (
+            self.block_query_width and block_width and self._prepared_in_graph_mode and not self._use_xfia_decode
         )
-        # FIA BAND requires a compressed mask; its causal mask cannot express
-        # a non-causal proposal window. Reuse the explicit window path in eager.
-        draft_window = isinstance(attention_window, int) or (
+        if windowed_kv and attention_window is None:
+            raise ValueError("Windowed KV requires a layer attention window")
+        explicit_window = isinstance(attention_window, int) or (
             attention_window is not None
-            and (draft_graph or (self.draft_query_width and not self._use_xfia_decode and not layer.causal))
+            and (
+                windowed_kv
+                or block_graph
+                or (self.block_query_width and not self._use_xfia_decode and not layer.causal)
+            )
         )
-        xfia_proposal = self._use_xfia_decode and self.draft_query_width and _use_dflash_proposal_attention(metadata)
-        if draft_graph or draft_window or xfia_proposal:
+        xfia_block_query = self._use_xfia_decode and self.block_query_width and block_width and not windowed_kv
+        query_width = block_width or self.block_query_width
+        if block_graph or explicit_window or xfia_block_query:
             context = get_forward_context()
             if context.cp_context is not None or metadata.kv_split_size != 1:
-                raise NotImplementedError("draft proposal attention requires an unsharded KV pool")
-            if not self.draft_query_width or num_tokens % self.draft_query_width:
-                raise ValueError("draft proposal attention requires complete query blocks")
-        if draft_graph:
+                raise NotImplementedError("Block-query attention requires an unsharded KV pool")
+            if not query_width or num_tokens % query_width:
+                raise ValueError("Block-query attention requires complete query blocks")
+        if block_graph:
             if attention_window is None and layer.causal:
-                raise NotImplementedError("paged draft graph attention requires non-causal full layers")
-            if attention_window is not None and metadata.dsa_graph_token_capacity <= 0:
-                raise ValueError("windowed draft graph attention requires a positive token capacity")
-        elif attention_window is not None and (
-            (not metadata.is_chunked_prefill and not (xfia_proposal and self._prepared_in_graph_mode))
-            or metadata.is_prefill
-            or metadata.is_mixed
-            # Draft Graph also marks its expanded proposal rows as spec-verify.
-            or (metadata.is_spec_verify and not xfia_proposal)
-            or self._use_expanded_decode
+                raise NotImplementedError("Paged block-query graphs require non-causal full layers")
+            if attention_window is not None and not windowed_kv and metadata.dsa_graph_token_capacity <= 0:
+                raise ValueError("Windowed attention graphs require a positive token capacity")
+        elif (
+            not windowed_kv
+            and attention_window is not None
+            and (
+                (not metadata.is_chunked_prefill and not (xfia_block_query and self._prepared_in_graph_mode))
+                or metadata.is_prefill
+                or metadata.is_mixed
+                or (metadata.is_spec_verify and not xfia_block_query)
+                or self._use_expanded_decode
+            )
         ):
-            raise ValueError("windowed draft attention requires a chunked proposal batch")
+            raise ValueError("Windowed attention requires a chunked query batch")
 
         # Context-Parallel prefill: q/k/v are this rank's sequence shard while
         # the slot_mapping/metadata still describe the full global sequence
@@ -1012,27 +1058,37 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         cp_context = get_forward_context().cp_context
         if cp_context is not None:
             if not layer.causal:
-                raise NotImplementedError("non-causal draft attention does not support context parallelism")
+                raise NotImplementedError("Non-causal attention does not support context parallelism")
             if cp_context.has_prefix:
                 raise NotImplementedError(
                     "non-MLA Python CP does not support chunked prefill with an existing KV prefix"
                 )
             return self._prefill_cp(q_3d, k_3d, v_3d, metadata, cp_context, k_cache, v_cache)
 
-        kernels.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
+        write_slots = metadata.slot_mapping
+        if windowed_kv and metadata.is_dummy and not self._prepared_in_graph_mode:
+            write_slots = torch.full_like(write_slots, -1)
+        kernels.reshape_paged_cache(write_slots, k_3d, v_3d, k_cache, v_cache)
 
-        if self._device_only_decode_inputs and _use_dflash_proposal_attention(metadata):
+        if self._device_only_decode_inputs and block_width and not windowed_kv:
             return self._xfia_decode(q_3d, k_cache, v_cache, layer_id)
-        if draft_window:
-            return self._draft_window_attention(q_3d, k_cache, v_cache, metadata, layer.causal, attention_window)
-        if draft_graph:
+        if explicit_window:
+            if (
+                windowed_kv
+                and self._use_windowed_xfia(block_width)
+                and not layer.causal
+                and attention_window == (self.sliding_window - 1, block_width - 1)
+            ):
+                return self._xfia_decode(q_3d, k_cache, v_cache, layer_id)
+            return self._window_attention(q_3d, k_cache, v_cache, metadata, layer.causal, attention_window, query_width)
+        if block_graph:
             return self._decode(q_3d, k_cache, v_cache, metadata, num_tokens, layer_id)
 
         if metadata.is_prefill or metadata.is_chunked_prefill:
             if (
                 self._use_xfia_decode
                 and metadata.is_chunked_prefill
-                and _use_dflash_proposal_attention(metadata)
+                and block_width
                 and metadata.block_table is not None
                 and num_tokens == metadata.block_table.shape[0] * self._xfia_query_width
             ):
@@ -2119,7 +2175,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         scales embedded in each 656-byte packed row on the fly.
 
         ``scale`` is the caller-provided per-layer softmax scale
-        (``layer.scale``), so an MTP draft head or a hypothetical
+        (``layer.scale``), so a speculative head or a hypothetical
         heterogeneous head_dim layer cannot silently reuse the target's
         backend-level ``self.scale``.
         """
@@ -2335,7 +2391,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
     # Prefill: packed TND with causal mask
     # ------------------------------------------------------------------
 
-    def _draft_window_attention(
+    def _window_attention(
         self,
         query: torch.Tensor,
         k_cache: torch.Tensor,
@@ -2343,40 +2399,48 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         metadata: AttentionMetadata,
         causal: bool,
         window: int | tuple[int, int],
+        width: int,
     ) -> torch.Tensor:
-        """Apply anchor or per-query windows to captured proposal blocks."""
+        """Apply an anchor window or per-query band to paged KV."""
         context = get_forward_context()
-        width = self.draft_query_width
         rows = query.shape[0]
         groups = rows // width
-        history = window[0] if isinstance(window, tuple) else window
-        capacity = min(
-            metadata.dsa_graph_token_capacity if self._prepared_in_graph_mode else max(self._actual_seq_kv),
-            history + width,
-        )
-        cache_key = (_DraftGraphAttentionMetadata, capacity, width)
+        history = window if isinstance(window, int) else window[0]
+        capacity = history + width
+        if not getattr(metadata, "uses_windowed_kv_cache", False):
+            capacity = min(
+                metadata.dsa_graph_token_capacity if self._prepared_in_graph_mode else max(self._actual_seq_kv),
+                capacity,
+            )
+        cache_key = (_WindowAttentionPlan, capacity, width, window, causal)
         plan = context.layer_shared_cache.get(cache_key)
         if plan is None:
-            table = metadata.block_table
-            lengths = metadata.kv_seq_lens
+            paging = getattr(metadata, "block_query_paging", None)
+            table, lengths = paging if paging is not None else (metadata.block_table, metadata.kv_seq_lens)
             if table is None or lengths is None:
-                raise ValueError("draft window attention requires device paging and KV lengths")
-            if table.shape[0] == rows:
-                table = table[::width]
-                lengths = lengths[width - 1 :: width]
+                raise ValueError("Windowed attention requires device paging and KV lengths")
+            if table.shape[0] != groups or lengths.numel() != groups:
+                raise ValueError("Windowed attention requires one page table and KV length per query block")
             table = table.to(device=query.device, dtype=torch.int32)
             kv_lengths = lengths.to(device=query.device, dtype=torch.int64)
             offsets = torch.arange(capacity, device=query.device)
             positions = kv_lengths[:, None] - capacity + offsets[None, :]
-            valid = positions >= 0
-            logical = positions.clamp_min(0)
-            page_columns = torch.div(logical, self.page_size, rounding_mode="floor").clamp_max(table.shape[1] - 1)
-            pages = table.gather(1, page_columns).to(torch.int64).clamp_min(0)
-            slots = pages * self.page_size + logical.remainder(self.page_size)
-            visible = valid | ((kv_lengths == 0)[:, None] & (offsets == capacity - 1)[None, :])
-            plan = _DraftGraphAttentionMetadata(slots, valid, visible)
+            slots = _paged_slots(table, positions, self.page_size)
+            valid = slots >= 0
+            visible = valid[:, None, :]
+            if isinstance(window, tuple):
+                visible = visible & _band_visibility(positions, kv_lengths, width, window)
+            if causal:
+                query_positions = kv_lengths[:, None] - width + torch.arange(width, device=query.device)[None, :]
+                visible = visible & (positions[:, None, :] <= query_positions[:, :, None])
+            visible = visible.expand(groups, width, capacity)
+            visible = visible | ((kv_lengths == 0)[:, None, None] & (offsets == capacity - 1)[None, None, :])
+            invalid = ~valid
+            plan = _WindowAttentionPlan(
+                slots.masked_fill(invalid, 0), invalid[:, :, None, None], (~visible)[:, None, :, :].contiguous()
+            )
             context.layer_shared_cache[cache_key] = plan
-        plan = cast(_DraftGraphAttentionMetadata, plan)
+        plan = cast(_WindowAttentionPlan, plan)
         shape = (groups, capacity, self.num_kv_heads, self.head_dim)
         keys = (
             k_cache.view(-1, self.num_kv_heads, self.head_dim)
@@ -2388,25 +2452,14 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             .index_select(0, plan.slot_indices.reshape(-1))
             .view(shape)
         )
-        valid = plan.valid[:, :, None, None]
-        keys.masked_fill_(~valid, 0)
-        values.masked_fill_(~valid, 0)
+        keys.masked_fill_(plan.invalid, 0)
+        values.masked_fill_(plan.invalid, 0)
         query = query.view(groups, width, self.num_heads, self.head_dim)
-        visible = plan.visible[:, None, :].expand(groups, width, capacity)
-        if causal or isinstance(window, tuple):
-            query_positions = capacity - width + torch.arange(width, device=query.device)
-            key_positions = torch.arange(capacity, device=query.device)
-            if isinstance(window, tuple):
-                preceding, following = window
-                visible = visible & (key_positions[None, :] >= query_positions[:, None] - preceding)[None, :, :]
-                visible = visible & (key_positions[None, :] <= query_positions[:, None] + following)[None, :, :]
-            if causal:
-                visible = visible & (key_positions[None, :] <= query_positions[:, None])[None, :, :]
         output, _ = torch.ops.npu.npu_fused_infer_attention_score(
             query,
             keys,
             values,
-            atten_mask=(~visible)[:, None, :, :].contiguous(),
+            atten_mask=plan.atten_mask,
             num_heads=self.num_heads,
             num_key_value_heads=self.num_kv_heads,
             input_layout="BSND",
@@ -2596,7 +2649,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         rows = metadata.slot_mapping.numel()
         if rows != sequences:
             if rows != sequences * self._xfia_query_width:
-                raise RuntimeError("XFIA requires complete DFlash2 proposal blocks")
+                raise RuntimeError("XFIA requires complete query blocks")
             self._block_table_i32 = self._block_table_i32.repeat_interleave(self._xfia_query_width, dim=0)
             self._xfia_kv_lengths = self._xfia_kv_lengths.repeat_interleave(self._xfia_query_width)
         if rows not in self._xfia_row_ends:
@@ -2604,13 +2657,11 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self._xfia_query_ends = self._xfia_row_ends[rows]
         if self.sliding_window <= 0:
             self._xfia_kv_starts = torch.zeros_like(self._xfia_kv_lengths)
-        elif rows == sequences and not _use_dflash_proposal_attention(metadata):
-            # A configured proposal width does not make single-token decode
-            # rows part of a proposal. Each row uses its own sequence window.
+        elif rows == sequences and not getattr(metadata, "block_query_width", 0):
             self._xfia_kv_starts = (self._xfia_kv_lengths - self.sliding_window).clamp_min(0)
         else:
             # Preserve FIA band-mode's right-aligned [left=window-1, right=width-1]
-            # visibility. Every proposal row sees the complete proposal block;
+            # visibility. Every query row sees the complete query block;
             # its left boundary can fall inside a physical KV page.
             row_in_block = (self._xfia_query_ends - 1).remainder(self._xfia_query_width)
             self._xfia_kv_starts = (

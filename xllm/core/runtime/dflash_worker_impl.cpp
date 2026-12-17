@@ -266,13 +266,15 @@ std::vector<int64_t> build_accepted_context_rows(
     const ForwardInput& input,
     const torch::Tensor& accepted_tokens_cpu,
     int32_t block_size,
-    DecodeBuildBuffers& buf) {
+    DecodeBuildBuffers& buf,
+    bool use_swa_slots) {
   const int32_t batch_size = static_cast<int32_t>(accepted_tokens_cpu.size(0));
   const int32_t token_width = static_cast<int32_t>(accepted_tokens_cpu.size(1));
   CHECK_EQ(input.input_params.meta.num_sequences, batch_size)
       << "DFlash accepted token batch mismatch.";
 
-  DecodeBatchContext row_ctx = make_decode_batch_context(input);
+  const DecodeBatchContext row_ctx =
+      make_decode_batch_context(input, use_swa_slots);
   std::vector<int64_t> accepted_idxes;
   accepted_idxes.reserve(static_cast<size_t>(accepted_tokens_cpu.numel()));
   buf.out_positions.reserve(buf.out_positions.size() +
@@ -542,6 +544,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   const bool use_block_parallel_rows = uses_block_parallel_draft_decode();
   ForwardInput query_input = input;
   dflash_detail::reset_draft_model_metadata(query_input.input_params);
+  query_input.input_params.uses_windowed_kv_cache = draft_swa_cache_enabled_;
   query_input.input_params.use_dflash_proposal_attention =
       input.input_params.use_dflash_proposal_attention ||
       (proposal_attention_enabled_ && !input.input_params.meta.is_graph_warmup);
@@ -558,7 +561,18 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   }
   scale_speculative_parallel_token_counts(query_input.input_params,
                                           draft_width);
-  expand_draft_block_tables(query_input.input_params);
+  if (!draft_swa_cache_enabled_) {
+    expand_draft_block_tables(query_input.input_params);
+  } else if (query_input.input_params.host_block_tables.contains(
+                 BlockType::SWA)) {
+    auto& params = query_input.input_params;
+    expand_draft_block_tables(params);
+    params.attention.host.block_tables =
+        params.host_block_tables.at(BlockType::SWA);
+    params.attention.device.block_tables =
+        params.attention.host.block_tables.to(device_.unwrap(),
+                                              /*non_blocking=*/true);
+  }
   // Warmup only: prime the draft; its output is unused. Keep it alive until the
   // sync below so the no-sync draft input is not freed while the target forward
   // launched next can reuse the buffer.
@@ -703,10 +717,15 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         << "DFlash prefill hidden/position count mismatch.";
     torch::Tensor context_cache_slots =
         processed_target_input.input_params.attention.device.new_cache_slots;
-    if (processed_target_input.input_params.has_swa_block_table()) {
+    if (draft_swa_cache_enabled_ ||
+        (processed_target_input.input_params.has_swa_block_table() &&
+         !processed_target_input.input_params.attention.host.block_tables
+              .defined())) {
       const std::vector<int32_t> grouped_swa_slots =
-          build_grouped_prefill_swa_slots(processed_target_input,
-                                          options_.block_size());
+          build_grouped_prefill_swa_slots(
+              processed_target_input,
+              draft_swa_cache_enabled_ ? block_size() : options_.block_size(),
+              draft_swa_cache_enabled_);
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
       context_cache_slots = cpu_int_vec_to_device(grouped_swa_slots, device_);
     }
@@ -909,7 +928,8 @@ void DFlashWorkerImpl::prepare_validate_output_async(
       params.attention.device.block_tables,
       params.host_block_tables,
       params.meta.num_sequences,
-      device_);
+      device_,
+      draft_swa_cache_enabled_);
   prepared_context_ready_ = prepare_stream_->record_event();
   CHECK(prepared_context_ready_ != nullptr);
 }
@@ -1074,7 +1094,7 @@ bool DFlashWorkerImpl::can_prepare_device_draft_inputs(
   if (!proposal_xfia_enabled_ || input.input_params.meta.is_graph_warmup ||
       !input.input_params.meta.batch_forward_type.is_decode() ||
       input.input_params.meta.num_sequences <= 0 ||
-      input.input_params.has_swa_block_table() ||
+      (!draft_swa_cache_enabled_ && input.input_params.has_swa_block_table()) ||
       input.input_params.meta.requires_host_restore ||
       !input.input_params.block_copy.swap_blocks.empty() ||
       (input.input_params.block_copy.src_block_indices.defined() &&
@@ -1122,12 +1142,16 @@ DFlashWorkerImpl::prepare_pending_draft_query(
       pending_context_->accepted_device.index_select(0, row_indices);
   torch::Tensor base_positions =
       pending_context_->base_positions.index_select(0, row_indices);
-  dflash_async::NextDraftInputs next = dflash_async::prepare_next_draft(
-      accepted,
-      base_positions,
-      prepared.input_params.attention.device.block_tables,
-      draft_mask_token_id(),
-      options_.block_size());
+  dflash_async::DraftCacheBlockTable draft_cache_table{
+      .blocks = prepared.input_params.attention.device.block_tables,
+      .is_logical_swa = draft_swa_cache_enabled_};
+  dflash_async::NextDraftInputs next =
+      dflash_async::prepare_next_draft(accepted,
+                                       base_positions,
+                                       draft_cache_table,
+                                       draft_mask_token_id(),
+                                       options_.block_size(),
+                                       accepted.size(1));
   prepared.token_ids.copy_(next.query_tokens);
   prepared.positions.copy_(next.query_positions);
   prepared.input_params.attention.device.new_cache_slots.copy_(
@@ -1137,7 +1161,7 @@ DFlashWorkerImpl::prepare_pending_draft_query(
   prepared.metadata_ready_event.reset();
   prepared.device_tensors_ready = true;
   prepared.retained_device_tensors.reserve(
-      prepared.retained_device_tensors.size() + 6);
+      prepared.retained_device_tensors.size() + 7);
   prepared.retained_device_tensors.insert(
       prepared.retained_device_tensors.end(),
       {row_indices,
@@ -1145,7 +1169,8 @@ DFlashWorkerImpl::prepare_pending_draft_query(
        accepted,
        base_positions,
        pending_context_->accepted_device,
-       pending_context_->base_positions});
+       pending_context_->base_positions,
+       std::move(draft_cache_table.blocks)});
   return {std::move(prepared), std::move(next.anchor_tokens)};
 }
 
@@ -1526,6 +1551,13 @@ void DFlashWorkerImpl::expand_draft_block_tables(
   if (replicated_block_pages <= 1) {
     return;
   }
+  if (draft_swa_cache_enabled_) {
+    auto& tables = input_params.host_block_tables;
+    tables.set(BlockType::SWA,
+               layer::expand_replicated_block_table(tables.at(BlockType::SWA),
+                                                    replicated_block_pages));
+    return;
+  }
   input_params.attention.host.block_tables =
       layer::expand_replicated_block_table(
           input_params.attention.host.block_tables, replicated_block_pages);
@@ -1549,9 +1581,8 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
   query_input.device_tensors_ready = false;
   normalize_draft_decode_positions(query_input);
   ModelInputParams& input_params = query_input.input_params;
-  // DFlash-family drafts are pure full-attention models. The copied target
-  // input may belong to a hybrid model, so discard its recurrent-cache state
-  // before rebuilding the draft query geometry.
+  // The copied target input may contain recurrent-cache state. Discard it
+  // before rebuilding the draft's query geometry and paging.
   dflash_detail::reset_draft_model_metadata(input_params);
   input_params.embedding.input_embedding = torch::Tensor();
   if (!input.json_object_states.empty() ||
@@ -1571,7 +1602,11 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
 
   const int32_t query_width = draft_decode_options_.query_width_;
   const bool use_block_parallel_rows = uses_block_parallel_draft_decode();
-  const auto decode_context = make_decode_batch_context(query_input);
+  if (draft_swa_cache_enabled_) {
+    input_params.uses_windowed_kv_cache = true;
+  }
+  const auto decode_context =
+      make_decode_batch_context(query_input, draft_swa_cache_enabled_);
   if (use_block_parallel_rows) {
     CHECK(decode_context.model_managed_multiblock);
   }
@@ -1609,6 +1644,10 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
   input_params.execution_batch.set_scheduled_tokens(std::vector<int32_t>(
       static_cast<size_t>(num_sequences_query), query_width));
   scale_speculative_parallel_token_counts(input_params, query_width);
+  if (draft_swa_cache_enabled_) {
+    input_params.attention.host.block_tables =
+        input_params.host_block_tables.at(BlockType::SWA);
+  }
   input_params.attention.rebuild_device_buffer(device_);
 
   auto& sampling = query_input.sampling_params;
@@ -1767,8 +1806,12 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
   }
   const ForwardInput& draft_input =
       processed_draft_input.has_value() ? *processed_draft_input : input;
-  std::vector<int64_t> accepted_idxes = build_accepted_context_rows(
-      draft_input, accepted_tokens, options_.block_size(), buf);
+  std::vector<int64_t> accepted_idxes =
+      build_accepted_context_rows(draft_input,
+                                  accepted_tokens,
+                                  options_.block_size(),
+                                  buf,
+                                  draft_swa_cache_enabled_);
   torch::TensorOptions host_index_options = torch::TensorOptions()
                                                 .dtype(torch::kLong)
                                                 .device(torch::kCPU)

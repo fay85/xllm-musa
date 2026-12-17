@@ -148,6 +148,14 @@ constexpr uint32_t TIMEOUT_MS = 60000;  // millisecond
 
 namespace {
 
+int64_t embedding_block_count(const KVCacheCapacity& capacity,
+                              const ModelArgs& args) {
+  return util::is_deepseek_v4_model_type(args.model_type()) &&
+                 capacity.swa_count() > 0
+             ? capacity.swa_count()
+             : capacity.n_blocks();
+}
+
 void log_worker_cache_shapes(const std::vector<KVCache>& caches,
                              const KVCacheCreateOptions& options,
                              int32_t worker_rank,
@@ -699,6 +707,7 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
 
   KVCacheCreateOptions create_options;
   create_options.device(device_)
+      .kv_block_type(layout_options.kv_block_type())
       .dtype(dtype_)
       .ssm_dtype(ssm_dtype)
       .num_layers(num_layers)
@@ -719,7 +728,9 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .block_size(options_.block_size())
       .head_dim(args.head_dim())
       .index_head_dim(std::max(args.index_head_dim(), 1))
-      .window_size(std::max(args.window_size(), 1))
+      .window_size(layout_options.kv_block_type() == BlockType::SWA
+                       ? args.sliding_window()
+                       : std::max(args.window_size(), 1))
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
 #if defined(USE_NPU)
@@ -1176,20 +1187,17 @@ CacheBlockCounts WorkerImpl::allocated_hbm_blocks(
     }
   };
   for (const KVCache& cache : kv_caches_) {
-    for (const auto& [role, tensor] :
-         cache.get_block_type_tensors(BlockType::KV)) {
-      const int64_t pages =
-          shape.has_grouped_cache_layout()
-              ? 1
-              : physical_rows_per_resource(role,
-                                           shape.replicated_block_pages(),
-                                           /*ssm_checkpoint_stride=*/1);
-      CHECK_EQ(tensor.size(0) % pages, 0);
-      add(BlockType::KV, tensor.size(0) / pages);
-    }
-    const auto swa = cache.get_swa_cache();
-    if (swa.defined() && swa.numel() > 0) {
-      add(BlockType::SWA, swa.size(0));
+    for (const BlockType type : {BlockType::KV, BlockType::SWA}) {
+      for (const auto& [role, tensor] : cache.get_block_type_tensors(type)) {
+        const int64_t pages =
+            shape.has_grouped_cache_layout()
+                ? 1
+                : physical_rows_per_resource(role,
+                                             shape.replicated_block_pages(),
+                                             /*ssm_checkpoint_stride=*/1);
+        CHECK_EQ(tensor.size(0) % pages, 0);
+        add(type, tensor.size(0) / pages);
+      }
     }
     const auto conv = cache.get_conv_cache();
     if (conv.defined() && conv.numel() > 0) {
@@ -3317,8 +3325,8 @@ CacheBlockCounts WorkerImpl::probe_cache_capacity() {
       !SpeculativeConfig::is_suffix_algorithm(
           options_.speculative_algorithm())) {
     const KVCacheCapacity& capacity = *profiled_cache_capacity_;
-    const int64_t embedding_blocks =
-        capacity.swa_count() > 0 ? capacity.swa_count() : capacity.n_blocks();
+    const int64_t embedding_blocks = embedding_block_count(
+        capacity, cache_layout_worker().context_.get_model_args());
     counts.emplace(BlockType::EMBEDDING, embedding_blocks);
   }
   return counts;
@@ -3336,15 +3344,14 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
   if (!capacity.set_block_counts(cache_blocks)) {
     return {};
   }
+  const WorkerImpl& owner = cache_layout_worker();
+  const ModelArgs& args = owner.context_.get_model_args();
   const auto embedding = hbm.find(BlockType::EMBEDDING);
   if (embedding != hbm.end() &&
-      embedding->second != (capacity.swa_count() > 0 ? capacity.swa_count()
-                                                     : capacity.n_blocks())) {
+      embedding->second != embedding_block_count(capacity, args)) {
     return {};
   }
-  const WorkerImpl& owner = cache_layout_worker();
   const KVCacheShape shape = owner.make_cache_shape(capacity);
-  const ModelArgs& args = owner.context_.get_model_args();
   const int32_t kv_split = parallel_args_.kv_split_size_effective();
   if (shape.has_grouped_cache_layout()) {
     CHECK_EQ(kv_split, 1) << "DSV4 grouped cache does not support KV split.";
@@ -3397,8 +3404,8 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
   result.ok = success;
   if (success) {
     result.hbm = owner.allocated_hbm_blocks(shape);
-    const CacheBlockCounts embedding_blocks = allocated_embedding_blocks();
-    result.hbm.insert(embedding_blocks.begin(), embedding_blocks.end());
+    const CacheBlockCounts auxiliary_blocks = allocated_auxiliary_blocks(shape);
+    result.hbm.insert(auxiliary_blocks.begin(), auxiliary_blocks.end());
     const auto transfer = owner.get_hierarchy_kv_cache_transfer();
     if (transfer != nullptr) {
       result.host = transfer->host_block_counts();

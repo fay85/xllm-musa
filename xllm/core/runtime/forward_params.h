@@ -278,8 +278,7 @@ inline bool shares_kv_device_block_table(const ModelInputParams& source) {
   const TypedBlockTables& src_tables = source.device_block_tables.empty()
                                            ? source.host_block_tables
                                            : source.device_block_tables;
-  return !src_tables.contains(BlockType::SWA) &&
-         src_tables.contains(BlockType::KV) &&
+  return src_tables.contains(BlockType::KV) &&
          source.attention.device.block_tables.defined() &&
          source.attention.device.block_tables.is_same(
              src_tables.at(BlockType::KV));

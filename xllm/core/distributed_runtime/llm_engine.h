@@ -24,6 +24,7 @@ limitations under the License.
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -147,7 +148,7 @@ class LLMEngine : public Engine {
   void setup_workers(const runtime::Options& options);
   bool init_model(MasterStatus master_status = MasterStatus::WAKEUP);
   void init_eplb_manager();
-  bool initialize_kv_cache();
+  bool initialize_kv_cache(int32_t swa_window_size = 0);
   std::vector<ForwardInput> prepare_inputs(std::vector<Batch>& batch);
   ForwardInput prepare_dp_group_input(uint32_t dp_rank, Batch& batch);
   // Fill the shared DP metadata (parallel.dp_global_*) from the per-rank

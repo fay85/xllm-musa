@@ -59,6 +59,7 @@ IndexedKVCacheImpl::IndexedKVCacheImpl(
     const KVCacheCreateOptions& create_options)
     : IndexedKVCacheImpl(
           create_indexed_kv_cache_tensors(kv_cache_shape, create_options)) {
+  kv_block_type_ = create_options.kv_block_type();
   key_cache_shape_ = kv_cache_shape.key_cache_shape();
   if (kv_cache_shape.has_value_cache_shape()) {
     value_cache_shape_ = kv_cache_shape.value_cache_shape();
@@ -187,7 +188,7 @@ std::optional<torch::Tensor> IndexedKVCacheImpl::get_indexer_cache_scale()
 BlockTypeTensorMap IndexedKVCacheImpl::get_block_type_tensors(
     BlockType type) const {
   BlockTypeTensorMap tensor_map = KVCacheImpl::get_block_type_tensors(type);
-  if (type != BlockType::KV) {
+  if (type != kv_block_type_) {
     return tensor_map;
   }
   if (index_cache_.defined() && index_cache_.numel() > 0) {

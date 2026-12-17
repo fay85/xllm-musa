@@ -28,7 +28,6 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/runtime/prefill_layerwise_eligibility.h"
 #include "llm_engine.h"
 #include "util/utils.h"
@@ -133,6 +132,10 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache() {
         << "DeepSeek-V4.1 speculative decoding requires DSpark.";
   }
 
+  if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
+    return engine_->initialize_kv_cache(
+        draft_engine_ ? draft_engine_->model_args().sliding_window() : 0);
+  }
   return engine_->initialize_kv_cache();
 }
 

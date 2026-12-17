@@ -960,6 +960,50 @@ int64_t estimate_layerwise_split_block_count(
                                      additional_block_bytes);
 }
 
+int64_t count_swa_layers(const ModelArgs& args) {
+  const auto& layer_types = args.layer_types();
+  if (layer_types.empty()) {
+    return args.use_sliding_window() ? args.n_layers() : 0;
+  }
+  return std::count(
+      layer_types.begin(), layer_types.end(), "sliding_attention");
+}
+
+void init_glm5_next_counts(const ModelArgs& args,
+                           const KVCacheEstimateOptions& options,
+                           KVCacheCapacity& target,
+                           KVCacheCapacity& draft) {
+  const int64_t swa_layers = count_swa_layers(args);
+  if (swa_layers == 0) {
+    return;
+  }
+  CHECK_LE(swa_layers, draft.num_full_attention_layers());
+  draft.num_swa_layers(swa_layers)
+      .num_full_attention_layers(draft.num_full_attention_layers() -
+                                 swa_layers);
+  const int64_t window_size = args.sliding_window();
+  CHECK_GT(window_size, 0) << "Sliding attention requires a positive window";
+  CHECK_GT(options.block_size, 0);
+  CHECK_GT(options.max_seqs_per_batch, 0);
+  const int64_t block_span =
+      options.block_size * draft.replicated_block_pages();
+  const int64_t query_width = options.num_speculative_tokens + 1;
+  const int64_t lookahead_span = 3 * query_width - 1;
+  const int64_t covered_blocks =
+      get_swa_blocks_per_seq(window_size + lookahead_span - 1, block_span);
+  const int64_t burst_blocks = util::ceil_div<int64_t>(
+      std::max<int64_t>(options.max_tokens_per_batch, 0), block_span);
+  const int64_t max_live_sequences =
+      target.linear_cache_size_in_bytes() > 0
+          ? std::min(options.max_seqs_per_batch,
+                     target.num_linear_state_blocks())
+          : options.max_seqs_per_batch;
+  constexpr int64_t kGuardBlocks = 2;
+  target.swa_block_size(block_span)
+      .swa_count((covered_blocks + 1) * max_live_sequences + burst_blocks +
+                 kGuardBlocks);
+}
+
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options) {
@@ -1094,9 +1138,15 @@ estimate_speculative_full_attention_block_cost(
   const int64_t target_full_attention_layers =
       std::max<int64_t>(target_kv_cache_cap.num_full_attention_layers(), 1);
   // Draft model has no linear-attention layers in the current MTP/Eagle path.
-  const int64_t draft_full_attention_layers = draft_kv_cache_cap.n_layers();
+  const int64_t draft_full_attention_layers =
+      draft_kv_cache_cap.num_swa_layers() > 0
+          ? draft_kv_cache_cap.num_full_attention_layers()
+          : draft_kv_cache_cap.n_layers();
 
   SpeculativeFullAttentionBlockCost cost;
+  cost.draft_swa_block_size_in_bytes =
+      block_size * draft_kv_cache_cap.num_swa_layers() *
+      (draft_kv_cache_cap.slot_size() + draft_kv_cache_cap.scale_slot_size());
   // The index term uses index_block_size() (block units), matching
   // standard_full_cache_block_size_in_bytes and the pre-extraction engine
   // formula: in compressed-tail layouts the block value is
@@ -1240,19 +1290,22 @@ PrefillLayerwiseSpecPlan prefill_layerwise_blocks_with_draft(
       cost.draft_full_attention_block_size_in_bytes;
   const int64_t combined_device_block_bytes =
       target_device_block_bytes + draft_device_block_bytes;
+  const int64_t window_bytes = target_capacity.swa_count() *
+                               draft_replicated_block_pages *
+                               cost.draft_swa_block_size_in_bytes;
   CHECK_GT(combined_device_block_bytes, 0)
       << "target_device_block_bytes=" << target_device_block_bytes
       << ", draft_device_block_bytes=" << draft_device_block_bytes;
   const int64_t available_device_bytes =
       target_capacity.cache_size_in_bytes() -
-      target_capacity.linear_cache_size_in_bytes();
+      target_capacity.linear_cache_size_in_bytes() - window_bytes;
   CHECK_GT(available_device_bytes, 0)
       << "No Device memory left for target/draft KV cache.";
   const int64_t n_blocks =
       std::min(target_capacity.n_blocks(),
                available_device_bytes / combined_device_block_bytes);
   return {n_blocks,
-          target_capacity.linear_cache_size_in_bytes() +
+          target_capacity.linear_cache_size_in_bytes() + window_bytes +
               n_blocks * combined_device_block_bytes};
 }
 

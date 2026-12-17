@@ -202,3 +202,9 @@ def test_dflash2_window_matches_fia_band(device: torch.device, lengths: list[int
         scale=128**-0.5,
     )[0]
     torch.testing.assert_close(output.cpu().float(), reference.cpu().float(), atol=0.004, rtol=0.02)
+    if max(starts[::width]) >= 128:
+        for index, start in enumerate(starts[::width]):
+            table[index * width : (index + 1) * width, : start // 128] = -1
+        output.fill_(float("nan"))
+        torch.ops.xllm_ops.x_flash_attention_decode_out(*inputs, 128**-0.5, output)
+        torch.testing.assert_close(output.cpu().float(), reference.cpu().float(), atol=0.004, rtol=0.02)

@@ -25,6 +25,16 @@ namespace {
 torch::Tensor map_cache_slots(const DraftCacheBlockTable& block_table,
                               const torch::Tensor& positions,
                               int64_t block_size) {
+  if (block_table.is_logical_swa) {
+    const torch::Tensor valid = positions.ge(0).logical_and(
+        positions.lt(block_table.blocks.size(1) * block_size));
+    const torch::Tensor slots = speculative::map_positions_to_cache_slots(
+        block_table.blocks,
+        positions.masked_fill(valid.logical_not(), 0),
+        block_size);
+    return slots.masked_fill(
+        valid.flatten().logical_not().logical_or(slots.lt(0)), -1);
+  }
   if (block_table.is_circular) {
     CHECK_GT(block_table.blocks.size(1), 0);
     return speculative::map_positions_to_cache_slots(
@@ -42,8 +52,11 @@ DraftCacheBlockTable prepare_draft_cache_block_table(
     const torch::Tensor& block_table,
     const TypedBlockTables& typed_block_tables,
     int64_t num_sequences,
-    const torch::Device& device) {
+    const torch::Device& device,
+    bool use_logical_swa) {
   const torch::Tensor* swa_table = typed_block_tables.find(BlockType::SWA);
+  CHECK(!use_logical_swa || (swa_table != nullptr && swa_table->defined()))
+      << "SWA table is missing";
   if (swa_table == nullptr || !swa_table->defined()) {
     return {block_table, false};
   }
@@ -54,13 +67,13 @@ DraftCacheBlockTable prepare_draft_cache_block_table(
   CHECK_GE(table.size(0), num_sequences);
   torch::Tensor blocks = table.slice(0, 0, num_sequences);
   if (blocks.device() == device) {
-    return {blocks, true};
+    return {blocks, !use_logical_swa, use_logical_swa};
   }
   CHECK(blocks.device().is_cpu());
   torch::Tensor pinned_blocks = torch::empty(
       blocks.sizes(), blocks.options().pinned_memory(!device.is_cpu()));
   pinned_blocks.copy_(blocks);
-  return {pinned_blocks.to(device, true), true};
+  return {pinned_blocks.to(device, true), !use_logical_swa, use_logical_swa};
 }
 
 ContextKvInputs prepare_context_kv(const torch::Tensor& accepted_tokens,

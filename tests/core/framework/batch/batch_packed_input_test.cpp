@@ -494,6 +494,38 @@ TEST(BatchPackedInputTest, TypedBlockTablesRoundTripsAllFourBlockTypes) {
                            torch::tensor({7, 8}, torch::kInt32)));
   EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
                            torch::tensor({3, 4}, torch::kInt32)));
+  // Auxiliary SWA must not hide the target's selected KV table in transport.
+  input.input_params.attention.host.block_tables = kv;
+  input.input_params.attention.device.block_tables = kv;
+  ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
+  packed_proto_to_forward_input(
+      packed_input, lazy_input, torch::Device(torch::kCPU), nullptr);
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
+      lazy_input,
+      torch::Device(torch::kCPU),
+      torch::kFloat32,
+      unpacked_input,
+      /*materialize_device_buffer=*/false));
+  EXPECT_TRUE(unpacked_input.input_params.attention.host.block_tables.is_same(
+      unpacked_input.input_params.host_block_tables.at(BlockType::KV)));
+  EXPECT_TRUE(torch::equal(
+      unpacked_input.input_params.host_block_tables.at(BlockType::SWA), swa));
+
+  // A model-owned placeholder is not a selection of the typed KV table.
+  input.input_params.attention.host.block_tables = torch::Tensor();
+  input.input_params.attention.device.block_tables =
+      torch::zeros({1, 1}, torch::kInt32);
+  ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
+  packed_proto_to_forward_input(
+      packed_input, lazy_input, torch::Device(torch::kCPU), nullptr);
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
+      lazy_input,
+      torch::Device(torch::kCPU),
+      torch::kFloat32,
+      unpacked_input,
+      /*materialize_device_buffer=*/false));
+  EXPECT_FALSE(
+      unpacked_input.input_params.attention.host.block_tables.defined());
 }
 
 TEST(BatchPackedInputTest, TypedBlockTablesEnforcesSSOTAndOwnershipInvariants) {
@@ -538,6 +570,10 @@ TEST(BatchPackedInputTest, TypedBlockTablesEnforcesSSOTAndOwnershipInvariants) {
 
   // to(device) shares attention.device.block_tables with
   // device_block_tables[KV] and keeps host_block_tables zero-copy on CPU.
+  // An auxiliary SWA table must not disable sharing the target's KV table.
+  params.host_block_tables.set(
+      BlockType::SWA, torch::tensor({{-1, 5}, {-1, 6}}, torch::kInt32));
+  EXPECT_TRUE(detail::shares_kv_device_block_table(params));
   ModelInputParams moved = params.to(torch::Device(torch::kCPU));
   EXPECT_TRUE(moved.host_block_tables.at(BlockType::KV).is_same(kv));
   EXPECT_TRUE(moved.attention.device.block_tables.is_same(

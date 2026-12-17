@@ -133,6 +133,8 @@ class PyAttentionMetadataView final {
   bool is_spec_verify() const;
   bool keep_cp_aux_in_gather_order() const;
   bool use_dflash_proposal_attention() const;
+  int64_t block_query_width() const;
+  bool uses_windowed_kv_cache() const;
   bool is_dummy() const;
   // Rows per logical sequence of a NON-expanded spec-verify batch (1 = plain
   // decode / expanded verify). Exported so the graph runner can key and admit
@@ -175,6 +177,7 @@ class PyAttentionMetadataView final {
   int64_t dsa_graph_block_table_cols_ = 0;
   bool dsa_graph_mode_ = false;
   bool keep_cp_aux_in_gather_order_ = false;
+  bool uses_windowed_kv_cache_ = false;
 };
 
 }  // namespace xllm

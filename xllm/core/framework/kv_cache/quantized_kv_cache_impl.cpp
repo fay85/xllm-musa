@@ -29,7 +29,9 @@ QuantizedKVCacheImpl::QuantizedKVCacheImpl(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& create_options)
     : QuantizedKVCacheImpl(
-          create_quantized_kv_cache_tensors(kv_cache_shape, create_options)) {}
+          create_quantized_kv_cache_tensors(kv_cache_shape, create_options)) {
+  kv_block_type_ = create_options.kv_block_type();
+}
 
 std::optional<torch::Tensor> QuantizedKVCacheImpl::get_k_cache_scale() const {
   if (!key_cache_scale_.defined() || key_cache_scale_.numel() == 0) {

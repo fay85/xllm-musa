@@ -722,6 +722,48 @@ TEST(DecodeInputBuilderTest, MultiBlockDraftSingleRowPerSeq) {
             std::vector<int32_t>({13, 14, 15}));
 }
 
+TEST(DecodeInputBuilderTest, KeepsIndependentSwaBesideTargetPaging) {
+  constexpr int32_t kBlockSize = 128;
+  const torch::Tensor target_table = torch::tensor({{20, 21, 22}}, torch::kInt);
+  const torch::Tensor draft_table = torch::tensor({{-1, 3, 7}}, torch::kInt);
+  ForwardInput input = make_forward_input(torch::Tensor(),
+                                          torch::tensor({257}, torch::kInt),
+                                          target_table,
+                                          to_layout_seq_lens({258}));
+  input.input_params.host_block_tables.set(BlockType::KV, target_table);
+  input.input_params.host_block_tables.set(BlockType::SWA, draft_table);
+  const DecodeBatchContext context = make_decode_batch_context(input);
+  EXPECT_FALSE(context.model_managed_multiblock);
+  DecodeBuildBuffers buffers;
+  DecodeTokenInput token;
+  token.req_id = 0;
+  token.append_token = false;
+  token.append_block_table = true;
+  token.append_q_len_one = true;
+  append_decode_token(context, token, kBlockSize, buffers);
+  EXPECT_EQ(buffers.out_new_cache_slots, std::vector<int32_t>({2817}));
+  EXPECT_EQ(buffers.out_paged_kv_indices, std::vector<int32_t>({20, 21, 22}));
+
+  update_decode_attention_metadata(input.input_params,
+                                   buffers,
+                                   /*q_max_seq_len=*/1,
+                                   /*update_block_tables=*/true);
+  EXPECT_TRUE(torch::equal(input.input_params.attention.host.block_tables,
+                           target_table));
+  EXPECT_TRUE(torch::equal(
+      input.input_params.host_block_tables.at(BlockType::SWA), draft_table));
+
+  const DecodeBatchContext swa_context =
+      make_decode_batch_context(input, /*logical_swa=*/true);
+  EXPECT_TRUE(swa_context.model_managed_multiblock);
+  DecodeBuildBuffers swa_buffers;
+  append_decode_token(swa_context, token, kBlockSize, swa_buffers);
+  EXPECT_EQ(swa_buffers.out_new_cache_slots, std::vector<int32_t>({897}));
+  EXPECT_TRUE(torch::equal(input.input_params.attention.host.block_tables,
+                           target_table));
+  EXPECT_FALSE(swa_buffers.out_typed_block_tables.contains(BlockType::KV));
+}
+
 TEST(DecodeInputBuilderTest, ExportsRowPagingForWrappedMultiBlockQueries) {
   constexpr int32_t kQueryWidth = 4;
   constexpr int32_t kBlockSize = 128;

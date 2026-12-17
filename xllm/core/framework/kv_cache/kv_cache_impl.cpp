@@ -37,15 +37,17 @@ void KVCacheImpl::create_host_tensor(const std::vector<int64_t>& dims,
   }
 }
 
-KVCacheImpl::KVCacheImpl(const KVCacheTensors& tensors)
-    : key_cache_(tensors.key_cache),
+KVCacheImpl::KVCacheImpl(const KVCacheTensors& tensors, BlockType kv_block_type)
+    : kv_block_type_(kv_block_type),
+      key_cache_(tensors.key_cache),
       value_cache_(tensors.value_cache),
       key_cache_shape_(get_tensor_shape(tensors.key_cache)),
       value_cache_shape_(get_tensor_shape(tensors.value_cache)) {}
 
 KVCacheImpl::KVCacheImpl(const KVCacheShape& kv_cache_shape,
                          const KVCacheCreateOptions& create_options)
-    : KVCacheImpl(create_kv_cache_tensors(kv_cache_shape, create_options)) {
+    : KVCacheImpl(create_kv_cache_tensors(kv_cache_shape, create_options),
+                  create_options.kv_block_type()) {
   key_cache_shape_ = kv_cache_shape.key_cache_shape();
   if (kv_cache_shape.has_value_cache_shape()) {
     value_cache_shape_ = kv_cache_shape.value_cache_shape();
@@ -154,13 +156,13 @@ std::vector<KVCacheTensor> KVCacheImpl::get_cache_tensors() const {
     }
   };
 
-  add_tensor(KVCacheTensorRole::KEY, get_k_cache(), BlockType::KV);
-  add_tensor(KVCacheTensorRole::VALUE, get_v_cache(), BlockType::KV);
-  add_tensor(KVCacheTensorRole::INDEX, get_index_cache(), BlockType::KV);
+  add_tensor(KVCacheTensorRole::KEY, get_k_cache(), kv_block_type_);
+  add_tensor(KVCacheTensorRole::VALUE, get_v_cache(), kv_block_type_);
+  add_tensor(KVCacheTensorRole::INDEX, get_index_cache(), kv_block_type_);
   const auto index_scale = get_indexer_cache_scale();
   if (index_scale.has_value()) {
     add_tensor(
-        KVCacheTensorRole::INDEX_SCALE, index_scale.value(), BlockType::KV);
+        KVCacheTensorRole::INDEX_SCALE, index_scale.value(), kv_block_type_);
   }
   add_tensor(
       KVCacheTensorRole::KPOOL_TAIL, get_kpool_tail(), BlockType::LINEAR);
@@ -168,19 +170,19 @@ std::vector<KVCacheTensor> KVCacheImpl::get_cache_tensors() const {
   add_tensor(KVCacheTensorRole::SSM, get_ssm_cache(), BlockType::LINEAR);
   const auto key_scale = get_k_cache_scale();
   if (key_scale.has_value()) {
-    add_tensor(KVCacheTensorRole::KEY_SCALE, key_scale.value(), BlockType::KV);
+    add_tensor(KVCacheTensorRole::KEY_SCALE, key_scale.value(), kv_block_type_);
   }
   const auto value_scale = get_v_cache_scale();
   if (value_scale.has_value()) {
     add_tensor(
-        KVCacheTensorRole::VALUE_SCALE, value_scale.value(), BlockType::KV);
+        KVCacheTensorRole::VALUE_SCALE, value_scale.value(), kv_block_type_);
   }
   return tensors;
 }
 
 BlockTypeTensorMap KVCacheImpl::get_block_type_tensors(BlockType type) const {
   BlockTypeTensorMap tensor_map;
-  if (type != BlockType::KV) {
+  if (type != kv_block_type_) {
     return tensor_map;
   }
   if (key_cache_.defined() && key_cache_.numel() > 0) {

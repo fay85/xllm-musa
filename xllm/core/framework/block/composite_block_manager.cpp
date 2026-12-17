@@ -239,10 +239,6 @@ CompositeBlockManager::CompositeBlockManager(LeafMap leaves,
   if (has_prefix_leaf(BlockType::SWA) && !has_prefix_leaf(BlockType::KV)) {
     LOG(FATAL) << "SWA prefix cache requires a KV leaf";
   }
-  if (has_prefix_leaf(BlockType::KV) && has_leaf(BlockType::SWA)) {
-    CHECK(!has_prefix_leaf(BlockType::LINEAR))
-        << "SWA+KV must not carry a LINEAR prefix leaf yet";
-  }
 }
 
 bool CompositeBlockManager::has_leaf(BlockType type) const {

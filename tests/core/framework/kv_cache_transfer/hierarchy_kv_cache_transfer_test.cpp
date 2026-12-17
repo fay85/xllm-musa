@@ -1002,7 +1002,8 @@ MixedTransferFixture create_mixed_kv_transfer_fixture(
     int64_t target_layers,
     int64_t draft_layers,
     int64_t num_blocks,
-    bool restore_owner) {
+    bool restore_owner,
+    bool independent_window = false) {
   KVCacheCapacity capacity;
   capacity.n_blocks(num_blocks).block_size(4);
 
@@ -1026,12 +1027,17 @@ MixedTransferFixture create_mixed_kv_transfer_fixture(
       .n_heads(2)
       .n_kv_heads(1)
       .head_dim(8);
+  if (independent_window) {
+    capacity.n_blocks(3).swa_count(3).has_kv_cache(false);
+  }
   const KVCacheShape draft_shape(capacity, draft_args, /*world_size=*/1);
-  KVCacheCreateOptions draft_options;
+  KVCacheCreateOptions draft_options =
+      get_kv_cache_create_options(draft_args, draft_shape, true);
   draft_options.device(device.unwrap())
       .dtype(torch::kFloat32)
       .num_layers(draft_layers)
       .block_size(4)
+      .window_size(independent_window ? 8 : 0)
       .model_type("test_model");
 
   MixedTransferFixture fixture;
@@ -1043,6 +1049,9 @@ MixedTransferFixture create_mixed_kv_transfer_fixture(
       make_canonical_options("mixed-h2h-h2d");
   transfer_options.host_block_counts({{BlockType::KV, 16}})
       .layers_wise_copy_batchs(2);
+  if (independent_window) {
+    transfer_options.host_block_counts().emplace(BlockType::SWA, 5);
+  }
   fixture.transfer = std::make_unique<HierarchyKVCacheTransfer>(
       transfer_options, device.unwrap());
 
@@ -1073,6 +1082,45 @@ MixedTransferFixture create_mixed_kv_transfer_fixture(
 
   CHECK(fixture.transfer->finalize_registration());
   return fixture;
+}
+
+TEST(HierarchyKVCacheTransferTest, IndependentWindowUsesSeparateHostSlots) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP();
+  }
+  Device device(0);
+  device.set_device();
+  device.init_device_context();
+  std::unique_ptr<Stream> stream = device.current_stream();
+  auto fixture = create_mixed_kv_transfer_fixture(
+      device, stream.get(), 2, 1, 7, true, true);
+  EXPECT_EQ(fixture.transfer->host_block_counts(),
+            (CacheBlockCounts{{BlockType::KV, 16}, {BlockType::SWA, 5}}));
+  const auto tensors =
+      transfer_tensors(fixture.draft_caches.front(), BlockType::SWA);
+  ASSERT_EQ(tensors.size(), 2u);
+  for (const auto& [role, tensor] : tensors) {
+    tensor[1].fill_(7);
+    tensor[2].zero_();
+  }
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  BlockTransferInfo offload(1, 4);
+  offload.block_type = BlockType::SWA;
+  offload.transfer_type = TransferType::D2H;
+  ASSERT_EQ(fixture.transfer->transfer_kv_blocks(41, {offload}), 1u);
+  BlockTransferInfo load(4, 2);
+  load.block_type = BlockType::SWA;
+  load.transfer_type = TransferType::H2D;
+  ASSERT_EQ(fixture.transfer->transfer_kv_blocks(42, {load}), 1u);
+  ModelInputParams params;
+  params.meta.batch_id = 42;
+  params.meta.requires_host_restore = true;
+  fixture.transfer->set_layer_synchronizer(params);
+  ASSERT_TRUE(params.synchronize_draft_layer());
+  ASSERT_EQ(device.synchronize_default_stream(), 0);
+  for (const auto& [role, tensor] : tensors) {
+    EXPECT_TRUE(torch::equal(tensor[1], tensor[2]));
+  }
 }
 
 TEST(HierarchyKVCacheTransferTest, MixedH2HAndH2DRoundTripForSharedBlockType) {

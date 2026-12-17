@@ -2893,8 +2893,16 @@ bool DisaggPDScheduler::decode_recv_first_generation(
             sequence->kv_state().blocks(block_type.value());
         size_t local_begin = 0;
         if (block_type.value() == BlockType::SWA &&
-            mapping.remote_ids.size() < blocks.size()) {
+            mapping.remote_ids.size() <= blocks.size()) {
           local_begin = blocks.size() - mapping.remote_ids.size();
+          const size_t source_begin = local_begin;
+          while (local_begin < blocks.size() &&
+                 !blocks[local_begin].is_valid()) {
+            ++local_begin;
+          }
+          mapping.remote_ids.erase(
+              mapping.remote_ids.begin(),
+              mapping.remote_ids.begin() + (local_begin - source_begin));
         }
         mapping.local_ids.reserve(blocks.size() - local_begin);
         for (size_t index = local_begin; index < blocks.size(); ++index) {

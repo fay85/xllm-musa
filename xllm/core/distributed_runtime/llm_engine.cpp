@@ -353,7 +353,7 @@ bool LLMEngine::init_model(MasterStatus master_status) {
   return true;
 }
 
-bool LLMEngine::initialize_kv_cache() {
+bool LLMEngine::initialize_kv_cache(int32_t swa_window_size) {
   const CacheBlockCounts hbm = profile_worker_cache(worker_clients_);
   const int32_t kv_split =
       ParallelConfig::get_instance().kv_split_size_effective();
@@ -395,6 +395,9 @@ bool LLMEngine::initialize_kv_cache() {
       .server_idx(options_.server_idx())
       .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)
       .enable_schedule_overlap(options_.enable_schedule_overlap());
+  if (hbm.contains(BlockType::SWA) && swa_window_size > 0) {
+    block_options.sliding_window_size(static_cast<uint32_t>(swa_window_size));
+  }
   configure_device_block_manager(block_options, options_, args_, hbm);
   kv_cache_manager_ = make_cache_manager(
       std::move(block_options), host_cache_topology_, host_by_rank);

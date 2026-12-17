@@ -34,7 +34,7 @@ cc_test(
 if(USE_NPU)
   cc_test(
     NAME mooncake_embedding_transfer_test
-    TIMEOUT 60
+    GROUPED
     SRCS mooncake_embedding_transfer_test.cpp
     DEPS :mooncake_embedding_transfer :platform :util :xllm_server GTest::gtest_main
   )
@@ -42,5 +42,7 @@ if(USE_NPU)
     # The shared engine also links the KV transfer targets.
     target_link_libraries(mooncake_embedding_transfer_test PRIVATE
       "$<LINK_GROUP:RESCAN,xllm_server>")
+    set_tests_properties(mooncake_embedding_transfer_test
+      PROPERTIES RESOURCE_LOCK mooncake_transfer_engine)
   endif()
 endif()

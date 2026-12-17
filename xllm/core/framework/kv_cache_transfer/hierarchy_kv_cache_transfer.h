@@ -177,6 +177,7 @@ class HierarchyKVCacheTransfer final {
     std::string store_key_component;
   };
 
+  HostCachePlan scheduler_host_plan() const;
   std::vector<HostKVGroupLayout> plan_host_kv_groups(
       CacheDomain* domain,
       int32_t* next_group_id) const;

@@ -64,6 +64,7 @@ class MUSAHostMemoryRegion;
 #endif
 
 struct KVCacheCreateOptions {
+  PROPERTY(BlockType, kv_block_type) = BlockType::KV;
   PROPERTY(torch::Device, device) = torch::Device(torch::kCPU);
   // kvcache dtype for key/value cache, index cache
   PROPERTY(torch::ScalarType, dtype) = torch::kBFloat16;
