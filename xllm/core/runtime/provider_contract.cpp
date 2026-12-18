@@ -298,7 +298,9 @@ std::vector<std::string> api_features_for_backend(const std::string& backend) {
   switch (static_cast<EngineType::Value>(engine_type)) {
     case EngineType::VLM:
     case EngineType::VLMSSM:
-      return {"chat_completions", "multimodal_chat_completions"};
+      return {"chat_completions",
+              "multimodal_chat_completions",
+              kMultimodalPreprocessApiFeature};
     case EngineType::DIT:
       return {"image_generation",
               "audio_generation",
@@ -1055,10 +1057,6 @@ collect_native_provider_descriptor_config(
       SpeculativeConfig::get_instance().num_speculative_tokens() == 0 &&
       !has_linear_attention_layers(model_args)) {
     api_features->emplace_back("rerank_v2_ordered_prompt_v1");
-  }
-
-  if (*role == proto::ENGINE_ROLE_PREFILL && model_config.backend() == "vlm") {
-    api_features->emplace_back(kMultimodalPreprocessApiFeature);
   }
 
   ProviderDescriptorConfig config =

@@ -309,9 +309,8 @@ void VLMMaster::initialize_request_handling() {
       /*num_threads=*/options_.num_request_handling_threads(),
       /*cpu_binding=*/false,
       /*pool_name=*/"VLMMaster.request");
-  if (options_.enable_service_routing() &&
-      (options_.instance_role() == InstanceRole::ENCODER ||
-       options_.instance_role() == InstanceRole::PREFILL)) {
+  // Service selects preprocessing candidates independently of generation roles.
+  if (options_.enable_service_routing()) {
     preprocess_threadpool_ = std::make_unique<ThreadPool>(
         /*num_threads=*/16,
         /*cpu_binding=*/false,

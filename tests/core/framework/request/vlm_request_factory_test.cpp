@@ -1668,6 +1668,35 @@ TEST_F(TypedImageRequestTest,
   EXPECT_TRUE(output.finished_on_prefill_instance);
 }
 
+TEST_F(TypedImageRequestTest,
+       AggregatedConsumesPreparedMediaButDecodeRejectsIt) {
+  auto sp = params();
+  sp.decode_address.clear();
+  options_.enable_disagg_pd(false).instance_role(InstanceRole::DEFAULT);
+  ASSERT_FALSE(limiter_.is_limited());
+  CallbackCapture capture;
+  auto request = create_multimodal_prompt_request(
+      *factory_, prompt_, sp, std::nullopt, make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_TRUE(request->state().decode_address.empty());
+  EXPECT_EQ(request->state().mm_data.size(), prompt_.sources_size());
+  request.reset();
+
+  options_.enable_disagg_pd(true).instance_role(InstanceRole::DECODE);
+  ASSERT_FALSE(limiter_.is_limited());
+  CallbackCapture rejected;
+  EXPECT_EQ(create_multimodal_prompt_request(*factory_,
+                                             prompt_,
+                                             sp,
+                                             std::nullopt,
+                                             make_capture_callback(&rejected)),
+            nullptr);
+  ASSERT_TRUE(rejected.status.has_value());
+  EXPECT_EQ(rejected.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(limiter_.get_num_concurrent_requests(), 0);
+}
+
 TEST_F(TypedImageRequestTest, AcceptsDifferentCompatibleMetadataProvider) {
   auto other = prompt_;
   auto* provider = other.mutable_sources(0)->mutable_preprocessing_engine();

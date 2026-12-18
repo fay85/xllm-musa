@@ -370,13 +370,41 @@ TEST(ProviderContractTest, AggregatedReceiverPublishesEmbeddingReceive) {
     const auto config = collect_native_provider_descriptor_config(
         instance, engine, pool, &error);
     EXPECT_TRUE(config.has_value()) << error;
-    return config.has_value() &&
-           std::find(config->api_features.begin(),
+    if (!config.has_value()) {
+      return false;
+    }
+    EXPECT_NE(std::find(config->api_features.begin(),
+                        config->api_features.end(),
+                        kMultimodalPreprocessApiFeature),
+              config->api_features.end());
+    return std::find(config->api_features.begin(),
                      config->api_features.end(),
                      kEmbeddingReceiveApiFeature) != config->api_features.end();
   };
   EXPECT_FALSE(publishes_receive(/*pool_size=*/0));
   EXPECT_TRUE(publishes_receive(/*pool_size=*/64));
+}
+
+TEST(ProviderContractTest, VlmDecodeAdvertisesPreprocess) {
+  const ScopedProviderContractConfig scoped_config;
+  ModelConfig::get_instance().backend("vlm");
+  DisaggPDConfig::get_instance().enable_disagg_pd(true).kv_cache_transfer_mode(
+      "PUSH");
+  InstanceInfo instance = make_default_instance("DECODE");
+  instance.cluster_ids = {1};
+  const DescriptorEngine engine(/*model_type=*/"");
+  BlockManagerPool::Options options;
+  options.num_blocks(4).kv_block_size(128).enable_prefix_cache(false);
+  const BlockManagerPool pool(options);
+  std::string error;
+  const auto config =
+      collect_native_provider_descriptor_config(instance, engine, pool, &error);
+  ASSERT_TRUE(config.has_value()) << error;
+  EXPECT_EQ(config->role, proto::ENGINE_ROLE_DECODE);
+  EXPECT_NE(std::find(config->api_features.begin(),
+                      config->api_features.end(),
+                      kMultimodalPreprocessApiFeature),
+            config->api_features.end());
 }
 
 TEST(ProviderContractTest, EncoderRegistersByRoleWithoutKvCache) {

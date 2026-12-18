@@ -273,16 +273,14 @@ std::shared_ptr<Request> VLMRequestFactory::create_request(
       !sp.decode_address.empty();
   const bool receives_embeddings =
       has_remote_embeddings(input.embedding_receive);
-  // An aggregated instance consumes only Encoder outputs; it has no media
-  // preprocessing provider.
-  const bool aggregated_receiver =
-      !options_->enable_disagg_pd() &&
-      options_->instance_role() == InstanceRole::DEFAULT && receives_embeddings;
+  // Serving Preprocess does not make a Decode instance a prompt consumer.
+  const bool aggregated = !options_->enable_disagg_pd() &&
+                          options_->instance_role() == InstanceRole::DEFAULT;
   if (!options_->enable_service_routing() ||
-      (!remote_pd_prefill && !aggregated_receiver)) {
+      (!remote_pd_prefill && !aggregated)) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        "Multimodal prompts require VLM Prefill with "
-                        "disaggregated PD or Encoder outputs",
+                        "Multimodal prompts require a remote VLM Prefill "
+                        "or an aggregated VLM instance",
                         sp.service_request_id,
                         sp.source_xservice_addr);
     return nullptr;
