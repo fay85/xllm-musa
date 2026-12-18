@@ -66,7 +66,10 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
   std::vector<MooncakeReplicaTier> batch_query_tiers(
       const std::vector<std::string>& keys) override;
 
-  torch::Tensor get_blob(const std::string& key, size_t limit);
+  void enable_encoder_metrics(int32_t rank);
+  torch::Tensor get_blob(const std::string& key,
+                         size_t limit,
+                         const char*& result);
   void put_blob(const std::string& key, const torch::Tensor& bytes);
 
  private:
@@ -81,6 +84,7 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
   std::shared_ptr<mooncake::RealClient> client_ptr_;
   std::vector<StoreRegisteredRange> registered_ranges_;
   std::mutex blob_mutex_;
+  std::string encoder_rank_;
 };
 
 }  // namespace xllm

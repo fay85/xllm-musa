@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,10 +44,23 @@ class EncoderHostCache final {
   static size_t min_bytes();
   bool init_store(const MooncakeStoreBackendConfig& config);
   void attach_store(MooncakeStoreBackend* store) { store_ = store; }
-  torch::Tensor lookup(const XXH3Key& hash, uint32_t modality);
+  void report_capacity(int32_t rank,
+                       size_t contributed_bytes,
+                       bool owner,
+                       const std::string& protocol);
+  struct LookupInfo {
+    const char* host = "skipped";
+    const char* store = "skipped";
+    int64_t store_us = 0;
+    std::chrono::steady_clock::time_point store_start;
+  };
+  torch::Tensor lookup(const XXH3Key& hash,
+                       uint32_t modality,
+                       LookupInfo* info = nullptr);
   void insert(const XXH3Key& hash,
               uint32_t modality,
-              const torch::Tensor& embedding);
+              const torch::Tensor& embedding,
+              std::chrono::steady_clock::time_point* copied = nullptr);
 
  private:
   void lock_arena(bool acquire) const;
@@ -61,6 +75,8 @@ class EncoderHostCache final {
   std::unique_ptr<MooncakeStoreBackend> owned_store_;
   MooncakeStoreBackend* store_ = nullptr;
   std::mutex mutex_;
+  class Occupancy;
+  std::unique_ptr<Occupancy> occupancy_;
 };
 
 }  // namespace xllm

@@ -39,6 +39,18 @@ class EncoderCache final {
     }
   };
 
+  struct Stats {
+    uint64_t inserted = 0;
+    uint64_t existing = 0;
+    uint64_t oversized = 0;
+    uint64_t no_space = 0;
+    uint64_t evicted = 0;
+  };
+
+  const Stats& stats() const { return stats_; }
+  size_t used_bytes() const { return current_size_; }
+  size_t entries() const { return entries_.size(); }
+
   explicit EncoderCache(int64_t max_size, bool account_live = true);
 
   std::optional<torch::Tensor> lookup(const XXH3Key& hash,
@@ -63,6 +75,7 @@ class EncoderCache final {
   void touch(EntryMap::iterator it);
   void evict_until_fit(int64_t size);
 
+  Stats stats_;
   const bool account_live_;
   int64_t max_size_ = 0;
   int64_t current_size_ = 0;

@@ -25,9 +25,12 @@ limitations under the License.
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <string_view>
 #include <utility>
 
+#include "core/common/metrics.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend_internal.h"
+#include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
@@ -372,37 +375,83 @@ bool put_succeeded(int result) {
 
 }  // namespace internal
 
+void MooncakeStoreBackend::enable_encoder_metrics(int32_t rank) {
+  encoder_rank_ = std::to_string(rank);
+  MULTI_GAUGE_SET(encoder_store_io_enabled, encoder_rank_, 1);
+}
+
 torch::Tensor MooncakeStoreBackend::get_blob(const std::string& key,
-                                             size_t limit) {
+                                             size_t limit,
+                                             const char*& result) {
   std::lock_guard<std::mutex> lock(blob_mutex_);
   if (!client_ptr_ || failed_blob_.defined()) {
+    result = "disabled";
     return {};
   }
   const int64_t bytes = client_ptr_->getSize(key);
+  if (bytes == static_cast<int64_t>(mooncake::ErrorCode::OBJECT_NOT_FOUND)) {
+    result = "miss";
+    return {};
+  }
   if (bytes <= 0 || static_cast<uint64_t>(bytes) > limit) {
+    result = bytes <= 0 ? "size_error" : "oversized";
+    LOG_EVERY_N(WARNING, 100)
+        << "[EncoderCache] op=store_get result=" << result
+        << " code=" << std::min<int64_t>(bytes, 0)
+        << " size=" << readable_size(std::max<int64_t>(bytes, 0))
+        << " limit=" << readable_size(limit);
     return {};
   }
   auto data = torch::empty({bytes}, torch::kUInt8);
   if (!register_blob(data)) {
+    result = "register_failed";
     return {};
   }
-  ScopeGuard unregister([&] { unregister_blob(data); });
-  return client_ptr_->get_into(key, data.data_ptr(), bytes) == bytes
-             ? data
-             : torch::Tensor{};
+  // Keep the registered storage alive even if the return moves data.
+  ScopeGuard unregister([this, data] { unregister_blob(data); });
+  const int64_t read = client_ptr_->get_into(key, data.data_ptr(), bytes);
+  if (read != bytes) {
+    result = read < 0 ? "read_failed" : "short_read";
+    LOG_EVERY_N(WARNING, 100)
+        << "[EncoderCache] op=store_get result=" << result
+        << " code=" << std::min<int64_t>(read, 0)
+        << " received=" << readable_size(std::max<int64_t>(read, 0))
+        << " expected=" << readable_size(bytes);
+    return {};
+  }
+  result = "hit";
+  return data;
 }
 
 void MooncakeStoreBackend::put_blob(const std::string& key,
                                     const torch::Tensor& bytes) {
+  const auto start = EncoderClock::now();
+  const char* status = "disabled";
+  ScopeGuard report([&] {
+    const bool written = std::string_view(status) == "inserted";
+    const int64_t elapsed = record_encoder_operation(
+        "store_put", status, start, written ? bytes.nbytes() : 0);
+    VLOG(2) << "[EncoderCache] op=store_put result=" << status
+            << " blob=" << readable_size(bytes.nbytes())
+            << " elapsed_us=" << elapsed;
+  });
   std::lock_guard<std::mutex> lock(blob_mutex_);
-  if (!client_ptr_ || failed_blob_.defined() || !register_blob(bytes)) {
+  if (!client_ptr_ || failed_blob_.defined()) {
+    return;
+  }
+  if (!register_blob(bytes)) {
+    status = "register_failed";
     return;
   }
   ScopeGuard unregister([&] { unregister_blob(bytes); });
   const int result =
       client_ptr_->put_from(key, bytes.data_ptr(), bytes.nbytes(), rep_config_);
-  LOG_IF_EVERY_N(WARNING, !internal::put_succeeded(result), 100)
-      << "Mooncake encoder cache Put did not publish: " << result;
+  status = result == 0 ? "inserted" : "exists";
+  if (!internal::put_succeeded(result)) {
+    status = "error";
+    LOG_EVERY_N(WARNING, 100)
+        << "[EncoderCache] op=store_put result=error code=" << result;
+  }
 }
 
 bool MooncakeStoreBackend::register_blob(const torch::Tensor& data) {
@@ -412,7 +461,11 @@ bool MooncakeStoreBackend::register_blob(const torch::Tensor& data) {
     failed_blob_.reset();
     return true;
   }
-  LOG(ERROR) << "Disabling Encoder Store I/O after registration failure";
+  MULTI_GAUGE_SET(encoder_store_io_enabled, encoder_rank_, 0);
+  MULTI_COUNTER_ADD_2_LABELS(
+      encoder_cache_operations_total, "store_registration", "error", 1);
+  LOG(ERROR) << "[EncoderCache] Disabling Encoder Store I/O after registration "
+                "failure";
   return false;
 }
 
@@ -420,7 +473,11 @@ void MooncakeStoreBackend::unregister_blob(const torch::Tensor& data) noexcept {
   if (client_ptr_->unregister_buffer(data.data_ptr()) == 0) {
     return;
   }
-  LOG(ERROR) << "Disabling Encoder Store I/O after deregistration failure";
+  MULTI_GAUGE_SET(encoder_store_io_enabled, encoder_rank_, 0);
+  MULTI_COUNTER_ADD_2_LABELS(
+      encoder_cache_operations_total, "store_deregistration", "error", 1);
+  LOG(ERROR) << "[EncoderCache] Disabling Encoder Store I/O after "
+                "deregistration failure";
   failed_blob_ = data;
 }
 

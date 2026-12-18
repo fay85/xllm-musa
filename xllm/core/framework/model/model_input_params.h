@@ -685,6 +685,9 @@ struct MultiModalInput {
   mutable const torch::Device* encoder_device = nullptr;
   mutable int64_t encoder_embedding_dim = 0;
   bool encoder_driver_only = false;
+  mutable bool encoder_metrics_owner = true;
+  mutable int32_t encoder_rank = 0;
+  bool independent_encoder = false;
   // multimodal
   mutable MMBatchData mm_data;
 

@@ -384,6 +384,15 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
       model_.get(), context.get_model_args(), device_, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
+  if (!options_.is_draft_engine()) {
+    const bool supported = model_->cache_multimodal_embeddings();
+    report_encoder_cache_init(
+        parallel_args_.rank(),
+        /*independent=*/false,
+        supported ? options_.encoder_cache_bytes() : 0,
+        supported && options_.vlm_encoder_host_cache_enabled(),
+        options_.cache_store_enabled());
+  }
   return true;
 }
 
@@ -580,6 +589,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       sync_policy == ForwardSyncPolicy::LEGACY
           ? MultiModalInput::ImageEncodeTiming::DEVICE_IF_READY
           : MultiModalInput::ImageEncodeTiming::HOST;
+  input.input_params.multimodal.encoder_metrics_owner =
+      is_driver() && !options_.is_draft_engine();
+  input.input_params.multimodal.encoder_rank = parallel_args_.rank();
   if (hierarchy_kv_cache_transfer_) {
     input.input_params.multimodal.encoder_host_cache =
         hierarchy_kv_cache_transfer_->encoder_host_cache();

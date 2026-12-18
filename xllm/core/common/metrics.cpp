@@ -23,6 +23,7 @@ limitations under the License.
 #include <string>
 
 #include "core/common/types.h"
+#include "core/util/pretty_print.h"
 
 namespace xllm {
 
@@ -116,6 +117,87 @@ DEFINE_MULTI_COUNTER_2_LABELS(mm_cache_lookups_total,
                               "cache",
                               "outcome",
                               "Actual multimodal cache lookups");
+
+DEFINE_MULTI_COUNTER_2_LABELS(encoder_cache_items_total,
+                              "source",
+                              "modality",
+                              "Scheduled encoder item decisions");
+DEFINE_MULTI_COUNTER_2_LABELS(encoder_cache_mm_tokens_total,
+                              "source",
+                              "modality",
+                              "Full embedding rows per scheduled decision");
+DEFINE_COUNTER(encoder_compute_items_total,
+               "Successfully encoded inputs after deduplication");
+DEFINE_COUNTER(encoder_batch_dedup_items_total,
+               "Cold inputs merged within a batch");
+DEFINE_MULTI_COUNTER(encoder_cache_bypass_total,
+                     "reason",
+                     "Items bypassing encoder cache");
+DEFINE_MULTI_COUNTER(encoder_cache_fallback_total,
+                     "reason",
+                     "Rejected encoder results");
+DEFINE_MULTI_COUNTER_2_LABELS(encoder_cache_operations_total,
+                              "operation",
+                              "result",
+                              "Physical encoder cache operations");
+DEFINE_MULTI_COUNTER(encoder_cache_evictions_total,
+                     "tier",
+                     "Evicted encoder entries");
+DEFINE_MULTI_HISTOGRAM(encoder_cache_latency_microseconds,
+                       "operation",
+                       "Encoder host wall time per operation");
+bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_encoder_cache_io_bytes_total("encoder_cache_io_bytes_total",
+                                               {"operation"});
+DEFINE_MULTI_GAUGE_2_LABELS(
+    encoder_cache_capacity_bytes,
+    "tier",
+    "rank",
+    "HBM budget, Host payload or contributed Store segment");
+DEFINE_MULTI_GAUGE(encoder_cache_hbm_used_bytes, "rank", "Charged HBM bytes");
+DEFINE_MULTI_GAUGE(encoder_cache_hbm_entries, "rank", "Resident HBM entries");
+DEFINE_MULTI_GAUGE(encoder_store_io_enabled,
+                   "rank",
+                   "Usable encoder Store client");
+
+void xllm::report_encoder_cache_init(int32_t rank,
+                                     bool independent,
+                                     size_t budget,
+                                     bool host_requested,
+                                     bool store_requested) {
+  const std::string label = std::to_string(rank);
+  MULTI_GAUGE_SET_2_LABELS(encoder_cache_capacity_bytes, "hbm", label, budget);
+  MULTI_GAUGE_SET(encoder_cache_hbm_used_bytes, label, 0);
+  MULTI_GAUGE_SET(encoder_cache_hbm_entries, label, 0);
+  MULTI_GAUGE_SET(encoder_store_io_enabled, label, 0);
+  MULTI_GAUGE_SET_2_LABELS(encoder_cache_capacity_bytes, "host", label, 0);
+  MULTI_GAUGE_SET_2_LABELS(
+      encoder_cache_capacity_bytes, "store_segment", label, 0);
+  LOG(INFO) << "[EncoderCacheInit] mode=" << (independent ? "epd" : "colocated")
+            << " rank=" << rank << " hbm_capacity=" << readable_size(budget)
+            << " host_requested=" << host_requested
+            << " store_requested=" << store_requested;
+}
+
+int64_t xllm::record_encoder_operation(const char* operation,
+                                       const char* result,
+                                       EncoderClock::time_point start,
+                                       size_t bytes) {
+  const int64_t elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                              EncoderClock::now() - start)
+                              .count();
+  MULTI_COUNTER_ADD_2_LABELS(
+      encoder_cache_operations_total, operation, result, 1);
+  MULTI_HISTOGRAM_OBSERVE(
+      encoder_cache_latency_microseconds, operation, elapsed);
+  if (bytes > 0) {
+    if (auto* counter =
+            MULTI_COUNTER_encoder_cache_io_bytes_total.get_stats({operation})) {
+      *counter << bytes;
+    }
+  }
+  return elapsed;
+}
 
 // DiT request metrics
 DEFINE_HISTOGRAM(dit_input_parse_latency_milliseconds,

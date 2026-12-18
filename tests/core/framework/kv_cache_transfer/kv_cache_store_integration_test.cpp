@@ -13,6 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#if defined(USE_NPU)
+#include <acl/acl.h>
+#endif
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -30,6 +33,8 @@ limitations under the License.
 #include <Mooncake/mooncake-store/include/embedded_master.h>
 #pragma pop_macro("BLOCK_SIZE")
 
+#include "core/common/metrics.h"
+#include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "tests/core/framework/kv_cache_transfer/kv_cache_store_test_utils.h"
@@ -70,6 +75,14 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
         ":" + std::to_string(getpid()) + ":" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
     config_.metadata_server = "P2PHANDSHAKE";
+    if (const char* protocol = std::getenv("XLLM_TEST_STORE_PROTOCOL")) {
+      config_.protocol = protocol;
+#if defined(USE_NPU)
+      if (config_.protocol == "ascend") {
+        ASSERT_EQ(aclrtSetDevice(0), ACL_SUCCESS);
+      }
+#endif
+    }
     if (master != nullptr) {
       config_.master_server_address = master;
     } else {
@@ -79,6 +92,12 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
       auto storage_config = backend_config();
       storage_config.global_segment_size = 32 * 1024 * 1024;
       ASSERT_TRUE(storage_node_.init(storage_config, {}));
+#if defined(USE_NPU)
+      // Ascend Direct cannot connect to the same device as its peer.
+      if (config_.protocol == "ascend") {
+        ASSERT_EQ(aclrtSetDevice(1), ACL_SUCCESS);
+      }
+#endif
     }
   }
 
@@ -107,6 +126,45 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
   MooncakeStoreBackend storage_node_;
   KVCacheStoreInitConfig config_;
 };
+
+TEST_F(KVCacheStoreIntegrationTest, EncoderStoreHitFillsHostOnlyOnce) {
+  const auto reads =
+      MULTI_COUNTER_encoder_cache_io_bytes_total.get_stats({"store_get"});
+  const uint64_t before = reads->get_value();
+  const XXH3Key key{};
+  const auto embedding = torch::ones({32, 128});
+  EncoderHostCache writer(config_.model_id + "-writer",
+                          config_.model_id,
+                          /*local_rank=*/0,
+                          /*local_world_size=*/1,
+                          /*bytes=*/256 * 1024);
+  ASSERT_TRUE(writer.init_store(backend_config()));
+  writer.report_capacity(0, 0, /*owner=*/true, config_.protocol);
+  EXPECT_EQ(MULTI_GAUGE_encoder_store_io_enabled.get_stats({"0"})->get_value(),
+            1);
+  EncoderHostCache::LookupInfo info;
+  EXPECT_FALSE(writer.lookup(key, /*modality=*/1, &info).defined());
+  EXPECT_STREQ(info.store, "miss");
+  writer.insert(key, /*modality=*/1, embedding);
+
+  EncoderHostCache reader(config_.model_id + "-reader",
+                          config_.model_id,
+                          /*local_rank=*/0,
+                          /*local_world_size=*/1,
+                          /*bytes=*/256 * 1024);
+  ASSERT_TRUE(reader.init_store(backend_config()));
+  EXPECT_TRUE(
+      torch::equal(reader.lookup(key, /*modality=*/1, &info), embedding));
+  EXPECT_STREQ(info.host, "miss");
+  EXPECT_STREQ(info.store, "hit");
+  const uint64_t after = reads->get_value();
+  EXPECT_GE(after, before + embedding.nbytes());
+  EXPECT_TRUE(
+      torch::equal(reader.lookup(key, /*modality=*/1, &info), embedding));
+  EXPECT_STREQ(info.host, "hit");
+  EXPECT_STREQ(info.store, "skipped");
+  EXPECT_EQ(reads->get_value(), after);
+}
 
 TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
   KVCache cache = make_attention_cache(/*host_blocks=*/5, /*width=*/8);

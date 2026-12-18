@@ -253,12 +253,21 @@ TEST_F(MMCacheLookupMetricsTest, DisabledEncoderCacheDoesNotCountLookups) {
 }
 
 TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
+  auto* host_hits =
+      MULTI_COUNTER_encoder_cache_items_total.get_stats({"host", "image"});
+  auto* rejected =
+      MULTI_COUNTER_encoder_cache_fallback_total.get_stats({"shape"});
+  const double initial_hits = host_hits->get_value();
+  const double initial_rejected = rejected->get_value();
   const std::string name = "encoder-host-test:" + std::to_string(getpid());
   EncoderHostCache writer(name,
                           "test-model",
                           /*local_rank=*/0,
                           /*local_world_size=*/2,
                           /*bytes=*/256 * 1024);
+  writer.report_capacity(0, 0, /*owner=*/true, "");
+  EXPECT_EQ(bvar::Variable::describe_exposed("encoder_cache_host_used_bytes"),
+            "0");
   EncoderHostCache reader(name,
                           "test-model",
                           /*local_rank=*/1,
@@ -277,6 +286,10 @@ TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
   });
   const auto& key = item.state().schedule_data().key;
   reader.insert(key, MMType::IMAGE, torch::zeros_like(embedding));
+  EXPECT_EQ(bvar::Variable::describe_exposed("encoder_cache_host_used_bytes"),
+            "65536");
+  EXPECT_EQ(bvar::Variable::describe_exposed("encoder_cache_host_entries"),
+            "1");
   EXPECT_FALSE(reader.lookup(key, MMType::VIDEO).defined());
   auto wrong_dim = schedule(request, /*computed=*/0, /*query_length=*/1);
   wrong_dim.multimodal.encoder_host_cache = &reader;
@@ -287,6 +300,8 @@ TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
     return {{"image|embedding", std::vector{torch::ones({1, 3})}}};
   });
   EXPECT_TRUE(reencoded);
+  EXPECT_EQ(host_hits->get_value(), initial_hits);
+  EXPECT_EQ(rejected->get_value(), initial_rejected + 1);
 
   auto second = schedule(request, /*computed=*/0, /*query_length=*/1);
   second.multimodal.encoder_host_cache = &reader;
@@ -299,6 +314,7 @@ TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
       second.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
       embedding));
 
+  EXPECT_EQ(host_hits->get_value(), initial_hits + 1);
   // These keys map to different slots. Wrapping the payload alone evicts key.
   const auto large = torch::ones({1, 60000}, torch::kFloat16);
   XXH3Key another = key;
@@ -376,6 +392,10 @@ TEST(EncoderExecutorTest, VlmFollowerChecksSharedHitBeforeConsensus) {
   EncoderExecutor executor(/*max_cache_bytes=*/0, /*single_rank=*/false);
   const auto pixels = torch::ones({1, 2});
   const auto embedding = -pixels;
+  const double computed = COUNTER_VALUE(encoder_compute_items_total);
+  auto* hits =
+      MULTI_COUNTER_encoder_cache_items_total.get_stats({"host", "image"});
+  const double before = hits->get_value();
   for (const bool peer_missed : {false, true}) {
     auto item = make_item(MMType::IMAGE,
                           /*offset=*/0,
@@ -400,6 +420,8 @@ TEST(EncoderExecutorTest, VlmFollowerChecksSharedHitBeforeConsensus) {
     EXPECT_TRUE(torch::equal(
         params.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),
         peer_missed ? pixels : embedding));
+    EXPECT_EQ(COUNTER_VALUE(encoder_compute_items_total), computed);
+    EXPECT_EQ(hits->get_value(), before);
   }
 }
 
@@ -491,6 +513,11 @@ TEST(EncoderExecutorTest, EncodesDuplicateColdItemsOnceAcrossModalities) {
   const MMData request(MMType::IMAGE | MMType::VIDEO | MMType::AUDIO,
                        std::move(items));
   for (bool with_ctc : {false, true}) {
+    const double computed = COUNTER_VALUE(encoder_compute_items_total);
+    const double dedup = COUNTER_VALUE(encoder_batch_dedup_items_total);
+    auto* hits =
+        MULTI_COUNTER_encoder_cache_items_total.get_stats({"hbm", "image"});
+    const double initial_hits = hits->get_value();
     SCOPED_TRACE(with_ctc);
     EncoderExecutor executor(/*max_cache_bytes=*/1024, /*single_rank=*/true);
     for (int32_t step = 0; step < 2; ++step) {
@@ -516,6 +543,12 @@ TEST(EncoderExecutorTest, EncodesDuplicateColdItemsOnceAcrossModalities) {
         }
         return results;
       });
+      const double unique_cold = 3 + (step == 1 && with_ctc ? 1 : 0);
+      EXPECT_EQ(COUNTER_VALUE(encoder_compute_items_total),
+                computed + unique_cold);
+      EXPECT_EQ(COUNTER_VALUE(encoder_batch_dedup_items_total),
+                dedup + unique_cold);
+      EXPECT_EQ(hits->get_value(), initial_hits + 2 * step);
       const auto& data = params.multimodal.mm_data;
       for (size_t i = 0; i < std::size(media); ++i) {
         EXPECT_TRUE(torch::equal(

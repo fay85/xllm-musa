@@ -48,16 +48,19 @@ std::optional<torch::Tensor> EncoderCache::insert_read_only(
   EntryMap::iterator it = entries_.find(key);
   if (it != entries_.end()) {
     touch(it);
+    ++stats_.existing;
     return it->second.tensor;
   }
 
   const int64_t size = static_cast<int64_t>(embedding.nbytes());
   if (size > max_size_) {
+    ++stats_.oversized;
     return std::nullopt;
   }
 
   evict_until_fit(size);
   if (size > max_size_ - current_size_) {
+    ++stats_.no_space;
     return std::nullopt;
   }
   const bool share_storage = embedding.is_contiguous() &&
@@ -69,6 +72,7 @@ std::optional<torch::Tensor> EncoderCache::insert_read_only(
 
   lru_keys_.push_back(key);
   entries_.emplace(key, Entry{owned, size, std::prev(lru_keys_.end())});
+  ++stats_.inserted;
   current_size_ += size;
   return owned;
 }
@@ -86,6 +90,7 @@ void EncoderCache::evict_until_fit(int64_t size) {
         (tensor.use_count() > 1 || tensor.storage().use_count() > 1)) {
       continue;
     }
+    ++stats_.evicted;
     current_size_ -= bytes;
     lru_keys_.erase(lru_it);
     entries_.erase(it);

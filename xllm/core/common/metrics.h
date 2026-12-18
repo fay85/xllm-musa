@@ -380,6 +380,38 @@ DECLARE_MULTI_COUNTER(dit_input_stage_failures_total);
 // encoder cache hit rate in percent
 DECLARE_HISTOGRAM(encoder_cache_hit_rate);
 
+// Final source per scheduled media item on the group driver. Physical
+// operations (including followers, fills and failed reads) are separate.
+DECLARE_MULTI_COUNTER(encoder_cache_items_total);
+DECLARE_MULTI_COUNTER(encoder_cache_mm_tokens_total);
+DECLARE_COUNTER(encoder_compute_items_total);
+DECLARE_COUNTER(encoder_batch_dedup_items_total);
+DECLARE_MULTI_COUNTER(encoder_cache_bypass_total);
+DECLARE_MULTI_COUNTER(encoder_cache_fallback_total);
+DECLARE_MULTI_COUNTER(encoder_cache_operations_total);
+DECLARE_MULTI_COUNTER(encoder_cache_evictions_total);
+DECLARE_MULTI_HISTOGRAM(encoder_cache_latency_microseconds);
+extern bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_encoder_cache_io_bytes_total;
+DECLARE_MULTI_GAUGE(encoder_cache_capacity_bytes);
+DECLARE_MULTI_GAUGE(encoder_cache_hbm_used_bytes);
+DECLARE_MULTI_GAUGE(encoder_cache_hbm_entries);
+DECLARE_MULTI_GAUGE(encoder_store_io_enabled);
+
+namespace xllm {
+using EncoderClock = std::chrono::steady_clock;
+
+void report_encoder_cache_init(int32_t rank,
+                               bool independent,
+                               size_t budget,
+                               bool host_requested,
+                               bool store_requested);
+int64_t record_encoder_operation(const char* operation,
+                                 const char* result,
+                                 EncoderClock::time_point start,
+                                 size_t bytes = 0);
+}  // namespace xllm
+
 // latency of prefix cache operations in seconds
 DECLARE_COUNTER(prefix_cache_latency_seconds_insert);
 DECLARE_COUNTER(prefix_cache_latency_seconds_match);

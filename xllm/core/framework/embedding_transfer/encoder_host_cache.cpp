@@ -26,9 +26,11 @@ limitations under the License.
 #include <thread>
 #include <utility>
 
+#include "core/common/metrics.h"
 #include "core/framework/kv_cache/host_cache_shared_arena.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "core/util/net.h"
+#include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
@@ -356,6 +358,60 @@ torch::Tensor unpack(const torch::Tensor& data) {
 
 }  // namespace
 
+// Only the arena owner exports the live header. Other DP groups can change
+// occupancy even when this worker has no requests.
+class EncoderHostCache::Occupancy final {
+ public:
+  explicit Occupancy(EncoderHostCache* cache)
+      : used_("encoder_cache_host_used_bytes", read_used, cache),
+        entries_("encoder_cache_host_entries", read_entries, cache) {}
+
+ private:
+  static uint64_t read_used(void* arg) { return read(arg, /*bytes=*/true); }
+  static uint64_t read_entries(void* arg) { return read(arg, /*bytes=*/false); }
+  static uint64_t read(void* arg, bool bytes) {
+    auto* cache = static_cast<EncoderHostCache*>(arg);
+    std::lock_guard<std::mutex> lock(cache->mutex_);
+    cache->lock_arena(true);
+    const auto* header =
+        static_cast<const CacheHeader*>(cache->storage_.data_ptr());
+    const uint64_t value =
+        bytes ? (header->num_pages - header->free_page_count) * kPageBytes
+              : header->entry_count;
+    cache->lock_arena(false);
+    return value;
+  }
+
+  bvar::PassiveStatus<uint64_t> used_;
+  bvar::PassiveStatus<uint64_t> entries_;
+};
+
+void EncoderHostCache::report_capacity(int32_t rank,
+                                       size_t contributed_bytes,
+                                       bool owner,
+                                       const std::string& protocol) {
+  const std::string label = std::to_string(rank);
+  if (owner) {
+    occupancy_ = std::make_unique<Occupancy>(this);
+    MULTI_GAUGE_SET_2_LABELS(
+        encoder_cache_capacity_bytes, "host", label, max_entry_bytes_);
+  }
+  if (store_) {
+    store_->enable_encoder_metrics(rank);
+    MULTI_GAUGE_SET_2_LABELS(encoder_cache_capacity_bytes,
+                             "store_segment",
+                             label,
+                             contributed_bytes);
+  }
+  LOG(INFO) << "[EncoderCacheInit] rank=" << rank << " host_owner=" << owner
+            << " host_capacity=" << readable_size(max_entry_bytes_) << " store="
+            << (owned_store_ ? "dedicated"
+                : store_     ? "shared"
+                             : "off")
+            << " protocol=" << (store_ ? protocol : "off")
+            << " store_segment=" << readable_size(contributed_bytes);
+}
+
 EncoderHostCache::EncoderHostCache(std::string instance_key,
                                    std::string store_namespace,
                                    int32_t local_rank,
@@ -454,7 +510,13 @@ bool EncoderHostCache::init_store(const MooncakeStoreBackendConfig& config) {
   return true;
 }
 
-torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash, uint32_t modality) {
+torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
+                                       uint32_t modality,
+                                       LookupInfo* info) {
+  const auto start = EncoderClock::now();
+  LookupInfo lookup;
+  torch::Tensor embedding;
+  lookup.host = "miss";
   const Layout layout =
       make_layout(static_cast<char*>(storage_.data_ptr()), storage_.nbytes());
   {
@@ -465,27 +527,55 @@ torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash, uint32_t modality) {
     if (index != kInvalid) {
       Entry& entry = layout.entries[index];
       touch_lru(*layout.header, layout.entries, index);
-      torch::Tensor embedding = unpack(copy_from_pages(layout, entry));
-      if (embedding.defined()) {
-        return embedding;
-      }
+      embedding = unpack(copy_from_pages(layout, entry));
+      lookup.host = embedding.defined() ? "hit" : "invalid";
     }
   }
-  if (store_) {
+  record_encoder_operation("host_lookup", lookup.host, start);
+  LOG_IF_EVERY_N(WARNING, std::string_view(lookup.host) == "invalid", 100)
+      << "[EncoderCache] op=host_lookup result=invalid";
+  if (!embedding.defined() && store_) {
+    lookup.store_start = EncoderClock::now();
     auto data = store_->get_blob(store_key(store_namespace_, hash, modality),
-                                 max_entry_bytes_);
-    auto embedding = unpack(data);
+                                 max_entry_bytes_,
+                                 lookup.store);
+    embedding = unpack(data);
+    if (data.defined() && !embedding.defined()) {
+      lookup.store = "invalid";
+      LOG_EVERY_N(WARNING, 100)
+          << "[EncoderCache] op=store_get result=invalid blob="
+          << readable_size(data.nbytes());
+    }
+    lookup.store_us =
+        record_encoder_operation("store_get",
+                                 lookup.store,
+                                 lookup.store_start,
+                                 data.defined() ? data.nbytes() : 0);
+    VLOG(2) << "[EncoderCache] op=store_get result=" << lookup.store
+            << " blob=" << readable_size(data.defined() ? data.nbytes() : 0)
+            << " elapsed_us=" << lookup.store_us;
     if (embedding.defined()) {
       publish(hash, modality, data);
     }
-    return embedding;
   }
-  return {};
+  if (info) {
+    *info = lookup;
+  }
+  return embedding;
 }
 
 bool EncoderHostCache::publish(const XXH3Key& hash,
                                uint32_t modality,
                                const torch::Tensor& data) {
+  const auto start = EncoderClock::now();
+  const char* result = "invalid";
+  uint32_t evicted = 0;
+  ScopeGuard report([&] {
+    record_encoder_operation("host_publish", result, start);
+    if (evicted > 0) {
+      MULTI_COUNTER_ADD(encoder_cache_evictions_total, "host", evicted);
+    }
+  });
   if (!data.defined() || !data.is_cpu() || !data.is_contiguous() ||
       data.nbytes() == 0 || data.nbytes() > max_entry_bytes_) {
     return false;
@@ -498,12 +588,17 @@ bool EncoderHostCache::publish(const XXH3Key& hash,
   lock_arena(/*acquire=*/true);
   ScopeGuard unlock([this] { lock_arena(/*acquire=*/false); });
   if (layout.buckets[find_bucket(layout, hash, modality)] != kInvalid) {
+    result = "exists";
     return false;
   }
+  const uint32_t before = layout.header->entry_count;
   const uint32_t index = allocate_entry(layout, page_count);
+  evicted = before - layout.header->entry_count;
   if (index == kInvalid) {
+    result = "no_space";
     return false;
   }
+  result = "inserted";
   Entry& entry = layout.entries[index];
   entry.hash = hash;
   entry.modality = modality;
@@ -517,21 +612,37 @@ bool EncoderHostCache::publish(const XXH3Key& hash,
 
 void EncoderHostCache::insert(const XXH3Key& hash,
                               uint32_t modality,
-                              const torch::Tensor& embedding) {
+                              const torch::Tensor& embedding,
+                              EncoderClock::time_point* copied) {
   if (!embedding.defined() || embedding.dim() != 2) {
+    MULTI_COUNTER_ADD_2_LABELS(
+        encoder_cache_operations_total, "host_publish", "invalid", 1);
     return;
   }
   const size_t bytes = embedding.nbytes();
   const int64_t dtype = static_cast<int64_t>(embedding.scalar_type());
   if (bytes == 0 || bytes > max_entry_bytes_ - sizeof(DataHeader) ||
       !supports_dtype(dtype)) {
+    const char* reason =
+        bytes > max_entry_bytes_ - sizeof(DataHeader) ? "oversized" : "invalid";
+    MULTI_COUNTER_ADD_2_LABELS(
+        encoder_cache_operations_total, "host_publish", reason, 1);
+    VLOG(1) << "[EncoderCache] op=host_publish result=" << reason
+            << " size=" << readable_size(bytes);
     return;
   }
   const DataHeader header{embedding.size(0), embedding.size(1), dtype};
   auto data = torch::empty({static_cast<int64_t>(bytes + sizeof(header))},
                            torch::kUInt8);
   std::memcpy(data.data_ptr(), &header, sizeof(header));
+  const auto start = EncoderClock::now();
   unpack(data).copy_(embedding);
+  if (copied) {
+    *copied = EncoderClock::now();
+  }
+  if (!embedding.is_cpu()) {
+    record_encoder_operation("d2h", "ok", start, bytes);
+  }
   if (publish(hash, modality, data) && store_) {
     store_->put_blob(store_key(store_namespace_, hash, modality), data);
   }

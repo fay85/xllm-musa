@@ -765,6 +765,12 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
          .master_server_address = options_.store_master_server_address(),
          .global_segment_size = 0}));
   }
+  if (encoder_host_cache_) {
+    encoder_host_cache_->report_capacity(options_.store_worker_id(),
+                                         store_bytes,
+                                         options_.host_cache_local_rank() == 0,
+                                         options_.store_protocol());
+  }
   registration_finalized_ = true;
   return true;
 }

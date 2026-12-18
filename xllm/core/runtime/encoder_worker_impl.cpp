@@ -105,6 +105,11 @@ bool EncoderWorkerImpl::init_model(const std::string& model_weights_path,
   }
   encoder_executor_ = EncoderExecutor(
       encoder_cache_bytes_, /*single_rank=*/parallel_args_.world_size() == 1);
+  report_encoder_cache_init(parallel_args_.rank(),
+                            /*independent=*/true,
+                            encoder_cache_bytes_,
+                            use_host_cache,
+                            options_.cache_store_enabled());
   if (driver_ && use_host_cache) {
     const size_t page_size = host_page_size();
     const size_t base_bytes = options_.cache_store_enabled()
@@ -138,6 +143,10 @@ bool EncoderWorkerImpl::init_model(const std::string& model_weights_path,
              .master_server_address = options_.store_master_server_address(),
              .global_segment_size = budget.store_bytes}));
       }
+      encoder_host_cache_->report_capacity(parallel_args_.rank(),
+                                           budget.store_bytes,
+                                           /*owner=*/true,
+                                           options_.store_protocol());
     }
   }
   // Encoders allocate no KV cache, which is the step that marks others READY.
@@ -277,6 +286,9 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   }
 
   ModelInputParams gathered = input.input_params;
+  gathered.multimodal.encoder_metrics_owner = driver_;
+  gathered.multimodal.encoder_rank = parallel_args_.rank();
+  gathered.multimodal.independent_encoder = true;
   gathered.multimodal.encoder_host_cache = encoder_host_cache_.get();
   gathered.multimodal.encoder_device = driver_ ? &device_.unwrap() : nullptr;
   gathered.multimodal.encoder_driver_only =

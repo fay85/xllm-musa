@@ -18,20 +18,57 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "core/common/metrics.h"
 #include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/util/log_field.h"
+#include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
 
+void report_device_cache(const EncoderCache& cache,
+                         const EncoderCache::Stats& before,
+                         int32_t rank) {
+  const auto& after = cache.stats();
+  const auto count = [](const char* result, uint64_t delta) {
+    if (delta > 0) {
+      MULTI_COUNTER_ADD_2_LABELS(
+          encoder_cache_operations_total, "hbm_insert", result, delta);
+    }
+  };
+  count("inserted", after.inserted - before.inserted);
+  count("exists", after.existing - before.existing);
+  count("oversized", after.oversized - before.oversized);
+  count("no_space", after.no_space - before.no_space);
+  if (after.evicted != before.evicted) {
+    MULTI_COUNTER_ADD(
+        encoder_cache_evictions_total, "hbm", after.evicted - before.evicted);
+  }
+  if (after.oversized != before.oversized ||
+      after.no_space != before.no_space) {
+    VLOG(1) << "[EncoderCache] op=hbm_insert rank=" << rank
+            << " oversized=" << after.oversized - before.oversized
+            << " no_space=" << after.no_space - before.no_space
+            << " used=" << readable_size(cache.used_bytes());
+  }
+  if (after.evicted != before.evicted || after.inserted != before.inserted) {
+    const std::string label = std::to_string(rank);
+    MULTI_GAUGE_SET(encoder_cache_hbm_used_bytes, label, cache.used_bytes());
+    MULTI_GAUGE_SET(encoder_cache_hbm_entries, label, cache.entries());
+  }
+}
+
 bool collect_unembedded(MMBatchData& data,
-                        std::vector<MMDataItem*>& candidates) {
+                        std::vector<MMDataItem*>& candidates,
+                        bool count_embedded = false) {
   for (auto& entry : data.mm_data_vec()) {
     if (!entry.hold<MMItemVec>()) {
       candidates.clear();
@@ -41,11 +78,108 @@ bool collect_unembedded(MMBatchData& data,
     for (auto& item : entry.items<MMItemVec>()) {
       if (!item.is_embedded()) {
         candidates.emplace_back(&item);
+      } else if (count_embedded) {
+        MULTI_COUNTER_ADD(encoder_cache_bypass_total, "embedded", 1);
       }
     }
   }
   return true;
 }
+
+// Compare single-item paths at existing blocking copy boundaries. A host
+// timer around run_encoder alone can measure only asynchronous submission.
+void record_single_ready(const ModelInputParams& params,
+                         const MMDataItem& item,
+                         const char* operation,
+                         EncoderClock::duration duration) {
+  const auto us =
+      std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+  MULTI_HISTOGRAM_OBSERVE(encoder_cache_latency_microseconds, operation, us);
+  VLOG(1) << "[EncoderCache][Ready] batch_id=" << params.meta.batch_id
+          << " op=" << operation << " elapsed_us=" << us
+          << " modality=" << item.type().to_string().value_or("unknown")
+          << " rows=" << item.state().mm_token_num() << " embedding="
+          << readable_size(
+                 item.get<torch::Tensor>(get_embedding_key(item.type()))
+                     .value()
+                     .nbytes());
+}
+
+class EncoderBatchStats final {
+ public:
+  void record(const ModelInputParams& params,
+              const MMDataItem& item,
+              size_t index,
+              const EncoderHostCache::LookupInfo& lookup,
+              bool enabled) {
+    const char* source = "cold";
+    if (!enabled) {
+      const char* reason = params.multimodal.mm_data.has("audio_in_video_mask")
+                               ? "audio_in_video"
+                               : "disabled";
+      MULTI_COUNTER_ADD(encoder_cache_bypass_total, reason, 1);
+      return;
+    }
+    if (!item.is_embedded()) {
+      ++cold_;
+    } else if (std::string_view(lookup.store) == "hit") {
+      source = "store";
+      ++store_;
+    } else if (std::string_view(lookup.host) == "hit") {
+      source = "host";
+      ++host_;
+    } else {
+      source = "hbm";
+      ++hbm_;
+    }
+    const std::string modality = item.type().to_string().value_or("unknown");
+    MULTI_COUNTER_ADD_2_LABELS(encoder_cache_items_total, source, modality, 1);
+    MULTI_COUNTER_ADD_2_LABELS(encoder_cache_mm_tokens_total,
+                               source,
+                               modality,
+                               item.state().mm_token_num());
+    if (!VLOG_IS_ON(2)) {
+      return;
+    }
+    const bool independent = params.multimodal.independent_encoder;
+    const auto& ids = independent ? params.embedding.request_ids
+                                  : params.embedding.sequence_attach_ids;
+    const size_t seq =
+        independent ? index : static_cast<size_t>(item.state().seq_index());
+    const bool identified = seq < ids.size();
+    const auto& position = item.state().mm_item_index();
+    VLOG(2) << "[EncoderCache][Item] batch_id=" << params.meta.batch_id
+            << (independent ? " request_uid=" : " attach_id=")
+            << (identified ? encode_log_field(ids[seq]) : "unknown")
+            << " mm_item_index="
+            << (position ? std::to_string(*position) : "unknown")
+            << " modality=" << modality
+            << " rows=" << item.state().mm_token_num()
+            << " host=" << lookup.host << " store=" << lookup.store
+            << " store_us=" << lookup.store_us << " source=" << source;
+  }
+
+  void finish(const ModelInputParams& params,
+              int64_t computed,
+              size_t dedup,
+              int64_t host_us) const {
+    COUNTER_ADD(encoder_compute_items_total, computed);
+    COUNTER_ADD(encoder_batch_dedup_items_total, dedup);
+    VLOG(1) << "[EncoderCache][Batch] batch_id=" << params.meta.batch_id
+            << " mode="
+            << (params.multimodal.independent_encoder ? "epd" : "colocated")
+            << " rank=" << params.multimodal.encoder_rank << " hbm=" << hbm_
+            << " host=" << host_ << " store=" << store_ << " cold=" << cold_
+            << " dedup=" << dedup << " computed=" << computed
+            << " encode_host_us=" << host_us;
+  }
+
+ private:
+  size_t hbm_ = 0;
+  size_t host_ = 0;
+  size_t store_ = 0;
+  size_t cold_ = 0;
+};
 
 }  // namespace
 
@@ -89,39 +223,58 @@ void EncoderExecutor::encode(const ModelInputParams& params,
   auto* group = params.multimodal.encoder_group;
   const bool driver_only = use_cache && params.multimodal.encoder_driver_only;
   const bool leader = !group || group->rank() == 0;
+  const bool owner = leader && params.multimodal.encoder_metrics_owner &&
+                     !params.meta.is_graph_warmup;
+  const auto before = cache ? cache->stats() : EncoderCache::Stats{};
   std::vector<MMDataItem*> candidates;
-  if (host || driver_only) {
-    if (!collect_unembedded(data, candidates)) {
-      host = nullptr;
-    }
+  if ((host || driver_only || owner) &&
+      !collect_unembedded(data, candidates, owner)) {
+    host = nullptr;
+  }
+  EncoderBatchStats stats;
+  std::vector<EncoderHostCache::LookupInfo> lookups;
+  if (owner && host) {
+    lookups.resize(candidates.size());
   }
   if (cache != nullptr) {
+    const auto start = EncoderClock::now();
     EncoderCacheLookupVisitor lookup(cache);
     CHECK(data.foreach (lookup));
+    record_encoder_operation("hbm_lookup_batch", "ok", start);
   }
-  if (!candidates.empty()) {
+  if ((host || driver_only) && !candidates.empty()) {
     auto hits =
         torch::zeros({static_cast<int64_t>(candidates.size())}, torch::kInt32);
     int32_t* mask = hits.data_ptr<int32_t>();
-    const auto lookup_host = [&](MMDataItem& item) {
+    const auto lookup_host = [&](size_t index) {
+      auto& item = *candidates[index];
       if (host && !item.is_embedded()) {
-        auto value =
-            host->lookup(item.state().schedule_data().key, item.type());
+        auto value = host->lookup(item.state().schedule_data().key,
+                                  item.type(),
+                                  owner ? &lookups[index] : nullptr);
         if (value.defined() && value.size(0) == item.state().mm_token_num() &&
             (params.multimodal.encoder_embedding_dim <= 0 ||
              value.size(1) == params.multimodal.encoder_embedding_dim)) {
           item.add(get_embedding_key(item.type()), std::move(value));
+        } else if (value.defined()) {
+          MULTI_COUNTER_ADD(encoder_cache_fallback_total, "shape", 1);
+          VLOG(1) << "[EncoderCache] reason=shape batch_id="
+                  << params.meta.batch_id
+                  << " rank=" << params.multimodal.encoder_rank
+                  << " item=" << index << " rows=" << value.size(0)
+                  << " cols=" << value.size(1);
         }
       }
       return item.is_embedded();
     };
     if (leader) {
       for (size_t i = 0; i < candidates.size(); ++i) {
-        mask[i] = lookup_host(*candidates[i]);
+        mask[i] = lookup_host(i);
       }
     }
     if (group && group->world_size() > 1) {
       // Only the leader reads Store and publishes hits to shared Host memory.
+      const auto start = EncoderClock::now();
       auto device_hits = hits.to(group->device());
       group->broadcast(device_hits);
       if (!leader) {
@@ -129,7 +282,7 @@ void EncoderExecutor::encode(const ModelInputParams& params,
         mask = hits.data_ptr<int32_t>();
         if (!driver_only) {
           for (size_t i = 0; i < candidates.size(); ++i) {
-            mask[i] = mask[i] && lookup_host(*candidates[i]);
+            mask[i] = mask[i] && lookup_host(i);
           }
           device_hits = hits.to(group->device());
         }
@@ -141,11 +294,17 @@ void EncoderExecutor::encode(const ModelInputParams& params,
         hits = device_hits.cpu();
         mask = hits.data_ptr<int32_t>();
       }
+      record_encoder_operation("consensus", "ok", start);
     }
     for (size_t i = 0; i < candidates.size(); ++i) {
       auto& item = *candidates[i];
       const std::string key = get_embedding_key(item.type());
       if (!mask[i]) {
+        if (owner && item.is_embedded()) {
+          MULTI_COUNTER_ADD(encoder_cache_fallback_total, "consensus", 1);
+          VLOG(1) << "[EncoderCache] reason=consensus batch_id="
+                  << params.meta.batch_id << " item=" << i;
+        }
         item.mutable_data().erase(key);
         continue;
       }
@@ -159,7 +318,11 @@ void EncoderExecutor::encode(const ModelInputParams& params,
       // VLM gather and E driver delivery both expect device tensors. Copy CPU
       // hits here so the HBM cache can retain them as well.
       if (embedding.is_cpu() && params.multimodal.encoder_device) {
+        const auto start = EncoderClock::now();
         embedding = embedding.to(*params.multimodal.encoder_device);
+        if (!embedding.is_cpu()) {
+          record_encoder_operation("h2d", "ok", start, embedding.nbytes());
+        }
         if (cache) {
           embedding =
               cache
@@ -171,6 +334,28 @@ void EncoderExecutor::encode(const ModelInputParams& params,
       }
     }
   }
+  if (lookups.size() == 1 && candidates.front()->is_embedded() &&
+      std::string_view(lookups.front().store) == "hit") {
+    record_single_ready(params,
+                        *candidates.front(),
+                        "single_store_ready",
+                        EncoderClock::now() - lookups.front().store_start);
+  }
+  // Count after rank consensus, before deduplication changes item positions.
+  if (owner) {
+    const bool aligned =
+        !params.multimodal.independent_encoder ||
+        params.embedding.request_ids.size() == candidates.size();
+    const EncoderHostCache::LookupInfo skipped;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      stats.record(params,
+                   *candidates[i],
+                   aligned ? i : params.embedding.request_ids.size(),
+                   lookups.empty() ? skipped : lookups[i],
+                   cache || host);
+    }
+  }
+  size_t dedup = 0;
   // Only duplicate cold items need a rebuilt encoder batch.
   std::optional<MMBatchData> original;
   ScopeGuard restore([&] {
@@ -197,6 +382,7 @@ void EncoderExecutor::encode(const ModelInputParams& params,
       }
     }
     if (by_key.size() < destinations.size()) {
+      dedup = destinations.size() - by_key.size();
       MMItemVec misses;
       misses.reserve(by_key.size());
       uint32_t types = MMType::NONE;
@@ -212,11 +398,14 @@ void EncoderExecutor::encode(const ModelInputParams& params,
     }
   }
 
+  const auto gather_start = EncoderClock::now();
   EncoderInputGatherVisitor inputs;
   CHECK(data.foreach (inputs));
   CHECK(inputs.finish(data));
 
+  const auto start = EncoderClock::now();
   MMDict outputs = run_encoder(params);
+  const auto end = EncoderClock::now();
   candidates.clear();
   if (host && leader) {
     CHECK(collect_unembedded(data, candidates));
@@ -226,11 +415,34 @@ void EncoderExecutor::encode(const ModelInputParams& params,
   CHECK(scatter.finish());
   for (const auto* item : candidates) {
     if (!item->has("audio|ctc_ids")) {
+      EncoderClock::time_point copied;
+      const bool sample = lookups.size() == 1 &&
+                          std::string_view(lookups.front().store) == "miss";
       host->insert(
           item->state().schedule_data().key,
           item->type(),
-          item->get<torch::Tensor>(get_embedding_key(item->type())).value());
+          item->get<torch::Tensor>(get_embedding_key(item->type())).value(),
+          sample ? &copied : nullptr);
+      if (copied != EncoderClock::time_point{}) {
+        record_single_ready(
+            params, *item, "single_cold_ready", copied - gather_start);
+      }
     }
+  }
+  if (cache) {
+    report_device_cache(*cache, before, params.multimodal.encoder_rank);
+  }
+  if (owner) {
+    const int64_t computed =
+        scatter.image_idx + scatter.video_idx + scatter.audio_idx;
+    const int64_t host_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+            .count();
+    if (computed > 0) {
+      MULTI_HISTOGRAM_OBSERVE(
+          encoder_cache_latency_microseconds, "encode_host_batch", host_us);
+    }
+    stats.finish(params, computed, dedup, computed > 0 ? host_us : 0);
   }
 
   if (original) {
