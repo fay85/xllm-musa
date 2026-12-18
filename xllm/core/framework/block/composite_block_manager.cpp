@@ -616,70 +616,102 @@ CompositeBlockManager::TrimOutcome CompositeBlockManager::trim_prefix_probes(
     return out;
   }
   ProbeResult* swa_probe = find_probe(BlockType::SWA);
-  if (requires_swa_probe) {
-    if (swa_probe == nullptr || swa_probe->block_size == 0 ||
-        std::none_of(swa_probe->blocks.begin(),
-                     swa_probe->blocks.end(),
-                     [](const Block& block) { return block.is_valid(); })) {
-      return out;
-    }
-  }
   ProbeResult* linear_probe = find_probe(BlockType::LINEAR);
-  if (has_linear_prefix_leaf) {
-    if (linear_probe == nullptr || linear_probe->block_size == 0 ||
-        std::none_of(linear_probe->blocks.begin(),
-                     linear_probe->blocks.end(),
-                     [](const Block& block) { return block.is_valid(); })) {
-      return out;
-    }
-  }
-  if (unit_size == 0) {
-    return out;
-  }
+  const bool swa_ok =
+      !requires_swa_probe ||
+      (swa_probe != nullptr && swa_probe->block_size > 0 &&
+       std::any_of(swa_probe->blocks.begin(),
+                   swa_probe->blocks.end(),
+                   [](const Block& block) { return block.is_valid(); }));
+  const bool linear_ok =
+      !has_linear_prefix_leaf ||
+      (linear_probe != nullptr && linear_probe->block_size > 0 &&
+       std::any_of(linear_probe->blocks.begin(),
+                   linear_probe->blocks.end(),
+                   [](const Block& block) { return block.is_valid(); }));
 
-  size_t safe_hit_tokens = sequence_prefix_token_limit(sequence);
-  for (const auto& probe : probes) {
-    if (probe.block_size == 0) {
-      return out;
-    }
-    safe_hit_tokens =
-        std::min(safe_hit_tokens, probe.blocks.size() * probe.block_size);
-  }
-  safe_hit_tokens = (safe_hit_tokens / unit_size) * unit_size;
-
-  while (safe_hit_tokens >= unit_size) {
-    bool all_ok = true;
-    if (linear_probe != nullptr) {
-      const size_t linear_index =
-          safe_hit_tokens / linear_probe->block_size - 1;
-      if (safe_hit_tokens % linear_probe->block_size != 0 ||
-          linear_index >= linear_probe->blocks.size() ||
-          !linear_probe->blocks[linear_index].is_valid()) {
-        all_ok = false;
+  size_t safe_hit_tokens = 0;
+  if (swa_ok && linear_ok && unit_size > 0) {
+    size_t candidate = sequence_prefix_token_limit(sequence);
+    for (const auto& probe : probes) {
+      if (probe.block_size == 0) {
+        candidate = 0;
+        break;
       }
+      candidate = std::min(candidate, probe.blocks.size() * probe.block_size);
     }
-    if (all_ok && swa_probe != nullptr && swa_window_blocks > 0) {
-      const size_t end = safe_hit_tokens / swa_probe->block_size;
-      const size_t tail_required = std::min(end, swa_window_blocks);
-      for (size_t i = end - tail_required; i < end; ++i) {
-        if (i >= swa_probe->blocks.size() || !swa_probe->blocks[i].is_valid()) {
+    candidate = (candidate / unit_size) * unit_size;
+
+    while (candidate >= unit_size) {
+      bool all_ok = true;
+      if (linear_probe != nullptr) {
+        const size_t linear_index = candidate / linear_probe->block_size - 1;
+        if (candidate % linear_probe->block_size != 0 ||
+            linear_index >= linear_probe->blocks.size() ||
+            !linear_probe->blocks[linear_index].is_valid()) {
           all_ok = false;
-          break;
         }
       }
+      if (all_ok && swa_probe != nullptr && swa_window_blocks > 0) {
+        const size_t end = candidate / swa_probe->block_size;
+        const size_t tail_required = std::min(end, swa_window_blocks);
+        for (size_t i = end - tail_required; i < end; ++i) {
+          if (i >= swa_probe->blocks.size() ||
+              !swa_probe->blocks[i].is_valid()) {
+            all_ok = false;
+            break;
+          }
+        }
+      }
+      if (all_ok) {
+        break;
+      }
+      candidate -= unit_size;
     }
-    if (all_ok) {
-      break;
+    if (candidate >= unit_size &&
+        (replay_tokens == 0 || candidate > replay_tokens)) {
+      safe_hit_tokens = candidate;
     }
-    safe_hit_tokens -= unit_size;
   }
-  if (safe_hit_tokens < unit_size ||
-      (replay_tokens > 0 && safe_hit_tokens <= replay_tokens)) {
+
+  // When Host already matched a longer restorable prefix than HBM's own
+  // self-contained safe_hit_tokens, retain HBM's already-probed KV blocks up
+  // to Host's media length so Host->HBM restore only transfers missing KV
+  // suffix blocks and auxiliary state (LINEAR / SWA).
+  size_t kv_mount_tokens = safe_hit_tokens;
+  const KVCacheState& host_state = sequence.host_kv_state();
+  if (host_state.prefix_cached_tokens() > safe_hit_tokens &&
+      host_state.kv_cache_tokens_num() > safe_hit_tokens) {
+    const size_t probed_kv_tokens =
+        kv_probe->blocks.size() * kv_probe->block_size;
+    const size_t reuse_tokens =
+        std::min({probed_kv_tokens,
+                  host_state.kv_cache_tokens_num(),
+                  sequence_prefix_token_limit(sequence)});
+    kv_mount_tokens =
+        std::max(safe_hit_tokens,
+                 (reuse_tokens / kv_probe->block_size) * kv_probe->block_size);
+  }
+  if (safe_hit_tokens == 0 && kv_mount_tokens == 0) {
     return out;
   }
 
   out.to_mount.reserve(probes.size());
   for (auto& probe : probes) {
+    if (probe.type == BlockType::KV) {
+      const size_t target_len = kv_mount_tokens / probe.block_size;
+      if (target_len == 0) {
+        continue;
+      }
+      if (probe.blocks.size() > target_len) {
+        probe.blocks.resize(target_len);
+      }
+      out.to_mount.emplace_back(std::move(probe));
+      continue;
+    }
+    if (safe_hit_tokens == 0) {
+      continue;
+    }
     const size_t target_len = safe_hit_tokens / probe.block_size;
     if (probe.type == BlockType::LINEAR) {
       // Keep only the deepest checkpoint. Logical placeholders before that
@@ -789,9 +821,9 @@ void CompositeBlockManager::allocate_shared_for_sequence(
     kv_state.set_prefix_cache_matched();
     return;
   }
-
   TrimOutcome trimmed = trim_prefix_probes(std::move(probes), *seq);
 
+  size_t mounted_kv_tokens = 0;
   for (ProbeResult& probe : trimmed.to_mount) {
     if (probe.blocks.empty()) {
       continue;
@@ -800,8 +832,17 @@ void CompositeBlockManager::allocate_shared_for_sequence(
         << "allocate_shared_for_sequence: existing blocks under type "
         << static_cast<int32_t>(probe.type);
     const size_t count = probe.blocks.size();
+    if (probe.type == BlockType::KV) {
+      mounted_kv_tokens = count * probe.block_size;
+    }
     kv_state.replace_composite_blocks(
         probe.type, std::move(probe.blocks), count);
+  }
+  if (mounted_kv_tokens > trimmed.safe_hit_tokens) {
+    VLOG(1) << "[HBMCache][HostLoadKvReuse] request_id=" << seq->request_id()
+            << " hbm_safe_hit_tokens=" << trimmed.safe_hit_tokens
+            << " reused_hbm_kv_tokens=" << mounted_kv_tokens
+            << " host_load_end=" << seq->host_kv_state().kv_cache_tokens_num();
   }
   kv_state.set_prefix_cached_tokens(trimmed.safe_hit_tokens);
   kv_state.set_kv_written_tokens_num(trimmed.safe_hit_tokens);

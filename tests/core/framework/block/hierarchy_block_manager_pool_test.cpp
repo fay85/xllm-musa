@@ -5032,6 +5032,9 @@ TEST(HierarchyBlockManagerPoolTest,
 
   // A new sequence with the same prefix hits Host at physical granularity and
   // produces an H2D batch with 4 distinct stripes targeting 1 HBM block.
+  // Clear HBM prefix cache so consumer exercises full Host->HBM stripe H2D
+  // instead of reusing producer's cached HBM KV block.
+  HierarchyPoolTestPeer::device_composite(pool)->reset_prefix_cache();
   Sequence consumer = make_test_sequence(2, tokens);
   pool.allocate_shared(&consumer);
   EXPECT_EQ(consumer.host_kv_state().kv_cache_tokens_num(), 16u);
@@ -6089,6 +6092,253 @@ TEST(HierarchyBlockManagerPoolTest,
   }
   EXPECT_EQ(kv_cnt, 4u);
   EXPECT_EQ(lin_cnt, 1u);
+}
+
+TEST(HierarchyBlockManagerPoolTest, HostLoadReusesCachedHbmKvBlocks) {
+  constexpr int32_t kBlockSize = 128;
+  const int32_t original_chunk_size =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+  const auto restore_chunk_size = folly::makeGuard([original_chunk_size] {
+    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
+        original_chunk_size;
+  });
+  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
+      kBlockSize;
+
+  std::vector<int32_t> tokens_640(640);
+  for (size_t i = 0; i < tokens_640.size(); ++i) {
+    tokens_640[i] = 1000 + static_cast<int32_t>(i);
+  }
+  const std::vector<int32_t> tokens_513(tokens_640.begin(),
+                                        tokens_640.begin() + 513);
+  const std::vector<int32_t> tokens_257(tokens_640.begin(),
+                                        tokens_640.begin() + 257);
+  const std::vector<int32_t> tokens_129(tokens_640.begin(),
+                                        tokens_640.begin() + 129);
+
+  auto make_linear_pool_options = [&](uint32_t linear_blocks) {
+    BlockManagerPool::Options options = make_flat_kv_options();
+    options.kv_block_size(kBlockSize)
+        .linear_checkpoint_stride(kBlockSize)
+        .num_blocks(64)
+        .host_num_blocks_by_type(
+            {{BlockType::KV, 64}, {BlockType::LINEAR, 16}});
+    options.block_pools()[BlockType::KV] = 64;
+    options.block_pools()[BlockType::LINEAR] = linear_blocks;
+    return options;
+  };
+
+  auto record_kv_ids = [&](const Sequence& seq,
+                           size_t cached_tokens,
+                           std::vector<int32_t>* kv_ids) {
+    if (kv_ids == nullptr) {
+      return;
+    }
+    kv_ids->clear();
+    const size_t n_blocks = cached_tokens / kBlockSize;
+    kv_ids->reserve(n_blocks);
+    const Slice<Block> blocks = seq.kv_state().blocks(BlockType::KV);
+    for (size_t i = 0; i < n_blocks; ++i) {
+      kv_ids->emplace_back(blocks[i].id());
+    }
+  };
+
+  auto warm_hbm_and_host = [&](HierarchyBlockManagerPool& pool,
+                               size_t seq_idx,
+                               const std::vector<int32_t>& warm_tokens,
+                               size_t cached_tokens,
+                               std::vector<int32_t>* kv_ids = nullptr) {
+    Sequence warm_seq = make_test_sequence(seq_idx, warm_tokens);
+    ASSERT_TRUE(pool.allocate(&warm_seq, warm_tokens.size()));
+    warm_seq.kv_state().set_kv_cache_tokens_num(cached_tokens);
+    warm_seq.kv_state().set_kv_written_tokens_num(cached_tokens);
+    ASSERT_TRUE(pool.allocate(&warm_seq, warm_tokens.size()));
+    HierarchyPoolTestPeer::complete_offload_pairs(pool);
+    record_kv_ids(warm_seq, cached_tokens, kv_ids);
+    pool.deallocate(&warm_seq);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  };
+
+  auto warm_hbm_only = [&](CompositeBlockManager& device_composite,
+                           size_t seq_idx,
+                           const std::vector<int32_t>& warm_tokens,
+                           size_t cached_tokens,
+                           bool publish_linear,
+                           std::vector<int32_t>* kv_ids = nullptr) {
+    Sequence warm_seq = make_test_sequence(seq_idx, warm_tokens);
+    ASSERT_TRUE(
+        device_composite.allocate_sequence(&warm_seq, warm_tokens.size()));
+    warm_seq.kv_state().set_kv_cache_tokens_num(cached_tokens);
+    warm_seq.kv_state().set_kv_written_tokens_num(cached_tokens);
+    device_composite.cache_full_blocks_for_sequence(&warm_seq);
+    if (publish_linear) {
+      ASSERT_TRUE(
+          device_composite.allocate_sequence(&warm_seq, warm_tokens.size()));
+    }
+    record_kv_ids(warm_seq, cached_tokens, kv_ids);
+    device_composite.deallocate_for_sequence(&warm_seq);
+  };
+
+  {
+    SCOPED_TRACE("linear_full_and_partial_hbm_kv_reuse");
+    HierarchyBlockManagerPool pool(
+        make_linear_pool_options(/*linear_blocks=*/16));
+    CompositeBlockManager* device_composite =
+        HierarchyPoolTestPeer::device_composite(pool);
+    std::vector<int32_t> full_kv_ids;
+    ASSERT_NO_FATAL_FAILURE(warm_hbm_and_host(
+        pool, /*seq_idx=*/0, tokens_513, /*cached_tokens=*/512, &full_kv_ids));
+    ASSERT_EQ(full_kv_ids.size(), 4u);
+
+    // Evict HBM LINEAR while keeping HBM KV[0..3] and Host KV[0..3]+LINEAR[3].
+    device_composite->leaf_entries()
+        .at(BlockType::LINEAR)
+        .leaf->reset_prefix_cache();
+
+    Sequence full_seq = make_test_sequence(/*index=*/1, tokens_640);
+    ASSERT_TRUE(pool.allocate(&full_seq, 640));
+    EXPECT_EQ(full_seq.kv_state().kv_written_tokens_num(), 512u);
+    EXPECT_EQ(full_seq.kv_state().kv_cache_tokens_num(), 512u);
+    EXPECT_EQ(full_seq.kv_state().num_cached_blocks(BlockType::KV), 4u);
+    const Slice<Block> mounted_full = full_seq.kv_state().blocks(BlockType::KV);
+    ASSERT_GE(mounted_full.size(), 4u);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(mounted_full[i].id(), full_kv_ids[i]);
+    }
+    const std::vector<BlockTransferInfo> full_loads =
+        HierarchyPoolTestPeer::pending_load_infos(pool);
+    ASSERT_EQ(full_loads.size(), 1u);
+    EXPECT_EQ(full_loads.front().block_type, BlockType::LINEAR);
+    HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+    pool.deallocate(&full_seq);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+
+    // Reset HBM completely and re-warm only KV[0..1] on HBM while Host still
+    // holds KV[0..3]+LINEAR[3].
+    device_composite->reset_prefix_cache();
+    std::vector<int32_t> partial_kv_ids;
+    ASSERT_NO_FATAL_FAILURE(warm_hbm_only(*device_composite,
+                                          /*seq_idx=*/2,
+                                          tokens_257,
+                                          /*cached_tokens=*/256,
+                                          /*publish_linear=*/false,
+                                          &partial_kv_ids));
+    ASSERT_EQ(partial_kv_ids.size(), 2u);
+
+    Sequence partial_seq = make_test_sequence(/*index=*/3, tokens_640);
+    ASSERT_TRUE(pool.allocate(&partial_seq, 640));
+    const Slice<Block> mounted_partial =
+        partial_seq.kv_state().blocks(BlockType::KV);
+    ASSERT_GE(mounted_partial.size(), 4u);
+    for (size_t i = 0; i < 2; ++i) {
+      EXPECT_EQ(mounted_partial[i].id(), partial_kv_ids[i]);
+    }
+    const std::vector<BlockTransferInfo> partial_loads =
+        HierarchyPoolTestPeer::pending_load_infos(pool);
+    ASSERT_EQ(partial_loads.size(), 3u);
+    const Slice<XXH3Key> hashes = partial_seq.block_hashes(kBlockSize);
+    EXPECT_EQ(partial_loads[0].block_type, BlockType::KV);
+    EXPECT_EQ(partial_loads[0].dst_block_id, mounted_partial[2].id());
+    EXPECT_TRUE(XXH3Key(partial_loads[0].hash_key) == hashes[2]);
+    EXPECT_EQ(partial_loads[1].block_type, BlockType::KV);
+    EXPECT_EQ(partial_loads[1].dst_block_id, mounted_partial[3].id());
+    EXPECT_TRUE(XXH3Key(partial_loads[1].hash_key) == hashes[3]);
+    EXPECT_EQ(partial_loads[2].block_type, BlockType::LINEAR);
+    HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+    pool.deallocate(&partial_seq);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  }
+
+  {
+    SCOPED_TRACE("allocation_failure_retry_and_reset_releases_reused_hbm_kv");
+    HierarchyBlockManagerPool pool(
+        make_linear_pool_options(/*linear_blocks=*/4));
+    CompositeBlockManager* device_composite =
+        HierarchyPoolTestPeer::device_composite(pool);
+    BlockManager* kv_leaf =
+        device_composite->leaf_entries().at(BlockType::KV).leaf.get();
+    ASSERT_NO_FATAL_FAILURE(warm_hbm_and_host(
+        pool, /*seq_idx=*/10, tokens_513, /*cached_tokens=*/512));
+    device_composite->leaf_entries()
+        .at(BlockType::LINEAR)
+        .leaf->reset_prefix_cache();
+    ASSERT_NO_FATAL_FAILURE(warm_hbm_only(*device_composite,
+                                          /*seq_idx=*/11,
+                                          tokens_129,
+                                          /*cached_tokens=*/128,
+                                          /*publish_linear=*/true));
+
+    const size_t evictable_before = kv_leaf->num_evictable_blocks();
+    ASSERT_EQ(evictable_before, 4u);
+
+    Sequence seq = make_test_sequence(/*index=*/12, tokens_640);
+    pool.allocate_shared(&seq);
+    ASSERT_EQ(seq.kv_state().prefix_cached_tokens(), 128u);
+    ASSERT_EQ(seq.host_kv_state().prefix_cached_tokens(), 512u);
+    ASSERT_EQ(seq.kv_state().num_blocks(BlockType::KV), 4u);
+    ASSERT_EQ(seq.kv_state().num_cached_blocks(BlockType::KV), 4u);
+    EXPECT_EQ(kv_leaf->num_evictable_blocks(), 0u);
+
+    std::vector<Block> linear_blocker =
+        device_composite->allocate_blocks(BlockType::LINEAR, /*num_blocks=*/2);
+    ASSERT_EQ(linear_blocker.size(), 2u);
+
+    EXPECT_FALSE(pool.allocate(&seq, 640));
+    EXPECT_EQ(seq.kv_state().num_blocks(BlockType::KV), 4u);
+    EXPECT_EQ(seq.kv_state().num_cached_blocks(BlockType::KV), 4u);
+
+    linear_blocker.clear();
+    ASSERT_TRUE(pool.allocate(&seq, 640));
+    EXPECT_EQ(seq.kv_state().kv_written_tokens_num(), 512u);
+    const std::vector<BlockTransferInfo> loads =
+        HierarchyPoolTestPeer::pending_load_infos(pool);
+    ASSERT_EQ(loads.size(), 1u);
+    EXPECT_EQ(loads.front().block_type, BlockType::LINEAR);
+    HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+    pool.deallocate(&seq);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+    EXPECT_EQ(kv_leaf->num_evictable_blocks(), evictable_before);
+
+    Sequence reset_seq = make_test_sequence(/*index=*/13, tokens_640);
+    pool.allocate_shared(&reset_seq);
+    ASSERT_EQ(reset_seq.kv_state().num_blocks(BlockType::KV), 4u);
+    EXPECT_EQ(kv_leaf->num_evictable_blocks(), 0u);
+    reset_seq.reset();
+    EXPECT_EQ(kv_leaf->num_evictable_blocks(), evictable_before);
+  }
+
+  {
+    SCOPED_TRACE("cold_hbm_linear_same_tick_does_not_steal_inflight_h2d");
+    HierarchyBlockManagerPool pool(
+        make_linear_pool_options(/*linear_blocks=*/16));
+    CompositeBlockManager* device_composite =
+        HierarchyPoolTestPeer::device_composite(pool);
+    ASSERT_NO_FATAL_FAILURE(warm_hbm_and_host(
+        pool, /*seq_idx=*/20, tokens_513, /*cached_tokens=*/512));
+    device_composite->reset_prefix_cache();
+
+    Sequence first = make_test_sequence(/*index=*/21, tokens_640);
+    Sequence second = make_test_sequence(/*index=*/22, tokens_640);
+    pool.allocate_shared(&first);
+    pool.allocate_shared(&second);
+    ASSERT_EQ(first.kv_state().num_blocks(BlockType::KV), 0u);
+    ASSERT_EQ(second.kv_state().num_blocks(BlockType::KV), 0u);
+
+    ASSERT_TRUE(pool.allocate(&first, 640));
+    ASSERT_TRUE(pool.allocate(&second, 640));
+    EXPECT_EQ(HierarchyPoolTestPeer::pending_load_infos(pool).size(), 10u);
+    const Slice<Block> first_kv = first.kv_state().blocks(BlockType::KV);
+    const Slice<Block> second_kv = second.kv_state().blocks(BlockType::KV);
+    ASSERT_GE(first_kv.size(), 4u);
+    ASSERT_GE(second_kv.size(), 4u);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_NE(first_kv[i].id(), second_kv[i].id());
+    }
+    HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+    pool.deallocate(&first);
+    pool.deallocate(&second);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  }
 }
 
 }  // namespace

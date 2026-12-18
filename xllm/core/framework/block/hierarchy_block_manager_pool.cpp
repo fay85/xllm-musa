@@ -728,6 +728,11 @@ void HierarchyBlockManagerPool::collect_load_pairs(Sequence* sequence) {
   const size_t replay_tokens =
       block_managers_[dp_rank]->swa_prefix_replay_tokens();
   const size_t host_load_end = host_tokens;
+  const size_t hbm_cached_kv_tokens =
+      hbm_state.num_cached_blocks(BlockType::KV) *
+      device_kv_block_size(device_manager);
+  const size_t kv_load_begin =
+      std::min(std::max(hbm_written, hbm_cached_kv_tokens), host_load_end);
 
   std::vector<LoadBlockPair>& load_pairs = pending_load_pairs_[dp_rank];
   const size_t saved_size = load_pairs.size();
@@ -735,18 +740,27 @@ void HierarchyBlockManagerPool::collect_load_pairs(Sequence* sequence) {
     if (type == BlockType::LINEAR) {
       collect_linear_load_pair(*sequence, load_pairs);
     } else {
+      const size_t begin_tokens =
+          type == BlockType::KV ? kv_load_begin : hbm_written;
       collect_range_load_pairs(*sequence,
                                *device_manager.leaf_entries().at(type).leaf,
                                *entry.leaf,
-                               hbm_written,
+                               begin_tokens,
                                host_load_end,
                                load_pairs);
     }
   }
-  CHECK_GT(load_pairs.size(), saved_size)
-      << "Expected non-empty H2D load pairs: request_id="
-      << sequence->request_id() << " hbm_written=" << hbm_written
-      << " host_load_end=" << host_load_end;
+  const bool expects_h2d_load =
+      kv_load_begin < host_load_end ||
+      host_manager->leaf_entries().contains(BlockType::LINEAR) ||
+      host_manager->leaf_entries().contains(BlockType::SWA);
+  if (expects_h2d_load) {
+    CHECK_GT(load_pairs.size(), saved_size)
+        << "Expected non-empty H2D load pairs: request_id="
+        << sequence->request_id() << " hbm_written=" << hbm_written
+        << " kv_load_begin=" << kv_load_begin
+        << " host_load_end=" << host_load_end;
+  }
   if (host_manager->leaf_entries().contains(BlockType::LINEAR)) {
     device_manager.leaf_entries()
         .at(BlockType::LINEAR)
@@ -799,14 +813,9 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
 
   const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
   auto* composite = block_managers_[dp_rank].get();
-  KVCacheState& hbm_state = sequence->kv_state();
-  if (!hbm_state.prefix_cache_matched()) {
-    composite->allocate_shared_for_sequence(sequence);
-    VLOG(1) << "[HBMCache][PrefixHit] request_id=" << sequence->request_id()
-            << " dp_rank=" << dp_rank
-            << " hbm_hit_tokens=" << hbm_state.prefix_cached_tokens();
-  }
-
+  // Probe Host before HBM (matching kvcache-store prefetch order) so HBM's
+  // composite trim can retain cached KV blocks up to Host's restore boundary
+  // when auxiliary HBM state (LINEAR / SWA) was evicted.
   KVCacheState& host_state = sequence->host_kv_state();
   if (!host_state.prefix_cache_matched()) {
     auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
@@ -814,6 +823,14 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
     host_manager->allocate_shared_for_sequence(sequence, host_state);
     apply_host_swa_prefix_replay_cursor_impl(*composite, *sequence);
     host_state.set_prefix_cache_matched();
+  }
+
+  KVCacheState& hbm_state = sequence->kv_state();
+  if (!hbm_state.prefix_cache_matched()) {
+    composite->allocate_shared_for_sequence(sequence);
+    VLOG(1) << "[HBMCache][PrefixHit] request_id=" << sequence->request_id()
+            << " dp_rank=" << dp_rank
+            << " hbm_hit_tokens=" << hbm_state.prefix_cached_tokens();
   }
 }
 
