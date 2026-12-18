@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <limits>
 #include <string>
 
@@ -108,24 +109,9 @@ DEFINE_bool(
     false,
     "Whether to decode both audio and video when the input is a video.");
 
-DEFINE_int32(audio_max_upload_file_mb,
-             25,
-             "Maximum accepted speech-to-text audio file size in MiB.");
-
-DEFINE_int32(audio_max_decode_duration_s,
-             600,
-             "Maximum decoded speech-to-text audio duration in seconds. "
-             "0 disables the limit.");
-
-DEFINE_int32(video_decode_max_mib,
-             1536,
-             "Per-video MiB limit for sampled RGB storage and, separately, "
-             "buffered device decoder packets.");
-
-DEFINE_int32(video_decode_total_mib,
-             2560,
-             "Process MiB limit shared by sampled RGB storage and buffered "
-             "device decoder packets.");
+DEFINE_string(media_io_kwargs,
+              "{}",
+              "JSON media input limits and I/O options.");
 
 DEFINE_bool(enable_mm_encoder_dp,
             false,
@@ -182,10 +168,7 @@ void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_download_headers);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_download_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_audio_in_video);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_upload_file_mb);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_max_mib);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(media_io_kwargs);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(media_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_receive_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_send_pool_size);
@@ -210,10 +193,36 @@ void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(mm_download_headers);
   XLLM_CONFIG_ASSIGN_FROM_JSON(mm_download_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_audio_in_video);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_upload_file_mb);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_max_mib);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_total_mib);
+  audio_max_upload_file_mb(json.value_or<int32_t>("audio_max_upload_file_mb",
+                                                  audio_max_upload_file_mb()));
+  audio_max_decode_duration_s(json.value_or<int32_t>(
+      "audio_max_decode_duration_s", audio_max_decode_duration_s()));
+  image_decode_max_pixels(json.value_or<int64_t>("image_decode_max_pixels",
+                                                 image_decode_max_pixels()));
+  image_decode_request_mib(json.value_or<int32_t>("image_decode_request_mib",
+                                                  image_decode_request_mib()));
+  image_encoded_max_mib(
+      json.value_or<int32_t>("image_encoded_max_mib", image_encoded_max_mib()));
+  image_encoded_request_mib(json.value_or<int32_t>(
+      "image_encoded_request_mib", image_encoded_request_mib()));
+  audio_encoded_max_mib(
+      json.value_or<int32_t>("audio_encoded_max_mib", audio_encoded_max_mib()));
+  video_encoded_max_mib(
+      json.value_or<int32_t>("video_encoded_max_mib", video_encoded_max_mib()));
+  media_encoded_request_mib(json.value_or<int32_t>(
+      "media_encoded_request_mib", media_encoded_request_mib()));
+  if (!config::is_flag_specified("media_io_kwargs")) {
+    if (const auto* media = json.resolve("media_io_kwargs")) {
+      CHECK(media->is_object() || media->is_string())
+          << "media_io_kwargs must be a JSON object or a JSON string";
+      media_io_kwargs(media->is_object() ? media->dump()
+                                         : media->get<std::string>());
+    }
+  }
+  video_decode_max_mib(
+      json.value_or<int32_t>("video_decode_max_mib", video_decode_max_mib()));
+  video_decode_total_mib(json.value_or<int32_t>("video_decode_total_mib",
+                                                video_decode_total_mib()));
   XLLM_CONFIG_ASSIGN_FROM_JSON(media_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_receive_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_send_pool_size);
@@ -269,6 +278,22 @@ void MultimodalConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, audio_max_decode_duration_s);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, image_decode_max_pixels);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, image_decode_request_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, image_encoded_max_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, image_encoded_request_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, audio_encoded_max_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, video_encoded_max_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, media_encoded_request_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, media_io_kwargs);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, video_decode_max_mib);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, video_decode_total_mib);
@@ -282,13 +307,97 @@ MultimodalConfig& MultimodalConfig::get_instance() {
 }
 
 void MultimodalConfig::initialize() {
+  const MultimodalConfig defaults;
+  audio_max_upload_file_mb(defaults.audio_max_upload_file_mb());
+  audio_max_decode_duration_s(defaults.audio_max_decode_duration_s());
+  video_decode_max_mib(defaults.video_decode_max_mib());
+  video_decode_total_mib(defaults.video_decode_total_mib());
+  image_decode_max_pixels(defaults.image_decode_max_pixels());
+  image_decode_request_mib(defaults.image_decode_request_mib());
+  image_encoded_max_mib(defaults.image_encoded_max_mib());
+  image_encoded_request_mib(defaults.image_encoded_request_mib());
+  audio_encoded_max_mib(defaults.audio_encoded_max_mib());
+  video_encoded_max_mib(defaults.video_encoded_max_mib());
+  media_encoded_request_mib(defaults.media_encoded_request_mib());
   from_flags();
-  if (const auto& json_config = config::get_parsed_json_config()) {
+  const auto& json_config = config::get_parsed_json_config();
+  if (json_config) {
     from_json(*json_config);
   }
+  image_background_ = kDefaultImageBackground;
+  const auto media = nlohmann::json::parse(media_io_kwargs(), nullptr, false);
+  CHECK(media.is_object()) << "media_io_kwargs must be a JSON object";
+  bool has_video_decode_max =
+      json_config &&
+      json_config->value<int32_t>("video_decode_max_mib").has_value();
+  for (const auto& [group, options] : media.items()) {
+    CHECK(group == "image" || group == "audio" || group == "video" ||
+          group == "request")
+        << "Unsupported media_io_kwargs group: " << group;
+    CHECK(options.is_object())
+        << "media_io_kwargs." << group << " must be an object";
+    for (const auto& [key, value] : options.items()) {
+      if (group == "image" && key == "rgba_background_color") {
+        CHECK(value.is_array() && value.size() == image_background_.size())
+            << "rgba_background_color must contain three RGB components";
+        for (size_t channel = 0; channel < image_background_.size();
+             ++channel) {
+          const auto& component = value[channel];
+          CHECK(component.is_number_integer() && component.get<double>() >= 0 &&
+                component.get<double>() <= 255)
+              << "RGB components must be integers in [0, 255]";
+          image_background_[channel] = component.get<uint8_t>();
+        }
+        continue;
+      }
+      CHECK(value.is_number_integer() && value.get<double>() >= 0 &&
+            value.get<double>() <= std::numeric_limits<int32_t>::max())
+          << "Invalid media_io_kwargs." << group << "." << key;
+      const int32_t limit = value.get<int32_t>();
+      if (group == "request" && key == "encoded_max_mib") {
+        media_encoded_request_mib(limit);
+      } else if (group == "image" && key == "encoded_max_mib") {
+        image_encoded_max_mib(limit);
+      } else if (group == "image" && key == "encoded_request_mib") {
+        image_encoded_request_mib(limit);
+      } else if (group == "image" && key == "decode_max_pixels") {
+        image_decode_max_pixels(limit);
+      } else if (group == "image" && key == "decode_request_mib") {
+        image_decode_request_mib(limit);
+      } else if (group == "audio" && key == "encoded_max_mib") {
+        audio_encoded_max_mib(limit);
+      } else if (group == "audio" && key == "upload_max_mib") {
+        audio_max_upload_file_mb(limit);
+      } else if (group == "audio" && key == "decode_max_duration_s") {
+        audio_max_decode_duration_s(limit);
+      } else if (group == "video" && key == "encoded_max_mib") {
+        video_encoded_max_mib(limit);
+      } else if (group == "video" && key == "decode_max_mib") {
+        video_decode_max_mib(limit);
+        has_video_decode_max = true;
+      } else if (group == "video" && key == "decode_process_mib") {
+        video_decode_total_mib(limit);
+      } else {
+        LOG(FATAL) << "Unsupported media_io_kwargs." << group << "." << key;
+      }
+    }
+  }
+  CHECK_GT(image_decode_max_pixels(), 0);
+  CHECK_GT(image_decode_request_mib(), 0);
+  CHECK_GT(image_encoded_max_mib(), 0);
+  CHECK_GT(image_encoded_request_mib(), 0);
+  CHECK_GT(audio_encoded_max_mib(), 0);
+  CHECK_GT(audio_max_upload_file_mb(), 0);
+  CHECK_GE(audio_max_decode_duration_s(), 0);
+  CHECK_GT(video_encoded_max_mib(), 0);
+  CHECK_GT(media_encoded_request_mib(), 0);
   CHECK(media_backend() == "cpu" || media_backend() == "device")
       << "media_backend must be cpu or device";
   CHECK_GT(mm_download_timeout_ms(), 0);
+  if (!has_video_decode_max) {
+    video_decode_max_mib(
+        std::min(video_decode_max_mib(), video_decode_total_mib()));
+  }
   CHECK_GT(video_decode_max_mib(), 0);
   CHECK_GE(video_decode_total_mib(), video_decode_max_mib());
   processor_args_ = nlohmann::json::object();

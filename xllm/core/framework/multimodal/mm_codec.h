@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <torch/torch.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <opencv2/opencv.hpp>
@@ -43,6 +44,22 @@ Status decode_image_media_input(const proto::ImageMediaInput& image,
                                 MMContent& content,
                                 std::string& payload);
 
+inline constexpr uint64_t kImageDecodeBytesPerPixel = 7;
+
+class MediaRequestBudget final {
+ public:
+  MediaRequestBudget();
+  explicit MediaRequestBudget(uint64_t max_bytes) : max_bytes_(max_bytes) {}
+  bool reserve_image_decode(uint64_t bytes);
+  bool reserve_encoded(MMType type, uint64_t bytes);
+
+ private:
+  const uint64_t max_bytes_;
+  std::atomic<uint64_t> used_bytes_{0};
+  std::atomic<uint64_t> encoded_image_bytes_{0};
+  std::atomic<uint64_t> encoded_bytes_{0};
+};
+
 class OpenCVImageDecoder {
  public:
   OpenCVImageDecoder() = default;
@@ -50,7 +67,10 @@ class OpenCVImageDecoder {
 
   bool decode(std::string_view raw_data,
               torch::Tensor& t,
-              bool preserve_alpha = false);
+              bool preserve_alpha = false,
+              MediaRequestBudget* budget = nullptr,
+              bool* limit_exceeded = nullptr,
+              bool* invalid_header = nullptr);
 };
 
 class OpenCVImageEncoder {

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/common/message.h"
@@ -29,6 +30,7 @@ struct MMInputItem;
 class BinaryPayload;
 class MMInput;
 class MediaCodec;
+class MediaRequestBudget;
 
 class MMHandlerBase {
  public:
@@ -37,28 +39,56 @@ class MMHandlerBase {
 
   MMErrCode process(const MMContent& content,
                     MMInputItem& input,
-                    const BinaryPayload& payload);
+                    const BinaryPayload& payload,
+                    MediaRequestBudget* media_budget = nullptr);
 
   virtual MMErrCode load(const MMContent& content,
                          MMInputItem& input,
                          const BinaryPayload& payload) = 0;
+  virtual MMErrCode load(const MMContent& content,
+                         MMInputItem& input,
+                         const BinaryPayload& payload,
+                         MediaRequestBudget* /*media_budget*/) {
+    return load(content, input, payload);
+  }
 
   virtual MMErrCode decode(MMInputItem& input) = 0;
+  virtual MMErrCode decode(MMInputItem& input,
+                           MediaRequestBudget* /*media_budget*/) {
+    return decode(input);
+  }
 
  protected:
+  MMErrCode load_media(
+      const MMContent& content,
+      MMInputItem& input,
+      const BinaryPayload& payload,
+      MMType type,
+      std::string_view data_url_prefix,
+      const std::string& url,
+      const std::unordered_map<std::string, std::string>& headers,
+      bool allow_local,
+      MediaRequestBudget* media_budget);
+
+ private:
   MMErrCode load_from_dataurl(const std::string& url,
                               std::string& data,
-                              const BinaryPayload& payload);
-
-  MMErrCode load_from_local(const std::string& url, std::string& data);
-
+                              const BinaryPayload& payload,
+                              MMType modality,
+                              uint64_t max_bytes,
+                              MediaRequestBudget& budget);
+  MMErrCode load_from_local(const std::string& url,
+                            std::string& data,
+                            MMType modality,
+                            uint64_t max_bytes,
+                            MediaRequestBudget& budget);
   MMErrCode load_from_http(
       const std::string& url,
       std::string& data,
-      const std::unordered_map<std::string, std::string>& headers = {});
-
- protected:
-  std::string httpurl_prefix_{"http"};
+      const std::unordered_map<std::string, std::string>& headers,
+      MMType modality,
+      uint64_t max_bytes,
+      MediaRequestBudget& budget);
 };
 
 class ImageHandler : public MMHandlerBase {
@@ -69,7 +99,13 @@ class ImageHandler : public MMHandlerBase {
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
                  const BinaryPayload& payload) override;
+  MMErrCode load(const MMContent& content,
+                 MMInputItem& input,
+                 const BinaryPayload& payload,
+                 MediaRequestBudget* media_budget) override;
   MMErrCode decode(MMInputItem& input) override;
+  MMErrCode decode(MMInputItem& input,
+                   MediaRequestBudget* media_budget) override;
 
  private:
   std::string dataurl_prefix_{"data:image"};
@@ -83,6 +119,10 @@ class VideoHandler : public MMHandlerBase {
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
                  const BinaryPayload& payload) override;
+  MMErrCode load(const MMContent& content,
+                 MMInputItem& input,
+                 const BinaryPayload& payload,
+                 MediaRequestBudget* media_budget) override;
   MMErrCode decode(MMInputItem& input) override;
 
  private:
@@ -99,6 +139,10 @@ class AudioHandler : public MMHandlerBase {
   MMErrCode load(const MMContent& content,
                  MMInputItem& input,
                  const BinaryPayload& payload) override;
+  MMErrCode load(const MMContent& content,
+                 MMInputItem& input,
+                 const BinaryPayload& payload,
+                 MediaRequestBudget* media_budget) override;
   MMErrCode decode(MMInputItem& input) override;
 
  private:
@@ -113,7 +157,8 @@ class MMHandlerSet {
   MMErrCode process(const std::string& type,
                     const MMContent& content,
                     MMInputItem& input,
-                    const BinaryPayload& payload);
+                    const BinaryPayload& payload,
+                    MediaRequestBudget* media_budget = nullptr);
 
  private:
   std::unordered_map<std::string, std::shared_ptr<MMHandlerBase>> handlers_;

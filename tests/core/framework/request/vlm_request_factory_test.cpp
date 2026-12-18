@@ -902,7 +902,9 @@ TEST_F(VLMRequestFactoryTest, FailedMediaTransferStillRecordsOneSample) {
   EXPECT_EQ(request, nullptr);
   ASSERT_TRUE(capture.status.has_value());
   EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(capture.status->message(), "Failed to decode multimodal input.");
+  EXPECT_EQ(capture.status->message(),
+            "Image header is invalid or unsupported. Expected static 8-bit "
+            "JPEG or WebP, or static PNG up to 8 bits per channel.");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
   EXPECT_EQ(HISTOGRAM_mm_transfer_latency_milliseconds.count(),
             before.transfer_count + 1);

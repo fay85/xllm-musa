@@ -137,6 +137,9 @@ enum class MMErrCode : uint8_t {
   HANDLER_ERR = 7,
   VIDEO_DECODE_LIMIT = 8,
   VIDEO_DECODE_BUSY = 9,
+  IMAGE_DECODE_LIMIT = 10,
+  MEDIA_ENCODED_LIMIT = 11,
+  IMAGE_HEADER_ERR = 12,
 };
 
 inline const char* MMErrToString(MMErrCode code) {
@@ -149,6 +152,13 @@ inline const char* MMErrToString(MMErrCode code) {
       return "Failed to download multimodal input from local url.";
     case MMErrCode::PARSE_EMB_ERR:
       return "Failed to parse input multimodal embedding.";
+    case MMErrCode::IMAGE_DECODE_LIMIT:
+      return "Image exceeds the pixel or request decode budget.";
+    case MMErrCode::MEDIA_ENCODED_LIMIT:
+      return "Media exceeds the encoded file or request byte budget.";
+    case MMErrCode::IMAGE_HEADER_ERR:
+      return "Image header is invalid or unsupported. Expected static 8-bit "
+             "JPEG or WebP, or static PNG up to 8 bits per channel.";
     case MMErrCode::DECODE_ERR:
       return "Failed to decode multimodal input.";
     case MMErrCode::VIDEO_DECODE_LIMIT:
@@ -166,6 +176,7 @@ inline const char* MMErrToString(MMErrCode code) {
 }
 
 class MMHandlerSet;
+class MediaRequestBudget;
 class ThreadPool;
 
 class MMInputTransfer {
@@ -181,7 +192,8 @@ class MMInputTransfer {
  private:
   MMErrCode process_item(const MMContent& content,
                          MMInputItem& input,
-                         const BinaryPayload& payload);
+                         const BinaryPayload& payload,
+                         MediaRequestBudget* media_budget);
   MMErrCode trans_impl(const std::vector<Message>& messages,
                        MMInput& inputs,
                        const std::vector<bool>* skip_items);
@@ -189,7 +201,8 @@ class MMInputTransfer {
                            std::vector<MMInputItem>& inputs,
                            const BinaryPayload& payload,
                            const std::vector<bool>* skip_items,
-                           size_t item_offset);
+                           size_t item_offset,
+                           MediaRequestBudget& media_budget);
 
   // Lazily creates threadpool_ on first use.
   ThreadPool& pool();

@@ -132,3 +132,50 @@ Stage failure rates reuse existing sample counts rather than adding success/tota
 Compute processor and encoder cache hit rates separately using `hit / (hit + miss)` deltas. An absent outcome series can be treated as zero, but no actual lookups or a zero window denominator means N/A, not a zero hit rate. Worker aggregation measures lookup work, not deduplicated requests. A processor-cache hit does not imply that download/decoding was skipped, and an encoder-cache hit does not imply that input H2D was avoided.
 
 The existing `encoder_cache_hit_rate` remains compatible; do not reconstruct cumulative hits from its window average. Existing latency metrics use bvar LatencyRecorder, not standard Prometheus bucket histograms.
+
+## Media input budgets
+
+The shared multimodal loader limits encoded file bytes before decoding. The default per-file limits are 10 MiB for images, 50 MiB for audio, and 384 MiB for video. Each multimodal request has a shared 512 MiB budget across all three modalities and all messages, with an additional 80 MiB cap for images. Use the shared --media_io_kwargs startup option to override the defaults. The table lists paths in its JSON object.
+
+| JSON key | Default | Scope |
+| --- | ---: | --- |
+| `image.encoded_max_mib` | 10 | Encoded bytes per image |
+| `audio.encoded_max_mib` | 50 | Encoded bytes per audio file |
+| `video.encoded_max_mib` | 384 | Encoded bytes per video |
+| `image.encoded_request_mib` | 80 | Encoded image bytes per request |
+| `request.encoded_max_mib` | 512 | Encoded media bytes per request |
+| `image.decode_max_pixels` | 200000000 | Original pixels per image |
+| `image.decode_request_mib` | 1536 | Estimated image decode bytes per request |
+| `audio.upload_max_mib` | 50 | Speech-to-text upload MiB |
+| `audio.decode_max_duration_s` | 900 | Speech-to-text duration in seconds (0 disables the limit) |
+| `video.decode_max_mib` | 2048 | Sampled RGB buffer MiB per video |
+| `video.decode_process_mib` | 3072 | Sampled RGB buffer MiB per process |
+
+Base64 inputs are checked before conversion using the resulting file size. HTTP inputs are checked after bRPC buffers the response and before copying the payload. Media served from cache without loading does not consume this budget. Each separately submitted preprocessing RPC has its own budget.
+
+Before full image decoding, the loader charges seven bytes per original pixel for the estimated decoded buffer and RGB output. Supported inputs are static JPEG, static PNG with up to eight bits per channel, and static WebP. Oversized, unrecognized, or damaged images return request errors.
+
+Use the `--media_io_kwargs` startup option with JSON value `{"image":{"rgba_background_color":[0,0,0]}}` to set the background for transparent images. The default is white. Use the same value on all nodes that preprocess images in a disaggregated deployment.
+
+Set `--media_io_kwargs='{"image":{"encoded_request_mib":100}}'` to set a 100 MiB budget for encoded images per request. Flat budget fields in the existing startup JSON file remain accepted. Fields inside `media_io_kwargs` take precedence.
+
+Deployments using the former command-line flags must migrate them to the corresponding paths in the `--media_io_kwargs` JSON object. Existing flat keys in a startup JSON file remain supported, and the nested values take precedence for the same setting.
+
+| Former CLI flag | JSON path |
+| --- | --- |
+| `--audio_max_upload_file_mb` | `audio.upload_max_mib` |
+| `--audio_max_decode_duration_s` | `audio.decode_max_duration_s` |
+| `--video_decode_max_mib` | `video.decode_max_mib` |
+| `--video_decode_total_mib` | `video.decode_process_mib` |
+
+Images in other formats, including BMP, GIF, TIFF, and JPEG 2000, return an invalid or unsupported image header error on this input path.
+
+In the startup JSON file, set the option as an object or a string containing that object. For example:
+
+```json
+{"media_io_kwargs":{"image":{"encoded_max_mib":2},"video":{"decode_process_mib":1800}}}
+```
+
+The CLI value takes precedence over the file's media_io_kwargs value. When the per-video RGB limit is omitted, its default is capped by the process budget. Explicit per-video limits must fit within the process budget.
+
+Native media RPCs also enforce their existing inline transport guard: raw image bytes are capped at 16 MiB, and media URL strings are capped at the Base64 length for 16 MiB plus 256 bytes. This applies to inline Data URLs for images, audio, and video. An HTTP URL sends only the link in the RPC. The downloaded file is checked separately against the configured media budgets.

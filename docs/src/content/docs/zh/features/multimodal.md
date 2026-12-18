@@ -129,3 +129,50 @@ mm_cache_lookups_total_cache_encoder_outcome_hit
 缓存命中率分别按 processor、encoder 的 `hit / (hit + miss)` 增量计算，不混合缓存层。未出现的结果序列可按零处理，但没有实际 lookup 或窗口分母为零时应显示 N/A，而不是零命中率。worker 汇总代表实际 lookup 工作量，不是去重请求数。processor cache 命中不代表跳过下载/解码，encoder cache 命中也不代表省去了输入 H2D。
 
 已有 `encoder_cache_hit_rate` 保持兼容；不要从其窗口平均值反推累计命中次数。已有 latency 指标是 bvar LatencyRecorder，不是标准 Prometheus bucket histogram。
+
+## 多模态媒体输入预算
+
+公共多模态加载层在解码前限制原始文件字节。单文件默认上限为图片 10 MiB、音频 50 MiB、视频 384 MiB。同一请求的全部图片、音频和视频跨消息共享 512 MiB 的总预算，其中图片合计还受 80 MiB 上限约束。可通过统一启动参数 --media_io_kwargs 覆盖默认值。下表列出其 JSON 字段路径。
+
+| JSON 字段 | 默认值 | 作用范围 |
+| --- | ---: | --- |
+| `image.encoded_max_mib` | 10 | 单图源文件 MiB |
+| `audio.encoded_max_mib` | 50 | 单个音频源文件 MiB |
+| `video.encoded_max_mib` | 384 | 单个视频源文件 MiB |
+| `image.encoded_request_mib` | 80 | 整请求图片源文件合计 MiB |
+| `request.encoded_max_mib` | 512 | 整请求全部媒体源文件合计 MiB |
+| `image.decode_max_pixels` | 200000000 | 单图原始像素数 |
+| `image.decode_request_mib` | 1536 | 整请求图片估算解码 MiB |
+| `audio.upload_max_mib` | 50 | 语音转文字上传 MiB |
+| `audio.decode_max_duration_s` | 900 | 语音转文字解码秒数，0 关闭时长限制 |
+| `video.decode_max_mib` | 2048 | 单视频采样 RGB 缓冲 MiB |
+| `video.decode_process_mib` | 3072 | 单进程采样 RGB 缓冲 MiB |
+
+Base64 在转换前按转换后的文件大小检查。HTTP 来源在 bRPC 缓冲响应后、复制媒体内容前检查。缓存命中且跳过加载的媒体不占用该预算。独立提交的预处理 RPC 各自计费。
+
+完整图片解码前按原图每像素 7 字节估算解码缓冲和 RGB 结果。受保护的图片入口支持静态 JPEG、每通道至多 8 位的静态 PNG 和静态 WebP。超限、无法识别或损坏的图片返回请求错误。
+
+启动参数 `--media_io_kwargs` 可用 JSON 值 `{"image":{"rgba_background_color":[0,0,0]}}` 指定透明图片的 RGB 合成底色，默认白色。分离部署时，参与图片预处理的服务应使用相同颜色。
+
+使用 `--media_io_kwargs='{"image":{"encoded_request_mib":100}}'` 可将整请求图片上限改为 100 MiB。已有启动 JSON 文件中的平铺预算字段仍可读取，同一项以 `media_io_kwargs` 内的值为准。
+
+使用以下旧命令行参数的部署需要迁移到 `--media_io_kwargs` 对应的 JSON 字段。启动 JSON 文件中的旧平铺字段仍可读取，同一项以统一参数中的值为准。
+
+| 已移除的命令行参数 | JSON 字段路径 |
+| --- | --- |
+| `--audio_max_upload_file_mb` | `audio.upload_max_mib` |
+| `--audio_max_decode_duration_s` | `audio.decode_max_duration_s` |
+| `--video_decode_max_mib` | `video.decode_max_mib` |
+| `--video_decode_total_mib` | `video.decode_process_mib` |
+
+这条图片路径对 BMP、GIF、TIFF、JPEG 2000 等其他格式返回图片头无效或格式不支持错误。
+
+启动配置文件里的 media_io_kwargs 支持直接写成对象，也支持包含该对象的 JSON 字符串。
+
+```json
+{"media_io_kwargs":{"image":{"encoded_max_mib":2},"video":{"decode_process_mib":1800}}}
+```
+
+命令行指定的 media_io_kwargs 优先于文件中的同名配置。未设置单视频 RGB 缓冲上限时，默认值最多取到进程预算。显式设置的单视频上限必须在进程预算以内。
+
+Native 媒体 RPC 还有独立的内联传输检查。原始图片二进制上限为 16 MiB。媒体 URL 字符串的长度上限为 16 MiB 对应的 Base64 长度再加 256 字节，图片、音频和视频的 Data URL 都受此约束。走 HTTP URL 时，RPC 只传链接，下载后的文件再按媒体预算检查。

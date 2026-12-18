@@ -21,11 +21,12 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
-#include <iterator>
 #include <string_view>
 
 #include "common/global_flags.h"
+#include "core/common/constants.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/util/binary_payload.h"
 #include "core/util/hash_util.h"
@@ -74,19 +75,50 @@ const std::unordered_map<std::string, std::string>& global_download_headers() {
   return headers;
 }
 
+uint64_t max_encoded_media_bytes(MMType type) {
+  const auto& config = MultimodalConfig::get_instance();
+  switch (static_cast<MMType::Value>(type)) {
+    case MMType::IMAGE:
+      return config.image_encoded_max_mib() * kBytesPerMiB;
+    case MMType::AUDIO:
+      return config.audio_encoded_max_mib() * kBytesPerMiB;
+    case MMType::VIDEO:
+      return config.video_encoded_max_mib() * kBytesPerMiB;
+    default:
+      return 0;
+  }
+}
+
+bool accept_encoded_media(MMType modality,
+                          size_t size,
+                          uint64_t max_bytes,
+                          MediaRequestBudget& budget) {
+  return size <= max_bytes && budget.reserve_encoded(modality, size);
+}
+
 }  // namespace
 
 MMErrCode MMHandlerBase::process(const MMContent& content,
                                  MMInputItem& input,
-                                 const BinaryPayload& payload) {
-  MMErrCode code = this->load(content, input, payload);
+                                 const BinaryPayload& payload,
+                                 MediaRequestBudget* media_budget) {
+  MMErrCode code = this->load(content, input, payload, media_budget);
   if (code != MMErrCode::SUCCESS) return code;
 
-  code = this->decode(input);
+  code = this->decode(input, media_budget);
   if (code != MMErrCode::SUCCESS) return code;
 
   if (!content.uuid.has_value() && !input.raw_data.empty()) {
     input.hash_key = hash_string(input.raw_data);
+    const auto& background =
+        MultimodalConfig::get_instance().image_background();
+    if (input.type == MMType::IMAGE &&
+        background != MultimodalConfig::kDefaultImageBackground) {
+      std::string key = input.hash_key->to_hex();
+      key.append(reinterpret_cast<const char*>(background.data()),
+                 background.size());
+      input.hash_key = hash_string(key);
+    }
   }
 
   return MMErrCode::SUCCESS;
@@ -94,7 +126,10 @@ MMErrCode MMHandlerBase::process(const MMContent& content,
 
 MMErrCode MMHandlerBase::load_from_dataurl(const std::string& url,
                                            std::string& raw_data,
-                                           const BinaryPayload& payload) {
+                                           const BinaryPayload& payload,
+                                           MMType modality,
+                                           uint64_t max_bytes,
+                                           MediaRequestBudget& budget) {
   size_t pos = url.find_first_of(';');
   if (pos == std::string::npos) return MMErrCode::LOAD_DATA_ERR;
 
@@ -106,6 +141,24 @@ MMErrCode MMHandlerBase::load_from_dataurl(const std::string& url,
   butil::StringPiece data(sub, pos + 1);
 
   if (type == "base64") {
+    const std::string_view encoded(data.data(), data.size());
+    const size_t remainder = encoded.size() % 4;
+    const size_t padding =
+        encoded.ends_with("==") ? 2 : (encoded.ends_with("=") ? 1 : 0);
+    if (remainder == 1 || (remainder != 0 && padding != 0)) {
+      return MMErrCode::LOAD_DATA_ERR;
+    }
+    const size_t bytes =
+        encoded.size() / 4 * 3 + (remainder == 0 ? 0 : remainder - 1) - padding;
+    if (!accept_encoded_media(modality, bytes, max_bytes, budget)) {
+      return MMErrCode::MEDIA_ENCODED_LIMIT;
+    }
+    std::string padded;
+    if (remainder != 0) {
+      padded.assign(encoded);
+      padded.append(4 - remainder, '=');
+      data = butil::StringPiece(padded.data(), padded.size());
+    }
     if (!butil::Base64Decode(data, &raw_data)) {
       return MMErrCode::LOAD_DATA_ERR;
     }
@@ -114,9 +167,13 @@ MMErrCode MMHandlerBase::load_from_dataurl(const std::string& url,
     size_t offset = 0;
     size_t length = 0;
     if (!parse_binary_range(
-            std::string_view(data.data(), data.size()), offset, length) ||
-        !payload.copy_to(offset, length, raw_data)) {
-      LOG(ERROR) << "load data from binary url failed, url is: " << url;
+            std::string_view(data.data(), data.size()), offset, length)) {
+      return MMErrCode::LOAD_DATA_ERR;
+    }
+    if (!accept_encoded_media(modality, length, max_bytes, budget)) {
+      return MMErrCode::MEDIA_ENCODED_LIMIT;
+    }
+    if (!payload.copy_to(offset, length, raw_data)) {
       return MMErrCode::LOAD_DATA_ERR;
     }
     return MMErrCode::SUCCESS;
@@ -127,7 +184,10 @@ MMErrCode MMHandlerBase::load_from_dataurl(const std::string& url,
 }
 
 MMErrCode MMHandlerBase::load_from_local(const std::string& url,
-                                         std::string& data) {
+                                         std::string& data,
+                                         MMType modality,
+                                         uint64_t max_bytes,
+                                         MediaRequestBudget& budget) {
   std::string path = url;
   const std::string prefix = "file://";
   if (path.compare(0, prefix.size(), prefix) == 0) {
@@ -140,64 +200,133 @@ MMErrCode MMHandlerBase::load_from_local(const std::string& url,
     return MMErrCode::LOAD_LOCAL_ERR;
   }
 
-  data.assign(std::istreambuf_iterator<char>(in),
-              std::istreambuf_iterator<char>());
-  return MMErrCode::SUCCESS;
+  std::array<char, 8192> chunk;
+  while (in.read(chunk.data(), chunk.size()) || in.gcount() > 0) {
+    const size_t bytes = static_cast<size_t>(in.gcount());
+    if (bytes > max_bytes - data.size() ||
+        !budget.reserve_encoded(modality, bytes)) {
+      return MMErrCode::MEDIA_ENCODED_LIMIT;
+    }
+    data.append(chunk.data(), bytes);
+  }
+  return in.eof() && !in.bad() ? MMErrCode::SUCCESS : MMErrCode::LOAD_LOCAL_ERR;
 }
 
 MMErrCode MMHandlerBase::load_from_http(
     const std::string& url,
     std::string& data,
-    const std::unordered_map<std::string, std::string>& headers) {
+    const std::unordered_map<std::string, std::string>& headers,
+    MMType modality,
+    uint64_t max_bytes,
+    MediaRequestBudget& budget) {
+  bool size_rejected = false;
   BRpcDownloader downloader(
       global_download_headers(),
-      MultimodalConfig::get_instance().mm_download_timeout_ms());
+      MultimodalConfig::get_instance().mm_download_timeout_ms(),
+      [&](size_t bytes) {
+        const bool file_limit_exceeded = bytes > max_bytes;
+        size_rejected =
+            file_limit_exceeded || !budget.reserve_encoded(modality, bytes);
+        if (size_rejected) {
+          LOG(WARNING) << "HTTP media size rejected: bytes=" << bytes
+                       << ", reason="
+                       << (file_limit_exceeded ? "file limit"
+                                               : "request budget");
+        }
+        return !size_rejected;
+      });
   if (!downloader.fetch_data(url, data, headers)) {
-    return MMErrCode::LOAD_HTTP_ERR;
+    return size_rejected ? MMErrCode::MEDIA_ENCODED_LIMIT
+                         : MMErrCode::LOAD_HTTP_ERR;
   }
   return MMErrCode::SUCCESS;
+}
+
+MMErrCode MMHandlerBase::load_media(
+    const MMContent& content,
+    MMInputItem& input,
+    const BinaryPayload& payload,
+    MMType type,
+    std::string_view data_url_prefix,
+    const std::string& url,
+    const std::unordered_map<std::string, std::string>& headers,
+    bool allow_local,
+    MediaRequestBudget* media_budget) {
+  MediaRequestBudget local_budget;
+  MediaRequestBudget& budget =
+      media_budget != nullptr ? *media_budget : local_budget;
+  const uint64_t max_bytes = max_encoded_media_bytes(type);
+  input.clear();
+  input.type = type;
+  if (content.binary.has_value()) {
+    if (!accept_encoded_media(
+            type, content.binary->size(), max_bytes, budget)) {
+      return MMErrCode::MEDIA_ENCODED_LIMIT;
+    }
+    input.raw_data = content.binary.value();
+    return input.raw_data.empty() ? MMErrCode::LOAD_DATA_ERR
+                                  : MMErrCode::SUCCESS;
+  }
+  if (url.starts_with(data_url_prefix)) {
+    return load_from_dataurl(
+        url, input.raw_data, payload, type, max_bytes, budget);
+  }
+  if (url.starts_with("http")) {
+    return load_from_http(
+        url, input.raw_data, headers, type, max_bytes, budget);
+  }
+  if (allow_local) {
+    const MMErrCode code =
+        load_from_local(url, input.raw_data, type, max_bytes, budget);
+    if (code != MMErrCode::LOAD_LOCAL_ERR) {
+      return code;
+    }
+  }
+  return MMErrCode::INVALID_URL_ERR;
 }
 
 MMErrCode ImageHandler::load(const MMContent& content,
                              MMInputItem& input,
                              const BinaryPayload& payload) {
-  input.clear();
+  return load(content, input, payload, /*media_budget=*/nullptr);
+}
 
-  if (content.binary.has_value()) {
-    input.type = MMType::IMAGE;
-    input.raw_data = content.binary.value();
-    return input.raw_data.empty() ? MMErrCode::LOAD_DATA_ERR
-                                  : MMErrCode::SUCCESS;
-  }
-
-  const auto& image_url = content.image_url;
-  const auto& url = image_url.url;
-
-  if (url.compare(0, dataurl_prefix_.size(), dataurl_prefix_) ==
-      0) {  // data url
-
-    input.type = MMType::IMAGE;
-    return this->load_from_dataurl(url, input.raw_data, payload);
-  } else if (url.compare(0, httpurl_prefix_.size(), httpurl_prefix_) ==
-             0) {  // http url
-
-    input.type = MMType::IMAGE;
-    return this->load_from_http(url, input.raw_data, content.image_url.headers);
-  } else {
-    // treat as local path or file:// url
-    input.type = MMType::IMAGE;
-    if (this->load_from_local(url, input.raw_data) == MMErrCode::SUCCESS) {
-      return MMErrCode::SUCCESS;
-    }
-    LOG(ERROR) << " image url is invalid, url is " << url;
-    return MMErrCode::INVALID_URL_ERR;
-  }
+MMErrCode ImageHandler::load(const MMContent& content,
+                             MMInputItem& input,
+                             const BinaryPayload& payload,
+                             MediaRequestBudget* media_budget) {
+  return load_media(content,
+                    input,
+                    payload,
+                    MMType::IMAGE,
+                    dataurl_prefix_,
+                    content.image_url.url,
+                    content.image_url.headers,
+                    /*allow_local=*/true,
+                    media_budget);
 }
 
 MMErrCode ImageHandler::decode(MMInputItem& input) {
+  return decode(input, nullptr);
+}
+
+MMErrCode ImageHandler::decode(MMInputItem& input,
+                               MediaRequestBudget* media_budget) {
+  MediaRequestBudget local_budget;
   OpenCVImageDecoder decoder;
-  if (!decoder.decode(input.raw_data, input.decode_image)) {
-    return MMErrCode::DECODE_ERR;
+  bool limit_exceeded = false;
+  bool invalid_header = false;
+  if (!decoder.decode(input.raw_data,
+                      input.decode_image,
+                      /*preserve_alpha=*/false,
+                      media_budget != nullptr ? media_budget : &local_budget,
+                      &limit_exceeded,
+                      &invalid_header)) {
+    if (invalid_header) {
+      return MMErrCode::IMAGE_HEADER_ERR;
+    }
+    return limit_exceeded ? MMErrCode::IMAGE_DECODE_LIMIT
+                          : MMErrCode::DECODE_ERR;
   }
   return MMErrCode::SUCCESS;
 }
@@ -210,38 +339,22 @@ VideoHandler::~VideoHandler() = default;
 MMErrCode VideoHandler::load(const MMContent& content,
                              MMInputItem& input,
                              const BinaryPayload& payload) {
-  input.clear();
+  return load(content, input, payload, /*media_budget=*/nullptr);
+}
 
-  if (content.binary.has_value()) {
-    input.type = MMType::VIDEO;
-    input.raw_data = content.binary.value();
-    return input.raw_data.empty() ? MMErrCode::LOAD_DATA_ERR
-                                  : MMErrCode::SUCCESS;
-  }
-
-  const auto& video_url = content.video_url;
-  const auto& url = video_url.url;
-
-  if (url.compare(0, dataurl_prefix_.size(), dataurl_prefix_) ==
-      0) {  // data url
-
-    input.type = MMType::VIDEO;
-    return this->load_from_dataurl(url, input.raw_data, payload);
-  } else if (url.compare(0, httpurl_prefix_.size(), httpurl_prefix_) ==
-             0) {  // http url
-
-    input.type = MMType::VIDEO;
-    return this->load_from_http(url, input.raw_data, content.video_url.headers);
-  } else {
-    // treat as local path or file:// url (mirrors ImageHandler so local
-    // video files are accepted, not just data/http URLs).
-    input.type = MMType::VIDEO;
-    if (this->load_from_local(url, input.raw_data) == MMErrCode::SUCCESS) {
-      return MMErrCode::SUCCESS;
-    }
-    LOG(ERROR) << " video url is invalid, url is " << url;
-    return MMErrCode::INVALID_URL_ERR;
-  }
+MMErrCode VideoHandler::load(const MMContent& content,
+                             MMInputItem& input,
+                             const BinaryPayload& payload,
+                             MediaRequestBudget* media_budget) {
+  return load_media(content,
+                    input,
+                    payload,
+                    MMType::VIDEO,
+                    dataurl_prefix_,
+                    content.video_url.url,
+                    content.video_url.headers,
+                    /*allow_local=*/true,
+                    media_budget);
 }
 
 MMErrCode VideoHandler::decode(MMInputItem& input) {
@@ -273,32 +386,22 @@ MMErrCode VideoHandler::decode(MMInputItem& input) {
 MMErrCode AudioHandler::load(const MMContent& content,
                              MMInputItem& input,
                              const BinaryPayload& payload) {
-  input.clear();
+  return load(content, input, payload, /*media_budget=*/nullptr);
+}
 
-  if (content.binary.has_value()) {
-    input.type = MMType::AUDIO;
-    input.raw_data = content.binary.value();
-    return input.raw_data.empty() ? MMErrCode::LOAD_DATA_ERR
-                                  : MMErrCode::SUCCESS;
-  }
-
-  const auto& audio_url = content.audio_url;
-  const auto& url = audio_url.url;
-
-  if (url.compare(0, dataurl_prefix_.size(), dataurl_prefix_) ==
-      0) {  // data url
-
-    input.type = MMType::AUDIO;
-    return this->load_from_dataurl(url, input.raw_data, payload);
-  } else if (url.compare(0, httpurl_prefix_.size(), httpurl_prefix_) ==
-             0) {  // http url
-
-    input.type = MMType::AUDIO;
-    return this->load_from_http(url, input.raw_data, content.audio_url.headers);
-  } else {
-    LOG(ERROR) << " audio url is invalid, url is " << url;
-    return MMErrCode::INVALID_URL_ERR;
-  }
+MMErrCode AudioHandler::load(const MMContent& content,
+                             MMInputItem& input,
+                             const BinaryPayload& payload,
+                             MediaRequestBudget* media_budget) {
+  return load_media(content,
+                    input,
+                    payload,
+                    MMType::AUDIO,
+                    dataurl_prefix_,
+                    content.audio_url.url,
+                    content.audio_url.headers,
+                    /*allow_local=*/false,
+                    media_budget);
 }
 
 MMErrCode AudioHandler::decode(MMInputItem& input) {
@@ -330,14 +433,15 @@ MMHandlerSet::~MMHandlerSet() {}
 MMErrCode MMHandlerSet::process(const std::string& type,
                                 const MMContent& content,
                                 MMInputItem& input,
-                                const BinaryPayload& payload) {
+                                const BinaryPayload& payload,
+                                MediaRequestBudget* media_budget) {
   auto itor = handlers_.find(type);
   if (itor == handlers_.end()) {
     return MMErrCode::HANDLER_ERR;
   }
 
   auto& handler = itor->second;
-  return handler->process(content, input, payload);
+  return handler->process(content, input, payload, media_budget);
 }
 
 }  // namespace xllm

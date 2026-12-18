@@ -175,10 +175,10 @@ Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
 namespace {
 
 // Downstream multimodal preprocess expects a 3-channel RGB image. For BGRA
-// input, blend alpha onto a white background instead of dropping alpha
-// directly, so transparent regions keep visually stable colors.
-void blend_bgra_to_rgb_with_white_background(const cv::Mat& image,
-                                             cv::Mat& rgb_image) {
+// input, composite alpha onto the configured RGB background.
+void blend_bgra_to_rgb(const cv::Mat& image,
+                       cv::Mat& rgb_image,
+                       const std::array<uint8_t, 3>& background) {
   rgb_image = cv::Mat(image.rows, image.cols, CV_8UC3);
 
   for (int32_t row = 0; row < image.rows; ++row) {
@@ -192,11 +192,11 @@ void blend_bgra_to_rgb_with_white_background(const cv::Mat& image,
       const float red = src_row[col][2];
 
       dst_row[col][0] = static_cast<uint8_t>(
-          std::round(red * alpha + 255.0f * (1.0f - alpha)));
+          std::round(red * alpha + background[0] * (1.0f - alpha)));
       dst_row[col][1] = static_cast<uint8_t>(
-          std::round(green * alpha + 255.0f * (1.0f - alpha)));
+          std::round(green * alpha + background[1] * (1.0f - alpha)));
       dst_row[col][2] = static_cast<uint8_t>(
-          std::round(blue * alpha + 255.0f * (1.0f - alpha)));
+          std::round(blue * alpha + background[2] * (1.0f - alpha)));
     }
   }
 }
@@ -204,11 +204,13 @@ void blend_bgra_to_rgb_with_white_background(const cv::Mat& image,
 // OpenCV decodes different image formats into different channel layouts:
 // 1 channel -> GRAY, 3 channels -> BGR, 4 channels -> BGRA. Normalize them
 // here so the decoder path always returns a 3-channel RGB image.
-void convert_decoded_image_to_rgb(const cv::Mat& image, cv::Mat& rgb_image) {
+void convert_decoded_image_to_rgb(const cv::Mat& image,
+                                  cv::Mat& rgb_image,
+                                  const std::array<uint8_t, 3>& background) {
   const int32_t channels = image.channels();
 
   if (channels == 4) {
-    blend_bgra_to_rgb_with_white_background(image, rgb_image);
+    blend_bgra_to_rgb(image, rgb_image, background);
   } else if (channels == 3) {
     cv::cvtColor(image, rgb_image, cv::COLOR_BGR2RGB);
   } else if (channels == 1) {
@@ -1094,25 +1096,294 @@ class MemoryAudioReader : public MemoryMediaReader {
   std::vector<float> pcm_;
 };
 
+namespace {
+
+uint32_t read_image_uint(std::string_view data,
+                         size_t offset,
+                         size_t count,
+                         bool little_endian) {
+  uint32_t value = 0;
+  for (size_t index = 0; index < count; ++index) {
+    const size_t source = little_endian ? count - index - 1 : index;
+    value = (value << 8) | static_cast<uint8_t>(data[offset + source]);
+  }
+  return value;
+}
+
+std::optional<cv::Size> jpeg_dimensions(std::string_view data) {
+  size_t offset = 2;
+  std::optional<cv::Size> dimensions;
+  while (offset < data.size()) {
+    if (static_cast<uint8_t>(data[offset++]) != 0xff) {
+      return std::nullopt;
+    }
+    while (offset < data.size() && static_cast<uint8_t>(data[offset]) == 0xff) {
+      ++offset;
+    }
+    if (offset >= data.size()) {
+      return std::nullopt;
+    }
+    const uint8_t marker = static_cast<uint8_t>(data[offset++]);
+    if (marker == 0xda) {
+      return dimensions;
+    }
+    if (marker == 0xd9 || marker == 0 || marker == 0xd8 ||
+        data.size() - offset < 2) {
+      return std::nullopt;
+    }
+    const uint32_t length = read_image_uint(data, offset, 2, false);
+    if (length < 2 || length > data.size() - offset) {
+      return std::nullopt;
+    }
+    if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 &&
+        marker != 0xcc) {
+      if (dimensions || length < 8 || data[offset + 2] != 8) {
+        return std::nullopt;
+      }
+      const uint32_t components = static_cast<uint8_t>(data[offset + 7]);
+      if ((components != 1 && components != 3 && components != 4) ||
+          length != 8 + components * 3) {
+        return std::nullopt;
+      }
+      dimensions = cv::Size(read_image_uint(data, offset + 5, 2, false),
+                            read_image_uint(data, offset + 3, 2, false));
+    }
+    offset += length;
+  }
+  return std::nullopt;
+}
+
+std::optional<cv::Size> webp_dimensions(std::string_view data) {
+  if (data.size() < 20 ||
+      read_image_uint(data, 4, 4, true) != data.size() - 8) {
+    return std::nullopt;
+  }
+  std::optional<cv::Size> canvas;
+  std::optional<cv::Size> dimensions;
+  size_t offset = 12;
+  while (data.size() - offset >= 8) {
+    const std::string_view chunk = data.substr(offset, 4);
+    const uint32_t length = read_image_uint(data, offset + 4, 4, true);
+    offset += 8;
+    if (length > data.size() - offset) {
+      return std::nullopt;
+    }
+    if (chunk == "ANIM" || chunk == "ANMF") {
+      return std::nullopt;
+    }
+    if (chunk == "VP8X") {
+      if (canvas || length != 10 || (data[offset] & 2) != 0) {
+        return std::nullopt;
+      }
+      canvas = cv::Size(1 + read_image_uint(data, offset + 4, 3, true),
+                        1 + read_image_uint(data, offset + 7, 3, true));
+    } else if (chunk == "VP8 ") {
+      if (dimensions || length < 10 || (data[offset] & 1) != 0 ||
+          data.substr(offset + 3, 3) != "\x9d\x01\x2a") {
+        return std::nullopt;
+      }
+      dimensions =
+          cv::Size(read_image_uint(data, offset + 6, 2, true) & 0x3fff,
+                   read_image_uint(data, offset + 8, 2, true) & 0x3fff);
+    } else if (chunk == "VP8L") {
+      if (dimensions || length < 5 ||
+          static_cast<uint8_t>(data[offset]) != 0x2f) {
+        return std::nullopt;
+      }
+      const uint32_t bits = read_image_uint(data, offset + 1, 4, true);
+      if ((bits >> 29) != 0) {
+        return std::nullopt;
+      }
+      dimensions = cv::Size(1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff));
+    }
+    const uint64_t padded_length = static_cast<uint64_t>(length) + (length & 1);
+    if (padded_length > data.size() - offset) {
+      return std::nullopt;
+    }
+    offset += padded_length;
+  }
+  if (offset != data.size() || (canvas && dimensions != canvas)) {
+    return std::nullopt;
+  }
+  return dimensions;
+}
+
+std::optional<cv::Size> image_dimensions(std::string_view data) {
+  if (data.size() >= 33 && data.substr(0, 8) == "\x89PNG\r\n\x1a\n" &&
+      read_image_uint(data, 8, 4, false) == 13 &&
+      data.substr(12, 4) == "IHDR") {
+    const uint32_t width = read_image_uint(data, 16, 4, false);
+    const uint32_t height = read_image_uint(data, 20, 4, false);
+    if (width > INT32_MAX || height > INT32_MAX ||
+        static_cast<uint8_t>(data[24]) > 8) {
+      return std::nullopt;
+    }
+    constexpr size_t kChunkOverhead = 12;
+    for (size_t offset = 33; data.size() - offset >= kChunkOverhead;) {
+      const uint32_t length = read_image_uint(data, offset, 4, false);
+      const std::string_view type = data.substr(offset + 4, 4);
+      if (length > data.size() - offset - kChunkOverhead || type == "acTL" ||
+          type == "fcTL" || type == "fdAT") {
+        return std::nullopt;
+      }
+      if (type == "IEND") {
+        if (length == 0 && data.size() - offset == kChunkOverhead) {
+          return cv::Size(width, height);
+        }
+        return std::nullopt;
+      }
+      offset += length + kChunkOverhead;
+    }
+    return std::nullopt;
+  }
+  if (data.size() >= 2 && static_cast<uint8_t>(data[0]) == 0xff &&
+      static_cast<uint8_t>(data[1]) == 0xd8) {
+    return jpeg_dimensions(data);
+  }
+  if (data.size() >= 12 && data.substr(0, 4) == "RIFF" &&
+      data.substr(8, 4) == "WEBP") {
+    return webp_dimensions(data);
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+MediaRequestBudget::MediaRequestBudget()
+    : MediaRequestBudget(
+          static_cast<uint64_t>(std::max(
+              0,
+              MultimodalConfig::get_instance().image_decode_request_mib())) *
+          kBytesPerMiB) {}
+
+namespace {
+
+bool reserve_bytes(std::atomic<uint64_t>& used_bytes,
+                   uint64_t limit,
+                   uint64_t bytes) {
+  if (bytes > limit) {
+    return false;
+  }
+  uint64_t used = used_bytes.load(std::memory_order_relaxed);
+  while (used <= limit - bytes) {
+    if (used_bytes.compare_exchange_weak(
+            used, used + bytes, std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool MediaRequestBudget::reserve_image_decode(uint64_t bytes) {
+  return reserve_bytes(used_bytes_, max_bytes_, bytes);
+}
+
+bool MediaRequestBudget::reserve_encoded(MMType type, uint64_t bytes) {
+  const auto& config = MultimodalConfig::get_instance();
+  if (!reserve_bytes(encoded_bytes_,
+                     static_cast<uint64_t>(config.media_encoded_request_mib()) *
+                         kBytesPerMiB,
+                     bytes)) {
+    return false;
+  }
+  if (type == MMType::IMAGE &&
+      !reserve_bytes(encoded_image_bytes_,
+                     static_cast<uint64_t>(config.image_encoded_request_mib()) *
+                         kBytesPerMiB,
+                     bytes)) {
+    encoded_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    return false;
+  }
+  return true;
+}
+
 bool OpenCVImageDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
-                                bool preserve_alpha) {
+                                bool preserve_alpha,
+                                MediaRequestBudget* budget,
+                                bool* limit_exceeded,
+                                bool* invalid_header) {
+  t.reset();
+  if (limit_exceeded != nullptr) {
+    *limit_exceeded = false;
+  }
+  if (invalid_header != nullptr) {
+    *invalid_header = false;
+  }
   if (raw_data.empty() ||
       raw_data.size() >
           static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
     LOG(ERROR) << "opencv image decode got empty or oversized data";
     return false;
   }
+  std::optional<cv::Size> dimensions;
+  if (budget != nullptr) {
+    dimensions = image_dimensions(raw_data);
+    if (!dimensions || dimensions->width <= 0 || dimensions->height <= 0) {
+      if (invalid_header != nullptr) {
+        *invalid_header = true;
+      }
+      const char* format = "unknown";
+      if (raw_data.starts_with("BM")) {
+        format = "BMP";
+      } else if (raw_data.starts_with("GIF")) {
+        format = "GIF";
+      } else if (raw_data.starts_with("II") || raw_data.starts_with("MM")) {
+        format = "TIFF";
+      } else if (raw_data.starts_with("\x89PNG")) {
+        format = "PNG";
+      } else if (raw_data.starts_with("\xff\xd8")) {
+        format = "JPEG";
+      } else if (raw_data.starts_with("RIFF") && raw_data.size() >= 12 &&
+                 raw_data.substr(8, 4) == "WEBP") {
+        format = "WebP";
+      }
+      LOG(WARNING) << "Invalid or unsupported image header: format=" << format
+                   << ", bytes=" << raw_data.size();
+      return false;
+    }
+    const int64_t pixels =
+        static_cast<int64_t>(dimensions->width) * dimensions->height;
+    const auto& config = MultimodalConfig::get_instance();
+    // Count four decoded 8-bit channels and the converted RGB buffer.
+    if (pixels > config.image_decode_max_pixels() ||
+        static_cast<uint64_t>(pixels) >
+            std::numeric_limits<uint64_t>::max() / kImageDecodeBytesPerPixel ||
+        !budget->reserve_image_decode(static_cast<uint64_t>(pixels) *
+                                      kImageDecodeBytesPerPixel)) {
+      if (limit_exceeded != nullptr) {
+        *limit_exceeded = true;
+      }
+      return false;
+    }
+  }
   cv::Mat buffer(1,
                  static_cast<int32_t>(raw_data.size()),
                  CV_8UC1,
                  const_cast<char*>(raw_data.data()));
-  cv::Mat image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
+  cv::Mat image;
+  try {
+    image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
+  } catch (const cv::Exception& error) {
+    LOG(WARNING) << "OpenCV image decode failed: " << error.what();
+    return false;
+  }
+  if (dimensions && (image.size() != *dimensions || image.depth() != CV_8U)) {
+    return false;
+  }
   if (image.empty()) {
     LOG(INFO) << "opencv image decode failed";
     return false;
   }
 
+  if (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) {
+    return false;
+  }
+  if (image.channels() == 4 && image.depth() != CV_8U) {
+    return false;
+  }
   cv::Mat rgb_image;
   if (preserve_alpha) {
     if (image.channels() == 4) {
@@ -1130,7 +1401,10 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
       return false;
     }
   } else {
-    convert_decoded_image_to_rgb(image, rgb_image);
+    const auto background =
+        budget != nullptr ? MultimodalConfig::get_instance().image_background()
+                          : MultimodalConfig::kDefaultImageBackground;
+    convert_decoded_image_to_rgb(image, rgb_image, background);
   }
 
   if (rgb_image.depth() == CV_8U && rgb_image.isContinuous()) {

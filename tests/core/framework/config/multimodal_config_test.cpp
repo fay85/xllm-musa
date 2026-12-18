@@ -122,16 +122,29 @@ TEST_F(MultimodalConfigTest, LoadsConfigFileAndHonorsCommandLinePrecedence) {
   {
     std::ofstream stream(path);
     stream << nlohmann::json(
-        {{"mm_args", R"({"image":{"max_pixels":1048576}})"}});
+        {{"mm_args", R"({"image":{"max_pixels":1048576}})"},
+         {"media_io_kwargs", {{"image", {{"encoded_max_mib", 2}}}}},
+         {"video_decode_total_mib", 1800}});
   }
   google::SetCommandLineOption("config_json_file", path.c_str());
   MultimodalConfig from_file;
   from_file.initialize();
   EXPECT_EQ(from_file.processor_args("image").at("max_pixels"), 1048576);
+  EXPECT_EQ(from_file.image_encoded_max_mib(), 2);
+  EXPECT_EQ(from_file.video_decode_max_mib(), 1800);
+  EXPECT_EQ(from_file.video_decode_total_mib(), 1800);
   google::SetCommandLineOption("mm_args", R"({"image":{"max_pixels":262144}})");
+  google::SetCommandLineOption("media_io_kwargs",
+                               R"({"video":{"decode_max_mib":1700}})");
   MultimodalConfig from_cli;
   from_cli.initialize();
   EXPECT_EQ(from_cli.processor_args("image").at("max_pixels"), 262144);
+  EXPECT_EQ(from_cli.video_decode_max_mib(), 1700);
+  EXPECT_EQ(from_cli.image_encoded_max_mib(), 10);
+
+  google::SetCommandLineOption("media_io_kwargs",
+                               R"({"video":{"decode_max_mib":1900}})");
+  EXPECT_DEATH(from_cli.initialize(), "video_decode_total_mib");
   std::filesystem::remove(path);
 }
 
@@ -151,6 +164,43 @@ TEST_F(MultimodalConfigTest, ResolvesHttpDownloadTimeoutFromJsonAndFlags) {
   nlohmann::ordered_json output;
   config.append_config_json(output);
   EXPECT_EQ(output.at("mm_download_timeout_ms"), 10000);
+}
+
+TEST_F(MultimodalConfigTest, AppliesSharedMediaIoFlagsAndRestoresDefaults) {
+  google::SetCommandLineOption(
+      "media_io_kwargs",
+      R"({"image":{"encoded_request_mib":12,"rgba_background_color":[0,0,0]},
+          "audio":{"encoded_max_mib":30,"upload_max_mib":31,
+                   "decode_max_duration_s":120},
+          "video":{"encoded_max_mib":128,"decode_max_mib":512,
+                   "decode_process_mib":1024},
+          "request":{"encoded_max_mib":200}})");
+  MultimodalConfig config;
+  config.initialize();
+  EXPECT_EQ(config.image_encoded_request_mib(), 12);
+  EXPECT_EQ(config.image_background()[0], 0);
+  EXPECT_EQ(config.audio_encoded_max_mib(), 30);
+  EXPECT_EQ(config.audio_max_upload_file_mb(), 31);
+  EXPECT_EQ(config.audio_max_decode_duration_s(), 120);
+  EXPECT_EQ(config.video_encoded_max_mib(), 128);
+  EXPECT_EQ(config.video_decode_max_mib(), 512);
+  EXPECT_EQ(config.video_decode_total_mib(), 1024);
+  EXPECT_EQ(config.media_encoded_request_mib(), 200);
+
+  google::SetCommandLineOption("media_io_kwargs", "{}");
+  config.initialize();
+  EXPECT_EQ(config.image_encoded_max_mib(), 10);
+  EXPECT_EQ(config.image_encoded_request_mib(), 80);
+  EXPECT_EQ(config.audio_encoded_max_mib(), 50);
+  EXPECT_EQ(config.video_encoded_max_mib(), 384);
+  EXPECT_EQ(config.media_encoded_request_mib(), 512);
+  EXPECT_EQ(config.image_decode_max_pixels(), 200000000);
+  EXPECT_EQ(config.image_decode_request_mib(), 1536);
+  EXPECT_EQ(config.audio_max_upload_file_mb(), 50);
+  EXPECT_EQ(config.audio_max_decode_duration_s(), 900);
+  EXPECT_EQ(config.video_decode_max_mib(), 2048);
+  EXPECT_EQ(config.video_decode_total_mib(), 3072);
+  EXPECT_EQ(config.image_background()[0], 255);
 }
 
 TEST_F(MultimodalConfigTest, ReinitializationClearsPreviousOverrides) {

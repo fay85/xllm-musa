@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -65,10 +66,7 @@ class MultimodalConfig final {
          "mm_download_headers",
          "mm_download_timeout_ms",
          "use_audio_in_video",
-         "audio_max_upload_file_mb",
-         "audio_max_decode_duration_s",
-         "video_decode_max_mib",
-         "video_decode_total_mib",
+         "media_io_kwargs",
          "media_backend",
          "embedding_receive_pool_size",
          "embedding_send_pool_size",
@@ -108,11 +106,19 @@ class MultimodalConfig final {
 
   PROPERTY(bool, use_audio_in_video) = false;
 
-  PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
+  PROPERTY(int32_t, audio_max_upload_file_mb) = 50;
 
-  PROPERTY(int32_t, audio_max_decode_duration_s) = 600;
-  PROPERTY(int32_t, video_decode_max_mib) = 1536;
-  PROPERTY(int32_t, video_decode_total_mib) = 2560;
+  PROPERTY(int32_t, audio_max_decode_duration_s) = 900;
+  PROPERTY(int64_t, image_decode_max_pixels) = 200000000;
+  PROPERTY(int32_t, image_decode_request_mib) = 1536;
+  PROPERTY(int32_t, image_encoded_max_mib) = 10;
+  PROPERTY(int32_t, image_encoded_request_mib) = 80;
+  PROPERTY(int32_t, audio_encoded_max_mib) = 50;
+  PROPERTY(int32_t, video_encoded_max_mib) = 384;
+  PROPERTY(int32_t, media_encoded_request_mib) = 512;
+  PROPERTY(std::string, media_io_kwargs) = "{}";
+  PROPERTY(int32_t, video_decode_max_mib) = 2048;
+  PROPERTY(int32_t, video_decode_total_mib) = 3072;
 
   PROPERTY(std::string, media_backend) = "cpu";
   MediaBackend media_backend_type() const {
@@ -136,7 +142,16 @@ class MultimodalConfig final {
 
   PROPERTY(int64_t, embedding_receive_pool_size) = 0;
 
+  static constexpr std::array<uint8_t, 3> kDefaultImageBackground = {255,
+                                                                     255,
+                                                                     255};
+
+  const std::array<uint8_t, 3>& image_background() const {
+    return image_background_;
+  }
+
  private:
+  std::array<uint8_t, 3> image_background_ = kDefaultImageBackground;
   nlohmann::json processor_args_ = nlohmann::json::object();
 };
 

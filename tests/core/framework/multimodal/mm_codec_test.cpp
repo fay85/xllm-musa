@@ -15,11 +15,16 @@ limitations under the License.
 
 #include "core/framework/multimodal/mm_codec.h"
 
+#include <butil/base64.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "core/framework/config/multimodal_config.h"
+#include "core/framework/multimodal/mm_input.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -33,6 +38,113 @@ std::string make_mjpeg_video(const std::vector<cv::Size>& frame_sizes) {
     video.append(reinterpret_cast<const char*>(encoded.data()), encoded.size());
   }
   return video;
+}
+
+TEST(ImageDecodeBudgetTest, RejectsInvalidAndOversizedRequestsThenRecovers) {
+  auto& config = MultimodalConfig::get_instance();
+  const int64_t saved_pixels = config.image_decode_max_pixels();
+  const int32_t saved_mib = config.image_decode_request_mib();
+  config.image_decode_max_pixels(100000);
+  config.image_decode_request_mib(1);
+  const auto make_image = [](int32_t size) {
+    const cv::Mat image(size, size, CV_8UC4, cv::Scalar(0, 0, 0, 0));
+    std::vector<uint8_t> encoded;
+    EXPECT_TRUE(cv::imencode(".png", image, encoded));
+    MMContent item("image", "");
+    item.binary.emplace(reinterpret_cast<const char*>(encoded.data()),
+                        encoded.size());
+    return item;
+  };
+  MMContent broken("image", "");
+  broken.binary = "invalid image";
+  const auto large = make_image(320);
+  const auto valid = make_image(300);
+  MMInputTransfer transfer;
+  MMInput input;
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{broken})}, input),
+            MMErrCode::IMAGE_HEADER_ERR);
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{large})}, input),
+            MMErrCode::IMAGE_DECODE_LIMIT);
+  EXPECT_EQ(
+      transfer.trans({Message("user", MMContentVec{valid, valid})}, input),
+      MMErrCode::IMAGE_DECODE_LIMIT);
+  EXPECT_TRUE(input.empty());
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{valid}),
+                            Message("user", MMContentVec{valid})},
+                           input),
+            MMErrCode::IMAGE_DECODE_LIMIT);
+  EXPECT_TRUE(input.empty());
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{valid})}, input),
+            MMErrCode::SUCCESS);
+  EXPECT_EQ(input.size(), 1);
+  config.image_decode_max_pixels(saved_pixels);
+  config.image_decode_request_mib(saved_mib);
+}
+
+TEST(MediaRequestBudgetTest, LimitsEncodedBytesAcrossMessagesAndModalities) {
+  auto& config = MultimodalConfig::get_instance();
+  const int32_t saved_single = config.image_encoded_max_mib();
+  const int32_t saved_request = config.image_encoded_request_mib();
+  const int32_t saved_media = config.media_encoded_request_mib();
+  ScopeGuard restore([&] {
+    config.media_encoded_request_mib(saved_media);
+    config.image_encoded_max_mib(saved_single);
+    config.image_encoded_request_mib(saved_request);
+  });
+  config.image_encoded_max_mib(1);
+  config.image_encoded_request_mib(1);
+
+  cv::RNG rng(123);
+  std::vector<uint8_t> encoded;
+  for (int32_t width = 480; width < 488; ++width) {
+    cv::Mat image(479, width, CV_8UC3);
+    rng.fill(image, cv::RNG::UNIFORM, 0, 256);
+    ASSERT_TRUE(cv::imencode(".png", image, encoded));
+    if (encoded.size() % 3 != 0) {
+      break;
+    }
+  }
+  ASSERT_NE(encoded.size() % 3, 0u);
+  constexpr size_t kMiB = 1024 * 1024;
+  ASSERT_GT(encoded.size(), kMiB / 2);
+  ASSERT_LT(encoded.size(), kMiB);
+  std::string base64;
+  butil::Base64Encode(
+      butil::StringPiece(reinterpret_cast<const char*>(encoded.data()),
+                         encoded.size()),
+      &base64);
+  MMContent item("image_url", ImageURL{"data:image/png;base64," + base64, {}});
+  MMContent oversized("image", "");
+  oversized.binary.emplace(kMiB + 1, 'x');
+  MMInputTransfer transfer;
+  MMInput input;
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{oversized})}, input),
+            MMErrCode::MEDIA_ENCODED_LIMIT);
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{item, item})}, input),
+            MMErrCode::MEDIA_ENCODED_LIMIT);
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{item}),
+                            Message("user", MMContentVec{item})},
+                           input),
+            MMErrCode::MEDIA_ENCODED_LIMIT);
+  config.image_encoded_request_mib(saved_request);
+  config.media_encoded_request_mib(1);
+  for (const char* modality : {"video", "audio"}) {
+    SCOPED_TRACE(modality);
+    MMContent media(modality, "");
+    media.binary.emplace(kMiB / 2, 'x');
+    EXPECT_EQ(transfer.trans({Message("user", MMContentVec{item}),
+                              Message("user", MMContentVec{media})},
+                             input),
+              MMErrCode::MEDIA_ENCODED_LIMIT);
+  }
+  EXPECT_TRUE(input.empty());
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{item})}, input),
+            MMErrCode::SUCCESS);
+  base64.erase(base64.find('='));
+  MMContent unpadded("image_url",
+                     ImageURL{"data:image/png;base64," + base64, {}});
+  EXPECT_EQ(transfer.trans({Message("user", MMContentVec{unpadded})}, input),
+            MMErrCode::SUCCESS);
 }
 
 TEST(FFmpegVideoDecoderTest, DecodesFramesWithMatchingShapes) {

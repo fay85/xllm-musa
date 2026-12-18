@@ -74,8 +74,11 @@ bool HttpDownloader::parse_url(const std::string& url, std::string& host) {
 
 BRpcDownloader::BRpcDownloader(
     std::unordered_map<std::string, std::string> default_headers,
-    int32_t timeout_ms)
-    : default_headers_(std::move(default_headers)), timeout_ms_(timeout_ms) {}
+    int32_t timeout_ms,
+    std::function<bool(size_t)> accept_body_size)
+    : default_headers_(std::move(default_headers)),
+      timeout_ms_(timeout_ms),
+      accept_body_size_(std::move(accept_body_size)) {}
 
 std::shared_ptr<brpc::Channel> BRpcDownloader::get_channel(
     const std::string& host) {
@@ -142,6 +145,9 @@ bool BRpcDownloader::download(
   }
 
   const butil::IOBuf& io = cntl.response_attachment();
+  if (accept_body_size_ && !accept_body_size_(io.size())) {
+    return false;
+  }
   data = std::move(io.to_string());
   return true;
 }

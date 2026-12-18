@@ -231,7 +231,7 @@ TEST(MMInputMetricsTest, CountsDecodeFailureOnlyOnce) {
   const ItemCounts unknown_before = item_counts("unknown", "unknown");
 
   EXPECT_EQ(transfer_content(std::move(content), inputs),
-            MMErrCode::DECODE_ERR);
+            MMErrCode::IMAGE_HEADER_ERR);
 
   EXPECT_TRUE(inputs.empty());
   expect_item_counts("image", "raw", raw_before, /*success=*/0, /*failed=*/1);
