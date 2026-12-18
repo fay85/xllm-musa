@@ -148,15 +148,15 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   void rebind_streamed_weights_for_forward(const WeightForwardContext& context);
 
   pybind11::object& python_model() { return py_model_; }
-  const pybind11::object& config_dict() const { return config_dict_; }
+  const pybind11::object& model_config() const { return model_config_; }
+  const pybind11::object& parallel_config() const { return parallel_config_; }
   int64_t cp_size() const { return cp_size_; }
   int64_t kv_split_size() const { return kv_split_size_; }
   int64_t kv_split_rank() const { return kv_split_rank_; }
 
  private:
-  pybind11::dict build_config_dict(
-      const ParallelArgs& parallel_args,
-      const SpeculativeRuntimeConfig& speculative_runtime_config) const;
+  pybind11::dict build_model_config(const ModelContext& context) const;
+  pybind11::dict build_parallel_config(const ParallelArgs& parallel_args) const;
   std::shared_ptr<WeightStreamRuntime> weight_stream_runtime_;
   pybind11::object streamed_weight_bindings_;
   std::vector<size_t> bound_streamed_layer_slots_;
@@ -191,7 +191,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 #endif
 
   pybind11::object py_model_;
-  pybind11::object config_dict_;
+  pybind11::object model_config_;
+  pybind11::object parallel_config_;
   std::unordered_map<int32_t, bool> last_prepare_expert_weight_ok_;
   c10::intrusive_ptr<c10d::Work> eplb_p2p_work_;
 

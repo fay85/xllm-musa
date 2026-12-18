@@ -119,10 +119,10 @@ bool allows_graph_mode(const xllm::runtime::Options& options,
        capabilities.replay_family == xllm::MtpReplayFamily::GLM5);
   if (options.enable_speculative_decode() && supports_target_verify &&
       capabilities.supports_grouped_mtp_graph) {
-    return params.is_spec_verify &&
-           params.meta.batch_forward_type.is_chunked_prefill();
+    return uses_grouped_speculative_queries(params);
   }
-  return !params.is_spec_verify && params.meta.batch_forward_type.is_decode();
+  return !params.has_verification_queries() &&
+         params.meta.batch_forward_type.is_decode();
 }
 
 int32_t get_tp_size(const xllm::runtime::Options& options) {
@@ -164,7 +164,8 @@ std::optional<int64_t> get_flat_verify_query_width(
 bool supports_ordinary_graph(const xllm::runtime::Options& options,
                              const xllm::MtpModelCapabilities& capabilities,
                              const xllm::ModelInputParams& params) {
-  if (params.is_spec_verify || !params.meta.batch_forward_type.is_decode()) {
+  if (params.has_verification_queries() ||
+      !params.meta.batch_forward_type.is_decode()) {
     return false;
   }
   if (options.is_draft_engine() && !capabilities.supports_ordinary_mtp_graph) {
@@ -233,7 +234,8 @@ std::optional<GraphLayout> get_input_layout(
   }
   const auto& spans = params.attention.host.kpool_query_lens;
   const int64_t tokens_per_request =
-      grouped && params.meta.num_speculative_tokens > 0
+      grouped && !params.has_verification_queries() &&
+              params.meta.num_speculative_tokens > 0
           ? params.meta.num_speculative_tokens + 1
           : (spans.empty() ? offsets[1] : spans.front());
   if (tokens_per_request <= 0 || tokens % tokens_per_request != 0) {
@@ -268,7 +270,7 @@ std::optional<GraphLayout> get_input_layout(
        params.embedding.linear_state_ids.empty()) ||
       (!params.embedding.linear_state_ids.empty() &&
        params.embedding.linear_state_ids.size() != layout.num_reqs) ||
-      (params.is_spec_verify &&
+      (params.has_verification_queries() &&
        (!params.num_accepted_tokens.defined() ||
         params.num_accepted_tokens.numel() != layout.num_reqs))) {
     return std::nullopt;
@@ -428,8 +430,8 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   if (!topk_schema.has_value()) {
     return EagerReason::UNSUPPORTED_INPUT;
   }
-  const bool speculative = options.is_draft_engine() || params.is_spec_verify ||
-                           params.meta.num_speculative_tokens > 0;
+  const bool speculative =
+      options.is_draft_engine() || params.meta.num_speculative_tokens > 0;
   const bool grouped = config_.capabilities.supports_grouped_mtp_graph &&
                        (config_.state_required || speculative);
   if (grouped

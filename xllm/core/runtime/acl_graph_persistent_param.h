@@ -66,7 +66,6 @@ class GraphPersistentParam final {
   GraphPersistentParam(const ModelArgs& args,
                        const torch::Device& device,
                        const runtime::Options& options,
-                       bool need_update_attn_mask = false,
                        bool is_hybrid_linear_attention = false,
                        bool supports_mla_graph_kv_bucketing = false,
                        const std::vector<int32_t>& graph_capture_sizes = {});
@@ -152,8 +151,7 @@ class GraphPersistentParam final {
   }
   const torch::Tensor& tiling_data() const { return tiling_data_; }
   std::optional<PagedAttentionPlanDescriptor> paged_attention_plan_descriptor(
-      int64_t num_rows,
-      int64_t spec_width) const;
+      int64_t num_rows) const;
   std::optional<PagedAttentionPlanDescriptor>
   classify_spec_verify_paged_attention_plan(const torch::Tensor& tokens,
                                             const torch::Tensor& k_cache,
@@ -196,11 +194,6 @@ class GraphPersistentParam final {
   }
   const int32_t* capture_host_kv_seq_lens_data() const {
     return capture_host_kv_seq_lens_.data();
-  }
-  bool need_update_attn_mask() const { return need_update_attn_mask_; }
-  void set_need_update_attn_mask(bool value) { need_update_attn_mask_ = value; }
-  bool need_update_attention_plan() const {
-    return need_update_attention_plan_;
   }
   torch::Tensor persistent_embedding(uint32_t actual_tokens = 0) const {
     if (actual_tokens > 0) {
@@ -327,8 +320,6 @@ class GraphPersistentParam final {
   int32_t num_head_;
   int32_t head_dim_;
 
-  // Flag indicating whether attention mask needs to be updated
-  bool need_update_attn_mask_;
   // Flag indicating whether the model uses hybrid linear attention
   // (e.g., Qwen3.5/Next with gated delta net layers)
   bool is_hybrid_linear_attention_;

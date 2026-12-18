@@ -26,7 +26,9 @@ half-cache helpers in :mod:`xllm.python.layers.rotary_embedding`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -50,6 +52,7 @@ from xllm.python.model_loader import (
     gqa_head_split,
     load_gqa_fused_attention,
 )
+from xllm.python.models.base import pick_config_value
 
 
 @dataclass
@@ -84,10 +87,6 @@ class Qwen2Config:
         "tie_word_embeddings",
         "sliding_window",
         "attention_bias",
-        "tp_size",
-        "tp_rank",
-        "dp_size",
-        "dp_rank",
     )
     # Fields whose flat-ModelArgs key differs from the HF config key.
     _ALIASED_KEYS = {
@@ -97,18 +96,16 @@ class Qwen2Config:
     }
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen2Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> Qwen2Config:
         """First present key wins for aliased fields; other fields map 1:1."""
-
-        def pick(*keys: str):
-            for key in keys:
-                if d.get(key) is not None:
-                    return d[key]
-            return None
+        topology = d if parallel_config is None else parallel_config
 
         kwargs: dict = {key: d[key] for key in cls._DIRECT_KEYS if d.get(key) is not None}
+        for key in ("tp_size", "tp_rank", "dp_size", "dp_rank"):
+            if topology.get(key) is not None:
+                kwargs[key] = topology[key]
         for field, keys in cls._ALIASED_KEYS.items():
-            value = pick(*keys)
+            value = pick_config_value(d, *keys)
             if value is not None:
                 kwargs[field] = value
         cfg = cls(**kwargs)

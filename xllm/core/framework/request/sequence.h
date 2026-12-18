@@ -34,6 +34,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/constraint/state_machine.h"
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -41,7 +42,6 @@ limitations under the License.
 #include "core/framework/request/reasoning_splitter.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/request/sequence_step_history.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/sampling/xgrammar_constraint.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -370,11 +370,6 @@ class Sequence final {
     return {tokens_, kv_state_.kv_written_tokens_num()};
   }
 
-  // get token ids in host kv cache
-  Slice<int32_t> cached_host_tokens() const {
-    return {tokens_, host_kv_state_.kv_cache_tokens_num()};
-  }
-
   size_t num_need_compute_tokens() const {
     return num_tokens_ - kv_cache_tokens_num();
   }
@@ -585,12 +580,6 @@ class Sequence final {
     return generated_tokens_since_latency_;
   }
 
-  void set_wait_time_ms() {
-    wait_time_ms_ = static_cast<int32_t>(
-        absl::ToDoubleSeconds(absl::Now() - latest_generate_time_) * 1000);
-  }
-  int32_t get_wait_time_ms() const { return wait_time_ms_; }
-
   // set sequence ttft
   void set_time_to_first_token_latency_seconds(
       double time_to_first_token_latency_seconds) {
@@ -673,8 +662,6 @@ class Sequence final {
                : *sequence_params_.sample_slots;
   }
 
-  bool check_need_unique_tokens() { return need_unique_tokens_; }
-
   // True if this sequence received token updates after the previous
   // SequencesGroup::process_beam_search() round.
   bool updated_since_last_beam_search() const {
@@ -696,12 +683,6 @@ class Sequence final {
   }
 
   double estimated_latency() const { return estimated_latency_; }
-
-  // set sequence id
-  void set_seq_id(int32_t seq_id) { seq_id_ = seq_id; }
-
-  // get sequence id
-  int32_t seq_id() const { return seq_id_; }
 
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
 
@@ -741,7 +722,6 @@ class Sequence final {
                        SequenceOutput& output) const;
   torch::Tensor generate_mm_embeddings_tags(const ModelArgs& model_args) const;
 
-  int32_t wait_time_ms_ = 0;
   double estimated_latency_ = 0.0;
 
   // the index of the sequence in the request
@@ -882,9 +862,6 @@ class Sequence final {
   // dp_rank
   int32_t dp_rank_ = -1;
   bool dp_rank_pinned_ = false;
-
-  // seq id in the batch
-  int32_t seq_id_ = -1;
 
   // for enable_schedule_overlap case
   uint32_t cur_generated_token_idx_;

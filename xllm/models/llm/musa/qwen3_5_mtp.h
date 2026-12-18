@@ -34,7 +34,7 @@ class Qwen3_5MtpModelImpl final : public Qwen3_5MtpModelImplBase {
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& input_params) override {
     if (input_params.meta.batch_forward_type.is_decode() ||
-        input_params.is_spec_verify) {
+        input_params.has_verification_queries()) {
       // Rejected repair rows carry -1; keep the in-graph lookup in bounds.
       const int64_t vocab_size = embed_tokens_->weight().size(0);
       tokens = tokens.clamp(/*min=*/0, /*max=*/vocab_size - 1);

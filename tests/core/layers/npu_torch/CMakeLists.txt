@@ -40,10 +40,9 @@ cc_test(
     GTest::gtest_main
 )
 
-get_property(_qwen3_5_gdn_tests DIRECTORY PROPERTY TESTS)
-list(FILTER _qwen3_5_gdn_tests
-     INCLUDE REGEX "^Qwen3_5GatedDeltaNetIndices")
-set_tests_properties(${_qwen3_5_gdn_tests} PROPERTIES RUN_SERIAL TRUE)
+get_property(qwen3_5_gdn_tests DIRECTORY PROPERTY TESTS)
+list(FILTER qwen3_5_gdn_tests INCLUDE REGEX "^Qwen3_5GatedDeltaNetIndices")
+set_tests_properties(${qwen3_5_gdn_tests} PROPERTIES RUN_SERIAL TRUE)
 
 cc_test(
   NAME

@@ -167,9 +167,9 @@ TEST(PyCausalLMMtpConfigTest, ForwardsGlmDraftEpDegreeWithoutTargetEplb) {
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
       /*context=*/nullptr);
   PyCausalLM model(context, /*is_vlm=*/false);
-  const py::dict config = model.config_dict();
-  EXPECT_EQ(config["expert_parallel_degree"].cast<int32_t>(), 2);
-  EXPECT_FALSE(config["enable_eplb"].cast<bool>());
+  EXPECT_EQ(model.parallel_config()["expert_parallel_degree"].cast<int32_t>(),
+            2);
+  EXPECT_FALSE(model.model_config()["enable_eplb"].cast<bool>());
 }
 #endif
 
@@ -211,7 +211,7 @@ TEST(PyCausalLMTpBridgeTest, InitializesPythonTpWithinEachDpReplica) {
         torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
         /*context=*/nullptr);
     PyCausalLM model(context, /*is_vlm=*/false);
-    config = model.config_dict();
+    config = model.parallel_config();
   } catch (...) {
     init_patch.attr("__exit__")(py::none(), py::none(), py::none());
     throw;

@@ -527,7 +527,7 @@ PreparedForwardInput Batch::prepare_forward_input_candidate(
 }
 
 ForwardInput Batch::commit_forward_input(PreparedForwardInput prepared) {
-  auto input = std::move(prepared).commit();
+  auto input = std::move(prepared).commit_sequence_updates();
   stamp_host_restore(input);
   return input;
 }

@@ -63,7 +63,6 @@ cc_library(
     draft_model_spec_worker_impl.h
     json_object_decode_adapter.h
     speculative_worker_impl.h
-    speculative_worker_utils.h
     mtp_worker_impl.h
     suffix_worker_impl.h
     eagle3_worker_impl.h
@@ -112,7 +111,6 @@ cc_library(
     draft_model_spec_worker_impl.cpp
     json_object_decode_adapter.cpp
     speculative_worker_impl.cpp
-    speculative_worker_utils.cpp
     mtp_worker_impl.cpp
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
@@ -121,6 +119,7 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:dflash/mlu_fused_sampling.cpp>
     $<$<NOT:$<BOOL:${USE_MLU}>>:dflash/default_fused_sampling.cpp>
     dspark_worker_impl.cpp
+    forward_params.cpp
     forward_shared_memory_manager.cpp
   DEPS
     torch

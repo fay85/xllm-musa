@@ -363,7 +363,7 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const ModelInputParams& input_params) {
-  if (input_params.is_spec_verify) {
+  if (input_params.has_verification_queries()) {
     CHECK(attn_metadata.is_chunked_prefill)
         << "Qwen3.5 MLU GDN Spec Verify requires chunked-prefill Dense "
            "Validate Span";
@@ -377,7 +377,7 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   bangc::check_gdn_cache(ssm_cache, device, num_v_heads_per_shard);
   const int64_t checkpoint_stride = get_checkpoint_stride(kv_cache);
-  if (input_params.is_spec_verify) {
+  if (input_params.has_verification_queries()) {
     CHECK_EQ(checkpoint_stride, attn_metadata.max_query_len)
         << "Qwen3.5 MLU GDN Spec Verify checkpoint_stride must equal "
            "q_max_seq_len";
@@ -398,7 +398,7 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
   std::optional<torch::Tensor> accepted = std::nullopt;
   std::optional<torch::Tensor> initial = std::nullopt;
 
-  if (input_params.is_spec_verify) {
+  if (input_params.has_verification_queries()) {
     const int64_t q_max_seq_len = attn_metadata.max_query_len;
     const int64_t num_requests = logical_state_indices.size(0);
     torch::Tensor accepted_tokens = input_params.num_accepted_tokens;

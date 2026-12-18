@@ -1,5 +1,20 @@
 include(cc_library)
 
+cc_library(
+  NAME
+    json_object_grammar
+  HDRS
+    json_object_grammar.h
+  SRCS
+    json_object_grammar.cpp
+  DEPS
+    :tokenizer
+    :common
+    glog::glog
+    torch
+    $<$<BOOL:${USE_NPU}>:unified_dlog>
+)
+
 # Shared structured-output constraint building blocks, moved from
 # framework/speculative/mtp_json_object_state.h and
 # runtime/json_object_output_rows.h. output_rows.h symbols are unchanged;

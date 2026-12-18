@@ -463,60 +463,6 @@ Dsv4PreprocessOutputs run_dsv4_preprocess_fallback(
   return outputs;
 }
 
-AttentionMetadata build_indexer_attention_metadata(
-    const DSAMetadata& attn_metadata,
-    const torch::Tensor& block_table,
-    const torch::Tensor& slot_mapping,
-    bool is_prefill,
-    int64_t max_query_len,
-    int64_t max_seq_len) {
-  AttentionMetadata metadata;
-  metadata.is_prefill = is_prefill;
-  metadata.is_chunked_prefill = false;
-  metadata.is_dummy = false;
-  metadata.is_causal = true;
-
-  metadata.block_table = block_table;
-  metadata.slot_mapping = slot_mapping;
-
-  metadata.q_cu_seq_lens = attn_metadata.actual_seq_lengths_query;
-  metadata.kv_seq_lens = attn_metadata.actual_seq_lengths_kv;
-  if (!metadata.kv_seq_lens.defined()) {
-    metadata.kv_seq_lens = attn_metadata.seq_lens;
-  }
-
-  if (attn_metadata.actual_seq_lengths_query.defined() &&
-      attn_metadata.actual_seq_lengths_query.dim() > 0 &&
-      attn_metadata.actual_seq_lengths_query.size(0) > 1) {
-    metadata.q_seq_lens = attn_metadata.actual_seq_lengths_query.slice(
-        /*dim=*/0,
-        /*start=*/1,
-        /*end=*/attn_metadata.actual_seq_lengths_query.size(0));
-  } else {
-    metadata.q_seq_lens = attn_metadata.seq_lens_q;
-  }
-
-  if (attn_metadata.kv_cu_seq_lens.defined() &&
-      attn_metadata.kv_cu_seq_lens.numel() > 0) {
-    // Reuse the kv cumulative sequence lengths computed once per forward in
-    // DSAMetadataBuilder, avoiding a redundant host-side cumsum on every DSA
-    // layer.
-    metadata.kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens;
-  } else if (metadata.kv_seq_lens.defined()) {
-    auto kv_seq_lens = metadata.kv_seq_lens.to(torch::kInt32);
-    auto kv_cumsum = torch::cumsum(kv_seq_lens, /*dim=*/0);
-    metadata.kv_cu_seq_lens =
-        torch::cat({torch::zeros({1}, kv_seq_lens.options()), kv_cumsum});
-  }
-
-  metadata.max_query_len = max_query_len;
-  metadata.max_seq_len = max_seq_len;
-
-  metadata.dsa_metadata = std::make_shared<DSAMetadata>(attn_metadata);
-
-  return metadata;
-}
-
 }  // namespace
 
 bool build_dspark_sparse_flash_mla_metadata(DSAMetadata& dsa,
@@ -915,40 +861,23 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
                                                             index_score_state};
     std::tuple<torch::Tensor, torch::Tensor> indexer_block_tables{
         index_kv_block_table, index_score_block_table};
-    auto indexer_metadata =
-        build_indexer_attention_metadata(attn_metadata,
-                                         index_block_table,
-                                         index_slot,
-                                         use_prefill_attn,
-                                         attn_metadata.max_query_len,
-                                         attn_metadata.max_seq_len);
     CHECK(qli_metadata.defined()) << "DSAttention requires precomputed "
                                      "qli_metadata for compress_ratio==4.";
-    auto qli_metadata_opt = std::optional<torch::Tensor>(qli_metadata);
-    compress_topk_idxs =
-        indexer_->select_qli(hidden_states,
-                             qr,
-                             qr_pertoken_scale,
-                             index_cache,
-                             &indexer_cache_scale_tensor,
-                             indexer_metadata,
-                             cos,
-                             sin,
-                             attn_metadata.c4_cos,
-                             attn_metadata.c4_sin,
-                             attn_metadata.actual_seq_lengths_query,
-                             attn_metadata.actual_seq_lengths_kv,
-                             qli_metadata_opt,
-                             use_prefill_attn,
-                             &indexer_states,
-                             &indexer_block_tables,
-                             // Global-ordered hidden for the index-cache write;
-                             // the first arg stays local for build_weights.
-                             kv_hidden_states,
-                             // Cumulative lengths of kv_hidden_states' rows.
-                             // actual_seq_lengths_query above is this rank's
-                             // localized view and would under-count them.
-                             kv_cu_seq_lens);
+    compress_topk_idxs = indexer_->select_qli(hidden_states,
+                                              qr,
+                                              qr_pertoken_scale,
+                                              index_cache,
+                                              indexer_cache_scale_tensor,
+                                              attn_metadata,
+                                              index_block_table,
+                                              index_slot,
+                                              cos,
+                                              sin,
+                                              qli_metadata,
+                                              indexer_states,
+                                              indexer_block_tables,
+                                              kv_hidden_states,
+                                              kv_cu_seq_lens);
     CHECK(compress_topk_idxs.defined())
         << "DSAttention indexer returned undefined topk indices for "
            "compress_ratio==4.";
@@ -1164,13 +1093,6 @@ void DSAttentionImpl::prepare_decode_weights() {
                         .transpose(1, 2)
                         .contiguous());
   }
-}
-
-int64_t DSAttentionImpl::non_registered_weight_bytes() const {
-  if (!compressor_) {
-    return 0;
-  }
-  return compressor_->weight_bytes();
 }
 
 }  // namespace layer

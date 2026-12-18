@@ -78,7 +78,7 @@ class MetricsVlm final : public CausalVLM {
   MMDict encode(const ModelInputParams& params) override {
     ++encode_calls_;
     const auto pixels =
-        params.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+        params.multimodal.mm_data.get<torch::Tensor>(/*key=*/"pixel_values");
     if (!pixels.has_value()) {
       return {};
     }
@@ -87,7 +87,7 @@ class MetricsVlm final : public CausalVLM {
   torch::Tensor get_input_embeddings(const torch::Tensor& tokens,
                                      const ModelInputParams& params) override {
     const auto embedding =
-        params.multimodal.mm_data.get<torch::Tensor>("image|embedding");
+        params.multimodal.mm_data.get<torch::Tensor>(/*key=*/"image|embedding");
     if (embedding.has_value()) {
       return embedding.value();
     }

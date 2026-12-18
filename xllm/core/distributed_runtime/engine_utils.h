@@ -42,6 +42,8 @@ class Options;
 struct DecodeGraphWarmupConfig;
 }  // namespace runtime
 
+void prepare_engine_launch(const runtime::Options& options);
+
 std::vector<int64_t> collect_active_activation_memory(
     const std::vector<std::shared_ptr<WorkerClient>>& workers);
 

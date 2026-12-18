@@ -1234,7 +1234,6 @@ def test_linear_state_slots_are_replicated_not_owner_localized() -> None:
         is_spec_verify=False,
         linear_state_indices=slots,
         linear_state_read_indices=slots,
-        linear_state_write_indices=slots,
     )
 
     read_indices, write_indices = resolve_linear_state_io_indices(metadata)
@@ -1259,7 +1258,6 @@ def test_linear_state_slots_are_replicated_not_owner_localized() -> None:
         local_slot_mapping=_SHARD_LOCAL_SLOTS,
         linear_state_indices=slots,
         linear_state_read_indices=slots,
-        linear_state_write_indices=slots,
     )
     backend._block_table_i32 = torch.tensor([[3]], dtype=torch.int32)
     backend._page_size = 2

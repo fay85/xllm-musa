@@ -46,6 +46,7 @@ limitations under the License.
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "distributed_runtime/embedding_receive_coordinator.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
@@ -68,28 +69,12 @@ namespace xllm {
 VLMEngine::VLMEngine(const runtime::Options& options,
                      std::shared_ptr<DistManager> dist_manager)
     : options_(options), dist_manager_(dist_manager) {
-  auto master_node_addr = options.master_node_addr().value_or("");
-  CHECK(!master_node_addr.empty())
-      << " VLM need to set master node addr, Please set --master_node_addr.";
-  const auto& devices = options_.devices();
-  CHECK_GT(devices.size(), 0) << "At least one device is required";
-
-  CHECK(!devices[0].is_cpu()) << "CPU device is not supported";
-  const auto device_type = devices[0].type();
-  for (const auto device : devices) {
-    CHECK_EQ(device.type(), device_type)
-        << "All devices should be the same type";
+  prepare_engine_launch(options_);
+  if (!dist_manager_) {
+    dist_manager_ = std::make_shared<DistManager>(options_);
   }
-#if defined(USE_NPU)
-  FLAGS_enable_atb_comm_multiprocess =
-      options.enable_offline_inference() || (options.nnodes() > 1);
-#endif
+  worker_clients_ = dist_manager_->get_worker_clients();
 
-  // setup all workers and create worker clients in nnode_rank=0 engine side.
-  setup_workers(options);
-
-  CHECK_GT(options_.dp_size(), 0);
-  CHECK_GT(options_.cp_size(), 0);
   dp_size_ = static_cast<uint32_t>(options_.dp_size());
   cp_size_ = static_cast<uint32_t>(options_.cp_size());
   CHECK_LE(worker_clients_.size(), std::numeric_limits<int32_t>::max());
@@ -97,9 +82,9 @@ VLMEngine::VLMEngine(const runtime::Options& options,
   CHECK(worker_clients_num_ > 0 || options_.node_rank() > 0);
   CHECK_EQ(worker_clients_num_ % dp_size_, 0U);
   dp_local_size_ = worker_clients_num_ / dp_size_;
+  CHECK_EQ(dp_local_size_ % cp_size_, 0U);
   host_cache_topology_ = build_host_cache_topology(
       options_, worker_clients_num_, dist_manager_.get());
-  CHECK_EQ(dp_local_size_ % cp_size_, 0U);
   dp_worker_ranks_.reserve(dp_size_);
   // Non-driver engines have no worker clients and never dispatch batches.
   if (worker_clients_num_ > 0) {
@@ -172,10 +157,11 @@ bool VLMEngine::init_model(MasterStatus master_status) {
   auto model_loader = ModelLoader::create(model_path);
   LOG(INFO) << "Initializing model from: " << model_path;
 
-  tokenizer_ = model_loader->tokenizer();
-  CHECK(tokenizer_ != nullptr);
-
   args_ = model_loader->model_args();
+  if (options_.enable_speculative_decode() && !options_.is_draft_engine()) {
+    configure_target_capture(
+        args_, options_.speculative_algorithm(), options_.draft_model_path());
+  }
   if (options_.num_speculative_tokens() > 0 &&
       SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) &&
       is_glm5_next_target_model(args_)) {
@@ -192,6 +178,8 @@ bool VLMEngine::init_model(MasterStatus master_status) {
   configure_prefix_cache(options_);
 
   quant_args_ = model_loader->quant_args();
+  tokenizer_ = model_loader->tokenizer();
+  CHECK(tokenizer_ != nullptr);
   tokenizer_args_ = model_loader->tokenizer_args();
 
   const int64_t tokenizer_vocab_size =
@@ -586,13 +574,6 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
       dp_batch.update_hbm_token_progress();
     }
   }
-}
-
-void VLMEngine::setup_workers(const runtime::Options& options) {
-  if (!dist_manager_) {
-    dist_manager_ = std::make_shared<DistManager>(options);
-  }
-  worker_clients_ = dist_manager_->get_worker_clients();
 }
 
 std::vector<int64_t> VLMEngine::get_active_activation_memory() const {

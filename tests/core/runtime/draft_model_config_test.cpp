@@ -202,7 +202,8 @@ TEST_F(DraftCaptureConfigTest, ConfiguresTargetWithoutChangingModelGeometry) {
   runtime::Options options;
   options.speculative_algorithm(/*value=*/"DFlash2")
       .draft_model_path(model_path_);
-  configure_block_diffusion_target(args, options.draft_model_path());
+  configure_target_capture(
+      args, /*algorithm=*/"dspark", options.draft_model_path());
   EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 3}));
   EXPECT_EQ(args.model_type(), "glm_moe_dsa");
   EXPECT_EQ(args.num_speculative_tokens(), 5);
@@ -246,19 +247,19 @@ TEST_F(DraftCaptureConfigTest, RejectsInvalidTargetCaptureLayers) {
     args.n_layers(8);
     runtime::Options options;
     options.draft_model_path(model_path_);
-    EXPECT_DEATH(
-        configure_block_diffusion_target(args, options.draft_model_path()),
-        "Invalid target capture layer|out of range|Duplicate target "
-        "capture layer");
+    EXPECT_DEATH(configure_target_capture(
+                     args, /*algorithm=*/"dspark", options.draft_model_path()),
+                 "Invalid target capture layer|out of range|Duplicate target "
+                 "capture layer");
   }
 }
 
 TEST(DraftModelConfigDeathTest, RequiresDraftPathForTargetCapture) {
   ModelArgs args;
   runtime::Options options;
-  EXPECT_DEATH(
-      configure_block_diffusion_target(args, options.draft_model_path()),
-      "requires --draft_model");
+  EXPECT_DEATH(configure_target_capture(
+                   args, /*algorithm=*/"dspark", options.draft_model_path()),
+               "requires --draft_model");
 }
 
 TEST_F(DraftCaptureConfigTest, MaskRootAliasWinsOverTheTextConfigValue) {

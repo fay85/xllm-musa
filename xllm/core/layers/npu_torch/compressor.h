@@ -54,7 +54,6 @@ class CompressorImpl : public torch::nn::Module {
                         torch::Tensor actual_seq_lengths_query);
 
   void load_state_dict(const StateDict& state_dict);
-  int64_t weight_bytes() const;
 
  private:
   torch::Tensor cmp_wkv_;

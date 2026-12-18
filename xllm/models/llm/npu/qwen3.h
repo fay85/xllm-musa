@@ -132,8 +132,6 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
     has_restored_embed_tokens_ = true;
   }
 
-  bool has_restored_embed_tokens() const { return has_restored_embed_tokens_; }
-
   bool has_restored_npu_word_embedding() const {
     return has_restored_embed_tokens_;
   }
@@ -167,7 +165,7 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
                               torch::Tensor positions,
                               std::vector<KVCache>& kv_caches,
                               const ModelInputParams& input_params) {
-    bool use_deepstack = input_params.multimodal.deep_stacks.size() > 0;
+    bool use_deepstack = input_params.embedding.deep_stacks_.size() > 0;
     std::vector<torch::Tensor> deep_stacks;
 
     if (tokens.numel() == 0) {
@@ -193,7 +191,7 @@ class QWen3ModelImpl : public LlmModelImplBase<QWen3DecoderLayer> {
     }
 
     if (use_deepstack) {
-      deep_stacks = std::move(input_params.multimodal.deep_stacks);
+      deep_stacks = std::move(input_params.embedding.deep_stacks_);
     }
     auto target_cos_sin = atb_pos_emb_(cos_sin_, positions, 0);
     auto target_cos_sin_chunks = target_cos_sin.chunk(/*chunks=*/2, /*dim=*/-1);

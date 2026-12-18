@@ -163,7 +163,7 @@ def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
         "confidence_head.proj.bias": torch.full((1,), 11.0),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     assert isinstance(model.model, DSparkModel)
     assert "model.backbone.fc.weight" in dict(model.named_parameters())

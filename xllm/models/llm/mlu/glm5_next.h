@@ -62,7 +62,7 @@ inline std::optional<layer::glm5_next_pcp::Context> prepare_context(
     int64_t local_linear_heads,
     const torch::Device& device) {
   if (cp_size <= 1 || metadata.is_dummy || metadata.is_mixed ||
-      metadata.is_spec_verify ||
+      has_verification_queries(metadata) ||
       (!metadata.is_prefill && !metadata.is_chunked_prefill)) {
     return std::nullopt;
   }
@@ -176,10 +176,10 @@ class Glm5NextModelImpl final
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& input_params) override {
     torch::NoGradGuard no_grad;
-    if (input_params.is_spec_verify ||
+    if (input_params.meta.num_speculative_tokens > 0 ||
         (input_params.attn_metadata &&
-         input_params.attn_metadata->is_spec_verify)) {
-      CHECK(input_params.meta.batch_forward_type.is_chunked_prefill())
+         input_params.attn_metadata->num_speculative_tokens > 0)) {
+      CHECK(uses_grouped_speculative_queries(input_params))
           << "GLM5-Next speculative verification requires chunked-prefill "
              "Dense Validate Span.";
     }
@@ -300,8 +300,8 @@ class Glm5NextModelImpl final
 
  private:
   void prepare_attention_metadata(ModelInputParams& params) const {
-    const bool ordinary_prefill =
-        params.meta.batch_forward_type.no_decode() && !params.is_spec_verify;
+    const bool ordinary_prefill = params.meta.batch_forward_type.no_decode() &&
+                                  !params.has_verification_queries();
     if (!params.attn_metadata) {
       params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
           layer::AttentionMetadataBuilder::build(params,
@@ -310,7 +310,7 @@ class Glm5NextModelImpl final
                                                  /*attn_mask=*/std::nullopt,
                                                  /*device=*/device_));
     } else if (ordinary_prefill ||
-               (!params.attn_metadata->is_spec_verify &&
+               (!has_verification_queries(*params.attn_metadata) &&
                 (params.attn_metadata->is_prefill ||
                  params.attn_metadata->is_chunked_prefill)) ||
                params.attn_metadata->linear_state_read_indices.defined()) {
@@ -324,7 +324,7 @@ class Glm5NextModelImpl final
       metadata.linear_state_read_indices = torch::Tensor();
     }
     const auto& embedding = params.embedding;
-    if (ordinary_prefill && !metadata.is_spec_verify &&
+    if (ordinary_prefill && !has_verification_queries(metadata) &&
         !embedding.linear_state_read_ids.empty() &&
         embedding.linear_state_read_ids != embedding.linear_state_ids) {
       CHECK_EQ(embedding.linear_state_read_ids.size(),
@@ -353,7 +353,7 @@ class Glm5NextModelImpl final
       }
       metadata.linear_state_read_indices = std::move(read_indices);
     }
-    if (!metadata.is_spec_verify &&
+    if (!has_verification_queries(metadata) &&
         (metadata.is_prefill || metadata.is_chunked_prefill)) {
       layer::AttentionMetadataBuilder::build_linear_prefill(
           metadata,

@@ -321,7 +321,7 @@ int32_t run_rank(int32_t rank,
       input.parallel.dp_is_decode.assign(counts.size(), 0);
       if (use_deep_ep) {
         input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-        input.is_spec_verify = true;
+        input.meta.num_speculative_tokens = 1;
         input.parallel.raw_dp_global_token_nums = {
             counts[0] == 1 ? 0 : counts[0], counts[1]};
         input.parallel.dp_is_decode = {counts[0] == 1 ? 0 : 1, 1};
@@ -397,7 +397,7 @@ int32_t run_rank(int32_t rank,
       input_params.meta.batch_forward_type =
           row_count == 3 || row_count == 8 ? BatchForwardType::CHUNKED_PREFILL
                                            : BatchForwardType::DECODE;
-      input_params.is_spec_verify = row_count == 3;
+      input_params.meta.num_speculative_tokens = (row_count == 3) ? 1 : 0;
       input_params.use_dflash_proposal_attention = row_count == 8;
       const auto selected = [&]() {
         return block->forward_selected(
@@ -980,7 +980,7 @@ TEST_F(SparseMoECollectiveTest, DecodeDispatchPreservesTpAndCpRowOwnership) {
     // CP-packed verify rows are distinct across CP and replicated within TP.
     ModelInputParams verify;
     verify.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-    verify.is_spec_verify = true;
+    verify.meta.num_speculative_tokens = 1;
     v32_cp::DeepseekV32CPContext cp_ctx;
     cp_ctx.process_group = cp.get();
     cp_ctx.rank = cp->rank();

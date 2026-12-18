@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 
 #include "core/common/global_flags.h"
@@ -26,7 +27,11 @@ limitations under the License.
 
 DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
-DEFINE_int32(num_speculative_tokens, 0, "Number of speculative tokens.");
+DEFINE_int32(num_speculative_tokens,
+             0,
+             "Number of speculative tokens. When unset or -1, block-diffusion "
+             "drafts infer the count from the checkpoint. Explicit 0 "
+             "disables speculative decoding.");
 
 DEFINE_string(
     speculative_algorithm,
@@ -217,7 +222,12 @@ void SpeculativeConfig::from_flags() {
 
 void SpeculativeConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(draft_model);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(num_speculative_tokens);
+  if (num_speculative_tokens() == -1) {
+    num_speculative_tokens(json.value_or<int32_t>(
+        /*key=*/"num_speculative_tokens", /*default_value=*/-1));
+  } else {
+    XLLM_CONFIG_ASSIGN_FROM_JSON(num_speculative_tokens);
+  }
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_algorithm);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_cache_max_depth);
   XLLM_CONFIG_ASSIGN_FROM_JSON(speculative_suffix_max_cached_requests);
@@ -237,8 +247,11 @@ void SpeculativeConfig::append_config_json(
   const SpeculativeConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, draft_model);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, num_speculative_tokens);
+  if (num_speculative_tokens() != 0 ||
+      (!draft_model().empty() &&
+       is_block_diffusion_algorithm(speculative_algorithm()))) {
+    config_json["num_speculative_tokens"] = num_speculative_tokens();
+  }
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, speculative_algorithm);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -262,8 +275,48 @@ SpeculativeConfig& SpeculativeConfig::get_instance() {
 
 void SpeculativeConfig::initialize() {
   from_flags();
-  if (const auto& json_config = config::get_parsed_json_config()) {
+  const auto& json_config = config::get_parsed_json_config();
+  if (json_config) {
     from_json(*json_config);
+  }
+  const bool token_count_set =
+      config::is_flag_specified(/*flag_name=*/"num_speculative_tokens") ||
+      (json_config && json_config->contains(/*key=*/"num_speculative_tokens"));
+  if (num_speculative_tokens() == -1 ||
+      (num_speculative_tokens() == 0 && !token_count_set)) {
+    num_speculative_tokens(/*value=*/0);
+    if (!draft_model().empty() &&
+        is_block_diffusion_algorithm(speculative_algorithm())) {
+      const auto checkpoint = config::load_json_file(
+          (std::filesystem::path(draft_model()) / "config.json").string());
+      if (is_dspark_algorithm(speculative_algorithm())) {
+        const int32_t block_size = checkpoint.value_or<int32_t>(
+            std::vector<std::string>{
+                "dspark_block_size",
+                "dspark_config.block_size",
+                "transformer_layer_config.dspark_block_size",
+                "transformer_layer_config.dspark_config.block_size",
+                "block_size",
+                "transformer_layer_config.block_size"},
+            /*default_value=*/0);
+        CHECK_GT(block_size, 0)
+            << "Cannot infer DSpark width from " << draft_model();
+        num_speculative_tokens(block_size);
+      } else {
+        const int32_t block_size = checkpoint.value_or<int32_t>(
+            std::vector<std::string>{
+                "dflash_config.block_size",
+                "dflash2_block_size",
+                "block_size",
+                "transformer_layer_config.dflash_config.block_size",
+                "transformer_layer_config.dflash2_block_size",
+                "transformer_layer_config.block_size"},
+            /*default_value=*/0);
+        CHECK_GT(block_size, 1)
+            << "Cannot infer DFlash width from " << draft_model();
+        num_speculative_tokens(block_size - 1);
+      }
+    }
   }
   validate();
   if (acceptance_rate_per_pos().empty() && acceptance_length() != -1.0) {
@@ -276,6 +329,8 @@ void SpeculativeConfig::initialize() {
 }
 
 void SpeculativeConfig::validate() const {
+  CHECK_GE(num_speculative_tokens(), 0)
+      << "num_speculative_tokens must be non-negative when set";
   CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
       << "speculative verification width exceeds int32 range";
   if (enable_probabilistic_draft()) {

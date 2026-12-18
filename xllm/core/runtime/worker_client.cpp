@@ -71,10 +71,6 @@ bool WorkerClient::pull_kv_blocks(
   return std::move(future).get();
 }
 
-ForwardInput WorkerClient::prepare_inputs(Batch& batch) {
-  return worker_->prepare_inputs(batch);
-}
-
 std::optional<ForwardOutput> WorkerClient::step(const ForwardInput& inputs) {
   return worker_->step(inputs);
 }

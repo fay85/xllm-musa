@@ -25,7 +25,7 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl {
   Eagle3WorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options,
-                   WorkerType worker_type);
+                   WorkerType worker_type = WorkerType::LLM);
 
   ~Eagle3WorkerImpl() override = default;
 
@@ -33,7 +33,6 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl {
   int64_t get_embedding_placeholder_size() const override;
 
  protected:
-  void apply_target_model_overrides(ModelArgs& args) const override;
   // EAGLE-3 specific draft output post-processing during decode:
   // selected prob extraction + draft->target token id mapping.
 

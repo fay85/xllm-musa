@@ -78,23 +78,11 @@ class FlashAttentionImpl final : public BaseAttentionImpl {
       KVCache& kv_cache) override;
 
  private:
-  // Prefill: variable-length queries against contiguous KV.
-  // Uses k_/v_ (new KV) + optional existing kcache.
-  void prefill_forward(const AttentionMetadata& attn_metadata,
-                       torch::Tensor& query,
-                       torch::Tensor& key,
-                       torch::Tensor& value,
-                       torch::Tensor& output,
-                       torch::Tensor k_cache,
-                       torch::Tensor v_cache);
-
-  // Decode or chunked prefill: single/multiple query tokens against paged KV.
   void paged_forward(const AttentionMetadata& attn_metadata,
                      torch::Tensor& query,
                      torch::Tensor& output,
-                     torch::Tensor k_cache,
-                     torch::Tensor v_cache,
-                     bool is_chunked_prefill);
+                     const torch::Tensor& k_cache,
+                     const torch::Tensor& v_cache);
 };
 
 }  // namespace layer

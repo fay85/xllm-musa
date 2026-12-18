@@ -220,8 +220,7 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
         blocks->back().ref_count() != 1) {
       LOG_EVERY_N(WARNING, 100)
           << "LINEAR prefill has no private write slot: request_id="
-          << seq->request_id() << " seq_id=" << seq->seq_id()
-          << " free_slots=" << num_free_blocks();
+          << seq->request_id() << " free_slots=" << num_free_blocks();
       return std::nullopt;
     }
     return std::vector<Block>{};

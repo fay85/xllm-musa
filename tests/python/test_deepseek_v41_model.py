@@ -30,6 +30,7 @@ import logging
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -48,7 +49,6 @@ from xllm.python.attention.csa2_attention import (
     _quantize_indexer_rows_int8,
     _select_candidate_blocks,
     _v41_compressor_swa_gate,
-    _window_visible_idxs,
     apply_interleaved_rope,
 )
 from xllm.python.attention.dsa_metadata import (
@@ -1179,7 +1179,7 @@ def test_load_weights_maps_v41_checkpoint_layout() -> None:
     cfg = DeepseekV41Config.from_dict(_DEEPSEEK_V41_TINY_CONFIG)
     lm = DeepseekV41ForCausalLM({**_DEEPSEEK_V41_TINY_CONFIG, "device": "cpu", "dtype": "float32"})
     tensors = _build_tiny_checkpoint(cfg)
-    lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+    lm.load_weights([_FakeStateDict(tensors)])
 
     # Attention projections keep the checkpoint layout; the ratio-1 source has
     # no wgate; the indexer key path maps wk + k_norm.
@@ -1220,7 +1220,7 @@ def test_load_weights_requires_attention_projections() -> None:
     del tensors["layers.0.attn.wq_a.weight"]
     lm = DeepseekV41ForCausalLM({**_DEEPSEEK_V41_TINY_CONFIG, "device": "cpu", "dtype": "float32"})
     with pytest.raises(KeyError, match=r"layers\.0\.attn\.wq_a\.weight"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_load_weights_requires_moe_gate() -> None:
@@ -1235,7 +1235,7 @@ def test_load_weights_requires_moe_gate() -> None:
     del tensors["layers.5.ffn.gate.weight"]
     lm = DeepseekV41ForCausalLM({**_DEEPSEEK_V41_TINY_CONFIG, "device": "cpu", "dtype": "float32"})
     with pytest.raises(KeyError, match=r"layers\.5\.ffn\.gate\.weight"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 # ---------------------------------------------------------------------------
@@ -1359,7 +1359,7 @@ def test_ascend_load_zero_fills_missing_weight_offset(tmp_path, monkeypatch: pyt
     """
     lm = _make_ascend_lm(tmp_path, monkeypatch)
     _poison_w8a8_offsets(lm)
-    lm.load_weights([_FakeStateDict(_ascend_tensors(omit_attn_offsets=True))], 0, 1)
+    lm.load_weights([_FakeStateDict(_ascend_tensors(omit_attn_offsets=True))])
     offsets = _ascend_attn_offsets(lm)
     assert all(torch.all(offset == 0) for offset in offsets)
     assert all(offset.dtype == torch.float32 for offset in offsets)
@@ -1373,7 +1373,7 @@ def test_ascend_load_rejects_nonzero_weight_offset(tmp_path, monkeypatch: pytest
     tensors = _ascend_tensors()
     tensors["layers.0.attn.wq_a.weight_offset"] = torch.ones(8, 1)
     with pytest.raises(ValueError, match="zero weight_offset"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_ascend_load_rejects_missing_weight_and_scale(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1383,7 +1383,7 @@ def test_ascend_load_rejects_missing_weight_and_scale(tmp_path, monkeypatch: pyt
         tensors = _ascend_tensors()
         del tensors[missing]
         with pytest.raises(KeyError):
-            lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+            lm.load_weights([_FakeStateDict(tensors)])
 
 
 # V4.1 quant kernels, inlined in deepseek_v41 (semantics doc sections 2.1-2.5)
@@ -1476,7 +1476,6 @@ def test_build_cache_specs_v41() -> None:
     caches_info, group_infos = build_cache_specs_v41(
         compress_ratios=[0, 0, 2, 2, 1, 1],
         kv_source_layer_ids=[2, 4],
-        index_source_layer_ids=[2, 4, 5],
         swa_block_size=128,
         n_layers=6,
     )
@@ -1491,7 +1490,6 @@ def test_build_cache_specs_v41() -> None:
     _, unsorted = build_cache_specs_v41(
         compress_ratios=[1, 1, 2, 2, 1, 1],
         kv_source_layer_ids=[4, 2],
-        index_source_layer_ids=[2, 4, 5],
         swa_block_size=128,
         n_layers=6,
     )
@@ -1500,7 +1498,6 @@ def test_build_cache_specs_v41() -> None:
     _, reversed_groups = build_cache_specs_v41(
         compress_ratios=[0, 0, 1, 1, 2, 2],
         kv_source_layer_ids=[2, 4],
-        index_source_layer_ids=[2, 4, 5],
         swa_block_size=128,
         n_layers=6,
     )
@@ -3909,7 +3906,6 @@ def test_v41_compressor_swa_table_column0_matches_across_widths() -> None:
     caches_info, group_infos = build_cache_specs_v41(
         compress_ratios=[0, 2],
         kv_source_layer_ids=[1],
-        index_source_layer_ids=[1],
         swa_block_size=128,
         n_layers=2,
     )
@@ -3997,7 +3993,7 @@ def test_1017_ascend_load_preserves_float_attention(
         prefix = f"layers.0.attn.{name}"
         tensors[prefix + ".weight"] = torch.randn(tensors[prefix + ".weight"].shape, dtype=torch.bfloat16)
         del tensors[prefix + ".weight_scale"]
-    lm.load_weights([_FakeStateDict(tensors)], 0, tp_size)
+    lm.load_weights([_FakeStateDict(tensors)])
     attn = lm.model.layers[0].self_attn
     for name, parameter in names.items():
         projection = getattr(attn, parameter)
@@ -4024,7 +4020,7 @@ def test_1017_ascend_rejects_attention_precision_mismatch(tmp_path, monkeypatch,
         tensors["layers.0.attn.wq_a.weight"] = tensors["layers.0.attn.wq_a.weight"].float()
     match = "unquantized attention" if declare_float else "expects int8 weights"
     with pytest.raises(ValueError, match=match):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_1017_attention_keeps_bf16_inputs_out_of_merged_int8_quant(monkeypatch) -> None:
@@ -4082,14 +4078,13 @@ def test_1017_engram_load_decodes_only_own_tp_rows_in_chunks(monkeypatch, scale_
     encoded = torch.full((sum(heads), 2), 121, dtype=torch.uint8)
     encoded[:6] = 255  # Another rank's NaNs must never be decoded locally.
     scale = encoded.view(scale_dtype) if scale_dtype != torch.float32 else torch.full((sum(heads), 2), 0.015625)
-    loader = W8A8WeightLoader(
-        nn.Module(),
-        [_FakeStateDict({"layers.1.engram.embed.weight": table, "layers.1.engram.embed.scale": scale})],
-        2,
-        1,
-    )
     lm = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(lm)
+    lm.cfg = DeepseekV41Config(tp_size=2, tp_rank=1)
+    loader = W8A8WeightLoader(
+        lm,
+        [_FakeStateDict({"layers.1.engram.embed.weight": table, "layers.1.engram.embed.scale": scale})],
+    )
     monkeypatch.setattr(dq, "_ENGRAM_TABLE_LOAD_CHUNK_ROWS", 3)
     decode = dq.ue8m0_to_scale
     decoded_chunks = []
@@ -4163,14 +4158,13 @@ def test_1017_engram_shared_load_propagates_decode_result(monkeypatch, invalid_s
     embed._dp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
     table = torch.ones(4, 64, dtype=torch.int8)
     scale = torch.full((4, 2), 255 if invalid_scale else 122, dtype=torch.uint8)
-    loader = W8A8WeightLoader(
-        nn.Module(),
-        [_FakeStateDict({"layers.1.engram.embed.weight": table, "layers.1.engram.embed.scale": scale})],
-        1,
-        0,
-    )
     lm = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(lm)
+    lm.cfg = DeepseekV41Config()
+    loader = W8A8WeightLoader(
+        lm,
+        [_FakeStateDict({"layers.1.engram.embed.weight": table, "layers.1.engram.embed.scale": scale})],
+    )
     monkeypatch.setattr(dq, "engram_all_gather_object", lambda outputs, value: outputs.__setitem__(0, value))
     monkeypatch.setattr(dq, "engram_barrier", lambda **_: states.append("barrier"))
     if invalid_scale:

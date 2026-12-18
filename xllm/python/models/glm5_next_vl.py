@@ -41,9 +41,10 @@ Data flow:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -52,8 +53,9 @@ from safetensors import safe_open
 
 from xllm.python import distributed, kernels
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
+from xllm.python.model_loader import StateDictLike
 from xllm.python.model_loader.module_loaders import quant_description_weight_is_quantized, read_quant_description
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import vision_spatial_position_ids
 from xllm.python.models.glm5_next import (
     Glm5NextConfig,
     Glm5NextForCausalLM,
@@ -109,30 +111,8 @@ def get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) -> 
     position_ids: list[torch.Tensor] = []
     for t, h, w in _validated_vision_grids(grid_thw, spatial_merge_size):
         t, h, w = int(t), int(h), int(w)
-        hpos_ids = torch.arange(h, device=device).unsqueeze(1).expand(-1, w)
-        hpos_ids = (
-            hpos_ids.reshape(
-                h // spatial_merge_size,
-                spatial_merge_size,
-                w // spatial_merge_size,
-                spatial_merge_size,
-            )
-            .transpose(1, 2)
-            .flatten()
-        )
-
-        wpos_ids = torch.arange(w, device=device).unsqueeze(0).expand(h, -1)
-        wpos_ids = (
-            wpos_ids.reshape(
-                h // spatial_merge_size,
-                spatial_merge_size,
-                w // spatial_merge_size,
-                spatial_merge_size,
-            )
-            .transpose(1, 2)
-            .flatten()
-        )
-        position_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
+        ids = vision_spatial_position_ids(h, w, spatial_merge_size, device)
+        position_ids.append(ids.repeat(t, 1))
     return torch.cat(position_ids, dim=0)
 
 
@@ -761,7 +741,7 @@ class Glm5NextVisionModel(nn.Module):
 
     # -- weight loading ----------------------------------------------------
 
-    def load_weights(self, state_dicts: list, prefix: str = "model.visual.") -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike], prefix: str = "model.visual.") -> None:
         """Load HF checkpoint weights into this vision tower.
 
         ``state_dicts`` is the list of ``StateDict`` objects from the xLLM weight
@@ -975,37 +955,19 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
 
     cache_multimodal_embeddings = True
 
-    def __init__(self, config: dict) -> None:
-        # NOTE: we inherit Glm5NextForCausalLM to reuse its weight-loader helpers
-        # (_load_kda_attn / _load_dsa_attn / _load_mlp / ...), but we deliberately
-        # do NOT call its __init__ (it requires a text-only config and would build
-        # a redundant language model). Initialize nn.Module directly instead.
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         nn.Module.__init__(self)
+        tcfg = Glm5NextConfig.from_dict(config, parallel_config)
+        vcfg = Glm5NextVisionConfig.from_dict(config.get("vision_config", config))
+        if config.get("enable_mm_encoder_dp", False):
+            vcfg.encoder_dp_size, vcfg.encoder_dp_rank = tcfg.tp_size, tcfg.tp_rank
+            vcfg.tp_size, vcfg.tp_rank = 1, 0
+        else:
+            vcfg.tp_size, vcfg.tp_rank = tcfg.tp_size, tcfg.tp_rank
 
-        # PyCausalLM hands us a FLAT ModelArgs dict (built by build_config_dict
-        # via visit_properties): text fields are top-level (hidden_size,
-        # n_layers, n_heads, tie_word_embeddings, tp_size, ...), vision fields
-        # are "mm_"-prefixed. Both Glm5NextTextConfig.from_dict and
-        # Glm5NextVisionConfig.from_dict read this flat layout directly.
-        # Fall back to nested vision_config/text_config for standalone tests.
-        vision_cfg_dict = config.get("vision_config", config)
-
-        vcfg = Glm5NextVisionConfig.from_dict(vision_cfg_dict)
-
-        # Merge runtime overrides before deriving MoE-TP defaults or validating
-        # the text configuration. Mutating attention TP afterwards leaves the
-        # derived MoE axes stale for nested text_config inputs.
-        tcfg = Glm5NextConfig.from_dict(config)
-        use_encoder_dp = bool(config.get("enable_mm_encoder_dp", False))
-        # Topology comes from the validated text configuration.
-        vcfg.encoder_dp_size = tcfg.tp_size if use_encoder_dp else 1
-        vcfg.encoder_dp_rank = tcfg.tp_rank if use_encoder_dp else 0
-        # Replicate the complete tower, including its merger, on the text TP
-        # ranks in encoder DP mode. The LLM retains its original TP/DP/EP axes.
-        vcfg.tp_size = 1 if use_encoder_dp else tcfg.tp_size
-        vcfg.tp_rank = 0 if use_encoder_dp else tcfg.tp_rank
-
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.dtype = dtype
         self.device = device
@@ -1133,9 +1095,7 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
 
     def load_weights(
         self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
+        state_dicts: Sequence[StateDictLike],
     ) -> None:
         """Load ViT + LLM + lm_head weights from checkpoint.
 
@@ -1153,4 +1113,4 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         #    (handles MoE expert stacking, absorbed-MLA W_UK/W_UV split, mHC,
         #    TP sharding, and the model.↔model.language_model. checkpoint alias).
         self.cfg = self.text_cfg
-        Glm5NextForCausalLM.load_weights(self, state_dicts, tp_rank, tp_size)
+        Glm5NextForCausalLM.load_weights(self, state_dicts)

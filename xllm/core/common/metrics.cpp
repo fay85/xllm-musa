@@ -648,16 +648,10 @@ DEFINE_COUNTER(speculative_num_accepted_tokens_total,
                "Total number of accepted tokens in validation");
 DEFINE_COUNTER(speculative_num_draft_tokens_total,
                "Total number of draft tokens");
-DEFINE_COUNTER(speculative_num_committed_tokens_total,
-               "Total number of tokens committed by speculative decode");
 DEFINE_MULTI_COUNTER(speculative_num_accepted_tokens_per_pos,
                      "position",
                      "Accepted speculative tokens by zero-based draft "
                      "position");
-DEFINE_GAUGE(speculative_mean_acceptance_length,
-             "Cumulative acceptance length: mean tokens committed per "
-             "speculative proposal sequence, including the target bonus "
-             "token (1.0 without accepted draft tokens)");
 DEFINE_COUNTER(speculative_num_accepted_tokens_constrained_total,
                "Accepted speculative tokens from constrained rows");
 DEFINE_COUNTER(speculative_num_accepted_tokens_plain_total,

@@ -126,8 +126,9 @@ std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
     if (graph && metadata.q_seq_lens_vec.empty()) {
       batch->q_seq_lens.assign(graph_rows.numel(), 1);
     } else {
-      batch->q_seq_lens = resolve_seq_lens(
-          metadata.q_seq_lens_vec, metadata.q_seq_lens, "KPool q lengths");
+      batch->q_seq_lens = resolve_seq_lens(metadata.q_seq_lens_vec,
+                                           metadata.q_seq_lens,
+                                           /*name=*/"KPool q lengths");
     }
   }
   const int64_t requests = static_cast<int64_t>(batch->q_seq_lens.size());
@@ -421,7 +422,8 @@ Glm5NextKPoolIndexerImpl::Execution Glm5NextKPoolIndexerImpl::prepare_execution(
   // placeholders. Verify always uses the request-local fused ring update.
   execution.prefill = (metadata.is_prefill || metadata.is_chunked_prefill ||
                        max_sequence_length(execution.batch->q_seq_lens) > 1) &&
-                      !metadata.is_spec_verify && !execution.graph_decode;
+                      !has_verification_queries(metadata) &&
+                      !execution.graph_decode;
   // This is an update launch choice within the semantic stage. Tiny prefills
   // avoid the gather/softmax launch chain and share paged selection.
   execution.fused_update =
@@ -545,7 +547,7 @@ torch::Tensor Glm5NextKPoolIndexerImpl::select_projected_pools(
   // Every verify query sees only pools complete at its own logical position.
   const torch::Tensor& score_positions = positions;
   const bool four_query_verify =
-      metadata.is_spec_verify && metadata.max_query_len == 4 &&
+      has_verification_queries(metadata) && metadata.max_query_len == 4 &&
       !execution.batch->q_seq_lens.empty() &&
       std::all_of(execution.batch->q_seq_lens.begin(),
                   execution.batch->q_seq_lens.end(),
@@ -611,7 +613,7 @@ std::tuple<torch::Tensor, torch::Tensor> Glm5NextKPoolIndexerImpl::forward(
   const torch::Tensor gate_bf16 = gate_score.to(torch::kBFloat16);
   CHECK_EQ(execution.batch->row_batch.numel(), positions.numel());
   CHECK(execution.batch->tail_indices.defined());
-  if (attn_metadata.is_spec_verify) {
+  if (has_verification_queries(attn_metadata)) {
     CHECK_LE(max_sequence_length(execution.batch->q_seq_lens),
              tail_cache.size(2) - index_kpool_)
         << "KPool tail capacity does not cover the speculative write window.";

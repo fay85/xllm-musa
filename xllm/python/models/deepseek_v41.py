@@ -57,9 +57,10 @@ from __future__ import annotations
 import json
 import os
 import socket
-from collections.abc import Callable, Iterator
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
@@ -108,14 +109,13 @@ from xllm.python.model_loader.module_loaders import (
     read_quant_description,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
     DeepseekV4ForCausalLM,
     DeepseekV4MoE,
     DeepseekV4RotaryEmbedding,
     _find_checkpoint_prefix,
-    _pick,
 )
 from xllm.python.models.deepseek_v32 import DeepseekV3MLP, W8A8DynamicLinear
 from xllm.python.models.deepseek_v41_engram import (
@@ -148,13 +148,12 @@ from xllm.python.models.swa_bounded_replay import (
     validate_swa_bounded_replay,
 )
 from xllm.python.models.vision_parallel import data_parallel_encode
-from xllm.python.models.weight_utils import W8A8WeightLoader
+from xllm.python.models.weight_utils import W8A8WeightLoader, WeightLoader
 from xllm.python.npu_streams import shared_expert_stream
 
 if TYPE_CHECKING:
-    from xllm_weight_loader import StateDict
-
     from xllm.python.attention.csa2_attention import Csa2CacheInput, Csa2LayerContext
+    from xllm.python.model_loader import StateDictLike
 
 # ---------------------------------------------------------------------------
 # CSA2 layer plan (Full / Reindex / Reuse / SWA)
@@ -444,7 +443,8 @@ class DeepseekV41Config(DeepseekV4Config):
         return False
 
     @classmethod
-    def from_dict(cls, d: dict) -> DeepseekV41Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DeepseekV41Config:
+        topology = d if parallel_config is None else parallel_config
         merged = dict(d)
         for key, value in _V41_FIELD_DEFAULTS.items():
             if merged.get(key) is None:
@@ -453,7 +453,7 @@ class DeepseekV41Config(DeepseekV4Config):
         # so an explicit value of either alias always wins.
         if merged.get("num_hidden_layers") is None and merged.get("n_layers") is None:
             merged["num_hidden_layers"] = 40
-        cfg = super().from_dict(merged)
+        cfg = super().from_dict(merged, topology)
         cfg = replace(
             cfg,
             # Re-parse: V4's from_dict normalized "ratio <= 1 -> 1".
@@ -463,41 +463,45 @@ class DeepseekV41Config(DeepseekV4Config):
             n_hash_layers=0,
             kv_source_layer_ids=_int_list(merged, "kv_source_layer_ids"),
             index_source_layer_ids=_int_list(merged, "index_source_layer_ids"),
-            candidate_source_layer_id=int(_pick(merged, "candidate_source_layer_id", default=-1)),
-            candidate_topk_blocks=int(_pick(merged, "candidate_topk_blocks", default=2048)),
-            candidate_block_size=int(_pick(merged, "candidate_block_size", default=8)),
+            candidate_source_layer_id=int(pick_config_value(merged, "candidate_source_layer_id", default=-1)),
+            candidate_topk_blocks=int(pick_config_value(merged, "candidate_topk_blocks", default=2048)),
+            candidate_block_size=int(pick_config_value(merged, "candidate_block_size", default=8)),
             engram_layer_ids=_int_list(merged, "engram_layer_ids"),
             engram_num_embeddings=_int_list(merged, "engram_num_embeddings"),
-            engram_max_ngram_size=int(_pick(merged, "engram_max_ngram_size", default=4)),
-            engram_vocab_size=int(_pick(merged, "engram_vocab_size", default=16000000)),
-            engram_n_heads=int(_pick(merged, "engram_n_heads", default=8)),
-            engram_head_dim=int(_pick(merged, "engram_head_dim", default=256)),
-            engram_compressed_vocab_size=int(_pick(merged, "engram_compressed_vocab_size", default=99092)),
-            engram_pad_token_id=int(_pick(merged, "engram_pad_token_id", default=-1)),
-            num_nextn_predict_layers=int(_pick(merged, "num_nextn_predict_layers", default=3)),
+            engram_max_ngram_size=int(pick_config_value(merged, "engram_max_ngram_size", default=4)),
+            engram_vocab_size=int(pick_config_value(merged, "engram_vocab_size", default=16000000)),
+            engram_n_heads=int(pick_config_value(merged, "engram_n_heads", default=8)),
+            engram_head_dim=int(pick_config_value(merged, "engram_head_dim", default=256)),
+            engram_compressed_vocab_size=int(pick_config_value(merged, "engram_compressed_vocab_size", default=99092)),
+            engram_pad_token_id=int(pick_config_value(merged, "engram_pad_token_id", default=-1)),
+            num_nextn_predict_layers=int(pick_config_value(merged, "num_nextn_predict_layers", default=3)),
             dspark_target_layer_ids=_int_list(merged, "dspark_target_layer_ids", default=[37, 38, 39]),
-            dspark_markov_rank=int(_pick(merged, "dspark_markov_rank", default=256)),
-            dspark_noise_token_id=int(_pick(merged, "dspark_noise_token_id", default=128799)),
-            dspark_n_routed_experts=int(_pick(merged, "dspark_n_routed_experts", default=128)),
-            dspark_num_experts_per_tok=int(_pick(merged, "dspark_num_experts_per_tok", default=3)),
-            enable_dsa_cp=bool(_pick(merged, "enable_dsa_cp", default=False)),
-            enable_swa_bounded_replay=bool(_pick(merged, "enable_swa_bounded_replay", default=False)),
-            enable_fused_mc2=bool(_pick(merged, "enable_fused_mc2", default=False)),
-            enable_flashcomm1=bool(_pick(merged, "enable_flashcomm1", default=False)),
-            expert_parallel_degree=int(_pick(merged, "expert_parallel_degree", default=0)),
-            eplv2_shared_overlap=bool(_pick(merged, "eplv2_shared_overlap", default=True)),
-            enable_mega_moe=bool(_pick(merged, "enable_mega_moe", default=False)),
-            mega_moe_context=_pick(merged, "mega_moe_context", default=None),
-            mega_moe_ccl_buffer_size=int(_pick(merged, "mega_moe_ccl_buffer_size", default=0)),
-            mega_moe_num_max_tokens_per_rank=int(_pick(merged, "mega_moe_num_max_tokens_per_rank", default=0)),
-            flashcomm1_min_prefill_tokens=int(_pick(merged, "flashcomm1_min_prefill_tokens", default=8192)),
+            dspark_markov_rank=int(pick_config_value(merged, "dspark_markov_rank", default=256)),
+            dspark_noise_token_id=int(pick_config_value(merged, "dspark_noise_token_id", default=128799)),
+            dspark_n_routed_experts=int(pick_config_value(merged, "dspark_n_routed_experts", default=128)),
+            dspark_num_experts_per_tok=int(pick_config_value(merged, "dspark_num_experts_per_tok", default=3)),
+            enable_dsa_cp=bool(pick_config_value(merged, "enable_dsa_cp", default=False)),
+            enable_swa_bounded_replay=bool(pick_config_value(merged, "enable_swa_bounded_replay", default=False)),
+            enable_fused_mc2=bool(pick_config_value(merged, "enable_fused_mc2", default=False)),
+            enable_flashcomm1=bool(pick_config_value(merged, "enable_flashcomm1", default=False)),
+            expert_parallel_degree=int(pick_config_value(topology, "expert_parallel_degree", default=0)),
+            eplv2_shared_overlap=bool(pick_config_value(merged, "eplv2_shared_overlap", default=True)),
+            enable_mega_moe=bool(pick_config_value(merged, "enable_mega_moe", default=False)),
+            mega_moe_context=pick_config_value(merged, "mega_moe_context", default=None),
+            mega_moe_ccl_buffer_size=int(pick_config_value(merged, "mega_moe_ccl_buffer_size", default=0)),
+            mega_moe_num_max_tokens_per_rank=int(
+                pick_config_value(merged, "mega_moe_num_max_tokens_per_rank", default=0)
+            ),
+            flashcomm1_min_prefill_tokens=int(pick_config_value(merged, "flashcomm1_min_prefill_tokens", default=8192)),
             layers_to_capture=_int_list(merged, "layers_to_capture"),
-            enable_graph_aux_hidden_states=bool(_pick(merged, "enable_graph_aux_hidden_states", default=False)),
-            image_token_id=int(_pick(merged, "image_token_id", default=-1)),
+            enable_graph_aux_hidden_states=bool(
+                pick_config_value(merged, "enable_graph_aux_hidden_states", default=False)
+            ),
+            image_token_id=int(pick_config_value(merged, "image_token_id", default=-1)),
             engram_config=EngramConfig.from_value(merged.get("engram_config", {})),
-            pp_size=int(_pick(merged, "pp_size", default=1)),
-            dcp_size=int(_pick(merged, "dcp_size", default=1)),
-            load_format=str(_pick(merged, "load_format", default="safetensors")),
+            pp_size=int(pick_config_value(merged, "pp_size", default=1)),
+            dcp_size=int(pick_config_value(topology, "dcp_size", default=1)),
+            load_format=str(pick_config_value(merged, "load_format", default="safetensors")),
         )
         _validate_engram_config(cfg)
         return cfg
@@ -1650,9 +1654,9 @@ class DeepseekV41Attention(Attention):
                     module.process_weights_after_loading()
             if hasattr(self.o_a_proj, "process_weights_after_loading"):
                 self.o_a_proj.process_weights_after_loading()
-            if (
-                hasattr(self.o_b_proj, "process_weights_after_loading")
-                and self.o_b_proj.weight.device.type in ("npu", "privateuseone")
+            if hasattr(self.o_b_proj, "process_weights_after_loading") and self.o_b_proj.weight.device.type in (
+                "npu",
+                "privateuseone",
             ):
                 self.o_b_proj.process_weights_after_loading()
             if self.indexer is not None:
@@ -4198,9 +4202,7 @@ class DeepseekV41Model(nn.Module):
                             prev_consumed_map = {
                                 lid: self._engram_eager_consumed_events.get(lid) for lid, _ in engram_entries
                             }
-                            prev_h2d_map = {
-                                lid: self._engram_eager_h2d_events.get(lid) for lid, _ in engram_entries
-                            }
+                            prev_h2d_map = {lid: self._engram_eager_h2d_events.get(lid) for lid, _ in engram_entries}
                             ready_npu_events: dict[int, Any] = {}
                             for lid, _ in engram_entries:
                                 eager_engram_waiters[lid] = (threading.Event(), ready_npu_events)
@@ -4481,7 +4483,10 @@ class DeepseekV41VisionConfig:
             )
 
     @classmethod
-    def from_dict(cls, config: dict) -> DeepseekV41VisionConfig:
+    def from_dict(
+        cls, config: dict[str, Any], parallel_config: Mapping[str, Any] | None = None
+    ) -> DeepseekV41VisionConfig:
+        topology = config if parallel_config is None else parallel_config
         vc = config.get("vision_config") or {}
 
         def pick(mm_key: str, vc_key: str, default: Any) -> Any:
@@ -4508,8 +4513,8 @@ class DeepseekV41VisionConfig:
             rope_theta=float(pick("mm_rope_theta", "rope_theta", 10000.0)),
             downsample_ratio=int(pick("mm_downsample_ratio", "downsample_ratio", 3)),
             head_dim=head_dim,
-            tp_size=int(config.get("tp_size", 1)),
-            tp_rank=int(config.get("tp_rank", 0)),
+            tp_size=int(topology.get("tp_size", 1)),
+            tp_rank=int(topology.get("tp_rank", 0)),
             encoder_parallel="dp" if encoder_dp else "tp",
         )
 
@@ -4699,9 +4704,7 @@ class DeepseekV41Aligner(nn.Module):
             w = torch.arange(-(-width // r), device=offsets.device)[:, None] * r + offsets
             rows = h[:, None, :, None]
             cols = w[None, :, None, :]
-            index = (patch_offset + rows * width + cols).masked_fill(
-                (rows >= height) | (cols >= width), x.size(0)
-            )
+            index = (patch_offset + rows * width + cols).masked_fill((rows >= height) | (cols >= width), x.size(0))
             indices.append(index.reshape(-1))
             patch_offset += height * width
 
@@ -4813,64 +4816,6 @@ def _shard_vision_checkpoint_tensor(
     return tensor
 
 
-# Image-block layout (vllm deepseek_v4/common/mm_preprocess.py:54-237, ported).
-# Roles are laid out in the "N order" the attention compressor expects; the
-# xllm convention folds every non-pad role onto the single sentinel id 129264
-# and leaves 129265 for the compressor-alignment pads (deepseek_v41_engram.py).
-#
-# LOCKED PAIR: the Python layout below is the reference for
-# `_pack_vision_embeddings` and mirrors `DeepseekV41PromptProcessor::image_block_roles`
-# (xllm/processors/deepseek_v41_prompt_processor.cpp, consumed by `process` /
-# `adjust_token_layout` / `find_mm_spans`). The two MUST stay byte-for-byte
-# consistent: a mismatch shifts token positions vs embed rows silently.
-# tests/python/test_deepseek_v41_vision_layout.py and
-# tests/processors/deepseek_v41_prompt_processor_test.cpp pin
-# both sides to the same golden role sequences — update them together.
-_IMAGE_START, _IMAGE_PAD, _IMAGE, _IMAGE_NEWLINE, _IMAGE_END = range(5)
-
-
-def _vision_block_slots(n_llm_h: int, n_llm_w: int, compress_pad: int = 0) -> list[tuple[int, int]]:
-    """Return ``[(role, feature_row_index), ...]`` for one image's LLM block.
-
-    ``feature_row_index`` indexes the aligner rows (``n_llm_h * n_llm_w``);
-    pad roles carry ``-1``. The image feature slots are interleaved row-pair
-    (``order``) exactly as the reference so the compressor sees them correctly;
-    ``compress_pad`` leading pad slots are position-dependent and added by the
-    prompt processor at splice time.
-    """
-    pad_h = n_llm_h % 2
-    rows = n_llm_h + pad_h
-    row_len = n_llm_w + 1
-    pad_last = rows // 2 * row_len % 2 * 2
-    pre = torch.tensor(
-        ([_IMAGE] * n_llm_w + [_IMAGE_NEWLINE]) * n_llm_h + [_IMAGE_PAD] * (row_len * pad_h),
-        dtype=torch.int64,
-    )
-    order = _vision_pair_interleave(torch.arange(rows * row_len).view(rows, row_len))
-    image_idx = torch.full((rows * row_len,), -1, dtype=torch.int64)
-    image_idx.view(rows, row_len)[:n_llm_h, :n_llm_w] = torch.arange(n_llm_h * n_llm_w).view(n_llm_h, n_llm_w)
-    perm = image_idx[order]
-    perm = perm[perm >= 0]
-    types = torch.cat(
-        [
-            torch.full((compress_pad,), _IMAGE_PAD, dtype=torch.int64),
-            torch.tensor([_IMAGE_START], dtype=torch.int64),
-            pre[order],
-            torch.full((pad_last,), _IMAGE_PAD, dtype=torch.int64),
-            torch.tensor([_IMAGE_END], dtype=torch.int64),
-        ]
-    )
-    slots = []
-    feat = 0
-    for role in types.tolist():
-        if role == _IMAGE:
-            slots.append((_IMAGE, int(perm[feat])))
-            feat += 1
-        else:
-            slots.append((role, -1))
-    return slots
-
-
 class DeepseekV41ForCausalLM(PyModelBase):
     """DeepSeek-V4.1 causal LM driven by the C++ PyCausalLM bridge."""
 
@@ -4885,26 +4830,29 @@ class DeepseekV41ForCausalLM(PyModelBase):
     _load_dsv4_moe_routing = staticmethod(DeepseekV4ForCausalLM._load_dsv4_moe_routing)
 
     @staticmethod
-    def configure_flashcomm1(config: dict) -> bool:
+    def configure_flashcomm1(config: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> bool:
         """Resolve FC1 before C++ initializes its Python TP/EP process groups."""
-        cfg = DeepseekV41Config.from_dict(config)
+        cfg = DeepseekV41Config.from_dict(config, parallel_config)
         if cfg.enable_flashcomm1:
             _validate_flashcomm1(cfg, _detect_v41_quant_mode(config))
         config["enable_flashcomm1"] = cfg.enable_flashcomm1
         return cfg.enable_flashcomm1
 
     @staticmethod
-    def configure_expert_parallel(config: dict) -> bool:
+    def configure_expert_parallel(config: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> bool:
         """Validate EPLv2 before C++ creates the source-TP and expert groups."""
-        cfg = DeepseekV41Config.from_dict(config)
+        cfg = DeepseekV41Config.from_dict(config, parallel_config)
         _validate_eplv2(cfg, _detect_v41_quant_mode(config), bool(config.get("enable_eplb", False)))
         return cfg.expert_parallel_degree == 2
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
-        self.cfg = DeepseekV41Config.from_dict(config)
+        self.cfg = DeepseekV41Config.from_dict(config, topology)
         self.quant_mode = _detect_v41_quant_mode(config)
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         self.model = DeepseekV41Model(self.cfg, dtype, device, self.quant_mode, config)
         tp = self.cfg.tp_size
@@ -4920,7 +4868,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
         # Vision tower (multimodal Phase 4). Built only when the checkpoint
         # carries a vision_config; text-only runs keep these as None and load
         # no vision tensors.
-        self.vision_cfg = DeepseekV41VisionConfig.from_dict(config)
+        self.vision_cfg = DeepseekV41VisionConfig.from_dict(config, topology)
         self.vision_model: Optional[DeepseekV41VisionTower] = None
         self.aligner: Optional[DeepseekV41Aligner] = None
         if self.vision_cfg.enabled:
@@ -5073,10 +5021,8 @@ class DeepseekV41ForCausalLM(PyModelBase):
             merge_multimodal_embeddings(inputs_embeds, data)
         return MultimodalInputs(inputs_embeds=inputs_embeds)
 
-    def _load_vision_weights(self, loader: W8A8WeightLoader) -> None:
+    def _load_vision_weights(self, loader: WeightLoader) -> None:
         """Load vision.* + aligner.* + image_* (bf16); TP shards by rank."""
-        if self.vision_model is None or self.aligner is None:
-            return
         cfg = self.vision_cfg
         if cfg.encoder_parallel == "tp" and (loader.tp_size != cfg.tp_size or loader.tp_rank != cfg.tp_rank):
             raise ValueError(
@@ -5124,14 +5070,14 @@ class DeepseekV41ForCausalLM(PyModelBase):
 
     # -- weight loading ---------------------------------------------------------
 
-    def load_weights(self, state_dicts: list[StateDict], tp_rank: int, tp_size: int) -> None:
-        if self.quant_mode == V41_QUANT_ASCEND:
-            self._load_weights_ascend(state_dicts, tp_rank, tp_size)
-        else:
-            self._load_weights_torch(state_dicts, tp_rank, tp_size)
-        # Vision tower + aligner are bf16 and identical across quant modes.
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        loader = W8A8WeightLoader(self, state_dicts)
         if self.vision_model is not None:
-            self._load_vision_weights(W8A8WeightLoader(self, state_dicts, tp_size, tp_rank))
+            self._load_vision_weights(loader)
+        if self.quant_mode == V41_QUANT_ASCEND:
+            self._load_weights_ascend(loader)
+        else:
+            self._load_weights_torch(loader)
         # All-or-nothing host offload: a per-layer host-table fallback (see
         # ``_load_engram_ascend``) demotes the whole model to the HBM path so the
         # ACL-graph capture never mixes offloaded and device engram layers.
@@ -5148,14 +5094,10 @@ class DeepseekV41ForCausalLM(PyModelBase):
         """
         self.model.close_host_offload()
 
-    def _load_weights_torch(self, state_dicts: list[StateDict], tp_rank: int, tp_size: int) -> None:
+    def _load_weights_torch(self, loader: W8A8WeightLoader) -> None:
         """fp8-block / bf16 loading: dequantized bf16 plain-linear modules."""
         cfg = self.cfg
-        loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
         is_fp8 = self.quant_mode == V41_QUANT_FP8
-
-        def _has(name: str) -> bool:
-            return loader.has(name)
 
         def _linear(ckpt_prefix: str, param_prefix: str, shard_dim: int | None = None) -> None:
             if is_fp8:
@@ -5188,7 +5130,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 ("attn.wo_b", "self_attn.o_b_proj", 1),
             ):
                 weight_key = ck + ckpt_name + ".weight"
-                if not _has(weight_key):
+                if not loader.has(weight_key):
                     raise KeyError(
                         f"required DeepSeek-V4.1 attention weight '{weight_key}' "
                         f"is missing from the checkpoint (decoder layer {i})"
@@ -5203,9 +5145,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 loader.load_tensor(ck + "attn.kv_norm.weight"),
             )
             sink_key = ck + "attn.attn_sink"
-            if not _has(sink_key):
+            if not loader.has(sink_key):
                 sink_key = ck + "attn.attn_sink.weight"
-            if _has(sink_key):
+            if loader.has(sink_key):
                 sink = loader.load_tensor(sink_key)
                 if cfg.tp_size > 1 and not attn.enable_dsa_cp:
                     # Per-head sink sliced to this rank's q head range.
@@ -5214,12 +5156,12 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 attn.attn_sink_loaded = True
             self._load_common_layer_norms(loader, ck, pm)
             # Main-KV compressor (Full layers; no gate at ratio 1).
-            if hasattr(attn, "cmp_wkv") and _has(ck + "attn.compressor.wkv.weight"):
+            if hasattr(attn, "cmp_wkv") and loader.has(ck + "attn.compressor.wkv.weight"):
                 loader.copy_in(
                     pm + "self_attn.cmp_wkv.weight",
                     loader.load_tensor(ck + "attn.compressor.wkv.weight"),
                 )
-                if hasattr(attn, "cmp_wgate") and _has(ck + "attn.compressor.wgate.weight"):
+                if hasattr(attn, "cmp_wgate") and loader.has(ck + "attn.compressor.wgate.weight"):
                     loader.copy_in(
                         pm + "self_attn.cmp_wgate.weight",
                         loader.load_tensor(ck + "attn.compressor.wgate.weight"),
@@ -5229,13 +5171,13 @@ class DeepseekV41ForCausalLM(PyModelBase):
                     loader.load_tensor(ck + "attn.compressor.norm.weight"),
                 )
             # Indexer (Full + Reindex layers; wk/k_norm only on kv sources).
-            if attn.indexer is not None and _has(ck + "attn.indexer.wq_b.weight"):
+            if attn.indexer is not None and loader.has(ck + "attn.indexer.wq_b.weight"):
                 _linear(ck + "attn.indexer.wq_b", pm + "self_attn.indexer.wq_b")
                 loader.copy_in(
                     pm + "self_attn.indexer.weights_proj.weight",
                     loader.load_tensor(ck + "attn.indexer.weights_proj.weight"),
                 )
-                if attn.indexer.owns_k and _has(ck + "attn.indexer.wk.weight"):
+                if attn.indexer.owns_k and loader.has(ck + "attn.indexer.wk.weight"):
                     loader.copy_in(
                         pm + "self_attn.indexer.wk.weight",
                         loader.load_tensor(ck + "attn.indexer.wk.weight"),
@@ -5354,7 +5296,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
         loader.copy_in(pm + "engram.q_weight", loader.load_tensor(ck + "engram.q_weight"))
         loader.copy_in(pm + "engram.k_weight", loader.load_tensor(ck + "engram.k_weight"))
 
-    def _load_weights_ascend(self, state_dicts: list[StateDict], tp_rank: int, tp_size: int) -> None:
+    def _load_weights_ascend(self, loader: W8A8WeightLoader) -> None:
         """W8A8 export loading (existing V4 W8A8DynamicLinear path).
 
         The Eco-Tech W8A8 export ships the engram tables as symmetric int8 +
@@ -5363,10 +5305,6 @@ class DeepseekV41ForCausalLM(PyModelBase):
         gate needs the runtime un-rotation (see Engram.forward).
         """
         cfg = self.cfg
-        loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
-
-        def _has(name: str) -> bool:
-            return loader.has(name)
 
         loader.copy_in(
             "model.embed_tokens.weight",
@@ -5402,9 +5340,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 loader.load_tensor(ck + "attn.kv_norm.weight"),
             )
             sink_key = ck + "attn.attn_sink"
-            if not _has(sink_key):
+            if not loader.has(sink_key):
                 sink_key = ck + "attn.attn_sink.weight"
-            if _has(sink_key):
+            if loader.has(sink_key):
                 sink = loader.load_tensor(sink_key)
                 if sink.dim() == 1 and sink.size(0) == cfg.n_heads and cfg.tp_size > 1 and not attn.enable_dsa_cp:
                     shard_size = cfg.n_heads // cfg.tp_size
@@ -5412,12 +5350,12 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 loader.copy_in(pm + "self_attn.attn_sink", sink)
                 attn.attn_sink_loaded = True
             self._load_common_layer_norms(loader, ck, pm)
-            if hasattr(attn, "cmp_wkv") and _has(ck + "attn.compressor.wkv.weight"):
+            if hasattr(attn, "cmp_wkv") and loader.has(ck + "attn.compressor.wkv.weight"):
                 loader.copy_in(
                     pm + "self_attn.cmp_wkv.weight",
                     loader.load_tensor(ck + "attn.compressor.wkv.weight"),
                 )
-                if hasattr(attn, "cmp_wgate") and _has(ck + "attn.compressor.wgate.weight"):
+                if hasattr(attn, "cmp_wgate") and loader.has(ck + "attn.compressor.wgate.weight"):
                     loader.copy_in(
                         pm + "self_attn.cmp_wgate.weight",
                         loader.load_tensor(ck + "attn.compressor.wgate.weight"),
@@ -5426,7 +5364,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                     pm + "self_attn.cmp_norm.weight",
                     loader.load_tensor(ck + "attn.compressor.norm.weight"),
                 )
-            if attn.indexer is not None and _has(ck + "attn.indexer.wq_b.weight"):
+            if attn.indexer is not None and loader.has(ck + "attn.indexer.wq_b.weight"):
                 _load_v41_attn_projection(
                     loader, attn.indexer.wq_b, ck + "attn.indexer.wq_b", pm + "self_attn.indexer.wq_b"
                 )
@@ -5434,7 +5372,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                     pm + "self_attn.indexer.weights_proj.weight",
                     loader.load_tensor(ck + "attn.indexer.weights_proj.weight"),
                 )
-                if attn.indexer.owns_k and _has(ck + "attn.indexer.wk.weight"):
+                if attn.indexer.owns_k and loader.has(ck + "attn.indexer.wk.weight"):
                     loader.copy_in(
                         pm + "self_attn.indexer.wk.weight",
                         loader.load_tensor(ck + "attn.indexer.wk.weight"),

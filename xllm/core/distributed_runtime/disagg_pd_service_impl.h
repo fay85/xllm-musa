@@ -21,9 +21,9 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 
+#include "core/framework/constraint/json_object_grammar.h"
 #include "disagg_pd.pb.h"
 #include "framework/constraint/xgrammar_support.h"
-#include "framework/sampling/json_object_grammar.h"
 #include "runtime/xservice_client.h"
 
 namespace xllm {

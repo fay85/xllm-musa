@@ -44,12 +44,6 @@ constexpr std::array<const char*, 6> kInputProjectionNames = {
     "f_a_proj.weight",
     "g_a_proj.weight"};
 
-torch::Tensor l2_normalize(const torch::Tensor& input) {
-  return input /
-         torch::sqrt(torch::sum(input * input, /*dim=*/-1, /*keepdim=*/true) +
-                     1e-6f);
-}
-
 void load_column_linear(ColumnParallelLinear& linear,
                         const StateDict& state_dict,
                         const std::string& prefix) {
@@ -71,131 +65,6 @@ void load_conv_linear(ColumnParallelLinear& linear,
 }
 
 }  // namespace
-
-torch::Tensor glm5_next_safe_gate(const torch::Tensor& raw_gate,
-                                  const torch::Tensor& A_log,
-                                  const torch::Tensor& dt_bias,
-                                  float lower_bound) {
-  CHECK(raw_gate.dim() == 3 || raw_gate.dim() == 4)
-      << "GLM5-Next KDA raw gate must be [T, H, K] or [B, T, H, K]";
-  CHECK_EQ(A_log.dim(), 1) << "GLM5-Next KDA A_log must be [H]";
-  CHECK_EQ(dt_bias.dim(), 1) << "GLM5-Next KDA dt_bias must be [H * K]";
-  CHECK_LT(lower_bound, 0.0f) << "GLM5-Next KDA lower bound must be negative";
-
-  const int64_t num_heads = raw_gate.size(-2);
-  const int64_t head_dim = raw_gate.size(-1);
-  CHECK_EQ(A_log.size(0), num_heads)
-      << "GLM5-Next KDA A_log head dimension mismatch";
-  CHECK_EQ(dt_bias.size(0), num_heads * head_dim)
-      << "GLM5-Next KDA dt_bias dimension mismatch";
-
-  std::vector<int64_t> head_shape(static_cast<size_t>(raw_gate.dim() - 2), 1);
-  head_shape.push_back(num_heads);
-  head_shape.push_back(1);
-  std::vector<int64_t> bias_shape(static_cast<size_t>(raw_gate.dim() - 2), 1);
-  bias_shape.push_back(num_heads);
-  bias_shape.push_back(head_dim);
-
-  torch::Tensor gate_fp32 = raw_gate.to(torch::kFloat32);
-  torch::Tensor a_scale =
-      torch::exp(A_log.to(torch::kFloat32)).view(head_shape);
-  torch::Tensor bias = dt_bias.to(torch::kFloat32).view(bias_shape);
-  return lower_bound * torch::sigmoid(a_scale * (gate_fp32 + bias));
-}
-
-torch::Tensor glm5_next_kda_apply_output_gate(
-    const torch::Tensor& normalized,
-    const torch::Tensor& output_gate) {
-  const torch::Tensor gated = normalized.to(torch::kFloat32) *
-                              torch::sigmoid(output_gate.to(torch::kFloat32));
-  return gated.to(normalized.scalar_type());
-}
-
-std::tuple<torch::Tensor, torch::Tensor> glm5_next_kda_eager_recurrence(
-    const torch::Tensor& q,
-    const torch::Tensor& k,
-    const torch::Tensor& v,
-    const torch::Tensor& log_gate,
-    const torch::Tensor& beta,
-    const torch::Tensor& initial_state,
-    bool l2norm_qk) {
-  CHECK_EQ(q.dim(), 4) << "GLM5-Next KDA q must be [B, T, H, K]";
-  CHECK_EQ(k.sizes(), q.sizes()) << "GLM5-Next KDA q/k shape mismatch";
-  CHECK_EQ(v.dim(), 4) << "GLM5-Next KDA v must be [B, T, H, V]";
-  CHECK_EQ(v.size(0), q.size(0)) << "GLM5-Next KDA v batch mismatch";
-  CHECK_EQ(v.size(1), q.size(1)) << "GLM5-Next KDA v token mismatch";
-  CHECK_EQ(v.size(2), q.size(2)) << "GLM5-Next KDA v head mismatch";
-  CHECK_EQ(initial_state.dim(), 4)
-      << "GLM5-Next KDA state must be [B, H, V, K]";
-  CHECK_EQ(initial_state.size(0), q.size(0))
-      << "GLM5-Next KDA state batch mismatch";
-  CHECK_EQ(initial_state.size(1), q.size(2))
-      << "GLM5-Next KDA state head mismatch";
-  CHECK_EQ(initial_state.size(2), v.size(3))
-      << "GLM5-Next KDA state value dimension mismatch";
-  CHECK_EQ(initial_state.size(3), q.size(3))
-      << "GLM5-Next KDA state key dimension mismatch";
-
-  torch::Tensor gate = log_gate;
-  if (gate.dim() == 3) {
-    gate = gate.unsqueeze(/*dim=*/0);
-  }
-  CHECK_EQ(gate.sizes(), q.sizes())
-      << "GLM5-Next KDA per-key gate shape mismatch";
-
-  torch::Tensor beta_values = beta;
-  if (beta_values.dim() == 2) {
-    beta_values = beta_values.unsqueeze(/*dim=*/0);
-  }
-  CHECK_EQ(beta_values.dim(), 3)
-      << "GLM5-Next KDA beta must be [T, H] or [B, T, H]";
-  CHECK_EQ(beta_values.size(0), q.size(0))
-      << "GLM5-Next KDA beta batch mismatch";
-  CHECK_EQ(beta_values.size(1), q.size(1))
-      << "GLM5-Next KDA beta token mismatch";
-  CHECK_EQ(beta_values.size(2), q.size(2))
-      << "GLM5-Next KDA beta head mismatch";
-
-  torch::Tensor q_fp32 = q.to(torch::kFloat32);
-  torch::Tensor k_fp32 = k.to(torch::kFloat32);
-  if (l2norm_qk) {
-    q_fp32 = l2_normalize(q_fp32);
-    k_fp32 = l2_normalize(k_fp32);
-  }
-  const double scale = 1.0 / std::sqrt(static_cast<double>(q.size(/*dim=*/3)));
-  q_fp32 = q_fp32 * scale;
-
-  torch::Tensor state = initial_state.to(torch::kFloat32).clone();
-  torch::Tensor v_fp32 = v.to(torch::kFloat32);
-  torch::Tensor gate_fp32 = gate.to(torch::kFloat32);
-  torch::Tensor beta_fp32 = torch::sigmoid(beta_values.to(torch::kFloat32));
-  std::vector<torch::Tensor> outputs;
-  outputs.reserve(static_cast<size_t>(q.size(/*dim=*/1)));
-
-  for (int64_t token = 0; token < q.size(/*dim=*/1); ++token) {
-    torch::Tensor q_t = q_fp32.select(/*dim=*/1, token);
-    torch::Tensor k_t = k_fp32.select(/*dim=*/1, token);
-    torch::Tensor v_t = v_fp32.select(/*dim=*/1, token);
-    torch::Tensor gate_t = gate_fp32.select(/*dim=*/1, token);
-    torch::Tensor beta_t = beta_fp32.select(/*dim=*/1, token);
-
-    state = state * torch::exp(gate_t).unsqueeze(/*dim=*/-2);
-    torch::Tensor prediction =
-        torch::sum(state * k_t.unsqueeze(/*dim=*/-2), /*dim=*/-1);
-    torch::Tensor delta = (v_t - prediction) * beta_t.unsqueeze(/*dim=*/-1);
-    state = state + delta.unsqueeze(/*dim=*/-1) * k_t.unsqueeze(/*dim=*/-2);
-    outputs.push_back(
-        torch::sum(state * q_t.unsqueeze(/*dim=*/-2), /*dim=*/-1));
-  }
-
-  torch::Tensor output;
-  if (outputs.empty()) {
-    output = torch::empty({q.size(0), 0, q.size(2), v.size(3)}, v.options());
-  } else {
-    output = torch::stack(outputs, /*dim=*/1).to(v.scalar_type());
-  }
-  return {output, state};
-}
 
 Glm5NextKDAInputProjectionImpl::Glm5NextKDAInputProjectionImpl(
     int64_t hidden_size,
@@ -482,7 +351,7 @@ std::optional<torch::Tensor> Glm5NextKDAImpl::get_prefill_read_indices(
     const ModelInputParams& input_params,
     const AttentionMetadata& attn_metadata) const {
   if (!input_params.meta.batch_forward_type.no_decode() ||
-      input_params.is_spec_verify) {
+      input_params.has_verification_queries()) {
     return std::nullopt;
   }
   if (attn_metadata.linear_state_read_indices.defined()) {
@@ -504,7 +373,7 @@ torch::Tensor Glm5NextKDAImpl::derive_state_indices(
   // An idle DP shard executes one padding token but shares the target's full
   // speculative cache layout, so its rebase width stays at the physical stride.
   const int64_t verify_width =
-      input_params.is_spec_verify
+      input_params.has_verification_queries()
           ? (attn_metadata.is_dummy ? checkpoint_stride
                                     : attn_metadata.max_query_len)
           : 0;
@@ -515,7 +384,7 @@ torch::Tensor Glm5NextKDAImpl::derive_state_indices(
            static_cast<size_t>(logical_state_indices.numel()))
       << "GLM5-Next KDA linear state ids and indices disagree";
 
-  if (input_params.is_spec_verify) {
+  if (input_params.has_verification_queries()) {
     torch::Tensor state_indices = build_rebased_ssm_state_indices(
         logical_state_indices, checkpoint_stride, verify_width);
     state_indices.masked_fill_(
@@ -561,7 +430,7 @@ torch::Tensor Glm5NextKDAImpl::forward(
         hidden_states, attn_metadata, kv_cache, input_params, *pcp_context);
   }
   const int64_t num_tokens = hidden_states.size(0);
-  if (input_params.is_spec_verify) {
+  if (input_params.has_verification_queries()) {
     CHECK(attn_metadata.is_chunked_prefill)
         << "GLM5-Next KDA Spec Verify requires chunked-prefill Dense Validate "
            "Span";
@@ -600,9 +469,10 @@ torch::Tensor Glm5NextKDAImpl::forward(
   // DP shard rebases to the physical stride). Read it back from the tensor so
   // the conv-state checks and the kernel argument cannot drift from the index
   // construction.
-  const int64_t verify_width =
-      input_params.is_spec_verify ? state_indices->size(1) : 0;
-  if (input_params.is_spec_verify) {
+  const int64_t verify_width = input_params.has_verification_queries()
+                                   ? state_indices->size(/*dim=*/1)
+                                   : 0;
+  if (input_params.has_verification_queries()) {
     CHECK_EQ(checkpoint_stride, verify_width)
         << "GLM5-Next KDA Spec Verify checkpoint stride mismatch";
     const int64_t expected_conv_state_len =
@@ -617,12 +487,12 @@ torch::Tensor Glm5NextKDAImpl::forward(
   torch::Tensor logical_state_indices =
       get_linear_state_indices(input_params, mixed_qkv.device());
   torch::Tensor state_base_indices;
-  if (!input_params.is_spec_verify) {
+  if (!input_params.has_verification_queries()) {
     state_base_indices = *state_indices;
   }
   torch::Tensor core_output;
 
-  if (input_params.is_spec_verify) {
+  if (input_params.has_verification_queries()) {
     mixed_qkv = xllm::kernel::mlu::causal_conv1d_update_decode(
         mixed_qkv,
         conv_cache,
@@ -750,7 +620,9 @@ torch::Tensor Glm5NextKDAImpl::forward(
     normalized = std::move(*fused_output);
   } else {
     normalized = o_norm_->forward(core_output);
-    normalized = glm5_next_kda_apply_output_gate(normalized, output_gate);
+    normalized = (normalized.to(/*dtype=*/torch::kFloat32) *
+                  torch::sigmoid(output_gate.to(/*dtype=*/torch::kFloat32)))
+                     .to(normalized.scalar_type());
   }
   normalized = normalized.view({num_tokens, local_projection_size_});
   return o_proj_->forward(normalized);

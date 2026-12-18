@@ -4,51 +4,35 @@ cc_library(
   NAME
     speculative
   HDRS
-    speculative_cache_utils.h
-    mtp_async_input_builder.h
-    mtp_async_replay_builder.h
-    mtp_async_state.h
-    dflash_async_input_builder.h
-    mtp_execution_policy.h
     draft_config.h
     draft_vocab_mapping.h
     embedding_cache.h
-    mtp_decode_state_guard.h
     rejection_sampler.h
-    spec_verify.h
-    speculative_token_stats.h
+    metrics.h
     suffix_decoding_cache.h
     suffix_tree.h
   SRCS
-    speculative_cache_utils.cpp
-    mtp_async_input_builder.cpp
-    mtp_async_replay_builder.cpp
-    mtp_async_state.cpp
-    dflash_async_input_builder.cpp
-    mtp_execution_policy.cpp
     draft_config.cpp
     draft_vocab_mapping.cpp
     embedding_cache.cpp
-    mtp_decode_state_guard.cpp
     rejection_sampler.cpp
-    spec_verify.cpp
-    speculative_token_stats.cpp
+    metrics.cpp
     suffix_decoding_cache.cpp
     suffix_tree.cpp
   DEPS
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
+    $<$<BOOL:${USE_NPU}>:tilelang_kernels>
     :common
     :config
     :platform
-    :decode_input_builder
     :util
     :sampler
     $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
     $<$<BOOL:${USE_MUSA}>:cuda_kernels>
     :json_object_grammar
     :common_layers
-    $<$<BOOL:${USE_NPU}>:xllm_ops>
+    $<$<BOOL:${USE_NPU}>:kernels>
     glog::glog
     proto::xllm_proto
 )

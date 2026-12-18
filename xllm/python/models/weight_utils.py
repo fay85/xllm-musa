@@ -22,13 +22,16 @@ the model-specific per-layer loop stays in each model.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Mapping, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Mapping, Optional, Protocol, Sequence, cast
 
 import torch
 import torch.nn as nn
 
 if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
+
+    from xllm.python.models.deepseek_v32_mtp import DeepseekV32MtpForCausalLM, DeepseekV32MtpModel
+    from xllm.python.models.glm5_2_mtp import Glm52MtpForCausalLM, Glm52MtpModel
 
 
 class MoeParallelConfig(Protocol):
@@ -66,8 +69,7 @@ class WeightLoader:
         self,
         model: nn.Module,
         state_dicts: Sequence[StateDict],
-        tp_size: int,
-        tp_rank: int,
+        *,
         src_prefixes: Sequence[str] = ("",),
         name_aliases: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> None:
@@ -77,8 +79,9 @@ class WeightLoader:
         self._tensors_by_name: dict[str, torch.Tensor] = dict(model.named_parameters())
         self._tensors_by_name.update(model.named_buffers())
         self._state_dicts = state_dicts
-        self.tp_size = tp_size
-        self.tp_rank = tp_rank
+        cfg = cast(MoeParallelConfig, model.cfg)
+        self.tp_size = cfg.tp_size
+        self.tp_rank = cfg.tp_rank
         self._src_prefixes = tuple(src_prefixes)
         # Lookup order per requested name: alias list (if mapped) → src prefixes → state dicts.
         self._name_aliases: Mapping[str, Sequence[str]] = name_aliases or {}
@@ -254,3 +257,40 @@ class W8A8WeightLoader(WeightLoader):
             prefix + "down_proj.weight_offset",
             self.load_tensor(prefix + "down_proj.weight_offset"),
         )
+
+
+def load_mtp_weights(
+    model: DeepseekV32MtpForCausalLM | Glm52MtpForCausalLM, state_dicts: Sequence[StateDict]
+) -> W8A8WeightLoader:
+    from xllm.python.layers import ColumnParallelLinear
+
+    prefixes = ("", "model.")
+    cfg = model.cfg
+    body = cast("DeepseekV32MtpModel | Glm52MtpModel", model.model)
+    body.rot = (
+        ColumnParallelLinear(
+            cfg.hidden_size,
+            cfg.hidden_size // cfg.tp_size,
+            cfg.tp_size,
+            gather_output=True,
+            dtype=model.dtype,
+            device=model.device,
+        )
+        if W8A8WeightLoader.state_dict_has(state_dicts, "rot.weight", prefixes)
+        else None
+    )
+    loader = W8A8WeightLoader(
+        model,
+        state_dicts,
+        src_prefixes=prefixes,
+        name_aliases={
+            "model.norm.weight": ("model.norm.weight", "model.final_norm.weight", "model.shared_head.norm.weight")
+        },
+    )
+    names = ("eh_proj.weight", "enorm.weight", "hnorm.weight")
+    for name in (*names, "rot.weight") if body.rot is not None else names:
+        tensor = loader.load_tensor(name)
+        if tensor.ndim == 2 and tensor.shape != body.get_parameter(name).shape:
+            tensor = loader.shard(tensor, dim=0)
+        loader.copy_in("model." + name, tensor)
+    return loader

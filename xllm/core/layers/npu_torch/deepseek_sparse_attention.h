@@ -86,7 +86,6 @@ class DSAttentionImpl : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   void prepare_decode_weights();
-  int64_t non_registered_weight_bytes() const;
 
  private:
   int64_t num_heads_;

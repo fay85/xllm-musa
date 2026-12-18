@@ -29,8 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
-struct ModelInputParams;
-struct ForwardInput;
+class ForwardInput;
+class ModelInputParams;
 
 // Aggregated output vectors produced by row builders.
 // Callers convert these vectors to tensors and write back to input params.
@@ -89,6 +89,7 @@ struct DecodeTokenInput {
   std::optional<int32_t> kv_len_offset;
   bool append_q_len_one = false;
   bool append_block_table = false;
+  std::optional<int32_t> cache_slot_override;
 };
 
 // Builds a reusable row context from ForwardInput host-side fields.
@@ -108,6 +109,10 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
     int32_t input_token_id,
     const Slice<int64_t>& last_step_tokens,
     int32_t last_step_decode_num);
+
+torch::Tensor map_positions_to_cache_slots(const torch::Tensor& block_tables,
+                                           const torch::Tensor& positions,
+                                           int64_t block_size);
 
 // Computes one cache slot id from absolute position and block table mapping.
 int32_t calc_slot_id(int32_t position,
@@ -135,15 +140,6 @@ int32_t calc_kv_len(const Slice<int32_t>& kv_seq_lens_slice,
 // Appends one q/kv length element using current backend layout policy.
 void append_seq_len_by_layout(std::vector<int32_t>& vec, int32_t len);
 
-// Appends one q length and the matching cumulative q length.
-void append_q_seq_len(std::vector<int32_t>& q_seq_lens,
-                      std::vector<int32_t>& q_cu_seq_lens,
-                      int32_t len);
-
-// Sets the KPool metadata required by speculative verification.
-void set_kpool_verify_metadata(ModelInputParams& input_params,
-                               std::vector<int32_t> query_lens);
-
 // Appends kv_len into output vector and updates kv_max_seq_len.
 void update_kv_seq_lens_and_max(std::vector<int32_t>& kv_seq_lens_vec,
                                 int32_t kv_len,
@@ -153,32 +149,22 @@ void update_decode_kv_metadata(ModelInputParams& input_params,
                                DecodeBuildBuffers& buf);
 
 void update_decode_attention_metadata(ModelInputParams& input_params,
-                                      DecodeBuildBuffers& buf,
-                                      int32_t q_max_seq_len,
-                                      bool update_block_tables);
-
-struct DecodeInputOptions {
-  int32_t query_width_ = 1;
-  bool per_request = false;
-  bool causal = true;
-};
-
-struct DecodeExpansionOptions : DecodeInputOptions {
-  int32_t block_size = 0;
-  std::optional<int32_t> mask_token_id;
-};
+                                      DecodeBuildBuffers& buf);
 
 void prepare_decode_buffers(DecodeBuildBuffers& buf,
                             const DecodeBatchContext& ctx,
                             size_t num_tokens,
                             bool emit_block_tables);
 
-DecodeBuildBuffers expand_decode_inputs(const DecodeBatchContext& ctx,
-                                        const DecodeExpansionOptions& options);
+DecodeBuildBuffers expand_decode_inputs(
+    const DecodeBatchContext& ctx,
+    int32_t decode_width,
+    int32_t block_size,
+    bool retain_query_blocks,
+    std::optional<int32_t> mask_token_id = std::nullopt);
 
 void build_decode_input(ForwardInput& input,
                         DecodeBuildBuffers& buf,
-                        const DecodeInputOptions& options,
                         bool materialize_tokens = true);
 
 void set_token_position_tensors(ForwardInput& input,

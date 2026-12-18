@@ -35,10 +35,10 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/kv_cache/kv_cache_capacity.h"
 #include "core/framework/model_loader.h"
 #include "core/framework/parallel_state/parallel_args.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/layers/npu_torch/tests_utils.h"
 #include "core/runtime/dflash2_worker_impl.h"
 #include "models/py_model_helper.h"
@@ -74,8 +74,7 @@ TEST(MTPDecodeStepTest, CacheCorrectionSurvivesPackedInputMaterialization) {
       .speculative_algorithm("mtp")
       .num_speculative_tokens(3)
       .block_size(16);
-  DecodeInputMTPWorker worker(
-      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
+  DecodeInputMTPWorker worker(parallel_args, device.unwrap(), options);
   ForwardInput scheduler;
   scheduler.input_params.meta.num_sequences = 3;
   scheduler.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
@@ -108,10 +107,9 @@ TEST(MTPDecodeStepTest, CacheCorrectionSurvivesPackedInputMaterialization) {
   states[2].token_id = 0;
   input.sampling_params.logprob_token_ids =
       torch::tensor({{7, -1}, {11, 13}, {19, 23}}, torch::kInt32);
-  input.decoder_sampling_params.logprob_token_ids =
-      torch::tensor({{17, -1}, {19, 23}, {29, 31}}, torch::kInt32);
   worker.update_decode_step_input(input, states);
-  ForwardInput materialized = input.to(device.unwrap(), torch::kFloat32);
+  ForwardInput materialized =
+      input.to(device.unwrap(), /*dtype=*/torch::kFloat32);
   ForwardInput host_input =
       input.to(torch::Device(torch::kCPU), torch::kFloat32);
   ForwardInput contiguous;
@@ -121,11 +119,6 @@ TEST(MTPDecodeStepTest, CacheCorrectionSurvivesPackedInputMaterialization) {
   EXPECT_TRUE(torch::equal(contiguous.positions, materialized.positions));
   EXPECT_TRUE(torch::equal(contiguous.sampling_params.logprob_token_ids.cpu(),
                            input.sampling_params.logprob_token_ids));
-  EXPECT_TRUE(
-      torch::equal(contiguous.decoder_sampling_params.logprob_token_ids.cpu(),
-                   input.decoder_sampling_params.logprob_token_ids));
-  EXPECT_TRUE(torch::equal(materialized.token_ids.cpu(),
-                           torch::tensor({101, 17, 0}, torch::kInt32)));
   EXPECT_TRUE(torch::equal(materialized.positions.cpu(),
                            torch::tensor({13, 20, 30}, torch::kInt32)));
   EXPECT_EQ(materialized.input_params.attention.host.kv_seq_lens,
@@ -147,8 +140,7 @@ TEST(MTPDecodeStepTest, FillsTargetWithRequestMajorDraftTokens) {
       .speculative_algorithm("mtp")
       .num_speculative_tokens(2)
       .block_size(16);
-  DecodeInputMTPWorker worker(
-      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
+  DecodeInputMTPWorker worker(parallel_args, device.unwrap(), options);
 
   ForwardInput input;
   input.input_params.meta.num_sequences = 2;
@@ -326,7 +318,8 @@ fixture = module._create_fixture()
     input.sampling_params.sampling_mode = SamplingMode::GREEDY;
     input.sampling_params.do_sample =
         torch::zeros({2}, input.token_ids.options().dtype(torch::kBool));
-    input.metadata_ready_event = device_.current_stream()->record_event();
+    input.runtime_.metadata_ready_event =
+        device_.current_stream()->record_event();
     return input;
   }
 
@@ -353,13 +346,13 @@ fixture = module._create_fixture()
     std::unique_ptr<DFlashWorkerImpl> worker;
     if (speculative_algorithm == "DSpark") {
       worker = std::make_unique<DSparkWorkerImpl>(
-          parallel_args, device_.unwrap(), options, WorkerType::LLM);
+          parallel_args, device_.unwrap(), options);
     } else if (speculative_algorithm == "DFlash2") {
       worker = std::make_unique<DFlash2WorkerImpl>(
-          parallel_args, device_.unwrap(), options, WorkerType::LLM);
+          parallel_args, device_.unwrap(), options);
     } else {
       worker = std::make_unique<DFlashWorkerImpl>(
-          parallel_args, device_.unwrap(), options, WorkerType::LLM);
+          parallel_args, device_.unwrap(), options);
     }
     CHECK(worker->init_model(
         model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
@@ -444,7 +437,7 @@ TEST_F(BlockDiffusionDecodeTest, AsyncOutputDoesNotRequireDraftPrelaunch) {
   // while schedule overlap still enables asynchronous target output.
   auto worker =
       make_worker(/*algorithm=*/"DSpark", /*enable_probabilistic_draft=*/true);
-  ForwardInput input = make_input({2, 12}, {2, 10});
+  ForwardInput input = make_input(/*tokens=*/{2, 12}, /*positions=*/{2, 10});
   auto output = worker->step(input);
   ASSERT_TRUE(output.has_value());
   ASSERT_NE(output->ready_event, nullptr);
@@ -454,7 +447,8 @@ TEST_F(BlockDiffusionDecodeTest, AsyncOutputDoesNotRequireDraftPrelaunch) {
 
 TEST_F(BlockDiffusionDecodeTest, PendingRowIdentityMismatchUsesCurrentBatch) {
   auto worker = make_worker("DSpark");
-  ForwardInput first_input = make_input({2, 12}, {2, 10});
+  ForwardInput first_input =
+      make_input(/*tokens=*/{2, 12}, /*positions=*/{2, 10});
   auto first_output = worker->step(first_input);
   ASSERT_TRUE(first_output.has_value());
   ASSERT_NE(first_output->ready_event, nullptr);
@@ -463,7 +457,8 @@ TEST_F(BlockDiffusionDecodeTest, PendingRowIdentityMismatchUsesCurrentBatch) {
   // Keep the sequence labels but change both cache identities. The pending
   // row map must reject this partial identity match and build a fresh query
   // from the new batch's tokens instead of reusing the previous acceptance.
-  ForwardInput mismatched_input = make_input({30, 40}, {6, 14});
+  ForwardInput mismatched_input =
+      make_input(/*tokens=*/{30, 40}, /*positions=*/{6, 14});
   mismatched_input.input_params.embedding.embedding_ids = {10, 11};
   mismatched_input.input_params.embedding.request_ids = {"new-first",
                                                          "new-second"};
@@ -484,7 +479,7 @@ TEST_F(BlockDiffusionDecodeTest, PendingRowIdentityMismatchUsesCurrentBatch) {
 TEST_F(BlockDiffusionDecodeTest,
        ConstrainedDecodeKeepsAsyncOutputAndEnforcesMask) {
   auto worker = make_worker("DSpark");
-  ForwardInput input = make_input({2, 12}, {2, 10});
+  ForwardInput input = make_input(/*tokens=*/{2, 12}, /*positions=*/{2, 10});
   input.sampling_params.filter_mask = torch::full(
       {2, 64}, -1.0e9F, torch::TensorOptions().dtype(torch::kFloat));
   input.sampling_params.filter_mask.select(1, 50).zero_();

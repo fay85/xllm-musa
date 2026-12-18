@@ -23,7 +23,7 @@ limitations under the License.
 #include <vector>
 
 namespace xllm {
-struct ModelInputParams;
+class ModelInputParams;
 class ModelGraphMetadataState;
 class KVCache;
 

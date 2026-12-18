@@ -22,7 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/constraint/draft_validation.h"
-#include "core/framework/sampling/json_object_grammar.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {

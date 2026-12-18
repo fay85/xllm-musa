@@ -23,15 +23,11 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include <unordered_map>
-
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/sampling/sampler.h"
-#include "core/framework/speculative/dflash_async_input_builder.h"
 #include "framework/parallel_state/process_group.h"
 #include "runtime/llm_worker_impl.h"
-#include "runtime/speculative_worker_utils.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -40,11 +36,9 @@ DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
                                    const runtime::Options& options,
                                    WorkerType worker_type)
-    : DFlashWorkerImpl(parallel_args, device, options, worker_type),
-      sampling_process_group_(speculative_worker::sampling_process_group(
-          draft_impl_->get_parallel_args())) {}
+    : DFlashWorkerImpl(parallel_args, device, options, worker_type) {}
 
-DSparkWorkerImpl::~DSparkWorkerImpl() { retire_async_output(); }
+DSparkWorkerImpl::~DSparkWorkerImpl() { this->retire_async_output(); }
 
 void DSparkWorkerImpl::on_draft_model_loaded(
     const std::string& model_weights_path) {
@@ -74,21 +68,23 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     const ForwardInput& raw_input) {
   ForwardInput input = raw_input;
   ForwardInput validate_input;
-  std::optional<HybridPendingMapping> pending_mapping;
+  PendingBatchMapping pending_mapping;
   if (can_prepare_without_compute_stream_wait(input)) {
-    pending_mapping = build_hybrid_pending_mapping(input);
+    pending_mapping = build_batch_to_pending_row_mapping(input);
   }
 
   auto draft_output = [&] {
-    if (pending_mapping.has_value() && !pending_mapping->rows.empty()) {
-      auto draft =
-          run_decode_draft_from_hybrid_pending(input, *pending_mapping);
+    if (!pending_mapping.rows.empty()) {
+      auto draft = execute_draft_query(
+          input,
+          prepare_pending_draft_query(input, pending_mapping).first,
+          /*prepared=*/true);
       commit_pending_context();
       prepare_decode_input(input);
       prepare_validate_inputs(input, validate_input);
       return draft;
     }
-    commit_pending_context();
+    this->commit_pending_context();
     prepare_decode_input(input);
     return run_decode_draft(input, validate_input);
   }();
@@ -136,7 +132,7 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
   ModelSamplingInput sampling;
   sampling.parameters = query_sampling_params;
   if (!options_.enable_probabilistic_draft()) {
-    force_greedy_draft_sampling(sampling.parameters);
+    this->force_greedy_draft_sampling(sampling.parameters);
   }
   sampling.return_draft_logits =
       options_.enable_probabilistic_draft() &&
@@ -197,7 +193,7 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
         processed_input.input_params.sampling->parameters.to(
             base_logits.device(), base_logits.scalar_type());
     if (!options_.enable_probabilistic_draft()) {
-      force_greedy_draft_sampling(typed_params);
+      this->force_greedy_draft_sampling(typed_params);
     }
     auto [draft_token_ids, draft_logits] =
         sample_block(base_logits, anchor_token_ids, typed_params);
@@ -245,275 +241,9 @@ bool DSparkWorkerImpl::can_prepare_without_compute_stream_wait(
          !sampling.repetition_penalties.defined();
 }
 
-std::optional<DSparkWorkerImpl::HybridPendingMapping>
-DSparkWorkerImpl::build_hybrid_pending_mapping(
-    const ForwardInput& input) const {
-  if (!pending_context_.has_value()) {
-    return std::nullopt;
-  }
-  const ForwardInput& previous = pending_context_->identity;
-  const auto& previous_requests = previous.input_params.embedding.request_ids;
-  const auto& current_requests = input.input_params.embedding.request_ids;
-  const auto& previous_embeddings =
-      previous.input_params.embedding.embedding_ids;
-  const auto& current_embeddings = input.input_params.embedding.embedding_ids;
-  const int32_t num_sequences = input.input_params.meta.num_sequences;
-  if (num_sequences <= 0 ||
-      static_cast<size_t>(num_sequences) != current_requests.size() ||
-      current_embeddings.size() != current_requests.size()) {
-    return std::nullopt;
-  }
-  const bool use_sequence_ids = !previous.sample_sequence_ids.empty() ||
-                                !input.sample_sequence_ids.empty();
-  if (use_sequence_ids &&
-      (previous.sample_sequence_ids.size() != previous_requests.size() ||
-       input.sample_sequence_ids.size() != current_requests.size())) {
-    return std::nullopt;
-  }
-
-  std::unordered_map<std::string, int64_t> previous_rows;
-  previous_rows.reserve(previous_requests.size());
-  for (size_t row = 0; row < previous_requests.size(); ++row) {
-    const std::string& identity = use_sequence_ids
-                                      ? previous.sample_sequence_ids[row]
-                                      : previous_requests[row];
-    if (!previous_rows.emplace(identity, static_cast<int64_t>(row)).second) {
-      return std::nullopt;
-    }
-  }
-
-  const int64_t pending_count = pending_context_->accepted_device.size(0);
-  if (pending_count <= 0 ||
-      pending_context_->base_positions.size(0) != pending_count) {
-    return std::nullopt;
-  }
-
-  HybridPendingMapping mapping;
-  mapping.rows.reserve(current_requests.size());
-  const torch::Tensor& token_ids_cpu = input.token_ids_host;
-  const int32_t* token_ids_data =
-      (token_ids_cpu.defined() && token_ids_cpu.scalar_type() == torch::kInt32 &&
-       token_ids_cpu.numel() >= num_sequences)
-          ? token_ids_cpu.const_data_ptr<int32_t>()
-          : nullptr;
-
-  for (size_t row = 0; row < current_requests.size(); ++row) {
-    const std::string& identity = use_sequence_ids
-                                      ? input.sample_sequence_ids[row]
-                                      : current_requests[row];
-    const auto found = previous_rows.find(identity);
-    if (found != previous_rows.end()) {
-      const size_t previous_row = static_cast<size_t>(found->second);
-      if (previous_requests[previous_row] != current_requests[row] ||
-          previous_embeddings[previous_row] != current_embeddings[row]) {
-        return std::nullopt;
-      }
-      mapping.rows.emplace_back(found->second);
-      continue;
-    }
-
-    // Sequence was not part of step t-1 (e.g., newly arrived from Prefill or
-    // resumed from an earlier step). Its anchor token and KV length are
-    // already available on Host without waiting for step t-1 completion.
-    if (token_ids_data == nullptr) {
-      return std::nullopt;
-    }
-    int32_t anchor_token = token_ids_data[row];
-    int32_t position_offset = 0;
-    if (anchor_token < 0) {
-      if (embedding_cache_ == nullptr) {
-        return std::nullopt;
-      }
-      const std::vector<EmbeddingCache::DecodeState> states =
-          embedding_cache_->read_decode_states(
-              {current_embeddings[row]}, {current_requests[row]});
-      if (states.size() != 1 || !states[0].valid || states[0].token_id < 0) {
-        return std::nullopt;
-      }
-      anchor_token = states[0].token_id;
-      position_offset = states[0].position_offset;
-    }
-    const int32_t kv_len = calc_kv_len(
-        input.input_params.attention.host.kv_seq_lens,
-        static_cast<int32_t>(row),
-        position_offset);
-    if (kv_len <= 0) {
-      return std::nullopt;
-    }
-    // Synthetic row has accepted_count=1 ([anchor_token, -1, ...]) and
-    // base_pos = (kv_len - 1) - 1 = kv_len - 2, so prepare_next_draft yields
-    // next_positions = (kv_len - 1) + [0..W-1] and kv_lengths = kv_len - 1 + W,
-    // identical to expand_decode_inputs.
-    const int64_t synthetic_idx =
-        pending_count + static_cast<int64_t>(mapping.new_anchor_tokens.size());
-    mapping.new_anchor_tokens.emplace_back(static_cast<int64_t>(anchor_token));
-    mapping.new_base_positions.emplace_back(static_cast<int64_t>(kv_len) - 2);
-    mapping.rows.emplace_back(synthetic_idx);
-  }
-  return mapping;
-}
-
-ForwardOutput DSparkWorkerImpl::run_decode_draft_from_pending(
-    const ForwardInput& input,
-    const std::vector<int64_t>& rows) {
-  HybridPendingMapping mapping;
-  mapping.rows = rows;
-  return run_decode_draft_from_hybrid_pending(input, mapping);
-}
-
-ForwardOutput DSparkWorkerImpl::run_decode_draft_from_hybrid_pending(
-    const ForwardInput& input,
-    const HybridPendingMapping& mapping) {
-  const std::vector<int64_t>& rows = mapping.rows;
-  ForwardInput query;
-  prepare_query_inputs(input, query);
-  query.input_params.use_dflash_proposal_attention = true;
-  query.skip_sampling_for_logits_only = true;
-  query.return_selected_hidden = false;
-  ForwardInput prepared;
-  draft_impl_->prepare_work_before_execute_on_stream(
-      query, prepared, *prepare_stream_, true, false);
-  dflash_async::DraftCacheBlockTable block_table;
-  torch::Tensor row_indices;
-  torch::Tensor host_row_indices;
-  const bool block_parallel_rows = uses_block_parallel_draft_decode();
-  {
-    c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
-    // A block-parallel proposal exports one metadata row per query token.
-    // Device preparation consumes one ring table per logical sequence.
-    TypedBlockTables tables = prepared.input_params.host_block_tables;
-    if (block_parallel_rows) {
-      const int32_t width = options_.num_speculative_tokens();
-      for (auto& entry : tables) {
-        if (entry.block_type == BlockType::SWA ||
-            entry.block_type == BlockType::KV) {
-          entry.table = entry.table.slice(
-              /*dim=*/0, /*start=*/0, entry.table.size(0), width);
-        }
-      }
-    }
-    block_table = dflash_async::prepare_draft_cache_block_table(
-        prepared.input_params.attention.device.block_tables,
-        tables,
-        input.input_params.meta.num_sequences,
-        device_);
-    if (block_parallel_rows) {
-      // Reuse the staged device SWA table for Python graph refresh. A CPU
-      // table would introduce a blocking H2D copy on the compute stream while
-      // submitting the proposal, serializing it behind the target verify.
-      CHECK(prepared.input_params.host_block_tables.contains(BlockType::SWA));
-      prepared.input_params.host_block_tables.erase(BlockType::SWA);
-      prepared.input_params.device_block_tables.set(
-          BlockType::SWA,
-          block_table.blocks.repeat_interleave(
-              options_.num_speculative_tokens(),
-              /*dim=*/0));
-    }
-    host_row_indices = torch::empty(
-        {static_cast<int64_t>(rows.size())},
-        torch::TensorOptions().dtype(torch::kLong).pinned_memory(true));
-    std::copy(rows.begin(), rows.end(), host_row_indices.data_ptr<int64_t>());
-    row_indices = host_row_indices.to(device_, torch::kLong, true);
-  }
-  torch::Tensor host_new_accepted;
-  torch::Tensor host_new_base_positions;
-  torch::Tensor new_accepted_device;
-  torch::Tensor new_base_positions_device;
-  const bool has_new_rows = !mapping.new_anchor_tokens.empty();
-  {
-    c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
-    if (has_new_rows) {
-      const int64_t num_new =
-          static_cast<int64_t>(mapping.new_anchor_tokens.size());
-      const int64_t accepted_width = pending_context_->accepted_device.size(1);
-      const auto accepted_dtype = pending_context_->accepted_device.scalar_type();
-      const auto pos_dtype = pending_context_->base_positions.scalar_type();
-      host_new_accepted = torch::full(
-          {num_new, accepted_width},
-          -1,
-          torch::TensorOptions().dtype(torch::kLong).pinned_memory(true));
-      host_new_base_positions = torch::empty(
-          {num_new},
-          torch::TensorOptions().dtype(torch::kLong).pinned_memory(true));
-      int64_t* acc_ptr = host_new_accepted.data_ptr<int64_t>();
-      int64_t* pos_ptr = host_new_base_positions.data_ptr<int64_t>();
-      for (int64_t i = 0; i < num_new; ++i) {
-        acc_ptr[i * accepted_width] = mapping.new_anchor_tokens[i];
-        pos_ptr[i] = mapping.new_base_positions[i];
-      }
-      new_accepted_device = host_new_accepted.to(device_, accepted_dtype, true);
-      new_base_positions_device =
-          host_new_base_positions.to(device_, pos_dtype, true);
-    }
-    prepared.metadata_ready_event = prepare_stream_->record_event();
-  }
-  CHECK(prepared.metadata_ready_event != nullptr);
-  c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
-  CHECK(compute_stream_->wait_event(prepared.metadata_ready_event));
-  torch::Tensor accepted_source =
-      has_new_rows
-          ? torch::cat({pending_context_->accepted_device, new_accepted_device},
-                       /*dim=*/0)
-          : pending_context_->accepted_device;
-  torch::Tensor base_positions_source =
-      has_new_rows ? torch::cat({pending_context_->base_positions,
-                                 new_base_positions_device},
-                                /*dim=*/0)
-                   : pending_context_->base_positions;
-  torch::Tensor accepted = accepted_source.index_select(0, row_indices);
-  torch::Tensor base_positions =
-      base_positions_source.index_select(0, row_indices);
-  dflash_async::NextDraftInputs next =
-      dflash_async::prepare_next_draft(accepted,
-                                       base_positions,
-                                       block_table,
-                                       draft_mask_token_id(),
-                                       options_.block_size(),
-                                       options_.num_speculative_tokens());
-  prepared.token_ids.copy_(next.query_tokens);
-  prepared.positions.copy_(next.query_positions);
-  prepared.input_params.attention.device.new_cache_slots.copy_(
-      next.query_slots);
-  if (block_parallel_rows) {
-    // Match build_query_rows: every query row sees the whole block.
-    prepared.input_params.attention.device.kv_seq_lens.copy_(
-        next.kv_lengths.repeat_interleave(options_.num_speculative_tokens()));
-  } else {
-    prepared.input_params.attention.device.kv_seq_lens.copy_(next.kv_lengths);
-  }
-  prepared.input_params.attn_metadata.reset();
-  prepared.metadata_ready_event.reset();
-  prepared.device_tensors_ready = true;
-  prepared.retained_device_tensors = {std::move(block_table.blocks),
-                                      std::move(row_indices),
-                                      std::move(host_row_indices),
-                                      std::move(accepted),
-                                      std::move(base_positions),
-                                      std::move(next.anchor_tokens),
-                                      pending_context_->accepted_device,
-                                      pending_context_->base_positions};
-  if (has_new_rows) {
-    prepared.retained_device_tensors.emplace_back(std::move(host_new_accepted));
-    prepared.retained_device_tensors.emplace_back(
-        std::move(host_new_base_positions));
-    prepared.retained_device_tensors.emplace_back(
-        std::move(new_accepted_device));
-    prepared.retained_device_tensors.emplace_back(
-        std::move(new_base_positions_device));
-    prepared.retained_device_tensors.emplace_back(std::move(accepted_source));
-    prepared.retained_device_tensors.emplace_back(
-        std::move(base_positions_source));
-  }
-  auto draft =
-      execute_draft_query(input, std::move(prepared), /*prepared=*/true);
-  VLOG(1) << "DSpark step-local draft submitted: batch_id="
-          << input.input_params.meta.batch_id << ", sequences=" << rows.size();
-  return draft;
-}
-
 std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
     const ForwardInput& input) {
-  commit_pending_context();
+  this->commit_pending_context();
   std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
   consumed_context_tensors_.clear();
   return output;
@@ -521,14 +251,14 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
 
 std::optional<ForwardOutput> DSparkWorkerImpl::step_empty(
     const ForwardInput& input) {
-  commit_pending_context();
+  this->commit_pending_context();
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     return DFlashWorkerImpl::step_empty(input);
   }
   ForwardInput empty_input = input;
   empty_input.input_params.use_dflash_proposal_attention = true;
   ModelSamplingInput sampling;
-  force_greedy_draft_sampling(sampling.parameters);
+  this->force_greedy_draft_sampling(sampling.parameters);
   empty_input.input_params.sampling = std::move(sampling);
   return DFlashWorkerImpl::step_empty(empty_input);
 }
@@ -607,13 +337,9 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::sample_block(
 void DSparkWorkerImpl::synchronize_sampled_token_ids(
     torch::Tensor& sampled_token_ids,
     const SamplingParameters& sampling_params) const {
-  if (sampling_params.sampling_mode == SamplingMode::GREEDY ||
-      sampling_process_group_ == nullptr ||
-      sampling_process_group_->world_size() <= 1) {
-    return;
+  if (sampling_params.sampling_mode != SamplingMode::GREEDY) {
+    broadcast_sampled_tokens(sampled_token_ids, sampling_process_group_);
   }
-  sampled_token_ids = sampled_token_ids.contiguous();
-  sampling_process_group_->broadcast(sampled_token_ids, /*root_rank=*/0);
 }
 
 }  // namespace xllm

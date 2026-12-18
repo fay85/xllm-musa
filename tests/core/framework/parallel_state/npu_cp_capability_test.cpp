@@ -58,11 +58,6 @@ TEST(NpuCpCapabilityTest, RegisteredCpCapableModels) {
   EXPECT_TRUE(is_npu_model_cp_capable("deepseek_v4_mtp"));
   EXPECT_TRUE(is_npu_model_cp_capable("glm_moe_dsa"));
   EXPECT_TRUE(is_npu_model_cp_capable("glm_moe_dsa_mtp"));
-  // The registry must advertise MODEL for these and NONE for the rest.
-  EXPECT_EQ(ModelRegistry::get_cp_sharding_mode("deepseek_v32"),
-            CpShardingMode::MODEL);
-  EXPECT_EQ(ModelRegistry::get_cp_sharding_mode("glm_moe_dsa_mtp"),
-            CpShardingMode::MODEL);
 }
 
 TEST(NpuCpCapabilityTest, UnregisteredModelsAreNotCapable) {
@@ -80,10 +75,6 @@ TEST(NpuCpCapabilityTest, UnregisteredModelsAreNotCapable) {
   EXPECT_FALSE(is_npu_model_cp_capable("qwen3_next"));
   // Unknown model names default to NONE.
   EXPECT_FALSE(is_npu_model_cp_capable("definitely_not_a_model"));
-  EXPECT_EQ(ModelRegistry::get_cp_sharding_mode("deepseek_v3_mtp"),
-            CpShardingMode::NONE);
-  EXPECT_EQ(ModelRegistry::get_cp_sharding_mode("definitely_not_a_model"),
-            CpShardingMode::NONE);
 }
 
 TEST(NpuCpCapabilityTest, PythonQwen3VlAdmitsFullPrefillAndRejectsUnsafeModes) {

@@ -16,14 +16,12 @@ limitations under the License.
 #include "suffix_worker_impl.h"
 
 #include <algorithm>
-#include <unordered_map>
 
 #include "common/metrics.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/eplb/eplb_utils.h"
-#include "core/framework/speculative/spec_verify.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #include "core/runtime/json_object_decode_adapter.h"
-#include "core/runtime/speculative_worker_utils.h"
 #include "core/util/tensor_helper.h"
 #include "framework/sampling/sampling_params.h"
 #include "util/slice.h"
@@ -32,64 +30,6 @@ limitations under the License.
 namespace xllm {
 
 namespace {
-
-void extend_validation_history(const SamplingParameters& original,
-                               const std::vector<int32_t>& proposals,
-                               int32_t num_sequences,
-                               int32_t draft_width,
-                               SamplingParameters& expanded) {
-  if (!original.unique_token_ids.defined() ||
-      (!original.frequency_penalties.defined() &&
-       !original.repetition_penalties.defined())) {
-    return;
-  }
-  const torch::Device device = expanded.unique_token_ids.device();
-  torch::Tensor ids =
-      original.unique_token_ids.to(torch::kCPU).to(torch::kLong).contiguous();
-  torch::Tensor counts =
-      original.unique_token_counts.to(torch::kCPU).to(torch::kInt).contiguous();
-  torch::Tensor lengths = original.unique_token_ids_lens.to(torch::kCPU)
-                              .to(torch::kInt)
-                              .contiguous();
-  CHECK_EQ(ids.size(0), num_sequences);
-  const int32_t width = draft_width + 1;
-  const int64_t capacity = ids.size(1) + draft_width;
-  torch::Tensor new_ids =
-      torch::zeros({num_sequences * width, capacity}, torch::kLong);
-  torch::Tensor new_counts =
-      torch::zeros({num_sequences * width, capacity}, torch::kInt);
-  torch::Tensor new_lengths =
-      torch::zeros({num_sequences * width}, torch::kInt);
-  const auto old_ids = ids.accessor<int64_t, 2>();
-  const auto old_counts = counts.accessor<int32_t, 2>();
-  const auto old_lengths = lengths.accessor<int32_t, 1>();
-  auto out_ids = new_ids.accessor<int64_t, 2>();
-  auto out_counts = new_counts.accessor<int32_t, 2>();
-  auto out_lengths = new_lengths.accessor<int32_t, 1>();
-  for (int32_t seq = 0; seq < num_sequences; ++seq) {
-    std::unordered_map<int64_t, int32_t> history;
-    history.reserve(static_cast<size_t>(capacity));
-    for (int32_t i = 0; i < old_lengths[seq]; ++i) {
-      history[old_ids[seq][i]] = old_counts[seq][i];
-    }
-    for (int32_t pos = 0; pos < width; ++pos) {
-      const int32_t row = seq * width + pos;
-      int32_t column = 0;
-      for (const auto& [token, count] : history) {
-        out_ids[row][column] = token;
-        out_counts[row][column] = count;
-        ++column;
-      }
-      out_lengths[row] = column;
-      if (pos < draft_width) {
-        ++history[proposals[seq * draft_width + pos]];
-      }
-    }
-  }
-  expanded.unique_token_ids = new_ids.to(device);
-  expanded.unique_token_counts = new_counts.to(device);
-  expanded.unique_token_ids_lens = new_lengths.to(device);
-}
 
 // The target may emit one punctuation token that the CTC hypothesis omits
 // (e.g. a pause marker); a single-token history gap bridges it. Gap 0
@@ -147,12 +87,12 @@ SuffixWorkerImpl::SuffixWorkerImpl(const ParallelArgs& parallel_args,
                             options,
                             SuffixTargetOptions(options),
                             worker_type),
+      is_vlm_(worker_type == WorkerType::VLM),
       // Bound local histories because prefill-only requests may skip decode
       // cleanup.
       suffix_cache_(options_.speculative_suffix_cache_max_depth(),
                     options_.speculative_suffix_max_cached_requests(),
-                    std::max(1, options.max_seqs_per_batch()) * 2),
-      vlm_target_(worker_type == WorkerType::VLM) {}
+                    std::max(/*a=*/1, options.max_seqs_per_batch()) * 2) {}
 
 ForwardInput SuffixWorkerImpl::update_input_by_last_step_output(
     ForwardInput& inputs) {
@@ -202,13 +142,9 @@ ForwardInput SuffixWorkerImpl::update_input_by_last_step_output(
       << "step-update positions/tokens mismatch";
 
   set_token_position_tensors(inputs, buf.out_token_ids, buf.out_positions);
-  // update the input_params
-  input_params.meta.kv_max_seq_len = buf.kv_max_seq_len;
-  input_params.attention.host.kv_seq_lens = std::move(buf.out_kv_seq_lens);
-  input_params.attention.host.new_cache_slots =
-      std::move(buf.out_new_cache_slots);
+  update_decode_kv_metadata(input_params, buf);
   input_params.attention.rebuild_device_buffer(device_);
-  inputs.device_tensors_ready = true;
+  inputs.runtime_.device_tensors_ready = true;
 
   return inputs;
 }
@@ -298,28 +234,30 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
       suffix_cache_.start_request(req_id, seq_tokens);
     }
 
-    std::vector<int32_t> audio_sequences;
-    audio_sequences.reserve(static_cast<size_t>(num_sequences));
-    for (const auto& data : input_params.multimodal.mm_data.mm_data_vec()) {
-      if (!data.hold<MMItemVec>()) {
-        continue;
-      }
-      for (const auto& item : data.items<MMItemVec>()) {
-        if (item.type() != MMType::AUDIO) {
+    if (is_vlm_) {
+      std::vector<int32_t> audio_sequences;
+      audio_sequences.reserve(static_cast<size_t>(num_sequences));
+      for (const auto& data : input_params.multimodal.mm_data.mm_data_vec()) {
+        if (!data.hold<MMItemVec>()) {
           continue;
         }
-        audio_sequences.emplace_back(item.state().seq_index());
+        for (const auto& item : data.items<MMItemVec>()) {
+          if (item.type() != MMType::AUDIO) {
+            continue;
+          }
+          audio_sequences.emplace_back(item.state().seq_index());
+        }
       }
-    }
-    if (!audio_sequences.empty()) {
-      auto hints = impl_->get_prompt_lookup_hints();
-      if (!hints.empty()) {
-        CHECK_EQ(hints.size(), audio_sequences.size());
-        for (size_t i = 0; i < hints.size(); ++i) {
-          const int32_t seq = audio_sequences[i];
-          CHECK_GE(seq, 0);
-          CHECK_LT(seq, num_sequences);
-          store_prompt_hint(request_ids[seq], std::move(hints[i]));
+      if (!audio_sequences.empty()) {
+        auto hints = impl_->get_prompt_lookup_hints();
+        if (!hints.empty()) {
+          CHECK_EQ(hints.size(), audio_sequences.size());
+          for (size_t i = 0; i < hints.size(); ++i) {
+            const int32_t seq = audio_sequences[i];
+            CHECK_GE(seq, 0);
+            CHECK_LT(seq, num_sequences);
+            store_prompt_hint(request_ids[seq], std::move(hints[i]));
+          }
         }
       }
     }
@@ -347,7 +285,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
   }
 
   output.sample_output.embeddings = torch::Tensor();
-  if (!enable_schedule_overlap() && !driver_ && !dp_driver_) {
+  if (!this->enable_schedule_overlap() && !driver_ && !dp_driver_) {
     return std::nullopt;
   }
   return output;
@@ -385,8 +323,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
   Timer draft_timer;
 
   const bool use_ctc_proposal =
-      vlm_target_ &&
-      input.sampling_params.sampling_mode == SamplingMode::GREEDY;
+      is_vlm_ && input.sampling_params.sampling_mode == SamplingMode::GREEDY;
 
   std::vector<int32_t> draft_tokens_flat;
   draft_tokens_flat.reserve(num_sequences * num_speculative_tokens);
@@ -446,8 +383,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
   }
 
   ForwardInput validate_input;
-  prepare_validate_inputs(
-      input, validate_input, /*repeat_unique_history=*/false);
+  prepare_validate_inputs(input, validate_input);
 
   const torch::Tensor draft_token_ids_host =
       torch::tensor(draft_tokens_flat, /*options=*/torch::kInt32)
@@ -457,11 +393,6 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
   validate_input.token_ids.view({num_sequences, num_val_tokens})
       .narrow(/*dim=*/1, /*start=*/1, num_speculative_tokens)
       .copy_(draft_token_ids);
-  extend_validation_history(input.sampling_params,
-                            draft_tokens_flat,
-                            num_sequences,
-                            num_speculative_tokens,
-                            validate_input.sampling_params);
   if (!input.json_object_states.empty()) {
     JsonObjectDecodeAdapter::prepare_block_verify_mask(
         input, draft_token_ids_host, validate_input, device_);
@@ -481,18 +412,17 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
       JsonObjectDecodeAdapter::mask_invalid_draft_tokens(
           draft_token_ids, validate_input.json_object_invalid_draft);
   SampleOutput val_output =
-      run_rejection_sampling(validate_input.sampling_params,
-                             verify_draft_token_ids,
-                             /*draft_logits=*/torch::Tensor(),
-                             target_output.logits,
-                             target_output.sample_output.embeddings,
-                             options_.synthetic_acceptance_rates());
+      rejection_sample(validate_input.sampling_params,
+                       verify_draft_token_ids,
+                       /*draft_logits=*/torch::Tensor(),
+                       target_output.logits,
+                       target_output.sample_output.embeddings,
+                       options_.synthetic_acceptance_rates());
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
               validation_timer.elapsed_seconds());
 
   if (input.sampling_params.sampling_mode != SamplingMode::GREEDY) {
-    speculative_worker::broadcast_speculative_token_ids(val_output.next_tokens,
-                                                        parallel_args_);
+    synchronize_speculative_tokens(val_output.next_tokens, /*broadcast=*/true);
   }
   val_output.next_tokens = safe_to(val_output.next_tokens,
                                    torch::TensorOptions()
@@ -528,7 +458,7 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
     }
   }
 
-  if (!enable_schedule_overlap() && !driver_ && !dp_driver_) {
+  if (!this->enable_schedule_overlap() && !driver_ && !dp_driver_) {
     return std::nullopt;
   }
   finalize_verify_output(target_output, std::move(val_output), input);

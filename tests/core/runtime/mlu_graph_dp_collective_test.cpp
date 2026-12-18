@@ -411,10 +411,8 @@ void run_decode_request_buckets(Scenario scenario,
       const std::vector<int32_t> expected =
           partial ? std::vector<int32_t>{8, 16, 32, 64, 70}
                   : std::vector<int32_t>{80, 96, 192};
-      CHECK(plan.batch_sizes == expected);
-      for (auto iter = plan.batch_sizes.rbegin();
-           iter != plan.batch_sizes.rend();
-           ++iter) {
+      CHECK(plan == expected);
+      for (auto iter = plan.rbegin(); iter != plan.rend(); ++iter) {
         // ProfileManager distributes synthetic requests round-robin.
         std::vector<int32_t> counts(size, *iter / size);
         std::fill_n(counts.begin(), *iter % size, counts.front() + 1);
@@ -532,11 +530,9 @@ void run_dspark_request_buckets(int32_t rank,
         build_decode_graph_warmup_config(options),
         options.max_seqs_per_batch(),
         size);
-    CHECK_EQ(plan.batch_sizes.size(), 17);
-    CHECK_EQ(plan.batch_sizes.back(), 25 * size);
-    for (auto bucket = plan.batch_sizes.rbegin();
-         bucket != plan.batch_sizes.rend();
-         ++bucket) {
+    CHECK_EQ(plan.size(), 17);
+    CHECK_EQ(plan.back(), 25 * size);
+    for (auto bucket = plan.rbegin(); bucket != plan.rend(); ++bucket) {
       const int32_t requests = *bucket / size;
       step(executor, requests, /*warmup=*/true);
       CHECK_EQ(model.last_graph_rows(), requests * width);

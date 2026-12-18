@@ -131,13 +131,3 @@ class DSparkForCausalLMBase(PyModelBase):
 
     def dspark_markov_bias(self, previous_token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(previous_token_ids)
-
-    def dspark_confidence_probs(
-        self,
-        hidden_all: torch.Tensor,
-        prev_matrix: torch.Tensor | None,
-    ) -> torch.Tensor:
-        return self.model.confidence_probs(hidden_all, prev_matrix)
-
-    def has_dspark_confidence_head(self) -> bool:
-        return self.model.confidence_head is not None

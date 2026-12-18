@@ -178,7 +178,8 @@ inline void configure_mtp_args(ModelArgs& args, bool /*is_python_model*/) {
   args.mlp_layer_types({"sparse"});
   // The appended layer carries a full DSA indexer, so the Python draft seeds
   // its own top-k on the first step. indexer_types() has no native consumer;
-  // it only reaches the Python model through PyCausalLM::build_config_dict().
+  // it only reaches the Python model through
+  // PyCausalLM::build_model_config().
   args.indexer_types({"full"});
 }
 

@@ -298,4 +298,15 @@ void causal_conv1d_out(const torch::Tensor& output,
                        int64_t activation_mode,
                        int64_t pad_slot_id,
                        int64_t run_mode);
+
+#if defined(USE_NPU)
+std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
+    const torch::Tensor& accepted_tokens,
+    const torch::Tensor& accepted_embeddings,
+    const torch::Tensor& embedding_placeholder,
+    const torch::Tensor& base_positions,
+    const torch::Tensor& base_kv_seq_lens,
+    const torch::Tensor& block_tables,
+    int64_t block_size);
+#endif
 }  // namespace xllm::kernel

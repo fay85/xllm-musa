@@ -354,14 +354,9 @@ class Qwen3Model(nn.Module):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         """Materialize this Qwen3 backbone using its own checkpoint and TP layout."""
-        rank = self.cfg.tp_rank if tp_rank is None else tp_rank
-        world = self.cfg.tp_size if tp_size is None else tp_size
-        if rank != self.cfg.tp_rank or world != self.cfg.tp_size:
-            raise ValueError("Checkpoint TP topology does not match model configuration")
+        rank, world = self.cfg.tp_rank, self.cfg.tp_size
 
         def lookup(name: str) -> torch.Tensor | None:
             for state in state_dicts:

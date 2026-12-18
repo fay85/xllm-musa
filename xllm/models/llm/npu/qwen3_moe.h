@@ -262,7 +262,7 @@ class Qwen3MoeModelImpl : public torch::nn::Module {
         attn_mask = attn_mask_.get_attn_mask(max_seq_len_, dtype_, device_);
       }
     }
-    auto deep_stacks = input_params.multimodal.deep_stacks;
+    auto deep_stacks = input_params.embedding.deep_stacks_;
     int deep_stack_size = deep_stacks.size();
 
     int64_t input_length = h.size(0);

@@ -31,24 +31,10 @@ cc_test(
 
 cc_test(
   NAME
-    spec_verify_token_update_wrapper_test
+    pack_uniform_decode_tokens_wrapper_test
   GROUPED
   SRCS
-    spec_verify_token_update_wrapper_test.cpp
-  DEPS
-    :tilelang_kernels
-    torch
-    GTest::gtest_main
-    glog::glog
-    unified_dlog
-)
-
-cc_test(
-  NAME
-    spec_verify_attention_tiling_update_wrapper_test
-  GROUPED
-  SRCS
-    spec_verify_attention_tiling_update_wrapper_test.cpp
+    pack_uniform_decode_tokens_wrapper_test.cpp
   DEPS
     :tilelang_kernels
     torch

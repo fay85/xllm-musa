@@ -31,7 +31,6 @@ def _metadata(
     return SimpleNamespace(
         linear_state_indices=write_indices,
         linear_state_read_indices=read_indices,
-        linear_state_write_indices=write_indices,
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
         is_spec_verify=is_spec_verify,
@@ -49,44 +48,14 @@ def test_missing_read_indices_reuses_write_indices() -> None:
     assert resolved_write_indices is write_indices
 
 
-def test_none_write_indices_reuses_legacy_indices() -> None:
-    legacy_indices = torch.tensor([3, 7], dtype=torch.int32)
-    metadata = _metadata(None, None, is_prefill=True)
-    metadata.linear_state_indices = legacy_indices
-
-    read_indices, write_indices = resolve_linear_state_io_indices(metadata)
-
-    assert read_indices is legacy_indices
-    assert write_indices is legacy_indices
-
-
-def test_prefill_accepts_distinct_read_and_write_indices() -> None:
-    read_indices = torch.tensor([2, 5], dtype=torch.int32)
-    write_indices = torch.tensor([3, 7], dtype=torch.int32)
-
-    resolved_read_indices, resolved_write_indices = resolve_linear_state_io_indices(
-        _metadata(write_indices, read_indices, is_prefill=True)
-    )
-
-    assert torch.equal(resolved_read_indices, read_indices)
-    assert torch.equal(resolved_write_indices, write_indices)
-
-
-def test_chunked_prefill_accepts_distinct_read_and_write_indices() -> None:
-    read_indices = torch.tensor([2], dtype=torch.int32)
-    write_indices = torch.tensor([3], dtype=torch.int32)
-
-    resolved_read_indices, resolved_write_indices = resolve_linear_state_io_indices(
-        _metadata(
-            write_indices,
-            read_indices,
-            is_prefill=False,
-            is_chunked_prefill=True,
-        )
-    )
-
-    assert torch.equal(resolved_read_indices, read_indices)
-    assert torch.equal(resolved_write_indices, write_indices)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_prefill_accepts_distinct_read_and_write_indices(chunked: bool) -> None:
+    read = torch.tensor([2, 5], dtype=torch.int32)
+    write = torch.tensor([3, 7], dtype=torch.int32)
+    metadata = _metadata(write, read, is_prefill=not chunked, is_chunked_prefill=chunked)
+    actual_read, actual_write = resolve_linear_state_io_indices(metadata)
+    assert actual_read is read
+    assert actual_write is write
 
 
 def test_decode_rejects_distinct_read_and_write_indices() -> None:

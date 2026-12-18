@@ -446,7 +446,7 @@ TEST(MluGraphPlannerTest, GroupedVerifyChecksStageAndDpMetadata) {
   config.capabilities.supports_grouped_mtp_graph = true;
   const MluGraphPlanner planner(config);
   ModelInputParams params = grouped_input();
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = 1;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.num_accepted_tokens = torch::ones({3}, torch::kInt32);
   params.parallel.dp_global_token_nums = {3, 3};
@@ -655,7 +655,7 @@ TEST(MluGraphPlannerTest, Dflash2VerifyPreservesB16GroupsAt64kHistory) {
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.q_max_seq_len = 4;
   params.meta.kv_max_seq_len = 65536;
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = 3;
   params.attention.host.q_seq_lens.clear();
   for (int32_t row = 0; row <= 16; ++row) {
     params.attention.host.q_seq_lens.emplace_back(row * 4);
@@ -702,7 +702,7 @@ TEST(MluGraphPlannerTest, Dflash2VerifyPreservesB16GroupsAt64kHistory) {
   config.options.speculative_algorithm("DFlash");
   expect_eager(MluGraphPlanner(config), 64, params, EagerReason::NON_DECODE);
   config.options.speculative_algorithm("DFlash2").is_draft_engine(true);
-  params.is_spec_verify = false;
+  params.meta.num_speculative_tokens = 0;
   expect_eager(MluGraphPlanner(config), 64, params, EagerReason::NON_DECODE);
 }
 

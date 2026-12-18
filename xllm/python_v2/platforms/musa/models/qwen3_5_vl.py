@@ -121,8 +121,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         load_qwen3_vl_vision_weights(self.vision_model, state_dicts, depth=self.vision_cfg.depth, deepstack_levels=0)
-        super().load_weights(state_dicts, tp_rank, tp_size)
+        super().load_weights(state_dicts)

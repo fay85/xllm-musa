@@ -50,8 +50,8 @@ class SuffixWorkerImpl : public SpeculativeWorkerImpl {
   void drop_prompt_hint(const std::string& request_id);
 
  private:
+  const bool is_vlm_;
   SuffixDecodingCache suffix_cache_;
-  bool vlm_target_ = false;
   std::unordered_map<std::string, std::vector<int32_t>> model_prompt_hints_;
   std::deque<std::string> model_prompt_hints_order_;
   std::unordered_set<std::string> suffix_active_decode_req_ids_;

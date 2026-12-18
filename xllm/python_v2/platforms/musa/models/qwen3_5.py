@@ -15,9 +15,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -840,14 +839,9 @@ class Qwen3_5Model(nn.Module):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         """Load the Qwen3.5 backbone using its checkpoint and TP layout."""
-        rank = self.cfg.tp_rank if tp_rank is None else tp_rank
-        world = self.cfg.tp_size if tp_size is None else tp_size
-        if rank != self.cfg.tp_rank or world != self.cfg.tp_size:
-            raise ValueError("Checkpoint TP topology does not match model configuration")
+        rank, world = self.cfg.tp_rank, self.cfg.tp_size
 
         root = _resolve_language_model_root(state_dicts)
         if root is None:
@@ -1146,62 +1140,9 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
-        config = self._warmup_config
-        cache_dtype = config.get("kv_cache_dtype", "auto")
-        if (
-            self.device.type == "musa"
-            and config.get("kv_page_size")
-            and config.get("max_tokens_per_batch")
-            and config.get("max_seqs_per_batch")
-            and not config.get("disable_graph_warmup")
-            and not config.get("is_draft_engine")
-            and cache_dtype in ("auto", "fp8_e4m3")
-            and "full_attention" in self.cfg.layer_types
-        ):
-            # MATE dry-run is process-wide. Join before any model execution.
-            width = int(
-                config.get("decode_tokens_per_req")
-                or config.get("query_width")
-                or int(config.get("num_speculative_tokens") or 0) + 1
-            )
-            if width <= 0:
-                raise ValueError("Decode query width must be positive")
-            max_requests = min(
-                (int(config["max_seqs_per_batch"]) + self.cfg.dp_size - 1) // self.cfg.dp_size,
-                int(config["max_tokens_per_batch"]) // width,
-            )
-            from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import initialize_attention_cache
-
-            initialize_attention_cache()
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                jobs = [
-                    pool.submit(self._precompile_attention),
-                    pool.submit(self._precompile_tilelang, width),
-                ]
-                if self.cfg.weight_quant_method == "fp8":
-                    jobs.append(pool.submit(self._precompile_fp8_gemm))
-                if "linear_attention" in self.cfg.layer_types:
-                    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import precompile_gdn_recurrence
-
-                    jobs.append(pool.submit(precompile_gdn_recurrence, self.cfg, width, max_requests, self.device))
-                self._load_weights(state_dicts, tp_rank, tp_size)
-                for job in jobs:
-                    job.result()
-        else:
-            self._load_weights(state_dicts, tp_rank, tp_size)
-
-    def _load_weights(
-        self,
-        state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None,
-        tp_size: int | None,
-    ) -> None:
-        self.model.load_weights(state_dicts, tp_rank, tp_size)
-        rank = self.cfg.tp_rank if tp_rank is None else tp_rank
-        world = self.cfg.tp_size if tp_size is None else tp_size
+        cast("Qwen3_5Model", self.model).load_weights(state_dicts)
+        rank, world = self.cfg.tp_rank, self.cfg.tp_size
 
         root = _resolve_language_model_root(state_dicts) or ""
         head = lookup_state_tensor(state_dicts, "lm_head.weight")

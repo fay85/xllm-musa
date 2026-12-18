@@ -20,7 +20,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -382,11 +382,9 @@ class DFlashQwen3Model(DFlashModel):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         """Use Qwen3 loading for the backbone; initialize only draft-specific additions here."""
-        self.backbone.load_weights(state_dicts, tp_rank, tp_size)
+        cast("Qwen3Model", self.backbone).load_weights(state_dicts)
         rank, world = self.cfg.tp_rank, self.cfg.tp_size
         hidden = self.cfg.hidden_size
 
@@ -653,10 +651,8 @@ class DFlashQwen3ForCausalLM(PyModelBase):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
-        self.model.load_weights(state_dicts, tp_rank, tp_size)
+        self.model.load_weights(state_dicts)
 
     def adapt_weights_for_reference_model(self, reference_model_path: str) -> None:
         self.model.adapt_weights_for_reference_model(reference_model_path)

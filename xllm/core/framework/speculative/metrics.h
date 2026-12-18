@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -15,16 +15,16 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/torch.h>
+#include <torch/types.h>
 
-#include <cstdint>
+#include <vector>
 
-namespace xllm::speculative {
+#include "core/framework/sampling/sampling_params.h"
 
-// Map [batch, width] positions through the first batch rows of the page table.
-// Returns flattened int32 slots without reading device metadata on the host.
-torch::Tensor map_positions_to_cache_slots(const torch::Tensor& block_tables,
-                                           const torch::Tensor& positions,
-                                           int64_t block_size);
+namespace xllm {
 
-}  // namespace xllm::speculative
+std::vector<SpeculativeTokenStats> record_speculative_acceptance(
+    const torch::Tensor& next_tokens,
+    const std::vector<char>& constrained_mask);
+
+}  // namespace xllm

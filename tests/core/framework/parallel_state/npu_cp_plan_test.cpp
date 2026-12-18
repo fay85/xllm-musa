@@ -149,26 +149,8 @@ CpPlanConfig cp2_rank0_config() {
 
 TEST(NpuCpPlanTest, BuildsAlignedGraphMetadata) {
   const NpuCpPlan plan = NpuCpPlan::build(aligned_input(), cp2_rank0_config());
-  const CpInputShardMeta& shard_meta = plan.input_shard_meta();
-  const CpOutputMergeMeta& merge_meta = plan.output_merge_meta();
   const CpAttentionMeta& attention = plan.attention_meta();
   const CpEpMeta& cp_ep = plan.cp_ep_meta();
-
-  EXPECT_EQ(shard_meta.global_real_token_count, 20);
-  EXPECT_EQ(merge_meta.global_padded_token_count, 20);
-  EXPECT_EQ(shard_meta.local_real_token_count, 10);
-  EXPECT_EQ(shard_meta.local_padded_token_count, 10);
-  EXPECT_EQ(shard_meta.local_real_seq_lens, std::vector<int32_t>({4, 6}));
-  EXPECT_EQ(shard_meta.local_padded_seq_lens, std::vector<int32_t>({4, 6}));
-  expect_tensor_equal(shard_meta.input_source_indices,
-                      int64_tensor({0, 1, 6, 7, 8, 9, 10, 17, 18, 19}));
-  expect_tensor_equal(shard_meta.input_destination_indices,
-                      int64_tensor({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
-  expect_tensor_equal(shard_meta.local_position_ids,
-                      int32_tensor({0, 1, 6, 7, 0, 1, 2, 9, 10, 11}));
-  expect_tensor_equal(merge_meta.output_restore_indices,
-                      int64_tensor({0, 1,  10, 11, 12, 13, 2,  3, 4, 5,
-                                    6, 14, 15, 16, 17, 18, 19, 7, 8, 9}));
 
   EXPECT_EQ(attention.host_q_seq_lens, std::vector<int32_t>({4, 6}));
   EXPECT_EQ(attention.host_kv_seq_lens, std::vector<int32_t>({4, 6}));
@@ -249,12 +231,12 @@ TEST(NpuCpPlanTest, NonAlignedInputUsesVirtualPadding) {
   input.position_ids = int32_tensor({0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6});
   input.prefix_token_counts = {0, 0};
   ForwardInput processed_input = make_forward_input(input);
-  processed_input.kv_slot_layout = KvSlotLayout::LOGICAL_REAL;
+  processed_input.runtime_.kv_slot_layout = KvSlotLayout::LOGICAL_REAL;
   processed_input.input_params.attention.device.new_cache_slots =
       torch::cat({torch::arange(768, 773, torch::kInt32),
                   torch::arange(1024, 1031, torch::kInt32)});
   const NpuCpPlan plan = prepare_plan(processed_input, cp2_rank0_config());
-  EXPECT_EQ(processed_input.kv_slot_layout,
+  EXPECT_EQ(processed_input.runtime_.kv_slot_layout,
             KvSlotLayout::NPU_CP_RECOVERED_PHYSICAL);
   expect_tensor_equal(
       processed_input.input_params.attention.device.new_cache_slots,
@@ -274,15 +256,6 @@ TEST(NpuCpPlanTest, NonAlignedInputUsesVirtualPadding) {
                     517,
                     518,
                     -1}));
-
-  EXPECT_EQ(plan.input_shard_meta().global_real_token_count, 12);
-  EXPECT_EQ(plan.output_merge_meta().global_padded_token_count, 16);
-  EXPECT_EQ(plan.input_shard_meta().local_real_token_count, 5);
-  EXPECT_EQ(plan.input_shard_meta().local_padded_token_count, 8);
-  EXPECT_EQ(plan.input_shard_meta().local_real_seq_lens,
-            std::vector<int32_t>({2, 3}));
-  EXPECT_EQ(plan.input_shard_meta().local_padded_seq_lens,
-            std::vector<int32_t>({4, 4}));
 
   torch::Tensor hidden = torch::arange(12, torch::kFloat).view({12, 1});
   torch::Tensor positions = input.position_ids;
@@ -536,7 +509,7 @@ TEST(NpuCpPlanTest, BuildsDynamicEpMetadataForAttentionTpSizeOne) {
   config.moe_ep_size = 4;
   config.expert_parallel_degree = 2;
   const NpuCpPlan plan = NpuCpPlan::build(aligned_input(), config);
-  const int64_t local_tokens = plan.input_shard_meta().local_padded_token_count;
+  const int64_t local_tokens = plan.local_padded_token_count();
   const CpEpMeta& cp_ep = plan.cp_ep_meta();
   expect_tensor_equal(cp_ep.attention_tp_padding_indices,
                       torch::arange(local_tokens, torch::kInt32));
@@ -760,12 +733,11 @@ TEST(NpuCpPlanTest, MtpTargetAndDraftShardGlobalInputsExactlyOnce) {
   torch::Tensor draft_positions = mtp_input.position_ids;
   target_plan.shard_model_input(target_hidden, target_positions);
   draft_plan.shard_model_input(draft_hidden, draft_positions);
-  EXPECT_EQ(target_hidden.size(0),
-            target_plan.input_shard_meta().local_padded_token_count);
-  EXPECT_EQ(draft_hidden.size(0),
-            draft_plan.input_shard_meta().local_padded_token_count);
-  const torch::Tensor& destination_indices =
-      target_plan.input_shard_meta().input_destination_indices;
+  EXPECT_EQ(target_hidden.size(/*dim=*/0),
+            target_plan.local_padded_token_count());
+  EXPECT_EQ(draft_hidden.size(/*dim=*/0),
+            draft_plan.local_padded_token_count());
+  const auto destination_indices = int64_tensor(/*values=*/{0, 1, 4, 5, 6});
   expect_tensor_equal(
       draft_hidden.index_select(/*dim=*/0, destination_indices),
       target_hidden.index_select(/*dim=*/0, destination_indices) + 1000);

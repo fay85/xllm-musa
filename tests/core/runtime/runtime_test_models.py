@@ -94,8 +94,8 @@ class RuntimeTestModel(nn.Module):
         _TRACE.context_cache.index_fill_(0, slots.flatten().long(), 9)
         return hidden
 
-    def load_weights(self, state_dicts: Any, rank: int, size: int) -> None:
-        del state_dicts, rank, size
+    def load_weights(self, state_dicts: Any) -> None:
+        del state_dicts
 
     def adapt_weights_for_reference_model(self, path: str) -> None:
         del path
@@ -105,9 +105,6 @@ class RuntimeTestModel(nn.Module):
 
     def share_embed_tokens(self, target_model: nn.Module) -> None:
         del target_model
-
-    def has_dspark_confidence_head(self) -> bool:
-        return False
 
 
 class RuntimeTestExecutor:

@@ -1180,7 +1180,7 @@ class Qwen3OmniMoe_Thinker_ForConditionalGenerationImpl
     merge_modality_with_deepstacks("video|embedding", "video|mask");
     merge_modality_plain("audio|embedding", "audio|mask");
 
-    input_params.multimodal.deep_stacks = std::move(deepstack_input_embeds);
+    input_params.embedding.deep_stacks_ = std::move(deepstack_input_embeds);
     return inputs_embeds;
   }
 

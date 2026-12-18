@@ -275,7 +275,6 @@ std::optional<SwaReplayPlan> plan_swa_replay(const ModelInputParams& input,
     return std::nullopt;
   }
   const bool prefill = input.meta.batch_forward_type.no_decode() &&
-                       !input.is_spec_verify &&
                        !input.use_dflash_proposal_attention &&
                        input.meta.num_speculative_tokens == 0;
   const auto& parallel = input.parallel;
@@ -518,7 +517,8 @@ void compact_consumer_metadata(Csa2Context& shared,
 }
 
 bool uses_decode_attention(const ModelInputParams& input) {
-  return input.meta.batch_forward_type.is_decode() || input.is_spec_verify ||
+  return input.meta.batch_forward_type.is_decode() ||
+         input.has_verification_queries() ||
          input.use_dflash_proposal_attention;
 }
 

@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/kv_cache/kv_cache.h"
 #include "core/framework/kv_cache/kv_cache_utils.h"
 #include "core/framework/model/aux_hidden_capture.h"
@@ -48,16 +49,14 @@ limitations under the License.
 #include "core/framework/parallel_state/npu_dp_ep_padding.h"
 #include "core/framework/request/sequence.h"
 #include "core/framework/request/stopping_checker.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/framework/speculative/speculative_token_stats.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/npu/npu_lm_head_impl.h"
 #include "core/layers/npu/npu_word_embedding_impl.h"
+#include "core/layers/npu_torch/dcp_attention.h"
 #include "core/layers/npu_torch/qwen3_next_attention.h"
-#include "core/layers/npu_torch/qwen_dcp_attention.h"
 #include "core/runtime/acl_graph_executor_impl.h"
 #include "core/runtime/acl_graph_persistent_param.h"
 #include "core/runtime/base_executor_impl.h"
@@ -147,7 +146,7 @@ TEST(DeepseekV4MetadataInputTest, TypedBlockTablesSelectsByBlockType) {
             20);
 }
 
-TEST(QwenDcpAttentionMergeTest, IgnoresNonFiniteLseBeforeMax) {
+TEST(DcpAttentionMergeTest, IgnoresNonFiniteLseBeforeMax) {
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const float infinity = std::numeric_limits<float>::infinity();
   const torch::Tensor partial_outputs =
@@ -156,13 +155,11 @@ TEST(QwenDcpAttentionMergeTest, IgnoresNonFiniteLseBeforeMax) {
   const torch::Tensor partial_lse =
       torch::tensor({nan, infinity, 1000.0f}).reshape({3, 1, 1, 1});
 
-  const layer::detail::DcpAttentionResult result =
-      layer::detail::merge_dcp_attention_shards(partial_outputs, partial_lse);
+  const torch::Tensor result =
+      layer::merge_dcp_attention_shards(partial_outputs, partial_lse);
 
-  EXPECT_TRUE(torch::equal(result.output,
-                           torch::tensor({3.0f, 9.0f}).reshape({1, 1, 2})));
   EXPECT_TRUE(
-      torch::equal(result.lse, torch::tensor({1000.0f}).reshape({1, 1})));
+      torch::equal(result, partial_outputs.select(/*dim=*/0, /*index=*/2)));
 }
 
 TEST(QwenDcpKvHeadReplicaTest, AcceptsCompatibleReplicaGroup) {
@@ -1220,7 +1217,8 @@ TEST_F(Qwen35DecodeMaskTest, KvLengthsRefreshAcrossBucketReuse) {
   runtime::Options options;
   options.block_size(4).max_seqs_per_batch(16).max_tokens_per_batch(16);
 
-  npu::GraphPersistentParam persistent_param(args, device, options, true, true);
+  npu::GraphPersistentParam persistent_param(
+      args, device, options, /*is_hybrid_linear_attention=*/true);
   int32_t step = 0;
   for (int32_t batch_size : {12, 1, 16}) {
     SCOPED_TRACE(batch_size);
@@ -1289,7 +1287,6 @@ TEST(AclGraphPersistentParamTest, Qwen35DpDecodeClearsInactiveRankState) {
       args,
       device,
       options,
-      /*need_update_attn_mask=*/true,
       /*is_hybrid_linear_attention=*/true);
   const torch::Tensor tokens = torch::ones({1}, int_options);
   const torch::Tensor positions = torch::zeros({1}, int_options);
@@ -1377,8 +1374,7 @@ TEST(AclGraphPersistentParamTest, EmptyDpDecodePadsCumulativeQueryLengths) {
         .block_size(4)
         .max_seqs_per_batch(4)
         .max_tokens_per_batch(/*max_tokens_per_batch=*/4);
-    npu::GraphPersistentParam persistent_param(
-        args, device, options, /*need_update_attn_mask=*/false);
+    npu::GraphPersistentParam persistent_param(args, device, options);
     ModelInputParams params;
     params.meta.batch_forward_type = BatchForwardType::DECODE;
     params.parallel.dp_global_token_nums = {0, 1};
@@ -1437,7 +1433,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
       args,
       device,
       options,
-      /*need_update_attn_mask=*/false,
       /*is_hybrid_linear_attention=*/false);
   constexpr int64_t kValidateRows = 12;
   const torch::TensorOptions int_options =
@@ -1445,7 +1440,7 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
   const torch::Tensor tokens = torch::arange(kValidateRows, int_options);
   const torch::Tensor positions = torch::arange(kValidateRows, int_options);
   ModelInputParams params;
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = 1;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kValidateRows;
   params.attention.host.q_seq_lens.assign(kValidateRows, 1);
@@ -1509,14 +1504,13 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
       args,
       device,
       options,
-      /*need_update_attn_mask=*/false,
       /*is_hybrid_linear_attention=*/true);
   const torch::TensorOptions int_options =
       torch::dtype(torch::kInt).device(device);
   const torch::Tensor tokens = torch::arange(kActualNumTokens, int_options);
   const torch::Tensor positions = torch::arange(kActualNumTokens, int_options);
   ModelInputParams params;
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = kSpecWidth - 1;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = kNumSequences;
   params.meta.q_max_seq_len = kSpecWidth;
@@ -1539,7 +1533,6 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   params.linear_state_validity_mask.assign(kNumSequences, 1);
   // Hybrid spec verify consumes token-wise expanded metadata: one row per
   // (sequence, draft token) with kv_seq_lens growing inside each sequence.
-  params.graph.use_expanded_decode_for_spec_verify_attention = true;
   constexpr int64_t kKvLen = 20;
   std::vector<int32_t> expanded_kv_seq_lens_vec;
   expanded_kv_seq_lens_vec.reserve(kActualNumTokens);
@@ -1638,6 +1631,8 @@ TEST(AclGraphPersistentParamTest, ConfiguredDpEpPaddingFitsParallelAlignment) {
     params.meta.q_max_seq_len = 1;
     params.attention.host.q_seq_lens = {1};
     params.attention.host.kv_seq_lens = {8};
+    params.attention.device.kv_seq_lens =
+        torch::tensor(params.attention.host.kv_seq_lens, tensor_options);
     params.parallel.dp_global_token_nums = {1, 1};
     params.parallel.dp_ep_padding_data = padding.build();
     ASSERT_EQ(params.parallel.dp_ep_padding_data.ffn_padding_idx().size(0),
@@ -1650,7 +1645,6 @@ TEST(AclGraphPersistentParamTest, ConfiguredDpEpPaddingFitsParallelAlignment) {
         args,
         device,
         options,
-        /*need_update_attn_mask=*/false,
         /*is_hybrid_linear_attention=*/!is_moe,
         /*supports_mla_graph_kv_bucketing=*/false,
         /*graph_capture_sizes=*/{1});
@@ -1687,7 +1681,6 @@ TEST_F(AclGraphExecutorTest, ConfiguredEpOnlyIndicesMatchGraphWidth) {
       model_args_,
       *device_,
       options_,
-      /*need_update_attn_mask=*/true,
       /*is_hybrid_linear_attention=*/false,
       /*supports_mla_graph_kv_bucketing=*/false,
       /*graph_capture_sizes=*/{17});
@@ -1760,16 +1753,6 @@ TEST(DSparkWorkerInputTest, ScalesPaddedAndRawDpTokenCountsTogether) {
             (std::vector<int32_t>{10, 0, 20}));
   EXPECT_EQ(params.parallel.raw_dp_global_token_nums,
             (std::vector<int32_t>{5, 0, 15}));
-}
-
-TEST(SpeculativeOutputMetricsTest, CountsCommittedAndAcceptedTokensFromOutput) {
-  // Row 0 accepts two draft tokens; row 1 accepts all five.
-  const torch::Tensor tokens = torch::tensor(
-      {{10, 11, 12, -1, -1, -1}, {20, 21, 22, 23, 24, 25}}, torch::kInt32);
-  const auto stats = calculate_speculative_output_stats(tokens);
-
-  EXPECT_EQ(stats.committed_tokens, 9);
-  EXPECT_EQ(stats.accepted_per_position, (std::vector<int64_t>{2, 2, 1, 1, 1}));
 }
 
 TEST(SpeculativeWorkerDispatchTest, DecodeRequiresEveryDpRankToDecode) {

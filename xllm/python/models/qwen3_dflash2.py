@@ -24,7 +24,7 @@ states, and the QuaRot adaptation are inherited unchanged from DFlash.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -36,7 +36,7 @@ from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
 from xllm.python.model_executor.execution_context import ExecutionMetadataBuilder
 from xllm.python.model_executor.execution_pipeline import ExecutionPipeline
 from xllm.python.model_executor.runner import RunnerConfig
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
 from xllm.python.models.qwen3 import Qwen3DecoderLayer
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
@@ -53,7 +53,8 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
     dflash2_selector_top_k: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DFlash2Qwen3Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DFlash2Qwen3Config:
+        topology = d if parallel_config is None else parallel_config
         # Community DFlash2 checkpoints (incoai/GLM-5.3-DFlash2 and the
         # GLM-5.3-Flash pairing) nest the geometry under "dflash_config"
         # (block_size, conv_group_size, ...); our own exports use flat
@@ -64,7 +65,7 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
         if not isinstance(nested, dict):
             raise ValueError(f"dflash_config must be a dict when present, got {type(nested).__name__}")
 
-        base = DFlashQwen3Config.from_dict(cls._apply_swa_aliases(d, nested))
+        cfg = cast("DFlash2Qwen3Config", super().from_dict(cls._apply_swa_aliases(d, nested), topology))
 
         def pick(flat_key: str, nested_key: str) -> int:
             if flat_key in d:
@@ -72,15 +73,12 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
             return int(nested.get(nested_key, 0))
 
         if "num_speculative_tokens" not in d:
-            base.num_speculative_tokens = max(pick("dflash2_block_size", "block_size") - 1, 0)
-
-        return cls(
-            **base.__dict__,
-            dflash2_conv_group_size=pick("dflash2_conv_group_size", "conv_group_size"),
-            dflash2_conv_kernel_size=pick("dflash2_conv_kernel_size", "conv_kernel_size"),
-            dflash2_selector_rank=pick("dflash2_selector_rank", "selector_rank"),
-            dflash2_selector_top_k=pick("dflash2_selector_top_k", "selector_top_k"),
-        )
+            cfg.num_speculative_tokens = max(pick("dflash2_block_size", "block_size") - 1, 0)
+        cfg.dflash2_conv_group_size = pick("dflash2_conv_group_size", "conv_group_size")
+        cfg.dflash2_conv_kernel_size = pick("dflash2_conv_kernel_size", "conv_kernel_size")
+        cfg.dflash2_selector_rank = pick("dflash2_selector_rank", "selector_rank")
+        cfg.dflash2_selector_top_k = pick("dflash2_selector_top_k", "selector_top_k")
+        return cfg
 
     def _requires_explicit_sliding_layer_types(self) -> bool:
         return False
@@ -210,8 +208,12 @@ class DFlash2CandidateSelector(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if hidden_states.dim() != 3 or unary_logits.dim() != 3:
             raise ValueError("DFlash2 selector expects [batch, steps, *] inputs")
+        if hidden_states.shape[:2] != unary_logits.shape[:2]:
+            raise ValueError("DFlash2 selector hidden/logit geometry mismatch")
         if unary_logits.size(-1) != self.successor_codebook.size(0):
             raise ValueError("DFlash2 selector unary logits width does not match vocab_size")
+        if anchor_token_ids.shape != (hidden_states.size(0),):
+            raise ValueError("DFlash2 selector requires one anchor token per request")
 
         values, candidate_ids = torch.topk(unary_logits, self.top_k, dim=-1)
         values = values.to(torch.float32)
@@ -318,26 +320,25 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         # DFlash2DecoderLayer owns the non-causal block window.
         pass
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> ScopedWeightLoader:
-        all_weights = super().load_weights(state_dicts, tp_rank, tp_size)
+    def load_weights(self, all_weights: ScopedWeightLoader) -> None:
+        super().load_weights(all_weights)
         # Replicated selector codebooks + projection; loaded from the model root.
         selector = self.candidate_selector
         all_weights.load_tensor(selector.hidden_projection.weight, "candidate_selector.hidden_projection.weight")
         all_weights.load_tensor(selector.predecessor_codebook, "candidate_selector.predecessor_codebook")
         all_weights.load_tensor(selector.successor_codebook, "candidate_selector.successor_codebook")
-        return all_weights
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     config_cls = DFlash2Qwen3Config
     model_cls = DFlash2Qwen3Model
 
-    def __init__(self, config: dict[str, Any]) -> None:
-        super().__init__(config)
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        super().__init__(config, parallel_config=parallel_config)
         self._prefill_context_only = bool(config.get("enable_disagg_pd")) and config.get("instance_role") == "PREFILL"
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        super().load_weights(state_dicts, tp_rank, tp_size)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        super().load_weights(state_dicts)
         if self._prefill_context_only:
             # Prefill writes draft context with the fused K/V projections.
             # Proposal layers, selector and vocabulary are used only on Decode.

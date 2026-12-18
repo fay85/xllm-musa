@@ -19,8 +19,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/constraint/state_machine.h"
-#include "core/framework/sampling/json_object_grammar.h"
 
 namespace xllm {
 

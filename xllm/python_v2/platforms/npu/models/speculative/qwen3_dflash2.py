@@ -18,10 +18,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
-import torch.nn as nn
 
 from xllm.python_v2.model_executor.execution_context import can_execute_graph
 from xllm.python_v2.model_executor.model_input import ModelInput
@@ -187,10 +186,8 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
-        super().load_weights(state_dicts, tp_rank, tp_size)
+        super().load_weights(state_dicts)
 
         def lookup(name: str) -> torch.Tensor | None:
             for state in state_dicts:

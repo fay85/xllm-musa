@@ -17,11 +17,14 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
+#include "core/util/linalg.h"
 #include "kernels/ops_api.h"
 #include "xllm/core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
@@ -29,58 +32,10 @@ namespace xllm {
 namespace layer {
 namespace {
 
-inline bool is_power_of_two(int64_t n) { return n > 0 && ((n & (n - 1)) == 0); }
-
-torch::Tensor create_hadamard_matrix(int64_t n,
-                                     torch::Dtype dtype,
-                                     torch::Device device,
-                                     bool normalize) {
-  CHECK(is_power_of_two(n)) << "hadamard_matrix: n must be a power of two.";
-  auto options = torch::TensorOptions().dtype(dtype).device(device);
-  torch::Tensor matrix = torch::ones({1, 1}, options);
-  for (int64_t m = 1; m < n; m <<= 1) {
-    auto top = torch::cat({matrix, matrix}, 1);
-    auto bottom = torch::cat({matrix, -matrix}, 1);
-    matrix = torch::cat({top, bottom}, 0);
-  }
-  if (normalize) {
-    matrix = matrix / std::sqrt(static_cast<double>(n));
-  }
-  return matrix;
-}
-
-const torch::Tensor& get_hadamard_matrix(const AttentionMetadata& attn_metadata,
-                                         const torch::Tensor& fallback) {
-  if (attn_metadata.dsa_metadata != nullptr &&
-      attn_metadata.dsa_metadata->hadamard.defined()) {
-    return attn_metadata.dsa_metadata->hadamard;
-  }
-  return fallback;
-}
-
-torch::Tensor hadamard_transform_ref(const torch::Tensor& x,
-                                     const torch::Tensor& hadamard_matrix) {
-  auto x_shape = x.sizes();
-  int64_t dim = x.size(-1);
-  auto x2d = x.reshape({-1, dim});
-  int64_t dim_padded = hadamard_matrix.size(0);
-  if (dim != dim_padded) {
-    x2d = torch::nn::functional::pad(
-        x2d,
-        torch::nn::functional::PadFuncOptions({0, dim_padded - dim})
-            .mode(torch::kConstant)
-            .value(0));
-  }
-  auto out = torch::nn::functional::linear(x2d, hadamard_matrix);
-  using torch::indexing::Slice;
-  out = out.index({Slice(), Slice(0, dim)});
-  return out.reshape(x_shape);
-}
-
 torch::Tensor rotate_activation_with_hadamard(const torch::Tensor& x,
                                               const torch::Tensor& hadamard,
                                               double scale) {
-  auto out = hadamard_transform_ref(x, hadamard);
+  auto out = util::hadamard_transform(x, hadamard);
   if (scale != 1.0) {
     out = out * scale;
   }
@@ -247,29 +202,26 @@ DeepseekV4IndexerImpl::DeepseekV4IndexerImpl(
     double norm_eps,
     const QuantArgs& quant_args,
     const torch::TensorOptions& options)
-    : dim_(dim),
-      n_heads_(index_n_heads),
+    : n_heads_(index_n_heads),
       head_dim_(index_head_dim),
       rope_head_dim_(rope_head_dim),
       index_topk_(index_topk),
-      q_lora_rank_(q_lora_rank),
-      compress_ratio_(compress_ratio),
-      softmax_scale_(std::pow(static_cast<double>(index_head_dim), -0.5)) {
-  CHECK(dim_ > 0) << "DeepseekV4Indexer: dim must be > 0";
+      compress_ratio_(compress_ratio) {
+  CHECK(dim > 0) << "DeepseekV4Indexer: dim must be > 0";
   CHECK(n_heads_ > 0) << "DeepseekV4Indexer: index_n_heads must be > 0";
   CHECK(head_dim_ > 0) << "DeepseekV4Indexer: index_head_dim must be > 0";
-  CHECK(q_lora_rank_ > 0) << "DeepseekV4Indexer: q_lora_rank must be > 0";
+  CHECK(q_lora_rank > 0) << "DeepseekV4Indexer: q_lora_rank must be > 0";
   CHECK(compress_ratio_ > 0) << "DeepseekV4Indexer: compress_ratio must be > 0";
 
   wq_b_ = register_module("wq_b",
-                          ReplicatedLinear(q_lora_rank_,
+                          ReplicatedLinear(q_lora_rank,
                                            n_heads_ * head_dim_,
                                            /*bias=*/false,
                                            quant_args,
                                            options));
 
   weights_proj_ = register_module("weights_proj",
-                                  ReplicatedLinear(dim_,
+                                  ReplicatedLinear(dim,
                                                    n_heads_,
                                                    /*bias=*/false,
                                                    quant_args,
@@ -283,23 +235,16 @@ DeepseekV4IndexerImpl::DeepseekV4IndexerImpl(
                                            norm_eps,
                                            options));
 
-  indexer_softmax_mul_head_dim_sqrt_ =
-      softmax_scale_ * std::pow(static_cast<double>(n_heads_), -0.5);
-
   hadamard_scale_ = std::pow(static_cast<double>(head_dim_), -0.5);
-  index_head_dim_padded_ =
-      static_cast<int64_t>(std::pow(2, std::ceil(std::log2(head_dim_))));
-  hadamard_matrix_ = create_hadamard_matrix(index_head_dim_padded_,
-                                            options.dtype().toScalarType(),
-                                            options.device(),
-                                            /*normalize=*/false);
-}
-
-torch::Tensor DeepseekV4IndexerImpl::build_query(const torch::Tensor& qr) {
-  CHECK(qr.defined()) << "DeepseekV4Indexer::build_query: qr is undefined";
-  auto q = wq_b_->forward(qr);
-  q = q.view({q.size(0), n_heads_, head_dim_});
-  return q;
+  indexer_softmax_mul_head_dim_sqrt_ =
+      hadamard_scale_ * std::pow(static_cast<double>(n_heads_), /*exp=*/-0.5);
+  const auto padded_head_dim =
+      static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(head_dim_)));
+  hadamard_matrix_ =
+      util::create_hadamard_matrix(padded_head_dim,
+                                   options.dtype().toScalarType(),
+                                   options.device(),
+                                   /*normalize=*/false);
 }
 
 torch::Tensor DeepseekV4IndexerImpl::build_query(
@@ -317,65 +262,10 @@ torch::Tensor DeepseekV4IndexerImpl::build_query(
     params.bias = wq_b_->bias();
     params.output_dtype = wq_b_->output_dtype();
     auto q = xllm::kernel::quant_matmul(params);
-    return q.view({q.size(0), n_heads_, head_dim_});
+    return q.view({q.size(/*dim=*/0), n_heads_, head_dim_});
   }
-  return build_query(qr);
-}
-
-torch::Tensor DeepseekV4IndexerImpl::build_weights(const torch::Tensor& x) {
-  CHECK(x.defined()) << "DeepseekV4Indexer::build_weights: x is undefined";
-  return weights_proj_->forward(x) * indexer_softmax_mul_head_dim_sqrt_;
-}
-
-torch::Tensor DeepseekV4IndexerImpl::compress_kv(
-    const torch::Tensor& x,
-    const AttentionMetadata& attn_metadata,
-    const std::optional<torch::Tensor>& compressed_cos,
-    const std::optional<torch::Tensor>& compressed_sin,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    std::tuple<torch::Tensor, torch::Tensor>* compressor_states,
-    std::tuple<torch::Tensor, torch::Tensor>* compressor_block_tables) {
-  CHECK(x.defined()) << "DeepseekV4Indexer::compress_kv: x is undefined";
-  CHECK(compressor_)
-      << "DeepseekV4Indexer::compress_kv: compressor is not initialized";
-  CHECK(compressor_states != nullptr)
-      << "DeepseekV4Indexer::compress_kv: compressor_states is required";
-  CHECK(compressor_block_tables != nullptr)
-      << "DeepseekV4Indexer::compress_kv: compressor_block_tables is required";
-  CHECK(compressed_cos.has_value())
-      << "DeepseekV4Indexer::compress_kv: compressed_cos is required";
-  CHECK(compressed_sin.has_value())
-      << "DeepseekV4Indexer::compress_kv: compressed_sin is required";
-  CHECK(actual_seq_lengths_query.has_value())
-      << "DeepseekV4Indexer::compress_kv: actual_seq_lengths_query is required";
-  CHECK(attn_metadata.dsa_metadata != nullptr)
-      << "DeepseekV4Indexer::compress_kv: dsa_metadata is required";
-  CHECK(attn_metadata.dsa_metadata->start_pos.defined())
-      << "DeepseekV4Indexer::compress_kv: dsa_metadata.start_pos is required";
-
-  auto dsa_metadata = DSAMetadata{};
-  dsa_metadata.start_pos = attn_metadata.dsa_metadata->start_pos;
-
-  auto hidden_states = x;
-  auto compressed_sin_view = compressed_sin.value();
-  auto compressed_cos_view = compressed_cos.value();
-  auto actual_q_lens = actual_seq_lengths_query.value();
-
-  return compressor_->forward(dsa_metadata,
-                              hidden_states,
-                              *compressor_states,
-                              *compressor_block_tables,
-                              compressed_sin_view,
-                              compressed_cos_view,
-                              actual_q_lens);
-}
-
-std::tuple<torch::Tensor, torch::Tensor> DeepseekV4IndexerImpl::forward(
-    const torch::Tensor& x,
-    const torch::Tensor& qr) {
-  auto q = build_query(qr);
-  auto weights = build_weights(x);
-  return {q, weights};
+  auto q = wq_b_->forward(qr);
+  return q.view({q.size(/*dim=*/0), n_heads_, head_dim_});
 }
 
 torch::Tensor DeepseekV4IndexerImpl::select_qli(
@@ -383,24 +273,34 @@ torch::Tensor DeepseekV4IndexerImpl::select_qli(
     const torch::Tensor& qr,
     const std::optional<torch::Tensor>& qr_pertoken_scale,
     torch::Tensor& index_cache,
-    torch::Tensor* quant_index_cache,
-    const AttentionMetadata& attn_metadata,
+    torch::Tensor& index_cache_scale,
+    const DSAMetadata& attn_metadata,
+    const torch::Tensor& block_table,
+    const torch::Tensor& slot_mapping,
     const std::optional<torch::Tensor>& cos,
     const std::optional<torch::Tensor>& sin,
-    const std::optional<torch::Tensor>& compressed_cos,
-    const std::optional<torch::Tensor>& compressed_sin,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    const std::optional<torch::Tensor>& actual_seq_lengths_key,
-    const std::optional<torch::Tensor>& qli_metadata,
-    bool with_prefill,
-    std::tuple<torch::Tensor, torch::Tensor>* compressor_states,
-    std::tuple<torch::Tensor, torch::Tensor>* compressor_block_tables,
+    torch::Tensor qli_metadata,
+    std::tuple<torch::Tensor, torch::Tensor>& compressor_states,
+    std::tuple<torch::Tensor, torch::Tensor>& compressor_block_tables,
     const torch::Tensor& x_kv,
     const std::optional<torch::Tensor>& x_kv_cu_seq_lens) {
   CHECK(index_cache.defined())
       << "DeepseekV4Indexer::select_qli: index_cache is undefined";
 
-  (void)with_prefill;
+  const bool cp_split_inputs = x_kv.defined();
+  if (cp_split_inputs) {
+    CHECK(x_kv_cu_seq_lens.has_value() && x_kv_cu_seq_lens->defined())
+        << "DeepseekV4Indexer::select_qli: x_kv requires x_kv_cu_seq_lens";
+  }
+  auto compress_cu_seqlens = cp_split_inputs
+                                 ? *x_kv_cu_seq_lens
+                                 : attn_metadata.actual_seq_lengths_query;
+  CHECK(x.defined());
+  CHECK(compressor_);
+  CHECK(attn_metadata.actual_seq_lengths_query.defined());
+  CHECK(attn_metadata.actual_seq_lengths_kv.defined());
+  CHECK(attn_metadata.start_pos.defined());
+
   auto q = build_query(qr, qr_pertoken_scale);
   if (cos.has_value() && sin.has_value()) {
     const int64_t rope_start_dim =
@@ -408,92 +308,44 @@ torch::Tensor DeepseekV4IndexerImpl::select_qli(
     q = apply_partial_rope(
         q, rope_start_dim, rope_head_dim_, cos.value(), sin.value());
   }
-  auto hadamard = get_hadamard_matrix(attn_metadata, hadamard_matrix_);
+  const auto& hadamard = attn_metadata.hadamard.defined()
+                             ? attn_metadata.hadamard
+                             : hadamard_matrix_;
   q = rotate_activation_with_hadamard(q, hadamard, hadamard_scale_);
-
-  // The index cache must cover every token so that top-k indices and the sparse
-  // attention block-table addressing share one global compressed coordinate
-  // space. Under CP, x_kv holds the global-ordered hidden; x stays local so
-  // build_weights() below keeps one weight row per local query.
-  const bool cp_split_inputs = x_kv.defined();
-  const torch::Tensor& kv_source = cp_split_inputs ? x_kv : x;
-  // The cu_seqlens must count the rows of the tensor it is paired with, in the
-  // compressor's (batch+1,) leading-zero cumulative layout. x_kv holds the
-  // gathered query rows of every CP rank, so it pairs with the global query
-  // cumsum -- not with actual_seq_lengths_query, which the model localized to
-  // this rank's shard, and not with actual_seq_lengths_key, which is
-  // per-sequence rather than cumulative. Feeding either of those makes the
-  // kernel's tiling read past the end and launch with blockDim == 0.
-  if (cp_split_inputs) {
-    CHECK(x_kv_cu_seq_lens.has_value() && x_kv_cu_seq_lens->defined())
-        << "DeepseekV4Indexer::select_qli: x_kv requires x_kv_cu_seq_lens";
-  }
-  const std::optional<torch::Tensor>& compress_cu_seqlens =
-      cp_split_inputs ? x_kv_cu_seq_lens : actual_seq_lengths_query;
-  auto kv = compress_kv(kv_source,
-                        attn_metadata,
-                        compressed_cos,
-                        compressed_sin,
-                        compress_cu_seqlens,
-                        compressor_states,
-                        compressor_block_tables);
-  if (kv.numel() > 0) {
-    kv = rotate_activation_with_hadamard(kv, hadamard, hadamard_scale_);
-  }
-
-  auto weights = build_weights(x);
+  auto hidden_states = cp_split_inputs ? x_kv : x;
+  auto compressed_sin = attn_metadata.c4_sin;
+  auto compressed_cos = attn_metadata.c4_cos;
+  auto kv = compressor_->forward(attn_metadata,
+                                 hidden_states,
+                                 compressor_states,
+                                 compressor_block_tables,
+                                 compressed_sin,
+                                 compressed_cos,
+                                 compress_cu_seqlens);
+  auto weights = weights_proj_->forward(x) * indexer_softmax_mul_head_dim_sqrt_;
   auto [q_quant, q_scale] = dynamic_quant_int8(q);
   q_scale = q_scale.to(torch::kFloat16);
-  torch::Tensor kv_quant;
-  torch::Tensor kv_scale;
   if (kv.numel() > 0) {
-    std::tie(kv_quant, kv_scale) = dynamic_quant_int8(kv);
-    kv_scale = kv_scale.unsqueeze(-1);
-    kv_scale = kv_scale.to(torch::kFloat16);
-  }
-
-  if (kv.numel() > 0) {
+    kv = rotate_activation_with_hadamard(kv, hadamard, hadamard_scale_);
+    auto [kv_quant, kv_scale] = dynamic_quant_int8(kv);
+    kv_scale = kv_scale.unsqueeze(/*dim=*/-1).to(/*dtype=*/torch::kFloat16);
     torch::Tensor kv_quant_2d =
         kv_quant.reshape({-1, kv_quant.size(kv_quant.dim() - 1)});
     SlotScatterPlan scatter_plan = prepare_slot_scatter_plan(
-        attn_metadata.slot_mapping, kv_quant_2d.size(0), index_cache.device());
+        slot_mapping, kv_quant_2d.size(/*dim=*/0), index_cache.device());
     scatter_rows_by_prepared_slot(index_cache, scatter_plan, kv_quant);
-    if (quant_index_cache != nullptr && quant_index_cache->defined()) {
-      scatter_rows_by_prepared_slot(*quant_index_cache, scatter_plan, kv_scale);
+    if (index_cache_scale.defined()) {
+      scatter_rows_by_prepared_slot(index_cache_scale, scatter_plan, kv_scale);
     }
   }
 
-  torch::Tensor query_seq_lens;
-  if (actual_seq_lengths_query.has_value()) {
-    auto query_cu_seq_lens = actual_seq_lengths_query.value();
-    query_seq_lens =
-        (query_cu_seq_lens.dim() > 0 && query_cu_seq_lens.size(0) > 1)
-            ? query_cu_seq_lens.slice(0, 1, query_cu_seq_lens.size(0))
-            : query_cu_seq_lens;
-  } else if (attn_metadata.q_seq_lens.defined()) {
-    query_seq_lens = attn_metadata.q_seq_lens;
-  } else if (attn_metadata.q_cu_seq_lens.defined() &&
-             attn_metadata.q_cu_seq_lens.dim() > 0 &&
-             attn_metadata.q_cu_seq_lens.size(0) > 1) {
-    query_seq_lens = attn_metadata.q_cu_seq_lens.slice(
-        0, 1, attn_metadata.q_cu_seq_lens.size(0));
-  } else {
-    query_seq_lens = attn_metadata.kv_seq_lens;
+  auto query_seq_lens = attn_metadata.actual_seq_lengths_query;
+  if (query_seq_lens.dim() > 0 && query_seq_lens.size(/*dim=*/0) > 1) {
+    query_seq_lens = query_seq_lens.slice(/*dim=*/0, /*start=*/1);
   }
-
-  torch::Tensor key_seq_lens = actual_seq_lengths_key.has_value()
-                                   ? actual_seq_lengths_key.value()
-                                   : attn_metadata.kv_seq_lens;
-  if (!key_seq_lens.defined() && attn_metadata.kv_cu_seq_lens.defined() &&
-      attn_metadata.kv_cu_seq_lens.dim() > 0 &&
-      attn_metadata.kv_cu_seq_lens.size(0) > 1) {
-    auto kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens;
-    key_seq_lens = kv_cu_seq_lens.slice(0, 1, kv_cu_seq_lens.size(0));
-  }
-
   torch::Tensor key_dequant_scale;
-  if (quant_index_cache != nullptr && quant_index_cache->defined()) {
-    key_dequant_scale = *quant_index_cache;
+  if (index_cache_scale.defined()) {
+    key_dequant_scale = index_cache_scale;
   } else {
     auto scale_sizes = index_cache.sizes().vec();
     CHECK(!scale_sizes.empty())
@@ -503,11 +355,6 @@ torch::Tensor DeepseekV4IndexerImpl::select_qli(
                                     torch::TensorOptions()
                                         .dtype(torch::kFloat16)
                                         .device(index_cache.device()));
-  }
-
-  c10::optional<torch::Tensor> metadata_opt = c10::nullopt;
-  if (qli_metadata.has_value() && qli_metadata.value().defined()) {
-    metadata_opt = qli_metadata.value();
   }
 
   xllm::kernel::QuantLightningIndexerParams qli_params;
@@ -521,10 +368,9 @@ torch::Tensor DeepseekV4IndexerImpl::select_qli(
   qli_params.actual_seq_lengths_query =
       c10::optional<torch::Tensor>(query_seq_lens);
   qli_params.actual_seq_lengths_key =
-      c10::optional<torch::Tensor>(key_seq_lens);
-  qli_params.block_table =
-      c10::optional<torch::Tensor>(attn_metadata.block_table);
-  qli_params.metadata = metadata_opt;
+      c10::optional<torch::Tensor>(attn_metadata.actual_seq_lengths_kv);
+  qli_params.block_table = c10::optional<torch::Tensor>(block_table);
+  qli_params.metadata = std::move(qli_metadata);
   qli_params.layout_query = "TND";
   qli_params.layout_key = "PA_BSND";
   qli_params.sparse_count = index_topk_;
@@ -534,52 +380,7 @@ torch::Tensor DeepseekV4IndexerImpl::select_qli(
   qli_params.cmp_ratio = compress_ratio_;
   qli_params.return_value = false;
 
-  auto [topk_indices, sparse_values] =
-      xllm::kernel::quant_lightning_indexer(qli_params);
-  (void)sparse_values;
-
-  (void)key_seq_lens;
-  return topk_indices;
-}
-
-torch::Tensor DeepseekV4IndexerImpl::select_qli(
-    const torch::Tensor& x,
-    const torch::Tensor& qr,
-    const std::optional<torch::Tensor>& qr_pertoken_scale,
-    torch::Tensor& index_cache,
-    const AttentionMetadata& attn_metadata,
-    const std::optional<torch::Tensor>& cos,
-    const std::optional<torch::Tensor>& sin,
-    const std::optional<torch::Tensor>& compressed_cos,
-    const std::optional<torch::Tensor>& compressed_sin,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    const std::optional<torch::Tensor>& actual_seq_lengths_key,
-    const std::optional<torch::Tensor>& qli_metadata,
-    bool with_prefill,
-    std::tuple<torch::Tensor, torch::Tensor>* compressor_states,
-    std::tuple<torch::Tensor, torch::Tensor>* compressor_block_tables,
-    const torch::Tensor& x_kv,
-    const std::optional<torch::Tensor>& x_kv_cu_seq_lens) {
-  // Must forward x_kv and its cu_seqlens, otherwise callers using this overload
-  // would silently lose CP and write a partial index cache.
-  return select_qli(x,
-                    qr,
-                    qr_pertoken_scale,
-                    index_cache,
-                    /*quant_index_cache=*/nullptr,
-                    attn_metadata,
-                    cos,
-                    sin,
-                    compressed_cos,
-                    compressed_sin,
-                    actual_seq_lengths_query,
-                    actual_seq_lengths_key,
-                    qli_metadata,
-                    with_prefill,
-                    compressor_states,
-                    compressor_block_tables,
-                    x_kv,
-                    x_kv_cu_seq_lens);
+  return std::get<0>(xllm::kernel::quant_lightning_indexer(qli_params));
 }
 
 void DeepseekV4IndexerImpl::load_state_dict(const StateDict& state_dict) {

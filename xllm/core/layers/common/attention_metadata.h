@@ -44,7 +44,6 @@ class GraphEagerContext;
 namespace xllm::layer {
 
 struct ExpandedDecodeMetadata {
-  bool enabled = false;
   torch::Tensor kv_seq_lens;
   torch::Tensor block_table;
   torch::Tensor paged_kv_indptr;
@@ -68,7 +67,6 @@ struct KPoolBatchMetadata {
 #if defined(USE_NPU)
 struct MegaGdnPrefillIndicesKey {
   torch::Device device;
-  int64_t batch_size;
   int64_t num_slots;
   int64_t checkpoint_stride;
   std::vector<int32_t> linear_state_ids;
@@ -82,7 +80,6 @@ struct MegaGdnPrefillIndicesCache {
   torch::Tensor ssm_read;
   torch::Tensor ssm_write;
   MegaGdnPrefillIndicesKey key;
-  int64_t device_tensor_materializations;
 };
 #endif
 #if defined(USE_CUDA)
@@ -162,8 +159,7 @@ struct AttentionMetadata {
   // Spec-verify ACL graph can run full attention as expanded decode while GDN
   // layers keep the original spec-verify metadata.
   ExpandedDecodeMetadata expanded_decode;
-  // Shared by NPU ACL graph and MUSA FlashInfer expanded-decode routing.
-  bool is_spec_verify = false;
+  int32_t num_speculative_tokens = 0;
   // DFlash-family proposal attention mode for this batch. Distinct from target
   // spec-verify; false means the ordinary attention path.
   bool use_dflash_proposal_attention = false;
@@ -265,5 +261,9 @@ struct AttentionMetadata {
   std::vector<int64_t> kv_seq_lens_host_vec;
 #endif
 };
+
+inline bool has_verification_queries(const AttentionMetadata& metadata) {
+  return metadata.num_speculative_tokens > 0 && metadata.is_chunked_prefill;
+}
 
 }  // namespace xllm::layer

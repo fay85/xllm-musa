@@ -182,7 +182,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
         !input_params.meta.batch_forward_type.is_decode()) {
       attn_mask = attn_mask_.get_attn_mask(512, dtype_, device_);
     } else if (input_params.meta.batch_forward_type.is_prefill() ||
-               input_params.meta.batch_forward_type.is_chunked_prefill()) {
+               uses_chunked_prefill_attention(input_params)) {
       attn_mask = attn_mask_.get_attn_mask(128, dtype_, device_);
     } else if (num_speculative_tokens_ > 0) {
       // TODO :the judgement of gen_free_mask need more check

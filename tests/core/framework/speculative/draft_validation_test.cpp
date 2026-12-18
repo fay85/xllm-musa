@@ -20,7 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/constraint/builtin_json_machine.h"
-#include "core/framework/sampling/json_object_grammar.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "tests/core/framework/constraint/builtin_state_test_utils.h"
 
 namespace xllm {

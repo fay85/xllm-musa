@@ -122,7 +122,7 @@ TEST(BatchTransportTest, PackedMediaIdentity) {
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000016ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000017ULL);
   proto::ForwardInput envelope;
   *envelope.mutable_packed_input() = packed;
   proto::ForwardInput received;
@@ -240,12 +240,13 @@ TEST(BatchTransportTest, MultimodalPreviewMatchesMaterializedPayloadSize) {
   real.input_params.multimodal.mm_data.batch(multimodal);
   const auto placeholder =
       preview.input_params.multimodal.mm_data.get<torch::Tensor>(
-          "pixel_values");
+          /*key=*/"pixel_values");
   ASSERT_TRUE(placeholder.has_value());
   EXPECT_EQ(placeholder->device().type(), torch::kMeta);
   EXPECT_EQ(placeholder->numel(), 18);
   const auto materialized =
-      real.input_params.multimodal.mm_data.get<torch::Tensor>("pixel_values");
+      real.input_params.multimodal.mm_data.get<torch::Tensor>(
+          /*key=*/"pixel_values");
   ASSERT_TRUE(materialized.has_value());
   EXPECT_TRUE(torch::equal(*materialized, torch::cat({first, second})));
   proto::PackedForwardInput packed;
@@ -270,10 +271,11 @@ TEST(BatchTransportTest, MultimodalPreviewPreservesNonconcatenatedLayout) {
     ForwardInput preview;
     ForwardInput real;
     preview.input_params.multimodal.mm_data.batch(
-        multimodal, /*materialize_tensors=*/false);
+        multimodal,
+        /*materialize_tensors=*/false);
     real.input_params.multimodal.mm_data.batch(multimodal);
-    const auto& value =
-        preview.input_params.multimodal.mm_data.data().at("pixel_values");
+    const auto& value = preview.input_params.multimodal.mm_data.data().at(
+        /*key=*/"pixel_values");
     ASSERT_TRUE(std::holds_alternative<std::vector<torch::Tensor>>(value));
     EXPECT_EQ(std::get<std::vector<torch::Tensor>>(value).size(), 2);
     EXPECT_EQ(ForwardSharedMemoryManager::input_size(preview),
@@ -462,7 +464,8 @@ TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
   batch.add(&text, 2);
   batch.add(&image, 4);
   ModelArgs args;
-  auto candidate = batch.prepare_forward_input_candidate(args, nullptr);
+  auto candidate =
+      batch.prepare_forward_input_candidate(args, /*thread_pool=*/nullptr);
   const auto input = batch.commit_forward_input(std::move(candidate));
   EXPECT_EQ(input.input_params.embedding.request_ids,
             (std::vector<std::string>{"text", "image"}));
@@ -514,7 +517,8 @@ TEST(BatchTransportTest,
   batch.set_host_restore_blocks({restore});
   ModelArgs args;
   args.rope_scaling_rope_type("mrope");
-  auto candidate = batch.prepare_forward_input_candidate(args, nullptr);
+  auto candidate =
+      batch.prepare_forward_input_candidate(args, /*thread_pool=*/nullptr);
   const auto& before = sequence.mm_data().items<MMItemVec>().front().state();
   EXPECT_EQ(before.seq_index(), 77);
   EXPECT_EQ(before.schedule_data().start_pos, 0);
@@ -528,7 +532,7 @@ TEST(BatchTransportTest,
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 0);
   const auto pixel_values =
       candidate.input().input_params.multimodal.mm_data.get<torch::Tensor>(
-          "pixel_values");
+          /*key=*/"pixel_values");
   ASSERT_TRUE(pixel_values.has_value());
   EXPECT_EQ(pixel_values->device().type(), torch::kMeta);
   const uint64_t size =
@@ -550,9 +554,10 @@ TEST(BatchTransportTest,
   EXPECT_EQ(second_after.token_pos().offset, 4);
   EXPECT_EQ(second_after.schedule_data().start_pos, 0);
   EXPECT_EQ(second_after.schedule_data().end_pos, 2);
-  EXPECT_TRUE(torch::equal(
-      *input.input_params.multimodal.mm_data.get<torch::Tensor>("pixel_values"),
-      torch::ones({4, 3})));
+  EXPECT_TRUE(
+      torch::equal(*input.input_params.multimodal.mm_data.get<torch::Tensor>(
+                       /*key=*/"pixel_values"),
+                   torch::ones(/*size=*/{4, 3})));
   Batch preview_batch = batch;
   auto prepared = preview_batch.prepare_forward_input_candidate(args, nullptr);
   EXPECT_FALSE(prepared.input().input_params.has_host_restore());

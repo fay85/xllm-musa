@@ -25,15 +25,15 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Callable
+from collections.abc import Mapping, Sequence
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from scripts.logger import logger
 from xllm.python.layers import ColumnParallelLinear
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, load_causal_lm_weights
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike, load_causal_lm_weights
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.multimodal import (
     EncoderOutputs,
@@ -406,7 +406,10 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
 
     cache_multimodal_embeddings = False
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
 
         # Constructor-local tower config from the flat ModelArgs dict.
@@ -419,9 +422,9 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
             "pe_maxlen": int(config.get("mm_audio_pe_maxlen", 5000)),
             "downsample_rate": int(config.get("mm_audio_downsample_rate", 2)),
         }
-        self.text_cfg = Qwen2Config.from_dict(config)
+        self.text_cfg = Qwen2Config.from_dict(config, topology)
 
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.dtype = dtype
         self.device = device
@@ -662,15 +665,13 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
     # ------------------------------------------------------------------
     def load_weights(
         self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
+        state_dicts: Sequence[StateDictLike],
     ) -> None:
         self._load_encoder_weights(state_dicts)
         if self.ctc_enable:
             self._load_ctc_weights(state_dicts)
         # LLM subtree via the shared causal-LM loader.
-        ctx = ParallelLoadContext(tp_rank, tp_size)
+        ctx = ParallelLoadContext(self.text_cfg.tp_rank, self.text_cfg.tp_size)
         llm_weights = ScopedWeightLoader(state_dicts, src_prefixes=("llm.model.", "llm.", "model.", ""))
         load_causal_lm_weights(
             self.model,
@@ -680,13 +681,15 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
         )
 
-    def _find(self, state_dicts: list, name: str):
+    def _find(self, state_dicts: Sequence[StateDictLike], name: str) -> torch.Tensor | None:
         for sd in state_dicts:
             if sd.has(name):
                 return sd.get_tensor(name)
         return None
 
-    def _load_replicated(self, module: nn.Module, state_dicts: list, key_fn: Callable[[str], str]) -> None:
+    def _load_replicated(
+        self, module: nn.Module, state_dicts: Sequence[StateDictLike], key_fn: Callable[[str], str]
+    ) -> None:
         """Load every param of ``module`` from a replicated (non-TP) checkpoint
         namespace. ``key_fn(param_name)`` maps a module parameter name to its
         checkpoint key. ``copy_`` streams the H2D transfer and dtype cast in
@@ -698,7 +701,7 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
             assert tensor is not None, f"checkpoint tensor not found: {key}"
             param.data.copy_(tensor)
 
-    def _load_encoder_weights(self, state_dicts: list) -> None:
+    def _load_encoder_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load ``encoder.*`` + ``encoder_projector.*`` (replicated, no TP)."""
 
         # funasr Sequential names -> semantic module names (vLLM WeightsMapper).
@@ -714,7 +717,7 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
         self._load_replicated(self.encoder, state_dicts, ckpt_key)
         self._load_replicated(self.encoder_projector, state_dicts, lambda n: "encoder_projector." + n)
 
-    def _load_ctc_weights(self, state_dicts: list) -> None:
+    def _load_ctc_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Construct + load the optional CTC head from ``ctc_lo.*``.
 
         Both dimensions come from the checkpoint: config.json has no CTC

@@ -811,7 +811,8 @@ TEST(BatchInputBuilderTest, V41EngramHistoryComesFromRequestBeforeKvAdvance) {
                               0,
                               &args,
                               BatchForwardType::PREFILL);
-    const ForwardInput input = builder.build_forward_input(1, 0);
+    const ForwardInput input = builder.build_forward_input(
+        /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
     EXPECT_EQ(input.input_params.embedding.engram_lookback_token_ids,
               engram_enabled ? (std::vector<int32_t>{-1, -1, 24, 23})
                              : std::vector<int32_t>{});
@@ -2115,8 +2116,6 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
       .scatter_(/*dim=*/1, bonus_token_ids, /*value=*/20.0F);
   SamplingParameters rejection_params;
   rejection_params.sampling_mode = SamplingMode::GREEDY;
-  rejection_params.selected_token_idxes = torch::arange(/*end=*/12);
-  rejection_params.sample_idxes = rejection_params.selected_token_idxes;
   const SampleOutput accepted_output =
       rejection_sample(rejection_params,
                        draft_token_ids,
@@ -3180,7 +3179,8 @@ TEST(BatchTest, DecodeEngramHistorySkipsInvalidSwaPlaceholder) {
                             1,
                             &args,
                             BatchForwardType::DECODE);
-  const ForwardInput input = builder.build_forward_input(1, 0);
+  const ForwardInput input = builder.build_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
   EXPECT_TRUE(input.input_params.embedding.engram_history.empty());
 }
 
@@ -3274,8 +3274,11 @@ TEST_P(LinearBatchLifetimeTest, BatchRetainsReadAndWriteSlotsUntilRetirement) {
   batch->add(&sequence, 4);
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
-  ForwardInput input = GetParam() ? batch->prepare_forward_input(args, nullptr)
-                                  : batch->prepare_forward_input(0, 0, args);
+  ForwardInput input =
+      GetParam()
+          ? batch->prepare_forward_input(args, /*thread_pool=*/nullptr)
+          : batch->prepare_forward_input(
+                /*num_decoding_tokens=*/0, /*min_decoding_batch_size=*/0, args);
   ASSERT_EQ(input.input_params.embedding.linear_state_read_ids.size(), 1u);
   EXPECT_NE(input.input_params.embedding.linear_state_read_ids.front(),
             input.input_params.embedding.linear_state_ids.front());
@@ -3367,7 +3370,8 @@ TEST(BatchTest, ColdPrefillResetsButShortPromptDecodeDoesNotReset) {
   args.model_type("qwen3_5").layer_types({"linear_attention"});
   Batch prefill;
   prefill.add(&sequence, 3);
-  ForwardInput prefill_input = prefill.prepare_forward_input(0, 0, args);
+  ForwardInput prefill_input = prefill.prepare_forward_input(
+      /*num_decoding_tokens=*/0, /*min_decoding_batch_size=*/0, args);
   ASSERT_EQ(prefill_input.input_params.embedding.linear_state_read_ids.size(),
             1u);
   EXPECT_EQ(
@@ -3378,7 +3382,8 @@ TEST(BatchTest, ColdPrefillResetsButShortPromptDecodeDoesNotReset) {
   sequence.append_token(4);
   Batch decode;
   decode.add(&sequence, 1);
-  ForwardInput decode_input = decode.prepare_forward_input(1, 0, args);
+  ForwardInput decode_input = decode.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, args);
   ASSERT_EQ(decode_input.input_params.embedding.linear_state_read_ids.size(),
             1u);
   EXPECT_EQ(
@@ -3405,7 +3410,8 @@ TEST(BatchTest, DecodeDestinationIsHeldBySequenceAndBatch) {
   batch->add(&sequence, 1);
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
-  ForwardInput input = batch->prepare_forward_input(1, 0, args);
+  ForwardInput input = batch->prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, args);
   ASSERT_EQ(input.input_params.embedding.linear_state_read_ids.size(), 1u);
   EXPECT_EQ(input.input_params.embedding.linear_state_ids.front(), output_id);
   EXPECT_TRUE(manager.allocate(1).empty());
@@ -3472,7 +3478,8 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch second;
   second.add(&sequence, 1);
-  ForwardInput second_input = second.prepare_forward_input(1, 0, args);
+  ForwardInput second_input = second.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, args);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(second_input.input_params.embedding.linear_state_read_ids.front(),
             first_output_id);
@@ -3501,7 +3508,8 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch third;
   third.add(&sequence, 1);
-  ForwardInput third_input = third.prepare_forward_input(1, 0, args);
+  ForwardInput third_input = third.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, args);
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(third_input.input_params.embedding.linear_state_read_ids.front(),
             source_id);
@@ -4751,7 +4759,8 @@ TEST(BatchTest, DPBalanceShufflePreservesSequenceAndBudgetAlignment) {
     batch.add(sequence, /*allowed_max_token=*/index + 1);
   }
   ModelArgs args;
-  const ForwardInput input = batch.prepare_forward_input(args, nullptr);
+  const ForwardInput input =
+      batch.prepare_forward_input(args, /*thread_pool=*/nullptr);
   const std::vector<Sequence*> ordered = batch.get_sequences();
   ASSERT_EQ(ordered.size(), sequences.size());
   EXPECT_EQ(ordered[48], sequences[0].get());

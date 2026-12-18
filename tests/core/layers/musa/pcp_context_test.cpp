@@ -197,7 +197,8 @@ TEST(MusaPcpContextTest, NoContextWhenNotPcpPrefill) {
 
   // Spec verify.
   AttentionMetadata spec = m;
-  spec.is_spec_verify = true;
+  spec.is_chunked_prefill = true;
+  spec.num_speculative_tokens = 1;
   std::optional<Context> spec_ctx;
   build_context(spec, a, kRows, &spec_ctx);
   EXPECT_FALSE(spec_ctx.has_value());

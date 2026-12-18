@@ -30,6 +30,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/common/global_flags.h"
 #include "core/common/health_check_manager.h"
 #include "core/distributed_runtime/dist_manager.h"
 #include "core/distributed_runtime/engine.h"
@@ -53,6 +54,25 @@ limitations under the License.
 #include "runtime/worker_client.h"
 
 namespace xllm {
+
+void prepare_engine_launch(const runtime::Options& options) {
+  const auto& address = options.master_node_addr();
+  CHECK(address && !address->empty()) << "Set --master_node_addr";
+  CHECK_GT(options.dp_size(), 0);
+  CHECK_GT(options.cp_size(), 0);
+  const auto& devices = options.devices();
+  CHECK(!devices.empty()) << "At least one device is required";
+  CHECK(!devices.front().is_cpu()) << "CPU device is not supported";
+  for (const auto& device : devices) {
+    CHECK_EQ(device.type(), devices.front().type())
+        << "All devices should be the same type";
+  }
+#if defined(USE_NPU)
+  FLAGS_enable_atb_comm_multiprocess =
+      options.enable_offline_inference() || options.nnodes() > 1;
+#endif
+}
+
 namespace {
 
 template <typename Operation>

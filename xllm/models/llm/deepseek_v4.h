@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -46,6 +47,7 @@ limitations under the License.
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/deepseek_v4_decoder_layer.h"
 #include "core/platform/platform.h"
+#include "core/util/linalg.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/utils.h"
 #include "layers/npu/deepseek_v4_rotary_embedding.h"
@@ -55,28 +57,6 @@ limitations under the License.
 namespace xllm {
 
 inline constexpr int64_t kDeepseekV4DsaMetadataBufferElements = 1024;
-
-inline int64_t deepseek_v4_next_power_of_two(int64_t n) {
-  int64_t value = 1;
-  while (value < n) {
-    value <<= 1;
-  }
-  return value;
-}
-
-inline torch::Tensor deepseek_v4_create_hadamard_matrix(
-    int64_t n,
-    torch::ScalarType dtype,
-    const torch::Device& device) {
-  auto options = torch::TensorOptions().dtype(dtype).device(device);
-  torch::Tensor matrix = torch::ones({1, 1}, options);
-  for (int64_t m = 1; m < n; m <<= 1) {
-    auto top = torch::cat({matrix, matrix}, 1);
-    auto bottom = torch::cat({matrix, -matrix}, 1);
-    matrix = torch::cat({top, bottom}, 0);
-  }
-  return matrix;
-}
 
 inline torch::Tensor maybe_to_device(const torch::Tensor& tensor,
                                      const torch::Device& device) {
@@ -167,8 +147,6 @@ inline void deepseek_v4_collect_cpu_metadata_tensors(
   deepseek_v4_add_packed_tensor(
       dsa.actual_seq_lengths_kv, runtime_device, specs);
   deepseek_v4_add_packed_tensor(dsa.kv_cu_seq_lens, runtime_device, specs);
-  deepseek_v4_add_packed_tensor(dsa.max_seqlen_q, runtime_device, specs);
-  deepseek_v4_add_packed_tensor(dsa.max_seqlen_kv, runtime_device, specs);
   deepseek_v4_add_packed_tensor(dsa.input_positions, runtime_device, specs);
   deepseek_v4_add_packed_tensor(dsa.c4_pad_positions, runtime_device, specs);
   deepseek_v4_add_packed_tensor(dsa.c128_pad_positions, runtime_device, specs);
@@ -248,8 +226,6 @@ inline void deepseek_v4_move_dsa_metadata_to_device(
   dsa.actual_seq_lengths_kv =
       maybe_to_device(dsa.actual_seq_lengths_kv, runtime_device);
   dsa.kv_cu_seq_lens = maybe_to_device(dsa.kv_cu_seq_lens, runtime_device);
-  dsa.max_seqlen_q = maybe_to_device(dsa.max_seqlen_q, runtime_device);
-  dsa.max_seqlen_kv = maybe_to_device(dsa.max_seqlen_kv, runtime_device);
   dsa.input_positions = maybe_to_device(dsa.input_positions, runtime_device);
   dsa.c4_pad_positions = maybe_to_device(dsa.c4_pad_positions, runtime_device);
   dsa.c128_pad_positions =
@@ -301,7 +277,6 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
   struct DSAMetadataPersistent {
     torch::Tensor packed_metadata_host_buffer;
     torch::Tensor packed_metadata_buffer;
-    torch::Tensor attn_mask;
     torch::Tensor start_pos;
   };
 
@@ -495,12 +470,13 @@ class DeepseekV4ModelImpl
     }
 
     if (model_args.index_head_dim() > 0) {
-      auto hadamard_dim_padded =
-          deepseek_v4_next_power_of_two(model_args.index_head_dim());
+      const auto padded_head_dim =
+          std::bit_ceil(static_cast<uint64_t>(model_args.index_head_dim()));
       dsa_hadamard_ =
-          deepseek_v4_create_hadamard_matrix(hadamard_dim_padded,
-                                             options.dtype().toScalarType(),
-                                             options.device());
+          util::create_hadamard_matrix(static_cast<int64_t>(padded_head_dim),
+                                       options.dtype().toScalarType(),
+                                       options.device(),
+                                       /*normalize=*/false);
     }
 
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
@@ -620,7 +596,7 @@ class DeepseekV4ModelImpl
         fill_empty_dp_rank_input_params(modified_input_params);
       }
     }
-    normalize_graph_metadata_input_params(modified_input_params);
+    normalize_dsa_graph_batch(modified_input_params, /*min_sequences=*/1);
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
@@ -630,22 +606,19 @@ class DeepseekV4ModelImpl
                                          /*dsa_cos_sin=*/{},
                                          caches_info_,
                                          group_infos_));
-    if (attn_metadata->dsa_metadata) {
-      auto& dsa = *attn_metadata->dsa_metadata;
-      if (dsa_hadamard_.defined()) {
-        dsa.hadamard = dsa_hadamard_;
-      }
-      copy_to_graph_packed_metadata_buffer(
-          dsa, deepseek_v4_state->dsa_metadata_persistent, positions.device());
-      prepare_dsa_metadata_for_forward(*attn_metadata,
-                                       positions.device(),
-                                       /*pack_metadata=*/false,
-                                       /*build_rope=*/false);
+    auto& dsa = *attn_metadata->dsa_metadata;
+    if (dsa_hadamard_.defined()) {
+      dsa.hadamard = dsa_hadamard_;
     }
-    input_params.attn_metadata = persist_graph_attention_metadata(
-        *deepseek_v4_state, std::move(attn_metadata));
-    CHECK(input_params.attn_metadata)
-        << "DeepSeek V4 ACL graph requires DSA metadata";
+    copy_to_graph_packed_metadata_buffer(
+        dsa, deepseek_v4_state->dsa_metadata_persistent, positions.device());
+    if (dsa.actual_seq_lengths_kv.defined() && dsa.seq_lens_q.defined()) {
+      dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.seq_lens_q)
+                          .to(/*dtype=*/torch::kInt32);
+    }
+    dsa.start_pos = copy_to_persistent_tensor(
+        dsa.start_pos, deepseek_v4_state->dsa_metadata_persistent.start_pos);
+    input_params.attn_metadata = std::move(attn_metadata);
   }
 
   ModelOutput forward(torch::Tensor tokens,
@@ -696,7 +669,7 @@ class DeepseekV4ModelImpl
       fill_empty_dp_rank_input_params(modified_input_params, &kv_caches);
     }
     if (acl_graph_forward) {
-      normalize_graph_metadata_input_params(modified_input_params);
+      normalize_dsa_graph_batch(modified_input_params, /*min_sequences=*/1);
     }
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
     // DP helper: keep zero entries at least 1 to avoid empty slices/padding
@@ -974,22 +947,6 @@ class DeepseekV4ModelImpl
         {0}, torch::dtype(torch::kInt32).device(reference.device())));
   }
 
- private:
-  static int64_t tensor_max_or_zero(const torch::Tensor& tensor) {
-    if (!tensor.defined() || tensor.numel() == 0) {
-      return 0;
-    }
-    return tensor.max().item<int64_t>();
-  }
-
-  static int64_t pick_max_seqlen(const torch::Tensor& max_seqlen_tensor,
-                                 const torch::Tensor& fallback_tensor) {
-    if (max_seqlen_tensor.defined() && max_seqlen_tensor.numel() > 0) {
-      return max_seqlen_tensor.max().item<int64_t>();
-    }
-    return tensor_max_or_zero(fallback_tensor);
-  }
-
  public:
   static bool tensor_aliases_storage(const torch::Tensor& lhs,
                                      const torch::Tensor& rhs) {
@@ -1110,41 +1067,6 @@ class DeepseekV4ModelImpl
   }
 
  private:
-  void normalize_graph_metadata_input_params(ModelInputParams& params) const {
-    int64_t actual_metadata_rows =
-        std::max<int64_t>(params.meta.actual_num_sequences, 0);
-    int64_t padded_metadata_rows = actual_metadata_rows;
-    if (params.enable_graph) {
-      padded_metadata_rows =
-          std::max<int64_t>(padded_metadata_rows, params.meta.num_sequences);
-    }
-    if (padded_metadata_rows <= 0) {
-      padded_metadata_rows = 1;
-    }
-    actual_metadata_rows =
-        std::min<int64_t>(actual_metadata_rows, padded_metadata_rows);
-
-    auto trim_lens_vec = [padded_metadata_rows,
-                          actual_metadata_rows](std::vector<int32_t>& lens) {
-      if (lens.empty()) {
-        lens.assign(static_cast<size_t>(padded_metadata_rows), 0);
-      } else if (static_cast<int64_t>(lens.size()) < padded_metadata_rows) {
-        lens.resize(static_cast<size_t>(padded_metadata_rows), 0);
-      } else {
-        lens.resize(static_cast<size_t>(padded_metadata_rows));
-      }
-      std::fill(lens.begin() + actual_metadata_rows, lens.end(), 0);
-    };
-
-    // Graph forward tensors are padded to the decode bucket. Build metadata
-    // for the same padded row count so compressor/attention inputs agree.
-    trim_lens_vec(params.attention.host.kv_seq_lens);
-    trim_lens_vec(params.attention.host.q_seq_lens);
-    params.meta.num_sequences = static_cast<int32_t>(padded_metadata_rows);
-    params.meta.actual_num_sequences =
-        static_cast<int32_t>(actual_metadata_rows);
-  }
-
   std::shared_ptr<layer::AttentionMetadata>
   build_attention_metadata_for_forward(const torch::Tensor& positions,
                                        const ModelInputParams& input_params) {
@@ -1159,24 +1081,6 @@ class DeepseekV4ModelImpl
                                          caches_info_,
                                          group_infos_));
     return attn_metadata;
-  }
-
-  std::shared_ptr<layer::AttentionMetadata> persist_graph_attention_metadata(
-      DeepseekV4GraphMetadataState& state,
-      std::shared_ptr<layer::AttentionMetadata> metadata) const {
-    if (!metadata || !metadata->dsa_metadata) {
-      return metadata;
-    }
-
-    auto& dsa = *metadata->dsa_metadata;
-    auto& persistent = state.dsa_metadata_persistent;
-
-    dsa.attn_mask =
-        copy_to_persistent_tensor(dsa.attn_mask, persistent.attn_mask);
-    dsa.start_pos =
-        copy_to_persistent_tensor(dsa.start_pos, persistent.start_pos);
-
-    return metadata;
   }
 
   void fill_empty_dp_rank_input_params(
@@ -1331,10 +1235,6 @@ class DeepseekV4ModelImpl
     dsa.c4_sin = torch::Tensor();
     dsa.c128_cos = torch::Tensor();
     dsa.c128_sin = torch::Tensor();
-    dsa.c4_input_cos = torch::Tensor();
-    dsa.c4_input_sin = torch::Tensor();
-    dsa.c128_input_cos = torch::Tensor();
-    dsa.c128_input_sin = torch::Tensor();
 
     auto append_group_positions = [&positions_map](
                                       const std::string& group,
@@ -1378,7 +1278,8 @@ class DeepseekV4ModelImpl
       }
     }
 
-    if (dsa.input_positions.defined() && dsa.input_positions.numel() > 0) {
+    if (input_rope_by_ratio != nullptr && dsa.input_positions.defined() &&
+        dsa.input_positions.numel() > 0) {
       auto input_positions = dsa.input_positions;
       if (input_positions.scalar_type() != torch::kInt64) {
         input_positions = input_positions.to(torch::kInt64);
@@ -1389,19 +1290,11 @@ class DeepseekV4ModelImpl
           {{"c4", input_positions}, {"c128", input_positions}});
       auto c4_input_it = input_group_cos_sin.find("c4");
       if (c4_input_it != input_group_cos_sin.end()) {
-        dsa.c4_input_cos = c4_input_it->second.first;
-        dsa.c4_input_sin = c4_input_it->second.second;
-        if (input_rope_by_ratio != nullptr) {
-          (*input_rope_by_ratio)[4] = c4_input_it->second;
-        }
+        (*input_rope_by_ratio)[4] = c4_input_it->second;
       }
       auto c128_input_it = input_group_cos_sin.find("c128");
       if (c128_input_it != input_group_cos_sin.end()) {
-        dsa.c128_input_cos = c128_input_it->second.first;
-        dsa.c128_input_sin = c128_input_it->second.second;
-        if (input_rope_by_ratio != nullptr) {
-          (*input_rope_by_ratio)[128] = c128_input_it->second;
-        }
+        (*input_rope_by_ratio)[128] = c128_input_it->second;
       }
     }
   }
@@ -1454,9 +1347,6 @@ class DeepseekV4ModelImpl
 
     const int64_t local_q_max = vector_max_or_zero(local_q);
     params.meta.q_max_seq_len = static_cast<int32_t>(local_q_max);
-    dsa.max_seqlen_q = q_lens.numel() > 0
-                           ? torch::max(q_lens).to(torch::kInt32).reshape({1})
-                           : torch::zeros({1}, int_options);
     dsa.max_query_len = local_q_max;
 
     // Attention-side kv view: prefix + this rank's last local row. Everything
@@ -1470,9 +1360,6 @@ class DeepseekV4ModelImpl
     dsa.kv_cu_seq_lens = cp_ctx.local_kv_cu_seq_lens;
     const int64_t local_kv_max = vector_max_or_zero(local_kv);
     params.meta.kv_max_seq_len = static_cast<int32_t>(local_kv_max);
-    dsa.max_seqlen_kv = kv_lens.numel() > 0
-                            ? torch::max(kv_lens).to(torch::kInt32).reshape({1})
-                            : torch::zeros({1}, int_options);
     dsa.max_seq_len = local_kv_max;
 
     // Query RoPE follows the local rows. local_positions keeps true global
@@ -1500,7 +1387,7 @@ class DeepseekV4ModelImpl
     // two fields it is derived from (actual_seq_lengths_kv - seq_lens_q) are
     // both localized above, so re-deriving it would yield the local value the
     // paragraph above rules out. Both call sites that build it
-    // (prepare_dsa_metadata_for_forward and the eager branch in forward()) run
+    // (prepare_graph_forward_metadata and the eager branch in forward()) run
     // before the CP block, and neither prepare_forward_dsa_runtime_metadata nor
     // build_precomputed_metadata touches it.)
 
@@ -1518,32 +1405,6 @@ class DeepseekV4ModelImpl
         !dsa.c4_metadata.defined() || !dsa.c128_metadata.defined() ||
         !dsa.qli_metadata.defined()) {
       build_precomputed_metadata(dsa, params);
-    }
-  }
-
-  void prepare_dsa_metadata_for_forward(layer::AttentionMetadata& attn_metadata,
-                                        const torch::Device& runtime_device,
-                                        bool pack_metadata = true,
-                                        bool build_rope = true) const {
-    if (!attn_metadata.dsa_metadata) {
-      return;
-    }
-    auto& dsa = *(attn_metadata.dsa_metadata);
-
-    if (dsa_hadamard_.defined()) {
-      dsa.hadamard = dsa_hadamard_;
-    }
-    if (pack_metadata) {
-      deepseek_v4_pack_dsa_metadata_to_device(dsa, runtime_device);
-    }
-
-    if (build_rope) {
-      build_dsa_rope_metadata(dsa);
-    }
-
-    if (dsa.actual_seq_lengths_kv.defined() && dsa.seq_lens_q.defined()) {
-      dsa.start_pos =
-          (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch::kInt32);
     }
   }
 
@@ -1588,8 +1449,6 @@ class DeepseekV4ModelImpl
     dsa.kv_cu_seq_lens = maybe_to_device(dsa.kv_cu_seq_lens, metadata_device);
     dsa.seq_lens_q = maybe_to_device(dsa.seq_lens_q, metadata_device);
     dsa.seq_lens = maybe_to_device(dsa.seq_lens, metadata_device);
-    dsa.max_seqlen_q = maybe_to_device(dsa.max_seqlen_q, metadata_device);
-    dsa.max_seqlen_kv = maybe_to_device(dsa.max_seqlen_kv, metadata_device);
 
     if (!dsa.actual_seq_lengths_query.defined() ||
         !dsa.actual_seq_lengths_kv.defined()) {

@@ -25,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -68,18 +69,6 @@ namespace xllm {
 namespace {
 template <typename T>
 constexpr size_t type_size = sizeof(T);
-
-constexpr size_t sampling_param_fixed_size() {
-  return 5 * type_size<float>       // frequency_penalty, presence_penalty,
-                                    // repetition_penalty, temperature, top_p
-         + 2 * type_size<int64_t>   // top_k, top_logprobs
-         + 3 * type_size<bool>      // logprobs, do_sample, is_embeddings
-         + 2 * type_size<int32_t>;  // beam_width, num_return_sequences
-}
-
-constexpr size_t swap_block_info_fixed_size() {
-  return type_size<int32_t> * 2;  // src_block_id + dst_block_id
-}
 
 constexpr std::uintptr_t kCudaZeroCopyAlignment = 16;
 constexpr uint64_t kRawInputTensorArenaAlignment =
@@ -155,7 +144,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v20: sampled batch producer and PD reservation IDs.
 // v21: explicit default KV attention selection.
 // v22: each PD transfer declares whether its SWA group is replicated.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000016ULL;
+// v23: remove precomputed MTP shift tensors.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000017ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -206,16 +196,6 @@ inline size_t get_vector_size(const std::vector<T>& vec) {
   return type_size<uint64_t> + vec.size() * type_size<T>;
 }
 
-template <typename T>
-size_t get_vector_to_tensor_size(const std::vector<T>& vec) {
-  uint64_t size = type_size<uint64_t>;  // ndim
-  size += type_size<uint64_t>;          // shape
-  size += type_size<int8_t>;            // dtype
-  size += type_size<uint64_t>;          // databytes
-  size += vec.size() * type_size<T>;    // data
-  return size;
-}
-
 inline size_t get_tensor_size(const torch::Tensor& tensor) {
   uint64_t size = type_size<uint64_t>;  // ndim
   if (!tensor.defined()) {
@@ -225,28 +205,6 @@ inline size_t get_tensor_size(const torch::Tensor& tensor) {
   size += type_size<int8_t>;                       // dtype
   size += type_size<uint64_t>;                     // databytes
   size += tensor.numel() * tensor.element_size();  // data
-  return size;
-}
-
-template <typename T>
-inline size_t get_2d_vector_size(const std::vector<std::vector<T>>& vec2d) {
-  size_t size = type_size<uint64_t>;
-  for (const auto& vec : vec2d) {
-    size += get_vector_size(vec);
-  }
-  return size;
-}
-
-template <typename T>
-size_t get_2d_vector_to_tensor_size(const std::vector<std::vector<T>>& vec2d) {
-  uint64_t size = type_size<uint64_t>;  // ndim
-  if (vec2d.size() == 0 || vec2d[0].size() == 0) {
-    return size;
-  }
-  size += type_size<uint64_t> * 2;                        // shape
-  size += type_size<int8_t>;                              // dtype
-  size += type_size<uint64_t>;                            // databytes
-  size += vec2d.size() * vec2d[0].size() * type_size<T>;  // data
   return size;
 }
 
@@ -263,57 +221,6 @@ void normalize_linear_state_ids(std::vector<int32_t>& linear_state_ids,
   CHECK_EQ(linear_state_ids.size(), static_cast<size_t>(num_sequences))
       << "linear_state_ids size (" << linear_state_ids.size()
       << ") must match num_sequences (" << num_sequences << ")";
-}
-
-inline size_t get_instance_info_size(const InstanceInfo& info) {
-  size_t size = get_string_size(info.name) + get_string_size(info.rpc_address) +
-                get_string_size(info.type);
-
-  size += type_size<uint64_t> + info.cluster_ids.size() * type_size<uint64_t>;
-
-  size += type_size<uint64_t>;
-  for (const auto& addr : info.addrs) {
-    size += get_string_size(addr);
-  }
-
-  size += type_size<int32_t>    // dp_size
-          + type_size<int32_t>  // kv_split_size
-          + type_size<int32_t>  // cp_index_write_mode
-          + type_size<uint64_t> +
-          info.ttft_profiling_data.size() *
-              (type_size<int32_t> + type_size<int64_t>);
-
-  return size;
-}
-
-inline size_t get_kv_transfer_mappings_size(
-    const std::vector<KVTransferMapping>& mappings) {
-  size_t total = type_size<uint64_t>;
-  for (const KVTransferMapping& mapping : mappings) {
-    total += type_size<int32_t> + get_vector_size(mapping.local_ids) +
-             get_vector_size(mapping.remote_ids) +
-             type_size<uint32_t> +  // remote_shared_num
-             type_size<uint64_t>;   // local_block_start
-  }
-  return total;
-}
-
-inline size_t get_transfer_kv_info_size(const TransferKVInfo& info) {
-  return get_string_size(info.request_id) +
-         get_string_size(info.reservation_id) +
-         type_size<bool> +     // rank_local_mapping
-         type_size<bool> +     // replicated_swa
-         type_size<int32_t> +  // dp_rank
-         get_instance_info_size(info.remote_instance_info) +
-         get_kv_transfer_mappings_size(info.mappings);
-}
-
-inline size_t get_eplb_info_size(const EplbInfo& info) {
-  return type_size<int32_t>    // prepare_layer_id
-         + type_size<int64_t>  // prepare_token
-         + get_vector_size(info.expert_ids) +
-         type_size<int32_t> +  // update_layer_id
-         type_size<int64_t>;   // activation_token
 }
 
 inline size_t get_mm_dict_size(const MMDict& mm_dict) {
@@ -358,116 +265,12 @@ inline size_t get_mm_item_size(const MMDataItem& mm_item) {
   return total;
 }
 
-size_t get_sampling_params_size(const SamplingParameters& params) {
-  size_t total = 0;
-
-  total += get_tensor_size(params.selected_token_idxes);
-  total += get_tensor_size(params.filter_mask);
-  total += get_tensor_size(params.filter_bitmask);
-  total += get_tensor_size(params.frequency_penalties);
-  total += get_tensor_size(params.presence_penalties);
-  total += get_tensor_size(params.repetition_penalties);
-  total += get_tensor_size(params.temperatures);
-  total += get_tensor_size(params.top_p);
-  total += get_tensor_size(params.top_k);
-  total += get_tensor_size(params.unique_token_ids);
-  total += get_tensor_size(params.unique_token_counts);
-  total += get_tensor_size(params.unique_token_ids_lens);
-  total += get_tensor_size(params.sample_idxes);
-  total += get_tensor_size(params.do_sample);
-  total += get_tensor_size(params.acc_logprob);
-  total += type_size<SamplingMode> +
-           type_size<bool> * 3    // logprobs, is_embeddings, use_beam_search
-           + type_size<int64_t>   // max_top_logprobs
-           + type_size<int32_t>;  // num_return_sequences
-  return total;
-}
-
 inline size_t get_vector_tensor_size(
     const std::vector<torch::Tensor>& tensor_vec) {
   size_t size = type_size<int32_t>;  // vector size
   for (const auto& tensor : tensor_vec) {
     size += get_tensor_size(tensor);
   }
-  return size;
-}
-
-// calculate dit input size
-inline size_t get_dit_generation_params_size(
-    const DiTGenerationParams& params) {
-  return type_size<int32_t> *
-             4  // width, height, num_inference_steps, max_sequence_length
-         + type_size<float> *
-               4  // true_cfg_scale, guidance_scale, strength, cfg_renorm_min
-         + type_size<int32_t>  // num_images_per_prompt
-         + type_size<int64_t>  // seed
-         + type_size<bool>     // enable_cfg_renorm
-         + type_size<int32_t>  // num_frames
-         + type_size<double>   // video_fps
-         + type_size<float> *  // guidance_scale_2, boundary_ratio, flow_shift
-               3 +
-         type_size<int32_t>        // seconds
-         + type_size<int32_t>      // num_videos_per_prompt
-         + type_size<int32_t> * 2  // max_new_tokens, diffusion_steps
-         + type_size<float> * 3    // temperature, top_p, repetition_penalty
-         + type_size<int32_t>      // top_k
-         + type_size<bool>         // seed_is_set
-         + type_size<int32_t> * 3  // audio_duration_frames, audio_steps,
-                                   // audio_sampling_rate
-         + get_string_size(params.audio_guidance_method);
-}
-
-inline size_t get_tensor_parameters_size(const TensorParameters& parameters) {
-  size_t size = type_size<uint64_t>;
-  for (const auto& [name, value] : parameters) {
-    size += get_string_size(name) + type_size<TensorParameterType>;
-    if (std::holds_alternative<bool>(value)) {
-      size += type_size<bool>;
-    } else if (std::holds_alternative<int64_t>(value)) {
-      size += type_size<int64_t>;
-    } else if (std::holds_alternative<std::string>(value)) {
-      size += get_string_size(std::get<std::string>(value));
-    } else if (std::holds_alternative<double>(value)) {
-      size += type_size<double>;
-    } else if (std::holds_alternative<uint64_t>(value)) {
-      size += type_size<uint64_t>;
-    } else {
-      size += type_size<uint64_t>;
-      size += std::get<std::vector<int64_t>>(value).size() * type_size<int64_t>;
-    }
-  }
-  return size;
-}
-
-inline size_t get_dit_forward_input_size(const DiTForwardInput& input) {
-  size_t size = type_size<int>;  // batch_size
-  size += get_vector_size(input.generation_params.lora_adapter_ids);
-
-  // Vector of strings
-  size += get_string_vector_size(input.prompts);
-  size += get_string_vector_size(input.prompts_2);
-  size += get_string_vector_size(input.negative_prompts);
-  size += get_string_vector_size(input.negative_prompts_2);
-
-  // Tensors
-  size += type_size<size_t>;
-  for (const MediaNamedTensor& source : input.media_sources.entries()) {
-    size += get_string_size(source.name);
-    size += get_string_size(source.modality);
-    size += get_tensor_size(source.tensor);
-    size += get_tensor_parameters_size(source.parameters);
-  }
-  size += type_size<size_t>;
-  for (const NamedTensor& tensor_input : input.tensor_sources.entries()) {
-    size += get_string_size(tensor_input.name);
-    size += get_tensor_size(tensor_input.tensor);
-    size += get_tensor_parameters_size(tensor_input.parameters);
-  }
-  size += get_string_size(input.audio_prompt_text);
-
-  // Generation params
-  size += get_dit_generation_params_size(input.generation_params);
-
   return size;
 }
 
@@ -651,36 +454,6 @@ inline void write_tensor(RawInputSerializeContext& context,
   write_padding(context.tensor_arena, aligned_bytes - tensor_data_bytes);
 }
 
-inline void write_sampling_param(char*& buffer,
-                                 const RequestSamplingParam& param) {
-  char* ptr = buffer;
-  *reinterpret_cast<float*>(ptr) = param.frequency_penalty;
-  ptr += type_size<float>;
-  *reinterpret_cast<float*>(ptr) = param.presence_penalty;
-  ptr += type_size<float>;
-  *reinterpret_cast<float*>(ptr) = param.repetition_penalty;
-  ptr += type_size<float>;
-  *reinterpret_cast<float*>(ptr) = param.temperature;
-  ptr += type_size<float>;
-  *reinterpret_cast<float*>(ptr) = param.top_p;
-  ptr += type_size<float>;
-  *reinterpret_cast<int64_t*>(ptr) = param.top_k;
-  ptr += type_size<int64_t>;
-  *reinterpret_cast<bool*>(ptr) = param.logprobs;
-  ptr += type_size<bool>;
-  *reinterpret_cast<int64_t*>(ptr) = param.top_logprobs;
-  ptr += type_size<int64_t>;
-  *reinterpret_cast<bool*>(ptr) = param.do_sample;
-  ptr += type_size<bool>;
-  *reinterpret_cast<bool*>(ptr) = param.is_embeddings;
-  ptr += type_size<bool>;
-  *reinterpret_cast<int32_t*>(ptr) = param.beam_width;
-  ptr += type_size<int32_t>;
-  *reinterpret_cast<int32_t*>(ptr) = param.num_return_sequences;
-  ptr += type_size<int32_t>;
-  buffer = ptr;
-}
-
 template <typename T>
 inline void write_vector(char*& buffer, const std::vector<T>& vec) {
   const uint64_t size = vec.size();
@@ -731,26 +504,6 @@ void write_json_object_state_snapshots(
 }
 
 template <typename T>
-void write_vector_to_tensor(char*& buffer, const std::vector<T>& vec) {
-  // write ndim
-  uint64_t ndim = 1;
-  write_data(buffer, ndim);
-  // write shape
-  write_data(buffer, vec.size());
-  // write dtype
-  const int8_t tensor_dtype = static_cast<int8_t>(get_scalar_type<T>());
-  write_data(buffer, tensor_dtype);
-  // write data_bytes
-  const uint64_t data_bytes = vec.size() * type_size<T>;
-  write_data(buffer, data_bytes);
-  // write vec data
-  if (data_bytes > 0) {
-    std::memcpy(buffer, vec.data(), data_bytes);
-    buffer += data_bytes;
-  }
-}
-
-template <typename T>
 void write_vector_to_tensor(RawInputSerializeContext& context,
                             const std::vector<T>& vec) {
   uint64_t ndim = 1;
@@ -763,83 +516,6 @@ void write_vector_to_tensor(RawInputSerializeContext& context,
   const uint64_t data_bytes = vec.size() * type_size<T>;
   write_data(context.descriptor, data_bytes);
   write_bytes(context.tensor_arena, vec.data(), data_bytes);
-  const uint64_t aligned_bytes = get_aligned_tensor_arena_bytes(data_bytes);
-  write_padding(context.tensor_arena, aligned_bytes - data_bytes);
-}
-
-template <typename T>
-inline void write_2d_vector(char*& buffer,
-                            const std::vector<std::vector<T>>& vec2d) {
-  write_data(buffer, (uint64_t)vec2d.size());
-  for (const auto& vec : vec2d) {
-    write_vector(buffer, vec);
-  }
-}
-
-template <typename T>
-inline void write_2d_vector(RawInputSectionCursor& cursor,
-                            const std::vector<std::vector<T>>& vec2d) {
-  write_data(cursor, static_cast<uint64_t>(vec2d.size()));
-  for (const auto& vec : vec2d) {
-    write_vector(cursor, vec);
-  }
-}
-
-template <typename T>
-void write_2d_vector_to_tensor(char*& buffer,
-                               const std::vector<std::vector<T>>& vec2d) {
-  // write ndim
-  uint64_t ndim;
-  if (vec2d.size() == 0 || vec2d[0].size() == 0) {
-    ndim = 0;
-    write_data(buffer, ndim);
-    return;
-  }
-  ndim = 2;
-  write_data(buffer, ndim);
-  // write shape
-  write_data(buffer, vec2d.size());
-  write_data(buffer, vec2d[0].size());
-  // write dtype
-  const int8_t tensor_dtype = static_cast<int8_t>(get_scalar_type<T>());
-  write_data(buffer, tensor_dtype);
-  // write data_bytes
-  const uint64_t per_data_bytes = vec2d[0].size() * type_size<T>;
-  const uint64_t data_bytes = vec2d.size() * per_data_bytes;
-  write_data(buffer, data_bytes);
-  // write vec data
-  for (const auto& vec : vec2d) {
-    std::memcpy(buffer, vec.data(), per_data_bytes);
-    buffer += per_data_bytes;
-  }
-}
-
-template <typename T>
-void write_2d_vector_to_tensor(RawInputSerializeContext& context,
-                               const std::vector<std::vector<T>>& vec2d) {
-  uint64_t ndim;
-  if (vec2d.empty() || vec2d[0].empty()) {
-    ndim = 0;
-    write_data(context.descriptor, ndim);
-    return;
-  }
-
-  ndim = 2;
-  write_data(context.descriptor, ndim);
-  write_data(context.descriptor, vec2d.size());
-  write_data(context.descriptor, vec2d[0].size());
-
-  const int8_t tensor_dtype = static_cast<int8_t>(get_scalar_type<T>());
-  write_data(context.descriptor, tensor_dtype);
-
-  const uint64_t per_data_bytes = vec2d[0].size() * type_size<T>;
-  const uint64_t data_bytes = vec2d.size() * per_data_bytes;
-  write_data(context.descriptor, data_bytes);
-
-  for (const auto& vec : vec2d) {
-    write_bytes(context.tensor_arena, vec.data(), per_data_bytes);
-  }
-
   const uint64_t aligned_bytes = get_aligned_tensor_arena_bytes(data_bytes);
   write_padding(context.tensor_arena, aligned_bytes - data_bytes);
 }
@@ -1299,13 +975,6 @@ struct ReadContext final {
   const char* descriptor_end = nullptr;
 };
 
-inline uint64_t get_tensor_payload_bytes(const torch::Tensor& tensor) {
-  if (!tensor.defined()) {
-    return 0;
-  }
-  return tensor.numel() * tensor.element_size();
-}
-
 inline bool has_device_buffer(const ReadContext& context) {
   return context.device_session != nullptr && context.device_session->active;
 }
@@ -1666,47 +1335,6 @@ inline void read_tensor_and_vector(ReadContext& context,
   }
   advance_tensor_cursors(context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
-}
-
-template <typename T>
-inline void read_2d_vector(const char*& buffer,
-                           std::vector<std::vector<T>>& vec2d) {
-  uint64_t size;
-  read_data(buffer, size);
-  vec2d.resize(size);
-  for (auto& vec : vec2d) {
-    read_vector(buffer, vec);
-  }
-}
-
-inline void read_sampling_param(const char*& buffer,
-                                RequestSamplingParam& param) {
-  const char* ptr = buffer;
-  param.frequency_penalty = *reinterpret_cast<const float*>(ptr);
-  ptr += type_size<float>;
-  param.presence_penalty = *reinterpret_cast<const float*>(ptr);
-  ptr += type_size<float>;
-  param.repetition_penalty = *reinterpret_cast<const float*>(ptr);
-  ptr += type_size<float>;
-  param.temperature = *reinterpret_cast<const float*>(ptr);
-  ptr += type_size<float>;
-  param.top_p = *reinterpret_cast<const float*>(ptr);
-  ptr += type_size<float>;
-  param.top_k = *reinterpret_cast<const int64_t*>(ptr);
-  ptr += type_size<int64_t>;
-  param.logprobs = *reinterpret_cast<const bool*>(ptr);
-  ptr += type_size<bool>;
-  param.top_logprobs = *reinterpret_cast<const int64_t*>(ptr);
-  ptr += type_size<int64_t>;
-  param.do_sample = *reinterpret_cast<const bool*>(ptr);
-  ptr += type_size<bool>;
-  param.is_embeddings = *reinterpret_cast<const bool*>(ptr);
-  ptr += type_size<bool>;
-  param.beam_width = *reinterpret_cast<const int32_t*>(ptr);
-  ptr += type_size<int32_t>;
-  param.num_return_sequences = *reinterpret_cast<const int32_t*>(ptr);
-  ptr += type_size<int32_t>;
-  buffer = ptr;
 }
 
 inline void read_instance_info(const char*& buffer, InstanceInfo& info) {
@@ -2336,7 +1964,8 @@ inline void initialize_device_buffer_session(ReadContext& context,
 #endif
 
   auto& session = *context.device_session;
-  const torch::Tensor& existing_host_buffer = forward_input.input_host_buffer;
+  const torch::Tensor& existing_host_buffer =
+      forward_input.runtime_.input_host_buffer;
   const bool can_reuse_payload =
       existing_host_buffer.defined() &&
       existing_host_buffer.data_ptr() == payload_base &&
@@ -2348,9 +1977,10 @@ inline void initialize_device_buffer_session(ReadContext& context,
                                         .device(torch::kCPU)
                                         .pinned_memory(/*pinned_memory=*/true));
     std::memcpy(host_buffer.data_ptr(), payload_base, payload_size);
-    forward_input.input_host_buffer = std::move(host_buffer);
+    forward_input.runtime_.input_host_buffer = std::move(host_buffer);
   }
-  const torch::Tensor& host_input_buffer = forward_input.input_host_buffer;
+  const torch::Tensor& host_input_buffer =
+      forward_input.runtime_.input_host_buffer;
   context.tensor_cursor =
       static_cast<const char*>(host_input_buffer.data_ptr()) +
       tensor_arena_offset;
@@ -2372,16 +2002,17 @@ inline void initialize_device_buffer_session(ReadContext& context,
     }
 #endif
     c10::StreamGuard stream_guard = stream->set_stream_guard();
-    forward_input.device_input_buffer =
+    forward_input.runtime_.device_input_buffer =
         safe_to(host_input_buffer, device_options, /*non_blocking=*/true);
   } else {
-    forward_input.device_input_buffer =
+    forward_input.runtime_.device_input_buffer =
         safe_to(host_input_buffer, device_options, non_blocking_device_upload);
   }
 
-  session.owner_buffer = forward_input.device_input_buffer;
+  session.owner_buffer = forward_input.runtime_.device_input_buffer;
   session.device_cursor =
-      static_cast<const char*>(forward_input.device_input_buffer.data_ptr()) +
+      static_cast<const char*>(
+          forward_input.runtime_.device_input_buffer.data_ptr()) +
       tensor_arena_offset;
   session.active = session.device_cursor != nullptr;
   session.need_finalize_sync = session.active && stream != nullptr;
@@ -2538,12 +2169,6 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.engram_lookback_token_ids);
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.engram_history);
-  // Keep upstream's root mtp_shifted_token_ids serialization (consumed by
-  // non-CP MTP paths + minimax / qwen3-next models). The CP path additionally
-  // reads embedding.mtp_shifted_token_ids below. shared_blocks_num was
-  // dropped by the CP polish commit (no live worker consumer).
-  read_tensor(context, input_params.mtp_shifted_token_ids, stream);
-  read_tensor(context, input_params.embedding.mtp_shifted_token_ids, stream);
   read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
   read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
   read_swap_blocks(context, input_params.block_copy.swap_blocks);
@@ -2730,10 +2355,10 @@ inline void deserialize_forward_input_payload(
   }
 
   finalize_device_buffer_session(device_session, stream);
-  forward_input.input_host_buffer_has_layout = true;
+  forward_input.runtime_.input_host_buffer_has_layout = true;
   if (materialize_device_buffer &&
-      forward_input.device_input_buffer.defined()) {
-    forward_input.device_tensors_ready = true;
+      forward_input.runtime_.device_input_buffer.defined()) {
+    forward_input.runtime_.device_tensors_ready = true;
   }
   buffer = payload_base + buffer_size;
 }
@@ -2754,17 +2379,17 @@ void packed_proto_to_forward_input_impl(
     return;
   }
 
-  forward_input.input_host_buffer =
+  forward_input.runtime_.input_host_buffer =
       torch::empty({static_cast<int64_t>(payload.size())},
                    torch::TensorOptions()
                        .dtype(torch::kUInt8)
                        .device(torch::kCPU)
                        .pinned_memory(true));
-  std::memcpy(forward_input.input_host_buffer.data_ptr(),
+  std::memcpy(forward_input.runtime_.input_host_buffer.data_ptr(),
               payload.data(),
               payload.size());
-  forward_input.input_host_buffer_has_layout = true;
-  forward_input.device_tensors_ready = false;
+  forward_input.runtime_.input_host_buffer_has_layout = true;
+  forward_input.runtime_.device_tensors_ready = false;
 }
 
 size_t calculate_raw_token_size(const RawToken& token) {
@@ -3137,35 +2762,29 @@ inline void serialize_forward_input_sections(
                               input_params.attention.host.kv_seq_lens,
                               input_params.attention.device.kv_seq_lens);
 #if defined(USE_MUSA)
-  const layer::Fa3AttentionMetadata* fa3_metadata = nullptr;
-  if (input_params.attn_metadata != nullptr) {
-    fa3_metadata = &input_params.attn_metadata->fa3_metadata;
-  }
-  const bool is_graph_plan = input_params.attn_metadata != nullptr &&
-                             input_params.attn_metadata->enable_cuda_graph;
-  const auto write_paged_kv =
-      [&context, fa3_metadata, is_graph_plan](
-          const torch::Tensor& host,
-          const torch::Tensor& device,
-          torch::Tensor layer::Fa3AttentionMetadata::* mirror_member) {
-        const torch::Tensor mirror = fa3_metadata == nullptr
-                                         ? torch::Tensor()
-                                         : fa3_metadata->*mirror_member;
-        const torch::Tensor selected_source =
-            layer::resolve_paged_kv_source(host, device, mirror, is_graph_plan);
-        write_tensor(
-            context,
-            choose_paged_kv_host_or_device_tensor(selected_source, device));
-      };
+  static const layer::Fa3AttentionMetadata empty_fa3_metadata;
+  const auto& metadata = input_params.attn_metadata;
+  const auto& fa3_metadata =
+      metadata ? metadata->fa3_metadata : empty_fa3_metadata;
+  const bool is_graph_plan = metadata && metadata->enable_cuda_graph;
+  const auto write_paged_kv = [&](const torch::Tensor& host,
+                                  const torch::Tensor& device,
+                                  const torch::Tensor& mirror) {
+    const torch::Tensor selected_source =
+        layer::resolve_paged_kv_source(host, device, mirror, is_graph_plan);
+    write_tensor(
+        context,
+        choose_paged_kv_host_or_device_tensor(selected_source, device));
+  };
   write_paged_kv(input_params.attention.host.paged_kv_indptr,
                  input_params.attention.device.paged_kv_indptr,
-                 &layer::Fa3AttentionMetadata::paged_kv_indptr_host);
+                 fa3_metadata.paged_kv_indptr_host);
   write_paged_kv(input_params.attention.host.paged_kv_indices,
                  input_params.attention.device.paged_kv_indices,
-                 &layer::Fa3AttentionMetadata::paged_kv_indices_host);
+                 fa3_metadata.paged_kv_indices_host);
   write_paged_kv(input_params.attention.host.paged_kv_last_page_len,
                  input_params.attention.device.paged_kv_last_page_len,
-                 &layer::Fa3AttentionMetadata::paged_kv_last_page_len_host);
+                 fa3_metadata.paged_kv_last_page_len_host);
 #else
   write_tensor(context, input_params.attention.device.paged_kv_indptr);
   write_tensor(context, input_params.attention.device.paged_kv_indices);
@@ -3192,10 +2811,6 @@ inline void serialize_forward_input_sections(
                input_params.embedding.engram_lookback_token_ids);
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);
   write_vector(context.descriptor, input_params.embedding.engram_history);
-  // Mirror the read_* layout: write root + embedding mtp paths so the
-  // deserializer sees both fields. Order MUST match the read_* sequence.
-  write_tensor(context, input_params.mtp_shifted_token_ids);
-  write_tensor(context, input_params.embedding.mtp_shifted_token_ids);
   write_vector(context.descriptor,
                input_params.embedding.mtp_bootstrap_row_idxes);
   write_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
@@ -3269,7 +2884,7 @@ inline void serialize_forward_input_sections(
   // Carry that selection without serializing the same table a second time.
   const bool use_kv_attention_table =
       !export_tables.contains(BlockType::SWA) ||
-      detail::shares_kv_device_block_table(input_params) ||
+      input_params.shares_kv_device_block_table() ||
       (export_tables.contains(BlockType::KV) &&
        input_params.attention.host.block_tables.defined() &&
        input_params.attention.host.block_tables.is_same(
@@ -3472,49 +3087,47 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
                                    ForwardInput& output,
                                    bool materialize_device_buffer,
                                    bool non_blocking_device_upload) {
-  if (!input.input_host_buffer.defined() ||
-      !input.input_host_buffer.device().is_cpu() ||
-      input.input_host_buffer.numel() == 0) {
+  if (!input.runtime_.input_host_buffer.defined() ||
+      !input.runtime_.input_host_buffer.device().is_cpu() ||
+      input.runtime_.input_host_buffer.numel() == 0) {
     return false;
   }
 
   output = input;
-  output.device_tensors_ready = false;
+  output.runtime_.device_tensors_ready = false;
   const char* payload_ptr =
-      static_cast<const char*>(output.input_host_buffer.data_ptr());
+      static_cast<const char*>(output.runtime_.input_host_buffer.data_ptr());
   deserialize_forward_input_payload(
       payload_ptr,
-      static_cast<uint64_t>(output.input_host_buffer.numel()),
+      static_cast<uint64_t>(output.runtime_.input_host_buffer.numel()),
       output,
       device,
       /*stream=*/nullptr,
       materialize_device_buffer,
       /*stabilize_dit_host_tensors=*/false,
       non_blocking_device_upload);
-  auto normalize_float_param = [&](torch::Tensor& tensor) {
-    if (tensor.defined() && tensor.scalar_type() != dtype) {
-      tensor = tensor.to(torch::TensorOptions().device(device).dtype(dtype));
-    }
-  };
   if (materialize_device_buffer) {
-    normalize_float_param(output.sampling_params.frequency_penalties);
-    normalize_float_param(output.sampling_params.presence_penalties);
-    normalize_float_param(output.sampling_params.repetition_penalties);
-    normalize_float_param(output.sampling_params.temperatures);
-    normalize_float_param(output.sampling_params.top_p);
-    normalize_float_param(output.decoder_sampling_params.frequency_penalties);
-    normalize_float_param(output.decoder_sampling_params.presence_penalties);
-    normalize_float_param(output.decoder_sampling_params.repetition_penalties);
-    normalize_float_param(output.decoder_sampling_params.temperatures);
-    normalize_float_param(output.decoder_sampling_params.top_p);
+    auto normalize_sampling = [&](SamplingParameters& params) {
+      for (torch::Tensor* tensor : {&params.frequency_penalties,
+                                    &params.presence_penalties,
+                                    &params.repetition_penalties,
+                                    &params.temperatures,
+                                    &params.top_p}) {
+        if (tensor->defined() && tensor->scalar_type() != dtype) {
+          *tensor =
+              tensor->to(torch::TensorOptions().device(device).dtype(dtype));
+        }
+      }
+    };
+    normalize_sampling(output.sampling_params);
     output.positions = detail::normalize_positions_for_device(output.positions);
-    return output.device_tensors_ready;
+    return output.runtime_.device_tensors_ready;
   }
 
   // For devices without contiguous-input-buffer support, unpack to CPU tensors
   // first and fall back to the regular H2D path in ForwardInput::to().
-  output.input_host_buffer_has_layout = false;
-  output.device_tensors_ready = false;
+  output.runtime_.input_host_buffer_has_layout = false;
+  output.runtime_.device_tensors_ready = false;
   return true;
 }
 
@@ -3539,14 +3152,6 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
                                        torch::kFloat32,
                                        output,
                                        /*materialize_device_buffer=*/false);
-}
-
-bool try_to_device_from_input_host_buffer(const ForwardInput& input,
-                                          const torch::Device& device,
-                                          torch::ScalarType dtype,
-                                          ForwardInput& output) {
-  return unpack_from_input_host_buffer(
-      input, device, dtype, output, /*materialize_device_buffer=*/true);
 }
 
 }  // namespace detail
@@ -3690,14 +3295,16 @@ bool ForwardSharedMemoryManager::input_read(
 #endif
 #if defined(USE_NPU)
   if (policy == InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE) {
-    input.input_host_buffer =
+    input.runtime_.input_host_buffer =
         torch::empty({static_cast<int64_t>(total_size)},
                      torch::TensorOptions()
                          .dtype(torch::kUInt8)
                          .device(torch::kCPU)
                          .pinned_memory(/*pinned_memory=*/true));
-    std::memcpy(input.input_host_buffer.data_ptr(), data_ptr, total_size);
-    data_ptr = static_cast<const char*>(input.input_host_buffer.data_ptr());
+    std::memcpy(
+        input.runtime_.input_host_buffer.data_ptr(), data_ptr, total_size);
+    data_ptr =
+        static_cast<const char*>(input.runtime_.input_host_buffer.data_ptr());
   }
 #endif
   deserialize_forward_input_payload(data_ptr,
@@ -3834,4 +3441,5 @@ bool ForwardSharedMemoryManager::raw_output_read(
 void ForwardSharedMemoryManager::clear() {
   std::memset(base_address(), 0, size());
 }
+
 }  // namespace xllm

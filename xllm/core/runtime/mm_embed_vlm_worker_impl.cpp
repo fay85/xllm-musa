@@ -118,7 +118,7 @@ bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
 void MMEmbedVLMWorkerImpl::prepare_work_before_execute(
     const ForwardInput& input,
     ForwardInput& processed_input) {
-  if (input.input_host_buffer_has_layout) {
+  if (input.runtime_.input_host_buffer_has_layout) {
     CHECK(detail::unpack_from_input_host_buffer(
         input,
         torch::Device(torch::kCPU),
@@ -135,8 +135,8 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
   torch::DeviceGuard device_guard(device_);
   c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
   Timer timer;
-  CHECK(input.metadata_ready_event == nullptr ||
-        input.metadata_ready_event->synchronize());
+  CHECK(input.runtime_.metadata_ready_event == nullptr ||
+        input.runtime_.metadata_ready_event->synchronize());
   CHECK(input.sampling_params.is_embeddings)
       << "Only mm embedding is supported.";
 

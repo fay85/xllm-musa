@@ -89,15 +89,15 @@ torch::Tensor ascend950_packed_attention(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& value,
-    const std::vector<int64_t>& actual_seq_lengths,
+    torch::IntArrayRef actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
     bool is_causal) {
   CHECK_EQ(actual_seq_lengths.size(), actual_seq_lengths_kv.size())
       << "query and key/value sequence counts must match";
 
+  const auto num_heads = query.size(/*dim=*/1);
+  const auto num_key_value_heads = key.size(/*dim=*/1);
   torch::Tensor output = torch::empty_like(query);
   int64_t query_start = 0;
   int64_t key_value_start = 0;
@@ -143,72 +143,6 @@ torch::Tensor ascend950_packed_attention(
   return output;
 }
 
-torch::Tensor infer_attention_output(
-    const torch::Tensor& query,
-    const torch::Tensor& value,
-    const std::optional<torch::Tensor>& block_table,
-    int64_t num_heads,
-    const std::string& input_layout) {
-  if (input_layout == "TND" || input_layout == "NTD") {
-    int64_t value_dim = query.size(-1);
-    if (!block_table.has_value() && value.dim() >= 3) {
-      value_dim = value.size(-1);
-    }
-    return torch::empty({query.size(0), num_heads, value_dim}, query.options());
-  }
-
-  if (input_layout == "BSH") {
-    return torch::empty_like(query);
-  }
-
-  if (input_layout == "BNSD") {
-    int64_t value_dim = query.size(-1);
-    if (!block_table.has_value() && value.dim() >= 4) {
-      value_dim = value.size(-1);
-    }
-    return torch::empty(
-        {query.size(0), query.size(1), query.size(2), value_dim},
-        query.options());
-  }
-
-  LOG(FATAL) << "Unsupported FIA input_layout: " << input_layout;
-  return torch::Tensor();
-}
-
-torch::Tensor infer_softmax_lse(const torch::Tensor& query,
-                                int64_t num_heads,
-                                const std::string& input_layout,
-                                bool softmax_lse_flag) {
-  auto options = query.options().dtype(torch::kFloat32);
-  if (!softmax_lse_flag) {
-    return torch::empty({0}, options);
-  }
-
-  if (input_layout == "TND" || input_layout == "NTD") {
-    return torch::empty({query.size(0), num_heads, 1}, options);
-  }
-
-  if (input_layout == "BSH") {
-    return torch::empty({query.size(0), num_heads, query.size(1), 1}, options);
-  }
-
-  if (input_layout == "BNSD") {
-    return torch::empty({query.size(0), query.size(1), query.size(2), 1},
-                        options);
-  }
-
-  LOG(FATAL) << "Unsupported FIA input_layout: " << input_layout;
-  return torch::Tensor();
-}
-
-std::optional<torch::Tensor> to_optional_tensor(
-    const std::optional<torch::Tensor>& tensor_opt) {
-  if (tensor_opt.has_value() && tensor_opt.value().defined()) {
-    return tensor_opt.value();
-  }
-  return std::nullopt;
-}
-
 class FusedInferAttentionDecodeWorkspaceSignature {
  public:
   c10::DeviceIndex device_index = -1;
@@ -225,9 +159,6 @@ class FusedInferAttentionDecodeWorkspaceSignature {
   int64_t value_num_blocks = 0;
   int64_t value_block_size = 0;
   int64_t value_hidden_size = 0;
-  int64_t num_heads = 0;
-  int64_t num_key_value_heads = 0;
-  int64_t block_size = 0;
   double scale = 0.0;
 
   bool operator==(const FusedInferAttentionDecodeWorkspaceSignature&) const =
@@ -246,10 +177,7 @@ make_fused_infer_attention_decode_workspace_signature(
     const torch::Tensor& key,
     const torch::Tensor& value,
     const torch::Tensor& block_table,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     const torch::Tensor& output) {
   CHECK_EQ(query.dim(), 3) << "FIA decode query must use TND layout";
   CHECK_EQ(key.dim(), 3) << "FIA decode key cache must be three-dimensional";
@@ -274,9 +202,6 @@ make_fused_infer_attention_decode_workspace_signature(
       .value_num_blocks = value.size(0),
       .value_block_size = value.size(1),
       .value_hidden_size = value.size(2),
-      .num_heads = num_heads,
-      .num_key_value_heads = num_key_value_heads,
-      .block_size = block_size,
       .scale = scale,
   };
 }
@@ -290,25 +215,14 @@ class FusedInferAttentionDecodeWorkspaceCache final {
       const torch::Tensor& block_table,
       const std::vector<int64_t>& actual_seq_lengths,
       const std::vector<int64_t>& actual_seq_lengths_kv,
-      int64_t num_heads,
-      int64_t num_key_value_heads,
       double scale,
-      int64_t block_size,
       const torch::Tensor& output) {
     const c10::DeviceIndex device_index = query.device().index();
     const aclrtStream stream =
         c10_npu::getCurrentNPUStream(device_index).stream();
     const FusedInferAttentionDecodeWorkspaceSignature signature =
         make_fused_infer_attention_decode_workspace_signature(
-            query,
-            key,
-            value,
-            block_table,
-            num_heads,
-            num_key_value_heads,
-            scale,
-            block_size,
-            output);
+            query, key, value, block_table, scale, output);
     std::vector<FusedInferAttentionDecodeWorkspaceEntry>& stream_entries =
         entries_[stream];
     for (FusedInferAttentionDecodeWorkspaceEntry& entry : stream_entries) {
@@ -325,10 +239,7 @@ class FusedInferAttentionDecodeWorkspaceCache final {
             block_table,
             actual_seq_lengths,
             actual_seq_lengths_kv,
-            num_heads,
-            num_key_value_heads,
-            scale,
-            block_size);
+            scale);
     CHECK(workspace.defined()) << "FIA eager workspace must be defined";
     CHECK_EQ(workspace.device(), query.device())
         << "FIA eager workspace must be on the query device";
@@ -347,12 +258,6 @@ class FusedInferAttentionDecodeWorkspaceCache final {
       entries_;
 };
 
-FusedInferAttentionDecodeWorkspaceCache&
-fused_infer_attention_decode_workspace_cache() {
-  thread_local FusedInferAttentionDecodeWorkspaceCache cache;
-  return cache;
-}
-
 }  // namespace
 
 namespace xllm::kernel::npu {
@@ -364,10 +269,7 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     bool softmax_lse_flag) {
   std::vector<c10::SymInt> actual_seq_lengths_sym =
       to_sym_ints(actual_seq_lengths);
@@ -405,15 +307,15 @@ torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
           none_tensor,
           none_tensor,
           none_tensor,
-          num_heads,
+          query.size(/*dim=*/1),
           scale,
           kSwaIntMax,
           /*next_tokens=*/0,
           "TND",
-          num_key_value_heads,
+          key.size(/*dim=*/2) / query.size(/*dim=*/2),
           /*sparse_mode=*/0,
           /*inner_precise=*/0,
-          block_size,
+          key.size(/*dim=*/1),
           /*antiquant_mode=*/0,
           /*key_antiquant_mode=*/0,
           /*value_antiquant_mode=*/0,
@@ -427,10 +329,7 @@ void npu_fused_infer_attention_decode_out(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     const torch::Tensor& workspace,
     torch::Tensor& output,
     torch::Tensor& softmax_lse,
@@ -475,15 +374,15 @@ void npu_fused_infer_attention_decode_out(
           none_tensor,
           none_tensor,
           none_tensor,
-          num_heads,
+          query.size(/*dim=*/1),
           scale,
           kSwaIntMax,
           /*next_tokens=*/0,
           "TND",
-          num_key_value_heads,
+          key.size(/*dim=*/2) / query.size(/*dim=*/2),
           /*sparse_mode=*/0,
           /*inner_precise=*/0,
-          block_size,
+          key.size(/*dim=*/1),
           /*antiquant_mode=*/0,
           /*key_antiquant_mode=*/0,
           /*value_antiquant_mode=*/0,
@@ -499,33 +398,25 @@ void npu_fused_infer_attention_decode_out_cached(
     const torch::Tensor& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     torch::Tensor& output) {
+  thread_local FusedInferAttentionDecodeWorkspaceCache cache;
   FusedInferAttentionDecodeWorkspaceEntry& cache_entry =
-      fused_infer_attention_decode_workspace_cache().get(query,
-                                                         key,
-                                                         value,
-                                                         block_table,
-                                                         actual_seq_lengths,
-                                                         actual_seq_lengths_kv,
-                                                         num_heads,
-                                                         num_key_value_heads,
-                                                         scale,
-                                                         block_size,
-                                                         output);
+      cache.get(query,
+                key,
+                value,
+                block_table,
+                actual_seq_lengths,
+                actual_seq_lengths_kv,
+                scale,
+                output);
   npu_fused_infer_attention_decode_out(query,
                                        key,
                                        value,
                                        block_table,
                                        actual_seq_lengths,
                                        actual_seq_lengths_kv,
-                                       num_heads,
-                                       num_key_value_heads,
                                        scale,
-                                       block_size,
                                        cache_entry.workspace,
                                        output,
                                        cache_entry.softmax_lse);
@@ -539,12 +430,8 @@ std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
     const std::optional<torch::Tensor>& block_table,
     const std::vector<int64_t>& actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
     int64_t sparse_mode,
-    const std::string& input_layout,
     bool softmax_lse_flag,
     bool is_causal,
     int64_t pre_tokens_override,
@@ -552,52 +439,52 @@ std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
   check_tensor(query, "query", "npu_fused_infer_attention");
   check_tensor(key, "key", "npu_fused_infer_attention");
   check_tensor(value, "value", "npu_fused_infer_attention");
-  CHECK_GT(num_heads, 0) << "num_heads must be positive";
+  const auto num_heads = query.size(/*dim=*/1);
   CHECK(!actual_seq_lengths.empty()) << "actual_seq_lengths must not be empty";
   CHECK(!actual_seq_lengths_kv.empty())
       << "actual_seq_lengths_kv must not be empty";
 
-  torch::Tensor output = infer_attention_output(
-      query, value, block_table, num_heads, input_layout);
-  torch::Tensor softmax_lse =
-      infer_softmax_lse(query, num_heads, input_layout, softmax_lse_flag);
-
-  if (is_ascend950() && input_layout == "TND" && !block_table.has_value()) {
-    CHECK(!softmax_lse_flag)
-        << "Ascend950 torch attention fallback does not return softmax_lse";
-    output = ascend950_packed_attention(query,
-                                        key,
-                                        value,
-                                        actual_seq_lengths,
-                                        actual_seq_lengths_kv,
-                                        num_heads,
-                                        num_key_value_heads,
-                                        scale,
-                                        is_causal);
-    return {output, softmax_lse};
+  torch::IntArrayRef query_end_offsets(actual_seq_lengths);
+  if (query_end_offsets.size() == actual_seq_lengths_kv.size() + 1 &&
+      query_end_offsets.front() == 0) {
+    query_end_offsets = query_end_offsets.slice(/*start=*/1);
   }
 
-  std::vector<torch::Tensor> key_tensors_vec{key};
-  std::vector<torch::Tensor> value_tensors_vec{value};
-  torch::TensorList key_tensors(key_tensors_vec);
-  torch::TensorList value_tensors(value_tensors_vec);
-
+  auto lse_options = query.options().dtype(/*dtype=*/torch::kFloat32);
+  if (is_ascend950() && !block_table) {
+    CHECK(!softmax_lse_flag)
+        << "Ascend950 torch attention fallback does not return softmax_lse";
+    return {ascend950_packed_attention(query,
+                                       key,
+                                       value,
+                                       query_end_offsets,
+                                       actual_seq_lengths_kv,
+                                       scale,
+                                       is_causal),
+            torch::empty(/*size=*/{0}, lse_options)};
+  }
+  const auto block_size = block_table ? key.size(/*dim=*/1) : 0;
+  const auto num_key_value_heads =
+      block_table ? key.size(/*dim=*/2) / query.size(/*dim=*/2)
+                  : key.size(/*dim=*/1);
+  auto output = torch::empty(
+      {query.size(/*dim=*/0),
+       num_heads,
+       block_table ? query.size(/*dim=*/2) : value.size(/*dim=*/2)},
+      query.options());
+  auto softmax_lse =
+      softmax_lse_flag
+          ? torch::empty({query.size(/*dim=*/0), num_heads, 1}, lse_options)
+          : torch::empty(/*size=*/{0}, lse_options);
+  torch::TensorList key_tensors(key);
+  torch::TensorList value_tensors(value);
   std::optional<torch::Tensor> none_tensor = std::nullopt;
-  std::optional<torch::Tensor> atten_mask_tensor =
-      to_optional_tensor(atten_mask);
-  std::optional<torch::Tensor> block_table_tensor =
-      to_optional_tensor(block_table);
-
-  torch::IntArrayRef actual_seq_lengths_ref(actual_seq_lengths);
-  torch::IntArrayRef actual_seq_lengths_kv_ref(actual_seq_lengths_kv);
-  std::optional<torch::IntArrayRef> actual_seq_lengths_opt =
-      actual_seq_lengths_ref;
-  std::optional<torch::IntArrayRef> actual_seq_lengths_kv_opt =
-      actual_seq_lengths_kv_ref;
+  std::optional<torch::IntArrayRef> actual_seq_lengths_opt(query_end_offsets);
+  std::optional<torch::IntArrayRef> actual_seq_lengths_kv_opt(
+      actual_seq_lengths_kv);
   std::optional<torch::IntArrayRef> none_int_array = std::nullopt;
 
-  std::string layout = input_layout;
-  char* input_layout_ptr = const_cast<char*>(layout.c_str());
+  char input_layout_ptr[] = "TND";
   int64_t pre_tokens =
       pre_tokens_override >= 0 ? pre_tokens_override : kSwaIntMax;
   int64_t next_tokens = next_tokens_override >= 0
@@ -613,7 +500,7 @@ std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
                key_tensors,
                value_tensors,
                none_tensor,  // pse_shift
-               atten_mask_tensor,
+               atten_mask,
                actual_seq_lengths_opt,
                actual_seq_lengths_kv_opt,
                none_tensor,  // dequant_scale1
@@ -623,7 +510,7 @@ std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
                none_tensor,  // quant_offset2
                none_tensor,  // antiquant_scale
                none_tensor,  // antiquant_offset
-               block_table_tensor,
+               block_table,
                none_tensor,     // query_padding_size
                none_tensor,     // kv_padding_size
                none_tensor,     // key_antiquant_scale

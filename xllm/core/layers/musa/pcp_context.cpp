@@ -266,7 +266,8 @@ void build_context(const AttentionMetadata& global_metadata,
       cp_group->world_size() != kSupportedCpSize) {
     return;
   }
-  if (global_metadata.is_spec_verify || global_metadata.prefill_without_cache ||
+  if (has_verification_queries(global_metadata) ||
+      global_metadata.prefill_without_cache ||
       (!global_metadata.is_prefill && !global_metadata.is_chunked_prefill) ||
       global_metadata.q_seq_lens_vec.size() != 1 ||
       global_metadata.kv_seq_lens_vec.size() != 1) {

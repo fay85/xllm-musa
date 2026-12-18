@@ -1968,7 +1968,6 @@ def _kda_prefill_metadata(num_tokens: int) -> SimpleNamespace:
     return SimpleNamespace(
         linear_state_indices=torch.tensor([0], dtype=torch.int32),
         linear_state_read_indices=torch.tensor([0], dtype=torch.int32),
-        linear_state_write_indices=torch.tensor([0], dtype=torch.int32),
         has_initial_state=torch.tensor([0], dtype=torch.int64),
         is_prefill=True,
         is_chunked_prefill=False,
@@ -1982,7 +1981,6 @@ def _kda_decode_metadata() -> SimpleNamespace:
     return SimpleNamespace(
         linear_state_indices=torch.tensor([0], dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=False,
         is_chunked_prefill=False,
@@ -2715,7 +2713,6 @@ def _kda_chunked_prefill_metadata(num_tokens: int, *, has_initial_state: int) ->
     return SimpleNamespace(
         linear_state_indices=torch.tensor([0], dtype=torch.int32),
         linear_state_read_indices=torch.tensor([0], dtype=torch.int32),
-        linear_state_write_indices=torch.tensor([0], dtype=torch.int32),
         has_initial_state=torch.tensor([has_initial_state], dtype=torch.int64),
         is_prefill=False,
         is_chunked_prefill=True,
@@ -2776,7 +2773,6 @@ def _spec_verify_metadata(num_seqs: int, rows_per_seq: int) -> SimpleNamespace:
         # None makes it fall through to linear_state_indices, matching how a
         # real spec-verify metadata (no prefix-cache checkpoint rotation) is
         # built (R2-followup Q1: read/write always collapse for spec-verify).
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=False,
         is_chunked_prefill=True,

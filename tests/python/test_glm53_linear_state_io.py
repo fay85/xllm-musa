@@ -169,7 +169,6 @@ def test_execute_linear_without_state_indices(kda_test_environment: None) -> Non
     backend._metadata = SimpleNamespace(
         linear_state_indices=None,
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=True,
         is_chunked_prefill=False,
@@ -238,7 +237,6 @@ def test_merged_spec_verify_uses_remapped_state_indices(
     metadata = SimpleNamespace(
         linear_state_indices=per_row_indices,
         linear_state_read_indices=per_row_indices.clone(),
-        linear_state_write_indices=per_row_indices,
         has_initial_state=torch.tensor([1, 1], dtype=torch.int64),
         is_prefill=True,
         is_chunked_prefill=True,
@@ -289,7 +287,6 @@ def test_execute_linear_prefill_reads_source_and_writes_live(
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([3], dtype=torch.int32),
         linear_state_read_indices=torch.tensor([1], dtype=torch.int32),
-        linear_state_write_indices=torch.tensor([3], dtype=torch.int32),
         has_initial_state=torch.tensor([1], dtype=torch.int64),
         is_prefill=True,
         is_chunked_prefill=False,
@@ -319,7 +316,6 @@ def _plain_prefill_metadata() -> SimpleNamespace:
     return SimpleNamespace(
         linear_state_indices=torch.tensor([0], dtype=torch.int32),
         linear_state_read_indices=torch.tensor([0], dtype=torch.int32),
-        linear_state_write_indices=torch.tensor([0], dtype=torch.int32),
         has_initial_state=torch.tensor([0], dtype=torch.int64),
         is_prefill=True,
         is_chunked_prefill=False,
@@ -399,7 +395,6 @@ def test_chunked_spec_verify_dispatches_gate_and_beta(
     metadata = SimpleNamespace(
         linear_state_indices=per_row_indices,
         linear_state_read_indices=per_row_indices.clone(),
-        linear_state_write_indices=per_row_indices,
         has_initial_state=torch.tensor([1, 1], dtype=torch.int64),
         is_prefill=True,
         is_chunked_prefill=True,
@@ -449,7 +444,6 @@ def test_spec_verify_uses_prepared_request_slots(
     backend._metadata = SimpleNamespace(
         linear_state_indices=slots.repeat_interleave(width) if in_graph else slots,
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=False,
         is_chunked_prefill=chunked_verify,
@@ -491,7 +485,6 @@ def test_spec_verify_rejects_nonuniform_widths(kda_test_environment: list[dict])
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([1, 1, 3, 3, 3], dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         is_prefill=False,
         is_chunked_prefill=False,
         is_spec_verify=True,
@@ -569,7 +562,6 @@ def test_plain_decode_keeps_fused_gate_without_verify_state(kda_test_environment
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=False,
         is_chunked_prefill=False,
@@ -605,7 +597,6 @@ def test_varlen_prefill_uses_one_native_convolution(
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([0, 1, 3], dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=True,
         is_chunked_prefill=False,
@@ -665,7 +656,6 @@ def test_varlen_prefill_uses_host_q_cu_without_device_to_host_sync(
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([0, 1, 3], dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=True,
         is_chunked_prefill=False,
@@ -695,7 +685,6 @@ def test_varlen_prefill_falls_back_to_matching_host_q_lens(
     backend._metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([0, 1, 3], dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=True,
         is_chunked_prefill=False,
@@ -722,27 +711,24 @@ def _verify_metadata(
     width: int,
     in_graph: bool = False,
 ) -> SimpleNamespace:
-    from xllm.python.attention.expanded_decode_metadata import ExpandedDecodeMetadata
+    from xllm.python.attention.backend import DecodeAttentionMetadata
 
     per_row_slots = slots.repeat_interleave(width)
     kv_seq_lens = (base_lengths[:, None] + torch.arange(width)).flatten()
     expanded = None
     if in_graph and width > 1:
-        expanded = ExpandedDecodeMetadata(
+        expanded = DecodeAttentionMetadata(
             kv_seq_lens=kv_seq_lens,
             block_table=torch.zeros(per_row_slots.numel(), 1, dtype=torch.int32),
             paged_kv_indptr=None,
             paged_kv_indices=None,
             paged_kv_last_page_len=None,
-            paged_attention_tiling_data=None,
-            kv_seq_lens_host=None,
             kv_seq_lens_host_values=None,
         )
     return SimpleNamespace(
         linear_state_indices=per_row_slots,
         slot_mapping=torch.arange(per_row_slots.numel(), dtype=torch.int32),
         linear_state_read_indices=None,
-        linear_state_write_indices=None,
         has_initial_state=None,
         is_prefill=False,
         is_chunked_prefill=False,

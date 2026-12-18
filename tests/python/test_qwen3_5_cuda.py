@@ -760,7 +760,7 @@ def test_attention_biases_are_loaded() -> None:
         "lm_head.weight": torch.zeros(8, 8),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     expected_qkv_bias = torch.cat(
         (
@@ -818,7 +818,7 @@ def test_model_load_passes_the_complete_parallel_context() -> None:
         "lm_head.weight": torch.zeros(8, 8),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=1, tp_size=2)
+    model.load_weights([_StateDict(tensors)])
 
     context = layer_load.call_args.args[1]
     assert context == ParallelLoadContext(

@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -36,7 +37,6 @@ from xllm.python.layers import (
     HiddenParallelEmbedding,
     RMSNorm,
     RotaryEmbedding,
-    RowParallelLinear,
 )
 from xllm.python.layers.moe import QuantGatedMLP
 from xllm.python.model_executor.forward_context import (
@@ -44,7 +44,8 @@ from xllm.python.model_executor.forward_context import (
     get_forward_context,
     wait_for_layer_load,
 )
-from xllm.python.models.base import PyModelBase
+from xllm.python.model_loader import StateDictLike
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.weight_utils import (
     W8A8WeightLoader,
     effective_moe_tp,
@@ -295,13 +296,8 @@ class DeepseekV3Config:
     world_size: int = 1
 
     @classmethod
-    def from_dict(cls, d: dict) -> DeepseekV3Config:
-        def pick(*keys, default=None):
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DeepseekV3Config:
+        topology = d if parallel_config is None else parallel_config
         rs_raw = d.get("rope_scaling")
         rs = rs_raw if isinstance(rs_raw, dict) else {}
 
@@ -316,53 +312,53 @@ class DeepseekV3Config:
                     return d[k]
             return default
 
-        hidden = int(pick("hidden_size", default=2048))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=128))
+        hidden = int(pick_config_value(d, "hidden_size", default=2048))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=128))
         return cls(
             hidden_size=hidden,
-            n_layers=int(pick("n_layers", "num_hidden_layers", default=61)),
+            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=61)),
             n_heads=n_heads,
-            head_dim=int(pick("head_dim", default=hidden // n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=10240)),
-            vocab_size=int(pick("vocab_size", default=129280)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-6)),
-            rope_theta=float(pick("rope_theta", default=1.0e6)),
-            max_position_embeddings=int(pick("max_position_embeddings", default=4096)),
+            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=10240)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=129280)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=1.0e6)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=4096)),
             original_max_position_embeddings=int(rpick("original_max_position_embeddings", default=4096)),
             rope_scaling_factor=float(rpick("factor", "rope_scaling_factor", default=40.0)),
             rope_beta_fast=int(rpick("beta_fast", default=32)),
             rope_beta_slow=int(rpick("beta_slow", default=1)),
             rope_mscale=float(rpick("mscale", default=1.0)),
             rope_mscale_all_dim=float(rpick("mscale_all_dim", default=1.0)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=False)),
-            q_lora_rank=int(pick("q_lora_rank", default=1536)),
-            kv_lora_rank=int(pick("kv_lora_rank", default=512)),
-            index_n_heads=int(pick("index_n_heads", default=64)),
-            index_head_dim=int(pick("index_head_dim", default=128)),
-            index_topk=int(pick("index_topk", default=2048)),
-            qk_nope_head_dim=int(pick("qk_nope_head_dim", default=128)),
-            qk_rope_head_dim=int(pick("qk_rope_head_dim", default=64)),
-            v_head_dim=int(pick("v_head_dim", default=128)),
-            first_k_dense_replace=int(pick("first_k_dense_replace", default=3)),
-            moe_layer_freq=int(pick("moe_layer_freq", default=1)),
-            n_routed_experts=int(pick("n_routed_experts", default=256)),
-            n_shared_experts=int(pick("n_shared_experts", default=1)),
-            num_experts_per_tok=int(pick("num_experts_per_tok", default=8)),
-            n_group=int(pick("n_group", default=8)),
-            topk_group=int(pick("topk_group", default=4)),
-            routed_scaling_factor=float(pick("routed_scaling_factor", default=2.5)),
-            topk_method=str(pick("topk_method", default="noaux_tc")),
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=2048)),
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
-            ep_size=int(pick("ep_size", default=1)),
-            ep_rank=int(pick("ep_rank", default=0)),
-            dp_size=int(pick("dp_size", default=1)),
-            dp_rank=int(pick("dp_rank", default=0)),
-            moe_tp_size=int(pick("moe_tp_size", default=1)),
-            moe_tp_rank=int(pick("moe_tp_rank", default=0)),
-            world_size=int(pick("world_size", default=1)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
+            q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=1536)),
+            kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
+            index_n_heads=int(pick_config_value(d, "index_n_heads", default=64)),
+            index_head_dim=int(pick_config_value(d, "index_head_dim", default=128)),
+            index_topk=int(pick_config_value(d, "index_topk", default=2048)),
+            qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=128)),
+            qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
+            v_head_dim=int(pick_config_value(d, "v_head_dim", default=128)),
+            first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=3)),
+            moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
+            n_routed_experts=int(pick_config_value(d, "n_routed_experts", default=256)),
+            n_shared_experts=int(pick_config_value(d, "n_shared_experts", default=1)),
+            num_experts_per_tok=int(pick_config_value(d, "num_experts_per_tok", default=8)),
+            n_group=int(pick_config_value(d, "n_group", default=8)),
+            topk_group=int(pick_config_value(d, "topk_group", default=4)),
+            routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
+            topk_method=str(pick_config_value(d, "topk_method", default="noaux_tc")),
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
+            tp_size=int(pick_config_value(topology, "tp_size", default=1)),
+            tp_rank=int(pick_config_value(topology, "tp_rank", default=0)),
+            ep_size=int(pick_config_value(topology, "ep_size", default=1)),
+            ep_rank=int(pick_config_value(topology, "ep_rank", default=0)),
+            dp_size=int(pick_config_value(topology, "dp_size", default=1)),
+            dp_rank=int(pick_config_value(topology, "dp_rank", default=0)),
+            moe_tp_size=int(pick_config_value(topology, "moe_tp_size", default=1)),
+            moe_tp_rank=int(pick_config_value(topology, "moe_tp_rank", default=0)),
+            world_size=int(pick_config_value(topology, "world_size", default=1)),
         )
 
     def head_split(self) -> tuple[int, int]:
@@ -1229,7 +1225,7 @@ class DeepseekV3MoE(nn.Module):
         if not self._all_dp_ranks_are_decode(metadata):
             return False
         expanded = getattr(metadata, "expanded_decode_metadata", None)
-        if expanded is not None and bool(getattr(expanded, "enabled", True)):
+        if expanded is not None:
             return True
         return not (metadata.is_prefill or metadata.is_chunked_prefill)
 
@@ -1590,18 +1586,14 @@ class DeepseekV3Model(nn.Module):
 class DeepseekV3ForCausalLM(PyModelBase):
     """DeepSeek-V3.2 causal LM. Registered under ``model_type='deepseek_v32'``."""
 
-    def __init__(self, config: dict, build_model: bool = True) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
-        self.cfg = DeepseekV3Config.from_dict(config)
-        self.cfg.tp_size = int(config.get("tp_size", 1))
-        self.cfg.tp_rank = int(config.get("tp_rank", _tp_rank_from_device(config.get("device", "npu:0"))))
-        self.cfg.ep_size = int(config.get("ep_size", 1))
-        self.cfg.ep_rank = int(config.get("ep_rank", 0))
-        self.cfg.dp_size = int(config.get("dp_size", 1))
-        self.cfg.dp_rank = int(config.get("dp_rank", 0))
-        self.cfg.moe_tp_size = int(config.get("moe_tp_size", 1))
-        self.cfg.moe_tp_rank = int(config.get("moe_tp_rank", 0))
-        self.cfg.world_size = int(config.get("world_size", self.cfg.tp_size))
+        self.cfg = DeepseekV3Config.from_dict(config, topology)
+        self.cfg.tp_rank = int(topology.get("tp_rank", _tp_rank_from_device(config.get("device", "npu:0"))))
+        self.cfg.world_size = int(topology.get("world_size", self.cfg.tp_size))
         # C++ computes moe_tp_size = world_size / ep_size, which conflates DP
         # replicas with TP shards when dp > 1.  With ep=1 the expert weights
         # are sharded by tp_size (not moe_tp_size), and the C++-created
@@ -1621,16 +1613,14 @@ class DeepseekV3ForCausalLM(PyModelBase):
                 self.cfg.moe_tp_size = self.cfg.moe_tp_size // self.cfg.dp_size
         if hasattr(self.cfg, "validate"):
             self.cfg.validate()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.dtype = dtype
         self.device = device
         tp = self.cfg.tp_size
         assert self.cfg.vocab_size % tp == 0
-        self.model: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
-        if build_model:
-            self._build_model()
+        self._build_model()
 
     def _build_model(self) -> None:
         tp = self.cfg.tp_size
@@ -1648,21 +1638,14 @@ class DeepseekV3ForCausalLM(PyModelBase):
             device=self.device,
         )
 
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-        load_lm_head: bool = True,
-        load_embedding: bool = True,
-        loader: Optional[W8A8WeightLoader] = None,
-    ) -> None:
-        cfg = self.cfg
-        if loader is None:
-            loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        loader = W8A8WeightLoader(self, state_dicts)
+        self._load_weights(loader)
+        loader.copy_shard("model.embed_tokens.weight", dim=1)
+        loader.copy_shard("lm_head.weight", dim=0)
 
-        if load_embedding:
-            loader.copy_shard("model.embed_tokens.weight", dim=1)
+    def _load_weights(self, loader: W8A8WeightLoader) -> None:
+        cfg = self.cfg
 
         for i in range(cfg.n_layers):
             p = f"model.layers.{i}."
@@ -1699,5 +1682,3 @@ class DeepseekV3ForCausalLM(PyModelBase):
             self.model.layers[i].mlp.load_from_checkpoint(loader, p + "mlp.")
 
         loader.copy_replicated("model.norm.weight")
-        if load_lm_head:
-            loader.copy_shard("lm_head.weight", dim=0)

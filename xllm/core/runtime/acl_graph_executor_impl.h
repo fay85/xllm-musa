@@ -144,14 +144,18 @@ class AclGraph {
   }
 
  private:
-  // Print graph held tensors for debugging
-  void print_graph_tensors() const;
-
   // Initialize capture stream if not already initialized
   void initialize_streams(c10::DeviceIndex device_index,
                           const c10_npu::NPUStream& capture_stream);
   void make_graph_wait_for_current_stream(aclrtStream current_stream);
   void make_current_stream_wait_for_graph(aclrtStream current_stream);
+  std::optional<ModelInputParams> update_replay_inputs(
+      const torch::Tensor& tokens,
+      const torch::Tensor& positions,
+      const std::vector<KVCache>& kv_cache,
+      const ModelInputParams& params,
+      bool needs_graph_metadata,
+      bool skip_token_update);
   void prepare_model_graph_metadata(CausalLM* model,
                                     const torch::Tensor& positions,
                                     ModelInputParams& params);

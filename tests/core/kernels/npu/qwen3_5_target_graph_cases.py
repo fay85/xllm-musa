@@ -22,8 +22,7 @@ from types import SimpleNamespace
 
 import torch
 
-from xllm.python.attention.backend import LayerCache
-from xllm.python.attention.expanded_decode_metadata import ExpandedDecodeMetadata
+from xllm.python.attention.backend import DecodeAttentionMetadata, LayerCache
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
@@ -55,14 +54,12 @@ def _target_metadata(
     input_ids = torch.tensor(
         [(slot + step + offset) % 128 for slot in slots for offset in range(width)], dtype=torch.int32, device=_DEVICE
     )
-    expanded = ExpandedDecodeMetadata(
+    expanded = DecodeAttentionMetadata(
         kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=_DEVICE),
         block_table=row_blocks,
         paged_kv_indptr=torch.arange(tokens + 1, dtype=torch.int32, device=_DEVICE),
         paged_kv_indices=row_blocks.flatten(),
         paged_kv_last_page_len=torch.tensor(lengths, dtype=torch.int32, device=_DEVICE),
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=None,
         kv_seq_lens_host_values=lengths,
     )
     boundaries = list(range(0, tokens + 1, width))
@@ -85,7 +82,6 @@ def _target_metadata(
         q_seq_lens_host=torch.full((batch,), width, dtype=torch.int32),
         linear_state_indices=logical_slots,
         linear_state_read_indices=logical_slots,
-        linear_state_write_indices=logical_slots,
         has_initial_state=torch.ones(batch, dtype=torch.bool, device=_DEVICE),
         num_accepted_tokens=torch.tensor(accepted, dtype=torch.int32, device=_DEVICE),
         kpool_query_lens=(),

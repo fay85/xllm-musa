@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <tuple>
+
 #include "attention.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
@@ -37,28 +39,39 @@ class Qwen2AttentionImpl : public torch::nn::Module {
   Qwen2AttentionImpl() = default;
   Qwen2AttentionImpl(const ModelContext& context);
 
-  torch::Tensor forward(const torch::Tensor& positions,
-                        const torch::Tensor& hidden_states,
-                        const AttentionMetadata& attn_metadata,
-                        KVCache& kv_cache);
+  virtual torch::Tensor forward(const torch::Tensor& positions,
+                                const torch::Tensor& hidden_states,
+                                const AttentionMetadata& attn_metadata,
+                                KVCache& kv_cache);
 
-  void load_state_dict(const StateDict& state_dict);
+  virtual void load_state_dict(const StateDict& state_dict);
 
-  void verify_loaded_weights(const std::string& prefix) const;
+  virtual void verify_loaded_weights(const std::string& prefix) const;
 
   // Get FP8 input scale from qkv_proj for fused RMSNorm+FP8 quantization
   std::optional<torch::Tensor> get_fp8_input_scale() const;
 
- private:
+ protected:
+  Qwen2AttentionImpl(const ModelContext& context, bool qkv_bias);
+
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> split_qkv(
+      const torch::Tensor& qkv) const;
+
+  torch::Tensor forward_attention(const AttentionMetadata& attn_metadata,
+                                  const torch::Tensor& query,
+                                  const torch::Tensor& key,
+                                  torch::Tensor& value,
+                                  KVCache& kv_cache);
+
   int64_t num_heads_;
   int64_t num_kv_heads_;
-  int64_t num_kv_head_replicas_;
   int64_t head_dim_;
   int64_t q_size_;
   int64_t kv_size_;
-  float scaling_;
-  bool is_qwen3_style_;
-  bool can_use_fused_qk_norm_rope_;
+  LoRAQKVParallelLinear qkv_proj_{nullptr};
+  MRotaryEmbedding rotary_emb_{nullptr};
+
+ private:
   // The fused QKV loader only exposes an aggregate loaded flag. Preserve the
   // logical checkpoint names across shards so verification can identify the
   // missing projection precisely.
@@ -66,12 +79,8 @@ class Qwen2AttentionImpl : public torch::nn::Module {
   bool k_proj_weight_seen_ = false;
   bool v_proj_weight_seen_ = false;
 
-  LoRAQKVParallelLinear qkv_proj_{nullptr};  // LoRA-wrapped drop-in
-  LoRARowParallelLinear o_proj_{nullptr};    // LoRA-wrapped drop-in
-  RMSNorm q_norm_{nullptr};
-  RMSNorm k_norm_{nullptr};
+  LoRARowParallelLinear o_proj_{nullptr};
   Attention attn_{nullptr};
-  MRotaryEmbedding rotary_emb_{nullptr};
 };
 TORCH_MODULE(Qwen2Attention);
 

@@ -100,8 +100,6 @@ class Worker {
   const bool is_driver();
 
   // prepare input for execution
-  ForwardInput prepare_inputs(Batch& batch);
-
   std::optional<ForwardOutput> step(const ForwardInput& inputs);
 
   // initialize model, cache manager. async call

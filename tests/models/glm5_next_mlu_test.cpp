@@ -57,13 +57,13 @@ TEST(Glm5NextMluDeathTest, RejectsNonSpanVerificationBeforeUsingInputs) {
   const torch::Tensor tokens;
   const torch::Tensor positions;
   ModelInputParams params;
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = 1;
   EXPECT_DEATH(model.forward(tokens, positions, caches, params),
                "requires chunked-prefill");
 
-  params.is_spec_verify = false;
+  params.meta.num_speculative_tokens = 0;
   params.attn_metadata = std::make_shared<layer::AttentionMetadata>();
-  params.attn_metadata->is_spec_verify = true;
+  params.attn_metadata->num_speculative_tokens = 1;
   EXPECT_DEATH(model.forward(tokens, positions, caches, params),
                "requires chunked-prefill");
 }
@@ -110,8 +110,8 @@ TEST(Glm5NextMluMetadataTest,
   ASSERT_FALSE(synchronizer->synchronize_layer(/*layer_index=*/0));
   const auto make_input = [&](BatchForwardType type) {
     ModelInputParams params;
-    params.is_spec_verify = type.is_chunked_prefill();
-    const int32_t width = params.is_spec_verify ? 2 : 1;
+    const int32_t width = type.is_chunked_prefill() ? 2 : 1;
+    params.meta.num_speculative_tokens = width - 1;
     params.meta.batch_forward_type = type;
     params.meta.num_sequences = 2;
     params.meta.actual_num_sequences = 2;
@@ -140,7 +140,7 @@ TEST(Glm5NextMluMetadataTest,
     params.parallel.dp_is_decode = {type.is_decode() ? 1 : 0};
     params.parallel.layers_per_event = 1;
     params.parallel.layer_wise_load_synchronizer = synchronizer;
-    if (params.is_spec_verify) {
+    if (params.has_verification_queries()) {
       params.num_accepted_tokens = torch::ones({2}, torch::kInt32);
     }
     return params;

@@ -46,7 +46,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -54,6 +54,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+
+from xllm.python.model_loader import StateDictLike
 
 try:
     import torch_npu  # noqa: F401
@@ -97,7 +99,7 @@ from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
 # Warn once per process: Glm5NextIndexer is built once per layer.
 _fused_kpool_warned = False
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.glm5_next_kpool import (
     append_causal_tail,
     prepare_fused_kpool_states,
@@ -288,7 +290,7 @@ class Glm5NextConfig:
             self.moe_tp_rank = self.tp_rank
 
     @classmethod
-    def from_dict(cls, d: dict) -> Glm5NextConfig:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> Glm5NextConfig:
         # Multimodal full-weight configs nest text-model fields under
         # "text_config"; single-model configs are flat. Merge text_config into
         # the top level (without clobbering top-level overrides) so the flat
@@ -296,21 +298,16 @@ class Glm5NextConfig:
         tc = d.get("text_config")
         if isinstance(tc, dict):
             d = {**tc, **d}
+        topology = d if parallel_config is None else parallel_config
 
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
-        hidden = int(pick("hidden_size", default=4096))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=64))
-        n_layers = int(pick("n_layers", "num_hidden_layers", default=45))
-        first_k_dense = int(pick("first_k_dense_replace", default=3))
-        degree = int(pick("expert_parallel_degree", default=0))
+        hidden = int(pick_config_value(d, "hidden_size", default=4096))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=64))
+        n_layers = int(pick_config_value(d, "n_layers", "num_hidden_layers", default=45))
+        first_k_dense = int(pick_config_value(d, "first_k_dense_replace", default=3))
+        degree = int(pick_config_value(topology, "expert_parallel_degree", default=0))
 
         # KDA linear_attn_config (transformers stores it as a dict)
-        lac = pick("linear_attn_config", default=None) or {}
+        lac = pick_config_value(d, "linear_attn_config", default=None) or {}
         kda_heads = int(lac.get("num_heads", 64))
         kda_dim = int(lac.get("head_dim", 128))
         conv_k = int(lac.get("short_conv_kernel_size", 4))
@@ -326,77 +323,86 @@ class Glm5NextConfig:
             lower_bound = -5.0
 
         cfg = cls(
-            model_type=str(pick("model_type", default="glm5_next")),
+            model_type=str(pick_config_value(d, "model_type", default="glm5_next")),
             hidden_size=hidden,
             n_layers=n_layers,
             n_heads=n_heads,
-            n_kv_heads=int(pick("n_kv_heads", "num_key_value_heads", default=n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=12288)),
-            vocab_size=int(pick("vocab_size", default=154880)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-5)),
-            rope_theta=float(pick("rope_theta", default=10000.0)),
-            max_position_embeddings=int(pick("max_position_embeddings", default=1104096)),
-            hidden_act=str(pick("hidden_act", default="silu")),
-            attention_bias=bool(pick("attention_bias", default=False)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=False)),
-            q_lora_rank=int(pick("q_lora_rank", default=1536)),
-            kv_lora_rank=int(pick("kv_lora_rank", default=512)),
-            qk_nope_head_dim=int(pick("qk_nope_head_dim", default=256)),
-            qk_rope_head_dim=int(pick("qk_rope_head_dim", default=0)),
-            v_head_dim=int(pick("v_head_dim", default=256)),
+            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=12288)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=154880)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-5)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=10000.0)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=1104096)),
+            hidden_act=str(pick_config_value(d, "hidden_act", default="silu")),
+            attention_bias=bool(pick_config_value(d, "attention_bias", default=False)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
+            q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=1536)),
+            kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
+            qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=256)),
+            qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=0)),
+            v_head_dim=int(pick_config_value(d, "v_head_dim", default=256)),
             kda_num_heads=kda_heads,
             kda_head_dim=kda_dim,
             short_conv_kernel_size=conv_k,
             linear_lower_bound=lower_bound,
-            swiglu_limit=float(pick("swiglu_limit", default=10.0)) or 10.0,
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=2048)),
-            n_routed_experts=int(pick("n_routed_experts", "num_local_experts", "num_experts", default=288)),
-            n_shared_experts=int(pick("n_shared_experts", default=1)),
-            num_experts_per_tok=int(pick("num_experts_per_tok", default=8)),
-            n_group=int(pick("n_group", default=1)),
-            topk_group=int(pick("topk_group", default=1)),
-            routed_scaling_factor=float(pick("routed_scaling_factor", default=2.5)),
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
+            swiglu_limit=float(pick_config_value(d, "swiglu_limit", default=10.0)) or 10.0,
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
+            n_routed_experts=int(
+                pick_config_value(d, "n_routed_experts", "num_local_experts", "num_experts", default=288)
+            ),
+            n_shared_experts=int(pick_config_value(d, "n_shared_experts", default=1)),
+            num_experts_per_tok=int(pick_config_value(d, "num_experts_per_tok", default=8)),
+            n_group=int(pick_config_value(d, "n_group", default=1)),
+            topk_group=int(pick_config_value(d, "topk_group", default=1)),
+            routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
             first_k_dense_replace=first_k_dense,
-            index_n_heads=int(pick("index_n_heads", default=32)),
-            index_head_dim=int(pick("index_head_dim", default=128)),
-            index_topk=int(pick("index_topk", default=2048)),
-            index_kpool=int(pick("index_kpool", default=1)),
-            index_kpool_compress=bool(pick("index_kpool_compress", default=False)),
-            index_kpool_always_select_tail=bool(pick("index_kpool_always_select_tail", default=False)),
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
-            ep_size=int(pick("ep_size", default=1)),
-            ep_rank=int(pick("ep_rank", default=0)),
-            dp_size=int(pick("dp_size", default=1)),
-            dp_rank=int(pick("dp_rank", default=0)),
-            moe_tp_size=int(pick("moe_tp_size", default=pick("tp_size", default=1))),
-            moe_tp_rank=int(pick("moe_tp_rank", default=pick("tp_rank", default=0))),
-            cp_size=int(pick("cp_size", default=1)),
-            cp_rank=int(pick("cp_rank", default=0)),
-            eplv2_sequence_parallel=bool(pick("eplv2_sequence_parallel", default=True)),
-            eplv2_shared_overlap=bool(pick("eplv2_shared_overlap", default=True)),
+            index_n_heads=int(pick_config_value(d, "index_n_heads", default=32)),
+            index_head_dim=int(pick_config_value(d, "index_head_dim", default=128)),
+            index_topk=int(pick_config_value(d, "index_topk", default=2048)),
+            index_kpool=int(pick_config_value(d, "index_kpool", default=1)),
+            index_kpool_compress=bool(pick_config_value(d, "index_kpool_compress", default=False)),
+            index_kpool_always_select_tail=bool(pick_config_value(d, "index_kpool_always_select_tail", default=False)),
+            tp_size=int(pick_config_value(topology, "tp_size", default=1)),
+            tp_rank=int(pick_config_value(topology, "tp_rank", default=0)),
+            ep_size=int(pick_config_value(topology, "ep_size", default=1)),
+            ep_rank=int(pick_config_value(topology, "ep_rank", default=0)),
+            dp_size=int(pick_config_value(topology, "dp_size", default=1)),
+            dp_rank=int(pick_config_value(topology, "dp_rank", default=0)),
+            moe_tp_size=int(
+                pick_config_value(topology, "moe_tp_size", default=pick_config_value(topology, "tp_size", default=1))
+            ),
+            moe_tp_rank=int(
+                pick_config_value(topology, "moe_tp_rank", default=pick_config_value(topology, "tp_rank", default=0))
+            ),
+            cp_size=int(pick_config_value(topology, "cp_size", default=1)),
+            cp_rank=int(pick_config_value(topology, "cp_rank", default=0)),
+            eplv2_sequence_parallel=bool(pick_config_value(d, "eplv2_sequence_parallel", default=True)),
+            eplv2_shared_overlap=bool(pick_config_value(d, "eplv2_shared_overlap", default=True)),
             eplv2_mc2_max_tokens_per_rank=int(
-                pick(
+                pick_config_value(
+                    d,
                     "eplv2_mc2_max_tokens_per_rank",
                     default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512") if degree == 2 else "512",
                 )
             ),
-            num_speculative_tokens=int(pick("num_speculative_tokens", default=0)),
-            enable_eplb=bool(pick("enable_eplb", default=False)),
+            num_speculative_tokens=int(pick_config_value(d, "num_speculative_tokens", default=0)),
+            enable_eplb=bool(pick_config_value(d, "enable_eplb", default=False)),
             expert_parallel_degree=degree,
-            enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
-            enable_kda_cp=bool(pick("enable_kda_cp", default=True)),
-            mmrs_comm_mode=str(pick("mmrs_comm_mode", default="aiv")),
-            mega_moe_context=pick("mega_moe_context", default=None),
-            mega_moe_ccl_buffer_size=int(pick("mega_moe_ccl_buffer_size", default=0)),
-            mega_moe_num_max_tokens_per_rank=int(pick("mega_moe_num_max_tokens_per_rank", default=0)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
+            enable_mega_moe=bool(pick_config_value(d, "enable_mega_moe", default=False)),
+            enable_kda_cp=bool(pick_config_value(d, "enable_kda_cp", default=True)),
+            mmrs_comm_mode=str(pick_config_value(d, "mmrs_comm_mode", default="aiv")),
+            mega_moe_context=pick_config_value(d, "mega_moe_context", default=None),
+            mega_moe_ccl_buffer_size=int(pick_config_value(d, "mega_moe_ccl_buffer_size", default=0)),
+            mega_moe_num_max_tokens_per_rank=int(pick_config_value(d, "mega_moe_num_max_tokens_per_rank", default=0)),
+            layers_to_capture=tuple(
+                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
+            ),
             # mHC fields: ModelArgs may emit a 0 default (un-plumbed); treat 0
             # /None as unset and fall back to the real 300B defaults.
-            hc_mult=(int(pick("hc_mult", default=4)) or 4),
-            hc_eps=(float(pick("hc_eps", default=1e-6)) or 1e-6),
-            hc_sinkhorn_iters=(int(pick("hc_sinkhorn_iters", default=20)) or 20),
+            hc_mult=(int(pick_config_value(d, "hc_mult", default=4)) or 4),
+            hc_eps=(float(pick_config_value(d, "hc_eps", default=1e-6)) or 1e-6),
+            hc_sinkhorn_iters=(int(pick_config_value(d, "hc_sinkhorn_iters", default=20)) or 20),
         )
         cfg._resolve_schedules(full_attn_layers, d)
         cfg._validate_moe_parallelism()
@@ -612,8 +618,6 @@ class Glm5NextKdaAttention(Attention):
     KDA math is dispatched through ``NpuPagedAttentionBackend`` to fused
     ``fla_npu`` operators.
     """
-
-    is_glm_next_kda: bool = True
 
     def __init__(self, cfg: Glm5NextConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__(
@@ -2546,7 +2550,6 @@ class Glm5NextExperts(nn.Module):
         """
         n_tokens, topk = top_k_index.shape
         hidden = hidden_states.shape[-1]
-        N = n_tokens * topk  # total number of token-expert assignments
 
         flat_indices = top_k_index.flatten()  # [N]
         flat_weights = top_k_weights.flatten()  # [N]
@@ -3452,35 +3455,6 @@ class Glm5NextModel(nn.Module):
         return self.aux_hidden_capture.finalize(h, aux_hidden_buffer)
 
 
-def _resolve_module(root: nn.Module, dotted: str) -> nn.Module:
-    """Walk a dotted parameter name (``model.layers.0.self_attn.q_a_proj``)
-    to the owning submodule, handling integer ``ModuleList`` indices."""
-    obj: nn.Module = root
-    for part in dotted.rstrip(".").split("."):
-        if part.isdigit():
-            obj = obj[int(part)]  # type: ignore[index]
-        else:
-            obj = getattr(obj, part)
-    return obj
-
-
-def _w8a8_shard_dims(fp_dim: Optional[int]) -> Optional[dict]:
-    """W8A8 shard map for ``QLinear.load_w8a8`` from the fp shard dim.
-
-    - ``fp_dim is None`` (replicated, e.g. q_a_proj / kv_a_proj): no shard.
-    - ``fp_dim == 0`` (column-parallel, e.g. q_b_proj): weight and per-output
-      scales, offsets and biases shard dim 0.
-    - ``fp_dim == 1`` (row-parallel, e.g. o_proj): only the weight shards dim 1;
-      deq_scale/quant_bias are unsharded (the output is gathered, not split).
-    Mirrors deepseek_v32's ``load_weights`` shard-dim choices.
-    """
-    if fp_dim is None:
-        return None
-    if fp_dim == 1:
-        return {"weight": 1}
-    return {"weight": 0, "deq_scale": 0, "quant_bias": 0, "weight_scale": 0, "weight_offset": 0}
-
-
 def _call_process_weights_after_loading(module: nn.Module) -> None:
     """Invoke ``process_weights_after_loading`` if the module defines it.
 
@@ -3521,14 +3495,35 @@ def _real_ckpt_aliases(name: str) -> list:
     return out
 
 
+class _Glm5NextWeightLoader(QLinearWeightLoader):
+    def _resolve(self, name: str) -> tuple[StateDictLike | None, str]:
+        source = super().find(name)
+        if source is not None:
+            return source, name
+        for alias in _real_ckpt_aliases(name):
+            source = super().find(alias)
+            if source is not None:
+                return source, alias
+        return None, name
+
+    def find(self, name: str) -> StateDictLike | None:
+        return self._resolve(name)[0]
+
+    def load_tensor(self, name: str) -> torch.Tensor:
+        source, key = self._resolve(name)
+        if source is None:
+            raise KeyError(f"checkpoint tensor not found: {name}")
+        return source.get_tensor(key)
+
+
 class Glm5NextForCausalLM(PyModelBase):
     """glm5_next causal LM. Registered under model_type='glm5_next'."""
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        self.cfg = Glm5NextConfig.from_dict(config)
-        self.cfg.tp_size = int(config.get("tp_size", 1))
-        self.cfg.tp_rank = int(config.get("tp_rank", 0))
+        self.cfg = Glm5NextConfig.from_dict(config, parallel_config)
         for name, val in (
             ("n_heads", self.cfg.n_heads),
             ("intermediate_size", self.cfg.intermediate_size),
@@ -3537,7 +3532,7 @@ class Glm5NextForCausalLM(PyModelBase):
             ("hidden_size", self.cfg.hidden_size),
         ):
             assert val % self.cfg.tp_size == 0, f"{name} {val} not divisible by tp {self.cfg.tp_size}"
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0" if torch_npu else "cpu"))
         self.dtype = dtype
         self.device = device
@@ -3564,45 +3559,11 @@ class Glm5NextForCausalLM(PyModelBase):
         return self.lm_head(hidden)
 
     # -- weight loading ---------------------------------------------------
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        L = QLinearWeightLoader(self, state_dicts, tp_size, tp_rank)
-        kda_loader = QLinearWeightLoader(
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        L = _Glm5NextWeightLoader(self, state_dicts, self.cfg.tp_size, self.cfg.tp_rank)
+        kda_loader = _Glm5NextWeightLoader(
             self, state_dicts, self.cfg.kda_head_parallel_size, self.cfg.kda_head_parallel_rank
         )
-
-        # Wrap the underlying loader's find/load_tensor with real-checkpoint key
-        # aliasing (model. -> model.language_model. + mHC {site}_hc.{param} ->
-        # hc_{site}_{param}). Exact key (fake weights) is tried first, then the
-        # real-ckpt aliases, so both fake and real checkpoints load. load_tensor
-        # must resolve to the aliased name too (it calls sd.get_tensor(name)).
-        _orig_find = L._w8.find
-        _orig_load_tensor = L._w8.load_tensor
-
-        def _resolve(name):
-            if _orig_find(name) is not None:
-                return name
-            for alias in _real_ckpt_aliases(name):
-                if _orig_find(alias) is not None:
-                    return alias
-            return None
-
-        def _aliased_find(name):
-            resolved = _resolve(name)
-            return _orig_find(resolved) if resolved is not None else None
-
-        def _aliased_load_tensor(name):
-            resolved = _resolve(name)
-            assert resolved is not None, f"checkpoint tensor not found: {name}"
-            return _orig_load_tensor(resolved)
-
-        L._w8.find = _aliased_find
-        L._w8.load_tensor = _aliased_load_tensor
-        L.find = _aliased_find
-        L.load_tensor = _aliased_load_tensor
-        kda_loader._w8.find = _aliased_find
-        kda_loader._w8.load_tensor = _aliased_load_tensor
-        kda_loader.find = _aliased_find
-        kda_loader.load_tensor = _aliased_load_tensor
 
         # embed_tokens: HiddenParallelEmbedding — shard the hidden dim (dim 1).
         L.load_fp("model.embed_tokens.weight", dim=1)
@@ -3639,21 +3600,18 @@ class Glm5NextForCausalLM(PyModelBase):
         per-channel scales, while older checkpoints use static input scales.
         Both formats load into the QLinear submodule used by forward.
         """
-        mod = _resolve_module(self, prefix + proj)
-        assert isinstance(mod, QLinear), f"{prefix}{proj} is not a QLinear"
-        if L.probe_quant(prefix, proj):
-            has_static_scale = L.find(prefix + proj + ".deq_scale") is not None
-            has_dynamic_scale = L.find(prefix + proj + ".weight_scale") is not None
-            if has_static_scale and has_dynamic_scale:
-                raise ValueError(f"{prefix}{proj} carries both static and dynamic W8A8 scales")
-            quant_format = "dynamic" if has_dynamic_scale else "static"
-            mod.resolve_quant(True, quant_format=quant_format)
-            shard_dims = _w8a8_shard_dims(fp_dim)
-            mod.load_w8a8(L, prefix, proj, shard_dims, quant_format=quant_format)
+        name = prefix + proj
+        mod = cast(QLinear, self.get_submodule(name))
+        has_static_scale = L.has(name + ".deq_scale")
+        has_dynamic_scale = L.has(name + ".weight_scale")
+        if has_static_scale and has_dynamic_scale:
+            raise ValueError(f"{name} carries both static and dynamic W8A8 scales")
+        if has_static_scale or has_dynamic_scale:
+            mod.load_w8a8(L, name, fp_dim, "dynamic" if has_dynamic_scale else "static")
             mod.process_weights_after_loading()
         else:
             mod.resolve_quant(False)
-            L.load_fp(prefix + proj + ".weight", dim=fp_dim)
+            L.load_fp(name + ".weight", dim=fp_dim)
 
     def _load_dsa_attn(self, L, attn: str, i: int) -> None:
         # q_a_proj / kv_a_proj_with_mqa: replicated QLinear (no shard).
@@ -3737,8 +3695,8 @@ class Glm5NextForCausalLM(PyModelBase):
         ``load_w8a8_mlp_into_qlinear`` does the same cat+shard for the quant
         tensors, writing into each QLinear's ``_w8a8`` submodule.
         """
-        gate_mod = _resolve_module(self, mlp_pfx + "gate_up_proj")
-        down_mod = _resolve_module(self, mlp_pfx + "down_proj")
+        gate_mod = self.get_submodule(mlp_pfx + "gate_up_proj")
+        down_mod = self.get_submodule(mlp_pfx + "down_proj")
         assert isinstance(gate_mod, QLinear) and isinstance(down_mod, QLinear), (
             f"{mlp_pfx}gate_up_proj/down_proj must be QLinear"
         )

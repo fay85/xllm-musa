@@ -271,14 +271,13 @@ def test_vision_weight_loading_accepts_checkpoint_projector_aliases() -> None:
     state_dict = MagicMock()
     state_dict.has.side_effect = checkpoint.__contains__
     state_dict.get_tensor.side_effect = checkpoint.__getitem__
-    loaded = model.load_weights([state_dict], tp_rank=0, tp_size=1)
-    assert loaded == set(expected)
+    model.load_weights([state_dict])
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(parameter, expected[name])
 
 
 @pytest.mark.parametrize("missing", [True, False])
-def test_vision_weight_errors_identify_loader_and_encoder_rank(missing: bool) -> None:
+def test_vision_weight_errors_identify_parallel_ranks(missing: bool) -> None:
     config = _tiny_config()
     config.update(tp_size=4, tp_rank=2)
     model = KimiK3VisionModel(config)
@@ -287,8 +286,8 @@ def test_vision_weight_errors_identify_loader_and_encoder_rank(missing: bool) ->
     state_dict.has.side_effect = lambda key: not missing and key == name
     state_dict.get_tensor.return_value = torch.empty(1)
     expected_error = KeyError if missing else ValueError
-    with pytest.raises(expected_error, match="loader TP 2/4, vision TP 0/1, encoder DP 2/4"):
-        model.load_weights([state_dict], tp_rank=2, tp_size=4)
+    with pytest.raises(expected_error, match="vision TP 0/1, encoder DP 2/4"):
+        model.load_weights([state_dict])
 
 
 def test_config_reads_flat_model_args_without_using_text_dimensions() -> None:

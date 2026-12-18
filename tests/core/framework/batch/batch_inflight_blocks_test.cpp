@@ -41,8 +41,8 @@ TEST(ForwardEmptyInputTest, DefinedEmptyTensorsKeepDestinationWithoutArena) {
       torch::empty({0, 0}, options);
   ForwardInput prepared;
   ASSERT_TRUE(input.to_contiguous_input_buffer(destination, prepared));
-  EXPECT_TRUE(prepared.device_tensors_ready);
-  EXPECT_FALSE(prepared.device_input_buffer.defined());
+  EXPECT_TRUE(prepared.runtime_.device_tensors_ready);
+  EXPECT_FALSE(prepared.runtime_.device_input_buffer.defined());
   for (const torch::Tensor& tensor :
        {prepared.token_ids,
         prepared.positions,

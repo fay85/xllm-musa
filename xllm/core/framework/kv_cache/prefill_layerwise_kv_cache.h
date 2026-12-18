@@ -34,7 +34,7 @@ namespace xllm {
 
 struct BlockTransferInfo;
 struct HostBackedKVRestore;
-struct ModelInputParams;
+class ModelInputParams;
 class PrefillLayerwiseForwardContext;
 class PrefillLayerwiseKVCache;
 class ProcessGroup;
@@ -330,7 +330,6 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
                       int64_t layer_index) const;
   KVCache active_layer_cache(int64_t layer_index) const;
   bool owns_host_pool_restore() const { return host_pool_.local_rank_ == 0; }
-  int64_t device_bytes() const { return device_bytes_; }
   int64_t host_bytes() const { return host_pool_.bytes_; }
 
  private:

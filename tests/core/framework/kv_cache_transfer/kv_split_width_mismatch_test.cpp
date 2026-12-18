@@ -71,18 +71,6 @@ class KVTransferValidatorProbe : public KVCacheTransfer {
   }
 };
 
-class BatchInputBuilderTestPeer final {
- public:
-  static TransferKVInfo build_step_transfer_info(
-      const TransferKVInfo& full_info,
-      Sequence* sequence,
-      uint32_t seq_len,
-      uint32_t kv_split_size) {
-    return BatchInputBuilder::build_step_transfer_info(
-        full_info, sequence, seq_len, kv_split_size);
-  }
-};
-
 namespace {
 
 // The mapping decision, bound to the production composition both dispatch
@@ -177,17 +165,6 @@ TransferKVInfo full_transfer_info(const std::vector<uint64_t>& remote_ids,
   return info;
 }
 
-// Exercise only the production per-step mapping helper. The full public
-// forward-input path requires additional runtime/builder state unrelated to the
-// width and split-rank contracts tested here.
-TransferKVInfo build_transfer_step(const TransferKVInfo& full_info,
-                                   Sequence* sequence,
-                                   uint32_t seq_len,
-                                   uint32_t kv_split_size) {
-  return BatchInputBuilderTestPeer::build_step_transfer_info(
-      full_info, sequence, seq_len, kv_split_size);
-}
-
 // One source shard rank's view of the transfer, exactly as the push path builds
 // it: build_step_transfer_info, then filter_kv_split_infos when the source
 // declares kv_split_size > 1 (kv_cache_transfer.cpp).
@@ -199,10 +176,10 @@ std::vector<uint64_t> source_rank_destination_blocks(int32_t kv_split_rank,
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(manager.allocate(kSourceLogicalBlockCount));
 
-  const TransferKVInfo step = build_transfer_step(
+  const TransferKVInfo step = build_step_transfer_info(
       full_transfer_info(destination_block_ids(dst_block_count),
                          rank_local_mapping),
-      &sequence,
+      sequence,
       /*seq_len=*/kSeqLen,
       /*kv_split_size=*/static_cast<uint32_t>(kSourceKvSplitSize));
 
@@ -378,8 +355,8 @@ TEST(KvSplitWidthMismatchTest, LinearSingleLocalMapsOntoRemoteWrite) {
   mapping.remote_ids = {502};
   info.mappings.emplace_back(std::move(mapping));
 
-  const TransferKVInfo step =
-      build_transfer_step(info, &sequence, /*seq_len=*/8, /*kv_split_size=*/1);
+  const TransferKVInfo step = build_step_transfer_info(
+      info, sequence, /*seq_len=*/8, /*kv_split_size=*/1);
   ASSERT_EQ(step.mappings.size(), 1u);
   EXPECT_EQ(step.mappings[0].local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(local_write)});
@@ -1150,10 +1127,11 @@ TEST(KvSplitWidthMismatchTest,
     mapping.remote_shared_num = shared;
     info.mappings.emplace_back(std::move(mapping));
 
-    const TransferKVInfo step = build_transfer_step(info,
-                                                    &sequence,
-                                                    /*seq_len=*/kSeqLen,
-                                                    /*kv_split_size=*/stride);
+    const TransferKVInfo step =
+        build_step_transfer_info(info,
+                                 sequence,
+                                 /*seq_len=*/kSeqLen,
+                                 /*kv_split_size=*/stride);
     ASSERT_FALSE(step.mappings.empty());
     const KVTransferMapping& step_mapping = step.mappings.front();
     // The step mapping still describes both lists positionally: whole blocks
@@ -1233,10 +1211,11 @@ TEST(KvSplitWidthMismatchTest,
     mapping.remote_shared_num = shared;
     info.mappings.emplace_back(std::move(mapping));
 
-    const TransferKVInfo step = build_transfer_step(info,
-                                                    &sequence,
-                                                    /*seq_len=*/kSeqLen,
-                                                    /*kv_split_size=*/stride);
+    const TransferKVInfo step =
+        build_step_transfer_info(info,
+                                 sequence,
+                                 /*seq_len=*/kSeqLen,
+                                 /*kv_split_size=*/stride);
     ASSERT_FALSE(step.mappings.empty());
     const KVTransferMapping& step_mapping = step.mappings.front();
     EXPECT_EQ(step_mapping.local_block_start, block_start)
@@ -1327,10 +1306,10 @@ TEST(KvSplitWidthMismatchTest,
   // First step exposes two of the four logical blocks, the second the rest.
   for (const uint32_t step_blocks : {2U, 4U}) {
     const TransferKVInfo step =
-        build_transfer_step(info,
-                            &sequence,
-                            /*seq_len=*/step_blocks * kSourceBlockSize,
-                            /*kv_split_size=*/stride);
+        build_step_transfer_info(info,
+                                 sequence,
+                                 /*seq_len=*/step_blocks * kSourceBlockSize,
+                                 /*kv_split_size=*/stride);
     ASSERT_FALSE(step.mappings.empty());
     for (int32_t kv_split_rank = 0; kv_split_rank < kSourceKvSplitSize;
          ++kv_split_rank) {
@@ -1400,10 +1379,11 @@ TEST(KvSplitWidthMismatchTest, PartialTailBlockDeliversOnlyTheExistingStripe) {
   mapping.remote_shared_num = kSharedBlocks;
   info.mappings.emplace_back(std::move(mapping));
 
-  const TransferKVInfo step = build_transfer_step(info,
-                                                  &sequence,
-                                                  /*seq_len=*/kPromptTokens,
-                                                  /*kv_split_size=*/kStride);
+  const TransferKVInfo step =
+      build_step_transfer_info(info,
+                               sequence,
+                               /*seq_len=*/kPromptTokens,
+                               /*kv_split_size=*/kStride);
   ASSERT_FALSE(step.mappings.empty());
   const KVTransferMapping& step_mapping = step.mappings.front();
   EXPECT_EQ(step_mapping.local_ids.size(), 1U);
@@ -1463,10 +1443,11 @@ TEST(KvSplitWidthMismatchTest, PartialTailBlockTwoBlocksReportsItsOwnRange) {
   mapping.remote_shared_num = kSharedBlocks;
   info.mappings.emplace_back(std::move(mapping));
 
-  const TransferKVInfo step = build_transfer_step(info,
-                                                  &sequence,
-                                                  /*seq_len=*/kPromptTokens,
-                                                  /*kv_split_size=*/kStride);
+  const TransferKVInfo step =
+      build_step_transfer_info(info,
+                               sequence,
+                               /*seq_len=*/kPromptTokens,
+                               /*kv_split_size=*/kStride);
   const KVTransferMapping& step_mapping = step.mappings.front();
   // Two destination blocks are new, so the step must ask for exactly two.
   EXPECT_EQ(step_mapping.remote_ids.size(), 2U);

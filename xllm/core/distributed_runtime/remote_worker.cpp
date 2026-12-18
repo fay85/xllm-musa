@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "remote_worker.h"
 
-#include <brpc/controller.h>
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
 #include <glog/logging.h>
@@ -26,14 +25,8 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
-#include "common/global_flags.h"
-#include "common/metrics.h"
 #include "core/framework/config/service_config.h"
-#include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
-#include "framework/state_dict/state_dict.h"
-#include "runtime/params_utils.h"
-#include "util/hash_util.h"
 
 namespace xllm {
 
@@ -99,15 +92,11 @@ bool RemoteWorker::init_model(const std::string& model_weights_path,
 }
 
 std::tuple<int64_t, int64_t> RemoteWorker::estimate_kv_cache_capacity() {
-  proto::Empty req;
-  proto::DeviceMemory mem;
-  brpc::Controller cntl;
   int64_t available_memory = 0;
   int64_t total_memory = 0;
 
   channel_->estimate_kv_cache_capacity(available_memory, total_memory);
-  std::tuple<int64_t, int64_t> result(available_memory, total_memory);
-  return result;
+  return {available_memory, total_memory};
 }
 
 bool RemoteWorker::pull_kv_blocks(
@@ -117,11 +106,6 @@ bool RemoteWorker::pull_kv_blocks(
     const std::string& rpc_attempt_id) {
   return channel_->pull_kv_blocks(
       src_cluster_id, src_addr, mappings, rpc_attempt_id);
-}
-
-ForwardInput RemoteWorker::prepare_inputs(Batch& batch) {
-  NOT_IMPLEMENTED();
-  return {};
 }
 
 std::optional<ForwardOutput> RemoteWorker::step(const ForwardInput& inputs) {
@@ -134,15 +118,7 @@ RemoteWorker::estimate_kv_cache_capacity_async() {
   folly::Promise<std::tuple<int64_t, int64_t>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    proto::Empty req;
-    proto::DeviceMemory mem;
-    brpc::Controller cntl;
-    int64_t available_memory = 0;
-    int64_t total_memory = 0;
-
-    channel_->estimate_kv_cache_capacity(available_memory, total_memory);
-    std::tuple<int64_t, int64_t> result(available_memory, total_memory);
-    promise.setValue(result);
+    promise.setValue(estimate_kv_cache_capacity());
   });
   return future;
 }
@@ -158,10 +134,9 @@ folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::step_remote_async(const ForwardInput& input) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, input = std::move(input), promise = std::move(promise)]() mutable {
-        channel_->execute_model_async(input, promise);
-      });
+  threadpool_.schedule([this, input, promise = std::move(promise)]() mutable {
+    channel_->execute_model_async(input, promise);
+  });
   return future;
 }
 

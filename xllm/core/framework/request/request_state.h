@@ -25,13 +25,13 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/constraint/snapshot.h"
 #include "core/framework/constraint/state_machine.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/request/request_timing.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/sampling/xgrammar_constraint.h"
 #include "request_output.h"

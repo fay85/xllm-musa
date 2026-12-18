@@ -497,7 +497,7 @@ void NpuGlm4MoeDecoderLiteImpl::build_node_variant_pack(
           input_params.attention.device.new_cache_slots);
 
   // ADD in_q_len
-  if (input_params.meta.batch_forward_type.is_chunked_prefill()) {
+  if (uses_chunked_prefill_attention(input_params)) {
     node.variantPack.inTensors.at(WEIGHT_COUNT_PER_LAYER + 11) =
         atb_speed::Utils::AtTensor2Tensor(
             input_params.attention.device.kv_cache_tokens_nums);
@@ -523,7 +523,7 @@ void NpuGlm4MoeDecoderLiteImpl::build_node_variant_pack(
   int32_t input_idx = WEIGHT_COUNT_PER_LAYER + 16;
 
   // ADD prefix
-  if (input_params.meta.batch_forward_type.is_chunked_prefill()) {
+  if (uses_chunked_prefill_attention(input_params)) {
     node.variantPack.inTensors.at(input_idx) =
         atb_speed::Utils::AtTensor2Tensor(
             input_params.attention.device.history_compressed_kv);

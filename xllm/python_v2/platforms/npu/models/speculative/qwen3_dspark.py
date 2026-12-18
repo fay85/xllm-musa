@@ -177,9 +177,6 @@ class Qwen3DSparkForCausalLM(PyModelBase):
     ) -> torch.Tensor:
         return self.model.confidence_probs(hidden, previous_tokens)
 
-    def has_dspark_confidence_head(self) -> bool:
-        return self.model.confidence_head is not None
-
     def map_draft_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.map_draft_tokens(token_ids)
 
@@ -212,13 +209,11 @@ class Qwen3DSparkForCausalLM(PyModelBase):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         backbone = self.model.backbone
         if not isinstance(backbone, DFlashQwen3Model):
             raise TypeError("DSpark Qwen backbone must be a DFlashQwen3Model")
-        backbone.load_weights(state_dicts, tp_rank, tp_size)
+        backbone.load_weights(state_dicts)
         self.model.lm_head = backbone.lm_head
 
         def lookup(name: str) -> torch.Tensor | None:

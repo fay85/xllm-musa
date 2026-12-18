@@ -478,7 +478,6 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "embedding_delivery_manager_test",
             "linear_prefix_admission_policy_test",
             "mm_embedding_roundtrip_test",
-            "mtp_async_state_test",
             "dit_tensor_sources_test",
             "npu_deepseek_v4_indexer_test",
         )
@@ -488,16 +487,9 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             build = source / "build"
             (source / "tests").mkdir()
             (source / "tests/npu_test_environment.cpp").touch()
-            for relative_source in (
-                "speculative/mtp_async_state.cpp",
-                "speculative/draft_config.cpp",
-                "speculative/speculative_cache_utils.cpp",
-                "speculative/mtp_execution_policy.cpp",
-                "speculative/dflash_async_input_builder.cpp",
-            ):
-                test_source = source / "xllm/core/framework" / relative_source
-                test_source.parent.mkdir(parents=True, exist_ok=True)
-                test_source.touch()
+            test_source = source / "xllm/core/framework/speculative/draft_config.cpp"
+            test_source.parent.mkdir(parents=True, exist_ok=True)
+            test_source.touch()
             for relative_source in (
                 "encoder_executor.cpp",
                 "embedding_send_pool.cpp",

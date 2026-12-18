@@ -37,7 +37,7 @@ from xllm.python.attention.dsa_metadata import (
 
 class V41PrefixMetadataTest(unittest.TestCase):
     def _builder(self, block_size: int = 128) -> DsaMetadataBuilder:
-        caches, groups = build_cache_specs_v41([0, 2, 1], [1, 2], [1, 2], block_size, 3)
+        caches, groups = build_cache_specs_v41([0, 2, 1], [1, 2], block_size, 3)
         return DsaMetadataBuilder(caches, groups, read_table_layout=READ_TABLE_LAYOUT_RING)
 
     def _backend(self, window_size: int) -> Csa2AttentionBackend:

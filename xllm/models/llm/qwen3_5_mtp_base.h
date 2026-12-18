@@ -145,6 +145,7 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     // materializing the unused device bool tensor inside ACL graph capture.
     metadata_build_options.materialize_linear_state_validity =
         !input_params.enable_graph;
+    metadata_build_options.dcp_layout = dcp_layout(kv_caches);
 #endif
     layer::AttentionMetadata attn_metadata =
         layer::AttentionMetadataBuilder::build(

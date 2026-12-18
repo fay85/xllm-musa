@@ -133,13 +133,18 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
-  NAME spec_verify_attention_tiling_update
-  WRAPPER_SRCS spec_verify_attention_tiling_update_wrapper.cpp
+  NAME decode_paged_attention_tiling_update
+  WRAPPER_SRCS decode_paged_attention_tiling_update_wrapper.cpp
 )
 
 tilelang_register_runtime_kernel(
-  NAME spec_verify_token_update
-  WRAPPER_SRCS spec_verify_token_update_wrapper.cpp
+  NAME greedy_prefix_verify
+  WRAPPER_SRCS greedy_prefix_verify_wrapper.cpp
+)
+
+tilelang_register_runtime_kernel(
+  NAME pack_uniform_decode_tokens
+  WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )
 
 tilelang_register_runtime_kernel(
@@ -188,6 +193,10 @@ cc_library(
   DEPS
     torch
     torch_npu
+)
+
+target_include_directories(tilelang_kernels PRIVATE
+  "${TILELANG_GENERATED_ROOT}/targets/ascend"
 )
 
 target_compile_definitions(tilelang_kernels PRIVATE

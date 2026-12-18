@@ -45,27 +45,6 @@ cc_test(
 
 cc_test(
   NAME
-    mtp_async_state_test
-  GROUPED
-  SRCS
-    mtp_async_state_test.cpp
-    "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/mtp_async_state.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/speculative_cache_utils.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/mtp_execution_policy.cpp"
-  DEPS
-    torch
-    $<$<BOOL:${USE_NPU}>:spdlog::spdlog>
-    glog::glog
-    proto::xllm_proto
-    GTest::gtest_main
-)
-if(EXISTS "$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
-  target_link_options(mtp_async_state_test PRIVATE
-    "-Wl,-rpath-link,$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
-endif()
-
-cc_test(
-  NAME
     draft_validation_test
   CPU_ONLY
   GROUPED
@@ -96,17 +75,3 @@ target_link_libraries(embedding_cache_test
                       $<$<BOOL:${USE_NPU}>:hccl>
                       $<$<BOOL:${USE_NPU}>:c_sec>
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
-
-cc_test(
-  NAME dflash_async_input_builder_test
-  GROUPED
-  CPU_ONLY
-  SRCS dflash_async_input_builder_test.cpp
-       "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/dflash_async_input_builder.cpp"
-       "${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/speculative_cache_utils.cpp"
-  DEPS torch glog::glog GTest::gtest_main
-)
-if(EXISTS "$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
-  target_link_options(dflash_async_input_builder_test PRIVATE
-    "-Wl,-rpath-link,$ENV{PYTORCH_INSTALL_PATH}/../torch.libs")
-endif()

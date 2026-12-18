@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from numbers import Integral
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -41,8 +42,10 @@ __all__ = (
 
 
 def resolve_sequence_parallel(
-    config: Mapping[str, object],
+    config: Mapping[str, Any],
     decoder_layer_cls: type[torch.nn.Module],
+    *,
+    parallel_config: Mapping[str, Any] | None = None,
 ) -> bool:
     """Resolve role-based SP from decoder capability and runtime policy.
 
@@ -55,9 +58,10 @@ def resolve_sequence_parallel(
     instance_role = str(config.get("instance_role", "DEFAULT")).strip().upper()
     if instance_role not in ("PREFILL", "DECODE"):
         return False
+    topology = config if parallel_config is None else parallel_config
     return (
-        int(config.get("tp_size", 1)) > 1
-        and int(config.get("cp_size", 1)) == 1
+        int(topology.get("tp_size", 1)) > 1
+        and int(topology.get("cp_size", 1)) == 1
         and int(config.get("num_speculative_tokens", 0)) == 0
     )
 

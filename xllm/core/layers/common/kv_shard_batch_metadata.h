@@ -19,7 +19,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <utility>
+#include <vector>
 
 #include "framework/kv_cache/kv_shard_layout.h"
 
@@ -43,6 +43,12 @@ struct KVShardBatchMetadata {
   torch::Tensor prefill_sorted_slots;
   torch::Tensor prefill_sorted_rows;
   KVShardIndexerMetadata indexer;
+#if defined(USE_NPU)
+  std::vector<int64_t> query_end_offsets;
+  std::vector<int64_t> local_kv_lengths;
+  torch::Tensor empty_shard_mask;
+  bool has_context = false;
+#endif
   int32_t kv_split_size = 1;
   int32_t kv_split_rank = 0;
 };

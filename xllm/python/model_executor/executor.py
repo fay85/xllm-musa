@@ -62,7 +62,7 @@ from xllm.python.platform import current_platform
 from xllm.python.registry import get_execution_metadata_builder_classes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
@@ -73,8 +73,9 @@ _QWEN3_5_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwe
 def _validate_qwen3_5_dcp_config(
     config: dict,
     dcp_size: int,
+    topology: Mapping[str, Any],
 ) -> None:
-    tp_size = int(config.get("tp_size", 1))
+    tp_size = int(topology.get("tp_size", 1))
     if dcp_size > tp_size or tp_size % dcp_size:
         raise ValueError(f"Qwen3.5 DCP size must divide TP size: dcp_size={dcp_size}, tp_size={tp_size}")
     num_kv_heads_value = config.get("n_kv_heads")
@@ -111,8 +112,11 @@ def _create_attention_backend(
     max_num_reqs: int = 1,
     acl_graph_enabled: bool = False,
     block_query_graph_metadata: bool = False,
+    *,
+    parallel_config: Mapping[str, Any] | None = None,
 ) -> AttentionBackend:
     config = config or {}
+    topology = config if parallel_config is None else parallel_config
     model_type = config.get("model_type", "")
     num_decoding_tokens = 1 if config.get("is_draft_engine") else int(config.get("num_speculative_tokens", 0)) + 1
     # DeepSeek-V4.1 is NPU-only: reject on any other platform before the generic
@@ -161,14 +165,14 @@ def _create_attention_backend(
         dcp_group = distributed.dcp_group(device)
         if isinstance(first_attention.attention_window, int) and dcp_group is not None and dcp_group.size() > 1:
             raise NotImplementedError("anchor-window attention requires an unsharded KV pool")
-        if int(config.get("cp_size", 1)) == 1 and dcp_group is not None and dcp_group.size() > 1:
+        if int(topology.get("cp_size", 1)) == 1 and dcp_group is not None and dcp_group.size() > 1:
             if str(model_type) in _QWEN3_5_MODEL_TYPES:
                 if current_platform.get_ascend_soc_generation() == "a5":
                     raise NotImplementedError(
                         "Qwen3.5 Python DCP is not supported on Ascend950 because "
                         "its TND attention fallback does not return softmax LSE"
                     )
-                _validate_qwen3_5_dcp_config(config, dcp_group.size())
+                _validate_qwen3_5_dcp_config(config, dcp_group.size(), topology)
                 from xllm.python.attention.dense_dcp_backend import (
                     DenseDcpAttentionBackend,
                 )
@@ -273,7 +277,10 @@ class ModelExecutor:
         config: dict[str, Any],
         max_seqs_per_batch: int,
         acl_graph_decode_batch_size_limit: int | None = None,
+        *,
+        parallel_config: Mapping[str, Any] | None = None,
     ) -> None:
+        topology = config if parallel_config is None else parallel_config
         self.model = model
         # The model's Engram restore capability is fixed after construction;
         # cache it so non-V4.1 models avoid an exception-based probe per step.
@@ -292,32 +299,18 @@ class ModelExecutor:
         if not attention_layers:
             raise ValueError("Python model does not contain an Attention layer")
 
-        # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head/dim configs; the paged backend only serves the DSA
-        # layers, so it is built from the first DSA layer and the "identical
-        # config across all layers" check is skipped. Non-GLM-Next models keep
-        # the upstream behavior: backend from the first layer plus the
-        # identical-config check. DSA layers are tagged with the
-        # ``is_glm_next_mla`` class attribute so this dispatch does not have to
-        # import glm5_next (that import pulls KDA kernel transitive deps and
-        # fails on builds without them).
-        dsa_layers = [layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)]
-        # Hybrid models may declare attention_kind without GLM-specific tags.
-        # Existing untagged models retain the identical-configuration contract.
-        if not dsa_layers and any(getattr(layer, "attention_kind", None) == "linear" for layer in attention_layers):
-            dsa_layers = [layer for layer in attention_layers if getattr(layer, "attention_kind", None) == "mla"]
-            if dsa_layers:
-                expected_config = self._attention_config(dsa_layers[0])
-                if any(self._attention_config(layer) != expected_config for layer in dsa_layers[1:]):
-                    raise ValueError("Attention backend requires identical MLA configuration across hybrid layers")
-        has_kda_layers = any(getattr(layer, "is_glm_next_kda", False) for layer in attention_layers)
-        if dsa_layers:
-            first_attention = dsa_layers[0]
-        else:
-            first_attention = attention_layers[0]
+        first_attention = next((layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)), None)
+        if first_attention is None:
+            mla_layers = []
+            if any(getattr(layer, "attention_kind", None) == "linear" for layer in attention_layers):
+                mla_layers = [layer for layer in attention_layers if getattr(layer, "attention_kind", None) == "mla"]
+            backend_layers = mla_layers or attention_layers
+            first_attention = backend_layers[0]
             expected_config = self._attention_config(first_attention)
-            for layer in attention_layers[1:]:
+            for layer in backend_layers[1:]:
                 if self._attention_config(layer) != expected_config:
+                    if mla_layers:
+                        raise ValueError("Attention backend requires identical MLA configuration across hybrid layers")
                     raise ValueError("Attention backend requires identical attention configuration across all layers")
 
         first_parameter = next(model.parameters())
@@ -339,19 +332,21 @@ class ModelExecutor:
             config,
             max_seqs_per_batch,
             acl_graph_enabled=graph_enabled and current_platform.is_npu(),
+            parallel_config=topology,
             block_query_graph_metadata=is_spec_draft and bool(getattr(model, "uses_block_query_graph_metadata", False)),
         )
 
         self._configure_bidirectional_prompt_attention(config, device)
 
+        metadata_config = config if parallel_config is None else {**config, **topology}
         execution_metadata_builders = tuple(
             builder
             for builder_class in get_execution_metadata_builder_classes(model_type)
-            if (builder := builder_class.from_config(config)) is not None
+            if (builder := builder_class.from_config(metadata_config)) is not None
         )
         self._execution_metadata_builders = execution_metadata_builders
-        self.layerwise_split_size = int(config.get("layerwise_split_size", 1))
-        self.layerwise_split_rank = int(config.get("layerwise_split_rank", 0))
+        self.layerwise_split_size = int(topology.get("layerwise_split_size", 1))
+        self.layerwise_split_rank = int(topology.get("layerwise_split_rank", 0))
         if self.layerwise_split_size > 1 and config.get("model_type") != "glm_moe_dsa":
             raise NotImplementedError("Python layerwise split is supported only for GLM5.2")
         self._static_kernel = None
@@ -361,11 +356,16 @@ class ModelExecutor:
                 raise ValueError("Static Kernel requires NPU graph execution")
             from xllm.python.model_executor.static_kernel import StaticKernelWorker
 
-            self._static_kernel = StaticKernelWorker(config, device, is_spec_draft=is_spec_draft)
-        self.dp_size = int(config.get("dp_size", 1))
+            self._static_kernel = StaticKernelWorker(
+                metadata_config,
+                device,
+                is_spec_draft=is_spec_draft,
+            )
+        self.dp_size = int(topology.get("dp_size", 1))
         runner_config = RunnerConfig(
             device=device,
             model_config=config,
+            parallel_config=topology,
             enable_graph=graph_enabled,
             max_seqs_per_batch=max_seqs_per_batch,
             acl_graph_decode_batch_size_limit=acl_graph_decode_batch_size_limit,

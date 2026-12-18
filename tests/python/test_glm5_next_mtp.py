@@ -151,7 +151,7 @@ def test_real_native_mtp_checkpoint_loads(tp_rank: int, monkeypatch: pytest.Monk
             for path in sorted(model_path.glob("*.safetensors"))
         ]
         model = glm5_next_mtp.Glm5NextMtpForCausalLM(config)
-        model.load_weights(state_dicts, tp_rank=tp_rank, tp_size=8)
+        model.load_weights(state_dicts)
         prefix = f"model.language_model.layers.{start_layer}."
         read_keys = set().union(*(source.read_keys for source in state_dicts))
         assert read_keys

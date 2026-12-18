@@ -21,8 +21,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/constraint/xgrammar_machine.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/xgrammar_constraint.h"

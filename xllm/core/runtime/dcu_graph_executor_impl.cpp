@@ -180,7 +180,7 @@ std::optional<ModelInputParams> DcuGraphPersistentParam::update(
           layer::AttentionMetadataBuilder::build(params, args_.enable_mla()));
   CHECK(attn_metadata) << "attn_metadata should not be null";
   attn_metadata->enable_cuda_graph = true;
-  if (params.meta.batch_forward_type.is_decode()) {
+  if (uses_flattened_decode_attention(params)) {
     // Flash decode receives max_seq_len as a scalar kernel argument. Full graph
     // replay cannot update that scalar, so capture with a bucketed upper bound
     // instead of the first decode step's exact kv_max_seq_len.
@@ -932,7 +932,7 @@ ModelOutput DcuGraphExecutorImpl::run(const torch::Tensor& tokens,
                                       std::vector<KVCache>& kv_caches,
                                       const ModelInputParams& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
-  const bool is_decode = params.meta.batch_forward_type.is_decode();
+  const bool is_decode = uses_flattened_decode_attention(params);
 
   VLOG(1) << "DCU executor run: "
           << "is_prefill=" << is_prefill << ", is_decode=" << is_decode

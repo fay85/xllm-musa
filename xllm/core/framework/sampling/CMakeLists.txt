@@ -16,22 +16,6 @@ cc_library(
 )
 
 cc_library(
-  NAME
-    json_object_grammar
-  HDRS
-    fnv1a.h
-    json_object_grammar.h
-  SRCS
-    json_object_grammar.cpp
-  DEPS
-    :tokenizer
-    :common
-    glog::glog
-    torch
-    $<$<BOOL:${USE_NPU}>:unified_dlog>
-)
-
-cc_library(
   NAME 
     sampler
   HDRS

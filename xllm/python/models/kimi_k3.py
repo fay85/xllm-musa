@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from xllm.python.model_loader import StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.kimi_k3_vit import KimiK3VisionModel
 from xllm.python.models.multimodal import (
@@ -44,7 +46,15 @@ class KimiK3ForConditionalGeneration(PyModelBase):
 
     cache_multimodal_embeddings: bool = True
 
-    def __init__(self, config: dict[str, Any], language_model: PyModelBase | None = None) -> None:
+    accepts_parallel_config = True
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        language_model: PyModelBase | None = None,
+        *,
+        parallel_config: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         if language_model is None:
             from xllm.python.models.kimi_k3_text import KimiK3ForCausalLM
@@ -55,8 +65,8 @@ class KimiK3ForConditionalGeneration(PyModelBase):
             if model_path is not None:
                 with (Path(model_path) / "config.json").open() as source:
                     config = {**json.load(source), **config}
-            language_model = KimiK3ForCausalLM(config)
-        self.vision_model = KimiK3VisionModel(config)
+            language_model = KimiK3ForCausalLM(config, parallel_config=parallel_config)
+        self.vision_model = KimiK3VisionModel(config, parallel_config=parallel_config)
         self.language_model = language_model
 
     @property
@@ -145,10 +155,9 @@ class KimiK3ForConditionalGeneration(PyModelBase):
             raise ValueError("Kimi K3 image and video masks must not overlap")
         return merge_multimodal_embeddings(inputs_embeds, data)
 
-    def load_weights(self, state_dicts: list[Any], tp_rank: int, tp_size: int) -> set[str]:
-        loaded = self.vision_model.load_weights(state_dicts, tp_rank, tp_size)
-        loaded.update(self.language_model.load_weights(state_dicts, tp_rank, tp_size))
-        return loaded
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        self.vision_model.load_weights(state_dicts)
+        self.language_model.load_weights(state_dicts)
 
 
 __all__ = ["KimiK3ForConditionalGeneration"]

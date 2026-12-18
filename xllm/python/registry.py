@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch.nn as nn
 
@@ -117,6 +117,24 @@ def get_model_class(name: str, model_impl: str = "python") -> type[nn.Module]:
 
     model_cls = getattr(import_module(module_name), class_name)
     return model_cls
+
+
+def construct_model(
+    model_class: type[nn.Module],
+    model_config: dict[str, Any],
+    parallel_config: dict[str, Any],
+    model_impl: str,
+) -> nn.Module:
+    if model_impl == "python" and getattr(model_class, "accepts_parallel_config", False):
+        return model_class(model_config, parallel_config=parallel_config)
+    config = {**model_config, **parallel_config}
+    model = model_class(config)
+    model_config.clear()
+    model_config.update({key: value for key, value in config.items() if key not in parallel_config})
+    topology = {key: config[key] for key in parallel_config if key in config}
+    parallel_config.clear()
+    parallel_config.update(topology)
+    return model
 
 
 _QWEN3_5_EXECUTION_METADATA_BUILDERS: tuple[_ImportPath, ...] = (

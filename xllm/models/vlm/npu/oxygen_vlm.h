@@ -96,8 +96,8 @@ class OxygenvlmForConditionalGenerationImpl : public torch::nn::Module {
       torch::Tensor image_pixels = image_input->pixel_values.to(options_);
       torch::Tensor image_grid =
           image_input->image_grid_thw.to(options_.device());
-      std::vector<int32_t> image_token_nums =
-          get_mm_token_nums(input_params.multimodal.mm_data, MMType::IMAGE);
+      std::vector<int32_t> image_token_nums = get_mm_token_nums(
+          input_params.multimodal.mm_data, /*type=*/MMType::IMAGE);
       if (!use_encoder_dp_) {
         auto image_embeds = visual_(image_pixels, image_grid);
         multimodal_embeds["image|embedding"] =
@@ -117,8 +117,8 @@ class OxygenvlmForConditionalGenerationImpl : public torch::nn::Module {
           video_input->pixel_values_videos.to(options_);
       torch::Tensor video_grid =
           video_input->video_grid_thw.to(options_.device());
-      std::vector<int32_t> video_token_nums =
-          get_mm_token_nums(input_params.multimodal.mm_data, MMType::VIDEO);
+      std::vector<int32_t> video_token_nums = get_mm_token_nums(
+          input_params.multimodal.mm_data, /*type=*/MMType::VIDEO);
       auto video_embeds = visual_(video_pixels, video_grid);
       multimodal_embeds["video|embedding"] =
           split_by_token_nums(video_embeds, video_token_nums);

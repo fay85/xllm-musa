@@ -16,17 +16,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
-import torch.nn as nn
 
 from xllm.python import distributed
 from xllm.python.attention.backend import LayerCacheInput, normalize_layer_caches
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
+from xllm.python.model_loader import StateDictLike
 from xllm.python.model_loader.module_loaders import (
     load_block_projection_mxfp8,
     load_w8a8_dynamic_projection,
@@ -75,10 +76,23 @@ class _DSparkQuantAwareLinear(QLinear):
         self.tp_size = tp_size
         self.gather_output = gather_output
 
-    def resolve_quant(self, has_quant_tensors: bool) -> None:
-        super().resolve_quant(has_quant_tensors)
+    def resolve_quant(self, has_quant_tensors: bool, *, quant_format: str | None = None) -> None:
+        super().resolve_quant(has_quant_tensors, quant_format=quant_format)
         if self.use_w8a8:
             self.register_parameter("weight", None)
+
+    def load_projection(self, loader: W8A8WeightLoader, key: str) -> None:
+        name = key.removesuffix(".weight")
+        dim = 0 if self.gather_output else None
+        if loader.has(name + ".weight_scale"):
+            self.load_w8a8(loader, name, dim, "dynamic")
+            self.process_weights_after_loading()
+            return
+        weight = loader.load_tensor(key)
+        if not weight.is_floating_point():
+            raise KeyError(f"DeepSeek-V4 DSpark quantized {name}.weight requires weight_scale")
+        self.resolve_quant(False)
+        self.weight.data.copy_(loader.shard(weight, dim=dim) if dim is not None else weight)
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         output = super().forward(value)
@@ -99,10 +113,11 @@ class DeepseekV4DSparkConfig(DeepseekV4Config):
     confidence_head_with_markov: bool = True
 
     @classmethod
-    def from_dict(cls, config: dict[str, Any]) -> DeepseekV4DSparkConfig:
-        base = DeepseekV4Config.from_dict(config)
-        target_layer_ids = tuple(int(layer_id) for layer_id in config.get("dspark_target_layer_ids", ()))
-        num_layers = int(config.get("dspark_num_layers", len(target_layer_ids)))
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DeepseekV4DSparkConfig:
+        topology = d if parallel_config is None else parallel_config
+        base = DeepseekV4Config.from_dict(d, topology)
+        target_layer_ids = tuple(int(layer_id) for layer_id in d.get("dspark_target_layer_ids", ()))
+        num_layers = int(d.get("dspark_num_layers", len(target_layer_ids)))
         values = dict(base.__dict__)
         values.update(
             model_type="deepseek_v4_dspark",
@@ -111,10 +126,10 @@ class DeepseekV4DSparkConfig(DeepseekV4Config):
             compress_ratios=[1] * num_layers,
             dspark_num_layers=num_layers,
             dspark_target_layer_ids=target_layer_ids,
-            dspark_noise_token_id=int(config.get("dspark_noise_token_id", 0)),
-            markov_rank=int(config.get("markov_rank", config.get("dspark_markov_rank", 0))),
-            enable_confidence_head=bool(config.get("enable_confidence_head", False)),
-            confidence_head_with_markov=bool(config.get("confidence_head_with_markov", True)),
+            dspark_noise_token_id=int(d.get("dspark_noise_token_id", 0)),
+            markov_rank=int(d.get("markov_rank", d.get("dspark_markov_rank", 0))),
+            enable_confidence_head=bool(d.get("enable_confidence_head", False)),
+            confidence_head_with_markov=bool(d.get("confidence_head_with_markov", True)),
         )
         return cls(**values)
 
@@ -207,12 +222,15 @@ class DeepseekV4DSparkForCausalLM(
 ):
     """DeepSeek-V4 DSpark draft calculator driven by the C++ worker."""
 
-    def __init__(self, config: dict[str, Any]) -> None:
-        cfg = DeepseekV4DSparkConfig.from_dict(config)
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
+        cfg = DeepseekV4DSparkConfig.from_dict(config, topology)
         cfg.validate()
         if cfg.uses_mx_formats:
             _require_mx_runtime()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         DSparkForCausalLMBase.__init__(
             self,
@@ -330,54 +348,10 @@ class DeepseekV4DSparkForCausalLM(
         else:
             self._load_dsv4_dense_mlp(loader, checkpoint_prefix, parameter_prefix, mlp)
 
-    @staticmethod
-    def _load_quant_aware_linear(
-        loader: W8A8WeightLoader,
-        checkpoint_module: str,
-        parameter_module: str,
-        linear: _DSparkQuantAwareLinear,
-        *,
-        shard_dim: int | None = None,
-    ) -> None:
-        weight_key = _require_checkpoint_key(
-            loader,
-            (checkpoint_module + ".weight",),
-            f"DeepSeek-V4 DSpark {checkpoint_module} weight",
-        )
-        weight = loader.load_tensor(weight_key)
-        has_weight_scale = loader.has(checkpoint_module + ".weight_scale")
-        if not has_weight_scale:
-            if not weight.is_floating_point():
-                raise KeyError(f"DeepSeek-V4 DSpark quantized {checkpoint_module}.weight requires weight_scale")
-            linear.resolve_quant(False)
-            if shard_dim is not None:
-                weight = loader.shard(weight, dim=shard_dim)
-            linear.load_weight(weight)
-            return
-
-        linear.resolve_quant(True)
-        scale = loader.load_tensor(checkpoint_module + ".weight_scale")
-        offset_key = checkpoint_module + ".weight_offset"
-        offset = loader.load_tensor(offset_key) if loader.has(offset_key) else torch.zeros_like(scale)
-        if shard_dim is not None:
-            weight = loader.shard(weight, dim=shard_dim)
-            scale = loader.shard(scale, dim=shard_dim)
-            offset = loader.shard(offset, dim=shard_dim)
-        quant_linear = linear._w8a8
-        if quant_linear is None:
-            raise RuntimeError(f"failed to initialize quantized {parameter_module}")
-        quant_linear.weight.data.copy_(weight)
-        quant_linear.weight_scale.data.copy_(scale)
-        quant_linear.weight_offset.data.copy_(offset)
-        linear.process_weights_after_loading()
-
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        del tp_rank, tp_size
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         loader = W8A8WeightLoader(
             self,
             state_dicts,
-            self.cfg.tp_size,
-            self.cfg.tp_rank,
             src_prefixes=("", "model."),
         )
         layer_prefixes: list[str] = []
@@ -414,12 +388,7 @@ class DeepseekV4DSparkForCausalLM(
             )
             self.model.backbone.main_proj.process_weights_after_loading()
         else:
-            self._load_quant_aware_linear(
-                loader,
-                main_proj_key.removesuffix(".weight"),
-                "model.backbone.main_proj",
-                self.model.backbone.main_proj,
-            )
+            cast(_DSparkQuantAwareLinear, self.model.backbone.main_proj).load_projection(loader, main_proj_key)
         main_norm_key = _require_checkpoint_key(
             loader,
             (first_prefix + "main_norm.weight",),
@@ -475,10 +444,4 @@ class DeepseekV4DSparkForCausalLM(
             (last_prefix + "head.weight", "head.weight", "lm_head.weight"),
             "DeepSeek-V4 DSpark output head",
         )
-        self._load_quant_aware_linear(
-            loader,
-            head_key.removesuffix(".weight"),
-            "model.lm_head",
-            self.model.lm_head,
-            shard_dim=0,
-        )
+        cast(_DSparkQuantAwareLinear, self.model.lm_head).load_projection(loader, head_key)

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -27,9 +28,10 @@ from xllm.python.layers import ColumnParallelLinear
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     load_causal_lm_weights,
 )
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.multimodal import (
     EncoderOutputs,
     EncoderTokenCounts,
@@ -61,27 +63,21 @@ class JoyTalkerAudioConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> JoyTalkerAudioConfig:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for key in keys:
-                if key in d and d[key] is not None:
-                    return d[key]
-            return default
-
-        num_mel_bins = int(pick("mm_audio_num_mel_bins", default=128))
-        if int(pick("mm_audio_feature_size", default=num_mel_bins)) != num_mel_bins:
+        num_mel_bins = int(pick_config_value(d, "mm_audio_num_mel_bins", default=128))
+        if int(pick_config_value(d, "mm_audio_feature_size", default=num_mel_bins)) != num_mel_bins:
             raise ValueError("audio num_mel_bins and feature_size must match")
         return cls(
-            d_model=int(pick("mm_audio_hidden_size", default=1280)),
-            encoder_layers=int(pick("mm_audio_encoder_layers", default=32)),
-            encoder_attention_heads=int(pick("mm_audio_num_attention_heads", default=20)),
-            encoder_ffn_dim=int(pick("mm_audio_encoder_ffn_dim", default=5120)),
+            d_model=int(pick_config_value(d, "mm_audio_hidden_size", default=1280)),
+            encoder_layers=int(pick_config_value(d, "mm_audio_encoder_layers", default=32)),
+            encoder_attention_heads=int(pick_config_value(d, "mm_audio_num_attention_heads", default=20)),
+            encoder_ffn_dim=int(pick_config_value(d, "mm_audio_encoder_ffn_dim", default=5120)),
             num_mel_bins=num_mel_bins,
-            downsample_hidden_size=int(pick("mm_audio_downsample_hidden_size", default=480)),
-            output_dim=int(pick("mm_audio_output_dim", default=2048)),
-            max_source_positions=int(pick("mm_audio_max_source_positions", default=1500)),
-            n_window=int(pick("mm_audio_n_window", default=50)),
-            n_window_infer=int(pick("mm_audio_n_window_infer", default=800)),
-            conv_chunksize=int(pick("mm_audio_conv_chunksize", default=500)),
+            downsample_hidden_size=int(pick_config_value(d, "mm_audio_downsample_hidden_size", default=480)),
+            output_dim=int(pick_config_value(d, "mm_audio_output_dim", default=2048)),
+            max_source_positions=int(pick_config_value(d, "mm_audio_max_source_positions", default=1500)),
+            n_window=int(pick_config_value(d, "mm_audio_n_window", default=50)),
+            n_window_infer=int(pick_config_value(d, "mm_audio_n_window_infer", default=800)),
+            conv_chunksize=int(pick_config_value(d, "mm_audio_conv_chunksize", default=500)),
         )
 
 
@@ -314,14 +310,16 @@ class JoyTalkerForConditionalGeneration(PyModelBase):
     # Stateless per-item audio embeddings can use the encoder cache.
     cache_multimodal_embeddings = True
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
         self.audio_cfg = JoyTalkerAudioConfig.from_dict(config)
 
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         # Share Qwen3.5 policy so metadata builders see the same flag.
-        self.text_cfg = Qwen3_5Config.prepare_execution_config(config, device)
+        self.text_cfg = Qwen3_5Config.prepare_execution_config(config, device, parallel_config=parallel_config)
         self.dtype = dtype
         self.device = device
 
@@ -379,9 +377,7 @@ class JoyTalkerForConditionalGeneration(PyModelBase):
 
     def load_weights(
         self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
+        state_dicts: Sequence[StateDictLike],
     ) -> None:
         tower_weights = ScopedWeightLoader(state_dicts, src_prefixes=("audio_tower.encoder.",))
         self._load_replicated(self.audio_tower, tower_weights)
@@ -394,7 +390,7 @@ class JoyTalkerForConditionalGeneration(PyModelBase):
             self.model,
             self.lm_head.weight,
             llm_weights,
-            ParallelLoadContext.from_config(self.text_cfg, tp_rank, tp_size),
+            ParallelLoadContext.from_config(self.text_cfg),
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
             embed_fallback=True,
         )

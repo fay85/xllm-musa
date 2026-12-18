@@ -68,8 +68,7 @@ struct MtpModelCapabilities {
   bool supports_accepted_span_replay = false;
   bool allow_tail_fallback = false;
   MtpReplayFamily replay_family = MtpReplayFamily::NONE;
-  bool supports_causal_replay_target = false;
-  bool supports_expanded_replay_target = false;
+  bool supports_replay_target = false;
   bool supports_grouped_mtp_graph = false;
   bool supports_ordinary_mtp_graph = false;
   int64_t graph_block_table_extra_columns = 1;
@@ -83,18 +82,8 @@ struct MtpModelCapabilities {
   bool graph_dynamic_multi_block_tables = false;
 };
 
-using QuantArgsLoader =
-    std::function<bool(const JsonReader& json, QuantArgs* args)>;
-
 using TokenizerArgsLoader =
     std::function<bool(const JsonReader& json, TokenizerArgs* args)>;
-
-// Model-advertised CP mode: NONE or MODEL (shard after embed / merge before
-// LM head). Backend capability queries decide the concrete model data path.
-enum class CpShardingMode : int8_t {
-  NONE = 0,
-  MODEL = 1,
-};
 
 // TODO: add default args loader.
 struct ModelMeta {
@@ -105,9 +94,7 @@ struct ModelMeta {
   ModelArgsLoader model_args_loader;
   MtpArgsAdapter mtp_args_adapter;
   MtpModelCapabilities mtp_capabilities;
-  QuantArgsLoader quant_args_loader;
   TokenizerArgsLoader tokenizer_args_loader;
-  CpShardingMode cp_sharding_mode = CpShardingMode::NONE;
   LinearHeadSharding linear_head_sharding = LinearHeadSharding::ATTENTION_TP;
   bool preserve_image_alpha = false;
 };
@@ -153,24 +140,12 @@ class ModelRegistry {
                                  bool is_draft_engine,
                                  bool is_python_model);
 
-  static void register_quant_args_loader(const std::string& name,
-                                         QuantArgsLoader loader);
-
   static void register_tokenizer_args_loader(const std::string& name,
                                              TokenizerArgsLoader loader);
 
   static void register_multimodal_processor_factory(
       const std::string& name,
       MultimodalProcessorFactory factory);
-
-  // Register the model-side CP sharding mode advertised by `name`. Defaults to
-  // NONE for any unregistered model.
-  static void register_cp_sharding_mode(const std::string& name,
-                                        CpShardingMode mode);
-
-  // Read-only query of the registered CP sharding mode. Returns NONE when
-  // `name` is unknown or the model did not opt into model-side CP.
-  static CpShardingMode get_cp_sharding_mode(const std::string& name);
 
   static void register_linear_head_sharding(const std::string& name,
                                             LinearHeadSharding sharding);
@@ -187,8 +162,6 @@ class ModelRegistry {
   static DiTModelFactory get_dit_model_factory(const std::string& name);
 
   static ModelArgsLoader get_model_args_loader(const std::string& name);
-
-  static QuantArgsLoader get_quant_args_loader(const std::string& name);
 
   static TokenizerArgsLoader get_tokenizer_args_loader(const std::string& name);
 
@@ -337,16 +310,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
 
 #define REGISTER_MODEL_ARGS(ModelType, ...) \
   REGISTER_MODEL_ARGS_WITH_VARNAME(ModelType, ModelType, __VA_ARGS__)
-
-// Macro to register a quantization args loader with the ModelRegistry
-#define REGISTER_QUANT_ARGS_LOADER_WITH_VARNAME(VarName, ModelType, Loader) \
-  const bool VarName##_quant_args_loader_registered = []() {                \
-    ModelRegistry::register_quant_args_loader(#ModelType, Loader);          \
-    return true;                                                            \
-  }()
-
-#define REGISTER_QUANT_ARGS_LOADER(ModelType, Loader) \
-  REGISTER_QUANT_ARGS_LOADER_WITH_VARNAME(ModelType, ModelType, Loader)
 
 // Macro to register a tokenizer args loader with the ModelRegistry
 #define REGISTER_TOKENIZER_ARGS_LOADER_WITH_VARNAME(                   \

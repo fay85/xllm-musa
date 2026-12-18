@@ -42,7 +42,7 @@ from xllm.python.attention.dsa_metadata import (
 @pytest.mark.parametrize("enable_graph", [False, True])
 def test_logical_compressed_table_populates_all_physical_groups(ratios: list[int], enable_graph: bool) -> None:
     if max(ratios) <= 2:
-        caches_info, groups = build_cache_specs_v41(ratios, list(range(len(ratios))), [], 128, len(ratios))
+        caches_info, groups = build_cache_specs_v41(ratios, list(range(len(ratios))), 128, len(ratios))
         token_span = 128
     else:
         caches_info, groups = build_cache_specs(ratios, 128, len(ratios))
@@ -80,7 +80,7 @@ def test_logical_compressed_table_populates_all_physical_groups(ratios: list[int
 def test_v41_kv_source_rejects_ratio_4() -> None:
     """V4.1 history planes exist only for ratios 1 and 2."""
     with pytest.raises(ValueError, match="compress ratio 1 or 2"):
-        build_cache_specs_v41([4], [0], [], 128, 1)
+        build_cache_specs_v41([4], [0], 128, 1)
 
 
 def test_build_cache_specs_groups() -> None:
@@ -419,7 +419,7 @@ def test_build_block_tables_shared_within_group() -> None:
 
 def _make_swa_only_builder() -> tuple[DsaMetadataBuilder, list, list]:
     """A pure-SWA model (the DSpark draft): exactly one deduplicated group."""
-    caches_info, group_infos = build_cache_specs_v41([0] * 3, [], [], swa_block_size=128, n_layers=3)
+    caches_info, group_infos = build_cache_specs_v41([0] * 3, [], swa_block_size=128, n_layers=3)
     return DsaMetadataBuilder(caches_info, group_infos), caches_info, group_infos
 
 
@@ -504,8 +504,25 @@ def test_graph_compressed_positions_use_zero_padding() -> None:
         enable_graph=True,
     )
 
-    assert dsa.c4_pad_positions.tolist() == [4, 0, 0, 0]
-    assert dsa.c128_pad_positions.tolist() == [0, 0, 0, 0]
+    assert dsa.c4_pad_positions.tolist() == [4, 0]
+    assert dsa.c128_pad_positions.tolist() == [0]
+
+
+def test_build_graph_compressed_rope_positions() -> None:
+    builder, _, _ = _make_builder()
+    dsa = builder.build(
+        multi_block_tables=[],
+        kv_seq_lens=[257],
+        q_seq_lens=[6],
+        positions=torch.arange(251, 257, dtype=torch.int64),
+        dsa_cos_sin=None,
+        is_prefill=False,
+        is_chunked_prefill=False,
+        enable_graph=True,
+    )
+
+    assert dsa.c4_pad_positions.tolist() == [248, 252]
+    assert dsa.c128_pad_positions.tolist() == [128]
 
 
 def test_empty_batch_preserves_cpp_zero_length_buffers() -> None:
@@ -738,7 +755,6 @@ def test_builder_skip_unused_graph_fields_and_incremental_bt_fill() -> None:
     caches_info, group_infos = build_cache_specs_v41(
         compress_ratios=[0, 0, 2, 2],
         kv_source_layer_ids=[2],
-        index_source_layer_ids=[2],
         swa_block_size=128,
         n_layers=4,
     )

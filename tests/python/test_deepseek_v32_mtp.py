@@ -31,14 +31,13 @@ def _mtp_input_stub(enable_rot: bool) -> SimpleNamespace:
         hnorm.weight.copy_(torch.linspace(1.5, 0.5, hidden_size))
     return SimpleNamespace(
         embed_tokens=nn.Embedding(16, hidden_size),
-        rot=nn.Linear(hidden_size, hidden_size, bias=False),
+        rot=nn.Linear(hidden_size, hidden_size, bias=False) if enable_rot else None,
         enorm=enorm,
         hnorm=hnorm,
         eh_proj=nn.Identity(),
         rotary=lambda positions: (None, None, None, None),
         layers=(),
         norm=lambda hidden, residual: (hidden, residual),
-        enable_rot=enable_rot,
     )
 
 
@@ -135,34 +134,14 @@ def test_npu_fused_eh_norm_accepts_empty_input(shape: tuple[int, ...]) -> None:
 
 
 def test_mtp_constructor_defers_shared_target_modules() -> None:
-    config = {
-        "device": "cpu",
-        "dtype": "float32",
-        "tp_size": 1,
-        "tp_rank": 0,
-    }
-    model_config = SimpleNamespace(vocab_size=16)
+    config = {"device": "cpu", "dtype": "float32", "vocab_size": 16}
     mtp_body = nn.Module()
     mtp_body.embed_tokens = None
-
-    with (
-        patch.object(
-            deepseek_v32_mtp.DeepseekV3Config,
-            "from_dict",
-            return_value=model_config,
-        ),
-        patch.object(
-            deepseek_v32_mtp.DeepseekV3ForCausalLM,
-            "resolve_dtype",
-            return_value=torch.float32,
-        ),
-        patch.object(
-            deepseek_v32_mtp,
-            "DeepseekV32MtpModel",
-            return_value=mtp_body,
-        ),
-    ):
+    with patch.object(deepseek_v32_mtp, "DeepseekV32MtpModel", return_value=mtp_body):
         draft = deepseek_v32_mtp.DeepseekV32MtpForCausalLM(config)
+
+    with pytest.raises(KeyError, match=r"checkpoint tensor not found: eh_proj\.weight"):
+        draft.load_weights([])
 
     assert draft.lm_head is None
     assert draft.model is mtp_body
@@ -179,37 +158,3 @@ def test_mtp_constructor_defers_shared_target_modules() -> None:
 
     assert draft.lm_head is target_lm_head
     assert draft.model.embed_tokens is target_embedding
-
-
-def test_mtp_load_rejects_missing_required_weights() -> None:
-    config = {
-        "device": "cpu",
-        "dtype": "float32",
-        "tp_size": 1,
-        "tp_rank": 0,
-    }
-    model_config = SimpleNamespace(vocab_size=16)
-    mtp_body = nn.Module()
-    mtp_body.embed_tokens = None
-
-    with (
-        patch.object(
-            deepseek_v32_mtp.DeepseekV3Config,
-            "from_dict",
-            return_value=model_config,
-        ),
-        patch.object(
-            deepseek_v32_mtp.DeepseekV3ForCausalLM,
-            "resolve_dtype",
-            return_value=torch.float32,
-        ),
-        patch.object(
-            deepseek_v32_mtp,
-            "DeepseekV32MtpModel",
-            return_value=mtp_body,
-        ),
-        patch.object(deepseek_v32_mtp.DeepseekV3ForCausalLM, "load_weights"),
-    ):
-        draft = deepseek_v32_mtp.DeepseekV32MtpForCausalLM(config)
-        with pytest.raises(KeyError, match=r"missing required MTP weight: eh_proj\.weight"):
-            draft.load_weights([], tp_rank=0, tp_size=1)

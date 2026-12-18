@@ -27,10 +27,14 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/platform/platform.h"
+#include "core/util/seq_lens.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "layers/common/attention_metadata.h"
-#include "layers/common/expanded_decode_metadata_builder.h"
+
+#if defined(USE_NPU)
+#include "core/platform/npu/acl_graph_task_update_context.h"
+#endif
 
 namespace xllm::layer {
 
@@ -47,6 +51,69 @@ torch::Tensor resolve_paged_kv_source(const torch::Tensor& host,
 #endif
 
 namespace {
+
+#if defined(USE_NPU)
+std::shared_ptr<const KVShardBatchMetadata> build_dcp_attention_metadata(
+    const AttentionMetadata& attention,
+    const KVShardLayout& layout) {
+  auto metadata = std::make_shared<KVShardBatchMetadata>();
+  auto& dcp = *metadata;
+  dcp.kv_split_size = layout.dcp_size();
+  dcp.kv_split_rank = layout.dcp_rank();
+  dcp.local_slot_mapping = attention.slot_mapping;
+  const auto& global_lengths = attention.kv_seq_lens_host_vec;
+  const auto& expanded = attention.expanded_decode;
+  const bool use_expanded = expanded.block_table.defined();
+  if (attention.is_chunked_prefill && !use_expanded) {
+    const auto& query_ends = attention.q_cu_seq_lens_host_vec;
+    const bool has_leading_zero =
+        !query_ends.empty() && query_ends.front() == 0;
+    const auto first_query_end = query_ends.begin() + has_leading_zero;
+    dcp.query_end_offsets.assign(first_query_end, query_ends.end());
+    CHECK_EQ(dcp.query_end_offsets.size(), global_lengths.size())
+        << "DCP query and KV lengths must describe the same batch";
+    dcp.local_kv_lengths.reserve(global_lengths.size());
+    int64_t previous_query_end = 0;
+    for (size_t i = 0; i < global_lengths.size(); ++i) {
+      const int64_t query_end = dcp.query_end_offsets[i];
+      const int64_t context_length =
+          global_lengths[i] - (query_end - previous_query_end);
+      CHECK_GE(query_end, previous_query_end);
+      CHECK_GE(context_length, 0);
+      dcp.has_context |= context_length > 0;
+      dcp.local_kv_lengths.emplace_back(
+          layout.local_token_count(context_length));
+      previous_query_end = query_end;
+    }
+  } else {
+    auto append_local_lengths = [&](const auto& kv_lengths) {
+      dcp.local_kv_lengths.reserve(kv_lengths.size());
+      for (int64_t length : kv_lengths) {
+        dcp.local_kv_lengths.emplace_back(layout.local_token_count(length));
+      }
+    };
+    if (use_expanded) {
+      append_local_lengths(expanded.kv_seq_lens_host_vec);
+    } else {
+      append_local_lengths(global_lengths);
+    }
+    dcp.query_end_offsets.resize(dcp.local_kv_lengths.size());
+    std::iota(dcp.query_end_offsets.begin(),
+              dcp.query_end_offsets.end(),
+              /*value=*/1);
+  }
+  const auto& context = attention.acl_graph_task_update_context;
+  if (context != nullptr && context->capturing) {
+    const int64_t first_shard_token =
+        static_cast<int64_t>(layout.dcp_rank()) * layout.physical_dim();
+    const auto& kv_seq_lens =
+        use_expanded ? expanded.kv_seq_lens : attention.kv_seq_lens;
+    dcp.empty_shard_mask =
+        (kv_seq_lens <= first_shard_token).view(/*size=*/{-1, 1, 1});
+  }
+  return metadata;
+}
+#endif
 
 torch::TensorOptions int32_options_like(const torch::Tensor& preferred,
                                         const torch::Tensor& fallback) {
@@ -131,6 +198,7 @@ void populate_fa3_attention_metadata(
                 kv_lengths_are_cumulative
                     ? params.attention.host.kv_seq_lens.size() - 1
                     : params.attention.host.kv_seq_lens.size());
+  attn_metadata.q_seq_lens_vec = params.attention.host.q_seq_lens;
   convert_cumulative_lengths(attn_metadata.q_seq_lens_vec, q_sequence_count);
   convert_cumulative_lengths(attn_metadata.kv_seq_lens_vec, kv_sequence_count);
 
@@ -316,6 +384,11 @@ AttentionMetadata build_attention_metadata(
   // MLA mode still affects which shared tensors must be materialized for
   // attention execution, but the flag itself is no longer carried in metadata.
   AttentionMetadata attn_metadata;
+  const auto& forward_type = params.meta.batch_forward_type;
+  const bool grouped_speculative_queries =
+      uses_grouped_speculative_queries(params);
+  const bool chunked_attention =
+      forward_type.is_mixed() || uses_chunked_prefill_attention(params);
 #if defined(USE_MUSA)
   if (params.attn_metadata != nullptr &&
       params.attn_metadata->enable_cuda_graph) {
@@ -323,10 +396,9 @@ AttentionMetadata build_attention_metadata(
     // for the same batch phase and query geometry, preserving persistent views.
     CHECK_EQ(params.attn_metadata->is_prefill,
              params.meta.batch_forward_type.is_prefill());
-    CHECK_EQ(params.attn_metadata->is_chunked_prefill,
-             params.meta.batch_forward_type.is_mixed() ||
-                 params.meta.batch_forward_type.is_chunked_prefill());
-    CHECK_EQ(params.attn_metadata->is_spec_verify, params.is_spec_verify);
+    CHECK_EQ(params.attn_metadata->is_chunked_prefill, chunked_attention);
+    CHECK_EQ(params.attn_metadata->num_speculative_tokens,
+             params.meta.num_speculative_tokens);
     CHECK_EQ(params.attn_metadata->max_query_len,
              params.meta.q_max_seq_len == 0 ? 1 : params.meta.q_max_seq_len);
     CHECK_GE(params.attn_metadata->max_seq_len,
@@ -366,7 +438,9 @@ AttentionMetadata build_attention_metadata(
                               int64_t{0});
   }
   attn_metadata.kv_seq_lens_vec = params.attention.host.kv_seq_lens;
+#if !defined(USE_MUSA)
   attn_metadata.q_seq_lens_vec = params.attention.host.q_seq_lens;
+#endif
   attn_metadata.slot_mapping = params.attention.device.new_cache_slots;
   attn_metadata.linear_state_indices = params.embedding.linear_state_indices;
   attn_metadata.kpool_query_lens = params.attention.host.kpool_query_lens;
@@ -375,8 +449,20 @@ AttentionMetadata build_attention_metadata(
   attn_metadata.use_dense_flash_attention =
       params.graph.use_dense_flash_attention;
 #endif
-  attn_metadata.expanded_decode = ExpandedDecodeMetadataBuilder::build(params);
-  attn_metadata.is_spec_verify = params.is_spec_verify;
+  if (params.graph.has_expanded_decode()) {
+    auto& metadata = attn_metadata.expanded_decode;
+    metadata.kv_seq_lens = params.graph.expanded_kv_seq_lens;
+    metadata.block_table = params.graph.expanded_block_tables;
+    metadata.paged_kv_indptr = params.graph.expanded_paged_kv_indptr;
+    metadata.paged_kv_indices = params.graph.expanded_paged_kv_indices;
+    metadata.paged_kv_last_page_len =
+        params.graph.expanded_paged_kv_last_page_len;
+    metadata.paged_attention_tiling_data = params.graph.expanded_tiling_data;
+    metadata.kv_seq_lens_host_vec = params.graph.expanded_kv_seq_lens_vec;
+    metadata.kv_seq_lens_host =
+        torch::tensor(metadata.kv_seq_lens_host_vec, /*options=*/torch::kInt32);
+  }
+  attn_metadata.num_speculative_tokens = params.meta.num_speculative_tokens;
   attn_metadata.use_dflash_proposal_attention =
       params.use_dflash_proposal_attention;
 
@@ -404,20 +490,11 @@ AttentionMetadata build_attention_metadata(
 #if defined(USE_NPU)
   attn_metadata.acl_graph_task_update_context =
       params.graph.acl_graph_task_update_context;
-  // Determine if we should use ACL graph mode:
-  // - --enable_graph=true
-  // - Must be decode phase or spec-verify chunked prefill
-  // - tiling_data must be available
-  bool is_decode = !params.meta.batch_forward_type.is_prefill() &&
-                   !params.meta.batch_forward_type.is_mixed() &&
-                   !params.meta.batch_forward_type.is_chunked_prefill();
-  bool is_spec_verify_chunked_prefill =
-      params.is_spec_verify &&
-      params.meta.batch_forward_type.is_chunked_prefill();
-  bool use_acl_graph = ::xllm::ExecutionConfig::get_instance().enable_graph() &&
-                       params.enable_graph &&
-                       (is_decode || is_spec_verify_chunked_prefill) &&
-                       params.graph.tiling_data.defined();
+  const bool is_decode = !forward_type.is_prefill() && !chunked_attention;
+  const bool use_acl_graph =
+      ::xllm::ExecutionConfig::get_instance().enable_graph() &&
+      params.enable_graph && (is_decode || grouped_speculative_queries) &&
+      params.graph.tiling_data.defined();
   if (use_acl_graph) {
     // ACL graph mode: use CustomPagedAttention with tiling_data on device
     attn_metadata.paged_attention_tiling_data = params.graph.tiling_data;
@@ -468,11 +545,9 @@ AttentionMetadata build_attention_metadata(
             .contiguous();
   }
 #endif
-  attn_metadata.is_chunked_prefill =
-      params.meta.batch_forward_type.is_mixed() ||
-      params.meta.batch_forward_type.is_chunked_prefill();
-  attn_metadata.is_prefill = params.meta.batch_forward_type.is_prefill();
-  attn_metadata.is_mixed = params.meta.batch_forward_type.is_mixed();
+  attn_metadata.is_chunked_prefill = chunked_attention;
+  attn_metadata.is_prefill = forward_type.is_prefill();
+  attn_metadata.is_mixed = forward_type.is_mixed();
   attn_metadata.prefill_without_cache = params.prefill_without_cache;
 
   // MLA-family MLU paths require per-sequence q/kv lengths during prefill.
@@ -590,6 +665,15 @@ AttentionMetadata build_attention_metadata(
   attn_metadata.block_table = params.attention.device.block_tables;
 #endif
 
+#if defined(USE_NPU)
+  if (build_options.dcp_layout && !attn_metadata.is_dummy &&
+      (!attn_metadata.is_prefill ||
+       attn_metadata.expanded_decode.block_table.defined())) {
+    attn_metadata.kv_shard_batch_metadata =
+        build_dcp_attention_metadata(attn_metadata, *build_options.dcp_layout);
+  }
+#endif
+
   // TODO: set use_tensor_core from options.
   return attn_metadata;
 }
@@ -621,7 +705,7 @@ void AttentionMetadataBuilder::build_linear_prefill(
     AttentionMetadata& attn_metadata,
     int64_t block_size,
     bool build_chunk_indices) {
-  if (attn_metadata.is_spec_verify ||
+  if (has_verification_queries(attn_metadata) ||
       (!attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill)) {
     return;
   }
@@ -674,6 +758,139 @@ void AttentionMetadataBuilder::build_linear_prefill(
   attn_metadata.batch = std::move(batch_ptr);
   attn_metadata.token_block_offset = std::move(token_block_offset_ptr);
   attn_metadata.tot = total_blocks;
+}
+
+void AttentionMetadataBuilder::prepare_draft_pair(
+    ModelInputParams& target,
+    const ModelInputParams& source,
+    int32_t block_size) {
+  const torch::Tensor& source_block_tables =
+      source.attention.device.block_tables;
+  const auto& host_lengths = source.attention.host.kv_seq_lens;
+  CHECK(source_block_tables.defined());
+  CHECK_EQ(source_block_tables.dim(), 2);
+  CHECK_EQ(source_block_tables.size(/*dim=*/0), host_lengths.size());
+  std::vector<int32_t> expanded_host_lengths;
+  expanded_host_lengths.reserve(host_lengths.size() * 2);
+  for (int32_t length : host_lengths) {
+    CHECK_GT(length, 0) << "KV sequence length must be positive";
+    expanded_host_lengths.emplace_back(length - 1);
+    expanded_host_lengths.emplace_back(length);
+  }
+
+  auto& graph = target.graph;
+  graph.expanded_kv_seq_lens = target.attention.device.kv_seq_lens;
+  graph.expanded_block_tables =
+      source_block_tables.repeat_interleave(/*repeats=*/2, /*dim=*/0);
+  graph.expanded_kv_seq_lens_vec = std::move(expanded_host_lengths);
+  populate_expanded_layout(graph, block_size);
+  target.attention.device.block_tables =
+      graph.expanded_block_tables.contiguous();
+  target.attention.device.paged_kv_indptr =
+      target.graph.expanded_paged_kv_indptr;
+  target.attention.device.paged_kv_indices =
+      target.graph.expanded_paged_kv_indices;
+  target.attention.device.paged_kv_last_page_len =
+      target.graph.expanded_paged_kv_last_page_len;
+  if (source.attention.host.block_tables.defined() &&
+      source.attention.host.block_tables.device().is_cpu()) {
+    target.attention.host.block_tables =
+        source.attention.host.block_tables.repeat_interleave(/*repeats=*/2,
+                                                             /*dim=*/0);
+  }
+}
+
+void AttentionMetadataBuilder::populate_expanded_layout(GraphInput& graph,
+                                                        int32_t block_size) {
+  const auto& expanded_kv_seq_lens = graph.expanded_kv_seq_lens;
+  const auto& expanded_block_tables = graph.expanded_block_tables;
+  const auto& expanded_host_kv_seq_lens = graph.expanded_kv_seq_lens_vec;
+  CHECK_GT(block_size, 0);
+  CHECK_EQ(expanded_kv_seq_lens.dim(), 1);
+  CHECK_EQ(expanded_block_tables.dim(), 2);
+  CHECK_EQ(expanded_block_tables.size(/*dim=*/0), expanded_kv_seq_lens.numel());
+  CHECK_EQ(expanded_host_kv_seq_lens.size(),
+           static_cast<size_t>(expanded_kv_seq_lens.numel()));
+  CHECK_GT(expanded_block_tables.size(/*dim=*/1), 0);
+
+  const int64_t block_table_width = expanded_block_tables.size(/*dim=*/1);
+  std::vector<int32_t> page_counts;
+  std::vector<int32_t> indptr{0};
+  std::vector<int32_t> last_page_lens;
+  page_counts.reserve(expanded_host_kv_seq_lens.size());
+  indptr.reserve(expanded_host_kv_seq_lens.size() + 1);
+  last_page_lens.reserve(expanded_host_kv_seq_lens.size());
+  for (const int32_t length : expanded_host_kv_seq_lens) {
+    CHECK_GE(length, 0);
+    const int32_t page_count = util::kv_page_count(length, block_size);
+    CHECK_LE(page_count, block_table_width)
+        << "Expanded KV length exceeds block-table capacity";
+    page_counts.emplace_back(page_count);
+    indptr.emplace_back(indptr.back() + page_count);
+    last_page_lens.emplace_back(util::kv_last_page_len(length, block_size));
+  }
+
+  torch::Tensor page_counts_tensor = torch::tensor(
+      page_counts,
+      expanded_block_tables.options().dtype(/*dtype=*/torch::kInt32));
+  torch::Tensor page_offsets = torch::arange(
+      expanded_block_tables.size(/*end=*/1), expanded_block_tables.options());
+  torch::Tensor valid_pages = page_offsets.unsqueeze(/*dim=*/0) <
+                              page_counts_tensor.unsqueeze(/*dim=*/1);
+
+  graph.expanded_paged_kv_indices =
+      expanded_block_tables.masked_select(valid_pages).contiguous();
+  graph.expanded_paged_kv_indptr = torch::tensor(
+      indptr, expanded_block_tables.options().dtype(/*dtype=*/torch::kInt32));
+  graph.expanded_paged_kv_last_page_len = torch::tensor(
+      last_page_lens,
+      expanded_block_tables.options().dtype(/*dtype=*/torch::kInt32));
+
+  graph.expanded_tiling_data = torch::Tensor();
+}
+
+std::vector<int32_t> AttentionMetadataBuilder::build_tokenwise_kv_seq_lens(
+    const AttentionHostInput& host) {
+  const auto& q_seq_lens = host.q_seq_lens;
+  const auto& kv_seq_lens = host.kv_seq_lens;
+  CHECK_EQ(q_seq_lens.size(), kv_seq_lens.size())
+      << "q/kv sequence lengths must both be sequence-scoped";
+  std::vector<int32_t> expanded_kv_seq_lens;
+  for (size_t seq_idx = 0; seq_idx < q_seq_lens.size(); ++seq_idx) {
+    const int32_t q_len = q_seq_lens[seq_idx];
+    const int32_t kv_len = kv_seq_lens[seq_idx];
+    CHECK_GE(q_len, 1) << "query sequence length must be positive";
+    CHECK_GE(kv_len, q_len) << "KV length must include query tokens";
+    for (int32_t token_idx = 0; token_idx < q_len; ++token_idx) {
+      expanded_kv_seq_lens.emplace_back(kv_len - q_len + token_idx + 1);
+    }
+  }
+  return expanded_kv_seq_lens;
+}
+
+void AttentionMetadataBuilder::prepare_uniform_decode(ModelInputParams& params,
+                                                      int32_t block_size,
+                                                      bool defer_paging) {
+  const auto& host = params.attention.host;
+  const auto& blocks = params.attention.device.block_tables;
+  const int64_t batch_size = params.meta.num_sequences;
+  const int64_t width = params.meta.q_max_seq_len;
+  CHECK_EQ(host.q_seq_lens.size(), batch_size);
+  auto& graph = params.graph;
+  graph.expanded_kv_seq_lens_vec = build_tokenwise_kv_seq_lens(host);
+  CHECK_EQ(graph.expanded_kv_seq_lens_vec.size(), batch_size * width);
+  graph.expanded_kv_seq_lens =
+      torch::tensor(graph.expanded_kv_seq_lens_vec,
+                    torch::TensorOptions()
+                        .dtype(/*dtype=*/torch::kInt32)
+                        .pinned_memory(/*pinned_memory=*/true))
+          .to(blocks.device(), /*non_blocking=*/true);
+  graph.expanded_block_tables =
+      blocks.narrow(/*dim=*/0, /*start=*/0, batch_size)
+          .repeat_interleave(width, /*dim=*/0);
+  if (!defer_paging) {
+    populate_expanded_layout(graph, block_size);
+  }
 }
 
 }  // namespace xllm::layer

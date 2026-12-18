@@ -38,7 +38,6 @@ limitations under the License.
 #include "core/framework/kv_cache/kv_shard_layout.h"
 #include "core/framework/kv_cache/prefill_layerwise_kv_cache.h"
 #include "core/framework/model/model_sampling_input.h"
-#include "core/framework/speculative/mtp_async_state.h"
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
@@ -66,11 +65,11 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
 
   py::gil_scoped_acquire gil;
-  if (py_causal_lm_->config_dict()["is_multimodal"].cast<bool>()) {
+  if (py_causal_lm_->model_config()["is_multimodal"].cast<bool>()) {
     const bool log_image_encode_stats =
         !options.is_draft_engine() &&
-        py_causal_lm_->config_dict()["tp_rank"].cast<int32_t>() == 0 &&
-        py_causal_lm_->config_dict()["cp_rank"].cast<int32_t>() == 0;
+        py_causal_lm_->parallel_config()["tp_rank"].cast<int32_t>() == 0 &&
+        py_causal_lm_->parallel_config()["cp_rank"].cast<int32_t>() == 0;
     multimodal_executor_ = std::make_unique<PyMultimodalExecutor>(
         py_causal_lm_->python_model(),
         py_causal_lm_->cache_multimodal_embeddings()
@@ -79,7 +78,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
         /*single_rank=*/options.world_size() == 1,
         device_,
         log_image_encode_stats,
-        py_causal_lm_->config_dict()["dp_rank"].cast<int32_t>());
+        py_causal_lm_->parallel_config()["dp_rank"].cast<int32_t>());
   }
   py::module_::import("xllm_runtime");
   use_v2_ = ModelConfig::is_python_v2_model_impl(
@@ -92,7 +91,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py::module_::import("xllm.python.model_executor.model_output")
           .attr("ModelOutput");
   py::dict executor_config =
-      py_causal_lm_->config_dict().attr(/*key=*/"copy")();
+      py_causal_lm_->model_config().attr(/*key=*/"copy")();
+  const py::object& parallel_config = py_causal_lm_->parallel_config();
   executor_config[/*key=*/"is_draft_engine"] = options_.is_draft_engine();
   executor_config[/*key=*/"num_speculative_tokens"] =
       options_.num_speculative_tokens();
@@ -140,12 +140,21 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
     max_executor_rows *= 2;
     executor_row_limit *= 2;
   }
-  const auto executor_class = use_v2_ ? "PythonV2Executor" : "ModelExecutor";
-  py_executor_ =
-      executor_module.attr(executor_class)(py_causal_lm_->python_model(),
-                                           executor_config,
-                                           max_executor_rows,
-                                           executor_row_limit);
+  if (use_v2_) {
+    executor_config.attr(/*key=*/"update")(parallel_config);
+    py_executor_ = executor_module.attr(/*key=*/"PythonV2Executor")(
+        py_causal_lm_->python_model(),
+        executor_config,
+        max_executor_rows,
+        executor_row_limit);
+  } else {
+    py_executor_ = executor_module.attr(/*key=*/"ModelExecutor")(
+        py_causal_lm_->python_model(),
+        executor_config,
+        max_executor_rows,
+        executor_row_limit,
+        py::arg(/*name=*/"parallel_config") = parallel_config);
+  }
 }
 
 PyExecutorImpl::~PyExecutorImpl() {
@@ -338,9 +347,9 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       params.sampling.has_value() ? py::cast(*params.sampling) : py::none();
   py::object input_embedding =
       optional_tensor(params.embedding.input_embedding);
-  torch::Tensor execution_tokens =
-      mtp_async::materialize_graph_speculative_verify_tokens(tokens,
-                                                             params.graph);
+  const auto& execution_tokens = params.graph.input_tokens_override.defined()
+                                     ? params.graph.input_tokens_override
+                                     : tokens;
 
   py::object multimodal_inputs =
       multimodal_executor_
@@ -356,7 +365,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   // path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
   // non-mRoPE models never receive 2-D positions, so no config flag is needed.
   torch::Tensor positions_arg = positions;
-  if (positions.dim() == 2 && params.meta.batch_forward_type.is_decode()) {
+  if (positions.dim() == 2 && uses_flattened_decode_attention(params)) {
     positions_arg = positions.select(/*dim=*/0, /*index=*/0);
   }
 

@@ -116,7 +116,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
       h = embed_tokens_(tokens);
     }
 
-    auto deep_stacks = input_params.multimodal.deep_stacks;
+    auto deep_stacks = input_params.embedding.deep_stacks_;
     int deep_stack_size = deep_stacks.size();
     if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =

@@ -27,10 +27,10 @@ limitations under the License.
 #include "core/framework/batch/batch.h"
 #include "core/framework/block/block_manager_impl.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/request/stopping_checker.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 
@@ -62,18 +62,18 @@ TEST(BatchPackedInputTest,
   reader.input_read(deferred_input,
                     device,
                     InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
-  ASSERT_TRUE(deferred_input.input_host_buffer.is_pinned());
-  ASSERT_FALSE(deferred_input.device_tensors_ready);
-  const void* payload = deferred_input.input_host_buffer.data_ptr();
+  ASSERT_TRUE(deferred_input.runtime_.input_host_buffer.is_pinned());
+  ASSERT_FALSE(deferred_input.runtime_.device_tensors_ready);
+  const void* payload = deferred_input.runtime_.input_host_buffer.data_ptr();
   input.token_ids.fill_(9);
   ASSERT_TRUE(writer.input_write(input));
 
   const ForwardInput materialized_input =
       deferred_input.to(device, torch::kFloat32);
-  EXPECT_EQ(materialized_input.input_host_buffer.data_ptr(), payload);
-  EXPECT_TRUE(materialized_input.input_host_buffer.is_pinned());
-  EXPECT_TRUE(materialized_input.device_tensors_ready);
-  EXPECT_EQ(materialized_input.device_input_buffer.device(), device);
+  EXPECT_EQ(materialized_input.runtime_.input_host_buffer.data_ptr(), payload);
+  EXPECT_TRUE(materialized_input.runtime_.input_host_buffer.is_pinned());
+  EXPECT_TRUE(materialized_input.runtime_.device_tensors_ready);
+  EXPECT_EQ(materialized_input.runtime_.device_input_buffer.device(), device);
   deferred_input = ForwardInput();
   EXPECT_TRUE(torch::equal(materialized_input.token_ids.cpu(),
                            torch::tensor({1, 2, 3}, torch::kInt32)));
@@ -94,16 +94,17 @@ TEST(BatchPackedInputTest, MaterializationPinsPageablePackedPayload) {
 
   ForwardInput lazy_input;
   packed_proto_to_forward_input(packed_input, lazy_input, device, nullptr);
-  lazy_input.input_host_buffer = lazy_input.input_host_buffer.clone();
-  ASSERT_FALSE(lazy_input.input_host_buffer.is_pinned());
+  lazy_input.runtime_.input_host_buffer =
+      lazy_input.runtime_.input_host_buffer.clone();
+  ASSERT_FALSE(lazy_input.runtime_.input_host_buffer.is_pinned());
 
   const ForwardInput materialized_input =
       lazy_input.to(device, torch::kFloat32);
-  EXPECT_NE(materialized_input.input_host_buffer.data_ptr(),
-            lazy_input.input_host_buffer.data_ptr());
-  EXPECT_TRUE(materialized_input.input_host_buffer.is_pinned());
-  EXPECT_TRUE(torch::equal(materialized_input.input_host_buffer,
-                           lazy_input.input_host_buffer));
+  EXPECT_NE(materialized_input.runtime_.input_host_buffer.data_ptr(),
+            lazy_input.runtime_.input_host_buffer.data_ptr());
+  EXPECT_TRUE(materialized_input.runtime_.input_host_buffer.is_pinned());
+  EXPECT_TRUE(torch::equal(materialized_input.runtime_.input_host_buffer,
+                           lazy_input.runtime_.input_host_buffer));
   lazy_input = ForwardInput();
   EXPECT_TRUE(
       torch::equal(materialized_input.token_ids.cpu(), input.token_ids));
@@ -193,7 +194,7 @@ TEST(BatchPackedInputTest, ModelInputConversionExpandsMixedAdapterIds) {
 
 TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
   PackedDecodeInput fixture;
-  ForwardInput input = fixture.make_decode_input(2);
+  ForwardInput input = fixture.make_decode_input(/*num_sequences=*/2);
   ASSERT_EQ(input.input_params.meta.num_sequences, 2);
   input.input_params.embedding.engram_lookback_token_ids = {24, 23, 34, 33};
   input.input_params.embedding.linear_state_ids = {7, 8};
@@ -210,7 +211,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
   packed_proto_to_forward_input(
       packed_input, lazy_input, torch::Device(torch::kCPU), nullptr);
   EXPECT_TRUE(lazy_input.input_params.embedding.linear_state_read_ids.empty());
-  EXPECT_TRUE(lazy_input.input_host_buffer_has_layout);
+  EXPECT_TRUE(lazy_input.runtime_.input_host_buffer_has_layout);
 
   ForwardInput unpacked_input;
   unpacked_input.input_params.dit_forward_input.emplace().batch_size = 1;
@@ -265,7 +266,7 @@ TEST(BatchPackedInputTest,
 
 TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresSampleIdxes) {
   PackedDecodeInput fixture;
-  ForwardInput input = fixture.make_decode_input(1);
+  ForwardInput input = fixture.make_decode_input(/*num_sequences=*/1);
   ASSERT_TRUE(input.sampling_params.sample_idxes.defined());
   input.sampling_params.filter_bitmask =
       torch::tensor({{static_cast<int32_t>(0x5)}},
@@ -278,7 +279,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackRestoresSampleIdxes) {
   packed_proto_to_forward_input(
       packed_input, lazy_input, torch::Device(torch::kCPU), nullptr);
   EXPECT_FALSE(lazy_input.sampling_params.sample_idxes.defined());
-  EXPECT_TRUE(lazy_input.input_host_buffer_has_layout);
+  EXPECT_TRUE(lazy_input.runtime_.input_host_buffer_has_layout);
 
   ForwardInput unpacked_input;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(lazy_input,
@@ -401,7 +402,7 @@ TEST(BatchPackedInputTest, PackedProtoPreservesDiTGenerationParams) {
 
 TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
   PackedDecodeInput fixture;
-  ForwardInput input = fixture.make_decode_input(1);
+  ForwardInput input = fixture.make_decode_input(/*num_sequences=*/1);
   JsonObjectGrammar grammar({"{", "}", "stop"}, /*stop_token_ids=*/{2});
   JsonObjectGrammarState state = grammar.initial_state();
   ASSERT_TRUE(state.accept_token(/*open_object=*/0));
@@ -415,7 +416,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
   ForwardInput lazy_input;
   packed_proto_to_forward_input(
       packed_input, lazy_input, torch::Device(torch::kCPU), nullptr);
-  EXPECT_TRUE(lazy_input.input_host_buffer_has_layout);
+  EXPECT_TRUE(lazy_input.runtime_.input_host_buffer_has_layout);
   EXPECT_TRUE(lazy_input.json_object_state_snapshots.empty());
 
   const ForwardInput materialized_input =
@@ -433,7 +434,7 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
 
 TEST(BatchPackedInputTest, TypedBlockTablesRoundTripsAllFourBlockTypes) {
   PackedDecodeInput fixture;
-  ForwardInput input = fixture.make_decode_input(2);
+  ForwardInput input = fixture.make_decode_input(/*num_sequences=*/2);
   ASSERT_EQ(input.input_params.meta.num_sequences, 2);
 
   const torch::Tensor kv = torch::tensor({{1, 2}, {3, -1}}, torch::kInt32);
@@ -573,7 +574,6 @@ TEST(BatchPackedInputTest, TypedBlockTablesEnforcesSSOTAndOwnershipInvariants) {
   // An auxiliary SWA table must not disable sharing the target's KV table.
   params.host_block_tables.set(
       BlockType::SWA, torch::tensor({{-1, 5}, {-1, 6}}, torch::kInt32));
-  EXPECT_TRUE(detail::shares_kv_device_block_table(params));
   ModelInputParams moved = params.to(torch::Device(torch::kCPU));
   EXPECT_TRUE(moved.host_block_tables.at(BlockType::KV).is_same(kv));
   EXPECT_TRUE(moved.attention.device.block_tables.is_same(

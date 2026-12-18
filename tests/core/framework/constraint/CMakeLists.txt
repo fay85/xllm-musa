@@ -2,6 +2,20 @@ include(cc_test)
 
 cc_test(
   NAME
+    json_object_grammar_test
+  CPU_ONLY
+  GROUPED
+  SRCS
+    json_object_grammar_test.cpp
+  DEPS
+    :sampler
+    :json_object_grammar
+    :constraint
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     state_machine_test
   CPU_ONLY
   GROUPED

@@ -56,11 +56,6 @@ namespace xllm {
 
 namespace {
 
-void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
-  CHECK(stream.wait_event(input.metadata_ready_event))
-      << "failed to wait ForwardInput metadata ready event";
-}
-
 StreamEventPtr record_current_stream_event(const Device& device) {
   std::unique_ptr<Stream> stream = device.current_stream();
   return stream->record_event_or_sync();
@@ -397,68 +392,19 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::step(const ForwardInput& input) {
-  if (::xllm::LoadConfig::get_instance().enable_manual_loader()) {
 #if defined(USE_NPU)
-    if (!enable_schedule_overlap()) {
-      aclrtStream current_stream =
-          c10_npu::getCurrentNPUStream(device_.index()).stream();
-      atb::Context* atb_context =
-          const_cast<atb::Context*>(context_.get_atb_context());
-      atb_context->SetExecuteStream(current_stream);
-      std::unique_ptr<Stream> stream = device_.current_stream();
-      wait_input_ready_events(input, *stream);
-      return step_internal(input, ForwardSyncPolicy::LEGACY);
-    } else {
+  if (::xllm::LoadConfig::get_instance().enable_manual_loader()) {
+    if (enable_schedule_overlap()) {
       SET_ATB_EXECUTE_STREAM(compute_stream_, device_, context_);
-      wait_input_ready_events(input, *compute_stream_);
+      input.wait_for_metadata(*compute_stream_);
       return step_internal(input, ForwardSyncPolicy::LEGACY);
     }
-#else
-    std::unique_ptr<Stream> stream = device_.current_stream();
-    wait_input_ready_events(input, *stream);
-    return step_internal(input, ForwardSyncPolicy::LEGACY);
-#endif
+    bind_current_atb_stream();
   }
+#endif
   std::unique_ptr<Stream> stream = device_.current_stream();
-  wait_input_ready_events(input, *stream);
+  input.wait_for_metadata(*stream);
   return step_internal(input, ForwardSyncPolicy::LEGACY);
-}
-
-std::optional<ForwardOutput> VLMWorkerImpl::execute_no_sync_on_stream(
-    const ForwardInput& input,
-    Stream& compute_stream) {
-  return execute_no_sync_on_stream(
-      input, compute_stream, /*record_ready_event=*/true);
-}
-
-std::optional<ForwardOutput> VLMWorkerImpl::execute_no_sync_on_stream(
-    const ForwardInput& input,
-    Stream& compute_stream,
-    bool record_ready_event) {
-  const ForwardSyncPolicy sync_policy = ForwardSyncPolicy::NO_SYNC;
-  c10::StreamGuard stream_guard = compute_stream.set_stream_guard();
-  if (::xllm::LoadConfig::get_instance().enable_manual_loader()) {
-#if defined(USE_NPU)
-    if (!enable_schedule_overlap()) {
-      aclrtStream current_acl_stream =
-          c10_npu::getCurrentNPUStream(device_.index()).stream();
-      atb::Context* atb_context =
-          const_cast<atb::Context*>(context_.get_atb_context());
-      atb_context->SetExecuteStream(current_acl_stream);
-      wait_input_ready_events(input, compute_stream);
-      return step_internal(input, sync_policy, record_ready_event);
-    } else {
-      SET_ATB_EXECUTE_STREAM((&compute_stream), device_, context_);
-      wait_input_ready_events(input, compute_stream);
-      return step_internal(input, sync_policy, record_ready_event);
-    }
-#else
-    wait_input_ready_events(input, compute_stream);
-    return step_internal(input, sync_policy, record_ready_event);
-#endif
-  }
-  wait_input_ready_events(input, compute_stream);
-  return step_internal(input, sync_policy, record_ready_event);
 }
 
 std::vector<std::vector<int32_t>> VLMWorkerImpl::get_prompt_lookup_hints() {
@@ -767,7 +713,7 @@ VLMWorkerImpl::update_input_by_last_step_output_for_schedule_overlap(
       << "failed to wait last step output ready event";
   // Order replace_token's in-place token_ids rewrite after the async H2D that
   // fills token_ids on prepare_stream_.
-  wait_input_ready_events(input, *compute_stream_);
+  input.wait_for_metadata(*compute_stream_);
   return WorkerImpl::update_input_by_last_step_output_for_schedule_overlap(
       input);
 }

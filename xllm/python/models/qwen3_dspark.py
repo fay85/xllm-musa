@@ -16,13 +16,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
 from xllm.python.model_executor.forward_context import LayerSynchronizer
-from xllm.python.model_loader import ParallelLoadContext, load_draft_lm_head_if_present
+from xllm.python.model_loader import (
+    ParallelLoadContext,
+    ScopedWeightLoader,
+    StateDictLike,
+    load_draft_lm_head_if_present,
+)
 from xllm.python.models.dspark import DSparkForCausalLMBase
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
@@ -42,12 +48,13 @@ class Qwen3DSparkConfig(DFlashQwen3Config):
     layer_types: tuple[str, ...] = ()
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen3DSparkConfig:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> Qwen3DSparkConfig:
+        topology = d if parallel_config is None else parallel_config
         nested = d.get("dflash_config")
         if nested is not None and not isinstance(nested, dict):
             raise ValueError("dflash_config must be a dict when present")
         nested = nested or {}
-        base = DFlashQwen3Config.from_dict(cls._apply_swa_aliases(d, nested))
+        base = DFlashQwen3Config.from_dict(cls._apply_swa_aliases(d, nested), topology)
         non_causal = d.get("sliding_window_non_causal")
         if non_causal is None:
             non_causal = not bool(nested.get("causal", True)) if nested.get("causal") is not None else False
@@ -99,10 +106,13 @@ class Qwen3DSparkModel(DFlashQwen3Model):
 class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
     uses_block_query_graph_metadata: bool = True
 
-    def __init__(self, config: dict) -> None:
-        cfg = Qwen3DSparkConfig.from_dict(config)
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
+        cfg = Qwen3DSparkConfig.from_dict(config, topology)
         cfg.validate()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu"))
         super().__init__(
             backbone=Qwen3DSparkModel(cfg, dtype, device),
@@ -134,16 +144,17 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
             and xllm_runtime.is_ascend_a3()
         )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         pipeline = self.model
-        all_weights = pipeline.backbone.load_weights(state_dicts, tp_rank, tp_size)
+        all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
+        cast("DFlashQwen3Model", pipeline.backbone).load_weights(all_weights)
         if all_weights.has("d2t"):
             offsets = all_weights.get_tensor("d2t").to(device=self.device, dtype=torch.long)
             pipeline.hot_token_ids = offsets + torch.arange(offsets.numel(), device=self.device)
         load_draft_lm_head_if_present(
             pipeline,
             all_weights,
-            context=ParallelLoadContext(tp_rank, tp_size),
+            context=ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size),
         )
         all_weights.load_tensor(pipeline.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")
         all_weights.load_tensor(pipeline.markov_head.markov_w2.weight, "markov_head.markov_w2.weight")

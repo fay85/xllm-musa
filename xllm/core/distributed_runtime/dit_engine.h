@@ -46,8 +46,6 @@ class DiTEngine : public Engine {
   // return the active activation memory
   std::vector<int64_t> get_active_activation_memory() const;
 
-  std::shared_ptr<DistManager> get_dist_manager() { return dist_manager_; }
-
   // These two functions wouldn't be used in dit inference progress
   ForwardOutput step(std::vector<Batch>& batch) override {
     ForwardOutput output;

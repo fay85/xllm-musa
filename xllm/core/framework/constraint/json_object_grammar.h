@@ -79,7 +79,6 @@ class JsonObjectGrammarState final {
   bool can_accept_token(int32_t token_id) const;
   bool accept_token(int32_t token_id);
 
-  bool can_accept_piece(std::string_view piece) const;
   bool accept_piece(std::string_view piece);
 
   bool is_valid() const { return valid_; }
@@ -89,11 +88,6 @@ class JsonObjectGrammarState final {
   // calls it for piece-level violations.
   void invalidate() { valid_ = false; }
   bool in_reasoning() const { return reasoning_phase_; }
-  bool reasoning_enabled() const { return reasoning_enabled_; }
-  // Reasoning tokens committed so far in this phase (the budget counter).
-  size_t reasoning_tokens() const { return reasoning_tokens_; }
-  // Progress into the reasoning end marker (test visibility only).
-  size_t reasoning_marker_progress() const { return reasoning_marker_index_; }
   // True when the grammar carries a finite budget and it is used up: from here
   // on only the reasoning end marker may be produced, which forces the model
   // into the JSON body instead of letting it ramble forever.
@@ -158,7 +152,6 @@ class JsonObjectGrammarState final {
   bool start_value(char character);
   void complete_value();
   bool close_container(ContainerType type);
-  bool is_value_delimiter(char character) const;
   bool has_complete_number() const;
   // Copy matcher fields for trial accepts without cloning committed_token_ids_.
   void copy_trial_state_from(const JsonObjectGrammarState& other);
@@ -188,10 +181,10 @@ class JsonObjectGrammar final {
   // reasoning phase flow can actually terminate).
   bool has_reasoning() const { return !reasoning_end_token_ids_.empty(); }
 
-  JsonObjectGrammar(std::vector<std::string> token_pieces,
-                    std::unordered_set<int32_t> stop_token_ids = {},
-                    std::vector<int32_t> reasoning_end_token_ids = {},
-                    int32_t reasoning_budget = 0);
+  explicit JsonObjectGrammar(std::vector<std::string> token_pieces,
+                             std::unordered_set<int32_t> stop_token_ids = {},
+                             std::vector<int32_t> reasoning_end_token_ids = {},
+                             int32_t reasoning_budget = 0);
 
   static std::shared_ptr<const JsonObjectGrammar> create_from_tokenizer(
       const Tokenizer& tokenizer,
@@ -229,16 +222,6 @@ class JsonObjectGrammar final {
   std::shared_ptr<const std::vector<uint32_t>> shared_cached_bitmask(
       const JsonObjectGrammarState& state) const;
 
-  torch::Tensor build_filter_mask(
-      const JsonObjectGrammarState& state,
-      const torch::Device& device = torch::kCPU,
-      torch::ScalarType dtype = torch::kFloat32) const;
-
-  // Int32 bitmask row: shape [ceil(vocab/32)]. Preferred compact transfer form.
-  torch::Tensor build_filter_bitmask(
-      const JsonObjectGrammarState& state,
-      const torch::Device& device = torch::kCPU) const;
-
   size_t vocab_size() const { return token_pieces_.size(); }
   size_t bitmask_num_words() const {
     return (token_pieces_.size() + 31U) / 32U;
@@ -272,9 +255,6 @@ class JsonObjectGrammar final {
   // reasoning mask and its cache entry stay untouched.
   std::shared_ptr<const CachedMask> budget_cached_mask_for(
       size_t marker_index) const;
-  static torch::Tensor float_mask_from_bitmask(
-      const std::vector<uint32_t>& bitmask,
-      size_t vocab_size);
 
   std::vector<std::string> token_pieces_;
   std::unordered_set<int32_t> stop_token_ids_;

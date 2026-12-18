@@ -90,7 +90,8 @@ TEST(DeepseekV41VlmGraphTest, EncodesImagesAndReplaysDecodeWithFreshMetadata) {
   layer::test::MockProcessGroup group(device);
   ParallelArgs parallel(/*rank=*/0, /*world_size=*/1, &group);
   parallel.tp_group_ = &group;
-  const ModelContext context(parallel, args, QuantArgs(), options);
+  ModelContext context(parallel, args, QuantArgs(), options);
+  context.set_model_impl(/*impl=*/"python");
   auto model = create_vlm_model(context);
   ASSERT_NE(model, nullptr);
   ASSERT_TRUE(model->requires_graph_forward_metadata());

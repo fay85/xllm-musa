@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 
 #include "core/framework/speculative/draft_vocab_mapping.h"
 #include "runtime/speculative_worker_impl.h"
@@ -69,6 +70,9 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   ForwardInput update_input_by_last_step_output(ForwardInput& inputs) override;
 
  protected:
+  std::vector<int32_t> accepted_prefix_lengths(
+      const ModelInputParams& params) const;
+
   KVCacheCapacity profile_cache_capacity() override;
   CacheBlockCounts allocated_auxiliary_blocks(
       const KVCacheShape& shape) const override;
@@ -77,9 +81,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
       const ParallelArgs& parallel_args,
       const torch::Device& device,
       const runtime::Options& options,
-      const runtime::Options& target_options,
-      WorkerType worker_type,
-      const std::function<std::unique_ptr<LLMWorkerImpl>()>& draft_factory);
+      const std::pair<ParallelArgs, runtime::Options>& draft_config,
+      WorkerType worker_type = WorkerType::LLM);
 
   virtual void apply_draft_model_overrides(ModelArgs& args) const = 0;
   virtual void on_target_model_loaded() = 0;

@@ -281,7 +281,7 @@ TEST(DFlash2MluParallelTest, ValidationTokensAgreeAcrossFormerCpRanks) {
         .max_tokens_per_batch(1024)
         .enable_graph(false)
         .enable_schedule_overlap(true);
-    DFlash2WorkerImpl worker(target, device.unwrap(), options, WorkerType::LLM);
+    DFlash2WorkerImpl worker(target, device.unwrap(), options);
     ASSERT_TRUE(worker.init_model(
         target_path, /*random_seed=*/21, MasterStatus::WAKEUP));
     ASSERT_TRUE(worker.init_model(
@@ -366,7 +366,6 @@ TEST(DFlash2MluParallelTest, ValidationTokensAgreeAcrossFormerCpRanks) {
                                  {{}, {}},
                                  {{}, {}},
                                  {0, 0});
-      input.decoder_sampling_params = input.sampling_params;
       input.sample_sequence_ids = params.embedding.request_ids;
       return input;
     };

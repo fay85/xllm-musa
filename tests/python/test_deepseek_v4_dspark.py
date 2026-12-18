@@ -275,7 +275,7 @@ def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch)
         }
     )
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     torch.testing.assert_close(model.model.backbone.main_proj.weight, tensors["model.mtp.0.main_proj.weight"])
     torch.testing.assert_close(model.model.backbone.main_norm.weight, tensors["model.mtp.0.main_norm.weight"])
@@ -324,7 +324,7 @@ def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.Mon
     for layer_id in range(3):
         tensors[f"model.mtp.{layer_id}.attn.wq_a.weight"] = torch.ones(1)
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     assert model.model.backbone.main_proj.use_w8a8 is True
     assert model.model.backbone.main_proj.weight is None
@@ -354,8 +354,6 @@ def test_dspark_attention_loader_requires_weight_scale() -> None:
     loader = deepseek_v4_dspark.W8A8WeightLoader(
         model,
         [_StateDict(tensors)],
-        tp_size=1,
-        tp_rank=0,
         src_prefixes=("", "model."),
     )
 
@@ -441,8 +439,6 @@ def test_dspark_loads_moe_from_mlp_checkpoint_prefix(
     loader = deepseek_v4_dspark.W8A8WeightLoader(
         model,
         [_StateDict(tensors)],
-        tp_size=1,
-        tp_rank=0,
         src_prefixes=("", "model."),
     )
     attention = model.model.backbone.layers[0].self_attn

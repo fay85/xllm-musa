@@ -77,8 +77,6 @@ class RemoteWorker : public WorkerClient {
                       const std::string& rpc_attempt_id = {}) override;
 
   // prepare input request
-  ForwardInput prepare_inputs(Batch& batch) override;
-
   std::optional<ForwardOutput> step(const ForwardInput& inputs) override;
 
   folly::SemiFuture<bool> init_model_async(
@@ -175,7 +173,6 @@ class RemoteWorker : public WorkerClient {
  private:
   DISALLOW_COPY_AND_ASSIGN(RemoteWorker);
 
- private:
   int32_t global_rank_;
   // connection resource
   std::unique_ptr<CommChannel> channel_;

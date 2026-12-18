@@ -831,7 +831,7 @@ torch::Tensor NpuDeepseekV2DecoderLayerImpl::forward(
   ModelInputParams& input_params_new =
       const_cast<ModelInputParams&>(input_params);
   // all micro batches are in same prefill/decode stage,
-  if (input_params_new.meta.batch_forward_type.is_chunked_prefill()) {
+  if (uses_chunked_prefill_attention(input_params_new)) {
     build_node_variant_pack(prefill_node_prefixcache_,
                             x,
                             cos_pos,
@@ -972,7 +972,7 @@ void NpuDeepseekV2DecoderLayerImpl::build_node_variant_pack(
 
   node.variantPack.inTensors.at(WEIGHT_COUNT_PER_LAYER + 12) =
       atb_speed::Utils::AtTensor2Tensor(tensor_placeholder_);
-  if (input_params.meta.batch_forward_type.is_chunked_prefill()) {
+  if (uses_chunked_prefill_attention(input_params)) {
     node.variantPack.inTensors.at(WEIGHT_COUNT_PER_LAYER + 13) =
         atb_speed::Utils::AtTensor2Tensor(
             input_params.attention.device.kv_cache_tokens_nums);
@@ -1064,7 +1064,7 @@ void NpuDeepseekV2DecoderLayerImpl::build_node_variant_pack(
               .expert_load_data[layer_id_ - decode_param_.firstKDenseReplace]);
     }
   }
-  if (input_params.meta.batch_forward_type.is_chunked_prefill()) {
+  if (uses_chunked_prefill_attention(input_params)) {
     node.variantPack.inTensors.at(WEIGHT_COUNT_PER_LAYER + offset) =
         atb_speed::Utils::AtTensor2Tensor(
             input_params.attention.device.history_compressed_kv);

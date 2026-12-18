@@ -184,6 +184,70 @@ torch::Tensor make_chunk_indices(const torch::Tensor& cu_seqlens,
       .to(torch::kInt32);
 }
 
+torch::Tensor reference_log_gate(const torch::Tensor& raw_gate,
+                                 const torch::Tensor& a_log,
+                                 const torch::Tensor& bias) {
+  const auto heads = a_log.numel();
+  return -5.0f *
+         torch::sigmoid(
+             a_log.to(/*dtype=*/torch::kFloat32).exp().view({heads, 1}) *
+             (raw_gate.to(/*dtype=*/torch::kFloat32) +
+              bias.to(/*dtype=*/torch::kFloat32).view({heads, -1})));
+}
+
+torch::Tensor l2_normalize(const torch::Tensor& input) {
+  return input /
+         torch::sqrt(torch::sum(input * input, /*dim=*/-1, /*keepdim=*/true) +
+                     1e-6f);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> reference_recurrence(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& log_gate,
+    const torch::Tensor& beta,
+    const torch::Tensor& initial_state,
+    bool l2norm_qk) {
+  const auto gate =
+      log_gate.dim() == 3 ? log_gate.unsqueeze(/*dim=*/0) : log_gate;
+  const auto beta_values = beta.dim() == 2 ? beta.unsqueeze(/*dim=*/0) : beta;
+  torch::Tensor q_fp32 = q.to(/*dtype=*/torch::kFloat32);
+  torch::Tensor k_fp32 = k.to(/*dtype=*/torch::kFloat32);
+  if (l2norm_qk) {
+    q_fp32 = l2_normalize(q_fp32);
+    k_fp32 = l2_normalize(k_fp32);
+  }
+  const double scale = 1.0 / std::sqrt(static_cast<double>(q.size(/*dim=*/3)));
+  q_fp32 = q_fp32 * scale;
+
+  torch::Tensor state = initial_state.to(/*dtype=*/torch::kFloat32);
+  torch::Tensor v_fp32 = v.to(/*dtype=*/torch::kFloat32);
+  torch::Tensor gate_fp32 = gate.to(/*dtype=*/torch::kFloat32);
+  torch::Tensor beta_fp32 =
+      torch::sigmoid(beta_values.to(/*dtype=*/torch::kFloat32));
+  std::vector<torch::Tensor> outputs;
+  outputs.reserve(static_cast<size_t>(q.size(/*dim=*/1)));
+
+  for (int64_t token = 0; token < q.size(/*dim=*/1); ++token) {
+    torch::Tensor q_t = q_fp32.select(/*dim=*/1, token);
+    torch::Tensor k_t = k_fp32.select(/*dim=*/1, token);
+    torch::Tensor v_t = v_fp32.select(/*dim=*/1, token);
+    torch::Tensor gate_t = gate_fp32.select(/*dim=*/1, token);
+    torch::Tensor beta_t = beta_fp32.select(/*dim=*/1, token);
+
+    state = state * torch::exp(gate_t).unsqueeze(/*dim=*/-2);
+    torch::Tensor prediction =
+        torch::sum(state * k_t.unsqueeze(/*dim=*/-2), /*dim=*/-1);
+    torch::Tensor delta = (v_t - prediction) * beta_t.unsqueeze(/*dim=*/-1);
+    state = state + delta.unsqueeze(/*dim=*/-1) * k_t.unsqueeze(/*dim=*/-2);
+    outputs.push_back(
+        torch::sum(state * q_t.unsqueeze(/*dim=*/-2), /*dim=*/-1));
+  }
+
+  return {torch::stack(outputs, /*dim=*/1).to(v.scalar_type()), state};
+}
+
 std::tuple<torch::Tensor, torch::Tensor> packed_eager_kda(
     const torch::Tensor& q,
     const torch::Tensor& k,
@@ -204,7 +268,7 @@ std::tuple<torch::Tensor, torch::Tensor> packed_eager_kda(
     const int64_t end = begin + sequence_lengths[sequence_id];
     torch::Tensor output;
     torch::Tensor state;
-    std::tie(output, state) = glm5_next_kda_eager_recurrence(
+    std::tie(output, state) = reference_recurrence(
         q.slice(/*dim=*/1, /*start=*/begin, /*end=*/end),
         k.slice(/*dim=*/1, /*start=*/begin, /*end=*/end),
         v.slice(/*dim=*/1, /*start=*/begin, /*end=*/end),
@@ -534,8 +598,8 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
         ssm.narrow(/*dim=*/0, checkpoint_stride, checkpoint_stride)));
 
     if (checkpoint_stride > 1) {
-      direct.is_spec_verify = true;
-      copied.is_spec_verify = true;
+      direct.meta.num_speculative_tokens = checkpoint_stride - 1;
+      copied.meta.num_speculative_tokens = checkpoint_stride - 1;
       direct.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
       copied.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
       AttentionMetadata verify_metadata{};
@@ -569,8 +633,8 @@ TEST(Glm5NextKDATest, DistinctPrefillStatesMatchRestoreCopyAndContinueDecode) {
                                      /*dim=*/0, write_indices)));
       }
     }
-    direct.is_spec_verify = false;
-    copied.is_spec_verify = false;
+    direct.meta.num_speculative_tokens = 0;
+    copied.meta.num_speculative_tokens = 0;
 
     // A mixed batch retains the restore-to-destination contract even though
     // it executes the chunked-prefill layer branch.
@@ -647,7 +711,7 @@ TEST(Glm5NextKDATest, PaddedVerifyLayerPreservesStateAndReplays) {
         LinearAttentionKVCacheTensors{conv.clone(), ssm.clone()});
     auto hidden = torch::randn({3 * width, 128}, options);
     ModelInputParams padded;
-    padded.is_spec_verify = true;
+    padded.meta.num_speculative_tokens = 1;
     padded.embedding.linear_state_ids = {1, 0, 0};
     padded.embedding.linear_state_indices = torch::tensor({1, 0, 0}, ints);
     padded.num_accepted_tokens = torch::tensor({width, 1, width}, ints);
@@ -747,7 +811,7 @@ TEST(Glm5NextKDATest, IdleDpVerifyPreservesAllCacheSlots) {
       input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
       input.meta.num_sequences = 0;
       input.meta.q_max_seq_len = 0;
-      input.is_spec_verify = true;
+      input.meta.num_speculative_tokens = 1;
       input.embedding.linear_state_ids = {0};
       input.embedding.linear_state_indices = torch::zeros({1}, ints);
       input.num_accepted_tokens = torch::ones({1}, ints);
@@ -763,41 +827,6 @@ TEST(Glm5NextKDATest, IdleDpVerifyPreservesAllCacheSlots) {
       EXPECT_TRUE(torch::equal(cache.get_ssm_cache(), ssm));
     }
   }
-}
-
-TEST(Glm5NextKDATest, SafeGateUsesBoundedPerKeyFormula) {
-  const torch::Tensor raw_gate =
-      torch::tensor({{{0.25f, -0.5f}, {1.0f, -1.5f}}}, torch::kFloat32);
-  const torch::Tensor a_log =
-      torch::tensor({std::log(2.0f), std::log(0.5f)}, torch::kFloat32);
-  const torch::Tensor dt_bias =
-      torch::tensor({0.5f, -0.25f, -0.5f, 0.75f}, torch::kFloat32);
-  constexpr float kLowerBound = -5.0f;
-
-  const torch::Tensor actual =
-      glm5_next_safe_gate(raw_gate, a_log, dt_bias, kLowerBound);
-  const torch::Tensor expected =
-      kLowerBound * torch::sigmoid(torch::exp(a_log).view({1, 2, 1}) *
-                                   (raw_gate + dt_bias.view({1, 2, 2})));
-
-  EXPECT_TRUE(test::scaled_close(actual, expected, 1e-6, 1e-6));
-  EXPECT_TRUE(torch::all(actual <= 0.0f).item<bool>());
-  EXPECT_TRUE(torch::all(actual >= kLowerBound).item<bool>());
-}
-
-TEST(Glm5NextKDATest, OutputGateUsesSigmoidRatherThanSilu) {
-  const torch::Tensor normalized =
-      torch::tensor({{-2.0f, 3.0f}}, torch::kFloat32);
-  const torch::Tensor output_gate =
-      torch::tensor({{-1.0f, 2.0f}}, torch::kFloat32);
-
-  const torch::Tensor actual =
-      glm5_next_kda_apply_output_gate(normalized, output_gate);
-  const torch::Tensor expected = normalized * torch::sigmoid(output_gate);
-  const torch::Tensor silu_gated = normalized * torch::silu(output_gate);
-
-  EXPECT_TRUE(test::scaled_close(actual, expected, 1e-6, 1e-6));
-  EXPECT_FALSE(test::scaled_close(actual, silu_gated, 1e-6, 1e-6));
 }
 
 TEST(Glm5NextKDATest, BangcNormGatePreservesBfloat16NormalizationBoundary) {
@@ -899,107 +928,6 @@ TEST(Glm5NextKDATest, BangcNormGateRejectsMissingAndWrongDeviceInputs) {
   EXPECT_TRUE(inputs[2].eq(1).all().item<bool>());
 }
 
-TEST(Glm5NextKDATest, EagerRecurrencePreservesStateAcrossSegments) {
-  torch::manual_seed(20260827);
-  constexpr int64_t kTokens = 5;
-  constexpr int64_t kHeads = 2;
-  constexpr int64_t kDim = 4;
-  const torch::TensorOptions options =
-      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
-
-  const torch::Tensor q = torch::randn({1, kTokens, kHeads, kDim}, options);
-  const torch::Tensor k = torch::randn({1, kTokens, kHeads, kDim}, options);
-  const torch::Tensor v = torch::randn({1, kTokens, kHeads, kDim}, options);
-  const torch::Tensor raw_gate = torch::randn({kTokens, kHeads, kDim}, options);
-  const torch::Tensor a_log = torch::randn({kHeads}, options);
-  const torch::Tensor dt_bias = torch::randn({kHeads * kDim}, options);
-  const torch::Tensor log_gate =
-      glm5_next_safe_gate(raw_gate, a_log, dt_bias, -5.0f);
-  const torch::Tensor beta = torch::randn({kTokens, kHeads}, options);
-  const torch::Tensor initial_state =
-      torch::zeros({1, kHeads, kDim, kDim}, options);
-
-  torch::Tensor full_output;
-  torch::Tensor full_state;
-  std::tie(full_output, full_state) = glm5_next_kda_eager_recurrence(
-      q, k, v, log_gate, beta, initial_state, /*l2norm_qk=*/true);
-
-  double state_reference[kHeads][kDim][kDim]{};
-  auto output_reference = torch::zeros_like(full_output);
-  const auto q_values = q.accessor<float, 4>();
-  const auto k_values = k.accessor<float, 4>();
-  const auto v_values = v.accessor<float, 4>();
-  const auto gates = log_gate.accessor<float, 3>();
-  const auto betas = beta.accessor<float, 2>();
-  auto output_values = output_reference.accessor<float, 4>();
-  for (int64_t token = 0; token < kTokens; ++token) {
-    for (int64_t head = 0; head < kHeads; ++head) {
-      double q_square = 1e-6, k_square = 1e-6;
-      for (int64_t key = 0; key < kDim; ++key) {
-        q_square += static_cast<double>(q_values[0][token][head][key]) *
-                    q_values[0][token][head][key];
-        k_square += static_cast<double>(k_values[0][token][head][key]) *
-                    k_values[0][token][head][key];
-      }
-      const double beta_value = 1.0 / (1.0 + std::exp(-betas[token][head]));
-      for (int64_t value = 0; value < kDim; ++value) {
-        double prediction = 0.0;
-        for (int64_t key = 0; key < kDim; ++key) {
-          state_reference[head][value][key] *=
-              std::exp(gates[token][head][key]);
-          prediction += state_reference[head][value][key] *
-                        k_values[0][token][head][key] / std::sqrt(k_square);
-        }
-        const double delta =
-            (v_values[0][token][head][value] - prediction) * beta_value;
-        double result = 0.0;
-        for (int64_t key = 0; key < kDim; ++key) {
-          state_reference[head][value][key] +=
-              delta * k_values[0][token][head][key] / std::sqrt(k_square);
-          result += state_reference[head][value][key] *
-                    q_values[0][token][head][key] / std::sqrt(q_square * kDim);
-        }
-        output_values[0][token][head][value] = static_cast<float>(result);
-      }
-    }
-  }
-  const auto state_tensor =
-      torch::from_blob(
-          state_reference, {1, kHeads, kDim, kDim}, torch::kFloat64)
-          .clone()
-          .to(torch::kFloat32);
-  EXPECT_TRUE(test::scaled_close(full_output, output_reference, 1e-5, 1e-5));
-  EXPECT_TRUE(test::scaled_close(full_state, state_tensor, 1e-5, 1e-5));
-  EXPECT_TRUE(torch::equal(initial_state, torch::zeros_like(initial_state)));
-  constexpr int64_t kSplit = 3;
-  torch::Tensor first_output;
-  torch::Tensor first_state;
-  std::tie(first_output, first_state) = glm5_next_kda_eager_recurrence(
-      q.slice(/*dim=*/1, /*start=*/0, /*end=*/kSplit),
-      k.slice(/*dim=*/1, /*start=*/0, /*end=*/kSplit),
-      v.slice(/*dim=*/1, /*start=*/0, /*end=*/kSplit),
-      log_gate.slice(/*dim=*/0, /*start=*/0, /*end=*/kSplit),
-      beta.slice(/*dim=*/0, /*start=*/0, /*end=*/kSplit),
-      initial_state,
-      /*l2norm_qk=*/true);
-
-  torch::Tensor second_output;
-  torch::Tensor second_state;
-  std::tie(second_output, second_state) = glm5_next_kda_eager_recurrence(
-      q.slice(/*dim=*/1, /*start=*/kSplit),
-      k.slice(/*dim=*/1, /*start=*/kSplit),
-      v.slice(/*dim=*/1, /*start=*/kSplit),
-      log_gate.slice(/*dim=*/0, /*start=*/kSplit),
-      beta.slice(/*dim=*/0, /*start=*/kSplit),
-      first_state,
-      /*l2norm_qk=*/true);
-
-  const torch::Tensor segmented_output =
-      torch::cat({first_output, second_output}, /*dim=*/1);
-  EXPECT_TRUE(test::scaled_close(segmented_output, full_output, 1e-5, 1e-5));
-  EXPECT_TRUE(test::scaled_close(second_state, full_state, 1e-5, 1e-5));
-}
-
 TEST(Glm5NextKDATest, ChunkPrefillMatchesPackedEagerAcrossBoundaries) {
   if (Platform::device_count() == 0) {
     GTEST_SKIP() << "MLU device is required";
@@ -1040,7 +968,7 @@ TEST(Glm5NextKDATest, ChunkPrefillMatchesPackedEagerAcrossBoundaries) {
       torch::randn({total_tokens, kNumHeads, kHeadDim}, fp32_options) * 0.1f;
   torch::Tensor a_log = torch::full({kNumHeads}, -2.0f, fp32_options);
   torch::Tensor dt_bias = torch::zeros({kNumHeads * kHeadDim}, fp32_options);
-  torch::Tensor log_gate = glm5_next_safe_gate(raw_gate, a_log, dt_bias, -5.0f);
+  torch::Tensor log_gate = reference_log_gate(raw_gate, a_log, dt_bias);
   torch::Tensor raw_beta =
       torch::randn({total_tokens, kNumHeads}, fp32_options) * 0.1f;
   torch::Tensor initial_state =
@@ -1128,7 +1056,7 @@ TEST(Glm5NextKDATest,
       const torch::Tensor dt_bias =
           torch::zeros({num_heads * kHeadDim}, fp32_options);
       const torch::Tensor log_gate =
-          glm5_next_safe_gate(raw_gate, a_log, dt_bias, /*lower_bound=*/-5.0f);
+          reference_log_gate(raw_gate, a_log, dt_bias);
       torch::Tensor raw_beta =
           torch::randn({total_tokens, num_heads}, fp32_options) * 0.1f;
       torch::Tensor initial_state =
@@ -1226,7 +1154,7 @@ TEST(Glm5NextKDATest, ChunkPrefillStateFeedsExistingDecodeKernel) {
       torch::randn({kTotalTokens, kNumHeads, kHeadDim}, fp32_options) * 0.1f;
   torch::Tensor a_log = torch::full({kNumHeads}, -2.0f, fp32_options);
   torch::Tensor dt_bias = torch::zeros({kNumHeads * kHeadDim}, fp32_options);
-  torch::Tensor log_gate = glm5_next_safe_gate(raw_gate, a_log, dt_bias, -5.0f);
+  torch::Tensor log_gate = reference_log_gate(raw_gate, a_log, dt_bias);
   torch::Tensor raw_beta =
       torch::randn({kTotalTokens, kNumHeads}, fp32_options) * 0.1f;
   torch::Tensor initial_state =
@@ -1235,13 +1163,13 @@ TEST(Glm5NextKDATest, ChunkPrefillStateFeedsExistingDecodeKernel) {
   torch::Tensor expected_output;
   torch::Tensor expected_state;
   std::tie(expected_output, expected_state) =
-      glm5_next_kda_eager_recurrence(q,
-                                     k,
-                                     v,
-                                     log_gate,
-                                     raw_beta,
-                                     initial_state,
-                                     /*l2norm_qk=*/true);
+      reference_recurrence(q,
+                           k,
+                           v,
+                           log_gate,
+                           raw_beta,
+                           initial_state,
+                           /*l2norm_qk=*/true);
 
   const std::vector<int32_t> cumulative_sequence_lengths = {
       0, static_cast<int32_t>(kPrefillTokens)};
@@ -1357,19 +1285,19 @@ TEST(Glm5NextKDATest, CorrelatedKeysRemainStableAcrossSafeGateRange) {
       const torch::Tensor raw_gate =
           torch::full({tokens, kNumHeads, kHeadDim}, gate_logit, fp32_options);
       const torch::Tensor log_gate =
-          glm5_next_safe_gate(raw_gate, a_log, dt_bias, /*lower_bound=*/-5.0f);
+          reference_log_gate(raw_gate, a_log, dt_bias);
       for (const float beta_logit : {100.0f, std::log(99.0f)}) {
         SCOPED_TRACE(beta_logit);
         const torch::Tensor raw_beta =
             torch::full({tokens, kNumHeads}, beta_logit, fp32_options);
         auto [expected_output, expected_state] =
-            glm5_next_kda_eager_recurrence(q,
-                                           k,
-                                           v,
-                                           log_gate,
-                                           raw_beta,
-                                           initial_state,
-                                           /*l2norm_qk=*/true);
+            reference_recurrence(q,
+                                 k,
+                                 v,
+                                 log_gate,
+                                 raw_beta,
+                                 initial_state,
+                                 /*l2norm_qk=*/true);
         auto [actual_output, actual_state] =
             chunk_kda->forward_raw_gate(q,
                                         k,
@@ -1516,11 +1444,8 @@ TEST(Glm5NextKDATest, PrefillFeedsIndexedMtpCheckpointsAcrossRaggedRequests) {
         torch::randn({total_tokens, kNumHeads * kHeadDim}, bf16_options);
     torch::Tensor raw_beta =
         torch::randn({total_tokens, kNumHeads}, bf16_options);
-    const torch::Tensor log_gate =
-        glm5_next_safe_gate(raw_gate.view({total_tokens, kNumHeads, kHeadDim}),
-                            a_log,
-                            bias,
-                            /*lower_bound=*/-5.0f);
+    const torch::Tensor log_gate = reference_log_gate(
+        raw_gate.view({total_tokens, kNumHeads, kHeadDim}), a_log, bias);
     torch::Tensor expected_output = torch::zeros_like(v);
     std::array<bool, kPoolSlots> written_slots{};
     for (int64_t sequence = 0; sequence < padding_sequence; ++sequence) {
@@ -1534,14 +1459,14 @@ TEST(Glm5NextKDATest, PrefillFeedsIndexedMtpCheckpointsAcrossRaggedRequests) {
            token < boundaries[sequence + 1];
            ++token) {
         torch::Tensor output;
-        std::tie(output, state) = glm5_next_kda_eager_recurrence(
-            q.slice(/*dim=*/1, token, token + 1),
-            k.slice(/*dim=*/1, token, token + 1),
-            v.slice(/*dim=*/1, token, token + 1),
-            log_gate.slice(/*dim=*/0, token, token + 1),
-            raw_beta.slice(/*dim=*/0, token, token + 1),
-            state,
-            /*l2norm_qk=*/true);
+        std::tie(output, state) =
+            reference_recurrence(q.slice(/*dim=*/1, token, token + 1),
+                                 k.slice(/*dim=*/1, token, token + 1),
+                                 v.slice(/*dim=*/1, token, token + 1),
+                                 log_gate.slice(/*dim=*/0, token, token + 1),
+                                 raw_beta.slice(/*dim=*/0, token, token + 1),
+                                 state,
+                                 /*l2norm_qk=*/true);
         expected_output.slice(/*dim=*/1, token, token + 1).copy_(output);
         const int64_t checkpoint = token - boundaries[sequence];
         const int32_t final_slot =
@@ -1640,10 +1565,7 @@ void check_four_token_verify(bool ragged, float gate_value, bool correlated) {
     raw_beta.copy_(torch::randn_like(raw_beta));
   }
   const torch::Tensor log_gate =
-      glm5_next_safe_gate(raw_gate.view({kTokens, kHeads, kDim}),
-                          a_log,
-                          bias,
-                          /*lower_bound=*/-5.0f);
+      reference_log_gate(raw_gate.view({kTokens, kHeads, kDim}), a_log, bias);
   torch::Tensor state =
       torch::randn({kSlots, kHeads, kDim, kDim}, fp32) * 0.03f;
   const torch::Tensor original_state = state.clone();
@@ -1729,14 +1651,14 @@ void check_four_token_verify(bool ragged, float gate_value, bool correlated) {
           original_state[initial_slot].unsqueeze(0).clone();
       for (int64_t token = offsets[seq]; token < offsets[seq + 1]; ++token) {
         torch::Tensor output;
-        std::tie(output, recurrence) = glm5_next_kda_eager_recurrence(
-            q.slice(/*dim=*/1, token, token + 1),
-            k.slice(/*dim=*/1, token, token + 1),
-            v.slice(/*dim=*/1, token, token + 1),
-            log_gate.slice(/*dim=*/0, token, token + 1),
-            raw_beta.slice(/*dim=*/0, token, token + 1),
-            recurrence,
-            /*l2norm_qk=*/true);
+        std::tie(output, recurrence) =
+            reference_recurrence(q.slice(/*dim=*/1, token, token + 1),
+                                 k.slice(/*dim=*/1, token, token + 1),
+                                 v.slice(/*dim=*/1, token, token + 1),
+                                 log_gate.slice(/*dim=*/0, token, token + 1),
+                                 raw_beta.slice(/*dim=*/0, token, token + 1),
+                                 recurrence,
+                                 /*l2norm_qk=*/true);
         expected_output.slice(/*dim=*/1, token, token + 1).copy_(output);
         const int32_t slot = slots[seq * kWidth + token - offsets[seq]];
         if (slot <= 0) {
@@ -1856,11 +1778,8 @@ TEST(Glm5NextKDATest, NonInplaceDecodeReturnsEveryStateAcrossTokenWindows) {
       torch::randn({kPoolSlots, kNumHeads, kHeadDim, kHeadDim}, fp32_options) *
       0.03f;
   const torch::Tensor original_pool = initial_pool.clone();
-  const torch::Tensor log_gate =
-      glm5_next_safe_gate(raw_gate.view({kTotalTokens, kNumHeads, kHeadDim}),
-                          a_log,
-                          bias,
-                          /*lower_bound=*/-5.0f);
+  const torch::Tensor log_gate = reference_log_gate(
+      raw_gate.view({kTotalTokens, kNumHeads, kHeadDim}), a_log, bias);
   torch::Tensor expected_output = torch::empty_like(v);
   torch::Tensor expected_states =
       torch::empty({kTotalTokens, kNumHeads, kHeadDim, kHeadDim}, fp32_options);
@@ -1871,14 +1790,14 @@ TEST(Glm5NextKDATest, NonInplaceDecodeReturnsEveryStateAcrossTokenWindows) {
     for (int64_t token = boundaries[sequence]; token < boundaries[sequence + 1];
          ++token) {
       torch::Tensor output;
-      std::tie(output, state) = glm5_next_kda_eager_recurrence(
-          q.slice(/*dim=*/1, token, token + 1),
-          k.slice(/*dim=*/1, token, token + 1),
-          v.slice(/*dim=*/1, token, token + 1),
-          log_gate.slice(/*dim=*/0, token, token + 1),
-          raw_beta.slice(/*dim=*/0, token, token + 1),
-          state,
-          /*l2norm_qk=*/true);
+      std::tie(output, state) =
+          reference_recurrence(q.slice(/*dim=*/1, token, token + 1),
+                               k.slice(/*dim=*/1, token, token + 1),
+                               v.slice(/*dim=*/1, token, token + 1),
+                               log_gate.slice(/*dim=*/0, token, token + 1),
+                               raw_beta.slice(/*dim=*/0, token, token + 1),
+                               state,
+                               /*l2norm_qk=*/true);
       expected_output.slice(/*dim=*/1, token, token + 1).copy_(output);
       expected_states[token].copy_(state.squeeze(/*dim=*/0));
     }

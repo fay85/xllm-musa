@@ -746,8 +746,6 @@ def test_qwen3_5_config_parses_nested_text_config() -> None:
 
     assert config.hidden_size == 5120
     assert config.n_layers == 4
-    assert config.full_attention_layer_ids == (3,)
-    assert config.linear_attention_layer_ids == (0, 1, 2)
     assert config.rope_scaling_mrope_section == [11, 11, 10]
     assert config.rope_theta == 10_000_000
 

@@ -51,15 +51,6 @@ limitations under the License.
 
 namespace xllm {
 
-// The draft's context update protocol after target verification.
-enum class DraftContextUpdate : int8_t {
-  // Extend the accepted tail using the existing one- or two-row path.
-  TAIL_EXTEND,
-  // Replay every accepted token with its target hidden state, using the
-  // replay path's token/hidden alignment and position conventions.
-  ACCEPTED_SPAN_REPLAY,
-};
-
 namespace layer {
 struct AttentionMetadata;
 }

@@ -106,8 +106,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
       device_(context.get_tensor_options().device()),
       enable_mla_(context.get_model_args().enable_mla()),
       weight_quant_method_(context.get_quant_args().quant_method()) {
-  ensure_python_interpreter();
-
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
   cp_size_ = parallel_args.cp_size();
@@ -298,6 +296,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   }
 #endif
 
+  ensure_python_interpreter();
   py::gil_scoped_acquire gil;
   // deepseek_v4 and deepseek_v41 python models own their TP/moe_tp/EP splits
   // internally, so PyCausalLM must not init those process groups here. The
@@ -312,19 +311,23 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   // switch in the same config dict passed to the Python model below.
   bool uses_v41_flashcomm1 = false;
   bool uses_v41_eplv2 = false;
+  model_config_ = build_model_config(context);
+  parallel_config_ = build_parallel_config(parallel_args);
 #if defined(USE_NPU)
   if (model_args_.model_type() == "deepseek_v41" &&
       (KernelConfig::get_instance().enable_flashcomm1() ||
        EPLBConfig::get_instance().expert_parallel_degree() == 2)) {
-    config_dict_ = build_config_dict(parallel_args,
-                                     context.get_speculative_runtime_config());
     py::object v41_model =
         py::module_::import("xllm.python.models.deepseek_v41")
             .attr("DeepseekV41ForCausalLM");
-    uses_v41_flashcomm1 =
-        v41_model.attr("configure_flashcomm1")(config_dict_).cast<bool>();
+    uses_v41_flashcomm1 = v41_model
+                              .attr(/*key=*/"configure_flashcomm1")(
+                                  model_config_, parallel_config_)
+                              .cast<bool>();
     if (EPLBConfig::get_instance().expert_parallel_degree() == 2) {
-      uses_v41_eplv2 = v41_model.attr("configure_expert_parallel")(config_dict_)
+      uses_v41_eplv2 = v41_model
+                           .attr(/*key=*/"configure_expert_parallel")(
+                               model_config_, parallel_config_)
                            .cast<bool>();
     }
   }
@@ -458,6 +461,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
           (global_rank / tp_size_) * (tp_size_ / layerwise_split_size_) +
           tp_rank_ / layerwise_split_size_;
       layerwise_split_rank_ = tp_rank_ % layerwise_split_size_;
+      parallel_config_["layerwise_split_rank"] = layerwise_split_rank_;
       init_process_group("layerwise",
                          parallel_args.python_rendezvous_host_,
                          parallel_args.python_rendezvous_port_,
@@ -481,24 +485,23 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
 
   py::module_ registry = py::module_::import("xllm.python.registry");
   py::object model_cls = registry.attr("get_model_class")(
-      py::str(module_name), py::str(ModelConfig::get_instance().model_impl()));
-  if (!config_dict_) {
-    config_dict_ = build_config_dict(parallel_args,
-                                     context.get_speculative_runtime_config());
-  }
+      py::str(module_name), py::str(context.get_model_impl()));
   // Publish the loader's authoritative quantization contract to Python models.
   // Model construction must choose packed parameter dtypes before load_weights.
   const auto& quant_args = context.get_quant_args();
-  config_dict_["quantize_type"] = quant_args.quantize_type();
-  config_dict_["quant_method"] = quant_args.quant_method();
-  config_dict_["quant_group_size"] = quant_args.group_size();
-  config_dict_["quant_version"] = quant_args.quant_version();
-  config_dict_["is_multimodal"] = is_vlm;
-  config_dict_["weight_streaming_active"] = false;
+  model_config_["quantize_type"] = quant_args.quantize_type();
+  model_config_["quant_method"] = quant_args.quant_method();
+  model_config_["quant_group_size"] = quant_args.group_size();
+  model_config_["quant_version"] = quant_args.quant_version();
+  model_config_["is_multimodal"] = is_vlm;
+  model_config_["weight_streaming_active"] = false;
   if (const auto& streaming = context.weight_streaming_config()) {
+    py::dict streaming_config = model_config_.attr(/*key=*/"copy")();
+    streaming_config.attr(/*key=*/"update")(parallel_config_);
     const bool model_supports_rolling =
         py::hasattr(model_cls, "supports_rolling_weight") &&
-        model_cls.attr("supports_rolling_weight")(config_dict_).cast<bool>();
+        model_cls.attr(/*key=*/"supports_rolling_weight")(streaming_config)
+            .cast<bool>();
     if (!model_supports_rolling) {
       throw std::invalid_argument(
           "model adapter does not support weight streaming for this "
@@ -509,17 +512,19 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
         static_cast<int32_t>(model_args_.n_layers()),
         streaming->resident_prefix_layers,
         streaming->buffer_layers);
-    config_dict_["weight_streaming_active"] = true;
-    config_dict_["weight_streaming_resident_prefix_layers"] =
+    model_config_["weight_streaming_active"] = true;
+    model_config_["weight_streaming_resident_prefix_layers"] =
         streaming->resident_prefix_layers;
-    config_dict_["weight_streaming_storage"] = py::cast(weight_stream_runtime_);
+    model_config_["weight_streaming_storage"] =
+        py::cast(weight_stream_runtime_);
   }
-  py_model_ = model_cls(config_dict_);
+  py_model_ = registry.attr(/*key=*/"construct_model")(
+      model_cls, model_config_, parallel_config_, context.get_model_impl());
   py_model_.attr("eval")();
 #if defined(USE_NPU)
   if (enable_quantized_all_reduce_ &&
-      config_dict_.contains("sequence_parallel_enabled") &&
-      config_dict_["sequence_parallel_enabled"].cast<bool>()) {
+      model_config_.contains(/*key=*/"sequence_parallel_enabled") &&
+      model_config_["sequence_parallel_enabled"].cast<bool>()) {
     LOG(WARNING) << "Quantized TP AllReduce is incompatible with sequence "
                     "parallelism; disabling quantized TP AllReduce.";
     enable_quantized_all_reduce_ = false;
@@ -549,8 +554,8 @@ std::shared_ptr<WeightForwardContext> PyCausalLM::prepare_weight_forward(
 
 bool PyCausalLM::cache_multimodal_embeddings() const {
   py::gil_scoped_acquire gil;
-  return config_dict_["is_multimodal"].cast<bool>() &&
-         py_model_.attr("cache_multimodal_embeddings").cast<bool>();
+  return model_config_["is_multimodal"].cast<bool>() &&
+         py_model_.attr(/*key=*/"cache_multimodal_embeddings").cast<bool>();
 }
 
 // The executor calls this under the GIL, on its serial forward path.
@@ -595,19 +600,19 @@ PyCausalLM::~PyCausalLM() {
   }
   clear_python_object(streamed_weight_bindings_);
   clear_python_object(py_model_);
-  clear_python_object(config_dict_);
+  clear_python_object(model_config_);
+  clear_python_object(parallel_config_);
 #if defined(USE_NPU)
   mega_moe_comm_resource_.reset();
 #endif
 }
 
-py::dict PyCausalLM::build_config_dict(
-    const ParallelArgs& parallel_args,
-    const SpeculativeRuntimeConfig& speculative_runtime_config) const {
+py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
+  const auto& speculative_runtime_config =
+      context.get_speculative_runtime_config();
   py::dict d;
   PyDictVisitor visitor(d);
   visit_properties(model_args_, visitor);
-  visit_properties(parallel_args, visitor);
   d["dtype"] = dtype_to_string(options_);
   // quantization_config.quant_method from the shared quant-args load; Python
   // models use it to select their weight-format path.
@@ -638,31 +643,17 @@ py::dict PyCausalLM::build_config_dict(
       EPLBConfig::get_instance().eplb_use_decode_only_load();
   // Checkpoint directory: python models use it to discover side-car files
   // shipped with the weights (e.g. optional/quarot.safetensors).
-  d["model_path"] = ModelConfig::get_instance().model();
+  d["model_path"] = context.model_weights_path();
   d["enable_static_kernel"] =
       ExecutionConfig::get_instance().enable_static_kernel();
   d["static_kernel_cache_dir"] =
       ExecutionConfig::get_instance().static_kernel_cache_dir();
   d["disable_graph_warmup"] =
       ExecutionConfig::get_instance().disable_graph_warmup();
-  d["python_rendezvous_host"] = parallel_args.python_rendezvous_host_;
-  d["python_rendezvous_port"] = parallel_args.python_rendezvous_port_;
-  d["tp_size"] = tp_size_;
-  d["tp_rank"] = tp_rank_;
-  d["dp_size"] = dp_size_;
-  d["dp_rank"] = dp_rank_;
-  d["moe_tp_size"] = moe_tp_size_;
-  d["moe_tp_rank"] = moe_tp_rank_;
-  d["ep_size"] = ep_size_;
-  d["ep_rank"] = ep_rank_;
   d["requires_framework_kpool_tail"] =
       uses_npu_compressed_kpool_tail(model_args_);
   d["is_draft_engine"] = speculative_runtime_config.is_draft_engine;
   d["dflash_xfia_enabled"] = speculative_runtime_config.dflash_xfia_enabled;
-  // cp_size is a reflected ParallelArgs PROPERTY (already in d), but cp_rank is
-  // a derived member function, so pass it explicitly for the Python executor.
-  d["cp_rank"] = cp_rank_;
-  d["layerwise_split_rank"] = layerwise_split_rank_;
   // A *target* whose transient capture cannot ride the graph is pinned to
   // eager: the plain capture returns a tuple, and that tuple has to survive
   // the model's graph path. The opt-in flag lets such a target publish the
@@ -710,7 +701,6 @@ py::dict PyCausalLM::build_config_dict(
   // forwarding the effective value lets the Python engram gate reject DCP>1
   // instead of always seeing a hardcoded 1 (kv_split_size_ defaults to 1).
   d["pp_size"] = 1;
-  d["dcp_size"] = kv_split_size_;
   d["load_format"] = std::string("safetensors");
 #if defined(USE_NPU)
   d["enable_fused_mc2"] = KernelConfig::get_instance().enable_fused_mc2() > 0;
@@ -728,30 +718,54 @@ py::dict PyCausalLM::build_config_dict(
   d["enable_kda_cp"] = KernelConfig::get_instance().enable_kda_cp();
   d["mmrs_comm_mode"] = KernelConfig::get_instance().mmrs_comm_mode();
   const auto& eplb_config = EPLBConfig::get_instance();
-  // Typed GLM5.2 EP metadata is registered from ep_size; degree-2 decode
-  // admits the graph-capturable MC2 transport inside the capacity window,
-  // while prefill and over-capacity steps stay on eager AllToAllV.
   if (model_args_.model_type() == "glm_moe_dsa" ||
       model_args_.model_type() == "deepseek_v41" ||
       model_args_.model_type() == "glm5_next" ||
       model_args_.model_type() == "glm5_next_text" ||
       is_qwen3_5_target_model_type(model_args_.model_type())) {
-    d["expert_parallel_degree"] = eplb_config.expert_parallel_degree();
     d["enable_eplb"] = eplb_config.enable_eplb();
-  }
-  if (model_args_.model_type() == "glm_moe_dsa_mtp") {
-    // Match the target's MoE transport without enabling target EPLB on the
-    // draft.
-    d["expert_parallel_degree"] = eplb_config.expert_parallel_degree();
   }
   if (mega_moe_comm_resource_ != nullptr) {
     d["enable_mega_moe"] = true;
-    d["expert_parallel_degree"] = eplb_config.expert_parallel_degree();
     d["enable_eplb"] = eplb_config.enable_eplb();
     d["mega_moe_context"] = mega_moe_comm_resource_->context_tensor();
     d["mega_moe_ccl_buffer_size"] = mega_moe_comm_resource_->ccl_buffer_size();
     d["mega_moe_num_max_tokens_per_rank"] =
         mega_moe_comm_resource_->max_num_tokens_per_rank();
+  }
+#endif
+  return d;
+}
+
+py::dict PyCausalLM::build_parallel_config(
+    const ParallelArgs& parallel_args) const {
+  py::dict d;
+  PyDictVisitor visitor(d);
+  visit_properties(parallel_args, visitor);
+  d["python_rendezvous_host"] = parallel_args.python_rendezvous_host_;
+  d["python_rendezvous_port"] = parallel_args.python_rendezvous_port_;
+  d["tp_size"] = tp_size_;
+  d["tp_rank"] = tp_rank_;
+  d["dp_size"] = dp_size_;
+  d["dp_rank"] = dp_rank_;
+  d["moe_tp_size"] = moe_tp_size_;
+  d["moe_tp_rank"] = moe_tp_rank_;
+  d["ep_size"] = ep_size_;
+  d["ep_rank"] = ep_rank_;
+  d["cp_rank"] = cp_rank_;
+  d["layerwise_split_rank"] = layerwise_split_rank_;
+  d["kv_split_rank"] = kv_split_rank_;
+  d["dcp_size"] = kv_split_size_;
+#if defined(USE_NPU)
+  if (model_args_.model_type() == "glm_moe_dsa" ||
+      model_args_.model_type() == "glm_moe_dsa_mtp" ||
+      model_args_.model_type() == "deepseek_v41" ||
+      model_args_.model_type() == "glm5_next" ||
+      model_args_.model_type() == "glm5_next_text" ||
+      is_qwen3_5_target_model_type(model_args_.model_type()) ||
+      mega_moe_comm_resource_ != nullptr) {
+    d["expert_parallel_degree"] =
+        EPLBConfig::get_instance().expert_parallel_degree();
   }
 #endif
   return d;
@@ -769,9 +783,7 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
         py::cast(PyStateDict(sd.get()), py::return_value_policy::move));
   }
 
-  py_model_.attr("load_weights")(py_state_dicts,
-                                 static_cast<int32_t>(tp_rank_),
-                                 static_cast<int32_t>(tp_size_));
+  py_model_.attr(/*key=*/"load_weights")(py_state_dicts);
   if (weight_stream_runtime_) {
     auto& runtime = *weight_stream_runtime_;
     runtime.seal_and_allocate_buffers();

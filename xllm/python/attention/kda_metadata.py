@@ -138,9 +138,7 @@ class KdaMetadataBuilder:
         """Recognize older per-token verify layouts from their shapes."""
         if input_batch.num_tokens == input_batch.num_reqs:
             return False
-        slots = getattr(metadata, "linear_state_write_indices", None)
-        if slots is None:
-            slots = getattr(metadata, "linear_state_indices", None)
+        slots = getattr(metadata, "linear_state_indices", None)
         if slots is None:
             return False
         if (

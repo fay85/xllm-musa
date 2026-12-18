@@ -685,7 +685,7 @@ TEST_F(DeepseekV41CaptureTest,
     SCOPED_TRACE(scenario);
     graph_input.embedding.input_token_ids_host =
         scenario == 0 ? torch::Tensor() : live_tokens;
-    graph_input.is_spec_verify = scenario == 3;
+    graph_input.meta.num_speculative_tokens = (scenario == 3) ? 1 : 0;
     graph_input.use_dflash_proposal_attention = scenario == 4;
     if (scenario == 1) {
       // An upstream host view can be consumed before device tokens are ready.

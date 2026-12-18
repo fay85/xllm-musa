@@ -20,7 +20,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch.nn import functional as F
 
 from tests.python.test_kimi_k3_kda import _checkpoint, cpu_kernels, linear_kernels  # noqa: F401
 from xllm.python import registry
@@ -162,7 +161,6 @@ def _context(
         q_cu_seq_lens_host_values=[0, rows],
         linear_state_indices=torch.tensor([write_slot]),
         linear_state_read_indices=torch.tensor([read_slot]),
-        linear_state_write_indices=torch.tensor([write_slot]),
         has_initial_state=torch.tensor([initial]),
     )
     return ForwardContext(backend, torch.device("cpu"), metadata, caches)
@@ -193,9 +191,7 @@ def test_hybrid_checkpoint_and_first_decode_match_full_prefill() -> None:
         )
         for part in range(2)
     ]
-    loaded = model.load_weights(shards, 0, 1)
-    assert "model.layers.0.self_attn.q_conv1d.weight" in loaded
-    assert "model.layers.1.self_attn.kv_b_proj.weight" in loaded
+    model.load_weights(shards)
     tokens = torch.tensor([1, 7, 9, 3])
     caches = _caches(model)
     backend = _AbsorbedMLAOracle()
@@ -215,7 +211,7 @@ def test_hybrid_checkpoint_and_first_decode_match_full_prefill() -> None:
 @pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
 def test_prefix_continuation_restores_framework_read_slot() -> None:
     model = KimiK3ForCausalLM(_config())
-    model.load_weights([_StateDict(_weights(model))], 0, 1)
+    model.load_weights([_StateDict(_weights(model))])
     layer = model.model.layers[0].self_attn
     hidden = torch.randn(4, 12)
     caches = _caches(model)
@@ -365,18 +361,17 @@ def test_text_loader_connects_existing_moe_and_shared_experts() -> None:
     prefix = "model.layers.1.block_sparse_moe."
     values[prefix + "gate.e_score_correction_bias"] = torch.randn(4, generator=generator)
     routed_before = values[prefix + "experts.w13_weight"].clone()
-    loaded = model.load_weights([_StateDict(values)], 0, 1)
-    assert prefix + "experts.w13_weight" in loaded
+    model.load_weights([_StateDict(values)])
     torch.testing.assert_close(model.model.layers[1].block_sparse_moe.experts.w13_weight, routed_before)
     del values[prefix + "routed_expert_up_proj.weight"]
     with pytest.raises(KeyError, match="routed_expert_up_proj.weight"):
-        KimiK3ForCausalLM(config).load_weights([_StateDict(values)], 0, 1)
+        KimiK3ForCausalLM(config).load_weights([_StateDict(values)])
 
 
 @pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
 def test_graph_decode_uses_framework_buckets_and_preserves_padding_state() -> None:
     model = KimiK3ForCausalLM(_config())
-    model.load_weights([_StateDict(_weights(model))], 0, 1)
+    model.load_weights([_StateDict(_weights(model))])
     layer = model.model.layers[0].self_attn
     caches = _caches(model)
     metadata = _StaticAttentionMetadata(
@@ -416,7 +411,7 @@ def test_text_config_preserves_explicit_optional_activation_values() -> None:
 @pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
 def test_prefill_warmup_accepts_framework_reserved_scratch_slot() -> None:
     model = KimiK3ForCausalLM(_config())
-    model.load_weights([_StateDict(_weights(model))], 0, 1)
+    model.load_weights([_StateDict(_weights(model))])
     caches = _caches(model)
     context = _context(_AbsorbedMLAOracle(), caches, 3, True, read_slot=0, write_slot=0)
     with torch.no_grad(), forward_context(context):

@@ -156,7 +156,7 @@ class Qwen3_5ModelImpl final
 
 #if defined(USE_MLU)
     // Capture the derivation once so graph replay uses the refreshed slot IDs.
-    if (attn_metadata.is_spec_verify && !attn_metadata.is_dummy) {
+    if (has_verification_queries(attn_metadata) && !attn_metadata.is_dummy) {
       layer::Qwen3_5GatedDeltaNetImpl::prepare_verify_metadata(
           attn_metadata, verify_initial_ones_);
     }

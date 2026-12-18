@@ -35,8 +35,14 @@ limitations under the License.
 
 namespace xllm {
 
-class BatchInputBuilderTestPeer;
 struct ModelArgs;
+
+TransferKVInfo build_step_transfer_info(
+    const TransferKVInfo& full_info,
+    Sequence& sequence,
+    uint32_t seq_len,
+    uint32_t kv_split_size,
+    std::vector<std::function<void()>>* sequence_updates = nullptr);
 
 // A transport candidate owns its input and deferred sequence updates. Dropping
 // it leaves sequences untouched; commit materializes and applies the updates.
@@ -52,7 +58,7 @@ class PreparedForwardInput final {
 
   ForwardInput& input() { return input_; }
   const ForwardInput& input() const { return input_; }
-  ForwardInput commit() &&;
+  ForwardInput commit_sequence_updates() &&;
 
  private:
   friend class BatchInputBuilder;
@@ -84,25 +90,14 @@ class BatchInputBuilder {
   PreparedForwardInput build_prepared_forward_input();
 
  private:
-  friend class BatchInputBuilderTestPeer;
-
   bool commit_sequence_state_ = true;
   int32_t block_table_padding_ = 0;
 
   // Core building methods
-  void process_sequences();
   void process_sequences_multithreaded();
   ForwardInput state_to_forward_input();
   void padding_decode_batch_size(uint32_t num_decoding_tokens,
                                  uint32_t min_decoding_batch_size);
-
-  static TransferKVInfo build_step_transfer_info(
-      const TransferKVInfo& full_info,
-      Sequence* sequence,
-      uint32_t seq_len,
-      uint32_t kv_split_size,
-      bool commit_sequence_state = true,
-      std::vector<std::function<void()>>* sequence_updates = nullptr);
 
   void process_swap_block_infos(ForwardInput& forward_input);
 
@@ -160,15 +155,11 @@ class BatchInputBuilder {
     //   EMBEDDING: [last_chunk_or_decode_seqs][1] ({embedding_id})
     std::map<BlockType, std::vector<std::vector<int32_t>>> typed_block_tables;
 
-    // beam search kernel input
-    std::vector<float> acc_logprob_vec;
-
     // Additional data
     std::vector<std::string> request_ids;
     std::vector<std::string> sequence_attach_ids;
     std::vector<int32_t> extra_token_ids;
     std::vector<int32_t> engram_history;
-    std::vector<int32_t> mtp_shifted_token_ids;
     std::vector<int32_t> eplb_decode_token_mask;
     std::vector<int32_t> mtp_bootstrap_row_idxes;
     std::vector<torch::Tensor> mtp_bootstrap_embeddings;
@@ -207,13 +198,17 @@ class BatchInputBuilder {
 
   void handle_sampling_parameters(Sequence* sequence,
                                   BuilderState* state_ptr = nullptr);
+  // Turns the sequence's full request-scoped PD mapping into this step's
+  // chunk and queues it when it carries blocks to push.
+  void append_pd_transfer(Sequence* sequence,
+                          uint32_t seq_len,
+                          BuilderState& state) const;
   void setup_kv_cache_info(Sequence* sequence,
                            uint32_t n_kv_cache_tokens,
                            uint32_t seq_len,
                            uint32_t q_seq_len,
                            BuilderState* state_ptr = nullptr);
 
-  // Input data
   const std::vector<Sequence*>& sequences_;
   const std::vector<uint32_t>& allowed_max_tokens_;
   const std::vector<torch::Tensor>& input_embeddings_vec_;
@@ -230,7 +225,6 @@ class BatchInputBuilder {
   uint32_t num_sequences_ = 0;
   bool need_unique_tokens_ = true;
   bool build_eplb_decode_token_mask_ = false;
-  bool is_graph_warmup_ = false;
   int32_t cp_size_ = 1;
 
   // copy in and out cache contents

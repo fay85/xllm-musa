@@ -172,7 +172,7 @@ def _expanded_host_seq_lens(metadata: AttentionMetadata, field: str) -> list[int
     from there instead of degenerating to zero sequences.
     """
     expanded = getattr(metadata, "expanded_decode_metadata", None)
-    if expanded is None or not bool(getattr(expanded, "enabled", False)):
+    if expanded is None:
         return []
     for name in (
         f"{field}_seq_lens_host_values",
@@ -618,7 +618,10 @@ class DsaAttentionBackend(AttentionBackend):
         persistent.sparse_metadata_ori_win_left = getattr(refreshed, "sparse_metadata_ori_win_left", -1)
         persistent.context_lengths_host = getattr(refreshed, "context_lengths_host", ())
 
-        if persistent.block_tables is not refreshed.block_tables or persistent.slot_mappings is not refreshed.slot_mappings:
+        if (
+            persistent.block_tables is not refreshed.block_tables
+            or persistent.slot_mappings is not refreshed.slot_mappings
+        ):
             if len(persistent.block_tables) != len(refreshed.block_tables):
                 raise RuntimeError("ACL graph DSA block-table layer count changed")
             if len(persistent.slot_mappings) != len(refreshed.slot_mappings):

@@ -28,12 +28,12 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/observability/request_observation_collector.h"
 #include "core/framework/request/request_params.h"
 #include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/request/request_timing.h"
-#include "core/framework/sampling/json_object_grammar.h"
 #include "core/util/log_field.h"
 #include "core/util/verbose_trace_logger.h"
 #include "distributed_runtime/llm_engine.h"
@@ -409,12 +409,11 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
   // restarted Prefill reclaims stale reservations even when the departed
   // process filled Decode's KV pool, and stale incarnations fail before
   // allocating blocks.
-  const bool prefill_allowed =
-      request->reqs_size() == 0 ||
-      scheduler_->prepare_prefill_reservation(
-          request->prefill_name(),
-          request->prefill_incarnation_id(),
-          request->prefill_registration_revision());
+  const bool prefill_allowed = request->reqs_size() == 0 ||
+                               scheduler_->prepare_prefill_reservation(
+                                   request->prefill_name(),
+                                   request->prefill_incarnation_id(),
+                                   request->prefill_registration_revision());
   for (auto& req : request->reqs()) {
     const auto started = RequestTiming::Clock::now();
     auto resp = response->add_resps();
@@ -445,8 +444,7 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
                       "stale or unverified Prefill incarnation, request_id="
                    << req.req_id() << ", prefill=" << request->prefill_name()
                    << ", incarnation_id=" << request->prefill_incarnation_id()
-                   << ", revision="
-                   << request->prefill_registration_revision();
+                   << ", revision=" << request->prefill_registration_revision();
       resp->set_status_code(500);
       continue;
     }
@@ -525,11 +523,11 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
       }
 
       // Publish the reservation only after the response payload is complete.
-      bool success = scheduler_->decode_schedule(
-          new_request,
-          request->prefill_name(),
-          request->prefill_incarnation_id(),
-          request->prefill_registration_revision());
+      bool success =
+          scheduler_->decode_schedule(new_request,
+                                      request->prefill_name(),
+                                      request->prefill_incarnation_id(),
+                                      request->prefill_registration_revision());
       if (!success) {
         internal_failure = "reservation_rejected";
         LOG(ERROR) << "Failed to schedule new decode instance request: "

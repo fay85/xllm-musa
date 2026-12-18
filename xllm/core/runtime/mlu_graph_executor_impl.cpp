@@ -981,7 +981,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
     auto graph_params = params;
     graph_params.graph.kv_seq_len_capacity = args_.max_position_embeddings();
     if (canonical_model) {
-      if (!params.is_spec_verify) {
+      if (!params.has_verification_queries()) {
         graph_params.num_accepted_tokens = torch::Tensor();
         graph_params.num_accepted_tokens_host.clear();
       }
@@ -1026,7 +1026,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
               << layout.padded_num_reqs
               << ", tokens_per_request=" << layout.tokens_per_request
               << ", draft=" << options_.is_draft_engine()
-              << ", verify=" << params.is_spec_verify
+              << ", verify=" << params.has_verification_queries()
               << ", mtp_topk_reuse=" << !key.mtp_topk_schema.empty()
               << ", padded_num_tokens=" << graph_tokens
               << ", graph_segments=" << active_graph->num_graphs()
@@ -1036,7 +1036,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
   VLOG(1) << "MLU graph executed: action="
           << (action == GraphAction::REPLAY ? "replay" : "capture")
           << ", draft=" << options_.is_draft_engine()
-          << ", verify=" << params.is_spec_verify
+          << ", verify=" << params.has_verification_queries()
           << ", tokens=" << actual_tokens
           << ", tokens_per_request=" << layout.tokens_per_request
           << ", attention_row_query_len=" << layout.attention_row_query_len

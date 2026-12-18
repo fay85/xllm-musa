@@ -28,7 +28,7 @@ DFlash2DecoderLayerImpl::DFlash2DecoderLayerImpl(const ModelContext& context,
       layer_id >= 0 ? "layers." + std::to_string(layer_id) + ".mlp" : "";
 
   // Initialize attention layers
-  attention_ = register_module("self_attn", Qwen2Attention(context));
+  attention_ = register_module(/*name=*/"self_attn", Qwen3Attention(context));
 
   // Initialize norm layers
   input_norm_ = register_module(

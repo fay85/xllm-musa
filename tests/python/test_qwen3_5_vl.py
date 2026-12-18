@@ -429,6 +429,7 @@ def test_load_weights_uses_the_config_driven_parallel_context(monkeypatch: pytes
         "Cfg",
         (),
         {
+            "tp_rank": 0,
             "tp_size": 2,
             "dp_rank": 0,
             "dp_size": 1,
@@ -441,7 +442,7 @@ def test_load_weights_uses_the_config_driven_parallel_context(monkeypatch: pytes
     )()
     model.lm_head = type("Head", (), {"weight": torch.zeros(1)})()
 
-    model.load_weights([], tp_rank=0, tp_size=2)
+    model.load_weights([])
 
     context = captured["context"]
     assert isinstance(context, ParallelLoadContext)
@@ -451,27 +452,3 @@ def test_load_weights_uses_the_config_driven_parallel_context(monkeypatch: pytes
     # An untied checkpoint without lm_head.weight falls back to embed_tokens,
     # matching the qwen3_5 text host; without this the load raises KeyError.
     assert captured["kwargs"]["embed_fallback"] is True
-
-
-def _load_weights_model(text_tp_size: int) -> Qwen3_5ForConditionalGeneration:
-    """A host whose parameters were shaped from ``text_tp_size``."""
-    model = Qwen3_5ForConditionalGeneration.__new__(Qwen3_5ForConditionalGeneration)
-    torch.nn.Module.__init__(model)
-    model.text_cfg = type("Cfg", (), {"tp_size": text_tp_size})()
-    model._load_vision_weights = lambda weights: None  # type: ignore[method-assign]
-    return model
-
-
-def test_load_weights_rejects_a_tp_size_that_disagrees_with_the_config() -> None:
-    """The caller's tp_size shards the weights, so it must match the built shapes."""
-    model = _load_weights_model(text_tp_size=2)
-
-    with pytest.raises(ValueError, match=r"tp_size 4 disagrees with the model's tp_size 2"):
-        model.load_weights([], tp_rank=0, tp_size=4)
-
-
-def test_load_weights_rejects_a_tp_rank_outside_the_world() -> None:
-    model = _load_weights_model(text_tp_size=2)
-
-    with pytest.raises(ValueError, match=r"tp_rank must be in \[0, 2\), got 2"):
-        model.load_weights([], tp_rank=2, tp_size=2)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -26,6 +27,7 @@ from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event
+from xllm.python.model_loader import StateDictLike
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v4 import (
@@ -259,9 +261,12 @@ class DeepseekV4MtpModel(DeepseekV4Model):
 class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
     """DeepSeek-V4 MTP draft calculator driven by the C++ speculative worker."""
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         PyModelBase.__init__(self)
-        target_cfg = DeepseekV4Config.from_dict(config)
+        target_cfg = DeepseekV4Config.from_dict(config, topology)
         mtp_layers = _mtp_layer_count(config)
         self.cfg = replace(
             target_cfg,
@@ -271,7 +276,7 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
             compress_ratios=[1] * mtp_layers,
             layers_to_capture=(),
         )
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         self.model = DeepseekV4MtpModel(self.cfg, dtype, device)
         self.lm_head = ColumnParallelLinear(
@@ -370,13 +375,10 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
                 mlp,
             )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        del tp_rank, tp_size
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         loader = W8A8WeightLoader(
             self,
             state_dicts,
-            self.cfg.tp_size,
-            self.cfg.tp_rank,
             src_prefixes=("", "model."),
         )
         layer_prefixes: list[str] = []

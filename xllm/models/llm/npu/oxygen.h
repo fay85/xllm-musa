@@ -32,7 +32,7 @@ class OxygenModelImpl : public QWen3ModelImpl {
                               torch::Tensor positions,
                               std::vector<KVCache>& kv_caches,
                               const ModelInputParams& input_params) {
-    bool use_deepstack = input_params.multimodal.deep_stacks.size() > 0;
+    bool use_deepstack = input_params.embedding.deep_stacks_.size() > 0;
     std::vector<torch::Tensor> deep_stacks;
 
     if (tokens.numel() == 0) {
@@ -56,7 +56,7 @@ class OxygenModelImpl : public QWen3ModelImpl {
 
     if (use_deepstack) {
       deep_stacks =
-          input_params.multimodal.deep_stacks;  // [num_deepstack, hidden_size]
+          input_params.embedding.deep_stacks_;  // [num_deepstack, hidden_size]
     }
     auto target_cos_sin = atb_pos_emb_(cos_sin_, positions, 0);
     auto target_cos_sin_chunks = target_cos_sin.chunk(/*chunks=*/2, /*dim=*/-1);

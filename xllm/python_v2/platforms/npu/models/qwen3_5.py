@@ -191,14 +191,6 @@ class Qwen3_5Config:
             return num_heads, self.n_kv_heads // self.tp_size
         return num_heads, 1
 
-    @property
-    def full_attention_layer_ids(self) -> tuple[int, ...]:
-        return tuple(layer_id for layer_id, kind in enumerate(self.layer_types) if kind == "full_attention")
-
-    @property
-    def linear_attention_layer_ids(self) -> tuple[int, ...]:
-        return tuple(layer_id for layer_id, kind in enumerate(self.layer_types) if kind == "linear_attention")
-
 
 class _AuxHiddenCapture:
     def __init__(self, layer_ids: tuple[int, ...]) -> None:
@@ -482,14 +474,9 @@ class Qwen3_5Model(nn.Module):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         """Load the Qwen3.5 backbone using its checkpoint and TP layout."""
-        rank = self.cfg.tp_rank if tp_rank is None else tp_rank
-        world = self.cfg.tp_size if tp_size is None else tp_size
-        if rank != self.cfg.tp_rank or world != self.cfg.tp_size:
-            raise ValueError("Checkpoint TP topology does not match model configuration")
+        rank, world = self.cfg.tp_rank, self.cfg.tp_size
 
         def lookup(name: str) -> torch.Tensor | None:
             for state in state_dicts:
@@ -741,14 +728,9 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
-        self.model.load_weights(state_dicts, tp_rank, tp_size)
-        rank = self.cfg.tp_rank if tp_rank is None else tp_rank
-        world = self.cfg.tp_size if tp_size is None else tp_size
-        if rank != self.cfg.tp_rank or world != self.cfg.tp_size:
-            raise ValueError("Checkpoint TP topology does not match model configuration")
+        self.model.load_weights(state_dicts)
+        rank, world = self.cfg.tp_rank, self.cfg.tp_size
 
         def lookup(name: str) -> torch.Tensor | None:
             for state in state_dicts:

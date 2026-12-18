@@ -86,7 +86,7 @@ REGISTER_MODEL_ARGS_LOADER(qwen3_5_moe_mtp,
 const bool qwen3_5_mtp_contract_registered = []() {
   MtpModelCapabilities target;
   target.replay_family = MtpReplayFamily::QWEN35;
-  target.supports_expanded_replay_target = true;
+  target.supports_replay_target = true;
   target.supports_grouped_mtp_graph = true;
   target.graph_cache_pad_slot = -1;
   MtpModelCapabilities draft;

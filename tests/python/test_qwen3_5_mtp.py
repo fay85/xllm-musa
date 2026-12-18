@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -88,7 +89,14 @@ class _Layer(nn.Module):
 @pytest.mark.parametrize("head_source", ["untied", "tied", "missing"])
 def test_mtp_loader_keeps_shared_and_draft_weights_separate(prefix: str, tp_rank: int, head_source: str) -> None:
     model = SimpleNamespace(
-        cfg=make_config(tp_size=2, world_size=2, moe_tp_size=1, ep_size=2, tie_word_embeddings=head_source == "tied"),
+        cfg=make_config(
+            tp_rank=tp_rank,
+            tp_size=2,
+            world_size=2,
+            moe_tp_size=1,
+            ep_size=2,
+            tie_word_embeddings=head_source == "tied",
+        ),
         model=SimpleNamespace(
             embed_tokens=nn.Embedding(16, 4),
             pre_fc_norm_embedding=_Norm(8),
@@ -113,7 +121,7 @@ def test_mtp_loader_keeps_shared_and_draft_weights_separate(prefix: str, tp_rank
     if head_source != "missing":
         values["lm_head.weight"] = head_weight
     with torch.no_grad():
-        Qwen3_5MtpForCausalLM.load_weights(model, [StateDict(values)], tp_rank, 2)
+        Qwen3_5MtpForCausalLM.load_weights(cast("Qwen3_5MtpForCausalLM", model), [StateDict(values)])
     torch.testing.assert_close(model.model.embed_tokens.weight, embedding_weight[:, tp_rank * 4 : (tp_rank + 1) * 4])
     expected_head = head_weight if head_source == "untied" else embedding_weight
     torch.testing.assert_close(model.lm_head.weight, expected_head[tp_rank * 8 : (tp_rank + 1) * 8])

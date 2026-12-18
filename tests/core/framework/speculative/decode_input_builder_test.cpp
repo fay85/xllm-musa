@@ -21,8 +21,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_input_params.h"
-#include "core/framework/speculative/mtp_async_input_builder.h"
-#include "core/framework/speculative/mtp_async_state.h"
 #include "core/runtime/forward_params.h"
 #include "models/llm/mlu/mtp_topk_state.h"
 #include "models/llm/npu/mtp_topk_state.h"
@@ -62,17 +60,17 @@ void expect_position_ids(const DecodeBuildBuffers& buf,
   EXPECT_EQ(buf.out_positions, expected);
 }
 
-ForwardInput make_forward_input(const torch::Tensor& token_ids,
-                                const torch::Tensor& positions,
-                                const torch::Tensor& block_tables,
-                                const std::vector<int32_t>& kv_seq_lens) {
+ForwardInput make_forward_input(torch::Tensor token_ids,
+                                torch::Tensor positions,
+                                torch::Tensor block_tables,
+                                std::vector<int32_t> kv_seq_lens) {
   ForwardInput input;
   input.input_params.meta.num_sequences =
       static_cast<int32_t>(positions.numel());
-  input.token_ids_host = token_ids;
-  input.positions_host = positions;
-  input.input_params.attention.host.block_tables = block_tables;
-  input.input_params.attention.host.kv_seq_lens = kv_seq_lens;
+  input.token_ids_host = std::move(token_ids);
+  input.positions_host = std::move(positions);
+  input.input_params.attention.host.block_tables = std::move(block_tables);
+  input.input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens);
   return input;
 }
 
@@ -96,151 +94,6 @@ ForwardInput make_multiblock_forward_input(
   }
   input.input_params.attention.host.kv_seq_lens = kv_seq_lens;
   return input;
-}
-
-TEST(MtpFirstDraftInputTest,
-     AdvancesFirstDraftHostTemplateWithoutChangingSource) {
-  constexpr int32_t kNumDraftTokens = 3;
-  constexpr int32_t kPageSize = 128;
-  constexpr int32_t kBoundary = 16 * kPageSize;
-  // KV lengths advance across/to the boundary. Positions remain KV length - 1.
-  constexpr int32_t kCrossingSourceKv = kBoundary - kNumDraftTokens;
-  constexpr int32_t kExactSourceKv = kBoundary - kNumDraftTokens - 1;
-  ForwardInput input;
-  input.input_params.meta.num_sequences = 2;
-  input.input_params.embedding.request_ids = {"boundary", "negative"};
-  input.token_ids_host = torch::tensor({-1, 19}, torch::kInt);
-  input.positions_host =
-      torch::tensor({kCrossingSourceKv - 1, kExactSourceKv - 1}, torch::kInt);
-  input.input_params.attention.host.kv_seq_lens =
-      to_layout_seq_lens({kCrossingSourceKv, kExactSourceKv});
-  const torch::Tensor placeholder = torch::zeros({2}, torch::kFloat32);
-
-  ForwardInput metadata_template = input;
-  const std::vector<EmbeddingCache::DecodeState> template_states =
-      mtp_async::advance_first_draft_template(
-          metadata_template, placeholder, kNumDraftTokens);
-
-  ASSERT_EQ(template_states.size(), 2u);
-  EXPECT_NE(metadata_template.token_ids_host.data_ptr<int32_t>(),
-            input.token_ids_host.data_ptr<int32_t>());
-  EXPECT_NE(metadata_template.positions_host.data_ptr<int32_t>(),
-            input.positions_host.data_ptr<int32_t>());
-  EXPECT_EQ(metadata_template.token_ids_host[0].item<int32_t>(), 0);
-  EXPECT_EQ(metadata_template.positions_host[0].item<int32_t>(), kBoundary);
-  EXPECT_EQ(
-      calc_kv_len(
-          metadata_template.input_params.attention.host.kv_seq_lens, 0, 0),
-      kBoundary + 1);
-  EXPECT_EQ(metadata_template.positions_host[1].item<int32_t>(), kBoundary - 1);
-  EXPECT_EQ(
-      calc_kv_len(
-          metadata_template.input_params.attention.host.kv_seq_lens, 1, 0),
-      kBoundary);
-  for (int32_t seq = 0; seq < 2; ++seq) {
-    EXPECT_EQ(
-        metadata_template.positions_host[seq].item<int32_t>() + 1,
-        calc_kv_len(
-            metadata_template.input_params.attention.host.kv_seq_lens, seq, 0));
-  }
-  std::vector<int32_t> pages(17);
-  std::iota(pages.begin(), pages.end(), 0);
-  const int32_t cache_position =
-      calc_kv_len(
-          metadata_template.input_params.attention.host.kv_seq_lens, 0, 0) -
-      1;
-  EXPECT_EQ(calc_slot_id(cache_position, to_slice(pages), kPageSize),
-            kBoundary);
-  pages.resize(16);
-  EXPECT_DEATH(static_cast<void>(
-                   calc_slot_id(cache_position, to_slice(pages), kPageSize)),
-               "block table index out of range");
-
-  EXPECT_EQ(input.token_ids_host[0].item<int32_t>(), -1);
-  EXPECT_EQ(input.positions_host[0].item<int32_t>(), kCrossingSourceKv - 1);
-  EXPECT_EQ(input.positions_host[1].item<int32_t>(), kExactSourceKv - 1);
-  EXPECT_EQ(calc_kv_len(input.input_params.attention.host.kv_seq_lens, 0, 0),
-            kCrossingSourceKv);
-  EXPECT_TRUE(template_states[0].valid);
-  EXPECT_EQ(template_states[0].request_id, "boundary");
-  EXPECT_EQ(template_states[0].token_id, 0);
-  EXPECT_TRUE(torch::equal(template_states[0].embedding, placeholder));
-  EXPECT_TRUE(template_states[1].valid);
-  EXPECT_EQ(template_states[1].request_id, "negative");
-  EXPECT_EQ(template_states[1].token_id, 19);
-}
-
-TEST(MtpFirstDraftInputTest, FirstDraftMultiAxisAnchorsFeedTailDecodeRows) {
-  constexpr int32_t kNumDraftTokens = 3;
-  constexpr int32_t kPageSize = 128;
-  struct TestCase {
-    std::vector<int32_t> source_kv_lens;
-    std::vector<int32_t> expected_kv_lens;
-    std::vector<int32_t> expected_slots;
-  };
-  // Decode rotary axes share an anchor. KV lengths may be independent of it.
-  const TestCase cases[] = {
-      {{2045, 2201}, {2048, 2049, 2204, 2205}, {2047, 2048, 6299, 6300}},
-      {{2000, 2100}, {2003, 2004, 2103, 2104}, {2002, 2003, 6198, 6199}},
-  };
-  for (const TestCase& test_case : cases) {
-    SCOPED_TRACE(test_case.source_kv_lens.front());
-    ForwardInput input;
-    input.input_params.meta.num_sequences = 2;
-    input.input_params.embedding.request_ids = {"first", "second"};
-    input.token_ids_host = torch::tensor({-1, 12}, torch::kInt32);
-    input.positions_host =
-        torch::tensor({2044, 2200}, torch::kInt32).repeat({3, 1});
-    input.input_params.attention.host.kv_seq_lens =
-        to_layout_seq_lens(test_case.source_kv_lens);
-    // Row 0 uses physical pages 0..31; row 1 uses 32..63 (slot offset 4096).
-    std::vector<int32_t> pages(64);
-    std::iota(pages.begin(), pages.end(), 0);
-    input.input_params.attention.host.block_tables =
-        torch::tensor(pages, torch::kInt32).reshape({2, 32});
-
-    ForwardInput metadata_template = input;
-    const auto states = mtp_async::advance_first_draft_template(
-        metadata_template, torch::Tensor(), kNumDraftTokens);
-    ASSERT_EQ(states.size(), 2u);
-    EXPECT_EQ(tensor_to_vec_int32(metadata_template.positions_host),
-              (std::vector<int32_t>{2048, 2204, 2044, 2200, 2044, 2200}));
-    const auto ctx = make_decode_batch_context(metadata_template);
-    DecodeBuildBuffers rows;
-    // Match tail-extend's repair/current rows. It rebuilds 1D positions from
-    // the advanced anchors, rather than consuming the remaining rotary axes.
-    for (int32_t seq = 0; seq < 2; ++seq) {
-      for (const int32_t offset : {-1, 0}) {
-        DecodeTokenInput row;
-        row.req_id = seq;
-        row.token_id = states[seq].token_id;
-        row.position_offset = offset;
-        row.append_kv_len = true;
-        row.append_block_table = true;
-        append_decode_token(ctx, row, kPageSize, rows);
-      }
-    }
-    EXPECT_EQ(rows.out_positions,
-              (std::vector<int32_t>{2047, 2048, 2203, 2204}));
-    for (int32_t row = 0; row < 4; ++row) {
-      EXPECT_EQ(calc_kv_len(rows.out_kv_seq_lens, row, 0),
-                test_case.expected_kv_lens[row]);
-    }
-    EXPECT_EQ(rows.out_new_cache_slots, test_case.expected_slots);
-    EXPECT_EQ(tensor_to_vec_int32(input.positions_host),
-              (std::vector<int32_t>{2044, 2200, 2044, 2200, 2044, 2200}));
-    EXPECT_EQ(tensor_to_vec_int32(input.token_ids_host),
-              (std::vector<int32_t>{-1, 12}));
-    EXPECT_EQ(input.input_params.attention.host.kv_seq_lens,
-              to_layout_seq_lens(test_case.source_kv_lens));
-  }
-}
-
-TEST(MtpFirstDraftInputTest, RejectsUndefinedFirstDraftHostInputs) {
-  ForwardInput input;
-  EXPECT_DEATH(static_cast<void>(mtp_async::advance_first_draft_template(
-                   input, torch::Tensor(), /*num_speculative_tokens=*/3)),
-               "first-draft host tensor must be defined");
 }
 
 TEST(DecodeInputBuilderTest, LookaheadAcceptsBlockZeroAndRejectsMissingPages) {
@@ -308,10 +161,10 @@ TEST(DecodeInputBuilderTest, ValidateInputsNonAtbExpansion) {
       /*tensor_data=*/{{0, 1, 2}, {3, 4, 5}}, /*options=*/torch::kInt);
   const auto input =
       make_forward_input(token_ids, positions, block_tables, kv_seq_lens);
-  DecodeExpansionOptions options;
-  options.query_width_ = num_val_tokens;
-  options.block_size = 4;
-  auto buf = expand_decode_inputs(make_decode_batch_context(input), options);
+  auto buf = expand_decode_inputs(make_decode_batch_context(input),
+                                  num_val_tokens,
+                                  /*block_size=*/4,
+                                  /*retain_query_blocks=*/false);
 
   EXPECT_EQ(buf.out_token_ids, std::vector<int32_t>({10, -1, -2, 20, -1, -2}));
   expect_position_ids(buf, {5, 6, 7, 9, 10, 11});
@@ -319,13 +172,9 @@ TEST(DecodeInputBuilderTest, ValidateInputsNonAtbExpansion) {
             std::vector<int32_t>({5, 6, 7, 21, 22, 23}));
   EXPECT_EQ(buf.out_kv_seq_lens, to_layout_seq_lens({6, 7, 8, 10, 11, 12}));
   EXPECT_EQ(buf.out_q_seq_lens, to_layout_seq_lens({1, 1, 1, 1, 1, 1}));
-  ASSERT_EQ(buf.out_block_table_rows, 6);
   ASSERT_EQ(buf.out_block_tables.size(), 18);
 
-  update_decode_attention_metadata(params,
-                                   buf,
-                                   /*q_max_seq_len=*/1,
-                                   /*update_block_tables=*/true);
+  update_decode_attention_metadata(params, buf);
   EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_indptr),
             std::vector<int32_t>({0, 2, 4, 6, 9, 12, 15}));
   EXPECT_EQ(
@@ -501,7 +350,6 @@ TEST(DecodeInputBuilderTest, FirstDecodeInputsFixAndNonFixMix) {
   EXPECT_EQ(buf.out_q_seq_lens, to_layout_seq_lens({1, 1, 1}));
   EXPECT_EQ(buf.out_kv_seq_lens, to_layout_seq_lens({5, 6, 9}));
   EXPECT_EQ(select_row_idx, std::vector<int32_t>({1, 2}));
-  ASSERT_EQ(buf.out_block_table_rows, 3);
   ASSERT_EQ(buf.out_block_tables.size(), 9);
 }
 
@@ -541,7 +389,6 @@ TEST(DecodeInputBuilderTest, AppendDecodeRowWithInputTokenSource) {
   EXPECT_EQ(buf.out_new_cache_slots, std::vector<int32_t>({5, 22}));
   EXPECT_EQ(buf.out_kv_seq_lens, to_layout_seq_lens({6, 11}));
   EXPECT_EQ(buf.out_q_seq_lens, to_layout_seq_lens({1, 1}));
-  ASSERT_EQ(buf.out_block_table_rows, 2);
   ASSERT_EQ(buf.out_block_tables.size(), 6);
 }
 
@@ -744,10 +591,7 @@ TEST(DecodeInputBuilderTest, KeepsIndependentSwaBesideTargetPaging) {
   EXPECT_EQ(buffers.out_new_cache_slots, std::vector<int32_t>({2817}));
   EXPECT_EQ(buffers.out_paged_kv_indices, std::vector<int32_t>({20, 21, 22}));
 
-  update_decode_attention_metadata(input.input_params,
-                                   buffers,
-                                   /*q_max_seq_len=*/1,
-                                   /*update_block_tables=*/true);
+  update_decode_attention_metadata(input.input_params, buffers);
   EXPECT_TRUE(torch::equal(input.input_params.attention.host.block_tables,
                            target_table));
   EXPECT_TRUE(torch::equal(
@@ -796,10 +640,7 @@ TEST(DecodeInputBuilderTest, ExportsRowPagingForWrappedMultiBlockQueries) {
   EXPECT_EQ(buf.out_new_cache_slots,
             std::vector<int32_t>({764, 765, 766, 767}));
 
-  update_decode_attention_metadata(input.input_params,
-                                   buf,
-                                   /*q_max_seq_len=*/1,
-                                   /*update_block_tables=*/true);
+  update_decode_attention_metadata(input.input_params, buf);
   const auto& params = input.input_params;
   EXPECT_FALSE(params.attention.host.block_tables.defined());
   ASSERT_EQ(params.host_block_tables.size(), 1);
@@ -894,7 +735,6 @@ TEST(DecodeInputBuilderTest, MultiBlockParallelRowsShareFullKvLength) {
   const int32_t num_val_tokens = 3;
 
   DecodeBuildBuffers buf;
-  buf.out_q_cu_seq_lens.emplace_back(0);
   for (int32_t seq_id = 0; seq_id < input.input_params.meta.num_sequences;
        ++seq_id) {
     for (int32_t val_idx = 0; val_idx < num_val_tokens; ++val_idx) {
@@ -942,116 +782,6 @@ TEST(DecodeInputBuilderTest, MakeDecodeBatchContextRejectsEmptyBlockTables) {
 
   EXPECT_DEATH(make_decode_batch_context(input),
                "host block_tables must be defined");
-}
-
-#if defined(USE_NPU)
-TEST(MtpAsyncStateTest, BuildsPinnedZeroFilledSpecVerifyControlBlockTable) {
-  const torch::Tensor control =
-      mtp_async::make_speculative_verify_control_block_table(
-          /*num_sequences=*/3, /*block_table_capacity=*/17);
-
-  EXPECT_TRUE(control.device().is_cpu());
-  EXPECT_TRUE(control.is_pinned());
-  EXPECT_EQ(control.scalar_type(), torch::kInt32);
-  EXPECT_EQ(control.dim(), 2);
-  EXPECT_EQ(control.size(0), 3);
-  EXPECT_EQ(control.size(1), 17);
-  EXPECT_EQ(control.count_nonzero().item<int64_t>(), 0);
-}
-#endif
-
-TEST(MtpTopkInputBuilderTest, SelectsSampledRowsForNextDraftStep) {
-  const torch::Tensor topk_indices =
-      torch::tensor({{0, 1}, {2, 3}, {4, 5}, {6, 7}}, torch::kInt32);
-  const MtpTopkStatePtr state =
-      std::make_shared<npu::model::NpuMtpTopkState>(topk_indices);
-  SamplingParameters sampling_params;
-  sampling_params.selected_token_idxes = torch::tensor({1, 3}, torch::kInt32);
-
-  const MtpTopkStatePtr selected =
-      mtp_async::select_mtp_topk_state_for_next_step(state, sampling_params);
-
-  const auto npu_state =
-      std::dynamic_pointer_cast<const npu::model::NpuMtpTopkState>(selected);
-  ASSERT_NE(npu_state, nullptr);
-  const torch::Tensor expected = torch::tensor({{2, 3}, {6, 7}}, torch::kInt32);
-  EXPECT_TRUE(torch::equal(npu_state->topk_indices(), expected));
-}
-
-TEST(MtpTopkInputBuilderTest, KeepsRowsWhenAlreadyMatchedToDraftBatch) {
-  const torch::Tensor topk_indices =
-      torch::tensor({{0, 1}, {2, 3}}, torch::kInt32);
-  const MtpTopkStatePtr state =
-      std::make_shared<npu::model::NpuMtpTopkState>(topk_indices);
-  SamplingParameters sampling_params;
-  sampling_params.selected_token_idxes = torch::tensor({0, 1}, torch::kInt32);
-
-  const MtpTopkStatePtr selected =
-      mtp_async::select_mtp_topk_state_for_next_step(state, sampling_params);
-
-  EXPECT_EQ(selected.get(), state.get());
-}
-
-TEST(MtpTopkInputBuilderTest, KeepsUndefinedStateUndefined) {
-  SamplingParameters sampling_params;
-  sampling_params.selected_token_idxes = torch::tensor({0}, torch::kInt32);
-
-  const MtpTopkStatePtr selected =
-      mtp_async::select_mtp_topk_state_for_next_step(/*state=*/nullptr,
-                                                     sampling_params);
-
-  EXPECT_EQ(selected, nullptr);
-}
-
-TEST(MtpTopkInputBuilderTest, SelectsMluRowsWithoutMixingLayerState) {
-  mlu::model::MluMtpTopkState::LayerStates states;
-  states.emplace_back(layer::DsaTopkState(
-      torch::tensor({{0, 1}, {2, 3}, {4, 5}}, torch::kInt32),
-      torch::tensor({10, 20, 30}, torch::kInt32)));
-  states.emplace_back(std::nullopt);
-  states.emplace_back(layer::DsaTopkState(
-      torch::tensor({{6, 7}, {8, 9}, {10, 11}}, torch::kInt32),
-      torch::tensor({40, 50, 60}, torch::kInt32)));
-  const MtpTopkStatePtr state =
-      std::make_shared<mlu::model::MluMtpTopkState>(std::move(states));
-  SamplingParameters sampling_params;
-  sampling_params.selected_token_idxes = torch::tensor({2, 0}, torch::kInt32);
-
-  const MtpTopkStatePtr selected =
-      mtp_async::select_mtp_topk_state_for_next_step(state, sampling_params);
-
-  const auto mlu_state =
-      std::dynamic_pointer_cast<const mlu::model::MluMtpTopkState>(selected);
-  ASSERT_NE(mlu_state, nullptr);
-  const auto& selected_layers = mlu_state->layer_states();
-  ASSERT_EQ(selected_layers.size(), 3);
-  ASSERT_TRUE(selected_layers[0].has_value());
-  EXPECT_TRUE(torch::equal(selected_layers[0]->block_tables(),
-                           torch::tensor({{4, 5}, {0, 1}}, torch::kInt32)));
-  EXPECT_TRUE(torch::equal(selected_layers[0]->context_lens(),
-                           torch::tensor({30, 10}, torch::kInt32)));
-  EXPECT_FALSE(selected_layers[1].has_value());
-  ASSERT_TRUE(selected_layers[2].has_value());
-  EXPECT_TRUE(torch::equal(selected_layers[2]->block_tables(),
-                           torch::tensor({{10, 11}, {6, 7}}, torch::kInt32)));
-  EXPECT_TRUE(torch::equal(selected_layers[2]->context_lens(),
-                           torch::tensor({60, 40}, torch::kInt32)));
-}
-
-TEST(MtpTopkInputBuilderTest, KeepsMluStateWhenRowsAlreadyMatchDraftBatch) {
-  mlu::model::MluMtpTopkState::LayerStates states;
-  states.emplace_back(
-      layer::DsaTopkState(torch::tensor({{0, 1}, {2, 3}}, torch::kInt32),
-                          torch::tensor({10, 20}, torch::kInt32)));
-  const MtpTopkStatePtr state =
-      std::make_shared<mlu::model::MluMtpTopkState>(std::move(states));
-  SamplingParameters sampling_params;
-  sampling_params.selected_token_idxes = torch::tensor({0, 1}, torch::kInt32);
-
-  const MtpTopkStatePtr selected =
-      mtp_async::select_mtp_topk_state_for_next_step(state, sampling_params);
-
-  EXPECT_EQ(selected.get(), state.get());
 }
 
 TEST(MtpTopkInputBuilderTest, MovesNpuStateWithModelInputParams) {

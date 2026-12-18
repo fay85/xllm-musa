@@ -22,8 +22,6 @@ limitations under the License.
 
 namespace xllm {
 
-class ProcessGroup;
-
 // DSpark = DFlash block-diffusion draft + a low-rank Markov head that adds a
 // prefix-dependent bias to each block position's draft logits. It reuses the
 // entire DFlash pipeline (prefill, context-K/V injection, validate, cache
@@ -33,7 +31,7 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   DSparkWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options,
-                   WorkerType worker_type);
+                   WorkerType worker_type = WorkerType::LLM);
 
   ~DSparkWorkerImpl() override;
 
@@ -51,21 +49,7 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
       const ForwardInput& input) const override;
 
  private:
-  struct HybridPendingMapping {
-    std::vector<int64_t> rows;
-    std::vector<int64_t> new_anchor_tokens;
-    std::vector<int64_t> new_base_positions;
-  };
-
   bool can_prelaunch_draft_for_init(bool supports_device_inputs) const;
-  std::optional<HybridPendingMapping> build_hybrid_pending_mapping(
-      const ForwardInput& input) const;
-  ForwardOutput run_decode_draft_from_hybrid_pending(
-      const ForwardInput& input,
-      const HybridPendingMapping& mapping);
-  ForwardOutput run_decode_draft_from_pending(
-      const ForwardInput& input,
-      const std::vector<int64_t>& rows) override;
   ForwardOutput execute_draft_query(const ForwardInput& input,
                                     ForwardInput query,
                                     bool prepared,
@@ -79,8 +63,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   void synchronize_sampled_token_ids(
       torch::Tensor& sampled_token_ids,
       const SamplingParameters& sampling_params) const;
-
-  ProcessGroup* sampling_process_group_ = nullptr;
 };
 
 }  // namespace xllm

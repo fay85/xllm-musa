@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/sampling/json_object_grammar.h"
+#include "core/framework/constraint/json_object_grammar.h"
 
 #include <gflags/gflags.h>
 
@@ -33,7 +33,6 @@ DECLARE_int32(json_object_reasoning_budget);
 namespace xllm {
 namespace {
 
-constexpr float kDisallowedTokenMask = -1.0e9F;
 constexpr size_t kMaxFilterMaskCacheEntries = 64;
 
 void record_mask_build_metrics(JsonObjectMaskBuildPhase phase,
@@ -181,10 +180,6 @@ bool JsonObjectGrammarState::accept_token(int32_t token_id) {
         root_complete_ = false;
       }
     } else {
-      // A marker-prefix token that turns out to be body text counts toward
-      // the budget; genuine marker tokens never do, so reasoning_tokens()
-      // keeps meaning "reasoning body length" (marker emission is the forced
-      // exit once the budget is spent and must not push the counter further).
       if (!reasoning_budget_exhausted()) {
         ++reasoning_tokens_;
       }
@@ -293,12 +288,6 @@ std::string JsonObjectGrammarState::transition_cache_key() const {
     append_cache_key_byte(&key, static_cast<uint8_t>(frame.state));
   }
   return key;
-}
-
-bool JsonObjectGrammarState::can_accept_piece(std::string_view piece) const {
-  JsonObjectGrammarState candidate;
-  candidate.copy_trial_state_from(*this);
-  return candidate.accept_piece(piece);
 }
 
 bool JsonObjectGrammarState::accept_piece(std::string_view piece) {
@@ -536,7 +525,7 @@ bool JsonObjectGrammarState::consume_number_character(char character) {
     return true;
   }
 
-  if (has_complete_number() && is_value_delimiter(character)) {
+  if (has_complete_number() && is_json_delimiter(character)) {
     parse_mode_ = ParseMode::NONE;
     complete_value();
     return consume_character(character);
@@ -619,10 +608,6 @@ bool JsonObjectGrammarState::close_container(ContainerType type) {
   containers_.pop_back();
   complete_value();
   return true;
-}
-
-bool JsonObjectGrammarState::is_value_delimiter(char character) const {
-  return is_json_delimiter(character);
 }
 
 bool JsonObjectGrammarState::has_complete_number() const {
@@ -863,23 +848,6 @@ std::vector<uint32_t> JsonObjectGrammar::compute_allowed_bitmask(
   return bitmask;
 }
 
-torch::Tensor JsonObjectGrammar::float_mask_from_bitmask(
-    const std::vector<uint32_t>& bitmask,
-    size_t vocab_size) {
-  auto mask = torch::full(
-      {static_cast<int64_t>(vocab_size)},
-      kDisallowedTokenMask,
-      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
-  auto accessor = mask.accessor<float, 1>();
-  for (size_t token_id = 0; token_id < vocab_size; ++token_id) {
-    const uint32_t word = bitmask[token_id / 32U];
-    if ((word & (1U << (static_cast<uint32_t>(token_id) & 31U))) != 0U) {
-      accessor[static_cast<int64_t>(token_id)] = 0.0F;
-    }
-  }
-  return mask;
-}
-
 std::shared_ptr<const JsonObjectGrammar::CachedMask>
 JsonObjectGrammar::cached_mask_for_state(
     const JsonObjectGrammarState& state) const {
@@ -965,48 +933,6 @@ JsonObjectGrammar::shared_cached_bitmask(
     const JsonObjectGrammarState& state) const {
   const auto cached = cached_mask_for_state(state);
   return std::shared_ptr<const std::vector<uint32_t>>(cached, &cached->bitmask);
-}
-
-torch::Tensor JsonObjectGrammar::build_filter_mask(
-    const JsonObjectGrammarState& state,
-    const torch::Device& device,
-    torch::ScalarType dtype) const {
-  torch::Tensor mask = float_mask_from_bitmask(allowed_token_bitmask(state),
-                                               token_pieces_.size());
-  if (dtype != torch::kFloat32) {
-    mask = mask.to(dtype);
-  }
-  if (!device.is_cpu()) {
-    mask = mask.to(device);
-  }
-  return mask;
-}
-
-torch::Tensor JsonObjectGrammar::build_filter_bitmask(
-    const JsonObjectGrammarState& state,
-    const torch::Device& device) const {
-  std::vector<uint32_t> zero_bitmask;
-  std::shared_ptr<const CachedMask> cached_mask;
-  const std::vector<uint32_t>* bitmask = nullptr;
-  if (state.is_valid()) {
-    cached_mask = cached_mask_for_state(state);
-    bitmask = &cached_mask->bitmask;
-  } else {
-    zero_bitmask.assign(bitmask_num_words(), 0U);
-    bitmask = &zero_bitmask;
-  }
-  // torch::tensor needs a contiguous owned buffer; copy for API stability.
-  std::vector<int32_t> words(bitmask->begin(), bitmask->end());
-  auto tensor = torch::tensor(
-      words, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
-  if (!device.is_cpu()) {
-    Timer transfer_timer;
-    tensor = tensor.to(device);
-    HISTOGRAM_OBSERVE(
-        json_object_mask_device_copy_latency_microseconds,
-        static_cast<int64_t>(transfer_timer.elapsed_microseconds()));
-  }
-  return tensor;
 }
 
 torch::Tensor build_filter_bitmask(const std::vector<ConstraintState>& states,

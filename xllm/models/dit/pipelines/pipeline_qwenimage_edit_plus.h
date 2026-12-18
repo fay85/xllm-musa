@@ -436,7 +436,8 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     MMDict embedding_data;
     embedding_data["image|embedding"] = image_embeddings;
     embedding_data["image|mask"] = image_mask;
-    params.multimodal.mm_data = MMBatchData(MMType::IMAGE, embedding_data);
+    params.multimodal.mm_data =
+        MMBatchData(/*type=*/MMType::IMAGE, embedding_data);
 
     params.embedding.input_embedding =
         text_encoder_->get_input_embeddings(tokens, params);

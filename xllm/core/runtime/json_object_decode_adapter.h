@@ -21,7 +21,8 @@
 
 namespace xllm {
 
-struct ForwardInput;
+class ForwardInput;
+
 struct ForwardOutput;
 
 namespace detail {

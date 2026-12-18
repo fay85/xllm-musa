@@ -480,7 +480,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
   const bool has_host_lens = !attn_metadata.q_seq_lens_vec.empty();
   const int64_t bs =
       has_host_lens ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-                    : attn_metadata.q_seq_lens.size(0);
+                    : attn_metadata.q_seq_lens.size(/*dim=*/0);
   const int64_t max_len = attn_metadata.max_query_len;
   auto reshaped_qkvz = padded_qkvz.reshape({bs, max_len, -1});
   std::vector<torch::Tensor> valid_batches;
@@ -513,7 +513,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_with_pad(
   const bool has_host_lens = !attn_metadata.q_seq_lens_vec.empty();
   const int64_t bs =
       has_host_lens ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-                    : attn_metadata.q_seq_lens.size(0);
+                    : attn_metadata.q_seq_lens.size(/*dim=*/0);
   const int64_t max_len = attn_metadata.max_query_len;
   const bool need_padding =
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
@@ -583,7 +583,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const bool has_host = !attn_metadata.q_seq_lens_vec.empty();
     batch_size = has_host
                      ? static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size())
-                     : attn_metadata.q_seq_lens.size(0);
+                     : attn_metadata.q_seq_lens.size(/*dim=*/0);
     seq_len = attn_metadata.max_query_len;
     mixed_qkv = reshape_qkvz_with_pad(attn_metadata, mixed_qkv_flat);
     z = reshape_qkvz_with_pad(attn_metadata, z_flat);

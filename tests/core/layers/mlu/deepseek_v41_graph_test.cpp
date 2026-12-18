@@ -517,7 +517,7 @@ TEST(DeepseekV41GraphTest, VerifyRejectionRetainsInteriorCompressorRows) {
     ModelInputParams input;
     input.meta.num_sequences = 1;
     input.meta.batch_forward_type = BatchForwardType::DECODE;
-    input.is_spec_verify = count > 1;
+    input.meta.num_speculative_tokens = count - 1;
     input.attention.host.q_seq_lens = {0, static_cast<int32_t>(count)};
     auto table =
         torch::tensor({0, 1}, options.dtype(torch::kInt32)).view({1, 2});
@@ -568,7 +568,7 @@ TEST(DeepseekV41GraphTest, VerifyRejectionRetainsInteriorCompressorRows) {
   input.attention.host.q_seq_lens = {0, 6};
   input.attention.host.kv_seq_lens = {0, 7};
   Csa2Context shared;
-  input.is_spec_verify = true;
+  input.meta.num_speculative_tokens = 1;
   shared.packed_topk = torch::empty({6, 0}, options.dtype(torch::kInt32));
   auto table = torch::tensor({0, 1}, options.dtype(torch::kInt32)).view({1, 2});
   input.host_block_tables.set(BlockType::SWA, table);

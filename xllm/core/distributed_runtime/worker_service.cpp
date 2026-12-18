@@ -30,7 +30,6 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,14 +43,14 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/embedding_transfer/embedding_transfer_codec.h"
-#include "core/framework/speculative/speculative_token_stats.h"
+#include "core/framework/speculative/metrics.h"
+#include "core/runtime/forward_params.h"
+#include "core/runtime/params_utils.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
-#include "runtime/forward_params.h"
-#include "runtime/params_utils.h"
 #include "util/env_var.h"
 #include "util/timer.h"
 #include "worker.pb.h"
@@ -64,7 +63,7 @@ int32_t get_num_decode_seqs_for_schedule_overlap(const ForwardInput& input) {
     return static_cast<int32_t>(input.sampling_params.sample_idxes.size(0));
   }
 
-  if (!input.input_host_buffer_has_layout) {
+  if (!input.runtime_.input_host_buffer_has_layout) {
     return 0;
   }
 
@@ -102,22 +101,6 @@ void stabilize_schedule_overlap_host_views(ForwardInput& input) {
   }
 }
 
-// Preformatted position tags for MULTI_COUNTER_ADD so the metrics loop does
-// not allocate a fresh std::string per step per position.
-std::vector<std::string> build_speculative_position_labels(
-    const runtime::Options& options) {
-  const int32_t num_speculative_tokens = options.num_speculative_tokens();
-  if (num_speculative_tokens == 0) {
-    return {};
-  }
-  std::vector<std::string> labels;
-  labels.reserve(static_cast<size_t>(num_speculative_tokens));
-  for (int32_t position = 0; position < num_speculative_tokens; ++position) {
-    labels.emplace_back(std::to_string(position));
-  }
-  return labels;
-}
-
 // Store prefetch measurement runs on its own pool so a Store probe never
 // delays a prefetch batch on the copy pool.
 std::unique_ptr<ThreadPool> create_prefetch_stats_threadpool() {
@@ -134,10 +117,7 @@ std::unique_ptr<ThreadPool> create_prefetch_stats_threadpool() {
 
 WorkerService::WorkerService(runtime::Options options,
                              const torch::Device& device)
-    : options_(options),
-      speculative_position_labels_(build_speculative_position_labels(options)),
-      initialized_(false),
-      device_(device) {
+    : options_(options), initialized_(false), device_(device) {
   device_.set_device();
   device_.init_device_context();
   stream_ = device_.get_stream_from_pool();
@@ -153,7 +133,6 @@ WorkerService::WorkerService(runtime::Options options,
                              const torch::Device& device,
                              std::unique_ptr<Worker> worker)
     : options_(options),
-      speculative_position_labels_(build_speculative_position_labels(options)),
       initialized_(true),
       device_(device),
       worker_(std::move(worker)) {
@@ -201,10 +180,8 @@ WorkerService::record_speculative_metrics_from_output(
     return {};
   }
 
-  SpeculativeOutputStats stats = calculate_speculative_output_stats(
-      next_tokens, output.speculative_constrained_mask);
-  record_speculative_output_stats(stats, speculative_position_labels_);
-  return std::move(stats.sequence_stats);
+  return record_speculative_acceptance(next_tokens,
+                                       output.speculative_constrained_mask);
 }
 
 void WorkerService::set_worker(std::unique_ptr<Worker> worker) {
@@ -1028,9 +1005,11 @@ void WorkerService::GetLastStepResult(
             }
 
             // [num_seq]
-            next_tokens = safe_to(sample_output.next_tokens,
-                                  torch::kCPU,
-                                  /*non_blocking=*/true);
+            next_tokens = forward_output.next_tokens_host.defined()
+                              ? forward_output.next_tokens_host
+                              : safe_to(sample_output.next_tokens,
+                                        /*device=*/torch::kCPU,
+                                        /*non_blocking=*/true);
             if (next_tokens.defined() ||
                 ::xllm::EPLBConfig::get_instance().enable_eplb()) {
               // [num_seq] FloatTensor

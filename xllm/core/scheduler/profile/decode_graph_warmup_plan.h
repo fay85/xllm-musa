@@ -23,16 +23,7 @@ limitations under the License.
 
 namespace xllm {
 
-// A graph warmup schedule for decode. batch_sizes contains global scheduler
-// batch sizes, not per-DP-rank sizes; the plan builder accounts for dp_size
-// when selecting them. The profile manager executes these entries to capture
-// the graph shapes an executor can later replay.
-struct DecodeGraphWarmupPlan {
-  runtime::DecodeGraphWarmupConfig warmup_config;
-  std::vector<int32_t> batch_sizes;
-};
-
-DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
+std::vector<int32_t> build_decode_graph_warmup_plan(
     const runtime::DecodeGraphWarmupConfig& warmup_config,
     int32_t configured_max_global_batch_size,
     int32_t dp_size,

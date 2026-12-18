@@ -41,6 +41,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "models/llm/lora_bootstrap.h"
 #if defined(USE_NPU)
+#include "core/framework/parallel_state/process_group.h"
 #include "core/layers/npu_torch/qwen3_next_hybrid_decoder_layer_base.h"
 #elif defined(USE_MLU)
 #include "core/layers/mlu/qwen3_5/qwen3_5_hybrid_decoder_layer_base.h"
@@ -133,8 +134,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     std::optional<ModelInputParams> dummy_attention_input;
     if (dp_size_ > 1 &&
         is_qwen3_5_target_model_type(model_args_.model_type()) &&
-        input_params.is_spec_verify &&
-        input_params.meta.batch_forward_type.is_chunked_prefill() &&
+        uses_grouped_speculative_queries(input_params) &&
         input_params.meta.num_sequences == 0 &&
         input_params.meta.q_max_seq_len > 0 &&
         input_params.attention.host.q_seq_lens.empty() &&
@@ -147,6 +147,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     // materializing the unused device bool tensor inside ACL graph capture.
     metadata_build_options.materialize_linear_state_validity =
         !input_params.enable_graph;
+    metadata_build_options.dcp_layout = dcp_layout(kv_caches);
 #endif
     // Graph replay requires the persistent tensor addresses supplied by the
     // executor; rebuilding from the request would discard those buffers.
@@ -321,11 +322,26 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     blocks_->push_back(layer);
   }
 
-  int32_t num_hidden_layers() const {
-    return static_cast<int32_t>(layers_.size());
-  }
-
  protected:
+#if defined(USE_NPU)
+  std::optional<KVShardLayout> dcp_layout(
+      const std::vector<KVCache>& kv_caches) const {
+    const ProcessGroup* group = parallel_args_.dcp_group_;
+    if (group == nullptr) {
+      return std::nullopt;
+    }
+    for (const KVCache& cache : kv_caches) {
+      const torch::Tensor key_cache = cache.get_k_cache();
+      if (key_cache.defined()) {
+        return KVShardLayout(static_cast<int32_t>(key_cache.size(/*dim=*/1)),
+                             group->world_size(),
+                             group->rank());
+      }
+    }
+    return std::nullopt;
+  }
+#endif
+
   torch::Tensor build_attention_mask(const ModelInputParams& input_params) {
     if (input_params.graph.attn_mask.defined()) {
       return input_params.graph.attn_mask;
@@ -340,7 +356,7 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     }
     max_seq_len_ = std::max(input_params.meta.kv_max_seq_len, max_seq_len_);
     const bool use_append_mask =
-        input_params.is_spec_verify ||
+        input_params.has_verification_queries() ||
         input_params.meta.batch_forward_type.is_mixed() ||
         input_params.meta.batch_forward_type.is_chunked_prefill();
     if (!use_append_mask) {

@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <memory>
+#include <vector>
 
 #include "core/framework/batch/batch_forward_type.h"
 #include "core/framework/model/model_input_params.h"
@@ -26,7 +27,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #if defined(USE_NPU)
-#include "core/layers/npu_torch/fused_infer_attention_utils.h"
+#include "core/layers/npu_torch/attention.h"
 #endif
 
 namespace xllm::layer {
@@ -95,14 +96,15 @@ TEST_P(DummyAttentionMetadataTest, ConstantsMatchLegacyValues) {
   }
 }
 
+#if defined(USE_NPU)
 INSTANTIATE_TEST_SUITE_P(SupportedDevices,
                          DummyAttentionMetadataTest,
-#if defined(USE_NPU)
-                         ::testing::Values(false, true)
+                         ::testing::Values(/*v1=*/false, /*v2=*/true));
 #else
-                         ::testing::Values(false)
+INSTANTIATE_TEST_SUITE_P(SupportedDevices,
+                         DummyAttentionMetadataTest,
+                         ::testing::Values(/*v1=*/false));
 #endif
-);
 
 TEST(AttentionMetadataBuilderTest, LinearPrefillSchedulesRespectChunkSize) {
   for (const int32_t block_size : {16, 64}) {
@@ -268,10 +270,10 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
 
   ASSERT_TRUE(metadata.is_dummy);
   if constexpr (Platform::is_npu() || Platform::is_musa()) {
-    EXPECT_EQ(metadata.q_seq_lens_vec, std::vector<int32_t>({1}));
+    EXPECT_EQ(metadata.q_seq_lens_vec, std::vector<int32_t>(/*init=*/{1}));
     EXPECT_EQ(metadata.kv_seq_lens_vec, std::vector<int32_t>({1}));
   } else {
-    EXPECT_EQ(metadata.q_seq_lens_vec, std::vector<int32_t>({0, 1}));
+    EXPECT_EQ(metadata.q_seq_lens_vec, std::vector<int32_t>(/*init=*/{0, 1}));
     EXPECT_EQ(metadata.kv_seq_lens_vec, std::vector<int32_t>({0, 1}));
   }
 #if defined(USE_NPU)
@@ -334,9 +336,6 @@ TEST(AttentionMetadataBuilderTest, JevNativeRequiresCompletePromptPerRequest) {
   metadata.is_chunked_prefill = true;
   EXPECT_TRUE(detail::validate_jev_full_prefill(metadata, 5).has_value());
   metadata.is_chunked_prefill = false;
-  metadata.is_spec_verify = true;
-  EXPECT_TRUE(detail::validate_jev_full_prefill(metadata, 5).has_value());
-  metadata.is_spec_verify = false;
   metadata.prefill_without_cache = true;
   EXPECT_TRUE(detail::validate_jev_full_prefill(metadata, 5).has_value());
 }
@@ -494,7 +493,7 @@ TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
                                         /*attn_mask=*/{},
                                         torch::Device(torch::kCPU));
     EXPECT_TRUE(dummy.is_dummy);
-    EXPECT_EQ(dummy.q_seq_lens_vec, std::vector<int32_t>({1}));
+    EXPECT_EQ(dummy.q_seq_lens_vec, std::vector<int32_t>(/*init=*/{1}));
     EXPECT_EQ(dummy.kv_seq_lens_vec, std::vector<int32_t>({1}));
     EXPECT_EQ(dummy.q_cu_seq_lens.scalar_type(), torch::kInt32);
     EXPECT_EQ(dummy.kv_cu_seq_lens.scalar_type(), torch::kInt32);

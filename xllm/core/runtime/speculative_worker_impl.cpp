@@ -23,7 +23,6 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/mtp_utils.h"
-#include "core/framework/speculative/spec_verify.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
 #include "util/slice.h"
@@ -81,15 +80,12 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(
     const runtime::Options& target_options,
     WorkerType worker_type)
     : WorkerImpl(parallel_args, device, options) {
-  if (worker_type == WorkerType::LLM) {
-    impl_ =
-        std::make_unique<LLMWorkerImpl>(parallel_args, device, target_options);
-  } else if (worker_type == WorkerType::VLM) {
+  if (worker_type == WorkerType::VLM) {
     impl_ =
         std::make_unique<VLMWorkerImpl>(parallel_args, device, target_options);
   } else {
-    LOG(FATAL) << "Unsupported speculative worker type: "
-               << worker_type.to_string();
+    impl_ =
+        std::make_unique<LLMWorkerImpl>(parallel_args, device, target_options);
   }
 }
 
@@ -195,38 +191,61 @@ void SpeculativeWorkerImpl::finalize_verify_output(
   }
 }
 
+void SpeculativeWorkerImpl::prepare_verify_sampling(ForwardInput& input) {
+  auto& sampling = input.sampling_params;
+  const auto width = input.input_params.meta.num_speculative_tokens + 1;
+  const auto total = input.input_params.execution_batch.num_tokens;
+  sampling.selected_token_idxes = torch::arange(
+      total, torch::dtype(/*dtype=*/torch::kLong).device(device_));
+  sampling.sample_idxes = sampling.selected_token_idxes;
+  if (!input.json_object_states.empty()) {
+    sampling.filter_mask = torch::Tensor();
+    sampling.filter_bitmask = torch::Tensor();
+  } else {
+    for (auto* mask : {&sampling.filter_mask, &sampling.filter_bitmask}) {
+      if (mask->defined()) {
+        *mask = mask->repeat_interleave(width, /*dim=*/0);
+      }
+    }
+  }
+}
+
 void SpeculativeWorkerImpl::prepare_validate_inputs(
     const ForwardInput& input,
-    ForwardInput& validate_input,
-    bool repeat_unique_history) {
+    ForwardInput& validate_input) {
   validate_input = input.to(device_, dtype_);
   validate_input.skip_sampling_for_logits_only = true;
-  validate_input.device_tensors_ready = false;
+  validate_input.runtime_.device_tensors_ready = false;
   const int32_t num_val_tokens = options_.num_speculative_tokens() + 1;
   // Recurrent targets keep the verification tokens in one query per request.
-  DecodeExpansionOptions decode_options;
-  decode_options.query_width_ = num_val_tokens;
-  decode_options.block_size = block_size();
-  decode_options.per_request = input.input_params.is_spec_verify;
-  auto rows =
-      expand_decode_inputs(make_decode_batch_context(input), decode_options);
-  build_decode_input(validate_input, rows, decode_options);
+  auto rows = expand_decode_inputs(make_decode_batch_context(input),
+                                   num_val_tokens,
+                                   block_size(),
+                                   target_is_hybrid_recurrent_);
+  build_decode_input(validate_input, rows);
   auto& params = validate_input.input_params;
-  if (!decode_options.per_request) {
-    params.meta.num_speculative_tokens = options_.num_speculative_tokens();
-  }
+  params.meta.num_speculative_tokens = options_.num_speculative_tokens();
+  validate_input.runtime_.metadata_ready_event.reset();
   params.attention.rebuild_device_buffer(device_);
-  spec_verify::expand_verify_sampling_params(
-      validate_input.sampling_params,
-      num_val_tokens,
-      static_cast<int32_t>(params.execution_batch.num_tokens),
-      device_,
-      repeat_unique_history);
+  prepare_verify_sampling(validate_input);
   scale_speculative_parallel_token_counts(params, num_val_tokens);
-  validate_input.device_tensors_ready = true;
+  validate_input.runtime_.device_tensors_ready = true;
 }
 
 void SpeculativeWorkerImpl::restore_json_object_states(ForwardInput& input) {
   impl_->restore_json_object_states(input);
 }
+
+void SpeculativeWorkerImpl::synchronize_speculative_tokens(
+    torch::Tensor& tokens,
+    bool broadcast) {
+  auto* tp = parallel_args_.tp_group_;
+  auto* cp = parallel_args_.cp_group_;
+  if (parallel_args_.cp_size() > 1 && tp && cp && tp != cp) {
+    broadcast_sampled_tokens(tokens, tp, cp);
+  } else if (broadcast) {
+    broadcast_sampled_tokens(tokens, tp ? tp : parallel_args_.process_group_);
+  }
+}
+
 }  // namespace xllm

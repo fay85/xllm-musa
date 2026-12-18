@@ -48,13 +48,11 @@ class W8A8WeightLoader:
     def __init__(
         self,
         model: nn.Module,
-        state_dicts: list[StateDict],
+        state_dicts: Sequence[StateDict],
         tp_size: int,
         tp_rank: int,
     ) -> None:
         self._model = model
-        self._params_by_name = dict(model.named_parameters())
-        self._buffers_by_name = dict(model.named_buffers())
         self._state_dicts = state_dicts
         self.tp_size = tp_size
         self.tp_rank = tp_rank
@@ -84,32 +82,10 @@ class W8A8WeightLoader:
         cs = t.size(dim) // world
         return t.narrow(dim, rank * cs, cs).contiguous()
 
-    def release_layer_tensors(self, layer_prefix: str) -> None:
-        """Drop loading references after the adapter offloads a finalized layer."""
-        self._params_by_name = {
-            name: tensor for name, tensor in self._params_by_name.items() if not name.startswith(layer_prefix)
-        }
-        self._buffers_by_name = {
-            name: tensor for name, tensor in self._buffers_by_name.items() if not name.startswith(layer_prefix)
-        }
-
     def copy_in(self, param_name: str, tensor: torch.Tensor) -> None:
-        p = self._params_by_name.get(param_name)
-        if p is None:
-            p = self._buffers_by_name.get(param_name)
-        if p is None:
-            # resolve_quant / lazy construction (e.g. QLinear._w8a8, bf16
-            # experts) may add params AFTER _params_by_name was cached at
-            # __init__. Fall back to a live model walk and cache the result.
-            live = dict(self._model.named_parameters())
-            live.update(dict(self._model.named_buffers()))
-            self._params_by_name.update(live)
-            self._buffers_by_name.update(live)
-            p = self._params_by_name.get(param_name)
-            if p is None:
-                p = self._buffers_by_name.get(param_name)
-        assert p is not None, f"no parameter/buffer named {param_name}"
-        p.data.copy_(tensor)  # copy_ streams H2D + dtype/device cast in one shot
+        path, _, name = param_name.rpartition(".")
+        param = getattr(self._model.get_submodule(path), name)
+        param.data.copy_(tensor)
 
     def load_shard(self, name: str, dim: int, world: Optional[int] = None, rank: Optional[int] = None) -> torch.Tensor:
         return self.shard(self.load_tensor(name), dim=dim, world=world, rank=rank)

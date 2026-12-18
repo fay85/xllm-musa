@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "attention.h"
 
+#include <glog/logging.h>
+
 #include <limits>
 #include <memory>
 #include <optional>
@@ -22,12 +24,12 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/parallel_state/process_group.h"
+#include "core/layers/npu_torch/dcp_attention.h"
 #include "core/platform/npu/acl_graph_task_update_context.h"
 #include "kernels/npu/npu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/common/attention_metadata.h"
-#include "layers/npu_torch/fused_infer_attention_utils.h"
-#include "layers/npu_torch/qwen_dcp_attention.h"
 
 namespace {
 
@@ -36,20 +38,38 @@ using xllm::layer::detail::make_decode_actual_seq_lengths;
 using xllm::layer::detail::resolve_fia_sparse_mode;
 using xllm::layer::detail::validate_jev_full_prefill;
 
-xllm::npu::FusedInferAttentionWorkspaceSignature
-make_fused_infer_attention_workspace_signature(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
+}  // namespace
+
+namespace xllm::layer::detail {
+torch::Tensor run_fused_infer_attention_graph(
+    const std::shared_ptr<xllm::npu::AclGraphTaskUpdateContext>& graph_context,
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor value,
+    torch::Tensor block_table,
+    std::vector<int64_t> actual_seq_lengths,
     const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     double scale,
-    int64_t block_size,
-    bool softmax_lse_flag) {
-  return xllm::npu::FusedInferAttentionWorkspaceSignature{
+    const ProcessGroup* dcp_group,
+    xllm::npu::FusedInferAttentionGraphBranch branch,
+    torch::Tensor& output) {
+  CHECK(graph_context != nullptr && graph_context->capturing)
+      << "FIA graph update can only be registered during capture";
+  const int64_t block_size = key.size(/*dim=*/1);
+  const int64_t num_heads = query.size(/*dim=*/1);
+  const int32_t dcp_size = dcp_group == nullptr ? 1 : dcp_group->world_size();
+  const int32_t dcp_rank = dcp_group == nullptr ? 0 : dcp_group->rank();
+  const bool softmax_lse_flag = dcp_size > 1;
+
+  std::vector<int64_t> workspace_kv_seq_lens = actual_seq_lengths_kv;
+  if (dcp_size > 1) {
+    const int64_t max_local_kv_seq_len =
+        block_table.size(/*dim=*/1) * block_size;
+    workspace_kv_seq_lens.assign(actual_seq_lengths_kv.size(),
+                                 max_local_kv_seq_len);
+  }
+
+  const xllm::npu::FusedInferAttentionWorkspaceSignature workspace_signature{
       .query_dtype = query.scalar_type(),
       .key_dtype = key.scalar_type(),
       .value_dtype = value.scalar_type(),
@@ -60,60 +80,13 @@ make_fused_infer_attention_workspace_signature(
       .value_shape = value.sizes().vec(),
       .block_table_shape = block_table.sizes().vec(),
       .actual_seq_lengths = actual_seq_lengths,
-      .actual_seq_lengths_kv = actual_seq_lengths_kv,
-      .num_heads = num_heads,
-      .num_key_value_heads = num_key_value_heads,
-      .block_size = block_size,
+      .actual_seq_lengths_kv = workspace_kv_seq_lens,
       .scale = scale,
       .softmax_lse_flag = softmax_lse_flag,
   };
-}
-
-}  // namespace
-
-torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
-    const std::shared_ptr<xllm::npu::AclGraphTaskUpdateContext>& graph_context,
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
-    double scale,
-    int32_t dcp_size,
-    int32_t dcp_rank,
-    xllm::npu::FusedInferAttentionGraphBranch branch,
-    torch::Tensor& output) {
-  CHECK(graph_context != nullptr && graph_context->capturing)
-      << "FIA graph update can only be registered during capture";
-  const int64_t block_size = key.size(1);
-  const bool softmax_lse_flag = dcp_size > 1;
-
-  std::vector<int64_t> workspace_kv_seq_lens = actual_seq_lengths_kv;
-  if (dcp_size > 1) {
-    const int64_t max_local_kv_seq_len = block_table.size(1) * block_size;
-    workspace_kv_seq_lens.assign(actual_seq_lengths_kv.size(),
-                                 max_local_kv_seq_len);
-  }
-
-  const xllm::npu::FusedInferAttentionWorkspaceSignature workspace_signature =
-      make_fused_infer_attention_workspace_signature(query,
-                                                     key,
-                                                     value,
-                                                     block_table,
-                                                     actual_seq_lengths,
-                                                     workspace_kv_seq_lens,
-                                                     num_heads,
-                                                     num_key_value_heads,
-                                                     scale,
-                                                     block_size,
-                                                     softmax_lse_flag);
   torch::Tensor workspace = graph_context->fused_infer_attention_workspace;
   if (workspace.defined()) {
-    CHECK(graph_context->fused_infer_attention_workspace_signature.has_value());
-    CHECK(graph_context->fused_infer_attention_workspace_signature.value() ==
+    CHECK(graph_context->fused_infer_attention_workspace_signature ==
           workspace_signature)
         << "FIA graph layers in one bucket require different workspaces";
   } else {
@@ -125,10 +98,7 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
             block_table,
             actual_seq_lengths,
             workspace_kv_seq_lens,
-            num_heads,
-            num_key_value_heads,
             scale,
-            block_size,
             softmax_lse_flag);
     CHECK(workspace.defined()) << "FIA graph workspace must be defined";
     graph_context->fused_infer_attention_workspace_signature =
@@ -136,9 +106,10 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
     graph_context->fused_infer_attention_workspace = workspace;
   }
   torch::Tensor softmax_lse =
-      softmax_lse_flag ? torch::empty({query.size(0), num_heads, 1},
-                                      query.options().dtype(torch::kFloat32))
-                       : torch::empty({0}, query.options());
+      softmax_lse_flag
+          ? torch::empty(/*size=*/{query.size(/*dim=*/0), num_heads, 1},
+                         query.options().dtype(/*dtype=*/torch::kFloat32))
+          : torch::empty(/*size=*/{0}, query.options());
   c10_npu::NPUStream stream = c10_npu::getCurrentNPUStream();
   auto event = std::make_shared<c10_npu::NPUEvent>(ACL_EVENT_EXTERNAL);
   event->block(stream);
@@ -151,10 +122,7 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
                                                           block_table,
                                                           actual_seq_lengths,
                                                           actual_seq_lengths_kv,
-                                                          num_heads,
-                                                          num_key_value_heads,
                                                           scale,
-                                                          block_size,
                                                           workspace,
                                                           output,
                                                           softmax_lse,
@@ -164,16 +132,13 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
   xllm::npu::FusedInferAttentionGraphTask task;
   task.output = output;
   task.softmax_lse = softmax_lse;
-  task.query = query;
-  task.key = key;
-  task.value = value;
-  task.block_table = block_table;
+  task.query = std::move(query);
+  task.key = std::move(key);
+  task.value = std::move(value);
+  task.block_table = std::move(block_table);
   task.workspace = std::move(workspace);
-  task.actual_seq_lengths = actual_seq_lengths;
-  task.num_heads = num_heads;
-  task.num_key_value_heads = num_key_value_heads;
+  task.actual_seq_lengths = std::move(actual_seq_lengths);
   task.scale = scale;
-  task.block_size = block_size;
   task.dcp_size = dcp_size;
   task.dcp_rank = dcp_rank;
   task.branch = branch;
@@ -183,6 +148,8 @@ torch::Tensor xllm::layer::detail::run_fused_infer_attention_graph(
   graph_context->fused_infer_attention_tasks.emplace_back(std::move(task));
   return softmax_lse;
 }
+
+}  // namespace xllm::layer::detail
 
 namespace xllm {
 namespace layer {
@@ -242,7 +209,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
   }
 
-  if (attn_metadata.expanded_decode.enabled) {
+  if (attn_metadata.expanded_decode.block_table.defined()) {
     decoder_forward(query, output, k_cache, v_cache, attn_metadata);
   } else if (only_prefill) {
     prefill_forward(query, key, value, output, k_cache, v_cache, attn_metadata);
@@ -267,16 +234,15 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
   if (attn_metadata.is_chunked_prefill && dcp_group_ != nullptr) {
     CHECK(v_cache.has_value() && v_cache->defined())
         << "DCP chunked prefill requires a value cache";
-    qwen_dcp_chunked_prefill(query,
-                             key,
-                             value,
-                             output,
-                             k_cache,
-                             *v_cache,
-                             attn_metadata,
-                             num_kv_heads_,
-                             scale_,
-                             *dcp_group_);
+    dcp_chunked_prefill(query,
+                        key.view({-1, num_kv_heads_, head_size_}),
+                        value.view({-1, num_kv_heads_, head_size_}),
+                        output,
+                        k_cache,
+                        *v_cache,
+                        attn_metadata,
+                        scale_,
+                        *dcp_group_);
     return;
   }
 
@@ -304,14 +270,10 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
         std::nullopt,
         attn_metadata.q_cu_seq_lens_host_vec,
         attn_metadata.kv_cu_seq_lens_host_vec,
-        num_heads_,
-        num_kv_heads_,
         scale_,
-        /*block_size=*/0,
         /*sparse_mode=*/
         bidirectional ? kFiaSparseModeNone
                       : resolve_fia_sparse_mode(attn_metadata),
-        "TND",
         /*softmax_lse_flag=*/false,
         /*is_causal=*/!bidirectional && attn_metadata.is_causal,
         /*pre_tokens=*/
@@ -335,12 +297,8 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
             : std::nullopt,
         attn_metadata.q_cu_seq_lens_host_vec,
         attn_metadata.kv_seq_lens_host_vec,
-        num_heads_,
-        num_kv_heads_,
         scale_,
-        /*block_size=*/k_cache.size(1),
         /*sparse_mode=*/resolve_fia_sparse_mode(attn_metadata),
-        "TND",
         /*softmax_lse_flag=*/false,
         /*is_causal=*/attn_metadata.is_causal,
         /*pre_tokens=*/attn_metadata.fia_pre_tokens,
@@ -359,14 +317,8 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
         << "DCP decode requires a value cache";
     query = query.view({-1, num_heads_, head_size_});
     output = output.view({-1, num_heads_, head_size_});
-    qwen_dcp_decode(query,
-                    output,
-                    k_cache,
-                    *v_cache,
-                    attn_metadata,
-                    num_kv_heads_,
-                    scale_,
-                    *dcp_group_);
+    dcp_decode(
+        query, output, k_cache, *v_cache, attn_metadata, scale_, *dcp_group_);
     return;
   }
 
@@ -376,7 +328,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
   torch::Tensor kv_seq_lens;
   torch::Tensor block_table = attn_metadata.block_table;
   torch::Tensor tiling_data = attn_metadata.paged_attention_tiling_data;
-  if (attn_metadata.expanded_decode.enabled) {
+  if (attn_metadata.expanded_decode.block_table.defined()) {
     block_table = attn_metadata.expanded_decode.block_table;
     tiling_data = attn_metadata.expanded_decode.paged_attention_tiling_data;
     if (attn_metadata.expanded_decode.kv_seq_lens_host.defined()) {
@@ -393,7 +345,8 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
 
   const bool use_fia_graph_decode =
       enable_fia_decode_ &&
-      (!attn_metadata.is_spec_verify || attn_metadata.expanded_decode.enabled);
+      (!has_verification_queries(attn_metadata) ||
+       attn_metadata.expanded_decode.block_table.defined());
   const auto& graph_context = attn_metadata.acl_graph_task_update_context;
   if (graph_context != nullptr && graph_context->capturing &&
       !use_fia_graph_decode) {
@@ -426,8 +379,8 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
     graph_context->paged_attention_tasks.emplace_back(
         npu::PagedAttentionGraphTask{
             .operation = std::move(operation),
-            .batch_size = query.size(0),
-            .branch = attn_metadata.expanded_decode.enabled
+            .batch_size = query.size(/*dim=*/0),
+            .branch = attn_metadata.expanded_decode.block_table.defined()
                           ? npu::PagedAttentionGraphBranch::SPEC_VERIFY
                           : npu::PagedAttentionGraphBranch::DECODE,
             .capture_order = graph_context->next_capture_order++,
@@ -451,7 +404,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
   std::vector<int64_t> expanded_kv_seq_lens;
   const std::vector<int64_t>* kv_seq_lens_vec =
       &attn_metadata.kv_seq_lens_host_vec;
-  if (attn_metadata.expanded_decode.enabled) {
+  if (attn_metadata.expanded_decode.block_table.defined()) {
     expanded_kv_seq_lens.reserve(
         attn_metadata.expanded_decode.kv_seq_lens_host_vec.size());
     for (int32_t kv_seq_len :
@@ -477,22 +430,19 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
 
   if (graph_context != nullptr && graph_context->capturing) {
     const xllm::npu::FusedInferAttentionGraphBranch graph_branch =
-        attn_metadata.expanded_decode.enabled
+        attn_metadata.expanded_decode.block_table.defined()
             ? xllm::npu::FusedInferAttentionGraphBranch::kSpecVerify
             : xllm::npu::FusedInferAttentionGraphBranch::kDecode;
     detail::run_fused_infer_attention_graph(
         attn_metadata.acl_graph_task_update_context,
-        query_tnd,
-        key_view,
-        value_view,
-        block_table,
-        actual_q_lens,
+        std::move(query_tnd),
+        std::move(key_view),
+        std::move(value_view),
+        std::move(block_table),
+        std::move(actual_q_lens),
         *kv_seq_lens_vec,
-        num_heads_,
-        num_kv_heads_,
         scale_,
-        /*dcp_size=*/1,
-        /*dcp_rank=*/0,
+        /*dcp_group=*/nullptr,
         graph_branch,
         output_tnd);
   } else {
@@ -503,10 +453,7 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
         block_table,
         actual_q_lens,
         *kv_seq_lens_vec,
-        num_heads_,
-        num_kv_heads_,
         scale_,
-        /*block_size=*/k_cache.size(1),
         output_tnd);
   }
 }

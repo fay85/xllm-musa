@@ -786,12 +786,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
       fill_c128_meta(dsa, layer_tables[0], start_pos, q_lens);
     }
     dsa->caches_info = &caches_info_;
-    dsa->cmp_slots_dict[config.compress_ratio] =
-        build_decode_slot_mapping(layer_tables[0],  // cmp_table
-                                  *dsa,
-                                  config.compress_ratio,
-                                  kBlockSize,
-                                  options_.device());
     return dsa;
   }
 
@@ -954,7 +948,12 @@ class DeepseekV4AttentionTest : public ::testing::Test {
         config.compress_ratio <= 1 ? 1 : config.compress_ratio;
     DSACacheMapping mapping = make_cache_mapping(ratio);
     if (!is_prefill && !is_chunked_prefill && ratio > 1) {
-      torch::Tensor decode_slots = dsa->cmp_slots_dict[ratio];
+      torch::Tensor decode_slots = build_decode_slot_mapping(
+          dsa->block_tables[kLayerId][mapping.cmp_cache_idx],
+          *dsa,
+          ratio,
+          kBlockSize,
+          options_.device());
       if (decode_slots.defined()) {
         dsa->slot_mappings[kLayerId][mapping.cmp_cache_idx] = decode_slots;
         if (ratio == 4) {

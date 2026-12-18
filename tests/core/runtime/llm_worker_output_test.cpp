@@ -105,11 +105,8 @@ class OutputTestWorker final : public LLMWorkerImpl {
     is_spec_draft_ = options.is_draft_engine();
   }
 
-  std::optional<ForwardOutput> run(const ForwardInput& input,
-                                   bool record_ready_event) {
-    return execute_no_sync_on_stream(
-        input, *compute_stream_, record_ready_event);
-  }
+  using LLMWorkerImpl::compute_stream_;
+  using LLMWorkerImpl::execute_no_sync_on_stream;
 
 #if defined(USE_MUSA)
   void set_kv_transfer(std::shared_ptr<KVCacheTransfer> transfer) {
@@ -153,7 +150,7 @@ class LLMWorkerOutputTest : public ::testing::TestWithParam<bool> {
         torch::arange(3, input.token_ids.options().dtype(torch::kLong));
     input.return_selected_hidden = true;
     auto stream = device_.current_stream();
-    input.metadata_ready_event = stream->record_event();
+    input.runtime_.metadata_ready_event = stream->record_event();
     return input;
   }
 
@@ -278,7 +275,8 @@ TEST_P(LLMWorkerPushFailureTest, ForwardFailureCancelsAndDrainsStartedPush) {
                              TransferKVInfo{.request_id = "request-b"}};
   auto output = std::async(std::launch::async, [&] {
     device_.set_device();
-    return worker.run(input, /*record_ready_event=*/false);
+    return worker.execute_no_sync_on_stream(
+        input, *worker.compute_stream_, /*record_ready_event=*/false);
   });
   const std::future_status cancellation =
       layer_result.wait_for(std::chrono::seconds(5));
@@ -385,7 +383,8 @@ TEST_P(LLMWorkerOutputTest,
       parallel_args, device_.unwrap(), options_, std::move(model));
   ForwardInput input = make_input();
 
-  std::optional<ForwardOutput> output = worker.run(input, GetParam());
+  std::optional<ForwardOutput> output = worker.execute_no_sync_on_stream(
+      input, *worker.compute_stream_, GetParam());
 
   ASSERT_TRUE(output.has_value());
   ASSERT_TRUE(output->draft_token_ids.defined());
@@ -415,7 +414,8 @@ TEST_P(LLMWorkerOutputTest, HiddenStatesKeepTheExistingLogitsPath) {
   input.sampling_params.selected_token_idxes =
       torch::tensor({0, 2}, torch::kLong).to(device_.unwrap());
 
-  std::optional<ForwardOutput> output = worker.run(input, GetParam());
+  std::optional<ForwardOutput> output = worker.execute_no_sync_on_stream(
+      input, *worker.compute_stream_, GetParam());
 
   ASSERT_TRUE(output.has_value());
   EXPECT_FALSE(output->draft_token_ids.defined());
@@ -449,7 +449,8 @@ TEST_P(LLMWorkerOutputTest, OrdinaryHiddenStatesStillRunSampling) {
   input.sampling_params.sample_idxes =
       input.sampling_params.selected_token_idxes;
 
-  std::optional<ForwardOutput> output = worker.run(input, GetParam());
+  std::optional<ForwardOutput> output = worker.execute_no_sync_on_stream(
+      input, *worker.compute_stream_, GetParam());
 
   ASSERT_TRUE(output.has_value());
   EXPECT_FALSE(output->draft_token_ids.defined());

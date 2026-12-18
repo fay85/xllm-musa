@@ -205,8 +205,6 @@ class WorkerService : public proto::DistributeWorker {
                                   google::protobuf::Closure* done) override;
 
  private:
-  friend class WorkerServiceTestPeer;
-
   void step(ForwardInput& fwd_input,
             torch::Tensor& next_tokens,
             torch::Tensor& logprobs,
@@ -236,7 +234,6 @@ class WorkerService : public proto::DistributeWorker {
  private:
   // runtime options
   runtime::Options options_;
-  std::vector<std::string> speculative_position_labels_;
 
   bool initialized_;
 

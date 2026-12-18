@@ -155,7 +155,7 @@ inline ::testing::AssertionResult check_kpool_state(
       metadata.q_seq_lens_vec = lengths;
       metadata.kv_seq_lens_vec = ends;
       metadata.is_chunked_prefill = step == 0 || verify;
-      metadata.is_spec_verify = verify;
+      metadata.num_speculative_tokens = (verify) ? 1 : 0;
       if (step == 0 && !scenario.masked_tokens.empty()) {
         metadata.slot_mapping = torch::ones_like(position_tensor);
         // Masked tokens must preserve valid ring contents, including earlier

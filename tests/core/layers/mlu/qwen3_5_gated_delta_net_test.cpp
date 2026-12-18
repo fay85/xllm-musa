@@ -294,8 +294,8 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.q_cu_seq_lens = torch::arange(
         0, (batch_size + 1) * q_max_seq_len, q_max_seq_len, opts_int);
     metadata.q_seq_lens = torch::full({batch_size}, q_max_seq_len, opts_int);
-    metadata.q_seq_lens_vec.assign(static_cast<size_t>(batch_size),
-                                   static_cast<int32_t>(q_max_seq_len));
+    metadata.q_seq_lens_vec = std::vector<int32_t>(
+        static_cast<size_t>(batch_size), static_cast<int32_t>(q_max_seq_len));
     metadata.max_query_len = q_max_seq_len;
     metadata.max_seq_len = q_max_seq_len;
     metadata.total_kv_len = batch_size * q_max_seq_len;
@@ -321,7 +321,7 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
       const std::vector<int64_t>& accepted_lengths) {
     auto opts_int = torch::dtype(torch::kInt32).device(device_);
     ModelInputParams input_params;
-    input_params.is_spec_verify = true;
+    input_params.meta.num_speculative_tokens = 1;
     input_params.num_accepted_tokens =
         torch::tensor(accepted_lengths, opts_int);
     input_params.num_accepted_tokens_host = accepted_lengths;

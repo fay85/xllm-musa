@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+from typing import cast
+
 import torch
 
 from xllm.python.models.deepseek_v4 import DeepseekV4Config, DeepseekV4ForCausalLM
@@ -45,7 +47,7 @@ def test_model_loader_accepts_native_endpoint_aliases() -> None:
     owner.model.register_parameter("hc_head_scale", torch.nn.Parameter(torch.empty(2)))
     owner.lm_head = torch.nn.Linear(2, 2, bias=False)
 
-    DeepseekV4ForCausalLM.load_weights(owner, [StateDict()], tp_rank=1, tp_size=2)
+    DeepseekV4ForCausalLM.load_weights(cast("DeepseekV4ForCausalLM", owner), [StateDict()])
 
     torch.testing.assert_close(
         owner.model.embed_tokens.weight,

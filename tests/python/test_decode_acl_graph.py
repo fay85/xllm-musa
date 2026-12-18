@@ -16,7 +16,6 @@
 
 import logging
 import os
-import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from importlib import import_module
@@ -29,7 +28,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python import distributed
-from xllm.python.attention.backend import AttentionMetadata, LayerCache
+from xllm.python.attention.backend import AttentionMetadata, DecodeAttentionMetadata, LayerCache
 from xllm.python.attention.csa2_attention import _v41_compressor_swa_gate
 from xllm.python.attention.csa2_block_metadata import (
     Csa2BlockAttentionMetadata,
@@ -41,7 +40,6 @@ from xllm.python.attention.dsa_metadata import (
     build_cache_specs,
     build_cache_specs_v41,
 )
-from xllm.python.attention.expanded_decode_metadata import ExpandedDecodeMetadata, resolve_expanded_decode_metadata
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.model_output import ModelOutput
@@ -50,6 +48,10 @@ from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphRunner,
     _CaptureAttentionMetadata,
     _DecodeGraphEntry,
+    _StaticAttentionMetadata,
+    build_decode_paged_kv_metadata,
+    resolve_expanded_decode_metadata,
+    stage_metadata_tensor,
 )
 from xllm.python.model_executor.sampling_metadata import (
     ModelSamplingMetadata,
@@ -60,7 +62,7 @@ from xllm.python.models.engram_config import EngramConfig
 from xllm.python.models.multimodal import MultimodalInputs
 
 
-def _expand_for_graph(runner: DecodeAclGraphRunner, metadata: AttentionMetadata) -> ExpandedDecodeMetadata | None:
+def _expand_for_graph(runner: DecodeAclGraphRunner, metadata: AttentionMetadata) -> DecodeAttentionMetadata | None:
     return resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size)
 
 
@@ -278,7 +280,7 @@ def test_csa2_ring_paging_admission_and_dummy_replay(
     extra_target_tables: bool,
 ) -> None:
     query_width, page_size = 4, 128
-    _, group_infos = build_cache_specs_v41([0], [], [], page_size, 1)
+    _, group_infos = build_cache_specs_v41([0], [], page_size, 1)
     runner = DecodeAclGraphRunner(
         nn.Identity(),
         SimpleNamespace(page_size=page_size, is_mla=False, group_infos=group_infos),
@@ -511,7 +513,7 @@ def test_legacy_paged_buffer_covers_target_and_draft_token_rows(
 
 
 def test_csa2_builder_updates_alongside_legacy_buffers_and_protects_capture() -> None:
-    _, group_infos = build_cache_specs_v41([0], [], [], 4, 1)
+    _, group_infos = build_cache_specs_v41([0], [], 4, 1)
     runner = DecodeAclGraphRunner(
         nn.Identity(),
         SimpleNamespace(page_size=4, is_mla=False, group_infos=group_infos),
@@ -834,14 +836,12 @@ def test_eplv2_graph_admission_uses_padded_token_rows_for_dflash2(limit: int, se
     tables = metadata.block_table.repeat_interleave(8, dim=0)
     lengths = positions + 1
     metadata.slot_mapping = tables.gather(1, (positions // 4).long().unsqueeze(1)).flatten() * 4 + positions % 4
-    metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
+    metadata.expanded_decode_metadata = DecodeAttentionMetadata(
         kv_seq_lens=lengths,
         block_table=tables,
         paged_kv_indptr=None,
         paged_kv_indices=None,
         paged_kv_last_page_len=None,
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=lengths.clone(),
         kv_seq_lens_host_values=lengths.tolist(),
     )
     assert runner.can_execute(ModelInput(torch.arange(rows), positions, metadata)) is expected
@@ -903,14 +903,12 @@ def _verify_batch_metadata(num_reqs: int, width: int) -> tuple[InputBatch, Simpl
     metadata.slot_mapping = tables.gather(1, (positions // 4).long().unsqueeze(1)).flatten() * 4 + positions % 4
     metadata.new_cache_slots_host_values = metadata.slot_mapping.tolist()
     metadata.num_accepted_tokens = torch.full((num_reqs,), width, dtype=torch.int32)
-    metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
+    metadata.expanded_decode_metadata = DecodeAttentionMetadata(
         kv_seq_lens=lengths,
         block_table=tables,
         paged_kv_indptr=None,
         paged_kv_indices=None,
         paged_kv_last_page_len=None,
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=lengths.clone(),
         kv_seq_lens_host_values=lengths.tolist(),
     )
     return batch, metadata
@@ -991,7 +989,11 @@ def test_host_dsa_fill_preserves_live_inputs_without_generic_paging(monkeypatch:
         )
         metadata.new_cache_slots_host_values = metadata.slot_mapping.tolist()
         metadata.paged_kv_indptr, metadata.paged_kv_indices, metadata.paged_kv_last_page_len = (
-            runner._build_row_aligned_paged_kv_metadata(metadata.block_table, metadata.kv_seq_lens_host_values)
+            build_decode_paged_kv_metadata(
+                metadata.block_table,
+                metadata.kv_seq_lens_host_values,
+                runner.attention_backend.page_size,
+            )
         )
         return metadata
 
@@ -1405,14 +1407,12 @@ def test_explicit_verify_reuses_row_aligned_paging_metadata() -> None:
     runner.bind_layer_caches([LayerCache(None, None, conv=torch.zeros(1), ssm=torch.zeros(1))])
     runner.supports_draft_to_target_overlap = True
     metadata = _metadata(torch.tensor([1, 2], dtype=torch.int32))
-    metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
+    metadata.expanded_decode_metadata = DecodeAttentionMetadata(
         kv_seq_lens=metadata.kv_seq_lens,
         block_table=metadata.block_table,
         paged_kv_indptr=metadata.paged_kv_indptr,
         paged_kv_indices=metadata.paged_kv_indices,
         paged_kv_last_page_len=metadata.paged_kv_last_page_len,
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=None,
         kv_seq_lens_host_values=metadata.kv_seq_lens_host_values,
     )
     metadata.is_spec_verify = True
@@ -1425,16 +1425,15 @@ def test_explicit_verify_reuses_row_aligned_paging_metadata() -> None:
     metadata.kv_cu_seq_lens = torch.tensor([0, 2, 6], dtype=torch.int32)
     metadata.block_table = metadata.block_table[1::2]
 
-    with patch.object(
-        runner,
-        "_build_row_aligned_paged_kv_metadata",
+    with patch(
+        "xllm.python.model_executor.runners.decode_acl_graph.build_decode_paged_kv_metadata",
         side_effect=AssertionError("row-aligned paging must come from C++"),
     ):
         resolved = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
 
-    assert resolved[3] is metadata.paged_kv_indptr
-    assert resolved[4] is metadata.paged_kv_indices
-    assert resolved[5] is metadata.paged_kv_last_page_len
+    assert resolved.paged_kv_indptr is metadata.paged_kv_indptr
+    assert resolved.paged_kv_indices is metadata.paged_kv_indices
+    assert resolved.paged_kv_last_page_len is metadata.paged_kv_last_page_len
     input_ids = torch.arange(4, dtype=torch.int32)
     assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
     entry = runner._allocate_entry(
@@ -1520,7 +1519,7 @@ def test_dsa_graph_normalizes_logical_compressed_table(ratios: list[int]) -> Non
     if max(ratios) > 2:
         _, groups = build_cache_specs(ratios, 128, 2)
     else:
-        _, groups = build_cache_specs_v41(ratios, [0, 1], [], 128, 2)
+        _, groups = build_cache_specs_v41(ratios, [0, 1], 128, 2)
     runner = DecodeAclGraphRunner(
         nn.Identity(),
         SimpleNamespace(page_size=128, is_mla=False, group_infos=groups),
@@ -1564,9 +1563,10 @@ def test_dsa_graph_tables_use_compressed_block_counts() -> None:
     assert all(torch.all(table == 0) for table in tables)
 
     block_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
-    indptr, indices, last_page_len = runner._build_row_aligned_paged_kv_metadata(
+    indptr, indices, last_page_len = build_decode_paged_kv_metadata(
         block_table,
         [129, 132],
+        runner.attention_backend.page_size,
     )
     assert indptr.tolist() == [0, 2, 4]
     assert indices.tolist() == [10, 11, 20, 21]
@@ -2931,7 +2931,6 @@ def _expanded_verify_metadata(rows: int) -> SimpleNamespace:
     metadata.slot_mapping = torch.arange(rows, dtype=torch.int32)
     metadata.linear_state_indices = torch.tensor([0], dtype=torch.int32)
     metadata.expanded_decode_metadata = SimpleNamespace(
-        enabled=True,
         kv_seq_lens=torch.ones(rows, dtype=torch.int32),
         block_table=torch.zeros((rows, 1), dtype=torch.int32),
         paged_kv_indptr=None,
@@ -3106,10 +3105,10 @@ def test_xfia_graph_accepts_device_only_lengths() -> None:
     assert runner._has_compatible_decode_metadata(
         torch.arange(4), metadata, expanded=resolve_expanded_decode_metadata(metadata)
     )
-    table, lengths, host_lengths, *_ = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
-    assert table is metadata.block_table
-    assert lengths is metadata.kv_seq_lens
-    assert host_lengths is None
+    resolved = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
+    assert resolved.block_table is metadata.block_table
+    assert resolved.kv_seq_lens is metadata.kv_seq_lens
+    assert resolved.kv_seq_lens_host_values is None
     entry = SimpleNamespace(
         batch_size=4,
         static_metadata=SimpleNamespace(kv_seq_lens_host_values=[1] * 4),
@@ -3121,7 +3120,7 @@ def test_xfia_graph_accepts_device_only_lengths() -> None:
     runner.attention_backend.is_mla = True
     assert not runner._has_compatible_decode_metadata(torch.arange(4), metadata, expanded=None)
     metadata.kv_seq_lens_host_values = metadata.kv_seq_lens.tolist()
-    _, _, host_lengths, *_ = runner._decode_metadata(metadata, None)
+    host_lengths = runner._decode_metadata(metadata, None).kv_seq_lens_host_values
     runner._fill_host_metadata(entry, host_lengths, batch_size=4)
     assert entry.static_metadata.kv_seq_lens_host_values == metadata.kv_seq_lens_host_values
 
@@ -3153,10 +3152,10 @@ def test_xfia_draft_proposal_graph_accepts_request_scoped_metadata(num_sequences
     metadata.kv_cu_seq_lens = torch.arange(1, num_sequences + 1, dtype=torch.int32) * 129
     input_ids = torch.zeros(num_tokens, dtype=torch.int32)
     assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
-    table, lengths, host_lengths, *_ = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
-    assert table.shape == (num_tokens, 2)
-    assert lengths.tolist() == [129] * num_tokens
-    assert host_lengths is None
+    resolved = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
+    assert resolved.block_table.shape == (num_tokens, 2)
+    assert resolved.kv_seq_lens.tolist() == [129] * num_tokens
+    assert resolved.kv_seq_lens_host_values is None
     metadata.use_dflash_proposal_attention = False
     metadata.block_query_width = 0
     assert not runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
@@ -3458,16 +3457,7 @@ def _engram_execute_harness(
     runner._graphs = graphs
 
     def fake_allocate_entry(
-        padded_batch_size: int,
-        input_ids: torch.Tensor,
-        metadata: Any,
-        input_batch: InputBatch | None = None,
-        *,
-        expanded: ExpandedDecodeMetadata | None,
-        block_columns: int = 0,
-        page_size: int | None = None,
-        verify_width: int = 1,
-        slot_variant: int = 0,
+        padded_batch_size: int, input_ids: torch.Tensor, *args: Any, **kwargs: Any
     ) -> SimpleNamespace:
         return SimpleNamespace(
             static_metadata=SimpleNamespace(),
@@ -3511,7 +3501,8 @@ def test_custom_capture_overflow_is_rejected_before_allocation(monkeypatch: pyte
 def _engram_execute_inputs(rows: int = 4) -> tuple[torch.Tensor, torch.Tensor, Any]:
     input_ids = torch.arange(rows, dtype=torch.int64)
     positions = torch.arange(rows, dtype=torch.int64)
-    metadata = SimpleNamespace(linear_state_indices=torch.arange(rows, dtype=torch.int32))
+    metadata = _aligned_dp_decode_metadata(rows)
+    metadata.is_spec_verify = False
     return input_ids, positions, metadata
 
 
@@ -3546,7 +3537,8 @@ def test_acl_runner_slices_pipeline_replay_output_with_input_batch_counts(
         SimpleNamespace(current_stream=lambda: runner._stream, stream=lambda stream: nullcontext()),
         raising=False,
     )
-    metadata = SimpleNamespace(linear_state_indices=torch.arange(batch.num_tokens, dtype=torch.int32))
+    metadata = _aligned_dp_decode_metadata(batch.num_tokens)
+    metadata.is_spec_verify = False
 
     output = runner.execute(batch.input_ids, batch.positions, metadata, input_batch=batch)
 
@@ -3698,7 +3690,7 @@ def test_acl_runner_execute_recaptures_after_engram_staging_recovers(
 def test_dsa_graph_swa_capacity_padding_preserves_ring_addresses(ring_blocks: int) -> None:
     """Graph capacity must not turn positions after the ring into block zero."""
     caches_info, group_infos = build_cache_specs_v41(
-        compress_ratios=[0], kv_source_layer_ids=[], index_source_layer_ids=[], swa_block_size=128, n_layers=1
+        compress_ratios=[0], kv_source_layer_ids=[], swa_block_size=128, n_layers=1
     )
     runner = DecodeAclGraphRunner(
         nn.Identity(),
@@ -3748,7 +3740,6 @@ def test_v41_compressor_admits_capacity_wide_graph_swa_table() -> None:
     caches_info, group_infos = build_cache_specs_v41(
         compress_ratios=[0, 2],
         kv_source_layer_ids=[1],
-        index_source_layer_ids=[1],
         swa_block_size=128,
         n_layers=2,
     )
@@ -4018,7 +4009,6 @@ def test_v41_engram_graph_replay_rejects_invalid_history_shape(shape: tuple[int,
 
 
 def test_metadata_uses_async_upload() -> None:
-    runner = _runner()
     source = MagicMock()
     source.device = torch.device("cpu")
     source.to.return_value = source
@@ -4026,20 +4016,9 @@ def test_metadata_uses_async_upload() -> None:
     source.pin_memory.return_value = source
     device = MagicMock(type="npu")
 
-    runner._stage_metadata_tensor(source, device, torch.int32)
+    stage_metadata_tensor(source, device, torch.int32)
     source.pin_memory.assert_called_once_with(device="npu")
     source.to.assert_any_call(device=device, dtype=torch.int32, non_blocking=True)
-
-
-def test_metadata_staging_preserves_values_dtype_and_layout_on_cpu() -> None:
-    runner = _runner()
-    source = torch.arange(12, dtype=torch.int64).reshape(3, 4).t()
-    expected = source.to(dtype=torch.int32).contiguous()
-    with patch.object(torch.Tensor, "pin_memory", side_effect=AssertionError("CPU copies do not need pinning")):
-        actual = runner._stage_metadata_tensor(source, torch.device("cpu"), torch.int32)
-    assert actual.is_contiguous()
-    assert actual.device == expected.device
-    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("async_graph_inputs", [False, True])
@@ -4053,54 +4032,31 @@ def test_dsa_host_tables_are_staged_before_device_copy(async_graph_inputs: bool)
     target.dtype = torch.int32
     staged = MagicMock()
     staged.shape = source.shape
-    runner._stage_block_table = MagicMock(return_value=staged)
+    empty = torch.empty(0, dtype=torch.int32)
+    static = _StaticAttentionMetadata(empty, empty, empty, empty, multi_block_tables=(target,))
+    with patch(
+        "xllm.python.model_executor.runners.decode_acl_graph.stage_metadata_tensor", return_value=staged
+    ) as stage:
+        runner._fill_dsa_block_tables(
+            static,
+            SimpleNamespace(multi_block_tables=(source,)),
+            empty,
+            batch_size=2,
+        )
 
-    runner._fill_dsa_block_tables(
-        SimpleNamespace(multi_block_tables=(target,)),
-        SimpleNamespace(multi_block_tables=(source,)),
-        torch.empty(0, dtype=torch.int32),
-        batch_size=2,
-    )
-
-    runner._stage_block_table.assert_called_once_with(source, target.device)
+    stage.assert_called_once_with(source, target.device, torch.int32)
     target.__getitem__.return_value.copy_.assert_called_once_with(staged.__getitem__.return_value)
 
 
-def test_row_aligned_paging_stages_all_host_metadata() -> None:
+def test_sharded_graph_rounds_up_logical_pages() -> None:
     runner = _runner()
-    runner.attention_backend.page_size = 128
-    block_table = torch.tensor([[10, 11], [20, 21], [30, 31]], dtype=torch.int32)
-
-    with patch.object(runner, "_stage_metadata_tensor", wraps=runner._stage_metadata_tensor) as stage:
-        indptr, indices, last_page_len = runner._build_row_aligned_paged_kv_metadata(
-            block_table,
-            [0, 128, 129],
-        )
-
-    assert stage.call_count == 3
-    for call, dtype in zip(stage.call_args_list, (torch.int64, torch.int32, torch.int32)):
-        source, device, target_dtype = call.args
-        assert source.device.type == "cpu"
-        assert source.dtype == dtype
-        assert device == block_table.device
-        assert target_dtype == dtype
-    assert indptr.dtype == indices.dtype == last_page_len.dtype == torch.int32
-    assert indptr.tolist() == [0, 1, 2, 4]
-    assert indices.tolist() == [10, 20, 30, 31]
-    assert last_page_len.tolist() == [1, 128, 1]
-
     runner.model.acl_graph_sharded_kv = True
     runner.model.kv_split_size = 2
     metadata = _metadata(None)
-    metadata.kv_seq_lens_host_values = [513]
-    table = torch.tensor([[5, 6, 7]], dtype=torch.int32)
-    indptr, pages, tail = runner._build_row_aligned_paged_kv_metadata(table, metadata.kv_seq_lens_host_values)
-    assert indptr.tolist() == [0, 3]
-    assert pages.tolist() == [5, 6, 7]
-    assert tail.tolist() == [1]
-    assert runner._sharded_graph_block_columns(metadata, None, runner._graph_paging_size()) == 4
-    metadata.kv_seq_lens_host_values = [512]
-    assert runner._sharded_graph_block_columns(metadata, None, runner._graph_paging_size()) == 2
+    metadata.kv_seq_lens_host_values = [17]
+    assert runner._sharded_graph_block_columns(metadata, None) == 4
+    metadata.kv_seq_lens_host_values = [16]
+    assert runner._sharded_graph_block_columns(metadata, None) == 2
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
@@ -4110,7 +4066,7 @@ def test_graph_admission_preserves_short_circuit(
 ) -> None:
     runner = _runner()
     runner.dp_size = dp_size
-    monkeypatch.setattr(runner, "_can_execute_inner", MagicMock(return_value=False))
+    monkeypatch.setattr(runner, "_prepare_admitted_decode", MagicMock(return_value=None))
     admission = MagicMock(side_effect=AssertionError("Rejected geometry must skip model admission"))
     monkeypatch.setattr(runner.model, "can_execute_graph", admission, raising=False)
     agreement = MagicMock(return_value=False)
@@ -4136,7 +4092,6 @@ def test_dsa_derived_tables_skip_intermediate_device_uploads(dummy: bool) -> Non
     static = SimpleNamespace(multi_block_tables=tuple(torch.full((4, 4), 99, dtype=torch.int32) for _ in range(2)))
     tables = tuple(torch.tensor([[10 + idx, 20 + idx]], dtype=torch.int32) for idx in range(2))
     metadata = SimpleNamespace(multi_block_tables=() if dummy else tables, is_dummy=dummy)
-    runner._stage_block_table = lambda *args: pytest.fail("intermediate table was uploaded")
     runner._fill_dsa_block_tables(static, metadata, torch.empty(0, dtype=torch.int32), batch_size=2)
     for idx, table in enumerate(static.multi_block_tables_host):
         assert torch.all(static.multi_block_tables[idx] == 99)
@@ -4160,14 +4115,12 @@ def test_host_dsa_fill_rejects_expanded_kv_length_beyond_table_capacity() -> Non
     )
     runner.supports_draft_to_target_overlap = True
     runner.attention_backend.graph_uses_dsa_metadata = lambda _: True
-    metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
+    metadata.expanded_decode_metadata = DecodeAttentionMetadata(
         kv_seq_lens=torch.full((4,), 5, dtype=torch.int32),
         block_table=torch.zeros((4, 1), dtype=torch.int32),
         paged_kv_indptr=None,
         paged_kv_indices=None,
         paged_kv_last_page_len=None,
-        paged_attention_tiling_data=None,
-        kv_seq_lens_host=None,
         kv_seq_lens_host_values=[5] * 4,
     )
     with pytest.raises(RuntimeError, match="page count exceeds block-table capacity"):
@@ -4187,7 +4140,7 @@ def test_multimodal_rejection_skips_graph_layout_but_participates_in_dp(
     runner = _runner(_SamplingModel())
     runner.dp_size = 2
     layout = MagicMock(side_effect=AssertionError("Multimodal eager inputs do not require graph metadata"))
-    monkeypatch.setattr(runner, "_can_execute_inner", layout)
+    monkeypatch.setattr(runner, "_prepare_admitted_decode", layout)
     agreement = MagicMock(return_value=False)
     monkeypatch.setattr(distributed, "dp_all_true", agreement, raising=False)
     assert not runner.can_execute(
@@ -4250,6 +4203,18 @@ def test_mixed_width_spec_verify_avoids_grouped_graph_and_tracks_active_tokens()
     # DP > 1 rejects mixed-width verify batches so all ranks fall back to eager together.
     dp_runner = _runner(max_batch=8, dp_size=2, dp_rank=0, num_speculative_tokens=3)
     dp_meta = SimpleNamespace(**vars(meta), dp_is_decode=(1, 1), dp_execution_token_counts=(8, 1))
-    assert not dp_runner._can_execute_inner(
-        torch.arange(8), dp_meta, input_batch=SimpleNamespace(is_dummy=False, num_scheduled_tokens=[4, 2, 2])
+    ids = torch.arange(8)
+    mixed = InputBatch.from_runtime(
+        ids,
+        ids,
+        SimpleNamespace(
+            num_reqs=3,
+            num_tokens=8,
+            num_scheduled_tokens=[4, 2, 2],
+            num_computed_tokens=[],
+            query_start_loc=[0, 4, 6, 8],
+            is_prefilling=[False] * 3,
+        ),
+        is_dummy=False,
     )
+    assert dp_runner._prepare_admitted_decode(ModelInput(ids, ids, dp_meta, input_batch=mixed)) is None

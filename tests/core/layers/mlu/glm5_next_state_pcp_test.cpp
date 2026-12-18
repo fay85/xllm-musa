@@ -272,7 +272,7 @@ using RankCheck = ::testing::AssertionResult (*)(Device&,
     const int32_t tokens = lengths[0] + lengths[1];
     AttentionMetadata metadata{};
     metadata.is_chunked_prefill = prefill || verify;
-    metadata.is_spec_verify = verify;
+    metadata.num_speculative_tokens = verify ? lengths[0] - 1 : 0;
     metadata.max_query_len = lengths[0];
     metadata.q_cu_seq_lens =
         torch::tensor(/*data=*/{0, lengths[0], tokens}, ints);
@@ -282,7 +282,7 @@ using RankCheck = ::testing::AssertionResult (*)(Device&,
     params.meta.batch_forward_type = prefill || verify
                                          ? BatchForwardType::CHUNKED_PREFILL
                                          : BatchForwardType::DECODE;
-    params.is_spec_verify = verify;
+    params.meta.num_speculative_tokens = verify ? lengths[0] - 1 : 0;
     params.num_accepted_tokens = torch::ones(/*size=*/{2}, ints);
     const torch::Tensor hidden = random(/*shape=*/{tokens, 128}) / 0.03f;
     const torch::Tensor expected =

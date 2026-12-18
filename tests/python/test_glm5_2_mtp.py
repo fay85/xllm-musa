@@ -40,7 +40,7 @@ def test_optional_rot_is_created_before_loader_snapshot(monkeypatch: pytest.Monk
     monkeypatch.setattr(glm5_2_mtp, "glm52_eplv2_comm_policy", lambda cfg: None)
     monkeypatch.setattr(glm5_2_mtp, "Glm52DecoderLayer", lambda *args, **kwargs: nn.Identity())
     monkeypatch.setattr(glm5_2_mtp, "Glm52YarnRotaryEmbedding", lambda *args, **kwargs: nn.Identity())
-    monkeypatch.setattr(Glm52ForCausalLM, "load_weights", lambda *args, **kwargs: None)
+    monkeypatch.setattr(Glm52ForCausalLM, "_load_weights", lambda *args, **kwargs: None)
     cfg = Glm52Config.from_dict(
         {"hidden_size": 8, "n_layers": 1, "first_k_dense_replace": 0, "indexer_types": ["full"]}
     )
@@ -59,9 +59,8 @@ def test_optional_rot_is_created_before_loader_snapshot(monkeypatch: pytest.Monk
     }
     if has_rot:
         tensors["model.rot.weight"] = torch.full((8, 8), 2.0)
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
-    assert model.model.enable_rot is has_rot
     parameters = dict(model.named_parameters())
     if has_rot:
         assert model.model.rot is not None

@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/framework/model/aux_hidden_capture.h"
-#include "core/framework/speculative/draft_config.h"
 #include "runtime/llm_worker_impl.h"
 
 namespace xllm {
@@ -44,27 +43,6 @@ Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
             return draft;
           }(),
           worker_type) {}
-
-void Eagle3WorkerImpl::apply_target_model_overrides(ModelArgs& args) const {
-  MTPWorkerImpl::apply_target_model_overrides(args);
-#if defined(USE_NPU)
-  if (!args.layers_to_capture().empty()) {
-    return;
-  }
-  std::vector<int32_t> capture_layer_ids;
-  if (options_.draft_model_path().has_value()) {
-    // Eagle3.1 pins capture layers in the draft config. Legacy drafts may
-    // omit the field and use the target's default capture layers.
-    capture_layer_ids = read_capture_layer_ids(*options_.draft_model_path(),
-                                               /*required=*/false);
-  }
-  if (capture_layer_ids.empty()) {
-    capture_layer_ids = AuxHiddenCapture::legacy_default_capture_layer_ids(
-        static_cast<int32_t>(args.n_layers()));
-  }
-  args.layers_to_capture(std::move(capture_layer_ids));
-#endif
-}
 
 int64_t Eagle3WorkerImpl::get_embedding_placeholder_size() const {
   return AuxHiddenCapture::aux_hidden_dim(context_.get_model_args());

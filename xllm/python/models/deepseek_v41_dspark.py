@@ -41,6 +41,7 @@ pre-injected context rows.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
@@ -54,6 +55,7 @@ from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import build_flashcomm1_layout
 from xllm.python.model_executor.forward_context import LayerSynchronizer, get_forward_context
+from xllm.python.model_loader import StateDictLike
 from xllm.python.model_loader.module_loaders import checkpoint_weight_is_quantized
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM, DeepseekV4MoE
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
@@ -181,8 +183,9 @@ class DeepseekV41DSparkConfig(DeepseekV41Config):
     draft_vocab_size: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DeepseekV41DSparkConfig:
-        base = DeepseekV41Config.from_dict(d)
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DeepseekV41DSparkConfig:
+        topology = d if parallel_config is None else parallel_config
+        base = DeepseekV41Config.from_dict(d, topology)
         if "num_speculative_tokens" not in d:
             base.num_speculative_tokens = int(d.get("dspark_block_size", 5))
         markov_rank = d.get("markov_rank")
@@ -448,7 +451,7 @@ class DeepseekV41DSparkModel(nn.Module):
     def _hc_head(self, hidden: torch.Tensor) -> torch.Tensor:
         """Learned hc_head collapse (only for checkpoints that ship one)."""
         assert self.hc_head_fn is not None
-        shape, dtype = hidden.shape, hidden.dtype
+        dtype = hidden.dtype
         flat = hidden.flatten(1).float()
         rsqrt = torch.rsqrt(flat.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
         mixes = torch.nn.functional.linear(flat, self.hc_head_fn) * rsqrt
@@ -512,12 +515,15 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
     # as ``DeepseekV41ForCausalLM`` does for the V4.1 target.
     _load_dsv4_moe_routing = staticmethod(DeepseekV4ForCausalLM._load_dsv4_moe_routing)
 
-    def __init__(self, config: dict) -> None:
-        cfg = DeepseekV41DSparkConfig.from_dict(config)
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
+        cfg = DeepseekV41DSparkConfig.from_dict(config, topology)
         cfg.validate()
-        if int(config.get("cp_size", 1)) != 1:
+        if int(topology.get("cp_size", 1)) != 1:
             raise ValueError("DeepSeek-V4.1 DSpark block attention requires CP=1")
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         quant_mode = _detect_v41_quant_mode(config)
         backbone = DeepseekV41DSparkModel(cfg, dtype, device, quant_mode, config)
@@ -556,23 +562,19 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
 
     # -- weight loading --------------------------------------------------------
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        if tp_size != self.cfg.tp_size:
-            raise ValueError(f"tp_size {tp_size} does not match the configured {self.cfg.tp_size}")
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         # The loader snapshots parameters at construction, so the optional
         # vocabulary head is resolved (and created) first.
         self._prepare_own_lm_head(state_dicts)
         loader = W8A8WeightLoader(
             self,
             state_dicts,
-            tp_size,
-            tp_rank,
             name_aliases=self._head_aliases(),
         )
         self._load_body(loader)
         self._load_dspark_heads(loader)
 
-    def _prepare_own_lm_head(self, state_dicts: list) -> None:
+    def _prepare_own_lm_head(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Create the draft's own lm_head when the checkpoint ships one."""
         head_key = None
         for name in (f"{self._stage_prefix(self._last_stage)}head.weight", "head.weight"):
@@ -640,6 +642,7 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
             )
             if self.model.lm_head is not None and self.model.lm_head.weight.device.type in ("npu", "privateuseone"):
                 from xllm.python import kernels
+
                 if hasattr(kernels, "format_cast_nz"):
                     self.model.lm_head.weight.data = kernels.format_cast_nz(self.model.lm_head.weight.data)
         # Low-rank markov head and the (bias-less) confidence head stay
@@ -648,6 +651,7 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
         loader.copy_replicated("model.markov_head.markov_w2.weight")
         if self.model.markov_head.markov_w2.weight.device.type in ("npu", "privateuseone"):
             from xllm.python import kernels
+
             if hasattr(kernels, "format_cast_nz"):
                 self.model.markov_head.markov_w2.weight.data = kernels.format_cast_nz(
                     self.model.markov_head.markov_w2.weight.data

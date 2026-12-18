@@ -38,12 +38,16 @@ remains current. C++ supplies scheduling metadata, not top-k tensors.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import torch
 import torch.nn as nn
 
 from xllm.python.layers import ColumnParallelLinear, RMSNorm
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_executor.model_output import ModelOutput
+from xllm.python.model_loader import StateDictLike
 from xllm.python.models.glm5_2 import (
     Glm52Config,
     Glm52DecoderLayer,
@@ -51,18 +55,7 @@ from xllm.python.models.glm5_2 import (
     Glm52YarnRotaryEmbedding,
     glm52_eplv2_comm_policy,
 )
-from xllm.python.models.weight_utils import W8A8WeightLoader
-
-# The exporter renames the appended layer's shared head to
-# ``model.shared_head.*``; the draft body keeps the usual ``model.norm.weight``
-# name, so accept every spelling the checkpoints use.
-_MTP_NORM_ALIASES: dict[str, tuple[str, ...]] = {
-    "model.norm.weight": (
-        "model.norm.weight",
-        "model.final_norm.weight",
-        "model.shared_head.norm.weight",
-    ),
-}
+from xllm.python.models.weight_utils import load_mtp_weights
 
 
 class Glm52MtpModel(nn.Module):
@@ -100,10 +93,7 @@ class Glm52MtpModel(nn.Module):
             dtype=dtype,
             device=device,
         )
-        # Optional linear applied to the carried hidden state (the checkpoint
-        # ships model.rot.weight; when absent the hidden state is used as-is).
         self.rot: ColumnParallelLinear | None = None
-        self.enable_rot = False
         self.enorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.hnorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self._comm_policy = glm52_eplv2_comm_policy(cfg)
@@ -134,7 +124,7 @@ class Glm52MtpModel(nn.Module):
             )
         token_hidden = self.embed_tokens(input_ids)
         carried = token_hidden if input_embedding is None else input_embedding
-        if self.enable_rot:
+        if self.rot is not None:
             carried = self.rot(carried)
         hidden = self.eh_proj(torch.cat((self.enorm(token_hidden), self.hnorm(carried)), dim=-1))
 
@@ -154,72 +144,11 @@ class Glm52MtpModel(nn.Module):
 class Glm52MtpForCausalLM(Glm52ForCausalLM):
     """GLM-5.2/5.3 MTP draft calculator; scheduling stays in the C++ worker."""
 
-    def __init__(self, config: dict) -> None:
-        super().__init__(config, build_model=False)
-        # The exported draft config still carries the *target* metadata
-        # (``indexer_types`` / ``mlp_layer_types`` can be target-length, and
-        # ``index_topk_pattern`` is rewritten to "S" for the native reuse plan).
-        # The draft is a single MoE layer with a full indexer, so pin the layout
-        # instead of inheriting the target's.
+    def _build_model(self, config: Mapping[str, Any]) -> None:
         self.cfg.indexer_types = ["full"] * self.cfg.n_layers
         self.cfg.mlp_layer_types = ["sparse"] * self.cfg.n_layers
         self.cfg.first_k_dense_replace = 0
         self.model = Glm52MtpModel(self.cfg, self.dtype, self.device)
 
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
-        # Optional parameters must exist before the loader snapshots their names.
-        self.model.enable_rot = W8A8WeightLoader.state_dict_has(state_dicts, "rot.weight", src_prefixes=("", "model."))
-        if self.model.enable_rot:
-            self.model.rot = ColumnParallelLinear(
-                self.cfg.hidden_size,
-                self.cfg.hidden_size // self.cfg.tp_size,
-                self.cfg.tp_size,
-                gather_output=True,
-                dtype=self.dtype,
-                device=self.device,
-            )
-        else:
-            self.model.rot = None
-        loader = W8A8WeightLoader(
-            self,
-            state_dicts,
-            self.cfg.tp_size,
-            self.cfg.tp_rank,
-            src_prefixes=("", "model."),
-            name_aliases=_MTP_NORM_ALIASES,
-        )
-        super().load_weights(
-            state_dicts,
-            tp_rank,
-            tp_size,
-            load_lm_head=False,
-            load_embedding=False,
-            loader=loader,
-        )
-
-        def copy_if_present(module_name: str, required: bool = False) -> bool:
-            key = module_name + ".weight"
-            if not loader.has(key):
-                if required:
-                    raise KeyError(f"missing required MTP weight: {key}")
-                return False
-            tensor = loader.load_tensor(key)
-            parameter = self.get_parameter("model." + key)
-            if tensor.shape != parameter.shape and tensor.dim() == 2:
-                tensor = loader.shard(tensor, dim=0)
-            loader.copy_in("model." + key, tensor)
-            return True
-
-        copy_if_present("eh_proj", required=True)
-        copy_if_present("enorm", required=True)
-        copy_if_present("hnorm", required=True)
-        if self.model.enable_rot:
-            copy_if_present("rot", required=True)
-
-
-# Registration is centralised in xllm.python.registry; import there.
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        self._load_weights(load_mtp_weights(self, state_dicts))

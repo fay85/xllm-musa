@@ -15,12 +15,20 @@ limitations under the License.
 
 #pragma once
 
-#include "qwen2_decoder_layer.h"
+#include "core/layers/common/qwen3_attention.h"
+#include "core/layers/qwen2_decoder_layer.h"
 
 namespace xllm {
 namespace layer {
 
-using Qwen3DecoderLayerImpl = Qwen2DecoderLayerImpl;
+class Qwen3DecoderLayerImpl final : public Qwen2DecoderLayerImpl {
+ public:
+  explicit Qwen3DecoderLayerImpl(const ModelContext& context,
+                                 int32_t layer_id = -1)
+      : Qwen2DecoderLayerImpl(context,
+                              layer_id,
+                              std::make_shared<Qwen3AttentionImpl>(context)) {}
+};
 TORCH_MODULE(Qwen3DecoderLayer);
 
 }  // namespace layer

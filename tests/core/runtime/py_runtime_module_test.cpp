@@ -206,7 +206,7 @@ TEST_F(PyRuntimeModuleTest,
       torch::tensor({2}, torch::kInt32);
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   for (bool is_spec_verify : {false, true}) {
-    params.is_spec_verify = is_spec_verify;
+    params.meta.num_speculative_tokens = (is_spec_verify) ? 1 : 0;
     params.embedding.linear_state_read_indices =
         params.embedding.linear_state_indices;
     PyAttentionMetadataView legacy(metadata, params);

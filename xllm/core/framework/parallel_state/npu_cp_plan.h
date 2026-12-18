@@ -23,9 +23,9 @@ limitations under the License.
 namespace xllm {
 
 class ProcessGroup;
-struct ModelInputParams;
+class ModelInputParams;
 struct ParallelInput;
-struct ForwardInput;
+class ForwardInput;
 enum class KvSlotLayout : int8_t;
 namespace npu {
 class GraphPersistentParam;
@@ -74,9 +74,7 @@ struct CpPlanRuntimeConfig {
 // Pre-model mapping from global-real rows to this rank's local-padded rows.
 struct CpInputShardMeta {
   int64_t global_real_token_count = 0;
-  int64_t local_real_token_count = 0;
   int64_t local_padded_token_count = 0;
-  std::vector<int32_t> local_real_seq_lens;
   std::vector<int32_t> local_padded_seq_lens;
   torch::Tensor input_source_indices;
   torch::Tensor input_destination_indices;
@@ -121,12 +119,6 @@ struct CpEpMeta {
   torch::Tensor expert_array;
 };
 
-// Post-model mapping from rank-major gathered rows back to global-real order.
-struct CpOutputMergeMeta {
-  int64_t global_padded_token_count = 0;
-  torch::Tensor output_restore_indices;
-};
-
 // Complete execution plan for one model-side NPU CP forward.
 class NpuCpPlan final {
  public:
@@ -147,12 +139,8 @@ class NpuCpPlan final {
     return static_cast<int64_t>(size()) * local_padded_token_count();
   }
 
-  const CpInputShardMeta& input_shard_meta() const { return input_shard_meta_; }
   const CpAttentionMeta& attention_meta() const { return attention_meta_; }
   const CpEpMeta& cp_ep_meta() const { return cp_ep_meta_; }
-  const CpOutputMergeMeta& output_merge_meta() const {
-    return output_merge_meta_;
-  }
 
   // Build CP plan and localize attention meta after global-meta consumers.
   void prepare(ForwardInput& processed_input,
@@ -195,7 +183,7 @@ class NpuCpPlan final {
   CpInputShardMeta input_shard_meta_;
   CpAttentionMeta attention_meta_;
   CpEpMeta cp_ep_meta_;
-  CpOutputMergeMeta output_merge_meta_;
+  torch::Tensor output_restore_indices_;
 };
 
 }  // namespace xllm

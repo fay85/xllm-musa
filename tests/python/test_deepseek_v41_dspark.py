@@ -228,7 +228,7 @@ def _build_checkpoint(
 
 
 def _load(lm: DeepseekV41DSparkForCausalLM, tensors: dict[str, torch.Tensor]) -> None:
-    lm.load_weights([_FakeStateDict(tensors)], 0, lm.cfg.tp_size)
+    lm.load_weights([_FakeStateDict(tensors)])
 
 
 def _with_patched_forward_context(monkeypatch: pytest.MonkeyPatch, backend) -> None:
@@ -341,7 +341,6 @@ def test_draft_layers_are_pure_swa_and_moe() -> None:
     assert tuple(lm.model.markov_head.markov_w2.weight.shape) == (cfg.vocab_size, cfg.markov_rank)
     assert lm.model.confidence_head is not None
     assert tuple(lm.model.confidence_head.proj.weight.shape) == (1, cfg.hidden_size + cfg.markov_rank)
-    assert lm.has_dspark_confidence_head()
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +582,7 @@ def test_ascend_w8a8_mapping_shards_only_the_projections(
     lm = DeepseekV41DSparkForCausalLM(config)
     assert lm.quant_mode == "ascend"
     tensors = _build_w8a8_checkpoint(cfg)
-    lm.load_weights([_FakeStateDict(tensors)], 0, tp_size)
+    lm.load_weights([_FakeStateDict(tensors)])
 
     hidden = cfg.hidden_size
     for stage in range(cfg.num_draft_layers):
@@ -616,14 +615,6 @@ def test_ascend_w8a8_mapping_shards_only_the_projections(
     )
 
 
-def test_load_weights_rejects_a_mismatched_tp_size() -> None:
-    cfg = DeepseekV41DSparkConfig.from_dict(_config_dict())
-    lm = DeepseekV41DSparkForCausalLM(_config_dict())
-    tensors = _build_checkpoint(cfg, lambda key, shape: torch.randn(shape))
-    with pytest.raises(ValueError, match="tp_size"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 2)
-
-
 def test_ascend_load_fails_fast_on_an_unquantized_projection(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     _write_quant_description(tmp_path, {"mtp.0.main_proj.weight": "W8A8_DYNAMIC"})
     config = _config_dict(model_path=str(tmp_path))
@@ -633,7 +624,7 @@ def test_ascend_load_fails_fast_on_an_unquantized_projection(monkeypatch: pytest
     # A bf16 wq_a would otherwise be cast into the int8 parameter as garbage.
     tensors["mtp.0.attn.wq_a.weight"] = torch.randn(cfg.q_lora_rank, cfg.hidden_size)
     with pytest.raises(ValueError, match="expects int8 weights"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_ascend_load_fails_fast_on_a_missing_quant_scale(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -644,7 +635,7 @@ def test_ascend_load_fails_fast_on_a_missing_quant_scale(monkeypatch: pytest.Mon
     tensors = _build_w8a8_checkpoint(cfg)
     del tensors["mtp.0.main_proj.weight_scale"]
     with pytest.raises(KeyError, match="main_proj.weight_scale"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_ascend_load_implies_a_zero_weight_offset(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -655,7 +646,7 @@ def test_ascend_load_implies_a_zero_weight_offset(monkeypatch: pytest.MonkeyPatc
     lm = DeepseekV41DSparkForCausalLM(config)
     tensors = _build_w8a8_checkpoint(cfg)
     del tensors["mtp.0.main_proj.weight_offset"]
-    lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+    lm.load_weights([_FakeStateDict(tensors)])
     assert lm.model.backbone.main_proj.w8a8 is not None
     assert torch.count_nonzero(lm.model.backbone.main_proj.w8a8.weight_offset) == 0
 
@@ -684,7 +675,7 @@ def test_ascend_main_proj_bf16_when_the_export_declares_float(
     assert lm.model.backbone.main_proj.w8a8 is None
     assert lm.model.backbone.main_proj.linear is not None
     tensors = _build_w8a8_checkpoint(cfg, main_proj_float=True)
-    lm.load_weights([_FakeStateDict(tensors)], 0, tp_size)
+    lm.load_weights([_FakeStateDict(tensors)])
 
     hidden = cfg.hidden_size
     # BF16 path shards the output dim like the W8A8 path did.
@@ -713,7 +704,7 @@ def test_ascend_main_proj_int8_without_a_quant_declaration_fails_fast(
     lm = DeepseekV41DSparkForCausalLM(config)
     tensors = _build_w8a8_checkpoint(cfg)
     with pytest.raises(ValueError, match="mtp.0.main_proj.weight.*int8.*unquantized"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_ascend_main_proj_declared_w8a8_but_exported_bf16_fails_fast(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -727,7 +718,7 @@ def test_ascend_main_proj_declared_w8a8_but_exported_bf16_fails_fast(monkeypatch
     # Mirror the real export's BF16 storage rather than the tiny test dtype.
     tensors["mtp.0.main_proj.weight"] = tensors["mtp.0.main_proj.weight"].to(torch.bfloat16)
     with pytest.raises(ValueError, match="mtp.0.main_proj.weight.*bfloat16.*int8"):
-        lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+        lm.load_weights([_FakeStateDict(tensors)])
 
 
 def test_checkpoint_weight_is_quantized_reads_the_description(tmp_path) -> None:
@@ -879,7 +870,7 @@ def _draft_group_infos() -> list:
     from xllm.python.attention.dsa_metadata import build_cache_specs_v41
 
     cfg = DeepseekV41DSparkConfig.from_dict(_config_dict())
-    _, group_infos = build_cache_specs_v41([0] * cfg.num_draft_layers, [], [], cfg.window_size, cfg.num_draft_layers)
+    _, group_infos = build_cache_specs_v41([0] * cfg.num_draft_layers, [], cfg.window_size, cfg.num_draft_layers)
     return group_infos
 
 
@@ -1340,7 +1331,7 @@ def test_1017_dspark_loads_mixed_attention_without_quant_scales(monkeypatch, tmp
             tensors[prefix + ".weight"] = torch.randn(tensors[prefix + ".weight"].shape)
             del tensors[prefix + ".weight_scale"]
             del tensors[prefix + ".weight_offset"]
-    lm.load_weights([_FakeStateDict(tensors)], 0, tp_size)
+    lm.load_weights([_FakeStateDict(tensors)])
     for stage in range(cfg.num_draft_layers):
         attn = lm.model.backbone.layers[stage].self_attn
         assert isinstance(attn.q_a_proj, torch.nn.Linear)

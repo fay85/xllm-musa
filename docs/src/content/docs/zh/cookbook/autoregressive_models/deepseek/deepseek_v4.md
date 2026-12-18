@@ -233,7 +233,7 @@ conditional_acceptance[i] =
 
 `speculative_num_accepted_tokens_per_pos` 是原始 counter（充分统计量）；逐位置优先看上式的**条件**接受率——“已到第 i 位、这一位能过”的概率。marginal 口径（`… / speculative_num_drafts_total`）因前缀存活偏差、即使 draft 每位一样好也会一路衰减，把 draft 质量和“能否走到”混在一起；条件率隔离每位质量，是选投机深度时该看的。
 
-指标 `speculative_mean_acceptance_length` 是累计 acceptance length：每个 proposal
+累计接受长度是每个 proposal
 序列平均产出的 token 数（接受的草稿 + 1 个 target bonus），即
 `1 + speculative_num_accepted_tokens_total / speculative_num_drafts_total`。
 

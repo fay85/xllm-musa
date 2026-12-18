@@ -31,8 +31,8 @@ limitations under the License.
 #else
 #include "layers/common/fused_moe.h"
 #endif
-#include "common/qwen2_attention.h"
 #include "common/rms_norm.h"
+#include "core/layers/common/qwen3_attention.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -58,7 +58,9 @@ class Qwen3MoeDecoderLayerImpl : public torch::nn::Module {
                         const ModelInputParams& input_params);
 
  private:
-  Qwen2Attention attention_{nullptr};
+  torch::Tensor run_moe(torch::Tensor x, const ModelInputParams& input_params);
+
+  Qwen3Attention attention_{nullptr};
   DenseMLP mlp_{nullptr};
   FusedMoE moe_mlp_{nullptr};
   RMSNorm input_norm_{nullptr};

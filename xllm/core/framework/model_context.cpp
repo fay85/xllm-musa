@@ -89,38 +89,15 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
 #endif
 
 ModelContext ModelContext::with_parallel_args(
-    const ParallelArgs& parallel_args) const {
-#if defined(USE_NPU)
-  ModelContext derived(
-      parallel_args, model_args_, quant_args_, tensor_options_, context_);
-  derived.atb_workspace_ = atb_workspace_;
-#else
-  ModelContext derived(
-      parallel_args, model_args_, quant_args_, tensor_options_);
-#endif
-  derived.model_id_ = model_id_;
-  derived.weight_streaming_config_ = weight_streaming_config_;
-  derived.optimization_config_ = optimization_config_;
-  derived.speculative_runtime_config_ = speculative_runtime_config_;
-  derived.flash_comm1_options_ = flash_comm1_options_;
-  derived.stream_registry_ = stream_registry_;
+    ParallelArgs parallel_args) const {
+  ModelContext derived = *this;
+  derived.parallel_args_ = std::move(parallel_args);
   return derived;
 }
 
-ModelContext ModelContext::with_quant_args(const QuantArgs& quant_args) const {
-#if defined(USE_NPU)
-  ModelContext derived(
-      parallel_args_, model_args_, quant_args, tensor_options_, context_);
-  derived.atb_workspace_ = atb_workspace_;
-#else
-  ModelContext derived(
-      parallel_args_, model_args_, quant_args, tensor_options_);
-#endif
-  derived.model_id_ = model_id_;
-  derived.optimization_config_ = optimization_config_;
-  derived.weight_streaming_config_ = weight_streaming_config_;
-  derived.speculative_runtime_config_ = speculative_runtime_config_;
-  derived.stream_registry_ = stream_registry_;
+ModelContext ModelContext::with_quant_args(QuantArgs quant_args) const {
+  ModelContext derived = *this;
+  derived.quant_args_ = std::move(quant_args);
   derived.derive_optimization_config();
   return derived;
 }

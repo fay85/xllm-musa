@@ -81,11 +81,9 @@ class Qwen3_5MtpModel(Qwen3_5Model):
     def load_weights(
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
     ) -> None:
         state = _MtpStateDict(state_dicts)
-        super().load_weights([state], tp_rank, tp_size)
+        super().load_weights([state])
         for name, parameter in (
             ("fc.weight", self.fc.weight),
             ("pre_fc_norm_embedding.weight", self.pre_fc_norm_embedding.weight),

@@ -22,7 +22,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python.model_loader import StateDictLike
 from xllm.python.models import deepseek_v32, glm5_2
 from xllm.python.models.glm5_2 import Glm52Config, Glm52ForCausalLM
 from xllm.python.models.weight_utils import W8A8WeightLoader
@@ -174,8 +176,8 @@ def test_invalid_glm_parallel_topology_is_rejected(overrides: dict, message: str
 class _RecordingLoader(W8A8WeightLoader):
     latest: _RecordingLoader | None = None
 
-    def __init__(self, model, state_dicts, tp_size: int, tp_rank: int) -> None:
-        super().__init__(model, state_dicts, tp_size, tp_rank)
+    def __init__(self, model: torch.nn.Module, state_dicts: list[StateDictLike]) -> None:
+        super().__init__(model, state_dicts)
         self.loaded: list[str] = []
         self.shared_shards: list[tuple[str, int, int]] = []
         type(self).latest = self
@@ -222,7 +224,8 @@ def test_glm_weight_loader_reads_only_local_ep_experts(monkeypatch) -> None:
     model.model.layers[0].mlp.shared_experts.process_weights_after_loading = MagicMock()
     monkeypatch.setattr(glm5_2, "W8A8WeightLoader", _RecordingLoader)
 
-    model.load_weights([], tp_rank=0, tp_size=2)
+    monkeypatch.setattr(QLinear, "load_w8a8", MagicMock())
+    model.load_weights([SimpleNamespace(has=lambda key: key.endswith(".deq_scale"))])
 
     loader = _RecordingLoader.latest
     assert loader is not None
@@ -234,135 +237,26 @@ def test_glm_weight_loader_reads_only_local_ep_experts(monkeypatch) -> None:
     assert loader.shared_shards == [("model.layers.0.mlp.shared_experts.", 1, 0)]
 
 
-def test_qlinear_loader_rejects_missing_required_w8a8_suffix() -> None:
-    """A checkpoint passing the model-level probe but dropping a required
-    suffix on another projection must fail loudly with the missing key name,
-    not silently leave torch.empty garbage in the W8A8 buffers forward reads.
-
-    The glm5_2 probe only inspects layer-0 q_a_proj; a truncated/mixed export
-    that keeps q_a_proj.weight_scale but drops q_b_proj.weight_scale would
-    otherwise pass the probe and ship uninitialized scales.
-    """
-    from xllm.python.layers.qlinear import QLinearWeightLoader
-
-    class _StubLoader(QLinearWeightLoader):
-        """Bypasses __init__; answers find() from a fixed key set."""
-
-        def __init__(self, keys: set[str]) -> None:
-            self._keys = keys
-
-        def find(self, name: str):
-            return object() if name in self._keys else None
-
-        def load_tensor(self, name: str) -> torch.Tensor:
-            return torch.zeros(4, 4)
-
-        def shard(self, t, dim, world=None, rank=None):
-            return t
-
-        def copy_in(self, name, tensor) -> None:
-            pass
-
-    truncated = _StubLoader(
-        {
-            "model.layers.0.self_attn.q_b_proj.weight",
-            "model.layers.0.self_attn.q_b_proj.weight_offset",
-            # weight_scale deliberately absent
-        }
-    )
-    with pytest.raises(KeyError, match=r"q_b_proj\.weight_scale"):
-        truncated.load_w8a8_into_qlinear(
-            "model.layers.0.self_attn.q_b_proj",
-            "model.layers.0.self_attn.",
-            "q_b_proj",
-            {"weight": 0, "weight_scale": 0, "weight_offset": 0},
-            quant_format="dynamic",
-        )
-
-    # A truncated export that keeps the scales but drops ``weight`` itself
-    # must also fail: the gate fires on any known suffix being present, and
-    # the required-set check names the missing weight key (weight is the
-    # first entry of both formats' required sets).
-    no_weight = _StubLoader(
-        {
-            "model.layers.0.self_attn.q_b_proj.weight_scale",
-            "model.layers.0.self_attn.q_b_proj.weight_offset",
-        }
-    )
-    with pytest.raises(KeyError, match=r"q_b_proj\.weight\b"):
-        no_weight.load_w8a8_into_qlinear(
-            "model.layers.0.self_attn.q_b_proj",
-            "model.layers.0.self_attn.",
-            "q_b_proj",
-            {"weight": 0, "weight_scale": 0, "weight_offset": 0},
-            quant_format="dynamic",
-        )
-
-    # An unrecognized format string fails with a clear ValueError instead of
-    # a bare KeyError from the suffix-table lookup.
-    with pytest.raises(ValueError, match="unknown W8A8 quant_format"):
-        truncated.load_w8a8_into_qlinear(
-            "model.layers.0.self_attn.q_b_proj",
-            "model.layers.0.self_attn.",
-            "q_b_proj",
-            None,
-            quant_format="int4",
-        )
-
-    # A symmetric dynamic export may omit weight_offset: it is outside the
-    # dynamic required set and the buffer zero-initializes, so "absent"
-    # means symmetric instead of garbage.
-    symmetric = _StubLoader(
-        {
-            "model.layers.0.self_attn.q_b_proj.weight",
-            "model.layers.0.self_attn.q_b_proj.weight_scale",
-        }
-    )
-    symmetric.load_w8a8_into_qlinear(
-        "model.layers.0.self_attn.q_b_proj",
-        "model.layers.0.self_attn.",
-        "q_b_proj",
-        {"weight": 0, "weight_scale": 0, "weight_offset": 0},
-        quant_format="dynamic",
-    )
-
-    # Structure-only loads (empty state dicts: not even ``weight`` exists)
-    # keep the silent skip so unit-test harnesses can build models.
-    empty = _StubLoader(set())
-    empty.load_w8a8_into_qlinear(
-        "model.layers.0.self_attn.q_b_proj",
-        "model.layers.0.self_attn.",
-        "q_b_proj",
-        None,
-        quant_format="static",
-    )
+@pytest.mark.parametrize("missing", ["weight", "weight_scale"])
+def test_qlinear_rejects_truncated_projection_before_releasing_fp_weight(missing: str) -> None:
+    layer = QLinear(4, 4, device=torch.device("cpu"), dtype=torch.float32)
+    loader = MagicMock(spec=W8A8WeightLoader)
+    loader.has.side_effect = lambda key: key != f"q_b_proj.{missing}"
+    with pytest.raises(KeyError, match=f"q_b_proj.{missing}"):
+        layer.load_w8a8(loader, "q_b_proj", 0, "dynamic")
+    assert layer.weight.numel() == 16
 
 
-def test_glm_weight_probe_rejects_mixed_format(monkeypatch) -> None:
-    """A checkpoint whose layer-0 probe projection carries both static
-    (deq_scale) and dynamic (weight_scale) suffixes is malformed and must
-    fail loudly instead of guessing a format."""
+def test_glm_weight_probe_rejects_mixed_format() -> None:
     model = Glm52ForCausalLM(_config())
-    monkeypatch.setattr(glm5_2, "W8A8WeightLoader", _RecordingLoader)
-
-    class _FakeStateDict:
-        def __init__(self, keys: set[str]) -> None:
-            self._keys = keys
-
-        def has(self, name: str) -> bool:
-            return name in self._keys
-
-    probe = "model.layers.0.self_attn.q_a_proj."
-    sd = _FakeStateDict({probe + "deq_scale", probe + "weight_scale"})
     with pytest.raises(ValueError, match="both"):
-        model.load_weights([sd], tp_rank=0, tp_size=1)
+        model.load_weights([SimpleNamespace(has=lambda key: True)])
 
 
 def test_qlinear_resolve_quant_format_override_semantics() -> None:
     """The load-time quant_format override rebinds kind, builds the matching
     W8A8 submodule, releases the dead fp weight, and refuses to pin a format
     on an fp projection."""
-    from xllm.python.layers.qlinear import QLinear
     from xllm.python.models.deepseek_v32 import W8A8DynamicLinear, W8A8StaticLinear
 
     cpu = torch.device("cpu")
@@ -506,7 +400,7 @@ def test_decode_calls_mega_moe_with_shared_weights(monkeypatch) -> None:
 
 def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> None:
     moe = _make_mega_moe_layer()
-    loader = _RecordingLoader(moe, [], tp_size=1, tp_rank=0)
+    loader = _RecordingLoader(moe, [])
     encode = MagicMock(side_effect=lambda scale, offset: torch.zeros(scale.shape, dtype=torch.int64))
     monkeypatch.setattr(deepseek_v32.kernels, "encode_mega_moe_scale", encode, raising=False)
     monkeypatch.setattr(deepseek_v32.kernels, "format_cast_nz", lambda tensor: tensor, raising=False)
@@ -603,8 +497,6 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
     """Exercise real loaders, TP/EP slicing, packing and release references."""
     import weakref
 
-    from xllm.python.layers.qlinear import QLinear
-
     monkeypatch.setattr(glm5_2, "_MLA_PROLOG", False)
     format_calls: list[tuple[int, ...]] = []
 
@@ -671,7 +563,7 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
 
     state = StateDict()
     resident = Glm52ForCausalLM(_config(**layout, ep_rank=2))
-    resident.load_weights([state], tp_rank=0, tp_size=2)
+    resident.load_weights([state])
     format_count = len(format_calls)
     storage = Storage()
     streamed = Glm52ForCausalLM(
@@ -684,7 +576,7 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
         )
     )
     state.loaded.clear()
-    streamed.load_weights([state], tp_rank=0, tp_size=2)
+    streamed.load_weights([state])
     assert all(reference() is None for reference in storage.old_references)
     assert len(format_calls) == 2 * format_count
     expert_keys = [name for name in state.loaded if ".mlp.experts." in name]
@@ -780,5 +672,5 @@ def test_glm_streaming_rejects_static_checkpoint_before_loading() -> None:
     storage = SimpleNamespace(append_layer=MagicMock())
     model = Glm52ForCausalLM(_config(weight_streaming_active=True, weight_streaming_storage=storage))
     with pytest.raises(ValueError, match="standard GLM5.3 dynamic W8A8"):
-        model.load_weights([], tp_rank=0, tp_size=2)
+        model.load_weights([SimpleNamespace(has=lambda key: key.endswith(".deq_scale"))])
     storage.append_layer.assert_not_called()

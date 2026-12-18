@@ -198,12 +198,28 @@ int32_t read_mask_token_id(const JsonReader& reader) {
   return mask_token_id;
 }
 
-void configure_block_diffusion_target(
+void configure_target_capture(
     ModelArgs& args,
+    std::string_view algorithm,
     const std::optional<std::string>& draft_model_path) {
-  CHECK(draft_model_path.has_value())
+  if (!SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
+    if (SpeculativeConfig::is_eagle3_algorithm(algorithm) &&
+        args.layers_to_capture().empty()) {
+      auto capture_ids = draft_model_path
+                             ? read_capture_layer_ids(*draft_model_path,
+                                                      /*required=*/false)
+                             : std::vector<int32_t>{};
+      if (capture_ids.empty()) {
+        const int32_t num_layers = static_cast<int32_t>(args.n_layers());
+        capture_ids = {1, num_layers / 2 - 1, num_layers - 4};
+      }
+      args.layers_to_capture(std::move(capture_ids));
+    }
+    return;
+  }
+  CHECK(draft_model_path && !draft_model_path->empty())
       << "block-diffusion speculative decoding requires --draft_model.";
-  std::vector<int32_t> capture_ids = read_capture_layer_ids(*draft_model_path);
+  auto capture_ids = read_capture_layer_ids(*draft_model_path);
   std::unordered_set<int32_t> unique_ids;
   for (const int32_t layer_id : capture_ids) {
     CHECK_GE(layer_id, 0) << "Invalid target capture layer.";

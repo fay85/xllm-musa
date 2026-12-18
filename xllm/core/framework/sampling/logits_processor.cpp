@@ -29,7 +29,7 @@ limitations under the License.
 namespace xllm {
 
 void apply_sampling_penalties(torch::Tensor& logits,
-                              const SamplingParameters& params) {
+                              const SamplingPenalties& params) {
   if (params.frequency_penalties.defined()) {
     const auto counts = params.unique_token_counts;
     const auto penalty =
@@ -264,6 +264,13 @@ torch::Tensor process_logits(torch::Tensor& logits,
     }
   }
 
+  return apply_sampling_mask(
+      sample_logits, effective_filter_mask, sample_filter_bitmask);
+}
+
+torch::Tensor apply_sampling_mask(torch::Tensor sample_logits,
+                                  const torch::Tensor& effective_filter_mask,
+                                  const torch::Tensor& sample_filter_bitmask) {
   if (sample_filter_bitmask.defined()) {
     apply_token_bitmask_inplace(sample_logits, sample_filter_bitmask);
   } else if (effective_filter_mask.defined()) {

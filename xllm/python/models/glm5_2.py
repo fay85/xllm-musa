@@ -32,6 +32,7 @@ GLM-5.2 structural deltas live here:
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -55,7 +56,7 @@ from xllm.python.layers import (
 )
 from xllm.python.layers.moe import QuantGatedMLP
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy
-from xllm.python.layers.qlinear import QLinear, QLinearWeightLoader
+from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.cp_utils import (
     CpContext,
     cp_gather_kv,
@@ -74,6 +75,7 @@ from xllm.python.model_executor.forward_context import (
     wait_for_layer_weights,
 )
 from xllm.python.model_executor.model_output import ModelOutput
+from xllm.python.model_loader import StateDictLike
 from xllm.python.model_loader.weight_streaming import (
     LayerWeightBinding,
     LayerWeightStorage,
@@ -82,7 +84,7 @@ from xllm.python.model_loader.weight_streaming import (
     apply_weight_references,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.deepseek_v32 import (
     DeepseekYarnRotaryEmbedding as Glm52YarnRotaryEmbedding,
 )
@@ -102,7 +104,6 @@ from xllm.python.models.glm5_2_moe import (
     validate_glm52_ep_config,
     validate_glm52_ep_execution_config,
 )
-from xllm.python.models.glm5_next import _resolve_module
 from xllm.python.models.weight_utils import W8A8WeightLoader, effective_moe_tp, mla_head_split
 
 # aclnnQuantLightningIndexer tiling hard-requires n_heads_q / n_heads_k == 64
@@ -269,13 +270,8 @@ class Glm52Config:
     eplv2_mc2_max_tokens_per_rank: int = 512
 
     @classmethod
-    def from_dict(cls, d: dict) -> Glm52Config:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> Glm52Config:
+        topology = d if parallel_config is None else parallel_config
         rs_raw = d.get("rope_scaling")
         rs = rs_raw if isinstance(rs_raw, dict) else {}
         if not rs:
@@ -300,27 +296,27 @@ class Glm52Config:
                 return default
             return v
 
-        hidden = int(pick("hidden_size", default=6144))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=64))
-        max_pe = int(pick("max_position_embeddings", default=202752))
-        tp_size = int(pick("tp_size", default=1))
-        dp_size = int(pick("dp_size", default=1))
-        cp_size = int(pick("cp_size", default=1))
-        world_size = int(pick("world_size", default=tp_size * dp_size * cp_size))
-        expert_parallel_degree = int(pick("expert_parallel_degree", default=0))
+        hidden = int(pick_config_value(d, "hidden_size", default=6144))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=64))
+        max_pe = int(pick_config_value(d, "max_position_embeddings", default=202752))
+        tp_size = int(pick_config_value(topology, "tp_size", default=1))
+        dp_size = int(pick_config_value(topology, "dp_size", default=1))
+        cp_size = int(pick_config_value(topology, "cp_size", default=1))
+        world_size = int(pick_config_value(topology, "world_size", default=tp_size * dp_size * cp_size))
+        expert_parallel_degree = int(pick_config_value(topology, "expert_parallel_degree", default=0))
         rope_scaling_factor = float(rpick_nz("factor", "rope_scaling_factor", default=1.0))
         original_max = int(rpick_nz("original_max_position_embeddings", default=max_pe))
 
         cfg = cls(
-            model_type=str(pick("model_type", default="glm_moe_dsa")),
+            model_type=str(pick_config_value(d, "model_type", default="glm_moe_dsa")),
             hidden_size=hidden,
-            n_layers=int(pick("n_layers", "num_hidden_layers", default=78)),
+            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=78)),
             n_heads=n_heads,
-            head_dim=int(pick("head_dim", default=hidden // n_heads if n_heads else 0)),
-            intermediate_size=int(pick("intermediate_size", default=12288)),
-            vocab_size=int(pick("vocab_size", default=154880)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-5)),
-            rope_theta=float(pick("rope_theta", default=1.0e6)),
+            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads if n_heads else 0)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=12288)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=154880)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-5)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=1.0e6)),
             max_position_embeddings=max_pe,
             original_max_position_embeddings=original_max,
             rope_scaling_factor=rope_scaling_factor,
@@ -328,57 +324,62 @@ class Glm52Config:
             rope_beta_slow=int(rpick_nz("beta_slow", default=1)),
             rope_mscale=float(rpick_nz("mscale", default=1.0)),
             rope_mscale_all_dim=float(rpick_nz("mscale_all_dim", default=1.0)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=False)),
-            q_lora_rank=int(pick("q_lora_rank", default=2048)),
-            kv_lora_rank=int(pick("kv_lora_rank", default=512)),
-            index_n_heads=int(pick("index_n_heads", default=32)),
-            index_head_dim=int(pick("index_head_dim", default=128)),
-            index_topk=int(pick("index_topk", default=2048)),
-            qk_nope_head_dim=int(pick("qk_nope_head_dim", default=192)),
-            qk_rope_head_dim=int(pick("qk_rope_head_dim", default=64)),
-            qk_head_dim=int(pick("qk_head_dim", default=256)),
-            v_head_dim=int(pick("v_head_dim", default=256)),
-            first_k_dense_replace=int(pick("first_k_dense_replace", default=3)),
-            moe_layer_freq=int(pick("moe_layer_freq", default=1)),
-            n_routed_experts=int(pick("n_routed_experts", "num_local_experts", "num_experts", default=256)),
-            n_shared_experts=int(pick("n_shared_experts", default=1)),
-            num_experts_per_tok=int(pick("num_experts_per_tok", default=8)),
-            n_group=int(pick("n_group", default=1)),
-            topk_group=int(pick("topk_group", default=1)),
-            routed_scaling_factor=float(pick("routed_scaling_factor", default=2.5)),
-            topk_method=str(pick("topk_method", default="noaux_tc")),
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=2048)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
+            q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=2048)),
+            kv_lora_rank=int(pick_config_value(d, "kv_lora_rank", default=512)),
+            index_n_heads=int(pick_config_value(d, "index_n_heads", default=32)),
+            index_head_dim=int(pick_config_value(d, "index_head_dim", default=128)),
+            index_topk=int(pick_config_value(d, "index_topk", default=2048)),
+            qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=192)),
+            qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
+            qk_head_dim=int(pick_config_value(d, "qk_head_dim", default=256)),
+            v_head_dim=int(pick_config_value(d, "v_head_dim", default=256)),
+            first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=3)),
+            moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
+            n_routed_experts=int(
+                pick_config_value(d, "n_routed_experts", "num_local_experts", "num_experts", default=256)
+            ),
+            n_shared_experts=int(pick_config_value(d, "n_shared_experts", default=1)),
+            num_experts_per_tok=int(pick_config_value(d, "num_experts_per_tok", default=8)),
+            n_group=int(pick_config_value(d, "n_group", default=1)),
+            topk_group=int(pick_config_value(d, "topk_group", default=1)),
+            routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
+            topk_method=str(pick_config_value(d, "topk_method", default="noaux_tc")),
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
             tp_size=tp_size,
-            tp_rank=int(pick("tp_rank", default=0)),
-            ep_size=int(pick("ep_size", default=1)),
-            ep_rank=int(pick("ep_rank", default=0)),
+            tp_rank=int(pick_config_value(topology, "tp_rank", default=0)),
+            ep_size=int(pick_config_value(topology, "ep_size", default=1)),
+            ep_rank=int(pick_config_value(topology, "ep_rank", default=0)),
             dp_size=dp_size,
-            dp_rank=int(pick("dp_rank", default=0)),
+            dp_rank=int(pick_config_value(topology, "dp_rank", default=0)),
             cp_size=cp_size,
-            cp_rank=int(pick("cp_rank", default=0)),
-            layerwise_split_size=int(pick("layerwise_split_size", default=1)),
-            layerwise_split_rank=int(pick("layerwise_split_rank", default=0)),
-            moe_tp_size=int(pick("moe_tp_size", default=1)),
-            moe_tp_rank=int(pick("moe_tp_rank", default=0)),
+            cp_rank=int(pick_config_value(topology, "cp_rank", default=0)),
+            layerwise_split_size=int(pick_config_value(topology, "layerwise_split_size", default=1)),
+            layerwise_split_rank=int(pick_config_value(topology, "layerwise_split_rank", default=0)),
+            moe_tp_size=int(pick_config_value(topology, "moe_tp_size", default=1)),
+            moe_tp_rank=int(pick_config_value(topology, "moe_tp_rank", default=0)),
             world_size=world_size,
-            indexer_types=pick("indexer_types", default=None) or None,
-            mlp_layer_types=pick("mlp_layer_types", default=None) or None,
-            index_skip_topk_offset=int(pick("index_skip_topk_offset", default=2)),
-            index_topk_freq=int(pick("index_topk_freq", default=1)),
-            index_topk_pattern=pick("index_topk_pattern", default=None),
-            indexer_rope_interleave=bool(pick("indexer_rope_interleave", default=True)),
-            num_nextn_predict_layers=int(pick("num_nextn_predict_layers", default=0)),
-            index_share_for_mtp_iteration=bool(pick("index_share_for_mtp_iteration", default=False)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
-            enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
+            indexer_types=pick_config_value(d, "indexer_types", default=None) or None,
+            mlp_layer_types=pick_config_value(d, "mlp_layer_types", default=None) or None,
+            index_skip_topk_offset=int(pick_config_value(d, "index_skip_topk_offset", default=2)),
+            index_topk_freq=int(pick_config_value(d, "index_topk_freq", default=1)),
+            index_topk_pattern=pick_config_value(d, "index_topk_pattern", default=None),
+            indexer_rope_interleave=bool(pick_config_value(d, "indexer_rope_interleave", default=True)),
+            num_nextn_predict_layers=int(pick_config_value(d, "num_nextn_predict_layers", default=0)),
+            index_share_for_mtp_iteration=bool(pick_config_value(d, "index_share_for_mtp_iteration", default=False)),
+            layers_to_capture=tuple(
+                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
+            ),
+            enable_mega_moe=bool(pick_config_value(d, "enable_mega_moe", default=False)),
             expert_parallel_degree=expert_parallel_degree,
-            enable_eplb=bool(pick("enable_eplb", default=False)),
-            mega_moe_context=pick("mega_moe_context", default=None),
-            mega_moe_ccl_buffer_size=int(pick("mega_moe_ccl_buffer_size", default=0)),
-            mega_moe_num_max_tokens_per_rank=int(pick("mega_moe_num_max_tokens_per_rank", default=0)),
+            enable_eplb=bool(pick_config_value(d, "enable_eplb", default=False)),
+            mega_moe_context=pick_config_value(d, "mega_moe_context", default=None),
+            mega_moe_ccl_buffer_size=int(pick_config_value(d, "mega_moe_ccl_buffer_size", default=0)),
+            mega_moe_num_max_tokens_per_rank=int(pick_config_value(d, "mega_moe_num_max_tokens_per_rank", default=0)),
             eplv2_mc2_max_tokens_per_rank=int(
-                pick(
+                pick_config_value(
+                    d,
                     "eplv2_mc2_max_tokens_per_rank",
                     default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512") if expert_parallel_degree == 2 else "512",
                 )
@@ -1435,13 +1436,6 @@ class Glm52Model(nn.Module):
         return self.aux_hidden_capture.finalize(hidden, aux_hidden_buffer)
 
 
-def _resolve_qlinear(model: nn.Module, dotted: str) -> QLinear:
-    """Resolve ``dotted`` to the QLinear, reusing GLM-Next's dotted-path walk."""
-    mod = _resolve_module(model, dotted)
-    assert isinstance(mod, QLinear), f"{dotted} is not a QLinear"
-    return mod
-
-
 class Glm52ForCausalLM(PyModelBase):
     """GLM-5.2 causal LM. Registered under ``model_type='glm_moe_dsa'``."""
 
@@ -1450,43 +1444,28 @@ class Glm52ForCausalLM(PyModelBase):
         del config
         return True
 
-    def __init__(self, config: dict, build_model: bool = True) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
-        self.cfg = Glm52Config.from_dict(config)
-        self.cfg.tp_size = int(config.get("tp_size", 1))
-        self.cfg.tp_rank = int(config.get("tp_rank", _tp_rank_from_device(config.get("device", "npu:0"))))
-        self.cfg.ep_size = int(config.get("ep_size", 1))
-        self.cfg.ep_rank = int(config.get("ep_rank", 0))
-        self.cfg.dp_size = int(config.get("dp_size", 1))
-        self.cfg.dp_rank = int(config.get("dp_rank", 0))
-        self.cfg.cp_size = int(config.get("cp_size", 1))
-        self.cfg.cp_rank = int(config.get("cp_rank", 0))
-        self.cfg.layerwise_split_size = int(config.get("layerwise_split_size", 1))
-        self.cfg.layerwise_split_rank = int(config.get("layerwise_split_rank", 0))
-        self.cfg.moe_tp_size = int(config.get("moe_tp_size", 1))
-        self.cfg.moe_tp_rank = int(config.get("moe_tp_rank", 0))
-        self.cfg.world_size = int(config.get("world_size", self.cfg.tp_size * self.cfg.dp_size * self.cfg.cp_size))
+        self.cfg = Glm52Config.from_dict(config, topology)
+        self.cfg.tp_rank = int(topology.get("tp_rank", _tp_rank_from_device(config.get("device", "npu:0"))))
         self.cfg.validate()
         validate_glm52_ep_execution_config(config, self.cfg)
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.dtype = dtype
         self.device = device
-        self.model: Glm52Model | None = None
         self.lm_head: ColumnParallelLinear | None = None
-        active = bool(config.get("weight_streaming_active", False))
+        self._build_model(config)
+
+    def _build_model(self, config: Mapping[str, Any]) -> None:
+        active = config.get("weight_streaming_active", False)
         weight_storage = config.get("weight_streaming_storage") if active else None
-        resident_layers = int(config.get("weight_streaming_resident_prefix_layers", 2))
         if active and weight_storage is None:
             raise ValueError("weight streaming requires the Native storage bridge")
-        if build_model:
-            self._build_model(weight_storage, resident_layers)
-
-    def _build_model(
-        self,
-        weight_storage: LayerWeightStorage | None = None,
-        resident_layers: int = 2,
-    ) -> None:
+        resident_layers = int(config.get("weight_streaming_resident_prefix_layers", 2))
         tp = self.cfg.tp_size
         assert self.cfg.vocab_size % tp == 0
         self.model = Glm52Model(self.cfg, self.dtype, self.device, weight_storage, resident_layers)
@@ -1499,29 +1478,18 @@ class Glm52ForCausalLM(PyModelBase):
             device=self.device,
         )
 
-    def load_weights(
-        self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
-        load_lm_head: bool = True,
-        load_embedding: bool = True,
-        loader: W8A8WeightLoader | None = None,
-    ) -> None:
-        cfg = self.cfg
-        if self.model is None:
-            raise RuntimeError("GLM5.2 model body must be built before loading weights")
-        if loader is None:
-            loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        loader = W8A8WeightLoader(self, state_dicts)
+        self._load_weights(loader)
+        loader.copy_shard("model.embed_tokens.weight", dim=1)
+        loader.copy_shard("lm_head.weight", dim=0)
 
-        # Quant-format probe, decided once from the first attention projection:
-        # internal static exports (GLM-5.2-w8a8) carry q_a_proj.deq_scale, HF
-        # per-channel dynamic exports (GLM-5.3-w8a8) carry
-        # q_a_proj.weight_scale. Every W8A8 projection in the model uses the
-        # same format, so the probe result pins every QLinear's kind. The
-        # dense/shared MLP branch below is always dynamic-layout (both export
-        # flavors ship MLP weight_scale/weight_offset) and does not read the
-        # probe result.
+    def _load_weights(self, loader: W8A8WeightLoader) -> None:
+        storage, resident_layers = (
+            (self.model._weight_storage, self.model._resident_layers)
+            if isinstance(self.model, Glm52Model)
+            else (None, 0)
+        )
         probe = "model.layers.0.self_attn.q_a_proj."
         has_deq_scale = loader.has(probe + "deq_scale")
         has_weight_scale = loader.has(probe + "weight_scale")
@@ -1530,49 +1498,33 @@ class Glm52ForCausalLM(PyModelBase):
                 "glm_moe_dsa q_a_proj carries both deq_scale (internal static "
                 "export) and weight_scale (per-channel dynamic export) suffixes"
             )
-        if not has_deq_scale and not has_weight_scale and len(state_dicts) > 0:
+        if not has_deq_scale and not has_weight_scale:
             raise ValueError(
                 "glm_moe_dsa requires W8A8 projections: neither "
                 "q_a_proj.deq_scale (internal static export) nor "
                 "q_a_proj.weight_scale (per-channel dynamic export) was found"
             )
-        # Empty state dicts (structure-only loads in unit tests) keep the
-        # construction-time static default.
         quant_format = "dynamic" if has_weight_scale else "static"
-        if self.model._weight_storage is not None and quant_format != "dynamic":
+        if storage is not None and quant_format != "dynamic":
             raise ValueError("GLM weight streaming requires standard GLM5.3 dynamic W8A8 projections")
-        q_loader = QLinearWeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
 
-        def load_qlinear(prefix: str, proj: str, shard_dims: dict[str, int] | None) -> None:
-            module = _resolve_qlinear(self, prefix + proj)
-            module.resolve_quant(True, quant_format=quant_format)
-            module.load_w8a8(q_loader, prefix, proj, shard_dims, quant_format=quant_format)
-
-        if load_embedding:
-            loader.copy_shard("model.embed_tokens.weight", dim=1)
-
-        for i in range(cfg.n_layers):
-            layer = self.model.layers[i]
-            if self.model._weight_storage is not None and i >= self.model._resident_layers:
+        for i, layer in enumerate(cast(Sequence[Glm52DecoderLayer], self.model.layers)):
+            if storage is not None and i >= resident_layers:
                 layer.weight_binding().move_for_loading(self.device)
             p = f"model.layers.{i}."
             loader.copy_replicated(p + "input_layernorm.weight")
             loader.copy_replicated(p + "post_attention_layernorm.weight")
             attn = p + "self_attn."
-            load_qlinear(attn, "q_a_proj", None)
+            layer.self_attn.q_a_proj.load_w8a8(loader, attn + "q_a_proj", None, quant_format)
             loader.copy_replicated(attn + "q_a_layernorm.weight")
-            load_qlinear(
-                attn, "q_b_proj", {"weight": 0, "deq_scale": 0, "quant_bias": 0, "weight_scale": 0, "weight_offset": 0}
-            )
-            load_qlinear(attn, "kv_a_proj_with_mqa", None)
+            layer.self_attn.q_b_proj.load_w8a8(loader, attn + "q_b_proj", 0, quant_format)
+            layer.self_attn.kv_a_proj_with_mqa.load_w8a8(loader, attn + "kv_a_proj_with_mqa", None, quant_format)
             loader.copy_replicated(attn + "kv_a_layernorm.weight")
             loader.copy_shard(attn + "kv_b_proj.weight", dim=0)
-            # Row-parallel o_proj shards only the weight (dim 1); the
-            # per-output-channel scale/bias suffixes stay replicated.
-            load_qlinear(attn, "o_proj", {"weight": 1})
-            if not self.model.layers[i].self_attn.is_shared:
+            layer.self_attn.o_proj.load_w8a8(loader, attn + "o_proj", 1, quant_format)
+            if layer.self_attn.indexer is not None:
                 idx = attn + "indexer."
-                load_qlinear(idx, "wq_b", None)
+                layer.self_attn.indexer.wq_b.load_w8a8(loader, idx + "wq_b", None, quant_format)
                 loader.copy_replicated(idx + "wk.weight")
                 loader.copy_replicated(idx + "k_norm.weight")
                 loader.copy_replicated(idx + "k_norm.bias")
@@ -1580,26 +1532,22 @@ class Glm52ForCausalLM(PyModelBase):
             layer.self_attn.process_weights_after_loading()
 
             layer.mlp.load_from_checkpoint(loader, p + "mlp.")
-            if self.model._weight_storage is not None:
+            if storage is not None:
                 # QLinear resolves its modules and expert tensors during load.
                 # Bind only the final, formatted tree, including quant scales.
                 binding = layer.weight_binding()
-                self.model._weight_storage.append_layer(i, binding.tensors())
-                if i >= self.model._resident_layers:
+                storage.append_layer(i, binding.tensors())
+                if i >= resident_layers:
                     binding.release_to_placeholders()
                     layer.self_attn.refresh_weight_aliases()
                     loader.release_layer_tensors(p)
-                    q_loader.release_layer_tensors(p)
                     self.model._weight_bindings[i] = binding
 
         loader.copy_replicated("model.norm.weight")
-        if load_lm_head:
-            loader.copy_shard("lm_head.weight", dim=0)
 
     def _prepare_streamed_layer_references(
         self, layer_id: int, binding: LayerWeightBinding, tensors: list[torch.Tensor]
     ) -> WeightReferences:
-        assert self.model is not None
         references = binding.prepare(tensors)
         # At load time only, install the views to create MLA aliases from the
         # exact Parameter objects that will be used by this binding.
@@ -1614,7 +1562,6 @@ class Glm52ForCausalLM(PyModelBase):
         self, layer_slot_views: dict[int, list[list[torch.Tensor]]]
     ) -> StreamedWeightBindings:
         """Prepare reusable per-(layer, slot) bindings from Native slot views."""
-        assert self.model is not None
         layer_bindings = [
             [self._prepare_streamed_layer_references(layer_id, binding, views) for views in layer_slot_views[layer_id]]
             for layer_id, binding in sorted(self.model._weight_bindings.items())

@@ -18,6 +18,7 @@ import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -40,6 +41,11 @@ from xllm.python.model_executor.sampling_metadata import (
     sample_logits,
 )
 from xllm.python.models.base import PyModelBase
+from xllm.python.models.dspark import (
+    DSparkConfidenceHead,
+    DSparkForCausalLMBase,
+    DSparkMarkovHead,
+)
 from xllm.python.models.dspark_model import DSparkModel
 from xllm.python.pipelines.dspark_pipeline import DSparkExecutionPipeline
 
@@ -1038,3 +1044,101 @@ def test_pipeline_carries_native_tp_sampling_backend(
     assert output.draft_token_ids.tolist() == [[2, 3, 4]]
     assert sampling_runtime.tp_all_gather.call_count == 3
     broadcast.assert_not_called()
+
+
+def _make_dspark_head_model() -> DSparkForCausalLMBase:
+    return DSparkForCausalLMBase(
+        backbone=nn.Identity(),
+        lm_head=None,
+        query_width=2,
+        vocab_size=4,
+        draft_vocab_size=4,
+        markov_rank=2,
+        hidden_size=3,
+        enable_confidence_head=True,
+        confidence_head_with_markov=True,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+
+
+def test_markov_bias_matches_embedding_projection() -> None:
+    head = DSparkMarkovHead(4, 4, 2, torch.float32, torch.device("cpu"))
+    with torch.no_grad():
+        head.markov_w1.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    [1.0, 2.0],
+                    [-1.0, 1.0],
+                ]
+            )
+        )
+        head.markov_w2.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    [1.0, 1.0],
+                    [2.0, -1.0],
+                ]
+            )
+        )
+
+    token_ids = torch.tensor([0, 2])
+    output = head.bias(token_ids)
+
+    expected = head.markov_w1(token_ids) @ head.markov_w2.weight.T
+    torch.testing.assert_close(output, expected)
+
+
+def test_confidence_head_supports_batched_markov_features() -> None:
+    head = DSparkConfidenceHead(3, 2, with_markov=True, device=torch.device("cpu"))
+    with torch.no_grad():
+        head.proj.weight.copy_(torch.tensor([[1.0, -1.0, 0.5, 2.0, -2.0]]))
+        head.proj.bias.copy_(torch.tensor([0.25]))
+    hidden = torch.tensor([[[1.0, 2.0, 3.0], [0.5, 0.0, -1.0]]])
+    markov = torch.tensor([[[0.25, 0.5], [1.0, -1.0]]])
+
+    output = head(hidden, markov)
+
+    expected = torch.sigmoid(head.proj(torch.cat((hidden, markov), dim=-1))).squeeze(-1)
+    torch.testing.assert_close(output, expected)
+
+
+def test_pipeline_owns_dspark_head_parameters() -> None:
+    expected = {
+        "model.markov_head.markov_w1.weight",
+        "model.markov_head.markov_w2.weight",
+        "model.confidence_head.proj.weight",
+        "model.confidence_head.proj.bias",
+    }
+    parameters = dict(_make_dspark_head_model().named_parameters())
+    assert expected <= parameters.keys()
+
+
+@pytest.mark.parametrize("own_head", [False, True])
+@pytest.mark.parametrize("own_embedding", [False, True])
+def test_shared_weights_bind_to_pipeline_components(*, own_head: bool, own_embedding: bool) -> None:
+    draft = _make_dspark_head_model()
+    execution_model = draft.model
+    own_lm_head = nn.Linear(3, 4, bias=False) if own_head else None
+    own_token_embedding = nn.Embedding(4, 3) if own_embedding else None
+    execution_model.lm_head = own_lm_head
+    cast("Any", execution_model.backbone).embed_tokens = own_token_embedding
+
+    source = PyModelBase()
+    source.model = nn.Module()
+    source.model.embed_tokens = nn.Embedding(4, 3)
+    source.lm_head = nn.Linear(3, 4, bias=False)
+    draft.share_lm_head(source)
+    draft.share_embed_tokens(source)
+
+    assert draft.model is execution_model
+    assert draft.get_lm_head() is (own_lm_head if own_head else source.lm_head)
+    assert draft.get_token_embedding() is (own_token_embedding if own_embedding else source.model.embed_tokens)
+    hidden = torch.ones(2, 3)
+    head = execution_model.lm_head
+    assert head is not None
+    torch.testing.assert_close(draft.compute_logits(hidden, None), head(hidden))

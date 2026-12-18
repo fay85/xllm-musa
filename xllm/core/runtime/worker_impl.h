@@ -151,14 +151,12 @@ class WorkerImpl {
                               const std::vector<std::string>& addrs,
                               const std::vector<uint16_t>& ports);
 
-  // P2P link for weight transfer
-  // prepare input for execution
-  virtual ForwardInput prepare_inputs(Batch& batch);
-
   // prepare work before model execution
   virtual void prepare_work_before_execute(const ForwardInput& inputs,
                                            ForwardInput& processed_inputs);
+
   virtual void restore_json_object_states(ForwardInput& input);
+
   // Whether this input's constraint rows are a block-diffusion target
   // verification already expanded to per-position states. Shared by the
   // prepare and restore entries so both judge the same input identically.
@@ -204,18 +202,17 @@ class WorkerImpl {
 
   virtual std::optional<ForwardOutput> step(const ForwardInput& inputs) = 0;
 
-  // Optional no-sync execution hook used by speculative LLM/VLM workers.
-  // Other worker types do not support this execution mode.
-  virtual std::optional<ForwardOutput> execute_no_sync_on_stream(
+  std::optional<ForwardOutput> execute_no_sync_on_stream(
       const ForwardInput& input,
-      Stream& compute_stream);
+      Stream& compute_stream,
+      bool record_ready_event = true);
 
   virtual void process_group_test();
 
   virtual ForwardInput update_input_by_last_step_output(ForwardInput& inputs);
-  void advance_json_object_states(ForwardInput& inputs);
-  void sanitize_json_object_error_inputs(ForwardInput& inputs);
 
+  void advance_json_object_states(ForwardInput& input);
+  void sanitize_json_object_error_inputs(ForwardInput& input);
   // initialize model, cache manager. async call
   virtual folly::SemiFuture<bool> init_model_async(
       const std::string& model_weights_path,
@@ -373,6 +370,19 @@ class WorkerImpl {
   }
 
  protected:
+  enum class ForwardSyncPolicy : int8_t { LEGACY, NO_SYNC };
+  virtual std::optional<ForwardOutput> step_internal(
+      const ForwardInput& input,
+      ForwardSyncPolicy sync_policy,
+      bool record_ready_event);
+
+  static void broadcast_sampled_tokens(torch::Tensor& tokens,
+                                       ProcessGroup* first,
+                                       ProcessGroup* second = nullptr);
+
+#if defined(USE_NPU)
+  void bind_current_atb_stream() const;
+#endif
   virtual const WorkerImpl& cache_layout_worker() const { return *this; }
   virtual CacheBlockCounts allocated_auxiliary_blocks(
       const KVCacheShape& /*shape*/) const {
@@ -404,8 +414,10 @@ class WorkerImpl {
       const ForwardInput& input) const;
   virtual std::optional<ForwardOutput> step_for_schedule_overlap(
       ForwardInput& input);
+
   virtual ForwardInput update_input_by_last_step_output_for_schedule_overlap(
       ForwardInput& input);
+
   void prepare_linear_state_cache(ModelInputParams& params);
   bool owns_recurrent_cache() const;
   // Only used for deepseek chunked prefill ops on npu device
@@ -421,6 +433,7 @@ class WorkerImpl {
   // independent input buffers. Leaf workers keep the default ordering.
   virtual bool can_prepare_without_compute_stream_wait(
       const ForwardInput& input) const;
+
   bool can_skip_npu_graph_decode_sync(
       const ModelInputParams& input_params) const;
 

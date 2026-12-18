@@ -196,22 +196,32 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   return KVCacheShape(draft_capacity, draft_model_args, draft_world_size);
 }
 
+namespace {
+
+runtime::Options target_worker_options(const runtime::Options& options) {
+  runtime::Options target_options = options;
+  target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false)
+      .is_draft_engine(/*is_draft_engine=*/false)
+      .enable_graph_aux_hidden_states(/*enable_graph_aux_hidden_states=*/true);
+  return target_options;
+}
+
+}  // namespace
+
 DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const ParallelArgs& parallel_args,
     const torch::Device& device,
     const runtime::Options& options,
-    const runtime::Options& target_options,
-    WorkerType worker_type,
-    const std::function<std::unique_ptr<LLMWorkerImpl>()>& draft_factory)
+    const std::pair<ParallelArgs, runtime::Options>& draft_config,
+    WorkerType worker_type)
     : SpeculativeWorkerImpl(parallel_args,
                             device,
                             options,
-                            target_options,
-                            worker_type) {
-  CHECK(draft_factory) << "Draft worker factory must not be empty.";
-  draft_impl_ = draft_factory();
-  CHECK(draft_impl_ != nullptr) << "Draft worker factory must return a worker.";
-}
+                            target_worker_options(options),
+                            worker_type),
+      draft_impl_(std::make_unique<LLMWorkerImpl>(draft_config.first,
+                                                  device,
+                                                  draft_config.second)) {}
 
 DraftModelSpecWorkerImpl::~DraftModelSpecWorkerImpl() {
   // Stop the async load threadpool before draft_impl_'s KV cache is freed;
@@ -519,6 +529,18 @@ void DraftModelSpecWorkerImpl::init_embedding_cache(int64_t num_blocks) {
     embedding_cache_->set_placeholder(
         torch::zeros({placeholder_size}, torch::dtype(dtype_).device(device_)));
   }
+}
+
+std::vector<int32_t> DraftModelSpecWorkerImpl::accepted_prefix_lengths(
+    const ModelInputParams& params) const {
+  const auto& embedding = params.embedding;
+  if (!embedding_cache_ || embedding.embedding_ids.empty()) {
+    return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
+  }
+  return embedding_cache_->read_accepted_prefix_lengths(
+      embedding.embedding_ids,
+      embedding.request_ids,
+      options_.num_speculative_tokens() + 1);
 }
 
 bool DraftModelSpecWorkerImpl::allocate_pools(

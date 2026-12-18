@@ -123,7 +123,6 @@ class VLMEngine : public Engine {
   std::vector<uint64_t> forward_input_sizes(
       const std::vector<PreparedForwardInput>& inputs) const;
   [[noreturn]] void abort_execution(const std::string& reason);
-  void setup_workers(const runtime::Options& options);
   void process_group_test();
 
  private:

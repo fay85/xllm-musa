@@ -15,11 +15,21 @@ limitations under the License.
 
 #include "core/layers/qwen2_decoder_layer.h"
 
+#include <utility>
+
 namespace xllm {
 namespace layer {
 
 Qwen2DecoderLayerImpl::Qwen2DecoderLayerImpl(const ModelContext& context,
                                              int32_t layer_id)
+    : Qwen2DecoderLayerImpl(context,
+                            layer_id,
+                            std::make_shared<Qwen2AttentionImpl>(context)) {}
+
+Qwen2DecoderLayerImpl::Qwen2DecoderLayerImpl(
+    const ModelContext& context,
+    int32_t layer_id,
+    std::shared_ptr<Qwen2AttentionImpl> attention)
     : parallel_args_(context.get_parallel_args()) {
   const auto& model_args = context.get_model_args();
   const auto& quant_args = context.get_quant_args();
@@ -28,7 +38,7 @@ Qwen2DecoderLayerImpl::Qwen2DecoderLayerImpl(const ModelContext& context,
       layer_id >= 0 ? "model.layers." + std::to_string(layer_id) + ".mlp" : "";
 
   // Initialize attention layers
-  attention_ = register_module("self_attn", Qwen2Attention(context));
+  attention_ = register_module(/*name=*/"self_attn", std::move(attention));
 
   // Initialize norm layers
   input_norm_ = register_module(

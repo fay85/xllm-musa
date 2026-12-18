@@ -165,7 +165,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     gathered_hidden_states = gather_sequence(hidden_states, *fc1_context);
   }
   const int64_t original_num_tokens = gathered_hidden_states.size(0);
-  const bool use_spec_verify = input_params.is_spec_verify;
+  const bool use_spec_verify = input_params.has_verification_queries();
   const bool is_any_prefill =
       attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
 
@@ -277,8 +277,10 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const int64_t checkpoint_stride = ssm_cache.size(0) / num_slots;
   const std::vector<int32_t>& live_slots =
       input_params.embedding.linear_state_ids;
+  CHECK_EQ(static_cast<int64_t>(live_slots.size()), batch_size)
+      << "linear_state_ids must be sequence-scoped.";
   if (use_spec_verify || !is_any_prefill) {
-    qwen3_5_gdn_internal::check_live_slots(live_slots, batch_size, num_slots);
+    qwen3_5_gdn_internal::check_live_slots(live_slots, num_slots);
     CHECK_EQ(
         static_cast<int64_t>(input_params.linear_state_validity_mask.size()),
         batch_size)
@@ -397,6 +399,21 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     CHECK_EQ(conv_cache.size(1), checkpoint_stride + 2)
         << "MegaGdnPrefill conv history must be R+2.";
 
+    int64_t expected_tokens = 0;
+    for (const int32_t query_length : attn_metadata.q_seq_lens_vec) {
+      CHECK_GT(query_length, 0);
+      CHECK_LE(query_length, sequence_length);
+      expected_tokens += query_length;
+    }
+    const MegaGdnPrefillIndicesCache& indices =
+        qwen3_5_gdn_internal::get_or_build_prefill_indices(
+            attn_metadata,
+            live_slots,
+            input_params.linear_state_validity_mask,
+            input_params.embedding.linear_state_read_ids,
+            checkpoint_stride,
+            num_slots,
+            device);
     torch::Tensor packed_qkv = reshape_qkvz_unpad(
         attn_metadata,
         mixed_qkv.reshape({batch_size * sequence_length, local_conv_dim}));
@@ -411,24 +428,9 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         attn_metadata,
         a.reshape({batch_size * sequence_length, local_value_heads}));
     const int64_t total_tokens = packed_qkv.size(0);
-    int64_t expected_tokens = 0;
-    for (const int32_t query_length : attn_metadata.q_seq_lens_vec) {
-      CHECK_GT(query_length, 0);
-      CHECK_LE(query_length, sequence_length);
-      expected_tokens += query_length;
-    }
     CHECK_EQ(total_tokens, expected_tokens)
         << "packed prefill token count does not match host sequence lengths.";
 
-    const MegaGdnPrefillIndicesCache& indices =
-        qwen3_5_gdn_internal::get_or_build_prefill_indices(
-            attn_metadata,
-            live_slots,
-            input_params.linear_state_validity_mask,
-            input_params.embedding.linear_state_read_ids,
-            checkpoint_stride,
-            num_slots,
-            device);
     xllm::kernel::MegaGdnPrefillParams params;
     params.mixed_qkv = packed_qkv.contiguous();
     params.b = packed_b.view({total_tokens, local_value_heads}).contiguous();

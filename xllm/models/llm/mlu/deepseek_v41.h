@@ -260,7 +260,7 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
         input.enable_graph ? graph_state_->engram_.get() : nullptr);
     std::optional<layer::mlu_v4_cp::DeepseekV4CpContext> cp_context;
     if (cp_size_ > 1 && !input.enable_graph &&
-        !input.use_dflash_proposal_attention && !input.is_spec_verify &&
+        !input.use_dflash_proposal_attention &&
         input.meta.num_speculative_tokens == 0 &&
         input.meta.batch_forward_type.no_decode()) {
       cp_context = prefill_cp_context(
@@ -479,12 +479,13 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
   // Generic verify expands each request into independent decode rows. V4.1
   // compression and Engram need the original contiguous request chunks.
   static bool has_verify_rows(const ModelInputParams& input) {
-    return input.meta.num_speculative_tokens > 0 ||
-           (!input.use_dflash_proposal_attention &&
-            input.meta.batch_forward_type.is_decode() &&
-            input.meta.q_max_seq_len == 1 &&
-            input.execution_batch.num_reqs > 0 &&
-            input.execution_batch.num_tokens > input.execution_batch.num_reqs);
+    return input.meta.q_max_seq_len == 1 &&
+           (input.meta.num_speculative_tokens > 0 ||
+            (!input.use_dflash_proposal_attention &&
+             input.meta.batch_forward_type.is_decode() &&
+             input.execution_batch.num_reqs > 0 &&
+             input.execution_batch.num_tokens >
+                 input.execution_batch.num_reqs));
   }
 
   static ModelInputParams group_verify_input(const ModelInputParams& input) {
@@ -499,7 +500,6 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
     grouped.meta.num_sequences = real + (padding + width - 1) / width;
     grouped.meta.actual_num_sequences = real;
     grouped.meta.q_max_seq_len = 1;
-    grouped.is_spec_verify = true;
     auto& host = grouped.attention.host;
     host.q_seq_lens = prefix;
     host.q_seq_lens.resize(grouped.meta.num_sequences + 1, prefix.back());
@@ -521,6 +521,7 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
     host.kv_seq_lens.resize(grouped.meta.num_sequences + 1,
                             host.kv_seq_lens.back());
     host.q_cu_seq_lens = host.q_seq_lens;
+    grouped.meta.num_speculative_tokens = grouped.meta.q_max_seq_len - 1;
     if (uniform_width) {
       for (auto& entry : grouped.host_block_tables) {
         if (entry.block_type == BlockType::SWA ||

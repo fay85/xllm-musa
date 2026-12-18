@@ -34,6 +34,7 @@ linear / MLP / MoE / YaRN-RoPE / weight-loader primitives from
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Sequence
 
@@ -64,12 +65,13 @@ from xllm.python.model_executor.forward_context import (
     record_layer_event,
     wait_for_layer_load,
 )
+from xllm.python.model_loader import StateDictLike
 from xllm.python.model_loader.module_loaders import (
     load_block_projection_mxfp8,
     load_w8a8_dynamic_projection,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 from xllm.python.models.deepseek_v32 import (
     DeepseekV3MLP,
     DeepseekYarnRotaryEmbedding,
@@ -130,13 +132,6 @@ _DSV4_COMPRESSOR_PARAMETER_ALIASES = {
         "rms_norm.weight",
     ),
 }
-
-
-def _pick(d: dict, *keys: str, default: Any = None) -> Any:
-    for k in keys:
-        if k in d and d[k] is not None:
-            return d[k]
-    return default
 
 
 def _mx_runtime_available() -> bool:
@@ -364,7 +359,8 @@ class DeepseekV4Config:
     num_speculative_tokens: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict) -> DeepseekV4Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DeepseekV4Config:
+        topology = d if parallel_config is None else parallel_config
         rs_raw = d.get("rope_scaling")
         rs = rs_raw if isinstance(rs_raw, dict) else {}
 
@@ -384,21 +380,21 @@ class DeepseekV4Config:
             value = rs.get(nested_key)
             return default if value in (None, 0, 0.0) else value
 
-        n_layers = int(_pick(d, "num_hidden_layers", "n_layers", default=43))
+        n_layers = int(pick_config_value(d, "num_hidden_layers", "n_layers", default=43))
         compress_ratios = [1 if int(ratio) <= 1 else int(ratio) for ratio in d.get("compress_ratios", [])]
         if len(compress_ratios) < n_layers:
             compress_ratios.extend([1] * (n_layers - len(compress_ratios)))
 
         return cls(
-            model_type=_pick(d, "model_type", default="deepseek_v4"),
-            hidden_size=int(_pick(d, "hidden_size", default=4096)),
+            model_type=pick_config_value(d, "model_type", default="deepseek_v4"),
+            hidden_size=int(pick_config_value(d, "hidden_size", default=4096)),
             n_layers=n_layers,
-            n_heads=int(_pick(d, "n_heads", "num_attention_heads", default=64)),
-            head_dim=int(_pick(d, "head_dim", default=512)),
-            vocab_size=int(_pick(d, "vocab_size", default=129280)),
-            rms_norm_eps=float(_pick(d, "rms_norm_eps", default=1e-6)),
-            rope_theta=float(_pick(d, "rope_theta", default=10000.0)),
-            max_position_embeddings=int(_pick(d, "max_position_embeddings", default=1048576)),
+            n_heads=int(pick_config_value(d, "n_heads", "num_attention_heads", default=64)),
+            head_dim=int(pick_config_value(d, "head_dim", default=512)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=129280)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=10000.0)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=1048576)),
             original_max_position_embeddings=int(
                 rope_value(
                     "rope_scaling_original_max_position_embeddings",
@@ -411,51 +407,53 @@ class DeepseekV4Config:
             rope_beta_slow=int(rope_value("beta_slow", "beta_slow", 1, "rope_scaling_beta_slow")),
             rope_mscale=float(rope_value("rope_scaling_attn_factor", "attn_factor", 1.0)),
             rope_mscale_all_dim=1.0,
-            q_lora_rank=int(_pick(d, "q_lora_rank", default=1024)),
-            qk_rope_head_dim=int(_pick(d, "qk_rope_head_dim", default=64)),
-            rope_head_dim=int(_pick(d, "qk_rope_head_dim", default=64)),
-            o_lora_rank=int(_pick(d, "o_lora_rank", default=1024)),
-            o_groups=int(_pick(d, "o_groups", default=8)),
+            q_lora_rank=int(pick_config_value(d, "q_lora_rank", default=1024)),
+            qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
+            rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
+            o_lora_rank=int(pick_config_value(d, "o_lora_rank", default=1024)),
+            o_groups=int(pick_config_value(d, "o_groups", default=8)),
             compress_ratios=compress_ratios,
-            compress_rope_theta=float(_pick(d, "compress_rope_theta", default=160000.0)),
+            compress_rope_theta=float(pick_config_value(d, "compress_rope_theta", default=160000.0)),
             window_size=(
-                int(v) if (v := _pick(d, "window_size", "sliding_window", default=128)) not in (None, -1, 0) else 128
+                int(v)
+                if (v := pick_config_value(d, "window_size", "sliding_window", default=128)) not in (None, -1, 0)
+                else 128
             ),
-            n_activated_experts=int(_pick(d, "n_activated_experts", "num_experts_per_tok", default=6)),
+            n_activated_experts=int(pick_config_value(d, "n_activated_experts", "num_experts_per_tok", default=6)),
             # PyCausalLM reflects the native ModelArgs field as n_hash_layers;
             # direct Hugging Face config dictionaries use num_hash_layers.
-            n_hash_layers=int(_pick(d, "n_hash_layers", "num_hash_layers", default=3)),
-            hc_mult=int(_pick(d, "hc_mult", default=4)),
-            hc_sinkhorn_iters=int(_pick(d, "hc_sinkhorn_iters", default=20)),
-            hc_eps=float(_pick(d, "hc_eps", default=1e-6)),
-            scoring_func=_pick(d, "scoring_func", default="sqrtsoftplus"),
-            scale_fmt=_pick(d, "scale_fmt", default="ue8m0"),
-            index_head_dim=int(_pick(d, "index_head_dim", default=128)),
-            index_n_heads=int(_pick(d, "index_n_heads", default=64)),
-            index_topk=int(_pick(d, "index_topk", default=512)),
-            n_routed_experts=int(_pick(d, "n_routed_experts", default=256)),
-            n_shared_experts=int(_pick(d, "n_shared_experts", default=1)),
-            moe_intermediate_size=int(_pick(d, "moe_intermediate_size", default=2048)),
-            swiglu_limit=float(_pick(d, "swiglu_limit", default=10.0)),
-            first_k_dense_replace=int(_pick(d, "first_k_dense_replace", default=0)),
-            moe_layer_freq=int(_pick(d, "moe_layer_freq", default=1)),
-            norm_topk_prob=bool(_pick(d, "norm_topk_prob", default=True)),
-            routed_scaling_factor=float(_pick(d, "routed_scaling_factor", default=1.5)),
-            topk_method=_pick(d, "topk_method", default="noaux_tc"),
-            n_group=int(_pick(d, "n_group", default=0)),
-            topk_group=int(_pick(d, "topk_group", default=0)),
-            tie_word_embeddings=bool(_pick(d, "tie_word_embeddings", default=False)),
+            n_hash_layers=int(pick_config_value(d, "n_hash_layers", "num_hash_layers", default=3)),
+            hc_mult=int(pick_config_value(d, "hc_mult", default=4)),
+            hc_sinkhorn_iters=int(pick_config_value(d, "hc_sinkhorn_iters", default=20)),
+            hc_eps=float(pick_config_value(d, "hc_eps", default=1e-6)),
+            scoring_func=pick_config_value(d, "scoring_func", default="sqrtsoftplus"),
+            scale_fmt=pick_config_value(d, "scale_fmt", default=cls.scale_fmt),
+            index_head_dim=int(pick_config_value(d, "index_head_dim", default=128)),
+            index_n_heads=int(pick_config_value(d, "index_n_heads", default=64)),
+            index_topk=int(pick_config_value(d, "index_topk", default=512)),
+            n_routed_experts=int(pick_config_value(d, "n_routed_experts", default=256)),
+            n_shared_experts=int(pick_config_value(d, "n_shared_experts", default=1)),
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
+            swiglu_limit=float(pick_config_value(d, "swiglu_limit", default=10.0)),
+            first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=0)),
+            moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
+            routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=1.5)),
+            topk_method=pick_config_value(d, "topk_method", default="noaux_tc"),
+            n_group=int(pick_config_value(d, "n_group", default=0)),
+            topk_group=int(pick_config_value(d, "topk_group", default=0)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
             weight_quant_method=str(d.get("weight_quant_method") or ""),
-            tp_size=int(d.get("tp_size", 1)),
-            tp_rank=int(d.get("tp_rank", _tp_rank_from_device(d.get("device", "npu:0")))),
-            moe_tp_size=int(d.get("moe_tp_size", 1)),
-            moe_tp_rank=int(d.get("moe_tp_rank", 0)),
-            ep_size=int(d.get("ep_size", d.get("tp_size", 1))),
-            ep_rank=int(d.get("ep_rank", d.get("tp_rank", 0))),
-            cp_size=int(d.get("cp_size", 1)),
-            cp_rank=int(d.get("cp_rank", 0)),
-            dp_size=int(d.get("dp_size", 1)),
-            dp_rank=int(d.get("dp_rank", 0)),
+            tp_size=int(topology.get("tp_size", 1)),
+            tp_rank=int(topology.get("tp_rank", _tp_rank_from_device(d.get("device", "npu:0")))),
+            moe_tp_size=int(topology.get("moe_tp_size", 1)),
+            moe_tp_rank=int(topology.get("moe_tp_rank", 0)),
+            ep_size=int(topology.get("ep_size", topology.get("tp_size", 1))),
+            ep_rank=int(topology.get("ep_rank", topology.get("tp_rank", 0))),
+            cp_size=int(topology.get("cp_size", 1)),
+            cp_rank=int(topology.get("cp_rank", 0)),
+            dp_size=int(topology.get("dp_size", 1)),
+            dp_rank=int(topology.get("dp_rank", 0)),
             layers_to_capture=tuple(int(layer_id) for layer_id in d.get("layers_to_capture", [])),
             num_speculative_tokens=int(d.get("num_speculative_tokens", 0)),
         )
@@ -2321,12 +2319,15 @@ class DeepseekV4Model(nn.Module):
 class DeepseekV4ForCausalLM(PyModelBase):
     """DeepSeek-V4 causal LM driven by the C++ PyCausalLM bridge."""
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
-        self.cfg = DeepseekV4Config.from_dict(config)
+        self.cfg = DeepseekV4Config.from_dict(config, topology)
         if self.cfg.uses_mx_formats:
             _require_mx_runtime()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         self.model = DeepseekV4Model(self.cfg, dtype, device)
         tp = self.cfg.tp_size
@@ -2477,18 +2478,13 @@ class DeepseekV4ForCausalLM(PyModelBase):
         )
         return attention, attention_prefix
 
-    def load_weights(self, state_dicts, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         cfg = self.cfg
         loader = W8A8WeightLoader(
             self,
             state_dicts,
-            cfg.tp_size,
-            cfg.tp_rank,
             src_prefixes=("", "model."),
         )
-
-        def _has(name: str) -> bool:
-            return loader.has(name)
 
         # Test doubles build minimal cfg namespaces; the real dataclass always
         # carries the flag, and a missing one reads as the W8A8 default.
@@ -2546,7 +2542,7 @@ class DeepseekV4ForCausalLM(PyModelBase):
                 projection_loader=_projection,
             )
             # Indexer weights (ckpt layers.N.attn.indexer.*).
-            if attn.indexer is not None and _has(attention_prefix + "indexer.wq_b.weight"):
+            if attn.indexer is not None and loader.has(attention_prefix + "indexer.wq_b.weight"):
                 # Indexer wq_b (ReplicatedLinear, not sharded) + weights_proj.
                 _projection(attention_prefix + "indexer.wq_b", pm + "self_attn.indexer.wq_b")
                 loader.copy_in(
@@ -2962,9 +2958,6 @@ class DeepseekV4ForCausalLM(PyModelBase):
         Mirrors C++ FusedMoEImpl::load_experts (fused_moe.cpp:1938+).
         """
 
-        def _has(name: str) -> bool:
-            return loader.has(name)
-
         cfg = self.cfg
         mlp = self.get_submodule(pm + "mlp")
         gate_prefix = _find_checkpoint_prefix(
@@ -3117,10 +3110,10 @@ class DeepseekV4ForCausalLM(PyModelBase):
             w13_scale[local_idx].copy_(s13)
             if is_w4a8:
                 gate_second_key = e + gate_name + ".weight_scale_second"
-                if _has(gate_second_key):
+                if loader.has(gate_second_key):
                     s1_second = loader.load_tensor(gate_second_key)
                     up_second_key = e + up_name + ".weight_scale_second"
-                    if not _has(up_second_key):
+                    if not loader.has(up_second_key):
                         raise KeyError(f"checkpoint tensor not found: {up_second_key}")
                     s3_second = loader.load_tensor(up_second_key)
                     s13_second = _shard_fused(s1_second, s3_second)
@@ -3150,7 +3143,7 @@ class DeepseekV4ForCausalLM(PyModelBase):
             w2_scale[local_idx].copy_(down_scale)
             if is_w4a8:
                 down_second_key = e + down_name + ".weight_scale_second"
-                if _has(down_second_key):
+                if loader.has(down_second_key):
                     s2_second = loader.load_tensor(down_second_key)
                     if tp > 1:
                         s2_second = loader.shard(s2_second, dim=1, world=tp, rank=tp_rank)
@@ -3180,18 +3173,18 @@ class DeepseekV4ForCausalLM(PyModelBase):
                 loader.load_tensor(shared_gate_key),
             )
             mlp.shared_expert_gate_is_loaded = True
-        if _has(se + "gate_proj.weight") or _has(se + "w1.weight"):
+        if loader.has(se + "gate_proj.weight") or loader.has(se + "w1.weight"):
             shared_gate_name, shared_up_name, shared_down_name = _resolve_mlp_projection_names(loader, se)
             se_w1 = loader.load_tensor(se + shared_gate_name + ".weight")
             se_w3 = loader.load_tensor(se + shared_up_name + ".weight")
             se_w13 = _shard_fused(se_w1, se_w3)
             loader.copy_in(pm + "mlp.shared_experts.gate_up_proj.weight", se_w13)
-            if _has(se + shared_gate_name + ".weight_scale"):
+            if loader.has(se + shared_gate_name + ".weight_scale"):
                 s1 = loader.load_tensor(se + shared_gate_name + ".weight_scale")
                 s3 = loader.load_tensor(se + shared_up_name + ".weight_scale")
                 se_s13 = _shard_fused(s1, s3)
                 loader.copy_in(pm + "mlp.shared_experts.gate_up_proj.weight_scale", se_s13[: se_w13.size(0)])
-            if _has(se + shared_gate_name + ".weight_offset"):
+            if loader.has(se + shared_gate_name + ".weight_offset"):
                 o1 = loader.load_tensor(se + shared_gate_name + ".weight_offset")
                 o3 = loader.load_tensor(se + shared_up_name + ".weight_offset")
                 loader.copy_in(
@@ -3201,12 +3194,12 @@ class DeepseekV4ForCausalLM(PyModelBase):
             if tp > 1:
                 se_w2 = loader.shard(se_w2, dim=1, world=tp, rank=tp_rank)
             loader.copy_in(pm + "mlp.shared_experts.down_proj.weight", se_w2)
-            if _has(se + shared_down_name + ".weight_scale"):
+            if loader.has(se + shared_down_name + ".weight_scale"):
                 loader.copy_in(
                     pm + "mlp.shared_experts.down_proj.weight_scale",
                     loader.load_tensor(se + shared_down_name + ".weight_scale"),
                 )
-            if _has(se + shared_down_name + ".weight_offset"):
+            if loader.has(se + shared_down_name + ".weight_offset"):
                 loader.copy_in(
                     pm + "mlp.shared_experts.down_proj.weight_offset",
                     loader.load_tensor(se + shared_down_name + ".weight_offset"),

@@ -156,13 +156,8 @@ bool reads_distinct_state_for(RestoreFamily family,
     case RestoreFamily::kNativeQwenDirectRead:
       return true;
     case RestoreFamily::kPythonGlm5Next:
-      // Mirrors the python-model branch of the worker predicate
-      // (worker_impl.cpp, prepare_linear_state_cache):
-      //   is_python_model && is_glm5_next_target_model(args) &&
-      //   params.meta.batch_forward_type.no_decode() && !params.is_spec_verify
-      // (the python model impl is pinned by the fixture's ModelConfig).
       return params.meta.batch_forward_type.no_decode() &&
-             !params.is_spec_verify;
+             !params.has_verification_queries();
   }
   return false;
 }
@@ -259,15 +254,9 @@ class LifecycleWorker final : public LLMWorkerImpl {
     return snapshot;
   }
 
-  std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const ForwardInput& input,
-      Stream& compute_stream) override {
-    auto stream_guard = compute_stream.set_stream_guard();
-    CHECK(compute_stream.wait_event(input.metadata_ready_event));
-    // Capture the validity mask as seen by the batch's execute: under overlap
-    // the deferred restore inside step_for_schedule_overlap has already run
-    // by this point, so a marked mask here proves the restore executed inside
-    // the step task rather than after it.
+  std::optional<ForwardOutput> step_internal(const ForwardInput& input,
+                                             ForwardSyncPolicy,
+                                             bool) override {
     masks_at_execute_entry_.push_back(
         input.input_params.linear_state_validity_mask);
     snapshots_.push_back(clone_states(states_));
@@ -333,7 +322,7 @@ class LinearStateLifecycleTestBase {
     input.input_params.meta.num_sequences = rows;
     input.input_params.meta.q_max_seq_len = 1;
     input.input_params.meta.batch_forward_type = forward_type;
-    input.input_params.is_spec_verify = is_spec_verify;
+    input.input_params.meta.num_speculative_tokens = (is_spec_verify) ? 1 : 0;
     input.input_params.attention.host.q_seq_lens.reserve(rows + 1);
     for (int32_t row = 0; row <= rows; ++row) {
       input.input_params.attention.host.q_seq_lens.push_back(row);
@@ -425,7 +414,9 @@ TEST_P(NpuLinearStateLifecycleTest, PreservesReusedColdSlots) {
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreparesMixedRows) {
-  ForwardInput input = prepare({1, 2, 3, 5}, {4, 2, 3, 5}, {0, 512, 0, 0});
+  ForwardInput input = prepare(/*write_ids=*/{1, 2, 3, 5},
+                               /*read_ids=*/{4, 2, 3, 5},
+                               /*cached_tokens=*/{0, 512, 0, 0});
   run(input, {1, 1, 0, 0});
   verify();
 }
@@ -456,38 +447,48 @@ TEST_P(NpuLinearStateLifecycleTest, PreparesRotatingChunksInOrder) {
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesWarmInPlaceState) {
-  ForwardInput input = prepare({2}, {2}, {2046}, BatchForwardType::DECODE);
+  ForwardInput input = prepare(/*write_ids=*/{2},
+                               /*read_ids=*/{2},
+                               /*cached_tokens=*/{2046},
+                               /*forward_type=*/BatchForwardType::DECODE);
   run(input, {1});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, RotatesDecodeSlots) {
-  ForwardInput input = prepare({2}, {1}, {2050}, BatchForwardType::DECODE);
+  ForwardInput input = prepare(/*write_ids=*/{2},
+                               /*read_ids=*/{1},
+                               /*cached_tokens=*/{2050},
+                               /*forward_type=*/BatchForwardType::DECODE);
   run(input, {1});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesPaddingSlot) {
-  ForwardInput input = prepare({2, 0}, {2, 0}, {0, 128});
+  ForwardInput input = prepare(
+      /*write_ids=*/{2, 0}, /*read_ids=*/{2, 0}, /*cached_tokens=*/{0, 128});
   run(input, {0, 0});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, DefaultsMissingReadIdsToWriteIds) {
-  ForwardInput input = prepare({2}, {}, {128});
+  ForwardInput input = prepare(/*write_ids=*/{2}, {}, /*cached_tokens=*/{128});
   run(input, {1});
   verify();
 }
 
 TEST_P(NpuLinearStateLifecycleTest, PreservesColdSlotsDuringPrepare) {
-  ForwardInput first = prepare({2}, {2}, {0});
+  ForwardInput first =
+      prepare(/*write_ids=*/{2}, /*read_ids=*/{2}, /*cached_tokens=*/{0});
   if (overlap_) {
-    ForwardInput second = prepare({2}, {2}, {0});
+    ForwardInput second =
+        prepare(/*write_ids=*/{2}, /*read_ids=*/{2}, /*cached_tokens=*/{0});
     run(first, {0});
     run(second, {0});
   } else {
     run(first, {0});
-    ForwardInput second = prepare({2}, {2}, {0});
+    ForwardInput second =
+        prepare(/*write_ids=*/{2}, /*read_ids=*/{2}, /*cached_tokens=*/{0});
     run(second, {0});
   }
   verify();
@@ -569,7 +570,10 @@ TEST_P(NpuGlm5NextPythonRestoreTest,
   // Cold rotated prefill row: the glm5_next python backend materializes slot
   // 2's distinct read of slot 1 itself, so the restore may only mark the
   // validity mask (no copy_linear_state_slot).
-  ForwardInput input = prepare({2}, {1}, {0}, BatchForwardType::PREFILL);
+  ForwardInput input = prepare(/*write_ids=*/{2},
+                               /*read_ids=*/{1},
+                               /*cached_tokens=*/{0},
+                               /*forward_type=*/BatchForwardType::PREFILL);
   if (overlap_) {
     // Deferral pin: the prepare path skipped the restore, so the mask still
     // holds the pre-restore warm value (cold row -> 0). If the restore had
@@ -597,20 +601,21 @@ TEST_P(NpuGlm5NextPythonRestoreTest, DecodeRestoreTakesTheCopyPath) {
   // The python glm5_next branch of reads_distinct_state requires
   // no_decode(); a decode batch therefore restores in place (slot copy),
   // exactly like a legacy native model.
-  ForwardInput input = prepare({2}, {1}, {2050}, BatchForwardType::DECODE);
+  ForwardInput input = prepare(/*write_ids=*/{2},
+                               /*read_ids=*/{1},
+                               /*cached_tokens=*/{2050},
+                               /*forward_type=*/BatchForwardType::DECODE);
   run(input, {1});
   verify();
 }
 
 TEST_P(NpuGlm5NextPythonRestoreTest, SpecVerifyPrefillRestoreTakesCopyPath) {
-  // !params.is_spec_verify is the second gate of the python glm5_next
-  // branch: a spec-verify batch typed as chunked prefill must take the copy
-  // path even though no_decode() holds.
-  ForwardInput input = prepare({2},
-                               {1},
-                               {0},
-                               BatchForwardType::CHUNKED_PREFILL,
-                               /*is_spec_verify=*/true);
+  ForwardInput input =
+      prepare(/*write_ids=*/{2},
+              /*read_ids=*/{1},
+              /*cached_tokens=*/{0},
+              /*forward_type=*/BatchForwardType::CHUNKED_PREFILL,
+              /*is_spec_verify=*/true);
   run(input, {1});
   verify();
 }
@@ -620,10 +625,10 @@ TEST_P(NpuGlm5NextPythonRestoreTest,
   // DFlash's inner target has overlap disabled. Its next-target preparation
   // uses wait_for_compute=false before the scheduler confirms the next slots.
   // The old read slot must not overwrite the just-written live state here.
-  ForwardInput input = prepare({2},
-                               {2},
-                               {2050},
-                               BatchForwardType::DECODE,
+  ForwardInput input = prepare(/*write_ids=*/{2},
+                               /*read_ids=*/{2},
+                               /*cached_tokens=*/{2050},
+                               /*forward_type=*/BatchForwardType::DECODE,
                                /*is_spec_verify=*/true);
   run(input, {1});
   verify();

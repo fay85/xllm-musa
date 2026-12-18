@@ -36,7 +36,8 @@ python MTP scheme (``deepseek_v32_mtp.py``):
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 import torch.nn as nn
@@ -81,7 +82,7 @@ class _MtpStateDict:
         return self._state_dict.get_tensor(self._checkpoint_name(name))
 
 
-def _get_mtp_state_dicts(state_dicts: list[StateDictLike], start_layer: int) -> list[StateDictLike]:
+def _get_mtp_state_dicts(state_dicts: Sequence[StateDictLike], start_layer: int) -> list[StateDictLike]:
     if start_layer < 0:
         return state_dicts
     for prefix in (f"model.language_model.layers.{start_layer}.", f"model.layers.{start_layer}."):
@@ -230,17 +231,17 @@ class Glm5NextMtpModel(nn.Module):
 class Glm5NextMtpForCausalLM(Glm5NextForCausalLM):
     """GLM-5.3-Flash MTP draft calculator; scheduling stays in the C++ worker."""
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         # Inherit Glm5NextForCausalLM for its weight-loader helpers
         # (_load_dsa_attn / _load_mlp / ...), but deliberately skip its
         # __init__ (it builds the full 45-layer text model). Mirror the VL
         # composer: initialize nn.Module directly.
         nn.Module.__init__(self)
-        self.cfg = Glm5NextConfig.from_dict(config)
+        self.cfg = Glm5NextConfig.from_dict(config, parallel_config)
         self._mtp_start_layer_idx = int(config.get("mtp_start_layer_idx", -1))
-        self.cfg.tp_size = int(config.get("tp_size", 1))
-        self.cfg.tp_rank = int(config.get("tp_rank", 0))
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cpu"))
         self.dtype = dtype
         self.device = device
@@ -256,10 +257,10 @@ class Glm5NextMtpForCausalLM(Glm5NextForCausalLM):
         )
         self.to(device=device, dtype=dtype)
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load exported keys or a lazy view of the original appended MTP layer."""
         state_dicts = _get_mtp_state_dicts(state_dicts, self._mtp_start_layer_idx)
-        L = QLinearWeightLoader(self, state_dicts, tp_size, tp_rank)
+        L = QLinearWeightLoader(self, state_dicts, self.cfg.tp_size, self.cfg.tp_rank)
         # embed_tokens: HiddenParallelEmbedding — shard the hidden dim.
         L.load_fp("model.embed_tokens.weight", dim=1)
         p = "model.layers.0."

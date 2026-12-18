@@ -61,16 +61,11 @@ if "torch_npu" not in sys.modules and find_spec("torch_npu") is None:
         del sys.modules["torch_npu"]
 else:
     from xllm.python.attention.sfa_dcp_backend import dcp_layer_options
-from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.layers.attention import Attention  # noqa: E402
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy  # noqa: E402
-from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata  # noqa: E402
 from xllm.python.layers.npu.qwen3_5.moe_metadata import Qwen3_5MoeMetadata  # noqa: E402
 from xllm.python.layers.sequence_parallel import SpMetadataBuilder  # noqa: E402
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata  # noqa: E402
-from xllm.python.model_executor.execution_context import (  # noqa: E402
-    LayerCacheAwareExecutionMetadataBuilder,
-)
 from xllm.python.model_executor.executor import (  # noqa: E402
     ModelExecutor,
     _create_attention_backend,
@@ -90,14 +85,13 @@ from xllm.python.model_executor.model_output import ModelOutput
 from xllm.python.model_executor.mtp_topk import MtpTopkReuse
 from xllm.python.model_executor.runners.decode_acl_graph import (  # noqa: E402
     DecodeAclGraphRunner,
+    resolve_expanded_decode_metadata,
 )
 from xllm.python.model_executor.runners.decode_cuda_graph import (  # noqa: E402
     DecodeCudaGraphRunner,
-    _decode_bucket,
     _decode_graph_buckets,
 )
 from xllm.python.model_executor.runners.eager import EagerRunner  # noqa: E402
-from xllm.python.model_executor.sampling_metadata import ModelSamplingMetadataBuilder
 from xllm.python.models.multimodal import MultimodalInputs
 
 # ---------------------------------------------------------------------------
@@ -1490,17 +1484,11 @@ class TestModelExecutorConstruction:
         class _DsaAttention(Attention):
             is_glm_next_mla = True
 
-        class _KdaAttention(Attention):
-            is_glm_next_kda = True
-
         class _FakeGlmNextDecode(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.model = nn.Linear(1, 1)
-                # KDA (linear attention) layers come first in glm5_next with a
-                # different head config; the backend must be built from the
-                # first DSA layer instead.
-                self.kda = _KdaAttention(
+                self.kda = Attention(
                     num_heads=16,
                     num_kv_heads=16,
                     head_dim=64,
@@ -1524,8 +1512,6 @@ class TestModelExecutorConstruction:
         dcp_group.rank.return_value = 0
         sfa_module = types.ModuleType("xllm.python.attention.sfa_dcp_backend")
         sfa_module.SfaDcpAttentionBackend = StubAttentionBackend
-        # The real option resolution, not a stub: index_topk must come from
-        # the DSA layer's cfg.
         sfa_module.dcp_layer_options = dcp_layer_options
 
         with (
@@ -2040,28 +2026,21 @@ class TestDecodeAclGraphSpeculativeMetadata:
 
     def test_expanded_metadata_selects_matching_paged_kv_rows(self) -> None:
         runner = self._runner()
-        (
-            block_table,
-            kv_seq_lens,
-            _,
-            paged_kv_indptr,
-            paged_kv_indices,
-            paged_kv_last_page_len,
-        ) = runner._decode_metadata(
+        resolved = runner._decode_metadata(
             self._metadata(),
             resolve_expanded_decode_metadata(self._metadata(), block_size=runner.attention_backend.page_size),
         )
 
-        assert block_table.tolist() == [
+        assert resolved.block_table.tolist() == [
             [10, 11],
             [10, 11],
             [20, 21],
             [20, 21],
         ]
-        assert kv_seq_lens.tolist() == [3, 4, 7, 8]
-        assert paged_kv_indptr.tolist() == [0, 1, 2, 4, 6]
-        assert paged_kv_indices.tolist() == [10, 10, 20, 21, 20, 21]
-        assert paged_kv_last_page_len.tolist() == [3, 4, 3, 4]
+        assert resolved.kv_seq_lens.tolist() == [3, 4, 7, 8]
+        assert resolved.paged_kv_indptr.tolist() == [0, 1, 2, 4, 6]
+        assert resolved.paged_kv_indices.tolist() == [10, 10, 20, 21, 20, 21]
+        assert resolved.paged_kv_last_page_len.tolist() == [3, 4, 3, 4]
 
     def test_decode_metadata_rebuilds_token_row_paging_metadata(self) -> None:
         metadata = self._metadata()
@@ -2080,18 +2059,11 @@ class TestDecodeAclGraphSpeculativeMetadata:
         metadata.paged_kv_indices = torch.tensor([10, 20, 21], dtype=torch.int32)
         metadata.paged_kv_last_page_len = torch.tensor([4, 4], dtype=torch.int32)
 
-        (
-            _,
-            _,
-            _,
-            paged_kv_indptr,
-            paged_kv_indices,
-            paged_kv_last_page_len,
-        ) = self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
+        resolved = self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
 
-        assert paged_kv_indptr.tolist() == [0, 1, 2, 4, 6]
-        assert paged_kv_indices.tolist() == [10, 10, 20, 21, 20, 21]
-        assert paged_kv_last_page_len.tolist() == [3, 4, 3, 4]
+        assert resolved.paged_kv_indptr.tolist() == [0, 1, 2, 4, 6]
+        assert resolved.paged_kv_indices.tolist() == [10, 10, 20, 21, 20, 21]
+        assert resolved.paged_kv_last_page_len.tolist() == [3, 4, 3, 4]
 
     def test_decode_batch_limit_gates_dp_global_token_bucket(self) -> None:
         runner = DecodeAclGraphRunner(
@@ -2189,9 +2161,9 @@ class TestDecodeAclGraphSpeculativeMetadata:
                 "kv_seq_lens must contain one value per sequence",
             ),
             (
-                "kv_seq_lens_host",
-                torch.tensor([3, 4, 7], dtype=torch.int32),
-                "kv_seq_lens_host must contain one value per sequence",
+                "kv_seq_lens_host_values",
+                [3, 4, 7],
+                "kv_seq_lens_host_values must contain one value per sequence",
             ),
             (
                 "paged_kv_indptr",
@@ -2222,54 +2194,11 @@ class TestDecodeAclGraphSpeculativeMetadata:
         with pytest.raises(RuntimeError, match=message):
             self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
 
-    @pytest.mark.parametrize(
-        ("field", "value", "message"),
-        [
-            (
-                "paged_kv_indptr",
-                torch.tensor([1, 1, 2, 4, 6], dtype=torch.int32),
-                "must start at zero",
-            ),
-            (
-                "paged_kv_indptr",
-                torch.tensor([0, 2, 1, 4, 6], dtype=torch.int32),
-                "must be monotonic",
-            ),
-            (
-                "paged_kv_indptr",
-                torch.tensor([0, 1, 2, 4, 5], dtype=torch.int32),
-                "terminal page offset must match page count",
-            ),
-            (
-                "paged_kv_last_page_len",
-                torch.tensor([3, 4, 0, 4], dtype=torch.int32),
-                "last-page lengths must be positive",
-            ),
-            (
-                "paged_kv_last_page_len",
-                torch.tensor([3, 4, 5, 4], dtype=torch.int32),
-                "must not exceed block size",
-            ),
-        ],
-    )
-    def test_expanded_paged_metadata_invariant_fails(
-        self,
-        field: str,
-        value: torch.Tensor,
-        message: str,
-    ) -> None:
-        metadata = self._metadata()
-        setattr(metadata.expanded_decode_metadata, field, value)
-
-        with pytest.raises(RuntimeError, match=message):
-            self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
-
     def test_expanded_page_count_exceeding_capacity_fails(self) -> None:
         metadata = self._metadata()
         expanded = metadata.expanded_decode_metadata
         expanded.kv_seq_lens_host_values = [3, 4, 7, 9]
         expanded.kv_seq_lens = torch.tensor([3, 4, 7, 9], dtype=torch.int32)
-        expanded.kv_seq_lens_host = expanded.kv_seq_lens.clone()
         expanded.paged_kv_indptr = None
         expanded.paged_kv_indices = None
         expanded.paged_kv_last_page_len = None

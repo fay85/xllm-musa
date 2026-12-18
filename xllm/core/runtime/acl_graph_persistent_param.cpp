@@ -33,10 +33,10 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/speculative/mtp_async_state.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
+#include "core/layers/common/attention_metadata_builder.h"
 #include "core/runtime/decode_graph_bucket.h"
+#include "core/util/seq_lens.h"
 #include "core/util/utils.h"
 
 // ATB includes
@@ -108,14 +108,13 @@ int64_t get_bucketed_decode_graph_token_capacity(
 }
 
 float get_dp_ep_all2all_buffer_factor(int64_t length) {
-  const std::vector<std::pair<int64_t, float>> length_thresholds = {
+  static constexpr std::pair<int64_t, float> length_thresholds[] = {
       {1048576, 1.32f},
       {524288, 1.4f},
       {262144, 1.53f},
       {131072, 1.8f},
       {32768, 3.0f},
-      {8192, 5.2f},
-      {0, 8.0f}};
+      {8192, 5.2f}};
 
   for (const auto& threshold : length_thresholds) {
     if (length >= threshold.first) {
@@ -202,10 +201,8 @@ int64_t infer_actual_batch_size(const ModelInputParams& params) {
 
 bool can_skip_unused_expanded_verify_mask(const ModelInputParams& params,
                                           bool is_hybrid_linear_attention) {
-  return params.is_spec_verify &&
-         params.meta.batch_forward_type.is_chunked_prefill() &&
-         is_hybrid_linear_attention &&
-         params.graph.use_expanded_decode_for_spec_verify_attention;
+  return uses_grouped_speculative_queries(params) &&
+         is_hybrid_linear_attention && params.graph.has_expanded_decode();
 }
 
 bool can_skip_unused_qwen3_5_decode_mask(const ModelInputParams& params,
@@ -220,7 +217,7 @@ bool can_skip_unused_qwen3_5_decode_mask(const ModelInputParams& params,
          options.num_speculative_tokens() == 0 && options.dp_size() == 1 &&
          options.cp_size() == 1 &&
          ParallelConfig::get_instance().kv_split_size_effective() == 1 &&
-         !params.is_spec_verify && params.meta.batch_forward_type.is_decode() &&
+         params.meta.batch_forward_type.is_decode() &&
          params.meta.q_max_seq_len == 1 &&
          KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
          ExecutionConfig::get_instance().enable_fia_decode();
@@ -254,7 +251,6 @@ GraphPersistentParam::GraphPersistentParam(
     const ModelArgs& args,
     const torch::Device& device,
     const runtime::Options& options,
-    bool need_update_attn_mask,
     bool is_hybrid_linear_attention,
     bool supports_mla_graph_kv_bucketing,
     const std::vector<int32_t>& graph_capture_sizes)
@@ -266,7 +262,6 @@ GraphPersistentParam::GraphPersistentParam(
       context_for_plan_(nullptr),
       custom_pa_op_for_plan_(nullptr),
       stream_for_plan_(nullptr),
-      need_update_attn_mask_(need_update_attn_mask),
       is_hybrid_linear_attention_(is_hybrid_linear_attention),
       supports_mla_graph_kv_bucketing_(supports_mla_graph_kv_bucketing) {
   // MLA graph KV bucketing uses a fixed capture plan and does not update the
@@ -350,8 +345,7 @@ GraphPersistentParam::GraphPersistentParam(
   // Block table tensors with maximum possible size
   const int64_t block_size = options.block_size();
   const int64_t max_block_table_len =
-      mtp_async::speculative_verify_block_table_capacity(max_seq_len,
-                                                         block_size);
+      util::verify_block_table_capacity(max_seq_len, block_size);
   persistent_block_tables_ =
       torch::zeros({metadata_capacity, max_block_table_len},
                    torch::dtype(torch::kInt).device(device));
@@ -377,7 +371,7 @@ GraphPersistentParam::GraphPersistentParam(
   // mask is only consumed by decode / spec-verify graphs, so size it by graph
   // token capacity instead of the much larger max_tokens_per_batch prefill
   // budget.
-  if (need_update_attn_mask_) {
+  if (is_hybrid_linear_attention_) {
     persistent_mask_ = torch::zeros({bucketed_max_graph_tokens, max_seq_len},
                                     torch::dtype(dtype).device(device));
     persistent_mask_zero_template_ =
@@ -809,11 +803,9 @@ GraphPersistentParam::update_expanded_spec_decode_attention(
     const ModelInputParams& input_params,
     uint32_t actual_num_tokens,
     uint32_t padded_num_tokens) {
-  CHECK(input_params.is_spec_verify)
-      << "expanded spec decode attention is only for spec verify";
-  CHECK(input_params.meta.batch_forward_type.is_chunked_prefill())
-      << "expanded spec decode attention expects chunked prefill";
-  CHECK(input_params.graph.use_expanded_decode_for_spec_verify_attention)
+  CHECK(uses_grouped_speculative_queries(input_params))
+      << "expanded decode attention requires grouped speculative queries";
+  CHECK(input_params.graph.has_expanded_decode())
       << "MTP worker must prepare expanded spec-verify graph input";
   CHECK(input_params.graph.expanded_kv_seq_lens.defined())
       << "expanded spec-verify kv seq lens must be defined";
@@ -880,51 +872,9 @@ void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
   CHECK(graph_tokens.defined()) << "graph tokens must be defined";
   CHECK_GE(graph_tokens.size(0), static_cast<int64_t>(actual_num_tokens))
       << "graph token override is shorter than actual decode tokens";
-  const auto& draft_tokens = params.graph.spec_verify_draft_token_sources;
-  int64_t spec_width = 0;
-  if (!draft_tokens.empty()) {
-    // The worker can defer token materialization until the graph input copy.
-    // This applies to both operator-owned and legacy attention plans.
-    CHECK(params.is_spec_verify)
-        << "deferred draft tokens require speculative verification, width="
-        << params.meta.q_max_seq_len;
-    CHECK(params.meta.batch_forward_type.is_chunked_prefill())
-        << "deferred draft tokens require chunked-prefill verification, width="
-        << params.meta.q_max_seq_len;
-    CHECK(params.graph.input_tokens_override.defined())
-        << "speculative verify graph update requires token inputs";
-    CHECK_EQ(params.graph.input_tokens_override.dim(), 1)
-        << "speculative verify token inputs must be flat";
-    spec_width = params.meta.q_max_seq_len;
-    CHECK_GT(spec_width, 0) << "speculative verify width must be positive";
-    CHECK_GT(params.meta.num_sequences, 0)
-        << "speculative verify batch size must be positive";
-    CHECK_EQ(params.graph.input_tokens_override.numel(),
-             static_cast<int64_t>(params.meta.num_sequences) * spec_width)
-        << "speculative verify tokens must use compact [batch, width] layout";
-    CHECK_EQ(graph_tokens.numel(), actual_num_tokens)
-        << "speculative verify token count mismatch for width " << spec_width;
-    CHECK_EQ(static_cast<int64_t>(draft_tokens.size()) + 1, spec_width)
-        << "speculative verify width must match one anchor plus the draft "
-           "columns";
-    for (size_t step = 0; step < draft_tokens.size(); ++step) {
-      const torch::Tensor& source = draft_tokens[step];
-      CHECK(source.defined()) << "missing draft token source for step " << step;
-      CHECK_EQ(source.numel(), params.meta.num_sequences)
-          << "draft token source must have one token per sequence, step "
-          << step;
-    }
-  }
-  if (kernel::npu::tilelang::has_spec_verify_token_update_specialization(
-          spec_width)) {
-    kernel::npu::tilelang::spec_verify_token_update(
-        graph_tokens, draft_tokens, persistent_tokens_, spec_width);
-  } else if (actual_num_tokens > 0) {
-    auto graph_input = persistent_tokens_.narrow(0, 0, actual_num_tokens);
-    graph_input.copy_(graph_tokens.narrow(0, 0, actual_num_tokens),
-                      /*non_blocking=*/true);
-    mtp_async::materialize_speculative_verify_tokens(graph_input, draft_tokens);
-  }
+  persistent_tokens_.narrow(/*dim=*/0, /*start=*/0, actual_num_tokens)
+      .copy_(graph_tokens.narrow(/*dim=*/0, /*start=*/0, actual_num_tokens),
+             /*non_blocking=*/true);
   if (padded_num_tokens > actual_num_tokens) {
     zero_tensor_tail(persistent_tokens_,
                      actual_num_tokens,
@@ -939,9 +889,8 @@ void GraphPersistentParam::update_spec_verify_inputs(
     SpecVerifyInputUpdateScope scope) {
   CHECK(params.graph.spec_verify_source_addresses_stable)
       << "speculative verify graph update requires stable source tensors";
-  CHECK(params.is_spec_verify &&
-        params.meta.batch_forward_type.is_chunked_prefill())
-      << "graph input update only supports spec-verify chunked prefill";
+  CHECK(uses_grouped_speculative_queries(params))
+      << "graph input update requires grouped speculative queries";
   const auto& graph_tokens = params.graph.input_tokens_override;
   CHECK_EQ(graph_tokens.dim(), 1);
   const int64_t spec_width = params.meta.q_max_seq_len;
@@ -1027,21 +976,18 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
     bool update_paged_attention_plan) {
   CHECK_GT(padded_num_tokens, 0) << "padded_num_tokens must be > 0";
   const uint32_t actual_num_tokens = tokens.size(0);
-  const bool is_decode = params.meta.batch_forward_type.is_decode();
-  const bool is_chunked_prefill =
-      params.meta.batch_forward_type.is_chunked_prefill();
+  const bool is_grouped_verify = uses_grouped_speculative_queries(params);
+  const bool is_decode = uses_flattened_decode_attention(params);
   const bool is_hybrid_spec_verify_chunked_prefill =
-      params.is_spec_verify && is_chunked_prefill &&
-      is_hybrid_linear_attention_;
+      is_grouped_verify && is_hybrid_linear_attention_;
   CHECK(is_decode || is_hybrid_spec_verify_chunked_prefill)
-      << "ACL graph persistent param only supports decode or hybrid "
-         "spec-verify chunked prefill";
+      << "ACL graph persistent param requires decode or grouped hybrid verify";
   const int64_t decode_tokens =
       is_decode && !options_.is_draft_engine()
           ? static_cast<int64_t>(options_.num_speculative_tokens()) + 1
           : 1;
   int64_t actual_batch_size = infer_actual_batch_size(params);
-  if (is_chunked_prefill && params.meta.num_sequences > 0) {
+  if (is_grouped_verify && params.meta.num_sequences > 0) {
     actual_batch_size = params.meta.num_sequences;
   } else if (is_decode) {
     if (params.meta.num_sequences == 0) {
@@ -1052,11 +998,11 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
   }
   const int32_t q_max_seq_len = std::max<int32_t>(params.meta.q_max_seq_len, 1);
   const int64_t padded_batch_size =
-      is_chunked_prefill
+      is_grouped_verify
           ? (padded_num_tokens + q_max_seq_len - 1) / q_max_seq_len
           : padded_num_tokens;
   const int32_t padding_tail_query_length =
-      is_chunked_prefill
+      is_grouped_verify
           ? static_cast<int32_t>(padded_num_tokens -
                                  (padded_batch_size - 1) * q_max_seq_len)
           : 1;
@@ -1066,7 +1012,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
   const bool is_empty_dp_graph_rank =
       (is_decode ||
        (is_qwen3_5_hybrid_target && is_hybrid_spec_verify_chunked_prefill &&
-        params.graph.use_expanded_decode_for_spec_verify_attention)) &&
+        params.graph.has_expanded_decode())) &&
       params.meta.num_sequences == 0 && actual_num_tokens > 0 &&
       params.parallel.dp_global_token_nums.size() > 1 &&
       params.attention.host.kv_seq_lens.empty() &&
@@ -1076,7 +1022,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
   const int64_t actual_seq_len_rows =
       is_empty_dp_graph_rank
           ? 0
-          : (is_chunked_prefill ? actual_batch_size : actual_num_tokens);
+          : (is_grouped_verify ? actual_batch_size : actual_num_tokens);
 
   // Copy data from input parameters to persistent graph tensors.
   // Schedule-overlap prepare can defer token copy until replay because tokens
@@ -1144,7 +1090,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
     }
   }
   if (padded_batch_size > actual_seq_len_rows) {
-    const int32_t padding_q_len = is_chunked_prefill ? q_max_seq_len : 1;
+    const int32_t padding_q_len = is_grouped_verify ? q_max_seq_len : 1;
     q_seq_lens_
         .slice(/*dim=*/0,
                /*start=*/actual_seq_len_rows,
@@ -1328,7 +1274,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
       synthesize_empty_hybrid_q_cu || synthesize_empty_decode_q_cu;
   if (has_q_cu || synthesize_empty_q_cu) {
     const bool input_has_leading_zero =
-        params.is_spec_verify && use_hybrid_query_start_loc;
+        params.has_verification_queries() && use_hybrid_query_start_loc;
     const int64_t required_q_cu_seq_lens =
         actual_seq_len_rows + (input_has_leading_zero ? 1 : 0);
     if (has_q_cu) {
@@ -1360,7 +1306,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
           is_empty_dp_graph_rank ? 0 : static_cast<int32_t>(actual_num_tokens);
       std::vector<int32_t> padded_q_cu_seq_lens;
       padded_q_cu_seq_lens.reserve(padded_batch_size - actual_seq_len_rows);
-      const int32_t padding_q_len = is_chunked_prefill ? q_max_seq_len : 1;
+      const int32_t padding_q_len = is_grouped_verify ? q_max_seq_len : 1;
       for (int64_t row = actual_seq_len_rows; row < padded_batch_size; ++row) {
         offset += padding_q_len;
         padded_q_cu_seq_lens.emplace_back(offset);
@@ -1383,7 +1329,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
       can_skip_unused_expanded_verify_mask(params,
                                            is_hybrid_linear_attention_) ||
       is_regular_qwen3_5_fia_decode;
-  if (need_update_attn_mask_ && !skip_unused_attention_mask) {
+  if (is_hybrid_linear_attention_ && !skip_unused_attention_mask) {
     if (is_empty_qwen3_5_dp_graph_rank) {
       persistent_mask_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens)
           .zero_();
@@ -1410,13 +1356,13 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
   }
   for (int64_t i = actual_seq_len_rows; i < padded_batch_size; ++i) {
     padded_q_seq_lens_vec[static_cast<size_t>(i)] =
-        is_chunked_prefill ? q_max_seq_len : 1;
+        is_grouped_verify ? q_max_seq_len : 1;
   }
   if (padded_batch_size > actual_seq_len_rows) {
     padded_q_seq_lens_vec.back() = padding_tail_query_length;
   }
   const bool use_expanded_spec_decode_attention =
-      params.graph.use_expanded_decode_for_spec_verify_attention;
+      params.graph.has_expanded_decode();
   if (is_hybrid_spec_verify_chunked_prefill) {
     CHECK(use_expanded_spec_decode_attention)
         << "hybrid spec-verify ACL graph requires expanded "
@@ -1654,7 +1600,7 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
 
     // Keep capture and replay aligned for decode paths without a dense-mask
     // consumer; never retain an incoming mask from a previous batch.
-    if (need_update_attn_mask_ && !skip_unused_attention_mask) {
+    if (is_hybrid_linear_attention_ && !skip_unused_attention_mask) {
       graph_params->graph.attn_mask = persistent_mask(padded_num_tokens);
     } else if (skip_unused_attention_mask) {
       graph_params->graph.attn_mask = torch::Tensor();
@@ -1674,13 +1620,13 @@ std::optional<ModelInputParams> GraphPersistentParam::update(
           static_cast<uint32_t>(padded_batch_size));
     }
     if (use_expanded_spec_decode_attention) {
-      layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-          *graph_params,
-          expanded_kv_seq_lens_.slice(
-              /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens),
-          expanded_block_tables_for_graph(),
-          expanded_kv_seq_lens_vec,
-          options_.block_size());
+      auto& graph = graph_params->graph;
+      graph.expanded_kv_seq_lens = expanded_kv_seq_lens_.slice(
+          /*dim=*/0, /*start=*/0, padded_num_tokens);
+      graph.expanded_block_tables = expanded_block_tables_for_graph();
+      graph.expanded_kv_seq_lens_vec = std::move(expanded_kv_seq_lens_vec);
+      layer::AttentionMetadataBuilder::populate_expanded_layout(
+          graph, options_.block_size());
       graph_params->graph.expanded_tiling_data =
           uses_paged_attention_tiling() ? tiling_data() : torch::Tensor();
     }
@@ -1782,7 +1728,7 @@ void GraphPersistentParam::initialize_paged_attention_plan_context(
 
   atb::customize::CustomPagedAttentionParam pa_op_param;
   // default mask type is UNDEFINED, which means no mask is needed
-  if (need_update_attn_mask_) {
+  if (is_hybrid_linear_attention_) {
     pa_op_param.maskType =
         atb::infer::PagedAttentionParam::MaskType::MASK_TYPE_NORM;
   }
@@ -2006,10 +1952,9 @@ GraphPersistentParam::classify_spec_verify_paged_attention_plan(
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,
     const ModelInputParams& params) {
-  if (!params.graph.use_expanded_decode_for_spec_verify_attention ||
+  if (!params.graph.has_expanded_decode() ||
       !params.graph.expanded_kv_seq_lens.defined() ||
-      !params.graph.expanded_block_tables.defined() ||
-      params.graph.expanded_kv_seq_lens_vec.empty() || !k_cache.defined() ||
+      !params.graph.expanded_block_tables.defined() || !k_cache.defined() ||
       !v_cache.defined() || k_cache.numel() == 0 || v_cache.numel() == 0) {
     return std::nullopt;
   }
@@ -2018,12 +1963,6 @@ GraphPersistentParam::classify_spec_verify_paged_attention_plan(
   if (spec_width <= 0 || num_rows % spec_width != 0) {
     return std::nullopt;
   }
-  if (!kernel::npu::tilelang::
-          has_spec_verify_attention_tiling_update_specialization(
-              spec_width, options_.block_size())) {
-    return std::nullopt;
-  }
-
   ModelInputParams plan_params = params;
   plan_params.meta.num_sequences = static_cast<int32_t>(num_rows);
   plan_params.attention.device.kv_seq_lens = params.graph.expanded_kv_seq_lens;
@@ -2043,13 +1982,11 @@ GraphPersistentParam::classify_spec_verify_paged_attention_plan(
                               plan_params,
                               c10_npu::getCurrentNPUStream().stream(),
                               /*copy_to_device=*/false);
-  return paged_attention_plan_descriptor(num_rows, spec_width);
+  return paged_attention_plan_descriptor(num_rows);
 }
 
 std::optional<PagedAttentionPlanDescriptor>
-GraphPersistentParam::paged_attention_plan_descriptor(
-    int64_t num_rows,
-    int64_t spec_width) const {
+GraphPersistentParam::paged_attention_plan_descriptor(int64_t num_rows) const {
   const auto layout = kernel::npu::parse_custom_paged_attention_tiling_layout(
       paged_attention_tiling_template_);
   if (!layout.has_value() ||
@@ -2057,10 +1994,7 @@ GraphPersistentParam::paged_attention_plan_descriptor(
            .has_value()) {
     return std::nullopt;
   }
-  if (!kernel::npu::tilelang::
-          has_spec_verify_attention_tiling_update_specialization(
-              spec_width, options_.block_size()) ||
-      paged_attention_tiling_template_[0] != static_cast<uint32_t>(num_rows)) {
+  if (paged_attention_tiling_template_[0] != static_cast<uint32_t>(num_rows)) {
     return std::nullopt;
   }
 
@@ -2131,8 +2065,7 @@ void GraphPersistentParam::plan_paged_attention_tiling(
                        static_cast<uint64_t>(head_dim_) * element_size;
 
   atb::VariantPack custom_variantPack;
-  // Conditionally include mask based on need_update_attn_mask_
-  if (need_update_attn_mask_) {
+  if (is_hybrid_linear_attention_) {
     atb::Tensor atb_mask = atb_speed::Utils::AtTensor2Tensor(persistent_mask_);
     custom_variantPack.inTensors = {atb_query,
                                     atb_k_cache,
@@ -2168,7 +2101,7 @@ void GraphPersistentParam::plan_paged_attention_tiling(
   CHECK_GT(tiling_buffer_info.tilingBufferSize, 0)
       << "Tiling buffer size is zero";
 
-  if (input_params.graph.use_expanded_decode_for_spec_verify_attention) {
+  if (input_params.graph.has_expanded_decode()) {
     const size_t word_count =
         static_cast<size_t>(tiling_buffer_info.tilingBufferSize) /
         sizeof(uint32_t);

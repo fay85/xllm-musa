@@ -17,12 +17,34 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <vector>
 
+#include "core/framework/model/model_input_params.h"
+
 namespace xllm {
-struct ModelInputParams;
 struct DSACacheInfo;
 struct DSAGroupInfo;
+
+inline void normalize_dsa_graph_batch(ModelInputParams& params,
+                                      int64_t min_sequences) {
+  const int64_t actual_num_sequences =
+      std::max<int64_t>(params.meta.actual_num_sequences, /*b=*/0);
+  const int64_t padded_num_sequences =
+      params.enable_graph
+          ? std::max({actual_num_sequences,
+                      static_cast<int64_t>(params.meta.num_sequences),
+                      std::max<int64_t>(min_sequences, /*b=*/1)})
+          : std::max<int64_t>(actual_num_sequences, /*b=*/1);
+  for (auto* lengths : {&params.attention.host.kv_seq_lens,
+                        &params.attention.host.q_seq_lens}) {
+    lengths->resize(static_cast<size_t>(padded_num_sequences), /*value=*/0);
+    std::fill(
+        lengths->begin() + actual_num_sequences, lengths->end(), /*value=*/0);
+  }
+  params.meta.num_sequences = static_cast<int32_t>(padded_num_sequences);
+  params.meta.actual_num_sequences = static_cast<int32_t>(actual_num_sequences);
+}
 
 namespace layer {
 
@@ -50,9 +72,7 @@ class DSAMetadataBuilder {
       const torch::Tensor& positions,
       const torch::Tensor& dsa_cos_sin,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
-      const std::vector<DSAGroupInfo>& group_infos,
-      const torch::Tensor& dsa_c4_cos_sin = torch::Tensor(),
-      const torch::Tensor& dsa_c128_cos_sin = torch::Tensor());
+      const std::vector<DSAGroupInfo>& group_infos);
 
  private:
   // Build DSA-specific fields into dsa_metadata.
@@ -60,35 +80,9 @@ class DSAMetadataBuilder {
       const ModelInputParams& params,
       const torch::Tensor& positions,
       const torch::Tensor& dsa_cos_sin,
-      const torch::Tensor& dsa_c4_cos_sin,
-      const torch::Tensor& dsa_c128_cos_sin,
       const std::vector<std::vector<DSACacheInfo>>& caches_info,
       const std::vector<DSAGroupInfo>& group_infos,
       DSAMetadata& dsa_metadata);
-
-  // Step 1: expand block_table to slot array for one manager.
-  static torch::Tensor expand_blocks_to_slots(
-      const torch::Tensor& block_table,
-      const DSAGroupInfo& gi,
-      const std::vector<int32_t>& ctx_lens,
-      int32_t batch_size,
-      int64_t total_tokens);
-
-  // Compute how many slots a single seq needs for this group.
-  static int64_t compute_slot_num(const DSAGroupInfo& gi, int64_t token_len);
-
-  // Step 2: per-group processing.
-  static void process_group(const torch::Tensor& raw_bt,
-                            const DSAGroupInfo& gi,
-                            const std::vector<int32_t>& ctx_lens,
-                            const std::vector<int32_t>& q_lens,
-                            const std::vector<int32_t>& new_cache_slots,
-                            int32_t batch_size,
-                            int64_t total_tokens,
-                            int64_t graph_slot_capacity,
-                            int32_t block_table_capacity_cols,
-                            torch::Tensor& out_bt,
-                            torch::Tensor& out_slots);
 
   static void process_token_group(const torch::Tensor& raw_bt,
                                   int32_t ratio,
@@ -96,7 +90,6 @@ class DSAMetadataBuilder {
                                   const std::vector<int32_t>& ctx_lens,
                                   const std::vector<int32_t>& q_lens,
                                   int32_t batch_size,
-                                  int64_t total_tokens,
                                   int64_t graph_slot_capacity,
                                   int32_t block_table_capacity_cols,
                                   torch::Tensor& out_bt,
@@ -115,13 +108,11 @@ class DSAMetadataBuilder {
 
   // Build actual_seq_lengths_kv and actual_seq_lengths_query.
   static void build_seq_lengths(const ModelInputParams& params,
-                                const torch::Device& target_device,
-                                int32_t batch_size,
+                                const std::vector<int32_t>& q_lens_vec,
                                 DSAMetadata& dsa_metadata);
 
-  // Build input_positions, c4_pad_positions, c128_pad_positions.
-  static void build_positions(const ModelInputParams& params,
-                              int32_t batch_size,
+  static void build_positions(const std::vector<int32_t>& kv_lens,
+                              const std::vector<int32_t>& q_lens,
                               DSAMetadata& dsa_metadata);
 };
 

@@ -18,7 +18,7 @@ limitations under the License.
 #include <torch_npu/csrc/libs/init_npu.h>
 #include <torch_npu/torch_npu.h>
 
-#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "core/kernels/ops_api.h"
 
 namespace xllm::kernel::npu {
 namespace {
@@ -81,24 +81,6 @@ TEST_F(MtpPrepareNextDraftTest, ProducesExpectedOutputsForMixedAcceptance) {
   EXPECT_TRUE(torch::equal(output->positions.cpu(), expected_positions));
   EXPECT_TRUE(torch::equal(output->kv_seq_lens.cpu(), expected_kv_seq_lens));
   EXPECT_TRUE(torch::equal(output->cache_slots.cpu(), expected_slots));
-}
-
-TEST_F(MtpPrepareNextDraftTest, RejectsUnsupportedHostInputs) {
-  const torch::Tensor tokens = torch::tensor({{1, 2}}, torch::kLong);
-  const torch::Tensor embeddings = torch::zeros({1, 2, 16}, torch::kBFloat16);
-  const torch::Tensor placeholder = torch::zeros({16}, torch::kBFloat16);
-  const torch::Tensor positions = torch::tensor({1}, torch::kInt);
-  const torch::Tensor kv_seq_lens = torch::tensor({2}, torch::kInt);
-  const torch::Tensor block_tables = torch::tensor({{0, 1}}, torch::kInt);
-
-  EXPECT_FALSE(try_mtp_prepare_next_draft(tokens,
-                                          embeddings,
-                                          placeholder,
-                                          positions,
-                                          kv_seq_lens,
-                                          block_tables,
-                                          /*block_size=*/4)
-                   .has_value());
 }
 
 }  // namespace

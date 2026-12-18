@@ -21,10 +21,6 @@ from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from xllm.python.attention.expanded_decode_metadata import (
-    ExpandedDecodeMetadataLike,
-)
-
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
     from xllm.python.model_executor.cp_utils import CpContext
@@ -96,6 +92,37 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
     return normalized
 
 
+@dataclass(frozen=True, slots=True)
+class DecodeAttentionMetadata:
+    block_table: torch.Tensor
+    kv_seq_lens: torch.Tensor
+    kv_seq_lens_host_values: list[int] | None
+    paged_kv_indptr: torch.Tensor | None
+    paged_kv_indices: torch.Tensor | None
+    paged_kv_last_page_len: torch.Tensor | None
+
+    def __post_init__(self) -> None:
+        if self.block_table.dim() != 2:
+            raise RuntimeError("decode block_table must be two-dimensional")
+        count = self.block_table.shape[0]
+        for name, tensor in (
+            ("kv_seq_lens", self.kv_seq_lens),
+            ("paged_kv_last_page_len", self.paged_kv_last_page_len),
+        ):
+            if tensor is not None and (tensor.dim() != 1 or tensor.numel() != count):
+                raise RuntimeError(f"decode {name} must contain one value per sequence")
+        if self.kv_seq_lens_host_values is not None and len(self.kv_seq_lens_host_values) != count:
+            raise RuntimeError("decode kv_seq_lens_host_values must contain one value per sequence")
+        if self.paged_kv_indptr is None and self.paged_kv_indices is None:
+            return
+        if self.paged_kv_indptr is None or self.paged_kv_indices is None:
+            raise RuntimeError("decode paged fields must be provided together")
+        if self.paged_kv_indptr.dim() != 1 or self.paged_kv_indptr.numel() != count + 1:
+            raise RuntimeError("decode paged_kv_indptr must contain one offset per sequence plus the terminal offset")
+        if self.paged_kv_indices.dim() != 1 or self.paged_kv_indices.numel() == 0:
+            raise RuntimeError("decode paged_kv_indices must be a non-empty flat page list")
+
+
 class AttentionMetadata(Protocol):
     slot_mapping: torch.Tensor
     paged_kv_indptr: torch.Tensor
@@ -126,7 +153,6 @@ class AttentionMetadata(Protocol):
     dsa_graph_mode: bool
     linear_state_indices: torch.Tensor | None
     linear_state_read_indices: torch.Tensor | None
-    linear_state_write_indices: torch.Tensor | None
     kpool_query_lens: Sequence[int]
     has_initial_state: torch.Tensor | None
     num_accepted_tokens: torch.Tensor | None
@@ -139,7 +165,7 @@ class AttentionMetadata(Protocol):
     mega_moe_token_mask: torch.Tensor | None
     dp_is_decode: Sequence[int]
     q_seq_lens: torch.Tensor | None
-    expanded_decode_metadata: ExpandedDecodeMetadataLike
+    expanded_decode_metadata: DecodeAttentionMetadata | None
     is_prefill: bool
     is_chunked_prefill: bool
     is_mixed: bool
@@ -195,25 +221,9 @@ def resolve_linear_state_io_indices(
     *,
     supports_distinct_slots: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Resolve linear-state read and live/write slots for one forward.
-
-    These ids are deliberately **not** owner-localized when KV is owner-sharded
-    (``kv_split_size > 1``): ``BlockType::LINEAR`` -- the KDA conv/ssm recurrent
-    state and the kPool tail it also indexes -- is not a kv-split block type
-    (``is_kv_split_cache_block_type``), so the state is replicated to every
-    owner as one slot per sequence. Replication is exact rather than merely
-    close, because the KDA layer merges to global rows with ``cp_merge_rows``
-    before ``execute_linear``: every CP rank then runs the conv1d/delta-rule
-    over the same global stream, with the same weights, in the same order, and
-    writes identical values into its own replica of the same slot. Sharding
-    would instead need a cross-owner reduction per step and a defined owner for
-    the accumulator, neither of which exists.
-    """
-    write_indices = getattr(metadata, "linear_state_write_indices", None)
-    if write_indices is None:
-        write_indices = getattr(metadata, "linear_state_indices", None)
+    write_indices = getattr(metadata, "linear_state_indices", None)
     read_indices = getattr(metadata, "linear_state_read_indices", None)
-    if read_indices is None:
+    if read_indices is None or read_indices is write_indices:
         return write_indices, write_indices
     if write_indices is None:
         raise RuntimeError("linear-state read indices require write indices")
@@ -222,14 +232,13 @@ def resolve_linear_state_io_indices(
             "linear-state read/write indices must have the same shape: "
             f"read={tuple(read_indices.shape)}, write={tuple(write_indices.shape)}"
         )
-    is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-    if not supports_distinct_slots and (not is_prefill or getattr(metadata, "is_spec_verify", False)):
-        if not torch.equal(read_indices, write_indices):
-            raise RuntimeError("linear-state read/write separation is only supported for non-speculative prefill")
-        # Canonicalize equal metadata to one object. Hot-path state users can
-        # then skip an otherwise redundant snapshot and self-copy.
-        return write_indices, write_indices
-    return read_indices, write_indices
+    if supports_distinct_slots or (
+        (metadata.is_prefill or metadata.is_chunked_prefill) and not getattr(metadata, "is_spec_verify", False)
+    ):
+        return read_indices, write_indices
+    if not torch.equal(read_indices, write_indices):
+        raise RuntimeError("linear-state read/write separation is only supported for non-speculative prefill")
+    return write_indices, write_indices
 
 
 def _identity_block_table(block_table: torch.Tensor) -> torch.Tensor:

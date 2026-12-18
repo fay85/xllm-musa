@@ -60,13 +60,13 @@ void verify_capture_boundary(Glm5NextDecoderLayer& layer,
                      options.dtype(torch::kFloat32))});
   };
   ModelInputParams input;
-  input.is_spec_verify = spec_verify;
+  input.meta.num_speculative_tokens = width - 1;
   input.embedding.linear_state_ids = {1};
   input.embedding.linear_state_indices = torch::tensor({1}, ints);
   input.num_accepted_tokens = torch::tensor({1}, ints);
   AttentionMetadata metadata{};
   metadata.is_chunked_prefill = spec_verify;
-  metadata.is_spec_verify = spec_verify;
+  metadata.num_speculative_tokens = width - 1;
   metadata.max_query_len = width;
   metadata.q_cu_seq_lens = torch::tensor({0, width}, ints);
   torch::Tensor positions = torch::arange(width, options.dtype(torch::kInt64));

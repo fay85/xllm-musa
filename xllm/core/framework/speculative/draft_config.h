@@ -40,8 +40,9 @@ std::vector<int32_t> read_capture_layer_ids(
 // present, for the caller to validate.
 int32_t read_mask_token_id(const JsonReader& reader);
 
-void configure_block_diffusion_target(
+void configure_target_capture(
     ModelArgs& args,
+    std::string_view algorithm,
     const std::optional<std::string>& draft_model_path);
 
 // Apply before model construction so draft layers and dummy inputs agree.

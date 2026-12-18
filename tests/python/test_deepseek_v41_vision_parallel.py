@@ -26,6 +26,7 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from typing import cast
 
 import pytest
 import torch
@@ -35,6 +36,7 @@ from xllm.python import kernels
 from xllm.python.models import deepseek_v41 as _v41_module
 from xllm.python.models.deepseek_v41 import (
     DeepseekV41Aligner,
+    DeepseekV41Config,
     DeepseekV41ForCausalLM,
     DeepseekV41VisionConfig,
     DeepseekV41VisionTower,
@@ -101,10 +103,11 @@ def _config(**overrides: object) -> DeepseekV41VisionConfig:
     return DeepseekV41VisionConfig(**values)
 
 
-def _make_holder(cfg: DeepseekV41VisionConfig) -> torch.nn.Module:
-    """Duck-typed stand-in for ``DeepseekV41ForCausalLM`` (unbound ``encode``)."""
-    holder = torch.nn.Module()
+def _make_holder(cfg: DeepseekV41VisionConfig) -> DeepseekV41ForCausalLM:
+    holder = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(holder)
     holder.vision_cfg = cfg
+    holder.cfg = DeepseekV41Config(tp_size=cfg.tp_size, tp_rank=cfg.tp_rank)
     holder.vision_model = DeepseekV41VisionTower(cfg, torch.float32, torch.device("cpu"))
     holder.aligner = DeepseekV41Aligner(cfg, torch.float32, torch.device("cpu"))
     for name in ("image_start", "image_end", "image_newline"):
@@ -124,10 +127,10 @@ def _copy_state(source: torch.nn.Module, target: torch.nn.Module) -> None:
 
 def _copy_sharded_state(source: torch.nn.Module, target: torch.nn.Module) -> None:
     state = {name: parameter.detach().clone() for name, parameter in source.named_parameters()}
-    cfg = target.vision_cfg
+    cfg = cast(DeepseekV41VisionConfig, target.vision_cfg)
     for name, parameter in target.named_parameters():
         if cfg.encoder_parallel == "tp" and name.endswith(("attn.wo.weight", "mlp.w2.weight")):
-            local = WeightLoader(target, [], cfg.tp_size, cfg.tp_rank).shard(state[name], dim=1)
+            local = state[name].chunk(cfg.tp_size, dim=1)[cfg.tp_rank]
         else:
             local = _shard_vision_checkpoint_tensor(name, state[name], cfg)
         assert local.shape == parameter.shape, name
@@ -262,9 +265,9 @@ def test_vision_weight_loading_preserves_encoder_parallel_mode(mode: str, malfor
     if malformed:
         checkpoint["vision.blocks.0.attn.wqkv.weight"] = torch.zeros(30, 8)
         with pytest.raises((ValueError, RuntimeError), match="shape|size"):
-            DeepseekV41ForCausalLM._load_vision_weights(candidate, Loader(candidate, [], 2, 1))
+            candidate._load_vision_weights(Loader(candidate, []))
         return
-    DeepseekV41ForCausalLM._load_vision_weights(candidate, Loader(candidate, [], 2, 1))
+    candidate._load_vision_weights(Loader(candidate, []))
     expected = _make_holder(candidate.vision_cfg)
     _copy_sharded_state(reference, expected)
     for name, parameter in candidate.named_parameters():
@@ -320,9 +323,6 @@ def test_encoder_tp_checkpoint_slicing_matches_rank_shards() -> None:
     local_bias = _shard_vision_checkpoint_tensor("vision.blocks.0.attn.wqkv.bias", bias, cfg)
     assert torch.equal(local_bias, expected_bias)
 
-    wo = torch.arange(8 * 8, dtype=torch.float32).reshape(8, 8)
-    local_wo = WeightLoader(torch.nn.Module(), [], cfg.tp_size, cfg.tp_rank).shard(wo, dim=1)
-    assert torch.equal(local_wo, wo[:, 4:8])
     # The output-projection bias is replicated, not sliced.
     local_wo_bias = _shard_vision_checkpoint_tensor("vision.blocks.0.attn.wo.bias", bias[:8], cfg)
     assert torch.equal(local_wo_bias, bias[:8])
@@ -330,10 +330,6 @@ def test_encoder_tp_checkpoint_slicing_matches_rank_shards() -> None:
     w1 = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
     local_w1 = _shard_vision_checkpoint_tensor("vision.blocks.0.mlp.w1.weight", w1, cfg)
     assert torch.equal(local_w1, torch.cat([w1[4:8], w1[12:16]], dim=0))
-
-    w2 = torch.arange(8 * 8, dtype=torch.float32).reshape(8, 8)
-    local_w2 = WeightLoader(torch.nn.Module(), [], cfg.tp_size, cfg.tp_rank).shard(w2, dim=1)
-    assert torch.equal(local_w2, w2[:, 4:8])
 
     norm = torch.arange(8, dtype=torch.float32)
     assert torch.equal(

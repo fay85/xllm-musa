@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/quant_args.h"
 #include "core/platform/model_stream_registry.h"
-#include "framework/parallel_state/parallel_args.h"
 
 namespace xllm {
 
@@ -123,9 +122,9 @@ class ModelContext {
     speculative_runtime_config_ = config;
   }
 
-  ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
+  ModelContext with_parallel_args(ParallelArgs parallel_args) const;
 
-  ModelContext with_quant_args(const QuantArgs& quant_args) const;
+  ModelContext with_quant_args(QuantArgs quant_args) const;
 
 #if defined(USE_NPU)
   const atb::Context* get_atb_context() const { return context_; }
@@ -140,6 +139,11 @@ class ModelContext {
 
   const std::string& get_model_id() const { return model_id_; }
   void set_model_id(const std::string& model_id) { model_id_ = model_id; }
+
+  const std::string& model_weights_path() const { return model_weights_path_; }
+  void set_model_weights_path(const std::string& path) {
+    model_weights_path_ = path;
+  }
 
   const std::string& get_model_impl() const { return model_impl_; }
   void set_model_impl(const std::string& model_impl) {
@@ -160,6 +164,7 @@ class ModelContext {
 
   std::string model_id_;
   std::string model_impl_;
+  std::string model_weights_path_;
   std::optional<WeightStreamingConfig> weight_streaming_config_;
   ModelArgs model_args_;
   QuantArgs quant_args_;
@@ -172,7 +177,7 @@ class ModelContext {
 
 #if defined(USE_NPU)
   // used for npu atb
-  atb::Context* context_;
+  atb::Context* context_ = nullptr;
   std::shared_ptr<AtbWorkspace> atb_workspace_;
 #endif
 };

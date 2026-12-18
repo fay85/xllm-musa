@@ -38,7 +38,7 @@ orchestrates caches and math.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from typing import Any, Sequence, cast
 
 import torch
 
@@ -465,29 +465,26 @@ def _forward_rope_rows(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Share graph-forward gathers; each replay still reads updated positions."""
     context = get_forward_context_or_none()
-    graph_forward = context is not None and (context.acl_graph is not None or context.execution_state is not None)
-    # Share gathered rotary rows across all layers of one forward pass. For eager
-    # prefill, only cache immutable NPU inference tensors (keyed by storage
-    # pointer/shape/stride) with a small per-forward cap to keep peak HBM bounded.
-    eager_cacheable = (
-        context is not None
-        and not graph_forward
-        and positions.device.type in ("npu", "privateuseone")
-        and (torch.is_inference(positions) or torch.is_inference_mode_enabled())
-    )
-    rows_cache = (
-        context.layer_shared_cache.setdefault(_ForwardRopeRows, {})
-        if (graph_forward or eager_cacheable)
-        else None
-    )
-    key = (
-        (id(positions), id(cos_sin_cache), dtype)
-        if graph_forward
-        else (positions.data_ptr(), positions.shape, positions.stride(), id(cos_sin_cache), dtype)
-    )
-    if rows_cache is not None and key in rows_cache:
-        rows = rows_cache[key]
-        return rows.cos, rows.sin
+    rope_cache = None
+    key: tuple[object, ...] = ()
+    graph_forward = False
+    if context is not None:
+        graph_forward = context.acl_graph is not None or context.execution_state is not None
+        if graph_forward or (
+            positions.device.type in ("npu", "privateuseone")
+            and (torch.is_inference(positions) or torch.is_inference_mode_enabled())
+        ):
+            rope_cache = cast(
+                "dict[tuple[Any, ...], _ForwardRopeRows]", context.layer_shared_cache.setdefault(_ForwardRopeRows, {})
+            )
+            key = (
+                (id(positions), id(cos_sin_cache), dtype)
+                if graph_forward
+                else (positions.data_ptr(), positions.shape, positions.stride(), id(cos_sin_cache), dtype)
+            )
+            rows = rope_cache.get(key)
+            if rows is not None:
+                return rows.cos, rows.sin
     pos = positions.reshape(-1).to(torch.int64)
     expanded = _expanded_rope_tables(cos_sin_cache, dtype)
     if expanded is not None:
@@ -495,9 +492,9 @@ def _forward_rope_rows(
         sin = expanded[1].index_select(0, pos)
     else:
         cos, sin = _expand_rope_rows(cos_sin_cache.index_select(0, pos), dtype)
-    if rows_cache is not None and (graph_forward or len(rows_cache) < 8):
+    if rope_cache is not None and (graph_forward or len(rope_cache) < 8):
         # Holding the inputs prevents address/identity reuse for temporary views.
-        rows_cache[key] = _ForwardRopeRows(positions, cos_sin_cache, cos, sin)
+        rope_cache[key] = _ForwardRopeRows(positions, cos_sin_cache, cos, sin)
     return cos, sin
 
 
@@ -1356,8 +1353,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         cp_size = int(config.get("cp_size", 1))
         if kv_split_size not in (1, cp_size):
             raise ValueError(
-                "V4.1 KV split must be 1 or span the full PCP group "
-                f"(kv_split_size={kv_split_size}, cp_size={cp_size})"
+                f"V4.1 KV split must be 1 or span the full PCP group (kv_split_size={kv_split_size}, cp_size={cp_size})"
             )
         # CP prefill loads all heads; the model already owns the decode TP
         # slice. Do not re-derive it in the executor from parallelism flags.
@@ -1419,7 +1415,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self.caches_info, self.group_infos = build_cache_specs_v41(
             compress_ratios,
             kv_source_layer_ids,
-            index_source_layer_ids,
             swa_block_size=DSV4_SWA_BLOCK_SIZE,
             n_layers=n_layers,
             kv_split_size=kv_split_size,
@@ -3545,9 +3540,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if cached is None:
             local_end = ctx_lens.to(torch.int32)
             previous = local_end - q_len
-            ring_pos = (previous.unsqueeze(1) - win) + torch.arange(
-                win, device=q.device, dtype=torch.int32
-            ).unsqueeze(0)
+            ring_pos = (previous.unsqueeze(1) - win) + torch.arange(win, device=q.device, dtype=torch.int32).unsqueeze(
+                0
+            )
             ring_valid = (ring_pos >= 0).unsqueeze(-1)
             kv_valid = (local_end > 0).view(num_seqs, 1, 1)
 
@@ -3579,9 +3574,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 .reshape(num_seqs * q_len, 1)
                 .contiguous()
             )
-            ori_table = torch.arange(
-                num_seqs * blocks_per_seq, device=q.device, dtype=torch.int32
-            ).view(num_seqs, blocks_per_seq)
+            ori_table = torch.arange(num_seqs * blocks_per_seq, device=q.device, dtype=torch.int32).view(
+                num_seqs, blocks_per_seq
+            )
             metadata = torch.ops.xllm_ops.smla_va_metadata(
                 q.size(1),
                 1,

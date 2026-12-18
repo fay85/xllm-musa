@@ -48,6 +48,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/observability/batch_observation.h"
 #include "core/framework/prefix_cache/block_hasher.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/platform/platform.h"
 #include "core/util/verbose_trace_logger.h"
 #include "framework/block/block_utils.h"
@@ -122,62 +123,19 @@ bool contains_graph_warmup(const std::vector<Batch>& batches) {
 
 }  // namespace
 
-// Extra weight pages reserved for mapping/alignment overhead.
-
 LLMEngine::LLMEngine(const runtime::Options& options,
                      std::shared_ptr<DistManager> dist_manager)
     : options_(options), dist_manager_(dist_manager) {
+  prepare_engine_launch(options_);
   InterruptionBus::get_instance().subscribe([this](bool interrupted) {
     this->layer_forward_interrupted_ = interrupted;
   });
-  auto master_node_addr = options.master_node_addr().value_or("");
-  CHECK(!master_node_addr.empty())
-      << " LLM need to set master node addr, Please set --master_node_addr.";
-  const auto& devices = options_.devices();
-  // initialize device monitor
-  DeviceMonitor::get_instance().initialize(devices);
-  CHECK_GT(devices.size(), 0) << "At least one device is required";
-
-  CHECK(!devices[0].is_cpu()) << "CPU device is not supported";
-  const auto device_type = devices[0].type();
-  for (const auto device : devices) {
-    CHECK_EQ(device.type(), device_type)
-        << "All devices should be the same type";
-#if defined(USE_NPU)
-    FLAGS_enable_atb_comm_multiprocess =
-        options.enable_offline_inference() || (options.nnodes() > 1);
-#endif
+  DeviceMonitor::get_instance().initialize(options_.devices());
+  if (!dist_manager_) {
+    dist_manager_ = std::make_shared<DistManager>(options_);
   }
+  worker_clients_ = dist_manager_->get_worker_clients();
 
-  // setup all workers and create worker clients in nnode_rank=0 engine side.
-  setup_workers(options);
-
-  init_worker_topology();
-
-  // create ThreadPool for link cluster
-  link_threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/worker_clients_num_,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"LLMEngine.link");
-
-  process_group_test();
-
-  // init thread pool
-  threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/16,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"LLMEngine.forward_input");
-}
-
-LLMEngine::LLMEngine(runtime::Options options,
-                     std::vector<std::shared_ptr<WorkerClient>> worker_clients)
-    : options_(std::move(options)), worker_clients_(std::move(worker_clients)) {
-  init_worker_topology();
-}
-
-void LLMEngine::init_worker_topology() {
-  CHECK_GT(options_.dp_size(), 0);
-  CHECK_GT(options_.cp_size(), 0);
   dp_size_ = static_cast<uint32_t>(options_.dp_size());
   cp_size_ = static_cast<uint32_t>(options_.cp_size());
   CHECK_LE(worker_clients_.size(), std::numeric_limits<uint32_t>::max());
@@ -185,15 +143,27 @@ void LLMEngine::init_worker_topology() {
   CHECK(worker_clients_num_ > 0 || options_.node_rank() > 0);
   CHECK_EQ(worker_clients_num_ % dp_size_, 0U);
   dp_local_size_ = worker_clients_num_ / dp_size_;
+  CHECK_EQ(dp_local_size_ % cp_size_, 0U);
   host_cache_topology_ = build_host_cache_topology(
       options_, worker_clients_num_, dist_manager_.get());
   // MLU and NPU model-side CP both use orthogonal CP x attention-TP, so the
   // DP-local TP width is divided by CP.
-  CHECK_EQ(dp_local_size_ % cp_size_, 0U);
   dp_local_tp_size_ = dp_local_size_ / cp_size_;
   dp_batch_embedding_ids_.resize(dp_size_);
   dp_batch_request_ids_.resize(dp_size_);
   dp_batch_generations_.resize(dp_size_, 0);
+
+  link_threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/worker_clients_num_,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"LLMEngine.link");
+
+  process_group_test();
+
+  threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/16,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"LLMEngine.forward_input");
 }
 
 runtime::DecodeGraphWarmupConfig LLMEngine::decode_graph_warmup_config() const {
@@ -263,6 +233,10 @@ bool LLMEngine::init_model(MasterStatus master_status) {
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();
+  if (options_.enable_speculative_decode() && !options_.is_draft_engine()) {
+    configure_target_capture(
+        args_, options_.speculative_algorithm(), options_.draft_model_path());
+  }
   ModelRegistry::configure_mtp_args(
       args_,
       options_.speculative_algorithm(),
@@ -664,7 +638,7 @@ ForwardInput LLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
   CHECK_LT(dp_rank, dp_size_);
   ForwardInput input = batch.prepare_forward_input(
       args_, threadpool_.get(), cp_size_, options_.speculative_algorithm());
-  CHECK(!input.input_host_buffer_has_layout);
+  CHECK(!input.runtime_.input_host_buffer_has_layout);
   const int32_t local_tokens =
       static_cast<int32_t>(input.host_token_ids().numel());
   const int32_t local_kv_max = input.input_params.meta.kv_max_seq_len;
@@ -951,13 +925,6 @@ std::vector<int64_t> LLMEngine::get_active_activation_memory() const {
   return collect_active_activation_memory(worker_clients_);
 }
 
-void LLMEngine::setup_workers(const runtime::Options& options) {
-  if (!dist_manager_) {
-    dist_manager_ = std::make_shared<DistManager>(options);
-  }
-  worker_clients_ = dist_manager_->get_worker_clients();
-}
-
 void LLMEngine::process_eplb_data(
     const std::vector<folly::Try<std::optional<RawForwardOutput>>>& results,
     int64_t completed_activation_token) {
@@ -1034,7 +1001,7 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
         batched_inputs[dp_rank].input_params.meta.kv_max_seq_len;
     // BatchInputBuilder returns materialized states/snapshots; packing happens
     // at dispatch. Never infer plain traffic from a lazily packed input.
-    CHECK(!batched_inputs[dp_rank].input_host_buffer_has_layout);
+    CHECK(!batched_inputs[dp_rank].runtime_.input_host_buffer_has_layout);
     if (util::is_deepseek_v4_model_type(args_.model_type())) {
       const int64_t actual_scheduled_tokens = static_cast<int64_t>(
           batched_inputs[dp_rank].host_token_ids().numel());

@@ -62,7 +62,7 @@ TEST(AttentionTest, JevRealPrefillStillRejectsMissingLengths) {
   metadata.is_dummy = false;
   metadata.is_chunked_prefill = false;
   metadata.is_mixed = false;
-  metadata.is_spec_verify = false;
+  metadata.num_speculative_tokens = 0;
   torch::Tensor query = torch::zeros({1, 1, 8});
   torch::Tensor key;
   torch::Tensor value;

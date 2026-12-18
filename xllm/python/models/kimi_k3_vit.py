@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,7 +27,7 @@ import torch.nn.functional as F
 
 from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
-from xllm.python.model_loader import ScopedWeightLoader
+from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.vision_parallel import data_parallel_encode
 
@@ -151,7 +151,8 @@ class KimiK3VisionConfig:
     encoder_dp_rank: int = 0
 
     @classmethod
-    def from_dict(cls, config: dict[str, Any]) -> KimiK3VisionConfig:
+    def from_dict(cls, config: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> KimiK3VisionConfig:
+        topology = config if parallel_config is None else parallel_config
         if "vision_config" in config:
             raw = config["vision_config"]
         elif "mm_hidden_size" in config and "vt_hidden_size" not in config:
@@ -201,8 +202,8 @@ class KimiK3VisionConfig:
         # Replicate the complete vision tower on each text-TP rank. Distribute
         # whole media items across that existing TP group, then gather their
         # embeddings; vision layers themselves do not shard weights or heads.
-        encoder_dp_size = int(config.get("tp_size", raw.get("tp_size", 1)))
-        encoder_dp_rank = int(config.get("tp_rank", raw.get("tp_rank", 0)))
+        encoder_dp_size = int(topology.get("tp_size", raw.get("tp_size", 1)))
+        encoder_dp_rank = int(topology.get("tp_rank", raw.get("tp_rank", 0)))
         return cls(
             patch_size=int(raw.get("patch_size", 14)),
             in_channels=int(raw.get("in_chans", raw.get("in_channels", 3))),
@@ -764,11 +765,11 @@ class KimiK3MultiModalProjector(nn.Module):
 class KimiK3VisionModel(nn.Module):
     """Standalone vision path, ready to be composed with the K3 language model."""
 
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        self.config = KimiK3VisionConfig.from_dict(config)
+        self.config = KimiK3VisionConfig.from_dict(config, parallel_config)
         self.config.validate()
-        dtype = PyModelBase.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = PyModelBase.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.vision_tower = KimiK3VisionTower(self.config, dtype, device)
         self.mm_projector = KimiK3MultiModalProjector(self.config, dtype, device)
@@ -802,16 +803,12 @@ class KimiK3VisionModel(nn.Module):
 
     def load_weights(
         self,
-        state_dicts: list[Any],
-        tp_rank: int,
-        tp_size: int,
-    ) -> set[str]:
+        state_dicts: Sequence[StateDictLike],
+    ) -> None:
         rank_context = (
-            f"loader TP {tp_rank}/{tp_size}, vision TP {self.config.tp_rank}/{self.config.tp_size}, "
+            f"vision TP {self.config.tp_rank}/{self.config.tp_size}, "
             f"encoder DP {self.config.encoder_dp_rank}/{self.config.encoder_dp_size}"
         )
-        if tp_rank != self.config.encoder_dp_rank or tp_size != self.config.encoder_dp_size:
-            raise ValueError(f"Kimi K3 loader rank/size must match encoder DP construction ({rank_context})")
         weights = ScopedWeightLoader(
             state_dicts,
             src_prefixes=("", "model."),
@@ -823,7 +820,6 @@ class KimiK3VisionModel(nn.Module):
         if weights.has("mm_projector.rot_proj.weight"):
             self.mm_projector.add_rot_proj()
 
-        loaded: set[str] = set()
         for name, parameter in self.named_parameters():
             try:
                 weights.load_tensor(parameter, name)
@@ -831,8 +827,6 @@ class KimiK3VisionModel(nn.Module):
                 # Keep the shared loader's failure and identify the replica
                 # whose checkpoint loading failed; do not continue loading.
                 raise type(error)(f"{error} ({rank_context})") from error
-            loaded.add(name)
-        return loaded
 
 
 __all__ = [

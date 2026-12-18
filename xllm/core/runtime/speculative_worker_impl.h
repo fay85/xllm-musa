@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "common/macros.h"
@@ -43,6 +44,8 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   ~SpeculativeWorkerImpl() override;
 
  protected:
+  void synchronize_speculative_tokens(torch::Tensor& tokens, bool broadcast);
+
   KVCacheCapacity profile_cache_capacity() override;
   const WorkerImpl& cache_layout_worker() const override { return *impl_; }
 
@@ -97,11 +100,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     impl_->get_cache_info(cluster_id, addr, port);
   };
 
-  // prepare input for execution
-  ForwardInput prepare_inputs(Batch& batch) override {
-    return impl_->prepare_inputs(batch);
-  };
-
   void restore_json_object_states(ForwardInput& input) override;
 
   // Common step dispatch: prefill / decode / empty
@@ -151,13 +149,9 @@ class SpeculativeWorkerImpl : public WorkerImpl {
                               SampleOutput sample_output,
                               const ForwardInput& input) const;
 
-  // prepare inputs for target model at Decode phase (validation).
-  // repeat_unique_history=false skips repeating the unique-token history
-  // tensors when the caller rebuilds them itself (the VLM suffix path
-  // extends them per verification position in extend_validation_history).
-  void prepare_validate_inputs(const ForwardInput& inputs,
-                               ForwardInput& validate_inputs,
-                               bool repeat_unique_history = true);
+  void prepare_validate_inputs(const ForwardInput& input,
+                               ForwardInput& validate_input);
+  void prepare_verify_sampling(ForwardInput& input);
   // Tokens covered by one column of the target's block table. The table holds
   // logical blocks, so when the KV cache is split across ranks a column spans
   // block_size * kv_split_size tokens; algorithms that carry that geometry
@@ -167,7 +161,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   }
 
  protected:
-  // Target model worker
+  bool target_is_hybrid_recurrent_ = false;
   std::unique_ptr<WorkerImpl> impl_;
 };
 }  // namespace xllm

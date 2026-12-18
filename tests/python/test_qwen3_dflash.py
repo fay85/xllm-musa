@@ -287,7 +287,7 @@ def test_checkpoint_weight_names_load_into_fused_modules(monkeypatch: pytest.Mon
         "norm.weight": torch.ones(4),
     }
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     qkv_weight = model.model.layers[0].self_attn.qkv_proj.weight
     torch.testing.assert_close(
@@ -489,7 +489,7 @@ def test_dflash2_pd_prefill_keeps_context_projection_without_proposal_weights(
 
     for role in ("DECODE", "PREFILL"):
         model = DFlash2Qwen3ForCausalLM(dict(config, instance_role=role))
-        model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+        model.load_weights([_StateDict(tensors)])
         model.adapt_weights_for_reference_model("target")
         model.model.write_context_kv(
             torch.tensor([[1.0, 2.0, 3.0, 4.0]]),

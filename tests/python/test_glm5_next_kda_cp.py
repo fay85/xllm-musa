@@ -185,7 +185,6 @@ def _gate_metadata(q_seq_lens: list[int], device: torch.device = _CPU_DEVICE, **
     metadata = SimpleNamespace(
         linear_state_indices=torch.arange(num_seqs, dtype=torch.int32, device=device),
         linear_state_read_indices=torch.arange(num_seqs, dtype=torch.int32, device=device),
-        linear_state_write_indices=torch.arange(num_seqs, dtype=torch.int32, device=device),
         has_initial_state=torch.zeros(num_seqs, dtype=torch.int64, device=device),
         is_prefill=True,
         is_chunked_prefill=False,

@@ -385,163 +385,78 @@ FlashAttentionImpl::FlashAttentionImpl(int64_t num_heads,
                         num_kv_heads,
                         sliding_window) {}
 
-void FlashAttentionImpl::prefill_forward(const AttentionMetadata& attn_metadata,
-                                         torch::Tensor& query,
-                                         torch::Tensor& key,
-                                         torch::Tensor& value,
-                                         torch::Tensor& output,
-                                         torch::Tensor k_cache,
-                                         torch::Tensor v_cache) {
-  const bool has_paged_kv_cache = k_cache.defined() && k_cache.dim() >= 2 &&
-                                  v_cache.defined() && v_cache.dim() >= 2;
-  CHECK(has_paged_kv_cache)
-      << "FlashAttentionImpl requires paged KV cache for prefill. "
-      << "Set use_dense_flash_attention for uncached dense prefill.";
-
-  // Prefill: KV has been stored into paged cache by reshape_paged_cache.
-  // Q is already in packed format [total_tokens, nh, hd], no padding needed.
-  // hg_prefix_prefill_varlen_fwd reads Q, K/V cache, cu_seqlens_q, seqused_k,
-  // and block_table directly.
-  torch::Tensor kv_seq_lens = get_or_compute_seqlens(
-      attn_metadata.kv_seq_lens, attn_metadata.kv_cu_seq_lens);
-  torch::Tensor block_table =
-      get_or_build_block_table(attn_metadata.block_table,
-                               attn_metadata.paged_kv_indptr,
-                               attn_metadata.paged_kv_indices,
-                               kv_seq_lens,
-                               k_cache.size(1));
-
-  torch::Tensor cu_seqlens_q =
-      attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
-
-  std::optional<torch::Tensor> out_opt = std::nullopt;
-  std::optional<torch::Tensor> cu_seqlens_k_opt = std::nullopt;
-  std::optional<torch::Tensor> alibi_opt = std::nullopt;
-
-  std::vector<torch::Tensor> result = hg_prefix_prefill_varlen_fwd(
-      query,
-      k_cache,
-      v_cache,
-      out_opt,
-      cu_seqlens_q,
-      cu_seqlens_k_opt,
-      kv_seq_lens,
-      alibi_opt,
-      block_table,
-      /*max_seqlen_q=*/static_cast<int32_t>(attn_metadata.max_query_len),
-      /*max_seqlen_k=*/static_cast<int32_t>(attn_metadata.max_seq_len),
-      /*p_dropout=*/0.0f,
-      /*softmax_scale=*/scale_,
-      /*zero_tensors=*/false,
-      /*is_causal=*/attn_metadata.is_causal,
-      /*window_size_left=*/sliding_window_,
-      /*window_size_right=*/-1,
-      /*softcap=*/0.0f,
-      /*return_softmax=*/false,
-      /*layout=*/1);
-
-  // Output is already packed [total_tokens, nh, hd], matching query shape.
-  output.copy_(result[0]);
-}
-
 void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
                                        torch::Tensor& query,
                                        torch::Tensor& output,
-                                       torch::Tensor k_cache,
-                                       torch::Tensor v_cache,
-                                       bool is_chunked_prefill) {
-  int64_t batch_size = attn_metadata.q_seq_lens.size(0);
-  int64_t max_kv_len = attn_metadata.max_seq_len;
-
-  torch::Tensor kv_seq_lens = to_int32_seqlens(attn_metadata.kv_seq_lens);
-  torch::Tensor block_table = mask_block_table_padding(
-      attn_metadata.block_table, kv_seq_lens, k_cache.size(1));
-
-  // Build cu_seqlens_q: cumulative sequence lengths for Q.
-  // For decode, Q is [B, nh, hd] (1 token per seq), so cu is
-  // [0, 1, 2, ..., B].
-  // For chunked prefill, Q is packed [total_tokens, nh, hd] from q_cu_seq_lens.
-  torch::Tensor cu_seqlens_q;
-  int64_t max_q_len;
-  if (is_chunked_prefill) {
-    cu_seqlens_q = attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
-    max_q_len = attn_metadata.max_query_len;
-  } else {
-    cu_seqlens_q = torch::arange(
-        0,
-        batch_size + 1,
-        torch::TensorOptions().dtype(torch::kInt32).device(query.device()));
-    max_q_len = 1;
+                                       const torch::Tensor& k_cache,
+                                       const torch::Tensor& v_cache) {
+  const bool is_prefill = attn_metadata.is_prefill;
+  const bool is_decode = !is_prefill && !attn_metadata.is_chunked_prefill;
+  if (is_prefill) {
+    CHECK(k_cache.defined() && k_cache.dim() >= 2 && v_cache.defined() &&
+          v_cache.dim() >= 2)
+        << "Paged DCU prefill requires key and value caches.";
   }
 
-  // For hg_prefix_decode_varlen_fwd, the window semantics are:
-  //   - window_left = -1 means infinite lookback (converted to seqlen_k
-  //   internally)
-  //   - window_left >= 0 enables a sliding window of that size
-  //   - window_right = 0 with window_left < 0 produces is_causal = true
-  // The "both negative" special case (line 3621 of flash_api.cpp) skips causal
-  // entirely, so we must ensure window_right is not negative for causal decode.
-  int64_t window_left = sliding_window_ > 0 ? sliding_window_ : -1;
-  int64_t window_right = attn_metadata.is_causal ? 0 : -1;
+  auto kv_seq_lens = is_prefill
+                         ? get_or_compute_seqlens(attn_metadata.kv_seq_lens,
+                                                  attn_metadata.kv_cu_seq_lens)
+                         : to_int32_seqlens(attn_metadata.kv_seq_lens);
+  const int64_t page_size = k_cache.size(/*dim=*/1);
+  auto block_table =
+      is_prefill ? get_or_build_block_table(attn_metadata.block_table,
+                                            attn_metadata.paged_kv_indptr,
+                                            attn_metadata.paged_kv_indices,
+                                            kv_seq_lens,
+                                            page_size)
+                 : mask_block_table_padding(
+                       attn_metadata.block_table, kv_seq_lens, page_size);
 
-  std::optional<torch::Tensor> out_opt = std::nullopt;
-  std::optional<torch::Tensor> cu_seqlens_k_opt = std::nullopt;
-  std::optional<torch::Tensor> alibi_opt = std::nullopt;
-
+  const auto cu_seqlens_q =
+      is_decode ? torch::arange(attn_metadata.q_seq_lens.size(/*dim=*/0) + 1,
+                                query.options().dtype(/*dtype=*/torch::kInt32))
+                : to_int32_seqlens(attn_metadata.q_cu_seq_lens);
+  const int64_t max_query_len = is_decode ? 1 : attn_metadata.max_query_len;
+  const int64_t window_left =
+      is_prefill || sliding_window_ > 0 ? sliding_window_ : -1;
+  const int64_t window_right = !is_prefill && attn_metadata.is_causal ? 0 : -1;
   constexpr int64_t kHgPrefixDecodeMaxQueryLen = 16;
-  const bool use_prefill_kernel =
-      is_chunked_prefill && max_q_len > kHgPrefixDecodeMaxQueryLen;
-  std::vector<torch::Tensor> result;
-  if (use_prefill_kernel) {
-    // Match HG flash-attention's own prefix varlen dispatch: long query chunks
-    // use the prefill kernel, while decode/short chunks stay on decode kernel.
-    result = hg_prefix_prefill_varlen_fwd(
-        query,
-        k_cache,
-        v_cache,
-        out_opt,
-        cu_seqlens_q,
-        cu_seqlens_k_opt,
-        kv_seq_lens,
-        alibi_opt,
-        block_table,
-        /*max_seqlen_q=*/static_cast<int32_t>(max_q_len),
-        /*max_seqlen_k=*/static_cast<int32_t>(max_kv_len),
-        /*p_dropout=*/0.0f,
-        /*softmax_scale=*/scale_,
-        /*zero_tensors=*/false,
-        /*is_causal=*/attn_metadata.is_causal,
-        /*window_size_left=*/static_cast<int32_t>(window_left),
-        /*window_size_right=*/static_cast<int32_t>(window_right),
-        /*softcap=*/0.0f,
-        /*return_softmax=*/false,
-        /*layout=*/1);
-  } else {
-    result = hg_prefix_decode_varlen_fwd(
-        query,
-        k_cache,
-        v_cache,
-        out_opt,
-        cu_seqlens_q,
-        cu_seqlens_k_opt,
-        kv_seq_lens,
-        alibi_opt,
-        block_table,
-        /*max_seqlen_q=*/static_cast<int32_t>(max_q_len),
-        /*max_seqlen_k=*/static_cast<int32_t>(max_kv_len),
-        /*p_dropout=*/0.0f,
-        /*softmax_scale=*/scale_,
-        /*zero_tensors=*/false,
-        /*is_causal=*/attn_metadata.is_causal,
-        /*window_size_left=*/static_cast<int32_t>(window_left),
-        /*window_size_right=*/static_cast<int32_t>(window_right),
-        /*softcap=*/0.0f,
-        /*return_softmax=*/false,
-        /*layout=*/1);
-  }
 
-  // Output is already packed, matching query shape.
-  output.copy_(result[0]);
+  std::optional<torch::Tensor> output_buffer;
+  std::optional<torch::Tensor> cu_seqlens_k;
+  std::optional<torch::Tensor> alibi_slopes;
+  const auto run = [&](auto kernel_forward) {
+    return kernel_forward(
+        query,
+        k_cache,
+        v_cache,
+        output_buffer,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        kv_seq_lens,
+        alibi_slopes,
+        block_table,
+        /*max_seqlen_q=*/static_cast<int32_t>(max_query_len),
+        /*max_seqlen_k=*/static_cast<int32_t>(attn_metadata.max_seq_len),
+        /*p_dropout=*/0.0f,
+        /*softmax_scale=*/scale_,
+        /*zero_tensors=*/false,
+        /*is_causal=*/attn_metadata.is_causal,
+        /*window_size_left=*/static_cast<int32_t>(window_left),
+        /*window_size_right=*/static_cast<int32_t>(window_right),
+        /*softcap=*/0.0f,
+        /*return_softmax=*/false,
+        /*layout=*/1,
+        /*scales_q_=*/std::nullopt,
+        /*scales_k_=*/std::nullopt,
+        /*scales_v_=*/std::nullopt,
+        /*s_aux_=*/std::nullopt,
+        /*is_bf16_output=*/false);
+  };
+  auto result = is_prefill || max_query_len > kHgPrefixDecodeMaxQueryLen
+                    ? run(hg_prefix_prefill_varlen_fwd)
+                    : run(hg_prefix_decode_varlen_fwd);
+  output.copy_(result.front());
 }
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>>
@@ -595,54 +510,18 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   }
 
   if (attn_metadata.is_prefill) {
-    AttentionMetadata attn_metadata_copy = attn_metadata;
-    torch::Tensor query_saved = query;
-    torch::Tensor key_saved = key;
-    torch::Tensor value_saved = value;
-    torch::Tensor output_3d_saved = output;
-    torch::Tensor k_cache_saved = k_cache;
-    torch::Tensor v_cache_saved = v_cache;
-    torch::Tensor output_flat = output.view({-1, num_heads_ * head_size_});
-
-    return ::xllm::kernel::dcu::prefill_with_optional_piecewise_capture(
-        [this,
-         attn_metadata_copy,
-         query_saved,
-         key_saved,
-         value_saved,
-         output_3d_saved,
-         k_cache_saved,
-         v_cache_saved](
-            const ::xllm::kernel::dcu::AttentionReplayParams& params) mutable {
+    return kernel::dcu::prefill_with_optional_piecewise_capture(
+        [this, attn_metadata, query, output, k_cache, v_cache](
+            const kernel::dcu::AttentionReplayParams& params) mutable {
           const AttentionMetadata& replay_metadata =
-              params.attn_metadata ? *params.attn_metadata : attn_metadata_copy;
-
-          torch::Tensor query = query_saved;
-          torch::Tensor key = key_saved;
-          torch::Tensor value = value_saved;
-          torch::Tensor output = output_3d_saved;
-
-          prefill_forward(replay_metadata,
-                          query,
-                          key,
-                          value,
-                          output,
-                          k_cache_saved,
-                          v_cache_saved);
-
-          torch::Tensor output_flat =
-              output.view({-1, num_heads_ * head_size_});
-          return std::make_tuple(output_flat, std::nullopt);
+              params.attn_metadata ? *params.attn_metadata : attn_metadata;
+          paged_forward(replay_metadata, query, output, k_cache, v_cache);
+          return std::make_tuple(output.view({-1, num_heads_ * head_size_}),
+                                 std::nullopt);
         },
-        output_flat);
-  } else {
-    paged_forward(attn_metadata,
-                  query,
-                  output,
-                  k_cache,
-                  v_cache,
-                  attn_metadata.is_chunked_prefill);
+        output.view({-1, num_heads_ * head_size_}));
   }
+  paged_forward(attn_metadata, query, output, k_cache, v_cache);
 
   output = output.view({-1, num_heads_ * head_size_});
   return {output, output_lse};

@@ -17,12 +17,12 @@ limitations under the License.
 
 namespace xllm {
 
-std::optional<std::pair<torch::Tensor, torch::Tensor>>
-DFlash2WorkerImpl::fused_sample(const torch::Tensor& /*candidate_ids*/,
-                                const torch::Tensor& /*edge_log_probs*/,
-                                const torch::Tensor& /*gumbel_noise*/,
-                                const SamplingParameters& /*sampling_params*/,
-                                int64_t /*vocab_size*/) {
+std::optional<std::pair<torch::Tensor, torch::Tensor>> fused_dflash2_sample(
+    const torch::Tensor& /*candidate_ids*/,
+    const torch::Tensor& /*edge_log_probs*/,
+    const torch::Tensor& /*gumbel_noise*/,
+    const SamplingParameters& /*sampling_params*/,
+    int64_t /*vocab_size*/) {
   return std::nullopt;
 }
 

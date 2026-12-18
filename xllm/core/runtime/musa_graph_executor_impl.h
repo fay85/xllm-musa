@@ -196,13 +196,6 @@ class MusaGraphPersistentParam final {
     }
     return persistent_paged_kv_indptr_;
   }
-  torch::Tensor persistent_paged_kv_indices(uint32_t actual_size) const {
-    if (actual_size > 0) {
-      return persistent_paged_kv_indices_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/actual_size);
-    }
-    return persistent_paged_kv_indices_;
-  }
   torch::Tensor persistent_paged_kv_last_page_len(
       uint32_t actual_batch_size) const {
     if (actual_batch_size > 0) {
@@ -307,9 +300,6 @@ class MusaGraph final {
   }
 
  private:
-  // Print graph held tensors for debugging
-  void print_graph_tensors() const;
-
   // Reference to persistent parameters (shared across multiple MusaGraph
   // instances).
   MusaGraphPersistentParam& persistent_param_;
@@ -354,10 +344,6 @@ class MusaGraphExecutorImpl final : public ExecutorImpl {
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
                   const ModelInputParams& params) override;
-
-  // Return current graph executor memory usage in bytes (including persistent
-  // parameters). Exposed for tests and diagnostics.
-  size_t get_graph_memory_usage_bytes();
 
   static std::optional<std::pair<torch::Tensor, torch::Tensor>>
   find_first_full_attention_cache(const std::vector<KVCache>& kv_caches);

@@ -679,7 +679,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     musa_pcp::expect_prefix_cache_row(conv_cache, *pcp_context);
     musa_pcp::expect_prefix_cache_row(ssm_cache, *pcp_context);
   }
-  const bool use_spec_verify = input_params.is_spec_verify;
+  const bool use_spec_verify = input_params.has_verification_queries();
   const bool use_fused_spec_verify =
       use_spec_verify && conv_kernel_size_ == 4 && head_k_dim_ == 128 &&
       head_v_dim_ == 128 &&

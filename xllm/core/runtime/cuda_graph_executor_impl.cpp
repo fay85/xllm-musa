@@ -209,7 +209,7 @@ bool CudaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
     const ModelInputParams& params) const {
-  if (!params.meta.batch_forward_type.is_decode() ||
+  if (!uses_flattened_decode_attention(params) ||
       params.embedding.input_embedding.defined()) {
     return false;
   }
@@ -429,7 +429,7 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
         << actual_batch_size + 1 << "]";
     kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1)
         .copy_(params.attention.device.kv_seq_lens, /*non_blocking=*/true);
-    if (params.meta.batch_forward_type.is_decode() &&
+    if (uses_flattened_decode_attention(params) &&
         padded_num_tokens > actual_num_tokens) {
       kv_seq_lens_
           .slice(/*dim=*/0,
@@ -590,9 +590,8 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
                /*start=*/0,
                /*end=*/actual_batch_size + 1)
         .copy_(params.attention.device.paged_kv_indptr, /*non_blocking=*/true);
-    const bool pad_decode_metadata =
-        params.meta.batch_forward_type.is_decode() &&
-        padded_num_tokens > actual_num_tokens;
+    const bool pad_decode_metadata = uses_flattened_decode_attention(params) &&
+                                     padded_num_tokens > actual_num_tokens;
     if (pad_decode_metadata) {
       persistent_paged_kv_indptr_
           .slice(/*dim=*/0,
@@ -633,10 +632,10 @@ std::optional<ModelInputParams> CudaGraphPersistentParam::update(
           .fill_(1);
     }
     const int64_t metadata_batch =
-        params.meta.batch_forward_type.is_decode() && padded_num_tokens > 0
+        uses_flattened_decode_attention(params) && padded_num_tokens > 0
             ? padded_num_tokens
             : actual_batch_size;
-    if (params.meta.batch_forward_type.is_decode()) {
+    if (uses_flattened_decode_attention(params)) {
       attn_metadata->q_cu_seq_lens =
           persistent_decode_qo_indptr(metadata_batch);
       attn_metadata->kv_cu_seq_lens = kv_seq_lens(metadata_batch + 1);
@@ -1184,10 +1183,6 @@ CudaGraphExecutorImpl::get_graph_memory_usage_stats() {
   return stats;
 }
 
-size_t CudaGraphExecutorImpl::get_graph_memory_usage_bytes() {
-  return get_graph_memory_usage_stats().executor_total_bytes;
-}
-
 void CudaGraphExecutorImpl::log_graph_memory_after_capture() {
   const auto stats = get_graph_memory_usage_stats();
   const size_t executor_total_bytes = stats.executor_total_bytes;
@@ -1288,7 +1283,7 @@ ModelOutput CudaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        std::vector<KVCache>& kv_caches,
                                        const ModelInputParams& params) {
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
-  const bool is_decode = params.meta.batch_forward_type.is_decode();
+  const bool is_decode = uses_flattened_decode_attention(params);
 
   // Get actual num_tokens from tokens shape
   const uint32_t n_tokens = tokens.size(/*dim=*/0);

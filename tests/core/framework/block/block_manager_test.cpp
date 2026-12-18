@@ -28,6 +28,7 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/batch/batch.h"
+#include "core/framework/block/embedding_block_manager.h"
 #include "core/framework/config/scheduler_config.h"
 #include "framework/block/block_manager_test_access.h"
 #include "framework/block/composite_block_manager.h"
@@ -1960,6 +1961,18 @@ TEST_F(BlockManagerPoolTest, LinearStatePoolRejectsZeroBlockSize) {
   BlockManagerPool::Options options = make_linear_state_pool_options(32);
   options.kv_block_size(0);
   EXPECT_DEATH(BlockManagerPool{options}, "kv_block_size must be positive");
+}
+
+TEST(EmbeddingBlockManagerTest, ExcludesPaddingAndReclaimsBlocks) {
+  EmbeddingBlockManager manager(/*num_blocks=*/3, "single");
+  {
+    auto blocks = manager.allocate(/*num_blocks=*/2);
+    ASSERT_EQ(blocks.size(), 2);
+    EXPECT_NE(blocks[0].id(), 0);
+    EXPECT_NE(blocks[1].id(), 0);
+    EXPECT_TRUE(manager.allocate(/*num_blocks=*/1).empty());
+  }
+  EXPECT_EQ(manager.allocate(/*num_blocks=*/2).size(), 2);
 }
 
 }  // namespace xllm

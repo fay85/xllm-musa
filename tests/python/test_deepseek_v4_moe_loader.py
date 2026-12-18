@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import MethodType, SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -463,7 +464,7 @@ def test_load_weights_reaches_routed_expert_aliases(
     )
     owner._load_dsv4_moe = MethodType(DeepseekV4ForCausalLM._load_dsv4_moe, owner)
 
-    DeepseekV4ForCausalLM.load_weights(owner, [], tp_rank=0, tp_size=1)
+    DeepseekV4ForCausalLM.load_weights(cast("DeepseekV4ForCausalLM", owner), [])
 
     torch.testing.assert_close(
         parameters["model.layers.0.mlp.experts_w13"][0],

@@ -70,13 +70,8 @@ inline constexpr char kDeepseekV41ImageLiteralSentinel[] =
     "deepseek_v41_literal_image"
     "\x1F";
 
-// DeepSeek-V4.1 splice-time image-pad placeholder. It is `image_token_id + 1`
-// (see the LOCKED PAIR note on `kDeepseekV41CompressPadTo`): the compressor
-// reserves this span id in the checkpoint tokenizer, and the prompt processor
-// inserts it before image blocks so each block's first token lands at
-// `kDeepseekV41CompressPadTo - 1 (mod kDeepseekV41CompressPadTo)`. A single
-// definition keeps the processor and its tests referencing one spelling
-// instead of duplicated literals.
+// Insert image_token_id + 1 before the image block to align its first token
+// to kDeepseekV41CompressPadTo - 1 modulo kDeepseekV41CompressPadTo.
 inline constexpr char kDeepseekV41ImagePadPlaceholder[] =
     "<|place_holder_mm_span_0436|>";
 
@@ -84,9 +79,7 @@ inline constexpr char kDeepseekV41ImagePadPlaceholder[] =
 // a V4.1 image block is padded to a multiple of this many compressor slots so
 // the aligner's spatial merge lines up with the compression mask. The prompt
 // processor reserves `kDeepseekV41CompressPadTo - 1` splice-time pad slots and
-// the image processor trims its token budget by the same amount, so this value
-// is a LOCKED PAIR with the Python `_vision_block_slots` block layout; the two
-// C++ users must reference this single definition to stay in lockstep.
+// the image processor trims its token budget by the same amount.
 inline constexpr int32_t kDeepseekV41CompressPadTo = 4;
 
 }  // namespace xllm

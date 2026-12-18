@@ -195,10 +195,9 @@ class OverlapLinearStateRestoreWorker final : public LLMWorkerImpl {
     }
   }
 
-  std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const ForwardInput& input,
-      Stream& compute_stream) override {
-    c10::StreamGuard stream_guard = compute_stream.set_stream_guard();
+  std::optional<ForwardOutput> step_internal(const ForwardInput& input,
+                                             ForwardSyncPolicy,
+                                             bool) override {
     const int32_t destination_slot =
         input.input_params.embedding.linear_state_ids.front();
     for (KVCache& kv_cache : kv_caches_) {
@@ -282,7 +281,7 @@ TEST(MluLinearStateRestoreWorkerTest,
   input.token_ids = torch::ones(
       {4}, torch::TensorOptions().dtype(torch::kInt32).device(device));
   input.positions = torch::zeros_like(input.token_ids);
-  input.device_tensors_ready = true;
+  input.runtime_.device_tensors_ready = true;
   input.input_params.meta.num_sequences = 4;
   input.input_params.meta.batch_id = 42;
   input.input_params.attention.host.q_seq_lens = {0, 1, 2, 3, 4};
@@ -296,11 +295,12 @@ TEST(MluLinearStateRestoreWorkerTest,
   // The fixture fills caches on the default stream; publish those writes
   // before the worker restores them on its separate preparation stream.
   Device(device).synchronize_default_stream();
-  input.metadata_ready_event = model_stream->record_event();
+  input.runtime_.metadata_ready_event = model_stream->record_event();
   ForwardInput processed_input;
   worker.prepare_work_before_execute(input, processed_input);
-  ASSERT_NE(processed_input.metadata_ready_event, nullptr);
-  ASSERT_TRUE(model_stream->wait_event(processed_input.metadata_ready_event));
+  ASSERT_NE(processed_input.runtime_.metadata_ready_event, nullptr);
+  ASSERT_TRUE(
+      model_stream->wait_event(processed_input.runtime_.metadata_ready_event));
   ASSERT_EQ(model_stream->synchronize(), 0);
 
   EXPECT_EQ(processed_input.input_params.linear_state_validity_mask,
@@ -386,10 +386,10 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
     input.token_ids = torch::ones(
         {4}, torch::TensorOptions().dtype(torch::kInt32).device(device));
     input.positions = torch::zeros_like(input.token_ids);
-    input.device_tensors_ready = true;
+    input.runtime_.device_tensors_ready = true;
     input.input_params.meta.num_sequences = 4;
     input.input_params.meta.batch_forward_type = forward_type;
-    input.input_params.is_spec_verify = is_spec_verify;
+    input.input_params.meta.num_speculative_tokens = (is_spec_verify) ? 1 : 0;
     input.input_params.attention.host.q_seq_lens = {0, 1, 2, 3, 4};
     input.input_params.attention.host.kv_cache_tokens_nums = {8, 8, 0, 0};
     input.input_params.embedding.linear_state_ids = {1, 2, 3, 0};
@@ -405,11 +405,11 @@ class MluGlmPrefillRestoreTest : public ::testing::Test {
     Device xllm_device(device);
     std::unique_ptr<Stream> stream = xllm_device.current_stream();
     xllm_device.synchronize_default_stream();
-    input.metadata_ready_event = stream->record_event();
+    input.runtime_.metadata_ready_event = stream->record_event();
     ForwardInput processed;
     worker.prepare_work_before_execute(input, processed);
-    ASSERT_NE(processed.metadata_ready_event, nullptr);
-    ASSERT_TRUE(stream->wait_event(processed.metadata_ready_event));
+    ASSERT_NE(processed.runtime_.metadata_ready_event, nullptr);
+    ASSERT_TRUE(stream->wait_event(processed.runtime_.metadata_ready_event));
     ASSERT_EQ(stream->synchronize(), 0);
     EXPECT_EQ(processed.input_params.linear_state_validity_mask,
               std::vector<int64_t>({1, 1, 0, 0}));

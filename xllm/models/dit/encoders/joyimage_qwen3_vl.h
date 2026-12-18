@@ -783,7 +783,7 @@ class JoyImageQwen3ModelImpl final
                       const ModelInputParams& input_params) override {
     ModelInputParams input_params_new = input_params;
     const std::vector<torch::Tensor>& deep_stacks =
-        input_params.multimodal.deep_stacks;
+        input_params.embedding.deep_stacks_;
 
     if (tokens.numel() == 0) {
       tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());

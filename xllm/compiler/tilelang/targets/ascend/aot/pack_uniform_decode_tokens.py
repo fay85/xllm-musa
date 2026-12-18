@@ -1,4 +1,4 @@
-# Copyright 2026 The xLLM Authors. All Rights Reserved.
+# Copyright 2026 The xLLM Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,15 +15,13 @@
 import tilelang
 
 from xllm.python.kernels_npu.tilelang import (
-    spec_verify_token_update as kernel_impl,
+    pack_uniform_decode_tokens as kernel_impl,
 )
 from xllm.python.kernels_npu.tilelang import (
     utils as tilelang_utils,
 )
-from xllm.python.kernels_npu.tilelang.spec_verify_token_update import (
-    DEFAULT_ASCEND_PASS_CONFIGS,
-    SUPPORTED_SPEC_VERIFY_WIDTHS,
-    build_spec_verify_token_update_kernel,
+from xllm.python.kernels_npu.tilelang.pack_uniform_decode_tokens import (
+    build_pack_uniform_decode_tokens_kernel,
 )
 
 from ....common.spec import DispatchField, TilelangKernel, register_kernel
@@ -32,16 +30,17 @@ DEPENDENCY_MODULES = (kernel_impl, tilelang_utils)
 
 
 @register_kernel
-class SpecVerifyTokenUpdateKernel(TilelangKernel):
-    DISPATCH_SCHEMA = [DispatchField("spec_width", "int32")]
+class PackUniformDecodeTokensKernel(TilelangKernel):
+    DISPATCH_SCHEMA = [DispatchField("query_width", "int32")]
     SPECIALIZATIONS = [
-        {"variant_key": f"token_w{spec_width}", "spec_width": spec_width} for spec_width in SUPPORTED_SPEC_VERIFY_WIDTHS
+        {"variant_key": f"token_w{query_width}", "query_width": query_width}
+        for query_width in tilelang_utils.SUPPORTED_PACKED_DECODE_WIDTHS
     ]
 
     @staticmethod
-    def generate_source(spec_width: int) -> str:
+    def generate_source(query_width: int) -> str:
         tilelang.disable_cache()
-        kernel = build_spec_verify_token_update_kernel(spec_width)
-        with tilelang.tvm.transform.PassContext(opt_level=3, config=DEFAULT_ASCEND_PASS_CONFIGS):
+        kernel = build_pack_uniform_decode_tokens_kernel(query_width)
+        with tilelang.tvm.transform.PassContext(opt_level=3, config=tilelang_utils.DEFAULT_ASCEND_PASS_CONFIGS):
             lowered = tilelang.engine.lower(kernel)
-        return lowered.kernel_source
+        return str(lowered.kernel_source)

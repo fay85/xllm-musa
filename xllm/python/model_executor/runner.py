@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +31,7 @@ from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.platform import current_platform
 
 if TYPE_CHECKING:
+    from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphPreparation
     from xllm.python.model_executor.static_kernel import StaticKernelWorker
 
 
@@ -57,6 +58,7 @@ class RunnerConfig:
     enable_graph: bool = False
     max_seqs_per_batch: int = 1
     acl_graph_decode_batch_size_limit: int | None = None
+    parallel_config: Mapping[str, Any] | None = None
 
 
 class Runner:
@@ -73,12 +75,13 @@ class Runner:
         coordinate_graph_execution: bool = False,
     ) -> None:
         self.model = model
+        topology = config.model_config if config.parallel_config is None else config.parallel_config
         self.metadata_builders = tuple(metadata_builders)
         self.eager_runner = EagerRunner(model, attention_backend, config.device)
         self.eager_runner.mmrs_comm_mode = str(config.model_config.get("mmrs_comm_mode", "aiv"))
         if attention_backend is not None:
-            self.eager_runner.cp_size = int(config.model_config.get("cp_size", 1))
-            self.eager_runner.cp_rank = int(config.model_config.get("cp_rank", 0))
+            self.eager_runner.cp_size = int(topology.get("cp_size", 1))
+            self.eager_runner.cp_rank = int(topology.get("cp_rank", 0))
         self.graph_runner = self._create_graph_runner(config, attention_backend)
         for backend in (self.eager_runner, self.graph_runner):
             if backend is not None:
@@ -87,7 +90,7 @@ class Runner:
         self.static_kernel: StaticKernelWorker | None = None
         self.last_graph_rows: int | None = None
         self.restore_history = restore_history
-        self._graph_dp_size = int(config.model_config.get("dp_size", 1)) if coordinate_graph_execution else 1
+        self._graph_dp_size = int(topology.get("dp_size", 1)) if coordinate_graph_execution else 1
 
     def _create_graph_runner(
         self, options: RunnerConfig, attention_backend: AttentionBackend | None
@@ -107,13 +110,14 @@ class Runner:
             return AclGraphRunner(self.model, device, max_requests=max_requests)
 
         config = options.model_config
-        layerwise_split_size = int(config.get("layerwise_split_size", 1))
+        topology = config if options.parallel_config is None else options.parallel_config
+        layerwise_split_size = int(topology.get("layerwise_split_size", 1))
         if layerwise_split_size > 1:
             raise NotImplementedError(
                 "Python GLM5.2 layerwise split requires eager execution; graph execution is not supported."
             )
-        dp_size = int(config.get("dp_size", 1))
-        dp_rank = int(config.get("dp_rank", 0))
+        dp_size = int(topology.get("dp_size", 1))
+        dp_rank = int(topology.get("dp_rank", 0))
         if current_platform.is_cuda():
             from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner
 
@@ -137,13 +141,13 @@ class Runner:
 
             eplv2_policy = getattr(self.model, "_comm_policy", None)
             eplv2_graph_kwargs: dict[str, int] = {}
-            if eplv2_policy is not None and int(config.get("expert_parallel_degree", 0)) == 2:
-                tp_size = int(config.get("tp_size", 1))
+            if eplv2_policy is not None and int(topology.get("expert_parallel_degree", 0)) == 2:
+                tp_size = int(topology.get("tp_size", 1))
                 eplv2_graph_kwargs["eplv2_graph_token_limit"] = eplv2_policy.graph_token_limit * tp_size
             glm_eplv2 = (
                 config.get("model_type") in ("glm5_next", "glm5_next_text")
-                and int(config.get("expert_parallel_degree", 0)) == 2
-                and int(config.get("ep_size", 1)) > 1
+                and int(topology.get("expert_parallel_degree", 0)) == 2
+                and int(topology.get("ep_size", 1)) > 1
             )
             is_spec_draft = bool(config.get("is_draft_engine", False))
             # Models with replica-local collectives can capture and replay at
@@ -174,25 +178,38 @@ class Runner:
         self.last_graph_rows = None
         graph = self.graph_runner
         static_kernel = self.static_kernel
-        use_graph = graph is not None and (skip_execution or graph.can_execute(inputs))
+        preparation: DecodeAclGraphPreparation | None = None
+        use_graph = graph is not None
+        if graph is not None and not skip_execution:
+            prepare_execution = getattr(type(graph), "prepare_execution", None)
+            if prepare_execution is not None:
+                preparation = prepare_execution(graph, inputs)
+                use_graph = preparation is not None
+            else:
+                use_graph = graph.can_execute(inputs)
         if graph is not None and self._graph_dp_size > 1:
             use_graph = distributed.dp_all_true(use_graph, graph.device, self._graph_dp_size)
         if skip_execution:
             self.execution_mode = None
             return inputs.input_ids
         mtp_options = {"mtp_topk_indices": inputs.mtp_topk_indices} if inputs.mtp_topk_indices is not None else {}
-        if use_graph:
+        if use_graph and graph is not None:
             if inputs.layer_load_context is not None:
                 inputs.layer_load_context.synchronize_all_layers()
-            graph.warmup(inputs.input_ids, inputs.positions, inputs.metadata, inputs.input_embedding)
+            graph_metadata = preparation.metadata if preparation is not None else inputs.metadata
+            graph.warmup(inputs.input_ids, inputs.positions, graph_metadata, inputs.input_embedding)
             if not getattr(graph, "supports_draft_to_target_overlap", False):
                 self._restore_history(inputs.metadata)
             self.execution_mode = "eager" if static_kernel is not None else "graph"
-            collection_options = {"static_kernel": static_kernel} if static_kernel is not None else {}
+            collection_options: dict[str, Any] = {}
+            if static_kernel is not None:
+                collection_options["static_kernel"] = static_kernel
+            if preparation is not None:
+                collection_options["preparation"] = preparation
             output = graph.execute(
                 inputs.input_ids,
                 inputs.positions,
-                inputs.metadata,
+                graph_metadata,
                 inputs.input_embedding,
                 eplb=inputs.eplb,
                 input_batch=inputs.input_batch,

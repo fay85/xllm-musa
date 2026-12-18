@@ -16,8 +16,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -39,7 +40,7 @@ from xllm.python.model_executor.forward_context import (
     record_layer_event,
     wait_for_layer_load,
 )
-from xllm.python.model_loader import ScopedWeightLoader, StateDictLike, shard_tensor
+from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 from xllm.python.models.kimi_k3_kda import KDA_CHUNK_SIZE, KimiK3DeltaAttention, KimiK3KDAMetadata, _build_chunk_indices
@@ -104,7 +105,8 @@ class KimiK3TextConfig:
     enable_prefix_cache: bool = True
 
     @classmethod
-    def from_dict(cls, config: dict[str, Any]) -> KimiK3TextConfig:
+    def from_dict(cls, config: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> KimiK3TextConfig:
+        topology = config if parallel_config is None else parallel_config
         raw = config.get("text_config", config)
         if not isinstance(raw, dict):
             raise TypeError("Kimi K3 text_config must be a dictionary")
@@ -125,8 +127,8 @@ class KimiK3TextConfig:
         hidden_size = int(pick("hidden_size", default=7168))
         configured_head_dim = pick("head_dim")
         head_dim = int(linear_attention.get("head_dim", 128) if configured_head_dim is None else configured_head_dim)
-        tp_size = int(config.get("tp_size", 1))
-        tp_rank = int(config.get("tp_rank", 0))
+        tp_size = int(topology.get("tp_size", 1))
+        tp_rank = int(topology.get("tp_rank", 0))
         return cls(
             hidden_size=hidden_size,
             n_layers=int(pick("n_layers", "num_hidden_layers", default=93)),
@@ -200,11 +202,11 @@ class KimiK3TextConfig:
             quant_group_size=int(config.get("quant_group_size", 0)),
             tp_size=tp_size,
             tp_rank=tp_rank,
-            world_size=int(config.get("world_size", tp_size)),
-            rank=int(config.get("rank", tp_rank)),
-            ep_size=int(config.get("ep_size", raw.get("ep_size", 1))),
-            dp_size=int(config.get("dp_size", raw.get("dp_size", 1))),
-            dp_rank=int(config.get("dp_rank", raw.get("dp_rank", 0))),
+            world_size=int(topology.get("world_size", tp_size)),
+            rank=int(topology.get("rank", tp_rank)),
+            ep_size=int(topology.get("ep_size", raw.get("ep_size", 1))),
+            dp_size=int(topology.get("dp_size", raw.get("dp_size", 1))),
+            dp_rank=int(topology.get("dp_rank", raw.get("dp_rank", 0))),
             mc2_tokens_capacity=int(pick("mc2_tokens_capacity", default=512)),
             enable_flashcomm1=bool(pick("enable_flashcomm1", default=True)),
             enable_prefix_cache=bool(pick("enable_prefix_cache", default=True)),
@@ -407,8 +409,7 @@ def _load_projection(
     tp_rank: int = 0,
     tp_size: int = 1,
     shard_dim: int | None = None,
-) -> set[str]:
-    loaded: set[str] = set()
+) -> None:
     suffixes = ("weight", "weight_scale", "weight_offset") if isinstance(module, W8A8DynamicLinear) else ("weight",)
     for suffix in suffixes:
         name = prefix + suffix
@@ -421,12 +422,10 @@ def _load_projection(
         if dim is not None:
             tensor = weights.shard_value(tensor, name, dim, tp_rank, tp_size)
         weights.copy(getattr(module, suffix), tensor, name)
-        loaded.add(name)
     if isinstance(module, _KimiW8A8Linear):
         module.finish_weight_loading()
     elif isinstance(module, RowParallelLinear):
         module.process_weights_after_loading()
-    return loaded
 
 
 class _MoEStateDict:
@@ -514,7 +513,6 @@ class KimiK3MLP(nn.Module):
     def load_weights(self, state_dict: _MoEStateDict, tp_rank: int, tp_size: int) -> set[str]:
         weights = state_dict.weights
         suffixes = ("weight", "weight_scale", "weight_offset") if self.quantized else ("weight",)
-        loaded: set[str] = set()
         for suffix in suffixes:
             names = (f"gate_proj.{suffix}", f"up_proj.{suffix}")
             values = []
@@ -524,12 +522,11 @@ class KimiK3MLP(nn.Module):
                     tensor = tensor.unsqueeze(-1)
                 values.append(weights.shard_value(tensor, name, 0, tp_rank, tp_size))
             weights.copy(getattr(self.gate_up_proj, suffix), torch.cat(values), f"gate_up_proj.{suffix}")
-            loaded.update(names)
-        loaded.update(_load_projection(self.down_proj, weights, "down_proj.", tp_rank, tp_size, 1))
+        _load_projection(self.down_proj, weights, "down_proj.", tp_rank, tp_size, 1)
         if self.quantized:
             self.gate_up_proj.finish_weight_loading()
         self._loaded = True
-        return loaded
+        return {f"{proj}.{suffix}" for proj in ("gate_proj", "up_proj", "down_proj") for suffix in suffixes}
 
     def finish_weight_loading(self) -> None:
         if not self._loaded:
@@ -629,10 +626,9 @@ class KimiK3KDAAttention(Attention):
             context.layer_shared_cache[key] = metadata
         return self.kda(hidden_states, metadata, conv, state, reduce_o_proj=reduce_results)
 
-    def load_weights(self, weights: ScopedWeightLoader) -> set[str]:
-        loaded = self.kda.load_weights(weights)
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
+        self.kda.load_weights(weights)
         self.kda.process_weights_after_loading()
-        return loaded
 
 
 class KimiK3MLAAttention(Attention):
@@ -728,9 +724,8 @@ class KimiK3MLAAttention(Attention):
             distributed.all_reduce_(result)
         return result
 
-    def load_weights(self, weights: ScopedWeightLoader) -> set[str]:
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
         cfg = self.cfg
-        loaded: set[str] = set()
         suffixes = ("weight", "weight_scale", "weight_offset") if cfg.uses_quantized_weights else ("weight",)
         for suffix in suffixes:
             names = (f"q_a_proj.{suffix}", f"kv_a_proj_with_mqa.{suffix}")
@@ -738,10 +733,9 @@ class KimiK3MLAAttention(Attention):
             if suffix != "weight":
                 values = [value.unsqueeze(-1) if value.ndim == 1 else value for value in values]
             weights.copy(getattr(self.qkv_a_proj, suffix), torch.cat(values), f"qkv_a_proj.{suffix}")
-            loaded.update(names)
         if isinstance(self.qkv_a_proj, _KimiW8A8Linear):
             self.qkv_a_proj.finish_weight_loading()
-        loaded.update(_load_projection(self.q_b_proj, weights, "q_b_proj.", cfg.tp_rank, cfg.tp_size, 0))
+        _load_projection(self.q_b_proj, weights, "q_b_proj.", cfg.tp_rank, cfg.tp_size, 0)
         for name, module, dim in (
             ("kv_b_proj", self.kv_b_proj, 0),
             ("g_proj", self.g_proj, 0),
@@ -755,14 +749,11 @@ class KimiK3MLAAttention(Attention):
                 if scale.ndim == 1:
                     scale, offset = scale.unsqueeze(-1), offset.unsqueeze(-1)
                 tensor = (tensor.float() - offset.float()) * scale.float()
-                loaded.update((scale_key, offset_key))
             tensor = weights.shard_value(tensor, key, dim, cfg.tp_rank, cfg.tp_size)
             weights.copy(module.weight, tensor, key)
-            loaded.add(key)
         for name in ("q_a_layernorm", "kv_a_layernorm"):
             key = f"{name}.weight"
             weights.load_tensor(getattr(self, name).weight, key)
-            loaded.add(key)
         weight = self.kv_b_proj.weight.detach().view(
             self.num_heads, cfg.qk_nope_head_dim + cfg.v_head_dim, cfg.kv_lora_rank
         )
@@ -770,7 +761,6 @@ class KimiK3MLAAttention(Attention):
         self.W_UK.copy_(uk)
         self.W_UV.copy_(uv.transpose(1, 2))
         self.o_proj.process_weights_after_loading()
-        return loaded
 
 
 def _apply_attention_residual(
@@ -998,8 +988,7 @@ class KimiK3DecoderLayer(nn.Module):
         record_layer_event(self.layer_id)
         return output, block_residual
 
-    def load_weights(self, weights: ScopedWeightLoader, names: tuple[str, ...]) -> set[str]:
-        loaded: set[str] = set()
+    def load_weights(self, weights: ScopedWeightLoader, names: tuple[str, ...]) -> None:
         for name in (
             "input_layernorm",
             "post_attention_layernorm",
@@ -1010,15 +999,13 @@ class KimiK3DecoderLayer(nn.Module):
         ):
             key = f"{name}.weight"
             weights.load_tensor(getattr(self, name).weight, key)
-            loaded.add(key)
-        loaded.update(f"self_attn.{name}" for name in self.self_attn.load_weights(weights.with_prefix("self_attn.")))
+        self.self_attn.load_weights(weights.with_prefix("self_attn."))
         prefix = "mlp." if hasattr(self, "mlp") else "block_sparse_moe."
         child_names = tuple(name[len(prefix) :] for name in names if name.startswith(prefix))
         state_dict = _MoEStateDict(weights.with_prefix(prefix), child_names)
         module = self.mlp if hasattr(self, "mlp") else self.block_sparse_moe
-        loaded.update(prefix + name for name in module.load_weights(state_dict, self.tp_rank, self.tp_size))
+        module.load_weights(state_dict, self.tp_rank, self.tp_size)
         module.finish_weight_loading()
-        return loaded
 
 
 class KimiK3TextModel(nn.Module):
@@ -1082,8 +1069,7 @@ class KimiK3TextModel(nn.Module):
         output = self.norm(hidden_states)
         return output
 
-    def load_weights(self, weights: ScopedWeightLoader, names: tuple[str, ...]) -> set[str]:
-        loaded: set[str] = set()
+    def load_weights(self, weights: ScopedWeightLoader, names: tuple[str, ...]) -> None:
         for name, module, dim in (
             ("embed_tokens", self.embed_tokens, 1),
             ("output_attn_res_norm", self.output_attn_res_norm, None),
@@ -1092,24 +1078,23 @@ class KimiK3TextModel(nn.Module):
         ):
             key = f"{name}.weight"
             weights.load_tensor(module.weight, key, dim=dim, rank=self.tp_rank, world_size=self.tp_size)
-            loaded.add(key)
         for layer_id, layer in enumerate(self.layers):
             prefix = f"layers.{layer_id}."
             layer_names = tuple(name[len(prefix) :] for name in names if name.startswith(prefix))
-            loaded.update(prefix + name for name in layer.load_weights(weights.with_prefix(prefix), layer_names))
-        return loaded
+            cast("KimiK3DecoderLayer", layer).load_weights(weights.with_prefix(prefix), layer_names)
 
 
 class KimiK3ForCausalLM(PyModelBase):
     """Hybrid text model composed by the Kimi VLM registry factory."""
 
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        self.cfg = KimiK3TextConfig.from_dict(config)
+        self.cfg = KimiK3TextConfig.from_dict(config, parallel_config)
         self.cfg.validate()
-        if int(config.get("cp_size", 1)) != 1 or int(config.get("num_speculative_tokens", 0)):
+        topology = config if parallel_config is None else parallel_config
+        if int(topology.get("cp_size", 1)) != 1 or int(config.get("num_speculative_tokens", 0)):
             raise NotImplementedError("Kimi K3 supports CP=1 and non-speculative execution")
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         self.model = KimiK3TextModel(self.cfg, dtype, device)
         self.lm_head = ColumnParallelLinear(
@@ -1137,9 +1122,7 @@ class KimiK3ForCausalLM(PyModelBase):
         logits = super().compute_logits(hidden, selected_idxes)
         return logits if self.cfg.logit_scale is None else logits * self.cfg.logit_scale
 
-    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> set[str]:
-        if (tp_rank, tp_size) != (self.cfg.tp_rank, self.cfg.tp_size):
-            raise ValueError("Kimi text loader TP coordinates must match the constructed model")
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("language_model.model.", "model.", ""))
         weights = weights.bind_source_root("embed_tokens.weight")
         # MoE's existing expert loader enumerates checkpoint names. Keep only
@@ -1152,7 +1135,8 @@ class KimiK3ForCausalLM(PyModelBase):
         names = tuple(
             dict.fromkeys(name[len(root) :] for state in state_dicts for name in state.keys() if name.startswith(root))
         )
-        loaded = {"model." + name for name in self.model.load_weights(weights, names)}
+        cast("KimiK3TextModel", self.model).load_weights(weights, names)
+        tp_rank, tp_size = self.cfg.tp_rank, self.cfg.tp_size
         if self.cfg.tie_word_embeddings:
             weights.load_tensor(self.lm_head.weight, "embed_tokens.weight", dim=0, rank=tp_rank, world_size=tp_size)
         else:
@@ -1160,8 +1144,6 @@ class KimiK3ForCausalLM(PyModelBase):
                 state_dicts, src_prefixes=("language_model.lm_head.", "lm_head.", "model.lm_head.", "head.")
             )
             head.load_tensor(self.lm_head.weight, "weight", dim=0, rank=tp_rank, world_size=tp_size)
-        loaded.add("lm_head.weight")
-        return loaded
 
 
 __all__ = ["KimiK3ForCausalLM", "KimiK3TextConfig", "KimiK3TextModel"]

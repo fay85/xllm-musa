@@ -43,10 +43,8 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/kernels/ops_api.h"
 #include "core/layers/common/attention_metadata_builder.h"
-#include "core/layers/common/expanded_decode_metadata_builder.h"
 #include "core/layers/npu/npu_lm_head_impl.h"
 #include "core/layers/npu/npu_word_embedding_impl.h"
 #include "core/layers/npu_torch/attention.h"
@@ -138,7 +136,8 @@ class HybridConv1dMockLM final : public CausalLM {
                      ProcessGroup* dcp_group = nullptr)
       : args_(args),
         device_(device),
-        attention_repetitions_(attention_repetitions) {
+        attention_repetitions_(attention_repetitions),
+        dcp_group_(dcp_group) {
     CHECK_GT(attention_repetitions_, 0);
     linear_ = register_module(
         "linear",
@@ -197,7 +196,7 @@ class HybridConv1dMockLM final : public CausalLM {
       torch::Tensor conv_input =
           hidden.slice(/*dim=*/1, 0, kConvChannels).contiguous();
 
-      const bool is_spec_verify = params.is_spec_verify;
+      const bool is_spec_verify = params.has_verification_queries();
       const std::vector<int64_t> empty_host_args;
       const std::vector<int64_t> cache_indices(
           params.embedding.linear_state_ids.begin(),
@@ -293,7 +292,7 @@ class HybridConv1dMockLM final : public CausalLM {
       torch::Tensor old_state = ssm_cache.index_select(0, state_indices);
       torch::Tensor old_state_signal = old_state.flatten(1).select(1, 0);
       torch::Tensor transition_hidden;
-      if (params.is_spec_verify) {
+      if (params.has_verification_queries()) {
         CHECK_EQ(num_sequences, 1)
             << "The stateful spec-verify test uses one sequence.";
         CHECK_EQ(params.num_accepted_tokens_host.size(), 1);
@@ -329,6 +328,12 @@ class HybridConv1dMockLM final : public CausalLM {
         continue;
       }
 
+      if (dcp_group_ != nullptr) {
+        metadata_build_options.dcp_layout.emplace(
+            static_cast<int32_t>(kv_cache.get_k_cache().size(/*dim=*/1)),
+            dcp_group_->world_size(),
+            dcp_group_->rank());
+      }
       for (int32_t attention_index = 0;
            attention_index < attention_repetitions_;
            ++attention_index) {
@@ -455,6 +460,7 @@ class HybridConv1dMockLM final : public CausalLM {
   torch::Tensor token_embedding_table_;
   torch::Tensor pos_embedding_table_;
   int32_t attention_repetitions_ = 1;
+  ProcessGroup* dcp_group_ = nullptr;
   bool is_hybrid_linear_attention_ = true;
   bool saw_causal_conv_graph_task_ = false;
   bool saw_fia_graph_task_ = false;
@@ -916,7 +922,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         BatchForwardType(BatchForwardType::CHUNKED_PREFILL);
     fi.input_params.meta.q_max_seq_len = num_spec_tokens;
     fi.input_params.meta.num_sequences = num_sequences;
-    fi.input_params.is_spec_verify = true;
+    fi.input_params.meta.num_speculative_tokens = num_spec_tokens - 1;
 
     fi.input_params.attention.host.q_seq_lens.assign(
         static_cast<size_t>(num_sequences), num_spec_tokens);
@@ -989,12 +995,12 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         expanded_bt[s * num_spec_tokens + t] = block_tables[s];
       }
     }
-    layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-        fi.input_params,
-        expanded_kv_seq_lens,
-        expanded_bt,
-        expanded_kv_vec,
-        kBlockSize);
+    auto& graph = fi.input_params.graph;
+    graph.expanded_kv_seq_lens = std::move(expanded_kv_seq_lens);
+    graph.expanded_block_tables = std::move(expanded_bt);
+    graph.expanded_kv_seq_lens_vec = std::move(expanded_kv_vec);
+    layer::AttentionMetadataBuilder::populate_expanded_layout(graph,
+                                                              kBlockSize);
 
     std::vector<int32_t> q_cu_vec;
     q_cu_vec.reserve(static_cast<size_t>(num_sequences + 1));
@@ -1512,62 +1518,6 @@ TEST_F(AclGraphTaskUpdateTest,
                               /*atol=*/1e-2));
 }
 
-TEST_F(AclGraphTaskUpdateTest, SpecVerifyTokenUpdateWritesEachSequence) {
-  constexpr int32_t kNumSequences = 2;
-  constexpr int32_t kFirstAnchor = 50;
-  constexpr int32_t kSecondAnchor = 60;
-  constexpr uint32_t kPaddingTokens = 2;
-  const auto token_options = torch::dtype(torch::kInt32).device(*device_);
-  const auto draft_options = torch::dtype(torch::kInt64).device(*device_);
-  npu::GraphPersistentParam persistent_param(model_args_, *device_, options_);
-
-  for (const int32_t spec_width : {3, 6}) {
-    SCOPED_TRACE(spec_width);
-    const bool has_specialization =
-        kernel::npu::tilelang::has_spec_verify_token_update_specialization(
-            spec_width);
-    ASSERT_EQ(has_specialization, spec_width == 6);
-    const uint32_t actual_num_tokens =
-        static_cast<uint32_t>(kNumSequences * spec_width);
-    const uint32_t padded_num_tokens = actual_num_tokens + kPaddingTokens;
-    std::vector<int32_t> skeleton_tokens(actual_num_tokens, 0);
-    skeleton_tokens[0] = kFirstAnchor;
-    skeleton_tokens[spec_width] = kSecondAnchor;
-
-    ModelInputParams params;
-    params.is_spec_verify = true;
-    params.meta.batch_forward_type =
-        BatchForwardType(BatchForwardType::CHUNKED_PREFILL);
-    params.meta.num_sequences = kNumSequences;
-    params.meta.q_max_seq_len = spec_width;
-    params.graph.input_tokens_override =
-        torch::tensor(skeleton_tokens, token_options);
-    auto& draft_tokens = params.graph.spec_verify_draft_token_sources;
-    draft_tokens.reserve(spec_width - 1);
-
-    std::vector<int32_t> expected_tokens = skeleton_tokens;
-    expected_tokens.resize(padded_num_tokens, 0);
-    for (int32_t column = 1; column < spec_width; ++column) {
-      const int32_t first_proposal = 100 + column;
-      const int32_t second_proposal = 200 + column;
-      draft_tokens.emplace_back(
-          torch::tensor({first_proposal, second_proposal}, draft_options));
-      expected_tokens[column] = first_proposal;
-      expected_tokens[spec_width + column] = second_proposal;
-    }
-
-    const auto graph_tokens =
-        persistent_param.persistent_tokens(padded_num_tokens);
-    graph_tokens.fill_(-1);
-    persistent_param.update_tokens(params.graph.input_tokens_override,
-                                   params,
-                                   actual_num_tokens,
-                                   padded_num_tokens);
-    EXPECT_TRUE(torch::equal(graph_tokens.cpu(),
-                             torch::tensor(expected_tokens, torch::kInt32)));
-  }
-}
-
 TEST_F(AclGraphTaskUpdateTest,
        PagedAttentionSpecVerifyUpdatesLengthsWithoutRecapturing) {
   ExecutionConfig::get_instance().enable_fia_decode(false);
@@ -1596,7 +1546,6 @@ TEST_F(AclGraphTaskUpdateTest,
     auto executor = std::make_unique<npu::AclGraphExecutorImpl>(
         pa_model.get(), model_args_, *device_, options_);
     auto& params = input.input_params;
-    const auto draft_options = torch::dtype(torch::kInt64).device(*device_);
     int32_t replay_index = 0;
     for (const int32_t context_length : {16, 127, 128, 129, 248, 16}) {
       SCOPED_TRACE("context_length=" + std::to_string(context_length));
@@ -1618,12 +1567,8 @@ TEST_F(AclGraphTaskUpdateTest,
       params.graph.expanded_kv_seq_lens_vec = lengths;
       params.graph.expanded_kv_seq_lens.copy_(
           torch::tensor(lengths, torch::kInt32));
-      layer::ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-          params,
-          params.graph.expanded_kv_seq_lens,
-          params.graph.expanded_block_tables,
-          lengths,
-          kBlockSize);
+      layer::AttentionMetadataBuilder::populate_expanded_layout(params.graph,
+                                                                kBlockSize);
       params.attention.host.new_cache_slots = slots;
       params.attention.device.new_cache_slots.copy_(
           torch::tensor(slots, torch::kInt32));
@@ -1631,19 +1576,15 @@ TEST_F(AclGraphTaskUpdateTest,
       const int32_t accepted = context_length % 2 == 0 ? 1 : spec_width;
       params.num_accepted_tokens_host = {accepted};
       params.num_accepted_tokens.fill_(accepted);
-      // The worker can leave proposal columns to be materialized by replay.
-      // Keep the skeleton and source addresses stable but change the proposals.
-      auto& draft_tokens = params.graph.spec_verify_draft_token_sources;
-      draft_tokens.clear();
-      draft_tokens.reserve(spec_width - 1);
       std::vector<int32_t> expected_tokens;
       expected_tokens.reserve(spec_width);
       expected_tokens.emplace_back(kAnchorToken);
       for (int32_t column = 1; column < spec_width; ++column) {
         const int32_t proposal = 100 + replay_index * spec_width + column;
-        draft_tokens.emplace_back(torch::full({1}, proposal, draft_options));
         expected_tokens.emplace_back(proposal);
       }
+      input.token_ids.copy_(
+          torch::tensor(expected_tokens, input.token_ids.options()));
       ++replay_index;
       // Both runs start with identical recurrent and KV states. Compare the
       // full attention output and accepted-token state transition together.

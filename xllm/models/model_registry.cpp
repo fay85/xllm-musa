@@ -19,7 +19,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <iostream>
-#include <mutex>
 #include <unordered_set>
 
 #include "core/framework/config/kernel_config.h"
@@ -190,11 +189,6 @@ bool resolve_model_registration_name(const std::string& model_type,
 }
 
 bool is_npu_model_cp_capable(const std::string& resolved_name) {
-  // Registers model-side CP capability for master-side validation. Note this
-  // is not the same switch as the worker-side NpuCpPlan gate: deepseek_v4 and
-  // deepseek_v4_mtp own their CP split inside the model (TORCH backend) and
-  // deliberately keep model_supports_model_cp() false so the worker does not
-  // shard a second time.
   static const std::unordered_set<std::string> kCpCapableModels = {
       "deepseek_v32",
       "deepseek_v32_mtp",
@@ -203,22 +197,10 @@ bool is_npu_model_cp_capable(const std::string& resolved_name) {
       "glm_moe_dsa",
       "glm_moe_dsa_mtp",
   };
-  static std::once_flag once;
-  std::call_once(once, []() {
-    for (const std::string& name : kCpCapableModels) {
-      ModelRegistry::register_cp_sharding_mode(name, CpShardingMode::MODEL);
-    }
-  });
   return kCpCapableModels.contains(resolved_name);
 }
 
 bool is_mlu_model_cp_capable(const std::string& resolved_name) {
-  static std::once_flag once;
-  std::call_once(once, []() {
-    for (const auto& [name, capability] : mlu::model_cp_capabilities()) {
-      ModelRegistry::register_cp_sharding_mode(name, CpShardingMode::MODEL);
-    }
-  });
   return mlu::model_cp_capabilities().contains(resolved_name);
 }
 
@@ -375,18 +357,6 @@ void ModelRegistry::configure_mtp_args(ModelArgs& args,
   }
 }
 
-void ModelRegistry::register_quant_args_loader(const std::string& name,
-                                               QuantArgsLoader loader) {
-  ModelRegistry* instance = get_instance();
-
-  if (instance->model_registry_[name].quant_args_loader != nullptr) {
-    SAFE_LOG_WARNING("quant args loader for " << name
-                                              << " already registered.");
-  } else {
-    instance->model_registry_[name].quant_args_loader = loader;
-  }
-}
-
 void ModelRegistry::register_tokenizer_args_loader(const std::string& name,
                                                    TokenizerArgsLoader loader) {
   ModelRegistry* instance = get_instance();
@@ -408,21 +378,6 @@ bool ModelRegistry::get_preserve_image_alpha(const std::string& name) {
   const auto& registry = get_instance()->model_registry_;
   const auto it = registry.find(name);
   return it != registry.end() && it->second.preserve_image_alpha;
-}
-
-void ModelRegistry::register_cp_sharding_mode(const std::string& name,
-                                              CpShardingMode mode) {
-  ModelRegistry* instance = get_instance();
-  instance->model_registry_[name].cp_sharding_mode = mode;
-}
-
-CpShardingMode ModelRegistry::get_cp_sharding_mode(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  if (it == instance->model_registry_.end()) {
-    return CpShardingMode::NONE;
-  }
-  return it->second.cp_sharding_mode;
 }
 
 CausalLMFactory ModelRegistry::get_causallm_factory(const std::string& name) {
@@ -452,12 +407,6 @@ ModelArgsLoader ModelRegistry::get_model_args_loader(const std::string& name) {
   ModelRegistry* instance = get_instance();
 
   return instance->model_registry_[name].model_args_loader;
-}
-
-QuantArgsLoader ModelRegistry::get_quant_args_loader(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-
-  return instance->model_registry_[name].quant_args_loader;
 }
 
 TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
@@ -607,10 +556,8 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
   // Python model executor: build the graph in Python (e.g. GLM-5.3-Flash-VL via
   // xllm.python.models.glm5_next_vl.Glm5NextVLModel). PyCausalLM is-a
   // CausalVLM so it satisfies this factory's return type; PyExecutorImpl drives
-  // encode/get_input_embeddings via pybind. Read from the global ModelConfig:
-  // the VLM worker does not populate context.model_impl, unlike the LLM worker.
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  // encode/get_input_embeddings via pybind.
+  if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
     return std::make_unique<PyCausalLM>(context, /*is_vlm=*/true);
   }
 

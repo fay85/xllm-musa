@@ -127,7 +127,6 @@ def _metadata(
     return SimpleNamespace(
         linear_state_indices=write_indices,
         linear_state_read_indices=read_indices,
-        linear_state_write_indices=write_indices,
         has_initial_state=has_initial_state,
         q_cu_seq_lens=q_cu_seq_lens,
         is_prefill=is_prefill,

@@ -21,7 +21,7 @@ limitations under the License.
 #include <vector>
 
 namespace xllm {
-struct ModelInputParams;
+class ModelInputParams;
 struct DSACacheInfo;
 struct DSAGroupInfo;
 
@@ -101,10 +101,6 @@ class DSAMetadataBuilderMlu final {
                                 DSAMetadata& dsa_metadata,
                                 std::vector<int32_t>& q_lens_vec,
                                 std::vector<int32_t>& kv_lens_vec);
-
-  static void build_swa_plan(DSAMetadata& dsa_metadata,
-                             const std::vector<int32_t>& q_lens_vec,
-                             int64_t window_size);
 
   // Build input_positions, c4_pad_positions, c128_pad_positions.
   static void build_positions(const ModelInputParams& params,

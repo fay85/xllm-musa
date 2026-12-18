@@ -87,8 +87,6 @@ class PyModelBase(nn.Module):
     def load_weights(
         self,
         state_dicts: list[StateDict],
-        tp_rank: int,
-        tp_size: int,
     ) -> None:
         """Load checkpoint weights into this model's parameters.
 

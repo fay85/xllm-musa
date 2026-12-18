@@ -23,7 +23,7 @@ The model does not import FlashInfer, own wrappers, or call plan.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -48,12 +48,13 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     gqa_head_split,
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 
 
 @dataclass
@@ -79,34 +80,31 @@ class Qwen3Config:
     mrope_section: Sequence[int] = ()
 
     @classmethod
-    def from_dict(cls, d: dict) -> Qwen3Config:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                if k in d and d[k] is not None:
-                    return d[k]
-            return default
-
-        hidden = int(pick("hidden_size", default=1024))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=16))
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> Qwen3Config:
+        topology = d if parallel_config is None else parallel_config
+        hidden = int(pick_config_value(d, "hidden_size", default=1024))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=16))
         return cls(
             hidden_size=hidden,
-            n_layers=int(pick("n_layers", "num_hidden_layers", default=28)),
+            n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=28)),
             n_heads=n_heads,
-            n_kv_heads=int(pick("n_kv_heads", "num_key_value_heads", default=n_heads)),
-            head_dim=int(pick("head_dim", default=hidden // n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=3072)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-6)),
-            rope_theta=float(pick("rope_theta", default=1e6)),
-            max_position_embeddings=int(pick("max_position_embeddings", default=40960)),
-            vocab_size=int(pick("vocab_size", default=151936)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=True)),
-            sliding_window=int(pick("sliding_window", default=0)),
-            attention_bias=bool(pick("attention_bias", default=False)),
-            tp_size=int(pick("tp_size", default=1)),
-            tp_rank=int(pick("tp_rank", default=0)),
-            dp_size=int(pick("dp_size", default=1)),
-            dp_rank=int(pick("dp_rank", default=0)),
-            layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
+            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
+            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=3072)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=1e6)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=40960)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=151936)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=True)),
+            sliding_window=int(pick_config_value(d, "sliding_window", default=0)),
+            attention_bias=bool(pick_config_value(d, "attention_bias", default=False)),
+            tp_size=int(pick_config_value(topology, "tp_size", default=1)),
+            tp_rank=int(pick_config_value(topology, "tp_rank", default=0)),
+            dp_size=int(pick_config_value(topology, "dp_size", default=1)),
+            dp_rank=int(pick_config_value(topology, "dp_rank", default=0)),
+            layers_to_capture=tuple(
+                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
+            ),
         )
 
     def head_split(self) -> tuple[int, int]:
@@ -427,17 +425,20 @@ class Qwen3ForCausalLM(PyModelBase):
     model: Qwen3Model
     lm_head: ColumnParallelLinear
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        self.cfg = Qwen3Config.from_dict(config)
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        topology = config if parallel_config is None else parallel_config
+        self.cfg = Qwen3Config.from_dict(config, topology)
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.dtype = dtype
         self.device = device
 
         tp = self.cfg.tp_size
         dp = self.cfg.dp_size
-        if tp * dp != int(config.get("world_size", tp * dp)):
+        if tp * dp != int(topology.get("world_size", tp * dp)):
             raise ValueError("world_size must equal tp_size * dp_size")
         if not 0 <= self.cfg.dp_rank < dp:
             raise ValueError("dp_rank must be in [0, dp_size)")
@@ -455,12 +456,10 @@ class Qwen3ForCausalLM(PyModelBase):
     # -- weight loading ---------------------------------------------------
     def load_weights(
         self,
-        state_dicts: list,
-        tp_rank: int,
-        tp_size: int,
+        state_dicts: Sequence[StateDictLike],
     ) -> None:
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
-        ctx = ParallelLoadContext(tp_rank, tp_size)
+        ctx = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
         load_causal_lm_weights(
             self.model, self.lm_head.weight, all_weights, ctx, tie_word_embeddings=self.cfg.tie_word_embeddings
         )

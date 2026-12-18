@@ -442,7 +442,7 @@ TEST_P(DeepseekV41UnifiedAttentionTest,
                  1);
   ModelInputParams input;
   input.meta.batch_forward_type = BatchForwardType::DECODE;
-  input.is_spec_verify = count > 1 && !proposal;
+  input.meta.num_speculative_tokens = proposal ? 0 : count - 1;
   input.use_dflash_proposal_attention = proposal;
   input.meta.num_sequences = 3;
   input.meta.q_max_seq_len = count;
@@ -486,7 +486,7 @@ TEST_P(DeepseekV41UnifiedAttentionTest,
   if (!proposal) {
     ModelInputParams prefill_input = input;
     prefill_input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-    prefill_input.is_spec_verify = false;
+    prefill_input.meta.num_speculative_tokens = 0;
     prepare(prefill_shared, prefill_input, /*active=*/2, /*extent=*/0);
     expected_prefill = attention
                            ->forward(hidden,

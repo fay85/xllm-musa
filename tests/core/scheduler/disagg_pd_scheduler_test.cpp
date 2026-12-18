@@ -420,10 +420,6 @@ class TestDisaggPDScheduler final
                                                   size_t num_tokens) {
     return amortized_token_latency(latency, num_tokens);
   }
-
-  void update_metrics(std::vector<Sequence*>& sequences) {
-    update_token_latency_metrics(sequences);
-  }
 };
 
 class FirstGenerationOrderService final : public proto::DisaggPDService {
@@ -2188,56 +2184,6 @@ TEST(DisaggPDSchedulerTest, AmortizedTokenLatencyRoundsHalfUp) {
   EXPECT_EQ(TestDisaggPDScheduler::amortized_token_latency_for_test(37, 1), 37);
 }
 
-TEST(DisaggPDSchedulerTest, SchedulerDoesNotOverwriteSpeculativeOutputGauge) {
-  FakeEngine engine(/*num_blocks=*/8,
-                    /*block_size=*/2,
-                    /*num_speculative_tokens=*/1);
-  TestDisaggPDScheduler scheduler(&engine, make_mtp_decode_options());
-  GAUGE_SET(speculative_mean_acceptance_length, 4.25);
-
-  std::shared_ptr<Request> first_request = make_request({1, 2, 3, 4});
-  Sequence* first_sequence = first_request->sequences()[0].get();
-  first_sequence->kv_state().set_kv_cache_tokens_num(
-      first_sequence->num_prompt_tokens());
-  for (int32_t token_id = 10; token_id < 15; ++token_id) {
-    first_sequence->append_token(Token(token_id));
-  }
-
-  std::shared_ptr<Request> second_request = make_request({5, 6, 7, 8});
-  Sequence* second_sequence = second_request->sequences()[0].get();
-  second_sequence->kv_state().set_kv_cache_tokens_num(
-      second_sequence->num_prompt_tokens());
-  for (int32_t token_id = 20; token_id < 23; ++token_id) {
-    second_sequence->append_token(Token(token_id));
-  }
-
-  std::vector<Sequence*> sequences = {first_sequence, second_sequence};
-  scheduler.update_metrics(sequences);
-
-  EXPECT_DOUBLE_EQ(GAUGE_speculative_mean_acceptance_length.get_value(), 4.25);
-  EXPECT_EQ(first_sequence->generated_tokens_since_latency(), 0u);
-  EXPECT_EQ(second_sequence->generated_tokens_since_latency(), 0u);
-}
-
-TEST(DisaggPDSchedulerTest, SpeculativeMetricsSilentWhenDisabled) {
-  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
-  // make_options() keeps num_speculative_tokens at its default of 0.
-  TestDisaggPDScheduler scheduler(&engine, make_options());
-
-  GAUGE_SET(speculative_mean_acceptance_length, -1.0);
-
-  std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
-  Sequence* sequence = request->sequences()[0].get();
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
-  sequence->append_token(Token(10));
-  sequence->append_token(Token(11));
-  std::vector<Sequence*> sequences = {sequence};
-
-  scheduler.update_metrics(sequences);
-
-  EXPECT_DOUBLE_EQ(GAUGE_speculative_mean_acceptance_length.get_value(), -1.0);
-}
-
 TEST(DisaggPDSchedulerTest, StructuredOutputFieldsPreserveWireTags) {
   EXPECT_EQ(proto::DisaggRequest::kIncludeStopStrInOutputFieldNumber, 39);
   EXPECT_EQ(proto::DisaggRequest::kJsonObjectFieldNumber, 40);
@@ -2914,22 +2860,22 @@ TEST_F(ReservationTest,
     ASSERT_EQ(decode.try_admit(handed_off_a), DecodeAdmissionResult::ADMITTED);
     ASSERT_TRUE(decode.decode_schedule(handed_off_a, "prefill-a", "inc-a1"));
     ASSERT_TRUE(decode.decode_recv_first_generation(
-        "handoff-a",
-        42,
-        false,
-        0.0f,
-        0.1,
-        0.0,
+        /*req_id=*/"handoff-a",
+        /*token_id=*/42,
+        /*has_logprob=*/false,
+        /*logprob=*/0.0f,
+        /*time_to_first_token_latency_seconds=*/0.1,
+        /*upstream_elapsed_seconds=*/0.0,
         {},
         {},
-        "PUSH",
+        /*kv_cache_transfer_mode=*/"PUSH",
         {},
         {},
         {},
-        1,
-        0,
+        /*src_dp_size=*/1,
+        /*src_dp_rank=*/0,
         /*prefill_text_withheld=*/false,
-        torch::tensor({1.0f})));
+        torch::tensor(/*values=*/{1.0f})));
 
     auto waiting_b = make_request({9, 10, 11, 12}, "wait-b");
     waiting_b->state().pd_reservation_id = "resv-b";
@@ -2993,13 +2939,16 @@ TEST_F(ReservationTest,
     ASSERT_EQ(decode.try_admit(waiting_pull), DecodeAdmissionResult::ADMITTED);
     ASSERT_TRUE(decode.decode_schedule(
         waiting_pull, "prefill-pull", "inc-pull-1", /*revision=*/10));
-    EXPECT_GT(waiting_pull->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+    EXPECT_GT(waiting_pull->sequences()[0]->kv_state().num_blocks(
+                  /*type=*/BlockType::KV),
               0u);
 
-    decode.on_prefill_instance_down("prefill-pull", "inc-pull-1",
+    decode.on_prefill_instance_down(/*instance_name=*/"prefill-pull",
+                                    /*incarnation_id=*/"inc-pull-1",
                                     /*revision=*/11);
     EXPECT_TRUE(decode.reservations_empty());
-    EXPECT_EQ(waiting_pull->sequences()[0]->kv_state().num_blocks(BlockType::KV),
+    EXPECT_EQ(waiting_pull->sequences()[0]->kv_state().num_blocks(
+                  /*type=*/BlockType::KV),
               0u);
     EXPECT_EQ(waiting_pull->sequences()[0]->last_block_id(BlockType::EMBEDDING),
               -1);
@@ -3084,17 +3033,17 @@ TEST_F(ReservationTest,
   }
 }
 
-TEST_F(ReservationTest,
-       PrefillRestartNewIncarnationReclaimsStaleReservations) {
+TEST_F(ReservationTest, PrefillRestartNewIncarnationReclaimsStaleReservations) {
   auto options = make_mtp_decode_options(/*dp_size=*/2);
   options.kv_cache_transfer_mode("PULL");
   TestDisaggPDScheduler decode(&engine_, options);
 
   // 1) Initial seed_only snapshot initializes an unseen peer without retiring
   // anything, and must never supersede a live incarnation already observed.
-  decode.on_prefill_instance_up(
-      "prefill-seeded", "inc-seed", /*registration_revision=*/5,
-      /*seed_only=*/true);
+  decode.on_prefill_instance_up(/*instance_name=*/"prefill-seeded",
+                                /*incarnation_id=*/"inc-seed",
+                                /*registration_revision=*/5,
+                                /*seed_only=*/true);
   auto live_first = make_request({1, 2, 3, 4}, "req-live-first");
   live_first->state().pd_reservation_id = "resv-live-first";
   ASSERT_EQ(decode.try_admit(live_first), DecodeAdmissionResult::ADMITTED);
@@ -3139,7 +3088,9 @@ TEST_F(ReservationTest,
   stale_rpc_norev->state().pd_reservation_id = "resv-stale-norev";
   ASSERT_EQ(decode.try_admit(stale_rpc_norev), DecodeAdmissionResult::ADMITTED);
   EXPECT_FALSE(decode.decode_schedule(
-      stale_rpc_norev, "prefill-race", "inc-unseen-old-norev-2",
+      stale_rpc_norev,
+      /*prefill_instance_name=*/"prefill-race",
+      /*prefill_incarnation_id=*/"inc-unseen-old-norev-2",
       /*revision=*/0));
   EXPECT_GE(live_first->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   auto live_second = make_request({5, 6, 7, 8}, "req-live-second");
@@ -3203,14 +3154,13 @@ TEST_F(ReservationTest,
       newer_peer_req, "prefill-newer", "inc-n1", /*revision=*/50));
   decode.reconcile_prefill_instances(/*live_peers=*/{},
                                      /*snapshot_revision=*/40);
-  // prefill-a (rev 30 <= 40) is reclaimed; prefill-newer (rev 50 > 40) survives.
   EXPECT_EQ(faster_req->sequences()[0]->last_block_id(BlockType::EMBEDDING),
             -1);
   EXPECT_GE(newer_peer_req->sequences()[0]->last_block_id(BlockType::EMBEDDING),
             0);
 
-  EXPECT_TRUE(
-      decode.release_reservation("req-newer-peer", "resv-newer-peer"));
+  EXPECT_TRUE(decode.release_reservation(/*req_id=*/"req-newer-peer",
+                                         /*reservation_id=*/"resv-newer-peer"));
   EXPECT_TRUE(decode.reservations_empty());
   EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));

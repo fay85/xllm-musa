@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,7 @@ from xllm.python.model_executor.runner import RunnerConfig
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     load_causal_lm_weights,
     load_draft_embedding_if_present,
     load_draft_lm_head_if_present,
@@ -92,20 +93,21 @@ class DFlashQwen3Config(Qwen3Config):
         return values
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DFlashQwen3Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> DFlashQwen3Config:
+        topology = d if parallel_config is None else parallel_config
         normalized_config = dict(d)
         rope_parameters = d.get("rope_parameters") or {}
         if normalized_config.get("rope_theta") is None:
             normalized_config["rope_theta"] = rope_parameters.get("rope_theta")
 
-        base = Qwen3Config.from_dict(normalized_config)
+        base = Qwen3Config.from_dict(normalized_config, topology)
         draft_vocab_size = int(d.get("draft_vocab_size") or base.vocab_size)
-        cp_size = int(d.get("cp_size", 1))
+        cp_size = int(topology.get("cp_size", 1))
         return cls(
             **base.__dict__,
             draft_vocab_size=draft_vocab_size,
             num_speculative_tokens=int(d.get("num_speculative_tokens", 0)),
-            world_size=int(d.get("world_size", base.tp_size * base.dp_size * cp_size)),
+            world_size=int(topology.get("world_size", base.tp_size * base.dp_size * cp_size)),
             use_sliding_window=bool(d.get("use_sliding_window", False)),
             layer_types=tuple(d.get("layer_types") or ()),
             cp_size=cp_size,
@@ -366,9 +368,8 @@ class DFlashQwen3Model(Qwen3Model):
                     return None
         return projected_hidden
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> ScopedWeightLoader:
-        all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
-        ctx = ParallelLoadContext(tp_rank, tp_size)
+    def load_weights(self, all_weights: ScopedWeightLoader) -> None:
+        ctx = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
         # Only decoder layers + norm single-root lock; optional draft tensors below use all_weights.
         load_causal_lm_weights(self, None, all_weights, ctx, tie_word_embeddings=False, load_embedding=False)
         load_draft_embedding_if_present(self, all_weights, context=ctx)
@@ -376,7 +377,6 @@ class DFlashQwen3Model(Qwen3Model):
         self.fc.load_weights(all_weights, ctx)
         all_weights.load_tensor(self.hidden_norm.weight, "hidden_norm.weight")
         self._build_context_kv_buffers()
-        return all_weights
 
     def adapt_weights_for_reference_model(
         self,
@@ -396,11 +396,14 @@ class DFlashQwen3ForCausalLM(PyModelBase):
     config_cls: type[DFlashQwen3Config] = DFlashQwen3Config
     model_cls: type[DFlashQwen3Model] = DFlashQwen3Model
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
-        self.cfg = self.config_cls.from_dict(config)
+        self.cfg = self.config_cls.from_dict(config, topology)
         self.cfg.validate()
-        self.dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        self.dtype = self.resolve_dtype(config)
         self.device = torch.device(config.get("device", "npu"))
         self.model = self.model_cls(self.cfg, self.dtype, self.device)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head: nn.Module | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -442,12 +445,13 @@ class DFlashQwen3ForCausalLM(PyModelBase):
             )
         )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        all_weights = self.model.load_weights(state_dicts, tp_rank, tp_size)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
+        self.model.load_weights(all_weights)
         load_draft_lm_head_if_present(
             self,
             all_weights,
-            context=ParallelLoadContext(tp_rank, tp_size),
+            context=ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size),
         )
 
     def adapt_weights_for_reference_model(

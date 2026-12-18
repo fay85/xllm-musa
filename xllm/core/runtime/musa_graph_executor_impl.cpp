@@ -337,7 +337,7 @@ bool MusaGraphPersistentParam::can_use_llm_decode_fast_path(
     const torch::Tensor& positions,
     const ModelInputParams& params,
     const layer::Fa3AttentionMetadata& fa3_metadata) const {
-  if (!params.meta.batch_forward_type.is_decode() || positions.dim() != 1) {
+  if (!uses_flattened_decode_attention(params) || positions.dim() != 1) {
     return false;
   }
   const bool device_token_metadata_ok =
@@ -551,7 +551,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
   int64_t actual_batch_size = params.meta.num_sequences;
   if (params.meta.actual_num_sequences > 0) {
     actual_batch_size = params.meta.actual_num_sequences;
-  } else if (params.meta.batch_forward_type.is_decode()) {
+  } else if (uses_flattened_decode_attention(params)) {
     actual_batch_size = static_cast<int64_t>(actual_num_tokens);
   }
   // Validate row capacity before updating any persistent graph inputs.
@@ -560,7 +560,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
       << "block_tables exceeds the persistent graph row capacity";
   // Only decode has one block-table row per padded query token. Verify has
   // multiple query tokens per sequence and retains sequence-sized metadata.
-  if (params.meta.batch_forward_type.is_decode()) {
+  if (uses_flattened_decode_attention(params)) {
     CHECK_LE(padded_num_tokens, persistent_block_tables_.size(0))
         << "padded block-table rows exceed the persistent capacity";
   }
@@ -572,7 +572,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
   const bool has_linear_state =
       params.embedding.linear_state_indices.defined() ||
       !params.embedding.linear_state_ids.empty();
-  if (params.is_spec_verify && has_linear_state) {
+  if (params.has_verification_queries() && has_linear_state) {
     // Host forward checks do not run during replay. Validate before copying
     // checkpoint selectors into the persistent graph buffers.
     CHECK(params.num_accepted_tokens.defined());
@@ -587,8 +587,8 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
           << "spec verify accepted prefix length exceeds checkpoint width";
     }
   }
-  const bool pad_linear_state =
-      params.meta.batch_forward_type.is_decode() && !params.is_spec_verify;
+  const bool pad_linear_state = uses_flattened_decode_attention(params) &&
+                                !params.has_verification_queries();
   const int64_t linear_state_rows = pad_linear_state && padded_num_tokens > 0
                                         ? padded_num_tokens
                                         : actual_batch_size;
@@ -679,7 +679,6 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
       }
     }
     params_for_capture->attn_metadata = attn_metadata;
-    params_for_capture->is_spec_verify = params.is_spec_verify;
     return params_for_capture;
   };
 
@@ -751,7 +750,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
         .copy_(params.attention.device.kv_seq_lens.slice(
                    /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1),
                /*non_blocking=*/true);
-    if (params.meta.batch_forward_type.is_decode() &&
+    if (uses_flattened_decode_attention(params) &&
         padded_num_tokens > actual_num_tokens) {
       kv_seq_lens_
           .slice(/*dim=*/0,
@@ -778,7 +777,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
           .slice(/*dim=*/0,
                  /*start=*/actual_num_tokens,
                  /*end=*/padded_num_tokens)
-          .fill_(params.meta.batch_forward_type.is_decode() ? -1 : 0);
+          .fill_(uses_flattened_decode_attention(params) ? -1 : 0);
     }
 
     if (params.attention.device.kv_cache_tokens_nums.defined()) {
@@ -863,7 +862,7 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
   slice_persistent_block_tables.copy_(source_block_tables,
                                       /*non_blocking=*/true);
   const bool pad_decode_block_tables =
-      params.meta.batch_forward_type.is_decode() &&
+      uses_flattened_decode_attention(params) &&
       padded_num_tokens > static_cast<uint32_t>(actual_block_table_batch);
   if (pad_decode_block_tables) {
     persistent_block_tables_
@@ -988,9 +987,8 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
                /*start=*/0,
                /*end=*/actual_batch_size + 1)
         .copy_(params.attention.device.paged_kv_indptr, /*non_blocking=*/true);
-    const bool pad_decode_metadata =
-        params.meta.batch_forward_type.is_decode() &&
-        padded_num_tokens > actual_num_tokens;
+    const bool pad_decode_metadata = uses_flattened_decode_attention(params) &&
+                                     padded_num_tokens > actual_num_tokens;
     if (pad_decode_metadata) {
       persistent_paged_kv_indptr_
           .slice(/*dim=*/0,
@@ -1037,11 +1035,11 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
           .fill_(1);
     }
     const int64_t metadata_batch =
-        params.meta.batch_forward_type.is_decode() && padded_num_tokens > 0
+        uses_flattened_decode_attention(params) && padded_num_tokens > 0
             ? padded_num_tokens
             : actual_batch_size;
     attn_metadata->q_cu_seq_lens =
-        params.meta.batch_forward_type.is_decode()
+        uses_flattened_decode_attention(params)
             ? persistent_decode_qo_indptr(metadata_batch)
             : q_seq_lens(metadata_batch + 1);
     attn_metadata->kv_cu_seq_lens = kv_seq_lens(metadata_batch + 1);
@@ -1099,7 +1097,8 @@ std::optional<ModelInputParams> MusaGraphPersistentParam::update(
               cu_seqlens_q,
               attn_metadata->kv_seq_lens);
     }
-  } else if (params.is_spec_verify && attn_metadata->is_chunked_prefill) {
+  } else if (params.has_verification_queries() &&
+             attn_metadata->is_chunked_prefill) {
     attn_metadata->fa3_metadata.share_fa3_scheduler_metadata = true;
     attn_metadata->fa3_metadata.fa3_scheduler_metadata =
         kernel::musa::fa3_prefill_scheduler_metadata(
@@ -1637,10 +1636,6 @@ MusaGraphExecutorImpl::get_graph_memory_usage_stats() {
   return stats;
 }
 
-size_t MusaGraphExecutorImpl::get_graph_memory_usage_bytes() {
-  return get_graph_memory_usage_stats().executor_total_bytes;
-}
-
 void MusaGraphExecutorImpl::log_graph_memory_after_capture() {
   const GraphMemoryUsageStats stats = get_graph_memory_usage_stats();
   if (stats.executor_total_bytes <= last_logged_executor_total_bytes_) {
@@ -1723,7 +1718,7 @@ ModelOutput MusaGraphExecutorImpl::attach_aux_hidden_states_if_needed(
 ModelInputParams MusaGraphExecutorImpl::maybe_precompute_embedding_for_graph(
     const torch::Tensor& tokens,
     const ModelInputParams& params) const {
-  if (!params.meta.batch_forward_type.is_decode() ||
+  if (!uses_flattened_decode_attention(params) ||
       is_qwen3_5_mtp_model_type(args_.model_type())) {
     return params;
   }
@@ -1765,7 +1760,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
                                        const ModelInputParams& params) {
   torch::NoGradGuard no_grad;
   const bool is_prefill = params.meta.batch_forward_type.is_prefill();
-  const bool is_decode = params.meta.batch_forward_type.is_decode();
+  const bool is_decode = uses_flattened_decode_attention(params);
 
   if (params.meta.q_max_seq_len == 0 || params.meta.num_sequences == 0) {
     ModelInputParams eager_params = params;
@@ -1814,16 +1809,16 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     return result;
   }
 
-  if (params.meta.batch_forward_type.is_chunked_prefill() ||
+  const bool is_grouped_verify = uses_grouped_speculative_queries(params);
+  if (is_grouped_verify ||
+      params.meta.batch_forward_type.is_chunked_prefill() ||
       params.meta.batch_forward_type.is_mixed()) {
     const int64_t tp_size =
         options_.world_size() / std::max(options_.dp_size(), 1);
     const bool use_mrope = positions.dim() == 2 && positions.size(0) == 3 &&
                            !args_.rope_scaling_mrope_section().empty();
     const bool spec_verify_supported =
-        params.is_spec_verify &&
-        params.meta.batch_forward_type.is_chunked_prefill() &&
-        is_qwen3_5_target_model_type(args_.model_type()) &&
+        is_grouped_verify && is_qwen3_5_target_model_type(args_.model_type()) &&
         args_.linear_key_head_dim() == 128 &&
         args_.linear_value_head_dim() == 128 &&
         args_.linear_conv_kernel_dim() == 4 &&

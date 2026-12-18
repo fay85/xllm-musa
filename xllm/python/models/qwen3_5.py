@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,6 +42,7 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     gqa_head_split,
     load_causal_lm_weights,
 )
@@ -50,7 +52,7 @@ from xllm.python.model_loader.weight_streaming import (
     StreamedWeightBindings,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import PyModelBase, pick_config_value
 
 
 @dataclass
@@ -107,72 +109,73 @@ class Qwen3_5Config:
     jev_prompt_attention: str = "causal"
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Qwen3_5Config:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for key in keys:
-                if key in d and d[key] is not None:
-                    return d[key]
-            return default
-
+    def from_dict(cls, d: dict[str, Any], parallel_config: Mapping[str, Any] | None = None) -> Qwen3_5Config:
+        topology = d if parallel_config is None else parallel_config
         jev_prompt_attention = d.get("jev_prompt_attention", "causal")
         if jev_prompt_attention not in ("causal", "bidirectional"):
             raise ValueError("jev_prompt_attention must be causal or bidirectional")
 
-        n_layers = int(pick("n_layers", "num_hidden_layers", default=0))
-        interval = int(pick("full_attention_interval", default=4))
-        layer_types = list(pick("layer_types", default=[]))
+        n_layers = int(pick_config_value(d, "n_layers", "num_hidden_layers", default=0))
+        interval = int(pick_config_value(d, "full_attention_interval", default=4))
+        layer_types = list(pick_config_value(d, "layer_types", default=[]))
         if not layer_types:
             layer_types = ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(n_layers)]
         if len(layer_types) != n_layers:
             raise ValueError("layer_types must contain one entry per hidden layer")
 
-        hidden_size = int(pick("hidden_size", default=0))
-        n_heads = int(pick("n_heads", "num_attention_heads", default=0))
-        tp_size = int(pick("tp_size", default=1))
-        dp_size = int(pick("dp_size", default=1))
-        world_size = int(pick("world_size", default=tp_size * dp_size))
-        ep_size = int(pick("ep_size", default=1))
-        num_experts = int(pick("num_experts", "n_routed_experts", default=0))
-        degree = int(pick("expert_parallel_degree", default=0))
-        enable_mega_moe = bool(pick("enable_mega_moe", default=False))
+        hidden_size = int(pick_config_value(d, "hidden_size", default=0))
+        n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=0))
+        tp_size = int(pick_config_value(topology, "tp_size", default=1))
+        dp_size = int(pick_config_value(topology, "dp_size", default=1))
+        world_size = int(pick_config_value(topology, "world_size", default=tp_size * dp_size))
+        ep_size = int(pick_config_value(topology, "ep_size", default=1))
+        num_experts = int(pick_config_value(d, "num_experts", "n_routed_experts", default=0))
+        degree = int(pick_config_value(topology, "expert_parallel_degree", default=0))
+        enable_mega_moe = bool(pick_config_value(d, "enable_mega_moe", default=False))
         eplv2_sp = True
         eplv2_mode = "auto"
         eplv2_token_limit = 512
         if (
-            str(pick("device", default="cuda")).split(":", 1)[0] in ("npu", "privateuseone")
+            str(pick_config_value(d, "device", default="cuda")).split(":", 1)[0] in ("npu", "privateuseone")
             and num_experts > 0
             and degree == 2
             and not enable_mega_moe
         ):
-            sp_value = int(pick("eplv2_sequence_parallel", default=os.getenv("XLLM_EPLV2_SEQUENCE_PARALLEL", "1")))
+            sp_value = int(
+                pick_config_value(d, "eplv2_sequence_parallel", default=os.getenv("XLLM_EPLV2_SEQUENCE_PARALLEL", "1"))
+            )
             if sp_value not in (0, 1):
                 raise ValueError("Qwen3.5 EPLv2 sequence parallelism must be 0 or 1")
             eplv2_sp = bool(sp_value)
-            eplv2_mode = str(pick("eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto")))
+            eplv2_mode = str(pick_config_value(d, "eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto")))
             if eplv2_mode not in ("auto", "mc2", "alltoall"):
                 raise ValueError("Qwen3.5 EPLv2 communication mode must be auto, mc2 or alltoall")
             try:
                 eplv2_token_limit = int(
-                    pick("eplv2_mc2_max_tokens_per_rank", default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512"))
+                    pick_config_value(
+                        d, "eplv2_mc2_max_tokens_per_rank", default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512")
+                    )
                 )
             except ValueError as error:
                 raise ValueError(
                     "eplv2_mc2_max_tokens_per_rank (XLLM_EPLV2_MC2_MAX_TOKENS) must be an integer"
                 ) from error
-        rope_parameters = pick("rope_parameters", default={})
+        rope_parameters = pick_config_value(d, "rope_parameters", default={})
         if not isinstance(rope_parameters, dict):
             rope_parameters = {}
-        rope_scaling = pick("rope_scaling", default={})
+        rope_scaling = pick_config_value(d, "rope_scaling", default={})
         if not isinstance(rope_scaling, dict):
             rope_scaling = {}
-        mrope_section = pick(
+        mrope_section = pick_config_value(
+            d,
             "rope_scaling_mrope_section",
             default=rope_parameters.get(
                 "mrope_section",
                 rope_scaling.get("mrope_section", []),
             ),
         )
-        mrope_interleaved = pick(
+        mrope_interleaved = pick_config_value(
+            d,
             "rope_scaling_mrope_interleaved",
             default=rope_parameters.get(
                 "mrope_interleaved",
@@ -184,51 +187,53 @@ class Qwen3_5Config:
             hidden_size=hidden_size,
             n_layers=n_layers,
             n_heads=n_heads,
-            n_kv_heads=int(pick("n_kv_heads", "num_key_value_heads", default=0)),
-            head_dim=int(pick("head_dim", default=hidden_size // n_heads)),
-            intermediate_size=int(pick("intermediate_size", default=0)),
-            rms_norm_eps=float(pick("rms_norm_eps", default=1e-6)),
-            rope_theta=float(pick("rope_theta", default=1e7)),
-            partial_rotary_factor=float(pick("partial_rotary_factor", default=0.25)),
+            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=0)),
+            head_dim=int(pick_config_value(d, "head_dim", default=hidden_size // n_heads)),
+            intermediate_size=int(pick_config_value(d, "intermediate_size", default=0)),
+            rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
+            rope_theta=float(pick_config_value(d, "rope_theta", default=1e7)),
+            partial_rotary_factor=float(pick_config_value(d, "partial_rotary_factor", default=0.25)),
             rope_scaling_mrope_section=[int(section) for section in mrope_section],
             rope_scaling_mrope_interleaved=bool(mrope_interleaved),
-            max_position_embeddings=int(pick("max_position_embeddings", default=262144)),
-            vocab_size=int(pick("vocab_size", default=248320)),
+            max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=262144)),
+            vocab_size=int(pick_config_value(d, "vocab_size", default=248320)),
             layer_types=layer_types,
-            linear_conv_kernel_dim=int(pick("linear_conv_kernel_dim", default=4)),
-            linear_key_head_dim=int(pick("linear_key_head_dim", default=128)),
-            linear_value_head_dim=int(pick("linear_value_head_dim", default=128)),
-            linear_num_key_heads=int(pick("linear_num_key_heads", default=16)),
-            linear_num_value_heads=int(pick("linear_num_value_heads", default=32)),
-            attention_bias=bool(pick("attention_bias", default=False)),
-            attn_output_gate=bool(pick("attn_output_gate", default=True)),
-            tie_word_embeddings=bool(pick("tie_word_embeddings", default=False)),
+            linear_conv_kernel_dim=int(pick_config_value(d, "linear_conv_kernel_dim", default=4)),
+            linear_key_head_dim=int(pick_config_value(d, "linear_key_head_dim", default=128)),
+            linear_value_head_dim=int(pick_config_value(d, "linear_value_head_dim", default=128)),
+            linear_num_key_heads=int(pick_config_value(d, "linear_num_key_heads", default=16)),
+            linear_num_value_heads=int(pick_config_value(d, "linear_num_value_heads", default=32)),
+            attention_bias=bool(pick_config_value(d, "attention_bias", default=False)),
+            attn_output_gate=bool(pick_config_value(d, "attn_output_gate", default=True)),
+            tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=False)),
             num_experts=num_experts,
-            num_experts_per_tok=int(pick("num_experts_per_tok", default=0)),
-            decoder_sparse_step=int(pick("decoder_sparse_step", default=1)),
-            mlp_only_layers=[int(layer_id) for layer_id in pick("mlp_only_layers", default=[])],
-            norm_topk_prob=bool(pick("norm_topk_prob", default=True)),
-            moe_intermediate_size=int(pick("moe_intermediate_size", default=0)),
-            shared_expert_intermediate_size=int(pick("shared_expert_intermediate_size", default=0)),
+            num_experts_per_tok=int(pick_config_value(d, "num_experts_per_tok", default=0)),
+            decoder_sparse_step=int(pick_config_value(d, "decoder_sparse_step", default=1)),
+            mlp_only_layers=[int(layer_id) for layer_id in pick_config_value(d, "mlp_only_layers", default=[])],
+            norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
+            moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=0)),
+            shared_expert_intermediate_size=int(pick_config_value(d, "shared_expert_intermediate_size", default=0)),
             tp_size=tp_size,
-            tp_rank=int(pick("tp_rank", default=0)),
+            tp_rank=int(pick_config_value(topology, "tp_rank", default=0)),
             dp_size=dp_size,
-            dp_rank=int(pick("dp_rank", default=0)),
+            dp_rank=int(pick_config_value(topology, "dp_rank", default=0)),
             world_size=world_size,
-            moe_tp_size=int(pick("moe_tp_size", default=world_size // max(ep_size, 1))),
-            moe_tp_rank=int(pick("moe_tp_rank", default=0)),
+            moe_tp_size=int(pick_config_value(topology, "moe_tp_size", default=world_size // max(ep_size, 1))),
+            moe_tp_rank=int(pick_config_value(topology, "moe_tp_rank", default=0)),
             ep_size=ep_size,
-            ep_rank=int(pick("ep_rank", default=0)),
+            ep_rank=int(pick_config_value(topology, "ep_rank", default=0)),
             enable_mega_moe=enable_mega_moe,
-            sequence_parallel_enabled=bool(pick("sequence_parallel_enabled", default=False)),
-            mega_moe_context=pick("mega_moe_context", default=None),
-            mega_moe_ccl_buffer_size=int(pick("mega_moe_ccl_buffer_size", default=0)),
-            mega_moe_num_max_tokens_per_rank=int(pick("mega_moe_num_max_tokens_per_rank", default=0)),
+            sequence_parallel_enabled=bool(pick_config_value(d, "sequence_parallel_enabled", default=False)),
+            mega_moe_context=pick_config_value(d, "mega_moe_context", default=None),
+            mega_moe_ccl_buffer_size=int(pick_config_value(d, "mega_moe_ccl_buffer_size", default=0)),
+            mega_moe_num_max_tokens_per_rank=int(pick_config_value(d, "mega_moe_num_max_tokens_per_rank", default=0)),
             expert_parallel_degree=degree,
             eplv2_sequence_parallel=eplv2_sp,
             eplv2_comm_mode=eplv2_mode,
             eplv2_mc2_max_tokens_per_rank=eplv2_token_limit,
-            layers_to_capture=tuple(int(layer_id) for layer_id in pick("layers_to_capture", default=[])),
+            layers_to_capture=tuple(
+                int(layer_id) for layer_id in pick_config_value(d, "layers_to_capture", default=[])
+            ),
             jev_prompt_attention=jev_prompt_attention,
         )
 
@@ -240,6 +245,7 @@ class Qwen3_5Config:
         *,
         allow_speculative_decoding: bool = False,
         allow_draft_engine: bool = False,
+        parallel_config: Mapping[str, Any] | None = None,
     ) -> Qwen3_5Config:
         """Resolve the Qwen3.5 parallel execution policy for one host.
 
@@ -252,7 +258,8 @@ class Qwen3_5Config:
         hosts retain the default restriction. MTP drafts also opt in to the
         draft-engine path explicitly.
         """
-        cfg = cls.from_dict(config)
+        topology = config if parallel_config is None else parallel_config
+        cfg = cls.from_dict(config, topology)
         decoder_layer_cls = get_qwen3_5_decoder_layer_class(device)
         ordinary_lv2 = (
             device.type in ("npu", "privateuseone")
@@ -261,7 +268,7 @@ class Qwen3_5Config:
             and not cfg.enable_mega_moe
         )
         if ordinary_lv2:
-            if int(config.get("cp_size", 1)) != 1:
+            if int(topology.get("cp_size", 1)) != 1:
                 raise NotImplementedError("Qwen3.5 EPLv2 requires CP=1")
             if int(config.get("num_speculative_tokens", 0)) != 0 and not allow_speculative_decoding:
                 raise NotImplementedError("This Qwen3.5 host does not support speculative decoding with EPLv2")
@@ -277,7 +284,9 @@ class Qwen3_5Config:
             # Explicit Lv2 owns the token layout for every instance role.
             cfg.sequence_parallel_enabled = cfg.eplv2_sequence_parallel and cfg.tp_size > 1
         else:
-            cfg.sequence_parallel_enabled = resolve_sequence_parallel(config, decoder_layer_cls)
+            cfg.sequence_parallel_enabled = resolve_sequence_parallel(
+                config, decoder_layer_cls, parallel_config=topology
+            )
         config["sequence_parallel_enabled"] = cfg.sequence_parallel_enabled
         cfg.validate()
         return cfg
@@ -486,11 +495,15 @@ class Qwen3_5ForCausalLM(PyModelBase):
         del config
         return True
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
-        self.cfg = Qwen3_5Config.prepare_execution_config(config, device, allow_speculative_decoding=True)
+        self.cfg = Qwen3_5Config.prepare_execution_config(
+            config, device, allow_speculative_decoding=True, parallel_config=parallel_config
+        )
         self.dtype = dtype
         self.device = device
         active = bool(config.get("weight_streaming_active", False))
@@ -512,12 +525,12 @@ class Qwen3_5ForCausalLM(PyModelBase):
             device=device,
         )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         all_weights = ScopedWeightLoader(
             state_dicts,
             src_prefixes=("model.language_model.", "model.", ""),
         )
-        context = ParallelLoadContext.from_config(self.cfg, tp_rank, tp_size)
+        context = ParallelLoadContext.from_config(self.cfg)
         load_causal_lm_weights(
             self.model,
             self.lm_head.weight,

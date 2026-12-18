@@ -482,11 +482,12 @@ class Qwen3_5GdnMetadataBuilder:
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         read_indices, write_indices = resolve_linear_state_io_indices(metadata, supports_distinct_slots=True)
-        if read_indices is None or write_indices is None:
+        if write_indices is None or read_indices is None:
             raise RuntimeError("Qwen3.5 GDN requires read/write state indices")
-        if read_indices.dim() != 1 or write_indices.shape != read_indices.shape:
-            raise ValueError("Qwen3.5 GDN state indices must be one-dimensional and shape-aligned")
+        if write_indices.dim() != 1:
+            raise ValueError("Qwen3.5 GDN state indices must be one-dimensional")
+        slots = write_indices.to(device=device, dtype=torch.int32).contiguous()
         return (
-            read_indices.to(device=device, dtype=torch.int32).contiguous(),
-            write_indices.to(device=device, dtype=torch.int32).contiguous(),
+            slots if read_indices is write_indices else read_indices.to(device=device, dtype=torch.int32).contiguous(),
+            slots,
         )

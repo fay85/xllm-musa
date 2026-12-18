@@ -131,17 +131,17 @@ def test_qwen35_nz_preparation_only_selects_npu_bf16_linear_weights(
     for layer in model.model.layers:
         layer.mlp.process_weights_after_loading()
     caster.assert_not_called()
-    model.load_weights([], 0, 1)
+    model.load_weights([])
     caster.assert_not_called()
     model.device = torch.device("privateuseone")
     model.dtype = torch.float16
-    model.load_weights([], 0, 1)
+    model.load_weights([])
     caster.assert_not_called()
 
     model.dtype = torch.bfloat16
     weights = dict(model.named_parameters())
     pointers = {weight.data_ptr(): name for name, weight in weights.items()}
-    model.load_weights([], 0, 1)
+    model.load_weights([])
     expected = {"lm_head.weight", "model.layers.0.self_attn.qkv_proj.weight", "model.layers.0.self_attn.o_proj.weight"}
     if use_moe:
         suffixes = (

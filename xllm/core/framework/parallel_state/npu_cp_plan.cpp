@@ -590,16 +590,10 @@ CpInputShardMeta build_input_shard_meta(
   const int32_t num_chunks = cp_size * 2;
   const int32_t num_sequences = static_cast<int32_t>(global_q_seq_lens.size());
 
-  int64_t global_real_token_count = 0;
-  int64_t local_padded_token_count = 0;
-  int64_t local_real_token_count = 0;
-
   std::vector<int64_t> source_vec;
   std::vector<int64_t> dest_vec;
   std::vector<int32_t> virtual_pos_vec;
-  std::vector<int32_t> local_q_seq_lens;
   std::vector<int32_t> local_padded_seq_lens;
-  local_q_seq_lens.reserve(num_sequences);
   local_padded_seq_lens.reserve(num_sequences);
 
   const int32_t* positions_data = global_positions.defined()
@@ -614,7 +608,6 @@ CpInputShardMeta build_input_shard_meta(
         ((q_i + num_chunks - 1) / num_chunks) * num_chunks;  // align_up to 2*cp
     const int32_t chunk_i = p_i / num_chunks;
     const int32_t local_len_i = 2 * chunk_i;  // constant across ranks
-    int32_t local_real_len_i = 0;  // real tokens owned by this rank for seq i
 
     const int32_t pos_start = (positions_data != nullptr &&
                                seq_token_offset < global_positions.numel())
@@ -630,8 +623,6 @@ CpInputShardMeta build_input_shard_meta(
       if (intra < q_i) {
         source_vec.push_back(seq_token_offset + intra);
         dest_vec.push_back(local_offset + j);
-        ++local_real_token_count;
-        ++local_real_len_i;
       }
     }
     // Second half: chunk `num_chunks - 1 - cp_rank`.
@@ -643,28 +634,17 @@ CpInputShardMeta build_input_shard_meta(
       if (intra < q_i) {
         source_vec.push_back(seq_token_offset + intra);
         dest_vec.push_back(local_offset + chunk_i + j);
-        ++local_real_token_count;
-        ++local_real_len_i;
       }
     }
 
-    // q_seq_lens / kv_seq_lens carry the real per-seq token count. The padded
-    // layout is conveyed separately
-    // via attn_padding_idx / local_padded_token_count so the ATB graph can
-    // unpad.
-    local_q_seq_lens.push_back(local_real_len_i);
     local_padded_seq_lens.push_back(local_len_i);
 
-    global_real_token_count += q_i;
-    local_padded_token_count += local_len_i;
     seq_token_offset += q_i;
     local_offset += local_len_i;
   }
 
-  shard_meta.global_real_token_count = global_real_token_count;
-  shard_meta.local_padded_token_count = local_padded_token_count;
-  shard_meta.local_real_token_count = local_real_token_count;
-  shard_meta.local_real_seq_lens = std::move(local_q_seq_lens);
+  shard_meta.global_real_token_count = seq_token_offset;
+  shard_meta.local_padded_token_count = local_offset;
   shard_meta.local_padded_seq_lens = std::move(local_padded_seq_lens);
 
   shard_meta.input_source_indices = torch::tensor(
@@ -677,18 +657,16 @@ CpInputShardMeta build_input_shard_meta(
   return shard_meta;
 }
 
-CpOutputMergeMeta build_output_merge_meta(
+torch::Tensor build_output_restore_indices(
     int32_t cp_size,
     const std::vector<int32_t>& global_q_seq_lens,
     int64_t local_padded_token_count) {
-  CpOutputMergeMeta merge_meta;
   const int32_t num_chunks = cp_size * 2;
   const int32_t num_sequences = static_cast<int32_t>(global_q_seq_lens.size());
 
   // output_restore_indices[g] = offset into the CP rank-major all-gathered
   // hidden (size global_padded_token_count) where global-real token g lives.
   std::vector<int64_t> restore_vec;
-  int64_t global_padded_token_count = 0;
   int64_t gather_seq_offset =
       0;  // per-rank offset of seq i (same on all ranks)
   for (int32_t i = 0; i < num_sequences; ++i) {
@@ -713,12 +691,10 @@ CpOutputMergeMeta build_output_merge_meta(
       restore_vec.push_back(gathered_idx);
     }
     gather_seq_offset += 2 * chunk_i;
-    global_padded_token_count += p_i;
   }
-  merge_meta.global_padded_token_count = global_padded_token_count;
-  merge_meta.output_restore_indices = torch::tensor(
-      restore_vec, torch::dtype(torch::kInt64).device(torch::kCPU));
-  return merge_meta;
+  return torch::tensor(
+      restore_vec,
+      torch::dtype(/*dtype=*/torch::kInt64).device(/*device=*/torch::kCPU));
 }
 
 std::vector<int32_t> preserve_length_layout(const std::vector<int32_t>& lengths,
@@ -851,14 +827,6 @@ CpInputShardMeta copy_input_shard_meta_to(const CpInputShardMeta& meta,
   result.input_destination_indices =
       safe_to(meta.input_destination_indices, device, true);
   result.local_position_ids = safe_to(meta.local_position_ids, device, true);
-  return result;
-}
-
-CpOutputMergeMeta copy_output_merge_meta_to(const CpOutputMergeMeta& meta,
-                                            const torch::Device& device) {
-  CpOutputMergeMeta result = meta;
-  result.output_restore_indices =
-      safe_to(meta.output_restore_indices, device, true);
   return result;
 }
 
@@ -1000,15 +968,6 @@ CpPlanInput make_plan_input(const ForwardInput& processed_input,
         processed_input.input_params.attention.device.q_seq_lens);
   }
 
-  torch::Tensor global_positions = processed_input.host_positions();
-  if (!global_positions.defined() || global_positions.numel() == 0) {
-    global_positions = processed_input.positions;
-    if (global_positions.defined() && !global_positions.device().is_cpu()) {
-      global_positions =
-          global_positions.to(torch::kCPU).contiguous().to(torch::kInt32);
-    }
-  }
-
   std::vector<int32_t> kv_cache_tokens_per_seq =
       processed_input.input_params.attention.host.kv_cache_tokens_nums;
   if (kv_cache_tokens_per_seq.empty()) {
@@ -1018,7 +977,14 @@ CpPlanInput make_plan_input(const ForwardInput& processed_input,
 
   CpPlanInput plan_input;
   plan_input.q_seq_lens = std::move(global_q_seq_lens);
-  plan_input.position_ids = global_positions;
+  plan_input.position_ids = processed_input.positions_host;
+  if (!plan_input.position_ids.defined() ||
+      plan_input.position_ids.numel() == 0) {
+    plan_input.position_ids =
+        processed_input.positions
+            .to(/*device=*/torch::kCPU, /*dtype=*/torch::kInt32)
+            .contiguous();
+  }
   plan_input.prefix_token_counts = std::move(kv_cache_tokens_per_seq);
   plan_input.has_prefix_slots = runtime_config.has_prefix_slots;
   torch::Tensor block_tables =
@@ -1101,10 +1067,10 @@ NpuCpPlan NpuCpPlan::build(const CpPlanInput& input,
       torch::tensor(plan.attention_meta_.host_q_cu_seq_lens, cpu_int32);
   plan.cp_ep_meta_ =
       build_cp_ep_meta(plan.input_shard_meta_.local_padded_token_count, config);
-  plan.output_merge_meta_ =
-      build_output_merge_meta(config.cp_size,
-                              input.q_seq_lens,
-                              plan.input_shard_meta_.local_padded_token_count);
+  plan.output_restore_indices_ = build_output_restore_indices(
+      config.cp_size,
+      input.q_seq_lens,
+      plan.input_shard_meta_.local_padded_token_count);
   return plan.to(config.device);
 }
 
@@ -1114,8 +1080,8 @@ NpuCpPlan NpuCpPlan::to(const torch::Device& device) const {
       copy_input_shard_meta_to(input_shard_meta_, device);
   result.attention_meta_ = copy_attention_meta_to(attention_meta_, device);
   result.cp_ep_meta_ = copy_cp_ep_meta_to(cp_ep_meta_, device);
-  result.output_merge_meta_ =
-      copy_output_merge_meta_to(output_merge_meta_, device);
+  result.output_restore_indices_ =
+      safe_to(output_restore_indices_, device, /*non_blocking=*/true);
   return result;
 }
 
@@ -1178,8 +1144,7 @@ torch::Tensor NpuCpPlan::prepare_cache_slots(
 
   torch::Tensor gathered_slots =
       torch::full({gathered_rows}, -1, global_logical_slots.options());
-  gathered_slots.index_put_({output_merge_meta_.output_restore_indices},
-                            global_logical_slots);
+  gathered_slots.index_put_({output_restore_indices_}, global_logical_slots);
   torch::Tensor recovered_logical_slots = gathered_slots.index_select(
       /*dim=*/0, attention_meta_.kv_reorder_indices.to(torch::kLong));
   return map_cache_slots_to_kv_shard(
@@ -1203,8 +1168,7 @@ torch::Tensor NpuCpPlan::merge_model_output(
       << "NPU CP output merge process_group rank mismatch";
   torch::Tensor gathered =
       parallel_state::gather(local_hidden_states, cp_group_, /*dim=*/0);
-  return gathered.index_select(/*dim=*/0,
-                               output_merge_meta_.output_restore_indices);
+  return gathered.index_select(/*dim=*/0, output_restore_indices_);
 }
 
 void NpuCpPlan::set_process_group(ProcessGroup* process_group) {
@@ -1220,7 +1184,7 @@ void NpuCpPlan::prepare(ForwardInput& processed_input,
   *this = build(make_plan_input(processed_input, runtime_config),
                 runtime_config.plan_config);
   cp_group_ = runtime_config.cp_group;
-  if (processed_input.kv_slot_layout == KvSlotLayout::LOGICAL_REAL) {
+  if (processed_input.runtime_.kv_slot_layout == KvSlotLayout::LOGICAL_REAL) {
     processed_input.input_params.attention.device.new_cache_slots =
         prepare_cache_slots(
             processed_input.input_params.attention.device.new_cache_slots);
@@ -1233,7 +1197,8 @@ void NpuCpPlan::prepare(ForwardInput& processed_input,
         << processed_input.input_params.attention.device.new_cache_slots.numel()
         << ") must equal recovered token count (" << recovered_token_count()
         << ")";
-    processed_input.kv_slot_layout = KvSlotLayout::NPU_CP_RECOVERED_PHYSICAL;
+    processed_input.runtime_.kv_slot_layout =
+        KvSlotLayout::NPU_CP_RECOVERED_PHYSICAL;
   }
   apply_attention_meta(processed_input.input_params);
 }

@@ -18,13 +18,15 @@ from __future__ import annotations
 
 import gc
 import weakref
-from unittest.mock import MagicMock
+from collections.abc import Sequence
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from torch import nn
 
 from xllm.python import registry
+from xllm.python.model_loader import StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.kimi_k3 import KimiK3ForConditionalGeneration
 
@@ -36,7 +38,7 @@ class _TextModel(PyModelBase):
         self.model.embed_tokens = nn.Embedding(8, 8)
         self.lm_head = nn.Linear(8, 8, bias=False)
         self.config = config
-        self.loaded: tuple | None = None
+        self.loaded: Sequence[StateDictLike] | None = None
 
     @property
     def supports_prefix_cache(self) -> bool:
@@ -45,9 +47,8 @@ class _TextModel(PyModelBase):
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_tokens(input_ids)
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> set[str]:
-        self.loaded = (state_dicts, tp_rank, tp_size)
-        return {"text.weight"}
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        self.loaded = state_dicts
 
 
 @pytest.fixture
@@ -123,11 +124,11 @@ def test_vlm_rejects_inconsistent_embeddings(
 
 
 def test_vlm_dispatches_weights_to_vision_and_text(vlm: KimiK3ForConditionalGeneration) -> None:
-    state_dicts = [object()]
-    vlm.vision_model.load_weights = MagicMock(return_value={"vision.weight"})
-    assert vlm.load_weights(state_dicts, 0, 1) == {"vision.weight", "text.weight"}
-    vlm.vision_model.load_weights.assert_called_once_with(state_dicts, 0, 1)
-    assert vlm.language_model.loaded == (state_dicts, 0, 1)
+    state_dicts = [MagicMock(spec=StateDictLike)]
+    with patch.object(vlm.vision_model, "load_weights") as load_vision:
+        vlm.load_weights(state_dicts)
+    load_vision.assert_called_once_with(state_dicts)
+    assert vlm.language_model.loaded == state_dicts
 
 
 @pytest.mark.parametrize("name", ["kimi_k3", "KimiK3ForConditionalGeneration"])

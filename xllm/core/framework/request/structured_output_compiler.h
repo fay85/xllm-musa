@@ -24,12 +24,12 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/service_config.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/constraint/snapshot.h"
 #include "core/framework/sampling/xgrammar_constraint.h"
 #include "framework/request/request_output.h"
 #include "framework/request/request_params.h"
 #include "framework/request/request_state.h"
-#include "framework/sampling/json_object_grammar.h"
 
 namespace xllm {
 

@@ -112,8 +112,6 @@ class LLMEngine : public Engine {
                       const int32_t src_dp_size,
                       const int32_t src_kv_split_size = 1) override;
 
-  std::shared_ptr<DistManager> get_dist_manager() { return dist_manager_; };
-
   bool sleep(MasterStatus master_status) override;
 
   bool wakeup(const WakeupOptions& options) override;
@@ -140,7 +138,6 @@ class LLMEngine : public Engine {
   template <typename TargetEngine>
   friend class SpeculativeEngineBase;
   // setup workers internal
-  void setup_workers(const runtime::Options& options);
   bool init_model(MasterStatus master_status = MasterStatus::WAKEUP);
   void init_eplb_manager();
   bool initialize_kv_cache(int32_t swa_window_size = 0);
@@ -156,13 +153,6 @@ class LLMEngine : public Engine {
                               int32_t dp_prefill_max_num_sequences);
   void process_group_test();
 
- protected:
-  // Inject already-created clients without starting model workers.
-  LLMEngine(runtime::Options options,
-            std::vector<std::shared_ptr<WorkerClient>> worker_clients);
-  void init_worker_topology();
-
-  // options
   runtime::Options options_;
 
   // dtype

@@ -1511,6 +1511,7 @@ def _tp_sum_in_rank_order(partial: torch.Tensor, size: int) -> torch.Tensor:
 class _DecoderLayer(nn.Module):
     def __init__(self, cfg: dict, layer_id: int, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
+        self.rank = rank
         self.size = size
         self.prefill_cp = cfg.get("prefill_cp", False)
         self.shared_ep_across_tp_groups = self.prefill_cp or cfg.get("reference_tp8", False)
@@ -1532,16 +1533,16 @@ class _DecoderLayer(nn.Module):
         self.first_projection_rank = rank * self.projection_parts
         self.projection_part = cfg.get("cp_rank", 0)
 
-    def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int) -> None:
+    def load(self, ckpt: _Checkpoint, name: str) -> None:
         self.input_norm.weight.copy_(ckpt.get(name + "input_layernorm.weight"))
         self.post_norm.weight.copy_(ckpt.get(name + "post_attention_layernorm.weight"))
         attention_size = self.local_tp_size
-        attention_rank = rank % attention_size
+        attention_rank = self.rank % attention_size
         self.attn.load(ckpt, name + "self_attn.", attention_rank, attention_size)
         if isinstance(self.mlp, _DenseMLP):
             self.mlp.load(ckpt, name + "mlp.", attention_rank, attention_size)
         else:
-            self.mlp.load(ckpt, name + "mlp.", rank, size)
+            self.mlp.load(ckpt, name + "mlp.", self.rank, self.size)
 
     def forward(
         self,
@@ -2010,19 +2011,19 @@ class GlmLoopForCausalLM(PyModelBase):
             self.lm_head.projection_part = cfg["cp_rank"]
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[_NamedStateDict], tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: list[_NamedStateDict]) -> None:
         ckpt = _Checkpoint(state_dicts)
         prefix = "model.language_model."
-        self.model.embed_tokens.weight.copy_(ckpt.get(prefix + "embed_tokens.weight").chunk(tp_size, 1)[tp_rank])
-        head_size = tp_size // 2 if self.local_head else tp_size
-        self.lm_head.weight.copy_(ckpt.get("lm_head.weight").chunk(head_size, 0)[tp_rank % head_size])
+        self.model.embed_tokens.weight.copy_(ckpt.get(prefix + "embed_tokens.weight").chunk(self.size, 1)[self.rank])
+        head_size = self.size // 2 if self.local_head else self.size
+        self.lm_head.weight.copy_(ckpt.get("lm_head.weight").chunk(head_size, 0)[self.rank % head_size])
         self.model.norm.weight.copy_(ckpt.get(prefix + "norm.weight"))
         for cycle, gate in enumerate(self.model.gates):
             gate.weight.copy_(ckpt.get(f"loop_region_gate_1_{cycle}.weight"))
             gate.bias.copy_(ckpt.get(f"loop_region_gate_1_{cycle}.bias"))
         for layer_id, layer in enumerate(self.model.layers):
-            layer.load(ckpt, f"{prefix}layers.{layer_id}.", tp_rank, tp_size)
-            if tp_rank == 0 and (layer_id + 1) % 8 == 0:
+            layer.load(ckpt, f"{prefix}layers.{layer_id}.")
+            if self.rank == 0 and (layer_id + 1) % 8 == 0:
                 logger.info(f"GLM Loop loaded {layer_id + 1}/{len(self.model.layers)} physical layers")
 
 
@@ -2042,6 +2043,7 @@ class _GlmLoopMtpModel(nn.Module):
         self.norm = nn.RMSNorm(hidden, **norm)
         local_head = cfg.get("reference_tp8", False) and not cfg["prefill_cp"]
         self.projection_size = size // 2 if local_head else size
+        self.projection_rank = rank % self.projection_size
         if cfg.get("tp_projection_parts", 1) > 1:
             projection_type = _PairedColumnParallelLinear
         else:
@@ -2176,7 +2178,7 @@ class GlmLoopMtpForCausalLM(PyModelBase):
         self.lm_head = None
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[_NamedStateDict], tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: list[_NamedStateDict]) -> None:
         ckpt = _Checkpoint(state_dicts)
         roots = ("model.language_model.layers.78.", "model.layers.78.", "model.layers.0.")
         layout = next(
@@ -2188,7 +2190,7 @@ class GlmLoopMtpForCausalLM(PyModelBase):
         if layout is None:
             raise KeyError(f"GLM Loop MTP checkpoint has no draft layer under {roots}")
         root, projection_root = layout
-        self.model.layer.load(ckpt, root, tp_rank, tp_size)
+        self.model.layer.load(ckpt, root)
         norm_name = next(
             (name for name in (root + "shared_head.norm.weight", "model.shared_head.norm.weight") if ckpt.has(name)),
             None,
@@ -2199,5 +2201,7 @@ class GlmLoopMtpForCausalLM(PyModelBase):
         self.model.enorm.weight.copy_(ckpt.get(projection_root + "enorm.weight"))
         self.model.hnorm.weight.copy_(ckpt.get(projection_root + "hnorm.weight"))
         size = self.model.projection_size
-        self.model.eh_proj.weight.copy_(ckpt.get(projection_root + "eh_proj.weight").chunk(size, 0)[tp_rank % size])
+        self.model.eh_proj.weight.copy_(
+            ckpt.get(projection_root + "eh_proj.weight").chunk(size, 0)[self.model.projection_rank]
+        )
         logger.info(f"GLM Loop loaded the MTP draft layer from {root}")

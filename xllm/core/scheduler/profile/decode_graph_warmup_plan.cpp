@@ -81,33 +81,32 @@ std::vector<int32_t> get_padded_token_warmup_batches(int32_t capacity,
 
 }  // namespace
 
-DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
+std::vector<int32_t> build_decode_graph_warmup_plan(
     const runtime::DecodeGraphWarmupConfig& warmup_config,
     int32_t configured_max_global_batch_size,
     int32_t dp_size,
     int32_t allocatable_sequences) {
   const int32_t max_global_batch_size =
       std::min(configured_max_global_batch_size, allocatable_sequences);
-  DecodeGraphWarmupPlan plan;
-  plan.warmup_config = warmup_config;
+  std::vector<int32_t> batch_sizes;
   const auto& global_sizes = warmup_config.global_warmup_batch_sizes;
   if (!global_sizes.empty()) {
-    plan.batch_sizes.reserve(global_sizes.size());
+    batch_sizes.reserve(global_sizes.size());
     for (int64_t batch_size : global_sizes) {
       if (batch_size <= 0 || batch_size > max_global_batch_size) {
         LOG(WARNING) << "Skipping decode warmup batch_size=" << batch_size
                      << ", available_global_requests=" << max_global_batch_size;
         continue;
       }
-      plan.batch_sizes.emplace_back(static_cast<int32_t>(batch_size));
+      batch_sizes.emplace_back(static_cast<int32_t>(batch_size));
     }
-    return plan;
+    return batch_sizes;
   }
   const int64_t verify_width = SpeculativeConfig::num_decode_tokens_per_req(
       warmup_config.num_speculative_tokens);
   if (!warmup_config.graph_capture_sizes.empty()) {
     if (max_global_batch_size <= 0 || dp_size <= 0) {
-      return plan;
+      return batch_sizes;
     }
     int64_t max_local_batch_size =
         (static_cast<int64_t>(max_global_batch_size) + dp_size - 1) / dp_size;
@@ -115,7 +114,7 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
       max_local_batch_size = std::min<int64_t>(
           max_local_batch_size, warmup_config.max_graph_batch_size);
     }
-    plan.batch_sizes.reserve(warmup_config.graph_capture_sizes.size());
+    batch_sizes.reserve(warmup_config.graph_capture_sizes.size());
     for (int32_t capture_size : warmup_config.graph_capture_sizes) {
       // Synthetic warmup constructs real sequences, not arbitrary tensors.
       // The engine supplies normalized shapes divisible by this query width,
@@ -130,14 +129,14 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
               warmup_config.graph_capture_sizes) != capture_size) {
         continue;
       }
-      plan.batch_sizes.emplace_back(static_cast<int32_t>(std::min<int64_t>(
+      batch_sizes.emplace_back(static_cast<int32_t>(std::min<int64_t>(
           local_batch_size * dp_size, max_global_batch_size)));
     }
-    return plan;
+    return batch_sizes;
   }
 
   if (dp_size <= 0 || max_global_batch_size < dp_size) {
-    return plan;
+    return batch_sizes;
   }
 
   const bool no_padding = warmup_config.enable_graph_mode_decode_no_padding;
@@ -150,7 +149,7 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
   }
   switch (warmup_config.capture_size_unit) {
     case GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK: {
-      plan.batch_sizes = get_balanced_warmup_batches(
+      batch_sizes = get_balanced_warmup_batches(
           no_padding ? max_global_batch_size : configured_limit,
           max_global_batch_size,
           dp_size,
@@ -160,29 +159,29 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
       const int32_t capacity =
           std::min(configured_limit, max_global_batch_size);
       if (!no_padding && !speculative && capacity % dp_size != 0) {
-        plan.batch_sizes.emplace_back(capacity);
+        batch_sizes.emplace_back(capacity);
       }
-      return plan;
+      return batch_sizes;
     }
     case GraphCaptureSizeUnit::UNSUPPORTED:
-      plan.batch_sizes =
+      batch_sizes =
           get_compatibility_warmup_batches(max_global_batch_size, dp_size);
-      return plan;
+      return batch_sizes;
     case GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK:
       break;
   }
   if (!no_padding) {
-    plan.batch_sizes = get_padded_token_warmup_batches(
+    batch_sizes = get_padded_token_warmup_batches(
         std::min(configured_limit, max_global_batch_size),
         dp_size,
         verify_width);
-    return plan;
+    return batch_sizes;
   }
 
-  plan.batch_sizes =
+  batch_sizes =
       get_compatibility_warmup_batches(max_global_batch_size, dp_size);
   if (!speculative || warmup_config.max_graph_batch_size <= 0) {
-    return plan;
+    return batch_sizes;
   }
 
   // Keep the existing exact token-row warmup for no-padding ACL graphs.
@@ -195,15 +194,14 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
     if (npu::is_acl_graph_compatibility_batch_size(
             static_cast<uint64_t>(num_tokens),
             static_cast<uint64_t>(max_graph_token_count))) {
-      plan.batch_sizes.emplace_back(
+      batch_sizes.emplace_back(
           static_cast<int32_t>(local_batch_size * dp_size));
     }
   }
-  std::sort(plan.batch_sizes.begin(), plan.batch_sizes.end());
-  plan.batch_sizes.erase(
-      std::unique(plan.batch_sizes.begin(), plan.batch_sizes.end()),
-      plan.batch_sizes.end());
-  return plan;
+  std::sort(batch_sizes.begin(), batch_sizes.end());
+  batch_sizes.erase(std::unique(batch_sizes.begin(), batch_sizes.end()),
+                    batch_sizes.end());
+  return batch_sizes;
 }
 
 }  // namespace xllm

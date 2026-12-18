@@ -24,7 +24,7 @@ void apply_token_bitmask_inplace(torch::Tensor& logits,
                                  const torch::Tensor& bitmask);
 
 void apply_sampling_penalties(torch::Tensor& logits,
-                              const SamplingParameters& params);
+                              const SamplingPenalties& params);
 
 void apply_temperatures(torch::Tensor& logits,
                         const torch::Tensor& temperatures);
@@ -39,6 +39,10 @@ void apply_logits_transforms(torch::Tensor& logits,
                              const torch::Tensor& top_k,
                              const torch::Tensor& top_p,
                              bool use_top_p_gather = false);
+
+torch::Tensor apply_sampling_mask(torch::Tensor sample_logits,
+                                  const torch::Tensor& effective_filter_mask,
+                                  const torch::Tensor& sample_filter_bitmask);
 
 torch::Tensor process_logits(
     torch::Tensor& logits,

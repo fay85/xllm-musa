@@ -362,7 +362,7 @@ class GraphContractModel final : public MockCausalLM {
       values += token_embedding.sum(1).to(torch::kFloat32);
     }
     values = values + (positions.dim() == 2 ? positions.sum(0) : positions);
-    if (params.is_spec_verify) {
+    if (params.has_verification_queries()) {
       values = values + params.num_accepted_tokens;
     }
     if (params.meta.batch_forward_type.is_chunked_prefill()) {
@@ -647,8 +647,8 @@ void check_replays_updated_inputs_and_advances_state_exactly_once() {
       LinearAttentionKVCacheTensors{torch::Tensor(), graph_model.state()});
   ModelInputParams params;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-  params.is_spec_verify = true;
   for (int32_t width : {2, 3}) {
+    params.meta.num_speculative_tokens = width - 1;
     params.meta.q_max_seq_len = width;
     int32_t calls_after_capture = 0;
     for (int32_t round = 0; round < 4; ++round) {
@@ -730,7 +730,7 @@ void check_dflash2_refreshes_accepted_state_and_aux_at64k() {
       LinearAttentionKVCacheTensors{torch::Tensor(), graph_model.state()});
   ModelInputParams params;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = 3;
   params.meta.q_max_seq_len = 4;
   int32_t calls_after_capture = 0;
   for (int32_t round = 0; round < 4; ++round) {
@@ -1664,7 +1664,7 @@ void MluGraphExecutorTest::
 
   const int32_t batch_size = 5;
   auto spec_input = prepare_inputs(batch_size, /*seed=*/13);
-  spec_input.input_params.is_spec_verify = true;
+  spec_input.input_params.meta.num_speculative_tokens = 1;
   spec_input.input_params.num_accepted_tokens =
       torch::ones({batch_size}, tensor_options_.dtype(torch::kInt32));
 
@@ -1731,8 +1731,8 @@ void MluGraphExecutorTest::
     auto input = prepare_inputs(/*batch_size=*/3, /*seed=*/210 + step);
     auto& params = input.input_params;
     params.embedding.input_embedding = torch::Tensor();
-    params.is_spec_verify = step == 1 || step == 2;
-    if (params.is_spec_verify) {
+    params.meta.num_speculative_tokens = (step == 1 || step == 2) ? 1 : 0;
+    if (params.meta.num_speculative_tokens > 0) {
       params.num_accepted_tokens =
           torch::ones({3}, tensor_options_.dtype(torch::kInt32));
     }
@@ -1761,11 +1761,11 @@ void MluGraphExecutorTest::
   for (int32_t step = 0; step < 6; ++step) {
     auto input = prepare_inputs(/*batch_size=*/3, /*seed=*/220 + step);
     auto& params = input.input_params;
-    params.is_spec_verify = step < 3 || step == 5;
+    params.meta.num_speculative_tokens = (step < 3 || step == 5) ? 1 : 0;
     params.meta.batch_forward_type = step == 0 || step == 5
                                          ? BatchForwardType::CHUNKED_PREFILL
                                          : BatchForwardType::DECODE;
-    if (params.is_spec_verify) {
+    if (params.meta.num_speculative_tokens > 0) {
       params.num_accepted_tokens =
           torch::ones({3}, tensor_options_.dtype(torch::kInt32));
     }
@@ -2065,7 +2065,7 @@ void MluGraphExecutorTest::check_qwen_verify_pads_whole_requests_and_replays() {
   rebuild_impl();
 
   auto input = prepare_inputs(/*batch_size=*/11, /*seed=*/113);
-  input.input_params.is_spec_verify = true;
+  input.input_params.meta.num_speculative_tokens = 1;
   input.input_params.meta.batch_forward_type =
       BatchForwardType::CHUNKED_PREFILL;
   input.input_params.num_accepted_tokens =
@@ -3008,7 +3008,7 @@ TEST(MluSpecVerifyGraphTest,
       ModelInputParams params;
       params.meta.batch_forward_type =
           verify ? BatchForwardType::CHUNKED_PREFILL : BatchForwardType::DECODE;
-      params.is_spec_verify = verify;
+      params.meta.num_speculative_tokens = verify ? width - 1 : 0;
       params.meta.num_sequences = requests;
       params.meta.q_max_seq_len = width;
       params.meta.kv_max_seq_len = history;

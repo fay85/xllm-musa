@@ -20,12 +20,10 @@ limitations under the License.
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/framework/speculative/embedding_cache.h"
-#include "core/framework/speculative/mtp_async_state.h"
-#include "core/framework/speculative/mtp_decode_state_guard.h"
-#include "core/framework/speculative/mtp_execution_policy.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
@@ -39,7 +37,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   MTPWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options,
-                WorkerType worker_type);
+                WorkerType worker_type = WorkerType::LLM);
 
   ~MTPWorkerImpl() override;
 
@@ -49,13 +47,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
                 const torch::Device& device,
                 const runtime::Options& options,
                 runtime::Options draft_options,
-                WorkerType worker_type);
+                WorkerType worker_type = WorkerType::LLM);
 
- public:
-  void prepare_work_before_execute(const ForwardInput& inputs,
-                                   ForwardInput& processed_inputs) override;
-
- protected:
   void apply_target_model_overrides(ModelArgs& args) const override;
   void apply_draft_model_overrides(ModelArgs& args) const override;
   void on_target_model_loaded() override;
@@ -78,13 +71,15 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const std::vector<ForwardOutput>& draft_outputs,
       ForwardInput& validate_input);
 
-  SampleOutput validate(const SamplingParameters& sampling_params,
-                        const SamplingParameters& verify_sampling_params,
+  std::optional<ForwardOutput> run_forward(WorkerImpl& worker,
+                                           const ForwardInput& input,
+                                           Stream& prepare_stream,
+                                           ForwardInput& processed_input);
+
+  SampleOutput validate(SamplingParameters sampling_params,
                         const std::vector<ForwardOutput>& draft_outputs,
                         ForwardOutput& target_output,
                         const std::vector<uint8_t>& invalid_draft);
-
-  // Hook for algorithm-specific draft output post-processing during decode.
 
   virtual void check_draft_input_embedding(const torch::Tensor& /*embedding*/,
                                            const std::string& /*phase*/) const {
@@ -100,32 +95,15 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_prefill_inputs(const ForwardInput& inputs,
                               ForwardInput& prefill_inputs);
   void prepare_draft_sampling(SamplingParameters& sampling_params) const;
-  bool supports_expanded_spec_verify() const;
   bool supports_explicit_spec_verify_replay_update() const;
   bool should_use_explicit_spec_verify_replay_update(
       const ForwardInput& input) const;
-  // Returns true when the target model's recurrent spec-verify kernel requires
-  // the validate width (val_tokens) to be identical across every sequence in
-  // the batch. Other paths accept per-seq variable widths.
-  // Kept separate from supports_explicit_spec_verify_replay_update() so the
-  // two capabilities can diverge for future targets.
   int64_t spec_verify_block_table_width(
       const torch::Tensor& block_tables) const;
-  int64_t active_spec_verify_block_table_width(
-      const ModelInputParams& input_params) const;
-  void ensure_spec_verify_control_block_table(ModelInputParams& input_params,
-                                              int64_t num_sequences,
-                                              int64_t active_width);
-  torch::Tensor acquire_spec_verify_control_block_table(
-      int64_t num_sequences,
-      int64_t block_table_capacity);
-  // Returns true when validation must use chunked-prefill to avoid the
-  // FlashInfer batch-decode read-before-write race on the bonus token.
-  bool use_chunked_prefill_spec_verify_path() const;
-  // Returns true when target recurrent kernels select a checkpoint using the
-  // previous validation step's accepted-token count.
-  bool uses_speculative_linear_state_checkpoints() const;
-  void init_draft_context_policy();
+  void ensure_spec_verify_control_block_table(ModelInputParams& params,
+                                              bool fixed_width);
+  enum class DraftExtendMode { HOST, DEVICE, VERIFIER_PREFIX };
+  DraftExtendMode draft_extend_mode(const ForwardInput& input) const;
   bool requires_full_target_replay() const override;
   // Multiaxis RoPE positions can include a prompt-dependent offset and do not
   // identify the corresponding KV cache length.
@@ -136,8 +114,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_validate_inputs(const ForwardInput& inputs,
                                ForwardInput& validate_inputs,
                                bool static_graph_tasks_prepared = false,
-                               bool record_ready_event = true,
-                               bool defer_expanded_paging = false);
+                               bool record_ready_event = true);
   bool prepare_static_mtp_graph_tasks_before_final_draft(
       const ForwardInput& input);
 
@@ -150,12 +127,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
 
-  static bool should_use_uniform_two_draft_rows(
-      const std::vector<EmbeddingCache::DecodeState>& last_states,
-      bool force_two_rows,
-      bool dp_enabled,
-      bool requires_uniform_rows);
-
   // Build draft-side input from cached target context at decode step start.
   void prepare_draft_extend_inputs(
       const ForwardInput& base_input,
@@ -166,111 +137,88 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       std::optional<SamplingParameters> prepared_sampling = std::nullopt);
 
   void prepare_draft_replay_inputs(
-      const ForwardInput& base_input,
       const std::vector<EmbeddingCache::DecodeState>& last_states,
       ForwardInput& extend_input);
+
+  class TargetState final {
+   public:
+    torch::Tensor accepted_tokens_;
+    torch::Tensor accepted_embeddings_;
+    torch::Tensor base_positions_;
+    torch::Tensor base_kv_seq_lens_;
+    void prepare_next_draft(ForwardInput& draft_input,
+                            const ModelInputParams& block_table_source,
+                            const torch::Tensor& embedding_placeholder,
+                            int32_t block_size) const;
+    void prepare_target_verify(ForwardInput& validate_input,
+                               int32_t block_size) const;
+  };
 
   struct PendingTargetContext {
     std::vector<int32_t> embedding_ids;
     std::vector<std::string> request_ids;
-    // Both tensors stay on device.  A steady-state overlap step consumes them
-    // by queueing gather/update ops behind rejection sampling on the same
-    // stream.  They are materialized on CPU only when the batch shape/order
-    // changes and the host cache fallback is required.
-    torch::Tensor accepted_tokens;
+    TargetState device_state;
     torch::Tensor accepted_tokens_host;
-    torch::Tensor accepted_embeddings;
-    torch::Tensor base_positions;
-    torch::Tensor base_kv_seq_lens;
-    std::vector<uint8_t> json_constrained_rows;
     std::vector<size_t> failed_rows;
     StreamEventPtr ready_event;
   };
 
   struct PendingDraftContext {
-    std::vector<int32_t> embedding_ids;
-    std::vector<std::string> request_ids;
     std::vector<int32_t> dp_global_token_nums;
     std::vector<int32_t> raw_dp_global_token_nums;
     std::vector<uint64_t> dp_global_batch_generations;
-    std::optional<ForwardOutput> output;
+    ForwardOutput output;
     ForwardInput prepared_input;
   };
 
-  void stage_target_context_write(const ForwardInput& input,
-                                  const SampleOutput& validate_output,
-                                  torch::Tensor base_positions,
-                                  torch::Tensor base_kv_seq_lens,
-                                  StreamEventPtr ready_event,
-                                  torch::Tensor accepted_tokens_host,
-                                  std::vector<size_t> failed_rows);
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
-  bool pending_target_context_matches(const ForwardInput& input) const;
   bool device_target_context_ready_for_batch(const ForwardInput& input) const;
   void flush_pending_target_context();
   // Synchronize and drop any pending draft prelaunch (no-op when none). Shared
   // by step_empty()'s early-exit and MUSA fast-path cleanup.
   void drain_pending_draft_contexts();
-  bool npu_combined_draft_ready() const;
-  bool supports_combined_first_draft_execution() const;
-  bool supports_torch_combined_first_draft(const ForwardInput& input) const;
-  bool can_use_combined_first_draft(const ForwardInput& input) const;
   bool can_prelaunch_next_first_draft(const ForwardInput& input) const;
-  void prepare_next_first_draft_template(const ForwardInput& input,
-                                         ForwardInput& combined_input);
-  void enqueue_next_first_draft(const ForwardInput& input,
-                                const SampleOutput& validate_output,
-                                const torch::Tensor& base_positions,
-                                const torch::Tensor& base_kv_seq_lens,
-                                ForwardInput combined_input);
+  std::vector<EmbeddingCache::DecodeState> advance_first_draft_template(
+      ForwardInput& metadata_template) const;
   void submit_pending_first_draft(const ForwardInput& batch_identity_input,
                                   ForwardInput draft_input);
-  bool pending_draft_context_matches(const ForwardInput& input) const;
+  bool reuse_prelaunched_first_draft(const ForwardInput& input);
+  ForwardOutput consume_prelaunched_first_draft(ForwardInput& prepared_input);
+  void prepare_draft_from_pending_target(
+      ForwardInput& draft_input,
+      const ForwardInput& block_table_source);
 
  protected:
   // Rejection sampling produces accepted state on the compute stream.  Keep
   // that state device-resident so the next overlap task can be fully enqueued
   // without waiting for target verification to finish.
-  PendingTargetContext pending_target_context_;
+  std::optional<PendingTargetContext> pending_target_context_;
   // Rows whose target context this worker cleared because their sequence
   // failed json_object validation. Under schedule overlap such a row can be
   // dispatched once more before the failure reaches the scheduler, so decode
   // state validation must not abort on it.
-  ClearedTargetContexts cleared_target_contexts_;
+  std::unordered_map<int32_t, std::string> cleared_target_contexts_;
   std::vector<int32_t> device_context_ready_embedding_ids_;
   std::vector<std::string> device_context_ready_request_ids_;
-  // A single persistent pinned destination is sufficient for accepted-token
-  // D2H: the preceding pending target context is always flushed before the
-  // next validation can submit another copy. The pending context holds a view
-  // into this storage until the copy event is synchronized and CPU consumers
-  // have finished reading it.
+  std::vector<torch::Tensor> accepted_tokens_host_pool_;
   torch::Tensor accepted_tokens_host_buffer_;
   // Model-managed KV layouts do not publish a primary block table. Expanded
   // verification still needs a zero-filled host control table, so retain one
   // pinned allocation and expose a row view for each batch.
   torch::Tensor spec_verify_control_block_table_buffer_;
-  // Draft step 0 is submitted at the tail of the preceding target validation,
-  // before control returns to the scheduler.  The following scheduler turn
-  // consumes this output and only submits draft steps 1..N-1.
-  PendingDraftContext pending_draft_context_;
+  std::optional<PendingDraftContext> pending_draft_context_;
 
-  // Classified once when the corresponding models are loaded. Decode-path
-  // decisions only read these closed policies.
-  mtp_async::TargetSpecVerifyMode target_spec_verify_mode_ =
-      mtp_async::TargetSpecVerifyMode::GENERIC;
-  mtp_async::CombinedDraftExecutionPath combined_draft_execution_path_ =
-      mtp_async::CombinedDraftExecutionPath::UNSUPPORTED;
-  // Fixed after both models load, before any embedding/KV cache allocation.
-  std::optional<mtp_async::DraftContextReplaySemantics>
-      draft_context_replay_policy_;
-
+  DraftExtendMode draft_extend_mode_ = DraftExtendMode::HOST;
+  bool continuous_drafts_ = false;
+  bool requires_primary_table_ = false;
   // Target hidden size captured when the target loads;
   // get_embedding_placeholder_size() falls back to it for the placeholder width
   // when impl_ is unavailable.
   int32_t embedding_size_ = 0;
 
 #if defined(USE_NPU)
+  torch::Tensor graph_token_ids_;
   // Stable-address sources consumed by the target ACL graph's leading input
   // update. The existing H2D preparation overlaps with the final draft, so no
   // extra graph-external D2D launch is introduced.
@@ -280,11 +228,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   std::shared_ptr<int> spec_verify_attention_buffer_owner_ =
       std::make_shared<int>(0);
 
-  // Stable validate-sampling controls for the common single-sequence greedy
-  // path.  Their values depend on speculative width, not tensor-parallel
-  // topology, and are rebuilt only when that width changes.
   torch::Tensor mtp_validate_greedy_indices_;
-  torch::Tensor mtp_validate_greedy_do_sample_;
 #endif
 };
 }  // namespace xllm

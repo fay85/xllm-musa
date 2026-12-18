@@ -25,7 +25,6 @@ limitations under the License.
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
-#include "core/runtime/speculative_worker_utils.h"
 #include "core/util/timer.h"
 
 namespace xllm {
@@ -34,9 +33,7 @@ DFlash2WorkerImpl::DFlash2WorkerImpl(const ParallelArgs& parallel_args,
                                      const torch::Device& device,
                                      const runtime::Options& options,
                                      WorkerType worker_type)
-    : DFlashWorkerImpl(parallel_args, device, options, worker_type),
-      sampling_process_group_(speculative_worker::sampling_process_group(
-          draft_impl_->get_parallel_args())) {
+    : DFlashWorkerImpl(parallel_args, device, options, worker_type) {
   async_output_enabled_ = enable_schedule_overlap();
   draft_prelaunch_enabled_for_init_ =
       async_output_enabled_ && proposal_xfia_enabled_;
@@ -47,7 +44,7 @@ torch::Tensor DFlash2WorkerImpl::prepare_draft_noise(
   auto sampling_params =
       dflash_detail::make_draft_sampling_params(input.sampling_params);
   if (!options_.enable_probabilistic_draft()) {
-    force_greedy_draft_sampling(sampling_params);
+    this->force_greedy_draft_sampling(sampling_params);
   }
   // python_v2 keeps dummy sampling active inside the graph and trims the
   // padded output at the graph boundary. Legacy Python keeps its existing
@@ -91,15 +88,17 @@ ForwardOutput DFlash2WorkerImpl::run_decode_draft(
     noise = prepare_draft_noise(input);
     device_input.sampling_params =
         input.sampling_params.to(draft_impl_->device(), torch::kFloat32);
-    query.metadata_ready_event = prepare_stream_->record_event_or_sync();
+    query.runtime_.metadata_ready_event =
+        prepare_stream_->record_event_or_sync();
   }
   auto draft = execute_draft_query(device_input,
                                    std::move(query),
                                    anchor_tokens,
                                    noise,
                                    /*prepared=*/false);
-  device_input.retained_device_tensors.emplace_back(std::move(anchor_tokens));
-  device_input.retained_device_tensors.emplace_back(std::move(noise));
+  device_input.runtime_.retained_device_tensors.emplace_back(
+      std::move(anchor_tokens));
+  device_input.runtime_.retained_device_tensors.emplace_back(std::move(noise));
   draft.retained_inputs.emplace_back(
       std::make_shared<ForwardInput>(std::move(device_input)));
   prepare_validate_inputs(input, validate_input);
@@ -108,24 +107,25 @@ ForwardOutput DFlash2WorkerImpl::run_decode_draft(
 
 ForwardOutput DFlash2WorkerImpl::run_decode_draft_from_pending(
     const ForwardInput& input,
-    const std::vector<int64_t>& rows) {
+    const PendingBatchMapping& mapping) {
   ForwardInput device_input = input;
   torch::Tensor noise;
   {
     c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
-    speculative_worker::wait_metadata_ready_event(input, *prepare_stream_);
+    input.wait_for_metadata(*prepare_stream_);
     device_input.sampling_params =
         input.sampling_params.to(draft_impl_->device(), torch::kFloat32);
     noise = prepare_draft_noise(input);
   }
-  auto [prepared, anchor_tokens] = prepare_pending_draft_query(input, rows);
+  auto [prepared, anchor_tokens] = prepare_pending_draft_query(input, mapping);
   auto draft = execute_draft_query(device_input,
                                    std::move(prepared),
                                    anchor_tokens,
                                    noise,
                                    /*prepared=*/true);
-  device_input.retained_device_tensors.emplace_back(std::move(anchor_tokens));
-  device_input.retained_device_tensors.emplace_back(std::move(noise));
+  device_input.runtime_.retained_device_tensors.emplace_back(
+      std::move(anchor_tokens));
+  device_input.runtime_.retained_device_tensors.emplace_back(std::move(noise));
   draft.retained_inputs.emplace_back(
       std::make_shared<ForwardInput>(std::move(device_input)));
   return draft;
@@ -157,7 +157,7 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
   sampling.parameters =
       dflash_detail::make_draft_sampling_params(input.sampling_params);
   if (!options_.enable_probabilistic_draft()) {
-    force_greedy_draft_sampling(sampling.parameters);
+    this->force_greedy_draft_sampling(sampling.parameters);
   }
   sampling.gumbel_noise = gumbel_noise;
   processed_input.input_params.sampling = std::move(sampling);
@@ -172,7 +172,7 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
       sampling_process_group_ != nullptr &&
       sampling_process_group_->world_size() > 1) {
     c10::StreamGuard stream_guard = stream.set_stream_guard();
-    speculative_worker::wait_metadata_ready_event(processed_input, stream);
+    processed_input.wait_for_metadata(stream);
     torch::Tensor noise = gumbel_noise;
     sampling_process_group_->broadcast(noise, 0);
   }
@@ -209,7 +209,7 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
         dflash_detail::make_draft_sampling_params(input.sampling_params)
             .to(unary_logits.device(), unary_logits.scalar_type());
     if (!options_.enable_probabilistic_draft()) {
-      force_greedy_draft_sampling(sampling_params);
+      this->force_greedy_draft_sampling(sampling_params);
     }
     return sample_path(candidates,
                        sampling_params,
@@ -249,11 +249,11 @@ std::pair<torch::Tensor, torch::Tensor> DFlash2WorkerImpl::sample_path(
   if (sampling_params.temperatures.defined()) {
     apply_temperatures(edge_logits, sampling_params.temperatures);
   }
-  if (auto sampled = fused_sample(candidates.candidate_ids,
-                                  edge_logits,
-                                  gumbel_noise,
-                                  sampling_params,
-                                  vocab_size)) {
+  if (auto sampled = fused_dflash2_sample(candidates.candidate_ids,
+                                          edge_logits,
+                                          gumbel_noise,
+                                          sampling_params,
+                                          vocab_size)) {
     return std::move(*sampled);
   }
 

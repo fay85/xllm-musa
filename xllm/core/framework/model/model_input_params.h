@@ -522,12 +522,6 @@ struct BatchInputMeta {
   // dispatch even when a Worker persists across a Master restart.
   uint64_t batch_log_producer_id = 0;
   bool is_graph_warmup = false;
-  // Rows per logical sequence of a NON-expanded spec-verify batch (1 = not a
-  // packed verify). The validate builder that expands each sequence into
-  // Packed target verification carries the proposal count so graphs can
-  // tell such a batch apart from a plain decode whose token-row count happens
-  // to be the same; the chunked/expanded layout keeps 1 because its width is
-  // already carried by the per-sequence linear-state / query-chunk metadata.
   int32_t num_speculative_tokens = 0;
   // Local MTP scheduling metadata; Python owns the cross-step top-k state.
   int32_t mtp_draft_step = 0;
@@ -580,7 +574,8 @@ class ExecutionBatchMetadata final {
   std::vector<uint64_t> sequence_instance_ids;
 };
 
-struct ModelEmbeddingInput {
+class ModelEmbeddingInput {
+ public:
   // Optional upstream host token view. Device-side replacement or generation
   // can make it stale: it never describes speculative rows (see
   // has_device_rewritten_tokens), and consumers must still validate its shape
@@ -589,6 +584,7 @@ struct ModelEmbeddingInput {
 
   // input embedding
   mutable torch::Tensor input_embedding;
+  mutable std::vector<torch::Tensor> deep_stacks_;
 
   // embedding ids of each sequence
   std::vector<int32_t> embedding_ids;
@@ -622,9 +618,6 @@ struct ModelEmbeddingInput {
   // Engram history is Python-owned and is not part of the transferred KV.
   std::vector<int32_t> engram_history;
 
-  // Precomputed shifted token ids for MTP prefill, aligned with tokens.
-  torch::Tensor mtp_shifted_token_ids;
-
   // Pending PD handoff bootstrap rows for the first MTP decode step.
   std::vector<int32_t> mtp_bootstrap_row_idxes;
   torch::Tensor mtp_bootstrap_embeddings;
@@ -632,6 +625,7 @@ struct ModelEmbeddingInput {
   ModelEmbeddingInput to(const torch::Device& device) const {
     ModelEmbeddingInput out;
     out.input_embedding = safe_to(input_embedding, device);
+    out.deep_stacks_ = deep_stacks_;
     out.embedding_ids = embedding_ids;
     out.linear_state_ids = linear_state_ids;
     out.linear_state_indices = safe_to(linear_state_indices, device, true);
@@ -644,7 +638,6 @@ struct ModelEmbeddingInput {
     out.input_token_ids_host = input_token_ids_host;
     out.extra_token_ids = extra_token_ids;
     out.engram_history = engram_history;
-    out.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
     out.mtp_bootstrap_embeddings =
         safe_to(mtp_bootstrap_embeddings, device, true);
@@ -691,9 +684,6 @@ struct MultiModalInput {
   // multimodal
   mutable MMBatchData mm_data;
 
-  // deep_stack for Qwen3-VL
-  mutable std::vector<torch::Tensor> deep_stacks;
-
   enum class ImageEncodeTiming : uint8_t { DISABLED, HOST, DEVICE_IF_READY };
   // Worker-local opt-in by the consumer; never serialized. Only use device
   // events when the forward already has a completion sync.
@@ -704,7 +694,6 @@ struct MultiModalInput {
   MultiModalInput to(const torch::Device& device) const {
     MultiModalInput out;
     out.mm_data = MMBatchData::to(mm_data, device);
-    out.deep_stacks = deep_stacks;
     return out;
   }
 };
@@ -819,7 +808,8 @@ struct ExpertInput {
   }
 };
 
-struct GraphInput {
+class GraphInput {
+ public:
   GraphEagerContext* eager_context = nullptr;
   // Stable upper bound for captured attention; zero uses the batch length.
   int64_t kv_seq_len_capacity = 0;
@@ -829,7 +819,6 @@ struct GraphInput {
 #if defined(USE_DCU)
   bool use_dense_flash_attention = false;
 #endif
-  bool use_expanded_decode_for_spec_verify_attention = false;
   torch::Tensor expanded_kv_seq_lens;
   torch::Tensor expanded_block_tables;
   torch::Tensor expanded_paged_kv_indptr;
@@ -841,9 +830,6 @@ struct GraphInput {
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
-  // Device token sources produced by a speculative proposer. A matching
-  // backend may fuse them into graph-owned target-verify storage.
-  std::vector<torch::Tensor> spec_verify_draft_token_sources;
   // All dynamic target-verify source tensors retain their backing addresses
   // across replay generations. When true, the ACL graph records those
   // addresses separately from its graph key/task signature and validates them
@@ -854,6 +840,8 @@ struct GraphInput {
   // signaling on the final-draft-to-target critical path.
   bool spec_verify_static_graph_tasks_prepared = false;
 
+  bool has_expanded_decode() const { return !expanded_kv_seq_lens_vec.empty(); }
+
   GraphInput to(const torch::Device& device) const {
     GraphInput out;
     out.kv_seq_len_capacity = kv_seq_len_capacity;
@@ -863,8 +851,6 @@ struct GraphInput {
 #if defined(USE_DCU)
     out.use_dense_flash_attention = use_dense_flash_attention;
 #endif
-    out.use_expanded_decode_for_spec_verify_attention =
-        use_expanded_decode_for_spec_verify_attention;
     out.expanded_kv_seq_lens = safe_to(expanded_kv_seq_lens, device, true);
     out.expanded_block_tables = safe_to(expanded_block_tables, device, true);
     out.expanded_paged_kv_indptr =
@@ -880,12 +866,6 @@ struct GraphInput {
 #endif
     out.input_tokens_override =
         safe_to(input_tokens_override, device, /*non_blocking=*/true);
-    out.spec_verify_draft_token_sources.reserve(
-        spec_verify_draft_token_sources.size());
-    for (const auto& token : spec_verify_draft_token_sources) {
-      out.spec_verify_draft_token_sources.push_back(
-          safe_to(token, device, /*non_blocking=*/true));
-    }
     out.spec_verify_source_addresses_stable =
         spec_verify_source_addresses_stable;
     out.spec_verify_static_graph_tasks_prepared =
@@ -897,7 +877,9 @@ struct GraphInput {
 class PrefillLayerwiseForwardContext;
 class WeightForwardContext;
 
-struct ModelInputParams {
+class ModelInputParams final {
+ public:
+  bool shares_kv_device_block_table() const;
   std::shared_ptr<WeightForwardContext> weight_forward_context;
   std::shared_ptr<PrefillLayerwiseForwardContext> prefill_layerwise_context;
   // Returns true when either the host or device typed block table map holds
@@ -995,15 +977,7 @@ struct ModelInputParams {
       params.device_block_tables =
           host_block_tables.to(device, /*non_blocking=*/true);
     }
-    const bool share_kv_device_table =
-        params.device_block_tables.contains(BlockType::KV) &&
-        attention.device.block_tables.defined() &&
-        host_block_tables.contains(BlockType::KV) &&
-        attention.device.block_tables.is_same(
-            host_block_tables.at(BlockType::KV));
-    if (share_kv_device_table) {
-      // Avoid uploading the identical KV block table twice; reuse the
-      // device_block_tables[KV] tensor directly.
+    if (shares_kv_device_block_table()) {
       auto attn_without_dup_kv = attention;
       attn_without_dup_kv.device.block_tables = torch::Tensor();
       params.attention = attn_without_dup_kv.to(device);
@@ -1030,7 +1004,6 @@ struct ModelInputParams {
     params.linear_state_validity_mask = linear_state_validity_mask;
     params.linear_state_validity_mask_tensor =
         safe_to(linear_state_validity_mask_tensor, device, true);
-    params.is_spec_verify = is_spec_verify;
     params.use_dflash_proposal_attention = use_dflash_proposal_attention;
     params.uses_windowed_kv_cache = uses_windowed_kv_cache;
     params.num_accepted_tokens = safe_to(num_accepted_tokens, device, true);
@@ -1068,7 +1041,6 @@ struct ModelInputParams {
         params.embedding.embedding_ids.assign(ptr, ptr + rows);
       }
     }
-    params.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     if (!params.embedding.linear_state_indices.defined() &&
         !params.embedding.linear_state_ids.empty()) {
       params.embedding.linear_state_indices =
@@ -1134,9 +1106,6 @@ struct ModelInputParams {
     LOG(INFO) << "ModelInputParams: dp_global_token_nums is "
               << parallel.dp_global_token_nums
               << ", dp_is_decode: " << parallel.dp_is_decode;
-    LOG(INFO) << "ModelInputParams: is_spec_verify is " << is_spec_verify
-              << ", use_dflash_proposal_attention is "
-              << use_dflash_proposal_attention;
   }
 
   int32_t get_q_seq_len(int32_t seq_idx) const {
@@ -1224,9 +1193,6 @@ struct ModelInputParams {
   TypedBlockTables host_block_tables;
   TypedBlockTables device_block_tables;
 
-  // Shifted target token ids for MTP training/evaluation paths.
-  torch::Tensor mtp_shifted_token_ids;
-
   // Structured per-row linear-state cache operations.
   // Worker-produced per-row result declaring whether the recurrent state is
   // valid for model-forward consumption after restore processing.
@@ -1235,7 +1201,12 @@ struct ModelInputParams {
   // host mask while the accelerator queue is under graph capture.
   torch::Tensor linear_state_validity_mask_tensor;
 
-  bool is_spec_verify = false;
+  bool has_verification_queries() const {
+    return meta.num_speculative_tokens > 0 &&
+           (meta.q_max_seq_len > 1 ||
+            meta.batch_forward_type.is_chunked_prefill() ||
+            num_accepted_tokens.defined());
+  }
   // Set after input preparation for the local DFlash2 target prefill.
   bool keep_cp_aux_in_gather_order = false;
   // Selects the DFlash-family (DFlash2/DSpark) proposal attention path for this
@@ -1276,10 +1247,35 @@ struct ModelInputParams {
   torch::Tensor adapter_ids_per_token;
 };
 
+inline bool ModelInputParams::shares_kv_device_block_table() const {
+  const auto& tables =
+      device_block_tables.empty() ? host_block_tables : device_block_tables;
+  const auto* kv = tables.find(/*type=*/BlockType::KV);
+  return kv && attention.device.block_tables.defined() &&
+         attention.device.block_tables.is_same(*kv);
+}
+
+inline bool uses_grouped_speculative_queries(const ModelInputParams& params) {
+  return params.meta.num_speculative_tokens > 0 &&
+         (params.meta.q_max_seq_len > 1 ||
+          params.meta.batch_forward_type.is_chunked_prefill());
+}
+
+inline bool uses_chunked_prefill_attention(const ModelInputParams& params) {
+  return params.meta.batch_forward_type.is_chunked_prefill() ||
+         (params.meta.num_speculative_tokens > 0 &&
+          params.meta.q_max_seq_len > 1);
+}
+
+inline bool uses_flattened_decode_attention(const ModelInputParams& params) {
+  return params.meta.batch_forward_type.is_decode() &&
+         !uses_grouped_speculative_queries(params);
+}
+
 // Speculative verification and DFlash proposal rows are expanded or replaced
 // on device, so host token snapshots taken upstream do not describe them.
 inline bool has_device_rewritten_tokens(const ModelInputParams& params) {
-  return params.is_spec_verify || params.use_dflash_proposal_attention ||
+  return params.use_dflash_proposal_attention ||
          params.meta.num_speculative_tokens > 0;
 }
 

@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
-#include "core/framework/sampling/json_object_grammar.h"
+#include "core/framework/constraint/json_object_grammar.h"
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
@@ -52,7 +52,8 @@ class VerifyGraphModel final : public CausalLM {
     if (params.embedding.input_embedding.defined()) {
       if (params.attn_metadata) {
         EXPECT_FALSE(params.attn_metadata->attn_mask.defined());
-        EXPECT_EQ(params.attn_metadata->is_spec_verify, params.is_spec_verify);
+        EXPECT_EQ(has_verification_queries(*params.attn_metadata),
+                  params.has_verification_queries());
         EXPECT_EQ(params.attn_metadata->max_query_len,
                   params.meta.q_max_seq_len);
       }
@@ -157,7 +158,7 @@ ModelInputParams make_verify_params(const torch::Device& device,
                                     int32_t batch = 2,
                                     int32_t tokens = 4) {
   auto params = make_decode_params(std::vector<int32_t>(batch, 0), device);
-  params.is_spec_verify = true;
+  params.meta.num_speculative_tokens = 1;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.q_max_seq_len = 2;
   params.attention.host.q_seq_lens.clear();
@@ -225,8 +226,7 @@ TEST_F(MusaMtpGraphTest, JsonVerifyMasksUnconstrainedDraftTokens) {
   options_.num_speculative_tokens(3);
   const ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  MtpVerifyInputWorker worker(
-      parallel_args, device_.unwrap(), options_, WorkerType::LLM);
+  MtpVerifyInputWorker worker(parallel_args, device_.unwrap(), options_);
   std::unique_ptr<Stream> stream = device_.current_stream();
   c10::StreamGuard stream_guard = stream->set_stream_guard();
   const auto ints = bf16_.dtype(torch::kInt32);
@@ -385,7 +385,7 @@ TEST_F(MusaMtpGraphTest, MtpReplayRefreshesTokenEmbeddingAndPadding) {
     // Incoming graph metadata is stale; the executor must rebuild this batch.
     input.attn_metadata = std::make_shared<layer::AttentionMetadata>();
     input.attn_metadata->enable_cuda_graph = true;
-    input.attn_metadata->is_spec_verify = true;
+    input.attn_metadata->num_speculative_tokens = 1;
     input.attn_metadata->max_query_len = 2;
     const ModelOutput output = executor.run(tokens, positions, caches_, input);
     device_.synchronize_default_stream();

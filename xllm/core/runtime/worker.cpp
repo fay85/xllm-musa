@@ -134,10 +134,6 @@ std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
   return impl_->estimate_kv_cache_capacity();
 }
 
-ForwardInput Worker::prepare_inputs(Batch& batch) {
-  return impl_->prepare_inputs(batch);
-}
-
 std::optional<ForwardOutput> Worker::step(const ForwardInput& inputs) {
   return impl_->step(inputs);
 }

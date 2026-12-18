@@ -37,6 +37,8 @@ limitations under the License.
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "models/llm/py_causal_lm.h"
 #if defined(USE_NPU)
+#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
+
 #include "acl/acl.h"
 #include "core/kernels/npu/utils.h"
 #include "kernels/npu/xllm_ops/xllm_ops_api.h"
@@ -77,6 +79,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/lora/lora_runtime.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/layers/common/dsa_topk_share_plan.h"
 #include "core/platform/platform.h"
 #include "core/platform/sleepable_allocator.h"
@@ -124,7 +127,6 @@ limitations under the License.
 #include "models/model_registry.h"
 #include "models/py_model_helper.h"
 #include "runtime/forward_params.h"
-#include "runtime/speculative_worker_utils.h"
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
 #endif
@@ -276,15 +278,9 @@ void ensure_forward_input_device_tensors(ForwardInput& input,
                                          const torch::Device& device) {
   move_tensor_to_device_if_needed(input.token_ids, device);
   move_tensor_to_device_if_needed(input.positions, device);
-  move_tensor_to_device_if_needed(
-      input.input_params.embedding.mtp_shifted_token_ids, device);
   move_tensor_to_device_if_needed(input.sampling_params.selected_token_idxes,
                                   device);
   move_tensor_to_device_if_needed(input.sampling_params.sample_idxes, device);
-  move_tensor_to_device_if_needed(
-      input.decoder_sampling_params.selected_token_idxes, device);
-  move_tensor_to_device_if_needed(input.decoder_sampling_params.sample_idxes,
-                                  device);
 }
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
@@ -358,7 +354,7 @@ LinearStateInputRows get_host_linear_state_rows(
     // Graph padding adds query rows but recurrent state only covers real
     // sequences. Spec-verify retains the intentionally expanded row mask.
     const int64_t cached_row_count = static_cast<int64_t>(cached_tokens.size());
-    if (!input_params.is_spec_verify &&
+    if (!input_params.has_verification_queries() &&
         input_params.meta.batch_forward_type.is_decode() &&
         query_row_count > cached_row_count) {
       active_rows = cached_row_count;
@@ -404,7 +400,7 @@ LinearStateInputRows get_mlu_linear_state_rows(ModelInputParams& input_params) {
       << sequence_rows << ", active_rows=" << active_rows
       << ", slot_rows=" << slot_rows;
   CHECK(slot_rows == active_rows ||
-        (input_params.is_spec_verify && slot_rows == sequence_rows))
+        (input_params.has_verification_queries() && slot_rows == sequence_rows))
       << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
       << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
   return {cached_tokens, active_rows, /*empty_shard=*/false};
@@ -1229,19 +1225,6 @@ void WorkerImpl::process_group_test() {
   parallel_state::gather(tensor, parallel_args_.process_group_);
 }
 
-ForwardInput WorkerImpl::prepare_inputs(Batch& batch) {
-  const uint32_t query_width =
-      options_.is_draft_engine()
-          ? 1
-          : static_cast<uint32_t>(SpeculativeConfig::num_decode_tokens_per_req(
-                options_.num_speculative_tokens()));
-  return batch.prepare_forward_input(query_width,
-                                     /*min_decoding_batch_size=*/0,
-                                     context_.get_model_args(),
-                                     options_.cp_size(),
-                                     options_.speculative_algorithm());
-}
-
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
     const ModelInputParams& input_params) const {
 #if defined(USE_NPU)
@@ -1258,7 +1241,7 @@ bool WorkerImpl::can_prepare_npu_graph_decode_input(
 }
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait(
-    const ForwardInput& /*input*/) const {
+    const ForwardInput&) const {
 #if defined(USE_NPU)
   return !options_.enable_speculative_decode() &&
          ::xllm::ExecutionConfig::get_instance().enable_graph() &&
@@ -1312,11 +1295,21 @@ void WorkerImpl::synchronize_sampled_tokens_for_schedule_overlap(
          "schedule-overlap token consensus";
   // TP then CP selects the cohort's dp_driver output. NPU ATB publishes only
   // the CP group; other backends may alias the two groups.
-  speculative_worker::broadcast_tokens_in_group(tokens,
-                                                parallel_args_.tp_group_);
-  if (parallel_args_.cp_group_ != parallel_args_.tp_group_) {
-    speculative_worker::broadcast_tokens_in_group(tokens,
-                                                  parallel_args_.cp_group_);
+  broadcast_sampled_tokens(
+      tokens, parallel_args_.tp_group_, parallel_args_.cp_group_);
+}
+
+void WorkerImpl::broadcast_sampled_tokens(torch::Tensor& tokens,
+                                          ProcessGroup* first,
+                                          ProcessGroup* second) {
+  if (!tokens.defined()) {
+    return;
+  }
+  for (auto* group : {first, first == second ? nullptr : second}) {
+    if (group && group->world_size() > 1) {
+      tokens = tokens.contiguous();
+      group->broadcast(tokens, /*root_rank=*/0);
+    }
   }
 }
 
@@ -1371,8 +1364,7 @@ ForwardInput WorkerImpl::update_input_by_last_step_output(
 #elif defined(USE_MUSA)
   if (compute_stream_ != nullptr) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-    CHECK(compute_stream_->wait_event(inputs.metadata_ready_event))
-        << "failed to wait input metadata ready event before replace_token";
+    inputs.wait_for_metadata(*compute_stream_);
     xllm::kernel::musa::replace_token(
         inputs.token_ids,
         last_step_output_.sample_output.next_tokens,
@@ -1415,15 +1407,15 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   const bool is_python_model = ModelConfig::is_python_model_impl(
       ModelConfig::get_instance().model_impl());
   const bool is_qwen_target = is_qwen3_5_target_model_type(args.model_type());
-  reads_distinct_state =
-      (is_python_model && is_glm5_next_target_model(args) &&
-       params.meta.batch_forward_type.no_decode() && !params.is_spec_verify) ||
-      is_qwen_target;
+  reads_distinct_state = (is_python_model && is_glm5_next_target_model(args) &&
+                          params.meta.batch_forward_type.no_decode() &&
+                          !params.has_verification_queries()) ||
+                         is_qwen_target;
 #elif defined(USE_MLU)
   const auto& args = context_.get_model_args();
-  reads_distinct_state =
-      args.model_type() == "qwen4_exp" ||
-      (is_glm5_next_target_model(args) && is_prefill && !params.is_spec_verify);
+  reads_distinct_state = args.model_type() == "qwen4_exp" ||
+                         (is_glm5_next_target_model(args) && is_prefill &&
+                          !params.has_verification_queries());
 #endif
   if (is_prefill && params.has_host_restore()) {
     (void)submit_host_kv_load_async(params);
@@ -1477,8 +1469,7 @@ std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
     defined(USE_MUSA)
   if (owns_recurrent_cache()) {
     c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
-    CHECK(compute_stream_->wait_event(input.metadata_ready_event))
-        << "failed to wait input metadata ready event on compute stream";
+    input.wait_for_metadata(*compute_stream_);
     prepare_linear_state_cache(input.input_params);
     return step(input);
   }
@@ -1511,9 +1502,11 @@ void WorkerImpl::advance_json_object_states(ForwardInput& input) {
     CHECK(compute_stream_ != nullptr)
         << "JSON grammar overlap update requires a compute stream";
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    const bool has_host_tokens = last_step_output_.next_tokens_host.defined();
     if (last_step_output_.ready_event != nullptr) {
-      if (last_step_output_.requires_host_retirement &&
-          last_step_output_.sample_output.next_tokens.device().is_cpu()) {
+      if (has_host_tokens ||
+          (last_step_output_.requires_host_retirement &&
+           last_step_output_.sample_output.next_tokens.device().is_cpu())) {
         CHECK(last_step_output_.ready_event->synchronize())
             << "failed to wait for accepted-token D2H before JSON grammar "
                "update";
@@ -1523,7 +1516,8 @@ void WorkerImpl::advance_json_object_states(ForwardInput& input) {
       }
     }
     next_tokens =
-        safe_to(last_step_output_.sample_output.next_tokens,
+        safe_to(has_host_tokens ? last_step_output_.next_tokens_host
+                                : last_step_output_.sample_output.next_tokens,
                 torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU),
                 /*non_blocking=*/false);
     CHECK(next_tokens.dim() == 1 || next_tokens.dim() == 2)
@@ -1765,7 +1759,7 @@ void WorkerImpl::prepare_dp_ep_padding(ModelInputParams& input_params) {
   }
 
   const bool speculative_target_graph_decode =
-      input_params.meta.batch_forward_type.is_decode() &&
+      uses_flattened_decode_attention(input_params) &&
       options_.enable_graph() && options_.enable_speculative_decode() &&
       !options_.is_draft_engine() && token_sizes.size() > 1 &&
       input_params.parallel.dp_is_decode.size() == token_sizes.size() &&
@@ -1887,6 +1881,14 @@ bool skip_dense_idle_forward(const ParallelArgs& parallel_args,
 #endif
 }
 
+#if defined(USE_NPU)
+void WorkerImpl::bind_current_atb_stream() const {
+  auto* context = const_cast<atb::Context*>(context_.get_atb_context());
+  context->SetExecuteStream(
+      c10_npu::getCurrentNPUStream(device_.index()).stream());
+}
+#endif
+
 void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
                                              ForwardInput& processed_input) {
   prepare_work_before_execute_on_stream(
@@ -1894,9 +1896,24 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
 }
 
 std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
-    const ForwardInput& /*input*/,
-    Stream& /*compute_stream*/) {
-  LOG(FATAL) << "execute_no_sync_on_stream is not supported by this worker";
+    const ForwardInput& input,
+    Stream& compute_stream,
+    bool record_ready_event) {
+  c10::StreamGuard stream_guard = compute_stream.set_stream_guard();
+#if defined(USE_NPU)
+  if (::xllm::LoadConfig::get_instance().enable_manual_loader()) {
+    bind_current_atb_stream();
+  }
+#endif
+  input.wait_for_metadata(compute_stream);
+  return step_internal(
+      input, /*sync_policy=*/ForwardSyncPolicy::NO_SYNC, record_ready_event);
+}
+
+std::optional<ForwardOutput> WorkerImpl::step_internal(const ForwardInput&,
+                                                       ForwardSyncPolicy,
+                                                       bool) {
+  LOG(FATAL) << "stream execution is not supported by this worker";
   return std::nullopt;
 }
 
@@ -1954,14 +1971,14 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
   }
 #endif
   c10::StreamGuard stream_guard = prepare_stream.set_stream_guard();
-  CHECK(prepare_stream.wait_event(input.metadata_ready_event))
-      << "failed to wait input metadata ready event on worker prepare stream";
+  input.wait_for_metadata(prepare_stream);
 
   const bool upload_packed_input =
       Platform::supports_packed_input_preupload() &&
-      !input.device_tensors_ready && input.input_host_buffer_has_layout &&
+      !input.runtime_.device_tensors_ready &&
+      input.runtime_.input_host_buffer_has_layout &&
       ::xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer() &&
-      detail::supports_contiguous_forward_input_buffer(device_);
+      ForwardInput::supports_contiguous_buffer(device_);
   if (upload_packed_input) {
     // Each unpack owns fresh pinned staging and device storage. Upload it once
     // before inspecting the decoded host fields; no previous compute consumer
@@ -1973,7 +1990,7 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
         processed_input,
         /*materialize_device_buffer=*/true,
         /*non_blocking_device_upload=*/true));
-    CHECK(processed_input.device_tensors_ready);
+    CHECK(processed_input.runtime_.device_tensors_ready);
   }
   const ForwardInput& preparation_input =
       upload_packed_input ? processed_input : input;
@@ -2080,11 +2097,12 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
     // attention backend. Building it forces scalar/length D2H reads and
     // prevents metadata preparation from overlapping the pending draft.
     const bool python_spec_verify =
-        input_params.is_spec_verify &&
+        input_params.has_verification_queries() &&
         ModelConfig::is_python_model_impl(
             ModelConfig::get_instance().model_impl());
     if (context_.get_model_args().enable_mla() &&
-        input_params.meta.batch_forward_type.is_chunked_prefill() &&
+        (input_params.meta.batch_forward_type.is_chunked_prefill() ||
+         uses_grouped_speculative_queries(input_params)) &&
         !python_spec_verify) {
       prepare_mla_prefixcache_inputs(input_params);
     }
@@ -2161,10 +2179,10 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
   prepare_device_on_stream();
 
   if (record_ready_event) {
-    processed_input.metadata_ready_event =
+    processed_input.runtime_.metadata_ready_event =
         prepare_stream.record_event_or_sync();
   } else {
-    processed_input.metadata_ready_event.reset();
+    processed_input.runtime_.metadata_ready_event.reset();
   }
 }
 
@@ -3051,12 +3069,25 @@ bool WorkerImpl::init_model_from_path(
   }
   model_weights_path_ = std::move(model_weights_path);
 
+  const auto& model_impl = ModelConfig::get_instance().model_impl();
+  const bool use_python = ModelConfig::is_python_model_impl(model_impl);
+#if defined(USE_NPU)
+  CHECK(!ExecutionConfig::get_instance().enable_static_kernel() || use_python)
+      << "Static Kernel requires --model_impl=python";
+#endif
   auto args = model_loader->model_args();
-  ModelRegistry::configure_mtp_args(
-      args,
-      options_.speculative_algorithm(),
-      options_.is_draft_engine(),
-      ModelConfig::is_python_model_impl(context_.get_model_impl()));
+  if (options_.enable_speculative_decode() && !options_.is_draft_engine()) {
+    const auto& algorithm = options_.speculative_algorithm();
+    CHECK(!SpeculativeConfig::is_block_diffusion_algorithm(algorithm) ||
+          SchedulerConfig::get_instance().enable_chunked_prefill())
+        << "Block-diffusion speculative decoding requires "
+           "--enable_chunked_prefill=true.";
+    configure_target_capture(args, algorithm, options_.draft_model_path());
+  }
+  ModelRegistry::configure_mtp_args(args,
+                                    options_.speculative_algorithm(),
+                                    options_.is_draft_engine(),
+                                    use_python);
   linear_attention_policy_ =
       ModelRegistry::get_linear_attention_policy(args.model_type());
   const std::optional<std::string> linear_kv_split_error =
@@ -3066,6 +3097,7 @@ bool WorkerImpl::init_model_from_path(
           parallel_args_.kv_split_size_effective());
   CHECK(!linear_kv_split_error.has_value()) << linear_kv_split_error.value();
   auto quant_args = model_loader->quant_args();
+  configure_model(args, *model_loader);
   const bool embedding_mode = options_.task_type() == "embed";
   args.embedding_mode(embedding_mode);
   torch::ScalarType dtype = util::parse_dtype(args.dtype(), device_);
@@ -3094,8 +3126,6 @@ bool WorkerImpl::init_model_from_path(
     }
   }
   tokenizer_ = std::move(tokenizer);
-
-  configure_model(args, *model_loader);
 
   if (ModelConfig::get_instance().capture_hidden_state_layer() >= 0) {
     args.layers_to_capture(
@@ -3152,6 +3182,8 @@ bool WorkerImpl::init_model_from_path(
          weight_streaming_eligibility.buffer_layers});
   }
   context_.set_model_id(options_.model_id());
+  context_.set_model_impl(model_impl);
+  context_.set_model_weights_path(model_weights_path_);
 #if defined(USE_NPU)
   const auto& kernel_config = KernelConfig::get_instance();
   const auto& eplb_config = EPLBConfig::get_instance();
@@ -3201,8 +3233,7 @@ bool WorkerImpl::init_model_from_path(
   context_.set_flash_comm1_options(flash_comm1_options);
 
   // init model, create model executor
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  if (use_python) {
     ensure_python_interpreter();
     ensure_xllm_runtime_module();
   }
@@ -3212,12 +3243,6 @@ bool WorkerImpl::init_model_from_path(
     LOG(ERROR) << "init_model failed";
     return false;
   }
-
-#if defined(USE_NPU)
-  CHECK(!ExecutionConfig::get_instance().enable_static_kernel() ||
-        ModelConfig::is_python_model_impl(context_.get_model_impl()))
-      << "Static Kernel requires --model_impl=python";
-#endif
 
   // Warm JSON grammars off the forward path so the first constrained request
   // does not pay tokenizer.decode over the full vocab under the step lock.

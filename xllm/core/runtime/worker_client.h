@@ -108,8 +108,6 @@ class WorkerClient {
                               const std::string& rpc_attempt_id = {});
 
   // prepare input for execution
-  virtual ForwardInput prepare_inputs(Batch& batch);
-
   virtual std::optional<ForwardOutput> step(const ForwardInput& inputs);
 
   // initialize model, cache manager. async call

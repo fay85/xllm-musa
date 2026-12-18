@@ -21,7 +21,7 @@ limitations under the License.
 
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/deny_machine.h"
-#include "core/framework/sampling/json_object_grammar.h"
+#include "core/framework/constraint/json_object_grammar.h"
 
 namespace xllm {
 namespace {

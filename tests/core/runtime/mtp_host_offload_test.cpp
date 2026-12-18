@@ -161,11 +161,8 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
       : LLMWorkerImpl(parallel_args, device, options),
         transfer_result_(transfer_result) {}
 
-  uint32_t transfer_kv_blocks(
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& block_transfer_info) override {
-    last_batch_id_ = batch_id;
-    last_transfer_size_ = block_transfer_info.size();
+  uint32_t transfer_kv_blocks(uint64_t,
+                              const std::vector<BlockTransferInfo>&) override {
     ++vector_transfer_count_;
     return transfer_result_;
   }
@@ -179,15 +176,11 @@ class RecordingTransferWorker final : public LLMWorkerImpl {
 
   uint32_t vector_transfer_count() const { return vector_transfer_count_; }
   uint32_t prefetch_count() const { return prefetch_count_; }
-  uint64_t last_batch_id() const { return last_batch_id_; }
-  size_t last_transfer_size() const { return last_transfer_size_; }
 
  private:
   uint32_t transfer_result_ = 0;
   uint32_t vector_transfer_count_ = 0;
   uint32_t prefetch_count_ = 0;
-  uint64_t last_batch_id_ = 0;
-  size_t last_transfer_size_ = 0;
 };
 
 class HierarchyTransferTestWorker : public LLMWorkerImpl {
@@ -323,7 +316,7 @@ class TestMTPWorker final : public MTPWorkerImpl {
   TestMTPWorker(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options)
-      : MTPWorkerImpl(parallel_args, device, options, WorkerType::LLM) {}
+      : MTPWorkerImpl(parallel_args, device, options) {}
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
@@ -349,26 +342,13 @@ class TestMTPWorker final : public MTPWorkerImpl {
     return draft_impl_->get_hierarchy_kv_cache_transfer();
   }
 
-  void block_outer_executor(std::promise<void>* started,
-                            std::shared_future<void> release) {
-    CHECK(started != nullptr);
-    threadpool_.schedule([started, release = std::move(release)]() mutable {
-      started->set_value();
-      release.wait();
-    });
-  }
-
  private:
   bool requires_full_target_replay() const override { return false; }
 };
 
 class TestDFlashWorker final : public DFlashWorkerImpl {
  public:
-  TestDFlashWorker(const ParallelArgs& parallel_args,
-                   const torch::Device& device,
-                   const runtime::Options& options,
-                   WorkerType worker_type)
-      : DFlashWorkerImpl(parallel_args, device, options, worker_type) {}
+  using DFlashWorkerImpl::DFlashWorkerImpl;
 
   void replace_transfer_workers(std::unique_ptr<LLMWorkerImpl> target,
                                 std::unique_ptr<LLMWorkerImpl> draft) {
@@ -487,7 +467,7 @@ class ContextPolicyMTPWorker final : public MTPWorkerImpl {
                          const runtime::Options& options,
                          std::unique_ptr<LLMWorkerImpl> target,
                          std::unique_ptr<LLMWorkerImpl> draft)
-      : MTPWorkerImpl(parallel_args, device, options, WorkerType::LLM) {
+      : MTPWorkerImpl(parallel_args, device, options) {
     impl_ = std::move(target);
     draft_impl_ = std::move(draft);
     dtype_ = impl_->dtype();
@@ -552,6 +532,8 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
       std::filesystem::remove_all(model_path_);
     }
   }
+
+  enum class DraftContextUpdate { TAIL_EXTEND, ACCEPTED_SPAN_REPLAY };
 
   std::unique_ptr<ContextPolicyMTPWorker> make_worker(
       DraftContextUpdate update,
@@ -981,11 +963,8 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
   std::weak_ptr<HierarchyKVCacheTransfer> transfer_lifetime;
 
   {
-    auto worker =
-        std::make_unique<TestDFlashWorker>(parallel_args,
-                                           device.unwrap(),
-                                           options,
-                                           /*worker_type=*/WorkerType::LLM);
+    auto worker = std::make_unique<TestDFlashWorker>(
+        parallel_args, device.unwrap(), options);
     auto target = std::make_unique<HierarchyTransferTestWorker>(
         parallel_args, device.unwrap(), options, model_args);
     auto draft = std::make_unique<HierarchyTransferTestWorker>(
@@ -1039,7 +1018,7 @@ TEST_F(MTPHostOffloadTest, DFlash2AllowsGlm5NextContextParallelism) {
   // Construction must not CHECK-fail: allow_cp resolves true because
   // model_type == "glm5_next" && is_dflash2_algorithm("DFlash2").
   auto worker = std::make_unique<DFlash2WorkerImpl>(
-      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
+      parallel_args, device.unwrap(), options);
 }
 
 // Regression: the pre-existing DeepSeek-V4 + cp_size>1 exemption (allow_cp's
@@ -1064,7 +1043,7 @@ TEST_F(MTPHostOffloadTest, DeepseekV4StillAllowsContextParallelism) {
   options.model_path(model_config.path().string());
 
   auto worker = std::make_unique<DSparkWorkerImpl>(
-      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
+      parallel_args, device.unwrap(), options);
 }
 
 // glm_moe_dsa (GLM-5.2/5.3) + cp_size>1 + DFlash2 must not CHECK-fail in
@@ -1106,7 +1085,7 @@ TEST_F(MTPHostOffloadTest, DFlash2AllowsGlmMoeDsaContextParallelism) {
   // model_type == "glm_moe_dsa" && is_dflash2_algorithm("DFlash2") under the
   // python model impl.
   auto worker = std::make_unique<DFlash2WorkerImpl>(
-      parallel_args, device.unwrap(), options, /*worker_type=*/WorkerType::LLM);
+      parallel_args, device.unwrap(), options);
 }
 
 TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {

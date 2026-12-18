@@ -93,6 +93,19 @@ ParallelArgs make_single_rank_parallel_args() {
   return args;
 }
 
+ModelContext make_model_context(const ParallelArgs& parallel_args,
+                                const ModelArgs& model_args,
+                                const torch::Device& device) {
+  const auto tensors =
+      torch::TensorOptions().dtype(/*dtype=*/torch::kFloat32).device(device);
+#if defined(USE_NPU)
+  return ModelContext(
+      parallel_args, model_args, QuantArgs(), tensors, /*context=*/nullptr);
+#else
+  return ModelContext(parallel_args, model_args, QuantArgs(), tensors);
+#endif
+}
+
 class TestHierarchyWorker final : public LLMWorkerImpl {
  public:
   TestHierarchyWorker(const ParallelArgs& parallel_args,
@@ -101,21 +114,7 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
                       const ModelArgs& model_args)
       : TestHierarchyWorker(
             options,
-#if defined(USE_NPU)
-            ModelContext(
-                parallel_args,
-                model_args,
-                QuantArgs(),
-                torch::TensorOptions().dtype(torch::kFloat32).device(device),
-                /*context=*/nullptr)) {
-#else
-            ModelContext(
-                parallel_args,
-                model_args,
-                QuantArgs(),
-                torch::TensorOptions().dtype(torch::kFloat32).device(device))) {
-#endif
-  }
+            make_model_context(parallel_args, model_args, device)) {}
 
   TestHierarchyWorker(const runtime::Options& options, ModelContext context)
       : LLMWorkerImpl(context.get_parallel_args(),
@@ -444,7 +443,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
     ForwardInput prepared;
     worker.prepare_work_before_execute(input, prepared);
     auto stream = device_->current_stream();
-    ASSERT_TRUE(stream->wait_event(prepared.metadata_ready_event));
+    ASSERT_TRUE(stream->wait_event(prepared.runtime_.metadata_ready_event));
     ASSERT_EQ(stream->synchronize(), 0);
 
     EXPECT_EQ(prepared.input_params.meta.num_sequences, 0);
@@ -482,7 +481,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
     ForwardInput prepared;
     worker.prepare_work_before_execute(input, prepared);
     auto stream = device_->current_stream();
-    ASSERT_TRUE(stream->wait_event(prepared.metadata_ready_event));
+    ASSERT_TRUE(stream->wait_event(prepared.runtime_.metadata_ready_event));
     ASSERT_EQ(stream->synchronize(), 0);
 
     EXPECT_EQ(prepared.token_ids.numel(), 1);
@@ -523,20 +522,8 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   std::unique_ptr<Stream> stream = device_->current_stream();
   // Simulated ranks share one device context. Each restore still creates
   // fresh target and draft caches, Host arenas and Store clients.
-#if defined(USE_NPU)
-  const ModelContext model_context(
-      make_single_rank_parallel_args(),
-      model_args,
-      QuantArgs(),
-      torch::TensorOptions().dtype(torch::kFloat32).device(device_->unwrap()),
-      /*context=*/nullptr);
-#else
-  const ModelContext model_context(
-      make_single_rank_parallel_args(),
-      model_args,
-      QuantArgs(),
-      torch::TensorOptions().dtype(torch::kFloat32).device(device_->unwrap()));
-#endif
+  const ModelContext model_context = make_model_context(
+      make_single_rank_parallel_args(), model_args, device_->unwrap());
   constexpr bool canonical = true;
   if (canonical) {
     cases.emplace_back(SplitCase{1, false, {1, 1, 1, 1, 1, 1, 1, 1}, 2});

@@ -26,12 +26,16 @@ emits only the main merger output.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import torch
 
 from xllm.python.layers import ColumnParallelLinear
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    StateDictLike,
     load_causal_lm_weights,
 )
 from xllm.python.models.base import PyModelBase
@@ -79,16 +83,20 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
     model: Qwen3_5Model
     lm_head: ColumnParallelLinear
 
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         # Share the Qwen3.5 execution policy: the EPLv2 checks and the resolved
         # sequence-parallel flag have to match the text host, because the same
         # metadata builders consume `sequence_parallel_enabled` from `config`.
         # Mirror the text host's speculative opt-in; the underlying Qwen3.5
         # model owns AuxHiddenCapture and the executor forwards aux states.
-        text_cfg = Qwen3_5Config.prepare_execution_config(config, device, allow_speculative_decoding=True)
+        text_cfg = Qwen3_5Config.prepare_execution_config(
+            config, device, allow_speculative_decoding=True, parallel_config=parallel_config
+        )
         if config.get("rope_scaling_mrope_interleaved") is None:
             # The VLM arg loader defaults the interleaved mRoPE layout to true
             # (the text-only loader defaults it to false).
@@ -149,17 +157,7 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
     # Weight loading
     # ------------------------------------------------------------------
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> None:
-        # The parameters were shaped from text_cfg.tp_size, so a caller that
-        # disagrees would shard against the wrong geometry. The shape check in
-        # load_tensor does catch it, but it names the tensor rather than the
-        # cause; this is the C++ -> Python boundary, so check the contract here.
-        if tp_size != self.text_cfg.tp_size:
-            raise ValueError(
-                f"load_weights tp_size {tp_size} disagrees with the model's tp_size {self.text_cfg.tp_size}"
-            )
-        if not 0 <= tp_rank < tp_size:
-            raise ValueError(f"tp_rank must be in [0, {tp_size}), got {tp_rank}")
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         self._load_vision_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
         all_weights = ScopedWeightLoader(
             state_dicts,
@@ -169,10 +167,8 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
             self.model,
             self.lm_head.weight,
             all_weights,
-            ParallelLoadContext.from_config(self.text_cfg, tp_rank, tp_size),
+            ParallelLoadContext.from_config(self.text_cfg),
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
-            # Mirrors qwen3_5.py:488, the owner of this stack, which also hardcodes
-            # True: the same checkpoint has to load whether it runs as text or VLM.
             embed_fallback=True,
         )
 

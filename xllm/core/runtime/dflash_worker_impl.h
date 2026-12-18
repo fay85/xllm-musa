@@ -23,12 +23,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/speculative/dflash_async_input_builder.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/runtime/draft_model_spec_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
@@ -37,16 +35,6 @@ limitations under the License.
 namespace xllm {
 
 namespace dflash_detail {
-
-inline void reset_draft_model_metadata(ModelInputParams& input_params) {
-  input_params.clear_linear_attention_state();
-  input_params.num_accepted_tokens = torch::Tensor();
-  input_params.num_accepted_tokens_host.clear();
-  // Attention metadata is model-owned: DeepSeek-V4 bakes DSA group layout and
-  // sparse tiling values such as ori_win_left into opaque tensors. A draft
-  // input copied from the target must rebuild those tensors for draft geometry.
-  input_params.attn_metadata.reset();
-}
 
 // Draft sampling params: clear the sequence-level constraint masks (drafts
 // sample unconstrained; the per-position verify rows enforce the grammar)
@@ -77,11 +65,13 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   DFlashWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
                    const runtime::Options& options,
-                   WorkerType worker_type);
+                   WorkerType worker_type = WorkerType::LLM);
 
   ~DFlashWorkerImpl() override;
 
  protected:
+  ProcessGroup* sampling_process_group_;
+
   void apply_target_model_overrides(ModelArgs& args) const override;
   void apply_draft_model_overrides(ModelArgs& args) const override;
   void on_target_model_loaded() override;
@@ -91,9 +81,14 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& input) const override;
   bool can_prepare_device_draft_inputs(const ForwardInput& input) const;
   void prepare_target_metadata(ForwardInput& validate_input);
+  struct PendingBatchMapping {
+    std::vector<int64_t> rows;
+    std::vector<int64_t> new_anchor_tokens;
+    std::vector<int64_t> new_positions;
+  };
   std::pair<ForwardInput, torch::Tensor> prepare_pending_draft_query(
       const ForwardInput& input,
-      const std::vector<int64_t>& rows);
+      const PendingBatchMapping& mapping);
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
@@ -110,13 +105,13 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                                          ForwardInput& validate_input);
   virtual ForwardOutput run_decode_draft_from_pending(
       const ForwardInput& input,
-      const std::vector<int64_t>& rows);
+      const PendingBatchMapping& mapping);
 
   virtual void prepare_validate_output_async(const ForwardInput& input);
   virtual void finalize_validate_output_async(const ForwardInput& input,
                                               SampleOutput output,
                                               ForwardOutput& target_output);
-  std::vector<int64_t> build_batch_to_pending_row_mapping(
+  PendingBatchMapping build_batch_to_pending_row_mapping(
       const ForwardInput& input) const;
   void commit_pending_context();
   void retire_async_output();
@@ -153,11 +148,13 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   void expand_draft_block_tables(ModelInputParams& input_params) const;
 
   struct PendingContext {
-    ForwardInput identity;
-    torch::Tensor accepted_device;
+    std::vector<int32_t> embedding_ids;
+    std::vector<std::string> request_ids;
+    std::vector<std::string> sample_sequence_ids;
+    torch::Tensor anchors;
     torch::Tensor accepted_host;
     torch::Tensor embeddings;
-    torch::Tensor base_positions;
+    torch::Tensor next_positions;
     StreamEventPtr d2h_ready;
     StreamEventPtr context_ready;
   };
@@ -170,12 +167,18 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   // One idle step's inputs; retired only after the following step is queued.
   ForwardOutput idle_decode_output_;
   torch::Tensor prepared_base_positions_;
-  dflash_async::DraftCacheBlockTable prepared_context_block_table_;
+  torch::Tensor prepared_context_block_table_;
   StreamEventPtr prepared_context_ready_;
   std::vector<torch::Tensor> consumed_context_tensors_;
 
  private:
-  friend class DFlashWorkerImplTestAccess;
+  torch::Tensor draft_block_table(const ModelInputParams& params,
+                                  int64_t stride = 1) const;
+  torch::Tensor draft_cache_slots(const torch::Tensor& blocks,
+                                  const torch::Tensor& positions,
+                                  bool circular) const;
+  std::optional<ForwardOutput> run_forward(WorkerImpl& worker,
+                                           const ForwardInput& input);
 
   ForwardOutput execute_greedy_draft_query(ForwardInput query, bool prepared);
   BatchForwardType draft_batch_forward_type() const {
@@ -215,13 +218,12 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
 
  protected:
   int64_t expected_context_hidden_size_ = 0;
-  // Whether the target model owns recurrent (linear attention) layers.
-  bool target_is_hybrid_recurrent_ = false;
-  int32_t draft_mask_token_id() const;
+
   bool uses_block_parallel_draft_decode() const;
 
  private:
-  DecodeExpansionOptions draft_decode_options_;
+  int32_t draft_query_width_ = 0;
+  int32_t mask_token_id_ = -1;
 };
 
 }  // namespace xllm

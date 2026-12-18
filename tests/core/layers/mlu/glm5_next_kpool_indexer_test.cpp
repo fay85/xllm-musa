@@ -522,15 +522,17 @@ TEST(Glm5NextKPoolIndexerTest, GraphMetadataHandlesOddRequestsAndEmptySpans) {
   const torch::Device device(Platform::type_torch(), 0);
   for (const int64_t requests : {3, 5}) {
     std::vector<int64_t> offsets{0};
+    std::vector<int32_t> query_lengths;
     std::vector<int64_t> expected_rows;
     AttentionMetadata metadata{};
     metadata.enable_cuda_graph = true;
     for (int64_t request = 0; request < requests; ++request) {
       const int32_t length = static_cast<int32_t>((request + 2) % 3);
-      metadata.q_seq_lens_vec.emplace_back(length);
+      query_lengths.emplace_back(length);
       offsets.emplace_back(offsets.back() + length);
       expected_rows.insert(expected_rows.end(), length, request);
     }
+    metadata.q_seq_lens_vec = std::move(query_lengths);
     const auto options = torch::TensorOptions().device(device);
     metadata.block_table =
         torch::zeros({requests, 1}, options.dtype(torch::kInt32));
@@ -603,8 +605,8 @@ TEST(Glm5NextKPoolIndexerTest, PrefillMatchesPagedPathAcrossRaggedTiles) {
         AttentionMetadata meta{};
         meta.q_seq_lens_vec = {static_cast<int32_t>(length), 3};
         meta.kv_seq_lens_vec = {static_cast<int32_t>(length + 7), 3};
-        meta.q_seq_lens =
-            torch::tensor(meta.q_seq_lens_vec, options.dtype(torch::kInt32));
+        meta.q_seq_lens = torch::tensor(meta.q_seq_lens_vec,
+                                        options.dtype(/*dtype=*/torch::kInt32));
         meta.kv_seq_lens =
             torch::tensor(meta.kv_seq_lens_vec, options.dtype(torch::kInt32));
         const int64_t pages = (length + 22) / 16;
@@ -1646,7 +1648,8 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
   torch::Tensor live_queries = queries.narrow(0, 6, 6).clone();
   torch::Tensor live_positions = positions.narrow(0, 6, 6).clone();
   meta.is_prefill = false;
-  meta.is_spec_verify = true;
+  meta.is_chunked_prefill = true;
+  meta.num_speculative_tokens = 5;
   meta.kv_seq_lens.fill_(12);
   meta.kv_seq_lens_vec = {12};
   prepare_glm5_next_kpool_metadata(meta, device);
@@ -1756,10 +1759,7 @@ TEST(Glm5NextKPoolIndexerTest,
     }
   }
   params.meta.num_sequences = 9;
-  update_decode_attention_metadata(params,
-                                   buffers,
-                                   /*q_max_seq_len=*/1,
-                                   /*update_block_tables=*/true);
+  update_decode_attention_metadata(params, buffers);
   params.attention.host.kpool_query_lens = query_lens;
   params.enable_graph = false;
   params.attention.rebuild_device_buffer(device);
@@ -2513,7 +2513,8 @@ TEST(Glm5NextKPoolIndexerTest,
       const torch::Tensor before_replay = cache.get_k_cache().clone();
       AttentionMetadata replay =
           make_metadata(replay_begin, replay_count, /*prefill=*/false);
-      replay.is_spec_verify = true;
+      replay.is_chunked_prefill = true;
+      replay.num_speculative_tokens = replay_count - 1;
       DsaTopkTransfer actual_transfer = DsaTopkTransfer::capture_output();
       const auto actual = attention->forward(
           positions.narrow(/*dim=*/0, replay_begin, replay_count),

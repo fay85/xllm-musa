@@ -114,7 +114,7 @@ class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
                               torch::Tensor positions,
                               std::vector<KVCache>& kv_caches,
                               const ModelInputParams& input_params) {
-    bool use_deepstack = input_params.multimodal.deep_stacks.size() > 0;
+    bool use_deepstack = input_params.embedding.deep_stacks_.size() > 0;
     ModelInputParams& input_params_new =
         const_cast<ModelInputParams&>(input_params);
     std::vector<torch::Tensor> deep_stacks;
@@ -132,7 +132,7 @@ class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
     }
     if (use_deepstack) {
       deep_stacks =
-          input_params.multimodal.deep_stacks;  // [num_deepstack, hidden_size]
+          input_params.embedding.deep_stacks_;  // [num_deepstack, hidden_size]
     }
 
     auto& dp_token_nums = input_params_new.parallel.dp_global_token_nums;
@@ -206,7 +206,8 @@ class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
     }
     max_seq_len_ = std::max(params.meta.kv_max_seq_len, max_seq_len_);
     const bool use_append_mask =
-        params.is_spec_verify || params.meta.batch_forward_type.is_mixed() ||
+        params.has_verification_queries() ||
+        params.meta.batch_forward_type.is_mixed() ||
         params.meta.batch_forward_type.is_chunked_prefill();
     const int32_t num_sequences = params.meta.num_sequences;
     if (!use_append_mask || num_sequences <= 0) {

@@ -22,7 +22,7 @@ limitations under the License.
 
 namespace xllm {
 
-struct ModelInputParams;
+class ModelInputParams;
 
 void register_input_batch_metadata_view(pybind11::module_& module);
 

@@ -23,10 +23,10 @@ import torch.nn as nn
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.dsa_metadata import build_cache_specs
-from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphRunner,
+    resolve_expanded_decode_metadata,
 )
 
 
@@ -467,10 +467,12 @@ def test_dspark_empty_dp_keeps_native_proposal_rows_and_graph_plan() -> None:
     ) == runner._shared_graph_plan(empty_view, 3, resolve_expanded_decode_metadata(empty_view) is not None)
     for metadata in (active_view, empty_view):
         assert runner.can_execute(ModelInput(torch.ones(3, dtype=torch.int32), torch.zeros(3), metadata))
-        table, lengths, host, indptr, pages, last = runner._decode_metadata(
+        decode = runner._decode_metadata(
             metadata, resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size)
         )
-        assert table.shape[0] == lengths.numel() == len(host) == last.numel() == 3
-        assert indptr.numel() == 4
-        assert pages.numel() > 0
+        assert decode.kv_seq_lens_host_values is not None
+        assert decode.block_table.shape[0] == decode.kv_seq_lens.numel() == len(decode.kv_seq_lens_host_values) == 3
+        assert decode.paged_kv_last_page_len.numel() == 3
+        assert decode.paged_kv_indptr.numel() == 4
+        assert decode.paged_kv_indices.numel() > 0
     assert active.block_table.shape == (1, 2)

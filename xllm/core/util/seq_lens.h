@@ -15,6 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <numeric>
 #include <vector>
@@ -27,6 +30,21 @@ inline std::vector<int32_t> query_start_loc(const Slice<int32_t>& lengths) {
   std::vector<int32_t> offsets(lengths.size() + 1);
   std::partial_sum(lengths.begin(), lengths.end(), offsets.begin() + 1);
   return offsets;
+}
+
+inline int32_t kv_page_count(int32_t kv_seq_len, int32_t block_size) {
+  return (std::max(/*a=*/kv_seq_len, /*b=*/1) - 1) / block_size + 1;
+}
+
+inline int32_t kv_last_page_len(int32_t kv_seq_len, int32_t block_size) {
+  return (std::max(/*a=*/kv_seq_len, /*b=*/1) - 1) % block_size + 1;
+}
+
+inline int64_t verify_block_table_capacity(int64_t max_positions,
+                                           int64_t block_size) {
+  CHECK_GT(max_positions, 0);
+  CHECK_GT(block_size, 0);
+  return (max_positions - 1) / block_size + 2;
 }
 
 }  // namespace xllm::util

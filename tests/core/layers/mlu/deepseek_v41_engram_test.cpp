@@ -1004,8 +1004,7 @@ TEST_F(DeepseekV41EngramTest,
     for (int32_t round = 0; round < kRounds; ++round) {
       input_.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
       input_.enable_graph = round == 5;
-      input_.is_spec_verify = round == 6;
-      input_.meta.num_speculative_tokens = round == 7 ? 5 : 0;
+      input_.meta.num_speculative_tokens = round == 6 || round == 7 ? 5 : 0;
       input_.use_dflash_proposal_attention = round == 8;
       if (round == 0) {
         input_.meta.batch_forward_type = BatchForwardType::PREFILL;

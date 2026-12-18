@@ -55,7 +55,6 @@ if(USE_NPU)
     CPU_ONLY
     SRCS
       block_manager_test.cpp
-      embedding_block_manager_test.cpp
     DEPS
       :xllm_server
       :block

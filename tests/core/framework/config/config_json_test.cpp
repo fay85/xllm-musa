@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -1035,6 +1036,44 @@ TEST(ConfigJsonTest, InitializeLoadsConfigJsonFileFromFlag) {
   EXPECT_EQ(scheduler_config.max_tokens_per_batch(), 8192);
 
   std::filesystem::remove(config_path);
+}
+
+TEST(ConfigJsonTest, InfersDraftWidthOnlyWhenUnspecified) {
+  google::FlagSaver flag_saver;
+  auto path_template = (std::filesystem::temp_directory_path() /
+                        "xllm_block_diffusion_config_XXXXXX")
+                           .string();
+  ASSERT_NE(mkdtemp(path_template.data()), nullptr);
+  const std::filesystem::path path(path_template);
+  const auto draft_path = path / "draft";
+  std::filesystem::create_directories(draft_path);
+  write_config_file(draft_path / "config.json",
+                    /*contents=*/R"json({"block_size": 8})json");
+
+  const auto config_path = path / "server.json";
+  write_config_file(
+      config_path,
+      /*contents=*/nlohmann::json{{"draft_model", draft_path.string()},
+                                  {"speculative_algorithm", "DFlash2"}}
+          .dump());
+  ConfigJsonFileFlagGuard config_flag(config_path.string());
+
+  SpeculativeConfig inferred;
+  inferred.initialize();
+  EXPECT_EQ(inferred.num_speculative_tokens(), 7);
+
+  google::SetCommandLineOption(/*name=*/"num_speculative_tokens",
+                               /*value=*/"0");
+  SpeculativeConfig disabled;
+  disabled.initialize();
+  EXPECT_EQ(disabled.num_speculative_tokens(), 0);
+  nlohmann::ordered_json output;
+  disabled.append_config_json(output);
+  EXPECT_EQ(output.at(/*key=*/"num_speculative_tokens"), 0);
+  std::filesystem::remove(config_path);
+  std::filesystem::remove(draft_path / "config.json");
+  std::filesystem::remove(draft_path);
+  std::filesystem::remove(path);
 }
 
 TEST(ConfigJsonTest, InitializeReusesCachedConfigJsonForSameFile) {

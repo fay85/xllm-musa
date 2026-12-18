@@ -49,7 +49,6 @@ struct PythonObjectHolder final {
 
 void register_attention_metadata_views(py::module_& module) {
   py::class_<PyExpandedDecodeMetadataView>(module, "ExpandedDecodeMetadataView")
-      .def_property_readonly("enabled", &PyExpandedDecodeMetadataView::enabled)
       .def_property_readonly("kv_seq_lens",
                              &PyExpandedDecodeMetadataView::kv_seq_lens)
       .def_property_readonly("block_table",
@@ -61,11 +60,6 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "paged_kv_last_page_len",
           &PyExpandedDecodeMetadataView::paged_kv_last_page_len)
-      .def_property_readonly(
-          "paged_attention_tiling_data",
-          &PyExpandedDecodeMetadataView::paged_attention_tiling_data)
-      .def_property_readonly("kv_seq_lens_host",
-                             &PyExpandedDecodeMetadataView::kv_seq_lens_host)
       .def_property_readonly(
           "kv_seq_lens_host_values",
           &PyExpandedDecodeMetadataView::kv_seq_lens_host_values);
@@ -126,9 +120,6 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "linear_state_read_indices",
           &PyAttentionMetadataView::linear_state_read_indices)
-      .def_property_readonly(
-          "linear_state_write_indices",
-          &PyAttentionMetadataView::linear_state_write_indices)
       .def_property_readonly("kpool_query_lens",
                              &PyAttentionMetadataView::kpool_query_lens)
       .def_property_readonly("num_accepted_tokens",
@@ -208,10 +199,6 @@ PyExpandedDecodeMetadataView::PyExpandedDecodeMetadataView(
     std::shared_ptr<layer::AttentionMetadata> metadata)
     : metadata_(std::move(metadata)) {}
 
-bool PyExpandedDecodeMetadataView::enabled() const {
-  return metadata().enabled;
-}
-
 py::object PyExpandedDecodeMetadataView::kv_seq_lens() const {
   return optional_tensor(metadata().kv_seq_lens);
 }
@@ -230,14 +217,6 @@ py::object PyExpandedDecodeMetadataView::paged_kv_indices() const {
 
 py::object PyExpandedDecodeMetadataView::paged_kv_last_page_len() const {
   return optional_tensor(metadata().paged_kv_last_page_len);
-}
-
-py::object PyExpandedDecodeMetadataView::paged_attention_tiling_data() const {
-  return optional_tensor(metadata().paged_attention_tiling_data);
-}
-
-py::object PyExpandedDecodeMetadataView::kv_seq_lens_host() const {
-  return optional_tensor(metadata().kv_seq_lens_host);
 }
 
 const std::vector<int32_t>&
@@ -341,7 +320,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
       (reads_distinct_state ||
        ((metadata_->is_prefill || metadata_->is_chunked_prefill) &&
         params.meta.batch_forward_type.no_decode() &&
-        !params.is_spec_verify))) {
+        !params.has_verification_queries()))) {
     CHECK(linear_state_indices_.defined());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              params.embedding.linear_state_ids.size());
@@ -369,10 +348,6 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   // Empty DP shards retain zero history, even when they execute a dummy row.
   dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
   dp_is_decode_ = params.parallel.dp_is_decode;
-  // Truth source for the graph runner's verify admission/key: the validate
-  // builder exports the packed rows-per-sequence here, so a non-expanded
-  // verify batch is never confused with a plain decode of the same row count.
-  num_speculative_tokens_ = params.meta.num_speculative_tokens;
 }
 
 py::object PyAttentionMetadataView::engram_lookback_token_ids() const {
@@ -488,10 +463,6 @@ py::object PyAttentionMetadataView::linear_state_read_indices() const {
   return optional_tensor(linear_state_read_indices_);
 }
 
-py::object PyAttentionMetadataView::linear_state_write_indices() const {
-  return optional_tensor(linear_state_indices_);
-}
-
 const std::vector<int32_t>& PyAttentionMetadataView::kpool_query_lens() const {
   return metadata_->kpool_query_lens;
 }
@@ -560,9 +531,11 @@ const std::vector<int32_t>& PyAttentionMetadataView::engram_history() const {
   return engram_history_;
 }
 
-PyExpandedDecodeMetadataView PyAttentionMetadataView::expanded_decode_metadata()
-    const {
-  return PyExpandedDecodeMetadataView(metadata_);
+py::object PyAttentionMetadataView::expanded_decode_metadata() const {
+  if (!metadata_->expanded_decode.block_table.defined()) {
+    return py::none();
+  }
+  return py::cast(PyExpandedDecodeMetadataView(metadata_));
 }
 
 int64_t PyAttentionMetadataView::max_query_len() const {
@@ -646,7 +619,7 @@ bool PyAttentionMetadataView::is_chunked_prefill() const {
 bool PyAttentionMetadataView::is_mixed() const { return metadata_->is_mixed; }
 
 bool PyAttentionMetadataView::is_spec_verify() const {
-  return metadata_->is_spec_verify;
+  return has_verification_queries(*metadata_);
 }
 
 bool PyAttentionMetadataView::keep_cp_aux_in_gather_order() const {
@@ -670,7 +643,7 @@ bool PyAttentionMetadataView::uses_windowed_kv_cache() const {
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }
 
 int32_t PyAttentionMetadataView::num_speculative_tokens() const {
-  return num_speculative_tokens_;
+  return metadata_->num_speculative_tokens;
 }
 
 torch::Tensor PyAttentionMetadataView::make_host_int32_view(

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <memory>
 #include <optional>
 
 #include "common/dense_mlp.h"
@@ -49,8 +50,13 @@ class Qwen2DecoderLayerImpl : public torch::nn::Module {
                         KVCache& kv_cache,
                         const ModelInputParams& input_params);
 
+ protected:
+  Qwen2DecoderLayerImpl(const ModelContext& context,
+                        int32_t layer_id,
+                        std::shared_ptr<Qwen2AttentionImpl> attention);
+
  private:
-  Qwen2Attention attention_{nullptr};
+  std::shared_ptr<Qwen2AttentionImpl> attention_;
   DenseMLP mlp_{nullptr};
   RMSNorm input_norm_{nullptr};
   RMSNorm post_norm_{nullptr};

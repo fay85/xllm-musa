@@ -33,6 +33,7 @@ from xllm.python.model_executor.model_output import DraftCandidates, DraftDecode
 from xllm.python.model_executor.runner import Runner, RunnerConfig
 from xllm.python.model_executor.runners import base as runner_base
 from xllm.python.model_executor.runners.base import BaseRunner
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 from xllm.python.model_executor.sampling_metadata import SamplingMode
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.dflash2_model import DFlash2DecoderModel, DFlash2SamplingMetadataBuilder
@@ -335,11 +336,12 @@ def test_dp_draft_warmup_uses_eager_without_relaxing_target_row_validation(
     metadata.dp_is_decode = (True, True)
     tokens = torch.zeros(128, dtype=torch.int32)
     inputs = ModelInput(tokens, tokens, metadata, input_batch=_query_batch(16, 8))
+    graph_runner = runner.graph_runner
+    assert isinstance(graph_runner, DecodeAclGraphRunner)
     with monkeypatch.context() as target_context:
-        target_context.setattr(runner.graph_runner, "_is_spec_draft", False)
+        target_context.setattr(graph_runner, "_is_spec_draft", False)
         with pytest.raises(RuntimeError, match="row layout"):
-            runner.graph_runner._can_execute_inner(tokens, metadata)
-    assert not runner.graph_runner._can_execute_inner(tokens, metadata)
+            graph_runner._prepare_admitted_decode(ModelInput(tokens, tokens, metadata))
     eager = Mock(return_value=tokens)
     vote = Mock(side_effect=lambda allowed, device, size: allowed)
     monkeypatch.setattr(runner.eager_runner, "execute", eager)

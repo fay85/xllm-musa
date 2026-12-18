@@ -62,9 +62,11 @@ TEST(DecodeGraphCaptureSizesTest, WarmupUsesLocalRowsAndPartialDpBatches) {
   config.capture_size_unit = GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK;
   config.graph_capture_sizes = {1, 3, 7, 10};
   config.max_graph_batch_size = 16;
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 30, 4).batch_sizes,
+  EXPECT_EQ(build_decode_graph_warmup_plan(
+                config, /*configured_max_global_batch_size=*/30, /*dp_size=*/4),
             (std::vector<int32_t>{4, 12, 28, 30}));
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 10, 1).batch_sizes,
+  EXPECT_EQ(build_decode_graph_warmup_plan(
+                config, /*configured_max_global_batch_size=*/10, /*dp_size=*/1),
             (std::vector<int32_t>{1, 3, 7, 10}));
   config.num_speculative_tokens = 2;
   config.graph_capture_sizes = runtime::normalize_decode_graph_capture_sizes(
@@ -72,11 +74,15 @@ TEST(DecodeGraphCaptureSizesTest, WarmupUsesLocalRowsAndPartialDpBatches) {
       config.num_speculative_tokens + 1,
       /*max_tokens=*/128,
       /*max_sequences=*/4);
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 13, 4).batch_sizes,
+  EXPECT_EQ(build_decode_graph_warmup_plan(
+                config, /*configured_max_global_batch_size=*/13, /*dp_size=*/4),
             (std::vector<int32_t>{4, 8, 12, 13}));
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 65, 32).batch_sizes,
-            (std::vector<int32_t>{32, 64, 65}));
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 4, 4).batch_sizes,
+  EXPECT_EQ(
+      build_decode_graph_warmup_plan(
+          config, /*configured_max_global_batch_size=*/65, /*dp_size=*/32),
+      (std::vector<int32_t>{32, 64, 65}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(
+                config, /*configured_max_global_batch_size=*/4, /*dp_size=*/4),
             (std::vector<int32_t>{4}));
 }
 
@@ -91,7 +97,7 @@ TEST(AclGraphBucketPolicyUnitTest, PaddedMtpWarmupCoversEveryLiveTokenBucket) {
       build_decode_graph_warmup_plan(config, kMaxRequests, /*dp_size=*/1);
 
   std::unordered_set<int64_t> warmed_token_buckets;
-  for (int32_t batch_size : plan.batch_sizes) {
+  for (int32_t batch_size : plan) {
     ASSERT_GT(batch_size, 0);
     ASSERT_LE(batch_size, kMaxRequests);
     const int64_t bucket = runtime::get_decode_graph_token_bucket(
@@ -110,11 +116,17 @@ TEST(DecodeGraphCaptureSizesTest,
      DefaultWarmupCoversReachableTokenBucketsOnce) {
   runtime::DecodeGraphWarmupConfig config;
   config.capture_size_unit = GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK;
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 16, 1).batch_sizes,
+  EXPECT_EQ(build_decode_graph_warmup_plan(
+                config, /*configured_max_global_batch_size=*/16, /*dp_size=*/1),
             (std::vector<int32_t>{1, 2, 4, 8, 16}));
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 16, 1, 3).batch_sizes,
-            (std::vector<int32_t>{1, 2, 3}));
-  EXPECT_EQ(build_decode_graph_warmup_plan(config, 17, 2).batch_sizes,
+  EXPECT_EQ(
+      build_decode_graph_warmup_plan(config,
+                                     /*configured_max_global_batch_size=*/16,
+                                     /*dp_size=*/1,
+                                     /*allocatable_sequences=*/3),
+      (std::vector<int32_t>{1, 2, 3}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(
+                config, /*configured_max_global_batch_size=*/17, /*dp_size=*/2),
             (std::vector<int32_t>{2, 4, 8, 16, 17}));
 }
 

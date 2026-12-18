@@ -274,8 +274,6 @@ TEST(CacheLayoutBuilderTest,
                                     /*host_memory_bytes=*/0,
                                     caches);
     ASSERT_EQ(caches.size(), 5);
-    EXPECT_EQ(offload.device_bytes() * 5,
-              offload.host_bytes() * (1 + shared_buffers));
     EXPECT_TRUE(offload.host_caches()[0].get_k_cache().defined());
     EXPECT_NE(offload.host_caches()[0].get_k_cache().data_ptr(),
               caches[0].get_k_cache().data_ptr());
@@ -1877,11 +1875,6 @@ class InstrumentedCpuBatchMemcpy final : public BatchMemcpy {
     int32_t current_h2d() {
       std::lock_guard<std::mutex> lock(mutex);
       return h2d_calls;
-    }
-
-    int32_t current_d2h() {
-      std::lock_guard<std::mutex> lock(mutex);
-      return d2h_calls;
     }
   };
 

@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from xllm.python.attention.expanded_decode_metadata import (
+from xllm.python.model_executor.runners.decode_acl_graph import (
     resolve_expanded_decode_metadata,
 )
 
@@ -42,7 +42,6 @@ def _metadata(
     block_size: int | None,
 ) -> SimpleNamespace:
     expanded = SimpleNamespace(
-        enabled=True,
         kv_seq_lens=torch.tensor([kv_seq_len], dtype=torch.int32),
         block_table=torch.zeros((1, block_table_columns), dtype=torch.int32),
         paged_kv_indptr=None,
@@ -88,8 +87,8 @@ def test_host_kv_length_crosses_into_the_next_logical_block() -> None:
 @pytest.mark.parametrize(("query_width", "device_only"), [(1, False), (3, True), (15, False), (15, True)])
 def test_draft_proposal_preserves_full_block_visibility(query_width: int, device_only: bool) -> None:
     metadata = SimpleNamespace(
-        expanded_decode_metadata=SimpleNamespace(enabled=False),
-        block_query_width=query_width,
+        expanded_decode_metadata=None,
+        use_dflash_proposal_attention=True,
         is_chunked_prefill=True,
         block_table=torch.tensor([[2, 3], [8, 9]], dtype=torch.int32),
         kv_seq_lens=torch.tensor([129, 143], dtype=torch.int32),

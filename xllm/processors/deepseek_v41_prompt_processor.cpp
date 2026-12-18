@@ -81,14 +81,6 @@ DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(const ModelArgs& args) {
   }
 }
 
-// LOCKED PAIR: this layout is implemented twice — here (C++, consumed by
-// `process` / `adjust_token_layout` / `find_mm_spans`) and in Python
-// `_vision_block_slots` (xllm/python/models/deepseek_v41.py, consumed by
-// `encode`). The two MUST stay byte-for-byte consistent: a mismatch shifts
-// token positions vs embed rows silently.
-// tests/processors/deepseek_v41_prompt_processor_test.cpp and
-// tests/python/test_deepseek_v41_vision_layout.py pin both sides to the same
-// golden role sequences — update them together.
 std::vector<char> DeepseekV41PromptProcessor::image_block_roles(
     int64_t n_vit_h,
     int64_t n_vit_w) const {

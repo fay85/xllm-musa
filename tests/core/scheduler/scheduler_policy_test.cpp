@@ -38,14 +38,12 @@ limitations under the License.
 
 #include "api_service/call.h"
 #include "common/metrics.h"
-#include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/multimodal/mm_visitor.h"
-#include "core/framework/speculative/mtp_async_input_builder.h"
 #include "core/scheduler/async_response_processor.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "distributed_runtime/engine.h"
@@ -2090,42 +2088,6 @@ TEST(SchedulerPolicyTest, MtpOverlapReservationControlsAdmissionAndPages) {
       EXPECT_EQ(sequence->kv_state().num_blocks(BlockType::KV),
                 scheduled ? 17u : 16u);
       EXPECT_EQ(sequence->num_need_compute_tokens(), 1u);
-    }
-    // Bridge allocation and lookup with real physical block IDs, without
-    // treating this Host-only check as full Batch/Worker table propagation.
-    for (size_t index = 0; index < batches.front().size(); ++index) {
-      Sequence* sequence = batches.front()[index];
-      const auto& blocks = sequence->kv_state().blocks(BlockType::KV);
-      std::vector<int32_t> block_ids;
-      block_ids.reserve(blocks.size());
-      for (const auto& block : blocks) {
-        block_ids.emplace_back(block.id());
-      }
-      ForwardInput metadata_template;
-      metadata_template.input_params.meta.num_sequences = 1;
-      metadata_template.input_params.embedding.request_ids = {"boundary"};
-      metadata_template.token_ids_host = torch::tensor({-1}, torch::kInt32);
-      // The unresolved Host update can advance N before the N+1 template.
-      const int32_t host_kv_len = kScheduledTokens + kDraftTokens;
-      metadata_template.positions_host =
-          torch::tensor({host_kv_len - 1}, torch::kInt32);
-      append_seq_len_by_layout(
-          metadata_template.input_params.attention.host.kv_seq_lens,
-          host_kv_len);
-      const auto states = mtp_async::advance_first_draft_template(
-          metadata_template, torch::Tensor(), kDraftTokens);
-      ASSERT_EQ(states.size(), 1u);
-      const int32_t position =
-          metadata_template.positions_host[0].item<int32_t>();
-      ASSERT_EQ(position, 16 * kPageSize);
-      EXPECT_EQ(
-          calc_kv_len(
-              metadata_template.input_params.attention.host.kv_seq_lens, 0, 0),
-          position + 1);
-      ASSERT_EQ(block_ids.size(), 17u);
-      EXPECT_EQ(calc_slot_id(
-                    position, {block_ids.data(), block_ids.size()}, kPageSize),
-                blocks.back().id() * kPageSize);
     }
     for (const uint32_t allowed : batches.front().get_allowed_max_tokens()) {
       EXPECT_EQ(allowed, static_cast<uint32_t>(kDecodeBudget));
@@ -4629,7 +4591,7 @@ std::shared_ptr<Request> make_metadata_best_of(int32_t prompt_length,
     media.mutable_mm_token_num() = media_end - 1;
     media.mutable_schedule_data().end_pos = media_end - 1;
     std::memset(media.mutable_schedule_data().key.data, 37, sizeof(XXH3Key));
-    state.mm_data = MMData(MMType::IMAGE, MMItemVec{item});
+    state.mm_data = MMData(/*type=*/MMType::IMAGE, MMItemVec{item});
   }
   return std::make_shared<Request>("best-of", "1", "1", std::move(state), "1");
 }

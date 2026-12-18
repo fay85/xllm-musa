@@ -68,7 +68,7 @@ bool check_prefill_lengths(const AttentionMetadata& metadata,
 bool use_expanded_spec_decode_attention(
     const AttentionMetadata& attn_metadata) {
   const ExpandedDecodeMetadata& expanded = attn_metadata.expanded_decode;
-  return expanded.enabled && expanded.paged_kv_indptr.defined() &&
+  return expanded.block_table.defined() && expanded.paged_kv_indptr.defined() &&
          expanded.paged_kv_indptr.numel() >= 2;
 }
 
@@ -177,9 +177,9 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
 
   const bool is_decode = !attn_metadata.is_prefill &&
                          (!attn_metadata.is_chunked_prefill ||
-                          attn_metadata.expanded_decode.enabled ||
+                          attn_metadata.expanded_decode.block_table.defined() ||
                           use_expanded_spec_decode_attention(attn_metadata) ||
-                          attn_metadata.is_spec_verify);
+                          has_verification_queries(attn_metadata));
   check_fa3_attention(head_size_,
                       num_heads_,
                       num_kv_heads_,
@@ -243,9 +243,9 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
 
   const bool spec_verify_expanded_decode =
       attn_metadata.is_chunked_prefill &&
-      (attn_metadata.expanded_decode.enabled ||
+      (attn_metadata.expanded_decode.block_table.defined() ||
        use_expanded_spec_decode_attention(attn_metadata) ||
-       attn_metadata.is_spec_verify);
+       has_verification_queries(attn_metadata));
   if (attn_metadata.is_prefill) {
     prefill_forward(attn_metadata,
                     query,

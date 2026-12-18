@@ -93,8 +93,8 @@ class GlmLoopForConditionalGeneration(GlmLoopForCausalLM):
         return MultimodalInputs(merge_multimodal_embeddings(embeddings, data))
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[_NamedStateDict], tp_rank: int, tp_size: int) -> None:
+    def load_weights(self, state_dicts: list[_NamedStateDict]) -> None:
         self.vision_model.load_weights(state_dicts, prefix="model.visual.")
         if self.video_encoder is not None:
             self.video_encoder.load_weights(state_dicts, prefix="model.visual.")
-        super().load_weights(state_dicts, tp_rank, tp_size)
+        super().load_weights(state_dicts)

@@ -20,11 +20,13 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -202,24 +204,15 @@ BatchInputBuilder::BatchInputBuilder(
     state_.sequence_updates.reserve(sequences.size() * 4);
   }
   state_.flatten_tokens_vec.reserve(reserve_size);
-  state_.flatten_positions_vec.reserve(reserve_size);
-  state_.mrope_positions_vec.reserve(sequences.size());
-  state_.acc_logprob_vec.reserve(sequences.size());
   state_.num_scheduled_tokens.reserve(sequences.size());
   state_.num_computed_tokens.reserve(sequences.size());
   state_.is_prefilling.reserve(sequences.size());
   state_.scheduled_mm_data_vec.reserve(sequences.size());
-  state_.mtp_shifted_token_ids.reserve(reserve_size);
   const EPLBConfig& eplb_config = EPLBConfig::get_instance();
   build_eplb_decode_token_mask_ = eplb_config.enable_eplb();
   if (build_eplb_decode_token_mask_) {
     state_.eplb_decode_token_mask.reserve(reserve_size);
   }
-  is_graph_warmup_ =
-      !sequences_.empty() &&
-      std::all_of(sequences_.begin(), sequences_.end(), [](Sequence* sequence) {
-        return sequence != nullptr && sequence->is_graph_warmup();
-      });
   state_.mtp_bootstrap_embeddings.reserve(sequences.size());
   state_.mtp_bootstrap_row_idxes.reserve(sequences.size());
   if (args_ != nullptr) {
@@ -231,16 +224,24 @@ BatchInputBuilder::BatchInputBuilder(
       state_.engram_lookback_token_ids.reserve(sequences.size() * depth);
     }
   }
+  if (use_mrope_) {
+    state_.mrope_positions_vec.reserve(sequences.size());
+  } else {
+    state_.flatten_positions_vec.reserve(reserve_size);
+  }
   state_.batch_forward_type = batch_forward_type;
 }
 
-ForwardInput PreparedForwardInput::commit() && {
+ForwardInput PreparedForwardInput::commit_sequence_updates() && {
   CHECK(!committed_) << "Prepared input may only be committed once";
   committed_ = true;
-  auto& mm_data = input_.input_params.multimodal.mm_data;
-  if (mm_data.valid()) {
-    mm_data.batch(mm_data.mm_data_vec());
+  {
+    auto& mm_data = input_.input_params.multimodal.mm_data;
+    if (mm_data.valid()) {
+      mm_data.batch(mm_data.mm_data_vec());
+    }
   }
+
   for (auto& update : sequence_updates_) {
     update();
   }
@@ -266,15 +267,12 @@ PreparedForwardInput BatchInputBuilder::build_prepared_forward_input() {
   return prepared;
 }
 
-TransferKVInfo BatchInputBuilder::build_step_transfer_info(
+TransferKVInfo build_step_transfer_info(
     const TransferKVInfo& full_info,
-    Sequence* sequence,
+    Sequence& sequence,
     uint32_t seq_len,
     uint32_t kv_split_size,
-    bool commit_sequence_state,
     std::vector<std::function<void()>>* sequence_updates) {
-  CHECK(sequence != nullptr);
-
   TransferKVInfo info;
   info.request_id = full_info.request_id;
   info.reservation_id = full_info.reservation_id;
@@ -283,6 +281,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
   info.dp_rank = full_info.dp_rank;
   info.remote_instance_info = full_info.remote_instance_info;
 
+  info.mappings.reserve(full_info.mappings.size());
   const bool grouped =
       std::any_of(full_info.mappings.begin(),
                   full_info.mappings.end(),
@@ -303,7 +302,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     step_mapping.remote_shared_num = full_mapping.remote_shared_num;
     if (block_type.value() == BlockType::LINEAR ||
         block_type.value() == BlockType::EMBEDDING) {
-      const int32_t local_id = sequence->last_block_id(block_type.value());
+      const int32_t local_id = sequence.last_block_id(block_type.value());
       if (local_id < 0 || full_mapping.remote_ids.empty()) {
         info.mappings.emplace_back(std::move(step_mapping));
         continue;
@@ -317,18 +316,16 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
       continue;
     }
 
-    const Slice<Block> blocks = sequence->kv_state().blocks(block_type.value());
+    const Slice<Block> blocks = sequence.kv_state().blocks(block_type.value());
     if (blocks.empty() || full_mapping.remote_ids.empty()) {
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
     }
     uint32_t block_size = 0;
-    std::vector<int32_t> local_ids;
-    local_ids.reserve(blocks.size());
-    for (const Block& block : blocks) {
-      local_ids.emplace_back(block.id());
-      if (block.is_valid()) {
-        block_size = block.size();
+    for (size_t i = blocks.size(); i > 0; --i) {
+      if (blocks[i - 1].is_valid()) {
+        block_size = blocks[i - 1].size();
+        break;
       }
     }
     if (block_size == 0) {
@@ -338,12 +335,12 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
 
     const bool is_kv = block_type.value() == BlockType::KV;
     const size_t next_transfer_idx =
-        is_kv ? sequence->kv_state().next_transfer_block_idx()
-              : sequence->kv_state().next_group_transfer_block_idx(
+        is_kv ? sequence.kv_state().next_transfer_block_idx()
+              : sequence.kv_state().next_group_transfer_block_idx(
                     block_type.value());
     const size_t win_end =
         static_cast<size_t>(util::ceil_div(seq_len, block_size));
-    const size_t map_end = std::min(win_end, local_ids.size());
+    const size_t map_end = std::min(win_end, blocks.size());
     const size_t remote_stride =
         transfer_remote_stride(block_type.value(),
                                full_info.rank_local_mapping,
@@ -351,13 +348,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
                                full_info.replicated_swa);
     const size_t remote_shared_num =
         static_cast<size_t>(full_mapping.remote_shared_num);
-    // The D-side shared prefix counts DESTINATION blocks while the transfer
-    // cursor counts source logical blocks, and one source block spans
-    // `remote_stride` destination blocks. The dispatch path advances the
-    // cursor by floor(prefix / stride) -- it can only move in whole source
-    // blocks -- so the invariant is stated in those units: a prefix that ends
-    // inside one source block leaves that block unadvanced on purpose, because
-    // it still has stripes the destination does not hold.
+    // The source cursor advances only over fully shared blocks.
     const size_t shared_source_blocks = source_blocks_in_remote_shared(
         full_mapping.remote_shared_num, remote_stride);
     CHECK_GE(next_transfer_idx, shared_source_blocks)
@@ -375,11 +366,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     const size_t remote_span = map_end * remote_stride;
     const size_t remote_end =
         remote_span > remote_origin ? remote_span - remote_origin : 0;
-    // The last source block of a prompt can be partially filled, so the
-    // destination may legitimately hold up to remote_stride - 1 fewer blocks
-    // than this arithmetic span; anything past that slack means the response
-    // cannot cover what this step wants to push, which is a bookkeeping
-    // mismatch rather than a partial tail.
+    // The last source block may have fewer than remote_stride destinations.
     CHECK_GE(full_mapping.remote_ids.size() + remote_stride - 1, remote_end)
         << "KV remote id coverage shortage, request_id=" << full_info.request_id
         << ", group_id=" << full_mapping.group_id
@@ -390,24 +377,19 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     const size_t stable_end = static_cast<size_t>(seq_len / block_size);
     const size_t advanced_transfer_idx =
         std::max(next_transfer_idx, std::min(stable_end, map_end));
-    auto update = [sequence, is_kv, block_type, advanced_transfer_idx] {
+    auto update = [&sequence, is_kv, block_type, advanced_transfer_idx] {
       if (is_kv) {
-        sequence->kv_state().advance_transfer_block_idx(advanced_transfer_idx);
+        sequence.kv_state().advance_transfer_block_idx(advanced_transfer_idx);
       } else {
-        sequence->kv_state().advance_group_transfer_block_idx(
+        sequence.kv_state().advance_group_transfer_block_idx(
             block_type.value(), advanced_transfer_idx);
       }
     };
-    if (commit_sequence_state) {
-      update();
-    } else if (sequence_updates != nullptr) {
+    if (sequence_updates) {
       sequence_updates->emplace_back(std::move(update));
+    } else {
+      update();
     }
-    // `remote_shared_num` counts destination blocks, so "the destination
-    // already holds everything this step would push" is a destination-block
-    // test. Comparing it against map_end (source blocks) would claim a full hit
-    // as soon as the prefix reached a quarter of the prompt and silently drop
-    // the remaining stripes.
     if (next_transfer_idx >= map_end || remote_span <= remote_shared_num) {
       info.mappings.emplace_back(std::move(step_mapping));
       continue;
@@ -416,24 +398,15 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     const size_t block_count = map_end - next_transfer_idx;
     step_mapping.local_ids.reserve(block_count);
     step_mapping.remote_ids.reserve(block_count * remote_stride);
-    std::vector<size_t> remote_idxs;
-    remote_idxs.reserve(block_count * remote_stride);
     for (size_t local_idx = next_transfer_idx; local_idx < map_end;
          ++local_idx) {
-      if (local_ids[local_idx] < 0) {
+      if (!blocks[local_idx].is_valid()) {
         continue;
       }
       const size_t remote_ids_begin = step_mapping.remote_ids.size();
-      const size_t remote_idxs_begin = remote_idxs.size();
       bool has_remote_sentinel = false;
       for (size_t offset = 0; offset < remote_stride; ++offset) {
-        // `remote_block` is the destination block this stripe writes, in the
-        // D side's own numbering: source block `local_idx` covers
-        // [local_idx * remote_stride, (local_idx + 1) * remote_stride).
-        // Subtracting the shared prefix before the stride multiplication
-        // would shift every following block by (stride - 1) entries whenever
-        // the prefix is non-zero, so subtract in destination-block units and
-        // skip the stripes D already holds.
+        // Skip shared stripes in destination units.
         const size_t remote_block = local_idx * remote_stride + offset;
         if (remote_block < remote_shared_num) {
           continue;
@@ -450,35 +423,19 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
         }
         step_mapping.remote_ids.emplace_back(
             full_mapping.remote_ids[remote_idx]);
-        remote_idxs.emplace_back(remote_idx);
       }
       if (has_remote_sentinel) {
         step_mapping.remote_ids.resize(remote_ids_begin);
-        remote_idxs.resize(remote_idxs_begin);
         continue;
       }
       if (step_mapping.remote_ids.size() == remote_ids_begin) {
-        // Every stripe of this block is inside the destination's shared
-        // prefix, so there is nothing to write and no destination block to
-        // pair with: keeping the local id would leave the two sides unequal.
         continue;
       }
       if (step_mapping.local_ids.empty()) {
-        // Record which block the first emitted id stands for. The stride
-        // expansion makes positions meaningless on their own: the destination
-        // stripe that belongs to a position depends on the block index, which
-        // only this side knows because the cursor and the dropped shared
-        // prefix both shift it.
         step_mapping.local_block_start = static_cast<uint64_t>(local_idx);
       }
       step_mapping.local_ids.emplace_back(
-          static_cast<uint64_t>(local_ids[local_idx]));
-    }
-    if (step_mapping.local_ids.empty()) {
-      info.mappings.emplace_back(std::move(step_mapping));
-      continue;
-    }
-    if (is_kv && !grouped) {
+          static_cast<uint64_t>(blocks[local_idx].id()));
     }
     info.mappings.emplace_back(std::move(step_mapping));
   }
@@ -488,28 +445,16 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
 ForwardInput BatchInputBuilder::build_forward_input(
     uint32_t num_decoding_tokens,
     uint32_t min_decoding_batch_size) {
-  process_sequences();
-  padding_decode_batch_size(num_decoding_tokens, min_decoding_batch_size);
-
-  return state_to_forward_input();
-}
-
-void BatchInputBuilder::process_sequences() {
-  // Multithreading only helps when the parallelized per-sequence work is large
-  // enough to amortize the fixed thread-dispatch cost plus the serial merge of
-  // per-thread states (which is O(total tokens)). Decode batches carry ~1 query
-  // token per sequence, so even thousands of sequences stay far below that
-  // break-even and run faster single-threaded. Gate on the estimated total
-  // query-token workload, not just the sequence count. The estimate mirrors the
-  // q_seq_len computed in process_single_sequence and uses only O(1) accessors.
   bool use_multithread = thread_pool_ && num_sequences_ >= thread_pool_->size();
   if (use_multithread) {
     size_t total_query_tokens = 0;
     for (int32_t i = 0; i < num_sequences_; ++i) {
-      const Sequence* sequence = sequences_[i];
-      const size_t need_compute = sequence->num_need_compute_tokens();
+      const size_t need_compute = sequences_[i]->num_need_compute_tokens();
       total_query_tokens +=
           std::min(need_compute, static_cast<size_t>(allowed_max_tokens_[i]));
+      if (total_query_tokens >= kMultithreadTokenThreshold) {
+        break;
+      }
     }
     use_multithread = total_query_tokens >= kMultithreadTokenThreshold;
   }
@@ -521,6 +466,9 @@ void BatchInputBuilder::process_sequences() {
       process_single_sequence(i);
     }
   }
+  padding_decode_batch_size(num_decoding_tokens, min_decoding_batch_size);
+
+  return state_to_forward_input();
 }
 
 void BatchInputBuilder::process_sequences_multithreaded() {
@@ -678,9 +626,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
                                         state.mrope_positions_vec.begin(),
                                         state.mrope_positions_vec.end());
     }
-    state_.acc_logprob_vec.insert(state_.acc_logprob_vec.end(),
-                                  state.acc_logprob_vec.begin(),
-                                  state.acc_logprob_vec.end());
     // selected_token_idxes and sample_idxes need offset
     int32_t selected_token_idxes_offset =
         static_cast<int32_t>(state_.flatten_tokens_vec.size()) -
@@ -808,9 +753,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.engram_history.insert(state_.engram_history.end(),
                                  state.engram_history.begin(),
                                  state.engram_history.end());
-    state_.mtp_shifted_token_ids.insert(state_.mtp_shifted_token_ids.end(),
-                                        state.mtp_shifted_token_ids.begin(),
-                                        state.mtp_shifted_token_ids.end());
     state_.eplb_decode_token_mask.insert(state_.eplb_decode_token_mask.end(),
                                          state.eplb_decode_token_mask.begin(),
                                          state.eplb_decode_token_mask.end());
@@ -929,12 +871,6 @@ void BatchInputBuilder::process_single_sequence(int32_t seq_index,
   // Setup KV cache
   setup_kv_cache_info(
       sequence, n_kv_cache_tokens, seq_len, padded_q_seq_len, state_ptr);
-
-  // Input for beam search kernel
-  if (::xllm::BeamSearchConfig::get_instance().enable_beam_search_kernel() &&
-      sequence->check_beam_search() && sequence->num_generated_tokens() > 0) {
-    state.acc_logprob_vec.emplace_back(sequence->get_acc_logprob());
-  }
 }
 
 void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
@@ -1219,24 +1155,30 @@ void BatchInputBuilder::setup_kv_cache_info(Sequence* sequence,
     state.paged_kv_last_page_len.push_back(last_page_len);
   }
 
+  append_pd_transfer(sequence, seq_len, state);
+}
+
+void BatchInputBuilder::append_pd_transfer(Sequence* sequence,
+                                           uint32_t seq_len,
+                                           BuilderState& state) const {
   const std::optional<TransferKVInfo>& transfer_kv_info =
       sequence->kv_state().transfer_kv_info();
-  if (transfer_kv_info.has_value()) {
-    TransferKVInfo step_info = build_step_transfer_info(
-        transfer_kv_info.value(),
-        sequence,
-        seq_len,
-        static_cast<uint32_t>(util::kv_split_size_effective()),
-        commit_sequence_state_,
-        &state.sequence_updates);
-    const bool has_transfer = std::any_of(step_info.mappings.begin(),
-                                          step_info.mappings.end(),
-                                          [](const KVTransferMapping& mapping) {
-                                            return !mapping.local_ids.empty();
-                                          });
-    if (has_transfer) {
-      state.transfer_kv_infos.emplace_back(std::move(step_info));
-    }
+  if (!transfer_kv_info.has_value()) {
+    return;
+  }
+  TransferKVInfo step_info = build_step_transfer_info(
+      transfer_kv_info.value(),
+      *sequence,
+      seq_len,
+      static_cast<uint32_t>(util::kv_split_size_effective()),
+      commit_sequence_state_ ? nullptr : &state.sequence_updates);
+  const bool has_transfer = std::any_of(step_info.mappings.begin(),
+                                        step_info.mappings.end(),
+                                        [](const KVTransferMapping& mapping) {
+                                          return !mapping.local_ids.empty();
+                                        });
+  if (has_transfer) {
+    state.transfer_kv_infos.emplace_back(std::move(step_info));
   }
 }
 
@@ -1323,7 +1265,11 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   input_params.meta.num_sequences = static_cast<int32_t>(num_sequences_);
   input_params.meta.kv_max_seq_len = state_.max_seq_len;
   input_params.meta.q_max_seq_len = state_.q_max_seq_len;
-  input_params.meta.is_graph_warmup = is_graph_warmup_;
+  input_params.meta.is_graph_warmup =
+      !sequences_.empty() &&
+      std::all_of(sequences_.begin(), sequences_.end(), [](Sequence* sequence) {
+        return sequence != nullptr && sequence->is_graph_warmup();
+      });
   const int32_t num_reqs = static_cast<int32_t>(num_sequences_);
   input_params.execution_batch.num_reqs = num_reqs;
   input_params.execution_batch.sequence_instance_ids =
@@ -1466,15 +1412,6 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       std::move(state_.sequence_attach_ids);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
   input_params.embedding.engram_history = std::move(state_.engram_history);
-  if (!state_.mtp_shifted_token_ids.empty()) {
-    // Write both the upstream "root" path (consumed by non-CP MTP code paths
-    // and by the existing shm serializer) and the CP-specific embedding path
-    // (consumed by mtp_worker_impl). Both tensors share storage via from_blob;
-    // the cost is one extra tensor handle, not a copy.
-    auto mtp_tensor = torch::tensor(state_.mtp_shifted_token_ids, torch::kInt);
-    input_params.embedding.mtp_shifted_token_ids = mtp_tensor;
-    input_params.mtp_shifted_token_ids = mtp_tensor;
-  }
   if (!state_.mtp_bootstrap_embeddings.empty()) {
     CHECK_EQ(state_.mtp_bootstrap_row_idxes.size(),
              state_.mtp_bootstrap_embeddings.size());
@@ -1666,4 +1603,5 @@ void BatchInputBuilder::process_multi_modal_inputs(Sequence* sequence,
                            std::move(visitor.mm_data_items_));
   state.scheduled_mm_data_vec.emplace_back(std::move(scheduled_mm_data));
 }
+
 }  // namespace xllm

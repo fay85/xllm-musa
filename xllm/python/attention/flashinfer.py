@@ -33,14 +33,7 @@ if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
 
 _WORKSPACE_SIZE = 128 * 1024 * 1024
-
-
-def _should_use_tensor_core_decode(
-    dtype: torch.dtype,
-    num_heads: int,
-    num_kv_heads: int,
-) -> bool:
-    return dtype in (torch.float16, torch.bfloat16) and num_heads // num_kv_heads >= 4
+_MIN_TENSOR_CORE_GROUP_SIZE = 4
 
 
 def _pack_head_axes(tensor: torch.Tensor) -> torch.Tensor:
@@ -75,7 +68,9 @@ class FlashInferBackend(AttentionBackend):
         self.scale = scale
         self.sliding_window = sliding_window
         self.dtype = dtype
-        self._decode_use_tensor_cores = _should_use_tensor_core_decode(dtype, num_heads, num_kv_heads)
+        self._decode_use_tensor_cores = (
+            dtype in (torch.float16, torch.bfloat16) and num_heads // num_kv_heads >= _MIN_TENSOR_CORE_GROUP_SIZE
+        )
 
         self._decode_workspace = torch.empty(_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
         self._decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
@@ -198,12 +193,7 @@ class FlashInferBackend(AttentionBackend):
 
     @staticmethod
     def _validate_prefix_bidir(metadata: AttentionMetadata) -> None:
-        if (
-            not metadata.is_prefill
-            or metadata.is_chunked_prefill
-            or metadata.is_mixed
-            or metadata.is_spec_verify
-        ):
+        if not metadata.is_prefill or metadata.is_chunked_prefill or metadata.is_mixed or metadata.is_spec_verify:
             raise ValueError("bidirectional prompt attention requires a pure, non-speculative full prefill")
         q_lens_host = metadata.q_seq_lens_host
         if q_lens_host is None:
@@ -221,10 +211,7 @@ class FlashInferBackend(AttentionBackend):
                 "bidirectional prompt attention requires every request to start at zero with q_len == kv_len"
             )
         kv_lens = [end - start for start, end in zip(kv_cu_lens, kv_cu_lens[1:])]
-        if any(
-            q_cu_lens[i + 1] - q_cu_lens[i] != length or length <= 0
-            for i, length in enumerate(kv_lens)
-        ):
+        if any(q_cu_lens[i + 1] - q_cu_lens[i] != length or length <= 0 for i, length in enumerate(kv_lens)):
             raise ValueError(
                 "bidirectional prompt attention requires every request to start at zero with q_len == kv_len"
             )
@@ -334,7 +321,8 @@ class FlashInferBackend(AttentionBackend):
                 if self._prefill_bidir_wrapper is None:
                     raise RuntimeError("bidirectional prompt attention was not enabled before prepare")
             elif metadata.is_chunked_prefill or metadata.is_mixed or metadata.is_spec_verify:
-                raise ValueError("bidirectional prompt attention does not support chunked, mixed or speculative prefill")
+                msg = "bidirectional prompt attention does not support chunked, mixed or speculative prefill"
+                raise ValueError(msg)
 
         layer_cache = self._kv_caches[layer.layer_id]
         k_cache, v_cache = layer_cache.key, layer_cache.value

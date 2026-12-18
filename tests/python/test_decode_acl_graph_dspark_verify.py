@@ -32,9 +32,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.model_executor.model_input import ModelInput
-from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner, resolve_expanded_decode_metadata
 from xllm.python.model_executor.runners.decode_cuda_graph import _decode_bucket
 from xllm.python.models.deepseek_v41 import DeepseekV41Model
 from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkModel

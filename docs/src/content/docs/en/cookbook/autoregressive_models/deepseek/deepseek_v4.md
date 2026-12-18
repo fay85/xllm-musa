@@ -243,7 +243,7 @@ because of prefix survivorship, conflating draft quality with reach
 probability, whereas the conditional isolates per-position quality and is what
 to use when choosing the speculative depth.
 
-`speculative_mean_acceptance_length` is the cumulative acceptance length: the
+Cumulative acceptance length is the
 mean number of tokens emitted per proposal sequence (accepted drafts plus the
 one target bonus token), i.e.
 `1 + speculative_num_accepted_tokens_total / speculative_num_drafts_total`.

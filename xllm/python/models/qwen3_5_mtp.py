@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any, cast
+
 import torch
 import torch.nn as nn
 
@@ -32,7 +35,7 @@ from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5Model
 class _MtpStateDict:
     """Expose the checkpoint's individual MTP experts in the shared MoE layout."""
 
-    def __init__(self, state_dicts: list[StateDictLike], num_experts: int) -> None:
+    def __init__(self, state_dicts: Sequence[StateDictLike], num_experts: int) -> None:
         self._weights = ScopedWeightLoader(state_dicts)
         self._num_experts = num_experts
 
@@ -116,16 +119,22 @@ class Qwen3_5MtpModel(Qwen3_5Model):
 
 
 class Qwen3_5MtpForCausalLM(PyModelBase):
-    def __init__(self, config: dict) -> None:
+    accepts_parallel_config = True
+
+    def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        if int(config.get("cp_size", 1)) != 1:
+        if int((config if parallel_config is None else parallel_config).get("cp_size", 1)) != 1:
             raise NotImplementedError("Qwen3.5 MTP requires CP=1")
         if bool(config.get("enable_mega_moe", False)):
             raise NotImplementedError("Qwen3.5 MTP does not support MegaMoe")
-        self.dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
+        self.dtype = self.resolve_dtype(config)
         self.device = torch.device(config.get("device", "npu"))
         self.cfg = Qwen3_5Config.prepare_execution_config(
-            config, self.device, allow_speculative_decoding=True, allow_draft_engine=True
+            config,
+            self.device,
+            allow_speculative_decoding=True,
+            allow_draft_engine=True,
+            parallel_config=parallel_config,
         )
         text_config = config.get("text_config", config)
         self.cfg.n_layers = max(
@@ -143,12 +152,17 @@ class Qwen3_5MtpForCausalLM(PyModelBase):
             device=self.device,
         )
 
-    def load_weights(self, state_dicts: list[StateDictLike], tp_rank: int, tp_size: int) -> None:
-        context = ParallelLoadContext.from_config(self.cfg, tp_rank, tp_size)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        context = ParallelLoadContext.from_config(self.cfg)
+        model = cast("Qwen3_5MtpModel", self.model)
         shared = ScopedWeightLoader(state_dicts, src_prefixes=("model.language_model.", "model.", ""))
         backbone = shared.bind_source_root("embed_tokens.weight")
         backbone.load_tensor(
-            self.model.embed_tokens.weight, "embed_tokens.weight", dim=1, rank=tp_rank, world_size=tp_size
+            model.embed_tokens.weight,
+            "embed_tokens.weight",
+            dim=1,
+            rank=context.tp_rank,
+            world_size=context.tp_size,
         )
         load_lm_head(
             self.lm_head.weight,
@@ -162,9 +176,9 @@ class Qwen3_5MtpForCausalLM(PyModelBase):
         mtp = ScopedWeightLoader(
             [_MtpStateDict(state_dicts, self.cfg.num_experts)], src_prefixes=("mtp.", "model.mtp.")
         ).bind_source_root("fc.weight")
-        mtp.load_tensor(self.model.fc.weight, "fc.weight")
-        mtp.load_tensor(self.model.pre_fc_norm_embedding.weight, "pre_fc_norm_embedding.weight")
-        mtp.load_tensor(self.model.pre_fc_norm_hidden.weight, "pre_fc_norm_hidden.weight")
-        mtp.load_tensor(self.model.norm.weight, "norm.weight")
-        for layer_id, layer in enumerate(self.model.layers):
+        mtp.load_tensor(model.fc.weight, "fc.weight")
+        mtp.load_tensor(model.pre_fc_norm_embedding.weight, "pre_fc_norm_embedding.weight")
+        mtp.load_tensor(model.pre_fc_norm_hidden.weight, "pre_fc_norm_hidden.weight")
+        mtp.load_tensor(model.norm.weight, "norm.weight")
+        for layer_id, layer in enumerate(model.layers):
             layer.load_weights(mtp.with_prefix(f"layers.{layer_id}."), context)
