@@ -271,6 +271,21 @@ def test_vision_weight_loading_preserves_encoder_parallel_mode(mode: str, malfor
         torch.testing.assert_close(parameter, dict(expected.named_parameters())[name])
 
 
+def test_packed_vision_matches_per_image_for_odd_grids(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(21)
+    holder = _make_holder(_config())
+    for parameter in holder.parameters():
+        parameter.data.normal_(0.0, 0.05)
+    grids = [(1, 3), (5, 3), (4, 1), (2, 6)]
+    pixels = torch.randn(sum(height * width for height, width in grids), 3, 2, 2)
+    grid = torch.tensor(grids)
+
+    packed = DeepseekV41ForCausalLM.encode(holder, pixels, grid)
+    monkeypatch.setattr(_v41_module, "_VISION_BATCH_MAX_TOTAL_PATCHES", 1)
+    per_image = DeepseekV41ForCausalLM.encode(holder, pixels, grid)
+    torch.testing.assert_close(packed, per_image, rtol=1e-4, atol=1e-5)
+
+
 def test_nonpacked_images_are_aligned_before_next_tower_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     holder = _make_holder(_config())
     original_tower = holder.vision_model.forward_batch
@@ -358,7 +373,7 @@ def test_encoder_tp_matches_replicated(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(actual[0], expected, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("grids", [[(4, 4)], [(4, 4), (2, 4), (4, 2)], [(4, 4), (2, 4), (4, 2), (2, 2), (2, 2)]])
+@pytest.mark.parametrize("grids", [[(4, 4)], [(4, 4), (2, 4), (4, 2)], [(5, 3), (2, 4), (4, 2), (2, 2), (1, 3)]])
 def test_encoder_dp_matches_replicated(
     monkeypatch: pytest.MonkeyPatch,
     grids: list[tuple[int, int]],

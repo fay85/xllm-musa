@@ -73,7 +73,8 @@ message PreprocessResponse {
   reserved 5;
   reserved "processor_digest";
   // Per-item metadata for successful requests without prompt_text.
-  // Older servers may also send these results with prompt data.
+  // Raw-media prompt preparation also returns tensor-free items for
+  // compatibility with Service clients that validate each occurrence.
   repeated PreprocessItemResult items = 6;
   // Successful requests with prompt_text return tokens and ordered mm_data
   // items. Each item carries its zero-based request index in mm_item_index.

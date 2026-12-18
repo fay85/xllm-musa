@@ -228,6 +228,18 @@ void MultimodalPreprocessServiceImpl::process_request(
                   static_cast<uint32_t>(index));
             }
             identity.mutable_token_ids()->Add(tokens.begin(), tokens.end());
+            if (!metadata_prompt) {
+              // Service versions that prepare prompts from raw media also
+              // validate the legacy per-occurrence results. Reuse the
+              // tensor-free items already serialized for the prompt.
+              identity.mutable_items()->Reserve(mm_data->items_size());
+              for (const auto& item : mm_data->items()) {
+                auto* result = identity.add_items();
+                result->set_mm_item_index(item.mm_item_index());
+                result->set_code(proto::PREPROCESS_CODE_OK);
+                *result->mutable_media_item() = item;
+              }
+            }
           }
         } else if (status.ok()) {
           identity.mutable_items()->Reserve(processed.size());

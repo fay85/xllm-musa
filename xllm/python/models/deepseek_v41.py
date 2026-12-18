@@ -4687,52 +4687,82 @@ class DeepseekV41Aligner(nn.Module):
         x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)  # (L, C*r*r)
         return self.w2(F.gelu(self.w1(x)))
 
+    def forward_packed(self, x: torch.Tensor, grids: list[tuple[int, int]]) -> torch.Tensor:
+        """Merge an entire tower batch in image order."""
+        r = self.r
+        offsets = torch.arange(r, dtype=torch.long, device="cpu")
+        patch_offset = 0
+        indices = []
+        for height, width in grids:
+            h = torch.arange(-(-height // r), device=offsets.device)[:, None] * r + offsets
+            w = torch.arange(-(-width // r), device=offsets.device)[:, None] * r + offsets
+            rows = h[:, None, :, None]
+            cols = w[None, :, None, :]
+            index = (patch_offset + rows * width + cols).masked_fill(
+                (rows >= height) | (cols >= width), x.size(0)
+            )
+            indices.append(index.reshape(-1))
+            patch_offset += height * width
+
+        # All out-of-grid patch slots share one zero row. F.unfold flattens
+        # channel first, then the r*r positions within each spatial block.
+        merge_index = torch.cat(indices).to(device=x.device)
+        source = torch.cat((x, x.new_zeros((1, x.size(-1)))))
+        merged = source.index_select(0, merge_index).view(-1, r * r, x.size(-1))
+        merged = merged.transpose(1, 2).reshape(-1, self.in_dim)
+        return self.w2(F.gelu(self.w1(merged)))
+
 
 def _run_vision_tower(
     vision_model: DeepseekV41VisionTower,
     patches: torch.Tensor,
     grids: list[tuple[int, int]],
-) -> Iterator[torch.Tensor]:
-    """Yield tower rows so non-packed images can be aligned immediately."""
-    sizes = [n_h * n_w for n_h, n_w in grids]
-    # Packed TND amortizes launch overhead for many small images but makes
-    # large images slower (see the constants above), so only batch then.
+) -> Iterator[tuple[torch.Tensor, list[tuple[int, int]]]]:
+    """Yield the tower output and grids for each bounded attention batch."""
+    sizes = [height * width for height, width in grids]
     if len(grids) >= 2 and sum(sizes) <= _VISION_BATCH_MAX_TOTAL_PATCHES:
-        vit = vision_model.forward_batch(patches, grids)
-        offset = 0
-        for size in sizes:
-            yield vit[offset : offset + size]
-            offset += size
+        yield vision_model.forward_batch(patches, grids), grids
         return
     offset = 0
-    for (n_vit_h, n_vit_w), size in zip(grids, sizes):
-        yield vision_model.forward_batch(patches[offset : offset + size], [(n_vit_h, n_vit_w)])
+    for grid, size in zip(grids, sizes, strict=True):
+        group = [grid]
+        yield vision_model.forward_batch(patches[offset : offset + size], group), group
         offset += size
 
 
-def _vision_tower_outputs(
-    vision_model: DeepseekV41VisionTower,
-    cfg: DeepseekV41VisionConfig,
-    patches: torch.Tensor,
+def _vision_pair_interleave(rows: torch.Tensor) -> torch.Tensor:
+    """Interleave the columns of each pair of image rows."""
+    height, width = rows.shape
+    return rows.reshape(height // 2, 2, width).transpose(1, 2).reshape(-1)
+
+
+def _pack_vision_embeddings(
+    feats: torch.Tensor,
     grids: list[tuple[int, int]],
-) -> list[torch.Tensor] | Iterator[torch.Tensor]:
-    """Per-image ViT outputs for the whole batch, split by encoder mode."""
-    if cfg.encoder_parallel == "dp" and cfg.tp_size > 1:
-        sizes = [n_h * n_w for n_h, n_w in grids]
-
-        def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
-            return torch.cat(list(_run_vision_tower(vision_model, local_pixels, [grids[i] for i in indices])))
-
-        return data_parallel_encode(
-            patches,
-            sizes,
-            sizes,
-            run_local=_run_local,
-            output_shape=(cfg.hidden_size,),
-            rank=cfg.tp_rank,
-            world_size=cfg.tp_size,
+    ratio: int,
+    special_tokens: torch.Tensor,
+) -> torch.Tensor:
+    """Gather the visible slots in the prompt processor's row-pair order."""
+    start, newline, end = range(feats.size(0), feats.size(0) + 3)
+    feature_offset = 0
+    indices = []
+    for height, width in grids:
+        h, w = -(-height // ratio), -(-width // ratio)
+        count = h * w
+        block = torch.full((h, w + 1), newline, dtype=torch.long, device="cpu")
+        block[:, :w] = torch.arange(feature_offset, feature_offset + count, device=block.device).view(h, w)
+        paired = h - h % 2
+        indices.extend(
+            (
+                torch.tensor([start], dtype=torch.long, device=block.device),
+                _vision_pair_interleave(block[:paired]),
+                block[paired:].reshape(-1),
+                torch.tensor([end], dtype=torch.long, device=block.device),
+            )
         )
-    return _run_vision_tower(vision_model, patches, grids)
+        feature_offset += count
+    source = torch.cat((feats, special_tokens))
+    return source.index_select(0, torch.cat(indices).to(device=feats.device))
 
 
 def _shard_vision_checkpoint_tensor(
@@ -4787,8 +4817,8 @@ def _shard_vision_checkpoint_tensor(
 # xllm convention folds every non-pad role onto the single sentinel id 129264
 # and leaves 129265 for the compressor-alignment pads (deepseek_v41_engram.py).
 #
-# LOCKED PAIR: this layout is implemented twice — here (Python, consumed by
-# `encode`) and in C++ `DeepseekV41PromptProcessor::image_block_roles`
+# LOCKED PAIR: the Python layout below is the reference for
+# `_pack_vision_embeddings` and mirrors `DeepseekV41PromptProcessor::image_block_roles`
 # (xllm/processors/deepseek_v41_prompt_processor.cpp, consumed by `process` /
 # `adjust_token_layout` / `find_mm_spans`). The two MUST stay byte-for-byte
 # consistent: a mismatch shifts token positions vs embed rows silently.
@@ -4815,7 +4845,7 @@ def _vision_block_slots(n_llm_h: int, n_llm_w: int, compress_pad: int = 0) -> li
         ([_IMAGE] * n_llm_w + [_IMAGE_NEWLINE]) * n_llm_h + [_IMAGE_PAD] * (row_len * pad_h),
         dtype=torch.int64,
     )
-    order = torch.arange(rows * row_len).view(rows // 2, 2, row_len).transpose(1, 2).reshape(-1)
+    order = _vision_pair_interleave(torch.arange(rows * row_len).view(rows, row_len))
     image_idx = torch.full((rows * row_len,), -1, dtype=torch.int64)
     image_idx.view(rows, row_len)[:n_llm_h, :n_llm_w] = torch.arange(n_llm_h * n_llm_w).view(n_llm_h, n_llm_w)
     perm = image_idx[order]
@@ -4938,9 +4968,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
             patches = patches.reshape(
                 -1, self.vision_cfg.num_channels, self.vision_cfg.patch_size, self.vision_cfg.patch_size
             )
-        if not torch.is_tensor(grid):
-            grid = torch.tensor(grid, device=ref.device)
-        grid = grid.to(device=ref.device, dtype=torch.int64)
+        grid = torch.as_tensor(grid, dtype=torch.int64)
         if grid.dim() == 1:
             # A single flat [n_vit_h, n_vit_w] (or THW) row: promote it to
             # (1, -1) so the per-image loop below can index it.
@@ -4961,27 +4989,43 @@ class DeepseekV41ForCausalLM(PyModelBase):
         grids = [(int(row[-2]), int(row[-1])) for row in grid.tolist()]
         if not grids:
             return torch.empty(0)
-        tower_outputs = _vision_tower_outputs(self.vision_model, self.vision_cfg, patches, grids)
-        embeds = []
-        for (n_vit_h, n_vit_w), tower_out in zip(grids, tower_outputs, strict=True):
-            feats = self.aligner(tower_out, n_vit_h, n_vit_w)
-            del tower_out
-            n_llm_h = -(-n_vit_h // r)
-            n_llm_w = -(-n_vit_w // r)
-            rows = []
-            for role, feat_idx in _vision_block_slots(n_llm_h, n_llm_w):
-                if role == _IMAGE_PAD:
-                    continue
-                if role == _IMAGE_START:
-                    rows.append(self.image_start)
-                elif role == _IMAGE_END:
-                    rows.append(self.image_end)
-                elif role == _IMAGE_NEWLINE:
-                    rows.append(self.image_newline)
+        patch_counts = [height * width for height, width in grids]
+        if any(min(shape) <= 0 for shape in grids) or sum(patch_counts) != patches.size(0):
+            raise ValueError("DeepSeek-V4.1 image grids must match the flattened patch batch")
+
+        cfg = self.vision_cfg
+        vision_model, aligner = self.vision_model, self.aligner
+        special_tokens = torch.stack((self.image_start, self.image_newline, self.image_end))
+
+        def _encode_local(local_patches: torch.Tensor, local_grids: list[tuple[int, int]]) -> torch.Tensor:
+            embeds = []
+            for tower_out, group in _run_vision_tower(vision_model, local_patches, local_grids):
+                if len(group) == 1:
+                    feats = aligner(tower_out, *group[0])
                 else:
-                    rows.append(feats[feat_idx])
-            embeds.append(torch.stack(rows))
-        return torch.cat(embeds, dim=0)
+                    feats = aligner.forward_packed(tower_out, group)
+                del tower_out
+                embeds.append(_pack_vision_embeddings(feats, group, r, special_tokens))
+            return embeds[0] if len(embeds) == 1 else torch.cat(embeds)
+
+        if cfg.encoder_parallel == "dp" and cfg.tp_size > 1:
+            output_counts = [-(-height // r) * (-(-width // r) + 1) + 2 for height, width in grids]
+
+            def _run_local(local_patches: torch.Tensor, indices: list[int]) -> torch.Tensor:
+                return _encode_local(local_patches, [grids[i] for i in indices])
+
+            embeds = data_parallel_encode(
+                patches,
+                patch_counts,
+                output_counts,
+                run_local=_run_local,
+                output_shape=(aligner.out_dim,),
+                rank=cfg.tp_rank,
+                world_size=cfg.tp_size,
+            )
+            return embeds[0] if len(embeds) == 1 else torch.cat(embeds)
+
+        return _encode_local(patches, grids)
 
     # -- SupportsMultimodal protocol (xllm.python.models.multimodal) -------------
 
