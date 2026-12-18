@@ -17,8 +17,16 @@ limitations under the License.
 
 #include <torch_musa/csrc/distributed/ProcessGroupMCCL.h>
 
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/framework/parallel_state/musa/dsv41_custom_all_reduce.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/util/env_var.h"
 
 namespace xllm {
 
@@ -45,8 +53,14 @@ class ProcessGroupImpl : public ProcessGroup {
     // constructor; other groups (world_group, moe_tp_group, ...) would only
     // waste the IPC shared memory and store keys that init() allocates.
     if (group_name == "tp_group") {
-      custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
-          rank, rank_size, group_name, device, store);
+      if (util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE",
+                             /*default_value=*/false)) {
+        dsv41_custom_all_reduce_ = std::make_unique<Dsv41MusaCustomAllReduce>(
+            rank, rank_size, group_name, device, store);
+      } else {
+        custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
+            rank, rank_size, group_name, device, store);
+      }
     }
   }
 
@@ -92,6 +106,10 @@ class ProcessGroupImpl : public ProcessGroup {
   }
 
   std::optional<torch::Tensor> allreduce_tp_custom(const torch::Tensor& input) {
+    if (dsv41_custom_all_reduce_) {
+      torch::Tensor borrowed = input;
+      return dsv41_custom_all_reduce_->allreduce_tp(borrowed);
+    }
     if (custom_all_reduce_) {
       return custom_all_reduce_->allreduce_tp(input);
     }
@@ -100,6 +118,81 @@ class ProcessGroupImpl : public ProcessGroup {
 
   bool custom_allreduce_enabled() const {
     return custom_all_reduce_ != nullptr && custom_all_reduce_->enabled();
+  }
+
+  std::optional<torch::Tensor> dsv41_allreduce_tp_custom(torch::Tensor& input) {
+    if (dsv41_custom_all_reduce_) {
+      return dsv41_custom_all_reduce_->allreduce_tp(input);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<torch::Tensor> dsv41_allgather_custom(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt) {
+    if (dsv41_custom_all_reduce_) {
+      return dsv41_custom_all_reduce_->allgather(input, output);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<std::pair<torch::Tensor, torch::Tensor>>
+  dsv41_allreduce_mhc_post_norm_custom(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& opt_addend,
+      const torch::Tensor& residual,
+      const torch::Tensor& h_post,
+      const torch::Tensor& h_comb,
+      const std::optional<torch::Tensor>& h_pre,
+      const std::optional<torch::Tensor>& norm_w,
+      double eps) {
+    if (dsv41_custom_all_reduce_) {
+      return dsv41_custom_all_reduce_->allreduce_mhc_post_norm(
+          input, opt_addend, residual, h_post, h_comb, h_pre, norm_w, eps);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<std::pair<torch::Tensor, torch::Tensor>>
+  dsv41_w4a8_combine_ar_mhc_custom(
+      const torch::Tensor& expert_output,
+      const torch::Tensor& expert_ids,
+      const torch::Tensor& route_rows,
+      const torch::Tensor& route_weights,
+      int64_t first_expert,
+      const std::optional<torch::Tensor>& opt_addend,
+      const torch::Tensor& residual,
+      const torch::Tensor& h_post,
+      const torch::Tensor& h_comb,
+      const std::optional<torch::Tensor>& h_pre,
+      const std::optional<torch::Tensor>& norm_w,
+      double eps) {
+    if (dsv41_custom_all_reduce_) {
+      return dsv41_custom_all_reduce_->w4a8_combine_ar_mhc(expert_output,
+                                                           expert_ids,
+                                                           route_rows,
+                                                           route_weights,
+                                                           first_expert,
+                                                           opt_addend,
+                                                           residual,
+                                                           h_post,
+                                                           h_comb,
+                                                           h_pre,
+                                                           norm_w,
+                                                           eps);
+    }
+    return std::nullopt;
+  }
+
+  bool dsv41_allgather_argmax_custom(torch::Tensor& packed_in,
+                                     torch::Tensor& prev_out,
+                                     torch::Tensor& tokens_out,
+                                     int64_t step_col) {
+    if (dsv41_custom_all_reduce_) {
+      return dsv41_custom_all_reduce_->allgather_argmax(
+          packed_in, prev_out, tokens_out, step_col);
+    }
+    return false;
   }
 
  private:
@@ -132,6 +225,7 @@ class ProcessGroupImpl : public ProcessGroup {
   }
 
   std::unique_ptr<MusaCustomAllReduce> custom_all_reduce_;
+  std::unique_ptr<Dsv41MusaCustomAllReduce> dsv41_custom_all_reduce_;
 };
 
 }  // namespace xllm

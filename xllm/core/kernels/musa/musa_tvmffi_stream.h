@@ -145,6 +145,12 @@ ffi::Module get_module(const std::string& uri);
 ffi::Function get_function(const std::string& uri,
                            const std::string& func_name);
 
+// Explicit DSV4.1 operators use the separately verified B045 pack.
+std::string dsv41_ops_path(const std::string& uri);
+ffi::Module dsv41_module(const std::string& uri);
+ffi::Function get_function_from_file(const std::string& so_path,
+                                     const std::string& func_name);
+
 // Registers TileLang's embedded MUSA-module loader with TVM FFI. Returns false
 // when libtilelang is unavailable so callers can use a non-TileLang fallback.
 bool ensure_tilelang_loader();

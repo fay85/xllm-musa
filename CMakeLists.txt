@@ -321,6 +321,11 @@ if(USE_MUSA)
   set(CMAKE_CUDA_COMPILER "${_XLLM_MCC_WRAPPER}" CACHE FILEPATH
       "MUSA device compiler for CUDA-compatible sources" FORCE)
   project("xllm" LANGUAGES C CXX CUDA)
+  # Some MUSA SDK musamapping CMake modules (e.g., 4.3.10 CMakeCUDAInformation.cmake)
+  # omit a space before "-Od3" and concatenate "-std=c++17-Od3". Split the token
+  # when present; newer SDKs that already separate or omit it are unaffected.
+  string(REPLACE "-std=c++17-Od3" "-std=c++17 -Od3"
+         CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
   # mcc_wrapper supports Clang-style dependency files.
   set(CMAKE_DEPFILE_FLAGS_CUDA "-MD -MT <DEP_TARGET> -MF <DEP_FILE>")
   if((NOT DEFINED CMAKE_DEPENDS_USE_COMPILER OR CMAKE_DEPENDS_USE_COMPILER)
@@ -668,6 +673,13 @@ if(USE_MUSA)
   list(APPEND CMAKE_PREFIX_PATH "$ENV{TORCH_MUSA_PYTHONPATH}")
   find_package(TorchMusa REQUIRED CONFIG)
   list(POP_BACK CMAKE_PREFIX_PATH)
+  # ProcessGroupMCCL::Options is compiled into libmusa_python with the MCCL
+  # header selected by TorchMusa. Its layout changes with MCCL feature macros;
+  # the older SDK header must not shadow that selected include directory.
+  if(NOT MCCL_INCLUDE_DIRS OR NOT EXISTS "${MCCL_INCLUDE_DIRS}/mccl.h")
+    message(FATAL_ERROR "TorchMusa must provide a usable MCCL_INCLUDE_DIRS")
+  endif()
+  include_directories(BEFORE SYSTEM "${MCCL_INCLUDE_DIRS}")
   get_filename_component(
     _TORCH_MUSA_ROOT
     "$ENV{TORCH_MUSA_PYTHONPATH}/../.."

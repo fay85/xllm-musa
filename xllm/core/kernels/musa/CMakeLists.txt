@@ -96,7 +96,29 @@ include_directories(${CMAKE_CURRENT_LIST_DIR}/../cuda/moe)
 set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_api.h
   musa_ops_library.h
+  register/deepseek_v41.h
   musa_tvmffi_stream.h
+  musa_aot_kernel.h
+  musa_fp8_quant_utils.cuh
+  musa_dsv4_ops_api.h
+  deepseek_v4x_ops_api.h
+  deepseek_v4_dsa_rope.h
+  dsv41_collective_common.cuh
+  dsv41_ar_mhc_kernels.cuh
+  dsv41_w4a8_ar_mhc_kernels.cuh
+  dsv41_custom_all_reduce.cuh
+  deepseek_v41/deepseek_v41_attention_quant.h
+  deepseek_v41/deepseek_v41_engram_gate.h
+  deepseek_v41/deepseek_v41_engram_gather.h
+  deepseek_v41/deepseek_v41_indexer_score.h
+  deepseek_v41/deepseek_v41_indexer_topk.h
+  deepseek_v41/deepseek_v41_paged_index.h
+  deepseek_v41/deepseek_v41_pair_pool.h
+  deepseek_v41/deepseek_v41_sparse_attention.h
+  deepseek_v41/deepseek_v41_swa_decode_read.h
+  deepseek_v41/deepseek_v41_w4a8.h
+  deepseek_v41/v13_musa_common.cuh
+  deepseek_v41/v13_musa_kernels.h
   gdn_ops.h
   skinny_gemm.cuh
   musa_kernel_utils.h
@@ -123,6 +145,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   all_reduce_norm.cu
   activation.cu
   custom_all_reduce_ops.cu
+  dsv41_custom_all_reduce_ops.cu
   rope.cu
   mrope.cu
   gdn_state_commit.cu
@@ -141,6 +164,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   qwen4/moe.cu
   qwen4/attention.cu
   qwen4/gdn.cu
+  register/deepseek_v41.cpp
   register/qwen4.cpp
   register/attention.cpp
   register/gdn.cpp
@@ -158,6 +182,29 @@ set(_TORCH_MUSA_KERNEL_SRCS
   fp8_act_quant.cu
   # Mate FFI helpers
   musa_tvmffi_stream.cpp
+  musa_aot_kernel.cpp
+  deepseek_v4_dsa_cache_ops.cu
+  deepseek_v4_dsa_rope.cu
+  deepseek_v4_gate_bf16_fp32.cpp
+  deepseek_v4_wo_a_m1.cu
+  deepseek_v41/deepseek_v41_attention_quant.cu
+  deepseek_v41/deepseek_v41_engram_gate.cu
+  deepseek_v41/deepseek_v41_engram_gather.cpp
+  deepseek_v41/deepseek_v41_fp4.cu
+  deepseek_v41/deepseek_v41_gate_topk.cu
+  deepseek_v41/deepseek_v41_indexer_score.cpp
+  deepseek_v41/deepseek_v41_indexer_topk.cu
+  deepseek_v41/deepseek_v41_paged_index.cu
+  deepseek_v41/deepseek_v41_pair_pool.cu
+  deepseek_v41/deepseek_v41_sparse_attention.cpp
+  deepseek_v41/deepseek_v41_swa_decode_read.cu
+  deepseek_v41/deepseek_v41_w4a8.cu
+  deepseek_v41/deepseek_v41_w4a8_gemm.cpp
+  deepseek_v41/v13_commit_engram_kernels.cu
+  deepseek_v41/v13_dspark_kernels.cu
+  deepseek_v41/v13_mhc_kernels.cu
+  deepseek_v41/v13_vit_rope_indexer_kernels.cu
+  deepseek_v41/v13_wmma_gemm_kernels.cu
   llm_decode_metadata_update.cu
   random_sample.cu
   rejection_sample.cu

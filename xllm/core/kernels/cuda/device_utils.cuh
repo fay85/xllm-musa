@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <type_traits>
+
 #if defined(USE_DCU)
 #include <hip/amd_detail/amd_hip_bf16.h>
 
@@ -62,6 +64,13 @@ template <typename T>
 __device__ __forceinline__ T xllm_ldg(const T* ptr) {
 #if defined(USE_DCU)
   return *ptr;
+#elif defined(USE_MUSA)
+  if constexpr (std::is_same_v<T, BFloat16Type>) {
+    // MUSA's 5.3 __ldg overloads do not include its native BF16 type.
+    return *ptr;
+  } else {
+    return __ldg(ptr);
+  }
 #else
   return __ldg(ptr);
 #endif
