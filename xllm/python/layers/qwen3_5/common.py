@@ -72,6 +72,23 @@ class Qwen3_5MoEConfig(Protocol):
     mega_moe_num_max_tokens_per_rank: int
 
 
+def can_fuse_moe_tp_reductions(cfg: Qwen3_5MoEConfig) -> bool:
+    """Return whether routed and shared MoE partials reduce over the same TP group.
+
+    Under DP=1 and CP=1 with TP>1, both pure MoE-TP (``ep_size == 1`` and
+    ``moe_tp_size == tp_size``) and pure EP=TP (``moe_tp_size == 1`` and
+    ``ep_size == tp_size``) sum over the exact same rank set as the TP-sharded
+    shared expert. Deferring both reductions into a single ``tp_all_reduce``
+    halves MoE collective count and keeps dense and MoE reductions on one
+    communicator.
+    """
+    if cfg.dp_size != 1 or getattr(cfg, "cp_size", 1) != 1 or cfg.tp_size <= 1:
+        return False
+    return (cfg.ep_size == 1 and cfg.tp_size == cfg.moe_tp_size) or (
+        cfg.moe_tp_size == 1 and cfg.ep_size == cfg.tp_size
+    )
+
+
 class Qwen3_5DecoderConfig(
     Qwen3_5AttentionConfig,
     Qwen3_5GatedDeltaNetConfig,

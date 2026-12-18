@@ -981,6 +981,7 @@ def test_npu_moe_uses_moe_ep_collective(monkeypatch) -> None:
         torch.bfloat16,
         torch.device("cpu"),
     )
+    block.experts.reduce_results = True
     block.experts.gate = _ConstantModule(torch.zeros(3, cfg.num_experts, dtype=torch.float32))
     monkeypatch.setattr(
         kernels,
@@ -1827,3 +1828,112 @@ def test_shared_overlap_preserves_gate_and_reduction_order(
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     assert operations.index("gate") < operations.index("down")
     assert ("reduce" in operations) == reduce_shared
+
+
+def test_npu_moe_fuses_ep_tp_reductions(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _config(
+        tp_size=4,
+        world_size=4,
+        moe_tp_size=1,
+        ep_size=4,
+        ep_rank=1,
+        num_attention_heads=4,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+    )
+    block = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"))
+    assert block._fused_reductions_enabled is True
+    assert block._replicate_shared_expert is False
+    assert block.shared_expert.down_proj.reduce_results is False
+    assert block.experts.reduce_results is False
+
+    routed_partial = torch.full((3, cfg.hidden_size), 2.0, dtype=torch.bfloat16)
+    shared_partial = torch.full((3, cfg.hidden_size), 4.0, dtype=torch.bfloat16)
+    block.experts.gate = _ConstantModule(torch.zeros(3, cfg.num_experts, dtype=torch.bfloat16))
+    block.shared_expert_gate = _ConstantModule(torch.zeros(3, 1, dtype=torch.bfloat16))
+    monkeypatch.setattr(block.shared_expert, "forward", MagicMock(return_value=shared_partial))
+    monkeypatch.setattr(
+        kernels,
+        "moe_fused_topk",
+        MagicMock(
+            return_value=(
+                torch.ones(3, cfg.num_experts_per_tok, dtype=torch.bfloat16),
+                torch.zeros(3, cfg.num_experts_per_tok, dtype=torch.int32),
+            )
+        ),
+    )
+    monkeypatch.setattr(kernels, "grouped_moe_bf16", MagicMock(return_value=routed_partial), raising=False)
+    tp_reduce_calls: list[torch.Tensor] = []
+
+    def fake_tp_reduce(tensor: torch.Tensor) -> None:
+        tp_reduce_calls.append(tensor.clone())
+        tensor.mul_(cfg.tp_size)
+
+    monkeypatch.setattr(distributed, "tp_all_reduce", fake_tp_reduce)
+    distributed.moe_tp_all_reduce.reset_mock()
+    distributed.moe_ep_all_reduce.reset_mock()
+
+    output = block(torch.zeros(3, cfg.hidden_size, dtype=torch.bfloat16))
+
+    expected_partial = routed_partial + shared_partial * 0.5
+    assert len(tp_reduce_calls) == 1
+    torch.testing.assert_close(tp_reduce_calls[0], expected_partial)
+    torch.testing.assert_close(output, expected_partial * cfg.tp_size)
+    distributed.moe_tp_all_reduce.assert_not_called()
+    distributed.moe_ep_all_reduce.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "with_comm_policy"),
+    [
+        ({"tp_size": 1, "world_size": 1, "moe_tp_size": 1, "ep_size": 1}, False),
+        ({"tp_size": 4, "world_size": 4, "moe_tp_size": 2, "ep_size": 2, "ep_rank": 1}, False),
+        ({"tp_size": 2, "dp_size": 2, "world_size": 4, "moe_tp_size": 1, "ep_size": 4, "ep_rank": 1}, False),
+        (
+            {
+                "tp_size": 4,
+                "world_size": 4,
+                "moe_tp_size": 1,
+                "ep_size": 4,
+                "ep_rank": 1,
+                "enable_mega_moe": True,
+                "mega_moe_context": torch.zeros(1, dtype=torch.int32),
+            },
+            False,
+        ),
+        (
+            {
+                "tp_size": 4,
+                "world_size": 4,
+                "moe_tp_size": 1,
+                "ep_size": 4,
+                "ep_rank": 1,
+                "tp_rank": 1,
+                "sequence_parallel_enabled": True,
+            },
+            False,
+        ),
+        ({"tp_size": 4, "world_size": 4, "moe_tp_size": 1, "ep_size": 4, "ep_rank": 1}, True),
+    ],
+)
+def test_npu_moe_disables_fused_reductions_when_incompatible(
+    overrides: dict[str, object],
+    with_comm_policy: bool,
+) -> None:
+    cfg = _config(
+        num_attention_heads=4,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        **overrides,
+    )
+    comm_policy = Eplv2CommPolicy(64) if with_comm_policy else None
+    block = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"), comm_policy=comm_policy)
+    assert block._fused_reductions_enabled is False
+    assert block.experts.reduce_results is True
+
+
+def test_can_fuse_moe_tp_reductions_rejects_context_parallel() -> None:
+    from xllm.python.layers.qwen3_5.common import can_fuse_moe_tp_reductions
+
+    cfg = SimpleNamespace(dp_size=1, cp_size=2, tp_size=4, moe_tp_size=1, ep_size=4)
+    assert can_fuse_moe_tp_reductions(cfg) is False

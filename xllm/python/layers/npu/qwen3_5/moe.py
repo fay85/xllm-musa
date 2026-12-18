@@ -24,6 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
+from xllm.python.kernels_npu.moe import grouped_moe_bf16_staged
 from xllm.python.layers.moe_parallel import (
     Eplv2CommPolicy,
     dp_gather_tokens,
@@ -32,11 +33,10 @@ from xllm.python.layers.moe_parallel import (
     ep_reduce_scatter,
     reduce_and_scatter,
 )
-from xllm.python.kernels_npu.moe import grouped_moe_bf16_staged
 from xllm.python.layers.npu.gated_mlp import NpuGatedMLP
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
 from xllm.python.layers.npu.qwen3_5.moe_metadata import MEGA_MOE_MAX_TOKENS, Qwen3_5MoeMetadata
-from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
+from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig, can_fuse_moe_tp_reductions
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
 from xllm.python.model_executor.forward_context import get_execution_context
@@ -439,11 +439,7 @@ class NpuQwen3_5SparseMoEBlock(nn.Module):
         self._replicate_shared_expert = self._sequence_parallel_enabled or comm_policy is not None
         shared_tp_size = 1 if self._replicate_shared_expert else cfg.tp_size
         self._fused_reductions_enabled = (
-            not self._sequence_parallel_enabled
-            and cfg.dp_size == 1
-            and cfg.ep_size == 1
-            and cfg.tp_size == cfg.moe_tp_size
-            and cfg.tp_size > 1
+            not self._replicate_shared_expert and not cfg.enable_mega_moe and can_fuse_moe_tp_reductions(cfg)
         )
         self.shared_expert = NpuGatedMLP(
             cfg.hidden_size,

@@ -989,3 +989,63 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
         )
     )
     torch.testing.assert_close(layer.qkv_proj.weight, expected)
+
+
+def test_cuda_moe_fuses_ep_tp_reductions(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _config(
+        tp_size=4,
+        world_size=4,
+        moe_tp_size=1,
+        ep_size=4,
+        ep_rank=1,
+        num_attention_heads=4,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+    )
+    block = CudaQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"))
+    assert block._fused_reductions_enabled is True
+    assert block.shared_expert.down_proj.reduce_results is False
+    assert block.experts.reduce_results is False
+
+    routed_partial = torch.full((3, cfg.hidden_size), 2.0, dtype=torch.bfloat16)
+    shared_partial = torch.full((3, cfg.hidden_size), 4.0, dtype=torch.bfloat16)
+    monkeypatch.setattr(block.experts, "forward", MagicMock(return_value=routed_partial))
+    monkeypatch.setattr(block.shared_expert, "forward", MagicMock(return_value=shared_partial))
+    monkeypatch.setattr(
+        block.shared_expert_gate, "forward", MagicMock(return_value=torch.zeros(3, 1, dtype=torch.bfloat16))
+    )
+    tp_reduce_calls: list[torch.Tensor] = []
+
+    def fake_tp_reduce(tensor: torch.Tensor) -> None:
+        tp_reduce_calls.append(tensor.clone())
+        tensor.mul_(cfg.tp_size)
+
+    monkeypatch.setattr(distributed, "tp_all_reduce", fake_tp_reduce)
+    distributed.moe_tp_all_reduce.reset_mock()
+    distributed.moe_ep_all_reduce.reset_mock()
+
+    output = block(torch.zeros(3, cfg.hidden_size, dtype=torch.bfloat16))
+
+    expected_partial = routed_partial + shared_partial * 0.5
+    assert len(tp_reduce_calls) == 1
+    torch.testing.assert_close(tp_reduce_calls[0], expected_partial)
+    torch.testing.assert_close(output, expected_partial * cfg.tp_size)
+    distributed.moe_tp_all_reduce.assert_not_called()
+    distributed.moe_ep_all_reduce.assert_not_called()
+
+    for incompatible in (
+        {"tp_size": 4, "world_size": 4, "moe_tp_size": 2, "ep_size": 2, "ep_rank": 1},
+        {"tp_size": 2, "dp_size": 2, "world_size": 4, "moe_tp_size": 1, "ep_size": 4, "ep_rank": 1},
+    ):
+        other = CudaQwen3_5SparseMoEBlock(
+            _config(
+                num_attention_heads=4,
+                linear_num_key_heads=4,
+                linear_num_value_heads=4,
+                **incompatible,
+            ),
+            torch.bfloat16,
+            torch.device("cpu"),
+        )
+        assert other._fused_reductions_enabled is False
+        assert other.experts.reduce_results is True

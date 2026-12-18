@@ -22,7 +22,7 @@ import torch.nn as nn
 from xllm.python import distributed
 from xllm.python.layers.fused_moe import FusedMoE
 from xllm.python.layers.gated_mlp import GatedMLP
-from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
+from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig, can_fuse_moe_tp_reductions
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -39,9 +39,7 @@ class CudaQwen3_5SparseMoEBlock(nn.Module):
     ) -> None:
         super().__init__()
         del layer_id
-        self._fused_reductions_enabled = (
-            cfg.dp_size == 1 and cfg.ep_size == 1 and cfg.tp_size == cfg.moe_tp_size and cfg.tp_size > 1
-        )
+        self._fused_reductions_enabled = can_fuse_moe_tp_reductions(cfg)
         self.shared_expert = GatedMLP(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
