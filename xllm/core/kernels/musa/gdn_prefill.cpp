@@ -16,7 +16,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cstdlib>
-#include <functional>
 #include <optional>
 #include <sstream>
 #include <tuple>
@@ -25,6 +24,7 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/param.h"
 #include "core/util/env_var.h"
 
@@ -334,6 +334,11 @@ MateGdnPrefillScratch& mate_gdn_prefill_scratch() {
 torch::Tensor ensure_scratch_tensor(torch::Tensor& buf,
                                     torch::IntArrayRef sizes,
                                     const torch::TensorOptions& opts) {
+  // A captured graph keeps the address it recorded, so capture never borrows
+  // a buffer that a later eager call may reallocate.
+  if (is_stream_capturing()) {
+    return torch::empty(sizes, opts);
+  }
   // TileLang buffers must retain exact contiguous strides.
   const bool exact_reuse = buf.defined() && buf.sizes().equals(sizes) &&
                            buf.is_contiguous() &&
@@ -845,6 +850,46 @@ std::string get_mate_gdn_prefill_full_varlen_strided_uri(
   return oss.str();
 }
 
+std::string get_mate_gdn_prefill_full_strided_mask_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_strided_mask_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
+std::string get_mate_gdn_prefill_full_strided_ckpt_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_strided_ckpt_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
+std::string get_mate_gdn_prefill_full_strided_mask_ckpt_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_strided_mask_ckpt_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
+std::string get_mate_gdn_prefill_full_varlen_strided_mask_uri(
+    int64_t num_q_heads,
+    int64_t num_v_heads,
+    torch::ScalarType dtype) {
+  std::ostringstream oss;
+  oss << "mate_gdn_prefill_full_varlen_strided_mask_hq" << num_q_heads << "_hv"
+      << num_v_heads << "_" << mate_gdn_dtype_suffix(dtype);
+  return oss.str();
+}
+
 bool mate_gdn_force_simple_kernel() {
   static const bool enabled = [] {
     const char* env = std::getenv("XLLM_MATE_GDN_PREFILL_SIMPLE");
@@ -876,6 +921,8 @@ bool mate_gdn_c1_partial_fixed_enabled() {
   }();
   return enabled;
 }
+
+bool mate_gdn_inline_ckpt_enabled() { return true; }
 
 // Use packed varlen when padding exceeds this fraction.
 constexpr double kMateGdnPaddedWasteThreshold = 0.05;
@@ -912,8 +959,11 @@ bool mate_gdn_needs_varlen_packing(
       return true;
     }
     if (num_seqs > 1) {
-      return mate_gdn_padded_waste_ratio(cu, input_seq_len) >
-             kMateGdnPaddedWasteThreshold;
+      const double waste = mate_gdn_padded_waste_ratio(cu, input_seq_len);
+      if (params.initial_state.has_value() && params.initial_state->defined()) {
+        return waste > 0.0;
+      }
+      return waste > kMateGdnPaddedWasteThreshold;
     }
     return false;
   }
@@ -926,13 +976,17 @@ bool mate_gdn_needs_varlen_packing(
 }
 
 namespace {
-
 struct MateGdnPrefillLaunch {
   bool use_full_varlen = false;
   bool use_full_padded = false;
   bool use_strided_abi = false;
   bool use_c1_partial_fixed = false;
   bool use_unpadded_c1_varlen = false;
+  bool want_initial_state_mask = false;
+  bool want_interior_ckpt = false;
+  bool use_inline_ckpt_kernel = false;
+  bool use_masked_kernel = false;
+  bool can_padded_direct_buffers = false;
   std::string uri;
 };
 
@@ -1023,6 +1077,18 @@ MateGdnPrefillLaunch select_mate_gdn_prefill_launch(
   const std::string& full_uri = uris.full;
   const std::string& full_varlen_strided_uri = uris.full_varlen_strided;
   const std::string& full_strided_uri = uris.full_strided;
+  const std::string full_varlen_strided_mask_uri =
+      get_mate_gdn_prefill_full_varlen_strided_mask_uri(
+          num_q_heads, num_v_heads, dtype);
+  const std::string full_strided_mask_uri =
+      get_mate_gdn_prefill_full_strided_mask_uri(
+          num_q_heads, num_v_heads, dtype);
+  const std::string full_strided_ckpt_uri =
+      get_mate_gdn_prefill_full_strided_ckpt_uri(
+          num_q_heads, num_v_heads, dtype);
+  const std::string full_strided_mask_ckpt_uri =
+      get_mate_gdn_prefill_full_strided_mask_ckpt_uri(
+          num_q_heads, num_v_heads, dtype);
   const bool strided_input_supported = params.q.stride(-1) == 1 &&
                                        params.k.stride(-1) == 1 &&
                                        params.v.stride(-1) == 1;
@@ -1045,25 +1111,39 @@ MateGdnPrefillLaunch select_mate_gdn_prefill_launch(
                                        mate_module_available(full_uri) &&
                                        mate_module_available(uris.kkt);
 
+  int64_t inferred_num_seqs = input_batch;
+  if (params.cu_seqlens_host.has_value() && !params.cu_seqlens_host->empty()) {
+    inferred_num_seqs =
+        static_cast<int64_t>(params.cu_seqlens_host->size()) - 1;
+  } else if (params.cu_seqlens.has_value() && params.cu_seqlens->defined()) {
+    inferred_num_seqs = params.cu_seqlens->size(0) - 1;
+  }
   const bool needs_varlen_packing =
       mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len);
   const bool use_c1_partial_fixed =
       mate_gdn_c1_partial_fixed_enabled() && input_batch == 1 &&
-      !needs_varlen_packing && input_seq_len >= kGdnChunkSize &&
+      inferred_num_seqs == 1 && input_seq_len > 0 &&
       input_seq_len % kGdnChunkSize != 0 &&
       (strided_padded_available || legacy_padded_available);
-  // Full-varlen kernels accept a partial final chunk.
   const bool use_unpadded_c1_varlen =
       !use_c1_partial_fixed && mate_gdn_unpadded_c1_enabled() &&
-      input_batch == 1 && input_seq_len >= kGdnChunkSize &&
+      input_batch == 1 && inferred_num_seqs == 1 && input_seq_len > 0 &&
       input_seq_len % kGdnChunkSize != 0 && varlen_available;
+  const bool can_padded_direct_buffers =
+      (strided_padded_available || legacy_padded_available) &&
+      input_batch == 1 && inferred_num_seqs == 1 &&
+      (input_seq_len % kGdnChunkSize == 0 || use_c1_partial_fixed) &&
+      !(params.kkt_output.has_value() && params.kkt_output->defined()) &&
+      !needs_varlen_packing;
   MateGdnPrefillLaunch launch;
   launch.use_c1_partial_fixed = use_c1_partial_fixed;
   launch.use_unpadded_c1_varlen = use_unpadded_c1_varlen;
   launch.use_full_varlen =
       !use_c1_partial_fixed && varlen_available &&
-      ((params.output.has_value() && params.output->defined()) ||
-       (params.final_state.has_value() && params.final_state->defined()) ||
+      (((params.output.has_value() && params.output->defined()) &&
+        !can_padded_direct_buffers) ||
+       ((params.final_state.has_value() && params.final_state->defined()) &&
+        !can_padded_direct_buffers) ||
        (params.kkt_output.has_value() && params.kkt_output->defined()) ||
        needs_varlen_packing || use_unpadded_c1_varlen);
   launch.use_full_padded =
@@ -1072,12 +1152,47 @@ MateGdnPrefillLaunch select_mate_gdn_prefill_launch(
   launch.use_strided_abi =
       (launch.use_full_varlen && strided_varlen_available) ||
       (launch.use_full_padded && strided_padded_available);
+  const bool want_initial_state_mask = params.has_initial_state.has_value() &&
+                                       params.has_initial_state->defined() &&
+                                       params.initial_state.has_value() &&
+                                       params.initial_state->defined();
+  const bool want_interior_ckpt = params.interior_ckpt_chunk_idx >= 0 &&
+                                  params.interior_ckpt_state.has_value() &&
+                                  params.interior_ckpt_state->defined();
+  const bool use_inline_ckpt_kernel =
+      want_interior_ckpt && mate_gdn_inline_ckpt_enabled() &&
+      launch.use_full_padded && launch.use_strided_abi && input_batch == 1 &&
+      (want_initial_state_mask
+           ? mate_module_available(full_strided_mask_ckpt_uri)
+           : mate_module_available(full_strided_ckpt_uri));
+  const bool use_masked_kernel =
+      want_initial_state_mask && launch.use_strided_abi &&
+      (use_inline_ckpt_kernel
+           ? true
+           : (launch.use_full_varlen
+                  ? mate_module_available(full_varlen_strided_mask_uri)
+                  : (launch.use_full_padded &&
+                     mate_module_available(full_strided_mask_uri))));
+  launch.want_initial_state_mask = want_initial_state_mask;
+  launch.want_interior_ckpt = want_interior_ckpt;
+  launch.use_inline_ckpt_kernel = use_inline_ckpt_kernel;
+  launch.use_masked_kernel = use_masked_kernel;
   launch.uri =
-      launch.use_full_varlen
-          ? (launch.use_strided_abi ? full_varlen_strided_uri : full_varlen_uri)
-          : (launch.use_full_padded
-                 ? (launch.use_strided_abi ? full_strided_uri : full_uri)
-                 : uris.simple);
+      use_inline_ckpt_kernel
+          ? (use_masked_kernel ? full_strided_mask_ckpt_uri
+                               : full_strided_ckpt_uri)
+          : (launch.use_full_varlen
+                 ? (use_masked_kernel
+                        ? full_varlen_strided_mask_uri
+                        : (launch.use_strided_abi ? full_varlen_strided_uri
+                                                  : full_varlen_uri))
+                 : (launch.use_full_padded
+                        ? (use_masked_kernel
+                               ? full_strided_mask_uri
+                               : (launch.use_strided_abi ? full_strided_uri
+                                                         : full_uri))
+                        : uris.simple));
+  launch.can_padded_direct_buffers = can_padded_direct_buffers;
   return launch;
 }
 
@@ -1139,8 +1254,43 @@ bool mate_gdn_prefill_supported(
   }
   const MateGdnPrefillLaunch launch = select_mate_gdn_prefill_launch(
       params, input_batch, input_seq_len, params.q.size(2), params.v.size(2));
+  if (launch.want_interior_ckpt && !launch.use_inline_ckpt_kernel) {
+    return false;
+  }
   return (launch.use_full_varlen || launch.use_full_padded) &&
          mate_module_available(launch.uri);
+}
+
+bool mate_gdn_prefill_inline_ckpt_available(int64_t num_q_heads,
+                                            int64_t num_v_heads,
+                                            torch::ScalarType dtype,
+                                            bool need_initial_state_mask) {
+  if (!mate_gdn_inline_ckpt_enabled() || !mate_gdn_strided_abi_enabled() ||
+      mate_gdn_force_simple_kernel()) {
+    return false;
+  }
+  const int64_t key = (num_q_heads << 24) ^ (num_v_heads << 8) ^
+                      (static_cast<int64_t>(dtype) << 1) ^
+                      (need_initial_state_mask ? 1 : 0);
+  static thread_local std::unordered_map<int64_t, bool> cache;
+  auto it = cache.find(key);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  const std::string ckpt_uri =
+      need_initial_state_mask ? get_mate_gdn_prefill_full_strided_mask_ckpt_uri(
+                                    num_q_heads, num_v_heads, dtype)
+                              : get_mate_gdn_prefill_full_strided_ckpt_uri(
+                                    num_q_heads, num_v_heads, dtype);
+  const bool available =
+      mate_module_available(ckpt_uri) &&
+      mate_module_available(get_mate_kkt_solve_uri(num_q_heads,
+                                                   num_v_heads,
+                                                   dtype,
+                                                   /*is_varlen=*/false,
+                                                   /*is_strided=*/true));
+  cache.emplace(key, available);
+  return available;
 }
 
 std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
@@ -1214,20 +1364,50 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     return {output, final_state};
   }
 
+  CHECK_EQ(head_k_dim, 128)
+      << "mate GDN prefill currently requires head_k_dim == 128, got "
+      << head_k_dim;
+  // Register the TileLang loader before resolving FFI functions.
+  ensure_tilelang_loader();
+
   const MateGdnPrefillLaunch launch = select_mate_gdn_prefill_launch(
       params, input_batch, input_seq_len, num_q_heads, num_v_heads);
+  const bool use_c1_partial_fixed = launch.use_c1_partial_fixed;
+  const bool use_unpadded_c1_varlen = launch.use_unpadded_c1_varlen;
   const bool use_full_varlen = launch.use_full_varlen;
   const bool use_full_padded = launch.use_full_padded;
   const bool use_strided_abi = launch.use_strided_abi;
-  const bool use_c1_partial_fixed = launch.use_c1_partial_fixed;
+  const bool want_initial_state_mask = launch.want_initial_state_mask;
+  const bool want_interior_ckpt = launch.want_interior_ckpt;
+  const bool use_inline_ckpt_kernel = launch.use_inline_ckpt_kernel;
+  const bool use_masked_kernel = launch.use_masked_kernel;
+  const bool can_padded_direct_buffers = launch.can_padded_direct_buffers;
+  if (want_interior_ckpt) {
+    CHECK(use_inline_ckpt_kernel)
+        << "Mate GDN inline checkpoint requested (ckpt_chunk_idx="
+        << params.interior_ckpt_chunk_idx
+        << ") but inline-ckpt kernel is unavailable or launch is not "
+           "single-sequence strided fixed prefill";
+  }
   const std::string& uri = launch.uri;
-
-  CHECK(head_k_dim == 128 && is_musa_operator_built(uri))
-      << "Unsupported MUSA GDN prefill configuration: operator " << uri
-      << " is not part of this build. The pinned bundle provides bf16 "
-         "strided fixed/varlen kernels with Hq=16, Hv=32/48 and D=128; "
-         "legacy/simple kernels are not built. Do not force "
-         "XLLM_MATE_GDN_PREFILL_SIMPLE or disable the strided ABI.";
+  const std::string kkt_varlen_uri = get_mate_kkt_solve_uri(
+      num_q_heads, num_v_heads, query.scalar_type(), /*is_varlen=*/true);
+  const std::string kkt_varlen_strided_uri =
+      get_mate_kkt_solve_uri(num_q_heads,
+                             num_v_heads,
+                             query.scalar_type(),
+                             /*is_varlen=*/true,
+                             /*is_strided=*/true);
+  const std::string kkt_uri =
+      get_mate_kkt_solve_uri(num_q_heads, num_v_heads, query.scalar_type());
+  const std::string kkt_strided_uri =
+      get_mate_kkt_solve_uri(num_q_heads,
+                             num_v_heads,
+                             query.scalar_type(),
+                             /*is_varlen=*/false,
+                             /*is_strided=*/true);
+  const bool strided_varlen_available = use_full_varlen && use_strided_abi;
+  const bool strided_padded_available = use_full_padded && use_strided_abi;
 
   if (!use_strided_abi) {
     query = query.contiguous();
@@ -1284,14 +1464,14 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
 
     const int64_t packed_seq_len = query.size(1);
     const bool skip_chunk_padding =
-        launch.use_unpadded_c1_varlen && num_seqs == 1 && !need_unpack;
+        use_unpadded_c1_varlen && num_seqs == 1 && !need_unpack;
     const int64_t pad_size =
         skip_chunk_padding ? 0 : chunk_pad_size(packed_seq_len, kGdnChunkSize);
     if (pad_size > 0) {
       query = pad_time_dim_4d(query, pad_size);
       key = pad_time_dim_4d(key, pad_size);
       value = pad_time_dim_4d(value, pad_size);
-      // Allocation padding must not extend the recurrent sequence length.
+      cu_host.back() += static_cast<int32_t>(pad_size);
     }
     const int64_t num_tokens = query.size(1);
     CHECK_EQ(query.size(0), 1);
@@ -1321,8 +1501,19 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       // because host-to-device tensor creation is not graph safe.
       const bool has_device_cu =
           params.cu_seqlens.has_value() && params.cu_seqlens->defined();
-      if (has_device_cu && !need_unpack && pad_size == 0) {
-        return params.cu_seqlens->to(torch::kInt32).contiguous();
+      if (has_device_cu && !need_unpack) {
+        torch::Tensor device_cu =
+            params.cu_seqlens->to(torch::kInt32).contiguous();
+        if (params.use_fixed_token_capacity) {
+          device_cu = device_cu.clone();
+          device_cu.select(/*dim=*/0, /*index=*/num_seqs)
+              .fill_(static_cast<int32_t>(num_tokens));
+        } else if (pad_size > 0) {
+          device_cu = device_cu.clone();
+          device_cu.select(/*dim=*/0, /*index=*/num_seqs)
+              .add_(static_cast<int32_t>(pad_size));
+        }
+        return device_cu;
       }
       return torch::tensor(
           cu_host,
@@ -1330,7 +1521,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     }();
 
     torch::Tensor kkt_cu_seqlens;
-    if (mate_gdn_kkt_cu_alias_enabled() && !need_unpack && pad_size == 0) {
+    if (mate_gdn_kkt_cu_alias_enabled() && !need_unpack && pad_size == 0 &&
+        !params.use_fixed_token_capacity) {
       // With no pack/pad mutation, live cu_seqlens already ends at
       // num_tokens. KKT only reads the tensor, so alias it instead of doing a
       // redundant device clone and endpoint fill on every GDN layer.
@@ -1374,7 +1566,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       CHECK_EQ(h0.size(1), num_v_heads);
       CHECK_EQ(h0.size(2), head_v_dim);
       CHECK_EQ(h0.size(3), head_k_dim);
-      if (params.output.has_value() && params.output->defined()) {
+      if (params.output.has_value() && params.output->defined() &&
+          params.output->size(1) == num_tokens) {
         output = *params.output;
         CHECK_EQ(output.dim(), 4);
         CHECK_EQ(output.size(0), 1);
@@ -1388,6 +1581,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       } else {
         output = torch::empty({1, num_tokens, num_v_heads, head_v_dim},
                               value.options());
+      }
+      if (params.use_fixed_token_capacity) {
+        output.zero_();
       }
       if (params.final_state.has_value() && params.final_state->defined()) {
         final_state = *params.final_state;
@@ -1409,10 +1605,21 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                              .device(query.device()));
       }
 
+      torch::Tensor has_init_arg = cu_seqlens;
+      if (want_initial_state_mask) {
+        if (use_masked_kernel) {
+          has_init_arg =
+              params.has_initial_state->scalar_type() == torch::kBool &&
+                      params.has_initial_state->is_contiguous()
+                  ? *params.has_initial_state
+                  : params.has_initial_state->to(torch::kBool).contiguous();
+        } else {
+          h0 =
+              h0 *
+              params.has_initial_state->view({-1, 1, 1, 1}).to(torch::kFloat32);
+        }
+      }
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
-      // State metadata is disabled in the pinned MATE recipe. Its fixed
-      // signature still requires two rank-one tensors, as in the vendor
-      // wrapper.
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
           to_ffi_tensor(value),
@@ -1424,7 +1631,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(output),
           to_ffi_tensor(final_state),
           /*state_indices=*/to_ffi_tensor(cu_seqlens),
-          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+          /*has_initial_state=*/to_ffi_tensor(has_init_arg));
     }
 
     if (pad_size > 0) {
@@ -1439,15 +1646,15 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
 
   // Rectangular padded path.
   if (use_full_padded) {
-    CHECK(!(params.output.has_value() && params.output->defined()) &&
-          !(params.final_state.has_value() && params.final_state->defined()) &&
+    CHECK((!(params.output.has_value() && params.output->defined()) ||
+           can_padded_direct_buffers) &&
+          (!(params.final_state.has_value() && params.final_state->defined()) ||
+           can_padded_direct_buffers) &&
           !(params.kkt_output.has_value() && params.kkt_output->defined()))
         << "caller-owned Mate GDN buffers require the varlen kernel";
     const int64_t batch_size = input_batch;
-    // Strided kernels accept partial chunks without adding recurrent tokens.
-    const int64_t pad_size = use_strided_abi || use_c1_partial_fixed
-                                 ? 0
-                                 : chunk_pad_size(input_seq_len, kGdnChunkSize);
+    const int64_t pad_size =
+        use_c1_partial_fixed ? 0 : chunk_pad_size(input_seq_len, kGdnChunkSize);
     if (pad_size > 0) {
       query = pad_time_dim_4d(query, pad_size);
       key = pad_time_dim_4d(key, pad_size);
@@ -1533,28 +1740,101 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       CHECK_EQ(h0.size(1), num_v_heads);
       CHECK_EQ(h0.size(2), head_v_dim);
       CHECK_EQ(h0.size(3), head_k_dim);
-      output = ensure_scratch_tensor(
-          scratch.output,
-          {batch_size, num_tokens, num_v_heads, head_v_dim},
-          value.options());
-      final_state = ensure_scratch_tensor(
-          scratch.final_state,
-          {batch_size, num_v_heads, head_v_dim, head_k_dim},
-          torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
+      if (params.output.has_value() && params.output->defined() &&
+          params.output->size(1) == num_tokens) {
+        output = *params.output;
+        CHECK_EQ(output.dim(), 4);
+        CHECK_EQ(output.size(0), batch_size);
+        CHECK_EQ(output.size(1), num_tokens);
+        CHECK_EQ(output.size(2), num_v_heads);
+        CHECK_EQ(output.size(3), head_v_dim);
+        CHECK(output.is_contiguous() && output.device() == value.device() &&
+              output.scalar_type() == value.scalar_type())
+            << "Mate GDN output must match value dtype/device and be "
+               "contiguous";
+      } else {
+        output = ensure_scratch_tensor(
+            scratch.output,
+            {batch_size, num_tokens, num_v_heads, head_v_dim},
+            value.options());
+      }
+      if (params.final_state.has_value() && params.final_state->defined()) {
+        final_state = *params.final_state;
+        CHECK_EQ(final_state.dim(), 4);
+        CHECK_EQ(final_state.size(0), batch_size);
+        CHECK_EQ(final_state.size(1), num_v_heads);
+        CHECK_EQ(final_state.size(2), head_v_dim);
+        CHECK_EQ(final_state.size(3), head_k_dim);
+        CHECK(final_state.is_contiguous() &&
+              final_state.scalar_type() == torch::kFloat32 &&
+              final_state.device() == query.device())
+            << "Mate GDN final_state must be contiguous FP32 on the input "
+               "device";
+      } else {
+        final_state = ensure_scratch_tensor(
+            scratch.final_state,
+            {batch_size, num_v_heads, head_v_dim, head_k_dim},
+            torch::TensorOptions()
+                .dtype(torch::kFloat32)
+                .device(query.device()));
+      }
 
+      torch::Tensor has_init_arg = cu_seqlens;
+      if (want_initial_state_mask) {
+        if (use_masked_kernel) {
+          has_init_arg =
+              params.has_initial_state->scalar_type() == torch::kBool &&
+                      params.has_initial_state->is_contiguous()
+                  ? *params.has_initial_state
+                  : params.has_initial_state->to(torch::kBool).contiguous();
+        } else {
+          h0 =
+              h0 *
+              params.has_initial_state->view({-1, 1, 1, 1}).to(torch::kFloat32);
+        }
+      }
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
-      run(to_ffi_tensor(query),
-          to_ffi_tensor(key),
-          to_ffi_tensor(value),
-          to_ffi_tensor(a),
-          to_ffi_tensor(g_log),
-          to_ffi_tensor(beta),
-          to_ffi_tensor(h0),
-          to_ffi_tensor(cu_seqlens),
-          to_ffi_tensor(output),
-          to_ffi_tensor(final_state),
-          /*state_indices=*/to_ffi_tensor(cu_seqlens),
-          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+      if (use_inline_ckpt_kernel) {
+        const torch::Tensor& h_ckpt = *params.interior_ckpt_state;
+        CHECK_EQ(h_ckpt.dim(), 4);
+        CHECK_EQ(h_ckpt.size(0), 1);
+        CHECK_EQ(h_ckpt.size(1), num_v_heads);
+        CHECK_EQ(h_ckpt.size(2), head_v_dim);
+        CHECK_EQ(h_ckpt.size(3), head_k_dim);
+        CHECK(h_ckpt.is_contiguous() &&
+              h_ckpt.scalar_type() == torch::kFloat32 &&
+              h_ckpt.device() == query.device())
+            << "Mate GDN interior_ckpt_state must be contiguous FP32 [1, Hv, "
+               "Dv, Dk] on the input device";
+        run(to_ffi_tensor(query),
+            to_ffi_tensor(key),
+            to_ffi_tensor(value),
+            to_ffi_tensor(a),
+            to_ffi_tensor(g_log),
+            to_ffi_tensor(beta),
+            to_ffi_tensor(h0),
+            to_ffi_tensor(cu_seqlens),
+            to_ffi_tensor(output),
+            to_ffi_tensor(final_state),
+            /*state_indices=*/to_ffi_tensor(cu_seqlens),
+            /*has_initial_state=*/to_ffi_tensor(has_init_arg),
+            /*h_ckpt=*/to_ffi_tensor(h_ckpt),
+            /*ckpt_chunk_idx=*/
+            static_cast<int32_t>(params.interior_ckpt_chunk_idx));
+      } else {
+        run(to_ffi_tensor(query),
+            to_ffi_tensor(key),
+            to_ffi_tensor(value),
+            to_ffi_tensor(a),
+            to_ffi_tensor(g_log),
+            to_ffi_tensor(beta),
+            to_ffi_tensor(h0),
+            to_ffi_tensor(cu_seqlens),
+            to_ffi_tensor(output),
+            to_ffi_tensor(final_state),
+            /*state_indices=*/to_ffi_tensor(cu_seqlens),
+            /*has_initial_state=*/to_ffi_tensor(has_init_arg));
+      }
     }
 
     if (pad_size > 0) {
@@ -1703,9 +1983,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
         to_ffi_tensor(h0),
         to_ffi_tensor(cu_seqlens),
         to_ffi_tensor(output),
-        to_ffi_tensor(final_state),
-        /*state_indices=*/to_ffi_tensor(cu_seqlens),
-        /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
+        to_ffi_tensor(final_state));
   }
 
   if (pad_size > 0) {

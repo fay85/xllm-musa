@@ -45,6 +45,7 @@ cc_library(
   DEPS
     :cache_layout
     :common
+    :platform
     glog::glog
 )
 
@@ -96,6 +97,8 @@ cc_library(
     hierarchy_kv_cache_transfer.h
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_transfer_engine.h>
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_kv_cache_transfer.h>
+    $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:musa/staged_read_plan.h>
+    $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:musa/musa_mooncake_staged_pull.h>
   SRCS
     kv_cache_transfer.cpp
     kv_cache_store.cpp
@@ -110,6 +113,7 @@ cc_library(
     hierarchy_kv_cache_transfer.cpp
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_transfer_engine.cpp>
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_kv_cache_transfer.cpp>
+    $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:musa/musa_mooncake_staged_pull.cpp>
   DEPS
     :cache_layout
     :common

@@ -26,6 +26,7 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "composite_block_manager.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/platform/platform.h"
 #include "framework/model/model_input_params.h"
 #include "framework/prefix_cache/prefix_cache_journal.h"
 #include "util/utils.h"
@@ -124,6 +125,13 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
 
 std::vector<std::vector<BlockTransferInfo>>*
 BlockManagerPool::get_swap_block_transfer_infos() {
+  if (Platform::is_musa()) {
+    for (const auto& manager : block_managers_) {
+      if (manager != nullptr) {
+        manager->flush_pending_linear_checkpoints();
+      }
+    }
+  }
   return &swap_block_transfer_infos_;
 }
 
@@ -175,6 +183,10 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
     }
     return false;
   }
+  if (Platform::is_musa()) {
+    composite->publish_linear_checkpoint(sequence,
+                                         &swap_block_transfer_infos_[dp_rank]);
+  }
   return true;
 }
 
@@ -198,6 +210,10 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
     composite->deallocate_for_sequence(sequence);
     sequence->reset();
     return false;
+  }
+  if (Platform::is_musa()) {
+    composite->publish_linear_checkpoint(sequence,
+                                         &swap_block_transfer_infos_[dp_rank]);
   }
   // Prefix sharing may have advanced the input cursor. Only account for the
   // rest of the prompt admitted for the Decode receive.

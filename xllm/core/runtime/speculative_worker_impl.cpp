@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/speculative/spec_verify.h"
+#include "core/runtime/musa_mtp_helpers.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
 #include "util/slice.h"
@@ -117,6 +118,8 @@ bool SpeculativeWorkerImpl::init_model(const std::string& model_weights_path,
                                          });
     if (result) {
       dtype_ = impl_->dtype();
+      musa_mtp::init_musa_speculative_compute_stream(
+          impl_->context_.get_model_args(), device_, compute_stream_);
     }
   }
   return result;
@@ -147,6 +150,10 @@ bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
 
 std::optional<ForwardOutput> SpeculativeWorkerImpl::step(
     const ForwardInput& input) {
+  // Draft continuation has no tokens. Do not treat it as an empty step.
+  if (input.mtp_prefill_phase == 2) {
+    return step_prefill(input);
+  }
   ModelInputParams& mutable_params =
       const_cast<ModelInputParams&>(input.input_params);
   // step_async() normally consumes host_restore_blocks and installs the

@@ -165,23 +165,37 @@ TvmffiEventHandoff& get_or_create_tvmffi_event_handoff(
 }
 
 void set_tvmffi_stream_handle(c10::DeviceIndex device_index, void* stream) {
+  static thread_local std::array<void*, 8> last_streams{};
+  const size_t slot = static_cast<size_t>(device_index);
+  if (device_index >= 0 && slot < last_streams.size() &&
+      last_streams[slot] == stream) {
+    return;
+  }
   constexpr int32_t kDlCuda = 2;
   constexpr int32_t kDlExtDev = 12;
+  const bool debug = tvmffi_stream_debug_enabled();
+  bool all_ok = true;
   for (const int32_t device_type : {kDlCuda, kDlExtDev}) {
     void* original_stream = nullptr;
     const int rc =
         TVMFFIEnvSetStream(device_type, device_index, stream, &original_stream);
-    log_tvmffi_stream_debug(/*phase=*/"set",
-                            device_index,
-                            is_current_stream_capturing(),
-                            stream,
-                            original_stream,
-                            device_type,
-                            rc);
+    if (debug) {
+      log_tvmffi_stream_debug(/*phase=*/"set",
+                              device_index,
+                              is_current_stream_capturing(),
+                              stream,
+                              original_stream,
+                              device_type,
+                              rc);
+    }
     if (rc != 0) {
+      all_ok = false;
       LOG(WARNING) << "[tvmffi.stream] failed to set stream, rc=" << rc
                    << " dev_type=" << device_type << " dev=" << device_index;
     }
+  }
+  if (all_ok && device_index >= 0 && slot < last_streams.size()) {
+    last_streams[slot] = stream;
   }
 }
 
@@ -230,25 +244,29 @@ void bind_tvmffi_stream(const torch::Device& device) {
       c10::musa::getCurrentMUSAStream(device.index());
   void* const stream = reinterpret_cast<void*>(musa_stream.stream());
   if (stream != nullptr) {
-    log_tvmffi_stream_debug(/*phase=*/"bind-current",
-                            device.index(),
-                            is_current_stream_capturing(),
-                            stream,
-                            nullptr,
-                            /*device_type=*/-1,
-                            /*rc=*/0);
+    if (tvmffi_stream_debug_enabled()) {
+      log_tvmffi_stream_debug(/*phase=*/"bind-current",
+                              device.index(),
+                              is_current_stream_capturing(),
+                              stream,
+                              nullptr,
+                              /*device_type=*/-1,
+                              /*rc=*/0);
+    }
     set_tvmffi_stream_handle(device.index(), stream);
     return;
   }
   void* const forced_stream = get_forced_tvmffi_stream(device.index());
   if (forced_stream != nullptr) {
-    log_tvmffi_stream_debug(/*phase=*/"bind-forced",
-                            device.index(),
-                            is_current_stream_capturing(),
-                            forced_stream,
-                            nullptr,
-                            /*device_type=*/-1,
-                            /*rc=*/0);
+    if (tvmffi_stream_debug_enabled()) {
+      log_tvmffi_stream_debug(/*phase=*/"bind-forced",
+                              device.index(),
+                              is_current_stream_capturing(),
+                              forced_stream,
+                              nullptr,
+                              /*device_type=*/-1,
+                              /*rc=*/0);
+    }
     set_tvmffi_stream_handle(device.index(), forced_stream);
     return;
   }
@@ -258,13 +276,15 @@ void bind_tvmffi_stream(const torch::Device& device) {
     LOG(ERROR) << "[tvmffi.stream] MUSA stream handle is null on " << device;
     return;
   }
-  log_tvmffi_stream_debug(/*phase=*/"bind-pool",
-                          device.index(),
-                          is_current_stream_capturing(),
-                          pool_stream,
-                          nullptr,
-                          /*device_type=*/-1,
-                          /*rc=*/0);
+  if (tvmffi_stream_debug_enabled()) {
+    log_tvmffi_stream_debug(/*phase=*/"bind-pool",
+                            device.index(),
+                            is_current_stream_capturing(),
+                            pool_stream,
+                            nullptr,
+                            /*device_type=*/-1,
+                            /*rc=*/0);
+  }
   set_tvmffi_stream_handle(device.index(), pool_stream);
 }
 

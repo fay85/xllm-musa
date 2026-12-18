@@ -31,6 +31,7 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import scoped_pcp_sharded_input_embedding
 from xllm.python_v2.platforms.musa.registrations import DFLASH2_REGISTRATION, QWEN3_5_MTP_REGISTRATION
 from xllm.python_v2.platforms.musa.runners.musa_graph import decode_graph_capture_sizes
 from xllm.python_v2.utils.utils import merge_text_config
@@ -63,11 +64,24 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
             "python_v2 does not support DCP KV-shard metadata; refusing to silently "
             "ignore local slot mapping or KV shard rank"
         )
-    slot_mapping_host = _host_values(getattr(metadata, "new_cache_slots_host_values", None))
-    kv_seq_lens_host = _host_values(getattr(metadata, "kv_seq_lens_host_values", None))
+    is_prefill = bool(getattr(metadata, "is_prefill", False))
+    is_chunked_prefill = bool(getattr(metadata, "is_chunked_prefill", False))
     kv_seq_lens = _optional(getattr(metadata, "kv_seq_lens", None))
-    q_cu_seq_lens_host = _host_values(getattr(metadata, "q_cu_seq_lens_host_values", None))
     q_cu_seq_lens = _optional(getattr(metadata, "q_cu_seq_lens", None))
+    kv_seq_lens_host = _host_values(getattr(metadata, "kv_seq_lens_host_values", None))
+    need_host_values = is_prefill or is_chunked_prefill or kv_seq_lens is None
+    slot_mapping_host = None
+    if need_host_values:
+        q_cu_seq_lens_host = _host_values(getattr(metadata, "q_cu_seq_lens_host_values", None))
+        linear_state_read_ids_host = _host_values(getattr(metadata, "linear_state_read_ids_host_values", None))
+        linear_state_write_ids_host = _host_values(getattr(metadata, "linear_state_write_ids_host_values", None))
+        raw_val = getattr(metadata, "linear_state_validity_host_values", None)
+        linear_state_validity_host = None if not raw_val else tuple(bool(v) for v in raw_val)
+    else:
+        q_cu_seq_lens_host = None
+        linear_state_read_ids_host = None
+        linear_state_write_ids_host = None
+        linear_state_validity_host = None
     return AttentionMetadataView(
         slot_mapping=metadata.slot_mapping,
         block_table=_optional(getattr(metadata, "block_table", None)),
@@ -78,13 +92,16 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         has_initial_state=_optional(getattr(metadata, "has_initial_state", None)),
         num_accepted_tokens=_optional(getattr(metadata, "num_accepted_tokens", None)),
         q_cu_seq_lens=q_cu_seq_lens,
-        is_prefill=bool(getattr(metadata, "is_prefill", False)),
-        is_chunked_prefill=bool(getattr(metadata, "is_chunked_prefill", False)),
+        is_prefill=is_prefill,
+        is_chunked_prefill=is_chunked_prefill,
         is_spec_verify=bool(getattr(metadata, "is_spec_verify", False)),
         use_dflash_proposal_attention=bool(getattr(metadata, "use_dflash_proposal_attention", False)),
         q_cu_seq_lens_host_values=q_cu_seq_lens_host,
         kv_seq_lens_host_values=kv_seq_lens_host,
         slot_mapping_host_values=slot_mapping_host,
+        linear_state_read_ids_host_values=linear_state_read_ids_host,
+        linear_state_write_ids_host_values=linear_state_write_ids_host,
+        linear_state_validity_host_values=linear_state_validity_host,
     )
 
 
@@ -179,8 +196,11 @@ class MusaExecutor:
         is_dflash2 = str(config.get("model_type")) in DFLASH2_REGISTRATION.model_types
         if is_draft and not is_dflash2 and str(config.get("model_type")) not in QWEN3_5_MTP_REGISTRATION.model_types:
             raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP and DFlash2 drafts only")
-        if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
-            raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
+        cp_size = int(config.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("python_v2 MUSA supports cp_size 1 or 2 only")
+        if any(int(config.get(name, 1)) > 1 for name in ("kv_split_size", "layerwise_split_size")):
+            raise NotImplementedError("python_v2 MUSA base supports replicated KV caches only")
         default_width = model.draft_query_width if is_dflash2 else (1 if is_draft else speculative_tokens + 1)
         query_width = int(
             config.get(
@@ -207,6 +227,10 @@ class MusaExecutor:
             group = distributed.tp_group(str(config["device"]))
             if group.size() != tp_size or group.rank() != int(config.get("tp_rank", 0)):
                 raise ValueError("MUSA TP process group does not match the model configuration")
+        if cp_size > 1:
+            cp_group = distributed.cp_group(str(config["device"]))
+            if cp_group.size() != cp_size or cp_group.rank() != int(config.get("cp_rank", 0)):
+                raise ValueError("MUSA CP process group does not match the model configuration")
         self.model = model
         self._is_draft = is_draft
         if is_draft:
@@ -399,6 +423,12 @@ class MusaExecutor:
             else:
                 load_context.synchronize_event(request.draft_load_event_index)
             load_context = None
+        sharded_pcp_embedding = None
+        if input_embedding is not None and input_embedding.shape[0] != request.input_ids.numel():
+            pcp_cfg_op = getattr(torch.ops.xllm_ops, "musa_pcp_step_config", None)
+            if pcp_cfg_op is not None and bool(pcp_cfg_op()[1]):
+                sharded_pcp_embedding = input_embedding
+                input_embedding = None
         model_input = ModelInput(
             input_ids=request.input_ids,
             positions=request.positions,
@@ -417,6 +447,13 @@ class MusaExecutor:
         if self._graph_warmup_pending:
             self.executor.validate_graph_capture()
             self._graph_warmup_pending = False
+        if hasattr(self.model, "set_identity_select_rows"):
+            self.model.set_identity_select_rows(
+                batch.num_tokens if (model_input.metadata.is_spec_verify and not batch.is_dummy) else 0
+            )
+        if sharded_pcp_embedding is not None:
+            with scoped_pcp_sharded_input_embedding(sharded_pcp_embedding):
+                return self.executor.execute_model(model_input)
         return self.executor.execute_model(model_input)
 
 

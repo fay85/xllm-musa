@@ -390,6 +390,11 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
 
 torch::Tensor query_cast_fp8_e4m3(const torch::Tensor& query);
 
+bool multi_tensor_pack_bytes(const std::vector<torch::Tensor>& srcs,
+                             torch::Tensor& packed_dst);
+bool multi_tensor_unpack_bytes(const torch::Tensor& packed_src,
+                               const std::vector<torch::Tensor>& dsts);
+
 std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,
@@ -429,6 +434,77 @@ void partial_rotary_embedding_inplace(torch::Tensor& positions,
                                       int64_t head_size,
                                       int64_t rotary_dim,
                                       bool is_neox);
+
+struct MtpNextDraftInputs {
+  torch::Tensor token_ids;
+  torch::Tensor embeddings;
+  torch::Tensor positions;
+  torch::Tensor kv_seq_lens;
+  torch::Tensor cache_slots;
+};
+
+struct MtpNextDraftDtypes {
+  torch::ScalarType token_ids = torch::kInt;
+  torch::ScalarType positions = torch::kInt;
+  torch::ScalarType kv_seq_lens = torch::kInt;
+};
+
+bool mtp_next_draft_inputs_supported(const torch::Tensor& accepted_tokens,
+                                     const torch::Tensor& accepted_embeddings,
+                                     const torch::Tensor& embedding_placeholder,
+                                     const torch::Tensor& base_positions,
+                                     const torch::Tensor& base_kv_seq_lens,
+                                     const torch::Tensor& block_tables,
+                                     const MtpNextDraftDtypes& dtypes);
+
+MtpNextDraftInputs mtp_next_draft_inputs(
+    const torch::Tensor& accepted_tokens,
+    const torch::Tensor& accepted_embeddings,
+    const torch::Tensor& embedding_placeholder,
+    const torch::Tensor& base_positions,
+    const torch::Tensor& base_kv_seq_lens,
+    const torch::Tensor& block_tables,
+    int64_t block_size,
+    const MtpNextDraftDtypes& dtypes);
+
+struct DraftPagedKvMetadata {
+  torch::Tensor kv_cu_seq_lens;
+  torch::Tensor paged_kv_indptr;
+  torch::Tensor paged_kv_last_page_len;
+  torch::Tensor paged_kv_indices;
+};
+
+bool draft_paged_kv_metadata_supported(const torch::Tensor& kv_seq_lens,
+                                       const torch::Tensor& block_tables,
+                                       int64_t rows);
+
+DraftPagedKvMetadata draft_paged_kv_metadata(const torch::Tensor& kv_seq_lens,
+                                             const torch::Tensor& block_tables,
+                                             int64_t rows,
+                                             int64_t num_indices,
+                                             int64_t block_size);
+
+struct MusaPcpStepConfig {
+  bool skip_pcp_gather = false;
+  bool pcp_input_is_sharded = false;
+  bool defer_pcp_state_sync = false;
+  bool is_final_prefill_chunk = false;
+  std::vector<int64_t> selected_token_idxes;
+};
+
+const MusaPcpStepConfig& get_musa_pcp_step_config();
+
+class ScopedMusaPcpStepConfig {
+ public:
+  explicit ScopedMusaPcpStepConfig(MusaPcpStepConfig config);
+  ~ScopedMusaPcpStepConfig();
+
+  ScopedMusaPcpStepConfig(const ScopedMusaPcpStepConfig&) = delete;
+  ScopedMusaPcpStepConfig& operator=(const ScopedMusaPcpStepConfig&) = delete;
+
+ private:
+  MusaPcpStepConfig previous_;
+};
 
 torch::Tensor gemm_fp8_nt_groupwise(
     const torch::Tensor& a,
@@ -479,6 +555,58 @@ void fp8_skinny_gemm(const torch::Tensor& a,
                      const torch::Tensor& a_scale,
                      const torch::Tensor& b_scale,
                      torch::Tensor& out);
+
+void rescore_top_logits(const torch::Tensor& input,
+                        const torch::Tensor& weight,
+                        torch::Tensor& logits,
+                        int64_t top_k);
+
+bool row_argmax_supported(const torch::Tensor& input);
+
+torch::Tensor row_argmax(const torch::Tensor& input,
+                         const torch::Tensor& column_ids = torch::Tensor());
+
+std::pair<torch::Tensor, torch::Tensor> row_argmax_with_values(
+    const torch::Tensor& input,
+    const torch::Tensor& column_ids = torch::Tensor());
+
+torch::Tensor greedy_spec_accept(const torch::Tensor& global_argmax,
+                                 const torch::Tensor& draft_token_ids);
+
+void register_compact_vocab_column_ids(const torch::Tensor& compact_logits,
+                                       const torch::Tensor& column_ids);
+void register_compact_vocab_metadata(const torch::Tensor& compact_logits,
+                                     const torch::Tensor& column_ids,
+                                     int64_t full_vocab_size);
+void register_compact_vocab_tp_metadata(const torch::Tensor& compact_logits,
+                                        const torch::Tensor& column_ids,
+                                        int64_t full_vocab_size,
+                                        void* tp_group,
+                                        const torch::Tensor& all_column_ids);
+struct CompactVocabMetadata {
+  torch::Tensor column_ids;
+  int64_t full_vocab_size = 0;
+  void* tp_group = nullptr;
+  torch::Tensor all_column_ids;
+};
+torch::Tensor lookup_compact_vocab_column_ids(const torch::Tensor& logits);
+CompactVocabMetadata lookup_compact_vocab_tp_metadata(
+    const torch::Tensor& logits);
+
+bool is_musa_skip_lm_head_gather();
+
+class ScopedMusaSkipLmHeadGather final {
+ public:
+  explicit ScopedMusaSkipLmHeadGather(bool skip);
+  ~ScopedMusaSkipLmHeadGather();
+
+  ScopedMusaSkipLmHeadGather(const ScopedMusaSkipLmHeadGather&) = delete;
+  ScopedMusaSkipLmHeadGather& operator=(const ScopedMusaSkipLmHeadGather&) =
+      delete;
+
+ private:
+  bool previous_ = false;
+};
 
 // Returns {fp8_rows, scales, src_to_dst, expert_counts}.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

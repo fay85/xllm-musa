@@ -467,8 +467,9 @@ std::optional<std::string> validate_model_cp(const Options& options,
   }
 
   if (Platform::is_musa()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
-      return "MUSA CP supports only LLM/SSM engine generation";
+    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM &&
+        engine_type != EngineType::VLM && engine_type != EngineType::VLMSSM) {
+      return "MUSA CP supports only LLM/SSM/VLM/VLMSSM engine generation";
     }
     if (options.task_type() != "generate") {
       return "MUSA CP supports only the generate task";

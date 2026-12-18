@@ -911,9 +911,8 @@ __global__ void __launch_bounds__(kGatedNormRowsPerBlock* kHardwareWarpThreads)
     local_absmax = fmaxf(local_absmax, fabsf(values[i]));
   }
   local_absmax = group_reduce_max<kHardwareWarpThreads>(local_absmax, lane);
-  const float clamped_absmax = fmaxf(local_absmax, kEps);
-  const float scale_inv = clamped_absmax / kFp8E4M3Max;
-  const float scale = kFp8E4M3Max / clamped_absmax;
+  const float scale_inv = fmaxf(local_absmax / kFp8E4M3Max, kEps);
+  const float scale = 1.0f / scale_inv;
   const float4 scaled = make_float4(values[0] * scale,
                                     values[1] * scale,
                                     values[2] * scale,
@@ -1000,9 +999,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock* kHardwareWarpThreads)
       local_absmax = fmaxf(local_absmax, fabsf(values[i]));
     }
     local_absmax = group_reduce_max<kHardwareWarpThreads>(local_absmax, lane);
-    const float clamped_absmax = fmaxf(local_absmax, kEps);
-    const float scale_inv = clamped_absmax / kFp8E4M3Max;
-    const float scale = kFp8E4M3Max / clamped_absmax;
+    const float scale_inv = fmaxf(local_absmax / kFp8E4M3Max, kEps);
+    const float scale = 1.0f / scale_inv;
     const float4 scaled = make_float4(values[0] * scale,
                                       values[1] * scale,
                                       values[2] * scale,

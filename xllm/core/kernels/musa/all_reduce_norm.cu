@@ -69,6 +69,10 @@ struct Fp8Output final {
   __mt_bfloat16* normed_bf16;
 };
 
+struct alignas(16) BroadcastBufs final {
+  void* pointers[kMaxRanks];
+};
+
 struct alignas(32) FloatPacket final {
   float values[kPack];
 };
@@ -951,6 +955,288 @@ void tp_all_reduce_gemma_rms_norm_quant_out(
     XLLM_LAUNCH_AR_NORM_OUT(4, false, false);
   }
 #undef XLLM_LAUNCH_AR_NORM_OUT
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+namespace {
+
+template <int32_t Ranks>
+__global__ void __launch_bounds__(256) ipc_broadcast_kernel(BroadcastBufs bufs,
+                                                            RankSignals signals,
+                                                            Signal* self,
+                                                            uint8_t* local_ptr,
+                                                            int32_t nbytes,
+                                                            int32_t rank,
+                                                            int32_t root_rank) {
+  auto* shared = static_cast<uint8_t*>(bufs.pointers[root_rank]);
+  if (rank == root_rank) {
+    for (int32_t idx = threadIdx.x; idx < nbytes; idx += blockDim.x) {
+      shared[idx] = local_ptr[idx];
+    }
+    __musa_barrier_slc();
+    __syncthreads_lm();
+    if (threadIdx.x == 0) {
+      __threadfence_system_noflush();
+    }
+  }
+  barrier<Ranks, true>(signals, self, rank);
+  if (rank != root_rank) {
+    for (int32_t idx = threadIdx.x; idx < nbytes; idx += blockDim.x) {
+      local_ptr[idx] = shared[idx];
+    }
+  }
+  barrier<Ranks, false>(signals, self, rank);
+}
+
+template <int32_t Ranks>
+__global__ void __launch_bounds__(256)
+    ipc_all_gather_last_dim_kernel(BroadcastBufs staging,
+                                   RankSignals signals,
+                                   Signal* self,
+                                   const uint4* __restrict__ input_chunk,
+                                   uint4* __restrict__ output_chunk,
+                                   int32_t chunk_rows,
+                                   int32_t local_vecs,
+                                   int32_t rank) {
+  const int32_t total_vecs = chunk_rows * local_vecs;
+  const int32_t out_row_vecs = local_vecs * Ranks;
+  uint4* local_staging = static_cast<uint4*>(staging.pointers[rank]);
+  for (int32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_vecs;
+       idx += gridDim.x * blockDim.x) {
+    const int32_t r = idx / local_vecs;
+    const int32_t c = idx % local_vecs;
+    const uint4 v = input_chunk[idx];
+    local_staging[idx] = v;
+    output_chunk[static_cast<int64_t>(r) * out_row_vecs +
+                 static_cast<int64_t>(rank) * local_vecs + c] = v;
+  }
+  __musa_barrier_slc();
+  __syncthreads_lm();
+  if (threadIdx.x == 0) {
+    __threadfence_system_noflush();
+  }
+  barrier<Ranks, true>(signals, self, rank);
+  const int32_t peer = 1 - rank;
+  const uint4* peer_staging = static_cast<const uint4*>(staging.pointers[peer]);
+  for (int32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_vecs;
+       idx += gridDim.x * blockDim.x) {
+    const int32_t r = idx / local_vecs;
+    const int32_t c = idx % local_vecs;
+    output_chunk[static_cast<int64_t>(r) * out_row_vecs +
+                 static_cast<int64_t>(peer) * local_vecs + c] =
+        peer_staging[idx];
+  }
+  barrier<Ranks, false>(signals, self, rank);
+}
+
+struct alignas(16) ArgmaxPair {
+  float val;
+  int32_t pad;
+  int64_t idx;
+};
+
+template <int32_t Ranks>
+__global__ void __launch_bounds__(256)
+    ipc_argmax_reduce_kernel(BroadcastBufs bufs,
+                             RankSignals signals,
+                             Signal* self,
+                             const float* __restrict__ local_values,
+                             const int64_t* __restrict__ local_indices,
+                             int64_t* __restrict__ global_indices,
+                             int32_t rows,
+                             int64_t id_offset,
+                             int32_t rank) {
+  auto* local_buf = static_cast<ArgmaxPair*>(bufs.pointers[rank]);
+  const int64_t rank_offset = static_cast<int64_t>(rank) * id_offset;
+  for (int32_t i = threadIdx.x; i < rows; i += blockDim.x) {
+    local_buf[i] =
+        ArgmaxPair{local_values[i], 0, local_indices[i] + rank_offset};
+  }
+  __musa_barrier_slc();
+  __syncthreads_lm();
+  if (threadIdx.x == 0) {
+    __threadfence_system_noflush();
+  }
+  barrier<Ranks, true>(signals, self, rank);
+  const auto* buf0 = static_cast<const ArgmaxPair*>(bufs.pointers[0]);
+  const auto* buf1 = static_cast<const ArgmaxPair*>(bufs.pointers[1]);
+  for (int32_t i = threadIdx.x; i < rows; i += blockDim.x) {
+    const ArgmaxPair p0 = buf0[i];
+    const ArgmaxPair p1 = buf1[i];
+    const bool nan0 = isnan(p0.val);
+    const bool nan1 = isnan(p1.val);
+    bool pick1 = false;
+    if (nan0 != nan1) {
+      pick1 = nan1;
+    } else if (nan0 && nan1) {
+      pick1 = p1.idx < p0.idx;
+    } else {
+      pick1 = (p1.val > p0.val) || (p1.val == p0.val && p1.idx < p0.idx);
+    }
+    global_indices[i] = pick1 ? p1.idx : p0.idx;
+  }
+  barrier<Ranks, false>(signals, self, rank);
+}
+
+}  // namespace
+
+void tp_ipc_broadcast(const torch::Tensor& buf_pointers,
+                      const torch::Tensor& signal_pointers,
+                      torch::Tensor& tensor,
+                      int64_t rank,
+                      int64_t world_size,
+                      int64_t root_rank) {
+  CHECK(world_size == 2 || world_size == 4);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(root_rank >= 0 && root_rank < world_size);
+  CHECK(tensor.device().type() == torch::kPrivateUse1 &&
+        tensor.is_contiguous());
+  const int32_t nbytes = static_cast<int32_t>(tensor.nbytes());
+  CHECK_GT(nbytes, 0);
+  CHECK_LE(nbytes, 4096);
+
+  BroadcastBufs bufs{};
+  const int64_t* b_ptrs = buf_pointers.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    bufs.pointers[peer] = reinterpret_cast<void*>(b_ptrs[peer]);
+  }
+  RankSignals signals{};
+  const int64_t* s_ptrs = signal_pointers.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    signals.pointers[peer] = reinterpret_cast<Signal*>(s_ptrs[peer]);
+  }
+
+  const c10::cuda::CUDAGuard guard(tensor.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  auto* local_ptr = static_cast<uint8_t*>(tensor.data_ptr());
+  if (world_size == 2) {
+    ipc_broadcast_kernel<2>
+        <<<1, 256, 0, stream>>>(bufs,
+                                signals,
+                                signals.pointers[rank],
+                                local_ptr,
+                                nbytes,
+                                static_cast<int32_t>(rank),
+                                static_cast<int32_t>(root_rank));
+  } else {
+    ipc_broadcast_kernel<4>
+        <<<1, 256, 0, stream>>>(bufs,
+                                signals,
+                                signals.pointers[rank],
+                                local_ptr,
+                                nbytes,
+                                static_cast<int32_t>(rank),
+                                static_cast<int32_t>(root_rank));
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
+                                const torch::Tensor& signal_ptrs_cpu,
+                                const torch::Tensor& input,
+                                torch::Tensor& output,
+                                int64_t rank,
+                                int64_t world_size,
+                                int64_t max_chunk_bytes) {
+  CHECK_EQ(world_size, 2);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(input.device().type() == torch::kPrivateUse1 && input.is_contiguous());
+  CHECK(output.device() == input.device() && output.is_contiguous());
+  CHECK(input.dim() == 2 && output.dim() == 2);
+  CHECK_EQ(output.size(0), input.size(0));
+  CHECK_EQ(output.size(1), input.size(1) * world_size);
+
+  const int64_t rows = input.size(0);
+  const int64_t local_row_bytes =
+      input.size(1) * static_cast<int64_t>(input.element_size());
+  CHECK_GT(rows, 0);
+  CHECK_GT(local_row_bytes, 0);
+  CHECK_EQ(local_row_bytes % 16, 0);
+  CHECK_LE(local_row_bytes, max_chunk_bytes);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16, 0);
+
+  BroadcastBufs staging{};
+  const int64_t* b_ptrs = buffer_ptrs_cpu.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    staging.pointers[peer] = reinterpret_cast<void*>(b_ptrs[peer]);
+  }
+  RankSignals signals{};
+  const int64_t* s_ptrs = signal_ptrs_cpu.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    signals.pointers[peer] = reinterpret_cast<Signal*>(s_ptrs[peer]);
+  }
+
+  const int32_t local_vecs = static_cast<int32_t>(local_row_bytes / 16);
+  const int64_t max_chunk_rows =
+      std::max<int64_t>(1, max_chunk_bytes / local_row_bytes);
+  constexpr int32_t kGatherBlocks = 60;
+  static_assert(kGatherBlocks <= kMaxBlocks);
+
+  const c10::cuda::CUDAGuard guard(input.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const auto* base_in = static_cast<const uint4*>(input.data_ptr());
+  auto* base_out = static_cast<uint4*>(output.data_ptr());
+  for (int64_t r0 = 0; r0 < rows; r0 += max_chunk_rows) {
+    const int32_t chunk_rows =
+        static_cast<int32_t>(std::min(rows - r0, max_chunk_rows));
+    const int32_t total_vecs = chunk_rows * local_vecs;
+    const int32_t blocks = std::min<int32_t>(
+        kGatherBlocks, std::max<int32_t>(1, (total_vecs + 1023) / 1024));
+    const uint4* in_chunk = base_in + r0 * local_vecs;
+    uint4* out_chunk = base_out + r0 * (local_vecs * world_size);
+    ipc_all_gather_last_dim_kernel<2>
+        <<<blocks, 256, 0, stream>>>(staging,
+                                     signals,
+                                     signals.pointers[rank],
+                                     in_chunk,
+                                     out_chunk,
+                                     chunk_rows,
+                                     local_vecs,
+                                     static_cast<int32_t>(rank));
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+void tp_ipc_argmax_reduce(const torch::Tensor& buf_pointers,
+                          const torch::Tensor& signal_pointers,
+                          const torch::Tensor& local_values,
+                          const torch::Tensor& local_indices,
+                          torch::Tensor& global_indices,
+                          int64_t id_offset,
+                          int64_t rank,
+                          int64_t world_size) {
+  CHECK_EQ(world_size, 2);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(local_values.dim() == 1 && local_indices.dim() == 1);
+  CHECK_EQ(local_values.size(0), local_indices.size(0));
+  const int32_t rows = static_cast<int32_t>(local_values.size(0));
+  CHECK_GT(rows, 0);
+  CHECK_LE(rows * static_cast<int64_t>(sizeof(ArgmaxPair)), 4096);
+
+  BroadcastBufs bufs{};
+  const int64_t* b_ptrs = buf_pointers.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    bufs.pointers[peer] = reinterpret_cast<void*>(b_ptrs[peer]);
+  }
+  RankSignals signals{};
+  const int64_t* s_ptrs = signal_pointers.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    signals.pointers[peer] = reinterpret_cast<Signal*>(s_ptrs[peer]);
+  }
+
+  const c10::cuda::CUDAGuard guard(local_values.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  ipc_argmax_reduce_kernel<2>
+      <<<1, 256, 0, stream>>>(bufs,
+                              signals,
+                              signals.pointers[rank],
+                              local_values.data_ptr<float>(),
+                              local_indices.data_ptr<int64_t>(),
+                              global_indices.data_ptr<int64_t>(),
+                              rows,
+                              id_offset,
+                              static_cast<int32_t>(rank));
   CHECK_EQ(musaGetLastError(), musaSuccess);
 }
 

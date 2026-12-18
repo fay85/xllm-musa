@@ -27,6 +27,8 @@ cc_library(
     hierarchy_block_manager_pool.h
     sliding_window_block_manager.h
     composite_block_manager.h
+    musa/gdn_prefix_transfer.h
+    musa/musa_linear_state_block_manager.h
   SRCS
     block.cpp
     embedding_block_manager.cpp
@@ -38,12 +40,15 @@ cc_library(
     hierarchy_block_manager_pool.cpp
     sliding_window_block_manager.cpp
     composite_block_manager.cpp
+    musa/gdn_prefix_transfer.cpp
+    musa/musa_linear_state_block_manager.cpp
   DEPS
     :block_utils
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_NPU}>:graph>
     :request
     :common
+    :platform
     :prefix_cache
     :kv_cache
     glog::glog

@@ -86,8 +86,8 @@ class PyAttentionMetadataView final {
   // materialized tensor is absent or its row count diverges from the host
   // vector (dummy / graph-padded forms), so callers must length-check
   // before trusting it and fall back to the tensor otherwise.
-  const std::vector<int64_t>& linear_state_validity_host_values() const;
 #endif
+  const std::vector<int64_t>& linear_state_validity_host_values() const;
   pybind11::object kv_cu_seq_lens() const;
   pybind11::object kv_seq_lens_host() const;
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
@@ -102,6 +102,8 @@ class PyAttentionMetadataView final {
   pybind11::object linear_state_indices() const;
   pybind11::object linear_state_read_indices() const;
   pybind11::object linear_state_write_indices() const;
+  const std::vector<int32_t>& linear_state_read_ids_host_values() const;
+  const std::vector<int32_t>& linear_state_write_ids_host_values() const;
   const std::vector<int32_t>& kpool_query_lens() const;
   pybind11::object num_accepted_tokens() const;
   pybind11::object has_initial_state() const;
@@ -150,9 +152,9 @@ class PyAttentionMetadataView final {
   torch::Tensor kv_seq_lens_host_;
   torch::Tensor q_seq_lens_host_;
   std::vector<int32_t> new_cache_slots_host_values_;
-#if defined(USE_NPU)
+  std::vector<int32_t> linear_state_read_ids_host_values_;
+  std::vector<int32_t> linear_state_write_ids_host_values_;
   std::vector<int64_t> linear_state_validity_host_values_;
-#endif
   TypedBlockTables typed_block_tables_;
   std::vector<int32_t> engram_history_;
   torch::Tensor linear_state_indices_;

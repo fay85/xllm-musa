@@ -19,10 +19,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = (
-    "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_fp8_gate_quant_aot"
-)
-SCHEMA_VERSION = 6
+PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_ckpt_mtp_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot"
+SCHEMA_VERSION = 7
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
 # reserves the boundary lane; metadata_kern.j2 launches another CTA per 992 rows.
@@ -109,8 +107,11 @@ FFI_SIGNATURES = {
         ],
     },
     "gdn_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 12]},
+    "gdn_prefill_ckpt": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 13, _INT]},
     "gdn_kkt_fixed": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3, _INT]},
     "gdn_kkt_varlen": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 4]},
+    "gdn_mtp_ckpt": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 7, _FLOAT, *[_TENSOR] * 4]},
+    "gemma_rmsnorm_fp8": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 6, _FLOAT]},
     "qsa_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 5]},
     "bmm": {
         "type": "ffi.Function",
@@ -313,6 +314,114 @@ def _operator_recipes() -> list[dict[str, Any]]:
                     },
                 ]
             )
+    for q_heads, value_heads in ((8, 24), (4, 12)):
+        head_tag = f"Hq{q_heads}"
+        for is_varlen, label in ((False, "Fixed"), (True, "Varlen")):
+            suffix = "varlen_strided" if is_varlen else "strided"
+            common = {"H": value_heads, "Hg": q_heads, "DK": 128, "chunk_size": 64, "is_varlen": is_varlen}
+            recipes.extend(
+                [
+                    {
+                        "name": f"mate_kkt_solve_{suffix}_hq{q_heads}_hv{value_heads}_bf16",
+                        "constant": f"kGdnKkt{label}Uri{head_tag}Hv{value_heads}",
+                        "function": "main",
+                        "kind": "gdn_kkt_varlen" if is_varlen else "gdn_kkt_fixed",
+                        "config": common,
+                        "arity": 4,
+                    },
+                    {
+                        "name": f"mate_gdn_prefill_full_{suffix}_hq{q_heads}_hv{value_heads}_bf16",
+                        "constant": f"kGdnPrefill{label}Uri{head_tag}Hv{value_heads}",
+                        "function": "main",
+                        "kind": "gdn_prefill",
+                        "config": {
+                            **common,
+                            "DV": 128,
+                            "scale": 128**-0.5,
+                            "use_initial_state": True,
+                            "store_final_state": True,
+                            "is_log_space": True,
+                            "use_initial_state_mask": False,
+                        },
+                        "arity": 12,
+                    },
+                ]
+            )
+    for q_heads, value_heads in ((16, 48), (8, 24), (4, 12)):
+        for is_varlen, label in ((False, "Fixed"), (True, "Varlen")):
+            suffix = "varlen_strided" if is_varlen else "strided"
+            common = {"H": value_heads, "Hg": q_heads, "DK": 128, "chunk_size": 64, "is_varlen": is_varlen}
+            recipes.append(
+                {
+                    "name": f"mate_gdn_prefill_full_{suffix}_mask_hq{q_heads}_hv{value_heads}_bf16",
+                    "constant": f"kGdnPrefill{label}MaskUriHq{q_heads}Hv{value_heads}",
+                    "function": "main",
+                    "kind": "gdn_prefill",
+                    "config": {
+                        **common,
+                        "DV": 128,
+                        "scale": 128**-0.5,
+                        "use_initial_state": True,
+                        "store_final_state": True,
+                        "is_log_space": True,
+                        "use_initial_state_mask": True,
+                    },
+                    "arity": 12,
+                }
+            )
+        for use_mask, mask_tag, mask_const in ((False, "", ""), (True, "_mask", "Mask")):
+            recipes.append(
+                {
+                    "name": f"mate_gdn_prefill_full_strided{mask_tag}_ckpt_hq{q_heads}_hv{value_heads}_bf16",
+                    "constant": f"kGdnPrefillFixed{mask_const}CkptUriHq{q_heads}Hv{value_heads}",
+                    "function": "main",
+                    "kind": "gdn_prefill_ckpt",
+                    "config": {
+                        "H": value_heads,
+                        "Hg": q_heads,
+                        "DK": 128,
+                        "DV": 128,
+                        "chunk_size": 64,
+                        "scale": 128**-0.5,
+                        "use_initial_state": True,
+                        "store_final_state": True,
+                        "is_varlen": False,
+                        "is_log_space": True,
+                        "use_initial_state_mask": use_mask,
+                    },
+                    "arity": 14,
+                }
+            )
+        for seq_len in (2, 3, 4):
+            for bucket_suffix, rep_batch, bucket_const in (
+                ("", 1, ""),
+                ("_b2", 2, "B2"),
+                ("_b4", 4, "B4"),
+            ):
+                recipes.append(
+                    {
+                        "name": f"mate_gdn_mtp_checkpoint_hq{q_heads}_hv{value_heads}_bf16_t{seq_len}{bucket_suffix}",
+                        "constant": f"kGdnMtpCkptUriHq{q_heads}Hv{value_heads}T{seq_len}{bucket_const}",
+                        "function": "main",
+                        "kind": "gdn_mtp_ckpt",
+                        "config": {"Hg": q_heads, "H": value_heads, "seq_len": seq_len, "rep_batch": rep_batch},
+                        "arity": 12,
+                    }
+                )
+    for has_residual in (False, True):
+        for write_normed in (False, True):
+            r_flag = 1 if has_residual else 0
+            wn_flag = 1 if write_normed else 0
+            recipes.append(
+                {
+                    "name": f"mate_gemma_rmsnorm_fp8_h5120_r{r_flag}_wn{wn_flag}",
+                    "constant": f"kGemmaRmsNormFp8UriH5120R{r_flag}Wn{wn_flag}",
+                    "function": "main",
+                    "kind": "gemma_rmsnorm_fp8",
+                    "config": {"hidden_size": 5120, "has_residual": has_residual, "write_normed": write_normed},
+                    "arity": 7,
+                }
+            )
     recipes.append(
         {
             "name": "gemm_ops",
@@ -376,7 +485,16 @@ def _operator_recipes() -> list[dict[str, Any]]:
 
 
 OPERATOR_RECIPES = _operator_recipes()
-TILELANG_OPERATOR_KINDS = ("gdn_prefill", "gdn_kkt_fixed", "gdn_kkt_varlen", "qsa_prefill")
+TILELANG_OPERATOR_KINDS = (
+    "gdn_prefill",
+    "gdn_prefill_ckpt",
+    "gdn_kkt_fixed",
+    "gdn_kkt_varlen",
+    "gdn_decode",
+    "gdn_mtp_ckpt",
+    "gemma_rmsnorm_fp8",
+    "qsa_prefill",
+)
 
 
 def _fused_moe_recipes() -> list[dict[str, Any]]:

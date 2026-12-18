@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 
 #include "core/framework/config/execution_config.h"
+#include "core/platform/platform.h"
 #include "core/runtime/options.h"
 
 namespace xllm::runtime {
@@ -41,6 +42,11 @@ constexpr BucketRange kSpeculativeBucketRanges[] = {{1, 8, 1},
                                                     {40, 64, 4},
                                                     {72, 256, 8},
                                                     {272, INT32_MAX, 16}};
+constexpr BucketRange kMusaSpeculativeBucketRanges[] = {{1, 16, 1},
+                                                        {18, 32, 2},
+                                                        {40, 64, 4},
+                                                        {72, 256, 8},
+                                                        {272, INT32_MAX, 16}};
 
 }  // namespace
 
@@ -49,8 +55,10 @@ std::vector<int32_t> get_decode_graph_request_buckets(int32_t max_requests,
   if (max_requests <= 0) {
     return {};
   }
-  const auto& ranges =
-      speculative ? kSpeculativeBucketRanges : kDecodeBucketRanges;
+  const auto& ranges = speculative
+                           ? (Platform::is_musa() ? kMusaSpeculativeBucketRanges
+                                                  : kSpeculativeBucketRanges)
+                           : kDecodeBucketRanges;
   constexpr int32_t kInitialBucketCapacity = 64;
   std::vector<int32_t> buckets;
   buckets.reserve(std::min(max_requests, kInitialBucketCapacity));

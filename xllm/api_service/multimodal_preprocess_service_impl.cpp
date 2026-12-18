@@ -93,7 +93,11 @@ void MultimodalPreprocessServiceImpl::process_request(
     return;
   }
   const auto& serving = registered->first.serving();
-  if (request->items_size() > 8) {
+  constexpr int32_t kMaxPreprocessItems = 256;
+  const int32_t image_limit =
+      std::clamp<int32_t>(master_->get_image_limit(), 0, kMaxPreprocessItems);
+  const int32_t max_items = std::max<int32_t>(8, image_limit);
+  if (request->items_size() > max_items) {
     fail(proto::PREPROCESS_CODE_RESOURCE_EXHAUSTED,
          "Preprocess item limit exceeded");
     return;
@@ -114,8 +118,6 @@ void MultimodalPreprocessServiceImpl::process_request(
     return;
   }
 
-  const int32_t image_limit =
-      std::clamp<int32_t>(master_->get_image_limit(), 0, 8);
   if (request->request_uid().empty() ||
       request->request_uid().size() > kMaxRequestUidLength ||
       request->model_revision() != registered->first.model().model_revision() ||
@@ -223,9 +225,14 @@ void MultimodalPreprocessServiceImpl::process_request(
                   processed, mm_data, /*include_tensors=*/metadata_prompt)) {
             identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
           } else {
+            identity.mutable_items()->Reserve(mm_data->items_size());
             for (int32_t index = 0; index < mm_data->items_size(); ++index) {
-              mm_data->mutable_items(index)->set_mm_item_index(
-                  static_cast<uint32_t>(index));
+              auto* mm_item = mm_data->mutable_items(index);
+              mm_item->set_mm_item_index(static_cast<uint32_t>(index));
+              auto* result = identity.add_items();
+              result->set_mm_item_index(static_cast<uint32_t>(index));
+              *result->mutable_media_item() = *mm_item;
+              result->set_code(proto::PREPROCESS_CODE_OK);
             }
             identity.mutable_token_ids()->Add(tokens.begin(), tokens.end());
           }

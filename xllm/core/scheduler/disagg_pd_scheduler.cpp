@@ -2098,10 +2098,9 @@ bool DisaggPDScheduler::observe_prefill_instance_up_internal(
         active_it->second.revision = registration_revision;
       }
       accepted = true;
-    } else if (seed_only && !(registration_revision > 0 &&
-                              active_it->second.revision > 0 &&
-                              registration_revision >
-                                  active_it->second.revision)) {
+    } else if (seed_only &&
+               !(registration_revision > 0 && active_it->second.revision > 0 &&
+                 registration_revision > active_it->second.revision)) {
       // An initial snapshot without a strictly higher etcd revision must never
       // supersede an incarnation already observed through live traffic.
       accepted = false;
@@ -2892,6 +2891,7 @@ bool DisaggPDScheduler::decode_recv_first_generation(
         const Slice<Block> blocks =
             sequence->kv_state().blocks(block_type.value());
         size_t local_begin = 0;
+        size_t remote_begin = 0;
         if (block_type.value() == BlockType::SWA &&
             mapping.remote_ids.size() <= blocks.size()) {
           local_begin = blocks.size() - mapping.remote_ids.size();
@@ -2903,14 +2903,37 @@ bool DisaggPDScheduler::decode_recv_first_generation(
           mapping.remote_ids.erase(
               mapping.remote_ids.begin(),
               mapping.remote_ids.begin() + (local_begin - source_begin));
+        } else {
+          const size_t shared_num =
+              sequence->kv_state().prefix_cached_blocks(block_type.value());
+          if (shared_num > 0) {
+            if (shared_num > blocks.size() ||
+                (mapping.remote_ids.size() != blocks.size() &&
+                 mapping.remote_ids.size() != blocks.size() - shared_num)) {
+              LOG(ERROR) << "PULL KV shared prefix size mismatch, request_id="
+                         << req_id << ", group_id=" << mapping.group_id
+                         << ", shared_num=" << shared_num
+                         << ", local=" << blocks.size()
+                         << ", remote=" << mapping.remote_ids.size();
+              return false;
+            }
+            local_begin = shared_num;
+            remote_begin =
+                mapping.remote_ids.size() == blocks.size() ? shared_num : 0;
+          }
         }
+        std::vector<uint64_t> filtered_remote_ids;
+        filtered_remote_ids.reserve(blocks.size() - local_begin);
         mapping.local_ids.reserve(blocks.size() - local_begin);
         for (size_t index = local_begin; index < blocks.size(); ++index) {
           const Block& block = blocks[index];
-          if (block.is_valid()) {
+          const size_t remote_index = remote_begin + (index - local_begin);
+          if (block.is_valid() && remote_index < mapping.remote_ids.size()) {
             mapping.local_ids.emplace_back(static_cast<uint64_t>(block.id()));
+            filtered_remote_ids.emplace_back(mapping.remote_ids[remote_index]);
           }
         }
+        mapping.remote_ids = std::move(filtered_remote_ids);
       }
       if (mapping.local_ids.size() != mapping.remote_ids.size()) {
         LOG(ERROR) << "PULL KV mapping size mismatch, request_id=" << req_id
@@ -3198,15 +3221,14 @@ void DisaggPDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
   tbt = std::move(recent_tbt_);
 }
 
-bool DisaggPDScheduler::link_instance(
-    const std::string& instance_name,
-    const std::vector<uint64_t>& cluster_ids,
-    const std::vector<std::string>& addrs,
-    const std::vector<uint16_t>& ports,
-    const int32_t dp_size,
-    const int32_t src_kv_split_size,
-    const std::string& prefill_incarnation_id,
-    int64_t prefill_registration_revision) {
+bool DisaggPDScheduler::link_instance(const std::string& instance_name,
+                                      const std::vector<uint64_t>& cluster_ids,
+                                      const std::vector<std::string>& addrs,
+                                      const std::vector<uint16_t>& ports,
+                                      const int32_t dp_size,
+                                      const int32_t src_kv_split_size,
+                                      const std::string& prefill_incarnation_id,
+                                      int64_t prefill_registration_revision) {
   if (!prefill_incarnation_id.empty() &&
       (options_.instance_role() == InstanceRole::DECODE ||
        options_.instance_role() == InstanceRole::MIX)) {

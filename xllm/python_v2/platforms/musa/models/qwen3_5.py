@@ -22,8 +22,17 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 
-from xllm.python_v2.model_executor.forward_context import get_execution_context, record_layer_event, wait_for_layer_load
+from scripts.logger import logger
+from xllm.python_v2.model_executor.forward_context import (
+    ForwardContext,
+    get_execution_context,
+    get_forward_context,
+    record_layer_event,
+    set_forward_context,
+    wait_for_layer_load,
+)
 from xllm.python_v2.model_executor.model_input import ModelInput
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
     PlannedPagedAttentionMetadata,
@@ -38,12 +47,23 @@ from xllm.python_v2.platforms.musa.ops.attention.fa3_fp8_gate_quant import (
 from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import MusaAllReduceNorm, get_tp_all_reduce_norm
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import (
+    PcpContext,
+    build_pcp_context,
+    drain_pending_deferred_sync,
+    get_pcp_sharded_input_embedding,
+)
 from xllm.python_v2.platforms.musa.ops.embedding import HiddenParallelEmbedding
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
     MusaFP8ColumnParallelLinear,
     MusaFP8RowParallelLinear,
     MusaMixedGDNProjection,
     reserve_fp8_weight_storage,
+)
+from xllm.python_v2.platforms.musa.ops.fp8_lm_head import (
+    MusaFP8TargetLMHead,
+    get_musa_mtp_lm_head_config,
+    musa_skip_lm_head_gather,
 )
 from xllm.python_v2.platforms.musa.ops.linear import (
     ColumnParallelLinear,
@@ -139,6 +159,11 @@ class Qwen3_5Config:
     tp_rank: int = 0
     dp_size: int = 1
     dp_rank: int = 0
+    cp_size: int = 1
+    cp_rank: int = 0
+    instance_role: str = "DEFAULT"
+    enable_prefix_cache: bool = False
+    max_tokens_per_chunk_for_prefill: int = 0
     layers_to_capture: tuple[int, ...] = ()
     jev_prompt_attention: str = "causal"
     weight_quant_method: str = ""
@@ -148,8 +173,11 @@ class Qwen3_5Config:
         d = merge_text_config(config)
         if int(d.get("num_experts", d.get("n_routed_experts", 0))) > 0:
             raise NotImplementedError("This migration supports dense Qwen3.5 models only")
-        if any(int(d.get(name, 1)) != 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size", "pp_size")):
-            raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no CP or PP")
+        cp_size = int(d.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("MUSA python_v2 Qwen3.5 supports cp_size 1 or 2 only")
+        if any(int(d.get(name, 1)) != 1 for name in ("kv_split_size", "layerwise_split_size", "pp_size")):
+            raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no PP")
         quantization = d.get("quantization_config") or {}
         if not isinstance(quantization, Mapping):
             raise TypeError("quantization_config must be an object")
@@ -206,6 +234,11 @@ class Qwen3_5Config:
             tp_rank=int(d.get("tp_rank", 0)),
             dp_size=dp,
             dp_rank=int(d.get("dp_rank", 0)),
+            cp_size=cp_size,
+            cp_rank=int(d.get("cp_rank", 0)),
+            instance_role=str(d.get("instance_role", "DEFAULT")),
+            enable_prefix_cache=bool(d.get("enable_prefix_cache", False)),
+            max_tokens_per_chunk_for_prefill=int(d.get("max_tokens_per_chunk_for_prefill", 0)),
             layers_to_capture=tuple(d.get("layers_to_capture", ())),
             jev_prompt_attention=str(d.get("jev_prompt_attention", "causal")),
             weight_quant_method=quant_method,
@@ -219,10 +252,12 @@ class Qwen3_5Config:
         if (
             self.tp_size <= 0
             or self.dp_size <= 0
+            or self.cp_size not in (1, 2)
             or (not 0 <= self.tp_rank < self.tp_size)
             or (not 0 <= self.dp_rank < self.dp_size)
+            or (not 0 <= self.cp_rank < self.cp_size)
         ):
-            raise ValueError("Invalid Qwen3.5 TP/DP topology")
+            raise ValueError("Invalid Qwen3.5 TP/DP/CP topology")
         if len(self.layer_types) != self.n_layers or any(
             kind not in ("full_attention", "linear_attention") for kind in self.layer_types
         ):
@@ -446,10 +481,10 @@ class Qwen3_5Attention(nn.Module):
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
         k_head_offset: int,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         cfg = self.cfg
         mrope_section = list(cfg.rope_scaling_mrope_section) if positions.ndim == 2 else []
-        q_fp8, _ = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(
+        q_fp8, kv_fp8_packed = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(
             qkv,
             self.num_heads,
             self.num_kv_heads,
@@ -467,7 +502,7 @@ class Qwen3_5Attention(nn.Module):
             value_cache,
             metadata.slot_mapping,
         )
-        return q_fp8.view(-1, self.num_heads, self.head_dim)
+        return q_fp8.view(-1, self.num_heads, self.head_dim), kv_fp8_packed
 
     def _prepare_bf16_qkv(
         self,
@@ -617,7 +652,16 @@ class Qwen3_5Attention(nn.Module):
 
         k_head_offset = (2 * self.num_heads) if self.cfg.attn_output_gate else self.num_heads
         metadata = get_execution_context(PagedAttentionMetadata) or get_execution_context(PlannedPagedAttentionMetadata)
+        pcp_ctx = get_execution_context(PcpContext)
         key_cache, value_cache = self._resolve_layer_kv_cache(metadata)
+        if pcp_ctx is not None and key_cache is not None:
+            pcp_ctx.expect_prefix_kv(
+                self.num_kv_heads,
+                self.head_dim,
+                qkv.dtype,
+                key_cache.dtype,
+                qkv.device,
+            )
         can_musa_fused = (
             hidden.device.type == "musa" and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and qkv.shape[0] > 0
         )
@@ -625,7 +669,16 @@ class Qwen3_5Attention(nn.Module):
         if self._can_use_fp8_kv_path(qkv, positions, metadata, key_cache, value_cache, can_musa_fused):
             assert metadata is not None and key_cache is not None and value_cache is not None
             gate = qkv[:, self.q_size : 2 * self.q_size] if self.cfg.attn_output_gate else None
-            q = self._run_fp8_kv_qk_rope(qkv, positions, metadata, key_cache, value_cache, k_head_offset)
+            q, kv_fp8_packed = self._run_fp8_kv_qk_rope(qkv, positions, metadata, key_cache, value_cache, k_head_offset)
+            if pcp_ctx is not None:
+                pcp_ctx.exchange_kv_fp8(
+                    kv_fp8_packed,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    key_cache,
+                    value_cache,
+                    local_kv_written=True,
+                )
             if self._can_use_contiguous_fp8_prefill(metadata, key_cache, gate):
                 assert gate is not None
                 k_contig, v_contig = torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(
@@ -647,6 +700,17 @@ class Qwen3_5Attention(nn.Module):
             q, gate, k, v, kv_cache_written = self._prepare_bf16_qkv(
                 qkv, positions, metadata, key_cache, value_cache, k_head_offset, can_musa_fused
             )
+            if pcp_ctx is not None and key_cache is not None and value_cache is not None:
+                pcp_ctx.exchange_kv(
+                    k,
+                    v,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    key_cache,
+                    value_cache,
+                    local_kv_written=kv_cache_written,
+                )
+                kv_cache_written = True
 
         attn_output = self.attn.execute(q, k, v, self, kv_cache_written=kv_cache_written)
         return self._project_output(attn_output, gate, output)
@@ -680,6 +744,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         *,
         input_is_unreduced: bool = False,
         defer_mlp_reduce: bool = False,
+        capture_input_residual_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         wait_for_layer_load(self.layer_id)
         projection = self.self_attn.qkv_proj if self.layer_type == "full_attention" else self.linear_attn.in_proj
@@ -704,6 +769,7 @@ class Qwen3_5DecoderLayer(nn.Module):
                     norm_in.eps,
                     keep_hidden=self.layer_type == "linear_attention",
                     skip_end_barrier=True,
+                    reuse_scratch=True,
                 )
                 if normalized_hidden is not None:
                     hidden = normalized_hidden
@@ -715,6 +781,8 @@ class Qwen3_5DecoderLayer(nn.Module):
             else:
                 distributed.tp_all_reduce(hidden)
                 hidden, residual = norm_in(hidden, residual)
+            if capture_input_residual_out is not None:
+                capture_input_residual_out.copy_(residual)
         elif fused_input:
             quantized, scales, normalized_hidden, residual = self.input_layernorm.forward_quantized(
                 hidden, residual, keep_hidden=self.layer_type == "linear_attention"
@@ -749,7 +817,12 @@ class Qwen3_5DecoderLayer(nn.Module):
                 and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
             ):
                 quantized, scales, residual, _ = self._tp_norm.forward_quantized(
-                    hidden, residual, norm.weight, norm.eps, skip_end_barrier=can_defer_mlp
+                    hidden,
+                    residual,
+                    norm.weight,
+                    norm.eps,
+                    skip_end_barrier=can_defer_mlp,
+                    reuse_scratch=True,
                 )
                 mlp_quantized = True
             elif self._tp_norm.can_fuse(hidden):
@@ -759,6 +832,23 @@ class Qwen3_5DecoderLayer(nn.Module):
             else:
                 distributed.tp_all_reduce(hidden)
                 hidden, residual = norm(hidden, residual)
+        elif (
+            hidden.ndim == 2
+            and hidden.shape[0] > 0
+            and 0 < hidden.shape[1] <= 8192
+            and hidden.shape[1] % 128 == 0
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and (
+                residual is None
+                or (residual.shape == hidden.shape and residual.dtype == hidden.dtype and residual.is_contiguous())
+            )
+            and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
+        ):
+            quantized, scales, _, residual = self.post_attention_layernorm.forward_quantized(
+                hidden, residual, keep_hidden=False
+            )
+            mlp_quantized = True
         else:
             hidden, residual = self.post_attention_layernorm(hidden, residual)
 
@@ -794,46 +884,172 @@ class Qwen3_5Model(nn.Module):
             Qwen3_5DecoderLayer(cfg, i, dtype, device, self.rotary) for i in range(cfg.n_layers)
         )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self._last_pcp_selected_hidden: torch.Tensor | None = None
 
-    def forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if positions.ndim != 1 and (
-            positions.ndim != 2 or positions.shape[0] != 3 or not self.cfg.rope_scaling_mrope_section
-        ):
-            raise ValueError("Qwen3.5 mRoPE positions require [3, tokens] and three configured sections")
-        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
-        if hidden.ndim != 2 or positions.shape[-1] != hidden.shape[0]:
-            raise ValueError("Qwen3.5 positions and embeddings must share token rows")
+    def pop_last_pcp_selected_hidden(self) -> torch.Tensor | None:
+        selected = self._last_pcp_selected_hidden
+        self._last_pcp_selected_hidden = None
+        return selected
+
+    def _run_layers(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         residual = None
         captures = {layer: slot for slot, layer in enumerate(self.cfg.layers_to_capture)}
         auxiliary = hidden.new_empty(hidden.shape[0], hidden.shape[1] * len(captures)) if captures else None
         is_unreduced = False
-        defer_mlp = not captures
+        pending_capture_slot: int | None = None
         for layer_id, layer in enumerate(self.layers):
+            capture_dest = None
+            if auxiliary is not None and pending_capture_slot is not None:
+                h_dim = hidden.shape[1]
+                capture_dest = auxiliary[:, pending_capture_slot * h_dim : (pending_capture_slot + 1) * h_dim]
+                pending_capture_slot = None
             hidden, residual, is_unreduced = layer(
                 hidden,
                 residual,
                 positions,
                 input_is_unreduced=is_unreduced,
-                defer_mlp_reduce=defer_mlp,
+                defer_mlp_reduce=True,
+                capture_input_residual_out=capture_dest,
             )
             record_layer_event(layer_id)
             if auxiliary is not None and layer_id in captures:
-                torch.add(
-                    hidden,
-                    residual,
-                    out=auxiliary[:, captures[layer_id] * hidden.shape[1] : (captures[layer_id] + 1) * hidden.shape[1]],
-                )
+                if is_unreduced:
+                    pending_capture_slot = captures[layer_id]
+                else:
+                    h_dim = hidden.shape[1]
+                    torch.add(
+                        hidden,
+                        residual,
+                        out=auxiliary[:, captures[layer_id] * h_dim : (captures[layer_id] + 1) * h_dim],
+                    )
         if is_unreduced:
             tp_norm = self.layers[-1]._tp_norm if self.layers else None
             if tp_norm is not None and tp_norm.can_fuse(hidden):
-                hidden, _ = tp_norm.forward(hidden, residual, self.norm.weight, self.norm.eps, skip_end_barrier=False)
+                hidden, final_residual = tp_norm.forward(
+                    hidden, residual, self.norm.weight, self.norm.eps, skip_end_barrier=False
+                )
             else:
                 distributed.tp_all_reduce(hidden)
-                hidden, _ = self.norm(hidden, residual)
+                hidden, final_residual = self.norm(hidden, residual)
+            if auxiliary is not None and pending_capture_slot is not None:
+                h_dim = hidden.shape[1]
+                auxiliary[:, pending_capture_slot * h_dim : (pending_capture_slot + 1) * h_dim].copy_(final_residual)
         else:
             hidden, _ = self.norm(hidden, residual)
+        return hidden, auxiliary
+
+    def _get_musa_pcp_step_config(self) -> tuple[bool, bool, bool, bool, list[int]]:
+        op = getattr(torch.ops.xllm_ops, "musa_pcp_step_config", None)
+        if op is None:
+            return False, False, False, False, []
+        skip_gather, is_sharded, defer_sync, is_final, selected_idxes = op()
+        return (
+            bool(skip_gather),
+            bool(is_sharded),
+            bool(defer_sync),
+            bool(is_final),
+            [int(x) for x in selected_idxes],
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embedding: torch.Tensor | None = None,
+        *,
+        pcp_ctx: PcpContext | None = None,
+        skip_pcp_gather: bool | None = None,
+        pcp_input_is_sharded: bool | None = None,
+        defer_pcp_state_sync: bool | None = None,
+        selected_token_idxes: Sequence[int] | None = None,
+        pre_sharded_input: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if positions.ndim != 1 and (
+            positions.ndim != 2 or positions.shape[0] != 3 or not self.cfg.rope_scaling_mrope_section
+        ):
+            raise ValueError("Qwen3.5 mRoPE positions require [3, tokens] and three configured sections")
+        self._last_pcp_selected_hidden = None
+        if self.cfg.cp_size > 1 and pcp_ctx is None:
+            drain_pending_deferred_sync()
+            (
+                cfg_skip_gather,
+                cfg_is_sharded,
+                cfg_defer_sync,
+                is_final_prefill_chunk,
+                cfg_selected_idxes,
+            ) = self._get_musa_pcp_step_config()
+            if skip_pcp_gather is None:
+                skip_pcp_gather = cfg_skip_gather
+            if pcp_input_is_sharded is None:
+                pcp_input_is_sharded = cfg_is_sharded
+            if defer_pcp_state_sync is None:
+                defer_pcp_state_sync = cfg_defer_sync
+            if selected_token_idxes is None:
+                selected_token_idxes = cfg_selected_idxes
+            pcp_ctx = build_pcp_context(
+                num_rows=positions.shape[-1],
+                cp_size=self.cfg.cp_size,
+                cp_rank=self.cfg.cp_rank,
+                instance_role=self.cfg.instance_role,
+                enable_prefix_cache=self.cfg.enable_prefix_cache,
+                max_tokens_per_chunk_for_prefill=self.cfg.max_tokens_per_chunk_for_prefill,
+                paged_metadata=get_execution_context(PagedAttentionMetadata),
+                gdn_metadata=get_execution_context(GdnMetadata),
+                is_final_prefill_chunk=is_final_prefill_chunk,
+            )
+        global_rows = positions.shape[-1]
+        if not pre_sharded_input and not pcp_input_is_sharded:
+            expected_rows = input_ids.shape[0] if input_embedding is None else input_embedding.shape[0]
+            if global_rows != expected_rows:
+                raise ValueError("Qwen3.5 positions and embeddings must share token rows")
+        if input_embedding is not None and input_embedding.ndim != 2:
+            raise ValueError("Qwen3.5 embeddings must be rank-2")
+        if pcp_ctx is not None:
+            if input_embedding is None and pcp_input_is_sharded:
+                input_embedding = get_pcp_sharded_input_embedding()
+            if pre_sharded_input:
+                assert input_embedding is not None
+                hidden = input_embedding
+            elif input_embedding is None:
+                hidden = self.embed_tokens(pcp_ctx.shard_rows(input_ids, dim=0))
+            elif pcp_input_is_sharded:
+                hidden = input_embedding
+            else:
+                hidden = pcp_ctx.shard_rows(input_embedding, dim=0)
+            local_positions = pcp_ctx.shard_rows(positions, dim=-1)
+            outer_ctx = get_forward_context()
+            local_contexts = dict(outer_ctx.execution_contexts)
+            local_contexts[PagedAttentionMetadata] = pcp_ctx.local_paged_metadata
+            if pcp_ctx.local_gdn_metadata is not None:
+                local_contexts[GdnMetadata] = pcp_ctx.local_gdn_metadata
+            local_contexts[PcpContext] = pcp_ctx
+            with set_forward_context(
+                ForwardContext(
+                    execution_contexts=local_contexts,
+                    layer_synchronizer=outer_ctx.layer_synchronizer,
+                    layer_load_context=outer_ctx.layer_load_context,
+                    graph_capture_context=outer_ctx.graph_capture_context,
+                )
+            ):
+                hidden, auxiliary = self._run_layers(hidden, local_positions)
+            if skip_pcp_gather and not pcp_ctx.is_batch:
+                if selected_token_idxes:
+                    self._last_pcp_selected_hidden = pcp_ctx.gather_selected_rows(hidden, selected_token_idxes)
+                hidden = pcp_ctx.finish_state_only(hidden, defer_sync=bool(defer_pcp_state_sync))
+                if auxiliary is not None:
+                    auxiliary = pcp_ctx.gather_rows(auxiliary)
+            else:
+                hidden = pcp_ctx.finish(hidden)
+                if auxiliary is not None:
+                    auxiliary = pcp_ctx.gather_rows(auxiliary)
+            return hidden if auxiliary is None else (hidden, auxiliary)
+
+        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
+        hidden, auxiliary = self._run_layers(hidden, positions)
         return hidden if auxiliary is None else (hidden, auxiliary)
 
     @torch.no_grad()
@@ -1106,6 +1322,8 @@ class Qwen3_5ForCausalLM(PyModelBase):
             dtype=self.dtype,
             device=self.device,
         )
+        self._fp8_target_lm_head: MusaFP8TargetLMHead | None = None
+        self._identity_select_rows: int = 0
         if state_dicts is not None:
             self.load_weights(state_dicts)
 
@@ -1113,6 +1331,37 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, input_embedding)
+
+    def set_identity_select_rows(self, rows: int) -> None:
+        self._identity_select_rows = rows
+
+    def select_hidden_rows(self, hidden: torch.Tensor, selected_idxes: torch.Tensor) -> torch.Tensor:
+        cached = self.model.pop_last_pcp_selected_hidden()
+        if cached is not None and cached.shape[0] == selected_idxes.numel():
+            return cached
+        identity_rows = self._identity_select_rows
+        self._identity_select_rows = 0
+        if identity_rows > 0 and hidden.shape[0] == identity_rows and selected_idxes.numel() == identity_rows:
+            return hidden
+        idxes = selected_idxes.to(dtype=torch.long, device=hidden.device)
+        return hidden.index_select(0, idxes)
+
+    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
+        if selected_idxes is not None and selected_idxes.numel() > 0:
+            hidden = self.select_hidden_rows(hidden, selected_idxes)
+        if self._fp8_target_lm_head is not None:
+            if (
+                self.cfg.cp_size == 2
+                and self.cfg.cp_rank != 0
+                and self.cfg.tp_size == 1
+                and self.cfg.instance_role == "PREFILL"
+                and hidden.shape[0] > 0
+            ):
+                return torch.zeros((hidden.shape[0], self.cfg.vocab_size), dtype=hidden.dtype, device=hidden.device)
+            return self._fp8_target_lm_head(hidden, skip_gather=musa_skip_lm_head_gather())
+        if self.lm_head is None:
+            raise RuntimeError("LM head must be loaded or shared before computing logits")
+        return self.lm_head(hidden)
 
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if self.cfg.attention_bias:
@@ -1131,8 +1380,10 @@ class Qwen3_5ForCausalLM(PyModelBase):
             layer._tp_norm = communicator
             projection = layer.self_attn.o_proj if layer.layer_type == "full_attention" else layer.linear_attn.out_proj
             projection.reduce_results = False
-            if layer.mlp.down_proj.bias is None:
-                layer.mlp.down_proj.reduce_results = False
+            mlp = getattr(layer, "mlp", None)
+            down_proj = getattr(mlp, "down_proj", None)
+            if down_proj is not None and getattr(down_proj, "bias", None) is None:
+                down_proj.reduce_results = False
 
     def supports_unscaled_fp8_kv_cache(self) -> bool:
         return self.dtype == torch.bfloat16 and "full_attention" in self.cfg.layer_types
@@ -1176,6 +1427,8 @@ class Qwen3_5ForCausalLM(PyModelBase):
             from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import initialize_attention_cache
 
             initialize_attention_cache()
+            if self.cfg.weight_quant_method == "fp8":
+                import mate.jit.gemm_ops  # noqa: F401
             with ThreadPoolExecutor(max_workers=4) as pool:
                 jobs = [
                     pool.submit(self._precompile_attention),
@@ -1214,7 +1467,24 @@ class Qwen3_5ForCausalLM(PyModelBase):
         rows = self.cfg.vocab_size // world
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
 
-        self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+        _, _, enable_target_fp8 = get_musa_mtp_lm_head_config()
+        if (
+            enable_target_fp8
+            and not self._warmup_config.get("is_draft_engine")
+            and self.device.type == "musa"
+            and self.lm_head.weight.shape[0] % 128 == 0
+            and self.lm_head.weight.shape[1] % 128 == 0
+        ):
+            self._fp8_target_lm_head = MusaFP8TargetLMHead(self.lm_head.weight.data, tp_size=world)
+            logger.info(
+                "[MUSA_TARGET_FP8_LM_HEAD] rank=%d local_rows=%d hidden=%d topk=%d",
+                rank,
+                self.lm_head.weight.shape[0],
+                self.lm_head.weight.shape[1],
+                self._fp8_target_lm_head.rescore_top_k,
+            )
+        else:
+            self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
 
     def _precompile_fp8_gemm(self) -> None:
         from mate.jit.gemm_ops import get_gemm_ops_module

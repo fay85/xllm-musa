@@ -83,6 +83,9 @@ class CompositeBlockManager final {
   void cache_for_sequence(Sequence* seq, size_t num_tokens);
   void cache_full_blocks_for_sequence(Sequence* seq);
   void cache_blocks(BlockType type, const std::vector<Block>& blocks);
+  void publish_linear_checkpoint(
+      Sequence* seq,
+      std::vector<BlockTransferInfo>* swap_transfers);
 
   const LeafMap& leaf_entries() const { return leaves_; }
 
@@ -96,6 +99,8 @@ class CompositeBlockManager final {
 
   // RL sleep/wakeup: fan out to every leaf (non-prefix leaves are a no-op).
   void reset_prefix_cache();
+
+  void flush_pending_linear_checkpoints();
 
   // Stats are normalized to the composite's base scheduler block size.
   size_t num_blocks_in_prefix_cache() const;

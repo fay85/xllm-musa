@@ -43,6 +43,8 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:mlu_graph_planner.h>
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.h>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.h>
+    musa/gdn_singlepass_runtime.h
+    musa_mtp_helpers.h
     py_executor_impl.h
     py_runtime_module.h
     py_multimodal_executor.h
@@ -88,6 +90,8 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:mlu_graph_planner.cpp>
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.cpp>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.cpp>
+    musa/gdn_singlepass_runtime.cpp
+    musa_mtp_helpers.cpp
     py_executor_impl.cpp
     py_runtime_module.cpp
     py_multimodal_executor.cpp
@@ -174,6 +178,7 @@ cc_library(
     $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_MLU}>::triton_jit>
+    $<$<BOOL:${USE_MUSA}>:cuda_kernels>
     $<$<BOOL:${USE_MUSA}>:torch_musa>
     $<$<BOOL:${USE_DCU}>:hip::host>
 )

@@ -65,6 +65,7 @@ def _runtime_distributed_groups(config: dict[str, object]) -> dict[str, object]:
     accessors = (
         ("tp", lambda: legacy_distributed.tp_group(device)),
         ("dp", lambda: named_group("dp", device)),
+        ("cp", lambda: named_group("cp", device)),
     )
     groups: dict[str, object] = {}
     for name, accessor in accessors:

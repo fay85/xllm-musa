@@ -18,6 +18,8 @@ import importlib.metadata
 import inspect
 import json
 import os
+import sys
+import threading
 from functools import cache
 from pathlib import Path
 
@@ -65,14 +67,45 @@ def reshape_paged_cache(
     torch.ops.xllm_ops.reshape_paged_cache(slot_mapping, keys, values, key_cache, value_cache)
 
 
+_MISSING_FLASH_ATTN = False
+_CACHED_FA3_BACKEND: object | None = None
+_FA3_BACKEND_LOCK = threading.Lock()
+
+
 def import_fa3_backend():
-    try:
-        import flash_attn_interface as fa3_backend
-    except ModuleNotFoundError as exc:
-        if exc.name != "flash_attn_interface":
-            raise
+    global _MISSING_FLASH_ATTN, _CACHED_FA3_BACKEND
+    cached = _CACHED_FA3_BACKEND
+    if cached is not None and sys.modules.get("flash_attn_interface") is cached:
+        return cached
+    with _FA3_BACKEND_LOCK:
+        if "flash_attn_interface" in sys.modules and sys.modules["flash_attn_interface"] is None:
+            mod = sys.modules.get("mate.mha_interface")
+            if mod is not None:
+                return mod
+            from mate import mha_interface as fa3_backend
+
+            return fa3_backend
+        if not _MISSING_FLASH_ATTN:
+            try:
+                import flash_attn_interface as fa3_backend
+
+                _CACHED_FA3_BACKEND = fa3_backend
+                return fa3_backend
+            except ModuleNotFoundError as exc:
+                if exc.name != "flash_attn_interface":
+                    raise
+                _MISSING_FLASH_ATTN = True
+        mod = sys.modules.get("mate.mha_interface")
+        if mod is not None:
+            return mod
         from mate import mha_interface as fa3_backend
-    return fa3_backend
+
+        return fa3_backend
+
+
+@cache
+def _scheduler_metadata_param_names(fn: object) -> frozenset[str]:
+    return frozenset(inspect.signature(fn).parameters)
 
 
 def get_fa3_scheduler_metadata(
@@ -91,9 +124,39 @@ def get_fa3_scheduler_metadata(
     num_splits: int,
     cu_seqlens_q: torch.Tensor | None = None,
     window_size: tuple[int, int] | None = None,
+    pack_gqa: bool | None = None,
 ) -> torch.Tensor:
-    get_scheduler_metadata = import_fa3_backend().get_scheduler_metadata
-    params = inspect.signature(get_scheduler_metadata).parameters
+    backend = import_fa3_backend()
+    jit_fn = getattr(backend, "jit_fmha_get_metadata", None)
+    if jit_fn is not None and window_size is None:
+        seqused_k = kv_seq_lens if kv_seq_lens.is_contiguous() else kv_seq_lens.contiguous()
+        return jit_fn(
+            batch_size=batch_size,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            max_seqlen_k_new=0,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            headdim=headdim,
+            headdim_v=headdim_v,
+            qkv_dtype=qkv_dtype,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=None,
+            seqused_q=None,
+            seqused_k=seqused_k,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=-1,
+            attention_chunk=0,
+            leftpad_k=None,
+            num_splits=num_splits,
+            packgqa=pack_gqa,
+            has_qv=False,
+            mp_margin=0,
+            cu_seqlens_k_new=None,
+        )
+    get_scheduler_metadata = backend.get_scheduler_metadata
+    params = _scheduler_metadata_param_names(get_scheduler_metadata)
     kwargs: dict[str, object] = {
         "batch_size": batch_size,
         "max_seqlen_q": max_seqlen_q,
@@ -115,7 +178,15 @@ def get_fa3_scheduler_metadata(
         kwargs["cu_seqlens_q"] = cu_seqlens_q
     if window_size is not None:
         kwargs["window_size"] = window_size
+    if pack_gqa is not None and "pack_gqa" in params:
+        kwargs["pack_gqa"] = pack_gqa
     return get_scheduler_metadata(**kwargs)
+
+
+def fp8_decode_fa3_params(batch_size: int) -> tuple[bool, int]:
+    """Return (pack_gqa, num_splits) tuned for MUSA q=1 FP8 decode."""
+    del batch_size
+    return True, 0
 
 
 def prepare_paged_decode_scheduler(
@@ -126,7 +197,14 @@ def prepare_paged_decode_scheduler(
     page_size: int,
     *,
     kv_dtype: torch.dtype | None = None,
+    pack_gqa: bool | None = None,
+    num_splits: int | None = None,
 ) -> torch.Tensor:
+    resolved_dtype = q.dtype if kv_dtype is None else kv_dtype
+    if resolved_dtype == torch.float8_e4m3fn and pack_gqa is None and num_splits is None:
+        pack_gqa, num_splits = fp8_decode_fa3_params(q.shape[0])
+    elif num_splits is None:
+        num_splits = 0
     return get_fa3_scheduler_metadata(
         batch_size=q.shape[0],
         max_seqlen_q=1,
@@ -136,10 +214,11 @@ def prepare_paged_decode_scheduler(
         headdim=q.shape[2],
         headdim_v=q.shape[2],
         kv_seq_lens=kv_seq_lens,
-        qkv_dtype=q.dtype if kv_dtype is None else kv_dtype,
+        qkv_dtype=resolved_dtype,
         page_size=page_size,
         causal=True,
-        num_splits=0,
+        num_splits=num_splits,
+        pack_gqa=pack_gqa,
     )
 
 
@@ -151,9 +230,19 @@ def paged_decode_attention(
     block_table: torch.Tensor,
     scale: float,
     scheduler_metadata: torch.Tensor | None = None,
+    *,
+    pack_gqa: bool | None = None,
+    num_splits: int | None = None,
 ) -> torch.Tensor:
     flash_attn_with_kvcache = import_fa3_backend().flash_attn_with_kvcache
-
+    if key_cache.dtype == torch.float8_e4m3fn and pack_gqa is None and num_splits is None:
+        pack_gqa, fp8_splits = fp8_decode_fa3_params(q.shape[0])
+        num_splits = fp8_splits if scheduler_metadata is not None else 1
+    elif num_splits is None:
+        num_splits = 0 if scheduler_metadata is not None else 1
+    kwargs: dict[str, object] = {}
+    if pack_gqa is not None:
+        kwargs["pack_gqa"] = pack_gqa
     return flash_attn_with_kvcache(
         prepare_paged_query(q, key_cache.dtype).unsqueeze(1),
         key_cache,
@@ -162,8 +251,9 @@ def paged_decode_attention(
         page_table=block_table,
         softmax_scale=scale,
         causal=True,
-        num_splits=0 if scheduler_metadata is not None else 1,
+        num_splits=num_splits,
         scheduler_metadata=scheduler_metadata,
+        **kwargs,
     ).squeeze(1)
 
 

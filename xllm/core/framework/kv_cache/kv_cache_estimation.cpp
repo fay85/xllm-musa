@@ -31,6 +31,7 @@ limitations under the License.
 #include "framework/kv_cache/deepseek_v4_cache_layout.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/kv_cache/musa/gdn_ckpt_estimation.h"
 #include "framework/model/model_args.h"
 #include "util/pretty_print.h"
 #include "util/tensor_helper.h"
@@ -692,35 +693,42 @@ void init_standard_counts(const ModelArgs& model_args,
         << "including " << kPaddingLinearStateBlocks << " padding slots.";
   }
 #endif
-  int64_t num_linear_state_blocks =
-      calculate_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
-                                    total_state_bytes,
-                                    full_cache_block_size_in_bytes,
-                                    effective_max_linear_state_cache_slots);
-  // Decode with prefix cache asks for ceil(1.5 * max_seqs_per_batch) live
-  // slots. Keep that request only when it is smaller than the proportional
-  // share of the KV cache; a large batch must not outgrow the ratio.
-  if (auto_linear_state_slots &&
-      options.instance_role == InstanceRole::DECODE &&
-      options.enable_prefix_cache && options.max_seqs_per_batch > 0 &&
-      total_state_bytes > 0) {
-    const int64_t ratio_blocks =
-        proportional_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
-                                         total_state_bytes,
-                                         full_cache_block_size_in_bytes);
-    num_linear_state_blocks = std::min(num_linear_state_blocks, ratio_blocks);
-  }
+  if (!Platform::is_musa() ||
+      !musa::try_init_gdn_int8_checkpoint_counts(model_args,
+                                                 options,
+                                                 total_state_bytes,
+                                                 full_cache_block_size_in_bytes,
+                                                 kv_cache_cap)) {
+    int64_t num_linear_state_blocks =
+        calculate_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
+                                      total_state_bytes,
+                                      full_cache_block_size_in_bytes,
+                                      effective_max_linear_state_cache_slots);
+    // Decode with prefix cache asks for ceil(1.5 * max_seqs_per_batch) live
+    // slots. Keep that request only when it is smaller than the proportional
+    // share of the KV cache; a large batch must not outgrow the ratio.
+    if (auto_linear_state_slots &&
+        options.instance_role == InstanceRole::DECODE &&
+        options.enable_prefix_cache && options.max_seqs_per_batch > 0 &&
+        total_state_bytes > 0) {
+      const int64_t ratio_blocks =
+          proportional_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
+                                           total_state_bytes,
+                                           full_cache_block_size_in_bytes);
+      num_linear_state_blocks = std::min(num_linear_state_blocks, ratio_blocks);
+    }
 #if defined(USE_NPU)
-  if (is_qwen3_5_target_model_type(model_args.model_type()) &&
-      kv_cache_cap->num_linear_attention_layers() > 0) {
-    constexpr int64_t kMegaGdnMaxLinearStateBlocks = 1024;
-    num_linear_state_blocks =
-        std::min(num_linear_state_blocks, kMegaGdnMaxLinearStateBlocks);
-  }
+    if (is_qwen3_5_target_model_type(model_args.model_type()) &&
+        kv_cache_cap->num_linear_attention_layers() > 0) {
+      constexpr int64_t kMegaGdnMaxLinearStateBlocks = 1024;
+      num_linear_state_blocks =
+          std::min(num_linear_state_blocks, kMegaGdnMaxLinearStateBlocks);
+    }
 #endif
-  kv_cache_cap->num_linear_state_blocks(num_linear_state_blocks);
-  kv_cache_cap->linear_cache_size_in_bytes(
-      kv_cache_cap->num_linear_state_blocks() * total_state_bytes);
+    kv_cache_cap->num_linear_state_blocks(num_linear_state_blocks);
+    kv_cache_cap->linear_cache_size_in_bytes(
+        kv_cache_cap->num_linear_state_blocks() * total_state_bytes);
+  }
   const int64_t available_full_cache_size_in_bytes =
       kv_cache_cap->cache_size_in_bytes() -
       kv_cache_cap->linear_cache_size_in_bytes();

@@ -17,6 +17,11 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <utility>
+
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 
@@ -47,16 +52,41 @@ SampleOutput run_rejection_sampling(
 
 namespace spec_verify {
 
+namespace {
+
+torch::Tensor cached_verify_arange(const int32_t total_num_val_tokens,
+                                   const torch::Device& device) {
+  if (total_num_val_tokens <= 0) {
+    return torch::empty({0},
+                        torch::dtype(/*dtype=*/torch::kLong).device(device));
+  }
+  static std::mutex cache_mutex;
+  static std::map<std::pair<c10::DeviceType, c10::DeviceIndex>, torch::Tensor>
+      cache;
+  const std::pair<c10::DeviceType, c10::DeviceIndex> key{device.type(),
+                                                         device.index()};
+  std::lock_guard<std::mutex> lock(cache_mutex);
+  auto& cached = cache[key];
+  if (!cached.defined() || cached.numel() < total_num_val_tokens) {
+    const int64_t capacity =
+        std::max<int64_t>(total_num_val_tokens, /*min_capacity=*/512);
+    cached = torch::arange(capacity,
+                           torch::dtype(/*dtype=*/torch::kLong).device(device));
+  }
+  return cached.narrow(/*dim=*/0, /*start=*/0, /*length=*/total_num_val_tokens);
+}
+
+}  // namespace
+
 void expand_verify_sampling_params(SamplingParameters& sampling_params,
                                    const int32_t num_val_tokens,
                                    const int32_t total_num_val_tokens,
                                    const torch::Device& device,
                                    bool repeat_unique_history) {
-  // Build indices on-device to avoid a CPU construction and host-to-device
-  // copy on every validation step.
+  // Reuse a cached contiguous on-device arange slice to avoid per-step arange
+  // kernel launches and host-to-device setup during verify preparation.
   sampling_params.selected_token_idxes =
-      torch::arange(total_num_val_tokens,
-                    torch::dtype(/*dtype=*/torch::kLong).device(device));
+      cached_verify_arange(total_num_val_tokens, device);
   sampling_params.sample_idxes = sampling_params.selected_token_idxes;
 
   const auto repeat = [num_val_tokens](torch::Tensor& tensor) {

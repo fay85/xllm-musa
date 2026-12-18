@@ -16,6 +16,9 @@ limitations under the License.
 
 #pragma once
 
+#include <atomic>
+#include <cstddef>
+
 #include "tokenizer.h"
 #include "tokenizer_args.h"
 #include "tokenizers/tokenizers.h"
@@ -49,9 +52,12 @@ class FastTokenizer : public Tokenizer {
   std::unique_ptr<Tokenizer> clone() const override;
 
  private:
+  FastTokenizer(const TokenizerArgs& tokenizer_args, size_t cached_vocab_size);
+
   TokenizerArgs tokenizer_args_;
   bool byte_level_decoder_ = false;
   TokenizerHandle handle_ = nullptr;
+  mutable std::atomic<size_t> vocab_size_{0};
 };
 
 }  // namespace xllm

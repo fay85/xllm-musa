@@ -51,7 +51,11 @@ class MtpDraftStage(nn.Module):
         return inputs.input_embedding is not None and self._model().can_execute_graph(inputs)
 
     def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
-        head = self._model().lm_head
+        model = self._model()
+        compact_tokens = model.try_compact_greedy_tokens(hidden)
+        if compact_tokens is not None:
+            return compact_tokens
+        head = model.lm_head
         logits = torch.nn.functional.linear(hidden, head.weight, head.bias)
         return tp_argmax(logits, head.tp_size)
 
@@ -63,7 +67,6 @@ class MtpDraftStage(nn.Module):
         if draft is None or draft.selected_rows is None or metadata is None or input_embedding is None:
             raise ValueError("Recursive MTP requires row selection, paged attention and carried hidden states")
         model = self._model()
-        valid = draft.selected_rows >= 0
         selected = draft.selected_rows.clamp_min(0)
         hidden = model.model(input_ids, positions, input_embedding).index_select(0, selected)
         tokens = self._greedy(hidden)
@@ -72,6 +75,12 @@ class MtpDraftStage(nn.Module):
         table = metadata.block_table.index_select(0, selected)
         page_size = next(iter(metadata.caches.values()))[0].shape[1]
         context = get_forward_context()
+        valid = None if metadata.draft_step_slot_mappings else (draft.selected_rows >= 0)
+        step_cu_seqlens = (
+            metadata.cu_seqlens[: tokens.numel() + 1]
+            if (metadata.is_graph and metadata.cu_seqlens.numel() >= tokens.numel() + 1)
+            else torch.arange(tokens.numel() + 1, device=input_ids.device, dtype=torch.int32)
+        )
         for step in range(1, draft.num_steps):
             # Persistent lengths are the tensor the step's scheduler was built from.
             # Eager draft steps still derive them here.
@@ -79,8 +88,13 @@ class MtpDraftStage(nn.Module):
                 lengths = metadata.draft_step_lengths[step - 1]
             else:
                 lengths = mtp_step_kv_lengths(metadata.kv_seq_lens, draft.selected_rows, step)
-            cache_positions = lengths - 1
-            blocks = table.gather(1, (cache_positions // page_size).long()[:, None]).flatten()
+            if metadata.draft_step_slot_mappings:
+                step_slot_mapping = metadata.draft_step_slot_mappings[step - 1]
+            else:
+                assert valid is not None
+                cache_positions = lengths - 1
+                blocks = table.gather(1, (cache_positions // page_size).long()[:, None]).flatten()
+                step_slot_mapping = torch.where(valid, blocks * page_size + cache_positions % page_size, -1).int()
             host_lengths = (
                 tuple(int(value) for value in lengths.tolist())
                 if input_ids.device.type == "cpu"
@@ -91,10 +105,10 @@ class MtpDraftStage(nn.Module):
                 step_scheduler = metadata.draft_step_schedulers[step - 1]
             later = replace(
                 metadata,
-                slot_mapping=torch.where(valid, blocks * page_size + cache_positions % page_size, -1).int(),
+                slot_mapping=step_slot_mapping,
                 kv_seq_lens=lengths,
                 block_table=table,
-                cu_seqlens=torch.arange(tokens.numel() + 1, device=input_ids.device, dtype=torch.int32),
+                cu_seqlens=step_cu_seqlens,
                 query_lengths=(1,) * tokens.numel(),
                 kv_lengths=host_lengths,
                 max_query_len=1,

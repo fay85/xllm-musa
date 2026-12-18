@@ -82,7 +82,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
                         const SamplingParameters& verify_sampling_params,
                         const std::vector<ForwardOutput>& draft_outputs,
                         ForwardOutput& target_output,
-                        const std::vector<uint8_t>& invalid_draft);
+                        const std::vector<uint8_t>& invalid_draft,
+                        bool* used_sharded_argmax = nullptr);
 
   // Hook for algorithm-specific draft output post-processing during decode.
 
@@ -97,8 +98,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const KVCacheShape& target_kv_cache_shape) const override;
 
   // prepare inputs for draft model at Prefill phase.
-  void prepare_prefill_inputs(const ForwardInput& inputs,
-                              ForwardInput& prefill_inputs);
+  void prepare_prefill_inputs(
+      const ForwardInput& inputs,
+      ForwardInput& prefill_inputs,
+      std::vector<int64_t>* placeholder_positions = nullptr);
   void prepare_draft_sampling(SamplingParameters& sampling_params) const;
   bool supports_expanded_spec_verify() const;
   bool supports_explicit_spec_verify_replay_update() const;
@@ -254,6 +257,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // before control returns to the scheduler.  The following scheduler turn
   // consumes this output and only submits draft steps 1..N-1.
   PendingDraftContext pending_draft_context_;
+  // Prefill draft input saved after the target token is published.
+  std::optional<ForwardInput> pending_prefill_draft_input_;
 
   // Classified once when the corresponding models are loaded. Decode-path
   // decisions only read these closed policies.
@@ -286,5 +291,9 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   torch::Tensor mtp_validate_greedy_indices_;
   torch::Tensor mtp_validate_greedy_do_sample_;
 #endif
+
+  Stream& aux_prepare_stream() const {
+    return Platform::is_musa() ? *compute_stream_ : *prepare_stream_;
+  }
 };
 }  // namespace xllm
