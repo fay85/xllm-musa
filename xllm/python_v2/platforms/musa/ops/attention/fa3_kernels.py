@@ -25,6 +25,8 @@ import torch
 
 from scripts.logger import logger
 
+SINGLE_SPLIT_DECODE_MAX_LEN = 512
+
 
 @cache
 def initialize_attention_cache() -> None:

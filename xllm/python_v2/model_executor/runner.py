@@ -110,7 +110,8 @@ class Runner:
         ):
             return
         captured = set(getattr(self.graph_runner, "captured_token_capacities", ()))
-        missing = set(self.config.graph_capture_sizes) - captured
+        required = getattr(self.graph_runner, "required_token_capacities", self.config.graph_capture_sizes)
+        missing = set(required) - captured
         if missing:
             raise RuntimeError(
                 "Graph warmup did not cover configured capture sizes: "

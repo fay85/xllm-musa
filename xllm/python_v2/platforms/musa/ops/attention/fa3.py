@@ -77,7 +77,7 @@ class PagedFA3Kernel:
         geometry = (layer.num_heads, layer.num_kv_heads, layer.head_dim, key_cache.dtype, layer.causal, window)
         if not metadata.is_prefill and metadata.max_query_len == 1 and layer.causal and window == (-1, -1):
             scheduler = metadata.graph_scheduler if metadata.is_graph else None
-            if not metadata.is_graph and metadata.max_seq_len > 512:
+            if not metadata.is_graph and metadata.max_seq_len > kernels.SINGLE_SPLIT_DECODE_MAX_LEN:
                 if geometry not in metadata.schedulers:
                     metadata.schedulers[geometry] = kernels.prepare_paged_decode_scheduler(
                         q,

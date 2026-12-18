@@ -66,8 +66,10 @@ def _builder() -> PagedAttentionMetadataBuilder:
 
     seen: list[int] = []
 
-    def fake_scheduler(requests: int, kv_seq_lens: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        del requests, cu_seqlens
+    def fake_scheduler(
+        requests: int, kv_seq_lens: torch.Tensor, cu_seqlens: torch.Tensor, max_seq_len: int | None = None
+    ) -> torch.Tensor:
+        del requests, cu_seqlens, max_seq_len
         seen.append(kv_seq_lens.data_ptr())
         return kv_seq_lens.detach().to(torch.int32).clone()
 

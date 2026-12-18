@@ -226,6 +226,9 @@ class MusaExecutor:
             1, min(self._warmup_tokens, (int(config["max_seqs_per_batch"]) + dp_size - 1) // dp_size)
         )
         if self._graph_enabled:
+            # Defaults describe possible buckets. The engine may dispatch fewer
+            # warmups after measuring available KV and recurrent-state slots.
+            config["graph_capture_sizes_inferred"] = not config.get("graph_capture_sizes")
             config["graph_capture_sizes"] = decode_graph_capture_sizes(config, query_width)
         graph_capture_sizes = tuple(int(size) for size in config.get("graph_capture_sizes", ()))
         self._warmup_batch_sizes = tuple(

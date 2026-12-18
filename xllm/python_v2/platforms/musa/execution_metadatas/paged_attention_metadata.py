@@ -26,7 +26,10 @@ from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import
     mtp_draft_selection,
     mtp_step_kv_lengths,
 )
-from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import get_fa3_scheduler_metadata
+from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import (
+    SINGLE_SPLIT_DECODE_MAX_LEN,
+    get_fa3_scheduler_metadata,
+)
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
@@ -205,6 +208,7 @@ class PagedAttentionMetadataBuilder:
         requests: int,
         kv_seq_lens: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        max_seq_len: int | None = None,
     ) -> torch.Tensor | None:
         if (
             not _is_graph_scheduler_device(kv_seq_lens.device)
@@ -216,12 +220,13 @@ class PagedAttentionMetadataBuilder:
 
         kv_heads, head_dim = self._geometry
         width = self._query_width
-        # max_seqlen_k stays at the model length so the captured tensor keeps
-        # one shape. Live lengths are cache_seqlens, which are copied in place.
+        # Allocate for the model limit, then plan each replay with the same
+        # KV length and split policy as eager. Splits affect BF16 reductions.
+        single_split = width == 1 and max_seq_len is not None and max_seq_len <= SINGLE_SPLIT_DECODE_MAX_LEN
         return get_fa3_scheduler_metadata(
             batch_size=requests,
             max_seqlen_q=width,
-            max_seqlen_k=max(self._max_model_len, width),
+            max_seqlen_k=max(max_seq_len or self._max_model_len, width),
             num_heads_q=self._num_heads,
             num_heads_kv=kv_heads,
             headdim=head_dim,
@@ -231,7 +236,7 @@ class PagedAttentionMetadataBuilder:
             cu_seqlens_q=cu_seqlens if width > 1 else None,
             page_size=self._page_size,
             causal=True,
-            num_splits=0,
+            num_splits=1 if single_split else 0,
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
@@ -298,9 +303,10 @@ class PagedAttentionMetadataBuilder:
                 capacity_reqs,
                 persistent_metadata.kv_seq_lens,
                 persistent_metadata.cu_seqlens,
+                max_seq_len=current.max_seq_len,
             )
             if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
-                raise ValueError("FA3 graph scheduler shape changed; max_seqlen_k stays at the model length")
+                raise ValueError("FA3 graph scheduler shape changed during replay")
             persistent_metadata.graph_scheduler.copy_(fresh)
         if persistent_metadata.draft_step_schedulers:
             self._refresh_draft_step_schedulers(persistent_metadata, input_batch)

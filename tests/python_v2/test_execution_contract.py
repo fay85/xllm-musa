@@ -408,6 +408,78 @@ def test_configured_graph_capture_requires_all_buckets() -> None:
         pipeline.warmup((_inputs(requests=1, width=1), _inputs(requests=2, width=1)))
 
 
+def test_musa_independent_dp_uses_local_graph_without_peers() -> None:
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    config = RunnerConfig(
+        torch.device("cpu"),
+        {"dp_size": 4, "dp_rank": 1, "independent_dp": True},
+        enable_graph=True,
+        max_seqs_per_batch=8,
+        graph_capture_sizes=(1, 2),
+    )
+    runner = Runner(_Model(), (_MaskBuilder(),), config, MusaRunnerBackendFactory(_capture))
+    inputs = replace(
+        _inputs(1, width=1),
+        metadata=None,
+        dp_context=DpExecutionContext((0, 1, 0, 0), (False, True, False, False)),
+    )
+    prefill = replace(inputs, input_batch=replace(inputs.input_batch, is_prefilling=(True,)))
+    runner.warmup(prefill)
+    assert runner.execution_mode == "eager"
+    runner.warmup(inputs)
+    assert runner.last_graph_rows == 1
+    mixed = replace(inputs, dp_context=DpExecutionContext((0, 1, 8, 0), (False, True, False, False)))
+    torch.testing.assert_close(runner.execute(mixed), inputs.input_ids + inputs.positions)
+    assert runner.execution_mode == "graph" and runner.last_graph_rows == 1
+    runner.execute(replace(mixed, dp_context=DpExecutionContext((0, 1, 8, 0), (False,) * 4)))
+    assert runner.execution_mode == "eager"
+
+
+def test_musa_coupled_dp_uses_group_shape_and_honors_peer_veto(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.ops.distributed import communication
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    peer_ready = True
+    monkeypatch.setattr(communication, "dp_all_true", lambda value, **kwargs: value and peer_ready)
+    config = RunnerConfig(
+        torch.device("cpu"),
+        {"dp_size": 2, "dp_rank": 0, "ep_size": 2},
+        enable_graph=True,
+        max_seqs_per_batch=4,
+    )
+    runner = Runner(_Model(), (_MaskBuilder(),), config, MusaRunnerBackendFactory(_capture))
+    inputs = replace(_inputs(1, width=1), metadata=None, dp_context=DpExecutionContext((1, 2), (True, True)))
+    runner.warmup(inputs)
+    assert runner.last_graph_rows == 2
+    peer_ready = False
+    torch.testing.assert_close(runner.execute(inputs), inputs.input_ids + inputs.positions)
+    assert runner.execution_mode == "eager"
+
+
+def test_musa_partial_warmup_validates_dispatched_buckets_and_explicit_sizes() -> None:
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    config = RunnerConfig(
+        torch.device("cpu"),
+        {"graph_capture_sizes_inferred": True},
+        enable_graph=True,
+        max_seqs_per_batch=4,
+        graph_capture_sizes=(1, 2, 4),
+    )
+    pipeline = SingleModelExecutionPipeline(_Model(), (_MaskBuilder(),), config, MusaRunnerBackendFactory(_capture))
+    warmup = (_inputs(1, width=1), _inputs(2, width=1))
+    pipeline.warmup(warmup)
+    for size, mode in ((2, "graph"), (3, "eager")):
+        inputs = _inputs(size, width=1, offset=3)
+        torch.testing.assert_close(pipeline.execute(inputs), inputs.input_ids + inputs.positions)
+        assert pipeline.runner.execution_mode == mode
+    explicit = replace(config, model_config={})
+    strict = SingleModelExecutionPipeline(_Model(), (_MaskBuilder(),), explicit, MusaRunnerBackendFactory(_capture))
+    with pytest.raises(RuntimeError, match=r"missing=\[4\]"):
+        strict.warmup(warmup)
+
+
 def test_unwarmed_graph_execution_falls_back_to_eager() -> None:
     model = _Model()
     runner = Runner(

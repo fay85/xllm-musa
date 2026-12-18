@@ -271,10 +271,9 @@ void WorkerService::step(
         auto copy_output_to_host = [&]() {
           // only driver worker (rank=0) need to fill this
           // [num_seq, ..., embed_dim] FloatTensor
-          embeddings =
-              safe_to(sample_output.embeddings,
-                      torch::dtype(torch::kFloat32).device(torch::kCPU),
-                      /*non_blocking=*/true);
+          embeddings = safe_to(sample_output.embeddings,
+                               torch::kCPU,
+                               /*non_blocking=*/true);
 
           mm_embeddings.clear();
           mm_embeddings.reserve(sample_output.mm_embeddings.size());
@@ -338,10 +337,9 @@ void WorkerService::step(
                                  torch::kCPU,
                                  /*non_blocking=*/true);
             // [num_seq]
-            out_logprobs =
-                safe_to(beam_search_output.out_logprobs,
-                        torch::dtype(torch::kFloat32).device(torch::kCPU),
-                        /*non_blocking=*/true);
+            out_logprobs = safe_to(beam_search_output.out_logprobs,
+                                   torch::kCPU,
+                                   /*non_blocking=*/true);
           }
         };
         if (use_default_stream) {
@@ -355,6 +353,9 @@ void WorkerService::step(
                                     : stream_->synchronize();
         CHECK_EQ(sync_status, 0)
             << "Failed to synchronize the forward result stream";
+        // Cast to float32 only after D2H DMA completes on host buffers.
+        embeddings = safe_to(embeddings, torch::kFloat32);
+        out_logprobs = safe_to(out_logprobs, torch::kFloat32);
         speculative_token_stats = record_speculative_metrics_from_output(
             forward_outputs.value(), next_tokens);
       }
@@ -1012,9 +1013,6 @@ void WorkerService::GetLastStepResult(
             embeddings = safe_to(sample_output.embeddings,
                                  torch::kCPU,
                                  /*non_blocking=*/true);
-            embeddings = safe_to(embeddings,
-                                 torch::kFloat32,
-                                 /*non_blocking=*/true);
 
             dit_images.reserve(
                 forward_output.dit_forward_output.tensors.size());
@@ -1056,10 +1054,9 @@ void WorkerService::GetLastStepResult(
                                    torch::kCPU,
                                    /*non_blocking=*/true);
               // [num_seq]
-              out_logprobs =
-                  safe_to(beam_search_output.out_logprobs,
-                          torch::dtype(torch::kFloat32).device(torch::kCPU),
-                          /*non_blocking=*/true);
+              out_logprobs = safe_to(beam_search_output.out_logprobs,
+                                     torch::kCPU,
+                                     /*non_blocking=*/true);
             }
           };
 
@@ -1076,6 +1073,9 @@ void WorkerService::GetLastStepResult(
                                       : stream_->synchronize();
           CHECK_EQ(sync_status, 0)
               << "Failed to synchronize the last step result stream";
+          // Cast to float32 only after D2H DMA completes on host buffers.
+          embeddings = safe_to(embeddings, torch::kFloat32);
+          out_logprobs = safe_to(out_logprobs, torch::kFloat32);
 #if defined(USE_NPU)
           if (!use_default_stream) {
             DeviceMonitor::get_instance().update_active_activation_memory(

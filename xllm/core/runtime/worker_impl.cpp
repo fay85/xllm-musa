@@ -1869,10 +1869,10 @@ bool skip_dense_idle_forward(const ParallelArgs& parallel_args,
                              const ModelArgs& model_args,
                              bool is_graph_warmup) {
 #if defined(USE_MUSA)
-  return !is_graph_warmup && parallel_args.ep_size() <= 1 &&
-         model_args.n_routed_experts() == 0 &&
-         parallel_args.mapping_data().empty() &&
-         !EPLBConfig::get_instance().enable_eplb();
+  return !is_graph_warmup && parallel_state::supports_independent_dense_dp(
+                                 parallel_args,
+                                 model_args.n_routed_experts(),
+                                 EPLBConfig::get_instance().enable_eplb());
 #else
   (void)parallel_args;
   (void)model_args;

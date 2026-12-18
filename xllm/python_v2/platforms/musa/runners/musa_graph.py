@@ -180,7 +180,17 @@ class MusaGraphRunner:
         self._dp_rank = int(config.model_config.get("dp_rank", 0))
         if self._dp_size <= 0 or not 0 <= self._dp_rank < self._dp_size:
             raise ValueError("Invalid MUSA graph DP topology")
+        # The worker may skip idle dense replicas entirely, so even a negative
+        # graph decision must not wait for those ranks.
+        self._independent_dp = self._dp_size > 1 and bool(config.model_config.get("independent_dp", False))
+        self._warmup_rows: set[int] = set()
         self.last_graph_rows: int | None = None
+
+    @property
+    def required_token_capacities(self) -> tuple[int, ...]:
+        if self.config.model_config.get("graph_capture_sizes_inferred", False):
+            return tuple(sorted(self._warmup_rows))
+        return self.config.graph_capture_sizes
 
     @property
     def captured_token_capacities(self) -> tuple[int, ...]:
@@ -189,7 +199,7 @@ class MusaGraphRunner:
     def _agree(self, value: bool) -> bool:
         return (
             value
-            if self._dp_size == 1
+            if self._dp_size == 1 or self._independent_dp
             else distributed.dp_all_true(value, device=self.config.device, world_size=self._dp_size)
         )
 
@@ -204,7 +214,7 @@ class MusaGraphRunner:
             return None
         if any(count < 0 for count in context.token_counts):
             return None
-        return max(context.token_counts)
+        return rows if self._independent_dp else max(context.token_counts)
 
     def _execution_rows(self, inputs: ModelInput) -> int:
         rows = self._dp_rows(inputs)
@@ -247,8 +257,9 @@ class MusaGraphRunner:
             and can_execute_graph(self.model, inputs)
         )
         rows = self._dp_rows(inputs)
-        if inputs.dp_context is not None:
-            eligible = eligible and all(inputs.dp_context.is_decode)
+        if rows is not None and inputs.dp_context is not None:
+            decode = inputs.dp_context.is_decode
+            eligible = eligible and (decode[self._dp_rank] if self._independent_dp else all(decode))
         capacity = self._bucket(rows) if rows is not None else None
         return eligible and capacity is not None and batch.num_tokens <= capacity
 
@@ -334,18 +345,26 @@ class MusaGraphRunner:
         snapshots = []
         if isinstance(metadata, GdnMetadata):
             rows = metadata.write_state_indices.to(torch.long).clamp_min(0).unique()
+            # Keep space for the forward pass and graph pool when saving all
+            # speculative checkpoints would consume most of the free memory.
+            snapshot_bytes = rows.numel() * sum(
+                cache.conv_state[0].nbytes + cache.ssm_state[0].nbytes * cache.checkpoint_stride
+                for cache in metadata.state_caches.values()
+            )
+            offload = rows.device.type == "musa" and snapshot_bytes > torch.musa.mem_get_info(rows.device)[0] // 2
             for cache in metadata.state_caches.values():
                 checkpoints = (
                     rows[:, None] * cache.checkpoint_stride + torch.arange(cache.checkpoint_stride, device=rows.device)
                 ).reshape(-1)
                 for tensor, indices in ((cache.conv_state, rows), (cache.ssm_state, checkpoints)):
-                    snapshots.append((tensor, indices, tensor.index_select(0, indices)))
+                    saved = tensor.index_select(0, indices)
+                    snapshots.append((tensor, indices, saved.cpu() if offload else saved))
         return snapshots
 
     @staticmethod
     def _restore_states(snapshots: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]) -> None:
         for tensor, indices, saved in snapshots:
-            tensor.index_copy_(0, indices, saved)
+            tensor.index_copy_(0, indices, saved.to(tensor.device))
 
     def _capture_entry(self, inputs: ModelInput, key: tuple[object, ...], rows: int) -> _GraphEntry:
         tokens = inputs.input_ids.new_zeros(rows)
@@ -439,6 +458,7 @@ class MusaGraphRunner:
     def warmup(self, inputs: ModelInput) -> StageOutput:
         key, rows = self._entry_spec(inputs)
         with self._lane():
+            self._warmup_rows.add(rows)
             self._wait_for_host_load(inputs)
             entry = self._entries.get(key)
             if entry is None:
@@ -475,5 +495,6 @@ class MusaGraphRunner:
             for entry in self._entries.values():
                 entry.graph.reset()
             self._entries.clear()
+            self._warmup_rows.clear()
             self._stream = self._pool = None
             self.last_graph_rows = None

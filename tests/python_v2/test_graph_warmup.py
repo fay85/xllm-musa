@@ -438,6 +438,8 @@ def test_paged_graph_scheduler_allocation_and_replay_with_mate_mha_interface_onl
     assert persistent.graph_scheduler.tolist() == [4, 9]
     assert persistent.draft_step_schedulers[0].tolist() == [10]
     assert len(calls) == 4
+    assert calls[2]["max_seqlen_k"] == max(lengths)
+    assert calls[2]["num_splits"] == 1
 
 
 def test_paged_graph_scheduler_real_musa_mate_mha_interface_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -466,38 +468,95 @@ def test_paged_graph_scheduler_real_musa_mate_mha_interface_only(monkeypatch: py
             "head_dim": 128,
             "tp_size": 1,
             "query_width": 1,
-            "max_position_embeddings": 128,
+            "max_position_embeddings": 2048,
         }
     )
     assert builder is not None
-    key = torch.zeros((8, 64, 2, 128), dtype=torch.bfloat16, device=device)
+    key = torch.zeros((32, 64, 2, 128), dtype=torch.bfloat16, device=device)
     builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
 
-    lengths = (4, 9)
-    batch = InputBatch(
-        input_ids=torch.zeros(2, dtype=torch.int64, device=device),
-        positions=torch.arange(2, device=device),
-        num_reqs=2,
-        num_tokens=2,
-        num_scheduled_tokens=(1, 1),
-        num_computed_tokens=(3, 8),
-        query_start_loc=(0, 1, 2),
-        is_prefilling=(False, False),
-        num_tokens_after_padding=2,
-    )
-    view = AttentionMetadataView(
-        slot_mapping=torch.arange(2, dtype=torch.int32, device=device),
-        block_table=torch.zeros((2, 2), dtype=torch.int32, device=device),
-        kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
-        linear_state_indices=None,
-        q_cu_seq_lens=torch.arange(3, dtype=torch.int32, device=device),
-        kv_seq_lens_host_values=lengths,
-    )
+    def _make_batch_and_view(lengths: tuple[int, int]):
+        batch = InputBatch(
+            input_ids=torch.zeros(2, dtype=torch.int64, device=device),
+            positions=torch.arange(2, device=device),
+            num_reqs=2,
+            num_tokens=2,
+            num_scheduled_tokens=(1, 1),
+            num_computed_tokens=(lengths[0] - 1, lengths[1] - 1),
+            query_start_loc=(0, 1, 2),
+            is_prefilling=(False, False),
+            num_tokens_after_padding=2,
+        )
+        view = AttentionMetadataView(
+            slot_mapping=torch.arange(2, dtype=torch.int32, device=device),
+            block_table=torch.zeros((2, 32), dtype=torch.int32, device=device),
+            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+            linear_state_indices=None,
+            q_cu_seq_lens=torch.arange(3, dtype=torch.int32, device=device),
+            kv_seq_lens_host_values=lengths,
+        )
+        return batch, view
 
-    persistent = builder.allocate_persistent(batch, view)
+    short_batch, short_view = _make_batch_and_view((4, 9))
+    long_batch, long_view = _make_batch_and_view((64, 1024))
+
+    persistent = builder.allocate_persistent(short_batch, short_view)
     assert persistent.graph_scheduler is not None
     assert persistent.graph_scheduler.device == device
     assert persistent.graph_scheduler.dtype == torch.int32
     assert persistent.graph_scheduler.numel() > 0
+    captured_shape = persistent.graph_scheduler.shape
 
-    builder.update_persistent(persistent, batch, view)
+    # Verify real MATE FA3 scheduler shape stays invariant across the 512-token
+    # single-split / multi-split boundary during replay updates.
+    for batch, view in ((short_batch, short_view), (long_batch, long_view), (short_batch, short_view)):
+        builder.update_persistent(persistent, batch, view)
+        assert persistent.graph_scheduler.shape == captured_shape
+
+
+def test_gdn_prefill_sync_anchor_matching_and_false_positive_rejection() -> None:
+    from pathlib import Path
+
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
+        _GDN_PREFILL_RAW_PATTERN,
+        _GDN_PREFILL_SYNC_STMT,
+        _GDN_PREFILL_WAR_PATTERN,
+        _has_adjacent_sync,
+        _inject_sync_before,
+    )
+
+    dummy_path = Path("<test>")
+    variants = (
+        "    T.lma_wait()\n    T.gemm(\n        pa_shared[i_s % 2, :, :],\n        v_shared,\n        uv_fragment,\n    )\n",
+        "    T.lma_wait()\n    T.gemm(pa_shared[i_s % 2, :, :],\n        v_shared, uv_fragment)\n",
+        "    T.lma_wait()\n    T.gemm(pa_shared[i_s % 2, :, :], v_shared, uv_fragment, clear_accum=True)\n",
+    )
+    for src in variants:
+        patched, did_patch = _inject_sync_before(src, _GDN_PREFILL_RAW_PATTERN, "RAW", dummy_path, "0")
+        assert did_patch is True
+        m = _GDN_PREFILL_RAW_PATTERN.search(patched)
+        assert m is not None
+        assert _has_adjacent_sync(patched, m.start(), exact_stmt=_GDN_PREFILL_SYNC_STMT)
+
+    # Comments and other-warpgroup barriers must NOT be mistaken for an existing 128-thread sync.
+    tricky = (
+        "    T.sync_threads(0, 512)\n"
+        "    # T.sync_threads(3, 128) was here\n"
+        "    T.gemm(pa_shared[i_s % 2, :, :], v_shared, uv_fragment)\n"
+        "    T.warpgroup_wait(0)\n"
+        "    # T.sync_threads(3, 128)\n"
+        "    for j_s, j_v in T.Parallel(block_S, DV):\n"
+        "        v_shared[j_s, perm_dv(j_v)] = uv_fragment[j_s, j_v]\n"
+    )
+    patched, raw_p = _inject_sync_before(tricky, _GDN_PREFILL_RAW_PATTERN, "RAW", dummy_path, "0")
+    patched, war_p = _inject_sync_before(patched, _GDN_PREFILL_WAR_PATTERN, "WAR", dummy_path, "0")
+    assert raw_p is True and war_p is True
+
+    # A real immediately-preceding 128-thread sync (even with a trailing comment) is recognized.
+    already = (
+        "    T.sync_threads(2, 128)  # upstream fix\n"
+        "    # Vd = Ag @ W\n"
+        "    T.gemm(pa_shared[i_s % 2, :, :], v_shared, uv_fragment)\n"
+    )
+    _, raw_p2 = _inject_sync_before(already, _GDN_PREFILL_RAW_PATTERN, "RAW", dummy_path, "0")
+    assert raw_p2 is False

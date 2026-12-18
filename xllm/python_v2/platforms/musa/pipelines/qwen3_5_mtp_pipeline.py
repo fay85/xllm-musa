@@ -118,7 +118,9 @@ class Qwen3_5MtpExecutionPipeline(ExecutionPipeline):
         model = cast(Qwen3_5MtpForCausalLM, context.models["draft"])
         builders = context.model_builders["draft"]
         self._draft_builder = next(builder for builder in builders if isinstance(builder, MtpDraftMetadataBuilder))
-        self._warm_recursive = int(context.config.get("dp_size", 1)) == 1
+        self._warm_recursive = int(context.config.get("dp_size", 1)) == 1 or bool(
+            context.config.get("independent_dp", False)
+        )
         self.runner = self.register_runner(model, builders)
         # Every logical request has a repair/current pair in the recursive graph.
         self._runner_config = replace(
@@ -184,6 +186,14 @@ class Qwen3_5MtpExecutionPipeline(ExecutionPipeline):
             if metadata.block_table_host_values is None
             else tuple(value for value in metadata.block_table_host_values for _ in range(2)),
         )
+        dp_context = (
+            None
+            if inputs.dp_context is None
+            else replace(
+                inputs.dp_context,
+                token_counts=tuple(count * 2 for count in inputs.dp_context.token_counts),
+            )
+        )
         self.draft_runner.warmup(
             replace(
                 inputs,
@@ -192,6 +202,7 @@ class Qwen3_5MtpExecutionPipeline(ExecutionPipeline):
                 input_batch=batch,
                 metadata=metadata,
                 input_embedding=embedding[:rows].repeat_interleave(2, dim=0),
+                dp_context=dp_context,
             )
         )
         return output

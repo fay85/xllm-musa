@@ -615,6 +615,10 @@ py::dict PyCausalLM::build_config_dict(
   d["device"] = c10::str(device_);
 #if defined(USE_MUSA)
   d["platform"] = Platform::type_str();
+  d["independent_dp"] = parallel_state::supports_independent_dense_dp(
+      parallel_args,
+      model_args_.n_routed_experts(),
+      EPLBConfig::get_instance().enable_eplb());
   d["kv_page_size"] = KVCacheConfig::get_instance().block_size();
   d["kv_cache_dtype"] = KVCacheConfig::get_instance().kv_cache_dtype();
   d["max_seqs_per_batch"] =

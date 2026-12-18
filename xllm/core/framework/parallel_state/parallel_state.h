@@ -30,6 +30,15 @@ class Options;
 
 namespace parallel_state {
 
+// Independent replicas may skip an idle forward. Graph admission must then
+// stay local to each replica, including during single-rank prefill warmup.
+inline bool supports_independent_dense_dp(const ParallelArgs& parallel_args,
+                                          int64_t num_routed_experts,
+                                          bool enable_eplb) {
+  return parallel_args.ep_size() <= 1 && num_routed_experts == 0 &&
+         parallel_args.mapping_data().empty() && !enable_eplb;
+}
+
 struct GatherAsyncCtx {
   torch::Tensor input;
   torch::Tensor stacked;
