@@ -1234,6 +1234,9 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def(
       "laser_attention_tnd(Tensor query, Tensor key, Tensor value, int[] "
       "query_ends, int[]? kv_ends=None) -> Tensor");
+  m.def(
+      "laser_attention_bsnd_out(Tensor query, Tensor key, Tensor value, "
+      "Tensor(a!) output) -> ()");
   m.def("batch_expert_matmul_nz(Tensor input, Tensor weight) -> Tensor");
   // Engram host-offload int8 lookup: a pure host CPU kernel whose four
   // operands are all contiguous CPU tensors (see the CPU TORCH_LIBRARY_IMPL
@@ -1345,6 +1348,8 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("qkv_projection_rmsnorm_rope_gate",
          TORCH_FN(xllm::joyo_v2::qkv_projection_rmsnorm_rope_gate));
   m.impl("laser_attention_tnd", TORCH_FN(xllm::joyo_v2::laser_attention_tnd));
+  m.impl("laser_attention_bsnd_out",
+         TORCH_FN(xllm::joyo_v2::laser_attention_bsnd_out));
   m.impl("batch_expert_matmul_nz",
          TORCH_FN(xllm::joyo_v2::batch_expert_matmul_nz));
 }

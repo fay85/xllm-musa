@@ -34,6 +34,11 @@ def laser_attention_tnd(q, k, v, query_ends: list[int], kv_ends: list[int] | Non
     return torch.ops.xllm_ops.laser_attention_tnd(q, k, v, query_ends, kv_ends)
 
 
+def laser_attention_bsnd_out(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, output: torch.Tensor) -> None:
+    """Write dense packed-GQA output to a contiguous BSND slice."""
+    torch.ops.xllm_ops.laser_attention_bsnd_out(q, k, v, output)
+
+
 def vision_fusion_attention(
     q: torch.Tensor,
     k: torch.Tensor,

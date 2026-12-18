@@ -375,7 +375,6 @@ def _qkv_projection_rmsnorm_rope_gate_fake(
 
 
 # LaserAttention limits of xllm/core/kernels/npu/joyo_laser_attention.h.
-_LASER_MAX_ROWS = 147456
 _LASER_MIN_SEQ_LEN = 8192
 
 
@@ -448,16 +447,17 @@ def _laser_attention_tnd_fake(
             continue
         require(not rectangular or query.size(2) == 128, "Rectangular LaserAttention expects head dimension 128")
         require(
-            not fp16
-            or (
-                laser_device
-                and q_end - q_start <= _LASER_MAX_ROWS
-                and _LASER_MIN_SEQ_LEN <= k_end - k_start <= _LASER_MAX_ROWS
-            ),
+            not fp16 or (laser_device and k_end - k_start >= _LASER_MIN_SEQ_LEN),
             "FP16 LaserAttention needs head dimension 128 on Ascend910_93 and Laser-sized segments; use BF16 otherwise",
         )
     require(attended, "LaserAttention requires at least one query row")
     return torch.empty_like(query, dtype=torch.float32 if fp16 else query.dtype)
+
+
+def _laser_attention_bsnd_out_fake(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, output: torch.Tensor
+) -> None:
+    del query, key, value, output
 
 
 def _batch_expert_matmul_nz_fake(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -1674,6 +1674,7 @@ def _kda_replayssm_correction_fold_fake(
 
 register_fake("xllm_ops::qkv_projection_rmsnorm_rope_gate", _qkv_projection_rmsnorm_rope_gate_fake)
 register_fake("xllm_ops::laser_attention_tnd", _laser_attention_tnd_fake)
+register_fake("xllm_ops::laser_attention_bsnd_out", _laser_attention_bsnd_out_fake)
 register_fake("xllm_ops::batch_expert_matmul_nz", _batch_expert_matmul_nz_fake)
 register_fake("xllm_ops::rms_norm", _rms_norm_fake)
 register_fake("xllm_ops::rms_norm_gated", _rms_norm_gated_fake)

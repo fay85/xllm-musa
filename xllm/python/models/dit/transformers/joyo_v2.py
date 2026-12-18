@@ -28,10 +28,12 @@ stream from pinned host storage into reusable slots.
 from __future__ import annotations
 
 import math
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
+from itertools import pairwise
 from typing import Literal, NamedTuple
 
 import torch
@@ -53,6 +55,8 @@ EP_GROUP = "dit_ep"
 MOE_TP_GROUP = "dit_moe_tp"
 SP_GROUP = "dit_sp"
 _HAS_TRITON = find_spec("triton") is not None
+_LASER_MIN_SEQ_LEN = 8192
+_LASER_MAX_BSND_TAIL_ROWS = 15
 _SHARED_EXPERT_STREAMS = threading.local()
 _MOE_PREP_STREAMS = threading.local()
 
@@ -1261,6 +1265,7 @@ class JoyOV2Attention(nn.Module):
         a3_attention: bool = False,
         enable_qkv_frontend: bool = False,
         enable_split_qkv_rope: bool = False,
+        interleave_laser_a2a: bool = False,
     ) -> None:
         super().__init__()
         if sp_mode not in ("ulysses", "kv_allgather"):
@@ -1278,6 +1283,7 @@ class JoyOV2Attention(nn.Module):
         self.tp_size = tp_size
         self.sp_mode = sp_mode
         self._a3_attention = a3_attention
+        self._interleave_laser_a2a = interleave_laser_a2a
         self._fuse_qkv_frontend = enable_qkv_frontend and (
             hidden_size,
             self.local_heads,
@@ -1444,6 +1450,61 @@ class JoyOV2Attention(nn.Module):
             return "ulysses"
         return "kv_allgather"
 
+    def _uses_laser_attention(self, q: torch.Tensor) -> bool:
+        return self._a3_attention and q.device.type == "npu" and q.dtype == torch.bfloat16 and q.size(0) == 1
+
+    def _run_laser_ulysses(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bounds: tuple[int, ...], shard: int, world: int
+    ) -> torch.Tensor:
+        """Overlap each sample's Ulysses return with the next attention call."""
+        group = collectives.named_group(self.sp_group, q.device)
+        rank = group.rank()
+        heads, width = q.shape[-2:]
+        bsnd_writeback = (heads, k.size(2), width) == (3, 1, 128)
+        output = q.new_empty((shard, world, heads, width))
+        received_rows = 0
+        pending = None
+
+        def _finish_return(transfer: tuple[torch.distributed.Work, torch.Tensor, int, torch.Tensor]) -> None:
+            nonlocal received_rows
+            work, recv, rows, _send = transfer
+            work.wait()
+            if rows:
+                output[received_rows : received_rows + rows].copy_(recv.view(world, rows, heads, width).transpose(0, 1))
+                received_rows += rows
+
+        for start, end in pairwise(bounds):
+            if start == end:
+                continue
+            counts = [max(0, min(end, (peer + 1) * shard) - max(start, peer * shard)) for peer in range(world)]
+            # Empty peers use one transport row to keep every split positive.
+            prefix = start // shard
+            suffix = world - (end + shard - 1) // shard
+            length = end - start
+            send = q.new_empty((prefix + length + suffix, heads, width))
+            send[:prefix].zero_()
+            q_part, k_part, v_part = (t[0, start:end] for t in (q, k, v))
+            if bsnd_writeback and suffix <= _LASER_MAX_BSND_TAIL_ROWS and length >= _LASER_MIN_SEQ_LEN:
+                kernels.laser_attention_bsnd_out(q_part, k_part, v_part, send[prefix:].unsqueeze(0))
+            else:
+                attended = kernels.laser_attention_tnd(q_part, k_part, v_part, [0, length])
+                send[prefix : prefix + length].copy_(attended)
+                send[prefix + length :].zero_()
+            send_splits = [max(1, count) for count in counts]
+            rows = send_splits[rank]
+            recv = q.new_empty((world * rows, heads, width))
+            if pending is not None:
+                _finish_return(pending)
+            work = torch.distributed.all_to_all_single(
+                recv, send, [rows] * world, send_splits, group=group, async_op=True
+            )
+            # Keep the send buffer alive until HCCL finishes reading it.
+            pending = (work, recv, counts[rank], send)
+        if pending is not None:
+            _finish_return(pending)
+        output[received_rows:].zero_()
+        return output.flatten(1, 2).unsqueeze(0)
+
     def _run_attention(
         self,
         q: torch.Tensor,
@@ -1455,7 +1516,7 @@ class JoyOV2Attention(nn.Module):
     ) -> torch.Tensor:
         """Dispatch packed attention according to the configured backend."""
         if q.device.type == "npu" and q.dtype in (torch.bfloat16, torch.float16):
-            if self._a3_attention and q.dtype == torch.bfloat16 and q.size(0) == 1:
+            if self._uses_laser_attention(q):
                 return self._run_laser_attention(q, k, v, attn_meta, query_offset, reshard_mode)
             return self._run_fusion_attention(q, k, v, attn_meta, query_offset, reshard_mode)
 
@@ -1609,10 +1670,18 @@ class JoyOV2Attention(nn.Module):
             q, k, v = self._split_qkv_rope(qkv, rope)
         q, k, v, query_offset = self._reshard_qkv(q, k, v, sp_size, reshard_mode)
 
-        out = self._run_attention(q, k, v, attn_meta, query_offset, reshard_mode)
-
-        if reshard_mode == "ulysses":
-            out = collectives.all_to_all_4D(out, 1, 2, self.sp_group)
+        if (
+            reshard_mode == "ulysses"
+            and self._interleave_laser_a2a
+            and self._uses_laser_attention(q)
+            and sum(length > 0 for length in attn_meta.lengths) > 1
+            and max(attn_meta.lengths) >= _LASER_MIN_SEQ_LEN
+        ):
+            out = self._run_laser_ulysses(q, k, v, attn_meta.cu_host, s, sp_size)
+        else:
+            out = self._run_attention(q, k, v, attn_meta, query_offset, reshard_mode)
+            if reshard_mode == "ulysses":
+                out = collectives.all_to_all_4D(out, 1, 2, self.sp_group)
 
         if use_gate_stream:
             cur.wait_stream(gs)
@@ -1683,6 +1752,7 @@ class JoyOV2TransformerBlock(nn.Module):
         enable_qkv_frontend: bool = False,
         enable_split_qkv_rope: bool = False,
         ada_rms_norm: Callable[..., torch.Tensor] | None = None,
+        interleave_laser_a2a: bool = False,
     ) -> None:
         super().__init__()
         self.sandwich_norm = sandwich_norm
@@ -1711,6 +1781,7 @@ class JoyOV2TransformerBlock(nn.Module):
             a3_attention=a3_attention,
             enable_qkv_frontend=enable_qkv_frontend,
             enable_split_qkv_rope=enable_split_qkv_rope,
+            interleave_laser_a2a=interleave_laser_a2a,
         )
         if use_moe:
             self.ff = JoyOV2MoEFeedForward(
@@ -2005,7 +2076,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self.audio_proj_out_norm = RMSNorm(self.hidden_size, self.norm_eps)
         self.audio_proj_out_linear = column(self.hidden_size, self.latent_channels)
 
-        def make_block(modulation: bool, use_moe: bool) -> JoyOV2TransformerBlock:
+        def make_block(modulation: bool, use_moe: bool, interleave_laser_a2a: bool = False) -> JoyOV2TransformerBlock:
             return JoyOV2TransformerBlock(
                 self.hidden_size,
                 self.num_heads,
@@ -2032,6 +2103,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 enable_qkv_frontend=self._native_qkv_enabled,
                 enable_split_qkv_rope=fused_split_qkv,
                 ada_rms_norm=ada_rms_norm,
+                interleave_laser_a2a=interleave_laser_a2a,
             )
 
         self.noise_refiner = nn.ModuleList(
@@ -2044,8 +2116,10 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             make_block(modulation=True, use_moe=False) for _ in range(self.num_encoder_layers)
         )
         # Layer 0 is dense; layers 1..N-1 are Expert-Chosen MoE.
+        interleave_laser_a2a = os.getenv("XLLM_JOYO_LASER_INTERLEAVE_A2A") == "1"
         self.transformer_blocks = nn.ModuleList(
-            make_block(modulation=True, use_moe=layer_index > 0) for layer_index in range(self.num_layers)
+            make_block(modulation=True, use_moe=layer_index > 0, interleave_laser_a2a=interleave_laser_a2a)
+            for layer_index in range(self.num_layers)
         )
 
         self.to(self._dtype)

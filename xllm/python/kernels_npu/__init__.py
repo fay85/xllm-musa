@@ -34,6 +34,7 @@ _EXPORTS = {
     "attention": (
         "batch_matmul_transpose",
         "fusion_attention_bsnd",
+        "laser_attention_bsnd_out",
         "laser_attention_tnd",
         "reshape_paged_cache",
         "update_decode_graph_metadata",
@@ -207,6 +208,7 @@ __all__ = [
     "update_decode_graph_metadata",
     "vision_fusion_attention",
     "fusion_attention_bsnd",
+    "laser_attention_bsnd_out",
     "laser_attention_tnd",
     "packed_infer_attention",
     "batch_matmul_transpose",
