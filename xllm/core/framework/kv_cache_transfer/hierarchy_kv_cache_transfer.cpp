@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "core/util/net.h"
+#include "core/util/utils.h"
 #include "framework/config/scheduler_config.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -896,6 +897,10 @@ void HierarchyKVCacheTransfer::plan_canonical_host_kv_groups(
     const std::vector<HostKVGroupLayout>& groups) const {
   const std::vector<int32_t>& token_stripes =
       options_.host_cache_token_stripe_by_rank();
+  const bool grouped_v41_split =
+      options_.kv_split_size() > 1 &&
+      domain->kv_cache_shape.has_grouped_cache_layout() &&
+      util::is_deepseek_v41_model_type(domain->create_options.model_type());
   for (const HostKVGroupLayout& group : groups) {
     const BlockType resource = domain->group_resources.at(group.group_id);
     const HostKVLayerLayout& layer = group.layers.front();
@@ -904,14 +909,18 @@ void HierarchyKVCacheTransfer::plan_canonical_host_kv_groups(
     for (const auto& [role, tensor] : layer.device_roles) {
       const bool indexer = role == KVCacheTensorRole::INDEX ||
                            role == KVCacheTensorRole::INDEX_SCALE;
-      if (indexer) {
+      if (indexer && !grouped_v41_split) {
         CHECK_EQ(declared_cp_index_write_mode(), kCpIndexWriteModeReplicated)
             << "Sharded indexer is not supported by canonical Host cache.";
       }
+      // V4.1 splits all main KV roles in tokens, including the indexer.
+      // SWA retains one complete window on every CP rank.
       const bool split_tokens =
-          !indexer &&
-          (resource == BlockType::KV || resource == BlockType::SWA) &&
-          domain->kv_cache_shape.replicated_block_pages() <= 1;
+          grouped_v41_split
+              ? resource == BlockType::KV
+              : !indexer &&
+                    (resource == BlockType::KV || resource == BlockType::SWA) &&
+                    domain->kv_cache_shape.replicated_block_pages() <= 1;
       torch::Tensor descriptor_tensor = raw.at(role);
       CacheTensorLayoutContext context = domain->tensor_layout;
       const auto group_stride_it =
@@ -1396,9 +1405,15 @@ HostCacheStoreIndex HierarchyKVCacheTransfer::build_host_cache_store_index()
         bucket.groups.emplace_back(std::move(store_group));
       }
     }
-    const std::string base_component =
+    std::string base_component =
         (domain.role == CacheRole::TARGET ? "target:" : "draft:") +
         domain.store_key_component;
+    if (options_.kv_split_size() > 1 &&
+        domain.kv_cache_shape.has_grouped_cache_layout() &&
+        util::is_deepseek_v41_model_type(domain.create_options.model_type())) {
+      // Restore grouped V4.1 objects within the producer's split width.
+      base_component += ":kv_split=" + std::to_string(options_.kv_split_size());
+    }
     for (auto& [key, bucket] : resource_role_buckets) {
       const BlockType resource = key.first;
       const KVCacheTensorRole::Value store_role = key.second;

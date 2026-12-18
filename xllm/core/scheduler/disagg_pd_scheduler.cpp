@@ -1471,6 +1471,9 @@ void DisaggPDScheduler::dispatch_requests() {
                                     remote_info,
                                     &resp);
           info.rank_local_mapping = resolved.rank_local_mapping;
+          info.replicated_swa = instance_info_.kv_split_size > 1 &&
+                                util::is_deepseek_v41_model_type(
+                                    engine_->model_args().model_type());
           info.mappings.reserve(resp.groups_size());
           for (const proto::KVTransferGroup& proto_group : resp.groups()) {
             KVTransferMapping mapping;
@@ -3131,6 +3134,16 @@ std::optional<InstanceInfo> DisaggPDScheduler::admit_kv_split_request(
                             instance_info_.cp_index_write_mode,
                             *remote_record,
                             /*response=*/nullptr);
+  if (instance_info_.kv_split_size > 1 &&
+      util::is_deepseek_v41_model_type(engine_->model_args().model_type()) &&
+      remote_record->kv_split_size != 1) {
+    reject_unreconcilable_kv_split(
+        request,
+        instance_name,
+        "V4.1 sharded prefill requires Decode KV split 1",
+        release_prefill_blocks);
+    return std::nullopt;
+  }
   if (kv_split_plan.plan == KvSplitWidthPlan::UNRECONCILABLE) {
     reject_unreconcilable_kv_split(
         request, instance_name, kv_split_plan.reason, release_prefill_blocks);

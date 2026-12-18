@@ -144,7 +144,7 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV21WithAndWithoutIds) {
     uint64_t tag = 0;
     ASSERT_GE(packed.payload().size(), sizeof(tag));
     std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-    EXPECT_EQ(tag, 0x584C4C4D00000015ULL);
+    EXPECT_EQ(tag, 0x584C4C4D00000016ULL);
     ForwardInput lazy = stage_packed_input_on_cpu(packed);
     lazy.input_params.execution_batch.sequence_instance_ids = {99};
     ForwardInput restored;
@@ -371,7 +371,7 @@ TEST_F(ConstraintSnapshotTransportTest,
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000015ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000016ULL);
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput unpacked;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(

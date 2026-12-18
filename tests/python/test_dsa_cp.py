@@ -141,8 +141,9 @@ def test_cp_execution_keeps_full_layer_context_and_passes_query_plan(monkeypatch
     reference = backend._csa2_attention(q, kv, layer, dsa, q_lens, lengths, None, CSA2SharedRuntime())
     calls = []
 
-    def _compressor(layer: object, received_ctx: Csa2LayerContext, *args: object) -> None:
+    def _compressor(layer: object, received_ctx: Csa2LayerContext, *args: object, **kwargs: object) -> None:
         assert received_ctx is ctx
+        assert kwargs.get("is_dummy") is False
         calls.append("compressor")
 
     def _indexer(layer: object, received_ctx: Csa2LayerContext, *args: object) -> None:

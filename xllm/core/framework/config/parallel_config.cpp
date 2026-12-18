@@ -37,7 +37,7 @@ DEFINE_int32(
 
 DEFINE_int32(kv_split_size,
              1,
-             "KV-cache split width. 0 falls back to cp_size (legacy); 1 means "
+             "KV-cache split width. Explicit 0 uses cp_size; default 1 means "
              "no KV split (each CP rank stores full KV, skips prefix "
              "AllGather); with cp_size > 1, other K must divide cp_size; with "
              "cp_size == 1, K > 1 requests Qwen3.5 decode-context "

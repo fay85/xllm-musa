@@ -196,6 +196,121 @@ void run_kv_round_trip(HierarchyKVCacheTransfer& transfer, uint64_t batch_id) {
   ASSERT_TRUE(input_params.synchronize_all_layers());
 }
 
+TEST(KvSplitHostTransferTest, V41RestoresOwnedHistoryAndReplicatedWindow) {
+  if (!Platform::is_npu() || Platform::device_count() < 1) {
+    GTEST_SKIP() << "The V4.1 Host cache transfer requires an NPU.";
+  }
+
+  constexpr int32_t kSplit = 2;
+  constexpr int64_t kSpan = 128;
+  const KvSplitSizeGuard kv_split_guard(kSplit);
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  KVCacheCapacity capacity;
+  capacity.n_blocks(kBlockCount).swa_count(kBlockCount).block_size(kSpan);
+  ModelArgs args;
+  args.model_type("deepseek_v41").n_layers(2).n_heads(1).n_kv_heads(1);
+  const KVCacheShape shape(capacity, args, /*world_size=*/1);
+  auto layout = make_pool_layout(args, shape);
+  layout.block_token_capacity = kSpan;
+  KVCacheCreateOptions create_options;
+  create_options.device(device.unwrap())
+      .model_type(args.model_type())
+      .dtype(torch::kBFloat16)
+      .head_dim(16)
+      .index_head_dim(8)
+      .block_size(kSpan)
+      .window_size(kSpan)
+      .num_layers(2)
+      .compress_ratios({1, 2})
+      .kv_source_layer_ids({0, 1});
+
+  auto options = make_transfer_options();
+  options.kv_split_full_domain_size(kSplit)
+      .kv_split_size(kSplit)
+      .host_cache_local_world_size(kSplit)
+      .host_cache_token_stripe_by_rank({0, 1})
+      .host_block_counts({{BlockType::KV, 4}, {BlockType::SWA, 2}});
+
+  std::vector<std::vector<KVCache>> rank_caches(kSplit);
+  const auto stream = device.current_stream();
+  std::vector<std::unique_ptr<HierarchyKVCacheTransfer>> rank_transfers;
+  rank_transfers.reserve(kSplit);
+  for (int32_t rank = 0; rank < kSplit; ++rank) {
+    auto& caches = rank_caches[rank];
+    allocate_kv_caches(caches, shape, create_options);
+    options.store_worker_id(static_cast<uint32_t>(rank))
+        .host_cache_local_rank(rank);
+    rank_transfers.emplace_back(
+        std::make_unique<HierarchyKVCacheTransfer>(options,
+                                                   device.unwrap(),
+                                                   stream.get(),
+                                                   &caches,
+                                                   shape,
+                                                   create_options,
+                                                   layout));
+
+    for (const KVCache& cache : caches) {
+      for (const BlockType type : {BlockType::KV, BlockType::SWA}) {
+        for (const auto& [role, tensor] : cache.get_block_type_tensors(type)) {
+          tensor[0].fill_(rank + 1);
+        }
+      }
+    }
+  }
+
+  std::vector<BlockTransferInfo> offload;
+  offload.reserve(kSplit + 1);
+  const uint8_t hash[XXH3_128BITS_HASH_VALUE_LEN] = {};
+  for (int32_t stripe = 0; stripe < kSplit; ++stripe) {
+    auto& info = offload.emplace_back(/*src_id=*/0,
+                                      /*dst_id=*/stripe,
+                                      hash,
+                                      TransferType::D2H,
+                                      BlockType::KV);
+    info.token_stripe = stripe;
+  }
+  offload.emplace_back(/*src_id=*/0,
+                       /*dst_id=*/0,
+                       hash,
+                       TransferType::D2H,
+                       BlockType::SWA);
+
+  auto load = offload;
+  for (BlockTransferInfo& info : load) {
+    info.src_block_id = info.dst_block_id;
+    info.dst_block_id = 1;
+    info.transfer_type = TransferType::H2D;
+  }
+
+  constexpr uint64_t kBatchId = 42;
+  for (const auto& transfer : rank_transfers) {
+    ASSERT_EQ(transfer->transfer_kv_blocks(kBatchId, offload), offload.size());
+  }
+  for (int32_t rank = 0; rank < kSplit; ++rank) {
+    SCOPED_TRACE(rank);
+    auto& transfer = *rank_transfers[rank];
+    ModelInputParams input_params;
+    input_params.meta.batch_id = kBatchId;
+    input_params.block_copy.host_restore_blocks = load;
+    auto load_task = transfer.submit_kv_load_async(input_params);
+    ASSERT_TRUE(load_task.active());
+    EXPECT_FALSE(input_params.has_host_restore());
+    ASSERT_TRUE(input_params.synchronize_all_layers());
+
+    for (const KVCache& cache : rank_caches[rank]) {
+      for (const BlockType type : {BlockType::KV, BlockType::SWA}) {
+        const int32_t expected = type == BlockType::KV ? rank + 1 : 1;
+        for (const auto& [role, tensor] : cache.get_block_type_tensors(type)) {
+          EXPECT_TRUE(tensor[1].eq(expected).all().item<bool>());
+        }
+      }
+    }
+  }
+}
+
 TEST(KvSplitHostTransferTest, BuildsIndexedLayoutUnderKvSplit) {
   const IndexerReplicationGuard indexer_guard;
   if (Platform::device_count() < 1) {

@@ -384,6 +384,8 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
 
   const int64_t ssm_checkpoint_stride =
       kv_cache_shape.linear_ssm_checkpoint_stride();
+  const bool has_grouped_cache_layout =
+      kv_cache_shape.has_grouped_cache_layout();
   if (pending_registration_context_.has_value()) {
     CacheTensorLayoutContext& tensor_layout =
         pending_registration_context_->tensor_layout;
@@ -435,9 +437,13 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
       const int64_t physical_row_count = tensor.size(0);
       CHECK_GT(physical_row_count, 0);
       const int64_t rows_per_resource =
-          physical_rows_per_resource(cache_tensor.role,
-                                     kv_cache_shape.replicated_block_pages(),
-                                     ssm_checkpoint_stride);
+          uses_grouped_local_index_page(cache_tensor.role,
+                                        has_grouped_cache_layout)
+              ? 1
+              : physical_rows_per_resource(
+                    cache_tensor.role,
+                    kv_cache_shape.replicated_block_pages(),
+                    ssm_checkpoint_stride);
       CHECK_EQ(physical_row_count % rows_per_resource, 0)
           << "Cache tensor physical rows must be divisible by its logical "
              "resource geometry, role="
@@ -545,7 +551,8 @@ void MooncakeKVCacheTransferDefault::register_kv_cache(
 
   register_kv_cache_impl(kv_caches,
                          ssm_checkpoint_stride,
-                         kv_cache_shape.replicated_block_pages());
+                         kv_cache_shape.replicated_block_pages(),
+                         has_grouped_cache_layout);
   if (pending_registration_context_.has_value()) {
     publish_cache_layout(tensor_manifests, *pending_registration_context_);
     pending_registration_context_.reset();
@@ -848,7 +855,8 @@ bool MooncakeKVCacheTransferDefault::append_buffer_mappings(
 void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
     const std::vector<xllm::KVCache>& kv_caches,
     int64_t ssm_checkpoint_stride,
-    int64_t replicated_block_pages) {
+    int64_t replicated_block_pages,
+    bool has_grouped_cache_layout) {
   std::vector<void*> addrs;
   std::vector<size_t> lens;
   std::vector<uint64_t> buf_bytes;
@@ -874,9 +882,12 @@ void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
               addrs,
               lens,
               buf_bytes,
-              physical_rows_per_resource(cache_tensor.role,
-                                         replicated_block_pages,
-                                         ssm_checkpoint_stride));
+              uses_grouped_local_index_page(cache_tensor.role,
+                                            has_grouped_cache_layout)
+                  ? 1
+                  : physical_rows_per_resource(cache_tensor.role,
+                                               replicated_block_pages,
+                                               ssm_checkpoint_stride));
     }
   }
 

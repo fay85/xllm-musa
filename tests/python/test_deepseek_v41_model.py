@@ -1021,6 +1021,47 @@ def test_csa2_factory_uses_model_decode_geometry(
     assert backend.moe_graph_capturable is False
 
 
+def test_v41_pcp_split_cache_geometry() -> None:
+    device = torch.device("cpu")
+    dtype = torch.bfloat16
+    attention = SimpleNamespace(num_heads=4, head_dim=128)
+    config = {
+        "model_type": "deepseek_v41",
+        "num_hidden_layers": 2,
+        "compress_ratios": [1, 2],
+        "kv_source_layer_ids": [0, 1],
+    }
+    with pytest.raises(ValueError, match="kv_split_size=2, cp_size=4"):
+        Csa2AttentionBackend.from_model_config(attention, {**config, "cp_size": 4, "dcp_size": 2}, device, dtype)
+
+    for split, expected_columns in ((2, 5), (4, 3)):
+        backend = Csa2AttentionBackend.from_model_config(
+            attention, {**config, "cp_size": split, "dcp_size": split}, device, dtype
+        )
+        assert {g.ratio: g.physical_dim for g in backend.group_infos if g.cache_type == DSA_CACHE_TOKEN} == {
+            1: 128,
+            2: 64,
+        }
+        assert [backend.caches_info[layer][0].physical_dim for layer in (0, 1)] == [128, 64]
+        tables = backend._build_empty_dp_block_tables(
+            [], 1, 1026, device, graph_mode=False, graph_block_table_capacity_cols=0
+        )
+        assert [table.size(1) for table in tables] == [1, expected_columns]
+
+        dsa = backend._builder.build(
+            multi_block_tables=[torch.tensor([[7]]), torch.tensor([[9]])],
+            kv_seq_lens=[2],
+            q_seq_lens=[2],
+            positions=torch.arange(2),
+            dsa_cos_sin=None,
+            is_prefill=True,
+            is_chunked_prefill=False,
+        )
+        assert dsa.slot_mappings[0][0].tolist() == [-1, -1]
+        assert dsa.slot_mappings[1][0].tolist() == [-1]
+        assert dsa.block_tables[1][0].tolist() == [[9]]
+
+
 def test_attention_backend_rejects_v41_off_npu(monkeypatch: pytest.MonkeyPatch) -> None:
     """The executor rejects V4.1 before the CUDA branch can return a backend.
 

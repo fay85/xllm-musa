@@ -52,6 +52,7 @@ struct KVCacheEstimateOptions {
   int64_t max_linear_state_cache_slots = 0;
   bool is_draft_engine = false;
   bool enable_prefix_cache = false;
+  int32_t kv_split_size = 1;
   int32_t layerwise_split_size = 1;
   int32_t prefill_layerwise_num_buffers = 0;
   int64_t prefill_layerwise_host_memory_bytes = 0;

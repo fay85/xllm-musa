@@ -43,6 +43,7 @@ from typing import Any, Sequence
 import torch
 
 from scripts.logger import logger
+from xllm.python import distributed
 from xllm.python.attention.csa2_block_metadata import Csa2BlockAttentionMetadata
 from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
@@ -61,6 +62,7 @@ from xllm.python.attention.dsa_metadata import (
     build_cache_specs_v41,
     last_ring_writes,
 )
+from xllm.python.attention.kv_shard_layout import KVShardLayout
 from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.dsa_cp import DsaCpContext, get_current_dsa_cp_runtime
 from xllm.python.model_executor.forward_context import get_forward_context, get_forward_context_or_none
@@ -1010,6 +1012,7 @@ def _token_cache_slots(
     rows: torch.Tensor,
     seqs: torch.Tensor,
     mask: torch.Tensor | None,
+    shard_layout: KVShardLayout | None = None,
 ) -> torch.Tensor:
     """Physical slots of compressed rows in a paged TOKEN-group cache.
 
@@ -1024,17 +1027,57 @@ def _token_cache_slots(
         return torch.full_like(rows, -1)
     if block_table.numel() == 0:
         return torch.full_like(rows, -1)
-    block_size = cache.size(1)
+    block_size = cache.size(1) if shard_layout is None else shard_layout.block_size
     cols = torch.div(rows, block_size, rounding_mode="floor") % block_table.size(1)
     if block_table.is_contiguous() and seqs.ndim == 1 and cols.ndim == 1:
         flat_idx = seqs.to(torch.int64) * block_table.size(1) + cols.to(torch.int64)
-        blocks = block_table.reshape(-1).index_select(0, flat_idx).to(torch.int64).clamp_min(0)
+        blocks = block_table.reshape(-1).index_select(0, flat_idx).to(torch.int64)
     else:
-        blocks = block_table[seqs, cols].to(torch.int64).clamp_min(0)
+        blocks = block_table[seqs, cols].to(torch.int64)
+    if shard_layout is None:
+        blocks = blocks.clamp_min(0)
     slots = blocks * block_size + rows % block_size
     if mask is not None:
         slots = torch.where(mask, slots, -1)
-    return slots
+    return slots if shard_layout is None else shard_layout.localize_slots(slots)
+
+
+def _gather_pcp_cache_plane(
+    cache: torch.Tensor | None,
+    block_ids: torch.Tensor,
+    split_size: int,
+) -> torch.Tensor | None:
+    if cache is None:
+        return None
+    local_pages = cache.index_select(0, block_ids)
+    if local_pages.size(0) == 0:
+        return local_pages
+    return distributed.all_gather(local_pages, 0, split_size, "cp")
+
+
+def _restore_pcp_cache(
+    shared: CSA2SharedRuntime,
+    split_size: int,
+) -> None:
+    table = shared.key_block_table
+    if table is None:
+        return
+    # Work on the union of the active logical pages. Several requests can
+    # share prefix blocks. Each CP rank is given the same source-request table.
+    block_ids, inverse = torch.unique(table.clamp_min(0).to(torch.int64), sorted=True, return_inverse=True)
+    # Address the all-gather's rank-major layout directly. Reordering the
+    # tensor into logical-page order would allocate a second full cache view.
+    stripe_offsets = torch.arange(split_size, device=table.device, dtype=table.dtype) * block_ids.numel()
+    expanded = torch.where(
+        table.unsqueeze(-1) >= 0,
+        inverse.to(table.dtype).unsqueeze(-1) + stripe_offsets,
+        -1,
+    ).flatten(1)
+    shared.key_cache = _gather_pcp_cache_plane(shared.key_cache, block_ids, split_size)
+    shared.index_cache = _gather_pcp_cache_plane(shared.index_cache, block_ids, split_size)
+    shared.index_scale = _gather_pcp_cache_plane(shared.index_scale, block_ids, split_size)
+    shared.key_block_table = expanded
+    shared.index_block_table = expanded if shared.index_block_table is not None else None
 
 
 # --- QLI v3 fused indexer (always on when guards hold) -----------------------
@@ -1307,6 +1350,15 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         acl_graph_enabled: bool = False,
     ) -> Csa2AttentionBackend:
         """Build CSA2 geometry and graph capability from the model contract."""
+        is_dspark_draft = config.get("model_type") == "deepseek_v41_dspark"
+        # DSpark's draft cache is never KV-split.
+        kv_split_size = 1 if is_dspark_draft else int(config.get("dcp_size", 1))
+        cp_size = int(config.get("cp_size", 1))
+        if kv_split_size not in (1, cp_size):
+            raise ValueError(
+                "V4.1 KV split must be 1 or span the full PCP group "
+                f"(kv_split_size={kv_split_size}, cp_size={cp_size})"
+            )
         # CP prefill loads all heads; the model already owns the decode TP
         # slice. Do not re-derive it in the executor from parallelism flags.
         decode_heads = getattr(first_attention, "decode_num_heads", first_attention.num_heads)
@@ -1335,9 +1387,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             max_model_len=int(config.get("max_position_embeddings", 0) or 0),
             quant_mode=quant_mode,
             acl_graph_enabled=acl_graph_enabled,
-            block_query_width=int(config["num_speculative_tokens"])
-            if config.get("model_type") == "deepseek_v41_dspark"
-            else 0,
+            kv_split_size=kv_split_size,
+            block_query_width=int(config["num_speculative_tokens"]) if is_dspark_draft else 0,
         )
 
     def __init__(
@@ -1362,13 +1413,16 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         quant_mode: str = V41_QUANT_NONE,
         acl_graph_enabled: bool = False,
         block_query_width: int = 0,
+        kv_split_size: int = 1,
     ) -> None:
+        self._kv_split_size = kv_split_size
         self.caches_info, self.group_infos = build_cache_specs_v41(
             compress_ratios,
             kv_source_layer_ids,
             index_source_layer_ids,
             swa_block_size=DSV4_SWA_BLOCK_SIZE,
             n_layers=n_layers,
+            kv_split_size=kv_split_size,
         )
         self._block_query_width = block_query_width
         # Only the target owns DSA refresh and Engram staging for this overlap.
@@ -1897,7 +1951,17 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     positions=cache_dsa.input_positions,
                     pcp_local_queries=False,
                 )
-            self._run_compressor(layer, producer_ctx, cache_dsa, layer_cache, mapping, cache_q_lens, ctx_lens, shared)
+            self._run_compressor(
+                layer,
+                producer_ctx,
+                cache_dsa,
+                layer_cache,
+                mapping,
+                cache_q_lens,
+                ctx_lens,
+                shared,
+                is_dummy=bool(getattr(metadata, "is_dummy", False)),
+            )
         query_dsa = dsa
         attention_dsa = dsa
         if pcp_runtime is not None:
@@ -2093,6 +2157,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         q_lens: list[int],
         ctx_lens: torch.Tensor,
         shared: CSA2SharedRuntime,
+        is_dummy: bool = False,
     ) -> None:
         """Compress the layer's own attention input into the shared main KV.
 
@@ -2322,6 +2387,17 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         all_slot_mask = torch.cat(slot_masks, dim=0) if slot_masks else None
         index_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
         key_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.cmp_cache_idx)
+        shard_layout = None
+        if self._kv_split_size > 1:
+            runtime = get_current_prefill_cp_runtime()
+            if runtime is None:
+                if key_block_table is not None and key_block_table.numel() != 0 and not is_dummy:
+                    raise RuntimeError("V4.1 sharded KV requires an active PCP prefill")
+            elif layer_cache.key is not None:
+                cp = runtime.plan.context
+                if cp.cp_size != self._kv_split_size:
+                    raise RuntimeError("V4.1 KV split must span the PCP group")
+                shard_layout = KVShardLayout(layer_cache.key.size(1), self._kv_split_size, cp.cp_rank)
         # The indexer consumes the PRE-RoPE latent before the cache write.
         index_slots: torch.Tensor | None = None
         if latent is not None and layer.indexer is not None and layer.indexer.owns_k:
@@ -2334,6 +2410,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     all_slot_rows,
                     all_slot_seqs,
                     all_slot_mask,
+                    shard_layout,
                 )
                 # The index plane is always INT8 (NPU platform policy): the
                 # cache keeps per-row symmetric int8 codes plus an fp16
@@ -2363,6 +2440,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         all_slot_rows,
                         all_slot_seqs,
                         all_slot_mask,
+                        shard_layout,
                     )
                 _scatter_by_slot(layer_cache.key, key_slots, rotated)
         # Publish the shared caches for this group's Reindex/Reuse layers. The
@@ -2373,6 +2451,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared.index_block_table = index_block_table
         shared.index_scale = layer_cache.indexer_scale
         shared.compress_ratio = ratio
+        if shard_layout is not None:
+            _restore_pcp_cache(shared, shard_layout.dcp_size)
 
     # -- indexer ------------------------------------------------------------
 

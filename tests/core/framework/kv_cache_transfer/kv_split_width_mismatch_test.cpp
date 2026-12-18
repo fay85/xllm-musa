@@ -1277,6 +1277,30 @@ TEST(KvSplitWidthMismatchTest,
   }
 }
 
+TEST(KvSplitWidthMismatchTest, ReplicatedSwaUsesOnlyOneWriter) {
+  TransferKVInfo info;
+  info.replicated_swa = true;
+  const int32_t kv_group = cache_group_id(BlockType::KV);
+  const int32_t swa_group = cache_group_id(BlockType::SWA);
+  info.mappings = {
+      {.group_id = kv_group, .local_ids = {7}, .remote_ids = {10, 11}},
+      {.group_id = swa_group, .local_ids = {8}, .remote_ids = {12}},
+  };
+  const auto first = filter_kv_split_infos(/*kv_split_rank=*/0,
+                                           /*kv_split_size=*/2,
+                                           {info});
+  const auto second = filter_kv_split_infos(/*kv_split_rank=*/1,
+                                            /*kv_split_size=*/2,
+                                            {info});
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(second.size(), 1u);
+  EXPECT_EQ(first.front().mappings[0].remote_ids, (std::vector<uint64_t>{10}));
+  EXPECT_EQ(second.front().mappings[0].remote_ids, (std::vector<uint64_t>{11}));
+  EXPECT_EQ(first.front().mappings[1].remote_ids, (std::vector<uint64_t>{12}));
+  EXPECT_TRUE(second.front().mappings[1].local_ids.empty());
+  EXPECT_TRUE(second.front().mappings[1].remote_ids.empty());
+}
+
 TEST(KvSplitWidthMismatchTest,
      SharedDestinationPrefixStaysAlignedAcrossDispatchSteps) {
   const uint32_t stride = static_cast<uint32_t>(kSourceKvSplitSize);

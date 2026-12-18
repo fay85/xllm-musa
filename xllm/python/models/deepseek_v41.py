@@ -520,9 +520,10 @@ def _validate_engram_config(cfg: DeepseekV41Config) -> None:
     # model deploys at that TP (this model's head-group layout rules out
     # TP=3/6/12), and EngramEmbedding repeats the size check for the shard
     # contract itself.
-    if cfg.tp_size not in (1, 2, 4, 8) or cfg.pp_size != 1 or cfg.dcp_size != 1:
+    pcp_kv_split = cfg.cp_size > 1 and cfg.dcp_size == cfg.cp_size and cfg.tp_size == 1
+    if cfg.tp_size not in (1, 2, 4, 8) or cfg.pp_size != 1 or (cfg.dcp_size != 1 and not pcp_kv_split):
         raise ValueError(
-            "Engram requires TP in {1, 2, 4, 8} with PP=1 and DCP=1; got "
+            "Engram requires TP in {1, 2, 4, 8}, PP=1 and DCP=1 or TP1 with full PCP KV split; got "
             f"TP={cfg.tp_size}, PP={cfg.pp_size}, DCP={cfg.dcp_size}. "
             "dp_shared_memory does not change TP sharding."
         )

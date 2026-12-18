@@ -133,6 +133,7 @@ def _engram_cfg(**overrides: object) -> SimpleNamespace:
     fields: dict[str, object] = {
         "engram_layer_ids": [1],
         "tp_size": 1,
+        "cp_size": 1,
         "pp_size": 1,
         "dcp_size": 1,
         "load_format": "safetensors",

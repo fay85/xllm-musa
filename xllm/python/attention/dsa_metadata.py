@@ -77,6 +77,11 @@ class DSAGroupInfo:
     cache_type: int
     ratio: int
     physical_dim: int
+    kv_split_size: int = 1
+
+    @property
+    def logical_page_rows(self) -> int:
+        return self.physical_dim * self.kv_split_size
 
 
 def dsa_block_table_groups(group_infos: Sequence[DSAGroupInfo]) -> list[list[DSAGroupInfo]]:
@@ -295,6 +300,7 @@ def build_cache_specs_v41(
     index_source_layer_ids: Sequence[int],
     swa_block_size: int,
     n_layers: int,
+    kv_split_size: int = 1,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     """Cache-spec construction for DeepSeek-V4.1 (adaptation contract section 2).
 
@@ -310,13 +316,7 @@ def build_cache_specs_v41(
     ``swa`` entry. Reuse and Reindex layers read the source layer's caches
     cross-layer (read-side only).
     """
-    # V4.1 KV is the fixed 128-token block on NPU and MLU. The registered
-    # group size is the physical dim, block_size // ratio.
-    resolved_block_size = DSV4_FIXED_BLOCK_SIZE
-    physical_dims = {
-        1: resolved_block_size // 1,
-        2: resolved_block_size // 2,
-    }
+    physical_dims = {ratio: DSV4_FIXED_BLOCK_SIZE // ratio for ratio in (1, 2)}
     group_infos: list[DSAGroupInfo] = []
     group_key_map: dict[tuple[int, int, int], int] = {}
 
@@ -327,7 +327,9 @@ def build_cache_specs_v41(
             return gid
         gid = len(group_infos)
         group_key_map[key] = gid
-        group_infos.append(DSAGroupInfo(cache_type, ratio, physical_dim))
+        # Each TOKEN table entry covers one physical page per PCP owner.
+        split_size = kv_split_size if cache_type == DSA_CACHE_TOKEN else 1
+        group_infos.append(DSAGroupInfo(cache_type, ratio, physical_dim, split_size))
         return gid
 
     swa_gid = register_group(DSA_CACHE_SLIDING_WINDOW, 1, swa_block_size)
@@ -1089,6 +1091,7 @@ class DsaMetadataBuilder:
                 graph_block_table_capacity_cols,
                 dst_bt=dst_bt,
                 dst_slots=dst_slots,
+                kv_split_size=gi.kv_split_size,
             )
         if gi.cache_type == DSA_CACHE_SLIDING_WINDOW:
             return self._process_swa_group(
@@ -1122,6 +1125,7 @@ class DsaMetadataBuilder:
         graph_block_table_capacity_cols: int,
         dst_bt: torch.Tensor | None = None,
         dst_slots: torch.Tensor | None = None,
+        kv_split_size: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
             self.skip_graph_token_slots
@@ -1149,7 +1153,7 @@ class DsaMetadataBuilder:
             # once instead of issuing a Tensor select/item pair for every slot.
             block_ids = (
                 (raw_bt if raw_bt.device.type == "cpu" else raw_bt.cpu()).numpy()
-                if committed_rows
+                if committed_rows and kv_split_size == 1
                 else None
             )
             num_bt_rows = int(block_ids.shape[0]) if block_ids is not None else 0
@@ -1166,17 +1170,17 @@ class DsaMetadataBuilder:
                 block_offset = compressed_idx % physical_dim
                 return block_id * physical_dim + block_offset
 
-            write_idx = 0
-            for seq in range(batch_size):
-                ctx_len = int(ctx_lens[seq])
-                q_len = max(0, min(int(q_lens[seq]), ctx_len))
-                prev_ctx_len = ctx_len - q_len
-                prev_committed = prev_ctx_len // ratio
-                committed = ctx_len // ratio
-                new_committed = committed - prev_committed
-                for i in range(new_committed):
-                    slots_list[write_idx] = slot_for_compressed_index(seq, prev_committed + i)
-                    write_idx += 1
+            # Sharded CSA2 writes compute owner-local TOKEN slots on device.
+            if block_ids is not None:
+                write_idx = 0
+                for seq in range(batch_size):
+                    ctx_len = int(ctx_lens[seq])
+                    q_len = max(0, min(int(q_lens[seq]), ctx_len))
+                    prev_committed = (ctx_len - q_len) // ratio
+                    committed = ctx_len // ratio
+                    for compressed_idx in range(prev_committed, committed):
+                        slots_list[write_idx] = slot_for_compressed_index(seq, compressed_idx)
+                        write_idx += 1
             slots_cpu = torch.tensor(slots_list, dtype=torch.int32)
             if use_dst_slots:
                 out_slots = dst_slots

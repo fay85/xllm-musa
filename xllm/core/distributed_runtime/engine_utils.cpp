@@ -264,8 +264,14 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
       const bool npu_v4 =
           Platform::is_npu() &&
           !util::is_deepseek_v41_family_model_type(args.model_type());
+      const int32_t physical_kv_size =
+          static_cast<int32_t>(dsv4_kv_block_size(npu_v4));
+      const int32_t kv_split =
+          util::is_deepseek_v41_model_type(args.model_type())
+              ? block_options.kv_split_size()
+              : 1;
       block_options.kv_block_size(
-          static_cast<int32_t>(dsv4_kv_block_size(npu_v4)));
+          fold_kv_cache_block_size(physical_kv_size, kv_split));
       swa_block_size_i64 = dsv4_swa_block_size();
       window_i64 = std::max(args.window_size(), 1);
       if (args.max_seq_len() > 0) {

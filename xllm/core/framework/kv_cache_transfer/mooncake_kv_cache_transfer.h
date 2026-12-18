@@ -164,7 +164,8 @@ class MooncakeKVCacheTransferDefault final
   // shape's pages-per-logical-block factor (1 for the kv_split-sharded layout).
   void register_kv_cache_impl(const std::vector<xllm::KVCache>& kv_caches,
                               int64_t ssm_checkpoint_stride,
-                              int64_t replicated_block_pages = 1);
+                              int64_t replicated_block_pages = 1,
+                              bool has_grouped_cache_layout = false);
   bool remap_layer_slot_regions(int64_t layer_index,
                                 const std::vector<int32_t>& layer_slots,
                                 std::vector<ByteRegion>* regions) const;

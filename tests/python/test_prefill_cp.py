@@ -23,10 +23,42 @@ import pytest
 import torch
 
 from xllm.python import distributed
-from xllm.python.attention.csa2_attention import Csa2AttentionBackend, CSA2SharedRuntime
+from xllm.python.attention.csa2_attention import (
+    CSA2SharedRuntime,
+    Csa2AttentionBackend,
+    _restore_pcp_cache,
+    _token_cache_slots,
+)
 from xllm.python.attention.dsa_metadata import DsaMetadata
+from xllm.python.attention.kv_shard_layout import KVShardLayout
 from xllm.python.model_executor.cp_utils import CpContext
 from xllm.python.model_executor.prefill_cp import build_prefill_cp_plan
+
+
+def test_kv_split_slots_and_compact_read_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    # C2 example: each physical page holds two compressed rows. A KV
+    # resource consists of two stripes, and two requests share resource 3.
+    table = torch.tensor([[3, 1], [3, -1]], dtype=torch.int32)
+    rows = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 4])
+    seqs = torch.tensor([0] * 8 + [1])
+    cache = torch.empty(4, 2, 1)
+    rank0 = KVShardLayout(physical_dim=2, dcp_size=2, dcp_rank=0)
+    rank1 = KVShardLayout(physical_dim=2, dcp_size=2, dcp_rank=1)
+    assert _token_cache_slots(table, cache, rows, seqs, None, rank0).tolist() == [6, 7, -1, -1, 2, 3, -1, -1, -1]
+    assert _token_cache_slots(table, cache, rows, seqs, None, rank1).tolist() == [-1, -1, 6, 7, -1, -1, 2, 3, -1]
+
+    def gather(data: torch.Tensor, dim: int, world_size: int, group_name: str) -> torch.Tensor:
+        assert (dim, world_size, group_name) == (0, 2, "cp")
+        return torch.cat((data, data + 10), dim=0)
+
+    monkeypatch.setattr(distributed, "all_gather", gather, raising=False)
+    pages = torch.arange(8).view(4, 2, 1)
+    shared = CSA2SharedRuntime(key_cache=pages, key_block_table=table, index_cache=pages, index_block_table=table)
+    _restore_pcp_cache(shared, 2)
+    assert shared.key_block_table.tolist() == [[2, 5, 1, 4], [2, 5, -1, -1]]
+    read_rows = shared.key_cache.index_select(0, shared.key_block_table[0].to(torch.long))
+    assert read_rows.reshape(-1).tolist() == [6, 7, 16, 17, 2, 3, 12, 13]
+    assert torch.equal(shared.key_cache, shared.index_cache)
 
 
 def _context(rank: int) -> CpContext:

@@ -332,9 +332,18 @@ std::optional<std::string> validate_model_cp(const Options& options,
         if (degree == 2 && kernel_config.enable_mega_moe()) {
           return "Python V4.1 PCP EPLv2 requires MegaMoE off";
         }
-        if (kv_split != 1 || options.enable_graph() ||
+        if (kv_split > 1 &&
+            (kv_split != options.cp_size() || !is_pd_prefill_role(options) ||
+             options.kv_cache_transfer_mode() != "PUSH" ||
+             options.num_speculative_tokens() != 0 ||
+             ModelConfig::get_instance().enable_swa_bounded_replay())) {
+          return "Python V4.1 KV split requires the full PCP group, PD PUSH "
+                 "prefill, and disables speculative decoding and SWA bounded "
+                 "replay.";
+        }
+        if (options.enable_graph() ||
             options.enable_prefill_piecewise_graph()) {
-          return "Python V4.1 PCP requires replicated KV and disables graph";
+          return "Python V4.1 PCP disables graph";
         }
         if (kernel_config.enable_dsa_cp() ||
             kernel_config.enable_flashcomm1()) {

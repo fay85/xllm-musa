@@ -204,7 +204,8 @@ bool KVCacheTransfer::validate_transfer_mappings(
     const std::vector<KVTransferMapping>& mappings,
     const std::string& request_id,
     int32_t kv_split_size,
-    bool rank_local_mapping) {
+    bool rank_local_mapping,
+    bool replicated_swa) {
   if (kv_split_size < 1) {
     LOG(ERROR) << "KV cache transfer requires kv_split_size >= 1, request_id="
                << request_id << ", kv_split_size=" << kv_split_size;
@@ -223,8 +224,10 @@ bool KVCacheTransfer::validate_transfer_mappings(
     const std::optional<BlockType> block_type =
         block_type_from_cache_group_id(mapping.group_id);
     const bool validate_full_kv_split_coverage =
-        kv_split_size > 1 && !rank_local_mapping && block_type.has_value() &&
-        is_kv_split_cache_block_type(block_type.value());
+        block_type.has_value() && transfer_remote_stride(block_type.value(),
+                                                         rank_local_mapping,
+                                                         kv_split_size,
+                                                         replicated_swa) > 1;
     if (!validate_full_kv_split_coverage) {
       if (mapping.local_ids.size() != mapping.remote_ids.size()) {
         LOG(ERROR) << "KV cache transfer mapping size mismatch, request_id="
@@ -291,7 +294,8 @@ bool KVCacheTransfer::validate_transfer_mappings(
     if (!validate_transfer_mappings(info.mappings,
                                     info.request_id,
                                     kv_split_size,
-                                    info.rank_local_mapping)) {
+                                    info.rank_local_mapping,
+                                    info.replicated_swa)) {
       return false;
     }
   }
@@ -403,6 +407,15 @@ std::vector<TransferKVInfo> filter_kv_split_infos(
     for (KVTransferMapping& mapping : filtered.mappings) {
       const std::optional<BlockType> block_type =
           block_type_from_cache_group_id(mapping.group_id);
+      if (filtered.replicated_swa && block_type == BlockType::SWA) {
+        // SWA and compressor state stay replicated. Only one owner pushes
+        // the window to avoid concurrent writes into the same D pages.
+        if (kv_split_rank != 0) {
+          mapping.local_ids.clear();
+          mapping.remote_ids.clear();
+        }
+        continue;
+      }
       if (!block_type.has_value() ||
           !is_kv_split_cache_block_type(block_type.value())) {
         continue;
@@ -492,7 +505,8 @@ void advance_transfer_cursor_to_shared_prefix(Sequence* sequence,
         mapping.remote_shared_num,
         transfer_remote_stride(block_type.value(),
                                transfer_info->rank_local_mapping,
-                               kv_split_size));
+                               kv_split_size,
+                               transfer_info->replicated_swa));
     if (source_shared == 0) {
       continue;
     }

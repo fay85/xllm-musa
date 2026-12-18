@@ -356,6 +356,8 @@ struct TransferKVInfo {
   // one-to-one to local_ids. False means remote_ids is expanded across all
   // KV-split ranks and must be filtered before transfer.
   bool rank_local_mapping = false;
+  // Grouped sharded prefill sends the replicated SWA ring and state once.
+  bool replicated_swa = false;
   int32_t dp_rank = 0;
   InstanceInfo remote_instance_info;
 

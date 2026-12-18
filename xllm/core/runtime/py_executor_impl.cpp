@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
 #include "core/util/pybind_helper.h"
+#include "core/util/utils.h"
 #include "models/llm/py_causal_lm.h"
 
 namespace py = pybind11;
@@ -308,6 +309,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
             options_.speculative_algorithm()));
   const bool is_mla_prefill_kv_shard =
       enable_mla_ && py_causal_lm_->cp_size() > 1 &&
+      !util::is_deepseek_v41_model_type(args_.model_type()) &&
       py_causal_lm_->kv_split_size() > 1 &&
       (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill);
   if (is_decode_context_parallel || is_mla_prefill_kv_shard) {

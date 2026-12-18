@@ -1085,6 +1085,7 @@ KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {
   estimate.enable_chunked_prefill = options_.enable_chunked_prefill();
   estimate.enable_schedule_overlap = options_.enable_schedule_overlap();
   estimate.enable_prefix_cache = options_.enable_prefix_cache();
+  estimate.kv_split_size = parallel_args_.kv_split_size_effective();
   estimate.enable_disagg_pd = options_.enable_disagg_pd();
   estimate.instance_role = options_.instance_role();
   estimate.dp_size = parallel_args_.dp_size();
@@ -3371,7 +3372,15 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
   }
   const KVCacheShape shape = owner.make_cache_shape(capacity);
   const int32_t kv_split = parallel_args_.kv_split_size_effective();
-  if (shape.has_grouped_cache_layout()) {
+  const bool v41_pcp_split =
+      Platform::is_npu() &&
+      ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      util::is_deepseek_v41_model_type(args.model_type()) &&
+      options_.enable_disagg_pd() &&
+      options_.instance_role() == InstanceRole::PREFILL &&
+      kv_split == parallel_args_.cp_size();
+  if (shape.has_grouped_cache_layout() && !v41_pcp_split) {
     CHECK_EQ(kv_split, 1) << "DSV4 grouped cache does not support KV split.";
   }
   const std::optional<std::string> fp8_error =

@@ -279,6 +279,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
   info.request_id = full_info.request_id;
   info.reservation_id = full_info.reservation_id;
   info.rank_local_mapping = full_info.rank_local_mapping;
+  info.replicated_swa = full_info.replicated_swa;
   info.dp_rank = full_info.dp_rank;
   info.remote_instance_info = full_info.remote_instance_info;
 
@@ -343,8 +344,11 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     const size_t win_end =
         static_cast<size_t>(util::ceil_div(seq_len, block_size));
     const size_t map_end = std::min(win_end, local_ids.size());
-    const size_t remote_stride = transfer_remote_stride(
-        block_type.value(), full_info.rank_local_mapping, kv_split_size);
+    const size_t remote_stride =
+        transfer_remote_stride(block_type.value(),
+                               full_info.rank_local_mapping,
+                               kv_split_size,
+                               full_info.replicated_swa);
     const size_t remote_shared_num =
         static_cast<size_t>(full_mapping.remote_shared_num);
     // The D-side shared prefix counts DESTINATION blocks while the transfer

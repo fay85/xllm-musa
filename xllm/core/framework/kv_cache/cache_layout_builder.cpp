@@ -618,6 +618,11 @@ void apply_cache_shape_layout(const KVCacheShape& shape,
   context->replicated_block_pages =
       std::max<int64_t>(shape.replicated_block_pages(), 1);
   context->index_block_capacity = 0;
+  context->index_pages_per_resource =
+      uses_grouped_local_index_page(KVCacheTensorRole::INDEX,
+                                    shape.has_grouped_cache_layout())
+          ? 1
+          : 0;
   if (shape.kpool_layout() == KPoolCacheLayout::COMPRESSED_WITH_TAIL &&
       shape.has_index_cache_shape()) {
     context->index_block_capacity =

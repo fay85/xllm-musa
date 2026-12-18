@@ -504,10 +504,8 @@ class DsaAttentionBackend(AttentionBackend):
                 cache_slot_count = group_info.physical_dim
             else:
                 cache_slot_count = dummy_kv_len
-            required_columns = max(
-                (cache_slot_count + group_info.physical_dim - 1) // group_info.physical_dim,
-                1,
-            )
+            page_rows = group_info.logical_page_rows
+            required_columns = max((cache_slot_count + page_rows - 1) // page_rows, 1)
 
             device = fallback_device
             captured_columns = 0

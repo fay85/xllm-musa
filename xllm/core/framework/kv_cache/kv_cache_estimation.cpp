@@ -459,7 +459,11 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
       has_kv_cache) {
     const int64_t kv_block_size = dsv4_kv_block_size(npu_dsv4);
     CHECK_EQ(kv_block_size % block_size, 0);
-    publish_unit_blocks = kv_block_size / block_size;
+    const int32_t kv_split =
+        util::is_deepseek_v41_model_type(model_args.model_type())
+            ? options.kv_split_size
+            : 1;
+    publish_unit_blocks = kv_block_size / block_size * kv_split;
   }
   const int64_t burst_blocks =
       std::max(util::ceil_div(burst_budget, block_size), publish_unit_blocks);

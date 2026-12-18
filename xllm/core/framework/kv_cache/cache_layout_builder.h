@@ -67,6 +67,18 @@ inline int64_t indexer_pages_per_block() {
   return std::max<int32_t>(util::kv_split_size_effective(), 1);
 }
 
+// DeepSeek V4.1 grouped caches keep INDEX/INDEX_SCALE in owner-local slot
+// layout: dim 0 enumerates local resources and each resource owns one physical
+// page (the P-side gather combines owner pages when reading). The generic NPU
+// replicated indexer pool instead spans indexer_pages_per_block() rows per
+// logical resource. Mooncake manifest construction, memory registration and
+// apply_cache_shape_layout() share this predicate so both descriptions agree.
+inline bool uses_grouped_local_index_page(KVCacheTensorRole role,
+                                          bool has_grouped_cache_layout) {
+  return has_grouped_cache_layout && (role == KVCacheTensorRole::INDEX ||
+                                      role == KVCacheTensorRole::INDEX_SCALE);
+}
+
 // Physical tensor rows one logical cache block spans for `role`, the row-count
 // companion of the logical descriptor describe_cache_tensor() writes for the
 // same role: SSM packs its checkpoint stride into one block, the NPU indexer

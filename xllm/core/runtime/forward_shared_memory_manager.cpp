@@ -154,7 +154,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // embedding_ids into TypedBlockTables.
 // v20: sampled batch producer and PD reservation IDs.
 // v21: explicit default KV attention selection.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000015ULL;
+// v22: each PD transfer declares whether its SWA group is replicated.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000016ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -301,6 +302,7 @@ inline size_t get_transfer_kv_info_size(const TransferKVInfo& info) {
   return get_string_size(info.request_id) +
          get_string_size(info.reservation_id) +
          type_size<bool> +     // rank_local_mapping
+         type_size<bool> +     // replicated_swa
          type_size<int32_t> +  // dp_rank
          get_instance_info_size(info.remote_instance_info) +
          get_kv_transfer_mappings_size(info.mappings);
@@ -928,6 +930,7 @@ inline void write_transfer_kv_info(char*& buffer, const TransferKVInfo& info) {
   write_string(buffer, info.request_id);
   write_string(buffer, info.reservation_id);
   write_data(buffer, info.rank_local_mapping);
+  write_data(buffer, info.replicated_swa);
   write_data(buffer, info.dp_rank);
   write_instance_info(buffer, info.remote_instance_info);
   write_kv_transfer_mappings(buffer, info.mappings);
@@ -938,6 +941,7 @@ inline void write_transfer_kv_info(RawInputSerializeContext& context,
   write_string(context.descriptor, info.request_id);
   write_string(context.descriptor, info.reservation_id);
   write_data(context.descriptor, info.rank_local_mapping);
+  write_data(context.descriptor, info.replicated_swa);
   write_data(context.descriptor, info.dp_rank);
   write_instance_info(context, info.remote_instance_info);
   write_kv_transfer_mappings(context, info.mappings);
@@ -1798,6 +1802,7 @@ inline void read_transfer_kv_info(const char*& buffer, TransferKVInfo& info) {
   read_string(buffer, info.request_id);
   read_string(buffer, info.reservation_id);
   read_data(buffer, info.rank_local_mapping);
+  read_data(buffer, info.replicated_swa);
   read_data(buffer, info.dp_rank);
   read_instance_info(buffer, info.remote_instance_info);
   read_kv_transfer_mappings(buffer, info.mappings);
@@ -1807,6 +1812,7 @@ inline void read_transfer_kv_info(ReadContext& context, TransferKVInfo& info) {
   read_string(context, info.request_id);
   read_string(context, info.reservation_id);
   read_data(context, info.rank_local_mapping);
+  read_data(context, info.replicated_swa);
   read_data(context, info.dp_rank);
   read_instance_info(context, info.remote_instance_info);
   read_kv_transfer_mappings(context, info.mappings);

@@ -120,9 +120,11 @@ int32_t declared_cp_index_write_mode();
 // this rank's blocks) keeps the 1:1 layout.
 inline size_t transfer_remote_stride(BlockType type,
                                      bool rank_local_mapping,
-                                     uint32_t kv_split_size) {
-  const bool sharded =
-      is_kv_split_cache_block_type(type) && !rank_local_mapping;
+                                     uint32_t kv_split_size,
+                                     bool replicated_swa = false) {
+  const bool sharded = is_kv_split_cache_block_type(type) &&
+                       !rank_local_mapping &&
+                       !(type == BlockType::SWA && replicated_swa);
   return sharded && kv_split_size > 1 ? static_cast<size_t>(kv_split_size) : 1;
 }
 
@@ -316,7 +318,8 @@ class KVCacheTransfer {
       const std::vector<KVTransferMapping>& mappings,
       const std::string& request_id,
       int32_t kv_split_size,
-      bool rank_local_mapping = false);
+      bool rank_local_mapping = false,
+      bool replicated_swa = false);
 
   static bool validate_transfer_mappings(
       const std::vector<TransferKVInfo>& transfer_kv_infos,
