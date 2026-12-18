@@ -21,6 +21,7 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
+#include <algorithm>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -102,22 +103,48 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
           options_.is_draft_engine());
   executor_config["decode_tokens_per_req"] = tokens_per_sequence;
   const auto& execution_config = ExecutionConfig::get_instance();
-  if (!execution_config.graph_capture_sizes().empty()) {
-    std::vector<int32_t> capture_sizes =
-        Platform::graph_capture_size_unit() ==
-                GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK
-            ? execution_config.graph_capture_sizes()
-            : runtime::get_decode_graph_capture_sizes(options_,
-                                                      tokens_per_sequence);
-    // Request buckets are converted to runner layouts by the backend.
+  int32_t max_executor_rows = options_.max_seqs_per_batch();
+  int32_t executor_row_limit =
+      ExecutionConfig::get_instance().acl_graph_decode_batch_size_limit();
+  const bool glm_loop_draft =
+      options_.is_draft_engine() &&
+      executor_config["model_type"].cast<std::string>() == "glm_loop_mtp";
+  // MTP subworkers disable their own scheduling overlap. Draft prelaunch
+  // follows the outer scheduler policy already used to construct the model.
+  const bool two_row_draft =
+      glm_loop_draft && executor_config["enable_graph"].cast<bool>() &&
+      executor_config["enable_schedule_overlap"].cast<bool>() &&
+      options_.dp_size() == 1;
+  if (!execution_config.graph_capture_sizes().empty() &&
+      executor_config["enable_graph"].cast<bool>()) {
+    std::vector<int32_t> capture_sizes;
+    if (glm_loop_draft) {
+      const int32_t draft_rows =
+          std::min(max_executor_rows, std::max<int32_t>(1, executor_row_limit));
+      capture_sizes.push_back(draft_rows);
+      if (two_row_draft) {
+        // A prelaunched first step runs [repair,current] for each sequence.
+        capture_sizes.push_back(2 * draft_rows);
+      }
+    } else {
+      capture_sizes = Platform::graph_capture_size_unit() ==
+                              GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK
+                          ? execution_config.graph_capture_sizes()
+                          : runtime::get_decode_graph_capture_sizes(
+                                options_, tokens_per_sequence);
+    }
     executor_config[/*key=*/"graph_capture_sizes"] = std::move(capture_sizes);
   }
+  if (two_row_draft) {
+    max_executor_rows *= 2;
+    executor_row_limit *= 2;
+  }
   const auto executor_class = use_v2_ ? "PythonV2Executor" : "ModelExecutor";
-  py_executor_ = executor_module.attr(executor_class)(
-      py_causal_lm_->python_model(),
-      executor_config,
-      options_.max_seqs_per_batch(),
-      execution_config.acl_graph_decode_batch_size_limit());
+  py_executor_ =
+      executor_module.attr(executor_class)(py_causal_lm_->python_model(),
+                                           executor_config,
+                                           max_executor_rows,
+                                           executor_row_limit);
 }
 
 PyExecutorImpl::~PyExecutorImpl() {

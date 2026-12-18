@@ -103,6 +103,8 @@ struct SamplingSelection {
 };
 
 struct SamplingDistribution {
+  // Worker-local execution policy; requests do not select this optimization.
+  bool use_top_p_gather = false;
   torch::Tensor temperatures;
   torch::Tensor top_p;
   torch::Tensor top_k;

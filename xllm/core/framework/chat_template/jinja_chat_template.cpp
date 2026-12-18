@@ -23,6 +23,7 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/chat_template/tool_call_arguments.h"
+#include "core/framework/chat_template/tool_schema_context.h"
 
 namespace xllm {
 
@@ -87,6 +88,14 @@ std::string normalize_minja_tests(std::string chat_template) {
     // arguments. Minja represents missing arguments as null and only supports
     // `is none`, so normalize the test before Minja parses the template.
     replace_undefined_tests(block);
+
+    // Guard this exact if block in any template. When m.content is a string,
+    // Minja returns null for m.content[0], so accessing .output throws.
+    if (block == "{%- if m.content and m.content[0].output is defined -%}") {
+      block =
+          "{%- if m.content and m.content is not string and "
+          "m.content[0].output is defined -%}";
+    }
     chat_template.replace(
         block_pos, close_pos + close.size() - block_pos, block);
     search_pos = block_pos + block.size();
@@ -209,17 +218,31 @@ std::optional<std::string> JinjaChatTemplate::apply(
 
   nlohmann::ordered_json tools_json = nlohmann::json::array();
 
+  auto template_kwargs = chat_template_kwargs;
+  nlohmann::ordered_json raw_schemas;
+  const auto raw = template_kwargs.find(kRawHttpToolSchemas);
+  if (raw != template_kwargs.end() && raw->is_binary()) {
+    const auto& bytes = raw->get_binary();
+    raw_schemas = nlohmann::ordered_json::parse(bytes.begin(), bytes.end());
+    template_kwargs.erase(raw);
+  }
+  const bool has_raw_schemas =
+      raw_schemas.is_array() && raw_schemas.size() == json_tools.size();
+
   for (const auto& json_tool : json_tools) {
+    const size_t index = tools_json.size();
+    nlohmann::ordered_json parameters = json_tool.function.parameters;
+    if (has_raw_schemas && raw_schemas[index].is_object()) {
+      parameters = std::move(raw_schemas[index]);
+    }
     tools_json.emplace_back(nlohmann::ordered_json{
         {"type", json_tool.type},
         {"function",
-         nlohmann::ordered_json{
-             {"name", json_tool.function.name},
-             {"description", json_tool.function.description},
-             {"parameters", json_tool.function.parameters}}}});
+         nlohmann::ordered_json{{"name", json_tool.function.name},
+                                {"description", json_tool.function.description},
+                                {"parameters", std::move(parameters)}}}});
   }
-  // apply the template
-  return apply(messages_json, tools_json, chat_template_kwargs);
+  return apply(messages_json, tools_json, template_kwargs);
 }
 
 std::optional<std::string> JinjaChatTemplate::apply(

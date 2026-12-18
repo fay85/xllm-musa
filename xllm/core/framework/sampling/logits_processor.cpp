@@ -22,6 +22,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
+#include "core/util/env_var.h"
 #endif
 #include "core/kernels/ops_api.h"
 
@@ -80,7 +81,8 @@ void apply_temperatures(torch::Tensor& logits,
 namespace {
 void apply_top_k_top_p_torch_impl(torch::Tensor& logits,
                                   const torch::Tensor& top_k,
-                                  const torch::Tensor& top_p) {
+                                  const torch::Tensor& top_p,
+                                  [[maybe_unused]] bool use_top_p_gather) {
   auto [sorted_logits, logits_idx] =
       logits.sort(/*dim=*/-1, /*descending=*/true);
   const float filter_value = -std::numeric_limits<float>::infinity();
@@ -111,6 +113,23 @@ void apply_top_k_top_p_torch_impl(torch::Tensor& logits,
         sorted_logits.softmax(/*dim=*/-1, /*dtype=*/torch::kFloat32);
     const torch::Tensor probs_sum = probs.cumsum(/*dim=*/-1);
     const torch::Tensor mask = (probs_sum - probs) > processed_top_p;
+#if defined(USE_NPU)
+    static const bool force_top_p_gather =
+        util::get_bool_env("XLLM_ENABLE_NPU_TOP_P_GATHER", false);
+    if ((use_top_p_gather || force_top_p_gather) &&
+        logits.device().is_privateuseone() && !top_k.defined() &&
+        logits.size(-1) >= 131072 &&
+        logits.size(-1) <= std::numeric_limits<int32_t>::max()) {
+      // Invert the sort permutation and gather the mask in vocabulary order.
+      // This preserves boundary ties and updates the logits alias in place.
+      const torch::Tensor sorted_positions =
+          logits_idx.to(torch::kInt32)
+              .argsort(/*dim=*/-1, /*descending=*/false);
+      logits.masked_fill_(mask.gather(/*dim=*/-1, sorted_positions),
+                          filter_value);
+      return;
+    }
+#endif
     sorted_logits.masked_fill_(mask, filter_value);
   }
   // Speculative verification retains an alias of the target logits before
@@ -123,7 +142,8 @@ void apply_top_k_top_p_torch_impl(torch::Tensor& logits,
 
 void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& top_k,
-                       const torch::Tensor& top_p) {
+                       const torch::Tensor& top_p,
+                       bool use_top_p_gather) {
   if (!top_k.defined() && !top_p.defined()) {
     return;
   }
@@ -156,17 +176,18 @@ void apply_top_k_top_p(torch::Tensor& logits,
     return;
   }
 #endif
-  apply_top_k_top_p_torch_impl(logits, top_k, top_p);
+  apply_top_k_top_p_torch_impl(logits, top_k, top_p, use_top_p_gather);
 }
 
 void apply_logits_transforms(torch::Tensor& logits,
                              const torch::Tensor& temperatures,
                              const torch::Tensor& top_k,
-                             const torch::Tensor& top_p) {
+                             const torch::Tensor& top_p,
+                             bool use_top_p_gather) {
   if (temperatures.defined()) {
     apply_temperatures(logits, temperatures);
   }
-  apply_top_k_top_p(logits, top_k, top_p);
+  apply_top_k_top_p(logits, top_k, top_p, use_top_p_gather);
 }
 
 void apply_token_bitmask_inplace(torch::Tensor& logits,

@@ -563,6 +563,7 @@ TEST(MtpAsyncInputBuilderTest, PybindViewSelectsExpandedGraphMetadata) {
   py::object runner_class = runner_module.attr("DecodeAclGraphRunner");
   py::object runner = runner_class.attr("__new__")(runner_class);
   py::module_ types = py::module_::import("types");
+  runner.attr("model") = types.attr("SimpleNamespace")();
   runner.attr("attention_backend") = types.attr("SimpleNamespace")(
       py::arg("page_size") = kBlockSize, py::arg("is_mla") = false);
 

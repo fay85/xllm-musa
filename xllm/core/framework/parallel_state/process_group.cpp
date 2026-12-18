@@ -232,6 +232,28 @@ c10::intrusive_ptr<c10d::Store> create_tcp_store(const std::string& host,
   return c10::make_intrusive<c10d::TCPStore>(host, tcp_options);
 }
 
+std::vector<std::string> exchange_process_group_hosts(c10d::Store& store,
+                                                      int32_t global_rank,
+                                                      int32_t world_size,
+                                                      const std::string& host) {
+  CHECK_GT(world_size, 0);
+  CHECK_GE(global_rank, 0);
+  CHECK_LT(global_rank, world_size);
+  CHECK(!host.empty());
+  const std::string key_prefix = "xllm/subgroup_root_hosts/";
+  store.set(key_prefix + std::to_string(global_rank),
+            std::vector<uint8_t>(host.begin(), host.end()));
+  std::vector<std::string> rank_hosts;
+  rank_hosts.reserve(world_size);
+  for (int32_t rank = 0; rank < world_size; ++rank) {
+    const std::vector<uint8_t> value =
+        store.get(key_prefix + std::to_string(rank));
+    CHECK(!value.empty()) << "Missing rendezvous address for rank " << rank;
+    rank_hosts.emplace_back(value.begin(), value.end());
+  }
+  return rank_hosts;
+}
+
 void ProcessGroup::allreduce(torch::Tensor& input, c10d::ReduceOp op) {
   CHECK(pg_ != nullptr) << "Process group is not initialized.";
   allreduce_async(input, op)->wait();

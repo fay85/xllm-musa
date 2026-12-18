@@ -472,6 +472,28 @@ void CollectiveCommunicator::create_process_groups(
   parallel_args_->python_rendezvous_host_ = host;
   parallel_args_->python_rendezvous_port_ = world_group_port;
 
+#if defined(USE_NPU)
+  // Each subgroup's TCPStore must connect to its own root worker. In DP
+  // deployments that worker can live on a different host from the world root.
+  std::vector<std::string> rank_hosts;
+  if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
+      ::xllm::EPLBConfig::get_instance().rank_tablefile().empty() &&
+      (dp_size > 1 || cp_size > 1)) {
+    const std::string local_host = net::get_route_ip(master_addr);
+    CHECK(!local_host.empty()) << "Cannot resolve worker rendezvous address";
+    c10::intrusive_ptr<c10d::Store> store =
+        create_tcp_store(host, world_group_port, global_rank);
+    rank_hosts = exchange_process_group_hosts(
+        *store, global_rank, world_size, local_host);
+  }
+  const auto subgroup_root_host = [&](int32_t root_rank) -> std::string {
+    if (!rank_hosts.empty()) {
+      return rank_hosts.at(root_rank);
+    }
+    return get_rank_table_server_host(root_rank, host);
+  };
+#endif
+
   // Orthogonal CP x TP: the rank layout is
   //   rank = dp_rank * (cp_size * tp_size) + cp_rank * tp_size + tp_rank
   // so tensor parallelism spans world_size / (dp_size * cp_size), NOT
@@ -515,7 +537,11 @@ void CollectiveCommunicator::create_process_groups(
   if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
       tp_group_count > 1) {
     const int32_t tp_group_start = (global_rank / tp_size) * tp_size;
-    tp_host = get_rank_table_server_host(tp_group_start, host);
+    tp_host = subgroup_root_host(tp_group_start);
+    if (!rank_hosts.empty() && global_rank == tp_group_start) {
+      LOG(INFO) << "TP subgroup rendezvous root_rank=" << tp_group_start
+                << ", host=" << tp_host;
+    }
   }
 #endif
   tp_group_ = create_process_group(global_rank,
@@ -667,7 +693,7 @@ void CollectiveCommunicator::create_process_groups(
 #if defined(USE_NPU)
     if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "TORCH") {
       const int32_t dp_group_start = global_rank % dp_group_count;
-      dp_host = get_rank_table_server_host(dp_group_start, host);
+      dp_host = subgroup_root_host(dp_group_start);
     }
 #endif
     dp_local_process_group_ = create_process_group(global_rank,
@@ -726,7 +752,7 @@ void CollectiveCommunicator::create_process_groups(
     if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "TORCH") {
       const int32_t moe_tp_group_start =
           (global_rank / moe_tp_size) * moe_tp_size;
-      moe_tp_host = get_rank_table_server_host(moe_tp_group_start, host);
+      moe_tp_host = subgroup_root_host(moe_tp_group_start);
     }
 #endif
     moe_tp_group_ = create_process_group(global_rank,

@@ -19,7 +19,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "xllm_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
 namespace {
@@ -150,28 +150,62 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> sparse_flash_attention_lse(
   at::Tensor softmax_sum = std::get<2>(outputs);
   char* query_layout_ptr = const_cast<char*>(layout_query_str.c_str());
   char* kv_layout_ptr = const_cast<char*>(layout_kv_str.c_str());
-  EXEC_NPU_CMD(aclnnSparseFlashAttentionLse,
-               query,
-               key,
-               value,
-               sparse_indices,
-               block_table,
-               actual_seq_lengths_query,
-               actual_seq_lengths_kv,
-               query_rope,
-               key_rope,
-               scale_value,
-               sparse_block_size,
-               query_layout_ptr,
-               kv_layout_ptr,
-               sparse_mode,
-               pre_tokens,
-               next_tokens,
-               attention_mode,
-               return_softmax_lse,
-               attention_output,
-               softmax_max,
-               softmax_sum);
+  // Older vendor packages expose the LSE contract under its own name.
+  // The transformer V2 ABI adds an optional attention sink tensor.
+  static const bool has_legacy_lse =
+      aclnn::detail::get_op_api_func_addr(
+          "aclnnSparseFlashAttentionLseGetWorkspaceSize") != nullptr &&
+      aclnn::detail::get_op_api_func_addr("aclnnSparseFlashAttentionLse") !=
+          nullptr;
+  if (has_legacy_lse) {
+    EXEC_NPU_CMD(aclnnSparseFlashAttentionLse,
+                 query,
+                 key,
+                 value,
+                 sparse_indices,
+                 block_table,
+                 actual_seq_lengths_query,
+                 actual_seq_lengths_kv,
+                 query_rope,
+                 key_rope,
+                 scale_value,
+                 sparse_block_size,
+                 query_layout_ptr,
+                 kv_layout_ptr,
+                 sparse_mode,
+                 pre_tokens,
+                 next_tokens,
+                 attention_mode,
+                 return_softmax_lse,
+                 attention_output,
+                 softmax_max,
+                 softmax_sum);
+  } else {
+    const c10::optional<at::Tensor> no_sinks;
+    EXEC_NPU_CMD(aclnnSparseFlashAttentionV2,
+                 query,
+                 key,
+                 value,
+                 sparse_indices,
+                 block_table,
+                 actual_seq_lengths_query,
+                 actual_seq_lengths_kv,
+                 query_rope,
+                 key_rope,
+                 no_sinks,
+                 scale_value,
+                 sparse_block_size,
+                 query_layout_ptr,
+                 kv_layout_ptr,
+                 sparse_mode,
+                 pre_tokens,
+                 next_tokens,
+                 attention_mode,
+                 return_softmax_lse,
+                 attention_output,
+                 softmax_max,
+                 softmax_sum);
+  }
   return {attention_output, softmax_max, softmax_sum};
 }
 

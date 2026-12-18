@@ -171,6 +171,8 @@ inline const std::unordered_set<std::string>& mla_model_type_set() {
       "glm_moe_dsa_mtp",
       "glm5_next",      // GLM-5.3-Flash (absorbed MLA, NoPE, kv_lora=512)
       "glm5_next_mtp",  // GLM-5.3-Flash MTP draft (same absorbed-MLA attention)
+      "glm_loop",
+      "glm_loop_mtp",
       "joyai_llm_flash"};
   return kMlaModelTypeSet;
 }

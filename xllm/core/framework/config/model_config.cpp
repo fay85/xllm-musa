@@ -173,8 +173,20 @@ std::optional<std::string> ModelConfig::validate_python_speculative_decode(
     std::string_view model_type,
     std::string_view speculative_algorithm,
     int32_t num_speculative_tokens) {
-  if (!is_python_model_impl(model_impl) || num_speculative_tokens == 0 ||
-      !is_qwen3_5_model_type(model_type)) {
+  if (!is_python_model_impl(model_impl) || num_speculative_tokens == 0) {
+    return std::nullopt;
+  }
+  if (model_type == "glm_loop") {
+#if defined(USE_NPU)
+    if (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm) &&
+        (num_speculative_tokens == 1 || num_speculative_tokens == 3)) {
+      return std::nullopt;
+    }
+#endif
+    return "GLM Loop supports speculative decoding only with Ascend MTP and "
+           "num_speculative_tokens=1 or 3.";
+  }
+  if (!is_qwen3_5_model_type(model_type)) {
     return std::nullopt;
   }
 #if defined(USE_NPU)

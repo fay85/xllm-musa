@@ -152,7 +152,10 @@ TEST(SamplingParamsTest, TokenLookupFollowsSampleRowsAndConcatPadding) {
   EXPECT_TRUE(
       torch::equal(first.logprob_token_ids,
                    torch::tensor({{5, 1}, {-1, -1}, {2, -1}}, torch::kInt)));
+  EXPECT_FALSE(first.use_top_p_gather);
+  first.use_top_p_gather = true;
   SamplingParameters moved = first.to(torch::kCPU, torch::kFloat32);
+  EXPECT_TRUE(moved.use_top_p_gather);
   EXPECT_TRUE(torch::equal(moved.logprob_token_ids, first.logprob_token_ids));
 }
 

@@ -33,6 +33,7 @@ limitations under the License.
 #include "llm/deepseek_v4_dspark.h"                      // IWYU pragma: keep
 #include "llm/deepseek_v4_mtp.h"                         // IWYU pragma: keep
 #include "llm/glm5_next.h"                               // IWYU pragma: keep
+#include "llm/glm_loop.h"                                // IWYU pragma: keep
 #include "llm/kimi_k3.h"                                 // IWYU pragma: keep
 #include "llm/npu/deepseek_mtp.h"                        // IWYU pragma: keep
 #include "llm/npu/deepseek_v2.h"                         // IWYU pragma: keep

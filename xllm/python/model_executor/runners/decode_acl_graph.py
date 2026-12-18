@@ -300,6 +300,7 @@ _GraphKey = tuple[
     bool,
     tuple[torch.dtype, torch.device, tuple[int, ...]] | None,
     object | None,
+    int,
 ]
 
 
@@ -1003,6 +1004,13 @@ class DecodeAclGraphRunner(BaseRunner):
         )
         return ok
 
+    def _requires_host_kv_lengths(self) -> bool:
+        return bool(getattr(self.model, "acl_graph_requires_host_kv_lengths", False)) or getattr(
+            self.attention_backend,
+            "requires_host_kv_lengths",
+            not getattr(self.attention_backend, "is_mla", False),
+        )
+
     def _decode_metadata(
         self, metadata: AttentionMetadata, expanded: ExpandedDecodeMetadata | None
     ) -> tuple[
@@ -1026,13 +1034,7 @@ class DecodeAclGraphRunner(BaseRunner):
             raise RuntimeError("decode graph requires block and KV metadata")
         kv_seq_lens = kv_seq_lens.to(torch.int32)
         block_table = self._stage_metadata_tensor(block_table, kv_seq_lens.device, torch.int32)
-        is_mla = getattr(self.attention_backend, "is_mla", False)
-        requires_host_kv_lengths = getattr(
-            self.attention_backend,
-            "requires_host_kv_lengths",
-            not is_mla,
-        )
-        if not requires_host_kv_lengths:
+        if not self._requires_host_kv_lengths():
             # The C++ engine sizes kv_seq_lens_host_values by the global DP
             # batch, while block_table holds only this rank's local rows. When
             # the backend does not consume host KV lengths (e.g. sparse MLA),
@@ -1057,7 +1059,7 @@ class DecodeAclGraphRunner(BaseRunner):
             paged_kv_last_page_len.numel() != block_table.shape[0]
             or paged_kv_indptr.numel() != block_table.shape[0] + 1
         )
-        if _paged_missing and expanded is None:
+        if _paged_missing and expanded is None and not getattr(self.model, "acl_graph_sharded_kv", False):
             raise RuntimeError("decode graph requires paged KV metadata")
         if _paged_missing or _paged_mismatch:
             (
@@ -1091,7 +1093,7 @@ class DecodeAclGraphRunner(BaseRunner):
         kv_seq_lens_host_values: Sequence[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Build row paging metadata without dynamic-shape device operators."""
-        page_size = int(self.attention_backend.page_size)
+        page_size = self._graph_paging_size()
         if page_size <= 0:
             raise RuntimeError("decode graph page size must be positive")
         if kv_seq_lens_host_values is None or len(kv_seq_lens_host_values) != block_table.shape[0]:
@@ -1446,7 +1448,7 @@ class DecodeAclGraphRunner(BaseRunner):
         )
         if not paged_missing and not paged_mismatch:
             return
-        page_size = int(self.attention_backend.page_size)
+        page_size = self._graph_paging_size()
         table_width = int(block_table.shape[1])
         if (
             page_size > 0
@@ -1494,13 +1496,7 @@ class DecodeAclGraphRunner(BaseRunner):
         )
         # Backends with host length inputs require a valid list; a missing
         # or mis-sized host list is an expected "not compatible" (→ eager).
-        is_mla = getattr(self.attention_backend, "is_mla", False)
-        requires_host = getattr(
-            self.attention_backend,
-            "requires_host_kv_lengths",
-            not is_mla,
-        )
-        if requires_host:
+        if self._requires_host_kv_lengths():
             if host_values is None or len(host_values) != sequence_count:
                 return False
         paged_kv_indptr = expanded.paged_kv_indptr if expanded is not None else metadata.paged_kv_indptr
@@ -1515,7 +1511,7 @@ class DecodeAclGraphRunner(BaseRunner):
         if paged_missing or paged_mismatch:
             if host_values is None or len(host_values) != sequence_count:
                 return False
-            page_size = int(self.attention_backend.page_size)
+            page_size = self._graph_paging_size()
             table_width = int(block_table.shape[1])
             if page_size <= 0 or table_width <= 0:
                 return False
@@ -1636,7 +1632,8 @@ class DecodeAclGraphRunner(BaseRunner):
             graph_token_rows = max(int(c) for c in execution_counts)
         else:
             graph_token_rows = batch_size
-        expanded_view = resolve_expanded_decode_metadata(metadata, block_size=self.attention_backend.page_size)
+        page_size = self._graph_paging_size()
+        expanded_view = resolve_expanded_decode_metadata(metadata, block_size=page_size)
         is_verify, verify_width, admission_batch = self._shared_graph_plan(
             metadata,
             batch_size,
@@ -1691,6 +1688,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 adapter_signature = store.signature()
         slot_variant = 1 if lora_routing.slot_mode() and lora_routing.has_adapter_routing() else 0
         lora_routing.set_slot_active(slot_variant == 1)
+        block_columns = self._sharded_graph_block_columns(metadata, expanded_view, page_size)
         graph_key = self._graph_key(
             padded_batch_size,
             is_verify,
@@ -1702,6 +1700,7 @@ class DecodeAclGraphRunner(BaseRunner):
             mtp_topk_indices=mtp_topk_indices,
             slot_variant=slot_variant,
             adapter_signature=adapter_signature,
+            block_columns=block_columns,
         )
         entry = None if static_kernel is not None else self._graphs.get(graph_key)
         first_capture = entry is None
@@ -1712,6 +1711,8 @@ class DecodeAclGraphRunner(BaseRunner):
                 metadata,
                 input_batch,
                 expanded=expanded_view,
+                block_columns=block_columns,
+                page_size=page_size,
                 verify_width=verify_width,
                 slot_variant=slot_variant,
             )
@@ -1920,6 +1921,13 @@ class DecodeAclGraphRunner(BaseRunner):
             pending_preparation.ready_event.wait(self._stream)
         with torch.npu.stream(self._stream):
             entry.graph.replay()
+            if first_capture and block_columns:
+                logger.info(
+                    "ACL Graph replay submitted for sharded KV, draft=%s, rows=%d, page columns=%d",
+                    self._is_spec_draft,
+                    padded_batch_size,
+                    block_columns,
+                )
             output = self._slice_output(
                 entry.static_output,
                 batch_size,
@@ -2134,6 +2142,7 @@ class DecodeAclGraphRunner(BaseRunner):
         slot_variant: int = 0,
         adapter_signature: object | None = None,
         uses_windowed_kv_cache: bool = False,
+        block_columns: int = 0,
     ) -> _GraphKey:
         """Key the captured attention mode and execution shape."""
         topk_schema = (
@@ -2155,6 +2164,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 topk_schema,
                 slot_variant,
                 adapter_signature,
+                block_columns,
             )
         return (
             padded_batch_size,
@@ -2169,7 +2179,25 @@ class DecodeAclGraphRunner(BaseRunner):
             topk_schema,
             slot_variant,
             adapter_signature,
+            block_columns,
         )
+
+    def _graph_paging_size(self) -> int:
+        physical_size = int(self.attention_backend.page_size)
+        return (
+            physical_size * self.model.kv_split_size
+            if getattr(self.model, "acl_graph_sharded_kv", False)
+            else physical_size
+        )
+
+    def _sharded_graph_block_columns(
+        self, metadata: AttentionMetadata, expanded: ExpandedDecodeMetadata | None, page_size: int
+    ) -> int:
+        if not getattr(self.model, "acl_graph_sharded_kv", False):
+            return 0
+        context_len = self._max_graph_context_len(metadata, expanded)
+        pages = max(1, (context_len + page_size - 1) // page_size)
+        return 1 << (pages - 1).bit_length()
 
     def _max_graph_context_len(self, metadata: AttentionMetadata, expanded: ExpandedDecodeMetadata | None) -> int:
         """Use the same length admission on every DP rank, including empty ranks."""
@@ -2285,6 +2313,8 @@ class DecodeAclGraphRunner(BaseRunner):
         input_batch: InputBatch | None = None,
         *,
         expanded: ExpandedDecodeMetadata | None,
+        block_columns: int = 0,
+        page_size: int | None = None,
         verify_width: int = 1,
         slot_variant: int = 0,
     ) -> _DecodeGraphEntry:
@@ -2298,7 +2328,8 @@ class DecodeAclGraphRunner(BaseRunner):
             paged_kv_last_page_len,
         ) = self._decode_metadata(metadata, expanded)
         if self._paged_kv_indices_buffer is None:
-            page_size = self.attention_backend.page_size
+            if page_size is None:
+                page_size = self._graph_paging_size()
             max_blocks_per_sequence = (self.max_model_len + page_size - 1) // page_size
             # Capacity in TOKEN rows: MTP spec-verify captures N*width rows,
             # so the flat paged_kv_indices buffer must hold
@@ -2314,7 +2345,7 @@ class DecodeAclGraphRunner(BaseRunner):
 
         static_block_table = torch.zeros(
             padded_batch_size,
-            self._max_blocks_per_sequence,
+            block_columns or self._max_blocks_per_sequence,
             dtype=torch.int32,
             device=device,
         )
@@ -2694,6 +2725,8 @@ class DecodeAclGraphRunner(BaseRunner):
                 static_metadata.block_table.shape[1],
             )
             static_metadata.block_table[:batch_size, :copy_cols].copy_(src_bt[:batch_size, :copy_cols])
+            if getattr(self.model, "acl_graph_sharded_kv", False):
+                static_metadata.block_table[:batch_size, copy_cols:].zero_()
             if padded_batch_size > batch_size:
                 static_metadata.block_table[batch_size:].zero_()
 
@@ -3112,11 +3145,7 @@ class DecodeAclGraphRunner(BaseRunner):
         kv_seq_lens: list[int] | None,
         batch_size: int,
     ) -> None:
-        if not getattr(
-            self.attention_backend,
-            "requires_host_kv_lengths",
-            not getattr(self.attention_backend, "is_mla", False),
-        ):
+        if not self._requires_host_kv_lengths():
             return
         if kv_seq_lens is None:
             raise RuntimeError("decode ACL graph requires scheduler-provided host KV lengths")

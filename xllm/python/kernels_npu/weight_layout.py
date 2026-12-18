@@ -34,7 +34,7 @@ def _enable_internal_format() -> None:
     torch.npu.config.allow_internal_format = True
 
 
-def format_cast_nz(weight: torch.Tensor) -> torch.Tensor:
+def format_cast_nz(weight: torch.Tensor, *, customize_dtype: torch.dtype | None = None) -> torch.Tensor:
     """Cast one weight tensor to the fractal-NZ format.
 
     Idempotent: a tensor already stored in FRACTAL_NZ is returned unchanged.
@@ -42,6 +42,8 @@ def format_cast_nz(weight: torch.Tensor) -> torch.Tensor:
     _enable_internal_format()
     if torch_npu.get_npu_format(weight) == FRACTAL_NZ_FORMAT:
         return weight
+    if customize_dtype is not None:
+        return torch_npu.npu_format_cast(weight, FRACTAL_NZ_FORMAT, customize_dtype=customize_dtype)
     return torch_npu.npu_format_cast(weight, FRACTAL_NZ_FORMAT)
 
 

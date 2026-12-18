@@ -101,6 +101,10 @@ class Call {
   }
   void init_request_payload();
 
+  const brpc::Controller* http_controller() const {
+    return is_http_request_ ? controller_ : nullptr;
+  }
+
   // Sets the payload for handlers.
   void set_request_payload(butil::IOBuf payload) {
     request_payload_ = std::move(payload);

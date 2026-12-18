@@ -43,6 +43,12 @@ c10::intrusive_ptr<c10d::Store> create_tcp_store(const std::string& host,
                                                  int port,
                                                  int rank);
 
+// Publishes this worker's address and returns addresses in global rank order.
+std::vector<std::string> exchange_process_group_hosts(c10d::Store& store,
+                                                      int32_t global_rank,
+                                                      int32_t world_size,
+                                                      const std::string& host);
+
 class ProcessGroup {
  public:
   ProcessGroup(int32_t rank, int32_t world_size, const torch::Device& device)

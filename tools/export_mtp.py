@@ -43,7 +43,7 @@ from transformers import AutoConfig
 
 from scripts.logger import logger
 
-LEGACY_LAYER_MTP_MODEL_TYPES = {"deepseek_v3", "deepseek_v32", "glm4_moe", "glm_moe_dsa", "glm5_next"}
+LEGACY_LAYER_MTP_MODEL_TYPES = {"deepseek_v3", "deepseek_v32", "glm4_moe", "glm_moe_dsa", "glm5_next", "glm_loop"}
 MIMO_MTP_MODEL_TYPES = {"mimo"}
 QWEN3_5_MODEL_TYPES = {"qwen3_5", "qwen3_5_text"}
 QWEN3_5_MOE_MODEL_TYPES = {"qwen3_5_moe", "qwen3_5_moe_text"}
@@ -203,6 +203,7 @@ def get_mtp_architecture(model_type: str) -> str:
         "glm4_moe": "Glm4MoeMtpForCausalLM",
         "glm_moe_dsa": "GlmMoeDsaMtpForCausalLM",
         "glm5_next": "Glm5NextMtpForCausalLM",
+        "glm_loop": "GlmLoopMtpForCausalLM",
         "mimo": "MiMoMtpForCausalLM",
         "qwen3_5": "Qwen3_5MtpForCausalLM",
         "qwen3_5_text": "Qwen3_5MtpForCausalLM",
@@ -303,6 +304,18 @@ def update_and_save_config(config: ConfigView, output_dir: str, model_type: str,
 
     new_config.update(updates)
 
+    if model_type == "glm_loop":
+        new_config["quantization_config"] = config.get("quantization_config")
+        new_config["text_config"] = new_config["text_config"] | {
+            "model_type": mtp_model_type,
+            "num_hidden_layers": mtp_layer_count,
+            "layer_types": ["full_attention"],
+            "mlp_layer_types": ["sparse"],
+            "indexer_types": ["full"],
+            "first_k_dense_replace": 0,
+            "index_share_for_mtp_iteration": False,
+        }
+
     if model_type in QWEN3_5_EXPORT_MODEL_TYPES and isinstance(new_config.get("text_config"), dict):
         new_config["text_config"]["num_hidden_layers"] = mtp_layer_count
         new_config["text_config"]["mtp_num_hidden_layers"] = mtp_layer_count
@@ -322,6 +335,8 @@ def copy_non_safetensors_files(input_dir: str, output_dir: str) -> None:
 
 
 def get_mtp_weight_prefix(config: ConfigView, model_type: str) -> str:
+    if model_type == "glm_loop":
+        return f"model.language_model.layers.{get_mtp_layer_id(config, model_type)}"
     if model_type == "deepseek_v4":
         return "mtp.0."
     if model_type in MIMO_MTP_MODEL_TYPES:
@@ -334,7 +349,7 @@ def map_mtp_key(key: str, prefix: str, model_type: str) -> str | None:
     if key == "rot.weight":
         return "model.rot.weight"
 
-    if not key.startswith(prefix):
+    if not key.startswith(prefix) or (model_type == "glm_loop" and not key.startswith(prefix + ".")):
         return None
 
     if model_type == "deepseek_v4":

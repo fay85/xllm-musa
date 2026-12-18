@@ -254,6 +254,12 @@ void MooncakeKVCacheTransferBase::configure_cache_layout(
   fingerprint << model_args.model_type() << ":" << model_args.n_layers() << ":"
               << tensor_layout.kv_head_count << ":" << model_args.head_dim()
               << ":" << tensor_layout.index_head_count;
+  if (model_args.model_type() == "glm_loop" ||
+      model_args.model_type() == "glm_loop_mtp") {
+    // These formats use the same storage dtype and dimensions but different
+    // bytes. Compare the format before either peer can transfer cache pages.
+    fingerprint << "|glm_loop_latent:e4m3_block128_rounded_bf16";
+  }
   if (util::is_deepseek_v4_model_type(model_args.model_type())) {
     const bool npu_dsv4 =
         !util::is_deepseek_v41_family_model_type(model_args.model_type()) &&

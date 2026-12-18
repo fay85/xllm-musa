@@ -711,6 +711,16 @@ def moe_ep_hccl_info(device: torch.device | str) -> tuple[str, int, int]:
     group = _groups.get(("moe_ep", str(device_obj)))
     if group is None:
         raise RuntimeError(f"MoE EP dispatch requires an initialized process group for {device_obj}")
+    return _hccl_group_info(group, device_obj)
+
+
+def tp_hccl_info(device: torch.device | str) -> tuple[str, int, int]:
+    """Return the HCCL communicator for the local tensor-parallel replica."""
+    device_obj = torch.device(device)
+    return _hccl_group_info(tp_group(device_obj), device_obj)
+
+
+def _hccl_group_info(group: ProcessGroup, device_obj: torch.device) -> tuple[str, int, int]:
     rank, world_size = group.rank(), group.size()
     if world_size <= 1 or not 0 <= rank < world_size:
         raise RuntimeError(f"MoE EP dispatch requires an initialized multi-rank group: rank {rank}/{world_size}")

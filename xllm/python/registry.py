@@ -294,6 +294,24 @@ def _register_builtin_models() -> None:
         "deepseek_v4_mtp",
     )
     _register_model_path(
+        "xllm.python.models.glm_loop",
+        "GlmLoopForCausalLM",
+        "glm_loop",
+        "glm_loop_text",
+        "GlmLoopForCausalLM",
+    )
+    _register_model_path(
+        "xllm.python.models.glm_loop",
+        "GlmLoopMtpForCausalLM",
+        "glm_loop_mtp",
+    )
+    _register_model_path(
+        "xllm.python.models.glm_loop_vl",
+        "GlmLoopForConditionalGeneration",
+        "glm_loop_vl",
+        "GlmLoopForConditionalGeneration",
+    )
+    _register_model_path(
         "xllm.python.models.glm5_next",
         "Glm5NextForCausalLM",
         "glm5_next",

@@ -18,6 +18,9 @@ limitations under the License.
 #include <torch/csrc/distributed/c10d/HashStore.hpp>
 #endif
 
+#include <future>
+#include <torch/csrc/distributed/c10d/HashStore.hpp>
+
 #include "core/framework/parallel_state/collective_communicator.h"
 #include "core/framework/parallel_state/dit_collective_communicator.h"
 #include "core/framework/parallel_state/parallel_state.h"
@@ -56,6 +59,20 @@ TEST(CollectiveCommunicatorPolicyTest, DiTOmittedCfgSizeIsOneForParallelArgs) {
 
   EXPECT_EQ(communicator.parallel_args()->cfg_size(), 1);
   EXPECT_EQ(communicator.parallel_args()->get_group_size_by_type("cfg"), 1);
+}
+
+TEST(CollectiveCommunicatorPolicyTest,
+     DiscoversRemoteSubgroupRootWithoutRankTable) {
+  c10d::HashStore store;
+  auto remote = std::async(std::launch::async, [&store] {
+    return exchange_process_group_hosts(
+        store, /*global_rank=*/1, /*world_size=*/2, "192.0.2.2");
+  });
+  const std::vector<std::string> hosts = exchange_process_group_hosts(
+      store, /*global_rank=*/0, /*world_size=*/2, "192.0.2.1");
+  EXPECT_EQ(hosts, remote.get());
+  EXPECT_EQ(hosts.at(0), "192.0.2.1");
+  EXPECT_EQ(hosts.at(1), "192.0.2.2");
 }
 
 TEST(CollectiveCommunicatorPolicyTest,

@@ -2120,8 +2120,13 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
     // Expose the existing sampler's row selection to Python MTP. Top-k
     // tensors and their iteration lifetime stay entirely in the executor.
     const ModelArgs& model_args = context_.get_model_args();
+    processed_input.sampling_params.use_top_p_gather =
+        model_args.model_type() == "glm_loop" ||
+        model_args.model_type() == "glm_loop_mtp";
+    const bool glm_loop_topk_reuse = model_args.model_type() == "glm_loop_mtp";
     if (options_.is_draft_engine() &&
-        layer::is_mtp_dsa_topk_reuse_enabled(model_args) &&
+        (layer::is_mtp_dsa_topk_reuse_enabled(model_args) ||
+         glm_loop_topk_reuse) &&
         ModelConfig::is_python_model_impl(context_.get_model_impl())) {
       ModelSamplingInput sampling;
       sampling.parameters = processed_input.sampling_params;

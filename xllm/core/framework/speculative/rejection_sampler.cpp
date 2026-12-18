@@ -249,8 +249,11 @@ SampleOutput rejection_sample(
   // The ordinary sampler's transform contract is two-dimensional.
   auto flat_logits = process_logits(target_logits, params);
   if (params.sampling_mode != SamplingMode::GREEDY) {
-    apply_logits_transforms(
-        flat_logits, params.temperatures, params.top_k, params.top_p);
+    apply_logits_transforms(flat_logits,
+                            params.temperatures,
+                            params.top_k,
+                            params.top_p,
+                            params.use_top_p_gather);
   }
   const auto grouped_logits =
       flat_logits.view({num_sequences, verify_width, vocab_size});

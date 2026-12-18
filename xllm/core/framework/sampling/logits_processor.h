@@ -31,12 +31,14 @@ void apply_temperatures(torch::Tensor& logits,
 
 void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& top_k,
-                       const torch::Tensor& top_p);
+                       const torch::Tensor& top_p,
+                       bool use_top_p_gather = false);
 
 void apply_logits_transforms(torch::Tensor& logits,
                              const torch::Tensor& temperatures,
                              const torch::Tensor& top_k,
-                             const torch::Tensor& top_p);
+                             const torch::Tensor& top_p,
+                             bool use_top_p_gather = false);
 
 torch::Tensor process_logits(
     torch::Tensor& logits,

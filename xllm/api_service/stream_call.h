@@ -25,6 +25,7 @@ limitations under the License.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -215,11 +216,13 @@ class StreamCall : public Call {
   // an empty JSON array. jsonify_empty_array stays off so unrelated empty
   // fields are not exposed.
   bool write(const google::protobuf::Message& message,
-             std::string_view empty_array_field = {}) {
+             std::string_view empty_array_field = {},
+             const std::function<void(nlohmann::json&)>& transform_json = {}) {
     if (stream_finished_) {
       return false;
     }
-    if (!serialize_stream_response(message, empty_array_field)) {
+    if (!serialize_stream_response(
+            message, empty_array_field, transform_json)) {
       return false;
     }
     return write_sse_event();
@@ -267,12 +270,14 @@ class StreamCall : public Call {
   ::google::protobuf::Closure* done() { return done_; }
 
  private:
-  bool serialize_stream_response(const google::protobuf::Message& message,
-                                 std::string_view empty_array_field = {}) {
+  bool serialize_stream_response(
+      const google::protobuf::Message& message,
+      std::string_view empty_array_field,
+      const std::function<void(nlohmann::json&)>& transform_json) {
     io_buf_.clear();
     io_buf_.append("data: ");
     std::string err_msg;
-    if (empty_array_field.empty()) {
+    if (empty_array_field.empty() && !transform_json) {
       butil::IOBufAsZeroCopyOutputStream json_output(&io_buf_);
       if (!json2pb::ProtoMessageToJson(
               message, &json_output, json_options_, &err_msg)) {
@@ -296,17 +301,22 @@ class StreamCall : public Call {
                           "Failed to parse serialized SSE payload");
         return false;
       }
-      const std::string field(empty_array_field);
-      const auto existing = json.find(field);
-      if (existing != json.end() &&
-          (!existing->is_array() || !existing->empty())) {
-        LOG(ERROR) << "Refusing to materialize a non-empty field: " << field;
-        finish_with_error(
-            StatusCode::UNKNOWN,
-            "Refusing to materialize a non-empty field: " + field);
-        return false;
+      if (!empty_array_field.empty()) {
+        const std::string field(empty_array_field);
+        const auto existing = json.find(field);
+        if (existing != json.end() &&
+            (!existing->is_array() || !existing->empty())) {
+          LOG(ERROR) << "Refusing to materialize a non-empty field: " << field;
+          finish_with_error(
+              StatusCode::UNKNOWN,
+              "Refusing to materialize a non-empty field: " + field);
+          return false;
+        }
+        json[field] = nlohmann::json::array();
       }
-      json[field] = nlohmann::json::array();
+      if (transform_json) {
+        transform_json(json);
+      }
       try {
         io_buf_.append(json.dump());
       } catch (const nlohmann::json::exception& error) {

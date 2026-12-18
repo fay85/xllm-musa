@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include "core/framework/chat_template/tool_call_arguments.h"
+#include "core/framework/chat_template/tool_schema_context.h"
 
 namespace xllm {
 
@@ -247,6 +248,30 @@ TEST(JinjaChatTemplate, GlmArgumentsItemsUsesSortedKeys) {
   EXPECT_EQ(
       *result,
       R"(<arg_key>a</arg_key><arg_value>"北京"</arg_value><arg_key>z</arg_key><arg_value>2</arg_value>)");
+
+  // Tool declarations retain the request order even though call arguments are
+  // sorted.
+  const std::string schema_text =
+      "{% for m in results %}"
+      "{%- if m.content and m.content[0].output is defined -%}"
+      "{{ m.content[0].output }}"
+      "{%- else -%}plain{%- endif -%}|"
+      "{% endfor %}"
+      "{{ tools[0].function.parameters | tojson }}"
+      "{% if __xllm_raw_http_tool_schemas is defined %}leaked{% endif %}";
+  TestableJinjaChatTemplate schema_template(tool_history_args(schema_text));
+  const std::vector<JsonTool> tools = {
+      {"function", JsonFunction("test", "test", {{"a", 2.5}, {"z", 1.0}})}};
+  const std::string schemas = R"([{"z":1,"a":2.5}])";
+  nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
+  kwargs[kRawHttpToolSchemas] = nlohmann::ordered_json::binary(
+      std::vector<uint8_t>(schemas.begin(), schemas.end()));
+  kwargs["results"] = nlohmann::ordered_json::parse(
+      R"([{"content":"天气"},{"content":[{"output":"sunny"}]}])");
+  const ChatMessages messages = {Message("user", "hi")};
+  const auto rendered = schema_template.apply(messages, tools, kwargs);
+  ASSERT_TRUE(rendered.has_value());
+  EXPECT_EQ(*rendered, R"(plain|sunny|{"z": 1, "a": 2.5})");
 }
 
 TEST(JinjaChatTemplate, InvalidToolArgumentsNeverRenderEmptyFallback) {

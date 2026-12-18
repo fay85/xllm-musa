@@ -22,7 +22,9 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -103,7 +105,24 @@ bool send_delta_to_client_brpc(std::shared_ptr<CompletionCall> call,
       choice->set_index(seq_output.index);
       choice->set_text(seq_output.text);
       set_logprobs(choice, seq_output.logprobs);
-      if (!call->write(response)) {
+      std::function<void(nlohmann::json&)> transform_json;
+      if (seq_output.logprobs.has_value() && call->request().logprobs() > 0) {
+        transform_json = [&seq_output](nlohmann::json& payload) {
+          auto top_logprobs = nlohmann::json::array();
+          for (const auto& token : *seq_output.logprobs) {
+            auto candidates = nlohmann::json::object();
+            if (token.top_logprobs.has_value()) {
+              for (const auto& candidate : *token.top_logprobs) {
+                candidates[candidate.token] = candidate.logprob;
+              }
+            }
+            top_logprobs.emplace_back(std::move(candidates));
+          }
+          payload["choices"][0]["logprobs"]["top_logprobs"] =
+              std::move(top_logprobs);
+        };
+      }
+      if (!call->write(response, /*empty_array_field=*/{}, transform_json)) {
         return false;
       }
     }

@@ -17,6 +17,7 @@ limitations under the License.
 // Shared multimodal preprocessing for native MLU and Python GLM5-Next VLMs.
 
 #include "models/model_registry.h"
+#include "models/vlm/mposition/mposition.h"
 #include "processors/glm4v_prompt_processor.h"
 #include "processors/glm4v_video_processor.h"
 #include "processors/multimodal_processor.h"
@@ -37,5 +38,10 @@ using Glm5NextVLMultimodalProcessor =
                         Glm5NextVideoProcessor>;
 
 REGISTER_MULTIMODAL_PROCESSOR(glm5_next, Glm5NextVLMultimodalProcessor);
+
+#if defined(USE_NPU)
+REGISTER_MULTIMODAL_PROCESSOR(glm_loop, Glm5NextVLMultimodalProcessor);
+REGISTER_MPOSITION_GENERATOR(glm_loop, Glm4VMPositionGenerator);
+#endif
 
 }  // namespace xllm

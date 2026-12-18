@@ -57,18 +57,21 @@ def has_mx_dtypes() -> bool:
 
 def dynamic_mx_quant(
     value: torch.Tensor,
+    *,
+    scale_alg: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize activations to MXFP8 (e4m3 + ue8m0 per-32-group scale).
 
     Args:
         value: Activation tensor whose last dim is a multiple of 32.
+        scale_alg: Ascend shared-exponent selection algorithm.
 
     Returns:
         The e4m3-quantized tensor and the ue8m0 scale as uint8 bytes in the
         ``[..., K/64, 2]`` layout the quant matmuls expect.
     """
     quantized, scale = torch_npu.npu_dynamic_mx_quant(
-        value, dst_type=torch.float8_e4m3fn, scale_alg=0, round_mode="rint"
+        value, dst_type=torch.float8_e4m3fn, scale_alg=scale_alg, round_mode="rint"
     )
     return quantized, scale.view(torch.uint8)
 

@@ -32,6 +32,8 @@ limitations under the License.
 #include <string_view>
 #include <unordered_set>
 
+#include "core/util/env_var.h"
+
 namespace xllm {
 namespace net {
 
@@ -131,6 +133,12 @@ bool is_valid_host_port(const std::string& address) {
 }
 
 std::string get_local_ip_addr() {
+  if (const auto local_ip = util::get_optional_string_env("XLLM_LOCAL_IP")) {
+    sockaddr_in addr{};
+    CHECK_EQ(inet_pton(AF_INET, local_ip->c_str(), &addr.sin_addr), 1)
+        << "XLLM_LOCAL_IP must be a valid IPv4 address";
+    return *local_ip;
+  }
   char ip[INET_ADDRSTRLEN]{'\0'};
   char hostname[256];
   int ret = gethostname(hostname, sizeof(hostname));

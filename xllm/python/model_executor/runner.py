@@ -146,6 +146,10 @@ class Runner:
                 and int(config.get("ep_size", 1)) > 1
             )
             is_spec_draft = bool(config.get("is_draft_engine", False))
+            # Models with replica-local collectives can capture and replay at
+            # their own batch shape even while another replica runs prefill.
+            if getattr(self.model, "acl_graph_replica_local", False):
+                dp_size, dp_rank = 1, 0
             return DecodeAclGraphRunner(
                 self.model,
                 attention_backend,

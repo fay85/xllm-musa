@@ -26,6 +26,7 @@ limitations under the License.
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -1294,6 +1295,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
           mtp_async::CombinedDraftExecutionPath::GLM_MOE_DSA_SPARSE_ATTENTION;
   const bool use_continuous_python_drafts =
       (use_device_target_context || use_prelaunched_first_draft) &&
+      // GLM Loop's target FIA uses exact host KV lengths. Only the first
+      // draft consumes device-corrected metadata before host materialization.
+      context_.get_model_args().model_type() != "glm_loop" &&
       supports_torch_combined_first_draft(input);
   const bool use_continuous_drafts =
       use_continuous_dsa_drafts || use_continuous_python_drafts;
@@ -2060,6 +2064,14 @@ bool MTPWorkerImpl::supports_torch_combined_first_draft(
       draft_impl_->context_.get_model_args().model_type();
   const std::string& npu_backend =
       ::xllm::KernelConfig::get_instance().npu_kernel_backend();
+  if (target_model_type == "glm_loop" && draft_model_type == "glm_loop_mtp") {
+    return ExecutionConfig::get_instance().enable_graph() &&
+           npu_backend == "TORCH" && parallel_args_.dp_size() == 1 &&
+           ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+           ModelConfig::is_python_model_impl(
+               draft_impl_->context_.get_model_impl()) &&
+           !input.input_params.has_swa_block_table();
+  }
   const bool supported =
       mtp_async::supports_torch_combined_first_draft_configuration(
           target_model_type,
@@ -2344,6 +2356,12 @@ void MTPWorkerImpl::prepare_empty_validate_inputs(
   scale_speculative_parallel_token_counts(input_params, num_val_tokens);
 
   if (!use_chunked_prefill_spec_verify_path()) {
+    // Match prepare_validate_inputs: an idle DP shard has no expanded rows,
+    // but must publish the same packed verification width as its busy peer.
+    if (context_.get_model_args().model_type() == "glm_loop") {
+      input_params.meta.num_speculative_tokens =
+          options_.num_speculative_tokens();
+    }
     return;
   }
 
@@ -2470,6 +2488,12 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
       decode_buffers,
       decode_options,
       /*materialize_tokens=*/!use_explicit_spec_verify_replay_update);
+  if (!decode_options.per_request &&
+      context_.get_model_args().model_type() == "glm_loop") {
+    // Export the number of verification rows per request to the ACL runner.
+    input_params.meta.num_speculative_tokens =
+        options_.num_speculative_tokens();
+  }
 
   if (!input.json_object_states.empty()) {
     // Validation installs exact per-position JSON masks after the draft
@@ -3222,7 +3246,11 @@ SampleOutput MTPWorkerImpl::validate(
   const auto verify_draft_token_ids =
       JsonObjectDecodeAdapter::mask_invalid_draft_tokens(draft_token_ids,
                                                          invalid_draft);
-  return run_rejection_sampling(verify_sampling_params,
+  SamplingParameters effective_verify_sampling = verify_sampling_params;
+  if (context_.get_model_args().model_type() == "glm_loop") {
+    effective_verify_sampling.use_top_p_gather = true;
+  }
+  return run_rejection_sampling(effective_verify_sampling,
                                 verify_draft_token_ids,
                                 draft_logits,
                                 target_output.logits,

@@ -475,6 +475,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   // Keep the internal Python class-resolution key behind this typed bridge.
   if (is_vlm && module_name == "glm5_next") {
     module_name = "glm5_next_vl";
+  } else if (is_vlm && module_name == "glm_loop") {
+    module_name = "glm_loop_vl";
   }
 
   py::module_ registry = py::module_::import("xllm.python.registry");
@@ -683,6 +685,8 @@ py::dict PyCausalLM::build_config_dict(
   // (graph-capturable) inside the HCCL window; the Python executor gates
   // capture on the same policy and over-capacity steps stay on the
   // variable-length AllToAllV transport, which remains eager-only.
+  d["enable_schedule_overlap"] =
+      SchedulerConfig::get_instance().enable_schedule_overlap();
   d["enable_graph"] = requires_eager_execution
                           ? false
                           : ExecutionConfig::get_instance().enable_graph();

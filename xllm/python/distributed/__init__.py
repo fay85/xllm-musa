@@ -58,6 +58,7 @@ from xllm.python.distributed.collectives import (
     tp_all_gather,
     tp_all_reduce,
     tp_group,
+    tp_hccl_info,
     tp_rank,
     world_topology,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "engram_all_gather_object",
     "engram_barrier",
     "tp_group",
+    "tp_hccl_info",
     "init_group",
     "tp_rank",
     "cp_rank",

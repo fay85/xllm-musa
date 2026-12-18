@@ -176,7 +176,9 @@ class Glm5NextVisionConfig:
     # GLM-5.3-Flash SwiGLU clamp limit. HF's Glm5NextConfig injects this into the
     # vision config from text_config.swiglu_limit (always 10.0 for this
     # checkpoint). Applied to gate/up projections in VisionMLP + VisionPatchMerger.
-    swiglu_limit: float = 10.0
+    swiglu_limit: float | None = 10.0
+    fp32_rotary: bool = False
+    reference_math: bool = False
     tp_size: int = 1
     tp_rank: int = 0
     encoder_dp_size: int = 1
@@ -257,16 +259,23 @@ class Glm5NextVisionConfig:
 class VisionRMSNorm(nn.Module):
     """Weighted RMSNorm with one rounding after FP32 normalization and scaling."""
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+    def __init__(self, hidden_size: int, eps: float = 1e-6, *, reference_math: bool = False) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
+        self.reference_math = reference_math
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.reference_math:
+            summed = hidden_states if residual is None else hidden_states + residual
+            values = summed.float()
+            inv_rms = torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + self.variance_epsilon)
+            output = self.weight * (values * inv_rms).to(summed.dtype)
+            return output if residual is None else (output, summed)
         if residual is not None:
             return kernels.fused_add_rms_norm(hidden_states, residual, self.weight, self.variance_epsilon)
         return kernels.rms_norm(hidden_states, self.weight, self.variance_epsilon)
@@ -356,7 +365,7 @@ def _apply_rotary_pos_emb_vision(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if q.device.type == "npu" and q.dtype == torch.bfloat16 and q.shape[-1] == 64:
+    if q.device.type == "npu" and q.dtype == cos.dtype == sin.dtype == torch.bfloat16 and q.shape[-1] == 64:
         # RotaryMul keeps the FP32 multiply/add rounding used by the
         # reference while avoiding the separate casts and elementwise ops.
         cos_full = cos.unsqueeze(0).unsqueeze(-2)
@@ -451,8 +460,9 @@ class VisionAttention(nn.Module):
         )
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = 0.0
-        self.q_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
-        self.k_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
+        self.q_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps, reference_math=cfg.reference_math)
+        self.k_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps, reference_math=cfg.reference_math)
+        self.reference_math = cfg.reference_math
 
     def forward(
         self,
@@ -472,18 +482,27 @@ class VisionAttention(nn.Module):
         cos, sin = position_embeddings
         query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
 
-        attn_output = kernels.packed_infer_attention(
-            query_states.contiguous(),
-            key_states.contiguous(),
-            value_states.contiguous(),
-            actual_seq_lengths=cu_seqlens,
-            num_heads=self.num_heads_local,
-            num_key_value_heads=self.num_heads_local,
-            scale=self.scaling,
-        )
-        attn_output = attn_output.reshape(seq_length, -1).contiguous()
-        attn_output = self.proj(attn_output)
-        return attn_output
+        if self.reference_math:
+            attention_chunks = []
+            start = 0
+            for end in cu_seqlens:
+                q, k, v = (tensor[start:end].transpose(0, 1) for tensor in (query_states, key_states, value_states))
+                scores = torch.matmul(q, k.transpose(-2, -1)) * self.scaling
+                probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+                attention_chunks.append(torch.matmul(probs, v).transpose(0, 1))
+                start = end
+            attn_output = torch.cat(attention_chunks)
+        else:
+            attn_output = kernels.packed_infer_attention(
+                query_states.contiguous(),
+                key_states.contiguous(),
+                value_states.contiguous(),
+                actual_seq_lengths=cu_seqlens,
+                num_heads=self.num_heads_local,
+                num_key_value_heads=self.num_heads_local,
+                scale=self.scaling,
+            )
+        return self.proj(attn_output.reshape(seq_length, -1).contiguous())
 
 
 class VisionMLP(nn.Module):
@@ -530,11 +549,13 @@ class VisionMLP(nn.Module):
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up_proj(hidden_state)
-        if self.act_fn is F.silu:
-            return self.down_proj(_glm5_next_swiglu(gate_up, self.swiglu_limit))
+        limit = self.swiglu_limit
+        if limit is not None and self.act_fn is F.silu:
+            return self.down_proj(_glm5_next_swiglu(gate_up, limit))
         gate, up = gate_up.chunk(2, dim=-1)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        if limit is not None:
+            gate = gate.clamp(max=limit)
+            up = up.clamp(min=-limit, max=limit)
         return self.down_proj(self.act_fn(gate) * up)
 
 
@@ -544,8 +565,8 @@ class VisionBlock(nn.Module):
     def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
         # Block and final tower norms use the checkpoint's vision epsilon.
-        self.norm1 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.norm2 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm1 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, reference_math=cfg.reference_math)
+        self.norm2 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, reference_math=cfg.reference_math)
         self.attn = VisionAttention(cfg)
         self.mlp = VisionMLP(cfg, bias=cfg.attention_bias)
 
@@ -585,7 +606,7 @@ class VisionPatchMerger(nn.Module):
         hidden_act: str,
         bias: bool = False,
         tp_size: int = 1,
-        swiglu_limit: float = 10.0,
+        swiglu_limit: float | None = 10.0,
         tp_rank: int = 0,
     ) -> None:
         super().__init__()
@@ -609,11 +630,13 @@ class VisionPatchMerger(nn.Module):
         hidden_state = self.proj(hidden_state)
         hidden_state = self.act1(self.post_projection_norm(hidden_state))
         gate_up = self.gate_up_proj(hidden_state)
-        if self.act_fn is F.silu:
-            return self.down_proj(_glm5_next_swiglu(gate_up, self.swiglu_limit))
+        limit = self.swiglu_limit
+        if limit is not None and self.act_fn is F.silu:
+            return self.down_proj(_glm5_next_swiglu(gate_up, limit))
         gate, up = gate_up.chunk(2, dim=-1)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        if limit is not None:
+            gate = gate.clamp(max=limit)
+            up = up.clamp(min=-limit, max=limit)
         return self.down_proj(self.act_fn(gate) * up)
 
 
@@ -685,7 +708,7 @@ class Glm5NextVisionModel(nn.Module):
         )
         self.downsample = VisionPatchDownsample(cfg)
         # Keep the final norm consistent with the configured block norms.
-        self.post_layernorm = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.post_layernorm = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, reference_math=cfg.reference_math)
 
         self.to(dtype=dtype, device=device)
 
@@ -710,7 +733,8 @@ class Glm5NextVisionModel(nn.Module):
         hidden_states = self.patch_embed(hidden_states)
         rotary_emb = self.rotary_pos_emb(position_ids)
         emb = torch.cat((rotary_emb, rotary_emb), dim=-1)
-        position_embeddings = (emb.cos().to(hidden_states.dtype), emb.sin().to(hidden_states.dtype))
+        rotary_dtype = torch.float32 if self.cfg.fp32_rotary else hidden_states.dtype
+        position_embeddings = (emb.cos().to(rotary_dtype), emb.sin().to(rotary_dtype))
 
         for blk in self.blocks:
             hidden_states = blk(

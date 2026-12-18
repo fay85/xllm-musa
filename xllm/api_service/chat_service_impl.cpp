@@ -30,6 +30,7 @@ limitations under the License.
 #include <type_traits>
 #include <unordered_set>
 
+#include "api_service/http_request_body.h"
 #include "api_service/mm_service_utils.h"
 #include "api_service/per_request_metrics.h"
 #include "api_service/request_admission.h"
@@ -41,6 +42,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/chat_template/tool_schema_context.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/lora/lora_runtime.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -585,6 +587,42 @@ std::vector<Message> chat_messages_from_proto(const proto::ChatRequest& request,
   }
   return messages;
 }
+// Protobuf Struct preserves schema values but loses JSON member order and
+// represents all numbers as double. Keep the HTTP schemas for rendering.
+void preserve_http_tool_schemas(const ChatCall& call, RequestParams& params) {
+  const brpc::Controller* controller = call.http_controller();
+  if (controller == nullptr || params.tools.empty()) {
+    return;
+  }
+  const auto [status, size] = api_service::http_json_body_length(*controller);
+  if (!status.ok()) {
+    return;
+  }
+  std::string body;
+  controller->request_attachment().copy_to(&body, size, 0);
+  const auto wire = nlohmann::ordered_json::parse(body, nullptr, false);
+  if (!wire.is_object()) {
+    return;
+  }
+  const auto tools = wire.find("tools");
+  if (tools == wire.end() || !tools->is_array() ||
+      tools->size() != params.tools.size()) {
+    return;
+  }
+
+  auto schemas = nlohmann::ordered_json::array();
+  for (const auto& tool : *tools) {
+    const auto function = tool.find("function");
+    if (function == tool.end() || !function->is_object()) {
+      return;
+    }
+    const auto schema = function->find("parameters");
+    schemas.push_back(schema == function->end() ? nullptr : *schema);
+  }
+  const std::string serialized = schemas.dump();
+  params.chat_template_kwargs[kRawHttpToolSchemas] = nlohmann::json::binary(
+      std::vector<uint8_t>(serialized.begin(), serialized.end()));
+}
 
 struct ChatRpcMetricsContext final {
   bool timing_enabled = false;
@@ -774,6 +812,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  preserve_http_tool_schemas(*call, request_params);
   request_params.timing = call->request_timing();
   request_params.observation = call->observation_collector();
   if (lora_pinned.has_value()) {

@@ -3117,6 +3117,14 @@ def test_xfia_graph_accepts_device_only_lengths() -> None:
     runner._fill_host_metadata(entry, None, batch_size=4)
     assert entry.static_metadata.kv_seq_lens_host_values == [1] * 4
 
+    runner.model.acl_graph_requires_host_kv_lengths = True
+    runner.attention_backend.is_mla = True
+    assert not runner._has_compatible_decode_metadata(torch.arange(4), metadata, expanded=None)
+    metadata.kv_seq_lens_host_values = metadata.kv_seq_lens.tolist()
+    _, _, host_lengths, *_ = runner._decode_metadata(metadata, None)
+    runner._fill_host_metadata(entry, host_lengths, batch_size=4)
+    assert entry.static_metadata.kv_seq_lens_host_values == metadata.kv_seq_lens_host_values
+
 
 @pytest.mark.parametrize("num_sequences", [1, 2, 3, 8])
 def test_xfia_draft_proposal_graph_accepts_request_scoped_metadata(num_sequences: int) -> None:
@@ -3456,6 +3464,8 @@ def _engram_execute_harness(
         input_batch: InputBatch | None = None,
         *,
         expanded: ExpandedDecodeMetadata | None,
+        block_columns: int = 0,
+        page_size: int | None = None,
         verify_width: int = 1,
         slot_variant: int = 0,
     ) -> SimpleNamespace:
@@ -4078,6 +4088,19 @@ def test_row_aligned_paging_stages_all_host_metadata() -> None:
     assert indptr.tolist() == [0, 1, 2, 4]
     assert indices.tolist() == [10, 20, 30, 31]
     assert last_page_len.tolist() == [1, 128, 1]
+
+    runner.model.acl_graph_sharded_kv = True
+    runner.model.kv_split_size = 2
+    metadata = _metadata(None)
+    metadata.kv_seq_lens_host_values = [513]
+    table = torch.tensor([[5, 6, 7]], dtype=torch.int32)
+    indptr, pages, tail = runner._build_row_aligned_paged_kv_metadata(table, metadata.kv_seq_lens_host_values)
+    assert indptr.tolist() == [0, 3]
+    assert pages.tolist() == [5, 6, 7]
+    assert tail.tolist() == [1]
+    assert runner._sharded_graph_block_columns(metadata, None, runner._graph_paging_size()) == 4
+    metadata.kv_seq_lens_host_values = [512]
+    assert runner._sharded_graph_block_columns(metadata, None, runner._graph_paging_size()) == 2
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])

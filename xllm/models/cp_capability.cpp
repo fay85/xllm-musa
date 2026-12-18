@@ -230,14 +230,14 @@ std::optional<std::string> validate_model_cp(const Options& options,
           "glm_moe_dsa",
           "glm5_next",
           "deepseek_v41",
+          "glm_loop",
       };
       if (kPythonCpCapableModels.find(model_type) ==
           kPythonCpCapableModels.end()) {
         return "Python model-side CP does not support model_type=" +
                model_type +
                "; supported models are qwen3, qwen3_vl, glm_moe_dsa, "
-               "deepseek_v41, and "
-               "glm5_next.";
+               "deepseek_v41, glm5_next, and glm_loop.";
       }
       // Consume the shared glm5_next+DFlash2 pairing predicate (like the
       // aux-capture gate above) so the algorithm whitelist cannot drift
@@ -297,6 +297,20 @@ std::optional<std::string> validate_model_cp(const Options& options,
           static_cast<uint64_t>(global_world_size) / parallel_width);
       const int32_t kv_split =
           ParallelConfig::get_instance().kv_split_size_effective();
+      if (model_type == "glm_loop") {
+        if (options.cp_size() != 2 || attn_tp_size < 2 ||
+            options.ep_size() != global_world_size) {
+          return "Python GLM Loop PCP requires CP2, TP size >= 2 and EP "
+                 "spanning both TP groups";
+        }
+        if (kv_split > 1 && options.enable_prefill_piecewise_graph()) {
+          return "Python GLM Loop KV sharding requires eager prefill";
+        }
+        if (options.enable_disagg_pd() ||
+            options.instance_role() != InstanceRole::DEFAULT) {
+          return "Python GLM Loop PCP requires standalone DEFAULT execution";
+        }
+      }
 #if defined(USE_NPU)
       if (model_type == "deepseek_v41") {
         if (attn_tp_size != 1 ||

@@ -204,6 +204,7 @@ void SamplingParameters::init(
 SamplingParameters SamplingParameters::to(const torch::Device& device,
                                           torch::ScalarType dtype) const {
   SamplingParameters params;
+  params.use_top_p_gather = use_top_p_gather;
 
   // selected/sample indices are tiny control tensors and
   // correctness-critical. Use blocking H2D copies to avoid consuming

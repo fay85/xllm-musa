@@ -388,14 +388,15 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
   options.instance_role(InstanceRole::PREFILL);
 
   parallel_config.kv_split_size(1);
-  EXPECT_EQ(validate_model_cp(options,
-                              EngineType::LLM,
-                              "glm_moe_dsa_mtp",
-                              /*global_world_size=*/16),
-            std::optional<std::string>(
-                "Python model-side CP does not support "
-                "model_type=glm_moe_dsa_mtp; supported models are qwen3, "
-                "qwen3_vl, glm_moe_dsa, deepseek_v41, and glm5_next."));
+  EXPECT_EQ(
+      validate_model_cp(options,
+                        EngineType::LLM,
+                        "glm_moe_dsa_mtp",
+                        /*global_world_size=*/16),
+      std::optional<std::string>(
+          "Python model-side CP does not support "
+          "model_type=glm_moe_dsa_mtp; supported models are qwen3, "
+          "qwen3_vl, glm_moe_dsa, deepseek_v41, glm5_next, and glm_loop."));
 
   parallel_config.kv_split_size(3);
   EXPECT_EQ(validate_model_cp(options,

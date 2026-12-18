@@ -81,6 +81,8 @@ bool is_torch_only_model_type(const std::string& model_type) {
       "deepseek_v4_mtp",
       "deepseek_v41",
       "glm5_next_mtp",
+      "glm_loop",
+      "glm_loop_mtp",
       "qwen3_5",
       "qwen3_5_text",
       "qwen3_5_moe",
