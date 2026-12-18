@@ -134,6 +134,20 @@ set(_TORCH_MUSA_KERNEL_SRCS
   fused_qknorm_rope.cu
   # Block-wise FP8 GEMM through the source-built MATE BMM operator.
   fp8_block_gemm.cpp
+  qwen4/moe_gemv.cu
+  qwen4/qsa.cu
+  qwen4/hc.cu
+  qwen4/ple.cu
+  qwen4/moe.cu
+  qwen4/attention.cu
+  qwen4/gdn.cu
+  register/qwen4.cpp
+  register/attention.cpp
+  register/gdn.cpp
+  register/moe.cpp
+  register/normalization.cpp
+  register/collectives.cpp
+  register/gemm.cpp
   musa_moe_gemm.cpp
   musa_fused_moe_aot.cpp
   moe_align.cu

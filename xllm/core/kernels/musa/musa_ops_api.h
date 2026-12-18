@@ -51,6 +51,161 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_align_block_size(
 
 torch::Tensor moe_sum_reduce(const torch::Tensor& assignments);
 
+torch::Tensor qwen4_moe_gemv(const torch::Tensor& input,
+                             const torch::Tensor& ids,
+                             const torch::Tensor& weights,
+                             const torch::Tensor& gate_up,
+                             const std::optional<torch::Tensor>& gate_up_scale,
+                             const torch::Tensor& down,
+                             const std::optional<torch::Tensor>& down_scale);
+
+torch::Tensor qwen4_moe_decode_fused(
+    const torch::Tensor& input,
+    const torch::Tensor& router_logits,
+    const torch::Tensor& gate_up,
+    const std::optional<torch::Tensor>& gate_up_scale,
+    const torch::Tensor& down,
+    const std::optional<torch::Tensor>& down_scale,
+    const std::optional<torch::Tensor>& shared_activated,
+    const std::optional<torch::Tensor>& shared_down_weight,
+    const std::optional<torch::Tensor>& shared_gate_logits);
+
+void qwen4_store_qsa_keys(torch::Tensor& cache,
+                          const torch::Tensor& raw,
+                          const torch::Tensor& slots,
+                          const torch::Tensor& lengths,
+                          const torch::Tensor& boundaries,
+                          const torch::Tensor& gamma,
+                          const torch::Tensor& rotary,
+                          double eps,
+                          bool finalize_only);
+
+std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_candidates(
+    const torch::Tensor& query,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& complete);
+
+torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
+                                     const torch::Tensor& cache,
+                                     const torch::Tensor& block_table,
+                                     const torch::Tensor& lengths,
+                                     const torch::Tensor& complete);
+
+torch::Tensor qwen4_qsa_sparse_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& indices,
+    double scale,
+    const std::optional<torch::Tensor>& gate = std::nullopt);
+
+torch::Tensor qwen4_hc_grouped_gemma_rms_norm(const torch::Tensor& streams,
+                                              const torch::Tensor& weight,
+                                              double eps);
+
+torch::Tensor qwen4_hc_combine(const torch::Tensor& streams,
+                               const torch::Tensor& block_output,
+                               const std::optional<torch::Tensor>& injection);
+
+std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(
+    const torch::Tensor& streams,
+    const torch::Tensor& block_output,
+    const std::optional<torch::Tensor>& injection,
+    const torch::Tensor& norm_weight,
+    double eps);
+
+std::tuple<torch::Tensor, std::optional<torch::Tensor>>
+qwen4_hc_split_silu_scale(const torch::Tensor& down_inject,
+                          int64_t lowrank,
+                          int64_t inject_channels,
+                          int64_t hc_count);
+
+torch::Tensor qwen4_hc_gate_mix(const torch::Tensor& normed,
+                                const torch::Tensor& gate,
+                                int64_t hc_count);
+
+std::tuple<torch::Tensor, std::optional<torch::Tensor>>
+qwen4_hc_down_silu_inject(const torch::Tensor& normed,
+                          const torch::Tensor& weight,
+                          int64_t lowrank,
+                          int64_t inject_channels,
+                          int64_t hc_count);
+
+torch::Tensor qwen4_hc_up_gate_mix(const torch::Tensor& lowrank,
+                                   const torch::Tensor& up_weight,
+                                   const torch::Tensor& normed,
+                                   int64_t hc_count);
+
+std::tuple<torch::Tensor, torch::Tensor> qwen4_ple_gate_and_conv_norm(
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& streams,
+    const torch::Tensor& norm_key,
+    const torch::Tensor& norm_query,
+    const torch::Tensor& norm_conv,
+    double eps);
+
+torch::Tensor qwen4_ple_short_conv_silu_add(const torch::Tensor& conv_input,
+                                            const torch::Tensor& gated,
+                                            const torch::Tensor& streams,
+                                            const torch::Tensor& history,
+                                            const torch::Tensor& conv_weight,
+                                            int64_t dilation);
+
+torch::Tensor qwen4_moe_permute(const torch::Tensor& hidden,
+                                const torch::Tensor& dst_src,
+                                int64_t top_k);
+
+torch::Tensor qwen4_shared_gate_add(const torch::Tensor& shared_out,
+                                    const torch::Tensor& gate_logits,
+                                    const torch::Tensor& routed);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+qwen4_moe_router_and_shared_w13(const torch::Tensor& hidden,
+                                const torch::Tensor& router_weight,
+                                const torch::Tensor& shared_gate_weight,
+                                const torch::Tensor& shared_w1_weight,
+                                const torch::Tensor& shared_w3_weight);
+
+torch::Tensor qwen4_moe_shared_w2_gate_add(
+    const torch::Tensor& activated,
+    const torch::Tensor& w2_weight,
+    const torch::Tensor& shared_gate_logits,
+    const torch::Tensor& routed);
+
+// Returns [rows, num_heads * head_dim] from 3D inputs.
+torch::Tensor qwen4_mul_sigmoid_gate(const torch::Tensor& output,
+                                     const torch::Tensor& gate);
+
+void gdn_copy_state_rows(torch::Tensor& state,
+                         const torch::Tensor& read,
+                         const torch::Tensor& write,
+                         const torch::Tensor& valid);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4_moe_split_prefill(
+    const torch::Tensor& merged,
+    int64_t num_experts,
+    int64_t shared_inter);
+
+torch::Tensor qwen4_sigmoid_gated_rms_norm(const torch::Tensor& values,
+                                           const torch::Tensor& gate,
+                                           const torch::Tensor& weight,
+                                           double eps);
+
+void gdn_update_verify_metadata(
+    const torch::Tensor& read,
+    const torch::Tensor& write,
+    const torch::Tensor& accepted,
+    int64_t width,
+    torch::Tensor& out_read,
+    torch::Tensor& out_write,
+    torch::Tensor& out_has_init,
+    torch::Tensor& out_ckpt_read,
+    torch::Tensor& out_conv_i64,
+    torch::Tensor& out_conv_acc_i64,
+    const std::optional<torch::Tensor>& out_conv_i32);
+
 bool fused_moe_aot_available(int64_t num_tokens);
 bool fused_moe_bf16_aot_available(int64_t num_tokens);
 void prepare_fused_moe_aot(const torch::Device& device);

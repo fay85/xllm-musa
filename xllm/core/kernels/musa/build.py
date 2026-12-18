@@ -128,7 +128,7 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
     digest = hashlib.sha256()
     # Hash package sources/headers, not just the distribution version: vendor
     # releases with the same version have shipped incompatible FFI signatures.
-    for directory in ("jit", "gdn_kernels", "data/csrc", "data/include", "data/mutlass/include"):
+    for directory in ("jit", "gdn_kernels", "qsa_kernels", "data/csrc", "data/include", "data/mutlass/include"):
         tree = mate_root / directory
         if not tree.is_dir():
             raise RuntimeError(f"MATE compiler input is missing: {tree}")
@@ -347,6 +347,56 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
         )
     else:
         kernel = tilelang_kkt_solve(**options)
+    return _export_tilelang_operator(recipe, kernel, library)
+
+
+def _build_qsa_prefill_operator(recipe: dict[str, Any], source: Path, library: Path) -> dict[str, Any]:
+    """Export the musa-1111 Q initialization fix without modifying the MATE installation."""
+    # Validated with MATE 0.2.8.post2. The Q producer uses a 128-thread
+    # subgroup and must finish clearing q_shared before copying valid heads.
+    barrier = recipe["q_init_barrier"]
+    barrier_id, threads = barrier["id"], barrier["threads"]
+    if not 0 <= barrier_id < 16 or threads != 128:
+        raise ValueError(f"Invalid QSA Q initialization barrier: {barrier}")
+    staging = re.compile(
+        r"^(?P<indent>[ \t]+)T\.clear\(\s*q_shared\s*\)[ \t]*\n"
+        r"(?P=indent)T\.copy\(\s*q\[\s*row_id\s*,",
+        re.MULTILINE,
+    )
+    text = source.read_text()
+    matches = list(staging.finditer(text))
+    if len(matches) != 1:
+        lines = text.splitlines()
+        context = [
+            "\n".join(lines[max(0, index - 1) : index + 5])
+            for index, line in enumerate(lines)
+            if "T.clear" in line and "q_shared" in line
+        ]
+        raise RuntimeError(
+            f"{source}: expected one T.clear(q_shared) followed by T.copy(q[row_id, ...); "
+            f"found {len(matches)}. Q staging context: {context}"
+        )
+    match = matches[0]
+    copy_start = text.index("\n", match.start()) + 1
+    synchronized = f"{match['indent']}T.sync_threads({barrier_id}, {threads})\n"
+    staged_source = library.parent / "qsa_core_qinit.py"
+    aot_bundle.write_if_changed(staged_source, text[:copy_start] + synchronized + text[copy_start:])
+    spec = importlib.util.spec_from_file_location("mate.qsa_kernels.tilelang.qsa_core_qinit", staged_source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load the QSA prefill compiler source: {staged_source}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    kernel = module._qsa_core_paged_prefill_kernel(**recipe["config"])
+    return _export_tilelang_operator(recipe, kernel, library)
+
+
+def _export_tilelang_operator(recipe: dict[str, Any], kernel: Any, library: Path) -> dict[str, Any]:
+    output_indices = tuple(recipe.get("output_indices", ()))
+    if len(set(output_indices)) != len(output_indices) or any(
+        not 0 <= index < recipe["arity"] for index in output_indices
+    ):
+        raise ValueError(f"Invalid output indices for {recipe['name']}: {output_indices}")
     args = []
     for param in kernel.prim_func.params:
         if param in kernel.prim_func.buffer_map:
@@ -356,7 +406,7 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
         else:
             raise RuntimeError(f"Unsupported TileLang parameter in {recipe['name']}: {param}")
     schema = {"type": "ffi.Function", "args": [{"type": "None"}, *args]}
-    if kernel.adapter.result_idx or schema != FFI_SIGNATURES[recipe["kind"]]:
+    if tuple(kernel.adapter.result_idx or ()) != output_indices or schema != FFI_SIGNATURES[recipe["kind"]]:
         raise RuntimeError(f"MUSA operator TIR signature mismatch: {recipe['name']}: {schema}")
     library.parent.mkdir(parents=True, exist_ok=True)
     cached_library = getattr(kernel.adapter, "libpath", None)
@@ -595,7 +645,12 @@ def _build_bundle(output: Path, build: Path, header: Path, jobs: int, check_only
             tir_schema = None
             if name not in libraries:
                 library = workspace / "compiled" / name / f"{name}.so"
-                tir_schema = _build_gdn_operator(recipe, library)
+                if recipe["kind"] == "qsa_prefill":
+                    tir_schema = _build_qsa_prefill_operator(
+                        recipe, mate_root / "qsa_kernels/tilelang/qsa_core.py", library
+                    )
+                else:
+                    tir_schema = _build_gdn_operator(recipe, library)
                 libraries[name] = library
             records.append(
                 aot_bundle.publish_operator(output, recipe, libraries[name], assets.get(name, {}), tir_schema)

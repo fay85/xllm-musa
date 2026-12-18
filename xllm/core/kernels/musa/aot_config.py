@@ -111,6 +111,7 @@ FFI_SIGNATURES = {
     "gdn_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 12]},
     "gdn_kkt_fixed": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3, _INT]},
     "gdn_kkt_varlen": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 4]},
+    "qsa_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 5]},
     "bmm": {
         "type": "ffi.Function",
         "args": [
@@ -352,10 +353,30 @@ def _operator_recipes() -> list[dict[str, Any]]:
                         "assets": ["kernel.o"],
                     }
                 )
+    recipes.append(
+        {
+            "name": "qwen4_qsa_prefill_h16_hkv2_qinit",
+            "constant": "kQwen4QsaPrefillUri",
+            "function": "main",
+            "kind": "qsa_prefill",
+            "output_indices": [4],
+            "q_init_barrier": {"id": 14, "threads": 128},
+            "config": {
+                "block_n": 64,
+                "scale": 1.4426950408889634 / 16,
+                "predecode_physical_ids": True,
+                "direct_async_gather": True,
+                "kv_heads": 2,
+                "gqa_group_size": 8,
+            },
+            "arity": 5,
+        }
+    )
     return recipes
 
 
 OPERATOR_RECIPES = _operator_recipes()
+TILELANG_OPERATOR_KINDS = ("gdn_prefill", "gdn_kkt_fixed", "gdn_kkt_varlen", "qsa_prefill")
 
 
 def _fused_moe_recipes() -> list[dict[str, Any]]:
@@ -417,7 +438,7 @@ def header_content(
     lines.append(f"inline constexpr std::array<const char*, {len(OPERATOR_RECIPES)}> kOperatorUris = {{")
     lines.extend(f"  {r['constant']}," for r in OPERATOR_RECIPES)
     lines.append("};")
-    tilelang = [r for r in OPERATOR_RECIPES if r["kind"].startswith("gdn_")]
+    tilelang = [r for r in OPERATOR_RECIPES if r["kind"] in TILELANG_OPERATOR_KINDS]
     lines.append(f"inline constexpr std::array<const char*, {len(tilelang)}> kTileLangOperatorUris = {{")
     lines.extend(f"  {r['constant']}," for r in tilelang)
     lines.append("};")

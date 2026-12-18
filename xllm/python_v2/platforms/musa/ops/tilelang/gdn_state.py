@@ -21,6 +21,7 @@ from xllm.python_v2.platforms.musa.ops.tilelang.fused_gated_norm import (
     _gated_norm_quant_row,
     _gated_norm_row,
 )
+from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import _FUSION_PASS_CONFIG, _sigmoid_gated_norm_row
 
 _STATE_TILE = 4096
 
@@ -71,6 +72,15 @@ def _copy_state_rows_kernel(state_size: int, dtype: str) -> object:
 
 
 def copy_gdn_state_rows(state: torch.Tensor, read: torch.Tensor, write: torch.Tensor, valid: torch.Tensor) -> None:
+    if (
+        state.device.type == "musa"
+        and state.is_contiguous()
+        and state.size(0) > 0
+        and ((state.numel() // state.size(0)) * state.element_size()) % 16 == 0
+        and hasattr(torch.ops.xllm_ops, "gdn_copy_state_rows")
+    ):
+        torch.ops.xllm_ops.gdn_copy_state_rows(state, read, write, valid)
+        return
     # Gather all sources before writing; compaction can exchange two live slots.
     source = state.index_select(0, read.clamp_min(0).to(torch.long)).contiguous()
     size = source.numel() // read.numel()
@@ -198,8 +208,7 @@ def publish_gdn_verify_checkpoints(
     _publish_verify_checkpoints_kernel(state_size, width)(intermediate, state, write_indices)
 
 
-@tilelang.jit(pass_configs=_PASS_CONFIG)
-def _publish_verify_checkpoints_and_norm_kernel(state_size: int, heads: int, width: int) -> object:
+def _verify_checkpoints_and_norm(state_size: int, heads: int, width: int, sigmoid_gate: bool = False) -> object:
     sequences = T.dynamic("sequences")
     slots = T.dynamic("slots")
     z_stride = T.dynamic("z_stride")
@@ -222,9 +231,19 @@ def _publish_verify_checkpoints_and_norm_kernel(state_size: int, heads: int, wid
                 thread = T.get_thread_binding()
                 head = (block - state_blocks) * 8 + thread // 32
                 if head < heads:
-                    _gated_norm_row(output, z, weight, output, sequence * width + step, head, thread % 32, eps)
+                    row = sequence * width + step
+                    if sigmoid_gate:
+                        _sigmoid_gated_norm_row(output, z, weight, output, row, head, thread % 32, eps)
+                    else:
+                        _gated_norm_row(output, z, weight, output, row, head, thread % 32, eps)
 
     return _kernel
+
+
+_publish_verify_checkpoints_and_norm_kernel = tilelang.jit(pass_configs=_PASS_CONFIG)(_verify_checkpoints_and_norm)
+_publish_verify_checkpoints_and_sigmoid_norm_kernel = tilelang.jit(pass_configs=_FUSION_PASS_CONFIG)(
+    _verify_checkpoints_and_norm
+)
 
 
 def publish_gdn_verify_checkpoints_and_norm(
@@ -235,11 +254,18 @@ def publish_gdn_verify_checkpoints_and_norm(
     z: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    *,
+    sigmoid_gate: bool = False,
 ) -> torch.Tensor:
     """Publish after all recurrence reads and normalize the BF16 output in place."""
     intermediate, state = _verify_checkpoint_views(intermediate, state)
     _, width, state_size = intermediate.shape
-    _publish_verify_checkpoints_and_norm_kernel(state_size, output.shape[1], width)(
+    compile_kernel = (
+        _publish_verify_checkpoints_and_sigmoid_norm_kernel
+        if sigmoid_gate
+        else _publish_verify_checkpoints_and_norm_kernel
+    )
+    compile_kernel(state_size, output.shape[1], width, sigmoid_gate)(
         intermediate,
         state,
         indices,

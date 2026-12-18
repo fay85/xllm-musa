@@ -1,0 +1,63 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <torch/library.h>
+
+#include "core/kernels/musa/all_reduce_norm.h"
+#include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/register/builtin.h"
+
+namespace xllm {
+
+void register_collectives_schemas(torch::Library& m) {
+  m.def("tp_norm_signal_size() -> int");
+  m.def(
+      "tp_all_reduce(Tensor rank_data, Tensor partial_pointers, Tensor "
+      "signal_pointers, Tensor(a!) input, "
+      "int rank, int world_size) -> Tensor(a)");
+  m.def(
+      "tp_norm_staging_view(Tensor rank_data, int rank, int rows, "
+      "int hidden, Device device) -> Tensor");
+  m.def(
+      "tp_all_reduce_gemma_rms_norm(Tensor rank_data, Tensor partial_pointers, "
+      "Tensor signal_pointers, Tensor input, Tensor residual, Tensor weight, "
+      "int staging_pointer, int rank, int world_size, float eps, "
+      "bool quantized=False, bool skip_end_barrier=False) -> "
+      "(Tensor, Tensor, Tensor?)");
+  m.def(
+      "tp_all_reduce_gemma_rms_norm_quant_out(Tensor rank_data, "
+      "Tensor partial_pointers, Tensor signal_pointers, Tensor input, "
+      "Tensor(a!) residual, Tensor(b!) residual_out, Tensor(c!) output_q, "
+      "Tensor(d!) output_s, Tensor(e!)? normed_bf16_out, Tensor weight, "
+      "int staging_pointer, int rank, int world_size, float eps, "
+      "bool skip_end_barrier=False) -> ()");
+}
+
+void register_collectives_musa(torch::Library& m) {
+  m.impl("tp_all_reduce", TORCH_FN(xllm::kernel::musa::tp_all_reduce));
+  m.impl("tp_all_reduce_gemma_rms_norm",
+         TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm));
+  m.impl("tp_all_reduce_gemma_rms_norm_quant_out",
+         TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm_quant_out));
+}
+
+void register_collectives_composite(torch::Library& m) {
+  m.impl("tp_norm_staging_view",
+         TORCH_FN(xllm::kernel::musa::tp_norm_staging_view));
+  m.impl("tp_norm_signal_size",
+         TORCH_FN(xllm::kernel::musa::tp_norm_signal_size));
+}
+
+}  // namespace xllm

@@ -222,8 +222,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
             quantized, scales = fast_rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
             return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
-        output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
-        return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)
+        output = self._output_norm(output, z)
+        return self._project_output(output.reshape(-1, self.value_dim), projection_output)
+
+    def _project_output(self, hidden: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
+        return self.out_proj(hidden, output=output)
+
+    def _output_norm(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        return rms_norm_gated(output, gate, self.norm_weight, self.cfg.rms_norm_eps)
+
+    def _supports_fused_verify_norm(self) -> bool:
+        return True
+
+    def _uses_sigmoid_gate(self) -> bool:
+        return False
 
     def _spec_verify(
         self,
@@ -284,11 +296,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 metadata.conv_state_indices,
                 metadata.conv_num_accepted_tokens,
             )
-        if isinstance(self.out_proj, MusaFP8RowParallelLinear) and can_fuse_gdn_verify_norm_fp8(
-            tp_size=self.cfg.tp_size,
-            requests=requests,
-            width=width,
-            head_geometry=(self.num_k_heads, self.num_v_heads, self.key_head_dim, self.value_head_dim),
+        fused_norm = self._supports_fused_verify_norm()
+        if (
+            fused_norm
+            and isinstance(self.out_proj, MusaFP8RowParallelLinear)
+            and can_fuse_gdn_verify_norm_fp8(
+                tp_size=self.cfg.tp_size,
+                requests=requests,
+                width=width,
+                head_geometry=(self.num_k_heads, self.num_v_heads, self.key_head_dim, self.value_head_dim),
+            )
         ):
             quantized, scales, intermediate = gated_delta_rule_spec_verify_norm_fp8(
                 mixed_qkv,
@@ -315,7 +332,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             metadata.checkpoint_read_indices,
             self.key_head_dim**-0.5,
         )
-        if self.value_head_dim == 128:
+        if fused_norm and self.value_head_dim == 128:
             if isinstance(self.out_proj, MusaFP8RowParallelLinear):
                 quantized, scales = publish_gdn_verify_checkpoints_and_norm_fp8(
                     intermediate, cache.ssm_state, write, output, z, self.norm_weight, self.cfg.rms_norm_eps
@@ -324,7 +341,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             output = publish_gdn_verify_checkpoints_and_norm(
                 intermediate, cache.ssm_state, write, output, z, self.norm_weight, self.cfg.rms_norm_eps
             )
+        elif self._uses_sigmoid_gate() and self.value_head_dim == 128 and output.device.type == "musa":
+            output = publish_gdn_verify_checkpoints_and_norm(
+                intermediate,
+                cache.ssm_state,
+                write,
+                output,
+                z,
+                self.norm_weight,
+                self.cfg.rms_norm_eps,
+                sigmoid_gate=True,
+            )
         else:
             publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
-            output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
-        return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)
+            output = self._output_norm(output, z)
+        return self._project_output(output.reshape(-1, self.value_dim), projection_output)
