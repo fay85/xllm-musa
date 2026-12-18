@@ -1635,3 +1635,195 @@ def test_draft_proposal_rejects_sharded_execution_layout(monkeypatch: pytest.Mon
         layer = SimpleNamespace(layer_id=0, causal=False, attention_window=None)
         with pytest.raises(NotImplementedError, match="unsharded KV pool"):
             backend.execute(query, query, query, layer)
+
+
+_SPEC_VERIFY_DEFAULTS: dict[str, object] = {
+    "is_prefill": False,
+    "is_chunked_prefill": False,
+    "is_mixed": False,
+    "is_spec_verify": True,
+    "is_dummy": False,
+    "spec_group_width": 4,
+    "spec_active_tokens": None,
+    "block_query_width": 0,
+    "use_dflash_proposal_attention": False,
+    "uses_windowed_kv_cache": False,
+    "kv_split_size": 1,
+    "block_size": 4,
+    "kv_seq_lens": None,
+    "kv_seq_lens_host": None,
+    "q_cu_seq_lens": None,
+}
+
+
+def _make_spec_verify_meta(block_table: torch.Tensor, kv_lens: list[int], **overrides: object) -> SimpleNamespace:
+    fields: dict[str, object] = {
+        **_SPEC_VERIFY_DEFAULTS,
+        "block_table": block_table,
+        "kv_seq_lens_host_values": kv_lens,
+        "slot_mapping": torch.arange(block_table.shape[0], dtype=torch.int32),
+        **overrides,
+    }
+    return SimpleNamespace(**fields)
+
+
+def _new_spec_verify_backend(
+    num_kv_heads: int = 1, *, sliding_window: int = 0, page_size: int = 4
+) -> tuple[NpuPagedAttentionBackend, torch.Tensor, torch.Tensor]:
+    backend = NpuPagedAttentionBackend(
+        4, num_kv_heads, 8, 8**-0.5, sliding_window, False, torch.device("cpu"), torch.float32
+    )
+    k_cache = torch.zeros((8, page_size, num_kv_heads, 8), dtype=torch.float32)
+    v_cache = torch.arange(8 * page_size, dtype=torch.float32).view(8, page_size, 1, 1)
+    v_cache = v_cache.expand(8, page_size, num_kv_heads, 8).contiguous()
+    backend.bind_kv_caches([LayerCache(key=k_cache, value=v_cache)])
+    return backend, k_cache, v_cache
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+def test_spec_verify_grouped_bsnd_fia_v2_compacts_metadata_and_handles_padding(
+    monkeypatch: pytest.MonkeyPatch, num_kv_heads: int
+) -> None:
+    """BSND FIA v2 preserves causal visibility, handles padding/dummy groups, reuses buffers, and isolates S=1."""
+    import xllm.python.attention.npu_paged_attention as npa_mod
+    from xllm.python.model_executor.forward_context import AclGraphCaptureContext, AclGraphExecutionState
+
+    ws_calls: list[dict] = []
+    out_calls: list[dict] = []
+    eager_calls: list[dict] = []
+    block_size, verify_width, padded_tokens = 4, 4, 12  # 2 active groups + 1 padding group
+
+    def _causal_grouped_attn(q, v, kv_lens, bt, layout, sparse_mode):
+        assert layout == "BSND" and sparse_mode == 3
+        out = torch.zeros_like(q)
+        for seq_idx in range(q.shape[0]):
+            kv_len = kv_lens[seq_idx]
+            assert kv_len >= q.shape[1], f"sparse_mode=3 requires kv_len >= q_len, got {kv_len} < {q.shape[1]}"
+            for pos in range(q.shape[1]):
+                visible = kv_len - (q.shape[1] - 1 - pos)
+                blk = int(bt[seq_idx, (visible - 1) // block_size].item())
+                off = (visible - 1) % block_size
+                out[seq_idx, pos, :, :] = v[blk, 0, off, :] if v.ndim == 4 else v[blk, off, :8]
+        return out
+
+    def fake_fia_v2_out(q, k, v, **kw):
+        out_calls.append({"q_shape": tuple(q.shape), "k_shape": tuple(k.shape), **kw})
+        if kw["input_layout"] == "BSND":
+            kw["out"][0].copy_(
+                _causal_grouped_attn(
+                    q, v, kw["actual_seq_kvlen"], kw["block_table"], kw["input_layout"], kw["sparse_mode"]
+                )
+            )
+        return kw["out"]
+
+    def fake_fia_v2(q, k, v, **kw):
+        eager_calls.append({"q_shape": tuple(q.shape), "k_shape": tuple(k.shape), **kw})
+        return _causal_grouped_attn(
+            q, v, kw["actual_seq_kvlen"], kw["block_table"], kw["input_layout"], kw["sparse_mode"]
+        ), torch.empty(0)
+
+    monkeypatch.setattr(npa_mod, "_HAS_FIA_V2", True)
+    monkeypatch.setattr(npa_mod.torch.ops.npu, "npu_fused_infer_attention_score_v2", fake_fia_v2, raising=False)
+    monkeypatch.setattr(npa_mod.torch.ops.npu.npu_fused_infer_attention_score_v2, "out", fake_fia_v2_out, raising=False)
+    monkeypatch.setattr(
+        npa_mod.torch_npu,
+        "_npu_fused_infer_attention_score_v2_get_max_workspace",
+        lambda **kw: (ws_calls.append(kw), torch.empty(16, dtype=torch.uint8))[1],
+        raising=False,
+    )
+    ev = SimpleNamespace(wait=lambda _s: None, reset=lambda _s: None)
+    monkeypatch.setattr(npa_mod.torch.npu, "ExternalEvent", lambda: ev, raising=False)
+    monkeypatch.setattr(npa_mod.torch.npu, "graph_task_group_begin", lambda _s: None, raising=False)
+    monkeypatch.setattr(npa_mod.torch.npu, "graph_task_group_end", lambda _s: object(), raising=False)
+
+    backend, k_cache, v_cache = _new_spec_verify_backend(num_kv_heads)
+    bt = torch.tensor([[1, 2, 3]] * 4 + [[4, 5, 0]] * 4 + [[0, 0, 0]] * 4, dtype=torch.int32)
+    meta = _make_spec_verify_meta(bt, [7, 8, 9, 10, 3, 4, 5, 6, 1, 1, 1, 1], spec_active_tokens=8)
+    q = torch.ones((padded_tokens, 4, 8), dtype=torch.float32)
+    exec_state = AclGraphExecutionState(persistent_buffers={})
+    capture_ctx = AclGraphCaptureContext(stream=object(), tasks=[])
+    expected_kv_shape = (8, 1, 4, 8) if num_kv_heads == 1 else (8, 4, num_kv_heads * 8)
+
+    with forward_context(
+        ForwardContext(backend, torch.device("cpu"), meta, [], execution_state=exec_state, acl_graph=capture_ctx)
+    ):
+        backend.prepare(meta, graph_mode=True)
+        assert backend._spec_verify_fia_width == verify_width
+        assert backend._actual_seq_q == [4, 4, 4] and backend._actual_seq_kv == [10, 6, 4]
+        assert tuple(ws_calls[-1]["key"].shape) == expected_kv_shape
+        bt_ptr = backend._block_table_i32.data_ptr()
+        out = backend._decode(q, k_cache, v_cache, meta, padded_tokens, layer_id=0)
+
+    expected_vals = [10.0, 11.0, 12.0, 13.0, 18.0, 19.0, 20.0, 21.0, 0.0, 1.0, 2.0, 3.0]
+    assert out.view(padded_tokens, 4, 8)[:, 0, 0].tolist() == expected_vals
+    assert out_calls[-1]["k_shape"] == expected_kv_shape
+
+    # Replay reuses persistent buffer and supports empty-DP dummy ranks (all groups clamped to sw).
+    meta.block_table, meta.kv_seq_lens_host_values = torch.zeros_like(bt), [1] * padded_tokens
+    meta.is_dummy, meta.spec_active_tokens = True, 0
+    with forward_context(ForwardContext(backend, torch.device("cpu"), meta, [], execution_state=exec_state)):
+        backend.prepare(meta, graph_mode=True)
+        assert backend._block_table_i32.data_ptr() == bt_ptr and backend._actual_seq_kv == [4, 4, 4]
+        capture_ctx.tasks[0].update()
+        eager_out = backend._decode(q, k_cache, v_cache, meta, padded_tokens, layer_id=0)
+    assert out_calls[-1]["actual_seq_kvlen"] == [4, 4, 4] and torch.isfinite(eager_out).all()
+    assert eager_calls[-1]["input_layout"] == "BSND" and eager_calls[-1]["sparse_mode"] == 3
+
+    # Switching back to S=1 plain decode isolates workspace and reverts to TND.
+    s1_meta = _make_spec_verify_meta(bt, [5] * padded_tokens, is_spec_verify=False, spec_group_width=0)
+    with forward_context(ForwardContext(backend, torch.device("cpu"), s1_meta, [], execution_state=exec_state)):
+        backend.prepare(s1_meta, graph_mode=True)
+        assert backend._spec_verify_fia_width == 1 and backend._actual_seq_q == list(range(1, padded_tokens + 1))
+        assert ws_calls[-1]["input_layout"] == "TND" and ws_calls[-1]["sparse_mode"] == 0
+        assert len(backend._fia_graph_workspaces) == 2
+
+
+@pytest.mark.parametrize(
+    ("kv_lens", "active_tokens"),
+    [
+        ([10, 11, 12, 13, 50, 51, 100, 101], 8),
+        ([10, 11, 11, 12, 5, 6, 7, 8], 8),
+        ([1, 1, 1, 1, 5, 6, 7, 8], 8),
+        ([5, 6, 7, 8, 9, 10, 1, 1], 6),
+    ],
+)
+def test_spec_verify_bsnd_rejects_invalid_active_kv_contracts(
+    monkeypatch: pytest.MonkeyPatch, kv_lens: list[int], active_tokens: int
+) -> None:
+    """BSND spec-verify fails fast on non-uniform, non-monotonic, under-length, or unaligned active groups."""
+    import xllm.python.attention.npu_paged_attention as npa_mod
+
+    monkeypatch.setattr(npa_mod, "_HAS_FIA_V2", True)
+    backend, _, _ = _new_spec_verify_backend()
+    meta = _make_spec_verify_meta(torch.zeros((8, 2), dtype=torch.int32), kv_lens, spec_active_tokens=active_tokens)
+    with pytest.raises(ValueError, match="Grouped BSND spec-verify"):
+        backend.prepare(meta, graph_mode=True)
+
+
+@pytest.mark.parametrize("reason", ["sliding_window", "kv_split", "prefill", "block_query", "dflash", "bt_capacity"])
+def test_spec_verify_bsnd_respects_guards(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    """Grouped BSND spec-verify falls back to TND on incompatible attention modes."""
+    import xllm.python.attention.npu_paged_attention as npa_mod
+
+    monkeypatch.setattr(npa_mod, "_HAS_FIA_V2", True)
+    ws_calls: list[dict] = []
+    monkeypatch.setattr(
+        npa_mod.torch_npu,
+        "_npu_fused_infer_attention_score_v2_get_max_workspace",
+        lambda **kw: (ws_calls.append(kw), torch.empty(16, dtype=torch.uint8))[1],
+        raising=False,
+    )
+    page_size = 2 if reason == "bt_capacity" else 4
+    backend, _, _ = _new_spec_verify_backend(sliding_window=4 if reason == "sliding_window" else 0, page_size=page_size)
+    meta = _make_spec_verify_meta(
+        torch.zeros((8, 1 if reason == "bt_capacity" else 2), dtype=torch.int32),
+        [1, 2, 3, 4, 1, 2, 3, 4],
+        is_prefill=reason == "prefill",
+        kv_split_size=2 if reason == "kv_split" else 1,
+        block_query_width=4 if reason == "block_query" else 0,
+        use_dflash_proposal_attention=reason == "dflash",
+        block_size=page_size,
+    )
+    backend.prepare(meta, graph_mode=True)
+    assert backend._spec_verify_fia_width == 1 and backend._actual_seq_q == list(range(1, 9))
+    assert ws_calls[-1]["input_layout"] == "TND" and ws_calls[-1]["sparse_mode"] == 0

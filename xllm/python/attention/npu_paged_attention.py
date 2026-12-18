@@ -313,6 +313,9 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
     """NPU attention backend dispatching to npu_fused_infer_attention_score."""
 
     _uses_sparse_mla_with_rope: bool = False
+    _use_fia_v2: bool = False
+    _spec_verify_fia_width: int = 1
+    _causal_mask: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -385,7 +388,9 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self._prefix_bidir_enabled = False
         self._prepared_in_graph_mode = False
         self._graph_workspace: torch.Tensor | None = None
+        self._spec_verify_fia_width = 1
         self._block_query_graph_workspaces: dict[int, torch.Tensor] = {}
+        self._fia_graph_workspaces: dict[tuple[int, int], torch.Tensor] = {}
         self._graph_outputs: dict[int, torch.Tensor] = {}
         self._graph_lses: dict[int, torch.Tensor] = {}
         self._current_graph_output: torch.Tensor | None = None
@@ -588,6 +593,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             self._validate_prefix_bidir(metadata)
         self._metadata = metadata
         self._prepared_in_graph_mode = graph_mode
+        self._spec_verify_fia_width = 1
         block_width = getattr(metadata, "block_query_width", 0)
         if getattr(metadata, "uses_windowed_kv_cache", False):
             if metadata.is_prefill or metadata.is_mixed:
@@ -645,7 +651,8 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             self._actual_seq_lens = None
 
         if metadata.block_table is not None:
-            self._block_table_i32 = metadata.block_table.to(torch.int32)
+            bt = metadata.block_table
+            self._block_table_i32 = bt if bt.dtype == torch.int32 else bt.to(torch.int32)
             # One block-table column spans a LOGICAL block
             # (block_size * kv_split_size), not one physical page.  Keep the
             # logical size so graph capture bounds below stay correct when DCP
@@ -689,7 +696,22 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                     kv_list = getattr(metadata, "block_query_host_lengths", None) or kv_list
                 self._actual_seq_q = list(range(block_width, query_rows + 1, block_width))
             else:
-                self._actual_seq_q = list(range(1, real_batch + 1))
+                sw = self._spec_verify_bsnd_width(metadata, graph_mode, real_batch, len(kv_list), block_width)
+                if sw > 1:
+                    # Pack expanded verify queries [B*S, H, D] into grouped BSND
+                    # [B, S, H, D] with right-down causal masking so FIA v2 reads
+                    # each sequence's paged KV cache once per verify group.
+                    kv_list = self._build_spec_verify_bsnd_kv_lens(metadata, kv_list, real_batch, sw)
+                    table = self._block_table_i32[sw - 1 :: sw]
+                    self._block_table_i32 = get_execution_buffer(
+                        ("SPEC_VERIFY_FIA_BLOCK_TABLE", sw, tuple(table.shape)),
+                        lambda: torch.empty(table.shape, dtype=table.dtype, device=table.device),
+                    )
+                    self._block_table_i32.copy_(table, non_blocking=True)
+                    self._actual_seq_q = [sw] * (real_batch // sw)
+                    self._spec_verify_fia_width = sw
+                else:
+                    self._actual_seq_q = list(range(1, real_batch + 1))
             self._actual_seq_kv = kv_list
         else:
             self._block_table_i32 = None
@@ -703,10 +725,19 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             and (not self.block_query_width or self._uses_full_kv)
         ):
             graph_batch_size = (
-                metadata.slot_mapping.numel() if self.block_query_width else self._block_table_i32.shape[0]
+                metadata.slot_mapping.numel()
+                if self.block_query_width
+                else self._block_table_i32.shape[0] * self._spec_verify_fia_width
             )
+            ws_key = (graph_batch_size, self._spec_verify_fia_width)
             if self.block_query_width:
                 self._graph_workspace = self._block_query_graph_workspaces.get(graph_batch_size)
+            else:
+                workspaces = getattr(self, "_fia_graph_workspaces", None)
+                if workspaces is None:
+                    workspaces = {}
+                    self._fia_graph_workspaces = workspaces
+                self._graph_workspace = workspaces.get(ws_key)
             if self._graph_workspace is None:
                 block_size = self.page_size
                 dummy_q = torch.empty(
@@ -716,26 +747,27 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                     dtype=self.dtype,
                     device=self.device,
                 )
-                dummy_kv = torch.empty(
-                    self.num_kv_blocks,
-                    block_size,
-                    self.num_kv_heads * self.head_dim,
-                    dtype=self.dtype,
-                    device=self.device,
+                ws_kv_shape = (
+                    (self.num_kv_blocks, 1, block_size, self.head_dim)
+                    if self._spec_verify_fia_width > 1 and self.num_kv_heads == 1
+                    else (self.num_kv_blocks, block_size, self.num_kv_heads * self.head_dim)
                 )
+                dummy_kv = torch.empty(ws_kv_shape, dtype=self.dtype, device=self.device)
                 if self._use_fia_v2:
+                    ws_q, _, ws_mask, ws_layout, ws_sparse = self._fia_v2_decode_args(dummy_q)
                     self._graph_workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
-                        query=dummy_q,
+                        query=ws_q,
                         key=dummy_kv,
                         value=dummy_kv,
+                        atten_mask=ws_mask,
                         block_table=self._block_table_i32,
-                        input_layout="TND",
+                        input_layout=ws_layout,
                         block_size=block_size,
                         actual_seq_qlen=self._actual_seq_q,
                         actual_seq_kvlen=self._actual_seq_kv,
                         num_key_value_heads=self.num_kv_heads,
                         num_query_heads=self.num_heads,
-                        sparse_mode=_SPARSE_MODE_NONE,
+                        sparse_mode=ws_sparse,
                         softmax_scale=self.scale,
                         return_softmax_lse=False,
                     )
@@ -757,6 +789,8 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                     )
                 if self.block_query_width:
                     self._block_query_graph_workspaces[graph_batch_size] = self._graph_workspace
+                else:
+                    self._fia_graph_workspaces[ws_key] = self._graph_workspace
             if graph_batch_size not in self._graph_outputs:
                 self._graph_outputs[graph_batch_size] = torch.empty(
                     graph_batch_size,
@@ -2703,6 +2737,85 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         )
         return output.reshape(q.shape[0], self.num_heads * self.head_dim)
 
+    def _spec_verify_bsnd_width(
+        self,
+        metadata: AttentionMetadata,
+        graph_mode: bool,
+        real_batch: int,
+        kv_len_count: int,
+        block_width: int,
+    ) -> int:
+        spec_width = int(getattr(metadata, "spec_group_width", 0) or 0)
+        if (
+            not graph_mode
+            or not self._use_fia_v2
+            or self._is_mla
+            or self.block_query_width
+            or block_width
+            or getattr(metadata, "use_dflash_proposal_attention", False)
+            or self.sliding_window != 0
+            or int(getattr(metadata, "kv_split_size", 1) or 1) != 1
+            or metadata.is_prefill
+            or metadata.is_chunked_prefill
+            or metadata.is_mixed
+            or not getattr(metadata, "is_spec_verify", False)
+            or spec_width <= 1
+            or self._causal_mask is None
+            or spec_width > self._causal_mask.shape[0]
+            or self._block_table_i32 is None
+            or self._block_table_i32.shape[1] * self.page_size < spec_width
+            or real_batch <= 0
+            or real_batch % spec_width != 0
+            or kv_len_count != real_batch
+        ):
+            return 1
+        return spec_width
+
+    @staticmethod
+    def _build_spec_verify_bsnd_kv_lens(
+        metadata: AttentionMetadata,
+        kv_list: list[int],
+        real_batch: int,
+        sw: int,
+    ) -> list[int]:
+        active_raw = getattr(metadata, "spec_active_tokens", None)
+        active = (0 if getattr(metadata, "is_dummy", False) else real_batch) if active_raw is None else int(active_raw)
+        if active < 0 or active > real_batch or active % sw != 0:
+            raise ValueError(f"Grouped BSND spec-verify active_tokens={active} incompatible with width={sw}")
+        # Padding and empty-DP dummy groups read reserved block 0 (slot_mapping=-1);
+        # keep kv_len == sw so sparse_mode=3 never creates all-masked (-inf) rows.
+        grouped_kv = [sw] * (real_batch // sw)
+        for group_idx in range(active // sw):
+            base = group_idx * sw
+            first_kv, last_kv = int(kv_list[base]), int(kv_list[base + sw - 1])
+            if first_kv < 1 or last_kv < sw or any(int(kv_list[base + k]) != first_kv + k for k in range(1, sw)):
+                raise ValueError(
+                    f"Grouped BSND spec-verify group {group_idx} (width={sw}) requires strictly +1 "
+                    f"KV lengths with terminal kv_len >= {sw}, got {kv_list[base : base + sw]}"
+                )
+            grouped_kv[group_idx] = last_kv
+        return grouped_kv
+
+    def _fia_v2_decode_args(
+        self,
+        q_3d: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, str, int]:
+        sw = self._spec_verify_fia_width
+        if sw > 1:
+            bsz = q_3d.shape[0] // sw
+            q_view = q_3d.view(bsz, sw, self.num_heads, self.head_dim)
+            out_view = None if out is None else out.view(bsz, sw, self.num_heads, self.head_dim)
+            return q_view, out_view, self._causal_mask, "BSND", _SPARSE_MODE_RIGHT_DOWN_CAUSAL
+        return q_3d, out, None, "TND", _SPARSE_MODE_NONE
+
+    def _fia_kv_view(self, cache: torch.Tensor, block_size: int) -> torch.Tensor:
+        # CANN FIA v2 BSND requires a 4D BnNBsD KV layout for MQA (num_kv_heads == 1)
+        # and accepts the standard 3D packed layout for GQA (num_kv_heads > 1).
+        if self._spec_verify_fia_width > 1 and self.num_kv_heads == 1:
+            return cache.view(cache.size(0), 1, block_size, self.head_dim)
+        return cache.view(cache.size(0), block_size, -1)
+
     def _fia_out(
         self,
         q: torch.Tensor,
@@ -2711,26 +2824,27 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         block_size: int,
     ) -> None:
         if self._use_fia_v2:
+            q_view, out_view, atten_mask, layout, sparse_mode = self._fia_v2_decode_args(q, self._current_graph_output)
             torch.ops.npu.npu_fused_infer_attention_score_v2.out(
-                q,
+                q_view,
                 k,
                 v,
                 query_rope=None,
                 key_rope=None,
                 pse_shift=None,
-                atten_mask=None,
+                atten_mask=atten_mask,
                 actual_seq_qlen=self._actual_seq_q,
                 actual_seq_kvlen=self._actual_seq_kv,
                 block_table=self._block_table_i32,
                 num_query_heads=self.num_heads,
                 softmax_scale=self.scale,
-                input_layout="TND",
+                input_layout=layout,
                 num_key_value_heads=self.num_kv_heads,
-                sparse_mode=_SPARSE_MODE_NONE,
+                sparse_mode=sparse_mode,
                 block_size=block_size,
                 return_softmax_lse=False,
                 workspace=self._graph_workspace,
-                out=[self._current_graph_output, self._current_graph_lse],
+                out=[out_view, self._current_graph_lse],
             )
             return
 
@@ -2766,8 +2880,8 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         if self._use_xfia_decode:
             return self._xfia_decode(q_3d, k_cache, v_cache, layer_id)
         block_size = k_cache.size(1)
-        k_flat = k_cache.view(k_cache.size(0), block_size, -1)
-        v_flat = v_cache.view(v_cache.size(0), block_size, -1)
+        k_flat = self._fia_kv_view(k_cache, block_size)
+        v_flat = self._fia_kv_view(v_cache, block_size)
 
         graph_context = get_forward_context().acl_graph
         if graph_context is not None:
@@ -2792,22 +2906,24 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             return self._current_graph_output.reshape(num_tokens, self.num_heads * self.head_dim)
 
         if self._use_fia_v2:
+            q_view, _, atten_mask, layout, sparse_mode = self._fia_v2_decode_args(q_3d)
+            n_seqs = q_view.shape[0]
             output, _ = torch.ops.npu.npu_fused_infer_attention_score_v2(
-                q_3d,
+                q_view,
                 k_flat,
                 v_flat,
                 query_rope=None,
                 key_rope=None,
                 pse_shift=None,
-                atten_mask=None,
-                actual_seq_qlen=self._actual_seq_q[:num_tokens],
-                actual_seq_kvlen=self._actual_seq_kv[:num_tokens],
+                atten_mask=atten_mask,
+                actual_seq_qlen=self._actual_seq_q[:n_seqs],
+                actual_seq_kvlen=self._actual_seq_kv[:n_seqs],
                 block_table=self._block_table_i32,
                 num_query_heads=self.num_heads,
                 softmax_scale=self.scale,
-                input_layout="TND",
+                input_layout=layout,
                 num_key_value_heads=self.num_kv_heads,
-                sparse_mode=_SPARSE_MODE_NONE,
+                sparse_mode=sparse_mode,
                 block_size=block_size,
                 return_softmax_lse=False,
             )

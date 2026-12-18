@@ -33,8 +33,8 @@ from __future__ import annotations
 import os
 import threading
 from bisect import bisect_left
-from contextlib import contextmanager
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -121,6 +121,20 @@ def _complete_kpool_groups(padded_num_tokens: int, verify_width: int) -> tuple[i
     return (verify_width,) * full_groups
 
 
+def _scheduled_token_widths(input_batch: InputBatch | None) -> Sequence[int] | None:
+    if input_batch is None or input_batch.is_dummy or not input_batch.num_scheduled_tokens:
+        return None
+    return input_batch.num_scheduled_tokens
+
+
+def _uniform_verify_width(scheduled: Sequence[int], batch_size: int) -> int | None:
+    """Return the shared per-request width > 1 iff every request has that exact width."""
+    first = int(scheduled[0])
+    if first <= 1 or len(scheduled) * first != batch_size:
+        return None
+    return first if all(int(width) == first for width in scheduled[1:]) else None
+
+
 class _CaptureAttentionMetadata:
     """Keep the batch layout while routing linear state to reserved slot 0."""
 
@@ -200,6 +214,10 @@ class _StaticAttentionMetadata:
     mega_moe_token_mask: torch.Tensor | None = None
     is_mixed: bool = False
     is_spec_verify: bool = False
+    # Verify group width baked into this captured graph (0 = plain decode).
+    spec_group_width: int = 0
+    # Active (non-padding) token rows populated on the current step (0 for dummy ranks).
+    spec_active_tokens: int | None = None
     use_dflash_proposal_attention: bool = False
     block_query_width: int = 0
     uses_windowed_kv_cache: bool = False
@@ -589,6 +607,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 local_width = batch_size // seq_count
         packed_verify_width = getattr(metadata, "num_speculative_tokens", 0) + 1
         packed_plan = False
+        scheduled = None if self._is_spec_draft else _scheduled_token_widths(input_batch)
         if self.dp_size > 1:
             # Local expanded rows must not choose a width the empty rank cannot see.
             if marked_spec_verify and self._verify_width > 1:
@@ -615,14 +634,8 @@ class DecodeAclGraphRunner(BaseRunner):
                         f"measured={local_width}, verify_width={self._verify_width}"
                     )
                 verify_width = 1
-        elif (
-            spec_verify
-            and not self._is_spec_draft
-            and input_batch is not None
-            and not input_batch.is_dummy
-            and input_batch.num_scheduled_tokens
-        ):
-            verify_width = input_batch.num_scheduled_tokens[0]
+        elif spec_verify and scheduled is not None:
+            verify_width = _uniform_verify_width(scheduled, batch_size) or 1
         elif local_width > 1:
             verify_width = local_width
         elif packed_verify_width > 1:
@@ -651,6 +664,8 @@ class DecodeAclGraphRunner(BaseRunner):
                 )
         elif verify_width > 1 and batch_size % verify_width == 0:
             admission_batch = batch_size // verify_width
+        elif spec_verify and scheduled is not None:
+            admission_batch = len(scheduled)
         else:
             admission_batch = batch_size
         if self._is_spec_draft and verify_width <= 1 and self._draft_tokens_per_sequence > 1:
@@ -674,7 +689,10 @@ class DecodeAclGraphRunner(BaseRunner):
             if metadata is not inputs.metadata:
                 inputs = replace(inputs, metadata=metadata)
             can_execute = self._can_execute_inner(
-                inputs.input_ids, metadata, inputs.input_embedding
+                inputs.input_ids,
+                metadata,
+                inputs.input_embedding,
+                input_batch=inputs.input_batch,
             ) and can_execute_graph(self.model, inputs)
         return self._agree_on_graph_execution(can_execute, self.dp_size)
 
@@ -793,6 +811,8 @@ class DecodeAclGraphRunner(BaseRunner):
         input_ids: torch.Tensor,
         metadata: AttentionMetadata,
         input_embedding: torch.Tensor | None = None,
+        *,
+        input_batch: InputBatch | None = None,
     ) -> bool:
         if self._is_spec_draft and getattr(self.attention_backend, "block_query_width", 0):
             if not isinstance(metadata, _DraftDerivedMetadataView):
@@ -949,6 +969,13 @@ class DecodeAclGraphRunner(BaseRunner):
                 local_expanded=is_expanded_spec_verify,
             )
             if global_batch is None:
+                return False
+            scheduled = None if self._is_spec_draft else _scheduled_token_widths(input_batch)
+            if (
+                verify_width > 1
+                and scheduled is not None
+                and _uniform_verify_width(scheduled, batch_size) != verify_width
+            ):
                 return False
             max_global_tokens = max(int(c) for c in execution_counts)
             if not self._eplv2_graph_admits(max_global_tokens, verify_width):
@@ -2521,6 +2548,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 entry.static_metadata.q_seq_lens = torch.full((n_groups,), w, dtype=torch.int32, device=device)
                 if self.supports_draft_to_target_overlap:
                     entry.static_metadata.q_seq_lens_host_values = [w] * n_groups
+                entry.static_metadata.spec_group_width = verify_width if verify_width > 1 else 0
             entry.static_metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
                 kv_seq_lens=entry.kv_seq_lens_delta,
                 block_table=entry.static_metadata.block_table,
@@ -2593,6 +2621,7 @@ class DecodeAclGraphRunner(BaseRunner):
         padded_batch_size = entry.batch_size
         static_metadata = entry.static_metadata
         static_metadata.is_dummy = bool(getattr(metadata, "is_dummy", False))
+        static_metadata.spec_active_tokens = 0 if static_metadata.is_dummy else batch_size
         if host_kv_live_rows is not None:
             static_metadata.dsa_offload_graph_layout = (host_kv_live_rows, verify_width)
         static_metadata.block_query_width = int(getattr(metadata, "block_query_width", 0))
@@ -2921,9 +2950,13 @@ class DecodeAclGraphRunner(BaseRunner):
         if source.device.type != "cpu":
             return source.to(device=device, dtype=dtype, non_blocking=True).contiguous()
         if device.type != "npu" or not isinstance(source, torch.Tensor):
-            return source.to(dtype=dtype).contiguous().pin_memory(device=device.type).to(
-                device=device, dtype=dtype, non_blocking=True
-            ).contiguous()
+            return (
+                source.to(dtype=dtype)
+                .contiguous()
+                .pin_memory(device=device.type)
+                .to(device=device, dtype=dtype, non_blocking=True)
+                .contiguous()
+            )
         cpu_src = source.to(dtype=dtype).contiguous()
         if cpu_src.numel() == 0:
             return torch.empty(cpu_src.shape, dtype=dtype, device=device)

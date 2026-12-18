@@ -4200,3 +4200,56 @@ def test_multimodal_rejection_skips_graph_layout_but_participates_in_dp(
     )
     layout.assert_not_called()
     agreement.assert_called_once_with(False, torch.device("cpu"), 2)
+
+
+def test_mixed_width_spec_verify_avoids_grouped_graph_and_tracks_active_tokens() -> None:
+    def _verify_meta(rows: int, kv_lens: list[int], *, is_dummy: bool = False, n_seqs: int = 4) -> SimpleNamespace:
+        return SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=False,
+            is_mixed=False,
+            is_spec_verify=True,
+            is_dummy=is_dummy,
+            linear_state_indices=torch.zeros(n_seqs, dtype=torch.int64),
+            kv_seq_lens=torch.tensor(kv_lens, dtype=torch.int32),
+            kv_seq_lens_host_values=kv_lens,
+            block_table=torch.zeros((rows, 2), dtype=torch.int32),
+            slot_mapping=torch.full((rows,), -1 if is_dummy else 0, dtype=torch.int32),
+            paged_kv_indptr=torch.arange(rows + 1, dtype=torch.int32),
+            paged_kv_indices=torch.zeros(rows, dtype=torch.int32),
+            paged_kv_last_page_len=torch.ones(rows, dtype=torch.int32),
+            expanded_decode_metadata=None,
+        )
+
+    runner = _runner(max_batch=8, num_speculative_tokens=3)
+    meta = _verify_meta(8, [10, 11, 12, 13, 50, 51, 100, 101])
+    # Single-rank mixed-width batches (even when total % 4 == 0 or rows % seqs == 0) stay verify_width=1.
+    for scheduled in ([4, 2, 2], [4, 1, 1, 2]):
+        mixed_batch = SimpleNamespace(is_dummy=False, num_scheduled_tokens=scheduled)
+        assert runner._shared_graph_plan(meta, 8, local_expanded=True, input_batch=mixed_batch) == (
+            True,
+            1,
+            len(scheduled),
+        )
+        entry = runner._allocate_entry(8, torch.arange(8), meta, mixed_batch, expanded=meta, verify_width=1)
+        assert entry.static_metadata.spec_group_width == 0
+
+    # Uniform width sets spec_group_width and tracks spec_active_tokens (0 for empty-DP dummy ranks).
+    uniform_batch = SimpleNamespace(is_dummy=False, num_scheduled_tokens=[4, 4])
+    assert runner._shared_graph_plan(meta, 8, local_expanded=True, input_batch=uniform_batch) == (True, 4, 2)
+    entry = runner._allocate_entry(16, torch.arange(8), meta, uniform_batch, expanded=meta, verify_width=4)
+    assert entry.static_metadata.spec_group_width == 4
+    with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
+        ids8, ids1 = torch.arange(8), torch.zeros(1, dtype=torch.long)
+        runner._fill_entry(entry, ids8, ids8, meta, None, uniform_batch, expanded=meta, verify_width=4)
+        assert entry.static_metadata.spec_active_tokens == 8
+        dummy = _verify_meta(1, [1], is_dummy=True, n_seqs=1)
+        runner._fill_entry(entry, ids1, ids1, dummy, None, expanded=None, verify_width=4)
+        assert entry.static_metadata.spec_active_tokens == 0
+
+    # DP > 1 rejects mixed-width verify batches so all ranks fall back to eager together.
+    dp_runner = _runner(max_batch=8, dp_size=2, dp_rank=0, num_speculative_tokens=3)
+    dp_meta = SimpleNamespace(**vars(meta), dp_is_decode=(1, 1), dp_execution_token_counts=(8, 1))
+    assert not dp_runner._can_execute_inner(
+        torch.arange(8), dp_meta, input_batch=SimpleNamespace(is_dummy=False, num_scheduled_tokens=[4, 2, 2])
+    )
