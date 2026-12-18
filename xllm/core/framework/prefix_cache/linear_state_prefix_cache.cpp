@@ -21,6 +21,8 @@ limitations under the License.
 #include <memory>
 #include <optional>
 
+#include "prefix_cache_journal.h"
+
 namespace xllm {
 
 std::vector<uint8_t> LinearStatePrefixCache::probe(
@@ -114,6 +116,8 @@ size_t LinearStatePrefixCache::insert(const Slice<int32_t>& token_ids,
 
       cached_blocks_.emplace(std::make_pair(token_hash_key, new_node));
       blocks_by_id_.insert(new_node->block.id());
+      PrefixCacheJournal::instance()->publish_stored(
+          token_hash_key, options_.block_type(), options_.prefix_cache_scope());
 
       num_blocks_++;
     }

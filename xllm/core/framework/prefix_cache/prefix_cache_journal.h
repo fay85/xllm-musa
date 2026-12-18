@@ -20,8 +20,9 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
-#include <optional>
+#include <utility>
 #include <vector>
 
 #include "core/framework/block/block.h"
@@ -38,9 +39,15 @@ enum class PrefixCacheEventKind : int8_t {
   CLEARED = 3,
 };
 
+struct PrefixCacheEntry {
+  XXH3Key hash;
+  BlockType type = BlockType::KV;
+  uint64_t scope = 0;
+};
+
 struct PrefixCacheEvent {
   PrefixCacheEventKind kind = PrefixCacheEventKind::STORED;
-  XXH3Key hash;
+  PrefixCacheEntry entry;
 };
 
 struct PrefixCacheEvents {
@@ -49,17 +56,15 @@ struct PrefixCacheEvents {
 };
 
 struct PrefixCacheSnapshot {
-  std::vector<XXH3Key> hashes;
+  std::vector<PrefixCacheEntry> entries;
   uint64_t commit_version = 0;
 };
 
-// Engine-local event source. Host, HBM, and every DP rank publish the same
-// hash. publish_stored and publish_removed only enqueue. resident_ counts
-// holders and is updated when those events are dequeued: a STORED is reported
-// only when the hash is inserted, and a REMOVED only when the holder count
-// reaches zero. Snapshot copies the hashes that still have a holder. RPC stays
-// outside this object. All history tensors share one logical resource, so
-// one hash map represents the whole published cache.
+// Engine-local event source. Publishers only enqueue. Within each local
+// cache_scope (e.g., per-machine host_owner pool merging HBM and Host),
+// resident_ deduplicates holders by refcount per (scope, BlockType) under the
+// commit lock. Snapshot copies active entries under the same lock. RPC stays
+// outside this object.
 class PrefixCacheJournal final {
  public:
   static PrefixCacheJournal* instance();
@@ -69,8 +74,8 @@ class PrefixCacheJournal final {
   // every insert and eviction.
   void set_publishing_enabled(bool enabled);
 
-  void publish_stored(const XXH3Key& hash, BlockType type);
-  void publish_removed(const XXH3Key& hash, BlockType type);
+  void publish_stored(const XXH3Key& hash, BlockType type, uint64_t scope = 0);
+  void publish_removed(const XXH3Key& hash, BlockType type, uint64_t scope = 0);
   void publish_cleared();
 
   PrefixCacheSnapshot get_snapshot();
@@ -84,8 +89,12 @@ class PrefixCacheJournal final {
  private:
   using ResidentMap = absl::
       flat_hash_map<XXH3Key, uint32_t, FixedStringKeyHash, FixedStringKeyEqual>;
+  using PoolResource = std::pair<uint64_t, BlockType>;
 
-  void enqueue_event(PrefixCacheEventKind kind, std::optional<XXH3Key> hash);
+  void enqueue_event(PrefixCacheEventKind kind,
+                     const XXH3Key& hash,
+                     BlockType type,
+                     uint64_t scope);
   // Applies one dequeued event to resident_. Appends it when the published
   // hash set changes.
   void apply_dequeued_event(const PrefixCacheEvent& event,
@@ -96,10 +105,9 @@ class PrefixCacheJournal final {
   std::atomic<bool> publishing_enabled_{false};
   std::atomic<size_t> pending_events_{0};
   moodycamel::BlockingConcurrentQueue<PrefixCacheEvent> pending_;
-  // Holder count per published hash. Updated only while draining, in the same
-  // critical section that advances commit_version_. Physical tensor views
-  // share the logical history identity.
-  ResidentMap resident_;
+  // Holder count per (scope, BlockType, hash). Updated only while draining, in
+  // the same critical section that advances commit_version_.
+  std::map<PoolResource, ResidentMap> resident_;
 };
 
 }  // namespace xllm

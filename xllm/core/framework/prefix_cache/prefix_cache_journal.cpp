@@ -20,7 +20,6 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <mutex>
-#include <optional>
 #include <utility>
 
 #include "core/util/hash_util.h"
@@ -61,74 +60,74 @@ void PrefixCacheJournal::set_publishing_enabled(bool enabled) {
   publishing_enabled_.store(enabled, std::memory_order_release);
 }
 
-void PrefixCacheJournal::publish_stored(const XXH3Key& hash, BlockType type) {
-  // Only the logical history resource publishes prefix progress.
-  if (type != BlockType::KV) {
-    return;
-  }
-  enqueue_event(PrefixCacheEventKind::STORED, hash);
+void PrefixCacheJournal::publish_stored(const XXH3Key& hash,
+                                        BlockType type,
+                                        uint64_t scope) {
+  enqueue_event(PrefixCacheEventKind::STORED, hash, type, scope);
 }
 
-void PrefixCacheJournal::publish_removed(const XXH3Key& hash, BlockType type) {
-  if (type != BlockType::KV) {
-    return;
-  }
-  enqueue_event(PrefixCacheEventKind::REMOVED, hash);
+void PrefixCacheJournal::publish_removed(const XXH3Key& hash,
+                                         BlockType type,
+                                         uint64_t scope) {
+  enqueue_event(PrefixCacheEventKind::REMOVED, hash, type, scope);
 }
 
 void PrefixCacheJournal::publish_cleared() {
-  enqueue_event(PrefixCacheEventKind::CLEARED, std::nullopt);
+  enqueue_event(PrefixCacheEventKind::CLEARED, {}, BlockType::KV, 0);
 }
 
 void PrefixCacheJournal::apply_dequeued_event(
     const PrefixCacheEvent& event,
     std::vector<PrefixCacheEvent>* emitted) {
-  switch (event.kind) {
-    case PrefixCacheEventKind::STORED: {
-      // Host, HBM, and each DP rank store the same hash independently. Only
-      // the first holder is reported; later stores raise the count.
-      const auto [it, inserted] = resident_.emplace(event.hash, 1);
-      if (!inserted) {
-        if (it->second < std::numeric_limits<uint32_t>::max()) {
-          ++it->second;
-        }
-        return;
-      }
+  if (event.kind == PrefixCacheEventKind::CLEARED) {
+    resident_.clear();
+    emitted->push_back(event);
+    return;
+  }
+  const PrefixCacheEntry& entry = event.entry;
+  const PoolResource key{entry.scope, entry.type};
+  if (event.kind == PrefixCacheEventKind::STORED) {
+    // Host, HBM, and DP ranks in the same scope share one refcount entry per
+    // (scope, BlockType, hash); emit STORED only for the first holder.
+    auto [it, inserted] = resident_[key].emplace(entry.hash, 1);
+    if (inserted) {
       emitted->push_back(event);
-      return;
+    } else if (it->second < std::numeric_limits<uint32_t>::max()) {
+      ++it->second;
     }
-    case PrefixCacheEventKind::REMOVED: {
-      // One DP rank dropping the hash leaves the others. Report REMOVED only
-      // when the last holder is gone.
-      const auto it = resident_.find(event.hash);
-      if (it == resident_.end() || it->second == 0) {
-        return;
-      }
-      --it->second;
-      if (it->second != 0) {
-        return;
-      }
-      resident_.erase(it);
-      emitted->push_back(event);
-      return;
-    }
-    case PrefixCacheEventKind::CLEARED:
-      resident_.clear();
-      emitted->push_back(event);
-      return;
+    return;
+  }
+  auto pool = resident_.find(key);
+  if (pool == resident_.end()) {
+    return;
+  }
+  auto it = pool->second.find(entry.hash);
+  if (it == pool->second.end() || it->second == 0) {
+    return;
+  }
+  --it->second;
+  if (it->second != 0) {
+    return;
+  }
+  pool->second.erase(it);
+  emitted->push_back(event);
+  if (pool->second.empty()) {
+    resident_.erase(pool);
   }
 }
 
 void PrefixCacheJournal::enqueue_event(PrefixCacheEventKind kind,
-                                       std::optional<XXH3Key> hash) {
+                                       const XXH3Key& hash,
+                                       BlockType type,
+                                       uint64_t scope) {
   if (!publishing_enabled_.load(std::memory_order_acquire)) {
     return;
   }
-  PrefixCacheEvent event;
-  event.kind = kind;
-  if (hash.has_value()) {
-    event.hash = *hash;
+  if (kind != PrefixCacheEventKind::CLEARED && type != BlockType::KV &&
+      (scope == 0 || (type != BlockType::LINEAR && type != BlockType::SWA))) {
+    return;
   }
+  PrefixCacheEvent event{kind, {hash, type, scope}};
 
   if (pending_.enqueue(std::move(event))) {
     pending_events_.fetch_add(1, std::memory_order_acq_rel);
@@ -186,10 +185,18 @@ PrefixCacheSnapshot PrefixCacheJournal::get_snapshot() {
   std::lock_guard<std::mutex> lock(mutex_);
   PrefixCacheSnapshot snapshot;
   snapshot.commit_version = commit_version_;
-  snapshot.hashes.reserve(resident_.size());
-  for (const auto& [hash, holders] : resident_) {
-    if (holders > 0) {
-      snapshot.hashes.push_back(hash);
+  size_t total_entries = 0;
+  for (const auto& [pool_key, hashes] : resident_) {
+    (void)pool_key;
+    total_entries += hashes.size();
+  }
+  snapshot.entries.reserve(total_entries);
+  for (const auto& [pool_key, hashes] : resident_) {
+    const auto& [scope, type] = pool_key;
+    for (const auto& [hash, holders] : hashes) {
+      if (holders > 0) {
+        snapshot.entries.push_back(PrefixCacheEntry{hash, type, scope});
+      }
     }
   }
   return snapshot;

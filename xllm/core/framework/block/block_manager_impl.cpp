@@ -86,7 +86,13 @@ void BlockManagerImpl::init_prefix_cache() {
   PrefixCache::Options prefix_cache_options;
   prefix_cache_options.block_size(block_size_)
       .num_lookahead_tokens(options_.num_lookahead_tokens())
-      .block_type(options_.block_type());
+      .block_type(options_.block_type())
+      .prefix_cache_scope(options_.prefix_cache_scope());
+  const int32_t physical_bs = options_.physical_kv_block_size();
+  if (block_type() == BlockType::KV && physical_bs > 0 &&
+      static_cast<size_t>(physical_bs) < block_size_) {
+    prefix_cache_options.journal_block_size(physical_bs);
+  }
   if (block_type() == BlockType::SWA) {
     prefix_cache_options.tail_block_num(options_.swa_blocks_per_seq());
   }

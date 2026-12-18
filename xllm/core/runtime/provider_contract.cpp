@@ -512,6 +512,15 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
   kv->set_cache_dtype(config.kv_cache_dtype);
   kv->set_block_size(config.block_size);
   if (!config.task_only) {
+    kv->set_prefix_hash_block_size(config.prefix_hash_block_size > 0
+                                       ? config.prefix_hash_block_size
+                                       : config.block_size);
+    if (config.linear_checkpoint_stride > 0) {
+      kv->set_linear_checkpoint_stride(config.linear_checkpoint_stride);
+    }
+    if (config.swa_prefix.has_value()) {
+      *kv->mutable_swa_prefix() = *config.swa_prefix;
+    }
     kv->set_hash_version(config.hash_version);
     kv->set_hash_seed(config.hash_seed);
     for (const std::string& cache_group : config.cache_groups) {
@@ -1076,6 +1085,25 @@ collect_native_provider_descriptor_config(
   config.store_probe =
       collect_store_probe_manifest(*role, engine, block_manager_pool);
   config.cache_groups = cache_groups(block_manager_pool);
+  const auto& pool = block_manager_pool.options();
+  config.prefix_hash_block_size =
+      static_cast<uint32_t>(pool.physical_kv_block_size());
+  if (pool.enable_prefix_cache() && !pool.instance_is_decode() &&
+      *role != proto::ENGINE_ROLE_DECODE) {
+    if (pool.block_pools().contains(BlockType::LINEAR)) {
+      config.linear_checkpoint_stride =
+          static_cast<uint32_t>(block_manager_pool.linear_checkpoint_stride());
+    }
+    if (pool.block_pools().contains(BlockType::SWA)) {
+      auto& layout = config.swa_prefix.emplace();
+      layout.set_block_size(pool.swa_block_size());
+      layout.set_window_blocks(pool.swa_blocks_per_seq());
+      layout.set_restore_alignment(block_manager_pool.prefix_unit_size());
+      if (pool.enable_swa_prefix_replay()) {
+        layout.set_replay_tokens(pool.sliding_window_size());
+      }
+    }
+  }
   config.head_shard_mapping_contract =
       head_shard_mapping_contract(model_args,
                                   topology->tp,

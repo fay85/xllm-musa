@@ -31,17 +31,83 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+namespace {
+
+bool host_shares_all_prefix_resources(const BlockManagerOptions& options,
+                                      const BlockCounts& device_pools,
+                                      int32_t owner) {
+  BlockCounts host_capacities;
+  if (!options.host_counts_by_owner().empty()) {
+    if (owner < 0 ||
+        static_cast<size_t>(owner) >= options.host_counts_by_owner().size()) {
+      return false;
+    }
+    host_capacities = options.host_counts_by_owner()[owner];
+  } else {
+    host_capacities = options.host_num_blocks_by_type();
+  }
+  if (host_capacities.empty() && options.host_num_blocks() > 0) {
+    host_capacities.emplace(BlockType::KV, options.host_num_blocks());
+  }
+  auto has_host_type = [&](BlockType type) {
+    const auto it = host_capacities.find(type);
+    return it != host_capacities.end() && it->second > 0;
+  };
+  if (!has_host_type(BlockType::KV)) {
+    return false;
+  }
+  if (device_pools.contains(BlockType::LINEAR) &&
+      !has_host_type(BlockType::LINEAR)) {
+    return false;
+  }
+  if (device_pools.contains(BlockType::SWA) &&
+      !options.enable_swa_prefix_replay() && !has_host_type(BlockType::SWA)) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 BlockManagerPool::BlockManagerPool(Options options)
     : options_(std::move(options)) {
   normalize_pool_options(&options_);
   const int32_t dp_size = options_.dp_size();
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
+  const BlockCounts resolved_pools = resolve_block_pools(options_);
+  const bool needs_scoped_reporting =
+      options_.enable_prefix_cache() && !options_.instance_is_decode() &&
+      (resolved_pools.contains(BlockType::LINEAR) ||
+       (resolved_pools.contains(BlockType::SWA) &&
+        !options_.enable_swa_prefix_replay()));
+  prefix_cache_scope_by_dp_.assign(dp_size, 0);
+  if (needs_scoped_reporting) {
+    std::unordered_map<int32_t, uint64_t> scope_by_owner;
+    for (int32_t i = 0; i < dp_size; ++i) {
+      const int32_t owner =
+          (!options_.host_owner_by_dp().empty() &&
+           static_cast<size_t>(i) < options_.host_owner_by_dp().size())
+              ? options_.host_owner_by_dp()[i]
+              : i;
+      if (options_.enable_host_offload() &&
+          host_shares_all_prefix_resources(options_, resolved_pools, owner)) {
+        auto [it, inserted] = scope_by_owner.try_emplace(owner, 0);
+        if (inserted) {
+          it->second = next_prefix_cache_scope();
+        }
+        prefix_cache_scope_by_dp_[i] = it->second;
+      } else {
+        prefix_cache_scope_by_dp_[i] = next_prefix_cache_scope();
+      }
+    }
+  }
   block_managers_.reserve(dp_size);
   for (int32_t i = 0; i < dp_size; ++i) {
-    auto leaves = build_composite_leaves(options_);
+    Options dp_options = options_;
+    dp_options.prefix_cache_scope(prefix_cache_scope_by_dp_[i]);
+    auto leaves = build_composite_leaves(dp_options);
     auto manager =
-        std::make_unique<CompositeBlockManager>(std::move(leaves), options_);
+        std::make_unique<CompositeBlockManager>(std::move(leaves), dp_options);
     log_block_counts(*manager, i, /*dp_count=*/1, "hbm");
     add_pool_metrics(*manager, i, "device");
     block_managers_.emplace_back(std::move(manager));

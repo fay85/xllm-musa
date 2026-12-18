@@ -22,7 +22,9 @@ limitations under the License.
 
 #include "framework/block/block_manager_impl.h"
 #include "framework/prefix_cache/linear_state_prefix_cache.h"
+#include "framework/prefix_cache/prefix_cache_journal.h"
 #include "util/hash_util.h"
+#include "util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -311,6 +313,117 @@ TEST(PrefixCacheTest, PrecomputedHashInsertMatchesComputedInsert) {
   auto matched =
       cache_precomputed.allocate_shared(tokens, {}, MMData(), hash_slice);
   EXPECT_EQ(matched.size(), n_blocks);
+}
+
+TEST(PrefixCacheJournalTest, MergedScopesAndKvSplitPhysicalHashReporting) {
+  PrefixCacheJournal local_journal;
+  local_journal.set_publishing_enabled(true);
+  XXH3Key hash_a{}, hash_b{};
+  hash_a.data[0] = 1;
+  hash_b.data[0] = 2;
+  local_journal.publish_stored(hash_a, BlockType::KV, 1);
+  local_journal.publish_stored(hash_a, BlockType::KV, 1);
+  local_journal.publish_stored(hash_a, BlockType::LINEAR, 1);
+  local_journal.publish_stored(hash_a, BlockType::SWA, 1);
+  local_journal.publish_stored(hash_a, BlockType::KV, 2);
+  local_journal.publish_stored(hash_b, BlockType::LINEAR, 0);
+  local_journal.publish_stored(hash_b, BlockType::SWA, 0);
+  auto batch = local_journal.get_prefixcache_events(16);
+  ASSERT_EQ(batch.events.size(), 4u);
+  EXPECT_EQ(batch.events[0].entry.type, BlockType::KV);
+  EXPECT_EQ(batch.events[0].entry.scope, 1u);
+  EXPECT_EQ(batch.events[1].entry.type, BlockType::LINEAR);
+  EXPECT_EQ(batch.events[2].entry.type, BlockType::SWA);
+  EXPECT_EQ(batch.events[3].entry.scope, 2u);
+  local_journal.publish_removed(hash_a, BlockType::KV, 1);
+  EXPECT_TRUE(local_journal.get_prefixcache_events(16).events.empty());
+  local_journal.publish_removed(hash_a, BlockType::KV, 1);
+  batch = local_journal.get_prefixcache_events(16);
+  ASSERT_EQ(batch.events.size(), 1u);
+  EXPECT_EQ(batch.events[0].kind, PrefixCacheEventKind::REMOVED);
+  EXPECT_EQ(local_journal.get_snapshot().entries.size(), 3u);
+  local_journal.publish_cleared();
+  local_journal.get_prefixcache_events(16);
+  EXPECT_TRUE(local_journal.get_snapshot().entries.empty());
+
+  PrefixCacheJournal* journal = PrefixCacheJournal::instance();
+  const ScopeGuard cleanup([journal] {
+    journal->publish_cleared();
+    journal->get_prefixcache_events(256);
+    journal->set_publishing_enabled(false);
+  });
+  journal->set_publishing_enabled(true);
+  journal->publish_cleared();
+  journal->get_prefixcache_events(256);
+
+  const std::vector<int32_t> tokens = make_tokens(33);
+  std::vector<XXH3Key> hashes_4, hashes_16;
+  extend_prefix_hashes(MMData(), tokens, 4, hashes_4, 1);
+  extend_prefix_hashes(MMData(), tokens, 16, hashes_16, 1);
+  ASSERT_EQ(hashes_4.size(), 8u);
+  ASSERT_EQ(hashes_16.size(), 2u);
+
+  auto alloc_opts = cache_options(24, 4);
+  alloc_opts.enable_prefix_cache(false);
+  BlockManagerImpl alloc(alloc_opts);
+  auto opts = [](int32_t bs, int32_t jbs, BlockType tp = BlockType::KV) {
+    PrefixCache::Options opt;
+    opt.block_size(bs)
+        .journal_block_size(jbs)
+        .num_lookahead_tokens(1)
+        .block_type(tp)
+        .prefix_cache_scope(7);
+    return opt;
+  };
+  PrefixCache hbm_kv(opts(16, 4));
+  PrefixCache host_kv(opts(4, 0));
+  LinearStatePrefixCache linear_pc(opts(4, 0, BlockType::LINEAR));
+  std::vector<Block> hbm = alloc.allocate(2);
+  std::vector<Block> host = alloc.allocate(8);
+  std::vector<Block> sparse(4);
+  sparse[3] = alloc.allocate(1).front();
+
+  hbm_kv.insert(Slice<int32_t>(tokens).slice(0, 17),
+                hbm,
+                0,
+                MMData(),
+                Slice<XXH3Key>(hashes_16).slice(0, 1));
+  batch = journal->get_prefixcache_events(32);
+  ASSERT_EQ(batch.events.size(), 4u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(batch.events[i].entry.hash == hashes_4[i]);
+  }
+  hbm_kv.insert(tokens, hbm, 1);
+  batch = journal->get_prefixcache_events(32);
+  ASSERT_EQ(batch.events.size(), 4u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(batch.events[i].entry.hash == hashes_4[4 + i]);
+  }
+  host_kv.insert(tokens, host, 0, MMData(), hashes_4);
+  EXPECT_TRUE(journal->get_prefixcache_events(32).events.empty());
+
+  linear_pc.insert(Slice<int32_t>(tokens).slice(0, 17),
+                   sparse,
+                   0,
+                   MMData(),
+                   Slice<XXH3Key>(hashes_4).slice(0, 4));
+  batch = journal->get_prefixcache_events(32);
+  ASSERT_EQ(batch.events.size(), 1u);
+  EXPECT_EQ(batch.events[0].entry.type, BlockType::LINEAR);
+  EXPECT_TRUE(batch.events[0].entry.hash == hashes_4[3]);
+
+  hbm.clear();
+  EXPECT_EQ(hbm_kv.evict(1), 1u);
+  EXPECT_TRUE(journal->get_prefixcache_events(32).events.empty());
+  host.clear();
+  // Batch insert orders LRU from tail (blocks 4..7) to root (blocks 0..3):
+  // blocks 4..7 remain held by hbm_kv block 1, while blocks 0..3 drop to zero.
+  EXPECT_EQ(host_kv.evict(4), 4u);
+  EXPECT_TRUE(journal->get_prefixcache_events(32).events.empty());
+  EXPECT_EQ(host_kv.evict(4), 4u);
+  batch = journal->get_prefixcache_events(32);
+  ASSERT_EQ(batch.events.size(), 4u);
+  EXPECT_EQ(batch.events.front().kind, PrefixCacheEventKind::REMOVED);
 }
 
 }  // namespace xllm

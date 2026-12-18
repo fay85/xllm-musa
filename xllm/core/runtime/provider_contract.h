@@ -74,6 +74,9 @@ struct ProviderDescriptorConfig {
   uint32_t hash_version = 1;
   uint64_t hash_seed = 1024;
   StoreProbeManifest store_probe;
+  uint32_t prefix_hash_block_size = 0;
+  uint32_t linear_checkpoint_stride = 0;
+  std::optional<proto::SwaPrefixLayout> swa_prefix;
   std::string cache_isolation_domain = "single-tenant-default";
   std::vector<std::string> cache_groups;
   std::string head_shard_mapping_contract;

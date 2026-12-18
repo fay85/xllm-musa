@@ -427,5 +427,79 @@ TEST(ProviderContractTest, EncoderRegistersByRoleWithoutKvCache) {
   EXPECT_EQ(descriptor->topology().tp(), 2u);
 }
 
+TEST(ProviderContractTest, PublishesLocalPrefixRoutingMetadata) {
+  const ScopedProviderContractConfig scoped_config;
+  DisaggPDConfig::get_instance().enable_disagg_pd(true).kv_cache_transfer_mode(
+      "PUSH");
+  const DescriptorEngine engine("");
+  InstanceInfo prefill = make_default_instance("PREFILL");
+  prefill.dp_size = 1;
+  prefill.cluster_ids = {1};
+  InstanceInfo decode = make_default_instance("DECODE");
+  decode.dp_size = 1;
+  decode.cluster_ids = {1};
+  auto build = [&](const InstanceInfo& inst,
+                   const BlockManagerPool::Options& opts) {
+    const BlockManagerPool pool(opts);
+    std::string err;
+    const auto cfg =
+        collect_native_provider_descriptor_config(inst, engine, pool, &err);
+    EXPECT_TRUE(cfg.has_value()) << err;
+    if (!cfg.has_value()) {
+      return proto::ProviderDescriptor{};
+    }
+    auto desc = build_native_provider_descriptor(*cfg, &err);
+    EXPECT_TRUE(desc.has_value()) << err;
+    return desc.value_or(proto::ProviderDescriptor{});
+  };
+  auto lin_opts = [](int32_t split, int32_t stride, bool dec = false) {
+    BlockManagerPool::Options opts;
+    opts.num_blocks(16)
+        .kv_block_size(128)
+        .kv_split_size(split)
+        .linear_checkpoint_stride(stride)
+        .instance_is_decode(dec)
+        .block_pools({{BlockType::KV, 16}, {BlockType::LINEAR, 8}});
+    return opts;
+  };
+
+  auto d1 = build(prefill, lin_opts(1, 256));
+  EXPECT_EQ(d1.kv().block_size(), 128u);
+  EXPECT_EQ(d1.kv().prefix_hash_block_size(), 128u);
+  EXPECT_EQ(d1.kv().linear_checkpoint_stride(), 256u);
+  EXPECT_FALSE(d1.kv().has_swa_prefix());
+
+  ParallelConfig::get_instance().cp_size(4).kv_split_size(4);
+  prefill.cluster_ids = {1, 2, 3, 4};
+  auto d2 = build(prefill, lin_opts(4, 128));
+  prefill.cluster_ids = {1};
+  ParallelConfig::get_instance().cp_size(1).kv_split_size(1);
+  EXPECT_EQ(d2.kv().block_size(), 128u);
+  EXPECT_EQ(d2.kv().prefix_hash_block_size(), 32u);
+  EXPECT_EQ(d2.kv().linear_checkpoint_stride(), 128u);
+
+  for (bool replay : {false, true}) {
+    BlockManagerPool::Options swa_o;
+    swa_o.num_blocks(16)
+        .kv_block_size(128)
+        .swa_block_size(64)
+        .sliding_window_size(128)
+        .swa_blocks_per_seq(2)
+        .enable_swa_prefix_replay(replay)
+        .block_pools({{BlockType::KV, 16}, {BlockType::SWA, 16}});
+    auto ds = build(prefill, swa_o);
+    ASSERT_TRUE(ds.kv().has_swa_prefix());
+    EXPECT_EQ(ds.kv().swa_prefix().block_size(), 64u);
+    EXPECT_EQ(ds.kv().swa_prefix().window_blocks(), 2u);
+    EXPECT_EQ(ds.kv().swa_prefix().restore_alignment(), 128u);
+    EXPECT_EQ(ds.kv().swa_prefix().replay_tokens(), replay ? 128u : 0u);
+  }
+
+  auto dd = build(decode, lin_opts(1, 128, true));
+  EXPECT_EQ(dd.kv().prefix_hash_block_size(), 128u);
+  EXPECT_EQ(dd.kv().linear_checkpoint_stride(), 0u);
+  EXPECT_FALSE(dd.kv().has_swa_prefix());
+}
+
 }  // namespace
 }  // namespace xllm

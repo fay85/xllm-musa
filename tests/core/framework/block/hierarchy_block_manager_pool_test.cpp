@@ -49,6 +49,7 @@ limitations under the License.
 #include "framework/config/scheduler_config.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/model/model_args.h"
+#include "framework/prefix_cache/prefix_cache_journal.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
 #include "framework/request/stopping_checker.h"
@@ -100,8 +101,9 @@ class HierarchyPoolTestPeer final {
   }
 
   static CompositeBlockManager* device_composite(
-      HierarchyBlockManagerPool& pool) {
-    return pool.block_managers_.front().get();
+      HierarchyBlockManagerPool& pool,
+      size_t dp_rank = 0) {
+    return pool.block_managers_.at(dp_rank).get();
   }
 
   static void dispatch_pending_h2d(HierarchyBlockManagerPool& pool) {
@@ -5955,6 +5957,120 @@ TEST(HierarchyBlockManagerPoolTest,
   for (const Block& b : sequence.kv_state().blocks(BlockType::SWA)) {
     EXPECT_TRUE(b.is_valid());
   }
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     PrefixCacheScopesMergeByHostOwnerAndKvSplit) {
+  auto make_hybrid = [](int32_t dp,
+                        std::vector<int32_t> owners,
+                        bool host,
+                        int32_t bs = 128,
+                        int32_t split = 1) {
+    BlockManagerPool::Options opts;
+    opts.dp_size(dp)
+        .num_blocks(16)
+        .kv_block_size(bs)
+        .kv_split_size(split)
+        .linear_checkpoint_stride(bs)
+        .enable_prefix_cache(true)
+        .block_pools({{BlockType::KV, 16}, {BlockType::LINEAR, 8}})
+        .enable_host_offload(host);
+    if (host) {
+      opts.host_num_blocks_by_type(
+              {{BlockType::KV, 32}, {BlockType::LINEAR, 8}})
+          .host_owner_by_dp(std::move(owners));
+    }
+    return opts;
+  };
+  auto leaf_scope = [](const CompositeBlockManager* mgr, BlockType type) {
+    return mgr->leaf_entries().at(type).leaf->options().prefix_cache_scope();
+  };
+  auto device_scope =
+      [&](HierarchyBlockManagerPool& pool, size_t rank, BlockType type) {
+        return leaf_scope(HierarchyPoolTestPeer::device_composite(pool, rank),
+                          type);
+      };
+  auto host_scope = [&](HierarchyBlockManagerPool& pool,
+                        size_t owner,
+                        BlockType type) {
+    return leaf_scope(
+        HierarchyPoolTestPeer::host_block_managers(pool)[owner].get(), type);
+  };
+  struct ScopePool : public BlockManagerPool {
+    using BlockManagerPool::BlockManagerPool;
+    uint64_t dp_scope(size_t rank) const {
+      const auto* leaf =
+          block_managers_.at(rank)->leaf_entries().at(BlockType::KV).leaf.get();
+      return leaf->options().prefix_cache_scope();
+    }
+  };
+
+  HierarchyBlockManagerPool single(make_hybrid(2, {0, 0}, true));
+  const uint64_t s0 = device_scope(single, 0, BlockType::KV);
+  EXPECT_NE(s0, 0u);
+  EXPECT_EQ(device_scope(single, 1, BlockType::KV), s0);
+  EXPECT_EQ(host_scope(single, 0, BlockType::LINEAR), s0);
+
+  HierarchyBlockManagerPool multi(make_hybrid(4, {0, 0, 2, 2}, true));
+  const uint64_t n0 = device_scope(multi, 0, BlockType::KV);
+  const uint64_t n1 = device_scope(multi, 2, BlockType::KV);
+  EXPECT_NE(n0, 0u);
+  EXPECT_NE(n1, 0u);
+  EXPECT_NE(n0, n1);
+  EXPECT_EQ(device_scope(multi, 1, BlockType::LINEAR), n0);
+  EXPECT_EQ(device_scope(multi, 3, BlockType::KV), n1);
+  EXPECT_EQ(host_scope(multi, 2, BlockType::KV), n1);
+
+  ScopePool no_host(make_hybrid(2, {}, false));
+  EXPECT_NE(no_host.dp_scope(0), 0u);
+  EXPECT_NE(no_host.dp_scope(1), 0u);
+  EXPECT_NE(no_host.dp_scope(0), no_host.dp_scope(1));
+  EXPECT_EQ(ScopePool(make_flat_kv_options()).dp_scope(0), 0u);
+  auto swa_replay = make_typed_cache_options();
+  swa_replay.enable_swa_prefix_replay(true);
+  EXPECT_EQ(ScopePool(swa_replay).dp_scope(0), 0u);
+  auto decode_hybrid = make_hybrid(1, {}, false);
+  decode_hybrid.instance_is_decode(true);
+  EXPECT_EQ(ScopePool(decode_hybrid).dp_scope(0), 0u);
+
+  PrefixCacheJournal* journal = PrefixCacheJournal::instance();
+  const auto guard = folly::makeGuard([journal] {
+    journal->publish_cleared();
+    journal->get_prefixcache_events(256);
+    journal->set_publishing_enabled(false);
+  });
+  journal->set_publishing_enabled(true);
+  journal->publish_cleared();
+  journal->get_prefixcache_events(256);
+
+  HierarchyBlockManagerPool split(make_hybrid(2, {0, 0}, true, 16, 4));
+  const auto& host_kv = HierarchyPoolTestPeer::host_leaves(split)
+                            .at(BlockType::KV)
+                            .leaf->options();
+  EXPECT_EQ(host_kv.kv_block_size(), 4);
+  EXPECT_EQ(host_kv.kv_split_size(), 1);
+  const uint64_t scope = host_kv.prefix_cache_scope();
+  EXPECT_NE(scope, 0u);
+
+  Sequence seq = make_test_sequence(0, std::vector<int32_t>(17, 42));
+  ASSERT_TRUE(split.allocate(&seq, 17));
+  seq.kv_state().set_kv_cache_tokens_num(16);
+  seq.kv_state().set_kv_written_tokens_num(16);
+  ASSERT_TRUE(split.allocate(&seq, 17));
+  HierarchyPoolTestPeer::complete_offload_pairs(split);
+  split.deallocate(&seq);
+  HierarchyPoolTestPeer::release_pending_offload_pairs(split);
+
+  const auto batch = journal->get_prefixcache_events(64);
+  size_t kv_cnt = 0, lin_cnt = 0;
+  for (const PrefixCacheEvent& ev : batch.events) {
+    EXPECT_EQ(ev.kind, PrefixCacheEventKind::STORED);
+    EXPECT_EQ(ev.entry.scope, scope);
+    kv_cnt += ev.entry.type == BlockType::KV;
+    lin_cnt += ev.entry.type == BlockType::LINEAR;
+  }
+  EXPECT_EQ(kv_cnt, 4u);
+  EXPECT_EQ(lin_cnt, 1u);
 }
 
 }  // namespace

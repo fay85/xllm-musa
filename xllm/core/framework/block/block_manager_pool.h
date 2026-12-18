@@ -77,6 +77,22 @@ class BlockManagerPool : public KVCacheManager {
 
   uint32_t num_blocks() const override;
   int32_t block_size() const override;
+  size_t prefix_unit_size() const {
+    return block_managers_.empty()
+               ? 0
+               : block_managers_.front()->prefix_unit_size();
+  }
+  size_t linear_checkpoint_stride() const {
+    if (block_managers_.empty()) {
+      return 0;
+    }
+    const auto it =
+        block_managers_.front()->leaf_entries().find(BlockType::LINEAR);
+    return it != block_managers_.front()->leaf_entries().end() &&
+                   it->second.leaf != nullptr
+               ? it->second.leaf->block_size()
+               : 0;
+  }
   void reset_prefix_cache() override;
   std::vector<size_t> num_blocks_in_prefix_cache() const override;
   std::vector<size_t> num_free_blocks() const override;
@@ -130,9 +146,15 @@ class BlockManagerPool : public KVCacheManager {
   void add_pool_metrics(const CompositeBlockManager& manager,
                         int32_t dp_rank,
                         const char* memory_type);
+  uint64_t prefix_cache_scope_for_dp(size_t dp_rank) const {
+    return dp_rank < prefix_cache_scope_by_dp_.size()
+               ? prefix_cache_scope_by_dp_[dp_rank]
+               : 0;
+  }
 
   // the options for the block manager
   Options options_;
+  std::vector<uint64_t> prefix_cache_scope_by_dp_;
   std::vector<std::unique_ptr<CompositeBlockManager>> block_managers_;
 };
 

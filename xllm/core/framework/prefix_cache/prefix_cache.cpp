@@ -235,6 +235,36 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
     }
   }
 
+  const size_t block_size = static_cast<size_t>(options_.block_size());
+  const size_t journal_bs =
+      options_.journal_block_size() > 0
+          ? static_cast<size_t>(options_.journal_block_size())
+          : block_size;
+  const bool expand_journal = options_.block_type() == BlockType::KV &&
+                              journal_bs > 0 && journal_bs < block_size &&
+                              block_size % journal_bs == 0;
+  const size_t journal_ratio = expand_journal ? block_size / journal_bs : 1;
+  const size_t max_journal_blocks =
+      expand_journal
+          ? num_hash_blocks(
+                options_.num_lookahead_tokens(), token_ids.size(), journal_bs)
+          : 0;
+  XXH3Key journal_chain_hash;
+  size_t next_journal_block = 0;
+  bool journal_chain_seeded = false;
+  std::optional<BlockHasher> journal_hasher;
+  if (expand_journal && existed_shared_blocks_num != 0) {
+    const XXH3Key prev_key(
+        blocks[existed_shared_blocks_num - 1].get_immutable_hash_value());
+    const auto prev_it = cached_blocks_.find(prev_key);
+    if (prev_it != cached_blocks_.end() &&
+        prev_it->second->journal_hashes.size() == journal_ratio) {
+      journal_chain_hash = prev_it->second->journal_hashes.back();
+      next_journal_block = existed_shared_blocks_num * journal_ratio;
+      journal_chain_seeded = true;
+    }
+  }
+
   for (size_t block_idx = existed_shared_blocks_num; block_idx < n_blocks;
        ++block_idx) {
     if (hasher) {
@@ -247,6 +277,12 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
     auto iter = cached_blocks_.find(token_hash_key);
     if (iter != cached_blocks_.end()) {
       iter->second->last_access_time = now;
+      if (expand_journal &&
+          iter->second->journal_hashes.size() == journal_ratio) {
+        journal_chain_hash = iter->second->journal_hashes.back();
+        next_journal_block = (block_idx + 1) * journal_ratio;
+        journal_chain_seeded = true;
+      }
 
       lru_lst_.remove_node(iter->second);
       node_list.push_front(iter->second);
@@ -260,8 +296,37 @@ size_t PrefixCache::insert(const Slice<int32_t>& token_ids,
       new_node->block = blocks[block_idx];
       new_node->last_access_time = now;
 
-      PrefixCacheJournal::instance()->publish_stored(token_hash_key,
-                                                     options_.block_type());
+      const size_t target_journal_begin = block_idx * journal_ratio;
+      const size_t target_journal_end = target_journal_begin + journal_ratio;
+      if (expand_journal && max_journal_blocks >= target_journal_end) {
+        if (!journal_hasher) {
+          journal_hasher.emplace(
+              token_ids, mm_data, journal_bs, options_.num_lookahead_tokens());
+        }
+        if (!journal_chain_seeded) {
+          journal_chain_hash = XXH3Key{};
+          next_journal_block = 0;
+          journal_chain_seeded = true;
+        }
+        while (next_journal_block < target_journal_begin) {
+          journal_hasher->compute(next_journal_block, journal_chain_hash);
+          ++next_journal_block;
+        }
+        new_node->journal_hashes.reserve(journal_ratio);
+        for (; next_journal_block < target_journal_end; ++next_journal_block) {
+          journal_hasher->compute(next_journal_block, journal_chain_hash);
+          new_node->journal_hashes.push_back(journal_chain_hash);
+          PrefixCacheJournal::instance()->publish_stored(
+              journal_chain_hash,
+              options_.block_type(),
+              options_.prefix_cache_scope());
+        }
+      } else {
+        PrefixCacheJournal::instance()->publish_stored(
+            token_hash_key,
+            options_.block_type(),
+            options_.prefix_cache_scope());
+      }
 
       node_list.push_front(new_node);
 
@@ -307,8 +372,8 @@ size_t PrefixCache::insert(Slice<Block> blocks) {
       new_node->block = blocks[i];
       new_node->last_access_time = now;
 
-      PrefixCacheJournal::instance()->publish_stored(token_hash_key,
-                                                     options_.block_type());
+      PrefixCacheJournal::instance()->publish_stored(
+          token_hash_key, options_.block_type(), options_.prefix_cache_scope());
 
       node_list.push_front(new_node);
 
@@ -354,8 +419,15 @@ size_t PrefixCache::evict(size_t n_blocks) {
     blocks_by_id_.erase(del_node->block.id());
     cached_blocks_.erase(token_hash_key);
 
-    PrefixCacheJournal::instance()->publish_removed(token_hash_key,
-                                                    options_.block_type());
+    if (!del_node->journal_hashes.empty()) {
+      for (const XXH3Key& journal_hash : del_node->journal_hashes) {
+        PrefixCacheJournal::instance()->publish_removed(
+            journal_hash, options_.block_type(), options_.prefix_cache_scope());
+      }
+    } else {
+      PrefixCacheJournal::instance()->publish_removed(
+          token_hash_key, options_.block_type(), options_.prefix_cache_scope());
+    }
 
     delete del_node;
     ++evict_count;

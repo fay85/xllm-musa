@@ -18,10 +18,16 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
 
 #include "core/framework/config/scheduler_config.h"
 
 namespace xllm {
+
+uint64_t next_prefix_cache_scope() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 void normalize_pool_options(BlockManagerOptions* options) {
   CHECK(options != nullptr);
@@ -127,7 +133,8 @@ BlockManagerOptions make_host_leaf_options(
 
   if (type == BlockType::KV) {
     // Host/Store KV operates at physical block_size (unfolded from kv_split).
-    host_options.kv_block_size(pool_options.physical_kv_block_size());
+    host_options.kv_block_size(pool_options.physical_kv_block_size())
+        .kv_split_size(1);
   }
 
   if (type == BlockType::LINEAR) {

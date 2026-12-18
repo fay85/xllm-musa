@@ -460,6 +460,10 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
     const bool has_state_checkpoint =
         !device_leaves.contains(BlockType::LINEAR) ||
         host_capacities.contains(BlockType::LINEAR);
+    // Share the machine host_owner scope between HBM and Host so local caches
+    // merge by refcount without emitting redundant HBM/Host events.
+    const uint64_t host_scope =
+        prefix_cache_scope_for_dp(static_cast<size_t>(owner));
     const int32_t local_dp_count =
         host_counts_by_owner.empty() ? dp_count_by_owner[owner] : 1;
     for (const auto& [type, blocks_per_dp] : host_capacities) {
@@ -476,12 +480,13 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
       if (device_leaf_it == device_leaves.end() || num_blocks == 0) {
         continue;
       }
-      const BlockManagerOptions host_options =
+      BlockManagerOptions host_options =
           make_host_leaf_options(device_leaf_it->second.leaf->options(),
                                  composite->options(),
                                  type,
                                  num_blocks,
                                  has_state_checkpoint);
+      host_options.prefix_cache_scope(host_scope);
       const bool need_concurrent = options_.needs_concurrent_leaves();
       std::unique_ptr<BlockManagerImpl> leaf_impl;
       if (type == BlockType::SWA) {

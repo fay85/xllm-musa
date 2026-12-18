@@ -142,6 +142,14 @@ CompositeBlockManager::LeafMap build_composite_leaves(
     prefix_cache_on = false;
   }
 
+  const bool has_aux_prefix_resource =
+      pools.contains(BlockType::LINEAR) ||
+      (pools.contains(BlockType::SWA) && !options.enable_swa_prefix_replay());
+  uint64_t scope = 0;
+  if (prefix_cache_on && !is_decode && has_aux_prefix_resource) {
+    scope = options.prefix_cache_scope() != 0 ? options.prefix_cache_scope()
+                                              : next_prefix_cache_scope();
+  }
   for (const auto& [type, num_blocks] : pools) {
     const bool participates =
         leaf_participates_in_prefix_cache(type, is_decode);
@@ -149,8 +157,9 @@ CompositeBlockManager::LeafMap build_composite_leaves(
 
     switch (type) {
       case BlockType::KV: {
-        const BlockManagerOptions kv_opts = make_device_leaf_options(
+        BlockManagerOptions kv_opts = make_device_leaf_options(
             options, BlockType::KV, num_blocks, leaf_prefix_cache);
+        kv_opts.prefix_cache_scope(scope);
         leaves.emplace(
             BlockType::KV,
             CompositeBlockManager::LeafEntry{
@@ -164,8 +173,9 @@ CompositeBlockManager::LeafMap build_composite_leaves(
         const bool swa_prefix_replay =
             leaf_prefix_cache && options.enable_swa_prefix_replay();
         const bool swa_prefix_cache = leaf_prefix_cache && !swa_prefix_replay;
-        const BlockManagerOptions swa_opts = make_device_leaf_options(
+        BlockManagerOptions swa_opts = make_device_leaf_options(
             options, BlockType::SWA, num_blocks, swa_prefix_cache);
+        swa_opts.prefix_cache_scope(scope);
         // SWA is not an admission leaf (pool sized by ring, not token budget).
         // It either shares cached window blocks or rebuilds a private window.
         leaves.emplace(
@@ -181,8 +191,9 @@ CompositeBlockManager::LeafMap build_composite_leaves(
         break;
       }
       case BlockType::LINEAR: {
-        const BlockManagerOptions linear_opts = make_device_leaf_options(
+        BlockManagerOptions linear_opts = make_device_leaf_options(
             options, BlockType::LINEAR, num_blocks, leaf_prefix_cache);
+        linear_opts.prefix_cache_scope(scope);
         leaves.emplace(
             BlockType::LINEAR,
             CompositeBlockManager::LeafEntry{

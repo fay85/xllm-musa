@@ -48,9 +48,22 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-inline constexpr uint32_t kKVEventContractVersion = 1;
+inline constexpr uint32_t kKVEventContractVersion =
+    proto::KV_CACHE_CONTRACT_BASE;
 constexpr int32_t kGenerationsRpcTimeoutMs = 1000;
 constexpr int32_t kHeartbeatRpcTimeoutMs = 1000;
+
+void fill_kv_entry(const PrefixCacheEntry& entry, proto::KVBlockEntry* block) {
+  block->set_block_hash(entry.hash.data, XXH3_128BITS_HASH_VALUE_LEN);
+  block->set_cache_scope(entry.scope);
+  if (entry.type == BlockType::SWA) {
+    block->set_resource(proto::KVBlockEntry::SWA);
+  } else if (entry.type == BlockType::LINEAR) {
+    block->set_resource(proto::KVBlockEntry::LINEAR);
+  } else {
+    block->set_resource(proto::KVBlockEntry::KV);
+  }
+}
 
 proto::KVEventKind prefix_cache_kind_to_proto(PrefixCacheEventKind kind) {
   switch (kind) {
@@ -1248,8 +1261,10 @@ proto::KVEventBatch XServiceClient::make_kv_event_batch(
     proto_event->set_kind(prefix_cache_kind_to_proto(event.kind));
     proto_event->set_reason(prefix_cache_reason_to_proto(event.kind));
     if (event.kind != PrefixCacheEventKind::CLEARED) {
-      proto_event->mutable_block()->set_block_hash(event.hash.data,
-                                                   XXH3_128BITS_HASH_VALUE_LEN);
+      fill_kv_entry(event.entry, proto_event->mutable_block());
+      if (event.entry.scope != 0) {
+        message.set_contract_version(proto::KV_CACHE_CONTRACT_SCOPED);
+      }
     }
   }
   kv_last_pushed_version_ = events.commit_version;
@@ -1264,9 +1279,12 @@ proto::KVCacheSnapshotPage XServiceClient::prefix_cache_snapshot_to_proto(
   *page.mutable_identity() = kv_stream_identity();
   page.set_commit_version(snapshot.commit_version);
   uint64_t bytes = 0;
-  for (const XXH3Key& hash : snapshot.hashes) {
+  for (const PrefixCacheEntry& block : snapshot.entries) {
     proto::KVBlockEntry* entry = page.add_entries();
-    entry->set_block_hash(hash.data, XXH3_128BITS_HASH_VALUE_LEN);
+    fill_kv_entry(block, entry);
+    if (block.scope != 0) {
+      page.set_contract_version(proto::KV_CACHE_CONTRACT_SCOPED);
+    }
     bytes += entry->ByteSizeLong();
   }
   page.set_serialized_bytes(bytes);

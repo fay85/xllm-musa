@@ -400,6 +400,15 @@ message StoreProbeManifest {
   uint32 swa_window_blocks = 8;  // Trailing SWA pages needed at a candidate boundary.
 }
 
+// Immutable per Engine profile. A nonzero replay span means SWA is private
+// and must be recomputed instead of looking up shared window pages.
+message SwaPrefixLayout {
+  uint32 block_size = 1;
+  uint32 window_blocks = 2;
+  uint64 restore_alignment = 3;
+  uint32 replay_tokens = 4;
+}
+
 message KVDescriptor {
   string kv_layout_digest = 1;
   string cache_dtype = 2;
@@ -420,6 +429,15 @@ message KVDescriptor {
   reserved 15;
   reserved "mooncake_store";
   StoreProbeManifest store_probe = 16;
+  SwaPrefixLayout swa_prefix = 17;
+  // Physical KV token granularity used for PrefixCacheJournal KV/LINEAR hashes.
+  // Equals block_size when kv_split_size == 1; equals block_size /
+  // kv_split_size when kv_split_size > 1 so HBM KV, Host KV, and LINEAR share
+  // one hash chain.
+  uint32 prefix_hash_block_size = 18;
+  // Token stride between published LINEAR checkpoints on Prefill/Aggregated
+  // instances with LINEAR prefix cache enabled (0 otherwise).
+  uint32 linear_checkpoint_stride = 19;
 }
 
 message SchedulerDescriptor {
@@ -592,8 +610,30 @@ message KVStreamIdentity {
   uint64 cache_epoch = 4;
 }
 
+// Batches and pages containing scoped resources require a reader that
+// distinguishes KV, LINEAR and SWA. Empty keepalives retain the base contract.
+enum KVCacheContractVersion {
+  KV_CACHE_CONTRACT_UNSPECIFIED = 0;
+  KV_CACHE_CONTRACT_BASE = 1;
+  KV_CACHE_CONTRACT_SCOPED = 2;
+}
+
 message KVBlockEntry {
   bytes block_hash = 1;
+  reserved 2;
+  enum Resource {
+    KV = 0;
+    LINEAR = 1;
+    SWA = 2;
+  }
+  Resource resource = 3;
+  // Nonzero identifies one local cache scope (host_owner machine pool when
+  // Host offload is enabled, or per-DP device pool without Host) within this
+  // Engine incarnation. HBM and Host within the same scope merge by holder
+  // refcount in PrefixCacheJournal. All resources required by a restore point
+  // must belong to the same scope. Zero preserves the aggregate KV-only stream
+  // (pure KV, SWA replay-only, or standalone Decode).
+  uint64 cache_scope = 4;
 }
 
 message KVEvent {

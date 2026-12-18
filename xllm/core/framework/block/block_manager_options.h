@@ -26,6 +26,10 @@ limitations under the License.
 
 namespace xllm {
 
+// Keep distinct hybrid cache scopes isolated while sharing zero for KV-only
+// reporting.
+uint64_t next_prefix_cache_scope();
+
 // Per-BlockType pool capacities keyed by BlockType.
 using BlockCounts = std::map<BlockType, uint32_t>;
 
@@ -53,6 +57,9 @@ class BlockManagerOptions final {
   PROPERTY(size_t, num_lookahead_tokens) = 0;
   // Block category served by a leaf (KV / SWA / EMBEDDING / LINEAR).
   PROPERTY(BlockType, block_type) = BlockType::KV;
+  // Shared by KV, LINEAR and SWA in one local cache scope (machine host_owner
+  // pool or per-DP device pool). Zero keeps KV-only reporting.
+  PROPERTY(uint64_t, prefix_cache_scope) = 0;
   // Explicit per-BlockType leaf capacities. When empty, build_composite_leaves
   // falls back to a single KV leaf sized by num_blocks/kv_block_size.
   PROPERTY(BlockCounts, block_pools) = {};

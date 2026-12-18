@@ -53,6 +53,12 @@ class PrefixCache {
     // KV and LINEAR use the KV block size. SWA uses its base block. The LINEAR
     // checkpoint stride stays on the block manager.
     PROPERTY(BlockType, block_type) = BlockType::KV;
+    // Shared by KV, LINEAR and SWA in one local cache scope (machine host_owner
+    // pool or per-DP device pool). Zero keeps KV-only reporting.
+    PROPERTY(uint64_t, prefix_cache_scope) = 0;
+    // Physical KV hash granularity when publishing to PrefixCacheJournal under
+    // kv_split_size > 1 (0 keeps block_size).
+    PROPERTY(int32_t, journal_block_size) = 0;
   };
 
   PrefixCache(const PrefixCache&) = delete;
@@ -128,6 +134,10 @@ class PrefixCache {
 
   struct Node {
     Block block;
+    // Expanded physical-granularity hashes published to PrefixCacheJournal
+    // when kv_split_size > 1 folds multiple physical stripes into one HBM
+    // block.
+    std::vector<XXH3Key> journal_hashes;
     int64_t last_access_time = 0;
     Node* prev = nullptr;
     Node* next = nullptr;
